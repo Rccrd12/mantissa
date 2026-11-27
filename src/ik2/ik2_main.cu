@@ -878,8 +878,13 @@ struct ExpertCache {
     struct Pool {
         size_t slot_bytes = 0;
         int n_slots = 0, prob_cap = 0, n_layers = 0;
-        int n_active = 0;               // slots in use as cache; [n_active, n_slots) lent out (lend)
+        int n_active = 0;               // slots in use as cache; [n_active, n_base) lent out (lend)
+        int n_base = 0;                 // slots in data; [n_base, n_slots): in the full layers' unused KV rows
         uint8_t* data = nullptr;
+        std::vector<uint8_t*> addr;     // slot -> its bytes
+        std::vector<int> xrow;          // slot -> (a KV slot) the first KV row it covers; -1: one of data's
+        std::vector<uint8_t> xon;       // slot -> (a KV slot) a cache slot now (0: its rows are, or may soon be, KV's)
+        uint8_t** addr_d = nullptr;     // (addr, mapped: the token graph's staging reads it on the device)
         std::vector<int> owner;         // slot -> expert idx (l * E + e), -1 if free
         std::vector<uint64_t> used;     // slot -> last tick
         std::vector<uint64_t> sseq;     // slot -> lazy batch seq (0: none)
@@ -1131,7 +1136,37 @@ struct ExpertCache {
             for (int s = 0; s < P.n_slots - 1; ++s) P.next[s] = s + 1;
             P.free_head = P.n_slots > 0 ? 0 : -1;
             P.n_active = P.n_slots;
+            P.n_base = P.n_slots;
+            P.addr.resize(P.n_slots);
+            for (int s = 0; s < P.n_slots; ++s) P.addr[s] = P.data + (size_t) s * P.slot_bytes;
+            P.xrow.assign(P.n_slots, -1);
+            P.xon.assign(P.n_slots, 1);
         }
+    }
+    // A slot in the KV rows from `row` on (IK2_KV_LEND), out of use until kvx_guard finds its rows free.
+    void add_kv_slot(int p, uint8_t* at, int row) {
+        Pool& P = pools[p];
+        P.addr.push_back(at);
+        P.xrow.push_back(row);
+        P.xon.push_back(0);
+        P.owner.push_back(-1);
+        P.used.push_back(0);
+        P.sseq.push_back(0);
+        P.qid.push_back(0);
+        P.freq.push_back(0);
+        P.prev.push_back(-1);
+        P.next.push_back(-1);
+        ++P.n_slots;
+    }
+    // Takes free slot s out of the free list (false: it was not in it).
+    static bool free_remove(Pool& P, int s) {
+        for (int* at = &P.free_head; *at >= 0; at = &P.next[*at])
+            if (*at == s) {
+                *at = P.next[s];
+                P.next[s] = P.prev[s] = -1;
+                return true;
+            }
+        return false;
     }
     int total_slots() const {
         int s = 0;
@@ -1160,7 +1195,7 @@ struct ExpertCache {
             P.used[s] = t;
             if (P.freq[s] < kMaxFreq) ++P.freq[s];
             last_handle = (p << 20) | s;
-            return P.data + (size_t) s * P.slot_bytes;
+            return P.addr[s];
         }
         ++misses;
         if (missed) *missed = true;
@@ -1179,7 +1214,7 @@ struct ExpertCache {
         push_back(P, is_ghost ? 2 : 1, best);
         loc[idx] = best;
         last_handle = (p << 20) | best;
-        uint8_t* dst = P.data + (size_t) best * P.slot_bytes;
+        uint8_t* dst = P.addr[best];
         if (copy) copy_in(Ly, e, dst, st);
         return dst;
     }
@@ -1199,8 +1234,9 @@ struct ExpertCache {
     }
     static void rebuild_free(Pool& P) {
         P.free_head = -1;
-        for (int s = P.n_active - 1; s >= 0; --s)
-            if (P.owner[s] < 0 && P.qid[s] == 0) P.next[s] = P.free_head, P.prev[s] = -1, P.free_head = s;
+        for (int s = P.n_slots - 1; s >= 0; --s)
+            if ((s < P.n_base ? s < P.n_active : P.xon[s] != 0) && P.owner[s] < 0 && P.qid[s] == 0)
+                P.next[s] = P.free_head, P.prev[s] = -1, P.free_head = s;
     }
     // Lends the last k cache slots of pool p as one block of scratch (the experts in them are dropped), for a long
     // prefill whose passes stream the experts anyway; give_back() makes them cache slots again. Nothing may be in
@@ -1220,7 +1256,7 @@ struct ExpertCache {
     }
     void give_back(int p) {
         Pool& P = pools[p];
-        P.n_active = P.n_slots;
+        P.n_active = P.n_base;
         rebuild_free(P);
     }
     bool has(int l, int e) const { return loc[l * E + e] >= 0; }
@@ -2368,14 +2404,14 @@ struct TgStageJob {
     const uint8_t** entry;   // (mapped: the expert's table entry, written once its blocks are in)
 };
 __global__ void tg_stage_plan_kernel(const int* __restrict__ top, const uint8_t* const* __restrict__ blob, int K,
-                                     const uint8_t** tab, int* rcount, const int* rslot, uint8_t* pool, size_t pool_sb,
+                                     const uint8_t** tab, int* rcount, const int* rslot, uint8_t* const* paddr,
                                      const uint8_t* host, size_t host_sb, int gmax, TgStageJob* jobs, int* njobs,
                                      int* done, int* plog, int* plogn) {
     int n = 0, left = *(volatile int*) rcount;
     for (int i = 0; i < K && n < gmax && left > 0; ++i) {
         if (blob[i]) continue;
         const int e = top[i], sl = ((const volatile int*) rslot)[--left];
-        uint8_t* dst = pool + (size_t) sl * pool_sb;
+        uint8_t* dst = paddr[sl];
         jobs[n] = {(const uint4*) (host + (size_t) e * host_sb), (uint4*) dst, tab + e};
         done[n] = 0;
         plog[2 * n] = e, plog[2 * n + 1] = sl;
@@ -2697,7 +2733,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int slot = 0) {
             const auto& Ps = ECs.pools[pi];
             const size_t jo = (size_t) vis * g_tg.gmax;
             tg_stage_plan_kernel<<<1, 1, 0, g_s>>>(rtop, W.blob, c.K, g_tg.tab_d + (size_t) l * c.E, g_tg.rcount_d + pi,
-                                                   g_tg.rslot_d + (size_t) pi * g_tg.rmax, Ps.data, Ps.slot_bytes,
+                                                   g_tg.rslot_d + (size_t) pi * g_tg.rmax, Ps.addr_d,
                                                    g_tg.hdev[l], Ly.slot_bytes, g_tg.gmax,
                                                    (TgStageJob*) g_tg.sjobs_d + jo, g_tg.sjobn_d + vis,
                                                    g_tg.sdone_d + jo, g_tg.plog_d + jo * 2, g_tg.plogn_d + vis);
@@ -2938,7 +2974,7 @@ bool tg_init(Model& M) {
 
 inline const uint8_t* tg_slot_ptr(const ExpertCache& EC, int l, int s) {
     const auto& P = EC.pools[EC.layer_pool[l]];
-    return P.data + (size_t) s * P.slot_bytes;
+    return P.addr[s];
 }
 
 // Before another path uses the cache: the reserve given back to it.
@@ -2987,6 +3023,127 @@ void tg_boundary() {
             g_tg.rslot_h[(size_t) p * g_tg.rmax + n++] = s;
         }
         g_tg.rcount_h[p] = n;
+    }
+}
+
+// ---- IK2_KV_LEND=1: the full layers' KV rows a conversation has not reached yet, lent to the expert cache
+// A full layer's K and V hold ctx rows each, written in order from the start; while a chat is short most of them
+// are unused.  kvx_setup carves their tails into extra cache slots (from the end back).  A slot is the cache's only
+// while the rows it covers start at least kKvxOff rows past what the next write of KV rows reaches: kvx_guard,
+// before each one (a forward, a parked conversation brought back), takes back from the cache the slots the context
+// is about to reach (the GPU idle first) and gives it again those a shorter conversation leaves free (kKvxOn rows
+// past it).  Off by default.
+bool g_kvx = false;
+constexpr int kKvxOff = 1024, kKvxOn = 4096;
+uint64_t g_kvx_off = 0, g_kvx_on = 0;
+bool g_kvx_log = false;
+
+// The pools' slot tables on the device (every pool, C or not: the token graph's staging reads them), and with
+// IK2_KV_LEND the KV slots.
+void kvx_setup(Model& M, ExpertCache& EC, bool lend) {
+    const size_t KD = (size_t) M.c.KV * M.c.D, row_b = KD * (g_kv_fp8 ? 1 : 2);
+    if (lend) {
+        std::vector<std::pair<uint8_t*, size_t>> bufs;   // (a full layer visit's K or V, its rows' bytes)
+        for (const auto& Vi : M.V) {
+            if (M.L[Vi.l].sliding) continue;
+            uint8_t* k = g_kv_fp8 ? Vi.kc8 : (uint8_t*) Vi.kc;
+            uint8_t* v = g_kv_fp8 ? Vi.vc8 : (uint8_t*) Vi.vc;
+            if (k) bufs.push_back({k, (size_t) Vi.kv_cap * row_b});
+            if (v) bufs.push_back({v, (size_t) Vi.kv_cap * row_b});
+        }
+        std::vector<int> added(EC.pools.size(), 0);
+        for (const auto& b : bufs) {
+            size_t end = b.second;
+            for (;;) {
+                // the pool with the fewest slots a layer, among those whose slot still fits
+                int best = -1;
+                double least = 1e30;
+                for (size_t p = 0; p < EC.pools.size(); ++p) {
+                    const auto& P = EC.pools[p];
+                    if (P.slot_bytes > end) continue;
+                    const double spl = (double) P.n_slots / std::max(1, P.n_layers);
+                    if (spl < least) least = spl, best = (int) p;
+                }
+                if (best < 0) break;
+                const size_t off = (end - EC.pools[best].slot_bytes) & ~(size_t) 255;
+                const int row = (int) (off / row_b);
+                if (row < kKvxOn) break;   // (rows every conversation reaches)
+                EC.add_kv_slot(best, b.first + off, row);
+                ++added[best];
+                end = off;
+            }
+        }
+        for (size_t p = 0; p < EC.pools.size(); ++p) {
+            std::printf("  pool %zu: %d slots more in the full layers' unused KV rows (IK2_KV_LEND)\n", p, added[p]);
+        }
+        g_kvx = true;
+    }
+    for (auto& P : EC.pools) {
+        P.addr_d = dalloc<uint8_t*>((size_t) P.n_slots);
+        CU(cudaMemcpy(P.addr_d, P.addr.data(), (size_t) P.n_slots * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+    }
+    std::fflush(stdout);
+}
+
+// Before KV rows up to `rows` (exclusive) are written: see above.
+void kvx_guard(int rows) {
+    if (!g_kvx) return;
+    ExpertCache& EC = dev_cache(0);
+    bool idle = false;
+    auto wait_idle = [&]() {
+        if (idle) return;
+        CU(cudaDeviceSynchronize());
+        g_seq_done = g_seq_next - 1;
+        idle = true;
+    };
+    int n_off = 0, n_on = 0;
+    for (size_t p = 0; p < EC.pools.size(); ++p) {
+        auto& P = EC.pools[p];
+        for (int s = P.n_base; s < P.n_slots; ++s) {
+            if (P.xon[s] && P.xrow[s] < rows + kKvxOff) {
+                wait_idle();
+                if (g_tg.ok) {   // (out of the token graph's reserve, if there)
+                    int& n = g_tg.rcount_h[p];
+                    int* rs = g_tg.rslot_h + (size_t) p * g_tg.rmax;
+                    for (int i = 0; i < n; ++i)
+                        if (rs[i] == s) {
+                            rs[i] = rs[--n];
+                            break;
+                        }
+                }
+                if (P.owner[s] >= 0) {
+                    const int idx = P.owner[s];
+                    EC.loc[idx] = -1;
+                    if (g_tg.ok) g_tg.tab_h[idx] = nullptr;
+                    P.owner[s] = -1;
+                }
+                if (P.qid[s]) ExpertCache::unlink(P, s);
+                else ExpertCache::free_remove(P, s);
+                P.used[s] = 0, P.sseq[s] = 0, P.freq[s] = 0;
+                P.xon[s] = 0;
+                ++n_off;
+            } else if (!P.xon[s] && P.xrow[s] >= rows + kKvxOn) {
+                wait_idle();
+                P.xon[s] = 1;
+                P.owner[s] = -1;
+                P.qid[s] = 0;
+                P.used[s] = 0, P.sseq[s] = 0, P.freq[s] = 0;
+                P.next[s] = P.free_head, P.prev[s] = -1, P.free_head = s;
+                ++n_on;
+            }
+        }
+    }
+    if (n_off || n_on) {
+        Work& W = dev_work(0);
+        for (int i = 0; i < Work::kPfRing; ++i) W.pf_layers[i] = -1;   // (no prefetch of before counts now)
+        g_kvx_off += n_off, g_kvx_on += n_on;
+        if (g_kvx_log) {
+            int on = 0, all = 0;
+            for (const auto& P : EC.pools)
+                for (int s = P.n_base; s < P.n_slots; ++s) on += P.xon[s], ++all;
+            std::fprintf(stderr, "kv lend: rows %d: %d slots back to the KV, %d to the cache (%d of %d in the cache)\n",
+                         rows, n_off, n_on, on, all);
+        }
     }
 }
 
@@ -3887,6 +4044,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             if (T == 1) g_hp[2] += now() - t0, g_hp[3] += 1;
         }
     } fwd_time{now(), T};
+    kvx_guard(pos0 + T);
     const Config& c = M.c;
     const int C = c.C;
     if (g_fast && T == 1 && dump.empty() && !g_prof && !g_rec && !g_trace && g_pop.empty() && g_img.at(pos0) < 0) {
@@ -4807,6 +4965,7 @@ void chunk_lend_end(Work& W, ExpertCache& EC, ChunkLend& cl) {
 // Sweeps each layer once across up to W.T_sup tokens (sub-chunked attention for KV/attention scratch, then one combined MoE pass).
 void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chunk, OutMode out_mode,
                          std::vector<float>& logits_out, std::vector<int>* argmax_out, double& t_exp, int slot = 0) {
+    kvx_guard(pos0 + T);
     const Config& c = M.c;
     const int C = c.C;
     use_dev(M.L[0].dev);
@@ -6149,6 +6308,14 @@ int main(int argc, char** argv) {
     const size_t budget = std::min((size_t) (cache_gb * 1073741824.0), fr > room ? fr - room : (size_t) 0);
     EC.tp = g_tp ? d : -1;
     EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, budget);
+    {
+        const bool want = getenv("IK2_KV_LEND") && std::atoi(getenv("IK2_KV_LEND"));
+        const bool can = g_parallel == 1 && n_gpu == 1 && !dual() && !g_tp && !g_ep && draft_path.empty() &&
+                         !g_kv_managed && !g_managed_experts;
+        if (want && !can) std::printf("IK2_KV_LEND: off (one GPU, one sequence, no drafter, no managed memory)\n");
+        g_kvx_log = getenv("IK2_KVX_LOG") && std::atoi(getenv("IK2_KVX_LOG"));
+        kvx_setup(M, EC, want && can);
+    }
     std::printf("expert cache, GPU %d: %d slots across %zu pools (%.1f GiB); load %.1f s in all\n", d, EC.total_slots(),
                 EC.pools.size(), EC.total_bytes() / 1073741824.0, now() - t_start);
     for (size_t p = 0; p < EC.pools.size(); ++p)
@@ -6226,7 +6393,7 @@ int main(int argc, char** argv) {
                 Layer& Ly = M.L[l];
                 const auto& P = EC.pools[EC.layer_pool[l]];
                 std::vector<const uint8_t*> tab(c.E);
-                for (int e = 0; e < c.E; ++e) tab[e] = P.data + (size_t) EC.loc[(size_t) l * c.E + e] * P.slot_bytes;
+                for (int e = 0; e < c.E; ++e) tab[e] = P.addr[EC.loc[(size_t) l * c.E + e]];
                 if (stage_cold)
                     Ly.tier_cold = dalloc<uint8_t>(c.E);
                 Ly.tab_blob = dalloc<const uint8_t*>(c.E);
@@ -7354,6 +7521,7 @@ int main(int argc, char** argv) {
                 if (!sn.prefix) sn.pos = -1;   // (they were the other conversation's; a prefix one checks its tokens)
             Snap& sn = snaps[snap_next];
             snap_next = (snap_next + 1) % kEndSnaps;
+            kvx_guard(pos);   // (the full layers' rows of 0 .. pos - 1 copied in below)
             for (int v = 0; v < (int) M.V.size(); ++v) {
                 Layer& Ly = bind_visit(M, v);
                 use_dev(Ly.dev);
