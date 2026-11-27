@@ -27,8 +27,25 @@ inline float hsum(__m256 v) {
 // a 36-byte block of 64 values: four UE4M3 scales, then 8 bytes a 16-value sub-block (value j < 8 the low nibble of
 // byte j, value j + 8 its high nibble)
 void nvfp4_rows(const uint8_t* W, int K, int r0, int r1, const float* x, float* out, const float* scale) {
-    const __m128i tab = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
-    const __m128i m4 = _mm_set1_epi8(0x0F);
+    // Two sub-blocks at once, the 16 bytes broadcast to both halves: the table turns the nibbles into int8 values,
+    // then one in-lane shuffle a vector of 8 puts each value in the top byte of its 32-bit lane (value << 24, the
+    // rest zero) - 6 shuffles for 32 values where the widening (cvtepi8_epi32) took 10.  The 2^24 goes into the
+    // scale (scale24): a power of two, so every product and every sum is the same as before, to the bit.
+    static float scale24[256];
+    static const bool init = [&]() {
+        for (int i = 0; i < 256; ++i) scale24[i] = scale[i] * (1.0f / 16777216.0f);
+        return true;
+    }();
+    (void) init;
+    const __m256i tab = _mm256_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+                                         0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    const char Z = (char) 0x80;
+    // bytes 0..3 (low half) and 4..7 (high half) into lanes' top bytes; then 8..11 and 12..15
+    const __m256i sp0 = _mm256_setr_epi8(Z, Z, Z, 0, Z, Z, Z, 1, Z, Z, Z, 2, Z, Z, Z, 3,
+                                         Z, Z, Z, 4, Z, Z, Z, 5, Z, Z, Z, 6, Z, Z, Z, 7);
+    const __m256i sp1 = _mm256_setr_epi8(Z, Z, Z, 8, Z, Z, Z, 9, Z, Z, Z, 10, Z, Z, Z, 11,
+                                         Z, Z, Z, 12, Z, Z, Z, 13, Z, Z, Z, 14, Z, Z, Z, 15);
     const int nb = K / 64;
     const size_t rb = (size_t) nb * 36;
     for (int r = r0; r < r1; ++r) {
@@ -37,27 +54,28 @@ void nvfp4_rows(const uint8_t* W, int K, int r0, int r1, const float* x, float* 
         __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
         const float* xp = x;
         for (int i = 0; i < nb; ++i, b += 36, xp += 64) {
-            // (the rows ahead asked for now: one thread's stream of a row from RAM went from 6.6 to 8.5 GB/s, the
-            //  pool's from 34 to 38 GB/s)
             _mm_prefetch((const char*) b + kAhead, _MM_HINT_T0);
             _mm_prefetch((const char*) b + kAhead + 36, _MM_HINT_T0);
-#define IK2_SUB(sb, accA, accB)                                                                \
-    {                                                                                          \
-        const __m128i raw = _mm_loadl_epi64((const __m128i*) (b + 4 + (sb) * 8));             \
-        const __m128i lo = _mm_and_si128(raw, m4);                                             \
-        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m4);                          \
-        const __m128i val = _mm_shuffle_epi8(tab, _mm_unpacklo_epi64(lo, hi));                 \
-        const __m256 v0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(val));                       \
-        const __m256 v1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(val, 8)));    \
-        const __m256 s = _mm256_set1_ps(scale[b[sb]]);                                         \
-        accA = _mm256_fmadd_ps(v0, _mm256_mul_ps(_mm256_loadu_ps(xp + (sb) * 16), s), accA);   \
-        accB = _mm256_fmadd_ps(v1, _mm256_mul_ps(_mm256_loadu_ps(xp + (sb) * 16 + 8), s), accB); \
+            // sub-blocks A = sb, B = sb + 1: A's values 0..7 to acc0, 8..15 to acc1, B's to acc2 and acc3 - the
+            // accumulators and the order the one-sub-block loop gave them
+#define IK2_PAIR(sb)                                                                                     \
+    {                                                                                                    \
+        const __m256i raw = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (b + 4 + (sb) * 8))); \
+        const __m256i lo = _mm256_shuffle_epi8(tab, _mm256_and_si256(raw, m4));                          \
+        const __m256i hi = _mm256_shuffle_epi8(tab, _mm256_and_si256(_mm256_srli_epi16(raw, 4), m4));    \
+        const __m256 sA = _mm256_set1_ps(scale24[b[sb]]), sB = _mm256_set1_ps(scale24[b[(sb) + 1]]);    \
+        const __m256 a0 = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(lo, sp0));                              \
+        const __m256 a1 = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(hi, sp0));                              \
+        const __m256 b0 = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(lo, sp1));                              \
+        const __m256 b1 = _mm256_cvtepi32_ps(_mm256_shuffle_epi8(hi, sp1));                              \
+        acc0 = _mm256_fmadd_ps(a0, _mm256_mul_ps(_mm256_loadu_ps(xp + (sb) * 16), sA), acc0);            \
+        acc1 = _mm256_fmadd_ps(a1, _mm256_mul_ps(_mm256_loadu_ps(xp + (sb) * 16 + 8), sA), acc1);        \
+        acc2 = _mm256_fmadd_ps(b0, _mm256_mul_ps(_mm256_loadu_ps(xp + (sb) * 16 + 16), sB), acc2);       \
+        acc3 = _mm256_fmadd_ps(b1, _mm256_mul_ps(_mm256_loadu_ps(xp + (sb) * 16 + 24), sB), acc3);       \
     }
-            IK2_SUB(0, acc0, acc1)
-            IK2_SUB(1, acc2, acc3)
-            IK2_SUB(2, acc0, acc1)
-            IK2_SUB(3, acc2, acc3)
-#undef IK2_SUB
+            IK2_PAIR(0)
+            IK2_PAIR(2)
+#undef IK2_PAIR
         }
         out[r - r0] = hsum(_mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3)));
     }

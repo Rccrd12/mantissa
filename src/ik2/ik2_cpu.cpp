@@ -11,6 +11,10 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #endif
+#if defined(_WIN32)
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace ik2::cpu {
 
@@ -65,9 +69,69 @@ bool available() {
     return isa() != Isa::none;
 }
 
+namespace {
+// The processors the lane's workers run on.  A hybrid laptop CPU (Core Ultra H) has, beside its performance and
+// efficient cores, two low-power cores off the ring with no share of the L3: a worker there takes a batch's chunks at
+// a fraction of the others' speed and holds its end.  So the workers stay on the processors that share the largest
+// L3 (all of them on a CPU without such cores).  IK2_LANE_MASK: a hex mask of the processors instead (0: no mask).
+// On a Core Ultra 9 285H: 42.9 GB/s with the default placement, 50.3 on the 14 cores of the ring.
+// How an idle worker waits for the next batch (IK2_LANE_WAIT): "spin" (pause in a loop), or "umwait" - the core
+// in C0.1 until the batch counter's line is written (WAITPKG: Tremont / Alder Lake and later).  Between two visits'
+// batches the GPU runs for ~0.3 ms; spinning workers spend that time at full clock, power a laptop's GPU then lacks.
+// umwait wakes in ~7 us, and a token at 64K took ~1 ms less (Core Ultra 9 285H, RTX 5070 Laptop).  0: spin, 1:
+// umwait (C0.1).
+int lane_wait() {
+    static const int v = []() {
+        const char* e = std::getenv("IK2_LANE_WAIT");
+        if (e && !std::strcmp(e, "spin")) return 0;   // (the default: umwait where the CPU has it)
+        int r[4];
+#if defined(_MSC_VER) && !defined(__clang__)
+        __cpuidex(r, 7, 0);
+#else
+        __cpuid_count(7, 0, r[0], r[1], r[2], r[3]);
+#endif
+        return (r[2] >> 5) & 1 ? 1 : 0;
+    }();
+    return v;
+}
+
+uint64_t lane_mask() {
+    if (const char* m = std::getenv("IK2_LANE_MASK"); m && *m) return std::strtoull(m, nullptr, 16);
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
+    std::vector<char> buf(len);
+    if (!len || !GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
+        return 0;
+    uint64_t best = 0;
+    int best_n = 0, groups = 0;
+    for (DWORD off = 0; off < len;) {
+        auto* p = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) (buf.data() + off);
+        if (p->Cache.Level == 3 && p->Cache.GroupMask.Group == 0) {
+            const uint64_t m = p->Cache.GroupMask.Mask;
+            const int n = __popcnt64(m);
+            ++groups;
+            if (n > best_n) best = m, best_n = n;
+        }
+        off += p->Size;
+    }
+    // (one L3 that every processor shares: no mask needed)
+    const DWORD np = GetActiveProcessorCount(0);
+    const uint64_t all = np >= 64 ? ~0ull : (1ull << np) - 1;
+    return groups && best != all ? best : 0;
+#else
+    return 0;
+#endif
+}
+}  // namespace
+
 Pool::Pool(int n) {
     for (int i = 0; i < n; ++i)
         th_.emplace_back([this]() {
+#if defined(_WIN32)
+            static const uint64_t mask = lane_mask();
+            if (mask) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) mask);
+#endif
             uint32_t seen = 0;   // the last batch this worker took part in
             for (;;) {
                 std::function<void()> f;
@@ -105,7 +169,15 @@ Pool::Pool(int n) {
                         queued_.fetch_sub(1, std::memory_order_relaxed);
                         break;
                     }
-                    _mm_pause();
+                    if (lane_wait()) {
+                        _umonitor((void*) &gen_);
+                        if (gen_.load(std::memory_order_acquire) == seen && queued_.load(std::memory_order_acquire) == 0 &&
+                            !stop_.load(std::memory_order_acquire))
+                            _umwait(1, __rdtsc() + 100000);   // (C0.1; at most ~30 us, then the loop looks again)
+                        spin += 3;   // (sleeping after ~as long as the spin would: its 20000 pauses ~ 5000 waits)
+                    } else {
+                        _mm_pause();
+                    }
                 }
                 if (batch) {
                     seen = gen_.load(std::memory_order_acquire);
