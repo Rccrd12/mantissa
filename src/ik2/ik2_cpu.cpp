@@ -5,44 +5,117 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 
 namespace ik2::cpu {
 
-bool available() {
+#if defined(IK2_CPU_AVX2)
+// ik2_cpu_avx2.cpp: the kernels for CPUs with AVX2 + FMA + F16C (compiled with AVX2 on, called only after has_avx2())
+namespace avx2 {
+void nvfp4_rows(const uint8_t* W, int K, int r0, int r1, const float* x, float* out, const float* scale);
+void q8_0_rows(const uint8_t* W, int K, int r0, int r1, const float* x, float* out);
+}
+#endif
+
+namespace {
+
+bool has_avx512() {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
+#else
+    return false;   // (the AVX-512 kernels use GCC / Clang target attributes: not built with MSVC)
+#endif
+}
+
+bool has_avx2() {
+#if !defined(IK2_CPU_AVX2)
+    return false;
+#elif defined(_MSC_VER) && !defined(__clang__)
+    int r[4];
+    __cpuid(r, 0);
+    if (r[0] < 7) return false;
+    __cpuid(r, 1);
+    const bool fma = r[2] & (1 << 12), osxsave = r[2] & (1 << 27), avx = r[2] & (1 << 28), f16c = r[2] & (1 << 29);
+    if (!(fma && osxsave && avx && f16c)) return false;
+    if ((_xgetbv(0) & 6) != 6) return false;   // the OS saves the YMM registers
+    __cpuidex(r, 7, 0);
+    return r[1] & (1 << 5);
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #else
     return false;
 #endif
 }
 
+enum class Isa { none, avx2, avx512 };
+
+Isa isa() {
+    static const Isa v = has_avx512() ? Isa::avx512 : has_avx2() ? Isa::avx2 : Isa::none;
+    return v;
+}
+
+}  // namespace
+
+bool available() {
+    return isa() != Isa::none;
+}
+
 Pool::Pool(int n) {
     for (int i = 0; i < n; ++i)
         th_.emplace_back([this]() {
+            uint32_t seen = 0;   // the last batch this worker took part in
             for (;;) {
                 std::function<void()> f;
-                {
-                    // spin a while before sleeping: an expert's chunks come ~1 ms apart, a wake-up costs tens of us
-                    std::unique_lock<std::mutex> lk(m_, std::defer_lock);
-                    for (int spin = 0;; ++spin) {
-                        lk.lock();
-                        if (stop_ || !q_.empty()) break;
-                        if (spin > 20000) {
-                            cv_.wait(lk, [this]() { return stop_ || !q_.empty(); });
+                bool batch = false;
+                // spin a while before sleeping: an expert's chunks come ~1 ms apart, a wake-up costs tens of us.  The
+                // spin reads the counters only; the mutex is taken when there is a task to take (or to sleep)
+                for (int spin = 0;; ++spin) {
+                    if (gen_.load(std::memory_order_acquire) != seen) {
+                        batch = true;
+                        break;
+                    }
+                    if (queued_.load(std::memory_order_acquire) > 0 || stop_.load(std::memory_order_acquire)) {
+                        std::lock_guard<std::mutex> lk(m_);
+                        if (!q_.empty()) {
+                            f = std::move(q_.front());
+                            q_.pop_front();
+                            queued_.fetch_sub(1, std::memory_order_relaxed);
                             break;
                         }
-                        lk.unlock();
-                        _mm_pause();
+                        if (stop_) return;
+                        continue;   // (another worker took it)
                     }
-                    if (stop_ && q_.empty()) return;
-                    f = std::move(q_.front());
-                    q_.pop_front();
+                    if (spin > 20000) {
+                        std::unique_lock<std::mutex> lk(m_);
+                        sleepers_.fetch_add(1);
+                        cv_.wait(lk, [this, seen]() { return stop_ || !q_.empty() || gen_.load() != seen; });
+                        sleepers_.fetch_sub(1);
+                        if (gen_.load() != seen) {
+                            batch = true;
+                            break;
+                        }
+                        if (q_.empty()) return;   // (stopping)
+                        f = std::move(q_.front());
+                        q_.pop_front();
+                        queued_.fetch_sub(1, std::memory_order_relaxed);
+                        break;
+                    }
+                    _mm_pause();
+                }
+                if (batch) {
+                    seen = gen_.load(std::memory_order_acquire);
+                    batch_work(seen);
+                    continue;
                 }
                 f();
-                {
-                    std::lock_guard<std::mutex> lk(m_);
-                    if (--pending_ == 0) done_.notify_all();
+                if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard<std::mutex> lk(m_);   // (under the mutex: a waiter between its check and its sleep)
+                    done_.notify_all();
                 }
             }
         });
@@ -56,23 +129,27 @@ Pool::~Pool() {
     for (auto& t : th_) t.join();
 }
 void Pool::post(std::function<void()> f) {
+    pending_.fetch_add(1, std::memory_order_acq_rel);   // (before the task is visible: wait() never sees 0 too early)
     {
         std::lock_guard<std::mutex> lk(m_);
         q_.push_back(std::move(f));
-        ++pending_;
+        queued_.fetch_add(1, std::memory_order_release);
     }
     cv_.notify_one();
 }
 void Pool::wait() {
-    std::unique_lock<std::mutex> lk(m_, std::defer_lock);
+    // a batch: the caller takes chunks too, then waits for the ones still being run
+    if (const uint32_t g = gen_.load(std::memory_order_acquire); g && b_total_) {
+        batch_work(g);
+        while (done_chunks_.load(std::memory_order_acquire) < b_total_) _mm_pause();
+        b_total_ = 0;
+    }
     for (int spin = 0; spin < 200000; ++spin) {   // (the caller spins too: the work is short)
-        lk.lock();
-        if (pending_ == 0) return;
-        lk.unlock();
+        if (pending_.load(std::memory_order_acquire) == 0) return;
         _mm_pause();
     }
-    lk.lock();
-    done_.wait(lk, [this]() { return pending_ == 0; });
+    std::unique_lock<std::mutex> lk(m_);
+    done_.wait(lk, [this]() { return pending_.load(std::memory_order_acquire) == 0; });
 }
 
 namespace {
@@ -200,25 +277,51 @@ void q8_0_rows_scalar(const uint8_t* W, int K, int r0, int r1, const float* x, f
 }  // namespace
 
 void q8_0_rows(const uint8_t* W, int K, int r0, int r1, const float* x, float* out) {
+    const Isa v = isa();
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    static const bool fast = available();
-    if (fast) {
+    if (v == Isa::avx512) {
         q8_0_rows_avx512(W, K, r0, r1, x, out);
         return;
     }
 #endif
+#if defined(IK2_CPU_AVX2)
+    if (v == Isa::avx2) {
+        avx2::q8_0_rows(W, K, r0, r1, x, out);
+        return;
+    }
+#endif
+    (void) v;
     q8_0_rows_scalar(W, K, r0, r1, x, out);
 }
 
 void nvfp4_rows(const uint8_t* W, int K, int r0, int r1, const float* x, float* out) {
+    const Isa v = isa();
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    static const bool fast = available();
-    if (fast) {
+    if (v == Isa::avx512) {
         nvfp4_rows_avx512(W, K, r0, r1, x, out);
         return;
     }
 #endif
+#if defined(IK2_CPU_AVX2)
+    if (v == Isa::avx2) {
+        avx2::nvfp4_rows(W, K, r0, r1, x, out, g_scale.v);
+        return;
+    }
+#endif
+    (void) v;
     nvfp4_rows_scalar(W, K, r0, r1, x, out);
+}
+
+const char* isa_name() {
+    switch (isa()) {
+        case Isa::avx512: return "avx512";
+        case Isa::avx2: return "avx2";
+        default: return "none";
+    }
+}
+
+void force_scalar_for_test(const uint8_t* W, int K, int r0, int r1, const float* x, float* out, bool q8) {
+    (q8 ? q8_0_rows_scalar : nvfp4_rows_scalar)(W, K, r0, r1, x, out);
 }
 
 void post_expert(Pool& pool, ExpertJob* job, int C, int F, float gcap, float ucap) {
@@ -248,6 +351,80 @@ void post_expert(Pool& pool, ExpertJob* job, int C, int F, float gcap, float uca
             }
             if (--job->left == 0) down();   // the last chunk: down's rows, which need all of h
         });
+    }
+}
+
+namespace {
+int env_int(const char* name, int dflt) {
+    const char* v = std::getenv(name);
+    return v && *v ? std::max(1, std::atoi(v)) : dflt;
+}
+}  // namespace
+
+// The chunks: [0, n * per1) a job's rows1 gate and up rows (and their activation), job-major; then [n * per1, total)
+// a job's rows2 down rows, which wait for the job's gate / up chunks (taken earlier, so mostly done by then).  Rows of
+// ~80 KB a chunk: big enough that taking one costs nothing beside it, small enough that the efficient cores' slower
+// chunks do not hold the batch's end.
+void Pool::run_experts(ExpertJob* jobs, int n, int C, int F, float gcap, float ucap) {
+    static const int rows1 = env_int("IK2_LANE_ROWS1", 32), rows2 = env_int("IK2_LANE_ROWS2", 64);
+    if (n <= 0) return;
+    if (n > kMaxJobs) std::abort();
+    if (b_h_.size() < (size_t) kMaxJobs * F) b_h_.assign((size_t) kMaxJobs * F, 0.0f);
+    b_jobs_ = jobs, b_n_ = n, b_C_ = C, b_F_ = F, b_gcap_ = gcap, b_ucap_ = ucap;
+    b_rows1_ = rows1, b_rows2_ = rows2;
+    b_per1_ = (F + rows1 - 1) / rows1, b_per2_ = (C + rows2 - 1) / rows2;
+    b_total_ = n * (b_per1_ + b_per2_);
+    for (int j = 0; j < n; ++j) left1_[j].store(b_per1_, std::memory_order_relaxed);
+    done_chunks_.store(0, std::memory_order_relaxed);
+    const uint32_t g = gen_.load(std::memory_order_relaxed) + 1;
+    next_.store((uint64_t) g << 32, std::memory_order_release);
+    gen_.store(g, std::memory_order_seq_cst);
+    if (sleepers_.load() > 0) {
+        std::lock_guard<std::mutex> lk(m_);
+        cv_.notify_all();
+    }
+}
+
+void Pool::batch_work(uint32_t gen) {
+    const int total = b_total_, n = b_n_, C = b_C_, F = b_F_, per1 = b_per1_, per2 = b_per2_;
+    const int rows1 = b_rows1_, rows2 = b_rows2_;
+    const float gcap = b_gcap_, ucap = b_ucap_;
+    ExpertJob* jobs = b_jobs_;
+    float* hbuf = b_h_.data();
+    float g[256], u[256];
+    for (;;) {
+        uint64_t v = next_.load(std::memory_order_acquire);
+        int k;
+        for (;;) {   // claim the next chunk of this batch (none: another batch's counter, or every chunk taken)
+            if ((uint32_t) (v >> 32) != gen) return;
+            k = (int) (uint32_t) v;
+            if (k >= total) return;
+            if (next_.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) break;
+        }
+        if (k < n * per1) {
+            const int j = k / per1, c = k % per1;
+            ExpertJob* job = &jobs[j];
+            const int r0 = c * rows1, r1 = std::min(F, r0 + rows1), m = r1 - r0;
+            auto rows = job->q8 ? q8_0_rows : nvfp4_rows;
+            for (int a = 0; a < m; a += 256) {   // (rows1 is small; the loop only guards a large IK2_LANE_ROWS1)
+                const int b0 = r0 + a, b1 = std::min(r1, b0 + 256);
+                rows(job->gate, C, b0, b1, job->x, g);
+                rows(job->up, C, b0, b1, job->x, u);
+                float* h = hbuf + (size_t) j * F;
+                for (int i = b0; i < b1; ++i) {
+                    const float gs = g[i - b0] * job->sg, us = u[i - b0] * job->su;
+                    h[i] = gcap * std::tanh(gs / gcap) * (1.0f / (1.0f + std::exp(-gs))) * ucap * std::tanh(us / ucap);
+                }
+            }
+            left1_[j].fetch_sub(1, std::memory_order_acq_rel);
+        } else {
+            const int k2 = k - n * per1, j = k2 / per2, c = k2 % per2;
+            ExpertJob* job = &jobs[j];
+            while (left1_[j].load(std::memory_order_acquire) > 0) _mm_pause();
+            const int r0 = c * rows2, r1 = std::min(C, r0 + rows2);
+            (job->q8 ? q8_0_rows : nvfp4_rows)(job->down, F, r0, r1, hbuf + (size_t) j * F, job->y + r0);
+        }
+        done_chunks_.fetch_add(1, std::memory_order_acq_rel);
     }
 }
 

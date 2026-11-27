@@ -912,6 +912,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
         $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
         $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
     endif()
+    # the CPU lane's AVX2 kernels (ik2_cpu_avx2.cpp), for CPUs without AVX-512 and for MSVC builds; AVX2 is enabled
+    # on this one file only, and ik2_cpu.cpp checks the CPU before calling it
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+      target_sources(maya-ik2 PRIVATE src/ik2/ik2_cpu_avx2.cpp)
+      if(MSVC)
+        set_source_files_properties(src/ik2/ik2_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      else()
+        set_source_files_properties(src/ik2/ik2_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+      endif()
+      set_property(SOURCE src/ik2/ik2_cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS IK2_CPU_AVX2=1)
+    endif()
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       find_package(OpenMP QUIET COMPONENTS CXX)
       if(OpenMP_CXX_FOUND)

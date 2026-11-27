@@ -16,8 +16,14 @@
 
 namespace ik2::cpu {
 
-/// Whether this CPU (and OS) runs the AVX-512 kernels.
+/// Whether this CPU (and OS) runs the AVX-512 kernels, or (with ik2_cpu_avx2.cpp built in) the AVX2 ones.
 bool available();
+/// Which kernels the lane uses: "avx512", "avx2" or "none".
+const char* isa_name();
+/// The scalar reference kernels, for tests that compare them with the vector ones.
+void force_scalar_for_test(const uint8_t* W, int K, int r0, int r1, const float* x, float* out, bool q8);
+
+struct ExpertJob;
 
 /// Worker threads taking tasks in order; wait(): until every task posted so far (and the ones they posted) is done.
 class Pool {
@@ -27,14 +33,33 @@ public:
     void post(std::function<void()> f);
     void wait();
     int size() const { return (int) th_.size(); }
+    /// A call's CPU experts at once: every job's gate and up rows, then each job's down rows, in chunks of rows the
+    /// workers - and wait()'s caller - take from one counter (no task queue, no lock, nothing allocated).  The same
+    /// rows' sums as post_expert's, to the bit.  Returns at once; done when wait() returns.  At most kMaxJobs jobs.
+    static constexpr int kMaxJobs = 64;
+    void run_experts(ExpertJob* jobs, int n, int C, int F, float gcap, float ucap);
 
 private:
+    void batch_work(uint32_t gen);   // take and run the batch's chunks while they last (gen: the batch seen)
     std::vector<std::thread> th_;
     std::deque<std::function<void()>> q_;
     std::mutex m_;
     std::condition_variable cv_, done_;
-    int pending_ = 0;
-    bool stop_ = false;
+    // (idle workers and wait() spin on these counters, not on the mutex: a dozen threads locking it in a loop made
+    //  the lane slower with more threads - 18 GB/s with 5 workers, 5 GB/s with 13, on a Core Ultra 9 285H)
+    std::atomic<int> queued_{0};    // tasks in q_
+    std::atomic<int> pending_{0};   // tasks posted and not finished
+    std::atomic<bool> stop_{false};
+    // the batch (run_experts): its description, written before gen_ moves on
+    ExpertJob* b_jobs_ = nullptr;
+    int b_n_ = 0, b_C_ = 0, b_F_ = 0, b_per1_ = 0, b_per2_ = 0, b_rows1_ = 0, b_rows2_ = 0, b_total_ = 0;
+    float b_gcap_ = 0, b_ucap_ = 0;
+    std::vector<float> b_h_;                          // [kMaxJobs][F]: each job's activation
+    std::atomic<uint32_t> gen_{0};                    // the batch's number (0: none yet)
+    std::atomic<uint64_t> next_{0};                   // (gen << 32) | the next chunk
+    std::atomic<int> done_chunks_{0};                 // chunks finished
+    std::atomic<int> left1_[kMaxJobs] = {};           // a job's gate / up chunks not finished
+    std::atomic<int> sleepers_{0};
 };
 
 /// out[r - r0] = W[r] . x for rows r0 .. r1 - 1 of an NVFP4 matrix (rows of K values, K % 64 == 0).
