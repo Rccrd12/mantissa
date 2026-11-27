@@ -7127,13 +7127,27 @@ int main(int argc, char** argv) {
         // request's prompt (before its generation): an agent's next turn usually agrees with the last one up to
         // there and no further (the model's own reply comes back re-rendered, its thinking dropped), so the state
         // goes back to that point instead of the start. Full-layer KV needs nothing: positions rewrite cleanly.
+        // Beside them, a prefix snapshot: the state where a request parted from the one before it after a long
+        // shared start (a new chat after another: the same system prompt and tools, then another question).  The
+        // next chat goes on from there instead of reading the shared start again.  It keeps its tokens: it is good
+        // for a request that starts with them while the live history has them too (the full layers' KV rows).
         struct Snap {
             int pos = -1;
             std::vector<float*> h;   // [layer * 4 + conv]
             std::vector<std::vector<uint8_t>> kv_k, kv_v;
+            bool prefix = false;
+            std::vector<int> toks;        // (a prefix snapshot's tokens and their picture hashes)
+            std::vector<uint64_t> tsig;
         };
         const size_t kv_elem_b = g_kv_fp8 ? 1 : 2;
-        std::vector<Snap> snaps(8);
+        constexpr int kEndSnaps = 8, kPrefixSnaps = 2;
+        constexpr int kPrefixLeast = 512;   // (a shared start this much past the state's: worth a snapshot)
+        std::vector<Snap> snaps(kEndSnaps + kPrefixSnaps);
+        for (int i = kEndSnaps; i < kEndSnaps + kPrefixSnaps; ++i) snaps[i].prefix = true;
+        int psnap_next = 0;
+        // (the role token of a user message, where a request's own part starts: Inkling 2's <|message_user|>)
+        const int snap_token = getenv("IK2_SNAP_TOKEN") ? std::atoi(getenv("IK2_SNAP_TOKEN"))
+                               : (c.n_pass > 1 && c.n_vocab == 200058) ? 200000 : -1;
         for (auto& sn : snaps) {
             sn.kv_k.resize(M.V.size());
             sn.kv_v.resize(M.V.size());
@@ -7187,7 +7201,8 @@ int main(int argc, char** argv) {
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
         };
         auto reset = [&]() {
-            for (auto& sn : snaps) sn.pos = -1;
+            for (auto& sn : snaps)
+                if (!sn.prefix) sn.pos = -1;
             for (int vis = 0; vis < (int) M.V.size(); ++vis) {
                 Layer& Ly = bind_visit(M, vis);
                 use_dev(Ly.dev);
@@ -7335,9 +7350,10 @@ int main(int argc, char** argv) {
             const double t0 = now();
             const int pos = (int) p.ids.size();
             const size_t row_b = (size_t) KD * kv_elem_b, cc[4] = {KD, KD, C, C};
-            for (auto& sn : snaps) sn.pos = -1;   // (they were the other conversation's)
+            for (auto& sn : snaps)
+                if (!sn.prefix) sn.pos = -1;   // (they were the other conversation's; a prefix one checks its tokens)
             Snap& sn = snaps[snap_next];
-            snap_next = (snap_next + 1) % (int) snaps.size();
+            snap_next = (snap_next + 1) % kEndSnaps;
             for (int v = 0; v < (int) M.V.size(); ++v) {
                 Layer& Ly = bind_visit(M, v);
                 use_dev(Ly.dev);
@@ -7502,15 +7518,22 @@ int main(int argc, char** argv) {
             size_t L = 0;   // (a picture's position is the same only with the same rows: its hash beside its token)
             auto hsig = [&](size_t i) { return i < hist_sig.size() ? hist_sig[i] : (uint64_t) 0; };
             while (L < hist.size() && L < ids.size() && hist[L] == ids[L] && hsig(L) == sig[L]) ++L;
+            const size_t common0 = L;   // (the start this request shares with the live history)
+            auto usable = [&](const Snap& sn, size_t upto) {
+                if (sn.pos < 0 || sn.pos > (int) upto || sn.pos >= (int) ids.size()) return false;
+                if (!sn.prefix) return true;
+                return std::equal(sn.toks.begin(), sn.toks.end(), ids.begin()) &&
+                       std::equal(sn.tsig.begin(), sn.tsig.end(), sig.begin());
+            };
             if (park_on && (hist.size() >= (size_t) kParkLeast || !parks.empty())) {
                 int live = 0;   // what the state held gives this request (as below: L, or a snapshot at or before it)
                 if (L == hist.size() && (L < ids.size() || !last.empty())) live = (int) L;
                 else
                     for (auto& sn : snaps)
-                        if (sn.pos >= 0 && sn.pos <= (int) L && sn.pos < (int) ids.size()) live = std::max(live, sn.pos);
+                        if (usable(sn, L)) live = std::max(live, sn.pos);
                 int top = -1;   // the held conversation's latest snapshot: what parking it keeps
                 for (int i = 0; i < (int) snaps.size(); ++i)
-                    if (snaps[i].pos >= 0 && (top < 0 || snaps[i].pos > snaps[top].pos)) top = i;
+                    if (!snaps[i].prefix && snaps[i].pos >= 0 && (top < 0 || snaps[i].pos > snaps[top].pos)) top = i;
                 Park* back = nullptr;   // the parked conversation this request goes on from the furthest
                 for (auto& p : parks)
                     if (p->ids.size() < ids.size() && (int) p->ids.size() > live + kParkGain &&
@@ -7528,8 +7551,7 @@ int main(int argc, char** argv) {
                 // its position's state follows from a prefix the request does not share)
                 int best = -1;
                 for (int i = 0; i < (int) snaps.size(); ++i)
-                    if (snaps[i].pos >= 0 && snaps[i].pos <= (int) L && snaps[i].pos < (int) ids.size() &&
-                        (best < 0 || snaps[i].pos > snaps[best].pos))
+                    if (usable(snaps[i], L) && (best < 0 || snaps[i].pos > snaps[best].pos))
                         best = i;
                 if (L == hist.size() && L == ids.size() && !last.empty()) {
                     // (the same tokens again: the last logits answer)
@@ -7537,7 +7559,7 @@ int main(int argc, char** argv) {
                     const int sp = snaps[best].pos;
                     snap_copy(snaps[best], false);
                     for (auto& sn : snaps)
-                        if (sn.pos > sp) sn.pos = -1;
+                        if (!sn.prefix && sn.pos > sp) sn.pos = -1;
                     hist.resize(sp);
                     if (hist_sig.size() > (size_t) sp) hist_sig.resize(sp);
                     last.clear();
@@ -7547,6 +7569,17 @@ int main(int argc, char** argv) {
                 }
             }
             const int cached = (int) L;
+            // the point this request parts from the last one, after a long shared start: a prefix snapshot there
+            int split = 0;
+            if (common0 >= (size_t) cached + kPrefixLeast && common0 < ids.size()) split = (int) common0;
+            // ... or, the first time, where the last user message starts (its role token: Inkling 2's
+            // <|message_user|>, IK2_SNAP_TOKEN): a new chat shares the system prompt and the tools before it
+            if (!split && snap_token >= 0)
+                for (size_t q = ids.size(); q-- > (size_t) cached + kPrefixLeast;)
+                    if (ids[q] == snap_token) {
+                        split = (int) q;
+                        break;
+                    }
             const double t0 = now();
             const uint64_t miss0 = dev_cache(0).misses, bytes0 = dev_cache(0).bytes_up;
             for (auto& v : g_cnt_hist) v = 0;
@@ -7581,17 +7614,37 @@ int main(int argc, char** argv) {
                 } else {
                     ChunkLend cl;   // (a long prompt in bigger chunks, their scratch lent by the expert cache)
                     const int ch = drafter ? chunk : chunk_lend_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - L), cl);
-                    for (size_t p0 = L; p0 < ids.size(); p0 += ch) {
+                    for (size_t p0 = L, n = 0; p0 < ids.size(); p0 += n) {
                         if (g_cancel) {   // (a prompt half run: nothing of it is kept)
                             cancelled = true;
                             break;
                         }
-                        const int n = (int) std::min<size_t>(ch, ids.size() - p0);
+                        n = std::min<size_t>(ch, ids.size() - p0);
+                        if (split > (int) p0 && split < (int) (p0 + n)) n = (size_t) split - p0;
                         const bool last_c = p0 + n == ids.size();
                         std::vector<float> lo;
                         forward(M, ids.data() + p0, n, (int) p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
                                 std::string(), lo, nullptr, t_exp);
+                        if (last_c && getenv("IK2_PROMPT_HASH") && lo.size() >= (size_t) c.n_vocab) {
+                            // (the prompt's last logits as a hash, appended to that file: two ways of reaching a
+                            //  state told apart)
+                            const float* row = lo.data() + lo.size() - c.n_vocab;
+                            uint64_t hsh = 1469598103934665603ull;
+                            for (int v = 0; v < c.n_vocab; ++v) hsh = (hsh ^ ((const uint32_t*) row)[v]) * 1099511628211ull;
+                            if (FILE* f = std::fopen(getenv("IK2_PROMPT_HASH"), "a")) {
+                                std::fprintf(f, "%zu tokens, from %d: %016llx\n", ids.size(), cached, (unsigned long long) hsh);
+                                std::fclose(f);
+                            }
+                        }
                         if (last_c) last = std::move(lo);
+                        if (split > 0 && (int) (p0 + n) == split) {   // (the shared start's state, for the next chat)
+                            Snap& ps = snaps[kEndSnaps + psnap_next];
+                            psnap_next = (psnap_next + 1) % kPrefixSnaps;
+                            ps.pos = split;
+                            ps.toks.assign(ids.begin(), ids.begin() + split);
+                            ps.tsig.assign(sig.begin(), sig.begin() + split);
+                            snap_copy(ps, true);
+                        }
                         if (drafter) {   // (the drafter's context for these positions, from their taps)
                             ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, (int) p0);
                             if (last_c) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
@@ -7618,7 +7671,7 @@ int main(int argc, char** argv) {
                 hist = ids;
                 hist_sig = sig;
                 Snap& sn = snaps[snap_next];
-                snap_next = (snap_next + 1) % (int) snaps.size();
+                snap_next = (snap_next + 1) % kEndSnaps;
                 sn.pos = (int) hist.size();
                 snap_copy(sn, true);
             }
