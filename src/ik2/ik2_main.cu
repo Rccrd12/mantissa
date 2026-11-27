@@ -4685,6 +4685,125 @@ void big_end(Work& W, ExpertCache& EC, BigScratch& bs) {
     bs.pool = -1;
 }
 
+// ---- A prompt in bigger chunks on forward()'s path (a looped model's prompts, which forward_prefill_sup does not
+// take): the chunk's scratch lent by the expert cache.  Every expert not in VRAM streams in once a chunk, so with
+// 512-token chunks a 5,500-token prompt moved ~260 GB over PCIe (234 tok/s on an RTX 5070 Laptop, 8 GB); 2048-token
+// chunks move a quarter of it (608 tok/s).  A static 2048-token scratch takes ~0.5 GB from the decode's cache for
+// good (at 64K: 657 slots to 511, 36 to 32 tok/s), so the cache lends it for the prompt and has it back afterwards,
+// as big_begin does for forward_prefill_sup.  IK2_LEND_CHUNK: the lent chunk's tokens (default 2048, 0: off).
+int g_lend_chunk = 2048;
+struct ChunkLend {
+    int pool = -1, Tm = 0;
+    size_t gu32_bytes = 0, blk_ld = 0;
+    std::vector<std::pair<void**, void*>> saved;
+};
+// The scratch of a Tm-token chunk, as the work buffers' set-up sizes it (T_sup 0, one GPU): its bytes, and with base
+// the buffers pointed into it (the old pointers kept in saved).
+size_t chunk_carve(const Config& c, size_t lg_cap, int Tm_, Work* W, uint8_t* base,
+                   std::vector<std::pair<void**, void*>>* saved, size_t* gu32_bytes) {
+    const size_t C = c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D, F = c.F, E = c.E;
+    const size_t Tm = Tm_, S = Tm * c.K, T64 = std::max<size_t>(64, Tm);
+    size_t off = 0;
+    auto take = [&](auto*& field, size_t bytes) {
+        if (W && base) {
+            saved->push_back({(void**) &field, (void*) field});
+            field = (std::remove_reference_t<decltype(field)>) (base + off);
+        }
+        off += (bytes + 255) / 256 * 256;
+    };
+    Work dummy;
+    Work& w = W ? *W : dummy;
+    take(w.h, Tm * C * 4), take(w.r, Tm * C * 4), take(w.tmp, Tm * C * 4);
+    take(w.res, Tm * C * 4), take(w.a, Tm * C * 4), take(w.xq, Tm * C * 4), take(w.xk, Tm * C * 4);
+    take(w.xv, Tm * C * 4);
+    take(w.q, Tm * HD * 4), take(w.gate, Tm * HD * 4), take(w.o, Tm * HD * 4);
+    take(w.kk, Tm * KD * 4), take(w.vv, Tm * KD * 4), take(w.kconv, Tm * KD * 4), take(w.vconv, Tm * KD * 4);
+    take(w.rr, Tm * c.H * c.d_rel * 4), take(w.sink, Tm * c.H * 4);
+    take(w.dyn, 2 * Tm * c.KV * 4 * 4);
+    take(w.blocks, (size_t) (c.n_layer / c.block + 1) * Tm * C * 4);
+    take(w.x16, Tm * std::max(C, HD) * 2), take(w.xk16, Tm * C * 2), take(w.xv16, Tm * C * 2);
+    take(w.pos, Tm * 4);
+    take(w.rlog, Tm * E * 4), take(w.route_d, S * 2 * 4);
+    take(w.ex16, Tm * C * 2);
+    take(w.h16, T64 * F * 2);
+    const size_t gub = 4 * std::max({S * 2 * F,
+                                     Tm * std::max<size_t>(2 * HD + 2 * KD + (size_t) c.H * c.d_rel + c.H,
+                                                           (2 * HD + (size_t) c.H * c.d_rel + c.H) + 2 * (KD + (size_t) c.KV * 4)),
+                                     Tm * 2 * F, (lg_cap + 1) / 2});
+    take(w.gu32, gub);
+    if (W && base) {   // (qkv and lg16 share gu32, as the set-up has them)
+        saved->push_back({(void**) &w.qkv, (void*) w.qkv});
+        saved->push_back({(void**) &w.lg16, (void*) w.lg16});
+        w.qkv = w.gu32, w.lg16 = (uint16_t*) w.gu32;
+        *gu32_bytes = gub;
+    }
+    take(w.y32, T64 * C * 4);
+    take(w.wtr, S * 4), take(w.sg, S * 4), take(w.su, S * 4), take(w.wt, S * 4);
+    take(w.gidx, S * 4), take(w.inv, S * 4);
+    take(w.blob, S * sizeof(void*)), take(w.tok, S * 4);
+    take(w.argmax_d, Tm * 4);
+    if (c.n_pass > 1) {
+        const size_t n_core = c.core1 - c.core0;
+        take(w.lp_pre, Tm * C * 4);
+        take(w.lp_bank, (n_core / c.block) * Tm * C * 4);
+        take(w.lp_msg, 4 * Tm * C * 4);
+        take(w.lp_in, 3 * Tm * C * 4);
+        take(w.lp_g, 3 * Tm * (2 * (size_t) c.rank + 2) * 4);
+        take(w.lp_a, 3 * Tm * (size_t) c.rank * 4);
+        take(w.lp_f, 2 * Tm * C * 4);
+    }
+    return off;
+}
+// The chunk a prompt of n new tokens runs in: W.Tm, or a bigger one with a lent scratch (chunk_lend_end gives it back).
+int chunk_lend_begin(const Model& M, Work& W, ExpertCache& EC, int n, ChunkLend& cl) {
+    cl.pool = -1;
+    if (g_lend_chunk <= W.Tm || n <= W.Tm || W.T_sup > 0 || dual() || g_taps || W.T_host < g_lend_chunk) return W.Tm;
+    const Config& c = M.c;
+    int p = -1;
+    size_t most = 0;
+    for (size_t i = 0; i < EC.pools.size(); ++i) {
+        const size_t b = (size_t) EC.pools[i].n_active * EC.pools[i].slot_bytes;
+        if (b > most) most = b, p = (int) i;
+    }
+    if (p < 0) return W.Tm;
+    const auto& P = EC.pools[p];
+    const int k_max = P.n_active - (2 * c.E + 80);   // (prefetch_layer still needs two layers' slots)
+    if (k_max <= 0) return W.Tm;
+    const size_t avail = (size_t) k_max * P.slot_bytes;
+    // (the passes even: 5,500 tokens as 3 of 1,834, not 2048 + 2048 + 1,404 - the same streaming, less scratch)
+    int T = std::min(g_lend_chunk, n);
+    const int passes = (n + T - 1) / T;
+    T = (n + passes - 1) / passes;
+    while (T > W.Tm && chunk_carve(c, W.lg_cap, T, nullptr, nullptr, nullptr, nullptr) > avail) T -= 128;
+    if (T <= W.Tm) return W.Tm;
+    const size_t bytes = chunk_carve(c, W.lg_cap, T, nullptr, nullptr, nullptr, nullptr);
+    const int k = (int) ((bytes + P.slot_bytes - 1) / P.slot_bytes);
+    CU(cudaStreamSynchronize(g_cs));
+    if (g_ls) CU(cudaStreamSynchronize(g_ls));
+    CU(cudaStreamSynchronize(g_s));
+    g_seq_done = g_seq_next - 1;
+    if (!g_tg.dirty) tg_release();   // (the token graph's reserve back in the cache first: it may sit in the lent slots)
+    g_tg.dirty = true;
+    uint8_t* base = EC.lend(p, k);
+    if (!base) return W.Tm;
+    cl.saved.clear();
+    cl.Tm = W.Tm, cl.gu32_bytes = W.gu32_bytes, cl.blk_ld = W.blk_ld;
+    chunk_carve(c, W.lg_cap, T, &W, base, &cl.saved, &W.gu32_bytes);
+    W.Tm = T, W.blk_ld = (size_t) T;
+    cl.pool = p;
+    return T;
+}
+void chunk_lend_end(Work& W, ExpertCache& EC, ChunkLend& cl) {
+    if (cl.pool < 0) return;
+    CU(cudaStreamSynchronize(g_cs));
+    if (g_ls) CU(cudaStreamSynchronize(g_ls));
+    CU(cudaStreamSynchronize(g_s));
+    for (auto it = cl.saved.rbegin(); it != cl.saved.rend(); ++it) *it->first = it->second;
+    W.Tm = cl.Tm, W.gu32_bytes = cl.gu32_bytes, W.blk_ld = cl.blk_ld;
+    EC.give_back(cl.pool);
+    cl.pool = -1;
+}
+
 // Sweeps each layer once across up to W.T_sup tokens (sub-chunked attention for KV/attention scratch, then one combined MoE pass).
 void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chunk, OutMode out_mode,
                          std::vector<float>& logits_out, std::vector<int>* argmax_out, double& t_exp, int slot = 0) {
@@ -5035,6 +5154,7 @@ void embed_row(Model& M, int t, float* raw, float* out) {
 int main(int argc, char** argv) {
     std::string model, toks, dump, draft_path;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
+    int kv_chunk = 0;   // (the tokens a chunk the sliding layers' KV rings hold beside their window: chunk, or a lent one)
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     double cache_gb = 60;
@@ -5172,6 +5292,11 @@ int main(int argc, char** argv) {
         // if (n_gpu != 1) die("a looped model: one GPU so far (--gpus 1)");
         if (!draft_path.empty() && (c.C != 2304 || c.n_visit != 48)) die("--draft: a looped model other than Inkling-2-Mini");
     }
+    // a looped model's prompt in lent chunks (chunk_lend_begin): one GPU, one sequence, no drafter.  A sliding layer's
+    // ring holds its window and a chunk's tokens, so it is sized for the lent chunk (2048: +0.11 GiB at 64K, FP8)
+    if (getenv("IK2_LEND_CHUNK")) g_lend_chunk = std::max(0, std::atoi(getenv("IK2_LEND_CHUNK")));
+    if (c.n_pass <= 1 || !draft_path.empty() || n_gpu != 1 || g_parallel != 1) g_lend_chunk = 0;
+    kv_chunk = std::max(chunk, g_lend_chunk);
     if (getenv("IK2_POP_OUT")) g_pop.assign((size_t) c.n_layer * c.E, 0), g_pop_E = c.E;
     g_tp_F = c.F, g_tp_C = c.C;
     if (n_gpu == 2 && getenv("IK2_EP") && std::atoi(getenv("IK2_EP"))) {
@@ -5302,7 +5427,7 @@ int main(int argc, char** argv) {
             ? (size_t) ((ctx + k::kKvPageSize - 1) / k::kKvPageSize) * k::kKvPageSize
             : (size_t) ctx;
         for (int l = 0; l < c.n_layer; ++l) {
-            const size_t cap = c.sliding[l] ? (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : global_cap;
+            const size_t cap = c.sliding[l] ? (size_t) std::min(ctx, c.window + std::max(kv_chunk, ik2::draft::kBlock)) : global_cap;
             const size_t mult = c.sliding[l] ? (size_t) g_parallel : 1;
             if (!g_kv_managed || c.sliding[l])
                 kv_b += mult * (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * cap * c.KV * c.D * (g_kv_fp8 ? 1 : 2) * 2;
@@ -5331,7 +5456,7 @@ int main(int argc, char** argv) {
             if (g_kv_managed && !c.sliding[l]) continue;
             const size_t visit = (size_t) (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * c.KV * c.D * (g_kv_fp8 ? 1 : 2) * 2;
             if (c.sliding[l])
-                kv_fixed += (size_t) g_parallel * visit * (size_t) std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock));
+                kv_fixed += (size_t) g_parallel * visit * (size_t) std::min(ctx, c.window + std::max(kv_chunk, ik2::draft::kBlock));
             else kv_tok += visit;
         }
         size_t par_fixed = 0;   // (--parallel > 1: extra slots' conv histories and multi-slot CUDA graphs)
@@ -5590,7 +5715,7 @@ int main(int argc, char** argv) {
         else Vi.l = v - (c.n_pass - 1) * n_core;
         const Layer& Ly = M.L[Vi.l];
         use_dev(Ly.dev);
-        Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock))
+        Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(kv_chunk, ik2::draft::kBlock))
                                : (g_parallel > 1 ? g_kv_total_pages * k::kKvPageSize : ctx);
         const size_t kv_rows = Ly.sliding ? (size_t) g_parallel * Vi.kv_cap : (size_t) Vi.kv_cap;
         if (g_kv_fp8) {
@@ -5945,7 +6070,10 @@ int main(int argc, char** argv) {
         W.pack_d[i] = work_alloc<uint8_t>(8192);
         if (g_pool) CU(cudaHostAlloc(&W.y_h[i], (size_t) 64 * C * 4, cudaHostAllocPortable));
     }
-    W.T_host = (int) std::max<size_t>(T_buf, W.T_sup > 0 ? (size_t) ctx : 0);   // (a lent scratch can take up to ctx)
+    if (W.T_sup > 0 || dual() || g_taps || g_lend_chunk <= (int) Tm) g_lend_chunk = 0;
+    else g_lend_chunk = std::min(g_lend_chunk, ctx);
+    // (a lent scratch can take up to ctx tokens a pass; a lent chunk up to g_lend_chunk)
+    W.T_host = (int) std::max<size_t>({T_buf, W.T_sup > 0 ? (size_t) ctx : 0, (size_t) g_lend_chunk});
     const size_t S_host = (size_t) W.T_host * c.K;
     for (int i = 0; i < 2; ++i) {
         CU(cudaHostAlloc(&W.gidx_h[i], S_host * 4, cudaHostAllocPortable));
@@ -5956,11 +6084,11 @@ int main(int argc, char** argv) {
         CU(cudaHostAlloc(&W.wtr_h[i], S_host * 4, cudaHostAllocPortable));
     }
     CU(cudaHostAlloc(&W.x_h, (size_t) 8 * C * 4, cudaHostAllocPortable));
-    CU(cudaHostAlloc(&W.emb_h, Tm * C * 4, cudaHostAllocPortable));
+    CU(cudaHostAlloc(&W.emb_h, (size_t) W.T_host * C * 4, cudaHostAllocPortable));   // (Tm, or a lent chunk's)
     CU(cudaHostAlloc(&W.pos_h, (size_t) W.T_host * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&W.route_h, S_host * 8, cudaHostAllocPortable));
     W.argmax_d = work_alloc<int>(Tm);
-    CU(cudaHostAlloc(&W.argmax_h, Tm * 4, cudaHostAllocPortable));
+    CU(cudaHostAlloc(&W.argmax_h, (size_t) W.T_host * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&W.logits_h, (size_t) c.n_rows * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&W.cand_h, (size_t) (2 + 2 * kCandCap) * 4, cudaHostAllocPortable));
     {   // (IK2_RG_SLOTS: the slots - tokens x picks - up to which a prompt's experts go by groups; 0: never)
@@ -7451,12 +7579,14 @@ int main(int argc, char** argv) {
                     }
                     big_end(g_dev[0].W, dev_cache(0), bs);
                 } else {
-                    for (size_t p0 = L; p0 < ids.size(); p0 += chunk) {
+                    ChunkLend cl;   // (a long prompt in bigger chunks, their scratch lent by the expert cache)
+                    const int ch = drafter ? chunk : chunk_lend_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - L), cl);
+                    for (size_t p0 = L; p0 < ids.size(); p0 += ch) {
                         if (g_cancel) {   // (a prompt half run: nothing of it is kept)
                             cancelled = true;
                             break;
                         }
-                        const int n = (int) std::min<size_t>(chunk, ids.size() - p0);
+                        const int n = (int) std::min<size_t>(ch, ids.size() - p0);
                         const bool last_c = p0 + n == ids.size();
                         std::vector<float> lo;
                         forward(M, ids.data() + p0, n, (int) p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
@@ -7473,6 +7603,7 @@ int main(int argc, char** argv) {
                             std::fflush(stdout);
                         }
                     }
+                    chunk_lend_end(g_dev[0].W, dev_cache(0), cl);
                 }
             }
             if (cancelled) {
@@ -7698,20 +7829,34 @@ int main(int argc, char** argv) {
         }
         big_end(g_dev[0].W, dev_cache(0), bs);
     } else {
-        for (int p0 = 0; p0 < (int) prompt.size(); p0 += chunk) {
-            const int n = std::min(chunk, (int) prompt.size() - p0);
+        ChunkLend cl;
+        const int ch = (!drafter && !all) ? chunk_lend_begin(M, g_dev[0].W, dev_cache(0), (int) prompt.size(), cl) : chunk;
+        if (ch != chunk)
+            std::printf("prompt chunks of %d tokens (scratch lent by the expert cache: pool %d keeps %d slots)\n", ch,
+                        cl.pool, dev_cache(0).pools[cl.pool].n_active);
+        for (int p0 = 0; p0 < (int) prompt.size(); p0 += ch) {
+            const int n = std::min(ch, (int) prompt.size() - p0);
             const bool last = p0 + n == (int) prompt.size();
-            const OutMode om = all ? OutMode::kLogits : (!last ? OutMode::kNone : ((gen > 0 || drafter) ? OutMode::kArgmax : OutMode::kNone));
+            // (IK2_PROMPT_HASH: the prompt's last logits as a hash, to tell two ways of running a prompt apart)
+            static const bool phash = getenv("IK2_PROMPT_HASH") != nullptr;
+            const OutMode om = all ? OutMode::kLogits : (!last ? OutMode::kNone : (phash ? OutMode::kLogits : (gen > 0 || drafter) ? OutMode::kArgmax : OutMode::kNone));
             std::vector<float> lo;
             std::vector<int> ag;
             forward(M, prompt.data() + p0, n, p0, all, om, all ? dump : std::string(), lo, &ag, t_exp);
             if (all) logits.insert(logits.end(), lo.begin(), lo.end());
-            else if (last && !ag.empty()) first_best = ag[0];
+            else if (last && phash && !lo.empty()) {
+                const float* row = lo.data() + lo.size() - c.n_vocab;
+                uint64_t hsh = 1469598103934665603ull;
+                for (int v = 0; v < c.n_vocab; ++v) hsh = (hsh ^ ((const uint32_t*) row)[v]) * 1099511628211ull;
+                first_best = (int) (std::max_element(row, row + c.n_vocab) - row);
+                std::printf("prompt logits hash %016llx, argmax %d\n", (unsigned long long) hsh, first_best);
+            } else if (last && !ag.empty()) first_best = ag[0];
             if (drafter) {
                 ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, p0);
                 if (last) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
             }
         }
+        chunk_lend_end(g_dev[0].W, dev_cache(0), cl);
     }
     const double prompt_s = now() - tp;
     std::printf("prompt: %zu tokens in %.2f s (%.1f tok/s); experts %.2f s of it, uploads %.2f s; cache %llu hits, "
