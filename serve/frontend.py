@@ -1373,6 +1373,15 @@ class InklingRewriter:
 
     MARKS = (INK_THINK, INK_TEXT, INK_CALL, INK_MODEL, INK_END, INK_EOS) + INK_OTHER_TEXT
 
+    # A long call goes out as it is written: past STREAM_AFTER characters of a body in the usual shape
+    # ({"name": "..", "args": {..), its name and then its arguments piece by piece (string values as the model writes
+    # them, JSON-quoted, OutputParser's DeepSeek path), so a client sees a file the model writes into write_file grow
+    # instead of nothing for minutes.  A shorter call, or one in another shape, still goes out whole at its end (a
+    # malformed one as its text).
+    STREAM_AFTER = 1024
+    _STRICT_HEAD = re.compile(r'\s*\{\s*"name"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"args"\s*:\s*\{')
+    _KEY = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
     def __init__(self, thinking: bool = True):
         self.buf = ""
         self.mode = "lead"           # lead (before any segment) | think | text | name | call | between
@@ -1380,6 +1389,13 @@ class InklingRewriter:
         self.name = ""
         self.body = ""
         self.repaired = 0            # calls read from the loose shapes (_loose)
+        self._stream_reset()
+
+    def _stream_reset(self):
+        # the call being streamed: None (not yet, or a short one), "whole" (another shape: at its end), else where the
+        # reading of its arguments is - key, colon, value, str (inside a string value), raw (another value), after
+        # (the arguments closed), bad (they went wrong half-way: closed as they stand at the end)
+        self.sstate, self.spos, self.skey, self.sesc, self.sraw = None, 0, "", False, 0
 
     def feed(self, text: str) -> str:
         self.buf += text
@@ -1404,7 +1420,14 @@ class InklingRewriter:
             return ""
         if self.mode == "call":
             self.body += s
-            return ""
+            if self.sstate is None and len(self.body) >= self.STREAM_AFTER:
+                m = self._STRICT_HEAD.match(self.body)
+                if m is None:
+                    self.sstate = "whole"
+                    return ""
+                self.sstate, self.spos = "key", m.end()
+                return self._close() + CALL_START + json.loads('"' + m.group(1) + '"') + self._stream_more()
+            return self._stream_more() if self.sstate not in (None, "whole") else ""
         if self.mode == "lead":      # (no segment opened: a model that answers plainly)
             self.mode = "text" if s.strip() else "lead"
             return (self._close() + s) if self.mode == "text" else ""
@@ -1431,8 +1454,9 @@ class InklingRewriter:
             return ""
         if m == INK_CALL:
             self.mode, self.body = "call", ""
+            self._stream_reset()
             return ""
-        out = self._call() if self.mode == "call" else ""
+        out = self._end_call() if self.mode == "call" else ""
         self.mode = "between"          # <|end_message|> / the end of sampling: the segment is over
         return out
 
@@ -1442,9 +1466,86 @@ class InklingRewriter:
         rest, self.buf = self.buf, ""
         out = self._text(rest)
         if self.mode == "call":
-            out += self._call()
+            out += self._end_call()
             self.mode = "between"
         return out
+
+    def _end_call(self) -> str:
+        """The call's end (its <|end_message|>, or the answer's): a streamed one closed, else the whole call."""
+        if self.sstate in (None, "whole"):
+            return self._call()
+        out = self._stream_more()
+        if self.sstate == "str":          # (cut off inside a string value: closed where it stands)
+            out += '"' + ARG_VAL_END
+        elif self.sstate == "raw":
+            out += json.dumps(self.body[self.sraw:].strip()).replace("<", "\\u003c") + ARG_VAL_END
+        self._stream_reset()
+        return out + CALL_END
+
+    def _stream_more(self) -> str:
+        """What more of a streamed call's arguments the body now holds, in OutputParser's GLM form with JSON values."""
+        out, b = [], self.body
+        while self.sstate not in ("after", "bad"):
+            while self.spos < len(b) and b[self.spos] in " \t\r\n" and self.sstate != "str":
+                self.spos += 1
+            if self.spos >= len(b):
+                break
+            c = b[self.spos]
+            if self.sstate == "key":
+                if c == ",":
+                    self.spos += 1
+                elif c == "}":
+                    self.spos += 1
+                    self.sstate = "after"
+                elif c == '"':
+                    m = self._KEY.match(b, self.spos)
+                    if m is None:
+                        break             # (the key still arriving)
+                    self.skey, self.spos, self.sstate = json.loads(m.group(0)), m.end(), "colon"
+                else:
+                    self.sstate = "bad"
+            elif self.sstate == "colon":
+                if c != ":":
+                    self.sstate = "bad"
+                    break
+                self.spos += 1
+                self.sstate = "value"
+            elif self.sstate == "value":
+                out.append(ARG_KEY + self.skey + ARG_KEY_END + ARG_VAL)
+                if c == '"':
+                    out.append('"')
+                    self.spos += 1
+                    self.sstate, self.sesc = "str", False
+                else:
+                    self.sstate, self.sraw = "raw", self.spos
+            elif self.sstate == "str":
+                start, i = self.spos, self.spos
+                while i < len(b):
+                    ch = b[i]
+                    if self.sesc:
+                        self.sesc = False
+                    elif ch == "\\":
+                        self.sesc = True
+                    elif ch == '"':
+                        break
+                    i += 1
+                out.append(b[start:i].replace("<", "\\u003c"))   # ("<" stands only in strings: no tag in the value)
+                self.spos = i
+                if i >= len(b):
+                    break                 # (the string goes on)
+                out.append('"' + ARG_VAL_END)
+                self.spos += 1
+                self.sstate = "key"
+            elif self.sstate == "raw":
+                try:
+                    _, end = json.JSONDecoder().raw_decode(b, self.sraw)
+                except ValueError:
+                    break                 # (not whole yet)
+                if end >= len(b):
+                    break                 # (a number may still go on)
+                out.append(b[self.sraw:end].replace("<", "\\u003c") + ARG_VAL_END)
+                self.spos, self.sstate = end, "key"
+        return "".join(out)
 
     # The call's JSON as Inkling-2-Mini sometimes writes it: {"name":"read_file"args":{...}} - the comma and the quote
     # before "args" left out (its own top pick there on some prompts, llama.cpp's too: llama.cpp's chat endpoint hides
