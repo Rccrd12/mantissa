@@ -165,7 +165,7 @@ Decode slows down with depth for a physical reason. 8 of the 48 layer visits att
 
 | Setting | What it does |
 |---|---|
-| `IK2_ROOM_MIB=256` | The VRAM left free beside the cache: 256 MiB instead of 2 GiB |
+| `IK2_ROOM_MIB=auto` | The VRAM left free beside the cache: 256 MiB instead of 2 GiB, or 768 MiB (`IK2_ROOM_DISPLAY_MIB`) when a monitor is on the GPU. The desktop on that monitor takes more VRAM after the cache is sized, and Windows then moves part of the engine's VRAM into host memory without a word: 9 to 22 tok/s instead of 42 on an RTX 5070 Laptop (Core Ultra 9 285H) with a 4K monitor on its HDMI port. A number sets the margin itself |
 | `IK2_DENSE=q8` | The dense weights as the GGUF's Q8_0 blocks: half the VRAM of the FP16 copy, which leaves more room for the cache |
 | `IK2_UP_MS=5` | A copy over PCIe priced so high that the CPU computes every miss. A narrow link stalls the GPU on each copy |
 | `IK2_CPU_Q8=1` | The CPU computes the Q8_0 experts of layers 20 to 23 too. Without it, a miss there waits for an 8 MB copy |

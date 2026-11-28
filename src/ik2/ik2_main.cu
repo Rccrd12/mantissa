@@ -40,6 +40,7 @@
 #endif
 #include <windows.h>
 #else
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -140,6 +141,45 @@ void note(const std::string& m) {
 }
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+// Whether a monitor is on CUDA device d: NVML's "display active", the library loaded at run time (no link to it; a
+// host without it - AMD, no driver's NVML - answers -1).  1: yes, 0: no, -1: not known.
+int display_active(int d) {
+    char bus[32] = {};
+    if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, d) != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+#ifdef _WIN32
+    HMODULE lib = LoadLibraryA("nvml.dll");
+    if (!lib) return -1;
+    auto sym = [&](const char* n) { return (void*) GetProcAddress(lib, n); };
+#else
+    void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return -1;
+    auto sym = [&](const char* n) { return dlsym(lib, n); };
+#endif
+    using init_t = int (*)();                       // (nvmlReturn_t: 0 is NVML_SUCCESS)
+    using by_bus_t = int (*)(const char*, void**);  // (nvmlDevice_t is a pointer)
+    using active_t = int (*)(void*, int*);          // (nvmlEnableState_t: 1 enabled)
+    const auto init = (init_t) sym("nvmlInit_v2");
+    const auto shut = (init_t) sym("nvmlShutdown");
+    const auto by_bus = (by_bus_t) sym("nvmlDeviceGetHandleByPciBusId_v2");
+    const auto active = (active_t) sym("nvmlDeviceGetDisplayActive");
+    int r = -1;
+    if (init && shut && by_bus && active && init() == 0) {
+        void* h = nullptr;
+        int on = 0;
+        if (by_bus(bus, &h) == 0 && active(h, &on) == 0) r = on ? 1 : 0;
+        shut();
+    }
+#ifdef _WIN32
+    FreeLibrary(lib);
+#else
+    dlclose(lib);
+#endif
+    return r;
+}
 
 // ---- the files
 
@@ -6302,9 +6342,24 @@ int main(int argc, char** argv) {
     // (what is left free: 2 GiB beside a cache that streams experts in and out; a quarter of one when every expert
     //  stays in VRAM - nothing more is allocated but a token's graph)
     // (IK2_ROOM_MIB overrides the streaming reserve: an 8 GB card has no 2 GiB to spare beside the cache)
-    const size_t room = getenv("IK2_ROOM_MIB") ? (size_t) std::max(0, atoi(getenv("IK2_ROOM_MIB"))) << 20
-                        : g_fast_want         ? (size_t) 256 << 20
-                                              : (size_t) 2 << 30;
+    // (IK2_ROOM_MIB=auto: 256 MiB, or IK2_ROOM_DISPLAY_MIB - 768 - when a monitor is on this GPU.  The desktop
+    //  takes more VRAM after the cache is sized - windows opened or moved onto that monitor - and Windows then moves
+    //  some of the engine's VRAM into host memory, without a word: 9-22 tok/s instead of 42 on an RTX 5070 Laptop
+    //  with a 4K monitor on its HDMI port, every start the same with the laptop's screen alone)
+    const char* room_env = getenv("IK2_ROOM_MIB");
+    size_t room;
+    if (room_env && !std::strcmp(room_env, "auto")) {
+        const int disp = display_active(d);
+        const int mib = disp == 1 ? (getenv("IK2_ROOM_DISPLAY_MIB") ? std::max(0, atoi(getenv("IK2_ROOM_DISPLAY_MIB"))) : 768)
+                                  : 256;
+        room = (size_t) mib << 20;
+        note("VRAM left free beside the expert cache, GPU " + std::to_string(d) + ": " + std::to_string(mib) + " MiB (" +
+             (disp == 1 ? "a monitor is on this GPU" : disp == 0 ? "no monitor on this GPU" : "monitor not known") + ")");
+    } else {
+        room = room_env      ? (size_t) std::max(0, atoi(room_env)) << 20
+               : g_fast_want ? (size_t) 256 << 20
+                             : (size_t) 2 << 30;
+    }
     const size_t budget = std::min((size_t) (cache_gb * 1073741824.0), fr > room ? fr - room : (size_t) 0);
     EC.tp = g_tp ? d : -1;
     EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, budget);
