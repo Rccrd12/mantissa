@@ -28,6 +28,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <cublas_v2.h>
+#include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -142,43 +143,148 @@ void note(const std::string& m) {
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// Whether a monitor is on CUDA device d: NVML's "display active", the library loaded at run time (no link to it; a
-// host without it - AMD, no driver's NVML - answers -1).  1: yes, 0: no, -1: not known.
-int display_active(int d) {
-    char bus[32] = {};
-    if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, d) != cudaSuccess) {
-        cudaGetLastError();
-        return -1;
-    }
+// NVML, the driver's management library, loaded at run time (no link to it), kept open once asked: whether a monitor
+// is on the GPU, and how much of its memory every process together uses.  A host without it (AMD, no NVML) knows
+// neither.
+struct Nvml {
+    using init_t = int (*)();                                // (nvmlReturn_t: 0 is NVML_SUCCESS)
+    using by_bus_t = int (*)(const char*, void**);           // (nvmlDevice_t is a pointer)
+    using active_t = int (*)(void*, int*);                   // (nvmlEnableState_t: 1 enabled)
+    struct Mem {
+        unsigned long long total, free, used;                // (nvmlMemory_t)
+    };
+    using mem_t = int (*)(void*, Mem*);
+    active_t active = nullptr;
+    mem_t mem = nullptr;
+    void* dev = nullptr;
+    int tried = -1;   // the device asked for (-1: none yet)
+
+    bool open(int d) {
+        if (tried >= 0) return tried == d && dev;
+        tried = d;
+        char bus[32] = {};
+        if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, d) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
 #ifdef _WIN32
-    HMODULE lib = LoadLibraryA("nvml.dll");
-    if (!lib) return -1;
-    auto sym = [&](const char* n) { return (void*) GetProcAddress(lib, n); };
+        HMODULE lib = LoadLibraryA("nvml.dll");
+        if (!lib) return false;
+        auto sym = [&](const char* n) { return (void*) GetProcAddress(lib, n); };
 #else
-    void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) return -1;
-    auto sym = [&](const char* n) { return dlsym(lib, n); };
+        void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return false;
+        auto sym = [&](const char* n) { return dlsym(lib, n); };
 #endif
-    using init_t = int (*)();                       // (nvmlReturn_t: 0 is NVML_SUCCESS)
-    using by_bus_t = int (*)(const char*, void**);  // (nvmlDevice_t is a pointer)
-    using active_t = int (*)(void*, int*);          // (nvmlEnableState_t: 1 enabled)
-    const auto init = (init_t) sym("nvmlInit_v2");
-    const auto shut = (init_t) sym("nvmlShutdown");
-    const auto by_bus = (by_bus_t) sym("nvmlDeviceGetHandleByPciBusId_v2");
-    const auto active = (active_t) sym("nvmlDeviceGetDisplayActive");
-    int r = -1;
-    if (init && shut && by_bus && active && init() == 0) {
+        const auto init = (init_t) sym("nvmlInit_v2");
+        const auto by_bus = (by_bus_t) sym("nvmlDeviceGetHandleByPciBusId_v2");
+        active = (active_t) sym("nvmlDeviceGetDisplayActive");
+        mem = (mem_t) sym("nvmlDeviceGetMemoryInfo");
+        if (!init || !by_bus || init() != 0) return false;   // (the library stays loaded: NVML's own handles live in it)
         void* h = nullptr;
-        int on = 0;
-        if (by_bus(bus, &h) == 0 && active(h, &on) == 0) r = on ? 1 : 0;
-        shut();
+        if (by_bus(bus, &h) != 0) return false;
+        dev = h;
+        return true;
     }
+    // 1: a monitor is on the GPU, 0: none, -1: not known
+    int display() const {
+        int on = 0;
+        return dev && active && active(dev, &on) == 0 ? (on ? 1 : 0) : -1;
+    }
+    // the GPU's memory and what all its processes use, in bytes (false: not known)
+    bool memory(uint64_t& total, uint64_t& used) const {
+        Mem m{};
+        if (!dev || !mem || mem(dev, &m) != 0) return false;
+        total = m.total, used = m.used;
+        return true;
+    }
+};
+Nvml g_nvml;
+
+// Whether a monitor is on CUDA device d (NVML's "display active"): 1 yes, 0 no, -1 not known.
+int display_active(int d) {
+    return g_nvml.open(d) ? g_nvml.display() : -1;
+}
+
+// This process's memory that Windows keeps in host memory for the GPU (the "GPU Process Memory" performance counter's
+// Non Local Usage, read through pdh.dll, loaded at run time): the pinned experts, and any device buffer WDDM placed
+// there for want of room - which the GPU then reads and writes over PCIe.  Windows only; elsewhere ok() is false.
+// (DXGI's QueryVideoMemoryInfo does not see a buffer moved: it counts where memory was asked for, not where it is.)
+struct HostPlaced {
 #ifdef _WIN32
-    FreeLibrary(lib);
-#else
-    dlclose(lib);
+    using open_t = LONG(WINAPI*)(LPCWSTR, DWORD_PTR, HANDLE*);
+    using add_t = LONG(WINAPI*)(HANDLE, LPCWSTR, DWORD_PTR, HANDLE*);
+    using collect_t = LONG(WINAPI*)(HANDLE);
+    struct Value {
+        DWORD status;
+        LONGLONG large;   // (PDH_FMT_COUNTERVALUE with PDH_FMT_LARGE: the status, then the value's union)
+    };
+    using value_t = LONG(WINAPI*)(HANDLE, DWORD, DWORD*, Value*);
+    collect_t collect = nullptr;
+    value_t value = nullptr;
+    HANDLE query = nullptr, counter = nullptr;
 #endif
-    return r;
+    bool ok() const {
+#ifdef _WIN32
+        return counter != nullptr;
+#else
+        return false;
+#endif
+    }
+    void open(int d) {
+#ifdef _WIN32
+        if (query) return;
+        cudaDeviceProp pr{};
+        if (cudaGetDeviceProperties(&pr, d) != cudaSuccess) {
+            cudaGetLastError();
+            return;
+        }
+        LUID luid;
+        std::memcpy(&luid, pr.luid, sizeof luid);
+        HMODULE lib = LoadLibraryA("pdh.dll");
+        if (!lib) return;
+        const auto open_q = (open_t) GetProcAddress(lib, "PdhOpenQueryW");
+        const auto add = (add_t) GetProcAddress(lib, "PdhAddEnglishCounterW");
+        collect = (collect_t) GetProcAddress(lib, "PdhCollectQueryData");
+        value = (value_t) GetProcAddress(lib, "PdhGetFormattedCounterValue");
+        if (!open_q || !add || !collect || !value || open_q(nullptr, 0, &query) != 0) return;
+        wchar_t path[160];
+        std::swprintf(path, 160, L"\\GPU Process Memory(pid_%lu_luid_0x%08lX_0x%08lX_phys_0)\\Non Local Usage",
+                      (unsigned long) GetCurrentProcessId(), (unsigned long) luid.HighPart, (unsigned long) luid.LowPart);
+        HANDLE c = nullptr;
+        if (add(query, path, 0, &c) != 0) return;
+        counter = c;
+#else
+        (void) d;
+#endif
+    }
+    // the bytes now (false: not known)
+    bool bytes(uint64_t& b) const {
+#ifdef _WIN32
+        Value v{};
+        if (!counter || collect(query) != 0 || value(counter, 0x00000400 /* PDH_FMT_LARGE */, nullptr, &v) != 0 || v.status > 1)
+            return false;
+        b = (uint64_t) std::max<LONGLONG>(0, v.large);
+        return true;
+#else
+        (void) b;
+        return false;
+#endif
+    }
+};
+HostPlaced g_host_placed;
+
+bool g_vram_log = false;   // IK2_VRAM_LOG=1: the GPU's memory on stderr at load, each request's start and end
+void vram_log(const char* when) {
+    uint64_t t = 0, u = 0, n = 0;
+    if (!g_vram_log || !g_nvml.memory(t, u)) return;
+    const double t0 = now();
+    g_host_placed.bytes(n);
+    const double ms = (now() - t0) * 1e3;
+    std::fprintf(stderr, "vram %s: %llu MiB used of %llu, %lld free; this process: %llu MiB in host memory (read in %.1f ms)\n",
+                 when, (unsigned long long) (u >> 20), (unsigned long long) (t >> 20),
+                 (long long) (t >> 20) - (long long) (u >> 20), (unsigned long long) (n >> 20), ms);
+    std::fflush(stderr);
 }
 
 // ---- the files
@@ -456,6 +562,82 @@ T* dalloc(size_t n) {
     CU(cudaMalloc(&p, std::max<size_t>(1, n) * sizeof(T)));
     return p;
 }
+
+// VRAM that can be given back piece by piece: one range of addresses reserved, the memory mapped into it in chunks
+// (CUDA's virtual memory management, the driver's functions looked up at run time).  The expert cache's slots live in
+// such a range when the cache follows Windows' budget (IK2_VRAM_FOLLOW): the chunks past the slots still in use are
+// given back to the driver and mapped again later at the same addresses, so no pointer to a slot ever changes.
+struct Vmm {
+    decltype(&::cuMemGetAllocationGranularity) granularity = nullptr;
+    decltype(&::cuMemAddressReserve) reserve = nullptr;
+    decltype(&::cuMemAddressFree) unreserve = nullptr;
+    decltype(&::cuMemCreate) create = nullptr;
+    decltype(&::cuMemRelease) release = nullptr;
+    decltype(&::cuMemMap) map = nullptr;
+    decltype(&::cuMemUnmap) unmap = nullptr;
+    decltype(&::cuMemSetAccess) access = nullptr;
+    decltype(&::cuDeviceGetAttribute) attribute = nullptr;
+    bool ok = false;
+    int dev = -1;
+    size_t gran = 0;
+
+    bool open(int d) {
+        if (ok) return dev == d;
+        auto get = [](const char* name, void** fn) {
+            cudaDriverEntryPointQueryResult r{};
+            if (cudaGetDriverEntryPointByVersion(name, fn, 12000, cudaEnableDefault, &r) != cudaSuccess ||
+                r != cudaDriverEntryPointSuccess) {
+                cudaGetLastError();
+                *fn = nullptr;
+                return false;
+            }
+            return true;
+        };
+        bool all = get("cuMemGetAllocationGranularity", (void**) &granularity) &&
+                   get("cuMemAddressReserve", (void**) &reserve) && get("cuMemAddressFree", (void**) &unreserve) &&
+                   get("cuMemCreate", (void**) &create) && get("cuMemRelease", (void**) &release) &&
+                   get("cuMemMap", (void**) &map) && get("cuMemUnmap", (void**) &unmap) &&
+                   get("cuMemSetAccess", (void**) &access) && get("cuDeviceGetAttribute", (void**) &attribute);
+        if (!all) return false;
+        int vmm = 0;
+        if (attribute(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, (CUdevice) d) != CUDA_SUCCESS || !vmm)
+            return false;
+        CUmemAllocationProp pr = prop(d);
+        if (granularity(&gran, &pr, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || !gran) return false;
+        dev = d;
+        return ok = true;
+    }
+    static CUmemAllocationProp prop(int d) {
+        CUmemAllocationProp pr{};
+        pr.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        pr.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        pr.location.id = d;
+        return pr;
+    }
+    // one chunk of `bytes` at `at`, readable and writable by the device (false: no memory for it, nothing changed)
+    bool map_chunk(CUdeviceptr at, size_t bytes, CUmemGenericAllocationHandle& h) {
+        CUmemAllocationProp pr = prop(dev);
+        if (create(&h, bytes, &pr, 0) != CUDA_SUCCESS) return false;
+        if (map(at, bytes, 0, h, 0) != CUDA_SUCCESS) {
+            release(h);
+            return false;
+        }
+        CUmemAccessDesc ad{};
+        ad.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        ad.location.id = dev;
+        ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        if (access(at, bytes, &ad, 1) != CUDA_SUCCESS) {
+            unmap(at, bytes);
+            release(h);
+            return false;
+        }
+        return true;
+    }
+    void unmap_chunk(CUdeviceptr at, size_t bytes, CUmemGenericAllocationHandle h) {
+        if (unmap(at, bytes) != CUDA_SUCCESS || release(h) != CUDA_SUCCESS) die("VRAM: a chunk of the expert cache not given back");
+    }
+};
+Vmm g_vmm;
 
 // Y [T][N] (ldy) = X [T][K] FP16 . W [N][K]^T FP16, F32 sums
 void gemm16(const uint16_t* W, int N, int Kd, const uint16_t* X, int T, float* Y, int ldy, float beta = 0.0f) {
@@ -920,7 +1102,12 @@ struct ExpertCache {
         int n_slots = 0, prob_cap = 0, n_layers = 0;
         int n_active = 0;               // slots in use as cache; [n_active, n_base) lent out (lend)
         int n_base = 0;                 // slots in data; [n_base, n_slots): in the full layers' unused KV rows
+        int n_live = 0;                 // data's slots with memory under them; [n_live, n_base): given back (follow)
         uint8_t* data = nullptr;
+        // (IK2_VRAM_FOLLOW: data is a reserved range, mapped in chunks of chunk_bytes from its start; chunk i has
+        //  memory while i < handles.size())
+        size_t chunk_bytes = 0, range_bytes = 0;
+        std::vector<CUmemGenericAllocationHandle> handles;
         std::vector<uint8_t*> addr;     // slot -> its bytes
         std::vector<int> xrow;          // slot -> (a KV slot) the first KV row it covers; -1: one of data's
         std::vector<uint8_t> xon;       // slot -> (a KV slot) a cache slot now (0: its rows are, or may soon be, KV's)
@@ -1165,7 +1352,8 @@ struct ExpertCache {
         for (size_t p = 0; p < pools.size(); ++p) {
             Pool& P = pools[p];
             P.prob_cap = std::max(1, P.n_slots / 5);
-            P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
+            P.data = follow ? follow_alloc(P) : nullptr;
+            if (!P.data) P.data = dalloc<uint8_t>((size_t) P.n_slots * P.slot_bytes);
             P.owner.assign(P.n_slots, -1);
             P.used.assign(P.n_slots, 0);
             P.sseq.assign(P.n_slots, 0);
@@ -1177,6 +1365,7 @@ struct ExpertCache {
             P.free_head = P.n_slots > 0 ? 0 : -1;
             P.n_active = P.n_slots;
             P.n_base = P.n_slots;
+            P.n_live = P.n_slots;
             P.addr.resize(P.n_slots);
             for (int s = 0; s < P.n_slots; ++s) P.addr[s] = P.data + (size_t) s * P.slot_bytes;
             P.xrow.assign(P.n_slots, -1);
@@ -1296,8 +1485,100 @@ struct ExpertCache {
     }
     void give_back(int p) {
         Pool& P = pools[p];
-        P.n_active = P.n_base;
+        P.n_active = P.n_live;
         rebuild_free(P);
+    }
+
+    // ---- IK2_VRAM_FOLLOW: the slots of data that can be given back to the driver and taken again
+    bool follow = false;
+    // data as a reserved range of addresses with every chunk mapped (nullptr: not possible here, nothing changed)
+    static uint8_t* follow_alloc(Pool& P) {
+        const size_t bytes = (size_t) P.n_slots * P.slot_bytes;
+        if (!bytes) return nullptr;
+        const size_t g = g_vmm.gran;
+        const size_t want = getenv("IK2_FOLLOW_CHUNK_MIB") ? (size_t) std::max(1, atoi(getenv("IK2_FOLLOW_CHUNK_MIB"))) << 20
+                                                          : (size_t) 64 << 20;
+        P.chunk_bytes = (std::max(want, g) + g - 1) / g * g;
+        P.range_bytes = (bytes + P.chunk_bytes - 1) / P.chunk_bytes * P.chunk_bytes;
+        CUdeviceptr base = 0;
+        if (g_vmm.reserve(&base, P.range_bytes, P.chunk_bytes, 0, 0) != CUDA_SUCCESS) return nullptr;
+        P.handles.clear();
+        for (size_t at = 0; at < P.range_bytes; at += P.chunk_bytes) {
+            CUmemGenericAllocationHandle h{};
+            if (!g_vmm.map_chunk(base + at, P.chunk_bytes, h)) {
+                for (size_t i = 0; i < P.handles.size(); ++i)
+                    g_vmm.unmap_chunk(base + i * P.chunk_bytes, P.chunk_bytes, P.handles[i]);
+                P.handles.clear();
+                g_vmm.unreserve(base, P.range_bytes);
+                P.chunk_bytes = P.range_bytes = 0;
+                return nullptr;
+            }
+            P.handles.push_back(h);
+        }
+        return (uint8_t*) (uintptr_t) base;
+    }
+    bool can_follow(int p) const { return !pools[p].handles.empty(); }
+    // The data slots that fit in the first n chunks.
+    static int slots_in_chunks(const Pool& P, size_t n) {
+        return (int) std::min<size_t>(P.n_base, n * P.chunk_bytes / P.slot_bytes);
+    }
+    // Slots [keep, n_live) out of the cache (their experts dropped; the caller has the GPU idle and the token graph's
+    // reserve given back), then the chunks past them given back.  keep is rounded up to the chunk the slot before it
+    // ends in.  The bytes given back.
+    size_t shrink(int p, int keep) {
+        Pool& P = pools[p];
+        if (!can_follow(p) || P.n_active != P.n_live || keep >= P.n_live) return 0;
+        const size_t first = ((size_t) keep * P.slot_bytes + P.chunk_bytes - 1) / P.chunk_bytes;
+        if (first >= P.handles.size()) return 0;
+        keep = std::min(P.n_live, slots_in_chunks(P, first));
+        for (int s = keep; s < P.n_live; ++s) {
+            if (P.owner[s] >= 0) loc[P.owner[s]] = -1, P.owner[s] = -1;
+            if (P.qid[s]) unlink(P, s);
+            else free_remove(P, s);
+            P.used[s] = 0, P.sseq[s] = 0, P.freq[s] = 0;
+        }
+        P.n_live = P.n_active = keep;
+        const CUdeviceptr base = (CUdeviceptr) (uintptr_t) P.data;
+        size_t freed = 0;
+        while (P.handles.size() > first) {
+            const size_t i = P.handles.size() - 1;
+            g_vmm.unmap_chunk(base + i * P.chunk_bytes, P.chunk_bytes, P.handles[i]);
+            P.handles.pop_back();
+            freed += P.chunk_bytes;
+        }
+        rebuild_free(P);
+        return freed;
+    }
+    // Chunks mapped again up to the one slot want - 1 ends in (as many as the driver gives), their slots free in the
+    // cache.  The bytes taken.
+    size_t grow(int p, int want) {
+        Pool& P = pools[p];
+        if (!can_follow(p) || P.n_active != P.n_live) return 0;
+        want = std::min(want, P.n_base);
+        if (want <= P.n_live) return 0;
+        const size_t need = std::min(P.range_bytes / P.chunk_bytes,
+                                     ((size_t) want * P.slot_bytes + P.chunk_bytes - 1) / P.chunk_bytes);
+        const CUdeviceptr base = (CUdeviceptr) (uintptr_t) P.data;
+        size_t taken = 0;
+        while (P.handles.size() < need) {
+            CUmemGenericAllocationHandle h{};
+            if (!g_vmm.map_chunk(base + P.handles.size() * P.chunk_bytes, P.chunk_bytes, h)) break;
+            P.handles.push_back(h);
+            taken += P.chunk_bytes;
+        }
+        const int live = slots_in_chunks(P, P.handles.size());
+        for (int s = P.n_live; s < live; ++s) {
+            P.owner[s] = -1, P.qid[s] = 0, P.used[s] = 0, P.sseq[s] = 0, P.freq[s] = 0;
+            P.prev[s] = P.next[s] = -1;
+        }
+        P.n_live = P.n_active = std::max(P.n_live, live);
+        rebuild_free(P);
+        return taken;
+    }
+    size_t live_bytes() const {
+        size_t b = 0;
+        for (const auto& P : pools) b += (size_t) P.n_live * P.slot_bytes;
+        return b;
     }
     bool has(int l, int e) const { return loc[l * E + e] >= 0; }
     void copy_in(const Layer& Ly, int e, uint8_t* dst, cudaStream_t st) {
@@ -3185,6 +3466,116 @@ void kvx_guard(int rows) {
                          rows, n_off, n_on, on, all);
         }
     }
+}
+
+// ---- IK2_VRAM_FOLLOW: the expert cache follows what the GPU has free (on by default where it can)
+// The cache is sized once, from the VRAM free at load less IK2_ROOM_MIB.  What else the GPU shows or runs changes
+// afterwards - a monitor on it, whose desktop grows with the windows on it; another program - and once more is asked
+// of the GPU's memory than it has, Windows places or moves some of the engine's device buffers in host memory, with no
+// error, and the GPU then works them over PCIe: on an RTX 5070 Laptop 8 GB with a 4K monitor on its HDMI port, one
+// start in four at IK2_ROOM_MIB=256 had 64 MiB of its buffers in host memory and decoded at 12-25 tok/s instead of
+// 35-38 (PCIe GPU->host at 4-5 GB/s instead of 1.3); with another program holding 500 MiB more, Windows took the whole
+// engine out of VRAM between requests: 10 tok/s.  384 MiB free at load was always fast.  (Windows' budget for the
+// process, DXGI's, says nothing here: the engine is ~700 MiB past it when fast and when slow alike.)
+// Two signs, before each request and every 32 tokens: NVML's count of what the GPU has free (nvidia-smi's), which sits
+// near 200 MiB while more is asked than there is; and this process's memory in host memory (the GPU Process Memory
+// counter's Non Local Usage) past what it was once the first request ended - device buffers Windows put there.  Under
+// IK2_FOLLOW_FREE_MIB - kFollowSlack free (400 - 100 by default) the cache gives back the chunks that bring the GPU to
+// IK2_FOLLOW_FREE_MIB free; with buffers put in host memory, to that and the buffers' size and kFollowRoom more, then
+// waits: Windows brings them back when it next moves them (within a minute or so on that laptop).  With kFollowGrow
+// more than IK2_FOLLOW_FREE_MIB free and none of its buffers in host memory, before a request and not within
+// kFollowWait s of giving some back, it takes chunks again, at most up to its size at load.  A slot given back keeps its address (CUDA's virtual memory management: the range stays
+// reserved, its memory goes), so nothing that points at slots changes; the experts in it are dropped, as an eviction
+// would.  IK2_VRAM_FOLLOW=0: the cache keeps its size.
+bool g_follow = false;
+int64_t g_follow_free = (int64_t) 400 << 20;
+constexpr int64_t kFollowSlack = (int64_t) 100 << 20, kFollowGrow = (int64_t) 384 << 20;
+constexpr int64_t kFollowMoved = (int64_t) 32 << 20, kFollowRoom = (int64_t) 256 << 20;
+constexpr double kFollowWait = 60.0;
+double g_follow_shrunk_at = -1e30;
+int64_t g_follow_host_ref = -1;   // this process's non-local memory once the first request ended (-1: not yet)
+uint64_t g_follow_given = 0, g_follow_taken = 0;
+int g_follow_shrinks = 0, g_follow_grows = 0;
+
+// After a request: the first one's end sets what this process has in host memory when nothing was put there.
+void vram_follow_settled() {
+    uint64_t n = 0;
+    if (g_follow && g_follow_host_ref < 0 && g_host_placed.bytes(n)) g_follow_host_ref = (int64_t) n;
+}
+
+void vram_follow(bool may_grow) {
+    if (!g_follow || g_fast) return;   // (every expert resident: nothing streams, the cache cannot shrink)
+    uint64_t total = 0, used = 0, n = 0;
+    if (!g_nvml.memory(total, used)) return;
+    const int64_t free_b = (int64_t) total - (int64_t) used;
+    // (buffers put in host memory: what grew there; a whole process taken out of VRAM lowers it, and is not this)
+    int64_t moved_out = 0;
+    if (g_follow_host_ref >= 0 && g_host_placed.bytes(n)) {
+        moved_out = std::max<int64_t>(0, (int64_t) n - g_follow_host_ref);
+        if (moved_out < kFollowMoved) moved_out = 0;
+        // still there kFollowWait s after the cache made room for it: host memory the engine itself took since (a
+        // longer prompt's pinned buffers), not Windows' doing - the new reference
+        else if (g_follow_shrunk_at > 0 && now() - g_follow_shrunk_at > kFollowWait && free_b > g_follow_free)
+            g_follow_host_ref = (int64_t) n, moved_out = 0;
+    }
+    // (buffers in host memory: room for them and kFollowRoom more beside IK2_FOLLOW_FREE_MIB, then Windows' move)
+    const int64_t room_for = moved_out ? g_follow_free + moved_out + kFollowRoom : g_follow_free;
+    const bool shrink = free_b < g_follow_free - kFollowSlack || (moved_out && free_b < room_for - kFollowSlack);
+    const bool grow = !shrink && may_grow && free_b > g_follow_free + kFollowGrow && now() - g_follow_shrunk_at > kFollowWait;
+    if (!shrink && !grow) return;
+    ExpertCache& EC = dev_cache(0);
+    size_t live = 0, top = 0;
+    for (size_t p = 0; p < EC.pools.size(); ++p)
+        if (EC.can_follow((int) p)) {
+            const auto& P = EC.pools[p];
+            if (P.n_active != P.n_live) return;   // (a prompt's scratch lent: not now)
+            live += (size_t) P.n_live * P.slot_bytes, top += (size_t) P.n_base * P.slot_bytes;
+        }
+    if (!live || (grow && live >= top)) return;
+    // the GPU idle, the token graph's reserve back in the cache (its table is rebuilt from the cache next token)
+    CU(cudaDeviceSynchronize());
+    g_seq_done = g_seq_next - 1;
+    tg_release();
+    g_tg.dirty = true;
+    Work& W = dev_work(0);
+    for (int i = 0; i < Work::kPfRing; ++i) W.pf_layers[i] = -1;   // (no prefetch of before counts now)
+    size_t moved = 0;
+    const double t0 = now();
+    if (shrink) {
+        // each pool its share, as its slots' bytes; a pool keeps at least a layer's experts and 16 (as at load)
+        const int64_t want = room_for - free_b;
+        for (size_t p = 0; p < EC.pools.size(); ++p) {
+            if (!EC.can_follow((int) p)) continue;
+            auto& P = EC.pools[p];
+            const size_t share = (size_t) ((double) want * ((double) P.n_live * P.slot_bytes / (double) live));
+            const int floor_s = std::min(P.n_base, EC.E + 16);
+            const int keep = std::max(floor_s, P.n_live - (int) ((share + P.slot_bytes - 1) / P.slot_bytes));
+            moved += EC.shrink((int) p, keep);
+        }
+        g_follow_given += moved, ++g_follow_shrinks;
+        g_follow_shrunk_at = now();
+    } else {
+        const size_t want = (size_t) (free_b - g_follow_free);
+        for (size_t p = 0; p < EC.pools.size(); ++p) {
+            if (!EC.can_follow((int) p)) continue;
+            auto& P = EC.pools[p];
+            const size_t share = (size_t) ((double) want * ((double) P.n_base * P.slot_bytes / (double) top));
+            moved += EC.grow((int) p, P.n_live + (int) (share / P.slot_bytes));
+        }
+        g_follow_taken += moved, ++g_follow_grows;
+    }
+    if (!moved) return;
+    uint64_t t2 = 0, u2 = 0;
+    g_nvml.memory(t2, u2);
+    int slots = 0;
+    for (const auto& P : EC.pools) slots += P.n_live + (P.n_slots - P.n_base);
+    char m[320];
+    std::snprintf(m, sizeof m, "VRAM %lld MiB free of %llu%s: the expert cache %s %zu MiB (%d slots now, %.0f ms), %lld MiB free",
+                  (long long) (free_b >> 20), (unsigned long long) (total >> 20),
+                  moved_out ? (", " + std::to_string(moved_out >> 20) + " MiB of buffers in host memory").c_str() : "",
+                  shrink ? "gave back" : "took back", moved >> 20, slots, (now() - t0) * 1e3,
+                  (long long) (((int64_t) t2 - (int64_t) u2) >> 20));
+    note(m);
 }
 
 ik2::cpu::ExpertJob g_tg_jobs[64];
@@ -6338,29 +6729,68 @@ int main(int argc, char** argv) {
         CU(cudaMemset(Vi.h_mlp, 0, (size_t) g_parallel * 3 * C * 4));
     }
     ExpertCache& EC = g_dev[d].EC;
+    g_vram_log = getenv("IK2_VRAM_LOG") && std::atoi(getenv("IK2_VRAM_LOG"));
+    g_nvml.open(d);
+    g_host_placed.open(d);
+    vram_log("before the expert cache");
     CU(cudaMemGetInfo(&fr, &tot));
+    if (g_vram_log) std::fprintf(stderr, "vram: CUDA sees %zu MiB free of %zu\n", fr >> 20, tot >> 20);
+    {   // IK2_VRAM_FOLLOW (above vram_follow): on by default where it can be - NVML's count of the GPU's memory, one
+        // GPU and one sequence, the cache in plain VRAM, CUDA's virtual memory management
+        const char* fe = getenv("IK2_VRAM_FOLLOW");
+        const bool want = !(fe && !std::atoi(fe));
+        uint64_t t_ = 0, u_ = 0;
+        const bool can = n_gpu == 1 && g_parallel == 1 && !dual() && !g_tp && !g_ep && !g_managed_experts &&
+                         g_nvml.memory(t_, u_) && g_vmm.open(d);
+        g_follow = want && can;
+        EC.follow = g_follow;
+        if (getenv("IK2_FOLLOW_FREE_MIB")) g_follow_free = (int64_t) std::max(0, atoi(getenv("IK2_FOLLOW_FREE_MIB"))) << 20;
+        if (fe && std::atoi(fe) && !can)
+            note("IK2_VRAM_FOLLOW: off (it needs NVML, one GPU and one sequence, and CUDA's virtual memory management)");
+    }
     // (what is left free: 2 GiB beside a cache that streams experts in and out; a quarter of one when every expert
     //  stays in VRAM - nothing more is allocated but a token's graph)
     // (IK2_ROOM_MIB overrides the streaming reserve: an 8 GB card has no 2 GiB to spare beside the cache)
-    // (IK2_ROOM_MIB=auto: 256 MiB, or IK2_ROOM_DISPLAY_MIB - 768 - when a monitor is on this GPU.  The desktop
-    //  takes more VRAM after the cache is sized - windows opened or moved onto that monitor - and Windows then moves
-    //  some of the engine's VRAM into host memory, without a word: 9-22 tok/s instead of 42 on an RTX 5070 Laptop
-    //  with a 4K monitor on its HDMI port, every start the same with the laptop's screen alone)
+    // (IK2_ROOM_MIB=auto: 256 MiB when the cache follows the GPU's free memory, which then gives back what the desktop
+    //  takes later; without that, IK2_ROOM_DISPLAY_MIB - 384 - when a monitor is on this GPU, 256 when none is.  On an
+    //  RTX 5070 Laptop with a 4K monitor on its HDMI port 256 left one start in four at 12-21 tok/s, 384 none)
     const char* room_env = getenv("IK2_ROOM_MIB");
     size_t room;
     if (room_env && !std::strcmp(room_env, "auto")) {
-        const int disp = display_active(d);
-        const int mib = disp == 1 ? (getenv("IK2_ROOM_DISPLAY_MIB") ? std::max(0, atoi(getenv("IK2_ROOM_DISPLAY_MIB"))) : 768)
+        const int disp = g_follow ? -1 : display_active(d);
+        const int mib = disp == 1 ? (getenv("IK2_ROOM_DISPLAY_MIB") ? std::max(0, atoi(getenv("IK2_ROOM_DISPLAY_MIB"))) : 384)
                                   : 256;
         room = (size_t) mib << 20;
         note("VRAM left free beside the expert cache, GPU " + std::to_string(d) + ": " + std::to_string(mib) + " MiB (" +
-             (disp == 1 ? "a monitor is on this GPU" : disp == 0 ? "no monitor on this GPU" : "monitor not known") + ")");
+             (g_follow ? "the cache follows the GPU's free memory, " + std::to_string(g_follow_free >> 20) + " MiB kept free"
+              : disp == 1 ? std::string("a monitor is on this GPU")
+              : disp == 0 ? std::string("no monitor on this GPU")
+                          : std::string("monitor not known")) + ")");
     } else {
         room = room_env      ? (size_t) std::max(0, atoi(room_env)) << 20
                : g_fast_want ? (size_t) 256 << 20
                              : (size_t) 2 << 30;
     }
-    const size_t budget = std::min((size_t) (cache_gb * 1073741824.0), fr > room ? fr - room : (size_t) 0);
+    size_t budget = std::min((size_t) (cache_gb * 1073741824.0), fr > room ? fr - room : (size_t) 0);
+    if (g_follow) {
+        // (under WDDM CUDA's free memory is Windows' budget for the process less its use, not what the GPU has: with
+        //  a desktop that holds more than that budget allows for, a cache sized from it overflows the GPU, and its
+        //  last chunk lands in host memory - read over PCIe from then on: 24-26 tok/s instead of 36-38.  So the
+        //  cache also leaves IK2_FOLLOW_FREE_MIB of what NVML says the GPU has free)
+        uint64_t t_ = 0, u_ = 0;
+        if (g_nvml.memory(t_, u_)) {
+            const int64_t phys = (int64_t) t_ - (int64_t) u_ - g_follow_free;
+            if (phys < (int64_t) budget) {
+                // (at least half CUDA's: a GPU that full at load is the follower's to deal with, not a refusal to load)
+                const size_t b = std::max((size_t) std::max<int64_t>(phys, 0), budget / 2);
+                note("the expert cache sized from the GPU's free memory: " + std::to_string(b >> 20) + " MiB, not the " +
+                     std::to_string(budget >> 20) + " CUDA's count allows");
+                budget = b;
+            }
+        }
+        uint64_t n_ = 0;   // (this process's memory in host memory before the cache: the pinned experts)
+        if (g_host_placed.bytes(n_)) g_follow_host_ref = (int64_t) n_;
+    }
     EC.tp = g_tp ? d : -1;
     EC.init(M.L, dual() ? -1 : d, c.n_layer, c.E, budget);
     {
@@ -6371,6 +6801,7 @@ int main(int argc, char** argv) {
         g_kvx_log = getenv("IK2_KVX_LOG") && std::atoi(getenv("IK2_KVX_LOG"));
         kvx_setup(M, EC, want && can);
     }
+    vram_log("after the expert cache");
     std::printf("expert cache, GPU %d: %d slots across %zu pools (%.1f GiB); load %.1f s in all\n", d, EC.total_slots(),
                 EC.pools.size(), EC.total_bytes() / 1073741824.0, now() - t_start);
     for (size_t p = 0; p < EC.pools.size(); ++p)
@@ -7622,6 +8053,7 @@ int main(int argc, char** argv) {
             if (const auto* e = S.get("tokenizer.ggml.eos_token_id")) eos_ids.push_back((int) e->u);
             eos_ids.push_back(199999);   // (Inkling 2's <|endoftext|>)
         }
+        vram_follow(false);   // (the room the first request's own buffers need, before they are made)
         if (serve_maya) {
             std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d\n", g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0);
             std::printf("READY %d stop\n", ctx);
@@ -7736,6 +8168,8 @@ int main(int argc, char** argv) {
                 }
             }
             busy = true;
+            vram_log("request");
+            vram_follow(true);
             if (seed >= 0) rng.seed((uint64_t) seed);
             g_cancel = 0;
             size_t L = 0;   // (a picture's position is the same only with the same rows: its hash beside its token)
@@ -7900,6 +8334,7 @@ int main(int argc, char** argv) {
             }
             place_decode(M, (int)ids.size());
             const double t1 = now();
+            vram_log("prompt read");
             if (getenv("IK2_STATS"))
                 std::printf("prefill stats: %zu tokens run, %llu expert copies (%.1f GiB) in %.2f s; experts that ran 1 / 2 / 3-7 / 8+ "
                             "tokens: %llu / %llu / %llu / %llu\n",
@@ -7979,6 +8414,8 @@ int main(int argc, char** argv) {
                                                       : pick(last.data());
                 pending_sample = -1;
                 ++n_out;
+                if (n_out % 128 == 0) vram_log("decode");
+                if (n_out % 32 == 0) vram_follow(false);
                 std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", tok);
                 std::fflush(stdout);
                 if (std::find(stops.begin(), stops.end(), tok) != stops.end()) {
@@ -8070,6 +8507,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted, %llu plain tokens\n",
                              (unsigned long long) sctl.steps, (unsigned long long) sctl.accepted,
                              (unsigned long long) sctl.drafted, (unsigned long long) sctl.plain);
+            vram_log("done");
+            vram_follow_settled();
             if (serve_maya)
                 std::printf("DONE %d %zu %.1f %.1f %s %d %d %d\n", n_out, ids.size(), (t1 - t0) * 1e3,
                             (now() - t1) * 1e3, std::strcmp(reason, "cancelled") == 0 ? "cancel" : reason,
