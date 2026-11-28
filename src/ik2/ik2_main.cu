@@ -583,6 +583,10 @@ struct Vmm {
 
     bool open(int d) {
         if (ok) return dev == d;
+#if !defined(CUDART_VERSION) || CUDART_VERSION < 12050
+        (void) d;
+        return false;   // (cudaGetDriverEntryPointByVersion: CUDA 12.5 on)
+#else
         auto get = [](const char* name, void** fn) {
             cudaDriverEntryPointQueryResult r{};
             if (cudaGetDriverEntryPointByVersion(name, fn, 12000, cudaEnableDefault, &r) != cudaSuccess ||
@@ -606,6 +610,7 @@ struct Vmm {
         if (granularity(&gran, &pr, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || !gran) return false;
         dev = d;
         return ok = true;
+#endif
     }
     static CUmemAllocationProp prop(int d) {
         CUmemAllocationProp pr{};
@@ -3521,17 +3526,36 @@ void vram_follow(bool may_grow) {
     // (buffers in host memory: room for them and kFollowRoom more beside IK2_FOLLOW_FREE_MIB, then Windows' move)
     const int64_t room_for = moved_out ? g_follow_free + moved_out + kFollowRoom : g_follow_free;
     const bool shrink = free_b < g_follow_free - kFollowSlack || (moved_out && free_b < room_for - kFollowSlack);
-    const bool grow = !shrink && may_grow && free_b > g_follow_free + kFollowGrow && now() - g_follow_shrunk_at > kFollowWait;
+    const bool grow = !shrink && !moved_out && may_grow && free_b > g_follow_free + kFollowGrow &&
+                      now() - g_follow_shrunk_at > kFollowWait;
     if (!shrink && !grow) return;
     ExpertCache& EC = dev_cache(0);
-    size_t live = 0, top = 0;
+    // the plan, in whole chunks (what is given back or taken): one at a time to the pool with the most left to give
+    // (above a layer's experts and 16, as at load) or to take (up to its load size), until it covers what is wanted
+    std::vector<int> plan(EC.pools.size(), 0);
+    int64_t planned = 0;
+    const int64_t want = shrink ? room_for - free_b : free_b - g_follow_free;
     for (size_t p = 0; p < EC.pools.size(); ++p)
-        if (EC.can_follow((int) p)) {
-            const auto& P = EC.pools[p];
-            if (P.n_active != P.n_live) return;   // (a prompt's scratch lent: not now)
-            live += (size_t) P.n_live * P.slot_bytes, top += (size_t) P.n_base * P.slot_bytes;
-        }
-    if (!live || (grow && live >= top)) return;
+        if (EC.can_follow((int) p) && EC.pools[p].n_active != EC.pools[p].n_live) return;   // (a prompt's scratch lent)
+    auto left = [&](size_t p) -> int64_t {   // chunks pool p can still give (shrink) or take (grow)
+        const auto& P = EC.pools[p];
+        if (!EC.can_follow((int) p)) return 0;
+        const int64_t mapped = (int64_t) P.handles.size() - (shrink ? plan[p] : -plan[p]);
+        if (!shrink) return (int64_t) (P.range_bytes / P.chunk_bytes) - mapped;
+        const int floor_s = std::min(P.n_base, EC.E + 16);
+        const int64_t keep = ((int64_t) floor_s * (int64_t) P.slot_bytes + (int64_t) P.chunk_bytes - 1) / (int64_t) P.chunk_bytes;
+        return std::max<int64_t>(0, mapped - keep);
+    };
+    while (planned < want) {
+        int best = -1;
+        int64_t most = 0;
+        for (size_t p = 0; p < EC.pools.size(); ++p)
+            if (left(p) > most) most = left(p), best = (int) p;
+        if (best < 0) break;
+        ++plan[best];
+        planned += (int64_t) EC.pools[best].chunk_bytes;
+    }
+    if (!planned) return;   // (every pool at its least, or at its load size: nothing to do, and no wait for the GPU)
     // the GPU idle, the token graph's reserve back in the cache (its table is rebuilt from the cache next token)
     CU(cudaDeviceSynchronize());
     g_seq_done = g_seq_next - 1;
@@ -3541,27 +3565,17 @@ void vram_follow(bool may_grow) {
     for (int i = 0; i < Work::kPfRing; ++i) W.pf_layers[i] = -1;   // (no prefetch of before counts now)
     size_t moved = 0;
     const double t0 = now();
+    for (size_t p = 0; p < EC.pools.size(); ++p) {
+        if (!plan[p]) continue;
+        auto& P = EC.pools[p];
+        const size_t chunks = shrink ? P.handles.size() - (size_t) plan[p] : P.handles.size() + (size_t) plan[p];
+        const int slots = ExpertCache::slots_in_chunks(P, chunks);
+        moved += shrink ? EC.shrink((int) p, slots) : EC.grow((int) p, slots);
+    }
     if (shrink) {
-        // each pool its share, as its slots' bytes; a pool keeps at least a layer's experts and 16 (as at load)
-        const int64_t want = room_for - free_b;
-        for (size_t p = 0; p < EC.pools.size(); ++p) {
-            if (!EC.can_follow((int) p)) continue;
-            auto& P = EC.pools[p];
-            const size_t share = (size_t) ((double) want * ((double) P.n_live * P.slot_bytes / (double) live));
-            const int floor_s = std::min(P.n_base, EC.E + 16);
-            const int keep = std::max(floor_s, P.n_live - (int) ((share + P.slot_bytes - 1) / P.slot_bytes));
-            moved += EC.shrink((int) p, keep);
-        }
         g_follow_given += moved, ++g_follow_shrinks;
         g_follow_shrunk_at = now();
     } else {
-        const size_t want = (size_t) (free_b - g_follow_free);
-        for (size_t p = 0; p < EC.pools.size(); ++p) {
-            if (!EC.can_follow((int) p)) continue;
-            auto& P = EC.pools[p];
-            const size_t share = (size_t) ((double) want * ((double) P.n_base * P.slot_bytes / (double) top));
-            moved += EC.grow((int) p, P.n_live + (int) (share / P.slot_bytes));
-        }
         g_follow_taken += moved, ++g_follow_grows;
     }
     if (!moved) return;
@@ -6738,9 +6752,13 @@ int main(int argc, char** argv) {
     {   // IK2_VRAM_FOLLOW (above vram_follow): on by default where it can be - NVML's count of the GPU's memory, one
         // GPU and one sequence, the cache in plain VRAM, CUDA's virtual memory management
         const char* fe = getenv("IK2_VRAM_FOLLOW");
+#ifdef _WIN32
         const bool want = !(fe && !std::atoi(fe));
+#else
+        const bool want = fe && std::atoi(fe);   // (elsewhere no driver moves a buffer to host memory: asked for only)
+#endif
         uint64_t t_ = 0, u_ = 0;
-        const bool can = n_gpu == 1 && g_parallel == 1 && !dual() && !g_tp && !g_ep && !g_managed_experts &&
+        const bool can = n_gpu == 1 && g_parallel == 1 && !dual() && !g_tp && !g_ep && !g_managed_experts && !g_fast_want &&
                          g_nvml.memory(t_, u_) && g_vmm.open(d);
         g_follow = want && can;
         EC.follow = g_follow;
@@ -6927,6 +6945,32 @@ int main(int argc, char** argv) {
             (size_t)(getenv("IK2_HEADROOM_MIB") ? std::max(0, atoi(getenv("IK2_HEADROOM_MIB"))) : 1536) << 20;
         g_kv_room = remaining > reserve ? remaining - reserve : 0;
     }
+#ifdef _WIN32
+    // The tensors read where the model file is mapped (the dense matrices, now in VRAM) leave their pages in the
+    // working set, which the available-RAM figure park_live goes by does not count.  Only those pages are handed
+    // back, once: VirtualUnlock on pages that are not locked takes them out of the working set (as mm3_os.hpp's
+    // drop_mapped).  token_embd stays: its rows are read on the host every token.  Not with IK2_HOST=mmap, where
+    // the experts are the mapping.
+    if (!host_mmap) {
+        auto drop = [](const uint8_t* p, const uint8_t* q) {   // (the whole pages of [p, q))
+            const uintptr_t pg = 4096, lo = ((uintptr_t) p + pg - 1) / pg * pg, hi = (uintptr_t) q / pg * pg;
+            if (hi > lo) (void) VirtualUnlock((LPVOID) lo, (SIZE_T) (hi - lo));
+        };
+        for (const auto& F : S.files) {
+            if (F->tensors().empty()) continue;
+            const auto& t0 = F->tensors().front();
+            const uint8_t* base = F->tensor_data(t0) - t0.offset - F->data_start();
+            const uint8_t *lo = base + F->data_start(), *hi = base + F->file_size();
+            const strata::TensorInfo* e = F->find("token_embd.weight");
+            if (!e) {
+                drop(lo, hi);
+            } else {
+                drop(lo, F->tensor_data(*e));
+                drop(F->tensor_data(*e) + tensor_bytes(*e), hi);
+            }
+        }
+    }
+#endif
     // the caches' counters, summed over the GPUs
     auto ec_sum = [&](auto f) {
         double v = 0;
@@ -7933,17 +7977,26 @@ int main(int argc, char** argv) {
             size_t held = 0;
             for (auto& p : parks) held += p->bytes;
             double free_b = ram_free_now();
+            // (the RAM kept free beside the parked conversations: 4 GiB, IK2_PARK_RESERVE_GIB; 1 with pinned experts,
+            //  where most of the engine's memory is locked and a 31 GB laptop has 1.5-5 GB available while it runs -
+            //  4 there refused every park, ~0.2 GiB for a 5.6K-token chat; a park is pageable heap, touched only when
+            //  the conversation comes back)
+            const double reserve = (getenv("IK2_PARK_RESERVE_GIB") ? std::max(0.0, std::atof(getenv("IK2_PARK_RESERVE_GIB")))
+                                                                   : host_mmap ? 4.0 : 1.0) * G;
 #ifdef _WIN32
-            // The model file's pages stay in the engine's working set after the load, though the weights are in
-            // VRAM, and Windows counts them as taken.  Handed back to its standby list (a page used again comes
-            // back from there) they are free for this - about the model's size.
-            if ((double) need > ((double) held + free_b - 4 * G) / 2 - (double) held && now() - park_trimmed > 60) {
+            // IK2_HOST=mmap: the experts are the model file's pages, in the working set after the load though they
+            // are in VRAM, and Windows counts them as taken.  Handed back to its standby list (a page used again
+            // comes back from there) they are free for this - about the model's size.  Not with pinned experts: a
+            // whole-set trim there takes the CPU lane's memory, the heap and the snapshots too, private pages that go
+            // to the pagefile just when RAM is short; the mapping's own pages went back after the load.
+            if (host_mmap && (double) need > ((double) held + free_b - reserve) / 2 - (double) held &&
+                now() - park_trimmed > 60) {
                 park_trimmed = now();
                 SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
                 free_b = ram_free_now();
             }
 #endif
-            double room = ((double) held + free_b - 4 * G) / 2;
+            double room = ((double) held + free_b - reserve) / 2;
             if (park_cap_gib > 0) room = std::min(room, park_cap_gib * G);
             while (!parks.empty() && ((double) (held + need) > room || parks.size() >= kParkMax)) {
                 int lru = -1;
@@ -8392,7 +8445,7 @@ int main(int argc, char** argv) {
             const bool use_cand = !(getenv("IK2_CAND") && !std::atoi(getenv("IK2_CAND")));
             bool cand = false;   // the last token's logits came as candidates (g_cand), not in `last`
             const char* reason = "length";
-            int n_out = 0;
+            int n_out = 0, follow_at = 32;
             int greedy_tok = temp <= 0 && !last.empty() ? pick(last.data()) : -1;
             int pending_sample = -1;
             const RowSampler suffix_sample = temp > 0 ? RowSampler(pick) : RowSampler{};
@@ -8415,7 +8468,7 @@ int main(int argc, char** argv) {
                 pending_sample = -1;
                 ++n_out;
                 if (n_out % 128 == 0) vram_log("decode");
-                if (n_out % 32 == 0) vram_follow(false);
+                if (n_out >= follow_at) vram_follow(false), follow_at = n_out + 32;   // (a speculative step adds several)
                 std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", tok);
                 std::fflush(stdout);
                 if (std::find(stops.begin(), stops.end(), tok) != stops.end()) {
