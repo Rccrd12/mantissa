@@ -5756,6 +5756,18 @@ void embed_row(Model& M, int t, float* raw, float* out) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Every CUDA kernel loaded when the context is created, before the expert cache takes the free VRAM (as
+    // generate.cpp does).  With CUDA's default lazy loading, a kernel first used mid-prompt found no VRAM left for its
+    // code, and ik2::k::check aborted the engine (0xC0000409): "ik2::k::conv4_hist: launch failed: out of memory" at
+    // the first prompt pass with a 96K context on an 8 GB card, and the same abort under run_prefill_moe with a
+    // desktop that had grown.
+    if (std::getenv("CUDA_MODULE_LOADING") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("CUDA_MODULE_LOADING", "EAGER");
+#else
+        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+#endif
+    }
     std::string model, toks, dump, draft_path;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     int kv_chunk = 0;   // (the tokens a chunk the sliding layers' KV rings hold beside their window: chunk, or a lent one)
