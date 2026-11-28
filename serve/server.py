@@ -4738,6 +4738,12 @@ class Service:
                 answered = bool(pre_events)             # any answer (text or a call) went out yet
                 for ev in pre_events:                   # a required call's opening (prepare put it in the prompt)
                     yield "event", ev
+                # A call goes out whole at its end (InklingRewriter, the tags' parsers): a long one - a whole file the
+                # model writes into write_file - keeps the stream silent while the engine writes it, 12 minutes for
+                # 26K tokens, and a client with a stream-idle timeout (Lumo's: a minute once the answer flows) took
+                # the answer for hung and gave it up.  So while the tokens come and nothing goes out, a keep-alive
+                # every queue_ping_seconds(), as a request waiting in the queue has (#483).
+                quiet_every, last_out = queue_ping_seconds(), time.monotonic()
                 try:
                     for t in gen:
                         if t is None:                   # heartbeat while the engine is quiet
@@ -4893,6 +4899,7 @@ class Service:
                                 pending.append(ev)      # (a call: held back until the answer ends)
                             else:
                                 answered = answered or ev.kind != "reasoning"
+                                last_out = time.monotonic()
                                 yield "event", ev
                             if single_tool and ev.kind == "tool_call" and ev.complete:
                                 stopped = True
@@ -4900,6 +4907,9 @@ class Service:
                         if stopped:
                             finish = "stop"
                             break
+                        if time.monotonic() - last_out >= quiet_every:   # (see quiet_every above)
+                            last_out = time.monotonic()
+                            yield "ping", None
                     yield from flush()
                     if held:                    # the run ended on what only looked like a marker's start
                         was = parser.state
