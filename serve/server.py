@@ -1896,16 +1896,9 @@ class Vision:
     resident), for a second or two of start-up per request with new pictures."""
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
-        args = [cfg["exe"], "--mmproj", cfg["mmproj"], "--model", cfg["model"]]
-        if cfg.get("gpu"):
-            args.append("--gpu")
-        if cfg.get("threads"):
-            args += ["--threads", str(cfg["threads"])]
-        if cfg.get("max_tokens"):
-            args += ["--max-tokens", str(cfg["max_tokens"])]
-        if cfg.get("no_flash_attn"):   # GLM-5.3's encoder on a GPU: full-precision attention (cosine 0.9997 vs 0.999)
-            args.append("--no-flash-attn")
-        self.args, self.log, self.env = args, log, env
+        self.args, self.log, self.env = self.command_line(cfg), log, env
+        # (on demand: a picture the model cannot lend the GPU's memory for this time is read on the CPU instead)
+        self.cpu_args = self.command_line(cpu_vision(dict(cfg, max_tokens=cfg.get("cpu_max_tokens"))))
         self.dir = Path(tempfile.mkdtemp(prefix="maya-vision-"))
         self.proc = None
         self.lend = self.reclaim = None   # on demand: callables (the engine's VLEND / VRECLAIM), wired by main()
@@ -1915,12 +1908,31 @@ class Vision:
         if start:
             self._start()
 
+    @staticmethod
+    def command_line(cfg: dict) -> list[str]:
+        args = [cfg["exe"], "--mmproj", cfg["mmproj"], "--model", cfg["model"]]
+        if cfg.get("gpu"):
+            args.append("--gpu")
+        if cfg.get("threads"):
+            args += ["--threads", str(cfg["threads"])]
+        if cfg.get("max_tokens"):
+            args += ["--max-tokens", str(cfg["max_tokens"])]
+        if cfg.get("no_flash_attn"):   # GLM-5.3's encoder on a GPU: full-precision attention (cosine 0.9997 vs 0.999)
+            args.append("--no-flash-attn")
+        return args
+
     def _start(self):
+        args = self.args
         if self.lend is not None:
             self.settle()
-            self.lend()
+            try:
+                self.lend()
+                args = args + ["--no-warmup"]
+            except ValueError as e:     # (the GPU short of memory now - another program took some: the CPU, once)
+                print(f"[maya] images: {e} - this time the pictures are read on the CPU", flush=True)
+                args = self.cpu_args
         try:
-            self.proc = subprocess.Popen(self.args + (["--no-warmup"] if self.lend is not None else []),
+            self.proc = subprocess.Popen(args,
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=self.log or subprocess.DEVNULL, text=True, encoding="utf-8",
                                          bufsize=1, env=self.env)
@@ -2118,6 +2130,27 @@ class Vision:
             self.proc.wait(timeout=10)
         except Exception:
             self.proc.kill()
+
+
+CPU_VISION_MAX_TOKENS = 1024   # an encoder on the CPU: at most this many image tokens a picture (MAYA_VISION_CPU_MAX_TOKENS)
+
+
+def cpu_vision(vcfg: dict) -> dict:
+    """The vision config for an encoder that runs on the CPU.  Without a "max_tokens" of its own a picture is read at
+    the projector's own limit - Inkling 2's is 4096 image tokens, and a picture under it is read at its own size: a
+    full-size screenshot took ~80 s on a laptop's CPU, the ViT's attention growing with the square of the tokens.  On the CPU a picture is read at most at CPU_VISION_MAX_TOKENS (MAYA_VISION_CPU_MAX_TOKENS; 0 =
+    the projector's own limit): mtmd scales it down to that, keeping its shape - several times faster to encode, and
+    fewer tokens for the model to read.  A config's own "max_tokens" stays."""
+    out = dict(vcfg, gpu=False)
+    if out.get("max_tokens"):
+        return out
+    try:
+        cap = int(os.environ.get("MAYA_VISION_CPU_MAX_TOKENS") or CPU_VISION_MAX_TOKENS)
+    except ValueError:
+        cap = CPU_VISION_MAX_TOKENS
+    if cap > 0:
+        out["max_tokens"] = cap
+    return out
 
 
 def vision_footprint(vcfg: dict, env: dict, cache_file: Path, gpu: int) -> tuple[int, int] | None:
@@ -4738,6 +4771,12 @@ class Service:
                 answered = bool(pre_events)             # any answer (text or a call) went out yet
                 for ev in pre_events:                   # a required call's opening (prepare put it in the prompt)
                     yield "event", ev
+                # A call goes out whole at its end (InklingRewriter, the tags' parsers): a long one - a whole file the
+                # model writes into write_file - keeps the stream silent while the engine writes it, 12 minutes for
+                # 26K tokens, and a client with a stream-idle timeout (Lumo's: a minute once the answer flows) took
+                # the answer for hung and gave it up.  So while the tokens come and nothing goes out, a keep-alive
+                # every queue_ping_seconds(), as a request waiting in the queue has (#483).
+                quiet_every, last_out = queue_ping_seconds(), time.monotonic()
                 try:
                     for t in gen:
                         if t is None:                   # heartbeat while the engine is quiet
@@ -4893,6 +4932,7 @@ class Service:
                                 pending.append(ev)      # (a call: held back until the answer ends)
                             else:
                                 answered = answered or ev.kind != "reasoning"
+                                last_out = time.monotonic()
                                 yield "event", ev
                             if single_tool and ev.kind == "tool_call" and ev.complete:
                                 stopped = True
@@ -4900,6 +4940,9 @@ class Service:
                         if stopped:
                             finish = "stop"
                             break
+                        if time.monotonic() - last_out >= quiet_every:   # (see quiet_every above)
+                            last_out = time.monotonic()
+                            yield "ping", None
                     yield from flush()
                     if held:                    # the run ended on what only looked like a marker's start
                         was = parser.state
@@ -7549,14 +7592,18 @@ def main() -> int:
             if fp is None:
                 print("[maya] images: the vision encoder could not be measured on the GPU - it runs on the CPU",
                       flush=True)
-                vcfg, on_demand = dict(vcfg, gpu=False), False
+                vcfg, on_demand = cpu_vision(vcfg), False
             else:
                 vcfg = dict(vcfg, max_tokens=fp[0])
                 engine_env = dict(env, MAYA_GLM_VISION_LEND_MB=str((fp[1] >> 20) + 1))
                 print(f"[maya] images: the vision encoder needs {fp[1] / 2**30:.2f} GB on this GPU at up to {fp[0]} "
                       "image tokens", flush=True)
         if vcfg and not on_demand:
-            print("loading the vision encoder ...", flush=True)
+            if not vcfg.get("gpu"):
+                vcfg = cpu_vision(vcfg)
+            print("loading the vision encoder ..." + (f" (on the CPU, up to {vcfg['max_tokens']} image tokens a "
+                                                      "picture)" if not vcfg.get("gpu") and vcfg.get("max_tokens")
+                                                     else ""), flush=True)
             vision = Vision(vcfg, log=vlog, env=venv)
         print("loading the model (the first start takes a minute or two) ...", flush=True)
         if len(gpu_list(cfg)) > 1:
@@ -7612,15 +7659,20 @@ def main() -> int:
         if on_demand:
             lent = int(engine.info.get("vision_lend") or 0)
             if lent > 0:
-                vision = Vision(vcfg, log=vlog, env=venv, start=False)
+                vision = Vision(dict(vcfg, cpu_max_tokens=(cfg.get("vision") or {}).get("max_tokens")), log=vlog,
+                                env=venv, start=False)
                 vision.lend = lambda: engine.command("VLEND", "VLENT")
                 vision.reclaim = lambda: engine.command("VRECLAIM", "VRECLAIMED")
                 print(f"[maya] images: the vision encoder starts when a picture arrives, in {lent / 2**30:.2f} GB "
                       "the model lends it", flush=True)
             else:   # the model's GPU memory is too small to lend that much (or an engine without lending)
+                # (the cap measured for the GPU is not the CPU's: the config's own, else CPU_VISION_MAX_TOKENS)
+                vcfg = cpu_vision(dict(vcfg, max_tokens=(cfg.get("vision") or {}).get("max_tokens")))
+                cap = vcfg.get("max_tokens") or "the projector's"
                 print("[maya] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
-                      "runs on the CPU", flush=True)
-                vision = Vision(dict(vcfg, gpu=False), log=vlog, env=venv)
+                      f"runs on the CPU (up to {cap} image tokens a picture; \"resident\": true in the config's "
+                      "\"vision\" keeps it on the GPU beside the model)", flush=True)
+                vision = Vision(vcfg, log=vlog, env=venv)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."],

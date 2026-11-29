@@ -39,7 +39,7 @@ cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAM
 cmake --build build-vision -j 24 --target maya-vision
 ```
 
-This build runs the encoder on the CPU. For the GPU add `-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` and use the `ik2-mini-gpu-vision.json` config: the encoder then holds 1.3 GiB of VRAM and the context drops to 262,144.
+This build runs the encoder on the CPU. For the GPU add `-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` and use the `ik2-mini-gpu-vision.json` config: the encoder then holds 1.3 GiB of VRAM and the context drops to 262,144. On the CPU a picture gets at most 1,024 image tokens unless the config's `"vision"` sets `"max_tokens"` (`MAYA_VISION_CPU_MAX_TOKENS`): at the projector's own 4,096 a full-size screenshot took ~80 s on a laptop. With the CUDA build, `"gpu": true` without `"resident"` runs the encoder on the GPU only while it reads a request's pictures: the expert cache lends it the memory and takes it back after (it needs `IK2_VRAM_FOLLOW`, on by default under Windows; elsewhere set it to 1).
 
 ### 3. Get the weights and the tokenizer
 
@@ -165,7 +165,7 @@ Decode slows down with depth for a physical reason. 8 of the 48 layer visits att
 
 | Setting | What it does |
 |---|---|
-| `IK2_ROOM_MIB=256` | The VRAM left free beside the cache: 256 MiB instead of 2 GiB |
+| `IK2_ROOM_MIB=auto` | The VRAM left free beside the cache at load: 256 MiB instead of 2 GiB. The cache then follows what the GPU has free (`IK2_VRAM_FOLLOW`, on by default): a monitor on the GPU takes more VRAM as windows open on it, and once the GPU is full Windows moves some of the engine's buffers into host memory, or all of it out of VRAM between requests, without a word (10 to 25 tok/s instead of 35 to 38 on an RTX 5070 Laptop with a 4K monitor on its HDMI port). The cache gives back VRAM to keep 400 MiB free and takes it again when the room comes back. Without that (`IK2_VRAM_FOLLOW=0`, or no NVML) `auto` leaves 384 MiB when a monitor is on the GPU. A number sets the margin itself |
 | `IK2_DENSE=q8` | The dense weights as the GGUF's Q8_0 blocks: half the VRAM of the FP16 copy, which leaves more room for the cache |
 | `IK2_UP_MS=5` | A copy over PCIe priced so high that the CPU computes every miss. A narrow link stalls the GPU on each copy |
 | `IK2_CPU_Q8=1` | The CPU computes the Q8_0 experts of layers 20 to 23 too. Without it, a miss there waits for an 8 MB copy |

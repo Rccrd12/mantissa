@@ -22,6 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import CTX_SLACK, ByteTokenizer, carry_embeddings, died_text, EngineDied, EngineFault, MockEngine, RequestStat, Service, StrataEngine, parse_cors_origins, request_timings, serve  # noqa: E402
+import serve.server as S  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CTX = 4096
@@ -2363,6 +2364,71 @@ class TestCarryEmbeddings(unittest.TestCase):
         worker.start()
         worker.join()
         self.assertEqual(seen, ["req-1.sve"])
+
+
+class CpuVision(unittest.TestCase):
+    """An image encoder on the CPU reads a picture at most at CPU_VISION_MAX_TOKENS image tokens (Inkling 2's projector
+    allows 4096: a full-size screenshot took ~80 s on a laptop's CPU); a config's own cap stays."""
+
+    def setUp(self):
+        self.env = os.environ.pop("MAYA_VISION_CPU_MAX_TOKENS", None)
+
+    def tearDown(self):
+        os.environ.pop("MAYA_VISION_CPU_MAX_TOKENS", None)
+        if self.env is not None:
+            os.environ["MAYA_VISION_CPU_MAX_TOKENS"] = self.env
+
+    def test_default_cap(self):
+        v = S.cpu_vision({"exe": "maya-vision", "gpu": True})
+        self.assertEqual(v["max_tokens"], S.CPU_VISION_MAX_TOKENS)
+        self.assertFalse(v["gpu"])
+
+    def test_config_cap_stays(self):
+        self.assertEqual(S.cpu_vision({"max_tokens": 2048})["max_tokens"], 2048)
+
+    def test_env(self):
+        os.environ["MAYA_VISION_CPU_MAX_TOKENS"] = "512"
+        self.assertEqual(S.cpu_vision({})["max_tokens"], 512)
+        os.environ["MAYA_VISION_CPU_MAX_TOKENS"] = "0"           # (0: the projector's own limit)
+        self.assertNotIn("max_tokens", S.cpu_vision({}))
+        os.environ["MAYA_VISION_CPU_MAX_TOKENS"] = "lots"        # (not a number: the default, not a failed start)
+        self.assertEqual(S.cpu_vision({})["max_tokens"], S.CPU_VISION_MAX_TOKENS)
+
+    def test_args(self):
+        v = S.Vision(S.cpu_vision({"exe": "maya-vision", "mmproj": "m.gguf", "model": "t.gguf"}), start=False)
+        self.assertIn("--max-tokens", v.args)
+        self.assertEqual(v.args[v.args.index("--max-tokens") + 1], str(S.CPU_VISION_MAX_TOKENS))
+        self.assertNotIn("--gpu", v.args)
+
+
+class OnDemandVisionFallback(unittest.TestCase):
+    """The on-demand encoder: when the model cannot lend the GPU's memory this time (another program took some), the
+    request's pictures are read on the CPU - not a failed request - and the engine is asked for its memory back."""
+
+    @unittest.skipIf(os.name == "nt", "a shell script stands in for maya-vision")
+    def test_lend_refused_reads_on_the_cpu(self):
+        import tempfile
+        d = Path(tempfile.mkdtemp())
+        exe = d / "fake-vision"
+        exe.write_text('#!/bin/sh\necho "$@" > "%s"\necho READY 8\nwhile read l; do [ "$l" = QUIT ] && exit 0; done\n'
+                       % (d / "args"))
+        exe.chmod(0o755)
+        v = S.Vision({"exe": str(exe), "mmproj": "m.gguf", "model": "t.gguf", "gpu": True, "max_tokens": 4096},
+                     start=False)
+        calls = []
+
+        def lend():
+            calls.append("lend")
+            raise ValueError("the GPU could give the image encoder only 0.40 of the 1.30 GB it needs")
+        v.lend, v.reclaim = lend, lambda: calls.append("reclaim")
+        with v.active():
+            v._start()
+            args = (d / "args").read_text().split()
+        self.assertNotIn("--gpu", args)
+        self.assertNotIn("--no-warmup", args)
+        self.assertEqual(args[args.index("--max-tokens") + 1], str(S.CPU_VISION_MAX_TOKENS))   # (not the GPU's cap)
+        self.assertEqual(calls, ["lend", "reclaim"])
+        self.assertIsNone(v.proc)
 
 
 class VisionFootprint(unittest.TestCase):

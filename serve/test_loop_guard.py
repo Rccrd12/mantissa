@@ -1022,11 +1022,22 @@ class Collapse(unittest.TestCase):
         c = LG.collapse(msgs)
         self.assertEqual([m["content"] for m in c.messages[2:]], [f"Done.\n\n{code}"] * 2)
 
+    def long_work(self, n=120):
+        """A long conversation without a loop: n rounds, each a different command and result."""
+        msgs = [{"role": "user", "content": "port the parser"}]
+        for i in range(n):
+            msgs += [{"role": "assistant", "content": "", "reasoning_content": f"Step {i}: file part_{i}.c next.",
+                      "tool_calls": [{"id": f"w{i}", "type": "function", "function": {
+                          "name": "bash", "arguments": {"command": f"cat src/part_{i}.c"}}}]},
+                     {"role": "tool", "tool_call_id": f"w{i}", "content": f"int part_{i}(void) {{ return {i}; }}\n" * 8}]
+        return msgs
+
     def test_a_long_conversation_keeps_its_prompt_whole(self):
-        """#702: above COLLAPSE_MAX_CHARS the collapse is skipped, so the prompt's prefix stays the same and the
-        engine's conversation cache is still valid (a 126K-token prompt was read again, ~2 minutes)."""
-        msgs = self.turns(200)
+        """#702: a loop that begins above COLLAPSE_MAX_CHARS is not collapsed, so the prompt's prefix stays the same
+        and the engine's conversation cache is still valid (a 126K-token prompt was read again, ~2 minutes)."""
+        msgs = self.long_work() + self.turns(6)[1:]
         self.assertGreater(LG.conv_chars(msgs), LG.COLLAPSE_MAX_CHARS)
+        self.assertGreater(LG.conv_chars(msgs[:LG.echo_start(msgs)]), LG.COLLAPSE_MAX_CHARS)
         self.assertIsNone(LG.collapse(msgs))
         os.environ["MAYA_LOOP_GUARD_COLLAPSE_MAX"] = "1000000"          # (the behaviour before #702)
         try:
@@ -1035,6 +1046,30 @@ class Collapse(unittest.TestCase):
             self.assertIsNone(LG.collapse(msgs))
         finally:
             os.environ.pop("MAYA_LOOP_GUARD_COLLAPSE_MAX", None)
+
+    def test_a_collapsed_conversation_stays_collapsed_past_the_limit(self):
+        """A loop that began in a short conversation: its prompt stays collapsed as the conversation grows past
+        COLLAPSE_MAX_CHARS - every request's prompt starts as the one before did (made whole again at the limit, the
+        prompt was new from the first piece left out, and most of the conversation was read again)."""
+        msgs = self.turns(4, new=lambda i: f" Found: claim {i}." if i == 2 else "") + self.long_work()[1:]
+        self.assertGreater(LG.conv_chars(msgs), LG.COLLAPSE_MAX_CHARS)
+        self.assertLess(LG.conv_chars(msgs[:LG.echo_start(msgs)]), LG.COLLAPSE_MAX_CHARS)
+        whole = LG.collapse(msgs)
+        self.assertIsNotNone(whole)
+        seen = 0
+        for cut in range(3, len(msgs) + 1, 2):                         # (every request ends with a tool result)
+            part = LG.collapse(msgs[:cut])
+            if part is not None:
+                seen += 1
+                self.assertEqual(part.messages, whole.messages[:len(part.messages)])
+        self.assertGreater(seen, 100)
+
+    def test_echo_start(self):
+        self.assertIsNone(LG.echo_start(self.turns(2)))
+        msgs = self.turns(5)
+        self.assertEqual(LG.echo_start(msgs), 7)                       # the 3rd round's result: the 3rd copy
+        self.assertTrue(LG.echoes(msgs[:7]))
+        self.assertFalse(LG.echoes(msgs[:5]))
 
     def test_a_conversation_without_a_loop_is_untouched(self):
         msgs = [{"role": "user", "content": "x"}]

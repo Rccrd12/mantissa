@@ -540,26 +540,39 @@ def echoes(messages: list[dict]) -> bool:
     """Does the conversation carry a loop across turns: one paragraph in ECHO_TURNS of the model's messages, or one
     call made ECHO_TURNS times with the same arguments and result (or in a row, but for numbers and garbled bytes)?  (It only grows as the conversation does: once
     true it stays true, so the prompt collapse() makes stays the same prefix from one request to the next.)"""
+    return echo_start(messages) is not None
+
+
+def echo_start(messages: list[dict]) -> int | None:
+    """Where the conversation began to carry a loop (echoes()): the length of its shortest start that does - up to an
+    assistant message's results, where an earlier request of the same conversation ended - or None (no loop)."""
     para, calls, prev, run, longest = Counter(), Counter(), None, 0, 0
     for i, m in enumerate(messages):
         if m.get("role") != "assistant":
             continue
-        para.update({_key(p) for f in ("reasoning_content", "content") for p, _ in _units(m.get(f), f)
-                     if len(_key(p)) >= ECHO_MIN[f]})
-        keys = _round_keys(messages, i)[0]
+        new = {_key(p) for f in ("reasoning_content", "content") for p, _ in _units(m.get(f), f)
+               if len(_key(p)) >= ECHO_MIN[f]}
+        para.update(new)
+        keys, j = _round_keys(messages, i)
         calls.update(keys)
         if keys:                                # (in a row, but for numbers and garbled bytes: as _times)
             gists = [k[:2] + (_gist(k[2]),) for k in keys]
             run = run + 1 if gists == prev and not any("sleep" in k[1] for k in keys) else 1
             prev, longest = gists, max(longest, run)
-    return any(n >= ECHO_TURNS for n in para.values()) or any(n >= ECHO_TURNS for n in calls.values()) or \
-        longest >= ECHO_TURNS
+        # (only what this message added can reach ECHO_TURNS now: the counts before it were all below)
+        if any(para[k] >= ECHO_TURNS for k in new) or any(calls[k] >= ECHO_TURNS for k in keys) or \
+                longest >= ECHO_TURNS:
+            return j
+    return None
 
 
-# Above this many characters of conversation (roughly tokens x 3.5) the prompt is left whole: collapsing history
-# rewrites the prompt's prefix, and the engine's conversation cache (snapshot/checkpoints) then no longer matches, so
-# the whole conversation is read again (a 126K-token prompt: 16 chunks, ~2 minutes, #702).  The generation-side
-# protections (stops_short, keep_going, the repetition penalty) still apply to long conversations.
+# A loop that begins above this many characters of conversation (roughly tokens x 3.5) leaves the prompt whole:
+# collapsing history rewrites the prompt's prefix, and the engine's conversation cache (snapshot/checkpoints) then no
+# longer matches, so the whole conversation is read again (a 126K-token prompt: 16 chunks, ~2 minutes, #702).  The
+# generation-side protections (stops_short, keep_going, the repetition penalty) still apply to long conversations.
+# A conversation whose loop began below it stays collapsed as it grows past it: its requests have had the collapsed
+# prompt since, and the whole one from then on was a new prefix - the cache lost from the first piece left out, most
+# of the conversation read again.
 # MAYA_LOOP_GUARD_COLLAPSE_MAX overrides it; 0 = no limit (the behaviour before #702).
 COLLAPSE_MAX_CHARS = 32000
 
@@ -587,15 +600,19 @@ def collapse(messages: list[dict]) -> Collapse | None:
     model sees is then what it found, once - not dozens of copies of the same thoughts to go on from (GLM-5.3 had
     "Hmm - hold on: I realize something important." 543 times in an 88K prompt, 89% of its own text repeats).  Each
     message depends only on the ones before it, so the next request's prompt starts the same.  None: no loop,
-    nothing to leave out, or a conversation above COLLAPSE_MAX_CHARS (whose prompt must not change, #702)."""
-    if not echoes(messages):
+    nothing to leave out, or a loop that began above COLLAPSE_MAX_CHARS of conversation (whose prompt must not
+    change, #702).  Whether to collapse depends only on where the loop began, so it is the same for every request of
+    the conversation from then on: a prompt that was collapsed stays collapsed (crossing the limit made it whole again
+    - a new prefix, the engine's cache lost from the first piece that had been left out)."""
+    start = echo_start(messages)
+    if start is None:
         return None
     try:
         limit = int(os.environ.get("MAYA_LOOP_GUARD_COLLAPSE_MAX") or COLLAPSE_MAX_CHARS)
     except ValueError:          # (a setting that is not a number: the default, not a failed request)
         limit = COLLAPSE_MAX_CHARS
-    if limit and conv_chars(messages) > limit:
-        return None          # a long conversation keeps its prompt whole: the engine's cache stays valid (#702)
+    if limit and conv_chars(messages[:start]) > limit:
+        return None          # a loop in a long conversation keeps its prompt whole: the engine's cache stays valid (#702)
     out, seen, made, paras, rounds, i, last = [], set(), set(), 0, 0, 0, None
     while i < len(messages):
         m = messages[i]

@@ -212,6 +212,34 @@ class Parser(unittest.TestCase):
         out = r.feed(MODEL + "get_weather" + CALL + '{"name":"get_wea') + r.finish()
         self.assertEqual(out, '{"name":"get_wea')
 
+    def test_long_call_streams(self):   # (a file written into a tool: its pieces go out as they come)
+        html = "<!DOCTYPE html>\n<p class=\"a\">x \\ y</p>\n" * 120
+        args = {"path": "game.html", "content": html, "lines": 240, "opts": {"a": [1, "<b>"]}}
+        text = MODEL + THINK + "Writing it." + END + call("write_file", args) + EOS
+        for step in (1, 5, 64):
+            with self.subTest(step=step):
+                p, before = OutputParser(thinking=True, tools=[t["function"] for t in TOOLS], stream_tools=True,
+                                         inkling=True), []
+                pieces = [text[i:i + step] for i in range(0, len(text), step)]
+                for piece in pieces[:-len(END + EOS) // step - 1]:   # (all but the call's end)
+                    before += p.feed(piece)
+                streamed = "".join(e.text for e in before if e.kind == "tool_args")
+                self.assertTrue(any(e.kind == "tool_start" for e in before))
+                self.assertGreater(len(streamed), len(html) // 2)   # (most of the file out before the call ends)
+                rest = []
+                for piece in pieces[-len(END + EOS) // step - 1:]:
+                    rest += p.feed(piece)
+                rest += p.finish()
+                calls = [(e.call.name, e.call.arguments) for e in before + rest if e.kind == "tool_call"]
+                self.assertEqual(calls, [("write_file", args)])
+                whole = "".join(e.text for e in before + rest if e.kind == "tool_args")
+                self.assertEqual(json.loads(whole), args)   # (the pieces make the same JSON)
+        # cut off inside the file: closed where it stands
+        r = InklingRewriter(thinking=False)
+        body = json.dumps({"name": "write_file", "args": {"path": "a", "content": html}})[:1500]
+        out = r.feed(MODEL + "write_file" + CALL + body) + r.finish()
+        self.assertTrue(out.startswith("<tool_call>write_file") and out.endswith("</arg_value></tool_call>"))
+
     def test_unfinished_call_is_text(self):
         r = InklingRewriter(thinking=False)
         out = r.feed(MODEL + "get_weather" + CALL + '{"name":"get_weather","args":{"ci') + r.finish()
