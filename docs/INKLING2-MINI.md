@@ -39,7 +39,7 @@ cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAM
 cmake --build build-vision -j 24 --target maya-vision
 ```
 
-This build runs the encoder on the CPU. For the GPU add `-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` and use the `ik2-mini-gpu-vision.json` config: the encoder then holds 1.3 GiB of VRAM and the context drops to 262,144.
+This build runs the encoder on the CPU. For the GPU add `-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` and use the `ik2-mini-gpu-vision.json` config: the encoder then holds 1.3 GiB of VRAM and the context drops to 262,144. On the CPU a picture gets at most 1,024 image tokens unless the config's `"vision"` sets `"max_tokens"` (`MAYA_VISION_CPU_MAX_TOKENS`): at the projector's own 4,096 a full-size screenshot took ~80 s on a laptop. With the CUDA build, `"gpu": true` without `"resident"` runs the encoder on the GPU only while it reads a request's pictures: the expert cache lends it the memory and takes it back after (it needs `IK2_VRAM_FOLLOW`, on by default under Windows; elsewhere set it to 1).
 
 ### 3. Get the weights and the tokenizer
 
