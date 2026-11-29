@@ -59,6 +59,16 @@ Isa isa() {
     return v;
 }
 
+// A wait on chunks another thread of the lane holds: a short spin, then the core given away every kYieldEvery spins.
+// With more threads ready than cores - a build or another program busy beside the engine, or more workers than the
+// CPU has cores - the thread holding the chunk may be the one the OS put aside, and a waiter that only spins keeps it
+// from running on its core until the scheduler's slice ends (milliseconds, every token's every visit).
+constexpr uint32_t kYieldEvery = 1024;   // (~30-100 us of _mm_pause: a chunk's rows take ~10-50 us)
+inline void relax(uint32_t& spin) {
+    if (++spin % kYieldEvery) _mm_pause();
+    else std::this_thread::yield();
+}
+
 }  // namespace
 
 bool available() {
@@ -141,7 +151,7 @@ void Pool::wait() {
     // a batch: the caller takes chunks too, then waits for the ones still being run
     if (const uint32_t g = gen_.load(std::memory_order_acquire); g && b_total_) {
         batch_work(g);
-        while (done_chunks_.load(std::memory_order_acquire) < b_total_) _mm_pause();
+        for (uint32_t spin = 0; done_chunks_.load(std::memory_order_acquire) < b_total_;) relax(spin);
         b_total_ = 0;
     }
     for (int spin = 0; spin < 200000; ++spin) {   // (the caller spins too: the work is short)
@@ -420,7 +430,7 @@ void Pool::batch_work(uint32_t gen) {
         } else {
             const int k2 = k - n * per1, j = k2 / per2, c = k2 % per2;
             ExpertJob* job = &jobs[j];
-            while (left1_[j].load(std::memory_order_acquire) > 0) _mm_pause();
+            for (uint32_t spin = 0; left1_[j].load(std::memory_order_acquire) > 0;) relax(spin);
             const int r0 = c * rows2, r1 = std::min(C, r0 + rows2);
             (job->q8 ? q8_0_rows : nvfp4_rows)(job->down, F, r0, r1, hbuf + (size_t) j * F, job->y + r0);
         }

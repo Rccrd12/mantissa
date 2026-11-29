@@ -3412,7 +3412,10 @@ void kvx_setup(Model& M, ExpertCache& EC, bool lend) {
 }
 
 // Before KV rows up to `rows` (exclusive) are written: see above.
+void kv_grow_to(int rows);
+
 void kvx_guard(int rows) {
+    kv_grow_to(rows);   // (IK2_KV_GROW: memory under the rows about to be written)
     if (!g_kvx) return;
     ExpertCache& EC = dev_cache(0);
     bool idle = false;
@@ -3502,6 +3505,215 @@ int64_t g_follow_host_ref = -1;   // this process's non-local memory once the fi
 uint64_t g_follow_given = 0, g_follow_taken = 0;
 int g_follow_shrinks = 0, g_follow_grows = 0;
 
+// The cache given back (shrink) or taken again (grow) in whole chunks until `want` bytes are covered or no pool can move
+// more: the plan one chunk at a time to the pool with the most left to give (above a layer's experts and 16, as at
+// load) or to take (up to its load size), then the GPU idle and the chunks moved.  The bytes moved (`ms`: how long);
+// -1 when nothing was planned (every pool at its least or at its load size, or a prompt's scratch lent).
+int64_t follow_resize(bool shrink, int64_t want, double& ms) {
+    ms = 0;
+    ExpertCache& EC = dev_cache(0);
+    std::vector<int> plan(EC.pools.size(), 0);
+    int64_t planned = 0;
+    for (size_t p = 0; p < EC.pools.size(); ++p)
+        if (EC.can_follow((int) p) && EC.pools[p].n_active != EC.pools[p].n_live) return -1;   // (a prompt's scratch lent)
+    auto left = [&](size_t p) -> int64_t {   // chunks pool p can still give (shrink) or take (grow)
+        const auto& P = EC.pools[p];
+        if (!EC.can_follow((int) p)) return 0;
+        const int64_t mapped = (int64_t) P.handles.size() - (shrink ? plan[p] : -plan[p]);
+        if (!shrink) return (int64_t) (P.range_bytes / P.chunk_bytes) - mapped;
+        const int floor_s = std::min(P.n_base, EC.E + 16);
+        const int64_t keep = ((int64_t) floor_s * (int64_t) P.slot_bytes + (int64_t) P.chunk_bytes - 1) / (int64_t) P.chunk_bytes;
+        return std::max<int64_t>(0, mapped - keep);
+    };
+    while (planned < want) {
+        int best = -1;
+        int64_t most = 0;
+        for (size_t p = 0; p < EC.pools.size(); ++p)
+            if (left(p) > most) most = left(p), best = (int) p;
+        if (best < 0) break;
+        ++plan[best];
+        planned += (int64_t) EC.pools[best].chunk_bytes;
+    }
+    if (!planned) return -1;
+    // the GPU idle, the token graph's reserve back in the cache (its table is rebuilt from the cache next token)
+    CU(cudaDeviceSynchronize());
+    g_seq_done = g_seq_next - 1;
+    tg_release();
+    g_tg.dirty = true;
+    Work& W = dev_work(0);
+    for (int i = 0; i < Work::kPfRing; ++i) W.pf_layers[i] = -1;   // (no prefetch of before counts now)
+    size_t moved = 0;
+    const double t0 = now();
+    for (size_t p = 0; p < EC.pools.size(); ++p) {
+        if (!plan[p]) continue;
+        auto& P = EC.pools[p];
+        const size_t chunks = shrink ? P.handles.size() - (size_t) plan[p] : P.handles.size() + (size_t) plan[p];
+        const int slots = ExpertCache::slots_in_chunks(P, chunks);
+        moved += shrink ? EC.shrink((int) p, slots) : EC.grow((int) p, slots);
+    }
+    ms = (now() - t0) * 1e3;
+    return (int64_t) moved;
+}
+
+// What the cache could give back now (follow_resize's floor: a layer's experts and 16 a pool).
+int64_t follow_spare() {
+    if (!g_follow || g_fast) return 0;
+    const ExpertCache& EC = dev_cache(0);
+    int64_t b = 0;
+    for (size_t p = 0; p < EC.pools.size(); ++p) {
+        const auto& P = EC.pools[p];
+        if (!EC.can_follow((int) p)) continue;
+        const int floor_s = std::min(P.n_base, EC.E + 16);
+        const int64_t keep = ((int64_t) floor_s * (int64_t) P.slot_bytes + (int64_t) P.chunk_bytes - 1) / (int64_t) P.chunk_bytes;
+        b += std::max<int64_t>(0, (int64_t) P.handles.size() - keep) * (int64_t) P.chunk_bytes;
+    }
+    return b;
+}
+
+// ---- IK2_KV_GROW: the full layers' KV rows backed by memory only as far as the conversation reaches
+// A full layer's K and V hold --max-context rows each, allocated at load: with 128K on an 8 GB card that is about
+// 2.3 GB the expert cache does not get, and a prompt reads at half the speed it does with 64K (its passes run in the
+// cache's contiguous slots: 5.6K tokens in ~20 s, not ~10), though a chat rarely reaches those rows.  With
+// IK2_KV_GROW each full visit's K and V is a reserved range of addresses (CUDA's virtual memory management, as the
+// cache's pools) with memory under its first kKvGrowFirst rows; before rows past what is backed are written (kvx_guard,
+// before every forward and a parked conversation's return; at a request's start for its whole prompt, before a prompt's
+// pass borrows the cache's slots) the next rows get memory, kKvGrowStep at least and kKvGrowAhead past the write, the
+// expert cache giving back what the GPU lacks for them beside IK2_FOLLOW_FREE_MIB.  The rows' addresses never change,
+// so the kernels see the same buffers.  Rows once backed stay backed until the engine ends.  It replaces IK2_KV_LEND's
+// lending of the unused rows (they have no memory now); on by default where the cache follows the GPU's memory.
+struct KvGrowRange {
+    CUdeviceptr base = 0;
+    size_t bytes = 0, chunk = 0;
+    std::vector<CUmemGenericAllocationHandle> h;   // chunk i has memory while i < h.size()
+};
+bool g_kv_grow = false;
+std::vector<KvGrowRange> g_kvg;
+size_t g_kvg_row_b = 0;          // a row's bytes in a range (K or V of one full visit)
+int g_kvg_rows = 0, g_kvg_cap = 0;   // the rows every range has memory under; the rows a range holds
+constexpr int kKvGrowFirst = 8192, kKvGrowAhead = 1024, kKvGrowStep = 4096;
+int g_kvg_grows = 0;
+
+// A full visit's K or V of `rows` rows: the range reserved, no memory yet (nullptr: not possible).
+uint8_t* kv_grow_alloc(size_t rows, size_t row_b) {
+    KvGrowRange r;
+    r.chunk = g_vmm.gran;
+    r.bytes = (rows * row_b + r.chunk - 1) / r.chunk * r.chunk;
+    if (g_vmm.reserve(&r.base, r.bytes, r.chunk, 0, 0) != CUDA_SUCCESS) return nullptr;
+    g_kvg.push_back(std::move(r));
+    g_kvg_row_b = row_b, g_kvg_cap = (int) rows;
+    return (uint8_t*) (uintptr_t) g_kvg.back().base;
+}
+
+// Memory under the first `rows` rows of every range (false: the driver gave no more).
+bool kv_grow_map(int rows) {
+    rows = std::min(rows, g_kvg_cap);
+    for (auto& r : g_kvg) {
+        const size_t want = std::min(r.bytes / r.chunk, ((size_t) rows * g_kvg_row_b + r.chunk - 1) / r.chunk);
+        while (r.h.size() < want) {
+            CUmemGenericAllocationHandle h{};
+            if (!g_vmm.map_chunk(r.base + r.h.size() * r.chunk, r.chunk, h)) return false;
+            r.h.push_back(h);
+        }
+    }
+    size_t least = SIZE_MAX;
+    for (const auto& r : g_kvg) least = std::min(least, r.h.size() * r.chunk / g_kvg_row_b);
+    g_kvg_rows = (int) std::min<size_t>(least, (size_t) g_kvg_cap);
+    return true;
+}
+
+// Before rows up to `rows` (exclusive) are written: memory under them and kKvGrowAhead more (see above).
+void kv_grow_to(int rows) {
+    if (!g_kv_grow || g_kvg_rows >= g_kvg_cap || rows + kKvGrowAhead <= g_kvg_rows) return;
+    const int target = std::min(g_kvg_cap, std::max(rows + kKvGrowAhead, g_kvg_rows + kKvGrowStep));
+    int64_t need = 0;
+    for (const auto& r : g_kvg)
+        need += (int64_t) (std::min(r.bytes / r.chunk, ((size_t) target * g_kvg_row_b + r.chunk - 1) / r.chunk) -
+                           r.h.size()) * (int64_t) r.chunk;
+    const int before = g_kvg_rows;
+    int64_t given = 0;
+    double ms = 0;
+    uint64_t t = 0, u = 0;
+    if (need > 0 && g_follow && !g_fast && g_nvml.memory(t, u)) {
+        const int64_t lack = need + g_follow_free - ((int64_t) t - (int64_t) u);
+        if (lack > 0) {
+            given = follow_resize(true, lack, ms);
+            if (given > 0) g_follow_given += (uint64_t) given, ++g_follow_shrinks, g_follow_shrunk_at = now();
+        }
+    }
+    if (!kv_grow_map(target))
+        die("IK2_KV_GROW: no VRAM for the context's rows " + std::to_string(before) + " - " + std::to_string(target) +
+            " (IK2_KV_GROW=0: every row at load, as before)");
+    ++g_kvg_grows;
+    char m[256];
+    std::snprintf(m, sizeof m, "the context's rows backed up to %d of %d (%lld MiB more%s)", g_kvg_rows, g_kvg_cap,
+                  (long long) (need >> 20),
+                  given > 0 ? (", the expert cache gave back " + std::to_string(given >> 20) + " MiB").c_str() : "");
+    note(m);
+}
+
+// ---- the on-demand image encoder (serve/server.py's Vision with lend / reclaim; the GLM engine's VLEND / VRECLAIM)
+// maya-vision runs on the GPU only while it reads a request's pictures.  Before it starts (VLEND) the expert cache gives
+// the driver what the encoder needs beyond what the GPU has free - MAYA_GLM_VISION_LEND_MB, what the server measured,
+// and kVisMargin beside it - and does not grow while it runs; once it has ended (VRECLAIM) the cache takes those chunks
+// again.  The experts in the chunks given are dropped, as the follower's own shrink drops them: the next tokens read
+// them again.  Only with the follower (IK2_VRAM_FOLLOW: chunks that can be given back): without it INFO says
+// vision_lend=0 and the server keeps the encoder on the CPU.  On an 8 GB laptop the encoder on the CPU took ~80 s a
+// screenshot; Lumo's agent reads one after each browser step.
+int64_t g_vis_need = 0;     // MAYA_GLM_VISION_LEND_MB: the encoder's bytes (0: no on-demand encoder)
+bool g_vis_lent = false;    // between VLEND and VRECLAIM: the cache does not grow
+int64_t g_vis_given = 0;    // what VLEND gave back and VRECLAIM has not taken again yet
+constexpr int64_t kVisMargin = (int64_t) 128 << 20;   // VRAM left free beside the encoder
+
+// INFO's vision_lend: the encoder's need when the GPU's free memory and what the cache can give hold it, else 0.
+int64_t vision_lend_bytes() {
+    uint64_t total = 0, used = 0;
+    if (!g_follow || g_fast || g_vis_need <= 0 || !g_nvml.memory(total, used)) return 0;
+    const int64_t free_b = (int64_t) total - (int64_t) used;
+    return free_b + follow_spare() >= g_vis_need + kVisMargin ? g_vis_need : 0;
+}
+
+// VLEND -> "VLENT <bytes the cache gave back>" or "ERR ..."; VRECLAIM -> "VRECLAIMED" or "ERR ..." (the encoder's
+// memory not free yet: the server asks again).
+std::string vision_lend_cmd(bool lend) {
+    uint64_t total = 0, used = 0;
+    if (lend) {
+        if (!g_follow || g_fast || g_vis_need <= 0) return "ERR this engine does not lend the image encoder its GPU memory";
+        if (!g_nvml.memory(total, used)) return "ERR the GPU's free memory is not known";
+        const int64_t free_b = (int64_t) total - (int64_t) used;
+        const int64_t short_b = g_vis_need + kVisMargin - free_b;
+        double ms = 0;
+        const int64_t given = short_b > 0 ? std::max<int64_t>(0, follow_resize(true, short_b, ms)) : 0;
+        g_vis_given += given;
+        g_follow_shrunk_at = -1e30;   // (lent, not taken by another program: the follower's wait does not apply)
+        if (given < short_b) {        // (the cache at its least: the encoder would not fit - it stays off the GPU)
+            char m[200];
+            std::snprintf(m, sizeof m, "ERR the GPU could give the image encoder only %.2f of the %.2f GB it needs",
+                          (double) (free_b - kVisMargin + given) / 1073741824.0, (double) g_vis_need / 1073741824.0);
+            return m;
+        }
+        g_vis_lent = true;
+        std::fprintf(stderr, "maya-ik2: the image encoder gets %.2f GB of VRAM: %.2f GB free, %.2f GB from the expert "
+                             "cache (%.0f ms; taken again when it ends)\n",
+                     (double) g_vis_need / 1073741824.0, (double) std::max<int64_t>(0, free_b - kVisMargin) / 1073741824.0,
+                     (double) given / 1073741824.0, ms);
+        return "VLENT " + std::to_string(given);
+    }
+    g_vis_lent = false;
+    if (g_vis_given <= 0) return "VRECLAIMED";
+    if (!g_nvml.memory(total, used)) return "ERR the GPU's free memory is not known";
+    const int64_t room = (int64_t) total - (int64_t) used - g_follow_free;
+    double ms = 0;
+    const int64_t taken = room > 0 ? follow_resize(false, std::min(room, g_vis_given), ms) : 0;
+    if (taken < 0) g_vis_given = 0;   // (every pool at its load size again: nothing is owed)
+    else g_vis_given = std::max<int64_t>(0, g_vis_given - taken);
+    if (taken > 0)
+        std::fprintf(stderr, "maya-ik2: the expert cache took back %lld MiB from the image encoder (%.0f ms)\n",
+                     (long long) (taken >> 20), ms);
+    if (g_vis_given > kFollowSlack) return "ERR the image encoder's memory is not free yet";
+    g_vis_given = 0;   // (the rest: the follower takes it before a request, as any free memory)
+    return "VRECLAIMED";
+}
+
 // After a request: the first one's end sets what this process has in host memory when nothing was put there.
 void vram_follow_settled() {
     uint64_t n = 0;
@@ -3526,58 +3738,20 @@ void vram_follow(bool may_grow) {
     // (buffers in host memory: room for them and kFollowRoom more beside IK2_FOLLOW_FREE_MIB, then Windows' move)
     const int64_t room_for = moved_out ? g_follow_free + moved_out + kFollowRoom : g_follow_free;
     const bool shrink = free_b < g_follow_free - kFollowSlack || (moved_out && free_b < room_for - kFollowSlack);
-    const bool grow = !shrink && !moved_out && may_grow && free_b > g_follow_free + kFollowGrow &&
+    const bool grow = !shrink && !moved_out && may_grow && !g_vis_lent && free_b > g_follow_free + kFollowGrow &&
                       now() - g_follow_shrunk_at > kFollowWait;
     if (!shrink && !grow) return;
-    ExpertCache& EC = dev_cache(0);
-    // the plan, in whole chunks (what is given back or taken): one at a time to the pool with the most left to give
-    // (above a layer's experts and 16, as at load) or to take (up to its load size), until it covers what is wanted
-    std::vector<int> plan(EC.pools.size(), 0);
-    int64_t planned = 0;
-    const int64_t want = shrink ? room_for - free_b : free_b - g_follow_free;
-    for (size_t p = 0; p < EC.pools.size(); ++p)
-        if (EC.can_follow((int) p) && EC.pools[p].n_active != EC.pools[p].n_live) return;   // (a prompt's scratch lent)
-    auto left = [&](size_t p) -> int64_t {   // chunks pool p can still give (shrink) or take (grow)
-        const auto& P = EC.pools[p];
-        if (!EC.can_follow((int) p)) return 0;
-        const int64_t mapped = (int64_t) P.handles.size() - (shrink ? plan[p] : -plan[p]);
-        if (!shrink) return (int64_t) (P.range_bytes / P.chunk_bytes) - mapped;
-        const int floor_s = std::min(P.n_base, EC.E + 16);
-        const int64_t keep = ((int64_t) floor_s * (int64_t) P.slot_bytes + (int64_t) P.chunk_bytes - 1) / (int64_t) P.chunk_bytes;
-        return std::max<int64_t>(0, mapped - keep);
-    };
-    while (planned < want) {
-        int best = -1;
-        int64_t most = 0;
-        for (size_t p = 0; p < EC.pools.size(); ++p)
-            if (left(p) > most) most = left(p), best = (int) p;
-        if (best < 0) break;
-        ++plan[best];
-        planned += (int64_t) EC.pools[best].chunk_bytes;
-    }
-    if (!planned) return;   // (every pool at its least, or at its load size: nothing to do, and no wait for the GPU)
-    // the GPU idle, the token graph's reserve back in the cache (its table is rebuilt from the cache next token)
-    CU(cudaDeviceSynchronize());
-    g_seq_done = g_seq_next - 1;
-    tg_release();
-    g_tg.dirty = true;
-    Work& W = dev_work(0);
-    for (int i = 0; i < Work::kPfRing; ++i) W.pf_layers[i] = -1;   // (no prefetch of before counts now)
-    size_t moved = 0;
-    const double t0 = now();
-    for (size_t p = 0; p < EC.pools.size(); ++p) {
-        if (!plan[p]) continue;
-        auto& P = EC.pools[p];
-        const size_t chunks = shrink ? P.handles.size() - (size_t) plan[p] : P.handles.size() + (size_t) plan[p];
-        const int slots = ExpertCache::slots_in_chunks(P, chunks);
-        moved += shrink ? EC.shrink((int) p, slots) : EC.grow((int) p, slots);
-    }
+    double ms = 0;
+    const int64_t r = follow_resize(shrink, shrink ? room_for - free_b : free_b - g_follow_free, ms);
+    if (r < 0) return;   // (every pool at its least, or at its load size: nothing to do, and no wait for the GPU)
+    const size_t moved = (size_t) r;
     if (shrink) {
         g_follow_given += moved, ++g_follow_shrinks;
         g_follow_shrunk_at = now();
     } else {
         g_follow_taken += moved, ++g_follow_grows;
     }
+    ExpertCache& EC = dev_cache(0);
     if (!moved) return;
     uint64_t t2 = 0, u2 = 0;
     g_nvml.memory(t2, u2);
@@ -3587,10 +3761,39 @@ void vram_follow(bool may_grow) {
     std::snprintf(m, sizeof m, "VRAM %lld MiB free of %llu%s: the expert cache %s %zu MiB (%d slots now, %.0f ms), %lld MiB free",
                   (long long) (free_b >> 20), (unsigned long long) (total >> 20),
                   moved_out ? (", " + std::to_string(moved_out >> 20) + " MiB of buffers in host memory").c_str() : "",
-                  shrink ? "gave back" : "took back", moved >> 20, slots, (now() - t0) * 1e3,
+                  shrink ? "gave back" : "took back", moved >> 20, slots, ms,
                   (long long) (((int64_t) t2 - (int64_t) u2) >> 20));
     note(m);
 }
+
+// A decode that crawls says so in the log: under kSlowTokS tokens a second over at least kSlowSpan s (an answer that
+// writes a few hundred tokens in ten minutes looks, from outside, like a silent stall), at most once a minute, with what
+// the GPU had free and whether the follower moved any of this process's buffers to host memory.  The usual cause on a
+// laptop: another program busy on the CPU beside the CPU lane's workers (a build), or the GPU's memory taken by
+// another program.
+constexpr double kSlowTokS = 3.0, kSlowSpan = 10.0;
+double g_slow_said = -1e30;
+struct SlowWatch {
+    double t0 = now();
+    int n0 = 0;
+    void check(int n) {
+        const double t = now(), dt = t - t0;
+        if (dt < kSlowSpan) return;
+        const double rate = (n - n0) / dt;
+        t0 = t, n0 = n;
+        if (rate >= kSlowTokS || t - g_slow_said < 60) return;
+        g_slow_said = t;
+        uint64_t total = 0, used = 0, host = 0;
+        std::string gpu = g_nvml.memory(total, used) ? std::to_string((int64_t) (total - used) >> 20) + " MiB of VRAM free"
+                                                     : std::string("VRAM free not known");
+        if (g_follow_host_ref >= 0 && g_host_placed.bytes(host) && (int64_t) host > g_follow_host_ref + kFollowMoved)
+            gpu += ", " + std::to_string(((int64_t) host - g_follow_host_ref) >> 20) + " MiB of its buffers in host memory";
+        char m[400];
+        std::snprintf(m, sizeof m, "decode slowed to %.1f tok/s (%.0f s at token %d; %s): another program busy on the CPU "
+                      "(a build beside the CPU lane) or on the GPU's memory slows every token", rate, dt, n, gpu.c_str());
+        note(m);
+    }
+};
 
 ik2::cpu::ExpertJob g_tg_jobs[64];
 
@@ -5963,6 +6166,15 @@ int main(int argc, char** argv) {
         CB(cublasCreate(&g_dev[d].blas));
         CB(cublasSetStream(g_dev[d].blas, g_dev[d].s));
         CB(cublasSetMathMode(g_dev[d].blas, CUBLAS_DEFAULT_MATH));
+        // cuBLAS's workspace given now, before the expert cache takes the VRAM (IK2_BLAS_WS_MIB, 32: what cuBLAS
+        // asks for on Hopper and later).  Left to itself cuBLAS takes one from the stream's pool at the first large
+        // GEMM - mid-prompt, with the cache already sized - and when the GPU had no room it ran without and left the
+        // allocation's error behind, which the next kernel's check took for its own launch: "ik2::k::decode_f16_nvfp4:
+        // launch failed: out of memory" (0xC0000409) at a 40K-token prompt on an RTX 5070 Laptop 8 GB.
+        {
+            const size_t ws = (size_t) (getenv("IK2_BLAS_WS_MIB") ? std::max(1, atoi(getenv("IK2_BLAS_WS_MIB"))) : 32) << 20;
+            CB(cublasSetWorkspace(g_dev[d].blas, dalloc<uint8_t>(ws), ws));
+        }
     }
     g_ep = n_gpu == 2 && getenv("IK2_EP") && std::atoi(getenv("IK2_EP"));
     g_tp = n_gpu == 2 && !g_ep && getenv("IK2_TP") && std::atoi(getenv("IK2_TP"));
@@ -6323,6 +6535,22 @@ int main(int argc, char** argv) {
         g_kv_pt_d = dalloc<int>((size_t) g_parallel * g_kv_max_pages);
         CU(cudaMemset(g_kv_pt_d, 0, (size_t) g_parallel * g_kv_max_pages * sizeof(int)));
     }
+    {   // IK2_KV_GROW (above kv_grow_to): where the cache follows the GPU's memory, unless set to 0; =1 elsewhere
+        const char* kg = getenv("IK2_KV_GROW");
+        const char* fe = getenv("IK2_VRAM_FOLLOW");
+#ifdef _WIN32
+        const bool want = !(kg && !std::atoi(kg)) && !(fe && !std::atoi(fe));
+#else
+        const bool want = kg && std::atoi(kg);
+#endif
+        uint64_t t_ = 0, u_ = 0;
+        g_kv_grow = want && ctx > kKvGrowFirst && n_gpu == 1 && g_parallel == 1 && !dual() && !g_tp && !g_ep &&
+                    !g_kv_managed && !g_managed_experts && !g_fast_want && draft_path.empty() && g_nvml.open(0) &&
+                    g_nvml.memory(t_, u_) && g_vmm.open(0);
+        if (kg && std::atoi(kg) && !g_kv_grow)
+            note("IK2_KV_GROW: off (it needs a context past " + std::to_string(kKvGrowFirst) + ", one GPU and one "
+                 "sequence, no drafter, NVML and CUDA's virtual memory management)");
+    }
     M.V.resize(c.n_visit);
     for (int v = 0; v < c.n_visit; ++v) {
         Visit& Vi = M.V[v];
@@ -6334,7 +6562,14 @@ int main(int argc, char** argv) {
         Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(kv_chunk, ik2::draft::kBlock))
                                : (g_parallel > 1 ? g_kv_total_pages * k::kKvPageSize : ctx);
         const size_t kv_rows = Ly.sliding ? (size_t) g_parallel * Vi.kv_cap : (size_t) Vi.kv_cap;
-        if (g_kv_fp8) {
+        if (g_kv_grow && !Ly.sliding) {   // (a reserved range each, its memory as the conversation reaches it)
+            const size_t row_b = (size_t) KD * (g_kv_fp8 ? 1 : 2);
+            uint8_t* k = kv_grow_alloc(kv_rows, row_b);
+            uint8_t* vv = kv_grow_alloc(kv_rows, row_b);
+            if (!k || !vv) die("IK2_KV_GROW: no address range for a layer's KV rows (IK2_KV_GROW=0: as before)");
+            if (g_kv_fp8) Vi.kc8 = k, Vi.vc8 = vv;
+            else Vi.kc = (uint16_t*) k, Vi.vc = (uint16_t*) vv;
+        } else if (g_kv_fp8) {
             Vi.kc8 = kv_alloc<uint8_t>(kv_rows * KD, Ly.sliding);
             Vi.vc8 = kv_alloc<uint8_t>(kv_rows * KD, Ly.sliding);
         } else {
@@ -6345,6 +6580,16 @@ int main(int argc, char** argv) {
         Vi.h_v = dalloc<float>((size_t) g_parallel * 3 * KD);
         Vi.h_attn = dalloc<float>((size_t) g_parallel * 3 * C);
         Vi.h_mlp = dalloc<float>((size_t) g_parallel * 3 * C);
+    }
+    if (g_kv_grow) {
+        // (IK2_KV_GROW_FIRST: the rows backed at load, kKvGrowFirst - fewer to see a conversation's growth soon)
+        const int first = getenv("IK2_KV_GROW_FIRST") ? std::max(256, atoi(getenv("IK2_KV_GROW_FIRST"))) : kKvGrowFirst;
+        if (!kv_grow_map(first)) die("IK2_KV_GROW: no VRAM for the context's first rows (IK2_KV_GROW=0: as before)");
+        size_t all = 0;
+        for (const auto& r : g_kvg) all += r.bytes;
+        note("the context's rows backed as the conversation reaches them: " + std::to_string(g_kvg_rows) + " of " +
+             std::to_string(g_kvg_cap) + " now (" + std::to_string((g_kvg.size() * g_kvg_rows * g_kvg_row_b) >> 20) +
+             " of " + std::to_string(all >> 20) + " MiB)");
     }
     c.n_rows = (int) (S.info("output.weight")->elements() / C);
     M.out_w = load_mat(S, "output.weight", c.n_rows, (int) C);
@@ -6775,6 +7020,8 @@ int main(int argc, char** argv) {
         g_follow = want && can;
         EC.follow = g_follow;
         if (getenv("IK2_FOLLOW_FREE_MIB")) g_follow_free = (int64_t) std::max(0, atoi(getenv("IK2_FOLLOW_FREE_MIB"))) << 20;
+        if (const char* v = getenv("MAYA_GLM_VISION_LEND_MB"))   // (the on-demand image encoder's need: vision_lend_cmd)
+            g_vis_need = (int64_t) std::max(0LL, std::atoll(v)) << 20;
         if (fe && std::atoi(fe) && !can)
             note("IK2_VRAM_FOLLOW: off (it needs NVML, one GPU and one sequence, and CUDA's virtual memory management)");
     }
@@ -6826,8 +7073,10 @@ int main(int argc, char** argv) {
     {
         const bool want = getenv("IK2_KV_LEND") && std::atoi(getenv("IK2_KV_LEND"));
         const bool can = g_parallel == 1 && n_gpu == 1 && !dual() && !g_tp && !g_ep && draft_path.empty() &&
-                         !g_kv_managed && !g_managed_experts;
-        if (want && !can) std::printf("IK2_KV_LEND: off (one GPU, one sequence, no drafter, no managed memory)\n");
+                         !g_kv_managed && !g_managed_experts && !g_kv_grow;
+        if (want && g_kv_grow)   // (the unused rows have no memory to lend: the cache has it instead)
+            note("IK2_KV_LEND: off - IK2_KV_GROW gives the cache the memory of the rows the conversation has not reached");
+        else if (want && !can) std::printf("IK2_KV_LEND: off (one GPU, one sequence, no drafter, no managed memory)\n");
         g_kvx_log = getenv("IK2_KVX_LOG") && std::atoi(getenv("IK2_KVX_LOG"));
         kvx_setup(M, EC, want && can);
     }
@@ -8120,7 +8369,8 @@ int main(int argc, char** argv) {
         }
         vram_follow(false);   // (the room the first request's own buffers need, before they are made)
         if (serve_maya) {
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d\n", g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0);
+            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d vision_lend=%lld\n",
+                        g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0, (long long) vision_lend_bytes());
             std::printf("READY %d stop\n", ctx);
         } else {
             std::printf("@READY ctx %d\n", ctx);
@@ -8174,6 +8424,13 @@ int main(int argc, char** argv) {
             if (cmd == "QUIT") {
                 pop_dump();
                 break;
+            }
+            // VLEND / VRECLAIM (between requests): the on-demand image encoder is about to start on this GPU, or has
+            // ended (vision_lend_cmd)
+            if (serve_maya && (cmd == "VLEND" || cmd == "VRECLAIM")) {
+                std::printf("%s\n", vision_lend_cmd(cmd == "VLEND").c_str());
+                std::fflush(stdout);
+                continue;
             }
             // GENI: GEN with the request's pictures - "GENI <max_new> [key=value ...] <pictures file> <ids>", the file
             // the image encoder's rows (SVE1 records back to back), one row an image token of the ids in order
@@ -8235,6 +8492,9 @@ int main(int argc, char** argv) {
             busy = true;
             vram_log("request");
             vram_follow(true);
+            // (IK2_KV_GROW: the whole prompt's rows backed now, before a prompt's pass borrows the cache's slots and
+            //  the cache cannot give back any)
+            kv_grow_to((int) ids.size());
             if (seed >= 0) rng.seed((uint64_t) seed);
             g_cancel = 0;
             size_t L = 0;   // (a picture's position is the same only with the same rows: its hash beside its token)
@@ -8458,6 +8718,7 @@ int main(int argc, char** argv) {
             bool cand = false;   // the last token's logits came as candidates (g_cand), not in `last`
             const char* reason = "length";
             int n_out = 0, follow_at = 32;
+            SlowWatch slow;
             int greedy_tok = temp <= 0 && !last.empty() ? pick(last.data()) : -1;
             int pending_sample = -1;
             const RowSampler suffix_sample = temp > 0 ? RowSampler(pick) : RowSampler{};
@@ -8480,7 +8741,10 @@ int main(int argc, char** argv) {
                 pending_sample = -1;
                 ++n_out;
                 if (n_out % 128 == 0) vram_log("decode");
-                if (n_out >= follow_at) vram_follow(false), follow_at = n_out + 32;   // (a speculative step adds several)
+                if (n_out >= follow_at) {   // (a speculative step adds several)
+                    vram_follow(false), follow_at = n_out + 32;
+                    slow.check(n_out);
+                }
                 std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", tok);
                 std::fflush(stdout);
                 if (std::find(stops.begin(), stops.end(), tok) != stops.end()) {
