@@ -3651,6 +3651,45 @@ void kv_grow_to(int rows) {
     note(m);
 }
 
+// A request that reaches only `rows` rows (its prompt, a short chat after a long one): the rows past it lose their memory
+// again, kKvGrowFirst and kKvGrowAhead kept, and the expert cache takes what they held.  Before, rows once backed stayed
+// backed until the engine ended: after one 128K conversation every later chat had the cache of a full context, a smaller
+// one (slower answers) and no room to lend for a prompt's big chunks (a 120K prompt read in 512-token passes again).
+// Only past kKvGrowShrinkMin rows of difference (a chat that grows and shrinks a little moves nothing).  The rows past
+// it hold nothing this request reads: a parked conversation coming back writes its rows again (kvx_guard first).
+constexpr int kKvGrowShrinkMin = 16384;
+void kv_shrink_to(int rows) {
+    if (!g_kv_grow || g_kvg.empty()) return;
+    const int target = std::min(g_kvg_cap, std::max(kKvGrowFirst, rows + kKvGrowAhead));
+    if (g_kvg_rows - target < kKvGrowShrinkMin) return;
+    CU(cudaDeviceSynchronize());
+    int64_t freed = 0;
+    for (auto& r : g_kvg) {
+        const size_t want = std::min(r.bytes / r.chunk, ((size_t) target * g_kvg_row_b + r.chunk - 1) / r.chunk);
+        while (r.h.size() > want) {
+            const size_t i = r.h.size() - 1;
+            g_vmm.unmap_chunk(r.base + i * r.chunk, r.chunk, r.h[i]);
+            r.h.pop_back();
+            freed += (int64_t) r.chunk;
+        }
+    }
+    const int before = g_kvg_rows;
+    size_t least = SIZE_MAX;
+    for (const auto& r : g_kvg) least = std::min(least, r.h.size() * r.chunk / g_kvg_row_b);
+    g_kvg_rows = (int) std::min<size_t>(least, (size_t) g_kvg_cap);
+    // what the rows held, to the expert cache at once (the same memory: the GPU's free memory stays as it was)
+    double ms = 0;
+    int64_t taken = 0;
+    if (freed > 0 && g_follow && !g_fast) {
+        taken = follow_resize(false, freed, ms);
+        if (taken > 0) g_follow_taken += (uint64_t) taken, ++g_follow_grows;
+    }
+    char m[256];
+    std::snprintf(m, sizeof m, "the context's rows past %d given back (%d before, %lld MiB; the expert cache took %lld MiB)",
+                  g_kvg_rows, before, (long long) (freed >> 20), (long long) (std::max<int64_t>(0, taken) >> 20));
+    note(m);
+}
+
 // ---- the on-demand image encoder (serve/server.py's Vision with lend / reclaim; the GLM engine's VLEND / VRECLAIM)
 // maya-vision runs on the GPU only while it reads a request's pictures.  Before it starts (VLEND) the expert cache gives
 // the driver what the encoder needs beyond what the GPU has free - MAYA_GLM_VISION_LEND_MB, what the server measured,
@@ -8506,7 +8545,9 @@ int main(int argc, char** argv) {
             vram_log("request");
             vram_follow(true);
             // (IK2_KV_GROW: the prompt's rows get memory as its passes reach them, below - a long prompt's first passes
-            //  then borrow the room of the rows it has not reached yet for bigger chunks)
+            //  then borrow the room of the rows it has not reached yet for bigger chunks; the rows a longer chat
+            //  backed before and this request does not reach given back first)
+            kv_shrink_to((int) ids.size());
             if (seed >= 0) rng.seed((uint64_t) seed);
             g_cancel = 0;
             size_t L = 0;   // (a picture's position is the same only with the same rows: its hash beside its token)
