@@ -5971,6 +5971,19 @@ int main(int argc, char** argv) {
         setenv("CUDA_MODULE_LOADING", "EAGER", 0);
 #endif
     }
+#ifndef MAYA_USE_HIP
+    // A kernel's local memory (its spilled registers, its stack) is otherwise given for its launch and taken back after
+    // it, so a launch needs VRAM again every time: with the expert cache following the GPU's free memory and a 128K
+    // context backed to its last row, a prompt's last pass found none ("ik2::k::decode_f16_q8: launch failed: out of
+    // memory", 0xC0000409 at 127K of a 128K prompt).  Kept once given (every GPU's primary context, before it is made),
+    // the cache sizes itself around it and no launch allocates.
+    {
+        int nd = 0;
+        if (cudaGetDeviceCount(&nd) == cudaSuccess)
+            for (int d = 0; d < nd; ++d) cudaInitDevice(d, cudaDeviceLmemResizeToMax, 0);
+        cudaGetLastError();
+    }
+#endif
     std::string model, toks, dump, draft_path;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     int kv_chunk = 0;   // (the tokens a chunk the sliding layers' KV rings hold beside their window: chunk, or a lent one)
@@ -8492,9 +8505,8 @@ int main(int argc, char** argv) {
             busy = true;
             vram_log("request");
             vram_follow(true);
-            // (IK2_KV_GROW: the whole prompt's rows backed now, before a prompt's pass borrows the cache's slots and
-            //  the cache cannot give back any)
-            kv_grow_to((int) ids.size());
+            // (IK2_KV_GROW: the prompt's rows get memory as its passes reach them, below - a long prompt's first passes
+            //  then borrow the room of the rows it has not reached yet for bigger chunks)
             if (seed >= 0) rng.seed((uint64_t) seed);
             g_cancel = 0;
             size_t L = 0;   // (a picture's position is the same only with the same rows: its hash beside its token)
@@ -8572,6 +8584,7 @@ int main(int argc, char** argv) {
                 const int T_sup = g_dev[0].W.T_sup;
                 const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
                 if (T_sup > 0 && (n_gpu == 1 || dual()) && (int) (ids.size() - L) > 64) {
+                    kv_grow_to((int) ids.size());   // (before the scratch is lent: the cache cannot give back then)
                     BigScratch bs;
                     const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - L), (int) ids.size(), bs);
                     for (size_t p0 = L; p0 < ids.size(); p0 += T_pass) {
@@ -8595,11 +8608,36 @@ int main(int argc, char** argv) {
                     big_end(g_dev[0].W, dev_cache(0), bs);
                 } else {
                     ChunkLend cl;   // (a long prompt in bigger chunks, their scratch lent by the expert cache)
-                    const int ch = drafter ? chunk : chunk_lend_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - L), cl);
+                    // With IK2_KV_GROW the rows get memory pass by pass, and the chunk is chosen again before each
+                    // pass from what the cache can lend then: a 120K prompt's first passes take the room of the rows
+                    // it has not reached for 2,048-token chunks, its last ones what is left (before, every row was
+                    // backed at the start and the whole prompt ran in 512-token chunks: ~250 tok/s, every pass
+                    // streaming nearly every expert).  The rows are backed before the lend: a lent cache cannot
+                    // give back memory.
+                    const bool step = g_kv_grow && !drafter;
+                    int ch_note = 0;
+                    auto lend_at = [&](size_t p0) -> int {
+                        if (drafter) return chunk;
+                        if (step) kv_grow_to((int) std::min(ids.size(), p0 + (size_t) std::max(g_lend_chunk, chunk)));
+                        const int t = chunk_lend_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - p0), cl);
+                        if (step && t != ch_note && ids.size() - p0 > (size_t) chunk) {
+                            char m[160];
+                            std::snprintf(m, sizeof m, "the prompt from token %zu in chunks of %d tokens%s", p0, t,
+                                          cl.pool >= 0 ? " (their scratch lent by the expert cache)" : "");
+                            note(m);
+                            ch_note = t;
+                        }
+                        return t;
+                    };
+                    int ch = lend_at(L);
                     for (size_t p0 = L, n = 0; p0 < ids.size(); p0 += n) {
                         if (g_cancel) {   // (a prompt half run: nothing of it is kept)
                             cancelled = true;
                             break;
+                        }
+                        if (step && p0 > L) {
+                            chunk_lend_end(g_dev[0].W, dev_cache(0), cl);
+                            ch = lend_at(p0);
                         }
                         n = std::min<size_t>(ch, ids.size() - p0);
                         if (split > (int) p0 && split < (int) (p0 + n)) n = (size_t) split - p0;
@@ -8858,6 +8896,7 @@ int main(int argc, char** argv) {
     int first_best = -1;
     const int T_sup = g_dev[0].W.T_sup;
     const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
+    kv_grow_to((int) prompt.size());   // (IK2_KV_GROW: the prompt's rows before a scratch is lent - a lent cache gives back nothing)
     if (T_sup > 0 && (n_gpu == 1 || dual()) && !drafter && !all && (int) prompt.size() > 64) {
         BigScratch bs;
         const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) prompt.size(), (int) prompt.size(), bs);
