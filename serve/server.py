@@ -59,6 +59,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import ds4_vision, gpu_map, hy4_vision, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
+from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
 #                                                          (hy4_vision.Vision is an mm3_vision.Vision)
@@ -528,6 +529,7 @@ NONFINITE = "non-finite"
 
 # what Service._sliced yields when the loop guard ends an answer (a loop that came back): run() ends it, "stop"
 LOOP_STOP = object()
+TRANSCRIPT: "transcript_log.Transcript | None" = None   # the model's text as it is written (main(); serve/transcript.py)
 # ... and the answer it gets when that happens before any answer text (never a silent end after the thinking)
 LOOP_STOP_NOTE = "(The answer was stopped: the model kept repeating itself.)"
 # a request's max_tokens lowers the thinking budget only at or below this (Service.run)
@@ -4546,7 +4548,35 @@ class Service:
                 yield LOOP_STOP                         # (run(): the answer ends here, finish "stop")
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
-        """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
+        """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  With a
+        transcript (serve/transcript.py) the model's text goes there too, token by token, as it is written."""
+        if TRANSCRIPT is None:
+            yield from self._run(ids, thinking, tools, max_new, sampling, cancel)
+            return
+        turn = TRANSCRIPT.turn(api=(sampling or {}).get("_api"), prompt_tokens=len(ids), thinking=bool(thinking),
+                               max_new=max_new, tools=len(tools or []))
+        try:
+            tail = self.tok.decode(list(ids[-120:])) if len(ids) else ""
+        except Exception:  # noqa: BLE001 - the header's courtesy, never the request's failure
+            tail = ""
+        turn.start(tail)
+        finish, error = "error", None
+        try:
+            for kind, x in self._run(ids, thinking, tools, max_new, sampling, cancel, turn=turn):
+                if kind == "done":
+                    finish = x.get("finish") or "?"
+                    turn.end(finish, x.get("completion_tokens"), x.get("reasoning_tokens"))
+                yield kind, x
+        except GeneratorExit:
+            finish = "disconnect"
+            raise
+        except BaseException as e:
+            error = f"{type(e).__name__}: {e}"
+            raise
+        finally:
+            turn.end(finish, error=error)
+
+    def _run(self, ids, thinking, tools, max_new, sampling, cancel, turn=None) -> Iterator[tuple[str, object]]:
         defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
@@ -4794,6 +4824,8 @@ class Service:
                                 held = ""
                             if not answered:             # (a model with no end-of-thinking token, still thinking)
                                 yield "event", Event("content", LOOP_STOP_NOTE)
+                            if turn is not None:
+                                turn.note("the loop guard ended the answer (a loop that persisted)")
                             break
                         n += 1
                         if my_first is None:
@@ -4806,9 +4838,13 @@ class Service:
                                 print(f"[maya] thinking reached its budget ({think_budget} tokens"
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
+                                if turn is not None:
+                                    turn.note(f"thinking reached its budget ({think_budget} tokens): closed")
                         text, stopped = detok.push(t), False
                         if end_think and parser.token_only_end:
                             text = ""            # (the token's own text: the reasoning ends at the token, the tag is no one's text)
+                        if turn is not None:
+                            turn.text(parser.state == "reasoning", text)
                         if t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
                                 and not pending:
                             # a marker inside the thinking is the model's own text - it quotes the server's own markers
@@ -4827,6 +4863,10 @@ class Service:
                             ids_k, thinks = think_resume
                             steer = self.tok.encode(loop_guard.keep_steer(think_restarts)) if thinks else []
                             seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
+                            if turn is not None:
+                                turn.note(f"an end-of-turn marker inside the thinking is a quote: the thinking goes on "
+                                          f"({think_restarts}. of {THINK_RESTARTS}); the server adds "
+                                          f"{self.tok.decode(list(ids_k) + steer)!r}")
                             parser, detok, held, said[:] = new_parser(thinks), Detokenizer(self.tok), "", []
                             in_think = thinks and bool(thinking) and self.think_end_id is not None
                             continue
@@ -4854,6 +4894,10 @@ class Service:
                                                 if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops")}
                                 steer = self.tok.encode(loop_guard.keep_steer(kept)) if thinks else []
                                 seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
+                                if turn is not None:
+                                    turn.note(f"loop guard: the turn would end short in a conversation that repeats "
+                                              f"itself - kept going ({kept}. time); the server adds "
+                                              f"{self.tok.decode(list(ids_k) + steer)!r}")
                                 sampling = loop_guard.block_sampling(sampling, kept)
                                 parser, detok, held, said[:] = new_parser(thinks), Detokenizer(self.tok), "", []
                                 in_think = thinks and bool(thinking) and self.think_end_id is not None
@@ -4870,6 +4914,9 @@ class Service:
                             # else; from the 2nd time a little hotter)
                             steer = self.tok.encode(loop_guard.block_steer(rep, key[1], tries[key])) if thinks else []
                             seg["next"] = list(seg["prompt"]) + seg["ids"] + suffix + steer
+                            if turn is not None:
+                                turn.note(f"loop guard: `{rep.name}` blocked ({tries[key]}. time in this answer), not "
+                                          f"run; the server adds {self.tok.decode(list(suffix) + steer)!r}")
                             sampling = loop_guard.block_sampling(sampling, tries[key])
                             parser, detok, held, said[:] = new_parser(), Detokenizer(self.tok), "", []
                             in_think = bool(thinking) and self.think_end_id is not None
@@ -7099,7 +7146,8 @@ class Server(ThreadingHTTPServer):
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
               "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
               "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
-              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE") + RESPONSE_ENV_KEYS + \
+              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_TRANSCRIPT", "MAYA_TRANSCRIPT_MAX_MB") + \
+    RESPONSE_ENV_KEYS + \
     tuple(maya_names.read_as(k) for k in ("MAYA_DS4_RESTORE_POINTS", "MAYA_DS4_RESTORE_TAIL"))
 
 
@@ -7474,6 +7522,21 @@ def tee_server_log(path: str) -> None:
     sys.stdout = ServerLogTee(sys.stdout, handle)
 
 
+def open_transcript(cfg: dict) -> None:
+    """transcript.log (serve/transcript.py): what the model thinks and writes, token by token, beside the run's log."""
+    global TRANSCRIPT
+    path = transcript_log.path_from(cfg)
+    if path is None:
+        return
+    try:
+        TRANSCRIPT = transcript_log.Transcript(path)
+    except OSError as e:
+        print(f"[maya] no transcript at {path} ({e})", flush=True)
+        return
+    print(f"[maya] what the model thinks and writes goes to {path} as it is written "
+          f"(the run before's: {transcript_log.previous_path(path)}; MAYA_TRANSCRIPT=0: off)", flush=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "maya", "strata"], default="mock")   # (strata: the old name, kept for older scripts)
@@ -7523,6 +7586,7 @@ def main() -> int:
         _srv_log = str(cfg.get("log") or "")
     if _srv_log.strip().lower() not in ("", "0", "off", "no", "false", "none"):
         tee_server_log(_srv_log)
+    open_transcript(cfg)
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
