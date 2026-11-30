@@ -274,6 +274,27 @@ class Serving(unittest.TestCase):
         self.assertEqual(got["calls"], [("get_weather", {"city": "Paris", "days": 2})])
         self.assertEqual(got["reasoning"], "Look it up.")
 
+    def test_thinking_off_with_tools(self):
+        # effort "none" is a hint to the model, and with tools the prompt leaves the first segment to it: a reasoning
+        # segment it opens all the same is written as text - the engine goes on from the text token in its place
+        svc, eng, tok = service(MODEL + THINK + "A long think." + END, "Sunny." + END + EOS)
+        got = answer(svc, {"messages": ASK, "tools": TOOLS, "reasoning_effort": "none"})
+        self.assertEqual((got["reasoning"], got["content"], got["calls"]), ("", "Sunny.", []))
+        self.assertEqual(len(eng.prompts), 2)
+        self.assertEqual(eng.prompts[1], eng.prompts[0] + tok.encode(MODEL + TEXT, parse_special=True))
+        # ... and a call after that text still goes out
+        svc, eng, tok = service(MODEL + THINK + "Look it up." + END, END + call("get_weather", {"city": "Paris"}))
+        got = answer(svc, {"messages": ASK, "tools": TOOLS, "reasoning_effort": "none"})
+        self.assertEqual((got["reasoning"], got["calls"]), ("", [("get_weather", {"city": "Paris"})]))
+        # a call it makes straight away is left alone: one engine call
+        svc, eng, _ = service(call("get_weather", {"city": "Rome"}))
+        got = answer(svc, {"messages": ASK, "tools": TOOLS, "reasoning_effort": "none"})
+        self.assertEqual((got["calls"], len(eng.prompts)), ([("get_weather", {"city": "Rome"})], 1))
+        # thinking on: its reasoning stays reasoning
+        svc, eng, _ = service(MODEL + THINK + "Look it up." + END + call("get_weather", {"city": "Paris"}))
+        got = answer(svc, {"messages": ASK, "tools": TOOLS, "reasoning_effort": "low"})
+        self.assertEqual((got["reasoning"], len(eng.prompts)), ("Look it up.", 1))
+
     def test_required_call_opens_in_its_own_form(self):
         svc, eng, tok = service('{"name":"get_weather","args":{"city":"Rome"}}' + END)
         got = answer(svc, {"messages": ASK, "tools": TOOLS,

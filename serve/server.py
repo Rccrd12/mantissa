@@ -2690,6 +2690,10 @@ class Service:
             (_special_ids("</think%s>" % template.hy4_tag) or _special_ids("</think>")) \
             if getattr(template, "hy4", False) else _special_ids("</think>")
         self.think_end_id = end[0] if end else None
+        # Inkling 2 with thinking off: the token that would open a reasoning segment and the one written in its place
+        # (_sliced) - the template has no switch for its thinking, only an effort level, which the model takes as a hint
+        ink = (_special_ids("<|content_thinking|>"), _special_ids("<|content_text|>"))
+        self.ink_no_think = (ink[0][0], ink[1][0]) if getattr(template, "inkling", False) and all(ink) else None
         # the tokens the engine itself ends a request at, whatever the server does (see THINK_RESTARTS): a pack
         # tokenizer that names its "eos" (DeepSeek's, MiniMax's: their engines' --eos default) ends there only; the
         # GLM/Qwen engine ends at every turn-end token of its vocabulary (GLM: <|endoftext|>, <|user|>,
@@ -3804,7 +3808,7 @@ class Service:
             # Inkling 2 has no switch for its thinking, only its effort level - and at the lowest ("none": 0.0) it
             # still thinks a little.  With thinking off the prompt opens the answer's text segment itself, as the
             # template writes an earlier turn that had no reasoning.  (With tools the turn is left to the model: its
-            # first segment may be a call.)
+            # first segment may be a call.  A reasoning segment it opens there is written as text: run(), _no_think.)
             kwargs = {**kwargs, "enable_thinking": False}
             prefill = "<|message_model|><|content_text|>"
         given["_prefill"] = prefill
@@ -4399,6 +4403,13 @@ class Service:
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
         soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) else None
         tail_text = ""
+        # Inkling 2 with thinking off (run(): _no_think, the (reasoning, text) segment tokens): a reasoning segment the
+        # model opens anyway - effort "none" is only a hint to it, and with tools the prompt cannot open the answer's
+        # text for it (its first segment may be a call) - becomes a text segment.  The engine stops there and goes on
+        # from the text token in its place
+        swap = (sampling or {}).get("_no_think")
+        swap = tuple(swap) if isinstance(swap, (tuple, list)) and len(swap) == 2 else None
+        swapped_n = 0
         while True:
             last0 = getattr(self.engine, "last", None)
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
@@ -4406,8 +4417,11 @@ class Service:
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
             act, got, closed = None, 0, False           # the loop guard's action; this call's tokens; a soft close
+            swapped = False                             # (this call's reasoning token, written as text: on from there)
             try:
                 for t in gen:
+                    if swap is not None and t == swap[0]:
+                        t, swapped = swap[1], True
                     if t is not None and t in self.stop_ids:   # (the caller may stop reading right at it)
                         self._note_written(ids, produced + [t], emb)   # (Qwen3.x: the next history in these ids)
                     if guard is None:
@@ -4432,7 +4446,7 @@ class Service:
                         while sent < len(produced) - (guard.hold if not closed else 0):
                             sent += 1
                             yield produced[sent - 1]
-                    if closed:
+                    if closed or swapped:
                         break                           # (gen.close(): STOP + drain, still holding the FIFO)
                     if t0 is None:
                         t0 = time.monotonic()
@@ -4484,6 +4498,16 @@ class Service:
                 guard.resume(produced, act)
                 self._loop_noted(act, len(produced))
                 if act.kind == loop_guard.STOP or len(produced) >= max_new or cancel.is_set() or self.stopping:
+                    break
+                cur, left = list(ids) + produced, max_new - len(produced)
+                smp = self._resumed_sampling(sampling, produced)
+                continue
+            if swapped and not cut:                     # (the engine wrote a reasoning token: on from its text one)
+                swapped_n += 1
+                if swapped_n == 1:
+                    print("[maya] thinking is off: the model opened its reasoning anyway - written as the answer's "
+                          "text instead", flush=True)
+                if len(produced) >= max_new or cancel.is_set() or self.stopping:
                     break
                 cur, left = list(ids) + produced, max_new - len(produced)
                 smp = self._resumed_sampling(sampling, produced)
@@ -4696,6 +4720,9 @@ class Service:
                                 stops = self._think_stops = think_stop_tables(self.tok)
                             if stops:
                                 sampling["_think_stops"] = stops
+                if not thinking and getattr(self, "ink_no_think", None):
+                    # Inkling 2, thinking off: a reasoning segment it opens all the same is written as text (_sliced)
+                    sampling = {**(sampling or {}), "_no_think": self.ink_no_think}
                 # MAYA_DS4_RESTORE_POINTS: where the DeepSeek engine keeps restore points for this prompt (never a
                 # client's own `_restore`).  Pictures too: the engine reads a span whole, so it moves a point inside
                 # one to the span's start, and a prompt with another picture there goes back no further than that
