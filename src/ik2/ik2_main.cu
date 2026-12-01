@@ -43,6 +43,7 @@
 #else
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -139,6 +140,85 @@ void note(const std::string& m) {
     std::printf("%s\n", m.c_str());
     if (g_serve_note) std::printf("NOTE maya-ik2: %s\n", m.c_str());
     std::fflush(stdout);
+}
+
+// ---- plug and play (IK2_AUTO): settings the engine picks for itself where a setting was left unset
+// An environment variable set only when the user (or a launcher) has not set it: what they set by hand always wins.
+// True when it was set here.
+bool env_default(const char* name, const char* value) {
+    if (std::getenv(name)) return false;
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 0);
+#endif
+    return true;
+}
+// The physical cores this process may run on (SMT siblings counted once); 0 when not known.
+int physical_core_count() {
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (!len) return 0;
+    std::vector<char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(),
+                                         &len))
+        return 0;
+    int n = 0;
+    for (const char *p = buf.data(), *end = p + len; p < end;) {
+        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
+        if (e->Relationship == RelationProcessorCore) ++n;
+        p += e->Size;
+    }
+    return n;
+#else
+    std::vector<std::pair<long, long>> seen;   // (package, core) of every logical CPU this process may run on
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) != 0) return 0;
+    for (int i = 0; i < CPU_SETSIZE; ++i) {
+        if (!CPU_ISSET(i, &set)) continue;
+        long v[2] = {-1, -1};
+        const char* what[2] = {"physical_package_id", "core_id"};
+        for (int j = 0; j < 2; ++j) {
+            char path[96];
+            std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", i, what[j]);
+            if (std::FILE* f = std::fopen(path, "r")) {
+                if (std::fscanf(f, "%ld", &v[j]) != 1) v[j] = -1;
+                std::fclose(f);
+            }
+        }
+        if (v[0] < 0 || v[1] < 0) return 0;   // (no topology: not known)
+        if (std::find(seen.begin(), seen.end(), std::make_pair(v[0], v[1])) == seen.end()) seen.push_back({v[0], v[1]});
+    }
+    return (int) seen.size();
+#endif
+}
+// Host -> GPU copy speed in GB/s over pinned memory (the best of a few 64 MiB copies; 0 when it cannot be measured).
+double h2d_gbps() {
+    const size_t n = (size_t) 64 << 20;
+    void* h = nullptr;
+    void* d = nullptr;
+    if (cudaHostAlloc(&h, n, cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    if (cudaMalloc(&d, n) != cudaSuccess) {
+        cudaGetLastError();
+        cudaFreeHost(h);
+        return 0;
+    }
+    std::memset(h, 0, n);
+    double best = 1e30;
+    for (int i = 0; i < 4; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (cudaMemcpy(d, h, n, cudaMemcpyHostToDevice) != cudaSuccess) break;
+        best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    cudaFree(d);
+    cudaFreeHost(h);
+    cudaGetLastError();
+    return best < 1e29 && best > 0 ? n / best / 1e9 : 0;
 }
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -6032,6 +6112,7 @@ int main(int argc, char** argv) {
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     double cache_gb = 60;
+    bool chunk_set = false, threads_set = false;   // (given on the command line: plug and play leaves them alone)
     int image_token = 200054;   // --image-token: Inkling 2's <|unused_200054|>, the template's placeholder of a picture
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -6049,10 +6130,10 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--gen") gen = std::atoi(next().c_str());
-        else if (a == "--chunk") chunk = std::atoi(next().c_str());
+        else if (a == "--chunk") chunk = std::atoi(next().c_str()), chunk_set = true;
         else if (a == "--ctx" || a == "--max-context") ctx = std::atoi(next().c_str());   // (--max-context: serve/server.py's name)
         else if (a == "--cache-gb") cache_gb = std::atof(next().c_str());
-        else if (a == "--threads") threads = std::atoi(next().c_str());
+        else if (a == "--threads") threads = std::atoi(next().c_str()), threads_set = true;
         else if (a == "--gpus") n_gpu = std::atoi(next().c_str());
         else if (a == "--parallel") {
             g_parallel = std::atoi(next().c_str());
@@ -6158,6 +6239,76 @@ int main(int argc, char** argv) {
     // (a row of an expert is whole blocks of its type: checked per tensor below; 64 covers NVFP4 and Q8_0)
     if (c.D != 128 || c.H % c.KV || c.C % 64 || c.F % 64) die("unexpected shapes");
     const int n_sliding = (int) std::count(c.sliding.begin(), c.sliding.end(), true);
+    // Plug and play (IK2_AUTO=0: off).  A card that cannot hold every expert even with no context (Inkling-2-Mini's
+    // 14.7 GiB on an 8, 12 or 16 GB card) takes the expert cache path; what an 8 GB laptop needed set by hand there -
+    // docs/inkling2-mini/ik2-mini-8gb.json, Lumo's launcher - the engine now sets itself, each only where it was left
+    // unset, so a launcher passes the model and the context and nothing else:
+    //   IK2_DENSE=q8        the dense weights as their Q8_0 blocks: half an FP16 copy, ~1.1 GiB more for the cache
+    //   IK2_ROOM_MIB=auto   256 MiB left free beside a cache that follows the GPU's free memory (2 GiB before)
+    //   IK2_KV=fp8          where an FP16 K / V cache at this context would take more than a quarter of the free VRAM
+    //   --chunk 512         a static scratch of 512 tokens (a long prompt's bigger chunks are lent: IK2_LEND_CHUNK)
+    //   IK2_GATE_TILE=64    a token's loop gates in 64-thread tiles
+    // and where the host -> GPU link is narrow (under 20 GB/s measured: a laptop's PCIe 4.0 x8 is ~12) and the CPU
+    // has the lane's kernels, the CPU lane takes the misses a copy would stall the GPU for:
+    //   IK2_CPU=1 IK2_CPU_Q8=1 IK2_LAZY_CPU=1 IK2_LAZY_MAX=2 IK2_LAZY_PER=1 IK2_UP_MS=5
+    // Everywhere: --threads the physical cores (8 before, whatever the CPU), IK2_BATCH_PREFILL=1 and IK2_Q8_UNROLL=1
+    // (the same sums, fewer launches / a kernel specialized for the model's widths).  A card that holds every expert
+    // is left as it was.  RTX 5070 Laptop 8 GB + Ryzen 9 270: the same settings Lumo passed, so the same speed.
+    if (!(getenv("IK2_AUTO") && !std::atoi(getenv("IK2_AUTO")))) {
+        std::string set;
+        auto def = [&](const char* k, const char* v) {
+            if (env_default(k, v)) set += std::string(set.empty() ? "" : " ") + k + "=" + v;
+        };
+        if (!threads_set) {
+            const int pc = physical_core_count();
+            if (pc > 0 && pc != threads) threads = pc, set += std::string(set.empty() ? "" : " ") + "--threads " + std::to_string(pc);
+        }
+        def("IK2_BATCH_PREFILL", "1");
+        def("IK2_Q8_UNROLL", "1");
+        size_t exp_b = 0, dense_b = 0, fr = 0, tot = 0;
+        for (const auto& kv : S.by_name) {
+            const auto& t = *kv.second.second;
+            if (!k::block_values((int) t.type)) continue;
+            if (t.name.find("_exps.weight") != std::string::npos) exp_b += tensor_bytes(t);
+            else if (t.name != "token_embd.weight") dense_b += tensor_bytes(t);
+        }
+        const bool one = n_gpu == 1 && g_parallel == 1 && draft_path.empty();
+        if (one && cudaMemGetInfo(&fr, &tot) == cudaSuccess && exp_b + dense_b + ((size_t) 3 << 29) > fr) {
+            std::string why = fmt_gib(exp_b) + " of experts, " + fmt_gib(fr) + " free";
+            def("IK2_DENSE", "q8");
+            def("IK2_ROOM_MIB", "auto");
+            def("IK2_GATE_TILE", "64");
+            size_t full_visits = 0;
+            for (int l = 0; l < c.n_layer; ++l)
+                if (!c.sliding[l]) full_visits += (size_t) (l >= c.core0 && l < c.core1 ? c.n_pass : 1);
+            if (full_visits * (size_t) ctx * c.KV * c.D * 2 * 2 > fr / 4) def("IK2_KV", "fp8");
+            if (!chunk_set && chunk > 512) chunk = 512, set += std::string(set.empty() ? "" : " ") + "--chunk 512";
+            const double gbps = h2d_gbps();
+            if (gbps > 0) {
+                char m[48];
+                std::snprintf(m, sizeof m, ", host -> GPU %.1f GB/s", gbps);
+                why += m;
+            }
+            if (gbps > 0 && gbps < 20 && ik2::cpu::available() && threads > 1) {
+                def("IK2_CPU", "1");
+                def("IK2_CPU_Q8", "1");
+                def("IK2_LAZY_CPU", "1");
+                def("IK2_LAZY_MAX", "2");
+                def("IK2_LAZY_PER", "1");
+                def("IK2_UP_MS", "5");
+            }
+            if (!set.empty()) note("plug and play (" + why + "): " + set + " (IK2_AUTO=0: none of them; one set by hand wins)");
+        } else if (!set.empty()) {
+            note("plug and play: " + set + " (IK2_AUTO=0: none of them; one set by hand wins)");
+        }
+        // (the two read before the model was open, read again)
+        g_dense_q8 = getenv("IK2_DENSE") && std::string(getenv("IK2_DENSE")) == "q8";
+        if (const char* kv = getenv("IK2_KV")) {
+            const std::string v = kv;
+            if (v == "f16" || v == "fp16") g_kv_fp8 = false;
+            else if (v == "fp8" || v == "e4m3") g_kv_fp8 = true;
+        }
+    }
     std::printf("maya-ik2: %d layers (%d sliding), %d experts (%d a token), width %d, vocab %d; %zu shards\n",
                 c.n_layer, n_sliding, c.E, c.K, c.C, c.n_vocab, S.files.size());
     if (c.n_pass > 1) {
