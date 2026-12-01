@@ -1,129 +1,188 @@
-<h1 align="center">Inkling 2 Mini on ONE RTX 3090: 128 tok/s plain, up to 212 with DSpark</h1>
+<h1 align="center">maya-inkling-mini</h1>
 
-<p align="center"><b>Thinking Machines' 26B looped MoE, all of it in 24 GB of VRAM. 126 to 128 tok/s plain decode, 182 to 207 tok/s through the HTTP server on new code and up to 212 tok/s on edits with the official DSpark drafter, 2,742 tok/s prefill, up to 344K context, images and tools. llama.cpp gets 57 tok/s on the same card. Also runs on 8 GB GPUs at ~41 tok/s, Linux and Windows, NVIDIA CUDA and AMD HIP, with continuous batching (<code>--parallel</code>) and host-RAM conversation caching (<code>IK2_SLOT_KEEP</code>).</b></p>
+<p align="center"><b>Inkling 2 Mini at 34–38 tok/s on an 8 GB laptop GPU. Plug and play: give it the model and a context size, and it picks the rest.</b></p>
 
 <p align="center">
-<a href="docs/INKLING2-MINI.md"><b>Read the guide</b></a> ·
-<a href="#quick-start"><b>Quick start</b></a> ·
-<a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF"><b>Weights on Hugging Face</b></a>
+A fork of the <a href="https://github.com/alesha-pro/maya-inkling-mini">maya-ik2</a> engine (<a href="https://github.com/mw00/project-maya">Project Maya</a>) for <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini">Thinking Machines' Inkling 2 Mini</a>, tuned for GPUs that can't hold the whole model.<br>
+About 3× llama.cpp's decode on the same laptop, a 37K-token prompt read in under a minute, up to 128K context on 8 GB, and every expert in VRAM on a 24 GB card.
 </p>
 
-> **This fork** is [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini) tuned for **8 GB GPUs on Windows**: the expert cache follows the GPU's real free memory, so a monitor or other apps on the same GPU no longer push the engine into host memory, and the context grows with the conversation, so **128K fits on an 8 GB laptop** and a short chat's prompt reads as fast as at 16K. It's the engine [Lumo](https://github.com/Rccrd12/Lumo) runs for Inkling 2 Mini. See [This fork](#this-fork-8-gb-gpus-on-windows).
+<p align="center">
+<a href="#quick-start"><b>Quick start</b></a> ·
+<a href="#benchmarks"><b>Benchmarks</b></a> ·
+<a href="bench/inkling2-mini/colab-plug-and-play.ipynb"><b>Reproduce on Colab</b></a> ·
+<a href="#how-it-fits-in-8-gb"><b>How it works</b></a> ·
+<a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF"><b>Weights</b></a>
+</p>
 
-| Text, greedy (1× RTX 3090) | Plain decode, tok/s | With DSpark drafter, tok/s | llama.cpp b12590 |
-|---|---:|---:|---:|
-| Prose | 126 | 131 | 57.0 |
-| New code | 125 | 149 (HTTP server: 182 to 207) | |
-| Editing a document | 124 | 212 | |
-| Copying code | 124 | 188 | |
-| A 64K token document | 104 | 125 | 42.7 (65,536 deep) |
+<p align="center"><img src="assets/inkling2-mini-8gb-bench.svg" alt="On an RTX 5070 Laptop 8 GB, maya-inkling-mini decodes Inkling 2 Mini at 34 to 38 tok/s against 12 to 21 tok/s for llama.cpp and Unsloth Studio, and reads a 37K-token prompt in 59 seconds against 3.7 to 10.3 minutes." width="860"></p>
 
-One RTX 3090 at a 300 W limit, Unsloth `UD-Q4_K_XL`, FP8 KV cache, a cold prompt every time. Short-prompt plain decode hits 128.7 tok/s CLI (129.5 tok/s over HTTP). Prefill runs at 2,742 tok/s on 4K tokens, 2,361 on 64K and 2,079 on 128K. Every launch and log is in the [guide](docs/INKLING2-MINI.md#numbers).
+> [!NOTE]
+> **Status, December 2026.** Plug and play (`IK2_AUTO`) is in [#9](https://github.com/Rccrd12/maya-inkling-mini/pull/9), and support for the GGUF that Unsloth re-uploaded on 2026-11-23 (`inkling2_loop`) is in [#8](https://github.com/Rccrd12/maya-inkling-mini/pull/8). Neither is on `main` yet. Until they merge, build from the `claude/project-thread-gv0fb2-auto` branch, which carries both. Everything below describes that branch.
 
-## What you get
+## Why this exists
 
-* **`maya-ik2`**, an engine for [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini): the 24 layers, the loop (layers 6 to 17 run 3 times, 48 layer visits per token), the relative bias, the short convs and the attention residuals.
-* **The whole model stays in 24 GB VRAM.** All 3,072 experts (14.7 GiB), the dense weights and an FP8 KV cache fit on one 24 GB card: 344,064 tokens without the drafter, 262,144 with it. Nothing is read from RAM or disk while it answers.
-* **Runs on 8 GB GPUs too (~41 tok/s).** [`ik2-mini-8gb.json`](docs/inkling2-mini/ik2-mini-8gb.json) keeps the experts in pinned host RAM with a VRAM cache and computes cache misses (both NVFP4 and Q8_0 layers) on the CPU without stalling the GPU. Measured 40 to 43 tok/s at 16K context on an RTX 5070 Laptop 8 GB (vs 12.5 tok/s in llama.cpp on the same laptop).
-* **Speculative decoding with the official DSpark drafter.** Thinking Machines ships a 3-layer DSpark drafter (`mtp.safetensors`) with the model. The engine verifies 2 to 8 tokens at a time in one CUDA-graphed pass and drafts only when that pays: 182 to 207 tok/s through the server on new code, up to 212 tok/s on edits, while prose stays as fast as plain decode. Greedy and sampled output stay exact.
-* **Continuous batching (`--parallel N`) and conversation caching (`IK2_SLOT_KEEP`).** Pass `--parallel N` (2 to 8, single GPU) to serve concurrent requests over a shared paged global KV pool (~205 tok/s aggregate for 4 concurrent 300-token prompts on one 3090; DSpark still kicks in when 1 slot is decoding). On the default `--parallel 1` path, `IK2_SLOT_KEEP` (default `8`) parks displaced conversations (KV, conv histories, sliding windows, and drafter state) in host RAM so interleaved agent calls restore a 54.5K-token chat in ~70 ms instead of re-prefilling for 12+ seconds.
-* **The original weights.** The experts of layers 0 to 19 are Thinking Machines' own NVFP4 bits, the way Unsloth's GGUF carries them. A 3090 has no FP4 hardware, so the engine decodes the 4-bit codes in registers and feeds the tensor cores.
-* **Linux, Windows (MSVC / CUDA 13), and AMD (HIP).** Native Windows builds work out of the box (including `--parallel` serving and 64-bit safetensors offsets), and AMD GPUs build via ROCm/HIP (`-DSTRATA_ENABLE_HIP=ON -DSTRATA_HIP_IK2_SPIKE=ON`).
-* **Images, tools, reasoning control, streaming** through OpenAI and Anthropic compatible APIs on `/v1`.
+Inkling 2 Mini is a 26B looped MoE: 14.7 GiB of experts, 128 per layer, 8 per token. On a card with 8 to 16 GB the usual answer is to push the experts to the CPU, and on an 8 GB laptop that means about 12 tok/s in llama.cpp. The upstream engine already had an 8 GB mode, but it needed a dozen hand-picked `IK2_*` settings, and the right ones depend on the card, the CPU, the PCIe link and what else is using the GPU.
 
-## This fork: 8 GB GPUs on Windows
+This fork makes that path the default:
 
-Measured on an RTX 5070 Laptop 8 GB, Windows 11, `UD-Q4_K_XL`:
+* **Plug and play (`IK2_AUTO`).** At load the engine measures the free VRAM, the host-to-GPU link and the CPU, and sets what it needs: the expert cache, the CPU lane, FP8 KV when the context needs it, Q8 dense weights, the chunk size and the thread count. It prints one line saying what it chose. Anything you set by hand wins, and `IK2_AUTO=0` turns it all off.
+* **The cache follows the GPU's real free memory (`IK2_VRAM_FOLLOW`).** On Windows, a 4K monitor or a browser on the same GPU used to push the engine's buffers into system RAM without a word, and decode fell from ~40 to 10–25 tok/s. The cache now gives VRAM back and takes it again as the desktop needs it.
+* **The context grows with the conversation (`IK2_KV_GROW`).** Memory backs only the KV rows the chat has reached, so asking for 128K doesn't shrink the expert cache from the first message.
+* **Long prompts in big chunks.** A long prompt reads in lent 4,096-token chunks instead of 512, so every expert not in VRAM streams in fewer times: 37K tokens in 59 s on the laptop.
+* **No crash mid-prompt at full VRAM.** Every kernel and cuBLAS workspace is set up at load, so a 128K prompt never needs new VRAM halfway through.
+* **Unsloth's current GGUF.** Both the original `inkling2` layout and the `inkling2_loop` layout Unsloth switched to on 2026-11-23 load, and give the same tokens.
 
-| | Before | This fork |
+On a 24 GB card nothing changes: every expert stays in VRAM, as upstream (see [On a 24 GB card](#on-a-24-gb-card)).
+
+## Benchmarks
+
+### Same laptop, different engines
+
+RTX 5070 Laptop 8 GB, Intel Core Ultra 9 285H, 32 GB DDR5, Windows 11. Inkling 2 Mini, greedy, 512-token answers. The long prompt is 37K tokens of real source code. Measured on 2026-12-01, one engine at a time on an idle GPU. This fork ran with the hand-picked 8 GB settings that plug and play now chooses by itself (the next table shows the two give the same speed).
+
+| Engine | Quant | Decode, short prompt | Read a 37K-token prompt | Decode after it |
+|---|---|---:|---:|---:|
+| **maya-inkling-mini (this fork)**, 64K context | UD-Q4_K_XL | **34–38 tok/s** | **59 s** (632 tok/s) | **32 tok/s** |
+| Unsloth Studio 0.1.926 (llama.cpp b12858), hand-tuned offload | UD-Q3_K_XL | 19–21 tok/s | 10 min 20 s (60 tok/s) | 17 tok/s |
+| Unsloth Studio, hand-tuned offload, flash-attn on, 40K context | UD-Q4_K_XL | 14–17 tok/s | 4 min 17 s (145 tok/s) | 18 tok/s |
+| Unsloth Studio, automatic settings (DSpark drafter on) | UD-Q4_K_XL | 9.6 tok/s | 3 min 41 s (169 tok/s) | 9.6 tok/s |
+| Unsloth Studio, automatic settings, drafter off | UD-Q4_K_XL | 12.3–12.6 tok/s | not measured | not measured |
+
+And with a 5,500-token prompt and a 131K context, against the engine this fork comes from:
+
+| Engine | Settings | Prompt | Decode |
+|---|---|---:|---:|
+| **maya-inkling-mini (this fork)** | `--model` and `--max-context` only | 699–719 tok/s | 35.0–36.0 tok/s |
+| maya-inkling-mini (this fork) | the 13 hand-picked 8 GB settings | 713–718 tok/s | 35.1–35.8 tok/s |
+| [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini) `main` (Maya v1.1.84) | upstream build on the same laptop | ~780 tok/s | ~15 tok/s |
+
+Upstream reads the prompt a little faster; on this laptop it ran about 69% of the expert work on the CPU, and decode followed.
+
+**Not measured yet.** These would complete the picture. Numbers from the same kind of laptop, with the same prompts, are welcome as an issue or a PR:
+
+| Engine | Decode, short prompt | Read a 37K-token prompt |
 |---|---:|---:|
-| Decode, nothing else on the GPU | 40 to 43 tok/s | 40 to 43 tok/s |
-| Decode, a 4K monitor on the same GPU | 10 to 25 tok/s | 33 to 40 tok/s |
-| Longest context | 64K | 128K |
-| A new chat's 5.7K-token prompt at 128K | | 7 to 10 s |
+| Ollama | – | – |
+| llama.cpp `llama-server` directly (`-ot` / `--n-cpu-moe`) | – | – |
+| [Strata](https://github.com/Niko1221/Strata) | – | – |
+| Magnitude | – | – |
 
-What it adds, all on by default where it applies (every setting is in [docs/SETTINGS.md](docs/SETTINGS.md)):
+### One GPU, shrunk from 24 to 8 GB (reproducible)
 
-* **The expert cache follows the GPU's real free memory (`IK2_VRAM_FOLLOW`).** On Windows (WDDM) the free memory CUDA reports is the system's budget, not the VRAM left: a cache sized from it spills into host memory over PCIe, and decode drops to 10 to 25 tok/s when the desktop holds more VRAM. The cache is now built on 64 MiB CUDA VMM chunks, sized from NVML's physical free memory, and gives chunks back or takes them again before each request and every 32 tokens, keeping `IK2_FOLLOW_FREE_MIB` (400) free.
-* **The context grows with the conversation (`IK2_KV_GROW`).** The KV cache's address range is reserved for the whole context, but memory backs only the rows the chat has reached (8,192 at start, then 4,096 at a time), taken from the expert cache. A long context no longer shrinks the cache from the first message, so 128K reads a short chat as fast as 16K. It replaces `IK2_KV_LEND`.
-* **No more crashes mid-prompt (0xC0000409).** Every CUDA kernel is loaded at start (`CUDA_MODULE_LOADING=EAGER`) and cuBLAS gets its workspace at load (`IK2_BLAS_WS_MIB`, 32), so a long prompt never needs new VRAM when there is none left.
-* **The 8 GB path is faster:** one CUDA graph a token, the CPU lane in bigger AVX2 jobs, long prompts in lent 2,048-token chunks, a new chat going on from the shared system prompt, images on the GPU only when a chat has one, and the CPU lane stepping back when the CPU is busy.
-* **The server keeps clients connected.** It sends keep-alives while the model writes something that doesn't stream yet, and a long Inkling tool call goes out as it is written, so a client with a stall timeout no longer cuts a long answer.
+To see what plug and play does on cards other than the laptop, the [Colab notebook](bench/inkling2-mini/colab-plug-and-play.ipynb) runs the engine on an NVIDIA L4 and takes part of its VRAM at start (`IK2_BALLAST_MIB`), so the same machine acts as a 16, 12 or 8 GB card. Same 5,500-token prompt, 131K context, 512 tokens.
 
-For 128K on 8 GB, start from [`ik2-mini-8gb.json`](docs/inkling2-mini/ik2-mini-8gb.json) with `"--max-context", "131072"` in `args` and `"IK2_KV": "fp8"` in `env`.
+| Free VRAM at load (NVIDIA L4) | Expert path | Prompt | Decode |
+|---|---|---:|---:|
+| whole card (21.8 GiB) | every expert in VRAM | 1,165 tok/s | **46.3 tok/s** |
+| whole card, `IK2_AUTO=0` | cache | 1,120 tok/s | 30.3 tok/s |
+| ~16 GB | cache + CPU lane | 1,143 tok/s | 41.1 tok/s |
+| ~12 GB | cache + CPU lane | 758 tok/s | 36.3 tok/s |
+| ~8 GB | cache + CPU lane | 755 tok/s | 25.4 tok/s |
+| ~8 GB, CPU lane off | cache | 759 tok/s | 19.0 tok/s |
+| ~8 GB, the old hand-picked settings, `IK2_AUTO=0` | cache | 201 tok/s | 16.9 tok/s |
+
+The L4 is a 72 W server card with 300 GB/s of memory bandwidth, and a Colab VM has 6 CPU cores for the CPU lane. A desktop card with the same VRAM, or a better CPU, does better: the 8 GB laptop above beats the "~8 GB" L4 row by 40%. Run the notebook on an L4 or A100 (a T4 is too old) in 30–40 minutes, most of it the build and the download. More detail, and how to benchmark your own machine, in [bench/inkling2-mini](bench/inkling2-mini/README.md).
 
 ## Quick start
 
-Linux or Windows (MSVC), an NVIDIA GPU (`sm_80` or newer, CUDA 12.8+ / 13.x; 24 GB for full resident VRAM or 8 GB+ with `ik2-mini-8gb.json`) or an AMD GPU with ROCm/HIP, CMake 3.21+, Ninja, and Python 3.10+.
+You need an NVIDIA GPU with compute capability 8.0 or newer (RTX 30, 40 and 50 series, A100, L4, H100; not Turing or older, so no T4), CUDA 12.8+ (13.x works), CMake 3.21+, Ninja, Python 3.10+, and about 16 GB of free system RAM on cards that can't hold the experts. Linux and Windows (MSVC) both work. AMD GPUs build through HIP, as upstream, but the 8 GB path isn't tested there.
 
 ```bash
 git clone https://github.com/Rccrd12/maya-inkling-mini && cd maya-inkling-mini
+# until #8 and #9 merge: git checkout claude/project-thread-gv0fb2-auto
 pip install numpy jinja2 regex pyyaml tqdm requests pillow psutil "jsonschema>=4.18,<5" huggingface_hub
 
-# the engine (NVIDIA CUDA; set CMAKE_CUDA_ARCHITECTURES to your GPU, e.g. 86, 89, 120)
+# the engine: set CMAKE_CUDA_ARCHITECTURES to your GPU (80 A100, 86 RTX 30, 89 RTX 40 / L4, 120 RTX 50)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON \
-  -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_BUILD_TESTS=OFF
-cmake --build build -j 24 --target maya-ik2
+  -DCMAKE_CUDA_ARCHITECTURES=120 -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_BUILD_TESTS=OFF
+cmake --build build -j --target maya-ik2
 
-# the image encoder (skip it for text only)
-git clone --depth 1 -b b12590 https://github.com/ggml-org/llama.cpp third_party/llama.cpp-b12590
-cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=third_party/llama.cpp-b12590
-cmake --build build-vision -j 24 --target maya-vision
-
-# the weights (17.6 GB), the drafter (0.6 GB) and the tokenizer files
-hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf mmproj-BF16.gguf --local-dir models
-hf download thinkingmachines/Inkling-2-Mini mtp.safetensors --local-dir models
+# the weights (17.6 GB) and the tokenizer files
+hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf --local-dir models
 python tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-UD-Q4_K_XL.gguf --out ik2 \
   --chat-template tools/ik2/chat_template.jinja --check
 
-python serve/server.py --engine maya --config docs/inkling2-mini/ik2-mini.json --host 127.0.0.1 --port 18000
+# an OpenAI- and Anthropic-compatible server on http://127.0.0.1:18000/v1, model "inkling-2-mini"
+python serve/server.py --engine maya --config docs/inkling2-mini/ik2-mini-auto.json --host 127.0.0.1 --port 18000
 ```
 
-For an **AMD GPU (HIP)**, configure with `-DSTRATA_ENABLE_HIP=ON -DSTRATA_HIP_IK2_SPIKE=ON -DSTRATA_PREFILL_MMQ=ON` and your `AMDGPU_TARGETS` / `CMAKE_HIP_ARCHITECTURES` (for example `gfx1201`). See the [guide](docs/INKLING2-MINI.md#quick-start) for Windows MSVC and AMD HIP build flags.
+On **Windows**, run the same commands from a Developer Command Prompt for VS 2022 (or 2026 with CUDA 13.2+). [docs/WINDOWS.md](docs/WINDOWS.md) has the prerequisites.
 
-Then talk to `http://127.0.0.1:18000/v1` with any OpenAI or Anthropic client, model `inkling-2-mini`. There are 5 configs in [`docs/inkling2-mini/`](docs/inkling2-mini/): the default (`ik2-mini.json`: DSpark drafter, 262K context, CPU vision), longest context (`ik2-mini-long.json`: 344K, no drafter), text only (`ik2-mini-text.json`), GPU vision (`ik2-mini-gpu-vision.json`), and 8 GB GPUs (`ik2-mini-8gb.json`: 16K context, ~41 tok/s). Add `"--parallel", "4"` to `args` in a config to serve concurrent requests.
+[`ik2-mini-auto.json`](docs/inkling2-mini/ik2-mini-auto.json) passes only the model and a 64K context; change `--max-context` to what you need (up to 131072 on 8 GB, 344064 on 24 GB). At start the engine prints what it picked, for example on the 8 GB laptop:
 
-## Why it's faster than llama.cpp
+```
+plug and play (14.71 GiB of experts, 6.84 GiB free, host -> GPU 23.7 GB/s): IK2_BATCH_PREFILL=1 IK2_Q8_UNROLL=1
+  IK2_DENSE=q8 IK2_ROOM_MIB=auto IK2_GATE_TILE=64 IK2_KV=fp8 --chunk 512 IK2_CPU=1 IK2_CPU_Q8=1 IK2_LAZY_CPU=1
+  IK2_LAZY_MAX=2 IK2_LAZY_PER=1 IK2_UP_MS=5
+```
 
-llama.cpp runs about 7,350 kernel launches per token for this model. A token here is 757 launches replayed as one CUDA graph, and the GPU never waits for the host between the embedding and the logits.
+Then talk to it with any OpenAI or Anthropic client:
 
-After that a token costs what its weights weigh: 3.7 GB read from VRAM, half of it experts. So the kernels are built around memory speed. Attention reads the KV cache at up to 846 GB/s, the NVFP4 experts go through the tensor cores at 745 GB/s, and an FP8 cache beats FP16 deep in a context because it is half the bytes.
+```bash
+curl -s http://127.0.0.1:18000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "inkling-2-mini", "max_tokens": 300, "reasoning_effort": "none",
+  "messages": [{"role": "user", "content": "Write a haiku about a lighthouse."}]}'
+```
 
-The drafter's window has its own path: the tokens' expert picks are grouped on the GPU so an expert is read once for all the tokens that picked it, and the window runs as one graph too. 5 tokens cost 15.6 ms against 7.8 ms for one.
+The server streams, and handles tool calls, reasoning effort and (with the image encoder built, see the [guide](docs/INKLING2-MINI.md#2-build-the-image-encoder-optional)) images. Without `"reasoning_effort": "none"` the model thinks first, and the thinking counts against `max_tokens`.
 
-The [guide](docs/INKLING2-MINI.md#how-it-works) has the details, and what I tried that didn't work.
+### Tips for 8 GB cards
 
-## Quality
+* **Plug your monitor into the integrated GPU if you can.** On the test laptop a 4K monitor on the NVIDIA GPU's HDMI port cost 5–8 tok/s (33 against ~41) because the desktop's windows take VRAM. On the USB-C port, driven by the integrated GPU, the engine gets the whole card.
+* **Keep ~16 GB of RAM free.** The experts not in VRAM stay pinned in host memory, 14.7 GiB of it.
+* **128K fits.** The KV cache only takes memory as the conversation grows, so a large `--max-context` doesn't slow a short chat down; decode slows only as the chat itself gets long.
+* **On Windows,** "CUDA - Sysmem Fallback Policy: Prefer No Sysmem Fallback" for `maya-ik2.exe` in the NVIDIA Control Panel turns a silent slowdown into a clear error if VRAM ever runs out.
 
-The engine computes the model the GGUF holds, no pruning and no requantizing. On 96 GSM8K questions, greedy: 74 solved with plain decode and 77 with the drafter (the drafter only changes which pass computes a token, so the difference is noise). Against the float64 reference in `ref/inkling2.py` the engine picks the same top token on 45 to 46 of 47 positions, and the reference agrees with llama.cpp on 47 of 47. Batched `--parallel 4` decode matches solo `forward()` with median KL ~3e-8 and 0 argmax disagreements across 125 checked rows (`IK2_SLOTS_CHECK=32`).
+## How it fits in 8 GB
+
+Inkling 2 Mini has 24 layers, and layers 6 to 17 run three times, so a token is 48 layer visits, each with 8 of 128 experts. The experts are 14.7 GiB; an 8 GB card holds about a quarter of them next to the dense weights and the KV cache.
+
+1. **The experts live in pinned host RAM, with a VRAM cache of them.** The cache keeps the experts the text keeps using: in upstream's 8 GB measurement 84% of the picks hit it.
+2. **The CPU computes the misses (the "CPU lane").** Copying an expert over PCIe costs more than computing it where it is, so a missed expert runs on the CPU from host memory (AVX2, Q8 and NVFP4) while the GPU runs the cached ones, and background copies refresh the cache without making the GPU wait.
+3. **One CUDA graph per token.** The GPU never waits for the host between the embedding and the logits (on upstream's resident path a token is 757 launches replayed as one graph; llama.cpp runs about 7,350 for this model).
+4. **The memory is watched while it runs.** The cache is built from 64 MiB chunks that it gives back when the desktop needs VRAM and takes again later; the KV cache only gets memory for the rows the conversation has reached.
+5. **Plug and play** decides all of the above at load from three numbers: the VRAM free next to experts + dense weights + KV at your context, the host-to-GPU bandwidth it measures, and the CPU's kernels and cores. Every choice and its threshold is in [docs/SETTINGS.md](docs/SETTINGS.md) under `IK2_AUTO`.
+
+The model is computed as the GGUF holds it: no pruning and no requantizing. The NVFP4 experts of layers 0 to 19 are Thinking Machines' own 4-bit codes, as Unsloth's file carries them. FP8 KV, which plug and play turns on only when the context needs it, moved 5 of 48 top-1 tokens off the float64 reference where FP16 moved none; set `IK2_KV=f16` to keep FP16 where it fits.
+
+## On a 24 GB card
+
+This is upstream's path, unchanged: all 3,072 experts, the dense weights and an FP8 KV cache fit on one 24 GB card, with up to 344K context. Upstream measured on one RTX 3090 at 300 W:
+
+| Text, greedy (1× RTX 3090, upstream's numbers) | Plain decode | With the DSpark drafter | llama.cpp b12590 |
+|---|---:|---:|---:|
+| Prose | 126 tok/s | 131 tok/s | 57.0 tok/s |
+| New code | 125 tok/s | 149 tok/s (182 to 207 over HTTP) | |
+| Editing a document | 124 tok/s | 212 tok/s | |
+| A 64K-token document | 104 tok/s | 125 tok/s | 42.7 tok/s |
+
+Prefill runs at 2,742 tok/s on 4K tokens. The configs for that path are in [`docs/inkling2-mini/`](docs/inkling2-mini/) (`ik2-mini.json` with the drafter, `ik2-mini-long.json` for 344K), and the [guide](docs/INKLING2-MINI.md) has the build, the numbers and how the kernels work. Upstream has kept going since: it now also runs ISTA's GSQ-RCO quants (`IQ3_S` to `IQ2_S`) and a `Q8_0` DSpark drafter, which this fork doesn't have yet. If you have a 24 GB card and no need for the 8 GB work, [upstream](https://github.com/alesha-pro/maya-inkling-mini) is the place to look.
 
 ## Limits
 
-* `--parallel N` (2 to 8 concurrent requests) is single-GPU and non-managed KV only; DSpark speculates when 1 slot is active and switches to batched decode when 2+ run together. Two GPUs run as expert parallel (`IK2_EP=1`) or tensor-parallel experts (`IK2_TP=1`) with `--parallel 1`, and the drafter runs on one GPU. `IK2_SLOT_KEEP` currently applies to `--parallel 1`.
-* It reads `UD-Q4_K_XL` only. `UD-Q8_K_XL` keeps the last 4 layers' experts in BF16 and the engine doesn't load them.
-* Decode slows down with depth, because 8 of the 48 layer visits attend over the full prefix: 16 KB of cache per token of context is read for every new token.
-* The drafter helps code, edits and structured text. On free prose it accepts about 2 tokens per window and the engine mostly decodes plain.
-* The image encoder runs on the CPU in the default configs. A new image takes about 4.5 s on a 48-core EPYC, the same image again 0.5 s.
-* Tested hardware: Linux on RTX 3090 (with `gpu-unlock`, Ubuntu 22.04, driver 610.43) and AMD RX 9070 XT (`gfx1201`, ROCm 10.2.0 via HIP); Windows 11 (MSVC + CUDA 13.5) on RTX 4090, RTX 5090, RTX 5070 Laptop 8 GB, and dual RTX 5080 + RTX 4060 Ti. On `main`, the AMD HIP build uses the compatibility / emulated matrix-core path.
+* **Measured hardware.** The 8 GB numbers come from one laptop (RTX 5070 Laptop, Windows 11) and from an L4 with part of its VRAM taken. A real 12 or 16 GB card, a desktop PCIe 5.0 x16 link and AMD GPUs are not measured on this path yet.
+* **One quant.** Only `UD-Q4_K_XL` loads. `UD-Q8_K_XL` keeps the last 4 layers' experts in BF16, which the engine doesn't read.
+* **One request at a time on 8 GB.** `--parallel N` works on cards that hold every expert; on the cache path, two requests would share the token rate and turn off the VRAM-saving features. Concurrent requests queue instead.
+* **`sm_80` or newer.** The kernels use instructions that Turing (RTX 20, T4) and older don't have.
+* **Decode slows with depth.** 8 of the 48 layer visits attend over the whole prefix: on the laptop, ~36 tok/s near the start of a chat, ~32 after 37K tokens, ~18 after 123K.
 
-## About this repo
+## Credits
 
-This fork is [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini) with the 8 GB Windows work described in [This fork](#this-fork-8-gb-gpus-on-windows). Everything below is about that project.
+This is a fork of [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini), which built `maya-ik2` for Inkling 2 Mini: the loop, the path that keeps every expert in VRAM, the tensor-core kernels for NVFP4 experts and attention, FP8 KV, and speculative decoding with the official DSpark drafter. That work is part of [Project Maya](https://github.com/mw00/project-maya) by Peasant Smith ([@mw00](https://github.com/mw00)) and the Maya contributors, which grew out of [Strata](https://github.com/Niko1221/Strata) by Niko1221. Most of the core is offered upstream in [mw00/project-maya#1095](https://github.com/mw00/project-maya/pull/1095).
 
-This is [Project Maya](https://github.com/mw00/project-maya) v1.1.70, the engine family by Peasant Smith ([@mw00](https://github.com/mw00)) and the Maya contributors, which grew out of [Strata](https://github.com/Niko1221/Strata) by Niko1221. `maya-ik2` started as the Inkling 2 Small engine from Maya's pull requests [#981](https://github.com/mw00/project-maya/pull/981) and [#1079](https://github.com/mw00/project-maya/pull/1079). This branch adds the loop, the path that keeps every expert in VRAM, the tensor core kernels for attention and experts, FP8 KV for prefill, GPU sampling candidates, speculative decoding with the official drafter, and the Mini profile of the server.
+Upstream contributions this fork builds on:
+* [@ImagineNotChetng](https://github.com/ImagineNotChetng): the 8 GB cache and CPU miss path, and `ik2-mini-8gb.json` ([#4](https://github.com/alesha-pro/maya-inkling-mini/pull/4)), which is where this fork started.
+* [@cobra91](https://github.com/cobra91): the Windows / CUDA 13 port and two-GPU expert parallel.
+* [@PrasoonPratham](https://github.com/PrasoonPratham): Windows MSVC hardening ([#3](https://github.com/alesha-pro/maya-inkling-mini/pull/3)).
+* [@joeldeteves](https://github.com/joeldeteves): `--parallel` continuous batching with a paged KV pool ([#5](https://github.com/alesha-pro/maya-inkling-mini/pull/5)).
+* [@DeseretSaint](https://github.com/DeseretSaint): the AMD HIP build ([#7](https://github.com/alesha-pro/maya-inkling-mini/pull/7)).
+* [@mkultraware](https://github.com/mkultraware): the Windows `serve_multi` fix and host-RAM conversation caching ([#10](https://github.com/alesha-pro/maya-inkling-mini/pull/10), [#11](https://github.com/alesha-pro/maya-inkling-mini/pull/11)).
 
-Community contributions merged here:
-* [@cobra91](https://github.com/cobra91): initial Windows / CUDA 13 port and two-GPU expert parallel.
-* [@PrasoonPratham](https://github.com/PrasoonPratham): Windows MSVC hardening (`SIGUSR1`, 64-bit offsets, `PrefetchVirtualMemory`, `VirtualAlloc`, CMake UTF-8 & Threads, [#3](https://github.com/alesha-pro/maya-inkling-mini/pull/3)).
-* [@ImagineNotChetng](https://github.com/ImagineNotChetng): 8 GB GPU cache + CPU miss path at ~41 tok/s and `ik2-mini-8gb.json` ([#4](https://github.com/alesha-pro/maya-inkling-mini/pull/4)).
-* [@joeldeteves](https://github.com/joeldeteves): native `--parallel` continuous batching with paged global KV ([#5](https://github.com/alesha-pro/maya-inkling-mini/pull/5)).
-* [@DeseretSaint](https://github.com/DeseretSaint): AMD HIP build and compatibility layer for `maya-ik2` ([#7](https://github.com/alesha-pro/maya-inkling-mini/pull/7)).
-* [@mkultraware](https://github.com/mkultraware): Windows `serve_multi` build fix ([#10](https://github.com/alesha-pro/maya-inkling-mini/pull/10)) and host-RAM conversation caching (`IK2_SLOT_KEEP`, [#11](https://github.com/alesha-pro/maya-inkling-mini/pull/11)).
+Weights: [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and its drafter by Thinking Machines, GGUF by [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF). This fork is the engine [Lumo](https://github.com/Rccrd12/Lumo) runs for Inkling 2 Mini.
 
-Most of the core work is offered upstream in [mw00/project-maya#1095](https://github.com/mw00/project-maya/pull/1095). The rest of Maya (GLM-5.3, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-flash and the app around them) is still in the tree but isn't maintained here: use [upstream Maya](https://github.com/mw00/project-maya) for those.
-
-Weights: [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and its drafter by Thinking Machines, GGUF by [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF).
+The rest of Maya (GLM-5.3, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-flash and the app around them) is still in the tree but isn't maintained here; use [upstream Maya](https://github.com/mw00/project-maya) for those.
 
 ## License
 
-The code is MIT, as upstream ([LICENSE](LICENSE)). The model weights are Apache 2.0.
+The code is MIT, as upstream ([LICENSE](LICENSE)). The Inkling 2 Mini weights are Apache 2.0.
