@@ -5696,17 +5696,25 @@ int chunk_lend_begin(const Model& M, Work& W, ExpertCache& EC, int n, ChunkLend&
     cl.pool = -1;
     if (g_lend_chunk <= W.Tm || n <= W.Tm || W.T_sup > 0 || dual() || g_taps || W.T_host < g_lend_chunk) return W.Tm;
     const Config& c = M.c;
+    // The pool that can lend the most bytes.  Each keeps two layers' slots, which prefetch_layer needs; a pool too small
+    // for that, where prefetch_layer does not run anyway (< 2E + 64 slots), one layer's and 16 - what the pool of the
+    // Q8_0 layers prefills with (144 slots for 128 experts).  A pool that holds every expert of its layers (the whole
+    // model in VRAM) lends nothing: its scratch would evict experts the prompt then copies in again, pass after pass -
+    // an NVIDIA L4 with every expert in VRAM read 5,500 tokens at ~1,400 tok/s with 2,750-token lent chunks (242
+    // experts out), 1,783 with a static 4,096 chunk.  (Before, the pool with the most bytes, two layers kept: an
+    // emulated 6 GB card - 5.48 GiB free, pool 0 254 slots of 4.3 MiB, pool 1 144 of 8.1 - lent nothing, and read
+    // 5,500 tokens in 11 passes of 512 at 216 tok/s.)
     int p = -1;
-    size_t most = 0;
+    size_t avail = 0;
     for (size_t i = 0; i < EC.pools.size(); ++i) {
-        const size_t b = (size_t) EC.pools[i].n_active * EC.pools[i].slot_bytes;
-        if (b > most) most = b, p = (int) i;
+        const auto& Q = EC.pools[i];
+        if (Q.n_active >= Q.n_layers * c.E) continue;
+        int k = Q.n_active - (2 * c.E + 80);
+        if (k <= 0) k = Q.n_active - (c.E + 16);
+        if (k > 0 && (size_t) k * Q.slot_bytes > avail) p = (int) i, avail = (size_t) k * Q.slot_bytes;
     }
     if (p < 0) return W.Tm;
     const auto& P = EC.pools[p];
-    const int k_max = P.n_active - (2 * c.E + 80);   // (prefetch_layer still needs two layers' slots)
-    if (k_max <= 0) return W.Tm;
-    const size_t avail = (size_t) k_max * P.slot_bytes;
     // (the passes even: 5,500 tokens as 3 of 1,834, not 2048 + 2048 + 1,404 - the same streaming, less scratch)
     int T = std::min(g_lend_chunk, n);
     const int passes = (n + T - 1) / T;
