@@ -104,13 +104,21 @@ static inline cudaError_t memAdviseCompat(const void* devPtr, size_t count, cuda
 namespace {
 
 namespace k = ik2::k;
+// A fatal error ends the engine at once: stdout and stderr are flushed, then out WITHOUT std::exit - its flush of every
+// stdio stream takes stdin's lock, which the --serve reader thread holds while it waits for input, and its static
+// destructors may wait on the GPU while our threads still use it (from the original Maya, #1136).
+[[noreturn]] inline void fatal_exit() {
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(1);
+}
 
 #define CU(x)                                                                                              \
     do {                                                                                                   \
         cudaError_t e_ = (x);                                                                              \
         if (e_ != cudaSuccess) {                                                                           \
             std::fprintf(stderr, "maya-ik2: %s: %s (%s:%d)\n", #x, cudaGetErrorString(e_), __FILE__, __LINE__); \
-            std::exit(1);                                                                                  \
+            fatal_exit();                                                                                  \
         }                                                                                                  \
     } while (0)
 #define CB(x)                                                                                              \
@@ -118,13 +126,13 @@ namespace k = ik2::k;
         cublasStatus_t e_ = (x);                                                                           \
         if (e_ != CUBLAS_STATUS_SUCCESS) {                                                                 \
             std::fprintf(stderr, "maya-ik2: %s: cuBLAS status %d (line %d)\n", #x, (int) e_, __LINE__);    \
-            std::exit(1);                                                                                  \
+            fatal_exit();                                                                                  \
         }                                                                                                  \
     } while (0)
 
 [[noreturn]] void die(const std::string& m) {
     std::fprintf(stderr, "maya-ik2: %s\n", m.c_str());
-    std::exit(1);
+    fatal_exit();
 }
 
 std::string fmt_gib(size_t b) {
@@ -8070,7 +8078,9 @@ int main(int argc, char** argv) {
                 g_cancel = 0;
             }
         }
-        return 0;
+        std::fflush(stdout);
+        std::_Exit(0);   // (QUIT in --parallel: out at once - the OS frees the pinned runs and the driver's state; a full
+                         //  teardown took >30 s - from the original Maya)
     }
 
     if (serve) {
@@ -8847,7 +8857,9 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             busy = false;
         }
-        return 0;
+        std::fflush(stdout);
+        std::_Exit(0);   // (QUIT / end of input: out at once - the OS frees the pinned runs and the driver's state; a full
+                         //  teardown took >30 s - from the original Maya)
     }
     if ((int) prompt.size() + gen > ctx) die("prompt + gen past --ctx");
     // the prompt
