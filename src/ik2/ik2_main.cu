@@ -6105,6 +6105,16 @@ int main(int argc, char** argv) {
             for (int d = 0; d < nd; ++d) cudaInitDevice(d, cudaDeviceLmemResizeToMax, 0);
         cudaGetLastError();
     }
+    // IK2_BALLAST_MIB (tests): that much of GPU 0's VRAM taken at the start and kept, so a big card acts as a smaller
+    // one (a 24 GB L4 with 16384 as an 8 GB card) - for plug and play's choices and the cache path on any machine
+    if (const char* bm = std::getenv("IK2_BALLAST_MIB"); bm && std::atoll(bm) > 0) {
+        void* ballast = nullptr;
+        if (cudaMalloc(&ballast, (size_t) std::atoll(bm) << 20) != cudaSuccess) {
+            std::fprintf(stderr, "maya-ik2: IK2_BALLAST_MIB=%s: not that much VRAM\n", bm);
+            return 1;
+        }
+        std::printf("IK2_BALLAST_MIB: %s MiB of GPU 0 taken for the run\n", bm);
+    }
 #endif
     std::string model, toks, dump, draft_path;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
