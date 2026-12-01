@@ -36,7 +36,26 @@ Notes:
 
 Upstream ran about 69% of the expert work on the CPU on this laptop.
 
-## 2. NVIDIA L4 on Colab, shrunk to smaller cards
+## 2. NVIDIA L4 on Colab: three engines
+
+Same machine as below (NVIDIA L4, 12 vCPU / 6 cores, AVX-512, CUDA 13.0), the same `UD-Q4_K_XL` file (Unsloth's current `inkling2_loop` upload) for every engine, a 5,500-token prompt, 512 tokens generated, `--max-context` / `-c` 131072. Smaller cards: an outside process holds the rest of the VRAM, the same amount for every engine; "4 cores" pins the run to 4 CPU cores. Prompt / decode in tok/s:
+
+| Card | This fork, plug and play | Original maya-inkling-mini | llama.cpp, default `llama-server` |
+|---|---:|---:|---:|
+| 24 GB (whole card) | 1,423.6 / **47.27** (every expert in VRAM) | 1,732.4 / **46.70** (every expert in VRAM) | 633.1 / **34.11** |
+| 16 GB | 1,043.5 / **41.75** | 649.3 / **6.98** | 132.6 / **9.68** |
+| 12 GB | 701.3 / **35.66** | 677.8 / **11.37** | 111.1 / **3.49** |
+| 8 GB | 708.1 / **24.49** | 675.4 / **11.42** | out of memory at start (7.0 GiB compute buffer) |
+| 8 GB, 4 cores | 757.2 / **20.10** | 678.3 / **6.56** | out of memory at start |
+| 6 GB | 200.6 / **16.95** | 678.4 / **5.91** | out of memory at start (KV cache) |
+
+Commits: this fork `3e72683` (#9's branch), the original `262540e` (Maya v1.1.84), llama.cpp `92f76e5` (master). llama.cpp ran with no settings beyond the model and the context, as a new user would start it; tuned expert offload (`-ot`, `--n-cpu-moe`) is not measured here.
+
+Open points: on the whole card the original reads the prompt 22% faster, and at 6 GB this fork's prompt falls to 200 tok/s while the original keeps 678. Both are being investigated.
+
+Strata ([strata-engine/Inkling-2-Mini-Strata](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata), engine 0.1.71) is being re-run on the same file and on its own SQ packs: the first run couldn't bind its port on Colab. Magnitude hasn't run: Inkling 2 Mini doesn't seem to be in its catalog.
+
+## 3. NVIDIA L4 on Colab, shrunk to smaller cards
 
 [`colab-plug-and-play.ipynb`](colab-plug-and-play.ipynb) builds the engine, downloads the model, and runs `maya-ik2` from the command line with a 5,500-token prompt, `--max-context 131072` and `--gen 512`. Smaller cards are emulated with `IK2_BALLAST_MIB`, VRAM the engine takes for nothing at start. The machine: NVIDIA L4 (23 GB, 72 W, ~300 GB/s), 12 vCPU / 6 cores, CUDA 13.0.
 
@@ -57,7 +76,7 @@ The hand-picked settings read the prompt at 201 tok/s on Linux because they don'
 
 The same notebook confirmed that Unsloth's two GGUF layouts (`inkling2`, before 2026-11-23, and `inkling2_loop`, after) produce the same 64 greedy tokens after the 5,500-token prompt.
 
-## 3. Your own machine
+## 4. Your own machine
 
 Build `maya-ik2` as in the [quick start](../../README.md#quick-start), then make a prompt file of token ids and run the engine directly. The tokenizer files come from the quick start's `strata_tokenizer.py` step:
 

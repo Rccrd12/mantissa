@@ -59,16 +59,32 @@ And with a 5,500-token prompt and a 131K context, against the engine this fork c
 
 Upstream reads the prompt a little faster; on this laptop it ran about 69% of the expert work on the CPU, and decode followed.
 
-**Not measured yet.** These would complete the picture. Numbers from the same kind of laptop, with the same prompts, are welcome as an issue or a PR:
+### Three engines on the same card, from 24 GB down to 6 GB
 
-| Engine | Decode, short prompt | Read a 37K-token prompt |
-|---|---:|---:|
-| Ollama | – | – |
-| llama.cpp `llama-server` directly (`-ot` / `--n-cpu-moe`) | – | – |
-| [Strata](https://github.com/Niko1221/Strata) | – | – |
-| Magnitude | – | – |
+On a Colab NVIDIA L4 (23 GB, 6 cores / 12 vCPU), each engine loaded the same `UD-Q4_K_XL` file with a 131K context, read the same 5,500-token prompt and wrote 512 tokens. Smaller cards were made by having an outside process hold the rest of the VRAM, the same for every engine. Decode in tok/s:
 
-### One GPU, shrunk from 24 to 8 GB (reproducible)
+| Free VRAM | **This fork** (plug and play) | Original maya-inkling-mini | llama.cpp (default `llama-server`) |
+|---|---:|---:|---:|
+| 24 GB (whole card) | **47.3** | 46.7 | 34.1 |
+| 16 GB | **41.8** | 7.0 | 9.7 |
+| 12 GB | **35.7** | 11.4 | 3.5 |
+| 8 GB | **24.5** | 11.4 | doesn't start |
+| 8 GB, 4 CPU cores | **20.1** | 6.6 | doesn't start |
+| 6 GB | **17.0** | 5.9 | doesn't start |
+
+With the whole card both Maya engines keep every expert in VRAM and decode alike. Below that, this fork's cache and CPU lane give 2 to 6 times the original's decode. llama.cpp ran with no offload settings, as a new user would start it: at 8 GB and below its 131K context doesn't fit, and with `-ot` / `--n-cpu-moe` tuning it would do better (see the laptop table above).
+
+Prompt reading is not always ours. On the whole card the original reads it faster (1,732 tok/s against 1,424; llama.cpp 633), and at 6 GB this fork drops to 200 tok/s while the original holds 678. Both are being looked into. From 16 to 8 GB this fork reads at 700–1,040 tok/s, llama.cpp at 110–135. Full table with prompt speeds and commits: [bench/inkling2-mini](bench/inkling2-mini/README.md#2-nvidia-l4-on-colab-three-engines).
+
+**Still to measure.** [Strata](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) is being re-run (the first attempt hit a port clash on Colab). [Magnitude](https://github.com/magnitudedev/magnitude) hasn't run yet: Inkling 2 Mini doesn't seem to be in its model catalog. Ollama, and llama.cpp with tuned expert offload on the L4, aren't measured yet. Numbers from other machines are welcome as an issue or a PR.
+
+| Engine | 24 GB | 16 GB | 12 GB | 8 GB | 6 GB |
+|---|---:|---:|---:|---:|---:|
+| [Strata](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) | pending | pending | pending | pending | pending |
+| [Magnitude](https://github.com/magnitudedev/magnitude) | pending | pending | pending | pending | pending |
+| Ollama | – | – | – | – | – |
+
+### What plug and play picks, card by card (reproducible)
 
 To see what plug and play does on cards other than the laptop, the [Colab notebook](bench/inkling2-mini/colab-plug-and-play.ipynb) runs the engine on an NVIDIA L4 and takes part of its VRAM at start (`IK2_BALLAST_MIB`), so the same machine acts as a 16, 12 or 8 GB card. Same 5,500-token prompt, 131K context, 512 tokens.
 
@@ -165,6 +181,7 @@ Prefill runs at 2,742 tok/s on 4K tokens. The configs for that path are in [`doc
 * **One quant.** Only `UD-Q4_K_XL` loads. `UD-Q8_K_XL` keeps the last 4 layers' experts in BF16, which the engine doesn't read.
 * **One request at a time on 8 GB.** `--parallel N` works on cards that hold every expert; on the cache path, two requests would share the token rate and turn off the VRAM-saving features. Concurrent requests queue instead.
 * **`sm_80` or newer.** The kernels use instructions that Turing (RTX 20, T4) and older don't have.
+* **Prompt reading at 6 GB.** Below ~7 GB free, this fork currently reads a prompt at ~200 tok/s, where the original engine keeps ~680. Decode is still 3× the original's there.
 * **Decode slows with depth.** 8 of the 48 layer visits attend over the whole prefix: on the laptop, ~36 tok/s near the start of a chat, ~32 after 37K tokens, ~18 after 123K.
 
 ## Credits
