@@ -75,7 +75,7 @@ jobs:
           $out = & "$d\bin\maya-ik2.exe" --help 2>&1 | Out-String
           Write-Host "maya-ik2.exe: exit $LASTEXITCODE, $out"
           if ($out -notmatch "unknown argument") { throw "maya-ik2.exe did not start (a missing DLL?)" }
-          & "$d\python\python.exe" "$d\serve\server.py" --help | Select-Object -First 3
+          & "$d\python\python.exe" "$d\serve\server.py" --help | Out-Null   # (whole: a pipe cut short ends it with exit 1)
           if ($LASTEXITCODE -ne 0) { throw "serve/server.py --help failed with the bundled Python" }
           & "$d\python\python.exe" "$d\maya_start.py" --help
           if ($LASTEXITCODE -ne 0) { throw "maya_start.py --help failed" }
