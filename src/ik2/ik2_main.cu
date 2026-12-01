@@ -43,8 +43,18 @@
 #else
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+// a spin's pause: _mm_pause comes with windows.h under MSVC, gcc / clang need immintrin.h named
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define IK2_SPIN_PAUSE() _mm_pause()
+#elif defined(__aarch64__)
+#define IK2_SPIN_PAUSE() __asm__ __volatile__("yield")
+#else
+#define IK2_SPIN_PAUSE() ((void) 0)
 #endif
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
@@ -139,6 +149,85 @@ void note(const std::string& m) {
     std::printf("%s\n", m.c_str());
     if (g_serve_note) std::printf("NOTE maya-ik2: %s\n", m.c_str());
     std::fflush(stdout);
+}
+
+// ---- plug and play (IK2_AUTO): settings the engine picks for itself where a setting was left unset
+// An environment variable set only when the user (or a launcher) has not set it: what they set by hand always wins.
+// True when it was set here.
+bool env_default(const char* name, const char* value) {
+    if (std::getenv(name)) return false;
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 0);
+#endif
+    return true;
+}
+// The physical cores this process may run on (SMT siblings counted once); 0 when not known.
+int physical_core_count() {
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (!len) return 0;
+    std::vector<char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(),
+                                         &len))
+        return 0;
+    int n = 0;
+    for (const char *p = buf.data(), *end = p + len; p < end;) {
+        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
+        if (e->Relationship == RelationProcessorCore) ++n;
+        p += e->Size;
+    }
+    return n;
+#else
+    std::vector<std::pair<long, long>> seen;   // (package, core) of every logical CPU this process may run on
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) != 0) return 0;
+    for (int i = 0; i < CPU_SETSIZE; ++i) {
+        if (!CPU_ISSET(i, &set)) continue;
+        long v[2] = {-1, -1};
+        const char* what[2] = {"physical_package_id", "core_id"};
+        for (int j = 0; j < 2; ++j) {
+            char path[96];
+            std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", i, what[j]);
+            if (std::FILE* f = std::fopen(path, "r")) {
+                if (std::fscanf(f, "%ld", &v[j]) != 1) v[j] = -1;
+                std::fclose(f);
+            }
+        }
+        if (v[0] < 0 || v[1] < 0) return 0;   // (no topology: not known)
+        if (std::find(seen.begin(), seen.end(), std::make_pair(v[0], v[1])) == seen.end()) seen.push_back({v[0], v[1]});
+    }
+    return (int) seen.size();
+#endif
+}
+// Host -> GPU copy speed in GB/s over pinned memory (the best of a few 64 MiB copies; 0 when it cannot be measured).
+double h2d_gbps() {
+    const size_t n = (size_t) 64 << 20;
+    void* h = nullptr;
+    void* d = nullptr;
+    if (cudaHostAlloc(&h, n, cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    if (cudaMalloc(&d, n) != cudaSuccess) {
+        cudaGetLastError();
+        cudaFreeHost(h);
+        return 0;
+    }
+    std::memset(h, 0, n);
+    double best = 1e30;
+    for (int i = 0; i < 4; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (cudaMemcpy(d, h, n, cudaMemcpyHostToDevice) != cudaSuccess) break;
+        best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    cudaFree(d);
+    cudaFreeHost(h);
+    cudaGetLastError();
+    return best < 1e29 && best > 0 ? n / best / 1e9 : 0;
 }
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -1102,6 +1191,10 @@ inline size_t tp_bytes(const Layer& Ly, int d) {
 }
 struct ExpertCache {
     static constexpr uint8_t kMaxFreq = 7;
+    // The fewest slots a pool may have where the budget cannot give each pool a layer's experts (a 4 GB card): a token's
+    // picks twice (2 x 8) and 16.  Such a pool runs a prompt's layer in groups of experts (run_prefill_moe), and the
+    // CPU lane takes a token's misses.
+    static constexpr int kSmallFloor = 32;
     struct Pool {
         size_t slot_bytes = 0;
         int n_slots = 0, prob_cap = 0, n_layers = 0;
@@ -1291,28 +1384,37 @@ struct ExpertCache {
         }
         std::vector<Group> grps;
         for (auto& kv : by_sb) grps.push_back({kv.first, std::move(kv.second)});
-        auto min_req_bytes = [&]() {
+        // the bytes of `per` slots a pool (at most its layers' experts)
+        auto min_req_bytes = [&](const std::vector<Group>& gs, int per) {
             size_t s = 0;
-            for (const auto& g : grps) s += (size_t) std::min(E, (int) g.layers.size() * E) * g.sb;
+            for (const auto& g : gs) s += (size_t) std::min(per, (int) g.layers.size() * E) * g.sb;
             return s;
         };
-        while (grps.size() > 1 && (min_req_bytes() > budget || grps.size() > 4)) {
-            size_t best_waste = SIZE_MAX;
-            size_t best_i = 0;
-            for (size_t i = 0; i + 1 < grps.size(); ++i) {
-                const size_t w = grps[i].layers.size() * (grps[i + 1].sb - grps[i].sb);
-                if (w < best_waste) best_waste = w, best_i = i;
+        // Groups merged (their slots the bigger size) while a layer's experts a pool do not fit, or past 4 pools.
+        auto merge = [&](std::vector<Group> gs, bool to_fit) {
+            while (gs.size() > 1 && ((to_fit && min_req_bytes(gs, E) > budget) || gs.size() > 4)) {
+                size_t best_waste = SIZE_MAX;
+                size_t best_i = 0;
+                for (size_t i = 0; i + 1 < gs.size(); ++i) {
+                    const size_t w = gs[i].layers.size() * (gs[i + 1].sb - gs[i].sb);
+                    if (w < best_waste) best_waste = w, best_i = i;
+                }
+                gs[best_i + 1].layers.insert(gs[best_i + 1].layers.end(), gs[best_i].layers.begin(),
+                                             gs[best_i].layers.end());
+                gs.erase(gs.begin() + (ptrdiff_t) best_i);
             }
-            grps[best_i + 1].layers.insert(grps[best_i + 1].layers.end(), grps[best_i].layers.begin(),
-                                           grps[best_i].layers.end());
-            grps.erase(grps.begin() + (ptrdiff_t) best_i);
-        }
-        const size_t hard_min = min_req_bytes();
+            return gs;
+        };
+        // Where even merged pools cannot hold a layer's experts each (Inkling-2-Mini: 128 of 8.1 MiB, 1,033 MiB - a
+        // 4 GB card has less beside the dense weights), the pools stay apart and go down to kSmallFloor slots: a
+        // prompt's layer then runs its experts in groups that fit (run_prefill_moe).  Before, the engine stopped here.
+        std::vector<Group> merged = merge(grps, true);
+        const bool small = min_req_bytes(merged, E) > budget;
+        grps = small ? merge(std::move(grps), false) : std::move(merged);
+        const size_t hard_min = min_req_bytes(grps, small ? kSmallFloor : E);
         if (hard_min > budget)
             die("--cache-gb too small: need at least " + std::to_string((hard_min + (1 << 20) - 1) >> 20) + " MiB");
-        size_t soft_min = 0;
-        for (const auto& g : grps) soft_min += (size_t) std::min(E + 16, (int) g.layers.size() * E) * g.sb;
-        const int min_base = soft_min <= budget ? E + 16 : E;
+        const int min_base = small ? kSmallFloor : min_req_bytes(grps, E + 16) <= budget ? E + 16 : E;
 
         pools.resize(grps.size());
         std::vector<int> pmin(grps.size()), pmax(grps.size());
@@ -1353,6 +1455,12 @@ struct ExpertCache {
                     grew = true;
                 }
             }
+        }
+        if (small) {
+            std::string m = "expert cache below a layer's " + std::to_string(E) + " experts (";
+            for (size_t p = 0; p < pools.size(); ++p)
+                m += (p ? ", " : "") + std::string("pool ") + std::to_string(p) + ": " + std::to_string(pools[p].n_slots);
+            note(m + " slots): a prompt's layers run their experts in groups that fit, the CPU lane takes a token's misses");
         }
         for (size_t p = 0; p < pools.size(); ++p) {
             Pool& P = pools[p];
@@ -2334,7 +2442,13 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         X.hit_exps.clear();
         X.miss_exps.clear();
         const double tu = now();
-        for (int e = 0; e < c.E; ++e) {
+        // A pool with fewer slots than the experts this layer uses (a 4 GB card: ExpertCache::kSmallFloor) cannot pin
+        // them all in one tick: the layer then runs its experts in groups that fit, below (run_groups).
+        int n_used = 0;
+        for (int e = 0; e < c.E; ++e) n_used += W.cnt[e] && (d < 0 || ep_owner(l, e) == d);
+        const int grp_cap = XC.pools[XC.layer_pool[l]].n_active - 2;
+        const bool grouped = n_used > grp_cap;
+        for (int e = 0; e < c.E && !grouped; ++e) {
             if (!W.cnt[e] || (d >= 0 && ep_owner(l, e) != d)) {
                 X.slot_ptrs[e] = nullptr;
                 continue;
@@ -2363,7 +2477,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         g_pf.lap(g_pf.upload);
 
         static const bool batch_prefill = getenv("IK2_BATCH_PREFILL") && atoi(getenv("IK2_BATCH_PREFILL"));
-        const bool batch = batch_prefill && d == -1 && !Ly.tab_h.empty() && n_miss == 0 && T >= 64 && C % 8 == 0 &&
+        const bool batch = batch_prefill && !grouped && d == -1 && !Ly.tab_h.empty() && n_miss == 0 && T >= 64 && C % 8 == 0 &&
                            (size_t)S * (2 * std::max(C, F) + 4 * C) <= X.lg_cap * 4 &&
                            (size_t)S * 2 * F * sizeof(float) <= X.gu32_bytes;
         if (batch) {
@@ -2421,6 +2535,51 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             down_product(e, X.h16, X.y32);
             scatter_add_rows_kernel<<<cnt_e, 256, 0, g_s>>>(X.y32, X.gidx + st_e, X.wtr + st_e, C, X.tmp, C);
         };
+        if (grouped) {
+            // The layer's experts in index order, as many a group as the pool can pin (its slots but 2), a tick each:
+            // the same sums in the same order as one group.  A group's misses are copied into slots the group before
+            // may still be reading, so the copy stream first waits for that group's GEMMs.
+            static cudaEvent_t done_ev[2] = {nullptr, nullptr};
+            cudaEvent_t& gev = done_ev[d < 0 ? 0 : d];
+            if (!gev) CU(cudaEventCreateWithFlags(&gev, cudaEventDisableTiming));
+            const int cap = std::max(1, grp_cap);
+            std::vector<int> grp, gmiss;
+            for (int e0 = 0; e0 < c.E;) {
+                grp.clear(), gmiss.clear();
+                int e = e0;
+                for (; e < c.E && (int) grp.size() < cap; ++e)
+                    if (W.cnt[e] && (d < 0 || ep_owner(l, e) == d)) grp.push_back(e);
+                e0 = e;
+                if (grp.empty()) break;
+                if (cst != g_s) {
+                    CU(cudaEventRecord(gev, g_s));
+                    CU(cudaStreamWaitEvent(cst, gev, 0));
+                }
+                const double tg0 = now();
+                const uint64_t gt = ++XC.tick;
+                for (int x : grp) {
+                    if (XC.has(l, x)) X.slot_ptrs[x] = XC.get(Ly, l, x, gt, cst, nullptr, false, true);
+                    else gmiss.push_back(x);
+                }
+                for (int x : gmiss) X.slot_ptrs[x] = XC.get(Ly, l, x, gt, cst, nullptr, false, true);
+                const int nm = (int) gmiss.size(), nb = (nm + Work::kMissBatch - 1) / Work::kMissBatch;
+                X.miss_pos.assign(c.E, -1);
+                for (int b = 0; b < nb; ++b) {
+                    const int b0 = b * Work::kMissBatch, b1 = std::min(nm, b0 + Work::kMissBatch);
+                    for (int m = b0; m < b1; ++m) XC.copy_in(Ly, gmiss[m], X.slot_ptrs[gmiss[m]], cst), X.miss_pos[gmiss[m]] = m;
+                    if (cst != g_s) CU(cudaEventRecord(X.miss_ev[b], cst));
+                }
+                XC.t_up += now() - tg0;
+                int waited = -1;
+                for (int x : grp) {
+                    if (X.miss_pos[x] >= 0 && cst != g_s && X.miss_pos[x] / Work::kMissBatch > waited)
+                        CU(cudaStreamWaitEvent(g_s, X.miss_ev[waited = X.miss_pos[x] / Work::kMissBatch], 0));
+                    run_exp(x);
+                }
+            }
+            X.pf_layers[l % Work::kPfRing] = -1;
+            return;
+        }
         const bool pf = X.pf_layers[l % Work::kPfRing] == l;
         X.miss_pos.assign(c.E, -1);
         for (int m = 0; m < n_miss; ++m) X.miss_pos[X.miss_exps[m]] = m;
@@ -3496,7 +3655,14 @@ void kvx_guard(int rows) {
 // reserved, its memory goes), so nothing that points at slots changes; the experts in it are dropped, as an eviction
 // would.  IK2_VRAM_FOLLOW=0: the cache keeps its size.
 bool g_follow = false;
+// (400 MiB kept free under Windows, where the desktop and other programs take VRAM and WDDM moves buffers out when it
+//  runs short; 256 elsewhere, where no driver moves a buffer to host memory: at 400 an NVIDIA L4 with 5.45 GiB free
+//  had 379 cache slots instead of 413)
+#ifdef _WIN32
 int64_t g_follow_free = (int64_t) 400 << 20;
+#else
+int64_t g_follow_free = (int64_t) 256 << 20;
+#endif
 constexpr int64_t kFollowSlack = (int64_t) 100 << 20, kFollowGrow = (int64_t) 384 << 20;
 constexpr int64_t kFollowMoved = (int64_t) 32 << 20, kFollowRoom = (int64_t) 256 << 20;
 constexpr double kFollowWait = 60.0;
@@ -3521,7 +3687,8 @@ int64_t follow_resize(bool shrink, int64_t want, double& ms) {
         if (!EC.can_follow((int) p)) return 0;
         const int64_t mapped = (int64_t) P.handles.size() - (shrink ? plan[p] : -plan[p]);
         if (!shrink) return (int64_t) (P.range_bytes / P.chunk_bytes) - mapped;
-        const int floor_s = std::min(P.n_base, EC.E + 16);
+        // (a pool under a layer's experts - a 4 GB card - down to kSmallFloor, so the context's rows can grow there too)
+        const int floor_s = P.n_base >= EC.E ? std::min(P.n_base, EC.E + 16) : std::min(P.n_base, ExpertCache::kSmallFloor);
         const int64_t keep = ((int64_t) floor_s * (int64_t) P.slot_bytes + (int64_t) P.chunk_bytes - 1) / (int64_t) P.chunk_bytes;
         return std::max<int64_t>(0, mapped - keep);
     };
@@ -3563,7 +3730,8 @@ int64_t follow_spare() {
     for (size_t p = 0; p < EC.pools.size(); ++p) {
         const auto& P = EC.pools[p];
         if (!EC.can_follow((int) p)) continue;
-        const int floor_s = std::min(P.n_base, EC.E + 16);
+        // (a pool under a layer's experts - a 4 GB card - down to kSmallFloor, so the context's rows can grow there too)
+        const int floor_s = P.n_base >= EC.E ? std::min(P.n_base, EC.E + 16) : std::min(P.n_base, ExpertCache::kSmallFloor);
         const int64_t keep = ((int64_t) floor_s * (int64_t) P.slot_bytes + (int64_t) P.chunk_bytes - 1) / (int64_t) P.chunk_bytes;
         b += std::max<int64_t>(0, (int64_t) P.handles.size() - keep) * (int64_t) P.chunk_bytes;
     }
@@ -3648,6 +3816,45 @@ void kv_grow_to(int rows) {
     std::snprintf(m, sizeof m, "the context's rows backed up to %d of %d (%lld MiB more%s)", g_kvg_rows, g_kvg_cap,
                   (long long) (need >> 20),
                   given > 0 ? (", the expert cache gave back " + std::to_string(given >> 20) + " MiB").c_str() : "");
+    note(m);
+}
+
+// A request that reaches only `rows` rows (its prompt, a short chat after a long one): the rows past it lose their memory
+// again, kKvGrowFirst and kKvGrowAhead kept, and the expert cache takes what they held.  Before, rows once backed stayed
+// backed until the engine ended: after one 128K conversation every later chat had the cache of a full context, a smaller
+// one (slower answers) and no room to lend for a prompt's big chunks (a 120K prompt read in 512-token passes again).
+// Only past kKvGrowShrinkMin rows of difference (a chat that grows and shrinks a little moves nothing).  The rows past
+// it hold nothing this request reads: a parked conversation coming back writes its rows again (kvx_guard first).
+constexpr int kKvGrowShrinkMin = 16384;
+void kv_shrink_to(int rows) {
+    if (!g_kv_grow || g_kvg.empty()) return;
+    const int target = std::min(g_kvg_cap, std::max(kKvGrowFirst, rows + kKvGrowAhead));
+    if (g_kvg_rows - target < kKvGrowShrinkMin) return;
+    CU(cudaDeviceSynchronize());
+    int64_t freed = 0;
+    for (auto& r : g_kvg) {
+        const size_t want = std::min(r.bytes / r.chunk, ((size_t) target * g_kvg_row_b + r.chunk - 1) / r.chunk);
+        while (r.h.size() > want) {
+            const size_t i = r.h.size() - 1;
+            g_vmm.unmap_chunk(r.base + i * r.chunk, r.chunk, r.h[i]);
+            r.h.pop_back();
+            freed += (int64_t) r.chunk;
+        }
+    }
+    const int before = g_kvg_rows;
+    size_t least = SIZE_MAX;
+    for (const auto& r : g_kvg) least = std::min(least, r.h.size() * r.chunk / g_kvg_row_b);
+    g_kvg_rows = (int) std::min<size_t>(least, (size_t) g_kvg_cap);
+    // what the rows held, to the expert cache at once (the same memory: the GPU's free memory stays as it was)
+    double ms = 0;
+    int64_t taken = 0;
+    if (freed > 0 && g_follow && !g_fast) {
+        taken = follow_resize(false, freed, ms);
+        if (taken > 0) g_follow_taken += (uint64_t) taken, ++g_follow_grows;
+    }
+    char m[256];
+    std::snprintf(m, sizeof m, "the context's rows past %d given back (%d before, %lld MiB; the expert cache took %lld MiB)",
+                  g_kvg_rows, before, (long long) (freed >> 20), (long long) (std::max<int64_t>(0, taken) >> 20));
     note(m);
 }
 
@@ -3846,7 +4053,7 @@ void tg_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>& 
         const double tw = now();
         for (uint32_t spin = 1;; ++spin) {
             if (g_tg.rflag_h[vis] == seq) break;
-            _mm_pause();
+            IK2_SPIN_PAUSE();
             if ((spin & 4095) == 0) {
                 const cudaError_t e = cudaStreamQuery(g_s);
                 if (e != cudaErrorNotReady) {
@@ -5496,8 +5703,11 @@ void big_end(Work& W, ExpertCache& EC, BigScratch& bs) {
 // 512-token chunks a 5,500-token prompt moved ~260 GB over PCIe (234 tok/s on an RTX 5070 Laptop, 8 GB); 2048-token
 // chunks move a quarter of it (608 tok/s).  A static 2048-token scratch takes ~0.5 GB from the decode's cache for
 // good (at 64K: 657 slots to 511, 36 to 32 tok/s), so the cache lends it for the prompt and has it back afterwards,
-// as big_begin does for forward_prefill_sup.  IK2_LEND_CHUNK: the lent chunk's tokens (default 2048, 0: off).
-int g_lend_chunk = 2048;
+// as big_begin does for forward_prefill_sup.  IK2_LEND_CHUNK: the lent chunk's tokens (default 4096, 0: off).
+// 4096 on the RTX 5070 Laptop (8 GB, Lumo's settings, 131K context): a 5,500-token prompt in 2 chunks of 2,750 instead
+// of 3 of 1,834 - 52.7 GiB copied instead of 77.8, 522 -> 700 tok/s - for 37 of the decode cache's 763 slots (the
+// sliding layers' rings, sized for the chunk).  8192 took 112 slots and the chunk did not fit: 3 chunks again.
+int g_lend_chunk = 4096;
 struct ChunkLend {
     int pool = -1, Tm = 0;
     size_t gu32_bytes = 0, blk_ld = 0;
@@ -5565,23 +5775,34 @@ int chunk_lend_begin(const Model& M, Work& W, ExpertCache& EC, int n, ChunkLend&
     cl.pool = -1;
     if (g_lend_chunk <= W.Tm || n <= W.Tm || W.T_sup > 0 || dual() || g_taps || W.T_host < g_lend_chunk) return W.Tm;
     const Config& c = M.c;
-    int p = -1;
-    size_t most = 0;
-    for (size_t i = 0; i < EC.pools.size(); ++i) {
-        const size_t b = (size_t) EC.pools[i].n_active * EC.pools[i].slot_bytes;
-        if (b > most) most = b, p = (int) i;
+    // The chunk from k_max of pool q's slots: the passes even (5,500 tokens as 3 of 1,834, not 2048 + 2048 + 1,404 -
+    // the same streaming, less scratch), as big as the slots hold.
+    auto fit = [&](int q, int k_max) {
+        if (k_max <= 0) return W.Tm;
+        const size_t avail = (size_t) k_max * EC.pools[q].slot_bytes;
+        int T = std::min(g_lend_chunk, n);
+        const int passes = (n + T - 1) / T;
+        T = (n + passes - 1) / passes;
+        while (T > W.Tm && chunk_carve(c, W.lg_cap, T, nullptr, nullptr, nullptr, nullptr) > avail) T -= 128;
+        return std::max(T, W.Tm);
+    };
+    // The pool that lends the biggest chunk while keeping two layers' slots and 80 (prefetch_layer's need); or, where
+    // none can, one layer's and 16 (the load's least, ExpertCache::init) - that pool's passes then without
+    // prefetch_layer (it stands down below its need), as on such a card they ran anyway.  An NVIDIA L4 as a 6 GB card
+    // (pools of 269 and 144 slots, E 128) kept 336 and lent none: 5,500 tokens in 11 passes of 512, 259 GiB copied,
+    // 201 tok/s.  A pool that holds every expert of its layers lends nothing: its scratch would evict experts the
+    // prompt then copies in again, pass after pass (where --chunk 4096 does not fit beside them, main).
+    int p = -1, T = W.Tm;
+    for (const int keep : {2 * c.E + 80, c.E + 16}) {
+        for (size_t i = 0; i < EC.pools.size(); ++i) {
+            if (EC.pools[i].n_active >= EC.pools[i].n_layers * c.E) continue;
+            const int t = fit((int) i, EC.pools[i].n_active - keep);
+            if (t > T) T = t, p = (int) i;
+        }
+        if (p >= 0) break;
     }
     if (p < 0) return W.Tm;
     const auto& P = EC.pools[p];
-    const int k_max = P.n_active - (2 * c.E + 80);   // (prefetch_layer still needs two layers' slots)
-    if (k_max <= 0) return W.Tm;
-    const size_t avail = (size_t) k_max * P.slot_bytes;
-    // (the passes even: 5,500 tokens as 3 of 1,834, not 2048 + 2048 + 1,404 - the same streaming, less scratch)
-    int T = std::min(g_lend_chunk, n);
-    const int passes = (n + T - 1) / T;
-    T = (n + passes - 1) / passes;
-    while (T > W.Tm && chunk_carve(c, W.lg_cap, T, nullptr, nullptr, nullptr, nullptr) > avail) T -= 128;
-    if (T <= W.Tm) return W.Tm;
     const size_t bytes = chunk_carve(c, W.lg_cap, T, nullptr, nullptr, nullptr, nullptr);
     const int k = (int) ((bytes + P.slot_bytes - 1) / P.slot_bytes);
     CU(cudaStreamSynchronize(g_cs));
@@ -5971,12 +6192,36 @@ int main(int argc, char** argv) {
         setenv("CUDA_MODULE_LOADING", "EAGER", 0);
 #endif
     }
+#ifndef MAYA_USE_HIP
+    // A kernel's local memory (its spilled registers, its stack) is otherwise given for its launch and taken back after
+    // it, so a launch needs VRAM again every time: with the expert cache following the GPU's free memory and a 128K
+    // context backed to its last row, a prompt's last pass found none ("ik2::k::decode_f16_q8: launch failed: out of
+    // memory", 0xC0000409 at 127K of a 128K prompt).  Kept once given (every GPU's primary context, before it is made),
+    // the cache sizes itself around it and no launch allocates.
+    {
+        int nd = 0;
+        if (cudaGetDeviceCount(&nd) == cudaSuccess)
+            for (int d = 0; d < nd; ++d) cudaInitDevice(d, cudaDeviceLmemResizeToMax, 0);
+        cudaGetLastError();
+    }
+    // IK2_BALLAST_MIB (tests): that much of GPU 0's VRAM taken at the start and kept, so a big card acts as a smaller
+    // one (a 24 GB L4 with 16384 as an 8 GB card) - for plug and play's choices and the cache path on any machine
+    if (const char* bm = std::getenv("IK2_BALLAST_MIB"); bm && std::atoll(bm) > 0) {
+        void* ballast = nullptr;
+        if (cudaMalloc(&ballast, (size_t) std::atoll(bm) << 20) != cudaSuccess) {
+            std::fprintf(stderr, "maya-ik2: IK2_BALLAST_MIB=%s: not that much VRAM\n", bm);
+            return 1;
+        }
+        std::printf("IK2_BALLAST_MIB: %s MiB of GPU 0 taken for the run\n", bm);
+    }
+#endif
     std::string model, toks, dump, draft_path;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     int kv_chunk = 0;   // (the tokens a chunk the sliding layers' KV rings hold beside their window: chunk, or a lent one)
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     double cache_gb = 60;
+    bool chunk_set = false, threads_set = false;   // (given on the command line: plug and play leaves them alone)
     int image_token = 200054;   // --image-token: Inkling 2's <|unused_200054|>, the template's placeholder of a picture
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -5994,10 +6239,10 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--gen") gen = std::atoi(next().c_str());
-        else if (a == "--chunk") chunk = std::atoi(next().c_str());
+        else if (a == "--chunk") chunk = std::atoi(next().c_str()), chunk_set = true;
         else if (a == "--ctx" || a == "--max-context") ctx = std::atoi(next().c_str());   // (--max-context: serve/server.py's name)
         else if (a == "--cache-gb") cache_gb = std::atof(next().c_str());
-        else if (a == "--threads") threads = std::atoi(next().c_str());
+        else if (a == "--threads") threads = std::atoi(next().c_str()), threads_set = true;
         else if (a == "--gpus") n_gpu = std::atoi(next().c_str());
         else if (a == "--parallel") {
             g_parallel = std::atoi(next().c_str());
@@ -6053,7 +6298,12 @@ int main(int argc, char** argv) {
     Shards S(model);
     Model M;
     Config& c = M.c;
-    const std::string a = "inkling2.";
+    // (unsloth's files since 2026-11-23 are written as llama.cpp master writes them: general.architecture inkling2_loop,
+    //  a layer's arrays where PR #32187 writes a visit's, and the loop's own key and tensor names - the same weights.
+    //  Read as upstream's aafa3f9f reads them; the earlier files, under Old_Support/ in unsloth's repo, as before)
+    const auto* arch = S.get("general.architecture");
+    const bool ml = arch && arch->s == "inkling2_loop";
+    const std::string a = ml ? "inkling2_loop." : "inkling2.";
     // a key under PR #32187's name, else under llama.cpp master's; a value master writes a visit (an array of equal
     // values) read as one
     auto key = [&](const char* k1, const char* k2 = nullptr) -> double {
@@ -6086,9 +6336,15 @@ int main(int argc, char** argv) {
     c.up_cap = (float) key("mlp_up_softcap", "activation.situ_linear_beta");
     c.logit_cap = (float) key("final_logit_softcapping");
     // the loop (Inkling-2-Mini): block_count counts the layer visits, the core's layers once a pass
-    if (S.get(a + "num_loops")) c.n_pass = (int) key("num_loops");
+    if (S.get(a + "num_loops") || S.get(a + "loop.count")) c.n_pass = (int) key("num_loops", "loop.count");
     if (c.n_pass > 1) {
-        c.core0 = (int) key("loop.core_start"), c.core1 = (int) key("loop.core_end"), c.rank = (int) key("loop.gate_rank");
+        c.core0 = (int) key("loop.core_start", "loop.start"), c.core1 = (int) key("loop.core_end", "loop.end"),
+        c.rank = (int) key("loop.gate_rank");
+        if (ml) {   // (master's block_count counts the file's layers, not a token's visits; a loop that varies has other weights a pass)
+            if (S.get(a + "loop.varying") && S.get(a + "loop.varying")->num() != 0)
+                die("the looped core varies from pass to pass (loop.varying): not read");
+            c.n_visit += (c.n_pass - 1) * (c.core1 - c.core0);
+        }
         if (c.core0 <= 0 || c.core1 <= c.core0 || c.core0 % c.block || (c.core1 - c.core0) % c.block || c.rank <= 0)
             die("the looped core must start after the first block and span whole blocks");
     }
@@ -6096,13 +6352,151 @@ int main(int argc, char** argv) {
     c.n_layer = c.n_visit - (c.n_pass - 1) * n_core;
     {   // the pattern is a visit's; a layer's is its first visit's (the same in every pass)
         const auto* sp = S.get(a + "attention.sliding_window_pattern");
-        if (!sp || (int) sp->items.size() != c.n_visit) die("sliding_window_pattern");
+        const bool by_layer = ml && sp && (int) sp->items.size() == c.n_layer;   // (master's array is a layer's)
+        if (!sp || (!by_layer && (int) sp->items.size() != c.n_visit)) die("sliding_window_pattern");
         for (int l = 0; l < c.n_layer; ++l)
-            c.sliding.push_back(sp->items[l < c.core1 ? l : l + (c.n_pass - 1) * n_core].u != 0);
+            c.sliding.push_back(sp->items[by_layer ? l : (l < c.core1 ? l : l + (c.n_pass - 1) * n_core)].u != 0);
     }
     // (a row of an expert is whole blocks of its type: checked per tensor below; 64 covers NVFP4 and Q8_0)
     if (c.D != 128 || c.H % c.KV || c.C % 64 || c.F % 64) die("unexpected shapes");
     const int n_sliding = (int) std::count(c.sliding.begin(), c.sliding.end(), true);
+    // Plug and play (IK2_AUTO=0: off).  A card that cannot hold every expert even with no context (Inkling-2-Mini's
+    // 14.7 GiB on an 8, 12 or 16 GB card) takes the expert cache path; what an 8 GB laptop needed set by hand there -
+    // docs/inkling2-mini/ik2-mini-8gb.json, Lumo's launcher - the engine now sets itself, each only where it was left
+    // unset, so a launcher passes the model and the context and nothing else:
+    //   IK2_DENSE=q8        the dense weights as their Q8_0 blocks: half an FP16 copy, ~1.1 GiB more for the cache
+    //   IK2_ROOM_MIB=auto   256 MiB left free beside a cache that follows the GPU's free memory (2 GiB before)
+    //   IK2_KV=fp8          where an FP16 K / V cache at this context would take more than a quarter of the free VRAM
+    //   --chunk 512         a static scratch of 512 tokens (a long prompt's bigger chunks are lent: IK2_LEND_CHUNK)
+    //   IK2_GATE_TILE=64    a token's loop gates in 64-thread tiles
+    // and where the CPU has the lane's kernels, the CPU lane takes the misses a copy would stall the GPU for (with it
+    // the token path is one CUDA graph a token):
+    //   IK2_CPU=1 IK2_CPU_Q8=1 IK2_LAZY_CPU=1 IK2_LAZY_MAX=2 IK2_LAZY_PER=1, and IK2_UP_MS=5 where the host -> GPU link
+    //   measures under 40 GB/s (all but PCIe 5.0 x16: a miss's copy then costs the GPU more than the CPU's sums).
+    // The link's peak is not the bar: an RTX 5070 Laptop measured 23.5 GB/s for a 64 MiB copy, but its experts move
+    // at 8-11 GB/s in use, and without the lane it decoded 21.6 tok/s against 34 with it.
+    // Everywhere: --threads the physical cores where there are fewer than 8 (8, as before, otherwise: the lane is
+    // memory bound), IK2_BATCH_PREFILL=1 and IK2_Q8_UNROLL=1 (the same sums, fewer launches / a kernel specialized
+    // for the model's widths).  A card that holds every expert is left as it was; one that holds them with an FP8
+    // K / V cache gets IK2_KV=fp8 alone.  Off Windows the cache path also gets IK2_KV_GROW=1 (Windows' default).
+    if (!(getenv("IK2_AUTO") && !std::atoi(getenv("IK2_AUTO")))) {
+        std::string set;
+        auto def = [&](const char* k, const char* v) {
+            if (env_default(k, v)) set += std::string(set.empty() ? "" : " ") + k + "=" + v;
+        };
+        if (!threads_set) {
+            const int pc = physical_core_count();
+            if (pc > 0 && pc < threads) threads = pc, set += std::string(set.empty() ? "" : " ") + "--threads " + std::to_string(pc);
+        }
+        def("IK2_BATCH_PREFILL", "1");
+        def("IK2_Q8_UNROLL", "1");
+        size_t exp_b = 0, dense_b = 0, fr = 0, tot = 0;
+        for (const auto& kv : S.by_name) {
+            const auto& t = *kv.second.second;
+            if (!k::block_values((int) t.type)) continue;
+            if (t.name.find("_exps.weight") != std::string::npos) exp_b += tensor_bytes(t);
+            else if (t.name != "token_embd.weight") dense_b += tensor_bytes(t);
+        }
+        const bool one = n_gpu == 1 && g_parallel == 1 && draft_path.empty();
+        // Whether every expert stays in VRAM is the load's own test below (fits): the experts, the dense weights, the
+        // K / V cache at --ctx and 1.5 GiB.  Leaving the K / V out took an NVIDIA L4 (21.6 GiB free, 131K) for a card
+        // that holds them: FP16 K / V (4.8 GiB) then sent it down the cache path with none of its settings - 30.7
+        // tok/s, where the same card with 16 GB free and the settings below decoded 38.9.  So: every expert in VRAM
+        // with the K / V as it is - left alone; with an FP8 K / V (half) - IK2_KV=fp8 alone; else the cache path's.
+        size_t kv_vis = 0;   // (FP16 bytes: a position of the full layers' visits, and the sliding layers' rings)
+        size_t kv_ring = 0;
+        for (int l = 0; l < c.n_layer; ++l) {
+            const size_t v = (size_t) (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * c.KV * c.D * 2 * 2;
+            if (c.sliding[l]) kv_ring += v * (size_t) std::min(ctx, c.window + std::max(chunk, 4096));
+            else kv_vis += v;
+        }
+        const char* kv_env = getenv("IK2_KV");
+        const bool kv8_hand = kv_env && std::string(kv_env) == "fp8";
+        const size_t kv16 = kv_vis * (size_t) ctx + kv_ring;
+        const size_t base = exp_b + dense_b + ((size_t) 3 << 29);
+        const bool cache_ok = exp_b <= (size_t) (cache_gb * 1073741824.0);
+        const bool got = one && cudaMemGetInfo(&fr, &tot) == cudaSuccess;
+        const bool fit16 = cache_ok && base + (kv8_hand ? kv16 / 2 : kv16) <= fr;
+        const bool fit8 = cache_ok && base + kv16 / 2 <= fr && !kv_env;
+        // Every expert in VRAM, a looped model (its long prompts in lent chunks, chunk_lend_begin): --chunk 4096 where
+        // its scratch fits beside them.  A lent chunk is the room of resident experts, which stream in again: an
+        // NVIDIA L4 (21.8 GiB free, 131K, FP8 K / V) read 5,500 tokens at 1,138-1,424 tok/s in 2 lent chunks of 2,750,
+        // 1,783 at --chunk 4096 (the original engine: 1,732).
+        if (got && (fit16 || fit8) && !chunk_set && chunk < 4096 && c.n_pass > 1) {
+            const size_t kv = fit16 ? (kv8_hand ? kv16 / 2 : kv16) : kv16 / 2;
+            const size_t more = chunk_carve(c, 0, 4096, nullptr, nullptr, nullptr, nullptr) -
+                                chunk_carve(c, 0, chunk, nullptr, nullptr, nullptr, nullptr);
+            if (base + kv + more <= fr) chunk = 4096, set += std::string(set.empty() ? "" : " ") + "--chunk 4096";
+        }
+        if (got && !fit16 && fit8) {
+            def("IK2_KV", "fp8");
+            note("plug and play (" + fmt_gib(exp_b) + " of experts, " + fmt_gib(fr) + " free: every expert stays in VRAM "
+                 "with an FP8 K / V cache): " + set + " (IK2_AUTO=0: none of them; one set by hand wins)");
+        } else if (got && !fit16) {
+            std::string why = fmt_gib(exp_b) + " of experts, " + fmt_gib(fr) + " free";
+            def("IK2_DENSE", "q8");
+            def("IK2_ROOM_MIB", "auto");
+            def("IK2_GATE_TILE", "64");
+            if (kv_vis * (size_t) ctx > fr / 4) def("IK2_KV", "fp8");
+#ifndef _WIN32
+            // (the K / V cache grown with the conversation, as under Windows by default: allocated whole at 131K it
+            //  took 2.4 GiB of an emulated 8 GB card's 7 for good, and the expert cache had what was left.  With the
+            //  cache following the GPU's memory, as under Windows, so the cache gives the rows their memory: without
+            //  it an L4 as an 8, 12 or 16 GB card read 5,500 and 16K tokens and died at 32K and 64K - "no VRAM for the
+            //  context's rows 8192 - 33792".  Keeping 256 MiB free, IK2_ROOM_MIB's, not Windows' 400 (no driver here moves
+            //  a buffer to host memory): at 400 the L4 as a 6 GB card had 379 slots instead of 413, 15.7 tok/s, not 17.0)
+            const char* fe = getenv("IK2_VRAM_FOLLOW");
+            if (ctx > kKvGrowFirst && !(fe && !std::atoi(fe))) {
+                def("IK2_KV_GROW", "1");
+                def("IK2_VRAM_FOLLOW", "1");
+                def("IK2_FOLLOW_FREE_MIB", "256");
+            }
+#endif
+            if (!chunk_set && chunk > 512) chunk = 512, set += std::string(set.empty() ? "" : " ") + "--chunk 512";
+            // A card too small for a lent chunk: its pools hold less than a layer's experts and the chunk's slots
+            // besides (chunk_lend_begin keeps a layer's and 16), yet the sliding layers' rings are sized for one at
+            // load (window + IK2_LEND_CHUNK rows) - ~280 MiB of a 4 GB card's cache for nothing.  So IK2_LEND_CHUNK=0
+            // where the GPU has less free than the dense weights and three layers of the biggest experts: an RTX 5070
+            // Laptop as a 4 GB card (3.62 GiB free) then had 128 slots and ran (256 tok/s prompt, 23.4 decode), where
+            // with the rings for 4,096 it had too few for the expert cache's least; as a 6 GB card (5.48 GiB) it lends
+            // 1,086-token chunks.
+            size_t layer_max = 0;
+            {
+                std::map<int, size_t> per_layer;
+                for (const auto& kv : S.by_name) {
+                    const auto& t = *kv.second.second;
+                    if (t.name.rfind("blk.", 0) == 0 && t.name.find("_exps.weight") != std::string::npos)
+                        per_layer[std::atoi(t.name.c_str() + 4)] += tensor_bytes(t);
+                }
+                for (const auto& kv : per_layer) layer_max = std::max(layer_max, kv.second);
+            }
+            if (layer_max && fr < dense_b + 3 * layer_max) def("IK2_LEND_CHUNK", "0");
+            const double gbps = h2d_gbps();
+            if (gbps > 0) {
+                char m[48];
+                std::snprintf(m, sizeof m, ", host -> GPU %.1f GB/s", gbps);
+                why += m;
+            }
+            if (ik2::cpu::available() && threads > 1) {
+                def("IK2_CPU", "1");
+                def("IK2_CPU_Q8", "1");
+                def("IK2_LAZY_CPU", "1");
+                def("IK2_LAZY_MAX", "2");
+                def("IK2_LAZY_PER", "1");
+                if (gbps < 40) def("IK2_UP_MS", "5");
+            }
+            if (!set.empty()) note("plug and play (" + why + "): " + set + " (IK2_AUTO=0: none of them; one set by hand wins)");
+        } else if (!set.empty()) {
+            note("plug and play: " + set + " (IK2_AUTO=0: none of them; one set by hand wins)");
+        }
+        // (the two read before the model was open, read again)
+        g_dense_q8 = getenv("IK2_DENSE") && std::string(getenv("IK2_DENSE")) == "q8";
+        if (const char* kv = getenv("IK2_KV")) {
+            const std::string v = kv;
+            if (v == "f16" || v == "fp16") g_kv_fp8 = false;
+            else if (v == "fp8" || v == "e4m3") g_kv_fp8 = true;
+        }
+    }
     std::printf("maya-ik2: %d layers (%d sliding), %d experts (%d a token), width %d, vocab %d; %zu shards\n",
                 c.n_layer, n_sliding, c.E, c.K, c.C, c.n_vocab, S.files.size());
     if (c.n_pass > 1) {
@@ -6112,7 +6506,7 @@ int main(int argc, char** argv) {
         if (!draft_path.empty() && (c.C != 2304 || c.n_visit != 48)) die("--draft: a looped model other than Inkling-2-Mini");
     }
     // a looped model's prompt in lent chunks (chunk_lend_begin): one GPU, one sequence, no drafter.  A sliding layer's
-    // ring holds its window and a chunk's tokens, so it is sized for the lent chunk (2048: +0.11 GiB at 64K, FP8)
+    // ring holds its window and a chunk's tokens, so it is sized for the lent chunk (4096: ~0.16 GiB more than 2048 at 131K, FP8)
     if (getenv("IK2_LEND_CHUNK")) g_lend_chunk = std::max(0, std::atoi(getenv("IK2_LEND_CHUNK")));
     if (c.n_pass <= 1 || !draft_path.empty() || n_gpu != 1 || g_parallel != 1) g_lend_chunk = 0;
     kv_chunk = std::max(chunk, g_lend_chunk);
@@ -6373,7 +6767,7 @@ int main(int argc, char** argv) {
     M.embd_norm = load_f32(S, "token_embd_norm.weight", C);   // (on GPU 0, where the embedding rows go)
     std::vector<float> lp_q, lp_kv;   // a looped core's message queries, [2 n_core][C] each
     std::vector<float> lp_all;
-    if (c.n_pass > 1) {
+    if (c.n_pass > 1 && !ml) {   // (master: a core layer's four rows are its own loop_msg_query, read below)
         lp_q = host_f32(S, "loop_res_query.weight", (size_t) 2 * n_core * C);
         lp_kv = host_f32(S, "loop_kv_res_query.weight", (size_t) 2 * n_core * C);
     }
@@ -6500,8 +6894,9 @@ int main(int argc, char** argv) {
         }
         if (c.n_pass > 1 && l >= c.core0 && l < c.core1) {   // the core: its later passes' message gates and queries
             static const char* mod[4] = {"attn", "k", "v", "mlp"};
+            static const char* mod_ml[4] = {"q", "k", "v", "ffn"};   // (master's *_ctrl)
             for (int m = 0; m < 4; ++m) {
-                const std::string p = b + "loop_" + mod[m] + "_";
+                const std::string p = ml ? b + "loop_" + mod_ml[m] + "_ctrl_" : b + "loop_" + mod[m] + "_";
                 const bool compact = g_fast_want && getenv("IK2_GATE_BF16") && atoi(getenv("IK2_GATE_BF16"));
                 const auto down = host_f32(S, p + "down.weight", (size_t)c.rank * 2 * C);
                 Ly.lp_down[m] = dev_f32(down);
@@ -6518,10 +6913,14 @@ int main(int argc, char** argv) {
             // loop_res_query: rows 2 i (q's) and 2 i + 1 (the MoE's) of core layer i; loop_kv_res_query: k's and v's
             const size_t i = (size_t) (l - c.core0);
             std::vector<float> q(4 * C);
-            std::memcpy(q.data(), lp_q.data() + 2 * i * C, C * 4);
-            std::memcpy(q.data() + C, lp_kv.data() + 2 * i * C, C * 4);
-            std::memcpy(q.data() + 2 * C, lp_kv.data() + (2 * i + 1) * C, C * 4);
-            std::memcpy(q.data() + 3 * C, lp_q.data() + (2 * i + 1) * C, C * 4);
+            if (ml) {   // (master keeps a core layer's four rows together, in this order)
+                q = host_f32(S, b + "loop_msg_query.weight", (size_t) 4 * C);
+            } else {
+                std::memcpy(q.data(), lp_q.data() + 2 * i * C, C * 4);
+                std::memcpy(q.data() + C, lp_kv.data() + 2 * i * C, C * 4);
+                std::memcpy(q.data() + 2 * C, lp_kv.data() + (2 * i + 1) * C, C * 4);
+                std::memcpy(q.data() + 3 * C, lp_q.data() + (2 * i + 1) * C, C * 4);
+            }
             Ly.lp_query = dev_f32(q);
             lp_all.insert(lp_all.end(), q.begin(), q.end());
             if (l == c.core1 - 1) M.lp_query_all = dev_f32(lp_all);
@@ -7012,7 +7411,11 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         const bool want = !(fe && !std::atoi(fe));
 #else
-        const bool want = fe && std::atoi(fe);   // (elsewhere no driver moves a buffer to host memory: asked for only)
+        // (elsewhere no driver moves a buffer to host memory: asked for only - and with IK2_KV_GROW, unless set to 0:
+        //  the context's rows get their memory from the cache as the conversation grows, which only the follower gives
+        //  back.  Without it an NVIDIA L4 with 7 or 15 GiB free stopped at the first rows past 8,192 of a 32K prompt:
+        //  "IK2_KV_GROW: no VRAM for the context's rows 8192 - 33792")
+        const bool want = fe ? std::atoi(fe) != 0 : g_kv_grow;
 #endif
         uint64_t t_ = 0, u_ = 0;
         const bool can = n_gpu == 1 && g_parallel == 1 && !dual() && !g_tp && !g_ep && !g_managed_experts && !g_fast_want &&
@@ -8492,9 +8895,6 @@ int main(int argc, char** argv) {
             busy = true;
             vram_log("request");
             vram_follow(true);
-            // (IK2_KV_GROW: the whole prompt's rows backed now, before a prompt's pass borrows the cache's slots and
-            //  the cache cannot give back any)
-            kv_grow_to((int) ids.size());
             if (seed >= 0) rng.seed((uint64_t) seed);
             g_cancel = 0;
             size_t L = 0;   // (a picture's position is the same only with the same rows: its hash beside its token)
@@ -8528,6 +8928,13 @@ int main(int argc, char** argv) {
                     L = hist.size();
                 }
             }
+            // (IK2_KV_GROW: the prompt's rows get memory as its passes reach them, below - a long prompt's first passes
+            //  then borrow the room of the rows it has not reached yet for bigger chunks; the rows a longer chat
+            //  backed before and this request does not reach given back first.  Only after the conversation held
+            //  was put aside above: park_live copies its rows 0 .. pos - 1 to host RAM, and rows given back before
+            //  that copy have no memory under them - cudaMemcpyAsync's "invalid argument", the engine ended with
+            //  exit code 1 when a 37K-token chat was followed by a 9K-token one)
+            kv_shrink_to((int) ids.size());
             if (L < hist.size() || L == ids.size()) {
                 // back to the latest snapshot at or before L that leaves a token to run (one past it is dropped:
                 // its position's state follows from a prefix the request does not share)
@@ -8572,6 +8979,7 @@ int main(int argc, char** argv) {
                 const int T_sup = g_dev[0].W.T_sup;
                 const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
                 if (T_sup > 0 && (n_gpu == 1 || dual()) && (int) (ids.size() - L) > 64) {
+                    kv_grow_to((int) ids.size());   // (before the scratch is lent: the cache cannot give back then)
                     BigScratch bs;
                     const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - L), (int) ids.size(), bs);
                     for (size_t p0 = L; p0 < ids.size(); p0 += T_pass) {
@@ -8595,11 +9003,36 @@ int main(int argc, char** argv) {
                     big_end(g_dev[0].W, dev_cache(0), bs);
                 } else {
                     ChunkLend cl;   // (a long prompt in bigger chunks, their scratch lent by the expert cache)
-                    const int ch = drafter ? chunk : chunk_lend_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - L), cl);
+                    // With IK2_KV_GROW the rows get memory pass by pass, and the chunk is chosen again before each
+                    // pass from what the cache can lend then: a 120K prompt's first passes take the room of the rows
+                    // it has not reached for 2,048-token chunks, its last ones what is left (before, every row was
+                    // backed at the start and the whole prompt ran in 512-token chunks: ~250 tok/s, every pass
+                    // streaming nearly every expert).  The rows are backed before the lend: a lent cache cannot
+                    // give back memory.
+                    const bool step = g_kv_grow && !drafter;
+                    int ch_note = 0;
+                    auto lend_at = [&](size_t p0) -> int {
+                        if (drafter) return chunk;
+                        if (step) kv_grow_to((int) std::min(ids.size(), p0 + (size_t) std::max(g_lend_chunk, chunk)));
+                        const int t = chunk_lend_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - p0), cl);
+                        if (step && t != ch_note && ids.size() - p0 > (size_t) chunk) {
+                            char m[160];
+                            std::snprintf(m, sizeof m, "the prompt from token %zu in chunks of %d tokens%s", p0, t,
+                                          cl.pool >= 0 ? " (their scratch lent by the expert cache)" : "");
+                            note(m);
+                            ch_note = t;
+                        }
+                        return t;
+                    };
+                    int ch = lend_at(L);
                     for (size_t p0 = L, n = 0; p0 < ids.size(); p0 += n) {
                         if (g_cancel) {   // (a prompt half run: nothing of it is kept)
                             cancelled = true;
                             break;
+                        }
+                        if (step && p0 > L) {
+                            chunk_lend_end(g_dev[0].W, dev_cache(0), cl);
+                            ch = lend_at(p0);
                         }
                         n = std::min<size_t>(ch, ids.size() - p0);
                         if (split > (int) p0 && split < (int) (p0 + n)) n = (size_t) split - p0;
@@ -8858,6 +9291,7 @@ int main(int argc, char** argv) {
     int first_best = -1;
     const int T_sup = g_dev[0].W.T_sup;
     const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
+    kv_grow_to((int) prompt.size());   // (IK2_KV_GROW: the prompt's rows before a scratch is lent - a lent cache gives back nothing)
     if (T_sup > 0 && (n_gpu == 1 || dual()) && !drafter && !all && (int) prompt.size() > 64) {
         BigScratch bs;
         const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) prompt.size(), (int) prompt.size(), bs);
