@@ -6248,12 +6248,15 @@ int main(int argc, char** argv) {
     //   IK2_KV=fp8          where an FP16 K / V cache at this context would take more than a quarter of the free VRAM
     //   --chunk 512         a static scratch of 512 tokens (a long prompt's bigger chunks are lent: IK2_LEND_CHUNK)
     //   IK2_GATE_TILE=64    a token's loop gates in 64-thread tiles
-    // and where the host -> GPU link is narrow (under 20 GB/s measured: a laptop's PCIe 4.0 x8 is ~12) and the CPU
-    // has the lane's kernels, the CPU lane takes the misses a copy would stall the GPU for:
-    //   IK2_CPU=1 IK2_CPU_Q8=1 IK2_LAZY_CPU=1 IK2_LAZY_MAX=2 IK2_LAZY_PER=1 IK2_UP_MS=5
-    // Everywhere: --threads the physical cores (8 before, whatever the CPU), IK2_BATCH_PREFILL=1 and IK2_Q8_UNROLL=1
-    // (the same sums, fewer launches / a kernel specialized for the model's widths).  A card that holds every expert
-    // is left as it was.  RTX 5070 Laptop 8 GB + Ryzen 9 270: the same settings Lumo passed, so the same speed.
+    // and where the CPU has the lane's kernels, the CPU lane takes the misses a copy would stall the GPU for (with it
+    // the token path is one CUDA graph a token):
+    //   IK2_CPU=1 IK2_CPU_Q8=1 IK2_LAZY_CPU=1 IK2_LAZY_MAX=2 IK2_LAZY_PER=1, and IK2_UP_MS=5 where the host -> GPU link
+    //   measures under 40 GB/s (all but PCIe 5.0 x16: a miss's copy then costs the GPU more than the CPU's sums).
+    // The link's peak is not the bar: an RTX 5070 Laptop measured 23.5 GB/s for a 64 MiB copy, but its experts move
+    // at 8-11 GB/s in use, and without the lane it decoded 21.6 tok/s against 34 with it.
+    // Everywhere: --threads the physical cores where there are fewer than 8 (8, as before, otherwise: the lane is
+    // memory bound), IK2_BATCH_PREFILL=1 and IK2_Q8_UNROLL=1 (the same sums, fewer launches / a kernel specialized
+    // for the model's widths).  A card that holds every expert is left as it was.
     if (!(getenv("IK2_AUTO") && !std::atoi(getenv("IK2_AUTO")))) {
         std::string set;
         auto def = [&](const char* k, const char* v) {
@@ -6261,7 +6264,7 @@ int main(int argc, char** argv) {
         };
         if (!threads_set) {
             const int pc = physical_core_count();
-            if (pc > 0 && pc != threads) threads = pc, set += std::string(set.empty() ? "" : " ") + "--threads " + std::to_string(pc);
+            if (pc > 0 && pc < threads) threads = pc, set += std::string(set.empty() ? "" : " ") + "--threads " + std::to_string(pc);
         }
         def("IK2_BATCH_PREFILL", "1");
         def("IK2_Q8_UNROLL", "1");
@@ -6289,13 +6292,13 @@ int main(int argc, char** argv) {
                 std::snprintf(m, sizeof m, ", host -> GPU %.1f GB/s", gbps);
                 why += m;
             }
-            if (gbps > 0 && gbps < 20 && ik2::cpu::available() && threads > 1) {
+            if (ik2::cpu::available() && threads > 1) {
                 def("IK2_CPU", "1");
                 def("IK2_CPU_Q8", "1");
                 def("IK2_LAZY_CPU", "1");
                 def("IK2_LAZY_MAX", "2");
                 def("IK2_LAZY_PER", "1");
-                def("IK2_UP_MS", "5");
+                if (gbps < 40) def("IK2_UP_MS", "5");
             }
             if (!set.empty()) note("plug and play (" + why + "): " + set + " (IK2_AUTO=0: none of them; one set by hand wins)");
         } else if (!set.empty()) {
