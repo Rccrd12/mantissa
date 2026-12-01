@@ -3585,7 +3585,14 @@ void kvx_guard(int rows) {
 // reserved, its memory goes), so nothing that points at slots changes; the experts in it are dropped, as an eviction
 // would.  IK2_VRAM_FOLLOW=0: the cache keeps its size.
 bool g_follow = false;
+// (400 MiB kept free under Windows, where the desktop and other programs take VRAM and WDDM moves buffers out when it
+//  runs short; 256 elsewhere, where no driver moves a buffer to host memory: at 400 an NVIDIA L4 with 5.45 GiB free
+//  had 379 cache slots instead of 413)
+#ifdef _WIN32
 int64_t g_follow_free = (int64_t) 400 << 20;
+#else
+int64_t g_follow_free = (int64_t) 256 << 20;
+#endif
 constexpr int64_t kFollowSlack = (int64_t) 100 << 20, kFollowGrow = (int64_t) 384 << 20;
 constexpr int64_t kFollowMoved = (int64_t) 32 << 20, kFollowRoom = (int64_t) 256 << 20;
 constexpr double kFollowWait = 60.0;
@@ -5696,31 +5703,34 @@ int chunk_lend_begin(const Model& M, Work& W, ExpertCache& EC, int n, ChunkLend&
     cl.pool = -1;
     if (g_lend_chunk <= W.Tm || n <= W.Tm || W.T_sup > 0 || dual() || g_taps || W.T_host < g_lend_chunk) return W.Tm;
     const Config& c = M.c;
-    // The pool that can lend the most bytes.  Each keeps two layers' slots, which prefetch_layer needs; a pool too small
-    // for that, where prefetch_layer does not run anyway (< 2E + 64 slots), one layer's and 16 - what the pool of the
-    // Q8_0 layers prefills with (144 slots for 128 experts).  A pool that holds every expert of its layers (the whole
-    // model in VRAM) lends nothing: its scratch would evict experts the prompt then copies in again, pass after pass -
-    // an NVIDIA L4 with every expert in VRAM read 5,500 tokens at ~1,400 tok/s with 2,750-token lent chunks (242
-    // experts out), 1,783 with a static 4,096 chunk.  (Before, the pool with the most bytes, two layers kept: an
-    // emulated 6 GB card - 5.48 GiB free, pool 0 254 slots of 4.3 MiB, pool 1 144 of 8.1 - lent nothing, and read
-    // 5,500 tokens in 11 passes of 512 at 216 tok/s.)
-    int p = -1;
-    size_t avail = 0;
-    for (size_t i = 0; i < EC.pools.size(); ++i) {
-        const auto& Q = EC.pools[i];
-        if (Q.n_active >= Q.n_layers * c.E) continue;
-        int k = Q.n_active - (2 * c.E + 80);
-        if (k <= 0) k = Q.n_active - (c.E + 16);
-        if (k > 0 && (size_t) k * Q.slot_bytes > avail) p = (int) i, avail = (size_t) k * Q.slot_bytes;
+    // The chunk from k_max of pool q's slots: the passes even (5,500 tokens as 3 of 1,834, not 2048 + 2048 + 1,404 -
+    // the same streaming, less scratch), as big as the slots hold.
+    auto fit = [&](int q, int k_max) {
+        if (k_max <= 0) return W.Tm;
+        const size_t avail = (size_t) k_max * EC.pools[q].slot_bytes;
+        int T = std::min(g_lend_chunk, n);
+        const int passes = (n + T - 1) / T;
+        T = (n + passes - 1) / passes;
+        while (T > W.Tm && chunk_carve(c, W.lg_cap, T, nullptr, nullptr, nullptr, nullptr) > avail) T -= 128;
+        return std::max(T, W.Tm);
+    };
+    // The pool that lends the biggest chunk while keeping two layers' slots and 80 (prefetch_layer's need); or, where
+    // none can, one layer's and 16 (the load's least, ExpertCache::init) - that pool's passes then without
+    // prefetch_layer (it stands down below its need), as on such a card they ran anyway.  An NVIDIA L4 as a 6 GB card
+    // (pools of 269 and 144 slots, E 128) kept 336 and lent none: 5,500 tokens in 11 passes of 512, 259 GiB copied,
+    // 201 tok/s.  A pool that holds every expert of its layers lends nothing: its scratch would evict experts the
+    // prompt then copies in again, pass after pass (where --chunk 4096 does not fit beside them, main).
+    int p = -1, T = W.Tm;
+    for (const int keep : {2 * c.E + 80, c.E + 16}) {
+        for (size_t i = 0; i < EC.pools.size(); ++i) {
+            if (EC.pools[i].n_active >= EC.pools[i].n_layers * c.E) continue;
+            const int t = fit((int) i, EC.pools[i].n_active - keep);
+            if (t > T) T = t, p = (int) i;
+        }
+        if (p >= 0) break;
     }
     if (p < 0) return W.Tm;
     const auto& P = EC.pools[p];
-    // (the passes even: 5,500 tokens as 3 of 1,834, not 2048 + 2048 + 1,404 - the same streaming, less scratch)
-    int T = std::min(g_lend_chunk, n);
-    const int passes = (n + T - 1) / T;
-    T = (n + passes - 1) / passes;
-    while (T > W.Tm && chunk_carve(c, W.lg_cap, T, nullptr, nullptr, nullptr, nullptr) > avail) T -= 128;
-    if (T <= W.Tm) return W.Tm;
     const size_t bytes = chunk_carve(c, W.lg_cap, T, nullptr, nullptr, nullptr, nullptr);
     const int k = (int) ((bytes + P.slot_bytes - 1) / P.slot_bytes);
     CU(cudaStreamSynchronize(g_cs));
@@ -6336,6 +6346,16 @@ int main(int argc, char** argv) {
         const bool got = one && cudaMemGetInfo(&fr, &tot) == cudaSuccess;
         const bool fit16 = cache_ok && base + (kv8_hand ? kv16 / 2 : kv16) <= fr;
         const bool fit8 = cache_ok && base + kv16 / 2 <= fr && !kv_env;
+        // Every expert in VRAM, a looped model (its long prompts in lent chunks, chunk_lend_begin): --chunk 4096 where
+        // its scratch fits beside them.  A lent chunk is the room of resident experts, which stream in again: an
+        // NVIDIA L4 (21.8 GiB free, 131K, FP8 K / V) read 5,500 tokens at 1,138-1,424 tok/s in 2 lent chunks of 2,750,
+        // 1,783 at --chunk 4096 (the original engine: 1,732).
+        if (got && (fit16 || fit8) && !chunk_set && chunk < 4096 && c.n_pass > 1) {
+            const size_t kv = fit16 ? (kv8_hand ? kv16 / 2 : kv16) : kv16 / 2;
+            const size_t more = chunk_carve(c, 0, 4096, nullptr, nullptr, nullptr, nullptr) -
+                                chunk_carve(c, 0, chunk, nullptr, nullptr, nullptr, nullptr);
+            if (base + kv + more <= fr) chunk = 4096, set += std::string(set.empty() ? "" : " ") + "--chunk 4096";
+        }
         if (got && !fit16 && fit8) {
             def("IK2_KV", "fp8");
             note("plug and play (" + fmt_gib(exp_b) + " of experts, " + fmt_gib(fr) + " free: every expert stays in VRAM "
@@ -6348,8 +6368,17 @@ int main(int argc, char** argv) {
             if (kv_vis * (size_t) ctx > fr / 4) def("IK2_KV", "fp8");
 #ifndef _WIN32
             // (the K / V cache grown with the conversation, as under Windows by default: allocated whole at 131K it
-            //  took 2.4 GiB of an emulated 8 GB card's 7 for good, and the expert cache had what was left)
-            if (ctx > kKvGrowFirst) def("IK2_KV_GROW", "1");
+            //  took 2.4 GiB of an emulated 8 GB card's 7 for good, and the expert cache had what was left.  With the
+            //  cache following the GPU's memory, as under Windows, so the cache gives the rows their memory: without
+            //  it an L4 as an 8, 12 or 16 GB card read 5,500 and 16K tokens and died at 32K and 64K - "no VRAM for the
+            //  context's rows 8192 - 33792".  Keeping 256 MiB free, IK2_ROOM_MIB's, not Windows' 400 (no driver here moves
+            //  a buffer to host memory): at 400 the L4 as a 6 GB card had 379 slots instead of 413, 15.7 tok/s, not 17.0)
+            const char* fe = getenv("IK2_VRAM_FOLLOW");
+            if (ctx > kKvGrowFirst && !(fe && !std::atoi(fe))) {
+                def("IK2_KV_GROW", "1");
+                def("IK2_VRAM_FOLLOW", "1");
+                def("IK2_FOLLOW_FREE_MIB", "256");
+            }
 #endif
             if (!chunk_set && chunk > 512) chunk = 512, set += std::string(set.empty() ? "" : " ") + "--chunk 512";
             const double gbps = h2d_gbps();
