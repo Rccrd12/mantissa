@@ -48,6 +48,7 @@ Same machine as below (NVIDIA L4, 12 vCPU / 6 cores, AVX-512, CUDA 13.0), a 5,50
 | 8 GB | 708.1 / **24.49** | 675.4 / **11.42** | out of memory at start (7.0 GiB compute buffer) | 250 / **14.2** |
 | 8 GB, 4 cores | 757.2 / **20.10** | 678.3 / **6.56** | out of memory at start | 250 / **12.4** |
 | 6 GB | 200.6 / **16.95** | 678.4 / **5.91** | out of memory at start (KV cache) | 209 / **9.5** |
+| 4 GB | (not run) | 679 / **5.8** | | |
 
 And Strata with its own pack for each card size (a different quantization: SQ-20 19.4 GB, SQ-15 14.3 GB, SQ-10 10.5 GB), launched as it comes, with its own tuning and drafting choices:
 
@@ -62,7 +63,14 @@ And Strata with its own pack for each card size (a different quantization: SQ-20
 
 Versions: this fork `3e72683` (#9's branch), the original `262540e` (Maya v1.1.84), llama.cpp `92f76e5` (master), Strata's Inkling 2 Mini engine 0.1.71 (CUDA). The two Maya engines ran from the command line (`--tokens`, `--gen`); llama.cpp and Strata through their OpenAI-compatible chat endpoint, which adds a little overhead to theirs. llama.cpp ran with no settings beyond the model and the context, as a new user would start it; tuned expert offload (`-ot`, `--n-cpu-moe`) is not measured here.
 
-Open points: on the whole card the original reads the prompt 22% faster than this fork, and at 6 GB this fork's prompt falls to 200 tok/s (the original keeps 678, Strata's SQ-10 464). Both are being investigated. Magnitude hasn't run: Inkling 2 Mini doesn't seem to be in its catalog.
+After this run, the prompt fixes merged into `main` with #9 (`--chunk 4096` where every expert fits in VRAM, the lent chunk taken from the pool that can lend the most, the cache following the GPU's memory off Windows too) changed this fork's rows:
+
+| Card | Before (`3e72683`) | `main` |
+|---|---:|---:|
+| 24 GB, prompt | 1,423.6 | **1,855** (the original: 1,732) |
+| 6 GB, prompt / decode | 200.6 / 16.95 | 388 / 15.7 |
+
+The other rows were not re-run. At 6 GB the prompt still trails the original (678) and Strata's SQ-10 (464). The 4 GB path came with #11 after this run; on the L4 only the original was measured there, and on the laptop this fork reads a 5,500-token prompt at 255 tok/s and decodes at 22.4. Magnitude hasn't run: Inkling 2 Mini doesn't seem to be in its catalog.
 
 ## 3. NVIDIA L4 on Colab, shrunk to smaller cards
 

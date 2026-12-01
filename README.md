@@ -4,7 +4,7 @@
 
 <p align="center">
 A fork of the <a href="https://github.com/alesha-pro/maya-inkling-mini">maya-ik2</a> engine (<a href="https://github.com/mw00/project-maya">Project Maya</a>) for <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini">Thinking Machines' Inkling 2 Mini</a>, tuned for GPUs that can't hold the whole model.<br>
-About 3× llama.cpp's decode on the same laptop, a 37K-token prompt read in under a minute, up to 128K context on 8 GB, and every expert in VRAM on a 24 GB card.
+About 3× llama.cpp's decode on the same laptop, a 37K-token prompt read in under a minute, up to 128K context on 8 GB, runs on cards down to 4 GB, and keeps every expert in VRAM on a 24 GB card.
 </p>
 
 <p align="center">
@@ -17,9 +17,6 @@ About 3× llama.cpp's decode on the same laptop, a 37K-token prompt read in unde
 
 <p align="center"><img src="assets/inkling2-mini-8gb-bench.svg" alt="On an RTX 5070 Laptop 8 GB, maya-inkling-mini decodes Inkling 2 Mini at 34 to 38 tok/s against 12 to 21 tok/s for llama.cpp and Unsloth Studio, and reads a 37K-token prompt in 59 seconds against 3.7 to 10.3 minutes." width="860"></p>
 
-> [!NOTE]
-> **Status, December 2026.** Plug and play (`IK2_AUTO`) is in [#9](https://github.com/Rccrd12/maya-inkling-mini/pull/9), and support for the GGUF that Unsloth re-uploaded on 2026-11-23 (`inkling2_loop`) is in [#8](https://github.com/Rccrd12/maya-inkling-mini/pull/8). Neither is on `main` yet. Until they merge, build from the `claude/project-thread-gv0fb2-auto` branch, which carries both. Everything below describes that branch.
-
 ## Why this exists
 
 Inkling 2 Mini is a 26B looped MoE: 14.7 GiB of experts, 128 per layer, 8 per token. On a card with 8 to 16 GB the usual answer is to push the experts to the CPU, and on an 8 GB laptop that means about 12 tok/s in llama.cpp. The upstream engine already had an 8 GB mode, but it needed a dozen hand-picked `IK2_*` settings, and the right ones depend on the card, the CPU, the PCIe link and what else is using the GPU.
@@ -31,6 +28,7 @@ This fork makes that path the default:
 * **The context grows with the conversation (`IK2_KV_GROW`).** Memory backs only the KV rows the chat has reached, so asking for 128K doesn't shrink the expert cache from the first message.
 * **Long prompts in big chunks.** A long prompt reads in lent 4,096-token chunks instead of 512, so every expert not in VRAM streams in fewer times: 37K tokens in 59 s on the laptop.
 * **No crash mid-prompt at full VRAM.** Every kernel and cuBLAS workspace is set up at load, so a 128K prompt never needs new VRAM halfway through.
+* **Down to 4 GB.** Where the card can't even hold one layer's 128 experts, the cache shrinks below that and a prompt runs each layer's experts in groups that fit: an 8 GB laptop made to act as a 4 GB card still decodes at 22 tok/s.
 * **Unsloth's current GGUF.** Both the original `inkling2` layout and the `inkling2_loop` layout Unsloth switched to on 2026-11-23 load, and give the same tokens.
 
 On a 24 GB card nothing changes: every expert stays in VRAM, as upstream (see [On a 24 GB card](#on-a-24-gb-card)).
@@ -59,6 +57,17 @@ And with a 5,500-token prompt and a 131K context, against the engine this fork c
 
 Upstream reads the prompt a little faster; on this laptop it ran about 69% of the expert work on the CPU, and decode followed.
 
+The same laptop made to act as a smaller card (VRAM taken at start with `IK2_BALLAST_MIB`), plug and play, 5,500-token prompt:
+
+| Card | Prompt | Decode |
+|---|---:|---:|
+| 8 GB (the laptop as it is) | 757 tok/s | 39.5 tok/s |
+| 6 GB | 357 tok/s | 29.1 tok/s |
+| 4 GB (3.6 GiB free) | 255 tok/s | 22.4 tok/s |
+| 4 GB, a 16K-token prompt | 257 tok/s | 20.6 tok/s |
+
+Before #11 the engine didn't start on 4 GB. The original engine on an L4 made into a 4 GB card reads faster (679 tok/s) but decodes at 5.8 tok/s.
+
 ### Four engines on the same card, from 24 GB down to 6 GB
 
 On a Colab NVIDIA L4 (23 GB, 6 cores / 12 vCPU), every engine got a 131K context, the same 5,500-token prompt and 512 tokens to write, with no drafter (except Strata's own pack, run at its factory settings, where Strata makes that choice itself). Smaller cards were made by having an outside process hold the rest of the VRAM, the same for every engine. The first four columns load the same Unsloth `UD-Q4_K_XL` file (17.6 GB); the last is [Strata](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) with its own SQ pack for that card size (a different quantization: 19.4 GB at 24 GB, 10.5 GB from 12 GB down), at its factory settings. Decode in tok/s:
@@ -70,13 +79,16 @@ On a Colab NVIDIA L4 (23 GB, 6 cores / 12 vCPU), every engine got a 131K context
 | 12 GB | **35.7** | 11.4 | 3.5 | 22.3 | **35.7** (SQ-10, 10.5 GB) |
 | 8 GB | 24.5 | 11.4 | doesn't start | 14.2 | **24.8** (SQ-10) |
 | 8 GB, 4 CPU cores | 20.1 | 6.6 | doesn't start | 12.4 | **24.8** (SQ-10) |
-| 6 GB | **17.0** | 5.9 | doesn't start | 9.5 | **17.0** (SQ-10) |
+| 6 GB | 15.7 ¹ | 5.9 | doesn't start | 9.5 | **17.0** (SQ-10) |
+| 4 GB | not yet measured here ² | 5.8 | – | – | – |
+
+¹ With the prompt fixes now on `main`; the run before them decoded at 17.0 and read the prompt at 200 tok/s. The other rows of this fork are from that earlier run (#9's branch), except the 24 GB prompt speed below. ² 4 GB support landed with #11; on the laptop it decodes at 22.4 tok/s (next section), the L4 run is still to do.
 
 What it says:
 
-* **On the same file this fork is the fastest at every size**: 1.4× to 1.8× Strata, 2× to 6× the original engine below 24 GB, and llama.cpp's default settings don't fit a 131K context at 8 GB or less (tuned `-ot` / `--n-cpu-moe` offload would do better; see the laptop table above).
-* **Strata's own packs catch up on small cards.** At 12, 8 and 6 GB its 10.5 GB SQ-10 pack decodes as fast as this fork on the 17.6 GB file, and with only 4 CPU cores it is faster (24.8 against 20.1): a pack that small leaves less for the CPU lane to do. This fork is ahead at 24 and 16 GB.
-* **Prompt reading is where this fork is weakest.** On the whole card the original reads the prompt fastest (1,732 tok/s; this fork 1,424, Strata 958–1,022, llama.cpp 633). From 16 to 8 GB, Strata's SQ packs read at 730–1,060 tok/s and this fork at 700–1,045. At 6 GB this fork drops to ~200 tok/s, against 464 for Strata's pack and 678 for the original. Both gaps are being worked on.
+* **On the same file this fork is the fastest at every size**: 1.4× to 1.7× Strata, 2× to 6× the original engine below 24 GB, and llama.cpp's default settings don't fit a 131K context at 8 GB or less (tuned `-ot` / `--n-cpu-moe` offload would do better; see the laptop table above).
+* **Strata's own packs catch up on small cards.** At 12 and 8 GB its 10.5 GB SQ-10 pack decodes as fast as this fork on the 17.6 GB file; at 6 GB (17.0 against 15.7) and with only 4 CPU cores (24.8 against 20.1) it is faster: a pack that small leaves less for the CPU lane to do. This fork is ahead at 24 and 16 GB.
+* **Prompt reading is where small cards still trail.** On the whole card this fork now reads the prompt fastest (1,855 tok/s; the original 1,732, Strata 958–1,022, llama.cpp 633). From 16 to 8 GB, Strata's SQ packs read at 730–1,060 tok/s and this fork at 700–1,045. At 6 GB this fork reads at 388 tok/s, against 464 for Strata's pack and 678 for the original, and at 4 GB the gap is wider (see below).
 
 Strata ran through its chat API and the Maya engines from the command line, which costs Strata a little. Full table with prompt speeds, versions and commits: [bench/inkling2-mini](bench/inkling2-mini/README.md#2-nvidia-l4-on-colab-four-engines).
 
@@ -104,7 +116,6 @@ You need an NVIDIA GPU with compute capability 8.0 or newer (RTX 30, 40 and 50 s
 
 ```bash
 git clone https://github.com/Rccrd12/maya-inkling-mini && cd maya-inkling-mini
-# until #8 and #9 merge: git checkout claude/project-thread-gv0fb2-auto
 pip install numpy jinja2 regex pyyaml tqdm requests pillow psutil "jsonschema>=4.18,<5" huggingface_hub
 
 # the engine: set CMAKE_CUDA_ARCHITECTURES to your GPU (80 A100, 86 RTX 30, 89 RTX 40 / L4, 120 RTX 50)
@@ -179,7 +190,7 @@ Prefill runs at 2,742 tok/s on 4K tokens. The configs for that path are in [`doc
 * **One quant.** Only `UD-Q4_K_XL` loads. `UD-Q8_K_XL` keeps the last 4 layers' experts in BF16, which the engine doesn't read.
 * **One request at a time on 8 GB.** `--parallel N` works on cards that hold every expert; on the cache path, two requests would share the token rate and turn off the VRAM-saving features. Concurrent requests queue instead.
 * **`sm_80` or newer.** The kernels use instructions that Turing (RTX 20, T4) and older don't have.
-* **Prompt reading on small cards.** At 6 GB free this fork currently reads a prompt at ~200 tok/s, where the original engine keeps ~680 and Strata's SQ-10 pack ~460. Decode is still the fastest there.
+* **Prompt reading on small cards.** At 6 GB this fork reads a prompt at 360–390 tok/s and at 4 GB at ~255, where the original engine keeps ~680 (it decodes at a third of the speed there) and Strata's SQ-10 pack reads ~460 at 6 GB.
 * **Decode slows with depth.** 8 of the 48 layer visits attend over the whole prefix: on the laptop, ~36 tok/s near the start of a chat, ~32 after 37K tokens, ~18 after 123K.
 
 ## Credits
