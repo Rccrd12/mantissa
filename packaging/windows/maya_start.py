@@ -1,0 +1,194 @@
+"""maya_start.py - starts Inkling 2 Mini from the prebuilt Windows zip (START-MAYA-IK2.bat runs it).
+
+The zip holds maya-ik2.exe and cuBLAS (bin/), a Python of its own (python/) and the server (serve/), so a PC needs only
+the NVIDIA driver.  This script checks the PC (GPU, driver, RAM, disk), downloads the model on the first start (after
+asking), writes the tokenizer next to it, and starts the OpenAI- and Anthropic-compatible server on
+http://127.0.0.1:18000/v1 (model "inkling-2-mini").
+
+    START-MAYA-IK2.bat                          first start: asks, downloads 17.6 GB into models\\, then serves
+    START-MAYA-IK2.bat --model D:\\x.gguf        a Inkling-2-Mini-UD-Q4_K_XL.gguf you already have
+    START-MAYA-IK2.bat --context 131072          the longest context (default 65536)
+    START-MAYA-IK2.bat --check                   only check the PC
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+REPO, FILE = "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q4_K_XL.gguf"
+GiB = 1 << 30
+EXPERTS_GIB = 14.7    # the experts a card that cannot hold them keeps in pinned RAM (maya-ik2 checks it again)
+MIN_DRIVER = 580      # CUDA 13's runtime needs an R580 driver or newer
+MIN_CC = (8, 0)       # the kernels use Ampere's instructions (RTX 30 and newer, A100, L4)
+
+
+def say(msg: str = "") -> None:
+    print(msg, flush=True)
+
+
+def fail(msg: str) -> int:
+    say()
+    say("  " + msg.replace("\n", "\n  "))
+    say()
+    return 1
+
+
+def gpus() -> list[dict] | None:
+    """The NVIDIA GPUs as nvidia-smi lists them; None when there is no NVIDIA driver."""
+    smi = shutil.which("nvidia-smi") or r"C:\Windows\System32\nvidia-smi.exe"
+    try:
+        out = subprocess.run([smi, "--query-gpu=name,compute_cap,driver_version,memory.total",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    rows = []
+    for line in out.stdout.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 4:
+            continue
+        try:
+            cc = tuple(int(x) for x in parts[1].split("."))
+        except ValueError:
+            cc = (0, 0)
+        try:
+            mib = float(parts[3])
+        except ValueError:
+            mib = 0.0
+        rows.append({"name": parts[0], "cc": cc, "driver": parts[2], "vram_gib": mib / 1024})
+    return rows
+
+
+def check_pc(model_dir: Path, need_model: bool) -> tuple[bool, float]:
+    """Prints what it finds; (fine, the first GPU's VRAM in GiB)."""
+    ok = True
+    g = gpus()
+    if g is None or not g:
+        fail("No NVIDIA GPU or driver found (nvidia-smi did not answer).\n"
+             "Install the NVIDIA driver from https://www.nvidia.com/Download/index.aspx and start again.")
+        return False, 0.0
+    first = g[0]
+    say(f"  GPU:    {first['name']}, {first['vram_gib']:.1f} GiB, compute {first['cc'][0]}.{first['cc'][1]}, "
+        f"driver {first['driver']}")
+    if first["cc"] < MIN_CC:
+        fail(f"This GPU (compute {first['cc'][0]}.{first['cc'][1]}) is older than the engine supports: it needs an "
+             "RTX 30, 40 or 50 series card, or an A100 / L4 (compute 8.0 or newer).")
+        ok = False
+    try:
+        major = int(first["driver"].split(".")[0])
+    except ValueError:
+        major = 0
+    if 0 < major < MIN_DRIVER:
+        fail(f"The NVIDIA driver is {first['driver']}; this build needs {MIN_DRIVER} or newer.\n"
+             "Update it from https://www.nvidia.com/Download/index.aspx (or the NVIDIA App) and start again.")
+        ok = False
+    vram = first["vram_gib"]
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        say(f"  RAM:    {vm.available / GiB:.1f} GiB free of {vm.total / GiB:.1f} GiB")
+        if vram < 22 and vm.available / GiB < EXPERTS_GIB + 0.5:
+            say(f"  Note:   a {vram:.0f} GB card keeps the model's experts in RAM: ~{EXPERTS_GIB + 0.5:.0f} GiB must be "
+                "free. Close other programs (browser, games) before the model loads, or it will stop with a message.")
+            if vm.total / GiB < EXPERTS_GIB + 1:
+                fail(f"This PC has {vm.total / GiB:.1f} GiB of RAM: too little for this GPU, which cannot hold the "
+                     "model's experts. It needs 24 GB of RAM or more (32 GB is comfortable), or a 24 GB GPU.")
+                ok = False
+    except ImportError:
+        pass
+    if need_model:
+        free = shutil.disk_usage(model_dir if model_dir.exists() else ROOT).free / GiB
+        say(f"  Disk:   {free:.1f} GiB free where the model goes ({model_dir})")
+        if free < 18.5:
+            fail(f"The model needs 17.6 GB and only {free:.1f} GiB is free on that drive.\n"
+                 "Free some space, or download the model elsewhere and start with --model <path to the .gguf>.")
+            ok = False
+    return ok, vram
+
+
+def download(model_dir: Path, yes: bool) -> Path | None:
+    say()
+    say(f"  The model is not here yet: {FILE} (17.6 GB) from huggingface.co/{REPO}")
+    say(f"  It goes to {model_dir}")
+    if not yes:
+        try:
+            ans = input("  Download it now? [y/N] ").strip().lower()
+        except EOFError:
+            ans = ""
+        if ans not in ("y", "yes", "s", "si", "sì"):
+            say("  Not downloaded. Start again with --model <path> if you already have the file.")
+            return None
+    from huggingface_hub import hf_hub_download
+    model_dir.mkdir(parents=True, exist_ok=True)
+    return Path(hf_hub_download(REPO, FILE, local_dir=str(model_dir)))
+
+
+def tokenizer(model: Path) -> Path:
+    tok = ROOT / "ik2"
+    if not (tok / "tokenizer" / "vocab.json").exists():
+        say("  Writing the tokenizer from the model file (once) ...")
+        sys.path.insert(0, str(ROOT / "tools"))
+        import strata_tokenizer
+        strata_tokenizer.extract(str(model), str(tok), str(ROOT / "tools" / "ik2" / "chat_template.jinja"))
+    return tok / "tokenizer"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="START-MAYA-IK2.bat", description="Inkling 2 Mini on this PC's NVIDIA GPU")
+    ap.add_argument("--model", help=f"an {FILE} you already have (default: models\\{FILE}, downloaded on first start)")
+    ap.add_argument("--context", type=int, default=65536, help="the longest conversation in tokens (default 65536; "
+                                                                "up to 131072 on 8 GB, 344064 on 24 GB)")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=18000)
+    ap.add_argument("--yes", action="store_true", help="download the model without asking")
+    ap.add_argument("--check", action="store_true", help="only check the PC")
+    a, extra = ap.parse_known_args()
+    os.chdir(ROOT)
+    say("Inkling 2 Mini (maya-ik2) for Windows")
+    say()
+    model_dir = ROOT / "models"
+    model = Path(a.model or os.environ.get("MAYA_MODEL") or model_dir / FILE)
+    ok, _ = check_pc(model.parent if a.model else model_dir, not model.exists())
+    if not ok:
+        return 1
+    if a.check:
+        say()
+        say("  The PC is ready." + ("" if model.exists() else " The model will be downloaded on the first start."))
+        return 0
+    if not model.exists():
+        if a.model:
+            return fail(f"{model} does not exist.")
+        got = download(model_dir, a.yes)
+        if got is None:
+            return 1
+        model = got
+    tok = tokenizer(model)
+    cfg = {
+        "exe": str(ROOT / "bin" / "maya-ik2.exe"),
+        "args": ["--model", str(model), "--max-context", str(a.context)],
+        "env": {},
+        "tokenizer": str(tok),
+        "model_name": "inkling-2-mini",
+    }
+    cfg_path = ROOT / "maya-ik2.json"
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    say()
+    say(f"  Loading the model (a minute or two). Then the server answers on http://{a.host}:{a.port}/v1")
+    say("  (model \"inkling-2-mini\", OpenAI and Anthropic APIs). Ctrl+C stops it.")
+    say()
+    return subprocess.call([sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "maya",
+                            "--config", str(cfg_path), "--host", a.host, "--port", str(a.port), *extra])
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

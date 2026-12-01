@@ -1,0 +1,121 @@
+# The prebuilt Windows zip of maya-ik2 (Inkling 2 Mini): maya-ik2.exe for sm_80 / 86 / 89 / 120 (A100, RTX 30, RTX 40
+# and L4, RTX 50; PTX for 120 so newer cards can JIT it), the cuBLAS DLLs it loads, a Python of its own with the server,
+# and START-MAYA-IK2.bat - a tester needs only the NVIDIA driver (580 or newer: CUDA 13), no CUDA toolkit or Visual
+# Studio.  packaging/windows/ has the scripts.
+#
+# A tag v* builds it and makes a DRAFT release with the zip: a maintainer reads it and presses Publish.  A pull request
+# that changes the packaging, or "Run workflow" by hand, builds the same zip as an Actions artifact only.
+name: windows-release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/windows-release.yml"
+      - "packaging/windows/**"
+  workflow_dispatch:
+    inputs:
+      cuda:
+        description: "CUDA release (developer.download.nvidia.com/compute/cuda/redist/redistrib_<version>.json)"
+        default: "13.5.0"
+
+permissions:
+  contents: read
+
+env:
+  CUDA_VERSION: ${{ github.event.inputs.cuda || '13.5.0' }}
+  CUDA_ARCHS: "80-real;86-real;89-real;120"
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The CUDA toolkit's parts (NVIDIA's redistributable archives, no installer)
+        run: python packaging/windows/fetch_cuda.py --version "$env:CUDA_VERSION" --dest "$env:RUNNER_TEMP\cuda"
+      - name: Ninja
+        run: python -m pip install --quiet ninja
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Configure
+        run: |
+          $cuda = "$env:RUNNER_TEMP\cuda"
+          $env:CUDA_PATH = $cuda
+          $env:PATH = "$cuda\bin;$cuda\bin\x64;$env:PATH"
+          $nvcc = (Get-ChildItem -Recurse "$cuda\bin" -Filter nvcc.exe | Select-Object -First 1).FullName
+          Write-Host "nvcc: $nvcc"
+          & $nvcc --version
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON `
+            "-DCMAKE_CUDA_COMPILER=$nvcc" "-DCUDAToolkit_ROOT=$cuda" `
+            "-DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCHS" -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_BUILD_TESTS=OFF
+      - name: Build maya-ik2.exe
+        run: |
+          $cuda = "$env:RUNNER_TEMP\cuda"
+          $env:CUDA_PATH = $cuda
+          $env:PATH = "$cuda\bin;$cuda\bin\x64;$env:PATH"
+          cmake --build build -j 4 --target maya-ik2
+      - name: The release's name
+        id: name
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}" } else { $v = "dev-$("${{ github.sha }}".Substring(0, 7))" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+      - name: Package the zip
+        run: python packaging/windows/package.py --exe build/maya-ik2.exe --cuda "$env:RUNNER_TEMP\cuda" --version "${{ steps.name.outputs.version }}" --out dist
+      # what a tester's PC runs, on a runner without a GPU: the exe loads its DLLs (it stops at the argument, before
+      # CUDA), and the bundled Python starts the server's code and the starter
+      - name: Smoke test the zip's contents
+        run: |
+          $d = "dist\maya-ik2-windows-x64-${{ steps.name.outputs.version }}"
+          $out = & "$d\bin\maya-ik2.exe" --help 2>&1 | Out-String
+          Write-Host "maya-ik2.exe: exit $LASTEXITCODE, $out"
+          if ($out -notmatch "unknown argument") { throw "maya-ik2.exe did not start (a missing DLL?)" }
+          & "$d\python\python.exe" "$d\serve\server.py" --help | Select-Object -First 3
+          if ($LASTEXITCODE -ne 0) { throw "serve/server.py --help failed with the bundled Python" }
+          & "$d\python\python.exe" "$d\maya_start.py" --help
+          if ($LASTEXITCODE -ne 0) { throw "maya_start.py --help failed" }
+          & "$d\python\python.exe" -c "import numpy, jinja2, regex, yaml, PIL, psutil, jsonschema, huggingface_hub; import sys; sys.path.insert(0, r'$d\tools'); import strata_tokenizer, gguf_reader; print('imports ok')"
+          if ($LASTEXITCODE -ne 0) { throw "the bundled Python is missing a package" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maya-ik2-windows-x64-${{ steps.name.outputs.version }}
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          retention-days: 14
+          compression-level: 0
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Draft release with the zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          cat > notes.md <<EOF
+          Prebuilt **Windows x64** build of \`maya-ik2\` (Inkling 2 Mini): no CUDA toolkit, Visual Studio or Python to install.
+
+          **You need:** an NVIDIA RTX 30 / 40 / 50 series GPU (or A100 / L4) with 8 GB of VRAM or more, NVIDIA driver **580 or newer**, ~16 GB of free RAM on cards under 24 GB, and ~20 GB of disk for the model.
+
+          1. Download \`maya-ik2-windows-x64-${GITHUB_REF_NAME}.zip\` and extract it to a folder.
+          2. Double-click \`START-MAYA-IK2.bat\`. The first start checks the PC and asks before downloading the model (17.6 GB from Hugging Face).
+          3. Talk to \`http://127.0.0.1:18000/v1\` with any OpenAI or Anthropic client, model \`inkling-2-mini\`.
+
+          \`START-MAYA-IK2.bat --model D:\\path\\Inkling-2-Mini-UD-Q4_K_XL.gguf\` uses a copy you already have; \`--help\` lists the options. Built with CUDA ${CUDA_VERSION} for sm_80, 86, 89 and 120 by the [windows-release workflow](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.zip.sha256 --repo "$GITHUB_REPOSITORY" \
+            --draft --title "maya-ik2 $GITHUB_REF_NAME for Windows" --notes-file notes.md

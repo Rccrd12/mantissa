@@ -211,6 +211,31 @@ int physical_core_count() {
     return (int) seen.size();
 #endif
 }
+// The RAM this process can be given now and the RAM in all, in bytes (0: not known).  Windows: the free RAM (the
+// standby list counts, Windows gives it back) and, apart, the commit charge left (RAM + page file) - pinned memory
+// needs both.  Linux: MemAvailable for both, MemTotal.
+struct HostRam {
+    size_t free = 0, commit = 0, total = 0;
+};
+HostRam host_ram() {
+    HostRam r;
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) r.free = ms.ullAvailPhys, r.commit = ms.ullAvailPageFile, r.total = ms.ullTotalPhys;
+#else
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        double kb = 0;
+        while (std::fgets(line, sizeof line, f)) {
+            if (std::sscanf(line, "MemAvailable: %lf kB", &kb) == 1) r.free = r.commit = (size_t) (kb * 1024);
+            else if (std::sscanf(line, "MemTotal: %lf kB", &kb) == 1) r.total = (size_t) (kb * 1024);
+        }
+        std::fclose(f);
+    }
+#endif
+    return r;
+}
 // Host -> GPU copy speed in GB/s over pinned memory (the best of a few 64 MiB copies; 0 when it cannot be measured).
 double h2d_gbps() {
     const size_t n = (size_t) 64 << 20;
@@ -6723,6 +6748,54 @@ int main(int argc, char** argv) {
             note(m);
             g_fit_hint = m;
         }
+    }
+
+    // Is there RAM for the experts in pinned host memory?  A card that cannot hold every expert (8 GB: Inkling-2-Mini's
+    // 14.7 GiB of experts) keeps them in RAM that cannot be paged out.  Without the room, the start went on for minutes
+    // and then ended in a failed allocation, or a PC paging to a crawl; now it ends here, saying how much it needs and
+    // what to do.  IK2_RAM_CHECK=0: start anyway.
+    if (!(getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap" : g_fast_want) &&
+        !(getenv("IK2_RAM_CHECK") && !std::atoi(getenv("IK2_RAM_CHECK")))) {
+        size_t exp_host = 0;
+        for (const auto& kv : S.by_name) {
+            const auto& t = *kv.second.second;
+            if (k::block_values((int) t.type) && t.name.find("_exps.weight") != std::string::npos)
+                exp_host += tensor_bytes(t);
+        }
+        const size_t need = exp_host + ((size_t) 1 << 29);   // (and half a GiB: the server, the work buffers)
+        const HostRam ram = host_ram();
+        const size_t have = std::min(ram.free, ram.commit);
+        if (have > 0 && have < need) {
+            const double G = 1073741824.0;
+            char m[1024];
+            if (ram.total > 0 && ram.total < need)
+                std::snprintf(m, sizeof m,
+                              "not enough RAM: the GPU cannot hold every expert, so they are kept in host memory that "
+                              "cannot be paged out - %.1f GiB of it - and this PC has %.1f GiB of RAM in all. It needs "
+                              "a GPU with ~24 GB of VRAM, or a PC with 24 GB of RAM or more (32 GB is comfortable). "
+                              "IK2_RAM_CHECK=0 starts anyway (it may fail or run very slowly)",
+                              need / G, ram.total / G);
+            else if (ram.commit < ram.free)
+                std::snprintf(m, sizeof m,
+                              "not enough memory: the GPU cannot hold every expert, so they are kept in host memory that "
+                              "cannot be paged out - %.1f GiB of it - and Windows can commit only %.1f GiB more (RAM + "
+                              "page file). Close other programs, or make the page file bigger (System > About > "
+                              "Advanced system settings > Performance > Virtual memory), then start again. "
+                              "IK2_RAM_CHECK=0 starts anyway",
+                              need / G, ram.commit / G);
+            else
+                std::snprintf(m, sizeof m,
+                              "not enough free RAM: the GPU cannot hold every expert, so they are kept in host memory "
+                              "that cannot be paged out - %.1f GiB of it - and only %.1f GiB of the PC's %.1f GiB is "
+                              "free now. Close other programs (a browser, a game, another model) and start again. "
+                              "IK2_RAM_CHECK=0 starts anyway (it may fail or run very slowly)",
+                              need / G, have / G, ram.total / G);
+            note(m);
+            die(m);
+        }
+        std::printf("host RAM: %.1f GiB free, %.1f GiB needed for the experts\n", have / 1073741824.0,
+                    need / 1073741824.0);
+        std::fflush(stdout);
     }
 
     // the dense weights
