@@ -3585,7 +3585,13 @@ void kvx_guard(int rows) {
 // reserved, its memory goes), so nothing that points at slots changes; the experts in it are dropped, as an eviction
 // would.  IK2_VRAM_FOLLOW=0: the cache keeps its size.
 bool g_follow = false;
+// (off Windows 256 MiB, IK2_ROOM_MIB=auto's: no driver there moves a buffer to host memory, and at 400 an NVIDIA L4 with
+//  5.45 GiB free had an expert cache of 379 slots, not 413)
+#ifdef _WIN32
 int64_t g_follow_free = (int64_t) 400 << 20;
+#else
+int64_t g_follow_free = (int64_t) 256 << 20;
+#endif
 constexpr int64_t kFollowSlack = (int64_t) 100 << 20, kFollowGrow = (int64_t) 384 << 20;
 constexpr int64_t kFollowMoved = (int64_t) 32 << 20, kFollowRoom = (int64_t) 256 << 20;
 constexpr double kFollowWait = 60.0;
@@ -6336,6 +6342,15 @@ int main(int argc, char** argv) {
         const bool got = one && cudaMemGetInfo(&fr, &tot) == cudaSuccess;
         const bool fit16 = cache_ok && base + (kv8_hand ? kv16 / 2 : kv16) <= fr;
         const bool fit8 = cache_ok && base + kv16 / 2 <= fr && !kv_env;
+        // Every expert in VRAM, a looped model: --chunk 4096 where its scratch fits beside them (such a pool lends no
+        // chunk, chunk_lend_begin, so a 5,500-token prompt ran in 3 passes of 2,048): an NVIDIA L4 (21.8 GiB free,
+        // 131K, FP8 K / V) read it at 1,855 tok/s with 4,096 (the original engine: 1,732).
+        if (got && (fit16 || fit8) && !chunk_set && chunk < 4096 && c.n_pass > 1) {
+            const size_t kv = fit16 ? (kv8_hand ? kv16 / 2 : kv16) : kv16 / 2;
+            const size_t more = chunk_carve(c, 0, 4096, nullptr, nullptr, nullptr, nullptr) -
+                                chunk_carve(c, 0, chunk, nullptr, nullptr, nullptr, nullptr);
+            if (base + kv + more <= fr) chunk = 4096, set += std::string(set.empty() ? "" : " ") + "--chunk 4096";
+        }
         if (got && !fit16 && fit8) {
             def("IK2_KV", "fp8");
             note("plug and play (" + fmt_gib(exp_b) + " of experts, " + fmt_gib(fr) + " free: every expert stays in VRAM "
