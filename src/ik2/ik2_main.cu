@@ -5535,8 +5535,11 @@ void big_end(Work& W, ExpertCache& EC, BigScratch& bs) {
 // 512-token chunks a 5,500-token prompt moved ~260 GB over PCIe (234 tok/s on an RTX 5070 Laptop, 8 GB); 2048-token
 // chunks move a quarter of it (608 tok/s).  A static 2048-token scratch takes ~0.5 GB from the decode's cache for
 // good (at 64K: 657 slots to 511, 36 to 32 tok/s), so the cache lends it for the prompt and has it back afterwards,
-// as big_begin does for forward_prefill_sup.  IK2_LEND_CHUNK: the lent chunk's tokens (default 2048, 0: off).
-int g_lend_chunk = 2048;
+// as big_begin does for forward_prefill_sup.  IK2_LEND_CHUNK: the lent chunk's tokens (default 4096, 0: off).
+// 4096 on the RTX 5070 Laptop (8 GB, Lumo's settings, 131K context): a 5,500-token prompt in 2 chunks of 2,750 instead
+// of 3 of 1,834 - 52.7 GiB copied instead of 77.8, 522 -> 700 tok/s - for 37 of the decode cache's 763 slots (the
+// sliding layers' rings, sized for the chunk).  8192 took 112 slots and the chunk did not fit: 3 chunks again.
+int g_lend_chunk = 4096;
 struct ChunkLend {
     int pool = -1, Tm = 0;
     size_t gu32_bytes = 0, blk_ld = 0;
@@ -6164,7 +6167,7 @@ int main(int argc, char** argv) {
         if (!draft_path.empty() && (c.C != 2304 || c.n_visit != 48)) die("--draft: a looped model other than Inkling-2-Mini");
     }
     // a looped model's prompt in lent chunks (chunk_lend_begin): one GPU, one sequence, no drafter.  A sliding layer's
-    // ring holds its window and a chunk's tokens, so it is sized for the lent chunk (2048: +0.11 GiB at 64K, FP8)
+    // ring holds its window and a chunk's tokens, so it is sized for the lent chunk (4096: ~0.16 GiB more than 2048 at 131K, FP8)
     if (getenv("IK2_LEND_CHUNK")) g_lend_chunk = std::max(0, std::atoi(getenv("IK2_LEND_CHUNK")));
     if (c.n_pass <= 1 || !draft_path.empty() || n_gpu != 1 || g_parallel != 1) g_lend_chunk = 0;
     kv_chunk = std::max(chunk, g_lend_chunk);
