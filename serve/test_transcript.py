@@ -51,12 +51,12 @@ class File(unittest.TestCase):
         tr = T.Transcript(self.path)
         a = tr.turn(api="openai", prompt_tokens=10, thinking=True, max_new=100)
         a.start("...the user's question")
-        a.text(True, "let me ")
+        a.text("thinking", "let me ")
         self.assertTrue(self.read().endswith("--- #1 thinking ---\nlet me "))   # on disk at once, mid-line
-        a.text(True, "think</think>")
-        a.text(False, "\n\nThe answer.")
+        a.text("thinking", "think</think>")
+        a.text("answer", "\n\nThe answer.")
         a.note("a step of its own")
-        a.text(False, " More.")
+        a.text("answer", " More.")
         a.end("stop", 7, 3)
         a.end("error")                                  # (only the first end counts)
         tr.close()
@@ -73,9 +73,9 @@ class File(unittest.TestCase):
         tr = T.Transcript(self.path)
         a, b = tr.turn(), tr.turn()
         a.start(), b.start()
-        a.text(True, "a1")
-        b.text(True, "b1")
-        a.text(True, "a2")
+        a.text("thinking", "a1")
+        b.text("thinking", "b1")
+        a.text("thinking", "a2")
         tr.close()
         got = self.read()
         self.assertIn("--- #1 thinking ---\na1\n--- #2 thinking ---\nb1\n--- #1 thinking ---\na2", got)
@@ -87,7 +87,7 @@ class File(unittest.TestCase):
         self.assertEqual(self.read(), "")
         a = tr.turn()
         a.start()
-        a.text(False, "x" * 300)
+        a.text("answer", "x" * 300)
         self.assertIn("x" * 300, self.read())           # never cut mid-answer
         a.end("stop", 300)                              # past the size, at the end line: moved aside
         b = tr.turn()
@@ -95,6 +95,36 @@ class File(unittest.TestCase):
         tr.close()
         self.assertIn("x" * 300, self.read(T.previous_path(self.path)))
         self.assertTrue(self.read().startswith("===== #2 start"))
+
+
+class Sections(unittest.TestCase):
+    def test_inkling_segments(self):
+        """Inkling 2: thinking, a tool call straight after it, and text, each in its own section - its parser stays in
+        "reasoning" through the call, so the parser's state alone would put the call under the thinking."""
+        from serve.frontend import OutputParser
+        p = OutputParser(thinking=True, inkling=True, stream_tools=True)
+        toks = ["<|message_model|>", "<|content_thinking|>", "Let me", " run it.", "<|end_message|>",
+                "<|message_model|>", "workspace_run", "<|content_invoke_tool_json|>", '{"name": "workspace_run"', "}",
+                "<|end_message|>", "<|message_model|>", "<|content_text|>", "Done.", "<|content_model_end_sampling|>"]
+        got = []
+        for t in toks:
+            got.append(SV.transcript_section(p, t))
+            p.feed(t)
+        self.assertEqual(got, [None, "thinking", "thinking", "thinking", None,
+                               None, "tool call", "tool call", "tool call", "tool call",
+                               None, None, "answer", "answer", None])
+
+    def test_none_keeps_the_section(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "t.log")
+            tr = T.Transcript(path)
+            a = tr.turn()
+            a.text(None, "<|message_model|>")      # (nothing before: the answer)
+            a.text("thinking", "hm")
+            a.text(None, "<|end_message|>")
+            tr.close()
+            got = Path(path).read_text(encoding="utf-8")
+        self.assertEqual(got, "--- #1 answer ---\n<|message_model|>\n--- #1 thinking ---\nhm<|end_message|>")
 
 
 class Server(unittest.TestCase):

@@ -87,7 +87,8 @@ from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Even
                             deepseek_images,
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
-                            unmark_literals, LiteralMemo)
+                            unmark_literals, LiteralMemo,
+                            INK_CALL, INK_END, INK_EOS, INK_MODEL, INK_OTHER_TEXT, INK_TEXT, INK_THINK, InklingRewriter)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
@@ -4844,7 +4845,7 @@ class Service:
                         if end_think and parser.token_only_end:
                             text = ""            # (the token's own text: the reasoning ends at the token, the tag is no one's text)
                         if turn is not None:
-                            turn.text(parser.state == "reasoning", text)
+                            turn.text(transcript_section(parser, text), text)
                         if t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
                                 and not pending:
                             # a marker inside the thinking is the model's own text - it quotes the server's own markers
@@ -7520,6 +7521,25 @@ def tee_server_log(path: str) -> None:
         return
     print(f"[maya] this server's lines go to {path} too", flush=True)
     sys.stdout = ServerLogTee(sys.stdout, handle)
+
+
+def transcript_section(parser, text: str) -> str | None:
+    """The transcript's section for a token's text: the parser's state, or for Inkling 2 (InklingRewriter) the segment
+    the model is in - its thinking, its text, a tool call - which the parser's own state does not tell apart (a call
+    straight after the thinking leaves it in "reasoning").  None: the section it is in (a mark between segments)."""
+    rw = getattr(parser, "dsml", None)
+    if isinstance(rw, InklingRewriter):
+        mark = text.strip()
+        if mark == INK_THINK:
+            return "thinking"
+        if mark == INK_TEXT or mark in INK_OTHER_TEXT:
+            return "answer"
+        if mark == INK_CALL:
+            return "tool call"
+        if mark in (INK_MODEL, INK_END, INK_EOS):
+            return None
+        return {"think": "thinking", "text": "answer", "name": "tool call", "call": "tool call"}.get(rw.mode)
+    return "thinking" if parser.state == "reasoning" else "answer"
 
 
 def open_transcript(cfg: dict) -> None:
