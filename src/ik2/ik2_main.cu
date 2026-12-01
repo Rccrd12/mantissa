@@ -46,6 +46,15 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+// a spin's pause: _mm_pause comes with windows.h under MSVC, gcc / clang need immintrin.h named
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define IK2_SPIN_PAUSE() _mm_pause()
+#elif defined(__aarch64__)
+#define IK2_SPIN_PAUSE() __asm__ __volatile__("yield")
+#else
+#define IK2_SPIN_PAUSE() ((void) 0)
+#endif
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
 static inline cudaError_t memPrefetchAsyncCompat(const void* devPtr, size_t count, int dstDevice, cudaStream_t stream = 0) {
@@ -3854,7 +3863,7 @@ void tg_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>& 
         const double tw = now();
         for (uint32_t spin = 1;; ++spin) {
             if (g_tg.rflag_h[vis] == seq) break;
-            _mm_pause();
+            IK2_SPIN_PAUSE();
             if ((spin & 4095) == 0) {
                 const cudaError_t e = cudaStreamQuery(g_s);
                 if (e != cudaErrorNotReady) {
