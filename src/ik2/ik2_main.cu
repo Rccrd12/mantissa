@@ -6287,7 +6287,8 @@ int main(int argc, char** argv) {
     // at 8-11 GB/s in use, and without the lane it decoded 21.6 tok/s against 34 with it.
     // Everywhere: --threads the physical cores where there are fewer than 8 (8, as before, otherwise: the lane is
     // memory bound), IK2_BATCH_PREFILL=1 and IK2_Q8_UNROLL=1 (the same sums, fewer launches / a kernel specialized
-    // for the model's widths).  A card that holds every expert is left as it was.
+    // for the model's widths).  A card that holds every expert is left as it was; one that holds them with an FP8
+    // K / V cache gets IK2_KV=fp8 alone.  Off Windows the cache path also gets IK2_KV_GROW=1 (Windows' default).
     if (!(getenv("IK2_AUTO") && !std::atoi(getenv("IK2_AUTO")))) {
         std::string set;
         auto def = [&](const char* k, const char* v) {
@@ -6307,15 +6308,41 @@ int main(int argc, char** argv) {
             else if (t.name != "token_embd.weight") dense_b += tensor_bytes(t);
         }
         const bool one = n_gpu == 1 && g_parallel == 1 && draft_path.empty();
-        if (one && cudaMemGetInfo(&fr, &tot) == cudaSuccess && exp_b + dense_b + ((size_t) 3 << 29) > fr) {
+        // Whether every expert stays in VRAM is the load's own test below (fits): the experts, the dense weights, the
+        // K / V cache at --ctx and 1.5 GiB.  Leaving the K / V out took an NVIDIA L4 (21.6 GiB free, 131K) for a card
+        // that holds them: FP16 K / V (4.8 GiB) then sent it down the cache path with none of its settings - 30.7
+        // tok/s, where the same card with 16 GB free and the settings below decoded 38.9.  So: every expert in VRAM
+        // with the K / V as it is - left alone; with an FP8 K / V (half) - IK2_KV=fp8 alone; else the cache path's.
+        size_t kv_vis = 0;   // (FP16 bytes: a position of the full layers' visits, and the sliding layers' rings)
+        size_t kv_ring = 0;
+        for (int l = 0; l < c.n_layer; ++l) {
+            const size_t v = (size_t) (l >= c.core0 && l < c.core1 ? c.n_pass : 1) * c.KV * c.D * 2 * 2;
+            if (c.sliding[l]) kv_ring += v * (size_t) std::min(ctx, c.window + std::max(chunk, 4096));
+            else kv_vis += v;
+        }
+        const char* kv_env = getenv("IK2_KV");
+        const bool kv8_hand = kv_env && std::string(kv_env) == "fp8";
+        const size_t kv16 = kv_vis * (size_t) ctx + kv_ring;
+        const size_t base = exp_b + dense_b + ((size_t) 3 << 29);
+        const bool cache_ok = exp_b <= (size_t) (cache_gb * 1073741824.0);
+        const bool got = one && cudaMemGetInfo(&fr, &tot) == cudaSuccess;
+        const bool fit16 = cache_ok && base + (kv8_hand ? kv16 / 2 : kv16) <= fr;
+        const bool fit8 = cache_ok && base + kv16 / 2 <= fr && !kv_env;
+        if (got && !fit16 && fit8) {
+            def("IK2_KV", "fp8");
+            note("plug and play (" + fmt_gib(exp_b) + " of experts, " + fmt_gib(fr) + " free: every expert stays in VRAM "
+                 "with an FP8 K / V cache): " + set + " (IK2_AUTO=0: none of them; one set by hand wins)");
+        } else if (got && !fit16) {
             std::string why = fmt_gib(exp_b) + " of experts, " + fmt_gib(fr) + " free";
             def("IK2_DENSE", "q8");
             def("IK2_ROOM_MIB", "auto");
             def("IK2_GATE_TILE", "64");
-            size_t full_visits = 0;
-            for (int l = 0; l < c.n_layer; ++l)
-                if (!c.sliding[l]) full_visits += (size_t) (l >= c.core0 && l < c.core1 ? c.n_pass : 1);
-            if (full_visits * (size_t) ctx * c.KV * c.D * 2 * 2 > fr / 4) def("IK2_KV", "fp8");
+            if (kv_vis * (size_t) ctx > fr / 4) def("IK2_KV", "fp8");
+#ifndef _WIN32
+            // (the K / V cache grown with the conversation, as under Windows by default: allocated whole at 131K it
+            //  took 2.4 GiB of an emulated 8 GB card's 7 for good, and the expert cache had what was left)
+            if (ctx > kKvGrowFirst) def("IK2_KV_GROW", "1");
+#endif
             if (!chunk_set && chunk > 512) chunk = 512, set += std::string(set.empty() ? "" : " ") + "--chunk 512";
             const double gbps = h2d_gbps();
             if (gbps > 0) {
