@@ -36,24 +36,33 @@ Notes:
 
 Upstream ran about 69% of the expert work on the CPU on this laptop.
 
-## 2. NVIDIA L4 on Colab: three engines
+## 2. NVIDIA L4 on Colab: four engines
 
-Same machine as below (NVIDIA L4, 12 vCPU / 6 cores, AVX-512, CUDA 13.0), the same `UD-Q4_K_XL` file (Unsloth's current `inkling2_loop` upload) for every engine, a 5,500-token prompt, 512 tokens generated, `--max-context` / `-c` 131072. Smaller cards: an outside process holds the rest of the VRAM, the same amount for every engine; "4 cores" pins the run to 4 CPU cores. Prompt / decode in tok/s:
+Same machine as below (NVIDIA L4, 12 vCPU / 6 cores, AVX-512, CUDA 13.0), a 5,500-token prompt, 512 tokens generated, a 131,072-token context, no drafter. Smaller cards: an outside process holds the rest of the VRAM, the same amount for every engine; "4 cores" pins the run to 4 CPU cores. The first four engines load the same file, Unsloth's current `Inkling-2-Mini-UD-Q4_K_XL.gguf` (`inkling2_loop`, 17.6 GB). Prompt / decode in tok/s:
 
-| Card | This fork, plug and play | Original maya-inkling-mini | llama.cpp, default `llama-server` |
-|---|---:|---:|---:|
-| 24 GB (whole card) | 1,423.6 / **47.27** (every expert in VRAM) | 1,732.4 / **46.70** (every expert in VRAM) | 633.1 / **34.11** |
-| 16 GB | 1,043.5 / **41.75** | 649.3 / **6.98** | 132.6 / **9.68** |
-| 12 GB | 701.3 / **35.66** | 677.8 / **11.37** | 111.1 / **3.49** |
-| 8 GB | 708.1 / **24.49** | 675.4 / **11.42** | out of memory at start (7.0 GiB compute buffer) |
-| 8 GB, 4 cores | 757.2 / **20.10** | 678.3 / **6.56** | out of memory at start |
-| 6 GB | 200.6 / **16.95** | 678.4 / **5.91** | out of memory at start (KV cache) |
+| Card | This fork, plug and play | Original maya-inkling-mini | llama.cpp, default `llama-server` | Strata, same GGUF |
+|---|---:|---:|---:|---:|
+| 24 GB (whole card) | 1,423.6 / **47.27** (every expert in VRAM) | 1,732.4 / **46.70** (every expert in VRAM) | 633.1 / **34.11** | 958 / **32.8** |
+| 16 GB | 1,043.5 / **41.75** | 649.3 / **6.98** | 132.6 / **9.68** | 620 / **28.7** |
+| 12 GB | 701.3 / **35.66** | 677.8 / **11.37** | 111.1 / **3.49** | 409 / **22.3** |
+| 8 GB | 708.1 / **24.49** | 675.4 / **11.42** | out of memory at start (7.0 GiB compute buffer) | 250 / **14.2** |
+| 8 GB, 4 cores | 757.2 / **20.10** | 678.3 / **6.56** | out of memory at start | 250 / **12.4** |
+| 6 GB | 200.6 / **16.95** | 678.4 / **5.91** | out of memory at start (KV cache) | 209 / **9.5** |
 
-Commits: this fork `3e72683` (#9's branch), the original `262540e` (Maya v1.1.84), llama.cpp `92f76e5` (master). llama.cpp ran with no settings beyond the model and the context, as a new user would start it; tuned expert offload (`-ot`, `--n-cpu-moe`) is not measured here.
+And Strata with its own pack for each card size (a different quantization: SQ-20 19.4 GB, SQ-15 14.3 GB, SQ-10 10.5 GB), launched as it comes, with its own tuning and drafting choices:
 
-Open points: on the whole card the original reads the prompt 22% faster, and at 6 GB this fork's prompt falls to 200 tok/s while the original keeps 678. Both are being investigated.
+| Card | Pack | Prompt / decode |
+|---|---|---:|
+| 24 GB | SQ-20 | 1,022 / **32.9** |
+| 16 GB | SQ-15 | 1,031 / **32.0** |
+| 12 GB | SQ-10 | 1,060 / **35.7** |
+| 8 GB | SQ-10 | 728 / **24.8** |
+| 8 GB, 4 cores | SQ-10 | 726 / **24.8** |
+| 6 GB | SQ-10 | 464 / **17.0** |
 
-Strata ([strata-engine/Inkling-2-Mini-Strata](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata), engine 0.1.71) is being re-run on the same file and on its own SQ packs: the first run couldn't bind its port on Colab. Magnitude hasn't run: Inkling 2 Mini doesn't seem to be in its catalog.
+Versions: this fork `3e72683` (#9's branch), the original `262540e` (Maya v1.1.84), llama.cpp `92f76e5` (master), Strata's Inkling 2 Mini engine 0.1.71 (CUDA). The two Maya engines ran from the command line (`--tokens`, `--gen`); llama.cpp and Strata through their OpenAI-compatible chat endpoint, which adds a little overhead to theirs. llama.cpp ran with no settings beyond the model and the context, as a new user would start it; tuned expert offload (`-ot`, `--n-cpu-moe`) is not measured here.
+
+Open points: on the whole card the original reads the prompt 22% faster than this fork, and at 6 GB this fork's prompt falls to 200 tok/s (the original keeps 678, Strata's SQ-10 464). Both are being investigated. Magnitude hasn't run: Inkling 2 Mini doesn't seem to be in its catalog.
 
 ## 3. NVIDIA L4 on Colab, shrunk to smaller cards
 
