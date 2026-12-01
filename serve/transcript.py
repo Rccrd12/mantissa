@@ -14,7 +14,8 @@ that text, token by token as the engine makes it (flushed every token, so `Get-C
     ===== #12 end 20:11:37 · stop · 12073 tokens (9802 thinking) · 322 s =====
 
 The text is the raw text of the tokens (a tool call's markup too, as the model writes it), split by where the output
-parser is: "thinking" while it reads reasoning, "answer" after.  Two requests at once (fair slices) interleave: each
+parser is: "thinking" while it reads reasoning, "answer" after (Inkling 2: by the segment the model writes - its
+thinking, its text, a tool call).  Two requests at once (fair slices) interleave: each
 switch writes the section's header again with its request's number.
 
 Where: MAYA_TRANSCRIPT (or "transcript" in the config) = a path, or 0/off; by default transcript.log beside the
@@ -152,6 +153,7 @@ class Turn:
         self.tr, self.rid, self.header = tr, rid, header
         self.t0 = time.time()
         self.ended = False
+        self.section = None
 
     def start(self, prompt_tail: str = ""):
         h = self.header
@@ -172,9 +174,12 @@ class Turn:
             line += f"\n(the prompt ends: {'...' if len(prompt_tail) > PROMPT_TAIL else ''}{tail!r})"
         self.tr.write(self.rid, None, line)
 
-    def text(self, thinking: bool, s: str):
+    def text(self, section: str | None, s: str):
+        """A token's text under `section` ("thinking", "answer", "tool call"; None: where the text before went)."""
         if s:
-            self.tr.write(self.rid, "thinking" if thinking else "answer", s)
+            section = section or self.section or "answer"
+            self.section = section
+            self.tr.write(self.rid, section, s)
 
     def note(self, s: str):
         self.tr.write(self.rid, None, f"--- #{self.rid} server: {s} ---")
