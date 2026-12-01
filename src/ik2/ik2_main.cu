@@ -7292,7 +7292,11 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         const bool want = !(fe && !std::atoi(fe));
 #else
-        const bool want = fe && std::atoi(fe);   // (elsewhere no driver moves a buffer to host memory: asked for only)
+        // (elsewhere no driver moves a buffer to host memory: asked for only - and with IK2_KV_GROW, unless set to 0:
+        //  the context's rows get their memory from the cache as the conversation grows, which only the follower gives
+        //  back.  Without it an NVIDIA L4 with 7 or 15 GiB free stopped at the first rows past 8,192 of a 32K prompt:
+        //  "IK2_KV_GROW: no VRAM for the context's rows 8192 - 33792")
+        const bool want = fe ? std::atoi(fe) != 0 : g_kv_grow;
 #endif
         uint64_t t_ = 0, u_ = 0;
         const bool can = n_gpu == 1 && g_parallel == 1 && !dual() && !g_tp && !g_ep && !g_managed_experts && !g_fast_want &&
