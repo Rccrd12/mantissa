@@ -1191,6 +1191,10 @@ inline size_t tp_bytes(const Layer& Ly, int d) {
 }
 struct ExpertCache {
     static constexpr uint8_t kMaxFreq = 7;
+    // The fewest slots a pool may have where the budget cannot give each pool a layer's experts (a 4 GB card): a token's
+    // picks twice (2 x 8) and 16.  Such a pool runs a prompt's layer in groups of experts (run_prefill_moe), and the
+    // CPU lane takes a token's misses.
+    static constexpr int kSmallFloor = 32;
     struct Pool {
         size_t slot_bytes = 0;
         int n_slots = 0, prob_cap = 0, n_layers = 0;
@@ -1380,28 +1384,37 @@ struct ExpertCache {
         }
         std::vector<Group> grps;
         for (auto& kv : by_sb) grps.push_back({kv.first, std::move(kv.second)});
-        auto min_req_bytes = [&]() {
+        // the bytes of `per` slots a pool (at most its layers' experts)
+        auto min_req_bytes = [&](const std::vector<Group>& gs, int per) {
             size_t s = 0;
-            for (const auto& g : grps) s += (size_t) std::min(E, (int) g.layers.size() * E) * g.sb;
+            for (const auto& g : gs) s += (size_t) std::min(per, (int) g.layers.size() * E) * g.sb;
             return s;
         };
-        while (grps.size() > 1 && (min_req_bytes() > budget || grps.size() > 4)) {
-            size_t best_waste = SIZE_MAX;
-            size_t best_i = 0;
-            for (size_t i = 0; i + 1 < grps.size(); ++i) {
-                const size_t w = grps[i].layers.size() * (grps[i + 1].sb - grps[i].sb);
-                if (w < best_waste) best_waste = w, best_i = i;
+        // Groups merged (their slots the bigger size) while a layer's experts a pool do not fit, or past 4 pools.
+        auto merge = [&](std::vector<Group> gs, bool to_fit) {
+            while (gs.size() > 1 && ((to_fit && min_req_bytes(gs, E) > budget) || gs.size() > 4)) {
+                size_t best_waste = SIZE_MAX;
+                size_t best_i = 0;
+                for (size_t i = 0; i + 1 < gs.size(); ++i) {
+                    const size_t w = gs[i].layers.size() * (gs[i + 1].sb - gs[i].sb);
+                    if (w < best_waste) best_waste = w, best_i = i;
+                }
+                gs[best_i + 1].layers.insert(gs[best_i + 1].layers.end(), gs[best_i].layers.begin(),
+                                             gs[best_i].layers.end());
+                gs.erase(gs.begin() + (ptrdiff_t) best_i);
             }
-            grps[best_i + 1].layers.insert(grps[best_i + 1].layers.end(), grps[best_i].layers.begin(),
-                                           grps[best_i].layers.end());
-            grps.erase(grps.begin() + (ptrdiff_t) best_i);
-        }
-        const size_t hard_min = min_req_bytes();
+            return gs;
+        };
+        // Where even merged pools cannot hold a layer's experts each (Inkling-2-Mini: 128 of 8.1 MiB, 1,033 MiB - a
+        // 4 GB card has less beside the dense weights), the pools stay apart and go down to kSmallFloor slots: a
+        // prompt's layer then runs its experts in groups that fit (run_prefill_moe).  Before, the engine stopped here.
+        std::vector<Group> merged = merge(grps, true);
+        const bool small = min_req_bytes(merged, E) > budget;
+        grps = small ? merge(std::move(grps), false) : std::move(merged);
+        const size_t hard_min = min_req_bytes(grps, small ? kSmallFloor : E);
         if (hard_min > budget)
             die("--cache-gb too small: need at least " + std::to_string((hard_min + (1 << 20) - 1) >> 20) + " MiB");
-        size_t soft_min = 0;
-        for (const auto& g : grps) soft_min += (size_t) std::min(E + 16, (int) g.layers.size() * E) * g.sb;
-        const int min_base = soft_min <= budget ? E + 16 : E;
+        const int min_base = small ? kSmallFloor : min_req_bytes(grps, E + 16) <= budget ? E + 16 : E;
 
         pools.resize(grps.size());
         std::vector<int> pmin(grps.size()), pmax(grps.size());
@@ -1442,6 +1455,12 @@ struct ExpertCache {
                     grew = true;
                 }
             }
+        }
+        if (small) {
+            std::string m = "expert cache below a layer's " + std::to_string(E) + " experts (";
+            for (size_t p = 0; p < pools.size(); ++p)
+                m += (p ? ", " : "") + std::string("pool ") + std::to_string(p) + ": " + std::to_string(pools[p].n_slots);
+            note(m + " slots): a prompt's layers run their experts in groups that fit, the CPU lane takes a token's misses");
         }
         for (size_t p = 0; p < pools.size(); ++p) {
             Pool& P = pools[p];
@@ -2423,7 +2442,13 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         X.hit_exps.clear();
         X.miss_exps.clear();
         const double tu = now();
-        for (int e = 0; e < c.E; ++e) {
+        // A pool with fewer slots than the experts this layer uses (a 4 GB card: ExpertCache::kSmallFloor) cannot pin
+        // them all in one tick: the layer then runs its experts in groups that fit, below (run_groups).
+        int n_used = 0;
+        for (int e = 0; e < c.E; ++e) n_used += W.cnt[e] && (d < 0 || ep_owner(l, e) == d);
+        const int grp_cap = XC.pools[XC.layer_pool[l]].n_active - 2;
+        const bool grouped = n_used > grp_cap;
+        for (int e = 0; e < c.E && !grouped; ++e) {
             if (!W.cnt[e] || (d >= 0 && ep_owner(l, e) != d)) {
                 X.slot_ptrs[e] = nullptr;
                 continue;
@@ -2452,7 +2477,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         g_pf.lap(g_pf.upload);
 
         static const bool batch_prefill = getenv("IK2_BATCH_PREFILL") && atoi(getenv("IK2_BATCH_PREFILL"));
-        const bool batch = batch_prefill && d == -1 && !Ly.tab_h.empty() && n_miss == 0 && T >= 64 && C % 8 == 0 &&
+        const bool batch = batch_prefill && !grouped && d == -1 && !Ly.tab_h.empty() && n_miss == 0 && T >= 64 && C % 8 == 0 &&
                            (size_t)S * (2 * std::max(C, F) + 4 * C) <= X.lg_cap * 4 &&
                            (size_t)S * 2 * F * sizeof(float) <= X.gu32_bytes;
         if (batch) {
@@ -2510,6 +2535,51 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             down_product(e, X.h16, X.y32);
             scatter_add_rows_kernel<<<cnt_e, 256, 0, g_s>>>(X.y32, X.gidx + st_e, X.wtr + st_e, C, X.tmp, C);
         };
+        if (grouped) {
+            // The layer's experts in index order, as many a group as the pool can pin (its slots but 2), a tick each:
+            // the same sums in the same order as one group.  A group's misses are copied into slots the group before
+            // may still be reading, so the copy stream first waits for that group's GEMMs.
+            static cudaEvent_t done_ev[2] = {nullptr, nullptr};
+            cudaEvent_t& gev = done_ev[d < 0 ? 0 : d];
+            if (!gev) CU(cudaEventCreateWithFlags(&gev, cudaEventDisableTiming));
+            const int cap = std::max(1, grp_cap);
+            std::vector<int> grp, gmiss;
+            for (int e0 = 0; e0 < c.E;) {
+                grp.clear(), gmiss.clear();
+                int e = e0;
+                for (; e < c.E && (int) grp.size() < cap; ++e)
+                    if (W.cnt[e] && (d < 0 || ep_owner(l, e) == d)) grp.push_back(e);
+                e0 = e;
+                if (grp.empty()) break;
+                if (cst != g_s) {
+                    CU(cudaEventRecord(gev, g_s));
+                    CU(cudaStreamWaitEvent(cst, gev, 0));
+                }
+                const double tg0 = now();
+                const uint64_t gt = ++XC.tick;
+                for (int x : grp) {
+                    if (XC.has(l, x)) X.slot_ptrs[x] = XC.get(Ly, l, x, gt, cst, nullptr, false, true);
+                    else gmiss.push_back(x);
+                }
+                for (int x : gmiss) X.slot_ptrs[x] = XC.get(Ly, l, x, gt, cst, nullptr, false, true);
+                const int nm = (int) gmiss.size(), nb = (nm + Work::kMissBatch - 1) / Work::kMissBatch;
+                X.miss_pos.assign(c.E, -1);
+                for (int b = 0; b < nb; ++b) {
+                    const int b0 = b * Work::kMissBatch, b1 = std::min(nm, b0 + Work::kMissBatch);
+                    for (int m = b0; m < b1; ++m) XC.copy_in(Ly, gmiss[m], X.slot_ptrs[gmiss[m]], cst), X.miss_pos[gmiss[m]] = m;
+                    if (cst != g_s) CU(cudaEventRecord(X.miss_ev[b], cst));
+                }
+                XC.t_up += now() - tg0;
+                int waited = -1;
+                for (int x : grp) {
+                    if (X.miss_pos[x] >= 0 && cst != g_s && X.miss_pos[x] / Work::kMissBatch > waited)
+                        CU(cudaStreamWaitEvent(g_s, X.miss_ev[waited = X.miss_pos[x] / Work::kMissBatch], 0));
+                    run_exp(x);
+                }
+            }
+            X.pf_layers[l % Work::kPfRing] = -1;
+            return;
+        }
         const bool pf = X.pf_layers[l % Work::kPfRing] == l;
         X.miss_pos.assign(c.E, -1);
         for (int m = 0; m < n_miss; ++m) X.miss_pos[X.miss_exps[m]] = m;
@@ -3617,7 +3687,8 @@ int64_t follow_resize(bool shrink, int64_t want, double& ms) {
         if (!EC.can_follow((int) p)) return 0;
         const int64_t mapped = (int64_t) P.handles.size() - (shrink ? plan[p] : -plan[p]);
         if (!shrink) return (int64_t) (P.range_bytes / P.chunk_bytes) - mapped;
-        const int floor_s = std::min(P.n_base, EC.E + 16);
+        // (a pool under a layer's experts - a 4 GB card - down to kSmallFloor, so the context's rows can grow there too)
+        const int floor_s = P.n_base >= EC.E ? std::min(P.n_base, EC.E + 16) : std::min(P.n_base, ExpertCache::kSmallFloor);
         const int64_t keep = ((int64_t) floor_s * (int64_t) P.slot_bytes + (int64_t) P.chunk_bytes - 1) / (int64_t) P.chunk_bytes;
         return std::max<int64_t>(0, mapped - keep);
     };
@@ -3659,7 +3730,8 @@ int64_t follow_spare() {
     for (size_t p = 0; p < EC.pools.size(); ++p) {
         const auto& P = EC.pools[p];
         if (!EC.can_follow((int) p)) continue;
-        const int floor_s = std::min(P.n_base, EC.E + 16);
+        // (a pool under a layer's experts - a 4 GB card - down to kSmallFloor, so the context's rows can grow there too)
+        const int floor_s = P.n_base >= EC.E ? std::min(P.n_base, EC.E + 16) : std::min(P.n_base, ExpertCache::kSmallFloor);
         const int64_t keep = ((int64_t) floor_s * (int64_t) P.slot_bytes + (int64_t) P.chunk_bytes - 1) / (int64_t) P.chunk_bytes;
         b += std::max<int64_t>(0, (int64_t) P.handles.size() - keep) * (int64_t) P.chunk_bytes;
     }
@@ -6381,6 +6453,24 @@ int main(int argc, char** argv) {
             }
 #endif
             if (!chunk_set && chunk > 512) chunk = 512, set += std::string(set.empty() ? "" : " ") + "--chunk 512";
+            // A card too small for a lent chunk: its pools hold less than a layer's experts and the chunk's slots
+            // besides (chunk_lend_begin keeps a layer's and 16), yet the sliding layers' rings are sized for one at
+            // load (window + IK2_LEND_CHUNK rows) - ~280 MiB of a 4 GB card's cache for nothing.  So IK2_LEND_CHUNK=0
+            // where the GPU has less free than the dense weights and three layers of the biggest experts: an RTX 5070
+            // Laptop as a 4 GB card (3.62 GiB free) then had 128 slots and ran (256 tok/s prompt, 23.4 decode), where
+            // with the rings for 4,096 it had too few for the expert cache's least; as a 6 GB card (5.48 GiB) it lends
+            // 1,086-token chunks.
+            size_t layer_max = 0;
+            {
+                std::map<int, size_t> per_layer;
+                for (const auto& kv : S.by_name) {
+                    const auto& t = *kv.second.second;
+                    if (t.name.rfind("blk.", 0) == 0 && t.name.find("_exps.weight") != std::string::npos)
+                        per_layer[std::atoi(t.name.c_str() + 4)] += tensor_bytes(t);
+                }
+                for (const auto& kv : per_layer) layer_max = std::max(layer_max, kv.second);
+            }
+            if (layer_max && fr < dense_b + 3 * layer_max) def("IK2_LEND_CHUNK", "0");
             const double gbps = h2d_gbps();
             if (gbps > 0) {
                 char m[48];
