@@ -8544,10 +8544,6 @@ int main(int argc, char** argv) {
             busy = true;
             vram_log("request");
             vram_follow(true);
-            // (IK2_KV_GROW: the prompt's rows get memory as its passes reach them, below - a long prompt's first passes
-            //  then borrow the room of the rows it has not reached yet for bigger chunks; the rows a longer chat
-            //  backed before and this request does not reach given back first)
-            kv_shrink_to((int) ids.size());
             if (seed >= 0) rng.seed((uint64_t) seed);
             g_cancel = 0;
             size_t L = 0;   // (a picture's position is the same only with the same rows: its hash beside its token)
@@ -8581,6 +8577,13 @@ int main(int argc, char** argv) {
                     L = hist.size();
                 }
             }
+            // (IK2_KV_GROW: the prompt's rows get memory as its passes reach them, below - a long prompt's first passes
+            //  then borrow the room of the rows it has not reached yet for bigger chunks; the rows a longer chat
+            //  backed before and this request does not reach given back first.  Only after the conversation held
+            //  was put aside above: park_live copies its rows 0 .. pos - 1 to host RAM, and rows given back before
+            //  that copy have no memory under them - cudaMemcpyAsync's "invalid argument", the engine ended with
+            //  exit code 1 when a 37K-token chat was followed by a 9K-token one)
+            kv_shrink_to((int) ids.size());
             if (L < hist.size() || L == ids.size()) {
                 // back to the latest snapshot at or before L that leaves a token to run (one past it is dropped:
                 // its position's state follows from a prefix the request does not share)
