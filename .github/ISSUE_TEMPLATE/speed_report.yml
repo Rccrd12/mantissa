@@ -1,76 +1,85 @@
-name: Speed report
-description: Share how fast Maya runs on your PC
+name: Speed report (Inkling 2 Mini)
+description: Share how fast Inkling 2 Mini runs on your GPU, especially 12 and 16 GB cards
+title: "Speed report: <GPU> <VRAM>"
 labels: ["speed-report"]
 body:
   - type: markdown
     attributes:
       value: |
-        Run `./maya.sh --bench` (Windows: `START-MAYA.bat --bench`), then `./maya.sh --report`, and attach `maya-report.txt`. It includes the benchmark.
+        Thanks for testing. Numbers from cards we haven't measured (real 12 and 16 GB cards, desktop GPUs, AMD) help the most, and a slow result is as useful as a fast one.
+
+        To get numbers comparable with the README, run the engine once with a 5,500-token prompt, a 131K context and 512 tokens to write, as in [Your own machine](https://github.com/Rccrd12/maya-inkling-mini/blob/main/bench/inkling2-mini/README.md#4-your-own-machine):
+
+        ```
+        maya-ik2 --model models/Inkling-2-Mini-UD-Q4_K_XL.gguf --max-context 131072 --tokens @prompt-5500.txt --gen 512
+        ```
+
+        Close anything else that uses the GPU first, and on a laptop plug it in. If you also ran llama.cpp, Ollama or another engine on the same file, please add those numbers too.
   - type: input
-    id: gpus
+    id: gpu
     attributes:
-      label: GPUs, how many, and VRAM
-      placeholder: 2x RTX 3090 24 GB
+      label: GPU and VRAM
+      placeholder: RTX 4070 Ti Super 16 GB (desktop)
     validations:
       required: true
   - type: input
     id: cpu
     attributes:
-      label: CPU
-    validations:
-      required: true
-  - type: input
-    id: ram
-    attributes:
-      label: RAM
+      label: CPU and RAM
+      placeholder: Ryzen 7 7700X, 64 GB DDR5
     validations:
       required: true
   - type: input
     id: os
     attributes:
-      label: Operating system
+      label: OS, NVIDIA driver and CUDA version
+      placeholder: Windows 11, driver 590.12, CUDA 13.1
     validations:
       required: true
-  - type: input
-    id: model
+  - type: dropdown
+    id: install
     attributes:
-      label: Model and quant
-      placeholder: GLM-5.3-Flash, Maya-S (or GLM-5.3, UD-IQ2_M)
+      label: How you installed it
+      options:
+        - Built from source
+        - Windows zip / Setup.exe from Releases
+        - Other
     validations:
       required: true
   - type: input
     id: context
     attributes:
-      label: Context length
-  - type: input
-    id: prompt
-    attributes:
-      label: Prompt length (tokens)
+      label: Context and prompt length
+      placeholder: 131072 context, 5,500-token prompt
   - type: input
     id: prefill
     attributes:
-      label: Prefill (reading the prompt), tokens/s
+      label: Prompt reading (tok/s)
+      description: The engine's `prompt:` line.
     validations:
       required: true
   - type: input
     id: decode
     attributes:
-      label: Decode (writing the answer), tokens/s
-    validations:
-      required: true
-  - type: input
-    id: version
-    attributes:
-      label: Maya version
+      label: Decode (tok/s)
+      description: The engine's `generation:` line.
     validations:
       required: true
   - type: textarea
-    id: command
+    id: auto
     attributes:
-      label: The command or config you used
-      render: shell
+      label: The `plug and play` line
+      description: What the engine printed at load about what it picked.
+      render: text
+    validations:
+      required: true
   - type: textarea
-    id: report
+    id: other
     attributes:
-      label: maya-report.txt
-      description: Drag the file here, or paste its text.
+      label: Other engines on the same machine (optional)
+      description: Engine, version, quant, settings, prompt and decode tok/s.
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Monitor plugged into the NVIDIA GPU? Other programs open? Errors or warnings in the log?
