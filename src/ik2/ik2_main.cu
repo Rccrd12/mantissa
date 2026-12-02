@@ -2621,12 +2621,21 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             // The layer's experts in index order, as many a group as the pool can pin (its slots but 2), a tick each:
             // the same sums in the same order as one group.  A group's misses are copied into slots the group before
             // may still be reading, so the copy stream first waits for that group's GEMMs.
-            static cudaEvent_t done_ev[2] = {nullptr, nullptr};
-            cudaEvent_t& gev = done_ev[d < 0 ? 0 : d];
-            if (!gev) CU(cudaEventCreateWithFlags(&gev, cudaEventDisableTiming));
-            const int cap = std::max(1, grp_cap);
+            // Two at a time (IK2_GROUP_PP, on by default where a group still holds 8 experts): groups of half that, a
+            // group's misses never put in the slots of the group before (guard_t: its tick), so the copy stream waits
+            // only for the GEMMs of the group two back and copies a group in while the one before computes.  With
+            // one group at a time the link stood idle at every group's end until its last GEMMs were done - with a
+            // pool that lends all but a miss batch's slots and 2 (chunk_lend_begin), every 24 experts.
+            static cudaEvent_t done_ev[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+            static const bool pp_on = !(getenv("IK2_GROUP_PP") && !std::atoi(getenv("IK2_GROUP_PP")));
+            cudaEvent_t* gev = done_ev[d < 0 ? 0 : d];
+            for (int i = 0; i < 2; ++i)
+                if (!gev[i]) CU(cudaEventCreateWithFlags(&gev[i], cudaEventDisableTiming));
+            const bool pp = pp_on && cst != g_s && grp_cap / 2 >= 8;
+            const int cap = std::max(1, pp ? grp_cap / 2 : grp_cap);
             std::vector<int> grp, gmiss;
-            for (int e0 = 0; e0 < c.E;) {
+            int g = 0;
+            for (int e0 = 0; e0 < c.E; ++g) {
                 grp.clear(), gmiss.clear();
                 int e = e0;
                 for (; e < c.E && (int) grp.size() < cap; ++e)
@@ -2634,16 +2643,21 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 e0 = e;
                 if (grp.empty()) break;
                 if (cst != g_s) {
-                    CU(cudaEventRecord(gev, g_s));
-                    CU(cudaStreamWaitEvent(cst, gev, 0));
+                    if (!pp || g == 0) {   // (every GEMM before: the visits before this one, or the group before)
+                        CU(cudaEventRecord(gev[0], g_s));
+                        CU(cudaStreamWaitEvent(cst, gev[0], 0));
+                    } else if (g >= 2) {   // (the GEMMs of the group two back; the first group's waited for all)
+                        CU(cudaStreamWaitEvent(cst, gev[g & 1], 0));
+                    }
                 }
                 const double tg0 = now();
                 const uint64_t gt = ++XC.tick;
+                const uint64_t guard = pp && g > 0 ? gt - 1 : 0;   // (the group before's slots kept: it may still compute)
                 for (int x : grp) {
                     if (XC.has(l, x)) X.slot_ptrs[x] = XC.get(Ly, l, x, gt, cst, nullptr, false, true);
                     else gmiss.push_back(x);
                 }
-                for (int x : gmiss) X.slot_ptrs[x] = XC.get(Ly, l, x, gt, cst, nullptr, false, true);
+                for (int x : gmiss) X.slot_ptrs[x] = XC.get(Ly, l, x, gt, cst, nullptr, false, true, guard);
                 const int nm = (int) gmiss.size(), nb = (nm + Work::kMissBatch - 1) / Work::kMissBatch;
                 X.miss_pos.assign(c.E, -1);
                 for (int b = 0; b < nb; ++b) {
@@ -2658,6 +2672,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                         CU(cudaStreamWaitEvent(g_s, X.miss_ev[waited = X.miss_pos[x] / Work::kMissBatch], 0));
                     run_exp(x);
                 }
+                if (pp) CU(cudaEventRecord(gev[g & 1], g_s));   // (this group's GEMMs: the group after next waits)
             }
             X.pf_layers[l % Work::kPfRing] = -1;
             return;
@@ -5826,7 +5841,7 @@ size_t chunk_carve(const Config& c, size_t lg_cap, int Tm_, Work* W, uint8_t* ba
     Work dummy;
     Work& w = W ? *W : dummy;
     take(w.h, Tm * C * 4), take(w.r, Tm * C * 4), take(w.tmp, Tm * C * 4);
-    take(w.res, Tm * C * 4), take(w.a, Tm * C * 4), take(w.xq, Tm * C * 4), take(w.xk, Tm * C * 4);
+    take(w.xq, Tm * C * 4), take(w.xk, Tm * C * 4);   // (res and a: read nowhere, so not carved - 5% of a token's)
     take(w.xv, Tm * C * 4);
     take(w.q, Tm * HD * 4), take(w.gate, Tm * HD * 4), take(w.o, Tm * HD * 4);
     take(w.kk, Tm * KD * 4), take(w.vv, Tm * KD * 4), take(w.kconv, Tm * KD * 4), take(w.vconv, Tm * KD * 4);
@@ -5895,8 +5910,19 @@ int chunk_lend_begin(const Model& M, Work& W, ExpertCache& EC, int n, ChunkLend&
     // which prefetch_layer's overlap does not make up for.  An NVIDIA L4 with 5.6 GiB free (509 slots) kept 293 and
     // lent a chunk of 574 tokens: 10 passes, 231 GiB copied, 224 tok/s - with 5.3 GiB free (436 slots, too few to
     // keep 288) it kept 147 and lent 1,598: 99 GiB, 467 tok/s.
+    // Last, a pool too small to keep anything a prompt's passes would find again (5.0 GiB free on an L4: 150 slots kept,
+    // chunks of 550 tokens, 10 passes, 217 tok/s; a 4 GB card: 128 slots, no lent chunk at all) keeps only what its
+    // layers' experts need to stream through in groups (run_prefill_moe's grouped path: two groups of 12, one copied in
+    // while the other computes) and lends the rest, as the original engine reads a prompt in big chunks whatever its
+    // cache: at 5.0 GiB free ~170 slots more, chunks of ~2,000 tokens instead of 550 (estimated from chunk_carve).  Only where that saves a quarter of the passes or more: a pool that keeps prefetch_layer's
+    // slots holds experts the next pass finds (the 8 GB laptop's 37K prompt: 22% fewer bytes copied, #17), which a
+    // pass or two fewer would not make up for.  IK2_LEND_KEEP: that least (0: off).
+    static const int small_keep = getenv("IK2_LEND_KEEP") ? std::max(0, std::atoi(getenv("IK2_LEND_KEEP")))
+                                                          : Work::kMissBatch + 2;
     int p = -1, T = W.Tm;
-    for (const int keep : {2 * c.E + 32, c.E + 16}) {
+    for (const int keep : {2 * c.E + 32, c.E + 16, small_keep}) {
+        const bool small = keep == small_keep && keep < c.E + 16;
+        if (keep <= 0 || (keep == small_keep && !small)) continue;
         int pk = -1, Tk = W.Tm;
         for (size_t i = 0; i < EC.pools.size(); ++i) {
             if (EC.pools[i].n_active >= EC.pools[i].n_layers * c.E) continue;
@@ -5904,7 +5930,8 @@ int chunk_lend_begin(const Model& M, Work& W, ExpertCache& EC, int n, ChunkLend&
             if (t > Tk) Tk = t, pk = (int) i;
         }
         if (pk < 0) continue;
-        if (p < 0 || (n + Tk - 1) / Tk < (n + T - 1) / T) p = pk, T = Tk;
+        const int pass_k = (n + Tk - 1) / Tk, pass = (n + T - 1) / T;   // (T: W.Tm while none was found)
+        if (small ? pass_k * 4 <= pass * 3 : (p < 0 || pass_k < pass)) p = pk, T = Tk;
     }
     if (p < 0) return W.Tm;
     const auto& P = EC.pools[p];
@@ -6568,7 +6595,9 @@ int main(int argc, char** argv) {
             // where the GPU has less free than the dense weights and three layers of the biggest experts: an RTX 5070
             // Laptop as a 4 GB card (3.62 GiB free) then had 128 slots and ran (256 tok/s prompt, 23.4 decode), where
             // with the rings for 4,096 it had too few for the expert cache's least; as a 6 GB card (5.48 GiB) it lends
-            // 1,086-token chunks.
+            // 1,086-token chunks.  Now that such a pool lends all but 26 slots (chunk_lend_begin's last keep), 1024
+            // rather than 0: rings for chunks of 1,024 instead of 512 (512 rows, ~40 MiB with an FP8 K / V, ~9 slots of
+            // 4.3 MiB) for chunks of ~700-1,000 tokens instead of 512 (estimated: 5,500 tokens in 6-8 passes, not 11).
             size_t layer_max = 0;
             {
                 std::map<int, size_t> per_layer;
@@ -6579,7 +6608,7 @@ int main(int argc, char** argv) {
                 }
                 for (const auto& kv : per_layer) layer_max = std::max(layer_max, kv.second);
             }
-            if (layer_max && fr < dense_b + 3 * layer_max) def("IK2_LEND_CHUNK", "0");
+            if (layer_max && fr < dense_b + 3 * layer_max) def("IK2_LEND_CHUNK", "1024");
             const double gbps = h2d_gbps();
             if (gbps > 0) {
                 char m[48];
@@ -7448,8 +7477,9 @@ int main(int argc, char** argv) {
     W.blk_ld = T_buf;
     for (float** p : {&W.h, &W.r, &W.tmp})
         *p = work_alloc<float>(T_buf * C);
-    for (float** p : {&W.res, &W.a, &W.xq, &W.xk, &W.xv})
+    for (float** p : {&W.xq, &W.xk, &W.xv})
         *p = work_alloc<float>(Tm * C);
+    W.res = W.a = nullptr;   // (read nowhere)
     W.q = work_alloc<float>(Tm * HD), W.gate = work_alloc<float>(Tm * HD), W.o = work_alloc<float>(Tm * HD);
     W.kk = work_alloc<float>(Tm * KD), W.vv = work_alloc<float>(Tm * KD), W.kconv = work_alloc<float>(Tm * KD);
     W.vconv = work_alloc<float>(Tm * KD);
