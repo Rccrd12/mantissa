@@ -21,7 +21,7 @@ body:
     id: bench
     attributes:
       label: bench-result.txt (Windows `--bench`)
-      description: Paste it here if you used `--bench`; then fill in only the GPU, CPU and install fields below.
+      description: Paste it here if you used `--bench`; then fill in only the required fields below (GPU, CPU, OS, install).
   - type: input
     id: gpu
     attributes:
