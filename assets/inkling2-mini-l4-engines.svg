@@ -1,90 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 620" width="960" height="620" role="img" aria-label="Decode speed of Inkling 2 Mini on one NVIDIA L4 with VRAM held back to act as 24, 16, 12, 8 and 6 GB cards. This fork: 47.3, 41.8, 35.7, 24.5, 15.7 tok/s. Original maya-inkling-mini: 46.7, 7.0, 11.4, 11.4, 5.9. llama.cpp default: 34.1, 9.7, 3.5, then does not start. Strata on the same GGUF: 32.8, 28.7, 22.3, 14.2, 9.5. Strata with its own smaller packs: 32.9, 32.0, 35.7, 24.8, 17.0.">
-<style>
-svg{--bg:#ffffff;--t1:#191919;--t2:#666666;--grid:#ececec;--axis:#d0d0d0;--s1:#257de0;--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac}
-@media (prefers-color-scheme: dark){svg{--bg:#0d1117;--t1:#efefef;--t2:#9c9c9c;--grid:#21262d;--axis:#3a3f47;--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b}}
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" width="960" height="600" role="img" aria-label="Decode speed of Inkling 2 Mini on one NVIDIA L4 with VRAM held back to act as 24, 16, 12, 8 and 6 GB cards. This fork: 47.3, 41.8, 35.7, 24.5, 15.7 tok/s. Strata on the same GGUF: 32.8, 28.7, 22.3, 14.2, 9.5. Strata with its own smaller packs: 32.9, 32.0, 35.7, 24.8, 17.0."><style>
+svg{--bg:#ffffff;--t1:#191919;--t2:#666666;--grid:#ececec;--axis:#d0d0d0;--s1:#257de0;--s4:#c98a00;--s5:#d6457f}
+@media (prefers-color-scheme: dark){svg{--bg:#0d1117;--t1:#efefef;--t2:#9c9c9c;--grid:#21262d;--axis:#3a3f47;--s1:#338ced;--s4:#d28e05;--s5:#e24d8b}}
 .bg{fill:var(--bg)}
 text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
 .h{font-size:22px;font-weight:700;fill:var(--t1)}
-.t2{font-size:13px;fill:var(--t2)}
-.t3{font-size:12px;fill:var(--t2)}
-.lg{font-size:13px;fill:var(--t1)}
-.lgb{font-size:13px;font-weight:700;fill:var(--t1)}
-.v1{font-size:13px;font-weight:700;fill:var(--t1)}
+.t2{font-size:13px;fill:var(--t2)}.t3{font-size:12px;fill:var(--t2)}
+.lg{font-size:13px;fill:var(--t1)}.lgb{font-size:13px;font-weight:700;fill:var(--t1)}
+.v1{font-size:13px;font-weight:700;fill:var(--t1)}.v2{font-size:12px;fill:var(--s4)}.v5{font-size:12px;fill:var(--s5)}
 .x{font-size:13px;fill:var(--t1)}
-.grid{stroke:var(--grid);stroke-width:1}
-.axis{stroke:var(--axis);stroke-width:1}
-.s1{stroke:var(--s1);fill:var(--s1)}.s2{stroke:var(--s2);fill:var(--s2)}.s3{stroke:var(--s3);fill:var(--s3)}.s4{stroke:var(--s4);fill:var(--s4)}.s5{stroke:var(--s5);fill:var(--s5)}
+.grid{stroke:var(--grid);stroke-width:1}.axis{stroke:var(--axis);stroke-width:1}
+.s1{stroke:var(--s1);fill:var(--s1)}.s4{stroke:var(--s4);fill:var(--s4)}.s5{stroke:var(--s5);fill:var(--s5)}
 .ln{fill:none;stroke-linejoin:round;stroke-linecap:round}
-.mk{stroke:var(--bg);stroke-width:2}
-</style>
-<rect class="bg" width="960" height="620" rx="12"/>
-<text class="h" x="24" y="40">Decode speed as the card gets smaller</text>
-<text class="t2" x="24" y="62">Inkling 2 Mini on one NVIDIA L4, the rest of its VRAM held by another process · 131K context, 5.5K-token prompt, 512 tokens</text>
-<line class="s1 ln" x1="24" y1="86" x2="50" y2="86" stroke-width="3"/>
-<text class="lgb" x="58" y="90">This fork<tspan class="t3"> · same GGUF</tspan></text>
-<line class="s2 ln" x1="500" y1="86" x2="526" y2="86" stroke-width="2"/>
-<text class="lg" x="534" y="90">Original maya-inkling-mini<tspan class="t3"> · same GGUF, no 8 GB settings</tspan></text>
-<line class="s3 ln" x1="24" y1="108" x2="50" y2="108" stroke-width="2"/>
-<text class="lg" x="58" y="112">llama.cpp, default llama-server<tspan class="t3"> · same GGUF</tspan></text>
-<line class="s4 ln" x1="500" y1="108" x2="526" y2="108" stroke-width="2"/>
-<text class="lg" x="534" y="112">Strata<tspan class="t3"> · same GGUF</tspan></text>
-<line class="s5 ln" x1="24" y1="130" x2="50" y2="130" stroke-width="2" stroke-dasharray="6 4"/>
-<text class="lg" x="58" y="134">Strata, its own SQ pack<tspan class="t3"> · smaller quant: 19.4 / 14.3 / 10.5 GB</tspan></text>
-<line class="axis" x1="70" y1="485.0" x2="840" y2="485.0"/>
-<text class="t3" x="58" y="489.0" text-anchor="end">0</text>
-<line class="grid" x1="70" y1="425.0" x2="840" y2="425.0"/>
-<text class="t3" x="58" y="429.0" text-anchor="end">10</text>
-<line class="grid" x1="70" y1="365.0" x2="840" y2="365.0"/>
-<text class="t3" x="58" y="369.0" text-anchor="end">20</text>
-<line class="grid" x1="70" y1="305.0" x2="840" y2="305.0"/>
-<text class="t3" x="58" y="309.0" text-anchor="end">30</text>
-<line class="grid" x1="70" y1="245.0" x2="840" y2="245.0"/>
-<text class="t3" x="58" y="249.0" text-anchor="end">40</text>
-<line class="grid" x1="70" y1="185.0" x2="840" y2="185.0"/>
-<text class="t3" x="58" y="189.0" text-anchor="end">50</text>
-<text class="t3" x="58" y="171" text-anchor="end">tok/s</text>
-<text class="x" x="70.0" y="509" text-anchor="middle">24 GB</text>
-<text class="x" x="257.5" y="509" text-anchor="middle">16 GB</text>
-<text class="x" x="445.0" y="509" text-anchor="middle">12 GB</text>
-<text class="x" x="632.5" y="509" text-anchor="middle">8 GB</text>
-<text class="x" x="820.0" y="509" text-anchor="middle">6 GB</text>
-<text class="t3" x="445.0" y="529" text-anchor="middle">free VRAM →  smaller card</text>
-<polyline class="s2 ln" stroke-width="2" points="70.0,204.8 257.5,443.0 445.0,416.6 632.5,416.6 820.0,449.6"/>
-<rect class="s2 mk" x="65.5" y="200.3" width="9" height="9" rx="1.5"><title>Original maya-inkling-mini, 24 GB: 46.7 tok/s</title></rect>
-<rect class="s2 mk" x="253.0" y="438.5" width="9" height="9" rx="1.5"><title>Original maya-inkling-mini, 16 GB: 7.0 tok/s</title></rect>
-<rect class="s2 mk" x="440.5" y="412.1" width="9" height="9" rx="1.5"><title>Original maya-inkling-mini, 12 GB: 11.4 tok/s</title></rect>
-<rect class="s2 mk" x="628.0" y="412.1" width="9" height="9" rx="1.5"><title>Original maya-inkling-mini, 12 GB: 11.4 tok/s</title></rect>
-<rect class="s2 mk" x="815.5" y="445.1" width="9" height="9" rx="1.5"><title>Original maya-inkling-mini, 6 GB: 5.9 tok/s</title></rect>
-<polyline class="s3 ln" stroke-width="2" points="70.0,280.4 257.5,426.8 445.0,464.0"/>
-<path class="s3 mk" d="M70.0,274.4 L75.5,284.4 L64.5,284.4 Z"><title>llama.cpp, default llama-server, 24 GB: 34.1 tok/s</title></path>
-<path class="s3 mk" d="M257.5,420.8 L263.0,430.8 L252.0,430.8 Z"><title>llama.cpp, default llama-server, 16 GB: 9.7 tok/s</title></path>
-<path class="s3 mk" d="M445.0,458.0 L450.5,468.0 L439.5,468.0 Z"><title>llama.cpp, default llama-server, 12 GB: 3.5 tok/s</title></path>
-<polyline class="s4 ln" stroke-width="2" points="70.0,288.2 257.5,312.8 445.0,351.2 632.5,399.8 820.0,428.0"/>
-<path class="s4 mk" d="M70.0,282.2 L76.0,288.2 L70.0,294.2 L64.0,288.2 Z"><title>Strata, 24 GB: 32.8 tok/s</title></path>
-<path class="s4 mk" d="M257.5,306.8 L263.5,312.8 L257.5,318.8 L251.5,312.8 Z"><title>Strata, 16 GB: 28.7 tok/s</title></path>
-<path class="s4 mk" d="M445.0,345.2 L451.0,351.2 L445.0,357.2 L439.0,351.2 Z"><title>Strata, 12 GB: 22.3 tok/s</title></path>
-<path class="s4 mk" d="M632.5,393.8 L638.5,399.8 L632.5,405.8 L626.5,399.8 Z"><title>Strata, 8 GB: 14.2 tok/s</title></path>
-<path class="s4 mk" d="M820.0,422.0 L826.0,428.0 L820.0,434.0 L814.0,428.0 Z"><title>Strata, 6 GB: 9.5 tok/s</title></path>
-<polyline class="s5 ln" stroke-width="2" stroke-dasharray="6 4" points="70.0,287.6 257.5,293.0 445.0,270.8 632.5,336.2 820.0,383.0"/>
-<circle class="s5 mk" cx="70.0" cy="287.6" r="5"><title>Strata, its own SQ pack, 24 GB: 32.9 tok/s</title></circle>
-<circle class="s5 mk" cx="257.5" cy="293.0" r="5"><title>Strata, its own SQ pack, 16 GB: 32.0 tok/s</title></circle>
-<circle class="s5 mk" cx="445.0" cy="270.8" r="5"><title>Strata, its own SQ pack, 12 GB: 35.7 tok/s</title></circle>
-<circle class="s5 mk" cx="632.5" cy="336.2" r="5"><title>Strata, its own SQ pack, 8 GB: 24.8 tok/s</title></circle>
-<circle class="s5 mk" cx="820.0" cy="383.0" r="5"><title>Strata, its own SQ pack, 6 GB: 17.0 tok/s</title></circle>
-<polyline class="s1 ln" stroke-width="3" points="70.0,201.2 257.5,234.2 445.0,270.8 632.5,338.0 820.0,390.8"/>
-<circle class="s1 mk" cx="70.0" cy="201.2" r="5"><title>This fork, 24 GB: 47.3 tok/s</title></circle>
-<circle class="s1 mk" cx="257.5" cy="234.2" r="5"><title>This fork, 16 GB: 41.8 tok/s</title></circle>
-<circle class="s1 mk" cx="445.0" cy="270.8" r="5"><title>This fork, 12 GB: 35.7 tok/s</title></circle>
-<circle class="s1 mk" cx="632.5" cy="338.0" r="5"><title>This fork, 8 GB: 24.5 tok/s</title></circle>
-<circle class="s1 mk" cx="820.0" cy="390.8" r="5"><title>This fork, 6 GB: 15.7 tok/s</title></circle>
-<text class="v1" x="80.0" y="191.2">47.3</text>
-<text class="v1" x="257.5" y="222.2" text-anchor="middle">41.8</text>
-<text class="v1" x="445.0" y="258.8" text-anchor="middle">35.7</text>
-<text class="v1" x="632.5" y="326.0" text-anchor="middle">24.5</text>
-<text class="v1" x="808.0" y="406.8" text-anchor="end">15.7</text>
-<path class="s3 ln" stroke-width="2" d="M627.5,480 L637.5,490 M637.5,480 L627.5,490"/>
-<text class="t3" x="644.5" y="477">llama.cpp doesn’t start at 131K</text>
-<text class="t3" x="24" y="561">Same GGUF, out of the box: this fork is ahead from 16 GB down, and ties the original at 24 GB (both keep every expert in VRAM).</text>
-<text class="t3" x="24" y="579">Strata’s smaller SQ-10 quant ties it at 12 and 8 GB and is faster at 6 GB (17.0 vs 15.7). llama.cpp is untuned here (no -ot offload).</text>
-<text class="t3" x="24" y="597">Same settings repeated another day moved results by up to ~4%: read small gaps as ties. Full table and versions: bench/inkling2-mini.</text>
-</svg>
+.ring{fill:none;stroke:var(--s5);stroke-width:2}
+</style><rect class="bg" width="960" height="600" rx="12"/><text class="h" x="24" y="40">Decode speed as the card gets smaller</text><text class="t2" x="24" y="62">Inkling 2 Mini on one NVIDIA L4, the rest of its VRAM held by another process · 131K context, 5.5K-token prompt, 512 tokens</text><line class="s1 ln" x1="24" y1="88" x2="50" y2="88" stroke-width="3"/><text class="lgb" x="58" y="92">This fork<tspan class="t3"> · Unsloth UD-Q4_K_XL, 17.6 GB, plug and play</tspan></text><line class="s4 ln" x1="24" y1="110" x2="50" y2="110" stroke-width="2"/><text class="lg" x="58" y="114">Strata<tspan class="t3"> · the same GGUF, factory settings</tspan></text><line class="s5 ln" x1="24" y1="132" x2="50" y2="132" stroke-width="2" stroke-dasharray="6 4"/><text class="lg" x="58" y="136">Strata, its own SQ pack<tspan class="t3"> · a smaller quant: 19.4 GB at 24 GB, 14.3 at 16, 10.5 from 12 down</tspan></text><line class="axis" x1="70" y1="445.0" x2="840" y2="445.0"/><text class="t3" x="58" y="449.0" text-anchor="end">0</text><line class="grid" x1="70" y1="389.0" x2="840" y2="389.0"/><text class="t3" x="58" y="393.0" text-anchor="end">10</text><line class="grid" x1="70" y1="333.0" x2="840" y2="333.0"/><text class="t3" x="58" y="337.0" text-anchor="end">20</text><line class="grid" x1="70" y1="277.0" x2="840" y2="277.0"/><text class="t3" x="58" y="281.0" text-anchor="end">30</text><line class="grid" x1="70" y1="221.0" x2="840" y2="221.0"/><text class="t3" x="58" y="225.0" text-anchor="end">40</text><line class="grid" x1="70" y1="165.0" x2="840" y2="165.0"/><text class="t3" x="58" y="169.0" text-anchor="end">50</text><text class="t3" x="58" y="151" text-anchor="end">tok/s</text><text class="x" x="70.0" y="469" text-anchor="middle">24 GB</text><text class="x" x="257.5" y="469" text-anchor="middle">16 GB</text><text class="x" x="445.0" y="469" text-anchor="middle">12 GB</text><text class="x" x="632.5" y="469" text-anchor="middle">8 GB</text><text class="x" x="820.0" y="469" text-anchor="middle">6 GB</text><text class="t3" x="445.0" y="489" text-anchor="middle">free VRAM → smaller card</text><polyline class="s4 ln" stroke-width="2" points="70.0,261.3 257.5,284.3 445.0,320.1 632.5,365.5 820.0,391.8"/><path class="s4 mk" d="M70.0,255.3 L76.0,261.3 L70.0,267.3 L64.0,261.3 Z"><title>Strata, same GGUF, 24 GB: 32.8 tok/s</title></path><text class="v2" x="84.0" y="281.3" text-anchor="start">32.8</text><path class="s4 mk" d="M257.5,278.3 L263.5,284.3 L257.5,290.3 L251.5,284.3 Z"><title>Strata, same GGUF, 16 GB: 28.7 tok/s</title></path><text class="v2" x="257.5" y="304.3" text-anchor="middle">28.7</text><path class="s4 mk" d="M445.0,314.1 L451.0,320.1 L445.0,326.1 L439.0,320.1 Z"><title>Strata, same GGUF, 12 GB: 22.3 tok/s</title></path><text class="v2" x="445.0" y="340.1" text-anchor="middle">22.3</text><path class="s4 mk" d="M632.5,359.5 L638.5,365.5 L632.5,371.5 L626.5,365.5 Z"><title>Strata, same GGUF, 8 GB: 14.2 tok/s</title></path><text class="v2" x="632.5" y="385.5" text-anchor="middle">14.2</text><path class="s4 mk" d="M820.0,385.8 L826.0,391.8 L820.0,397.8 L814.0,391.8 Z"><title>Strata, same GGUF, 6 GB: 9.5 tok/s</title></path><text class="v2" x="820.0" y="411.8" text-anchor="middle">9.5</text><polyline class="s1 ln" stroke-width="3" points="70.0,180.1 257.5,210.9 445.0,245.1 632.5,307.8 820.0,357.1"/><circle class="s1 mk" cx="70.0" cy="180.1" r="5"><title>This fork, 24 GB: 47.3 tok/s</title></circle><circle class="s1 mk" cx="257.5" cy="210.9" r="5"><title>This fork, 16 GB: 41.8 tok/s</title></circle><circle class="s1 mk" cx="445.0" cy="245.1" r="5"><title>This fork, 12 GB: 35.7 tok/s</title></circle><circle class="s1 mk" cx="632.5" cy="307.8" r="5"><title>This fork, 8 GB: 24.5 tok/s</title></circle><circle class="s1 mk" cx="820.0" cy="357.1" r="5"><title>This fork, 6 GB: 15.7 tok/s</title></circle><polyline class="s5 ln" stroke-width="2" stroke-dasharray="6 4" points="70.0,260.8 257.5,265.8 445.0,245.1 632.5,306.1 820.0,349.8"/><circle class="ring" cx="70.0" cy="260.8" r="8"><title>Strata, its own SQ-20 pack, 24 GB: 32.9 tok/s</title></circle><circle class="ring" cx="257.5" cy="265.8" r="8"><title>Strata, its own SQ-15 pack, 16 GB: 32.0 tok/s</title></circle><circle class="ring" cx="445.0" cy="245.1" r="8"><title>Strata, its own SQ-10 pack, 12 GB: 35.7 tok/s</title></circle><circle class="ring" cx="632.5" cy="306.1" r="8"><title>Strata, its own SQ-10 pack, 8 GB: 24.8 tok/s</title></circle><circle class="ring" cx="820.0" cy="349.8" r="8"><title>Strata, its own SQ-10 pack, 6 GB: 17.0 tok/s</title></circle><text class="v1" x="82.0" y="168.1" text-anchor="start">47.3</text><text class="v1" x="257.5" y="196.9" text-anchor="middle">41.8</text><text class="v1" x="445.0" y="229.1" text-anchor="middle">35.7</text><text class="v1" x="632.5" y="291.8" text-anchor="middle">24.5</text><text class="v1" x="808.0" y="343.1" text-anchor="end">15.7</text><text class="v5" x="84.0" y="250.8" text-anchor="start">32.9</text><text class="v5" x="257.5" y="251.8" text-anchor="middle">32.0</text><text class="v5" x="431.0" y="269.1" text-anchor="end">35.7</text><text class="v5" x="646.5" y="330.1" text-anchor="start">24.8</text><text class="v5" x="806.0" y="373.8" text-anchor="end">17.0</text><text class="t3" x="24" y="525">Same GGUF: this fork is 1.4–1.7× Strata from 16 GB down. Strata's own SQ packs, a smaller quantization, tie this fork at 12 and 8 GB</text><text class="t3" x="24" y="543">and are faster at 6 GB (17.0 against 15.7). Runs repeated another day moved by up to ~5%: read small gaps as ties.</text><text class="t3" x="24" y="561">Drawn: engines run as their makers set them up. The original engine and llama.cpp ran here without their small-card settings: see the table.</text></svg>

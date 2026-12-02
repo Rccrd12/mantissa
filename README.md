@@ -31,7 +31,7 @@ On the same laptop it's ahead of the best llama.cpp setup found on both counts, 
 
 Not measured yet: real 4, 6, 12 and 16 GB cards (only a laptop and an L4 with VRAM held back), llama.cpp with tuned expert offload on the L4, Ollama, ik_llama.cpp.
 
-<p align="center"><img src="assets/inkling2-mini-l4-engines.svg" alt="Decode speed on one NVIDIA L4 with VRAM held back to act as 24, 16, 12, 8 and 6 GB cards. This fork: 47.3, 41.8, 35.7, 24.5, 15.7 tok/s. Original maya-inkling-mini: 46.7, 7.0, 11.4, 11.4, 5.9. llama.cpp default: 34.1, 9.7, 3.5, then does not start. Strata on the same GGUF: 32.8, 28.7, 22.3, 14.2, 9.5. Strata with its own smaller packs: 32.9, 32.0, 35.7, 24.8, 17.0." width="860"></p>
+<p align="center"><img src="assets/inkling2-mini-l4-engines.svg" alt="Decode speed on one NVIDIA L4 with VRAM held back to act as 24, 16, 12, 8 and 6 GB cards. This fork: 47.3, 41.8, 35.7, 24.5, 15.7 tok/s. Strata on the same GGUF: 32.8, 28.7, 22.3, 14.2, 9.5. Strata with its own smaller packs: 32.9, 32.0, 35.7, 24.8, 17.0. The original engine and llama.cpp, run without their small-card settings, are in the table below." width="860"></p>
 
 ## Why this exists
 
