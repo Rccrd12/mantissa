@@ -8,13 +8,20 @@ body:
       value: |
         Thanks for testing. Numbers from cards we haven't measured (real 12 and 16 GB cards, desktop GPUs, AMD) help the most, and a slow result is as useful as a fast one.
 
-        To get numbers comparable with the README, run the engine once with a 5,500-token prompt, a 131K context and 512 tokens to write, as in [Your own machine](https://github.com/Rccrd12/maya-inkling-mini/blob/main/bench/inkling2-mini/README.md#4-your-own-machine):
+        **Windows installer or zip:** run `START-MAYA-IK2.bat --bench` and paste the contents of the `bench-result.txt` it writes into the first box below (it already holds the GPU, CPU, driver and the engine's lines).
+
+        **Built from source:** run the engine once with a 5,500-token prompt, a 131K context and 512 tokens to write, as in [Your own machine](https://github.com/Rccrd12/maya-inkling-mini/blob/main/bench/inkling2-mini/README.md#4-your-own-machine):
 
         ```
         maya-ik2 --model models/Inkling-2-Mini-UD-Q4_K_XL.gguf --max-context 131072 --tokens @prompt-5500.txt --gen 512
         ```
 
         Close anything else that uses the GPU first, and on a laptop plug it in. If you also ran llama.cpp, Ollama or another engine on the same file, please add those numbers too.
+  - type: textarea
+    id: bench
+    attributes:
+      label: bench-result.txt (Windows `--bench`)
+      description: Paste it here if you used `--bench`; then fill in only the GPU, CPU and install fields below.
   - type: input
     id: gpu
     attributes:
@@ -56,23 +63,17 @@ body:
     attributes:
       label: Prompt reading (tok/s)
       description: The engine's `prompt:` line.
-    validations:
-      required: true
   - type: input
     id: decode
     attributes:
       label: Decode (tok/s)
       description: The engine's `generation:` line.
-    validations:
-      required: true
   - type: textarea
     id: auto
     attributes:
       label: The `plug and play` line
       description: What the engine printed at load about what it picked.
       render: text
-    validations:
-      required: true
   - type: textarea
     id: other
     attributes:
