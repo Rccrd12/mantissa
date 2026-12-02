@@ -8,6 +8,7 @@ On the same laptop it's ahead of the best llama.cpp setup found on both counts, 
 </p>
 
 <p align="center">
+<a href="https://github.com/Rccrd12/maya-inkling-mini/releases/latest"><b>Download for Windows</b></a> ·
 <a href="#quick-start"><b>Quick start</b></a> ·
 <a href="#benchmarks"><b>Benchmarks</b></a> ·
 <a href="bench/inkling2-mini/colab-plug-and-play.ipynb"><b>Reproduce on Colab</b></a> ·
@@ -138,6 +139,17 @@ To see what plug and play does on cards other than the laptop, the [Colab notebo
 The L4 is a 72 W server card with 300 GB/s of memory bandwidth, and a Colab VM has 6 CPU cores for the CPU lane. A desktop card with the same VRAM, or a better CPU, does better: the 8 GB laptop above beats the "~8 GB" L4 row by about 40%. Run the notebook on an L4 or A100 (a T4 is too old) in 30–40 minutes, most of it the build and the download. More detail, and how to benchmark your own machine, in [bench/inkling2-mini](bench/inkling2-mini/README.md).
 
 ## Quick start
+
+### Download and run (Windows)
+
+The [latest release](https://github.com/Rccrd12/maya-inkling-mini/releases/latest) has the engine prebuilt, nothing to compile:
+
+* `maya-ik2-windows-x64-<version>-setup.exe`: an installer for your user only, with an "Inkling 2 Mini" entry in the Start menu.
+* `maya-ik2-windows-x64-<version>.zip`: extract it anywhere and double-click `START-MAYA-IK2.bat`.
+
+Each comes with a `.sha256` to check the download. You need an NVIDIA RTX 30, 40 or 50 (or an A100 / L4) with 4 GB of VRAM or more (8 GB for the speeds above), driver 580 or newer, and 24 GB of RAM in all on cards under 24 GB. The first start asks before downloading the 17.6 GB GGUF; if you already have it, pass `--model <path>`. Then the server answers on `http://127.0.0.1:18000/v1` as model `inkling-2-mini`: see the `curl` example below.
+
+### Build from source (Linux and Windows)
 
 You need an NVIDIA GPU with compute capability 8.0 or newer (RTX 30, 40 and 50 series, A100, L4, H100; not Turing or older, so no T4), CUDA 12.8+ (13.x works), CMake 3.21+, Ninja, Python 3.10+, and about 16 GB of free system RAM on cards that can't hold the experts. Linux and Windows (MSVC) both work. AMD GPUs build through HIP, as upstream, but the 8 GB path isn't tested there.
 
