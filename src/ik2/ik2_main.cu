@@ -1284,6 +1284,7 @@ struct ExpertCache {
     std::vector<uint64_t> ghost_at;    // l * E + e -> ghost_seq when evicted in decode (0: none)
     int last_handle = -1;
     bool scan = false;   // a long prefill's pass (evict_scan; IK2_SCAN=0: off)
+    int core0 = 0, core1 = 0;   // looped core [core0, core1): evict_scan keeps these ahead of non-looped layers
     int tp = -1;         // IK2_TP: this GPU's half of every expert (its index), not whole experts
     uint64_t tick = 0, hits = 0, misses = 0, bytes_up = 0;
     double t_up = 0;
@@ -1371,7 +1372,22 @@ struct ExpertCache {
     // just computed), not the oldest. Under the usual order such a pass, larger than the cache, evicts the experts of
     // the layers it is about to reach, and the next pass finds none of them (32k after other prompts: 9% hits);
     // like this, the streamed experts take turns in a few slots and the rest of the cache stays for the next pass.
-    static int evict_scan(Pool& P, uint64_t t) {
+    static int evict_scan(Pool& P, uint64_t t, int E = 0, int core0 = 0, int core1 = 0) {
+        // For a looped model, layers in [core0, core1) run multiple times per chunk: evict non-looped experts first so
+        // the earliest looped layers stay resident across loop passes and chunks.
+        if (core1 > core0 && E > 0) {
+            for (int s = P.prob_tail; s >= 0; s = P.prev[s]) {
+                if (P.used[s] >= t) continue;
+                const int l = P.owner[s] >= 0 ? P.owner[s] / E : -1;
+                if (l >= core0 && l < core1) continue;
+                if (P.sseq[s] > g_seq_done) {
+                    lazy_poll();
+                    if (P.sseq[s] > g_seq_done) continue;
+                }
+                unlink(P, s);
+                return s;
+            }
+        }
         for (int s = P.prob_tail; s >= 0; s = P.prev[s]) {
             if (P.used[s] >= t) continue;
             if (P.sseq[s] > g_seq_done) {
@@ -1383,7 +1399,7 @@ struct ExpertCache {
         }
         return -1;
     }
-    static int alloc_slot(Pool& P, uint64_t t, bool scan = false) {
+    static int alloc_slot(Pool& P, uint64_t t, bool scan = false, int E = 0, int core0 = 0, int core1 = 0) {
         if (P.free_head >= 0) {
             const int s = P.free_head;
             P.free_head = P.next[s];
@@ -1391,7 +1407,7 @@ struct ExpertCache {
             return s;
         }
         if (scan) {
-            const int s = evict_scan(P, t);
+            const int s = evict_scan(P, t, E, core0, core1);
             if (s >= 0) return s;
         }
         for (int attempt = 0; attempt < 2; ++attempt) {
@@ -1576,11 +1592,19 @@ struct ExpertCache {
         return b;
     }
     uint64_t& slot_sseq(int handle) { return pools[handle >> 20].sseq[handle & 0xfffff]; }
+    void touch(int l, int e, uint64_t t) {
+        const int idx = l * E + e;
+        if (loc[idx] >= 0) {
+            Pool& P = pools[layer_pool[l]];
+            const int s = loc[idx];
+            if (P.used[s] < t) P.used[s] = t;
+        }
+    }
     // the slot of expert e of layer l, its blocks copied in if missing; pinned for this tick (not evicted in it)
     // st: the stream the copy is queued on; *missed (given): whether it was copied in now
     // copy false: the slot is taken but its blocks are the caller's to copy in (copy_in)
     uint8_t* get(const Layer& Ly, int l, int e, uint64_t t, cudaStream_t st = nullptr, bool* missed = nullptr,
-                 bool copy = true, bool is_prefill = false) {
+                 bool copy = true, bool is_prefill = false, uint64_t guard_t = 0) {
         if (!st) st = g_s;
         if (missed) *missed = false;
         const int idx = l * E + e;
@@ -1596,7 +1620,7 @@ struct ExpertCache {
         }
         ++misses;
         if (missed) *missed = true;
-        const int best = alloc_slot(P, t, scan);
+        const int best = alloc_slot(P, guard_t ? guard_t : t, scan, E, core0, core1);
         if (P.owner[best] >= 0) {
             const int old_idx = P.owner[best];
             loc[old_idx] = -1;
@@ -2399,10 +2423,13 @@ void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work
     if (!g_overlap || g_prof || l >= M.c.n_layer || (!dual() && M.L[l].dev != g_cur)) return;
     const Work& U = Wpop ? *Wpop : W;   // (whose picks so far: under EP, GPU 0's)
     const int E = M.c.E, pi = EC.layer_pool[l];
-    if (pi < 0 || EC.pools[pi].n_active < (ahead + 1) * E + 64) return;
+    if (pi < 0 || EC.pools[pi].n_active < (ahead + 1) * E + 16) return;
     Layer& Ly = M.L[l];
+    const uint64_t guard_t = EC.tick ? EC.tick : 1;   // protect the currently-computing layer (EC.tick) and prefetched slots
     const uint64_t t = EC.tick + (uint64_t) ahead;   // (the tick its layer will run in: kept till then)
     W.pf_bs[pr].assign(E, -1);
+    for (int e = 0; e < E; ++e)
+        if ((own < 0 || ep_owner(l, e) == own) && EC.has(l, e)) EC.touch(l, e, t);
     // Only the experts this pass will likely use: P(used) = 1 - (1 - p_e)^(T K) from the prefills so far (p_e the
     // expert's share of the layer's tokens); with little history yet, all of them (IK2_PF_P: the threshold)
     const bool known = !U.use_tot.empty() && U.use_tot[l] >= (uint64_t) 16 * E;
@@ -2417,7 +2444,7 @@ void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work
             const double pe = (U.use[(size_t) l * E + e] + 0.5) / (U.use_tot[l] + 0.5 * E);
             if (1.0 - std::pow(1.0 - pe, picks) < thr) continue;
         }
-        uint8_t* dst = EC.get(Ly, l, e, t, g_cs, nullptr, false, true);
+        uint8_t* dst = EC.get(Ly, l, e, t, g_cs, nullptr, false, true, guard_t);
         EC.copy_in(Ly, e, dst, g_cs);
         W.pf_bs[pr][e] = n / Work::kMissBatch;
         if (++n % Work::kMissBatch == 0) CU(cudaEventRecord(W.pf_evs[pr][n / Work::kMissBatch - 1], g_cs));
@@ -5005,6 +5032,19 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     const bool layer_graph = g_layer_graph == 1 && T == 1 && dump.empty() && !g_prof && g_dev.size() == 1 && !g_tp &&
                              !g_ep && g_img.at(pos0) < 0;
     g_attn_at = g_layer_graph && T == 1 && dump.empty() && !g_prof && g_dev.size() == 1 && !g_tp && !g_ep;
+    const bool pf_fwd = T > 1 && !g_fast && !dual() && g_overlap && !g_prof && g_dev.size() == 1 &&
+                        (size_t) T * c.K >= (size_t) 8 * c.E;
+    struct ScanGuard {
+        ExpertCache* ec = nullptr;
+        ~ScanGuard() { if (ec) ec->scan = false; }
+    } scan_guard;
+    if (pf_fwd) {
+        EC.core0 = c.n_pass > 1 ? c.core0 : 0;
+        EC.core1 = c.n_pass > 1 ? c.core1 : 0;
+        EC.scan = !(getenv("IK2_SCAN") && !std::atoi(getenv("IK2_SCAN")));
+        scan_guard.ec = &EC;
+        if (!M.V.empty()) prefetch_layer(M, M.V[0].l, W, EC, T, nullptr, -1, 1);
+    }
     for (int vis = 0; vis < c.n_visit; ++vis) {
         const int l = M.V[vis].l;   // (the layer: its weights, its experts in the cache; the state is the visit's)
         Layer& Ly = bind_visit(M, vis, slot);
@@ -5615,6 +5655,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             continue;
         }
         run_prefill_moe(M, Ly, l, T, W.x16, top, w, W.r, W.h, W, EC, t_exp);
+        if (pf_fwd && vis + 1 < c.n_visit) prefetch_layer(M, M.V[vis + 1].l, W, EC, T, nullptr, -1, 1);
         g_pf.lap(g_pf.rest);
         dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
     }
@@ -5797,8 +5838,9 @@ size_t chunk_carve(const Config& c, size_t lg_cap, int Tm_, Work* W, uint8_t* ba
     take(w.rlog, Tm * E * 4), take(w.route_d, S * 2 * 4);
     take(w.ex16, Tm * C * 2);
     take(w.h16, T64 * F * 2);
-    const size_t gub = 4 * std::max({S * 2 * F,
-                                     Tm * std::max<size_t>(2 * HD + 2 * KD + (size_t) c.H * c.d_rel + c.H,
+    // chunk_lend_begin only runs on the cache path where Ly.tab_h is empty (batch_prefill never runs), so gu32 only
+    // needs one expert's Tm * 2 * F (not S * 2 * F), plus the QKV and attention-prob aliases.
+    const size_t gub = 4 * std::max({Tm * std::max<size_t>(2 * HD + 2 * KD + (size_t) c.H * c.d_rel + c.H,
                                                            (2 * HD + (size_t) c.H * c.d_rel + c.H) + 2 * (KD + (size_t) c.KV * 4)),
                                      Tm * 2 * F, (lg_cap + 1) / 2});
     take(w.gu32, gub);
@@ -5848,7 +5890,7 @@ int chunk_lend_begin(const Model& M, Work& W, ExpertCache& EC, int n, ChunkLend&
     // 201 tok/s.  A pool that holds every expert of its layers lends nothing: its scratch would evict experts the
     // prompt then copies in again, pass after pass (where --chunk 4096 does not fit beside them, main).
     int p = -1, T = W.Tm;
-    for (const int keep : {2 * c.E + 80, c.E + 16}) {
+    for (const int keep : {2 * c.E + 32, c.E + 16}) {
         for (size_t i = 0; i < EC.pools.size(); ++i) {
             if (EC.pools[i].n_active >= EC.pools[i].n_layers * c.E) continue;
             const int t = fit((int) i, EC.pools[i].n_active - keep);
