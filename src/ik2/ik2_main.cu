@@ -5881,7 +5881,9 @@ int chunk_lend_begin(const Model& M, Work& W, ExpertCache& EC, int n, ChunkLend&
         const int passes = (n + T - 1) / T;
         T = (n + passes - 1) / passes;
         while (T > W.Tm && chunk_carve(c, W.lg_cap, T, nullptr, nullptr, nullptr, nullptr) > avail) T -= 128;
-        return std::max(T, W.Tm);
+        if (T <= W.Tm) return W.Tm;
+        const int pn = (n + T - 1) / T;   // (shrunk to fit: the same passes evened again, less scratch lent)
+        return std::max((n + pn - 1) / pn, W.Tm);
     };
     // The pool that lends the biggest chunk while keeping two layers' slots and 80 (prefetch_layer's need); or, where
     // none can, one layer's and 16 (the load's least, ExpertCache::init) - that pool's passes then without
@@ -5889,14 +5891,20 @@ int chunk_lend_begin(const Model& M, Work& W, ExpertCache& EC, int n, ChunkLend&
     // (pools of 269 and 144 slots, E 128) kept 336 and lent none: 5,500 tokens in 11 passes of 512, 259 GiB copied,
     // 201 tok/s.  A pool that holds every expert of its layers lends nothing: its scratch would evict experts the
     // prompt then copies in again, pass after pass (where --chunk 4096 does not fit beside them, main).
+    // Keeping prefetch_layer's slots only while that costs no pass: every pass streams the experts not in VRAM again,
+    // which prefetch_layer's overlap does not make up for.  An NVIDIA L4 with 5.6 GiB free (509 slots) kept 293 and
+    // lent a chunk of 574 tokens: 10 passes, 231 GiB copied, 224 tok/s - with 5.3 GiB free (436 slots, too few to
+    // keep 288) it kept 147 and lent 1,598: 99 GiB, 467 tok/s.
     int p = -1, T = W.Tm;
     for (const int keep : {2 * c.E + 32, c.E + 16}) {
+        int pk = -1, Tk = W.Tm;
         for (size_t i = 0; i < EC.pools.size(); ++i) {
             if (EC.pools[i].n_active >= EC.pools[i].n_layers * c.E) continue;
             const int t = fit((int) i, EC.pools[i].n_active - keep);
-            if (t > T) T = t, p = (int) i;
+            if (t > Tk) Tk = t, pk = (int) i;
         }
-        if (p >= 0) break;
+        if (pk < 0) continue;
+        if (p < 0 || (n + Tk - 1) / Tk < (n + T - 1) / T) p = pk, T = Tk;
     }
     if (p < 0) return W.Tm;
     const auto& P = EC.pools[p];
