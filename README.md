@@ -4,7 +4,7 @@
 
 <p align="center">
 A fork of the <a href="https://github.com/alesha-pro/maya-inkling-mini">maya-ik2</a> engine (<a href="https://github.com/mw00/project-maya">Project Maya</a>) for <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini">Thinking Machines' Inkling 2 Mini</a>, tuned for GPUs that can't hold the whole model.<br>
-On the same laptop it's ahead of the best llama.cpp setup found on both counts, with no hand tuning: about twice the decode speed (1.9–2.3×), and faster on long prompts too (a 37K-token prompt in 33–37 s against 38.5–42 s). Up to 128K context on 8 GB, and still 20+ tok/s with the laptop limited to 4 GB of VRAM. Measured on two machines so far: numbers from other cards are very welcome.
+On the same laptop it's ahead of the best llama.cpp setup found on both counts, with no hand tuning: about twice the decode speed (1.9–2.3×), and faster on long prompts too (a 37K-token prompt in 33–37 s against 38.5–42 s). Up to 128K context on 8 GB, and about 20 tok/s with the laptop limited to 4 GB of VRAM. Measured on two machines so far: numbers from other cards are very welcome.
 </p>
 
 <p align="center">
@@ -45,7 +45,7 @@ This fork makes that path the default:
 * **The context grows with the conversation (`IK2_KV_GROW`).** Memory backs only the KV rows the chat has reached, so asking for 128K doesn't shrink the expert cache from the first message.
 * **Long prompts in big chunks, with the copies hidden.** A long prompt reads in lent chunks of up to 4,096 tokens instead of 512, the next layer's experts are copied while the GPU computes the current one, and during a prompt the cache evicts the layers that run once before the looped ones: 37K tokens in 33–37 s on the laptop.
 * **No crash mid-prompt at full VRAM.** Every kernel and cuBLAS workspace is set up at load, so a 128K prompt never needs new VRAM halfway through.
-* **Down to 4 GB.** Where the card can't even hold one layer's 128 experts, the cache shrinks below that and a prompt runs each layer's experts in groups that fit: an 8 GB laptop made to act as a 4 GB card (VRAM taken away at start, not a real 4 GB card) still decodes at 20–23 tok/s. A real 4 GB card would usually sit in a machine with a slower CPU and less RAM, and the experts still need ~16 GB of free RAM.
+* **Down to 4 GB.** Where the card can't even hold one layer's 128 experts, the cache shrinks below that and a prompt runs each layer's experts in groups that fit: an 8 GB laptop made to act as a 4 GB card (VRAM taken away at start, not a real 4 GB card) still decodes at about 20 tok/s (19.8–21.8). A real 4 GB card would usually sit in a machine with a slower CPU and less RAM, and the experts still need ~16 GB of free RAM.
 * **Unsloth's current GGUF.** Both the original `inkling2` layout and the `inkling2_loop` layout Unsloth switched to on 2026-11-23 load, and give the same tokens.
 
 On a 24 GB card nothing changes: every expert stays in VRAM, as upstream (see [On a 24 GB card](#on-a-24-gb-card)).
@@ -109,7 +109,7 @@ On a Colab NVIDIA L4 (23 GB, 6 cores / 12 vCPU), every engine got a 131K context
 | 6 GB | 15.7 ¹ | 5.9 | doesn't start | 9.5 | **17.0** (SQ-10) |
 | 4 GB | not yet measured here ² | 5.8 | – | – | – |
 
-¹ With the prompt fixes now on `main`; the run before them decoded at 17.0 and read the prompt at 200 tok/s. The other rows of this fork are from that earlier run (#9's branch), except the 24 GB prompt speed below. ² 4 GB support landed with #11; on the laptop it decodes at 20–23 tok/s (previous section), the L4 run is still to do.
+¹ With the prompt fixes now on `main`; the run before them decoded at 17.0 and read the prompt at 200 tok/s. The other rows of this fork are from that earlier run (#9's branch), except the 24 GB prompt speed below. ² 4 GB support landed with #11; on the laptop it decodes at about 20 tok/s (previous section), the L4 run is still to do.
 
 What it says:
 
