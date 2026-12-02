@@ -99,6 +99,7 @@ jobs:
           $out = & "$env:RUNNER_TEMP\ik2-installed\bin\maya-ik2.exe" --help 2>&1 | Out-String
           if ($out -notmatch "unknown argument") { throw "the installed maya-ik2.exe did not start" }
           Write-Host "installer: ok"
+          exit 0   # (the exe's own exit 1 at "unknown argument" is the expected answer, not the step's)
       - uses: actions/upload-artifact@v4
         with:
           name: maya-ik2-windows-x64-${{ steps.name.outputs.version }}
