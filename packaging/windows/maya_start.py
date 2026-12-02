@@ -95,12 +95,13 @@ def check_pc(model_dir: Path, need_model: bool) -> tuple[bool, float]:
         vm = psutil.virtual_memory()
         say(f"  RAM:    {vm.available / GiB:.1f} GiB free of {vm.total / GiB:.1f} GiB")
         if vram < 22 and vm.available / GiB < EXPERTS_GIB + 0.5:
-            say(f"  Note:   a {vram:.0f} GB card keeps the model's experts in RAM: ~{EXPERTS_GIB + 0.5:.0f} GiB must be "
-                "free. Close other programs (browser, games) before the model loads, or it will stop with a message.")
-            if vm.total / GiB < EXPERTS_GIB + 1:
-                fail(f"This PC has {vm.total / GiB:.1f} GiB of RAM: too little for this GPU, which cannot hold the "
-                     "model's experts. It needs 24 GB of RAM or more (32 GB is comfortable), or a 24 GB GPU.")
-                ok = False
+            say(f"  Note:   a {vram:.0f} GB card keeps the model's experts in RAM (~{EXPERTS_GIB + 0.5:.0f} GiB). Windows "
+                "makes room by moving other programs to disk, which can slow them and the load for a while: closing "
+                "some (browser, games, Lumo) avoids it.")
+        if vram < 22 and vm.total / GiB < EXPERTS_GIB + 2.5:
+            fail(f"This PC has {vm.total / GiB:.1f} GiB of RAM: too little for this GPU, which cannot hold the "
+                 "model's experts. It needs 24 GB of RAM or more (32 GB is comfortable), or a 24 GB GPU.")
+            ok = False
     except ImportError:
         pass
     if need_model:
