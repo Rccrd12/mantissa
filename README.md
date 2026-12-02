@@ -22,7 +22,7 @@ On the same laptop it's ahead of the best llama.cpp setup found on both counts, 
 | Where | Result | Why |
 |---|---|---|
 | **8 GB laptop, decode, 128K context** | 35–40 tok/s against 17–20 for llama.cpp with the best expert offload found (Q3 or Q4) and 7–8 for Unsloth Studio's automatic settings | The experts stay in RAM with a VRAM cache of the ones in use; the experts that miss it are computed on the CPU instead of being copied over PCIe; a whole token is one CUDA graph |
-| **8 GB laptop, reading a long prompt** | Faster than tuned llama.cpp: a 37K-token prompt in 33–37 s against 38.5 s (Q3) and 42.1 s (Q4). Before [#17](https://github.com/Rccrd12/maya-inkling-mini/pull/17) (2026-12-02) it took 48.5 s and llama.cpp was faster | Big lent chunks; the next layer's experts are copied while the GPU computes the current one; during a prompt the cache keeps the looped layers' experts first |
+| **8 GB laptop, reading a long prompt** | Faster than tuned llama.cpp: a 37K-token prompt in 33–37 s against 38.5 s (Q3) and 42.1 s (Q4). | Big lent chunks; the next layer's experts are copied while the GPU computes the current one; during a prompt the cache keeps the looped layers' experts first |
 | **16 and 12 GB, same file** (L4) | The fastest of the engines measured: 41.8 and 35.7 tok/s, 1.5–1.6× Strata on the same file | Same mechanism: the cache holds most of what the text uses, the CPU computes the rest at the same time |
 | **24 GB** | A tie with the original engine (47.3 against 46.7) | Nothing new here: every expert fits in VRAM, upstream's path |
 | **8 and 6 GB against Strata's own packs** | A tie at 8 GB (24.5 against 24.8); Strata is faster at 6 GB (17.0 against 15.7) and with 4 CPU cores | Strata's SQ-10 pack is a different, smaller quantization (10.5 GB against 17.6), so less of it has to live outside the card |
@@ -58,7 +58,6 @@ RTX 5070 Laptop 8 GB (PCIe 4.0), Intel Core Ultra 9 285H, 32 GB DDR5, Windows 11
 | Engine, 128K context | Quant | Decode, short prompt | 5,500-token prompt: read / decode | 37K-token prompt: read / decode |
 |---|---|---:|---:|---:|
 | **maya-inkling-mini (this fork)**, `main` | UD-Q4_K_XL | **39.6** | **1,004** / **34–40** | **1,066** (33–37 s) / **30.8** |
-| this fork before [#17](https://github.com/Rccrd12/maya-inkling-mini/pull/17) (`9df04d6`) | UD-Q4_K_XL | 39.9 | 742 / 34.7 | 763 (48.5 s) / 31.4 |
 | llama.cpp, best settings found (experts of layers 6–10 on GPU) | UD-Q3_K_XL | 20.1 | 940 / 19.9 | 962 (38.5 s) / 18.2 |
 | llama.cpp, best settings found (experts of layers 6–9 on GPU) | UD-Q4_K_XL | 17.1 | 851 / 18.3 | 880 (42.1 s) / 16.6 |
 | Unsloth Studio, automatic (DSpark drafter on) | UD-Q4_K_XL | 7.4 | 228 / 7.0 | 297 (2 min 05 s) / 3.2 |
@@ -71,8 +70,8 @@ With a 16K context llama.cpp fits more experts on the card: the best settings de
 What it says:
 
 * **Decode:** this fork is 1.9–2.3× llama.cpp's best settings at the same 128K context, 1.7–1.8× them at 16K, and about 5× Studio's automatic settings.
-* **Reading prompts:** at the same 128K context this fork reads faster than tuned llama.cpp: 1,007–1,113 tok/s on the 37K prompt against 880–962, and 1,004 against 851–940 on the 5,500-token one. That's since [#17](https://github.com/Rccrd12/maya-inkling-mini/pull/17) (three changes to the prompt path, same tokens bit for bit, merged on 2026-12-02); before it this fork read at 742–763 and llama.cpp was faster. With a 16K context llama.cpp Q3 reads the 5,500-token prompt at 1,004 tok/s too: a tie.
-* **How much a single run says:** runs of this fork gave 36.0–41.4 tok/s on the short prompt and 34.1–40.2 after the 5,500-token one, over the report's runs and a [second A/B](bench/inkling2-mini/README.md#a-second-ab-on-the-laptop) (33.0–37.7 before #17). In daily use in Lumo, for example, a 5,264-token question was read in 6 s and answered at 40 tok/s. Read every laptop number as a range.
+* **Reading prompts:** at the same 128K context this fork reads faster than tuned llama.cpp: 1,007–1,113 tok/s on the 37K prompt against 880–962, and 1,004 against 851–940 on the 5,500-token one. With a 16K context llama.cpp Q3 reads the 5,500-token prompt at 1,004 tok/s too: a tie.
+* **How much a single run says:** runs of this fork gave 36.0–41.4 tok/s on the short prompt and 34.1–40.2 after the 5,500-token one, over the report's runs and a [second A/B](bench/inkling2-mini/README.md#a-second-ab-on-the-laptop). In daily use in Lumo, for example, a 5,264-token question was read in 6 s and answered at 40 tok/s. Read every laptop number as a range.
 
 An earlier version of this README compared against my day-to-day Unsloth Studio profile, which had `--no-op-offload` (the CPU experts' prompt work done on the CPU) and small batches (`-b 512 -ub 128`): it read the 37K prompt in 4 to 10 minutes. That said more about the profile than about llama.cpp, so those numbers are gone; they're kept, with the reason, in the [bench notes](bench/inkling2-mini/README.md#1-rtx-5070-laptop-8-gb-engines-side-by-side).
 
@@ -81,23 +80,19 @@ And with the 5,500-token prompt and a 128K context, against the engine this fork
 | Engine | Settings | Prompt | Decode |
 |---|---|---:|---:|
 | **maya-inkling-mini (this fork)**, `main` | `--model` and `--max-context` only | 891–1,085 tok/s | 34.1–40.2 tok/s |
-| this fork before #17 | `--model` and `--max-context` only | 733–755 tok/s | 33.0–36.6 tok/s |
-| this fork before #17 | the 13 hand-picked 8 GB settings, `IK2_AUTO=0` | 748–775 tok/s | 36.5–38.0 tok/s |
 | [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini) `main` (Maya v1.1.84) | upstream build on the same laptop | 812 tok/s | 14.1 tok/s |
 
-Upstream read the prompt about 9% faster than this fork before #17, and slower than it now; on this laptop it ran 59% of the expert picks on the CPU, and decodes at 40% of this fork's speed. In these runs the hand-picked settings decoded a little faster than plug and play's choice (37.2 against 34.7 on average); they weren't run with #17.
+On this laptop upstream ran 59% of the expert picks on the CPU, and decodes at about 40% of this fork's speed. Plug and play against the 13 hand-picked 8 GB settings it replaces: [bench notes](bench/inkling2-mini/README.md#against-upstream-and-against-the-hand-picked-settings).
 
 The same laptop made to act as a smaller card (VRAM taken at start with `IK2_BALLAST_MIB`), plug and play, 128K context, 5,500-token prompt:
 
-| Card | Free VRAM at load | `main`: prompt / decode | Before #17: prompt / decode |
+| Card | Free VRAM at load | Prompt | Decode |
 |---|---:|---:|---:|
-| 8 GB (the laptop as it is) | 6.84 GiB | 1,004 / 34–40 tok/s | 742 / 33–38 tok/s |
-| ~6 GB | ~5.3 GiB | 241 / 27.4 tok/s | 248 / 26.1 tok/s |
-| ~5 GB | 4.84 GiB | not run | 236 / 22.6 tok/s |
-| 4 GB | ~3.6 GiB | 269–288 / 19.8–21.8 tok/s ³ | 269–288 / 20.1–23.3 tok/s ³ |
-| 4 GB, a 16K-token prompt | ~3.6 GiB | not run | 276 / 19.5 tok/s |
+| 8 GB (the laptop as it is) | 6.84 GiB | 1,004 tok/s | 34–40 tok/s |
+| ~6 GB | ~5.3 GiB | 241 tok/s | 27.4 tok/s |
+| 4 GB | ~3.6 GiB | 269–288 tok/s | 19.8–21.8 tok/s |
 
-#17 sped up the prompt at 8 GB only; at 6 and 4 GB it reads at the same speed (at 4 GB its prefetch doesn't even start: it needs 272 cache slots and there are 128). ³ From a second A/B, three runs each of the build before #17, `main`, and `main` with #17's parts turned off: at 4 GB `main` decoded at 21.8 / 19.8 / 20.1 tok/s and the build before it at 23.3 / 22.4 / 20.1, with the same drop from run to run on every setting (heat, the CPU lane). #17 doesn't slow 4 GB down; an earlier single run that gave 18.4 against 20.9 was noise ([details](bench/inkling2-mini/README.md#a-second-ab-on-the-laptop)). With 2.8 GiB free the engine doesn't start: the cache needs a floor next to the dense weights. The run on 2026-12-01 gave 357 / 29.1 at 6 GB and 255 / 22.4 at 4 GB: on this laptop, run-to-run differences of ~10% are normal (temperature, power state, what Windows is doing). Before #11 the engine didn't start on 4 GB. The original engine on an L4 made into a 4 GB card reads faster (679 tok/s) but decodes at 5.8 tok/s.
+On small cards the prompt reads slower: the cache has little room to lend for big chunks, and at 4 GB the copies can't be overlapped (that needs 272 cache slots, and there are 128). With 2.8 GiB free the engine doesn't start: the cache needs a floor next to the dense weights. On this laptop, run-to-run differences of ~10% are normal (temperature, power state, what Windows is doing); the 4 GB row is three runs, and more rows (5 GB, a 16K prompt) are in the [bench notes](bench/inkling2-mini/README.md#the-laptop-as-a-smaller-card). Before #11 the engine didn't start on 4 GB. The original engine on an L4 made into a 4 GB card reads faster (679 tok/s) but decodes at 5.8 tok/s.
 
 ### Four engines on the same card, from 24 GB down to 6 GB
 
