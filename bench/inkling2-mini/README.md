@@ -182,7 +182,21 @@ After this run, the prompt fixes merged into `main` with #9 (`--chunk 4096` wher
 | 24 GB, prompt | 1,423.6 | **1,855** (the original: 1,732) |
 | 6 GB, prompt / decode | 200.6 / 16.95 | 388 / 15.7 |
 
-The other rows were not re-run. At 6 GB the prompt still trails the original (678) and Strata's SQ-10 (464). The 4 GB path came with #11 after this run; on the L4 only the original was measured there, and on the laptop this fork reads a 5,500-token prompt at 268 tok/s and decodes at 20.9 (section 1). Magnitude hasn't run: Inkling 2 Mini doesn't seem to be in its catalog.
+### This fork's rows again, with `main` and #17
+
+On 2026-12-02 every row of this fork was run again on an L4 with [`colab-l4-main-refresh.ipynb`](colab-l4-main-refresh.ipynb): `main` at `e747737` (with #17), plug and play, the same 5,500-token prompt, 131,072 context and 512 tokens. Here the engine holds the VRAM back itself (`IK2_BALLAST_MIB`) instead of an outside process; "8 GB, 4 cores" pins it to 4 physical cores with `taskset` (plug and play then picks `--threads 4`). The README's L4 table uses these rows.
+
+| Card | Ballast | Prompt / decode | Before (`3e72683` or #9's `main`) |
+|---|---:|---:|---:|
+| 24 GB (whole card) | 0 MiB | 1,821.3 / **47.22** | 1,855 / 47.27 |
+| 16 GB | 6,754 MiB | 1,286.1 / **42.18** | 1,043.5 / 41.75 |
+| 12 GB | 10,850 MiB | 1,073.0 / **37.03** | 701.3 / 35.66 |
+| 8 GB | 14,946 MiB | 898.3 / **25.37** | 708.1 / 24.49 |
+| 8 GB, 4 cores | 14,946 MiB | 899.0 / **20.81** | 757.2 / 20.10 |
+| 6 GB | 16,994 MiB | 222.2 / **16.41** | 388 / 15.7 |
+| 4 GB | 18,428 MiB | 207.3 / **14.14** | (not run) |
+
+From 16 to 8 GB the prompt now reads 20–53% faster and decode is the same or a little faster. At 6 GB the prompt read at 222 tok/s against 388 in the run after #9: that run held the VRAM with an outside process, and on the laptop #17 didn't change the 6 GB prompt (241 against 248), so the method may explain it, but it isn't checked. At 4 GB plug and play turns off the lent chunks (`IK2_LEND_CHUNK=0`) and #17's prefetch doesn't start, so the prompt reads at ~210 tok/s: slower than the original (679), which decodes 2.4× slower (5.8). Magnitude hasn't run: Inkling 2 Mini doesn't seem to be in its catalog.
 
 ## 3. NVIDIA L4 on Colab, shrunk to smaller cards
 
