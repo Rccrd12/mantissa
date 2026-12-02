@@ -28,7 +28,9 @@
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <cublas_v2.h>
-#include <cuda.h>
+#ifndef STRATA_USE_HIP
+#include <cuda.h>   // (the driver API: Vmm below)
+#endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -664,6 +666,23 @@ T* dalloc(size_t n) {
 // (CUDA's virtual memory management, the driver's functions looked up at run time).  The expert cache's slots live in
 // such a range when the cache follows Windows' budget (IK2_VRAM_FOLLOW): the chunks past the slots still in use are
 // given back to the driver and mapped again later at the same addresses, so no pointer to a slot ever changes.
+#ifdef STRATA_USE_HIP
+// The AMD build has no driver entry points to look up: Vmm never opens there, so IK2_VRAM_FOLLOW and IK2_KV_GROW stay
+// off and the cache and the KV keep plain allocations, as before both existed.  Same members as CUDA's, for the callers.
+using CUdeviceptr = unsigned long long;
+using CUmemGenericAllocationHandle = unsigned long long;
+constexpr int CUDA_SUCCESS = 0;
+struct Vmm {
+    bool ok = false;
+    int dev = -1;
+    size_t gran = 0;
+    bool open(int) { return false; }
+    int reserve(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long) { return 1; }
+    int unreserve(CUdeviceptr, size_t) { return 1; }
+    bool map_chunk(CUdeviceptr, size_t, CUmemGenericAllocationHandle&) { return false; }
+    void unmap_chunk(CUdeviceptr, size_t, CUmemGenericAllocationHandle) {}
+};
+#else
 struct Vmm {
     decltype(&::cuMemGetAllocationGranularity) granularity = nullptr;
     decltype(&::cuMemAddressReserve) reserve = nullptr;
@@ -739,6 +758,7 @@ struct Vmm {
         if (unmap(at, bytes) != CUDA_SUCCESS || release(h) != CUDA_SUCCESS) die("VRAM: a chunk of the expert cache not given back");
     }
 };
+#endif
 Vmm g_vmm;
 
 // Y [T][N] (ldy) = X [T][K] FP16 . W [N][K]^T FP16, F32 sums
@@ -2943,7 +2963,7 @@ struct HostExpertPlan {
 HostExpertPlan host_plan;
 
 void prepare_host_experts(Model& model, size_t bytes_needed, int depth) {
-#ifdef IK2_HOST_AVX2
+#if defined(IK2_HOST_AVX2) && (defined(__GNUC__) || defined(__clang__))   // (CMake: GCC / Clang only)
     static int threads = getenv("IK2_DEEP_CPU_THREADS") ? std::max(0, atoi(getenv("IK2_DEEP_CPU_THREADS"))) : 0;
     if (!threads || !__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") ||
         !__builtin_cpu_supports("f16c"))
@@ -6209,7 +6229,11 @@ int main(int argc, char** argv) {
     {
         int nd = 0;
         if (cudaGetDeviceCount(&nd) == cudaSuccess)
+#ifndef STRATA_USE_HIP
             for (int d = 0; d < nd; ++d) cudaInitDevice(d, cudaDeviceLmemResizeToMax, 0);
+#else
+            (void) nd;   // (HIP has no cudaInitDevice; its local memory is not resized per launch)
+#endif
         cudaGetLastError();
     }
     // IK2_BALLAST_MIB (tests): that much of GPU 0's VRAM taken at the start and kept, so a big card acts as a smaller
