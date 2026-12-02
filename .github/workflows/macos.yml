@@ -1,11 +1,30 @@
-# Every push and pull request: the experimental Metal engine (maya-metal, Apple Silicon) built on GitHub's macOS runner
+# The experimental Metal engine (maya-metal, Apple Silicon) built on GitHub's macOS runner
 # and its small tests on the repository's synthetic GLM fixture - no model files. The runner is a virtual Mac: the first
 # step says whether Metal is usable there; without a Metal GPU the GPU tests are skipped (the CPU ones still run).
 name: macos
 
+# Pushes to main, and pull requests that touch what this job builds or tests. A branch with a pull request used to queue
+# two macOS jobs per commit (push and pull_request), and GitHub's macOS runners are short: one of the two was often
+# cancelled with "The job was not acquired by Runner of type hosted", which shows as a red check on code it never ran.
+# The CUDA-only maya-ik2 engine (src/ik2) and the docs aren't part of the Metal build, so they don't start this job.
 on:
   push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "assets/**"
+      - "docs/**"
+      - "bench/inkling2-mini/**"
+      - "src/ik2/**"
+      - ".github/ISSUE_TEMPLATE/**"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "assets/**"
+      - "docs/**"
+      - "bench/inkling2-mini/**"
+      - "src/ik2/**"
+      - ".github/ISSUE_TEMPLATE/**"
   workflow_dispatch:
 
 permissions:
