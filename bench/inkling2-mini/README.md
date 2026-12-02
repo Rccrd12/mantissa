@@ -10,8 +10,8 @@ The machine: a laptop with an RTX 5070 Laptop GPU 8 GB (8,151 MiB, ~7.89 GiB fre
 
 | Component | Version / file |
 |---|---|
-| This fork | `maya-ik2-windows-x64-dev-7aa470a` (the same inference kernels as `main` `9df04d6`), plug and play, `--max-context 131072` |
-| This fork with #17 | branch `perf/prefill-8gb` (`src/ik2/ik2_main.cu`, +52 / −10 lines), plug and play |
+| This fork before #17 | `maya-ik2-windows-x64-dev-7aa470a` (the same inference kernels as `main` `9df04d6`), plug and play, `--max-context 131072` |
+| This fork, `main` with #17 | #17 (`perf/prefill-8gb`, `src/ik2/ik2_main.cu` +52 / −10 lines), merged into `main` as `c2cacf1` on 2026-12-02, plug and play |
 | Original engine | `alesha-pro/maya-inkling-mini` `main` (Maya v1.1.84, `262540e4`), 128K context |
 | llama.cpp | the `llama-server.exe` that ships with Unsloth Studio, `b12858-mix-86f7dbf` (`cuda13-newer`, CUDA graphs, native FP8 and FP4) |
 | Weights | `Inkling-2-Mini-UD-Q4_K_XL.gguf` (16.42 GiB) and `UD-Q3_K_XL` (12.70 GiB), both `inkling2_loop` of 2026-11-25 |
@@ -25,8 +25,8 @@ Two llama.cpp setups:
 
 | Engine and settings | Quant | Context | Decode, 53-token prompt | 5,500 prompt: read | 5,500: decode | 37K prompt: read | 37K: decode | Peak VRAM |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **this fork, `main`, plug and play** | UD-Q4_K_XL | 128K | **39.9** (39.3–40.7) | 742 (7.4 s) | **34.7** (33.0–36.6) | 763 (48.5 s) | **31.4** (31.2–31.5) | 6,982–7,462 MiB |
-| **this fork + #17, plug and play** | UD-Q4_K_XL | 128K | 39.6 (36.0–41.4) | **1,004** (5.1–5.9 s) | 34.5 (34.1–34.9) | **1,066** (33.3–36.7 s) | 30.8 | 6,982–7,462 MiB |
+| **this fork, `main` (with #17), plug and play** | UD-Q4_K_XL | 128K | **39.6** (36.0–41.4) | **1,004** (5.1–5.9 s) | **34.5** (34.1–34.9) | **1,066** (33.3–36.7 s) | **30.8** | 6,982–7,462 MiB |
+| this fork before #17 (`9df04d6`), plug and play | UD-Q4_K_XL | 128K | 39.9 (39.3–40.7) | 742 (7.4 s) | 34.7 (33.0–36.6) | 763 (48.5 s) | 31.4 (31.2–31.5) | 6,982–7,462 MiB |
 | llama.cpp, best, layers 6–13 on GPU | UD-Q3_K_XL | 16K | 22.4 (21.9–23.0) | 1,004 (5.5 s) | 20.1 (18.6–21.6) | | | 7,104 MiB |
 | llama.cpp, best, layers 6–10 on GPU | UD-Q3_K_XL | 128K | 20.1 (19.6–20.5) | 940 (5.9 s) | 19.9 (19.8–19.9) | 962 (38.5 s) | 18.2 | 7,498 MiB |
 | Studio automatic, drafter on | UD-Q3_K_XL | 16K | 14.2 (14.0–14.4) | 496 (11.1 s) | 19.9 (86% of drafts accepted) | | | 5,980 MiB |
@@ -43,7 +43,7 @@ Two llama.cpp setups:
 
 All speeds in tok/s; ranges are the lowest and highest of the runs. At 128K, Studio's `--fit on` keeps only ~4.3–5.4 GiB on the GPU, which is why its automatic settings fall to 7–8 tok/s there.
 
-This fork, `main`, three runs (two for 37K):
+This fork before #17 (`9df04d6`), three runs (two for 37K):
 
 | Prompt | Run 1 | Run 2 | Run 3 | Mean ± SD |
 |---|---:|---:|---:|---:|
@@ -55,9 +55,9 @@ This fork, `main`, three runs (two for 37K):
 
 The `plug and play` line it printed: `14.71 GiB of experts, 6.84 GiB free, host -> GPU 24.4–24.9 GB/s: IK2_BATCH_PREFILL=1 IK2_Q8_UNROLL=1 IK2_DENSE=q8 IK2_ROOM_MIB=auto IK2_GATE_TILE=64 IK2_KV=fp8 --chunk 512 IK2_CPU=1 IK2_CPU_Q8=1 IK2_LAZY_CPU=1 IK2_LAZY_MAX=2 IK2_LAZY_PER=1 IK2_UP_MS=5`.
 
-### What #17 changes
+### What #17 changed
 
-[#17](https://github.com/Rccrd12/maya-inkling-mini/pull/17) (not merged yet) changes three things in the prompt path on cards that use the cache: it drops an allocation `chunk_carve()` didn't need, so a 37K prompt reads in chunks of 3,572 tokens instead of 2,676; it copies the next layer visit's experts while the GPU computes the current one; and during a prompt the cache evicts the experts of layers that run once (0–5, 18–23) before those of the looped layers. The output is the same bit for bit (`IK2_CPU=0`, 64 greedy tokens).
+[#17](https://github.com/Rccrd12/maya-inkling-mini/pull/17) (merged on 2026-12-02) changed three things in the prompt path on cards that use the cache: it drops an allocation `chunk_carve()` didn't need, so a 37K prompt reads in chunks of 3,572 tokens instead of 2,676; it copies the next layer visit's experts while the GPU computes the current one; and during a prompt the cache evicts the experts of layers that run once (0–5, 18–23) before those of the looped layers. The output is the same bit for bit (`IK2_CPU=0`, 64 greedy tokens).
 
 | 8 GB laptop, 128K | `main` `9df04d6` | #17 | Change |
 |---|---:|---:|---:|
@@ -76,8 +76,9 @@ On back-to-back runs Windows sometimes slows the 7 CPU-lane threads on a single 
 
 | Build | Settings | Prompt | Decode | Peak VRAM |
 |---|---|---:|---:|---:|
-| this fork, plug and play | `--model`, `--max-context` | 733–755 (avg 742) | 33.0–36.6 (avg 34.7) | 6,982 MiB |
-| this fork | the 13 hand-picked 8 GB settings, `IK2_AUTO=0` | 748–775 (avg 762) | 36.5–38.0 (avg 37.2) | 6,982 MiB |
+| this fork, `main` (with #17), plug and play | `--model`, `--max-context` | 891–1,085 | 34.1–34.9 | 6,982 MiB |
+| this fork before #17, plug and play | `--model`, `--max-context` | 733–755 (avg 742) | 33.0–36.6 (avg 34.7) | 6,982 MiB |
+| this fork before #17 | the 13 hand-picked 8 GB settings, `IK2_AUTO=0` | 748–775 (avg 762) | 36.5–38.0 (avg 37.2) | 6,982 MiB |
 | alesha-pro/maya-inkling-mini `main`, Maya v1.1.84 (`262540e4`) | upstream build | 811.8 (6.77 s) | 14.10 | 7,446 MiB |
 
 Upstream ran 59.4% of the expert picks on the CPU lane on this laptop.
@@ -85,6 +86,8 @@ Upstream ran 59.4% of the expert picks on the CPU lane on this laptop.
 ### The laptop as a smaller card
 
 Plug and play, 128K context, VRAM taken at start with `IK2_BALLAST_MIB`:
+
+Before #17 (`9df04d6`); the runs with #17 are in the table under [What #17 changed](#what-17-changed) (8 GB: 1,004 / 34.5, ~6 GB: 240.9 / 27.44, 4 GB: 256.9 / 18.41).
 
 | Card | `IK2_BALLAST_MIB` | Free at load | Prompt | Read | Decode |
 |---|---:|---:|---|---:|---:|
@@ -130,7 +133,7 @@ If you find a faster llama.cpp command for an 8 GB card, open an issue with it a
 
 ### Earlier numbers that were wrong
 
-The 2026-12-01 version of this section compared against the Unsloth Studio profile the owner used day to day. It had `--no-op-offload`, which makes llama.cpp do the CPU-side experts' prompt work on the CPU, and small batches (`-b 512 -ub 128`), so it read the 37K prompt in 10 min 20 s (Q3, 60 tok/s) and 4 min 17 s (Q4, 145 tok/s): a measure of that profile, not of llama.cpp, which with the settings above reads it in 38.5 and 42.1 s. That run also gave this fork 59 s (632 tok/s) for the 37K prompt at a 64K context; `main` now takes 48.5 s at 128K. Its other Studio numbers (automatic settings at 64K: 9.6 tok/s with the drafter, 12.3–12.6 without; the LRU cache forced on: 4–5 tok/s) were at a different context and aren't comparable with the table above.
+The 2026-12-01 version of this section compared against the Unsloth Studio profile the owner used day to day. It had `--no-op-offload`, which makes llama.cpp do the CPU-side experts' prompt work on the CPU, and small batches (`-b 512 -ub 128`), so it read the 37K prompt in 10 min 20 s (Q3, 60 tok/s) and 4 min 17 s (Q4, 145 tok/s): a measure of that profile, not of llama.cpp, which with the settings above reads it in 38.5 and 42.1 s. That run also gave this fork 59 s (632 tok/s) for the 37K prompt at a 64K context; `main` now takes 33–37 s at 128K (48.5 s before #17). Its other Studio numbers (automatic settings at 64K: 9.6 tok/s with the drafter, 12.3–12.6 without; the LRU cache forced on: 4–5 tok/s) were at a different context and aren't comparable with the table above.
 
 ## 2. NVIDIA L4 on Colab: four engines
 
