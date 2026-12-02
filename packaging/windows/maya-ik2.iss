@@ -41,6 +41,7 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdi
 [Icons]
 Name: "{group}\Inkling 2 Mini"; Filename: "{app}\START-MAYA-IK2.bat"; WorkingDir: "{app}"; Comment: "Start the server on http://127.0.0.1:18000/v1"
 Name: "{group}\Inkling 2 Mini - check the PC"; Filename: "{cmd}"; Parameters: "/k ""{app}\START-MAYA-IK2.bat"" --check"; WorkingDir: "{app}"
+Name: "{group}\Inkling 2 Mini - speed test"; Filename: "{cmd}"; Parameters: "/k ""{app}\START-MAYA-IK2.bat"" --bench"; WorkingDir: "{app}"; Comment: "A 5,500-token prompt at 131K context and 512 tokens, with a summary to paste into an issue"
 Name: "{group}\Inkling 2 Mini folder"; Filename: "{app}"
 Name: "{group}\Uninstall Inkling 2 Mini"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\Inkling 2 Mini"; Filename: "{app}\START-MAYA-IK2.bat"; WorkingDir: "{app}"; Tasks: desktopicon
@@ -55,6 +56,8 @@ Filename: "{app}\START-MAYA-IK2.bat"; WorkingDir: "{app}"; Description: "Start I
 ; what the first start writes: the tokenizer, the config, Python's caches (the downloaded model in models\ too)
 Type: filesandordirs; Name: "{app}\ik2"
 Type: files; Name: "{app}\maya-ik2.json"
+Type: files; Name: "{app}\prompt-5500.txt"
+Type: files; Name: "{app}\bench-result.txt"
 Type: filesandordirs; Name: "{app}\models"
 Type: filesandordirs; Name: "{app}\serve\__pycache__"
 Type: filesandordirs; Name: "{app}\tools\__pycache__"
