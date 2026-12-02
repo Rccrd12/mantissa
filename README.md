@@ -15,7 +15,7 @@ On the same laptop it's ahead of the best llama.cpp setup found on both counts, 
 <a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF"><b>Weights</b></a>
 </p>
 
-<p align="center"><img src="assets/inkling2-mini-8gb-bench.svg" alt="On an RTX 5070 Laptop 8 GB with a 128K context, maya-inkling-mini decodes Inkling 2 Mini at 34.5 tok/s after a 5,500-token prompt, against 19.9 and 18.3 for llama.cpp with the best expert offload found (Q3 and Q4), 14.1 for the original engine and 7 to 8 for Unsloth Studio automatic settings. It reads a 37K-token prompt in 33 to 37 s, against 38.5 and 42.1 s for tuned llama.cpp and 2 min 05 s for Unsloth Studio automatic settings." width="860"></p>
+<p align="center"><img src="assets/inkling2-mini-8gb-bench.svg" alt="On an RTX 5070 Laptop 8 GB with a 128K context, maya-inkling-mini decodes Inkling 2 Mini at 34 to 40 tok/s after a 5,500-token prompt, against 19.9 and 18.3 for llama.cpp with the best expert offload found (Q3 and Q4), 14.1 for the original engine and 7 to 8 for Unsloth Studio automatic settings. It reads a 37K-token prompt in 33 to 37 s, against 38.5 and 42.1 s for tuned llama.cpp and 2 min 05 s for Unsloth Studio automatic settings." width="860"></p>
 
 ## At a glance: where it wins, where it doesn't, and why
 
@@ -57,7 +57,7 @@ RTX 5070 Laptop 8 GB (PCIe 4.0), Intel Core Ultra 9 285H, 32 GB DDR5, Windows 11
 
 | Engine, 128K context | Quant | Decode, short prompt | 5,500-token prompt: read / decode | 37K-token prompt: read / decode |
 |---|---|---:|---:|---:|
-| **maya-inkling-mini (this fork)**, `main` | UD-Q4_K_XL | **39.6** | **1,004** / **34.5** | **1,066** (33–37 s) / **30.8** |
+| **maya-inkling-mini (this fork)**, `main` | UD-Q4_K_XL | **39.6** | **1,004** / **34–40** | **1,066** (33–37 s) / **30.8** |
 | this fork before [#17](https://github.com/Rccrd12/maya-inkling-mini/pull/17) (`9df04d6`) | UD-Q4_K_XL | 39.9 | 742 / 34.7 | 763 (48.5 s) / 31.4 |
 | llama.cpp, best settings found (experts of layers 6–10 on GPU) | UD-Q3_K_XL | 20.1 | 940 / 19.9 | 962 (38.5 s) / 18.2 |
 | llama.cpp, best settings found (experts of layers 6–9 on GPU) | UD-Q4_K_XL | 17.1 | 851 / 18.3 | 880 (42.1 s) / 16.6 |
@@ -72,7 +72,7 @@ What it says:
 
 * **Decode:** this fork is 1.9–2.3× llama.cpp's best settings at the same 128K context, 1.7–1.8× them at 16K, and about 5× Studio's automatic settings.
 * **Reading prompts:** at the same 128K context this fork reads faster than tuned llama.cpp: 1,007–1,113 tok/s on the 37K prompt against 880–962, and 1,004 against 851–940 on the 5,500-token one. That's since [#17](https://github.com/Rccrd12/maya-inkling-mini/pull/17) (three changes to the prompt path, same tokens bit for bit, merged on 2026-12-02); before it this fork read at 742–763 and llama.cpp was faster. With a 16K context llama.cpp Q3 reads the 5,500-token prompt at 1,004 tok/s too: a tie.
-* **How much a single run says:** runs of this fork gave 36.0–41.4 tok/s on the short prompt and 34.1–34.9 after the 5,500-token one (33.0–36.6 in the runs before #17). Read every laptop number as a range.
+* **How much a single run says:** runs of this fork gave 36.0–41.4 tok/s on the short prompt and 34.1–40.2 after the 5,500-token one, over the report's runs and a [second A/B](bench/inkling2-mini/README.md#a-second-ab-on-the-laptop) (33.0–37.7 before #17). In daily use in Lumo, for example, a 5,264-token question was read in 6 s and answered at 40 tok/s. Read every laptop number as a range.
 
 An earlier version of this README compared against my day-to-day Unsloth Studio profile, which had `--no-op-offload` (the CPU experts' prompt work done on the CPU) and small batches (`-b 512 -ub 128`): it read the 37K prompt in 4 to 10 minutes. That said more about the profile than about llama.cpp, so those numbers are gone; they're kept, with the reason, in the [bench notes](bench/inkling2-mini/README.md#1-rtx-5070-laptop-8-gb-engines-side-by-side).
 
@@ -80,7 +80,7 @@ And with the 5,500-token prompt and a 128K context, against the engine this fork
 
 | Engine | Settings | Prompt | Decode |
 |---|---|---:|---:|
-| **maya-inkling-mini (this fork)**, `main` | `--model` and `--max-context` only | 891–1,085 tok/s | 34.1–34.9 tok/s |
+| **maya-inkling-mini (this fork)**, `main` | `--model` and `--max-context` only | 891–1,085 tok/s | 34.1–40.2 tok/s |
 | this fork before #17 | `--model` and `--max-context` only | 733–755 tok/s | 33.0–36.6 tok/s |
 | this fork before #17 | the 13 hand-picked 8 GB settings, `IK2_AUTO=0` | 748–775 tok/s | 36.5–38.0 tok/s |
 | [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini) `main` (Maya v1.1.84) | upstream build on the same laptop | 812 tok/s | 14.1 tok/s |
@@ -91,7 +91,7 @@ The same laptop made to act as a smaller card (VRAM taken at start with `IK2_BAL
 
 | Card | Free VRAM at load | `main`: prompt / decode | Before #17: prompt / decode |
 |---|---:|---:|---:|
-| 8 GB (the laptop as it is) | 6.84 GiB | 1,004 / 34.5 tok/s | 742 / 34.7 tok/s |
+| 8 GB (the laptop as it is) | 6.84 GiB | 1,004 / 34–40 tok/s | 742 / 33–38 tok/s |
 | ~6 GB | ~5.3 GiB | 241 / 27.4 tok/s | 248 / 26.1 tok/s |
 | ~5 GB | 4.84 GiB | not run | 236 / 22.6 tok/s |
 | 4 GB | ~3.6 GiB | 269–288 / 19.8–21.8 tok/s ³ | 269–288 / 20.1–23.3 tok/s ³ |
