@@ -3,7 +3,8 @@
 # START-MAYA-IK2.bat, as a zip and as a per-user installer (Inno Setup) - a tester needs only the NVIDIA driver (580 or newer: CUDA 13), no CUDA toolkit or Visual
 # Studio.  packaging/windows/ has the scripts.
 #
-# A tag v* builds it and makes a DRAFT release with the zip: a maintainer reads it and presses Publish.  A pull request
+# A tag v* builds it and makes a DRAFT release with the zip: a maintainer reads it and presses Publish.  "Run workflow"
+# with release_tag does the same without pushing a tag first (the tag is made at the commit when the draft is published).  A pull request
 # that changes the packaging, or "Run workflow" by hand, builds the same zip as an Actions artifact only.
 name: windows-release
 
@@ -19,12 +20,17 @@ on:
       cuda:
         description: "CUDA release (developer.download.nvidia.com/compute/cuda/redist/redistrib_<version>.json)"
         default: "13.5.0"
+      release_tag:
+        description: "A tag (e.g. v1.1.70-win1): also make a DRAFT release with that tag at this commit; empty: the artifact only"
+        default: ""
 
 permissions:
   contents: read
 
 env:
   CUDA_VERSION: ${{ github.event.inputs.cuda || '13.5.0' }}
+  # the release's tag: a pushed tag v*, or "Run workflow" with release_tag (the tag is made when the draft is published)
+  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.release_tag || '' }}
   CUDA_ARCHS: "80-real;86-real;89-real;120"
 
 jobs:
@@ -63,7 +69,7 @@ jobs:
       - name: The release's name
         id: name
         run: |
-          if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}" } else { $v = "dev-$("${{ github.sha }}".Substring(0, 7))" }
+          if ("$env:RELEASE_TAG" -ne "") { $v = "$env:RELEASE_TAG" } else { $v = "dev-$("${{ github.sha }}".Substring(0, 7))" }
           "version=$v" >> $env:GITHUB_OUTPUT
       - name: Package the zip
         run: python packaging/windows/package.py --exe build/maya-ik2.exe --cuda "$env:RUNNER_TEMP\cuda" --version "${{ steps.name.outputs.version }}" --out dist
@@ -111,7 +117,7 @@ jobs:
           compression-level: 0
 
   release:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || github.event.inputs.release_tag != ''
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -131,11 +137,11 @@ jobs:
 
           **You need:** an NVIDIA RTX 30 / 40 / 50 series GPU (or A100 / L4) with 8 GB of VRAM or more, NVIDIA driver **580 or newer**, ~16 GB of free RAM on cards under 24 GB, and ~20 GB of disk for the model.
 
-          1. Download and run \`maya-ik2-windows-x64-${GITHUB_REF_NAME}-setup.exe\` (per-user, no admin), or download the \`.zip\` and extract it to a folder.
+          1. Download and run \`maya-ik2-windows-x64-${RELEASE_TAG}-setup.exe\` (per-user, no admin), or download the \`.zip\` and extract it to a folder.
           2. Start **Inkling 2 Mini** from the Start menu (or double-click \`START-MAYA-IK2.bat\` in the zip's folder). The first start checks the PC and asks before downloading the model (17.6 GB from Hugging Face).
           3. Talk to \`http://127.0.0.1:18000/v1\` with any OpenAI or Anthropic client, model \`inkling-2-mini\`.
 
           \`START-MAYA-IK2.bat --model D:\\path\\Inkling-2-Mini-UD-Q4_K_XL.gguf\` uses a copy you already have; \`--help\` lists the options. Built with CUDA ${CUDA_VERSION} for sm_80, 86, 89 and 120 by the [windows-release workflow](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
           EOF
-          gh release create "$GITHUB_REF_NAME" dist/*.exe dist/*.zip dist/*.sha256 --repo "$GITHUB_REPOSITORY" \
-            --draft --title "maya-ik2 $GITHUB_REF_NAME for Windows" --notes-file notes.md
+          gh release create "$RELEASE_TAG" dist/*.exe dist/*.zip dist/*.sha256 --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --draft --title "maya-ik2 $RELEASE_TAG for Windows" --notes-file notes.md

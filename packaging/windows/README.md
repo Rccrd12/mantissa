@@ -17,5 +17,6 @@ double-clicks `START-MAYA-IK2.bat`.
 ## A release
 
 Push a tag `v*` (for example `v1.1.70-win1`). The workflow builds the zip and the `-setup.exe` and makes a **draft** release
-with them and their `.sha256`; read it and press Publish. A pull request that changes these files, or "Run workflow" on the Actions
-page, builds the same zip as an artifact only.
+with them and their `.sha256`; read it and press Publish. Or, without pushing a tag: "Run workflow" on the Actions page with `release_tag` set does the
+same (the tag is made at that commit when the draft is published). A pull request that changes these files, or "Run
+workflow" with `release_tag` empty, builds the same files as an artifact only.
