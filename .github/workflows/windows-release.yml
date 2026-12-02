@@ -1,6 +1,6 @@
 # The prebuilt Windows zip of maya-ik2 (Inkling 2 Mini): maya-ik2.exe for sm_80 / 86 / 89 / 120 (A100, RTX 30, RTX 40
 # and L4, RTX 50; PTX for 120 so newer cards can JIT it), the cuBLAS DLLs it loads, a Python of its own with the server,
-# and START-MAYA-IK2.bat - a tester needs only the NVIDIA driver (580 or newer: CUDA 13), no CUDA toolkit or Visual
+# START-MAYA-IK2.bat, as a zip and as a per-user installer (Inno Setup) - a tester needs only the NVIDIA driver (580 or newer: CUDA 13), no CUDA toolkit or Visual
 # Studio.  packaging/windows/ has the scripts.
 #
 # A tag v* builds it and makes a DRAFT release with the zip: a maintainer reads it and presses Publish.  A pull request
@@ -67,6 +67,17 @@ jobs:
           "version=$v" >> $env:GITHUB_OUTPUT
       - name: Package the zip
         run: python packaging/windows/package.py --exe build/maya-ik2.exe --cuda "$env:RUNNER_TEMP\cuda" --version "${{ steps.name.outputs.version }}" --out dist
+      - name: The installer (Inno Setup)
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          $v = "${{ steps.name.outputs.version }}"
+          & $iscc /Q "/DAppVersion=$v" "/DSourceDir=$PWD\dist\maya-ik2-windows-x64-$v" "/DOutputDir=$PWD\dist" packaging\windows\maya-ik2.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          $exe = "dist\maya-ik2-windows-x64-$v-setup.exe"
+          $h = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$h  maya-ik2-windows-x64-$v-setup.exe" | Out-File -Encoding ascii "$exe.sha256"
+          Write-Host "${exe}: $([math]::Round((Get-Item $exe).Length / 1MB)) MiB, sha256 $h"
       # what a tester's PC runs, on a runner without a GPU: the exe loads its DLLs (it stops at the argument, before
       # CUDA), and the bundled Python starts the server's code and the starter
       - name: Smoke test the zip's contents
@@ -81,12 +92,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "maya_start.py --help failed" }
           & "$d\python\python.exe" -c "import numpy, jinja2, regex, yaml, PIL, psutil, jsonschema, huggingface_hub; import sys; sys.path.insert(0, r'$d\tools'); import strata_tokenizer, gguf_reader; print('imports ok')"
           if ($LASTEXITCODE -ne 0) { throw "the bundled Python is missing a package" }
+          # the installer, silently into a temporary folder: the same files where the shortcuts point
+          $setup = Start-Process "dist\maya-ik2-windows-x64-${{ steps.name.outputs.version }}-setup.exe" -Wait -PassThru `
+            -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$env:RUNNER_TEMP\ik2-installed"
+          if ($setup.ExitCode -ne 0) { throw "the installer exited with $($setup.ExitCode)" }
+          $out = & "$env:RUNNER_TEMP\ik2-installed\bin\maya-ik2.exe" --help 2>&1 | Out-String
+          if ($out -notmatch "unknown argument") { throw "the installed maya-ik2.exe did not start" }
+          Write-Host "installer: ok"
       - uses: actions/upload-artifact@v4
         with:
           name: maya-ik2-windows-x64-${{ steps.name.outputs.version }}
           path: |
             dist/*.zip
-            dist/*.zip.sha256
+            dist/*.exe
+            dist/*.sha256
           retention-days: 14
           compression-level: 0
 
@@ -111,11 +130,11 @@ jobs:
 
           **You need:** an NVIDIA RTX 30 / 40 / 50 series GPU (or A100 / L4) with 8 GB of VRAM or more, NVIDIA driver **580 or newer**, ~16 GB of free RAM on cards under 24 GB, and ~20 GB of disk for the model.
 
-          1. Download \`maya-ik2-windows-x64-${GITHUB_REF_NAME}.zip\` and extract it to a folder.
-          2. Double-click \`START-MAYA-IK2.bat\`. The first start checks the PC and asks before downloading the model (17.6 GB from Hugging Face).
+          1. Download and run \`maya-ik2-windows-x64-${GITHUB_REF_NAME}-setup.exe\` (per-user, no admin), or download the \`.zip\` and extract it to a folder.
+          2. Start **Inkling 2 Mini** from the Start menu (or double-click \`START-MAYA-IK2.bat\` in the zip's folder). The first start checks the PC and asks before downloading the model (17.6 GB from Hugging Face).
           3. Talk to \`http://127.0.0.1:18000/v1\` with any OpenAI or Anthropic client, model \`inkling-2-mini\`.
 
           \`START-MAYA-IK2.bat --model D:\\path\\Inkling-2-Mini-UD-Q4_K_XL.gguf\` uses a copy you already have; \`--help\` lists the options. Built with CUDA ${CUDA_VERSION} for sm_80, 86, 89 and 120 by the [windows-release workflow](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
           EOF
-          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.zip.sha256 --repo "$GITHUB_REPOSITORY" \
+          gh release create "$GITHUB_REF_NAME" dist/*.exe dist/*.zip dist/*.sha256 --repo "$GITHUB_REPOSITORY" \
             --draft --title "maya-ik2 $GITHUB_REF_NAME for Windows" --notes-file notes.md

@@ -41,8 +41,9 @@ What you need: an NVIDIA GPU of the RTX 30, 40 or 50 series (or an A100 / L4), w
 the NVIDIA driver 580 or newer, and ~16 GB of free RAM on cards under 24 GB (the model's experts stay in RAM).
 No CUDA toolkit, Visual Studio or Python to install: they are in this folder.
 
-1. Extract the whole zip into a folder (on an SSD, with ~20 GB free for the model).
-2. Double-click START-MAYA-IK2.bat. The first start checks the PC, asks before downloading the model
+1. Run the -setup.exe (it installs into %LOCALAPPDATA%\\Programs\\Inkling 2 Mini, no admin needed), or extract
+   the whole zip into a folder - on an SSD, with ~20 GB free for the model either way.
+2. Start "Inkling 2 Mini" from the Start menu, or double-click START-MAYA-IK2.bat. The first start checks the PC, asks before downloading the model
    (Inkling-2-Mini-UD-Q4_K_XL.gguf, 17.6 GB, from huggingface.co/unsloth/Inkling-2-Mini-GGUF) into models\\,
    and writes the tokenizer next to it.
 3. When it says it is ready, talk to http://127.0.0.1:18000/v1 with any OpenAI or Anthropic client,

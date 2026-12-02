@@ -11,9 +11,11 @@ double-clicks `START-MAYA-IK2.bat`.
   disk; asks before downloading `Inkling-2-Mini-UD-Q4_K_XL.gguf` into `models\`; writes the tokenizer; starts
   `serve/server.py` on `http://127.0.0.1:18000/v1` with the model and the context only (plug and play picks the rest).
   `--model <path>` uses a GGUF already on the PC.
+* `maya-ik2.iss`: the same folder as a per-user installer (Inno Setup 6, no admin): `%LOCALAPPDATA%\Programs\Inkling 2 Mini`,
+  a Start menu entry that runs the starter, an optional desktop shortcut; uninstalling removes the downloaded model too.
 
 ## A release
 
-Push a tag `v*` (for example `v1.1.70-win1`). The workflow builds the zip and makes a **draft** release with it and
-its `.sha256`; read it and press Publish. A pull request that changes these files, or "Run workflow" on the Actions
+Push a tag `v*` (for example `v1.1.70-win1`). The workflow builds the zip and the `-setup.exe` and makes a **draft** release
+with them and their `.sha256`; read it and press Publish. A pull request that changes these files, or "Run workflow" on the Actions
 page, builds the same zip as an artifact only.
