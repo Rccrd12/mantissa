@@ -4,7 +4,7 @@
 
 <p align="center">
 A fork of the <a href="https://github.com/alesha-pro/maya-inkling-mini">maya-ik2</a> engine (<a href="https://github.com/mw00/project-maya">Project Maya</a>) for <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini">Thinking Machines' Inkling 2 Mini</a>, tuned for GPUs that can't hold the whole model.<br>
-On the same laptop that's 2–3× llama.cpp's decode (about 1.8× the best llama.cpp settings measured so far), a 37K-token prompt read in about a minute instead of 3.7 minutes or more, up to 128K context on 8 GB, and a start on 4 GB. Measured on two machines so far: numbers from other cards are very welcome.
+On the same laptop that's 2–3× llama.cpp's decode (about 1.8× the best llama.cpp settings measured so far), a 37K-token prompt read in about a minute, up to 128K context on 8 GB, and a start on 4 GB. Measured on two machines so far: numbers from other cards are very welcome.
 </p>
 
 <p align="center">
@@ -15,13 +15,13 @@ On the same laptop that's 2–3× llama.cpp's decode (about 1.8× the best llama
 <a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF"><b>Weights</b></a>
 </p>
 
-<p align="center"><img src="assets/inkling2-mini-8gb-bench.svg" alt="On an RTX 5070 Laptop 8 GB, maya-inkling-mini decodes Inkling 2 Mini at 34 to 38 tok/s against 12 to 21 tok/s for llama.cpp and Unsloth Studio, and reads a 37K-token prompt in 59 seconds against 3.7 to 10.3 minutes." width="860"></p>
+<p align="center"><img src="assets/inkling2-mini-8gb-bench.svg" alt="On an RTX 5070 Laptop 8 GB, maya-inkling-mini decodes Inkling 2 Mini at 34 to 38 tok/s; llama.cpp in Unsloth Studio at 12 to 21 tok/s depending on quant and settings (being re-measured)." width="860"></p>
 
 ## At a glance: where it wins, where it doesn't, and why
 
 | Where | Result | Why |
 |---|---|---|
-| **8 GB laptop, same file as llama.cpp** | 34–38 tok/s against 12–21; a 37K-token prompt in 59 s against 3 min 41 s or more | The experts stay in RAM with a VRAM cache of the ones in use; the experts that miss it are computed on the CPU instead of being copied over PCIe; a whole token is one CUDA graph; long prompts are read in 4K-token chunks |
+| **8 GB laptop, same file as llama.cpp** | Decode 34–38 tok/s against 12–21 (the Unsloth Studio numbers are being re-measured); a 37K-token prompt in 59 s | The experts stay in RAM with a VRAM cache of the ones in use; the experts that miss it are computed on the CPU instead of being copied over PCIe; a whole token is one CUDA graph; long prompts are read in 4K-token chunks |
 | **16 and 12 GB, same file** (L4) | The fastest of the engines measured: 41.8 and 35.7 tok/s, 1.5–1.6× Strata on the same file | Same mechanism: the cache holds most of what the text uses, the CPU computes the rest at the same time |
 | **24 GB** | A tie with the original engine (47.3 against 46.7) | Nothing new here: every expert fits in VRAM, upstream's path |
 | **8 and 6 GB against Strata's own packs** | A tie at 8 GB (24.5 against 24.8); Strata is faster at 6 GB (17.0 against 15.7) and with 4 CPU cores | Strata's SQ-10 pack is a different, smaller quantization (10.5 GB against 17.6), so less of it has to live outside the card |
@@ -57,12 +57,12 @@ RTX 5070 Laptop 8 GB, Intel Core Ultra 9 285H, 32 GB DDR5, Windows 11. Inkling 2
 | Engine | Quant | Decode, short prompt | Read a 37K-token prompt | Decode after it |
 |---|---|---:|---:|---:|
 | **maya-inkling-mini (this fork)**, 64K context | UD-Q4_K_XL | **34–38 tok/s** | **59 s** (632 tok/s) | **32 tok/s** |
-| Unsloth Studio 0.1.926 (llama.cpp b12858), my saved `-ot` offload settings ¹ | UD-Q3_K_XL | 19–21 tok/s | 10 min 20 s (60 tok/s) | 17 tok/s |
-| Unsloth Studio, the same settings, flash-attn on, 40K context | UD-Q4_K_XL | 14–17 tok/s | 4 min 17 s (145 tok/s) | 18 tok/s |
-| Unsloth Studio, automatic settings (DSpark drafter on) | UD-Q4_K_XL | 9.6 tok/s | 3 min 41 s (169 tok/s) | 9.6 tok/s |
+| Unsloth Studio 0.1.926 (llama.cpp b12858), my saved `-ot` offload settings | UD-Q3_K_XL | 19–21 tok/s | being re-measured | being re-measured |
+| Unsloth Studio, the same settings, flash-attn on, 40K context | UD-Q4_K_XL | 14–17 tok/s | being re-measured | being re-measured |
+| Unsloth Studio, automatic settings (DSpark drafter on) | UD-Q4_K_XL | 9.6 tok/s | being re-measured | being re-measured |
 | Unsloth Studio, automatic settings, drafter off | UD-Q4_K_XL | 12.3–12.6 tok/s | not measured | not measured |
 
-¹ These settings include `--no-op-offload`, which makes llama.cpp read the prompt for the CPU-side experts on the CPU: that's most of why this row needs 10 minutes for the long prompt. Fairer comparison for prompt reading: the automatic settings, 3 min 41 s.
+The Unsloth Studio prompt-reading numbers measured on 2026-12-01 (60–169 tok/s on the long prompt) don't match what the same machine gets in daily use (600–700 tok/s with UD-Q3_K_XL and a 64K context), so they're left out, and every Unsloth Studio row, decode included, will be measured again.
 
 And with a 5,500-token prompt and a 131K context, against the engine this fork comes from:
 

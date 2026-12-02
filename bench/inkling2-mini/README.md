@@ -8,6 +8,8 @@ Every number here was measured on 2026-12-01 with Unsloth's `Inkling-2-Mini-UD-Q
 
 The machine: a laptop with an RTX 5070 Laptop GPU 8 GB (PCIe 4.0), Intel Core Ultra 9 285H (6 P + 8 E + 2 LP-E cores, no SMT), 32 GB DDR5, Windows 11, CUDA 13.5.
 
+> **Being re-measured.** The Unsloth Studio rows below, the prompt-reading ones above all (60–181 tok/s), don't match what the same laptop gets in daily use: 600–700 tok/s reading with UD-Q3_K_XL and a 64K context. They stay here as the record of that run, but the main README no longer uses their prompt numbers until the comparison is run again.
+
 Prompts: a short chat prompt, and 37K tokens of real source code (the Lumo app) as one user message. Answers of 512 tokens, temperature 0. Each engine got the same GGUF file except the Q3 row.
 
 | Engine | Quant | Context | Decode, short prompt | Read 37K tokens | Decode after it |
