@@ -37,8 +37,9 @@ SKIP = shutil.ignore_patterns("test_*.py", "__pycache__", "*.pyc", "fake_*.py", 
 README = """Inkling 2 Mini (maya-ik2) for Windows - prebuilt
 ===============================================
 
-What you need: an NVIDIA GPU of the RTX 30, 40 or 50 series (or an A100 / L4), with 8 GB of VRAM or more,
-the NVIDIA driver 580 or newer, and ~16 GB of free RAM on cards under 24 GB (the model's experts stay in RAM).
+What you need: an NVIDIA GPU of the RTX 30, 40 or 50 series (or an A100 / L4) with 4 GB of VRAM or more
+(8 GB for ~35-40 tok/s), the NVIDIA driver 580 or newer, and on cards under 24 GB a PC with 24 GB of RAM or more
+(32 GB is comfortable): the model's experts that don't fit in VRAM stay in RAM, ~15 GiB of it.
 No CUDA toolkit, Visual Studio or Python to install: they are in this folder.
 
 1. Run the -setup.exe (it installs into %LOCALAPPDATA%\\Programs\\Inkling 2 Mini, no admin needed), or extract
