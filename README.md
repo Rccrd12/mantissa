@@ -1,10 +1,10 @@
 <h1 align="center">maya-inkling-mini</h1>
 
-<p align="center"><b>Inkling 2 Mini at 35–40 tok/s on an 8 GB laptop GPU, with a 128K context. Plug and play: give it the model and a context size, and it picks the rest.</b></p>
+<p align="center"><b>Inkling 2 Mini at 35–40 tok/s on an 8 GB laptop GPU with a 128K context, about twice the best llama.cpp setup. Plug and play: give it the model and a context size, and it picks the rest.</b></p>
 
 <p align="center">
 A fork of the <a href="https://github.com/alesha-pro/maya-inkling-mini">maya-ik2</a> engine (<a href="https://github.com/mw00/project-maya">Project Maya</a>) for <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini">Thinking Machines' Inkling 2 Mini</a>, tuned for GPUs that can't hold the whole model.<br>
-On the same laptop that's about twice the decode speed of llama.cpp with the best expert offload found (1.9–2.3×), and long prompts read a little faster too: 33–37 s for a 37K-token prompt against 38.5–42 s. Up to 128K context on 8 GB, and a start on 4 GB. Measured on two machines so far: numbers from other cards are very welcome.
+On the same laptop it's ahead of the best llama.cpp setup found on both counts, with no hand tuning: about twice the decode speed (1.9–2.3×), and faster on long prompts too (a 37K-token prompt in 33–37 s against 38.5–42 s). Up to 128K context on 8 GB, and still 20+ tok/s with the laptop limited to 4 GB of VRAM. Measured on two machines so far: numbers from other cards are very welcome.
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@ On the same laptop that's about twice the decode speed of llama.cpp with the bes
 | Where | Result | Why |
 |---|---|---|
 | **8 GB laptop, decode, 128K context** | 35–40 tok/s against 17–20 for llama.cpp with the best expert offload found (Q3 or Q4) and 7–8 for Unsloth Studio's automatic settings | The experts stay in RAM with a VRAM cache of the ones in use; the experts that miss it are computed on the CPU instead of being copied over PCIe; a whole token is one CUDA graph |
-| **8 GB laptop, reading a long prompt** | A little faster than tuned llama.cpp: a 37K-token prompt in 33–37 s against 38.5 s (Q3) and 42.1 s (Q4). Before [#17](https://github.com/Rccrd12/maya-inkling-mini/pull/17) (2026-12-02) it took 48.5 s and llama.cpp was faster | Big lent chunks; the next layer's experts are copied while the GPU computes the current one; during a prompt the cache keeps the looped layers' experts first |
+| **8 GB laptop, reading a long prompt** | Faster than tuned llama.cpp: a 37K-token prompt in 33–37 s against 38.5 s (Q3) and 42.1 s (Q4). Before [#17](https://github.com/Rccrd12/maya-inkling-mini/pull/17) (2026-12-02) it took 48.5 s and llama.cpp was faster | Big lent chunks; the next layer's experts are copied while the GPU computes the current one; during a prompt the cache keeps the looped layers' experts first |
 | **16 and 12 GB, same file** (L4) | The fastest of the engines measured: 41.8 and 35.7 tok/s, 1.5–1.6× Strata on the same file | Same mechanism: the cache holds most of what the text uses, the CPU computes the rest at the same time |
 | **24 GB** | A tie with the original engine (47.3 against 46.7) | Nothing new here: every expert fits in VRAM, upstream's path |
 | **8 and 6 GB against Strata's own packs** | A tie at 8 GB (24.5 against 24.8); Strata is faster at 6 GB (17.0 against 15.7) and with 4 CPU cores | Strata's SQ-10 pack is a different, smaller quantization (10.5 GB against 17.6), so less of it has to live outside the card |
@@ -71,7 +71,7 @@ With a 16K context llama.cpp fits more experts on the card: the best settings de
 What it says:
 
 * **Decode:** this fork is 1.9–2.3× llama.cpp's best settings at the same 128K context, 1.7–1.8× them at 16K, and about 5× Studio's automatic settings.
-* **Reading prompts:** at the same 128K context this fork reads a little faster than tuned llama.cpp: 1,007–1,113 tok/s on the 37K prompt against 880–962, and 1,004 against 851–940 on the 5,500-token one. That's since [#17](https://github.com/Rccrd12/maya-inkling-mini/pull/17) (three changes to the prompt path, same tokens bit for bit, merged on 2026-12-02); before it this fork read at 742–763 and llama.cpp was faster. With a 16K context llama.cpp Q3 reads the 5,500-token prompt at 1,004 tok/s too: a tie.
+* **Reading prompts:** at the same 128K context this fork reads faster than tuned llama.cpp: 1,007–1,113 tok/s on the 37K prompt against 880–962, and 1,004 against 851–940 on the 5,500-token one. That's since [#17](https://github.com/Rccrd12/maya-inkling-mini/pull/17) (three changes to the prompt path, same tokens bit for bit, merged on 2026-12-02); before it this fork read at 742–763 and llama.cpp was faster. With a 16K context llama.cpp Q3 reads the 5,500-token prompt at 1,004 tok/s too: a tie.
 * **How much a single run says:** runs of this fork gave 36.0–41.4 tok/s on the short prompt and 34.1–34.9 after the 5,500-token one (33.0–36.6 in the runs before #17). Read every laptop number as a range.
 
 An earlier version of this README compared against my day-to-day Unsloth Studio profile, which had `--no-op-offload` (the CPU experts' prompt work done on the CPU) and small batches (`-b 512 -ub 128`): it read the 37K prompt in 4 to 10 minutes. That said more about the profile than about llama.cpp, so those numbers are gone; they're kept, with the reason, in the [bench notes](bench/inkling2-mini/README.md#1-rtx-5070-laptop-8-gb-engines-side-by-side).
