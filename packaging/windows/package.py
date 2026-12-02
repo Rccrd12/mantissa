@@ -54,6 +54,8 @@ Options (START-MAYA-IK2.bat --help):
   --context 131072                                 the longest conversation in tokens (default 65536)
   --port 18000                                     another port
   --check                                          only check the PC
+  --bench                                          a speed test (5,500-token prompt, 131K context, 512 tokens)
+                                                   and a summary to paste into an issue (bench-result.txt)
 
 At start the engine prints what it picked for this GPU ("plug and play ..."). If it stops with "not enough free
 RAM", close other programs and start again.
@@ -120,6 +122,7 @@ def main() -> int:
         shutil.copy2(REPO / f, dist / f)
     (dist / "docs").mkdir()
     shutil.copytree(REPO / "docs" / "inkling2-mini", dist / "docs" / "inkling2-mini")
+    shutil.copy2(REPO / "docs" / "SETTINGS.md", dist / "docs" / "SETTINGS.md")   # (every setting; --bench's prompt)
     shutil.copy2(HERE / "maya_start.py", dist / "maya_start.py")
     bat = (HERE / "START-MAYA-IK2.bat").read_text(encoding="utf-8")
     (dist / "START-MAYA-IK2.bat").write_bytes(bat.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii"))
@@ -147,6 +150,7 @@ def main() -> int:
 
     commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPO, capture_output=True,
                             text=True).stdout.strip() or "unknown"
+    (dist / "RELEASE").write_text(f"{a.version} (commit {commit})\n", encoding="utf-8")
     cuda_ver = (cuda / "version.json").read_text(encoding="utf-8") if (cuda / "version.json").exists() else ""
     cuda_ver = cuda_ver.split('"cuda": "')[-1].split('"')[0] if cuda_ver else "(unknown version)"
     (dist / "README-WINDOWS.txt").write_text(README.format(commit=commit).replace("\n", "\r\n"), encoding="utf-8")

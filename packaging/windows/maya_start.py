@@ -9,12 +9,16 @@ http://127.0.0.1:18000/v1 (model "inkling-2-mini").
     START-MAYA-IK2.bat --model D:\\x.gguf        a Inkling-2-Mini-UD-Q4_K_XL.gguf you already have
     START-MAYA-IK2.bat --context 131072          the longest context (default 65536)
     START-MAYA-IK2.bat --check                   only check the PC
+    START-MAYA-IK2.bat --bench                   the speed test of bench/inkling2-mini/README.md (5,500-token prompt,
+                                                 131K context, 512 tokens): a summary to paste into an issue
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -141,6 +145,70 @@ def tokenizer(model: Path) -> Path:
     return tok / "tokenizer"
 
 
+def cpu_name() -> str:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+            return str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip()
+    except (ImportError, OSError):
+        return platform.processor() or "unknown"
+
+
+def bench(model: Path, tok: Path) -> int:
+    """bench/inkling2-mini/README.md section 4 with this folder's engine: the first 5,500 tokens of docs/SETTINGS.md,
+    a 131,072 context, 512 tokens generated; then the lines a report needs, in bench-result.txt too."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import strata_tokenizer
+    text = (ROOT / "docs" / "SETTINGS.md").read_text(encoding="utf-8")[:40000]
+    ids = strata_tokenizer.Tokenizer.from_dir(tok).encode(text)[:5500]
+    prompt = ROOT / "prompt-5500.txt"
+    prompt.write_text(",".join(map(str, ids)), encoding="utf-8")
+    cmd = [str(ROOT / "bin" / "maya-ik2.exe"), "--model", str(model), "--max-context", "131072",
+           "--tokens", "@" + str(prompt), "--gen", "512"]
+    say(f"  Speed test: a {len(ids)}-token prompt, 131072 context, 512 tokens (a few minutes; close other GPU programs)")
+    say()
+    keep: list[str] = []
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                         errors="replace", cwd=ROOT)
+    assert p.stdout is not None
+    for line in p.stdout:
+        line = line.rstrip()
+        say("    " + line)
+        if re.match(r"(plug and play|prompt: |generation: |host RAM|experts .* free:|maya-ik2: (not enough|error))", line) \
+                or "plug and play" in line:
+            keep.append(line)
+    rc = p.wait()
+    g = (gpus() or [{}])[0]
+    try:
+        import psutil
+        ram = f"{psutil.virtual_memory().total / GiB:.1f} GiB"
+    except ImportError:
+        ram = "unknown"
+    release = (ROOT / "RELEASE").read_text(encoding="utf-8").strip() if (ROOT / "RELEASE").exists() else "unknown"
+    report = "\n".join([
+        "### maya-ik2 speed test (prebuilt Windows zip)",
+        "",
+        f"- GPU: {g.get('name', 'unknown')}, {g.get('vram_gib', 0):.1f} GiB VRAM, driver {g.get('driver', 'unknown')}",
+        f"- CPU: {cpu_name()}",
+        f"- RAM: {ram}",
+        f"- OS: {platform.platform()}",
+        f"- Build: {release}",
+        f"- Model: {model.name}, prompt {len(ids)} tokens (docs/SETTINGS.md), --max-context 131072, --gen 512",
+        "",
+        "```",
+        *keep,
+        "```",
+    ]) + "\n"
+    (ROOT / "bench-result.txt").write_text(report, encoding="utf-8")
+    say()
+    say("  ---- paste this into the issue (also in bench-result.txt) ----")
+    say()
+    say(report)
+    if rc != 0:
+        say(f"  The engine exited with {rc}: please include the lines above it too.")
+    return rc
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="START-MAYA-IK2.bat", description="Inkling 2 Mini on this PC's NVIDIA GPU")
     ap.add_argument("--model", help=f"an {FILE} you already have (default: models\\{FILE}, downloaded on first start)")
@@ -150,13 +218,17 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=18000)
     ap.add_argument("--yes", action="store_true", help="download the model without asking")
     ap.add_argument("--check", action="store_true", help="only check the PC")
+    ap.add_argument("--bench", action="store_true", help="the speed test (5,500-token prompt, 131K context, 512 "
+                                                         "tokens) and a summary to paste into an issue")
     a, extra = ap.parse_known_args()
     os.chdir(ROOT)
     say("Inkling 2 Mini (maya-ik2) for Windows")
     say()
     model_dir = ROOT / "models"
     model = Path(a.model or os.environ.get("MAYA_MODEL") or model_dir / FILE)
-    ok, _ = check_pc(model.parent if a.model else model_dir, not model.exists())
+    if a.model and not model.exists():
+        return fail(f"{model} does not exist: check the path.")
+    ok, _ = check_pc(model_dir, not model.exists())
     if not ok:
         return 1
     if a.check:
@@ -171,6 +243,8 @@ def main() -> int:
             return 1
         model = got
     tok = tokenizer(model)
+    if a.bench:
+        return bench(model, tok)
     cfg = {
         "exe": str(ROOT / "bin" / "maya-ik2.exe"),
         "args": ["--model", str(model), "--max-context", str(a.context)],
