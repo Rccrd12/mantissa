@@ -213,6 +213,33 @@ int physical_core_count() {
     return (int) seen.size();
 #endif
 }
+// The host's memory, in bytes (0: not known).  free: the RAM free now (Windows: the standby list counts); commit: what
+// can still be committed - Windows: RAM + page file left (pinned memory is committed: past it an allocation fails);
+// Linux: MemAvailable + SwapFree; total: the RAM in all.
+struct HostRam {
+    size_t free = 0, commit = 0, total = 0;
+};
+HostRam host_ram() {
+    HostRam r;
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) r.free = ms.ullAvailPhys, r.commit = ms.ullAvailPageFile, r.total = ms.ullTotalPhys;
+#else
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        double kb = 0, swap = 0;
+        while (std::fgets(line, sizeof line, f)) {
+            if (std::sscanf(line, "MemAvailable: %lf kB", &kb) == 1) r.free = (size_t) (kb * 1024);
+            else if (std::sscanf(line, "MemTotal: %lf kB", &kb) == 1) r.total = (size_t) (kb * 1024);
+            else if (std::sscanf(line, "SwapFree: %lf kB", &kb) == 1) swap = kb;
+        }
+        std::fclose(f);
+        r.commit = r.free + (size_t) (swap * 1024);
+    }
+#endif
+    return r;
+}
 // Host -> GPU copy speed in GB/s over pinned memory (the best of a few 64 MiB copies; 0 when it cannot be measured).
 double h2d_gbps() {
     const size_t n = (size_t) 64 << 20;
@@ -6746,6 +6773,65 @@ int main(int argc, char** argv) {
                               fr0 / 1073741824.0);
             note(m);
             g_fit_hint = m;
+        }
+    }
+
+    // Is there memory for the experts in pinned host memory?  A card that cannot hold every expert (8 GB: Inkling-2-Mini's
+    // 14.7 GiB of experts) keeps them in RAM that cannot be paged out.  The start stops here, saying what to do, only
+    // where it could not work: a PC with too little RAM in all (the experts and 2 GiB for the system), or too little
+    // left to commit (Windows: RAM + page file; past it the allocation fails minutes into the load).  Less RAM free
+    // than that right now is only a note: Windows (and Linux with swap) moves other programs' memory out to make room -
+    // an RTX 5070 Laptop with 31.4 GiB and 14.4 GiB free runs.  IK2_RAM_CHECK=0: no check.
+    if (!(getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap" : g_fast_want) &&
+        !(getenv("IK2_RAM_CHECK") && !std::atoi(getenv("IK2_RAM_CHECK")))) {
+        size_t exp_host = 0;
+        for (const auto& kv : S.by_name) {
+            const auto& t = *kv.second.second;
+            if (k::block_values((int) t.type) && t.name.find("_exps.weight") != std::string::npos)
+                exp_host += tensor_bytes(t);
+        }
+        const size_t need = exp_host + ((size_t) 1 << 29);   // (and half a GiB: the server, the work buffers)
+        const HostRam ram = host_ram();
+        const double G = 1073741824.0;
+        char m[1024];
+        if (ram.total > 0 && ram.total < need + ((size_t) 2 << 30)) {
+            std::snprintf(m, sizeof m,
+                          "not enough RAM: the GPU cannot hold every expert, so they are kept in host memory that "
+                          "cannot be paged out - %.1f GiB of it - and this PC has %.1f GiB of RAM in all. It needs a "
+                          "GPU with ~24 GB of VRAM, or a PC with 24 GB of RAM or more (32 GB is comfortable). "
+                          "IK2_RAM_CHECK=0 starts anyway (it may fail or run very slowly)",
+                          need / G, ram.total / G);
+            note(m);
+            die(m);
+        }
+        if (ram.commit > 0 && ram.commit < need) {
+#ifdef _WIN32
+            std::snprintf(m, sizeof m,
+                          "not enough memory: the GPU cannot hold every expert, so they are kept in host memory that "
+                          "cannot be paged out - %.1f GiB of it - and Windows can commit only %.1f GiB more (RAM + page "
+                          "file). Close other programs, or make the page file bigger (System > About > Advanced system "
+                          "settings > Performance > Virtual memory), then start again. IK2_RAM_CHECK=0 starts anyway",
+                          need / G, ram.commit / G);
+#else
+            std::snprintf(m, sizeof m,
+                          "not enough free memory: the GPU cannot hold every expert, so they are kept in host memory "
+                          "that cannot be paged out - %.1f GiB of it - and only %.1f GiB is available (RAM + swap) of "
+                          "the PC's %.1f GiB. Close other programs (another model, a browser) and start again. "
+                          "IK2_RAM_CHECK=0 starts anyway",
+                          need / G, ram.commit / G, ram.total / G);
+#endif
+            note(m);
+            die(m);
+        }
+        if (ram.free > 0 && ram.free < need) {
+            std::snprintf(m, sizeof m,
+                          "%.1f GiB of RAM free for %.1f GiB of experts in pinned memory: the system moves other "
+                          "programs' memory to disk to make room, so the load and those programs may be slower for a "
+                          "while; closing some (a browser, another model) avoids it", ram.free / G, need / G);
+            note(m);
+        } else {
+            std::printf("host RAM: %.1f GiB free, %.1f GiB needed for the experts\n", ram.free / G, need / G);
+            std::fflush(stdout);
         }
     }
 
