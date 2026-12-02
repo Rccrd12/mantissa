@@ -2,41 +2,135 @@
 
 Back to the [README](../../README.md).
 
-Every number here was measured on 2026-12-01 with Unsloth's `Inkling-2-Mini-UD-Q4_K_XL.gguf` unless a row says otherwise, greedy, one engine at a time on an idle GPU, a cold prompt every run.
+Every number here was measured with Unsloth's `Inkling-2-Mini-UD-Q4_K_XL.gguf` unless a row says otherwise, greedy, one engine at a time on an idle GPU, a cold prompt every run: the laptop on 2026-12-02 (section 1), the L4 on 2026-12-01 (sections 2 and 3).
 
 ## 1. RTX 5070 Laptop 8 GB: engines side by side
 
-The machine: a laptop with an RTX 5070 Laptop GPU 8 GB (PCIe 4.0), Intel Core Ultra 9 285H (6 P + 8 E + 2 LP-E cores, no SMT), 32 GB DDR5, Windows 11, CUDA 13.5.
+The machine: a laptop with an RTX 5070 Laptop GPU 8 GB (8,151 MiB, ~7.89 GiB free at idle, PCIe 4.0), Intel Core Ultra 9 285H (6 P + 8 E + 2 LP-E cores, no SMT), 32 GB DDR5 (31.4 GiB usable), Windows 11, driver 621.40, CUDA 13.5. Measured on 2026-12-02.
 
-> **Being re-measured.** The Unsloth Studio rows below, the prompt-reading ones above all (60–181 tok/s), don't match what the same laptop gets in daily use: 600–700 tok/s reading with UD-Q3_K_XL and a 64K context. They stay here as the record of that run, but the main README no longer uses their prompt numbers until the comparison is run again.
+| Component | Version / file |
+|---|---|
+| This fork | `maya-ik2-windows-x64-dev-7aa470a` (the same inference kernels as `main` `9df04d6`), plug and play, `--max-context 131072` |
+| This fork with #17 | branch `perf/prefill-8gb` (`src/ik2/ik2_main.cu`, +52 / −10 lines), plug and play |
+| Original engine | `alesha-pro/maya-inkling-mini` `main` (Maya v1.1.84, `262540e4`), 128K context |
+| llama.cpp | the `llama-server.exe` that ships with Unsloth Studio, `b12858-mix-86f7dbf` (`cuda13-newer`, CUDA graphs, native FP8 and FP4) |
+| Weights | `Inkling-2-Mini-UD-Q4_K_XL.gguf` (16.42 GiB) and `UD-Q3_K_XL` (12.70 GiB), both `inkling2_loop` of 2026-11-25 |
+| Drafter (Studio's automatic settings only) | `dspark-Inkling-2-Mini-Q8_0_Old.gguf` (0.37 GiB) |
 
-Prompts: a short chat prompt, and 37K tokens of real source code (the Lumo app) as one user message. Answers of 512 tokens, temperature 0. Each engine got the same GGUF file except the Q3 row.
+Method: one engine at a time, ~7.89 GiB of VRAM free before each run; greedy (`temperature 0`, `top_k 1`); 512 tokens generated; a cold prompt every run (`cache_prompt=false` on `llama-server`). The prompts were tokenized and decoded back to text so every engine reads the same number of tokens: 53 tokens (a question about MoE), 5,500 (`docs/SETTINGS.md`, as in section 4), 16,000 and 37,000 (real source code of the Lumo app).
 
-| Engine | Quant | Context | Decode, short prompt | Read 37K tokens | Decode after it |
-|---|---|---:|---:|---:|---:|
-| maya-ik2, this fork, 8 GB settings | UD-Q4_K_XL | 64K | 34–38 tok/s | 59 s, 632 tok/s | 31.8 tok/s |
-| Unsloth Studio 0.1.926-beta (llama.cpp b12858), the owner's saved settings (`-ot` expert offload, flash-attn on, `--no-op-offload`) | UD-Q3_K_XL | 64K | 19–21 tok/s | 10 min 20 s, 60 tok/s | 17 tok/s |
-| Unsloth Studio, the same saved settings with flash-attn turned on (the saved Q4 profile did not start: flash-attn off with a q8 KV cache) | UD-Q4_K_XL | 40K | 14–17 tok/s | 4 min 17 s, 145 tok/s | 18 tok/s |
-| Unsloth Studio, automatic settings (adds the DSpark drafter, ~20% acceptance) | UD-Q4_K_XL | 64K | 9.6 tok/s | 3 min 41 s, 169 tok/s | 9.6 tok/s |
-| Unsloth Studio, automatic settings, drafter off | UD-Q4_K_XL | 64K | 12.3–12.6 tok/s | | |
-| Unsloth Studio, its new LRU expert cache forced on (`--moe-cache-mib auto`) | UD-Q4_K_XL | 64K | 4–5 tok/s | 181 tok/s | 4.8 tok/s |
+Two llama.cpp setups:
+* **Studio's automatic settings**, the flags Studio launches: `--flash-attn on --ubatch-size 2048 --fit on --fit-ctx <ctx> --fit-target 1024 --ctx-checkpoints 10`, with the DSpark drafter Studio turns on (`--spec-type draft-dspark --spec-draft-n-max 2`) and without it.
+* **The best settings found for 8 GB**: `--flash-attn on --batch-size 2048 --ubatch-size 2048 --cache-type-k q8_0 --cache-type-v q8_0 --load-mode none -t 12 --gpu-layers 99 --fit off --no-mmproj-auto`, no `--no-op-offload` (so the prompt runs on the GPU), and `-ot` keeping on the GPU the experts of as many looped layers (6 to 17, each run three times per token) as fit in 8 GB without spilling into shared system memory, probed for each quant and context. The commands are [below](#llamacpp-commands).
 
-Notes:
-* Studio 0.1.926's LRU expert cache turns itself on only when 25% to 75% of the experts fit on the GPU. On 8 GB about 8% would, so it stays off in automatic mode, and forcing it was slower.
-* `--no-op-offload` makes llama.cpp compute the CPU-side experts' prompt work on the CPU too, which is why the Q3 profile reads the long prompt so slowly. It was the owner's everyday profile, so it's reported as is.
-* The engine's own prompt speed depends on the chunk it can lend from the expert cache: 4,096-token chunks (`IK2_LEND_CHUNK`, default) read a 5,500-token prompt at ~700 tok/s on this laptop, 2,048 at 522.
+| Engine and settings | Quant | Context | Decode, 53-token prompt | 5,500 prompt: read | 5,500: decode | 37K prompt: read | 37K: decode | Peak VRAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **this fork, `main`, plug and play** | UD-Q4_K_XL | 128K | **39.9** (39.3–40.7) | 742 (7.4 s) | **34.7** (33.0–36.6) | 763 (48.5 s) | **31.4** (31.2–31.5) | 6,982–7,462 MiB |
+| **this fork + #17, plug and play** | UD-Q4_K_XL | 128K | 39.6 (36.0–41.4) | **1,004** (5.1–5.9 s) | 34.5 (34.1–34.9) | **1,066** (33.3–36.7 s) | 30.8 | 6,982–7,462 MiB |
+| llama.cpp, best, layers 6–13 on GPU | UD-Q3_K_XL | 16K | 22.4 (21.9–23.0) | 1,004 (5.5 s) | 20.1 (18.6–21.6) | | | 7,104 MiB |
+| llama.cpp, best, layers 6–10 on GPU | UD-Q3_K_XL | 128K | 20.1 (19.6–20.5) | 940 (5.9 s) | 19.9 (19.8–19.9) | 962 (38.5 s) | 18.2 | 7,498 MiB |
+| Studio automatic, drafter on | UD-Q3_K_XL | 16K | 14.2 (14.0–14.4) | 496 (11.1 s) | 19.9 (86% of drafts accepted) | | | 5,980 MiB |
+| Studio automatic, drafter off | UD-Q3_K_XL | 16K | 15.7 | 546 (10.1 s) | 14.8 | | | 6,184 MiB |
+| Studio automatic, drafter on | UD-Q3_K_XL | 128K | 7.5 (7.5–7.6) | 259 (21.2 s) | 7.9 | 273 (2 min 15 s) | 3.7 | 4,312 MiB |
+| Studio automatic, drafter off | UD-Q3_K_XL | 128K | 8.4 (7.4–9.3) | 222 (24.8 s) | 8.0 | | | 5,110 MiB |
+| llama.cpp, best, layers 6–12 on GPU | UD-Q4_K_XL | 16K | 21.7 (21.1–22.4) | 906 (6.1 s) | 20.5 (20.4–20.6) | | | 7,120 MiB |
+| llama.cpp, best, layers 6–9 on GPU | UD-Q4_K_XL | 128K | 17.1 (16.7–17.4) | 851 (6.5 s) | 18.3 (17.9–18.7) | 880 (42.1 s) | 16.6 | 7,400 MiB |
+| Studio automatic, drafter on | UD-Q4_K_XL | 16K | 15.1 (14.9–15.3) | 379 (14.5 s) | 17.5 (89% of drafts accepted) | | | 5,940 MiB |
+| Studio automatic, drafter off | UD-Q4_K_XL | 16K | 14.3 (14.0–14.6) | 464 (11.8 s) | 12.8 | | | 5,940 MiB |
+| Studio automatic, drafter on | UD-Q4_K_XL | 128K | 7.4 (7.2–7.7) | 228 (24.1 s) | 7.0 | 297 (2 min 05 s) | 3.2 | 4,632 MiB |
+| Studio automatic, drafter off | UD-Q4_K_XL | 128K | 7.6 (7.4–7.8) | 79 (69.3 s) | 8.2 | | | 5,436 MiB |
+| llama.cpp, LRU expert cache forced on (`--moe-cache-mib auto`) | UD-Q4_K_XL | 128K | 9.8 | 280 (19.6 s) | 9.0 | | | 5,436 MiB |
+
+All speeds in tok/s; ranges are the lowest and highest of the runs. At 128K, Studio's `--fit on` keeps only ~4.3–5.4 GiB on the GPU, which is why its automatic settings fall to 7–8 tok/s there.
+
+This fork, `main`, three runs (two for 37K):
+
+| Prompt | Run 1 | Run 2 | Run 3 | Mean ± SD |
+|---|---:|---:|---:|---:|
+| 53 tokens, decode | 39.31 | 40.70 | 39.67 | 39.89 ± 0.72 |
+| 5,500, read | 738.0 (7.45 s) | 732.9 (7.50 s) | 755.4 (7.28 s) | 742.1 ± 11.8 |
+| 5,500, decode | 34.37 | 32.98 | 36.60 | 34.65 ± 1.83 |
+| 37K, read | 756.5 (48.91 s) | 769.6 (48.07 s) | | 763.1 ± 9.3 |
+| 37K, decode | 31.21 | 31.52 | | 31.37 ± 0.22 |
+
+The `plug and play` line it printed: `14.71 GiB of experts, 6.84 GiB free, host -> GPU 24.4–24.9 GB/s: IK2_BATCH_PREFILL=1 IK2_Q8_UNROLL=1 IK2_DENSE=q8 IK2_ROOM_MIB=auto IK2_GATE_TILE=64 IK2_KV=fp8 --chunk 512 IK2_CPU=1 IK2_CPU_Q8=1 IK2_LAZY_CPU=1 IK2_LAZY_MAX=2 IK2_LAZY_PER=1 IK2_UP_MS=5`.
+
+### What #17 changes
+
+[#17](https://github.com/Rccrd12/maya-inkling-mini/pull/17) (not merged yet) changes three things in the prompt path on cards that use the cache: it drops an allocation `chunk_carve()` didn't need, so a 37K prompt reads in chunks of 3,572 tokens instead of 2,676; it copies the next layer visit's experts while the GPU computes the current one; and during a prompt the cache evicts the experts of layers that run once (0–5, 18–23) before those of the looped layers. The output is the same bit for bit (`IK2_CPU=0`, 64 greedy tokens).
+
+| 8 GB laptop, 128K | `main` `9df04d6` | #17 | Change |
+|---|---:|---:|---:|
+| 5,500 prompt | 7.28–7.50 s (733–755 tok/s) | 5.07–5.95 s (891–1,085 tok/s) | +35% to +46% |
+| 37K prompt | 48.07–48.91 s (757–770 tok/s) | 33.25–36.73 s (1,007–1,113 tok/s) | +39% to +46% |
+| 37K prompt, host → GPU traffic | 362.6 GiB, 0 cache hits | 283.5 GiB, 54,752 hits | −22% |
+| Decode after 37K, picks served by the GPU cache | 68.6% | 73.3% | +4.7 points |
+| ~6 GB (`IK2_BALLAST_MIB=1536`), read / decode | 248.1 / 26.11 | 240.9 / 27.44 | |
+| 4 GB (`IK2_BALLAST_MIB=3300`), read / decode | 267.5 / 20.85 | 256.9 / 18.41 | |
+
+On back-to-back runs Windows sometimes slows the 7 CPU-lane threads on a single run; clean A/B runs of the 5,500 prompt on the #17 binary gave 34.06–34.94 tok/s decode with its changes and 36.23 with them off (`IK2_PREFETCH=0 IK2_SCAN=0`).
 
 ### Against upstream and against the hand-picked settings
 
-5,500-token prompt (this repo's `docs/SETTINGS.md`), 131,072 context, 511 tokens generated, two runs each for this fork:
+5,500-token prompt, 131,072 context, 512 tokens generated:
 
 | Build | Settings | Prompt | Decode | Peak VRAM |
 |---|---|---:|---:|---:|
-| this fork, plug and play | `--model`, `--max-context` | 718.8 / 698.5 tok/s | 35.98 / 34.95 tok/s | 6,982 MiB |
-| this fork | the 13 settings Lumo used to pass | 712.8 / 717.9 tok/s | 35.14 / 35.78 tok/s | 6,982 MiB |
-| alesha-pro/maya-inkling-mini `main`, Maya v1.1.84 | upstream build | ~780 tok/s | ~15 tok/s | |
+| this fork, plug and play | `--model`, `--max-context` | 733–755 (avg 742) | 33.0–36.6 (avg 34.7) | 6,982 MiB |
+| this fork | the 13 hand-picked 8 GB settings, `IK2_AUTO=0` | 748–775 (avg 762) | 36.5–38.0 (avg 37.2) | 6,982 MiB |
+| alesha-pro/maya-inkling-mini `main`, Maya v1.1.84 (`262540e4`) | upstream build | 811.8 (6.77 s) | 14.10 | 7,446 MiB |
 
-Upstream ran about 69% of the expert work on the CPU on this laptop.
+Upstream ran 59.4% of the expert picks on the CPU lane on this laptop.
+
+### The laptop as a smaller card
+
+Plug and play, 128K context, VRAM taken at start with `IK2_BALLAST_MIB`:
+
+| Card | `IK2_BALLAST_MIB` | Free at load | Prompt | Read | Decode |
+|---|---:|---:|---|---:|---:|
+| 8 GB | 0 | 6.84 GiB | 5,500 | 742.1 (7.4 s) | 34.7 |
+| ~6 GB | 1536 | ~5.34 GiB | 5,500 | 248.1 (22.2 s) | 26.1 |
+| ~5 GB | 2048 | 4.84 GiB | 5,500 | 235.7 (23.3 s) | 22.6 |
+| 4 GB | 3300 | ~3.62 GiB | 5,500 | 267.5 (20.6 s) | 20.9 |
+| 4 GB | 3300 | ~3.62 GiB | 16,000 | 276.2 (57.9 s) | 19.5 |
+
+With `IK2_BALLAST_MIB=4096` only 2.84 GiB was left, below the cache's minimum, and the engine didn't start.
+
+### llama.cpp commands
+
+The best settings found for 8 GB keep the looped layers' experts on the GPU (as many as fit) and move `token_embd` and the other layers' experts to the CPU:
+
+```bash
+# Q3, 16K: experts of layers 6..13 on the GPU
+llama-server -m Inkling-2-Mini-UD-Q3_K_XL.gguf -c 16384 --batch-size 2048 --ubatch-size 2048 \
+  --gpu-layers 99 --fit off --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+  --load-mode none --no-mmproj-auto -t 12 \
+  -ot "token_embd.weight=CPU,blk.(0|1|2|3|4|5|14|15|16|17|18|19|20|21|22|23).ffn_.*_exps.weight=CPU"
+
+# Q3, 128K: experts of layers 6..10 on the GPU
+llama-server -m Inkling-2-Mini-UD-Q3_K_XL.gguf -c 131072 --batch-size 2048 --ubatch-size 2048 \
+  --gpu-layers 99 --fit off --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+  --load-mode none --no-mmproj-auto -t 12 \
+  -ot "token_embd.weight=CPU,blk.(0|1|2|3|4|5|11|12|13|14|15|16|17|18|19|20|21|22|23).ffn_.*_exps.weight=CPU"
+
+# Q4, 16K: experts of layers 6..12 on the GPU
+llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -c 16384 --batch-size 2048 --ubatch-size 2048 \
+  --gpu-layers 99 --fit off --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+  --load-mode none --no-mmproj-auto -t 12 \
+  -ot "token_embd.weight=CPU,blk.(0|1|2|3|4|5|13|14|15|16|17|18|19|20|21|22|23).ffn_.*_exps.weight=CPU"
+
+# Q4, 128K: experts of layers 6..9 on the GPU
+llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -c 131072 --batch-size 2048 --ubatch-size 2048 \
+  --gpu-layers 99 --fit off --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+  --load-mode none --no-mmproj-auto -t 12 \
+  -ot "token_embd.weight=CPU,blk.(0|1|2|3|4|5|10|11|12|13|14|15|16|17|18|19|20|21|22|23).ffn_.*_exps.weight=CPU"
+```
+
+If you find a faster llama.cpp command for an 8 GB card, open an issue with it and it will be run on the same laptop.
+
+### Earlier numbers that were wrong
+
+The 2026-12-01 version of this section compared against the Unsloth Studio profile the owner used day to day. It had `--no-op-offload`, which makes llama.cpp do the CPU-side experts' prompt work on the CPU, and small batches (`-b 512 -ub 128`), so it read the 37K prompt in 10 min 20 s (Q3, 60 tok/s) and 4 min 17 s (Q4, 145 tok/s): a measure of that profile, not of llama.cpp, which with the settings above reads it in 38.5 and 42.1 s. That run also gave this fork 59 s (632 tok/s) for the 37K prompt at a 64K context; `main` now takes 48.5 s at 128K. Its other Studio numbers (automatic settings at 64K: 9.6 tok/s with the drafter, 12.3–12.6 without; the LRU cache forced on: 4–5 tok/s) were at a different context and aren't comparable with the table above.
 
 ## 2. NVIDIA L4 on Colab: four engines
 
@@ -72,7 +166,7 @@ After this run, the prompt fixes merged into `main` with #9 (`--chunk 4096` wher
 | 24 GB, prompt | 1,423.6 | **1,855** (the original: 1,732) |
 | 6 GB, prompt / decode | 200.6 / 16.95 | 388 / 15.7 |
 
-The other rows were not re-run. At 6 GB the prompt still trails the original (678) and Strata's SQ-10 (464). The 4 GB path came with #11 after this run; on the L4 only the original was measured there, and on the laptop this fork reads a 5,500-token prompt at 255 tok/s and decodes at 22.4. Magnitude hasn't run: Inkling 2 Mini doesn't seem to be in its catalog.
+The other rows were not re-run. At 6 GB the prompt still trails the original (678) and Strata's SQ-10 (464). The 4 GB path came with #11 after this run; on the L4 only the original was measured there, and on the laptop this fork reads a 5,500-token prompt at 268 tok/s and decodes at 20.9 (section 1). Magnitude hasn't run: Inkling 2 Mini doesn't seem to be in its catalog.
 
 ## 3. NVIDIA L4 on Colab, shrunk to smaller cards
 
