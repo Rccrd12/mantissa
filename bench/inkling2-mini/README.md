@@ -66,9 +66,22 @@ The `plug and play` line it printed: `14.71 GiB of experts, 6.84 GiB free, host 
 | 37K prompt, host → GPU traffic | 362.6 GiB, 0 cache hits | 283.5 GiB, 54,752 hits | −22% |
 | Decode after 37K, picks served by the GPU cache | 68.6% | 73.3% | +4.7 points |
 | ~6 GB (`IK2_BALLAST_MIB=1536`), read / decode | 248.1 / 26.11 | 240.9 / 27.44 | |
-| 4 GB (`IK2_BALLAST_MIB=3300`), read / decode | 267.5 / 20.85 | 256.9 / 18.41 | |
+| 4 GB (`IK2_BALLAST_MIB=3300`), read / decode | 267.5 / 20.85 | 256.9 / 18.41 | noise: see the A/B below |
 
 On back-to-back runs Windows sometimes slows the 7 CPU-lane threads on a single run; clean A/B runs of the 5,500 prompt on the #17 binary gave 34.06–34.94 tok/s decode with its changes and 36.23 with them off (`IK2_PREFETCH=0 IK2_SCAN=0`).
+
+#### A second A/B on the laptop
+
+To check whether #17 costs decode speed (the single runs above hinted at it at 8 and 4 GB), three runs each, 128K context, the 5,500-token prompt, 512 tokens: the build before #17, `main` with #17, and `main` with its parts turned off one by one. #17 doesn't change the decode path (its prefetch and its evict order only run while a prompt is read), so the only way it could is through what the cache holds when decode starts.
+
+| Setting | 8 GB: read | 8 GB: decode | 4 GB: read | 4 GB: decode |
+|---|---:|---:|---:|---:|
+| before #17 | 744–780 | 35.3 / 35.7 / 37.7 | 269–288 | 23.3 / 22.4 / 20.1 |
+| `main` (#17) | 1,034–1,047 | 35.7 / 35.7 / 40.2 | 269–288 | 21.8 / 19.8 / 20.1 |
+| `main`, `IK2_SCAN=0` | 1,049–1,074 | 36.7 / 36.6 / 40.8 | 269–288 | 22.3 / 19.9 / 20.1 |
+| `main`, `IK2_PREFETCH=0 IK2_SCAN=0` | 768–775 | 35.7 / 35.3 / 40.7 | 269–288 | 22.9 / 20.0 / 19.7 |
+
+Decode is the same within the run-to-run spread on every setting, and drops the same way from run to run on all of them (heat, the CPU lane). The prompt gain comes from the prefetch: with only the looped-aware eviction turned off the prompt reads as fast. At 4 GB the prefetch doesn't start (it needs 272 cache slots and there are 128), so the prompt reads at the same speed with or without #17.
 
 ### Against upstream and against the hand-picked settings
 
@@ -87,7 +100,7 @@ Upstream ran 59.4% of the expert picks on the CPU lane on this laptop.
 
 Plug and play, 128K context, VRAM taken at start with `IK2_BALLAST_MIB`:
 
-Before #17 (`9df04d6`); the runs with #17 are in the table under [What #17 changed](#what-17-changed) (8 GB: 1,004 / 34.5, ~6 GB: 240.9 / 27.44, 4 GB: 256.9 / 18.41).
+Before #17 (`9df04d6`); the runs with #17 are in the table under [What #17 changed](#what-17-changed) (8 GB: 1,004 / 34.5, ~6 GB: 240.9 / 27.44, 4 GB: 256.9 / 18.41, which the A/B above puts down to noise).
 
 | Card | `IK2_BALLAST_MIB` | Free at load | Prompt | Read | Decode |
 |---|---:|---:|---|---:|---:|

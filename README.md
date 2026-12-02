@@ -44,7 +44,7 @@ This fork makes that path the default:
 * **The context grows with the conversation (`IK2_KV_GROW`).** Memory backs only the KV rows the chat has reached, so asking for 128K doesn't shrink the expert cache from the first message.
 * **Long prompts in big chunks, with the copies hidden.** A long prompt reads in lent chunks of up to 4,096 tokens instead of 512, the next layer's experts are copied while the GPU computes the current one, and during a prompt the cache evicts the layers that run once before the looped ones: 37K tokens in 33–37 s on the laptop.
 * **No crash mid-prompt at full VRAM.** Every kernel and cuBLAS workspace is set up at load, so a 128K prompt never needs new VRAM halfway through.
-* **Down to 4 GB.** Where the card can't even hold one layer's 128 experts, the cache shrinks below that and a prompt runs each layer's experts in groups that fit: an 8 GB laptop made to act as a 4 GB card (VRAM taken away at start, not a real 4 GB card) still decodes at 18–21 tok/s. A real 4 GB card would usually sit in a machine with a slower CPU and less RAM, and the experts still need ~16 GB of free RAM.
+* **Down to 4 GB.** Where the card can't even hold one layer's 128 experts, the cache shrinks below that and a prompt runs each layer's experts in groups that fit: an 8 GB laptop made to act as a 4 GB card (VRAM taken away at start, not a real 4 GB card) still decodes at 20–23 tok/s. A real 4 GB card would usually sit in a machine with a slower CPU and less RAM, and the experts still need ~16 GB of free RAM.
 * **Unsloth's current GGUF.** Both the original `inkling2` layout and the `inkling2_loop` layout Unsloth switched to on 2026-11-23 load, and give the same tokens.
 
 On a 24 GB card nothing changes: every expert stays in VRAM, as upstream (see [On a 24 GB card](#on-a-24-gb-card)).
@@ -94,10 +94,10 @@ The same laptop made to act as a smaller card (VRAM taken at start with `IK2_BAL
 | 8 GB (the laptop as it is) | 6.84 GiB | 1,004 / 34.5 tok/s | 742 / 34.7 tok/s |
 | ~6 GB | ~5.3 GiB | 241 / 27.4 tok/s | 248 / 26.1 tok/s |
 | ~5 GB | 4.84 GiB | not run | 236 / 22.6 tok/s |
-| 4 GB | ~3.6 GiB | 257 / 18.4 tok/s | 268 / 20.9 tok/s |
+| 4 GB | ~3.6 GiB | 269–288 / 19.8–21.8 tok/s ³ | 269–288 / 20.1–23.3 tok/s ³ |
 | 4 GB, a 16K-token prompt | ~3.6 GiB | not run | 276 / 19.5 tok/s |
 
-In these runs #17 sped up the prompt at 8 GB only; at 6 and 4 GB it read at the same speed. At 4 GB the run with #17 decoded at 18.4 against 20.9: within this laptop's spread or a small cost of the prefetch on a tiny cache, not checked yet. With 2.8 GiB free the engine doesn't start: the cache needs a floor next to the dense weights. The run on 2026-12-01 gave 357 / 29.1 at 6 GB and 255 / 22.4 at 4 GB: on this laptop, run-to-run differences of ~10% are normal (temperature, power state, what Windows is doing). Before #11 the engine didn't start on 4 GB. The original engine on an L4 made into a 4 GB card reads faster (679 tok/s) but decodes at 5.8 tok/s.
+#17 sped up the prompt at 8 GB only; at 6 and 4 GB it reads at the same speed (at 4 GB its prefetch doesn't even start: it needs 272 cache slots and there are 128). ³ From a second A/B, three runs each of the build before #17, `main`, and `main` with #17's parts turned off: at 4 GB `main` decoded at 21.8 / 19.8 / 20.1 tok/s and the build before it at 23.3 / 22.4 / 20.1, with the same drop from run to run on every setting (heat, the CPU lane). #17 doesn't slow 4 GB down; an earlier single run that gave 18.4 against 20.9 was noise ([details](bench/inkling2-mini/README.md#a-second-ab-on-the-laptop)). With 2.8 GiB free the engine doesn't start: the cache needs a floor next to the dense weights. The run on 2026-12-01 gave 357 / 29.1 at 6 GB and 255 / 22.4 at 4 GB: on this laptop, run-to-run differences of ~10% are normal (temperature, power state, what Windows is doing). Before #11 the engine didn't start on 4 GB. The original engine on an L4 made into a 4 GB card reads faster (679 tok/s) but decodes at 5.8 tok/s.
 
 ### Four engines on the same card, from 24 GB down to 6 GB
 
@@ -113,7 +113,7 @@ On a Colab NVIDIA L4 (23 GB, 6 cores / 12 vCPU), every engine got a 131K context
 | 6 GB | 15.7 ¹ | 5.9 | doesn't start | 9.5 | **17.0** (SQ-10) |
 | 4 GB | not yet measured here ² | 5.8 | – | – | – |
 
-¹ With the prompt fixes now on `main`; the run before them decoded at 17.0 and read the prompt at 200 tok/s. The other rows of this fork are from that earlier run (#9's branch), except the 24 GB prompt speed below. ² 4 GB support landed with #11; on the laptop it decodes at 18–21 tok/s (previous section), the L4 run is still to do.
+¹ With the prompt fixes now on `main`; the run before them decoded at 17.0 and read the prompt at 200 tok/s. The other rows of this fork are from that earlier run (#9's branch), except the 24 GB prompt speed below. ² 4 GB support landed with #11; on the laptop it decodes at 20–23 tok/s (previous section), the L4 run is still to do.
 
 What it says:
 
@@ -223,7 +223,7 @@ Prefill runs at 2,742 tok/s on 4K tokens. The configs for that path are in [`doc
 * **One quant.** Only `UD-Q4_K_XL` loads. `UD-Q8_K_XL` keeps the last 4 layers' experts in BF16, which the engine doesn't read.
 * **One request at a time on 8 GB.** `--parallel N` works on cards that hold every expert; on the cache path, two requests would share the token rate and turn off the VRAM-saving features. Concurrent requests queue instead.
 * **`sm_80` or newer.** The kernels use instructions that Turing (RTX 20, T4) and older don't have.
-* **Prompt reading on smaller cards.** At 6 GB this fork reads a prompt at 250–390 tok/s and at 4 GB at ~260, where the original engine keeps ~680 (it decodes at a third of the speed there) and Strata's SQ-10 pack reads ~460 at 6 GB.
+* **Prompt reading on smaller cards.** At 6 GB this fork reads a prompt at 250–390 tok/s and at 4 GB at ~270–290, where the original engine keeps ~680 (it decodes at a third of the speed there) and Strata's SQ-10 pack reads ~460 at 6 GB.
 * **Decode slows with depth.** 8 of the 48 layer visits attend over the whole prefix: on the laptop, ~40 tok/s near the start of a chat, ~31 after 37K tokens, ~18 after 123K.
 
 ## Credits
