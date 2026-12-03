@@ -5854,8 +5854,11 @@ struct ChunkLend {
 };
 // The scratch of a Tm-token chunk, as the work buffers' set-up sizes it (T_sup 0, one GPU): its bytes, and with base
 // the buffers pointed into it (the old pointers kept in saved).
+// gu32_have: the bytes of the gu32 the work buffers already have - where the chunk needs no more, it keeps that one
+// (its lg16 share, (lg_cap + 1) / 2 floats - lg_cap is 64M floats at least - is 128 MiB, a chunk's whole gu32 up to
+// ~3,800 tokens: on a 4 GB card about half of what the cache can lend, so a lent chunk there came out under 512).
 size_t chunk_carve(const Config& c, size_t lg_cap, int Tm_, Work* W, uint8_t* base,
-                   std::vector<std::pair<void**, void*>>* saved, size_t* gu32_bytes) {
+                   std::vector<std::pair<void**, void*>>* saved, size_t* gu32_bytes, size_t gu32_have = 0) {
     const size_t C = c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D, F = c.F, E = c.E;
     const size_t Tm = Tm_, S = Tm * c.K, T64 = std::max<size_t>(64, Tm);
     size_t off = 0;
@@ -5886,8 +5889,9 @@ size_t chunk_carve(const Config& c, size_t lg_cap, int Tm_, Work* W, uint8_t* ba
     const size_t gub = 4 * std::max({Tm * std::max<size_t>(2 * HD + 2 * KD + (size_t) c.H * c.d_rel + c.H,
                                                            (2 * HD + (size_t) c.H * c.d_rel + c.H) + 2 * (KD + (size_t) c.KV * 4)),
                                      Tm * 2 * F, (lg_cap + 1) / 2});
-    take(w.gu32, gub);
-    if (W && base) {   // (qkv and lg16 share gu32, as the set-up has them)
+    const bool own_gu = gub > gu32_have;
+    if (own_gu) take(w.gu32, gub);
+    if (own_gu && W && base) {   // (qkv and lg16 share gu32, as the set-up has them)
         saved->push_back({(void**) &w.qkv, (void*) w.qkv});
         saved->push_back({(void**) &w.lg16, (void*) w.lg16});
         w.qkv = w.gu32, w.lg16 = (uint16_t*) w.gu32;
@@ -5923,7 +5927,8 @@ int chunk_lend_begin(const Model& M, Work& W, ExpertCache& EC, int n, ChunkLend&
         int T = std::min(g_lend_chunk, n);
         const int passes = (n + T - 1) / T;
         T = (n + passes - 1) / passes;
-        while (T > W.Tm && chunk_carve(c, W.lg_cap, T, nullptr, nullptr, nullptr, nullptr) > avail) T -= 128;
+        while (T > W.Tm && chunk_carve(c, W.lg_cap, T, nullptr, nullptr, nullptr, nullptr, W.gu32_bytes) > avail)
+            T -= 128;
         if (T <= W.Tm) return W.Tm;
         const int pn = (n + T - 1) / T;   // (shrunk to fit: the same passes evened again, less scratch lent)
         return std::max((n + pn - 1) / pn, W.Tm);
@@ -5963,7 +5968,7 @@ int chunk_lend_begin(const Model& M, Work& W, ExpertCache& EC, int n, ChunkLend&
     }
     if (p < 0) return W.Tm;
     const auto& P = EC.pools[p];
-    const size_t bytes = chunk_carve(c, W.lg_cap, T, nullptr, nullptr, nullptr, nullptr);
+    const size_t bytes = chunk_carve(c, W.lg_cap, T, nullptr, nullptr, nullptr, nullptr, W.gu32_bytes);
     const int k = (int) ((bytes + P.slot_bytes - 1) / P.slot_bytes);
     CU(cudaStreamSynchronize(g_cs));
     if (g_ls) CU(cudaStreamSynchronize(g_ls));
@@ -5975,7 +5980,7 @@ int chunk_lend_begin(const Model& M, Work& W, ExpertCache& EC, int n, ChunkLend&
     if (!base) return W.Tm;
     cl.saved.clear();
     cl.Tm = W.Tm, cl.gu32_bytes = W.gu32_bytes, cl.blk_ld = W.blk_ld;
-    chunk_carve(c, W.lg_cap, T, &W, base, &cl.saved, &W.gu32_bytes);
+    chunk_carve(c, W.lg_cap, T, &W, base, &cl.saved, &W.gu32_bytes, W.gu32_bytes);
     W.Tm = T, W.blk_ld = (size_t) T;
     cl.pool = p;
     return T;
