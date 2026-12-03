@@ -57,7 +57,7 @@ The `plug and play` line it printed: `14.71 GiB of experts, 6.84 GiB free, host 
 
 ### What #17 changed
 
-[#17](https://github.com/Rccrd12/maya-inkling-mini/pull/17) (merged on 2026-12-02) changed three things in the prompt path on cards that use the cache: it drops an allocation `chunk_carve()` didn't need, so a 37K prompt reads in chunks of 3,572 tokens instead of 2,676; it copies the next layer visit's experts while the GPU computes the current one; and during a prompt the cache evicts the experts of layers that run once (0–5, 18–23) before those of the looped layers. The output is the same bit for bit (`IK2_CPU=0`, 64 greedy tokens).
+[#17](https://github.com/Rccrd12/maya-ik2/pull/17) (merged on 2026-12-02) changed three things in the prompt path on cards that use the cache: it drops an allocation `chunk_carve()` didn't need, so a 37K prompt reads in chunks of 3,572 tokens instead of 2,676; it copies the next layer visit's experts while the GPU computes the current one; and during a prompt the cache evicts the experts of layers that run once (0–5, 18–23) before those of the looped layers. The output is the same bit for bit (`IK2_CPU=0`, 64 greedy tokens).
 
 | 8 GB laptop, 128K | `main` `9df04d6` | #17 | Change |
 |---|---:|---:|---:|
@@ -214,7 +214,7 @@ Same L4, same prompt and 131K context, plug and play, 64 tokens generated, free 
 
 ### #22: the prompt on 6 and 4 GB, and 8,192-token chunks
 
-[#22](https://github.com/Rccrd12/maya-inkling-mini/pull/22) changes the prompt's path where the VRAM can't hold every expert: a small cache lends almost all of itself (a third keep of 26 slots, `IK2_LEND_KEEP`, taken when it needs at least a quarter fewer passes), each layer's experts run in groups two at a time (the next group copied in while the current one computes, `IK2_GROUP_PP`, also where the pool can't prefetch, `IK2_GROUP_ALWAYS`), 4 GB plug and play lends 1,024-token chunks instead of none, and plug and play sets `IK2_LEND_CHUNK=8192` where about 7 GiB or more is free (on the L4 between 6.24 and 7.24 GiB free; not at 6.24, where it lost). It also fixes a crash: after a 37K prompt at 5.0 GiB free the first token ran out of VRAM building its CUDA graph, on `main` too; the graphs now give way and the tokens run without them.
+[#22](https://github.com/Rccrd12/maya-ik2/pull/22) changes the prompt's path where the VRAM can't hold every expert: a small cache lends almost all of itself (a third keep of 26 slots, `IK2_LEND_KEEP`, taken when it needs at least a quarter fewer passes), each layer's experts run in groups two at a time (the next group copied in while the current one computes, `IK2_GROUP_PP`, also where the pool can't prefetch, `IK2_GROUP_ALWAYS`), 4 GB plug and play lends 1,024-token chunks instead of none, and plug and play sets `IK2_LEND_CHUNK=8192` where about 7 GiB or more is free (on the L4 between 6.24 and 7.24 GiB free; not at 6.24, where it lost). It also fixes a crash: after a 37K prompt at 5.0 GiB free the first token ran out of VRAM building its CUDA graph, on `main` too; the graphs now give way and the tokens run without them.
 
 L4 (Colab, 6 cores / 12 vCPU), the same 5,500-token prompt, 131K context, plug and play, free VRAM set with `IK2_BALLAST_MIB`, mean of 3 runs, 64 tokens generated; `main` is `4fa1287`. Notebooks: `colab-l4-pr22-checks.ipynb`, `-round2` and `-round3`. Prompt tok/s (decode tok/s):
 
