@@ -121,7 +121,7 @@ What it says:
 
 Strata ran through its chat API and the Maya engines from the command line, which costs Strata a little. The L4 is a 72 W server card on a 6-core VM: real cards with the same VRAM and a desktop CPU should all do better, not only this engine. Full table with prompt speeds, versions and commits: [bench/inkling2-mini](bench/inkling2-mini/README.md#2-nvidia-l4-on-colab-four-engines).
 
-**Still to measure.** [Magnitude](https://github.com/magnitudedev/magnitude) hasn't run: Inkling 2 Mini doesn't seem to be in its model catalog. Ollama, and llama.cpp with tuned expert offload on the L4, aren't measured yet. Numbers from other machines are welcome as an issue or a PR.
+**Still to measure.** [Magnitude](https://github.com/magnitudedev/magnitude) hasn't run: Inkling 2 Mini doesn't seem to be in its model catalog. Ollama, and llama.cpp with tuned expert offload on the L4, aren't measured yet. Numbers from other machines are welcome as a [Speed report](https://github.com/Rccrd12/maya-inkling-mini/issues/new?template=speed_report.yml) or a PR.
 
 ### What plug and play picks, card by card (reproducible)
 
@@ -149,6 +149,8 @@ The [latest release](https://github.com/Rccrd12/maya-ik2/releases/latest) has th
 * `maya-ik2-windows-x64-<version>.zip`: extract it anywhere and double-click `START-MAYA-IK2.bat`.
 
 Each comes with a `.sha256` to check the download. You need an NVIDIA RTX 30, 40 or 50 (or an A100 / L4) with 4 GB of VRAM or more (8 GB for the speeds above), driver 580 or newer, and 24 GB of RAM in all on cards under 24 GB. The first start asks before downloading the 17.6 GB GGUF; if you already have it, pass `--model <path>`. Then the server answers on `http://127.0.0.1:18000/v1` as model `inkling-2-mini`: see the `curl` example below.
+
+**Numbers from your card.** Everything above comes from two machines, so a run on any other NVIDIA card helps, 12 and 16 GB ones most of all. Start "Inkling 2 Mini - speed test" from the Start menu (or `START-MAYA-IK2.bat --bench` from the zip): it runs the fixed 5,500-token test at a 131K context and writes `bench-result.txt`. Paste that into a [Speed report](https://github.com/Rccrd12/maya-inkling-mini/issues/new?template=speed_report.yml), good numbers or bad. On Linux the same test is in [section 4 of the bench notes](bench/inkling2-mini/README.md#4-your-own-machine).
 
 ### Build from source (Linux and Windows)
 
