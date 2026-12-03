@@ -5232,17 +5232,31 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     G.exec = nullptr;
                 }
                 cudaGraph_t gr = nullptr;
+                const auto nb0 = nb, nb_pre0 = nb_pre, n_bank0 = n_bank;
+                const auto msg0 = msg;
                 CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeRelaxed));
                 visit_launches();
                 CU(cudaStreamEndCapture(g_s, &gr));
-                CU(cudaGraphInstantiate(&G.exec, gr, 0));
+                const cudaError_t ie = cudaGraphInstantiate(&G.exec, gr, 0);
                 CU(cudaGraphDestroy(gr));
-                G.key = key, G.nb = nb, G.nb_pre = nb_pre, G.n_bank = n_bank, G.msg = msg;
-                ++g_lgraph_built;
+                if (ie == cudaErrorMemoryAllocation) {
+                    // (no VRAM left for the graph - a 37,000-token prompt's K / V rows on an L4 with 5.0 GiB free,
+                    // the token graph already off: this visit and every one after launched one by one)
+                    cudaGetLastError();
+                    G.exec = nullptr;
+                    g_layer_graph = 0;
+                    note("layer graphs: off (no VRAM to instantiate them): the visits run without them");
+                    nb = nb0, nb_pre = nb_pre0, n_bank = n_bank0, msg = msg0;
+                    visit_launches();
+                } else {
+                    CU(ie);
+                    G.key = key, G.nb = nb, G.nb_pre = nb_pre, G.n_bank = n_bank, G.msg = msg;
+                    ++g_lgraph_built;
+                }
             } else {   // (the host's side of the launches: where they left the blocks' counts)
                 nb = G.nb, nb_pre = G.nb_pre, n_bank = G.n_bank, msg = G.msg;
             }
-            CU(cudaGraphLaunch(G.exec, g_s));
+            if (G.exec) CU(cudaGraphLaunch(G.exec, g_s));
         } else {
             visit_launches();
         }
