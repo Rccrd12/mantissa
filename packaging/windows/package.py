@@ -61,7 +61,7 @@ Options (START-MAYA-IK2.bat --help):
 At start the engine prints what it picked for this GPU ("plug and play ..."). If it stops with "not enough free
 RAM", close other programs and start again.
 
-Source, build and settings: https://github.com/Rccrd12/maya-inkling-mini (commit {commit}).
+Source, build and settings: https://github.com/Rccrd12/maya-ik2 (commit {commit}).
 """
 
 THIRD_PARTY = """Third-party components in this folder
