@@ -9578,6 +9578,12 @@ int main(int argc, char** argv) {
                 (unsigned long long) ec_sum([](ExpertCache& e) { return e.hits; }),
                 (unsigned long long) ec_sum([](ExpertCache& e) { return e.misses; }),
                 ec_sum([](ExpertCache& e) { return e.bytes_up; }) / 1073741824.0);
+    if (g_prof) {   // (the prompt's own phases: g_pf is reset for the generation below)
+        const double gib = ec_sum([](ExpertCache& e) { return e.bytes_up; }) / 1073741824.0;
+        std::printf("prompt profile: attention %.2f s, router %.2f s, uploads %.2f s (%.1f GiB, %.1f GB/s), experts %.2f s, "
+                    "rest %.2f s\n", g_pf.attn, g_pf.route, g_pf.upload, gib,
+                    g_pf.upload > 0 ? gib * 1.073741824 / g_pf.upload : 0.0, g_pf.experts, g_pf.rest);
+    }
     std::fflush(stdout);
     if (all) {
         // log-probabilities of every prompt position
