@@ -1,11 +1,11 @@
 blank_issues_enabled: true
 contact_links:
   - name: Questions and ideas
-    url: https://github.com/Rccrd12/maya-inkling-mini/discussions
+    url: https://github.com/Rccrd12/maya-ik2/discussions
     about: Ask a question or share an idea in Discussions
   - name: How to benchmark your machine
-    url: https://github.com/Rccrd12/maya-inkling-mini/blob/main/bench/inkling2-mini/README.md#4-your-own-machine
+    url: https://github.com/Rccrd12/maya-ik2/blob/main/bench/inkling2-mini/README.md#4-your-own-machine
     about: The command and the settings that give numbers comparable with the README
   - name: Other Maya models (GLM, DeepSeek, MiniMax, Hy4)
     url: https://github.com/mw00/project-maya
-    about: This fork only maintains Inkling 2 Mini; the other models live upstream
+    about: maya-ik2 only maintains Inkling 2 Mini; the other models live upstream

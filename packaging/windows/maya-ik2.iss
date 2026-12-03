@@ -18,8 +18,8 @@
 AppId={{6C1B3A52-7D4E-4E0B-9A41-1F3C2B7D9E11}
 AppName=Inkling 2 Mini (maya-ik2)
 AppVersion={#AppVersion}
-AppPublisher=maya-inkling-mini
-AppPublisherURL=https://github.com/Rccrd12/maya-inkling-mini
+AppPublisher=maya-ik2
+AppPublisherURL=https://github.com/Rccrd12/maya-ik2
 DefaultDirName={localappdata}\Programs\Inkling 2 Mini
 DefaultGroupName=Inkling 2 Mini
 PrivilegesRequired=lowest
