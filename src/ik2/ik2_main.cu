@@ -4128,7 +4128,8 @@ struct SlowWatch {
 ik2::cpu::ExpertJob g_tg_jobs[64];
 
 // One token through the token graph: as fast_token, the host serving each visit's CPU experts while it runs.
-void tg_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>& logits_out,
+// false: the graph could not be made (no VRAM for it), the token not run - the caller runs it without the graph.
+bool tg_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>& logits_out,
               std::vector<int>* argmax_out) {
     const Config& c = M.c;
     const int C = c.C, K = c.K, E = c.E;
@@ -4164,8 +4165,36 @@ void tg_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>& 
         fast_token_launches(M, W, out_mode, 0);
         CU(cudaStreamEndCapture(g_s, &gr));
         g_tg_cap = false;
-        CU(cudaGraphInstantiate(&G, gr, 0));
+        // The graph's own memory: after a long prompt (its K / V rows grown out of the cache, IK2_KV_GROW) the GPU can
+        // have none left for it - an NVIDIA L4 with 5.0 GiB free died here after 37,000 tokens.  The cache gives
+        // back a chunk or more (the GPU idle: nothing of this token is queued yet) and the graph is tried again;
+        // where it cannot, the token runs without the graph (the path below in forward), and so do the ones after.
+        cudaError_t ie = cudaGraphInstantiate(&G, gr, 0);
+        for (const int64_t want : {(int64_t) 64 << 20, (int64_t) 256 << 20}) {
+            if (ie != cudaErrorMemoryAllocation) break;
+            cudaGetLastError();
+            G = nullptr;
+            double ms = 0;
+            const int64_t given = follow_resize(true, want, ms);
+            if (given <= 0) break;
+            g_follow_given += (uint64_t) given, ++g_follow_shrinks, g_follow_shrunk_at = now();
+            char m[160];
+            std::snprintf(m, sizeof m, "token graph: no VRAM for it, the expert cache gave back %lld MiB",
+                          (long long) (given >> 20));
+            note(m);
+            ie = cudaGraphInstantiate(&G, gr, 0);
+        }
+        if (ie != cudaSuccess) {
+            cudaGetLastError();
+            G = nullptr;
+            CU(cudaGraphDestroy(gr));
+            if (ie != cudaErrorMemoryAllocation) CU(ie);
+            note("token graph: off (no VRAM to instantiate it): the tokens run without it");
+            g_token_graph = 0;
+            return false;
+        }
         CU(cudaGraphDestroy(gr));
+        if (g_tg.dirty) tg_rebuild(), g_tg.dirty = false, tg_boundary();   // (the cache gave back: its table again)
         g_tg.key[(int) out_mode] = key;
         ++g_tg.recorded;
     }
@@ -4262,6 +4291,7 @@ void tg_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>& 
     }
     ++g_tg.tokens;
     g_tg.t_all += now() - t0;
+    return true;
 }
 
 
@@ -5033,10 +5063,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     }
     // the cache path's tokens as one graph each (IK2_TOKEN_GRAPH=0: as below)
     if (g_token_graph && T == 1 && slot == 0 && dump.empty() && !g_prof && !g_rec && !g_trace && g_pop.empty() &&
-        g_img.at(pos0) < 0 && tg_init(M)) {
-        tg_token(M, tok[0], pos0, out_mode, logits_out, argmax_out);
+        g_img.at(pos0) < 0 && tg_init(M) && tg_token(M, tok[0], pos0, out_mode, logits_out, argmax_out))
         return;
-    }
     if (!g_tg.dirty) tg_release();   // (the reserve back to the cache, the copies done: another path uses it now)
     g_tg.dirty = true;   // (any other path may change the cache: the token graph's table is rebuilt before its next token)
     if (out_mode == OutMode::kCand) out_mode = OutMode::kLogits, g_cand.n = -1;   // (this path: the logits)
