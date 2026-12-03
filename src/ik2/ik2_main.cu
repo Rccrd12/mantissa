@@ -2529,7 +2529,14 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         int n_used = 0;
         for (int e = 0; e < c.E; ++e) n_used += W.cnt[e] && (d < 0 || ep_owner(l, e) == d);
         const int grp_cap = XC.pools[XC.layer_pool[l]].n_active - 2;
-        const bool grouped = n_used > grp_cap;
+        // Also in groups (IK2_GROUP_ALWAYS, on by default) a pool that holds the layer's experts but not two layers'
+        // (prefetch_layer's need), where it makes two groups of 8 or more: an NVIDIA L4 with 5.6 GiB free (181 slots
+        // kept beside a lent chunk) read 5,500 tokens at 772 tok/s in one group, with 5.3 GiB (109 slots, groups)
+        // at 875 - the same chunks, 51-52 GiB copied either way.  The same sums in the same order.
+        static const bool grp_always = !(getenv("IK2_GROUP_ALWAYS") && !std::atoi(getenv("IK2_GROUP_ALWAYS")));
+        const bool grouped = n_used > grp_cap ||
+                             (grp_always && cst != g_s && d < 0 && grp_cap / 2 >= 8 && n_used > grp_cap / 2 &&
+                              XC.pools[XC.layer_pool[l]].n_active < 2 * c.E + 16 && T * c.K >= 4 * c.E);
         for (int e = 0; e < c.E && !grouped; ++e) {
             if (!W.cnt[e] || (d >= 0 && ep_owner(l, e) != d)) {
                 X.slot_ptrs[e] = nullptr;
