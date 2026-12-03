@@ -6691,6 +6691,12 @@ int main(int argc, char** argv) {
                 for (const auto& kv : per_layer) layer_max = std::max(layer_max, kv.second);
             }
             if (layer_max && fr < dense_b + 3 * layer_max) def("IK2_LEND_CHUNK", "1024");
+            // Chunks of up to 8,192 tokens where the GPU has the dense weights and 5.8 layers of the biggest experts
+            // free: a prompt then streams the experts fewer times.  The sliding layers' rings take ~300 MiB more of the
+            // cache, so decode is 3-9% slower.  NVIDIA L4, 5,500 / 12,000 / 37,000 tokens: with 7.24 GiB free
+            // 921 / 1,332 / 1,182 tok/s -> 1,392 / 1,502 / 1,199; with 10.24, 1,048 / 1,410 / 1,305 -> 1,622 /
+            // 1,740 / 1,798.  With 6.24 the rings left too little to lend (37K: 1,116 -> 981), so there not.
+            else if (layer_max && fr * 5 >= dense_b * 5 + 29 * layer_max) def("IK2_LEND_CHUNK", "8192");
             const double gbps = h2d_gbps();
             if (gbps > 0) {
                 char m[48];
