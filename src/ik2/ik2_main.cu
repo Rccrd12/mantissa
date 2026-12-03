@@ -2935,11 +2935,33 @@ struct TgState {
     int mid = 0;
     cudaGraphExec_t exec[4] = {};
     uint64_t key[4] = {};
-    uint64_t tokens = 0, hits = 0, misses = 0, copies = 0, recorded = 0;
+    // Zero-copy (IK2_TG_ZC misses a visit, default 0: off): the GPU runs a miss itself, its kernels reading the
+    // expert's blocks from host memory over PCIe (hdev), instead of the CPU lane.  With few cores the lane is the
+    // token's slowest part (an L4 as an 8 GB card: 24.5 tok/s on 6 cores, 20.1 on 4) while the link waits; this
+    // splits a visit's misses between the two.  Not the staged ones (those the lane computes this visit).
+    int zmax = 0;
+    uint64_t tokens = 0, hits = 0, misses = 0, copies = 0, recorded = 0, zc = 0;
     double t_route = 0, t_cpu = 0, t_all = 0;
 } g_tg;
 int g_token_graph = 1;     // IK2_TOKEN_GRAPH=0: forward()'s path for every token
 bool g_tg_cap = false;     // fast_token_launches records the token graph's launches (the cache path's experts)
+
+// Up to zmax of the visit's misses past the first *staged (the ones tg_stage_plan_kernel took) given their blocks in
+// host memory: the expert kernels then read them over PCIe, and the host and tg_combine_conv_kernel take them for
+// the device's (blob set).  One thread.
+__global__ void tg_zerocopy_kernel(const int* __restrict__ top, const uint8_t** blob, int K, const uint8_t* host,
+                                   size_t host_sb, int zmax, const int* staged) {
+    int skip = staged ? *(const volatile int*) staged : 0, n = 0;
+    for (int i = 0; i < K && n < zmax; ++i) {
+        if (blob[i]) continue;
+        if (skip > 0) {
+            --skip;
+            continue;
+        }
+        blob[i] = host + (size_t) top[i] * host_sb;
+        ++n;
+    }
+}
 
 __global__ void tg_publish_kernel(const int* __restrict__ top, const uint8_t* const* __restrict__ blob,
                                   const float* __restrict__ x, int K, int C, int* ptop, const uint8_t** pblob, float* px,
@@ -3325,6 +3347,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int slot = 0) {
                                                                             g_tg.sjobn_d + vis, g_tg.sdone_d + jo,
                                                                             Ly.slot_bytes / 16);
         }
+        if (g_tg_cap && g_tg.zmax > 0 && g_tg.hdev[l])   // (misses the GPU runs from host memory, IK2_TG_ZC)
+            tg_zerocopy_kernel<<<1, 1, 0, g_s>>>(rtop, W.blob, c.K, g_tg.hdev[l], Ly.slot_bytes, g_tg.zmax,
+                                                 g_tg.gmax > 0 ? g_tg.sjobn_d + vis : nullptr);
         if (g_tg_cap)   // (the picks and the input out to the host, then its flag)
             tg_publish_kernel<<<1, 256, 0, g_s>>>(rtop, W.blob, W.xq, c.K, C, g_tg.ptop_d + (size_t) vis * c.K,
                                                   g_tg.pblob_d + (size_t) vis * c.K, g_tg.px_d + (size_t) vis * C,
@@ -3506,9 +3531,10 @@ bool tg_init(Model& M) {
     if (!getenv("IK2_ATTN_MMA")) g_attn_mma = 0;
     // staging: the layers whose host experts the device can read (registered, laid out as slots)
     g_tg.gmax = getenv("IK2_TG_STAGE") ? std::clamp(atoi(getenv("IK2_TG_STAGE")), 0, 8) : 1;
+    g_tg.zmax = getenv("IK2_TG_ZC") ? std::clamp(atoi(getenv("IK2_TG_ZC")), 0, c.K) : 0;
     g_tg.hdev.assign(c.n_layer, nullptr);
     int staged_layers = 0;
-    if (g_tg.gmax > 0)
+    if (g_tg.gmax > 0 || g_tg.zmax > 0)
         for (int l = 0; l < c.n_layer; ++l) {
             const Layer& Ly = M.L[l];
             const auto& P = EC.pools[EC.layer_pool[l]];
@@ -3520,7 +3546,7 @@ bool tg_init(Model& M) {
             }
             g_tg.hdev[l] = (const uint8_t*) d, ++staged_layers;
         }
-    if (!staged_layers) g_tg.gmax = 0;
+    if (!staged_layers) g_tg.gmax = 0, g_tg.zmax = 0;
     // the reserve: IK2_TG_RESERVE slots in all (default 64), shared by the pools as their layers
     const int total = getenv("IK2_TG_RESERVE") ? std::max(0, atoi(getenv("IK2_TG_RESERVE"))) : 64;
     int layers = 0;
@@ -4193,8 +4219,10 @@ void tg_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>& 
                 if (s >= 0) {
                     P.used[s] = EC.tick;
                     if (P.freq[s] < ExpertCache::kMaxFreq) ++P.freq[s];
+                    ++g_tg.hits;
+                } else {
+                    ++g_tg.zc;   // (no slot: read from host memory, IK2_TG_ZC)
                 }
-                ++g_tg.hits;
                 continue;
             }
             ++g_tg.misses;
@@ -9826,10 +9854,10 @@ int main(int argc, char** argv) {
     if (g_lgraph_built) std::printf("layer graphs: %ld recorded\n", g_lgraph_built);
     if (g_tg.tokens)
         std::printf("token graph: %llu tokens, %.2f ms each (picks waited for %.2f ms, CPU lane %.2f ms); %llu hits, "
-                    "%llu on the CPU, %llu copied in; %llu graphs recorded\n",
+                    "%llu on the CPU, %llu read from host memory, %llu copied in; %llu graphs recorded\n",
                     (unsigned long long) g_tg.tokens, g_tg.t_all / g_tg.tokens * 1e3, g_tg.t_route / g_tg.tokens * 1e3,
                     g_tg.t_cpu / g_tg.tokens * 1e3, (unsigned long long) g_tg.hits, (unsigned long long) g_tg.misses,
-                    (unsigned long long) g_tg.copies, (unsigned long long) g_tg.recorded);
+                    (unsigned long long) g_tg.zc, (unsigned long long) g_tg.copies, (unsigned long long) g_tg.recorded);
     if (getenv("IK2_HOSTPROF") && g_hp[3] > 0)
         std::printf("one-token forwards: %.0f, %.2f ms each: route syncs %.2f ms, CPU lane waits %.2f ms, rest %.2f ms\n",
                     g_hp[3], g_hp[2] / g_hp[3] * 1e3, g_hp[0] / g_hp[3] * 1e3, g_hp[1] / g_hp[3] * 1e3,
