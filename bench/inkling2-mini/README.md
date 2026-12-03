@@ -210,7 +210,36 @@ Same L4, same prompt and 131K context, plug and play, 64 tokens generated, free 
 | 6.0 GiB | 605 | 289 / 1,982 / 77 GiB / 613.3 | 234 / 2,750 / 50 GiB / **766.2** |
 | 7.0 GiB ("8 GB") | 844 | (notebook run: 898.3) | 473 / 2,750 / 49 GiB / 870.0 |
 
-`main` first tried to keep 288 slots (`prefetch_layer`'s need) and lent the prompt whatever was left, however little: at 5.6 GiB that was a 574-token chunk, 10 passes, each copying in the experts not in VRAM again. `0b3e0b4` keeps those slots only when that costs no extra pass, and evens a chunk shrunk to fit over the same passes. `IK2_PREFETCH=0 IK2_SCAN=0` (without #17) read the 5.0 GiB case at 218.1, so #17 is not involved. At 5.0 GiB the pools are too small to lend more (the second keeps the load's least, E + 16), so 217–222 is that row's real number. The 8 GB case keeps prefetch's slots and lends the same 2,750-token chunk as before; its 870 against the notebook's 898 is one run each, with the same choice of chunk. Decode is the same path (14.9–19.8 tok/s at 64 tokens, by free VRAM).
+`main` first tried to keep 288 slots (`prefetch_layer`'s need) and lent the prompt whatever was left, however little: at 5.6 GiB that was a 574-token chunk, 10 passes, each copying in the experts not in VRAM again. `0b3e0b4` keeps those slots only when that costs no extra pass, and evens a chunk shrunk to fit over the same passes. `IK2_PREFETCH=0 IK2_SCAN=0` (without #17) read the 5.0 GiB case at 218.1, so #17 is not involved. At 5.0 GiB the pools are too small to lend more (the second keeps the load's least, E + 16), so 217–222 was that row's number until #22 (next section), which adds a third, smaller keep. The 8 GB case keeps prefetch's slots and lends the same 2,750-token chunk as before; its 870 against the notebook's 898 is one run each, with the same choice of chunk. Decode is the same path (14.9–19.8 tok/s at 64 tokens, by free VRAM).
+
+### #22: the prompt on 6 and 4 GB, and 8,192-token chunks
+
+[#22](https://github.com/Rccrd12/maya-inkling-mini/pull/22) changes the prompt's path where the VRAM can't hold every expert: a small cache lends almost all of itself (a third keep of 26 slots, `IK2_LEND_KEEP`, taken when it needs at least a quarter fewer passes), each layer's experts run in groups two at a time (the next group copied in while the current one computes, `IK2_GROUP_PP`, also where the pool can't prefetch, `IK2_GROUP_ALWAYS`), 4 GB plug and play lends 1,024-token chunks instead of none, and plug and play sets `IK2_LEND_CHUNK=8192` where about 7 GiB or more is free (on the L4 between 6.24 and 7.24 GiB free; not at 6.24, where it lost). It also fixes a crash: after a 37K prompt at 5.0 GiB free the first token ran out of VRAM building its CUDA graph, on `main` too; the graphs now give way and the tokens run without them.
+
+L4 (Colab, 6 cores / 12 vCPU), the same 5,500-token prompt, 131K context, plug and play, free VRAM set with `IK2_BALLAST_MIB`, mean of 3 runs, 64 tokens generated; `main` is `4fa1287`. Notebooks: `colab-l4-pr22-checks.ipynb`, `-round2` and `-round3`. Prompt tok/s (decode tok/s):
+
+| Free VRAM | `main` | #22 |
+|---|---:|---:|
+| 3.6 GiB (4 GB) | 207 (14.4) | 375 (14.4) |
+| 5.0 GiB (6 GB) | 222 (16.8) | 893 (16.0) |
+| 5.3 GiB | 468 (17.9) | 875 (17.8) |
+| 5.6 GiB | 587 (19.3) | 919 (19.8) |
+| 5.8 GiB | | 919 (20.5) |
+| 6.0 GiB | 780 (21.1) | 859–872 (21.3) |
+
+`IK2_LEND_CHUNK` 4096 against 8192, prompt tok/s (decode), round 3:
+
+| Free VRAM | 5,500 tokens | 12,000 tokens | 37,000 tokens |
+|---|---|---|---|
+| 6.0 GiB | 872 → 909 (21.3 → 20.0) | 1,194 → 1,186 (20.1 → 19.2) | 1,116 → 981 (17.8 → 16.4) |
+| 7.0 GiB | 921 → 1,392 (25.5 → 24.6) | 1,332 → 1,502 (24.0 → 23.2) | 1,182 → 1,199 (22.5 → 20.5) |
+| 10.0 GiB | 1,048 → 1,622 (32.1 → 31.1) | 1,410 → 1,740 (29.4 → 29.6) | 1,305 → 1,798 (27.9 → 26.5) |
+
+So plug and play takes 8,192 from about 7 GiB free: there it reads up to 55% faster and decodes 3–9% slower (the sliding layers' rings, sized for the bigger chunk, take ~300 MiB from the cache for good). At 6.0 GiB it lost on the long prompt, so it isn't set there, and the 8 GB laptop (6.84 GiB free) stays at 4,096. A 37K prompt at 5.0 GiB reads at 980 tok/s and now finishes, decoding at 13.8 tok/s without CUDA graphs (no VRAM left to build them).
+
+Correctness, 64 forced tokens: with the same chunks, groups against one group are bit for bit equal (5.0, 3.6 and 5.6 GiB), and `main` against #22 on the whole card is bit for bit equal. Where the chunk size changes (5.0 and 3.6 GiB), KL mean 4.6e-3 / 5.8e-3, top-1 61/63 and 62/63, differing only where the two best tokens were within 0.006–0.13 of each other.
+
+The README's L4 table keeps its 8, 12 and 16 GB rows from before #22 until the [L4 notebook](colab-l4-main-refresh.ipynb) is run again on `main`; the laptop's small-card rows likewise.
 
 ## 3. NVIDIA L4 on Colab, shrunk to smaller cards
 
