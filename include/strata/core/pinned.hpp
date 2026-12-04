@@ -28,6 +28,7 @@ struct PinnedArena {
     PageBacking backing = PageBacking::NormalPages;
     std::string note;              // why the backing is what it is, for the startup print
     uint64_t locked_bytes = 0;     // resident via the working-set lock when CUDA could not pin it
+    uint64_t locked_off = 0;       // where the lock starts (0 with MAYA_ARENA_LOCK=all)
     /// Plan v0.3 P5: when the whole arena cannot be registered, it is registered in `slice`-byte pieces from the
     /// start; this is the pinned prefix (a copy that stays inside one slice can then DMA straight from the arena).
     uint64_t registered_bytes = 0;

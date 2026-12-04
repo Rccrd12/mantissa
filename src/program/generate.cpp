@@ -878,30 +878,50 @@ void mem_regions_report() {
         }
         a = (uint8_t*) mbi.BaseAddress + mbi.RegionSize;
     }
+    // resident share of an allocation: one QueryWorkingSetEx over a sample of up to 4096 of its pages
+    auto resident = [](uintptr_t base, unsigned long long bytes) -> double {
+        const unsigned long long pages = bytes >> 12;
+        const unsigned long long step = pages > 4096 ? pages / 4096 : 1;
+        std::vector<PSAPI_WORKING_SET_EX_INFORMATION> q;
+        for (unsigned long long i = 0; i < pages && q.size() < 4096; i += step) {
+            PSAPI_WORKING_SET_EX_INFORMATION w{};
+            w.VirtualAddress = (void*) (base + (i << 12));
+            q.push_back(w);
+        }
+        unsigned long long valid = 0;
+        if (!q.empty() && K32QueryWorkingSetEx(GetCurrentProcess(), q.data(), (DWORD) (q.size() * sizeof q[0])))
+            for (const auto& w : q) valid += w.VirtualAttributes.Valid;
+        return q.empty() ? 0.0 : 100.0 * (double) valid / (double) q.size();
+    };
     unsigned long long priv = 0, mapped = 0, image = 0;
+    // growths: every allocation new or grown since the last mark; the 64 MiB+ ones listed, the rest summed
+    struct Grow { uintptr_t base; unsigned long long now, before; DWORD type; };
+    std::vector<Grow> grown;
     for (const auto& [base, g] : now) {
         (g.type == MEM_PRIVATE ? priv : g.type == MEM_MAPPED ? mapped : image) += g.commit;
         const auto it = last.find(base);
         const unsigned long long before = it == last.end() ? 0 : it->second;
-        if (g.commit >= before + (64ull << 20)) {
-            // resident share: one QueryWorkingSetEx over a sample of up to 4096 of its pages
-            const unsigned long long pages = g.commit >> 12;
-            const unsigned long long step = pages > 4096 ? pages / 4096 : 1;
-            std::vector<PSAPI_WORKING_SET_EX_INFORMATION> q;
-            for (unsigned long long i = 0; i < pages && q.size() < 4096; i += step) {
-                PSAPI_WORKING_SET_EX_INFORMATION w{};
-                w.VirtualAddress = (void*) (base + (i << 12));
-                q.push_back(w);
-            }
-            unsigned long long valid = 0;
-            if (!q.empty() && K32QueryWorkingSetEx(GetCurrentProcess(), q.data(), (DWORD) (q.size() * sizeof q[0])))
-                for (const auto& w : q) valid += w.VirtualAttributes.Valid;
+        if (g.commit > before) grown.push_back({base, g.commit, before, g.type});
+    }
+    std::sort(grown.begin(), grown.end(), [](const Grow& x, const Grow& y) { return x.now - x.before > y.now - y.before; });
+    unsigned long long small_n = 0, small_b = 0, small_res = 0;
+    int listed = 0;
+    for (const Grow& g : grown) {
+        const unsigned long long d = g.now - g.before;
+        if (d >= (64ull << 20) || (listed < 12 && d >= (1ull << 20))) {
+            ++listed;
             std::fprintf(stderr, "maya trace:   %s allocation at %p: %llu MiB committed (%+lld MiB), ~%.0f%% resident\n",
-                         g.type == MEM_PRIVATE ? "private" : g.type == MEM_MAPPED ? "mapped" : "image", (void*) base,
-                         g.commit >> 20, (long long) (g.commit >> 20) - (long long) (before >> 20),
-                         q.empty() ? 0.0 : 100.0 * (double) valid / (double) q.size());
+                         g.type == MEM_PRIVATE ? "private" : g.type == MEM_MAPPED ? "mapped" : "image", (void*) g.base,
+                         g.now >> 20, (long long) (g.now >> 20) - (long long) (g.before >> 20), resident(g.base, g.now));
+        } else {
+            ++small_n;
+            small_b += d;
+            small_res += (unsigned long long) (resident(g.base, g.now) * (double) d / 100.0);
         }
     }
+    if (small_n > 0)
+        std::fprintf(stderr, "maya trace:   and %llu smaller growths: %llu MiB, ~%llu MiB of it resident\n", small_n,
+                     small_b >> 20, small_res >> 20);
     std::fprintf(stderr, "maya trace:   committed: private %llu MiB, mapped %llu MiB, image %llu MiB\n", priv >> 20,
                  mapped >> 20, image >> 20);
     last.clear();

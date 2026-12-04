@@ -171,12 +171,20 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
                              "cudaHostRegister of the whole arena FAILED (" + std::string(cudaGetErrorString(e)) + "); ") +
                    std::to_string(registered_slices) + " slices pinned (" + std::to_string(registered_bytes >> 30) +
                    " GiB); " + note;
-            if (registered_bytes < bytes) {
-                const char* env = std::getenv("MAYA_ARENA_LOCK");
+            const char* env = std::getenv("MAYA_ARENA_LOCK");
+            if (env != nullptr && std::string(env) == "all") {
+                // MAYA_ARENA_LOCK=all: the registered slices too.  Under WDDM a cudaHostRegister'd page can leave
+                // the working set (a 128K run on the 32 GB laptop went from 18.4 to 7.6 GB of working set with 12 GiB
+                // of the arena registered), and the CPU pool then soft-faults it back; a VirtualLock'd page cannot.
+                const strata::platform::LockResult lr = strata::platform::lock_resident(base, bytes);
+                locked_bytes = lr.locked_bytes;
+                note = lr.note + " (the whole arena, MAYA_ARENA_LOCK=all); " + note;
+            } else if (registered_bytes < bytes) {
                 if (env == nullptr || std::string(env) != "0") {
                     const strata::platform::LockResult lr =
                         strata::platform::lock_resident((uint8_t*) base + registered_bytes, bytes - registered_bytes);
                     locked_bytes = lr.locked_bytes;
+                    locked_off = registered_bytes;
                     note = lr.note + "; " + note;
                 }
             }
@@ -212,7 +220,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
 
 PinnedArena::~PinnedArena() {
     if (base) {
-        if (locked_bytes) strata::platform::unlock_resident((uint8_t*) base + (slice_bytes ? registered_bytes : 0), locked_bytes);
+        if (locked_bytes) strata::platform::unlock_resident((uint8_t*) base + locked_off, locked_bytes);
         if (slice_bytes) {
             for (uint64_t off : slice_starts) cudaHostUnregister((uint8_t*) base + off);
         } else {
