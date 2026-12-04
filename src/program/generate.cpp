@@ -858,11 +858,18 @@ void start_serve_watchdog(int default_s) {
 
 /// MAYA_TRACE=1: the VRAM left at a step of the startup (finds what fills the card after the cache is sized)
 void mem_mark(const char* where) {
-    static const bool on = std::getenv("MAYA_TRACE") != nullptr;
+    static const bool on = std::getenv("MAYA_TRACE") != nullptr || fault_trace_on();
     if (!on) return;
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    std::fprintf(stderr, "maya trace: %lld MiB free after %s\n", (long long) (free_b >> 20), where);
+    // and the host side: the private commit (Windows: PagefileUsage) is where ~4.9 GB appeared between "session is
+    // up" and the first window on the 8 GB laptop
+    static unsigned long long commit0 = 0;
+    const MemSample m = mem_sample();
+    const long long d = commit0 ? (long long) m.commit_mib - (long long) commit0 : 0;
+    commit0 = m.commit_mib;
+    std::fprintf(stderr, "maya trace: %lld MiB free after %s; host private %llu MiB (%+lld), working set %llu MiB, "
+                         "%llu MiB available\n", (long long) (free_b >> 20), where, m.commit_mib, d, m.rss_mib, m.avail_mib);
 }
 
 int argmax(const std::vector<float>& v) {
@@ -8968,6 +8975,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
         }
+        mem_mark("the prompt");
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
@@ -9468,7 +9476,9 @@ int main(int argc, char** argv) {
             if (first_window) {
                 first_window = false;
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+                mem_mark("the first verify window");
             }
+            if (rounds == 8) mem_mark("8 verify windows");
             // plan v0.3 P6: the adaptive tier's host work (ranking, copy submission) runs on its own thread while the
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
             const unsigned long long fr1 = fault_trace_on() ? fault_count() : 0;
