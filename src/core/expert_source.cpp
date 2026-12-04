@@ -1550,7 +1550,15 @@ bool arena_fits(uint64_t bytes, uint64_t* avail_out, uint64_t* margin_out) {
     }
     if (avail_out) *avail_out = avail;
     if (margin_out) *margin_out = margin;
-    return avail >= bytes + margin;
+    if (avail >= bytes + margin) return true;
+    // The free RAM undercounts what the arena can have: the OS trims idle programs' pages when the arena is locked.
+    // Measured on the 32 GB laptop with the user's apps open: 13.6-16.1 GB available at the choice, the 18 GiB arena
+    // loaded anyway and decoded 51 tok/s against the GGUF tier's 25.  So also take it where the RAM itself holds the
+    // arena with a quarter of it (at least 8 GiB) left to everything else, while at least half the arena is free now
+    // (a PC whose RAM is really in use keeps the tier).  MAYA_ARENA_MARGIN_GB set: the free RAM alone decides.
+    if (std::getenv("MAYA_ARENA_MARGIN_GB") != nullptr) return false;
+    const uint64_t keep = std::max<uint64_t>(8ull << 30, total / 4);
+    return total >= bytes + keep && avail >= bytes / 2;
 }
 
 GgufExpertSource::~GgufExpertSource() { close(); }

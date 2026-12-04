@@ -2332,7 +2332,7 @@ Engine options, in the config's `"args"`:
 | `--expert-cache` | `auto` | experts in VRAM: `auto` takes the free VRAM less the reserve; a number caps it |
 | `--vram-reserve-mib` | 700 | VRAM left free for the driver, the desktop and other programs |
 | `--expert-profile` | `<pack>/expert-profile.bin` | the ranking of every (layer, expert) pair: which start in VRAM, then RAM |
-| `--experts-from-gguf` | `auto` | `auto`: the experts from the GGUF (RAM tier, then the file) when the free RAM cannot hold them all plus max(2 GiB, 6% of the RAM) for the OS (`MAYA_ARENA_MARGIN_GB`), else all in RAM (1.6x faster on Qwen4); `on` / `off` force it |
+| `--experts-from-gguf` | `auto` | `auto`: the experts from the GGUF (RAM tier, then the file) when neither the free RAM holds them all plus max(2 GiB, 6% of the RAM) for the OS (`MAYA_ARENA_MARGIN_GB`), nor the RAM itself with a quarter of it (8 GiB at least) to spare and half of them free now; else all in RAM (1.6-2x faster on Qwen4); `on` / `off` force it |
 | `--mtp` | `<pack>/mtp` | the MTP drafter's folder - always loaded (the engine's server needs it) |
 | `--mtp-max-t` | the setup's measurement | `1`: the drafter's drafts off (windows of one token, prompt-lookup drafts only) - where drafting does not measure faster; unset: drafts up to `--spec` |
 | `--spec` | 4 | the decode window's tokens (the drafts plus one) |
