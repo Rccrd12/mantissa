@@ -411,7 +411,7 @@ class OtherQuantsTest(unittest.TestCase):
         self.assertEqual((ud["family"], ud["group"], ud["by"], ud["note"]), ("qwen", "other", "unsloth", ""))
         self.assertEqual(ud["name"], "Qwen-3.8-Flash-Next · unsloth UD-IQ2_XS")
         self.assertEqual(c["cyber-frost"]["group"], "maya")
-        self.assertEqual(sorted(i for i, m in c.items() if m["family"] == "qwen"), ["cyber-frost", "qwen-ud-iq2_xs"])
+        self.assertEqual(sorted(i for i, m in c.items() if m["family"] == "qwen"), ["cyber-frost", "qwen-ud-iq2_xs", "qwen4-35b"])
         self.assertNotIn("qwen-ud-iq2_xs", {m["id"] for m in self.cat(ccs=(61,))})   # (Pascal: QWEN_MIN_CC)
         self.assertIn("qwen-ud-iq2_xs", {m["id"] for m in self.cat(ccs=(70,))})
         self.assertIn("qwen-ud-iq2_xs", {m["id"] for m in self.cat("hip", ())})
@@ -433,6 +433,30 @@ class OtherQuantsTest(unittest.TestCase):
         c = {m["id"]: m for m in self.cat()}
         self.assertTrue(c["qwen-ud-iq2_xs"]["installed"])
         self.assertFalse(c["cyber-frost"]["installed"])
+
+    def test_qwen4_35b(self):
+        """Qwen4-35B-A3B in unsloth's UD-Q4_K_S: under "Other quants" by unsloth, offered where the Qwen path runs, its
+        setup id on the command line, its two shards' size (text only: no vision tower), installed by its own config."""
+        c = {m["id"]: m for m in self.cat()}
+        q4 = c["qwen4-35b"]
+        self.assertEqual((q4["family"], q4["group"], q4["by"]), ("qwen", "other", "unsloth"))
+        self.assertEqual(q4["name"], "Qwen4-35B-A3B · unsloth UD-Q4_K_S")
+        self.assertNotIn("qwen4-35b", {m["id"] for m in self.cat(ccs=(61,))})
+        self.assertNotIn("qwen4-35b", {m["id"] for m in self.cat("metal", ())})
+        cmd = model_pull.setup_command("qwen4-35b", {"installer": {"models_dir": "/m"}})
+        self.assertEqual(cmd[cmd.index("--model"):cmd.index("--download-model")], ["--model", "qwen4-35b"])
+        model_pull._other_gb.clear()
+        try:
+            self.assertAlmostEqual(model_pull._other_sizes()["qwen4-35b"], 34.2, delta=0.1)
+        finally:
+            model_pull._other_gb.clear()
+        self.assertFalse(q4["installed"])
+        (self.root / "maya-qwen4-35b.json").write_text(json.dumps(
+            {"exe": "x", "args": ["--pack", "p", "--ple-gguf", "g"],
+             "installer": {"family": "qwen", "quant": "Qwen4-35B-A3B-UD-Q4_K_S", "qwen_quant": "qwen4-35b"}}))
+        c = {m["id"]: m for m in self.cat()}
+        self.assertTrue(c["qwen4-35b"]["installed"])
+        self.assertFalse(c["qwen-ud-iq2_xs"]["installed"])
 
 
 if __name__ == "__main__":

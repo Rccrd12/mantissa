@@ -62,7 +62,13 @@ GLM53 = "glm53"
 QUANT_SAMPLING = {("glm", "Maya-XS"): {"temperature": 0.7, "top_p": 0.95, "min_p": 0.05},
                   # Qwen3.8-Flash-Next itself (unsloth's UD-IQ2_XS, by its installer "quant"): Qwen/Qwen3.8-Flash-Next's
                   # card, thinking mode - temperature 1.0, top_p 0.95, top_k 20, min_p 0
-                  ("qwen", "Qwen3.8-Flash-Next-UD-IQ2_XS"): {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}}
+                  ("qwen", "Qwen3.8-Flash-Next-UD-IQ2_XS"): {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+                  # Qwen4-35B-A3B (unsloth's UD-Q4_K_S): Qwen/Qwen4-35B-A3B's card, thinking mode - temperature 1.0,
+                  # top_p 0.95, top_k 20, min_p 0 (presence and repetition penalties none)
+                  ("qwen", "Qwen4-35B-A3B-UD-Q4_K_S"): {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}}
+# A quant with a thinking level of its own when a request names none: Qwen4-35B-A3B's template's default, high (its
+# levels low / high / xhigh / off), not CYBER-FROST's xhigh
+QUANT_EFFORT = {("qwen", "Qwen4-35B-A3B-UD-Q4_K_S"): "high"}
 
 
 def model_defaults(cfg: dict) -> tuple:
@@ -70,7 +76,7 @@ def model_defaults(cfg: dict) -> tuple:
     quant's own sampling where it has one: QUANT_SAMPLING), copies."""
     key = model_key(cfg)
     sampling, effort = MODEL_DEFAULTS.get(key, MODEL_DEFAULTS["glm"])
-    return dict(QUANT_SAMPLING.get((key, tier_of(cfg)), sampling)), effort
+    return dict(QUANT_SAMPLING.get((key, tier_of(cfg)), sampling)), QUANT_EFFORT.get((key, tier_of(cfg)), effort)
 
 
 _g53 = None
@@ -203,13 +209,16 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("deepseek", "abliterated-256g"): "orcarouter Abliterated Mix-256G",
           ("minimax", "exl3"): "EXL3 3.5 bpw", ("qwen", "q5_k_m"): "Q5_K_M",
           ("qwen", "ud-iq2_xs"): "unsloth UD-IQ2_XS",   # (the base model in unsloth's GGUF: maya.QWEN_UD)
+          ("qwen", "qwen4-35b"): "unsloth UD-Q4_K_S",   # (Qwen4-35B-A3B in unsloth's GGUF: maya.QWEN4)
           ("hy4", "q4_k_m"): "Q4_K_M"}                  # (AngelSlim's Q4_K_M of Hy4-flash: maya.HY4)
 # files of the base model rather than CYBER-FROST: the model's name on screen without "(CYBER-FROST)"
-SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next"}
+SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next", ("qwen", "qwen4-35b"): "Qwen4-35B-A3B"}
 # CYBER-FROST-3.8-PS: its one GGUF (peasantsmith/CYBER-FROST-3.8-PS-GUFF) - the setup ids it is asked for by
 QWEN_IDS = ("cyber-frost", "cyber-frost-3.8", "cyber-frost-3.8-ps", "cyber-frost-3.8-ps-q5_k_m", "cyber-frost-q5_k_m")
 # unsloth's UD-IQ2_XS of Qwen3.8-Flash-Next: the setup ids it is asked for by (the first: the Models page's)
 QWEN_UD_IDS = ("qwen-ud-iq2_xs", "qwen3.8-flash-next-ud-iq2_xs", "qwen3.8-ud-iq2_xs", "qwen3.8-flash-next-ud-iq2-xs")
+# unsloth's UD-Q4_K_S of Qwen4-35B-A3B: the setup ids it is asked for by (the first: the Models page's)
+QWEN4_IDS = ("qwen4-35b", "qwen4-35b-a3b", "qwen4-35b-a3b-ud-q4_k_s", "qwen4-35b-ud-q4_k_s", "qwen4")
 # Hy4-flash: AngelSlim's Q4_K_M GGUF (two shards) - the setup ids it is asked for by (the first: the Models page's).
 # "hy4-flash" and "hy4" alone are the model: its files are then asked (Maya's quants and this one), or --hy4-quant
 HY4_IDS = ("hy4-flash-q4_k_m", "hy4-q4_k_m")
@@ -246,7 +255,7 @@ def config_stem(family: str, key: str | None) -> str | None:
     always had (GLM's maya-<download>.json, DeepSeek's maya-ds4.json, MiniMax's EXL3 maya-mm3.json - installs and
     their run scripts point at them; a second DeepSeek quant beside the first: maya.ds4_config_path's own name).  MiniMax's GGUFs, new with the scheme, are the first named by it."""
     if family == "qwen":
-        return "maya-qwen-ud-iq2_xs" if key == "ud-iq2_xs" else "maya-cyber-frost"
+        return {"ud-iq2_xs": "maya-qwen-ud-iq2_xs", "qwen4-35b": "maya-qwen4-35b"}.get(key, "maya-cyber-frost")
     if family == "hy4" and key == "q4_k_m":            # (AngelSlim's Q4_K_M: the config's name since its first setup)
         return "maya-hy4-flash"
     return f"maya-{setup_id(family, key)}" if family in ("minimax", "hy4") and setup_id(family, key) else None
@@ -269,6 +278,8 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return "qwen", "q5_k_m"
     if low in QWEN_UD_IDS:
         return "qwen", "ud-iq2_xs"
+    if low in QWEN4_IDS:
+        return "qwen", "qwen4-35b"
     if low in HY4_IDS:
         return "hy4", "q4_k_m"
     if low == "hy4":                                   # (the model by its short name: its files then asked)

@@ -159,5 +159,50 @@ class ServerClose(unittest.TestCase):
                 self.assertIsNone(svc._closed_as_rendered(ids, tok.encode("Done."), end))
 
 
+QWEN4 = ROOT / "serve/fixtures/qwen4_35b/chat_template.jinja"
+
+
+class Qwen4Template(unittest.TestCase):
+    """Qwen4-35B-A3B's template (unsloth's GGUF copy): it compiles ({% generation %} blocks), counts as Qwen's (tools
+    in OpenAI's form, past thinking kept), and gets the server's levels in its own words - low / high / xhigh, off as
+    enable_thinking=false - never one it raises on (medium, auto)."""
+
+    def render(self, **req):
+        tpl = ChatTemplate(QWEN4)
+        m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "hi"}], **req})
+        return tpl.render(m, tools=t, **kw)
+
+    def test_flags(self):
+        tpl = ChatTemplate(QWEN4)
+        self.assertEqual((tpl.qwen, tpl.keeps_thinking, tpl.qwen4_effort, tpl.forced_thinking),
+                         (True, True, True, False))
+        self.assertFalse(ChatTemplate(QWEN).qwen4_effort)
+
+    def test_levels(self):
+        sys_line = lambda out: out.split("\n")[1]   # noqa: E731
+        for effort, word in ((None, "high"), ("low", "low"), ("medium", "high"), ("high", "high"), ("xhigh", "xhigh"),
+                             ("max", "xhigh"), ("auto", "high"), ("none", "off")):
+            req = {"reasoning_effort": effort} if effort else {}
+            with self.subTest(effort):
+                out = self.render(**req)
+                self.assertEqual(sys_line(out), f"Reasoning effort is set to {word}.<|im_end|>")
+                self.assertTrue(out.endswith("<|im_start|>assistant\n<think>" + ("</think>" if word == "off" else "")))
+        out = self.render(chat_template_kwargs={"enable_thinking": False})
+        self.assertTrue(out.endswith("<think></think>"))
+
+    def test_history_and_tools(self):
+        tpl = ChatTemplate(QWEN4)
+        out = tpl.render([{"role": "user", "content": "a"},
+                          {"role": "assistant", "content": "b", "reasoning_content": "r",
+                           "tool_calls": [{"id": "1", "type": "function",
+                                           "function": {"name": "f", "arguments": {"x": 1}}}]},
+                          {"role": "tool", "tool_call_id": "1", "content": "ok"}],
+                         tools=[{"type": "function", "function": {"name": "f", "parameters": {}}}])
+        self.assertIn("<|im_start|>assistant\n<think>r</think>b<tool_call>\n<function=f>\n<parameter=x>\n1\n"
+                      "</parameter>\n</function>\n</tool_call><|im_end|>\n", out)
+        self.assertIn('<tools>\n{"type": "function", "function": {"name": "f"', out)
+        self.assertIn("<|im_start|>tool\nok\n<|im_end|>\n", out)
+
+
 if __name__ == "__main__":
     unittest.main()

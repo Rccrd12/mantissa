@@ -777,7 +777,30 @@ QWEN_UD = "ud-iq2_xs"                              # (its key: --qwen-quant, the
 QWEN_UD_DIR = "Qwen3.8-Flash-Next-UD-IQ2_XS"       # (its folder in the models folder, the installer's "quant")
 QWEN_UD_MANIFEST = ROOT / "tools" / "qwen" / "download_unsloth.json"
 QWEN_UD_MODEL_NAME = "qwen3.8-flash-next"
-QWEN_QUANTS = ("q5_k_m", QWEN_UD)
+# Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B: qwen4exp at 35B, 3B active - 40 layers, 256 experts with 8 a token, GatedDeltaNet
+# layers with sparse attention every 4th, hyper-connections, a per-layer n-gram table, an MTP block) in unsloth's
+# UD-Q4_K_S GGUF: the same Qwen path, two shards (1 the weights with the MTP block, 2 the n-gram table alone; pinned,
+# sha256-checked: tools/qwen/download_qwen4_35b.json).  Made for one 8 GB GPU: its 18 GiB of experts fit a 32 GB PC's
+# RAM (the engine's resident arena: --experts-from-gguf auto), the most-routed in VRAM.  Measured on a laptop (RTX 5070
+# Laptop 8 GB, Core Ultra 9 285H, 32 GB): 53-60 tok/s decoded with its MTP drafts in windows of 2 (--spec 2), prompts
+# read at ~1000 tok/s; its n-gram table read unbuffered (--ple-io direct, 256 rows in flight).  Past QWEN4_KV_VRAM of
+# the VRAM the KV cache streams from pinned RAM (--kv-resident: 64K at the speed of 16K on 8 GB).
+QWEN4 = "qwen4-35b"                                # (its key: --qwen-quant, the installer record's qwen_quant)
+QWEN4_DIR = "Qwen4-35B-A3B-UD-Q4_K_S"              # (its folder in the models folder, the installer's "quant")
+QWEN4_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_35b.json"
+QWEN4_MODEL_NAME = "qwen4-35b-a3b"
+QWEN4_PROFILE = ROOT / "data" / "expert-profile-qwen4-35b.bin"
+QWEN4_CONTEXTS = [16384, 32768, 65536, 131072, 262144]
+QWEN4_DEFAULT_CONTEXT = 65536
+# KV bytes a context token: 10 sparse-attention layers (every 4th of 40), as QWEN_KV_BYTES's
+QWEN4_KV_BYTES = 10 * (2 * 2 * 256 + 2 * 2 * 256 // 64 * 2 + 128)
+QWEN4_KV_VRAM = 0.03                               # (the share of the VRAM the resident KV cells may take)
+# the engine's settings measured best for it (on top of write_config_qwen's own, with --spec 2 and --prefill 2048)
+QWEN4_ARGS = ["--ple-io", "direct", "--ple-inflight", "256", "--experts-from-gguf", "auto"]
+# unsloth's GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key
+QWEN_UNSLOTH = {QWEN_UD: (QWEN_UD_DIR, QWEN_UD_MANIFEST, QWEN_UD_MODEL_NAME),
+                QWEN4: (QWEN4_DIR, QWEN4_MANIFEST, QWEN4_MODEL_NAME)}
+QWEN_QUANTS = ("q5_k_m", QWEN_UD, QWEN4)
 # Hy4-Flash (v1.1.68): Tencent's tencent/Hy4-flash (hy_v4_flash, 220B with its n-gram tables: 42 layers and an MTP
 # block, MLA attention with a sliding window and 12 indexed layers, 512 experts, 16 a token, 4 hyper-connection streams,
 # Engram) on its own engine maya-hy4 (src/hy4; NVIDIA: CUDA, Linux and Windows, V100 on; AMD: HIP, Linux - a
@@ -2014,7 +2037,9 @@ def choose_family(a, prev: dict) -> str:
              "in peasantsmith's GGUF, on Maya's own Qwen path; NVIDIA from V100 on or AMD, Linux or Windows; all its "
              f"experts in about {qwen_entry()['memory_gb']:.0f} GB of VRAM and RAM together{here}, with less the others "
              "read from the SSD; tool calls, its three reasoning efforts, MTP drafting, up to a 256K context; text only. "
-             f"Or the base model itself in unsloth's UD-IQ2_XS GGUF ({qwen_entry(QWEN_UD)['download_gb']:.0f} GB).")]
+             f"Or the base model itself in unsloth's UD-IQ2_XS GGUF ({qwen_entry(QWEN_UD)['download_gb']:.0f} GB); "
+             f"or Qwen's small Qwen4-35B-A3B in unsloth's UD-Q4_K_S GGUF ({qwen_entry(QWEN4)['download_gb']:.0f} GB: "
+             "one 8 GB GPU and 32 GB of RAM, 50-60 tok/s on a laptop).")]
     keys = ("glm", "glm53") + FAMILIES[1:]             # (the rows: GLM-5.3 (744B) is its own row of the "glm" family)
     # Hy4-Flash, the last row: Maya's own sizes that are uploaded (hy4_published), then Tencent's own Q4_K_M;
     # --model / --hy4-quant name it either way (AMD under Windows: experimental - check_pc says so)
@@ -3345,9 +3370,10 @@ def import_catalog(models: Path) -> list:
     q = tolerant(qwen_entry)
     if q:
         entry(QWEN, QWEN, q)
-    q = tolerant(qwen_entry, QWEN_UD)
-    if q:
-        entry(QWEN_UD_DIR, QWEN_UD_DIR, q)
+    for quant, (qdir, _, _) in QWEN_UNSLOTH.items():
+        q = tolerant(qwen_entry, quant)
+        if q:
+            entry(qdir, qdir, q)
     h = tolerant(hy4_entry) if hy4_published(HY4_Q4) else None   # (Tencent's own Q4_K_M: its trunk, the same table)
     if h:
         entry(h["dir"], h["dir"], h)
@@ -9954,24 +9980,27 @@ def qwen_entry(quant: str = "q5_k_m") -> dict:
     """CYBER-FROST-3.8-PS's download (tools/qwen/download.json) as a MODELS entry (offer_download's form); quant
     QWEN_UD: unsloth's UD-IQ2_XS of Qwen3.8-Flash-Next (tools/qwen/download_unsloth.json: its n-gram shard from Maya's
     repo, its MTP head from the repo's top - "sources")."""
-    if quant == QWEN_UD:
-        man = read_json(QWEN_UD_MANIFEST)
-        if not man.get("files") or not man.get("revision") or not man.get("ngram") or not man.get("mtp"):
-            fail(f"{QWEN_UD_MANIFEST} is missing or damaged",
-                 "restore it (git checkout tools/qwen/download_unsloth.json)")
+    if quant in QWEN_UNSLOTH:
+        _, path, _ = QWEN_UNSLOTH[quant]
+        man = read_json(path)
+        if not man.get("files") or not man.get("revision") or not man.get("ngram") or \
+                (quant == QWEN_UD and not man.get("mtp")):
+            fail(f"{path} is missing or damaged",
+                 f"restore it (git checkout tools/qwen/{path.name})")
         src = man.get("sources") or {}
-        return {"about": f"Qwen3.8-Flash-Next in unsloth's UD-IQ2_XS GGUF ({man.get('about', '')}); "
-                         f"{man.get('license', 'the Qwen Community License')}",
+        return {"about": f"{man.get('model', 'Qwen3.8-Flash-Next')} in unsloth's {man.get('quant', 'UD-IQ2_XS')} GGUF "
+                         f"({man.get('about', '')}); {man.get('license', 'the Qwen Community License')}",
                 "format": "qwen-gguf", "repo": man["repo"], "revision": man["revision"],
                 "folder": man.get("folder", ""),
                 "files": {k: v[0] for k, v in man["files"].items()},
                 "sha256": {k: v[1] for k, v in man["files"].items()},
                 "sources": {k: (v["repo"], v["revision"]) for k, v in src.items()},
                 "source_folders": {k: v.get("folder", "") for k, v in src.items()},
-                "ngram": man["ngram"], "mtp": man["mtp"],
+                "ngram": man["ngram"], "mtp": man.get("mtp"),
                 "download_gb": sum(v[0] for v in man["files"].values()) / 1e9,
                 "ngram_gb": man["files"][man["ngram"]][0] / 1e9,
-                "memory_gb": float(man.get("memory_gb") or 47)}
+                "memory_gb": float(man.get("memory_gb") or 47),
+                "contexts": man.get("contexts"), "vision": man.get("vision")}
     man = read_json(QWEN_MANIFEST)
     if not man.get("files") or not man.get("revision"):
         fail(f"{QWEN_MANIFEST} is missing or damaged", "restore it (git checkout tools/qwen/download.json)")
@@ -9983,9 +10012,17 @@ def qwen_entry(quant: str = "q5_k_m") -> dict:
             "memory_gb": float(man.get("memory_gb") or 84)}
 
 
-def qwen_kv_gb(ctx: int) -> float:
+def qwen_kv_gb(ctx: int, quant: str = "q5_k_m") -> float:
     """GB of VRAM the context's KV cache takes (the GatedDeltaNet layers' state is fixed: ~0.1 GB)."""
-    return ctx * QWEN_KV_BYTES / 2**30
+    return ctx * (QWEN4_KV_BYTES if quant == QWEN4 else QWEN_KV_BYTES) / 2**30
+
+
+def qwen4_kv_resident(ctx: int, vram: float) -> int | None:
+    """Qwen4-35B-A3B: the KV cells a sparse-attention layer keeps in VRAM (--kv-resident; the rest streamed from pinned
+    RAM) - the most whose cache takes at most QWEN4_KV_VRAM of the VRAM, in steps of 4096 (8 GB: 20480, measured: 64K
+    at 16K's decode rate), or None when the whole context fits that."""
+    cells = int(QWEN4_KV_VRAM * vram * 2**30 / QWEN4_KV_BYTES) // 4096 * 4096
+    return max(cells, 4096) if ctx > cells else None
 
 
 def qwen_recommended_context(vram: float, starved: bool = False) -> int:
@@ -10007,7 +10044,7 @@ def qwen_dir(a, models: Path, prev: dict, quant: str = "q5_k_m") -> Path:
         d = Path(args[args.index("--native") + 1]).parent
         if d.is_dir():
             return d
-    return models / (QWEN_UD_DIR if quant == QWEN_UD else QWEN)
+    return models / (QWEN_UNSLOTH[quant][0] if quant in QWEN_UNSLOTH else QWEN)
 
 
 def link_published(dst: Path, size: int, sha: str, places: list) -> Path | None:
@@ -10042,7 +10079,7 @@ def link_published(dst: Path, size: int, sha: str, places: list) -> Path | None:
 def qwen_places(models: Path, rel: str) -> list:
     """Where another Qwen setup keeps the file `rel` (relative to its model folder): both quants' default folders in the
     models folder and the folders of the Qwen configs here."""
-    dirs = [models / QWEN, models / QWEN_UD_DIR]
+    dirs = [models / QWEN] + [models / v[0] for v in QWEN_UNSLOTH.values()]
     for c in configs():
         cfg = read_json(c)
         if config_family(cfg) == "qwen" and (cfg.get("installer") or {}).get("model_dir"):
@@ -10074,7 +10111,7 @@ def qwen_model_step(a, d: Path, quant: str = "q5_k_m", models: Path | None = Non
     return files
 
 
-def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None = None) -> Path:
+def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None = None, quant: str = "q5_k_m") -> Path:
     """tools/iq_pack.py's pack in <model>/pack (the index of every tensor, the small float weights, the tokenizer with
     the GGUF's chat template), and the MTP drafter built from the GGUF's NextN block (<pack>/mtp, tools/mtp_from_gguf.py;
     mtp_gguf: unsloth's separate MTP head) - built again when its tools or the model files changed."""
@@ -10098,12 +10135,15 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
     missing = [f for f in PACK_FILES if not (pack / f).exists()]
     if missing:
         fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
-    say("  The MTP drafter from the model's NextN block (its 512 experts requantized to 2 bits for the drafts; a few "
-        "minutes) ...")
+    say(f"  The MTP drafter from the model's NextN block (its {256 if quant == QWEN4 else 512} experts requantized to 2 "
+        "bits for the drafts; a few minutes) ...")
     run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_gguf or files[0]),
          "--out", str(pack / "mtp")], env=env)
-    if QWEN_PROFILE.exists():                          # (the shipped ranking of the experts: which start in VRAM)
-        shutil.copyfile(QWEN_PROFILE, pack / "expert-profile.bin")
+    profile = QWEN4_PROFILE if quant == QWEN4 else QWEN_PROFILE   # (the shipped ranking: which start in VRAM;
+    if profile.exists():                                          #  each model its own - 40 x 256 for Qwen4-35B)
+        shutil.copyfile(profile, pack / "expert-profile.bin")
+    else:
+        (pack / "expert-profile.bin").unlink(missing_ok=True)
     stamp_pack(pack, files)
     rec = read_json(pack / PACK_SOURCES)
     rec["tools"] = tools
@@ -10113,7 +10153,8 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
 
 
 def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int, models: Path, d: Path,
-                      vision: dict | None = None, quant: str = "q5_k_m", ple: Path | None = None) -> Path:
+                      vision: dict | None = None, quant: str = "q5_k_m", ple: Path | None = None,
+                      kv_resident: int | None = None) -> Path:
     """maya-cyber-frost.json (maya-cyber-frost-hip.json on AMD; unsloth's UD-IQ2_XS: maya-qwen-ud-iq2_xs.json) and its
     start script.  A setup again keeps what the config before says that this one does not ask: its engine settings,
     where the server listens and its key; the model's own sampling and thinking level every setup.  ple: the shard
@@ -10131,6 +10172,12 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
             "auto", "--expert-cache", "auto", "--max-context", str(ctx), "--kv", QWEN_KV]
     if quant == QWEN_UD:                               # (its n-gram table memory-mapped: the page cache, never loaded)
         args += ["--ple-io", "mmap"]
+    if quant == QWEN4:                                 # (its measured settings: windows of 2, the table read unbuffered,
+        args[args.index("--spec") + 1] = "2"           #  the experts all in RAM when they fit; --kv-resident: the KV
+        args[args.index("--prefill") + 1] = "2048"     #  cells past QWEN4_KV_VRAM of the VRAM in pinned RAM)
+        args += QWEN4_ARGS
+        if kv_resident:
+            args += ["--kv-resident", str(kv_resident)]
     if profile.exists():
         args += ["--expert-profile", str(profile)]
     # (the engine's server needs the MTP drafter loaded - the setup always builds it; drafting off is --mtp-max-t 1)
@@ -10140,11 +10187,11 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
         args.append("--vision")
     kept = keep_args(old.get("args") or [], args, ("--mtp-max-t", "--kv", "--vram-reserve-mib", "--pool-workers",
                                                    "--experts-from-gguf", "--ple-io"))
-    inst = {"family": "qwen", "quant": QWEN_UD_DIR if quant == QWEN_UD else QWEN, "qwen_quant": quant}
+    inst = {"family": "qwen", "quant": QWEN_UNSLOTH[quant][0] if quant in QWEN_UNSLOTH else QWEN, "qwen_quant": quant}
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup: its card's)
     cfg = {"exe": str(EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
-           "model_name": QWEN_UD_MODEL_NAME if quant == QWEN_UD else QWEN_MODEL_NAME,
+           "model_name": QWEN_UNSLOTH[quant][2] if quant in QWEN_UNSLOTH else QWEN_MODEL_NAME,
            "gpu": [g["index"] for g in pc["gpus"]],
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
@@ -10323,9 +10370,12 @@ def choose_qwen_quant(a, prev: dict) -> str:
         rows.append((Q.shown("qwen", q, m["download_gb"]), None,
                      "Qwen3.8-Flash-Next itself in unsloth's UD-IQ2_XS GGUF (its n-gram table from Maya's repo, its MTP "
                      f"head, the experts in about {m['memory_gb']:.0f} GB of VRAM and RAM together)" if q == QWEN_UD else
+                     "Qwen's small one, Qwen4-35B-A3B (3B active a token), in unsloth's UD-Q4_K_S GGUF: made for one "
+                     f"8 GB GPU and a 32 GB PC (about {m['memory_gb']:.0f} GB of VRAM and RAM together), 50-60 tok/s "
+                     "there; Apache 2.0" if q == QWEN4 else
                      "Blackfrost-AI's cybersecurity fine-tune in peasantsmith's GGUF (Q5_K experts, all of them in about "
                      f"{m['memory_gb']:.0f} GB of VRAM and RAM together)"))
-    pick = choose("Which Qwen3.8-Flash-Next?", ["The files to set up:"], rows, QWEN_QUANTS.index(default),
+    pick = choose("Which Qwen?", ["The files to set up:"], rows, QWEN_QUANTS.index(default),
                   getattr(a, "yes", False))
     return QWEN_QUANTS[pick]
 
@@ -10350,13 +10400,24 @@ def set_up_qwen(a, prev: dict) -> Path | None:
         warn(f"{vram:.0f} GB of VRAM and {total:.0f} GB of RAM: below the ~{m['memory_gb']:.0f} GB that hold all of its "
              "experts - the engine reads the others from the SSD when they are routed (slower)")
     step(2, "your choices")                            # 2
-    ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - " +
-       ("unsloth's GGUF of Qwen3.8-Flash-Next " if quant == QWEN_UD else "a fine-tune of Qwen3.8-Flash-Next ") +
-       "(Qwen Community License 1.0: LICENSE.qwen-community-1.0; a Model-as-a-Service business needs Qwen's own license)")
-    rec = qwen_recommended_context(vram, vram + total < m["memory_gb"])
-    ctx = choose_context(a, prev_ctx, QWEN_CONTEXTS, rec)
+    q4 = quant == QWEN4
+    if q4:
+        ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - unsloth's GGUF of Qwen4-35B-A3B "
+           "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card); text only")
+        rec = QWEN4_DEFAULT_CONTEXT
+        ctx = choose_context(a, prev_ctx, QWEN4_CONTEXTS, rec)
+    else:
+        ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - " +
+           ("unsloth's GGUF of Qwen3.8-Flash-Next " if quant == QWEN_UD else "a fine-tune of Qwen3.8-Flash-Next ") +
+           "(Qwen Community License 1.0: LICENSE.qwen-community-1.0; a Model-as-a-Service business needs Qwen's own "
+           "license)")
+        rec = qwen_recommended_context(vram, vram + total < m["memory_gb"])
+        ctx = choose_context(a, prev_ctx, QWEN_CONTEXTS, rec)
+    resident = qwen4_kv_resident(ctx, min(g["vram_gb"] for g in pc["gpus"])) if q4 else None
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's VRAM)" if ctx == rec else "") +
-       f"; its KV cache: {qwen_kv_gb(ctx):.1f} GB of VRAM")
+       (f"; its KV cache: {qwen_kv_gb(resident, quant):.1f} GB of VRAM for the latest {resident} tokens, the rest "
+        f"{qwen_kv_gb(ctx - resident, quant):.1f} GB of RAM" if resident else
+        f"; its KV cache: {qwen_kv_gb(ctx, quant):.1f} GB of VRAM"))
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = qwen_dir(a, models, prev, quant)
@@ -10366,11 +10427,16 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     files = qwen_model_step(a, d, quant, models)       # 5
     if files is None:
         return None
-    ud = quant == QWEN_UD
-    pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if ud else None)   # 6
-    vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models)       # 7
+    ud = quant in QWEN_UNSLOTH
+    pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if ud and m.get("mtp") else None, quant)   # 6
+    if q4:                                             # 7 (maya-vision does not read Qwen4-35B's mmproj yet)
+        step(7, "images (the vision encoder)")
+        ok("not offered for Qwen4-35B-A3B yet: the model reads text only")
+        vision = None
+    else:
+        vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models)
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
-                                 d / m["ngram"] if ud else None)                # 8
+                                 d / m["ngram"] if ud else None, resident)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
         how = drafting_choice(a, "the MTP drafter", "10-40")
         if how != "measure":
@@ -10497,9 +10563,10 @@ def main() -> int:
                          "drafting (--drafting off: without; run on RTX 30 / A100 and newer, Linux); with "
                          "--model-dir: the files you have (the same as --model hy4-flash-maya-xs, hy4-flash-q4_k_m ...)")
     ap.add_argument("--qwen-quant", choices=list(QWEN_QUANTS),
-                    help=f"Qwen3.8-Flash-Next's files: q5_k_m = {Q.shown('qwen', 'q5_k_m')} (peasantsmith's GGUF), "
+                    help=f"Qwen's files: q5_k_m = {Q.shown('qwen', 'q5_k_m')} (peasantsmith's GGUF), "
                          f"{QWEN_UD} = Qwen3.8-Flash-Next in unsloth's UD-IQ2_XS GGUF (~81 GB with its vision tower; the same as --model "
-                         "qwen-ud-iq2_xs)")
+                         f"qwen-ud-iq2_xs), {QWEN4} = Qwen4-35B-A3B in unsloth's UD-Q4_K_S GGUF (~34 GB; one 8 GB GPU "
+                         "and 32 GB of RAM; the same as --model qwen4-35b)")
     ap.add_argument("--draft", choices=list(DRAFTS),
                     help="how the model drafts: mtp = its MTP block (the default), dflash2 = a DFlash2 drafter "
                          f"(downloads {DFLASH['bytes'] / 1e9:.1f} GB; NVIDIA RTX 30 / A100 and newer, Apple Silicon, "
