@@ -1,4 +1,4 @@
-"""Tune the engine's hardware-dependent settings on this PC (setup's --calibrate).
+"""Tune the engine's hardware-dependent settings on this PC (run by hand, with a config).
 
 Three settings depend on the machine more than on the model, and the defaults are right for the PC they were
 measured on (a Ryzen 5 7600 + RTX 5070 on PCIe 5):
@@ -14,7 +14,7 @@ per value.  Decode speed only: the prompt path streams every expert whatever the
 A setting is kept only when it beats the default by more than MIN_GAIN in an interleaved re-measurement - the
 adaptive expert tier and the OS make single measurements noisy by a few percent.
 
-    python tools/calibrate.py strata-q2_0.json        # measure and print; setup.py --calibrate also saves it
+    python tools/calibrate.py <config>.json           # measure and print
 """
 from __future__ import annotations
 

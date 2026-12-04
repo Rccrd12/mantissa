@@ -57,55 +57,10 @@ BF16_PROJECTIONS = (
 )
 BF16_OUTPUT = {"output_hc_down.weight", "output_hc_up.weight"}
 
-# The architectures the packer knows.  The BF16-preserve lists are PER ARCHITECTURE because each
-# engine reads different projections as high-precision: qwen4exp's hyper-connections use the
-# down/up/inject bottleneck names, glm5-next's mHC uses fn/base/scale, and their indexers do not
-# share a single tensor name.
-GLM5NEXT_BF16 = (
-    # the mHC mixes (the released config keeps these unquantized; the runner's glm_hc kernels
-    # consume them per token)
-    "hc_attn_fn.weight", "hc_attn_base.weight", "hc_attn_scale.weight",
-    "hc_ffn_fn.weight", "hc_ffn_base.weight", "hc_ffn_scale.weight",
-    # the indexer - at 1M context the selection IS the model's accuracy
-    "indexer.attn_q_b.weight", "indexer.attn_k.weight", "indexer_compressor_gate.weight",
-    "indexer_compressor_ape.weight", "indexer.proj.weight", "indexer.k_norm.weight",
-    "indexer.k_norm.bias",
-    # the router (F32 by config: moe_router_dtype float32).  Its noaux_tc selection bias, exp_probs_b.bias, is NOT
-    # here: it stays F32 as stored (#861: BF16 left 6-11 distinct values of 288 in a layer)
-    "ffn_gate_inp.weight",
-    # the KDA gates and norms (gates stay unquantized in the released model); the conv weights
-    # seed the whole KDA recurrence, so their quantization noise would accumulate per token
-    "ssm_a", "ssm_dt.bias", "ssm_norm.weight", "ssm_beta.weight",
-    "ssm_f_a.weight", "ssm_f_b.weight", "ssm_g_a.weight", "ssm_g_b.weight",
-    "ssm_conv1d_q.weight", "ssm_conv1d_k.weight", "ssm_conv1d_v.weight",
-    # the MLA norms and the 3-D absorbed projections that form the attention scores and values
-    "attn_q_a_norm.weight", "attn_kv_a_norm.weight",
-    "attn_k_b.weight", "attn_v_b.weight",
-)
-# The ONLY non-expert tensors a glm5-next pack may serve NATIVELY (quantized, read from the
-# GGUF by the Phase-4 driver's native reader): the attention projections and the dense/shared
-# FFN weights, which are exactly what dynamic recipes quantize on a real file.  Everything
-# else quantized fails the pack CLOSED - the packer errors instead of emitting a row the
-# engine would reject at load, far from where the mistake was made.
-GLM5NEXT_NATIVE_OK = (
-    "attn_q_a.weight", "attn_q_b.weight", "attn_kv_a_mqa.weight", "attn_output.weight",
-    # the KDA layers' separate projections (Q5_K in the UD recipe)
-    "attn_q.weight", "attn_k.weight", "attn_v.weight",
-    "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
-    "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
-    # the UD-IQ1_S recipe stores even the embedding and the head at Q4_K; the pack loader
-    # dequantizes them into the F32 arena at load (2x ~1.2 GB quantized)
-    "token_embd.weight", "output.weight",
-)
-ARCHITECTURES = ("qwen4exp", "glm5-next", "glm5next")   # unsloth spells it without the hyphen
-ARCHITECTURES += ("glm-dsa",)   # glm-dsa: GLM-5.3 744B, packed by tools/strata/glm_dsa_pack.py (B1.6)
+ARCHITECTURES = ("qwen4exp",)
 
 
 def needs_bf16(name: str, type_name: str, arch: str = "qwen4exp") -> bool:
-    if arch in ("glm5-next", "glm5next"):
-        # glm5-next has no PLE and no output_hc; its F32 router stays F32 (the runner reads it
-        # as F32 by config), so ONLY the listed projections take the BF16 path.
-        return name.startswith("blk.") and name.endswith(GLM5NEXT_BF16)
     if name in BF16_OUTPUT:
         return True
     if not name.startswith("blk."):
@@ -118,7 +73,7 @@ def index_shape(shape) -> tuple[int, int]:
     """The (ne0, ne1) the flat index row records for a tensor of GGUF shape `shape`.
 
     The engine reads packed tensors by BYTE OFFSET and the kernels by their own geometry, so a
-    3-D tensor (glm5-next's absorbed MLA projections and conv weights) packs as the 2-D view
+    3-D tensor packs as the 2-D view
     (ne0*ne1, ne2): GGUF lays element (i0, i1, i2) at i0 + ne0*i1 + ne0*ne1*i2, which is exactly
     row (i0 + ne0*i1) of the flattened view - byte-identical, no repacking."""
     if len(shape) >= 3:
@@ -196,11 +151,7 @@ def is_expert(name: str) -> bool:
 def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: str = "qwen4exp",
                      block_count: int | None = None) -> int:
     """Every non-expert tensor of the model: floats into dense.bin as stored (exact-BF16 F32 routers as BF16),
-    quantized ones native-only.
-
-    Fail-closed for glm5-next: a non-expert tensor that is neither float nor on the BF16 upgrade
-    list may only pass if GLM5NEXT_NATIVE_OK names it (the Phase-4 native reader's set); anything
-    else is a hard error.  The NextN/MTP block (blk.{block_count}.*, the runner skips MTP) is
+    quantized ones native-only.  The NextN/MTP block (blk.{block_count}.*, the runner skips MTP) is
     dropped from the pack entirely."""
     dropped = 0
     if not compat_bf16:
@@ -221,10 +172,9 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
                 if il.isdigit() and int(il) >= block_count:
                     dropped += 1
                     continue
-            # a trailing ne3 of 1 adds no bytes: some converters write glm5-next's conv weights as
-            # [4, 1, 8192, 1] instead of [4, 1, 8192], and index_shape packs both as (4, 8192)
+            # a trailing ne3 of 1 adds no bytes: index_shape packs [4, 1, 8192, 1] as (4, 8192)
             dims = len(t.shape) - (len(t.shape) == 4 and int(t.shape[3]) == 1)
-            if dims > 2 and not (arch in ("glm5-next", "glm5next") and dims == 3):
+            if dims > 2:
                 print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
                 return 1
             ne0, ne1 = index_shape(t.shape)
@@ -265,10 +215,6 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
                 pad = (-len(raw)) % ALIGN
                 fo.write(b"\0" * pad)
                 at += len(raw) + pad
-            elif arch in ("glm5-next", "glm5next") and not name.endswith(GLM5NEXT_NATIVE_OK):
-                print("%s is %s: not on the BF16 upgrade list nor the glm5-next native set "
-                      "(GLM5NEXT_NATIVE_OK); refusing to pack it silently" % (t.name, t.type_name))
-                return 1
             else:
                 served += 1
                 rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
@@ -378,20 +324,11 @@ def main() -> int:
     if arch not in ARCHITECTURES:
         print("general.architecture is %r; the packer knows %s" % (arch, " and ".join(ARCHITECTURES)))
         return 1
-    if arch == "glm-dsa":   # glm-dsa (B1.6): the per-arch lists, upcasts and the MTP block live in tools/strata/
-        sys.path.insert(0, str(HERE / "strata")); import glm_dsa_pack; return glm_dsa_pack.pack(a, src, out)  # noqa: E401,E702
-    if arch in ("glm5-next", "glm5next"):
-        # two spellings in the wild: llama.cpp's canonical "glm5-next" (llama-arch.cpp L156) and
-        # unsloth's "glm5next" - the KV PREFIX follows the same spelling, so it is read per file
-        prefix = "glm5-next." if arch == "glm5-next" else "glm5next."
-        print("%s: packing for the Glm5Model runner (quantized dense served natively; the driver "
-              "gate remains closed until the pack wiring lands - docs/GLM5-FLASH.md §9)" % arch)
     block_count = None
     trunk = None
-    # (a Qwen GGUF with its MTP block - qwen4exp, nextn_predict_layers 1, block_count 49 - the same: the trunk only)
-    if arch not in ("glm5-next", "glm5next"):
-        prefix = arch + "."
-    if arch in ("glm5-next", "glm5next") or int(g.metadata.get(prefix + "nextn_predict_layers", 0) or 0) > 0:
+    # (a Qwen GGUF with its MTP block - qwen4exp, nextn_predict_layers 1: the trunk only)
+    prefix = arch + "."
+    if int(g.metadata.get(prefix + "nextn_predict_layers", 0) or 0) > 0:
         bc = g.metadata.get(prefix + "block_count")
         if bc is None:
             print("%s: %sblock_count is missing; cannot tell the trunk from the NextN block" % (arch, prefix))
@@ -440,10 +377,7 @@ def main() -> int:
     else:
         n_layers = 1 + max(int(n.split(".")[1]) for n in T if n.startswith("blk.") and n.endswith("_exps.weight"))
     # the MoE layers only: the leading dense blocks ship no router and no experts
-    if arch in ("glm5-next", "glm5next"):
-        lead = int(g.metadata.get(prefix + "leading_dense_block_count", 0) or 0)
-    else:
-        lead = int(g.metadata.get("qwen4exp.leading_dense_block_count", 0) or 0)
+    lead = int(g.metadata.get(prefix + "leading_dense_block_count", 0) or 0)
     moe_layers = [l for l in range(n_layers) if l >= lead]
     first_moe = moe_layers[0]
     n_expert = int(T["blk.%d.ffn_gate_inp.weight" % first_moe].shape[1])  # router rows = experts kept
@@ -457,7 +391,7 @@ def main() -> int:
         if ts[0].type_name == ts[1].type_name:
             gt = str(ts[0].type_id)
         elif arch == "qwen4exp":
-            # unsloth's Qwen3.8 UD-IQ1_S: blk.18 keeps gate IQ2_S and up IQ2_XXS.  The row's type column
+            # a GGUF whose layer keeps gate and up in two types (gate IQ2_S, up IQ2_XXS).  The row's type column
             # becomes "gate:up" (only on such a layer - every other row stays byte-identical); the Qwen
             # engine reads it, an older engine refuses the line as malformed instead of misreading it
             gt = "%d:%d" % (ts[0].type_id, ts[1].type_id)

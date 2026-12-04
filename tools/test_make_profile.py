@@ -34,7 +34,7 @@ def full_base():
 
 class RankProfile(unittest.TestCase):
     def test_a_complete_base_hides_the_trace(self):
-        # the shipped profile's situation: it already ranks every pair, so the trace cannot move anything
+        # a base that already ranks every pair: the trace cannot move anything
         base = full_base()
         freq = defaultdict(int, {(5, 1): 10, (6, 2): 7})
         ranked, counts = MP.rank_profile(base, freq, NE)
@@ -98,47 +98,6 @@ class Main(unittest.TestCase):
             # and without --reorder it is the base's order, untouched
             self.run_main([str(trace), "--base", str(base), "--n-expert", str(NE), "--out", str(out)])
             self.assertEqual(MP.read_profile(str(out), NE), full_base())
-
-
-class Glm(unittest.TestCase):
-    """--glm: GLM-5.3-Flash's 46 x 288 layout and the GLM engine's text records."""
-
-    def run_main(self, argv):
-        old, sys.argv = sys.argv, ["make_profile.py"] + argv
-        try:
-            MP.main()
-        finally:
-            sys.argv = old
-
-    def test_text_records(self):
-        with tempfile.TemporaryDirectory() as d:
-            usage, counts, trace = Path(d) / "usage.txt", Path(d) / "counts.txt", Path(d) / "trace.txt"
-            usage.write_text("# strata expert usage\n3 0:5 7:2\n4 287:9\n")
-            counts.write_text("3 1 0 4\n")                    # one count per expert id
-            trace.write_text("5 6\n5 6\n44 1\n")            # MAYA_GLM_TRACE: one route a line
-            self.assertEqual(dict(MP.read_text(usage, 288, 46)), {(3, 0): 5, (3, 7): 2, (4, 287): 9})
-            self.assertEqual(dict(MP.read_text(counts, 288, 46)), {(3, 0): 1, (3, 2): 4})
-            self.assertEqual(dict(MP.read_text(trace, 288, 46)), {(5, 6): 2, (44, 1): 1})
-            bin_trace = Path(d) / "t.bin"
-            write_trace(str(bin_trace), [(3, [1, 2])])
-            self.assertTrue(MP.is_text(usage) and MP.is_text(counts) and MP.is_text(trace))
-            self.assertFalse(MP.is_text(bin_trace))
-
-    def test_end_to_end_glm(self):
-        with tempfile.TemporaryDirectory() as d:
-            usage, trace, out = Path(d) / "usage.txt", Path(d) / "t.bin", Path(d) / "glm.bin"
-            usage.write_text("10 4:100 5:50\n")
-            write_trace(str(trace), [(20, [3])] * 3)
-            self.run_main(["--glm", "--no-base", str(usage), str(trace), "--out", str(out)])
-            ranked = MP.read_profile(str(out), MP.GLM_EXPERT, MP.GLM_LAYER)
-            self.assertEqual(len(ranked), MP.GLM_LAYER * MP.GLM_EXPERT)       # every pair
-            self.assertEqual(ranked[:3], [(10, 4), (10, 5), (20, 3)])          # summed counts: the usage leads
-            # --equal: each input scaled to the same total - the trace's one pair now outweighs either usage pair
-            self.run_main(["--glm", "--no-base", "--equal", str(usage), str(trace), "--out", str(out)])
-            self.assertEqual(MP.read_profile(str(out), MP.GLM_EXPERT, MP.GLM_LAYER)[:3], [(20, 3), (10, 4), (10, 5)])
-            # the profile the engine reads: a 46 x 288 file is refused as a Qwen-sized one
-            with self.assertRaises(SystemExit):
-                MP.read_profile(str(out), MP.N_EXPERT)
 
 
 if __name__ == "__main__":

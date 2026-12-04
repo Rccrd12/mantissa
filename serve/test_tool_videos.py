@@ -88,8 +88,7 @@ class ToolVideos(unittest.TestCase):
         ]}
         messages, tools, kwargs = openai_to_messages(req)
         for template_path, pad, start, end in (
-                ("serve/chat_template.jinja", "<|image_pad|>", "<|vision_start|>", "<|vision_end|>"),
-                ("serve/fixtures/glm_tool_images.jinja", "<|image|>", "<|begin_of_image|>", "<|end_of_image|>")):
+                ("serve/chat_template.jinja", "<|image_pad|>", "<|vision_start|>", "<|vision_end|>"),):
             with self.subTest(template=template_path), tempfile.TemporaryDirectory() as directory:
                 template = ChatTemplate(ROOT / template_path)
                 rendered = template.render(messages, tools=tools, **kwargs)

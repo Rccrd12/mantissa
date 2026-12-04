@@ -154,7 +154,7 @@ Each comes with a `.sha256` to check the download. You need an NVIDIA RTX 30, 40
 
 ### Build from source (Linux and Windows)
 
-You need an NVIDIA GPU with compute capability 8.0 or newer (RTX 30, 40 and 50 series, A100, L4, H100; not Turing or older, so no T4), CUDA 12.8+ (13.x works), CMake 3.21+, Ninja, Python 3.10+, and about 16 GB of free system RAM on cards that can't hold the experts. Linux and Windows (MSVC) both work. AMD GPUs build through HIP, as in the original project, but the 8 GB path isn't tested there.
+You need an NVIDIA GPU with compute capability 8.0 or newer (RTX 30, 40 and 50 series, A100, L4, H100; not Turing or older, so no T4), CUDA 12.8+ (13.x works), CMake 3.21+, Ninja, Python 3.10+, and about 16 GB of free system RAM on cards that can't hold the experts. Linux and Windows (MSVC) both work.
 
 ```bash
 git clone https://github.com/Rccrd12/maya-ik2 && cd maya-ik2
@@ -237,6 +237,10 @@ Prefill runs at 2,742 tok/s on 4K tokens. The configs for that path are in [`doc
 * **Bigger chunks cost a little decode.** With about 7 GiB or more free, plug and play reads prompts in 8,192-token chunks: on the L4 decode is 3–9% slower (25.5 to 24.6 tok/s at 7 GiB free) for prompts up to 55% faster. The 8 GB laptop (6.84 GiB free) stays at 4,096, and `IK2_LEND_CHUNK=4096` keeps that anywhere.
 * **Decode slows with depth.** 8 of the 48 layer visits attend over the whole prefix: on the laptop, ~40 tok/s near the start of a chat, ~31 after 37K tokens, ~18 after 123K.
 
+## Qwen4-35B-A3B
+
+The same repository also runs [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (35B parameters, 3B active) on its own engine, from unsloth's UD-Q4_K_S GGUF, made for one 8 GB GPU in a PC with 32 GB of RAM: 53–60 tok/s decoded on the RTX 5070 Laptop above, with the model's own MTP block drafting. `./maya.sh` (`START-MAYA.bat` on Windows) checks the PC, builds the engine, downloads and checks the model and starts it: see [docs/SETUP.md](docs/SETUP.md) and [docs/MODELS.md](docs/MODELS.md). The other models Project Maya ran (GLM, DeepSeek, MiniMax, Hy4, Qwen3.8) and its AMD, Apple and EXL3 paths are not part of this repository.
+
 ## Credits
 
 This engine is based on [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini), which built `maya-ik2` for Inkling 2 Mini: the loop, the path that keeps every expert in VRAM, the tensor-core kernels for NVFP4 experts and attention, FP8 KV, and speculative decoding with the official DSpark drafter. That work is part of [Project Maya](https://github.com/mw00/project-maya) by Peasant Smith ([@mw00](https://github.com/mw00)) and the Maya contributors, which grew out of [Strata](https://github.com/Niko1221/Strata) by Niko1221. Most of the core is offered back to Project Maya in [mw00/project-maya#1095](https://github.com/mw00/project-maya/pull/1095).
@@ -246,13 +250,10 @@ Contributions to the original project that this one builds on:
 * [@cobra91](https://github.com/cobra91): the Windows / CUDA 13 port and two-GPU expert parallel.
 * [@PrasoonPratham](https://github.com/PrasoonPratham): Windows MSVC hardening ([#3](https://github.com/alesha-pro/maya-inkling-mini/pull/3)).
 * [@joeldeteves](https://github.com/joeldeteves): `--parallel` continuous batching with a paged KV pool ([#5](https://github.com/alesha-pro/maya-inkling-mini/pull/5)).
-* [@DeseretSaint](https://github.com/DeseretSaint): the AMD HIP build ([#7](https://github.com/alesha-pro/maya-inkling-mini/pull/7)).
 * [@mkultraware](https://github.com/mkultraware): the Windows `serve_multi` fix and host-RAM conversation caching ([#10](https://github.com/alesha-pro/maya-inkling-mini/pull/10), [#11](https://github.com/alesha-pro/maya-inkling-mini/pull/11)).
 
 Weights: [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and its drafter by Thinking Machines, GGUF by [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF). This is the engine [Lumo](https://github.com/Rccrd12/Lumo) runs for Inkling 2 Mini.
 
-The rest of Maya (GLM-5.3, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-flash and the app around them) is still in the tree but isn't maintained here; use [Project Maya](https://github.com/mw00/project-maya) for those.
-
 ## License
 
-The code is MIT, like the projects it comes from ([LICENSE](LICENSE), which keeps their copyright notices). The Inkling 2 Mini weights are Apache 2.0.
+The code is MIT, like the projects it comes from ([LICENSE](LICENSE), which keeps their copyright notices). The Inkling 2 Mini and Qwen4-35B-A3B weights are Apache 2.0.

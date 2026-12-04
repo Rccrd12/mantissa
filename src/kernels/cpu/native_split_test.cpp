@@ -1,5 +1,5 @@
-// src/kernels/cpu/native_split_test.cpp - GLM's split-base expert rows (a GGUF's own gate/up/down tensors, the CPU
-// expert lane) against the contiguous [gate|up|down] blob path, and GLM's clamped SwiGLU.  Synthetic, CPU only.
+// src/kernels/cpu/native_split_test.cpp - the split-base expert rows (a GGUF's own gate/up/down tensors, the CPU
+// expert lane) against the contiguous [gate|up|down] blob path, and the clamped SwiGLU.  Synthetic, CPU only.
 #include "strata/kernels/cpu/native_expert.hpp"
 
 #include "ggml.h"
@@ -20,10 +20,10 @@ static void check(bool ok, const char* what) {
 
 int main() {
     namespace cpu = strata::kernels::cpu;
-    cpu::NativeFmt glm, f;
+    cpu::NativeFmt wide, f;
     std::string err;
-    // GLM-5.3-Flash's experts (n_embd 4096, n_ff 2048, IQ1_S gate/up, Q2_K down) fit the pool's activation buffers
-    check(cpu::native_fmt(GGML_TYPE_IQ1_S, GGML_TYPE_Q2_K, 4096, 2048, glm, err), "GLM geometry");
+    // a 4096 x 2048 expert (IQ1_S gate/up, Q2_K down) fits the pool's activation buffers
+    check(cpu::native_fmt(GGML_TYPE_IQ1_S, GGML_TYPE_Q2_K, 4096, 2048, wide, err), "4096 x 2048 geometry");
     check(cpu::native_fmt(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 32, 32, f, err), "small format");
     std::vector<unsigned char> blob(f.bytes), aq(f.act_bytes), hq(f.h_bytes);
     std::vector<float> weights(32 * 32, 1.0f), x(32, 1.0f), h(32), ordinary(32), out(32), separate(32);

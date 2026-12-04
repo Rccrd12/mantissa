@@ -1,11 +1,11 @@
-"""serve/test_qwen_template.py - the Qwen3.8 prompt Maya renders is Qwen's reference one.
+"""serve/test_qwen_template.py - the Qwen prompt the server renders is Qwen's reference one.
 
 serve/chat_golden.json holds transformers' apply_chat_template output (`hf`) for ten conversations (thinking, a past
 turn's reasoning, thinking off, tool call + result, no generation prompt, unicode, whitespace); every one goes through
 the server's own path (openai_to_messages -> ChatTemplate.render) and must come out the same text.  serve/chat_template
-.jinja is unsloth's Qwen3.8-Flash-Next GGUF copy (Qwen's own plus merged system/developer messages and stricter tool
+.jinja is unsloth's Qwen GGUF copy (Qwen's own plus merged system/developer messages and stricter tool
 argument checks: the same text for these).  Also: which templates count as Qwen's (tools in OpenAI's form, past
-thinking kept) - GLM-5's, DeepSeek's and MiniMax's are not.
+thinking kept) - Inkling's is not.
 
     python -m unittest serve.test_qwen_template -v
 """
@@ -54,13 +54,18 @@ class Golden(unittest.TestCase):
         self.assertEqual(tpl.render(m, tools=[x.get("function", x) for x in t], **kw), out)
 
 
+# (another family's template and its tokenizer's literals: Inkling 2's, for what Qwen's alone does)
+OTHER = {"inkling": ("tools/ik2/chat_template.jinja", "qwen35",
+                     ["<|message_model|>", "<|end_message|>", "<|content_thinking|>", "<|content_text|>"],
+                     ["<think>", "</think>"])}
+
+
 class Family(unittest.TestCase):
     def test_which_templates_are_qwens(self):
         q = ChatTemplate(QWEN)
         self.assertTrue(q.qwen)
         self.assertTrue(q.keeps_thinking)
-        for path in ("serve/glm5_chat_template.jinja", "tools/ds4/chat_template.jinja", "tools/mm3/chat_template.jinja",
-                     "tools/glm_chat_template.jinja"):
+        for path in ("tools/ik2/chat_template.jinja",):
             with self.subTest(path):
                 t = ChatTemplate(ROOT / path)
                 self.assertFalse(t.qwen)
@@ -91,7 +96,7 @@ class ServerClose(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "tools"))
         from serve.server import MockEngine, Service
         from serve.test_prompt_memo import MODELS, make_tokenizer
-        path, pre, control, user = MODELS[model]
+        path, pre, control, user = {**MODELS, **OTHER}[model]
         tok = make_tokenizer(pre, control, user)
         return Service(MockEngine(tok, "ok"), tok, ChatTemplate(ROOT / path)), tok
 
@@ -142,16 +147,16 @@ class ServerClose(unittest.TestCase):
         other = {**a1, "content": answer + " Then a dog."}
         changed = svc.render_ids(*openai_to_messages({"messages": [u1, other, u2]}))
         self.assertEqual(svc._as_written(changed), changed)
-        glm, gtok = self.svc("glm5")
-        glm._note_written(ids, own, None)
-        self.assertFalse(getattr(glm, "_written", None))
+        ink, _ = self.svc("inkling")
+        ink._note_written(ids, own, None)
+        self.assertFalse(getattr(ink, "_written", None))
 
     def test_other_templates_and_prompts_keep_the_bare_close(self):
         svc, tok = self.svc("qwen")
         think_end = tok.encode("</think>", parse_special=True)[0]
         produced = tok.encode("Done.")
         self.assertIsNone(svc._closed_as_rendered(tok.encode("Hello"), produced, think_end))   # (no open <think>\n)
-        for model in ("glm5", "deepseek", "minimax"):
+        for model in OTHER:
             with self.subTest(model):
                 svc, tok = self.svc(model)
                 end = tok.encode("</think>", parse_special=True)[0]

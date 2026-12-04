@@ -142,9 +142,9 @@ class CompareTest(unittest.TestCase):
 
 class BanTest(unittest.TestCase):
     def test_auto_by_model_name(self):
-        self.assertEqual(ab.ban_of("auto", "glm-5.3-flash"), {"154820": -100, "154827": -100, "154829": -100})
+        self.assertEqual(ab.ban_of("auto", "qwen4-35b-a3b"), {"248044": -100, "248046": -100})
         self.assertEqual(ab.ban_of("auto", "some-other-model"), {})
-        self.assertEqual(ab.ban_of("none", "glm-5.3-flash"), {})
+        self.assertEqual(ab.ban_of("none", "qwen4-35b-a3b"), {})
         self.assertEqual(ab.ban_of("7, 9", ""), {"7": -100, "9": -100})
 
 
@@ -167,7 +167,7 @@ def fake_handler(with_metrics: bool, seen: list):
 
         def do_GET(self):
             if self.path == "/v1/models":
-                self._json(200, {"data": [{"id": "glm-5.3-flash", "meta": {"n_ctx": 65536}}]})
+                self._json(200, {"data": [{"id": "qwen4-35b-a3b", "meta": {"n_ctx": 65536}}]})
             elif self.path.startswith("/metrics") and with_metrics:
                 self._json(200, {"tiers": {"now": {"vram_hit": 0.95, "ram_fetch": 1.5, "promo": 0.2}},
                                  "requests": [{"time": time.time() - 0.5, "duration_s": 0.4, "hit_rate": 0.9}]})
@@ -223,8 +223,8 @@ class RunTest(unittest.TestCase):
         self.assertEqual(s["vram_hit"], 0.95)
         b = seen[0]
         self.assertTrue(b["stream"] and b["temperature"] == 0)
-        self.assertEqual(b["logit_bias"], {"154820": -100, "154827": -100, "154829": -100})   # known by the name
-        self.assertEqual(b["model"], "glm-5.3-flash")
+        self.assertEqual(b["logit_bias"], {"248044": -100, "248046": -100})   # known by the name
+        self.assertEqual(b["model"], "qwen4-35b-a3b")
         self.assertEqual(r["max_context"], int(0.8 * 65536))
         asked = sorted(b2["max_tokens"] for b2 in seen)              # every answer wrote what it asked for
         self.assertEqual(sorted(q["output_tokens"] for q in r["requests"]), asked)

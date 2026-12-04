@@ -21,7 +21,7 @@ How the blocks are made:
 The output is a pure function of the arguments (byte-identical on every machine).  --check dequantizes every tensor
 with gguf-py and verifies the values are finite and the shapes right.  --ref-out writes gguf-py's float32 dequant of
 expert REF_EXPERT's first REF_ROWS gate rows and first REF_ROWS down rows per layer, in layer order: the oracle
-tests/glm_dsa/iq_fixture_cpu_test.cpp holds ggml's own to_float to.
+src/kernels/iq_parity.cpp holds the engine's kernels to.
 """
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ gguf = import_gguf()  # PYTHONPATH's gguf-py, else where tools/_paths.py looks
 from gguf import GGMLQuantizationType as T  # noqa: E402
 from gguf.constants import GGML_QUANT_SIZES  # noqa: E402
 
-# the expert types of the GLM-5.3 candidates (BUILD-PLAN section 3.2 A4, moe_supported) in the default order
+# the K-quant and i-quant expert types the engine reads, in the default order
 DEFAULT_TYPES = ("Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S",
                  "IQ4_XS")
 
@@ -172,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--types", default=",".join(DEFAULT_TYPES),
-                    help="comma list, one layer per type (default: the 12 GLM-5.3 expert types)")
+                    help="comma list, one layer per type (default: the 12 expert types the engine reads)")
     ap.add_argument("--n-embd", type=int, default=1024)
     ap.add_argument("--n-ff", type=int, default=512)
     ap.add_argument("--n-expert", type=int, default=8, help=">= 8: native_expert_parity reads expert 7")

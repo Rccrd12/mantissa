@@ -1,11 +1,11 @@
-"""tools/mtp_from_gguf.py - the MTP draft layer's runtime files (what tools/mtp_rt.py writes) straight from a qwen4exp
-GGUF that ships its NextN block (nextn_predict_layers 1: CYBER-FROST-3.8-PS's blk.48), so drafting needs no second
+"""tools/mtp_from_gguf.py - the MTP draft layer's runtime files straight from a qwen4exp
+GGUF that ships its NextN block (nextn_predict_layers 1: Qwen4-35B-A3B's blk.40), so drafting needs no second
 download.
 
     python tools/mtp_from_gguf.py --gguf <model>.gguf --out <pack>/mtp
 
 The block's tensors are dequantized (gguf-py) and written as the drafter reads them (src/core/mtp.cpp):
-  experts.bin   the 512 routed experts as Q2_0 blobs (gate/up rows interleaved, then down; codes, then scales) - the
+  experts.bin   the 256 routed experts as Q2_0 blobs (gate/up rows interleaved, then down; codes, then scales) - the
                 drafter's only expert format.  A draft's quality only moves the acceptance rate: every drafted token is
                 checked by the model itself, so the answer is the same with or without the drafter.
   dense.bin     the projections as Q8_0, the hyper-connection and router weights as BF16, the norms as F32
@@ -30,13 +30,25 @@ add_gguf_py()
 import gguf  # noqa: E402
 from gguf.quants import dequantize  # noqa: E402
 
-from mtp_rt import q8_0  # noqa: E402  (ggml's Q8_0 rounding)
+HC = 4                                # hyper-connection streams, when the GGUF does not say
 
-H, FF, NE, HC = 2560, 640, 512, 4     # Qwen3.8-Flash-Next's; main() takes the GGUF's own (Qwen4: 2048, 512, 256)
+
+def q8_0(x: np.ndarray) -> bytes:
+    """ggml quantize_row_q8_0_ref over rows of a 2-D float32 array: 32-value blocks, fp16 d = amax / 127."""
+    b = x.reshape(-1, 32).astype(np.float32)
+    amax = np.abs(b).max(axis=1)
+    d = amax / 127.0
+    inv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0).astype(np.float32)
+    v = b * inv[:, None]
+    q = (np.sign(v) * np.floor(np.abs(v) + 0.5)).astype(np.int8)
+    out = np.empty((b.shape[0], 34), dtype=np.uint8)
+    out[:, :2] = d.astype(np.float16).view(np.uint8).reshape(-1, 2)
+    out[:, 2:] = q.view(np.uint8)
+    return out.tobytes()
 
 
 def blob_of(gu: np.ndarray, dn: np.ndarray, h: int, ff: int) -> bytes:
-    """tools/mtp_rt.py's blob at any size: gate/up rows interleaved (codes), down codes, then the scales the same way
+    """The engine's expert blob: gate/up rows interleaved (codes), down codes, then the scales the same way
     (src/kernels/cuda/s2_expert_grouped.cu S2Geo).  gu: (2*ff, h/64*18) Q2_0 rows, gate then up; dn: (h, ff/64*18)."""
     gub = gu.reshape(2 * ff, h // 64, 18)
     inter = np.empty_like(gub)
@@ -50,8 +62,8 @@ def blob_of(gu: np.ndarray, dn: np.ndarray, h: int, ff: int) -> bytes:
 
 
 def q2_0(w: np.ndarray) -> np.ndarray:
-    """tools/mtp_pack.py's Q2_0 (64-value blocks, grid {-1,0,1,2} x d, the scale chosen per block for the least squared
-    error) - kept here so this tool needs no BF16 checkpoint."""
+    """Q2_0 (64-value blocks, grid {-1,0,1,2} x d, the scale chosen per block for the least squared
+    error)."""
     x = w.reshape(-1, 64).astype(np.float32)
     amax = np.abs(x).max(axis=1, keepdims=True)
     best_err = np.full((x.shape[0], 1), np.inf, dtype=np.float32)
@@ -104,8 +116,8 @@ def main() -> int:
     if not (h_ and ff_ and ne_) or h_ % 64 or ff_ % 64:
         print(f"{a.gguf}: sizes embedding {h_}, expert ff {ff_}, experts {ne_} - not a drafter the engine can run")
         return 2
-    if (h_, ff_) not in ((2560, 640), (2048, 512)):
-        print(f"{a.gguf}: experts of {h_} x {ff_}: the engine's Q2_0 drafter kernel has 2560x640 and 2048x512 only")
+    if (h_, ff_) != (2048, 512):
+        print(f"{a.gguf}: experts of {h_} x {ff_}: the engine's Q2_0 drafter kernel is 2048x512 (Qwen4-35B-A3B) only")
         return 2
     print(f"NextN block blk.{b}: embedding {h_}, {ne_} experts of {ff_}, hyper-connections {hc_}")
 

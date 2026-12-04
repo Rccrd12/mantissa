@@ -57,7 +57,7 @@ The conventions a kernel must follow (the conversion folds them in):
 
 ## 3. The reference: `ref/inkling2.py`
 
-The forward pass over any `inkling2` GGUF, op by op in float64, in ref/glm.py's conventions (weights `(out, in)` from
+The forward pass over any `inkling2` GGUF, op by op in float64 (weights `(out, in)` from
 `ref/load.py`, which now reads NVFP4 and unsloth's IQ types through gguf-py). Each intermediate a kernel produces is
 recorded under a seam name (`blk.L.k_conv`, `.q`, `.k`, `.v`, `.r`, `.attn_gated`, `.attn_out`, `.picks`,
 `.ffn_out`, `.out`, `logprobs`; `--dump-dir`), so a kernel is compared a seam at a time. Its docstring states the
@@ -94,19 +94,19 @@ attention help a language model?" at thinking effort `none` (32 tokens, cut by t
 > <|message_model|><|content_text|>A short convolution before attention helps a language model by capturing local
 > patterns and nearby token relationships that attention might otherwise miss. This gives the model a stronger
 
-## 4. What maps onto Maya's engines
+## 4. What the engine reuses and what is new
 
-| Op | In Maya | New |
+| Op | Reused | New |
 | --- | --- | --- |
 | Dense matrices (Q6_K / Q8_0 / BF16 in unsloth's) | every engine's mat-vec / GEMM | - |
 | Experts (IQ1_S / IQ2_XXS / IQ3_XXS / IQ4_XS; NVFP4 in the BF16 file) | the expert cache and its tiers (VRAM / RAM / SSD), the IQ kernels | the per-expert scale on gate / up / down; an NVFP4 decode for the BF16 / Q8 files |
-| Router: sigmoid + selection bias, normalized x 8 | GLM / DeepSeek's `exp_probs_b` routers | - |
+| Router: sigmoid + selection bias, normalized x 8 | a sigmoid router with a selection bias (`exp_probs_b`) | - |
 | SwiGLU with softcaps | the expert activation | 4 tanh(g / 4) sigmoid(g) 25 tanh(u / 25) |
-| Attention: GQA 6:1, sliding window, sigmoid output gate | MiniMax-M3.1's GQA + window (mm3) | the relative bias (a head's 16 states . rel_proj[:, d]), a sink logit a head a token, the L2 clips, log scaling on full layers; no RoPE |
+| Attention: GQA 6:1, sliding window, sigmoid output gate | a GQA attention with a sliding window | the relative bias (a head's 16 states . rel_proj[:, d]), a sink logit a head a token, the L2 clips, log scaling on full layers; no RoPE |
 | Short convs | - | a 4-tap causal conv (state: 3 rows a conv a layer); the full layers' dynamic taps |
 | Attention residuals | - | a softmax over <= 9 normed states a token (block states kept per token: 8 x 4,608) |
-| Head | softcapped logits (GLM) | the 200,058-row slice |
-| Drafter | DSpark (mm3_dspark, DeepSeek's) | Inkling's own weights (`mtp.safetensors`, not in the GGUF) |
+| Head | softcapped logits | the 200,058-row slice |
+| Drafter | a DSpark-style drafter | Inkling's own weights (`mtp.safetensors`, not in the GGUF) |
 
 The KV cache is small: the 40 sliding layers keep 1,024 positions (~170 MB at FP16 for all of them, any context);
 the 8 full layers ~32 KB a token at FP16 - 1M context is 32 GB FP16, 16 GB INT8. A sequence's other state: four
@@ -114,10 +114,9 @@ convs' last 3 inputs a layer, and each position's block states (8 x 4,608) while
 
 ## 5. Memory
 
-unsloth's smallest (UD-IQ1_S, 172 GB) is over 128 GB of VRAM + RAM, so as Maya does for DeepSeek the experts not
-in memory are read from the SSD. A ~150 GB pack in the shape of Maya's DeepSeek XS (friendly expert types, the
-dense weights GPTQ'd at 5-6 bits) is the target for a 160 GB pool; unsloth's KLD (0.092 against their BF16 file,
-which keeps the experts' original bits) is the bar.
+unsloth's smallest (UD-IQ1_S, 172 GB) is over 128 GB of VRAM + RAM, so the experts not in memory would have to be
+read from the SSD. A ~150 GB pack (friendly expert types, the dense weights GPTQ'd at 5-6 bits) would fit a 160 GB
+pool; unsloth's KLD (0.092 against their BF16 file, which keeps the experts' original bits) is the bar.
 
 ## 6. Phase 2: the engine, `maya-ik2`
 
@@ -153,7 +152,7 @@ Without it the layers are split between the GPUs.
   refuses one) parsed into an object, `None` content as "".
 - The model writes typed segments rather than tags - `<|content_thinking|>`, `<|content_text|>`, a call as
   `<|message_model|>NAME<|content_invoke_tool_json|>{"name": .., "args": {..}}<|end_message|>`.
-  `InklingRewriter` turns them, as they stream, into what `OutputParser` reads (DeepSeek's and MiniMax's path).
+  `InklingRewriter` turns them, as they stream, into what `OutputParser` reads.
 - A required tool call (`tool_choice`) opens in its own form; a picture is refused in plain words (no vision
   tower yet).
 - `tools/strata_tokenizer.py` reads the tokenizer under both names unsloth's files give its pre-tokenizer (`gpt-4o`,
@@ -200,9 +199,9 @@ as an option); the drafter (`--draft`: 2.4-2.7 tokens a step, but verifying 8 co
 
 ## 7. Next
 
-1. Setup in `maya.py` (download, the RAM / VRAM check, the run config), as Hy4-Flash has.
+1. Setup in `maya.py` (download, the RAM / VRAM check, the run config), as Qwen4 has.
 2. Several requests at once; the vision tower inside the engine (pictures work through `maya-vision`: section 8).
-3. A Maya quant of the experts in the shape of DeepSeek XS (section 5), for 160 GB of host memory.
+3. A quant of the experts for 160 GB of host memory (section 5).
 
 ## 8. Inkling-2-Mini: the looped model, whole on one 24 GB card
 

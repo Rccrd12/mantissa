@@ -12,7 +12,7 @@
 //
 // Runtime choices, each a trade of exactness for simplicity that only affects DRAFT quality, never the output
 // (the verify window decides every emitted token):
-//   * the large projections run as Q8_0 through the multi-column MMVQ (`tools/mtp_rt.py` quantizes them);
+//   * the large projections run as Q8_0 through the multi-column MMVQ (`tools/mtp_from_gguf.py` quantizes them);
 //   * the attention is DENSE over every cell the layer has seen - identical to the model's sparse selection
 //     below 2,051 cells - so speculative cells (draft steps, rejected window rows) never touch indexer state and
 //     are simply overwritten when their positions are processed again;
@@ -40,7 +40,7 @@ public:
     MtpDrafter(const MtpDrafter&) = delete;
     MtpDrafter& operator=(const MtpDrafter&) = delete;
 
-    /// Loads `rt_dir` (from tools/mtp_rt.py) and allocates the layer's K/V and buffers for up to `max_t` rows.
+    /// Loads `rt_dir` (from tools/mtp_from_gguf.py) and allocates the layer's K/V and buffers for up to `max_t` rows.
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB.
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768);
@@ -52,7 +52,7 @@ public:
     /// The on-demand vision encoder (serve VLEND / VRECLAIM): with `set_lendable(true)` before `load`, the 512
     /// routed experts live in a LendableArena, so while a picture is read (nothing drafts then) their memory can go
     /// to the encoder too - after the expert cache's - and come back at the same addresses, read again from
-    /// experts.bin.  Not lendable (HIP, no virtual memory API): `lendable_bytes()` is 0.
+    /// experts.bin.  Not lendable without the virtual memory API: `lendable_bytes()` is 0.
     void set_lendable(bool on) { want_lend_ = on; }
     uint64_t lendable_bytes() const { return experts_arena_.lendable_bytes(0); }
     /// Gives back whole pieces from the experts' end until at least `bytes` are out; `given` = the bytes given.

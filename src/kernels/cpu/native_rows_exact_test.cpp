@@ -1,6 +1,6 @@
 // src/kernels/cpu/native_rows_exact_test.cpp - the multi-token expert rows (iq_avx512 / iq_avx2) and the one-token
 // rows (iq_avx2's rows1, iq_avx512_one) against ggml-cpu's own single-token dot, BIT FOR BIT, for every format they
-// take and 1-11 tokens; then GLM's split-base rows with
+// take and 1-11 tokens; then the split-base rows with
 // several tokens against the same rows one token at a time (what a verify window computes vs the token path).
 // Synthetic rows (random codes, small normal block scales), Q8_K activations from ggml's quantizer.  CPU only.
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -223,7 +223,7 @@ void check_iq1m_row_bounds(std::mt19937& rng) {
     }
 }
 
-// GLM's split rows: nt tokens at once vs each token alone (the token path), bit for bit, swiglu clamp 10
+// the split rows: nt tokens at once vs each token alone (the token path), bit for bit, swiglu clamp 10
 void check_split(int type, std::mt19937& rng) {
     cpu::NativeFmt f;
     std::string err;

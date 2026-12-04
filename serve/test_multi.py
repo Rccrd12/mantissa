@@ -25,7 +25,7 @@ _BATS: list = []
 def script_exe(script: Path) -> str:
     """A Python script as an engine exe, started as StrataEngine starts a real engine: the script itself (its #! line)
     on POSIX; Windows runs no script by its #! line, so there a .bat starts it with this Python (as serve/test_stop.py
-    and serve/test_glm_dsa_serve.py do)."""
+    does)."""
     if os.name != "nt":
         return str(script)
     if not _BATS:
@@ -126,7 +126,7 @@ class Engine(unittest.TestCase):
 
 
 class Interleaved(unittest.TestCase):
-    """MAYA_GLM_PREFILL_INTERLEAVE's lines: a new prompt's PP lines come between the running requests' T lines."""
+    """The interleaved prefill's lines: a new prompt's PP lines come between the running requests' T lines."""
 
     def setUp(self):
         import os
@@ -315,7 +315,7 @@ class AWedgedRequest(unittest.TestCase):
 
 
 # --parallel, a long prompt read in one piece: no line of the request until the read ends - here never - but its STOP
-# ends it at once (DONE ... cancel), as the DeepSeek engine's read stops at its next chunk (#1057)
+# ends it at once (DONE ... cancel), as an engine's read stops at its next chunk (#1057)
 QUIET_READ_ENGINE = '''\
 #!/usr/bin/env python3
 import sys, threading, time

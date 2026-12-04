@@ -122,7 +122,7 @@ int selftest(const std::string& dir) {
             CHECK(rd.cache_size() <= rd.cache_capacity(), "row cache exceeded its bound");
         }
     }
-    // fault injection: a delay must be observed, and must not change the bytes.  glm-dsa B0.6: 100 ms, longer than
+    // fault injection: a delay must be observed, and must not change the bytes.  100 ms, longer than
     // any read here, so every completion arrives inside it and is held back (a 3 ms delay was shorter than a read
     // under a parallel ctest: nothing was held back and the late_injected check failed)
     const double delay_us = 100000;

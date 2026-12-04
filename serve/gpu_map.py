@@ -1,13 +1,13 @@
-"""The Monitor's map of a GPU ("What fills the GPU"): the GLM engine's VRAM lines - what each part of the model holds on
+"""The Monitor's map of a GPU ("What fills the GPU"): the engine's VRAM lines - what each part of the model holds on
 its card, measured once it has loaded - joined with what NVML sees on that card now: the engine's own process, the
 vision encoder's, other programs and the free memory.  What the engine's parts do not explain of its own process is the
 CUDA context and the small buffers (the conversation snapshots, the KV streaming maps, the sampler); with the memory the
 driver keeps outside every process (its reserve), that is "CUDA and the rest"."""
 from __future__ import annotations
 
-# the VRAM line's byte counts (Glm5Model::VramReport, src/program/generate.cpp; strata-ds4's info_lines, whose vision
-# tower runs in the engine's own process: vision_own, and which also tells its prompt chunks' buffers apart (prompt)
-# and what its tensor parallel copies (tp, of a group of tp_n GPUs - out of its weights and kv))
+# the VRAM line's byte counts (src/program/generate.cpp, src/ik2/ik2_main.cu): a vision tower in the engine's own
+# process (vision_own), its prompt chunks' buffers (prompt) and what its tensor parallel copies (tp, of a group of tp_n
+# GPUs - out of its weights and kv)
 BYTES = ("total", "free", "weights", "kv", "kv_ram", "act", "drafter", "window", "pool", "tail", "borrow", "vision",
          "vision_own", "prompt", "tp", "helper")
 

@@ -11,7 +11,6 @@ import os
 import shutil
 import sys
 import tempfile
-import time
 import unittest
 import urllib.error
 import urllib.request
@@ -21,7 +20,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import model_api, model_pull  # noqa: E402
 from serve.server import Service  # noqa: E402
-from serve.test_models import Served, glm_quant  # noqa: E402
+from serve.test_models import Served, quant_cfg  # noqa: E402
 
 
 class Pure(unittest.TestCase):
@@ -62,7 +61,7 @@ class Pure(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            p = glm_quant(d, "Maya-L")
+            p = quant_cfg(d, "Q5")
             self.assertEqual(model_api.public_name(p), p.stem)
             for n in (p.stem, p.stem + ":latest", p.name, p.stem.removeprefix("maya-")):
                 self.assertEqual(model_api.find_config(d, n), p, n)
@@ -166,9 +165,9 @@ class Api(Served):
         self.assertEqual(s, 503)
 
     def test_delete_keeps_what_another_model_runs_from(self):
-        l = glm_quant(self.d, "Maya-L")
-        m = glm_quant(self.d, "Maya-L2", folder=l.parent / "GLM-5.3-Flash" / "Maya-L", pack_name="pack2")
-        folder = self.d / "GLM-5.3-Flash" / "Maya-L"
+        l = quant_cfg(self.d, "Q5")
+        m = quant_cfg(self.d, "Q6", folder=l.parent / "Qwen4-35B-A3B" / "Q5", pack_name="pack2")
+        folder = self.d / "Qwen4-35B-A3B" / "Q5"
         s, b = self.req("DELETE", "/api/delete", {"model": model_api.public_name(m)})
         self.assertEqual(s, 200)
         self.assertFalse(m.exists())
@@ -181,15 +180,15 @@ class Api(Served):
         self.assertEqual(self.req("DELETE", "/api/delete", {"model": "nope"})[0], 404)
 
     def test_delete_with_files_linked_from_another_model(self):
-        """The Engram tables are hard linked (or symlinked) between model folders: a hard link frees nothing and the
-        other folder keeps its data; a symlink into this folder keeps the file it points at."""
-        l = glm_quant(self.d, "Maya-L")
-        m = glm_quant(self.d, "Maya-L2")
-        lf, mf = self.d / "GLM-5.3-Flash" / "Maya-L", self.d / "GLM-5.3-Flash" / "Maya-L2"
-        shard = lf / "GLM-5.3-Flash-Maya-L-00001-of-00003.gguf"
+        """A file hard linked (or symlinked) between model folders: a hard link frees nothing and the other folder keeps
+        its data; a symlink into this folder keeps the file it points at."""
+        l = quant_cfg(self.d, "Q5")
+        m = quant_cfg(self.d, "Q6")
+        lf, mf = self.d / "Qwen4-35B-A3B" / "Q5", self.d / "Qwen4-35B-A3B" / "Q6"
+        shard = lf / "Qwen4-35B-A3B-Q5-00001-of-00003.gguf"
         try:
             os.link(shard, mf / "tables-hard.bin")
-            os.symlink(lf / "GLM-5.3-Flash-Maya-L-00002-of-00003.gguf", mf / "tables-sym.bin")
+            os.symlink(lf / "Qwen4-35B-A3B-Q5-00002-of-00003.gguf", mf / "tables-sym.bin")
         except (OSError, NotImplementedError):
             self.skipTest("this file system cannot link")
         from serve import models as M
@@ -201,7 +200,7 @@ class Api(Served):
         self.assertEqual(s, 200)
         self.assertEqual((mf / "tables-hard.bin").read_bytes(), b"g" * 1000)                 # the link's data is intact
         self.assertEqual((mf / "tables-sym.bin").read_bytes(), b"g" * 1000)                  # the symlink still reads
-        self.assertTrue((lf / "GLM-5.3-Flash-Maya-L-00002-of-00003.gguf").exists())          # what it points at stayed
+        self.assertTrue((lf / "Qwen4-35B-A3B-Q5-00002-of-00003.gguf").exists())          # what it points at stayed
         self.assertTrue(m.exists())
 
     def test_api_key(self):
@@ -230,10 +229,9 @@ class Pull(Api):
 
     def test_catalog_and_pull_stream(self):
         s, b = self.req("GET", "/api/catalog")
-        ids = {m["id"] for m in b["models"]}
-        self.assertTrue({"glm-maya-s", "deepseek-maya-xs", "minimax-maya-s", "cyber-frost"} <= ids)
+        self.assertEqual({m["id"] for m in b["models"]}, {"qwen4-35b"})
         self.hook()
-        s, body, _ = self.raw("POST", "/api/pull", {"model": "glm-maya-s"})
+        s, body, _ = self.raw("POST", "/api/pull", {"model": "qwen4-35b"})
         ev = [json.loads(x) for x in body.splitlines()]
         self.assertEqual(ev[-1], {"status": "success"})
         down = [e for e in ev if e.get("total")]
@@ -243,14 +241,18 @@ class Pull(Api):
     def test_pull_not_in_catalog_and_failure(self):
         self.assertEqual(self.req("POST", "/api/pull", {"model": "llama3"})[0], 400)
         self.hook("import sys\nprint('the disk is full')\n", code=3)
-        s, body, _ = self.raw("POST", "/api/pull", {"model": "glm-maya-s", "stream": False})
+        s, body, _ = self.raw("POST", "/api/pull", {"model": "qwen4-35b", "stream": False})
         self.assertEqual(s, 500)
         self.assertIn("disk is full", body)
 
     def test_one_download_at_a_time_and_cancel(self):
         self.hook("import time\ntime.sleep(30)\n")
-        first = self.svc.pull_slot().start("glm-maya-s", None)
-        s, b = self.req("POST", "/api/pull", {"model": "deepseek-maya-xs", "stream": False})
+        first = self.svc.pull_slot().start("qwen4-35b", None)
+        s, b = self.req("POST", "/api/pull", {"model": "qwen4-35b:latest", "detach": True})
+        self.assertEqual(s, 202)                                  # (the same model: its download, not a second)
+        self.assertIs(self.svc.pull_slot().current, first)
+        with mock.patch.object(model_pull, "OTHER", model_pull.OTHER + (("other-35b", "qwen", "qwen4-35b", "x"),)):
+            s, b = self.req("POST", "/api/pull", {"model": "other-35b", "stream": False})
         self.assertEqual(s, 409)
         s, b = self.req("DELETE", "/api/delete", {"model": model_api.public_name(self.other)})
         self.assertEqual(s, 409)                                  # (no deleting while a download runs)
@@ -261,190 +263,64 @@ class Pull(Api):
     def test_progress_line(self):
         m = model_pull.PROGRESS.search("  12.3 / 96.5 GB (13%) · 40 MB/s · 4 files at once")
         self.assertEqual((m.group(1), m.group(2), m.group(3), m.group(4)), ("12.3", "96.5", "13", "40"))
-        cmd = model_pull.setup_command("glm-maya-s", {"installer": {"models_dir": "/m"}, "backend": "hip"})
+        cmd = model_pull.setup_command("qwen4-35b", {"installer": {"models_dir": "/m"}})
         self.assertIn("--download-model", cmd)
         self.assertEqual(cmd[cmd.index("--models-dir") + 1], "/m")
-        self.assertEqual(cmd[cmd.index("--backend") + 1], "hip")
+        self.assertNotIn("--backend", cmd)
 
 
 class OtherQuantsTest(unittest.TestCase):
-    """The Models page's "Other quants": the other files the setup offers, each through the setup's own flags."""
+    """The Models page's "Other quants": the files the setup offers, each through the setup's own flags."""
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root, True)
 
-    def cat(self, backend="cuda", ccs=(86,)):
-        return model_pull.catalog(self.root, {}, {"backend": backend}, list(ccs), other_sizes={})
+    def cat(self, ccs=(86,)):
+        return model_pull.catalog(self.root, {}, list(ccs), other_sizes={})
 
     def test_the_setup_lists_match(self):
         sys.path.insert(0, str(model_pull.ROOT))
         import maya
-        ds4 = {k for k, _ in model_pull.DS4_OTHER}
-        self.assertEqual(ds4, set(maya.DS4_QUANTS) - set(maya.DS4_MAYA) - set(maya.DS4_BY_HAND))
-        self.assertEqual(set(model_pull.GLM_EXL3), {k for k in maya.MODELS if maya.is_exl3(k)} - set(maya.MODELS_BY_HAND))
-        self.assertIn("exl3", maya.MM3_QUANTS)
-        self.assertEqual(set(model_pull.GATED), set(maya.DS4_ABL))
+        self.assertEqual({key for _, _, key, _ in model_pull.OTHER}, set(maya.QWEN_QUANTS))
+        self.assertEqual(model_pull.QWEN_MIN_CC, maya.MIN_CC)
 
-    def test_groups_names_and_notes(self):
-        c = {m["id"]: m for m in self.cat()}
-        self.assertEqual(c["glm-maya-s"]["group"], "maya")
-        self.assertEqual(c["deepseek-exl3"]["group"], "other")
-        self.assertEqual(c["deepseek-exl3"]["name"], "DeepSeek V4.1 · EXL3 2.9 bpw")
-        self.assertEqual(c["deepseek-exl3-3.5"]["by"], "LibertAIDAI")
-        self.assertEqual(c["deepseek-gguf-q8"]["name"], "DeepSeek V4.1 · UD-Q8_K_XL")
-        self.assertIn("deepseek-gguf-iq1_s", c)
-        self.assertNotIn("deepseek-gguf-q4", c)                   # (by hand only, as in the setup's list)
-        self.assertNotIn("glm-exl3-sc_4.10bpw", c)
-        self.assertIn("HF_TOKEN", c["deepseek-abliterated-128g"]["note"])
-        self.assertEqual(c["minimax-exl3"]["name"], "MiniMax M3.1 · EXL3 3.5 bpw")
-        self.assertEqual(c["glm-exl3-3.05bpw"]["name"], "GLM-5.3-Flash · EXL3 3.05 bpw")
-        self.assertEqual(c["deepseek-exl3"]["note"], "")
-        self.assertEqual(c["glm-exl3-4.05bpw"]["note"], "")         # (the EXL3 quants: no longer experimental)
-        ids = [m["id"] for m in self.cat()]
-        self.assertEqual(len(ids), len(set(ids)))
-
-    def test_backends(self):
-        old = {m["id"] for m in self.cat(ccs=(61,))}             # (Pascal only: no EXL3, no DeepSeek GGUFs)
-        self.assertNotIn("deepseek-exl3", old)
-        self.assertNotIn("minimax-exl3", old)
-        self.assertNotIn("deepseek-gguf-q8", old)
-        self.assertIn("glm-exl3-3.05bpw", old)
-        self.assertIn("deepseek-exl3", {m["id"] for m in self.cat(ccs=())})   # (no GPU readable: the setup's check says)
-        amd = {m["id"]: m for m in self.cat("hip", ())}
-        self.assertEqual(amd["deepseek-exl3"]["note"], "")
-        self.assertEqual(amd["minimax-exl3"]["note"], "")
-        self.assertEqual({m["group"] for m in self.cat("metal", ())}, {"maya"})
-
-    def test_installed(self):
-        (self.root / "maya-ds4.json").write_text(json.dumps(
-            {"exe": "x", "args": ["--pack", "p"], "installer": {"family": "deepseek", "ds4_quant": "exl3-3.5"}}))
-        c = {m["id"]: m for m in self.cat()}
-        self.assertTrue(c["deepseek-exl3-3.5"]["installed"])
-        self.assertFalse(c["deepseek-exl3"]["installed"])
+    def test_offered_from_v100_on(self):
+        self.assertEqual([m["id"] for m in self.cat(ccs=(61,))], [])         # (Pascal: before the Qwen path's kernels)
+        self.assertEqual([m["id"] for m in self.cat(ccs=(70,))], ["qwen4-35b"])
+        self.assertEqual([m["id"] for m in self.cat(ccs=(61, 89))], ["qwen4-35b"])
+        self.assertEqual([m["id"] for m in self.cat(ccs=())], ["qwen4-35b"])  # (no GPU readable: the setup's check says)
 
     def test_setup_commands(self):
-        def which(ident, backend="cuda"):
-            cmd = model_pull.setup_command(ident, {"installer": {"models_dir": "/m"}, "backend": backend})
-            return cmd[cmd.index("--model"):cmd.index("--download-model")], cmd
-        self.assertEqual(which("deepseek-exl3")[0], ["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", "exl3"])
-        self.assertEqual(which("deepseek-exl3-3.5")[0], ["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", "exl3-3.5"])
-        self.assertEqual(which("deepseek-gguf-iq3_s")[0], ["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", "gguf-iq3_s"])
-        self.assertEqual(which("deepseek-abliterated-256g")[0],
-                         ["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", "abliterated-256g"])
-        self.assertEqual(which("minimax-exl3")[0], ["--model", "MiniMax-M3.1-Flash", "--mm3-quant", "exl3"])
-        self.assertEqual(which("glm-exl3-4.05bpw")[0], ["--model", "EXL3-4.05bpw"])
-        self.assertEqual(which("glm-maya-s")[0], ["--model", "glm-maya-s"])
-        _, cmd = which("deepseek-exl3", "hip")
-        self.assertEqual(cmd[cmd.index("--backend") + 1], "hip")
+        cmd = model_pull.setup_command("qwen4-35b", {"installer": {"models_dir": "/m"}})
+        self.assertEqual(cmd[cmd.index("--model"):cmd.index("--download-model")], ["--model", "qwen4-35b"])
         self.assertEqual(cmd[cmd.index("--models-dir") + 1], "/m")
+        self.assertNotIn("--models-dir", model_pull.setup_command("qwen4-35b", None))
 
     def test_the_setup_takes_the_commands(self):
-        """maya.py's own argument check takes each command's --model / --ds4-quant / --mm3-quant."""
+        """maya.py's own argument check takes each command's --model."""
         sys.path.insert(0, str(model_pull.ROOT))
         import maya
         for ident, fam, key, _ in model_pull.OTHER:
             cmd = model_pull.setup_command(ident, None)
-            a = argparse.Namespace(model=cmd[cmd.index("--model") + 1], ds4_quant=None, mm3_quant=None)
-            if "--ds4-quant" in cmd:
-                a.ds4_quant = cmd[cmd.index("--ds4-quant") + 1]
-                self.assertIn(a.ds4_quant, maya.DS4_QUANTS)
-            if "--mm3-quant" in cmd:
-                a.mm3_quant = cmd[cmd.index("--mm3-quant") + 1]
-                self.assertIn(a.mm3_quant, maya.MM3_QUANTS)
+            a = argparse.Namespace(model=cmd[cmd.index("--model") + 1], qwen_quant=None)
             self.assertIsNone(maya.model_option(a), ident)
-
-    def test_hy4_only_its_published_sizes_on_nvidia(self):
-        """Hy4-Flash: a size is listed once its files are uploaded (the setup's data), on NVIDIA from V100 on - not on
-        AMD or a Mac; pulled by its setup id."""
-        hy4 = lambda rows: {m["id"]: m for m in rows if m["family"] == "hy4"}   # noqa: E731
-        with mock.patch.object(model_pull, "_hy4_downloads", return_value={}):
-            self.assertEqual(hy4(self.cat()), {})                              # (nothing uploaded: nothing offered)
-            with self.assertRaises(ValueError):
-                model_pull.Puller(self.root, lambda i, c: []).start("hy4-flash-maya-xs", None)
-        up = {"maya-xs": {"download_gb": 78.44, "memory_gb": 84, "files": {"a.gguf": 1}, "sha256": {"a.gguf": "0" * 64},
-                          "repo": "peasantsmith/Hy4-Flash-Maya-GGUF", "revision": "abc"}}
-        with mock.patch.object(model_pull, "_hy4_downloads", return_value=up):
-            got = hy4(self.cat())
-            self.assertEqual(list(got), ["hy4-flash-maya-xs"])                 # (S, M, L: not uploaded)
-            self.assertEqual(got["hy4-flash-maya-xs"], {
-                "id": "hy4-flash-maya-xs", "family": "hy4", "name": "Hy4-Flash · Maya-XS", "group": "maya", "by": "Maya",
-                "note": "text only", "installed": False, "size_gb": 78.4})
-            self.assertIn("hy4-flash-maya-xs", hy4(self.cat(ccs=(70,))))
-            self.assertIn("hy4-flash-maya-xs", hy4(self.cat(ccs=())))          # (no GPU readable: the setup's check says)
-            self.assertEqual(hy4(self.cat(ccs=(61,))), {})                     # (Pascal: before maya-hy4's kernels)
-            self.assertEqual(hy4(self.cat("hip", ())), {})
-            self.assertEqual(hy4(self.cat("metal", ())), {})
-            (self.root / "maya-hy4-flash-maya-xs.json").write_text(json.dumps(
-                {"exe": "maya-hy4", "args": ["--pack", "p"], "installer": {"family": "hy4", "hy4_quant": "maya-xs"}}))
-            self.assertTrue(hy4(self.cat())["hy4-flash-maya-xs"]["installed"])
-        cmd = model_pull.setup_command("hy4-flash-maya-xs", {"installer": {"models_dir": "/m"}})
-        self.assertEqual(cmd[cmd.index("--model"):cmd.index("--download-model")], ["--model", "hy4-flash-maya-xs"])
-
-    def test_hy4_downloads_read_from_the_setup(self):
-        """_hy4_downloads: maya.py's own table - the published sizes only; a setup without it offers none."""
-        sys.path.insert(0, str(model_pull.ROOT))
-        import maya
-        entry = {"download_gb": 78.4, "memory_gb": 84, "files": {}, "sha256": {}, "repo": "r", "revision": "c"}
-        with mock.patch.object(maya, "HY4_QUANTS", {"maya-xs": "Hy4-Flash-Maya-XS", "maya-s": "Hy4-Flash-Maya-S"},
-                               create=True), \
-                mock.patch.object(maya, "hy4_published", lambda k: k == "maya-xs", create=True), \
-                mock.patch.object(maya, "hy4_entry", lambda k: dict(entry, key=k), create=True):
-            self.assertEqual(model_pull._hy4_downloads(), {"maya-xs": dict(entry, key="maya-xs")})
-        with mock.patch.object(maya, "HY4_QUANTS", {"maya-xs": "x"}, create=True), \
-                mock.patch.object(maya, "hy4_published", mock.Mock(side_effect=SystemExit(1)), create=True):
-            self.assertEqual(model_pull._hy4_downloads(), {})
+            self.assertEqual(a.qwen_quant, key)
 
     def test_pull_takes_an_other_id(self):
         slot = model_pull.Puller(self.root, lambda ident, cfg: [sys.executable, "-c", "print('ok')"])
-        p = slot.start("deepseek-exl3", {"backend": "cuda"})
+        p = slot.start("qwen4-35b", None)
         p.proc.wait(10)
         with self.assertRaises(ValueError):
-            model_pull.Puller(self.root, lambda i, c: []).start("deepseek-gguf-q4", None)
-
-    def test_qwen_unsloth_ud_iq2_xs(self):
-        """unsloth's Qwen3.8-Flash-Next GGUFs: UD-IQ2_XS only, under "Other quants" by unsloth (CYBER-FROST stays
-        Maya's row); offered from V100 on and on AMD as the setup's check_pc; its setup id on the command line; the
-        size the setup's list says (its files and the vision tower); installed by its own config."""
-        c = {m["id"]: m for m in self.cat()}
-        ud = c["qwen-ud-iq2_xs"]
-        self.assertEqual((ud["family"], ud["group"], ud["by"], ud["note"]), ("qwen", "other", "unsloth", ""))
-        self.assertEqual(ud["name"], "Qwen-3.8-Flash-Next · unsloth UD-IQ2_XS")
-        self.assertEqual(c["cyber-frost"]["group"], "maya")
-        self.assertEqual(sorted(i for i, m in c.items() if m["family"] == "qwen"), ["cyber-frost", "qwen-ud-iq2_xs", "qwen4-35b"])
-        self.assertNotIn("qwen-ud-iq2_xs", {m["id"] for m in self.cat(ccs=(61,))})   # (Pascal: QWEN_MIN_CC)
-        self.assertIn("qwen-ud-iq2_xs", {m["id"] for m in self.cat(ccs=(70,))})
-        self.assertIn("qwen-ud-iq2_xs", {m["id"] for m in self.cat("hip", ())})
-        self.assertNotIn("qwen-ud-iq2_xs", {m["id"] for m in self.cat("metal", ())})
-        cmd = model_pull.setup_command("qwen-ud-iq2_xs", {"installer": {"models_dir": "/m"}})
-        self.assertEqual(cmd[cmd.index("--model"):cmd.index("--download-model")], ["--model", "qwen-ud-iq2_xs"])
-        sys.path.insert(0, str(model_pull.ROOT))
-        import maya
-        self.assertEqual(model_pull.QWEN_MIN_CC, maya.QWEN_MIN_CC)
-        model_pull._other_gb.clear()
-        try:
-            self.assertAlmostEqual(model_pull._other_sizes()["qwen-ud-iq2_xs"], 80.9, delta=0.1)   # (80.0 + the 0.9 GB mmproj)
-        finally:
-            model_pull._other_gb.clear()
-        self.assertFalse(ud["installed"])
-        (self.root / "maya-qwen-ud-iq2_xs.json").write_text(json.dumps(
-            {"exe": "x", "args": ["--pack", "p", "--ple-gguf", "g"],
-             "installer": {"family": "qwen", "quant": "Qwen3.8-Flash-Next-UD-IQ2_XS", "qwen_quant": "ud-iq2_xs"}}))
-        c = {m["id"]: m for m in self.cat()}
-        self.assertTrue(c["qwen-ud-iq2_xs"]["installed"])
-        self.assertFalse(c["cyber-frost"]["installed"])
+            model_pull.Puller(self.root, lambda i, c: []).start("some-other-model", None)
 
     def test_qwen4_35b(self):
-        """Qwen4-35B-A3B in unsloth's UD-Q4_K_S: under "Other quants" by unsloth, offered where the Qwen path runs, its
-        setup id on the command line, its size (its two shards and its own vision tower), installed by its own config."""
+        """Qwen4-35B-A3B in unsloth's UD-Q4_K_S: by unsloth, its setup id on the command line, its size (its two shards
+        and its own vision tower), installed by its own config."""
         c = {m["id"]: m for m in self.cat()}
         q4 = c["qwen4-35b"]
-        self.assertEqual((q4["family"], q4["group"], q4["by"]), ("qwen", "other", "unsloth"))
+        self.assertEqual((q4["family"], q4["group"], q4["by"], q4["note"]), ("qwen", "other", "unsloth", ""))
         self.assertEqual(q4["name"], "Qwen4-35B-A3B · unsloth UD-Q4_K_S")
-        self.assertNotIn("qwen4-35b", {m["id"] for m in self.cat(ccs=(61,))})
-        self.assertNotIn("qwen4-35b", {m["id"] for m in self.cat("metal", ())})
-        cmd = model_pull.setup_command("qwen4-35b", {"installer": {"models_dir": "/m"}})
-        self.assertEqual(cmd[cmd.index("--model"):cmd.index("--download-model")], ["--model", "qwen4-35b"])
         model_pull._other_gb.clear()
         try:
             self.assertAlmostEqual(model_pull._other_sizes()["qwen4-35b"], 35.1, delta=0.1)   # (34.2 + the 0.9 GB mmproj)
@@ -454,9 +330,7 @@ class OtherQuantsTest(unittest.TestCase):
         (self.root / "maya-qwen4-35b.json").write_text(json.dumps(
             {"exe": "x", "args": ["--pack", "p", "--ple-gguf", "g"],
              "installer": {"family": "qwen", "quant": "Qwen4-35B-A3B-UD-Q4_K_S", "qwen_quant": "qwen4-35b"}}))
-        c = {m["id"]: m for m in self.cat()}
-        self.assertTrue(c["qwen4-35b"]["installed"])
-        self.assertFalse(c["qwen-ud-iq2_xs"]["installed"])
+        self.assertTrue({m["id"]: m for m in self.cat()}["qwen4-35b"]["installed"])
 
 
 if __name__ == "__main__":

@@ -213,7 +213,7 @@ int main(int argc, char** argv) {
         FILE* f = err.empty() ? std::fopen(out.c_str(), "wb") : nullptr;
         if (err.empty() && !f) err = "cannot write " + out;
         int n_frames = 0, total_tokens = 0, nx = 0, ny = 0;
-        // a text model without M-RoPE (GLM-5.3: its image tokens take no positions) has no grid: one row
+        // a text model without M-RoPE (its image tokens take no positions) has no grid: one row
         const bool grid = mtmd_decode_use_mrope(ctx);
         for (size_t i = 0; err.empty() && i < frames.size(); ++i) {
             if (mtmd_encode_chunk(ctx, frames[i]) != 0) { err = "the vision encoder failed"; break; }

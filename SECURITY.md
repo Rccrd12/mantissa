@@ -28,8 +28,7 @@ the quantization tools. The model weights are out of scope: they come from their
   `"cors_origins"` in the config.
 - **What Maya contacts on the network:**
   - Hugging Face, to download the model files, drafters and picture encoder you choose.
-  - PyPI, through `pip`, when the setup installs its Python packages into `.venv`; on Windows with an AMD card, AMD's
-    package index (`repo.amd.com`) for the ROCm SDK.
+  - PyPI, through `pip`, when the setup installs its Python packages into `.venv`.
   - GitHub, when the web page asks whether a newer release exists (at most every six hours): the dashboard's
     update check. `MAYA_UPDATE_CHECK=0` turns it off. Updating from the page runs `git fetch` against your checkout's
     `origin`.

@@ -83,8 +83,8 @@ size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff);
 /// Grouped experts in the native format: group g's blob at device address grp_ptr[g]; its entries
 /// [grp_start[g], grp_start[g+1]) read token ent_tok[e]'s q8_1 activation (n_embd/32 blocks per token in x_q8_1)
 /// and write row ent_dst[e] of `out` (n_embd floats).  Counts are read on the device.  swiglu_limit
-/// = +infinity (default) keeps the plain unclamped silu*up; a finite limit is GLM's clamped swiglu.
-/// glm-dsa B3.5: false (a line on stderr, nothing launched) when L.gu_type or L.d_type has no kernel - the i-quants,
+/// = +infinity (default) keeps the plain unclamped silu*up; a finite limit is a clamped swiglu.
+/// False (a line on stderr, nothing launched) when L.gu_type or L.d_type has no kernel - the i-quants,
 /// Q2_0 and the K-quants Q2_K .. Q6_K have one in both roles; the caller reports it.
 bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,

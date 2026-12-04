@@ -155,7 +155,7 @@ function SavedBody({r, setR, close, sheet}) {
   const since = r.since ? new Date(r.since * 1000).toLocaleDateString([], {month: "short", day: "numeric"}) : null;
   const prices = r.prices && r.prices.length ? html`
     ${r.prices.map((p) => html`<div class="saved-pop__price"><span>${modelName(p.model)} (${p.custom ? "your prices" : p.api})</span><span>${dollars(p.input)} · ${dollars(p.cached)} · ${dollars(p.output)}</span></div>`)}
-    <span>${r.prices.some((p) => p.peak) ? "DeepSeek charges twice that at its peak hours (weekdays 01–04 and 06–10 UTC), and Mantissa counts those tokens at that price. " : ""}The prompt Mantissa reads again from its own cache counts at the cached price. Electricity is not counted.</span>` : null;
+    <span>The prompt Mantissa reads again from its own cache counts at the cached price. Electricity is not counted.</span>` : null;
   const change = () => { close(); openSettings("savings"); };
   return html`
     <div class="saved-pop__head">${sheet ? null : html`<span>Saved, compared with the API</span>`}<b>${usd(r.usd)}</b>
@@ -266,7 +266,7 @@ function SavedLine() {
 
 function StatusCard() {
   const st = status(S.view === "monitor");
-  // the model with its files when the setup wrote the config ("MiniMax M3.1 · Mantissa-XS": the server's model_label)
+  // the model with its files when the setup wrote the config ("Qwen4 35B-A3B · UD-Q4_K_S": the server's model_label)
   const name = S.health.model_label || modelName(S.health.model);
   return html`<div class="side__foot">
     <${SavedLine}/>

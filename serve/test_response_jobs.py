@@ -1,7 +1,6 @@
 import json
 import contextlib
 import hashlib
-import struct
 from pathlib import Path
 import tempfile
 import threading
@@ -10,10 +9,7 @@ import unittest
 
 from serve.response_jobs import BackgroundJobs
 from serve.response_store import ResponseStore
-from serve.test_responses import RecordingEngine, ResponseCase, ROOT, openai
-from serve import ds4_vision
-from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer
+from serve.test_responses import RecordingEngine, ResponseCase, openai
 from serve.test_server import LifecycleEngine
 
 
@@ -340,59 +336,6 @@ class BackgroundResponses(ResponseCase):
                     pass
             self.assertEqual(manager.stats()["readers"], 1)
         self.assertEqual(manager.stats()["readers"], 0)
-
-    def test_ds4_images_reach_foreground_and_background_engines_and_are_cleaned(self):
-        class Tokenizer(ByteTokenizer):
-            SPECIALS = ByteTokenizer.SPECIALS + [ds4_vision.PLACEHOLDER]
-            special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
-
-        class Vision(ds4_vision.Vision):
-            def picture(self, source):
-                self.thread = threading.get_ident()
-                return ds4_vision.Picture(b"\x7f" * 12, 2, 2, 1, 1)
-
-        class Engine(RecordingEngine):
-            def generate(self, *args, **kwargs):
-                self.thread = threading.get_ident()
-                yield from super().generate(*args, **kwargs)
-
-        self.tok = self.svc.tok = Tokenizer()
-        self.svc.template = ChatTemplate(ROOT / "tools/ds4/chat_template.jinja")
-        image_token = self.tok.special_tokens[ds4_vision.PLACEHOLDER]
-        with tempfile.TemporaryDirectory() as directory:
-            self.svc.vision = Vision(ds4_vision.Geometry(image_token=image_token), Path(directory), None)
-            for background in (False, True):
-                with self.subTest(background=background):
-                    self.engine = self.svc.engine = Engine(self.tok, "Image received")
-                    status, out = self.post(background=background, store=True, input=[{"role": "user", "content": [
-                        {"type": "input_image", "image_url": "data:image/png;base64,fixture"}]}])
-                    self.assertEqual(status, 200, out)
-                    if background:
-                        out = self.wait(out["id"])
-                    self.assertEqual(out["status"], "completed")
-                    self.assertEqual(self.svc.vision.thread, self.engine.thread)
-                    magic, count, start, width, height = struct.unpack("<4siqii", self.engine.image_bytes[:24])
-                    self.assertEqual((magic, count, width, height), (b"DSI1", 1, 2, 2))
-                    self.assertEqual(self.engine.last_prompt[start:start + 4], [image_token] * 4)
-                    self.assertEqual(self.engine.image_bytes[24:], b"\x7f" * 12)
-                    self.assertFalse(Path(self.engine.last_embeddings).exists())
-                    self.assertEqual(list(Path(directory).iterdir()), [])
-
-    def test_ds4_cancel_during_picture_preparation_stops_before_writing(self):
-        cancel = threading.Event()
-
-        class Vision(ds4_vision.Vision):
-            def picture(self, source):
-                cancel.set()
-                return ds4_vision.Picture(b"\x7f" * 12, 2, 2, 1, 1)
-
-        with tempfile.TemporaryDirectory() as directory:
-            self.svc.vision = Vision(ds4_vision.Geometry(), Path(directory), None)
-            with self.assertRaisesRegex(ValueError, "cancelled"):
-                self.svc.prepare([{"role": "user", "content": [{"type": "image", "source": "fixture"}]}],
-                                 None, {}, cancel=cancel)
-            self.assertIsNone(getattr(self.svc.embeddings, "path", None))
-            self.assertEqual(list(Path(directory).iterdir()), [])
 
     @unittest.skipUnless(openai, "optional OpenAI SDK is not installed")
     def test_sdk_background_retrieve_stream_cancel_and_delete(self):

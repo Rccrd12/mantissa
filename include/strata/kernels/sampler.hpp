@@ -29,8 +29,8 @@ struct SamplerParams {
     // a request's logit_bias: a DEVICE array of n_vocab floats on the sampling device, added to every row's logits
     // before the penalties and the filters (-inf bans a token); nullptr = none
     const float* logit_bias = nullptr;
-    // the GLM engine's penalty history, on the HOST (never read by a kernel): every token the request's state has been
-    // fed so far, oldest first - its prompt, then each token it wrote.  Glm5Model::pick_tokens hands each pick the last
+    // the penalty history, on the HOST (never read by a kernel): every token the request's state has been
+    // fed so far, oldest first - its prompt, then each token it wrote.  the engine hands each pick the last
     // penalty_last_n of them (a verify window's row t: these, then the window's drafts 1..t).  nullptr = none
     const std::vector<int32_t>* host_history = nullptr;
 };
@@ -51,7 +51,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                    const SamplerParams& p, int* out, void* stream);
 
 // SPECULATIVE SAMPLING (Leviathan et al. 2023, Chen et al. 2023) for the pipelined NextN decode - opt-in
-// (MAYA_GLM_SPEC_SAMPLE=1).  The draft is DRAWN from the draft block's own distribution q (this chain on its logits,
+// (sampled drafting).  The draft is DRAWN from the draft block's own distribution q (this chain on its logits,
 // a Philox stream of its own) and its kept list is stored; the model's token is then the draft with probability
 // min(1, p(d) / q(d)), else a draw from the residual max(0, p - q) renormalised - so it is distributed exactly as the
 // plain draw from p, and a draft stands whenever the token is the draft (sum over x of min(p(x), q(x)) of the time
