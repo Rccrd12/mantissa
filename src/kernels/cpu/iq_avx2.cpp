@@ -639,6 +639,22 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
     else                    row_dot<TY, NT>(row, nblocks, y, res);
 }
 
+// MAYA_ROW_PREFETCH=N: the row loops prefetch the weight row N rows ahead (gate and up both) into L2 - a measurement
+// knob for small CPU expert phases (a few MB a layer over many cores), where the hardware streamers start again at
+// every 4 KB page; 0 (the default) prefetches nothing.  The arithmetic is unchanged.
+inline int row_prefetch() {
+    static const int n = [] {
+        const char* v = std::getenv("MAYA_ROW_PREFETCH");
+        const int k = v != nullptr ? std::atoi(v) : 0;
+        return k < 0 ? 0 : k > 64 ? 64 : k;
+    }();
+    return n;
+}
+
+inline void prefetch_row(const uint8_t* p, size_t bytes) {
+    for (size_t o = 0; o < bytes; o += 64) _mm_prefetch((const char*) p + o, _MM_HINT_T1);
+}
+
 template <int TY, int NT>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff,
              int r0, int r1) {
@@ -647,7 +663,16 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     const int nb = n / QK_K;
     float g[NT], u[NT];
     const bool pd = TY == 29 && iq1m_pdep();
+    const int pf = row_prefetch();
+    for (int r = r0 + 1; pf > 0 && r < r0 + pf && r < r1; ++r) {
+        prefetch_row(blob + (size_t) r * gu_row, gu_row);
+        prefetch_row(blob + up_off + (size_t) r * gu_row, gu_row);
+    }
     for (int r = r0; r < r1; ++r) {
+        if (pf > 0 && r + pf < r1) {
+            prefetch_row(blob + (size_t) (r + pf) * gu_row, gu_row);
+            prefetch_row(blob + up_off + (size_t) (r + pf) * gu_row, gu_row);
+        }
         row_dot_any<TY, NT>(blob + (size_t) r * gu_row, nb, y, g, pd);
         row_dot_any<TY, NT>(blob + up_off + (size_t) r * gu_row, nb, y, u, pd);
         for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
@@ -660,7 +685,10 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float res[NT];
     const bool pd = TY == 29 && iq1m_pdep();
+    const int pf = row_prefetch() > 0 ? (int) ((size_t) row_prefetch() * 2048 / (row_bytes > 0 ? row_bytes : 1)) + 1 : 0;
+    for (int r = r0 + 1; pf > 0 && r < r0 + pf && r < r1; ++r) prefetch_row(w + (size_t) r * row_bytes, row_bytes);
     for (int r = r0; r < r1; ++r) {
+        if (pf > 0 && r + pf < r1) prefetch_row(w + (size_t) (r + pf) * row_bytes, row_bytes);
         row_dot_any<TY, NT>(w + (size_t) r * row_bytes, n / QK_K, y, res, pd);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }
