@@ -69,6 +69,10 @@ class PackGuardTests(unittest.TestCase):
 
         def fake_run(cmd, **kw):
             built.append(cmd)
+            if any(str(c).endswith("draft_vocab.py") for c in cmd):   # (the drafter's head subset: written)
+                out = Path(cmd[cmd.index("--out") + 1])
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"")
             return SimpleNamespace(returncode=0)
 
         for f in ("mtp/dense.txt", "mtp/experts.bin"):

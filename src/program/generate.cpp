@@ -2173,6 +2173,14 @@ int main(int argc, char** argv) {
         }
 #endif
         srcp = &arena_src;
+        // the SSD only when the RAM runs out: armed here, nothing read or allocated until the free RAM falls short
+        {
+            std::string why;
+            if (arena_src.enable_spill((int64_t) strata::kernels::cpu::MAXT * K, why))
+                std::fprintf(stderr, "maya generate: expert arena: %s\n", why.c_str());
+            else if (!why.empty())
+                std::fprintf(stderr, "maya generate: expert arena: no SSD spill (%s)\n", why.c_str());
+        }
     }
     strata::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker);
     if (o.no_ple_prefetch) strata::kernels::ple_prefetch_enable(false);
@@ -3366,6 +3374,7 @@ int main(int argc, char** argv) {
         thits.hit_out = drive.d.hit_out;
         drive.d.host_res = host_res.data();
         if (from_gguf) gguf_src.set_gpu_residency(host_res.data());   // (its stagers skip what the GPU computes)
+        else if (srcp == &arena_src) arena_src.set_gpu_residency(host_res.data());   // (the experts given back, as above)
         std::fprintf(stderr, "maya generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
     }
@@ -4770,11 +4779,12 @@ int main(int argc, char** argv) {
                                drive.d.pcie_experts};
             };
             const DecSnap ds0 = dec_snap();
-            double dt_run = 0, dt_commit = 0, dt_draft = 0;
+            double dt_run = 0, dt_commit = 0, dt_draft = 0, dt_join = 0, dt_adapt = 0;
             int64_t dec_windows = 0, dec_T = 0;
             const int64_t decode_hits0 = drive.d.cache_hits;
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
-            const int64_t staged0 = from_gguf ? gguf_src.staged() : 0;
+            const int64_t staged0 = from_gguf ? gguf_src.staged() : arena_src.file_reads();
+            const int64_t spill_ev0 = arena_src.spill_events();
             const Clock::time_point stat_t0 = Clock::now();
             int64_t stat_next = 8;
             // the thinking budget: tokens of thinking left (0: not thinking, or no budget); force_end: the budget ran out
@@ -4866,11 +4876,35 @@ int main(int argc, char** argv) {
                 }
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 const Clock::time_point tw1 = Clock::now();
-                std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
+                // The adaptive tier's host work (ranking, its copies' submission) runs while the GPU commits and drafts.
+                // On the host thread by default, between queuing the draft and collecting it: on its own thread it
+                // waited ~5 ms a window to be scheduled beside the spinning expert pool (round 2 of the 65 tok/s
+                // pass: the thread ran 2.4 ms, the join waited 5.4).  MAYA_ADAPT_THREAD=1: its own thread, as before.
+                static const bool adapt_on_thread = [] { const char* v = std::getenv("MAYA_ADAPT_THREAD"); return v != nullptr && std::atoi(v) != 0; }();
+                std::thread adapt_thr;
                 bool adapt_ok = true;
-                if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0)
-                    adapt_thr = std::thread([&] { adapt_ok = adapt(); });
-                if (!ver.commit(a + 1, err)) {
+                const bool adapt_now = !drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0;
+                auto run_adapt = [&] {
+                    const Clock::time_point ta = Clock::now();
+                    adapt_ok = adapt();
+                    dt_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+                };
+                if (adapt_now && adapt_on_thread) adapt_thr = std::thread(run_adapt);
+                // (the tokens this window will emit, worked out first: the draft is queued behind the commit before
+                // the host prints them, so the GPU commits and drafts while the host writes the stream)
+                bool will_draft = true;
+                {
+                    int64_t n_emit = 0;
+                    bool eos_pre = false;
+                    for (int i = 0; i <= a && produced_n + n_emit < max_new && !eos_pre; ++i) {
+                        ++n_emit;
+                        eos_pre = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+                    }
+                    will_draft = !eos_pre && produced_n + n_emit < max_new;
+                }
+                const bool defer = will_draft && strata::core::Verifier::defer_enabled();
+                if (!ver.commit(a + 1, err, defer) ||
+                    (defer && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
                     if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
                     std::fflush(stdout);
@@ -4901,7 +4935,7 @@ int main(int argc, char** argv) {
                     const double nt = (double) produced_n;
                     const int64_t h = drive.d.cache_hits - decode_hits0;
                     const int64_t look = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused - decode_look0;
-                    const int64_t staged = from_gguf ? gguf_src.staged() - staged0 : 0;
+                    const int64_t staged = (from_gguf ? gguf_src.staged() : arena_src.file_reads()) - staged0;
                     std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=0 "
                                 "vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f "
                                 "disk_gb=%.1f draft_acc=%lld draft_off=%lld\n",
@@ -4919,15 +4953,24 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
-                const bool drafted = eos || produced_n >= max_new ||
-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                if (adapt_now && !adapt_on_thread) run_adapt();   // (the GPU commits and drafts meanwhile)
+                const bool drafted = defer ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) req_spec_min_p)
+                                           : eos || produced_n >= max_new ||
+                                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
+                                                           (float) req_spec_min_p);
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += T;
                 }
-                if (adapt_thr.joinable()) adapt_thr.join();
+                {
+                    const Clock::time_point tj = Clock::now();
+                    if (adapt_thr.joinable()) adapt_thr.join();
+                    dt_join += std::chrono::duration<double, std::milli>(Clock::now() - tj).count();
+                }
+                // between two windows, no expert pointer out: the arena gives RAM back / takes it again if it must
+                if (srcp == &arena_src) arena_src.maintain();
                 if (!adapt_ok) {
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
@@ -4997,6 +5040,19 @@ int main(int argc, char** argv) {
                              (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w, (d1.run - ds0.run) / w,
                              (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w, (d1.misses - ds0.misses) / (w * L),
                              (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L));
+                std::fprintf(stderr, "maya decode timing: between windows %.2f ms/window (of it, waiting for the adaptive "
+                                     "tier %.2f); the adaptive tier's thread ran %.2f ms/window; commit deferred: %s\n",
+                             (decode_ms - dt_run - dt_commit - dt_draft) / w, dt_join / w, dt_adapt / w,
+                             strata::core::Verifier::defer_enabled() ? "yes" : "no");
+                if (srcp == &arena_src && arena_src.spill_armed())
+                    std::fprintf(stderr, "maya decode timing: RAM free %.2f GiB; experts given back to the OS now %lld "
+                                         "(%.2f GiB), read from the SSD %.2f per window (%lld this request), RAM-short "
+                                         "events this request %lld, read back into RAM so far %lld\n",
+                                 (double) arena_src.last_free() / 1073741824.0, (long long) arena_src.spilled_now(),
+                                 (double) arena_src.spilled_bytes() / 1073741824.0,
+                                 (double) (arena_src.file_reads() - staged0) / w,
+                                 (long long) (arena_src.file_reads() - staged0),
+                                 (long long) (arena_src.spill_events() - spill_ev0), (long long) arena_src.restored());
                 const std::string pr = ver.profile_report();
                 if (!pr.empty()) std::fprintf(stderr, "maya decode GPU stages (ms/window):%s\n", pr.c_str());
             }
@@ -5767,11 +5823,25 @@ int main(int argc, char** argv) {
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
             const unsigned long long fr1 = fault_trace_on() ? fault_count() : 0;
             if (fault_trace_on()) faults_window += fr1 - fr0;
+            // (on the host thread between queuing the draft and collecting it; MAYA_ADAPT_THREAD=1: its own thread)
+            static const bool adapt_on_thread = [] { const char* v = std::getenv("MAYA_ADAPT_THREAD"); return v != nullptr && std::atoi(v) != 0; }();
             std::thread adapt_thr;
             bool adapt_ok = true;
-            if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0)
-                adapt_thr = std::thread([&] { adapt_ok = adapt(); });
-            if (!ver.commit(a + 1, err)) {
+            const bool adapt_now = !drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0;
+            if (adapt_now && adapt_on_thread) adapt_thr = std::thread([&] { adapt_ok = adapt(); });
+            bool will_draft = use_mtp;   // (worked out first: the draft is queued behind a deferred commit)
+            {
+                size_t n_out = produced.size();
+                bool eos_pre = false;
+                for (int i = 0; i <= a && (int64_t) n_out < o.max_new && !eos_pre; ++i) {
+                    ++n_out;
+                    eos_pre = o.stop_eos &&
+                              std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+                }
+                will_draft = will_draft && !eos_pre && (int64_t) n_out < o.max_new;
+            }
+            const bool defer = will_draft && strata::core::Verifier::defer_enabled();
+            if (!ver.commit(a + 1, err, defer) || (defer && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 std::fprintf(stderr, "maya generate: %s\n", err.c_str());
                 return 1;
@@ -5799,9 +5869,13 @@ int main(int argc, char** argv) {
                 break;
             }
             const unsigned long long fr2 = fault_trace_on() ? fault_count() : 0;
-            const bool drafted = !use_mtp || (int64_t) produced.size() >= o.max_new ||
-                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
+            if (adapt_now && !adapt_on_thread) adapt_ok = adapt();   // (the GPU commits and drafts meanwhile)
+            const bool drafted = defer ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) o.spec_min_p)
+                                       : !use_mtp || (int64_t) produced.size() >= o.max_new ||
+                                             mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
+                                                       (float) o.spec_min_p);
             if (adapt_thr.joinable()) adapt_thr.join();
+            if (srcp == &arena_src) arena_src.maintain();   // (between two windows: see the server loop)
             if (fault_trace_on()) {
                 fr_prev = fault_count();
                 faults_commit += fr2 - fr1;

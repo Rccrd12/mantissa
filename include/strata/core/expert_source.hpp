@@ -25,8 +25,14 @@
 #include "strata/core/hit_hook.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstddef>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <utility>
 #include <string>
 #include <vector>
@@ -34,6 +40,7 @@
 namespace strata::core {
 
 class RemoteExperts;
+class GgufExpertSource;
 
 namespace detail {
 
@@ -453,7 +460,57 @@ public:
     double load_read_seconds() const { return load_read_s_; }
     double load_copy_seconds() const { return load_copy_s_; }
 
+    // ---- THE SSD ONLY WHEN THE RAM RUNS OUT.  Every expert is in the arena while this PC has RAM to spare.  When
+    // its free RAM falls under a floor (another program, the KV copy of a long context), the coldest experts of the
+    // arena's part CUDA did not register give their pages back to the OS and are read from the model file,
+    // unbuffered, when routed - instead of Windows trimming the arena where it likes.  When the RAM is free again
+    // they are read back in, hottest first, by a thread of their own.
+    // MAYA_SPILL=1 turns it on (off until measured); MAYA_SPILL_LOW_GB sets the floor (default max(2 GiB, 6% of the RAM)).
+    /// Arms it (nothing is read or allocated until the RAM runs short): `per_layer` is the most distinct experts one
+    /// dispatch asks for (MAXT x k).  False with `why` where it cannot work (no GGUF, large pages, all registered).
+    bool enable_spill(int64_t per_layer, std::string& why);
+    /// At a point where no pointer from blob() is in use (between two decode windows): reads the free RAM (at most
+    /// every 250 ms) and gives back the coldest experts' pages when it is short; installs the experts read back.
+    void maintain();
+    bool spill_armed() const { return spill_on_; }
+    int64_t spilled_now() const { return spilled_n_; }
+    uint64_t spilled_bytes() const { return spilled_bytes_; }
+    int64_t spill_events() const { return spill_events_; }
+    int64_t restored() const { return restored_n_; }
+    /// Experts read from the model file since open (the spilled ones routed to the CPU).
+    int64_t file_reads() const;
+    /// The free RAM at the last look (bytes), for the timing line.
+    uint64_t last_free() const { return last_avail_; }
+    bool stable(int64_t layer, int64_t expert) const override;
+    bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
+    void begin_layer(int64_t layer, const int32_t* ids, int64_t k) override;
+    /// The GPU's residency table (per pair: its VRAM slot, or < 0): an expert given back that the GPU computes is
+    /// not read from the file when routed.
+    void set_gpu_residency(const int32_t* host_res);
+
 private:
+    void spill_to(uint64_t want_free, uint64_t avail);
+    void restore_worker();
+    bool interior(int64_t idx, uint64_t& a0, uint64_t& a1) const;
+    // per pair: 0 in the arena, 1 given back (read from the file), 2 being read back, 3 read back (installed by maintain)
+    std::unique_ptr<std::atomic<uint8_t>[]> state_;
+    std::unique_ptr<std::atomic<uint32_t>[]> uses_;   ///< blob() calls per pair (halved every 30 s): the coldness
+    GgufExpertSource* spill_src_ = nullptr;           ///< the model file, opened at the first spill (owned)
+    bool spill_on_ = false, spill_any_ = false, lock_back_ = false;
+    int64_t per_layer_ = 0;
+    uint64_t spill_low_ = 0;
+    uint64_t last_avail_ = 0;
+    int64_t spilled_n_ = 0, spill_events_ = 0, restored_n_ = 0;
+    uint64_t spilled_bytes_ = 0;
+    std::chrono::steady_clock::time_point last_look_{}, last_spill_{}, last_decay_{};
+    std::mutex spill_mu_;
+    std::condition_variable spill_cv_;
+    std::thread restorer_;
+    std::atomic<bool> restore_go_{false}, restore_quit_{false};
+    std::atomic<int64_t> to_install_{0};
+    const int32_t* gpu_res_ = nullptr;
+    bool from_gguf_ = false;
+
     void* arena_ = nullptr;          ///< the PinnedArena, owned
     std::vector<const uint8_t*> dev_slice_;   ///< device alias of each registered slice (or of the whole range)
     uint64_t slice_bytes_ = 0;
@@ -537,6 +594,12 @@ public:
     uint64_t all_bytes() const { return all_bytes_; }   // every routed expert in the file (the Monitor's SSD-only share)
     const std::string& note() const { return note_; }
     double load_seconds() const { return load_seconds_; }
+    /// Before open: read the misses unbuffered on Windows too (FILE_FLAG_NO_BUFFERING; Linux always tries O_DIRECT).
+    /// MAYA_EXPERT_DIRECT=1 asks for it as well, =0 refuses it everywhere.
+    void prefer_unbuffered(bool on) { want_direct_ = on; }
+    bool unbuffered() const { return direct_; }
+    /// The expert's blob into `dst`, read unbuffered when the source can (else through the mapping).  Thread-safe.
+    void read_blob(int64_t layer, int64_t expert, uint8_t* dst) const;
 
 private:
     struct Map {
@@ -546,6 +609,7 @@ private:
 #if defined(_WIN32)
         void* file = nullptr;
         void* mapping = nullptr;
+        void* dfile = nullptr;   ///< the same file opened FILE_FLAG_NO_BUFFERING | OVERLAPPED (or null)
 #else
         int fd = -1;
         int dfd = -1;   ///< the same file opened O_DIRECT (Linux; -1: none) - the misses are read through it
@@ -561,7 +625,8 @@ private:
     /// for it (a miss then does not go through the page cache, and the SSD sees one read per slice), else the mapping.
     void assemble_part(int64_t layer, int64_t expert, int part, uint8_t* dst) const;
     bool read_part_direct(int64_t layer, int64_t expert, int part, uint8_t* dst) const;
-    bool direct_ = false;                  ///< every map has its O_DIRECT descriptor and stagers exist
+    bool direct_ = false;                  ///< every map has its unbuffered handle and stagers exist
+    bool want_direct_ = false;             ///< Windows: open the unbuffered handles (prefer_unbuffered)
     std::vector<Map> maps_;
     std::vector<int> map_of_;              ///< per layer: which map holds its experts
     int64_t n_layers_ = 0, n_expert_ = 0;

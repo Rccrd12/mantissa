@@ -726,11 +726,16 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
 
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, float min_p, int* n_drafts) {
+    return draft_launch(T, tokens, p, a, err) && draft_collect(drafts, err, probs, min_p, n_drafts);
+}
+
+bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err, cudaEvent_t after) {
     const OnDevice on_device(device_);
     if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
+    if (pend_) { err = "mtp: a draft is already in flight"; return false; }
     if (!qsa_kv_host_reserve(st_, p + T + 1, err)) return false;   // a growing KV copy
     if (!capture_round(T, err)) return false;
-    const Clock::time_point t0 = Clock::now();
+    pend_t0_ = Clock::now();
     const int64_t NH = g_->n_head;
     auto put = [&](int row, int64_t cell) {
         h_step_[row * 4 + 0] = (int32_t) cell;
@@ -747,10 +752,38 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     h_row_[0] = a;
     h_row_[1] = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (cudaGraphLaunch(round_exec_[T], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
+    // (the verifier's deferred commit: the round reads only the window's residuals and the drafter's own K/V, but
+    // it is kept behind the commit so the work and its order on the GPU are what they were)
+    if ((after != nullptr && cudaStreamWaitEvent(cs_, after, 0) != cudaSuccess) ||
+        cudaGraphLaunch(round_exec_[T], cs_) != cudaSuccess) {
         err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    pend_T_ = T;
+    pend_p_ = p;
+    pend_a_ = a;
+    pend_ = true;
+    return true;
+}
+
+bool MtpDrafter::draft_collect(int32_t* drafts, std::string& err, float* probs, float min_p, int* n_drafts) {
+    const OnDevice on_device(device_);
+    if (!pend_) { err = "mtp: no draft in flight"; return false; }
+    pend_ = false;
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    const int64_t NH = g_->n_head;
+    const int64_t p = pend_p_;
+    const int a = pend_a_;
+    auto put = [&](int row, int64_t cell) {
+        h_step_[row * 4 + 0] = (int32_t) cell;
+        h_step_[row * 4 + 1] = (int32_t) (cell + 1);
+        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
+        h_step_[row * 4 + 3] = (int32_t) (cell + 1);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+    };
     drafts[0] = ((volatile int32_t*) h_out_)[0];
     float pj = ((volatile float*) h_prob_)[0];
     if (probs) probs[0] = pj;
@@ -771,7 +804,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     }
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;
-    ms_draft += ms_since(t0);
+    ms_draft += ms_since(pend_t0_);
     ++rounds;
     return true;
 }

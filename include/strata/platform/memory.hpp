@@ -23,4 +23,13 @@ LockResult lock_resident(void* p, uint64_t bytes);
 /// Undo lock_resident for the same region (best effort).
 void unlock_resident(void* p, uint64_t bytes);
 
+/// Give the whole pages of [p, p + bytes) back to the OS: unlocked and decommitted (Windows) / dropped (Linux), so
+/// the RAM they held is free for other programs.  Their contents are lost.  `p` and `bytes` must be page-aligned.
+bool release_pages(void* p, uint64_t bytes);
+/// Make pages given back by release_pages usable again (committed, then locked when `lock`).  False: the OS refused
+/// the commit (the commit limit) - the pages stay given back.  A refused lock still returns true (they are usable).
+bool reclaim_pages(void* p, uint64_t bytes, bool lock);
+/// The page size release_pages works in (4096 here).
+constexpr uint64_t kPageBytes = 4096;
+
 }  // namespace strata::platform

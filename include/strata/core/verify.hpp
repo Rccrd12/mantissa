@@ -108,7 +108,13 @@ public:
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
-    bool commit(int n_keep, std::string& err);
+    bool commit(int n_keep, std::string& err, bool defer = false);
+    /// `defer`: the commit graph is launched but not waited for (one host sync less a round).  The next `run`
+    /// waits for it; so does `finish_commit`.  `commit_event` is recorded after it, for a stream that must follow
+    /// it (the MTP drafter's round).  MAYA_COMMIT_DEFER=0 turns deferring off (an A/B arm).
+    bool finish_commit(std::string& err);
+    cudaEvent_t commit_event() const { return commit_pending_ ? commit_ev_ : nullptr; }
+    static bool defer_enabled();
 
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
@@ -180,6 +186,8 @@ private:
     cudaStream_t cs_ = nullptr;
     cudaGraphExec_t exec_[9] = {};
     cudaGraphExec_t commit_exec_ = nullptr;
+    cudaEvent_t commit_ev_ = nullptr;   ///< recorded after a deferred commit
+    bool commit_pending_ = false;
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
