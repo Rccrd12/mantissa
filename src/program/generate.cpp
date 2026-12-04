@@ -5579,7 +5579,30 @@ int main(int argc, char** argv) {
         ss.ple.w.norm_query = (const float*) wnq->data;
         ss.ple.w.norm_conv = (const float*) wnc->data;
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = strata::kernels::ple_artifact_consts();
+        // the Qwen4 port: the hash constants, the eos and the PLE's widths from the model's own metadata (the model
+        // GGUF first, then the table's file); a file without `qwen4exp.ple.*` keeps Qwen3.8-Flash-Next's constants
+        {
+            strata::kernels::PleGeometry pg;
+            bool found = false;
+            const std::string first = !o.native_preset.empty() ? o.native_preset : o.ple_gguf;
+            if (!strata::kernels::ple_from_gguf(first, (int) g.n_embd, (int) g.hc, pg, ss.ple.consts, found, err) ||
+                (!found && first != o.ple_gguf &&
+                 !strata::kernels::ple_from_gguf(o.ple_gguf, (int) g.n_embd, (int) g.hc, pg, ss.ple.consts, found, err))) {
+                std::fprintf(stderr, "maya generate: PLE: %s\n", err.c_str());
+                return 1;
+            }
+            if (ple_table.head_dim() != pg.head_dim) {
+                std::fprintf(stderr, "maya generate: the n-gram table rows are %d wide, the model's PLE head is %d\n",
+                             ple_table.head_dim(), pg.head_dim);
+                return 1;
+            }
+            try {
+                strata::kernels::ple_set_geometry(pg);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "maya generate: %s\n", e.what());
+                return 1;
+            }
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
