@@ -8,9 +8,14 @@ export const Icon = ({name, sm, lg, cls = ""}) => html`
   <svg class=${`st-icon${sm ? " st-icon--sm" : ""}${lg ? " st-icon--lg" : ""}${cls ? " " + cls : ""}`} aria-hidden="true">
     <use href=${`${SPRITE}#i-${name}`}/></svg>`;
 
-// the Maya logo (the white M with its dots on indigo - the same picture as the tab and home-screen icons)
-export const MayaMark = ({size = 28}) => html`
-  <img class="maya-mark" src="web/icon-192.png" width=${size} height=${size} alt="" aria-hidden="true"/>`;
+// the Mantissa mark: a rounded tile in the accent, an "m" and its decimal point (the same picture as the tab and home-screen
+// icons, which are drawn from it in the accent's dark-theme colour)
+export const MantissaMark = ({size = 28}) => html`
+  <svg class="mantissa-mark" width=${size} height=${size} viewBox="0 0 32 32" aria-hidden="true">
+    <rect width="32" height="32" rx="10" fill="var(--st-accent)"/>
+    <path d="M7 22v-6.5a3.25 3.25 0 0 1 6.5 0V22M13.5 15.5a3.25 3.25 0 0 1 6.5 0V22" fill="none" stroke="var(--st-accent-ink)"
+      stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="24.2" cy="21.4" r="1.8" fill="var(--st-accent-ink)"/></svg>`;
 
 export function ModelLogo({model, size = 32, cls = ""}) {
   const l = modelLogo(model);

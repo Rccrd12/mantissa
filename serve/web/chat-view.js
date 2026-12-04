@@ -135,7 +135,7 @@ function answerHtml(m, streaming) {
     pos = at;
     out += toolHtml(t, k);
   });
-  return out + markdown(m.text.slice(pos));
+  return out + markdown(m.text.slice(pos), streaming);
 }
 
 // An answer: painted in place (it repaints up to every frame while it streams), not re-rendered by the page
