@@ -163,6 +163,13 @@ def main():
          "                {\n"
          "                    // <|begin_of_image|> ... (image embeddings) ... <|end_of_image|>\n"),
     ])
+    # Qwen4-35B-A3B: maya-vision opens its GGUF vocab-only, and its pre-tokenizer "qwen4" (Qwen3.5's split, which
+    # tools/strata_tokenizer.py reads as qwen35's) is not known at the pinned commit - it loads as "qwen35"
+    vocab = root / "src" / "llama-vocab.cpp"
+    if '"qwen4"' not in vocab.read_text(encoding="utf-8"):
+        edit(vocab, [('                    tokenizer_pre == "qwen35") {\n',
+                      '                    tokenizer_pre == "qwen35" ||\n'
+                      '                    tokenizer_pre == "qwen4") {\n')])
     print(f"llama.cpp at {root}: {MARK} vision added")
     # the encoder's float32 sums on NVIDIA and AMD GPUs (compiled only into maya-vision: the engines' ggml is the
     # same code as before)

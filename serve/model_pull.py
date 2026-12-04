@@ -34,8 +34,8 @@ DS4_OTHER = (("exl3-2.25", "turboderp"), ("exl3", "LibertAIDAI"), ("exl3-3.5", "
              ("abliterated-128g", "orcarouter"), ("abliterated-256g", "orcarouter"))
 GLM_EXL3 = ("EXL3-3.05bpw", "EXL3-4.05bpw")
 # (Qwen3.8-Flash-Next itself: unsloth's UD-IQ2_XS only - its other UD quants run on the same code but are not listed;
-#  the setup id: maya_quants.QWEN_UD_IDS[0])
-QWEN_OTHER = (("qwen-ud-iq2_xs", "qwen", "ud-iq2_xs", "unsloth"),)
+#  the setup id: maya_quants.QWEN_UD_IDS[0]; Qwen4-35B-A3B's UD-Q4_K_S: QWEN4_IDS[0])
+QWEN_OTHER = (("qwen-ud-iq2_xs", "qwen", "ud-iq2_xs", "unsloth"), ("qwen4-35b", "qwen", "qwen4-35b", "unsloth"))
 OTHER = tuple([(f"deepseek-{k}", "deepseek", k, by) for k, by in DS4_OTHER] + [("minimax-exl3", "minimax", "exl3", "Mia-AiLab")] +
               [(f"glm-{k.lower()}", "glm", k, "turboderp") for k in GLM_EXL3] + list(QWEN_OTHER))
 GATED = ("abliterated-128g", "abliterated-256g")     # (orcarouter's repo is gated: the setup sends the user's HF token)
@@ -193,7 +193,7 @@ def _other_sizes() -> dict:
             elif fam == "minimax":
                 gb = maya.mm3_models()[0]["download_gb"]
             elif fam == "qwen":                        # (its files and the vision tower the setup fetches with them)
-                vision = maya.qwen_vision_model()
+                vision = maya.qwen_vision_model(key)
                 gb = maya.qwen_entry(key)["download_gb"] + (vision["download_gb"] if vision else 0)
             else:
                 continue                               # (GLM's: the MODELS table, as Maya's own)

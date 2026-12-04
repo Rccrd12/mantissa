@@ -43,9 +43,10 @@ bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     return aa < bb ? bb - aa < a_bytes : aa - bb < b_bytes;
 }
 
-__global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized) {
+__global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized,
+                                       int hc_dim) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
-    if (channel >= NG_HC_DIM) return;
+    if (channel >= hc_dim) return;
     float* column = history + (size_t) channel * NG_HIST;
     for (int row = 0; row + 1 < NG_HIST; ++row) column[row] = column[row + 1];
     column[NG_HIST - 1] = normalized[channel];
@@ -203,10 +204,12 @@ bool ple_native_postops_enabled() { return native_postops; }
 void ple_history_advance(float* hist, const float* normalized, void* stream) {
     if (hist == nullptr || normalized == nullptr)
         throw std::invalid_argument("ple_history_advance: null history or normalized input");
-    if (overlap(hist, (size_t) NG_HIST * NG_HC_DIM * sizeof(float),
-                normalized, (size_t) NG_HC_DIM * sizeof(float)))
+    const int hc_dim = ple_geometry().hc_dim();   // the model's (Qwen4 port); NG_HC_DIM is only the maximum
+    if (overlap(hist, (size_t) NG_HIST * hc_dim * sizeof(float),
+                normalized, (size_t) hc_dim * sizeof(float)))
         throw std::invalid_argument("ple_history_advance: history and normalized input overlap");
-    history_advance_kernel<<<(NG_HC_DIM + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized);
+    history_advance_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized,
+                                                                                                    hc_dim);
     ck(cudaGetLastError(), "history advance launch");
 }
 
@@ -218,6 +221,9 @@ bool ple_block_available() {
 uint64_t ple_block_scratch_bytes() {
     // five hc_dim floats + n_embd + hc, then the Q8 activation image, then the BF16 embedding copy, each
     // 16-byte aligned because `d_scratch` is cast to `float*` and `d_act` to `uint8_t*` at those offsets.
+    // Sized for the WIDEST PLE (NG_N_EMBD) whatever the model's: callers carve their own buffers right after
+    // this size at startup, so it must not depend on when `ple_set_geometry` runs.  A narrower model (Qwen4,
+    // 2048) uses a prefix of each region.
     const size_t f = (size_t) (5 * NG_HC_DIM + NG_N_EMBD + NG_HC) * sizeof(float);
     const size_t q = (size_t) (NG_N_EMBD / 32) * 34;
     const size_t e = (size_t) NG_N_EMBD * sizeof(uint16_t);
@@ -232,9 +238,10 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
                        (w.key_native_type != 42 && w.key_native_type != 18 && w.key_native_type != 23)))
         throw std::invalid_argument("ple_block: native key requires Q2_0, IQ3_XXS or IQ4_XS weights, input/output, private scratch and explicit stream");
     if (emb == nullptr || hidden == nullptr || hist_rows == nullptr || out.result == nullptr) return;
-    const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
-    static_assert(NG_N_EMBD == 2560 && NG_HC_DIM == 10240, "native PLE key geometry changed");
-    const size_t float_bytes = (size_t) (5 * hc_dim + n_embd + hc) * sizeof(float);
+    // The model's widths (Qwen4 port): 2560 / 10240 on Qwen3.8-Flash-Next, 2048 / 8192 on Qwen4 35B-A3B.  The
+    // workspace is carved at the MAXIMUM offsets, so its layout does not move with the model.
+    const int n_embd = ple_geometry().n_embd, hc = ple_geometry().hc, hc_dim = ple_geometry().hc_dim();
+    const size_t float_bytes = (size_t) (5 * NG_HC_DIM + NG_N_EMBD + NG_HC) * sizeof(float);
     cudaStream_t st = (cudaStream_t) stream;
 
     // One allocation for every intermediate.
@@ -253,7 +260,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     // reported `ple_block: scratch: operation not permitted when stream is capturing`, and a token-path
     // allocation is a P2.T10 violation besides.  The comment this replaces already said the right shape was
     // "a caller-owned workspace carved once at startup"; this is that.
-    const size_t q8_bytes = (size_t) (n_embd / 32) * 34;
+    const size_t q8_bytes = (size_t) (NG_N_EMBD / 32) * 34;
     if (scratch == nullptr) {
         std::fprintf(stderr, "ple_block: scratch is null; the caller owns it (see ple_block_scratch_bytes)\n");
         std::exit(1);

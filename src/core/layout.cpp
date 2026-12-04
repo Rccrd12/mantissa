@@ -1,6 +1,11 @@
 // src/core/layout.cpp - the shape checks.  See the header for why this exists.
 #include "strata/core/layout.hpp"
 
+#include "strata/artifact/gguf_reader.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
 #include <cstdio>
 
 namespace strata::core {
@@ -168,6 +173,143 @@ bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& er
         return false;
     }
     return true;
+}
+
+bool geometry_from_gguf(const std::string& path, ModelGeometry& g, std::string& err) {
+    try {
+        strata::GgufFile f(path);
+        if (std::string e = strata::check_architecture(f); !e.empty()) {
+            err = path + ": " + e;
+            return false;
+        }
+        auto u = [&](const char* key, int64_t& out, bool required) -> bool {
+            const strata::MetaValue* v = f.get(std::string("qwen4exp.") + key);
+            if (v == nullptr || !v->is_num()) {
+                if (required) err = path + ": missing qwen4exp." + key;
+                return !required;
+            }
+            out = (int64_t) v->num();
+            return true;
+        };
+        ModelGeometry r = g;
+        int64_t blocks = 0, nextn = 0;
+        if (!u("block_count", blocks, true) || !u("nextn_predict_layers", nextn, false)) return false;
+        r.n_layers = blocks - nextn;
+        if (!u("embedding_length", r.n_embd, true) || !u("attention.head_count", r.n_head, true) ||
+            !u("expert_count", r.n_expert, true) || !u("expert_used_count", r.n_expert_used, true) ||
+            !u("ssm.state_size", r.ssm_state_size, false) || !u("ssm.group_count", r.ssm_k_heads, false) ||
+            !u("ssm.time_step_rank", r.ssm_v_heads, false) || !u("ssm.conv_kernel", r.ssm_d_conv, false) ||
+            !u("attention.key_length", r.head_dim, false) || !u("attention.indexer.head_count", r.idx_q_heads, false) ||
+            !u("attention.indexer.key_length", r.idx_key_dim, false) || !u("hyper_connection.count", r.hc, false) ||
+            !u("hyper_connection.low_rank", r.hc_lr, false) || !u("expert_feed_forward_length", r.n_ff, false) ||
+            !u("expert_shared_feed_forward_length", r.n_ff_shexp, false) ||
+            !u("embedding_length_per_layer_input", r.ple_head_dim, false) || !u("vocab_size", r.n_vocab, false))
+            return false;
+        // head_count_kv may be a per-layer array (0 on the linear layers): the attention layers' value is the max
+        if (const strata::MetaValue* v = f.get("qwen4exp.attention.head_count_kv")) {
+            if (v->type == strata::MetaType::ARRAY) {
+                int64_t m = 0;
+                for (const auto& it : v->items) m = std::max<int64_t>(m, (int64_t) it.num());
+                if (m > 0) r.n_head_kv = m;
+            } else if (v->is_num()) {
+                r.n_head_kv = (int64_t) v->num();
+            }
+        }
+        // the shapes the metadata may leave out, from the tensors themselves
+        if (const strata::TensorInfo* t = f.find("blk.0.hc_attn_up.weight"); t != nullptr && t->shape.size() >= 1)
+            r.hc_lr = (int64_t) t->shape[0];
+        if (const strata::TensorInfo* t = f.find("blk.0.ssm_alpha.weight"); t != nullptr && t->shape.size() >= 2)
+            r.ssm_v_heads = (int64_t) t->shape[1];
+        if (const strata::TensorInfo* t = f.find("blk.0.ffn_down_shexp.weight"); t != nullptr && t->shape.size() >= 2)
+            r.n_ff_shexp = (int64_t) t->shape[0];
+        if (const strata::TensorInfo* t = f.find("token_embd.weight"); t != nullptr && t->shape.size() >= 2)
+            r.n_vocab = (int64_t) t->shape[1];
+        // expert_feed_forward_length may be a per-layer array (llama.cpp reads it with get_key_or_arr): one width for
+        // every trunk layer is what the expert lane takes; anything else is refused rather than left at the default
+        if (const strata::MetaValue* v = f.get("qwen4exp.expert_feed_forward_length");
+            v != nullptr && v->type == strata::MetaType::ARRAY) {
+            int64_t w = 0;
+            for (size_t il = 0; il < v->items.size() && (int64_t) il < r.n_layers; ++il) {
+                const int64_t x = (int64_t) v->items[il].num();
+                if (w == 0) w = x;
+                else if (x != w) {
+                    err = path + ": qwen4exp.expert_feed_forward_length differs between layers (" + std::to_string(w) +
+                          " and " + std::to_string(x) + "): the expert lane takes one width";
+                    return false;
+                }
+            }
+            if (w > 0) r.n_ff = w;
+        }
+        if (const strata::TensorInfo* t = f.find("blk.0.ffn_gate_up_exps.weight"); t != nullptr) {
+            err = path + ": the experts' gate and up are one fused tensor (ffn_gate_up_exps, the converter's "
+                         "--fuse-gate-up-exps): not supported, use a GGUF with ffn_gate_exps and ffn_up_exps";
+            return false;
+        }
+        // the attention constants the kernels compile in (qsa.hpp qsa_real_shapes / qsa_rms_eps / qsa_freq_base):
+        // a file that states other values is refused, not run with these (the review of the Qwen4 port)
+        {
+            auto num = [&](const char* key, double& out) -> bool {
+                const strata::MetaValue* v = f.get(std::string("qwen4exp.") + key);
+                if (v == nullptr || !v->is_num()) return false;
+                out = v->num();
+                return true;
+            };
+            auto refuse = [&](const std::string& what) {
+                err = path + ": qwen4exp." + what + " - the engine's attention kernels are built for Qwen3.8/Qwen4's "
+                      "values (rms eps 1e-6, rope base 1e7, 64 rotated dims, indexer top-k 2048 over blocks of 4)";
+                return false;
+            };
+            double x = 0;
+            if (num("attention.layer_norm_rms_epsilon", x) && std::fabs(x - 1e-6) > 1e-9)
+                return refuse("attention.layer_norm_rms_epsilon is " + std::to_string(x));
+            if (num("rope.freq_base", x) && std::fabs(x - 1e7) > 0.5)
+                return refuse("rope.freq_base is " + std::to_string(x));
+            if (num("rope.dimension_count", x) && (int64_t) x != 64)
+                return refuse("rope.dimension_count is " + std::to_string((int64_t) x));
+            if (num("attention.indexer.top_k", x) && (int64_t) x != 2048)
+                return refuse("attention.indexer.top_k is " + std::to_string((int64_t) x));
+            if (const strata::MetaValue* v = f.get("qwen4exp.attention.compress_ratios")) {
+                std::vector<int64_t> rs;
+                if (v->type == strata::MetaType::ARRAY) for (const auto& it : v->items) rs.push_back((int64_t) it.num());
+                else if (v->is_num()) rs.push_back((int64_t) v->num());
+                for (int64_t q : rs)
+                    if (q != 0 && q != 4) return refuse("attention.compress_ratios holds " + std::to_string(q));
+            }
+            if (num("full_attention_interval", x)) {
+                if ((int64_t) x < 1) return refuse("full_attention_interval is " + std::to_string((int64_t) x));
+                r.qsa_interval = (int64_t) x;
+            }
+            // an explicit per-layer pattern must be the interval's (linear layers, every qsa_interval-th full)
+            if (const strata::MetaValue* v = f.get("qwen4exp.attention.recurrent_layers");
+                v != nullptr && v->type == strata::MetaType::ARRAY) {
+                for (size_t il = 0; il < v->items.size() && (int64_t) il < r.n_layers; ++il) {
+                    const bool recurrent = v->items[il].num() != 0;
+                    if (recurrent != ((int64_t) il % r.qsa_interval != r.qsa_interval - 1))
+                        return refuse("attention.recurrent_layers is not every " + std::to_string(r.qsa_interval) +
+                                      "th layer full attention (layer " + std::to_string(il) + ")");
+                }
+            }
+        }
+        // the shared expert is sized by n_ff in the decode and verify paths (verify.cpp's shared_expert calls): only
+        // a model whose shared expert is as wide as its routed ones (Qwen3.8 640/640, Qwen4 512/512) runs right
+        if (r.n_ff_shexp != r.n_ff) {
+            err = path + ": the shared expert is " + std::to_string(r.n_ff_shexp) + " wide and the routed experts " +
+                  std::to_string(r.n_ff) + ": the engine sizes both by the routed width";
+            return false;
+        }
+        r.ssm_value_dim = r.ssm_state_size * r.ssm_v_heads;
+        r.ssm_conv_channels = 2 * r.ssm_state_size * r.ssm_k_heads + r.ssm_value_dim;
+        if (r.n_layers <= 0 || r.n_layers % r.qsa_interval != 0 || r.n_head_kv <= 0 || r.n_head % r.n_head_kv != 0) {
+            err = path + ": qwen4exp sizes the engine cannot lay out (" + std::to_string(r.n_layers) + " layers, " +
+                  std::to_string(r.n_head) + "/" + std::to_string(r.n_head_kv) + " heads)";
+            return false;
+        }
+        g = r;
+        return true;
+    } catch (const std::exception& e) {
+        err = path + ": " + e.what();
+        return false;
+    }
 }
 
 }  // namespace strata::core

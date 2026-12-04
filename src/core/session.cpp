@@ -240,6 +240,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
 
 bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                     void* stream, std::string& err) {
+    if (!qsa_kv_host_reserve(s.qsa_states, g.n_qsa_layers(), pos + 1, err)) return false;   // a growing KV copy
     if (!gr.captured || gr.n != g.n_layers) { err = "session_replay: not captured"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
@@ -255,6 +256,7 @@ bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, Sessi
 
 bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                          SessionGraphs& gr, void* stream, std::string& err) {
+    if (!qsa_kv_host_reserve(s.qsa_states, g.n_qsa_layers(), pos + 1, err)) return false;   // a growing KV copy
     if (!gr.captured || gr.n != g.n_layers || gr.posts == nullptr) {
         err = "session_replay_full: not captured with post graphs";
         return false;
@@ -281,6 +283,7 @@ bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, 
 bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                      SessionGraphs& gr, void* stream, std::vector<double>& mixer_per_layer,
                                      double& ms_ffn, double& ms_post, std::string& err) {
+    if (!qsa_kv_host_reserve(s.qsa_states, g.n_qsa_layers(), pos + 1, err)) return false;   // a growing KV copy
     if (!gr.split_captured || gr.preA == nullptr || gr.preB == nullptr) {
         err = "session_replay_stages: not captured with the split";
         return false;
@@ -337,6 +340,7 @@ bool session_replay_stages(const ModelGeometry& g, int64_t pos, int32_t pos_base
 
 bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                 SessionGraphs& gr, void* stream, int k, double& ms, std::string& err) {
+    if (!qsa_kv_host_reserve(s.qsa_states, g.n_qsa_layers(), pos + 1, err)) return false;   // a growing KV copy
     if (!gr.split_captured || gr.preP[0] == nullptr) {
         err = "session_replay_stage_sweep: not captured with the split";
         return false;
@@ -378,6 +382,7 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
 bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                    SessionGraphs& gr, void* stream, std::vector<double>& stage_ms,
                                    std::vector<double>& mixer_per_layer, std::string& err) {
+    if (!qsa_kv_host_reserve(s.qsa_states, g.n_qsa_layers(), pos + 1, err)) return false;   // a growing KV copy
     if (!gr.split_captured || gr.preP[0] == nullptr) {
         err = "session_replay_stage_prefixes: not captured with the split";
         return false;
@@ -531,6 +536,7 @@ void SessionLoopScratch::free() {
 bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                   PoolFn pool, HitFn hits, void* user, bool overlap, void* stream, std::string& err,
                   float* dump_layers, SessionLoopScratch* scratch) {
+    if (!qsa_kv_host_reserve(s.qsa_states, g.n_qsa_layers(), pos + 1, err)) return false;   // a growing KV copy
     if (!gr.captured || gr.n != g.n_layers) { err = "session_loop: not captured"; return false; }
     if (gr.parts_dev == nullptr) { err = "session_loop: the graphs were captured without a parts buffer"; return false; }
     if (s.db == nullptr) { err = "session_loop: no doorbell; the loop has nothing to poll"; return false; }
@@ -744,6 +750,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t pos, int32_t pos_base,
                    SessionState& s, const float* parts, void* stream, bool sync_every_layer,
                    std::string& err) {
+    if (!qsa_kv_host_reserve(s.qsa_states, g.n_qsa_layers(), pos + 1, err)) return false;   // a growing KV copy
     cudaStream_t cs = (cudaStream_t) stream;
     int64_t qsa_index = 0;
     int64_t gdn_index = 0;
@@ -865,6 +872,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
 
 bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, TokenGraph& tg,
                        PoolFn pool, void* user, float* y_miss_host, void* stream, std::string& err) {
+    if (!qsa_kv_host_reserve(s.qsa_states, g.n_qsa_layers(), pos + 1, err)) return false;   // a growing KV copy
     if (!tg.captured) { err = "session_run_token: not captured"; return false; }
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;

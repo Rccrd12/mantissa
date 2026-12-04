@@ -296,7 +296,7 @@ class UnslothUD(unittest.TestCase):
         for name in ("qwen-ud-iq2_xs", "Qwen3.8-Flash-Next-UD-IQ2_XS", "qwen3.8-ud-iq2_xs"):
             self.assertEqual(Q.resolve(name), ("qwen", UD), name)
         self.assertEqual(Q.resolve("cyber-frost"), ("qwen", "q5_k_m"))
-        self.assertEqual(maya.QWEN_QUANTS, ("q5_k_m", UD))
+        self.assertEqual(maya.QWEN_QUANTS, ("q5_k_m", UD, maya.QWEN4))
 
     def test_model_option(self):
         a = type("A", (), {"model": "qwen-ud-iq2_xs", "mm3_quant": None, "qwen_quant": None})()
@@ -408,6 +408,100 @@ class UnslothUD(unittest.TestCase):
         self.assertTrue(dst.exists())
         self.assertTrue(os.path.samefile(src, dst))
         self.assertIn("mmproj-F16.gguf", json.loads((dst.parent / maya.VERIFIED).read_text()))
+
+
+Q4 = "qwen4-35b"
+Q4_SHARDS = [f"Qwen4-35B-A3B-UD-Q4_K_S-0000{i}-of-00002.gguf" for i in (1, 2)]
+Q4_REV = "85a51187d937d87d799be9a10fa30732ee31432c"
+
+
+class Qwen4(unittest.TestCase):
+    """Qwen4-35B-A3B in unsloth's UD-Q4_K_S: its names and ids, the pinned manifest (two shards: the weights with the
+    MTP block, the n-gram table), its config's measured settings and the KV cells kept in VRAM."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.patches = [patch.object(maya, n, lambda *a, **k: None) for n in ("say", "ok", "warn", "step")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_names_and_ids(self):
+        self.assertEqual(Q.shown("qwen", Q4, 34.18), "Qwen4-35B-A3B · unsloth UD-Q4_K_S (34 GB)")
+        self.assertEqual(Q.config_stem("qwen", Q4), "maya-qwen4-35b")
+        for name in ("qwen4-35b", "Qwen4-35B-A3B", "qwen4-35b-a3b-ud-q4_k_s", "qwen4"):
+            self.assertEqual(Q.resolve(name), ("qwen", Q4), name)
+        a = type("A", (), {"model": "qwen4-35b-a3b", "mm3_quant": None, "qwen_quant": None})()
+        self.assertIsNone(maya.model_option(a))
+        self.assertEqual((a.model, a.qwen_quant), (maya.QWEN, Q4))
+
+    def test_manifest_pinned(self):
+        m = maya.qwen_entry(Q4)
+        self.assertEqual((m["repo"], m["revision"], m["folder"]), ("unsloth/Qwen4-35B-A3B-GGUF", Q4_REV, "UD-Q4_K_S"))
+        self.assertEqual(list(m["files"]), Q4_SHARDS)
+        for name, sha in m["sha256"].items():
+            self.assertRegex(sha, r"^[0-9a-f]{64}$", name)
+        self.assertEqual((m["ngram"], m["mtp"]), (Q4_SHARDS[1], None))   # (the MTP block: inside shard 1)
+        self.assertEqual(m["files"][Q4_SHARDS[1]], 11520258240)
+        self.assertAlmostEqual(m["download_gb"], 34.18, delta=0.01)
+        u = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/" + Q4_REV
+        self.assertEqual(maya.file_url(m, Q4_SHARDS[0]), f"{u}/UD-Q4_K_S/{Q4_SHARDS[0]}")
+        self.assertEqual(maya.qwen_dir(type("A", (), {"model_dir": None})(), self.d, {}, Q4),
+                         self.d / "Qwen4-35B-A3B-UD-Q4_K_S")
+        v = maya.qwen_vision_model(Q4)                 # (its own vision tower, not Qwen3.8's)
+        self.assertEqual((v["repo"], v["revision"], list(v["files"])),
+                         ("unsloth/Qwen4-35B-A3B-GGUF", Q4_REV, ["mmproj-F16.gguf"]))
+        self.assertEqual(v["sha256"]["mmproj-F16.gguf"],
+                         "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6")
+        self.assertNotEqual(maya.qwen_vision_model()["sha256"], v["sha256"])
+
+    def test_kv_resident(self):
+        """An 8 GB GPU keeps 20480 cells a layer in VRAM (measured: 64K decodes as fast as 16K), a 16 GB one 40960;
+        a context that fits needs none."""
+        self.assertEqual(maya.qwen4_kv_resident(65536, 8.0), 20480)
+        self.assertEqual(maya.qwen4_kv_resident(65536, 16.0), 40960)
+        self.assertIsNone(maya.qwen4_kv_resident(16384, 8.0))
+        self.assertIsNone(maya.qwen4_kv_resident(65536, 32.0))
+
+    def test_config(self):
+        """Its measured settings: windows of 2 with the MTP drafter, prompts in chunks of 2048, the n-gram table read
+        unbuffered with 256 rows in flight, the experts all in RAM when they fit, INT8 KV with the resident cells; the
+        card's thinking-mode sampling and its template's default effort, high; its own expert ranking, never
+        CYBER-FROST's."""
+        d = self.d / "Qwen4-35B-A3B-UD-Q4_K_S"
+        pack = d / "pack"
+        (pack / "tokenizer").mkdir(parents=True)
+        (pack / "mtp").mkdir()
+        (pack / "mtp" / "dense.txt").write_text("x")
+        a = type("A", (), dict(port=None, env=[], host=None, api_key=None))()
+        with patch.object(maya, "ROOT", self.d), patch.object(maya, "write_run_script", lambda *x: self.d / "run"):
+            p = maya.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / Q4_SHARDS[0], 65536, self.d, d,
+                                       None, Q4, d / Q4_SHARDS[1], 20480)
+        self.assertEqual(p.name, "maya-qwen4-35b.json")
+        c = json.loads(p.read_text())
+        args = c["args"]
+        val = lambda k: args[args.index(k) + 1]   # noqa: E731
+        self.assertEqual((val("--native"), val("--ple-gguf")), (str(d / Q4_SHARDS[0]), str(d / Q4_SHARDS[1])))
+        self.assertEqual([val(k) for k in ("--spec", "--prefill", "--ple-io", "--ple-inflight", "--experts-from-gguf",
+                                           "--kv", "--kv-resident", "--max-context", "--mtp", "--vram-reserve-mib",
+                                           "--adapt-every", "--adapt-swaps", "--cuda-loading")],
+                         ["2", "2048", "direct", "256", "auto", "int8", "20480", "65536", str(pack / "mtp"), "1200",
+                          "1", "24", "lazy"])
+        self.assertEqual(args.count("--vram-reserve-mib"), 1)
+        self.assertEqual(args.count("--spec"), 1)
+        self.assertEqual(c["sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0})
+        self.assertEqual((c["reasoning_effort"], c["model_name"]), ("high", "qwen4-35b-a3b"))
+        self.assertEqual((c["installer"]["qwen_quant"], c["installer"]["quant"]), (Q4, "Qwen4-35B-A3B-UD-Q4_K_S"))
+        self.assertEqual(Q.config_label(c), "Qwen4-35B-A3B · unsloth UD-Q4_K_S")
+        # no --kv-resident when the context fits
+        with patch.object(maya, "ROOT", self.d), patch.object(maya, "write_run_script", lambda *x: self.d / "run"):
+            p = maya.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / Q4_SHARDS[0], 16384, self.d, d,
+                                       None, Q4, d / Q4_SHARDS[1])
+        self.assertNotIn("--kv-resident", json.loads(p.read_text())["args"])
 
 
 if __name__ == "__main__":

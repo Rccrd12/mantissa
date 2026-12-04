@@ -11,15 +11,16 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int N = 2560;         // n_embd
+// The widths are template parameters <N, LR> (n_embd, hc_lr): <2560, 320> for Qwen3.8-Flash-Next, <2048, 256> for
+// Qwen4 35B-A3B.  `fused_gr_supported` lists the instances; the constants below derive from them per kernel.
 constexpr int HC = 4;           // streams
-constexpr int D = N * HC;       // 10240
-constexpr int LR = 320;         // hc_lr
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
-constexpr int DOWN_BLOCKS = LR / WARPS;          // 40 blocks of 8 rows; one more for the inject rows
 constexpr int UP_COLS = 32;                      // columns d per `up` block (x 4 streams = 128 rows)
-constexpr int UP_BLOCKS = N / UP_COLS;           // 80
+template <int N> constexpr int D_OF = N * HC;    // 10240 at N = 2560
+template <int LR> constexpr int DOWN_BLOCKS_OF = LR / WARPS;   // 40 blocks of 8 rows at LR = 320; one more for the inject rows
+// hc_lr rows are read as uint4 chunks of 8 by one warp: one chunk per lane, plus a second set for LR > 256
+template <int LR> constexpr bool LR_OK = LR % 8 == 0 && LR >= 256 && LR <= 512 && LR % WARPS == 0;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -40,7 +41,10 @@ __device__ __forceinline__ float dot8(const uint4 w, const float* x) {
     return acc;
 }
 
+template <int N, int LR>
 __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
+    constexpr int D = D_OF<N>;
+    constexpr int DOWN_BLOCKS = DOWN_BLOCKS_OF<LR>;
     __shared__ __align__(16) float xn[D];
     __shared__ float part[WARPS][HC];
     __shared__ float s_rs[HC];
@@ -98,6 +102,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
     }
 }
 
+template <int N, int LR>
 __global__ void __launch_bounds__(THREADS) gr_up_kernel(FusedGrArgs a) {
     __shared__ __align__(16) float lo[LR];
     __shared__ float g[HC][UP_COLS];
@@ -139,7 +144,9 @@ struct GrMulti {
 };
 
 // Step 1 of `gr_down_kernel`, one block per token, same threads and reduction order: rs[t] and xn[t] to global.
+template <int N>
 __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
+    constexpr int D = D_OF<N>;
     __shared__ float part[WARPS][HC];
     __shared__ float s_rs[HC];
     const FusedGrArgs& a = m.a[blockIdx.x];
@@ -180,16 +187,23 @@ __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
 }
 
 #if defined(__HIPCC__)
-constexpr int TILE = 1280;             // eight-token tile fits gfx1100's 64 KiB LDS limit
+template <int N> constexpr int TILE_OF = N / 2;   // 1280 at N = 2560: an eight-token tile fits gfx1100's 64 KiB LDS limit
 #else
-constexpr int TILE = 2560;             // xn floats per token staged at a time: 320 chunks of 8, 10 per lane
+template <int N> constexpr int TILE_OF = N;       // xn floats per token staged at a time: 320 chunks of 8, 10 per lane at 2560
 #endif
-constexpr int TQ = TILE / 8 / 32;      // uint4 weight chunks per lane per tile
+// the tile must divide D = 4 N and hold whole uint4 chunks for every lane (TQ = TILE / 8 / 32 per lane)
+template <int N> constexpr bool TILE_OK = D_OF<N> % TILE_OF<N> == 0 && TILE_OF<N> % 256 == 0;
 
 // Step 2 of `gr_down_kernel` for T tokens.  One warp per row (so each lane accumulates the same chunks in the
 // same order as the single-token kernel); per tile the lane's 10 weight chunks are loaded BEFORE the activation
 // tile is staged, so the DRAM and L2 traffic are in flight together.
+template <int N, int LR>
 __global__ void __launch_bounds__(THREADS) gr_down_multi_kernel(GrMulti m) {
+    constexpr int D = D_OF<N>;
+    constexpr int DOWN_BLOCKS = DOWN_BLOCKS_OF<LR>;
+    constexpr int TILE = TILE_OF<N>;
+    constexpr int TQ = TILE / 8 / 32;      // uint4 weight chunks per lane per tile
+    static_assert(TILE_OK<N>, "fused_gr: the tile must divide 4 * n_embd");
     extern __shared__ __align__(16) float tile[];   // [T][TILE]
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = m.T;
@@ -242,10 +256,11 @@ __global__ void __launch_bounds__(THREADS) gr_down_multi_kernel(GrMulti m) {
 }
 
 constexpr int UPM_COLS = 16;                      // columns per block (x 4 streams = 64 rows, 8 per warp)
-constexpr int UPM_BLOCKS = N / UPM_COLS;          // 160
+template <int N> constexpr int UPM_BLOCKS_OF = N / UPM_COLS;   // 160 at N = 2560
 
 // `gr_up_kernel` for T tokens: each row of w_up read once; the T dots reduced by xor so every lane holds every
 // sum, and lane k runs token k's epilogue - the T epilogues in parallel instead of one after another.
+template <int N, int LR>
 __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
     __shared__ float g[kFusedGrMaxT][HC][UPM_COLS];
@@ -298,29 +313,14 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     }
 }
 
-}  // namespace
-
-void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
-                         int stamp_i0) {
-    if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
-        std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
-        std::exit(1);
-    }
-    GrMulti m;
-    for (int t = 0; t < n_tok; ++t) {
-        m.a[t] = a[t];
-        const FusedGrArgs& x = a[t];
-        if (!x.R || !x.w_norm || !x.w_down || !x.w_up || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
-            (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
-            x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm) {
-            std::fprintf(stderr, "fused_gr_read_multi: invalid arguments for token %d\n", t);
-            std::exit(1);
-        }
-    }
+template <int N, int LR>
+void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
+                     unsigned long long* stamp_buf, int stamp_i0) {
+    static_assert(LR_OK<LR> && TILE_OK<N>, "fused_gr: unsupported (n_embd, hc_lr) instance");
+    cudaStream_t st = (cudaStream_t) stream;
     m.xn = xn_scratch;
     m.T = n_tok;
-    cudaStream_t st = (cudaStream_t) stream;
-    gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
+    gr_norm_multi_kernel<N><<<n_tok, THREADS, 0, st>>>(m);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
     // the shared-memory opt-in is a per-DEVICE setting: once per device, not once per process (a layer split
     // runs this kernel on two cards)
@@ -332,9 +332,9 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         // at most what the card allows (Turing: 64 KB - enough for windows of up to 6 tokens)
         int optin = 0;
         cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-        int want = (int) (kFusedGrMaxT * TILE * sizeof(float));
+        int want = (int) (kFusedGrMaxT * TILE_OF<N> * sizeof(float));
         if (optin > 0 && want > optin) want = optin;
-        cudaFuncSetAttribute(gr_down_multi_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
+        cudaFuncSetAttribute(gr_down_multi_kernel<N, LR>, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
         cudaGetLastError();      // drop any error the attempt left behind
         // Turing port: the down kernel stages n_tok*TILE floats of dynamic shared memory - 80 KB at the full
         // 8 tokens.  A card whose opt-in is below that (Turing: 64 KB, so 7+ tokens fail to launch as
@@ -342,25 +342,25 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         // fits the 48 KB default (4 tokens of the CUDA tile; all 8 of HIP's smaller tile).  The down kernel's
         // outputs (lo, inject_out) are strictly per-token, so the chunk boundaries are safe, and the up kernel
         // below still sees every token of the batch in one launch.
-        const int capacity = (optin > 0 ? optin : 48 * 1024) / (int) (TILE * sizeof(float));
+        const int capacity = (optin > 0 ? optin : 48 * 1024) / (int) (TILE_OF<N> * sizeof(float));
         chunk[dev] = capacity < 1 ? 1 : (capacity > kFusedGrMaxT ? kFusedGrMaxT : capacity);
         attr[dev] = true;
     }
     const int chunk_tok = (dev >= 0 && dev < 64 && chunk[dev]) ? chunk[dev] : kFusedGrMaxT;
     if (chunk_tok >= n_tok) {
-        gr_down_multi_kernel<<<DOWN_BLOCKS + 1, THREADS, (size_t) n_tok * TILE * sizeof(float), st>>>(m);
+        gr_down_multi_kernel<N, LR><<<DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) n_tok * TILE_OF<N> * sizeof(float), st>>>(m);
     } else {
         for (int c0 = 0; c0 < n_tok; c0 += chunk_tok) {
             const int ct = n_tok - c0 < chunk_tok ? n_tok - c0 : chunk_tok;
             GrMulti c{};
-            c.xn = xn_scratch + (size_t) c0 * D;
+            c.xn = xn_scratch + (size_t) c0 * D_OF<N>;
             c.T = ct;
             for (int k = 0; k < ct; ++k) c.a[k] = a[c0 + k];
-            gr_down_multi_kernel<<<DOWN_BLOCKS + 1, THREADS, (size_t) ct * TILE * sizeof(float), st>>>(c);
+            gr_down_multi_kernel<N, LR><<<DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) ct * TILE_OF<N> * sizeof(float), st>>>(c);
         }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
-    gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+    gr_up_multi_kernel<N, LR><<<UPM_BLOCKS_OF<N>, THREADS, 0, st>>>(m);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));
@@ -368,8 +368,38 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     }
 }
 
+}  // namespace
+
+void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
+                         int stamp_i0) {
+    if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
+        std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
+        std::exit(1);
+    }
+    GrMulti m;
+    const int n_embd = a[0].n_embd, hc_lr = a[0].hc_lr;
+    for (int t = 0; t < n_tok; ++t) {
+        m.a[t] = a[t];
+        const FusedGrArgs& x = a[t];
+        if (!x.R || !x.w_norm || !x.w_down || !x.w_up || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
+            (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
+            x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm || x.n_embd != n_embd || x.hc_lr != hc_lr) {
+            std::fprintf(stderr, "fused_gr_read_multi: invalid arguments for token %d\n", t);
+            std::exit(1);
+        }
+    }
+    if (n_embd == 2560 && hc_lr == 320)
+        read_multi_impl<2560, 320>(m, a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+    else if (n_embd == 2048 && hc_lr == 256)
+        read_multi_impl<2048, 256>(m, a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+    else {
+        std::fprintf(stderr, "fused_gr_read_multi: no kernel for n_embd %d, hc_lr %d\n", n_embd, hc_lr);
+        std::exit(1);
+    }
+}
+
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
-    return n_embd == N && hc == HC && hc_lr == LR;
+    return hc == HC && ((n_embd == 2560 && hc_lr == 320) || (n_embd == 2048 && hc_lr == 256));
 }
 
 void fused_gr_read(const FusedGrArgs& a, void* stream) {
@@ -380,8 +410,16 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         std::exit(1);
     }
     cudaStream_t st = (cudaStream_t) stream;
-    gr_down_kernel<<<DOWN_BLOCKS + 1, THREADS, 0, st>>>(a);
-    gr_up_kernel<<<UP_BLOCKS, THREADS, 0, st>>>(a);
+    if (a.n_embd == 2560 && a.hc_lr == 320) {
+        gr_down_kernel<2560, 320><<<DOWN_BLOCKS_OF<320> + 1, THREADS, 0, st>>>(a);
+        gr_up_kernel<2560, 320><<<2560 / UP_COLS, THREADS, 0, st>>>(a);
+    } else if (a.n_embd == 2048 && a.hc_lr == 256) {
+        gr_down_kernel<2048, 256><<<DOWN_BLOCKS_OF<256> + 1, THREADS, 0, st>>>(a);
+        gr_up_kernel<2048, 256><<<2048 / UP_COLS, THREADS, 0, st>>>(a);
+    } else {
+        std::fprintf(stderr, "fused_gr_read: no kernel for n_embd %d, hc_lr %d\n", a.n_embd, a.hc_lr);
+        std::exit(1);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gr_read: %s\n", cudaGetErrorString(e));

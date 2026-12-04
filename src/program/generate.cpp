@@ -76,6 +76,7 @@
 #else
 #include <unistd.h>
 #include <cerrno>
+#include <sys/resource.h>
 #endif
 
 #include <cuda_runtime.h>
@@ -397,6 +398,9 @@ void usage() {
                  "                       card's gives way to the pool's floor).  Env: MAYA_GLM_RESERVE_MB\n"
                  "  --vram-reserve-later-mib N  (--glm-pack) the same on a split's later GPUs (default: the above).\n"
                  "                       Env: MAYA_GLM_RESERVE_LATER_MB\n"
+                 "  --cuda-loading lazy|eager  CUDA module loading (default eager: every kernel at the start; lazy\n"
+                 "                       skips loading all of cuBLAS - ~1.9 GB of RAM, ~240 MB of VRAM - and needs a\n"
+                 "                       reserve for the kernels loaded later).  CUDA_MODULE_LOADING wins\n"
                  "  --glm-ram-resident   the pinned RAM tier holds every expert VRAM does not, and nothing is evicted\n"
                  "                       to disk. The start fails if the tier cannot hold them (raise MAYA_GLM_RAM_GB\n"
                  "                       or lower --max-context). Env: MAYA_GLM_RAM_RESIDENT=1\n"
@@ -540,7 +544,9 @@ void usage() {
                  "  --experts-from-gguf auto|on|off  a native pack without experts.bin: the experts straight from the\n"
                  "                       model GGUF - those the GPUs do not hold kept in RAM, hottest first, as far as\n"
                  "                       the free RAM goes (MAYA_EXPERT_RAM_GB caps it), the rest read when routed\n"
-                 "                       (auto, the default: when the RAM cannot hold every expert)\n"
+                 "                       (auto, the default: when the free RAM cannot hold every expert plus\n"
+                 "                       max(2 GiB, 6%) for the OS - MAYA_ARENA_MARGIN_GB - nor the RAM with a\n"
+                 "                       quarter to spare and half of them free now)\n"
                  "  --mmap-experts       R2.1: opt OUT of the resident expert arena, back to MapViewOfFile.\n"
                  "                       The A/B arm: the mmap's rate depends on the OS page cache holding\n"
                  "                       34 GB, and measured 71.97 vs 34.78 ms/token cold vs warm.\n"
@@ -600,11 +606,29 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
     return true;
 }
 
+// MAYA_FAULT_TRACE=1: the process's page faults (Windows: soft and hard; Linux: major) split by decode phase, to find
+// which memory the OS keeps taking away under pressure (~125k faults/s at 30 GB of 32 on the 8 GB laptop, Qwen4 35B).
+// One GetProcessMemoryInfo per phase boundary: a few us a round, off by default.
+bool fault_trace_on() {
+    static const bool on = std::getenv("MAYA_FAULT_TRACE") != nullptr;
+    return on;
+}
+unsigned long long fault_count() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc{};
+    return K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc) ? (unsigned long long) pmc.PageFaultCount : 0ull;
+#else
+    struct rusage ru{};
+    return getrusage(RUSAGE_SELF, &ru) == 0 ? (unsigned long long) (ru.ru_majflt + ru.ru_minflt) : 0ull;
+#endif
+}
+
 /// The pool's adapter plus the wall-clock it spent, so the report can say how much of the token was the CPU.
 struct Drive {
     strata::core::ExpertDispatch d;
     double cpu_ms = 0;
     int64_t calls = 0;
+    unsigned long long pool_faults = 0;   ///< MAYA_FAULT_TRACE: faults while the pool ran a layer's misses
     /// THE ROUTING TRACE, which is P0.S8 and a stated prerequisite of Phase 3.  `drive_pool` is called once
     /// per layer from the main loop - the workers live inside `expert_pool_dispatch` - so a single FILE* here
     /// needs no locking.  `d.layers` is the CURRENT layer on entry (the adapter increments it as it walks the
@@ -647,7 +671,9 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t 
     Drive* t = (Drive*) user;
     t->d.layers = layer;
     const Clock::time_point a = Clock::now();
+    const unsigned long long f0 = fault_trace_on() ? fault_count() : 0;
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
+    if (fault_trace_on()) t->pool_faults += fault_count() - f0;
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
     // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
@@ -834,12 +860,92 @@ void start_serve_watchdog(int default_s) {
 }
 
 /// MAYA_TRACE=1: the VRAM left at a step of the startup (finds what fills the card after the cache is sized)
+// MAYA_FAULT_TRACE on Windows: the address space's committed allocations (grouped by allocation base) that are new
+// or grew by 64 MiB or more since the last mark, with their type and how much of them is in the working set - to
+// tell which buffer the ~5 GB that appear between "session is up" and the first window are.
+void mem_regions_report() {
+#if defined(_WIN32)
+    struct Group { unsigned long long commit = 0; DWORD type = 0; DWORD protect = 0; };
+    static std::map<uintptr_t, unsigned long long> last;
+    std::map<uintptr_t, Group> now;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    uint8_t* a = (uint8_t*) si.lpMinimumApplicationAddress;
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (a < (uint8_t*) si.lpMaximumApplicationAddress && VirtualQuery(a, &mbi, sizeof mbi) == sizeof mbi) {
+        if (mbi.State == MEM_COMMIT) {
+            Group& g = now[(uintptr_t) mbi.AllocationBase];
+            g.commit += mbi.RegionSize;
+            g.type = mbi.Type;
+            g.protect = mbi.Protect;
+        }
+        a = (uint8_t*) mbi.BaseAddress + mbi.RegionSize;
+    }
+    // resident share of an allocation: one QueryWorkingSetEx over a sample of up to 4096 of its pages
+    auto resident = [](uintptr_t base, unsigned long long bytes) -> double {
+        const unsigned long long pages = bytes >> 12;
+        const unsigned long long step = pages > 4096 ? pages / 4096 : 1;
+        std::vector<PSAPI_WORKING_SET_EX_INFORMATION> q;
+        for (unsigned long long i = 0; i < pages && q.size() < 4096; i += step) {
+            PSAPI_WORKING_SET_EX_INFORMATION w{};
+            w.VirtualAddress = (void*) (base + (i << 12));
+            q.push_back(w);
+        }
+        unsigned long long valid = 0;
+        if (!q.empty() && K32QueryWorkingSetEx(GetCurrentProcess(), q.data(), (DWORD) (q.size() * sizeof q[0])))
+            for (const auto& w : q) valid += w.VirtualAttributes.Valid;
+        return q.empty() ? 0.0 : 100.0 * (double) valid / (double) q.size();
+    };
+    unsigned long long priv = 0, mapped = 0, image = 0;
+    // growths: every allocation new or grown since the last mark; the 64 MiB+ ones listed, the rest summed
+    struct Grow { uintptr_t base; unsigned long long now, before; DWORD type; };
+    std::vector<Grow> grown;
+    for (const auto& [base, g] : now) {
+        (g.type == MEM_PRIVATE ? priv : g.type == MEM_MAPPED ? mapped : image) += g.commit;
+        const auto it = last.find(base);
+        const unsigned long long before = it == last.end() ? 0 : it->second;
+        if (g.commit > before) grown.push_back({base, g.commit, before, g.type});
+    }
+    std::sort(grown.begin(), grown.end(), [](const Grow& x, const Grow& y) { return x.now - x.before > y.now - y.before; });
+    unsigned long long small_n = 0, small_b = 0, small_res = 0;
+    int listed = 0;
+    for (const Grow& g : grown) {
+        const unsigned long long d = g.now - g.before;
+        if (d >= (64ull << 20) || (listed < 40 && d >= (1ull << 20))) {
+            ++listed;
+            std::fprintf(stderr, "maya trace:   %s allocation at %p: %llu MiB committed (%+lld MiB), ~%.0f%% resident\n",
+                         g.type == MEM_PRIVATE ? "private" : g.type == MEM_MAPPED ? "mapped" : "image", (void*) g.base,
+                         g.now >> 20, (long long) (g.now >> 20) - (long long) (g.before >> 20), resident(g.base, g.now));
+        } else {
+            ++small_n;
+            small_b += d;
+            small_res += (unsigned long long) (resident(g.base, g.now) * (double) d / 100.0);
+        }
+    }
+    if (small_n > 0)
+        std::fprintf(stderr, "maya trace:   and %llu smaller growths: %llu MiB, ~%llu MiB of it resident\n", small_n,
+                     small_b >> 20, small_res >> 20);
+    std::fprintf(stderr, "maya trace:   committed: private %llu MiB, mapped %llu MiB, image %llu MiB\n", priv >> 20,
+                 mapped >> 20, image >> 20);
+    last.clear();
+    for (const auto& [base, g] : now) last[base] = g.commit;
+#endif
+}
+
 void mem_mark(const char* where) {
-    static const bool on = std::getenv("MAYA_TRACE") != nullptr;
+    static const bool on = std::getenv("MAYA_TRACE") != nullptr || fault_trace_on();
     if (!on) return;
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    std::fprintf(stderr, "maya trace: %lld MiB free after %s\n", (long long) (free_b >> 20), where);
+    // and the host side: the private commit (Windows: PagefileUsage) is where ~4.9 GB appeared between "session is
+    // up" and the first window on the 8 GB laptop
+    static unsigned long long commit0 = 0;
+    const MemSample m = mem_sample();
+    const long long d = commit0 ? (long long) m.commit_mib - (long long) commit0 : 0;
+    commit0 = m.commit_mib;
+    std::fprintf(stderr, "maya trace: %lld MiB free after %s; host private %llu MiB (%+lld), working set %llu MiB, "
+                         "%llu MiB available\n", (long long) (free_b >> 20), where, m.commit_mib, d, m.rss_mib, m.avail_mib);
+    if (fault_trace_on()) mem_regions_report();
 }
 
 int argmax(const std::vector<float>& v) {
@@ -4703,11 +4809,19 @@ int main(int argc, char** argv) {
     // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM.  With the
     // default lazy loading, a kernel first used mid-prompt (MMQ for IQ3_XXS at 64K+ on a 12 GB card) found no VRAM
     // left for its code and the engine ended ("out of memory: cudaFuncSetAttribute").  Costs ~30 MB of VRAM.
+    // `--cuda-loading lazy` keeps CUDA's lazy loading instead: EAGER also loads all of cuBLAS/cuBLASLt for the GPU at
+    // the prompt path's cublasCreate - measured on Qwen4 35B-A3B, RTX 8 GB + 32 GB, Windows: +1.88 GB host private
+    // (+1.3 GB resident) and ~240 MB of VRAM, which at 128K left 0.3-0.5 GB of RAM available and the expert pool
+    // faulting; lazy: +0.1 GB, >= 1.2 GB available, +44 cache slots.  Qwen4's setup passes it with a 1200 MiB VRAM
+    // reserve, which holds the kernels loaded later.  An explicit CUDA_MODULE_LOADING wins over both.
+    const char* cuda_loading = "EAGER";
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::string(argv[i]) == "--cuda-loading") cuda_loading = std::string(argv[i + 1]) == "lazy" ? "LAZY" : "EAGER";
     if (std::getenv("CUDA_MODULE_LOADING") == nullptr) {
 #if defined(_WIN32)
-        _putenv_s("CUDA_MODULE_LOADING", "EAGER");
+        _putenv_s("CUDA_MODULE_LOADING", cuda_loading);
 #else
-        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+        setenv("CUDA_MODULE_LOADING", cuda_loading, 0);
 #endif
     }
 #if defined(_WIN32)
@@ -4948,6 +5062,10 @@ int main(int argc, char** argv) {
             o.eos_given = true;
         }
         else if (a == "--adapt-swaps") o.adapt_swaps = std::atoi(next("--adapt-swaps"));
+        else if (a == "--cuda-loading") {   // applied at main's top, before CUDA starts: only checked here
+            const std::string v = next("--cuda-loading");
+            if (v != "lazy" && v != "eager") { std::fprintf(stderr, "--cuda-loading: lazy or eager\n"); return 2; }
+        }
         else if (a == "--expert-cache-cpu-order") o.expert_cache_cpu_order = true;
         else if (a == "--expert-cache-per-layer") o.expert_cache_per_layer = true;
         else if (a == "--no-hit-poke") o.no_hit_poke = true;
@@ -5274,8 +5392,37 @@ int main(int argc, char** argv) {
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
+    // The Qwen4 port: the model's sizes from its GGUF (Qwen3.8-Flash-Next's are the defaults; Qwen4 35B-A3B is the
+    // same qwen4exp architecture at 2048 wide, 40 layers, 256 experts, 8 a token).  Read once, before anything is
+    // sized; the experts' CPU pool and the native pack's blob formats take the experts' widths from here.
+    strata::core::ModelGeometry model_geo;
+    if (!o.native_preset.empty()) {
+        bool qwen = false;
+        try {
+            strata::GgufFile f(o.native_preset);
+            const strata::MetaValue* a = f.get("general.architecture");
+            qwen = a != nullptr && a->s == "qwen4exp";
+        } catch (const std::exception&) {
+            qwen = false;   // (the GLM check below names the problem)
+        }
+        if (qwen && !strata::core::geometry_from_gguf(o.native_preset, model_geo, err)) {
+            std::fprintf(stderr, "maya generate: %s\n", err.c_str());
+            return 1;
+        }
+    }
+    const bool canonical_geo = strata::core::geometry_is_canonical(model_geo);
+    if (!canonical_geo) {
+        std::fprintf(stderr, "maya generate: %lld layers, %lld wide, %lld/%lld experts, %lld heads (not Qwen3.8-Flash-Next's "
+                             "sizes)\n", (long long) model_geo.n_layers, (long long) model_geo.n_embd,
+                     (long long) model_geo.n_expert_used, (long long) model_geo.n_expert, (long long) model_geo.n_head);
+        if (o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0) {
+            std::fprintf(stderr, "maya generate: the experts on a second GPU take Qwen3.8-Flash-Next's sizes only\n");
+            return 2;
+        }
+    }
+    strata::kernels::cpu::set_expert_dims(model_geo.n_embd, model_geo.n_ff);
     {
-        const strata::core::ModelGeometry g0;
+        const strata::core::ModelGeometry& g0 = model_geo;
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
@@ -5328,8 +5475,8 @@ int main(int argc, char** argv) {
                                  "and --prefill CHUNK\n", o.pack.c_str());
             return 2;
         }
-        const strata::core::ModelGeometry g0;
-        if (!native_embed.load(shard_with(o.native_preset, "token_embd.weight"), g0.n_embd, 248320, err)) {
+        const strata::core::ModelGeometry& g0 = model_geo;
+        if (!native_embed.load(shard_with(o.native_preset, "token_embd.weight"), g0.n_embd, g0.n_vocab, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
         }
@@ -5443,8 +5590,9 @@ int main(int argc, char** argv) {
                              o.native_preset.c_str(), v->s.c_str());
                 return 2;
             }
-            if (const strata::MetaValue* v = model_gguf.get("qwen4exp.expert_count")) g.n_expert = (int64_t) v->u;
-            if (const strata::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) K = (int64_t) v->u;
+            // every size from the model file (read once above: geometry_from_gguf), the MoE shape included
+            g = model_geo;
+            K = model_geo.n_expert_used;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "maya generate: reading the model's expert shape from %s: %s\n",
                          o.native_preset.c_str(), e.what());
@@ -5491,8 +5639,12 @@ int main(int argc, char** argv) {
     }
     if (g.n_qsa_layers() > 0 && ss.qsa_states[0].kv_mode == 1)
         std::fprintf(stderr, "maya generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                             "%.2f GiB of pinned RAM\n", (long long) (ss.qsa_states[0].n_slots * 4),
-                     (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+                             "%.2f GiB of pinned RAM%s\n", (long long) (ss.qsa_states[0].n_slots * 4),
+                     (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0,
+                     strata::core::qsa_kv_host_pending() > 0
+                         ? (" (growing with the conversation, up to " +
+                            std::to_string((strata::core::qsa_kv_host_bytes() + strata::core::qsa_kv_host_pending()) >> 20) +
+                            " MiB)").c_str() : "");
 
     // ---- **THE HALF-LEVEL DUMP HAS TO BE ARMED BEFORE `session_capture`, AND THE LADDER MUST NOT BE.**  The
     // half copies are issued from inside `block_layer_pre`/`block_layer_post`, so they are only ever enqueued
@@ -5579,7 +5731,30 @@ int main(int argc, char** argv) {
         ss.ple.w.norm_query = (const float*) wnq->data;
         ss.ple.w.norm_conv = (const float*) wnc->data;
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = strata::kernels::ple_artifact_consts();
+        // the Qwen4 port: the hash constants, the eos and the PLE's widths from the model's own metadata (the model
+        // GGUF first, then the table's file); a file without `qwen4exp.ple.*` keeps Qwen3.8-Flash-Next's constants
+        {
+            strata::kernels::PleGeometry pg;
+            bool found = false;
+            const std::string first = !o.native_preset.empty() ? o.native_preset : o.ple_gguf;
+            if (!strata::kernels::ple_from_gguf(first, (int) g.n_embd, (int) g.hc, pg, ss.ple.consts, found, err) ||
+                (!found && first != o.ple_gguf &&
+                 !strata::kernels::ple_from_gguf(o.ple_gguf, (int) g.n_embd, (int) g.hc, pg, ss.ple.consts, found, err))) {
+                std::fprintf(stderr, "maya generate: PLE: %s\n", err.c_str());
+                return 1;
+            }
+            if (ple_table.head_dim() != pg.head_dim) {
+                std::fprintf(stderr, "maya generate: the n-gram table rows are %d wide, the model's PLE head is %d\n",
+                             ple_table.head_dim(), pg.head_dim);
+                return 1;
+            }
+            try {
+                strata::kernels::ple_set_geometry(pg);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "maya generate: %s\n", e.what());
+                return 1;
+            }
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -5696,7 +5871,10 @@ int main(int argc, char** argv) {
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
         // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
         // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference
-        static const strata::core::ModelGeometry draft_geometry{};
+        // (the Qwen4 port: a model with other sizes drafts with its own MTP head at its own sizes)
+        static strata::core::ModelGeometry draft_geometry{};
+        // (its Q2_0 experts.bin at the model's own sizes: tools/mtp_from_gguf.py reads them from the GGUF)
+        if (!canonical_geo) draft_geometry = g;
 #if !defined(STRATA_USE_HIP)
         // an on-demand vision encoder (it runs on the first GPU): a drafter there can lend its experts' VRAM too,
         // when the expert cache alone cannot hold the encoder (nothing drafts while a picture is read)
@@ -5755,7 +5933,8 @@ int main(int argc, char** argv) {
     const bool from_gguf = gguf_capable &&
         (o.experts_from_gguf == "on" ||
          (o.experts_from_gguf == "auto" &&
-          strata::core::expert_ram_room() < strata::kernels::cpu::expert_layout().total + (2ull << 30)));
+          // (with the KV copy that grows still to come: it was pinned whole, before this choice, until it grew)
+          !strata::core::arena_fits(strata::kernels::cpu::expert_layout().total + strata::core::qsa_kv_host_pending())));
     if (from_gguf) {
         if (!gguf_src.open(o.native_preset, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::MAXT * K, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
@@ -5787,7 +5966,10 @@ int main(int argc, char** argv) {
         // Unregistered layers remain in the resident arena and use the CPU expert path.
         // (a layer split across GPUs too: pinning all of it into two contexts leaves WDDM refusing every later
         // allocation - measured on the 5080 + 3090 rig: cudaMemGetInfo and the next cudaMalloc fail)
-        const uint64_t pin_limit = (o.expert_cache_remote[0] > 0 || multi_gpu) ? (8ull << 30) : 0;
+        // (one GPU under Windows: 40% of the RAM - host_pin_limit; the whole 18 GiB of Qwen4's experts registered
+        //  left the native head no VRAM to upload into on a 32 GB laptop)
+        const uint64_t pin_limit =
+            strata::core::host_pin_limit((o.expert_cache_remote[0] > 0 || multi_gpu) ? (8ull << 30) : 0);
         if (!arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, err, pin_limit)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
@@ -6386,7 +6568,7 @@ int main(int argc, char** argv) {
         for (int64_t e = 0; e < g.n_expert; ++e)   // the unprofiled tail spread over the layers
             for (int64_t l = 0; l < g.n_layers; ++l)
                 if (!seen[(size_t) (l * g.n_expert + e)]) order.emplace_back((int32_t) l, (int32_t) e);
-        const uint64_t pin_limit = (o.expert_cache_remote[0] > 0 || multi_gpu) ? (8ull << 30) : 0;
+        const uint64_t pin_limit = (o.expert_cache_remote[0] > 0 || multi_gpu) ? (8ull << 30) : 0;   // (host_pin_limit inside)
         if (!gguf_src.make_resident(order, 0, pin_limit, /*threads=*/6, drop, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
@@ -6415,7 +6597,7 @@ int main(int argc, char** argv) {
     float* d_hit_q8_scale = nullptr;   ///< R4.2h: the fp32 activation scales the CPU path also uses
     float* d_hit_out = nullptr;
     if (o.expert_cache > 0 && !o.no_pool) {
-        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, strata::kernels::cpu::FF);
+        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, g.n_ff);
         if (cudaMalloc(&hit_scratch, (size_t) sb) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_slot, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_dst, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
@@ -7504,7 +7686,12 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on(st->dev);
                     cudaEventRecord(st->adapt_ev, st->adapt_stream);
                 }
-            for (float& v : drive.d.usage) v *= 0.7f;
+            // 0.7 per 4 rounds (the default cadence): the same decay per ROUND at any --adapt-every, so a cadence
+            // of 1 with a quarter of the swaps ranks like the default while its copies spread over the rounds
+            // (submitted from pageable arena memory they block the adapt thread ~10 ms per 96, and the next window
+            // waits for its join)
+            static const float decay = (float) std::pow(0.7, (double) std::max(1, o.adapt_every) / 4.0);
+            for (float& v : drive.d.usage) v *= decay;
             return true;
         };
         // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
@@ -8839,12 +9026,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
         }
+        mem_mark("the prompt path's init");
         if (!o.mtp.empty()) {
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
                 std::fprintf(stderr, "maya generate: %s\n", err.c_str());
                 return 1;
             }
             prefill.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+                if (p0 == 0) mem_mark("the first prompt chunk (before the drafter's)");
                 // cell i pairs R_i with the token at i + 1 (every such token is in the prompt)
                 std::vector<int32_t> nxt((size_t) T);
                 for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) o.tokens[(size_t) (p0 + t + 1)];
@@ -8886,6 +9075,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
         }
+        mem_mark("the prompt");
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
@@ -9256,7 +9446,12 @@ int main(int argc, char** argv) {
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
             }
             if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
-            for (float& v : drive.d.usage) v *= 0.7f;
+            // 0.7 per 4 rounds (the default cadence): the same decay per ROUND at any --adapt-every, so a cadence
+            // of 1 with a quarter of the swaps ranks like the default while its copies spread over the rounds
+            // (submitted from pageable arena memory they block the adapt thread ~10 ms per 96, and the next window
+            // waits for its join)
+            static const float decay = (float) std::pow(0.7, (double) std::max(1, o.adapt_every) / 4.0);
+            for (float& v : drive.d.usage) v *= decay;
             swaps_total += (int64_t) swaps.size();
             ms_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
             return true;
@@ -9331,6 +9526,8 @@ int main(int argc, char** argv) {
         }
         const double pool_ms0 = drive.cpu_ms;
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
+        unsigned long long faults_window = 0, faults_commit = 0, faults_draft = 0, faults_other = 0, fr_prev = 0;
+        const unsigned long long pool_faults0 = drive.pool_faults;
         while ((int64_t) produced.size() < o.max_new) {
             const Clock::time_point t0 = Clock::now();
             int T = S_mtp;
@@ -9367,6 +9564,8 @@ int main(int argc, char** argv) {
             drive.d.experts = 0;
             drive.d.failed = false;
             apply_pending(false);
+            const unsigned long long fr0 = fault_trace_on() ? fault_count() : 0;
+            if (fault_trace_on() && fr_prev != 0) faults_other += fr0 - fr_prev;
             if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
                 std::fprintf(stderr, "maya generate: %s\n", err.c_str());
                 return 1;
@@ -9382,9 +9581,13 @@ int main(int argc, char** argv) {
             if (first_window) {
                 first_window = false;
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+                mem_mark("the first verify window");
             }
+            if (rounds == 8) mem_mark("8 verify windows");
             // plan v0.3 P6: the adaptive tier's host work (ranking, copy submission) runs on its own thread while the
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
+            const unsigned long long fr1 = fault_trace_on() ? fault_count() : 0;
+            if (fault_trace_on()) faults_window += fr1 - fr0;
             std::thread adapt_thr;
             bool adapt_ok = true;
             if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0)
@@ -9416,9 +9619,15 @@ int main(int argc, char** argv) {
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
+            const unsigned long long fr2 = fault_trace_on() ? fault_count() : 0;
             const bool drafted = !use_mtp || (int64_t) produced.size() >= o.max_new ||
                                  mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
             if (adapt_thr.joinable()) adapt_thr.join();
+            if (fault_trace_on()) {
+                fr_prev = fault_count();
+                faults_commit += fr2 - fr1;
+                faults_draft += fr_prev - fr2;
+            }
             if (!adapt_ok) return 1;
             if (!drafted) {
                 std::fprintf(stderr, "maya generate: %s\n", err.c_str());
@@ -9445,6 +9654,14 @@ int main(int argc, char** argv) {
         if (o.suffix_draft > 0)
             std::printf("%-24s %lld windows, drafts accepted %lld of %lld\n", "suffix drafts", (long long) sfx_windows,
                         (long long) sfx_ok, (long long) sfx_drafts);
+        if (fault_trace_on() && rounds > 0) {
+            const MemSample ms = mem_sample();
+            std::printf("%-24s window %.0f (pool %.0f)  commit+adapt %.0f  draft+adapt join %.0f  between rounds %.0f per "
+                        "round; working set %llu MiB, %llu MiB available\n", "page faults",
+                        (double) faults_window / rounds, (double) (drive.pool_faults - pool_faults0) / rounds,
+                        (double) faults_commit / rounds, (double) faults_draft / rounds, (double) faults_other / rounds,
+                        ms.rss_mib, ms.avail_mib);
+        }
         std::printf("%-24s", "accepted per round");
         for (size_t i = 0; i < accepted_hist.size(); ++i) std::printf(" %zu:%lld", i, (long long) accepted_hist[i]);
         std::printf("\n");
@@ -9462,8 +9679,10 @@ int main(int argc, char** argv) {
                         (double) pool.multi_bytes / 1e6 / std::max(1e-9, pool.ms_multi_gu + pool.ms_multi_down),
                         (drive.cpu_ms - pool_ms0) / rounds);
         if (rounds > 0)
-            std::printf("%-24s plan %.3f  activation quantize %.3f  jobs %.3f  run %.3f ms/round\n", "dispatch",
-                        drive.d.ms_plan / rounds, drive.d.ms_actq / rounds, drive.d.ms_jobs / rounds,
+            std::printf("%-24s plan %.3f (begin_layer %.3f, publish %.3f)  activation quantize %.3f  jobs %.3f "
+                        "(blob %.3f)  run %.3f ms/round\n", "dispatch",
+                        drive.d.ms_plan / rounds, drive.d.ms_begin / rounds, drive.d.ms_publish / rounds,
+                        drive.d.ms_actq / rounds, drive.d.ms_jobs / rounds, drive.d.ms_blob / rounds,
                         drive.d.ms_run / rounds);
         if (rounds > 0 && !drive.d.usage.empty())
             std::printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",

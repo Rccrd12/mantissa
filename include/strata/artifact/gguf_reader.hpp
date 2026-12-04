@@ -224,6 +224,37 @@ struct TensorInfo {
     const char* type_name() const { return ggml_type_name(type); }
 };
 
+/// Bytes of one row of `ne0` elements of ggml type `type`, or 0 for a type this reader does not size.
+inline uint64_t ggml_row_bytes(uint32_t type, uint64_t ne0) {
+    uint64_t be = 0, bb = 0;   // elements per block, bytes per block
+    switch (type) {
+    case 0: be = 1; bb = 4; break;      // F32
+    case 1: case 30: be = 1; bb = 2; break;   // F16, BF16
+    case 2: be = 32; bb = 18; break;    // Q4_0
+    case 3: be = 32; bb = 20; break;    // Q4_1
+    case 6: be = 32; bb = 22; break;    // Q5_0
+    case 7: be = 32; bb = 24; break;    // Q5_1
+    case 8: be = 32; bb = 34; break;    // Q8_0
+    case 10: be = 256; bb = 84; break;  // Q2_K
+    case 11: be = 256; bb = 110; break; // Q3_K
+    case 12: be = 256; bb = 144; break; // Q4_K
+    case 13: be = 256; bb = 176; break; // Q5_K
+    case 14: be = 256; bb = 210; break; // Q6_K
+    case 16: be = 256; bb = 66; break;  // IQ2_XXS
+    case 17: be = 256; bb = 74; break;  // IQ2_XS
+    case 18: be = 256; bb = 98; break;  // IQ3_XXS
+    case 19: be = 256; bb = 50; break;  // IQ1_S
+    case 20: be = 32; bb = 18; break;   // IQ4_NL
+    case 21: be = 256; bb = 110; break; // IQ3_S
+    case 22: be = 256; bb = 82; break;  // IQ2_S
+    case 23: be = 256; bb = 136; break; // IQ4_XS
+    case 29: be = 256; bb = 56; break;  // IQ1_M
+    case 42: be = 64; bb = 18; break;   // Q2_0
+    default: return 0;
+    }
+    return ne0 % be ? 0 : ne0 / be * bb;
+}
+
 // A bounds-checked cursor over the mmapped header region. Every read is checked, so a truncated or
 // corrupt file produces a precise error rather than a segfault.
 class Cursor {
@@ -470,6 +501,63 @@ private:
         // inside the alignment padding - there is no data section to validate
         if (data_start_ > size_ && !tensors_.empty())
             throw std::runtime_error("GGUF: data section starts past EOF");
+        split_merged();
+    }
+
+    // llama.cpp's converter (since its "merge tensors on convert" change) writes some qwen4exp projections that read
+    // the same input as ONE tensor, [a rows | b rows]: attn_qkv_gate = attn_qkv | attn_gate, ssm_beta_alpha =
+    // ssm_beta | ssm_alpha, hc_{attn,ffn}_down_inject = hc_*_down | hc_*_inject (Qwen4 35B-A3B's GGUFs).  Rows are
+    // contiguous in GGUF, so each part is the same bytes at a row offset: the merged tensor is replaced here by the
+    // separate tensors the engine reads (the directory keeps one entry per byte range, as the readers that check
+    // for overlapping spans expect).  A file that already has the parts is left as is.
+    void split_merged() {
+        const MetaValue* arch = get("general.architecture");
+        if (arch == nullptr || arch->s != "qwen4exp") return;
+        auto meta_u = [&](const char* key) -> uint64_t {
+            const MetaValue* v = get(std::string("qwen4exp.") + key);
+            return v != nullptr && v->is_num() ? (uint64_t) v->num() : 0;
+        };
+        struct Rule { const char* merged; const char* a; const char* b; };
+        static const Rule rules[] = {
+            {".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight"},
+            {".ssm_beta_alpha.weight", ".ssm_beta.weight", ".ssm_alpha.weight"},
+            {".hc_attn_down_inject.weight", ".hc_attn_down.weight", ".hc_attn_inject.weight"},
+            {".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", ".hc_ffn_inject.weight"},
+        };
+        std::set<std::string> have;
+        for (const auto& t : tensors_) have.insert(t.name);
+        std::vector<TensorInfo> out;
+        out.reserve(tensors_.size() + 64);
+        for (const auto& t : tensors_) {
+            bool split = false;
+            for (const Rule& r : rules) {
+                const size_t n = std::strlen(r.merged);
+                if (t.name.size() <= n || t.name.compare(t.name.size() - n, n, r.merged) != 0) continue;
+                const std::string stem = t.name.substr(0, t.name.size() - n);
+                if (have.count(stem + r.a) || have.count(stem + r.b)) continue;
+                if (t.shape.size() != 2) throw std::runtime_error("GGUF: merged tensor " + t.name + " is not 2-D");
+                const uint64_t rows = t.shape[1];
+                uint64_t nb = 0;   // the second part's rows
+                if (r.merged[1] == 'a') nb = meta_u("ssm.inner_size");            // attn_gate: the value width
+                else if (r.merged[1] == 's') nb = rows / 2;                        // beta | alpha: one per head each
+                else nb = meta_u("hyper_connection.count");                        // inject: one per stream
+                const uint64_t rb = ggml_row_bytes(t.type, t.shape[0]);
+                if (nb == 0 || nb >= rows || rb == 0)
+                    throw std::runtime_error("GGUF: cannot split the merged tensor " + t.name);
+                TensorInfo a = t, b = t;
+                a.name = stem + r.a;
+                a.shape[1] = rows - nb;
+                b.name = stem + r.b;
+                b.shape[1] = nb;
+                b.offset = t.offset + (rows - nb) * rb;
+                out.push_back(std::move(a));
+                out.push_back(std::move(b));
+                split = true;
+                break;
+            }
+            if (!split) out.push_back(t);
+        }
+        tensors_ = std::move(out);
     }
 
     std::string path_;
@@ -489,10 +577,22 @@ private:
 // ---- architecture guard (P1.S2). The engine is specialised to ONE model; anything else must be
 // refused with a precise error rather than silently mis-run.
 struct Qwen4ExpGuard {
-    uint32_t block_count = 48, hidden = 2560, experts = 0, experts_used = 0, head_count = 24,
+    uint32_t block_count = 0, hidden = 0, experts = 0, experts_used = 0, head_count = 0,
              head_count_kv = 2;   // 0 = presence-only: pruned variants (the Qwen Coder) legitimately ship
                                   // fewer experts than the canonical 512; the graph reads the true value
+    // With the three above left at 0, the (layers, width, heads) triple must be one the kernels are built for:
+    // Qwen3.8-Flash-Next (48, 2560, 24) or Qwen4 35B-A3B (40, 2048, 16).  qwen4exp_known_sizes() is the list.
+    bool known_sizes = true;
 };
+
+/// The qwen4exp sizes this engine's kernels are instantiated for: {trunk layers, n_embd, attention heads}.
+/// Anything else is refused at load, by name, rather than run through a kernel built for another width.
+struct Qwen4ExpSizes { uint32_t layers, embd, heads; const char* name; };
+inline const Qwen4ExpSizes* qwen4exp_known_sizes(size_t& n) {
+    static const Qwen4ExpSizes k[] = {{48, 2560, 24, "Qwen3.8-Flash-Next"}, {40, 2048, 16, "Qwen4 35B-A3B"}};
+    n = sizeof k / sizeof k[0];
+    return k;
+}
 
 inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& want = {}) {
     const MetaValue* arch = g.get("general.architecture");
@@ -519,6 +619,22 @@ inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& wa
         if (!v) return std::string("missing ") + r.key;
         if (r.want && v->u != r.want && !(r.key == reqs[0].key && extra > 0 && v->u == r.want + extra))
             return std::string(r.key) + " = " + std::to_string(v->u) + ", expected " + std::to_string(r.want);
+    }
+    if (want.known_sizes && want.block_count == 0 && want.hidden == 0 && want.head_count == 0) {
+        const uint64_t layers = g.get(reqs[0].key)->u - extra, embd = g.get(reqs[1].key)->u,
+                       heads = g.get(reqs[4].key)->u;
+        size_t n = 0;
+        const Qwen4ExpSizes* k = qwen4exp_known_sizes(n);
+        bool ok = false;
+        std::string known;
+        for (size_t i = 0; i < n; ++i) {
+            ok = ok || (layers == k[i].layers && embd == k[i].embd && heads == k[i].heads);
+            known += std::string(i ? ", " : "") + k[i].name + " (" + std::to_string(k[i].layers) + " layers, " +
+                     std::to_string(k[i].embd) + " wide, " + std::to_string(k[i].heads) + " heads)";
+        }
+        if (!ok)
+            return "qwen4exp with " + std::to_string(layers) + " layers, " + std::to_string(embd) + " wide and " +
+                   std::to_string(heads) + " attention heads: the kernels are built for " + known;
     }
     return {}; // empty == ok
 }

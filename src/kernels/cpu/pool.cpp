@@ -10,6 +10,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -22,6 +23,9 @@
 namespace strata::kernels::cpu {
 
 namespace {
+/// Hybrid CPUs whose OS reports some cores outside every L3 (a Core Ultra's low-power E-cores on the SoC tile): how
+/// many cores ARE in an L3 - physical_cores() puts them first - else -1.  The pool's default leaves the others out.
+std::atomic<int> g_l3_cores{-1};
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
@@ -41,6 +45,13 @@ std::vector<int> physical_cores(bool skip_first) {
         std::vector<char> buf(len);
         if (GetLogicalProcessorInformationEx(RelationProcessorCore,
                                              (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
+            // Hybrid CPUs (Intel 12th gen and later, Core Ultra): the fastest cores first, so `--pool-workers N`
+            // takes the P-cores rather than the first N in the OS's numbering, and the low-power E-cores of a Core
+            // Ultra's SoC tile (no L3 of the compute tile: a fraction of its memory bandwidth) last - a pool phase
+            // waits for its slowest worker.  Order: in an L3 first, then EfficiencyClass (higher = faster), then
+            // the OS's number.  (The review of the Qwen4 port: the 285H's 6 P + 8 E + 2 LP E cores.)
+            struct C { int cpu; int eff; bool l3; };
+            std::vector<C> found;
             const char* p = buf.data();
             const char* end = p + len;
             while (p < end) {
@@ -48,10 +59,39 @@ std::vector<int> physical_cores(bool skip_first) {
                 if (e->Relationship == RelationProcessorCore) {
                     const GROUP_AFFINITY& g = e->Processor.GroupMask[0];
                     for (int bit = 0; bit < 64; ++bit)
-                        if (g.Mask & (1ull << bit)) { cores.push_back((int) (g.Group * 64 + bit)); break; }
+                        if (g.Mask & (1ull << bit)) {
+                            found.push_back({(int) (g.Group * 64 + bit), (int) e->Processor.EfficiencyClass, false});
+                            break;
+                        }
                 }
                 p += e->Size;
             }
+            DWORD clen = 0;
+            GetLogicalProcessorInformationEx(RelationCache, nullptr, &clen);
+            std::vector<char> cbuf(clen);
+            bool any_l3 = false;
+            if (clen > 0 && GetLogicalProcessorInformationEx(RelationCache,
+                                                             (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) cbuf.data(), &clen)) {
+                for (const char* q = cbuf.data(); q < cbuf.data() + clen;) {
+                    const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) q;
+                    if (e->Relationship == RelationCache && e->Cache.Level == 3) {
+                        any_l3 = true;
+                        const GROUP_AFFINITY& g = e->Cache.GroupMask;
+                        for (C& c : found)
+                            if (c.cpu / 64 == (int) g.Group && ((g.Mask >> (c.cpu % 64)) & 1)) c.l3 = true;
+                    }
+                    q += e->Size;
+                }
+            }
+            if (!any_l3) for (C& c : found) c.l3 = true;   // (no L3 reported at all: do not demote every core)
+            const int in_l3 = (int) std::count_if(found.begin(), found.end(), [](const C& c) { return c.l3; });
+            g_l3_cores.store(in_l3 < (int) found.size() ? in_l3 : -1);
+            std::stable_sort(found.begin(), found.end(), [](const C& a, const C& b) {
+                if (a.l3 != b.l3) return a.l3;
+                if (a.eff != b.eff) return a.eff > b.eff;
+                return a.cpu < b.cpu;
+            });
+            for (const C& c : found) cores.push_back(c.cpu);
         }
     }
 #else
@@ -89,17 +129,74 @@ std::vector<int> physical_cores(bool skip_first) {
         cores.push_back(cpu);
     }
 #endif
+    // MAYA_POOL_CORES=a,b,c: the cores in this order (the first is the host's), a measurement knob
+    if (const char* v = std::getenv("MAYA_POOL_CORES"); v != nullptr && *v) {
+        std::vector<int> pick;
+        for (const char* q = v; *q;) {
+            char* e = nullptr;
+            const long c = std::strtol(q, &e, 10);
+            if (e == q) break;
+            if (c >= 0) pick.push_back((int) c);
+            q = (*e == ',') ? e + 1 : e;
+        }
+        if (!pick.empty()) cores = pick;
+    }
     if (skip_first && !cores.empty()) cores.erase(cores.begin());
     return cores;
 }
 
 namespace {
 
-void pin_this_thread(int core) {
-    if (core < 0) return;
+// MAYA_POOL_PIN: how a worker is tied to its core.  "hard" (the default): affinity to that one core.  "soft": an
+// ideal processor (Windows) and affinity to every pool core, so the scheduler can move a worker that something
+// else preempted instead of making the whole phase wait out the intruder's quantum - the nsys profile of the 8 GB
+// laptop shows the GPU waiting 0.2-9 ms for the CPU 5% of the time, with no page faults to explain it.  "none": no
+// affinity at all.
+int pin_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("MAYA_POOL_PIN");
+        if (v == nullptr || std::strcmp(v, "hard") == 0) return 0;
+        if (std::strcmp(v, "soft") == 0) return 1;
+        return 2;
+    }();
+    return m;
+}
+// MAYA_POOL_PRIORITY (Windows): the workers' thread priority - "normal" (default), "above", "highest" or
+// "critical" (THREAD_PRIORITY_TIME_CRITICAL), so ordinary threads of other programs do not preempt a pool phase.
+void raise_priority_this_thread() {
 #if defined(_WIN32)
+    static const int pr = [] {
+        const char* v = std::getenv("MAYA_POOL_PRIORITY");
+        if (v == nullptr || std::strcmp(v, "normal") == 0) return THREAD_PRIORITY_NORMAL;
+        if (std::strcmp(v, "above") == 0) return THREAD_PRIORITY_ABOVE_NORMAL;
+        if (std::strcmp(v, "highest") == 0) return THREAD_PRIORITY_HIGHEST;
+        if (std::strcmp(v, "critical") == 0) return THREAD_PRIORITY_TIME_CRITICAL;
+        return THREAD_PRIORITY_NORMAL;
+    }();
+    if (pr != THREAD_PRIORITY_NORMAL) SetThreadPriority(GetCurrentThread(), pr);
+#endif
+}
+
+void pin_this_thread(int core, unsigned long long all_mask = 0) {
+    if (core < 0) return;
+    if (pin_mode() == 2) return;
+#if defined(_WIN32)
+    if (pin_mode() == 1) {
+        SetThreadIdealProcessor(GetCurrentThread(), (DWORD) (core & 63));
+        if (all_mask != 0) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) all_mask);
+        return;
+    }
     SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << (core & 63));
 #else
+    if (pin_mode() == 1) {
+        if (all_mask == 0) return;
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int i = 0; i < 64; ++i)
+            if ((all_mask >> i) & 1ull) CPU_SET(i, &set);
+        pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+        return;
+    }
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(core, &set);
@@ -178,6 +275,12 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
     const std::vector<int> cores = physical_cores(true);
     n_ = n_workers > 0 ? n_workers : (int) cores.size();
+    // The default on a hybrid CPU with cores outside the L3 (the 285H: 6 P + 8 E in it, 2 LP E-cores on the SoC
+    // tile): the L3's cores less the host's and one left to the OS and the GPU driver - a pool phase waits for its
+    // slowest worker, and on the 285H 6, 8 and 12 workers decode Qwen4-35B alike while 13 (every L3 core) is slower.
+    // MAYA_POOL_CORES (an explicit order) and --pool-workers keep their own count.
+    if (n_workers <= 0 && g_l3_cores.load() > 0 && std::getenv("MAYA_POOL_CORES") == nullptr)
+        n_ = (std::min)(n_, (std::max)(1, g_l3_cores.load() - 2));
     if (n_ < 1) n_ = 1;
     scratch_.resize((size_t) n_);
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
@@ -187,11 +290,15 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
     strata::core::diag_pool_fn().store(&diag_active_pool);
     split_.resize((size_t) kMaxSplit);
     split_multi_.resize((size_t) kMaxSplitMulti);
+    if (host_works_) raise_priority_this_thread();   // the host runs jobs too: the same priority as its workers
     threads_.reserve((size_t) n_);
+    unsigned long long all_mask = 0;   // the pool's cores, for MAYA_POOL_PIN=soft
+    for (int i = 0; i < n_ && i < (int) cores.size(); ++i) all_mask |= 1ull << (cores[(size_t) i] & 63);
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) cores.size() ? cores[(size_t) i] : -1) : -1;
-        threads_.emplace_back([this, i, core] {
-            pin_this_thread(core);
+        threads_.emplace_back([this, i, core, all_mask] {
+            pin_this_thread(core, all_mask);
+            raise_priority_this_thread();
             worker(i);
         });
     }
@@ -357,7 +464,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
         } else if (mode_ >= 5) {
             // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows
-            const int per = mode_ == 5 ? FF : H;
+            const int per = (int) (mode_ == 5 ? nfmt_->n_ff : nfmt_->n_embd);   // (the model's sizes, not cpu::H/FF)
             const int64_t g0 = mrows_ * (int64_t) i / mtasks_, g1 = mrows_ * (int64_t) (i + 1) / mtasks_;
             for (int64_t r = g0; r < g1;) {
                 const int e = (int) (r / per), r0 = (int) (r % per);
@@ -493,16 +600,16 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         nfmt_ = &f;
         const int threads = n_ + (host_works_ ? 1 : 0);
         mtasks_ = 3 * threads;
-        mrows_ = (int64_t) nb * FF;
+        mrows_ = (int64_t) nb * f.n_ff;
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_);
         const auto b = std::chrono::steady_clock::now();
         for (int e = 0; e < nb; ++e)
             for (int t = 0; t < mjobs_[e].nt; ++t)
-                if (f.d_type == 42 && q2_own_kernels()) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
+                if (f.d_type == 42 && q2_own_kernels()) act_quant_any(split_multi_[(size_t) e].ff[t], (int) f.n_ff, split_multi_[(size_t) e].a2[t]);
                 else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
         const auto c = std::chrono::steady_clock::now();
-        mrows_ = (int64_t) nb * H;
+        mrows_ = (int64_t) nb * f.n_embd;
         run_phase(6, mtasks_);
         const auto d = std::chrono::steady_clock::now();
         ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();

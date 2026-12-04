@@ -511,7 +511,6 @@ namespace {
 // every entry of the group (a token routed to that expert) computed from ONE read of each row.  Per entry the
 // arithmetic is `row_dot_s2_q8`'s, chunk by chunk in the same lane order, so every entry is bitwise the per-entry
 // hit kernel's.
-constexpr int GU_CHUNKS = (H / 32 + 31) / 32;   // 3: chunks of a gate/up row per lane (80 chunks / 32 lanes)
 constexpr int GMAX = 8;                          // entries per group (tokens routed to one expert in a window)
 constexpr int GU_ROWS = 32;                      // gate/up rows per block: 4 per warp
 constexpr int D_ROWS = 64;                       // down rows per block: 8 per warp
@@ -536,6 +535,19 @@ __device__ __forceinline__ float chunk_dot(uint2 cb, const int* xw, float dw, fl
 // Gate/up: a block = GU_ROWS rows of ONE group.  The group's activations (each entry's token row of x_q8_0 and
 // its fp32 scales) are staged once into shared memory as aligned words; each warp then walks its rows, loading
 // each lane's code chunks once and dotting them with every entry.
+// The blob's geometry for an expert of H_ x FF_ (Qwen3.8: 2560 x 640; Qwen4 35B-A3B: 2048 x 512): the same layout
+// as the canonical constants above - gate/up codes, down codes, gate/up scales, down scales.
+template <int H_, int FF_>
+struct S2Geo {
+    static constexpr int ROW_GU = H_ / 4, ROW_D = FF_ / 4, SC_GU = H_ / QK, SC_D = FF_ / QK;
+    static constexpr size_t O_D_CODES = (size_t) 2 * FF_ * ROW_GU;
+    static constexpr size_t O_GU_SCALES = O_D_CODES + (size_t) H_ * ROW_D;
+    static constexpr size_t O_D_SCALES = O_GU_SCALES + (size_t) 2 * FF_ * SC_GU * 2;
+    static constexpr int GU_CHUNKS = (H_ / 32 + 31) / 32;
+    static_assert(FF_ / 32 <= 32, "a down row is one chunk per lane");
+};
+
+template <int H, int FF>
 __global__ void __launch_bounds__(256) gu_grouped_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                          const int32_t* __restrict__ grp_start,
                                                          const int32_t* __restrict__ n_groups,
@@ -566,8 +578,10 @@ __global__ void __launch_bounds__(256) gu_grouped_kernel(const unsigned long lon
     const int row0 = blockIdx.x * GU_ROWS;
     for (int rr = warp; rr < GU_ROWS; rr += 8) {
         const int i = row0 + rr;
-        const uint8_t* codes = blob + (size_t) i * ROW_GU;
-        const uint8_t* scales = blob + O_GU_SCALES + (size_t) i * SC_GU * 2;
+        using Geo = S2Geo<H, FF>;
+        constexpr int GU_CHUNKS = Geo::GU_CHUNKS;
+        const uint8_t* codes = blob + (size_t) i * Geo::ROW_GU;
+        const uint8_t* scales = blob + Geo::O_GU_SCALES + (size_t) i * Geo::SC_GU * 2;
         uint2 cb[GU_CHUNKS];
         float dw[GU_CHUNKS];
 #pragma unroll
@@ -598,6 +612,7 @@ __global__ void __launch_bounds__(256) gu_grouped_kernel(const unsigned long lon
 
 // Down: a block = D_ROWS rows of ONE group; the entries' quantized intermediates staged once.  A down row is 20
 // chunks, so lanes 0..19 each hold one chunk, as in the per-entry kernel.
+template <int H, int FF>
 __global__ void __launch_bounds__(256) down_grouped_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                            const int32_t* __restrict__ grp_start,
                                                            const int32_t* __restrict__ n_groups,
@@ -628,8 +643,9 @@ __global__ void __launch_bounds__(256) down_grouped_kernel(const unsigned long l
     const int row0 = blockIdx.x * D_ROWS;
     for (int rr = warp; rr < D_ROWS; rr += 8) {
         const int r = row0 + rr;
-        const uint8_t* codes = blob + O_D_CODES + (size_t) r * ROW_D;
-        const uint8_t* scales = blob + O_D_SCALES + (size_t) r * SC_D * 2;
+        using Geo = S2Geo<H, FF>;
+        const uint8_t* codes = blob + Geo::O_D_CODES + (size_t) r * Geo::ROW_D;
+        const uint8_t* scales = blob + Geo::O_D_SCALES + (size_t) r * Geo::SC_D * 2;
         const int c = lane;
         uint2 cb = make_uint2(0, 0);
         float dw = 0.0f;
@@ -702,10 +718,11 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
     check("moe_group_resident", stream);
 }
 
-void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+namespace {
+template <int H, int FF>
+void grouped_s2_run(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                     const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
                     const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream) {
-    if (cap_groups <= 0 || cap_entries <= 0) return;
     cudaStream_t cs = (cudaStream_t) stream;
     const uint64_t gu_bytes = ((uint64_t) cap_entries * (uint64_t) (2 * FF) * 4 + 15) & ~15ull;
     const uint64_t q8_bytes = ((uint64_t) cap_entries * (uint64_t) (FF / 32) * 34 + 15) & ~15ull;
@@ -713,7 +730,7 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
     uint8_t* h_q8_0 = (uint8_t*) scratch + gu_bytes;
     float* h_scales = (float*) ((uint8_t*) scratch + gu_bytes + q8_bytes);
     {
-        gu_grouped_kernel<<<dim3((unsigned) (2 * FF / GU_ROWS), (unsigned) cap_groups), 256, 0, cs>>>(
+        gu_grouped_kernel<H, FF><<<dim3((unsigned) (2 * FF / GU_ROWS), (unsigned) cap_groups), 256, 0, cs>>>(
             grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
         check("moe_grouped_s2/gu", stream);
     }
@@ -725,10 +742,33 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
     if (x_scales != nullptr) quantize_q8_0_scaled(gate_up, h_q8_0, h_scales, cap_entries * (int64_t) FF, stream);
     else quantize_q8_0(gate_up, h_q8_0, cap_entries * (int64_t) FF, stream);
     {
-        down_grouped_kernel<<<dim3((unsigned) (H / D_ROWS), (unsigned) cap_groups), 256, 0, cs>>>(
+        down_grouped_kernel<H, FF><<<dim3((unsigned) (H / D_ROWS), (unsigned) cap_groups), 256, 0, cs>>>(
             grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, x_scales != nullptr ? h_scales : nullptr, out);
         check("moe_grouped_s2/down", stream);
     }
+}
+}  // namespace
+
+void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                    const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
+                    int64_t n_embd, int64_t n_ff) {
+    if (cap_groups <= 0 || cap_entries <= 0) return;
+    if (n_embd == H && n_ff == FF)
+        grouped_s2_run<H, FF>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_0,
+                              x_scales, scratch, out, stream);
+    else if (n_embd == 2048 && n_ff == 512)
+        grouped_s2_run<2048, 512>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_0,
+                                  x_scales, scratch, out, stream);
+    else {
+        std::fprintf(stderr, "moe_grouped_s2: no instance for experts of %lld x %lld (2560x640 and 2048x512 only)\n",
+                     (long long) n_embd, (long long) n_ff);
+        std::exit(1);
+    }
+}
+
+int64_t s2_blob_bytes(int64_t n_embd, int64_t n_ff) {
+    return 3 * (n_embd * n_ff / 4) + 3 * (n_embd * n_ff / QK) * 2;
 }
 
 void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const int32_t* count, int64_t cap,

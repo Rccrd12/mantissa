@@ -1712,6 +1712,10 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(native_mixed_test src/kernels/cpu/native_mixed_test.cpp)
     target_link_libraries(native_mixed_test PRIVATE strata_kernels_cpu)
     add_test(NAME native_mixed_test COMMAND native_mixed_test)
+    # the native pool's rows for a window of tokens at Qwen4's expert sizes (2048 x 512, K-quants) vs ggml-cpu's dot
+    add_executable(native_down_multi_test src/kernels/cpu/native_down_multi_test.cpp)
+    target_link_libraries(native_down_multi_test PRIVATE strata_kernels_cpu)
+    add_test(NAME native_down_multi_test COMMAND native_down_multi_test)
     # the multi-token expert rows (iq_avx512 / iq_avx2) bit for bit against ggml-cpu's dot, and GLM's split rows for a
     # window of tokens against the same tokens one at a time
     if(STRATA_CPU_X86)   # (#471: x86-only kernels - native rows, the IQ1_S rows without pdep)

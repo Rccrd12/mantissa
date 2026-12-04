@@ -93,6 +93,7 @@ void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const
                    void* gu_dst, void* d_dst, void* stream);
 /// A Strata-pack Q2_0 expert blob (codes and fp16 scales in separate planes, gate/up rows interleaved) into GGUF
 /// Q2_0 blocks: gate/up [1280, 2560] at `gu_dst` (rows stay interleaved), down [2560, 640] at `d_dst`.  Same values.
+/// (Qwen3.8-Flash-Next's Strata pack only: Prefill::init refuses a Q2_0 pack for any other geometry.)
 void gather_strata_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream);
 
 /// h[r, k] = silu(gate) * up of GU rows [2 n_ff wide]: interleaved (gate 2k, up 2k+1: the Strata pack) or split

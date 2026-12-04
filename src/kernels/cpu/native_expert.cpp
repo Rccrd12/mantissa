@@ -429,6 +429,18 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
+    // the other formats' down rows (Qwen4's K-quant files: Q4_K / Q5_K down): the exact multi-token rows, each row
+    // decoded once for the window's tokens and bit for bit ggml-cpu's dot (checked once, exact_rows) - as
+    // native_down_rows_split takes them; ggml's single-token dot below otherwise
+    if (nt >= 2 && r1 > r0) {
+        if (const RowsFn fn = exact_rows(f.d_type)) {
+            thread_local std::vector<float*> o;
+            o.resize((size_t) nt);
+            for (int t = 0; t < nt; ++t) o[(size_t) t] = out[t] + r0;
+            fn(f.d_type, blob + f.down_off + (size_t) r0 * f.d_row, f.d_row, (int) f.n_ff, hq, nt, o.data(), 0, r1 - r0);
+            return;
+        }
+    }
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     const int n = (int) f.n_ff;
     for (int r = r0; r < r1; ++r) {

@@ -43,6 +43,16 @@ void ck(cublasStatus_t s, const char* what) {
         std::fprintf(stderr, "prefill gemm: %s: cuBLAS status %d\n", what, (int) s);
         strata::prefill::fail(std::string("prefill gemm: ") + what + ": cuBLAS status " + std::to_string((int) s));
     }
+    // cuBLAS can return SUCCESS while its own launch failed (a kernel whose code or local memory found no VRAM):
+    // the error then sat in cudaGetLastError and the next kernel's check reported it under its own name
+    // ("prefill copy_i32: out of memory" at 128K).  Charged here, with what the card had free.
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        std::fprintf(stderr, "prefill gemm: %s launch: %s (%.1f MB free of %.1f MB)\n", what, cudaGetErrorString(e),
+                     (double) free_b / 1048576.0, (double) total_b / 1048576.0);
+        strata::prefill::fail(std::string("prefill gemm: ") + what + " launch: " + cudaGetErrorString(e));
+    }
 }
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)

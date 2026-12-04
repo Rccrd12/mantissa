@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import jinja2
+import jinja2.ext
+import jinja2.nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from serve.response_schema import json_instruction, with_system_note
@@ -34,6 +36,17 @@ from serve.glm_dsa_template import effort_dialect
 
 
 # ------------------------------------------------------------------------------------------------ template
+class GenerationBlocks(jinja2.ext.Extension):
+    """`{% generation %}...{% endgeneration %}` (Qwen4's template: transformers' AssistantTracker marks the assistant's
+    tokens with it for return_assistant_tokens_mask) rendered as its body - what apply_chat_template writes."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return jinja2.nodes.Scope(body, lineno=lineno)
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
@@ -44,7 +57,7 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", GenerationBlocks])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
@@ -71,7 +84,12 @@ class ChatTemplate:
                      and "<function=" in self.source and "tool | tojson" in self.source)
         # ... and it keeps a past turn's thinking (reasoning_content) unless told preserve_thinking=false: a client that
         # sends the reasoning back gets the conversation as the model wrote it (the engine then goes on from it)
-        self.keeps_thinking = self.qwen and "preserve_thinking is undefined or preserve_thinking is true" in self.source
+        self.keeps_thinking = self.qwen and ("preserve_thinking is undefined or preserve_thinking is true" in self.source
+                                             or "preserve_thinking | default(true)" in self.source)
+        # Qwen4's template (Qwen4-35B-A3B, unsloth's GGUF copy): reasoning_effort xhigh / high (its default) / low / off,
+        # any other word an error, as is enable_thinking=true with off; it always writes the effort in a system line
+        # and opens <think> (closed at once when off)
+        self.qwen4_effort = self.qwen and "Supported efforts are xhigh, high, low and off" in self.source
         # GLM-5.3 (744B, glm-dsa: the server sets it from the pack): text only; its template gets the tool call ids
         # (it orders parallel results by them) and clear_thinking, and a parameter whose schema allows a string stays
         # one (openai_to_messages / anthropic_to_messages / OutputParser with glm_dsa).  Its effort words are read from
@@ -191,6 +209,19 @@ class ChatTemplate:
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
+        if self.qwen4_effort:
+            # the server's levels in Qwen4's words (low / high / max -> low / high / xhigh; auto or none named: its
+            # default, high); thinking off as enable_thinking=false alone, which its template writes as off
+            off = kwargs.pop("enable_thinking", None) is False
+            level = kwargs.pop("reasoning_effort", None)
+            kwargs.pop("thinking_mode", None)
+            if off or level in ("none", "off", "no_think"):
+                kwargs["enable_thinking"] = False
+            elif level in QWEN4_EFFORT:
+                kwargs["reasoning_effort"] = QWEN4_EFFORT[level]
+            tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
+            return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                        **kwargs)
         off = False
         if self.glm_effort:
             off = kwargs.pop("enable_thinking", True) is False
@@ -256,6 +287,7 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
           "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max", "maximum": "max",
           "auto": AUTO, "default": AUTO}
 QWEN_EFFORT = {"low": "low", "high": "medium", "max": "xhigh"}   # the same levels in a Qwen3.x template's words
+QWEN4_EFFORT = {"low": "low", "high": "high", "max": "xhigh", "xhigh": "xhigh"}   # ... and in Qwen4's
 # MiniMax-M3.1's template has five (low, medium, high, xhigh, max): the client's own word among them reaches it
 # (effort_kwargs' "effort_name"), the other templates get the four above
 EFFORT_NAMES = ("low", "medium", "high", "xhigh", "max")

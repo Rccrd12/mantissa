@@ -877,6 +877,9 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out) {
     using namespace strata::kernels::cpu;
+    // the model's expert width, the row stride of x_f and out (cpu::H is Qwen3.8-Flash-Next's 2560; the canonical
+    // Q2_0 pack exists only at that width, so this is H for it and the model's n_embd for a native pack)
+    const int64_t H = expert_h();
     if (d.failed) return;
     if (n_tok < 1 || n_tok > MAXT) {
         d.failed = true;
@@ -898,6 +901,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
+    const auto cb = std::chrono::steady_clock::now();
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
@@ -905,6 +909,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
     int32_t kind[128];                     // per entry: -1 CPU, 0 VRAM, 1 PCIe
+    auto cp = std::chrono::steady_clock::now();   // (the plan's publish starts here; set again below when there is one)
     if (d.plan != nullptr && n <= 128 && n <= d.plan->cap) {
         int64_t distinct[128], first_of[128];
         int nd = 0, nmiss = 0;
@@ -981,6 +986,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         P.counts[1] = entries;
         P.counts[2] = fetches;
         std::atomic_thread_fence(std::memory_order_seq_cst);
+        cp = std::chrono::steady_clock::now();
         pt("publish", fetches);
         if (P.publish) P.publish(P.ctx);
         pt("fetch", fetches);
@@ -1031,7 +1037,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.cache_refused;
             int16_t& jo = d.job_of[(size_t) e];
             if (jo < 0) {
+                const auto tb0 = std::chrono::steady_clock::now();
                 const uint8_t* b = d.src->blob(d.layers, e);
+                d.ms_blob += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
                 if (b == nullptr) {
                     d.failed = true;
                     d.fail = "the expert source could not produce a blob";
@@ -1067,6 +1075,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     pt("ran");
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     d.ms_plan += ms(c0, c1);
+    d.ms_begin += ms(c0, cb);
+    if (cp > cb) d.ms_publish += ms(cp, c1);
     d.ms_actq += ms(c1, c2);
     d.ms_jobs += ms(c2, c3);
     d.ms_run += ms(c3, c4);
@@ -1500,6 +1510,18 @@ int drive_reads_at_once(int dfd, uint64_t file_bytes, uint64_t piece, std::strin
 #endif
 }  // namespace
 
+uint64_t host_pin_limit(uint64_t requested) {
+    uint64_t cap = requested;
+#if defined(_WIN32)
+    if (cap == 0) cap = total_memory_bytes() / 100 * 40;
+#endif
+    if (const char* v = std::getenv("MAYA_PIN_LIMIT_GB")) {
+        const double gb = std::atof(v);
+        if (gb >= 0.0) cap = (uint64_t) (gb * 1073741824.0);
+    }
+    return cap;
+}
+
 uint64_t expert_ram_room(uint64_t* avail_out, uint64_t* headroom_out, bool unbuffered) {
     uint64_t avail = 0;
     const uint64_t total = total_memory_bytes();
@@ -1515,6 +1537,28 @@ uint64_t expert_ram_room(uint64_t* avail_out, uint64_t* headroom_out, bool unbuf
     if (avail_out) *avail_out = avail;
     if (headroom_out) *headroom_out = headroom;
     return avail > headroom ? avail - headroom : 0;
+}
+
+bool arena_fits(uint64_t bytes, uint64_t* avail_out, uint64_t* margin_out) {
+    uint64_t avail = 0;
+    const uint64_t total = total_memory_bytes();
+    if (!available_memory_bytes(avail)) avail = total / 2;
+    uint64_t margin = std::max<uint64_t>(2ull << 30, total / 100 * 6);
+    if (const char* v = std::getenv("MAYA_ARENA_MARGIN_GB")) {
+        const double gb = std::atof(v);
+        if (gb >= 0.0) margin = (uint64_t) (gb * 1073741824.0);
+    }
+    if (avail_out) *avail_out = avail;
+    if (margin_out) *margin_out = margin;
+    if (avail >= bytes + margin) return true;
+    // The free RAM undercounts what the arena can have: the OS trims idle programs' pages when the arena is locked.
+    // Measured on the 32 GB laptop with the user's apps open: 13.6-16.1 GB available at the choice, the 18 GiB arena
+    // loaded anyway and decoded 51 tok/s against the GGUF tier's 25.  So also take it where the RAM itself holds the
+    // arena with a quarter of it (at least 8 GiB) left to everything else, while at least half the arena is free now
+    // (a PC whose RAM is really in use keeps the tier).  MAYA_ARENA_MARGIN_GB set: the free RAM alone decides.
+    if (std::getenv("MAYA_ARENA_MARGIN_GB") != nullptr) return false;
+    const uint64_t keep = std::max<uint64_t>(8ull << 30, total / 4);
+    return total >= bytes + keep && avail >= bytes / 2;
 }
 
 GgufExpertSource::~GgufExpertSource() { close(); }
@@ -1848,6 +1892,12 @@ bool GgufExpertSource::make_resident(const std::vector<std::pair<int32_t, int32_
     if (maps_.empty()) { err = "GgufExpertSource: not open"; return false; }
     if (arena_ != nullptr) { err = "GgufExpertSource: the resident arena is already made"; return false; }
     const auto& lay = strata::kernels::cpu::expert_layout();
+    // ---- how much of the tier CUDA registers.  Under Windows' WDDM, host memory registered with CUDA counts against
+    // the GPU's shared memory (half the RAM): an RTX 5070 Laptop with 32 GB took 15.67 GiB and then had no room for
+    // the hit path's device buffers at 15.89 (the Qwen4 port).  The CPU lane needs none of it registered - only the
+    // copies to the GPU do - so on Windows the registration stops at 40% of the RAM and the rest of the tier stays
+    // resident through the working-set lock (PinnedArena's capped path).  MAYA_PIN_LIMIT_GB sets the cap (0: none).
+    max_pinned = host_pin_limit(max_pinned);
     // ---- the budget: this PC's available RAM less a headroom for the OS and the page cache the other experts and
     // the n-gram rows are read through (12% of the RAM, at least 6 GiB); MAYA_EXPERT_RAM_GB caps it
     uint64_t avail = 0, headroom = 0;

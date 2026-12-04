@@ -882,6 +882,26 @@ console.log(JSON.stringify({set: m.tierSet(q).find((x) => x.key === "disk"), glm
         self.assertEqual(got["stale"], "")
         self.assertTrue(got["cfCpu"].startswith("Most experts run on the CPU"))
 
+    def test_qwen4_its_own_levels_and_settings(self):
+        # Qwen4-35B-A3B ("qwen4-35b-a3b"): Off and its template's low / high / xhigh, High its default (not CYBER-FROST's
+        # low / medium / xhigh, whose Medium its template refuses); chat settings of its own; another model's level
+        # goes to the nearest of its own
+        got = self.node("""
+const lib = await import(web + "/lib.js");
+const out = {family: st.familyOf("qwen4-35b-a3b"), cf: st.familyOf("cyber-frost-3.8-ps")};
+st.setFamily("qwen4-35b-a3b");
+st.S.health = {model: "qwen4-35b-a3b"};
+out.levels = st.LEVELS.map((l) => l.id); out.dflt = st.DEFAULTS.thinking; out.titles = Object.keys(st.thinkTitles());
+out.key = st.prefsKey(); out.nearest = ["none", "auto", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l));
+out.logo = lib.modelLogo("qwen4-35b-a3b");
+console.log(JSON.stringify(out));""")
+        self.assertEqual((got["family"], got["cf"]), ("qwen4", "qwen"))
+        self.assertEqual(got["levels"], ["none", "low", "high", "xhigh"])
+        self.assertEqual((got["dflt"], got["key"]), ("high", "sampling_qwen4"))
+        self.assertEqual(sorted(got["titles"]), ["high", "low", "none", "xhigh"])
+        self.assertEqual(got["nearest"], ["none", None, "low", "high", "high", "xhigh", "xhigh"])
+        self.assertEqual(got["logo"]["src"], "web/logo-qwen.svg")
+
     def test_hy4_its_two_levels_its_own_settings_and_its_monitor_tiers(self):
         # Hy4-Flash ("hy4-flash", maya-hy4): the two levels it is made for (High, Off), High the default; chat settings of
         # its own; a level of another model's goes to High; the Monitor: the CPU lane and the n-gram table's
