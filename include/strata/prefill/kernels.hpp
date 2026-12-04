@@ -5,14 +5,24 @@
 // the kernel walks the chunk's tokens in order inside one launch.
 #pragma once
 
+#include "strata/core/layout.hpp"
 #include "strata/kernels/kv_stream.hpp"
 
 #include <cstdint>
+#include <string>
 
 namespace strata::prefill {
 
-// ---- hyper-connection (n_embd 2560, hc 4, hc_lr 320)
-/// xn[t, c*2560 + d] = R[t,c,d] * rsqrt(mean_d R[t,c,:]^2 + eps) * w_norm[c*2560 + d]; also its BF16 image.
+/// The model's sizes for every kernel below: Qwen3.8-Flash-Next (n_embd 2560, hc_lr 320, GDN 16/48 heads, 24 attention
+/// heads, experts 640 wide) or Qwen4 35B-A3B (2048, 256, 16/32, 16, 512).  Each kernel is compiled for both, so its
+/// index arithmetic stays constant; this picks the one the kernels launch.  false (with `err`): another geometry.
+/// Call before the first kernel (Prefill::init and Prefill::bytes_needed do).
+bool set_geometry(const core::ModelGeometry& g, std::string& err);
+/// True with Qwen3.8-Flash-Next's sizes: the only ones the Strata Q2_0 pack (blob_dequant, the Q2_0 MMQ gather) has.
+bool geometry_canonical();
+
+// ---- hyper-connection (n_embd, 4 streams, hc_lr; rows of n_embd)
+/// xn[t, c*N + d] = R[t,c,d] * rsqrt(mean_d R[t,c,:]^2 + eps) * w_norm[c*N + d] (N = n_embd); also its BF16 image.
 void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream);
 /// F-1: gr_norm without its FP32 output: the row scales rs[t*4 + c] and the BF16 image; gr_mix_r then reads R.
 void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream);
@@ -33,7 +43,7 @@ void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64
 /// R[t, c, :] = e[t, :] for all four streams (the embedding broadcast).
 void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
 
-// ---- GDN (state 128, 16 k heads, 48 v heads, 10240 conv channels, 4 taps)
+// ---- GDN (state 128, 16 k heads, 48 or 32 v heads, 2*128*16 + 128*v conv channels, 4 taps)
 /// gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h];  beta[t,h] = sigmoid(ab[t, 48 + h])  (ab: [T, 96])
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream);
 /// The 4-tap causal conv + SiLU over the chunk (history [C][3] in, updated to the chunk's last three inputs), then
@@ -45,31 +55,32 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
                     const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream);
 
 // ---- MoE
-/// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream);
-/// Expert blob (Strata pack layout, Q2_0) -> BF16 matrices: gate/up interleaved [1280, 2560], down [2560, 640].
+/// softmax over n_expert, top-k (ties to the lower id), weights renormalised over the k (the native router); ids and
+/// weights [T, k].
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream);
+/// Expert blob (Strata pack layout, Q2_0; Qwen3.8-Flash-Next only) -> BF16: gate/up interleaved [1280, 2560], down [2560, 640].
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream);
-/// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width 640)
+/// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width n_ff_shexp)
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream);
-/// h16[n, r] = fp16(silu(gu[n, r]) * gu[n, 640 + r])   (the grouped WMMA products' gate|up rows -> FP16 H)
+/// h16[n, r] = fp16(silu(gu[n, r]) * gu[n, FF + r])   (FF = n_ff; the grouped WMMA products' gate|up rows -> FP16 H)
 void swiglu_split(const float* gu, uint16_t* h16, int64_t n, void* stream);
 /// dst[i] = src[i] for n int32s, as a kernel: either side may be mapped host memory, and the copy never waits
 /// behind the copy engine's queue (the prompt path's grouping tables, while the expert stream fills it).
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);
 /// Gather rows: dst16[i, :] = x16[src[i], :] (n rows of `width` BF16).
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream);
-/// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_k w[t, k] * D[slot[t, k], :]
+/// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_k w[t, k] * D[slot[t, k], :]   (k: 8 or 10 experts a token)
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
-                 int64_t T, void* stream);
+                 int64_t T, int64_t k, void* stream);
 
 // ---- QSA helpers
 /// In place: x[r, :] = x[r, :] * rsqrt(mean x^2 + eps) * w  over rows of `cols` (row stride `ld`).
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream);
 /// NEOX rotary on the first 64 dims of each head: x [T, heads, dim] at positions pos0 + t.
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0, float freq_base, void* stream);
-/// q_full [T, 24, 512] (q | gate per head) -> q [T, 24, 256]
+/// q_full [T, heads, 512] (q | gate per head) -> q [T, heads, 256]
 void split_q(const float* q_full, float* q, int64_t T, void* stream);
 /// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream);
