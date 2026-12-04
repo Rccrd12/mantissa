@@ -978,6 +978,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[0].max_cells) { err = "verify: the window runs past the context"; return false; }
+    if (!qsa_kv_host_reserve(ss.qsa_states, g.n_qsa_layers(), pos0 + T, err)) return false;   // a growing KV copy
     // (v1.1.32) Windows' HIP runtime submits queued GPU work only at a host wait (#133's lesson): a window that does
     // not continue the last committed one - the first after a prompt was read, a conversation taken back - waits for
     // the device first, so it reads what the prompt path and the expert-cache refills wrote.  MAYA_QWEN_SYNC: 0 off,

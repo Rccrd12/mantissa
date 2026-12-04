@@ -1049,6 +1049,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     core::SessionState& ss = *m.ss;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
+    if (!core::qsa_kv_host_reserve(ss.qsa_states, g.n_qsa_layers(), pos0 + n, err)) return false;   // a growing KV copy
     // The next stage reads chunk c on a thread while this one reads chunk c + 1.  The first stage of the chain (the
     // one `run` is called on from outside) waits for all of them before it returns, an early return too, before
     // anything they read goes away; a later stage, called once per chunk by the one before it, returns as soon as it

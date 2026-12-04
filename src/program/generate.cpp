@@ -5639,8 +5639,12 @@ int main(int argc, char** argv) {
     }
     if (g.n_qsa_layers() > 0 && ss.qsa_states[0].kv_mode == 1)
         std::fprintf(stderr, "maya generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                             "%.2f GiB of pinned RAM\n", (long long) (ss.qsa_states[0].n_slots * 4),
-                     (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+                             "%.2f GiB of pinned RAM%s\n", (long long) (ss.qsa_states[0].n_slots * 4),
+                     (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0,
+                     strata::core::qsa_kv_host_pending() > 0
+                         ? (" (growing with the conversation, up to " +
+                            std::to_string((strata::core::qsa_kv_host_bytes() + strata::core::qsa_kv_host_pending()) >> 20) +
+                            " MiB)").c_str() : "");
 
     // ---- **THE HALF-LEVEL DUMP HAS TO BE ARMED BEFORE `session_capture`, AND THE LADDER MUST NOT BE.**  The
     // half copies are issued from inside `block_layer_pre`/`block_layer_post`, so they are only ever enqueued
@@ -5929,7 +5933,8 @@ int main(int argc, char** argv) {
     const bool from_gguf = gguf_capable &&
         (o.experts_from_gguf == "on" ||
          (o.experts_from_gguf == "auto" &&
-          !strata::core::arena_fits(strata::kernels::cpu::expert_layout().total)));
+          // (with the KV copy that grows still to come: it was pinned whole, before this choice, until it grew)
+          !strata::core::arena_fits(strata::kernels::cpu::expert_layout().total + strata::core::qsa_kv_host_pending())));
     if (from_gguf) {
         if (!gguf_src.open(o.native_preset, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::MAXT * K, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());

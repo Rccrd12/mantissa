@@ -33,9 +33,13 @@
 #include <cstdlib>
 #include <exception>
 #include <cuda_runtime.h>
+#include <cuda.h>   // (the virtual memory API's types; its functions come through the runtime's entry points)
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <vector>
 namespace strata::core {
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
@@ -484,6 +488,7 @@ namespace {
 // KV streaming (docs/kv-streaming-design.md): 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
 uint64_t g_kv_host_bytes = 0;
+uint64_t g_kv_grow_cap = 0, g_kv_grow_mapped = 0;   // the growing host copies: their full size, and what is backed
 
 /// How one state holds its K/V: `mode` as in QsaState::kv_mode, `slots` VRAM pages of `pages` logical ones.
 struct KvPlan {
@@ -525,6 +530,7 @@ void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0;
 int64_t qsa_kv_resident() { return g_kv_resident; }
 int64_t qsa_kv_resident_min() { return 20480; }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+uint64_t qsa_kv_host_pending() { return g_kv_grow_cap > g_kv_grow_mapped ? g_kv_grow_cap - g_kv_grow_mapped : 0; }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
@@ -542,6 +548,163 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
     return align_up16(n) + 256;
+}
+
+
+// ================================ THE HOST COPY THAT GROWS WITH THE SEQUENCE ================================
+//
+// A streamed state's host copy holds every cell of the context, pinned at the start: ~1.5 GB of RAM at 128K on
+// Qwen4 35B-A3B (10 layers and the drafter's), locked even for a short chat - on a 32 GB laptop the difference
+// between 64K and 128K holding or not.  Grown, each pool is a reserved range of addresses (CUDA's virtual memory
+// management, located on the host) backed from its start as the sequence reaches it, in steps of kGrowCells, so
+// the copy's addresses - captured by the graphs, identity layout - never change.  Where the driver has no host
+// location for it (attribute 141) the copy is pinned whole, as before.  MAYA_KV_GROW=0 pins it whole.
+namespace {
+constexpr int64_t kGrowCells = 8192;   // the cells mapped past the ones asked for, and the step
+
+struct HostVmm {
+    CUresult (*dev_get)(CUdevice*, int) = nullptr;
+    CUresult (*attr)(int*, CUdevice_attribute, CUdevice) = nullptr;
+    CUresult (*gran)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags) = nullptr;
+    CUresult (*reserve)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long) = nullptr;
+    CUresult (*create)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long) = nullptr;
+    CUresult (*release)(CUmemGenericAllocationHandle) = nullptr;
+    CUresult (*map)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) = nullptr;
+    CUresult (*unmap)(CUdeviceptr, size_t) = nullptr;
+    CUresult (*access)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) = nullptr;
+    bool ok = false;
+};
+
+template <class F>
+bool host_vmm_entry(const char* name, F& f) {
+    void* p = nullptr;
+    cudaDriverEntryPointQueryResult q{};
+#if CUDART_VERSION >= 12050
+    if (cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &q) != cudaSuccess ||
+        q != cudaDriverEntryPointSuccess)
+        p = nullptr;
+#else
+    if (cudaGetDriverEntryPoint(name, &p, cudaEnableDefault, &q) != cudaSuccess || q != cudaDriverEntryPointSuccess)
+        p = nullptr;
+#endif
+    f = reinterpret_cast<F>(p);
+    return p != nullptr;
+}
+
+const HostVmm& host_vmm() {
+    static const HostVmm v = [] {
+        HostVmm m;
+        m.ok = host_vmm_entry("cuDeviceGet", m.dev_get) && host_vmm_entry("cuDeviceGetAttribute", m.attr) &&
+               host_vmm_entry("cuMemGetAllocationGranularity", m.gran) &&
+               host_vmm_entry("cuMemAddressReserve", m.reserve) && host_vmm_entry("cuMemCreate", m.create) &&
+               host_vmm_entry("cuMemRelease", m.release) && host_vmm_entry("cuMemMap", m.map) &&
+               host_vmm_entry("cuMemUnmap", m.unmap) && host_vmm_entry("cuMemSetAccess", m.access);
+        cudaGetLastError();
+        return m;
+    }();
+    return v;
+}
+
+struct HostGrow {
+    CUdeviceptr base = 0;
+    int n = 0;                        // pools: K, V (and their scales under INT8)
+    uint64_t off[4] = {}, per_block[4] = {}, cap[4] = {}, mapped[4] = {};
+    int64_t pages = 0, page_size = 0, blocks = 0;   // `blocks`: backed in every pool
+    size_t gran = 0;
+    CUmemAllocationProp prop{};
+    CUmemAccessDesc acc{};
+    std::mutex mu;
+};
+
+uint64_t round_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+
+// Whether the host copies grow, decided once (the first streamed state): the reason when they do not.
+const char* grow_refusal(int dev, CUmemAllocationProp& prop, CUmemAccessDesc& acc, size_t& gran) {
+    if (const char* e = std::getenv("MAYA_KV_GROW"); e && e[0] == '0') return "MAYA_KV_GROW=0";
+    const HostVmm& v = host_vmm();
+    if (!v.ok) return "the driver has no virtual memory API";
+    CUdevice cd = 0;
+    if (v.dev_get(&cd, dev) != CUDA_SUCCESS) return "cuDeviceGet failed";
+    int vmm = 0, host_vmm_ok = 0, numa = -1;
+    v.attr(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cd);
+    if (v.attr(&host_vmm_ok, CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cd) != CUDA_SUCCESS)
+        host_vmm_ok = 0;
+    if (v.attr(&numa, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, cd) != CUDA_SUCCESS) numa = -1;
+    cudaGetLastError();
+    if (!vmm) return "the GPU has no virtual memory management";
+    if (!host_vmm_ok) return "the driver cannot place virtual memory on the host here";
+    prop = CUmemAllocationProp{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
+    prop.location.id = numa < 0 ? 0 : numa;
+    acc = CUmemAccessDesc{};
+    acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    acc.location.id = cd;
+    acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    gran = 0;
+    if (v.gran(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || gran == 0) {
+        cudaGetLastError();
+        return "no granularity for host virtual memory";
+    }
+    return nullptr;
+}
+
+// Backs pool `i` of `g` up to `want` bytes from its start: one mapping of the missing range.
+bool grow_pool(HostGrow& g, int i, uint64_t want, std::string& err) {
+    want = std::min(round_up(want, g.gran), g.cap[i]);
+    if (want <= g.mapped[i]) return true;
+    const HostVmm& v = host_vmm();
+    const uint64_t size = want - g.mapped[i];
+    const CUdeviceptr at = g.base + g.off[i] + g.mapped[i];
+    CUmemGenericAllocationHandle h{};
+    if (CUresult r = v.create(&h, (size_t) size, &g.prop, 0); r != CUDA_SUCCESS) {
+        cudaGetLastError();
+        err = "maya: KV streaming: no RAM for " + std::to_string(size >> 20) + " MiB more of the context's KV copy "
+              "(cuMemCreate " + std::to_string((int) r) + ") - close programs, or lower the context";
+        return false;
+    }
+    if (v.map(at, (size_t) size, 0, h, 0) != CUDA_SUCCESS) {
+        v.release(h);
+        cudaGetLastError();
+        err = "maya: KV streaming: cuMemMap of the context's KV copy failed";
+        return false;
+    }
+    v.release(h);   // the mapping keeps the memory
+    if (v.access(at, (size_t) size, &g.acc, 1) != CUDA_SUCCESS) {
+        v.unmap(at, (size_t) size);
+        cudaGetLastError();
+        err = "maya: KV streaming: cuMemSetAccess on the context's KV copy failed";
+        return false;
+    }
+    g.mapped[i] = want;
+    g_kv_host_bytes += size;
+    g_kv_grow_mapped += size;
+    return true;
+}
+
+bool grow_to(HostGrow& g, int64_t cells, std::string& err) {
+    const int64_t want_blocks = std::min<int64_t>(g.pages, (cells + kGrowCells + g.page_size - 1) / g.page_size);
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (want_blocks <= g.blocks) return true;
+    for (int i = 0; i < g.n; ++i)
+        if (!grow_pool(g, i, (uint64_t) want_blocks * g.per_block[i], err)) return false;
+    g.blocks = want_blocks;
+    return true;
+}
+}  // namespace
+
+bool qsa_kv_host_reserve(const QsaState& st, int64_t cells, std::string& err) {
+    if (st.host_grow == nullptr) return true;
+    HostGrow& g = *static_cast<HostGrow*>(st.host_grow);
+    if ((cells + g.page_size - 1) / g.page_size <= g.blocks) return true;   // (read unlocked: it only grows)
+    return grow_to(g, cells, err);
+}
+
+bool qsa_kv_host_reserve(const QsaState* states, int64_t n, int64_t cells, std::string& err) {
+    if (states == nullptr) return true;
+    for (int64_t i = 0; i < n; ++i)
+        if (!qsa_kv_host_reserve(states[i], cells, err)) return false;
+    return true;
 }
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
@@ -623,7 +786,76 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_step[strata::kernels::kStepCount] = 0;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
+    st.host_grow = nullptr;
     if (p.mode != 0) {
+        // grown with the sequence where the driver allows it (the note above qsa_kv_host_reserve)
+        {
+            static int dev = -1;
+            static CUmemAllocationProp prop{};
+            static CUmemAccessDesc acc{};
+            static size_t gran = 0;
+            static const char* refusal = nullptr;
+            static bool decided = false;
+            if (!decided) {
+                cudaGetDevice(&dev);
+                refusal = grow_refusal(dev, prop, acc, gran);
+                decided = true;
+                if (refusal) std::fprintf(stderr, "maya: the context's KV copy in RAM is pinned whole: %s\n", refusal);
+                else std::fprintf(stderr, "maya: the context's KV copy in RAM grows with the conversation\n");
+            }
+            int here = -1;
+            cudaGetDevice(&here);
+            if (refusal == nullptr && here == dev) {   // (another GPU of a split: pinned whole, as before)
+                const uint64_t rows_pb = (uint64_t) s.n_head_kv * s.page_size;
+                auto g = std::make_unique<HostGrow>();
+                g->prop = prop; g->acc = acc; g->gran = gran;
+                g->pages = pages; g->page_size = s.page_size;
+                if (st.kv_q4) {
+                    g->n = 2;
+                    g->per_block[0] = g->per_block[1] = rows_pb * q4_row;
+                } else if (st.kv_int8) {
+                    g->n = 4;
+                    g->per_block[0] = g->per_block[1] = rows_pb * s.head_dim;
+                    g->per_block[2] = g->per_block[3] = rows_pb * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+                } else {
+                    g->n = 2;
+                    g->per_block[0] = g->per_block[1] = rows_pb * s.head_dim * 2;
+                }
+                uint64_t total = 0;
+                for (int i = 0; i < g->n; ++i) {
+                    // a pool's last block may be read a little past its end by a whole-block copy: one granule spare
+                    g->cap[i] = round_up((uint64_t) pages * g->per_block[i], gran) + gran;
+                    g->off[i] = total;
+                    total += g->cap[i];
+                }
+                const HostVmm& v = host_vmm();
+                std::string gerr;
+                if (v.reserve(&g->base, (size_t) total, gran, 0, 0) == CUDA_SUCCESS &&
+                    grow_to(*g, std::min<int64_t>(max_cells, kGrowCells), gerr)) {
+                    uint8_t* b = (uint8_t*) (uintptr_t) g->base;
+                    if (st.kv_q4) {
+                        st.host.k_q4 = b + g->off[0];
+                        st.host.v_q4 = b + g->off[1];
+                    } else if (st.kv_int8) {
+                        st.host.k_q = (int8_t*) (b + g->off[0]);
+                        st.host.v_q = (int8_t*) (b + g->off[1]);
+                        st.host.k_scale = (uint16_t*) (b + g->off[2]);
+                        st.host.v_scale = (uint16_t*) (b + g->off[3]);
+                    } else {
+                        st.host.k_pool = (uint16_t*) (b + g->off[0]);
+                        st.host.v_pool = (uint16_t*) (b + g->off[1]);
+                    }
+                    g_kv_grow_cap += total;
+                    st.host_grow = g.release();   // lives as long as the process, as the pinned copy did
+                } else {
+                    cudaGetLastError();
+                    std::fprintf(stderr, "maya: the context's KV copy could not be reserved to grow (%s): pinned "
+                                 "whole\n", gerr.empty() ? "cuMemAddressReserve" : gerr.c_str());
+                }
+            }
+        }
+    }
+    if (p.mode != 0 && st.host_grow == nullptr) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
