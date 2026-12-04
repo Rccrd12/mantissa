@@ -398,6 +398,9 @@ void usage() {
                  "                       card's gives way to the pool's floor).  Env: MAYA_GLM_RESERVE_MB\n"
                  "  --vram-reserve-later-mib N  (--glm-pack) the same on a split's later GPUs (default: the above).\n"
                  "                       Env: MAYA_GLM_RESERVE_LATER_MB\n"
+                 "  --cuda-loading lazy|eager  CUDA module loading (default eager: every kernel at the start; lazy\n"
+                 "                       skips loading all of cuBLAS - ~1.9 GB of RAM, ~240 MB of VRAM - and needs a\n"
+                 "                       reserve for the kernels loaded later).  CUDA_MODULE_LOADING wins\n"
                  "  --glm-ram-resident   the pinned RAM tier holds every expert VRAM does not, and nothing is evicted\n"
                  "                       to disk. The start fails if the tier cannot hold them (raise MAYA_GLM_RAM_GB\n"
                  "                       or lower --max-context). Env: MAYA_GLM_RAM_RESIDENT=1\n"
@@ -4806,11 +4809,19 @@ int main(int argc, char** argv) {
     // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM.  With the
     // default lazy loading, a kernel first used mid-prompt (MMQ for IQ3_XXS at 64K+ on a 12 GB card) found no VRAM
     // left for its code and the engine ended ("out of memory: cudaFuncSetAttribute").  Costs ~30 MB of VRAM.
+    // `--cuda-loading lazy` keeps CUDA's lazy loading instead: EAGER also loads all of cuBLAS/cuBLASLt for the GPU at
+    // the prompt path's cublasCreate - measured on Qwen4 35B-A3B, RTX 8 GB + 32 GB, Windows: +1.88 GB host private
+    // (+1.3 GB resident) and ~240 MB of VRAM, which at 128K left 0.3-0.5 GB of RAM available and the expert pool
+    // faulting; lazy: +0.1 GB, >= 1.2 GB available, +44 cache slots.  Qwen4's setup passes it with a 1200 MiB VRAM
+    // reserve, which holds the kernels loaded later.  An explicit CUDA_MODULE_LOADING wins over both.
+    const char* cuda_loading = "EAGER";
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::string(argv[i]) == "--cuda-loading") cuda_loading = std::string(argv[i + 1]) == "lazy" ? "LAZY" : "EAGER";
     if (std::getenv("CUDA_MODULE_LOADING") == nullptr) {
 #if defined(_WIN32)
-        _putenv_s("CUDA_MODULE_LOADING", "EAGER");
+        _putenv_s("CUDA_MODULE_LOADING", cuda_loading);
 #else
-        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+        setenv("CUDA_MODULE_LOADING", cuda_loading, 0);
 #endif
     }
 #if defined(_WIN32)
@@ -5051,6 +5062,10 @@ int main(int argc, char** argv) {
             o.eos_given = true;
         }
         else if (a == "--adapt-swaps") o.adapt_swaps = std::atoi(next("--adapt-swaps"));
+        else if (a == "--cuda-loading") {   // applied at main's top, before CUDA starts: only checked here
+            const std::string v = next("--cuda-loading");
+            if (v != "lazy" && v != "eager") { std::fprintf(stderr, "--cuda-loading: lazy or eager\n"); return 2; }
+        }
         else if (a == "--expert-cache-cpu-order") o.expert_cache_cpu_order = true;
         else if (a == "--expert-cache-per-layer") o.expert_cache_per_layer = true;
         else if (a == "--no-hit-poke") o.no_hit_poke = true;

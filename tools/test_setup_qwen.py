@@ -488,9 +488,9 @@ class Qwen4(unittest.TestCase):
         self.assertEqual((val("--native"), val("--ple-gguf")), (str(d / Q4_SHARDS[0]), str(d / Q4_SHARDS[1])))
         self.assertEqual([val(k) for k in ("--spec", "--prefill", "--ple-io", "--ple-inflight", "--experts-from-gguf",
                                            "--kv", "--kv-resident", "--max-context", "--mtp", "--vram-reserve-mib",
-                                           "--adapt-every", "--adapt-swaps")],
+                                           "--adapt-every", "--adapt-swaps", "--cuda-loading")],
                          ["2", "2048", "direct", "256", "auto", "int8", "20480", "65536", str(pack / "mtp"), "1200",
-                          "1", "24"])
+                          "1", "24", "lazy"])
         self.assertEqual(args.count("--vram-reserve-mib"), 1)
         self.assertEqual(args.count("--spec"), 1)
         self.assertEqual(c["sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0})

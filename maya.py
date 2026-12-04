@@ -800,8 +800,11 @@ QWEN4_KV_VRAM = 0.03                               # (the share of the VRAM the 
 # and a 128K prompt there once ran the card out of memory with 700's ~360 MB left free)
 # (--adapt-every 1 --adapt-swaps 24: the adaptive tier's copies a round at a time instead of 96 every 4 rounds -
 # ~2.4 ms/round faster there over 7 interleaved rounds, and it held 51+ tok/s while other programs loaded the CPU)
+# (--cuda-loading lazy: the engine's default EAGER module loading also loads all of cuBLAS at the first prompt - +1.9 GB
+# of RAM and ~240 MB of VRAM there; lazy kept >= 1.2 GB of RAM available at 128K, where EAGER left 0.3-0.5 GB and the
+# expert pool faulting, and decoded 46.7 against 42.7 tok/s (medians of 3 interleaved pairs); images unchanged)
 QWEN4_ARGS = ["--ple-io", "direct", "--ple-inflight", "256", "--experts-from-gguf", "auto", "--vram-reserve-mib", "1200",
-              "--adapt-every", "1", "--adapt-swaps", "24"]
+              "--adapt-every", "1", "--adapt-swaps", "24", "--cuda-loading", "lazy"]
 # unsloth's GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key
 QWEN_UNSLOTH = {QWEN_UD: (QWEN_UD_DIR, QWEN_UD_MANIFEST, QWEN_UD_MODEL_NAME),
                 QWEN4: (QWEN4_DIR, QWEN4_MANIFEST, QWEN4_MODEL_NAME)}
