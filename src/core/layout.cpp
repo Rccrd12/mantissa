@@ -1,6 +1,9 @@
 // src/core/layout.cpp - the shape checks.  See the header for why this exists.
 #include "strata/core/layout.hpp"
 
+#include "strata/artifact/gguf_reader.hpp"
+
+#include <algorithm>
 #include <cstdio>
 
 namespace strata::core {
@@ -168,6 +171,70 @@ bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& er
         return false;
     }
     return true;
+}
+
+bool geometry_from_gguf(const std::string& path, ModelGeometry& g, std::string& err) {
+    try {
+        strata::GgufFile f(path);
+        if (std::string e = strata::check_architecture(f); !e.empty()) {
+            err = path + ": " + e;
+            return false;
+        }
+        auto u = [&](const char* key, int64_t& out, bool required) -> bool {
+            const strata::MetaValue* v = f.get(std::string("qwen4exp.") + key);
+            if (v == nullptr || !v->is_num()) {
+                if (required) err = path + ": missing qwen4exp." + key;
+                return !required;
+            }
+            out = (int64_t) v->num();
+            return true;
+        };
+        ModelGeometry r = g;
+        int64_t blocks = 0, nextn = 0;
+        if (!u("block_count", blocks, true) || !u("nextn_predict_layers", nextn, false)) return false;
+        r.n_layers = blocks - nextn;
+        if (!u("embedding_length", r.n_embd, true) || !u("attention.head_count", r.n_head, true) ||
+            !u("expert_count", r.n_expert, true) || !u("expert_used_count", r.n_expert_used, true) ||
+            !u("ssm.state_size", r.ssm_state_size, false) || !u("ssm.group_count", r.ssm_k_heads, false) ||
+            !u("ssm.time_step_rank", r.ssm_v_heads, false) || !u("ssm.conv_kernel", r.ssm_d_conv, false) ||
+            !u("attention.key_length", r.head_dim, false) || !u("attention.indexer.head_count", r.idx_q_heads, false) ||
+            !u("attention.indexer.key_length", r.idx_key_dim, false) || !u("hyper_connection.count", r.hc, false) ||
+            !u("hyper_connection.low_rank", r.hc_lr, false) || !u("expert_feed_forward_length", r.n_ff, false) ||
+            !u("expert_shared_feed_forward_length", r.n_ff_shexp, false) ||
+            !u("embedding_length_per_layer_input", r.ple_head_dim, false) || !u("vocab_size", r.n_vocab, false))
+            return false;
+        // head_count_kv may be a per-layer array (0 on the linear layers): the attention layers' value is the max
+        if (const strata::MetaValue* v = f.get("qwen4exp.attention.head_count_kv")) {
+            if (v->type == strata::MetaType::ARRAY) {
+                int64_t m = 0;
+                for (const auto& it : v->items) m = std::max<int64_t>(m, (int64_t) it.num());
+                if (m > 0) r.n_head_kv = m;
+            } else if (v->is_num()) {
+                r.n_head_kv = (int64_t) v->num();
+            }
+        }
+        // the shapes the metadata may leave out, from the tensors themselves
+        if (const strata::TensorInfo* t = f.find("blk.0.hc_attn_up.weight"); t != nullptr && t->shape.size() >= 1)
+            r.hc_lr = (int64_t) t->shape[0];
+        if (const strata::TensorInfo* t = f.find("blk.0.ssm_alpha.weight"); t != nullptr && t->shape.size() >= 2)
+            r.ssm_v_heads = (int64_t) t->shape[1];
+        if (const strata::TensorInfo* t = f.find("blk.0.ffn_down_shexp.weight"); t != nullptr && t->shape.size() >= 2)
+            r.n_ff_shexp = (int64_t) t->shape[0];
+        if (const strata::TensorInfo* t = f.find("token_embd.weight"); t != nullptr && t->shape.size() >= 2)
+            r.n_vocab = (int64_t) t->shape[1];
+        r.ssm_value_dim = r.ssm_state_size * r.ssm_v_heads;
+        r.ssm_conv_channels = 2 * r.ssm_state_size * r.ssm_k_heads + r.ssm_value_dim;
+        if (r.n_layers <= 0 || r.n_layers % r.qsa_interval != 0 || r.n_head_kv <= 0 || r.n_head % r.n_head_kv != 0) {
+            err = path + ": qwen4exp sizes the engine cannot lay out (" + std::to_string(r.n_layers) + " layers, " +
+                  std::to_string(r.n_head) + "/" + std::to_string(r.n_head_kv) + " heads)";
+            return false;
+        }
+        g = r;
+        return true;
+    } catch (const std::exception& e) {
+        err = path + ": " + e.what();
+        return false;
+    }
 }
 
 }  // namespace strata::core

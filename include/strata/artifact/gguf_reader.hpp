@@ -489,10 +489,22 @@ private:
 // ---- architecture guard (P1.S2). The engine is specialised to ONE model; anything else must be
 // refused with a precise error rather than silently mis-run.
 struct Qwen4ExpGuard {
-    uint32_t block_count = 48, hidden = 2560, experts = 0, experts_used = 0, head_count = 24,
+    uint32_t block_count = 0, hidden = 0, experts = 0, experts_used = 0, head_count = 0,
              head_count_kv = 2;   // 0 = presence-only: pruned variants (the Qwen Coder) legitimately ship
                                   // fewer experts than the canonical 512; the graph reads the true value
+    // With the three above left at 0, the (layers, width, heads) triple must be one the kernels are built for:
+    // Qwen3.8-Flash-Next (48, 2560, 24) or Qwen4 35B-A3B (40, 2048, 16).  qwen4exp_known_sizes() is the list.
+    bool known_sizes = true;
 };
+
+/// The qwen4exp sizes this engine's kernels are instantiated for: {trunk layers, n_embd, attention heads}.
+/// Anything else is refused at load, by name, rather than run through a kernel built for another width.
+struct Qwen4ExpSizes { uint32_t layers, embd, heads; const char* name; };
+inline const Qwen4ExpSizes* qwen4exp_known_sizes(size_t& n) {
+    static const Qwen4ExpSizes k[] = {{48, 2560, 24, "Qwen3.8-Flash-Next"}, {40, 2048, 16, "Qwen4 35B-A3B"}};
+    n = sizeof k / sizeof k[0];
+    return k;
+}
 
 inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& want = {}) {
     const MetaValue* arch = g.get("general.architecture");
@@ -519,6 +531,22 @@ inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& wa
         if (!v) return std::string("missing ") + r.key;
         if (r.want && v->u != r.want && !(r.key == reqs[0].key && extra > 0 && v->u == r.want + extra))
             return std::string(r.key) + " = " + std::to_string(v->u) + ", expected " + std::to_string(r.want);
+    }
+    if (want.known_sizes && want.block_count == 0 && want.hidden == 0 && want.head_count == 0) {
+        const uint64_t layers = g.get(reqs[0].key)->u - extra, embd = g.get(reqs[1].key)->u,
+                       heads = g.get(reqs[4].key)->u;
+        size_t n = 0;
+        const Qwen4ExpSizes* k = qwen4exp_known_sizes(n);
+        bool ok = false;
+        std::string known;
+        for (size_t i = 0; i < n; ++i) {
+            ok = ok || (layers == k[i].layers && embd == k[i].embd && heads == k[i].heads);
+            known += std::string(i ? ", " : "") + k[i].name + " (" + std::to_string(k[i].layers) + " layers, " +
+                     std::to_string(k[i].embd) + " wide, " + std::to_string(k[i].heads) + " heads)";
+        }
+        if (!ok)
+            return "qwen4exp with " + std::to_string(layers) + " layers, " + std::to_string(embd) + " wide and " +
+                   std::to_string(heads) + " attention heads: the kernels are built for " + known;
     }
     return {}; // empty == ok
 }
