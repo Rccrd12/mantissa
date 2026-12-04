@@ -32,7 +32,7 @@ and measured on Linux; on Windows 11 a user runs Maya-L on an RTX 4090, built wi
 
    `--check` reports the GPUs, toolkit, compiler, RAM and page file without downloading the model or building the
    engine. Maya finds Visual Studio's compiler environment itself; a Developer Command Prompt is not needed.
-3. Start the setup, putting the model on an NVMe SSD with enough [free space](../README.md#what-you-need) for the chosen model.
+3. Start the setup, putting the model on an NVMe SSD with enough [free space](MODELS.md#qwen4-35b-a3b) for the model (34.2 GB).
    Change the drive and folder to suit your PC:
 
    ```powershell
@@ -50,30 +50,18 @@ and measured on Linux; on Windows 11 a user runs Maya-L on an RTX 4090, built wi
   9 GB of page-file capacity (about 57 GB for a 48 GB card). If it warns, set a custom size at least as large as it
   recommends, with enough free disk space: System > About > Advanced system settings > Performance > Settings >
   Advanced > Virtual memory. Restart Windows after changing it. "System managed" can remain too small on a
-  large-RAM PC ([#20](https://github.com/mw00/project-maya/issues/20)). On an AMD APU (Strix Halo, Gorgon Halo)
-  the page file needs to be at least about the GPU's share of the memory: see
-  [AMD_MAYA.md](AMD_MAYA.md#windows) ("The page file on a Windows APU").
+  large-RAM PC ([#20](https://github.com/mw00/project-maya/issues/20)).
 - **A GPU filled to the brim pages instead of failing.** Windows' driver moves GPU memory to system RAM when the card
   runs out, and decode then falls to a few tokens per second. The expert pool checks the free VRAM again once it is
   written (`--expert-cache auto`, the default), and the engine log says at start how much is free on each GPU
-  (`LOW` below 256 MiB). A drafter (DFlash2) takes a few hundred MB more on its first request. If it warns, or
+  (`LOW` below 256 MiB). If it warns, or
   answers slow down after the first one, add `"--vram-reserve-mib", "1500"` (say) to the config's `"args"`, or set up
-  again with `--vram-reserve-mib 1500` ([the expert pool's size](SETTINGS.md#the-expert-pools-size)).
+  again with `--vram-reserve-mib 1500` ([Qwen4's settings](SETTINGS.md#qwen4-35b-a3b)).
 - With several CUDA toolkits installed, setup chooses the newest compatible one. To select one explicitly, add
   `--nvcc "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\nvcc.exe"` to the setup command.
-- After setup, stop any running Maya server and run `.\START-MAYA.bat --calibrate --no-start` to tune the CPU/PCIe
-  split and thread count for your PC. Then start Maya normally. See [Tuning](SETTINGS.md) for the optional RAM-resident
-  tier and other settings, and [Something went wrong?](../README.md#something-went-wrong) for `--bench` / `--report`.
+- After setup, `.\START-MAYA.bat --calibrate --no-start` measures whether the MTP drafter makes answers faster on
+  your PC (stop a running server first). See [Tuning](SETTINGS.md) for the other settings, and `--bench` / `--report`
+  ([SETUP.md](SETUP.md#options)) when something goes wrong.
 - Not WSL2: WSL2's GPU driver pins only about 1 GB of RAM, and Maya pins tens of GB. Run
   `START-MAYA.bat` in Windows itself.
-- A Tesla V100 runs it too, built with CUDA 12.4 ([#57](https://github.com/mw00/project-maya/issues/57)). Run
-  `--calibrate` once: it tunes Maya for your PC, and a setup for another context keeps its settings.
-- AMD on Windows, Strix Halo / Gorgon Halo included: `START-MAYA.bat --backend hip --gpu 0
-  --setup` builds the HIP engine with AMD's HIP SDK, or offers AMD's ROCm SDK wheels in `.venv` when there is none
-  ([docs/AMD_MAYA.md](AMD_MAYA.md#windows)).
-  `tools\hip\build_maya_windows.bat` builds it by hand (an RX 7900 XTX,
-  [#54](https://github.com/mw00/project-maya/pull/54)).
-- Hy4-Flash on an AMD GPU (a Strix Halo / Gorgon Halo, or a Radeon card) is **experimental** on Windows: the setup
-  builds and offers it as on Linux and says once that we have not tested it here. If it does not start, hangs or
-  answers wrongly, please report it with the engine's log; meanwhile use drafting off, Linux, or another model
-  ([AMD_MAYA.md](AMD_MAYA.md#hy4-flash-under-windows-experimental)).
+- A Tesla V100 runs Qwen4 too, built with CUDA 12.x; Inkling needs an RTX 30 / A100 or newer.

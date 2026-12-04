@@ -127,9 +127,9 @@ bool cpu_avx2_ok() {
 #endif  // STRATA_X86
 
 // A CPU without AVX2 (and without AVX-512) has no kernel for these: say so instead of an illegal instruction.
-// Run with the CPU expert lane off (MAYA_GLM_CPU_LANE=0) so the GPUs compute every expert.
+// Run with the CPU expert lane off (the CPU lane off) so the GPUs compute every expert.
 [[noreturn]] static void no_simd_kernel(const char* what) {
-    std::fprintf(stderr, "maya: %s needs AVX2 or AVX-512 and this CPU has neither; run with MAYA_GLM_CPU_LANE=0\n", what);
+    std::fprintf(stderr, "maya: %s needs AVX2 or AVX-512 and this CPU has neither; turn the CPU expert lane off\n", what);
     std::abort();
 }
 

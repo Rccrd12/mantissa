@@ -34,8 +34,8 @@ function Banners({m}) {
     out.push(["danger", `The context change did not work: ${rl.error || "the engine did not start"}. It runs with ${ctxfmt(rl.context)} again.`]);
   }
   const eng = m.engine || {};
-  if (eng.gpu_commit_capped_gb > 0) {   // (DeepSeek on a Windows APU: the page file kept experts off the GPU)
-    out.push(["warn", `${fmt(eng.gpu_commit_capped_gb)} GB of experts stay off the GPU: Windows' page file is too small to hold them there. A page file of ${fmt(eng.pagefile_hint_gb)} GB keeps them on the GPU (System > About > Advanced system settings > Performance > Advanced > Virtual memory), then restart Maya.`]);
+  if (eng.gpu_commit_capped_gb > 0) {   // (Windows: the page file kept experts off the GPU)
+    out.push(["warn", `${fmt(eng.gpu_commit_capped_gb)} GB of experts stay off the GPU: Windows' page file is too small to hold them there. A page file of ${fmt(eng.pagefile_hint_gb)} GB keeps them on the GPU (System > About > Advanced system settings > Performance > Advanced > Virtual memory), then restart Mantissa.`]);
   }
   const gpus = (m.hardware || {}).gpus || [{index: null, temp: (m.hardware || {}).gpu_temp}];
   for (const g of gpus) {
@@ -86,7 +86,7 @@ function Throughput({m}) {
   const a = sparkPath(h.tok_s), b = sparkPath(h.prefill_tok_s_mean);
   // (the drafters on, and the share of their drafts the model kept: live from the engine's STAT lines, else the last answer's)
   const spec = speculationView(m);
-  // the highest Decode figure since Maya started - live or a finished answer's (the server's, kept as each reading beats
+  // the highest Decode figure since Mantissa started - live or a finished answer's (the server's, kept as each reading beats
   // it; from 32 tokens on: a few tokens' speed says little)
   const peak = m.totals && m.totals.peak_decode;
   const when = peak ? new Date(peak.time * 1000) : null;
@@ -99,8 +99,8 @@ function Throughput({m}) {
       <div class="speed"><span class="speed__label"><i class="key key--line"></i>Decode · ${many ? `${live.writing} writing` : gen ? "writing now" : live.state === "reading" ? "reading the prompt" : last ? "last request" : "waiting for a request"}</span>
         <div class="speed__row"><span class="speed__big num">${speed == null ? "–" : fmt(speed, 1)}<small>tok/s</small></span>
           ${/* the peak beside the live Decode (below it on a phone), small: a reference, not a second headline */ ""}
-          <span class="speed__peak num" title=${peak ? `The highest decode speed since Maya started: ${fmt(peak.tok_s, 1)} tok/s at ${at}, ${fmt(peak.tokens)} tokens into the answer. Live speeds and finished answers count, from 32 tokens on.`
-              : "The highest decode speed since Maya started. Live speeds and finished answers count, from 32 tokens on."}>Peak ${peak ? `${fmt(peak.tok_s, 1)} tok/s` : "–"}</span></div></div>
+          <span class="speed__peak num" title=${peak ? `The highest decode speed since Mantissa started: ${fmt(peak.tok_s, 1)} tok/s at ${at}, ${fmt(peak.tokens)} tokens into the answer. Live speeds and finished answers count, from 32 tokens on.`
+              : "The highest decode speed since Mantissa started. Live speeds and finished answers count, from 32 tokens on."}>Peak ${peak ? `${fmt(peak.tok_s, 1)} tok/s` : "–"}</span></div></div>
       <div class="speed" title="Prompt tokens read per second (the prefill), counting only the tokens read - not the ones reused from the conversation cache. While a prompt is read and after: the highest rate of that reading.">
         <span class="speed__label"><i class="key key--dash"></i>Prefill · ${pwhat}</span>
         <div class="speed__row"><span class="speed__mid num">${prefill == null ? "–" : fmt(prefill)}<small>tok/s</small></span></div></div>
@@ -118,7 +118,7 @@ function Throughput({m}) {
       <div class="stat stat--spec" title=${spec.state === "off" ? "No drafter is running for this answer: every token comes from a full model step"
           : "Drafting: a small drafter proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's. A dash: nothing drafted yet."}>
         <span class="stat__label">Speculation</span>
-        ${/* the share kept is the figure; the drafter (DSpark / MTP / DFlash2 - the prompt lookup beside it is not named) the note */ ""}
+        ${/* the share kept is the figure; the drafter (MTP or the draft model - the prompt lookup beside it is not named) the note */ ""}
         <span class="stat__value num">${spec.state === "kept" ? spec.short : spec.state === "off" ? "off" : "–"}</span>
         ${spec.state === "none" || spec.state === "off" ? null : html`<span class="stat__note">${drafterName(spec.name)}${spec.state === "kept" ? " · drafts kept" : ""}</span>`}
         ${spec.state === "kept" && spec.detail ? html`<span class="stat__note num">${spec.detail}</span>` : null}</div>
@@ -126,7 +126,7 @@ function Throughput({m}) {
   </section>`;
 }
 
-// The Speculation note's drafter: the model drafter alone ("DSpark + Lookup" -> "DSpark"), the lookup only when it drafts alone
+// The Speculation note's drafter: the model drafter alone ("MTP + Lookup" -> "MTP"), the lookup only when it drafts alone
 function drafterName(name) {
   const parts = String(name || "").split(" + ").filter((p) => p && p !== "Lookup");
   return parts.length ? parts.join(" + ") : name || "";
@@ -166,7 +166,7 @@ function RightNow({m}) {
 
 // ------------------------------------------------------------------ the context: what the conversation holds, of its size
 // the prompt the conversation cache already held (reused), the prompt read new and what was written - of the request being
-// answered, else of the last one; GLM's KV streaming keeps the first kv_resident positions of each layer in VRAM
+// answered, else of the last one; KV streaming keeps the first kv_resident positions of each layer in VRAM
 function ContextCard({m}) {
   const live = m.live || {}, last = (m.requests || [])[0], eng = m.engine || {};
   const max = eng.max_context || 0;
@@ -184,7 +184,7 @@ function ContextCard({m}) {
                 {k: "fresh", label: r == null ? "Prompt" : "Read new", n: prompt - (r || 0)}, {k: "written", label: "Written", n: written}];
   const used = Math.min(max, prompt + written), free = Math.max(0, max - used), pct = (100 * used) / max;
   const win = +eng.kv_resident || 0, showWin = win > 0 && win < max;
-  // (the VRAM window is KV streaming's --kv-resident: Models > Engine settings > Prompts and cache, GLM and MiniMax alike)
+  // (the VRAM window is KV streaming's --kv-resident: Models > Engine settings > Prompts and cache)
   const W = ctxfmt(win), where = showWin
     ? "The window is a setting: Models › Engine settings › Prompts and cache › Positions each layer keeps in VRAM."
     : "The size is a setting: Settings › Chat defaults › Context size.";
@@ -208,33 +208,9 @@ function ContextCard({m}) {
 }
 
 // ------------------------------------------------------------------ where the experts live (the engine's STAT lines)
-// GLM's engine: where each routed expert came from while the model writes; DeepSeek's (maya-ds4): the experts the CPU lane
-// computed, what the storage read, the cache's moves and the n-gram memory (Engram) a token; MiniMax's (maya-mm3): the
-// experts its CPU lane computed from the pinned pool; Hy4-Flash's (maya-hy4): the experts its CPU lane computed from RAM
-// and its n-gram table's read time (DeepSeek's key names; no RAM tier to promote from, nothing read from the SSD)
+// the Qwen engine's STAT lines (Inkling's engine has none: no card)
 const TIER_SETS = {
-  glm: [
-    {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts pulled over PCIe from RAM"},
-    {key: "disk", label: "From SSD", unit: "/tok", digits: 2, tone: "warn", sub: "experts read from the SSD"},
-    {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "experts moved into VRAM"},
-  ],
-  ds4: [
-    {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts the CPU computed from RAM"},
-    {key: "disk", label: "From SSD", unit: "/tok", digits: 2, tone: "warn", sub: "experts read from the SSD"},
-    {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "experts moved into VRAM"},
-    {key: "engram_ms", label: "N-gram memory", unit: " ms/tok", digits: 2, sub: "n-gram lookups"},
-  ],
-  mm3: [
-    {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts the CPU computed from pinned RAM"},
-    {key: "disk", label: "From SSD", unit: "/tok", digits: 2, tone: "warn", sub: "experts read from the SSD"},
-    {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "experts copied into the VRAM cache"},
-  ],
-  hy4: [
-    {key: "cpu", label: "On the CPU", unit: "/tok", digits: 2, tone: "info", sub: "experts the CPU computed from RAM"},
-    {key: "engram_ms", label: "N-gram memory", unit: " ms/tok", digits: 2, sub: "the n-gram table's read time"},
-  ],
-  // the maya engine's Qwen path (CYBER-FROST, Qwen3.8-Flash-Next): the CPU computes the experts VRAM does not hold, from
-  // RAM or read from the model file - its "disk" counts every expert read from the file, through the page cache or from
+  // the CPU computes the experts VRAM does not hold, from RAM or read from the model file - its "disk" counts every expert read from the file, through the page cache or from
   // the SSD (the engine cannot tell which); the drafts' windows count too
   qwen: [
     {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 1, tone: "info", sub: "experts the CPU computed from RAM"},
@@ -242,79 +218,46 @@ const TIER_SETS = {
      sub: "experts read from the model file (page cache or SSD)"},
   ],
 };
-export const tierSet = (eng) => TIER_SETS[eng && eng.engine_kind === "ds4" ? "ds4" : eng && eng.engine_kind === "mm3" ? "mm3"
-                                           : eng && eng.engine_kind === "qwen" ? "qwen"
-                                           : eng && eng.engine_kind === "hy4" ? "hy4" : "glm"];
-// the card's advice, from the live reading n (stale: the last answer's), the SSD-only share (disk: experts with no home
-// in VRAM or RAM) and the helper pool.  The "more RAM" advice only where experts really live on the SSD alone: a model
-// read from its file (Qwen) can count file reads while every expert has a home in VRAM or RAM
-export function tierTip(n, eng, {stale = false, disk = 0, helper = false} = {}) {
-  const ds4 = !!(eng && eng.engine_kind === "ds4"), mm3 = !!(eng && eng.engine_kind === "mm3");
-  const qwen = !!(eng && eng.engine_kind === "qwen"), hy4 = !!(eng && eng.engine_kind === "hy4");
+export const tierSet = () => TIER_SETS.qwen;
+// the card's advice, from the live reading n (stale: the last answer's) and the SSD-only share (disk: experts with no
+// home in VRAM or RAM).  The "more RAM" advice only where experts really live on the SSD alone: a model read from its
+// file can count file reads while every expert has a home in VRAM or RAM
+export function tierTip(n, eng, {stale = false, disk = 0} = {}) {
   if (stale) return "";
-  if (ds4) {
-    if (n.disk_mb != null && n.disk_mb >= 500) return "Much of every token is read from the SSD: more RAM keeps more of the model's experts cached, and answers get faster.";
-    if (n.vram_hit != null && n.vram_hit < 0.5)
-      return helper && !n.helper_dead ? "Most selections miss the primary cache; the helper handles some before CPU fallback."
-                                      : "Most experts run on the CPU: more VRAM (or a second GPU) keeps more of them on the card.";
-    return "";
-  }
   if (n.disk != null && n.disk >= 3 && disk > 0)
     return "Many experts are read from the SSD for every token: more RAM, a smaller model or a shorter context makes answers faster.";
-  if (mm3 || qwen || hy4) {   // (MiniMax, Qwen, Hy4: the CPU computes the experts VRAM does not hold)
-    return n.vram_hit != null && n.vram_hit < 0.5 ? "Most experts run on the CPU: more VRAM (or a second GPU) keeps more of them on the card." : "";
-  }
-  if (n.vram_hit != null && n.vram_hit < 0.85 && (n.ram_fetch || 0) >= 4)
-    return "Most misses come from RAM over PCIe: more VRAM (or a second GPU) keeps more experts on the card.";
-  return "";
+  // (the CPU computes the experts VRAM does not hold)
+  return n.vram_hit != null && n.vram_hit < 0.5 ? "Most experts run on the CPU: more VRAM (or a second GPU) keeps more of them on the card." : "";
 }
 function Tiers({t, eng}) {
   if (!t || !t.now) return null;
-  const ds4 = !!(eng && eng.engine_kind === "ds4"), hy4 = !!(eng && eng.engine_kind === "hy4");
   const set = tierSet(eng);
   const n = t.now, h = t.history || {};
-  const helper = ds4 && ((n.helper_held || 0) > 0 || (n.helper || 0) > 0 || +eng.helper_allocated_bytes > 0);
-  const helperHeld = n.helper_held != null ? n.helper_held : +eng.helper_slots || 0;
   const age = n.time ? Math.max(0, Date.now() / 1000 - n.time) : null;
   const stale = age != null && age > 30;               // a reading from the last answer, not live
-  // VRAM, RAM and the rest on the SSD - DeepSeek's (maya-ds4) the same keys: its RAM the copies or the read-ahead
+  // VRAM, RAM and the rest on the SSD
   const {vu, ru, total, disk, vramGb, ramGb, diskGb} = tierShares(n, eng || {});
-  const tip = tierTip(n, eng, {stale, disk, helper});
+  const tip = tierTip(n, eng, {stale, disk});
   const pc = (x) => (100 * x) / total;
   return html`<section class=${`card${stale ? " is-stale" : ""}`} aria-label="Where the experts live">
-    <div class="card__head"><span class="card__title">${helper ? "Primary cache and RAM backing" : "Where the experts live"}</span>
+    <div class="card__head"><span class="card__title">Where the experts live</span>
       <span class="card__sub">${age == null ? "" : stale ? `last reading ${ago(age)} ago, from the last answer` : `live · ${fmt(total)} routed experts`}</span></div>
-    <div class="tierbar" role="img" aria-label=${hy4 ? `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
-      : `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in ${ds4 ? "RAM" : "pinned RAM"}, ${fmt(pc(disk), 0)}% on the SSD only`}>
+    <div class="tierbar" role="img" aria-label=${`${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in pinned RAM, ${fmt(pc(disk), 0)}% on the SSD only`}>
       <span class="tierbar__vram" style=${`flex-grow:${vu}`}></span><span class="tierbar__ram" style=${`flex-grow:${ru}`}></span>
       <span class="tierbar__disk" style=${`flex-grow:${disk}`}></span></div>
-    ${hy4 ? html`<div class="legend">
-      <span><i class="sw sw--vram"></i>VRAM <b class="num">${fmt(vu)}</b></span>
-      <span><i class="sw sw--ram"></i>RAM, computed on the CPU <b class="num">${fmt(ru)}</b></span></div>` : html`<div class="legend">
-      <span><i class="sw sw--vram"></i>${helper ? "Primary VRAM" : "VRAM"} <b class="num">${fmt(vu)} · ${fmt(vramGb, 1)} GB</b></span>
-      <span><i class="sw sw--ram"></i>${ds4 ? "RAM" : "Pinned RAM"} <b class="num">${fmt(ru)} · ${fmt(ramGb, 1)} GB</b></span>
-      <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
+    <div class="legend">
+      <span><i class="sw sw--vram"></i>VRAM <b class="num">${fmt(vu)} · ${fmt(vramGb, 1)} GB</b></span>
+      <span><i class="sw sw--ram"></i>Pinned RAM <b class="num">${fmt(ru)} · ${fmt(ramGb, 1)} GB</b></span>
+      <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>
     <div class=${`tiles${set.length === 4 ? " tiles--4" : ""}`}>
       ${set.map((x) => {
         const v = n[x.key];
-        let sub = x.sub, tip = null;
-        if (x.key === "engram_ms" && eng && eng.engram_lookups) sub = `${fmt(+eng.engram_lookups)} n-gram lookups a token`;
-        if (x.key === "engram_ms" && n.eg_lookup_rows > 0) {   // (its host cache, #522: the share found in RAM)
-          sub += ` · ${fmt((100 * (n.eg_lookup_hits || 0)) / n.eg_lookup_rows, 0)}% from its RAM cache`;
-          tip = `N-gram memory's RAM cache: ${fmt(n.eg_cache_rows || 0)} of ${fmt(n.eg_cache_cap || 0)} rows held; ` +
-                `${fmt(n.eg_lookup_rows)} lookups since the start, ${fmt(n.eg_lookup_hits || 0)} found in RAM, ` +
-                `${fmt(n.eg_lookup_reads || 0)} read from the SSD`;
-        }
-        if ((x.key === "disk" || x.key === "ram_fetch") && v == null && ds4) sub = "not measured on this system";
-        return html`<div class="tile" title=${tip}><span class="stat__label">${x.label}</span>
+        return html`<div class="tile"><span class="stat__label">${x.label}</span>
           <${Num} v=${v == null ? null : fmt(v, x.digits)} unit=${x.unit}/>
-          <span class="tile__sub">${stale ? "last answer: " : ""}${sub}</span>
+          <span class="tile__sub">${stale ? "last answer: " : ""}${x.sub}</span>
           <${Spark} values=${(h[x.key] || []).map((y) => (y == null ? 0 : y))} tone=${x.tone || ""}/></div>`;
       })}
     </div>
-    ${helper ? html`<p class="card__note">${n.helper_dead ? "Helper unavailable; its selections fall back to the CPU."
-      : `Helper GPU: ${fmt(helperHeld)} profiled cached experts${n.helper == null ? "" : ` · ${fmt(n.helper, 2)} selections / evaluated token`}.`}
-      The bar shows primary VRAM and RAM backing. The helper pool is separate; CPU backing remains available for fallback.</p>` : null}
     ${tip ? html`<p class="card__note">${tip}</p>` : null}
   </section>`;
 }
@@ -333,22 +276,20 @@ const GPU_PARTS = [
 const GPU_PLAIN_FROM = 5;
 const gpuKey = (g) => String(g.index != null ? g.index : `d${g.dev}`);
 const gpuLabel = (g) => `GPU ${g.index ?? g.dev}`;
-const gpuName = (g) => (g.name || "").replace(/^NVIDIA /, "").replace(/^GeForce /, "").replace(/^AMD /, "").replace(/^Radeon /, "");
+const gpuName = (g) => (g.name || "").replace(/^NVIDIA /, "").replace(/^GeForce /, "");
 const gpuGb = (b) => `${gb(b, b < GIB ? 2 : 1)} GB`;
 const gpuList = (gs) => gs.length === 1 ? gpuLabel(gs[0])
   : `GPUs ${gs.slice(0, -1).map((g) => g.index ?? g.dev).join(", ")} and ${gs[gs.length - 1].index ?? gs[gs.length - 1].dev}`;
-// the layers a GPU holds: the GLM engine's VRAM lines say [first, end), DeepSeek's and MiniMax's (maya-ds4, maya-mm3)
-// [first, last]
-const dsparkEngine = (eng) => eng.engine_kind === "ds4" || eng.engine_kind === "mm3";
-function gpuLayers(g, eng) {
+// the layers a GPU holds: the engine's VRAM lines say [first, end)
+function gpuLayers(g) {
   if (!g.layers) return "";
-  const [a, b] = g.layers, last = dsparkEngine(eng) ? b : b - 1;
+  const [a, b] = g.layers, last = b - 1;
   return a < 0 || last < a ? "" : last > a ? `layers ${a}–${last}` : `layer ${a}`;
 }
-// the KV cache streams from RAM only beyond its VRAM window (DeepSeek's engine: a window as long as the context)
+// the KV cache streams from RAM only beyond its VRAM window
 const kvWindow = (eng, ctx) => (+eng.kv_resident > 0 && +eng.kv_resident < ctx ? +eng.kv_resident : 0);
 function gpuSegs(g, eng) {
-  const p = g.parts || {}, draft = eng.dflash ? "DFlash2" : +eng.mtp ? "MTP" : dsparkEngine(eng) ? "DSpark" : "";
+  const p = g.parts || {}, draft = +eng.mtp ? "MTP" : "";
   return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || d.key === "pool" || d.key === "kv")
     .map((d) => ({key: d.key, bytes: p[d.key] || 0, label: d.key === "drafter" && draft ? `Drafter (${draft})` : d.label}))
     .concat([{key: "free", label: "Free", bytes: g.free || 0}]);
@@ -381,7 +322,7 @@ function gpuDetail(g, segs, m) {
     helper: "separate helper expert pool; CPU backing available for fallback",
     vision: g.vision_lent ? "the pool's tail, while it encodes" : g.vision_own ? "the vision tower, in the engine's process" : "its own process",
     rest: "the driver's reserve and context, conversation snapshots and small buffers",
-    other: "processes that are not Maya's",
+    other: "processes that are not Mantissa's",
     free: (g.free || 0) < 1.5 * GIB ? "kept free for the driver and the sampler" : "unused",
     used: "",
   };
@@ -391,7 +332,7 @@ function gpuDetail(g, segs, m) {
 }
 // Free VRAM the next start's expert pool can use.  A tensor-parallel group's members hold the same expert slots, so
 // only the group's least free (tp_room, serve/gpu_map.py) grows them, counted once a group; a member's room beyond
-// it stays idle - a restart gives no experts there, a DSpark block moved onto it (MAYA_DS4_DRAFT_DEV) can use it.
+// it stays idle - a restart gives no experts there.
 export function freeAdvice(frees, map, eng, where, pools, more) {
   const room = (g) => (g.tp_room != null ? Math.min(g.free, g.tp_room) : g.free);
   const grow = frees.filter((g) => room(g) >= 2 * GIB), idle = frees.filter((g) => g.free - room(g) >= 2 * GIB);
@@ -399,10 +340,8 @@ export function freeAdvice(frees, map, eng, where, pools, more) {
   const n = grow.reduce((a, g) => { const k = g.tp_group ?? gpuKey(g); if (seen.has(k)) return a; seen.add(k); return a + more(g, room(g) - GIB); }, 0);
   if (grow.length) out.push(`${gb(grow.reduce((a, g) => a + room(g), 0))} GB of ${where(grow)} are free: a restart gives ${pools(grow)} about ${fmt(n)} more experts.`);
   if (idle.length) {
-    const draft = eng.engine_kind === "ds4" && map.some((g) => (g.parts || {}).drafter > 0);
     out.push(`${gb(idle.reduce((a, g) => a + g.free - room(g), 0))} GB of ${where(idle)} sit idle: ` +
-      `the members of a tensor-parallel group hold the same expert slots and ${idle.length > 1 ? "their partners are" : "its partner is"} full, so a restart gives no more experts there` +
-      (draft ? `; moving DSpark drafter blocks onto ${idle.length > 1 ? "them" : "it"} (MAYA_DS4_DRAFT_DEV, see docs/SETTINGS.md) uses that room.` : "."));
+      `the members of a tensor-parallel group hold the same expert slots and ${idle.length > 1 ? "their partners are" : "its partner is"} full, so a restart gives no more experts there.`);
   }
   return out.join(" ");
 }
@@ -474,7 +413,7 @@ function GpuMap({m}) {
         const g = r.g, p = g.parts || {}, o = isOpen(r);
         const lent = reading && !g.vision_lent && g.borrow > 0 && p.pool > 0 ? Math.min(100, (100 * g.borrow) / p.pool) : 0;
         const line = html`
-          <span class="gpurow__name"><b>${gpuLabel(g)}</b><span>${[gpuName(g), gpuLayers(g, eng)].filter(Boolean).join(" · ")}</span></span>
+          <span class="gpurow__name"><b>${gpuLabel(g)}</b><span>${[gpuName(g), gpuLayers(g)].filter(Boolean).join(" · ")}</span></span>
           <span class="gpurow__track"><span class="gpubar" role="img" onPointerMove=${(e) => move(e, r)}
               aria-label=${`${gpuLabel(g)}: ` + r.segs.map((s) => `${s.label} ${gpuGb(s.bytes)}`).join(", ")}>
               ${r.segs.map((s) => html`<span class="gpubar__seg" data-k=${s.key} style=${`--gm-c:var(--gm-${s.key});flex-grow:${s.bytes / (g.total || 1)}`}>
@@ -497,7 +436,7 @@ function GpuMap({m}) {
 // ------------------------------------------------------------------ the hardware cards
 const METRICS = [
   {key: "gpu", label: "GPU active", unit: "%", series: "gpu_util", max: 100,
-   tip: "NVIDIA's counter: the share of time any GPU kernel is running. While Maya answers it reads 100% - between bursts of work the GPU waits (inside a kernel) for experts from RAM and the CPU. Power shows how hard it really works."},
+   tip: "NVIDIA's counter: the share of time any GPU kernel is running. While Mantissa answers it reads 100% - between bursts of work the GPU waits (inside a kernel) for experts from RAM and the CPU. Power shows how hard it really works."},
   {key: "vram", label: "VRAM", series: "gpu_mem_used"},
   {key: "power", label: "Power", unit: "W", series: "gpu_power"},
   {key: "temp", label: "GPU temp", unit: "°C", series: "gpu_temp", tone: "warn"},

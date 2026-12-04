@@ -186,11 +186,7 @@ __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
     for (int i = t; i < D; i += THREADS) xn[i] *= s_rs[i / N];
 }
 
-#if defined(__HIPCC__)
-template <int N> constexpr int TILE_OF = N / 2;   // 1280 at N = 2560: an eight-token tile fits gfx1100's 64 KiB LDS limit
-#else
 template <int N> constexpr int TILE_OF = N;       // xn floats per token staged at a time: 320 chunks of 8, 10 per lane at 2560
-#endif
 // the tile must divide D = 4 N and hold whole uint4 chunks for every lane (TQ = TILE / 8 / 32 per lane)
 template <int N> constexpr bool TILE_OK = D_OF<N> % TILE_OF<N> == 0 && TILE_OF<N> % 256 == 0;
 
@@ -339,7 +335,7 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
         // Turing port: the down kernel stages n_tok*TILE floats of dynamic shared memory - 80 KB at the full
         // 8 tokens.  A card whose opt-in is below that (Turing: 64 KB, so 7+ tokens fail to launch as
         // "invalid argument") processes the tokens in slices that fit; a card that reports no opt-in gets what
-        // fits the 48 KB default (4 tokens of the CUDA tile; all 8 of HIP's smaller tile).  The down kernel's
+        // fits the 48 KB default (4 tokens of the CUDA tile).  The down kernel's
         // outputs (lo, inject_out) are strictly per-token, so the chunk boundaries are safe, and the up kernel
         // below still sees every token of the batch in one launch.
         const int capacity = (optin > 0 ? optin : 48 * 1024) / (int) (TILE_OF<N> * sizeof(float));

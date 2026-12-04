@@ -21,7 +21,7 @@ class PackGuardTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.d = Path(self.tmp.name)
-        self.shards = [self.d / f"GLM-5.3-Flash-test-0000{i}-of-00002.gguf" for i in (1, 2)]
+        self.shards = [self.d / f"Qwen4-35B-A3B-test-0000{i}-of-00002.gguf" for i in (1, 2)]
         for s in self.shards:
             s.write_bytes(b"GGUF" + bytes(1024))
         self.pack = self.d / "pack"
@@ -71,18 +71,22 @@ class PackGuardTests(unittest.TestCase):
             built.append(cmd)
             return SimpleNamespace(returncode=0)
 
+        for f in ("mtp/dense.txt", "mtp/experts.bin"):
+            (self.pack / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.pack / f).write_text("")
         a = SimpleNamespace(repack=False)
-        maya.stamp_pack(self.pack, self.shards)
         with patch.object(maya, "run", side_effect=fake_run), patch.object(maya, "say"), \
                 patch.object(maya, "ok"), patch.object(maya, "warn"), patch.object(maya, "step"):
-            self.assertEqual(maya.pack_step(a, self.d, self.shards, self.d), self.pack)
+            self.assertEqual(maya.qwen_pack_step(a, self.d, self.shards, self.d), self.pack)   # (no record: built)
+            self.assertTrue(built)
+            built.clear()
+            self.assertEqual(maya.qwen_pack_step(a, self.d, self.shards, self.d), self.pack)
             self.assertEqual(built, [])                  # unchanged: kept
             with open(self.shards[0], "ab") as f:
                 f.write(b"x")
-            maya.pack_step(a, self.d, self.shards, self.d)
-            self.assertEqual(len(built), 1)              # changed: built again
+            maya.qwen_pack_step(a, self.d, self.shards, self.d)
+            self.assertTrue(built)                       # changed: built again
             self.assertIsNone(maya.pack_stale(self.pack, self.shards))   # and recorded anew
-
 
 if __name__ == "__main__":
     unittest.main()

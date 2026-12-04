@@ -581,7 +581,7 @@ struct Qwen4ExpGuard {
              head_count_kv = 2;   // 0 = presence-only: pruned variants (the Qwen Coder) legitimately ship
                                   // fewer experts than the canonical 512; the graph reads the true value
     // With the three above left at 0, the (layers, width, heads) triple must be one the kernels are built for:
-    // Qwen3.8-Flash-Next (48, 2560, 24) or Qwen4 35B-A3B (40, 2048, 16).  qwen4exp_known_sizes() is the list.
+    // Qwen4 35B-A3B (40, 2048, 16).  qwen4exp_known_sizes() is the list.
     bool known_sizes = true;
 };
 
@@ -589,7 +589,7 @@ struct Qwen4ExpGuard {
 /// Anything else is refused at load, by name, rather than run through a kernel built for another width.
 struct Qwen4ExpSizes { uint32_t layers, embd, heads; const char* name; };
 inline const Qwen4ExpSizes* qwen4exp_known_sizes(size_t& n) {
-    static const Qwen4ExpSizes k[] = {{48, 2560, 24, "Qwen3.8-Flash-Next"}, {40, 2048, 16, "Qwen4 35B-A3B"}};
+    static const Qwen4ExpSizes k[] = {{40, 2048, 16, "Qwen4 35B-A3B"}};
     n = sizeof k / sizeof k[0];
     return k;
 }

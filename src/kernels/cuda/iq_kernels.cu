@@ -348,7 +348,7 @@ __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(const void* __restrict__ vb
 }
 
 // Q5_K: 256 values, 8 sub-blocks of 32 with 6-bit scales and mins; one call covers 2 x 4 values of two sub-blocks
-// (VDR 2).  CYBER-FROST-3.8's routed gate/up experts are Q5_K.  vecdotq.cuh's vec_dot_q5_K_q8_1 and its _impl_vmmq at
+// (VDR 2).  Q4_K / Q5_K experts take it.  vecdotq.cuh's vec_dot_q5_K_q8_1 and its _impl_vmmq at
 // the pinned commit (the branch-free scale unpacking).
 __device__ __forceinline__ float vec_dot_q5_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
@@ -427,7 +427,7 @@ template<> struct Fmt<13> { static constexpr int qk = 256, ipb = 16, step = 2;  
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_K_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_0_q8_1(v, y, kbx, iqs); } };
-#include "iq_kquant.cuh"   // glm-dsa B3.5: Fmt<10> .. Fmt<14>, the K-quants (Q2_K .. Q6_K) for native_expert_grouped
+#include "iq_kquant.cuh"   // Fmt<10> .. Fmt<14>, the K-quants (Q2_K .. Q6_K) for native_expert_grouped
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -600,8 +600,8 @@ __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const floa
                                       float limit, long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    // limit = +inf is the plain unclamped path (qwen4exp, __expf); a finite limit is GLM's clamped
-    // swiglu, which needs the precise expf - glm_ffn's parity tolerance is tighter than the
+    // limit = +inf is the plain unclamped path (qwen4exp, __expf); a finite limit is a clamped
+    // swiglu, which needs the precise expf - its parity tolerance is tighter than the
     // intrinsic's argument-scaled error at the |g| ~ 30 the model's gates reach
     if (limit == INFINITY) {
         const float g = gate[i];
@@ -998,7 +998,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
         case 19: return (size_t) (n / 256) * sizeof(block_iq1_s);
         case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
-        case 10: return (size_t) (n / 256) * sizeof(block_q2_K);   // glm-dsa B3.5: native_expert_layout's Q2_K rows
+        case 10: return (size_t) (n / 256) * sizeof(block_q2_K);   // native_expert_layout's Q2_K rows
         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
         default: return 0;
@@ -1121,7 +1121,7 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            float swiglu_limit) {
-    // glm-dsa B3.5: a type with no kernel below (the two switches' cases) is refused before any launch and reported by
+    // a type with no kernel below (the two switches' cases) is refused before any launch and reported by
     // the caller; it stopped the process (std::exit) when the K-quants were missing
     const auto has_kernel = [](int t) { return (t >= 10 && t <= 14) || (t >= 16 && t <= 23) || t == 29 || t == 42; };
     if (!has_kernel(L.gu_type) || !(has_kernel(L.d_type) || L.d_type == 6)) {   // (down: Maya v1.1.55 Q5_0 too)
@@ -1190,14 +1190,13 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); return false;
     }
     check("native_expert_grouped/down");
-    return true;   // glm-dsa B3.5: launched
+    return true;   // launched
 }
 }  // namespace strata::kernels
 
 // ---- Volta prompt experts (MAYA_PF_WMMA): a group's experts as one launch of FP16 tensor-core tiles, the weights
 // dequantized into shared memory by dq_dispatch (the FP16 path's own formulas), the activations FP16, FP32 sums.
 // Replaces MMQ's dp4a products on sm_70, and the FP16 path's dequantize-to-global + one cuBLAS call per expert.
-#if !defined(__HIPCC__)
 #include <mma.h>
 namespace strata::kernels {
 namespace {
@@ -1513,12 +1512,3 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
     return cudaGetLastError() == cudaSuccess;
 }
 }  // namespace strata::kernels
-#else
-namespace strata::kernels {
-bool gemm_iq_f16_grouped(int, const void*, size_t, int, int, const void*, int, const int32_t*, int, int, float*, int, void*,
-                         const int32_t*, const GroupedWeightTable*, bool) {
-    return false;
-}
-bool gemm_iq_f16_grouped_supported(int) { return false; }
-}  // namespace strata::kernels
-#endif

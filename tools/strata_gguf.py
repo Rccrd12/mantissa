@@ -1,4 +1,4 @@
-"""Import llama.cpp's gguf-py for the glm-dsa tools: the copy on sys.path / PYTHONPATH, else where tools/_paths.py
+"""Import llama.cpp's gguf-py for the tools: the copy on sys.path / PYTHONPATH, else where tools/_paths.py
 looks.  Only a missing `gguf` package falls back to _paths; a gguf-py that is found but cannot import one of its own
 dependencies (pyyaml, numpy, tqdm, requests: gguf-py's pyproject) is reported as that, not as "gguf-py was not found"."""
 from __future__ import annotations

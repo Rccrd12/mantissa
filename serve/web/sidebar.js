@@ -1,11 +1,11 @@
 // serve/web/sidebar.js - the sidebar (new chat, search, Models, Monitor, Settings; the chats: pinned, in folders, then by day;
 // the model's status and what it saved against its API), a chat's ⋯ menu, and the search dialog.
 import {html, useEffect, useLayoutEffect, useMemo, useRef, useState} from "./preact.js";
-import {MOD, SUPPORT_URL, api, ctxfmt, dayGroup, fmt, isPhone, modelName, relTime, store} from "./lib.js";
+import {MOD, api, ctxfmt, dayGroup, fmt, isPhone, modelName, relTime, store} from "./lib.js";
 import {S, confirmDialog, emit, toast} from "./state.js";
 import {chatInstructions, chatTitle, deleteChat, exportChat, moveToFolder, newChat, newFolder, openChat, pinChat,
         renameChat, renameFolder, deleteFolder, toggleFolder} from "./chats.js";
-import {Icon, Kbd, MayaMark, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, trapTab, useDismiss} from "./ui.js";
+import {Icon, Kbd, MantissaMark, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, trapTab, useDismiss} from "./ui.js";
 
 export const showView = (v) => { S.view = v; S.drawer = false; emit(); };
 export const openSettings = (section = "general") => { S.settings = section; S.drawer = false; emit(); };
@@ -143,7 +143,7 @@ function useSavings() {
 function SavedBody({r, setR, close, sheet}) {
   const reset = async () => {
     if (!await confirmDialog("Start over from $0?", "<p>Every model's count of tokens and what they would have cost goes back to zero. This cannot be undone.</p>", "Start over", true)) return;
-    try { setR(await api("api/savings/reset", {method: "POST", body: {}})); toast("success", "Started over", "Maya counts from $0 again."); }
+    try { setR(await api("api/savings/reset", {method: "POST", body: {}})); toast("success", "Started over", "Mantissa counts from $0 again."); }
     catch (e) { toast("error", "Not reset", e.message, 6000); }
   };
   if (!r) return html`<p class="saved-pop__note">Counting…</p>`;
@@ -155,7 +155,7 @@ function SavedBody({r, setR, close, sheet}) {
   const since = r.since ? new Date(r.since * 1000).toLocaleDateString([], {month: "short", day: "numeric"}) : null;
   const prices = r.prices && r.prices.length ? html`
     ${r.prices.map((p) => html`<div class="saved-pop__price"><span>${modelName(p.model)} (${p.custom ? "your prices" : p.api})</span><span>${dollars(p.input)} · ${dollars(p.cached)} · ${dollars(p.output)}</span></div>`)}
-    <span>${r.prices.some((p) => p.peak) ? "DeepSeek charges twice that at its peak hours (weekdays 01–04 and 06–10 UTC), and Maya counts those tokens at that price. " : ""}The prompt Maya reads again from its own cache counts at the cached price. Electricity is not counted.</span>` : null;
+    <span>The prompt Mantissa reads again from its own cache counts at the cached price. Electricity is not counted.</span>` : null;
   const change = () => { close(); openSettings("savings"); };
   return html`
     <div class="saved-pop__head">${sheet ? null : html`<span>Saved, compared with the API</span>`}<b>${usd(r.usd)}</b>
@@ -266,7 +266,7 @@ function SavedLine() {
 
 function StatusCard() {
   const st = status(S.view === "monitor");
-  // the model with its files when the setup wrote the config ("MiniMax M3.1 · Maya-XS": the server's model_label)
+  // the model with its files when the setup wrote the config ("Qwen4 35B-A3B · UD-Q4_K_S": the server's model_label)
   const name = S.health.model_label || modelName(S.health.model);
   return html`<div class="side__foot">
     <${SavedLine}/>
@@ -276,9 +276,7 @@ function StatusCard() {
       <span class="status-card__text"><b title=${S.health.model}>${name}</b>
         <span class=${`status status--${st.tone}`}><i class="status__dot"></i>${st.text}</span></span>
     </button>
-    ${/* a quiet way to support Maya, beside the model's name: a link, never a popup */ ""}
-    <a class="icon-btn icon-btn--sm heart-link" href=${SUPPORT_URL} target="_blank" rel="noopener" aria-label="Support Maya" title="Support Maya">
-      <${Icon} name="heart" sm/></a></div></div>`;
+    </div></div>`;
 }
 
 // drawer: the phone's chats (app.js's PhonePush), in the page whether open or not - shut, nothing in them is reached
@@ -297,17 +295,17 @@ export function Sidebar({drawer, open}) {
       if (back) back.focus({preventScroll: true});
     };
   }, [shown]);
-  return html`<nav ref=${nav} class=${`side${drawer ? " side--drawer" : ""}`} aria-label="Maya" role=${shown ? "dialog" : undefined}
+  return html`<nav ref=${nav} class=${`side${drawer ? " side--drawer" : ""}`} aria-label="Mantissa" role=${shown ? "dialog" : undefined}
     aria-modal=${shown ? "true" : undefined} inert=${drawer && !open}>
     <div class="side__head" ref=${head}>
-      <span class="side__brand"><${MayaMark}/><span>Maya</span></span>
+      <span class="side__brand"><${MantissaMark}/><span>Mantissa</span></span>
       ${drawer
         ? html`<button type="button" class="icon-btn" aria-label="Close the chats" onClick=${() => { S.drawer = false; emit(); }}><${Icon} name="close"/></button>`
         : html`<button type="button" class="icon-btn" aria-label="Close the sidebar" title="Close the sidebar" onClick=${() => setSide(false)}>
             <${Icon} name="panel-left"/></button>`}
     </div>
-    <button type="button" class="nav-item" onClick=${newChat}><${Icon} name="new-chat"/><span>New chat</span><${Kbd} k=${`${MOD} ⇧ O`}/></button>
-    <button type="button" class="nav-item" onClick=${() => { S.search = true; S.drawer = false; emit(); }}>
+    <button type="button" class="nav-item nav-item--new" onClick=${newChat}><${Icon} name="new-chat"/><span>New chat</span><${Kbd} k=${`${MOD} ⇧ O`}/></button>
+    <button type="button" class="nav-item nav-item--search" onClick=${() => { S.search = true; S.drawer = false; emit(); }}>
       <${Icon} name="search"/><span>Search chats</span><${Kbd} k=${`${MOD} K`}/></button>
     <button type="button" class=${`nav-item${S.view === "models" ? " is-current" : ""}`} aria-current=${S.view === "models" ? "page" : undefined}
       onClick=${() => showView("models")}><${Icon} name="boxes"/><span>Models</span></button>

@@ -4,10 +4,8 @@ Every finished request adds its tokens to the running model's count: the prompt 
 its own cache (an API bills that as cached input, far cheaper) and what it wrote.  The count is kept per model (per run
 config) in token-savings.json beside the configs, so it adds up across starts; "this start" is the server's own.
 
-The prices are the model's own API's (the developer's, not a reseller's), per 1M tokens, as published in October 2026.
-DeepSeek charges twice its off-peak price at its peak hours (Monday to Friday, 01:00-04:00 and 06:00-10:00 UTC; its
-Chinese public holidays are off-peak too, which this does not know - those days count as peak), so a request finished
-then is counted at that price.  A model without a known API price is counted in tokens only.  Electricity is not
+The prices are the model's own API's (the developer's, not a reseller's), per 1M tokens.  A model without a known API
+price is counted in tokens only.  Electricity is not
 counted.
 
 The page's Settings > Savings can change a model's prices (or give one to a model without them): they are kept in the
@@ -32,19 +30,10 @@ def ledger_path(config: Path, env=None) -> Path | None:
         return None
     return Path(v).expanduser() if v else Path(config).parent / FILE
 PRICES_AS_OF = "2026-10"
-# per 1M tokens, in US dollars; "peak": the factor at DeepSeek's peak hours
-REFERENCES = [
-    {"match": r"deepseek[-_.]?v?4\.1[-_.]?flash|deepseek[-_.]flash", "api": "DeepSeek",
-     "input": 0.15, "cached": 0.003, "output": 0.60, "peak": 2.0},
-    {"match": r"glm[-_.]?5\.3[-_.]?flash", "api": "Z.ai", "input": 0.15, "cached": 0.03, "output": 0.50},
-    # GLM-5.3 (744B, glm-dsa): Z.ai's own, https://docs.z.ai/guides/overview/pricing (read 2026-11-07; its cached
-    # input storage "limited-time free").  Its API name only ("glm-5.3", "zai-org/GLM-5.3"): never a Flash or FlashX
-    {"match": r"^(?:[\w.-]+/)?glm[-_.]?5\.3$", "api": "Z.ai", "input": 1.40, "cached": 0.26, "output": 4.40},
-    # MiniMax's own, flat (no context tiers or peak hours for the Flash model):
-    # https://platform.minimax.io/docs/pricing/overview (read 2026-10-27)
-    {"match": r"minimax[-_.]?m3\.1[-_.]?flash", "api": "MiniMax", "input": 0.15, "cached": 0.015, "output": 0.60},
-]
-BANDS = ("base", "peak")
+# per 1M tokens, in US dollars: {"match": a regex on the model's name, "api", "input", "cached", "output"}.  None
+# built in for the models run here: the page's Settings > Savings sets them
+REFERENCES: list = []
+BANDS = ("base", "peak")   # ("peak": a band older files may hold - an API's peak-hour price; nothing counts there now)
 
 
 def reference(model: str | None) -> dict | None:
@@ -58,7 +47,7 @@ PRICE_KEYS = ("input", "cached", "output")
 
 
 def check_price(model: str, p: dict) -> dict:
-    """A price the page set for `model`: three numbers of dollars per 1M tokens (and DeepSeek's peak factor), checked."""
+    """A price the page set for `model`: three numbers of dollars per 1M tokens, checked."""
     if not isinstance(p, dict):
         raise ValueError("a price is input, cached and output, in dollars per 1M tokens")
     out = {}
@@ -67,21 +56,9 @@ def check_price(model: str, p: dict) -> dict:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1000:
             raise ValueError(f"{k}: a number of dollars per 1M tokens, from 0 to 1000")
         out[k] = float(v)
-    base = reference(model)
-    if base and base.get("peak"):                      # (DeepSeek's peak hours: only where they are its own)
-        f = p.get("peak", base["peak"])
-        if isinstance(f, bool) or not isinstance(f, (int, float)) or not 1 <= f <= 10:
-            raise ValueError("peak hours: a factor from 1 to 10")
-        out["peak"] = float(f)
     if p.get("api") is not None:
         out["api"] = str(p["api"]).strip()[:40]
     return out
-
-
-def deepseek_peak(t: float) -> bool:
-    """DeepSeek's peak hours: Monday to Friday, 01:00-04:00 and 06:00-10:00 UTC."""
-    g = time.gmtime(t)
-    return g.tm_wday < 5 and (1 <= g.tm_hour < 4 or 6 <= g.tm_hour < 10)
 
 
 def zero() -> dict:
@@ -178,7 +155,7 @@ class Ledger:
         now = time.time() if now is None else now
         reused = max(0, min(int(reused or 0), int(prompt_tokens or 0)))
         fresh = max(0, int(prompt_tokens or 0) - reused)
-        band = "peak" if self.ref and self.ref.get("peak") and deepseek_peak(now) else "base"
+        band = "base"
         with self.lock:
             for c in (self.doc["models"][self.key]["bands"][band], self.start[band]):
                 c["input"] += fresh

@@ -1,4 +1,4 @@
-/* Project Maya UI - design tokens, v2: neutral grays with Maya's violet as the one accent.
+/* Mantissa UI - design tokens: the base set (mantissa.css, loaded last, sets the look over it).
    Dark is the default (:root); light with <html data-theme="light">.  The page sets data-theme before its first paint
    from the saved choice ("maya.theme": dark, light or system).  Every name keeps the --st-* prefix. */
 
@@ -27,7 +27,7 @@
   --st-ease:cubic-bezier(.2,.7,.2,1); --st-dur:160ms;
 
   /* layout */
-  --maya-side:312px; --maya-read:768px;
+  --mt-side:312px; --mt-read:768px;
 
   /* color - dark (the default) */
   --st-side:#111114;            /* the sidebar */
@@ -138,55 +138,3 @@
   color-scheme:light;
 }
 
-/* the Violet colours (Settings > General > Colours, <html data-scheme="violet">): the earlier dashboard's violet-tinted
-   surfaces and the page's two glows (violet top left, sky bottom right), in the dark theme and the light one; the glass
-   sidebar takes its tint, so the glows show through it */
-:root[data-scheme="violet"]:not([data-theme="light"]){
-  --st-side:#0c0d20;
-  --st-side-glass:color-mix(in srgb,#0c0d20 80%,transparent);
-  --st-bg:#090a14;
-  --st-surface:#11132a;
-  --st-surface-2:#171a34;
-  --st-surface-3:#1e2240;
-  --st-line:#252a4a;
-  --st-line-strong:#323865;
-  --st-card:#11132a;
-  --st-inset:#0c0e20;
-  --st-hair:#232847;
-  --st-fill:#1b1e3a;
-  --st-fill-hover:#242849;
-  --st-seg-on:#2e2c5e;
-  --st-ink:#eceefe;
-  --st-ink-soft:#c3c7e6;
-  --st-ink-muted:#8a8fb4;
-  --st-code-bg:#07080f; --st-code-head:#0f1122;
-  --st-shadow-pop:0 0 0 1px #323865,0 22px 60px rgba(0,0,0,.6);
-  --st-glass-bg:rgba(30,34,64,.42); --st-glass-bar:rgba(9,10,20,.74);
-  --st-bg-glow-1:rgba(124,108,255,.16); --st-bg-glow-2:rgba(14,165,233,.10);
-}
-:root[data-scheme="violet"][data-theme="light"]{
-  --st-side:#eeeef8;
-  --st-side-glass:color-mix(in srgb,#eeeef8 80%,transparent);
-  --st-bg:#f4f4fa;
-  --st-surface:#ffffff;
-  --st-surface-2:#f0f0f8;
-  --st-surface-3:#e8e8f4;
-  --st-line:#e0e1ef;
-  --st-line-strong:#cfd1e6;
-  --st-card:#ffffff;
-  --st-inset:#f4f4fa;
-  --st-hair:#e6e7f2;
-  --st-fill:#ebebf5;
-  --st-fill-hover:#e0e0ee;
-  --st-ink:#14152b;
-  --st-ink-soft:#33365a;
-  --st-ink-muted:#62668a;
-  --st-glass-bar:rgba(244,244,250,.76);
-  --st-bg-glow-1:rgba(109,92,246,.10); --st-bg-glow-2:rgba(14,165,233,.08);
-}
-:root[data-scheme="violet"] body{
-  background:radial-gradient(900px 600px at 0% -10%,var(--st-bg-glow-1),transparent 60%),
-             radial-gradient(800px 600px at 110% 110%,var(--st-bg-glow-2),transparent 60%),var(--st-bg);
-  background-attachment:fixed;
-}
-:root[data-scheme="violet"] .shell > .chat, :root[data-scheme="violet"] .shell > .mon{ background:transparent; }

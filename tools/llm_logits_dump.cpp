@@ -1,12 +1,12 @@
 // tools/llm_logits_dump.cpp - teacher-forced logits from upstream llama.cpp, for the second-oracle
-// diff (REPORT-GLM5-FLASH.md §12.1/§12.2): load ANY llama.cpp GGUF, decode explicit token ids with
+// diff: load ANY llama.cpp GGUF, decode explicit token ids with
 // logits enabled at every position, and dump (n_tokens, n_vocab) float32 row-major plus the
 // per-position argmax to stdout.  CPU-only by default (n_gpu_layers=0).
 //
 //   llm_logits_dump [options] <model.gguf> <out.bin> <token> [<token>...]
 //   llm_logits_dump [options] <model.gguf> <out.bin> @<tokens.txt>     (whitespace-separated ids)
 //
-// Options (Project glm-dsa B7.3: the GLM-5.3 744B oracle on 3x V100 + CPU experts):
+// Options:
 //   --ngl N             layers stored in VRAM (default 0: the CPU backend is the second oracle; -1 = all)
 //   --ot PATTERN=BUFT   tensor buffer override, repeatable or comma-separated, as llama.cpp's -ot (exps=CPU)
 //   --ubatch N          tokens per llama_decode (default 1: one token per call, the original behaviour)
@@ -16,16 +16,14 @@
 //   --split-mode layer|none   (default layer)    --ts a,b,c  tensor split    --main-gpu N
 // LLM_CB_DIR=<dir> dumps every named graph node (the seams) of the LAST decode call; LLM_CB_APPEND=1
 // appends each call's data instead, so a per-token run (--ubatch 1) keeps every position.
-// LLM_CB_ONLY=<list> (glm-dsa B7.6) keeps only these seams: comma-separated names ("top_k") or exact node names
-// ("top_k-26"), the engine's GLM_CB_ONLY syntax (src/core/glm_cb_dump.hpp); an appended 8K run of every seam is
-// hundreds of GB.  A node name cb'd twice in one graph (indexer_q, ...) appends twice per call: filter it out.
+// LLM_CB_ONLY=<list> keeps only these seams: comma-separated names ("top_k") or exact node names ("top_k-26"); an
+// appended 8K run of every seam is hundreds of GB.  A node name cb'd twice in one graph (indexer_q, ...) appends twice per call: filter it out.
 // LLM_CB_PAD=<n> (with LLM_CB_APPEND) pads every int32 row (top_k: min(n_kv, 2048) cells per token) with -1 to n
 // cells, so the rows of calls with a smaller KV view stay aligned (one row per position).
 //
 // Built out-of-tree against a llama.cpp build:
 //   g++ -O2 -std=c++17 -I <llama.cpp>/include -I <llama.cpp>/ggml/include llm_logits_dump.cpp -o llm_logits_dump \
 //       -L <build>/bin -L <build>/src -llama -L <build>/ggml/src -lggml -lggml-base -lggml-cpu -lm -pthread
-// (tools/strata/llama_to_score_ref.py turns <out.bin> into the engine's MAYA_GLM_SCORE reference files.)
 #include "llama.h"
 
 #include <algorithm>
@@ -39,13 +37,13 @@
 #include <vector>
 
 // cb_eval: dump every NAMED node's data (the graph's cb() seams) to <dir>/<name>.bin so the
-// per-layer diff against ref/glm.py's dumps can bisect to the first divergent seam.  Non-contiguous
+// per-layer diff against the engine's dumps can bisect to the first divergent seam.  Non-contiguous
 // tensors are gathered element-wise by their strides (a raw memcpy of t->data would be wrong); a
 // tensor in device memory is first copied to the host whole (ggml_backend_tensor_get).
 static std::string g_cb_dir;
 static bool g_cb_append = false;
-static std::string g_cb_only;   // LLM_CB_ONLY (glm-dsa B7.6)
-static int64_t g_cb_pad = 0;     // LLM_CB_PAD=<n> (glm-dsa B7.6): int32 rows (ne[0]) padded with -1 to n when appending
+static std::string g_cb_only;   // LLM_CB_ONLY
+static int64_t g_cb_pad = 0;     // LLM_CB_PAD=<n>: int32 rows (ne[0]) padded with -1 to n when appending
 static bool cb_wanted(const char* name) {
     if (g_cb_only.empty()) return true;
     const std::string n = name;
@@ -98,7 +96,7 @@ static bool eval_cb(struct ggml_tensor* t, bool ask, void*) {
     }
     std::FILE* f = std::fopen(path, g_cb_append ? "ab" : "wb");
     if (!f) return true;
-    if (g_cb_append && g_cb_pad > t->ne[0] && t->type == GGML_TYPE_I32) {   // glm-dsa B7.6: fixed-width id rows
+    if (g_cb_append && g_cb_pad > t->ne[0] && t->type == GGML_TYPE_I32) {   // fixed-width id rows
         std::vector<int32_t> ids((size_t) n);
         gather_strided(base, t, (float*) ids.data());   // 4-byte copies: the int32 bits pass through unchanged
         std::vector<int32_t> row((size_t) g_cb_pad, -1);
@@ -268,11 +266,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // --ubatch 1 (default): ONE token per llama_decode call.  The single-ubatch variant aborts inside
-    // llama.cpp's graph_reserve (ggml_set_rows shape assert under resolve_fused_ops) at 272aad8b for the
-    // Flash model; streaming is also the mode the glm-dsa runner is verified in, so per-token is the
-    // comparison that matters.  --ubatch N > 1 runs llama.cpp's batched prompt path (N tokens per call,
-    // logits at every position), which is what a fast 2K-token GLM-5.3 reference dump on CUDA needs.
+    // --ubatch 1 (default): ONE token per llama_decode call - streaming, the mode the engine decodes in, so
+    // per-token is the comparison that matters.  --ubatch N > 1 runs llama.cpp's batched prompt path (N tokens
+    // per call, logits at every position), which is what a fast long reference dump on CUDA needs.
     std::FILE* out = std::fopen(out_path, "wb");
     if (!out) {
         std::fprintf(stderr, "llm_logits_dump: cannot write %s\n", out_path);

@@ -78,7 +78,7 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 /// it, and taken back later at the SAME addresses: an address range reserved once and backed by 64 MiB pieces of
 /// physical memory through CUDA's virtual memory API (the runtime's driver entry points).  Unmapping a piece gives
 /// its memory back; mapping a new piece there makes the range whole again (its bytes must be written again), so
-/// every pointer into it and every captured graph stays valid.  HIP builds, and devices without that API: `open`
+/// every pointer into it and every captured graph stays valid.  Devices without that API: `open`
 /// fails and the caller keeps its plain allocation.
 class LendableArena {
 public:
@@ -221,11 +221,6 @@ private:
     std::string vmm_err_;
     bool want_lend_ = false;
     LendableArena arena_;                 ///< the slots' memory when it is lendable (not ok: one cudaMalloc)
-#if defined(STRATA_USE_HIP)
-    bool ensure_blocking_staging(std::size_t bytes, std::string& err);
-    uint8_t* blocking_staging_ = nullptr;
-    std::size_t blocking_staging_bytes_ = 0;
-#endif
     uint8_t* base_ = nullptr;
     std::vector<int32_t> residency_;   ///< [n_layers * n_expert] -> slot or kNotResident
     int64_t slots_ = 0;

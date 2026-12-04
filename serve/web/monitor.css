@@ -1,4 +1,4 @@
-/* Project Maya UI - the Monitor: the speed and what runs now, the experts' tiers, what fills each GPU, the hardware and
+/* Mantissa UI - the Monitor: the speed and what runs now, the experts' tiers, what fills each GPU, the hardware and
    the recent requests. */
 
 .mon__scroll { flex: 1; min-height: 0; overflow-y: auto; }
@@ -86,7 +86,7 @@
 .kv dt { color: var(--st-ink-muted); }
 .kv dd { margin: 0; font-weight: 600; text-align: right; }
 
-/* the context: what the conversation holds, of its size (GLM: KV streaming's VRAM window marked) */
+/* the context: what the conversation holds, of its size (KV streaming's VRAM window marked) */
 .ctx__nums { display: flex; align-items: baseline; gap: 6px 14px; flex-wrap: wrap; }
 .ctx__big { font-size: 30px; font-weight: 600; letter-spacing: -.02em; line-height: 1.15; }
 .ctx__big small { margin-left: 6px; font-size: var(--st-fs-base); font-weight: 500; letter-spacing: 0; color: var(--st-ink-muted); }

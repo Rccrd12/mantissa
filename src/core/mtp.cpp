@@ -184,7 +184,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // ---- the index and the dense weights
     {
         std::ifstream idx(rt_dir + "/dense.txt");
-        if (!idx) { err = "mtp: cannot open " + rt_dir + "/dense.txt (run tools/mtp_rt.py)"; return false; }
+        if (!idx) { err = "mtp: cannot open " + rt_dir + "/dense.txt (run tools/mtp_from_gguf.py)"; return false; }
         std::string line;
         while (std::getline(idx, line)) {
             if (line.empty()) continue;

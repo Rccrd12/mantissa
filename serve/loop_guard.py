@@ -1,7 +1,7 @@
 """serve/loop_guard.py - the loop guard: an answer that has fallen into a loop - the same block of tokens again and
-again until the token cap (a greedy MiniMax-M3.1 Maya-XS answer wrote one number sequence for 12K tokens) - is seen
-as it starts and broken.  It works on the token ids the server reads from the engine, so every engine (GLM,
-DeepSeek, MiniMax) gets it alike, in the thinking and in the answer.
+again until the token cap (a greedy answer once wrote one number sequence for 12K tokens) - is seen
+as it starts and broken.  It works on the token ids the server reads from the engine, so every engine
+gets it alike, in the thinking and in the answer.
 
     LoopDetector   the rolling check: is the tail of what was written exactly periodic - a block of P_MIN..P_MAX
                    tokens repeated back to back REPS_LONG times (REPS_SHORT for a block under SHORT_BELOW tokens),
@@ -21,12 +21,12 @@ DeepSeek, MiniMax) gets it alike, in the thinking and in the answer.
                    plan again is not one.
 
 Across turns, an agent can loop with every answer short and fine: it runs the same tool call, gets the same result
-and runs it again (GLM-5.3 ran two commands in turn 25 times over opencode, until the user wrote "stop repeating").
+and runs it again (a model ran two commands in turn 25 times over opencode, until the user wrote "stop repeating").
 
     tool_repeat      the request's own conversation: has the last tool call - its name, its arguments and its result
                      all the same - come TOOL_REPS times among the last TOOL_WINDOW calls since the user's last
                      message?  Then tool_note() follows that result as a message of its own, for the model to read before it
-                     answers (inside the tool's result GLM-5.3 ran the call a 4th time; as a message it moved on).
+                     answers (inside the tool's result the model ran the call a 4th time; as a message it moved on).
     stops_short      ... and the conversation repeats itself (collapse): the same model ended its turn with talk about
                      its loop, or with what it had already said, and the agent stopped there.  Such an answer - one
                      that says nothing new - goes on (KEEP_NOTE, answered, not thought about), at most KEEP_MAX times
@@ -233,14 +233,14 @@ class LoopGuard:
 
 
 # ------------------------------------------------------------------ never inside a tool call
-# A tool call is written as text between the family's markers - `<tool_call>` ... `</tool_call>` (GLM, and MiniMax with
-# its namespace in front), DeepSeek's `<｜DSML｜ calls>` ... `</｜DSML｜ calls>` - and calls that repeat (three alike in
+# A tool call is written as text between the template's markers - Qwen's `<tool_call>` ... `</tool_call>` - and calls
+# that repeat (three alike in
 # one reply: three files read, three commands run) are legitimate: dropping "the repeats" would cut a call in half and
 # hand the client broken JSON.  So a loop whose repeated tokens touch a tool call is never cut and never closes the
 # thinking; a loop inside one call's own text (a line written again and again) only gets the short repetition
 # penalty, once a call.  Outside tool calls nothing changes.
-_TOOL_OPEN = re.compile(r"<tool_call>|<｜DSML｜\s*(?:tool_)?calls[^>]*>")
-_TOOL_CLOSE = re.compile(r"</tool_call>|</｜DSML｜\s*(?:tool_)?calls\s*>")
+_TOOL_OPEN = re.compile(r"<tool_call>")
+_TOOL_CLOSE = re.compile(r"</tool_call>")
 _TAIL = 48              # the text kept to find a marker split across tokens
 
 
@@ -342,7 +342,7 @@ def _text(c) -> str:
 
 def go_on(m: dict) -> bool:
     """A user message that only says to go on ("continue", "proceed", "ok"): it says nothing new, so it does not
-    start the count over (a user's "continue" set GLM-5.3 off on the same loop again, twice)."""
+    start the count over (a user's "continue" set a model off on the same loop again, twice)."""
     return bool(GO_ON.fullmatch(_text(m.get("content"))))
 
 
@@ -532,7 +532,7 @@ class Collapse(NamedTuple):
 
 
 def _units(text, field: str) -> list[tuple[str, str]]:
-    """(piece, the separator after it): the reasoning by sentence and line (prose; GLM-5.3 also runs its sentences
+    """(piece, the separator after it): the reasoning by sentence and line (prose; a model may also run its sentences
     together, "Hmm - hmm.Now let me ..."), the answer's text by paragraph (it may hold code)."""
     if not isinstance(text, str):
         return []
@@ -621,7 +621,7 @@ def collapse(messages: list[dict]) -> Collapse | None:
     of its reasoning or text that it wrote before (an earlier message, or earlier in the same one) is left out, and
     a round whose calls and results all repeat earlier ones (or the round just before, but for numbers and garbled
     bytes) goes with its results and its thinking.  What the
-    model sees is then what it found, once - not dozens of copies of the same thoughts to go on from (GLM-5.3 had
+    model sees is then what it found, once - not dozens of copies of the same thoughts to go on from (a model had
     "Hmm - hold on: I realize something important." 543 times in an 88K prompt, 89% of its own text repeats).  Each
     message depends only on the ones before it, so the next request's prompt starts the same.  None: no loop,
     nothing to leave out, or a loop that began above COLLAPSE_MAX_CHARS of conversation (whose prompt must not
@@ -704,8 +704,7 @@ def answers_user(messages: list[dict]) -> bool:
     acknowledgements with tools offered and none called, "Affirmative. Loud and clear." to "can you hear me" was
     kept going, and the model answered the server's note where the user had asked nothing.)  A turn since the last
     answer that carries a tool result is a tool result, with text beside it or not: an Anthropic client's user turn
-    of tool_result blocks and text arrives as tool messages then a user message (DeepSeek's: one user message whose
-    content_blocks hold the tool_result blocks)."""
+    of tool_result blocks and text arrives as tool messages then a user message."""
     if not messages or messages[-1].get("role") != "user":
         return False
     for m in reversed(messages):
@@ -720,7 +719,7 @@ def answers_user(messages: list[dict]) -> bool:
 
 def stops_short(text: str, seen: set[str] = frozenset()) -> bool:
     """Does an answer that ends the turn (no tool call) in a conversation that repeats itself end it with nothing new:
-    talk about its loop, or what it already said (`seen`) - or nothing at all?  GLM-5.3 ended its turn with "OK -
+    talk about its loop, or what it already said (`seen`) - or nothing at all?  A model ended its turn with "OK -
     the loop guard is right. ... Break out: use what I have or answer the user." - and the agent stopped; then with
     its "What I actually know" list once more.  Anything new in the answer - a finding, an answer to the user, one
     line of it - may end the turn: "30.10.2026" said to a user who asked for the date is not nothing."""

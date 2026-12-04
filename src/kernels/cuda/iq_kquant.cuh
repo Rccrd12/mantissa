@@ -1,11 +1,9 @@
-// src/kernels/cuda/iq_kquant.cuh - glm-dsa B3.5 / B5.3: the K-quant formats (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K) for
-// iq_kernels.cu's native_expert_grouped, the slow path's (MAYA_GLM_SLOW) routed experts.  GLM-5.3 GGUFs keep
-// experts in K-quants, and so do the PACK / PACK9 presets and tools/iq_fixture.py's 12-type fixture; the grouped
-// kernel knew only Maya's i-quant set and stopped the process on Q2_K (the test PC's first GPU run, 2026-10-17).
+// src/kernels/cuda/iq_kquant.cuh - the K-quant formats (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K) for iq_kernels.cu's
+// native_expert_grouped: unsloth's Qwen4 GGUF keeps its experts in K-quants (Q4_K gate/up, Q5_K down), and so does
+// tools/iq_fixture.py's 12-type fixture.
 //
-// The dots are glm_fast.cu's dot_q2_K .. dot_q6_K, copied unchanged: llama.cpp's vec_dot_q{2,3,4,5,6}_K_q8_1 at the
-// MMVQ VDR (1, 1, 2, 2, 1; ggml/src/ggml-cuda/vecdotq.cuh at third_party/ggml/VERSION.txt, MIT), the arithmetic the
-// fast path's gf::mv runs on these types (glmd_mv_parity holds it to a double reference on the V100s).  `bq8_1` is
+// The dots are llama.cpp's vec_dot_q{2,3,4,5,6}_K_q8_1, copied unchanged at the MMVQ VDR (1, 1, 2, 2, 1;
+// ggml/src/ggml-cuda/vecdotq.cuh at third_party/ggml/VERSION.txt, MIT).  `bq8_1` is
 // the super-block's first q8_1 block (row_dot passes x + kbx * 8), and iqs = step * part, as in llama.cpp's mmvq.
 //
 // NO #include here: iq_kernels.cu includes this file INSIDE its anonymous namespace, after its llama.cpp helpers
@@ -128,7 +126,7 @@ __device__ __forceinline__ float vec_dot_q6_K_q8_1(const void* __restrict__ vbq,
     return __half2float(w->d) * sumf;
 }
 
-// qk = values per block, ipb = dot calls per block (qi / vdr), step = the iqs stride between calls (glm_fast.cu's F<>)
+// qk = values per block, ipb = dot calls per block (qi / vdr), step = the iqs stride between calls
 template<> struct Fmt<10> { static constexpr int qk = 256, ipb = 16, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_K_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<11> { static constexpr int qk = 256, ipb = 16, step = 1;

@@ -7,7 +7,7 @@
 #include "strata/kernels/cpu/iq_avx512_one.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/cpu/glm_lane_row4.hpp"   // glm-dsa B14.9: MAYA_GLM_LANE_ROW4 lane hooks
+#include "strata/kernels/cpu/lane_row4.hpp"   // MAYA_LANE_ROW4 lane hooks
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -104,13 +104,13 @@ bool rows_match_ggml(RowsFn fn, int type, std::initializer_list<int> nts = {2, 5
 
 RowsFn pick_rows(int type) {
     static const bool on = [] {
-        const char* v = std::getenv("MAYA_GLM_CPU_MT");
+        const char* v = std::getenv("MAYA_CPU_MT");
         return v == nullptr || std::atoi(v) != 0;
     }();
     if (!on) return nullptr;
     init_once();
     // AVX-512 where cpu_avx512_ok() (VNNI and VBMI: Ice Lake / Zen 4 and later, which run 512-bit integer code at
-    // full clock); on a Skylake-SP Xeon 6152 the AVX-2 rows were 7-13% faster (glm_cpu_bench, Maya-L, 2-16 tokens)
+    // full clock); on a Skylake-SP Xeon 6152 the AVX-2 rows were 7-13% faster (2-16 tokens)
     const bool avx512 = cpu_avx512_ok() && std::getenv("MAYA_NO_IQ512") == nullptr;
     const bool avx2 = cpu_avx2_ok() && std::getenv("MAYA_NO_IQ256") == nullptr;
     RowsFn fn = nullptr;
@@ -150,11 +150,11 @@ RowsFn exact_rows(int type) {
 // CPU, like ggml-cpu's own dot (it has no AVX-512 form for these). IQ1_M and IQ2_XS use the same exact AVX2 row backend
 // in both modes, their grid / scale / delta decode kept off the shuffle port (ggml's is bound by it on Broadwell). IQ2_XXS (Maya-S's gate/up) first tries the
 // AVX-512 rows of iq_avx512_one.cpp (VBMI + BMI2: the grid as 2-bit codes in registers, the signs by pdep), checked
-// the same way.  MAYA_GLM_CPU_1T=0 keeps ggml's dot, MAYA_NO_IQ512 the AVX-2 rows.
+// the same way.  MAYA_CPU_1T=0 keeps ggml's dot, MAYA_NO_IQ512 the AVX-2 rows.
 RowsFn pick_rows1(int type) {
     static const bool on = [] {
-        const char* mt = std::getenv("MAYA_GLM_CPU_MT");
-        const char* v = std::getenv("MAYA_GLM_CPU_1T");
+        const char* mt = std::getenv("MAYA_CPU_MT");
+        const char* v = std::getenv("MAYA_CPU_1T");
         return (mt == nullptr || std::atoi(mt) != 0) && (v == nullptr || std::atoi(v) != 0);
     }();
     if (!on) return nullptr;
@@ -374,7 +374,7 @@ void native_gu_rows_split(const NativeFmt& f, const uint8_t* gate_base, const ui
             return;
         }
     }
-    if (nt == 1 && lane_row4_gu(f, gate_base, up_base, act[0], ff[0], r0, r1, swiglu_limit)) return;   // glm-dsa: MAYA_GLM_LANE_ROW4
+    if (nt == 1 && lane_row4_gu(f, gate_base, up_base, act[0], ff[0], r0, r1, swiglu_limit)) return;   // MAYA_LANE_ROW4
     const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
     for (int r = r0; r < r1; ++r) {
         const uint8_t* gr = gate_base + (size_t) r * f.gu_row;
@@ -383,7 +383,7 @@ void native_gu_rows_split(const NativeFmt& f, const uint8_t* gate_base, const ui
             float g = 0.f, u = 0.f;
             dot(n, &g, 0, gr, 0, act[t], 0, 1);
             dot(n, &u, 0, ur, 0, act[t], 0, 1);
-            if (clamp) {   // GLM's clamped swiglu (glm_ffn's semantics), matching the device path
+            if (clamp) {   // a clamped swiglu, matching the device path
                 g = std::fmin(g, swiglu_limit);
                 u = std::fmin(std::fmax(u, -swiglu_limit), swiglu_limit);
             }
@@ -403,7 +403,7 @@ void native_down_rows_split(const NativeFmt& f, const uint8_t* down_base, const 
             return;
         }
     }
-    if (nt == 1 && lane_row4_down(f, down_base, hq[0], out[0], r0, r1)) return;   // glm-dsa B14.9: MAYA_GLM_LANE_ROW4
+    if (nt == 1 && lane_row4_down(f, down_base, hq[0], out[0], r0, r1)) return;   // MAYA_LANE_ROW4
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     const int n = (int) f.n_ff;
     for (int r = r0; r < r1; ++r) {

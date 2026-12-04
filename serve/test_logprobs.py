@@ -268,7 +268,7 @@ class Api(Http):
         self.assertIn("top_logprobs", out["error"]["message"])
         status, out = self.post("/v1/chat/completions", self.chat(logprobs=True, top_logprobs=30))
         self.assertEqual(status, 400)
-        # an engine that does not say INFO logprobs= (GLM's, MiniMax's): a 400, not an answer without them
+        # an engine that does not say INFO logprobs= : a 400, not an answer without them
         self.engine.info = {"logit_bias": 1}
         status, out = self.post("/v1/chat/completions", self.chat(logprobs=True))
         self.assertEqual(status, 400)

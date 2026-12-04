@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for testing. Numbers from cards we haven't measured (real 12 and 16 GB cards, desktop GPUs, AMD) help the most, and a slow result is as useful as a fast one.
+        Thanks for testing. Numbers from cards we haven't measured (real 12 and 16 GB cards, desktop GPUs) help the most, and a slow result is as useful as a fast one.
 
         **Windows installer or zip:** run `START-MAYA-IK2.bat --bench` and paste the contents of the `bench-result.txt` it writes into the first box below (it already holds the GPU, CPU, driver and the engine's lines).
 

@@ -28,9 +28,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <cublas_v2.h>
-#ifndef STRATA_USE_HIP
 #include <cuda.h>   // (the driver API: Vmm below)
-#endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -270,7 +268,7 @@ double h2d_gbps() {
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 // NVML, the driver's management library, loaded at run time (no link to it), kept open once asked: whether a monitor
-// is on the GPU, and how much of its memory every process together uses.  A host without it (AMD, no NVML) knows
+// is on the GPU, and how much of its memory every process together uses.  A host without it (no NVML) knows
 // neither.
 struct Nvml {
     using init_t = int (*)();                                // (nvmlReturn_t: 0 is NVML_SUCCESS)
@@ -693,23 +691,6 @@ T* dalloc(size_t n) {
 // (CUDA's virtual memory management, the driver's functions looked up at run time).  The expert cache's slots live in
 // such a range when the cache follows Windows' budget (IK2_VRAM_FOLLOW): the chunks past the slots still in use are
 // given back to the driver and mapped again later at the same addresses, so no pointer to a slot ever changes.
-#ifdef STRATA_USE_HIP
-// The AMD build has no driver entry points to look up: Vmm never opens there, so IK2_VRAM_FOLLOW and IK2_KV_GROW stay
-// off and the cache and the KV keep plain allocations, as before both existed.  Same members as CUDA's, for the callers.
-using CUdeviceptr = unsigned long long;
-using CUmemGenericAllocationHandle = unsigned long long;
-constexpr int CUDA_SUCCESS = 0;
-struct Vmm {
-    bool ok = false;
-    int dev = -1;
-    size_t gran = 0;
-    bool open(int) { return false; }
-    int reserve(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long) { return 1; }
-    int unreserve(CUdeviceptr, size_t) { return 1; }
-    bool map_chunk(CUdeviceptr, size_t, CUmemGenericAllocationHandle&) { return false; }
-    void unmap_chunk(CUdeviceptr, size_t, CUmemGenericAllocationHandle) {}
-};
-#else
 struct Vmm {
     decltype(&::cuMemGetAllocationGranularity) granularity = nullptr;
     decltype(&::cuMemAddressReserve) reserve = nullptr;
@@ -785,7 +766,6 @@ struct Vmm {
         if (unmap(at, bytes) != CUDA_SUCCESS || release(h) != CUDA_SUCCESS) die("VRAM: a chunk of the expert cache not given back");
     }
 };
-#endif
 Vmm g_vmm;
 
 // Y [T][N] (ldy) = X [T][K] FP16 . W [N][K]^T FP16, F32 sums
@@ -3988,7 +3968,7 @@ void kv_shrink_to(int rows) {
     note(m);
 }
 
-// ---- the on-demand image encoder (serve/server.py's Vision with lend / reclaim; the GLM engine's VLEND / VRECLAIM)
+// ---- the on-demand image encoder (serve/server.py's Vision with lend / reclaim)
 // maya-vision runs on the GPU only while it reads a request's pictures.  Before it starts (VLEND) the expert cache gives
 // the driver what the encoder needs beyond what the GPU has free - MAYA_GLM_VISION_LEND_MB, what the server measured,
 // and kVisMargin beside it - and does not grow while it runs; once it has ended (VRECLAIM) the cache takes those chunks
@@ -6406,7 +6386,6 @@ int main(int argc, char** argv) {
         setenv("CUDA_MODULE_LOADING", "EAGER", 0);
 #endif
     }
-#ifndef MAYA_USE_HIP
     // A kernel's local memory (its spilled registers, its stack) is otherwise given for its launch and taken back after
     // it, so a launch needs VRAM again every time: with the expert cache following the GPU's free memory and a 128K
     // context backed to its last row, a prompt's last pass found none ("ik2::k::decode_f16_q8: launch failed: out of
@@ -6415,11 +6394,7 @@ int main(int argc, char** argv) {
     {
         int nd = 0;
         if (cudaGetDeviceCount(&nd) == cudaSuccess)
-#ifndef STRATA_USE_HIP
             for (int d = 0; d < nd; ++d) cudaInitDevice(d, cudaDeviceLmemResizeToMax, 0);
-#else
-            (void) nd;   // (HIP has no cudaInitDevice; its local memory is not resized per launch)
-#endif
         cudaGetLastError();
     }
     // IK2_BALLAST_MIB (tests): that much of GPU 0's VRAM taken at the start and kept, so a big card acts as a smaller
@@ -6432,7 +6407,6 @@ int main(int argc, char** argv) {
         }
         std::printf("IK2_BALLAST_MIB: %s MiB of GPU 0 taken for the run\n", bm);
     }
-#endif
     std::string model, toks, dump, draft_path;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     int kv_chunk = 0;   // (the tokens a chunk the sliding layers' KV rings hold beside their window: chunk, or a lent one)

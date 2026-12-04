@@ -5,7 +5,7 @@ import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./p
 import {SPRITE, coarse, ctxfmt, esc, fmt, isPhone, modelName, timeStr, tokfmt} from "./lib.js";
 import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
 import {mcpOn} from "./server.js";
-import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, levelLeftAtDefault, newChat, painters,
+import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
         regenerate, removeAttachment, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
@@ -135,7 +135,7 @@ function answerHtml(m, streaming) {
     pos = at;
     out += toolHtml(t, k);
   });
-  return out + markdown(m.text.slice(pos));
+  return out + markdown(m.text.slice(pos), streaming);
 }
 
 // An answer: painted in place (it repaints up to every frame while it streams), not re-rendered by the page
@@ -294,18 +294,14 @@ function textWidth(t, el) {
 }
 
 // the thinking level: a thick bar hovering over the chat by the message box (above it; below it on a new chat's centred
-// one), one segment a level - the model's own: GLM's Off, Low, High and Max - and a pill on the one set (that one
+// one), one segment a level - the model's own - and a pill on the one set (that one
 // only: a fill up to it read as every level before it chosen too).  A tap, a click or a drag along it sets another (one
 // slider: the arrow keys, Home and End too).  On a phone it spans the message box.
 function ThinkingBar({bar, below}) {
   const level = thinkingOf(), pill = thinkPill(level), n = pill.n, li = pill.i;
   const titles = thinkTitles();
   const track = useRef(null), dragging = useRef(false);
-  // (GLM-5.3: a tap on the level already set picks it when it was only the default - a Max its user picks may think
-  //  longer, levelLeftAtDefault; every other model: as before)
-  const set = (i) => { const l = LEVELS[Math.min(n - 1, Math.max(0, i))]; if (l.id !== thinkingOf() || levelLeftAtDefault()) setThinking(l.id); };
-  const leftMax = level === "max" && levelLeftAtDefault();
-  const maxHint = leftMax ? ` (the default: tap it to let it think longer, up to ${fmt(S.health.thinking_budget_max)} tokens)` : "";
+  const set = (i) => { const l = LEVELS[Math.min(n - 1, Math.max(0, i))]; if (l.id !== thinkingOf()) setThinking(l.id); };
   const from = (x) => { const r = track.current.getBoundingClientRect(); return Math.floor(((x - r.left) / r.width) * n); };
   const down = (e) => { dragging.current = true; e.currentTarget.setPointerCapture(e.pointerId); set(from(e.clientX)); };
   const move = (e) => { if (dragging.current) set(from(e.clientX)); };
@@ -316,7 +312,7 @@ function ThinkingBar({bar, below}) {
     e.preventDefault();
     set(to);
   };
-  const cls = `think-bar${isPhone() ? "" : " think-bar--pop"}${below && !isPhone() ? " think-bar--below" : ""}${n > 5 ? " think-bar--many" : ""}`;
+  const cls = `think-bar${isPhone() ? "" : " think-bar--pop"}${below && !isPhone() ? " think-bar--below" : ""}`;
   return html`<div ref=${bar} class=${cls} style=${`--n:${n}`}>
     <div ref=${track} class="think-bar__track" role="slider" tabIndex="0" aria-label="Thinking level, for this chat" aria-valuemin="0"
       aria-valuemax=${n - 1} aria-valuenow=${li} aria-valuetext=${`${LEVELS[li].name}: ${LEVELS[li].desc}`}
@@ -324,7 +320,7 @@ function ThinkingBar({bar, below}) {
       onPointerDown=${down} onPointerMove=${move} onPointerUp=${up} onPointerCancel=${up} onKeyDown=${keys}>
       <span class="think-bar__fill"></span>
       ${LEVELS.map((l, i) => html`<span class=${`think-bar__seg${i === li ? " is-sel" : ""}`}
-        title=${titles[l.id] + (i === li ? maxHint : "")}>${l.name}</span>`)}
+        title=${titles[l.id]}>${l.name}</span>`)}
     </div>
   </div>`;
 }

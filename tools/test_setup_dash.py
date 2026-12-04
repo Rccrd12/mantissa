@@ -27,7 +27,7 @@ NOW = time.time()
 GPU = {"util": 41, "mem_used": 14 * 2**30, "mem_total": 16 * 2**30, "temp": 61, "power": 88.0, "power_limit": 180.0,
        "pcie_gen": 4, "pcie_gen_max": 5, "pcie_width": 8, "pcie_rx_mb": 3100.0}
 METRICS = {   # GET /metrics as the server sends it (serve/server.py, metrics) - two GPUs, an answer being written
-    "engine": {"model": "glm-5.3-flash", "max_context": 32768, "experts": 19456, "expert_slots": 5248, "ram_gb": 92.8},
+    "engine": {"model": "qwen4-35b-a3b", "engine_kind": "qwen", "max_context": 32768, "experts": 19456, "expert_slots": 5248, "ram_gb": 92.8},
     "live": {"state": "generating", "queued": 0, "phase": "answering", "prompt_tokens": 2048, "generated": 312,
              "max_tokens": 600, "elapsed_s": 11.0, "tok_s": 28.5, "prefill_tok_s_mean": 410.0},
     "tiers": {"now": {"tok_s": 28.4, "ms_tok": 35.1, "vram_hit": 0.912, "ram_fetch": 0.62, "disk": 0.08,
@@ -71,25 +71,22 @@ class Boxes(unittest.TestCase):
 
     def test_where_the_experts_live(self):
         out = text(D.tiers(METRICS, 56))
-        for want in ("VRAM", "5,210", "40.2 GB", "Pinned RAM", "11,850", "SSD only", "2,396", "From RAM", "0.62"):
+        for want in ("VRAM", "5,210", "40.2 GB", "Pinned RAM", "11,850", "SSD only", "2,396", "On the CPU", "0.62",
+                     "From the model file"):
             self.assertIn(want, out)
         self.assertIn("live · 19,456 routed experts", D.tiers_sub(METRICS).plain)
         self.assertIn("while it writes", text(D.tiers({"engine": {}}, 56)))    # (the mock engine: no tiers)
 
-    def test_hy4_its_cpu_lane_and_ngram_row(self):   # (maya-hy4: VRAM or the CPU lane from RAM, the n-gram table's read)
-        now = {"tok_s": 9.1, "ms_tok": 110.0, "vram_hit": 0.31, "cpu": 5.52, "engram_ms": 0.42, "time": time.time()}
-        m = {"engine": {"engine_kind": "hy4", "experts": "6144", "vram_slots": "1900"},   # (its INFO line: text)
-             "tiers": {"now": now, "history": {"cpu": [5.0, 5.52], "engram_ms": [0.4, 0.42]}}}
-        out = text(D.tiers(m, 120), 122)
-        for want in ("VRAM", "1,900", "RAM (run on the CPU)", "4,244", "On the CPU", "5.52", "N-gram memory", "0.42",
-                     D.TIPS["ds4_cpu"][0]):
-            self.assertIn(want, out)
-        for other in ("SSD", "Promoted", "From RAM", "Disk reads", "Pinned RAM"):   # (tiers the engine does not have)
-            self.assertNotIn(other, out)
-        calm = {**m, "tiers": {**m["tiers"], "now": {**now, "vram_hit": 0.9}}}
-        self.assertNotIn(D.TIPS["ds4_cpu"][0], text(D.tiers(calm, 120), 122))
+    def test_the_advice(self):   # (the CPU tip below half the experts in VRAM; "more RAM" only for SSD-only experts)
+        now = {**METRICS["tiers"]["now"], "vram_hit": 0.31, "disk": 0.0}
+        m = {**METRICS, "tiers": {**METRICS["tiers"], "now": now}}
+        self.assertIn(D.TIPS["cpu"][0], text(D.tiers(m, 120), 122))
+        reads = {**now, "vram_hit": 0.9, "disk": 8.2, "ram_used": 19456 - 5210}   # (file reads, every expert at home)
+        self.assertNotIn(D.TIPS["disk"][0], text(D.tiers({**m, "tiers": {**m["tiers"], "now": reads}}, 120), 122))
+        ssd = {**reads, "ram_used": 9000}
+        self.assertIn(D.TIPS["disk"][0], text(D.tiers({**m, "tiers": {**m["tiers"], "now": ssd}}, 120), 122))
 
-    def test_the_tiers_bar_fits_when_the_tiers_overlap(self):   # (Maya-L on 9 GPUs: 10,813 + 1,571 of 12,096)
+    def test_the_tiers_bar_fits_when_the_tiers_overlap(self):   # (9 GPUs: 10,813 + 1,571 of 12,096)
         now = {**METRICS["tiers"]["now"], "vram_used": 10813, "ram_used": 1571}
         m = {**METRICS, "engine": {**METRICS["engine"], "experts": 12096}, "tiers": {**METRICS["tiers"], "now": now}}
         for width in (103, 61, 42):
@@ -100,9 +97,9 @@ class Boxes(unittest.TestCase):
     def test_the_tiers_advice_fits_on_one_line(self):          # (a word of it on a line of its own: no more)
         m = {**METRICS, "tiers": {**METRICS["tiers"], "now": {**METRICS["tiers"]["now"], "vram_hit": 0.33,
                                                                  "ram_fetch": 19.8}}}
-        for width, said in ((120, 0), (92, 1), (42, 2), (30, 2)):
+        for width, said in ((120, 0), (80, 1), (42, 2), (30, 2)):
             out = text(D.tiers(m, width), width + 2).rstrip("\n").split("\n")
-            tip = D.TIPS["ram"][said]
+            tip = D.TIPS["cpu"][said]
             self.assertTrue(out[-1].strip() == tip if len(tip) <= width else out[-1].strip().endswith("…"), out[-1])
             self.assertIn(out[-1].strip()[:20], tip)
 
@@ -164,7 +161,7 @@ class Boxes(unittest.TestCase):
 class Screen(unittest.IsolatedAsyncioTestCase):
     async def test_maya_running_shows_the_dashboard_and_tab_its_log(self):
         server = "import time\nprint('ready: http://127.0.0.1:9/v1')\nprint('[strata] a log line')\ntime.sleep(30)"
-        info = {"model": "glm-5.3-flash", "quant": "Maya-L", "context": "32768", "dashboard": "http://127.0.0.1:9/",
+        info = {"model": "qwen4-35b-a3b", "quant": "Qwen4-35B-A3B-UD-Q4_K_S", "context": "32768", "dashboard": "http://127.0.0.1:9/",
                 "api": "http://127.0.0.1:9/v1", "log": None, "key": ""}
         with tempfile.TemporaryDirectory() as d:
             bridge = Bridge(Path(d) / "setup.log")
@@ -208,7 +205,7 @@ class IdleScreen(unittest.IsolatedAsyncioTestCase):
 
     async def test_ready_and_quiet_slows_the_timers_and_lays_out_rarely(self):
         server = "import time\nprint('ready: http://127.0.0.1:9/v1')\ntime.sleep(60)"
-        info = {"model": "glm-5.3-flash", "quant": "Maya-L", "context": "32768", "dashboard": "http://127.0.0.1:9/",
+        info = {"model": "qwen4-35b-a3b", "quant": "Qwen4-35B-A3B-UD-Q4_K_S", "context": "32768", "dashboard": "http://127.0.0.1:9/",
                 "api": "http://127.0.0.1:9/v1", "log": None, "key": ""}
         with tempfile.TemporaryDirectory() as d:
             bridge = Bridge(Path(d) / "setup.log")
@@ -259,54 +256,16 @@ class IdleScreen(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipIf(T is None, "Textual is not installed (./maya.sh --setup installs it)")
 class Loading(unittest.TestCase):
-    """The model's start in the loading box: the engine log's warm-up of each GPU's experts as one share (by GB; the
-    GPUs not started yet count as the mean), from where the log stood when the start began."""
+    """The model's start in the loading box: the time it has taken (the engines print no share of their start)."""
 
-    def watch(self, lines, gpus=(3, 0, 1), vram=None):
-        log = Path(tempfile.mkdtemp()) / "maya-maya-l.log"
-        log.write_text("glm fast: CUDA0 warming the expert tiers 100% (25.0 of 25.0 GB, 50 s)\n")   # an earlier start's
-        w = D.LoadWatch(str(log), list(gpus), vram)
-        with open(log, "a", encoding="utf-8") as f:
-            f.write("".join(line + "\n" for line in lines))
-        w.read()
-        return w
-
-    def test_the_share_across_the_gpus(self):
-        self.assertEqual(self.watch([]).fraction(), 0.0)          # (the earlier start's 100% does not count)
-        w = self.watch(["glm fast: CUDA0 warming the expert tiers 50% (10.0 of 20.0 GB, 9 s)"])
-        self.assertAlmostEqual(w.fraction(), 10 / 60)              # 20 GB known; the other two: 20 each
-        w = self.watch(["glm fast: CUDA0 tiers warm: 2016 experts (20.0 GB) in 50 s (0.50 GB/s)",
-                        "glm fast: CUDA1 warming the expert tiers 50% (5.0 of 10.0 GB, 4 s)"])
-        self.assertAlmostEqual(w.fraction(), 25 / 45)              # 20 + 5 of 20 + 10 + the mean, 15
+    def test_the_time_so_far(self):
+        w = D.LoadWatch(None, [0])
+        self.assertIsNone(w.fraction())
         out = text(D.loading(w, 60))
-        for want in ("25.0 of about 45 GB of experts warm", "Warming the experts on GPU 0 (part 2 of 3)", "GPU 3",
-                     "✓ 20.0 GB", "5.0 of 10.0 GB", "waiting"):
+        for want in ("Starting the engine", "so far"):
             self.assertIn(want, out)
-        w.reset()                                                   # (a reload: from 0% again)
-        self.assertEqual(w.fraction(), 0.0)
-
-    def test_a_gpu_not_started_yet_counts_by_its_vram(self):  # (Maya-L on the 3090 + 8x 16 GB: 148.3 GB, never 225)
-        gpus, vram = [3, 0, 1, 2, 4, 5, 6, 7, 8], {3: 24.0, **{g: 16.0 for g in (0, 1, 2, 4, 5, 6, 7, 8)}}
-        w = self.watch(["glm fast: CUDA0 tiers warm: 2016 experts (25.0 GB) in 50 s (0.50 GB/s)"], gpus, vram)
-        total, known = w.total()
-        self.assertAlmostEqual(total, 25 + 8 * 16 * 25 / 24)       # the 3090's 25 GB per its 24 GB, on each 16 GB
-        self.assertFalse(known)
-        self.assertIn("25.0 of about 158 GB of experts warm", text(D.loading(w, 60)))
-        sizes = (25.0, 13.4, 13.4, 16.8, 13.4, 16.8, 13.4, 16.8, 19.3)
-        w = self.watch([f"glm fast: CUDA{k} tiers warm: 1152 experts ({gb} GB) in 30 s (0.45 GB/s)"
-                        for k, gb in enumerate(sizes)], gpus, vram)
-        self.assertAlmostEqual(w.total()[0], 148.3)
-        self.assertTrue(w.total()[1])
-        self.assertIn("148.3 of 148.3 GB of experts warm", text(D.loading(w, 60)))   # (all known: no "about")
-
-    def test_before_the_warm_up_after_it_and_without_a_log(self):
-        self.assertIn("Reading the model's weights", text(D.loading(self.watch([]), 60)))
-        w = self.watch([f"glm fast: CUDA{k} tiers warm: 1152 experts (13.4 GB) in 30 s (0.45 GB/s)" for k in range(3)])
-        self.assertEqual(w.fraction(), 1.0)
-        self.assertIn("almost ready", text(D.loading(w, 60)))
-        blind = D.LoadWatch(None, [0])
-        self.assertIsNone(blind.fraction())
-        self.assertIn("so far", text(D.loading(blind, 60)))
+        w.reset()
+        self.assertLess(time.monotonic() - w.t0, 5)
 
 
 @unittest.skipIf(T is None, "Textual is not installed (./maya.sh --setup installs it)")
@@ -341,7 +300,7 @@ class Start(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_loading_box_until_ready_and_a_failure_on_the_log_page(self):
         server = "import sys, time\ntime.sleep(1.5)\nprint('ready: http://127.0.0.1:9/v1')\ntime.sleep(2)\nsys.exit(3)"
-        info = {"model": "glm-5.3-flash", "dashboard": "http://127.0.0.1:9/", "api": "http://127.0.0.1:9/v1",
+        info = {"model": "qwen4-35b-a3b", "dashboard": "http://127.0.0.1:9/", "api": "http://127.0.0.1:9/v1",
                 "log": None, "key": "", "gpus": [0]}
 
         def body():
@@ -382,7 +341,7 @@ class Start(unittest.IsolatedAsyncioTestCase):
 
             def serve(cmd, env, info):
                 with open(log, "a") as f:
-                    f.write("glm fast: CUDA8 tiers warm: 1440 experts (19.3 GB)\n"
+                    f.write("maya serve: loading the experts\n"
                             "strata generate: pack: out of memory\n")
                 return 1
             failed = []
@@ -404,7 +363,7 @@ class Start(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_maya_s_tabs_and_starting_maya_before_it_runs(self):
         server = "import time\nprint('ready: http://127.0.0.1:9/v1')\ntime.sleep(30)"
-        info = {"model": "glm-5.3-flash", "quant": "Maya-L", "context": "32768", "dashboard": "http://127.0.0.1:9/",
+        info = {"model": "qwen4-35b-a3b", "quant": "Qwen4-35B-A3B-UD-Q4_K_S", "context": "32768", "dashboard": "http://127.0.0.1:9/",
                 "api": "http://127.0.0.1:9/v1", "log": None, "key": ""}
 
         def body():

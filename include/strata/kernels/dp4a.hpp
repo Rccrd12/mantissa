@@ -1,7 +1,7 @@
 // include/strata/kernels/dp4a.hpp - __dp4a for Pascal's sm_60 (Tesla P100, GP100), which has no such instruction.
 //
-// The decode's GEMVs (glm_fast.cu, native_mmvq.cu, s2_expert_grouped.cu, iq_kernels.cu's ggml_cuda_dp4a) and the EXL3
-// kernels (exl3.cu, exl3_legacy.cu) call __dp4a, the byte-wise dot product of compute capability 6.1 and newer.  CUDA
+// The decode's GEMVs (native_mmvq.cu, s2_expert_grouped.cu, iq_kernels.cu's ggml_cuda_dp4a) call __dp4a, the byte-wise
+// dot product of compute capability 6.1 and newer.  CUDA
 // declares no __dp4a for sm_60, so a build for a P100 stopped in those six files ("identifier __dp4a is undefined").
 // Below __CUDA_ARCH__ 610 this header defines __dp4a by name as an overload set that mirrors CUDA's two integer forms -
 // signed bytes into int (four PTX vmad.s32.s32.s32 with byte selectors), unsigned bytes into unsigned (four
@@ -10,8 +10,8 @@
 // both forms against the byte-wise definition.  On a P100 four vmad are also the fastest int8 dot product we found
 // (~2.1x the byte loop in isolation).
 //
-// Include it after cuda_runtime.h.  sm_61 and newer (a P40 keeps its hardware dp4a) and HIP take nothing from it:
-// there __CUDA_ARCH__ is 610 or more, or undefined, and __dp4a is the toolkit's (hip_compat's on HIP).
+// Include it after cuda_runtime.h.  sm_61 and newer take nothing from it: there __CUDA_ARCH__ is 610 or more, or
+// undefined, and __dp4a is the toolkit's.
 #pragma once
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610

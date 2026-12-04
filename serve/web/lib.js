@@ -2,8 +2,6 @@
 // settings, IndexedDB for the chats), the server's address and key, the clipboard and file downloads.
 
 export const SPRITE = "web/sprite.svg";
-// where Maya can be supported (GitHub Sponsors): a heart by the model's name, beside an update, and on About - never a popup
-export const SUPPORT_URL = "https://github.com/sponsors/mw00";
 
 export const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 export const fmt = (n, d = 0) => (n == null || Number.isNaN(n) ? "–"
@@ -25,7 +23,7 @@ export function ago(s) {
 export const timeStr = (t) => new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
 export const rate = (mb) => (mb == null ? "–" : mb >= 1000 ? `${fmt(mb / 1024, 1)} GB/s` : `${fmt(mb, mb < 10 ? 1 : 0)} MB/s`);
 
-// settings in localStorage ("maya.<key>", JSON); the names of releases before Maya ("strata.<key>") are still read
+// settings in localStorage ("maya.<key>", JSON); the names of releases before Mantissa ("strata.<key>") are still read
 export const store = {
   get(k, d) {
     try {
@@ -127,25 +125,20 @@ export function relTime(t) {
 }
 
 // the model family's logo (web/logo-*.svg: lobe-icons' marks, MIT) and its name as people write it:
-// "glm-5.3-flash" -> "GLM 5.3 Flash", "deepseek-v4.1-flash" -> "DeepSeek V4.1 Flash", "qwen3.8-flash-next" -> "Qwen3.8 Flash Next"
-// (CYBER-FROST-3.8-PS, a Qwen3.8-Flash-Next fine-tune: Qwen's mark, its own name as its card writes it)
-const MODEL_LOGOS = [[/glm/i, "glm", true], [/deepseek/i, "deepseek"], [/minimax/i, "minimax"], [/qwen|cyber-frost/i, "qwen"],
-                     [/hy4/i, "hy4"]];
+// "qwen4-35b-a3b" -> "Qwen4 35B A3B", "inkling-2" -> "Inkling 2"
+const MODEL_LOGOS = [[/qwen/i, "qwen"]];
 export function modelLogo(name) {
   const m = MODEL_LOGOS.find(([re]) => re.test(name || ""));
   return m ? {src: `web/logo-${m[1]}.svg`, mono: !!m[2]} : null;
 }
-const NAME_WORDS = {glm: "GLM", deepseek: "DeepSeek", minimax: "MiniMax", qwen: "Qwen", hy4: "Hy4"};
-// short: the form for a tight place (the chat header's button) - "Qwen-3.8-Flash-Next" for the CYBER-FROST fine-tune, whose full
-// name is "Qwen-3.8-Flash-Next (CYBER-FROST)" (its id, "cyber-frost-3.8-ps", is what the API reports and stays)
-export function modelName(id, short) {
-  const cf = String(id || "").match(/^cyber-frost-([\d.]+)/i);
-  if (cf) return `Qwen-${cf[1]}-Flash-Next${short ? "" : " (CYBER-FROST)"}`;
+const NAME_WORDS = {qwen: "Qwen"};
+// (callers may pass a second "short" flag: the same name for these models)
+export function modelName(id) {
   return String(id || "").split(/[-_\s]+/).filter(Boolean).map((w) => {
     const lw = w.toLowerCase(), m = lw.match(/^([a-z]+)(\d.*)$/);
     if (NAME_WORDS[lw]) return NAME_WORDS[lw];
-    if (m && NAME_WORDS[m[1]]) return NAME_WORDS[m[1]] + m[2];   // (a brand with its version: qwen3.8)
-    if (/^[a-z]\d/.test(lw)) return lw.toUpperCase();             // (a version: v4.1, m3.1)
+    if (m && NAME_WORDS[m[1]]) return NAME_WORDS[m[1]] + m[2];   // (a brand with its version: qwen4)
+    if (/^[a-z0-9]*\d[a-z]$|^[a-z]\d/.test(lw)) return lw.toUpperCase();   // (a size or a version: 35b, a3b, v4.1)
     return lw.charAt(0).toUpperCase() + lw.slice(1);
   }).join(" ");
 }

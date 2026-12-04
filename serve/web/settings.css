@@ -1,4 +1,4 @@
-/* Project Maya UI - the Settings dialog: its pages in groups on the left (General, Integrations, Usage, Privacy, About), the
+/* Mantissa UI - the Settings dialog: its pages in groups on the left (General, Integrations, Usage, Privacy, About), the
    open one on the right as inset groups of rows - fills, not outlines (on a phone: full screen, the list of pages first,
    each page with a way back). */
 
@@ -33,9 +33,6 @@
 .set-saved__say { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .set-body h3 { margin: 0; font-size: var(--st-fs-xl); font-weight: 600; letter-spacing: -.01em; line-height: 1.25; }
 .set-intro { margin: 0; font-size: var(--st-fs-md); line-height: 1.45; color: var(--st-ink-muted); }
-/* supporting Maya: one warm line on About; under an update its own violet-tinted row, a little larger */
-.set-support { margin: 0; font-size: var(--st-fs-sm); line-height: 1.5; color: var(--st-ink-muted); }
-.set-support .support-link { display: inline; font-weight: 700; color: var(--st-accent-text); }   /* (the violet accent, both themes) */
 .set-note { margin: 0; padding: 12px 14px; border-radius: var(--st-r-md); background: var(--st-card); font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
 
 /* an inset group: a fill with rounded corners, its rows split by a hairline; a caption above it, a note under it */
@@ -138,10 +135,6 @@
   /* the choices (Theme, Presets, Thinking ...) across the whole width, their buttons equal */
   .set-row__ctl > .seg { display: flex; width: 100%; }
   .set-row__ctl > .seg button { flex: 1 1 0; min-width: 0; padding: 0 6px; }
-  /* (MiniMax's seven thinking levels: Off and Auto on the first row, its five efforts on the second - no holes) */
-  .set-row__ctl > .seg--many { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); width: 100%; }
-  .set-row__ctl > .seg--many button { grid-column: span 2; padding: 0 2px; }
-  .set-row__ctl > .seg--many button:nth-child(-n+2) { grid-column: span 5; }
   .set-slider { grid-template-columns: minmax(0, 1fr) 56px; }
   .set-slider label { grid-column: 1 / -1; }
   .set-pair, .set-pair--3 { grid-template-columns: minmax(0, 1fr); }

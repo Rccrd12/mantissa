@@ -30,29 +30,14 @@ DIGITS = {"0": (0x3E, 0x63, 0x73, 0x7B, 0x6F, 0x67, 0x3E, 0x00), "1": (0x0C, 0x0
           ".": (0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00), "-": (0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x00),
           "%": (0x00, 0x63, 0x33, 0x18, 0x0C, 0x66, 0x63, 0x00)}
 BLOCKS = "▁▂▃▄▅▆▇█"
-TIERS = (("ram_fetch", "From RAM", INFO_TEXT, "/tok"), ("disk", "From SSD", WARN, "/tok"),
-         ("promo", "Promoted", ACCENT, "/tok"))   # per token
-# DeepSeek's (maya-ds4): experts the CPU lane computed, MB the storage read (Linux), the cache's moves, the n-gram
-# memory's (Engram) read time - each a token
-TIERS_DS4 = (("cpu", "On the CPU", INFO_TEXT, "/tok"), ("disk_mb", "Disk reads", WARN, " MB/tok"),
-             ("promo", "Promoted", ACCENT, "/tok"), ("engram_ms", "N-gram memory", ACCENT, " ms/tok"))
-# MiniMax's (maya-mm3): GLM's keys, but the experts VRAM does not hold are computed on the CPU from pinned RAM
-TIERS_MM3 = (("ram_fetch", "On the CPU", INFO_TEXT, "/tok"), ("disk", "From SSD", WARN, "/tok"),
-             ("promo", "Promoted", ACCENT, "/tok"))
-# Hy4-Flash's (maya-hy4): the experts VRAM does not hold are computed on the CPU from RAM, and its n-gram table's read
-# time (DeepSeek's key names; no RAM tier, no promotions)
-TIERS_HY4 = (("cpu", "On the CPU", INFO_TEXT, "/tok"), ("engram_ms", "N-gram memory", ACCENT, " ms/tok"))
+# the Qwen engine's STAT lines: the experts VRAM does not hold are computed on the CPU, from RAM or read from the model
+# file (page cache or SSD)
+TIERS = (("ram_fetch", "On the CPU", INFO_TEXT, "/tok"), ("disk", "From the model file", WARN, "/tok"))
 TIPS = {   # the Monitor's advice under the tiers, said shorter as the box narrows (one line: the longest that fits)
     "disk": ("Many experts are read from the SSD for every token: more RAM, a smaller model or a shorter context "
              "makes answers faster.", "Many experts come from the SSD: more RAM or a shorter context is faster.",
              "Experts come from the SSD: more RAM helps."),
-    "ram": ("Most misses come from RAM over PCIe: more VRAM (or a second GPU) keeps more experts on the card.",
-            "Most misses come from RAM: more VRAM keeps more experts on the GPU.",
-            "Misses come from RAM: more VRAM helps."),
-    "ds4_disk": ("Much of every token is read from the SSD: more RAM keeps more of the model's experts cached, and "
-                 "answers get faster.", "Much of every token comes from the SSD: more RAM is faster.",
-                 "Reads from the SSD: more RAM helps."),
-    "ds4_cpu": ("Most experts run on the CPU: more VRAM (or a second GPU) keeps more of them on the card.",
+    "cpu": ("Most experts run on the CPU: more VRAM (or a second GPU) keeps more of them on the card.",
                 "Most experts run on the CPU: more VRAM keeps more on the GPU.", "CPU-bound: more VRAM helps.")}
 FINISH = {"stop": ("Done", OK), "length": ("Max tokens", INK_SOFT), "cancel": ("Stopped", WARN),
           "disconnect": ("Closed", WARN), "error": ("Error", DANGER)}
@@ -192,57 +177,32 @@ def speed(m: dict, width: int):
 
 
 def tiers(m: dict, width: int):
-    """Where the experts live (the GLM engine's STAT lines): the bar, how many each tier holds, what a token takes
-    from RAM and the SSD - and the Monitor's advice when the numbers call for it."""
+    """Where the experts live (the Qwen engine's STAT lines): the bar, how many each tier holds, what a token takes
+    on the CPU and from the model file - and the Monitor's advice when the numbers call for it."""
     t, eng = m.get("tiers") or {}, m.get("engine") or {}
     n, h = t.get("now"), t.get("history") or {}
     if not n:
         return Text("The engine tells where its experts live while it writes an answer.", f"italic {MUTED}")
-    ds4 = eng.get("engine_kind") == "ds4"
-    hy4 = eng.get("engine_kind") == "hy4"
-    tier = ds4 and int(eng.get("ram_experts") or 0) > 0
-    if hy4:   # Hy4-Flash: the experts in VRAM (INFO vram_slots), the others in RAM for the CPU lane - none on the SSD
-        vu = int(eng.get("vram_slots") or 0)
-        total = max(1, int(eng.get("experts") or 0), vu)
-        ru, disk = total - vu, 0
-    elif ds4:   # DeepSeek: the VRAM slots, the RAM tier's (when on), the rest read in place from the model's files
-        vu = int(eng.get("expert_slots") or 0)
-        ru = int(eng.get("ram_experts") or 0) if tier else int(eng.get("cpu_experts") or 0)
-        disk = max(0, int(eng.get("cpu_experts") or 0) - ru) if tier else 0
-        total = max(1, vu + ru + disk)
-    else:
-        vu, ru = n.get("vram_used") or 0, n.get("ram_used") or 0
-        total = eng.get("experts") or max(1, vu + ru)
-        disk = max(0, total - vu - ru)
+    vu, ru = n.get("vram_used") or 0, n.get("ram_used") or 0
+    total = eng.get("experts") or max(1, vu + ru)
+    disk = max(0, total - vu - ru)
     whole = max(total, vu + ru)                         # (the RAM tier can hold experts VRAM has too: never wider)
     cols = [round(width * vu / whole)]
     cols.append(min(width - cols[0], round(width * ru / whole)))
     line = Text.assemble(gradient("█" * cols[0]), ("█" * cols[1], INFO_TEXT), ("█" * max(0, width - sum(cols)), WARN))
     legend = Table.grid(padding=(0, 1))
-    parts = ((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "RAM (run on the CPU)", ru, "")) if hy4 else \
-        (((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "Pinned RAM", ru, ""), (WARN, "SSD only", disk, "")) if tier else
-             ((ACCENT, "VRAM", vu, ""), (INFO_TEXT, "RAM cache / SSD (in place)", ru, ""))) if ds4 else \
-        ((ACCENT, "VRAM", vu, f" · {fmt(n.get('vram_gb'), 1)} GB"),
+    parts = ((ACCENT, "VRAM", vu, f" · {fmt(n.get('vram_gb'), 1)} GB"),
          (INFO_TEXT, "Pinned RAM", ru, f" · {fmt(n.get('ram_gb'), 1)} GB"), (WARN, "SSD only", disk, ""))
     for color, what, k, extra in parts:
         legend.add_row(Text("■", color), Text(what, MUTED), Text(fmt(k), f"bold {INK}"), Text("experts" + extra, MUTED))
     rows = Table.grid(padding=(0, 2))
-    mm3 = eng.get("engine_kind") in ("mm3", "qwen")   # (CYBER-FROST's Qwen path too: the CPU computes the others)
-    for key, name, color, unit in TIERS_HY4 if hy4 else TIERS_DS4 if ds4 else TIERS_MM3 if mm3 else TIERS:
+    for key, name, color, unit in TIERS:
         rows.add_row(Text(name, MUTED), Text.assemble((fmt(n.get(key), 2), f"bold {INK}"), (unit, MUTED)),
                      spark(h.get(key), max(8, width - 32), color=color))
     stale = time.time() - (n.get("time") or 0) > 30
-    if hy4:
-        tips = () if stale or (n.get("vram_hit") or 1) >= 0.5 else TIPS["ds4_cpu"]
-    elif ds4:
-        tips = () if stale else TIPS["ds4_disk"] if (n.get("disk_mb") or 0) >= 500 else \
-            TIPS["ds4_cpu"] if (n.get("vram_hit") or 1) < 0.5 else ()
-    elif mm3:
-        tips = () if stale else TIPS["disk"] if (n.get("disk") or 0) >= 3 else \
-            TIPS["ds4_cpu"] if (n.get("vram_hit") or 1) < 0.5 else ()
-    else:
-        tips = () if stale else TIPS["disk"] if (n.get("disk") or 0) >= 3 else \
-            TIPS["ram"] if (n.get("vram_hit") or 1) < 0.85 and (n.get("ram_fetch") or 0) >= 4 else ()
+    # (the "more RAM" advice only for experts on the SSD alone: file reads count while every expert has a home)
+    tips = () if stale else TIPS["disk"] if (n.get("disk") or 0) >= 3 and disk > 0 else \
+        TIPS["cpu"] if (n.get("vram_hit") or 1) < 0.5 else ()
     tip = next((t for t in tips if len(t) <= width), tips[-1] if tips else "")   # (one line: the longest that fits)
     return Group(line, legend, Text(""), rows,
                  *([Text(tip, f"italic {INK_SOFT}", no_wrap=True, overflow="ellipsis")] if tip else []))
@@ -373,37 +333,10 @@ def banners(m: dict, fails: int) -> Text:
 
 
 def loading(w: LoadWatch, width: int):
-    """The box while the model loads: the share in big, what the engine does now, the time, and each GPU's part."""
-    frac, took = w.fraction(), time.monotonic() - w.t0
-    n, parts = len(w.gpus), w.parts
-
-    def gpu(k):
-        return f"GPU {w.gpus[k]}" if k < n else f"part {k + 1}"
-    now = [k for k in sorted(parts) if parts[k][0] < parts[k][1]]   # (the GPU warming now; before it starts: the next)
-    if not parts:
-        what = "reading the model's weights"
-    elif len(parts) >= n and not now:
-        what = "the engine's last checks - almost ready"
-    else:
-        k = now[-1] if now else max(parts) + 1
-        what = f"warming the experts on {gpu(k)}" + (f" (part {k + 1} of {n})" if n > 1 else "")
-    left = f" · about {clock(took * (1 - frac) / frac)} left" if frac and 0.03 < frac < 1 and took > 10 else ""
-    warm, (total, known) = sum(done for done, _ in parts.values()), w.total()
-    of = f"{fmt(total, 1)}" if known else f"about {fmt(total)}"
-    side = [Text(f"{fmt(warm, 1)} of {of} GB of experts warm" if total else "Starting the engine",
-                 f"bold {INK}"), Text(what[:1].upper() + what[1:], INK_SOFT),
-            Text(f"{clock(took)} so far{left}", MUTED), Text("")]
-    if frac is None:                                    # (no engine log: the time only)
-        return Group(*side[:3])
-    lines = [Text.assemble(gradient(row, "bold"), "    ", s) for row, s in zip(big(f"{round(frac * 100)}%"), side)]
-    rows = Table.grid(padding=(0, 2))
-    for k in range(max(n, len(parts))):
-        done, whole = parts.get(k, (0.0, 0.0))
-        state = Text("waiting", FAINT) if k not in parts else \
-            Text.assemble(("✓ ", OK), (f"{fmt(whole, 1)} GB", INK)) if done >= whole else \
-            Text(f"{fmt(done, 1)} of {fmt(whole, 1)} GB", INK)
-        rows.add_row(Text(gpu(k), INK if k in parts else MUTED), bar(done / whole if whole else 0.0, 24), state)
-    return Group(*lines, Text(""), bar(frac, width), Text(""), rows, Text(""),
+    """The box while the model loads: the time it has taken so far."""
+    took = time.monotonic() - w.t0
+    return Group(Text("Starting the engine", f"bold {INK}"), Text("Reading the model's weights", INK_SOFT),
+                 Text(f"{clock(took)} so far", MUTED), Text(""),
                  Text("The engine reads the experts into RAM and VRAM: the PC can be slow until the model is ready.",
                       f"italic {MUTED}"))
 

@@ -463,7 +463,7 @@ const MmqPlan& mmq_plan() {
         for (int64_t l = 0; on && l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
             // (+ Q5_0 here only: unsloth's Qwen3.8 UD-IQ2_XS keeps blk.4's routed down experts in it; mmq::supported()
-            //  leaves it out, so the GLM / DeepSeek prompt paths take the same route as before for every pack)
+            //  leaves it out, so the prompt path takes the same route as before for every pack)
             const auto ok = [](int t) { return mmq::supported(t) || t == 6; };   // 6: GGML_TYPE_Q5_0
             if (!ok(gt) || !ok(dt)) { p.fallback = true; continue; }
             // a mixed layer (gate and up of two types: one MMQ product cannot read both) takes the FP16 route
@@ -483,9 +483,6 @@ const MmqPlan& mmq_plan() {
 // the activations stay FP16 (mixed_h, gathered by src; H reused as FP16), so Xq and Hq are not sized and H is a
 // view of xn16 (T * D uint16 >= T * 640).
 bool wmma_buffers() {
-#if defined(STRATA_USE_HIP)
-    return false;
-#else
     static const bool covered = [] {
         const char* e = std::getenv("MAYA_PF_WMMA");
         if (!e || std::atoi(e) == 0 || !mmq_plan().any || mmq_plan().fallback) return false;
@@ -510,7 +507,6 @@ bool wmma_buffers() {
         if (volta) std::fprintf(stderr, "prefill: Volta grouped-WMMA prompt experts on (CUDA%d)\n", device);
     }
     return volta;
-#endif
 }
 uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
     const MmqPlan& mp = mmq_plan();

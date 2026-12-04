@@ -1,7 +1,7 @@
 // serve/web/turbo.js - the Turbo button (Settings > Chat defaults, beside the model's parameters).  On: greedy decoding and
-// the fastest thinking level in this browser's settings, and - in the engine's run config, the same "settings saved, Maya
-// starts again" flow as the Models page - a 32K context (GLM, MiniMax), expert skipping and the fastest drafting where the
-// engine has them.  Off: every one of those back as it was.  The snapshot of the page's settings is kept here (localStorage);
+// the fastest thinking level in this browser's settings, and - in the engine's run config, the same "settings saved, Mantissa
+// starts again" flow as the Models page - one answer at a time and the fastest drafting (Qwen's MTP) where the engine has
+// them.  Off: every one of those back as it was.  The snapshot of the page's settings is kept here (localStorage);
 // the engine's is in the run config (serve/models.py).
 import {html} from "./preact.js";
 import {api, esc, store} from "./lib.js";
@@ -14,7 +14,7 @@ S.turbo = {on: false, engine: false, plan: {}, env: {}, restarts: false, busy: f
 export async function loadTurbo() {
   try {
     const t = await api("api/turbo");
-    S.turbo = {...S.turbo, hidden: false, ...t, busy: S.turbo.busy};   // (hidden: only while the server says so)
+    S.turbo = {...S.turbo, ...t, busy: S.turbo.busy};
   } catch (e) { S.turbo = {...S.turbo, unavailable: true}; }   // (an older server: no Turbo)
   emit();
   return S.turbo;
@@ -22,7 +22,7 @@ export async function loadTurbo() {
 
 const snapKey = () => `turbo_${prefsKey()}`;
 const WHAT = {context: (v) => `context ${Math.round(v / 1024)}K`, parallel: () => "one answer at a time",
-              draft: (v) => `${{dspark: "DSpark", mtp: "MTP", dflash2: "DFlash2"}[v] || v} drafting`, prompt_lookup: () => "prompt lookup"};
+              draft: (v) => `${{mtp: "MTP"}[v] || v} drafting`, prompt_lookup: () => "prompt lookup"};
 
 function engineLines(t) {
   const out = Object.entries(t.plan || {}).map(([k, v]) => (WHAT[k] ? WHAT[k](v.to) : `${k} ${v.to}`));
@@ -68,7 +68,7 @@ async function followRestart(on) {
   }
   S.turbo = {...S.turbo, busy: false, restarting: false};
   emit();
-  toast("error", "Maya is not back yet", "The terminal it runs in shows why. This page reconnects when it is.", 30000);
+  toast("error", "Mantissa is not back yet", "The terminal it runs in shows why. This page reconnects when it is.", 30000);
 }
 
 export async function setTurbo(on) {
@@ -79,7 +79,7 @@ export async function setTurbo(on) {
   if (on && t.engine && t.restarts && lines.length) {
     const ok = await confirmDialog("Switch Turbo on?",
       `<p>Greedy decoding, no thinking and the fastest settings the engine has: <b>${esc(lines.join(", "))}</b>.</p>` +
-      `<p>Maya starts again with them, which takes ${esc(loadTime())}. Switching Turbo off puts everything back as it is now.</p>` +
+      `<p>Mantissa starts again with them, which takes ${esc(loadTime())}. Switching Turbo off puts everything back as it is now.</p>` +
       "<ul><li>Your chats stay here; the next answer reads the chat again.</li>" +
       "<li>Apps using the API get a “try again” until it is back.</li></ul>", "Switch Turbo on");
     if (!ok) return;
@@ -94,7 +94,7 @@ export async function setTurbo(on) {
     emit();
     if (out.restarting_now) { followRestart(on); return; }
     toast("success", on ? "Turbo is on" : "Turbo is off",
-          out.changed ? "The engine settings apply from Maya's next start." : on ? "Greedy decoding and the fastest thinking." : "Your settings are back.", 4000);
+          out.changed ? "The engine settings apply from Mantissa's next start." : on ? "Greedy decoding and the fastest thinking." : "Your settings are back.", 4000);
   } catch (e) {
     if (on) leavePrefs();                                      // (the engine said no: nothing stays half on)
     S.turbo = {...S.turbo, busy: false};
@@ -106,9 +106,8 @@ export async function setTurbo(on) {
 // the button: a small flame that burns while Turbo is on (turbo.css)
 export function TurboButton() {
   const t = S.turbo;
-  if (t.unavailable || t.hidden) return null;   // (hidden: GLM-5.3 (744B), until Turbo's values are measured on it)
-  // (Hy4-Flash: its engine has no expert skipping and no drafting yet - Turbo is the request's half alone)
-  const tip = t.on ? `Turbo ON: trades quality for maximum speed (greedy decoding, no thinking${familyOf() === "hy4" ? "" : ", expert skipping, aggressive drafting"}). Click to put your settings back.`
+  if (t.unavailable) return null;
+  const tip = t.on ? `Turbo ON: trades quality for maximum speed (greedy decoding, no thinking${familyOf() === "qwen4" ? ", MTP drafting" : ", one answer at a time"}). Click to put your settings back.`
                    : "Turbo: trades quality for maximum speed, for benchmarks and playing with the engine. Your own settings come back when you switch it off.";
   return html`<button type="button" class=${`turbo${t.on ? " turbo--on" : ""}${t.busy ? " turbo--busy" : ""}`} aria-pressed=${t.on ? "true" : "false"}
       title=${tip} disabled=${t.busy} onClick=${() => setTurbo(!t.on)}>

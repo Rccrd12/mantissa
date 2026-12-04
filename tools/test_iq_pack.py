@@ -203,7 +203,7 @@ class CompatibilityTests(unittest.TestCase):
 
 
     def test_mixed_gate_up_types_get_a_gate_up_column(self):
-        # unsloth's Qwen3.8 UD-IQ1_S: blk.18 keeps gate IQ2_S, up IQ2_XXS.  That row's type column is
+        # a mixed quant can keep gate IQ2_S and up IQ2_XXS in one layer.  That row's type column is
         # "gate:up" and its blob/offsets use each role's own size; a same-type row stays as before.
         from gguf_reader import GGUFFile
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

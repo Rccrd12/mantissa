@@ -49,14 +49,14 @@ body:
   - type: input
     id: driver
     attributes:
-      label: NVIDIA driver or ROCm version
+      label: NVIDIA driver version
     validations:
       required: true
   - type: input
     id: model
     attributes:
       label: Model and quant
-      placeholder: GLM-5.3-Flash, Maya-S (or GLM-5.3, UD-IQ2_M)
+      placeholder: Inkling 2 Mini, UD-Q4_K_XL (or Qwen4-35B-A3B, UD-Q4_K_S)
     validations:
       required: true
   - type: input
@@ -67,7 +67,7 @@ body:
     id: command
     attributes:
       label: The command or config you used
-      description: For example `./maya.sh --setup --model glm-maya-s`, or the settings you changed.
+      description: For example `./maya.sh --setup --context 131072`, or the settings you changed.
       render: shell
   - type: textarea
     id: report

@@ -1,5 +1,5 @@
 // serve/web/models.js - the Models page: the models set up on this machine (the run configs the setup wrote, GET
-// /api/models), the running one marked; switching to another (POST /api/models/switch: Maya starts again with it);
+// /api/models), the running one marked; switching to another (POST /api/models/switch: Mantissa starts again with it);
 // each one's sheet - Overview (its facts), Engine (its engine settings: POST /api/models/settings, a dry run first for
 // the command they make; the running model's context size alone reloads in place, as Settings > Chat defaults does) and
 // Storage (what deleting it frees and what stays because another model uses it); deleting one (POST /api/models/delete:
@@ -10,7 +10,7 @@ import {api, ctxfmt, esc, fmt, isPhone, modelName, relTime} from "./lib.js";
 import {S, confirmDialog, copyText, emit, toast} from "./state.js";
 import {estimateTokens, newChat} from "./chats.js";
 import {setSide, showView} from "./sidebar.js";
-import {GLM_KV_BYTES, confirmContext, ctxHint, ctxStopsIn, loadCtxInfo} from "./server.js";
+import {confirmContext, ctxHint, ctxStopsIn, loadCtxInfo} from "./server.js";
 import {CtxSlider, Icon, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 
 // the page's own state (beside S: nothing else reads it but the model menu's count).  sheet: the model sheet open
@@ -57,10 +57,10 @@ function saidDeleted(x) {
                   folder: null, users: x.drafter_users || []};
 }
 
-// (m.shown: the server's own name for a model whose API id does not say it all - GLM-5.3 (744B); others: from the id)
+// (m.shown: the server's own name for a model whose API id does not say it all; others: from the id)
 const shownOf = (m) => m.shown || modelName(m.model);
 const titleOf = (m) => `${shownOf(m)} ${m.quant}`;
-const DRAFTS = {mtp: "MTP", dflash2: "DFlash2", dspark: "DSpark", dfly2: "DFly2", none: "off"};
+const DRAFTS = {mtp: "MTP", none: "off"};
 const size = (b) => (b >= 1e8 ? `${fmt(b / 1e9, b < 1e10 ? 1 : 0)} GB` : null);
 const setUpOn = (w) => {
   const d = w ? new Date(String(w).replace(" ", "T")) : null;
@@ -68,13 +68,8 @@ const setUpOn = (w) => {
 };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 // a GPU as the Monitor names it: "RTX 5060 Ti", not "NVIDIA GeForce RTX 5060 Ti"
-const shortGpu = (n) => (n || "").replace(/^NVIDIA /, "").replace(/^GeForce /, "").replace(/^AMD /, "").replace(/^Radeon /, "");
-// DeepSeek's --tp choices: 1, 2, the calibration's 4, 8 and 16 up to the GPUs picked, all of them as one group, and the
-// config's own (serve/models.py takes 1 up to the GPUs picked, 2 on one GPU)
-const tpChoices = (n, ...own) => [...new Set([1, 2, ...[4, 8, 16].filter((t) => t <= n), Math.max(1, n), ...own.map(Number)])]
-  .filter((t) => t >= 1).sort((a, b) => a - b);
-
-// ------------------------------------------------------------------ Maya starting again (a switch, or new settings)
+const shortGpu = (n) => (n || "").replace(/^NVIDIA /, "").replace(/^GeForce /, "");
+// ------------------------------------------------------------------ Mantissa starting again (a switch, or new settings)
 async function watchRestart(r) {
   MS.restart = r;
   emit();
@@ -88,14 +83,14 @@ async function watchRestart(r) {
     } catch (e) { h = null; }
     if (!h) { down = true; continue; }
     if (down && h.status === "ok") {                   // back: the page starts over with the model that runs now
-      toast("success", r.why === "switch" ? `${r.name} is running` : "Maya is back", "Reloading the page…", 3000);
+      toast("success", r.why === "switch" ? `${r.name} is running` : "Mantissa is back", "Reloading the page…", 3000);
       setTimeout(() => location.reload(), 900);
       return;
     }
   }
   MS.restart = null;
   emit();
-  toast("error", "Maya is not back yet", "The terminal it runs in shows why. This page reconnects when it is.", 30000);
+  toast("error", "Mantissa is not back yet", "The terminal it runs in shows why. This page reconnects when it is.", 30000);
 }
 
 async function switchTo(m) {
@@ -103,20 +98,20 @@ async function switchTo(m) {
   const restarts = MS.data.restarts;
   const ok = await confirmDialog(`Switch to ${titleOf(m)}?`,
     (restarts
-      ? `<p>Maya stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads <b>${esc(titleOf(m))}</b> from ` +
+      ? `<p>Mantissa stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads <b>${esc(titleOf(m))}</b> from ` +
         `<code>${esc(m.file)}</code>. That takes a few minutes.</p><ul>` +
         `<li>Your chats stay here. The chat settings start at ${esc(titleOf(m))}'s own standard parameters and thinking ` +
         "level: a model's are not another's.</li>" +
         `<li>Apps using the API get a “try again” until it is back, then the model name <code>${esc(m.model)}</code>.</li>` +
         (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>"
-      : `<p><b>${esc(titleOf(m))}</b> becomes the model Maya starts next. This server was not started by maya.sh or ` +
-        "START-MAYA.bat, so it cannot start again by itself: stop it and start Maya again.</p>"),
+      : `<p><b>${esc(titleOf(m))}</b> becomes the model Mantissa starts next. This server was not started by maya.sh or ` +
+        "START-MAYA.bat, so it cannot start again by itself: stop it and start Mantissa again.</p>"),
     restarts ? "Switch model" : "Start it next");
   if (!ok) return;
   try {
     const out = await api("api/models/switch", {method: "POST", body: {file: m.file}});
     if (!out.restarts) {
-      toast("success", "Saved as the next model", `${titleOf(m)} starts the next time Maya starts (./maya.sh or START-MAYA.bat).`, 8000);
+      toast("success", "Saved as the next model", `${titleOf(m)} starts the next time Mantissa starts (./maya.sh or START-MAYA.bat).`, 8000);
       loadModels();
       return;
     }
@@ -195,8 +190,8 @@ function closeEditor() {
 }
 
 // the draft as the server takes it: "" -> the default (null), a number typed -> a number
-const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "kv_resident", "tp", "prefill_chunk", "cpu_threads"];
-const DECS = ["reserve_gb", "cache_gb", "dspark_conf"];   // (a decimal: 0.7, 1.5)
+const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "prefill_chunk", "cpu_threads", "ram_gb"];
+const DECS = ["cache_gb"];   // (a decimal: 1.5)
 function toSend(d) {
   const out = {...d};
   for (const k of [...NUMS, ...DECS]) {
@@ -231,10 +226,10 @@ function setDraft(patch) {
 
 async function saveSettings(m) {
   if (MS.saving) return;
-  // the running model's, where Maya starts again by itself: the reload is said and confirmed first, as a switch is
+  // the running model's, where Mantissa starts again by itself: the reload is said and confirmed first, as a switch is
   if (m.running && MS.data.restarts) {
     const ok = await confirmDialog(`Restart ${titleOf(m)} with these engine settings?`,
-      `<p>Maya saves them into <code>${esc(m.file)}</code> and loads the model again with them. That takes a few minutes.</p>` +
+      `<p>Mantissa saves them into <code>${esc(m.file)}</code> and loads the model again with them. That takes a few minutes.</p>` +
       "<ul><li>Your chats stay here; the next answer reads the chat again.</li>" +
       "<li>Apps using the API get a “try again” until it is back.</li>" +
       (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>", "Save and restart");
@@ -248,7 +243,7 @@ async function saveSettings(m) {
     closeSheet();
     if (out.restarts) { watchRestart({why: "settings", file: m.file, name: titleOf(m)}); return; }
     toast("success", "Engine settings saved", m.running
-      ? `Saved into ${m.file}. They apply from Maya's next start (./maya.sh or START-MAYA.bat starts it again by itself).`
+      ? `Saved into ${m.file}. They apply from Mantissa's next start (./maya.sh or START-MAYA.bat starts it again by itself).`
       : `Saved into ${m.file}. ${titleOf(m)} starts with them when you switch to it.`, 8000);
     loadModels();
   } catch (e) {
@@ -288,11 +283,6 @@ const Num = ({label, value, ph, unit, on}) => html`<span class="mdl-num">
 const Dec = ({label, value, ph, unit, on}) => html`<span class="mdl-num">
   <input class=${`input input--num${decimal(value) ? "" : " is-bad"}`} inputmode="decimal" aria-label=${label} value=${value ?? ""}
     placeholder=${ph} onInput=${(e) => on(e.target.value.replace(",", "."))}/>${unit ? html`<span>${unit}</span>` : null}</span>`;
-// a drafter's confidence floor (DeepSeek's and MiniMax's --dspark-conf), shown while it drafts
-const draftConf = (d, ch, dflt) => (d.draft === "dspark" ? html`<${Row} label="Draft confidence" flag="--dspark-conf" changed=${ch("dspark_conf")}
-  hint=${`A draft is checked only while the drafter's confidence in it is at least this, from 0 to 1. Lower checks more drafts. Empty: the engine's ${dflt}.`}
-  warn=${decimal(d.dspark_conf) && !(+d.dspark_conf > 1) ? null : "A number from 0 to 1, or empty."}>
-  <${Dec} label="Draft confidence" value=${d.dspark_conf} ph=${String(dflt)} on=${(v) => setDraft({dspark_conf: v})}/><//>` : null);
 function Stepper({label, value, min, max, on}) {
   const v = Number(value) || min;
   return html`<span class="mdl-step" role="group" aria-label=${label}>
@@ -311,7 +301,7 @@ function AutoOr({label, k, d, dflt, unit, subLabel}) {
 
 // the Context size: Settings > Chat defaults's slider (ui.js' CtxSlider) over this model's own range (up to the context it was
 // trained for: GET /api/models' context_range), with the same line under it (server.js' ctxHint). `cost`: the cache's
-// bytes per token as the draft sets it (ctxHint's win / whole / ram / vram); `keys`: the settings that change it - while
+// bytes per token as the draft sets it (ctxHint's vram); `keys`: the settings that change it - while
 // none does, the running model's line is the engine's own measurement, as in Settings
 function contextRow(m, d, ch, cost, keys = [], extra = null, note = null) {
   const s = m.settings, r = m.context_range || {min: 4096, max: 262144, tested: 262144};
@@ -323,35 +313,8 @@ function contextRow(m, d, ch, cost, keys = [], extra = null, note = null) {
       hint=${ctxHint(n, {live: m.running && !ch(...keys), now, ...cost})} onChange=${(v) => setDraft({context: v})}/>`}/>`;
 }
 
-// refusal ablation's default for this model (requests that leave `ablate` out; each chat and app can still choose):
-// on the first tab, only where the model has a direction file and an engine for it (or a default left on from
-// earlier, so it can be switched off) - no switch otherwise
-function withAblate(tabs, m, d) {
-  const c = (m.choices && m.choices.ablate) || {available: false, why: "this Maya has no refusal ablation"};
-  if (!c.available && !d.ablate && !(m.settings && m.settings.ablate)) return tabs;
-  const row = html`<${Row} label="Refusal ablation" flag="--ablate" changed=${!same(d.ablate, m.settings.ablate)}
-    hint=${c.available ? "The default for chats and apps that do not choose: projects the model's refusal direction out of its answers. Takes effect at once, no restart."
-      : `Not available: ${c.why}.`}>
-    <${Switch} label="Refusal ablation" on=${!!d.ablate} disabled=${!c.available && !d.ablate}
-      onChange=${(v) => setDraft({ablate: v})}/><//>`;
-  return tabs.length ? [{...tabs[0], rows: [...tabs[0].rows, row]}, ...tabs.slice(1)] : tabs;
-}
-
 function fieldsOf(m, d) {
-  const s = m.settings, ch = (...ks) => ks.some((k) => !same(d[k], s[k])), glm = m.family === "glm";
-  const per = Math.max(1, Number(d.parallel) || 1);   // (several answers at once: a cache each)
-  // (a model the server sends its own cache size for - GLM-5.3 (744B): m.kv_bytes; m.choices.kv_streaming false: its
-  //  engine keeps the whole cache in VRAM)
-  const kvb = m.kv_bytes || GLM_KV_BYTES, streams = d.kv_streaming && m.choices.kv_streaming !== false;
-  const context = contextRow(m, d, ch, !glm ? {} : streams
-    ? {win: Number(d.kv_resident) || 32768, whole: true, ram: kvb * per} : {vram: kvb * per},
-    ["kv_streaming", "kv_resident", "parallel"]);
-  const images = html`<${Row} label="Images" flag=${glm ? "vision" : "--vision"} changed=${ch("images")}
-    hint=${m.choices.images ? "Reads images in chats. Off leaves its memory to the experts."
-      : m.choices.text_only ? `${shownOf(m)} reads text only: the model has no vision tower.`
-      : glm && m.backend === "hip" ? "The setup does not build GLM's image encoder for AMD GPUs (HIP) yet: this model reads text only."
-      : glm ? "This model was set up without its image encoder: the setup adds it." : "This pack has no vision tower."}>
-    <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`;
+  const s = m.settings, ch = (...ks) => ks.some((k) => !same(d[k], s[k]));
   const gpus = html`<${Row} label="GPUs" flag="gpu" changed=${ch("gpus")} hint="The engine splits the model across the GPUs picked. At least one."
     below=${html`<div class="mdl-gpus">${(MS.data.gpus || []).map((g) => {
       const on = d.gpus.includes(g.index);
@@ -360,157 +323,44 @@ function fieldsOf(m, d) {
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" · ") || "on this PC"}</span></span></button>`;
     })}</div>`}/>`;
-  const reserve = html`<${Row} label="VRAM kept free" flag=${glm ? "--vram-reserve-mib" : "--reserve-mib"} changed=${ch("reserve_mib")}
-    hint=${glm ? "For the driver, the desktop and other programs. Empty: 700 MiB." : "Per GPU, for the driver, the desktop and other programs. Empty: the engine's own."}
-    warn=${whole(d.reserve_mib) ? null : "A whole number of MiB, or empty for the default."}>
-    <${Num} label="VRAM kept free" value=${d.reserve_mib} ph=${glm ? "700" : "default"} unit="MiB / GPU" on=${(v) => setDraft({reserve_mib: v})}/><//>`;
-  if (m.family === "minimax") return mm3Fields(m, d, s, ch, images, gpus);
-  if (m.family === "qwen") return qwenFields(m, d, s, ch, gpus);
-  if (m.family === "hy4") return hy4Fields(m, d, s, ch, images, gpus);
-  if (glm) {
-    const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 1200, unit: "experts", subLabel: "Experts in the first GPU's pool"});
-    const pf = AutoOr({label: "Prompt chunk", k: "prefill", d, dflt: 8192, unit: "tokens", subLabel: "Tokens a prompt is read in at a time"});
-    const dflash = m.choices.draft.includes("dflash2");
-    return [
-      {label: "Model", rows: [context,
-        html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
-          hint=${"Up to 8. Each extra conversation keeps its own context in VRAM, which the expert cache gives up." +
-            (m.choices.batched === false ? ` On ${shownOf(m)} they are answered one after another for now.` : "")}>
-          <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
-        html`<${Row} label="Drafting" flag="--dflash" changed=${ch("draft")}
-          hint=${dflash ? "MTP is built into the model. DFlash2 is a separate drafter, often faster for one answer at a time."
-            : m.choices.dflash2 === false ? `MTP is built into the model: ${shownOf(m)} drafts with it (DFlash2's drafter is made for GLM-5.3-Flash).`
-            : "MTP is built into the model. DFlash2 needs its drafter: the setup's --draft dflash2 downloads it (0.7 GB)."}
-          warn=${d.draft === "dflash2" && d.parallel > 1 ? `DFlash2 drafts for one answer at a time: with ${d.parallel} at once the engine drafts with MTP.` : null}>
-          <${Seg} label="Drafting" value=${d.draft} options=${[{id: "mtp", label: "MTP"}, ...(dflash ? [{id: "dflash2", label: "DFlash2"}] : [])]}
-            onChange=${(v) => setDraft({draft: v})}/><//>`,
-        images]},
-      {label: "GPUs and memory", rows: [gpus, reserve,
-        html`<${Row} label="Expert cache" flag="--expert-cache" changed=${ch("expert_cache")}
-          hint="Auto takes the VRAM left free, less the reserve. A number caps the first GPU's pool at that many experts."
-          below=${ec.below} warn=${whole(d.expert_cache) ? null : "A whole number, or Auto."}>${ec.ctl}<//>`]},
-      {label: "Prompts and cache", rows: [
-        html`<${Row} label="Prompt chunk" flag="--prefill" changed=${ch("prefill")}
-          hint="Auto takes the largest chunk the expert pool can lend, up to 8,192 tokens."
-          below=${pf.below} warn=${whole(d.prefill) ? null : "A whole number, or Auto."}>${pf.ctl}<//>`,
-        m.choices.kv_streaming === false ? null :      // (GLM-5.3 (744B): not served by its engine yet)
-        html`<${Row} label="KV streaming" flag="--kv-streaming" changed=${ch("kv_streaming", "kv_resident")}
-          hint="The attention cache lives in RAM, 12 KB a token, with a window of it in VRAM. Off: all of it in VRAM."
-          below=${d.kv_streaming ? html`<div class="mdl-sub"><span>Positions each layer keeps in VRAM (--kv-resident)</span>
-            <${Num} label="Positions each layer keeps in VRAM" value=${d.kv_resident} ph="32768" unit="tokens" on=${(v) => setDraft({kv_resident: v})}/></div>` : null}
-          warn=${whole(d.kv_resident) ? null : "A whole number, or empty for 32,768."}>
-          <${Switch} label="KV streaming" on=${d.kv_streaming} onChange=${(v) => setDraft({kv_streaming: v})}/><//>`].filter(Boolean)},
-    ];
-  }
-  const dspark = m.choices.draft.includes("dspark");
-  return [
-    {label: "Model", rows: [context,
-      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
-        hint="Up to 8. Each extra conversation keeps its own context's caches in VRAM, which the experts give up. An answer written alone still drafts; several at once are decoded together."
-        warn=${d.parallel > 1 && d.context * d.parallel > 1048576 ? `${d.parallel} conversations of ${ctxfmt(d.context)} each: a smaller context leaves the experts more VRAM.` : null}>
-        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
-      html`<${Row} label="Drafting" flag="--dspark" changed=${ch("draft")}
-        hint=${dspark ? "DSpark drafts a few tokens at a time for the model to check. The speed calibration picks the faster on this PC."
-          : "This pack has no DSpark drafter."}>
-        <${Seg} label="Drafting" value=${d.draft} options=${[...(dspark ? [{id: "dspark", label: "DSpark"}] : []), {id: "none", label: "Off"}]}
-          onChange=${(v) => setDraft({draft: v})}/><//>`,
-      images]},
-    {label: "GPUs and memory", rows: [gpus,
-      html`<${Row} label="Tensor parallel" flag="--tp" changed=${ch("tp")}
-        hint="How many GPUs share each layer: equal GPUs, in groups of this size. On one GPU, 1. The calibration (--calibrate) picks the faster on this PC."
-        warn=${Number(d.tp) === 2 && d.gpus.length < 2 ? "With one GPU picked, 2 runs its layers alone and reads prompts slower: use 1."
-          : Number(d.tp) > Math.max(2, d.gpus.length) ? `A group of ${d.tp} needs at least ${d.tp} GPUs picked.` : null}>
-        <${Seg} label="Tensor parallel" value=${Number(d.tp)} options=${tpChoices(d.gpus.length, s.tp, d.tp).map((n) => ({id: n, label: String(n)}))}
-          onChange=${(v) => setDraft({tp: v})}/><//>`,
-      reserve,
-      html`<${Row} label="Experts VRAM does not hold" flag="--mmap-experts" changed=${ch("mmap")}
-        hint="Auto copies them into RAM when it holds them, else reads them from the SSD in place.">
-        <${Seg} label="Experts VRAM does not hold" value=${d.mmap} options=${[{id: "auto", label: "Auto"}, {id: "on", label: "From the files"}, {id: "off", label: "In RAM"}]}
-          onChange=${(v) => setDraft({mmap: v})}/><//>`]},
-    {label: "Speed", rows: [
-      html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")} hint="Empty: the engine picks."
-        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
-        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
-      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")} hint="Set by the calibration (--calibrate) on this PC. Empty: the engine picks."
-        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
-        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`,
-      html`<${Row} label="Prompt lookup" flag="--suffix-draft" changed=${ch("prompt_lookup")}
-        hint="Where the answer repeats earlier text (code edits, quotes), the words that followed it there are checked as drafts: the same answer, often much faster. Off: --suffix-draft 0.">
-        <${Switch} label="Prompt lookup" on=${d.prompt_lookup} onChange=${(v) => setDraft({prompt_lookup: v})}/><//>`,
-      html`<${Row} label="Fast prompt reading" flag="--fast-prefill" changed=${ch("fast_prefill")}
-        hint="Long prompts are read faster: the later layers leave out the work no later token needs. Off by default: answers can shift slightly.">
-        <${Switch} label="Fast prompt reading" on=${d.fast_prefill} onChange=${(v) => setDraft({fast_prefill: v})}/><//>`,
-      draftConf(d, ch, 0.5)].filter(Boolean)},
-  ];
+  return m.family === "qwen" ? qwenFields(m, d, s, ch, gpus) : ik2Fields(m, d, s, ch, gpus);
 }
 
-// MiniMax's (maya-mm3: it stops at a flag it does not know, so only its own are offered).  Its KV cache's pinned RAM a
-// context token, by format (maya.py's MM3_KV_BYTES)
-const MM3_KV = [{id: "bf16", label: "BF16", bytes: 122880}, {id: "int8", label: "INT8", bytes: 63360},
-                {id: "fp8", label: "FP8", bytes: 63360}, {id: "fp4", label: "FP4", bytes: 34560}];
-function mm3Fields(m, d, s, ch, images, gpus) {
-  const dspark = m.choices.draft.includes("dspark"), win = Number(d.kv_resident) || 32768;
-  const kv = MM3_KV.find((f) => f.id === d.kv_cache);
-  const kvb = kv ? kv.bytes : 63360;                 // (a format of the config's own the page does not list: INT8's size)
-  const tps = [...new Set([0, 1, 2, 4].filter((t) => t <= Math.max(1, d.gpus.length)).concat([Number(s.tp), Number(d.tp)]))].sort((a, b) => a - b);
+// Inkling 2's (maya-ik2: it stops at a flag it does not know, so only its own are offered; pictures through its "vision"
+// entry - maya-vision and the model's mmproj)
+function ik2Fields(m, d, s, ch, gpus) {
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, d.parallel > 1 ? {vram: d.parallel * kvb} : d.kv_streaming ? {win, ram: kvb} : {vram: kvb},
-        ["kv_cache", "kv_streaming", "kv_resident", "parallel"],
-        d.parallel > 1 ? `${d.parallel} answers at once: each keeps a whole cache of this size in VRAM. The engine shortens a context that does not fit.` : null),
+      contextRow(m, d, ch, {}, ["parallel"]),
       html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
-        hint="Up to 8. Each extra conversation keeps its own context's cache in VRAM, which the experts give up. With more than one the answers are decoded together: no KV streaming and no DSpark."
-        warn=${d.parallel > 1 && d.context * d.parallel > 1048576 ? `${d.parallel} conversations of ${ctxfmt(d.context)} each: a smaller context leaves the experts more VRAM.` : null}>
+        hint="Up to 8, on one GPU. Each extra conversation keeps its own context's cache in VRAM, which the expert cache gives up."
+        warn=${d.parallel > 1 && d.gpus.length > 1 ? "More than one answer at once needs a single GPU picked." : null}>
         <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
-      html`<${Row} label="Drafting" flag="--dspark" changed=${ch("draft")}
-        hint=${dspark ? "DSpark drafts a few tokens at a time for the model to check: the same answer. The speed calibration picks the faster on this PC."
-          : "This pack has no DSpark drafter."}
-        warn=${d.draft === "dspark" && d.parallel > 1 ? `DSpark drafts for one answer at a time: with ${d.parallel} at once the engine decodes without it.` : null}>
-        <${Seg} label="Drafting" value=${d.draft} options=${[...(dspark ? [{id: "dspark", label: "DSpark"}] : []), {id: "none", label: "Off"}]}
-          onChange=${(v) => setDraft({draft: v})}/><//>`,
-      images]},
+      html`<${Row} label="Images" flag="vision" changed=${ch("images")}
+        hint=${m.choices.images ? "Reads images in chats through the image encoder. Off reads text only."
+          : "This model was set up without its image encoder (a \"vision\" entry in its config)."}>
+        <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
-      html`<${Row} label="Tensor parallel" flag="--tp" changed=${ch("tp")}
-        hint="Off splits the layers across the GPUs. 1, 2 or 4: each layer's work shared by a group of that many GPUs; the setup picks 4 or 2 when the GPUs make whole groups."
-        warn=${Number(d.tp) > d.gpus.length ? `A group of ${d.tp} needs at least ${d.tp} GPUs picked.` : null}>
-        <${Seg} label="Tensor parallel" value=${Number(d.tp)} options=${tps.map((n) => ({id: n, label: n ? String(n) : "Off"}))}
-          onChange=${(v) => setDraft({tp: v})}/><//>`,
-      html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
-        hint="Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: 1 GB, 0.3 GB with tensor parallel."
-        warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
-        <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
-      Number(d.tp) > 0 ? html`<${Row} label="Expert cache" flag="--cache-gb" changed=${ch("cache_gb")}
-        hint="With tensor parallel: each GPU's expert cache, at least this. Where memory is tight the engine makes it larger. Empty: 1.5 GB."
+      html`<${Row} label="Expert cache" flag="--cache-gb" changed=${ch("cache_gb")}
+        hint="The VRAM the experts are cached in. Empty: the engine sizes it from the free memory."
         warn=${decimal(d.cache_gb) ? null : "A number of GB, or empty for the default."}>
-        <${Dec} label="Expert cache" value=${d.cache_gb} ph="1.5" unit="GB / GPU" on=${(v) => setDraft({cache_gb: v})}/><//>` : null].filter(Boolean)},
-    {label: "Prompts and cache", rows: [
-      html`<${Row} label="KV cache" flag="--kv-cache" changed=${ch("kv_cache")}
-        hint="The attention cache's format: BF16 is the model's own, INT8 the engine's default, FP8 and FP4 smaller.">
-        <${Seg} label="KV cache" value=${d.kv_cache} options=${(kv ? MM3_KV : [...MM3_KV, {id: d.kv_cache, label: d.kv_cache}]).map((f) => ({id: f.id, label: f.label}))}
-          onChange=${(v) => setDraft({kv_cache: v})}/><//>`,
-      html`<${Row} label="KV streaming" flag="--kv-streaming" changed=${ch("kv_streaming", "kv_resident")}
-        hint=${d.parallel > 1 ? "Off while several answers are written at once (each conversation's whole cache is in VRAM); the choice below returns with one."
-          : "The attention cache lives in pinned RAM, with each layer's newest positions in VRAM. Off: all of it in VRAM."}
-        below=${d.kv_streaming ? html`<div class="mdl-sub"><span>Positions each layer keeps in VRAM (--kv-resident)</span>
-          <${Num} label="Positions each layer keeps in VRAM" value=${d.kv_resident} ph="32768" unit="tokens" on=${(v) => setDraft({kv_resident: v})}/></div>` : null}
-        warn=${whole(d.kv_resident) ? null : "A whole number, or empty for 32,768."}>
-        <${Switch} label="KV streaming" on=${d.kv_streaming} onChange=${(v) => setDraft({kv_streaming: v})}/><//>`]},
+        <${Dec} label="Expert cache" value=${d.cache_gb} ph="auto" unit="GB" on=${(v) => setDraft({cache_gb: v})}/><//>`]},
     {label: "Speed", rows: [
-      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")} hint="The CPU lane's threads, which compute the experts VRAM does not hold. Empty: the engine picks."
-        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
-        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`,
       html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
-        hint="The prompt tokens one pass reads at most. Empty: the size this PC's prompt calibration picked."
+        hint="The prompt tokens one pass reads at most. Empty: the engine picks from the free memory."
         warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
         <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
-      draftConf(d, ch, 0.7)].filter(Boolean)},
+      html`<${Row} label="CPU threads" flag="--threads" changed=${ch("cpu_threads")} hint="Empty: the engine picks."
+        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
   ];
 }
 
-// CYBER-FROST's (the `maya` engine's Qwen path; pictures through maya-vision and the base model's mmproj).  Its KV cache's VRAM a context token, by format: 12 attention
-// layers' K and V plus the sparse attention's pooled keys (maya.py's QWEN_KV_BYTES for FP16)
-const QWEN_KV = [{id: "fp16", label: "FP16", bytes: 26112}, {id: "int8", label: "INT8", bytes: 14208},
-                 {id: "k8v4", label: "K8 V4", bytes: 11328}, {id: "q4_0", label: "Q4_0", bytes: 8448}];
+// Qwen4's (the `maya` engine's Qwen path; pictures through maya-vision and the model's mmproj).  Its KV cache's VRAM a
+// context token, by format: 10 sparse-attention layers' K and V plus the indexer's pooled keys (maya.py's QWEN4_KV_BYTES
+// for INT8)
+const QWEN_KV = [{id: "fp16", label: "FP16", bytes: 21760}, {id: "int8", label: "INT8", bytes: 11840},
+                 {id: "k8v4", label: "K8 V4", bytes: 9440}, {id: "q4_0", label: "Q4_0", bytes: 7040}];
 function qwenFields(m, d, s, ch, gpus) {
   const mtp = m.choices.draft.includes("mtp");
   const kv = QWEN_KV.find((f) => f.id === d.kv) || QWEN_KV[0];
@@ -551,53 +401,6 @@ function qwenFields(m, d, s, ch, gpus) {
   ];
 }
 
-// Hy4-flash's (maya-hy4: it stops at a flag it does not know, so only its own are offered; text only).  Its cache's VRAM a
-// context token, on each GPU of a tensor-parallel group: 13 layers keep every position (maya.py's HY4_KV_BYTES)
-// (... and in the smaller rows the engine takes by itself where these do not fit: serve/models.py's kv_small_from;
-//  at a context KV streaming takes - kv_streamed: {ram: bytes a token, win: positions in VRAM} - the line counts RAM)
-const HY4_KV_BYTES = 16640, HY4_KV_SMALL_BYTES = 9568;
-function hy4Fields(m, d, s, ch, images, gpus) {
-  const mtp = m.choices.draft.includes("mtp"), dfly = m.choices.draft.includes("dfly2");
-  const tpIds = [...new Set(["auto", 0].concat([s.tp, d.tp].filter((t) => t !== "auto" && t != null).map(Number)))];
-  return [
-    {label: "Model", rows: [
-      contextRow(m, d, ch, (m.kv_streamed || {})[String(d.context)] ||
-        {vram: d.kv === "q8" || (m.kv_small_from && Number(d.context) >= m.kv_small_from) ? HY4_KV_SMALL_BYTES : HY4_KV_BYTES}, ["kv"], null,
-        m.context_more ? "A larger context needs more VRAM than this model's GPUs have." : null),
-      html`<${Row} label="Drafting" flag=${d.draft === "dfly2" ? "--dfly2" : "--mtp"} changed=${ch("draft")}
-        hint=${mtp || dfly ? (mtp ? "The model's own MTP block drafts a few tokens for the model to check: the same answers, about twice as fast on code. " : "") +
-            (dfly ? "DFly2, the model's small drafter (under 1 GB of VRAM, one GPU), drafts several tokens in one pass for the model to check: the same answers. " : "") +
-            "Off decodes token by token."
-          : "This pack names no MTP block."}>
-        <${Seg} label="Drafting" value=${d.draft} options=${[...(mtp ? [{id: "mtp", label: "MTP"}] : []), ...(dfly ? [{id: "dfly2", label: "DFly2"}] : []), {id: "none", label: "Off"}]}
-          onChange=${(v) => setDraft({draft: v})}/><//>`,
-      images,
-      html`<${Row} label="Answers at once" hint="Coming soon: Hy4-Flash answers one request at a time for now."/>`]},
-    {label: "GPUs and memory", rows: [gpus,
-      html`<${Row} label="Tensor parallel" flag="--tp" changed=${ch("tp")}
-        hint="Auto: every layer shared by the largest group of equal GPUs, the fastest GPU holding the head and the drafts; where no group fits, the layers split across the GPUs. Off always splits the layers."
-        warn=${typeof d.tp === "number" && d.tp > d.gpus.length ? `A group of ${d.tp} needs at least ${d.tp} GPUs picked.` : null}>
-        <${Seg} label="Tensor parallel" value=${d.tp} options=${tpIds.map((t) => ({id: t, label: t === "auto" ? "Auto" : t ? String(t) : "Off"}))}
-          onChange=${(v) => setDraft({tp: v})}/><//>`,
-      html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
-        hint="Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: the engine's own."
-        warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
-        <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
-      html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint="Auto, the default: F16 rows where the context fits with them, 8-bit rows only where it needs them. 8-bit: the smaller rows at every context - on a small card they leave room for the DFly2 drafter (the setup's --fast-drafting on): faster drafting, slightly different wording than the default.">
-        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "auto", label: "Auto"}, ...(d.kv === "f16" || s.kv === "f16" ? [{id: "f16", label: "F16"}] : []), {id: "q8", label: "8-bit"}]}
-          onChange=${(v) => setDraft({kv: v})}/><//>`]},
-    {label: "Speed", rows: [
-      html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
-        hint="The prompt tokens one pass reads at most: larger reads long prompts faster and takes more VRAM. Empty: the engine picks at every start - 4096, 2048 or 1024, the largest that fits beside the model and the pictures. On a small card, a new context size puts the setup's own chunk back unless you changed it here."
-        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
-        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
-      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")} hint="The CPU lane's threads, which compute the experts VRAM does not hold. Empty: the engine picks."
-        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
-        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
-  ];
-}
-
 // the command as "--flag value" pairs, one a line; the pairs the saved command does not have are the changes
 function pairs(args) {
   const out = [];
@@ -627,7 +430,7 @@ function Editor({m}) {
   if (!d) return null;
   const rows = d.envRows || Object.entries(d.env || {});
   const setEnv = (r) => setDraft({envRows: r});
-  const tabs = [...withAblate(fieldsOf(m, d), m, d), {label: "Advanced", adv: true}];
+  const tabs = [...fieldsOf(m, d), {label: "Advanced", adv: true}];
   const tab = Math.min(MS.tab, tabs.length - 1);
   const sent = toSend(d);
   const keys = Object.keys(s);
@@ -669,7 +472,7 @@ function Editor({m}) {
                 onClick=${() => setEnv(rows.filter((_, j) => j !== i))}><${Icon} name="close" sm/></button></div>`)}
             <button type="button" class="btn btn--ghost btn--sm mdl-link" onClick=${() => setEnv([...rows, ["", ""]])}><${Icon} name="plus" sm/>Add a variable</button></div>`}/>
         <div class="mdl-field mdl-field--last"><span class="mdl-field__text"><span class="mdl-field__name"><span>The engine's command</span></span>
-          <span class="mdl-field__hint">What Maya runs from this config, changes in purple. A setup run again keeps these settings.</span></span>
+          <span class="mdl-field__hint">What Mantissa runs from this config, changes in purple. A setup run again keeps these settings.</span></span>
           <${Command} c=${MS.preview} saved=${m.command}/></div>`
       : tabs[tab].rows}
     </div>
@@ -677,8 +480,8 @@ function Editor({m}) {
     ${changed.length ? html`<p class="mdl-note">${ctxOnly
       ? `The model reloads with a ${ctxfmt(sent.context)} context in place (a few minutes), as Settings › Chat defaults does; ${m.file} keeps it for the next start too.`
       : restarts
-      ? `Maya starts again with these settings after the answer being written; the model loads again (a few minutes). The settings before stay in ${m.file}.prev.`
-      : m.running ? `Saved into ${m.file}; they apply from Maya's next start (this server was not started by maya.sh or START-MAYA.bat).`
+      ? `Mantissa starts again with these settings after the answer being written; the model loads again (a few minutes). The settings before stay in ${m.file}.prev.`
+      : m.running ? `Saved into ${m.file}; they apply from Mantissa's next start (this server was not started by maya.sh or START-MAYA.bat).`
       : `Saved into ${m.file}; ${titleOf(m)} starts with them when you switch to it.`}</p>` : null}
     <div class="mdl-edit__foot">
       <span class=${`mdl-count${changed.length ? " is-on" : ""}`}>${changed.length ? `${changed.length} change${changed.length === 1 ? "" : "s"}` : "No changes"}</span>
@@ -705,11 +508,11 @@ const and = (xs) => (xs.length > 1 ? `${xs.slice(0, -1).join(", ")} and ${xs[xs.
 const startable = () => (MS.data ? MS.data.models.filter((x) => !x.running && x.ok) : []);
 
 // why a model's Delete is off, said beside it (null: it can be deleted). The running one: only by switching to another
-// model first (Maya deletes it at the next start, once nothing runs from it); never while it is loaded.
+// model first (Mantissa deletes it at the next start, once nothing runs from it); never while it is loaded.
 function deleteBlock(m) {
-  if (MS.restart) return "Maya is starting again: delete when it is back.";
+  if (MS.restart) return "Mantissa is starting again: delete when it is back.";
   if (!m.running) return null;
-  if (!MS.data.restarts) return "It is the model running now. This server cannot switch by itself: start Maya with another model, then delete this one.";
+  if (!MS.data.restarts) return "It is the model running now. This server cannot switch by itself: start Mantissa with another model, then delete this one.";
   if (!startable().length) return "It is the model running now, and no other model here can start instead: set up another one first.";
   return null;
 }
@@ -745,7 +548,7 @@ async function deleteModel() {
   emit();
   try {
     const out = await api("api/models/delete", {method: "POST", body: {file: d.m.file, files: d.files, then: d.then}});
-    if (out.deleting) {                              // (the running one: Maya switches, the next start deletes it)
+    if (out.deleting) {                              // (the running one: Mantissa switches, the next start deletes it)
       MS.del = null;
       MS.sheet = null;
       closeEditor();
@@ -765,20 +568,20 @@ async function deleteModel() {
   }
 }
 
-// its files, said: "Its 3 GGUF files, the pack Maya built from them, its image encoder and its DFlash2 drafter (0.7 GB)."
+// its files, said: "Its 3 GGUF files, the pack Mantissa built from them, its image encoder and its drafter (0.7 GB)."
 function filesSaid(p) {
   const parts = [];
   if (p.gguf) parts.push(p.gguf === 1 ? "its GGUF file" : `its ${p.gguf} GGUF files`);
-  if (p.pack) parts.push(p.gguf ? "the pack Maya built from them" : "the pack Maya built");
+  if (p.pack) parts.push(p.gguf ? "the pack Mantissa built from them" : "the pack Mantissa built");
   if (p.vision) parts.push("its image encoder");
-  if (p.drafter != null) parts.push(`its DFlash2 drafter (${bytes(p.drafter)})`);
+  if (p.drafter != null) parts.push(`its drafter (${bytes(p.drafter)})`);
   const s = and(parts);
   return s ? `${s[0].toUpperCase()}${s.slice(1)}.` : "";
 }
 
 // what deleting it deletes (each folder or file, its size) and what stays because another model uses it
-const GOES = {folder: "Its folder", pack: "The pack Maya built", gguf: "A model file", vision: "Its image encoder", drafter: "Its DFlash2 drafter"};
-const STAYS = {folder: "The folder", pack: "The pack", vision: "The image encoder", drafter: "The DFlash2 drafter"};
+const GOES = {folder: "Its folder", pack: "The pack Mantissa built", gguf: "A model file", vision: "Its image encoder", drafter: "Its drafter"};
+const STAYS = {folder: "The folder", pack: "The pack", vision: "The image encoder", drafter: "The drafter"};
 const baseName = (p) => String(p).split(/[\\/]/).filter(Boolean).pop() || String(p);
 function PlanList({p}) {
   const shared = p.shared || [];
@@ -819,9 +622,9 @@ function DeleteDialog() {
       <div class="dialog__head"><h2 id="mdl-del-title">Delete ${titleOf(m)}?</h2>
         <button type="button" class="icon-btn dialog__close" aria-label="Close" onClick=${closeDelete}><${Icon} name="close"/></button></div>
       <div class="dialog__body">
-        <p>Maya takes it off this list: its config <code>${m.file}</code>${m.script ? html` and its start script <code>${m.script}</code>` : null}. Your chats stay.</p>
+        <p>Mantissa takes it off this list: its config <code>${m.file}</code>${m.script ? html` and its start script <code>${m.script}</code>` : null}. Your chats stay.</p>
         ${m.running ? html`<div class="mdl-del__to" role="radiogroup" aria-labelledby="mdl-del-to">
-          <p id="mdl-del-to">It is running now, so it is not deleted while it is loaded: Maya switches to another model first (a few minutes), then deletes it:</p>
+          <p id="mdl-del-to">It is running now, so it is not deleted while it is loaded: Mantissa switches to another model first (a few minutes), then deletes it:</p>
           ${to.map((x) => html`<button type="button" role="radio" aria-checked=${String(d.then === x.file)} key=${x.file} disabled=${d.busy}
             class=${`mdl-del__box mdl-del__box--radio${d.then === x.file ? " is-on" : ""}`} onClick=${() => { d.then = x.file; emit(); }}>
             <span class="mdl-del__check" aria-hidden="true"></span>
@@ -849,7 +652,7 @@ function DeleteDialog() {
 
 // ------------------------------------------------------------------ the sheet
 function Overview({m}) {
-  const about = [m.backend === "hip" ? "HIP" : "CUDA", size(m.size), setUpOn(m.written)].filter(Boolean).join(" · ");
+  const about = ["CUDA", size(m.size), setUpOn(m.written)].filter(Boolean).join(" · ");
   const facts = [["Config", m.path, true], ["Start script", m.script ? `./${m.script}` : "–", !!m.script], ["Model folder", m.folder || "–", true],
                  ["Port", m.port ? String(m.port) : "8080"], ["API model name", m.model, true],
                  ["Last used", m.running ? "running now" : m.used ? relTime(m.used * 1000) : "not yet"]];
@@ -1001,10 +804,10 @@ function Download() {
 
 // ------------------------------------------------------------------ files no model uses (POST /api/models/leftovers)
 async function deleteLeftover(x) {
-  const what = [x.pack ? "a pack Maya built" : null, x.hub ? "a download from Hugging Face" : null].filter(Boolean);
+  const what = [x.pack ? "a pack Mantissa built" : null, x.hub ? "a download from Hugging Face" : null].filter(Boolean);
   const ok = await confirmDialog(`Delete ${x.name}?`,
-    `<p>Maya deletes ${x.folder ? "this folder and everything in it" : "this file"}: <b>${esc(bytes(x.bytes))}</b> at ` +
-    `<code>${esc(x.path)}</code>.</p><p>${what.length ? `It holds ${esc(and(what))}. ` : "Maya's setup may not have made it. "}` +
+    `<p>Mantissa deletes ${x.folder ? "this folder and everything in it" : "this file"}: <b>${esc(bytes(x.bytes))}</b> at ` +
+    `<code>${esc(x.path)}</code>.</p><p>${what.length ? `It holds ${esc(and(what))}. ` : "Mantissa's setup may not have made it. "}` +
     "No model on this list runs from it. This cannot be undone.</p>", `Delete ${bytes(x.bytes)}`, true);
   if (!ok) return;
   try {
@@ -1021,10 +824,10 @@ function Leftovers({L}) {
   return html`<section class="card mdl-left" id="mdl-left" tabIndex="-1" aria-labelledby="mdl-left-title">
     <div class="mdl-left__head"><b id="mdl-left-title">Files no model uses</b><b class="mdl-del__size">${bytes(L.bytes)}</b></div>
     <span class="mdl-left__sub">In ${and(L.folders)}, and no model on this list runs from them: a model deleted by hand, or set up
-      again somewhere else. Maya may not have downloaded all of them, so look before you delete.</span>
+      again somewhere else. Mantissa may not have downloaded all of them, so look before you delete.</span>
     <ul class="mdl-left__list">${L.items.map((x) => html`<li key=${x.path}>
       <span class="mdl-left__text"><span class="mdl-left__name"><${Icon} name=${x.folder ? "folder" : "disk"} sm/><b>${x.name}</b>
-        ${x.pack ? html`<span class="mdl-badge">Maya pack</span>` : null}${x.hub ? html`<span class="mdl-badge">Hugging Face</span>` : null}</span>
+        ${x.pack ? html`<span class="mdl-badge">Mantissa pack</span>` : null}${x.hub ? html`<span class="mdl-badge">Hugging Face</span>` : null}</span>
         <code>${x.path}</code><span>${bytes(x.bytes)} · changed ${relTime(x.modified * 1000)}</span></span>
       <button type="button" class="btn btn--ghost btn--sm" aria-label=${`Delete ${x.name}`} disabled=${!!MS.restart}
         onClick=${() => deleteLeftover(x)}><${Icon} name="trash" sm/>Delete</button></li>`)}</ul>
@@ -1038,7 +841,7 @@ function Card({m}) {
   const loading = r && r.why === "switch" && r.file === m.file;
   const chips = [["Context", ctxfmt(s.context)], ["Draft", DRAFTS[s.draft] || s.draft], ["GPUs", s.gpus.join(", ") || "–"],
                  ["Images", s.images ? "on" : m.choices.text_only ? "text only" : "off"], ...(s.parallel > 1 ? [["At once", String(s.parallel)]] : [])];
-  const about = [m.backend === "hip" ? "HIP" : "CUDA", size(m.size), setUpOn(m.written)].filter(Boolean).join(" · ");
+  const about = ["CUDA", size(m.size), setUpOn(m.written)].filter(Boolean).join(" · ");
   const why = deleteBlock(m);
   return html`<section class=${`card mdl-card${m.running ? " is-running" : ""}${loading ? " is-loading" : ""}`} aria-label=${titleOf(m)}>
     <div class="mdl-card__head">
@@ -1082,7 +885,7 @@ export function ModelsPage() {
     return () => window.removeEventListener("maya:context", again);
   }, []);
   const phone = isPhone(), D = MS.data, r = MS.restart;
-  const cmds = [["Linux and macOS", "./maya.sh --setup"], ["Windows", "START-MAYA.bat --setup"]];
+  const cmds = [["Linux", "./maya.sh --setup"], ["Windows", "START-MAYA.bat --setup"]];
   return html`<main class="mon mdl">
     ${phone ? html`<header class="chat-head chat-head--float">
         <button type="button" class="glass-btn" aria-label="Chats" onClick=${() => { S.drawer = true; emit(); }}><${Icon} name="menu"/></button>
@@ -1093,7 +896,7 @@ export function ModelsPage() {
         <button type="button" class="icon-btn" aria-label="New chat" title="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></div></header>` : null}
     <div class="mon__scroll"><div class="mon__page mdl__page">
       <div class="mon__head">
-        <div><h1>Models</h1><p>The models set up on this machine. Maya runs one at a time.</p></div>
+        <div><h1>Models</h1><p>The models set up on this machine. Mantissa runs one at a time.</p></div>
         <div class="mon__acts"><button type="button" class=${`btn btn--secondary btn--sm${MS.add ? " is-on" : ""}`} aria-expanded=${String(MS.add)}
           onClick=${() => { MS.add = !MS.add; emit(); if (MS.add) loadCatalog(); }}><${Icon} name="plus" sm/>Add a model</button></div>
       </div>
@@ -1106,7 +909,7 @@ export function ModelsPage() {
       </section>` : null}
       ${r ? html`<div class="callout callout--info" role="status"><${Icon} name="info" sm/><span>
           <b>${r.why === "switch" ? `Switching to ${r.name}.` : `Restarting ${r.name} with the new engine settings.`}</b>
-          ${" "}Maya finishes the answer it is writing, then loads the model (a few minutes). This page reloads when it is back.</span></div>` : null}
+          ${" "}Mantissa finishes the answer it is writing, then loads the model (a few minutes). This page reloads when it is back.</span></div>` : null}
       ${MS.gone ? html`<div class="callout callout--ok" role="status"><${Icon} name="check" sm/><span>
           <b>${MS.gone.name} is deleted.</b>${" "}${MS.gone.files ? `${bytes(MS.gone.freed)} freed on the disk.`
             : MS.gone.folder ? `Its files stay in ${MS.gone.folder}.` : ""}${MS.gone.users.length
@@ -1118,8 +921,8 @@ export function ModelsPage() {
         : D.models.map((m) => html`<${Card} m=${m} key=${m.file}/>`)}
       ${D ? html`<${Leftovers} L=${D.leftovers}/>` : null}
       ${D && D.models.length ? html`<p class="mdl-foot"><${Icon} name="info" sm/><span>${D.restarts
-        ? "Switching, or saving the running model's engine settings, starts Maya again through its start script, as a port change does. Each model keeps its own chat settings."
-        : "This server was not started by maya.sh or START-MAYA.bat, so it cannot start again by itself: a switch or new settings apply from Maya's next start."}</span></p>` : null}
+        ? "Switching, or saving the running model's engine settings, starts Mantissa again through its start script, as a port change does. Each model keeps its own chat settings."
+        : "This server was not started by maya.sh or START-MAYA.bat, so it cannot start again by itself: a switch or new settings apply from Mantissa's next start."}</span></p>` : null}
     </div></div>
     ${MS.sheet ? html`<${Sheet} key=${MS.sheet.file}/>` : null}
     ${MS.del ? html`<${DeleteDialog} key=${MS.del.m.file}/>` : null}

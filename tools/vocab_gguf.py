@@ -1,13 +1,11 @@
 """tools/vocab_gguf.py - a vocab-only GGUF from a HF tokenizer.json, for the llama-tokenize diff.
 
-Second-opinion item 5's closing move: the glm4/glm5 pre-tokenizer transcription was verified
-against the source, but the ID-level behavior of the whole tokenizer (byte mapping, ignore_merges,
-merge order) has never been diffed against llama.cpp on real text.  This writes the vocabulary of
-a HF `tokenizer.json` (BPE) as a GGUF with NO tensors - the same artifact llama.cpp's
-`convert_hf_to_gguf.py --vocab-only` produces - so `llama-tokenize` can run it, and the same
-vocabulary feeds tools/strata_tokenizer.py on our side.  Same ids or the diff fails.
+Our tokenizer (tools/strata_tokenizer.py) and the engine's are checked id for id against llama.cpp on real text.
+This writes the vocabulary of a HF `tokenizer.json` (BPE) as a GGUF with NO tensors - the same artifact llama.cpp's
+`convert_hf_to_gguf.py --vocab-only` produces - so `llama-tokenize` can run it, and the same vocabulary feeds
+tools/strata_tokenizer.py on our side (tools/tokenizer_diff.py compares the two).  Same ids or the diff fails.
 
-    python tools/vocab_gguf.py --tokenizer tokenizer.json --out vocab.gguf [--arch glm5-next]
+    python tools/vocab_gguf.py --tokenizer tokenizer.json --out vocab.gguf --arch qwen4exp --pre qwen4
 """
 from __future__ import annotations
 
@@ -45,8 +43,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokenizer", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--arch", default="glm5-next")
-    ap.add_argument("--pre", default="glm5")
+    ap.add_argument("--arch", required=True, help="general.architecture, e.g. qwen4exp")
+    ap.add_argument("--pre", required=True, help="tokenizer.ggml.pre, e.g. qwen4")
     a = ap.parse_args()
 
     tk = json.load(open(a.tokenizer, encoding="utf-8"))

@@ -1,11 +1,11 @@
-"""Tool calls in GLM-5.x's own form (issue #5: every GLM call was "malformed") and Qwen's, streamed and whole, and a
+"""Tool calls in the keyed form (NAME<arg_key>K</arg_key><arg_value>V</arg_value>..., Inkling's calls as the server
+rewrites them) and Qwen's, streamed and whole, and a
 call quoted in a code fence or inline code staying text (Strata #1058).
     python -m unittest serve.test_tools"""
 from __future__ import annotations
 
 import json
 import sys
-import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
@@ -21,11 +21,11 @@ TOOLS = [
         "where": {"type": "object"}, "note": {"type": "string"}}}},
     {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}},
 ]
-GLM = ("<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n<arg_key>days</arg_key>"
+KEYED = ("<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n<arg_key>days</arg_key>"
        "\n<arg_value>3</arg_value>\n<arg_key>metric</arg_key>\n<arg_value>true</arg_value>\n<arg_key>where</arg_key>"
        "\n<arg_value>{\"lat\": 48.9, \"lon\": 2.35}</arg_value>\n<arg_key>note</arg_key>\n<arg_value>123</arg_value>"
        "\n</tool_call>")
-GLM_ARGS = {"city": "Paris", "days": 3, "metric": True, "where": {"lat": 48.9, "lon": 2.35}, "note": "123"}
+KEYED_ARGS = {"city": "Paris", "days": 3, "metric": True, "where": {"lat": 48.9, "lon": 2.35}, "note": "123"}
 QWEN = ("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>"
         "\n</function>\n</tool_call>")
 
@@ -49,10 +49,10 @@ def content(events) -> str:
     return "".join(e.text for e in events if e.kind == "content")
 
 
-class GlmCalls(unittest.TestCase):
+class KeyedCalls(unittest.TestCase):
     def test_whole(self):
-        c = parse_tool_call(GLM[len("<tool_call>"):-len("</tool_call>")], TOOLS[0])
-        self.assertEqual((c.name, c.arguments), ("get_weather", GLM_ARGS))
+        c = parse_tool_call(KEYED[len("<tool_call>"):-len("</tool_call>")], TOOLS[0])
+        self.assertEqual((c.name, c.arguments), ("get_weather", KEYED_ARGS))
 
     def test_without_a_schema_and_without_arguments(self):
         c = parse_tool_call("get_weather<arg_key>days</arg_key><arg_value>3</arg_value>")
@@ -75,14 +75,14 @@ class GlmCalls(unittest.TestCase):
 
     def test_streamed_as_whole(self):
         for pieces in (None, 1, 3, 7):
-            ev = run("Checking the weather.\n\n" + GLM, pieces)
+            ev = run("Checking the weather.\n\n" + KEYED, pieces)
             got = calls(ev)
             self.assertEqual(len(got), 1, pieces)
-            self.assertEqual((got[0].name, got[0].arguments), ("get_weather", GLM_ARGS), pieces)
+            self.assertEqual((got[0].name, got[0].arguments), ("get_weather", KEYED_ARGS), pieces)
             starts = [e for e in ev if e.kind == "tool_start"]
             self.assertEqual([s.call.name for s in starts], ["get_weather"], pieces)
             streamed = "".join(e.text for e in ev if e.kind == "tool_args")
-            self.assertEqual(json.loads(streamed), GLM_ARGS, pieces)       # the pieces add up to the arguments
+            self.assertEqual(json.loads(streamed), KEYED_ARGS, pieces)       # the pieces add up to the arguments
             self.assertEqual(starts[0].call.id, got[0].id)
             self.assertEqual(content(ev), "Checking the weather.", pieces)
 
@@ -95,7 +95,7 @@ class GlmCalls(unittest.TestCase):
             self.assertEqual(json.loads(streamed), {"command": "\nls -la\n"}, pieces)
 
     def test_two_calls(self):
-        two = GLM + "\n<tool_call>bash<arg_key>command</arg_key><arg_value>date</arg_value></tool_call>"
+        two = KEYED + "\n<tool_call>bash<arg_key>command</arg_key><arg_value>date</arg_value></tool_call>"
         for pieces in (None, 2):
             got = calls(run(two, pieces))
             self.assertEqual([c.name for c in got], ["get_weather", "bash"], pieces)
@@ -115,7 +115,7 @@ class QuotedCalls(unittest.TestCase):
 
     def test_in_a_fence(self):
         for fence in ("```", "~~~", "```xml"):
-            text = f"The format looks like this:\n\n{fence}\n" + GLM + "\n" + fence[:3] + "\n\nThat's all."
+            text = f"The format looks like this:\n\n{fence}\n" + KEYED + "\n" + fence[:3] + "\n\nThat's all."
             for pieces in (None, 1, 4):
                 ev = run(text, pieces)
                 self.assertEqual(calls(ev), [], (fence, pieces))
@@ -130,19 +130,19 @@ class QuotedCalls(unittest.TestCase):
             self.assertEqual(content(ev), text, pieces)
 
     def test_after_a_closed_fence_and_mid_sentence(self):
-        text = "Example:\n```\n<tool_call>x</tool_call>\n```\nNow for real. " + GLM
+        text = "Example:\n```\n<tool_call>x</tool_call>\n```\nNow for real. " + KEYED
         for pieces in (None, 1):
             got = calls(run(text, pieces))
             self.assertEqual([c.name for c in got], ["get_weather"], pieces)
 
 
 class HttpToolCalls(unittest.TestCase):
-    """Through the server: a GLM call reaches an OpenAI and an Anthropic client as a tool call."""
+    """Through the server: a keyed call reaches an OpenAI and an Anthropic client as a tool call."""
 
     @classmethod
     def setUpClass(cls):
         tok = ByteTokenizer()
-        cls.svc = Service(MockEngine(tok, "Let me look.</think>\n\n" + GLM, max_context=8192), tok,
+        cls.svc = Service(MockEngine(tok, "Let me look.</think>\n\n" + KEYED, max_context=8192), tok,
                           ChatTemplate(ROOT / "serve/chat_template.jinja"))
         cls.httpd = serve(cls.svc, port=0)
         cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
@@ -166,7 +166,7 @@ class HttpToolCalls(unittest.TestCase):
         msg = b["choices"][0]["message"]
         self.assertEqual(b["choices"][0]["finish_reason"], "tool_calls")
         fn = msg["tool_calls"][0]["function"]
-        self.assertEqual((fn["name"], json.loads(fn["arguments"])), ("get_weather", GLM_ARGS))
+        self.assertEqual((fn["name"], json.loads(fn["arguments"])), ("get_weather", KEYED_ARGS))
 
     def test_anthropic(self):
         tools = [{"name": t["name"], "input_schema": t["parameters"]} for t in TOOLS]
@@ -174,7 +174,7 @@ class HttpToolCalls(unittest.TestCase):
                                              "messages": [{"role": "user", "content": "weather?"}]})
         self.assertEqual(code, 200, b)
         use = [c for c in b["content"] if c["type"] == "tool_use"]
-        self.assertEqual((use[0]["name"], use[0]["input"]), ("get_weather", GLM_ARGS))
+        self.assertEqual((use[0]["name"], use[0]["input"]), ("get_weather", KEYED_ARGS))
         self.assertEqual(b["stop_reason"], "tool_use")
 
 
@@ -289,8 +289,7 @@ class JsonMode(unittest.TestCase):
         """A json_schema request: the model is told the schema, at the end of the leading system message - the
         client's system prompt stays one, ahead of it - and the prompt's count includes it."""
         rf = {"type": "json_schema", "json_schema": {"name": "city", "strict": True, "schema": self.SCHEMA}}
-        for template, user in (("serve/chat_template.jinja", "<|im_start|>user"), ("tools/ds4/chat_template.jinja",
-                                                                                    "<｜User｜>")):
+        for template, user in (("serve/chat_template.jinja", "<|im_start|>user"),):
             with self.subTest(template=template):
                 prompt, counted, given = self.prompt_for({"messages": self.MESSAGES, "response_format": rf}, template)
                 self.assertLess(prompt.index("You are terse."), prompt.index(json.dumps(self.SCHEMA)))
@@ -311,66 +310,6 @@ class JsonMode(unittest.TestCase):
             body = {"messages": self.MESSAGES, **({"response_format": rf} if rf else {})}
             prompt, _, _ = self.prompt_for(body)
             self.assertNotIn("Return only", prompt)
-
-
-class ConditionalThinkingTools(unittest.TestCase):
-    """A RED-SNOW-style template must open the block the server's parser expects by default."""
-
-    TEMPLATE = ("{% if tools %}<tools>{% for tool in tools %}{{ tool.name }}{% endfor %}</tools>{% endif %}"
-                "<|assistant|>{% if enable_thinking is defined and enable_thinking %}<think>{% endif %}"
-                "{# <arg_key> #}")
-    TOOL = {"name": "add_numbers", "description": "Add two integers", "parameters": {"type": "object",
-            "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["a", "b"]}}
-    CALL = ("<tool_call>add_numbers<arg_key>a</arg_key><arg_value>137</arg_value>"
-            "<arg_key>b</arg_key><arg_value>268</arg_value></tool_call>")
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        path = Path(self.temp.name) / "chat_template.jinja"
-        path.write_text(self.TEMPLATE, encoding="utf-8")
-        self.template = ChatTemplate(path)
-
-    def server(self, script):
-        tok = ByteTokenizer()
-        engine = MockEngine(tok, script, max_context=8192)
-        svc = Service(engine, tok, self.template, model_name="red-snow")
-        svc.default_effort = "max"
-        httpd = serve(svc, port=0)
-        self.addCleanup(httpd.server_close)
-        self.addCleanup(httpd.shutdown)
-        self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
-        return engine, tok
-
-    def post(self, body):
-        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read())
-
-    def test_auto_max_opens_thinking_and_parses_tool_call(self):
-        engine, tok = self.server("I should use the function.</think>\n\n" + self.CALL)
-        body = self.post({"model": "red-snow", "reasoning_effort": "max", "tools": [
-            {"type": "function", "function": self.TOOL}], "tool_choice": "auto",
-            "messages": [{"role": "user", "content": "Use add_numbers for 137+268."}]})
-        prompt = tok.decode(engine.last_prompt)
-        self.assertIn("<tools>add_numbers</tools>", prompt)
-        self.assertTrue(prompt.endswith("<|assistant|><think>"))
-        self.assertEqual(body["choices"][0]["finish_reason"], "tool_calls")
-        fn = body["choices"][0]["message"]["tool_calls"][0]["function"]
-        self.assertEqual((fn["name"], json.loads(fn["arguments"])), ("add_numbers", {"a": 137, "b": 268}))
-
-    def test_required_call_keeps_thinking_off(self):
-        engine, tok = self.server(self.CALL[len("<tool_call>"):])
-        body = self.post({"model": "red-snow", "reasoning_effort": "max", "tools": [
-            {"type": "function", "function": self.TOOL}], "tool_choice": "required",
-            "messages": [{"role": "user", "content": "Use add_numbers for 137+268."}]})
-        prompt = tok.decode(engine.last_prompt)
-        self.assertTrue(prompt.endswith("<|assistant|><tool_call>"))
-        self.assertNotIn("<think>", prompt[-40:])
-        self.assertEqual(body["choices"][0]["finish_reason"], "tool_calls")
-        fn = body["choices"][0]["message"]["tool_calls"][0]["function"]
-        self.assertEqual((fn["name"], json.loads(fn["arguments"])), ("add_numbers", {"a": 137, "b": 268}))
 
 
 class ForcedToolCalls(unittest.TestCase):

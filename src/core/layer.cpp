@@ -33,9 +33,7 @@
 #include <cstdlib>
 #include <exception>
 #include <cuda_runtime.h>
-#if !defined(STRATA_USE_HIP)
 #include <cuda.h>   // (the virtual memory API's types; its functions come through the runtime's entry points)
-#endif
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -561,7 +559,6 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 // management, located on the host) backed from its start as the sequence reaches it, in steps of kGrowCells, so
 // the copy's addresses - captured by the graphs, identity layout - never change.  Where the driver has no host
 // location for it (attribute 141) the copy is pinned whole, as before.  MAYA_KV_GROW=0 pins it whole.
-#if !defined(STRATA_USE_HIP)
 namespace {
 constexpr int64_t kGrowCells = 8192;   // the cells mapped past the ones asked for, and the step
 
@@ -696,18 +693,12 @@ bool grow_to(HostGrow& g, int64_t cells, std::string& err) {
 }
 }  // namespace
 
-#endif  // !STRATA_USE_HIP (AMD: the copy is pinned whole)
 
 bool qsa_kv_host_reserve(const QsaState& st, int64_t cells, std::string& err) {
     if (st.host_grow == nullptr) return true;
-#if defined(STRATA_USE_HIP)
-    (void) cells; (void) err;
-    return true;
-#else
     HostGrow& g = *static_cast<HostGrow*>(st.host_grow);
     if ((cells + g.page_size - 1) / g.page_size <= g.blocks) return true;   // (read unlocked: it only grows)
     return grow_to(g, cells, err);
-#endif
 }
 
 bool qsa_kv_host_reserve(const QsaState* states, int64_t n, int64_t cells, std::string& err) {
@@ -797,7 +788,6 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
     st.host_grow = nullptr;
-#if !defined(STRATA_USE_HIP)
     if (p.mode != 0) {
         // grown with the sequence where the driver allows it (the note above qsa_kv_host_reserve)
         {
@@ -866,7 +856,6 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             }
         }
     }
-#endif
     if (p.mode != 0 && st.host_grow == nullptr) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;

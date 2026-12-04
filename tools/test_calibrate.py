@@ -126,8 +126,8 @@ class SetupIntegration(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_calibrate_config_writes_and_remembers(self):
-        cfg_path = Path(self.tmp.name) / "strata-q2_0.json"
-        cfg = {"exe": "x", "args": list(BASE), "model_name": "qwen3.8-flash-next-q2_0"}
+        cfg_path = Path(self.tmp.name) / "qwen4-35b.json"
+        cfg = {"exe": "x", "args": list(BASE), "model_name": "qwen4-35b-a3b"}
         cfg_path.write_text(json.dumps(cfg))
         CAL.run = lambda c, say=print, start_engine=None: {"settings": {"--pcie-frac": "0.20"}, "report": {"tok_s": 61.2}}
         self.assertTrue(self.S.calibrate_config(cfg_path))
@@ -142,7 +142,7 @@ class SetupIntegration(unittest.TestCase):
         self.assertIsNone(self.S.saved_calibration(other))
 
     def test_failed_calibration_keeps_defaults(self):
-        cfg_path = Path(self.tmp.name) / "strata-q2_0.json"
+        cfg_path = Path(self.tmp.name) / "qwen4-35b.json"
         cfg_path.write_text(json.dumps({"exe": "x", "args": list(BASE), "model_name": "m"}))
 
         def boom(*a, **k):
