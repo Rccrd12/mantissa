@@ -8687,14 +8687,20 @@ int main(int argc, char** argv) {
                 }
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 const Clock::time_point tw1 = Clock::now();
-                std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
+                // The adaptive tier's host work (ranking, its copies' submission) runs while the GPU commits and drafts.
+                // On the host thread by default, between queuing the draft and collecting it: on its own thread it
+                // waited ~5 ms a window to be scheduled beside the spinning expert pool (round 2 of the 65 tok/s
+                // pass: the thread ran 2.4 ms, the join waited 5.4).  MAYA_ADAPT_THREAD=1: its own thread, as before.
+                static const bool adapt_on_thread = [] { const char* v = std::getenv("MAYA_ADAPT_THREAD"); return v != nullptr && std::atoi(v) != 0; }();
+                std::thread adapt_thr;
                 bool adapt_ok = true;
-                if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0)
-                    adapt_thr = std::thread([&] {
-                        const Clock::time_point ta = Clock::now();
-                        adapt_ok = adapt();
-                        dt_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
-                    });
+                const bool adapt_now = !drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0;
+                auto run_adapt = [&] {
+                    const Clock::time_point ta = Clock::now();
+                    adapt_ok = adapt();
+                    dt_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+                };
+                if (adapt_now && adapt_on_thread) adapt_thr = std::thread(run_adapt);
                 // (the tokens this window will emit, worked out first: the draft is queued behind the commit before
                 // the host prints them, so the GPU commits and drafts while the host writes the stream)
                 bool will_draft = true;
@@ -8758,6 +8764,7 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
+                if (adapt_now && !adapt_on_thread) run_adapt();   // (the GPU commits and drafts meanwhile)
                 const bool drafted = defer ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) req_spec_min_p)
                                            : eos || produced_n >= max_new ||
                                                  mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
@@ -9616,10 +9623,12 @@ int main(int argc, char** argv) {
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
             const unsigned long long fr1 = fault_trace_on() ? fault_count() : 0;
             if (fault_trace_on()) faults_window += fr1 - fr0;
+            // (on the host thread between queuing the draft and collecting it; MAYA_ADAPT_THREAD=1: its own thread)
+            static const bool adapt_on_thread = [] { const char* v = std::getenv("MAYA_ADAPT_THREAD"); return v != nullptr && std::atoi(v) != 0; }();
             std::thread adapt_thr;
             bool adapt_ok = true;
-            if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0)
-                adapt_thr = std::thread([&] { adapt_ok = adapt(); });
+            const bool adapt_now = !drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0;
+            if (adapt_now && adapt_on_thread) adapt_thr = std::thread([&] { adapt_ok = adapt(); });
             bool will_draft = use_mtp;   // (worked out first: the draft is queued behind a deferred commit)
             {
                 size_t n_out = produced.size();
@@ -9660,6 +9669,7 @@ int main(int argc, char** argv) {
                 break;
             }
             const unsigned long long fr2 = fault_trace_on() ? fault_count() : 0;
+            if (adapt_now && !adapt_on_thread) adapt_ok = adapt();   // (the GPU commits and drafts meanwhile)
             const bool drafted = defer ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) o.spec_min_p)
                                        : !use_mtp || (int64_t) produced.size() >= o.max_new ||
                                              mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),

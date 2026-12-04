@@ -10119,6 +10119,24 @@ def qwen_model_step(a, d: Path, quant: str = "q5_k_m", models: Path | None = Non
     return files
 
 
+QWEN4_DRAFT_VOCAB = 32768   # the drafter's head: the first 32,768 BPE ids + the special tokens (of 248,320)
+
+
+def qwen4_draft_vocab(pack: Path, gguf: Path, env: dict | None = None, force: bool = False) -> None:
+    """<pack>/mtp/draft_vocab.bin for Qwen4 35B-A3B: the MTP drafter scores only these rows of the head (the engine
+    reads the file when the drafter binds).  Its whole 248,320-row head took 2.2 ms of a ~34 ms decode round on an
+    RTX 5070 Laptop, the subset 1.1 ms, with the same tokens per round (the 65 tok/s pass, round 2).  Written when
+    missing (an older pack gets it at the next setup), again with a new pack."""
+    out = pack / "mtp" / "draft_vocab.bin"
+    if out.exists() and not force:
+        return
+    r = run([sys.executable, str(ROOT / "tools" / "draft_vocab.py"), "--gguf", str(gguf), "--first",
+             str(QWEN4_DRAFT_VOCAB), "--out", str(out)], env=env, check=False)
+    if r.returncode != 0:   # (a pack without it drafts over the whole head: slower, not wrong)
+        out.unlink(missing_ok=True)
+        say("  (the drafter's head subset could not be written: it drafts over the whole head)")
+
+
 def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None = None, quant: str = "q5_k_m") -> Path:
     """tools/iq_pack.py's pack in <model>/pack (the index of every tensor, the small float weights, the tokenizer with
     the GGUF's chat template), and the MTP drafter built from the GGUF's NextN block (<pack>/mtp, tools/mtp_from_gguf.py;
@@ -10130,6 +10148,8 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
     if not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools and \
             all((pack / f).exists() for f in need) and pack_stale(pack, files) is None:
         ok(f"pack already built: {pack}")
+        if quant == QWEN4:
+            qwen4_draft_vocab(pack, files[0], env=dict(os.environ, MAYA_GGUF_PY=str(llama / "gguf-py")))
         return pack
     if not os.access(d, os.W_OK):
         fail(f"{d} is not writable: the pack is written next to the GGUF file")
@@ -10147,6 +10167,8 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
         "bits for the drafts; a few minutes) ...")
     run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_gguf or files[0]),
          "--out", str(pack / "mtp")], env=env)
+    if quant == QWEN4:
+        qwen4_draft_vocab(pack, files[0], env=env, force=True)
     profile = QWEN4_PROFILE if quant == QWEN4 else QWEN_PROFILE   # (the shipped ranking: which start in VRAM;
     if profile.exists():                                          #  each model its own - 40 x 256 for Qwen4-35B)
         shutil.copyfile(profile, pack / "expert-profile.bin")
