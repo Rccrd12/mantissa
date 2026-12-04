@@ -796,7 +796,9 @@ QWEN4_DEFAULT_CONTEXT = 65536
 QWEN4_KV_BYTES = 10 * (2 * 2 * 256 + 2 * 2 * 256 // 64 * 2 + 128)
 QWEN4_KV_VRAM = 0.03                               # (the share of the VRAM the resident KV cells may take)
 # the engine's settings measured best for it (on top of write_config_qwen's own, with --spec 2 and --prefill 2048)
-QWEN4_ARGS = ["--ple-io", "direct", "--ple-inflight", "256", "--experts-from-gguf", "auto"]
+# (--vram-reserve-mib 1200: on the 8 GB laptop 1200 decodes like 700 - the adaptive tier makes up the ~280 slots -
+# and a 128K prompt there once ran the card out of memory with 700's ~360 MB left free)
+QWEN4_ARGS = ["--ple-io", "direct", "--ple-inflight", "256", "--experts-from-gguf", "auto", "--vram-reserve-mib", "1200"]
 # unsloth's GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key
 QWEN_UNSLOTH = {QWEN_UD: (QWEN_UD_DIR, QWEN_UD_MANIFEST, QWEN_UD_MODEL_NAME),
                 QWEN4: (QWEN4_DIR, QWEN4_MANIFEST, QWEN4_MODEL_NAME)}
