@@ -205,7 +205,7 @@
 .think__body { margin: 6px 0 4px; padding: 2px 0 2px 16px; border-left: 2px solid var(--st-line-strong); color: var(--st-ink-muted);
                font-size: var(--st-fs-md); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow-y: auto; }
 .answer__body:empty { display: none; }
-.answer__body.is-streaming > :last-child:not(.code):not(.tool)::after, .answer__body.is-streaming > :last-child > li:last-child::after {
+.answer__body.is-streaming > :last-child:not(.code):not(.tool):not(.md-math):not(.md-table):not(.md-rows):not(.rc-callout):not(.md-tasks):not(.md-rule)::after, .answer__body.is-streaming > :last-child > li:last-child::after {
   content: ""; display: inline-block; width: 9px; height: 18px; margin-left: 3px; vertical-align: -3px; border-radius: 2px;
   background: var(--st-accent); animation: pulse 1s ease-in-out infinite; }
 .answer__body.is-streaming > ul:last-child::after, .answer__body.is-streaming > ol:last-child::after { display: none; }

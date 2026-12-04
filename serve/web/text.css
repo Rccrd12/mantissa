@@ -1,0 +1,325 @@
+/* serve/web/text.css - an answer's text as Lumo draws it (text.js, built from Lumo's views/markdown.ts and math.ts):
+   paragraphs, headings, lists, quotes, tables, GitHub's alerts, task lists and TeX as MathML.  The math rules are
+   Lumo's (windows/src/styles/06-markdown.css, MIT), their colours the page's ink; the rest in Mantissa's tokens. */
+
+/* Latin Modern Math: the face of LaTeX with the tables MathML needs (GUST Font License: fonts/GUST-FONT-LICENSE-latinmodern.txt) */
+@font-face {
+  font-family: "Latin Modern Math";
+  src: url("../fonts/latinmodern-math.woff2") format("woff2");
+  font-display: swap;
+}
+
+/* ---------------------------------------------------------------- blocks */
+.prose > .md-p, .prose > .md-h, .prose > .md-item, .prose > .md-quote, .prose > .md-math, .prose > .md-table,
+.prose > .md-rows, .prose > .md-rule, .prose > .rc-callout, .prose > .md-tasks, .prose > .md-pre { margin: 0; }
+.prose > * + .md-p, .prose > * + .md-quote, .prose > * + .md-math, .prose > * + .md-table, .prose > * + .md-rows,
+.prose > * + .rc-callout, .prose > * + .md-tasks, .prose > * + .md-item, .prose > * + .md-pre { margin-top: 12px; }
+.prose > .md-item + .md-item { margin-top: 6px; }
+.prose > * + .md-h { margin-top: 22px; }
+.prose > .md-h + * { margin-top: 8px; }
+.prose > * + .md-rule { margin-top: 20px; }
+.prose > .md-rule + * { margin-top: 20px; }
+
+.md-p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.md-h { font-size: var(--st-fs-chat); font-weight: 650; line-height: 1.4; color: var(--st-ink); overflow-wrap: anywhere; }
+.md-h1 { font-size: var(--st-fs-lg); font-weight: 700; }
+.prose strong { font-weight: 650; color: var(--st-ink); }
+
+.md-item { display: flex; align-items: flex-start; gap: 10px; }
+.md-bullet { flex: 0 0 auto; min-width: 14px; color: var(--st-accent-text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.md-item > .md-p { flex: 1 1 auto; min-width: 0; }
+
+.md-quote { display: flex; align-items: stretch; gap: 12px; }
+.md-quote > i { flex: 0 0 3px; border-radius: 2px; background: var(--st-line-strong); }
+.md-quote-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.md-quote .md-p { color: var(--st-ink-soft); }
+
+.md-rule { width: 100%; border: 0; border-top: 1px solid var(--st-line); }
+
+.md-code { font-family: var(--st-font-mono); font-size: .875em; padding: 1px 6px; border-radius: var(--st-r-xs);
+           background: var(--st-surface-2); border: 1px solid var(--st-line); }
+.md-link { color: var(--st-accent-text); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
+.md-link:hover { text-decoration-thickness: 2px; }
+
+/* a code block before md.js hands its own over (never on the page; the tests) */
+.md-pre { display: flex; gap: 8px; padding: 12px; border-radius: var(--st-r-md); background: var(--st-code-bg); border: 1px solid var(--st-line); }
+.md-pre pre { flex: 1 1 auto; min-width: 0; margin: 0; font-family: var(--st-font-mono); font-size: var(--st-fs-sm); white-space: pre-wrap; }
+
+/* a copy button (a formula's TeX) */
+.md-copy { display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: var(--st-r-pill);
+           background: var(--st-surface-2); color: var(--st-ink-muted); cursor: pointer; }
+.md-copy:hover { color: var(--st-ink); }
+.md-copy.done { color: var(--st-ok-text); }
+
+/* tables: as wide as they need, scrolling on their own when wider than the chat */
+.md-table { width: fit-content; max-width: 100%; overflow-x: auto; border: 1px solid var(--st-line); border-radius: var(--st-r-lg); white-space: normal; }
+.md-table table { border-collapse: collapse; font-size: var(--st-fs-md); line-height: 1.5; }
+.md-table th, .md-table td { padding: 9px 14px; text-align: start; vertical-align: top; border-bottom: 1px solid var(--st-line);
+                             overflow-wrap: break-word; min-width: 64px; max-width: 320px; }
+.md-table th { font-weight: 600; color: var(--st-ink); background: var(--st-surface-2); white-space: nowrap; }
+.md-table tbody tr:last-child td { border-bottom: 0; }
+.md-table tbody tr:hover td { background: color-mix(in srgb, var(--st-surface-2) 50%, transparent); }
+/* too many columns for the chat: row by row, its first cell a title */
+.md-rows { display: flex; flex-direction: column; border: 1px solid var(--st-line); border-radius: var(--st-r-lg); white-space: normal; }
+.md-row { display: flex; flex-direction: column; gap: 3px; padding: 10px 14px; font-weight: 600; color: var(--st-ink); overflow-wrap: break-word; min-width: 0; }
+.md-row + .md-row { border-top: 1px solid var(--st-line); }
+.md-field { font-size: var(--st-fs-md); font-weight: 400; color: var(--st-ink-soft); }
+.md-field-name { color: var(--st-ink-muted); margin-inline-end: 8px; }
+
+/* GitHub's alerts: > [!NOTE], [!TIP], [!IMPORTANT], [!WARNING], [!CAUTION] */
+.rc-callout { --c: var(--st-info); display: flex; flex-direction: column; gap: 6px; padding: 12px 16px 14px; min-width: 0; white-space: normal;
+              border-radius: var(--st-r-lg); border: 1px solid color-mix(in srgb, var(--c) 28%, transparent);
+              background: color-mix(in srgb, var(--c) 8%, transparent); }
+.rc-callout-head { display: flex; align-items: center; gap: 8px; color: color-mix(in srgb, var(--c) 82%, var(--st-ink)); font-size: var(--st-fs-md); font-weight: 650; }
+.rc-callout-head svg { width: 15px !important; height: 15px !important; }
+.rc-callout-head strong { color: inherit; font-weight: 800; }
+.rc-callout-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.rc-callout .md-math { padding: 2px 0; }
+.rc-callout .md-math .md-copy { display: none; }
+.rc-tip { --c: var(--st-ok); }
+.rc-important { --c: var(--st-accent); }
+.rc-warning { --c: var(--st-warn); }
+.rc-caution { --c: var(--st-danger); }
+
+/* a task list: - [ ] and - [x] */
+.md-tasks { display: flex; flex-direction: column; gap: 6px; }
+.md-tasks-title { font-weight: 650; color: var(--st-ink); margin-bottom: 2px; }
+.md-task-box { flex: 0 0 auto; display: inline-grid; place-items: center; width: 18px; height: 18px; margin-top: .2em;
+               border-radius: 6px; border: 1.5px solid var(--st-line-strong); color: var(--st-accent-ink); }
+.md-task-box.done { background: var(--st-accent); border-color: var(--st-accent); }
+.md-task.done > .md-p { color: var(--st-ink-muted); text-decoration: line-through; text-decoration-color: var(--st-line-strong); }
+
+/* ---------------------------------------------------------------- TeX, as MathML */
+/* A formula among the words, a size up; on a line of its own, centred, scrolling sideways when wider than the chat,
+   its TeX one click away (the copy button at its right). */
+.md-math { position: relative; padding: 4px 36px; white-space: normal; }
+.md-math-scroll { padding: 0 6px; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; scrollbar-color: var(--st-line-strong) transparent; }
+.md-math .md-copy { position: absolute; top: 50%; right: 0; transform: translateY(-50%); opacity: 0; transition: opacity .15s; }
+.md-math:hover .md-copy, .md-math .md-copy:focus-visible, .md-math .md-copy.done { opacity: 1; }
+@media (hover: none) { .md-math .md-copy { opacity: .7; } }
+/* an inline formula broken where TeX would (after = or +): its pieces side by side */
+.mx-wrap { display: inline; }
+
+math.mx {
+  font-family: "Latin Modern Math", "Cambria Math", "STIX Two Math", math;
+  font-size: 1.16em;
+  font-weight: 400;
+}
+
+math.mx-display {
+  display: block math;
+  width: max-content;
+  margin: 0 auto;
+  padding: 2px 0;
+  font-size: 1.36em;
+}
+
+/* Wider than the chat: the side where the formula goes on fades out, so a
+   cut formula never reads as a whole one. Only while it can scroll (the
+   timeline is inactive otherwise), and with no script. */
+@property --md-fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --md-fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes md-math-fade {
+  from {
+    --md-fade-start: 0px;
+    --md-fade-end: 28px;
+  }
+  8%,
+  92% {
+    --md-fade-start: 28px;
+    --md-fade-end: 28px;
+  }
+  to {
+    --md-fade-start: 28px;
+    --md-fade-end: 0px;
+  }
+}
+
+.md-math-scroll {
+  animation: md-math-fade linear both;
+  animation-timeline: scroll(self inline);
+  mask-image: linear-gradient(to right, transparent, #000 var(--md-fade-start), #000 calc(100% - var(--md-fade-end)), transparent);
+}
+
+/* \vec's arrow: small, as TeX draws it, not a whole →. */
+math.mx .mx-vec {
+  font-size: 0.72em;
+}
+
+/* \sqrt (views/math.ts): the radical sign and its bar as one line, the sign
+   as tall as what it holds, the bar as long. */
+/* A minus beside a fraction (views/math.ts fractionMinus): the rule is the
+   fraction's, the glyph only there for the copied text. */
+math.mx .mx-minus > mfrac {
+  padding: 0;
+}
+
+math.mx .mx-minus mo {
+  -webkit-text-fill-color: transparent;
+}
+
+math.mx .mx-sqrt {
+  padding: 0.16em 0.06em 0.12em 0.62em;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 100' preserveAspectRatio='none'%3E%3Cpath d='M0.6 62 L2.4 56.5 L5 97 L9.7 0.6' fill='none' stroke='%23eceef1' stroke-width='1.2' stroke-linejoin='round' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E"), linear-gradient(currentColor, currentColor);
+  background-repeat: no-repeat;
+  background-size: 0.6em 100%, calc(100% - 0.58em) 1.2px;
+  background-position: left top, right top;
+}
+
+/* A brace with its note under or over it (views/math.ts): TeX's thin space
+   each side, so the notes of two braces side by side don't run together. */
+math.mx .mx-noted {
+  padding-inline: 0.1667em;
+}
+
+math.mx .mx-root-index {
+  font-size: 0.6em;
+  margin-right: -0.42em;
+}
+
+/* \overline and \underline (views/math.ts): a rule as long as what it
+   covers, TeX's thickness, with room between it and the letters. */
+math.mx .mx-overline,
+math.mx .mx-underline {
+  background-image: linear-gradient(currentColor, currentColor);
+  background-repeat: no-repeat;
+  background-size: 100% 0.05em;
+}
+
+math.mx .mx-overline {
+  padding-top: 0.2em;
+  background-position: left 0.04em;
+}
+
+math.mx .mx-underline {
+  padding-bottom: 0.2em;
+  background-position: left bottom 0.04em;
+}
+
+/* \widetilde and \widecheck (views/math.ts): the mark as wide as what it
+   covers; the math font stretches only \widehat's. */
+math.mx .mx-widetilde,
+math.mx .mx-widecheck {
+  padding-top: 0.32em;
+  background-repeat: no-repeat;
+  background-position: center 0.02em;
+  background-size: calc(100% - 0.1em) 0.26em;
+}
+
+math.mx .mx-widetilde {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 20' preserveAspectRatio='none'%3E%3Cpath d='M2 16 C20 2 35 2 50 10 S80 18 98 4' fill='none' stroke='%23eceef1' stroke-width='1.3' stroke-linecap='round' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E");
+}
+
+math.mx .mx-widecheck {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 20' preserveAspectRatio='none'%3E%3Cpath d='M2 2 L50 17 L98 2' fill='none' stroke='%23eceef1' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E");
+}
+
+/* \overbrace and \underbrace (views/math.ts): the brace in pieces, as wide
+   as what it spans: the two ends, the point in the middle, the lines between. */
+math.mx .mx-overbrace,
+math.mx .mx-underbrace {
+  background-repeat: no-repeat;
+}
+
+math.mx .mx-overbrace {
+  padding-top: 0.55em;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M1 9.5 Q1 5 5.5 5 H10' fill='none' stroke='%23f1f2f4' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M0 5 H4.5 Q9 5 9 9.5' fill='none' stroke='%23f1f2f4' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 10' preserveAspectRatio='none'%3E%3Cpath d='M0 5 H5 Q9 5 10 0.8 Q11 5 15 5 H20' fill='none' stroke='%23f1f2f4' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), linear-gradient(transparent calc(50% - 0.028em), currentColor calc(50% - 0.028em), currentColor calc(50% + 0.028em), transparent calc(50% + 0.028em)), linear-gradient(transparent calc(50% - 0.028em), currentColor calc(50% - 0.028em), currentColor calc(50% + 0.028em), transparent calc(50% + 0.028em));
+  background-size: 0.5em 0.5em, 0.5em 0.5em, 1em 0.5em, calc(50% - 0.95em) 0.5em, calc(50% - 0.95em) 0.5em;
+  background-position: left top, right top, center top, 0.45em top, right 0.45em top;
+}
+
+math.mx .mx-underbrace {
+  padding-bottom: 0.55em;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M1 0.5 Q1 5 5.5 5 H10' fill='none' stroke='%23f1f2f4' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M0 5 H4.5 Q9 5 9 0.5' fill='none' stroke='%23f1f2f4' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 10' preserveAspectRatio='none'%3E%3Cpath d='M0 5 H5 Q9 5 10 9.2 Q11 5 15 5 H20' fill='none' stroke='%23f1f2f4' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), linear-gradient(transparent calc(50% - 0.028em), currentColor calc(50% - 0.028em), currentColor calc(50% + 0.028em), transparent calc(50% + 0.028em)), linear-gradient(transparent calc(50% - 0.028em), currentColor calc(50% - 0.028em), currentColor calc(50% + 0.028em), transparent calc(50% + 0.028em));
+  background-size: 0.5em 0.5em, 0.5em 0.5em, 1em 0.5em, calc(50% - 0.95em) 0.5em, calc(50% - 0.95em) 0.5em;
+  background-position: left bottom, right bottom, center bottom, 0.45em bottom, right 0.45em bottom;
+}
+
+/* \mathbf on a symbol with no bold letter of its own (Greek), and \textbf's
+   words. Latin letters and digits are the font's own bold ones (𝐁, views/math.ts
+   styled): the math font has one weight only, so a weight on them would make
+   the WebView thicken them once more, a 𝐁 run into the 𝑑 before it. */
+math.mx mi.mx-bold,
+math.mx .mx-bold mtext {
+  font-weight: 700;
+}
+
+/* Matrices, cases and aligned rows: TeX's room between columns and rows. */
+math.mx mtd {
+  padding: 0.15em 0.5em;
+}
+
+math.mx .mx-grid-aligned mtd {
+  padding: 0.2em 0;
+}
+
+math.mx .mx-grid-aligned .mx-cell-pair {
+  padding-left: 1.5em;
+}
+
+math.mx .mx-grid-cases mtd {
+  padding: 0.15em 1em 0.15em 0.15em;
+}
+
+math.mx .mx-grid-small {
+  font-size: 0.75em;
+}
+
+math.mx .mx-grid-small mtd {
+  padding: 0;
+}
+
+math.mx .mx-box {
+  padding: 0.15em 0.35em;
+  border: 1px solid currentColor;
+  border-radius: 2px;
+}
+
+/* \cancel, \bcancel, \xcancel and \sout: a line across. */
+math.mx .mx-cancel {
+  --stroke: linear-gradient(to top right, transparent calc(50% - 0.6px), currentColor calc(50% - 0.6px), currentColor calc(50% + 0.6px), transparent calc(50% + 0.6px));
+  --back: linear-gradient(to bottom right, transparent calc(50% - 0.6px), currentColor calc(50% - 0.6px), currentColor calc(50% + 0.6px), transparent calc(50% + 0.6px));
+  padding: 0 0.1em;
+}
+
+math.mx .mx-cancel.mx-cancel {
+  background: var(--stroke);
+}
+
+math.mx .mx-cancel.mx-bcancel {
+  background: var(--back);
+}
+
+math.mx .mx-cancel.mx-xcancel {
+  background: var(--stroke), var(--back);
+}
+
+math.mx .mx-cancel.mx-sout {
+  background: linear-gradient(transparent calc(50% - 0.6px), currentColor calc(50% - 0.6px), currentColor calc(50% + 0.6px), transparent calc(50% + 0.6px));
+}
+
+[data-theme="light"] math.mx .mx-sqrt {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 100' preserveAspectRatio='none'%3E%3Cpath d='M0.6 62 L2.4 56.5 L5 97 L9.7 0.6' fill='none' stroke='%2318181d' stroke-width='1.2' stroke-linejoin='round' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E"), linear-gradient(currentColor, currentColor);
+}
+[data-theme="light"] math.mx .mx-widetilde {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 20' preserveAspectRatio='none'%3E%3Cpath d='M2 16 C20 2 35 2 50 10 S80 18 98 4' fill='none' stroke='%2318181d' stroke-width='1.3' stroke-linecap='round' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E");
+}
+[data-theme="light"] math.mx .mx-widecheck {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 20' preserveAspectRatio='none'%3E%3Cpath d='M2 2 L50 17 L98 2' fill='none' stroke='%2318181d' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E");
+}
+[data-theme="light"] math.mx .mx-overbrace {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M1 9.5 Q1 5 5.5 5 H10' fill='none' stroke='%2318181d' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M0 5 H4.5 Q9 5 9 9.5' fill='none' stroke='%2318181d' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 10' preserveAspectRatio='none'%3E%3Cpath d='M0 5 H5 Q9 5 10 0.8 Q11 5 15 5 H20' fill='none' stroke='%2318181d' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), linear-gradient(transparent calc(50% - 0.028em), currentColor calc(50% - 0.028em), currentColor calc(50% + 0.028em), transparent calc(50% + 0.028em)), linear-gradient(transparent calc(50% - 0.028em), currentColor calc(50% - 0.028em), currentColor calc(50% + 0.028em), transparent calc(50% + 0.028em));
+}
+[data-theme="light"] math.mx .mx-underbrace {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M1 0.5 Q1 5 5.5 5 H10' fill='none' stroke='%2318181d' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M0 5 H4.5 Q9 5 9 0.5' fill='none' stroke='%2318181d' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 10' preserveAspectRatio='none'%3E%3Cpath d='M0 5 H5 Q9 5 10 9.2 Q11 5 15 5 H20' fill='none' stroke='%2318181d' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), linear-gradient(transparent calc(50% - 0.028em), currentColor calc(50% - 0.028em), currentColor calc(50% + 0.028em), transparent calc(50% + 0.028em)), linear-gradient(transparent calc(50% - 0.028em), currentColor calc(50% - 0.028em), currentColor calc(50% + 0.028em), transparent calc(50% + 0.028em));
+}

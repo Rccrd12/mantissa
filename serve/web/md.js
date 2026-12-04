@@ -1,7 +1,8 @@
-// serve/web/md.js - an answer's Markdown as HTML (escaped first, then formatted), its code blocks with a small local
-// syntax highlighter (no library), and the code blocks' buttons.  Streaming answers are patched in place (patchHtml).
+// serve/web/md.js - an answer's Markdown as HTML (Lumo's renderer, text.js: built from text, never from markup), its code
+// blocks with a small local syntax highlighter (no library), and the buttons of code blocks and formulas.  Streaming answers are patched in place (patchHtml).
 import {SPRITE, esc, download} from "./lib.js";
 import {copyText, openDialog} from "./state.js";
+import {markdownHtml, setCodeBlock} from "./text.js";
 
 const ico = (name) => `<svg class="st-icon st-icon--sm" aria-hidden="true"><use href="${SPRITE}#i-${name}"/></svg>`;
 
@@ -72,16 +73,6 @@ export function highlight(code, lang) {
 }
 
 // ------------------------------------------------------------------ Markdown
-function inline(s) {
-  const codes = [];
-  s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
-  s = esc(s)
-    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g, "$1<em>$2</em>")
-    .replace(/~~([^~\n]+)~~/g, "<del>$1</del>")
-    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline">${esc(codes[+i])}</code>`);
-}
 export const CODE_EXT = {python: "py", py: "py", javascript: "js", js: "js", jsx: "jsx", typescript: "ts", ts: "ts", tsx: "tsx",
   html: "html", htm: "html", css: "css", scss: "scss", json: "json", bash: "sh", sh: "sh", shell: "sh", zsh: "sh",
   c: "c", h: "h", cpp: "cpp", "c++": "cpp", hpp: "hpp", cuda: "cu", cu: "cu", rust: "rs", rs: "rs", go: "go", java: "java",
@@ -100,93 +91,27 @@ export function codeBlock(lang, code, complete = true) {
   return `<div class="code" data-lang="${esc(l)}"><div class="code__head"><span class="code__lang">${esc(l || "code")}</span>` +
     `<span class="code__actions">${actions}</span></div><pre><code>${highlight(code, l)}</code></pre></div>`;
 }
-// a list, nested by indentation: [{indent, ordered, start, text}]
-function renderList(items) {
-  let pos = 0;
-  const build = (indent) => {
-    const first = items[pos];
-    const tag = first.ordered ? "ol" : "ul";
-    let html = `<${tag}${first.ordered && first.start && first.start !== 1 ? ` start="${first.start}"` : ""}>`;
-    while (pos < items.length && items[pos].indent >= indent) {
-      const it = items[pos];
-      if (it.indent > indent) {                     // a deeper level: inside the item before it
-        const sub = build(it.indent);
-        html = html.endsWith("</li>") ? `${html.slice(0, -5)}${sub}</li>` : `${html}<li>${sub}</li>`;
-        continue;
-      }
-      html += `<li>${inline(it.text)}</li>`;
-      pos++;
-    }
-    return `${html}</${tag}>`;
-  };
-  let out = "";
-  while (pos < items.length) out += build(items[pos].indent);
-  return out;
-}
-const LIST_RE = /^(\s*)(?:([-*+])|(\d+)[.)])\s+(.*)$/;
-function blocks(text) {
-  const out = [], lines = text.split("\n");
-  let para = [];
-  const flushPara = () => { if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; };
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
-    let m;
-    if (!l.trim()) { flushPara(); continue; }
-    if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { flushPara(); const t = m[1].length <= 2 ? "h3" : "h4"; out.push(`<${t}>${inline(m[2])}</${t}>`); continue; }
-    if (/^\s*([-*_])\s*\1\s*\1[\s\1]*$/.test(l)) { flushPara(); out.push("<hr>"); continue; }
-    if ((m = l.match(/^>\s?(.*)$/))) { flushPara(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
-    if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
-      flushPara();
-      const cells = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
-      let html = `<div class="table-scroll"><table><thead><tr>${cells(l).map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>`;
-      i += 2;
-      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) html += `<tr>${cells(lines[i++]).map((c) => `<td>${c}</td>`).join("")}</tr>`;
-      i--;
-      out.push(html + "</tbody></table></div>");
-      continue;
-    }
-    if (LIST_RE.test(l)) {
-      flushPara();
-      const items = [];
-      while (i < lines.length) {
-        const L = lines[i], mm = L.match(LIST_RE);
-        if (mm) { items.push({indent: mm[1].replace(/\t/g, "    ").length, ordered: !mm[2], start: mm[3] ? +mm[3] : null, text: mm[4]}); i++; continue; }
-        if (L.trim() && /^\s{2,}\S/.test(L) && items.length) { items[items.length - 1].text += " " + L.trim(); i++; continue; }
-        break;
-      }
-      i--;
-      out.push(renderList(items));
-      continue;
-    }
-    para.push(l);
-  }
-  flushPara();
-  return out.join("");
-}
-export function markdown(text) {
-  let html = "", rest = text;
-  for (;;) {
-    const m = rest.match(/(^|\n)```([^\n`]*)\n/);
-    if (!m) { html += blocks(rest); break; }
-    html += blocks(rest.slice(0, m.index));
-    rest = rest.slice(m.index + m[0].length);
-    const end = rest.match(/(^|\n)```[ \t]*(\n|$)/);
-    if (!end) { html += codeBlock(m[2].trim(), rest, false); break; }         // still streaming
-    html += codeBlock(m[2].trim(), rest.slice(0, end.index));
-    rest = rest.slice(end.index + end[0].length);
-  }
-  return html;
+// An answer's Markdown and its TeX (as MathML), drawn by Lumo's renderer (text.js, built from serve/text): every block,
+// formula and table as Lumo draws them, the code blocks this file's own (codeBlock: highlighting and its buttons).
+// `streaming`: the text is still being written, its last line may be cut short.
+setCodeBlock((lang, code, complete) => {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = codeBlock(lang, code, complete);
+  return tpl.content.firstElementChild;
+});
+export function markdown(text, streaming = false) {
+  return markdownHtml(text, streaming);
 }
 // While a long answer streams, the part before its last blank line (outside a code block) is rendered once and kept;
 // only the tail is rendered again each frame (a 14K-token answer stays smooth).
 export function streamingMarkdown(m) {
   const t = m.text;
-  if (t.length < 6000) return markdown(t);
+  if (t.length < 6000) return markdown(t, true);
   const c = m._md || (Object.defineProperty(m, "_md", {value: {upto: 0, html: ""}, enumerable: false, writable: true}), m._md);
   let cut = t.lastIndexOf("\n\n", t.length - 3);
   while (cut > c.upto && ((t.slice(0, cut).match(/(^|\n)```/g) || []).length % 2)) cut = t.lastIndexOf("\n\n", cut - 1);
   if (cut > c.upto) { c.html += markdown(t.slice(c.upto, cut)); c.upto = cut; }
-  return c.html + markdown(t.slice(c.upto));
+  return c.html + markdown(t.slice(c.upto), true);
 }
 
 // an answer's new HTML into its element with the fewest DOM changes (it repaints up to every frame while it streams):
@@ -220,6 +145,14 @@ function patchCode(a, b) {
 
 // ------------------------------------------------------------------ the code blocks' buttons (answers and Settings' examples)
 export function onCodeClick(e) {
+  const copy = e.target.closest("[data-copy]");
+  if (copy) {
+    copyText(copy.dataset.copy, true);
+    copy.classList.add("done");
+    copy.title = "Copied";
+    setTimeout(() => { copy.classList.remove("done"); copy.title = "Copy"; }, 1500);
+    return;
+  }
   const b = e.target.closest("[data-code-copy], [data-code-wrap], [data-code-download], [data-code-preview]");
   if (!b) return;
   const block = b.closest(".code"), code = block.querySelector("pre").textContent, lang = block.dataset.lang || "";

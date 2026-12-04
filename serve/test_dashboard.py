@@ -947,6 +947,28 @@ console.log(JSON.stringify(out));""")
         self.assertTrue((ROOT / "serve" / "web" / "fonts" / "manrope-latin-wght.woff2").is_file())
         self.assertTrue((ROOT / "serve" / "web" / "fonts" / "OFL-manrope.txt").is_file())
 
+    def test_answers_are_drawn_by_lumos_renderer(self):
+        # Mantissa (2026-12-04): an answer's Markdown and TeX are Lumo's (serve/text, built into web/text.js), its math
+        # in Latin Modern Math; Lumo's own tests of it pass on the build (serve/text/test)
+        import subprocess
+        web = ROOT / "serve" / "web"
+        md = (web / "md.js").read_text(encoding="utf-8")
+        self.assertIn('import {markdownHtml, setCodeBlock} from "./text.js";', md)
+        built = (web / "text.js").read_text(encoding="utf-8")
+        self.assertTrue(built.startswith("// Mantissa's text renderer"))
+        for name in ("markdownHtml", "setCodeBlock", "renderMath"):
+            self.assertRegex(built, rf"export \{{[^}}]*\b{name}\b")
+        page = (web / "index.html").read_text(encoding="utf-8")
+        sheets = re.findall(r'<link rel="stylesheet" href="web/([^"]+)">', page)
+        self.assertEqual(sheets[-2:], ["text.css", "mantissa.css"])
+        self.assertTrue((web / "fonts" / "latinmodern-math.woff2").is_file())
+        self.assertTrue((web / "fonts" / "GUST-FONT-LICENSE-latinmodern.txt").is_file())
+        self.assertTrue((ROOT / "serve" / "text" / "lumo" / "LICENSE").is_file())
+        tests = sorted(str(p) for p in (ROOT / "serve" / "text" / "test").glob("*.test.mjs"))
+        self.assertEqual(len(tests), 2)
+        r = subprocess.run(["node", "--test", *tests], capture_output=True, encoding="utf-8", timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
+
     def test_context_slider_reaches_each_models_own_top(self):
         # the Models page's Context size: Settings > Model's stops over each model's range (its trained context, up to
         # 1M), the size a config has kept as a stop of its own
