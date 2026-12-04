@@ -7593,7 +7593,12 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on(st->dev);
                     cudaEventRecord(st->adapt_ev, st->adapt_stream);
                 }
-            for (float& v : drive.d.usage) v *= 0.7f;
+            // 0.7 per 4 rounds (the default cadence): the same decay per ROUND at any --adapt-every, so a cadence
+            // of 1 with a quarter of the swaps ranks like the default while its copies spread over the rounds
+            // (submitted from pageable arena memory they block the adapt thread ~10 ms per 96, and the next window
+            // waits for its join)
+            static const float decay = (float) std::pow(0.7, (double) std::max(1, o.adapt_every) / 4.0);
+            for (float& v : drive.d.usage) v *= decay;
             return true;
         };
         // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
@@ -9346,7 +9351,12 @@ int main(int argc, char** argv) {
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
             }
             if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
-            for (float& v : drive.d.usage) v *= 0.7f;
+            // 0.7 per 4 rounds (the default cadence): the same decay per ROUND at any --adapt-every, so a cadence
+            // of 1 with a quarter of the swaps ranks like the default while its copies spread over the rounds
+            // (submitted from pageable arena memory they block the adapt thread ~10 ms per 96, and the next window
+            // waits for its join)
+            static const float decay = (float) std::pow(0.7, (double) std::max(1, o.adapt_every) / 4.0);
+            for (float& v : drive.d.usage) v *= decay;
             swaps_total += (int64_t) swaps.size();
             ms_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
             return true;
