@@ -1851,6 +1851,18 @@ bool GgufExpertSource::make_resident(const std::vector<std::pair<int32_t, int32_
     if (maps_.empty()) { err = "GgufExpertSource: not open"; return false; }
     if (arena_ != nullptr) { err = "GgufExpertSource: the resident arena is already made"; return false; }
     const auto& lay = strata::kernels::cpu::expert_layout();
+    // ---- how much of the tier CUDA registers.  Under Windows' WDDM, host memory registered with CUDA counts against
+    // the GPU's shared memory (half the RAM): an RTX 5070 Laptop with 32 GB took 15.67 GiB and then had no room for
+    // the hit path's device buffers at 15.89 (the Qwen4 port).  The CPU lane needs none of it registered - only the
+    // copies to the GPU do - so on Windows the registration stops at 40% of the RAM and the rest of the tier stays
+    // resident through the working-set lock (PinnedArena's capped path).  MAYA_PIN_LIMIT_GB sets the cap (0: none).
+#if defined(_WIN32)
+    if (max_pinned == 0) max_pinned = total_memory_bytes() / 100 * 40;
+#endif
+    if (const char* v = std::getenv("MAYA_PIN_LIMIT_GB")) {
+        const double gb = std::atof(v);
+        if (gb >= 0.0) max_pinned = (uint64_t) (gb * 1073741824.0);
+    }
     // ---- the budget: this PC's available RAM less a headroom for the OS and the page cache the other experts and
     // the n-gram rows are read through (12% of the RAM, at least 6 GiB); MAYA_EXPERT_RAM_GB caps it
     uint64_t avail = 0, headroom = 0;
