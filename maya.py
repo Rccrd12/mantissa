@@ -10142,6 +10142,9 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
     profile = QWEN4_PROFILE if quant == QWEN4 else QWEN_PROFILE   # (the shipped ranking: which start in VRAM;
     if profile.exists():                                          #  each model its own - 40 x 256 for Qwen4-35B)
         shutil.copyfile(profile, pack / "expert-profile.bin")
+    elif quant == QWEN4:                               # (none shipped: every pair ranked, interleaved across the layers -
+        run([sys.executable, str(ROOT / "tools" / "make_profile.py"), "--no-base", "--n-layer", "40",   # the decode
+             "--n-expert", "256", "--out", str(pack / "expert-profile.bin")])                           # windows need one)
     else:
         (pack / "expert-profile.bin").unlink(missing_ok=True)
     stamp_pack(pack, files)
@@ -10296,13 +10299,16 @@ def qwen_draft_calibration(cfg_path: Path) -> bool | None:
     return use
 
 
-def qwen_vision_model() -> dict | None:
+def qwen_vision_model(quant: str = "q5_k_m") -> dict | None:
     """The model's vision tower as offer_download's form (tools/qwen/download.json's "vision": llama.cpp's mmproj of the
-    base model's tower, which the fine-tune left as it was), or None when the manifest names none."""
-    man = read_json(QWEN_MANIFEST).get("vision") or {}
+    base model's tower, which the fine-tune left as it was; Qwen4-35B-A3B: its own, from its manifest), or None when the
+    manifest names none."""
+    q4 = quant == QWEN4
+    man = read_json(QWEN4_MANIFEST if q4 else QWEN_MANIFEST).get("vision") or {}
     if not man.get("files") or not man.get("repo") or not man.get("revision"):
         return None
-    return {"about": f"{QWEN_SHOWN}'s vision tower (it lets the model read pictures): llama.cpp's mmproj of the base "
+    return {"about": "Qwen4-35B-A3B's vision tower (it lets the model read pictures): llama.cpp's mmproj of it" if q4 else
+                     f"{QWEN_SHOWN}'s vision tower (it lets the model read pictures): llama.cpp's mmproj of the base "
                      "model Qwen3.8-Flash-Next's tower, the same weights", "format": "mmproj",
             "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
             "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
@@ -10324,7 +10330,7 @@ def vision_encoder_ready(a, pc: dict, meta: dict, llama: Path) -> bool:
 
 
 def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path,
-                     models: Path | None = None) -> dict | None:
+                     models: Path | None = None, quant: str = "q5_k_m") -> dict | None:
     """Step 7: the config's "vision" entry - maya-vision with the model's mmproj (in <model folder>/vision) and the
     GGUF's vocabulary - or None (text only, said why).  The server starts the encoder when a request carries a picture;
     the engine places its rows at the <|image_pad|> tokens with their M-RoPE positions (--vision: GENI requests).  The
@@ -10333,9 +10339,9 @@ def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path,
     if a.no_vision:
         ok("skipped (--no-vision): the model reads text only")
         return None
-    m = qwen_vision_model()
+    m = qwen_vision_model(quant)
     if m is None:
-        warn(f"{QWEN_MANIFEST} names no vision tower: the model reads text only")
+        warn(f"{QWEN4_MANIFEST if quant == QWEN4 else QWEN_MANIFEST} names no vision tower: the model reads text only")
         return None
     vd = d / "vision"
     files = [vd / n for n in m["files"]]
@@ -10403,7 +10409,7 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     q4 = quant == QWEN4
     if q4:
         ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - unsloth's GGUF of Qwen4-35B-A3B "
-           "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card); text only")
+           "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)")
         rec = QWEN4_DEFAULT_CONTEXT
         ctx = choose_context(a, prev_ctx, QWEN4_CONTEXTS, rec)
     else:
@@ -10429,12 +10435,7 @@ def set_up_qwen(a, prev: dict) -> Path | None:
         return None
     ud = quant in QWEN_UNSLOTH
     pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if ud and m.get("mtp") else None, quant)   # 6
-    if q4:                                             # 7 (maya-vision does not read Qwen4-35B's mmproj yet)
-        step(7, "images (the vision encoder)")
-        ok("not offered for Qwen4-35B-A3B yet: the model reads text only")
-        vision = None
-    else:
-        vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models)
+    vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant)                    # 7
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
                                  d / m["ngram"] if ud else None, resident)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:

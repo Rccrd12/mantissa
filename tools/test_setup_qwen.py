@@ -452,6 +452,12 @@ class Qwen4(unittest.TestCase):
         self.assertEqual(maya.file_url(m, Q4_SHARDS[0]), f"{u}/UD-Q4_K_S/{Q4_SHARDS[0]}")
         self.assertEqual(maya.qwen_dir(type("A", (), {"model_dir": None})(), self.d, {}, Q4),
                          self.d / "Qwen4-35B-A3B-UD-Q4_K_S")
+        v = maya.qwen_vision_model(Q4)                 # (its own vision tower, not Qwen3.8's)
+        self.assertEqual((v["repo"], v["revision"], list(v["files"])),
+                         ("unsloth/Qwen4-35B-A3B-GGUF", Q4_REV, ["mmproj-F16.gguf"]))
+        self.assertEqual(v["sha256"]["mmproj-F16.gguf"],
+                         "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6")
+        self.assertNotEqual(maya.qwen_vision_model()["sha256"], v["sha256"])
 
     def test_kv_resident(self):
         """An 8 GB GPU keeps 20480 cells a layer in VRAM (measured: 64K decodes as fast as 16K), a 16 GB one 40960;

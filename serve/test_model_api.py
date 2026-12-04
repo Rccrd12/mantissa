@@ -436,7 +436,7 @@ class OtherQuantsTest(unittest.TestCase):
 
     def test_qwen4_35b(self):
         """Qwen4-35B-A3B in unsloth's UD-Q4_K_S: under "Other quants" by unsloth, offered where the Qwen path runs, its
-        setup id on the command line, its two shards' size (text only: no vision tower), installed by its own config."""
+        setup id on the command line, its size (its two shards and its own vision tower), installed by its own config."""
         c = {m["id"]: m for m in self.cat()}
         q4 = c["qwen4-35b"]
         self.assertEqual((q4["family"], q4["group"], q4["by"]), ("qwen", "other", "unsloth"))
@@ -447,7 +447,7 @@ class OtherQuantsTest(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--model"):cmd.index("--download-model")], ["--model", "qwen4-35b"])
         model_pull._other_gb.clear()
         try:
-            self.assertAlmostEqual(model_pull._other_sizes()["qwen4-35b"], 34.2, delta=0.1)
+            self.assertAlmostEqual(model_pull._other_sizes()["qwen4-35b"], 35.1, delta=0.1)   # (34.2 + the 0.9 GB mmproj)
         finally:
             model_pull._other_gb.clear()
         self.assertFalse(q4["installed"])
