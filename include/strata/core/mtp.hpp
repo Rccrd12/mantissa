@@ -25,6 +25,7 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -79,6 +80,13 @@ public:
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
 
+    /// `draft` in two halves: the round graph queued (after `after`, an event of another stream, when given),
+    /// then its outputs collected (the host waits here, and runs any chain steps).  The host can do its own work
+    /// in between while the GPU drafts.
+    bool draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err, cudaEvent_t after = nullptr);
+    bool draft_collect(int32_t* drafts, std::string& err, float* probs = nullptr, float min_p = 0.0f,
+                       int* n_drafts = nullptr);
+
     /// The first round: one cell (`cell`) from `R_row` (device) and `token` -> T-1 drafts.
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
@@ -126,6 +134,11 @@ private:
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints
     cudaGraphExec_t round_exec_[9] = {};
+    // draft_launch -> draft_collect
+    int pend_T_ = 0, pend_a_ = 0;
+    int64_t pend_p_ = 0;
+    bool pend_ = false;
+    std::chrono::steady_clock::time_point pend_t0_{};
 
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;

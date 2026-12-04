@@ -8691,7 +8691,21 @@ int main(int argc, char** argv) {
                 bool adapt_ok = true;
                 if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0)
                     adapt_thr = std::thread([&] { adapt_ok = adapt(); });
-                if (!ver.commit(a + 1, err)) {
+                // (the tokens this window will emit, worked out first: the draft is queued behind the commit before
+                // the host prints them, so the GPU commits and drafts while the host writes the stream)
+                bool will_draft = true;
+                {
+                    int64_t n_emit = 0;
+                    bool eos_pre = false;
+                    for (int i = 0; i <= a && produced_n + n_emit < max_new && !eos_pre; ++i) {
+                        ++n_emit;
+                        eos_pre = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+                    }
+                    will_draft = !eos_pre && produced_n + n_emit < max_new;
+                }
+                const bool defer = will_draft && strata::core::Verifier::defer_enabled();
+                if (!ver.commit(a + 1, err, defer) ||
+                    (defer && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
                     if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
                     std::fflush(stdout);
@@ -8740,8 +8754,10 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
-                const bool drafted = eos || produced_n >= max_new ||
-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                const bool drafted = defer ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) req_spec_min_p)
+                                           : eos || produced_n >= max_new ||
+                                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
+                                                           (float) req_spec_min_p);
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -9592,7 +9608,19 @@ int main(int argc, char** argv) {
             bool adapt_ok = true;
             if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0)
                 adapt_thr = std::thread([&] { adapt_ok = adapt(); });
-            if (!ver.commit(a + 1, err)) {
+            bool will_draft = use_mtp;   // (worked out first: the draft is queued behind a deferred commit)
+            {
+                size_t n_out = produced.size();
+                bool eos_pre = false;
+                for (int i = 0; i <= a && (int64_t) n_out < o.max_new && !eos_pre; ++i) {
+                    ++n_out;
+                    eos_pre = o.stop_eos &&
+                              std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+                }
+                will_draft = will_draft && !eos_pre && (int64_t) n_out < o.max_new;
+            }
+            const bool defer = will_draft && strata::core::Verifier::defer_enabled();
+            if (!ver.commit(a + 1, err, defer) || (defer && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 std::fprintf(stderr, "maya generate: %s\n", err.c_str());
                 return 1;
@@ -9620,8 +9648,10 @@ int main(int argc, char** argv) {
                 break;
             }
             const unsigned long long fr2 = fault_trace_on() ? fault_count() : 0;
-            const bool drafted = !use_mtp || (int64_t) produced.size() >= o.max_new ||
-                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
+            const bool drafted = defer ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) o.spec_min_p)
+                                       : !use_mtp || (int64_t) produced.size() >= o.max_new ||
+                                             mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
+                                                       (float) o.spec_min_p);
             if (adapt_thr.joinable()) adapt_thr.join();
             if (fault_trace_on()) {
                 fr_prev = fault_count();

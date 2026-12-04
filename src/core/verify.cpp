@@ -121,6 +121,7 @@ Verifier::~Verifier() {
     for (auto& e : exec_)
         if (e) cudaGraphExecDestroy(e);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
+    if (commit_ev_) cudaEventDestroy(commit_ev_);
     if (cs_) cudaStreamDestroy(cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
@@ -978,6 +979,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[0].max_cells) { err = "verify: the window runs past the context"; return false; }
+    if (commit_pending_ && !finish_commit(err)) return false;   // a deferred commit (it is on cs_ anyway)
     if (!qsa_kv_host_reserve(ss.qsa_states, g.n_qsa_layers(), pos0 + T, err)) return false;   // a growing KV copy
     // (v1.1.32) Windows' HIP runtime submits queued GPU work only at a host wait (#133's lesson): a window that does
     // not continue the last committed one - the first after a prompt was read, a conversation taken back - waits for
@@ -1210,9 +1212,15 @@ void Verifier::publish_plan(void* ctx) {
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
 }
 
-bool Verifier::commit(int n_keep, std::string& err) {
+bool Verifier::defer_enabled() {
+    static const bool on = [] { const char* v = std::getenv("MAYA_COMMIT_DEFER"); return v == nullptr || std::atoi(v) != 0; }();
+    return on;
+}
+
+bool Verifier::commit(int n_keep, std::string& err, bool defer) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
+    if (commit_pending_ && !finish_commit(err)) return false;   // (h_commit_ is read by the graph in flight)
     const Clock::time_point t0 = Clock::now();
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
@@ -1220,8 +1228,18 @@ bool Verifier::commit(int n_keep, std::string& err) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
-    const cudaError_t se = cudaStreamSynchronize(cs_);
-    if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+    // a layer split's stages each commit their own layers: only the last (single) stage defers
+    defer = defer && next_ == nullptr && defer_enabled();
+    if (defer && commit_ev_ == nullptr && cudaEventCreateWithFlags(&commit_ev_, cudaEventDisableTiming) != cudaSuccess) {
+        commit_ev_ = nullptr;
+        defer = false;
+    }
+    if (defer && cudaEventRecord(commit_ev_, cs_) == cudaSuccess) {
+        commit_pending_ = true;
+    } else {
+        const cudaError_t se = cudaStreamSynchronize(cs_);
+        if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+    }
     next_pos_ = last_pos0_ + n_keep;
     if (ple_stage())   // stages that share one session must advance it once
         for (int t = 0; t < n_keep; ++t) {
@@ -1230,6 +1248,15 @@ bool Verifier::commit(int n_keep, std::string& err) {
         }
     ms_commit += ms_since(t0);
     return next_ == nullptr || next_->commit(n_keep, err);
+}
+
+bool Verifier::finish_commit(std::string& err) {
+    if (!commit_pending_) return true;
+    const OnDevice on_device(device_);
+    commit_pending_ = false;
+    const cudaError_t se = cudaEventSynchronize(commit_ev_);
+    if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+    return true;
 }
 
 }  // namespace strata::core
