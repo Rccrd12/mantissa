@@ -22,6 +22,9 @@
 namespace strata::kernels::cpu {
 
 namespace {
+/// Hybrid CPUs whose OS reports some cores outside every L3 (a Core Ultra's low-power E-cores on the SoC tile): how
+/// many cores ARE in an L3 - physical_cores() puts them first - else -1.  The pool's default leaves the others out.
+std::atomic<int> g_l3_cores{-1};
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
@@ -80,6 +83,8 @@ std::vector<int> physical_cores(bool skip_first) {
                 }
             }
             if (!any_l3) for (C& c : found) c.l3 = true;   // (no L3 reported at all: do not demote every core)
+            const int in_l3 = (int) std::count_if(found.begin(), found.end(), [](const C& c) { return c.l3; });
+            g_l3_cores.store(in_l3 < (int) found.size() ? in_l3 : -1);
             std::stable_sort(found.begin(), found.end(), [](const C& a, const C& b) {
                 if (a.l3 != b.l3) return a.l3;
                 if (a.eff != b.eff) return a.eff > b.eff;
@@ -224,6 +229,12 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
     const std::vector<int> cores = physical_cores(true);
     n_ = n_workers > 0 ? n_workers : (int) cores.size();
+    // The default on a hybrid CPU with cores outside the L3 (the 285H: 6 P + 8 E in it, 2 LP E-cores on the SoC
+    // tile): the L3's cores less the host's and one left to the OS and the GPU driver - a pool phase waits for its
+    // slowest worker, and on the 285H 6, 8 and 12 workers decode Qwen4-35B alike while 13 (every L3 core) is slower.
+    // MAYA_POOL_CORES (an explicit order) and --pool-workers keep their own count.
+    if (n_workers <= 0 && g_l3_cores.load() > 0 && std::getenv("MAYA_POOL_CORES") == nullptr)
+        n_ = (std::min)(n_, (std::max)(1, g_l3_cores.load() - 2));
     if (n_ < 1) n_ = 1;
     scratch_.resize((size_t) n_);
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
