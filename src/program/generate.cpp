@@ -5843,7 +5843,10 @@ int main(int argc, char** argv) {
         // Unregistered layers remain in the resident arena and use the CPU expert path.
         // (a layer split across GPUs too: pinning all of it into two contexts leaves WDDM refusing every later
         // allocation - measured on the 5080 + 3090 rig: cudaMemGetInfo and the next cudaMalloc fail)
-        const uint64_t pin_limit = (o.expert_cache_remote[0] > 0 || multi_gpu) ? (8ull << 30) : 0;
+        // (one GPU under Windows: 40% of the RAM - host_pin_limit; the whole 18 GiB of Qwen4's experts registered
+        //  left the native head no VRAM to upload into on a 32 GB laptop)
+        const uint64_t pin_limit =
+            strata::core::host_pin_limit((o.expert_cache_remote[0] > 0 || multi_gpu) ? (8ull << 30) : 0);
         if (!arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, err, pin_limit)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
@@ -6442,7 +6445,7 @@ int main(int argc, char** argv) {
         for (int64_t e = 0; e < g.n_expert; ++e)   // the unprofiled tail spread over the layers
             for (int64_t l = 0; l < g.n_layers; ++l)
                 if (!seen[(size_t) (l * g.n_expert + e)]) order.emplace_back((int32_t) l, (int32_t) e);
-        const uint64_t pin_limit = (o.expert_cache_remote[0] > 0 || multi_gpu) ? (8ull << 30) : 0;
+        const uint64_t pin_limit = (o.expert_cache_remote[0] > 0 || multi_gpu) ? (8ull << 30) : 0;   // (host_pin_limit inside)
         if (!gguf_src.make_resident(order, 0, pin_limit, /*threads=*/6, drop, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;

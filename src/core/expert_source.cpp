@@ -1503,6 +1503,18 @@ int drive_reads_at_once(int dfd, uint64_t file_bytes, uint64_t piece, std::strin
 #endif
 }  // namespace
 
+uint64_t host_pin_limit(uint64_t requested) {
+    uint64_t cap = requested;
+#if defined(_WIN32)
+    if (cap == 0) cap = total_memory_bytes() / 100 * 40;
+#endif
+    if (const char* v = std::getenv("MAYA_PIN_LIMIT_GB")) {
+        const double gb = std::atof(v);
+        if (gb >= 0.0) cap = (uint64_t) (gb * 1073741824.0);
+    }
+    return cap;
+}
+
 uint64_t expert_ram_room(uint64_t* avail_out, uint64_t* headroom_out, bool unbuffered) {
     uint64_t avail = 0;
     const uint64_t total = total_memory_bytes();
@@ -1856,13 +1868,7 @@ bool GgufExpertSource::make_resident(const std::vector<std::pair<int32_t, int32_
     // the hit path's device buffers at 15.89 (the Qwen4 port).  The CPU lane needs none of it registered - only the
     // copies to the GPU do - so on Windows the registration stops at 40% of the RAM and the rest of the tier stays
     // resident through the working-set lock (PinnedArena's capped path).  MAYA_PIN_LIMIT_GB sets the cap (0: none).
-#if defined(_WIN32)
-    if (max_pinned == 0) max_pinned = total_memory_bytes() / 100 * 40;
-#endif
-    if (const char* v = std::getenv("MAYA_PIN_LIMIT_GB")) {
-        const double gb = std::atof(v);
-        if (gb >= 0.0) max_pinned = (uint64_t) (gb * 1073741824.0);
-    }
+    max_pinned = host_pin_limit(max_pinned);
     // ---- the budget: this PC's available RAM less a headroom for the OS and the page cache the other experts and
     // the n-gram rows are read through (12% of the RAM, at least 6 GiB); MAYA_EXPERT_RAM_GB caps it
     uint64_t avail = 0, headroom = 0;

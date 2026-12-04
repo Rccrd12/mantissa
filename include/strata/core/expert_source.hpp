@@ -474,6 +474,10 @@ private:
 /// The bytes of experts this PC's RAM can take now: the available RAM less the headroom kept for the OS and the page
 /// cache (12% of the RAM, at least 6 GiB).  `total_out`/`avail_out`/`headroom_out` report the three numbers.
 uint64_t expert_ram_room(uint64_t* avail_out = nullptr, uint64_t* headroom_out = nullptr, bool unbuffered = false);
+/// How much of an expert RAM tier to register with CUDA: `requested` (0 = all), except that under Windows' WDDM, where
+/// registered host memory counts against the GPU's shared memory (half the RAM), 0 becomes 40% of the RAM - the rest of
+/// the tier stays resident through the working-set lock, read by the CPU lane as fast.  MAYA_PIN_LIMIT_GB overrides.
+uint64_t host_pin_limit(uint64_t requested);
 
 //
 // For a PC whose RAM cannot hold every expert (CYBER-FROST-3.8: 78 GB of Q5_K / IQ4_NL experts; a 64 GB PC) the
