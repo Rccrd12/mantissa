@@ -41,6 +41,13 @@ std::vector<int> physical_cores(bool skip_first) {
         std::vector<char> buf(len);
         if (GetLogicalProcessorInformationEx(RelationProcessorCore,
                                              (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
+            // Hybrid CPUs (Intel 12th gen and later, Core Ultra): the fastest cores first, so `--pool-workers N`
+            // takes the P-cores rather than the first N in the OS's numbering, and the low-power E-cores of a Core
+            // Ultra's SoC tile (no L3 of the compute tile: a fraction of its memory bandwidth) last - a pool phase
+            // waits for its slowest worker.  Order: in an L3 first, then EfficiencyClass (higher = faster), then
+            // the OS's number.  (The review of the Qwen4 port: the 285H's 6 P + 8 E + 2 LP E cores.)
+            struct C { int cpu; int eff; bool l3; };
+            std::vector<C> found;
             const char* p = buf.data();
             const char* end = p + len;
             while (p < end) {
@@ -48,10 +55,37 @@ std::vector<int> physical_cores(bool skip_first) {
                 if (e->Relationship == RelationProcessorCore) {
                     const GROUP_AFFINITY& g = e->Processor.GroupMask[0];
                     for (int bit = 0; bit < 64; ++bit)
-                        if (g.Mask & (1ull << bit)) { cores.push_back((int) (g.Group * 64 + bit)); break; }
+                        if (g.Mask & (1ull << bit)) {
+                            found.push_back({(int) (g.Group * 64 + bit), (int) e->Processor.EfficiencyClass, false});
+                            break;
+                        }
                 }
                 p += e->Size;
             }
+            DWORD clen = 0;
+            GetLogicalProcessorInformationEx(RelationCache, nullptr, &clen);
+            std::vector<char> cbuf(clen);
+            bool any_l3 = false;
+            if (clen > 0 && GetLogicalProcessorInformationEx(RelationCache,
+                                                             (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) cbuf.data(), &clen)) {
+                for (const char* q = cbuf.data(); q < cbuf.data() + clen;) {
+                    const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) q;
+                    if (e->Relationship == RelationCache && e->Cache.Level == 3) {
+                        any_l3 = true;
+                        const GROUP_AFFINITY& g = e->Cache.GroupMask;
+                        for (C& c : found)
+                            if (c.cpu / 64 == (int) g.Group && ((g.Mask >> (c.cpu % 64)) & 1)) c.l3 = true;
+                    }
+                    q += e->Size;
+                }
+            }
+            if (!any_l3) for (C& c : found) c.l3 = true;   // (no L3 reported at all: do not demote every core)
+            std::stable_sort(found.begin(), found.end(), [](const C& a, const C& b) {
+                if (a.l3 != b.l3) return a.l3;
+                if (a.eff != b.eff) return a.eff > b.eff;
+                return a.cpu < b.cpu;
+            });
+            for (const C& c : found) cores.push_back(c.cpu);
         }
     }
 #else
@@ -89,6 +123,18 @@ std::vector<int> physical_cores(bool skip_first) {
         cores.push_back(cpu);
     }
 #endif
+    // MAYA_POOL_CORES=a,b,c: the cores in this order (the first is the host's), a measurement knob
+    if (const char* v = std::getenv("MAYA_POOL_CORES"); v != nullptr && *v) {
+        std::vector<int> pick;
+        for (const char* q = v; *q;) {
+            char* e = nullptr;
+            const long c = std::strtol(q, &e, 10);
+            if (e == q) break;
+            if (c >= 0) pick.push_back((int) c);
+            q = (*e == ',') ? e + 1 : e;
+        }
+        if (!pick.empty()) cores = pick;
+    }
     if (skip_first && !cores.empty()) cores.erase(cores.begin());
     return cores;
 }

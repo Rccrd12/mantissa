@@ -224,6 +224,27 @@ bool geometry_from_gguf(const std::string& path, ModelGeometry& g, std::string& 
             r.n_ff_shexp = (int64_t) t->shape[0];
         if (const strata::TensorInfo* t = f.find("token_embd.weight"); t != nullptr && t->shape.size() >= 2)
             r.n_vocab = (int64_t) t->shape[1];
+        // expert_feed_forward_length may be a per-layer array (llama.cpp reads it with get_key_or_arr): one width for
+        // every trunk layer is what the expert lane takes; anything else is refused rather than left at the default
+        if (const strata::MetaValue* v = f.get("qwen4exp.expert_feed_forward_length");
+            v != nullptr && v->type == strata::MetaType::ARRAY) {
+            int64_t w = 0;
+            for (size_t il = 0; il < v->items.size() && (int64_t) il < r.n_layers; ++il) {
+                const int64_t x = (int64_t) v->items[il].num();
+                if (w == 0) w = x;
+                else if (x != w) {
+                    err = path + ": qwen4exp.expert_feed_forward_length differs between layers (" + std::to_string(w) +
+                          " and " + std::to_string(x) + "): the expert lane takes one width";
+                    return false;
+                }
+            }
+            if (w > 0) r.n_ff = w;
+        }
+        if (const strata::TensorInfo* t = f.find("blk.0.ffn_gate_up_exps.weight"); t != nullptr) {
+            err = path + ": the experts' gate and up are one fused tensor (ffn_gate_up_exps, the converter's "
+                         "--fuse-gate-up-exps): not supported, use a GGUF with ffn_gate_exps and ffn_up_exps";
+            return false;
+        }
         // the attention constants the kernels compile in (qsa.hpp qsa_real_shapes / qsa_rms_eps / qsa_freq_base):
         // a file that states other values is refused, not run with these (the review of the Qwen4 port)
         {
@@ -268,6 +289,13 @@ bool geometry_from_gguf(const std::string& path, ModelGeometry& g, std::string& 
                                       "th layer full attention (layer " + std::to_string(il) + ")");
                 }
             }
+        }
+        // the shared expert is sized by n_ff in the decode and verify paths (verify.cpp's shared_expert calls): only
+        // a model whose shared expert is as wide as its routed ones (Qwen3.8 640/640, Qwen4 512/512) runs right
+        if (r.n_ff_shexp != r.n_ff) {
+            err = path + ": the shared expert is " + std::to_string(r.n_ff_shexp) + " wide and the routed experts " +
+                  std::to_string(r.n_ff) + ": the engine sizes both by the routed width";
+            return false;
         }
         r.ssm_value_dim = r.ssm_state_size * r.ssm_v_heads;
         r.ssm_conv_channels = 2 * r.ssm_state_size * r.ssm_k_heads + r.ssm_value_dim;
