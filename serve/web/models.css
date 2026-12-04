@@ -1,4 +1,4 @@
-/* Project Maya UI - the Models page: one card a model set up here, the running one outlined; its engine settings open
+/* Mantissa UI - the Models page: one card a model set up here, the running one outlined; its engine settings open
    in its own card, a tab at a time. */
 
 .mdl__page { max-width: 880px; gap: 16px; }
@@ -23,7 +23,7 @@
 
 /* a model's card */
 .mdl-card { gap: 14px; padding: 18px 20px; }
-/* the running model: a violet wash and a bar at its left edge (the grouped look: fills, no outline) */
+/* the running model: an accent wash and a bar at its left edge (the grouped look: fills, no outline) */
 .mdl-card.is-running { background: linear-gradient(0deg, color-mix(in srgb, var(--st-accent) 7%, transparent), color-mix(in srgb, var(--st-accent) 7%, transparent)), var(--st-card);
                        box-shadow: inset 3px 0 0 var(--st-accent); }
 .mdl-card.is-loading { box-shadow: inset 3px 0 0 var(--st-info); }
@@ -137,7 +137,7 @@
 .mdl-del__top b { font-weight: 600; }
 .mdl-del__size { flex: none; font-variant-numeric: tabular-nums; }
 .mdl-del__text code { font-family: var(--st-font-mono); font-size: var(--st-fs-xs); color: var(--st-ink-soft); overflow-wrap: anywhere; }
-/* ... the running one: the model Maya switches to first, a radio each */
+/* ... the running one: the model Mantissa switches to first, a radio each */
 .mdl-del__to { display: flex; flex-direction: column; gap: 8px; }
 .mdl-del__box--radio .mdl-del__check { border-radius: 50%; }
 .mdl-del__box--radio.is-on { border-color: color-mix(in srgb, var(--st-accent) 55%, var(--st-line)); background: var(--st-accent-tint); }
