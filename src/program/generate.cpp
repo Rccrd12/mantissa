@@ -5751,14 +5751,8 @@ int main(int argc, char** argv) {
         // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference
         // (the Qwen4 port: a model with other sizes drafts with its own MTP head at its own sizes)
         static strata::core::ModelGeometry draft_geometry{};
-        if (!canonical_geo) {
-            draft_geometry = g;
-            if (!o.mtp.empty()) {
-                // the drafter's experts are a Q2_0 experts.bin at Qwen3.8-Flash-Next's sizes (tools/mtp_from_gguf.py)
-                std::fprintf(stderr, "maya generate: --mtp is not ported to these sizes yet: drafting from the prompt only\n");
-                o.mtp.clear();
-            }
-        }
+        // (its Q2_0 experts.bin at the model's own sizes: tools/mtp_from_gguf.py reads them from the GGUF)
+        if (!canonical_geo) draft_geometry = g;
 #if !defined(STRATA_USE_HIP)
         // an on-demand vision encoder (it runs on the first GPU): a drafter there can lend its experts' VRAM too,
         // when the expert cache alone cannot hold the encoder (nothing drafts while a picture is read)

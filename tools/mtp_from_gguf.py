@@ -30,9 +30,23 @@ add_gguf_py()
 import gguf  # noqa: E402
 from gguf.quants import dequantize  # noqa: E402
 
-from mtp_rt import blob_of, q8_0  # noqa: E402  (the runtime layout, ggml's Q8_0 rounding)
+from mtp_rt import q8_0  # noqa: E402  (ggml's Q8_0 rounding)
 
-H, FF, NE, HC = 2560, 640, 512, 4
+H, FF, NE, HC = 2560, 640, 512, 4     # Qwen3.8-Flash-Next's; main() takes the GGUF's own (Qwen4: 2048, 512, 256)
+
+
+def blob_of(gu: np.ndarray, dn: np.ndarray, h: int, ff: int) -> bytes:
+    """tools/mtp_rt.py's blob at any size: gate/up rows interleaved (codes), down codes, then the scales the same way
+    (src/kernels/cuda/s2_expert_grouped.cu S2Geo).  gu: (2*ff, h/64*18) Q2_0 rows, gate then up; dn: (h, ff/64*18)."""
+    gub = gu.reshape(2 * ff, h // 64, 18)
+    inter = np.empty_like(gub)
+    inter[0::2] = gub[:ff]
+    inter[1::2] = gub[ff:]
+    dnb = dn.reshape(h, ff // 64, 18)
+    out = b"".join([inter[:, :, 2:].tobytes(), dnb[:, :, 2:].tobytes(), inter[:, :, :2].tobytes(),
+                    dnb[:, :, :2].tobytes()])
+    assert len(out) == 3 * (h * ff * 18 // 64), len(out)
+    return out
 
 
 def q2_0(w: np.ndarray) -> np.ndarray:
@@ -85,11 +99,33 @@ def main() -> int:
         return 2
     b = blocks - nextn
     tens = {t.name: t for t in r.tensors}
+    h_, ff_, ne_ = kv("embedding_length"), kv("expert_feed_forward_length"), kv("expert_count")
+    hc_ = kv("hyper_connection.count") or HC
+    if not (h_ and ff_ and ne_) or h_ % 64 or ff_ % 64:
+        print(f"{a.gguf}: sizes embedding {h_}, expert ff {ff_}, experts {ne_} - not a drafter the engine can run")
+        return 2
+    if (h_, ff_) not in ((2560, 640), (2048, 512)):
+        print(f"{a.gguf}: experts of {h_} x {ff_}: the engine's Q2_0 drafter kernel has 2560x640 and 2048x512 only")
+        return 2
+    print(f"NextN block blk.{b}: embedding {h_}, {ne_} experts of {ff_}, hyper-connections {hc_}")
 
-    def f32(name: str) -> np.ndarray:
-        t = tens[f"blk.{b}.{name}"]
+    def raw_f32(name: str) -> np.ndarray:
+        t = tens[name]
         return np.asarray(dequantize(np.asarray(t.data), t.tensor_type), dtype=np.float32).reshape(
             [int(x) for x in reversed(t.shape)])
+
+    def f32(name: str) -> np.ndarray:
+        full = f"blk.{b}.{name}"
+        if full in tens:
+            return raw_f32(full)
+        # llama.cpp's newer converter merges [down | inject] of a hyper-connection (Qwen4's GGUFs): the inject is
+        # the last hc rows
+        for part, keep in (("_down.weight", slice(None, -hc_)), ("_inject.weight", slice(-hc_, None))):
+            if name.endswith(part):
+                merged = f"blk.{b}.{name[:-len(part)]}_down_inject.weight"
+                if merged in tens:
+                    return raw_f32(merged)[keep]
+        raise KeyError(f"{full} is not in {Path(a.gguf).name} (nor merged with its pair)")
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -97,19 +133,19 @@ def main() -> int:
     gate_t, up_t, down_t = (tens[f"blk.{b}.ffn_{k}_exps.weight"] for k in ("gate", "up", "down"))
     raw = [np.asarray(t.data) for t in (gate_t, up_t, down_t)]
     with open(out / "experts.bin.tmp", "wb") as f:
-        for e in range(NE):
-            g = dequantize(raw[0][e], gate_t.tensor_type).reshape(FF, H)
-            u = dequantize(raw[1][e], up_t.tensor_type).reshape(FF, H)
-            d = dequantize(raw[2][e], down_t.tensor_type).reshape(H, FF)
-            gu = q2_0(np.concatenate([g, u], axis=0)).reshape(2 * FF, H // 64 * 18)
-            dn = q2_0(d).reshape(H, FF // 64 * 18)
-            f.write(blob_of(gu, dn))
+        for e in range(ne_):
+            g = dequantize(raw[0][e], gate_t.tensor_type).reshape(ff_, h_)
+            u = dequantize(raw[1][e], up_t.tensor_type).reshape(ff_, h_)
+            d = dequantize(raw[2][e], down_t.tensor_type).reshape(h_, ff_)
+            gu = q2_0(np.concatenate([g, u], axis=0)).reshape(2 * ff_, h_ // 64 * 18)
+            dn = q2_0(d).reshape(h_, ff_ // 64 * 18)
+            f.write(blob_of(gu, dn, h_, ff_))
             if (e + 1) % 128 == 0:
-                print(f"  experts {e + 1}/{NE} ({time.time() - t0:.0f} s)", flush=True)
+                print(f"  experts {e + 1}/{ne_} ({time.time() - t0:.0f} s)", flush=True)
     (out / "experts.bin.tmp").replace(out / "experts.bin")
     # ---- the rest, by the drafter's names
     eh = f32("nextn.eh_proj.weight")                     # (H, 2H): rows out, columns in
-    emb, hid = (eh[:, :H], eh[:, H:]) if a.eh_order == "emb-first" else (eh[:, H:], eh[:, :H])
+    emb, hid = (eh[:, :h_], eh[:, h_:]) if a.eh_order == "emb-first" else (eh[:, h_:], eh[:, :h_])
     plus = 1.0 if a.input_norms_plus_one else 0.0
     dense = [
         ("fc_embedding.weight", "q8_0", emb), ("fc_hidden.weight", "q8_0", hid),
