@@ -10,6 +10,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -146,11 +147,56 @@ std::vector<int> physical_cores(bool skip_first) {
 
 namespace {
 
-void pin_this_thread(int core) {
-    if (core < 0) return;
+// MAYA_POOL_PIN: how a worker is tied to its core.  "hard" (the default): affinity to that one core.  "soft": an
+// ideal processor (Windows) and affinity to every pool core, so the scheduler can move a worker that something
+// else preempted instead of making the whole phase wait out the intruder's quantum - the nsys profile of the 8 GB
+// laptop shows the GPU waiting 0.2-9 ms for the CPU 5% of the time, with no page faults to explain it.  "none": no
+// affinity at all.
+int pin_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("MAYA_POOL_PIN");
+        if (v == nullptr || std::strcmp(v, "hard") == 0) return 0;
+        if (std::strcmp(v, "soft") == 0) return 1;
+        return 2;
+    }();
+    return m;
+}
+// MAYA_POOL_PRIORITY (Windows): the workers' thread priority - "normal" (default), "above", "highest" or
+// "critical" (THREAD_PRIORITY_TIME_CRITICAL), so ordinary threads of other programs do not preempt a pool phase.
+void raise_priority_this_thread() {
 #if defined(_WIN32)
+    static const int pr = [] {
+        const char* v = std::getenv("MAYA_POOL_PRIORITY");
+        if (v == nullptr || std::strcmp(v, "normal") == 0) return THREAD_PRIORITY_NORMAL;
+        if (std::strcmp(v, "above") == 0) return THREAD_PRIORITY_ABOVE_NORMAL;
+        if (std::strcmp(v, "highest") == 0) return THREAD_PRIORITY_HIGHEST;
+        if (std::strcmp(v, "critical") == 0) return THREAD_PRIORITY_TIME_CRITICAL;
+        return THREAD_PRIORITY_NORMAL;
+    }();
+    if (pr != THREAD_PRIORITY_NORMAL) SetThreadPriority(GetCurrentThread(), pr);
+#endif
+}
+
+void pin_this_thread(int core, unsigned long long all_mask = 0) {
+    if (core < 0) return;
+    if (pin_mode() == 2) return;
+#if defined(_WIN32)
+    if (pin_mode() == 1) {
+        SetThreadIdealProcessor(GetCurrentThread(), (DWORD) (core & 63));
+        if (all_mask != 0) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) all_mask);
+        return;
+    }
     SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << (core & 63));
 #else
+    if (pin_mode() == 1) {
+        if (all_mask == 0) return;
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int i = 0; i < 64; ++i)
+            if ((all_mask >> i) & 1ull) CPU_SET(i, &set);
+        pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+        return;
+    }
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(core, &set);
@@ -244,11 +290,15 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
     strata::core::diag_pool_fn().store(&diag_active_pool);
     split_.resize((size_t) kMaxSplit);
     split_multi_.resize((size_t) kMaxSplitMulti);
+    if (host_works_) raise_priority_this_thread();   // the host runs jobs too: the same priority as its workers
     threads_.reserve((size_t) n_);
+    unsigned long long all_mask = 0;   // the pool's cores, for MAYA_POOL_PIN=soft
+    for (int i = 0; i < n_ && i < (int) cores.size(); ++i) all_mask |= 1ull << (cores[(size_t) i] & 63);
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) cores.size() ? cores[(size_t) i] : -1) : -1;
-        threads_.emplace_back([this, i, core] {
-            pin_this_thread(core);
+        threads_.emplace_back([this, i, core, all_mask] {
+            pin_this_thread(core, all_mask);
+            raise_priority_this_thread();
             worker(i);
         });
     }
