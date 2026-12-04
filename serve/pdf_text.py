@@ -1,5 +1,5 @@
 """serve/pdf_text.py - a PDF's text layer and its scanned pages in pure Python (the standard library only), for a PC
-without poppler: Windows and macOS rarely carry it, and Maya installs nothing system-wide.  serve/pdf.py prefers
+without poppler: Windows and macOS rarely carry it, and Mantissa installs nothing system-wide.  serve/pdf.py prefers
 poppler when it is on PATH (better layout, every PDF filter) and falls back to this.
 
     text_pages(data)       -> [str, ...]   one string per page, in page order
@@ -397,7 +397,7 @@ class Document:
             elif keep_image and f in ("DCTDecode", "DCT", "JPXDecode", "CCITTFaxDecode", "CCF", "JBIG2Decode"):
                 return data
             else:
-                raise PdfError(f"a stream filter Maya does not read: {f}")
+                raise PdfError(f"a stream filter Mantissa does not read: {f}")
             pred = int(self.get(p.get("Predictor", 1)) or 1) if f in ("FlateDecode", "Fl", "LZWDecode", "LZW") else 1
             if pred >= 10:
                 data = _png_unpredict(data, int(self.get(p.get("Columns", 1)) or 1),

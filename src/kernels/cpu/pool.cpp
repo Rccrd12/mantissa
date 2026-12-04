@@ -129,8 +129,8 @@ std::vector<int> physical_cores(bool skip_first) {
         cores.push_back(cpu);
     }
 #endif
-    // MAYA_POOL_CORES=a,b,c: the cores in this order (the first is the host's), a measurement knob
-    if (const char* v = std::getenv("MAYA_POOL_CORES"); v != nullptr && *v) {
+    // MANTISSA_POOL_CORES=a,b,c: the cores in this order (the first is the host's), a measurement knob
+    if (const char* v = std::getenv("MANTISSA_POOL_CORES"); v != nullptr && *v) {
         std::vector<int> pick;
         for (const char* q = v; *q;) {
             char* e = nullptr;
@@ -147,26 +147,26 @@ std::vector<int> physical_cores(bool skip_first) {
 
 namespace {
 
-// MAYA_POOL_PIN: how a worker is tied to its core.  "hard" (the default): affinity to that one core.  "soft": an
+// MANTISSA_POOL_PIN: how a worker is tied to its core.  "hard" (the default): affinity to that one core.  "soft": an
 // ideal processor (Windows) and affinity to every pool core, so the scheduler can move a worker that something
 // else preempted instead of making the whole phase wait out the intruder's quantum - the nsys profile of the 8 GB
 // laptop shows the GPU waiting 0.2-9 ms for the CPU 5% of the time, with no page faults to explain it.  "none": no
 // affinity at all.
 int pin_mode() {
     static const int m = [] {
-        const char* v = std::getenv("MAYA_POOL_PIN");
+        const char* v = std::getenv("MANTISSA_POOL_PIN");
         if (v == nullptr || std::strcmp(v, "hard") == 0) return 0;
         if (std::strcmp(v, "soft") == 0) return 1;
         return 2;
     }();
     return m;
 }
-// MAYA_POOL_PRIORITY (Windows): the workers' thread priority - "normal" (default), "above", "highest" or
+// MANTISSA_POOL_PRIORITY (Windows): the workers' thread priority - "normal" (default), "above", "highest" or
 // "critical" (THREAD_PRIORITY_TIME_CRITICAL), so ordinary threads of other programs do not preempt a pool phase.
 void raise_priority_this_thread() {
 #if defined(_WIN32)
     static const int pr = [] {
-        const char* v = std::getenv("MAYA_POOL_PRIORITY");
+        const char* v = std::getenv("MANTISSA_POOL_PRIORITY");
         if (v == nullptr || std::strcmp(v, "normal") == 0) return THREAD_PRIORITY_NORMAL;
         if (std::strcmp(v, "above") == 0) return THREAD_PRIORITY_ABOVE_NORMAL;
         if (std::strcmp(v, "highest") == 0) return THREAD_PRIORITY_HIGHEST;
@@ -271,15 +271,15 @@ void ExpertPool::diag(std::FILE* f) const {
 }
 
 ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(host_works) {
-    if (const char* e = std::getenv("MAYA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
+    if (const char* e = std::getenv("MANTISSA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
     const std::vector<int> cores = physical_cores(true);
     n_ = n_workers > 0 ? n_workers : (int) cores.size();
     // The default on a hybrid CPU with cores outside the L3 (the 285H: 6 P + 8 E in it, 2 LP E-cores on the SoC
     // tile): the L3's cores less the host's and one left to the OS and the GPU driver - a pool phase waits for its
     // slowest worker, and on the 285H 6, 8 and 12 workers decode Qwen4-35B alike while 13 (every L3 core) is slower.
-    // MAYA_POOL_CORES (an explicit order) and --pool-workers keep their own count.
-    if (n_workers <= 0 && g_l3_cores.load() > 0 && std::getenv("MAYA_POOL_CORES") == nullptr)
+    // MANTISSA_POOL_CORES (an explicit order) and --pool-workers keep their own count.
+    if (n_workers <= 0 && g_l3_cores.load() > 0 && std::getenv("MANTISSA_POOL_CORES") == nullptr)
         n_ = (std::min)(n_, (std::max)(1, g_l3_cores.load() - 2));
     if (n_ < 1) n_ = 1;
     scratch_.resize((size_t) n_);
@@ -292,7 +292,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
     split_multi_.resize((size_t) kMaxSplitMulti);
     if (host_works_) raise_priority_this_thread();   // the host runs jobs too: the same priority as its workers
     threads_.reserve((size_t) n_);
-    unsigned long long all_mask = 0;   // the pool's cores, for MAYA_POOL_PIN=soft
+    unsigned long long all_mask = 0;   // the pool's cores, for MANTISSA_POOL_PIN=soft
     for (int i = 0; i < n_ && i < (int) cores.size(); ++i) all_mask |= 1ull << (cores[(size_t) i] & 63);
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) cores.size() ? cores[(size_t) i] : -1) : -1;
@@ -389,7 +389,7 @@ int ExpertPool::claim(uint32_t epoch) {
 
 uint32_t ExpertPool::begin_batch(int n) {
     if (n < 0 || n > 0xffff) {
-        std::fprintf(stderr, "maya: expert pool batch of %d jobs is out of range\n", n);
+        std::fprintf(stderr, "mantissa: expert pool batch of %d jobs is out of range\n", n);
         std::abort();
     }
     // Every job of the previous batch has completed (`wait_done`), and a claim of it can no longer succeed, so
@@ -412,7 +412,7 @@ void ExpertPool::wait_parked(const char* what) {
         const auto now = std::chrono::steady_clock::now();
         if (spins == 1024u) t0 = now;
         else if (now - t0 > kStall) {
-            std::fprintf(stderr, "maya: the CPU expert pool stalled %s (%u of %d workers parked) - stopping the engine "
+            std::fprintf(stderr, "mantissa: the CPU expert pool stalled %s (%u of %d workers parked) - stopping the engine "
                                  "so the server can start it again (issue #29)\n",
                          what, parked_.load(), n_);
             std::fflush(stderr);
@@ -434,7 +434,7 @@ void ExpertPool::wait_done(int n) {
         const auto now = std::chrono::steady_clock::now();
         if (spins == 1024u || d != seen) { t0 = now; seen = d; }     // progress restarts the clock
         else if (now - t0 > kStall) {
-            std::fprintf(stderr, "maya: the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
+            std::fprintf(stderr, "mantissa: the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
                                  "stopping the engine so the server can start it again (issue #29)\n",
                          d, n, parked_.load(), n_);
             std::fflush(stderr);

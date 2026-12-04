@@ -42,10 +42,10 @@ await addViaServer(file('scan.pdf','application/pdf'));
 assert.deepEqual(S.attachments.slice(-2).map((a)=>[a.kind,a.name]),[['image','scan.pdf · page 1'],['image','scan.pdf · page 2']]);
 
 const before=S.attachments.length;
-answer={error:{message:'blob.bin is not a kind of file Maya reads'}};
+answer={error:{message:'blob.bin is not a kind of file Mantissa reads'}};
 await addViaServer(file('blob.bin'));
 assert.equal(S.attachments.length,before,'nothing attached');
-assert.ok(S.toasts.some((t)=>t.kind==='error' && t.text.includes('not a kind of file Maya reads')),'the reason is shown');
+assert.ok(S.toasts.some((t)=>t.kind==='error' && t.text.includes('not a kind of file Mantissa reads')),'the reason is shown');
 
 // routing: a PDF / Office file goes to the server; a video is refused with a reason when the model reads no videos
 calls.length=0;

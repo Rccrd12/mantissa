@@ -29,7 +29,7 @@ def script_exe(script: Path) -> str:
     if os.name != "nt":
         return str(script)
     if not _BATS:
-        _BATS.append(tempfile.TemporaryDirectory(prefix="maya-test-engines-"))
+        _BATS.append(tempfile.TemporaryDirectory(prefix="mantissa-test-engines-"))
     bat = Path(_BATS[0].name) / (Path(script).stem + ".bat")
     bat.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
     return str(bat)

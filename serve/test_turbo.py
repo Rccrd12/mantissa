@@ -21,7 +21,7 @@ from serve.test_models import ik2_cfg, qwen_cfg  # noqa: E402
 WEB = Path(__file__).resolve().parent / "web"
 
 
-def qwen_drafting_off(d: Path, name="maya-qwen4-35b.json") -> Path:
+def qwen_drafting_off(d: Path, name="mantissa-qwen4-35b.json") -> Path:
     """Qwen4's config with its MTP drafter loaded but its drafts off (--mtp-max-t 1): what Turbo switches on."""
     p = qwen_cfg(d, name)
     cfg = json.loads(p.read_text())
@@ -40,7 +40,7 @@ class TurboMap(unittest.TestCase):
 
     def test_qwen_drafts_with_its_mtp(self):
         self.assertEqual(M.turbo_patch(M.read(qwen_drafting_off(self.d))), {"draft": "mtp"})
-        self.assertEqual(M.turbo_patch(M.read(qwen_cfg(self.d, "maya-b.json"))), {})        # (drafting already)
+        self.assertEqual(M.turbo_patch(M.read(qwen_cfg(self.d, "mantissa-b.json"))), {})        # (drafting already)
         (self.d / "bare").mkdir()
         self.assertEqual(M.turbo_patch(M.read(qwen_cfg(self.d / "bare", mtp=False))), {})   # (no drafter in its pack)
 
@@ -93,7 +93,7 @@ class TurboSnapshot(unittest.TestCase):
         self.assertEqual(M.read(self.p)["env"], self.before["env"])
 
     def test_nothing_to_change_needs_no_restart(self):
-        p = qwen_cfg(self.d, "maya-drafting.json")
+        p = qwen_cfg(self.d, "mantissa-drafting.json")
         args = M.read(p)["args"]
         self.assertFalse(M.turbo_enable(p)["changed"])        # (the marker is written, the engine runs as it is)
         self.assertTrue(M.turbo_on(M.read(p)))
@@ -133,7 +133,7 @@ class TurboServer(unittest.TestCase):
         self.assertFalse(info["on"])
         self.assertTrue(info["engine"])
         self.assertEqual(info["plan"]["draft"], {"from": "none", "to": "mtp"})
-        out = self.call("/api/turbo", {"on": True})           # (no MAYA_RESTART_ON_UPDATE here: saved, no restart)
+        out = self.call("/api/turbo", {"on": True})           # (no MANTISSA_RESTART_ON_UPDATE here: saved, no restart)
         self.assertTrue(out["on"])
         self.assertFalse(out.get("restarting_now"))
         self.assertTrue(self.call("/api/turbo")["on"])

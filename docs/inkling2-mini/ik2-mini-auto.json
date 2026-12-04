@@ -1,5 +1,5 @@
 {
- "exe": "build/maya-ik2",
+ "exe": "build/mantissa-ik2",
  "args": [
   "--model",
   "models/Inkling-2-Mini-UD-Q4_K_XL.gguf",

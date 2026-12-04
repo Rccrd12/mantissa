@@ -1,11 +1,11 @@
 // serve/web/state.js - the page's one state object, how the view learns that it changed, and the small things every part
 // uses: toasts, dialogs (confirmations, a text to type, the HTML preview), the theme and the chat settings.
 import {useEffect, useState} from "./preact.js";
-import {store, writeClipboard} from "./lib.js";
+import {OLD_PREFIXES, store, writeClipboard} from "./lib.js";
 
 export const S = {
   // what the server says
-  health: {model: "maya", images: false, max_context: 0, version: null, api_key: false, mcp_tools: false},
+  health: {model: "mantissa", images: false, max_context: 0, version: null, api_key: false, mcp_tools: false},
   metrics: null,            // GET /metrics, every second
   conn: "connecting",       // "ok", "connecting", "down" (three failed polls), "key" (an API key is needed)
   mcp: {servers: [], tools: 0},
@@ -104,8 +104,10 @@ export function promptDialog({title, label = "", value = "", placeholder = "", o
 }
 
 // ------------------------------------------------------------------ the theme: dark, light, or the system's
-// (saved as "maya.theme"; the old dashboard's "maya.ui-theme" is not read - dark is the default for everyone)
-export function themeChoice() { try { return localStorage.getItem("maya.theme") || "dark"; } catch (e) { return "dark"; } }
+// (saved as "mantissa.theme"; the old dashboard's "maya.ui-theme" is not read - dark is the default for everyone)
+export function themeChoice() {
+  try { return localStorage.getItem("mantissa.theme") || localStorage.getItem("maya.theme") || "dark"; } catch (e) { return "dark"; }
+}
 export function applyTheme() {
   const c = themeChoice();
   const t = c === "system" ? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : c;
@@ -114,20 +116,23 @@ export function applyTheme() {
   if (meta) meta.content = t === "dark" ? "#19191d" : "#ffffff";
 }
 export function setTheme(c) {
-  try { localStorage.setItem("maya.theme", c); localStorage.removeItem("maya.ui-theme"); } catch (e) { /* ignore */ }
+  try { localStorage.setItem("mantissa.theme", c); localStorage.removeItem("maya.theme"); localStorage.removeItem("maya.ui-theme"); } catch (e) { /* ignore */ }
   applyTheme();
   emit();
 }
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { if (themeChoice() === "system") applyTheme(); });
 // the colours, in either theme: "default" (neutral greys, violet the accent) or "violet" (violet-tinted surfaces and a soft
-// glow, the earlier dashboard's look) - saved as "maya.scheme" in this browser; <html data-scheme="violet"> (tokens.css)
-export function schemeChoice() { try { return localStorage.getItem("maya.scheme") === "violet" ? "violet" : "default"; } catch (e) { return "default"; } }
+// glow, the earlier dashboard's look) - saved as "mantissa.scheme" in this browser; <html data-scheme="violet"> (tokens.css)
+export function schemeChoice() {
+  try { return (localStorage.getItem("mantissa.scheme") || localStorage.getItem("maya.scheme")) === "violet" ? "violet" : "default"; }
+  catch (e) { return "default"; }
+}
 export function applyScheme() {
   if (schemeChoice() === "violet") document.documentElement.dataset.scheme = "violet";
   else delete document.documentElement.dataset.scheme;
 }
 export function setScheme(c) {
-  try { if (c === "violet") localStorage.setItem("maya.scheme", c); else localStorage.removeItem("maya.scheme"); } catch (e) { /* ignore */ }
+  try { localStorage.removeItem("maya.scheme"); if (c === "violet") localStorage.setItem("mantissa.scheme", c); else localStorage.removeItem("mantissa.scheme"); } catch (e) { /* ignore */ }
   applyScheme();
   emit();
 }
@@ -226,8 +231,13 @@ export function newModelCheck() {
   const id = modelId(), was = store.get("model", null);
   store.set("model", id);
   if (!S.health.model || was === null || was === id) return false;
-  let keys = [];                                  // (every model's stored settings: "maya.sampling", "maya.sampling_<family>")
-  try { keys = Object.keys(localStorage).filter((k) => k.startsWith("maya.sampling")).map((k) => k.slice(5)); } catch (e) { /* none */ }
+  let keys = [];                                  // (every model's stored settings: "mantissa.sampling", "mantissa.sampling_<family>")
+  try {
+    for (const k of Object.keys(localStorage)) {
+      const p = ["mantissa.", ...OLD_PREFIXES].find((x) => k.startsWith(x + "sampling"));
+      if (p) keys.push(k.slice(p.length));
+    }
+  } catch (e) { /* none */ }
   for (const key of new Set([prefsKey(), ...keys])) {
     const own = {...(store.get(key, {}) || {})};
     for (const k of CHOSEN) delete own[k];

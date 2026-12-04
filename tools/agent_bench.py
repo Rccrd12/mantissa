@@ -2,7 +2,7 @@
 """tools/agent_bench.py - a benchmark shaped like coding agents: several long conversations at once against a
 running server, through its OpenAI API.
 
-`./maya.sh --bench` measures one request at a time on a cold, short prompt. Coding agents load a server differently:
+`./mantissa.sh --bench` measures one request at a time on a cold, short prompt. Coding agents load a server differently:
 several conversations run at once, each a long system prompt shared with other conversations, then turns that append
 a tool result or a message (mostly short, sometimes long) to an ever longer history and ask for a short answer, with a
 pause between turns while the agent runs its tools. What an agent waits for is then the read of its new text (behind
@@ -29,12 +29,12 @@ What it measures, client side (any OpenAI-compatible server; requests are stream
 - per request: the time to the first token (the read of its new text, and any wait behind other reads), the decode
   rate from the first token to the last (what the agent sees, slowed by the other conversations' reads and steps),
   and the whole request's latency;
-- decode by context length, reads by their number of new tokens (the server's `timings` when it sends them, as Maya
+- decode by context length, reads by their number of new tokens (the server's `timings` when it sends them, as Mantissa
   and llama.cpp's server do: the read alone; else the time to the first token);
-and, from a Maya server's GET /metrics: each request's VRAM hit of its routed experts (with experts in RAM) and the
+and, from a Mantissa server's GET /metrics: each request's VRAM hit of its routed experts (with experts in RAM) and the
 expert tiers' readings over the run.
 
-    # a run: start the server as you use it (e.g. ./maya.sh, with --parallel 8), then
+    # a run: start the server as you use it (e.g. ./mantissa.sh, with --parallel 8), then
     python tools/agent_bench.py run --url http://127.0.0.1:8080 --clients 4 --label base --out runs/base-1.json
     # A/B: alternate the settings (A B A B ...), a fresh server each run, then
     python tools/agent_bench.py compare runs/base-*.json runs/new-*.json
@@ -238,7 +238,7 @@ def summarize(reqs: list, warmup: float, duration: float, server: dict | None = 
 
 
 def server_summary(records: list, tiers: list, t0: float, warmup: float, duration: float) -> dict:
-    """A Maya server's view (GET /metrics): the median VRAM hit of the requests that ended in the window and the
+    """A Mantissa server's view (GET /metrics): the median VRAM hit of the requests that ended in the window and the
     tiers' readings (VRAM hit, RAM-tier experts fetched over PCIe a token, promotions a token) averaged over it."""
     out = {}
     rec = [r for r in records if t0 + warmup <= (r.get("time") or 0) + (r.get("duration_s") or 0) <= t0 + duration]
@@ -424,15 +424,15 @@ def run(a) -> int:
             msgs = [{"role": "system", "content": texts.check_sys}, {"role": "user", "content": texts.check[i]}]
             threading.Thread(target=post, args=(msgs, 16, "check", -1), daemon=True).start()
 
-    tiers, maya = [], [True]
+    tiers, mantissa = [], [True]
 
     def poller():
-        while not stop.is_set() and maya[0]:
+        while not stop.is_set() and mantissa[0]:
             try:
                 m = get_json(base + "/metrics", 10, a.api_key)
                 tiers.append((time.time() - t0, (m.get("tiers") or {}).get("now")))
             except (OSError, ValueError):
-                maya[0] = False                       # not a Maya server (or no /metrics): client-side only
+                mantissa[0] = False                       # not a Mantissa server (or no /metrics): client-side only
             stop.wait(a.poll)
 
     threads = [threading.Thread(target=client, args=(c,), daemon=True) for c in range(a.clients)]
@@ -486,7 +486,7 @@ def main(argv=None) -> int:
     r.add_argument("--rep", type=int, default=1)
     r.add_argument("--out", help="the run's JSON (every request, the summary)")
     r.add_argument("--warmup", type=float, default=180, help="seconds left out of the summary (default 180)")
-    r.add_argument("--poll", type=float, default=10, help="seconds between two reads of a Maya server's /metrics")
+    r.add_argument("--poll", type=float, default=10, help="seconds between two reads of a Mantissa server's /metrics")
     r.add_argument("--timeout", type=float, default=3600)
     r.add_argument("--drain", type=float, default=120, help="seconds to wait for the answers in flight at the end")
     r.add_argument("--ban", default="auto", help="end tokens banned so every answer writes its max_tokens: auto "

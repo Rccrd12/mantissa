@@ -1,9 +1,9 @@
 """tools/inkling2_gguf.py - Inkling-2-Small's checkpoint as an `inkling2` GGUF, in the layout llama.cpp's Inkling 2
 conversion writes (ggml-org/llama.cpp PR #32187, the format unsloth/Inkling-2-Small-GGUF ships), with no value
-changed beyond that layout's own folds. What Maya's Inkling 2 reference (ref/inkling2.py) and engine read; its
+changed beyond that layout's own folds. What Mantissa's Inkling 2 reference (ref/inkling2.py) and engine read; its
 experts the original bits.
 
-    python tools/inkling2_gguf.py --src ~/Models/Inkling-2-Small --out ~/Models/Inkling-2-Small/maya-bf16 \
+    python tools/inkling2_gguf.py --src ~/Models/Inkling-2-Small --out ~/Models/Inkling-2-Small/mantissa-bf16 \
         [--vocab-from Inkling-2-Small-UD-IQ1_S-00001-of-00005.gguf] [--layers 0,5] [--split-gb 48]
     python tools/inkling2_gguf.py --src DIR --plan [--against tensors.json --kv-against FIRST_SHARD.gguf]
 
@@ -219,7 +219,7 @@ def expert_data(src, L):
 
 # ---- the metadata ----------------------------------------------------------------------------------------------
 def check_config(tc):
-    """what the layout (and Maya's reference) implements; anything else refused, not written"""
+    """what the layout (and Mantissa's reference) implements; anything else refused, not written"""
     for a, b in (("swa_head_dim", "head_dim"), ("swa_num_attention_heads", "num_attention_heads"),
                  ("swa_num_key_value_heads", "num_key_value_heads")):
         assert tc.get(a, tc[b]) == tc[b], f"{a} {tc.get(a)} is not {b} {tc[b]}"
@@ -343,7 +343,7 @@ def main():
         return compare(P, tc, a)
     w = gguf.GGUFWriter(a.out + ".gguf", ARCH, split_max_size=int(a.split_gb * 1e9))
     w.add_name("Inkling-2-Small")
-    w.add_string("general.quantized_by", "Maya tools/inkling2_gguf.py: the original weights")
+    w.add_string("general.quantized_by", "Mantissa tools/inkling2_gguf.py: the original weights")
     w.add_file_type(gguf.LlamaFileType.MOSTLY_BF16)
     meta(w, tc)
     vocab(w, tc, a.vocab_from)

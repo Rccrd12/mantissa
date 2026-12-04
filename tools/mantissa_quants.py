@@ -1,10 +1,10 @@
-"""tools/maya_quants.py - the models' files by the names users see: the model first, then the files.
+"""tools/mantissa_quants.py - the models' files by the names users see: the model first, then the files.
 
     on screen       "Qwen4-35B-A3B · unsloth UD-Q4_K_S"             shown(family, key), config_label(cfg)
     setup ids       --model qwen4-35b                               resolve(name)
-    configs         maya-qwen4-35b.json                             config_stem(family, key)
+    configs         mantissa-qwen4-35b.json                             config_stem(family, key)
 
-Two families: "qwen" (Qwen4-35B-A3B on the `maya` engine's Qwen path) and "ik2" (Inkling 2 on maya-ik2, run by hand).
+Two families: "qwen" (Qwen4-35B-A3B on the `mantissa` engine's Qwen path) and "ik2" (Inkling 2 on mantissa-ik2, run by hand).
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ MODEL_DEFAULTS = {
     # Qwen4-35B-A3B: Qwen/Qwen4-35B-A3B's card, thinking mode - temperature 1.0, top_p 0.95, top_k 20, min_p 0
     # (presence and repetition penalties none); its template's default level, high (low / high / xhigh / off)
     "qwen": ({"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}, "high"),
-    # Inkling-2 (maya-ik2, docs/INKLING2.md): thinkingmachines' card and files name no sampling (no
+    # Inkling-2 (mantissa-ik2, docs/INKLING2.md): thinkingmachines' card and files name no sampling (no
     # generation_config.json), so plain sampling - temperature 1.0, top_p 1.0; "auto" its template's own effort (0.9)
     "ik2": ({"temperature": 1.0, "top_p": 1.0}, "auto"),
 }
@@ -99,7 +99,7 @@ def check_thinking_budget(value) -> int:
 # Our own quants: (family, the setup's key for it, its tier, its setup id) - none published for these models yet
 QUANTS: tuple = ()
 # the other files the setup offers, as shown after the model's name
-OTHERS = {("qwen", "qwen4-35b"): "unsloth UD-Q4_K_S"}   # (Qwen4-35B-A3B in unsloth's GGUF: maya.QWEN4)
+OTHERS = {("qwen", "qwen4-35b"): "unsloth UD-Q4_K_S"}   # (Qwen4-35B-A3B in unsloth's GGUF: mantissa.QWEN4)
 # unsloth's UD-Q4_K_S of Qwen4-35B-A3B: the setup ids it is asked for by (the first: the Models page's)
 QWEN4_IDS = ("qwen4-35b", "qwen4-35b-a3b", "qwen4-35b-a3b-ud-q4_k_s", "qwen4-35b-ud-q4_k_s", "qwen4")
 QWEN4 = "qwen4-35b"
@@ -130,10 +130,10 @@ def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
 
 
 def config_stem(family: str, key: str | None) -> str | None:
-    """A model's config name (maya-qwen4-35b), or None where the config keeps the name it was given."""
+    """A model's config name (mantissa-qwen4-35b), or None where the config keeps the name it was given."""
     if family == "qwen":
-        return "maya-qwen4-35b"
-    return f"maya-{setup_id(family, key)}" if setup_id(family, key) else None
+        return "mantissa-qwen4-35b"
+    return f"mantissa-{setup_id(family, key)}" if setup_id(family, key) else None
 
 
 def resolve(name: str, downloads=()) -> tuple | None:
@@ -153,10 +153,10 @@ def resolve(name: str, downloads=()) -> tuple | None:
 
 
 def family_of(cfg: dict) -> str:
-    """"ik2" for an Inkling 2 config (maya-ik2), else "qwen" (the `maya` engine's Qwen path)."""
+    """"ik2" for an Inkling 2 config (mantissa-ik2), else "qwen" (the `mantissa` engine's Qwen path)."""
     inst = cfg.get("installer") or {}
     exe = Path(str(cfg.get("exe", ""))).name
-    if inst.get("family") == "ik2" or exe.startswith("maya-ik2"):   # (Inkling 2: run by hand so far, no setup)
+    if inst.get("family") == "ik2" or exe.startswith("mantissa-ik2"):   # (Inkling 2: run by hand so far, no setup)
         return "ik2"
     return "qwen"
 

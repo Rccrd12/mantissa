@@ -10,8 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import maya
-import maya_import as MI
+import mantissa
+import mantissa_import as MI
 
 
 def sha(b: bytes) -> str:
@@ -58,9 +58,9 @@ class ImportTests(unittest.TestCase):
 
     def run_import(self, copy=True, yes=True):
         a = argparse.Namespace(models_dir=str(self.models), copy=copy, yes=yes)
-        with patch.object(maya, "import_catalog", return_value=self.cat), patch.object(maya, "configs", return_value=[]), \
-                patch.object(maya, "say"), patch.object(maya, "ok"), patch.object(maya, "warn") as warn:
-            code = maya.import_model(a, str(self.src))
+        with patch.object(mantissa, "import_catalog", return_value=self.cat), patch.object(mantissa, "configs", return_value=[]), \
+                patch.object(mantissa, "say"), patch.object(mantissa, "ok"), patch.object(mantissa, "warn") as warn:
+            code = mantissa.import_model(a, str(self.src))
         return code, warn
 
     def test_found_by_content_not_name_moved_and_recorded(self):
@@ -77,9 +77,9 @@ class ImportTests(unittest.TestCase):
         self.assertFalse(a.exists() or b.exists())                 # same drive: moved, not copied
         self.assertEqual((self.src / "other/same-size-wrong.bin").read_bytes(), b"C" * len(BIG))
         self.assertTrue((self.src / "other/notes.txt").exists())   # what did not match is untouched
-        # recorded as verified: Maya's own check does not read the file again
-        with patch.object(maya, "sha256_ok", side_effect=AssertionError("read again")), patch.object(maya, "say"):
-            self.assertTrue(maya.sha256_checked(self.models / "Model-A/a-00001.safetensors", sha(BIG)))
+        # recorded as verified: Mantissa's own check does not read the file again
+        with patch.object(mantissa, "sha256_ok", side_effect=AssertionError("read again")), patch.object(mantissa, "say"):
+            self.assertTrue(mantissa.sha256_checked(self.models / "Model-A/a-00001.safetensors", sha(BIG)))
 
     def test_unlisted_size_gguf_matched_by_hash_and_shared_file_follows_its_model(self):
         self.put("dl/1.part1", SHAPE)
@@ -105,7 +105,7 @@ class ImportTests(unittest.TestCase):
             self.run_import(copy=True)
         self.assertEqual((self.models / "Model-A/a-00001.safetensors").read_bytes(), BIG)
         self.assertTrue(a.exists())                                # the original is never deleted by a copy
-        self.assertFalse(list(self.models.rglob("*.maya-import")))
+        self.assertFalse(list(self.models.rglob("*.mantissa-import")))
 
     def test_existing_destination_is_not_replaced(self):
         dest = self.models / "Model-A/a-00001.safetensors"

@@ -682,9 +682,9 @@ bool dispatch(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     }
     if (pools.k_q != nullptr) {
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
-        // MAYA_PROMPT_ATTN_V1=1 (debug): the first version, same accuracy, another summation order - the control
+        // MANTISSA_PROMPT_ATTN_V1=1 (debug): the first version, same accuracy, another summation order - the control
         // for how far the model amplifies an FP32-level change
-        static const bool v1 = std::getenv("MAYA_PROMPT_ATTN_V1") != nullptr;
+        static const bool v1 = std::getenv("MANTISSA_PROMPT_ATTN_V1") != nullptr;
         if (v1) return launch<G, 1>(q, pools, ids, steps, cap, s, attn, n_q, st);
         return launch_i8<G>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }

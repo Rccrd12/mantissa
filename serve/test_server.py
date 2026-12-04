@@ -37,24 +37,24 @@ class RecordingEngine(MockEngine):
 
 
 class StampedLog(unittest.TestCase):
-    """#783: a time before each of the server's own `[maya]` lines; the engine's lines and other text are untouched."""
+    """#783: a time before each of the server's own `[mantissa]` lines; the engine's lines and other text are untouched."""
 
-    def test_only_maya_lines_get_a_time(self):
+    def test_only_mantissa_lines_get_a_time(self):
         import io
         import re
         from serve.server import StampedStdout
         buf = io.StringIO()
         out = StampedStdout(buf)
-        print("[maya] request 1 done", file=out)
-        print("[maya] in", "pieces", end="", file=out)
+        print("[mantissa] request 1 done", file=out)
+        print("[mantissa] in", "pieces", end="", file=out)
         print(" - one line", file=out)
         print("engine serve: request 926: prompt 100 tokens", file=out)
-        print("  [maya] indented is not stamped", file=out)
+        print("  [mantissa] indented is not stamped", file=out)
         lines = buf.getvalue().splitlines()
         stamp = r"\d\d:\d\d:\d\d "
-        self.assertRegex(lines[0], "^" + stamp + r"\[maya\] request 1 done$")
-        self.assertRegex(lines[1], "^" + stamp + r"\[maya\] in pieces - one line$")
-        self.assertEqual(lines[2:], ["engine serve: request 926: prompt 100 tokens", "  [maya] indented is not stamped"])
+        self.assertRegex(lines[0], "^" + stamp + r"\[mantissa\] request 1 done$")
+        self.assertRegex(lines[1], "^" + stamp + r"\[mantissa\] in pieces - one line$")
+        self.assertEqual(lines[2:], ["engine serve: request 926: prompt 100 tokens", "  [mantissa] indented is not stamped"])
         self.assertEqual(len(re.findall(stamp, buf.getvalue())), 2)
 
 
@@ -136,9 +136,9 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_reserve_override_cannot_consume_small_limit(self):
         from unittest.mock import patch
-        with patch.dict(os.environ, {"MAYA_THINK_RESERVE": "4096"}):
+        with patch.dict(os.environ, {"MANTISSA_THINK_RESERVE": "4096"}):
             self.assertGreaterEqual(self.call("openai", 512)["_think_budget"], 255)
-        with patch.dict(os.environ, {"MAYA_THINK_RESERVE": "16"}):
+        with patch.dict(os.environ, {"MANTISSA_THINK_RESERVE": "16"}):
             self.assertEqual(self.call("openai", 512)["_think_budget"], 383)
 
     def test_tiny_limits_still_honour_total_output(self):
@@ -152,7 +152,7 @@ class ThinkingBudget(unittest.TestCase):
         from unittest.mock import patch
         from serve.server import apply_server_env
         with patch.dict(os.environ):
-            apply_server_env({"env": {"MAYA_THINK_RESERVE": "16"}})
+            apply_server_env({"env": {"MANTISSA_THINK_RESERVE": "16"}})
             self.assertEqual(self.call("openai", 512)["_think_budget"], 383)
 
 
@@ -258,7 +258,7 @@ class MaxTokens(unittest.TestCase):
     def test_debug_log_shows_the_resolved_budget(self):
         import contextlib
         import io
-        os.environ["MAYA_DEBUG"] = "1"
+        os.environ["MANTISSA_DEBUG"] = "1"
         try:
             for api in ("openai", "anthropic"):
                 with self.subTest(api=api):
@@ -267,7 +267,7 @@ class MaxTokens(unittest.TestCase):
                         _, _, pt, _ = self.call(api, max_tokens=-1)
                     self.assertIn(f"max_new={CTX - CTX_SLACK - pt} ", out.getvalue())
         finally:
-            del os.environ["MAYA_DEBUG"]
+            del os.environ["MANTISSA_DEBUG"]
 
 
 class FitMaxTokens(unittest.TestCase):
@@ -756,14 +756,14 @@ class PrometheusMetrics(unittest.TestCase):
                 self.assertTrue(r.headers["Content-Type"].startswith("text/plain; version=0.0.4"))
                 text = r.read().decode()
             lines = dict(l.split(" ", 1) for l in text.splitlines() if not l.startswith("#"))
-            self.assertEqual(lines["maya:requests_total"], "1")
+            self.assertEqual(lines["mantissa:requests_total"], "1")
             self.assertGreater(int(lines["llamacpp:tokens_predicted_total"]), 0)
             self.assertEqual(lines["llamacpp:requests_deferred"], "0")
-            self.assertEqual((lines["maya:engine_tok_s"], lines["maya:engine_vram_hit"]), ("21.5", "0.95"))
+            self.assertEqual((lines["mantissa:engine_tok_s"], lines["mantissa:engine_vram_hit"]), ("21.5", "0.95"))
             for key, value in (("vram_used", "300"), ("ram_slots", "900")):
-                self.assertEqual(lines["maya:engine_" + key], value)
-                self.assertIn("# TYPE maya:engine_" + key + " gauge", text)
-            self.assertNotIn("maya:engine_promo", lines)          # not a number: left out
+                self.assertEqual(lines["mantissa:engine_" + key], value)
+                self.assertIn("# TYPE mantissa:engine_" + key + " gauge", text)
+            self.assertNotIn("mantissa:engine_promo", lines)          # not a number: left out
             self.assertIn("# TYPE llamacpp:prompt_tokens_total counter", text)
             svc.api_key = "k1"
             with self.assertRaises(urllib.error.HTTPError) as cm:
@@ -1114,7 +1114,7 @@ class EngineEndsItself(unittest.TestCase):
 
         tok = ByteTokenizer()
         svc = Service(FaultEngine(tok, ANSWER, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        svc.model_management = True                         # (Maya's model API: /api/chat)
+        svc.model_management = True                         # (Mantissa's model API: /api/chat)
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         msgs = [{"role": "user", "content": "hi"}]
@@ -1202,7 +1202,7 @@ class EngineEndsItself(unittest.TestCase):
 
         tok = ByteTokenizer()
         svc = Service(FaultEngine(tok, ANSWER, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        svc.model_management = True                         # (Maya's model API: /api/chat)
+        svc.model_management = True                         # (Mantissa's model API: /api/chat)
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         msgs = [{"role": "user", "content": "hi"}]
@@ -1827,11 +1827,11 @@ class WebApp(unittest.TestCase):
 
     def test_the_model_shown_model_first(self):
         """/health's model_label - "Qwen4-35B-A3B · unsloth UD-Q4_K_S", from the config's installer record
-        (maya_quants) - is what the sidebar shows; the API's model id stays as it was."""
-        import maya_quants
-        cfg = {"exe": "/m/build/maya", "args": ["--pack", "/m/X/pack"], "model_name": "qwen4-35b-a3b",
+        (mantissa_quants) - is what the sidebar shows; the API's model id stays as it was."""
+        import mantissa_quants
+        cfg = {"exe": "/m/build/mantissa", "args": ["--pack", "/m/X/pack"], "model_name": "qwen4-35b-a3b",
                "installer": {"family": "qwen", "quant": "unsloth UD-Q4_K_S", "qwen_quant": "qwen4-35b"}}
-        self.svc.model_label = maya_quants.config_label(cfg)
+        self.svc.model_label = mantissa_quants.config_label(cfg)
         try:
             health = json.loads(self.get("/health")[2])
         finally:
@@ -2145,7 +2145,7 @@ class StallWatchdog(unittest.TestCase):
         import serve.server as S
         saved = {k: os.environ.get(k) for k in S.SERVER_ENV}
         try:
-            S.apply_server_env({"env": {"MAYA_ENGINE_STALL_S": "0", "MAYA_HTTP_BACKLOG": "64"}})
+            S.apply_server_env({"env": {"MANTISSA_ENGINE_STALL_S": "0", "MANTISSA_HTTP_BACKLOG": "64"}})
             self.assertEqual((S.ENGINE_STALL_S, S.Server.request_queue_size), (0.0, 64))
         finally:
             for k, v in saved.items():
@@ -2250,15 +2250,15 @@ class CpuVision(unittest.TestCase):
     allows 4096: a full-size screenshot took ~80 s on a laptop's CPU); a config's own cap stays."""
 
     def setUp(self):
-        self.env = os.environ.pop("MAYA_VISION_CPU_MAX_TOKENS", None)
+        self.env = os.environ.pop("MANTISSA_VISION_CPU_MAX_TOKENS", None)
 
     def tearDown(self):
-        os.environ.pop("MAYA_VISION_CPU_MAX_TOKENS", None)
+        os.environ.pop("MANTISSA_VISION_CPU_MAX_TOKENS", None)
         if self.env is not None:
-            os.environ["MAYA_VISION_CPU_MAX_TOKENS"] = self.env
+            os.environ["MANTISSA_VISION_CPU_MAX_TOKENS"] = self.env
 
     def test_default_cap(self):
-        v = S.cpu_vision({"exe": "maya-vision", "gpu": True})
+        v = S.cpu_vision({"exe": "mantissa-vision", "gpu": True})
         self.assertEqual(v["max_tokens"], S.CPU_VISION_MAX_TOKENS)
         self.assertFalse(v["gpu"])
 
@@ -2266,15 +2266,15 @@ class CpuVision(unittest.TestCase):
         self.assertEqual(S.cpu_vision({"max_tokens": 2048})["max_tokens"], 2048)
 
     def test_env(self):
-        os.environ["MAYA_VISION_CPU_MAX_TOKENS"] = "512"
+        os.environ["MANTISSA_VISION_CPU_MAX_TOKENS"] = "512"
         self.assertEqual(S.cpu_vision({})["max_tokens"], 512)
-        os.environ["MAYA_VISION_CPU_MAX_TOKENS"] = "0"           # (0: the projector's own limit)
+        os.environ["MANTISSA_VISION_CPU_MAX_TOKENS"] = "0"           # (0: the projector's own limit)
         self.assertNotIn("max_tokens", S.cpu_vision({}))
-        os.environ["MAYA_VISION_CPU_MAX_TOKENS"] = "lots"        # (not a number: the default, not a failed start)
+        os.environ["MANTISSA_VISION_CPU_MAX_TOKENS"] = "lots"        # (not a number: the default, not a failed start)
         self.assertEqual(S.cpu_vision({})["max_tokens"], S.CPU_VISION_MAX_TOKENS)
 
     def test_args(self):
-        v = S.Vision(S.cpu_vision({"exe": "maya-vision", "mmproj": "m.gguf", "model": "t.gguf"}), start=False)
+        v = S.Vision(S.cpu_vision({"exe": "mantissa-vision", "mmproj": "m.gguf", "model": "t.gguf"}), start=False)
         self.assertIn("--max-tokens", v.args)
         self.assertEqual(v.args[v.args.index("--max-tokens") + 1], str(S.CPU_VISION_MAX_TOKENS))
         self.assertNotIn("--gpu", v.args)
@@ -2284,7 +2284,7 @@ class OnDemandVisionFallback(unittest.TestCase):
     """The on-demand encoder: when the model cannot lend the GPU's memory this time (another program took some), the
     request's pictures are read on the CPU - not a failed request - and the engine is asked for its memory back."""
 
-    @unittest.skipIf(os.name == "nt", "a shell script stands in for maya-vision")
+    @unittest.skipIf(os.name == "nt", "a shell script stands in for mantissa-vision")
     def test_lend_refused_reads_on_the_cpu(self):
         import tempfile
         d = Path(tempfile.mkdtemp())
@@ -2320,7 +2320,7 @@ class VisionFootprint(unittest.TestCase):
         d = Path(self.tmp.name)
         (d / "mmproj.gguf").write_bytes(b"x")
         self.cache = d / "vision-memory.json"
-        self.vcfg = {"exe": "maya-vision", "mmproj": str(d / "mmproj.gguf"), "model": "vocab.gguf",
+        self.vcfg = {"exe": "mantissa-vision", "mmproj": str(d / "mmproj.gguf"), "model": "vocab.gguf",
                      "max_tokens": 1024}
 
     def tearDown(self):
@@ -2482,8 +2482,8 @@ class ModelManagement(unittest.TestCase):
         self.assertTrue(model_management_setting({}, env={}))
         self.assertTrue(model_management_setting({"model_management": True}, env={}))
         self.assertFalse(model_management_setting({"model_management": False}, env={}))
-        self.assertFalse(model_management_setting({"model_management": True}, env={"MAYA_MODEL_MANAGEMENT": "0"}))
-        self.assertTrue(model_management_setting({}, env={"MAYA_MODEL_MANAGEMENT": "on"}))
+        self.assertFalse(model_management_setting({"model_management": True}, env={"MANTISSA_MODEL_MANAGEMENT": "0"}))
+        self.assertTrue(model_management_setting({}, env={"MANTISSA_MODEL_MANAGEMENT": "on"}))
 
     def test_unload_load_and_the_state_stream(self):
         self.svc.model_management = True
@@ -2600,11 +2600,11 @@ class GoneClients(unittest.TestCase):
 
 class QueuedKeepAlives(GoneClients):
     """#483: a streamed request waiting in the queue for its first turn sends SSE keep-alive comments (every
-    MAYA_QUEUE_PING_S) - before, nothing at all, and a client with a stream-idle timeout gave up on a turn that was
+    MANTISSA_QUEUE_PING_S) - before, nothing at all, and a client with a stream-idle timeout gave up on a turn that was
     only waiting.  The answer after the wait is the same; the OpenAI and Anthropic streams alike."""
 
     def setUp(self):
-        self.env = unittest.mock.patch.dict(os.environ, {"MAYA_QUEUE_PING_S": "0.1"})
+        self.env = unittest.mock.patch.dict(os.environ, {"MANTISSA_QUEUE_PING_S": "0.1"})
         self.env.start()
         super().setUp()
 
@@ -2965,9 +2965,9 @@ class EngineEndTests(unittest.TestCase):
         # #1007: a libstdc++ bounds check failed (SIGABRT, exit -6) and the note said RAM
         line = ("/usr/include/c++/16.1.1/bits/stl_vector.h:1253: std::vector<_Tp, _Alloc>::reference std::vector<_Tp, "
                 "_Alloc>::operator[](size_type) [with _Tp = long unsigned int]: Assertion '__n < this->size()' failed.")
-        n = self.note("[maya] done: 86 tokens in 30 s (3.4 tok/s) (stop, cancel=False)\n"
-                      "[maya] reading the prompt: 90,890 tokens, 10 s so far\n" + line + "\n"
-                      "[maya] reading the prompt: 90,890 tokens, 20 s so far\n", returncode=-6)
+        n = self.note("[mantissa] done: 86 tokens in 30 s (3.4 tok/s) (stop, cancel=False)\n"
+                      "[mantissa] reading the prompt: 90,890 tokens, 10 s so far\n" + line + "\n"
+                      "[mantissa] reading the prompt: 90,890 tokens, 20 s so far\n", returncode=-6)
         self.assertIn("aborted (SIGABRT)", n)
         self.assertIn("Its log line: " + line, n)
         self.assertNotIn("out of RAM", n)

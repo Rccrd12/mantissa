@@ -1,7 +1,7 @@
 // serve/web/chats.js - the chats (kept in this browser), their folders and pins, and the chat itself: sending, an answer
 // streamed (and taken back up from the server after a reload or a dropped connection), stopping, editing, regenerating,
 // attachments, the context meter and the Markdown export.
-import {SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
+import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
 import {mcpOn} from "./server.js";
 
@@ -45,7 +45,7 @@ export async function persist(c = S.current) {
     await db.put(plain);
   } catch (e) {
     dbBroken = true;
-    try { localStorage.setItem("maya.chats-fallback", JSON.stringify(S.chats.slice(0, 30).map(slim))); }
+    try { localStorage.setItem("mantissa.chats-fallback", JSON.stringify(S.chats.slice(0, 30).map(slim))); }
     catch (e2) { /* full: the newest chats only next time */ }
   }
 }
@@ -72,7 +72,7 @@ export async function loadChats() {
       await persist(c);
     }
   }
-  try { localStorage.removeItem("maya.chat"); localStorage.removeItem("strata.chat"); } catch (e) { /* ignore */ }
+  try { for (const p of ["mantissa.", ...OLD_PREFIXES]) localStorage.removeItem(p + "chat"); } catch (e) { /* ignore */ }
   for (const c of chats) for (const m of c.messages) if (!m.id) m.id = uid();
   chats.sort((a, b) => b.updated - a.updated);
   S.chats = chats;
@@ -110,7 +110,7 @@ export async function deleteChat(c) {
   S.chats = S.chats.filter((x) => x !== c);
   try { if (!dbBroken) await db.del(c.id); } catch (e) { /* ignore */ }
   if (dbBroken) {
-    try { localStorage.setItem("maya.chats-fallback", JSON.stringify(S.chats.slice(0, 30).map(slim))); } catch (e) { /* ignore */ }
+    try { localStorage.setItem("mantissa.chats-fallback", JSON.stringify(S.chats.slice(0, 30).map(slim))); } catch (e) { /* ignore */ }
   }
   if (S.current === c) openChat(S.chats[0] || newChatObj());
   focusInput();
@@ -695,7 +695,7 @@ export function exportChat(c = S.current) {
   const head = `# ${chatTitle(c)}\n\n` + (c.system ? `> Instructions: ${c.system.replace(/\n/g, " ")}\n\n` : "");
   const md = head + c.messages.map((m) => m.role === "user" ? `## You\n\n${m.text}\n` :
     `## ${S.health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${tools(m)}${m.text || m.error || ""}\n`).join("\n");
-  download(`maya-chat-${new Date(c.updated || Date.now()).toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`, md, "text/markdown");
+  download(`mantissa-chat-${new Date(c.updated || Date.now()).toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`, md, "text/markdown");
 }
 
 // ------------------------------------------------------------------ clear this browser
@@ -706,7 +706,7 @@ export async function clearBrowser() {
   if (!ok) return;
   try { await db.clear(); } catch (e) { /* nothing stored there */ }
   try {
-    for (const k of Object.keys(localStorage)) if ((k.startsWith("maya.") || k.startsWith("strata.")) && k !== "maya.theme" && k !== "maya.scheme") localStorage.removeItem(k);
+    for (const k of Object.keys(localStorage)) if (["mantissa.", ...OLD_PREFIXES].some((p) => k.startsWith(p)) && !/\.(theme|scheme)$/.test(k)) localStorage.removeItem(k);
   } catch (e) { /* ignore */ }
   location.reload();
 }

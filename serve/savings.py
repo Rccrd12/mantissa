@@ -1,4 +1,4 @@
-"""serve/savings.py - what the tokens Maya served would have cost on the model's own API: the web app's "Saved" line.
+"""serve/savings.py - what the tokens Mantissa served would have cost on the model's own API: the web app's "Saved" line.
 
 Every finished request adds its tokens to the running model's count: the prompt it read new, the prompt it reused from
 its own cache (an API bills that as cached input, far cheaper) and what it wrote.  The count is kept per model (per run
@@ -23,9 +23,9 @@ FILE = "token-savings.json"
 
 
 def ledger_path(config: Path, env=None) -> Path | None:
-    """Where the count is kept: beside the run config, or MAYA_SAVINGS_PATH (a file; its folder must be writable, the
+    """Where the count is kept: beside the run config, or MANTISSA_SAVINGS_PATH (a file; its folder must be writable, the
     temporary file is written next to it).  "off" (or "none", "0") keeps no file: the count lives only until the stop."""
-    v = ((os.environ if env is None else env).get("MAYA_SAVINGS_PATH") or "").strip()
+    v = ((os.environ if env is None else env).get("MANTISSA_SAVINGS_PATH") or "").strip()
     if v.lower() in ("off", "none", "0"):
         return None
     return Path(v).expanduser() if v else Path(config).parent / FILE
@@ -174,8 +174,8 @@ class Ledger:
             self.save_failed = False
         except OSError as e:
             if not self.save_failed:
-                print(f"[maya] could not save the token count ({self.path.name}): {e}; the count is kept in memory "
-                      "(MAYA_SAVINGS_PATH names another file, 'off' keeps none)", flush=True)
+                print(f"[mantissa] could not save the token count ({self.path.name}): {e}; the count is kept in memory "
+                      "(MANTISSA_SAVINGS_PATH names another file, 'off' keeps none)", flush=True)
             self.save_failed = True
 
     def summary(self) -> dict:

@@ -24,7 +24,7 @@ from serve.frontend import ChatTemplate, openai_to_messages  # noqa: E402
 QWEN = ROOT / "serve/chat_template.jinja"
 
 
-def maya_render(tpl: ChatTemplate, case: dict) -> str:
+def mantissa_render(tpl: ChatTemplate, case: dict) -> str:
     req = {"messages": copy.deepcopy(case["messages"])}
     if case.get("tools"):
         req["tools"] = copy.deepcopy(case["tools"])
@@ -41,14 +41,14 @@ class Golden(unittest.TestCase):
         self.assertEqual(len(cases), 10)
         for case in cases:
             with self.subTest(case["name"]):
-                self.assertEqual(maya_render(tpl, case), case["hf"])
+                self.assertEqual(mantissa_render(tpl, case), case["hf"])
 
     def test_tools_flat_or_wrapped_render_the_same(self):
         """A client's tools in OpenAI's form reach the template in that form (Qwen's reference), not flattened."""
         tpl = ChatTemplate(QWEN)
         case = next(c for c in json.loads((ROOT / "serve/chat_golden.json").read_text(encoding="utf-8"))
                     if c.get("tools"))
-        out = maya_render(tpl, case)
+        out = mantissa_render(tpl, case)
         self.assertIn('<tools>\n{"type": "function", "function": {"name": "get_weather"', out)
         m, t, kw = openai_to_messages({"messages": case["messages"], "tools": case["tools"]})
         self.assertEqual(tpl.render(m, tools=[x.get("function", x) for x in t], **kw), out)

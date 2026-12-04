@@ -9,12 +9,12 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "serve"), str(ROOT / "tools"), str(ROOT)]
-import maya_quants as Q  # noqa: E402
+import mantissa_quants as Q  # noqa: E402
 import models as M  # noqa: E402
 import server  # noqa: E402
 
-QWEN = {"exe": "x/maya", "args": ["--pack", "p"], "installer": {"family": "qwen", "qwen_quant": "qwen4-35b"}}
-IK2 = {"exe": "x/maya-ik2", "args": ["--model", "m.gguf"], "installer": {"family": "ik2"}}
+QWEN = {"exe": "x/mantissa", "args": ["--pack", "p"], "installer": {"family": "qwen", "qwen_quant": "qwen4-35b"}}
+IK2 = {"exe": "x/mantissa-ik2", "args": ["--model", "m.gguf"], "installer": {"family": "ik2"}}
 
 
 class Default(unittest.TestCase):
@@ -37,7 +37,7 @@ class Default(unittest.TestCase):
 
     def test_switch_writes_no_budget(self):
         with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "maya-x.json"
+            p = Path(d) / "mantissa-x.json"
             p.write_text(json.dumps(QWEN))
             self.assertTrue(M.own_defaults(p))                                   # (its sampling and level)
             self.assertNotIn("thinking_budget", json.loads(p.read_text()))
@@ -59,7 +59,7 @@ class Field(unittest.TestCase):
 
     def test_apply_live_and_save(self):
         with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "maya-x.json"
+            p = Path(d) / "mantissa-x.json"
             p.write_text(json.dumps(QWEN))
             s = self.svc(str(p))
             self.assertEqual(s.think_budget_info(), {"budget": 8192, "supported": True, "saved": True})

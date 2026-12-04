@@ -61,7 +61,7 @@ DeviceInfo device_info(int ordinal) {
     check(cudaDriverGetVersion(&d.driver_version), "cudaDriverGetVersion");
     check(cudaRuntimeGetVersion(&d.runtime_version), "cudaRuntimeGetVersion");
 
-    // The engine supports compute capability 6.0 and newer - the floor CMake and maya.py's MIN_CC hold (Pascal
+    // The engine supports compute capability 6.0 and newer - the floor CMake and mantissa.py's MIN_CC hold (Pascal
     // experimental, Volta / V100, RTX 20 and newer; the QSA scorer's tf32 mma has a portable fp32-FMA fallback below
     // sm_80, the tensor-core prompt kernels refuse and fall back).  This said 7.5 after Volta and Pascal became
     // supported, so strata-device (cuda_device_selftest) refused the V100s the engine runs on.  Compiling for a

@@ -399,8 +399,8 @@ inline void row_dot_k(const uint8_t* row, int nblocks, const block_q8_K* const* 
 // a token's chunk is then two maddubs and two vpdpwssd instead of two maddubs, two madd and three adds - the K-quant
 // rows are bound by those vector ops (Qwen4 35B-A3B's Q4_K / Q5_K experts: ~4-5 GB/s a core at two tokens).  A
 // function of its own instruction set (GCC / Clang: a target attribute; MSVC: /arch:AVX2 compiles the intrinsic), run
-// only where k_vnni() finds AVX-VNNI.  MAYA_NO_AVXVNNI_K=1 keeps the AVX2 form (the A/B arm).
-#if !defined(MAYA_NO_AVXVNNI) && \
+// only where k_vnni() finds AVX-VNNI.  MANTISSA_NO_AVXVNNI_K=1 keeps the AVX2 form (the A/B arm).
+#if !defined(MANTISSA_NO_AVXVNNI) && \
     (defined(_MSC_VER) || (defined(__clang__) && __clang_major__ >= 12) || \
      (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
 #define IQ256_K_VNNI 1
@@ -501,7 +501,7 @@ inline uint64_t pdep64(uint64_t a, uint64_t m) {   // (asm: this file is built w
 }
 inline void cpuid0(unsigned leaf, unsigned r[4]) { __cpuid_count(leaf, 0, r[0], r[1], r[2], r[3]); }
 #endif
-// AVX-VNNI (CPUID.(EAX=7,ECX=1):EAX bit 4), for the K-quant rows' vpdpwssd form; MAYA_NO_AVXVNNI_K=1 turns it off
+// AVX-VNNI (CPUID.(EAX=7,ECX=1):EAX bit 4), for the K-quant rows' vpdpwssd form; MANTISSA_NO_AVXVNNI_K=1 turns it off
 inline void cpuid_sub(unsigned leaf, unsigned sub, unsigned r[4]) {
 #if defined(_MSC_VER) && !defined(__clang__)
     int x[4];
@@ -513,7 +513,7 @@ inline void cpuid_sub(unsigned leaf, unsigned sub, unsigned r[4]) {
 }
 bool k_vnni_probe() {
 #if defined(IQ256_K_VNNI)
-    if (const char* v = std::getenv("MAYA_NO_AVXVNNI_K"); v != nullptr && std::atoi(v) != 0) return false;
+    if (const char* v = std::getenv("MANTISSA_NO_AVXVNNI_K"); v != nullptr && std::atoi(v) != 0) return false;
     unsigned r[4];
     cpuid_sub(0, 0, r);
     if (r[0] < 7) return false;
@@ -525,7 +525,7 @@ bool k_vnni_probe() {
 }
 
 // BMI2's pdep where it is fast: Intel since Haswell, AMD since Zen 3 (Zen 1/2 and Hygon run it in microcode).
-// MAYA_IQ1M_PDEP=0/1 picks the form on a BMI2 CPU (both exact; the start check tests the one in use).  Probed on
+// MANTISSA_IQ1M_PDEP=0/1 picks the form on a BMI2 CPU (both exact; the start check tests the one in use).  Probed on
 // first use (a function-local static), only ever reached behind cpu_avx2_ok(): no code of this TU runs before main.
 bool iq1m_pdep() {
     static const bool pd = [] {
@@ -537,7 +537,7 @@ bool iq1m_pdep() {
         const unsigned family = ((r[0] >> 8) & 15) + ((r[0] >> 20) & 255);
         cpuid0(7, r);
         if (((r[1] >> 8) & 1) == 0) return false;
-        if (const char* v = std::getenv("MAYA_IQ1M_PDEP")) return std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_IQ1M_PDEP")) return std::atoi(v) != 0;
         return !amd || family >= 0x19;
     }();
     return pd;
@@ -639,12 +639,12 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
     else                    row_dot<TY, NT>(row, nblocks, y, res);
 }
 
-// MAYA_ROW_PREFETCH=N: the row loops prefetch the weight row N rows ahead (gate and up both) into L2 - a measurement
+// MANTISSA_ROW_PREFETCH=N: the row loops prefetch the weight row N rows ahead (gate and up both) into L2 - a measurement
 // knob for small CPU expert phases (a few MB a layer over many cores), where the hardware streamers start again at
 // every 4 KB page; 0 (the default) prefetches nothing.  The arithmetic is unchanged.
 inline int row_prefetch() {
     static const int n = [] {
-        const char* v = std::getenv("MAYA_ROW_PREFETCH");
+        const char* v = std::getenv("MANTISSA_ROW_PREFETCH");
         const int k = v != nullptr ? std::atoi(v) : 0;
         return k < 0 ? 0 : k > 64 ? 64 : k;
     }();
@@ -732,7 +732,7 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
 // IQ3_XXS's sign vectors built in registers (sgn7_vec's steps, as neg masks), IQ3_S's 9-bit grid indices
 // built in scalar registers (ggml builds them in vectors, stores and reloads them), the inner loop unrolled.  The
 // integer lanes and the float steps are ggml's, so every result is bit-identical to its dot.  (The multi-token rows
-// above lose to ggml's dot at one token: Maya-L's IQ3_S gate/up pair on one Xeon 6152 core 4.05 vs 3.05 ms.)
+// above lose to ggml's dot at one token: an IQ3_S gate/up pair on one Xeon 6152 core 4.05 vs 3.05 ms.)
 inline float dot1_iq3_xxs(const uint8_t* row, int nb, const block_q8_K* y) {
     const __m256i shifts = _mm256_setr_epi32(0, 0, 7, 7, 14, 14, 21, 21);
     const __m256i spread = _mm256_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12,
@@ -786,11 +786,11 @@ inline float dot1_iq3_xxs(const uint8_t* row, int nb, const block_q8_K* y) {
     return 0.25f * hsum_ggml(accumf);
 }
 
-// IQ2_XXS (Maya-S's gate/up) on AVX2, one token: ggml's dot with its decode moved off Broadwell's shuffle port - each
+// IQ2_XXS (a gate/up type) on AVX2, one token: ggml's dot with its decode moved off Broadwell's shuffle port - each
 // half's four grid rows by broadcast loads + blends (tab4) instead of set_epi64x's inserts, the sign vectors built in
 // registers (dot1_iq3_xxs' neg: the two formats share the 7-bit sign + parity scheme) instead of four keven_signs loads
 // and inserts a half.  The bytes, the integer lanes and the float steps are ggml's, so the result is its dot bit for bit
-// (pick_rows1 checks it).  MAYA_IQ_PF_ROWS=<n> (default 2, 0 off): prefetch the row n ahead while a row runs - a
+// (pick_rows1 checks it).  MANTISSA_IQ_PF_ROWS=<n> (default 2, 0 off): prefetch the row n ahead while a row runs - a
 // thread's run of rows is short (a lane call's ~100 rows), and the L2 streamer stops at every 4 KB page.
 template <int V>   // V: 0 grid by tab4 + signs in registers, 1 tab4 + ggml's sign table, 2 set_epi64x + registers
 inline float dot1_iq2_xxs(const uint8_t* row, int nb, const block_q8_K* y, const uint8_t* pf) {
@@ -916,10 +916,10 @@ void rows1(const uint8_t* w, size_t row_bytes, int n, const void* const* act, in
     const int nb = n / QK_K;
     if constexpr (TY == 16) {
         static const int pf_rows = [] {
-            const char* v = std::getenv("MAYA_IQ_PF_ROWS");
+            const char* v = std::getenv("MANTISSA_IQ_PF_ROWS");
             return v != nullptr ? std::max(0, std::atoi(v)) : 2;
         }();
-        static const int var = std::getenv("MAYA_IQ2_VAR") ? std::atoi(std::getenv("MAYA_IQ2_VAR")) : 1;
+        static const int var = std::getenv("MANTISSA_IQ2_VAR") ? std::atoi(std::getenv("MANTISSA_IQ2_VAR")) : 1;
         for (int r = r0; r < r1; ++r) {
             const uint8_t* row = w + (size_t) r * row_bytes;
             const uint8_t* pf = pf_rows > 0 && r + pf_rows < r1 ? row + (size_t) pf_rows * row_bytes : nullptr;
@@ -945,8 +945,8 @@ void rows1(const uint8_t* w, size_t row_bytes, int n, const void* const* act, in
 
 bool iq256_rows1_supported(int type) noexcept {
     // opt-in: on one core 1.05x ggml's dot, but in the 4-GPU decode with every core and SMT sibling busy no faster
-    // (4 streams, 10,21,33 split: 19.5-19.8 tok/s a stream with it, 20.2-20.8 with ggml's) - MAYA_IQ2XXS_1T=1 tries it
-    static const bool iq2xxs = std::getenv("MAYA_IQ2XXS_1T") != nullptr && std::atoi(std::getenv("MAYA_IQ2XXS_1T")) != 0;
+    // (4 streams, 10,21,33 split: 19.5-19.8 tok/s a stream with it, 20.2-20.8 with ggml's) - MANTISSA_IQ2XXS_1T=1 tries it
+    static const bool iq2xxs = std::getenv("MANTISSA_IQ2XXS_1T") != nullptr && std::atoi(std::getenv("MANTISSA_IQ2XXS_1T")) != 0;
     return type == 17 || type == 18 || type == 21 || type == 29 || (type == 16 && iq2xxs);
 }
 

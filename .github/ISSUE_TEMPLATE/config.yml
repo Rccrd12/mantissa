@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
   - name: Questions and ideas
-    url: https://github.com/Rccrd12/maya-ik2/discussions
+    url: https://github.com/Rccrd12/mantissa/discussions
     about: Ask a question or share an idea in Discussions
   - name: How to benchmark your machine
-    url: https://github.com/Rccrd12/maya-ik2/blob/main/bench/inkling2-mini/README.md#4-your-own-machine
+    url: https://github.com/Rccrd12/mantissa/blob/main/bench/inkling2-mini/README.md#4-your-own-machine
     about: The command and the settings that give numbers comparable with the README

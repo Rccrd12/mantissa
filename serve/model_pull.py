@@ -1,5 +1,5 @@
 """Downloading models from the Models page and the API (/api/pull).  Nothing here downloads or verifies a file
-itself: the download is the setup's own (`maya.py --setup --model <id> --download-model --yes --plain --no-start`: curl
+itself: the download is the setup's own (`mantissa.py --setup --model <id> --download-model --yes --plain --no-start`: curl
 with resume, sha256 check, the pack, the config), run as a child process whose output is read for its progress line.
 One download at a time."""
 from __future__ import annotations
@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-import maya_quants as Q  # noqa: E402  (tools/) the quants the setup offers
+import mantissa_quants as Q  # noqa: E402  (tools/) the quants the setup offers
 
 from serve import models  # noqa: E402
 # the setup's progress line: "12.3 / 96.5 GB (13%) · 40 MB/s · 4 files at once"
@@ -24,11 +24,11 @@ PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB
 # The files the setup offers: (catalog id - the setup's --model id, family, the setup's key, who made them).  The
 # Models page lists them under "Other quants".
 OTHER = (("qwen4-35b", "qwen", "qwen4-35b", "unsloth"),)
-QWEN_MIN_CC = 70                                     # (maya.MIN_CC: V100 on)
+QWEN_MIN_CC = 70                                     # (mantissa.MIN_CC: V100 on)
 
 
 def _offered(fam: str, key: str, ccs: list) -> bool:
-    """Whether the setup offers these files on this PC (maya.py's own check: NVIDIA from V100 on; no GPU readable:
+    """Whether the setup offers these files on this PC (mantissa.py's own check: NVIDIA from V100 on; no GPU readable:
     offered, the setup's PC check says)."""
     return max(ccs) >= QWEN_MIN_CC if ccs else True
 
@@ -78,13 +78,13 @@ def _other_sizes() -> dict:
         return _other_gb
     try:
         sys.path.insert(0, str(ROOT))
-        import maya                                    # (the setup's own tables; nothing runs on import)
+        import mantissa                                    # (the setup's own tables; nothing runs on import)
     except Exception:  # noqa: BLE001 - a size is a nicety
         return {}
     for ident, _fam, key, _by in OTHER:
         try:
-            vision = maya.qwen_vision_model(key)
-            gb = maya.qwen_entry(key)["download_gb"] + (vision["download_gb"] if vision else 0)
+            vision = mantissa.qwen_vision_model(key)
+            gb = mantissa.qwen_entry(key)["download_gb"] + (vision["download_gb"] if vision else 0)
             _other_gb[ident] = round(float(gb), 1)
         except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: no size shown
             continue
@@ -94,7 +94,7 @@ def _other_sizes() -> dict:
 def setup_command(model_id: str, cfg: dict | None) -> list:
     """The setup run that downloads `model_id` the way this install was set up (its models folder)."""
     inst = (cfg or {}).get("installer") or {}
-    cmd = [sys.executable, str(ROOT / "maya.py"), "--setup", "--model", model_id, "--download-model", "--yes",
+    cmd = [sys.executable, str(ROOT / "mantissa.py"), "--setup", "--model", model_id, "--download-model", "--yes",
            "--plain", "--no-start"]
     if inst.get("models_dir"):
         cmd += ["--models-dir", str(inst["models_dir"])]
@@ -184,7 +184,7 @@ class Puller:
         ident = str(ident or "").strip().lower()
         ident = ident.removesuffix(":latest")
         if ident not in known:
-            raise ValueError(f"{ident!r} is not in Maya's catalog (GET /api/catalog lists the ids)")
+            raise ValueError(f"{ident!r} is not in Mantissa's catalog (GET /api/catalog lists the ids)")
         with self._lock:
             if self.current is not None and self.current.active():
                 raise ValueError(f"{self.current.id} is downloading; wait for it or cancel it")

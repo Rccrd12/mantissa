@@ -894,7 +894,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (native && d.nact_multi.size() < (size_t) MAXT * kNativeActBytes) d.nact_multi.resize((size_t) MAXT * kNativeActBytes);
     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
     if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (MAXT * k));
-    static const bool ptrace = std::getenv("MAYA_POOL_TRACE") != nullptr;
+    static const bool ptrace = std::getenv("MANTISSA_POOL_TRACE") != nullptr;
     auto pt = [&](const char* what, long long a = -1) {
         if (ptrace) { std::fprintf(stderr, "pool trace: layer %lld %s %lld\n", (long long) d.layers, what, a); std::fflush(stderr); }
     };
@@ -1450,13 +1450,13 @@ uint64_t total_memory_bytes() {
 
 #if defined(__linux__)
 // How many unbuffered reads at once the drive under the model file serves fastest - the stagers' count when
-// MAYA_EXPERT_STAGERS names none.  It belongs to the drive, not the CPU: an NVMe reads ~10% faster with 8 slices in
+// MANTISSA_EXPERT_STAGERS names none.  It belongs to the drive, not the CPU: an NVMe reads ~10% faster with 8 slices in
 // flight than with 3, a USB disk gains nothing past 2.  Measured once (~1 s: 2, 4, 8 and 16 threads reading
 // `piece`-sized slices at random places of the file, twice over, interleaved) and cached per drive in
-// <XDG_CONFIG_HOME or ~/.config>/project-maya/drive-reads.txt; MAYA_EXPERT_DRIVE_PROBE=0 skips it.  0: not measured
+// <XDG_CONFIG_HOME or ~/.config>/mantissa/drive-reads.txt; MANTISSA_EXPERT_DRIVE_PROBE=0 skips it.  0: not measured
 // (the caller keeps its own count).
 int drive_reads_at_once(int dfd, uint64_t file_bytes, uint64_t piece, std::string& said) {
-    const char* off = std::getenv("MAYA_EXPERT_DRIVE_PROBE");
+    const char* off = std::getenv("MANTISSA_EXPERT_DRIVE_PROBE");
     if ((off != nullptr && std::atoi(off) == 0) || dfd < 0) return 0;
     struct stat st{};
     if (::fstat(dfd, &st) != 0) return 0;
@@ -1476,8 +1476,8 @@ int drive_reads_at_once(int dfd, uint64_t file_bytes, uint64_t piece, std::strin
     const char* xdg = std::getenv("XDG_CONFIG_HOME");
     const char* home = std::getenv("HOME");
     if ((xdg == nullptr || !*xdg) && (home == nullptr || !*home)) return 0;
-    const std::filesystem::path dir = (xdg != nullptr && *xdg) ? std::filesystem::path(xdg) / "project-maya"
-                                                                : std::filesystem::path(home) / ".config" / "project-maya";
+    const std::filesystem::path dir = (xdg != nullptr && *xdg) ? std::filesystem::path(xdg) / "mantissa"
+                                                                : std::filesystem::path(home) / ".config" / "mantissa";
     const std::filesystem::path cache = dir / "drive-reads.txt";
     std::string text;
     {
@@ -1543,7 +1543,7 @@ uint64_t host_pin_limit(uint64_t requested) {
 #if defined(_WIN32)
     if (cap == 0) cap = total_memory_bytes() / 100 * 40;
 #endif
-    if (const char* v = std::getenv("MAYA_PIN_LIMIT_GB")) {
+    if (const char* v = std::getenv("MANTISSA_PIN_LIMIT_GB")) {
         const double gb = std::atof(v);
         if (gb >= 0.0) cap = (uint64_t) (gb * 1073741824.0);
     }
@@ -1558,7 +1558,7 @@ uint64_t expert_ram_room(uint64_t* avail_out, uint64_t* headroom_out, bool unbuf
     // the OS, the server and the engine's own buffers are what stays free
     uint64_t headroom = unbuffered ? std::max<uint64_t>(4ull << 30, total / 100 * 8)
                                    : std::max<uint64_t>(6ull << 30, total / 100 * 12);
-    if (const char* v = std::getenv("MAYA_EXPERT_HEADROOM_GB")) {   // (a measurement knob)
+    if (const char* v = std::getenv("MANTISSA_EXPERT_HEADROOM_GB")) {   // (a measurement knob)
         const double gb = std::atof(v);
         if (gb >= 0.0) headroom = (uint64_t) (gb * 1073741824.0);
     }
@@ -1572,7 +1572,7 @@ bool arena_fits(uint64_t bytes, uint64_t* avail_out, uint64_t* margin_out) {
     const uint64_t total = total_memory_bytes();
     if (!available_memory_bytes(avail)) avail = total / 2;
     uint64_t margin = std::max<uint64_t>(2ull << 30, total / 100 * 6);
-    if (const char* v = std::getenv("MAYA_ARENA_MARGIN_GB")) {
+    if (const char* v = std::getenv("MANTISSA_ARENA_MARGIN_GB")) {
         const double gb = std::atof(v);
         if (gb >= 0.0) margin = (uint64_t) (gb * 1073741824.0);
     }
@@ -1583,8 +1583,8 @@ bool arena_fits(uint64_t bytes, uint64_t* avail_out, uint64_t* margin_out) {
     // Measured on the 32 GB laptop with the user's apps open: 13.6-16.1 GB available at the choice, the 18 GiB arena
     // loaded anyway and decoded 51 tok/s against the GGUF tier's 25.  So also take it where the RAM itself holds the
     // arena with a quarter of it (at least 8 GiB) left to everything else, while at least half the arena is free now
-    // (a PC whose RAM is really in use keeps the tier).  MAYA_ARENA_MARGIN_GB set: the free RAM alone decides.
-    if (std::getenv("MAYA_ARENA_MARGIN_GB") != nullptr) return false;
+    // (a PC whose RAM is really in use keeps the tier).  MANTISSA_ARENA_MARGIN_GB set: the free RAM alone decides.
+    if (std::getenv("MANTISSA_ARENA_MARGIN_GB") != nullptr) return false;
     const uint64_t keep = std::max<uint64_t>(8ull << 30, total / 4);
     return total >= bytes + keep && avail >= bytes / 2;
 }
@@ -1721,9 +1721,9 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
             m.base = (const uint8_t*) view;
             m.bytes = (uint64_t) sz.QuadPart;
             // the misses read unbuffered (FILE_FLAG_NO_BUFFERING), a slice per read, many at once, when the caller
-            // asks (the arena's spill: the RAM is short, so the page cache must not grow) or MAYA_EXPERT_DIRECT=1
+            // asks (the arena's spill: the RAM is short, so the page cache must not grow) or MANTISSA_EXPERT_DIRECT=1
             {
-                const char* dv = std::getenv("MAYA_EXPERT_DIRECT");
+                const char* dv = std::getenv("MANTISSA_EXPERT_DIRECT");
                 const bool want = dv != nullptr ? std::atoi(dv) != 0 : want_direct_;
                 if (want) {
                     HANDLE d = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -1761,8 +1761,8 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
 #if defined(__linux__) && defined(O_DIRECT)
             // the misses are read unbuffered, a slice per read, many at once: through the mapping a miss is a run of
             // 4 KB page faults and the file cache (small beside a model this size) churns the RAM the experts need.
-            // MAYA_EXPERT_DIRECT=0 turns it off; a file system that refuses O_DIRECT keeps the mapping.
-            const char* dv = std::getenv("MAYA_EXPERT_DIRECT");
+            // MANTISSA_EXPERT_DIRECT=0 turns it off; a file system that refuses O_DIRECT keeps the mapping.
+            const char* dv = std::getenv("MANTISSA_EXPERT_DIRECT");
             if (dv == nullptr || std::atoi(dv) != 0) {
                 const int dfd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
                 void* probe = nullptr;
@@ -1805,11 +1805,11 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
     ring_of_.assign((size_t) (n_layers * n_expert), -1);
     res_off_.assign((size_t) (n_layers * n_expert), kNone);
     pf_stamp_.assign((size_t) (n_layers * n_expert), -1);
-    // the stagers: a quarter of the hardware threads, 2 to 8 (MAYA_EXPERT_STAGERS sets it; 0: blob() assembles alone) -
+    // the stagers: a quarter of the hardware threads, 2 to 8 (MANTISSA_EXPERT_STAGERS sets it; 0: blob() assembles alone) -
     // or, where the misses are read unbuffered (Linux), the reads at once the drive serves fastest (measured once a drive)
     int stagers = std::clamp((int) std::thread::hardware_concurrency() / 4, 2, 8);
     std::string drive_said;
-    if (const char* v = std::getenv("MAYA_EXPERT_STAGERS")) {
+    if (const char* v = std::getenv("MANTISSA_EXPERT_STAGERS")) {
         stagers = std::clamp(std::atoi(v), 0, 64);
     } else {
 #if defined(__linux__)
@@ -1994,14 +1994,14 @@ bool GgufExpertSource::make_resident(const std::vector<std::pair<int32_t, int32_
     // the GPU's shared memory (half the RAM): an RTX 5070 Laptop with 32 GB took 15.67 GiB and then had no room for
     // the hit path's device buffers at 15.89 (the Qwen4 port).  The CPU lane needs none of it registered - only the
     // copies to the GPU do - so on Windows the registration stops at 40% of the RAM and the rest of the tier stays
-    // resident through the working-set lock (PinnedArena's capped path).  MAYA_PIN_LIMIT_GB sets the cap (0: none).
+    // resident through the working-set lock (PinnedArena's capped path).  MANTISSA_PIN_LIMIT_GB sets the cap (0: none).
     max_pinned = host_pin_limit(max_pinned);
     // ---- the budget: this PC's available RAM less a headroom for the OS and the page cache the other experts and
-    // the n-gram rows are read through (12% of the RAM, at least 6 GiB); MAYA_EXPERT_RAM_GB caps it
+    // the n-gram rows are read through (12% of the RAM, at least 6 GiB); MANTISSA_EXPERT_RAM_GB caps it
     uint64_t avail = 0, headroom = 0;
     uint64_t room = expert_ram_room(&avail, &headroom, direct_);
     if (budget > 0) room = std::min(room, budget);
-    if (const char* v = std::getenv("MAYA_EXPERT_RAM_GB")) {
+    if (const char* v = std::getenv("MANTISSA_EXPERT_RAM_GB")) {
         const double gb = std::atof(v);
         if (gb >= 0.0) room = std::min<uint64_t>(room, (uint64_t) (gb * 1073741824.0));
     }
@@ -2277,8 +2277,8 @@ bool ArenaExpertSource::interior(int64_t idx, uint64_t& a0, uint64_t& a1) const 
 
 bool ArenaExpertSource::enable_spill(int64_t per_layer, std::string& why) {
     why.clear();
-    // (off by default until measured on the 32 GB laptop: MAYA_SPILL=1 turns it on)
-    if (const char* v = std::getenv("MAYA_SPILL"); v == nullptr || std::atoi(v) == 0) return false;
+    // (off by default until measured on the 32 GB laptop: MANTISSA_SPILL=1 turns it on)
+    if (const char* v = std::getenv("MANTISSA_SPILL"); v == nullptr || std::atoi(v) == 0) return false;
     if (arena_ == nullptr || base_ == nullptr || n_expert_ <= 0) { why = "no arena"; return false; }
     if (spill_on_) return true;
     const PinnedArena* a = (const PinnedArena*) arena_;
@@ -2297,7 +2297,7 @@ bool ArenaExpertSource::enable_spill(int64_t per_layer, std::string& why) {
     per_layer_ = per_layer;
     const uint64_t total = total_memory_bytes();
     spill_low_ = std::max<uint64_t>(2 * kGiB, total / 100 * 6);
-    if (const char* v = std::getenv("MAYA_SPILL_LOW_GB")) {
+    if (const char* v = std::getenv("MANTISSA_SPILL_LOW_GB")) {
         const double gb = std::atof(v);
         if (gb >= 0.0) spill_low_ = (uint64_t) (gb * (double) kGiB);
     }
@@ -2318,7 +2318,7 @@ bool ArenaExpertSource::enable_spill(int64_t per_layer, std::string& why) {
     char buf[300];
     std::snprintf(buf, sizeof buf, "the SSD only when the RAM runs out: under %.1f GiB free the least used experts "
                   "(of %.1f GiB not registered with CUDA) give their RAM back and are read from the model file; read "
-                  "back when %.1f GiB are free (MAYA_SPILL=1)", (double) spill_low_ / (double) kGiB,
+                  "back when %.1f GiB are free (MANTISSA_SPILL=1)", (double) spill_low_ / (double) kGiB,
                   (double) can / (double) kGiB, (double) (spill_low_ + kRestoreStart) / (double) kGiB);
     why = buf;
     return true;
@@ -2380,7 +2380,7 @@ void ArenaExpertSource::maintain() {
             to_install_.fetch_sub(1, std::memory_order_acq_rel);
         }
         if (spilled_n_ == 0 && restored_n_ > 0)
-            std::fprintf(stderr, "maya: the RAM is free again: every expert is back in RAM (%lld read back)\n",
+            std::fprintf(stderr, "mantissa: the RAM is free again: every expert is back in RAM (%lld read back)\n",
                          (long long) restored_n_);
     }
     const auto now = std::chrono::steady_clock::now();
@@ -2413,7 +2413,7 @@ void ArenaExpertSource::spill_to(uint64_t want_free, uint64_t avail) {
         g->prefer_unbuffered(true);
         std::string err;
         if (!g->open(gguf_, blobs_ / n_expert_, n_expert_, per_layer_, err)) {
-            std::fprintf(stderr, "maya: the RAM is short but the model file cannot be opened for the experts' reads "
+            std::fprintf(stderr, "mantissa: the RAM is short but the model file cannot be opened for the experts' reads "
                                  "(%s) - the experts stay in RAM\n", err.c_str());
             delete g;
             spill_on_ = false;
@@ -2423,7 +2423,7 @@ void ArenaExpertSource::spill_to(uint64_t want_free, uint64_t avail) {
         if (gpu_res_ != nullptr) g->set_gpu_residency(gpu_res_);
         spill_src_ = g;
         spill_any_ = true;
-        std::fprintf(stderr, "maya: %s\n", g->note().c_str());
+        std::fprintf(stderr, "mantissa: %s\n", g->note().c_str());
     }
     // the least used first; the experts CUDA registered stay (the GPU reads them over PCIe)
     std::vector<std::pair<uint32_t, int32_t>> cand;
@@ -2457,7 +2457,7 @@ void ArenaExpertSource::spill_to(uint64_t want_free, uint64_t avail) {
         spilled_bytes_ += freed;
     }
     ++spill_events_;
-    std::fprintf(stderr, "maya: the RAM is short (%.2f GiB free, floor %.1f): %lld of the least used experts gave back "
+    std::fprintf(stderr, "mantissa: the RAM is short (%.2f GiB free, floor %.1f): %lld of the least used experts gave back "
                          "%.2f GiB (%lld now read from the SSD when routed, %.2f GiB)\n",
                  (double) avail / (double) kGiB, (double) spill_low_ / (double) kGiB, (long long) n,
                  (double) freed / (double) kGiB, (long long) spilled_n_, (double) spilled_bytes_ / (double) kGiB);

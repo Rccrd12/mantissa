@@ -6,12 +6,12 @@ Back to the [README](../README.md).
 A model's config (the JSON file the setup writes next to the engine) has three parts you can edit:
 
 - `"args"`: the engine's command-line flags. A setup run again keeps the flags you changed.
-- `"env"`: environment variables for the engine, set with `./maya.sh --setup --env NAME=value` or by hand.
+- `"env"`: environment variables for the engine, set with `./mantissa.sh --setup --env NAME=value` or by hand.
 - the server's chat defaults (`"thinking_budget"`, `"reasoning_effort"`, sampling), most of which the dashboard's
   Settings page also changes without a restart.
 
-Each model runs on its own engine: Qwen4-35B-A3B on `maya` (`src/program`), the Inkling models on `maya-ik2`
-(`src/ik2`). `build/maya --help` lists every flag of the first; the Inkling engine is tuned with `IK2_*` variables.
+Each model runs on its own engine: Qwen4-35B-A3B on `mantissa` (`src/program`), the Inkling models on `mantissa-ik2`
+(`src/ik2`). `build/mantissa --help` lists every flag of the first; the Inkling engine is tuned with `IK2_*` variables.
 
 ## Qwen4-35B-A3B
 
@@ -32,7 +32,7 @@ What the setup writes into the config's `"args"`, and why:
 | `--cuda-loading lazy` | lazy | CUDA modules loaded on first use: eager loading also loads all of cuBLAS at the first prompt (+1.9 GB of RAM and ~240 MB of VRAM on the laptop) |
 | `--vision` | when the picture encoder is installed | the server takes images; the encoder borrows VRAM from the expert cache only while it runs |
 
-**Drafting or not** (`./maya.sh --calibrate`, also offered at the end of the setup) measures on this PC whether the
+**Drafting or not** (`./mantissa.sh --calibrate`, also offered at the end of the setup) measures on this PC whether the
 MTP drafter decodes faster than without it, and keeps the faster. `--drafting on|off` chooses without measuring.
 
 **Tuning for your PC** (`python tools/calibrate.py <config>.json`, a server stopped first: it needs the GPU) measures
@@ -51,11 +51,11 @@ off. The settings and the ready-made configs are in [INKLING2-MINI.md](INKLING2-
 ## Inkling-2-Small
 
 thinkingmachines' [Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) (594B, ~17B active) on
-its own engine, `maya-ik2` (`src/ik2`; CUDA on Linux, Ampere on), from unsloth's GGUFs
+its own engine, `mantissa-ik2` (`src/ik2`; CUDA on Linux, Ampere on), from unsloth's GGUFs
 ([unsloth/Inkling-2-Small-GGUF](https://huggingface.co/unsloth/Inkling-2-Small-GGUF): UD-Q4_K_XL, UD-Q3_K_XL) read in
 place. The routed experts sit in pinned host memory (~323 GiB for UD-Q4_K_XL, ~260 GiB for UD-Q3_K_XL) with a cache of
-them in VRAM; one request at a time, text only. `maya.py` does not set it up yet: docs/INKLING2.md section 6 has the
-tokenizer folder and the run config, then `python serve/server.py --engine maya --config ik2.json`.
+them in VRAM; one request at a time, text only. `mantissa.py` does not set it up yet: docs/INKLING2.md section 6 has the
+tokenizer folder and the run config, then `python serve/server.py --engine mantissa --config ik2.json`.
 
 **Defaults**: temperature 1.0, top-p 1.0 (its card and files name none); the thinking level Auto, the template's own
 (0.9 - "high"). The template is thinkingmachines' (`tools/ik2/chat_template.jinja`), which takes every level by name:
@@ -89,8 +89,8 @@ Engine flags: `--max-context N` (262144), `--parallel N` (1: up to 8 concurrent 
 | `IK2_TG_ZC` | 0 | the token graph (decode on the cache path): up to this many of a visit's misses the GPU runs itself, its expert kernels reading the blocks from host memory over PCIe, instead of the CPU lane (the staged misses excepted). Meant for CPUs with few cores, where the lane is a token's slowest part (an L4 as an 8 GB card: 24.5 tok/s on 6 cores, 20.1 on 4); the end of the run prints how many were read from host memory. Measured slower on the L4 at 7.0 GiB free (4 cores: 21.2 tok/s off, 19.6 at 1, 17.0 at 2; 12 vCPU: 26.1, 21.4, 17.4): the GPU's reads over PCIe hold up the visit more than the lane does, so it stays off. The GPU's sums of an expert are not the lane's to the bit. `0`: off |
 | `IK2_FOLLOW_FREE_MIB` | 400 under Windows, 256 elsewhere | the GPU memory `IK2_VRAM_FOLLOW` keeps free (under Windows the desktop and other programs take VRAM, and WDDM moves buffers to host memory when it runs short; elsewhere no driver does: at 400 an NVIDIA L4 with 5.45 GiB free had 379 cache slots instead of 413) |
 | `IK2_BLAS_WS_MIB` | 32 | cuBLAS's workspace, given at load so a long prompt never needs new VRAM mid-way |
-| `MAYA_GLM_VISION_LEND_MB` | set by the server | the on-demand image encoder's need (what `maya-vision --measure` found, with a `"vision"` entry that has `"gpu": true` and no `"resident"`). With `IK2_VRAM_FOLLOW` on, maya-ik2 lends it: before the encoder starts (`VLEND`) the expert cache gives back what the GPU lacks for it plus 128 MiB, and does not grow while it runs; after it ends (`VRECLAIM`) the cache takes those chunks again. INFO's `vision_lend` is the need when the free VRAM and the cache can hold it, else 0 (the server then keeps the encoder on the CPU). A picture that finds the GPU short at that moment is read on the CPU that once |
-| `MAYA_VISION_CPU_MAX_TOKENS` | 1024 | the server: the image tokens a picture gets at most when the image encoder runs on the CPU and the `"vision"` entry sets no `"max_tokens"` (mtmd scales the picture down to it, keeping its shape). Inkling 2's projector allows 4096, and a full-size screenshot took ~80 s on a laptop's CPU. `0`: the projector's own limit |
+| `MANTISSA_VISION_LEND_MB` | set by the server | the on-demand image encoder's need (what `mantissa-vision --measure` found, with a `"vision"` entry that has `"gpu": true` and no `"resident"`). With `IK2_VRAM_FOLLOW` on, mantissa-ik2 lends it: before the encoder starts (`VLEND`) the expert cache gives back what the GPU lacks for it plus 128 MiB, and does not grow while it runs; after it ends (`VRECLAIM`) the cache takes those chunks again. INFO's `vision_lend` is the need when the free VRAM and the cache can hold it, else 0 (the server then keeps the encoder on the CPU). A picture that finds the GPU short at that moment is read on the CPU that once |
+| `MANTISSA_VISION_CPU_MAX_TOKENS` | 1024 | the server: the image tokens a picture gets at most when the image encoder runs on the CPU and the `"vision"` entry sets no `"max_tokens"` (mtmd scales the picture down to it, keeping its shape). Inkling 2's projector allows 4096, and a full-size screenshot took ~80 s on a laptop's CPU. `0`: the projector's own limit |
 | `IK2_FOLLOW_CHUNK_MIB` | 64 | the pieces in which the cache's VRAM is given back and taken again |
 | `IK2_VRAM_LOG` | off | `1`: the GPU's memory (used, free, this process's in host memory) on stderr at load, at each request's start, after its prompt, every 128 tokens and at its end |
 | `IK2_SUP` | 16384 (4096 when VRAM is short) | the tokens of one layer-major prompt pass (each pass copies every expert it misses once); a pass's scratch (~280 KB a token) comes out of the expert cache |
@@ -166,14 +166,14 @@ models.
   "continue" / "proceed" / "ok" does not start the count over, and the model is told at once which calls stay blocked.
   Within a row of the same call, a result that differs only in numbers or garbled bytes counts as the same (not for a
   wait with `sleep`). Blocks count in `/metrics`
-  `loop_guard.tool_blocked` and `maya:loop_guard_tool_blocked_total`.
+  `loop_guard.tool_blocked` and `mantissa:loop_guard_tool_blocked_total`.
 - **A conversation that repeats itself:** once one piece of the model's own text turns up in 3 of its messages (or
   one call with the same result has run 3 times), the prompt leaves out what the model already wrote: a sentence of
   its reasoning or a paragraph of its answer text that it wrote before, and a tool round whose calls and results all
   repeat earlier ones with nothing new said. The model then reads what it found once, not dozens of copies of the
   same thoughts to go on from (one long prompt held a sentence 543 times). Only the prompt changes, and each
   message depends only on the ones before it, so the next request's prompt starts the same and the cache holds.
-  Counted in `loop_guard.collapsed` and `maya:loop_guard_collapsed_total`.
+  Counted in `loop_guard.collapsed` and `mantissa:loop_guard_collapsed_total`.
 - **An answer that ends the turn with nothing new:** in a conversation that repeats itself a model can end its turn
   with its own words about the loop ("OK - the loop guard is right. Break out: use what I have") or with what it
   already said - and the agent stops there while the work is not done. Such an answer goes on: a short user message,
@@ -184,7 +184,7 @@ models.
   answering the user, and a sentence said again across user turns is the user asking the same kind of thing again,
   not a loop (#921). The reasoning is not re-opened: it was closed before the answer went out, so the model goes on
   in the answer's own channel (a client sees the answer continue, not its thinking rewritten, with a paragraph break
-  before the continuation). Counted in `loop_guard.kept_going` and `maya:loop_guard_kept_going_total`.
+  before the continuation). Counted in `loop_guard.kept_going` and `mantissa:loop_guard_kept_going_total`.
 - **A turn-end marker inside the thinking:** a model that quotes these markers, or writes about them, wrote them in its
   thinking - and there the server ended the turn (or the engine itself, at its EOS token): the thinking was cut off
   and the answer never came. Inside the thinking such a marker is the model's text, not the turn's end: the server
@@ -194,13 +194,13 @@ models.
   inside a tool call's arguments - is text too; a marker spelled out of ordinary pieces in the answer's prose still
   ends it, and so does the engine's EOS token there (a call cut off by it is incomplete, not failed).
 
-The server window gets a line for each loop broken (`[maya] loop guard: a 19-token block 5 times in the answer at
+The server window gets a line for each loop broken (`[mantissa] loop guard: a 19-token block 5 times in the answer at
 token 1,763: repeats dropped, a short repetition penalty`); the dashboard's Monitor marks that request (Loop guard,
 on hover what it did) and counts the loops since the start, as do `/metrics` (`loop_guard`) and
-`/metrics/prometheus` (`maya:loop_guard_*_total`; the notes across turns: `[maya] loop guard: `bash` 3 times with the
-same arguments and result: a note after it`, `maya:loop_guard_tool_repeats_total`).
+`/metrics/prometheus` (`mantissa:loop_guard_*_total`; the notes across turns: `[mantissa] loop guard: `bash` 3 times with the
+same arguments and result: a note after it`, `mantissa:loop_guard_tool_repeats_total`).
 
-Off for the server: `MAYA_LOOP_GUARD=0`, or `"loop_guard": false` in the run config. A request can choose for itself
+Off for the server: `MANTISSA_LOOP_GUARD=0`, or `"loop_guard": false` in the run config. A request can choose for itself
 with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completions, Anthropic Messages).
 
 ## The Responses API

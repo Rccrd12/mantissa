@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""The helpers Project Maya's installer (maya.py) uses, from Strata's setup (MIT): the PC checks (GPUs, CPU,
+"""The helpers Mantissa's installer (mantissa.py) uses, from Strata's setup (MIT): the PC checks (GPUs, CPU,
 RAM, the page file), the Python packages, llama.cpp's source at the pinned commit, resumable downloads, the
 engine's source hash, the shards check and the console messages.  Importing it runs nothing; ./setup.sh and
-START-MAYA.bat start maya.py."""
+START-MANTISSA.bat start mantissa.py."""
 from __future__ import annotations
 
 import ctypes
@@ -32,7 +32,7 @@ PY_PACKAGES = ["numpy", "jinja2", "regex", "pyyaml", "tqdm", "requests", "cmake"
 
 
 # ------------------------------------------------------------------------------------------------ output
-# A screen of the setup's own while it runs (Project Maya's tools/setup_tui.py): these functions hand it what they
+# A screen of the setup's own while it runs (Mantissa's tools/setup_tui.py): these functions hand it what they
 # would print, ask and run.  Each of its methods returns something false when it did not take it (the screen has
 # closed): then it is printed as without it.
 UI = None
@@ -137,7 +137,7 @@ _JOBS = []     # (Windows) the job objects of end_with_me: open while this proce
 
 
 def end_with_me(proc) -> bool:
-    """Windows: `proc` - and every process it starts (Maya's server: its engine, its vision encoder) - ends when this
+    """Windows: `proc` - and every process it starts (Mantissa's server: its engine, its vision encoder) - ends when this
     process ends, however it ends: Task Manager or taskkill /F, the console window closed, a crash.  A job object
     that kills its processes when its last handle - this process's, never closed here - closes.  Elsewhere nothing
     to do (POSIX: the server's --parent-pipe).  False when it could not be set up."""
@@ -520,7 +520,7 @@ def download(url, dst: Path, what=None, headers=None):
     total = 0
     for attempt in range(5):
         try:
-            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "maya-setup"})
+            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "mantissa-setup"})
             for k, v in (headers or {}).items():
                 req.add_unredirected_header(k, v)
             total = int(urllib.request.urlopen(req, timeout=60).headers.get("Content-Length", 0))
@@ -538,7 +538,7 @@ def download(url, dst: Path, what=None, headers=None):
         if total and have >= total:                    # killed between the last byte and the rename: no 416 loop
             break
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "maya-setup", "Range": f"bytes={have}-"})
+            req = urllib.request.Request(url, headers={"User-Agent": "mantissa-setup", "Range": f"bytes={have}-"})
             for k, v in (headers or {}).items():
                 req.add_unredirected_header(k, v)
             with urllib.request.urlopen(req, timeout=60) as r, open(part, "ab" if have else "wb") as f:
@@ -617,7 +617,7 @@ def get_llama_cpp():
     z = ROOT / "third_party" / f"llama.cpp-{LLAMA_CPP_COMMIT[:7]}.zip"
     download(LLAMA_CPP_ZIP, z, "llama.cpp source")
     # Windows: llama.cpp's longest file name is 161 characters, and under third_party/_unpack/llama.cpp-<40 hex>/ the
-    # whole path passes Windows' 260 from a folder as short as a 6-letter user's project-maya (FileNotFoundError in the
+    # whole path passes Windows' 260 from a folder as short as a 6-letter user's mantissa (FileNotFoundError in the
     # middle of the unpack).  The unpack, its move and its clean-up use Windows' extended form, which has no such limit.
     tmp = long_path(ROOT / "third_party" / "_unpack")
     llama_to = long_path(llama)
@@ -745,7 +745,7 @@ def calibrate_config(cfg_path: Path) -> bool:
     import calibrate as CAL
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     say()
-    say("  Tuning Maya for this PC: the output speed is measured with a few engine settings (the PCIe share, the")
+    say("  Tuning Mantissa for this PC: the output speed is measured with a few engine settings (the PCIe share, the")
     say("  draft depth, the CPU threads). It takes about 5-10 minutes; the PC is busy meanwhile.")
     try:
         res = CAL.run(cfg, say=say)

@@ -488,7 +488,7 @@ const API_NAMES = {web: "Chat", openai: "OpenAI", anthropic: "Anthropic"};
 const FINISH = {stop: ["ok", "Done"], length: ["ok", "Max tokens"], cancel: ["warn", "Stopped"], disconnect: ["warn", "Closed"], error: ["danger", "Error"]};
 function totalsLine(t, lg = {}) {
   if (!t || !t.requests) return "";
-  // the loop guard: the loops it saw and what it did about them (/metrics' maya:loop_guard_* counters, here only; the
+  // the loop guard: the loops it saw and what it did about them (/metrics' mantissa:loop_guard_* counters, here only; the
   // request rows say where), or that it is off
   const did = [[lg.penalised, "cut with a short penalty"], [lg.thinking_closed, "closed the thinking"],
                [lg.stopped, "ended the answer"]].filter(([n]) => n > 0).map(([n, s]) => `${fmt(n)} ${s}`);

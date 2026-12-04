@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Hold N GiB of RAM (every page written) until killed or for --seconds: the memory pressure of another program, to
-measure how the engine behaves when this PC's RAM runs out (the arena's spill to the SSD, MAYA_SPILL).
+measure how the engine behaves when this PC's RAM runs out (the arena's spill to the SSD, MANTISSA_SPILL).
 
   python tools/ram_hog.py 6              # take 6 GiB now
   python tools/ram_hog.py --leave 1.0    # take what leaves 1.0 GiB available (Windows / Linux)

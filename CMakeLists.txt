@@ -10,10 +10,16 @@
 cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.27 LANGUAGES CXX)
 
-# Maya's build options by the names its docs give them: -DMAYA_X=... sets STRATA_X, the name this file reads
-get_cmake_property(_maya_cache CACHE_VARIABLES)
-foreach(_v IN LISTS _maya_cache)
-  if(_v MATCHES "^MAYA_(.+)$")
+# Mantissa's build options by the names its docs give them: -DMANTISSA_X=... sets STRATA_X, the name this file reads
+# (-DMAYA_X=..., the name from before the rename, still counts where no MANTISSA_X is given)
+get_cmake_property(_mantissa_cache CACHE_VARIABLES)
+foreach(_v IN LISTS _mantissa_cache)
+  if(_v MATCHES "^MAYA_(.+)$" AND NOT DEFINED MANTISSA_${CMAKE_MATCH_1})
+    set(STRATA_${CMAKE_MATCH_1} "${${_v}}")
+  endif()
+endforeach()
+foreach(_v IN LISTS _mantissa_cache)
+  if(_v MATCHES "^MANTISSA_(.+)$")
     set(STRATA_${CMAKE_MATCH_1} "${${_v}}")
   endif()
 endforeach()
@@ -113,34 +119,34 @@ if(STRATA_ENABLE_CUDA)
     endforeach()
     if(NOT _kept)
       message(FATAL_ERROR
-        "CMAKE_CUDA_ARCHITECTURES=native, but none of this PC's GPUs (${CMAKE_CUDA_ARCHITECTURES_NATIVE}) is one Maya "
+        "CMAKE_CUDA_ARCHITECTURES=native, but none of this PC's GPUs (${CMAKE_CUDA_ARCHITECTURES_NATIVE}) is one Mantissa "
         "builds for (compute capability 6.0 or newer): name the architecture, e.g. -DCMAKE_CUDA_ARCHITECTURES=70.")
     endif()
     if(_left)
       list(JOIN _left ", " _left_s)
-      message(STATUS "Maya: CMAKE_CUDA_ARCHITECTURES=native left out ${_left_s} (a display card beside the GPUs)")
+      message(STATUS "Mantissa: CMAKE_CUDA_ARCHITECTURES=native left out ${_left_s} (a display card beside the GPUs)")
     endif()
     set(CMAKE_CUDA_ARCHITECTURES "${_kept}")
   endif()
   foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
     string(REGEX REPLACE "-.*$" "" _base "${_a}")     # 120-real / 120-virtual are still 120
-    # Developed on sm_120 (RTX 50) and Volta (sm_70); also builds for Pascal (sm_6x, experimental - maya.py's MIN_CC).
+    # Developed on sm_120 (RTX 50) and Volta (sm_70); also builds for Pascal (sm_6x, experimental - mantissa.py's MIN_CC).
     # Below sm_60 is refused.
     if(_base STREQUAL "native" OR _base STREQUAL "all" OR _base STREQUAL "all-major")
       continue()
     endif()
     if(_base LESS 60)
       message(FATAL_ERROR
-        "Maya needs an NVIDIA GPU of compute capability 6.0 or newer (Pascal experimental, Volta / V100 and the "
+        "Mantissa needs an NVIDIA GPU of compute capability 6.0 or newer (Pascal experimental, Volta / V100 and the "
         "RTX 20 / 30 / 40 / 50 series), but CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}'.")
     endif()
   endforeach()
-  message(STATUS "Maya: CUDA enabled, arch ${CMAKE_CUDA_ARCHITECTURES}")
-  # Pascal (sm_6x - a "native" build on a Tesla P40, as maya.py's arch_setting() asks for below sm_75): GP102 / GP104
+  message(STATUS "Mantissa: CUDA enabled, arch ${CMAKE_CUDA_ARCHITECTURES}")
+  # Pascal (sm_6x - a "native" build on a Tesla P40, as mantissa.py's arch_setting() asks for below sm_75): GP102 / GP104
   # cache global loads in L2 only unless the code is compiled to cache them in L1 as well, and the decode's GEMVs - many
-  # small loads of weights, scales and the q8_1 activations every warp of a block reads - starve there (Maya-L's Q6_K
+  # small loads of weights, scales and the q8_1 activations every warp of a block reads - starve there (the Q6_K
   # dense GEMV ran at a quarter of a P40's bandwidth or less).  -dlcm=ca caches them in L1, as Volta and newer do by
-  # default: two P40s, decode 9.7 -> 16.9 tok/s with Maya-L and 9.4 -> 28.0 with Maya-S24, the same answers (#212).
+  # default: two P40s, decode 9.7 -> 16.9 tok/s and 9.4 -> 28.0 on two of the earlier models, the same answers.
   # A build for sm_70 and newer only is unchanged.
   set(_strata_archs "${CMAKE_CUDA_ARCHITECTURES}")
   if(_strata_archs MATCHES "native")
@@ -150,7 +156,7 @@ if(STRATA_ENABLE_CUDA)
     string(REGEX REPLACE "-.*$" "" _base "${_a}")
     if(_base MATCHES "^6[0-9]$")
       string(APPEND CMAKE_CUDA_FLAGS " -Xptxas -dlcm=ca")
-      message(STATUS "Maya: Pascal (sm_${_base}): global loads cached in L1 (-Xptxas -dlcm=ca)")
+      message(STATUS "Mantissa: Pascal (sm_${_base}): global loads cached in L1 (-Xptxas -dlcm=ca)")
       break()
     endif()
   endforeach()
@@ -273,7 +279,7 @@ if(STRATA_ENABLE_CUDA)
              COMMAND strata-load --file ${CMAKE_CURRENT_SOURCE_DIR}/pack/full/experts.bin --layers 1)
     set_tests_properties(expert_arena_load PROPERTIES PASS_REGULAR_EXPRESSION "per-layer checksums")
   else()
-    message(STATUS "maya: pack/full/experts.bin absent - the expert arena load test is NOT registered")
+    message(STATUS "mantissa: pack/full/experts.bin absent - the expert arena load test is NOT registered")
   endif()
 
   # ---- strata_kernels (P2.S2) ----
@@ -343,7 +349,7 @@ if(STRATA_ENABLE_CUDA)
     target_include_directories(qsa_prompt_attn_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   endif()
-  # the Volta grouped-WMMA prompt experts (MAYA_PF_WMMA) against a double reference over the same FP16 weights
+  # the Volta grouped-WMMA prompt experts (MANTISSA_PF_WMMA) against a double reference over the same FP16 weights
   # (GPU, synthetic, no model); skips with 77 below sm_70
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
     add_executable(pf_wmma_parity src/kernels/pf_wmma_parity.cpp)
@@ -449,11 +455,11 @@ if(STRATA_ENABLE_CUDA)
   target_include_directories(strata_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_prefill PUBLIC strata_engine ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
 
-  add_executable(maya src/program/generate.cpp)
-  target_include_directories(maya PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(maya PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
+  add_executable(mantissa src/program/generate.cpp)
+  target_include_directories(mantissa PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(mantissa PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
 
-  # maya-ik2: Inkling 2 (thinkingmachines/Inkling-2-Small, docs/INKLING2.md) from unsloth's GGUFs in place.  CUDA on
+  # mantissa-ik2: Inkling 2 (thinkingmachines/Inkling-2-Small, docs/INKLING2.md) from unsloth's GGUFs in place.  CUDA on
   # Linux only (its host tables are mmap'd and pinned in place), Ampere on (mma.sync m16n8k16, cp.async); Hopper's
   # prefill attention takes wgmma, so a 90 in the list builds 90a.
   # Its kernels - the ops the other engines do not have - and their test against a double reference (no model).
@@ -472,7 +478,7 @@ if(STRATA_ENABLE_CUDA)
       endif()
     endforeach()
     if(_ik2_filter AND NOT _ik2_archs)
-      message(STATUS "Maya: maya-ik2 not built - it needs sm_80 or newer, arch ${_strata_archs}")
+      message(STATUS "Mantissa: mantissa-ik2 not built - it needs sm_80 or newer, arch ${_strata_archs}")
     endif()
   endif()
   if(STRATA_ENABLE_CUDA AND (_ik2_archs OR NOT _ik2_filter))
@@ -481,17 +487,17 @@ if(STRATA_ENABLE_CUDA)
     target_include_directories(ik2_kernels PUBLIC ${_strata_gpu_include_directories} src/ik2)
     target_link_libraries(ik2_kernels PUBLIC ${_strata_gpu_runtime_target})
     # the engine: the experts in pinned host memory, a cache of them in VRAM; one GPU, or two (IK2_EP=1 / IK2_TP=1)
-    add_executable(maya-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp)
+    add_executable(mantissa-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp)
     if(MSVC)
       target_compile_options(ik2_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
-      target_compile_options(maya-ik2 PRIVATE
+      target_compile_options(mantissa-ik2 PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
         $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
     endif()
     # the CPU lane's AVX2 kernels (ik2_cpu_avx2.cpp), for CPUs without AVX-512 and for MSVC builds; AVX2 is enabled
     # on this one file only, and ik2_cpu.cpp checks the CPU before calling it
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-      target_sources(maya-ik2 PRIVATE src/ik2/ik2_cpu_avx2.cpp)
+      target_sources(mantissa-ik2 PRIVATE src/ik2/ik2_cpu_avx2.cpp)
       if(MSVC)
         set_source_files_properties(src/ik2/ik2_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
       else()
@@ -502,15 +508,15 @@ if(STRATA_ENABLE_CUDA)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       find_package(OpenMP QUIET COMPONENTS CXX)
       if(OpenMP_CXX_FOUND)
-        target_sources(maya-ik2 PRIVATE src/ik2/ik2_cpu_deep.cpp)
+        target_sources(mantissa-ik2 PRIVATE src/ik2/ik2_cpu_deep.cpp)
         set_source_files_properties(src/ik2/ik2_cpu_deep.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
-        target_compile_definitions(maya-ik2 PRIVATE IK2_HOST_AVX2=1)
-        target_link_libraries(maya-ik2 PRIVATE OpenMP::OpenMP_CXX)
+        target_compile_definitions(mantissa-ik2 PRIVATE IK2_HOST_AVX2=1)
+        target_link_libraries(mantissa-ik2 PRIVATE OpenMP::OpenMP_CXX)
       endif()
     endif()
-    target_include_directories(maya-ik2 PRIVATE include)
-    target_link_libraries(maya-ik2 PRIVATE ik2_kernels ${_strata_gpu_blas_target} Threads::Threads ${CMAKE_DL_LIBS})
-    set(_ik2_targets ik2_kernels maya-ik2)
+    target_include_directories(mantissa-ik2 PRIVATE include)
+    target_link_libraries(mantissa-ik2 PRIVATE ik2_kernels ${_strata_gpu_blas_target} Threads::Threads ${CMAKE_DL_LIBS})
+    set(_ik2_targets ik2_kernels mantissa-ik2)
     if(STRATA_BUILD_TESTS)
       add_executable(ik2_kernels_test tests/ik2_kernels_test.cu)
       target_link_libraries(ik2_kernels_test PRIVATE ik2_kernels)
@@ -767,21 +773,21 @@ elseif(STRATA_CPU_X86)
   # GCC/Clang spell it differently, and `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
   # A toolchain whose assembler has no VNNI (#535: Rocky Linux 9's GCC 11 + binutils 2.35, "unsupported instruction
   # `vpdpbusd'") builds the kernel with AVX512-BW's u8 x s8 dot products instead - the same sums (expert.cpp) - and
-  # MAYA_CPU_VNNI_EMULATE=ON chooses that on any toolchain (tests)
-  option(MAYA_CPU_VNNI_EMULATE "CPU expert kernel: AVX512-BW in place of VNNI's dot products" OFF)
+  # MANTISSA_CPU_VNNI_EMULATE=ON chooses that on any toolchain (tests)
+  option(MANTISSA_CPU_VNNI_EMULATE "CPU expert kernel: AVX512-BW in place of VNNI's dot products" OFF)
   include(CheckCXXSourceCompiles)
   # ... and the K-quant rows have an AVX-VNNI form (src/kernels/cpu/iq_avx2.cpp: VEX vpdpwssd), which the same
-  # assemblers refuse: without it that form is left out (MAYA_NO_AVXVNNI) and the AVX2 one runs instead
+  # assemblers refuse: without it that form is left out (MANTISSA_NO_AVXVNNI) and the AVX2 one runs instead
   set(CMAKE_REQUIRED_FLAGS "-mavx2 -mavxvnni")
   check_cxx_source_compiles([=[
 #include <immintrin.h>
 __m256i f(__m256i a, __m256i b, __m256i c) { return _mm256_dpbusd_avx_epi32(a, b, c); }
 int main() { return 0; }
-]=] MAYA_TOOLCHAIN_AVXVNNI)
+]=] MANTISSA_TOOLCHAIN_AVXVNNI)
   unset(CMAKE_REQUIRED_FLAGS)
-  if(NOT MAYA_TOOLCHAIN_AVXVNNI)
-    message(STATUS "Maya: the assembler has no AVX-VNNI - the GGUF experts' CPU rows are built without that tier")
-    add_compile_definitions(MAYA_NO_AVXVNNI)
+  if(NOT MANTISSA_TOOLCHAIN_AVXVNNI)
+    message(STATUS "Mantissa: the assembler has no AVX-VNNI - the GGUF experts' CPU rows are built without that tier")
+    add_compile_definitions(MANTISSA_NO_AVXVNNI)
   endif()
   set(CMAKE_REQUIRED_FLAGS "-mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vnni -mavx512vbmi -mf16c -mfma")
   check_cxx_source_compiles([=[
@@ -789,14 +795,14 @@ int main() { return 0; }
 __m256i f(__m256i a, __m256i b, __m256i c) { return _mm256_dpbusd_epi32(a, b, c); }
 __m512i g(__m512i a, __m512i b, __m512i c) { return _mm512_dpbusd_epi32(a, b, c); }
 int main() { return 0; }
-]=] MAYA_CPU_VNNI_ASM)
+]=] MANTISSA_CPU_VNNI_ASM)
   unset(CMAKE_REQUIRED_FLAGS)
-  if(MAYA_CPU_VNNI_ASM AND NOT MAYA_CPU_VNNI_EMULATE)
+  if(MANTISSA_CPU_VNNI_ASM AND NOT MANTISSA_CPU_VNNI_EMULATE)
     set_source_files_properties(src/kernels/cpu/expert.cpp
                                 PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
   else()
-    if(NOT MAYA_CPU_VNNI_EMULATE)
-      message(STATUS "Maya: the compiler or its assembler has no AVX512-VNNI - the CPU expert kernel uses AVX512-BW's "
+    if(NOT MANTISSA_CPU_VNNI_EMULATE)
+      message(STATUS "Mantissa: the compiler or its assembler has no AVX512-VNNI - the CPU expert kernel uses AVX512-BW's "
                      "dot products (the same sums)")
     endif()
     set_source_files_properties(src/kernels/cpu/expert.cpp

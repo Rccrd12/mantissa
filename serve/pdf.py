@@ -2,7 +2,7 @@
 layer, and as its first pages in pictures when it does not (a scanned one, a print of slides).
 
 The work is poppler's when it is on PATH - pdftotext with -layout, and pdftoppm for the pages - looked up with
-shutil.which at every call.  Maya installs nothing system-wide, so without poppler (most Windows and macOS PCs)
+shutil.which at every call.  Mantissa installs nothing system-wide, so without poppler (most Windows and macOS PCs)
 serve/pdf_text.py reads the PDF in pure Python instead: the text layer, and a scanned page's own picture (the JPEG
 or image a scanner stored).  Only what neither can read gets an error, naming poppler as the way to read more.
 
@@ -31,7 +31,7 @@ MAX_PAGES = 6             # a scanned PDF's pages per attachment: every one cost
 DPI = 100                 # (pdftoppm's own default: enough for the encoders, and a page is ~1 MB of PNG at it)
 TIMEOUT_S = 30            # one PDF is never worth holding the request worker longer than this
 NEED_POPPLER = ("poppler on this PC reads more PDFs (Ubuntu/Debian: sudo apt install poppler-utils; Arch: sudo pacman "
-                "-S poppler; macOS: brew install poppler; Windows: scoop install poppler), then restart Maya")
+                "-S poppler; macOS: brew install poppler; Windows: scoop install poppler), then restart Mantissa")
 
 
 def _run(tool: str, args: list[str]) -> subprocess.CompletedProcess | None:
@@ -170,7 +170,7 @@ def extract(data: bytes, *, want_images: bool, text_limit: int, text_only: str |
     if not data.lstrip()[:5] == b"%PDF-":
         return {"error": {"message": "this is not a PDF"}}
     pdftotext, pdftoppm = shutil.which("pdftotext"), shutil.which("pdftoppm")
-    with tempfile.TemporaryDirectory(prefix="maya-pdf-") as d:
+    with tempfile.TemporaryDirectory(prefix="mantissa-pdf-") as d:
         pdf = Path(d) / "in.pdf"
         try:
             pdf.write_bytes(data)

@@ -1,4 +1,4 @@
-"""The dashboard on Maya's screen once it runs (setup_tui.py): the web Monitor's numbers (serve/web/app.js, render) from
+"""The dashboard on Mantissa's screen once it runs (setup_tui.py): the web Monitor's numbers (serve/web/app.js, render) from
 the server's GET /metrics, read once a second - the throughput, where the experts live, the GPUs, the hardware and the
 recent requests - in binsider's boxes and the dashboard's colours (setup_look.py).  While the model loads, a box of its
 own instead: how far the start is (the engine log's warm-up of each GPU's experts), which GPU, how long."""
@@ -346,15 +346,15 @@ class Dashboard(VerticalScroll):
 
     SCOPED_CSS = False                                  # (.narrow is the screen's: the top boxes stack on 80 columns)
     DEFAULT_CSS = """
-    Dashboard { height: 1fr; scrollbar-size-vertical: 1; scrollbar-color: $maya-edge;
+    Dashboard { height: 1fr; scrollbar-size-vertical: 1; scrollbar-color: $mantissa-edge;
                 scrollbar-background: $background; }
     Dashboard Static { height: auto; }
     #dash-banner { margin-bottom: 1; }
-    #dash-load { width: 90; max-width: 100%; border: solid $maya-line; padding: 1 2; margin-bottom: 1;
+    #dash-load { width: 90; max-width: 100%; border: solid $mantissa-line; padding: 1 2; margin-bottom: 1;
                  border-title-align: center; }
-    #dash-card { width: 76; max-width: 100%; height: auto; border: solid $maya-line; padding: 0 1; margin-bottom: 1; }
+    #dash-card { width: 76; max-width: 100%; height: auto; border: solid $mantissa-line; padding: 0 1; margin-bottom: 1; }
     #dash-row { height: auto; }
-    #dash-speed, #dash-tiers, #dash-gpus, #dash-hw, #dash-reqs { border: solid $maya-line; padding: 0 1;
+    #dash-speed, #dash-tiers, #dash-gpus, #dash-hw, #dash-reqs { border: solid $mantissa-line; padding: 0 1;
                  margin-bottom: 1; border-title-align: center; border-subtitle-align: right; }
     #dash-speed, #dash-tiers { width: 1fr; }
     #dash-speed { margin-right: 1; }

@@ -18,9 +18,9 @@ parser is: "thinking" while it reads reasoning, "answer" after (Inkling 2: by th
 thinking, its text, a tool call).  Two requests at once (fair slices) interleave: each
 switch writes the section's header again with its request's number.
 
-Where: MAYA_TRANSCRIPT (or "transcript" in the config) = a path, or 0/off; by default transcript.log beside the
+Where: MANTISSA_TRANSCRIPT (or "transcript" in the config) = a path, or 0/off; by default transcript.log beside the
 config's "log" (Lumo: %LOCALAPPDATA%\\com.rccrd12.lumo\\maya\\transcript.log).  At the server's start the run before's
-is kept as transcript.previous.log, and a file that grows past MAYA_TRANSCRIPT_MAX_MB (64) moves there too."""
+is kept as transcript.previous.log, and a file that grows past MANTISSA_TRANSCRIPT_MAX_MB (64) moves there too."""
 from __future__ import annotations
 
 import itertools
@@ -38,14 +38,14 @@ def _off(v) -> bool:
 
 
 def path_from(cfg: dict | None, env=None) -> str | None:
-    """MAYA_TRANSCRIPT, else the config's "transcript", else transcript.log beside the config's "log" (else
-    MAYA_SERVER_LOG's); None: off."""
+    """MANTISSA_TRANSCRIPT, else the config's "transcript", else transcript.log beside the config's "log" (else
+    MANTISSA_SERVER_LOG's); None: off."""
     env = os.environ if env is None else env
     cfg = cfg or {}
-    for v in (env.get("MAYA_TRANSCRIPT"), cfg.get("transcript")):
+    for v in (env.get("MANTISSA_TRANSCRIPT"), cfg.get("transcript")):
         if v is not None:
             return None if _off(v) else os.path.abspath(str(v))
-    for v in (cfg.get("log"), env.get("MAYA_SERVER_LOG")):
+    for v in (cfg.get("log"), env.get("MANTISSA_SERVER_LOG")):
         if v is not None and not _off(v):
             return os.path.join(os.path.dirname(os.path.abspath(str(v))), "transcript.log")
     return None
@@ -54,7 +54,7 @@ def path_from(cfg: dict | None, env=None) -> str | None:
 def max_bytes_from(env=None) -> int:
     env = os.environ if env is None else env
     try:
-        mb = float(env.get("MAYA_TRANSCRIPT_MAX_MB") or DEFAULT_MAX_MB)
+        mb = float(env.get("MANTISSA_TRANSCRIPT_MAX_MB") or DEFAULT_MAX_MB)
     except ValueError:
         mb = DEFAULT_MAX_MB
     return max(1, int(mb * 2**20))
@@ -128,7 +128,7 @@ class Transcript:
                     self._roll()
             except (OSError, ValueError) as e:
                 self.broken = True
-                print(f"[maya] the transcript ({self.path}) stopped: {e}", flush=True)
+                print(f"[mantissa] the transcript ({self.path}) stopped: {e}", flush=True)
 
     def _roll(self):
         """Past its size: the file moves to .previous (at a request's start or end line, never mid-text)."""

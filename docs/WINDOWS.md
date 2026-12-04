@@ -1,11 +1,10 @@
-# Maya on Windows
+# Mantissa on Windows
 
 Back to the [README](../README.md).
 
-The same installer sets Maya up natively on Windows 10/11 (64-bit), and the engine and the image encoder
-compile there with Visual Studio 2022 and CUDA 12.8 (CUDA 13 works for RTX 20 and newer). Maya is developed
-and measured on Linux; on Windows 11 a user runs Maya-L on an RTX 4090, built with CUDA 13.4 (the speed table above,
-[#63](https://github.com/mw00/project-maya/issues/63)). Tell us how it runs on yours.
+The same installer sets Mantissa up natively on Windows 10/11 (64-bit), and the engine and the image encoder
+compile there with Visual Studio 2022 and CUDA 12.8 (CUDA 13 works for RTX 20 and newer). Qwen4-35B-A3B and
+Inkling 2 Mini are run every day on Windows 11 with an 8 GB RTX 5070 Laptop. Tell us how it runs on yours.
 
 1. Install once:
    - The NVIDIA driver and [CUDA Toolkit 12.8](https://developer.nvidia.com/cuda-12-8-0-download-archive).
@@ -25,32 +24,32 @@ and measured on Linux; on Windows 11 a user runs Maya-L on an RTX 4090, built wi
    the extracted folder), then check the PC:
 
    ```powershell
-   git clone https://github.com/mw00/project-maya.git
-   cd project-maya
-   .\START-MAYA.bat --check
+   git clone https://github.com/Rccrd12/mantissa.git
+   cd mantissa
+   .\START-MANTISSA.bat --check
    ```
 
    `--check` reports the GPUs, toolkit, compiler, RAM and page file without downloading the model or building the
-   engine. Maya finds Visual Studio's compiler environment itself; a Developer Command Prompt is not needed.
+   engine. Mantissa finds Visual Studio's compiler environment itself; a Developer Command Prompt is not needed.
 3. Start the setup, putting the model on an NVMe SSD with enough [free space](MODELS.md#qwen4-35b-a3b) for the model (34.2 GB).
    Change the drive and folder to suit your PC:
 
    ```powershell
-   .\START-MAYA.bat --setup --models-dir "D:\Maya-models"
+   .\START-MANTISSA.bat --setup --models-dir "D:\Mantissa-models"
    ```
 
    Choose the model and context when asked. The launcher creates its own `.venv`; setup installs its Python
    packages, CMake and Ninja there, builds the engine, and asks before downloading the model. Later, run
-   `.\START-MAYA.bat` (or double-click it) to start the installed model, then open `http://127.0.0.1:8080`.
-   All `./maya.sh` options also work here; PowerShell needs the leading `.\`. Add `--plain` for plain-text setup.
+   `.\START-MANTISSA.bat` (or double-click it) to start the installed model, then open `http://127.0.0.1:8080`.
+   All `./mantissa.sh` options also work here; PowerShell needs the leading `.\`. Add `--plain` for plain-text setup.
 
-- **Check the page-file size, even with "System managed" enabled.** Windows' GPU allocations and Maya's pinned
+- **Check the page-file size, even with "System managed" enabled.** Windows' GPU allocations and Mantissa's pinned
   RAM tier consume commit capacity (RAM + page file). A small page file can keep the RAM tier below the free RAM
   available, leaving more experts on the SSD. `--check` recommends roughly the selected GPUs' total VRAM plus
   9 GB of page-file capacity (about 57 GB for a 48 GB card). If it warns, set a custom size at least as large as it
   recommends, with enough free disk space: System > About > Advanced system settings > Performance > Settings >
   Advanced > Virtual memory. Restart Windows after changing it. "System managed" can remain too small on a
-  large-RAM PC ([#20](https://github.com/mw00/project-maya/issues/20)).
+  large-RAM PC.
 - **A GPU filled to the brim pages instead of failing.** Windows' driver moves GPU memory to system RAM when the card
   runs out, and decode then falls to a few tokens per second. The expert pool checks the free VRAM again once it is
   written (`--expert-cache auto`, the default), and the engine log says at start how much is free on each GPU
@@ -59,9 +58,9 @@ and measured on Linux; on Windows 11 a user runs Maya-L on an RTX 4090, built wi
   again with `--vram-reserve-mib 1500` ([Qwen4's settings](SETTINGS.md#qwen4-35b-a3b)).
 - With several CUDA toolkits installed, setup chooses the newest compatible one. To select one explicitly, add
   `--nvcc "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\nvcc.exe"` to the setup command.
-- After setup, `.\START-MAYA.bat --calibrate --no-start` measures whether the MTP drafter makes answers faster on
+- After setup, `.\START-MANTISSA.bat --calibrate --no-start` measures whether the MTP drafter makes answers faster on
   your PC (stop a running server first). See [Tuning](SETTINGS.md) for the other settings, and `--bench` / `--report`
   ([SETUP.md](SETUP.md#options)) when something goes wrong.
-- Not WSL2: WSL2's GPU driver pins only about 1 GB of RAM, and Maya pins tens of GB. Run
-  `START-MAYA.bat` in Windows itself.
+- Not WSL2: WSL2's GPU driver pins only about 1 GB of RAM, and Mantissa pins tens of GB. Run
+  `START-MANTISSA.bat` in Windows itself.
 - A Tesla V100 runs Qwen4 too, built with CUDA 12.x; Inkling needs an RTX 30 / A100 or newer.

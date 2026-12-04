@@ -224,7 +224,7 @@ export async function watchReload(to) {
     if (rl && rl.state === "failed") toast("error", "The context did not change", rl.error || "the engine did not start with it", 9000);
     else toast("success", "Model reloaded", `It runs with a ${ctxfmt(info.context)} context now.`, 5000);
     // (the same setting on the Models page: its Engine settings read the run config again)
-    try { window.dispatchEvent(new Event("maya:context")); } catch (e) { /* (no window: a test) */ }
+    try { window.dispatchEvent(new Event("mantissa:context")); } catch (e) { /* (no window: a test) */ }
     emit();
     return;
   }
@@ -331,7 +331,7 @@ export function syncShared() {
 
 // ------------------------------------------------------------------ updates
 // the server asks GitHub for the latest release (at most every six hours) and says whether this folder can update itself
-// (a git checkout without local changes, started by maya.sh / START-MAYA.bat); else the steps by hand
+// (a git checkout without local changes, started by mantissa.sh / START-MANTISSA.bat); else the steps by hand
 export async function loadUpdate(force = false) {
   try {
     const r = await fetch(force ? "api/update?force=1" : "api/update", {headers: headers()});

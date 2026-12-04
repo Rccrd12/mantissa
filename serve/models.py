@@ -1,12 +1,12 @@
-"""serve/models.py - the web app's Models page: the run configs the setup wrote (maya-<model>.json beside maya.py), what
+"""serve/models.py - the web app's Models page: the run configs the setup wrote (mantissa-<model>.json beside mantissa.py), what
 each one runs with, the engine settings the page changes in them, and a model deleted (delete_plan, delete).
 
 A config's settings, as the page shows them (None: the engine's own default, or "auto"):
   both:      context, images, gpus, env
-  Qwen (the `maya` engine; its server always loads the MTP drafter - "none" is --mtp-max-t 1): reserve_mib,
+  Qwen (the `mantissa` engine; its server always loads the MTP drafter - "none" is --mtp-max-t 1): reserve_mib,
              draft ("mtp" | "none"), expert_cache, prefill, kv ("fp16" | "int8" | "k8v4" | "q4_0"), ram_gb (the
-             experts' RAM tier, MAYA_EXPERT_RAM_GB)
-  Inkling (maya-ik2: it stops at a flag it does not know - only its own are written): parallel, cache_gb,
+             experts' RAM tier, MANTISSA_EXPERT_RAM_GB)
+  Inkling (mantissa-ik2: it stops at a flag it does not know - only its own are written): parallel, cache_gb,
              prefill_chunk, cpu_threads
 apply() writes them back into the config's "args", "env", "gpu" and "vision" - its other keys as they are."""
 from __future__ import annotations
@@ -23,19 +23,19 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-import maya_names  # noqa: E402  (tools/) a setting under either of its names
-import maya_quants  # noqa: E402  (tools/) the quants' names users see, and each config's family
+import mantissa_names  # noqa: E402  (tools/) a setting under either of its names
+import mantissa_quants  # noqa: E402  (tools/) the quants' names users see, and each config's family
 
-SWITCH_FILE = ".maya-switch.json"           # the server's note to maya.py: start this config next (a switch)
-DELETE_FILE = ".maya-delete.json"           # ... and to the next server: delete this config (it was the one running)
+SWITCH_FILE = ".mantissa-switch.json"           # the server's note to mantissa.py: start this config next (a switch)
+DELETE_FILE = ".mantissa-delete.json"           # ... and to the next server: delete this config (it was the one running)
 CONTEXTS = [8192, 32768, 65536, 131072]       # the setup's choices (a config's own size is offered too)
-QWEN_CONTEXTS = [32768, 65536, 131072, 262144]                    # ... and Qwen's (maya.py's QWEN_CONTEXTS)
+QWEN_CONTEXTS = [32768, 65536, 131072, 262144]                    # ... and Qwen's (mantissa.py's QWEN_CONTEXTS)
 CONTEXT_MIN = 4096          # the dashboard's Context size: the smallest it offers ...
 CONTEXT_FALLBACK_MAX = 262144   # ... and the largest when the model file does not say what it was trained for
 CONTEXT_TESTED = {}      # the largest context offered without an "untested" warning, by engine (others: the default)
 CONTEXT_TESTED_DEFAULT = 262144
 QWEN_KV = ("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
-OTHER_QUANTS = {}   # files the setup's quant list (tools/maya_quants.py) does not name, by their config's installer key
+OTHER_QUANTS = {}   # files the setup's quant list (tools/mantissa_quants.py) does not name, by their config's installer key
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # variables that change which code the engine's process loads or runs (a library preloaded, the program search path):
 # never set or changed from the page - with remote access on, the page is a network client; a config's own are kept
@@ -90,8 +90,8 @@ def _float(v, default=None):
 
 
 def family(cfg: dict) -> str:
-    """"qwen" or "ik2" (maya_quants.family_of, as maya.py and the server read it)."""
-    return maya_quants.family_of(cfg)
+    """"qwen" or "ik2" (mantissa_quants.family_of, as mantissa.py and the server read it)."""
+    return mantissa_quants.family_of(cfg)
 
 
 def gpus_of(cfg: dict) -> list:
@@ -175,10 +175,10 @@ def choices(cfg: dict) -> dict:
 
 
 def _choices(cfg: dict) -> dict:
-    if family(cfg) == "qwen":                          # (images: the setup's maya-vision entry, on or kept off)
+    if family(cfg) == "qwen":                          # (images: the setup's mantissa-vision entry, on or kept off)
         return {"draft": ["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
-    # Inkling: maya-ik2's --draft is Inkling-2-Mini's drafter, given by hand (not offered); images: the vision entry
+    # Inkling: mantissa-ik2's --draft is Inkling-2-Mini's drafter, given by hand (not offered); images: the vision entry
     return {"draft": [], "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
 
 
@@ -189,13 +189,13 @@ def settings_of(cfg: dict) -> dict:
     out = {"context": _int(flag(args, "--max-context"), 32768), "gpus": gpus_of(cfg), "env": env}
     if family(cfg) == "qwen":
         ec, pf = flag(args, "--expert-cache", "auto"), flag(args, "--prefill", "auto")
-        ram = maya_names.lookup(env, "MAYA_EXPERT_RAM_GB")
+        ram = mantissa_names.lookup(env, "MANTISSA_EXPERT_RAM_GB")
         out.update(images=bool(cfg.get("vision")), reserve_mib=_int(flag(args, "--vram-reserve-mib")),
                    draft="mtp" if flag(args, "--mtp") and flag(args, "--mtp-max-t") != "1" else "none",
                    expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                    kv=flag(args, "--kv", "fp16"), ram_gb=_int(ram))
         return out
-    # (maya-ik2's own defaults where the config names none: its expert cache and prompt chunk from the free memory)
+    # (mantissa-ik2's own defaults where the config names none: its expert cache and prompt chunk from the free memory)
     out.update(images=bool(cfg.get("vision")), parallel=_int(flag(args, "--parallel"), 1),
                cache_gb=_float(flag(args, "--cache-gb")), prefill_chunk=_int(flag(args, "--chunk")),
                cpu_threads=_int(flag(args, "--threads")))
@@ -286,7 +286,7 @@ def apply(cfg: dict, settings: dict) -> dict:
         if qwen_mtp(cfg) is not None:   # (loaded either way - the server needs it; "none" keeps its drafts off)
             args = set_flag(args, "--mtp", qwen_mtp(cfg))
         args = drop_flag(args, "--mtp-max-t") if s["draft"] == "mtp" else set_flag(args, "--mtp-max-t", 1)
-        # (images: the config's "vision" - maya-vision with the model's mmproj - and the engine's bare --vision flag)
+        # (images: the config's "vision" - mantissa-vision with the model's mmproj - and the engine's bare --vision flag)
         args = [x for x in args if x != "--vision"] + (["--vision"] if out.get("vision") else [])
         reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free")
         args = set_flag(args, "--vram-reserve-mib", reserve) if reserve is not None else \
@@ -303,18 +303,18 @@ def apply(cfg: dict, settings: dict) -> dict:
         ram = _num(s, "ram_gb", 0, 4096, "Experts in RAM (GB)")
         env2 = dict(out.get("env") or {})
         if ram is None:
-            for name in maya_names.both_names("MAYA_EXPERT_RAM_GB"):   # (set under either name)
+            for name in mantissa_names.all_names("MANTISSA_EXPERT_RAM_GB"):   # (set under any of its names)
                 env2.pop(name, None)
         else:
-            for name in maya_names.both_names("MAYA_EXPERT_RAM_GB"):
+            for name in mantissa_names.all_names("MANTISSA_EXPERT_RAM_GB"):
                 env2.pop(name, None)
-            env2["MAYA_EXPERT_RAM_GB"] = str(ram)
+            env2["MANTISSA_EXPERT_RAM_GB"] = str(ram)
         if env2:
             out["env"] = env2
         else:
             out.pop("env", None)
     else:
-        # (maya-ik2: one answer at a time unless asked; its --gpus counts the cards the config picks, in their order -
+        # (mantissa-ik2: one answer at a time unless asked; its --gpus counts the cards the config picks, in their order -
         #  the server shows the engine only those; empty: the engine's own expert cache, prompt chunk and threads)
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
         if par > 1 and len(set(gpus)) > 1:
@@ -345,15 +345,15 @@ def shown_settings(cfg: dict) -> dict:
 
 def command(cfg: dict) -> dict:
     """What the config runs: the engine, its arguments and its environment (the page's preview, secrets masked)."""
-    return {"exe": Path(str(cfg.get("exe") or "maya")).name, "args": [str(a) for a in cfg.get("args") or []],
+    return {"exe": Path(str(cfg.get("exe") or "mantissa")).name, "args": [str(a) for a in cfg.get("args") or []],
             "env": shown_env(cfg.get("env"))}
 
 
 # ------------------------------------------------------------------ the list
 def config_paths(root: Path) -> list:
-    """The installed models' configs, the most recently used first (maya.py's configs())."""
+    """The installed models' configs, the most recently used first (mantissa.py's configs())."""
     try:
-        found = [p for p in Path(root).glob("maya-*.json") if not p.name.endswith(".shared-settings.json")]
+        found = mantissa_names.config_files(root)
         return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         return []
@@ -398,15 +398,15 @@ def folder_size(cfg: dict) -> int | None:
 
 
 def quant_label(cfg: dict, path: Path) -> str:
-    """The files a config runs, as shown after the model's name (the setup's names, maya_quants); else its installer
+    """The files a config runs, as shown after the model's name (the setup's names, mantissa_quants); else its installer
     key, or the config's own name for one the setup did not write."""
-    fam, key = family(cfg), maya_quants.config_key(cfg)
-    what = maya_quants.tier(fam, key) or maya_quants.OTHERS.get((fam, key)) or OTHER_QUANTS.get((fam, str(key).lower()))
-    return str(what or key or path.stem.removeprefix("maya-"))
+    fam, key = family(cfg), mantissa_quants.config_key(cfg)
+    what = mantissa_quants.tier(fam, key) or mantissa_quants.OTHERS.get((fam, key)) or OTHER_QUANTS.get((fam, str(key).lower()))
+    return str(what or key or mantissa_names.bare_config_name(path.stem))
 
 
 def missing(cfg: dict) -> str | None:
-    """What keeps a config from starting (maya.py stops at it - a switch to it would leave no model running): None when
+    """What keeps a config from starting (mantissa.py stops at it - a switch to it would leave no model running): None when
     its engine and pack are named and the pack is on this PC."""
     pack = pack_of(cfg)
     if not cfg.get("exe") or pack is None:
@@ -477,12 +477,12 @@ def listing(root: Path, running: str | None) -> dict:
 
 def own_defaults(path: Path) -> bool:
     """A switch to the config at `path` (the Models page): its model's own sampling and thinking level
-    (maya_quants.MODEL_DEFAULTS, as the setup writes them) written into it where they differ - a config from an older
+    (mantissa_quants.MODEL_DEFAULTS, as the setup writes them) written into it where they differ - a config from an older
     setup, or with another model's values - the one before kept beside it (<config>.prev).  True when it changed."""
     cfg = read(path)
     if not cfg:
         return False
-    sampling, effort = maya_quants.model_defaults(cfg)
+    sampling, effort = mantissa_quants.model_defaults(cfg)
     if cfg.get("sampling") == sampling and cfg.get("reasoning_effort") == effort:
         return False
     p = Path(path)
@@ -517,7 +517,7 @@ def save(path: Path, settings: dict) -> dict:
     first time the page changes it, what the setup wrote: installer.as_set_up, the page's Reset)."""
     cfg = read(path)
     if not cfg:
-        raise ValueError(f"{Path(path).name}: not a config Maya can read")
+        raise ValueError(f"{Path(path).name}: not a config Mantissa can read")
     return _commit(path, cfg, apply(cfg, settings))
 
 
@@ -562,7 +562,7 @@ def turbo_enable(path: Path) -> dict:
     must start again."""
     cfg = read(path)
     if not cfg:
-        raise ValueError(f"{Path(path).name}: not a config Maya can read")
+        raise ValueError(f"{Path(path).name}: not a config Mantissa can read")
     if turbo_on(cfg):
         raise ValueError("Turbo is already on")
     cur, patch = settings_of(cfg), turbo_patch(cfg)
@@ -580,7 +580,7 @@ def turbo_disable(path: Path) -> dict:
     back to what they were."""
     cfg = read(path)
     if not cfg:
-        raise ValueError(f"{Path(path).name}: not a config Maya can read")
+        raise ValueError(f"{Path(path).name}: not a config Mantissa can read")
     note = cfg.get("turbo")
     if not isinstance(note, dict):
         raise ValueError("Turbo is not on")
@@ -599,8 +599,8 @@ def turbo_disable(path: Path) -> dict:
 
 
 # ------------------------------------------------------------------ deleting a model (the page's Delete)
-# Off the list: its config, its start scripts and what Maya keeps beside it.  With its files: what the setup downloaded
-# for it and the pack Maya built - never a file another model here runs from (a vision tower or drafter several configs
+# Off the list: its config, its start scripts and what Mantissa keeps beside it.  With its files: what the setup downloaded
+# for it and the pack Mantissa built - never a file another model here runs from (a vision tower or drafter several configs
 # use, a pack built in another model's folder: they stay, and the page says so), nor one outside the models folders
 # the setup downloaded into (a GGUF of your own stays, and a pack built beside it).  Its drafter goes too when no other
 # model drafts with it.
@@ -749,23 +749,23 @@ def delete_plan(root: Path, path: Path) -> dict:
     models = _res((cfg.get("installer") or {}).get("models_dir"))
     pack = _res(pack_of(cfg))
     if models is None or pack is None:
-        out["why"] = "Maya's setup did not download this model's files, so it does not know which ones are its own"
+        out["why"] = "Mantissa's setup did not download this model's files, so it does not know which ones are its own"
         return out
-    # (the folders the setup downloads into: every config's --models-dir and its own Maya-data/models - never a drive's
+    # (the folders the setup downloads into: every config's --models-dir and its own Mantissa-data/models - never a drive's
     # root, the home folder or one it is in)
     home = Path.home().resolve()
     known = [k for k in [_res((read(p).get("installer") or {}).get("models_dir")) for p in config_paths(root)] +
-             [_res(Path(root).parent / "Maya-data" / "models")]
+             [_res(d) for d in mantissa_names.own_models_dirs(root)]
              if k is not None and k.is_dir() and k != Path(k.anchor) and not _within(home, k)]
     if models not in known:
-        out["why"] = f"its models folder {models} is not one Maya downloads into, so Maya deletes nothing in it"
+        out["why"] = f"its models folder {models} is not one Mantissa downloads into, so Mantissa deletes nothing in it"
         return out
     folder = pack.parent
     out["folder"] = str(folder)
     project = _res(Path(root))
     items: list = []
 
-    def inside(p: Path) -> bool:                        # (in a models folder Maya knows, not the folder itself)
+    def inside(p: Path) -> bool:                        # (in a models folder Mantissa knows, not the folder itself)
         return any(_within(p, k) and p != k for k in known) and not (project and _within(project, p))
 
     def users(p: Path) -> list:                         # (another model runs from it, from something in it, or links to it)
@@ -784,7 +784,7 @@ def delete_plan(root: Path, path: Path) -> dict:
         if inside(p):
             items.append((p, what))
         elif what == "pack":
-            out["kept"].append(f"The pack Maya built in {p} stays: it is outside Maya's models folders, so Maya does "
+            out["kept"].append(f"The pack Mantissa built in {p} stays: it is outside Mantissa's models folders, so Mantissa does "
                                "not delete it. Delete it by hand if you no longer want it.")
 
     downloaded = _within(folder, models)
@@ -811,7 +811,7 @@ def delete_plan(root: Path, path: Path) -> dict:
             for u, fs in held.items():
                 keep(folder, "gguf", list(u), len(fs))
         else:
-            out["kept"].insert(0, f"Your own model files in {folder} stay" + ("; only the pack Maya built from them goes."
+            out["kept"].insert(0, f"Your own model files in {folder} stay" + ("; only the pack Mantissa built from them goes."
                                    if any(it == pack for it, _ in items) else "."))
     for v in map(_res, vision_files(cfg)):
         if v is not None and _within(v, models) and not covered(v):
@@ -897,18 +897,18 @@ def delete(root: Path, path: Path, files: bool = False) -> dict:
 # version, a quant set up again into another folder.  Only what is in a folder the setup downloaded into: at its top a
 # folder or a file of 100 MB or more (a download's log is not listed), and one level down in a folder another model
 # runs from only a folder with a pack of its own (a folder without one is never taken for unused).  Never a hidden
-# one, the project or the home folder.  Maya may not have downloaded it: the page says what is in it, and deletes one at
+# one, the project or the home folder.  Mantissa may not have downloaded it: the page says what is in it, and deletes one at
 # a time.
 LEFTOVER_MIN = 10 ** 8
 PACK_MARKS = ("sources.json", "tensors.txt", "native_experts.txt", "index.txt")
 
 
 def models_dirs(root: Path) -> list:
-    """The folders the setup downloaded into: each config's, and the setup's own (Maya-data/models beside the project)
+    """The folders the setup downloaded into: each config's, and the setup's own (Mantissa-data/models beside the project)
     - not the home folder, nor one the project is in."""
     project, home = _res(root), Path.home().resolve()
     found = [_res((read(p).get("installer") or {}).get("models_dir")) for p in config_paths(root)]
-    found.append(_res(Path(root).parent / "Maya-data" / "models"))
+    found += [_res(d) for d in mantissa_names.own_models_dirs(root)]
     out = []
     for d in found:
         if d is None or d in out or not d.is_dir() or _within(home, d) or (project and _within(project, d)):
@@ -918,7 +918,7 @@ def models_dirs(root: Path) -> list:
 
 
 def _has_pack(p: Path) -> bool:
-    """A pack Maya built is in `p` (or `p` is one), two folders deep at most."""
+    """A pack Mantissa built is in `p` (or `p` is one), two folders deep at most."""
     try:
         return any(next(p.glob(pat + m), None) is not None for pat in ("", "*/", "*/*/") for m in PACK_MARKS)
     except OSError:
@@ -927,7 +927,7 @@ def _has_pack(p: Path) -> bool:
 
 def leftovers(root: Path) -> dict:
     """{"folders": the models folders, "items": [{"path", "name", "bytes", "folder" (a folder, else a file), "pack" (a
-    pack Maya built is in it), "hub" (downloaded from the Hugging Face Hub), "modified"}], "bytes"}: what no model here
+    pack Mantissa built is in it), "hub" (downloaded from the Hugging Face Hub), "modified"}], "bytes"}: what no model here
     runs from, largest first."""
     project, home = _res(root), Path.home().resolve()
     refs = [r for p in config_paths(root) for r in runs_from(read(p))]

@@ -17,8 +17,8 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
-import maya  # noqa: E402
-import maya_quants as Q  # noqa: E402
+import mantissa  # noqa: E402
+import mantissa_quants as Q  # noqa: E402
 
 TEMPLATE = ("{%- set enable_thinking = true %}{%- for m in messages %}"
             "{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' }}{%- endfor %}"
@@ -37,7 +37,7 @@ def qwen_cfg(d: Path, mtp: bool = True) -> dict:
         (pack / "mtp").mkdir()
         (pack / "mtp" / "dense.txt").write_text("x")
     g1, g2 = (str(pack.parent / n) for n in Q4_SHARDS)
-    return {"exe": "/b/maya", "args": ["--pack", str(pack), "--native", g1, "--ple-gguf", g2, "--spec", "2",
+    return {"exe": "/b/mantissa", "args": ["--pack", str(pack), "--native", g1, "--ple-gguf", g2, "--spec", "2",
                                        "--prefill", "2048", "--max-context", "65536"],
             "model_name": "qwen4-35b-a3b", "gpu": [0], "tokenizer": str(pack / "tokenizer"),
             "installer": {"family": "qwen", "quant": "Qwen4-35B-A3B-UD-Q4_K_S", "qwen_quant": Q4}}
@@ -46,21 +46,21 @@ def qwen_cfg(d: Path, mtp: bool = True) -> dict:
 class Names(unittest.TestCase):
     def test_shown(self):
         self.assertEqual(Q.shown("qwen", Q4, 34.18), "Qwen4-35B-A3B · unsloth UD-Q4_K_S (34 GB)")
-        self.assertEqual(Q.config_stem("qwen", Q4), "maya-qwen4-35b")
-        self.assertEqual(maya.QWEN_SHOWN, Q.SHOWN["qwen"])
+        self.assertEqual(Q.config_stem("qwen", Q4), "mantissa-qwen4-35b")
+        self.assertEqual(mantissa.QWEN_SHOWN, Q.SHOWN["qwen"])
 
     def test_ids(self):
         for name in ("qwen4-35b", "Qwen4-35B-A3B", "qwen4-35b-a3b-ud-q4_k_s", "qwen4"):
             self.assertEqual(Q.resolve(name), ("qwen", Q4), name)
         a = type("A", (), {"model": "qwen4-35b-a3b", "qwen_quant": None})()
-        self.assertIsNone(maya.model_option(a))
+        self.assertIsNone(mantissa.model_option(a))
         self.assertEqual(a.qwen_quant, Q4)
 
     def test_family(self):
         with tempfile.TemporaryDirectory() as t:
             cfg = qwen_cfg(Path(t))
             self.assertEqual(Q.family_of(cfg), "qwen")
-            cfg.pop("installer")                       # (a hand-written config of the `maya` engine: Qwen's too)
+            cfg.pop("installer")                       # (a hand-written config of the `mantissa` engine: Qwen's too)
             self.assertEqual(Q.family_of(cfg), "qwen")
             self.assertEqual(Q.config_label(qwen_cfg(Path(t) / "b")), "Qwen4-35B-A3B · unsloth UD-Q4_K_S")
 
@@ -68,14 +68,14 @@ class Names(unittest.TestCase):
 class Setup(unittest.TestCase):
     def test_drafting_chosen(self):
         with tempfile.TemporaryDirectory() as t:
-            p = Path(t) / "maya-qwen4-35b.json"
+            p = Path(t) / "mantissa-qwen4-35b.json"
             p.write_text(json.dumps(qwen_cfg(Path(t))))
-            with patch.object(maya, "ok"), patch.object(maya, "say"):
-                maya.keep_drafting(p, True)
+            with patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
+                mantissa.keep_drafting(p, True)
                 args = json.loads(p.read_text())["args"]
                 self.assertEqual(Path(args[args.index("--mtp") + 1]).name, "mtp")
                 self.assertNotIn("--mtp-max-t", args)
-                maya.keep_drafting(p, False)
+                mantissa.keep_drafting(p, False)
             cfg = json.loads(p.read_text())
             self.assertIn("--mtp", cfg["args"])            # (the server always loads the drafter)
             self.assertEqual(cfg["args"][cfg["args"].index("--mtp-max-t") + 1], "1")
@@ -110,7 +110,7 @@ class Dashboard(unittest.TestCase):
             self.assertIn("--mtp", off["args"])
             self.assertEqual(off["args"][off["args"].index("--mtp-max-t") + 1], "1")
             self.assertEqual(M.settings_of(off)["draft"], "none")
-            self.assertEqual(out["env"], {"MAYA_EXPERT_RAM_GB": "40"})
+            self.assertEqual(out["env"], {"MANTISSA_EXPERT_RAM_GB": "40"})
             with self.assertRaises(ValueError):             # (a config set up without the encoder)
                 M.apply(cfg, {"images": True})
             with self.assertRaises(ValueError):
@@ -123,7 +123,7 @@ class Dashboard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             cfg = qwen_cfg(Path(t))
             cfg["args"].append("--vision")
-            cfg["vision"] = {"exe": "/b/maya-vision", "mmproj": "/m/vision/mmproj-F16.gguf", "model": "/m/x.gguf",
+            cfg["vision"] = {"exe": "/b/mantissa-vision", "mmproj": "/m/vision/mmproj-F16.gguf", "model": "/m/x.gguf",
                              "gpu": True}
             self.assertEqual(M.choices(cfg)["images"], True)
             self.assertTrue(M.settings_of(cfg)["images"])
@@ -155,7 +155,7 @@ class Vision(unittest.TestCase):
 
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())
-        self.patches = [patch.object(maya, n, lambda *a, **k: None) for n in ("say", "ok", "warn", "step")]
+        self.patches = [patch.object(mantissa, n, lambda *a, **k: None) for n in ("say", "ok", "warn", "step")]
         for p in self.patches:
             p.start()
 
@@ -168,43 +168,43 @@ class Vision(unittest.TestCase):
         return type("A", (), dict(dict(no_vision=False, rebuild=False, download_model=False, yes=False), **kw))()
 
     def test_manifest_pinned(self):
-        m = maya.qwen_vision_model()
+        m = mantissa.qwen_vision_model()
         self.assertEqual((m["repo"], m["revision"], list(m["files"])),
                          ("unsloth/Qwen4-35B-A3B-GGUF", Q4_REV, ["mmproj-F16.gguf"]))
         self.assertEqual(m["sha256"]["mmproj-F16.gguf"],
                          "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6")
-        self.assertEqual(maya.file_url(m, "mmproj-F16.gguf"), "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/"
+        self.assertEqual(mantissa.file_url(m, "mmproj-F16.gguf"), "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/"
                          f"resolve/{Q4_REV}/mmproj-F16.gguf")
 
     def test_no_vision(self):
-        self.assertIsNone(maya.qwen_vision_step(self.a(no_vision=True), {}, {}, self.d, self.d, self.d / "m.gguf"))
+        self.assertIsNone(mantissa.qwen_vision_step(self.a(no_vision=True), {}, {}, self.d, self.d, self.d / "m.gguf"))
 
     def test_download_declined(self):
-        with patch.object(maya, "offer_download", lambda *a, **k: False):
-            self.assertIsNone(maya.qwen_vision_step(self.a(), {}, {}, self.d, self.d, self.d / "m.gguf"))
+        with patch.object(mantissa, "offer_download", lambda *a, **k: False):
+            self.assertIsNone(mantissa.qwen_vision_step(self.a(), {}, {}, self.d, self.d, self.d / "m.gguf"))
 
     def test_on_by_default(self):
         mm = self.d / "vision" / "mmproj-F16.gguf"
-        with patch.object(maya, "file_incomplete", lambda *a: None), patch.object(maya, "sha256_checked", lambda *a: True), \
-                patch.object(maya, "vision_encoder_ready", lambda *a: True):
-            v = maya.qwen_vision_step(self.a(), {}, {}, self.d, self.d, self.d / "m.gguf")
-        self.assertEqual(v, {"exe": str(maya.VEXE), "mmproj": str(mm), "model": str(self.d / "m.gguf"), "gpu": True})
-        with patch.object(maya, "file_incomplete", lambda *a: None), patch.object(maya, "sha256_checked", lambda *a: True), \
-                patch.object(maya, "vision_encoder_ready", lambda *a: False):   # (the encoder did not compile: said)
-            self.assertIsNone(maya.qwen_vision_step(self.a(), {}, {}, self.d, self.d, self.d / "m.gguf"))
+        with patch.object(mantissa, "file_incomplete", lambda *a: None), patch.object(mantissa, "sha256_checked", lambda *a: True), \
+                patch.object(mantissa, "vision_encoder_ready", lambda *a: True):
+            v = mantissa.qwen_vision_step(self.a(), {}, {}, self.d, self.d, self.d / "m.gguf")
+        self.assertEqual(v, {"exe": str(mantissa.VEXE), "mmproj": str(mm), "model": str(self.d / "m.gguf"), "gpu": True})
+        with patch.object(mantissa, "file_incomplete", lambda *a: None), patch.object(mantissa, "sha256_checked", lambda *a: True), \
+                patch.object(mantissa, "vision_encoder_ready", lambda *a: False):   # (the encoder did not compile: said)
+            self.assertIsNone(mantissa.qwen_vision_step(self.a(), {}, {}, self.d, self.d, self.d / "m.gguf"))
 
     def test_config(self):
         """The config: "vision" and the engine's --vision with the encoder, neither without; a setup again writes them
         from this setup's step 7 (an earlier text-only config turns pictures on)."""
         pack = self.d / "pack"
         (pack / "tokenizer").mkdir(parents=True)
-        v = {"exe": "/b/maya-vision", "mmproj": "/m/vision/mmproj-F16.gguf", "model": "/m/x.gguf", "gpu": True}
+        v = {"exe": "/b/mantissa-vision", "mmproj": "/m/vision/mmproj-F16.gguf", "model": "/m/x.gguf", "gpu": True}
         a = type("A", (), dict(port=None, env=[], host=None, api_key=None))()
-        with patch.object(maya, "ROOT", self.d), patch.object(maya, "write_run_script", lambda *x: self.d / "run"):
-            old = self.d / (maya.Q.config_stem("qwen", Q4) + ".json")
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            old = self.d / (mantissa.Q.config_stem("qwen", Q4) + ".json")
             old.write_text(json.dumps({"args": ["--pack", str(pack)], "vision_off": v}))
             for vision in (v, None):
-                p = maya.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, self.d / "x.gguf", 65536,
+                p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, self.d / "x.gguf", 65536,
                                            self.d, self.d, vision, Q4, self.d / "y.gguf")
                 c = json.loads(p.read_text())
                 self.assertEqual((c.get("vision"), "--vision" in c["args"]), (vision, vision is not None))
@@ -219,17 +219,17 @@ class Vision(unittest.TestCase):
         src.parent.mkdir(parents=True)
         src.write_bytes(body)
         dst = self.d / "Qwen4-35B-A3B-UD-Q4_K_S" / "vision" / "mmproj-F16.gguf"
-        other = self.d / "maya-other.json"                # (another Qwen config, its model in another folder)
-        other.write_text(json.dumps({"exe": "/b/maya", "args": ["--pack", "/p"],
+        other = self.d / "mantissa-other.json"                # (another Qwen config, its model in another folder)
+        other.write_text(json.dumps({"exe": "/b/mantissa", "args": ["--pack", "/p"],
                                      "installer": {"family": "qwen", "model_dir": str(src.parent.parent)}}))
-        with patch.object(maya, "configs", lambda: [other]):
-            places = maya.qwen_places(self.d, "vision/mmproj-F16.gguf")
-            self.assertIsNone(maya.link_published(dst, len(body), "0" * 64, places))   # (another file: not linked)
+        with patch.object(mantissa, "configs", lambda: [other]):
+            places = mantissa.qwen_places(self.d, "vision/mmproj-F16.gguf")
+            self.assertIsNone(mantissa.link_published(dst, len(body), "0" * 64, places))   # (another file: not linked)
             self.assertFalse(dst.exists())
-            self.assertEqual(maya.link_published(dst, len(body), sha, places), src)
+            self.assertEqual(mantissa.link_published(dst, len(body), sha, places), src)
         self.assertTrue(dst.exists())
         self.assertTrue(os.path.samefile(src, dst))
-        self.assertIn("mmproj-F16.gguf", json.loads((dst.parent / maya.VERIFIED).read_text()))
+        self.assertIn("mmproj-F16.gguf", json.loads((dst.parent / mantissa.VERIFIED).read_text()))
 
 
 class Qwen4(unittest.TestCase):
@@ -238,7 +238,7 @@ class Qwen4(unittest.TestCase):
 
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())
-        self.patches = [patch.object(maya, n, lambda *a, **k: None) for n in ("say", "ok", "warn", "step")]
+        self.patches = [patch.object(mantissa, n, lambda *a, **k: None) for n in ("say", "ok", "warn", "step")]
         for p in self.patches:
             p.start()
 
@@ -249,12 +249,12 @@ class Qwen4(unittest.TestCase):
 
     def test_names_and_ids(self):
         self.assertEqual(Q.shown("qwen", Q4, 34.18), "Qwen4-35B-A3B · unsloth UD-Q4_K_S (34 GB)")
-        self.assertEqual(Q.config_stem("qwen", Q4), "maya-qwen4-35b")
+        self.assertEqual(Q.config_stem("qwen", Q4), "mantissa-qwen4-35b")
         for name in ("qwen4-35b", "Qwen4-35B-A3B", "qwen4-35b-a3b-ud-q4_k_s", "qwen4"):
             self.assertEqual(Q.resolve(name), ("qwen", Q4), name)
 
     def test_manifest_pinned(self):
-        m = maya.qwen_entry(Q4)
+        m = mantissa.qwen_entry(Q4)
         self.assertEqual((m["repo"], m["revision"], m["folder"]), ("unsloth/Qwen4-35B-A3B-GGUF", Q4_REV, "UD-Q4_K_S"))
         self.assertEqual(list(m["files"]), Q4_SHARDS)
         for name, sha in m["sha256"].items():
@@ -263,10 +263,10 @@ class Qwen4(unittest.TestCase):
         self.assertEqual(m["files"][Q4_SHARDS[1]], 11520258240)
         self.assertAlmostEqual(m["download_gb"], 34.18, delta=0.01)
         u = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/" + Q4_REV
-        self.assertEqual(maya.file_url(m, Q4_SHARDS[0]), f"{u}/UD-Q4_K_S/{Q4_SHARDS[0]}")
-        self.assertEqual(maya.qwen_dir(type("A", (), {"model_dir": None})(), self.d, {}, Q4),
+        self.assertEqual(mantissa.file_url(m, Q4_SHARDS[0]), f"{u}/UD-Q4_K_S/{Q4_SHARDS[0]}")
+        self.assertEqual(mantissa.qwen_dir(type("A", (), {"model_dir": None})(), self.d, {}, Q4),
                          self.d / "Qwen4-35B-A3B-UD-Q4_K_S")
-        v = maya.qwen_vision_model(Q4)
+        v = mantissa.qwen_vision_model(Q4)
         self.assertEqual((v["repo"], v["revision"], list(v["files"])),
                          ("unsloth/Qwen4-35B-A3B-GGUF", Q4_REV, ["mmproj-F16.gguf"]))
         self.assertEqual(v["sha256"]["mmproj-F16.gguf"],
@@ -275,10 +275,10 @@ class Qwen4(unittest.TestCase):
     def test_kv_resident(self):
         """An 8 GB GPU keeps 20480 cells a layer in VRAM (measured: 64K decodes as fast as 16K), a 16 GB one 40960;
         a context that fits needs none."""
-        self.assertEqual(maya.qwen4_kv_resident(65536, 8.0), 20480)
-        self.assertEqual(maya.qwen4_kv_resident(65536, 16.0), 40960)
-        self.assertIsNone(maya.qwen4_kv_resident(16384, 8.0))
-        self.assertIsNone(maya.qwen4_kv_resident(65536, 32.0))
+        self.assertEqual(mantissa.qwen4_kv_resident(65536, 8.0), 20480)
+        self.assertEqual(mantissa.qwen4_kv_resident(65536, 16.0), 40960)
+        self.assertIsNone(mantissa.qwen4_kv_resident(16384, 8.0))
+        self.assertIsNone(mantissa.qwen4_kv_resident(65536, 32.0))
 
     def test_config(self):
         """Its measured settings: windows of 2 with the MTP drafter, prompts in chunks of 2048, the n-gram table read
@@ -290,10 +290,10 @@ class Qwen4(unittest.TestCase):
         (pack / "mtp").mkdir()
         (pack / "mtp" / "dense.txt").write_text("x")
         a = type("A", (), dict(port=None, env=[], host=None, api_key=None))()
-        with patch.object(maya, "ROOT", self.d), patch.object(maya, "write_run_script", lambda *x: self.d / "run"):
-            p = maya.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / Q4_SHARDS[0], 65536, self.d, d,
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / Q4_SHARDS[0], 65536, self.d, d,
                                        None, Q4, d / Q4_SHARDS[1], 20480)
-        self.assertEqual(p.name, "maya-qwen4-35b.json")
+        self.assertEqual(p.name, "mantissa-qwen4-35b.json")
         c = json.loads(p.read_text())
         args = c["args"]
         val = lambda k: args[args.index(k) + 1]   # noqa: E731
@@ -310,8 +310,8 @@ class Qwen4(unittest.TestCase):
         self.assertEqual((c["installer"]["qwen_quant"], c["installer"]["quant"]), (Q4, "Qwen4-35B-A3B-UD-Q4_K_S"))
         self.assertEqual(Q.config_label(c), "Qwen4-35B-A3B · unsloth UD-Q4_K_S")
         # no --kv-resident when the context fits
-        with patch.object(maya, "ROOT", self.d), patch.object(maya, "write_run_script", lambda *x: self.d / "run"):
-            p = maya.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / Q4_SHARDS[0], 16384, self.d, d,
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / Q4_SHARDS[0], 16384, self.d, d,
                                        None, Q4, d / Q4_SHARDS[1])
         self.assertNotIn("--kv-resident", json.loads(p.read_text())["args"])
 

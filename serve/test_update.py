@@ -1,5 +1,5 @@
 """serve/test_update.py - About > Updates: the version compare, the release summary, which folders may update themselves,
-and the update itself (a fast-forward to the release's tag, then the server's exit for maya.py) - against a throwaway
+and the update itself (a fast-forward to the release's tag, then the server's exit for mantissa.py) - against a throwaway
 git "origin" with two releases, nothing from the network.
 
     python -m unittest serve.test_update -v
@@ -36,8 +36,8 @@ class Pieces(unittest.TestCase):
         self.assertIsNone(U.vtuple(None))
 
     def test_summary_is_the_first_sentence(self):
-        notes = "**Maya-L is out: the closest to FP8.**\nUpdate: `git pull`\n\n## What's new\n- a"
-        self.assertEqual(U.summary(notes), "Maya-L is out: the closest to FP8.")
+        notes = "**Qwen4 is out: the closest to FP8.**\nUpdate: `git pull`\n\n## What's new\n- a"
+        self.assertEqual(U.summary(notes), "Qwen4 is out: the closest to FP8.")
         self.assertEqual(U.summary("## What's new\n- only a list"), "- only a list")
 
     def test_newer(self):
@@ -58,7 +58,7 @@ class Pieces(unittest.TestCase):
             again.assert_not_called()
 
     def test_check_off(self):
-        with mock.patch.dict(os.environ, {"MAYA_UPDATE_CHECK": "0"}), \
+        with mock.patch.dict(os.environ, {"MANTISSA_UPDATE_CHECK": "0"}), \
                 mock.patch.object(U.urllib.request, "urlopen") as net:
             self.assertFalse(U.Updater("1.0.17").check(force=True)["enabled"])
             net.assert_not_called()
@@ -103,7 +103,7 @@ class Updating(unittest.TestCase):
             self.u.thread.join(60)
         return svc, ex
 
-    def test_update_moves_to_the_tag_and_ends_for_maya_py(self):
+    def test_update_moves_to_the_tag_and_ends_for_mantissa_py(self):
         info = self.u.info()
         self.assertTrue(info["can_update"], info["blocker"])
         svc, ex = self.run_update()
@@ -119,7 +119,7 @@ class Updating(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.u.start(self.svc())
 
-    def test_not_started_by_maya_sh(self):
+    def test_not_started_by_mantissa_sh(self):
         del os.environ[U.SUPERVISED]
         self.assertIn("setup.sh", self.u.info()["blocker"])
 

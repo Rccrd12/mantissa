@@ -1,6 +1,6 @@
 # A benchmark shaped like coding agents: `tools/agent_bench.py`
 
-`./maya.sh --bench` answers "how fast is one request on this PC": three short questions and two cold prompt reads,
+`./mantissa.sh --bench` answers "how fast is one request on this PC": three short questions and two cold prompt reads,
 one at a time. Coding agents load a server differently, and settings that only matter under that load (`--parallel`,
 the expert tiers, the batched decode, reading a prompt while others decode, keeping a system prompt for the next
 conversation) show nothing there. `tools/agent_bench.py` runs a scripted agent workload against a running server, so
@@ -29,7 +29,7 @@ max_tokens and every run writes the same number of tokens. The texts are slices 
 
 ## Running it
 
-Start the server the way you use it (`./maya.sh` with your config, `--parallel` as you run it), then:
+Start the server the way you use it (`./mantissa.sh` with your config, `--parallel` as you run it), then:
 
 ```
 python tools/agent_bench.py run --url http://127.0.0.1:8080 --clients 4 --label mine --out runs/mine-1.json
@@ -48,7 +48,7 @@ python tools/agent_bench.py compare runs/base-*.json runs/new-*.json
 `compare` prints each metric's mean and standard deviation over a label's runs and marks a difference larger than
 twice its standard error with `*`. A difference without the mark is within the runs' own spread.
 
-It works against any OpenAI-compatible server (the requests are streamed and timed by the client). A Maya server adds
+It works against any OpenAI-compatible server (the requests are streamed and timed by the client). A Mantissa server adds
 its own figures from `GET /metrics`.
 
 ## What it reports
@@ -63,8 +63,8 @@ Over the window from `--warmup` to `--duration` (a request counts when it ends i
 | `latency_median`, `latency_p90` | a turn from its send to its last token |
 | `ttft_median`, `ttft_p90` | a turn's time to its first token: the read of its new text and any wait behind other reads |
 | `decode <n>K+` | the decode median by the request's context length |
-| `read <n>+` | prompt reads by their number of new tokens (not reused from the server's cache): new tokens per second of read time - the server's own read time when it sends `timings` (Maya, llama.cpp's server), else the time to the first token |
-| `vram_hit_per_request`, `vram_hit`, `ram_fetch`, `promo` | Maya with experts in RAM: the routed experts found in VRAM per request (median), and the tiers' readings over the run (VRAM hit, RAM-tier experts fetched over PCIe a token, promotions a token) |
+| `read <n>+` | prompt reads by their number of new tokens (not reused from the server's cache): new tokens per second of read time - the server's own read time when it sends `timings` (Mantissa, llama.cpp's server), else the time to the first token |
+| `vram_hit_per_request`, `vram_hit`, `ram_fetch`, `promo` | Mantissa with experts in RAM: the routed experts found in VRAM per request (median), and the tiers' readings over the run (VRAM hit, RAM-tier experts fetched over PCIe a token, promotions a token) |
 
 The run's JSON keeps every request's times, sizes and the server's records, for anything the summary does not show.
 

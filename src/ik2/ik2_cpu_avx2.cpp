@@ -1,4 +1,4 @@
-// src/ik2/ik2_cpu_avx2.cpp - maya-ik2's CPU lane kernels for CPUs with AVX2 + FMA + F16C but no AVX-512 (Intel
+// src/ik2/ik2_cpu_avx2.cpp - mantissa-ik2's CPU lane kernels for CPUs with AVX2 + FMA + F16C but no AVX-512 (Intel
 // Core Ultra / Arrow Lake, Alder Lake and later client CPUs, Zen 2/3), and for MSVC builds, which cannot use the
 // GCC-only target attributes of ik2_cpu.cpp's AVX-512 kernels.  This file alone is compiled with AVX2 enabled
 // (/arch:AVX2, -mavx2 -mfma -mf16c), and ik2_cpu.cpp calls it only after checking the CPU at run time.

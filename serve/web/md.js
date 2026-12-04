@@ -167,7 +167,7 @@ export function onCodeClick(e) {
     b.setAttribute("aria-pressed", String(block.classList.contains("is-wrapped")));
   } else if (b.hasAttribute("data-code-download")) {
     const ext = CODE_EXT[lang.toLowerCase()] || (isHtmlCode(lang, code) ? "html" : "txt");
-    download(ext === "Dockerfile" ? ext : `maya-code.${ext}`, code);
+    download(ext === "Dockerfile" ? ext : `mantissa-code.${ext}`, code);
   } else if (b.hasAttribute("data-code-preview")) previewHtml(code);
 }
 // an HTML answer in a sandboxed frame: scripts run, but cut off from this page (no same-origin, no storage)

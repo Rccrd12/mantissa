@@ -23,27 +23,59 @@ export function ago(s) {
 export const timeStr = (t) => new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
 export const rate = (mb) => (mb == null ? "–" : mb >= 1000 ? `${fmt(mb / 1024, 1)} GB/s` : `${fmt(mb, mb < 10 ? 1 : 0)} MB/s`);
 
-// settings in localStorage ("maya.<key>", JSON); the names of releases before Mantissa ("strata.<key>") are still read
+// settings in localStorage ("mantissa.<key>", JSON); the names from before the rename to Mantissa ("maya.<key>",
+// "strata.<key>") are still read
+export const OLD_PREFIXES = ["maya.", "strata."];
 export const store = {
   get(k, d) {
     try {
-      let v = localStorage.getItem("maya." + k);
-      if (v === null) v = localStorage.getItem("strata." + k);
+      let v = localStorage.getItem("mantissa." + k);
+      for (const p of OLD_PREFIXES) if (v === null) v = localStorage.getItem(p + k);
       return v === null ? d : JSON.parse(v);
     } catch (e) { return d; }
   },
-  set(k, v) { try { localStorage.setItem("maya." + k, JSON.stringify(v)); } catch (e) { /* private mode: in memory only */ } },
+  set(k, v) { try { localStorage.setItem("mantissa." + k, JSON.stringify(v)); } catch (e) { /* private mode: in memory only */ } },
 };
 
 // the chats' store (IndexedDB: no 5 MB cap, pictures and attached files kept, so a reopened chat sends exactly what it
 // sent before)
+// (a browser that kept its chats before the rename has them in the "maya" store: copied over the first time, the old
+// store left as it is)
+const OLD_DB = "maya";
+function oldChats() {
+  return new Promise((ok) => {
+    try {
+      const r = indexedDB.open(OLD_DB, 1);
+      r.onupgradeneeded = (e) => e.target.transaction.abort();   // (no old store: none is made)
+      r.onerror = () => ok([]);
+      r.onsuccess = () => {
+        const d = r.result;
+        try {
+          const req = d.transaction("chats", "readonly").objectStore("chats").getAll();
+          req.onsuccess = () => { d.close(); ok(req.result || []); };
+          req.onerror = () => { d.close(); ok([]); };
+        } catch (e) { d.close(); ok([]); }
+      };
+    } catch (e) { ok([]); }
+  });
+}
 export const db = (() => {
   let opening = null;
   const open = () => opening || (opening = new Promise((ok, bad) => {
     try {
-      const r = indexedDB.open("maya", 1);
-      r.onupgradeneeded = () => r.result.createObjectStore("chats", {keyPath: "id"});
-      r.onsuccess = () => ok(r.result);
+      let fresh = false;
+      const r = indexedDB.open("mantissa", 1);
+      r.onupgradeneeded = () => { fresh = true; r.result.createObjectStore("chats", {keyPath: "id"}); };
+      r.onsuccess = () => {
+        const d = r.result;
+        if (!fresh) return ok(d);
+        oldChats().then((old) => {
+          if (!old.length) return ok(d);
+          const t = d.transaction("chats", "readwrite");
+          for (const c of old) t.objectStore("chats").put(c);
+          t.oncomplete = t.onerror = t.onabort = () => ok(d);
+        });
+      };
       r.onerror = () => bad(r.error);
     } catch (e) { bad(e); }
   }));

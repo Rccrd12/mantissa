@@ -1,4 +1,4 @@
-// src/ik2/ik2_main.cu - maya-ik2: Inkling 2 (thinkingmachines/Inkling-2-Small, 594B / ~17B active) on one or two
+// src/ik2/ik2_main.cu - mantissa-ik2: Inkling 2 (thinkingmachines/Inkling-2-Small, 594B / ~17B active) on one or two
 // GPUs, from an `inkling2` GGUF in llama.cpp PR #32187's layout (docs/INKLING2.md; unsloth/Inkling-2-Small-GGUF's
 // files: NVFP4, IQ3_XXS / IQ4_XS and Q*_K experts).
 //
@@ -14,10 +14,10 @@
 //     than its copy.  Two GPUs (--gpus 2): IK2_EP=1 deals each layer's experts to both (expert parallel - each with its
 //     own cache and PCIe link), else the layers are split between them.
 //
-//   maya-ik2 --model FIRST-SHARD.gguf --serve [--max-context 262144] [--cache-gb 60] [--gpus 1] [--threads 8]
+//   mantissa-ik2 --model FIRST-SHARD.gguf --serve [--max-context 262144] [--cache-gb 60] [--gpus 1] [--threads 8]
 //            [--eos a,b]
-//   maya-ik2 --model FIRST-SHARD.gguf --tokens 1,2,3|@FILE [--gen N] [--chunk 2048] [--dump DIR]
-// --serve: Maya's engine protocol on stdin / stdout (serve/server.py's StrataEngine: INFO / READY, GEN, PP, T, DONE,
+//   mantissa-ik2 --model FIRST-SHARD.gguf --tokens 1,2,3|@FILE [--gen N] [--chunk 2048] [--dump DIR]
+// --serve: Mantissa's engine protocol on stdin / stdout (serve/server.py's StrataEngine: INFO / READY, GEN, PP, T, DONE,
 // STOP); --serve-ik2 the older @-line one.  --dump: each layer's output (blk.L.out) and the log-probabilities of every
 // prompt position, F32 raw files ([T][C], [T][n_vocab]) - what tools/ik2_compare.py holds against ref/inkling2.py's
 // seams.  Settings (IK2_*): docs/SETTINGS.md.
@@ -26,6 +26,7 @@
 #include "ik2_draft.hpp"
 #include "ik2_kernels.cuh"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/platform/env_alias.hpp"   // (a MAYA_X setting from before the rename counts as MANTISSA_X)
 
 #include <cublas_v2.h>
 #include <cuda.h>   // (the driver API: Vmm below)
@@ -127,7 +128,7 @@ namespace k = ik2::k;
     do {                                                                                                   \
         cudaError_t e_ = (x);                                                                              \
         if (e_ != cudaSuccess) {                                                                           \
-            std::fprintf(stderr, "maya-ik2: %s: %s (%s:%d)\n", #x, cudaGetErrorString(e_), __FILE__, __LINE__); \
+            std::fprintf(stderr, "mantissa-ik2: %s: %s (%s:%d)\n", #x, cudaGetErrorString(e_), __FILE__, __LINE__); \
             fatal_exit();                                                                                  \
         }                                                                                                  \
     } while (0)
@@ -135,13 +136,13 @@ namespace k = ik2::k;
     do {                                                                                                   \
         cublasStatus_t e_ = (x);                                                                           \
         if (e_ != CUBLAS_STATUS_SUCCESS) {                                                                 \
-            std::fprintf(stderr, "maya-ik2: %s: cuBLAS status %d (line %d)\n", #x, (int) e_, __LINE__);    \
+            std::fprintf(stderr, "mantissa-ik2: %s: cuBLAS status %d (line %d)\n", #x, (int) e_, __LINE__);    \
             fatal_exit();                                                                                  \
         }                                                                                                  \
     } while (0)
 
 [[noreturn]] void die(const std::string& m) {
-    std::fprintf(stderr, "maya-ik2: %s\n", m.c_str());
+    std::fprintf(stderr, "mantissa-ik2: %s\n", m.c_str());
     fatal_exit();
 }
 
@@ -151,11 +152,11 @@ std::string fmt_gib(size_t b) {
     return m;
 }
 std::string g_fit_hint;   // the start's note when the experts did not fit, for the late check
-bool g_serve_note = false;   // --serve (Maya's protocol): notes also as NOTE lines, which serve/server.py prints
+bool g_serve_note = false;   // --serve (Mantissa's protocol): notes also as NOTE lines, which serve/server.py prints
 // a line for the log, and under --serve the same as a NOTE (the server relays NOTE, INFO and VRAM lines only)
 void note(const std::string& m) {
     std::printf("%s\n", m.c_str());
-    if (g_serve_note) std::printf("NOTE maya-ik2: %s\n", m.c_str());
+    if (g_serve_note) std::printf("NOTE mantissa-ik2: %s\n", m.c_str());
     std::fflush(stdout);
 }
 
@@ -1879,7 +1880,7 @@ void conv_rec(Layer& Ly, int which, const float* x, const float* hist, int T, in
     CU(cudaMemcpyAsync(Ly.rec_x[which], x, (size_t) T * Cc * 4, cudaMemcpyDeviceToDevice, g_s));
 }
 
-// The pictures of the request running (GENI): the image encoder's rows (maya-vision's SVE1 records, [n][C] F32), each
+// The pictures of the request running (GENI): the image encoder's rows (mantissa-vision's SVE1 records, [n][C] F32), each
 // in place of one image token of the prompt - the model reads them as they are, without the embedding's norm.
 struct Pictures {
     std::vector<float> rows;
@@ -3969,14 +3970,14 @@ void kv_shrink_to(int rows) {
 }
 
 // ---- the on-demand image encoder (serve/server.py's Vision with lend / reclaim)
-// maya-vision runs on the GPU only while it reads a request's pictures.  Before it starts (VLEND) the expert cache gives
-// the driver what the encoder needs beyond what the GPU has free - MAYA_GLM_VISION_LEND_MB, what the server measured,
+// mantissa-vision runs on the GPU only while it reads a request's pictures.  Before it starts (VLEND) the expert cache gives
+// the driver what the encoder needs beyond what the GPU has free - MANTISSA_VISION_LEND_MB, what the server measured,
 // and kVisMargin beside it - and does not grow while it runs; once it has ended (VRECLAIM) the cache takes those chunks
 // again.  The experts in the chunks given are dropped, as the follower's own shrink drops them: the next tokens read
 // them again.  Only with the follower (IK2_VRAM_FOLLOW: chunks that can be given back): without it INFO says
 // vision_lend=0 and the server keeps the encoder on the CPU.  On an 8 GB laptop the encoder on the CPU took ~80 s a
 // screenshot; Lumo's agent reads one after each browser step.
-int64_t g_vis_need = 0;     // MAYA_GLM_VISION_LEND_MB: the encoder's bytes (0: no on-demand encoder)
+int64_t g_vis_need = 0;     // MANTISSA_VISION_LEND_MB: the encoder's bytes (0: no on-demand encoder)
 bool g_vis_lent = false;    // between VLEND and VRECLAIM: the cache does not grow
 int64_t g_vis_given = 0;    // what VLEND gave back and VRECLAIM has not taken again yet
 constexpr int64_t kVisMargin = (int64_t) 128 << 20;   // VRAM left free beside the encoder
@@ -4009,7 +4010,7 @@ std::string vision_lend_cmd(bool lend) {
             return m;
         }
         g_vis_lent = true;
-        std::fprintf(stderr, "maya-ik2: the image encoder gets %.2f GB of VRAM: %.2f GB free, %.2f GB from the expert "
+        std::fprintf(stderr, "mantissa-ik2: the image encoder gets %.2f GB of VRAM: %.2f GB free, %.2f GB from the expert "
                              "cache (%.0f ms; taken again when it ends)\n",
                      (double) g_vis_need / 1073741824.0, (double) std::max<int64_t>(0, free_b - kVisMargin) / 1073741824.0,
                      (double) given / 1073741824.0, ms);
@@ -4024,7 +4025,7 @@ std::string vision_lend_cmd(bool lend) {
     if (taken < 0) g_vis_given = 0;   // (every pool at its load size again: nothing is owed)
     else g_vis_given = std::max<int64_t>(0, g_vis_given - taken);
     if (taken > 0)
-        std::fprintf(stderr, "maya-ik2: the expert cache took back %lld MiB from the image encoder (%.0f ms)\n",
+        std::fprintf(stderr, "mantissa-ik2: the expert cache took back %lld MiB from the image encoder (%.0f ms)\n",
                      (long long) (taken >> 20), ms);
     if (g_vis_given > kFollowSlack) return "ERR the image encoder's memory is not free yet";
     g_vis_given = 0;   // (the rest: the follower takes it before a request, as any free memory)
@@ -6402,7 +6403,7 @@ int main(int argc, char** argv) {
     if (const char* bm = std::getenv("IK2_BALLAST_MIB"); bm && std::atoll(bm) > 0) {
         void* ballast = nullptr;
         if (cudaMalloc(&ballast, (size_t) std::atoll(bm) << 20) != cudaSuccess) {
-            std::fprintf(stderr, "maya-ik2: IK2_BALLAST_MIB=%s: not that much VRAM\n", bm);
+            std::fprintf(stderr, "mantissa-ik2: IK2_BALLAST_MIB=%s: not that much VRAM\n", bm);
             return 1;
         }
         std::printf("IK2_BALLAST_MIB: %s MiB of GPU 0 taken for the run\n", bm);
@@ -6410,8 +6411,8 @@ int main(int argc, char** argv) {
     std::string model, toks, dump, draft_path;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     int kv_chunk = 0;   // (the tokens a chunk the sliding layers' KV rings hold beside their window: chunk, or a lent one)
-    bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
-    std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
+    bool serve = false, serve_mantissa = true;   // (--serve: Mantissa's engine protocol; --serve-ik2: the @-line one)
+    std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Mantissa's protocol)
     double cache_gb = 60;
     bool chunk_set = false, threads_set = false;   // (given on the command line: plug and play leaves them alone)
     int image_token = 200054;   // --image-token: Inkling 2's <|unused_200054|>, the template's placeholder of a picture
@@ -6443,7 +6444,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--draft") draft_path = next();
         else if (a == "--serve") serve = true;
-        else if (a == "--serve-ik2") serve = true, serve_maya = false;
+        else if (a == "--serve-ik2") serve = true, serve_mantissa = false;
         else if (a == "--eos") {
             const std::string v = next();
             for (const char* p = v.c_str(); *p;) {
@@ -6477,9 +6478,9 @@ int main(int argc, char** argv) {
         g_trace = std::fopen(getenv("IK2_TRACE"), "wb");
         if (!g_trace) die(std::string("cannot write ") + getenv("IK2_TRACE"));
     }
-    g_serve_note = serve && serve_maya;
+    g_serve_note = serve && serve_mantissa;
     if (model.empty() || (toks.empty() && !serve))
-        die("usage: maya-ik2 --model FIRST.gguf (--tokens 1,2,3 [--gen N] | --serve) [--chunk 2048] [--ctx N] ...");
+        die("usage: mantissa-ik2 --model FIRST.gguf (--tokens 1,2,3 [--gen N] | --serve) [--chunk 2048] [--ctx N] ...");
     std::vector<int> prompt;
     for (const char* p = toks.c_str(); *p;) {
         prompt.push_back(std::atoi(p));
@@ -6697,7 +6698,7 @@ int main(int argc, char** argv) {
             else if (v == "fp8" || v == "e4m3") g_kv_fp8 = true;
         }
     }
-    std::printf("maya-ik2: %d layers (%d sliding), %d experts (%d a token), width %d, vocab %d; %zu shards\n",
+    std::printf("mantissa-ik2: %d layers (%d sliding), %d experts (%d a token), width %d, vocab %d; %zu shards\n",
                 c.n_layer, n_sliding, c.E, c.K, c.C, c.n_vocab, S.files.size());
     if (c.n_pass > 1) {
         std::printf("looped: layers %d .. %d run %d times - %d layer visits a token; message gates of rank %d\n", c.core0,
@@ -7453,7 +7454,7 @@ int main(int argc, char** argv) {
             reg_th.join();   // (the layers read last are still registering)
             t_pin = now() - tp0;
             if (reg_fail > 0)
-                std::fprintf(stderr, "maya-ik2: warning: cudaHostRegister failed on %d layers (running pageable)\n",
+                std::fprintf(stderr, "mantissa-ik2: warning: cudaHostRegister failed on %d layers (running pageable)\n",
                              reg_fail);
         }
         if (use_mmap_reg) {
@@ -7683,7 +7684,7 @@ int main(int argc, char** argv) {
         g_follow = want && can;
         EC.follow = g_follow;
         if (getenv("IK2_FOLLOW_FREE_MIB")) g_follow_free = (int64_t) std::max(0, atoi(getenv("IK2_FOLLOW_FREE_MIB"))) << 20;
-        if (const char* v = getenv("MAYA_GLM_VISION_LEND_MB"))   // (the on-demand image encoder's need: vision_lend_cmd)
+        if (const char* v = getenv("MANTISSA_VISION_LEND_MB"))   // (the on-demand image encoder's need: vision_lend_cmd)
             g_vis_need = (int64_t) std::max(0LL, std::atoll(v)) << 20;
         if (fe && std::atoi(fe) && !can)
             note("IK2_VRAM_FOLLOW: off (it needs NVML, one GPU and one sequence, and CUDA's virtual memory management)");
@@ -7902,8 +7903,8 @@ int main(int argc, char** argv) {
         return v;
     };
 
-    if (serve && serve_maya && g_parallel > 1) {
-        // Multi-slot continuous batching server (--serve --parallel N): speaks Maya's multi protocol
+    if (serve && serve_mantissa && g_parallel > 1) {
+        // Multi-slot continuous batching server (--serve --parallel N): speaks Mantissa's multi protocol
         // ("READY <ctx> stop multi=<N>", GEN/GENI with rid=<id>, PP/T/DONE/ERR with <rid>, STOP <rid>, STOP, QUIT).
         // Global visits share a paged KV pool (g_kv_total_pages x 256 positions); sliding visits and conv histories
         // live per slot [0 .. g_parallel - 1].
@@ -8072,7 +8073,7 @@ int main(int argc, char** argv) {
         CU(cudaStreamSynchronize(g_s));
         std::printf("READY %d stop multi=%d\n", ctx, g_parallel);
         std::fflush(stdout);
-        std::fprintf(stderr, "maya-ik2 serve_multi: parallel=%d, paged global KV=%d pages x %d tokens\n",
+        std::fprintf(stderr, "mantissa-ik2 serve_multi: parallel=%d, paged global KV=%d pages x %d tokens\n",
                      g_parallel, g_kv_total_pages, k::kKvPageSize);
 
         static std::mutex m_in;
@@ -8545,7 +8546,7 @@ int main(int argc, char** argv) {
                 for (Req* rp : dec) {
                     const int P = (int) slots[rp->slot].hist.size();
                     if (!ensure_slot_pages(rp->slot, P)) {
-                        std::printf("NOTE maya-ik2: rid %d stopped early: paged KV pool full (%d pages)\n",
+                        std::printf("NOTE mantissa-ik2: rid %d stopped early: paged KV pool full (%d pages)\n",
                                     rp->rid, g_kv_total_pages);
                         std::fflush(stdout);
                         finish_req(*rp, "length");
@@ -9024,7 +9025,7 @@ int main(int argc, char** argv) {
 #ifdef SIGUSR1
         std::signal(SIGUSR1, on_usr1);
 #endif
-        // Maya's protocol (serve/server.py's StrataEngine): "GEN <max_new> [key=value ...] <ids>" in; "PP ..." per
+        // Mantissa's protocol (serve/server.py's StrataEngine): "GEN <max_new> [key=value ...] <ids>" in; "PP ..." per
         // prompt pass, "T <id>" per token and "DONE <generated> <prompt> <prompt_ms> <decode_ms> <stop|length|cancel>
         // 0 0 <reused>" out; "STOP" mid-request ends it at the next token (or between the prompt's passes), "QUIT"
         // ends the engine.  The tokens a request ends at: --eos, else the GGUF's eos and <|endoftext|>.
@@ -9033,7 +9034,7 @@ int main(int argc, char** argv) {
             eos_ids.push_back(199999);   // (Inkling 2's <|endoftext|>)
         }
         vram_follow(false);   // (the room the first request's own buffers need, before they are made)
-        if (serve_maya) {
+        if (serve_mantissa) {
             std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d vision_lend=%lld\n",
                         g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0, (long long) vision_lend_bytes());
             std::printf("READY %d stop\n", ctx);
@@ -9092,7 +9093,7 @@ int main(int argc, char** argv) {
             }
             // VLEND / VRECLAIM (between requests): the on-demand image encoder is about to start on this GPU, or has
             // ended (vision_lend_cmd)
-            if (serve_maya && (cmd == "VLEND" || cmd == "VRECLAIM")) {
+            if (serve_mantissa && (cmd == "VLEND" || cmd == "VRECLAIM")) {
                 std::printf("%s\n", vision_lend_cmd(cmd == "VLEND").c_str());
                 std::fflush(stdout);
                 continue;
@@ -9100,15 +9101,15 @@ int main(int argc, char** argv) {
             // GENI: GEN with the request's pictures - "GENI <max_new> [key=value ...] <pictures file> <ids>", the file
             // the image encoder's rows (SVE1 records back to back), one row an image token of the ids in order
             const bool geni = cmd == "GENI";
-            if (cmd != "GEN" && !geni) {   // (Maya's PAUSE / WRAP and the like: not offered in READY, so not sent)
-                if (!serve_maya) {
+            if (cmd != "GEN" && !geni) {   // (Mantissa's PAUSE / WRAP and the like: not offered in READY, so not sent)
+                if (!serve_mantissa) {
                     std::printf("@END error unknown_command 0 0 0 0\n");
                     std::fflush(stdout);
                 }
                 continue;
             }
             std::vector<int> stops;
-            if (serve_maya) {
+            if (serve_mantissa) {
                 in >> max_new;
                 std::string w;
                 while (in >> w) {
@@ -9133,7 +9134,7 @@ int main(int argc, char** argv) {
             }
             const std::vector<int> ids = parse_ints(ids_s);
             if (ids.empty() || (int) ids.size() + max_new > ctx) {
-                if (serve_maya)
+                if (serve_mantissa)
                     std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0\n",
                                 ids.empty() ? "an empty prompt" :
                                     ("the prompt and max_tokens pass the context (" + std::to_string(ctx) + ")").c_str(),
@@ -9255,7 +9256,7 @@ int main(int argc, char** argv) {
                         forward_prefill_sup(M, ids.data() + p0, n, (int) p0, sub_chunk,
                                             last_c ? OutMode::kLogits : OutMode::kNone, lo, nullptr, t_exp);
                         if (last_c) last = std::move(lo);
-                        if (serve_maya) {   // (read, total, ms, tok/s, reused)
+                        if (serve_mantissa) {   // (read, total, ms, tok/s, reused)
                             const double ms = (now() - t0) * 1e3;
                             std::printf("PP %zu %zu %.0f %.1f %d\n", p0 + n, ids.size(), ms,
                                         (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L);
@@ -9326,7 +9327,7 @@ int main(int argc, char** argv) {
                             ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, (int) p0);
                             if (last_c) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
                         }
-                        if (serve_maya && ids.size() - L > (size_t)chunk) {
+                        if (serve_mantissa && ids.size() - L > (size_t)chunk) {
                             const double ms = (now() - t0) * 1e3;
                             std::printf("PP %zu %zu %.0f %.1f %d\n", p0 + n, ids.size(), ms,
                                         (p0 + n - L) / std::max(1e-3, ms / 1e3), cached);
@@ -9338,7 +9339,7 @@ int main(int argc, char** argv) {
             }
             if (cancelled) {
                 reset();
-                if (serve_maya) std::printf("DONE 0 %zu %.1f 0 cancel 0 0 %d\n", ids.size(), (now() - t0) * 1e3, cached);
+                if (serve_mantissa) std::printf("DONE 0 %zu %.1f 0 cancel 0 0 %d\n", ids.size(), (now() - t0) * 1e3, cached);
                 else std::printf("@END cancelled %zu %d %.3f %.3f\n", ids.size(), cached, now() - t0, 0.0);
                 std::fflush(stdout);
                 busy = false;
@@ -9440,7 +9441,7 @@ int main(int argc, char** argv) {
                     vram_follow(false), follow_at = n_out + 32;
                     slow.check(n_out);
                 }
-                std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", tok);
+                std::printf(serve_mantissa ? "T %d\n" : "@TOK %d\n", tok);
                 std::fflush(stdout);
                 if (std::find(stops.begin(), stops.end(), tok) != stops.end()) {
                     reason = "stop";
@@ -9460,7 +9461,7 @@ int main(int argc, char** argv) {
                             break;
                         }
                         for (int j = 0; j < n - 1; ++j) {
-                            std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
+                            std::printf(serve_mantissa ? "T %d\n" : "@TOK %d\n", next[j]);
                             hist.push_back(next[j]);
                         }
                         std::fflush(stdout);
@@ -9486,7 +9487,7 @@ int main(int argc, char** argv) {
                     sctl.took_spec(B, (int) next.size() - 1, now() - ts);
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
-                        std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
+                        std::printf(serve_mantissa ? "T %d\n" : "@TOK %d\n", next[j]);
                         hist.push_back(next[j]);
                     }
                     std::fflush(stdout);
@@ -9533,7 +9534,7 @@ int main(int argc, char** argv) {
                              (unsigned long long) sctl.drafted, (unsigned long long) sctl.plain);
             vram_log("done");
             vram_follow_settled();
-            if (serve_maya)
+            if (serve_mantissa)
                 std::printf("DONE %d %zu %.1f %.1f %s %d %d %d\n", n_out, ids.size(), (t1 - t0) * 1e3,
                             (now() - t1) * 1e3, std::strcmp(reason, "cancelled") == 0 ? "cancel" : reason,
                             suffix_stats.accepted, suffix_stats.offered, cached);

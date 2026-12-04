@@ -1,11 +1,11 @@
-"""MAYA_PROMPT_MEMO (#813): prompt preparation by increment gives exactly the token ids the whole-way preparation does.
+"""MANTISSA_PROMPT_MEMO (#813): prompt preparation by increment gives exactly the token ids the whole-way preparation does.
 
 The Qwen chat template with a tokenizer carrying its own special literals: multi-turn agent histories (appends, an edit in the middle, a literal quoted in a message appearing
 and going, tool calls and results, <think> blocks, non-ASCII, segments long enough for the tokenizer's segment cache,
 re-sent and branched histories), each prompt prepared with the memo on and off - the ids must be equal.  Also
 LiteralMemo == mark_literals, join_ids_memo == ','.join and the loop guard's _gist by text == _gist.
 
-A real pack tokenizer runs the same histories too when MAYA_TEST_TOKENIZERS names its folder(s) (os.pathsep between
+A real pack tokenizer runs the same histories too when MANTISSA_TEST_TOKENIZERS names its folder(s) (os.pathsep between
 them; the template is picked from its tokenizer.json's `pre`).
 
     python -m unittest serve.test_prompt_memo
@@ -164,12 +164,12 @@ def fuzz_histories(rng: random.Random, lits: list[str], n: int):
 
 class _MemoEnv:
     def setUp(self):
-        self.saved = os.environ.pop("MAYA_PROMPT_MEMO", None)
+        self.saved = os.environ.pop("MANTISSA_PROMPT_MEMO", None)
 
     def tearDown(self):
-        os.environ.pop("MAYA_PROMPT_MEMO", None)
+        os.environ.pop("MANTISSA_PROMPT_MEMO", None)
         if self.saved is not None:
-            os.environ["MAYA_PROMPT_MEMO"] = self.saved
+            os.environ["MANTISSA_PROMPT_MEMO"] = self.saved
 
 
 def service(name: str, tok=None, template: Path | None = None) -> Service:
@@ -185,13 +185,13 @@ def ids_both(svc: Service, messages, tools, mode: str = "1"):
     req = {"messages": copy.deepcopy(messages)}
     if tools:
         req["tools"] = copy.deepcopy(tools)
-    os.environ["MAYA_PROMPT_MEMO"] = "0"                  # (the whole way: off; unset is on since v1.1.55)
+    os.environ["MANTISSA_PROMPT_MEMO"] = "0"                  # (the whole way: off; unset is on since v1.1.55)
     m, t, kw = openai_to_messages(copy.deepcopy(req))
     full = svc.render_ids(m, t, kw)
-    os.environ["MAYA_PROMPT_MEMO"] = mode
+    os.environ["MANTISSA_PROMPT_MEMO"] = mode
     m, t, kw = openai_to_messages(copy.deepcopy(req))
     memo = svc.render_ids(m, t, kw)
-    os.environ.pop("MAYA_PROMPT_MEMO", None)
+    os.environ.pop("MANTISSA_PROMPT_MEMO", None)
     return full, memo
 
 
@@ -228,7 +228,7 @@ class SameIds(_MemoEnv, unittest.TestCase):
 
     def test_off_with_0_the_memo_is_never_built(self):
         svc = service("qwen")
-        os.environ["MAYA_PROMPT_MEMO"] = "0"
+        os.environ["MANTISSA_PROMPT_MEMO"] = "0"
         req = {"messages": [{"role": "user", "content": "hi <|im_start|> there"}]}
         m, t, kw = openai_to_messages(req)
         svc.render_ids(m, t, kw)
@@ -237,30 +237,30 @@ class SameIds(_MemoEnv, unittest.TestCase):
 
     def test_on_by_default(self):
         from serve.server import prompt_memo_on
-        os.environ.pop("MAYA_PROMPT_MEMO", None)
+        os.environ.pop("MANTISSA_PROMPT_MEMO", None)
         self.assertTrue(prompt_memo_on())
-        os.environ["MAYA_PROMPT_MEMO"] = "0"
+        os.environ["MANTISSA_PROMPT_MEMO"] = "0"
         self.assertFalse(prompt_memo_on())
 
     def test_a_suffix_takes_the_whole_way(self):
         svc = service("qwen")
-        os.environ["MAYA_PROMPT_MEMO"] = "1"
+        os.environ["MANTISSA_PROMPT_MEMO"] = "1"
         m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "hi"}]})
         a = svc.render_ids(m, t, kw, suffix="<tool_call>")
-        os.environ["MAYA_PROMPT_MEMO"] = "0"
+        os.environ["MANTISSA_PROMPT_MEMO"] = "0"
         m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(a, svc.render_ids(m, t, kw, suffix="<tool_call>"))
 
 
-@unittest.skipUnless(os.environ.get("MAYA_TEST_TOKENIZERS"), "MAYA_TEST_TOKENIZERS names no pack tokenizer")
+@unittest.skipUnless(os.environ.get("MANTISSA_TEST_TOKENIZERS"), "MANTISSA_TEST_TOKENIZERS names no pack tokenizer")
 class SameIdsRealTokenizers(SameIds):
-    """The same histories with real packs' tokenizers (MAYA_TEST_TOKENIZERS=<pack>/tokenizer[<os.pathsep>...]): the
+    """The same histories with real packs' tokenizers (MANTISSA_TEST_TOKENIZERS=<pack>/tokenizer[<os.pathsep>...]): the
     templates of the tokenizer's family, and the one the server renders that pack with (serve/server.py
     chat_template_path)."""
     def test_real(self):
         from serve.server import chat_template_path
         by_pre = {"qwen35": ["qwen"], "qwen4": ["qwen"]}
-        for d in os.environ["MAYA_TEST_TOKENIZERS"].split(os.pathsep):
+        for d in os.environ["MANTISSA_TEST_TOKENIZERS"].split(os.pathsep):
             tok = Tokenizer.from_dir(d)
             names = by_pre.get(tok.pre, [])
             for name in names:
@@ -323,7 +323,7 @@ class GistByText(_MemoEnv, unittest.TestCase):
     def test_the_same(self):
         samples = ["bytes received: 12 ok", "日本語 99 🚀 x", "", "  \t42\n", "a" * 5000 + "7"]
         want = [loop_guard._gist(s) for s in samples]
-        os.environ["MAYA_PROMPT_MEMO"] = "1"
+        os.environ["MANTISSA_PROMPT_MEMO"] = "1"
         self.assertEqual([loop_guard._gist(s) for s in samples], want)
         self.assertEqual([loop_guard._gist(s) for s in samples], want)
 

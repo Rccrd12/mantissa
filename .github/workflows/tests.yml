@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      # a venv, as installs run: maya.py started from a system Python hands itself to ./maya.sh (os.execve)
+      # a venv, as installs run: mantissa.py started from a system Python hands itself to ./mantissa.sh (os.execve)
       - name: Python packages
         run: |
           python -m venv "$RUNNER_TEMP/venv"

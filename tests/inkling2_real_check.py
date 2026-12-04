@@ -2,7 +2,7 @@
 checkpoint: the same text through both, their log-probabilities compared, and a greedy answer to a chat prompt.
 
     PYTHONPATH=<transformers main>:<llama.cpp>/gguf-py python tests/inkling2_real_check.py \
-        --src ~/Models/Inkling-2-Small --gguf ~/Models/Inkling-2-Small/maya-bf16-00001-of-00009.gguf \
+        --src ~/Models/Inkling-2-Small --gguf ~/Models/Inkling-2-Small/mantissa-bf16-00001-of-00009.gguf \
         [--tokens 256] [--answer 24] [--gpu 0] [--skip-ref]
 
 transformers' side: its own decoder layers (models/inkling2), one at a time on the GPU in fp32, every dense weight

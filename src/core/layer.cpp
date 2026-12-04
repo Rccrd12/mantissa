@@ -501,9 +501,9 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     p.slots = p.pages;
     p.pooled_rows = max_cells / s.idx_block + 2;
     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
-    // A/B only: MAYA_KV_RING_OFF keeps the drafter fully resident, MAYA_KV_MAIN_OFF the main layers
-    static const bool ring_off = std::getenv("MAYA_KV_RING_OFF") != nullptr;
-    static const bool main_off = std::getenv("MAYA_KV_MAIN_OFF") != nullptr;
+    // A/B only: MANTISSA_KV_RING_OFF keeps the drafter fully resident, MANTISSA_KV_MAIN_OFF the main layers
+    static const bool ring_off = std::getenv("MANTISSA_KV_RING_OFF") != nullptr;
+    static const bool main_off = std::getenv("MANTISSA_KV_MAIN_OFF") != nullptr;
     if (ring_cells > 0 ? ring_off : main_off) return p;
     if (ring_cells > 0) {
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
@@ -558,7 +558,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 // between 64K and 128K holding or not.  Grown, each pool is a reserved range of addresses (CUDA's virtual memory
 // management, located on the host) backed from its start as the sequence reaches it, in steps of kGrowCells, so
 // the copy's addresses - captured by the graphs, identity layout - never change.  Where the driver has no host
-// location for it (attribute 141) the copy is pinned whole, as before.  MAYA_KV_GROW=0 pins it whole.
+// location for it (attribute 141) the copy is pinned whole, as before.  MANTISSA_KV_GROW=0 pins it whole.
 namespace {
 constexpr int64_t kGrowCells = 8192;   // the cells mapped past the ones asked for, and the step
 
@@ -620,7 +620,7 @@ uint64_t round_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
 // Whether the host copies grow, decided once (the first streamed state): the reason when they do not.
 const char* grow_refusal(int dev, CUmemAllocationProp& prop, CUmemAccessDesc& acc, size_t& gran) {
-    if (const char* e = std::getenv("MAYA_KV_GROW"); e && e[0] == '0') return "MAYA_KV_GROW=0";
+    if (const char* e = std::getenv("MANTISSA_KV_GROW"); e && e[0] == '0') return "MANTISSA_KV_GROW=0";
     const HostVmm& v = host_vmm();
     if (!v.ok) return "the driver has no virtual memory API";
     CUdevice cd = 0;
@@ -659,21 +659,21 @@ bool grow_pool(HostGrow& g, int i, uint64_t want, std::string& err) {
     CUmemGenericAllocationHandle h{};
     if (CUresult r = v.create(&h, (size_t) size, &g.prop, 0); r != CUDA_SUCCESS) {
         cudaGetLastError();
-        err = "maya: KV streaming: no RAM for " + std::to_string(size >> 20) + " MiB more of the context's KV copy "
+        err = "mantissa: KV streaming: no RAM for " + std::to_string(size >> 20) + " MiB more of the context's KV copy "
               "(cuMemCreate " + std::to_string((int) r) + ") - close programs, or lower the context";
         return false;
     }
     if (v.map(at, (size_t) size, 0, h, 0) != CUDA_SUCCESS) {
         v.release(h);
         cudaGetLastError();
-        err = "maya: KV streaming: cuMemMap of the context's KV copy failed";
+        err = "mantissa: KV streaming: cuMemMap of the context's KV copy failed";
         return false;
     }
     v.release(h);   // the mapping keeps the memory
     if (v.access(at, (size_t) size, &g.acc, 1) != CUDA_SUCCESS) {
         v.unmap(at, (size_t) size);
         cudaGetLastError();
-        err = "maya: KV streaming: cuMemSetAccess on the context's KV copy failed";
+        err = "mantissa: KV streaming: cuMemSetAccess on the context's KV copy failed";
         return false;
     }
     g.mapped[i] = want;
@@ -720,7 +720,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // mtp.cpp). Streamed mode is refused outright; generate.cpp validates it too, this is the backstop.
     if (g_kv_hybrid && ring_cells <= 0) {
         if (p.mode == 1) {
-            std::fprintf(stderr, "maya: hybrid K8V4 KV does not support --kv-resident streaming\n");
+            std::fprintf(stderr, "mantissa: hybrid K8V4 KV does not support --kv-resident streaming\n");
             return 0;
         }
         st.kv_hybrid = true;
@@ -801,8 +801,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 cudaGetDevice(&dev);
                 refusal = grow_refusal(dev, prop, acc, gran);
                 decided = true;
-                if (refusal) std::fprintf(stderr, "maya: the context's KV copy in RAM is pinned whole: %s\n", refusal);
-                else std::fprintf(stderr, "maya: the context's KV copy in RAM grows with the conversation\n");
+                if (refusal) std::fprintf(stderr, "mantissa: the context's KV copy in RAM is pinned whole: %s\n", refusal);
+                else std::fprintf(stderr, "mantissa: the context's KV copy in RAM grows with the conversation\n");
             }
             int here = -1;
             cudaGetDevice(&here);
@@ -850,7 +850,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                     st.host_grow = g.release();   // lives as long as the process, as the pinned copy did
                 } else {
                     cudaGetLastError();
-                    std::fprintf(stderr, "maya: the context's KV copy could not be reserved to grow (%s): pinned "
+                    std::fprintf(stderr, "mantissa: the context's KV copy could not be reserved to grow (%s): pinned "
                                  "whole\n", gerr.empty() ? "cuMemAddressReserve" : gerr.c_str());
                 }
             }
@@ -864,7 +864,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         if (cudaHostAlloc((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
             cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
             // under WSL the NVIDIA driver pins only ~1 GiB in all, which is less than 128K of 8-bit KV needs
-            if (p.mode == 1) std::fprintf(stderr, "maya: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
+            if (p.mode == 1) std::fprintf(stderr, "mantissa: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
                                  "(%.2f GiB pinned so far) - lower the context, or run without --kv-resident (under "
                                  "WSL the driver pins only about 1 GiB in all)\n", (double) bytes / 1073741824.0,
                                  (double) g_kv_host_bytes / 1073741824.0);

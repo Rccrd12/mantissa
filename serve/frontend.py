@@ -365,7 +365,7 @@ _SAME = object()   # (LiteralMemo: nothing to mark in this text)
 
 
 class LiteralMemo:
-    """mark_literals by text (MAYA_PROMPT_MEMO): _mark's answers remembered per text, so a re-sent history costs a dict
+    """mark_literals by text (MANTISSA_PROMPT_MEMO): _mark's answers remembered per text, so a re-sent history costs a dict
     lookup a string instead of every literal searched in every string - a pure function of the text and the tags, the
     same result.  Two generations, cap characters a generation; the old one goes when the new one is full."""
 

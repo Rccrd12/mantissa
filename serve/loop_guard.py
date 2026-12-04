@@ -37,7 +37,7 @@ tokens (the stream only holds back up to HOLD_MAX tokens of a tail that repeats 
 literal, a function name over and over, code lines alike - is not an exact block repeated back to back three times
 or more, which is what a loop is.
 
-Off: MAYA_LOOP_GUARD=0, "loop_guard": false in the run config, or "loop_guard": false in a request (true there turns
+Off: MANTISSA_LOOP_GUARD=0, "loop_guard": false in the run config, or "loop_guard": false in a request (true there turns
 it on for that request when the server has it off).
 """
 from __future__ import annotations
@@ -50,7 +50,7 @@ from collections import Counter
 from typing import Callable, NamedTuple
 
 P_MIN = 8               # the shortest block: shorter loops (one token, "0, 0, 0") repeat a multiple of it in 8..15
-P_MAX = 2048            # the longest: a loop of whole paragraphs or a plan written again (Maya-S thought a ~1,170-
+P_MAX = 2048            # the longest: a loop of whole paragraphs or a plan written again (an earlier model thought a ~1,170-
                         # token plan four times); answers without a loop hold back and cost the same as with 400
 SHORT_BELOW = 32        # blocks under this many tokens must repeat REPS_SHORT times, longer ones REPS_LONG times
 REPS_SHORT = 4
@@ -349,7 +349,7 @@ def go_on(m: dict) -> bool:
 def _gist(result: str) -> str:
     """A result without its numbers, white space and anything outside printable ASCII: "bytes received: 12 ..."
     and "bytes received: 15 ..." the same."""
-    if os.environ.get("MAYA_PROMPT_MEMO", "1") != "0":   # (a re-sent history's results: by text, the same)
+    if os.environ.get("MANTISSA_PROMPT_MEMO", "1") != "0":   # (a re-sent history's results: by text, the same)
         return _gist_memo(result)
     return re.sub(r"\d+|[^\x21-\x7e]+", "", result)
 
@@ -597,7 +597,7 @@ def echo_start(messages: list[dict]) -> int | None:
 # A conversation whose loop began below it stays collapsed as it grows past it: its requests have had the collapsed
 # prompt since, and the whole one from then on was a new prefix - the cache lost from the first piece left out, most
 # of the conversation read again.
-# MAYA_LOOP_GUARD_COLLAPSE_MAX overrides it; 0 = no limit (the behaviour before #702).
+# MANTISSA_LOOP_GUARD_COLLAPSE_MAX overrides it; 0 = no limit (the behaviour before #702).
 COLLAPSE_MAX_CHARS = 32000
 
 
@@ -632,7 +632,7 @@ def collapse(messages: list[dict]) -> Collapse | None:
     if start is None:
         return None
     try:
-        limit = int(os.environ.get("MAYA_LOOP_GUARD_COLLAPSE_MAX") or COLLAPSE_MAX_CHARS)
+        limit = int(os.environ.get("MANTISSA_LOOP_GUARD_COLLAPSE_MAX") or COLLAPSE_MAX_CHARS)
     except ValueError:          # (a setting that is not a number: the default, not a failed request)
         limit = COLLAPSE_MAX_CHARS
     if limit and conv_chars(messages[:start]) > limit:

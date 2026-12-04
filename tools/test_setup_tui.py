@@ -1,7 +1,7 @@
 """tools/test_setup_tui.py - the setup on its own screen (tools/setup_tui.py, setup_bridge.py): the commands' output as
 it comes (curl's rewritten meter apart), the questions answered with keys, a failure read on the screen, a stop that
 ends the running command, and the plain text setup unchanged without the screen.  No GPU, no network; the screen's
-tests need Textual (./maya.sh --setup installs it from third_party/wheels) and are skipped without it."""
+tests need Textual (./mantissa.sh --setup installs it from third_party/wheels) and are skipped without it."""
 from pathlib import Path
 import importlib.util
 import io
@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
-import maya  # noqa: E402
+import mantissa  # noqa: E402
 import setup as S  # noqa: E402
 from setup_bridge import Bridge  # noqa: E402
 try:
@@ -24,7 +24,7 @@ try:
     import setup_tui as T
 except ImportError:
     L = T = None
-needs_textual = unittest.skipIf(T is None, "Textual is not installed (./maya.sh --setup installs it)")
+needs_textual = unittest.skipIf(T is None, "Textual is not installed (./mantissa.sh --setup installs it)")
 
 
 def events(bridge: Bridge) -> list:
@@ -126,16 +126,16 @@ class PlainSetup(unittest.TestCase):
 
     def test_choose_prints_the_numbered_list_without_a_screen(self):
         lines = []
-        with patch.object(maya, "say", side_effect=lambda *a: lines.append(" ".join(map(str, a)))):
-            pick = maya.choose("Context?", ["Context length ..."], [("8K tokens", None, None),
+        with patch.object(mantissa, "say", side_effect=lambda *a: lines.append(" ".join(map(str, a)))):
+            pick = mantissa.choose("Context?", ["Context length ..."], [("8K tokens", None, None),
                                                                    ("32K tokens", "recommended", "about")], 1, True)
         self.assertEqual(pick, 1)
         self.assertEqual(lines, ["", "  Context length ...", "  1) 8K tokens", "  2) 32K tokens   (recommended)"])
 
     def test_choose_asks_the_screen_when_there_is_one(self):
         S.UI = SimpleNamespace(choose=lambda *a: 0)
-        with patch.object(maya, "say", side_effect=AssertionError("nothing is printed")):
-            self.assertEqual(maya.choose("Context?", [], [("8K", None, None), ("32K", None, None)], 1, False), 0)
+        with patch.object(mantissa, "say", side_effect=AssertionError("nothing is printed")):
+            self.assertEqual(mantissa.choose("Context?", [], [("8K", None, None), ("32K", None, None)], 1, False), 0)
 
     def test_a_closed_screen_falls_back_to_print(self):
         S.UI = SimpleNamespace(say=lambda msg: False, ok=lambda msg: False)
@@ -144,17 +144,17 @@ class PlainSetup(unittest.TestCase):
         self.assertEqual(out.getvalue(), "  [ok] printed\n")
 
     def test_no_screen_for_plain_yes_or_no_terminal(self):
-        with patch.object(maya.subprocess, "run", side_effect=AssertionError("no pip")):
-            self.assertFalse(maya.setup_screen(SimpleNamespace(plain=True, yes=False)))
-            self.assertFalse(maya.setup_screen(SimpleNamespace(plain=False, yes=True)))
+        with patch.object(mantissa.subprocess, "run", side_effect=AssertionError("no pip")):
+            self.assertFalse(mantissa.setup_screen(SimpleNamespace(plain=True, yes=False)))
+            self.assertFalse(mantissa.setup_screen(SimpleNamespace(plain=False, yes=True)))
             with patch("sys.stdin", new=io.StringIO()):
-                self.assertFalse(maya.setup_screen(SimpleNamespace(plain=False, yes=False)))
+                self.assertFalse(mantissa.setup_screen(SimpleNamespace(plain=False, yes=False)))
 
     def test_the_wheels_hold_textual_and_what_it_needs(self):
-        names = {p.name.split("-")[0].lower() for p in maya.TUI_WHEELS.glob("*.whl")}
+        names = {p.name.split("-")[0].lower() for p in mantissa.TUI_WHEELS.glob("*.whl")}
         self.assertLessEqual({"textual", "rich", "pygments", "markdown_it_py", "mdurl", "platformdirs",
                               "typing_extensions"}, names)
-        self.assertTrue(all(p.name.endswith("-py3-none-any.whl") for p in maya.TUI_WHEELS.glob("*.whl")))
+        self.assertTrue(all(p.name.endswith("-py3-none-any.whl") for p in mantissa.TUI_WHEELS.glob("*.whl")))
 
 
 class ModelName(unittest.TestCase):
@@ -181,19 +181,19 @@ class ModelName(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
 
     def test_the_setup_names_the_model_before_its_steps(self):
-        with patch.object(maya, "set_up_qwen", return_value=None), patch.object(maya, "configs", return_value=[]), \
+        with patch.object(mantissa, "set_up_qwen", return_value=None), patch.object(mantissa, "configs", return_value=[]), \
                 patch.object(S, "model_named") as named:
-            maya.set_up(SimpleNamespace(), {})
+            mantissa.set_up(SimpleNamespace(), {})
         named.assert_called_once_with("Qwen4-35B-A3B")
 
     def test_a_start_names_its_configs_model(self):
         with tempfile.TemporaryDirectory() as d:
-            cfg = Path(d) / "maya-qwen4-35b.json"
-            cfg.write_text('{"exe": "maya", "args": []}', encoding="utf-8")
-            with patch.object(maya, "server_command", side_effect=KeyboardInterrupt), \
+            cfg = Path(d) / "mantissa-qwen4-35b.json"
+            cfg.write_text('{"exe": "mantissa", "args": []}', encoding="utf-8")
+            with patch.object(mantissa, "server_command", side_effect=KeyboardInterrupt), \
                     patch.object(S, "model_named") as named:
                 with self.assertRaises(KeyboardInterrupt):
-                    maya.serve_on_screen(cfg, SimpleNamespace())
+                    mantissa.serve_on_screen(cfg, SimpleNamespace())
             named.assert_called_once_with("Qwen4-35B-A3B")
 
     @needs_textual
@@ -207,7 +207,7 @@ class ModelName(unittest.TestCase):
 class Screen(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
-        self.log = Path(self.dir.name) / "maya-setup.log"
+        self.log = Path(self.dir.name) / "mantissa-setup.log"
 
     def tearDown(self):
         S.UI = None
@@ -217,7 +217,7 @@ class Screen(unittest.IsolatedAsyncioTestCase):
         """Runs `body` on the screen; each of `answers` (keys) answers the next question.  -> (end, bridge, app)"""
         bridge = Bridge(self.log)
         S.UI = bridge
-        app = T.SetupApp(bridge, body, "Project Maya - setup", "./maya.sh", self.log)
+        app = T.SetupApp(bridge, body, "Mantissa - setup", "./mantissa.sh", self.log)
         async with app.run_test(size=(110, 32)) as pilot:
             async def until(cond):
                 t0 = time.time()
@@ -236,15 +236,15 @@ class Screen(unittest.IsolatedAsyncioTestCase):
     async def test_menus_and_a_yes_no_question(self):
         def body():
             S.step(2, "your choices")
-            ctx = maya.choose("Context?", ["Context length ..."],
+            ctx = mantissa.choose("Context?", ["Context length ..."],
                               [("8K tokens", None, None), ("32K tokens", "recommended", None),
                                ("64K tokens", None, None)], 1, False)
-            model = maya.choose("Model?", [], [("Maya-S", None, "about S"), ("Maya-L", None, "about L")], 0, False)
+            model = mantissa.choose("Model?", [], [("Model S", None, "about S"), ("Model L", None, "about L")], 0, False)
             return ctx, model, S.ask("  Download them now?", ["y", "n"], "n", False)
         end, bridge, _ = await self.drive(body, ["down", "enter"], ["2"], ["y"])
         self.assertEqual(end, ("done", (2, 1, "y")))
         self.assertEqual([t for _, k, t in bridge.entries if k == "answer"],
-                         ["  Context? 3) 64K tokens", "  Model? 2) Maya-L", "  Download them now? y"])
+                         ["  Context? 3) 64K tokens", "  Model? 2) Model L", "  Download them now? y"])
 
     async def test_the_line_under_the_logo_names_the_model_once_it_is_known(self):
         seen, real = [], T.splash
@@ -280,7 +280,7 @@ class Screen(unittest.IsolatedAsyncioTestCase):
                 "time.sleep(1)")
         bridge = Bridge(self.log)
         S.UI = bridge
-        app = T.SetupApp(bridge, lambda: S.run([sys.executable, "-c", code]), "1.0", "./maya.sh", self.log)
+        app = T.SetupApp(bridge, lambda: S.run([sys.executable, "-c", code]), "1.0", "./mantissa.sh", self.log)
         async with app.run_test(size=(110, 32)) as pilot:
             t0 = time.time()
             while app.bar is None or app.bar[0] < 0.75:
@@ -314,7 +314,7 @@ class Screen(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Your choices", text(app))
         bridge = Bridge(self.log)
         S.UI = bridge
-        app = T.SetupApp(bridge, body, "1.0", "./maya.sh", self.log)
+        app = T.SetupApp(bridge, body, "1.0", "./mantissa.sh", self.log)
         async with app.run_test(size=(110, 40)) as pilot:
             while app.pending is None:
                 await pilot.pause(0.02)
@@ -339,7 +339,7 @@ class Screen(unittest.IsolatedAsyncioTestCase):
             went_on.append(True)
         bridge = Bridge(self.log)
         S.UI = bridge
-        app = T.SetupApp(bridge, body, "Project Maya - setup", "./maya.sh", self.log)
+        app = T.SetupApp(bridge, body, "Mantissa - setup", "./mantissa.sh", self.log)
         async with app.run_test(size=(110, 32)) as pilot:
             while not any(t.startswith("pids ") for _, _, t in bridge.entries):
                 await pilot.pause(0.05)
@@ -364,10 +364,10 @@ class Screen(unittest.IsolatedAsyncioTestCase):
         bridge.log.close()
 
     INFO = {"model": "qwen4-35b-a3b", "quant": "Qwen4-35B-A3B-UD-Q4_K_S", "context": "32768", "dashboard": "http://127.0.0.1:9/",
-            "api": "http://127.0.0.1:9/v1", "log": "/x/maya-maya-l.log"}   # (port 9: nothing answers - not a real Maya)
+            "api": "http://127.0.0.1:9/v1", "log": "/x/mantissa-l.log"}   # (port 9: nothing answers - not a real Mantissa)
 
     @unittest.skipIf(os.name == "nt", "SIGINT to a process group is POSIX")
-    async def test_maya_runs_on_the_screen_after_the_setup_and_ctrl_c_stops_it_as_without_it(self):
+    async def test_mantissa_runs_on_the_screen_after_the_setup_and_ctrl_c_stops_it_as_without_it(self):
         marker = Path(self.dir.name) / "closed"
         server = ("import sys, time\ntry:\n    print('loading the model (the first start takes a minute or two) ...')\n"
                   "    print('ready: http://127.0.0.1:8080/v1  (OpenAI: /v1/chat/completions)')\n"
@@ -377,11 +377,11 @@ class Screen(unittest.IsolatedAsyncioTestCase):
 
         def body():
             S.step(8, "the configuration and the start script")
-            S.ok("config: maya-maya-l.json")
+            S.ok("config: mantissa-l.json")
             return S.UI.serve([sys.executable, "-c", server], dict(os.environ, PYTHONUNBUFFERED="1"), self.INFO)
         bridge = Bridge(self.log)
         S.UI = bridge
-        app = T.SetupApp(bridge, body, "1.0", "./maya.sh", self.log)
+        app = T.SetupApp(bridge, body, "1.0", "./mantissa.sh", self.log)
         async with app.run_test(size=(110, 40)) as pilot:
             t0 = time.time()
             while not (app.serving and app.serving["speed"]):
@@ -391,14 +391,14 @@ class Screen(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.serving["speed"], "512 tokens at 42.1 tok/s")
             self.assertIn("ready: http://127.0.0.1:8080/v1  (OpenAI: /v1/chat/completions)", app.served)   # (its Log)
             await pilot.press("ctrl+c")
-            self.assertTrue(app.screen.serving)          # "Stop Maya?"
+            self.assertTrue(app.screen.serving)          # "Stop Mantissa?"
             await pilot.press("ctrl+c")
         self.assertEqual(app.return_value, ("stopped", None))
         bridge.finish(10)
         self.assertTrue(marker.exists())                 # SIGINT, as Ctrl+C without the screen: not killed
         bridge.log.close()
         log = self.log.read_text(encoding="utf-8")
-        self.assertIn("[ok] config: maya-maya-l.json", log)
+        self.assertIn("[ok] config: mantissa-l.json", log)
         self.assertNotIn("ready:", log)                  # (the server's output stays on the screen: days of it)
         self.assertFalse(any("ready:" in text for _, _, text in bridge.entries))
 
@@ -430,7 +430,7 @@ class Screen(unittest.IsolatedAsyncioTestCase):
             return S.UI.serve([sys.executable, "-c", server], dict(os.environ, PYTHONUNBUFFERED="1"), info)
         bridge = Bridge(self.log)
         S.UI = bridge
-        app = T.SetupApp(bridge, body, "1.0", "./maya.sh", self.log)
+        app = T.SetupApp(bridge, body, "1.0", "./mantissa.sh", self.log)
         try:
             async with app.run_test(size=(110, 40)) as pilot:
                 t0 = time.time()
@@ -447,17 +447,17 @@ class Screen(unittest.IsolatedAsyncioTestCase):
     async def test_a_server_that_ends_is_a_failure_and_an_update_starts_the_new_version(self):
         for code, keys, want in (("print('boom'); sys.exit(3)", ["enter"], "fail"), ("sys.exit(75)", [], "done")):
             with self.subTest(code=code), \
-                    patch.object(maya, "set_up", return_value=Path("maya-test.json")), \
-                    patch.object(maya, "server_command", return_value=([sys.executable, "-c", "import sys; " + code],
+                    patch.object(mantissa, "set_up", return_value=Path("mantissa-test.json")), \
+                    patch.object(mantissa, "server_command", return_value=([sys.executable, "-c", "import sys; " + code],
                                                                       None, self.INFO)):
-                end, _, app = await self.drive(lambda: maya.set_up_and_serve(SimpleNamespace(no_start=False), {}),
+                end, _, app = await self.drive(lambda: mantissa.set_up_and_serve(SimpleNamespace(no_start=False), {}),
                                                *([keys] if keys else []))
                 self.assertEqual(end[0], want)
                 if want == "fail":
-                    self.assertEqual(end[1][0], "Maya stopped: its server ended with exit code 3")
+                    self.assertEqual(end[1][0], "Mantissa stopped: its server ended with exit code 3")
                     self.assertIn("boom", app.served)
                 else:
-                    self.assertEqual(end[1], (Path("maya-test.json"), maya.UPDATE_EXIT))
+                    self.assertEqual(end[1], (Path("mantissa-test.json"), mantissa.UPDATE_EXIT))
 
     def test_curl_meter_and_what_runs(self):
         self.assertEqual(T.curl_meter(" 12 31.2G   12 3900M    0     0  85.1M      0  0:06:15  0:00:45  0:05:30 88.2M"),
@@ -469,7 +469,7 @@ class Screen(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(T.describe(["/v/bin/cmake", "--build", "build"]), "Compiling")
 
     def test_the_logo(self):                            # font8x8 in quadrant characters, its rows as wide as each other
-        rows = L.big("maya.")
+        rows = L.big("mantissa.")
         self.assertEqual(len(rows), 3)
         self.assertEqual(len({len(r) for r in rows}), 1)
         self.assertTrue(set("".join(rows)) <= set(L.QUADRANTS))
