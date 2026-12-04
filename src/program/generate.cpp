@@ -76,6 +76,7 @@
 #else
 #include <unistd.h>
 #include <cerrno>
+#include <sys/resource.h>
 #endif
 
 #include <cuda_runtime.h>
@@ -602,11 +603,29 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
     return true;
 }
 
+// MAYA_FAULT_TRACE=1: the process's page faults (Windows: soft and hard; Linux: major) split by decode phase, to find
+// which memory the OS keeps taking away under pressure (~125k faults/s at 30 GB of 32 on the 8 GB laptop, Qwen4 35B).
+// One GetProcessMemoryInfo per phase boundary: a few us a round, off by default.
+bool fault_trace_on() {
+    static const bool on = std::getenv("MAYA_FAULT_TRACE") != nullptr;
+    return on;
+}
+unsigned long long fault_count() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc{};
+    return K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc) ? (unsigned long long) pmc.PageFaultCount : 0ull;
+#else
+    struct rusage ru{};
+    return getrusage(RUSAGE_SELF, &ru) == 0 ? (unsigned long long) (ru.ru_majflt + ru.ru_minflt) : 0ull;
+#endif
+}
+
 /// The pool's adapter plus the wall-clock it spent, so the report can say how much of the token was the CPU.
 struct Drive {
     strata::core::ExpertDispatch d;
     double cpu_ms = 0;
     int64_t calls = 0;
+    unsigned long long pool_faults = 0;   ///< MAYA_FAULT_TRACE: faults while the pool ran a layer's misses
     /// THE ROUTING TRACE, which is P0.S8 and a stated prerequisite of Phase 3.  `drive_pool` is called once
     /// per layer from the main loop - the workers live inside `expert_pool_dispatch` - so a single FILE* here
     /// needs no locking.  `d.layers` is the CURRENT layer on entry (the adapter increments it as it walks the
@@ -649,7 +668,9 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t 
     Drive* t = (Drive*) user;
     t->d.layers = layer;
     const Clock::time_point a = Clock::now();
+    const unsigned long long f0 = fault_trace_on() ? fault_count() : 0;
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
+    if (fault_trace_on()) t->pool_faults += fault_count() - f0;
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
     // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
@@ -9392,6 +9413,8 @@ int main(int argc, char** argv) {
         }
         const double pool_ms0 = drive.cpu_ms;
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
+        unsigned long long faults_window = 0, faults_commit = 0, faults_draft = 0, faults_other = 0, fr_prev = 0;
+        const unsigned long long pool_faults0 = drive.pool_faults;
         while ((int64_t) produced.size() < o.max_new) {
             const Clock::time_point t0 = Clock::now();
             int T = S_mtp;
@@ -9428,6 +9451,8 @@ int main(int argc, char** argv) {
             drive.d.experts = 0;
             drive.d.failed = false;
             apply_pending(false);
+            const unsigned long long fr0 = fault_trace_on() ? fault_count() : 0;
+            if (fault_trace_on() && fr_prev != 0) faults_other += fr0 - fr_prev;
             if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
                 std::fprintf(stderr, "maya generate: %s\n", err.c_str());
                 return 1;
@@ -9446,6 +9471,8 @@ int main(int argc, char** argv) {
             }
             // plan v0.3 P6: the adaptive tier's host work (ranking, copy submission) runs on its own thread while the
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
+            const unsigned long long fr1 = fault_trace_on() ? fault_count() : 0;
+            if (fault_trace_on()) faults_window += fr1 - fr0;
             std::thread adapt_thr;
             bool adapt_ok = true;
             if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0)
@@ -9477,9 +9504,15 @@ int main(int argc, char** argv) {
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
+            const unsigned long long fr2 = fault_trace_on() ? fault_count() : 0;
             const bool drafted = !use_mtp || (int64_t) produced.size() >= o.max_new ||
                                  mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
             if (adapt_thr.joinable()) adapt_thr.join();
+            if (fault_trace_on()) {
+                fr_prev = fault_count();
+                faults_commit += fr2 - fr1;
+                faults_draft += fr_prev - fr2;
+            }
             if (!adapt_ok) return 1;
             if (!drafted) {
                 std::fprintf(stderr, "maya generate: %s\n", err.c_str());
@@ -9506,6 +9539,14 @@ int main(int argc, char** argv) {
         if (o.suffix_draft > 0)
             std::printf("%-24s %lld windows, drafts accepted %lld of %lld\n", "suffix drafts", (long long) sfx_windows,
                         (long long) sfx_ok, (long long) sfx_drafts);
+        if (fault_trace_on() && rounds > 0) {
+            const MemSample ms = mem_sample();
+            std::printf("%-24s window %.0f (pool %.0f)  commit+adapt %.0f  draft+adapt join %.0f  between rounds %.0f per "
+                        "round; working set %llu MiB, %llu MiB available\n", "page faults",
+                        (double) faults_window / rounds, (double) (drive.pool_faults - pool_faults0) / rounds,
+                        (double) faults_commit / rounds, (double) faults_draft / rounds, (double) faults_other / rounds,
+                        ms.rss_mib, ms.avail_mib);
+        }
         std::printf("%-24s", "accepted per round");
         for (size_t i = 0; i < accepted_hist.size(); ++i) std::printf(" %zu:%lld", i, (long long) accepted_hist[i]);
         std::printf("\n");
