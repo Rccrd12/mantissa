@@ -877,6 +877,9 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out) {
     using namespace strata::kernels::cpu;
+    // the model's expert width, the row stride of x_f and out (cpu::H is Qwen3.8-Flash-Next's 2560; the canonical
+    // Q2_0 pack exists only at that width, so this is H for it and the model's n_embd for a native pack)
+    const int64_t H = expert_h();
     if (d.failed) return;
     if (n_tok < 1 || n_tok > MAXT) {
         d.failed = true;

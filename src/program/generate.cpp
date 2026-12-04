@@ -5274,8 +5274,37 @@ int main(int argc, char** argv) {
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
+    // The Qwen4 port: the model's sizes from its GGUF (Qwen3.8-Flash-Next's are the defaults; Qwen4 35B-A3B is the
+    // same qwen4exp architecture at 2048 wide, 40 layers, 256 experts, 8 a token).  Read once, before anything is
+    // sized; the experts' CPU pool and the native pack's blob formats take the experts' widths from here.
+    strata::core::ModelGeometry model_geo;
+    if (!o.native_preset.empty()) {
+        bool qwen = false;
+        try {
+            strata::GgufFile f(o.native_preset);
+            const strata::MetaValue* a = f.get("general.architecture");
+            qwen = a != nullptr && a->s == "qwen4exp";
+        } catch (const std::exception&) {
+            qwen = false;   // (the GLM check below names the problem)
+        }
+        if (qwen && !strata::core::geometry_from_gguf(o.native_preset, model_geo, err)) {
+            std::fprintf(stderr, "maya generate: %s\n", err.c_str());
+            return 1;
+        }
+    }
+    const bool canonical_geo = strata::core::geometry_is_canonical(model_geo);
+    if (!canonical_geo) {
+        std::fprintf(stderr, "maya generate: %lld layers, %lld wide, %lld/%lld experts, %lld heads (not Qwen3.8-Flash-Next's "
+                             "sizes)\n", (long long) model_geo.n_layers, (long long) model_geo.n_embd,
+                     (long long) model_geo.n_expert_used, (long long) model_geo.n_expert, (long long) model_geo.n_head);
+        if (o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0) {
+            std::fprintf(stderr, "maya generate: the experts on a second GPU take Qwen3.8-Flash-Next's sizes only\n");
+            return 2;
+        }
+    }
+    strata::kernels::cpu::set_expert_dims(model_geo.n_embd, model_geo.n_ff);
     {
-        const strata::core::ModelGeometry g0;
+        const strata::core::ModelGeometry& g0 = model_geo;
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
@@ -5328,8 +5357,8 @@ int main(int argc, char** argv) {
                                  "and --prefill CHUNK\n", o.pack.c_str());
             return 2;
         }
-        const strata::core::ModelGeometry g0;
-        if (!native_embed.load(shard_with(o.native_preset, "token_embd.weight"), g0.n_embd, 248320, err)) {
+        const strata::core::ModelGeometry& g0 = model_geo;
+        if (!native_embed.load(shard_with(o.native_preset, "token_embd.weight"), g0.n_embd, g0.n_vocab, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
         }
@@ -5443,8 +5472,9 @@ int main(int argc, char** argv) {
                              o.native_preset.c_str(), v->s.c_str());
                 return 2;
             }
-            if (const strata::MetaValue* v = model_gguf.get("qwen4exp.expert_count")) g.n_expert = (int64_t) v->u;
-            if (const strata::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) K = (int64_t) v->u;
+            // every size from the model file (read once above: geometry_from_gguf), the MoE shape included
+            g = model_geo;
+            K = model_geo.n_expert_used;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "maya generate: reading the model's expert shape from %s: %s\n",
                          o.native_preset.c_str(), e.what());
@@ -5719,7 +5749,16 @@ int main(int argc, char** argv) {
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
         // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
         // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference
-        static const strata::core::ModelGeometry draft_geometry{};
+        // (the Qwen4 port: a model with other sizes drafts with its own MTP head at its own sizes)
+        static strata::core::ModelGeometry draft_geometry{};
+        if (!canonical_geo) {
+            draft_geometry = g;
+            if (!o.mtp.empty()) {
+                // the drafter's experts are a Q2_0 experts.bin at Qwen3.8-Flash-Next's sizes (tools/mtp_from_gguf.py)
+                std::fprintf(stderr, "maya generate: --mtp is not ported to these sizes yet: drafting from the prompt only\n");
+                o.mtp.clear();
+            }
+        }
 #if !defined(STRATA_USE_HIP)
         // an on-demand vision encoder (it runs on the first GPU): a drafter there can lend its experts' VRAM too,
         // when the expert cache alone cannot hold the encoder (nothing drafts while a picture is read)
@@ -6438,7 +6477,7 @@ int main(int argc, char** argv) {
     float* d_hit_q8_scale = nullptr;   ///< R4.2h: the fp32 activation scales the CPU path also uses
     float* d_hit_out = nullptr;
     if (o.expert_cache > 0 && !o.no_pool) {
-        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, strata::kernels::cpu::FF);
+        const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, g.n_ff);
         if (cudaMalloc(&hit_scratch, (size_t) sb) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_slot, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_dst, (size_t) K * sizeof(int32_t)) != cudaSuccess ||

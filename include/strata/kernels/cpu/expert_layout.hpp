@@ -38,6 +38,14 @@ struct ExpertLayout {
     }
 };
 
+/// The routed experts' width (n_embd) and inner width (n_ff) of the model being run: the native packs' blob formats
+/// and the CPU pool's row ranges use them.  Default cpu::H / cpu::FF (Qwen3.8-Flash-Next); the loader sets the
+/// model's own (Qwen4 35B-A3B: 2048 / 512) before expert_layout_load.  At most cpu::H / cpu::FF: the scratch
+/// buffers are sized for those.  The canonical Q2_0 pack (one BLOB for every layer) exists only at H / FF.
+void set_expert_dims(int64_t n_embd, int64_t n_ff);
+int64_t expert_h();
+int64_t expert_ff();
+
 /// Plan v0.3 P6: whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI).  Probed in a
 /// file compiled without AVX-512, so asking is safe everywhere; MAYA_FORCE_AVX2=1 answers no (for tests).
 bool cpu_avx512_ok();

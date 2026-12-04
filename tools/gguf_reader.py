@@ -108,6 +108,49 @@ class GGUFFile:
         pos = fh.tell()
         self.header_end = pos   # (a shard of metadata alone may end here, inside the alignment padding)
         self._data_start = (pos + self.alignment - 1) // self.alignment * self.alignment
+        self.merged = self._split_merged()
+
+    # llama.cpp's converter writes some qwen4exp projections that read the same input as ONE tensor, [a rows | b
+    # rows] (Qwen4 35B-A3B's GGUFs): the engine reads the parts, which are the same bytes at a row offset.  The
+    # merged tensor is replaced by its parts (the C++ reader, include/strata/artifact/gguf_reader.hpp, does the
+    # same); `merged` lists what was split.
+    _MERGED = ((".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight"),
+               (".ssm_beta_alpha.weight", ".ssm_beta.weight", ".ssm_alpha.weight"),
+               (".hc_attn_down_inject.weight", ".hc_attn_down.weight", ".hc_attn_inject.weight"),
+               (".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", ".hc_ffn_inject.weight"))
+
+    def _split_merged(self) -> list[str]:
+        if self.metadata.get("general.architecture") != "qwen4exp":
+            return []
+        have = {t.name for t in self.tensors}
+        out, merged = [], []
+        for t in self.tensors:
+            rule = next((r for r in self._MERGED if t.name.endswith(r[0])), None)
+            if rule is None:
+                out.append(t)
+                continue
+            stem = t.name[: -len(rule[0])]
+            if stem + rule[1] in have or stem + rule[2] in have:
+                out.append(t)
+                continue
+            if len(t.shape) != 2:
+                raise ValueError(f"{self.path.name}: merged tensor {t.name} is not 2-D")
+            rows = t.shape[1]
+            if rule[0].startswith(".attn"):
+                nb = int(self.metadata.get("qwen4exp.ssm.inner_size", 0))
+            elif rule[0].startswith(".ssm"):
+                nb = rows // 2
+            else:
+                nb = int(self.metadata.get("qwen4exp.hyper_connection.count", 0))
+            geom = BLOCK_GEOMETRY.get(t.type_name)
+            if not nb or nb >= rows or geom is None or t.shape[0] % geom[0]:
+                raise ValueError(f"{self.path.name}: cannot split the merged tensor {t.name}")
+            rb = t.shape[0] // geom[0] * geom[1]
+            out.append(TensorInfo(stem + rule[1], [t.shape[0], rows - nb], t.type_id, t.type_name, t.offset))
+            out.append(TensorInfo(stem + rule[2], [t.shape[0], nb], t.type_id, t.type_name, t.offset + (rows - nb) * rb))
+            merged.append(t.name)
+        self.tensors = out
+        return merged
 
     def _str(self, fh) -> str:
         (n,) = struct.unpack("<Q", fh.read(8))
