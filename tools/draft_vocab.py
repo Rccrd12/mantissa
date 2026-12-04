@@ -8,6 +8,12 @@ Chinese drafted almost nothing (#137).  This adds whole scripts to a subset:
     python tools/draft_vocab.py --gguf <model>-00001-of-0000N.gguf --base data/draft_vocab.bin --add cjk \
         --out data/draft_vocab.bin
 
+--first N starts a subset from scratch: the vocabulary's first N ids (a byte-level BPE numbers its merges by how
+early - how often - they were learned, so these are the commonest pieces) plus every special / control token (end of
+turn, thinking and tool tags), e.g. for Qwen4 35B-A3B, whose 248,320-row head is read in full by every draft:
+
+    python tools/draft_vocab.py --gguf <model>.gguf --first 32768 --out <pack>/mtp/draft_vocab.bin
+
 --add takes han, kana, hangul, cjk_punct, or cjk (all four).  The base ids keep their order; the added ones follow in
 id order.  --stats prints what a subset holds.
 """
@@ -52,6 +58,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True, help="the model's (first) GGUF file: its vocabulary")
     ap.add_argument("--base", help="the subset to extend (int32 ids)")
+    ap.add_argument("--first", type=int, default=0, help="a new subset: the first N ids and every special token")
     ap.add_argument("--add", default="", help="comma list: han, kana, hangul, cjk_punct, cjk")
     ap.add_argument("--out", help="where to write the new subset")
     ap.add_argument("--stats", action="store_true", help="print what the base (and the new) subset holds")
@@ -61,6 +68,11 @@ def main() -> int:
     n = len(tok.tokens)
     kinds = [scripts_of(t) if (t := token_text(tok, i)) is not None else set() for i in range(n)]
     base = list(array("i", Path(a.base).read_bytes())) if a.base else []
+    if a.first > 0:
+        if base:
+            sys.exit("--first builds a subset from scratch: not with --base")
+        types = tok.token_types or []
+        base = list(range(min(a.first, n))) + [i for i in range(a.first, n) if i < len(types) and types[i] not in (1,)]
     if any(i < 0 or i >= n for i in base):
         sys.exit(f"{a.base} has ids outside the vocabulary ({n})")
 

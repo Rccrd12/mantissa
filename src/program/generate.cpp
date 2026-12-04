@@ -8591,7 +8591,7 @@ int main(int argc, char** argv) {
                                drive.d.pcie_experts};
             };
             const DecSnap ds0 = dec_snap();
-            double dt_run = 0, dt_commit = 0, dt_draft = 0;
+            double dt_run = 0, dt_commit = 0, dt_draft = 0, dt_join = 0, dt_adapt = 0;
             int64_t dec_windows = 0, dec_T = 0;
             const int64_t decode_hits0 = drive.d.cache_hits;
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
@@ -8690,7 +8690,11 @@ int main(int argc, char** argv) {
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0)
-                    adapt_thr = std::thread([&] { adapt_ok = adapt(); });
+                    adapt_thr = std::thread([&] {
+                        const Clock::time_point ta = Clock::now();
+                        adapt_ok = adapt();
+                        dt_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+                    });
                 // (the tokens this window will emit, worked out first: the draft is queued behind the commit before
                 // the host prints them, so the GPU commits and drafts while the host writes the stream)
                 bool will_draft = true;
@@ -8764,7 +8768,11 @@ int main(int argc, char** argv) {
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += T;
                 }
-                if (adapt_thr.joinable()) adapt_thr.join();
+                {
+                    const Clock::time_point tj = Clock::now();
+                    if (adapt_thr.joinable()) adapt_thr.join();
+                    dt_join += std::chrono::duration<double, std::milli>(Clock::now() - tj).count();
+                }
                 if (!adapt_ok) {
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
@@ -8834,6 +8842,10 @@ int main(int argc, char** argv) {
                              (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w, (d1.run - ds0.run) / w,
                              (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w, (d1.misses - ds0.misses) / (w * L),
                              (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L));
+                std::fprintf(stderr, "maya decode timing: between windows %.2f ms/window (of it, waiting for the adaptive "
+                                     "tier %.2f); the adaptive tier's thread ran %.2f ms/window; commit deferred: %s\n",
+                             (decode_ms - dt_run - dt_commit - dt_draft) / w, dt_join / w, dt_adapt / w,
+                             strata::core::Verifier::defer_enabled() ? "yes" : "no");
                 const std::string pr = ver.profile_report();
                 if (!pr.empty()) std::fprintf(stderr, "maya decode GPU stages (ms/window):%s\n", pr.c_str());
             }

@@ -122,6 +122,9 @@ Verifier::~Verifier() {
         if (e) cudaGraphExecDestroy(e);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     if (commit_ev_) cudaEventDestroy(commit_ev_);
+    if (cs2_) cudaStreamDestroy(cs2_);
+    if (fork_ev_) cudaEventDestroy(fork_ev_);
+    if (join_ev_) cudaEventDestroy(join_ev_);
     if (cs_) cudaStreamDestroy(cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
@@ -254,6 +257,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
             strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
             strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
+        hit_scratch2_ = b.take<uint8_t>(std::max<uint64_t>(   // the PCIe branch's own (pcie_overlap)
+            strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
+            strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)));
         head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
         sh_bf16_ = b.take<uint16_t>(T * N); sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
@@ -286,6 +292,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "verify: stream create failed";
         return false;
+    }
+    // MAYA_PCIE_OVERLAP (default 1): in the window graph, the PCIe share of a layer's experts (the copy kernel and
+    // its grouped products) on a branch of its own beside the VRAM hits, joined before the CPU's rows are added.
+    // The two branches write disjoint rows of hit_out_ and each has its scratch.  0: one chain, as before.
+    {
+        const char* v = std::getenv("MAYA_PCIE_OVERLAP");
+        pcie_overlap_ = v == nullptr || std::atoi(v) != 0;
+        if (pcie_overlap_ && (cudaStreamCreateWithFlags(&cs2_, cudaStreamNonBlocking) != cudaSuccess ||
+                              cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) != cudaSuccess ||
+                              cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess)) {
+            cudaGetLastError();
+            pcie_overlap_ = false;
+        }
     }
     // E-6: a layer whose routed experts are all resident is planned on the device (MAYA_VERIFY_DEVICE_PLAN=1: on;
     // exact, but neutral on RIBPC 1-2 GPUs: off by default)
@@ -697,35 +716,58 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         float* hit_out = hit_out_ + (size_t) tb * K * N;
         const auto& lay = strata::kernels::cpu::expert_layout();
         // plan v0.3 P6: the VRAM groups now; the PCIe groups once the copy engine has landed them in staging
-        auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn) -> bool {
+        auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, void* scratch,
+                           cudaStream_t st) -> bool {
             if (lay.native) {
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];
                 const NativeExpertLayout L = native_expert_layout(f.gu_type, f.u_type, f.d_type, f.n_embd, f.n_ff);
                 return native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,   // glm-dsa B3.5: false, no std::exit
-                                             nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, hit_out, cs);
+                                             nat_xq_ + (size_t) tb * (N / 32) * 36, scratch, hit_out, st);
             } else {
                 moe_grouped_s2(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
-                               hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, hit_out, cs);
+                               hit_xs_ + (size_t) tb * (N / 32), scratch, hit_out, st);
             }
             return true;   // glm-dsa B3.5: launched
         };
-        if (!grouped(p_ptr, p_start, p_counts)) {   // (the PCIe call below has the same types: it cannot fail then)
-            err = "verify layer " + std::to_string(l) + ": no device kernel for its expert types";
-            return false;
+        // the PCIe share: wait for flag B, stage the blobs (copy kernel), then their grouped products
+        auto pcie_share = [&](void* scratch, cudaStream_t st, int fetch_blocks) {
+            if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, st);
+            else wait_flag_ge(m_flagB_, ring, st);                 // the PCIe share is in staging (DMA) or mapped
+            if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
+                const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, st, fetch_blocks);
+                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), st);
+            }
+            grouped(p_ptr2, p_start2, p_counts + 2, scratch, st);
+        };
+        if (pcie_overlap_ && !prof_on_) {
+            // fork: the PCIe branch first (its copies are the long pole), the VRAM hits on the main stream meanwhile
+            static const int fetch_blocks = [] {
+                const char* v = std::getenv("MAYA_FETCH_BLOCKS");
+                return v ? std::max(1, std::atoi(v)) : 4 * 36;
+            }();
+            if (cudaEventRecord(fork_ev_, cs) != cudaSuccess || cudaStreamWaitEvent(cs2_, fork_ev_, 0) != cudaSuccess) {
+                err = "verify: the PCIe branch's fork failed";
+                return false;
+            }
+            pcie_share(hit_scratch2_, cs2_, fetch_blocks);
+            if (cudaEventRecord(join_ev_, cs2_) != cudaSuccess) { err = "verify: the PCIe branch's join failed"; return false; }
+            if (!grouped(p_ptr, p_start, p_counts, hit_scratch_, cs)) {
+                err = "verify layer " + std::to_string(l) + ": no device kernel for its expert types";
+                return false;
+            }
+            if (cudaStreamWaitEvent(cs, join_ev_, 0) != cudaSuccess) { err = "verify: the PCIe branch's join failed"; return false; }
+        } else {
+            if (!grouped(p_ptr, p_start, p_counts, hit_scratch_, cs)) {   // (the PCIe call below has the same types)
+                err = "verify layer " + std::to_string(l) + ": no device kernel for its expert types";
+                return false;
+            }
+            stamp(l, 20, grp);
+            pcie_share(hit_scratch_, cs, 0);
+            stamp(l, 22, grp);
         }
-        stamp(l, 20, grp);
-        if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
-        else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
-        if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
-            const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-            uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
-            fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-            rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
-        }
-        stamp(l, 21, grp);
-        grouped(p_ptr2, p_start2, p_counts + 2);
-        stamp(l, 22, grp);
         if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
             wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
             copy_or_zero_from_mapped(parts_ + (size_t) tb * K * N, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
