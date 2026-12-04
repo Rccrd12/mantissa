@@ -3,8 +3,9 @@
 
 namespace strata::kernels {
 
-// Fixed qwen4exp single-token geometry: embd=2560, streams=4, history=9,
-// convolution kernel=4/dilation=3. All buffers are caller-owned and capture-safe.
+// qwen4exp single-token geometry: embd = ple_geometry().n_embd (2560 on Qwen3.8-Flash-Next, 2048 on
+// Qwen4 35B-A3B; one instance each), streams=4, history=9, convolution kernel=4/dilation=3. The sizes below
+// are Qwen3.8's (10240 = 4 x 2560); at 2048 every one is 4 x 2048. All buffers are caller-owned and capture-safe.
 struct NativePlePostopsBuffers {
     float* key;        // 10240, normalized projected key
     float* query;      // 10240, temporary normalized hidden; may equal normalized
