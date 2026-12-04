@@ -266,6 +266,7 @@ struct ExpertDispatch {
     int pcie_num = 0;
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
+    double ms_begin = 0, ms_publish = 0, ms_blob = 0;   ///< inside plan: begin_layer, publish+fetch; inside jobs: blob()
     /// Plan v0.3 P6: decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off),
     /// which the driver uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;
@@ -474,6 +475,17 @@ private:
 /// The bytes of experts this PC's RAM can take now: the available RAM less the headroom kept for the OS and the page
 /// cache (12% of the RAM, at least 6 GiB).  `total_out`/`avail_out`/`headroom_out` report the three numbers.
 uint64_t expert_ram_room(uint64_t* avail_out = nullptr, uint64_t* headroom_out = nullptr, bool unbuffered = false);
+/// Whether a resident arena of `bytes` fits in the RAM available now.  Unlike the GGUF tier the arena keeps no page cache
+/// to read through (it reads the file once and owns its memory), so it needs only a margin for the OS and the apps:
+/// max(2 GiB, 6% of the RAM); or, the OS trimming idle programs for it, where the RAM holds it with a quarter (at least
+/// 8 GiB) to spare and half of it is free now.  MAYA_ARENA_MARGIN_GB overrides the margin (and the free RAM alone
+/// decides).  Measured on a 32 GB laptop: the 18 GiB of Qwen4's experts load and run at 13.6-22 GB free, 1.6-2x the
+/// decode rate of the GGUF tier.
+bool arena_fits(uint64_t bytes, uint64_t* avail_out = nullptr, uint64_t* margin_out = nullptr);
+/// How much of an expert RAM tier to register with CUDA: `requested` (0 = all), except that under Windows' WDDM, where
+/// registered host memory counts against the GPU's shared memory (half the RAM), 0 becomes 40% of the RAM - the rest of
+/// the tier stays resident through the working-set lock, read by the CPU lane as fast.  MAYA_PIN_LIMIT_GB overrides.
+uint64_t host_pin_limit(uint64_t requested);
 
 //
 // For a PC whose RAM cannot hold every expert (CYBER-FROST-3.8: 78 GB of Q5_K / IQ4_NL experts; a 64 GB PC) the

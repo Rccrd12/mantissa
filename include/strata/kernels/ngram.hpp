@@ -28,8 +28,15 @@
 namespace strata::kernels {
 
 // ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
-inline constexpr int NG_N_EMBD = 2560;          // n_embd
-inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
+//
+// **THE WIDTHS BELOW ARE QWEN3.8-FLASH-NEXT'S, AND SINCE THE QWEN4 PORT THEY ARE THE MAXIMUM, NOT THE MODEL.**
+// Qwen4 35B-A3B is the same qwen4exp PLE with n_embd 2048 and a 128-wide head (16 x 128 = 2048), so
+// `NG_N_EMBD`, `NG_HC_DIM`, `PLE_HEAD_DIM` and `PLE_ROW_BYTES` may size a worst-case buffer but must not drive
+// indexing: the model's own values are `ple_geometry()` (set once at load, `ple_set_geometry`).  The counts that
+// both models share (n-gram size, heads, conv kernel, history, hc) stay compile-time, and `ple_from_gguf`
+// refuses a file whose metadata says otherwise.
+inline constexpr int NG_N_EMBD = 2560;          // n_embd (the maximum: Qwen3.8-Flash-Next's)
+inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input (the maximum)
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
@@ -61,8 +68,33 @@ struct PleConsts {
     uint64_t mult[NGRAM_SIZE];
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
+    int32_t eos = PLE_EOS_TOKEN_ID;   ///< `qwen4exp.ple.eos_token_id`: the cut token and the missing-predecessor fill
 };
+/// Qwen3.8-Flash-Next's constants, as transcribed.  The fallback when a GGUF carries no `qwen4exp.ple.*` keys.
 PleConsts ple_artifact_consts();
+
+/// The PLE's per-model geometry (the Qwen4 port).  Defaults are Qwen3.8-Flash-Next's, so a process that never
+/// calls `ple_set_geometry` behaves exactly as before.
+struct PleGeometry {
+    int n_embd = NG_N_EMBD;          ///< the model's width = PLE_N_HEADS * head_dim
+    int hc = NG_HC;                  ///< hyper-connection streams
+    int head_dim = PLE_HEAD_DIM;     ///< `embedding_length_per_layer_input`: one table row's elements
+    int32_t image_token = 0;         ///< `ple.image_token_id` (0: none - an image position hashes as eos)
+    int hc_dim() const { return hc * n_embd; }
+};
+const PleGeometry& ple_geometry();
+/// Set once at load, BEFORE any PLE buffer is sized or any graph captured.  Throws std::invalid_argument for a
+/// geometry the kernels cannot run (n_embd above NG_N_EMBD, head_dim * PLE_N_HEADS != n_embd, hc != NG_HC).
+void ple_set_geometry(const PleGeometry& g);
+
+/// Reads `qwen4exp.ple.*` from a GGUF's metadata: the hash constants (layer_multipliers, head_vocab_sizes,
+/// head_offsets, eos_token_id), the image token and the head width (`embedding_length_per_layer_input`), and
+/// checks the counts this engine compiles in (ngram_size 3, heads_per_ngram 8, conv_kernel 4, the PLE at
+/// layer 1 only).  `n_embd` and `hc` are the model's (ModelGeometry).  Returns false with `err` on a
+/// contradiction.  A file without the keys (Qwen3.8's second shard alone) leaves Qwen3.8-Flash-Next's
+/// constants and sets `found` false.
+bool ple_from_gguf(const std::string& gguf_path, int n_embd, int hc, PleGeometry& g, PleConsts& c, bool& found,
+                   std::string& err);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///
@@ -95,6 +127,13 @@ int iq4nl_code(int code);
 /// so byte j carries elements j and j+16 - NOT 2j and 2j+1, which is the natural reading and which produces
 /// a perfectly plausible embedding of the wrong 160 values.
 void iq4nl_dequant_row(const uint8_t* row, float* out160);
+
+/// The table types the reader decodes: IQ4_NL (the Qwen3.8 files and unsloth's engram-IQ4_NL), Q5_0 (ggml-org's
+/// Q4_K_M), Q5_1, Q8_0, F16, BF16 and F32.  Bytes of one `head_dim`-element row, 0 for an unsupported type.
+uint32_t ple_row_bytes(uint32_t ggml_type, int head_dim);
+/// One row of `head_dim` elements of type `ggml_type` -> floats, times `scale` when `scale != 1` (the table's
+/// optional `per_layer_token_embd.scale`, which llama.cpp applies after the gather).
+void ple_dequant_row(uint32_t ggml_type, const uint8_t* row, int head_dim, float scale, float* out);
 
 /// How the table's rows are read (plan v0.3 P2). `Direct` is the default: unbuffered 4 KiB reads from the SSD,
 /// so the table never occupies RAM or the OS file cache. `Mmap` is the earlier memory-mapped path, kept as the
@@ -145,6 +184,11 @@ public:
     void close();
     bool is_open() const;
     uint64_t rows() const;
+    /// The table's own row width (its shape[0]) and type, known after `open`.  A gather writes
+    /// PLE_N_HEADS * head_dim() floats per token.
+    int head_dim() const;
+    uint32_t type() const;
+    float scale() const;
 
     /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values
     /// occupy `out[h*160, (h+1)*160)`, which is what `ggml_get_rows` does and what makes the result a plain

@@ -228,6 +228,9 @@ struct QsaState {
     int kv_mode = 0;
     int64_t n_slots = 0;
     strata::kernels::KvHostPools host;
+    /// The host copy's growth (qsa_kv_host_reserve) when it is mapped as the sequence reaches it (CUDA virtual
+    /// memory on the host, MAYA_KV_GROW); null when the whole context's copy was pinned at the start.
+    void* host_grow = nullptr;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
 
@@ -297,6 +300,15 @@ inline int qsa_kv_format(const QsaState& st) {
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+/// KV streaming: the host copy of a state that grows (host_grow) gets memory for cells [0, cells) and a margin
+/// past them - call it, on the host, before anything writes or reads those cells (a prompt's pass, a verify
+/// window, a drafter's step).  The copy's addresses never change.  False (with `err`) when the RAM is not there;
+/// true at once for a state that does not grow, or when the cells are already backed.
+bool qsa_kv_host_reserve(const QsaState& st, int64_t cells, std::string& err);
+/// The same for `n` states (a session's QSA layers).
+bool qsa_kv_host_reserve(const QsaState* states, int64_t n, int64_t cells, std::string& err);
+/// The RAM the growing host copies will still take at a full context (the arena's choice counts it as taken).
+uint64_t qsa_kv_host_pending();
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

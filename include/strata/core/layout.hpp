@@ -50,13 +50,31 @@ struct ModelGeometry {
 
     // MoE, on every layer
     int64_t n_expert = 512;
-    int64_t n_ff = 640;
+    int64_t n_ff = 640;              ///< the routed experts' width (the shared expert's is n_ff_shexp)
+    int64_t n_expert_used = 10;      ///< experts per token
+    int64_t n_ff_shexp = 640;
+
+    // the n-gram table (PLE) and the vocabulary
+    int64_t ple_head_dim = 160;      ///< `embedding_length_per_layer_input`: 16 heads of it make n_embd
+    int64_t n_vocab = 248320;
 
     int64_t hc_dim() const { return hc * n_embd; }
     /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.
     int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
     int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
+
+/// The geometry of a qwen4exp GGUF, read from its metadata: Qwen3.8-Flash-Next and Qwen4 35B-A3B share the
+/// architecture and differ in every size (2560/2048 wide, 48/40 layers, 512/256 experts, ...).  Fails, naming the
+/// key, when the file is not qwen4exp or a size is missing; the defaults above are Qwen3.8-Flash-Next's.
+/// `path` is the model GGUF (its first shard is enough: the sizes are in every shard's metadata).
+bool geometry_from_gguf(const std::string& path, ModelGeometry& g, std::string& err);
+
+/// True when `g` has Qwen3.8-Flash-Next's sizes, the ones every kernel was first written for.
+inline bool geometry_is_canonical(const ModelGeometry& g) {
+    return g.n_embd == 2560 && g.n_layers == 48 && g.n_head == 24 && g.hc_lr == 320 && g.ssm_v_heads == 48 &&
+           g.n_ff == 640;
+}
 
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and this is the first of the two.

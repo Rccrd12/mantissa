@@ -145,10 +145,11 @@ export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_p
 // CYBER-FROST-3.8-PS (Qwen3.8's template, thinking always on): Off (the think block closed the way its Qwen base writes
 // thinking off - frontend.ChatTemplate) and its three reasoning efforts, low / medium / xhigh
 // Hy4-flash (Tencent's template): High, or Off (its no_think) - the only two it is made for
-const THINK_LEVELS = {glm: ["none", "low", "high", "max"], deepseek: ["none", "low", "high", "max"],
+// Qwen4-35B-A3B (Qwen4's template): Off and its own three, low / high (its default) / xhigh - the server writes them so
+const THINK_LEVELS = {qwen4: ["none", "low", "high", "xhigh"], glm: ["none", "low", "high", "max"], deepseek: ["none", "low", "high", "max"],
                       minimax: ["none", "auto", "low", "medium", "high", "xhigh", "max"], qwen: ["none", "low", "medium", "xhigh"],
                       hy4: ["none", "high"]};
-const THINK_DEFAULT = {glm: "max", deepseek: "high", minimax: "auto", qwen: "xhigh", hy4: "high"};   // (the run config's level wins: loadHealth)
+const THINK_DEFAULT = {qwen4: "high", glm: "max", deepseek: "high", minimax: "auto", qwen: "xhigh", hy4: "high"};   // (the run config's level wins: loadHealth)
 const LEVEL = {none: ["Off", "Answers right away"], auto: ["Auto", "It decides whether to think"], low: ["Low", "A short think"],
                medium: ["Medium", "A moderate think"], high: ["High", "Thinks it through"], xhigh: ["XHigh", "Thinks hard"],
                max: ["Max", "The most thorough, and the longest"]};
@@ -165,13 +166,16 @@ export const THINK_TITLES = {
             xhigh: "Effort extra-high: it decides whether to think, and thinks hard",
             max: "Effort max: it decides whether to think - the most thorough, and the longest"},
   hy4: {none: "No thinking: it answers right away (Hy4's no_think)", high: "Hy4's High: thinks it through (its default)"},
+  qwen4: {none: "No thinking: it answers right away (Qwen4's effort off)", low: "Reasoning effort low: a short think",
+          high: "Reasoning effort high (its default): thinks it through",
+          xhigh: "Reasoning effort xhigh: checks its assumptions and alternatives - the most thorough"},
   qwen: {none: "No thinking: it answers right away", low: "Reasoning effort low: a short think", medium: "Reasoning effort medium: thinks it through",
          xhigh: "Reasoning effort xhigh (its default): checks its assumptions and alternatives - the most thorough"},
 };
 // the running model's family, its thinking levels (THINKING, LEVELS: live bindings) and their titles
 export const familyOf = (model = S.health.model) =>
   (/deepseek/i.test(model || "") ? "deepseek" : /minimax/i.test(model || "") ? "minimax"
-    : /cyber-frost|qwen/i.test(model || "") ? "qwen" : /hy4/i.test(model || "") ? "hy4" : "glm");
+    : /qwen4/i.test(model || "") ? "qwen4" : /cyber-frost|qwen/i.test(model || "") ? "qwen" : /hy4/i.test(model || "") ? "hy4" : "glm");
 export let THINKING = THINK_LEVELS.glm;
 export let LEVELS = [];
 export function setFamily(model) {
@@ -222,7 +226,8 @@ function ownKeyOnce(key) {
   return key;
 }
 export const prefsKey = () => ownKeyOnce(isGlm53() ? GLM53_KEY
-  : {deepseek: "sampling_deepseek", minimax: "sampling_minimax", qwen: "sampling_qwen", hy4: "sampling_hy4"}[familyOf()] || "sampling");
+  : {deepseek: "sampling_deepseek", minimax: "sampling_minimax", qwen: "sampling_qwen", qwen4: "sampling_qwen4",
+     hy4: "sampling_hy4"}[familyOf()] || "sampling");
 export let P = null;                     // the running model's chat settings: its defaults, then its user's own choices
 // stored: only what the user chose (a preset, a slider, a level) - the model's own defaults fill the rest, so they apply
 // until its user picks something.  Before (prefs_v 3) a change saved every value as it was then, the defaults too:

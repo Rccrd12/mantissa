@@ -393,6 +393,93 @@ inline void row_dot_k(const uint8_t* row, int nblocks, const block_q8_K* const* 
     }
 }
 
+// The same rows on AVX-VNNI (Intel Alder Lake and later - Core Ultra's P- and E-cores - and AMD Zen 5): each token's
+// `madd(maddubs(q, y), scale)` and the add after it become one vpdpwssd into the block's int32 lanes.  vpdpwssd adds
+// the two int16 x int16 products to the lane exactly as madd + add do (no saturation: ggml's lanes, the same bits);
+// a token's chunk is then two maddubs and two vpdpwssd instead of two maddubs, two madd and three adds - the K-quant
+// rows are bound by those vector ops (Qwen4 35B-A3B's Q4_K / Q5_K experts: ~4-5 GB/s a core at two tokens).  A
+// function of its own instruction set (GCC / Clang: a target attribute; MSVC: /arch:AVX2 compiles the intrinsic), run
+// only where k_vnni() finds AVX-VNNI.  MAYA_NO_AVXVNNI_K=1 keeps the AVX2 form (the A/B arm).
+#if !defined(MAYA_NO_AVXVNNI) && \
+    (defined(_MSC_VER) || (defined(__clang__) && __clang_major__ >= 12) || \
+     (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
+#define IQ256_K_VNNI 1
+#if defined(__GNUC__) || defined(__clang__)
+#define IQ256_VNNI_ATTR __attribute__((target("avx2,fma,f16c,avxvnni"), noinline))
+#else
+#define IQ256_VNNI_ATTR __declspec(noinline)
+#endif
+template <int TY, int NT>
+IQ256_VNNI_ATTR void row_dot_k_vnni(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+    constexpr int bytes = TY == 12 ? 144 : 176, qs_off = TY == 12 ? 16 : 48;
+    __m256 accf[NT];
+    __m128 accm[NT];
+    float summs[NT];
+    for (int t = 0; t < NT; ++t) {
+        accf[t] = _mm256_setzero_ps();
+        accm[t] = _mm_setzero_ps();
+        summs[t] = 0.0f;
+    }
+    const __m256i m4 = _mm256_set1_epi8(0x0f), one = _mm256_set1_epi8(1);
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk = row + (size_t) i * bytes;
+        uint32_t utmp[4];
+        k_scales(blk + 4, utmp);
+        uint8_t s8[8];
+        std::memcpy(s8, utmp, 8);
+        const __m128i mins = _mm_cvtepu8_epi16(_mm_set_epi32(0, 0, (int) utmp[3], (int) utmp[2]));
+        __m256i qh = _mm256_setzero_si256();
+        if constexpr (TY == 13) qh = _mm256_loadu_si256((const __m256i*) (blk + 16));
+        __m256i acci[NT];
+        for (int t = 0; t < NT; ++t) acci[t] = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+            const __m256i q = _mm256_loadu_si256((const __m256i*) (blk + qs_off + 32 * j));
+            __m256i lo = _mm256_and_si256(q, m4), hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
+            if constexpr (TY == 13) {
+                lo = _mm256_add_epi8(lo, _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 2 * j), one), 4));
+                hi = _mm256_add_epi8(hi, _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 2 * j + 1), one), 4));
+            }
+            const __m256i sl = sc32(s8[2 * j]), sh = sc32(s8[2 * j + 1]);
+            for (int t = 0; t < NT; ++t) {
+                const __m256i yl = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 64 * j));
+                const __m256i yh = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 64 * j + 32));
+                acci[t] = _mm256_dpwssd_avx_epi32(acci[t], _mm256_maddubs_epi16(lo, yl), sl);
+                acci[t] = _mm256_dpwssd_avx_epi32(acci[t], _mm256_maddubs_epi16(hi, yh), sh);
+            }
+        }
+        const float dx = h2f(u16(blk)), mx = h2f(u16(blk + 2));
+        for (int t = 0; t < NT; ++t) {
+            const float d = y[t][i].d * dx, dmin = -y[t][i].d * mx;
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
+            const __m256i bs = _mm256_loadu_si256((const __m256i*) y[t][i].bsums);
+            const __m128i prod = _mm_madd_epi16(mins, _mm_hadd_epi16(_mm256_castsi256_si128(bs), _mm256_extracti128_si256(bs, 1)));
+            if constexpr (TY == 12) {
+                accm[t] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), accm[t]);
+            } else {
+                const __m128i z = _mm_setzero_si128();
+                const float sm = (float) _mm_cvtsi128_si32(_mm_hadd_epi32(_mm_hadd_epi32(prod, z), z));
+                summs[t] = q5k_fused.load(std::memory_order_relaxed) ? std::fma(dmin, sm, summs[t]) : summs[t] + dmin * sm;
+            }
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        if constexpr (TY == 12) {
+            __m128 am = _mm_add_ps(accm[t], _mm_movehl_ps(accm[t], accm[t]));
+            am = _mm_add_ss(am, _mm_movehdup_ps(am));
+            res[t] = hsum_ggml(accf[t]) + _mm_cvtss_f32(am);
+        } else {
+            res[t] = hsum_ggml(accf[t]) + summs[t];
+        }
+    }
+}
+#endif
+
+bool k_vnni_probe();
+inline bool k_vnni() {
+    static const bool on = k_vnni_probe();
+    return on;
+}
+
 // IQ1_M follows the pinned ggml AVX2 dot's float recurrence and its int32 lanes per block; the grid/scales/delta signs
 // are decoded once for the entire token group.  Built for Broadwell, where ggml's dot is bound by the number of uops it
 // issues: the grid bytes are -1/0/+1, so ggml's |g| x sign(q8, g) is sign(q8, g) and the 2s+1 <= 15 scales go into
@@ -414,6 +501,29 @@ inline uint64_t pdep64(uint64_t a, uint64_t m) {   // (asm: this file is built w
 }
 inline void cpuid0(unsigned leaf, unsigned r[4]) { __cpuid_count(leaf, 0, r[0], r[1], r[2], r[3]); }
 #endif
+// AVX-VNNI (CPUID.(EAX=7,ECX=1):EAX bit 4), for the K-quant rows' vpdpwssd form; MAYA_NO_AVXVNNI_K=1 turns it off
+inline void cpuid_sub(unsigned leaf, unsigned sub, unsigned r[4]) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    int x[4];
+    __cpuidex(x, (int) leaf, (int) sub);
+    for (int k = 0; k < 4; ++k) r[k] = (unsigned) x[k];
+#else
+    __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
+#endif
+}
+bool k_vnni_probe() {
+#if defined(IQ256_K_VNNI)
+    if (const char* v = std::getenv("MAYA_NO_AVXVNNI_K"); v != nullptr && std::atoi(v) != 0) return false;
+    unsigned r[4];
+    cpuid_sub(0, 0, r);
+    if (r[0] < 7) return false;
+    cpuid_sub(7, 1, r);
+    return ((r[0] >> 4) & 1) != 0;
+#else
+    return false;
+#endif
+}
+
 // BMI2's pdep where it is fast: Intel since Haswell, AMD since Zen 3 (Zen 1/2 and Hygon run it in microcode).
 // DS4_IQ1M_PDEP=0/1 picks the form on a BMI2 CPU (both exact; the start check tests the one in use).  Probed on
 // first use (a function-local static), only ever reached behind cpu_avx2_ok(): no code of this TU runs before main.
@@ -520,8 +630,29 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
         else row_dot_iq1m<NT, false>(row, nblocks, y, res);
     }
     else if constexpr (TY == 17) row_dot_iq2xs<NT>(row, nblocks, y, res);
-    else if constexpr (TY == 12 || TY == 13) row_dot_k<TY, NT>(row, nblocks, y, res);
+    else if constexpr (TY == 12 || TY == 13) {
+#if defined(IQ256_K_VNNI)
+        if (k_vnni()) { row_dot_k_vnni<TY, NT>(row, nblocks, y, res); return; }
+#endif
+        row_dot_k<TY, NT>(row, nblocks, y, res);
+    }
     else                    row_dot<TY, NT>(row, nblocks, y, res);
+}
+
+// MAYA_ROW_PREFETCH=N: the row loops prefetch the weight row N rows ahead (gate and up both) into L2 - a measurement
+// knob for small CPU expert phases (a few MB a layer over many cores), where the hardware streamers start again at
+// every 4 KB page; 0 (the default) prefetches nothing.  The arithmetic is unchanged.
+inline int row_prefetch() {
+    static const int n = [] {
+        const char* v = std::getenv("MAYA_ROW_PREFETCH");
+        const int k = v != nullptr ? std::atoi(v) : 0;
+        return k < 0 ? 0 : k > 64 ? 64 : k;
+    }();
+    return n;
+}
+
+inline void prefetch_row(const uint8_t* p, size_t bytes) {
+    for (size_t o = 0; o < bytes; o += 64) _mm_prefetch((const char*) p + o, _MM_HINT_T1);
 }
 
 template <int TY, int NT>
@@ -532,7 +663,16 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     const int nb = n / QK_K;
     float g[NT], u[NT];
     const bool pd = TY == 29 && iq1m_pdep();
+    const int pf = row_prefetch();
+    for (int r = r0 + 1; pf > 0 && r < r0 + pf && r < r1; ++r) {
+        prefetch_row(blob + (size_t) r * gu_row, gu_row);
+        prefetch_row(blob + up_off + (size_t) r * gu_row, gu_row);
+    }
     for (int r = r0; r < r1; ++r) {
+        if (pf > 0 && r + pf < r1) {
+            prefetch_row(blob + (size_t) (r + pf) * gu_row, gu_row);
+            prefetch_row(blob + up_off + (size_t) (r + pf) * gu_row, gu_row);
+        }
         row_dot_any<TY, NT>(blob + (size_t) r * gu_row, nb, y, g, pd);
         row_dot_any<TY, NT>(blob + up_off + (size_t) r * gu_row, nb, y, u, pd);
         for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
@@ -545,7 +685,10 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float res[NT];
     const bool pd = TY == 29 && iq1m_pdep();
+    const int pf = row_prefetch() > 0 ? (int) ((size_t) row_prefetch() * 2048 / (row_bytes > 0 ? row_bytes : 1)) + 1 : 0;
+    for (int r = r0 + 1; pf > 0 && r < r0 + pf && r < r1; ++r) prefetch_row(w + (size_t) r * row_bytes, row_bytes);
     for (int r = r0; r < r1; ++r) {
+        if (pf > 0 && r + pf < r1) prefetch_row(w + (size_t) (r + pf) * row_bytes, row_bytes);
         row_dot_any<TY, NT>(w + (size_t) r * row_bytes, n / QK_K, y, res, pd);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }
