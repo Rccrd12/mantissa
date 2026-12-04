@@ -9521,8 +9521,10 @@ int main(int argc, char** argv) {
                         (double) pool.multi_bytes / 1e6 / std::max(1e-9, pool.ms_multi_gu + pool.ms_multi_down),
                         (drive.cpu_ms - pool_ms0) / rounds);
         if (rounds > 0)
-            std::printf("%-24s plan %.3f  activation quantize %.3f  jobs %.3f  run %.3f ms/round\n", "dispatch",
-                        drive.d.ms_plan / rounds, drive.d.ms_actq / rounds, drive.d.ms_jobs / rounds,
+            std::printf("%-24s plan %.3f (begin_layer %.3f, publish %.3f)  activation quantize %.3f  jobs %.3f "
+                        "(blob %.3f)  run %.3f ms/round\n", "dispatch",
+                        drive.d.ms_plan / rounds, drive.d.ms_begin / rounds, drive.d.ms_publish / rounds,
+                        drive.d.ms_actq / rounds, drive.d.ms_jobs / rounds, drive.d.ms_blob / rounds,
                         drive.d.ms_run / rounds);
         if (rounds > 0 && !drive.d.usage.empty())
             std::printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",
