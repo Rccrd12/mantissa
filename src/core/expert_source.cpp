@@ -4,6 +4,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 
 #include "strata/core/pinned.hpp"
+#include "strata/platform/memory.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -1336,6 +1337,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     }
     arena_ = a;
     base_ = a->data();
+    from_gguf_ = from_gguf;
     pinned_bytes_ = a->registered_bytes;
     // plan v0.3 P6: device aliases of the mapped registration, for the PCIe share of the misses
     dev_slice_.clear();
@@ -1364,6 +1366,26 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 }
 
 void ArenaExpertSource::close() {
+    if (restorer_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(spill_mu_);
+            restore_quit_ = true;
+        }
+        spill_cv_.notify_all();
+        restorer_.join();
+    }
+    restore_quit_ = false;
+    restore_go_ = false;
+    delete spill_src_;
+    spill_src_ = nullptr;
+    spill_on_ = spill_any_ = false;
+    state_.reset();
+    uses_.reset();
+    spilled_n_ = spill_events_ = restored_n_ = 0;
+    spilled_bytes_ = 0;
+    to_install_ = 0;
+    gpu_res_ = nullptr;
+    from_gguf_ = false;
     if (arena_ != nullptr) {
         delete (PinnedArena*) arena_;
         arena_ = nullptr;
@@ -1394,6 +1416,12 @@ const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
     const int64_t idx = layer * n_expert_ + expert;
     if (idx < 0 || idx >= blobs_) return nullptr;
     ++reads_;
+    if (spill_on_) {   // (a count a pair, relaxed: a lost increment only blurs the coldness a little)
+        std::atomic<uint32_t>& u = uses_[(size_t) idx];
+        u.store(u.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        // given back to the OS: read from the model file into the staging ring, as the GGUF tier's misses
+        if (spill_any_ && state_[(size_t) idx].load(std::memory_order_acquire) != 0) return spill_src_->blob(layer, expert);
+    }
     // Pointer arithmetic into resident memory.  No fault, no copy, no mapping - which is the entire point of
     // this class over `FileExpertSource`.
     return base_ + strata::kernels::cpu::expert_layout().blob_offset(layer, expert);
@@ -1630,6 +1658,7 @@ void GgufExpertSource::close() {
         if (m.base != nullptr) UnmapViewOfFile((LPCVOID) m.base);
         if (m.mapping != nullptr) CloseHandle((HANDLE) m.mapping);
         if (m.file != nullptr) CloseHandle((HANDLE) m.file);
+        if (m.dfile != nullptr) CloseHandle((HANDLE) m.dfile);
 #else
         if (m.base != nullptr) munmap((void*) m.base, (size_t) m.bytes);
         if (m.fd >= 0) ::close(m.fd);
@@ -1691,6 +1720,30 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
             m.mapping = h;
             m.base = (const uint8_t*) view;
             m.bytes = (uint64_t) sz.QuadPart;
+            // the misses read unbuffered (FILE_FLAG_NO_BUFFERING), a slice per read, many at once, when the caller
+            // asks (the arena's spill: the RAM is short, so the page cache must not grow) or MAYA_EXPERT_DIRECT=1
+            {
+                const char* dv = std::getenv("MAYA_EXPERT_DIRECT");
+                const bool want = dv != nullptr ? std::atoi(dv) != 0 : want_direct_;
+                if (want) {
+                    HANDLE d = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                           FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+                    if (d != INVALID_HANDLE_VALUE) {
+                        void* probe = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                        OVERLAPPED ov{};
+                        ov.hEvent = ev;
+                        DWORD got = 0;
+                        bool ok = probe != nullptr && ev != nullptr;
+                        if (ok && !ReadFile(d, probe, 4096, nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) ok = false;
+                        if (ok && (!GetOverlappedResult(d, &ov, &got, TRUE) || got != 4096)) ok = false;
+                        if (probe != nullptr) VirtualFree(probe, 0, MEM_RELEASE);
+                        if (ev != nullptr) CloseHandle(ev);
+                        if (ok) m.dfile = d;
+                        else CloseHandle(d);
+                    }
+                }
+            }
 #else
             const int fd = ::open(path.c_str(), O_RDONLY);
             struct stat st{};
@@ -1782,7 +1835,7 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
 #if !defined(_WIN32)
     for (const Map& m : maps_) if (m.dfd < 0) direct_ = false;
 #else
-    direct_ = false;
+    for (const Map& m : maps_) if (m.dfile == nullptr) direct_ = false;
 #endif
     if (direct_) {   // a sample of experts read both ways must agree, or the mapping stays the way the misses are read
         const auto& lay2 = strata::kernels::cpu::expert_layout();
@@ -1871,10 +1924,55 @@ bool GgufExpertSource::read_part_direct(int64_t layer, int64_t expert, int part,
     }
     std::memcpy(to, bn.p + head, (size_t) bytes[part]);
     return true;
+#elif defined(_WIN32)
+    const Map& m = maps_[(size_t) map_of_[(size_t) layer]];
+    if (m.dfile == nullptr) return false;
+    const uint8_t* src[3];
+    uint64_t bytes[3], off[3];
+    parts(layer, expert, src, bytes, off);
+    const auto& fm = strata::kernels::cpu::expert_layout().fmt[(size_t) layer];
+    uint8_t* to = part == 0 ? dst : part == 1 ? dst + fm.up_off : dst + fm.down_off;
+    // as Linux: rounded out to 4 KB (the sector multiple FILE_FLAG_NO_BUFFERING wants) into this thread's bounce
+    // buffer; an overlapped read on the shared handle, waited for on this thread's event (reads of many threads at once)
+    struct Bounce {
+        uint8_t* p = nullptr;
+        size_t cap = 0;
+        HANDLE ev = nullptr;
+        ~Bounce() {
+            if (p != nullptr) VirtualFree(p, 0, MEM_RELEASE);
+            if (ev != nullptr) CloseHandle(ev);
+        }
+    };
+    static thread_local Bounce bn;
+    const uint64_t a0 = off[part] & ~uint64_t{4095}, head = off[part] - a0, need = head + bytes[part];
+    const uint64_t len = (need + 4095) & ~uint64_t{4095};
+    if (len > 0xFFFFF000ull) return false;
+    if (bn.ev == nullptr && (bn.ev = CreateEventW(nullptr, TRUE, FALSE, nullptr)) == nullptr) return false;
+    if (bn.cap < len) {
+        if (bn.p != nullptr) VirtualFree(bn.p, 0, MEM_RELEASE);
+        bn.cap = (size_t) len + (1u << 20);
+        bn.p = (uint8_t*) VirtualAlloc(nullptr, bn.cap, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (bn.p == nullptr) { bn.cap = 0; return false; }
+    }
+    OVERLAPPED ov{};
+    ov.Offset = (DWORD) (a0 & 0xFFFFFFFFull);
+    ov.OffsetHigh = (DWORD) (a0 >> 32);
+    ov.hEvent = bn.ev;
+    DWORD got = 0;
+    if (!ReadFile((HANDLE) m.dfile, bn.p, (DWORD) len, nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) return false;
+    if (!GetOverlappedResult((HANDLE) m.dfile, &ov, &got, TRUE)) return false;
+    if ((uint64_t) got < need) return false;   // (short only at the end of the file, past the slice)
+    std::memcpy(to, bn.p + head, (size_t) bytes[part]);
+    return true;
 #else
     (void) layer; (void) expert; (void) part; (void) dst;
     return false;
 #endif
+}
+
+void GgufExpertSource::read_blob(int64_t layer, int64_t expert, uint8_t* dst) const {
+    if (direct_) for (int r = 0; r < 3; ++r) assemble_part(layer, expert, r, dst);
+    else assemble(layer, expert, dst);
 }
 
 void GgufExpertSource::assemble_part(int64_t layer, int64_t expert, int part, uint8_t* dst) const {
@@ -2118,7 +2216,7 @@ void GgufExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
         uint64_t bytes[3], off[3];
         parts(layer, e, src, bytes, off);
 #if defined(_WIN32)
-        if (prefetch != nullptr) {
+        if (prefetch != nullptr && !direct_) {   // (unbuffered reads fill their own ring slots)
             for (int r = 0; r < 3; ++r) batch[nb++] = {const_cast<uint8_t*>(src[r]), (size_t) bytes[r]};
             if (nb == 63) { (void) prefetch(GetCurrentProcess(), (ULONG_PTR) nb, batch, 0); nb = 0; }
         }
@@ -2150,6 +2248,259 @@ void GgufExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
             for (const auto& t : tasks) st_->queue.push_back(t);
         }
         st_->cv.notify_all();
+    }
+}
+
+}  // namespace strata::core
+
+// ================================ THE ARENA'S SPILL: THE SSD ONLY WHEN THE RAM RUNS OUT ================================
+
+namespace strata::core {
+
+namespace {
+constexpr uint64_t kGiB = 1ull << 30;
+// the restore starts this far above the floor (and 20 s after the last spill), and stops this far above it
+constexpr uint64_t kRestoreStart = 3 * kGiB, kRestoreKeep = 2 * kGiB;
+}  // namespace
+
+bool ArenaExpertSource::interior(int64_t idx, uint64_t& a0, uint64_t& a1) const {
+    // the whole pages inside the expert's blob (the arena starts on a page): its edge pages, shared with the
+    // neighbours, stay
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    const int64_t l = idx / n_expert_, e = idx % n_expert_;
+    const uint64_t off = lay.blob_offset(l, e), n = lay.blob_bytes(l);
+    const uint64_t pg = strata::platform::kPageBytes;
+    a0 = (off + pg - 1) & ~(pg - 1);
+    a1 = (off + n) & ~(pg - 1);
+    return a1 > a0;
+}
+
+bool ArenaExpertSource::enable_spill(int64_t per_layer, std::string& why) {
+    why.clear();
+    // (off by default until measured on the 32 GB laptop: MAYA_SPILL=1 turns it on)
+    if (const char* v = std::getenv("MAYA_SPILL"); v == nullptr || std::atoi(v) == 0) return false;
+    if (arena_ == nullptr || base_ == nullptr || n_expert_ <= 0) { why = "no arena"; return false; }
+    if (spill_on_) return true;
+    const PinnedArena* a = (const PinnedArena*) arena_;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (!from_gguf_ || gguf_.empty()) { why = "the experts were not read from the model's GGUF"; return false; }
+    if (a->backing == PageBacking::LargePages) { why = "the arena is on large pages, which are not given back a page at a time"; return false; }
+    if (pinned_bytes_ >= lay.total) { why = "CUDA registered the whole arena (its pages cannot be given back)"; return false; }
+    if (per_layer < 1) { why = "no dispatch width"; return false; }
+    state_.reset(new std::atomic<uint8_t>[(size_t) blobs_]);
+    uses_.reset(new std::atomic<uint32_t>[(size_t) blobs_]);
+    for (int64_t i = 0; i < blobs_; ++i) {
+        state_[(size_t) i].store(0, std::memory_order_relaxed);
+        uses_[(size_t) i].store(0, std::memory_order_relaxed);
+    }
+    lock_back_ = a->locked_bytes > 0;
+    per_layer_ = per_layer;
+    const uint64_t total = total_memory_bytes();
+    spill_low_ = std::max<uint64_t>(2 * kGiB, total / 100 * 6);
+    if (const char* v = std::getenv("MAYA_SPILL_LOW_GB")) {
+        const double gb = std::atof(v);
+        if (gb >= 0.0) spill_low_ = (uint64_t) (gb * (double) kGiB);
+    }
+    // what may go: the experts past the registered prefix (the GPU reads the registered ones over PCIe)
+    uint64_t can = 0;
+    for (int64_t i = 0; i < blobs_; ++i) {
+        uint64_t a0 = 0, a1 = 0;
+        if (!pinned(i / n_expert_, i % n_expert_) && interior(i, a0, a1)) can += a1 - a0;
+    }
+    if (can == 0) { why = "every expert is in CUDA-registered memory"; return false; }
+    const auto now = std::chrono::steady_clock::now();
+    last_look_ = last_decay_ = now;
+    last_spill_ = now - std::chrono::hours(1);
+    spill_on_ = true;
+    restore_quit_ = false;
+    restore_go_ = false;
+    restorer_ = std::thread([this] { restore_worker(); });
+    char buf[300];
+    std::snprintf(buf, sizeof buf, "the SSD only when the RAM runs out: under %.1f GiB free the least used experts "
+                  "(of %.1f GiB not registered with CUDA) give their RAM back and are read from the model file; read "
+                  "back when %.1f GiB are free (MAYA_SPILL=1)", (double) spill_low_ / (double) kGiB,
+                  (double) can / (double) kGiB, (double) (spill_low_ + kRestoreStart) / (double) kGiB);
+    why = buf;
+    return true;
+}
+
+void ArenaExpertSource::set_gpu_residency(const int32_t* host_res) {
+    gpu_res_ = host_res;
+    if (spill_src_ != nullptr) spill_src_->set_gpu_residency(host_res);
+}
+
+int64_t ArenaExpertSource::file_reads() const { return spill_src_ != nullptr ? spill_src_->staged() : 0; }
+
+bool ArenaExpertSource::stable(int64_t layer, int64_t expert) const {
+    if (!spill_any_ || layer < 0 || expert < 0 || expert >= n_expert_) return true;
+    const int64_t idx = layer * n_expert_ + expert;
+    return idx >= blobs_ || state_[(size_t) idx].load(std::memory_order_acquire) == 0;
+}
+
+bool ArenaExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
+    if (base_ == nullptr || dst == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
+    const int64_t idx = layer * n_expert_ + expert;
+    if (idx >= blobs_) return false;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (spill_any_ && state_[(size_t) idx].load(std::memory_order_acquire) != 0) spill_src_->read_blob(layer, expert, dst);
+    else std::memcpy(dst, base_ + lay.blob_offset(layer, expert), (size_t) lay.blob_bytes(layer));
+    return true;
+}
+
+void ArenaExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
+    if (!spill_any_ || ids == nullptr || k <= 0 || layer < 0) return;
+    // the routed experts given back that the CPU will compute: their reads start now (the stagers)
+    static thread_local std::vector<int32_t> out;
+    out.clear();
+    for (int64_t j = 0; j < k; ++j) {
+        const int32_t e = ids[j];
+        if (e < 0 || e >= n_expert_) continue;
+        const size_t i = (size_t) (layer * n_expert_ + e);
+        if (i >= (size_t) blobs_ || state_[i].load(std::memory_order_acquire) == 0) continue;
+        if (gpu_res_ != nullptr && gpu_res_[i] >= 0) continue;
+        out.push_back(e);
+    }
+    if (!out.empty()) spill_src_->begin_layer(layer, out.data(), (int64_t) out.size());
+}
+
+void ArenaExpertSource::maintain() {
+    if (!spill_on_) return;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    // the experts the restorer read back go in now, while no pointer is out
+    if (to_install_.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lk(spill_mu_);
+        for (int64_t i = 0; i < blobs_; ++i) {
+            if (state_[(size_t) i].load(std::memory_order_acquire) != 3) continue;
+            state_[(size_t) i].store(0, std::memory_order_release);
+            uint64_t a0 = 0, a1 = 0;
+            (void) interior(i, a0, a1);
+            --spilled_n_;
+            spilled_bytes_ -= a1 - a0;
+            ++restored_n_;
+            to_install_.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        if (spilled_n_ == 0 && restored_n_ > 0)
+            std::fprintf(stderr, "maya: the RAM is free again: every expert is back in RAM (%lld read back)\n",
+                         (long long) restored_n_);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_look_ < std::chrono::milliseconds(250)) return;
+    last_look_ = now;
+    if (now - last_decay_ > std::chrono::seconds(30)) {   // (the coldness follows what the conversation uses now)
+        last_decay_ = now;
+        for (int64_t i = 0; i < blobs_; ++i)
+            uses_[(size_t) i].store(uses_[(size_t) i].load(std::memory_order_relaxed) / 2, std::memory_order_relaxed);
+    }
+    uint64_t avail = 0;
+    if (!available_memory_bytes(avail)) return;
+    last_avail_ = avail;
+    if (avail < spill_low_) {
+        restore_go_ = false;
+        spill_to(spill_low_ + kGiB, avail);
+        last_spill_ = now;
+    } else if (spilled_n_ > 0 && avail > spill_low_ + kRestoreStart && now - last_spill_ > std::chrono::seconds(20)) {
+        if (!restore_go_.exchange(true)) spill_cv_.notify_one();
+    } else if (avail < spill_low_ + kRestoreKeep) {
+        restore_go_ = false;
+    }
+    (void) lay;
+}
+
+void ArenaExpertSource::spill_to(uint64_t want_free, uint64_t avail) {
+    if (spill_src_ == nullptr) {
+        // the model file, read unbuffered (the page cache must not take back the RAM just given), opened once
+        GgufExpertSource* g = new GgufExpertSource();
+        g->prefer_unbuffered(true);
+        std::string err;
+        if (!g->open(gguf_, blobs_ / n_expert_, n_expert_, per_layer_, err)) {
+            std::fprintf(stderr, "maya: the RAM is short but the model file cannot be opened for the experts' reads "
+                                 "(%s) - the experts stay in RAM\n", err.c_str());
+            delete g;
+            spill_on_ = false;
+            restore_go_ = false;
+            return;
+        }
+        if (gpu_res_ != nullptr) g->set_gpu_residency(gpu_res_);
+        spill_src_ = g;
+        spill_any_ = true;
+        std::fprintf(stderr, "maya: %s\n", g->note().c_str());
+    }
+    // the least used first; the experts CUDA registered stay (the GPU reads them over PCIe)
+    std::vector<std::pair<uint32_t, int32_t>> cand;
+    cand.reserve((size_t) blobs_);
+    for (int64_t i = 0; i < blobs_; ++i) {
+        if (state_[(size_t) i].load(std::memory_order_acquire) != 0 || pinned(i / n_expert_, i % n_expert_)) continue;
+        cand.emplace_back(uses_[(size_t) i].load(std::memory_order_relaxed), (int32_t) i);
+    }
+    std::sort(cand.begin(), cand.end());
+    const uint64_t need = want_free > avail ? want_free - avail : 0;
+    // a copy to the GPU still queued from the arena's pageable memory must not find its pages gone
+    (void) cudaDeviceSynchronize();
+    (void) cudaGetLastError();
+    uint64_t freed = 0;
+    int64_t n = 0;
+    {
+        std::lock_guard<std::mutex> lk(spill_mu_);
+        for (const auto& c : cand) {
+            if (freed >= need) break;
+            uint64_t a0 = 0, a1 = 0;
+            if (!interior(c.second, a0, a1)) continue;
+            state_[(size_t) c.second].store(1, std::memory_order_release);
+            if (!strata::platform::release_pages((uint8_t*) base_ + a0, a1 - a0)) {
+                state_[(size_t) c.second].store(0, std::memory_order_release);
+                break;
+            }
+            freed += a1 - a0;
+            ++n;
+        }
+        spilled_n_ += n;
+        spilled_bytes_ += freed;
+    }
+    ++spill_events_;
+    std::fprintf(stderr, "maya: the RAM is short (%.2f GiB free, floor %.1f): %lld of the least used experts gave back "
+                         "%.2f GiB (%lld now read from the SSD when routed, %.2f GiB)\n",
+                 (double) avail / (double) kGiB, (double) spill_low_ / (double) kGiB, (long long) n,
+                 (double) freed / (double) kGiB, (long long) spilled_n_, (double) spilled_bytes_ / (double) kGiB);
+}
+
+void ArenaExpertSource::restore_worker() {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    std::vector<uint8_t> tmp((size_t) lay.max_blob + strata::platform::kPageBytes);
+    for (;;) {
+        int64_t best = -1;
+        {
+            std::unique_lock<std::mutex> lk(spill_mu_);
+            spill_cv_.wait_for(lk, std::chrono::milliseconds(500), [this] { return restore_quit_.load() || restore_go_.load(); });
+            if (restore_quit_) return;
+            if (!restore_go_ || spill_src_ == nullptr) continue;
+            uint32_t hot = 0;
+            for (int64_t i = 0; i < blobs_; ++i) {
+                if (state_[(size_t) i].load(std::memory_order_acquire) != 1) continue;
+                const uint32_t u = uses_[(size_t) i].load(std::memory_order_relaxed);
+                if (best < 0 || u > hot) { best = i; hot = u; }
+            }
+            uint64_t avail = 0;
+            if (best < 0 || !available_memory_bytes(avail) ||
+                avail < spill_low_ + kRestoreKeep + (uint64_t) lay.blob_bytes(best / n_expert_)) {
+                restore_go_ = false;
+                continue;
+            }
+            state_[(size_t) best].store(2, std::memory_order_release);
+        }
+        uint64_t a0 = 0, a1 = 0;
+        (void) interior(best, a0, a1);
+        const int64_t l = best / n_expert_, e = best % n_expert_;
+        if (!strata::platform::reclaim_pages((uint8_t*) base_ + a0, a1 - a0, lock_back_)) {
+            state_[(size_t) best].store(1, std::memory_order_release);
+            restore_go_ = false;
+            continue;
+        }
+        // read whole, then only its own pages copied in (the edge pages kept theirs, and the neighbours read them)
+        spill_src_->read_blob(l, e, tmp.data());
+        const uint64_t off = lay.blob_offset(l, e);
+        std::memcpy((uint8_t*) base_ + a0, tmp.data() + (a0 - off), (size_t) (a1 - a0));
+        state_[(size_t) best].store(3, std::memory_order_release);
+        to_install_.fetch_add(1, std::memory_order_acq_rel);
     }
 }
 

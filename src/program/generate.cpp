@@ -5992,6 +5992,14 @@ int main(int argc, char** argv) {
         }
 #endif
         srcp = &arena_src;
+        // the SSD only when the RAM runs out: armed here, nothing read or allocated until the free RAM falls short
+        {
+            std::string why;
+            if (arena_src.enable_spill((int64_t) strata::kernels::cpu::MAXT * K, why))
+                std::fprintf(stderr, "maya generate: expert arena: %s\n", why.c_str());
+            else if (!why.empty())
+                std::fprintf(stderr, "maya generate: expert arena: no SSD spill (%s)\n", why.c_str());
+        }
     }
     strata::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker);
     if (o.no_ple_prefetch) strata::kernels::ple_prefetch_enable(false);
@@ -7187,6 +7195,7 @@ int main(int argc, char** argv) {
         thits.hit_out = drive.d.hit_out;
         drive.d.host_res = host_res.data();
         if (from_gguf) gguf_src.set_gpu_residency(host_res.data());   // (its stagers skip what the GPU computes)
+        else if (srcp == &arena_src) arena_src.set_gpu_residency(host_res.data());   // (the experts given back, as above)
         std::fprintf(stderr, "maya generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
     }
@@ -8595,7 +8604,8 @@ int main(int argc, char** argv) {
             int64_t dec_windows = 0, dec_T = 0;
             const int64_t decode_hits0 = drive.d.cache_hits;
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
-            const int64_t staged0 = from_gguf ? gguf_src.staged() : 0;
+            const int64_t staged0 = from_gguf ? gguf_src.staged() : arena_src.file_reads();
+            const int64_t spill_ev0 = arena_src.spill_events();
             const Clock::time_point stat_t0 = Clock::now();
             int64_t stat_next = 8;
             // the thinking budget: tokens of thinking left (0: not thinking, or no budget); force_end: the budget ran out
@@ -8746,7 +8756,7 @@ int main(int argc, char** argv) {
                     const double nt = (double) produced_n;
                     const int64_t h = drive.d.cache_hits - decode_hits0;
                     const int64_t look = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused - decode_look0;
-                    const int64_t staged = from_gguf ? gguf_src.staged() - staged0 : 0;
+                    const int64_t staged = (from_gguf ? gguf_src.staged() : arena_src.file_reads()) - staged0;
                     std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=0 "
                                 "vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f "
                                 "disk_gb=%.1f draft_acc=%lld draft_off=%lld\n",
@@ -8780,6 +8790,8 @@ int main(int argc, char** argv) {
                     if (adapt_thr.joinable()) adapt_thr.join();
                     dt_join += std::chrono::duration<double, std::milli>(Clock::now() - tj).count();
                 }
+                // between two windows, no expert pointer out: the arena gives RAM back / takes it again if it must
+                if (srcp == &arena_src) arena_src.maintain();
                 if (!adapt_ok) {
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
@@ -8853,6 +8865,15 @@ int main(int argc, char** argv) {
                                      "tier %.2f); the adaptive tier's thread ran %.2f ms/window; commit deferred: %s\n",
                              (decode_ms - dt_run - dt_commit - dt_draft) / w, dt_join / w, dt_adapt / w,
                              strata::core::Verifier::defer_enabled() ? "yes" : "no");
+                if (srcp == &arena_src && arena_src.spill_armed())
+                    std::fprintf(stderr, "maya decode timing: RAM free %.2f GiB; experts given back to the OS now %lld "
+                                         "(%.2f GiB), read from the SSD %.2f per window (%lld this request), RAM-short "
+                                         "events this request %lld, read back into RAM so far %lld\n",
+                                 (double) arena_src.last_free() / 1073741824.0, (long long) arena_src.spilled_now(),
+                                 (double) arena_src.spilled_bytes() / 1073741824.0,
+                                 (double) (arena_src.file_reads() - staged0) / w,
+                                 (long long) (arena_src.file_reads() - staged0),
+                                 (long long) (arena_src.spill_events() - spill_ev0), (long long) arena_src.restored());
                 const std::string pr = ver.profile_report();
                 if (!pr.empty()) std::fprintf(stderr, "maya decode GPU stages (ms/window):%s\n", pr.c_str());
             }
@@ -9675,6 +9696,7 @@ int main(int argc, char** argv) {
                                              mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
                                                        (float) o.spec_min_p);
             if (adapt_thr.joinable()) adapt_thr.join();
+            if (srcp == &arena_src) arena_src.maintain();   // (between two windows: see the server loop)
             if (fault_trace_on()) {
                 fr_prev = fault_count();
                 faults_commit += fr2 - fr1;

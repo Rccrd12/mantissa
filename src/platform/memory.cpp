@@ -57,6 +57,19 @@ void unlock_resident(void* p, uint64_t bytes) {
     for (uint64_t off = 0; off < bytes; off += chunk)
         VirtualUnlock((uint8_t*) p + off, (SIZE_T) (bytes - off < chunk ? bytes - off : chunk));
 }
+
+bool release_pages(void* p, uint64_t bytes) {
+    if (p == nullptr || bytes == 0) return false;
+    (void) VirtualUnlock(p, (SIZE_T) bytes);   // (pages not locked: ERROR_NOT_LOCKED, harmless)
+    return VirtualFree(p, (SIZE_T) bytes, MEM_DECOMMIT) != 0;
+}
+
+bool reclaim_pages(void* p, uint64_t bytes, bool lock) {
+    if (p == nullptr || bytes == 0) return false;
+    if (VirtualAlloc(p, (SIZE_T) bytes, MEM_COMMIT, PAGE_READWRITE) == nullptr) return false;
+    if (lock) (void) VirtualLock(p, (SIZE_T) bytes);
+    return true;
+}
 #else
 LockResult lock_resident(void* p, uint64_t bytes) {
     LockResult r;
@@ -70,6 +83,18 @@ LockResult lock_resident(void* p, uint64_t bytes) {
 
 void unlock_resident(void* p, uint64_t bytes) {
     if (p != nullptr && bytes != 0) munlock(p, bytes);
+}
+
+bool release_pages(void* p, uint64_t bytes) {
+    if (p == nullptr || bytes == 0) return false;
+    (void) munlock(p, bytes);
+    return madvise(p, bytes, MADV_DONTNEED) == 0;   // (a private anonymous page: zero-filled when touched again)
+}
+
+bool reclaim_pages(void* p, uint64_t bytes, bool lock) {
+    if (p == nullptr || bytes == 0) return false;
+    if (lock) (void) mlock(p, bytes);
+    return true;
 }
 #endif
 
