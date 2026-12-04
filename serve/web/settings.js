@@ -10,9 +10,9 @@ import {MOD, api, ctxfmt, fmt, gb, isPhone, modelName, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, S, confirmDialog, copyText, emit, presetOf, resetPrefs, savePrefs, setTheme,
         themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
-import {GLM_KV_BYTES, confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
+import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
         budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared} from "./server.js";
-import {ablateOf, chatInstructions, clearBrowser, estimateTokens, setAblate, updateCtxMeter} from "./chats.js";
+import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
 import {TurboButton} from "./turbo.js";
@@ -45,8 +45,7 @@ const Row = ({label, sub, children, htmlFor, cls = ""}) => html`<div class=${`se
   <span class="set-row__ctl">${children}</span></div>`;
 
 // the engines by their INFO engine_kind
-const ENGINES = {"glm-fast": "GLM fast path", ds4: "DeepSeek-V4.1 (maya-ds4)", mm3: "MiniMax-M3.1 (maya-mm3)",
-                 hy4: "Hy4-Flash (maya-hy4)"};
+const ENGINES = {qwen: "Qwen path", ik2: "Inkling 2"};
 
 // ------------------------------------------------------------------ General
 function General() {
@@ -71,10 +70,8 @@ function ModelCtx() {
   const v = ctx != null && stops[ctx] ? stops[ctx] : c && c.context;
   const changed = c && v !== c.context && !S.reload;
   const e = c ? ctxEstimate(v) : null;
-  // (the same line as the Models page's slider: the engine's measurement; GLM's streamed cache: 12 KB a token in RAM)
-  const glmWin = eng.engine_kind === "glm-fast" && c && +c.kv_resident > 0 ? +c.kv_resident : 0;
-  const est = S.reload ? `Reloading with a ${ctxfmt(S.reload.to)} context…`
-    : ctxHint(v, {live: true, now: c && c.context, win: glmWin, whole: true, ram: glmWin ? GLM_KV_BYTES : 0});
+  // (the same line as the Models page's slider: the engine's measurement)
+  const est = S.reload ? `Reloading with a ${ctxfmt(S.reload.to)} context…` : ctxHint(v, {live: true, now: c && c.context});
   const warns = [];
   if (c && changed) {
     const tested = c.tested || 262144;   // (the largest context run end to end on this engine)
@@ -188,7 +185,7 @@ function ChatDefaults() {
                  {id: "balanced", label: "Balanced", title: "Temperature 0.6, top-p 0.95, top-k 20"},
                  {id: "creative", label: "Creative", title: "Temperature 1.0, top-p 0.95, min-p 0.05"}]}/><//>
     <${Row} label="Thinking" sub="The level a new chat starts with. A chat changes its own with the speedometer in the message box.">
-      <${Seg} label="Thinking" value=${P.thinking} cls=${LEVELS.length > 4 ? "seg--many" : ""} onChange=${(id) => {
+      <${Seg} label="Thinking" value=${P.thinking} onChange=${(id) => {
         set({thinking: id});
         if (S.current && !S.current.messages.length) S.current.thinking = id;   // (the new chat on screen starts there too)
       }}
@@ -208,9 +205,6 @@ function ChatDefaults() {
           onInput=${(e) => set({seed: e.target.value.replace(/\D/g, "")})}/></label>
     </div>
     <${ThinkBudget}/>
-    ${(S.health.ablate || {}).available && html`<${Row} label="Refusal ablation (this chat)"
-        sub="Projects the model's refusal direction out of its answers. Off by default; the model's own default is on the Models page.">
-      <${Switch} label="Refusal ablation (this chat)" on=${ablateOf() === true} onChange=${setAblate}/><//>`}
     <div class="set-block set-block--pens"><span class="set-row__sub">Penalties: none by default (no model has any as a standard). Set one to discourage repeats.</span>
     <div class="set-pair set-pair--3">
       ${[["repetition_penalty", "Repetition", "1.0 off, e.g. 1.1"], ["frequency_penalty", "Frequency", "0 off, e.g. 0.3"],
@@ -311,15 +305,15 @@ function Data() {
 // (serve/savings.py: built-in prices per model, or the ones set here; the file keeps tokens, so a change counts every total
 // again)
 const PRICE_FIELDS = [["input", "Input"], ["cached", "Cached input"], ["output", "Output"]];
-const priceShow = (k, v) => (v == null ? "" : k !== "peak" && Number.isInteger(Math.round(v * 1e6) / 1e4) ? v.toFixed(2) : String(v));   // ($0.50)
-const priceText = (x) => Object.fromEntries(["input", "cached", "output", "peak"].map((k) => [k, priceShow(k, x[k])]));
+const priceShow = (k, v) => (v == null ? "" : Number.isInteger(Math.round(v * 1e6) / 1e4) ? v.toFixed(2) : String(v));   // ($0.50)
+const priceText = (x) => Object.fromEntries(["input", "cached", "output"].map((k) => [k, priceShow(k, x[k])]));
 const priceNum = (v) => (/^\s*(\d+\.?\d*|\.\d+)\s*$/.test(v) ? Number(v) : NaN);
 function PriceCard({p, onSaved}) {
   const [d, setD] = useState(priceText(p));
   useEffect(() => setD(priceText(p)), [JSON.stringify(p)]);
-  const def = p.default, peak = !!(def && def.peak);
-  const keys = PRICE_FIELDS.map(([k]) => k).concat(peak ? ["peak"] : []);
-  const bad = keys.filter((k) => Number.isNaN(priceNum(d[k])) || (k === "peak" && (priceNum(d[k]) < 1 || priceNum(d[k]) > 10)));
+  const def = p.default;
+  const keys = PRICE_FIELDS.map(([k]) => k);
+  const bad = keys.filter((k) => Number.isNaN(priceNum(d[k])));
   const now = priceText(p), dirty = keys.some((k) => d[k].trim() !== now[k]);
   const save = async (price) => {
     try {
@@ -337,12 +331,9 @@ function PriceCard({p, onSaved}) {
       ${PRICE_FIELDS.map(([k, label]) => html`<label class="field" for=${`${id}-${k}`}><span class="field__label">${label}</span>
         <span class="price__in"><span aria-hidden="true">$</span><input id=${`${id}-${k}`} class=${`input input--num${bad.includes(k) && d[k] !== "" ? " is-bad" : ""}`}
           inputmode="decimal" value=${d[k]} placeholder=${def ? priceShow(k, def[k]) : "0.00"} onInput=${(e) => setD({...d, [k]: e.target.value})}/></span></label>`)}
-      ${peak ? html`<label class="field" for=${`${id}-peak`}><span class="field__label">Peak hours</span>
-        <span class="price__in"><span aria-hidden="true">×</span><input id=${`${id}-peak`} class=${`input input--num${bad.includes("peak") && d.peak !== "" ? " is-bad" : ""}`}
-          inputmode="decimal" value=${d.peak} placeholder=${String(def.peak)} onInput=${(e) => setD({...d, peak: e.target.value})}/></span></label>` : null}
     </div>
     <div class="price__foot">
-      <span>Dollars per 1M tokens${peak ? ". DeepSeek's peak hours, weekdays 01–04 and 06–10 UTC, cost this many times as much" : ""}.</span>
+      <span>Dollars per 1M tokens.</span>
       ${p.custom && def ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => save(null)}>Use the built-in prices</button>` : null}
       ${dirty ? html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => setD(now)}>Cancel</button>` : null}
       <button type="button" class="btn btn--primary btn--sm" disabled=${!dirty || bad.length > 0}
@@ -424,22 +415,11 @@ function facts() {
   const m = S.metrics || {}, eng = m.engine || {}, hw = m.hardware || {}, st = m.hardware_static || {}, storage = m.storage;
   const ver = eng.maya_version || S.health.version;
   const kvPerTok = eng.kv_gb && eng.kv_ctx ? (eng.kv_gb * 1073741824) / eng.kv_ctx : null;
-  let kv;
-  if (eng.engine_kind === "glm-fast") {
-    const k = eng.kv === "int8" ? "8-bit (INT8)" : "16-bit";
-    kv = eng.kv_resident   // KV streaming (--kv-resident): the cache's VRAM is its window, not a cost per token
-      ? `${k} attention cache, streamed: ${fmt(eng.kv_resident)} positions per layer in VRAM, the rest in RAM`
-      : `${k} attention cache, in VRAM${kvPerTok ? ` (about ${fmt(kvPerTok / 1024)} KB a token, ${fmt(eng.kv_gb, 1)} GB at this size)` : ""}`;
-  } else {
-    const k = (eng.engine_kind === "mm3"   // (MiniMax's: maya-mm3's KV formats)
-      ? {bf16: "16-bit (BF16)", int8: "8-bit (INT8)", fp8: "8-bit (FP8)", fp4: "4-bit (FP4)", nvfp4: "4-bit (NVFP4)",
-         mxfp4: "4-bit (MXFP4)", q4: "4-bit"}
-      : {int8: "8-bit", q4_0: "4-bit (Hadamard-rotated)", fp16: "16-bit", bf16: "16-bit", f32: "32-bit",
-         fp4: "4-bit FP4 as DeepSeek stores it (the recent-token window FP8)"})[eng.kv] || eng.kv;
-    // (DeepSeek's engine says a window as long as its context: all of it in VRAM)
-    const win = +eng.kv_resident > 0 && +eng.kv_resident < (eng.max_context || Infinity) ? +eng.kv_resident : 0;
-    kv = k ? `${k}${win ? `, streamed: ${fmt(win)} positions per layer in VRAM, the rest in RAM` : ", all in VRAM"}` : null;
-  }
+  const k = {int8: "8-bit (INT8)", k8v4: "8-bit keys, 4-bit values", q4_0: "4-bit", fp16: "16-bit", bf16: "16-bit",
+             fp8: "8-bit (FP8)"}[eng.kv] || eng.kv;
+  const win = +eng.kv_resident > 0 && +eng.kv_resident < (eng.max_context || Infinity) ? +eng.kv_resident : 0;
+  const kv = k ? `${k}${win ? `, ${fmt(win)} positions in VRAM, the rest in pinned RAM` : ", all in VRAM"}` +
+    (kvPerTok && !win ? ` (about ${fmt(kvPerTok / 1024)} KB a token, ${fmt(eng.kv_gb, 1)} GB at this size)` : "") : null;
   const gpus = hw.gpus || [];
   const link = (g) => `Gen${g.pcie_gen_max || g.pcie_gen || "?"}${g.pcie_width ? ` x${g.pcie_width}` : ""}`;
   const pcie = gpus.length > 1 ? (gpus.every((g) => link(g) === link(gpus[0])) ? `${link(gpus[0])} on all ${gpus.length} GPUs`
@@ -452,19 +432,10 @@ function facts() {
     ["Context", eng.max_context ? `${fmt(eng.max_context)} tokens` : null],
     ["Trained for", eng.trained_context ? `up to ${fmt(eng.trained_context)} tokens` : null],
     ["KV cache", kv],
-    // (maya-hy4: the experts in VRAM, the others computed on the CPU from RAM - none read from the SSD)
-    ["Experts", eng.experts && eng.engine_kind === "hy4"
-                ? `${fmt(eng.experts)} routed; ${+eng.vram_slots >= +eng.experts ? "all of them in VRAM"
-                    : `${fmt(+eng.vram_slots || 0)} in VRAM, the others computed on the CPU from RAM`}`
-                : eng.experts ? `${fmt(eng.experts)} routed; room for ${fmt(eng.expert_slots || 0)} in VRAM` +
+    ["Experts", eng.experts ? `${fmt(eng.experts)} routed; room for ${fmt(eng.expert_slots || 0)} in VRAM` +
                  `${eng.ram_slots ? ` and ${fmt(eng.ram_slots)} in RAM` : ""}` +
                  `${+eng.expert_slots + (+eng.ram_slots || 0) >= +eng.experts ? "" : ", the rest read from the SSD"}` : null],
-    ["Speculation", eng.engine_kind === "hy4" && !+eng.dspark && !+eng.mtp ? "off: drafting is not available for Hy4-Flash's files yet"
-                  : eng.dspark != null && !(eng.engine_kind === "hy4" && +eng.mtp)
-                  ? (+eng.dspark ? "DSpark: its drafter proposes a few tokens at a time, the full model checks them" +
-                                  (m.tiers && m.tiers.now && m.tiers.now.drafts != null ? ` (${fmt(100 * m.tiers.now.drafts)}% of them kept in the last answer)` : "")
-                                : "off (the config's --dspark, or no DSpark drafter in this pack)")
-                  : eng.mtp == null ? null : +eng.mtp ? "MTP: the model's draft block proposes the next token, the full model checks it"
+    ["Speculation", eng.mtp == null ? null : +eng.mtp ? "MTP: the model's draft block proposes the next token, the full model checks it"
                   : "off (one GPU, or no draft block in this model file)"],
     ["Images", eng.images != null ? (eng.images ? "On" : "Off") : (S.health.images ? "On" : "Off")],
     ["GPU", st.gpu_name ? `${gpuNames(st.gpu_name, gpus.length)}${hw.gpu_mem_total ? ` · ${gb(hw.gpu_mem_total, 0)} GB` : ""}` : "not readable (NVML)"],

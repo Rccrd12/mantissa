@@ -1,6 +1,6 @@
 // The expert cache's lendable arena (the on-demand vision encoder): its tail is given back to the driver - the free
 // VRAM grows by what was lent - the slots before it keep their bytes, and once mapped again at the same addresses and
-// refilled every slot holds its expert.  A HIP build (one allocation) must refuse to lend.  Needs a GPU (77: none).
+// refilled every slot holds its expert.  Needs a GPU (77: none).
 #include "strata/core/expert_cache.hpp"
 
 #include <cuda_runtime.h>
@@ -38,16 +38,6 @@ int main() {
     c.set_lendable(true);
     expect(c.open_sized(sizes, 8, 32, err), "open_sized", err);
     if (fails) return 1;
-#if defined(STRATA_USE_HIP)
-    uint64_t from = 0, given = 0;
-    expect(!c.lendable() && c.lendable_bytes(0) == 0, "a HIP build keeps one allocation");
-    expect(!c.lend_tail(1 << 20, 0, from, given, err) && given == 0, "a HIP build cannot lend");
-    expect(c.reclaim_tail(err) && !c.lent(), "nothing to reclaim");
-    strata::core::LendableArena a;
-    expect(!a.open(1 << 20, err) && !a.ok() && a.lendable_bytes(0) == 0, "a HIP build has no lendable arena");
-    std::printf(fails ? "FAILED\n" : "ok (HIP: no lending)\n");
-    return fails ? 1 : 0;
-#else
     if (!c.lendable()) {
         std::printf("this GPU has no virtual memory management: skipped\n");
         return 77;
@@ -150,5 +140,4 @@ int main() {
     std::printf(fails ? "FAILED (%d)\n" : "ok: %d of %d slots lent and refilled, %.0f MB given back\n", fails ? fails : refilled,
                 n, (double) lent_first / 1048576.0);
     return fails ? 1 : 0;
-#endif
 }

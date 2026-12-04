@@ -4,7 +4,7 @@
 
 ## Quick start
 
-You need Linux or Windows (MSVC), an NVIDIA GPU (`sm_80` or newer; 24 GB for all experts in VRAM, or 8 GB+ with `ik2-mini-8gb.json`) with CUDA 12.8+ / 13.x and `nvcc` on the `PATH`, or an AMD GPU with ROCm/HIP, CMake 3.21 or newer, Ninja, and Python 3.10 or newer. The model takes 17.6 GB on disk and 23.6 GiB of VRAM at the full 344K context.
+You need Linux or Windows (MSVC), an NVIDIA GPU (`sm_80` or newer; 24 GB for all experts in VRAM, or 8 GB+ with `ik2-mini-8gb.json`) with CUDA 12.8+ / 13.x and `nvcc` on the `PATH`, CMake 3.21 or newer, Ninja, and Python 3.10 or newer. The model takes 17.6 GB on disk and 23.6 GiB of VRAM at the full 344K context.
 
 ### 1. Build the engine
 
@@ -19,15 +19,6 @@ cmake --build build -j 24 --target maya-ik2
 CMake downloads the pinned llama.cpp commit for ggml on its own. Set `-DCMAKE_CUDA_ARCHITECTURES` to your GPU (`86` for RTX 3090, `89` for RTX 4090, `120` for RTX 5090 / 5070). If the system has more than one CUDA, point CMake at the right one: `-DCUDAToolkit_ROOT=/usr/local/cuda-12.8 -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc`.
 
 On **Windows (MSVC + CUDA 13.x)**, run the same CMake command from a Developer Command Prompt (pass `-DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_BUILD_TESTS=OFF` if you only want `maya-ik2`).
-
-On **AMD GPUs (ROCm / HIP)**, enable the HIP build with `STRATA_HIP_IK2_SPIKE=ON` (tested on RX 9070 XT `gfx1201` with ROCm 10.2.0):
-
-```bash
-cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_HIP=ON -DSTRATA_PREFILL_MMQ=ON -DSTRATA_HIP_IK2_SPIKE=ON \
-  -DAMDGPU_TARGETS=gfx1201 -DCMAKE_HIP_ARCHITECTURES=gfx1201
-cmake --build build-hip -j 24 --target maya-ik2
-```
 
 ### 2. Build the image encoder (optional)
 
@@ -220,4 +211,4 @@ The branch also carries experimental code that the configs above leave off: a 1,
 
 ## Credits
 
-[Project Maya](https://github.com/mw00/project-maya) by Peasant Smith and the Maya contributors is the base, and `maya-ik2` began as the Inkling 2 Small engine of Maya's pull requests #981 and #1079. [Strata](https://github.com/Niko1221/Strata) by Niko1221 is where Maya came from. The model is by [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini), the GGUF by [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), ggml and `mtmd` by the llama.cpp authors. The Windows / CUDA 13 build and two-GPU expert parallel are by [@cobra91](https://github.com/cobra91), Windows MSVC hardening by [@PrasoonPratham](https://github.com/PrasoonPratham) (#3), the 8 GB card path by [@ImagineNotChetng](https://github.com/ImagineNotChetng) (#4), `--parallel` continuous batching by [@joeldeteves](https://github.com/joeldeteves) (#5), the AMD HIP build by [@DeseretSaint](https://github.com/DeseretSaint) (#7), and Windows `serve_multi` plus `IK2_SLOT_KEEP` conversation caching by [@mkultraware](https://github.com/mkultraware) (#10, #11).
+[Project Maya](https://github.com/mw00/project-maya) by Peasant Smith and the Maya contributors is the base, and `maya-ik2` began as the Inkling 2 Small engine of Maya's pull requests #981 and #1079. [Strata](https://github.com/Niko1221/Strata) by Niko1221 is where Maya came from. The model is by [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini), the GGUF by [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), ggml and `mtmd` by the llama.cpp authors. The Windows / CUDA 13 build and two-GPU expert parallel are by [@cobra91](https://github.com/cobra91), Windows MSVC hardening by [@PrasoonPratham](https://github.com/PrasoonPratham) (#3), the 8 GB card path by [@ImagineNotChetng](https://github.com/ImagineNotChetng) (#4), `--parallel` continuous batching by [@joeldeteves](https://github.com/joeldeteves) (#5), and Windows `serve_multi` plus `IK2_SLOT_KEEP` conversation caching by [@mkultraware](https://github.com/mkultraware) (#10, #11).

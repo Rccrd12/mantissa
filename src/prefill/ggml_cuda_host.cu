@@ -23,44 +23,6 @@ int ggml_cuda_get_device() {
     return id;
 }
 
-#if defined(GGML_USE_HIP)
-namespace {
-
-unsigned parse_hex(const std::string& value) {
-    if (value.empty()) return 0;
-    char* end = nullptr;
-    const unsigned long parsed = std::strtoul(value.c_str(), &end, 16);
-    return end == value.c_str() || *end != '\0' ? 0 : static_cast<unsigned>(parsed);
-}
-
-// Match GGML's AMD cc encoding: OFFSET_AMD + gfx major * 0x100 + minor/stepping.
-// For example, gfx1100 maps to GGML_CUDA_CC_RDNA3 (0x01001100).
-int ggml_cuda_parse_amd_id(const char* device_name) {
-    if (device_name == nullptr) return GGML_CUDA_CC_OFFSET_AMD;
-
-    std::string arch(device_name);
-    if (arch.compare(0, 3, "gfx") == 0) arch.erase(0, 3);
-    const size_t suffix = arch.find(':');
-    if (suffix != std::string::npos) arch.resize(suffix);
-
-    const size_t generic = arch.rfind("-generic");
-    if (generic != std::string::npos && generic + 8 == arch.size()) arch.resize(generic);
-
-    unsigned major = 0;
-    unsigned minor = 0;
-    const size_t separator = arch.find('-');
-    if (separator != std::string::npos) {
-        major = parse_hex(arch.substr(0, separator));
-        minor = parse_hex(arch.substr(separator + 1)) * 0x10;
-    } else if (arch.size() >= 3) {
-        minor = parse_hex(arch.substr(arch.size() - 2));
-        major = parse_hex(arch.substr(0, arch.size() - 2));
-    }
-    return GGML_CUDA_CC_OFFSET_AMD + static_cast<int>(major * 0x100 + minor);
-}
-
-}  // namespace
-#endif
 
 namespace {
 ggml_cuda_device_info & cuda_info_mut() {
@@ -75,21 +37,10 @@ ggml_cuda_device_info & cuda_info_mut() {
             cudaDeviceProp prop;
             CUDA_CHECK(cudaGetDeviceProperties(&prop, id));
             auto & d = in.devices[id];
-#if defined(GGML_USE_HIP)
-            d.cc = ggml_cuda_parse_amd_id(prop.gcnArchName);
-            if ((d.cc & 0xff00) == 0) {
-                // Fall back to HIP's device version fields if its architecture name is unavailable.
-                d.cc = GGML_CUDA_CC_OFFSET_AMD + prop.major * 0x100 + prop.minor * 0x10;
-            }
-            d.smpbo = prop.sharedMemPerBlock;
-            d.integrated = false;
-            d.supports_cooperative_launch = false;
-#else
             d.cc = 100 * prop.major + 10 * prop.minor;
             d.smpbo = prop.sharedMemPerBlockOptin;
             d.integrated = prop.integrated != 0;
             d.supports_cooperative_launch = prop.cooperativeLaunch != 0;
-#endif
             d.nsm = prop.multiProcessorCount;
             d.smpb = prop.sharedMemPerBlock;
             d.vmm = false;
@@ -112,13 +63,11 @@ const ggml_cuda_device_info & ggml_cuda_info() { return cuda_info_mut(); }
 
 // Whole tiles through the one input of mmq.cuh's launch that decides the split: with nsm 1 its tile efficiency is
 // 100 %, and on NVIDIA it then launches one block a tile (gridDim = ntiles: every block's k range is one whole tile,
-// no fixup) - upstream's own mode for launches that tile well.  (HIP's rule launches nsm blocks whatever the
-// efficiency, so nsm stays there: AMD's RDNA configs tile without stream-k anyway.)  Set before the products run.
+// no fixup) - upstream's own mode for launches that tile well.  Set before the products run.
 namespace strata::prefill::mmq {
 bool set_whole_tiles(bool on) {
     std::lock_guard<std::mutex> lk(g_whole_mu);
     const bool old = g_whole;
-#if !defined(GGML_USE_HIP)
     auto & in = cuda_info_mut();
     if (on != g_whole)
         for (int id = 0; id < in.device_count; ++id) {
@@ -126,9 +75,6 @@ bool set_whole_tiles(bool on) {
             in.devices[id].nsm = on ? 1 : g_nsm[id];
         }
     g_whole = on;
-#else
-    (void) on;
-#endif
     return old;
 }
 bool whole_tiles() {
@@ -231,7 +177,7 @@ struct CachingPool : ggml_cuda_pool {
                                   cudaGetErrorString(e));
         }
         if (cls >= ((size_t) 4 << 20))
-            std::fprintf(stderr, "glm prefill mmq: CUDA%d the scratch pool takes a new %.1f MB buffer (%.1f MB free of "
+            std::fprintf(stderr, "prefill mmq: CUDA%d the scratch pool takes a new %.1f MB buffer (%.1f MB free of "
                                  "%.1f MB, %.1f MB held)\n",
                          dev, (double) cls / 1048576.0, (double) free_b / 1048576.0, (double) total_b / 1048576.0,
                          (double) held() / 1048576.0);
@@ -252,7 +198,7 @@ struct CachingPool : ggml_cuda_pool {
 }  // namespace
 
 // Called by the prompt path once per chunk, before that chunk's MMQ launches: `base`/`bytes` are the tail of the
-// borrowed expert pool region this chunk's layout left over (glm_prefill.cu's prefill_carve).  The bump restarts
+// borrowed expert pool region this chunk's layout left over (the prompt path's carve).  The bump restarts
 // there; a chunk whose layout puts the tail somewhere else invalidates the buffers cached from the old one.
 extern "C" void strata_mmq_pool_slab(int dev, void * base, size_t bytes) {
     std::lock_guard<std::mutex> lk(g_slab_mu);

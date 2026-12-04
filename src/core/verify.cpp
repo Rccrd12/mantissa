@@ -701,13 +701,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];
                 const NativeExpertLayout L = native_expert_layout(f.gu_type, f.u_type, f.d_type, f.n_embd, f.n_ff);
-                return native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,   // glm-dsa B3.5: false, no std::exit
+                return native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,   // false, no std::exit
                                              nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, hit_out, cs);
             } else {
                 moe_grouped_s2(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
                                hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, hit_out, cs);
             }
-            return true;   // glm-dsa B3.5: launched
+            return true;   // launched
         };
         if (!grouped(p_ptr, p_start, p_counts)) {   // (the PCIe call below has the same types: it cannot fail then)
             err = "verify layer " + std::to_string(l) + ": no device kernel for its expert types";
@@ -857,7 +857,6 @@ bool Verifier::capture(int T, std::string& err) {
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
         return false;
     }
-#if !defined(STRATA_USE_HIP)   // a CUDA debug listing (node types, kernel names)
     if (std::getenv("MAYA_VERIFY_NODES") != nullptr) {   // what the window graph holds
         size_t nn = 0;
         cudaGraphGetNodes(graph, nullptr, &nn);
@@ -890,7 +889,6 @@ bool Verifier::capture(int T, std::string& err) {
         for (size_t i = 0; i < v.size() && i < 40; ++i) std::fprintf(stderr, " %d x %.60s;", v[i].first, v[i].second.c_str());
         std::fprintf(stderr, "\n");
     }
-#endif
     const cudaError_t ie = cudaGraphInstantiate(&exec_[T], graph, 0);
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess) {
@@ -979,17 +977,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[0].max_cells) { err = "verify: the window runs past the context"; return false; }
     if (!qsa_kv_host_reserve(ss.qsa_states, g.n_qsa_layers(), pos0 + T, err)) return false;   // a growing KV copy
-    // (v1.1.32) Windows' HIP runtime submits queued GPU work only at a host wait (#133's lesson): a window that does
+    // (v1.1.32) a runtime that submits queued GPU work only at a host wait (#133's lesson): a window that does
     // not continue the last committed one - the first after a prompt was read, a conversation taken back - waits for
     // the device first, so it reads what the prompt path and the expert-cache refills wrote.  MAYA_QWEN_SYNC: 0 off,
-    // 1 that (the default on Windows + HIP), 2 before every window (a diagnosis arm)
+    // 1 that (the old Windows default), 2 before every window (a diagnosis arm)
     static const int sync_mode = [] {
         if (const char* v = std::getenv("MAYA_QWEN_SYNC")) return std::atoi(v);
-#if defined(_WIN32) && defined(STRATA_USE_HIP)
-        return 1;
-#else
         return 0;
-#endif
     }();
     if (sync_mode >= 2 || (sync_mode == 1 && pos0 != next_pos_)) {
         const cudaError_t se = cudaDeviceSynchronize();

@@ -291,21 +291,6 @@ class ToolCalls(unittest.TestCase):
         bodies = re.findall(r"<arg_value>(.*?)</arg_value>", kept)
         self.assertEqual([json.loads(b) for b in bodies], [json.loads(args)] * 4)
 
-    def test_calls_of_the_other_families(self):
-        ns = "]<]minimax[>["
-        mm = (f'{ns}<tool_call>{ns}<invoke name="read_file">{ns}<path>/src/main.py{ns}</path>{ns}</invoke>'
-              f"{ns}</tool_call>")
-        one = ('<｜DSML｜ invoke name="read_file"><｜DSML｜ parameter name="path" string="true">/src/main.py'
-               "</｜DSML｜ parameter></｜DSML｜ invoke>")
-        dsml = "<｜DSML｜ calls>" + one * 3 + "</｜DSML｜ calls>"
-        for text in ("Reading.\n" + (mm + "\n") * 3 + "Done.", "Reading.\n" + dsml + "\nDone.",
-                     "Reading.\n" + (dsml + "\n") * 3 + "Done."):
-            g = self.guard()
-            acts, kept = self.feed(g, text)
-            self.assertEqual(kept, text)
-            self.assertTrue(all(a.kind == LG.PENALTY and a.drop == 0 for a in acts), acts)
-            self.assertEqual(g.hits, {"thinking": 0, "answer": 0})
-
     def test_a_loop_in_prose_is_still_cut(self):
         text = "Reading the files.\n" + self.PROSE
         acts, kept = self.feed(self.guard(), text)
@@ -671,7 +656,7 @@ GREP = ("grep -n UL_RETRY src/uplink.cpp", "13:#define UL_RETRY_MIN 2000")
 
 
 class ToolRepeat(unittest.TestCase):
-    """Across turns: the same tool call with the same result again and again (GLM-5.3 over opencode ran two
+    """Across turns: the same tool call with the same result again and again (a model over opencode ran two
     commands in turn 25 times) gets a note after its result; the model reads it before it answers."""
 
     def messages(self, req):
@@ -689,7 +674,7 @@ class ToolRepeat(unittest.TestCase):
         edits = [r for n in (5, 4, 3, 2) for r in (("make test", f"{n} failed"), (f"sed -i {n}s/x/y/ a.c", ""))]
         self.assertIsNone(LG.tool_repeat(self.messages(agent(*edits[:-1]))))
         # in a row with nothing in between, a result that differs only in numbers or garbled bytes is the same one
-        # (GLM-5.3's telnet test: "bytes received: 12 \ufffd\ufffd" then "15 \ufffd\ufffd\ufffd" ...) - not a wait
+        # (a telnet test: "bytes received: 12 \ufffd\ufffd" then "15 \ufffd\ufffd\ufffd" ...) - not a wait
         probe = [("python3 probe.py", f"bytes received: {n} REPLY: " + "\ufffd" * n) for n in (12, 15, 12, 15)]
         self.assertEqual(LG.tool_repeat(self.messages(agent(*probe))), LG.ToolRepeat("bash", 4))
         self.assertIsNone(LG.tool_repeat(self.messages(agent(*[("sleep 30; tail -1 train.log", f"step {n}00/900")
@@ -805,7 +790,7 @@ class LongCycle(unittest.TestCase):
 
 
 class ToolBlock(unittest.TestCase):
-    """After TOOL_NUDGES notes the model wrote the same call again (GLM-5.3: "the loop guard is right, act
+    """After TOOL_NUDGES notes the model wrote the same call again (a model: "the loop guard is right, act
     differently" - and the same grep, ten more times): that call is blocked - it never reaches the client, the server
     answers it in the prompt and the model goes on in the same answer."""
 
@@ -905,7 +890,7 @@ class ToolBlock(unittest.TestCase):
         self.assertIn(NMCLI[0], seen[-1][-1]["content"])
 
     def test_it_does_not_end_its_turn_with_nothing(self):
-        # GLM-5.3 ended its turn with "OK - the loop guard is right. ... Break out: use what I have or answer the
+        # a model ended its turn with "OK - the loop guard is right. ... Break out: use what I have or answer the
         # user." and the agent stopped: in a conversation that repeats itself, that answer goes on
         other = "grep -n on_bytes host/bellhost/bridge.py"
         talk = "OK \u2014 the loop guard is right. Stop repeating identical greps. Break out: use what I have."
@@ -948,19 +933,17 @@ class ToolBlock(unittest.TestCase):
 
     def test_an_anthropic_tool_result_is_not_an_answer_to_the_user(self):
         # #925's rule over Anthropic requests: a user turn of tool_result blocks (text beside them or not) is a tool
-        # result - as tool messages then a user message, or (DeepSeek) one user message with content_blocks
+        # result - as tool messages then a user message
         from serve.frontend import anthropic_to_messages
         call = {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "lookup", "input": {}}]}
         result = {"type": "tool_result", "tool_use_id": "t1", "content": "found it"}
         for turn in ([result], [result, {"type": "text", "text": "<reminder>keep going</reminder>"}]):
             req = {"messages": [{"role": "user", "content": "find it"}, call, {"role": "user", "content": turn}]}
-            for deepseek in (False, True):
-                with self.subTest(turn=len(turn), deepseek=deepseek):
-                    self.assertFalse(LG.answers_user(anthropic_to_messages(req, deepseek=deepseek)[0]))
+            with self.subTest(turn=len(turn)):
+                self.assertFalse(LG.answers_user(anthropic_to_messages(req)[0]))
         req = {"messages": [{"role": "user", "content": "find it"}, call, {"role": "user", "content": [result]},
                             {"role": "assistant", "content": "Found it."}, {"role": "user", "content": "thanks"}]}
-        for deepseek in (False, True):
-            self.assertTrue(LG.answers_user(anthropic_to_messages(req, deepseek=deepseek)[0]))
+        self.assertTrue(LG.answers_user(anthropic_to_messages(req)[0]))
         self.assertFalse(LG.answers_user([]))
 
     def test_an_answer_to_the_user_ends_the_turn(self):
@@ -1005,7 +988,7 @@ class ToolBlock(unittest.TestCase):
 
 
 class Collapse(unittest.TestCase):
-    """A conversation that repeats itself: the prompt leaves out what the model already wrote (GLM-5.3 had "Hmm -
+    """A conversation that repeats itself: the prompt leaves out what the model already wrote (a model had "Hmm -
     hold on: I realize something important." 543 times in an 88K prompt and went on writing it)."""
 
     STUCK = ("Hmm \u2014 hold on: I realize something important. Hmm \u2014 hmm.\n\n"
@@ -1129,7 +1112,7 @@ class Collapse(unittest.TestCase):
 
 class GuardedUsage(unittest.TestCase):
     """After the guard, the engine goes on from prompt + the kept tokens: the request reports its own prompt's
-    figures, not that call's (a guarded MiniMax answer said 5,919 cached tokens of a 246-token prompt)."""
+    figures, not that call's (a guarded answer said 5,919 cached tokens of a 246-token prompt)."""
 
     def test_the_request_prompt_not_the_resumed_call(self):
         from serve.server import own_prompt_figures
@@ -1208,18 +1191,16 @@ class RequestFigures(unittest.TestCase):
                                                                                       100.0))
 
 
-# DeepSeek-V4.1's turn markers, as its vocabulary has them (one CONTROL token each): built from code points, so this
-# file never spells them out (an agent's own stream through the server must not read as the marker)
-DS_USER = chr(0x3c) + chr(0xff5c) + "User" + chr(0xff5c) + chr(0x3e)
-DS_EOS = chr(0x3c) + chr(0xff5c) + "end" + chr(0x2581) + "of" + chr(0x2581) + "sentence" + chr(0xff5c) + chr(0x3e)
+# turn markers, one special token each
+USER_MARK = "<|user|>"            # a role marker the server stops at, one token
+TURN_EOS = "<|endoftext|>"        # the engine's --eos
 
 
-class DeepTok(Tok):
-    """Tok, with DeepSeek's two full-width turn markers as one token each (the only ones its vocabulary has as one;
-    the ASCII ones are spelled out of ordinary pieces there)."""
+class MarkTok(Tok):
+    """Tok, with a role marker as one token and <|endoftext|> as the engine's end of a turn."""
 
-    SPECIALS = Tok.SPECIALS + [DS_USER, DS_EOS]
-    special_ids = {"eos": 256 + len(SPECIALS) - 1}     # (DS_EOS: the engine's --eos, default the tokenizer's)
+    SPECIALS = Tok.SPECIALS + [USER_MARK]
+    special_ids = {"eos": 256 + Tok.SPECIALS.index(TURN_EOS)}
 
 
 class SeqEngine:
@@ -1244,15 +1225,13 @@ class ThinkingMarkers(unittest.TestCase):
     (THINK_RESTARTS times).  In the answer it is text too when quoted in code or inside a tool call's body; spelled
     out in ordinary pieces or in plain prose it ends the turn as always."""
 
-    def answer(self, *seqs, tok=None, stop=None, budget=None, token_only_end=False):
+    def answer(self, *seqs, tok=None, stop=None, budget=None):
         from serve.frontend import openai_to_messages
-        tok = tok or DeepTok()
+        tok = tok or MarkTok()
         eng = SeqEngine(tok, *seqs)
         svc = Server().service(eng)
         if budget is not None:
             svc.think_budget = budget
-        if token_only_end:
-            svc.template.deepseek = True
         msgs, tools, kw = openai_to_messages(agent())
         ids, thinking, max_new = svc.prepare(msgs, tools, kw, 2000)
         events, done = [], None
@@ -1271,30 +1250,30 @@ class ThinkingMarkers(unittest.TestCase):
 
     def test_a_user_marker_in_the_thinking_is_text(self):
         # its token is skipped, not fed: the thinking goes on and the answer follows
-        tok = DeepTok()
-        mark = tok.encode(DS_USER, parse_special=True)[0]
+        tok = MarkTok()
+        mark = tok.encode(USER_MARK, parse_special=True)[0]
         seq = tok.encode("thinking `", parse_special=True) + [mark] + \
             tok.encode("` still thinking.\n</think>\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok)
         self.assertEqual((len(eng.prompts), done["finish"]), (1, "stop"))
         self.assertIn("ANSWER OK", text)
-        self.assertNotIn(DS_USER, reason)                  # (the marker is the turn's token, not the thinking's text)
+        self.assertNotIn(USER_MARK, reason)                  # (the marker is the turn's token, not the thinking's text)
 
     def test_no_budget_still_closes_the_thinking_at_its_end_token(self):
-        # #786: thinking_budget 0 and DeepSeek's token-only end: the end token is tracked all the same, the reasoning
+        # #786: thinking_budget 0: the end token is tracked all the same, the reasoning
         # closes there and the answer is the content - no "</think>" in the reasoning, no restart
-        tok = DeepTok()
+        tok = MarkTok()
         seq = tok.encode("thinking.</think>" + chr(10) * 2 + "ANSWER OK", parse_special=True)
         for budget in (0, 32768):
-            svc, eng, text, reason, calls, done = self.answer(seq, tok=tok, budget=budget, token_only_end=True)
+            svc, eng, text, reason, calls, done = self.answer(seq, tok=tok, budget=budget)
             self.assertEqual((len(eng.prompts), done["finish"], svc.think_end_id is not None), (1, "stop", True))
             self.assertIn("ANSWER OK", text)
             self.assertNotIn("</think>", reason)
             self.assertIn("thinking.", reason)
 
     def test_the_engine_eos_in_the_thinking_resumes_it(self):
-        tok = DeepTok()
-        eos = tok.encode(DS_EOS, parse_special=True)[0]
+        tok = MarkTok()
+        eos = tok.encode(TURN_EOS, parse_special=True)[0]
         self.assertEqual(tok.special_ids["eos"], eos)
         first = tok.encode("thinking about ", parse_special=True) + [eos]
         second = tok.encode("</think>\n\nANSWER OK", parse_special=True)
@@ -1306,53 +1285,53 @@ class ThinkingMarkers(unittest.TestCase):
         self.assertIn(LG.keep_steer(1), said)
 
     def test_the_resume_is_capped(self):
-        tok = DeepTok()
-        eos = tok.encode(DS_EOS, parse_special=True)[0]
+        tok = MarkTok()
+        eos = tok.encode(TURN_EOS, parse_special=True)[0]
         seq = tok.encode("thinking ", parse_special=True) + [eos]
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok)
         self.assertEqual((len(eng.prompts), done["finish"], text), (1 + THINK_RESTARTS, "stop", ""))
 
     def test_a_marker_in_code_or_a_call_in_the_answer_is_text(self):
-        tok = DeepTok()
-        user = tok.encode(DS_USER, parse_special=True)[0]
+        tok = MarkTok()
+        user = tok.encode(USER_MARK, parse_special=True)[0]
         code = tok.encode("</think>\n\nThe marker is `", parse_special=True) + [user] + \
             tok.encode("` in the docs.\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(code, tok=tok)
         self.assertEqual((len(eng.prompts), done["finish"]), (1, "stop"))
         self.assertIn("ANSWER OK", text)
-        self.assertIn(DS_USER, text)                       # (kept as the answer's text)
+        self.assertIn(USER_MARK, text)                       # (kept as the answer's text)
         fence = tok.encode("</think>\n\n```\n", parse_special=True) + [user] + \
             tok.encode("\n```\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(fence, tok=tok)
         self.assertIn("ANSWER OK", text)
-        call = tok.encode("</think>\n\n" + call_text("cat `" + DS_USER + "`") +
+        call = tok.encode("</think>\n\n" + call_text("cat `" + USER_MARK + "`") +
                           "\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(call, tok=tok)
         self.assertEqual((len(eng.prompts), calls, done["finish"]), (1, ["bash"], "stop"))
         self.assertIn("ANSWER OK", text)
 
     def test_a_marker_in_the_answer_prose_ends_the_turn(self):
-        tok = DeepTok()
-        eos = tok.encode(DS_EOS, parse_special=True)[0]
+        tok = MarkTok()
+        eos = tok.encode(TURN_EOS, parse_special=True)[0]
         seq = tok.encode("</think>\n\nIt said ", parse_special=True) + [eos] + \
             tok.encode(" here.\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok)
         self.assertEqual(done["finish"], "stop")
         self.assertNotIn("ANSWER OK", text)
         # spelled out in ordinary pieces, in the answer's prose: the text scan ends it too
-        seq = tok.encode("</think>\n\nIt said ", parse_special=True) + tok.encode(DS_EOS, parse_special=False) + \
+        seq = tok.encode("</think>\n\nIt said ", parse_special=True) + tok.encode(TURN_EOS, parse_special=False) + \
             tok.encode(" here.\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok)
         self.assertNotIn("ANSWER OK", text)
         # ... but in inline code the pieces are text
-        seq = tok.encode("</think>\n\n`", parse_special=True) + tok.encode(DS_EOS, parse_special=False) + \
+        seq = tok.encode("</think>\n\n`", parse_special=True) + tok.encode(TURN_EOS, parse_special=False) + \
             tok.encode("`\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok)
         self.assertEqual((len(eng.prompts), done["finish"]), (1, "stop"))
         self.assertIn("ANSWER OK", text)
 
     def test_a_gguf_named_tokenizer_resumes_at_every_turn_end_the_engine_stops_at(self):
-        # GLM's pack tokenizer names its ids by their GGUF keys (no "eos"), and the GLM engine ends at every turn-end
+        # a pack tokenizer names its ids by their GGUF keys (no "eos"), and the engine ends at every turn-end
         # token (<|endoftext|>, <|user|>, <|observation|>): a turn end in the thinking ended the engine there, and the
         # server, waiting for an "eos" it never knew, closed the answer as "length" mid-thinking
         class GgufTok(Tok):
@@ -1367,49 +1346,13 @@ class ThinkingMarkers(unittest.TestCase):
 
     def test_a_client_stop_string_stops_inside_code(self):
         # the quoted-marker rule is for the server's own markers: a client's stop string stops wherever it is
-        tok = DeepTok()
+        tok = MarkTok()
         seq = tok.encode("</think>\n\n```\nx = 1\nEND\ny = 2\n```\n\nANSWER OK", parse_special=True)
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok, stop=["END"])
         self.assertEqual(done["finish"], "stop")
         self.assertIn("x = 1", text)
         self.assertNotIn("y = 2", text)
 
-
-
-class Hy4(unittest.TestCase):
-    """Hy4-Flash (its public template, its tags one token each as its pack's tokenizer has them): the guard is on for it
-    as for every model, and its thinking is closed with the template's own suffixed </think:..> token."""
-
-    def service(self, engine):
-        from serve.test_hy4_frontend import PUBLIC
-        return Service(engine, engine.tok, ChatTemplate(PUBLIC))
-
-    def test_a_loop_in_the_answer_is_dropped_and_penalised(self):
-        from serve.test_hy4_frontend import Hy4Tok
-        eng = LoopingEngine(Hy4Tok(), HEAD, BLOCK, escape=ESCAPE)
-        svc = self.service(eng)
-        self.assertTrue(svc.loop_guard)
-        _, content, done, _ = run(svc, sampling={"temperature": 0})
-        kept_block(self, content, after=ESCAPE)
-        self.assertEqual((done["finish"], len(eng.calls)), ("stop", 2))
-        self.assertEqual(eng.calls[1][2]["repetition_penalty"], LG.LOOP_PENALTY)
-        self.assertEqual({k: svc.loop_guard_counts[k] for k in ("detected", "penalised", "stopped")},
-                         {"detected": 1, "penalised": 1, "stopped": 0})
-
-    def test_a_third_loop_in_the_thinking_closes_it(self):
-        from serve.test_hy4_frontend import CLOSE, Hy4Tok
-        tok = Hy4Tok()
-        think_end = tok.special_tokens[CLOSE]
-        eng = LoopingEngine(tok, "I need to list them:\n", BLOCK, answer="\n\nThe numbers: 1017, 245, 26.",
-                            think_end=think_end)
-        svc = self.service(eng)
-        self.assertEqual(svc.think_end_id, think_end)
-        reasoning, content, done, _ = run(svc, thinking=True)
-        kept_block(self, reasoning, head="I need to list them:\n")
-        self.assertEqual(content.strip(), "The numbers: 1017, 245, 26.")
-        self.assertEqual(done["finish"], "stop")
-        self.assertEqual(eng.calls[-1][0][-1], think_end)          # the thinking closed by the model's own token
-        self.assertEqual(svc.loop_guard_counts["thinking_closed"], 1)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ two machines - send exactly the same requests:
 
 The texts are slices of this repository's files (--corpus: another folder). The model's answers are not fed back:
 the next turn sends the scripted history, so every run sends the same prompts whatever the model wrote. Requests are
-greedy (temperature 0, thinking off) and ban the model's end tokens (--ban; `auto` knows GLM-5.3-Flash by the served
+greedy (temperature 0, thinking off) and ban the model's end tokens (--ban; `auto` knows Qwen4 by the served
 model's name), so every request writes its whole max_tokens.
 
 What it measures, client side (any OpenAI-compatible server; requests are streamed):
@@ -64,7 +64,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCES = [("docs", "*.md"), ("src", "*.cpp"), ("src", "*.cu"), ("include", "*.hpp"), ("serve", "*.py"),
            ("tools", "*.py")]
 CHARS_PER_TOKEN = 3.2
-END_TOKENS = {"glm": "154820,154827,154829"}   # GLM-5.3-Flash's <|endoftext|>, <|user|>, <|observation|>
+END_TOKENS = {"qwen": "248044,248046"}         # Qwen4's <|endoftext|>, <|im_end|>
 # new tokens a turn appends: (low, high, share) - mostly short increments, a few long tool results
 FRESH = [(64, 512, 0.35), (512, 2048, 0.45), (2048, 8192, 0.15), (8192, 32768, 0.04), (32768, 65536, 0.01)]
 OUT = [(32, 128, 0.4), (128, 512, 0.45), (512, 1024, 0.15)]                 # tokens a turn asks for
@@ -490,7 +490,7 @@ def main(argv=None) -> int:
     r.add_argument("--timeout", type=float, default=3600)
     r.add_argument("--drain", type=float, default=120, help="seconds to wait for the answers in flight at the end")
     r.add_argument("--ban", default="auto", help="end tokens banned so every answer writes its max_tokens: auto "
-                                                 "(known by the model's name: GLM), none, or token ids")
+                                                 "(known by the model's name: Qwen), none, or token ids")
     r.add_argument("--corpus", help="a folder of text files to cut the prompts from (default: this repository)")
     r.add_argument("--max-context", type=int, default=0,
                    help="a conversation estimated past this many tokens starts over from its latest turn (default: "

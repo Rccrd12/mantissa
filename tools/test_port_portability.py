@@ -1,39 +1,24 @@
-"""Portability lint: GNU-only C++ where MSVC compiles (every source); x86-only code outside an x86 guard and POSIX-only
-calls (glm-dsa files).
+"""Portability lint: no GNU-only C++ where MSVC compiles (every source).
 
 Windows NVIDIA builds compile every source's host side with MSVC (maya.py runs vcvars64 + nvcc, cl.exe is the host
-compiler), and nvcc's own front end then runs in MSVC mode for the device side too.  Linux builds use GCC and the AMD
-build's compiler is ROCm's clang, both of which take GNU-only constructs, so such a construct builds everywhere we test
-and stops every Windows NVIDIA build (glmd_mv_dots.cuh's h2f() used __builtin_memcpy: nvcc 12.8 + MSVC 19.44 say
-'identifier "__builtin_memcpy" is undefined').  No compiler needed here; the rules follow what nvcc 12.8 + cl.exe
+compiler), and nvcc's own front end then runs in MSVC mode for the device side too.  Linux builds use GCC, which takes GNU-only
+constructs, so such a construct builds on Linux and stops every Windows NVIDIA build (an h2f() that used
+__builtin_memcpy: nvcc 12.8 + MSVC 19.44 say 'identifier "__builtin_memcpy" is undefined').  No compiler needed here; the rules follow what nvcc 12.8 + cl.exe
 19.44 (VS 2022) accept, measured on a Windows PC:
 
-  1. Every source under src/, include/ and tests/: no GNU-only construct in code nvcc / cl.exe compile on Windows -
+  Every source under src/, include/ and tests/: no GNU-only construct in code nvcc / cl.exe compile on Windows -
      __builtin_* (except the ones MSVC and nvcc both take: ALLOWED_BUILTINS, and CUDA's hint builtins in device code:
      DEVICE_BUILTINS), __attribute__ (refused in device code too), the __atomic_* / __sync_* builtins, typeof,
      __int128, __PRETTY_FUNCTION__, and inline asm in host code (PTX asm in device code is fine).
      Not checked: preprocessor branches Windows NVIDIA builds never take (defined(__GNUC__) / __clang__ / __linux__ /
-     __APPLE__, the AMD build's STRATA_USE_HIP / __HIPCC__ / __HIP_DEVICE_COMPILE__, GCC's arch macros such as
-     __x86_64__ that MSVC never defines, !defined(_MSC_VER) / !defined(_WIN32), #if 0, and macros only ever defined
-     inside such a branch), the AMD build's own folders (MSVC_SKIP_DIRS) and the sources CMake never builds on
-     Windows (MSVC_SKIP_FILES).  A CUDA device branch (__CUDA_ARCH__) is NOT exempt: nvcc's MSVC-mode front end
+     __APPLE__, GCC's arch macros such as __x86_64__ that MSVC never defines, !defined(_MSC_VER) / !defined(_WIN32),
+     #if 0, and macros only ever defined inside such a branch) and the sources CMake never builds on Windows
+     (MSVC_SKIP_FILES).  A CUDA device branch (__CUDA_ARCH__) is NOT exempt: nvcc's MSVC-mode front end
      refuses __builtin_memcpy / __attribute__ there as well.
-  2. The glm-dsa port's files (PORT_GLOBS / PORT_FILES): x86-only code inside an x86 guard, for aarch64 Linux and
-     Apple silicon - <immintrin.h> and the other <*intrin.h> under #if defined(__x86_64__) || defined(_M_X64) ...
-     (or a macro only defined under one, such as STRATA_X86); in cmake/glm_dsa.d, -mavx* / -mf16c / -mfma /
-     -march= / /arch:AVX* under an x86 condition (STRATA_CPU_X86, CMAKE_SYSTEM_PROCESSOR MATCHES x86/AMD64, MSVC:
-     Maya's Windows builds are x64).  X86_PENDING: files with known findings not fixed yet - the test fails once a
-     listed file is clean, so the list only shrinks.
-  3. The port's files: no POSIX-only C library call or header where Windows compiles (setenv, unsetenv, usleep,
-     <unistd.h>, pthread_*, mmap ...: MSVC's CRT has none of them; the AMD build compiles with the same CRT, but not
-     the CUDA-only files).  setenv / unsetenv / getpid are fine in files that include tests/glm_dsa/glm_test_env.hpp,
-     the Windows mapping.
-
 `python tools/test_port_portability.py --list` prints every finding (pending ones included).
 """
 from __future__ import annotations
 
-import fnmatch
 import re
 import sys
 import unittest
@@ -44,9 +29,8 @@ SRC_DIRS = ("src", "include", "tests")
 SRC_EXT = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".cu", ".cuh", ".inl", ".ipp"}
 
 # --- check 1 --------------------------------------------------------------------------------------------------------
-MSVC_SKIP_DIRS = ("include/strata/hip_compat/", "tests/hip/")   # the AMD build's only (ROCm clang compiles them)
+MSVC_SKIP_DIRS: tuple = ()
 MSVC_SKIP_FILES = {
-    "tests/mm3_lane_test.cpp": "CMakeLists.txt builds it only if(NOT WIN32)",
     "src/ik2/ik2_cpu_deep.cpp": "CMakeLists.txt builds it only with GCC / Clang (CMAKE_CXX_COMPILER_ID MATCHES GNU|Clang)",
 }
 # taken by nvcc 12.8 (host and device code) and cl.exe 19.44 alike
@@ -78,62 +62,6 @@ NON_MSVC = {
 AMD_GPU = re.compile(r"__(gfx|GFX)\w*__$|__AMDGCN\w*__$|__AMDGPU\w*__$")   # __gfx906__, __GFX11__: the AMD build's
 MSVC_ONLY = {"_MSC_VER", "_WIN32", "_WIN64"}   # defined: only Windows compiles this branch (negated: never)
 DEVICE = {"__CUDA_ARCH__", "__HIP_DEVICE_COMPILE__"}   # defined: a device pass
-
-# --- check 2 --------------------------------------------------------------------------------------------------------
-X86_HEADER = re.compile(r"^\s*#\s*include\s*<\s*(immintrin|x86intrin|xmmintrin|emmintrin|pmmintrin|tmmintrin|"
-                        r"smmintrin|nmmintrin|wmmintrin|ammintrin|avxintrin|avx2intrin|avx512fintrin|f16cintrin|"
-                        r"fmaintrin|cpuid)\.h\s*>")
-X86 = {"__x86_64__", "__x86_64", "__amd64__", "__amd64", "_M_X64", "_M_AMD64", "__i386__", "__i386", "_M_IX86",
-       "__AVX__", "__AVX2__", "__AVX512F__", "__F16C__", "__FMA__", "__SSE2__", "__SSE3__", "__SSSE3__", "__SSE4_1__",
-       "__SSE4_2__", "_MSC_VER", "_WIN64", "STRATA_X86"}
-CMAKE_X86_FLAG = re.compile(r"(?<![\w-])(-mavx\w*|-mf16c|-mfma\b|-mbmi\w*|-march=[^\s;\")]+|/arch:AVX\w*)", re.I)
-
-# --- check 3 --------------------------------------------------------------------------------------------------------
-# POSIX-only C library calls and headers (MSVC's CRT has none of these) in the port's files, outside the branches
-# Windows never takes.  setenv / unsetenv / getpid are fine where tests/glm_dsa/glm_test_env.hpp (the Windows mapping)
-# is included; CMake builds glm_cpu_bench.cpp only if(NOT WIN32).
-POSIX_CALL = re.compile(r"(?<![\w.>:])(?:::)?(setenv|unsetenv|getpid|strcasecmp|strncasecmp|clock_gettime|usleep|"
-                        r"nanosleep|posix_memalign|aligned_alloc|strtok_r|localtime_r|gmtime_r|realpath|sysconf|mmap|"
-                        r"munmap|madvise|mlock|munlock|getpagesize|sched_getaffinity|sched_setaffinity|sched_getcpu|"
-                        r"pthread_\w+|dlopen|dlsym|gettimeofday|fork|pread|pwrite|ftruncate|fsync)\s*\(")
-POSIX_HEADER = re.compile(r"^\s*#\s*include\s*<(unistd|pthread|dlfcn|sys/(mman|time|resource|sysinfo|syscall|ioctl|"
-                          r"wait|socket|uio|prctl|statvfs|vfs|file|param)|sched|numa|numaif|dirent|strings|poll|"
-                          r"execinfo|libgen|fnmatch|glob|getopt|termios|linux/\w+|endian|byteswap|alloca)\.h>")
-TEST_ENV_SHIM = "tests/glm_dsa/glm_test_env.hpp"
-SHIM_INCLUDE = re.compile(r'^\s*#\s*include\s*"(?:[\w./]*/)?glm_test_env\.hpp"', re.M)   # (on the raw text)
-SHIMMED = {"setenv", "unsetenv", "getpid"}
-
-# The glm-dsa port's files: every file the port added matches one of these.
-PORT_GLOBS = (
-    "src/kernels/cuda/glmd_*", "include/strata/kernels/glmd_*", "src/core/glm_dsa_*", "tests/glm_dsa/*",
-    "cmake/glm_dsa.d/*.cmake",
-)
-PORT_FILES = (
-    "include/strata/core/glm_arch.hpp", "include/strata/core/glm_cpu_affinity.hpp",
-    "include/strata/core/glm_draft_adaptive.hpp", "include/strata/core/glm_env.hpp",
-    "include/strata/core/glm_heat_evict.hpp", "include/strata/core/glm_maya_sync.hpp",
-    "include/strata/core/glm_mtp_state.hpp", "include/strata/core/glm_ngram_draft.hpp",
-    "include/strata/core/glm_pool_classes.hpp", "include/strata/core/glm_prompt_cache.hpp",
-    "include/strata/core/glm_req_knobs.hpp", "include/strata/core/glm_state_layout.hpp",
-    "include/strata/core/glm_warm_seq.hpp", "include/strata/kernels/cpu/glm_lane_row4.hpp",
-    "include/strata/prefill/moe_mmq_strata.hpp", "src/core/glm_cb_dump.hpp", "src/core/glm_geometry_check.cpp",
-    "src/core/glm_guards_host.cpp", "src/core/glm_heat_evict.cpp", "src/core/glm_maya_sync.cpp",
-    "src/core/glm_mtp_state.cpp", "src/core/glm_mtp_state_model.cu", "src/core/glm_ngram_draft.cpp",
-    "src/core/glm_pool_classes.cpp", "src/core/glm_prefill_dsa.cu", "src/core/glm_prefill_dsa.hpp",
-    "src/core/glm_prefill_types.hpp", "src/core/glm_prompt_cache.cpp", "src/core/glm_prompt_cache_engine.cpp",
-    "src/core/glm_prompt_cache_model.cu", "src/core/glm_req_knobs.cpp", "src/core/glm_residual.cu",
-    "src/core/glm_residual.hpp", "src/core/glm_state_bind.cpp", "src/core/glm_state_layout.cpp",
-    "src/core/glm_tier_lane.cpp", "src/core/glm_tier_lane.hpp", "src/core/glm_tier_numa.cu",
-    "src/core/glm_tier_numa.hpp", "src/core/glm_tier_plan.cpp", "src/core/glm_tier_plan.hpp",
-    "src/core/glm_warm_seq.cpp", "src/core/glm_warm_seq_model.cu", "src/kernels/cpu/glm_lane_row4.cpp",
-    "src/kernels/cpu/glm_lane_row4_avx2.cpp", "src/kernels/cpu/glm_lane_row4_x86.hpp",
-    "src/kernels/cuda/iq_kquant.cuh", "src/prefill/moe_mmq_strata.cu",
-)
-# port files with x86 findings known and not fixed yet (the test fails once one of them is clean: take it out then).
-# Empty since lane C item 2: glm_lane_row4.cpp / glm_lane_row4_avx2.cpp keep <immintrin.h> / <cpuid.h> under an x86-64
-# guard and 70-glm-lane-row4.cmake gives the AVX2 flags only under STRATA_CPU_X86.
-X86_PENDING: dict = {}
-
 
 # ---------------------------------------------------------------------------------------------------------------------
 _LITERALS = re.compile(
@@ -283,8 +211,8 @@ def branch_flags(text: str, pos: set, neg: set = frozenset(), pos_re=None) -> li
 
 
 def derived(texts, pos: set, neg: set = frozenset(), pos_re=None) -> set:
-    """Object-like macros #defined (to non-zero) only inside branches that give E - e.g. GLMD_MVQ_DEVICE (1 under
-    defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__), 0 otherwise) or STRATA_X86."""
+    """Object-like macros #defined (to non-zero) only inside branches that give E - e.g. a T_DEV (1 under
+    defined(__CUDA_ARCH__), 0 otherwise) or STRATA_X86."""
     inside, outside = set(), set()
     for text in texts:
         if "define" not in text:
@@ -359,27 +287,20 @@ def rel(p: Path) -> str:
     return p.relative_to(ROOT).as_posix()
 
 
-def is_port(r: str) -> bool:
-    return r in PORT_FILES or any(fnmatch.fnmatch(r, g) for g in PORT_GLOBS)
-
-
 _TREE = {}
 
 
 def tree():
     """The tree's sources (stripped) and the macros derived from them, read once."""
     if not _TREE:
-        texts, shimmed = {}, set()
+        texts = {}
         for d in SRC_DIRS:
             for p in sorted((ROOT / d).rglob("*")):
                 if p.suffix in SRC_EXT and p.is_file():
-                    raw = p.read_text(encoding="utf-8", errors="replace")
-                    texts[rel(p)] = strip_code(raw)
-                    if SHIM_INCLUDE.search(raw):
-                        shimmed.add(rel(p))
-        _TREE.update(texts=texts, shimmed=shimmed,
+                    texts[rel(p)] = strip_code(p.read_text(encoding="utf-8", errors="replace"))
+        _TREE.update(texts=texts,
                      non_msvc=NON_MSVC | derived(texts.values(), NON_MSVC, MSVC_ONLY, AMD_GPU),
-                     device=DEVICE | derived(texts.values(), DEVICE), x86=X86 | derived(texts.values(), X86),
+                     device=DEVICE | derived(texts.values(), DEVICE),
                      dev_quals=device_only_macros(texts.values()))
     return _TREE
 
@@ -409,71 +330,10 @@ def gnu_findings(r: str, code: str, t=None):
     return found
 
 
-def posix_findings(r: str, code: str, t=None, shimmed=None):
-    """[(line, what)] of check 3 in one stripped port source r (shimmed: it includes glm_test_env.hpp)."""
-    if r == TEST_ENV_SHIM or r in MSVC_SKIP_FILES or any(r.startswith(d) for d in MSVC_SKIP_DIRS):
-        return []
-    if not POSIX_CALL.search(code) and not re.search(r"#\s*include\s*<", code):
-        return []
-    t = t or tree()
-    skip = branch_flags(code, t["non_msvc"], MSVC_ONLY, AMD_GPU)
-    if shimmed is None:
-        shimmed = r in t["shimmed"]
-    found = []
-    for no, line in enumerate(code.split("\n"), 1):
-        if skip[no]:
-            continue
-        m = POSIX_HEADER.match(line)
-        if m and not (shimmed and m.group(1) == "unistd"):
-            found.append((no, "<%s.h>" % m.group(1)))
-        for c in POSIX_CALL.finditer(line):
-            if not (shimmed and c.group(1) in SHIMMED):
-                found.append((no, c.group(1) + "()"))
-    return found
-
-
-def x86_findings(code: str, t=None):
-    if "intrin.h" not in code and "cpuid.h" not in code:
-        return []
-    t = t or tree()
-    ok = branch_flags(code, t["x86"])
-    return [(no, "<%s.h>" % m.group(1)) for no, line in enumerate(code.split("\n"), 1)
-            for m in [X86_HEADER.match(line)] if m and not ok[no]]
-
-
-def cmake_x86_findings(text: str):
-    """-mavx* etc. outside an x86 condition in one CMake file."""
-    stack, found = [], []
-    for no, raw in enumerate(text.split("\n"), 1):
-        line = re.sub(r"#.*", "", raw) if '"' not in raw else raw
-        m = re.match(r"\s*(if|elseif|else|endif)\s*\((.*)\)\s*$", line, re.I)
-        if m:
-            kind, arg = m.group(1).lower(), m.group(2)
-            x86 = bool(re.search(r"(?<!NOT )\bSTRATA_CPU_X86\b", arg) or
-                       re.search(r"(?<!NOT )CMAKE_SYSTEM_PROCESSOR\s+MATCHES\s+\S*(x86|AMD64|i686)", arg, re.I) or
-                       re.fullmatch(r"\s*MSVC\s*", arg))
-            if kind == "if":
-                stack.append(x86)
-            elif kind == "elseif" and stack:
-                stack[-1] = x86
-            elif kind == "else" and stack:
-                stack[-1] = False
-            elif kind == "endif" and stack:
-                stack.pop()
-            continue
-        found += [(no, f.group(1)) for f in CMAKE_X86_FLAG.finditer(line) if not any(stack)]
-    return found
-
-
 def all_findings():
     t = tree()
     if "findings" not in t:
-        gnu = [(r,) + f for r, code in t["texts"].items() for f in gnu_findings(r, code, t)]
-        x86 = [(r,) + f for r, code in t["texts"].items() if is_port(r) for f in x86_findings(code, t)]
-        for p in sorted((ROOT / "cmake" / "glm_dsa.d").glob("*.cmake")):
-            x86 += [(rel(p),) + f for f in cmake_x86_findings(p.read_text(encoding="utf-8", errors="replace"))]
-        posix = [(r,) + f for r, code in t["texts"].items() if is_port(r) for f in posix_findings(r, code, t)]
-        t["findings"] = (gnu, x86, posix)
+        t["findings"] = [(r,) + f for r, code in t["texts"].items() for f in gnu_findings(r, code, t)]
     return t["findings"]
 
 
@@ -488,7 +348,7 @@ def scan_snippet(text: str, path="src/x.cu"):
 
 class GnuOnlyWhereMsvcCompiles(unittest.TestCase):
     def test_tree(self):
-        gnu = all_findings()[0]
+        gnu = all_findings()
         self.assertEqual([], ["%s:%d: %s" % f for f in gnu],
                          "GNU-only constructs in code Windows NVIDIA builds compile (see this file's docstring)")
 
@@ -532,54 +392,9 @@ class GnuOnlyWhereMsvcCompiles(unittest.TestCase):
         self.assertEqual([], scan_snippet("// __builtin_memcpy in a comment\nconst char* s = \"__attribute__\";\n"))
 
 
-class X86Guards(unittest.TestCase):
-    def test_port_files(self):
-        x86 = all_findings()[1]
-        new = ["%s:%d: %s outside an x86 guard" % f for f in x86 if f[0] not in X86_PENDING]
-        self.assertEqual([], new)
-
-    def test_pending_entries_still_apply(self):
-        x86 = all_findings()[1]
-        self.assertEqual([], sorted(set(X86_PENDING) - {f[0] for f in x86}),
-                         "fixed: take these files out of X86_PENDING")
-
-    def test_rules(self):
-        self.assertEqual([(1, "<immintrin.h>")], x86_findings("#include <immintrin.h>\n"))
-        self.assertEqual([], x86_findings("#if defined(__x86_64__) || defined(_M_X64)\n#include <immintrin.h>\n"
-                                          "#endif\n"))
-        cm = ("if(MSVC)\n  set(F /arch:AVX2)\nelse()\n  set(F -mavx2)\nendif()\n"
-              "if(STRATA_CPU_X86)\n  set(G -mavx2;-mfma)\nendif()\n")
-        self.assertEqual([(4, "-mavx2")], cmake_x86_findings(cm))
-
-
-class PosixOnlyInPortFiles(unittest.TestCase):
-    def test_port_files(self):
-        posix = all_findings()[2]
-        self.assertEqual([], ["%s:%d: %s (not in MSVC's CRT)" % f for f in posix])
-
-    def test_shim_exists(self):
-        self.assertTrue((ROOT / TEST_ENV_SHIM).is_file())
-
-    def test_rules(self):
-        body = "#include <cstdlib>\nvoid f() { setenv(\"A\", \"1\", 1); unsetenv(\"A\"); }\n"
-        self.assertEqual([(2, "setenv()"), (2, "unsetenv()")], posix_findings("tests/glm_dsa/x.cpp", strip_code(body)))
-        shim = '#include "glm_test_env.hpp"\n' + body
-        self.assertIsNotNone(SHIM_INCLUDE.search(shim))
-        self.assertEqual([], posix_findings("tests/glm_dsa/x.cpp", strip_code(shim), shimmed=True))
-        self.assertEqual([(2, "<unistd.h>"), (3, "usleep()")], posix_findings(
-            "src/core/x.cpp", strip_code("#include <cstdio>\n#include <unistd.h>\nvoid g() { usleep(1); }\n")))
-        linux_only = "#if defined(__linux__)\n#include <unistd.h>\nvoid g() { usleep(1); }\n#endif\n"
-        self.assertEqual([], posix_findings("src/core/x.cpp", strip_code(linux_only + "void h(S& s) { s.fork(); }\n")))
-
-
 if __name__ == "__main__":
     if "--list" in sys.argv:
-        g, x, p = all_findings()
-        for f in g:
+        for f in all_findings():
             print("msvc  %s:%d: %s" % f)
-        for f in x:
-            print("x86   %s:%d: %s%s" % (f + (" (pending)" if f[0] in X86_PENDING else "",)))
-        for f in p:
-            print("posix %s:%d: %s" % f)
         sys.exit(0)
     unittest.main()

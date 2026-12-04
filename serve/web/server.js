@@ -13,7 +13,7 @@ export async function loadHealth() {
     // the server's recommended settings for this model (its run config) replace the built-in defaults, and are what the
     // chat uses until its user picks settings of their own
     const d = h.defaults || {};
-    setFamily(h.model);                            // (its thinking levels: MiniMax's are not GLM's)
+    setFamily(h.model);                            // (its thinking levels: Inkling's are not Qwen's)
     if (THINKING.includes(d.reasoning_effort)) DEFAULTS.thinking = d.reasoning_effort;   // (the run config's level)
     if (d.temperature !== undefined) DEFAULTS.temperature = d.temperature;
     if (d.top_p !== undefined) DEFAULTS.top_p = d.top_p;
@@ -21,7 +21,7 @@ export async function loadHealth() {
     if (d.temperature !== undefined || d.min_p !== undefined) DEFAULTS.min_p = d.min_p !== undefined ? d.min_p : 0;
     const was = P.thinking;                        // (the level the empty chat on screen took from the defaults)
     const switched = newModelCheck();              // another model than last time: its own standard parameters
-    loadPrefs();                                   // each model keeps its own (DeepSeek's, MiniMax's are not GLM's)
+    loadPrefs();                                   // each model keeps its own (Inkling's are not Qwen's)
     // ... made before the model was known: it starts at this model's default, as a change in Settings moves it
     if (S.current && !S.current.messages.length && (S.current.thinking === was || switched)) {
       S.current.thinking = P.thinking;
@@ -104,13 +104,8 @@ export function speculationView(m, now = Date.now() / 1000) {
 // "Where the experts live": the experts in VRAM, in RAM and on the SSD only, each with its bytes (the engine's
 // vram_gb / ram_gb / disk_gb; a count alone when an engine reports no bytes)
 export function tierShares(n, eng = {}) {
-  if (eng.engine_kind === "hy4") {   // (maya-hy4's INFO: its routed experts and those in VRAM; the others in RAM, for the CPU)
-    const total = Math.max(1, +eng.experts || 0), vu = Math.min(total, +eng.vram_slots || 0);
-    return {vu, ru: total - vu, total, disk: 0, vramGb: null, ramGb: null, diskGb: null};
-  }
-  const ds4 = eng.engine_kind === "ds4";
   const vu = n.vram_used || 0, ru = n.ram_used || 0;
-  const total = (ds4 ? vu + (n.cpu_n != null ? n.cpu_n : +eng.cpu_experts || 0) : eng.experts) || Math.max(1, vu + ru);
+  const total = eng.experts || Math.max(1, vu + ru);
   const disk = Math.max(0, total - vu - ru);
   const gbOf = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
   return {vu, ru, total, disk, vramGb: gbOf(n.vram_gb), ramGb: gbOf(n.ram_gb), diskGb: gbOf(n.disk_gb)};
@@ -133,7 +128,6 @@ export async function loadMcp() {
 export const mcpOn = () => P.mcp !== false && S.mcp.tools > 0;
 
 // ------------------------------------------------------------------ the context size (a reload of the model)
-export const GLM_KV_BYTES = 12288;   // GLM's attention cache per token (KV streaming keeps all of it in RAM)
 export const CTX_STOPS = [4096, 8192, 16384, 32768, 49152, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 786432, 1048576];
 export async function loadCtxInfo() {
   try {
@@ -154,7 +148,7 @@ export const ctxStops = () => (S.ctxInfo ? ctxStopsIn(S.ctxInfo, S.ctxInfo.conte
 // what a context size costs here: the engine's own measurement of the current size, scaled
 export function ctxEstimate(n) {
   const c = S.ctxInfo;
-  // a streamed cache - KV streaming - keeps a fixed window in VRAM and every position in pinned RAM (maya-mm3): its RAM
+  // a streamed cache - KV streaming - keeps a fixed window in VRAM and every position in pinned RAM: its RAM
   // scales (the engine's own count at this size, kv_ram_gb), against the RAM free now
   if (c && c.kv_resident && c.kv_ram_gb && c.context) {
     const est = (c.kv_ram_gb / c.context) * n;
@@ -168,22 +162,16 @@ export function ctxEstimate(n) {
   return {gb: est, delta: est - now, experts: expertGb ? Math.round((est - now) / expertGb) : null, vram: +c.vram_gb || null};
 }
 // the Context size slider's line under it (Settings > Chat defaults and the Models page alike): what n tokens of context cost.
-// `live`: the running engine's own measurement scaled (ctxEstimate); else from the cache's bytes per token - `ram`: a
-// streamed cache, every position in pinned RAM and `win` of them in VRAM (`whole`: a context up to `win` is not streamed,
-// GLM's), `vram`: a cache wholly in VRAM.  `now`: the size it has now (the change in GB is shown against it).
-export function ctxHint(n, {live = false, now = null, win = 0, whole = false, ram = 0, vram = 0} = {}) {
+// `live`: the running engine's own measurement scaled (ctxEstimate); else from the cache's bytes per token - `vram`: a
+// cache wholly in VRAM.  `now`: the size it has now (the change in GB is shown against it).
+export function ctxHint(n, {live = false, now = null, vram = 0} = {}) {
   const e = live ? ctxEstimate(n) : null, same = now == null || n === now;
   const more = (d) => (same || !d ? "." : ` · ${fmt(Math.abs(d), 1)} GB ${d > 0 ? "more" : "less"} than now.`);
-  const W = ctxfmt(win || (S.ctxInfo && S.ctxInfo.kv_resident) || 0);
+  const W = ctxfmt((S.ctxInfo && S.ctxInfo.kv_resident) || 0);
   if (e && e.ram) return `≈ ${fmt(e.gb, 1)} GB of RAM for the context (kept pinned; ${W} positions of it also in VRAM)` + more(e.delta);
   if (e) return `≈ ${fmt(e.gb, 1)} GB of GPU memory for the context` + (same ? "." : e.experts
     ? ` · about ${fmt(Math.abs(e.experts))} ${e.experts > 0 ? "fewer" : "more"} experts held in VRAM than now${e.experts > 0 ? " (answers a little slower)" : ""}.` : ".");
   const gb = (bytes, k) => (bytes * k) / 2 ** 30;
-  if (ram && win) {
-    if (whole && n <= win) return `Up to ${W} the whole cache stays in VRAM.`;
-    return `≈ ${fmt(gb(ram, n), 1)} GB of RAM for the context (kept pinned; ${W} positions of it also in VRAM)` +
-      (now != null && whole && now <= win ? "." : more(gb(ram, n - (now || 0))));
-  }
   if (vram) return `≈ ${fmt(gb(vram, n), 1)} GB of GPU memory for the context, taken from the experts` + more(gb(vram, n - (now || 0)));
   return "How much text the model holds at once: the chat, files and tool output. More context takes GPU memory from the experts, so answers get a little slower.";
 }

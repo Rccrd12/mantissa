@@ -1,6 +1,5 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/cpu/exl3_cpu.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
 #include "strata/kernels/cpu/iq_avx512_one.hpp"
@@ -127,33 +126,5 @@ void kq_rows_packed(int, const uint8_t*, size_t, int, const void*, int, float* c
 void kq_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-512 k-quant kernel");
 }
-
-bool exl3_cpu_vector() { return false; }
-bool exl3_cpu_available() { return false; }
-int exl3_cpu_tier() { return 0; }
-float exl3_cpu_prepare(const Exl3Part&, const float*, float*) { unsupported("the EXL3 CPU kernel"); }
-float exl3_cpu_prepare_block(const uint16_t*, const float*, float*) { unsupported("the EXL3 CPU kernel"); }
-void exl3_cpu_band(const Exl3Part&, const float*, float, int, float*) { unsupported("the EXL3 CPU kernel"); }
-void exl3_cpu_band_acc(const Exl3Part&, const float*, int, int, int, float*) { unsupported("the EXL3 CPU kernel"); }
-void exl3_cpu_band_acc_n(const Exl3Part&, const float* const*, int, int, int, int, float* const*) {
-    unsupported("the EXL3 CPU kernel");
-}
-void exl3_cpu_rows_acc(const Exl3Part&, const float*, int, int, float*) { unsupported("the EXL3 CPU kernel"); }
-void exl3_cpu_rows_acc_n(const Exl3Part&, const float* const*, int, int, int, float* const*) {
-    unsupported("the EXL3 CPU kernel");
-}
-void exl3_cpu_rows_acc_cols_n(const Exl3Part&, const float* const*, int, int, int, int, int, float* const*) {
-    unsupported("the EXL3 CPU kernel");
-}
-size_t exl3_cpu_gemm_scratch() { return 0; }
-void exl3_cpu_band_gemm(const Exl3Part&, const float* const*, int, int, int, float* const*, float*) {
-    unsupported("the EXL3 CPU kernel");
-}
-bool exl3_cpu_band_acc_on(int, const Exl3Part&, const float* const*, int, int, int, int, float* const*) {
-    return false;
-}
-void exl3_cpu_set_w16(bool) {}   // (no AVX2 tier here: nothing to switch)
-bool exl3_cpu_w16() { return false; }
-void exl3_cpu_band_out(const Exl3Part&, const float*, float, int, float*) { unsupported("the EXL3 CPU kernel"); }
 
 }  // namespace strata::kernels::cpu

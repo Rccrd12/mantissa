@@ -23,7 +23,7 @@ Everything is fixed by `--seed`, so every run sends the same requests:
 
 The model's answers are not fed back: the next turn sends the scripted history, so the prompts do not depend on what
 the model wrote. Requests are greedy with thinking off and ban the model's end tokens (`--ban auto` knows
-GLM-5.3-Flash by the served model's name; `--ban none` or token ids otherwise), so every answer writes its whole
+Qwen4 by the served model's name; `--ban none` or token ids otherwise), so every answer writes its whole
 max_tokens and every run writes the same number of tokens. The texts are slices of this repository's files
 (`--corpus <folder>` for others).
 

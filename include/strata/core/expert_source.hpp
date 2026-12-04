@@ -488,8 +488,8 @@ bool arena_fits(uint64_t bytes, uint64_t* avail_out = nullptr, uint64_t* margin_
 uint64_t host_pin_limit(uint64_t requested);
 
 //
-// For a PC whose RAM cannot hold every expert (CYBER-FROST-3.8: 78 GB of Q5_K / IQ4_NL experts; a 64 GB PC) the
-// experts come straight from the model's GGUF, as GLM's and DeepSeek's do: the file is mapped read-only, and since
+// For a PC whose RAM cannot hold every expert the
+// experts come straight from the model's GGUF: the file is mapped read-only, and since
 // each layer's gate, up and down tensors hold the experts one after another, an expert's blob is three slices of the
 // mapping.  The experts no GPU holds are taken into a RESIDENT arena, hottest first, as far as this PC's free RAM
 // goes (`make_resident`, sized at run time - never a fixed count); any other is assembled when routed, into a

@@ -1,5 +1,5 @@
-"""tools/vision/ggml_vision_precision.py - float32 accumulation for the vision encoder's two kinds of sums on NVIDIA and
-AMD GPUs, in the pinned llama.cpp's ggml-cuda (also ggml's HIP backend).
+"""tools/vision/ggml_vision_precision.py - float32 accumulation for the vision encoder's two kinds of sums on NVIDIA
+GPUs, in the pinned llama.cpp's ggml-cuda.
 
 The encoder (24 ViT blocks, then the merger) amplifies small rounding errors on a few high-norm patches, and on the
 GPU two of ggml's choices round far more than the CPU does: those patches' rows came out wrong (cosine 0.3-0.8
@@ -12,8 +12,8 @@ against a float32 reference on Strix Halo and on an RTX 3050, where the CPU is a
     (tensor cores with float accumulators, as its KQ already has) and in the tile kernel everywhere else (Volta, AMD,
     attention of 8 or fewer rows); K/V tiles and KQ values stay FP16 as before.
 Every change is compiled only where MAYA_VISION_F32_SUMS is defined, which tools/vision/CMakeLists.txt sets on
-maya-vision's own ggml-cuda / ggml-hip targets: the engines build the same files from the same tree and get exactly
-the code they had before.  Every edit is anchored on the pinned source and idempotent, as glm5next_patch.py's (which
+maya-vision's own ggml-cuda target: the engines build the same files from the same tree and get exactly
+the code they had before.  Every edit is anchored on the pinned source and idempotent, as mtmd_patch.py's (which
 runs this one).
     python ggml_vision_precision.py <llama.cpp dir>
 """

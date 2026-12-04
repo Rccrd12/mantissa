@@ -128,7 +128,7 @@ int iq4nl_code(int code);
 /// a perfectly plausible embedding of the wrong 160 values.
 void iq4nl_dequant_row(const uint8_t* row, float* out160);
 
-/// The table types the reader decodes: IQ4_NL (the Qwen3.8 files and unsloth's engram-IQ4_NL), Q5_0 (ggml-org's
+/// The table types the reader decodes: IQ4_NL (unsloth's n-gram table), Q5_0 (ggml-org's
 /// Q4_K_M), Q5_1, Q8_0, F16, BF16 and F32.  Bytes of one `head_dim`-element row, 0 for an unsupported type.
 uint32_t ple_row_bytes(uint32_t ggml_type, int head_dim);
 /// One row of `head_dim` elements of type `ggml_type` -> floats, times `scale` when `scale != 1` (the table's

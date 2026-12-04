@@ -1,9 +1,9 @@
 # Responses API
 
 Maya accepts `POST /v1/responses`, with JSON or SSE output, using the same model,
-authentication, CORS policy, context limit, and generation engine as Chat Completions.
-This includes GLM models served by `maya` and DeepSeek-V4.1 models served by
-`maya-ds4`, with their configured chat templates, tool syntax and vision paths.
+authentication, CORS policy, context limit, and generation engine as Chat Completions,
+for both Qwen4 and Inkling, with their configured chat templates, tool syntax and
+vision paths.
 
 ```sh
 curl http://127.0.0.1:8080/v1/responses \
@@ -67,11 +67,8 @@ print(response.output_text)
   (encoded, not encrypted). A history reasoning item is read from its text when it
   has one, else from Maya's blob; another server's blob cannot be read, so that item
   is left out of the prompt (the rest of the turn is kept).
-- `include:["message.output_text.logprobs"]` and `top_logprobs` (0-20; either one
-  asks) return token log-probabilities in the message's `output_text` part and its
-  `response.output_text.delta` / `.done` events, on the DeepSeek engine only (another
-  engine refuses the request with a 400). See docs/SETTINGS.md, "Token
-  log-probabilities".
+- `include:["message.output_text.logprobs"]` and `top_logprobs` are refused with a
+  400: neither engine reports token log-probabilities.
 
 ## Conversation State
 

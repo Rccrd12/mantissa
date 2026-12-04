@@ -525,7 +525,7 @@ bool k_vnni_probe() {
 }
 
 // BMI2's pdep where it is fast: Intel since Haswell, AMD since Zen 3 (Zen 1/2 and Hygon run it in microcode).
-// DS4_IQ1M_PDEP=0/1 picks the form on a BMI2 CPU (both exact; the start check tests the one in use).  Probed on
+// MAYA_IQ1M_PDEP=0/1 picks the form on a BMI2 CPU (both exact; the start check tests the one in use).  Probed on
 // first use (a function-local static), only ever reached behind cpu_avx2_ok(): no code of this TU runs before main.
 bool iq1m_pdep() {
     static const bool pd = [] {
@@ -537,7 +537,7 @@ bool iq1m_pdep() {
         const unsigned family = ((r[0] >> 8) & 15) + ((r[0] >> 20) & 255);
         cpuid0(7, r);
         if (((r[1] >> 8) & 1) == 0) return false;
-        if (const char* v = std::getenv("DS4_IQ1M_PDEP")) return std::atoi(v) != 0;
+        if (const char* v = std::getenv("MAYA_IQ1M_PDEP")) return std::atoi(v) != 0;
         return !amd || family >= 0x19;
     }();
     return pd;

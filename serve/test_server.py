@@ -48,13 +48,13 @@ class StampedLog(unittest.TestCase):
         print("[maya] request 1 done", file=out)
         print("[maya] in", "pieces", end="", file=out)
         print(" - one line", file=out)
-        print("maya ds4 serve: request 926: prompt 100 tokens", file=out)
+        print("engine serve: request 926: prompt 100 tokens", file=out)
         print("  [maya] indented is not stamped", file=out)
         lines = buf.getvalue().splitlines()
         stamp = r"\d\d:\d\d:\d\d "
         self.assertRegex(lines[0], "^" + stamp + r"\[maya\] request 1 done$")
         self.assertRegex(lines[1], "^" + stamp + r"\[maya\] in pieces - one line$")
-        self.assertEqual(lines[2:], ["maya ds4 serve: request 926: prompt 100 tokens", "  [maya] indented is not stamped"])
+        self.assertEqual(lines[2:], ["engine serve: request 926: prompt 100 tokens", "  [maya] indented is not stamped"])
         self.assertEqual(len(re.findall(stamp, buf.getvalue())), 2)
 
 
@@ -136,9 +136,9 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_reserve_override_cannot_consume_small_limit(self):
         from unittest.mock import patch
-        with patch.dict(os.environ, {"MAYA_GLM_THINK_RESERVE": "4096"}):
+        with patch.dict(os.environ, {"MAYA_THINK_RESERVE": "4096"}):
             self.assertGreaterEqual(self.call("openai", 512)["_think_budget"], 255)
-        with patch.dict(os.environ, {"MAYA_GLM_THINK_RESERVE": "16"}):
+        with patch.dict(os.environ, {"MAYA_THINK_RESERVE": "16"}):
             self.assertEqual(self.call("openai", 512)["_think_budget"], 383)
 
     def test_tiny_limits_still_honour_total_output(self):
@@ -152,7 +152,7 @@ class ThinkingBudget(unittest.TestCase):
         from unittest.mock import patch
         from serve.server import apply_server_env
         with patch.dict(os.environ):
-            apply_server_env({"env": {"MAYA_GLM_THINK_RESERVE": "16"}})
+            apply_server_env({"env": {"MAYA_THINK_RESERVE": "16"}})
             self.assertEqual(self.call("openai", 512)["_think_budget"], 383)
 
 
@@ -344,37 +344,8 @@ class ImageMarkers(unittest.TestCase):
             svc.embeddings.path.unlink(missing_ok=True)
 
 
-class GlmThinkingLevels(unittest.TestCase):
-    """GLM-5.x's template knows reasoning_effort low / high and is "Max" otherwise (no effort given included), and it
-    always opens <think>: the server's levels map onto low / high / max, and thinking off closes the think block."""
-
-    SRC = ("[gMASK]{%- set effective_reasoning_effort = reasoning_effort if reasoning_effort is defined and "
-           "reasoning_effort in ['low', 'high'] else 'max' -%}E={{ effective_reasoning_effort }}"
-           "{%- if add_generation_prompt -%}<|assistant|>{{- '<think>' -}}{%- endif -%}")
-
-    def render(self, **kwargs):
-        import tempfile
-        from serve.frontend import effort_kwargs
-        with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "chat_template.jinja"
-            p.write_text(self.SRC, encoding="utf-8")
-            t = ChatTemplate(p)
-            self.assertTrue(t.glm_effort)
-            return t.render([{"role": "user", "content": "hi"}], **effort_kwargs(kwargs.get("effort")))
-
-    def test_levels(self):
-        # GLM's own names: Off, Low, High, Max (no effort given: the template's Max)
-        self.assertEqual(self.render(), "[gMASK]E=max<|assistant|><think>")
-        self.assertEqual(self.render(effort="none"), "[gMASK]E=low<|assistant|><think></think>")
-        self.assertEqual(self.render(effort="low"), "[gMASK]E=low<|assistant|><think>")
-        self.assertEqual(self.render(effort="high"), "[gMASK]E=high<|assistant|><think>")
-        self.assertEqual(self.render(effort="max"), "[gMASK]E=max<|assistant|><think>")
-
-    def test_other_spellings(self):
-        # OpenAI's medium (GLM has none) is High; xhigh / maximum are Max; minimal is off
-        self.assertEqual(self.render(effort="medium"), "[gMASK]E=high<|assistant|><think>")
-        self.assertEqual(self.render(effort="xhigh"), "[gMASK]E=max<|assistant|><think>")
-        self.assertEqual(self.render(effort="minimal"), "[gMASK]E=low<|assistant|><think></think>")
+class ThinkingLevels(unittest.TestCase):
+    """The server's thinking levels and the budgets that name them."""
 
     def test_level_names_and_budgets(self):
         from serve.frontend import budget_effort, effort_level
@@ -384,10 +355,10 @@ class GlmThinkingLevels(unittest.TestCase):
 
 
 class SpelledStopMarker(unittest.TestCase):
-    """GLM-5.3 sometimes writes its turn's end, <|user|>, out of ordinary pieces: the answer must end there, and a
+    """A model may write its turn's end, <|user|>, out of ordinary pieces: the answer must end there, and a
     '<|' that is not a marker must still reach the client."""
 
-    class GlmTok(ByteTokenizer):
+    class MarkTok(ByteTokenizer):
         SPECIALS = ByteTokenizer.SPECIALS + ["<|user|>"]
 
     class Spelled(MockEngine):
@@ -396,7 +367,7 @@ class SpelledStopMarker(unittest.TestCase):
             self.script = list(text.encode("utf-8"))          # byte pieces only: no special id ever arrives
 
     def answer(self, text):
-        tok = self.GlmTok()
+        tok = self.MarkTok()
         svc = Service(self.Spelled(tok, text), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         out, done = "", None
         for kind, v in svc.run(tok.encode("hi"), False, None, 200, {}, threading.Event()):
@@ -417,14 +388,14 @@ class LiteralSpecials(unittest.TestCase):
     """A special token's text inside a message (a quoted </think>, a file holding <|user|>, a tool result printing
     </tool_response>) is encoded as text; only what the template writes is a special token."""
 
-    class GlmTok(ByteTokenizer):
+    class MarkTok(ByteTokenizer):
         SPECIALS = ByteTokenizer.SPECIALS + ["[gMASK]", "<|user|>", "<|assistant|>", "<|observation|>", "<think>",
                                              "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>",
                                              "<arg_value>", "</arg_value>", "<tool_response>", "</tool_response>",
                                              "/nothink"]
         special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
 
-    # GLM-5.3's shapes: the reasoning split off an assistant's content at </think>, calls as arg_key / arg_value pairs
+    # a template's shapes: the reasoning split off an assistant's content at </think>, calls as arg_key / arg_value pairs
     SRC = ("[gMASK]{% for m in messages %}{% if m.role == 'user' %}<|user|>{{ m.content }}"
            "{% elif m.role == 'assistant' %}<|assistant|>{% set c = m.content %}"
            "{% if '</think>' in c %}<think>{{ c.split('</think>')[0].split('<think>')[-1] }}</think>"
@@ -442,7 +413,7 @@ class LiteralSpecials(unittest.TestCase):
         cls.dir = tempfile.TemporaryDirectory()
         p = Path(cls.dir.name) / "chat_template.jinja"
         p.write_text(cls.SRC, encoding="utf-8")
-        cls.tok = cls.GlmTok()
+        cls.tok = cls.MarkTok()
         cls.svc = Service(MockEngine(cls.tok, "", max_context=CTX), cls.tok, ChatTemplate(p))
 
     @classmethod
@@ -539,36 +510,6 @@ class StableToolOrder(unittest.TestCase):
         self.assertIs(stable_tool_order(nameless), nameless)
         self.assertIsNone(stable_tool_order(None))
 
-    def test_deepseek_paths_are_stabilized_too(self):
-        # the DeepSeek converters skipped stable_tool_order, so one swap on the DS4 path (an agent client's
-        # or an MCP hub's tool order) re-rendered the tools at the prompt's head in a new order and the engine
-        # re-read the whole conversation.  Unique names: _TOOL_ORDERS is process-global.
-        from serve.frontend import anthropic_to_messages, openai_to_messages
-
-        def oa(*names):
-            return openai_to_messages({"messages": [{"role": "user", "content": "q"}], "tools": [
-                {"type": "function", "function": {"name": n, "parameters": {}}} for n in names]}, deepseek=True)[1]
-
-        def an(*names):
-            return anthropic_to_messages({"messages": [{"role": "user", "content": "q"}], "tools": [
-                {"name": n, "input_schema": {}} for n in names]}, deepseek=True)[1]
-
-        self.assertEqual(self.names(oa("ds_a", "ds_b", "ds_c")), ["ds_a", "ds_b", "ds_c"])   # first sight
-        self.assertEqual(self.names(oa("ds_c", "ds_a", "ds_b")), ["ds_a", "ds_b", "ds_c"])
-        self.assertEqual(self.names(an("ds_b", "ds_c", "ds_a")), ["ds_a", "ds_b", "ds_c"])  # the same set
-
-    def test_deepseek_namespaced_tools_key_on_the_encoding_name(self):
-        from serve.frontend import openai_to_messages
-
-        def oa(*tools):
-            return openai_to_messages({"messages": [{"role": "user", "content": "q"}], "tools": list(tools)},
-                                      deepseek=True)[1]
-
-        one = {"type": "function", "namespace": "nsx", "function": {"name": "probe", "parameters": {}}}
-        two = {"type": "function", "function": {"name": "plain", "parameters": {}}}
-        self.assertEqual(self.names(oa(one, two)), ["nsx::probe", "plain"])
-        self.assertEqual(self.names(oa(two, one)), ["nsx::probe", "plain"])
-
 
 class ClientShapes(unittest.TestCase):
     """What real clients send: Claude Code posts /v1/messages?beta=true (issue #55) and puts hook context into the
@@ -662,44 +603,9 @@ class SamplingKeys(unittest.TestCase):
         self.assertIn("spec_min_p=0.7", k)
         bad = self.keys(strata_tune={"pcie_frac": 3, "spec_min_p": True, "pool_workers": 2})
         self.assertFalse([x for x in bad if x.split("=")[0] in ("pcie_frac", "spec_min_p", "pool_workers")])
-        self.assertIn("spec=6", self.keys(temperature=0, strata_tune={"spec": 6}))
-        self.assertIn("spec=1", self.keys(temperature=0, strata_tune={"spec": 1}))
-        for bad in (0, 17, True, 4.0, "6"):
-            self.assertFalse([x for x in self.keys(strata_tune={"spec": bad}) if x.startswith("spec=")], bad)
-
-    def test_suffix_draft_tune_key(self):
-        # the DeepSeek engine's prompt lookup for one request (an A/B in one engine): 0 or 1, nothing else
-        self.assertIn("suffix_draft=0", self.keys(temperature=0, strata_tune={"suffix_draft": 0}))
-        self.assertIn("suffix_draft=1", self.keys(temperature=0.7, strata_tune={"suffix_draft": 1}))
-        for bad in (2, -1, True, 1.0, "1"):
-            self.assertFalse([k for k in self.keys(temperature=0, strata_tune={"suffix_draft": bad})
-                              if k.startswith("suffix_draft=")], bad)
-        # ... and its trusted rounds (a lookup verified alone, no draft made): 0 or 1, nothing else
-        self.assertIn("lookup_trust=0", self.keys(temperature=0, strata_tune={"lookup_trust": 0}))
-        self.assertIn("lookup_trust=1", self.keys(temperature=0.7, strata_tune={"lookup_trust": 1}))
-        for bad in (2, -1, True, 1.0, "1"):
-            self.assertFalse([k for k in self.keys(temperature=0, strata_tune={"lookup_trust": bad})
-                              if k.startswith("lookup_trust=")], bad)
-
-    def test_read_chunks_tune_key(self):
-        # setup's calibration of the disk reads' size (#67): 1-16 pieces, nothing else
-        self.assertIn("read_chunks=4", self.keys(temperature=0, strata_tune={"read_chunks": 4}))
-        for bad in (0, 17, True, 2.5, "4"):
-            self.assertFalse([k for k in self.keys(temperature=0, strata_tune={"read_chunks": bad})
-                              if k.startswith("read_chunks=")], bad)
-
-    def test_miss_skip_tune_keys(self):
-        # the GLM engine's light-miss bar and first layer for one request (MAYA_GLM_MISS_SKIP_W / _FROM)
-        k = self.keys(temperature=0, strata_tune={"miss_skip_w": 0.14, "miss_skip_from": 23})
-        self.assertIn("miss_skip_w=0.14", k)
-        self.assertIn("miss_skip_from=23", k)
-        self.assertIn("miss_skip_w=0.0", self.keys(temperature=0, strata_tune={"miss_skip_w": 0}))   # 0: off for it
-        for bad in (-0.1, 1.5, True, "0.1"):
-            self.assertFalse([x for x in self.keys(temperature=0, strata_tune={"miss_skip_w": bad})
-                              if x.startswith("miss_skip_w=")], bad)
-        for bad in (-1, 1001, True, 2.5, "23"):
-            self.assertFalse([x for x in self.keys(temperature=0, strata_tune={"miss_skip_from": bad})
-                              if x.startswith("miss_skip_from=")], bad)
+        # (the keys of the engines removed in v1.2: not sent, the Qwen engine reads none of them)
+        for k, v in (("spec", 6), ("suffix_draft", 0), ("read_chunks", 4), ("miss_skip_w", 0.14), ("cpu_threads", 8)):
+            self.assertFalse([x for x in self.keys(temperature=0, strata_tune={k: v}) if x.startswith(k + "=")], k)
 
     def test_penalty_window(self):
         self.assertIn("penalty_last_n=64", self.keys(presence_penalty=1.5))
@@ -803,24 +709,6 @@ class RequestChecks(unittest.TestCase):
             svc.check_request({"logit_bias": {"65": 1}})
         svc.check_request({"logit_bias": {}})      # none asked for: fine anywhere
 
-    def test_ablate(self):
-        """`ablate` (Maya's refusal ablation, one name on every API): true / false; true needs an engine with a
-        direction loaded (INFO ablate=1); the GEN key goes only when on, so a line without it is the line as before."""
-        tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        svc.check_request({"ablate": False})       # off: fine anywhere
-        with self.assertRaises(ValueError):
-            svc.check_request({"ablate": True})    # no direction loaded: refused, not ignored
-        with self.assertRaises(ValueError):
-            svc.check_request({"ablate": "yes"})
-        svc.engine.info = {**svc.engine.info, "ablate": 1}
-        svc.check_request({"ablate": True})
-        self.assertEqual(svc.ablate_state(), {"available": True, "default": False, "why": ""})
-        self.assertIn("ablate=1", StrataEngine.sampling_keys({"temperature": 0, "ablate": True}).split())
-        self.assertIn("ablate=1", StrataEngine.sampling_keys({"temperature": 0.7, "ablate": True}).split())
-        for s in ({"temperature": 0}, {"temperature": 0, "ablate": False}, {"temperature": 0.7, "ablate": False}):
-            self.assertEqual(StrataEngine.sampling_keys(s), StrataEngine.sampling_keys(
-                {k: v for k, v in s.items() if k != "ablate"}))
 
     def test_ignore_eos(self):
         """ignore_eos bans every token that ends an answer through the logit bias (a client's other biases kept), needs
@@ -854,10 +742,7 @@ class PrometheusMetrics(unittest.TestCase):
     def test_text_and_key(self):
         tok = ByteTokenizer()
         eng = MockEngine(tok, "</think>\n\nok", max_context=CTX)
-        eng.stat = {"tok_s": 21.5, "vram_hit": 0.95, "promo": "x", "time": 1.0,
-                    "draft_rounds": 12, "draft_ms": 123.5, "verify_ms": 456.75,
-                    "eg_cache_rows": 10, "eg_cache_cap": 100, "eg_cache_row_bytes": 264,
-                    "eg_lookup_rows": 20, "eg_lookup_hits": 15, "eg_lookup_reads": 5}
+        eng.stat = {"tok_s": 21.5, "vram_hit": 0.95, "promo": "x", "time": 1.0, "vram_used": 300, "ram_slots": 900}
         svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -875,16 +760,10 @@ class PrometheusMetrics(unittest.TestCase):
             self.assertGreater(int(lines["llamacpp:tokens_predicted_total"]), 0)
             self.assertEqual(lines["llamacpp:requests_deferred"], "0")
             self.assertEqual((lines["maya:engine_tok_s"], lines["maya:engine_vram_hit"]), ("21.5", "0.95"))
-            for key, value in (("draft_rounds", "12"), ("draft_ms", "123.5"), ("verify_ms", "456.75")):
+            for key, value in (("vram_used", "300"), ("ram_slots", "900")):
                 self.assertEqual(lines["maya:engine_" + key], value)
                 self.assertIn("# TYPE maya:engine_" + key + " gauge", text)
             self.assertNotIn("maya:engine_promo", lines)          # not a number: left out
-            self.assertEqual((lines["maya:engine_eg_cache_rows"], lines["maya:engine_eg_cache_cap"],
-                              lines["maya:engine_eg_cache_row_bytes"]), ("10", "100", "264"))
-            for key in ("eg_lookup_rows", "eg_lookup_hits", "eg_lookup_reads"):
-                self.assertIn(f"# TYPE maya:engine_{key} counter", text)
-            for key in ("eg_cache_rows", "eg_cache_cap", "eg_cache_row_bytes"):
-                self.assertIn(f"# TYPE maya:engine_{key} gauge", text)
             self.assertIn("# TYPE llamacpp:prompt_tokens_total counter", text)
             svc.api_key = "k1"
             with self.assertRaises(urllib.error.HTTPError) as cm:
@@ -953,7 +832,7 @@ class NonFiniteEngine(MockEngine):
         yield None                                          # prompt progress
         for i, t in enumerate(super().generate(ids, max_new, sampling, cancel, embeddings)):
             if at is not None and i == at:
-                raise ValueError("glm router: layer 7 decode invalid expert ID or non-finite score")
+                raise ValueError("router: layer 7 decode invalid expert ID or non-finite score")
             yield t
 
 
@@ -1146,7 +1025,7 @@ class EngineDeath(unittest.TestCase):
 
 
 class EngineEndsItself(unittest.TestCase):
-    """#827: maya-ds4 ends an answer itself when a decode step, a sample or a GPU fails - its DONE says "cancel" with
+    """#827: an engine ends an answer itself when a decode step, a sample or a GPU fails - its DONE says "cancel" with
     nothing asking it to stop, and the reason goes to its log.  The server reported that as "length" (max_tokens
     reached).  It is the request's error now (EngineFault), on every API; "length" and "stop" stay as they were, and
     a stop the server asked for (STOP, PAUSE, a cancel) is not an error."""
@@ -1201,8 +1080,8 @@ class EngineEndsItself(unittest.TestCase):
     WHY = ("cudaMemcpyAsync(d, s, n, kind, stream): an illegal memory access was encountered - after 7 tokens, at "
            "position 1031 of a 65536-token context, a round of up to 4 tokens with drafts")
 
-    def fault_after_end(self, reason, log="C:/maya/ds4.log"):
-        """The EngineFault a request gets when maya-ds4's END line (with `reason`, or none) came ahead of its DONE."""
+    def fault_after_end(self, reason, log="C:/mantissa/engine.log"):
+        """The EngineFault a request gets when the engine's END line (with `reason`, or none) came ahead of its DONE."""
         eng = self.engine(["T 104\n", "DONE 7 3 1.0 1.0 cancel 0 0 0 0 0\n"])
         eng.ended, eng.end_reason, eng.log_path = True, reason, log
         with self.assertRaises(EngineFault) as cm:
@@ -1215,11 +1094,11 @@ class EngineEndsItself(unittest.TestCase):
         err = self.fault_after_end(self.WHY)
         self.assertTrue(err.restarts)
         self.assertIn("a GPU's state is unknown after it - " + self.WHY, str(err))
-        self.assertIn("more in the engine's log (C:/maya/ds4.log)", str(err))
+        self.assertIn("more in the engine's log (C:/mantissa/engine.log)", str(err))
         self.assertNotIn("the reason is in the engine's log", str(err))
         # no reason on the END line (an older engine, another fault): the log, as before
         err = self.fault_after_end("")
-        self.assertIn("a GPU's state is unknown after it; the reason is in the engine's log (C:/maya/ds4.log)",
+        self.assertIn("a GPU's state is unknown after it; the reason is in the engine's log (C:/mantissa/engine.log)",
                       str(err))
         self.assertTrue(str(self.fault_after_end("", log=None)).endswith("a GPU's state is unknown after it"))
 
@@ -1947,17 +1826,17 @@ class WebApp(unittest.TestCase):
                 self.assertIn(want, ctype)
 
     def test_the_model_shown_model_first(self):
-        """/health's model_label - "MiniMax M3.1 · Maya-XS", from the config's installer record (maya_quants), configs
-        of earlier releases too - is what the sidebar shows; the API's model id stays as it was."""
+        """/health's model_label - "Qwen4-35B-A3B · unsloth UD-Q4_K_S", from the config's installer record
+        (maya_quants) - is what the sidebar shows; the API's model id stays as it was."""
         import maya_quants
-        old = {"exe": "/m/build/maya-mm3", "args": ["--pack", "/m/X/maya-mm3"], "model_name": "minimax-m3.1-flash",
-               "installer": {"family": "minimax", "quant": "MiniMax-M3.1-Flash-Maya-XS", "mm3_quant": "gguf-xs"}}
-        self.svc.model_label = maya_quants.config_label(old)
+        cfg = {"exe": "/m/build/maya", "args": ["--pack", "/m/X/pack"], "model_name": "qwen4-35b-a3b",
+               "installer": {"family": "qwen", "quant": "unsloth UD-Q4_K_S", "qwen_quant": "qwen4-35b"}}
+        self.svc.model_label = maya_quants.config_label(cfg)
         try:
             health = json.loads(self.get("/health")[2])
         finally:
             self.svc.model_label = None
-        self.assertEqual((health["model_label"], health["model"]), ("MiniMax M3.1 · Maya-XS", self.svc.model))
+        self.assertEqual((health["model_label"], health["model"]), ("Qwen4-35B-A3B · unsloth UD-Q4_K_S", self.svc.model))
         self.assertIsNone(json.loads(self.get("/health")[2])["model_label"])   # (a hand-written config: the id)
         side = (ROOT / "serve/web/sidebar.js").read_text(encoding="utf-8")   # (the sidebar's model card)
         self.assertIn("S.health.model_label || modelName(S.health.model)", side)
@@ -2811,7 +2690,7 @@ class FailedRestartKeepsContext(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix", "the fake engine is a script with a #! line")
 class StaleDoneAfterErr(unittest.TestCase):
-    """maya-ds4 and maya-mm3 end a failed request with ERR and then DONE (a picture that cannot be read, a forward that
+    """An engine may end a failed request with ERR and then DONE (a picture that cannot be read, a forward that
     failed).  The single-stream reader raised at the ERR and left the DONE queued: the next request read it as its own
     end and answered nothing.  Now the DONE after an ERR is taken."""
 
@@ -2823,10 +2702,10 @@ for line in sys.stdin:
     if not line.startswith("GEN"):
         continue
     n += 1
-    if "seed=1" in line:      # a failed request, as maya-mm3 ends it
+    if "seed=1" in line:      # a failed request, ERR then DONE
         print("ERR the picture file could not be read", flush=True)
         print("DONE 0 3 0.0 0.0 cancel 0 0 0 0 0", flush=True)
-    elif "seed=2" in line:    # an ERR alone, as the GLM engine ends most errors
+    elif "seed=2" in line:    # an ERR alone
         print("ERR the prompt and max_new are more than the context", flush=True)
     else:
         print("T 66", "T 67", "DONE 2 3 1.0 1.0 stop 0 0 0 0 0", sep="\n", flush=True)
@@ -2945,18 +2824,6 @@ class ThinkingBudgetAtASentenceEnd(unittest.TestCase):
         self.assertEqual(calls[0]["_think_budget"], 1500)
         self.assertNotIn("_think_soft", calls[0])
 
-    def test_engine_gets_the_soft_close_tables(self):   # (#746)
-        class Tok:
-            tokens = ["a", "end.", ".", "\n", "3.", "x"]
-
-            def decode(self, ids):
-                return self.tokens[ids[0]]
-        from serve import server
-        keys = server.think_stop_tables(Tok())
-        self.assertEqual(keys, " think_stop=1,3 think_weak=2 think_dig=1,2,4")
-        smp = {"_think_budget": 612, "_think_end": 9, "_think_soft": 100, "_think_stops": keys}
-        self.assertIn("think_soft=100 think_stop=1,3", StrataEngine.sampling_keys(smp))
-
 
 class MalformedToolCallAnswers(unittest.TestCase):
     """#613: a tool call the parser could not read failed the whole request - 24K tokens of work lost, only an error
@@ -3071,7 +2938,7 @@ class NoDelayStreaming(unittest.TestCase):
 
 
 class EngineEndTests(unittest.TestCase):
-    """An engine that ends itself (maya-ds4 after a GPU's fault): the server takes it as ended from its END line, and
+    """An engine that ends itself (after a GPU's fault): the server takes it as ended from its END line, and
     why it ended, as the server prints it for a request it took down, comes from the end of its log."""
 
     def note(self, tail: str, returncode=3) -> str:
@@ -3087,8 +2954,8 @@ class EngineEndTests(unittest.TestCase):
             return e.death_note()
 
     def test_a_gpu_fault_the_engine_caught_is_not_read_as_ram(self):
-        n = self.note("ds4: CUDA0: an illegal memory access was encountered - the device's state is unknown\n"
-                      "maya ds4 serve: a GPU's state is unknown after this request - the engine ends (exit 3) so the "
+        n = self.note("engine: CUDA0: an illegal memory access was encountered - the device's state is unknown\n"
+                      "engine serve: a GPU's state is unknown after this request - the engine ends (exit 3) so the "
                       "server starts it again for the next request\n")
         self.assertIn("a GPU took a fault inside a kernel", n)
         self.assertIn("the engine ends (exit 3)", n)
@@ -3107,10 +2974,10 @@ class EngineEndTests(unittest.TestCase):
         n = self.note("terminate called after throwing an instance of 'std::bad_alloc'\n  what():  std::bad_alloc\n",
                       returncode=-6)
         self.assertIn("what():  std::bad_alloc", n)   # (the last such line)
-        n = self.note("maya ds4 serve: prompt read: 38 tokens in 5.3 s\n", returncode=-6)
+        n = self.note("engine serve: prompt read: 38 tokens in 5.3 s\n", returncode=-6)
         self.assertIn("aborted (SIGABRT)", n)
         self.assertIn("The lines above in its log name it", n)
-        self.assertIn("out of RAM", self.note("maya ds4 serve: prompt read: 38 tokens in 5.3 s\n", returncode=-9))
+        self.assertIn("out of RAM", self.note("engine serve: prompt read: 38 tokens in 5.3 s\n", returncode=-9))
 
     def test_end_ahead_of_done_marks_the_engine_ended_before_the_request_ends(self):
         import io
@@ -3145,8 +3012,8 @@ class EngineEndTests(unittest.TestCase):
                                        "tokens, at position 1031 of a 65536-token context")
 
     def test_a_replaced_engines_late_end_leaves_the_new_one_running(self):
-        # GLM link mode: the AMD GPU's helper shares the lead's output and ends after it, so the old engine's output
-        # can close after a restart started the new one - that must not mark the new engine ended
+        # a helper process that shares the lead's output and ends after it: the old engine's output can close after a
+        # restart started the new one - that must not mark the new engine ended
         import io
         import queue
         from types import SimpleNamespace
@@ -3163,9 +3030,9 @@ class EngineEndTests(unittest.TestCase):
         self.assertTrue(old_lines.empty())
 
     def test_the_watchdog_and_ram_notes_are_unchanged(self):
-        self.assertIn("a hang it caught", self.note("maya ds4 serve: no progress for 600 s during a request - stopping "
+        self.assertIn("a hang it caught", self.note("engine serve: no progress for 600 s during a request - stopping "
                                                     "the engine so the server starts it again (issue #29, #539)\n"))
-        self.assertIn("running out of RAM", self.note("ds4: something else\n", returncode=-9))
+        self.assertIn("running out of RAM", self.note("engine: something else\n", returncode=-9))
 
 
 if __name__ == "__main__":
