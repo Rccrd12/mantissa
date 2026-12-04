@@ -475,6 +475,11 @@ private:
 /// The bytes of experts this PC's RAM can take now: the available RAM less the headroom kept for the OS and the page
 /// cache (12% of the RAM, at least 6 GiB).  `total_out`/`avail_out`/`headroom_out` report the three numbers.
 uint64_t expert_ram_room(uint64_t* avail_out = nullptr, uint64_t* headroom_out = nullptr, bool unbuffered = false);
+/// Whether a resident arena of `bytes` fits in the RAM available now.  Unlike the GGUF tier the arena keeps no page cache
+/// to read through (it reads the file once and owns its memory), so it needs only a margin for the OS and the apps:
+/// max(2 GiB, 6% of the RAM).  MAYA_ARENA_MARGIN_GB overrides the margin.  Measured on a 32 GB laptop: the 18 GiB of
+/// Qwen4's experts load and run at 22 GB free, 1.6x the decode rate of the GGUF tier.
+bool arena_fits(uint64_t bytes, uint64_t* avail_out = nullptr, uint64_t* margin_out = nullptr);
 /// How much of an expert RAM tier to register with CUDA: `requested` (0 = all), except that under Windows' WDDM, where
 /// registered host memory counts against the GPU's shared memory (half the RAM), 0 becomes 40% of the RAM - the rest of
 /// the tier stays resident through the working-set lock, read by the CPU lane as fast.  MAYA_PIN_LIMIT_GB overrides.

@@ -540,7 +540,8 @@ void usage() {
                  "  --experts-from-gguf auto|on|off  a native pack without experts.bin: the experts straight from the\n"
                  "                       model GGUF - those the GPUs do not hold kept in RAM, hottest first, as far as\n"
                  "                       the free RAM goes (MAYA_EXPERT_RAM_GB caps it), the rest read when routed\n"
-                 "                       (auto, the default: when the RAM cannot hold every expert)\n"
+                 "                       (auto, the default: when the free RAM cannot hold every expert plus\n"
+                 "                       max(2 GiB, 6%) for the OS - MAYA_ARENA_MARGIN_GB)\n"
                  "  --mmap-experts       R2.1: opt OUT of the resident expert arena, back to MapViewOfFile.\n"
                  "                       The A/B arm: the mmap's rate depends on the OS page cache holding\n"
                  "                       34 GB, and measured 71.97 vs 34.78 ms/token cold vs warm.\n"
@@ -5811,7 +5812,7 @@ int main(int argc, char** argv) {
     const bool from_gguf = gguf_capable &&
         (o.experts_from_gguf == "on" ||
          (o.experts_from_gguf == "auto" &&
-          strata::core::expert_ram_room() < strata::kernels::cpu::expert_layout().total + (2ull << 30)));
+          !strata::core::arena_fits(strata::kernels::cpu::expert_layout().total)));
     if (from_gguf) {
         if (!gguf_src.open(o.native_preset, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::MAXT * K, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());

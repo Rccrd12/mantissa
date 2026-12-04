@@ -1539,6 +1539,20 @@ uint64_t expert_ram_room(uint64_t* avail_out, uint64_t* headroom_out, bool unbuf
     return avail > headroom ? avail - headroom : 0;
 }
 
+bool arena_fits(uint64_t bytes, uint64_t* avail_out, uint64_t* margin_out) {
+    uint64_t avail = 0;
+    const uint64_t total = total_memory_bytes();
+    if (!available_memory_bytes(avail)) avail = total / 2;
+    uint64_t margin = std::max<uint64_t>(2ull << 30, total / 100 * 6);
+    if (const char* v = std::getenv("MAYA_ARENA_MARGIN_GB")) {
+        const double gb = std::atof(v);
+        if (gb >= 0.0) margin = (uint64_t) (gb * 1073741824.0);
+    }
+    if (avail_out) *avail_out = avail;
+    if (margin_out) *margin_out = margin;
+    return avail >= bytes + margin;
+}
+
 GgufExpertSource::~GgufExpertSource() { close(); }
 
 struct GgufExpertSource::Stage {
