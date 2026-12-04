@@ -857,6 +857,58 @@ void start_serve_watchdog(int default_s) {
 }
 
 /// MAYA_TRACE=1: the VRAM left at a step of the startup (finds what fills the card after the cache is sized)
+// MAYA_FAULT_TRACE on Windows: the address space's committed allocations (grouped by allocation base) that are new
+// or grew by 64 MiB or more since the last mark, with their type and how much of them is in the working set - to
+// tell which buffer the ~5 GB that appear between "session is up" and the first window are.
+void mem_regions_report() {
+#if defined(_WIN32)
+    struct Group { unsigned long long commit = 0; DWORD type = 0; DWORD protect = 0; };
+    static std::map<uintptr_t, unsigned long long> last;
+    std::map<uintptr_t, Group> now;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    uint8_t* a = (uint8_t*) si.lpMinimumApplicationAddress;
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (a < (uint8_t*) si.lpMaximumApplicationAddress && VirtualQuery(a, &mbi, sizeof mbi) == sizeof mbi) {
+        if (mbi.State == MEM_COMMIT) {
+            Group& g = now[(uintptr_t) mbi.AllocationBase];
+            g.commit += mbi.RegionSize;
+            g.type = mbi.Type;
+            g.protect = mbi.Protect;
+        }
+        a = (uint8_t*) mbi.BaseAddress + mbi.RegionSize;
+    }
+    unsigned long long priv = 0, mapped = 0, image = 0;
+    for (const auto& [base, g] : now) {
+        (g.type == MEM_PRIVATE ? priv : g.type == MEM_MAPPED ? mapped : image) += g.commit;
+        const auto it = last.find(base);
+        const unsigned long long before = it == last.end() ? 0 : it->second;
+        if (g.commit >= before + (64ull << 20)) {
+            // resident share: one QueryWorkingSetEx over a sample of up to 4096 of its pages
+            const unsigned long long pages = g.commit >> 12;
+            const unsigned long long step = pages > 4096 ? pages / 4096 : 1;
+            std::vector<PSAPI_WORKING_SET_EX_INFORMATION> q;
+            for (unsigned long long i = 0; i < pages && q.size() < 4096; i += step) {
+                PSAPI_WORKING_SET_EX_INFORMATION w{};
+                w.VirtualAddress = (void*) (base + (i << 12));
+                q.push_back(w);
+            }
+            unsigned long long valid = 0;
+            if (!q.empty() && K32QueryWorkingSetEx(GetCurrentProcess(), q.data(), (DWORD) (q.size() * sizeof q[0])))
+                for (const auto& w : q) valid += w.VirtualAttributes.Valid;
+            std::fprintf(stderr, "maya trace:   %s allocation at %p: %llu MiB committed (%+lld MiB), ~%.0f%% resident\n",
+                         g.type == MEM_PRIVATE ? "private" : g.type == MEM_MAPPED ? "mapped" : "image", (void*) base,
+                         g.commit >> 20, (long long) (g.commit >> 20) - (long long) (before >> 20),
+                         q.empty() ? 0.0 : 100.0 * (double) valid / (double) q.size());
+        }
+    }
+    std::fprintf(stderr, "maya trace:   committed: private %llu MiB, mapped %llu MiB, image %llu MiB\n", priv >> 20,
+                 mapped >> 20, image >> 20);
+    last.clear();
+    for (const auto& [base, g] : now) last[base] = g.commit;
+#endif
+}
+
 void mem_mark(const char* where) {
     static const bool on = std::getenv("MAYA_TRACE") != nullptr || fault_trace_on();
     if (!on) return;
@@ -870,6 +922,7 @@ void mem_mark(const char* where) {
     commit0 = m.commit_mib;
     std::fprintf(stderr, "maya trace: %lld MiB free after %s; host private %llu MiB (%+lld), working set %llu MiB, "
                          "%llu MiB available\n", (long long) (free_b >> 20), where, m.commit_mib, d, m.rss_mib, m.avail_mib);
+    if (fault_trace_on()) mem_regions_report();
 }
 
 int argmax(const std::vector<float>& v) {
