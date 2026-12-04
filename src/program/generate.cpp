@@ -908,7 +908,7 @@ void mem_regions_report() {
     int listed = 0;
     for (const Grow& g : grown) {
         const unsigned long long d = g.now - g.before;
-        if (d >= (64ull << 20) || (listed < 12 && d >= (1ull << 20))) {
+        if (d >= (64ull << 20) || (listed < 40 && d >= (1ull << 20))) {
             ++listed;
             std::fprintf(stderr, "maya trace:   %s allocation at %p: %llu MiB committed (%+lld MiB), ~%.0f%% resident\n",
                          g.type == MEM_PRIVATE ? "private" : g.type == MEM_MAPPED ? "mapped" : "image", (void*) g.base,
@@ -9006,12 +9006,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
             return 1;
         }
+        mem_mark("the prompt path's init");
         if (!o.mtp.empty()) {
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
                 std::fprintf(stderr, "maya generate: %s\n", err.c_str());
                 return 1;
             }
             prefill.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+                if (p0 == 0) mem_mark("the first prompt chunk (before the drafter's)");
                 // cell i pairs R_i with the token at i + 1 (every such token is in the prompt)
                 std::vector<int32_t> nxt((size_t) T);
                 for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) o.tokens[(size_t) (p0 + t + 1)];

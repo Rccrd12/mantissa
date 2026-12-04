@@ -176,9 +176,20 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
                 // MAYA_ARENA_LOCK=all: the registered slices too.  Under WDDM a cudaHostRegister'd page can leave
                 // the working set (a 128K run on the 32 GB laptop went from 18.4 to 7.6 GB of working set with 12 GiB
                 // of the arena registered), and the CPU pool then soft-faults it back; a VirtualLock'd page cannot.
-                const strata::platform::LockResult lr = strata::platform::lock_resident(base, bytes);
+                // Windows caps the working-set minimum (18.9 GB was refused with 1450 on the 32 GB laptop, 6 GB is
+                // granted): the largest tail of the arena it allows, 1 GiB less per try, down to the unregistered part
+                const uint64_t gib = 1ull << 30, floor_n = bytes - registered_bytes;
+                strata::platform::LockResult lr;
+                for (uint64_t n = bytes;; n = n > floor_n + gib ? n - gib : floor_n) {
+                    lr = strata::platform::lock_resident((uint8_t*) base + (bytes - n), n);
+                    if (lr.locked_bytes > 0 || n <= floor_n) {
+                        locked_off = bytes - n;
+                        break;
+                    }
+                }
                 locked_bytes = lr.locked_bytes;
-                note = lr.note + " (the whole arena, MAYA_ARENA_LOCK=all); " + note;
+                note = lr.note + " (the arena's last " + std::to_string((unsigned long long) ((bytes - locked_off) >> 20)) +
+                       " MiB, MAYA_ARENA_LOCK=all); " + note;
             } else if (registered_bytes < bytes) {
                 if (env == nullptr || std::string(env) != "0") {
                     const strata::platform::LockResult lr =
