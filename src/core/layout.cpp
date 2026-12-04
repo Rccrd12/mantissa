@@ -4,6 +4,8 @@
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <vector>
 #include <cstdio>
 
 namespace strata::core {
@@ -222,6 +224,51 @@ bool geometry_from_gguf(const std::string& path, ModelGeometry& g, std::string& 
             r.n_ff_shexp = (int64_t) t->shape[0];
         if (const strata::TensorInfo* t = f.find("token_embd.weight"); t != nullptr && t->shape.size() >= 2)
             r.n_vocab = (int64_t) t->shape[1];
+        // the attention constants the kernels compile in (qsa.hpp qsa_real_shapes / qsa_rms_eps / qsa_freq_base):
+        // a file that states other values is refused, not run with these (the review of the Qwen4 port)
+        {
+            auto num = [&](const char* key, double& out) -> bool {
+                const strata::MetaValue* v = f.get(std::string("qwen4exp.") + key);
+                if (v == nullptr || !v->is_num()) return false;
+                out = v->num();
+                return true;
+            };
+            auto refuse = [&](const std::string& what) {
+                err = path + ": qwen4exp." + what + " - the engine's attention kernels are built for Qwen3.8/Qwen4's "
+                      "values (rms eps 1e-6, rope base 1e7, 64 rotated dims, indexer top-k 2048 over blocks of 4)";
+                return false;
+            };
+            double x = 0;
+            if (num("attention.layer_norm_rms_epsilon", x) && std::fabs(x - 1e-6) > 1e-9)
+                return refuse("attention.layer_norm_rms_epsilon is " + std::to_string(x));
+            if (num("rope.freq_base", x) && std::fabs(x - 1e7) > 0.5)
+                return refuse("rope.freq_base is " + std::to_string(x));
+            if (num("rope.dimension_count", x) && (int64_t) x != 64)
+                return refuse("rope.dimension_count is " + std::to_string((int64_t) x));
+            if (num("attention.indexer.top_k", x) && (int64_t) x != 2048)
+                return refuse("attention.indexer.top_k is " + std::to_string((int64_t) x));
+            if (const strata::MetaValue* v = f.get("qwen4exp.attention.compress_ratios")) {
+                std::vector<int64_t> rs;
+                if (v->type == strata::MetaType::ARRAY) for (const auto& it : v->items) rs.push_back((int64_t) it.num());
+                else if (v->is_num()) rs.push_back((int64_t) v->num());
+                for (int64_t q : rs)
+                    if (q != 0 && q != 4) return refuse("attention.compress_ratios holds " + std::to_string(q));
+            }
+            if (num("full_attention_interval", x)) {
+                if ((int64_t) x < 1) return refuse("full_attention_interval is " + std::to_string((int64_t) x));
+                r.qsa_interval = (int64_t) x;
+            }
+            // an explicit per-layer pattern must be the interval's (linear layers, every qsa_interval-th full)
+            if (const strata::MetaValue* v = f.get("qwen4exp.attention.recurrent_layers");
+                v != nullptr && v->type == strata::MetaType::ARRAY) {
+                for (size_t il = 0; il < v->items.size() && (int64_t) il < r.n_layers; ++il) {
+                    const bool recurrent = v->items[il].num() != 0;
+                    if (recurrent != ((int64_t) il % r.qsa_interval != r.qsa_interval - 1))
+                        return refuse("attention.recurrent_layers is not every " + std::to_string(r.qsa_interval) +
+                                      "th layer full attention (layer " + std::to_string(il) + ")");
+                }
+            }
+        }
         r.ssm_value_dim = r.ssm_state_size * r.ssm_v_heads;
         r.ssm_conv_channels = 2 * r.ssm_state_size * r.ssm_k_heads + r.ssm_value_dim;
         if (r.n_layers <= 0 || r.n_layers % r.qsa_interval != 0 || r.n_head_kv <= 0 || r.n_head % r.n_head_kv != 0) {
