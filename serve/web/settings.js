@@ -464,7 +464,7 @@ const QrCard = ({c}) => html`<div class=${`qr-card${c.best ? " is-best" : ""}`}>
       <button type="button" class="icon-btn icon-btn--sm" aria-label=${`Copy ${c.url}`} title="Copy" onClick=${() => copyText(c.url)}><${Icon} name="copy" sm/></button></span>
   </span></div>`;
 // numbered steps (keycap-like figures)
-const Steps = ({items}) => html`<ol class="steps">${items.map((s) => html`<li><span>${s}</span></li>`)}</ol>`;
+const Steps = ({items}) => html`<ol class="num-steps">${items.map((s) => html`<li><span>${s}</span></li>`)}</ol>`;
 // links the user follows (nothing is loaded from them: the page stays offline)
 const TS_LINKS = {download: "https://tailscale.com/download", dns: "https://login.tailscale.com/admin/dns"};
 const Ext = ({href, children}) => html`<a href=${href} target="_blank" rel="noopener noreferrer">${children}</a>`;
