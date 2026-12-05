@@ -9,15 +9,6 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
-**Mantissa for Windows: one installer.** Every release now has `Mantissa-Setup.exe`: Qwen4-35B-A3B's engine and the
-image encoder already compiled (RTX 20, 30, 40 and 50 series), a Python of its own, and "Mantissa" in the Start menu.
-No CUDA toolkit, Visual Studio, Python or Git to install, only the NVIDIA driver 580 or newer. The first start runs the
-usual setup without the build (the PC, the context, the model found on the PC or downloaded after asking, its pack),
-then the chat opens in the browser; a second start while it runs just opens the page. `Mantissa-Windows-portable.zip`
-is the same folder. `mantissa.py` treats an engine whose `build/MANTISSA-BUILD.json` says `"prebuilt"` as installed:
-it asks for no toolkit, compiler or CMake and never compiles. The dashboard's update note for this install points to
-the new installer.
-
 **The project is now Mantissa.** Every name with "maya" in it is renamed: `./mantissa.sh` and `START-MANTISSA.bat`
 (`mantissa.py`), the engines `mantissa` (Qwen4) and `mantissa-ik2` (Inkling), the image encoder `mantissa-vision`,
 the settings `MANTISSA_*`, the configs `mantissa-<model>.json`. The old names still work for now, so nothing has to
@@ -29,6 +20,15 @@ change on update:
 - A config from before (`maya-<model>.json`) is still found, and one that names `build/maya` or `build/maya-ik2`
   runs the renamed engine once it is built. The first start after updating builds the engine again (its name changed).
 - Models in `Maya-data/models` stay where they are; the dashboard keeps its chats and settings from before.
+
+**Mantissa for Windows: one installer.** Every release now has `Mantissa-Setup.exe`: Qwen4-35B-A3B's engine and the
+image encoder already compiled (RTX 20, 30, 40 and 50 series), a Python of its own, and "Mantissa" in the Start menu.
+No CUDA toolkit, Visual Studio, Python or Git to install, only the NVIDIA driver 580 or newer. The first start runs the
+usual setup without the build (the PC, the context, the model found on the PC or downloaded after asking, its pack),
+then the chat opens in the browser; a second start while it runs just opens the page. `Mantissa-Windows-portable.zip`
+is the same folder. `mantissa.py` treats an engine whose `build/MANTISSA-BUILD.json` says `"prebuilt"` as installed:
+it asks for no toolkit, compiler or CMake and never compiles. The dashboard's update note for this install points to
+the new installer.
 
 The engine now holds only what runs here: Inkling (Inkling 2 Mini and Inkling-2-Small, on `mantissa-ik2`) and
 Qwen4-35B-A3B (on `mantissa`, with its 2-bit MTP drafter).
