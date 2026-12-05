@@ -160,7 +160,7 @@ const ThinkPreview = ({on}) => html`<div class="tprev" aria-hidden="true">
         <span class="tprev__text tprev__text--off">Folded: open it to read along</span>`}</div>
   <div class="tprev__row"><span class="tprev__when">Once the answer starts</span>
     <span class="tprev__fold tprev__fold--cap"><${Icon} name="thinking" sm cls="tprev__ico"/>Thought for <b class="num">3.9 s</b>
-      <span class="trace-bar"><span class="trace-bar__fill"></span><i style="left:38%"></i></span><${Icon} name="chevron-right" sm/></span>
+      <span class="trace-marks"><i></i><b></b><i></i><i></i><i></i></span><${Icon} name="chevron-right" sm/></span>
     <span class="tprev__text tprev__text--a">The standard library's <code>csv</code> module is enough.</span></div></div>`;
 // a shortcut as keycaps, one a key
 const Keys = ({k}) => html`<span class="keys">${k.split(" ").map((x) => html`<${Kbd} k=${x}/>`)}</span>`;
