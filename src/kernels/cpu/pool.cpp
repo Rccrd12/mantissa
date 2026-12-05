@@ -253,13 +253,27 @@ int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
-// MANTISSA_POOL_PARK_WAIT=1: a phase waits for every worker to park again before it returns and before the next one
-// is published (the protocol before 0.4.x).  Off by default: every claim carries its batch's epoch (issue #29), so a
-// worker still on its way back to the park can only fail its claim, and `wait_done` already proves that every job
-// of the phase - the only code that reads the phase's description - has finished.  The wait only added a handshake
-// per phase, and a worker descheduled between its last `done` and the park held the whole layer for that long.
+// MANTISSA_POOL_PARK_WAIT: whether a phase waits for every worker to park again before it returns and before the
+// next one is published.  ON by default (=0 turns it off).  Without it the protocol is still safe: every claim
+// carries its batch's epoch (issue #29), so a worker on its way back to the park can only fail its claim, and
+// `wait_done` already proves every job of the phase has finished (pool_split_test checks it bit for bit).  But
+// the field test on a Core Ultra 9 285H (2026-12-05, Qwen4 35B-A3B, 3 runs each) found no decode gain without the
+// wait and prompts ~2% slower in 3 runs of 3, so the default stays the measured one.  The tail trace below showed
+// where that CPU's time goes instead: tasks held mid-way (4.6 s) over the work itself (2.1 s), on the E-core
+// workers - see MANTISSA_POOL_TASKS.
 bool park_wait() {
-    static const bool v = [] { const char* e = std::getenv("MANTISSA_POOL_PARK_WAIT"); return e && e[0] == '1'; }();
+    static const bool v = [] { const char* e = std::getenv("MANTISSA_POOL_PARK_WAIT"); return !(e && e[0] == '0'); }();
+    return v;
+}
+// MANTISSA_POOL_TASKS=k: each row-split phase is cut into k tasks per thread (default 3).  A thread that is slow
+// (an E-core, or preempted) holds its task's rows to the end, so smaller tasks let the fast threads take more of
+// the phase; too small and the claims cost more than they save.  For field tests (try 6 and 8 on a hybrid CPU).
+int tasks_per_thread() {
+    static const int v = [] {
+        const char* e = std::getenv("MANTISSA_POOL_TASKS");
+        const int k = e ? std::atoi(e) : 3;
+        return k >= 1 && k <= 32 ? k : 3;
+    }();
     return v;
 }
 // MANTISSA_POOL_TAIL=1: where a slow pool phase lost its time (the GPU waits on the slowest task of every layer's
@@ -646,7 +660,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     const auto t0 = std::chrono::steady_clock::now();
     mjobs_ = jobs;
     const int threads = n_ + (host_works_ ? 1 : 0);
-    mtasks_ = 3 * threads;
+    mtasks_ = tasks_per_thread() * threads;
     mrows_ = (int64_t) n * FF;
     run_phase(3, mtasks_);
     const auto t1 = std::chrono::steady_clock::now();
@@ -674,7 +688,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         mjobs_ = jobs + b0;
         nfmt_ = &f;
         const int threads = n_ + (host_works_ ? 1 : 0);
-        mtasks_ = 3 * threads;
+        mtasks_ = tasks_per_thread() * threads;
         mrows_ = (int64_t) nb * f.n_ff;
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_);

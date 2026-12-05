@@ -1,8 +1,8 @@
 // src/kernels/cpu/pool_split_test.cpp - the pool's row-split phases (run_split, run_split_multi) against the serial
 // expert, many layers in a row, with workers that sleep between phases.
 //
-// A layer runs two phases back to back (gate/up rows, then down rows), and since 0.4.x a phase no longer waits for
-// every worker to park again before the next is published (MANTISSA_POOL_PARK_WAIT=1 brings that wait back): the
+// A layer runs two phases back to back (gate/up rows, then down rows).  With MANTISSA_POOL_PARK_WAIT=0 a phase
+// does not wait for every worker to park again before the next is published (set below; the default waits): the
 // claims carry their batch's epoch, so a worker late from one phase can only fail its claim.  This test is where
 // that is checked without a model file: random expert blobs (the arithmetic is the same whatever the bytes), every
 // output compared to the serial `s2_expert_vnni_q` bit for bit, across thousands of phases, with a short spin before
@@ -45,11 +45,14 @@ int main(int argc, char** argv) {
         for (int t = 0; t < cpu::MAXT; ++t)
             cpu::s2_expert_vnni_q(blobs[(size_t) b].data(), act[(size_t) t], ref.data() + ((size_t) b * cpu::MAXT + t) * cpu::H, ws);
 
-    // workers sleep between most phases: late wake-ups all the time
+    // workers sleep between most phases: late wake-ups all the time; no park wait unless the caller asks for it
+    const bool keep_park = std::getenv("MANTISSA_POOL_PARK_WAIT") != nullptr;
 #ifdef _WIN32
     _putenv_s("MANTISSA_POOL_SPIN_US", "30");   // (MSVC has no setenv)
+    if (!keep_park) _putenv_s("MANTISSA_POOL_PARK_WAIT", "0");
 #else
     setenv("MANTISSA_POOL_SPIN_US", "30", 1);
+    if (!keep_park) setenv("MANTISSA_POOL_PARK_WAIT", "0", 1);
 #endif
     cpu::ExpertPool pool(3, false, true);
     std::vector<float> out((size_t) NB * cpu::MAXT * cpu::H);
