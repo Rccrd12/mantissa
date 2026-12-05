@@ -9,7 +9,8 @@ stays one argument.  --dflash2 DIR is downloaded from Hugging Face (RadixArk/Qwe
 model.safetensors, ~0.8 GB) when DIR has no model.safetensors yet.
 
 Arms, each prompt (code, math, chat) in turn: base (--mtp --spec 2), df (--dflash2, the cost-aware window up to 8),
-df8 (--dflash2 --dflash2-t 8: every window 8 rows).  Prints a table and writes results.json beside the logs.
+df8 (--dflash2 --dflash2-t 8: every window 8 rows), mtp4 and mtp8 (base at --spec 4 and 8), dfbf (df with --dflash2-weights bf16), dfbf8 (df8 likewise).
+Prints a table and writes results.json beside the logs.
 """
 from __future__ import annotations
 
@@ -165,8 +166,12 @@ def main():
     spec = str(a.spec)
     all_arms = {
         "base": ["--mtp", a.mtp, "--spec", "2"],
+        "mtp4": ["--mtp", a.mtp, "--spec", "4"],
+        "mtp8": ["--mtp", a.mtp, "--spec", "8"],
         "df": ["--mtp", a.mtp, "--dflash2", a.dflash2, "--spec", spec],
         "df8": ["--mtp", a.mtp, "--dflash2", a.dflash2, "--spec", spec, "--dflash2-t", spec],
+        "dfbf": ["--mtp", a.mtp, "--dflash2", a.dflash2, "--spec", spec, "--dflash2-weights", "bf16"],
+        "dfbf8": ["--mtp", a.mtp, "--dflash2", a.dflash2, "--spec", spec, "--dflash2-t", spec, "--dflash2-weights", "bf16"],
     }
     arms = [(k, all_arms[k]) for k in a.arms.split(",") if k in all_arms]
     res = {}

@@ -45,7 +45,12 @@ public:
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
-    /// Reads DIR's config.json and model.safetensors to the current device (rounded to Q8_0) and binds the target's head
+    /// The projections' format on the device: rounded to Q8_0 (false, the default) or the checkpoint's BF16 with fp32
+    /// activations (true: about twice the memory, no rounding of weights or activations).  Set before load.  The
+    /// selector's projection is BF16 either way.
+    void set_bf16(bool on) { bf16_ = on; }
+
+    /// Reads DIR's config.json and model.safetensors to the current device and binds the target's head
     /// (`draft_vocab`: a file of int32 token ids the head scores, empty or missing for the whole head).
     bool load(const std::string& dir, const ModelGeometry& g, const NativeHead* head, const std::string& draft_vocab,
               std::string& err);
@@ -82,7 +87,11 @@ public:
     int64_t rounds = 0;
 
 private:
-    struct Mat { const uint8_t* w = nullptr; int64_t rows = 0, K = 0; };   // Q8_0 [rows][K]
+    struct Mat {   // [rows][K]: Q8_0 blocks in w, or BF16 in bf
+        const uint8_t* w = nullptr;
+        const uint16_t* bf = nullptr;
+        int64_t rows = 0, K = 0;
+    };
     struct Layer {
         Mat q, k, v, o, gate, up, down, conv_a, conv_f;
         float *attn_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr,
@@ -91,12 +100,13 @@ private:
     void* dev(size_t bytes, bool& ok);
     void forward(cudaStream_t s);   // the block, from tok_[0] and pos_[0] on the device (captured once as a graph)
     void note_one(int32_t t, cudaStream_t s);
-    /// y[T][m.rows] = x[T][m.K] m^T, 8 rows at a time (x quantized to q8_1 in xq_ first).
+    /// y[T][m.rows] = x[T][m.K] m^T, 8 rows at a time (a Q8_0 m: x quantized to q8_1 in xq_ first; a BF16 m: x as is).
     void gemm(const Mat& m, const float* x, float* y, int T, cudaStream_t s) const;
 
     Dflash2Config c_;
     int64_t n_embd_ = 0;
     bool loaded_ = false;
+    bool bf16_ = false;
     std::vector<void*> allocs_;
     uint64_t held_ = 0;
     void* host_codebooks_ = nullptr;   // mapped: pred then succ, bf16 [vocab][rank] each

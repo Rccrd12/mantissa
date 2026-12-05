@@ -281,6 +281,7 @@ struct Options {
     /// the window at that many rows (a measurement); 0 = the cost-aware window.
     std::string dflash2, dflash2_vocab;
     int dflash2_t = 0;
+    bool dflash2_bf16 = false;   ///< --dflash2-weights bf16: the drafter's projections in the checkpoint's BF16
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
     double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)
@@ -426,6 +427,8 @@ void usage() {
                  "  --dflash2 DIR        draft with the DFlash 2 block drafter in DIR (config.json, model.safetensors)\n"
                  "                       instead of the MTP; its head scores --mtp DIR's draft_vocab.bin (--dflash2-vocab\n"
                  "                       FILE).  The window is the cost-aware one, at most --spec rows (--dflash2-t N fixes it)\n"
+                 "  --dflash2-weights q8|bf16  the drafter's projections rounded to Q8_0 (default) or in the checkpoint's\n"
+                 "                       BF16 with unrounded activations (about twice the VRAM)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
@@ -1264,6 +1267,14 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2") o.dflash2 = next("--dflash2");
         else if (a == "--dflash2-vocab") o.dflash2_vocab = next("--dflash2-vocab");
         else if (a == "--dflash2-t") o.dflash2_t = std::max(0, std::atoi(next("--dflash2-t")));
+        else if (a == "--dflash2-weights") {
+            const std::string v = next("--dflash2-weights");
+            if (v != "q8" && v != "bf16") {
+                std::fprintf(stderr, "--dflash2-weights takes q8 or bf16\n");
+                return 2;
+            }
+            o.dflash2_bf16 = v == "bf16";
+        }
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
         else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
@@ -2376,6 +2387,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa generate: --dflash2 needs a native pack and its native head\n");
             return 2;
         }
+        dflash2.set_bf16(o.dflash2_bf16);
         if (!dflash2.load(o.dflash2, g, &native_head, o.dflash2_vocab, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;

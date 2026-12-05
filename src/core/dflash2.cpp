@@ -2,6 +2,7 @@
 #include "strata/core/dflash2.hpp"
 
 #include "strata/core/native_head.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -303,9 +304,21 @@ bool Dflash2Drafter::load(const std::string& dir, const ModelGeometry& g, const 
     bool ok = true;
     std::vector<uint16_t> buf;
     std::vector<uint8_t> q8;
-    auto mat = [&](const std::string& name, int64_t rows, int64_t K) -> Mat {
+    auto mat = [&](const std::string& name, int64_t rows, int64_t K, bool as_bf16 = false) -> Mat {
         Mat m;
         if (!err.empty() || !read(name, rows * K, buf)) return m;
+        if (as_bf16 || bf16_) {   // the checkpoint's BF16 as stored
+            if (K % 2 != 0) { err = "dflash2: " + name + " has an odd row length"; return m; }
+            void* d = dev((size_t) (rows * K * 2), ok);
+            if (!ok || cudaMemcpy(d, buf.data(), (size_t) (rows * K * 2), cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "dflash2: the weights do not fit on the device";
+                return m;
+            }
+            m.bf = (const uint16_t*) d;
+            m.rows = rows;
+            m.K = K;
+            return m;
+        }
         if (K % 32 != 0) { err = "dflash2: " + name + " is not a whole number of Q8_0 blocks"; return m; }
         q8.resize((size_t) (rows * K / 32 * 34));
         quantize_q8_0(buf.data(), rows * K, q8.data());
@@ -335,7 +348,7 @@ bool Dflash2Drafter::load(const std::string& dir, const ModelGeometry& g, const 
     fc_ = mat("fc.weight", N, N * NT);
     hidden_norm_ = f32("hidden_norm.weight", N);
     norm_ = f32("norm.weight", N);
-    sel_h_ = mat("candidate_selector.hidden_projection.weight", c_.rank, N);
+    sel_h_ = mat("candidate_selector.hidden_projection.weight", c_.rank, N, true);   // BF16 either way
     L_.resize((size_t) c_.layers);
     for (int l = 0; l < c_.layers && err.empty(); ++l) {
         const std::string p = "layers." + std::to_string(l) + ".";
@@ -492,9 +505,9 @@ bool Dflash2Drafter::load(const std::string& dir, const ModelGeometry& g, const 
     for (int t : c_.targets) tl += (tl.empty() ? "" : ",") + std::to_string(t);
     std::fprintf(stderr,
                  "mantissa dflash2: %d layers, block %d, window %d, target layers %s, %s attention, %.1f MiB on the "
-                 "device (Q8_0), selector codebooks %.0f MiB in pinned RAM\n",
+                 "device (%s), selector codebooks %.0f MiB in pinned RAM\n",
                  c_.layers, c_.block, c_.window, tl.c_str(), c_.causal ? "causal" : "bidirectional",
-                 (double) held_ / 1048576.0, (double) c_.vocab * c_.rank * 4 / 1048576.0);
+                 (double) held_ / 1048576.0, bf16_ ? "BF16" : "Q8_0", (double) c_.vocab * c_.rank * 4 / 1048576.0);
     if (const char* v = std::getenv("MANTISSA_DFLASH2_GRAPH")) graph_off_ = std::atoi(v) == 0;
     loaded_ = true;
     return true;
@@ -531,6 +544,11 @@ void Dflash2Drafter::note(const int32_t* ids, int64_t n, cudaStream_t s) {
 void Dflash2Drafter::gemm(const Mat& m, const float* x, float* y, int T, cudaStream_t s) const {
     for (int r0 = 0; r0 < T; r0 += kRows) {
         const int n = std::min(kRows, T - r0);
+        if (m.bf != nullptr) {
+            strata::kernels::bf16_gemv_fp32_mmvf_multi(x + (size_t) r0 * m.K, m.K, m.bf, y + (size_t) r0 * m.rows, m.rows,
+                                                       m.K, m.rows, n, s);
+            continue;
+        }
         strata::kernels::native_quantize_q8_1(x + (size_t) r0 * m.K, xq_, (int) m.K, n, s);
         strata::kernels::native_mmvq(GGML_Q8_0, m.w, xq_, y + (size_t) r0 * m.rows, (int) m.K, (int) m.rows, n, s);
     }
