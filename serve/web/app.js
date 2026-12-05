@@ -2,7 +2,7 @@
 // local: the page needs nothing from the network).  The state lives in state.js; the server's side in server.js; the chats
 // in chats.js.
 import {html, render, useEffect, useRef, useState} from "./preact.js";
-import {isPhone} from "./lib.js";
+import {inlineSprite, isPhone} from "./lib.js";
 import {S, applyScheme, applyTheme, closeDialog, emit, useStore} from "./state.js";
 import {announceUpdate, loadHealth, loadMcp, loadUpdate, poll, whenHealth} from "./server.js";
 import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, send, stopAnswer,
@@ -109,6 +109,7 @@ addEventListener("hashchange", route);
 const startQuestion = new URLSearchParams(location.search).get("q");   // /?q=... starts a chat (a shortcut)
 if (startQuestion) history.replaceState(null, "", location.pathname + location.hash);
 S.current = newChatObj();
+await inlineSprite();
 render(html`<${App}/>`, document.getElementById("app"));
 route();
 whenHealth(() => updateCtxMeter());
