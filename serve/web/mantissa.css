@@ -122,15 +122,10 @@ html, body { background: var(--mt-ground); }
   .chat-head { height: 64px; padding: 0 14px 0 16px; border-bottom: 1px solid var(--st-line); }
 }
 
-/* ---------------------------------------------------------------- the sidebar */
+/* ---------------------------------------------------------------- the sidebar (rows, labels, the status card: app.css) */
 .side__brand { font-weight: 800; letter-spacing: -.015em; }
 .mantissa-mark { display: block; flex: none; }
-.side .row, .side .nav-item { border-radius: var(--st-r-row); }
-.side .row.is-current, .side .nav-item.is-current, .side .nav-item[aria-current="page"] { background: var(--st-open); font-weight: 700; }
-.side__label { font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: #7e8088; padding-top: 14px; }
-[data-theme="light"] .side__label { color: var(--st-ink-muted); }
-.side__foot { border-top: 0; padding-top: 10px; }
-.side .status-card { border-radius: 18px; background: var(--st-card); }
+.side__foot { border-top: 0; }
 
 /* ---------------------------------------------------------------- the page's header */
 .model-btn { height: 40px; padding: 0 14px; border-radius: var(--st-r-pill); background: var(--st-fill); font-size: 15px; font-weight: 700; }
@@ -156,20 +151,21 @@ html, body { background: var(--mt-ground); }
 .chip { border-radius: var(--st-r-pill); }
 .chip--file { border-radius: 14px; }
 
-/* ---------------------------------------------------------------- controls everywhere */
-.btn { border-radius: var(--st-r-pill); font-weight: 700; }
+/* ---------------------------------------------------------------- controls everywhere: Strumento's corners (components.css) */
 .field, .input, input[type="text"], input[type="search"], input[type="password"], input[type="number"], input[type="url"], select, textarea.field {
-  border-radius: 14px; }
-.menu, .popover { border-radius: 18px; }
-.dialog { border-radius: 28px; }
-.toast { border-radius: 18px; }
+  border-radius: var(--mt-r-ctl); }
 
-/* the sidebar's first two rows: New chat as the accent's button, Search as a rounded field */
-.side .nav-item--new { height: 46px; margin: 2px 0 8px; justify-content: center; gap: 8px; border-radius: 16px;
-                       background: var(--st-accent-tint); color: var(--st-accent-text); font-weight: 800; font-size: 15px; }
-.side .nav-item--new > span { flex: none; }
-.side .nav-item--new .kbd { display: none; }
-.side .nav-item--new:hover { background: color-mix(in srgb, var(--st-accent) 24%, transparent); }
-.side .nav-item--search { height: 42px; margin-bottom: 8px; border-radius: var(--st-r-pill); background: var(--st-fill); color: var(--st-ink-muted); }
-.side .nav-item--search:hover { background: var(--st-fill-hover); color: var(--st-ink); }
-.side .nav-item--search .st-icon { color: var(--st-ink-muted); }
+/* the sidebar's first two rows: New chat a raised key with a coral + and its keycaps; Search a field with Ctrl K */
+.side .nav-item--new { height: 40px; margin: 0 0 8px; gap: 10px; padding: 0 7px 0 6px; border: 1px solid var(--mt-ctl-bd); border-radius: 10px;
+                       background: var(--mt-ctl-bg); box-shadow: var(--mt-ctl-hi), var(--mt-ctl-lift); color: var(--st-ink); font-size: 14.5px; font-weight: 800; }
+.side .nav-item--new:hover { background: var(--mt-ctl-bg-hover); border-color: var(--mt-ctl-bd-hover); }
+.side .nav-item--new:active { background: var(--mt-ctl-bg-press); box-shadow: var(--mt-ctl-press); }
+.nav-item > .nav-item__plus { display: grid; place-items: center; width: 26px; height: 26px; flex: none; border: 1px solid var(--mt-pri-bd); border-radius: var(--mt-r-chip);
+                  background: linear-gradient(var(--mt-pri-top), var(--mt-pri-bot)); box-shadow: inset 0 1px 0 var(--mt-pri-hi); color: var(--mt-pri-ink); }
+.nav-item__plus .st-icon { --st-icon-stroke: 2.2; }
+.side .nav-item--new .kbd { opacity: 1; }
+.side .nav-item--search { height: 36px; margin-bottom: 10px; gap: 9px; padding: 0 7px 0 10px; border: 1px solid var(--mt-edge); border-radius: var(--mt-r-ctl);
+                          background: var(--st-inset); color: var(--mt-ink-faint); font-weight: 500; }
+.side .nav-item--search:hover { background: var(--st-inset); border-color: var(--mt-ctl-bd-hover); color: var(--st-ink-muted); }
+.side .nav-item--search > .st-icon { color: var(--mt-ink-faint); }
+.side .nav-item--search .kbd { opacity: 1; }

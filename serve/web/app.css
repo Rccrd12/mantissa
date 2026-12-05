@@ -17,57 +17,105 @@
         box-shadow: inset -1px 0 0 var(--st-glass-edge); }
 .shell > .chat, .shell > .mon { background: var(--st-bg); border-left: .5px solid var(--st-line); }
 .shell--closed > .chat, .shell--closed > .mon { border-left: 0; }
-.side .nav-item:hover, .side .row:hover, .side .row.is-menu, .side .status-card:hover, .side .saved__line:hover,
+.side .nav-item:hover, .side .row:hover, .side .row.is-menu, .side .saved__line:hover,
 .side .saved__line[aria-expanded="true"] { background: var(--st-glass-hover); }
 .side .row.is-current, .side .nav-item.is-current, .side .nav-item[aria-current="page"] { background: var(--st-open); }
 @media (prefers-reduced-transparency: reduce) { .side { background: var(--st-side); -webkit-backdrop-filter: none; backdrop-filter: none; } }
 .side__head { display: flex; align-items: center; justify-content: space-between; height: 44px; padding: 0 4px 0 6px; margin-bottom: 6px; flex: none; }
 .side__brand { display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 700; letter-spacing: -.01em; }
 .side__head .icon-btn { color: var(--st-ink-muted); }
-.nav-item { display: flex; align-items: center; gap: 10px; width: 100%; height: 38px; padding: 0 10px; flex: none; border: 0;
-            border-radius: var(--st-r-row); background: transparent; color: var(--st-ink); font-size: var(--st-fs-md); font-weight: 500; text-align: left; }
+/* a nav row: Models, Monitor, Settings (and New chat, Search, styled in mantissa.css).  The current one: a fill, a coral
+   notch on its left and a coral icon.  Its right column (keycaps) ends 8px in, as the chats' pins and counts do */
+.nav-item { position: relative; display: flex; align-items: center; gap: 10px; width: 100%; height: 34px; padding: 0 8px 0 10px; flex: none; border: 0;
+            border-radius: var(--mt-r-ctl, 8px); background: transparent; color: var(--st-ink-soft); font-size: 13.5px; font-weight: 600; text-align: left; }
 .nav-item > span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.nav-item:hover { background: var(--st-surface-2); }
-.nav-item.is-current, .nav-item[aria-current="page"] { background: var(--st-open); }
-.nav-item .kbd { border: 0; background: none; padding: 0; color: var(--st-ink-muted); font-weight: 400; }
+.nav-item > .st-icon { width: 18px; height: 18px; color: var(--st-ink-muted); }
+.nav-item:hover { background: var(--st-glass-hover); color: var(--st-ink); }
+.nav-item.is-current, .nav-item[aria-current="page"] { background: var(--st-open); color: var(--st-ink); }
+.nav-item.is-current > .st-icon, .nav-item[aria-current="page"] > .st-icon { color: var(--st-accent-text); }
+.nav-item .kbd { opacity: .8; }
 .nav-item__dot { width: 8px; height: 8px; border-radius: 50%; background: var(--st-accent); flex: none; }
+.side .nav-item.is-current::before, .side .nav-item[aria-current="page"]::before, .side .row.is-current::before {
+  content: ""; position: absolute; left: 0; top: 9px; bottom: 9px; width: 3px; border-radius: 0 2px 2px 0; background: var(--st-accent); }
+.side .row.is-current::before { top: 8px; bottom: 8px; }
 .side__list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; margin: 6px -4px 0; padding: 0 4px 8px; }
-.side__label { padding: 12px 10px 4px; font-size: var(--st-fs-xs); font-weight: 500; color: var(--st-ink-muted); flex: none; }
-.side__label--row { display: flex; align-items: center; justify-content: space-between; padding: 8px 4px 0 10px; }
+/* a section's label: small caps and a hairline to the right edge (Folders: its + after the hairline) */
+.side__label { display: flex; align-items: center; gap: 8px; padding: 16px 8px 6px 10px; font-size: 10.5px; font-weight: 800; letter-spacing: .09em;
+               text-transform: uppercase; color: var(--mt-ink-faint, var(--st-ink-muted)); flex: none; }
+.side__label::after { content: ""; flex: 1; height: 1px; background: var(--st-line); }
+.side__label--row { padding-top: 12px; padding-bottom: 4px; }
+.side__label--row > .icon-btn { order: 2; }
+.side__label .icon-btn--sm.icon-btn { width: 22px; height: 22px; margin-right: 0; border: 1px solid var(--mt-edge); border-radius: 6px; color: var(--st-ink-muted); }
+.side__label .icon-btn--sm.icon-btn:hover { border-color: var(--mt-ctl-bd-hover); color: var(--st-ink); }
+.side__label .icon-btn--sm .st-icon { width: 14px; height: 14px; }
 .icon-btn--sm.icon-btn { width: 28px; height: 28px; }
 .side__note { padding: 2px 10px 8px; font-size: var(--st-fs-xs); color: var(--st-ink-muted); flex: none; }
-.side__note--in { padding-left: 36px; }
+.side__note--in { padding-left: 32px; }
 
-/* a chat's (or a folder's) row: its ⋯ shows on hover, on focus, and while its menu is open */
-.row { position: relative; display: flex; align-items: center; gap: 2px; flex: none; border-radius: var(--st-r-row); }
-.row:hover, .row.is-menu { background: var(--st-surface-2); }
+/* a chat's (or a folder's) row.  Its ⋯ shows on hover, on focus, and while its menu is open, over the row's right end
+   (where a pin or a count is, hidden meanwhile): so nothing keeps a hole for it, and pins, counts and the keycaps above
+   end on one line, 8px in from the row's edge */
+.row { position: relative; display: flex; align-items: center; gap: 2px; flex: none; border-radius: var(--mt-r-chip, 7px); }
+.row:hover, .row.is-menu { background: var(--st-glass-hover); }
 .row.is-current { background: var(--st-open); }
-.row__open { flex: 1; min-width: 0; height: 36px; padding: 0 4px 0 10px; border: 0; background: transparent; color: var(--st-ink);
-             font-size: var(--st-fs-md); text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: var(--st-r-row); }
-.row__open--in { padding-left: 36px; }
-.row__folder { display: flex; align-items: center; gap: 8px; padding-left: 6px; }
+.row__open { flex: 1; min-width: 0; height: 32px; padding: 0 8px 0 10px; border: 0; background: transparent; color: var(--st-ink-soft);
+             font-size: 13.5px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: inherit; }
+.row:hover .row__open, .row.is-menu .row__open { color: var(--st-ink); }
+.row.is-current > .row__open { color: var(--st-ink); font-weight: 700; }
+.row__open--in { padding-left: 32px; }
+/* (a folder's chats: a guide line under its chevron) */
+.row:has(> .row__open--in)::after { content: ""; position: absolute; left: 17px; top: -1px; bottom: -1px; width: 1px; background: var(--st-line-strong); }
+.row__folder { display: flex; align-items: center; gap: 6px; padding-left: 8px; color: var(--st-ink); font-weight: 700; }
 .row__folder .st-icon { color: var(--st-ink-muted); }
 .row__name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.row__count { font-size: var(--st-fs-xs); color: var(--st-ink-muted); font-variant-numeric: tabular-nums; }
-.row__pin { display: grid; place-items: center; color: var(--st-ink-muted); padding-right: 2px; }
-.row__live { width: 7px; height: 7px; margin: 0 6px; border-radius: 50%; background: var(--st-accent); animation: pulse 1.2s ease-in-out infinite; }
+.row__count { flex: none; min-width: 16px; text-align: right; font-family: var(--st-font-mono); font-size: 11px; font-weight: 500;
+              color: var(--mt-ink-faint, var(--st-ink-muted)); font-variant-numeric: tabular-nums; }
+.row__end { display: grid; place-items: center end; width: 16px; height: 16px; margin-right: 8px; flex: none; }
+.row__pin { color: var(--mt-ink-faint, var(--st-ink-muted)); }
+.row__live { width: 7px; height: 7px; margin-right: 4.5px; border-radius: 50%; background: var(--st-accent); box-shadow: 0 0 0 3px var(--st-accent-tint);
+             animation: pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .3; } }
-.row__more { display: grid; place-items: center; width: 28px; height: 28px; flex: none; margin-right: 4px; padding: 0; border: 0;
-             border-radius: var(--st-r-sm); background: transparent; color: var(--st-ink-soft); opacity: 0; }
-.row:hover .row__more, .row:focus-within .row__more, .row__more[aria-expanded="true"] { opacity: 1; }
-.row__more:hover { background: var(--st-surface-3); }
-@media (hover: none) { .row__more { opacity: 1; } }
+.row__more { position: absolute; top: 50%; right: 8px; transform: translateY(-50%); display: grid; place-items: center; width: 24px; height: 24px;
+             padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--st-ink-soft); opacity: 0; pointer-events: none; }
+.row:hover .row__more, .row:focus-within .row__more, .row__more[aria-expanded="true"] { opacity: 1; pointer-events: auto; }
+.row:hover .row__more, .row__more[aria-expanded="true"] { background: var(--st-surface-3); color: var(--st-ink); }
+.row__more:hover { background: var(--st-fill-hover); }
+.row:hover > .row__end, .row:focus-within > .row__end, .row.is-menu > .row__end,
+.row:hover .row__count, .row:focus-within .row__count, .row.is-menu .row__count { visibility: hidden; }
+.row:not(:has(> .row__end)):is(:hover, :focus-within, .is-menu) > .row__open:not(.row__folder) { padding-right: 38px; }
+.row:is(:hover, :focus-within, .is-menu) > .row__folder { padding-right: 14px; }   /* (the name clear of the ⋯ over its count) */
+/* a touch screen has no hover: the ⋯ always there, after the pin */
+@media (hover: none) {
+  .row__more { position: static; transform: none; opacity: 1; pointer-events: auto; margin-right: 4px; color: var(--st-ink-muted); }
+  .row:hover .row__more { background: transparent; }
+  .row > .row__end, .row .row__count { visibility: visible !important; }
+  .row > .row__end { margin-right: 2px; }
+  .row > .row__open { padding-right: 4px !important; }
+}
 
-/* the model's status at the bottom */
-.side__foot { flex: none; padding-top: 8px; border-top: 1px solid var(--st-line); }
-.status-card { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: var(--st-r-md);
-               background: transparent; color: var(--st-ink); text-align: left; }
-.status-card:hover { background: var(--st-surface-2); }
-.status-row { display: flex; align-items: center; gap: 2px; }
-.status-row .status-card { flex: 1; min-width: 0; }
-.status-card__text { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
+/* the model's status at the bottom: a card - the logo, the name, the state (a dot, a word, a mono figure) and the open
+   chat's context as a bar */
+.side__foot { flex: none; padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.status-card { display: flex; flex-direction: column; gap: 10px; width: 100%; padding: 10px 10px 11px; border: 1px solid var(--mt-edge);
+               border-radius: var(--mt-r-card, 12px); background: var(--st-card); color: var(--st-ink); text-align: left;
+               transition: border-color var(--st-dur), background var(--st-dur); }
+.status-card:hover { border-color: var(--mt-ctl-bd-hover); }
+.status-card__top { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.status-card__top > .st-icon { color: var(--mt-ink-faint, var(--st-ink-muted)); margin-left: auto; }
+.status-card .model-logo { border-radius: var(--mt-r-ctl, 8px); background: var(--st-inset); box-shadow: inset 0 0 0 1px var(--mt-edge); }
+.status-card__text { flex: 1; display: flex; flex-direction: column; gap: 1px; min-width: 0; line-height: 1.3; }
 /* (a long model name wraps onto more lines - all of it shown - rather than ending in "…") */
-.status-card__text b { font-size: var(--st-fs-md); font-weight: 600; overflow-wrap: anywhere; text-wrap: balance; }   /* (balanced: "Qwen4 35B-A3B · UD-Q4_K_S", not a break inside a quant's name) */
+.status-card__text b { font-size: 13.5px; font-weight: 800; letter-spacing: -.01em; overflow-wrap: anywhere; text-wrap: balance; }   /* (balanced: "Qwen4 35B-A3B · UD-Q4_K_S", not a break inside a quant's name) */
+.status-card__meter { display: flex; flex-direction: column; gap: 5px; }
+.status-card__bar { display: flex; gap: 1px; height: 4px; border-radius: 2px; background: var(--st-inset); overflow: hidden; }
+.status-card__bar > i { display: block; height: 100%; border-radius: 2px; transition: width 300ms var(--st-ease); }
+.status-card__bar > .is-read { background: var(--st-info); }
+.status-card__bar > .is-wrote { background: var(--st-accent); }
+.status-card__meter.is-warn .is-read { background: var(--st-warn); }
+.status-card__meter.is-danger .is-read { background: var(--st-danger); }
+.status-card__fig { display: flex; justify-content: space-between; gap: 8px; font-family: var(--st-font-mono); font-size: 10.5px;
+                    color: var(--mt-ink-faint, var(--st-ink-muted)); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.status-card__fig b { font-weight: 600; color: var(--st-ink-soft); }
 
 /* Saved: what the model's own API would have charged (the line above the status card, and its breakdown) */
 .saved__line { display: flex; align-items: center; gap: 10px; width: 100%; height: 36px; padding: 0 10px; border: 0; border-radius: var(--st-r-row);
@@ -140,12 +188,18 @@
 .saved-pop__how .saved-pop__price span:last-child { text-align: left; color: var(--st-ink); }
 .saved-sheet__acts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .saved-sheet__acts .btn { height: 44px; }
-.status { display: flex; align-items: center; gap: 6px; font-size: var(--st-fs-xs); color: var(--st-ink-muted); white-space: nowrap;
+.status { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11.5px; font-weight: 700; color: var(--st-ink-muted); white-space: nowrap;
           overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .status__dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--st-ink-muted); }
+.status__fig { font-family: var(--st-font-mono); font-size: 11px; font-weight: 600; color: var(--st-ink-muted); overflow: hidden; text-overflow: ellipsis; }
+.status--muted .status__dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--mt-ink-faint, var(--st-ink-muted)); }
+.status--accent { color: var(--st-accent-text); }
 .status--accent .status__dot { background: var(--st-accent); box-shadow: 0 0 0 3px var(--st-accent-tint); }
+.status--info { color: var(--st-info-text); }
 .status--info .status__dot { background: var(--st-info); box-shadow: 0 0 0 3px var(--st-info-tint); }
+.status--warn { color: var(--st-warn-text); }
 .status--warn .status__dot { background: var(--st-warn); }
+.status--danger { color: var(--st-danger-text); }
 .status--danger .status__dot { background: var(--st-danger); }
 
 /* ---------------------------------------------------------------- the chat */
@@ -342,18 +396,20 @@
 
 /* ---------------------------------------------------------------- search */
 .search { width: min(640px, 100%); max-height: min(70vh, 640px); }
-.search__bar { display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 18px; border-bottom: 1px solid var(--st-line); flex: none; }
-.search__bar > .st-icon { color: var(--st-ink-muted); }
+.search__bar { display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 18px; border-bottom: 1px solid var(--mt-edge); flex: none; }
+.search__bar > .st-icon { color: var(--mt-ink-faint, var(--st-ink-muted)); }
 .search__input { flex: 1; min-width: 0; height: 44px; border: 0; outline: 0; background: transparent; font-size: var(--st-fs-chat); }
+.search__input::placeholder { color: var(--mt-ink-faint, var(--st-ink-muted)); }
 .search__results { overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 1px; }
-.search__item { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 6px 12px; border: 0; border-radius: var(--st-r-row);
+.search__item { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 6px 12px; border: 0; border-radius: var(--mt-r-ctl, 8px);
                 background: transparent; color: var(--st-ink); text-align: left; }
-.search__item .st-icon { color: var(--st-ink-muted); }
-.search__item.is-sel, .search__item--new:hover { background: var(--st-surface-2); }
-.search__text { display: flex; flex-direction: column; min-width: 0; line-height: 1.35; }
-.search__text b { font-size: var(--st-fs-md); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.search__item .st-icon { width: 18px; height: 18px; color: var(--st-ink-muted); }
+.search__item.is-sel, .search__item--new:hover { background: var(--st-open); }
+.search__item.is-sel .st-icon { color: var(--st-accent-text); }
+.search__text { display: flex; flex-direction: column; gap: 1px; min-width: 0; line-height: 1.35; }
+.search__text b { font-size: 13.5px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .search__text span { font-size: var(--st-fs-xs); color: var(--st-ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.search__item--new { font-size: var(--st-fs-md); font-weight: 500; }
+.search__item--new { font-size: 13.5px; font-weight: 700; }
 .search__none { margin: 0; padding: 18px 12px; color: var(--st-ink-muted); font-size: var(--st-fs-md); text-align: center; }
 
 /* ---------------------------------------------------------------- a sheet (the phone's Saved) */
@@ -390,7 +446,8 @@
 .push__main { position: absolute; inset: 0; display: flex; background: var(--st-bg); transition: transform 320ms var(--push-ease); }
 /* (the sidebar's glass as it looks on the page, without the blur: only the page is behind it here, and a blur at its edge
    would pull in the pushed page's) */
-.push > .side--drawer { position: absolute; top: 0; left: 0; bottom: 0; width: var(--push-w); padding-top: max(10px, env(safe-area-inset-top));
+.push > .side--drawer { position: absolute; top: 0; left: 0; bottom: 0; width: var(--push-w); padding: max(10px, env(safe-area-inset-top)) 12px 12px;
+                        padding-bottom: max(12px, env(safe-area-inset-bottom));   /* (the status card clear of the home indicator) */
                         background: linear-gradient(to bottom, var(--st-glass-sheen), transparent 35%),
                                     linear-gradient(var(--st-side-glass), var(--st-side-glass)), var(--st-bg);
                         -webkit-backdrop-filter: none; backdrop-filter: none;
@@ -413,6 +470,12 @@
 
 @media (max-width: 767px) {
   .nav-item .kbd { display: none; }
+  /* the phone's chats: rows a finger can hit */
+  .side--drawer .nav-item { height: 40px; font-size: 15px; }
+  .side--drawer .nav-item--new { height: 44px; }
+  .side--drawer .nav-item--search { height: 42px; }
+  .side--drawer .row__open { height: 38px; font-size: 15px; }
+  .side--drawer .row__more { width: 32px; height: 32px; }
   .chat__scroll { padding-top: calc(70px + max(10px, env(safe-area-inset-top))); }   /* (clear of the top bar) */
   .thread { padding: 8px 16px 24px; gap: 22px; }
   .you { max-width: 85%; }
@@ -427,7 +490,9 @@
   .greeting--phone { padding: 16px; gap: 18px; }
   .greeting--phone h1 { margin-bottom: 4px; font-size: 22px; }
   .jump { bottom: 130px; }
-  .dialog-scrim { padding: 12px; }
-  .dialog-scrim--top { padding-top: 12px; }
-  .toasts { left: 50%; right: auto; transform: translateX(-50%); bottom: auto; top: max(12px, env(safe-area-inset-top)); }
+  /* (clear of the notch and the home indicator: a field under the status bar cannot be touched) */
+  .dialog-scrim { padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom)); }
+  .dialog-scrim--top { padding-top: max(12px, env(safe-area-inset-top)); }
+  /* under the floating bar (its top + 44px buttons + 11px), never over Chats, the model or New chat */
+  .toasts { left: 50%; right: auto; transform: translateX(-50%); bottom: auto; top: calc(max(10px, env(safe-area-inset-top)) + 62px); }
 }
