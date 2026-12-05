@@ -1,6 +1,6 @@
 // serve/web/server.js - what the page asks the server: its health (the model, its defaults), the live metrics every
 // second, the MCP servers, the context size and port (each a restart), the update, the shared settings and the report.
-import {api, ctxfmt, esc, fmt, headers} from "./lib.js";
+import {api, ctxfmt, esc, fmt, headers, signInAgain} from "./lib.js";
 import {DEFAULTS, P, PENALTIES, S, THINKING, confirmDialog, emit, loadPrefs, modelId, newModelCheck, setFamily, toast} from "./state.js";
 
 // ------------------------------------------------------------------ health: the model and its recommended settings
@@ -8,7 +8,9 @@ let onHealth = () => {};
 export const whenHealth = (f) => { onHealth = f; };
 export async function loadHealth() {
   try {
-    const h = await (await fetch("health")).json();
+    const r = await fetch("health");
+    if (await signInAgain(r)) return;
+    const h = await r.json();
     S.health = h;
     // the server's recommended settings for this model (its run config) replace the built-in defaults, and are what the
     // chat uses until its user picks settings of their own
@@ -44,6 +46,7 @@ export const reqAll = {on: false};       // the request table: the last 12, or e
 export async function poll() {
   try {
     const r = await fetch(reqAll.on ? "metrics?requests=all" : "metrics", {headers: headers()});
+    if (await signInAgain(r)) return;
     if (r.status === 401) {
       S.conn = "key";
       if (!keyWarned) { keyWarned = true; toast("warn", "API key needed", "This server needs a key: add it in Settings › Connect your tools.", 6000); }
