@@ -51,3 +51,34 @@ The MTP block (blk.40) is Q4_K in the three Q3 quants and Q5_K in the others (ex
 
 The same in all eight: `hc_*_down_inject` and `ssm_beta_alpha` Q8_0; the QSA indexer and `ple_key` / `ple_value`
 BF16; `ple_conv1d` F16; routers and norms F32; `output_hc_*` Q8_0.
+
+## Verified (2026-12-05)
+
+**NVIDIA L4 (24 GB), commit 6e2886a.** For each quant the PR's real `./mantissa.sh --setup` ran: download with
+sha256, the n-gram table hard-linked from the quant before, the pack, the MTP drafter, the config. llama.cpp
+`4066b9d`'s greedy output was 128 tokens × 2 prompts with the same file and the same token ids, and the engine read it
+teacher-forced. Decode was 256 tokens with 7 GiB of VRAM left free by a ballast. `embed_kquant_parity` PASSED, with
+error 0 on Q8_0, Q4_K, Q5_K and Q6_K.
+
+| Quant | Setup | n-gram linked | Engine's top-1 = llama.cpp's | top-5 | Decode, 7 GiB free (tok/s) |
+| --- | --- | --- | ---: | ---: | ---: |
+| UD-IQ3_XXS | ok, 4.8 min | yes | 96.9% | 100% | 33.9 |
+| UD-IQ3_S | ok, 5.4 min | yes | 94.5% | 100% | 37.2 |
+| UD-Q3_K_XL | ok, 5.8 min | yes | 97.7% | 100% | 33.1 |
+| UD-IQ4_XS | ok, 5.8 min | yes | 97.3% | 100% | 39.9 |
+| UD-IQ4_NL | ok, 5.7 min | yes | 95.7% | 100% | 35.7 |
+| UD-Q4_K_S | ok, 11.2 min (the first: it built the engine) | - | 98.0% | 100% | 33.9 |
+| UD-Q4_K_M | ok, 6.4 min | yes | 95.7% | 100% | 33.4 |
+| UD-Q4_K_XL | ok, 7.0 min | yes | 95.7% | 100% | 34.2 |
+
+**RTX 5070 Laptop (8 GB), 32 GB RAM, Windows, commit e5df413**, the same check with llama.cpp b13002:
+
+| Quant | Engine's top-1 = llama.cpp's | top-5 | Decode (tok/s) |
+| --- | ---: | ---: | ---: |
+| UD-IQ4_XS | 96.1% | 100% | 38.4 |
+| UD-Q4_K_S | 94.1% | 100% | 37.6 |
+
+The remaining top-1 differences are near-ties. The top-5 is 100% everywhere, and Q4_K_S, the quant that was
+supported already, scores in the same range. With 5 GiB free on the L4, every quant except UD-IQ3_S stopped at the
+first prompt with "prefill: device buffers for a chunk of 2048 tokens do not fit". Q4_K_S does the same, so it does
+not come from these quants. The config was written for a 24 GB GPU, and the 4-6 GB tiers are handled in their own PR.
