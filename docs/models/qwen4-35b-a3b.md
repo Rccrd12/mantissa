@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on Mantissa: the full guide
 
-[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen; 35B parameters, 3B active, Apache 2.0) runs on Mantissa's `mantissa` engine, from [Unsloth's UD-Q4_K_S GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) as it is. It is made for one 8 GB GPU in a PC with 32 GB of RAM. On an 8 GB laptop GPU it decodes at 54–62 tok/s, with the model's own MTP block drafting: about twice llama.cpp b12966 (default or tuned), 1.3–1.6× Unsloth Studio and 1.6× Strata, and it reads long prompts 1.6–4.5× faster than all three.
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen; 35B parameters, 3B active, Apache 2.0) runs on Mantissa's `mantissa` engine, from [Unsloth's UD-Q4_K_S GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) as it is. It is made for one 8 GB GPU in a PC with 32 GB of RAM. On an 8 GB laptop GPU it decodes at 54–62 tok/s, with the model's own MTP block drafting: about twice llama.cpp b12966 (default or tuned) and Strata, 1.3–1.6× Unsloth Studio, and it reads long prompts 1.6–5× faster than all of them.
 
 Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkling-2-mini.md) · every flag: [SETTINGS.md](../SETTINGS.md#qwen4-35b-a3b) · the setup in detail: [SETUP.md](../SETUP.md)
 
@@ -16,7 +16,7 @@ Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkli
 |---|---|---|
 | **8 GB laptop, decode** | 54–62 tok/s against 29–31 for llama.cpp b12966 (its defaults or the best expert offload found) and 34–42 for Unsloth Studio | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. The model's own MTP block drafts tokens, and the model checks every draft |
 | **8 GB laptop, a 128K context** | 56–62 tok/s near the start of a chat, 48–56 deep into it. A needle at 120K is found | The KV cache is INT8. Past a window kept in VRAM it streams from RAM, and its RAM copy only grows as the conversation does |
-| **8 GB laptop, reading a prompt** | About 900–1,400 tok/s: 1,204 on a 5,500-token prompt, against 769 for tuned llama.cpp, about 305 for llama.cpp's defaults and Unsloth Studio, and 266 for Strata | Prompts are read in chunks of 2,048 tokens |
+| **8 GB laptop, reading a prompt** | About 900–1,400 tok/s: 1,204 on a 5,500-token prompt, against 769 for tuned llama.cpp, about 305 for llama.cpp's defaults and Unsloth Studio, and 242 for Strata | Prompts are read in chunks of 2,048 tokens |
 | **Pictures** | Read by the model's own vision tower. A description took 6.7 s on the laptop | The image encoder borrows VRAM from the expert cache only while it runs, then gives it back |
 | **Setup** | One command checks the PC, builds the engine, downloads and checks the model and starts the dashboard | Every setting the laptop needed is the default, and the server picks the expert cache's size at start |
 
@@ -65,14 +65,14 @@ Same laptop, the same Unsloth UD-Q4_K_S file, a 64K context, everything through 
 * **Unsloth Studio** runs the same llama.cpp b12966. It picked a 32K context by itself (the others ran at 64K), 35 expert layers on the CPU, a Q8 KV cache and MTP drafting with 2 tokens.
 * **Mantissa** ran the setup's config. VRAM in use: Mantissa 6.0 GiB, llama.cpp 6.0–7.2 GiB, Unsloth Studio 7.3 GiB.
 
-**Strata.** [Strata](https://github.com/Niko1221/Strata) 0.2.27 runs its own Qwen4 packs, not the GGUF, so it ran with the pack it picks for an 8 GB card: Compact, 11.5 GB of experts at about 2.1 bits plus an 11.5 GB lookup table, at its factory settings with a 64K context. Its MTP file loaded but it drafted nothing. It ran on another day, in turns with Mantissa, with less free RAM (13 GB instead of 20) and a warmer GPU, which cost Mantissa more than Strata: Mantissa keeps 18 GiB of experts in RAM, Strata's pack is half that.
+**Strata.** [Strata](https://github.com/Niko1221/Strata) 0.2.27 runs its own Qwen4 packs, not the GGUF, so it ran with the pack it picks for an 8 GB card: Compact, 11.5 GB of experts at about 2.1 bits plus an 11.5 GB lookup table, at its factory settings with a 64K context. It keeps 25% of its experts on the card. Its MTP file loaded but it drafted nothing. It ran on another day, in turns with Mantissa, the same protocol, with 18–20 GB of RAM free before each start:
 
 | Same session, in turns | Decode, 65 / 2.2K / 5.5K-token prompt | Prompt reading, 2.2K / 5.5K | First token on the 65-token prompt |
 |---|---:|---:|---:|
-| **Mantissa** | **40.4 / 38.3 / 39.2** | **810 / 1,050** | 1.43 s |
-| Strata 0.2.27, Compact pack | 24.3 / 24.9 / 24.2 | 268 / 266 | **0.41 s** |
+| **Mantissa** | **48.8 / 54.0 / 55.6** | **894 / 1,178** | 0.99 s |
+| Strata 0.2.27, Compact pack | 26.6 / 23.3 / 22.8 | 234 / 242 | **0.43 s** |
 
-On a short question Strata starts answering first; from 2K tokens up Mantissa reads the prompt 3–4× faster, and it decodes about 1.6× faster.
+On a short question Strata starts answering first; Mantissa decodes about 2× faster and reads long prompts 4–5× faster. With less free RAM (13 GB) the gap narrows: an earlier run in the same conditions gave Mantissa 38–40 tok/s against Strata's 24–25, since Mantissa keeps 18 GiB of experts in RAM and Strata's pack is half that.
 
 ### When the RAM is short
 
