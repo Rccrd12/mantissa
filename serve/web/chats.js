@@ -425,11 +425,15 @@ export async function answer(resumeJob = null) {
     f();
     scrollDown();
   };
-  const schedule = () => {                         // a long answer repaints at most ten times a second
+  // a repaint at most every PAINT_MS (more apart as the answer grows): each one renders the Markdown still open (a code
+  // block being written: all of it) and patches the page, and at one a token the page took a CPU core's third on its own
+  // - CPU the engine's experts run on (76 tok/s with the page closed, 59 open)
+  const schedule = () => {
     if (pending) return;
     pending = true;
-    const wait = m.text.length > 20000 ? Math.max(0, 100 - (performance.now() - lastPaint)) : 0;
-    setTimeout(() => requestAnimationFrame(paint), wait);
+    const n = m.text.length + m.reasoning.length;
+    const gap = n > 40000 ? 400 : n > 12000 ? 250 : n > 3000 ? 150 : 100;
+    setTimeout(() => requestAnimationFrame(paint), Math.max(0, gap - (performance.now() - lastPaint)));
   };
   const consume = async (r) => {
     const reader = r.body.getReader(), dec = new TextDecoder();
