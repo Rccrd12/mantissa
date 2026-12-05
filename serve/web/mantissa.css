@@ -154,6 +154,7 @@ html, body { background: var(--mt-ground); }
 /* ---------------------------------------------------------------- controls everywhere: Strumento's corners (components.css) */
 .field, .input, input[type="text"], input[type="search"], input[type="password"], input[type="number"], input[type="url"], select, textarea.field {
   border-radius: var(--mt-r-ctl); }
+.chip:not(.chip--file) { border-radius: var(--mt-r-chip); }   /* (a chip is not a pill: only the switch and status dots are) */
 
 /* the sidebar's first two rows: New chat a raised key with a coral + and its keycaps; Search a field with Ctrl K */
 .side .nav-item--new { height: 40px; margin: 0 0 8px; gap: 10px; padding: 0 7px 0 6px; border: 1px solid var(--mt-ctl-bd); border-radius: 10px;

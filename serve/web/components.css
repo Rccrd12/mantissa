@@ -136,6 +136,7 @@ a:hover { color: var(--st-ink); }
   border: 1px solid var(--mt-kbd-bd); border-bottom-width: 2px; border-radius: 5px; background: var(--mt-kbd-bg); color: var(--mt-kbd-ink);
   font-family: var(--st-font-mono); font-size: 10.5px; font-weight: 600; line-height: 1; }
 .btn--primary .kbd > kbd { background: rgba(0, 0, 0, .12); border-color: rgba(0, 0, 0, .2); color: inherit; }
+[data-theme="light"] .btn--primary .kbd > kbd { background: rgba(255, 255, 255, .18); border-color: rgba(0, 0, 0, .15); }
 
 /* ---------------------------------------------------------------- menus */
 .menu { position: fixed; z-index: 70; min-width: 200px; max-height: min(70vh, 520px); overflow-y: auto;
