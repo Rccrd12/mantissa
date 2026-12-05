@@ -51,6 +51,6 @@ Qwen4-35B-A3B on smaller cards:
   allocation was left set; the engine's exit then hung, 34 minutes in a field test).
 - **A small expert cache lends the prompt more:** it keeps an eighth of its slots (at most 128, as before) and
   `--prefill auto` also tries chunks of 768 and 1536. A 6 GB card (318 slots) read prompts in chunks of 512 at
-  ~500 tok/s, against ~1,150 on 8 GB; it now gets 768 (to measure). 8 GB and up choose as before.
+  491-523 tok/s; now in chunks of 1024 at 784-817 (measured on 8 GB acting as 6). 8 GB and up choose as before.
 - **`tools/tier_bench.py`** measures the 8 and 6 GB rows (or any other) on one 8 GB card (`MANTISSA_BALLAST_MIB` holds the rest
   of the VRAM), and with `--ram-gib 16` in a 16 GB PC.

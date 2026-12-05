@@ -15,7 +15,7 @@ place (`tools/iq_pack.py`), so nothing is converted or copied.
 
 | Files | Size | Runs on |
 | --- | --- | --- |
-| [unsloth's UD-Q4_K_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (IQ4_XS / Q4_K experts, Q5_K down) | 34.2 GB in two files: the weights with the MTP block (22.7 GB) and the per-layer n-gram table (11.5 GB) | NVIDIA from Volta (V100) on, Linux and Windows. Made for one 8 GB GPU in a PC with 32 GB of RAM; 6 GB and more work (measured on 8 GB acting as 6: 37.6 tok/s against 44-45); on 4 GB it does not start, Inkling 2 Mini runs there |
+| [unsloth's UD-Q4_K_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (IQ4_XS / Q4_K experts, Q5_K down) | 34.2 GB in two files: the weights with the MTP block (22.7 GB) and the per-layer n-gram table (11.5 GB) | NVIDIA from Volta (V100) on, Linux and Windows. Made for one 8 GB GPU in a PC with 32 GB of RAM; 6 GB and more work (measured on 8 GB acting as 6: decode 41-48 tok/s against 54-59, prompts ~800 tok/s against ~1,150-1,600); on 4 GB it does not start, Inkling 2 Mini runs there |
 
 - **Experts:** 40 layers of 256, 8 a token. Their 18 GiB sit in RAM; the ones a conversation uses most stay in VRAM,
   and the rest are computed on the CPU or copied over PCIe, as the engine measures at start.

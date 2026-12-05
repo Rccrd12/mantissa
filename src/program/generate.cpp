@@ -3489,7 +3489,7 @@ int main(int argc, char** argv) {
     // The slots a lending prompt path leaves the cache (the experts it reads there without streaming them): 128, or an
     // eighth of a small cache - on a 6 GB card (318 slots, 3% of the experts) keeping 128 held the chunk at 512 and the
     // prompt at ~500 tok/s against ~1,150 on 8 GB, though those few experts save little: at 512 every other expert
-    // streams in four times as often as at 2048.
+    // streams in four times as often as at 2048.  Keeping 39, it lends 257 for chunks of 1024: 784-817 tok/s.
     const auto lend_keep = [&]() -> int64_t { return std::min<int64_t>(128, std::max<int64_t>(16, xcache.slots() / 8)); };
     auto plan_lend = [&](int64_t& chunk) -> int64_t {
         static constexpr int64_t kAutoChunks[] = {8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256};
