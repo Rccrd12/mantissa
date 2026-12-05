@@ -63,7 +63,13 @@ struct Pending {
     int type;
     uint64_t bytes;
     DevicePtr data;
+    void* in_pool = nullptr;   // a hyper-connection weight: its place in the one shared allocation
 };
+// The hc weights are 240 matrices of ~2.2 MB on Qwen4 35B-A3B: one cudaMalloc each is rounded up by the driver
+// (2 MB granules on Windows), which on the field test ate the whole VRAM saving (free VRAM after load the same as
+// with the BF16 copy).  They go into ONE allocation instead, each at a 256-byte boundary.
+constexpr uint64_t kHcAlign = 256;
+uint64_t hc_aligned(uint64_t b) { return (b + kHcAlign - 1) / kHcAlign * kHcAlign; }
 }
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
@@ -102,6 +108,29 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
+        DevicePtr hc_pool;
+        uint64_t hc_total = 0, hc_at = 0;
+        if (hc_native_enabled()) {
+            for (const auto& path : shards) {
+                strata::GgufFile gguf(path);
+                const int trunk = trunk_layers(gguf);
+                for (const auto& tensor : gguf.tensors())
+                    if (is_hc_weight(tensor.name) && eligible(tensor, include_ple_key) && !in_mtp_block(tensor, trunk) &&
+                        tensor.shape.size() == 2 && tensor.shape[0] <= INT_MAX && tensor.shape[1] <= INT_MAX)
+                        hc_total += hc_aligned(strata::kernels::native_mmvq_weight_bytes(
+                            tensor.type, (int) tensor.shape[0], (int) tensor.shape[1]));
+            }
+            if (hc_total) {
+                void* allocation = nullptr;
+                const auto status = cudaMalloc(&allocation, hc_total);
+                hc_pool.reset(allocation);
+                if (status != cudaSuccess) {
+                    err = std::string("native dense: the hyper-connection weights (MANTISSA_HC_NATIVE): ") +
+                          cudaGetErrorString(status);
+                    return false;
+                }
+            }
+        }
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             const auto* count = gguf.get("split.count");
@@ -181,16 +210,28 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
                 void* allocation = nullptr;
-                auto status = cudaMalloc(&allocation, bytes);
+                void* in_pool = nullptr;
+                cudaError_t status = cudaSuccess;
+                if (hc) {
+                    if (hc_at + hc_aligned(bytes) > hc_total) {
+                        err = "native dense: the hyper-connection weights outgrew their allocation: " + tensor.name;
+                        return false;
+                    }
+                    in_pool = static_cast<uint8_t*>(hc_pool.get()) + hc_at;
+                    hc_at += hc_aligned(bytes);
+                } else {
+                    status = cudaMalloc(&allocation, bytes);
+                }
                 DevicePtr data(allocation);
+                void* dst = hc ? in_pool : data.get();
                 if (status == cudaSuccess)
-                    status = cudaMemcpy(data.get(), gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice);
+                    status = cudaMemcpy(dst, gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice);
                 if (status != cudaSuccess) {
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
                 }
                 if (!hc) max_in = (std::max)(max_in, (int) ref.ne0);   // (the hc kernels never use the q8_1 scratch)
                 total += bytes;
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data)});
+                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), in_pool});
             }
         }
         if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
@@ -201,11 +242,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         // All checks and allocations finish before publishing any reference.
         weights_.reserve(pending.size());
         for (auto& item : pending) {
-            item.ref->native_data = item.data.get();
+            item.ref->native_data = item.in_pool ? item.in_pool : item.data.get();
             item.ref->native_type = item.type;
             item.ref->native_q8_1 = scratch.get();
-            weights_.push_back(item.data.release());
+            if (!item.in_pool) weights_.push_back(item.data.release());
         }
+        if (hc_pool) weights_.push_back(hc_pool.release());
         scratch_ = scratch.release();
         bytes_ = total;
         return true;
