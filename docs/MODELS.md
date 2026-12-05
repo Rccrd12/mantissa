@@ -1,7 +1,8 @@
 # The models
 
 Two model families run here, each on an engine built for it. This page has each one's files, what they need and
-what is special about it. Back to the [README](../README.md).
+what is special about it. Back to the [README](../README.md). The full guide of each model, with its benchmarks:
+[Qwen4-35B-A3B](models/qwen4-35b-a3b.md), [Inkling 2 Mini](models/inkling-2-mini.md).
 
 - [Qwen4-35B-A3B](#qwen4-35b-a3b)
 - [Inkling 2 Mini](#inkling-2-mini)
