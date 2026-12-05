@@ -623,6 +623,12 @@ if(STRATA_ENABLE_CUDA)
   target_include_directories(qsa_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(qsa_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME qsa_parity COMMAND qsa_parity --selftest)
+  # the window's block scores, each pooled key read once: bitwise the per-query grid (GPU; 77 = SKIPPED)
+  add_executable(qsa_scores_multi_parity src/kernels/qsa_scores_multi_parity.cpp)
+  target_include_directories(qsa_scores_multi_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(qsa_scores_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME qsa_scores_multi_parity COMMAND qsa_scores_multi_parity)
+  set_tests_properties(qsa_scores_multi_parity PROPERTIES SKIP_RETURN_CODE 77)
 
   # ---- P2.S4: the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----
   # `ngram.cpp` is host-only but lives in `strata_kernels` because `ple.cu` shares its geometry constants, and
