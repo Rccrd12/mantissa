@@ -150,9 +150,13 @@ export function patchHtml(el, html) {
 function patchCode(a, b) {
   const box = a.querySelector(".code__body") || a.querySelector("pre"), code = a.querySelector("code"), nc = b.querySelector("code");
   const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
-  if (code.innerHTML !== nc.innerHTML) code.innerHTML = nc.innerHTML;
+  growCode(code, nc);
   const g = a.querySelector(".code__gut"), ng = b.querySelector(".code__gut");
-  if (g && ng && g.textContent !== ng.textContent) g.textContent = ng.textContent;
+  if (g && ng) {
+    const was = g.textContent, now = ng.textContent;
+    if (now.startsWith(was)) { if (now.length > was.length) g.append(now.slice(was.length)); }
+    else g.textContent = now;
+  }
   if (atEnd) box.scrollTop = box.scrollHeight;
   const ah = a.querySelector(".code__head"), bh = b.querySelector(".code__head");
   if (ah && bh && ah.innerHTML !== bh.innerHTML) {
@@ -160,6 +164,26 @@ function patchCode(a, b) {
     if (wb) wb.setAttribute("aria-pressed", String(a.classList.contains("is-wrapped")));
     if (!ah.isEqualNode(bh)) ah.replaceWith(bh);
   }
+}
+
+// the code being written into its element: the highlighted code is a flat run of text and spans, and a block that grew
+// keeps all of it but its last few tokens (the one cut short by the end, an open string or comment) - so only those are
+// swapped and the new ones appended; replacing the whole block's HTML at every repaint took most of the page's CPU
+// while a long block streamed.  Anything else (an earlier token changed): the whole block, as before.
+const sameNode = (x, y) => x.nodeType === y.nodeType && (x.nodeType === 3 ? x.data === y.data
+  : x.nodeName === y.nodeName && x.className === y.className && x.textContent === y.textContent);
+function growCode(code, nc) {
+  const old = code.childNodes, now = nc.childNodes, L = old.length, BACK = 8;
+  if (L > now.length || (L > BACK && !sameNode(old[L - BACK - 1], now[L - BACK - 1]))) {
+    if (code.innerHTML !== nc.innerHTML) code.innerHTML = nc.innerHTML;
+    return;
+  }
+  let d = Math.max(0, L - BACK);
+  while (d < L && sameNode(old[d], now[d])) d++;
+  for (let i = L - 1; i >= d; i--) old[i].remove();
+  const add = document.createDocumentFragment();
+  while (now.length > d) add.appendChild(now[d]);       // (moved out of the new block: it is thrown away after)
+  code.appendChild(add);
 }
 
 // ------------------------------------------------------------------ the code blocks' buttons (answers and Settings' examples)
