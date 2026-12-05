@@ -1,7 +1,7 @@
 <h1 align="center">Mantissa</h1>
 
 <p align="center"><b>Big mixture-of-experts models on small GPUs.</b><br>
-<b>Qwen4-35B-A3B at 55–62 tok/s and Inkling 2 Mini at 35–40 tok/s, each on one 8 GB laptop GPU: about twice the best llama.cpp setup found.</b></p>
+<b>Qwen4-35B-A3B at 54–62 tok/s and Inkling 2 Mini at 35–40 tok/s, each on one 8 GB laptop GPU: about twice llama.cpp, and faster than Unsloth Studio and Strata.</b></p>
 
 <p align="center">
 <a href="docs/models/qwen4-35b-a3b.md"><b>Qwen4-35B-A3B: the full guide</b></a> ·
@@ -16,11 +16,14 @@ Mantissa runs models that don't fit on your GPU from the GGUF files as Unsloth p
 
 [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B): 35B parameters, 3B active, on one 8 GB GPU and 32 GB of RAM.
 
-| On an RTX 5070 Laptop 8 GB | Mantissa | llama.cpp, best settings found |
+| RTX 5070 Laptop 8 GB, the same GGUF, 64K context | Decode | Reading a 5,500-token prompt |
 |---|---:|---:|
-| Decode | **55–62 tok/s** | 31–33 tok/s |
-| Decode with a 128K context | **48–62 tok/s**, depending on how full it is | |
-| Reading a prompt | ~1,000–1,400 tok/s | ~1,000–1,200 tok/s |
+| **Mantissa** | **54–61 tok/s** | **1,204 tok/s** |
+| Unsloth Studio, automatic settings | 34–42 tok/s | 305 tok/s |
+| llama.cpp b12966, best settings found | 29–30 tok/s | 769 tok/s |
+| llama.cpp b12966, defaults | 29–31 tok/s | 307 tok/s |
+
+Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 pack, in turns on another day: 39 tok/s against 24, and 1,050 tok/s against 266 on the long prompt. With a 128K context Mantissa still decodes at 48–62 tok/s. [All the numbers →](docs/models/qwen4-35b-a3b.md#against-other-engines)
 
 * **Drafts with its own MTP block.** Two tokens per step, all checked by the model.
 * **Learns the conversation.** The experts the text keeps using move into VRAM as you chat.
