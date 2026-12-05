@@ -5899,6 +5899,14 @@ int main(int argc, char** argv) {
         std::vector<double> df_q(32, 0.0);
         int df_n = 0;
         double df_ms = 0;
+        // MANTISSA_DFLASH2_PROF=1: the GPU time of the verifier's commit, the drafter's commit and its block, a round
+        static const bool df_prof = [] { const char* v = std::getenv("MANTISSA_DFLASH2_PROF"); return v != nullptr && std::atoi(v) != 0; }();
+        cudaEvent_t df_ev[4] = {};
+        double df_gpu_ms[3] = {0, 0, 0};
+        int64_t df_prof_n = 0;
+        if (df_prof)
+            for (cudaEvent_t& e : df_ev) cudaEventCreate(&e);
+        struct EvCloser { cudaEvent_t* e; ~EvCloser() { for (int k = 0; k < 4; ++k) if (e[k]) cudaEventDestroy(e[k]); } } df_ev_closer{df_ev};
         FILE* draft_log = o.draft_log.empty() ? nullptr : std::fopen(o.draft_log.c_str(), "w");
         struct LogCloser { FILE*& f; ~LogCloser() { if (f) std::fclose(f); } } draft_log_closer{draft_log};
         if (!o.draft_log.empty() && draft_log == nullptr)
@@ -5987,6 +5995,7 @@ int main(int argc, char** argv) {
                 will_draft = will_draft && !eos_pre && (int64_t) n_out < o.max_new;
             }
             const bool defer = will_draft && strata::core::Verifier::defer_enabled();
+            if (df_prof) cudaEventRecord(df_ev[0], ver.stream());
             if (!ver.commit(a + 1, err, defer) || (defer && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
@@ -6032,10 +6041,21 @@ int main(int argc, char** argv) {
             if (use_df) {   // the kept rows join the block drafter's context, then one block from the new token
                 if (!from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
                 const Clock::time_point td = Clock::now();
-                drafted = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err) &&
+                if (df_prof) cudaEventRecord(df_ev[1], ver.stream());
+                drafted = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
+                if (df_prof) cudaEventRecord(df_ev[2], ver.stream());
+                drafted = drafted &&
                           ((int64_t) produced.size() >= o.max_new || dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err));
+                if (df_prof) cudaEventRecord(df_ev[3], ver.stream());
                 df_n = drafted ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(o.spec - 1, 31)) : 0;
                 df_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+                if (df_prof && cudaEventSynchronize(df_ev[3]) == cudaSuccess) {   // MANTISSA_DFLASH2_PROF=1: GPU spans
+                    for (int k = 0; k < 3; ++k) {
+                        float ms = 0.0f;
+                        if (cudaEventElapsedTime(&ms, df_ev[k], df_ev[k + 1]) == cudaSuccess) df_gpu_ms[k] += ms;
+                    }
+                    ++df_prof_n;
+                }
             }
             if (adapt_thr.joinable()) adapt_thr.join();
             if (srcp == &arena_src) arena_src.maintain();   // (between two windows: see the server loop)
@@ -6114,6 +6134,10 @@ int main(int argc, char** argv) {
                         "dflash2", df_ms / (double) rounds, dflash2.ms_draft / (double) std::max<int64_t>(1, dflash2.rounds),
                         (long long) dflash2.rounds, (double) dflash2.vram_bytes() / 1048576.0);
             std::printf("%-24s %s\n", "window costs (ms)", policy.cost_text().c_str());
+            if (df_prof_n > 0)
+                std::printf("%-24s %.3f ms verifier commit, %.3f ms drafter commit, %.3f ms block a round (GPU, %lld rounds)\n",
+                            "dflash2 gpu", df_gpu_ms[0] / (double) df_prof_n, df_gpu_ms[1] / (double) df_prof_n,
+                            df_gpu_ms[2] / (double) df_prof_n, (long long) df_prof_n);
         }
         if (use_mtp && rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds), MTP prompt %.1f ms, %.0f MiB of VRAM\n", "mtp",
