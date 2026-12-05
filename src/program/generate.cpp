@@ -282,6 +282,7 @@ struct Options {
     std::string dflash2, dflash2_vocab;
     int dflash2_t = 0;
     bool dflash2_bf16 = false;   ///< --dflash2-weights bf16: the drafter's projections in the checkpoint's BF16
+    std::string draft_log;       ///< --draft-log FILE: one line per decode window (the CLI's decode)
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
     double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)
@@ -427,6 +428,8 @@ void usage() {
                  "  --dflash2 DIR        draft with the DFlash 2 block drafter in DIR (config.json, model.safetensors)\n"
                  "                       instead of the MTP; its head scores --mtp DIR's draft_vocab.bin (--dflash2-vocab\n"
                  "                       FILE).  The window is the cost-aware one, at most --spec rows (--dflash2-t N fixes it)\n"
+                 "  --draft-log FILE     one line per decode window: W pos T accepted lookup | drafts | target tokens |\n"
+                 "                       the drafter's chances (the CLI's decode)\n"
                  "  --dflash2-weights q8|bf16  the drafter's projections rounded to Q8_0 (default) or in the checkpoint's\n"
                  "                       BF16 with unrounded activations (about twice the VRAM)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
@@ -1267,6 +1270,7 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2") o.dflash2 = next("--dflash2");
         else if (a == "--dflash2-vocab") o.dflash2_vocab = next("--dflash2-vocab");
         else if (a == "--dflash2-t") o.dflash2_t = std::max(0, std::atoi(next("--dflash2-t")));
+        else if (a == "--draft-log") o.draft_log = next("--draft-log");
         else if (a == "--dflash2-weights") {
             const std::string v = next("--dflash2-weights");
             if (v != "q8" && v != "bf16") {
@@ -5888,6 +5892,10 @@ int main(int argc, char** argv) {
         std::vector<double> df_q(32, 0.0);
         int df_n = 0;
         double df_ms = 0;
+        FILE* draft_log = o.draft_log.empty() ? nullptr : std::fopen(o.draft_log.c_str(), "w");
+        struct LogCloser { FILE*& f; ~LogCloser() { if (f) std::fclose(f); } } draft_log_closer{draft_log};
+        if (!o.draft_log.empty() && draft_log == nullptr)
+            std::fprintf(stderr, "mantissa generate: cannot write --draft-log %s\n", o.draft_log.c_str());
         while ((int64_t) produced.size() < o.max_new) {
             const Clock::time_point t0 = Clock::now();
             int T = S_mtp;
@@ -5982,6 +5990,15 @@ int main(int argc, char** argv) {
             drafts_ok += a;
             ++accepted_hist[(size_t) a];
             if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
+            if (draft_log != nullptr) {   // --draft-log: W pos T a lookup | drafts | target's tokens | chances
+                std::fprintf(draft_log, "W %lld %d %d %d |", (long long) p, T, a, from_sfx ? 1 : 0);
+                for (int i = 1; i < T; ++i) std::fprintf(draft_log, " %d", (int) window[(size_t) i]);
+                std::fprintf(draft_log, " |");
+                for (int i = 0; i < T; ++i) std::fprintf(draft_log, " %d", (int) outv[(size_t) i]);
+                std::fprintf(draft_log, " |");
+                for (int i = 0; i + 1 < T && use_df && !from_sfx; ++i) std::fprintf(draft_log, " %.4f", (double) df_conf[(size_t) i]);
+                std::fprintf(draft_log, "\n");
+            }
             bool eos = false;
             const size_t produced0 = produced.size();
             for (int i = 0; i <= a && (int64_t) produced.size() < o.max_new && !eos; ++i) {
