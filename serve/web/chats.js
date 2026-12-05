@@ -535,8 +535,9 @@ export async function answer(resumeJob = null) {
     else if (keep) {
       m.error = `The connection to the answer was lost (${e.message || e}). Come back to this page or reload it to take ` +
                 "the answer up again - it runs to its end on the server, which keeps it for a day.";
-      toast("error", "Connection lost", m.error, 6000);
-    } else { m.error = e.message || String(e); toast("error", "The request failed", m.error, 6000); }
+      if (chat !== S.current) toast("error", "Connection lost", m.error, 6000);
+    } else { m.error = e.message || String(e); if (chat !== S.current) toast("error", "The request failed", m.error, 6000); }
+    // (a toast only for a chat not on screen: the open one shows the error under its answer, with Try again)
     if (m.error && m.time) m.errorAfter = Math.round((Date.now() - m.time) / 100) / 10;   // (the error's "after 2.9 s")
   }
   if (S.hint && !S.reload) S.hint = "";
