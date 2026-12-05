@@ -46,5 +46,7 @@ Qwen4-35B-A3B on smaller cards:
 - **The engine on a small card:** the server's prompt chunk is halved until its buffers fit the free VRAM (the start
   failed before); with no expert cache the adaptive tier stays off (it crashed) and the prompt path no longer asks
   for 1.5 GiB. When the weights do not fit, the message says how much VRAM was free.
+  After a prompt that ran out of VRAM the next conversation no longer stops the engine (CUDA's error from the failed
+  allocation was left set; the engine's exit then hung, 34 minutes in a field test).
 - **`tools/tier_bench.py`** measures the 8 and 6 GB rows (or any other) on one 8 GB card (`MANTISSA_BALLAST_MIB` holds the rest
   of the VRAM), and with `--ram-gib 16` in a 16 GB PC.

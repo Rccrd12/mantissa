@@ -4648,6 +4648,7 @@ int main(int argc, char** argv) {
                         e = rerr;
                         return false;
                     }
+                    cudaGetLastError();   // (the failed cudaMalloc's error, else the next launch's check reads it)
                     want = std::max<int64_t>(kMinPromptChunk, want / 2);
                     chunk_cap = std::min(chunk_cap, want);
                     slots = lend_slots(want);
@@ -4772,7 +4773,11 @@ int main(int argc, char** argv) {
             }
             if (read_failed) {
                 // The expert cache is whole again (the lent slots hold their experts), and the next request reads
-                // its prompt with a smaller chunk: the memory this request wanted is not there.
+                // its prompt with a smaller chunk: the memory this request wanted is not there.  A failed cudaMalloc
+                // leaves its error as CUDA's last one (not sticky: the context is fine); cleared here, or the next
+                // launch's own check (cudaGetLastError) read it and stopped the engine - kv_stream's reset at the
+                // next conversation did, and the exit hung with the CPU pool's threads still running.
+                if (strata::prefill::is_allocation_failure(err)) cudaGetLastError();
                 std::string rerr;
                 if (!refill(rerr)) std::fprintf(stderr, "mantissa serve: the lent slots could not be refilled: %s\n", rerr.c_str());
                 if (strata::prefill::is_allocation_failure(err)) {
