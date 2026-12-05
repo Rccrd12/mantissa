@@ -380,7 +380,7 @@ export async function answer(resumeJob = null) {
   let m;
   if (resumeJob) {
     m = messages[messages.length - 1];
-    Object.assign(m, {text: "", reasoning: "", tools: [], error: undefined, meta: undefined, speed: undefined, stopped: undefined});
+    Object.assign(m, {text: "", reasoning: "", tools: [], error: undefined, meta: undefined, speed: undefined, stopped: undefined, _n: undefined, _t0: undefined});
   } else {
     m = {id: uid(), role: "assistant", text: "", reasoning: "", time: Date.now()};
     messages.push(m);
@@ -458,6 +458,10 @@ export async function answer(resumeJob = null) {
         if (j.strata_mcp) { onTool(m, j.strata_mcp); emit(); }
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
+        if (d.reasoning_content || d.content) {               // (the line under the answer being written: its tokens so far)
+          m._n = (m._n || 0) + 1;
+          if (!m._t0) m._t0 = performance.now();
+        }
         if (d.reasoning_content) {
           if (!firstAt) firstAt = performance.now();
           if (!thinkStart) thinkStart = performance.now();
@@ -538,6 +542,7 @@ export async function answer(resumeJob = null) {
   for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
   const secs = firstAt ? (performance.now() - firstAt) / 1000 : 0;
   m.meta = answerMeta(m, n, secs);
+  delete m._n; delete m._t0;
   m.speed = n ? speedOf(m, n, secs, usage, !resumeJob) : undefined;
   if (keep) m.lost = true;                         // (pending and its id stay: resumePending(true) takes it up later)
   else { delete m.pending; delete m.job; delete m.lost; }

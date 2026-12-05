@@ -227,6 +227,12 @@
 .msg-speed.below .speed-details { bottom: auto; top: calc(100% + 6px); }
 .msg-speed:hover .speed-details, .msg-speed:focus-visible .speed-details { opacity: 1; visibility: visible; }
 @media (hover: none) { .msg-speed:focus .speed-details { opacity: 1; visibility: visible; } }   /* (a tap, on a phone) */
+/* the answer being written, as Lumo: "698 tokens · 44 tok/s" on a line under its text, a glowing dot before it */
+.reply-speed { display: flex; align-items: center; gap: 7px; margin-top: 6px; font-size: var(--st-fs-sm); color: var(--st-ink-muted);
+               white-space: nowrap; user-select: none; }
+.reply-speed[hidden] { display: none; }
+.reply-speed.live::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--st-accent);
+                            box-shadow: 0 0 6px var(--st-accent); }
 .speed-row { display: flex; justify-content: space-between; gap: 24px; line-height: 24px; }
 .speed-row > span:first-child { color: var(--st-ink-muted); }
 .speed-rule { height: 1px; margin: 5px 0; background: var(--st-hair); }

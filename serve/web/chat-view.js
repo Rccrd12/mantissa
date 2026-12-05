@@ -216,6 +216,10 @@ class Answer extends Component {
       patchHtml(body, answerHtml(m, streaming));
     }
     body.classList.toggle("is-streaming", streaming && !!m.text);
+    // as Lumo: "698 tokens · 44 tok/s" under the answer being written, a glowing dot before it
+    const lv = streaming && !m.error ? liveSpeed(m) : null, line = this.liveEl;
+    line.hidden = !lv;
+    if (lv && line.lastChild.textContent !== lv) line.lastChild.textContent = lv;
     const acts = this.acts;
     // (a stop stays in sight, and so does the tool rounds' limit; the numbers go on the bar, their details on hover)
     acts.querySelector(".answer__meta").textContent = streaming ? "" :
@@ -246,6 +250,7 @@ class Answer extends Component {
         <summary><span class="think__title"></span><${Icon} name="chevron" sm cls="chev"/></summary>
         <div class="think__body"></div></details>
       <div class="answer__body prose" ref=${(e) => { this.body = e; }}></div>
+      <div class="reply-speed live num" hidden ref=${(e) => { this.liveEl = e; }}><span></span></div>
       <div class="answer__actions" ref=${(e) => { this.acts = e; }}>
         <button type="button" class="icon-btn icon-btn--sm" data-a="copy" aria-label="Copy the answer" title="Copy" onClick=${this.copy}><${Icon} name="copy" sm/></button>
         <button type="button" class="icon-btn icon-btn--sm" data-a="regen" aria-label="Write this answer again" title="Regenerate" onClick=${regenerate}><${Icon} name="refresh" sm/></button>
@@ -268,6 +273,16 @@ const tokensText = (n) => `${fmt(Math.round(n))} tokens`;
 function rateText(sp) {
   const r = sp.rate || (sp.secs >= 0.5 && sp.tokens >= 2 ? sp.tokens / sp.secs : null);
   return r ? `${fmt(r, r < 10 ? 1 : 0)} tok/s` : null;
+}
+// the answer being written: its tokens so far (the engine's count when it is the one answer running, else the stream's)
+// and how fast - the engine's live rate, else the tokens over the time since the first; null before the first token
+function liveSpeed(m) {
+  const live = (S.metrics && S.metrics.live) || {}, one = live.state === "generating" && (live.active || 1) === 1;
+  const n = one && live.generated ? Math.max(live.generated, m._n || 0) : m._n;
+  if (!n) return null;
+  const secs = m._t0 ? (performance.now() - m._t0) / 1000 : 0;
+  const rate = rateText({tokens: n, secs, rate: one ? live.tok_s : null});
+  return rate ? `${tokensText(n)} · ${rate}` : tokensText(n);
 }
 // what the bar shows ("698 tokens · 44 tok/s") and the rows of its details: the reasoning and the answer, the speed;
 // then the question read and the whole turn's time, under a rule. An answer saved before keeps its old line.
