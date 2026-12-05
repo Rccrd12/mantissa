@@ -71,7 +71,12 @@ def fetch(dir_: Path) -> None:
 
 
 def chat_ids(tok, text):
-    return tok.encode(f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    # Qwen4-35B-A3B's own template with thinking off (serve/fixtures/qwen4_35b/chat_template.jinja, as the server
+    # renders reasoning_effort "none"): a system turn naming the effort, then an empty think block with no newlines.
+    # (Rounds 1-4 used Qwen3's "<think>\n\n</think>\n\n" without the system turn: Qwen4 then answered in reasoning
+    # prose instead of code, and the drafters were measured on that prose.)
+    return tok.encode("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+                      f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think></think>",
                       parse_special=True)
 
 

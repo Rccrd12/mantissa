@@ -1670,6 +1670,13 @@ int main(int argc, char** argv) {
     // link (the copy kernel, since 0.1.14), so on a slower link it must shrink or the window waits for it.  The
     // real H2D bandwidth is probed once; from 20 GB/s up (x16 PCIe 4/5) the measured default stays.  The canonical
     // pack's 0.2 was never measured against the link, so it is left alone.  `--calibrate` measures it outright.
+    if (o.pcie_frac < 0.0 && !o.dflash2.empty()) {
+        // --dflash2's windows run 5-8 rows: on Riccardo's RTX 5070 Laptop (round 5, the async prompt) reading a share
+        // of the missed experts over PCIe cost more than computing them all on the CPU (62.0 -> 79.4 tok/s with
+        // --pcie-frac 0; the rings' wait 30.6 -> 17.5 ms a window).  --pcie-frac sets it as before.
+        o.pcie_frac = 0.0;
+        std::fprintf(stderr, "mantissa generate: --dflash2: pcie_frac 0 (every missed expert on the CPU; --pcie-frac sets it)\n");
+    }
     if (o.pcie_frac < 0.0) {
         const double base = native_pack ? 0.55 : 0.2;
         const double bw = native_pack ? probe_pcie_h2d_gbps() : -1.0;
