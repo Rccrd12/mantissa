@@ -19,7 +19,7 @@ the per-layer n-gram table (11.5 GB, IQ4_NL), which is the same file in all eigh
 first file. The setup asks which one and recommends the largest whose experts leave about 13 GiB of the RAM free with an
 8 GB GPU; a GPU with more VRAM caches more experts there (its VRAM less ~3.3 GiB for the engine and ~1.2 GiB for the
 desktop), which the RAM no longer holds, and a smaller one fewer (8 GB + 32 GB: UD-Q4_K_S; 6 GB + 32 GB: UD-IQ4_XS;
-4 GB + 32 GB: UD-Q3_K_XL; 16 GB + 32 GB: UD-Q4_K_XL; 24 GB of RAM or less: UD-IQ3_XXS); `--qwen-quant` (or `--model`) names one without asking.
+16 GB + 32 GB: UD-Q4_K_XL; 24 GB of RAM or less: UD-IQ3_XXS); `--qwen-quant` (or `--model`) names one without asking.
 
 | `--qwen-quant` | Files | Download | Experts in RAM |
 | --- | --- | ---: | ---: |
@@ -33,14 +33,16 @@ desktop), which the RAM no longer holds, and a smaller one fewer (8 GB + 32 GB: 
 | `qwen4-35b-q4_k_xl` | UD-Q4_K_XL: Q4_K / Q5_K experts, Q5_K / Q6_K down | 36.2 GB | 19.9 GiB |
 
 All run on NVIDIA from Volta (V100) on, Linux and Windows, made for one 8 GB GPU; with it, the RAM they need is about
-the experts plus 13 GiB. The tensor types of every file, layer by layer, are in
+the experts plus 13 GiB. 6 GB GPUs work too (measured on 8 GB acting as 6, UD-Q4_K_S: decode 41-48 tok/s against
+54-59, prompts ~800 tok/s against ~1,150-1,600). On 4 GB none starts, whatever the quant: the engine's own weights
+take the VRAM; the setup stops there and points to Inkling 2 Mini, which runs on 4 GB. The tensor types of every file, layer by layer, are in
 [bench/qwen4-quants.md](../bench/qwen4-quants.md).
 
 - **Experts:** 40 layers of 256, 8 a token. They sit in RAM (18 GiB in UD-Q4_K_S); the ones a conversation uses most stay in VRAM,
   and the rest are computed on the CPU or copied over PCIe, as the engine measures at start.
 - **Drafting:** the model's own MTP block, built by the setup from the GGUF (`tools/mtp_from_gguf.py`, its experts
   requantized to 2 bits). Every draft is checked by the model, so the answer is the same with or without it.
-- **Context:** 16K to 256K; 64K by default. The KV cache is INT8, and past a few percent of the VRAM it streams from
+- **Context:** 16K to 256K; by default 32K up to 6 GB of VRAM, 64K for 8-12 GB, 128K from 16 GB. The KV cache is INT8, and past a few percent of the VRAM it streams from
   pinned RAM.
 - **Pictures:** the model's vision tower (`mmproj-F16.gguf`, 0.9 GB), read by `mantissa-vision` on the GPU only while a
   picture is encoded.
