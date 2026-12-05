@@ -358,6 +358,17 @@ class Tiers(unittest.TestCase):
         self.assertEqual(mantissa.qwen4_vram_gib([{"vram_gb": 8.0}, {"vram_gb": 6.0}]), 14.0)
         self.assertEqual(mantissa.qwen4_vram_gib([{"vram_gb": 64.0, "unified_memory": True}]), 0.0)
 
+    def test_ballast(self):
+        """MANTISSA_BALLAST_MIB (a test: the engine holds that much VRAM) counts as a smaller card, from --env or the
+        environment."""
+        a = type("A", (), dict(env=["MANTISSA_BALLAST_MIB=2048"]))()
+        self.assertEqual(mantissa.ballast_gib(a), 2.0)
+        with patch.dict(os.environ, {"MANTISSA_BALLAST_MIB": "4096"}):
+            self.assertEqual(mantissa.ballast_gib(type("A", (), dict(env=[]))()), 4.0)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MANTISSA_BALLAST_MIB", None)
+            self.assertEqual(mantissa.ballast_gib(type("A", (), dict(env=[]))()), 0.0)
+
     def test_small_gpu(self):
         a = type("A", (), dict(yes=True, allow_small_gpu=False))()
         with patch.object(mantissa, "warn"), patch.object(mantissa, "ok"):

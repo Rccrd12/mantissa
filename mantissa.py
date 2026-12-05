@@ -527,6 +527,18 @@ def qwen4_vram_gib(gpus: list) -> float:
     return sum(float(g.get("vram_gb") or 0) for g in gpus)
 
 
+def ballast_gib(a) -> float:
+    """GiB of VRAM a test takes away (MANTISSA_BALLAST_MIB: the engine holds it from the start, so an 8 GB card acts as a
+    6 or 4 GB one): from --env, else the environment.  The tiers go by what is left."""
+    v = parse_env(getattr(a, "env", None) or []).get(N.read_as("MANTISSA_BALLAST_MIB"))
+    if v is None:
+        v = os.environ.get("MANTISSA_BALLAST_MIB")
+    try:
+        return max(0.0, float(v) / 1024.0) if v else 0.0
+    except ValueError:
+        return 0.0
+
+
 def check_small_gpu(a, vram_gib: float) -> None:
     """A card under QWEN4_MIN_VRAM_GIB: said before anything is built or downloaded, and the setup stops unless the
     user goes on (--allow-small-gpu, or "y" when asked; --yes alone stops: going on is not the recommended answer)."""
@@ -2105,7 +2117,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     cfg_path = ROOT / f"{Q.config_stem('qwen', quant)}.json"
     old = read_json(cfg_path)
     profile = pack / "expert-profile.bin"
-    tier = tier or qwen4_tier(qwen4_vram_gib(pc["gpus"]))
+    tier = tier or qwen4_tier(max(0.0, qwen4_vram_gib(pc["gpus"]) - ballast_gib(a)))
     # the Qwen path: the pack, the model file for its native weights and its n-gram table, decode windows of 2 tokens
     # (the MTP drafter where it measures faster - qwen_draft_calibration), prompts in chunks of 2048, the expert cache
     # sized from the free VRAM, the table read unbuffered, the experts all in RAM when they fit; the KV cache as
@@ -2147,7 +2159,10 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    # (a test's MANTISSA_BALLAST_MIB lasts only as long as the setup that set it: a setup again without it gives the
+    #  card its VRAM back)
+    env = {k: v for k, v in (old.get("env") or {}).items() if k != N.read_as("MANTISSA_BALLAST_MIB")}
+    env = {**env, **parse_env(a.env)}
     if env:
         cfg["env"] = env
     if a.host:
@@ -2322,8 +2337,12 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     if vram + total < m["memory_gb"]:
         warn(f"{vram:.0f} GB of VRAM and {total:.0f} GB of RAM: below the ~{m['memory_gb']:.0f} GB that hold all of its "
              "experts - the engine reads the others from the SSD when they are routed (slower)")
-    tier = qwen4_tier(qwen4_vram_gib(pc["gpus"]))
-    check_small_gpu(a, qwen4_vram_gib(pc["gpus"]))
+    card_gib = qwen4_vram_gib(pc["gpus"])
+    if card_gib > 0 and ballast_gib(a) > 0:            # (a test: the card as the smaller one it acts as)
+        card_gib = max(0.5, card_gib - ballast_gib(a))
+        ok(f"MANTISSA_BALLAST_MIB: set up as a {card_gib:.1f} GB card")
+    tier = qwen4_tier(card_gib)
+    check_small_gpu(a, card_gib)
     step(2, "your choices")                            # 2
     ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - unsloth's GGUF of Qwen4-35B-A3B "
        "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)")

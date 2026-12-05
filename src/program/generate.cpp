@@ -1703,10 +1703,32 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
         return 1;
     }
+    // MANTISSA_BALLAST_MIB (tests): that much of CUDA0's VRAM taken before anything loads and kept for the run, so a
+    // bigger card acts as a smaller one (an 8 GB laptop with 2400 as a ~6 GB card, 4200 as a 4 GB one) - the expert
+    // cache, the prompt chunk and the KV choice then size themselves as on that card.  Written once, so that under
+    // WDDM it is resident and counted (an allocation is not, until it is touched).  The same as mantissa-ik2's
+    // IK2_BALLAST_MIB.
+    if (const char* bm = std::getenv("MANTISSA_BALLAST_MIB"); bm != nullptr && std::atoll(bm) > 0) {
+        void* ballast = nullptr;
+        const size_t bb = (size_t) std::atoll(bm) << 20;
+        if (cudaMalloc(&ballast, bb) != cudaSuccess || cudaMemset(ballast, 0, bb) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            std::fprintf(stderr, "mantissa generate: MANTISSA_BALLAST_MIB=%s: not that much VRAM free\n", bm);
+            return 1;
+        }
+        size_t fb = 0, tb = 0;
+        cudaMemGetInfo(&fb, &tb);
+        std::fprintf(stderr, "mantissa generate: MANTISSA_BALLAST_MIB: %s MiB of CUDA0 taken for the run, %lld MiB "
+                             "left free\n", bm, (long long) (fb >> 20));
+    }
     void* arena = nullptr;
     if (cudaMalloc(&arena, pool_bytes) != cudaSuccess) {
-        std::fprintf(stderr, "mantissa generate: cudaMalloc(%llu) for the weight arena failed\n",
-                     (unsigned long long) pool_bytes);
+        size_t fb = 0, tb = 0;
+        cudaMemGetInfo(&fb, &tb);
+        std::fprintf(stderr, "mantissa generate: cudaMalloc(%llu) for the weight arena failed (%lld MiB of VRAM free): "
+                             "this GPU has too little VRAM for the model's dense weights - close the programs using "
+                             "it, or use a GPU with more VRAM\n",
+                     (unsigned long long) pool_bytes, (long long) (fb >> 20));
         return 1;
     }
     strata::core::WeightTable wt;
@@ -3528,6 +3550,26 @@ int main(int argc, char** argv) {
                          (long long) (xcache.slots() - lend_first), (double) borrow_bytes / 1073741824.0);
         else
             std::fprintf(stderr, "mantissa serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
+        // Buffers of its own on a card the cache already filled to its reserve (a small card: few slots or none - a
+        // 4 GB one with Qwen4 has ~0.5 GiB free here): a 2048-token chunk wants ~1.5 GiB, and the first request then
+        // failed out of memory and only the next one ran with half the chunk (chunk_cap).  So the chunk is halved
+        // here, before init, until its buffers leave kOwnFloor of VRAM free (cuBLAS's state and the first windows'
+        // buffers still come after them).  A card with the room keeps its chunk.
+        if (borrow == nullptr && !multi_gpu && o.prefill_chunk > 256) {
+            constexpr int64_t kOwnFloor = 448ll << 20;   // (~192 MiB of cuBLAS and staging state + the 256 MiB floor)
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                const int64_t was = o.prefill_chunk;
+                while (o.prefill_chunk > 256 &&
+                       (int64_t) strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk) + kOwnFloor > (int64_t) free_b)
+                    o.prefill_chunk /= 2;
+                if (o.prefill_chunk < 256) o.prefill_chunk = 256;
+                if (o.prefill_chunk != was)
+                    std::fprintf(stderr, "mantissa serve: prompt chunk %lld -> %lld tokens: %lld MiB of VRAM free for the "
+                                         "prompt path's own buffers\n", (long long) was, (long long) o.prefill_chunk,
+                                 (long long) (free_b >> 20));
+            }
+        }
         // layer split across GPUs: a prompt path per stage, each handing its chunk's rows to the next
         for (size_t i = 0; i < stages.size(); ++i) {
             GpuStage& st = *stages[i];
@@ -3539,7 +3581,9 @@ int main(int argc, char** argv) {
             }
         }
         if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
-        if (!sp.init(wt, g, ss, srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes)) {
+        // (no expert cache - a card that holds only the fixed weights: none handed over, as the generate path does)
+        if (!sp.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr, host_res.empty() ? nullptr : host_res.data(),
+                     o.prefill_chunk, main_cs, err, borrow, borrow_bytes)) {
             std::fprintf(stderr, "mantissa serve: %s\n", err.c_str());
             if (err.find("fit") != std::string::npos)   // #85: say what frees VRAM
                 std::fprintf(stderr, "mantissa serve: the GPU has too little free VRAM for the prompt path: turn images "
@@ -3780,7 +3824,10 @@ int main(int argc, char** argv) {
         }
         drive.d.plan = ver.plan_sink();
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        // (no residency table - no expert cache, a card that holds only the fixed weights: nothing to adapt, and
+        //  adapt() would read host_res, which is empty)
+        if (o.adapt_every > 0 && o.adapt_swaps > 0 && !host_res.empty())
+            drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         cudaStream_t adapt_stream = nullptr;
         if (cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking) != cudaSuccess) {
             std::fprintf(stderr, "mantissa serve: cannot create the refill stream\n");
@@ -5615,7 +5662,10 @@ int main(int argc, char** argv) {
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
         const int64_t pcie0 = drive.d.pcie_experts;
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        // (no residency table - no expert cache, a card that holds only the fixed weights: nothing to adapt, and
+        //  adapt() would read host_res, which is empty)
+        if (o.adapt_every > 0 && o.adapt_swaps > 0 && !host_res.empty())
+            drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         int64_t swaps_total = 0;
         double ms_adapt = 0;
         cudaStream_t adapt_stream = nullptr;
