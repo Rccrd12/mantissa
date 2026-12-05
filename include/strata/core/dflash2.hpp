@@ -121,6 +121,7 @@ private:
     float *x_ = nullptr, *xn_ = nullptr, *bh_ = nullptr, *tmp_ = nullptr, *dyn_ = nullptr;
     float *q_ = nullptr, *qo_ = nullptr, *ao_ = nullptr, *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *selh_ = nullptr;
     float* logits_ = nullptr;
+    float* att_ = nullptr;   // window_attn's partials
     int32_t* cand_ids_ = nullptr;
     float* cand_lp_ = nullptr;
     int32_t *tok_ = nullptr, *ids_ = nullptr;

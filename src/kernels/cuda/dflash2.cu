@@ -69,25 +69,39 @@ __global__ void qk_prepare_kernel(const float* __restrict__ q, const float* __re
     }
 }
 
-// block (row t, query head h), 128 threads: the scores in shared memory (a warp a key), softmax, then each thread its dim
-__global__ void window_attn_kernel(const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
-                                   int64_t pos0, int T, int nh, int nkv, int64_t window, int64_t cap, bool causal,
-                                   float* __restrict__ out, const int32_t* __restrict__ pos_dev) {
-    if (pos_dev != nullptr) pos0 += *pos_dev;
-    extern __shared__ float sc[];
+// Split over the window (flash-decoding): block (row t, query head h, split sp) scores keys [sp * kSplit, +kSplit) of
+// the row's range, a warp a key, then keeps its max, its sum of exponentials and its weighted values; the combine below
+// merges the splits.  128 threads, one a dim.
+constexpr int kSplit = 256;
+constexpr int kPart = HD + 2;   // a split's partial: m, z, then HD weighted values
+
+__global__ void window_attn_part_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
+                                        const __half* __restrict__ vc, int64_t pos0, int T, int nh, int nkv,
+                                        int64_t window, int64_t cap, bool causal, float* __restrict__ part,
+                                        const int32_t* __restrict__ pos_dev) {
+    __shared__ float sc[kSplit];
     __shared__ float red[4];
-    const int t = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (pos_dev != nullptr) pos0 += *pos_dev;
+    const int t = blockIdx.x, h = blockIdx.y, sp = blockIdx.z, S = gridDim.z;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int kh = h / (nh / nkv);
     const int64_t hi = causal ? pos0 + t + 1 : pos0 + T;
     const int64_t lo = max((int64_t) 0, pos0 + t - window + 1);
-    const int n = (int) (hi - lo);
+    const int64_t c0 = lo + (int64_t) sp * kSplit;
+    const int n = (int) max((int64_t) 0, min((int64_t) kSplit, hi - c0));
+    float* out = part + (((size_t) t * nh + h) * S + sp) * kPart;
+    if (n == 0) {
+        if (tid == 0) { out[0] = -INFINITY; out[1] = 0.0f; }
+        out[2 + tid] = 0.0f;
+        return;
+    }
     const float* qr = q + ((size_t) t * nh + h) * HD;
     float qv[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) qv[i] = qr[lane * 4 + i];
     const float scale = rsqrtf((float) HD);
     for (int c = warp; c < n; c += 4) {
-        const int64_t cell = (lo + c) % cap;
+        const int64_t cell = (c0 + c) % cap;
         const __half* kr = kc + ((size_t) cell * nkv + kh) * HD + lane * 4;
         const float2 k01 = __half22float2(*(const __half2*) kr), k23 = __half22float2(*(const __half2*) (kr + 2));
         float s = qv[0] * k01.x + qv[1] * k01.y + qv[2] * k23.x + qv[3] * k23.y;
@@ -114,10 +128,27 @@ __global__ void window_attn_kernel(const float* __restrict__ q, const __half* __
     z = red[0] + red[1] + red[2] + red[3];
     float acc = 0.0f;
     for (int c = 0; c < n; ++c) {
-        const int64_t cell = (lo + c) % cap;
+        const int64_t cell = (c0 + c) % cap;
         acc += sc[c] * __half2float(vc[((size_t) cell * nkv + kh) * HD + tid]);
     }
-    out[((size_t) t * nh + h) * HD + tid] = acc / z;
+    if (tid == 0) { out[0] = m; out[1] = z; }
+    out[2 + tid] = acc;
+}
+
+__global__ void window_attn_combine_kernel(const float* __restrict__ part, int nh, int S, float* __restrict__ out) {
+    const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    const float* p = part + ((size_t) t * nh + h) * S * kPart;
+    float M = -INFINITY;
+    for (int s = 0; s < S; ++s) M = fmaxf(M, p[(size_t) s * kPart]);
+    float Z = 0.0f, acc = 0.0f;
+    for (int s = 0; s < S; ++s) {
+        const float ms = p[(size_t) s * kPart];
+        if (ms == -INFINITY) continue;
+        const float w = __expf(ms - M);
+        Z += p[(size_t) s * kPart + 1] * w;
+        acc += p[(size_t) s * kPart + 2 + d] * w;
+    }
+    out[((size_t) t * nh + h) * HD + d] = Z > 0.0f ? acc / Z : 0.0f;
 }
 
 __global__ void dyn_conv2_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int64_t ld_dyn,
@@ -275,14 +306,21 @@ void qk_prepare(const float* q, const float* k, const float* v, const float* q_n
     check("qk_prepare");
 }
 
+int64_t window_attn_scratch_floats(int T, int nh, int64_t window) {
+    const int S = (int) ((window + T + kSplit - 1) / kSplit);
+    return (int64_t) T * nh * S * kPart;
+}
+
 void window_attn(const float* q, const uint16_t* kc, const uint16_t* vc, int64_t pos0, int T, int nh, int nkv,
-                 int64_t window, int64_t cap, bool causal, float* out, void* stream, const int32_t* pos_dev) {
+                 int64_t window, int64_t cap, bool causal, float* out, float* scratch, void* stream,
+                 const int32_t* pos_dev) {
     if (T <= 0) return;
-    const size_t shm = (size_t) (window + T) * sizeof(float);
-    if (shm > 48 * 1024) cudaFuncSetAttribute(window_attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shm);
-    window_attn_kernel<<<dim3((unsigned) T, (unsigned) nh), HD, shm, (cudaStream_t) stream>>>(
-        q, (const __half*) kc, (const __half*) vc, pos0, T, nh, nkv, window, cap, causal, out, pos_dev);
+    const int S = (int) ((window + T + kSplit - 1) / kSplit);
+    window_attn_part_kernel<<<dim3((unsigned) T, (unsigned) nh, (unsigned) S), HD, 0, (cudaStream_t) stream>>>(
+        q, (const __half*) kc, (const __half*) vc, pos0, T, nh, nkv, window, cap, causal, scratch, pos_dev);
     check("window_attn");
+    window_attn_combine_kernel<<<dim3((unsigned) T, (unsigned) nh), HD, 0, (cudaStream_t) stream>>>(scratch, nh, S, out);
+    check("window_attn combine");
 }
 
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,

@@ -462,6 +462,7 @@ bool Dflash2Drafter::load(const std::string& dir, const ModelGeometry& g, const 
     u_ = (float*) dev((size_t) kRows * c_.ff * 4, ok);
     h_ = (float*) dev((size_t) kRows * c_.ff * 4, ok);
     selh_ = (float*) dev((size_t) kRows * c_.rank * 4, ok);
+    att_ = (float*) dev((size_t) strata::kernels::dflash2::window_attn_scratch_floats(kRows, c_.n_head, c_.window) * 4, ok);
     logits_ = (float*) dev((size_t) kRows * n_cols_ * 4, ok);
     cand_ids_ = (int32_t*) dev((size_t) kRows * c_.top_k * 4, ok);
     cand_lp_ = (float*) dev((size_t) kRows * c_.top_k * 4, ok);
@@ -578,7 +579,7 @@ void Dflash2Drafter::forward(cudaStream_t s) {
         k::dflash2::qk_prepare(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, c_.theta, 0, B, c_.n_head, c_.n_kv, qo_,
                                ring_k_[(size_t) l], ring_v_[(size_t) l], cap_, s, pos_);
         k::dflash2::window_attn(qo_, ring_k_[(size_t) l], ring_v_[(size_t) l], 0, B, c_.n_head, c_.n_kv, c_.window, cap_,
-                                c_.causal, ao_, s, pos_);
+                                c_.causal, ao_, att_, s, pos_);
         gemm(D.o, ao_, tmp_, B, s);
         k::dflash2::dyn_conv2(tmp_, dyn_ + 2 * groups, 4 * groups, D.base_a + 2 * N, bh_, B, N, c_.conv_group, s);
         k::add_inplace(x_, bh_, (int64_t) B * N, s);

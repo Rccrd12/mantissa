@@ -39,6 +39,10 @@ namespace strata::core {
 class NativeHead;
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
+/// The CPU's idle time in a verify window (MANTISSA_CPU_WARM=1): while it waits for the GPU to reach `layer`, it reads
+/// ahead the RAM copies of the experts the last window routed there (`ids`, n of them), `budget` bytes a call from the
+/// logical offset `off` over them; returns the next offset, or SIZE_MAX when it has read them all.
+using WarmFn = size_t (*)(void* user, int64_t layer, const int32_t* ids, int n, size_t off, size_t budget);
 using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
                              int64_t layer);
 
@@ -112,6 +116,7 @@ public:
         if (next_) next_->set_dflash2_taps(taps, ld, targets);
     }
     cudaStream_t stream() const { return cs_; }
+    void set_warm(WarmFn fn, void* user) { warm_fn_ = fn; warm_user_ = user; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
 
@@ -136,7 +141,7 @@ public:
     GpuPlanSink* plan_sink() { return &sink_; }
     /// Plan v0.3 P6: split the window into two token groups and pipeline the CPU experts of one with the GPU work
     /// of the other (default on).  Set before the first `run`.
-    void set_split(bool on) { split_ = on; }
+    void set_split(bool on, int min_t = 2) { split_ = on; split_min_t_ = min_t < 2 ? 2 : min_t; }
     /// Plan v0.3 P6: how the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
     /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
@@ -169,6 +174,11 @@ private:
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;
     Verifier* next_ = nullptr;
+    WarmFn warm_fn_ = nullptr;          ///< set_warm
+    void* warm_user_ = nullptr;
+    std::vector<int32_t> warm_ids_;     ///< per layer: the last window's distinct routed experts (kWarmMax a layer)
+    std::vector<int> warm_n_;
+    static constexpr int kWarmMax = 64;
     float* df_taps_ = nullptr;          ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_targets_;
@@ -226,6 +236,7 @@ private:
     static void publish_plan(void* ctx);
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
+    int split_min_t_ = 2;  // windows of fewer rows are not split (--spec-split-min)
     int groups_[9] = {};
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
 

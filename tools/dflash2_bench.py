@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import statistics
 import subprocess
@@ -89,9 +90,12 @@ def grab(pat, text, conv=str):
     return conv(m.group(1)) if m else None
 
 
+ENV = dict(os.environ)
+
+
 def run(cmd, log: Path):
     t = time.time()
-    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", env=ENV)
     log.write_text("CMD " + " ".join(cmd) + "\n\nSTDOUT\n" + p.stdout + "\n\nSTDERR\n" + p.stderr, encoding="utf-8")
     out = p.stdout
     r = {"rc": p.returncode, "wall_s": round(time.time() - t, 1)}
@@ -139,8 +143,12 @@ def main():
     ap.add_argument("--prompts", default="code,math,chat")
     ap.add_argument("--cycles", type=int, default=1)
     ap.add_argument("--out", default="dflash2_round")
+    ap.add_argument("--env", action="append", default=[], help="NAME=VALUE for every run (e.g. MANTISSA_CPU_WARM=1)")
     ap.add_argument("--extra", default="", help="more CLI args for every run, split on spaces (e.g. '--pcie-frac 0.7')")
     a = ap.parse_args()
+    for kv in a.env:
+        k, _, v = kv.partition("=")
+        ENV[k] = v
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     fetch(Path(a.dflash2))
