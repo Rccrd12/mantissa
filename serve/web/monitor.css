@@ -5,6 +5,8 @@
    Semantic colours: reading a prompt (prefill) blue, writing (decode) coral, the cache green. */
 
 .mon__scroll { flex: 1; min-height: 0; overflow-y: auto; }
+/* the cache's green as a fill under white figures: the ok green a step darker */
+.mon { --mon-cache: color-mix(in srgb, var(--st-ok) 78%, #000); }
 .mon__page { max-width: 1120px; margin: 0 auto; padding: 28px 32px 56px; display: flex; flex-direction: column; gap: 16px;
              container-type: inline-size; container-name: page; }
 .mon > .chat-head:not(.chat-head--float) + .mon__scroll .mon__page { padding-top: 8px; }
@@ -149,7 +151,7 @@
 .ctxbar > span { flex: 0 1 0; min-width: 0; border-radius: 4px; transition: flex-grow 400ms var(--st-ease); }
 .ctxbar > span:not(.ctxbar__free) { min-width: 3px; }
 .ctxbar__free { background: var(--st-surface-3); }
-.ctxbar__reused, .sw.sw--reused { background: var(--st-ok); }
+.ctxbar__reused, .sw.sw--reused { background: var(--mon-cache); }
 .ctxbar__fresh, .sw.sw--fresh { background: var(--st-info); }
 .ctxbar__written, .sw.sw--written { background: var(--st-accent); }
 .ticks { position: relative; height: 14px; margin-bottom: 4px; font-size: 10.5px; color: var(--st-ink-muted); }
@@ -164,7 +166,7 @@
 .legend > span, .legend__item { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
 .legend b { margin-left: 2px; color: var(--st-ink); font-weight: 700; }
 .sw { width: 10px; height: 10px; flex: none; border-radius: 3px; background: var(--gm-c, var(--st-ink-muted)); }
-.sw--vram { background: var(--st-ok); } .sw--ram { background: var(--st-info); } .sw--disk { background: var(--st-warn); }
+.sw--vram { background: var(--mon-cache); } .sw--ram { background: var(--st-info); } .sw--disk { background: var(--st-warn); }
 .sw--free { background: transparent; box-shadow: inset 0 0 0 1.5px var(--st-ink-muted); }
 
 /* ---------------------------------------------------------------- this machine: a meter a reading, in two columns */
@@ -194,7 +196,7 @@
 .tierbar { display: flex; gap: 2px; height: 26px; }
 .tierbar > span { flex: 0 1 0; min-width: 0; overflow: hidden; padding-left: 8px; border-radius: 5px; font-size: 11.5px; font-weight: 700; line-height: 26px;
                   color: #fff; white-space: nowrap; transition: flex-grow 400ms var(--st-ease); }
-.tierbar__vram { background: var(--st-ok); }
+.tierbar__vram { background: var(--mon-cache); }
 .tierbar__ram { background: var(--st-info); }
 .tierbar__disk { background: var(--st-warn); color: #1c1d20 !important; }
 [data-theme="light"] .tierbar > span { color: #fff; }
@@ -215,7 +217,7 @@
    blindnesses, on both themes); the expert pool green as the experts' VRAM tier, the KV cache blue, the CUDA context a
    neutral grey, free the bare track */
 .gpumap { --gm-weights: #8f7cf0; --gm-kv: #3987e5; --gm-act: #c98500; --gm-prompt: #1aa3be; --gm-tp: #5566d0; --gm-drafter: #d55181;
-          --gm-pool: var(--st-ok); --gm-helper: #a273d1; --gm-vision: #008300; --gm-other: #d95926; --gm-used: var(--st-accent);
+          --gm-pool: var(--mon-cache); --gm-helper: #a273d1; --gm-vision: #008300; --gm-other: #d95926; --gm-used: var(--st-accent);
           --gm-rest: color-mix(in srgb, var(--st-ink-muted) 60%, var(--st-surface-3)); }
 [data-theme="light"] .gpumap { --gm-weights: #7a66e0; --gm-kv: #2a78d6; --gm-act: #eda100; --gm-prompt: #0b8fa8; --gm-tp: #3c4bb4;
                                --gm-drafter: #e87ba4; --gm-other: #eb6834; }
@@ -283,7 +285,7 @@ button.gpurow__line:hover, .gpurow.is-open button.gpurow__line { background: var
 .table__api { margin-left: 6px; font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
 
 /* ---------------------------------------------------------------- narrower pages (the page's own width: a sidebar open) */
-@container page (max-width: 900px) {
+@container page (max-width: 780px) {
   .rd { grid-template-columns: minmax(0, 1fr); }
   .rd__more { border-top: 1px solid var(--st-hair); }
   .rd__more .rd__cell:first-child { border-left: 0; }

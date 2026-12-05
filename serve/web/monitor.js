@@ -269,13 +269,13 @@ function RightNow({m}) {
   const sub = S.reload ? "" : running ? (live.active > 1 ? `the newest of ${fmt(live.active)} answers` : `request #${fmt((t.requests || 0) + 1)}${live.elapsed_s != null ? ` · ${took(live.elapsed_s)}` : ""}`)
     : last ? `last request #${fmt(t.requests || 0)}` : live.state === "unloaded" ? "the model is unloaded" : "waiting for a request";
   return html`<section class="card now" aria-label="Right now">
-    <div class="card__head"><span class="card__title">Right now</span><span class="card__sub num">${sub}</span></div>
+    <div class="card__head"><span class="card__title">Right now</span>
+      <span class="card__sub num" title="Requests are numbered from the server's start: the last one's number is how many it has served">${sub}</span></div>
     ${S.reload ? html`<div class="now__reload"><${Badge} tone="info">Reloading<//><span class="num">a ${ctxfmt(S.reload.to)} context: requests wait until it is back</span></div>`
       : html`<ol class="steps">${[read, write, done].map((s) => html`<${Step} ...${s}/>`)}</ol>`}
     <dl class="now__foot">
       <div><dt>Answers at once</dt><dd class="num">${fmt(live.active || 0)}</dd></div>
       <div><dt>Waiting</dt><dd class="num">${live.queued > 0 ? fmt(live.queued) : "none"}</dd></div>
-      <div title="Answers finished since the server started: the one being written counts when it ends"><dt>Served</dt><dd class="num">${t.requests != null ? fmt(t.requests) : "–"}</dd></div>
     </dl>
   </section>`;
 }

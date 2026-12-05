@@ -834,8 +834,8 @@ function Leftovers({L}) {
   const open = MS.left, toggle = () => { MS.left = !MS.left; emit(); };
   return html`<section class=${`card mdl-left${open ? " is-open" : ""}`} id="mdl-left" tabIndex="-1" aria-labelledby="mdl-left-title">
     <button type="button" class="mdl-left__head" aria-expanded=${String(!!open)} onClick=${toggle}>
-      <${Icon} name="folder" sm/><b id="mdl-left-title">Files no model uses</b>
-      <span class="mdl-left__sum num">${bytes(L.bytes)} in ${L.items.length} ${L.items.length === 1 ? "place" : "places"}</span>
+      <${Icon} name="folder" sm/><span class="mdl-left__t"><b id="mdl-left-title">Files no model uses</b>
+      <span class="mdl-left__sum num">${bytes(L.bytes)} in ${L.items.length} ${L.items.length === 1 ? "place" : "places"}</span></span>
       <span class="mdl-left__go">${open ? "Hide" : "Review"}<${Icon} name="chevron-right" sm cls=${open ? "is-open" : ""}/></span></button>
     ${open ? html`<span class="mdl-left__sub">In ${and(L.folders)}, and no model on this list runs from them: a model deleted by hand, or set up
       again somewhere else. Mantissa may not have downloaded all of them, so look before you delete.</span>
