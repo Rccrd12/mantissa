@@ -277,7 +277,7 @@ struct Options {
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
-    double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)
+    double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0 for native packs: field-tested, see below)
     std::string pcie_mode = "auto";   ///< auto | dma | kernel | direct
     /// Plan v0.3 P6: every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
     /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.
@@ -1643,8 +1643,20 @@ int main(int argc, char** argv) {
     // link (the copy kernel, since 0.1.14), so on a slower link it must shrink or the window waits for it.  The
     // real H2D bandwidth is probed once; from 20 GB/s up (x16 PCIe 4/5) the measured default stays.  The canonical
     // pack's 0.2 was never measured against the link, so it is left alone.  `--calibrate` measures it outright.
+    // Field test on the 8 GB laptop (RTX 5070 Laptop, Core Ultra 9 285H, Qwen4-35B-A3B native pack, MTP --spec 2, the
+    // async-LRU prompt, 1536 tokens, A/B/A/B): 0.55 decoded 65 tok/s, 0 decoded 69-70 - the GPU's wait for the
+    // window's rings fell 4.3 ms/round while the CPU pool took 2.3 more, and prompt speed did not move (the prompt
+    // path streams the experts by itself).  So a native pack defaults to 0 (every missed expert on the CPU);
+    // MANTISSA_PCIE_FRAC_NATIVE=0.55 or --pcie-frac bring the share back, and `--calibrate` still sweeps it.
+    double native_base = 0.0;
+    if (const char* v = std::getenv("MANTISSA_PCIE_FRAC_NATIVE")) native_base = std::clamp(std::atof(v), 0.0, 1.0);
+    if (o.pcie_frac < 0.0 && native_pack && native_base <= 0.0) {
+        o.pcie_frac = 0.0;
+        std::fprintf(stderr, "mantissa generate: pcie_frac 0: every missed expert is computed on the CPU (--pcie-frac N "
+                             "to send a share over PCIe)\n");
+    }
     if (o.pcie_frac < 0.0) {
-        const double base = native_pack ? 0.55 : 0.2;
+        const double base = native_pack ? native_base : 0.2;
         const double bw = native_pack ? probe_pcie_h2d_gbps() : -1.0;
         if (!native_pack) {
             o.pcie_frac = base;
