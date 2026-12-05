@@ -3,11 +3,16 @@
 <p align="center"><b>Big mixture-of-experts models on small GPUs.</b><br>
 <b>Qwen4-35B-A3B at 54–62 tok/s and Inkling 2 Mini at 35–40 tok/s, each on one 8 GB laptop GPU: about twice llama.cpp, and faster than Unsloth Studio and Strata.</b></p>
 
+<h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">⬇ Download for Windows</a></h3>
+
+<p align="center">One installer, nothing else to set up: an NVIDIA RTX 20 or newer with 8 GB of VRAM, 32 GB of RAM, about 40 GB of disk.<br>
+Double-click <code>Mantissa-Setup.exe</code>, start Mantissa from the Start menu, and the chat opens in your browser.</p>
+
 <p align="center">
 <a href="docs/models/qwen4-35b-a3b.md"><b>Qwen4-35B-A3B: the full guide</b></a> ·
 <a href="docs/models/inkling-2-mini.md"><b>Inkling 2 Mini: the full guide</b></a> ·
 <a href="#quick-start"><b>Quick start</b></a> ·
-<a href="https://github.com/Rccrd12/mantissa/releases/latest"><b>Download for Windows</b></a>
+<a href="https://github.com/Rccrd12/mantissa/releases/latest"><b>All downloads</b></a>
 </p>
 
 Mantissa runs models that don't fit on your GPU from the GGUF files as Unsloth publishes them, computed as they are: no pruning, no requantizing. The experts that don't fit on the card stay in RAM, the ones the conversation is using are kept in VRAM, and the CPU computes the rest at the same time. Each model gets an engine built around its own shape, and each is plug and play: give it the model and a context size, and it picks the rest.
@@ -28,7 +33,7 @@ Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 p
 * **Drafts with its own MTP block.** Two tokens per step, all checked by the model.
 * **Learns the conversation.** The experts the text keeps using move into VRAM as you chat.
 * **Reads pictures** with the model's own vision tower.
-* **One command.** `./mantissa.sh` (`START-MANTISSA.bat` on Windows) checks the PC, builds, downloads and starts it.
+* **One installer on Windows.** [Mantissa-Setup.exe](https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe) comes with the engine compiled: it checks the PC, finds or downloads the model and opens the chat. On Linux, `./mantissa.sh` builds and starts it.
 
 **[Qwen4-35B-A3B: the full guide →](docs/models/qwen4-35b-a3b.md)** Benchmarks, setup, how it fits in 8 GB, limits.
 
@@ -55,6 +60,18 @@ Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 p
 * **Windows and Linux**, on NVIDIA GPUs.
 
 ## Quick start
+
+### Windows: the app
+
+You need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 8 GB of VRAM or more, the NVIDIA driver 580 or newer, 32 GB of RAM and about 40 GB free on an SSD.
+
+1. Download **[Mantissa-Setup.exe](https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe)** and double-click it. It installs for your user only, with no admin rights, and brings everything it needs: no CUDA toolkit, Visual Studio or Python. The installer isn't signed yet, so Windows may say it protected your PC: click **More info**, then **Run anyway**.
+2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long your conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it (34.2 GB, after showing you the size and asking), and builds its index.
+3. The chat, the monitor and the models open in your browser at http://127.0.0.1:8080. Other programs can use the same model at `http://127.0.0.1:8080/v1` (OpenAI) or `/v1/messages` (Anthropic).
+
+Closing Mantissa's window stops it. Every release also has `Mantissa-Windows-portable.zip`, the same app as a folder to extract.
+
+### Linux, or from the source
 
 **Qwen4-35B-A3B** (NVIDIA from Volta on, 8 GB of VRAM, 32 GB of RAM):
 

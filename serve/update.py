@@ -58,6 +58,19 @@ def summary(notes: str) -> str:
     return ""
 
 
+def archive_steps(root=ROOT) -> str:
+    """How a folder that is not a git checkout gets a new release: Mantissa for Windows (its engine came compiled,
+    build/MANTISSA-BUILD.json says "prebuilt") from the release's installer, over this install; else a new folder."""
+    try:
+        app = bool(json.loads((Path(root) / "build" / "MANTISSA-BUILD.json").read_text(encoding="utf-8")).get("prebuilt"))
+    except (OSError, ValueError, AttributeError):
+        app = False
+    if app:
+        return ("close Mantissa, then download Mantissa-Setup.exe from the release and run it: it updates this "
+                "install, and your models and settings stay")
+    return "download the new release from GitHub into a new folder"
+
+
 class Updater:
     def __init__(self, current: str | None, root: Path = ROOT):
         self.current = current
@@ -131,7 +144,7 @@ class Updater:
                 "checked": self.checked or None, "error": self.error, "can_update": newer and why is None,
                 "blocker": why, "state": state,
                 "by_hand": ("git pull, then start Mantissa again (./setup.sh or START-MANTISSA.bat)" if (self.root / ".git").exists()
-                            else "download the new release from GitHub into a new folder")}
+                            else archive_steps(self.root))}
 
     def busy(self) -> bool:
         return bool(self.state) and self.state.get("state") == "updating"

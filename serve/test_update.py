@@ -127,6 +127,13 @@ class Updating(unittest.TestCase):
         shutil.rmtree(self.clone / ".git", onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
         self.assertIn("not a git checkout", self.u.info()["blocker"])
         self.assertIn("download", self.u.info()["by_hand"])
+        self.assertIn("new folder", self.u.info()["by_hand"])
+
+    def test_the_windows_app_updates_from_its_installer(self):
+        shutil.rmtree(self.clone / ".git", onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
+        (self.clone / "build").mkdir(exist_ok=True)
+        (self.clone / "build" / "MANTISSA-BUILD.json").write_text('{"prebuilt": "v1.0.1", "archs": [86]}')
+        self.assertIn("Mantissa-Setup.exe", self.u.info()["by_hand"])
 
     def test_a_diverged_folder_fails_and_keeps_serving(self):
         sh(self.clone, "commit", "--allow-empty", "-m", "a commit of my own")
