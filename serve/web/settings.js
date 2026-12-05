@@ -512,12 +512,12 @@ function Phone() {
     <${Group} cap="Connection" note=${a.os === "windows" && local ? "The first time, Windows asks whether Python may use your networks: tick Private networks and choose Allow. Your Wi-Fi must be a Private network in Windows' settings." : null}>
       <${Row} icon="wifi" label="Let your phone reach Mantissa"
         sub=${a.listen.fixed ? `Started with --host ${a.listen.host}: it listens there until it starts without it.`
-          : a.listen.all ? html`Your home network and Tailscale reach it at port <span class="num">${port}</span>, not only this PC.`
-          : "Off: only this PC opens it. On: your home network and Tailscale too, with the protection below."}>
+          : a.listen.all ? html`Your home network and Tailscale reach it at port <span class="num">${port}</span>, not only ${here("this PC", "your PC")}.`
+          : `Off: only ${here("this PC", "your PC")} opens it. On: your home network and Tailscale too, with the protection below.`}>
         <${Switch} on=${a.listen.all} label="Let your phone reach Mantissa" disabled=${!local || busy || !!a.listen.fixed}
           onChange=${(on) => listen(on)}/><//>
       ${pending ? html`<div class="set-block"><div class="callout callout--warn"><${Icon} name="warning" sm/>
-        <span>${a.listen.want ? "Saved: other devices can reach Mantissa" : "Saved: this PC only"} once it starts again. ${a.listen.restarts ? `The model loads again, ${loadTime()}.` : "Start Mantissa again to apply it."}</span>
+        <span>${a.listen.want ? "Saved: other devices can reach Mantissa" : `Saved: ${here("this PC", "your PC")} only`} once it starts again. ${a.listen.restarts ? `The model loads again, ${loadTime()}.` : "Start Mantissa again to apply it."}</span>
         ${a.listen.restarts && local ? html`<button type="button" class="btn btn--primary btn--sm" disabled=${busy} onClick=${() => listen(a.listen.want, true)}>Start again now</button>` : null}</div></div>` : null}<//>
 
     <${Group} cap="Protection" extra=${html`<span class="set-cap-note">${MODE_SAY[a.mode]}${a.mode === "pin" || a.mode === "password" ? (a.secret[a.mode] ? " · set" : " · not set") : ""}</span>`}
@@ -558,20 +558,20 @@ function Phone() {
         <span>${a.listen.all ? "This PC shows no home network. Connect it to your Wi-Fi or router, or set up Tailscale below." : "Turn on “Let your phone reach Mantissa” above, or give it an HTTPS address with Tailscale below."}</span></span></div>`}<//>
 
     <${Group} cap="Anywhere, with Tailscale" extra=${html`<span class=${`badge ${ts.running ? "badge--ok" : ts.installed ? "badge--warn" : "badge--muted"}`}><i class="badge__dot"></i>
-        ${ts.running ? (ts.name ? ts.name.split(".")[0] : "On") : ts.installed ? "Not connected" : "Not found on this PC"}</span>`}
+        ${ts.running ? (ts.name ? ts.name.split(".")[0] : "On") : ts.installed ? "Not connected" : `Not found on ${here("this PC", "your PC")}`}</span>`}
       note="Tailscale links your devices privately, wherever they are: no port to open on the router, nothing on the public internet.">
       <div class="set-block">
         <${Steps} items=${[
-          html`Install Tailscale on this PC and sign in: <${Ext} href=${TS_LINKS.download}>tailscale.com/download</${Ext}>.`,
+          html`Install Tailscale on ${here("this PC", "your PC")} and sign in: <${Ext} href=${TS_LINKS.download}>tailscale.com/download</${Ext}>.`,
           html`Install Tailscale on your phone (App Store or Google Play) and sign in with the <b>same account</b>.`,
           ts.serve ? html`Scan the Tailscale code above: it opens over HTTPS.`
             : html`Turn on the switch above and scan the Tailscale code - or better, give Mantissa an HTTPS address:`]}/>
         <div class="phone-https">
           <b>HTTPS with <code>tailscale serve</code></b>
-          <span class="set-row__sub">A real https address: the phone can install Mantissa as an app, and the switch above can stay off (Tailscale brings the phone to this PC itself).</span>
+          <span class="set-row__sub">A real https address: the phone can install Mantissa as an app, and the switch above can stay off (Tailscale brings the phone to ${here("this PC", "your PC")} itself).</span>
           <${Steps} items=${[
             html`In the <${Ext} href=${TS_LINKS.dns}>Tailscale admin console</${Ext}>, under DNS, turn on <b>MagicDNS</b> and <b>HTTPS Certificates</b>.`,
-            html`Run this once on this PC${winTs ? " (in PowerShell or Terminal)" : ""}:`]}/>
+            html`Run this once on ${here("this PC", "your PC")}${winTs ? " (in PowerShell or Terminal)" : ""}:`]}/>
           <div onClick=${onCodeClick} dangerouslySetInnerHTML=${{__html: codeBlock(winTs ? "powershell" : "bash", cmd)}}></div>
           ${ts.serve ? html`<div class=${`callout ${ts.serve.funnel ? "callout--warn" : "callout--ok"}`}><${Icon} name=${ts.serve.funnel ? "warning" : "check"} sm/>
               <span>${ts.serve.funnel ? html`Funnel is on: <code>${ts.serve.url}</code> is open to the whole internet. Only a password or the API key work there.`
