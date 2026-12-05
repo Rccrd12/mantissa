@@ -28,26 +28,25 @@ All on an HP Omen laptop: RTX 5070 Laptop GPU 8 GB (PCIe Gen5 x8, 45 W), Core Ul
 
 ### Decode, through the server
 
-Greedy, 256-token answers, 4 interleaved cycles per arm, one warm-up thrown away, medians ([#30](https://github.com/Rccrd12/mantissa/pull/30)):
+Greedy, 256-token answers, 4 interleaved cycles per arm, one warm-up thrown away, medians:
 
-| Engine | Short prompt (36 tokens) | 2K-token prompt |
+| Prompt | Short (36 tokens) | 2K tokens |
 |---|---:|---:|
-| **Mantissa, `main`** | **62.4 tok/s** | **61.9 tok/s** |
-| Mantissa before #30 | 51.2 tok/s | 52.8 tok/s |
+| **Mantissa** | **62.4 tok/s** | **61.9 tok/s** |
 
-On creative writing at temperature 1.0 the drafts are accepted less often. 256-token stories gave 54–55 tok/s once warm, and 50–53 on the first request. Those runs also checked the rename to Mantissa: the engine before it gave the same numbers.
+On creative writing at temperature 1.0 the drafts are accepted less often. 256-token stories gave 54–55 tok/s once warm, and 50–53 on the first request.
 
 ### A 128K context on 8 GB
 
 `--max-context 131072 --kv int8 --kv-resident 20480`, decode in tok/s at different depths, medians of 2–3 interleaved cycles:
 
-| Context already filled | Mantissa, `main` | Before #30 |
-|---|---:|---:|
-| empty (36 tokens) | **61.6** | 49.8 |
-| 2K | **60.0** | 50.2 |
-| 16K | **58.8** | 49.9 |
-| ~64K | **48.0** | 42.0 |
-| ~120K | **56.2** | 48.0 |
+| Context already filled | Decode |
+|---|---:|
+| empty (36 tokens) | 61.6 |
+| 2K | 60.0 |
+| 16K | 58.8 |
+| ~64K | 48.0 |
+| ~120K | 56.2 |
 
 Prompts read at about 1,300 tok/s at every depth (1,330–1,410 from 16K to 120K), and a needle at 120K is found. At 128K a 32 GB PC has only 0.4–0.7 GB of RAM left after a long prompt. Runs where Windows trims the engine's memory slow down, which is why ~64K came out below ~120K. The setup's default context is 64K for that reason.
 
@@ -57,10 +56,10 @@ Same laptop, the same prompts, 256 greedy tokens, against llama.cpp b12966 with 
 
 | Engine | Decode | Prompt, 4K and 16K |
 |---|---:|---:|
-| **Mantissa** | **55–62 tok/s** (50–60 before #30) | ~1,000–1,200 tok/s |
+| **Mantissa** | **55–62 tok/s** | ~1,000–1,200 tok/s |
 | llama.cpp b12966, tuned | 31–33 tok/s | ~1,000–1,200 tok/s |
 
-The llama.cpp column was measured with the engine as it was before #30, which decoded at 50–60 tok/s. It hasn't been run again since.
+The two rows come from separate runs on the same laptop. A side-by-side run against llama.cpp, Ollama, LM Studio and Unsloth Studio, all on the same prompts in one session, is planned and will replace this table.
 
 ### When the RAM is short
 

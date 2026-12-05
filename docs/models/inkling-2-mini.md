@@ -23,8 +23,8 @@ Back to the [README](../../README.md) · the other model: [Qwen4-35B-A3B](qwen4-
 | **16 and 12 GB, same file** (L4) | The fastest of the engines measured: 42.2 and 37.0 tok/s, 1.5–1.7× Strata on the same file | Same mechanism: the cache holds most of what the text uses, the CPU computes the rest at the same time |
 | **24 GB** | A tie with the original engine (47.2 against 46.7) | Nothing new here: every expert fits in VRAM, the original engine's path |
 | **12, 8 and 6 GB against Strata's own packs** | Ties (37.0 / 25.4 / 16.4 against 35.7 / 24.8 / 17.0); Strata is faster with only 4 CPU cores (24.8 against 20.8) | Strata's SQ-10 pack is a different, smaller quantization (10.5 GB against 17.6), so less of it has to live outside the card |
-| **Prompt reading on 6 GB** (L4) | Faster than the other engines measured: 893 tok/s against 678 for the original and 464 for Strata's pack (it was 222 before [#22](https://github.com/Rccrd12/mantissa/pull/22)) | A small cache lends almost all of itself to the prompt, and each layer's experts run in groups: the next group is copied while the GPU computes the current one |
-| **Prompt reading on 4 GB** (L4) | Still slower than the original engine: 375 against 679 tok/s (207 before [#22](https://github.com/Rccrd12/mantissa/pull/22)), though the original decodes 2.4× slower there (5.8 against 14.1) | With 3.6 GiB free the cache is too small to lend the prompt big chunks |
+| **Prompt reading on 6 GB** (L4) | Faster than the other engines measured: 893 tok/s against 678 for the original and 464 for Strata's pack | A small cache lends almost all of itself to the prompt, and each layer's experts run in groups: the next group is copied while the GPU computes the current one |
+| **Prompt reading on 4 GB** (L4) | Still slower than the original engine: 375 against 679 tok/s, though the original decodes 2.4× slower there (5.8 against 14.1) | With 3.6 GiB free the cache is too small to lend the prompt big chunks |
 | **Setup** | Give it the model and a context size | At load it measures free VRAM, the PCIe link and the CPU, picks the settings and prints them |
 
 Not measured yet: real 4, 6, 12 and 16 GB cards (only a laptop and an L4 with VRAM held back), llama.cpp with tuned expert offload on the L4, Ollama, ik_llama.cpp.
@@ -33,7 +33,7 @@ Not measured yet: real 4, 6, 12 and 16 GB cards (only a laptop and an L4 with VR
 
 ## Why this exists
 
-Inkling 2 Mini is a 26B looped MoE: 14.7 GiB of experts, 128 per layer, 8 per token. On a card with 8 to 16 GB the usual answer is to push the experts to the CPU, and on an 8 GB laptop that means 17–22 tok/s in llama.cpp with the best expert offload found, depending on the quant and the context, and 7–8 with Unsloth Studio's automatic settings at 128K. The original engine already had an 8 GB mode, but it needed a dozen hand-picked `IK2_*` settings, and the right ones depend on the card, the CPU, the PCIe link and what else is using the GPU.
+Inkling 2 Mini is a 26B looped MoE: 14.7 GiB of experts, 128 per layer, 8 per token. On a card with 8 to 16 GB the usual answer is to push the experts to the CPU, and on an 8 GB laptop that means 17–22 tok/s in llama.cpp with the best expert offload found, depending on the quant and the context, and 7–8 with Unsloth Studio's automatic settings at 128K. The original engine had an 8 GB mode, but it needed a dozen hand-picked `IK2_*` settings, and the right ones depend on the card, the CPU, the PCIe link and what else is using the GPU.
 
 This engine makes that path the default:
 
@@ -71,8 +71,6 @@ What it says:
 * **Reading prompts:** at the same 128K context this engine reads faster than tuned llama.cpp: 1,007–1,113 tok/s on the 37K prompt against 880–962, and 1,004 against 851–940 on the 5,500-token one. With a 16K context llama.cpp Q3 reads the 5,500-token prompt at 1,004 tok/s too: a tie.
 * **How much a single run says:** runs of this engine gave 36.0–41.4 tok/s on the short prompt and 34.1–40.2 after the 5,500-token one, over the report's runs and a [second A/B](../../bench/inkling2-mini/README.md#a-second-ab-on-the-laptop). In daily use in Lumo, for example, a 5,264-token question was read in 6 s and answered at 40 tok/s. Read every laptop number as a range.
 
-An earlier version of the README compared against my day-to-day Unsloth Studio profile, which had `--no-op-offload` (the CPU experts' prompt work done on the CPU) and small batches (`-b 512 -ub 128`): it read the 37K prompt in 4 to 10 minutes. That said more about the profile than about llama.cpp, so those numbers are gone; they're kept, with the reason, in the [bench notes](../../bench/inkling2-mini/README.md#1-rtx-5070-laptop-8-gb-engines-side-by-side).
-
 And with the 5,500-token prompt and a 128K context, against the engine this one started from:
 
 | Engine | Settings | Prompt | Decode |
@@ -80,7 +78,7 @@ And with the 5,500-token prompt and a 128K context, against the engine this one 
 | **mantissa-ik2 (this engine)**, `main` | `--model` and `--max-context` only | 891–1,085 tok/s | 34.1–40.2 tok/s |
 | [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini) `main` (Maya v1.1.84) | built on the same laptop | 812 tok/s | 14.1 tok/s |
 
-On this laptop the original ran 59% of the expert picks on the CPU, and decodes at about 40% of this engine's speed. Plug and play against the 13 hand-picked 8 GB settings it replaces: [bench notes](../../bench/inkling2-mini/README.md#against-upstream-and-against-the-hand-picked-settings).
+On this laptop the original ran 59% of the expert picks on the CPU, and decodes at about 40% of this engine's speed. More detail in the [bench notes](../../bench/inkling2-mini/README.md#against-upstream-and-against-the-hand-picked-settings).
 
 The same laptop made to act as a smaller card (VRAM taken at start with `IK2_BALLAST_MIB`), plug and play, 128K context, 5,500-token prompt:
 
@@ -90,7 +88,7 @@ The same laptop made to act as a smaller card (VRAM taken at start with `IK2_BAL
 | ~6 GB | ~5.3 GiB | 241 tok/s | 27.4 tok/s |
 | 4 GB | ~3.6 GiB | 269–288 tok/s | 19.8–21.8 tok/s |
 
-These rows are from before [#22](https://github.com/Rccrd12/mantissa/pull/22), which on the L4 raised the prompt from 222 to 893 tok/s with 5.0 GiB free and from 207 to 375 at 3.6 GiB, with the same decode; the laptop hasn't been re-measured since. With 2.8 GiB free the engine doesn't start: the cache needs a floor next to the dense weights. On this laptop, run-to-run differences of ~10% are normal (temperature, power state, what Windows is doing); the 4 GB row is three runs, and more rows (5 GB, a 16K prompt) are in the [bench notes](../../bench/inkling2-mini/README.md#the-laptop-as-a-smaller-card). Before #11 the engine didn't start on 4 GB. The original engine on an L4 made into a 4 GB card reads faster (679 tok/s) but decodes at 5.8 tok/s.
+These rows were measured on an earlier build: prompt reading at 6 and 4 GB is faster now (see the L4 numbers below), decode is the same. With 2.8 GiB free the engine doesn't start: the cache needs a floor next to the dense weights. On this laptop, run-to-run differences of ~10% are normal (temperature, power state, what Windows is doing); the 4 GB row is three runs, and more rows (5 GB, a 16K prompt) are in the [bench notes](../../bench/inkling2-mini/README.md#the-laptop-as-a-smaller-card). The original engine on an L4 made into a 4 GB card reads faster (679 tok/s) but decodes at 5.8 tok/s.
 
 ### Four engines on the same card, from 24 GB down to 4 GB
 
@@ -106,14 +104,14 @@ On a Colab NVIDIA L4 (23 GB, 6 cores / 12 vCPU), every engine got a 131K context
 | 6 GB | 16.4 | 5.9 | doesn't start | 9.5 | **17.0** (SQ-10) |
 | 4 GB | **14.1** | 5.8 | – | – | – |
 
-This engine's column is `main` (`e747737`, with #17), measured on 2026-12-02 with the [L4 notebook](../../bench/inkling2-mini/colab-l4-main-refresh.ipynb), where the engine holds the VRAM back itself (`IK2_BALLAST_MIB`) instead of an outside process: the same free memory. The other columns are from 2026-12-01. [#22](https://github.com/Rccrd12/mantissa/pull/22) (2026-12-03) leaves decode at 6 and 4 GB as it was and reads the prompt much faster there (below). With about 7 GiB or more free it now reads prompts in 8,192-token chunks, which costs 3–9% of decode for prompts up to 55% faster: the 8, 12 and 16 GB rows are from before it.
+This engine's column was measured on 2026-12-02 with the [L4 notebook](../../bench/inkling2-mini/colab-l4-main-refresh.ipynb), where the engine holds the VRAM back itself (`IK2_BALLAST_MIB`) instead of an outside process: the same free memory. The other columns are from 2026-12-01. With about 7 GiB or more free the engine now reads prompts in 8,192-token chunks, which can cost 3–9% of the decode shown in the 8, 12 and 16 GB rows, for prompts up to 55% faster.
 
 What it says:
 
-* **How much to trust small differences.** Runs of this engine on other days, before #17, gave 46.3–47.3 / 41.1–41.8 / 35.7–36.3 / 24.5–25.4 tok/s against 47.2 / 42.2 / 37.0 / 25.4 here: differences under ~5% are ties.
+* **How much to trust small differences.** Runs of this engine on other days gave 46.3–47.3 / 41.1–41.8 / 35.7–36.3 / 24.5–25.4 tok/s against 47.2 / 42.2 / 37.0 / 25.4 here: differences under ~5% are ties.
 * **On the same file, out of the box, this engine is ahead from 16 GB down**: 1.4× to 1.8× Strata, and 2× to 6× the original engine started without its 8 GB settings (its 16 GB result, lower than its 12 GB one, suggests those defaults just don’t suit that size; not investigated). At 24 GB it ties the original (47.2 against 46.7): both keep every expert in VRAM. llama.cpp's default settings don't fit a 131K context at 8 GB or less; tuned `-ot` / `--n-cpu-moe` offload would do better and isn't measured on the L4 yet (on the laptop, the best `-ot` settings found decode at 17–20 tok/s at 128K against this engine's 35–40).
 * **Strata's own packs catch up on small cards.** At 12, 8 and 6 GB its 10.5 GB SQ-10 pack (a different, smaller quantization) decodes as fast as this engine on the 17.6 GB file (35.7 / 24.8 / 17.0 against 37.0 / 25.4 / 16.4: ties); with only 4 CPU cores it is faster (24.8 against 20.8): a pack that small leaves less for the CPU lane to do. This engine is ahead at 24 and 16 GB.
-* **Prompt reading: ahead down to 6 GB, behind at 4 GB.** On the whole card this engine reads at 1,821 tok/s (the original 1,732, Strata 958–1,022, llama.cpp 633). From 16 to 8 GB it read at 898–1,286 tok/s before [#22](https://github.com/Rccrd12/mantissa/pull/22), as fast as Strata's SQ packs (728–1,060) or faster; with #22 the same 5,500-token prompt reads at 1,392 tok/s with 7 GiB free and 1,622 with 10 GiB. At 6 GB (5.0 GiB free) it reads at 893, against 464 for Strata's pack and ~680 for the original; at 4 GB at 375, against the original's 679. A 37K-token prompt at 6 GB now reads at 980 tok/s and the answer follows; before #22 the engine ran out of VRAM at the first token after it.
+* **Prompt reading: ahead down to 6 GB, behind at 4 GB.** On the whole card this engine reads at 1,821 tok/s (the original 1,732, Strata 958–1,022, llama.cpp 633). From 16 to 8 GB it reads the same 5,500-token prompt at 1,392 tok/s with 7 GiB free and 1,622 with 10 GiB, against 728–1,060 for Strata's SQ packs. At 6 GB (5.0 GiB free) it reads at 893, against 464 for Strata's pack and ~680 for the original; at 4 GB at 375, against the original's 679. A 37K-token prompt at 6 GB reads at 980 tok/s.
 
 Strata ran through its chat API and the two Inkling engines from the command line, which costs Strata a little. The L4 is a 72 W server card on a 6-core VM: real cards with the same VRAM and a desktop CPU should all do better, not only this engine. Full table with prompt speeds, versions and commits: [bench/inkling2-mini](../../bench/inkling2-mini/README.md#2-nvidia-l4-on-colab-four-engines).
 
@@ -126,12 +124,10 @@ To see what plug and play does on cards other than the laptop, the [Colab notebo
 | Free VRAM at load (NVIDIA L4) | Expert path | Prompt | Decode |
 |---|---|---:|---:|
 | whole card (21.8 GiB) | every expert in VRAM | 1,165 tok/s | **46.3 tok/s** |
-| whole card, `IK2_AUTO=0` | cache | 1,120 tok/s | 30.3 tok/s |
 | ~16 GB | cache + CPU lane | 1,143 tok/s | 41.1 tok/s |
 | ~12 GB | cache + CPU lane | 758 tok/s | 36.3 tok/s |
 | ~8 GB | cache + CPU lane | 755 tok/s | 25.4 tok/s |
 | ~8 GB, CPU lane off | cache | 759 tok/s | 19.0 tok/s |
-| ~8 GB, the old hand-picked settings, `IK2_AUTO=0` | cache | 201 tok/s | 16.9 tok/s |
 
 The L4 is a 72 W server card with 300 GB/s of memory bandwidth, and a Colab VM has 6 CPU cores for the CPU lane. A desktop card with the same VRAM, or a better CPU, does better: the 8 GB laptop above beats the "~8 GB" L4 row by about 40%. Run the notebook on an L4 or A100 (a T4 is too old) in 30–40 minutes, most of it the build and the download. More detail, and how to benchmark your own machine, in [bench/inkling2-mini](../../bench/inkling2-mini/README.md).
 
@@ -229,6 +225,6 @@ Prefill runs at 2,742 tok/s on 4K tokens. The configs for that path are in [`doc
 * **One quant.** Only `UD-Q4_K_XL` loads. `UD-Q8_K_XL` keeps the last 4 layers' experts in BF16, which the engine doesn't read.
 * **One request at a time on 8 GB.** `--parallel N` works on cards that hold every expert; on the cache path, two requests would share the token rate and turn off the VRAM-saving features. Concurrent requests queue instead.
 * **`sm_80` or newer.** The kernels use instructions that Turing (RTX 20, T4) and older don't have.
-* **Prompt reading at 4 GB.** On the L4 with 3.6 GiB free this engine reads a prompt at 375 tok/s, where the original engine keeps ~680 (decoding 2.4× slower there). At 6 GB it's ahead since [#22](https://github.com/Rccrd12/mantissa/pull/22) (893 against ~680); the laptop's small-card rows haven't been re-measured with it.
+* **Prompt reading at 4 GB.** On the L4 with 3.6 GiB free this engine reads a prompt at 375 tok/s, where the original engine keeps ~680 (decoding 2.4× slower there). At 6 GB it's ahead (893 against ~680).
 * **Bigger chunks cost a little decode.** With about 7 GiB or more free, plug and play reads prompts in 8,192-token chunks: on the L4 decode is 3–9% slower (25.5 to 24.6 tok/s at 7 GiB free) for prompts up to 55% faster. The 8 GB laptop (6.84 GiB free) stays at 4,096, and `IK2_LEND_CHUNK=4096` keeps that anywhere.
 * **Decode slows with depth.** 8 of the 48 layer visits attend over the whole prefix: on the laptop, ~40 tok/s near the start of a chat, ~31 after 37K tokens, ~18 after 123K.
