@@ -137,22 +137,34 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
+      # (the same sources, CUDA and GPUs as a run before: its program, not another hour of compiling)
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: build/mantissa.exe
+          key: app-engine-${{ env.CUDA_VERSION }}-${{ env.APP_ARCHS }}-${{ env.LLAMA_CPP_COMMIT }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'include/**', 'third_party/ggml/**') }}
       - uses: actions/checkout@v4
+        if: steps.cache.outputs.cache-hit != 'true'
         with:
           repository: ggml-org/llama.cpp
           ref: ${{ env.LLAMA_CPP_COMMIT }}
           path: third_party/llama.cpp
       - uses: actions/setup-python@v5
+        if: steps.cache.outputs.cache-hit != 'true'
         with:
           python-version: "3.12"
       - name: The CUDA toolkit's parts (NVIDIA's redistributable archives, no installer)
+        if: steps.cache.outputs.cache-hit != 'true'
         run: python packaging/windows/fetch_cuda.py --version "$env:CUDA_VERSION" --dest "$env:RUNNER_TEMP\cuda"
       - name: Ninja
+        if: steps.cache.outputs.cache-hit != 'true'
         run: python -m pip install --quiet ninja
       - uses: ilammy/msvc-dev-cmd@v1
+        if: steps.cache.outputs.cache-hit != 'true'
         with:
           arch: x64
       - name: Configure
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           $cuda = "$env:RUNNER_TEMP\cuda"
           $env:CUDA_PATH = $cuda
@@ -163,6 +175,7 @@ jobs:
             "-DCMAKE_CUDA_COMPILER=$nvcc" "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_ARCHITECTURES=$env:APP_ARCHS" `
             -DSTRATA_NATIVE_EXPERTS=ON "-DSTRATA_GGML_DIR=$PWD\third_party\llama.cpp" -DSTRATA_BUILD_TESTS=OFF
       - name: Build mantissa.exe
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           $cuda = "$env:RUNNER_TEMP\cuda"
           $env:CUDA_PATH = $cuda
@@ -180,22 +193,34 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
+      # (the same sources, CUDA and GPUs as a run before: its program, not another hour of compiling)
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: build-vision/bin/mantissa-vision.exe
+          key: app-vision-${{ env.CUDA_VERSION }}-${{ env.APP_ARCHS }}-${{ env.LLAMA_CPP_COMMIT }}-${{ hashFiles('tools/vision/**') }}
       - uses: actions/checkout@v4
+        if: steps.cache.outputs.cache-hit != 'true'
         with:
           repository: ggml-org/llama.cpp
           ref: ${{ env.LLAMA_CPP_COMMIT }}
           path: third_party/llama.cpp
       - uses: actions/setup-python@v5
+        if: steps.cache.outputs.cache-hit != 'true'
         with:
           python-version: "3.12"
       - name: The CUDA toolkit's parts (NVIDIA's redistributable archives, no installer)
+        if: steps.cache.outputs.cache-hit != 'true'
         run: python packaging/windows/fetch_cuda.py --version "$env:CUDA_VERSION" --dest "$env:RUNNER_TEMP\cuda"
       - name: Ninja
+        if: steps.cache.outputs.cache-hit != 'true'
         run: python -m pip install --quiet ninja
       - uses: ilammy/msvc-dev-cmd@v1
+        if: steps.cache.outputs.cache-hit != 'true'
         with:
           arch: x64
       - name: Build mantissa-vision.exe
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           $cuda = "$env:RUNNER_TEMP\cuda"
           $env:CUDA_PATH = $cuda
@@ -261,9 +286,9 @@ jobs:
           $d = "dist\Mantissa"
           $env:PATH = "$PWD\$d\build;$env:PATH"   # (as START-MANTISSA.bat sets it)
           $out = & "$d\build\mantissa.exe" --help 2>&1 | Out-String
-          if ($LASTEXITCODE -ne 0) { throw "mantissa.exe did not start (exit $LASTEXITCODE: a missing DLL?) $out" }
+          if ($LASTEXITCODE -ne 0) { throw "mantissa.exe did not start (exit $($LASTEXITCODE): a missing DLL?) $out" }
           $out = & "$d\build-vision\bin\mantissa-vision.exe" 2>&1 | Out-String
-          if ($out -notmatch "usage: mantissa-vision") { throw "mantissa-vision.exe did not start (exit $LASTEXITCODE: a missing DLL?) $out" }
+          if ($out -notmatch "usage: mantissa-vision") { throw "mantissa-vision.exe did not start (exit $($LASTEXITCODE): a missing DLL?) $out" }
           & "$d\python\python.exe" "$d\mantissa.py" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "mantissa.py --help failed with the bundled Python" }
           & "$d\python\python.exe" "$d\serve\server.py" --help | Out-Null
