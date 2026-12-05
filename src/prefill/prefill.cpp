@@ -1389,6 +1389,13 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
                 if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
                 else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
+                if (half == 0 && df_taps_ != nullptr)   // --dflash2: the chunk's last rows of a target layer's tap
+                    for (size_t k = 0; k < df_targets_.size(); ++k)
+                        if ((int64_t) df_targets_[k] + 1 == l) {
+                            const int64_t nt = std::min<int64_t>(T, df_rows_);
+                            cudaMemcpy2DAsync(df_taps_ + k * N, (size_t) df_ld_ * 4, m.mixed + (T - nt) * N, (size_t) N * 4,
+                                              (size_t) N * 4, (size_t) nt, cudaMemcpyDeviceToDevice, m.cs);
+                        }
 
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================

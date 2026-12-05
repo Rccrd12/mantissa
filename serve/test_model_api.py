@@ -229,7 +229,7 @@ class Pull(Api):
 
     def test_catalog_and_pull_stream(self):
         s, b = self.req("GET", "/api/catalog")
-        self.assertEqual({m["id"] for m in b["models"]}, {"qwen4-35b"})
+        self.assertEqual({m["id"] for m in b["models"]}, set(model_pull.Q.QWEN4_QUANTS))   # (unsloth's Q3 / Q4: 8)
         self.hook()
         s, body, _ = self.raw("POST", "/api/pull", {"model": "qwen4-35b"})
         ev = [json.loads(x) for x in body.splitlines()]
@@ -287,9 +287,12 @@ class OtherQuantsTest(unittest.TestCase):
 
     def test_offered_from_v100_on(self):
         self.assertEqual([m["id"] for m in self.cat(ccs=(61,))], [])         # (Pascal: before the Qwen path's kernels)
-        self.assertEqual([m["id"] for m in self.cat(ccs=(70,))], ["qwen4-35b"])
-        self.assertEqual([m["id"] for m in self.cat(ccs=(61, 89))], ["qwen4-35b"])
-        self.assertEqual([m["id"] for m in self.cat(ccs=())], ["qwen4-35b"])  # (no GPU readable: the setup's check says)
+        every = list(model_pull.Q.QWEN4_QUANTS)                              # (smallest first, UD-Q4_K_S among them)
+        self.assertEqual(len(every), 8)
+        self.assertIn("qwen4-35b", every)
+        self.assertEqual([m["id"] for m in self.cat(ccs=(70,))], every)
+        self.assertEqual([m["id"] for m in self.cat(ccs=(61, 89))], every)
+        self.assertEqual([m["id"] for m in self.cat(ccs=())], every)  # (no GPU readable: the setup's check says)
 
     def test_setup_commands(self):
         cmd = model_pull.setup_command("qwen4-35b", {"installer": {"models_dir": "/m"}})
