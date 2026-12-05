@@ -37,7 +37,9 @@ __device__ __forceinline__ float bf16f(uint16_t h) { return __uint_as_float((uin
 __global__ void qk_prepare_kernel(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
                                   const float* __restrict__ q_norm, const float* __restrict__ k_norm, float eps,
                                   float theta, int64_t pos0, int nh, int nkv, int head0, float* __restrict__ q_out,
-                                  __half* __restrict__ kc, __half* __restrict__ vc, int64_t cap) {
+                                  __half* __restrict__ kc, __half* __restrict__ vc, int64_t cap,
+                                  const int32_t* __restrict__ pos_dev) {
+    if (pos_dev != nullptr) pos0 += *pos_dev;
     __shared__ float red[4];
     __shared__ float row[HD];
     const int t = blockIdx.x, j = blockIdx.y + head0, d = threadIdx.x;
@@ -70,7 +72,8 @@ __global__ void qk_prepare_kernel(const float* __restrict__ q, const float* __re
 // block (row t, query head h), 128 threads: the scores in shared memory (a warp a key), softmax, then each thread its dim
 __global__ void window_attn_kernel(const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
                                    int64_t pos0, int T, int nh, int nkv, int64_t window, int64_t cap, bool causal,
-                                   float* __restrict__ out) {
+                                   float* __restrict__ out, const int32_t* __restrict__ pos_dev) {
+    if (pos_dev != nullptr) pos0 += *pos_dev;
     extern __shared__ float sc[];
     __shared__ float red[4];
     const int t = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -139,14 +142,15 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
 constexpr int TOPK_THREADS = 512;
 
 // block a row: its max and log-sum-exp, then `top` rounds of the best column not yet taken
-__global__ void topk_kernel(const float* __restrict__ logits, int cols, const int32_t* __restrict__ map, int top,
-                            int32_t* __restrict__ ids, float* __restrict__ lp) {
+__global__ void topk_kernel(const float* __restrict__ logits, int ld, const int32_t* __restrict__ map, int top,
+                            int32_t* __restrict__ ids, float* __restrict__ lp, const int32_t* __restrict__ cols_dev) {
+    const int cols = cols_dev != nullptr ? min(ld, *cols_dev) : ld;
     __shared__ float rv[TOPK_THREADS / 32];
     __shared__ int ri[TOPK_THREADS / 32];
     __shared__ int taken[32];
     __shared__ float stat[2];
     const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, W = TOPK_THREADS / 32;
-    const float* row = logits + (size_t) r * cols;
+    const float* row = logits + (size_t) r * ld;
     float m = -INFINITY;
     for (int c = tid; c < cols; c += TOPK_THREADS) m = fmaxf(m, row[c]);
     m = warp_max(m);
@@ -262,22 +266,22 @@ unsigned blocks_for(int64_t n, int threads) { return (unsigned) ((n + threads - 
 
 void qk_prepare(const float* q, const float* k, const float* v, const float* q_norm, const float* k_norm, float eps,
                 float theta, int64_t pos0, int T, int nh, int nkv, float* q_out, uint16_t* kc, uint16_t* vc, int64_t cap,
-                void* stream) {
+                void* stream, const int32_t* pos_dev) {
     if (T <= 0) return;
     const int head0 = q != nullptr ? 0 : nh;
     const dim3 grid((unsigned) T, (unsigned) (nh + nkv - head0));
     qk_prepare_kernel<<<grid, HD, 0, (cudaStream_t) stream>>>(q, k, v, q_norm, k_norm, eps, theta, pos0, nh, nkv, head0,
-                                                               q_out, (__half*) kc, (__half*) vc, cap);
+                                                               q_out, (__half*) kc, (__half*) vc, cap, pos_dev);
     check("qk_prepare");
 }
 
 void window_attn(const float* q, const uint16_t* kc, const uint16_t* vc, int64_t pos0, int T, int nh, int nkv,
-                 int64_t window, int64_t cap, bool causal, float* out, void* stream) {
+                 int64_t window, int64_t cap, bool causal, float* out, void* stream, const int32_t* pos_dev) {
     if (T <= 0) return;
     const size_t shm = (size_t) (window + T) * sizeof(float);
     if (shm > 48 * 1024) cudaFuncSetAttribute(window_attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shm);
     window_attn_kernel<<<dim3((unsigned) T, (unsigned) nh), HD, shm, (cudaStream_t) stream>>>(
-        q, (const __half*) kc, (const __half*) vc, pos0, T, nh, nkv, window, cap, causal, out);
+        q, (const __half*) kc, (const __half*) vc, pos0, T, nh, nkv, window, cap, causal, out, pos_dev);
     check("window_attn");
 }
 
@@ -295,13 +299,13 @@ void swiglu(const float* g, const float* u, float* h, int64_t n, void* stream) {
 }
 
 void topk_logprobs(const float* logits, int rows, int cols, const int32_t* map, int top, int32_t* ids, float* lp,
-                   void* stream) {
+                   void* stream, const int32_t* cols_dev) {
     if (rows <= 0) return;
     if (top < 1 || top > 32) {
         std::fprintf(stderr, "mantissa dflash2: %d candidates a row (at most 32)\n", top);
         std::exit(1);
     }
-    topk_kernel<<<(unsigned) rows, TOPK_THREADS, 0, (cudaStream_t) stream>>>(logits, cols, map, top, ids, lp);
+    topk_kernel<<<(unsigned) rows, TOPK_THREADS, 0, (cudaStream_t) stream>>>(logits, cols, map, top, ids, lp, cols_dev);
     check("topk_logprobs");
 }
 

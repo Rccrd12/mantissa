@@ -96,13 +96,17 @@ def run(cmd, log: Path):
             r["ms_round"] = round(r["ms"] / r["rounds"], 2)
     for key, pat in (("windows", r"^window sizes\s+(.*)$"), ("dflash2", r"^dflash2\s+(.*)$"),
                      ("costs", r"^window costs \(ms\)\s+(.*)$"), ("verify", r"^verify window\s+(.*)$"),
-                     ("accepted", r"^accepted per round\s+(.*)$")):
+                     ("accepted", r"^accepted per round\s+(.*)$"), ("pool", r"^pool multi\s+(.*)$"),
+                     ("pcie", r"^pcie experts\s+(.*)$"), ("dispatch", r"^dispatch\s+(.*)$")):
         v = grab(pat, out)
         if v:
             r[key] = v.strip()
     loaded = re.findall(r"^mantissa dflash2: .*$", p.stderr, re.M)
     if loaded:
         r["load"] = loaded
+    probe = grab(r"(PCIe probe: .*)$", p.stderr)
+    if probe:
+        r["probe"] = probe.strip()
     cache = grab(r"expert cache (\d+) slots", p.stderr, int)
     if cache is not None:
         r["cache_slots"] = cache
@@ -125,6 +129,7 @@ def main():
     ap.add_argument("--prompts", default="code,math,chat")
     ap.add_argument("--cycles", type=int, default=1)
     ap.add_argument("--out", default="dflash2_round")
+    ap.add_argument("--extra", default="", help="more CLI args for every run, split on spaces (e.g. '--pcie-frac 0.7')")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -132,7 +137,7 @@ def main():
     base = [a.exe] + [l.strip() for l in Path(a.cmd_file).read_text(encoding="utf-8").splitlines() if l.strip()]
     tdir = a.tokenizer or json.loads(Path(a.config).read_text(encoding="utf-8"))["tokenizer"]
     tok = load_tokenizer(Path(tdir))
-    common = ["--max-new", str(a.max_new), "--greedy"]
+    common = ["--max-new", str(a.max_new), "--greedy"] + a.extra.split()
     names = [n for n in a.prompts.split(",") if n]
     files = {}
     for n in names:
@@ -165,7 +170,7 @@ def main():
         print(f"{name:5} {n:6} {med(pick('tps')):>6} {med(pick('tok_round')):>9} {med(pick('ms_round')):>9} "
               f"{med(pick('accept')):>7}")
         last = rs[-1]
-        for k in ("dflash2", "costs", "windows", "accepted"):
+        for k in ("dflash2", "costs", "windows", "accepted", "verify", "pool", "pcie", "dispatch", "probe", "cache_slots"):
             if k in last:
                 print(f"      {k}: {last[k]}")
 

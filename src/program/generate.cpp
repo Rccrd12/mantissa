@@ -5646,7 +5646,14 @@ int main(int argc, char** argv) {
         }
         const bool use_mtp = !o.mtp.empty();
         const bool use_df = dflash2.on();
-        if (use_df) ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets);
+        if (use_df) {
+            ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets);
+            // the prompt's latest 768 tokens that the draft vocabulary lacks join the drafter's head
+            const size_t n0 = o.tokens.size() > 768 ? o.tokens.size() - 768 : 0;
+            std::vector<int32_t> recent;
+            for (size_t i = n0; i < o.tokens.size(); ++i) recent.push_back((int32_t) o.tokens[i]);
+            dflash2.note(recent.data(), (int64_t) recent.size(), ver.stream());
+        }
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;

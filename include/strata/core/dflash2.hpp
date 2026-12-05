@@ -67,6 +67,11 @@ public:
     bool draft(int32_t anchor, int64_t pos, cudaStream_t s, std::string& err);
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
+    /// With a draft vocabulary: tokens of the conversation the list lacks join the head's context rows (kCtxRows of
+    /// them, the oldest replaced first), so a draft can propose them; each draft's anchor joins too.  Call on `s`'s
+    /// thread between drafts.
+    void note(const int32_t* ids, int64_t n, cudaStream_t s);
+    static constexpr int kCtxRows = 1024;
 
     uint64_t vram_bytes() const { return held_; }
     double ms_draft = 0;   ///< host time queuing drafts
@@ -80,6 +85,8 @@ private:
               *base_f = nullptr;
     };
     void* dev(size_t bytes, bool& ok);
+    void forward(cudaStream_t s);   // the block, from tok_[0] and pos_[0] on the device (captured once as a graph)
+    void note_one(int32_t t, cudaStream_t s);
     /// y[T][m.rows] = x[T][m.K] m^T, 8 rows at a time (x quantized to q8_1 in xq_ first).
     void gemm(const Mat& m, const float* x, float* y, int T, cudaStream_t s) const;
 
@@ -99,7 +106,13 @@ private:
     const NativeHead* head_ = nullptr;
     uint8_t* dhead_ = nullptr;   // the head's rows for the draft vocabulary (null: the whole head)
     int32_t* dvocab_ = nullptr;
-    int64_t n_cols_ = 0;
+    int64_t n_cols_ = 0, n_base_ = 0;   // the head's rows: the list's n_base_, then the context rows
+    std::vector<uint8_t> listed_;       // per token: a row of the draft head has it
+    std::vector<int32_t> ctx_tok_;      // the context rows' tokens (-1: unused)
+    int ctx_used_ = 0, ctx_next_ = 0;
+    int32_t *h_ctx_ = nullptr, *cols_dev_ = nullptr, *h_cols_ = nullptr, *pos_ = nullptr, *h_pos_ = nullptr;
+    cudaGraphExec_t graph_ = nullptr;
+    bool graph_off_ = false;
     // scratch
     float* taps_ = nullptr;
     float *ctx_ = nullptr, *ctxn_ = nullptr;   // commit: [8][n_embd]

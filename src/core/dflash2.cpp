@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -171,6 +172,9 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_tok_) cudaFreeHost(h_tok_);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);
+    for (int32_t* p : {h_ctx_, h_cols_, h_pos_})
+        if (p) cudaFreeHost(p);
+    if (graph_) cudaGraphExecDestroy(graph_);
 }
 
 void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
@@ -403,16 +407,30 @@ bool Dflash2Drafter::load(const std::string& dir, const ModelGeometry& g, const 
         bool good = !ids.empty();
         for (int32_t t : ids) good = good && t >= 0 && t < c_.vocab;
         if (good) {
+            // the list's rows, then kCtxRows context rows (the conversation's tokens the list lacks; unused until noted)
             const int64_t rb = (int64_t) head->row_bytes();
-            n_cols_ = (int64_t) ids.size();
-            dvocab_ = (int32_t*) dev(ids.size() * 4, ok);
+            n_base_ = (int64_t) ids.size();
+            n_cols_ = n_base_ + kCtxRows;
+            dvocab_ = (int32_t*) dev((size_t) n_cols_ * 4, ok);
             dhead_ = (uint8_t*) dev((size_t) (n_cols_ * rb), ok);
-            if (!ok) { err = "dflash2: the draft head does not fit"; return false; }
+            cols_dev_ = (int32_t*) dev(4, ok);
+            if (!ok || cudaHostAlloc((void**) &h_ctx_, kCtxRows * 4, cudaHostAllocDefault) != cudaSuccess ||
+                cudaHostAlloc((void**) &h_cols_, 4, cudaHostAllocDefault) != cudaSuccess) {
+                err = "dflash2: the draft head does not fit";
+                return false;
+            }
             cudaMemcpy(dvocab_, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice);
-            strata::kernels::gather_rows((const uint8_t*) head->weights(), rb, dvocab_, n_cols_, dhead_, nullptr);
+            cudaMemset(dvocab_ + n_base_, 0, kCtxRows * 4);
+            cudaMemset(dhead_ + n_base_ * rb, 0, (size_t) (kCtxRows * rb));
+            strata::kernels::gather_rows((const uint8_t*) head->weights(), rb, dvocab_, n_base_, dhead_, nullptr);
+            *h_cols_ = (int32_t) n_base_;
+            cudaMemcpy(cols_dev_, h_cols_, 4, cudaMemcpyHostToDevice);
+            listed_.assign((size_t) c_.vocab, 0);
+            for (int32_t t : ids) listed_[(size_t) t] = 1;
+            ctx_tok_.assign(kCtxRows, -1);
             cudaDeviceSynchronize();
-            std::fprintf(stderr, "mantissa dflash2: draft head over %lld tokens (%.1f MiB)\n", (long long) n_cols_,
-                         (double) (n_cols_ * rb) / 1048576.0);
+            std::fprintf(stderr, "mantissa dflash2: draft head over %lld listed tokens and %d context rows (%.1f MiB)\n",
+                         (long long) n_base_, kCtxRows, (double) (n_cols_ * rb) / 1048576.0);
         } else {
             std::fprintf(stderr, "mantissa dflash2: %s unreadable: the draft head scores the whole vocabulary\n",
                          draft_vocab.c_str());
@@ -448,11 +466,13 @@ bool Dflash2Drafter::load(const std::string& dir, const ModelGeometry& g, const 
     cand_ids_ = (int32_t*) dev((size_t) kRows * c_.top_k * 4, ok);
     cand_lp_ = (float*) dev((size_t) kRows * c_.top_k * 4, ok);
     tok_ = (int32_t*) dev(64 * 4, ok);
+    pos_ = (int32_t*) dev(4, ok);
     ids_ = (int32_t*) dev(64 * 4, ok);
     conf_ = (float*) dev(64 * 4, ok);
     if (!ok || cudaHostAlloc((void**) &h_tok_, 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_conf_, 64 * 4, cudaHostAllocDefault) != cudaSuccess) {
+        cudaHostAlloc((void**) &h_conf_, 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_pos_, 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "dflash2: out of device memory for its rings and scratch";
         return false;
     }
@@ -471,8 +491,37 @@ bool Dflash2Drafter::load(const std::string& dir, const ModelGeometry& g, const 
                  "device (Q8_0), selector codebooks %.0f MiB in pinned RAM\n",
                  c_.layers, c_.block, c_.window, tl.c_str(), c_.causal ? "causal" : "bidirectional",
                  (double) held_ / 1048576.0, (double) c_.vocab * c_.rank * 4 / 1048576.0);
+    if (const char* v = std::getenv("MANTISSA_DFLASH2_GRAPH")) graph_off_ = std::atoi(v) == 0;
     loaded_ = true;
     return true;
+}
+
+void Dflash2Drafter::note_one(int32_t t, cudaStream_t s) {
+    if (dhead_ == nullptr || t < 0 || t >= c_.vocab || listed_[(size_t) t]) return;
+    int slot;
+    if (ctx_used_ < kCtxRows) {
+        slot = ctx_used_++;
+    } else {
+        slot = ctx_next_;
+        ctx_next_ = (ctx_next_ + 1) % kCtxRows;
+        if (ctx_tok_[(size_t) slot] >= 0) listed_[(size_t) ctx_tok_[(size_t) slot]] = 0;
+    }
+    ctx_tok_[(size_t) slot] = t;
+    listed_[(size_t) t] = 1;
+    h_ctx_[slot] = t;
+    const int64_t rb = (int64_t) head_->row_bytes(), row = n_base_ + slot;
+    cudaMemcpyAsync(dvocab_ + row, h_ctx_ + slot, 4, cudaMemcpyHostToDevice, s);
+    strata::kernels::gather_rows((const uint8_t*) head_->weights(), rb, dvocab_ + row, 1, dhead_ + row * rb, s);
+}
+
+void Dflash2Drafter::note(const int32_t* ids, int64_t n, cudaStream_t s) {
+    if (dhead_ == nullptr || !loaded_) return;
+    const int before = ctx_used_;
+    for (int64_t i = 0; i < n; ++i) note_one(ids[i], s);
+    if (ctx_used_ != before) {
+        *h_cols_ = (int32_t) (n_base_ + ctx_used_);
+        cudaMemcpyAsync(cols_dev_, h_cols_, 4, cudaMemcpyHostToDevice, s);
+    }
 }
 
 void Dflash2Drafter::gemm(const Mat& m, const float* x, float* y, int T, cudaStream_t s) const {
@@ -510,60 +559,88 @@ bool Dflash2Drafter::commit(int row0, int n, int64_t pos, cudaStream_t s, std::s
     return true;
 }
 
+void Dflash2Drafter::forward(cudaStream_t s) {
+    namespace k = strata::kernels;
+    const int B = c_.block, D1 = B - 1;
+    const int64_t N = n_embd_, groups = N / c_.conv_group;
+    cudaMemcpyAsync(tok_, h_tok_, 4, cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(pos_, h_pos_, 4, cudaMemcpyHostToDevice, s);
+    native_embed()->gather_dev(tok_, B, x_, s);
+    for (int l = 0; l < c_.layers; ++l) {
+        const Layer& D = L_[(size_t) l];
+        // attention, between the convolution's two halves
+        k::native_qsa_rms_norm_weighted(x_, D.attn_norm, xn_, (int) N, B, c_.eps, s);
+        gemm(D.conv_a, xn_, dyn_, B, s);
+        k::dflash2::dyn_conv2(xn_, dyn_, 4 * groups, D.base_a, bh_, B, N, c_.conv_group, s);
+        gemm(D.q, bh_, q_, B, s);
+        gemm(D.k, bh_, kb_, B, s);
+        gemm(D.v, bh_, vb_, B, s);
+        k::dflash2::qk_prepare(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, c_.theta, 0, B, c_.n_head, c_.n_kv, qo_,
+                               ring_k_[(size_t) l], ring_v_[(size_t) l], cap_, s, pos_);
+        k::dflash2::window_attn(qo_, ring_k_[(size_t) l], ring_v_[(size_t) l], 0, B, c_.n_head, c_.n_kv, c_.window, cap_,
+                                c_.causal, ao_, s, pos_);
+        gemm(D.o, ao_, tmp_, B, s);
+        k::dflash2::dyn_conv2(tmp_, dyn_ + 2 * groups, 4 * groups, D.base_a + 2 * N, bh_, B, N, c_.conv_group, s);
+        k::add_inplace(x_, bh_, (int64_t) B * N, s);
+        // the MLP, likewise
+        k::native_qsa_rms_norm_weighted(x_, D.post_norm, xn_, (int) N, B, c_.eps, s);
+        gemm(D.conv_f, xn_, dyn_, B, s);
+        k::dflash2::dyn_conv2(xn_, dyn_, 4 * groups, D.base_f, bh_, B, N, c_.conv_group, s);
+        gemm(D.gate, bh_, g_, B, s);
+        gemm(D.up, bh_, u_, B, s);
+        k::dflash2::swiglu(g_, u_, h_, (int64_t) B * c_.ff, s);
+        gemm(D.down, h_, tmp_, B, s);
+        k::dflash2::dyn_conv2(tmp_, dyn_ + 2 * groups, 4 * groups, D.base_f + 2 * N, bh_, B, N, c_.conv_group, s);
+        k::add_inplace(x_, bh_, (int64_t) B * N, s);
+    }
+    // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
+    k::native_qsa_rms_norm_weighted(x_ + N, norm_, xn_, (int) N, D1, c_.eps, s);
+    k::native_quantize_q8_1(xn_, xq_, (int) N, D1, s);
+    if (dhead_ != nullptr)
+        k::native_mmvq(head_->type(), dhead_, xq_, logits_, (int) N, (int) n_cols_, D1, s);
+    else
+        k::native_mmvq(head_->type(), head_->weights(), xq_, logits_, (int) N, (int) n_cols_, D1, s);
+    k::dflash2::topk_logprobs(logits_, D1, (int) n_cols_, dvocab_, c_.top_k, cand_ids_, cand_lp_, s, cols_dev_);
+    gemm(sel_h_, xn_, selh_, D1, s);
+    k::dflash2::candidate_path(cand_ids_, cand_lp_, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, ids_, conf_, s);
+    cudaMemcpyAsync(h_ids_, ids_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
+    cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
+}
+
 bool Dflash2Drafter::draft(int32_t anchor, int64_t pos, cudaStream_t s, std::string& err) {
     if (!loaded_) { err = "dflash2: not loaded"; return false; }
-    namespace k = strata::kernels;
     const auto t0 = std::chrono::steady_clock::now();
-    const int B = c_.block, D1 = B - 1;
-    const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, groups = N / c_.conv_group;
+    note_one(anchor, s);   // (the anchor's head row, when the list lacks it)
+    if (dhead_ != nullptr && *h_cols_ != (int32_t) (n_base_ + ctx_used_)) {
+        *h_cols_ = (int32_t) (n_base_ + ctx_used_);
+        cudaMemcpyAsync(cols_dev_, h_cols_, 4, cudaMemcpyHostToDevice, s);
+    }
+    h_tok_[0] = anchor;
+    h_pos_[0] = (int32_t) pos;
     try {
-        h_tok_[0] = anchor;
-        cudaMemcpyAsync(tok_, h_tok_, 4, cudaMemcpyHostToDevice, s);
-        native_embed()->gather_dev(tok_, B, x_, s);
-        for (int l = 0; l < c_.layers; ++l) {
-            const Layer& D = L_[(size_t) l];
-            // attention, between the convolution's two halves
-            k::native_qsa_rms_norm_weighted(x_, D.attn_norm, xn_, (int) N, B, c_.eps, s);
-            gemm(D.conv_a, xn_, dyn_, B, s);
-            k::dflash2::dyn_conv2(xn_, dyn_, 4 * groups, D.base_a, bh_, B, N, c_.conv_group, s);
-            gemm(D.q, bh_, q_, B, s);
-            gemm(D.k, bh_, kb_, B, s);
-            gemm(D.v, bh_, vb_, B, s);
-            k::dflash2::qk_prepare(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, c_.theta, pos, B, c_.n_head, c_.n_kv, qo_,
-                                   ring_k_[(size_t) l], ring_v_[(size_t) l], cap_, s);
-            k::dflash2::window_attn(qo_, ring_k_[(size_t) l], ring_v_[(size_t) l], pos, B, c_.n_head, c_.n_kv, c_.window,
-                                    cap_, c_.causal, ao_, s);
-            gemm(D.o, ao_, tmp_, B, s);
-            k::dflash2::dyn_conv2(tmp_, dyn_ + 2 * groups, 4 * groups, D.base_a + 2 * N, bh_, B, N, c_.conv_group, s);
-            k::add_inplace(x_, bh_, (int64_t) B * N, s);
-            // the MLP, likewise
-            k::native_qsa_rms_norm_weighted(x_, D.post_norm, xn_, (int) N, B, c_.eps, s);
-            gemm(D.conv_f, xn_, dyn_, B, s);
-            k::dflash2::dyn_conv2(xn_, dyn_, 4 * groups, D.base_f, bh_, B, N, c_.conv_group, s);
-            gemm(D.gate, bh_, g_, B, s);
-            gemm(D.up, bh_, u_, B, s);
-            k::dflash2::swiglu(g_, u_, h_, (int64_t) B * c_.ff, s);
-            gemm(D.down, h_, tmp_, B, s);
-            k::dflash2::dyn_conv2(tmp_, dyn_ + 2 * groups, 4 * groups, D.base_f + 2 * N, bh_, B, N, c_.conv_group, s);
-            k::add_inplace(x_, bh_, (int64_t) B * N, s);
+        if (graph_ == nullptr && !graph_off_) {   // captured once: the block reads its anchor and position on the device
+            cudaGraph_t g = nullptr;
+            bool ok = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+            if (ok) forward(s);
+            ok = cudaStreamEndCapture(s, &g) == cudaSuccess && ok && g != nullptr &&
+                 cudaGraphInstantiate(&graph_, g, 0) == cudaSuccess;
+            if (g != nullptr) cudaGraphDestroy(g);
+            if (!ok) {
+                (void) cudaGetLastError();
+                graph_ = nullptr;
+                graph_off_ = true;
+                std::fprintf(stderr, "mantissa dflash2: the draft could not be captured as a graph; drafting without one\n");
+            }
         }
-        // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
-        k::native_qsa_rms_norm_weighted(x_ + N, norm_, xn_, (int) N, D1, c_.eps, s);
-        k::native_quantize_q8_1(xn_, xq_, (int) N, D1, s);
-        if (dhead_ != nullptr)
-            k::native_mmvq(head_->type(), dhead_, xq_, logits_, (int) N, (int) n_cols_, D1, s);
-        else
-            k::native_mmvq(head_->type(), head_->weights(), xq_, logits_, (int) N, (int) n_cols_, D1, s);
-        k::dflash2::topk_logprobs(logits_, D1, (int) n_cols_, dvocab_, c_.top_k, cand_ids_, cand_lp_, s);
-        gemm(sel_h_, xn_, selh_, D1, s);
-        k::dflash2::candidate_path(cand_ids_, cand_lp_, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, ids_, conf_, s);
-        cudaMemcpyAsync(h_ids_, ids_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
-        cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
+        if (graph_ != nullptr) {
+            if (cudaGraphLaunch(graph_, s) != cudaSuccess) { err = "dflash2: the draft graph did not launch"; return false; }
+        } else {
+            forward(s);
+        }
     } catch (const std::exception& e) {
         err = std::string("dflash2 draft: ") + e.what();
         return false;
     }
-    (void) AQ;
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: draft failed on the device"; return false; }
     ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++rounds;
