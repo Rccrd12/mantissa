@@ -50,7 +50,8 @@ UD-Q3_K_XL, UD-IQ4_XS, UD-IQ4_NL, UD-Q4_K_M and UD-Q4_K_XL: 28.7 to 36.2 GB, wit
 the settings `MANTISSA_*`, the configs `mantissa-<model>.json`. The old names still work for now, so nothing has to
 change on update:
 
-- `./maya.sh`, `START-MAYA.bat` and `maya.py` start the renamed ones; `serve/server.py --engine maya` still works.
+- `serve/server.py --engine maya` still works. The old launchers `./maya.sh`, `START-MAYA.bat` and `maya.py` are gone:
+  use `./mantissa.sh`, `START-MANTISSA.bat` and `mantissa.py`.
 - A `MAYA_X` setting (environment, a config's `"env"`, `cmake -DMAYA_X=...`) counts as `MANTISSA_X` when that one is
   not set.
 - A config from before (`maya-<model>.json`) is still found, and one that names `build/maya` or `build/maya-ik2`
