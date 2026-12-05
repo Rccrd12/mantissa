@@ -1,7 +1,7 @@
 // serve/web/trace.js - an answer's reasoning as a trace: its steps (a paragraph each) on a vertical rail, the MCP tool
 // calls it made as square nodes where it made them.  While the model thinks, a live card: its clock, the step it is on in
 // full and the last one or two as single lines - never the whole list, which runs to hundreds of steps on a long think.
-// Afterwards a capsule: "Thought for 4 min", a bar standing for the whole reasoning with a coral tick at each tool call,
+// Afterwards a capsule: "Thought for 4 min", at most 8 marks standing for the whole reasoning (a square at a tool call),
 // and the true numbers; opened, the trace - its first and last steps, each tool call with the steps around it, and the
 // runs in between folded into one row that opens a slice at a time.  Painted in place (chat-view.js' Answer), its rows
 // kept and patched by key: a frame of a live answer touches a text node or two, not the list.
@@ -148,13 +148,21 @@ const toolRow = (m, k) => {
           html: `<div class="trace-row trace-tool" role="listitem"><span class="trace-node"><span class="trace-sq">${ico("tool")}</span></span>${toolHtml(t, k)}</div>`};
 };
 
-// ------------------------------------------------------------------ the bar: the whole reasoning, its tool calls on it
-// fixed width, whatever the length: a tick where each tool call was made, by its place in the reasoning's characters
+// ------------------------------------------------------------------ the marks: the whole reasoning in at most 8 signs
+// a dot a step and a coral square a tool call, in order, while they fit; past 8 the reasoning is cut into 8 equal
+// stretches by its characters, a dot each, a square where a tool call was made in it - 300 tokens or 30,000, 8 signs
+const MARKS = 8;
 function barHtml(m) {
-  const len = (m.reasoning || "").length || 1;
-  const ticks = (m.tools || []).filter((t) => inTrace(m, t))
-    .map((t) => `<i style="left:${Math.min(100, Math.max(0, (100 * (t.rat || 0)) / len)).toFixed(1)}%"></i>`).join("");
-  return `<span class="trace-bar" aria-hidden="true"><span class="trace-bar__fill"></span>${ticks}</span>`;
+  const items = itemsOf(m);
+  let marks;
+  if (items.length <= MARKS) marks = items.map((x) => x[0] === "t");
+  else {
+    const len = (m.reasoning || "").length || 1;
+    marks = new Array(MARKS).fill(false);
+    for (const t of (m.tools || []).filter((t) => inTrace(m, t)))
+      marks[Math.min(MARKS - 1, Math.floor((MARKS * Math.max(0, t.rat || 0)) / len))] = true;
+  }
+  return `<span class="trace-marks" aria-hidden="true">${marks.map((t) => t ? "<b></b>" : "<i></i>").join("")}</span>`;
 }
 
 // the thinking level the answer was asked with: Gauge's needle (ui.js), as markup

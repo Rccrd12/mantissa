@@ -309,11 +309,10 @@
 .think:not([data-state="wait"]):not([data-state="cap"]) > .think-cap,
 .think[data-state="wait"] > .think-card, .think[data-state="cap"] > .think-card { display: none; }
 .think-cap.is-stopped .think-cap__ico { color: var(--st-ink-muted); }
-/* the bar: fixed width, whatever the length */
-.trace-bar { position: relative; flex: none; width: 58px; height: 12px; }
-.trace-bar__fill { position: absolute; left: 0; right: 0; top: 4px; height: 4px; border-radius: 2px;
-                   background: color-mix(in srgb, var(--st-ink-muted) 34%, transparent); }
-.trace-bar i { position: absolute; top: 0; width: 3px; height: 12px; margin-left: -1.5px; border-radius: 1.5px; background: var(--st-accent); }
+/* the marks: at most 8, whatever the length - a dot a step (or a stretch), a coral square at a tool call */
+.trace-marks { flex: none; display: inline-flex; align-items: center; gap: 4px; height: 12px; padding: 0 1px; }
+.trace-marks i { width: 6px; height: 6px; border-radius: 50%; background: color-mix(in srgb, var(--st-ink-muted) 60%, transparent); }
+.trace-marks b { width: 7px; height: 7px; border-radius: 2px; background: var(--st-accent); }
 
 .think-card { border-radius: var(--mt-r-card, 12px); background: var(--st-card); box-shadow: inset 0 0 0 1px var(--st-line); }
 .think-head { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 0 10px 0 16px; font-variant-numeric: tabular-nums; }
@@ -413,7 +412,7 @@
   .tool__body { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
   .trace { padding: 2px 12px 12px 10px; }
   .think-head { padding-left: 14px; gap: 8px; }
-  .think-head__btn .think-lv, .think-head__btn .trace-bar { display: none; }
+  .think-head__btn .think-lv, .think-head__btn .trace-marks { display: none; }
   .think-cap__nums { display: none; }
   .msg-error__text, .msg-error__btns { margin-left: 0; }
 }
