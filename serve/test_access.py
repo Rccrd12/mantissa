@@ -9,6 +9,7 @@ listen switch moving the server without a restart.  Against the mock engine; ano
 from __future__ import annotations
 
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -353,6 +354,27 @@ class Gate(unittest.TestCase):
         if lan:
             with self.assertRaises(OSError):
                 socket.create_connection((lan, self.port), timeout=2).close()
+
+    def test_listen_falls_back_to_a_restart(self):
+        """Where the address cannot be swapped live: the page is told, and offers mantissa.py's restart (never a silent
+        model reload)."""
+        from unittest import mock
+        import serve.server as SV
+        with mock.patch.object(SV, "rebind", side_effect=OSError("in use")), \
+                mock.patch.dict(os.environ, {"MANTISSA_RESTART_ON_UPDATE": ""}):
+            self.assertEqual(self.svc.set_listen(True)["applied"], "next start")
+        self.assertTrue(self.svc.access.listen())                          # (saved for the next start all the same)
+        self.svc.config_path = str(Path(self.tmp.name) / "mantissa-x.json")
+        with mock.patch.object(SV, "rebind", side_effect=OSError("in use")), \
+                mock.patch.dict(os.environ, {"MANTISSA_RESTART_ON_UPDATE": "1"}), \
+                mock.patch.object(self.svc, "_restart_into") as again:
+            self.assertEqual(self.svc.set_listen(True)["applied"], "restart")
+            again.assert_not_called()
+            self.assertEqual(self.svc.set_listen(True, restart=True)["applied"], "restarting")
+            again.assert_called_once()
+        self.svc.host_from = "--host"
+        with self.assertRaises(ValueError):
+            self.svc.set_listen(False)
 
 
 if __name__ == "__main__":

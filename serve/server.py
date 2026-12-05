@@ -2816,7 +2816,7 @@ class Service:
         return {"mode": self.access.mode(self.api_key), "chosen": self.access.chosen(),
                 "secret": {m: self.access.has_secret(m) for m in ("pin", "password")},
                 "local": local, "client": who.cls, "https": who.https, "signed_in": bool(session),
-                "listen": {"all": everywhere, "host": host, "port": port, "fixed": self.host_from,
+                "listen": {"all": everywhere, "want": self.access.listen(), "host": host, "port": port, "fixed": self.host_from,
                            "saved": self.access.path is not None,
                            "restarts": bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE"))},
                 "api_key": {"set": bool(keys), "from": self.api_key_from, "key": keys[0] if local and keys else None},
@@ -2865,10 +2865,11 @@ class Service:
             self.api_key_from = "page"
         self.api_key = key
 
-    def set_listen(self, on: bool) -> dict:
+    def set_listen(self, on: bool, restart: bool = False) -> dict:
         """Let other devices reach Mantissa (every interface) or this PC only.  Saved for the next starts, and applied now
-        without a restart (rebind: the model stays loaded); where the address cannot be swapped live, Mantissa starts again
-        on it when mantissa.py started it, else from the next start."""
+        without a restart (rebind: the model stays loaded).  Where the address cannot be swapped live, the answer says so
+        ("restart": the page offers it, the model loads again) - with `restart` Mantissa then starts again on it when
+        mantissa.py started it ("restarting"); else it applies from the next start."""
         host, port = getattr(self, "listen", None) or ("127.0.0.1", None)
         if self.host_from:
             raise ValueError(f"Mantissa was started with --host {host}: that address stays until it is started without it")
@@ -2880,13 +2881,16 @@ class Service:
                 rebind(self, want)
             except OSError as e:
                 print(f"[mantissa] could not move to {want}:{port} at once ({e})", flush=True)
-                if os.environ.get("MANTISSA_RESTART_ON_UPDATE") and self.config_path and self.access.path is not None:
+                can = bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE") and self.config_path and self.access.path)
+                if can and restart:
+                    self._restart_busy()
                     self._restart_into(Path(self.config_path), "access")
-                    applied = "restart"
+                    applied = "restarting"
                 else:
-                    applied = "next start"
-        print(f"[mantissa] other devices {'can' if on else 'cannot'} reach Mantissa"
-              + {"now": "", "restart": ": it starts again", "next start": " from its next start"}[applied], flush=True)
+                    applied = "restart" if can else "next start"
+        print(f"[mantissa] other devices {'can' if on else 'cannot'} reach Mantissa" +
+              {"now": "", "restarting": ": it starts again", "restart": " once it starts again",
+               "next start": " from its next start"}[applied], flush=True)
         if on and applied == "now" and os.name == "nt":
             print("       Windows may ask whether Python may use your networks: allow Private networks", flush=True)
         return {"on": on, "applied": applied}
@@ -5960,7 +5964,7 @@ def make_handler(svc: Service):
                 elif path == "/api/access/listen":
                     if not isinstance(req.get("on"), bool):
                         raise ValueError('send {"on": true} or {"on": false}')
-                    out = svc.set_listen(req["on"])
+                    out = svc.set_listen(req["on"], restart=req.get("restart") is True)
                 elif path == "/api/access/key":
                     out = svc.regenerate_key(keep=self.session)
                 else:
