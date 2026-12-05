@@ -1,8 +1,7 @@
 // serve/web/server.js - what the page asks the server: its health (the model, its defaults), the live metrics every
 // second, the MCP servers, the context size and port (each a restart), the update, the shared settings and the report.
 import {api, ctxfmt, esc, fmt, headers} from "./lib.js";
-import {DEFAULTS, P, PENALTIES, S, THINKING, changeToast, confirmDialog, dismissToast, emit, loadPrefs, modelId, newModelCheck,
-        setFamily, toast} from "./state.js";
+import {DEFAULTS, P, PENALTIES, S, THINKING, confirmDialog, emit, loadPrefs, modelId, newModelCheck, setFamily, toast} from "./state.js";
 
 // ------------------------------------------------------------------ health: the model and its recommended settings
 let onHealth = () => {};
@@ -341,6 +340,8 @@ export async function loadUpdate(force = false) {
   emit();
   return S.update;
 }
+import {changeToast, dismissToast} from "./state.js";   // (the update's note in the corner, and its progress)
+
 // a new version out: a note in the bottom right corner when the page opens, until it is closed - with Update where
 // Mantissa can update itself (the Windows app: it downloads and installs the new installer by itself)
 let announced = false;
