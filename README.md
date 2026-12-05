@@ -1,22 +1,32 @@
 <h1 align="center">Mantissa</h1>
 
-<p align="center"><b>Inkling 2 Mini at 35–40 tok/s on an 8 GB laptop GPU with a 128K context, about twice the best llama.cpp setup. Plug and play: give it the model and a context size, and it picks the rest.</b></p>
+<p align="center"><b>Big mixture-of-experts models on small GPUs. On one 8 GB laptop GPU: Inkling 2 Mini at 35–40 tok/s with a 128K context, about twice the best llama.cpp setup, and Qwen4-35B-A3B at 55–62 tok/s. Plug and play: give it the model and a context size, and it picks the rest.</b></p>
 
 <p align="center">
-An inference engine for <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini">Thinking Machines' Inkling 2 Mini</a>, built for GPUs that can't hold the whole model. Based on the Inkling engine of <a href="https://github.com/mw00/project-maya">Project Maya</a>, by way of alesha-pro's <a href="https://github.com/alesha-pro/maya-inkling-mini">maya-inkling-mini</a> (<a href="#credits">credits</a>).<br>
-On the same laptop it's ahead of the best llama.cpp setup found on both counts, with no hand tuning: about twice the decode speed (1.9–2.3×), and faster on long prompts too (a 37K-token prompt in 33–37 s against 38.5–42 s). Up to 128K context on 8 GB, and about 20 tok/s with the laptop limited to 4 GB of VRAM. Measured on two machines so far: numbers from other cards are very welcome.
+An inference engine for <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini">Thinking Machines' Inkling 2 Mini</a> and <a href="https://huggingface.co/Qwen/Qwen4-35B-A3B">Qwen4-35B-A3B</a>, built for GPUs that can't hold the whole model: the experts that don't fit stay in RAM, and the ones a conversation uses most are kept on the GPU. Based on the Inkling engine of <a href="https://github.com/mw00/project-maya">Project Maya</a>, by way of alesha-pro's <a href="https://github.com/alesha-pro/maya-inkling-mini">maya-inkling-mini</a> (<a href="#credits">credits</a>).<br>
+With Inkling 2 Mini, on the same laptop it's ahead of the best llama.cpp setup found on both counts, with no hand tuning: about twice the decode speed (1.9–2.3×), and faster on long prompts too (a 37K-token prompt in 33–37 s against 38.5–42 s). Up to 128K context on 8 GB, and about 20 tok/s with the laptop limited to 4 GB of VRAM. Measured on two machines so far: numbers from other cards are very welcome.
 </p>
 
 <p align="center">
 <a href="https://github.com/Rccrd12/mantissa/releases/latest"><b>Download for Windows</b></a> ·
 <a href="#quick-start"><b>Quick start</b></a> ·
 <a href="#benchmarks"><b>Benchmarks</b></a> ·
+<a href="#qwen4-35b-a3b"><b>Qwen4-35B-A3B</b></a> ·
 <a href="bench/inkling2-mini/colab-plug-and-play.ipynb"><b>Reproduce on Colab</b></a> ·
 <a href="#how-it-fits-in-8-gb"><b>How it works</b></a> ·
 <a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF"><b>Weights</b></a>
 </p>
 
 <p align="center"><img src="assets/inkling2-mini-8gb-bench.svg" alt="On an RTX 5070 Laptop 8 GB with a 128K context, mantissa-ik2 decodes Inkling 2 Mini at 34 to 40 tok/s after a 5,500-token prompt, against 19.9 and 18.3 for llama.cpp with the best expert offload found (Q3 and Q4), 14.1 for the original engine and 7 to 8 for Unsloth Studio automatic settings. It reads a 37K-token prompt in 33 to 37 s, against 38.5 and 42.1 s for tuned llama.cpp and 2 min 05 s for Unsloth Studio automatic settings." width="860"></p>
+
+## Models
+
+| Model | Engine | On an RTX 5070 Laptop 8 GB (32 GB RAM) | How to start |
+|---|---|---|---|
+| [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26B looped MoE) | `mantissa-ik2` | 35–40 tok/s decoded at 128K context, prompts at about 1,000 tok/s | the [Windows download](#download-and-run-windows), or [build from source](#build-from-source-linux-and-windows) |
+| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (35B, 3B active) | `mantissa` | 55–62 tok/s decoded with its own MTP drafter, prompts at about 1,000 tok/s | `./mantissa.sh` (`START-MANTISSA.bat` on Windows): [Qwen4-35B-A3B](#qwen4-35b-a3b) |
+
+Both serve an OpenAI- and Anthropic-compatible API with a chat dashboard in the browser. Everything below up to [Qwen4-35B-A3B](#qwen4-35b-a3b) is about Inkling 2 Mini.
 
 ## At a glance: where it wins, where it doesn't, and why
 
@@ -239,7 +249,16 @@ Prefill runs at 2,742 tok/s on 4K tokens. The configs for that path are in [`doc
 
 ## Qwen4-35B-A3B
 
-The same repository also runs [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (35B parameters, 3B active) on its own engine, from unsloth's UD-Q4_K_S GGUF, made for one 8 GB GPU in a PC with 32 GB of RAM: 53–60 tok/s decoded on the RTX 5070 Laptop above, with the model's own MTP block drafting. `./mantissa.sh` (`START-MANTISSA.bat` on Windows) checks the PC, builds the engine, downloads and checks the model and starts it: see [docs/SETUP.md](docs/SETUP.md) and [docs/MODELS.md](docs/MODELS.md). The other models Project Maya ran (GLM, DeepSeek, MiniMax, Hy4, Qwen3.8) and its AMD, Apple and EXL3 paths are not part of this repository.
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (35B parameters, 3B active) runs on its own engine, `mantissa`, from unsloth's UD-Q4_K_S GGUF. It is made for one 8 GB GPU in a PC with 32 GB of RAM: 55–62 tok/s decoded on the RTX 5070 Laptop above, depending on the prompt, with the model's own MTP block drafting. The experts that don't fit on the GPU stay in RAM and the engine keeps the most used ones in VRAM, adjusting as the conversation goes. The KV cache is INT8, and pictures go through the model's vision tower.
+
+```bash
+git clone https://github.com/Rccrd12/mantissa && cd mantissa
+./mantissa.sh          # Windows: START-MANTISSA.bat
+```
+
+The first run checks the PC, builds the engine, downloads and checks the model (34.2 GB), builds its pack and opens the dashboard on http://127.0.0.1:8080; later runs just start it. More in [docs/SETUP.md](docs/SETUP.md), [docs/MODELS.md](docs/MODELS.md) and [docs/SETTINGS.md](docs/SETTINGS.md#qwen4-35b-a3b).
+
+The other models Project Maya ran (GLM, DeepSeek, MiniMax, Hy4, Qwen3.8) and its AMD, Apple and EXL3 paths are not part of this repository.
 
 ## Credits
 
@@ -252,7 +271,7 @@ Contributions to the original project that this one builds on:
 * [@joeldeteves](https://github.com/joeldeteves): `--parallel` continuous batching with a paged KV pool ([#5](https://github.com/alesha-pro/maya-inkling-mini/pull/5)).
 * [@mkultraware](https://github.com/mkultraware): the Windows `serve_multi` fix and host-RAM conversation caching ([#10](https://github.com/alesha-pro/maya-inkling-mini/pull/10), [#11](https://github.com/alesha-pro/maya-inkling-mini/pull/11)).
 
-Weights: [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and its drafter by Thinking Machines, GGUF by [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF). This is the engine [Lumo](https://github.com/Rccrd12/Lumo) runs for Inkling 2 Mini.
+Weights: [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and its drafter by Thinking Machines, [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) by the Qwen team, GGUFs by [Unsloth](https://huggingface.co/unsloth). This is the engine [Lumo](https://github.com/Rccrd12/Lumo) runs for Inkling 2 Mini.
 
 ## License
 
