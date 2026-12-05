@@ -2,7 +2,7 @@
 // the toasts, the model's logo and the thinking speedometer.
 import {html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, ctxfmt, modelLogo} from "./lib.js";
-import {S, closeDialog, dismissToast} from "./state.js";
+import {LEVELS, S, closeDialog, dismissToast} from "./state.js";
 
 export const Icon = ({name, sm, lg, cls = ""}) => html`
   <svg class=${`st-icon${sm ? " st-icon--sm" : ""}${lg ? " st-icon--lg" : ""}${cls ? " " + cls : ""}`} aria-hidden="true">
@@ -24,12 +24,16 @@ export function ModelLogo({model, size = 32, cls = ""}) {
         : html`<${Icon} name="cpu" sm/>`}</span>`;
 }
 
-// the thinking level as a speedometer: its needle points further right the longer the model thinks
-const NEEDLE = {none: -70, auto: -47, low: -25, medium: 0, high: 25, xhigh: 47, max: 70};
-export const Gauge = ({level, cls = ""}) => html`
-  <svg class=${`gauge ${cls}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"
-    stroke-linejoin="round" aria-hidden="true"><path d="M3.34 19a10 10 0 1 1 17.32 0"/>
-    <path d="M12 14V8.5" transform=${`rotate(${NEEDLE[level] ?? 25} 12 14)`}/></svg>`;
+// the thinking level as a speedometer: its arc fills up to the level set, among the model's own (Off: empty, its longest:
+// full), and its needle points there
+export function Gauge({level, cls = ""}) {
+  const n = LEVELS.length, i = LEVELS.findIndex((l) => l.id === level), f = i < 0 || n < 2 ? 0.5 : i / (n - 1);
+  return html`<svg class=${`gauge ${cls}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"
+    stroke-linejoin="round" aria-hidden="true"><path class="gauge__track" d="M3.34 19a10 10 0 1 1 17.32 0"/>
+    ${f > 0 ? html`<path class="gauge__fill" d="M3.34 19a10 10 0 1 1 17.32 0" pathLength="100" stroke-dasharray=${`${(f * 100).toFixed(1)} 100`}/>` : null}
+    <path class="gauge__needle" d="M12 14V7.5" transform=${`rotate(${(240 * f - 120).toFixed(1)} 12 14)`}/>
+    <circle class="gauge__hub" cx="12" cy="14" r="1.7"/></svg>`;
+}
 
 // a shortcut as keycaps: "Ctrl ⇧ O" is three keys, a <kbd> each inside the combination's <kbd> (as HTML nests them)
 export const Kbd = ({k}) => html`<kbd class="kbd">${String(k).split(" ").filter(Boolean).map((x) => html`<kbd>${x}</kbd>`)}</kbd>`;
@@ -64,8 +68,9 @@ export function menuKeys(e) {
   if (n) { e.preventDefault(); n.focus(); }
 }
 // a menu opened from a button, placed on the screen itself (a scrolling list or a dialog never cuts it off): below its
-// button, or above when there is more room there; focus goes to its first item
-export function Menu({open, onClose, anchor, cls = "", label, children, align = "right", width}) {
+// button, or above when there is more room there (prefer="up": above whenever it fits, as a message box's menus); focus
+// goes to its first item
+export function Menu({open, onClose, anchor, cls = "", label, children, align = "right", width, prefer}) {
   const ref = useRef(null);
   const [pos, setPos] = useState(null);
   useDismiss(open, onClose, ref, anchor);
@@ -76,7 +81,7 @@ export function Menu({open, onClose, anchor, cls = "", label, children, align = 
       const a = anchor.current.getBoundingClientRect(), m = ref.current;
       const w = m.offsetWidth, h = m.scrollHeight;
       const below = innerHeight - a.bottom - 12, above = a.top - 12;
-      const up = below < Math.min(h, 360) && above > below;
+      const up = prefer === "up" ? above >= Math.min(h, 360) || above > below : below < Math.min(h, 360) && above > below;
       const left = Math.max(8, Math.min(align === "left" ? a.left : a.right - w, innerWidth - w - 8));
       setPos({left, up, y: up ? innerHeight - a.top + 4 : a.bottom + 4, max: Math.max(160, (up ? above : below) - 4)});
     };

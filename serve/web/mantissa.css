@@ -128,11 +128,11 @@ html, body { background: var(--mt-ground); }
 .side__foot { border-top: 0; }
 
 /* ---------------------------------------------------------------- the page's header */
-.model-btn { height: 40px; padding: 0 14px; border-radius: var(--st-r-pill); background: var(--st-fill); font-size: 15px; font-weight: 700; }
+/* (the phone's model button; wider, the model and its context are one capsule: app.css .head-cap) */
+.model-btn { height: 40px; padding: 0 14px; border-radius: var(--mt-r-ctl, 8px); background: var(--st-fill); font-size: 15px; font-weight: 700; }
 .model-btn:hover, .model-btn.is-open { background: var(--st-fill-hover); }
-.meter { height: 40px; padding: 0 14px; border-radius: var(--st-r-pill); background: var(--st-fill); color: var(--st-ink-soft);
-         font-family: var(--st-font-mono); font-size: 12px; }
 .chat-head .icon-btn { border-radius: var(--st-r-md); }
+.chat--empty .chat-head { border-bottom-color: transparent; }   /* (a new chat: nothing scrolls under it) */
 
 /* ---------------------------------------------------------------- messages */
 .you__bubble { border-radius: 22px 22px 6px 22px; background: var(--st-surface-2); padding: 12px 18px; }
@@ -164,16 +164,16 @@ html, body { background: var(--mt-ground); }
 .set-block .code__gut { display: none; }
 
 /* ---------------------------------------------------------------- the message box */
+/* (its look is app.css' own, in the Strumento tokens; the light theme: the box white on the page, its model strip and the
+   cards inside it the card's grey) */
 .chat__dock::before { background: linear-gradient(to bottom, transparent, var(--st-bg)); }
-.composer { background: var(--st-card); border: 1px solid var(--st-line-strong); border-radius: 26px; padding: 10px;
-            box-shadow: 0 10px 30px rgba(0,0,0,.18); }
-.composer:focus-within { border-color: color-mix(in srgb, var(--st-accent) 55%, transparent); }
-.composer .icon-btn--round { border: 1px solid var(--st-line-strong); }
-.think-chip { height: 36px; border: 1px solid var(--st-line-strong); background: transparent; font-weight: 600; }
-.think-chip:hover, .think-chip.is-open { background: var(--st-fill-hover); }
-.send { width: 40px; height: 40px; }
-.chip { border-radius: var(--st-r-pill); }
-.chip--file { border-radius: 14px; }
+[data-theme="light"] .composer { background: var(--st-surface); box-shadow: var(--mt-ctl-hi, none), 0 1px 2px rgba(24,24,29,.04), 0 8px 26px rgba(24,24,29,.07); }
+[data-theme="light"] .composer:focus-within { box-shadow: 0 0 0 4px color-mix(in srgb, var(--st-accent) 10%, transparent), 0 8px 26px rgba(24,24,29,.07); }
+[data-theme="light"] .cstrip { background: var(--st-card); }
+[data-theme="light"] .file-card, [data-theme="light"] .stat-tile { background: var(--st-card); box-shadow: none; }
+[data-theme="light"] .think-pop__track { background: var(--st-fill); box-shadow: none; }
+[data-theme="light"] .cstrip__logo, [data-theme="light"] .model-menu__card .model-logo, [data-theme="light"] .head-cap__model .model-logo {
+  background: var(--st-surface); box-shadow: inset 0 0 0 1px var(--st-line-strong); }
 
 /* ---------------------------------------------------------------- controls everywhere: Strumento's corners (components.css) */
 .field, .input, input[type="text"], input[type="search"], input[type="password"], input[type="number"], input[type="url"], select, textarea.field {
