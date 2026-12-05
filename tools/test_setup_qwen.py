@@ -339,5 +339,62 @@ class Qwen4(unittest.TestCase):
         self.assertNotIn("--kv-resident", args)
 
 
+class Tiers(unittest.TestCase):
+    """The settings by the card's VRAM (qwen4_tier): 6 GB a 32K context, 900 MiB of reserve and the prompt chunk
+    the cache can lend; 8-12 GB as measured on the 8 GB laptop; 16 GB and more 128K; under 5.5 GiB the setup stops
+    unless asked to go on."""
+
+    def test_rows(self):
+        row = lambda v: (lambda t: (t["context"], t["reserve_mib"], t["prefill"], t["small"]))(mantissa.qwen4_tier(v))  # noqa: E731
+        self.assertEqual(row(4.0), (32768, 900, "auto", True))
+        self.assertEqual(row(6.0), (32768, 900, "auto", False))
+        self.assertEqual(row(8151 / 1024), (65536, 1200, "2048", False))
+        self.assertEqual(row(12.0), (65536, 1200, "2048", False))
+        self.assertEqual(row(16.0), (131072, 1200, "2048", False))
+        self.assertEqual(row(24.0), (131072, 1200, "2048", False))
+        self.assertEqual(row(0.0), (65536, 1200, "2048", False))      # (not known: the measured row)
+
+    def test_vram(self):
+        self.assertEqual(mantissa.qwen4_vram_gib([{"vram_gb": 8.0}, {"vram_gb": 6.0}]), 14.0)
+        self.assertEqual(mantissa.qwen4_vram_gib([{"vram_gb": 64.0, "unified_memory": True}]), 0.0)
+
+    def test_small_gpu(self):
+        a = type("A", (), dict(yes=True, allow_small_gpu=False))()
+        with patch.object(mantissa, "warn"), patch.object(mantissa, "ok"):
+            mantissa.check_small_gpu(a, 6.0)                            # (6 GB: nothing asked)
+            with self.assertRaises(SystemExit), patch.object(mantissa, "fail", side_effect=SystemExit):
+                mantissa.check_small_gpu(a, 4.0)                        # (--yes: going on is not the recommended answer)
+            a.allow_small_gpu = True
+            mantissa.check_small_gpu(a, 4.0)
+
+    def test_config(self):
+        """A 6 GB card's config: --prefill auto and 900 MiB; a config before with the old default 1200 does not hold
+        it there, a reserve set by hand is kept, --vram-reserve-mib on the command line wins."""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        pack = d / "m" / "pack"
+        (pack / "tokenizer").mkdir(parents=True)
+        A = lambda r=None: type("A", (), dict(port=None, env=[], host=None, api_key=None, vram_reserve_mib=r))()  # noqa: E731
+        pc = {"gpus": [{"index": 0, "vram_gb": 6.0}]}
+
+        def write(a):
+            with patch.object(mantissa, "ROOT", d), patch.object(mantissa, "write_run_script", lambda *x: d / "run"), \
+                    patch.object(mantissa, "ok"):
+                p = mantissa.write_config_qwen(a, pc, {}, pack, d / "x.gguf", 32768, d, d / "m", None, Q4, d / "y.gguf")
+            args = json.loads(p.read_text())["args"]
+            return p, args[args.index("--prefill") + 1], args[args.index("--vram-reserve-mib") + 1]
+
+        p, prefill, reserve = write(A())
+        self.assertEqual((prefill, reserve), ("auto", "900"))
+        c = json.loads(p.read_text())
+        c["args"][c["args"].index("--vram-reserve-mib") + 1] = "1200"     # (an older setup's default)
+        p.write_text(json.dumps(c))
+        self.assertEqual(write(A())[2], "900")
+        c["args"][c["args"].index("--vram-reserve-mib") + 1] = "1500"     # (set by hand)
+        p.write_text(json.dumps(c))
+        self.assertEqual(write(A())[2], "1500")
+        self.assertEqual(write(A(700))[2], "700")
+
+
 if __name__ == "__main__":
     unittest.main()

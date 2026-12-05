@@ -110,8 +110,26 @@ QWEN4_KV_Q4_VRAM = 0.12
 # (--cuda-loading lazy: the engine's default EAGER module loading also loads all of cuBLAS at the first prompt - +1.9 GB
 # of RAM and ~240 MB of VRAM there; lazy kept >= 1.2 GB of RAM available at 128K, where EAGER left 0.3-0.5 GB and the
 # expert pool faulting, and decoded 46.7 against 42.7 tok/s (medians of 3 interleaved pairs); images unchanged)
-QWEN4_ARGS = ["--ple-io", "direct", "--ple-inflight", "256", "--experts-from-gguf", "auto", "--vram-reserve-mib", "1200",
+QWEN4_ARGS = ["--ple-io", "direct", "--ple-inflight", "256", "--experts-from-gguf", "auto",
               "--adapt-every", "1", "--adapt-swaps", "24", "--cuda-loading", "lazy"]
+# The settings that depend on the card (qwen4_tier).  The engine holds ~3.0-3.4 GiB of VRAM whatever the card (the
+# dense weights and the head ~2.3, the MTP drafter ~0.3, the KV cache, CUDA's context and graphs) and the expert cache
+# takes what is left above the reserve - ~1.9 MB an expert in UD-Q4_K_S, 10,240 of them.  Measured only on 8 GB
+# (62 tok/s, 1200 MiB reserve); the other rows are set from the code and are what the field tests check:
+#   - under QWEN4_MIN_VRAM_GIB (a 4 GB card: 3.6-3.8 GiB free) the fixed part and the reserve leave the cache empty and
+#     the first prompt's own buffers (~1.5 GiB at 2048 tokens) do not fit: the setup says so and points to Inkling;
+#   - up to 7 GiB (6 GB cards): a 32K context (its KV cache 4-bit and all in VRAM: ~0.2 GiB), 900 MiB of reserve
+#     (~160 experts more than 1200 on a card whose whole cache is ~600) and --prefill auto (the prompt's chunk the
+#     largest the cache can lend, so no first prompt runs out of memory);
+#   - 8-14 GB: as measured on the 8 GB laptop - 64K, 1200 MiB, chunks of 2048;
+#   - 15 GB and more: 128K (4-bit, ~0.9 GiB: under 6% of the card) - the cache keeps most of the experts anyway.
+QWEN4_MIN_VRAM_GIB = 5.5
+QWEN4_RESERVE_MIB = 1200                           # (what every setup before the tiers wrote: kept only when hand-set)
+QWEN4_TIERS = (   # (up to this many GiB of VRAM, the default context, --vram-reserve-mib, --prefill)
+    (7.0, 32768, 900, "auto"),
+    (14.5, 65536, 1200, "2048"),
+    (float("inf"), 131072, 1200, "2048"),
+)
 # unsloth's GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key
 QWEN_UNSLOTH = {QWEN4: (QWEN4_DIR, QWEN4_MANIFEST, QWEN4_MODEL_NAME)}
 QWEN_QUANTS = (QWEN4,)
@@ -490,6 +508,40 @@ def check_pc(a) -> dict:
 def context_label(n: int) -> str:
     """A context size as the menus show it: 32768 -> "32K", 1048576 -> "1M"."""
     return f"{n // 1048576}M" if n % 1048576 == 0 else f"{n // 1024}K"
+
+
+def qwen4_tier(vram_gib: float) -> dict:
+    """Qwen4-35B-A3B's settings for a GPU with this much VRAM (GiB; a layer split: the GPUs' sum): {"context",
+    "reserve_mib", "prefill", "small"} - QWEN4_TIERS; "small" when the card is under QWEN4_MIN_VRAM_GIB."""
+    for top, ctx, reserve, prefill in QWEN4_TIERS:
+        if vram_gib < top and (vram_gib > 0 or ctx == QWEN4_DEFAULT_CONTEXT):   # (0: not known - the measured row)
+            break
+    return {"context": ctx, "reserve_mib": reserve, "prefill": prefill, "small": 0 < vram_gib < QWEN4_MIN_VRAM_GIB}
+
+
+def qwen4_vram_gib(gpus: list) -> float:
+    """The VRAM the tiers go by: the chosen GPUs' sum (a layer split shares the model), 0 for a GPU whose memory is the
+    system's (no tier: its "VRAM" is the RAM)."""
+    if any(g.get("unified_memory") for g in gpus):
+        return 0.0
+    return sum(float(g.get("vram_gb") or 0) for g in gpus)
+
+
+def check_small_gpu(a, vram_gib: float) -> None:
+    """A card under QWEN4_MIN_VRAM_GIB: said before anything is built or downloaded, and the setup stops unless the
+    user goes on (--allow-small-gpu, or "y" when asked; --yes alone stops: going on is not the recommended answer)."""
+    if not qwen4_tier(vram_gib)["small"]:
+        return
+    warn(f"this GPU has {vram_gib:.0f} GB of VRAM: Qwen4-35B-A3B keeps ~3.2 GB there whatever the card (its dense "
+         "weights, the head, the drafter, the context), so on a 4 GB card no experts fit beside it and the first "
+         "prompts may run out of memory. It is made for 6 GB and more. Inkling 2 Mini runs on 4 GB (about 20 tok/s "
+         "measured): docs/INKLING2-MINI.md, or the Windows download in the releases")
+    if getattr(a, "allow_small_gpu", False):
+        ok("--allow-small-gpu: setting it up anyway (a 32K context, the prompt read in small chunks)")
+        return
+    if ask("Set Qwen4-35B-A3B up on this GPU anyway?", ["y", "n"], "n", a.yes) != "y":
+        fail(f"Qwen4-35B-A3B needs a GPU with {QWEN4_MIN_VRAM_GIB + 0.5:.0f} GB of VRAM or more",
+             f"use Inkling 2 Mini on this GPU, or run {ME} --setup --allow-small-gpu to try anyway")
 
 
 def choose_context(a, prev_ctx, contexts=QWEN4_CONTEXTS, recommended=QWEN4_DEFAULT_CONTEXT) -> int:
@@ -2044,7 +2096,7 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
 
 def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int, models: Path, d: Path,
                       vision: dict | None = None, quant: str = QWEN4, ple: Path | None = None,
-                      kv_resident: int | None = None, kv: str = QWEN_KV) -> Path:
+                      kv_resident: int | None = None, kv: str = QWEN_KV, tier: dict | None = None) -> Path:
     """mantissa-qwen4-35b.json and its start script.  A setup again keeps what the config before says that this one does not ask: its engine settings,
     where the server listens and its key; the model's own sampling and thinking level every setup.  ple: the shard
     that holds the n-gram table (unsloth's shard 2), else the GGUF itself."""
@@ -2053,12 +2105,15 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     cfg_path = ROOT / f"{Q.config_stem('qwen', quant)}.json"
     old = read_json(cfg_path)
     profile = pack / "expert-profile.bin"
+    tier = tier or qwen4_tier(qwen4_vram_gib(pc["gpus"]))
     # the Qwen path: the pack, the model file for its native weights and its n-gram table, decode windows of 2 tokens
     # (the MTP drafter where it measures faster - qwen_draft_calibration), prompts in chunks of 2048, the expert cache
     # sized from the free VRAM, the table read unbuffered, the experts all in RAM when they fit; the KV cache as
     # qwen4_kv chose it: --kv-resident, the KV cells past QWEN4_KV_VRAM of the VRAM in pinned RAM; 4-bit, all in VRAM
     args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(ple or gguf), "--spec", "2", "--prefill",
-            "2048", "--expert-cache", "auto", "--max-context", str(ctx), "--kv", kv] + QWEN4_ARGS
+            tier["prefill"], "--expert-cache", "auto", "--max-context", str(ctx), "--kv", kv] + QWEN4_ARGS + \
+           ["--vram-reserve-mib", str(getattr(a, "vram_reserve_mib", None) if getattr(a, "vram_reserve_mib", None) is not None
+                                        else tier["reserve_mib"])]
     if kv_resident:
         args += ["--kv-resident", str(kv_resident)]
     elif kv == "q4_0":
@@ -2071,8 +2126,15 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     if vision:                                         # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
     # (--kv not kept: the setup picks it with the context - an INT8 kept past 20K on 8 GB would fill the VRAM)
-    kept = keep_args(old.get("args") or [], args, ("--mtp-max-t", "--vram-reserve-mib", "--pool-workers",
-                                                   "--experts-from-gguf", "--ple-io"))
+    # (--vram-reserve-mib kept only when set by hand: a config's 1200 is what every setup before the tiers wrote, and
+    #  keeping it would hold a 6 GB card at 8 GB's reserve; --vram-reserve-mib on the command line wins over both)
+    old_args = list(old.get("args") or [])
+    if "--vram-reserve-mib" in old_args[:-1] and (getattr(a, "vram_reserve_mib", None) is not None or
+                                                  old_args[old_args.index("--vram-reserve-mib") + 1] ==
+                                                  str(QWEN4_RESERVE_MIB)):
+        del old_args[old_args.index("--vram-reserve-mib"):old_args.index("--vram-reserve-mib") + 2]
+    kept = keep_args(old_args, args, ("--mtp-max-t", "--vram-reserve-mib", "--pool-workers",
+                                      "--experts-from-gguf", "--ple-io"))
     inst = {"family": "qwen", "quant": QWEN_UNSLOTH[quant][0], "qwen_quant": quant}
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup: its card's)
     cfg = {"exe": str(EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
@@ -2260,10 +2322,12 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     if vram + total < m["memory_gb"]:
         warn(f"{vram:.0f} GB of VRAM and {total:.0f} GB of RAM: below the ~{m['memory_gb']:.0f} GB that hold all of its "
              "experts - the engine reads the others from the SSD when they are routed (slower)")
+    tier = qwen4_tier(qwen4_vram_gib(pc["gpus"]))
+    check_small_gpu(a, qwen4_vram_gib(pc["gpus"]))
     step(2, "your choices")                            # 2
     ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - unsloth's GGUF of Qwen4-35B-A3B "
        "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)")
-    rec = QWEN4_DEFAULT_CONTEXT
+    rec = tier["context"]
     ctx = choose_context(a, prev_ctx, QWEN4_CONTEXTS, rec)
     kv, resident = qwen4_kv(ctx, min(g["vram_gb"] for g in pc["gpus"]))
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's VRAM)" if ctx == rec else "") +
@@ -2282,7 +2346,7 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if m.get("mtp") else None, quant)   # 6
     vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant)                    # 7
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
-                                 d / m["ngram"], resident, kv)  # 8
+                                 d / m["ngram"], resident, kv, tier)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
         how = drafting_choice(a, "the MTP drafter", "10-40")
         if how != "measure":
@@ -2360,7 +2424,11 @@ def main() -> int:
     ap.add_argument("--gpu", type=int, help="run on this one GPU (nvidia-smi's numbering)")
     ap.add_argument("--gpus", help=f"split the model's layers across these GPUs (up to {MAX_GPUS}), e.g. 0,1 or "
                                    "0,1,2,3")
-    ap.add_argument("--context", type=int, help=f"context length in tokens (default {QWEN4_DEFAULT_CONTEXT}; a setup "
+    ap.add_argument("--allow-small-gpu", action="store_true",
+                    help=f"set Qwen4-35B-A3B up on a GPU under {QWEN4_MIN_VRAM_GIB + 0.5:.0f} GB of VRAM without asking "
+                         "(it is made for 6 GB and more: on 4 GB no experts fit in VRAM)")
+    ap.add_argument("--context", type=int, help="context length in tokens (default by the VRAM: 32K up to 6 GB, 64K "
+                                                "8-12 GB, 128K from 16 GB; a setup "
                                                  "flag: a start of an installed config keeps its own, see --config)")
     ap.add_argument("--vram-reserve-mib", type=int, metavar="N",
                     help="VRAM in MiB the expert pool leaves free on each GPU for the driver, the desktop and other "
