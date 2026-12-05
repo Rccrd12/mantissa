@@ -7,8 +7,15 @@
 #include <deque>
 #include <exception>
 #include <mutex>
+#include <cstdlib>
 #include <thread>
 #include <unordered_map>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace strata::ngram {
 
@@ -136,6 +143,22 @@ struct PleReader::Impl {
         else stats.read_us[ring_pos++ % LATENCY_RING] = (float) us;
     }
 
+    // MANTISSA_PLE_IO_PRIORITY (Windows): this thread's priority - "critical" (the default,
+    // THREAD_PRIORITY_TIME_CRITICAL), "highest" or "normal". The host waits for this thread's completions inside
+    // a verify window's staging, and the thread sleeps in the completion port the rest of the time, so it costs
+    // nothing to run it above the expert pool. Measured on the 285H with MANTISSA_POOL_PRIORITY=highest and this
+    // thread at normal priority: the pool's twelve workers drained at 45-47 GB/s instead of 40, and the staging
+    // that holds the PLE gather went from 0.76 to 4.1-5.6 ms a round, which gave the pool's gain back.
+    static void raise_io_priority() {
+#if defined(_WIN32)
+        const char* v = std::getenv("MANTISSA_PLE_IO_PRIORITY");
+        int pr = THREAD_PRIORITY_TIME_CRITICAL;
+        if (v != nullptr && std::strcmp(v, "highest") == 0) pr = THREAD_PRIORITY_HIGHEST;
+        else if (v != nullptr && std::strcmp(v, "normal") == 0) pr = THREAD_PRIORITY_NORMAL;
+        if (pr != THREAD_PRIORITY_NORMAL) SetThreadPriority(GetCurrentThread(), pr);
+#endif
+    }
+
     bool pump() {
         while (!queue.empty() && !free_slots.empty()) {
             const uint32_t s = free_slots.back();
@@ -247,6 +270,7 @@ struct PleReader::Impl {
     }
 
     void worker_loop() {
+        raise_io_priority();
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
             cv_work.wait(lk, [&] { return stop || !queue.empty() || busy(); });
