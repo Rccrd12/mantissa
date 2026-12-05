@@ -1,4 +1,4 @@
-"""maya.py --import-model <folder>: model files downloaded some other way (a download manager, a browser, a copy from
+"""mantissa.py --import-model <folder>: model files downloaded some other way (a download manager, a browser, a copy from
 another PC, a Hugging Face cache) are found by what they are, not by what they are called.
 
 A file matches a published file when its size is the published size (files whose size is not listed: a GGUF) and its
@@ -17,7 +17,7 @@ import os
 import shutil
 from pathlib import Path
 
-VERIFIED = ".maya-verified.json"          # the same record maya.py keeps: a file whose sha256 matched, by size and time
+VERIFIED = ".mantissa-verified.json"          # the same record mantissa.py keeps: a file whose sha256 matched, by size and time
 MIN_UNLISTED = 1 << 20                     # a GGUF the table lists by sha256 only is read from this size on
 SHARED_SMALL = 16 << 20                    # a file below this that several models share is only placed beside a model
 
@@ -42,13 +42,13 @@ def is_gguf(path: Path) -> bool:
 
 def files_under(folder: Path) -> list:
     """Every file under folder (links followed), each real file once: (the path it was found by, its real path).  A
-    link (a Hugging Face cache's snapshot -> blob) is found by its link's name; Maya's own bookkeeping is skipped."""
+    link (a Hugging Face cache's snapshot -> blob) is found by its link's name; Mantissa's own bookkeeping is skipped."""
     seen, out = {}, []
     for root, dirs, names in os.walk(folder, followlinks=True):
         dirs.sort()
         for n in sorted(names):
             p = Path(root) / n
-            if n == VERIFIED or n.endswith((".maya-import", ".incomplete", ".part", ".aria2", ".td", ".xltd", ".!ut")):
+            if n == VERIFIED or n.endswith((".mantissa-import", ".incomplete", ".part", ".aria2", ".td", ".xltd", ".!ut")):
                 continue                       # (a download that is not finished is not a file yet)
             try:
                 st = p.stat()
@@ -128,7 +128,7 @@ def same_drive(a: Path, b: Path) -> bool:
 
 
 def record(dest: Path) -> None:
-    """dest's sha256 matched: remember it as maya.py does (its size and modification time), so it is not read again."""
+    """dest's sha256 matched: remember it as mantissa.py does (its size and modification time), so it is not read again."""
     book_path = dest.parent / VERIFIED
     try:
         book = json.loads(book_path.read_text(encoding="utf-8"))
@@ -169,7 +169,7 @@ def place(path: Path, real: Path, size: int, entries: list, models: Path, copy: 
             os.replace(real, dest)
             out["moved"] += 1
         else:
-            tmp = dest.with_name(dest.name + ".maya-import")
+            tmp = dest.with_name(dest.name + ".mantissa-import")
             try:
                 shutil.copyfile(source, tmp)
                 if tmp.stat().st_size != size:

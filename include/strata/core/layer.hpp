@@ -229,7 +229,7 @@ struct QsaState {
     int64_t n_slots = 0;
     strata::kernels::KvHostPools host;
     /// The host copy's growth (qsa_kv_host_reserve) when it is mapped as the sequence reaches it (CUDA virtual
-    /// memory on the host, MAYA_KV_GROW); null when the whole context's copy was pinned at the start.
+    /// memory on the host, MANTISSA_KV_GROW); null when the whole context's copy was pinned at the start.
     void* host_grow = nullptr;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
@@ -293,7 +293,7 @@ inline int qsa_kv_format(const QsaState& st) {
     // A hybrid K8V4 state is mode 0 only and never reaches the block movers; refuse rather than let it
     // fall through to kKvF16 - a wrong layout silently applied is worse than a hard stop (PR review).
     if (st.kv_hybrid) {
-        std::fprintf(stderr, "maya: qsa_kv_format: a hybrid K8V4 state must never reach the block movers\n");
+        std::fprintf(stderr, "mantissa: qsa_kv_format: a hybrid K8V4 state must never reach the block movers\n");
         std::exit(1);   // the kernels' own "unsupported geometry" convention (kv_q8.cu, qsa_decode_attn.cu)
     }
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;

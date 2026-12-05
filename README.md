@@ -1,14 +1,14 @@
-<h1 align="center">maya-ik2</h1>
+<h1 align="center">Mantissa</h1>
 
 <p align="center"><b>Inkling 2 Mini at 35–40 tok/s on an 8 GB laptop GPU with a 128K context, about twice the best llama.cpp setup. Plug and play: give it the model and a context size, and it picks the rest.</b></p>
 
 <p align="center">
-An inference engine for <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini">Thinking Machines' Inkling 2 Mini</a>, built for GPUs that can't hold the whole model. Based on the maya-ik2 engine of <a href="https://github.com/mw00/project-maya">Project Maya</a>, by way of alesha-pro's <a href="https://github.com/alesha-pro/maya-inkling-mini">maya-inkling-mini</a> (<a href="#credits">credits</a>).<br>
+An inference engine for <a href="https://huggingface.co/thinkingmachines/Inkling-2-Mini">Thinking Machines' Inkling 2 Mini</a>, built for GPUs that can't hold the whole model. Based on the Inkling engine of <a href="https://github.com/mw00/project-maya">Project Maya</a>, by way of alesha-pro's <a href="https://github.com/alesha-pro/maya-inkling-mini">maya-inkling-mini</a> (<a href="#credits">credits</a>).<br>
 On the same laptop it's ahead of the best llama.cpp setup found on both counts, with no hand tuning: about twice the decode speed (1.9–2.3×), and faster on long prompts too (a 37K-token prompt in 33–37 s against 38.5–42 s). Up to 128K context on 8 GB, and about 20 tok/s with the laptop limited to 4 GB of VRAM. Measured on two machines so far: numbers from other cards are very welcome.
 </p>
 
 <p align="center">
-<a href="https://github.com/Rccrd12/maya-ik2/releases/latest"><b>Download for Windows</b></a> ·
+<a href="https://github.com/Rccrd12/mantissa/releases/latest"><b>Download for Windows</b></a> ·
 <a href="#quick-start"><b>Quick start</b></a> ·
 <a href="#benchmarks"><b>Benchmarks</b></a> ·
 <a href="bench/inkling2-mini/colab-plug-and-play.ipynb"><b>Reproduce on Colab</b></a> ·
@@ -16,7 +16,7 @@ On the same laptop it's ahead of the best llama.cpp setup found on both counts, 
 <a href="https://huggingface.co/unsloth/Inkling-2-Mini-GGUF"><b>Weights</b></a>
 </p>
 
-<p align="center"><img src="assets/inkling2-mini-8gb-bench.svg" alt="On an RTX 5070 Laptop 8 GB with a 128K context, maya-ik2 decodes Inkling 2 Mini at 34 to 40 tok/s after a 5,500-token prompt, against 19.9 and 18.3 for llama.cpp with the best expert offload found (Q3 and Q4), 14.1 for the original engine and 7 to 8 for Unsloth Studio automatic settings. It reads a 37K-token prompt in 33 to 37 s, against 38.5 and 42.1 s for tuned llama.cpp and 2 min 05 s for Unsloth Studio automatic settings." width="860"></p>
+<p align="center"><img src="assets/inkling2-mini-8gb-bench.svg" alt="On an RTX 5070 Laptop 8 GB with a 128K context, mantissa-ik2 decodes Inkling 2 Mini at 34 to 40 tok/s after a 5,500-token prompt, against 19.9 and 18.3 for llama.cpp with the best expert offload found (Q3 and Q4), 14.1 for the original engine and 7 to 8 for Unsloth Studio automatic settings. It reads a 37K-token prompt in 33 to 37 s, against 38.5 and 42.1 s for tuned llama.cpp and 2 min 05 s for Unsloth Studio automatic settings." width="860"></p>
 
 ## At a glance: where it wins, where it doesn't, and why
 
@@ -27,8 +27,8 @@ On the same laptop it's ahead of the best llama.cpp setup found on both counts, 
 | **16 and 12 GB, same file** (L4) | The fastest of the engines measured: 42.2 and 37.0 tok/s, 1.5–1.7× Strata on the same file | Same mechanism: the cache holds most of what the text uses, the CPU computes the rest at the same time |
 | **24 GB** | A tie with the original engine (47.2 against 46.7) | Nothing new here: every expert fits in VRAM, the original engine's path |
 | **12, 8 and 6 GB against Strata's own packs** | Ties (37.0 / 25.4 / 16.4 against 35.7 / 24.8 / 17.0); Strata is faster with only 4 CPU cores (24.8 against 20.8) | Strata's SQ-10 pack is a different, smaller quantization (10.5 GB against 17.6), so less of it has to live outside the card |
-| **Prompt reading on 6 GB** (L4) | Faster than the other engines measured: 893 tok/s against 678 for the original and 464 for Strata's pack (it was 222 before [#22](https://github.com/Rccrd12/maya-ik2/pull/22)) | A small cache lends almost all of itself to the prompt, and each layer's experts run in groups: the next group is copied while the GPU computes the current one |
-| **Prompt reading on 4 GB** (L4) | Still slower than the original engine: 375 against 679 tok/s (207 before [#22](https://github.com/Rccrd12/maya-ik2/pull/22)), though the original decodes 2.4× slower there (5.8 against 14.1) | With 3.6 GiB free the cache is too small to lend the prompt big chunks |
+| **Prompt reading on 6 GB** (L4) | Faster than the other engines measured: 893 tok/s against 678 for the original and 464 for Strata's pack (it was 222 before [#22](https://github.com/Rccrd12/mantissa/pull/22)) | A small cache lends almost all of itself to the prompt, and each layer's experts run in groups: the next group is copied while the GPU computes the current one |
+| **Prompt reading on 4 GB** (L4) | Still slower than the original engine: 375 against 679 tok/s (207 before [#22](https://github.com/Rccrd12/mantissa/pull/22)), though the original decodes 2.4× slower there (5.8 against 14.1) | With 3.6 GiB free the cache is too small to lend the prompt big chunks |
 | **Setup** | Give it the model and a context size | At load it measures free VRAM, the PCIe link and the CPU, picks the settings and prints them |
 
 Not measured yet: real 4, 6, 12 and 16 GB cards (only a laptop and an L4 with VRAM held back), llama.cpp with tuned expert offload on the L4, Ollama, ik_llama.cpp.
@@ -37,7 +37,7 @@ Not measured yet: real 4, 6, 12 and 16 GB cards (only a laptop and an L4 with VR
 
 ## Why this exists
 
-Inkling 2 Mini is a 26B looped MoE: 14.7 GiB of experts, 128 per layer, 8 per token. On a card with 8 to 16 GB the usual answer is to push the experts to the CPU, and on an 8 GB laptop that means 17–22 tok/s in llama.cpp with the best expert offload found, depending on the quant and the context, and 7–8 with Unsloth Studio's automatic settings at 128K. The original maya-ik2 engine already had an 8 GB mode, but it needed a dozen hand-picked `IK2_*` settings, and the right ones depend on the card, the CPU, the PCIe link and what else is using the GPU.
+Inkling 2 Mini is a 26B looped MoE: 14.7 GiB of experts, 128 per layer, 8 per token. On a card with 8 to 16 GB the usual answer is to push the experts to the CPU, and on an 8 GB laptop that means 17–22 tok/s in llama.cpp with the best expert offload found, depending on the quant and the context, and 7–8 with Unsloth Studio's automatic settings at 128K. The original mantissa-ik2 engine already had an 8 GB mode, but it needed a dozen hand-picked `IK2_*` settings, and the right ones depend on the card, the CPU, the PCIe link and what else is using the GPU.
 
 This engine makes that path the default:
 
@@ -59,7 +59,7 @@ RTX 5070 Laptop 8 GB (PCIe 4.0), Intel Core Ultra 9 285H, 32 GB DDR5, Windows 11
 
 | Engine, 128K context | Quant | Decode, short prompt | 5,500-token prompt: read / decode | 37K-token prompt: read / decode |
 |---|---|---:|---:|---:|
-| **maya-ik2 (this engine)**, `main` | UD-Q4_K_XL | **39.6** | **1,004** / **34–40** | **1,066** (33–37 s) / **30.8** |
+| **mantissa-ik2 (this engine)**, `main` | UD-Q4_K_XL | **39.6** | **1,004** / **34–40** | **1,066** (33–37 s) / **30.8** |
 | llama.cpp, best settings found (experts of layers 6–10 on GPU) | UD-Q3_K_XL | 20.1 | 940 / 19.9 | 962 (38.5 s) / 18.2 |
 | llama.cpp, best settings found (experts of layers 6–9 on GPU) | UD-Q4_K_XL | 17.1 | 851 / 18.3 | 880 (42.1 s) / 16.6 |
 | Unsloth Studio, automatic (DSpark drafter on) | UD-Q4_K_XL | 7.4 | 228 / 7.0 | 297 (2 min 05 s) / 3.2 |
@@ -81,7 +81,7 @@ And with the 5,500-token prompt and a 128K context, against the engine this one 
 
 | Engine | Settings | Prompt | Decode |
 |---|---|---:|---:|
-| **maya-ik2 (this engine)**, `main` | `--model` and `--max-context` only | 891–1,085 tok/s | 34.1–40.2 tok/s |
+| **mantissa-ik2 (this engine)**, `main` | `--model` and `--max-context` only | 891–1,085 tok/s | 34.1–40.2 tok/s |
 | [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini) `main` (Maya v1.1.84) | built on the same laptop | 812 tok/s | 14.1 tok/s |
 
 On this laptop the original ran 59% of the expert picks on the CPU, and decodes at about 40% of this engine's speed. Plug and play against the 13 hand-picked 8 GB settings it replaces: [bench notes](bench/inkling2-mini/README.md#against-upstream-and-against-the-hand-picked-settings).
@@ -94,7 +94,7 @@ The same laptop made to act as a smaller card (VRAM taken at start with `IK2_BAL
 | ~6 GB | ~5.3 GiB | 241 tok/s | 27.4 tok/s |
 | 4 GB | ~3.6 GiB | 269–288 tok/s | 19.8–21.8 tok/s |
 
-These rows are from before [#22](https://github.com/Rccrd12/maya-ik2/pull/22), which on the L4 raised the prompt from 222 to 893 tok/s with 5.0 GiB free and from 207 to 375 at 3.6 GiB, with the same decode; the laptop hasn't been re-measured since. With 2.8 GiB free the engine doesn't start: the cache needs a floor next to the dense weights. On this laptop, run-to-run differences of ~10% are normal (temperature, power state, what Windows is doing); the 4 GB row is three runs, and more rows (5 GB, a 16K prompt) are in the [bench notes](bench/inkling2-mini/README.md#the-laptop-as-a-smaller-card). Before #11 the engine didn't start on 4 GB. The original engine on an L4 made into a 4 GB card reads faster (679 tok/s) but decodes at 5.8 tok/s.
+These rows are from before [#22](https://github.com/Rccrd12/mantissa/pull/22), which on the L4 raised the prompt from 222 to 893 tok/s with 5.0 GiB free and from 207 to 375 at 3.6 GiB, with the same decode; the laptop hasn't been re-measured since. With 2.8 GiB free the engine doesn't start: the cache needs a floor next to the dense weights. On this laptop, run-to-run differences of ~10% are normal (temperature, power state, what Windows is doing); the 4 GB row is three runs, and more rows (5 GB, a 16K prompt) are in the [bench notes](bench/inkling2-mini/README.md#the-laptop-as-a-smaller-card). Before #11 the engine didn't start on 4 GB. The original engine on an L4 made into a 4 GB card reads faster (679 tok/s) but decodes at 5.8 tok/s.
 
 ### Four engines on the same card, from 24 GB down to 4 GB
 
@@ -110,18 +110,18 @@ On a Colab NVIDIA L4 (23 GB, 6 cores / 12 vCPU), every engine got a 131K context
 | 6 GB | 16.4 | 5.9 | doesn't start | 9.5 | **17.0** (SQ-10) |
 | 4 GB | **14.1** | 5.8 | – | – | – |
 
-This engine's column is `main` (`e747737`, with #17), measured on 2026-12-02 with the [L4 notebook](bench/inkling2-mini/colab-l4-main-refresh.ipynb), where the engine holds the VRAM back itself (`IK2_BALLAST_MIB`) instead of an outside process: the same free memory. The other columns are from 2026-12-01. [#22](https://github.com/Rccrd12/maya-ik2/pull/22) (2026-12-03) leaves decode at 6 and 4 GB as it was and reads the prompt much faster there (below). With about 7 GiB or more free it now reads prompts in 8,192-token chunks, which costs 3–9% of decode for prompts up to 55% faster: the 8, 12 and 16 GB rows are from before it.
+This engine's column is `main` (`e747737`, with #17), measured on 2026-12-02 with the [L4 notebook](bench/inkling2-mini/colab-l4-main-refresh.ipynb), where the engine holds the VRAM back itself (`IK2_BALLAST_MIB`) instead of an outside process: the same free memory. The other columns are from 2026-12-01. [#22](https://github.com/Rccrd12/mantissa/pull/22) (2026-12-03) leaves decode at 6 and 4 GB as it was and reads the prompt much faster there (below). With about 7 GiB or more free it now reads prompts in 8,192-token chunks, which costs 3–9% of decode for prompts up to 55% faster: the 8, 12 and 16 GB rows are from before it.
 
 What it says:
 
 * **How much to trust small differences.** Runs of this engine on other days, before #17, gave 46.3–47.3 / 41.1–41.8 / 35.7–36.3 / 24.5–25.4 tok/s against 47.2 / 42.2 / 37.0 / 25.4 here: differences under ~5% are ties.
 * **On the same file, out of the box, this engine is ahead from 16 GB down**: 1.4× to 1.8× Strata, and 2× to 6× the original engine started without its 8 GB settings (its 16 GB result, lower than its 12 GB one, suggests those defaults just don’t suit that size; not investigated). At 24 GB it ties the original (47.2 against 46.7): both keep every expert in VRAM. llama.cpp's default settings don't fit a 131K context at 8 GB or less; tuned `-ot` / `--n-cpu-moe` offload would do better and isn't measured on the L4 yet (on the laptop, the best `-ot` settings found decode at 17–20 tok/s at 128K against this engine's 35–40).
 * **Strata's own packs catch up on small cards.** At 12, 8 and 6 GB its 10.5 GB SQ-10 pack (a different, smaller quantization) decodes as fast as this engine on the 17.6 GB file (35.7 / 24.8 / 17.0 against 37.0 / 25.4 / 16.4: ties); with only 4 CPU cores it is faster (24.8 against 20.8): a pack that small leaves less for the CPU lane to do. This engine is ahead at 24 and 16 GB.
-* **Prompt reading: ahead down to 6 GB, behind at 4 GB.** On the whole card this engine reads at 1,821 tok/s (the original 1,732, Strata 958–1,022, llama.cpp 633). From 16 to 8 GB it read at 898–1,286 tok/s before [#22](https://github.com/Rccrd12/maya-ik2/pull/22), as fast as Strata's SQ packs (728–1,060) or faster; with #22 the same 5,500-token prompt reads at 1,392 tok/s with 7 GiB free and 1,622 with 10 GiB. At 6 GB (5.0 GiB free) it reads at 893, against 464 for Strata's pack and ~680 for the original; at 4 GB at 375, against the original's 679. A 37K-token prompt at 6 GB now reads at 980 tok/s and the answer follows; before #22 the engine ran out of VRAM at the first token after it.
+* **Prompt reading: ahead down to 6 GB, behind at 4 GB.** On the whole card this engine reads at 1,821 tok/s (the original 1,732, Strata 958–1,022, llama.cpp 633). From 16 to 8 GB it read at 898–1,286 tok/s before [#22](https://github.com/Rccrd12/mantissa/pull/22), as fast as Strata's SQ packs (728–1,060) or faster; with #22 the same 5,500-token prompt reads at 1,392 tok/s with 7 GiB free and 1,622 with 10 GiB. At 6 GB (5.0 GiB free) it reads at 893, against 464 for Strata's pack and ~680 for the original; at 4 GB at 375, against the original's 679. A 37K-token prompt at 6 GB now reads at 980 tok/s and the answer follows; before #22 the engine ran out of VRAM at the first token after it.
 
-Strata ran through its chat API and the Maya engines from the command line, which costs Strata a little. The L4 is a 72 W server card on a 6-core VM: real cards with the same VRAM and a desktop CPU should all do better, not only this engine. Full table with prompt speeds, versions and commits: [bench/inkling2-mini](bench/inkling2-mini/README.md#2-nvidia-l4-on-colab-four-engines).
+Strata ran through its chat API and the two Inkling engines from the command line, which costs Strata a little. The L4 is a 72 W server card on a 6-core VM: real cards with the same VRAM and a desktop CPU should all do better, not only this engine. Full table with prompt speeds, versions and commits: [bench/inkling2-mini](bench/inkling2-mini/README.md#2-nvidia-l4-on-colab-four-engines).
 
-**Still to measure.** [Magnitude](https://github.com/magnitudedev/magnitude) hasn't run: Inkling 2 Mini doesn't seem to be in its model catalog. Ollama, and llama.cpp with tuned expert offload on the L4, aren't measured yet. Numbers from other machines are welcome as a [Speed report](https://github.com/Rccrd12/maya-ik2/issues/new?template=speed_report.yml) or a PR.
+**Still to measure.** [Magnitude](https://github.com/magnitudedev/magnitude) hasn't run: Inkling 2 Mini doesn't seem to be in its model catalog. Ollama, and llama.cpp with tuned expert offload on the L4, aren't measured yet. Numbers from other machines are welcome as a [Speed report](https://github.com/Rccrd12/mantissa/issues/new?template=speed_report.yml) or a PR.
 
 ### What plug and play picks, card by card (reproducible)
 
@@ -143,27 +143,27 @@ The L4 is a 72 W server card with 300 GB/s of memory bandwidth, and a Colab VM h
 
 ### Download and run (Windows)
 
-The [latest release](https://github.com/Rccrd12/maya-ik2/releases/latest) has the engine prebuilt, nothing to compile:
+The [latest release](https://github.com/Rccrd12/mantissa/releases/latest) has the engine prebuilt, nothing to compile:
 
-* `maya-ik2-windows-x64-<version>-setup.exe`: an installer for your user only, with an "Inkling 2 Mini" entry in the Start menu.
-* `maya-ik2-windows-x64-<version>.zip`: extract it anywhere and double-click `START-MAYA-IK2.bat`.
+* `mantissa-ik2-windows-x64-<version>-setup.exe`: an installer for your user only, with an "Inkling 2 Mini" entry in the Start menu.
+* `mantissa-ik2-windows-x64-<version>.zip`: extract it anywhere and double-click `START-MANTISSA-IK2.bat`.
 
 Each comes with a `.sha256` to check the download. You need an NVIDIA RTX 30, 40 or 50 (or an A100 / L4) with 4 GB of VRAM or more (8 GB for the speeds above), driver 580 or newer, and 24 GB of RAM in all on cards under 24 GB. The first start asks before downloading the 17.6 GB GGUF; if you already have it, pass `--model <path>`. Then the server answers on `http://127.0.0.1:18000/v1` as model `inkling-2-mini`: see the `curl` example below.
 
-**Numbers from your card.** Everything above comes from two machines, so a run on any other NVIDIA card helps, 12 and 16 GB ones most of all. Start "Inkling 2 Mini - speed test" from the Start menu (or `START-MAYA-IK2.bat --bench` from the zip): it runs the fixed 5,500-token test at a 131K context and writes `bench-result.txt`. Paste that into a [Speed report](https://github.com/Rccrd12/maya-ik2/issues/new?template=speed_report.yml), good numbers or bad. On Linux the same test is in [section 4 of the bench notes](bench/inkling2-mini/README.md#4-your-own-machine).
+**Numbers from your card.** Everything above comes from two machines, so a run on any other NVIDIA card helps, 12 and 16 GB ones most of all. Start "Inkling 2 Mini - speed test" from the Start menu (or `START-MANTISSA-IK2.bat --bench` from the zip): it runs the fixed 5,500-token test at a 131K context and writes `bench-result.txt`. Paste that into a [Speed report](https://github.com/Rccrd12/mantissa/issues/new?template=speed_report.yml), good numbers or bad. On Linux the same test is in [section 4 of the bench notes](bench/inkling2-mini/README.md#4-your-own-machine).
 
 ### Build from source (Linux and Windows)
 
 You need an NVIDIA GPU with compute capability 8.0 or newer (RTX 30, 40 and 50 series, A100, L4, H100; not Turing or older, so no T4), CUDA 12.8+ (13.x works), CMake 3.21+, Ninja, Python 3.10+, and about 16 GB of free system RAM on cards that can't hold the experts. Linux and Windows (MSVC) both work.
 
 ```bash
-git clone https://github.com/Rccrd12/maya-ik2 && cd maya-ik2
+git clone https://github.com/Rccrd12/mantissa && cd mantissa
 pip install numpy jinja2 regex pyyaml tqdm requests pillow psutil "jsonschema>=4.18,<5" huggingface_hub
 
 # the engine: set CMAKE_CUDA_ARCHITECTURES to your GPU (80 A100, 86 RTX 30, 89 RTX 40 / L4, 120 RTX 50)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON \
   -DCMAKE_CUDA_ARCHITECTURES=120 -DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_BUILD_TESTS=OFF
-cmake --build build -j --target maya-ik2
+cmake --build build -j --target mantissa-ik2
 
 # the weights (17.6 GB) and the tokenizer files
 hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf --local-dir models
@@ -171,7 +171,7 @@ python tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-UD-Q4_K_XL.gguf --
   --chat-template tools/ik2/chat_template.jinja --check
 
 # an OpenAI- and Anthropic-compatible server on http://127.0.0.1:18000/v1, model "inkling-2-mini"
-python serve/server.py --engine maya --config docs/inkling2-mini/ik2-mini-auto.json --host 127.0.0.1 --port 18000
+python serve/server.py --engine mantissa --config docs/inkling2-mini/ik2-mini-auto.json --host 127.0.0.1 --port 18000
 ```
 
 On **Windows**, run the same commands from a Developer Command Prompt for VS 2022 (or 2026 with CUDA 13.2+). [docs/WINDOWS.md](docs/WINDOWS.md) has the prerequisites.
@@ -199,7 +199,7 @@ The server streams, and handles tool calls, reasoning effort and (with the image
 * **Plug your monitor into the integrated GPU if you can.** On the test laptop a 4K monitor on the NVIDIA GPU's HDMI port cost 5–8 tok/s (33 against ~41) because the desktop's windows take VRAM. On the USB-C port, driven by the integrated GPU, the engine gets the whole card.
 * **Keep ~16 GB of RAM free.** The experts not in VRAM stay pinned in host memory, 14.7 GiB of it.
 * **128K fits.** The KV cache only takes memory as the conversation grows, so a large `--max-context` doesn't slow a short chat down; decode slows only as the chat itself gets long.
-* **On Windows,** "CUDA - Sysmem Fallback Policy: Prefer No Sysmem Fallback" for `maya-ik2.exe` in the NVIDIA Control Panel turns a silent slowdown into a clear error if VRAM ever runs out.
+* **On Windows,** "CUDA - Sysmem Fallback Policy: Prefer No Sysmem Fallback" for `mantissa-ik2.exe` in the NVIDIA Control Panel turns a silent slowdown into a clear error if VRAM ever runs out.
 
 ## How it fits in 8 GB
 
@@ -233,17 +233,17 @@ Prefill runs at 2,742 tok/s on 4K tokens. The configs for that path are in [`doc
 * **One quant.** Only `UD-Q4_K_XL` loads. `UD-Q8_K_XL` keeps the last 4 layers' experts in BF16, which the engine doesn't read.
 * **One request at a time on 8 GB.** `--parallel N` works on cards that hold every expert; on the cache path, two requests would share the token rate and turn off the VRAM-saving features. Concurrent requests queue instead.
 * **`sm_80` or newer.** The kernels use instructions that Turing (RTX 20, T4) and older don't have.
-* **Prompt reading at 4 GB.** On the L4 with 3.6 GiB free this engine reads a prompt at 375 tok/s, where the original engine keeps ~680 (decoding 2.4× slower there). At 6 GB it's ahead since [#22](https://github.com/Rccrd12/maya-ik2/pull/22) (893 against ~680); the laptop's small-card rows haven't been re-measured with it.
+* **Prompt reading at 4 GB.** On the L4 with 3.6 GiB free this engine reads a prompt at 375 tok/s, where the original engine keeps ~680 (decoding 2.4× slower there). At 6 GB it's ahead since [#22](https://github.com/Rccrd12/mantissa/pull/22) (893 against ~680); the laptop's small-card rows haven't been re-measured with it.
 * **Bigger chunks cost a little decode.** With about 7 GiB or more free, plug and play reads prompts in 8,192-token chunks: on the L4 decode is 3–9% slower (25.5 to 24.6 tok/s at 7 GiB free) for prompts up to 55% faster. The 8 GB laptop (6.84 GiB free) stays at 4,096, and `IK2_LEND_CHUNK=4096` keeps that anywhere.
 * **Decode slows with depth.** 8 of the 48 layer visits attend over the whole prefix: on the laptop, ~40 tok/s near the start of a chat, ~31 after 37K tokens, ~18 after 123K.
 
 ## Qwen4-35B-A3B
 
-The same repository also runs [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (35B parameters, 3B active) on its own engine, from unsloth's UD-Q4_K_S GGUF, made for one 8 GB GPU in a PC with 32 GB of RAM: 53–60 tok/s decoded on the RTX 5070 Laptop above, with the model's own MTP block drafting. `./maya.sh` (`START-MAYA.bat` on Windows) checks the PC, builds the engine, downloads and checks the model and starts it: see [docs/SETUP.md](docs/SETUP.md) and [docs/MODELS.md](docs/MODELS.md). The other models Project Maya ran (GLM, DeepSeek, MiniMax, Hy4, Qwen3.8) and its AMD, Apple and EXL3 paths are not part of this repository.
+The same repository also runs [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (35B parameters, 3B active) on its own engine, from unsloth's UD-Q4_K_S GGUF, made for one 8 GB GPU in a PC with 32 GB of RAM: 53–60 tok/s decoded on the RTX 5070 Laptop above, with the model's own MTP block drafting. `./mantissa.sh` (`START-MANTISSA.bat` on Windows) checks the PC, builds the engine, downloads and checks the model and starts it: see [docs/SETUP.md](docs/SETUP.md) and [docs/MODELS.md](docs/MODELS.md). The other models Project Maya ran (GLM, DeepSeek, MiniMax, Hy4, Qwen3.8) and its AMD, Apple and EXL3 paths are not part of this repository.
 
 ## Credits
 
-This engine is based on [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini), which built `maya-ik2` for Inkling 2 Mini: the loop, the path that keeps every expert in VRAM, the tensor-core kernels for NVFP4 experts and attention, FP8 KV, and speculative decoding with the official DSpark drafter. That work is part of [Project Maya](https://github.com/mw00/project-maya) by Peasant Smith ([@mw00](https://github.com/mw00)) and the Maya contributors, which grew out of [Strata](https://github.com/Niko1221/Strata) by Niko1221. Most of the core is offered back to Project Maya in [mw00/project-maya#1095](https://github.com/mw00/project-maya/pull/1095).
+This engine is based on [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini), which built the Inkling engine for Inkling 2 Mini: the loop, the path that keeps every expert in VRAM, the tensor-core kernels for NVFP4 experts and attention, FP8 KV, and speculative decoding with the official DSpark drafter. That work is part of [Project Maya](https://github.com/mw00/project-maya) by Peasant Smith ([@mw00](https://github.com/mw00)) and the Maya contributors, which grew out of [Strata](https://github.com/Niko1221/Strata) by Niko1221. Most of the core is offered back to Project Maya in [mw00/project-maya#1095](https://github.com/mw00/project-maya/pull/1095).
 
 Contributions to the original project that this one builds on:
 * [@ImagineNotChetng](https://github.com/ImagineNotChetng): the 8 GB cache and CPU miss path, and `ik2-mini-8gb.json` ([#4](https://github.com/alesha-pro/maya-inkling-mini/pull/4)), which is where this project started.

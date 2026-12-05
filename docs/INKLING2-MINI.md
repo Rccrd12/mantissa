@@ -1,6 +1,6 @@
 # Inkling 2 Mini on one RTX 3090: the guide
 
-`maya-ik2` runs [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) with every weight in the VRAM of one 24 GB card. This page is how to build and run it, what speed to expect, and how it works. The engine's design notes, with the model's exact arithmetic, are in [INKLING2.md](INKLING2.md) (section 8 is Mini).
+`mantissa-ik2` runs [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) with every weight in the VRAM of one 24 GB card. This page is how to build and run it, what speed to expect, and how it works. The engine's design notes, with the model's exact arithmetic, are in [INKLING2.md](INKLING2.md) (section 8 is Mini).
 
 ## Quick start
 
@@ -9,28 +9,28 @@ You need Linux or Windows (MSVC), an NVIDIA GPU (`sm_80` or newer; 24 GB for all
 ### 1. Build the engine
 
 ```bash
-git clone https://github.com/alesha-pro/maya-inkling-mini && cd maya-inkling-mini
+git clone https://github.com/Rccrd12/mantissa && cd mantissa
 pip install numpy jinja2 regex pyyaml tqdm requests pillow psutil "jsonschema>=4.18,<5" huggingface_hub
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON \
   -DCMAKE_CUDA_ARCHITECTURES=86 -DSTRATA_BUILD_TESTS=OFF
-cmake --build build -j 24 --target maya-ik2
+cmake --build build -j 24 --target mantissa-ik2
 ```
 
 CMake downloads the pinned llama.cpp commit for ggml on its own. Set `-DCMAKE_CUDA_ARCHITECTURES` to your GPU (`86` for RTX 3090, `89` for RTX 4090, `120` for RTX 5090 / 5070). If the system has more than one CUDA, point CMake at the right one: `-DCUDAToolkit_ROOT=/usr/local/cuda-12.8 -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc`.
 
-On **Windows (MSVC + CUDA 13.x)**, run the same CMake command from a Developer Command Prompt (pass `-DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_BUILD_TESTS=OFF` if you only want `maya-ik2`).
+On **Windows (MSVC + CUDA 13.x)**, run the same CMake command from a Developer Command Prompt (pass `-DSTRATA_NATIVE_EXPERTS=OFF -DSTRATA_BUILD_TESTS=OFF` if you only want `mantissa-ik2`).
 
 ### 2. Build the image encoder (optional)
 
-Images go through `maya-vision`, a small program built on llama.cpp's `mtmd` library. Upstream llama.cpp has the Inkling 2 image tower since tag `b12590`.
+Images go through `mantissa-vision`, a small program built on llama.cpp's `mtmd` library. Upstream llama.cpp has the Inkling 2 image tower since tag `b12590`.
 
 ```bash
 git clone --depth 1 -b b12590 https://github.com/ggml-org/llama.cpp third_party/llama.cpp-b12590
 cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=third_party/llama.cpp-b12590
-cmake --build build-vision -j 24 --target maya-vision
+cmake --build build-vision -j 24 --target mantissa-vision
 ```
 
-This build runs the encoder on the CPU. For the GPU add `-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` and use the `ik2-mini-gpu-vision.json` config: the encoder then holds 1.3 GiB of VRAM and the context drops to 262,144. On the CPU a picture gets at most 1,024 image tokens unless the config's `"vision"` sets `"max_tokens"` (`MAYA_VISION_CPU_MAX_TOKENS`): at the projector's own 4,096 a full-size screenshot took ~80 s on a laptop. With the CUDA build, `"gpu": true` without `"resident"` runs the encoder on the GPU only while it reads a request's pictures: the expert cache lends it the memory and takes it back after (it needs `IK2_VRAM_FOLLOW`, on by default under Windows; elsewhere set it to 1).
+This build runs the encoder on the CPU. For the GPU add `-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` and use the `ik2-mini-gpu-vision.json` config: the encoder then holds 1.3 GiB of VRAM and the context drops to 262,144. On the CPU a picture gets at most 1,024 image tokens unless the config's `"vision"` sets `"max_tokens"` (`MANTISSA_VISION_CPU_MAX_TOKENS`): at the projector's own 4,096 a full-size screenshot took ~80 s on a laptop. With the CUDA build, `"gpu": true` without `"resident"` runs the encoder on the GPU only while it reads a request's pictures: the expert cache lends it the memory and takes it back after (it needs `IK2_VRAM_FOLLOW`, on by default under Windows; elsewhere set it to 1).
 
 ### 3. Get the weights and the tokenizer
 
@@ -46,7 +46,7 @@ The second command fetches the drafter, `mtp.safetensors` (0.6 GB) from Thinking
 ### 4. Run
 
 ```bash
-python serve/server.py --engine maya --config docs/inkling2-mini/ik2-mini.json --host 127.0.0.1 --port 18000
+python serve/server.py --engine mantissa --config docs/inkling2-mini/ik2-mini.json --host 127.0.0.1 --port 18000
 ```
 
 The paths in the config are relative to the checkout, so start the server from there. It is ready in about 10 s.
@@ -77,7 +77,7 @@ All 5 configs are in [`docs/inkling2-mini/`](inkling2-mini/). For details on the
 holds some of it, the configs above may not fit, and then the experts stay in host memory and decode runs at 50
 to 80 tok/s instead of 125. The engine says so when it starts, and the server prints the line:
 
-    [maya] maya-ik2: 22.3 GiB of VRAM free, 22.7 GiB needed: the experts stay in host memory and decode runs at about
+    [mantissa] mantissa-ik2: 22.3 GiB of VRAM free, 22.7 GiB needed: the experts stay in host memory and decode runs at about
     half speed. --max-context 200704 or lower keeps them all in VRAM
 
 Set `--max-context` to that number, or free the VRAM. A start with every expert in VRAM prints `resident: every
@@ -119,7 +119,7 @@ The command behind every row:
 
 ```bash
 IK2_KV=fp8 IK2_GATE_TILE=64 IK2_GATE_BF16=1 IK2_Q8_UNROLL=1 IK2_BATCH_PREFILL=1 CUDA_VISIBLE_DEVICES=3 \
-  build/maya-ik2 --model models/Inkling-2-Mini-UD-Q4_K_XL.gguf --ctx 344064 --chunk 2048 --tokens @IDS.txt --gen 400
+  build/mantissa-ik2 --model models/Inkling-2-Mini-UD-Q4_K_XL.gguf --ctx 344064 --chunk 2048 --tokens @IDS.txt --gen 400
 ```
 
 `IDS.txt` is a comma separated list of token ids. Run the CLI with `--ctx`: without it the engine doesn't keep every expert in VRAM and takes its slower general path.
@@ -138,7 +138,7 @@ With the drafter (context 262,144, `IK2_DRAFT_CTX=65536`, the same card), agains
 
 ```bash
 IK2_KV=fp8 IK2_GATE_TILE=64 IK2_GATE_BF16=1 IK2_Q8_UNROLL=1 IK2_BATCH_PREFILL=1 IK2_DRAFT_CTX=65536 \
-  build/maya-ik2 --model models/Inkling-2-Mini-UD-Q4_K_XL.gguf --ctx 262144 --chunk 2048 --tokens @IDS.txt --gen 384 \
+  build/mantissa-ik2 --model models/Inkling-2-Mini-UD-Q4_K_XL.gguf --ctx 262144 --chunk 2048 --tokens @IDS.txt --gen 384 \
   --draft models/mtp.safetensors
 ```
 
@@ -211,4 +211,4 @@ The branch also carries experimental code that the configs above leave off: a 1,
 
 ## Credits
 
-[Project Maya](https://github.com/mw00/project-maya) by Peasant Smith and the Maya contributors is the base, and `maya-ik2` began as the Inkling 2 Small engine of Maya's pull requests #981 and #1079. [Strata](https://github.com/Niko1221/Strata) by Niko1221 is where Maya came from. The model is by [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini), the GGUF by [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), ggml and `mtmd` by the llama.cpp authors. The Windows / CUDA 13 build and two-GPU expert parallel are by [@cobra91](https://github.com/cobra91), Windows MSVC hardening by [@PrasoonPratham](https://github.com/PrasoonPratham) (#3), the 8 GB card path by [@ImagineNotChetng](https://github.com/ImagineNotChetng) (#4), `--parallel` continuous batching by [@joeldeteves](https://github.com/joeldeteves) (#5), and Windows `serve_multi` plus `IK2_SLOT_KEEP` conversation caching by [@mkultraware](https://github.com/mkultraware) (#10, #11).
+[Project Maya](https://github.com/mw00/project-maya) by Peasant Smith and the Maya contributors is the base, and this engine began as the Inkling 2 Small engine of Maya's pull requests #981 and #1079. [Strata](https://github.com/Niko1221/Strata) by Niko1221 is where Project Maya came from. The model is by [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini), the GGUF by [Unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), ggml and `mtmd` by the llama.cpp authors. The Windows / CUDA 13 build and two-GPU expert parallel are by [@cobra91](https://github.com/cobra91), Windows MSVC hardening by [@PrasoonPratham](https://github.com/PrasoonPratham) (#3), the 8 GB card path by [@ImagineNotChetng](https://github.com/ImagineNotChetng) (#4), `--parallel` continuous batching by [@joeldeteves](https://github.com/joeldeteves) (#5), and Windows `serve_multi` plus `IK2_SLOT_KEEP` conversation caching by [@mkultraware](https://github.com/mkultraware) (#10, #11).

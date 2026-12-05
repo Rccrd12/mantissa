@@ -1,4 +1,4 @@
-"""tools/test_maya_models.py - the setup's downloads and starts: a file matches any published hash, a shard is whole,
+"""tools/test_mantissa_models.py - the setup's downloads and starts: a file matches any published hash, a shard is whole,
 a restart after an update or a switch, the run script.  No GPU, no network."""
 from pathlib import Path
 import os
@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import maya  # noqa: E402
+import mantissa  # noqa: E402
 
 
 class Hashes(unittest.TestCase):
@@ -19,11 +19,11 @@ class Hashes(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "x.gguf"
-            p.write_bytes(b"maya")
-            good = hashlib.sha256(b"maya").hexdigest()
-            self.assertTrue(maya.sha256_ok(p, good))
-            self.assertTrue(maya.sha256_ok(p, ["0" * 64, good.upper()]))
-            self.assertFalse(maya.sha256_ok(p, ["0" * 64]))
+            p.write_bytes(b"mantissa")
+            good = hashlib.sha256(b"mantissa").hexdigest()
+            self.assertTrue(mantissa.sha256_ok(p, good))
+            self.assertTrue(mantissa.sha256_ok(p, ["0" * 64, good.upper()]))
+            self.assertFalse(mantissa.sha256_ok(p, ["0" * 64]))
 
 
 class WholeShards(unittest.TestCase):
@@ -49,7 +49,7 @@ class WholeShards(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "m-00001-of-00002.gguf"
             p.write_bytes(data)
-            return maya.incomplete(p)
+            return mantissa.incomplete(p)
 
     def test_a_metadata_shard_without_padding_is_whole(self):
         data = self.gguf(0, pad=False)
@@ -72,9 +72,9 @@ class StartFlagsHelp(unittest.TestCase):
         import contextlib
         import io
         out = io.StringIO()
-        with patch.object(maya.sys, "argv", ["maya.py", "--help"]), patch.object(maya, "stop_signals"), \
+        with patch.object(mantissa.sys, "argv", ["mantissa.py", "--help"]), patch.object(mantissa, "stop_signals"), \
                 contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
-            maya.main()
+            mantissa.main()
         text = " ".join(out.getvalue().split())
         self.assertIn("setup flags such as --context or --model are ignored then", text)
         self.assertIn("add --setup to set up again with them", text)
@@ -82,30 +82,30 @@ class StartFlagsHelp(unittest.TestCase):
 
 
 class RestartAfterUpdate(unittest.TestCase):
-    """The dashboard's Update ends the server with UPDATE_EXIT: maya.py starts the new version - the same model and
+    """The dashboard's Update ends the server with UPDATE_EXIT: mantissa.py starts the new version - the same model and
     settings, no setup flags, no question - and nothing else (no download, no pack)."""
 
-    def start(self, rc, argv=("maya.py", "--setup", "--model", "qwen4-35b", "--port", "8090")):
+    def start(self, rc, argv=("mantissa.py", "--setup", "--model", "qwen4-35b", "--port", "8090")):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             for f in ("strata", "pack/x", "tok/vocab.json"):
                 (d / f).parent.mkdir(parents=True, exist_ok=True)
                 (d / f).write_text("x")
-            cfg = d / "maya-test.json"
+            cfg = d / "mantissa-test.json"
             cfg.write_text('{"exe": "%s", "tokenizer": "%s", "args": ["--pack", "%s"]}'
                            % ((d / "strata").as_posix(), (d / "tok").as_posix(), (d / "pack").as_posix()))
             a = SimpleNamespace(port=8090, host=None, api_key=None, gpu=None, gpus="0,1")
-            with patch.object(maya, "refresh_engine") as refresh, patch.object(maya, "say"), \
-                    patch.object(maya, "setup_screen", return_value=False),                     patch.object(maya.sys, "argv", list(argv)),                     patch.object(maya, "run_server", return_value=rc) as call,                     patch.object(maya.os, "execv") as execv, patch.object(maya, "WIN", False):
-                out = maya.start(cfg, a)
+            with patch.object(mantissa, "refresh_engine") as refresh, patch.object(mantissa, "say"), \
+                    patch.object(mantissa, "setup_screen", return_value=False),                     patch.object(mantissa.sys, "argv", list(argv)),                     patch.object(mantissa, "run_server", return_value=rc) as call,                     patch.object(mantissa.os, "execv") as execv, patch.object(mantissa, "WIN", False):
+                out = mantissa.start(cfg, a)
             return out, call, execv, refresh
 
     def test_update_exit_starts_the_new_version(self):
-        _, call, execv, refresh = self.start(maya.UPDATE_EXIT)
-        self.assertEqual(call.call_args.kwargs["env"]["MAYA_RESTART_ON_UPDATE"], "1")
-        refresh.assert_called_once()                    # (the new maya.py compiles what changed when it starts)
+        _, call, execv, refresh = self.start(mantissa.UPDATE_EXIT)
+        self.assertEqual(call.call_args.kwargs["env"]["MANTISSA_RESTART_ON_UPDATE"], "1")
+        refresh.assert_called_once()                    # (the new mantissa.py compiles what changed when it starts)
         argv = execv.call_args.args[1]
-        self.assertEqual(argv[1:3], [str(maya.HERE / "maya.py"), "--yes"])
+        self.assertEqual(argv[1:3], [str(mantissa.HERE / "mantissa.py"), "--yes"])
         self.assertNotIn("--backend", argv)              # (one backend: CUDA)
         self.assertNotIn("--setup", argv)               # no setup: the same model, nothing downloaded or packed
         self.assertNotIn("--model", argv)
@@ -118,9 +118,9 @@ class RestartAfterUpdate(unittest.TestCase):
         execv.assert_not_called()
 
     def test_a_new_port_starts_again_on_the_saved_one(self):   # (the dashboard's Port: RESTART_EXIT)
-        _, _, execv, _ = self.start(maya.RESTART_EXIT)
+        _, _, execv, _ = self.start(mantissa.RESTART_EXIT)
         argv = execv.call_args.args[1]
-        self.assertEqual(argv[1:3], [str(maya.HERE / "maya.py"), "--yes"])
+        self.assertEqual(argv[1:3], [str(mantissa.HERE / "mantissa.py"), "--yes"])
         self.assertNotIn("--port", argv)               # (this start's --port 8090 would undo it: the config's applies)
         self.assertEqual(argv[argv.index("--gpus") + 1], "0,1")
 
@@ -133,53 +133,53 @@ class RestartAfterUpdate(unittest.TestCase):
             target = d / "qwen4-35b.json"
             target.write_text(json.dumps({"backend": "cuda", "args": []}))
             if note is not None:
-                (d / maya.SWITCH_FILE).write_text(json.dumps({"config": str(target), "time": time.time(), **note}))
+                (d / mantissa.SWITCH_FILE).write_text(json.dumps({"config": str(target), "time": time.time(), **note}))
             a = SimpleNamespace(port=8090, host=None, api_key=None, gpu=None, gpus=None, config=config)
-            with patch.object(maya, "ROOT", d), patch.object(maya, "say"), patch.object(maya, "WIN", False), \
-                    patch.object(maya.os, "execv") as execv:
-                maya.after_server(maya.RESTART_EXIT, a)
-            left = (d / maya.SWITCH_FILE).exists()
+            with patch.object(mantissa, "ROOT", d), patch.object(mantissa, "say"), patch.object(mantissa, "WIN", False), \
+                    patch.object(mantissa.os, "execv") as execv:
+                mantissa.after_server(mantissa.RESTART_EXIT, a)
+            left = (d / mantissa.SWITCH_FILE).exists()
         argv = execv.call_args.args[1]
         return {f: argv[argv.index(f) + 1] for f in ("--config", "--port") if f in argv}, target, left
 
     def test_a_switch_starts_the_chosen_config_on_the_same_port(self):   # (the Models page's Switch)
-        got, target, left = self.after({"why": "switch", "port": 8123}, config=Path("/x/maya-maya-m.json"))
+        got, target, left = self.after({"why": "switch", "port": 8123}, config=Path("/x/mantissa-m.json"))
         self.assertEqual(got, {"--config": str(target), "--port": "8123"})
         self.assertFalse(left)                          # (read once: a later port change is not a switch)
 
     def test_an_old_note_is_not_followed(self):
-        config = Path("/x/maya-maya-m.json")
+        config = Path("/x/mantissa-m.json")
         got, _, left = self.after({"why": "switch", "port": 8123, "time": 0}, config=config)
         self.assertEqual(got, {"--config": str(config)})   # (as the OS writes the path)
         self.assertFalse(left)
 
 
 class RunScript(unittest.TestCase):
-    """run-maya-<model>.sh starts its config through maya.py - on the screen in a terminal, as ./maya.sh does - not
+    """run-mantissa-<model>.sh starts its config through mantissa.py - on the screen in a terminal, as ./mantissa.sh does - not
     the server alone in the terminal."""
 
-    def test_the_script_starts_its_config_through_maya_py(self):
-        with tempfile.TemporaryDirectory() as d, patch.object(maya, "ROOT", Path(d)), patch.object(maya, "WIN", False):
-            cfg = Path(d) / "maya-maya-l.json"
-            script = maya.write_run_script(cfg, 8091).read_text()
+    def test_the_script_starts_its_config_through_mantissa_py(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(mantissa, "ROOT", Path(d)), patch.object(mantissa, "WIN", False):
+            cfg = Path(d) / "mantissa-l.json"
+            script = mantissa.write_run_script(cfg, 8091).read_text()
         # (shlex-quoted as the script writes it: a Windows test run's paths have backslashes)
-        self.assertIn(shlex.join([str(maya.HERE / "maya.py"), "--config", str(cfg), "--port", "8091"]) + ' "$@"',
+        self.assertIn(shlex.join([str(mantissa.HERE / "mantissa.py"), "--config", str(cfg), "--port", "8091"]) + ' "$@"',
                       script)
         self.assertNotIn("server.py", script)
 
     def test_config_starts_that_one_without_the_question(self):
         with tempfile.TemporaryDirectory() as d:
-            mine, other = Path(d) / "maya-maya-l.json", Path(d) / "maya-maya-s.json"
+            mine, other = Path(d) / "mantissa-l.json", Path(d) / "mantissa-s.json"
             for p in (mine, other):
                 p.write_text("{}")
-            # (MAYA_SH: a POSIX Python outside a venv would re-start main() through ./maya.sh - an exec that ended
+            # (MANTISSA_SH: a POSIX Python outside a venv would re-start main() through ./mantissa.sh - an exec that ended
             # the whole test run there without a word)
-            with patch.object(maya, "configs", return_value=[other, mine]), patch.object(maya, "say"), \
-                    patch.dict(os.environ, MAYA_SH="1"), \
-                    patch.object(maya.sys, "argv", ["maya.py", "--config", str(mine), "--port", "8091"]), \
-                    patch.object(maya, "ask", side_effect=AssertionError("no question: --config names it")), \
-                    patch.object(maya, "start", return_value=0) as start:
-                self.assertEqual(maya.main(), 0)
+            with patch.object(mantissa, "configs", return_value=[other, mine]), patch.object(mantissa, "say"), \
+                    patch.dict(os.environ, MANTISSA_SH="1"), \
+                    patch.object(mantissa.sys, "argv", ["mantissa.py", "--config", str(mine), "--port", "8091"]), \
+                    patch.object(mantissa, "ask", side_effect=AssertionError("no question: --config names it")), \
+                    patch.object(mantissa, "start", return_value=0) as start:
+                self.assertEqual(mantissa.main(), 0)
         self.assertEqual(start.call_args.args[0], mine.resolve())
         self.assertEqual(start.call_args.args[1].port, 8091)
 
@@ -191,7 +191,7 @@ class ZfsArc(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "arcstats"
             p.write_text(text)
-            return maya.zfs_arc_gb(str(p))
+            return mantissa.zfs_arc_gb(str(p))
 
     def test_the_arc_above_its_floor(self):
         stats = ("13 1 0x01 123 33456 2734597123 2851726412342\n"
@@ -202,7 +202,7 @@ class ZfsArc(unittest.TestCase):
         self.assertAlmostEqual(self.arc(stats), 52.0, places=3)
 
     def test_no_zfs_or_an_arc_at_its_floor(self):
-        self.assertEqual(maya.zfs_arc_gb("/nonexistent/arcstats"), 0.0)
+        self.assertEqual(mantissa.zfs_arc_gb("/nonexistent/arcstats"), 0.0)
         self.assertEqual(self.arc("name type data\nc_min 4 4096\nsize 4 1024\n"), 0.0)
         self.assertEqual(self.arc("name type data\nsize 4 1024\n"), 0.0)
 

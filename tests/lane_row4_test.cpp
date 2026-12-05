@@ -13,7 +13,7 @@
 //      scales; IQ2_XS scales; Q2_K scales; Q3_K hmask);
 //   3. IQ1_S: with AVX2 the probe found one of the two forms of ggml's scalar delta term;
 //   4. the lane hooks: native_gu_rows_split (plain and with the swiglu clamp, limits inf / 10 / 0.05) and
-//      native_down_rows_split at nt = 1 with the switch off (Maya's ggml loop) vs on (row4), bit for bit, for each
+//      native_down_rows_split at nt = 1 with the switch off (Mantissa's ggml loop) vs on (row4), bit for bit, for each
 //      type as gate/up and as down, plus the served pair (IQ1_S gate/up, IQ4_XS down) at a 6144 x 2048 expert;
 //   5. lane_row4_set, the per-request switch: mode, type mask (a masked-out type declines), back to the env default.
 //
@@ -257,7 +257,7 @@ struct HookCase {
 };
 
 void test_hooks(std::mt19937& rng) {
-    std::printf("lane hooks (native_gu_rows_split / native_down_rows_split, nt = 1), MAYA_LANE_ROW4 off vs on:\n");
+    std::printf("lane hooks (native_gu_rows_split / native_down_rows_split, nt = 1), MANTISSA_LANE_ROW4 off vs on:\n");
     std::vector<HookCase> hc;
     for (int i = 0; i < kNTypes; ++i) hc.push_back({i, (i + 3) % kNTypes, 1024, 768});   // every type as gu and down
     hc.push_back({type_index(19), type_index(23), 6144, 2048});   // the served pair at a 6144 x 2048 expert
@@ -364,7 +364,7 @@ void test_setter(std::mt19937& rng, bool env_on) {
     check(kc::lane_row4_on() && kc::lane_row4_types() == kc::kRow4AllTypes, "override(1) after set(0): on, mask kept");
     kc::lane_row4_set(-1);
     check(kc::lane_row4_on() == env_on && kc::lane_row4_types() == kc::kRow4AllTypes,
-          "set(-1): back to MAYA_LANE_ROW4, every type");
+          "set(-1): back to MANTISSA_LANE_ROW4, every type");
     std::printf("  done\n");
 }
 
@@ -438,7 +438,7 @@ int main(int argc, char** argv) {
     }
     ggml_cpu_init();
     const bool env_on = kc::lane_row4_on();
-    std::printf("lane_row4_test (B14.9); ggml-cpu avx2=%d fma=%d f16c=%d; MAYA_LANE_ROW4 now %s\n",
+    std::printf("lane_row4_test (B14.9); ggml-cpu avx2=%d fma=%d f16c=%d; MANTISSA_LANE_ROW4 now %s\n",
                 ggml_cpu_has_avx2(), ggml_cpu_has_fma(), ggml_cpu_has_f16c(), env_on ? "on" : "off");
     std::mt19937 rng(20261012);
     test_rows(rng);

@@ -1,8 +1,8 @@
-"""tools/vision/mtmd_patch.py - what maya-vision needs changed in llama.cpp, at the commit setup pins.
+"""tools/vision/mtmd_patch.py - what mantissa-vision needs changed in llama.cpp, at the commit setup pins.
 
-  - Qwen4-35B-A3B: maya-vision opens its GGUF vocab-only, and its pre-tokenizer "qwen4" (Qwen3.5's split, which
+  - Qwen4-35B-A3B: mantissa-vision opens its GGUF vocab-only, and its pre-tokenizer "qwen4" (Qwen3.5's split, which
     tools/strata_tokenizer.py reads as qwen35's) is not known at the pinned commit - it loads as "qwen35";
-  - the encoder's float32 sums on NVIDIA GPUs (ggml_vision_precision.py; compiled only into maya-vision: the engines'
+  - the encoder's float32 sums on NVIDIA GPUs (ggml_vision_precision.py; compiled only into mantissa-vision: the engines'
     ggml is the same code as before).
 Every edit is anchored on the pinned source and idempotent: a second run changes nothing, and an anchor that is
 missing (another llama.cpp) stops with the file it was looking in.

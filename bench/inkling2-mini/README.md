@@ -10,8 +10,8 @@ The machine: a laptop with an RTX 5070 Laptop GPU 8 GB (8,151 MiB, ~7.89 GiB fre
 
 | Component | Version / file |
 |---|---|
-| maya-ik2 before #17 | `maya-ik2-windows-x64-dev-7aa470a` (the same inference kernels as `main` `9df04d6`), plug and play, `--max-context 131072` |
-| maya-ik2, `main` with #17 | #17 (`perf/prefill-8gb`, `src/ik2/ik2_main.cu` +52 / −10 lines), merged into `main` as `c2cacf1` on 2026-12-02, plug and play |
+| mantissa-ik2 before #17 | `mantissa-ik2-windows-x64-dev-7aa470a` (the same inference kernels as `main` `9df04d6`), plug and play, `--max-context 131072` |
+| mantissa-ik2, `main` with #17 | #17 (`perf/prefill-8gb`, `src/ik2/ik2_main.cu` +52 / −10 lines), merged into `main` as `c2cacf1` on 2026-12-02, plug and play |
 | Original engine | `alesha-pro/maya-inkling-mini` `main` (Maya v1.1.84, `262540e4`), 128K context |
 | llama.cpp | the `llama-server.exe` that ships with Unsloth Studio, `b12858-mix-86f7dbf` (`cuda13-newer`, CUDA graphs, native FP8 and FP4) |
 | Weights | `Inkling-2-Mini-UD-Q4_K_XL.gguf` (16.42 GiB) and `UD-Q3_K_XL` (12.70 GiB), both `inkling2_loop` of 2026-11-25 |
@@ -25,8 +25,8 @@ Two llama.cpp setups:
 
 | Engine and settings | Quant | Context | Decode, 53-token prompt | 5,500 prompt: read | 5,500: decode | 37K prompt: read | 37K: decode | Peak VRAM |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **maya-ik2, `main` (with #17), plug and play** | UD-Q4_K_XL | 128K | **39.6** (36.0–41.4) | **1,004** (5.1–5.9 s) | **34.5** (34.1–34.9) | **1,066** (33.3–36.7 s) | **30.8** | 6,982–7,462 MiB |
-| maya-ik2 before #17 (`9df04d6`), plug and play | UD-Q4_K_XL | 128K | 39.9 (39.3–40.7) | 742 (7.4 s) | 34.7 (33.0–36.6) | 763 (48.5 s) | 31.4 (31.2–31.5) | 6,982–7,462 MiB |
+| **mantissa-ik2, `main` (with #17), plug and play** | UD-Q4_K_XL | 128K | **39.6** (36.0–41.4) | **1,004** (5.1–5.9 s) | **34.5** (34.1–34.9) | **1,066** (33.3–36.7 s) | **30.8** | 6,982–7,462 MiB |
+| mantissa-ik2 before #17 (`9df04d6`), plug and play | UD-Q4_K_XL | 128K | 39.9 (39.3–40.7) | 742 (7.4 s) | 34.7 (33.0–36.6) | 763 (48.5 s) | 31.4 (31.2–31.5) | 6,982–7,462 MiB |
 | llama.cpp, best, layers 6–13 on GPU | UD-Q3_K_XL | 16K | 22.4 (21.9–23.0) | 1,004 (5.5 s) | 20.1 (18.6–21.6) | | | 7,104 MiB |
 | llama.cpp, best, layers 6–10 on GPU | UD-Q3_K_XL | 128K | 20.1 (19.6–20.5) | 940 (5.9 s) | 19.9 (19.8–19.9) | 962 (38.5 s) | 18.2 | 7,498 MiB |
 | Studio automatic, drafter on | UD-Q3_K_XL | 16K | 14.2 (14.0–14.4) | 496 (11.1 s) | 19.9 (86% of drafts accepted) | | | 5,980 MiB |
@@ -43,7 +43,7 @@ Two llama.cpp setups:
 
 All speeds in tok/s; ranges are the lowest and highest of the runs. At 128K, Studio's `--fit on` keeps only ~4.3–5.4 GiB on the GPU, which is why its automatic settings fall to 7–8 tok/s there.
 
-maya-ik2 before #17 (`9df04d6`), three runs (two for 37K):
+mantissa-ik2 before #17 (`9df04d6`), three runs (two for 37K):
 
 | Prompt | Run 1 | Run 2 | Run 3 | Mean ± SD |
 |---|---:|---:|---:|---:|
@@ -57,7 +57,7 @@ The `plug and play` line it printed: `14.71 GiB of experts, 6.84 GiB free, host 
 
 ### What #17 changed
 
-[#17](https://github.com/Rccrd12/maya-ik2/pull/17) (merged on 2026-12-02) changed three things in the prompt path on cards that use the cache: it drops an allocation `chunk_carve()` didn't need, so a 37K prompt reads in chunks of 3,572 tokens instead of 2,676; it copies the next layer visit's experts while the GPU computes the current one; and during a prompt the cache evicts the experts of layers that run once (0–5, 18–23) before those of the looped layers. The output is the same bit for bit (`IK2_CPU=0`, 64 greedy tokens).
+[#17](https://github.com/Rccrd12/mantissa/pull/17) (merged on 2026-12-02) changed three things in the prompt path on cards that use the cache: it drops an allocation `chunk_carve()` didn't need, so a 37K prompt reads in chunks of 3,572 tokens instead of 2,676; it copies the next layer visit's experts while the GPU computes the current one; and during a prompt the cache evicts the experts of layers that run once (0–5, 18–23) before those of the looped layers. The output is the same bit for bit (`IK2_CPU=0`, 64 greedy tokens).
 
 | 8 GB laptop, 128K | `main` `9df04d6` | #17 | Change |
 |---|---:|---:|---:|
@@ -89,9 +89,9 @@ Decode is the same within the run-to-run spread on every setting, and drops the 
 
 | Build | Settings | Prompt | Decode | Peak VRAM |
 |---|---|---:|---:|---:|
-| maya-ik2, `main` (with #17), plug and play | `--model`, `--max-context` | 891–1,085 | 34.1–34.9 | 6,982 MiB |
-| maya-ik2 before #17, plug and play | `--model`, `--max-context` | 733–755 (avg 742) | 33.0–36.6 (avg 34.7) | 6,982 MiB |
-| maya-ik2 before #17 | the 13 hand-picked 8 GB settings, `IK2_AUTO=0` | 748–775 (avg 762) | 36.5–38.0 (avg 37.2) | 6,982 MiB |
+| mantissa-ik2, `main` (with #17), plug and play | `--model`, `--max-context` | 891–1,085 | 34.1–34.9 | 6,982 MiB |
+| mantissa-ik2 before #17, plug and play | `--model`, `--max-context` | 733–755 (avg 742) | 33.0–36.6 (avg 34.7) | 6,982 MiB |
+| mantissa-ik2 before #17 | the 13 hand-picked 8 GB settings, `IK2_AUTO=0` | 748–775 (avg 762) | 36.5–38.0 (avg 37.2) | 6,982 MiB |
 | alesha-pro/maya-inkling-mini `main`, Maya v1.1.84 (`262540e4`) | upstream build | 811.8 (6.77 s) | 14.10 | 7,446 MiB |
 
 Upstream ran 59.4% of the expert picks on the CPU lane on this laptop.
@@ -146,13 +146,13 @@ If you find a faster llama.cpp command for an 8 GB card, open an issue with it a
 
 ### Earlier numbers that were wrong
 
-The 2026-12-01 version of this section compared against the Unsloth Studio profile the owner used day to day. It had `--no-op-offload`, which makes llama.cpp do the CPU-side experts' prompt work on the CPU, and small batches (`-b 512 -ub 128`), so it read the 37K prompt in 10 min 20 s (Q3, 60 tok/s) and 4 min 17 s (Q4, 145 tok/s): a measure of that profile, not of llama.cpp, which with the settings above reads it in 38.5 and 42.1 s. That run also gave maya-ik2 59 s (632 tok/s) for the 37K prompt at a 64K context; `main` now takes 33–37 s at 128K (48.5 s before #17). Its other Studio numbers (automatic settings at 64K: 9.6 tok/s with the drafter, 12.3–12.6 without; the LRU cache forced on: 4–5 tok/s) were at a different context and aren't comparable with the table above.
+The 2026-12-01 version of this section compared against the Unsloth Studio profile the owner used day to day. It had `--no-op-offload`, which makes llama.cpp do the CPU-side experts' prompt work on the CPU, and small batches (`-b 512 -ub 128`), so it read the 37K prompt in 10 min 20 s (Q3, 60 tok/s) and 4 min 17 s (Q4, 145 tok/s): a measure of that profile, not of llama.cpp, which with the settings above reads it in 38.5 and 42.1 s. That run also gave mantissa-ik2 59 s (632 tok/s) for the 37K prompt at a 64K context; `main` now takes 33–37 s at 128K (48.5 s before #17). Its other Studio numbers (automatic settings at 64K: 9.6 tok/s with the drafter, 12.3–12.6 without; the LRU cache forced on: 4–5 tok/s) were at a different context and aren't comparable with the table above.
 
 ## 2. NVIDIA L4 on Colab: four engines
 
 Same machine as below (NVIDIA L4, 12 vCPU / 6 cores, AVX-512, CUDA 13.0), a 5,500-token prompt, 512 tokens generated, a 131,072-token context, no drafter. Smaller cards: an outside process holds the rest of the VRAM, the same amount for every engine; "4 cores" pins the run to 4 CPU cores. The first four engines load the same file, Unsloth's current `Inkling-2-Mini-UD-Q4_K_XL.gguf` (`inkling2_loop`, 17.6 GB). Prompt / decode in tok/s:
 
-| Card | maya-ik2, plug and play | Original maya-inkling-mini | llama.cpp, default `llama-server` | Strata, same GGUF |
+| Card | mantissa-ik2, plug and play | Original maya-inkling-mini | llama.cpp, default `llama-server` | Strata, same GGUF |
 |---|---:|---:|---:|---:|
 | 24 GB (whole card) | 1,423.6 / **47.27** (every expert in VRAM) | 1,732.4 / **46.70** (every expert in VRAM) | 633.1 / **34.11** | 958 / **32.8** |
 | 16 GB | 1,043.5 / **41.75** | 649.3 / **6.98** | 132.6 / **9.68** | 620 / **28.7** |
@@ -173,18 +173,18 @@ And Strata with its own pack for each card size (a different quantization: SQ-20
 | 8 GB, 4 cores | SQ-10 | 726 / **24.8** |
 | 6 GB | SQ-10 | 464 / **17.0** |
 
-Versions: maya-ik2 `3e72683` (#9's branch), the original `262540e` (Maya v1.1.84), llama.cpp `92f76e5` (master), Strata's Inkling 2 Mini engine 0.1.71 (CUDA). The two Maya engines ran from the command line (`--tokens`, `--gen`); llama.cpp and Strata through their OpenAI-compatible chat endpoint, which adds a little overhead to theirs. llama.cpp ran with no settings beyond the model and the context, as a new user would start it; tuned expert offload (`-ot`, `--n-cpu-moe`) is not measured here.
+Versions: mantissa-ik2 `3e72683` (#9's branch), the original `262540e` (Maya v1.1.84), llama.cpp `92f76e5` (master), Strata's Inkling 2 Mini engine 0.1.71 (CUDA). The two Mantissa engines ran from the command line (`--tokens`, `--gen`); llama.cpp and Strata through their OpenAI-compatible chat endpoint, which adds a little overhead to theirs. llama.cpp ran with no settings beyond the model and the context, as a new user would start it; tuned expert offload (`-ot`, `--n-cpu-moe`) is not measured here.
 
-After this run, the prompt fixes merged into `main` with #9 (`--chunk 4096` where every expert fits in VRAM, the lent chunk taken from the pool that can lend the most, the cache following the GPU's memory off Windows too) changed maya-ik2's rows:
+After this run, the prompt fixes merged into `main` with #9 (`--chunk 4096` where every expert fits in VRAM, the lent chunk taken from the pool that can lend the most, the cache following the GPU's memory off Windows too) changed mantissa-ik2's rows:
 
 | Card | Before (`3e72683`) | `main` |
 |---|---:|---:|
 | 24 GB, prompt | 1,423.6 | **1,855** (the original: 1,732) |
 | 6 GB, prompt / decode | 200.6 / 16.95 | 388 / 15.7 |
 
-### maya-ik2's rows again, with `main` and #17
+### mantissa-ik2's rows again, with `main` and #17
 
-On 2026-12-02 every row of maya-ik2 was run again on an L4 with [`colab-l4-main-refresh.ipynb`](colab-l4-main-refresh.ipynb): `main` at `e747737` (with #17), plug and play, the same 5,500-token prompt, 131,072 context and 512 tokens. Here the engine holds the VRAM back itself (`IK2_BALLAST_MIB`) instead of an outside process; "8 GB, 4 cores" pins it to 4 physical cores with `taskset` (plug and play then picks `--threads 4`). The README's L4 table uses these rows.
+On 2026-12-02 every row of mantissa-ik2 was run again on an L4 with [`colab-l4-main-refresh.ipynb`](colab-l4-main-refresh.ipynb): `main` at `e747737` (with #17), plug and play, the same 5,500-token prompt, 131,072 context and 512 tokens. Here the engine holds the VRAM back itself (`IK2_BALLAST_MIB`) instead of an outside process; "8 GB, 4 cores" pins it to 4 physical cores with `taskset` (plug and play then picks `--threads 4`). The README's L4 table uses these rows.
 
 | Card | Ballast | Prompt / decode | Before (`3e72683` or #9's `main`) |
 |---|---:|---:|---:|
@@ -214,7 +214,7 @@ Same L4, same prompt and 131K context, plug and play, 64 tokens generated, free 
 
 ### #22: the prompt on 6 and 4 GB, and 8,192-token chunks
 
-[#22](https://github.com/Rccrd12/maya-ik2/pull/22) changes the prompt's path where the VRAM can't hold every expert: a small cache lends almost all of itself (a third keep of 26 slots, `IK2_LEND_KEEP`, taken when it needs at least a quarter fewer passes), each layer's experts run in groups two at a time (the next group copied in while the current one computes, `IK2_GROUP_PP`, also where the pool can't prefetch, `IK2_GROUP_ALWAYS`), 4 GB plug and play lends 1,024-token chunks instead of none, and plug and play sets `IK2_LEND_CHUNK=8192` where about 7 GiB or more is free (on the L4 between 6.24 and 7.24 GiB free; not at 6.24, where it lost). It also fixes a crash: after a 37K prompt at 5.0 GiB free the first token ran out of VRAM building its CUDA graph, on `main` too; the graphs now give way and the tokens run without them.
+[#22](https://github.com/Rccrd12/mantissa/pull/22) changes the prompt's path where the VRAM can't hold every expert: a small cache lends almost all of itself (a third keep of 26 slots, `IK2_LEND_KEEP`, taken when it needs at least a quarter fewer passes), each layer's experts run in groups two at a time (the next group copied in while the current one computes, `IK2_GROUP_PP`, also where the pool can't prefetch, `IK2_GROUP_ALWAYS`), 4 GB plug and play lends 1,024-token chunks instead of none, and plug and play sets `IK2_LEND_CHUNK=8192` where about 7 GiB or more is free (on the L4 between 6.24 and 7.24 GiB free; not at 6.24, where it lost). It also fixes a crash: after a 37K prompt at 5.0 GiB free the first token ran out of VRAM building its CUDA graph, on `main` too; the graphs now give way and the tokens run without them.
 
 L4 (Colab, 6 cores / 12 vCPU), the same 5,500-token prompt, 131K context, plug and play, free VRAM set with `IK2_BALLAST_MIB`, mean of 3 runs, 64 tokens generated; `main` is `4fa1287`. Notebooks: `colab-l4-pr22-checks.ipynb`, `-round2` and `-round3`. Prompt tok/s (decode tok/s):
 
@@ -243,7 +243,7 @@ The README's L4 table keeps its 8, 12 and 16 GB rows from before #22 until the [
 
 ## 3. NVIDIA L4 on Colab, shrunk to smaller cards
 
-[`colab-plug-and-play.ipynb`](colab-plug-and-play.ipynb) builds the engine, downloads the model, and runs `maya-ik2` from the command line with a 5,500-token prompt, `--max-context 131072` and `--gen 512`. Smaller cards are emulated with `IK2_BALLAST_MIB`, VRAM the engine takes for nothing at start. The machine: NVIDIA L4 (23 GB, 72 W, ~300 GB/s), 12 vCPU / 6 cores, CUDA 13.0.
+[`colab-plug-and-play.ipynb`](colab-plug-and-play.ipynb) builds the engine, downloads the model, and runs `mantissa-ik2` from the command line with a 5,500-token prompt, `--max-context 131072` and `--gen 512`. Smaller cards are emulated with `IK2_BALLAST_MIB`, VRAM the engine takes for nothing at start. The machine: NVIDIA L4 (23 GB, 72 W, ~300 GB/s), 12 vCPU / 6 cores, CUDA 13.0.
 
 | Run | Free at load | Expert path | Prompt | Decode | What plug and play set |
 |---|---:|---|---:|---:|---|
@@ -264,7 +264,7 @@ The same notebook confirmed that Unsloth's two GGUF layouts (`inkling2`, before 
 
 ## 4. Your own machine
 
-Build `maya-ik2` as in the [quick start](../../README.md#quick-start), then make a prompt file of token ids and run the engine directly. The tokenizer files come from the quick start's `strata_tokenizer.py` step:
+Build `mantissa-ik2` as in the [quick start](../../README.md#quick-start), then make a prompt file of token ids and run the engine directly. The tokenizer files come from the quick start's `strata_tokenizer.py` step:
 
 ```bash
 python - <<'PY'
@@ -275,7 +275,7 @@ ids = tok.encode(open("docs/SETTINGS.md", encoding="utf-8").read()[:40000])[:550
 open("prompt-5500.txt", "w").write(",".join(map(str, ids)))
 print(len(ids), "tokens")
 PY
-build/maya-ik2 --model models/Inkling-2-Mini-UD-Q4_K_XL.gguf --max-context 131072 --tokens @prompt-5500.txt --gen 512
+build/mantissa-ik2 --model models/Inkling-2-Mini-UD-Q4_K_XL.gguf --max-context 131072 --tokens @prompt-5500.txt --gen 512
 ```
 
 The engine prints `prompt: N tokens in S s (X tok/s)` and `generation: N tokens in S s (Y tok/s)`, plus the `plug and play` line with what it chose. Close anything else that uses the GPU first, and on a laptop plug it in. To compare, run llama.cpp or another engine on the same GGUF with the same prompt and context.

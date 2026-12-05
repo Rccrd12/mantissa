@@ -1,9 +1,11 @@
 // The NO_* on/off switches (include/strata/platform/env_switch.hpp, #860): unset, empty, 0, false, off and no are
 // OFF; 1 and any other value ON, as before.  Host code only, no GPU.
 #include "strata/platform/env_switch.hpp"
+#include "strata/platform/env_alias.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 using strata::platform::env_switch;
 using strata::platform::env_switch_value;
@@ -47,19 +49,36 @@ int main() {
     expect("no", false);
     expect("No", false);
     // from the environment itself
-    set("MAYA_TEST_ENV_SWITCH", "0");
-    if (env_switch("MAYA_TEST_ENV_SWITCH")) {
+    set("MANTISSA_TEST_ENV_SWITCH", "0");
+    if (env_switch("MANTISSA_TEST_ENV_SWITCH")) {
         ++failures;
-        std::fprintf(stderr, "FAIL: MAYA_TEST_ENV_SWITCH=0 read as on\n");
+        std::fprintf(stderr, "FAIL: MANTISSA_TEST_ENV_SWITCH=0 read as on\n");
     }
-    set("MAYA_TEST_ENV_SWITCH", "1");
-    if (!env_switch("MAYA_TEST_ENV_SWITCH")) {
+    set("MANTISSA_TEST_ENV_SWITCH", "1");
+    if (!env_switch("MANTISSA_TEST_ENV_SWITCH")) {
         ++failures;
-        std::fprintf(stderr, "FAIL: MAYA_TEST_ENV_SWITCH=1 read as off\n");
+        std::fprintf(stderr, "FAIL: MANTISSA_TEST_ENV_SWITCH=1 read as off\n");
     }
-    if (env_switch("MAYA_TEST_ENV_SWITCH_NEVER_SET")) {
+    if (env_switch("MANTISSA_TEST_ENV_SWITCH_NEVER_SET")) {
         ++failures;
         std::fprintf(stderr, "FAIL: an unset switch read as on\n");
+    }
+
+    // the names from before the rename: MAYA_X (then STRATA_X) counts as MANTISSA_X when that one is not set
+    set("MAYA_TEST_ALIAS_A", "maya");
+    set("STRATA_TEST_ALIAS_A", "strata");
+    set("STRATA_TEST_ALIAS_B", "strata");
+    set("MANTISSA_TEST_ALIAS_C", "new");
+    set("MAYA_TEST_ALIAS_C", "old");
+    strata::platform::env_aliases();
+    const struct { const char* name; const char* want; } aliases[] = {
+        {"MANTISSA_TEST_ALIAS_A", "maya"}, {"MANTISSA_TEST_ALIAS_B", "strata"}, {"MANTISSA_TEST_ALIAS_C", "new"}};
+    for (const auto& a : aliases) {
+        const char* got = std::getenv(a.name);
+        if (got == nullptr || std::string(got) != a.want) {
+            ++failures;
+            std::fprintf(stderr, "FAIL: %s = %s, want %s\n", a.name, got ? got : "(unset)", a.want);
+        }
     }
 
     if (failures) {

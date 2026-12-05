@@ -251,8 +251,8 @@ int main(int argc, char** argv) {
     bool selftest = false;
     bool check_fixtures = false;
     std::string pack = "pack/full";
-    // --gguf, else $MAYA_PLE_GGUF, else the development layout (run from the engine root)
-    std::string gguf = std::getenv("MAYA_PLE_GGUF") ? std::getenv("MAYA_PLE_GGUF")
+    // --gguf, else $MANTISSA_PLE_GGUF, else the development layout (run from the engine root)
+    std::string gguf = std::getenv("MANTISSA_PLE_GGUF") ? std::getenv("MANTISSA_PLE_GGUF")
                                                       : "../../Q2_0/Qwen3.8-Flash-Next-Q2_0-00002-of-00002.gguf";
     std::string in_bin = "bench/micro/ple_in.bin", out_bin = "bench/micro/ple_out.bin";
     for (int i = 1; i < argc; ++i) {
@@ -283,7 +283,7 @@ int main(int argc, char** argv) {
         for (const std::string& f : {gguf, pack + "/dense.bin", in_bin, out_bin}) {
             if (file_size(f.c_str()) < 0) {
                 std::fprintf(stderr, "ple_parity: SKIPPED, a required input is not on this PC: %s (give it with "
-                             "--gguf / $MAYA_PLE_GGUF, --pack, or STRATA_PLE_FIXTURE_DIR for ple_in.bin / ple_out.bin)\n",
+                             "--gguf / $MANTISSA_PLE_GGUF, --pack, or STRATA_PLE_FIXTURE_DIR for ple_in.bin / ple_out.bin)\n",
                              f.c_str());
                 return 77;
             }

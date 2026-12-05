@@ -11,29 +11,29 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import maya
+import mantissa
 
 PHYSX = r"C:\Program Files (x86)\NVIDIA Corporation\PhysX\Common"
 
 
 class PathUnquoted(unittest.TestCase):
     def test_quotes_taken_out(self):
-        self.assertEqual(maya.path_unquoted(rf'C:\a;"{PHYSX}";C:\b'), rf"C:\a;{PHYSX};C:\b")
-        self.assertEqual(maya.path_unquoted(rf'"{PHYSX}"'), PHYSX)
-        self.assertEqual(maya.path_unquoted(r'C:\a;C:\"half quoted"\b'), r"C:\a;C:\half quoted\b")
+        self.assertEqual(mantissa.path_unquoted(rf'C:\a;"{PHYSX}";C:\b'), rf"C:\a;{PHYSX};C:\b")
+        self.assertEqual(mantissa.path_unquoted(rf'"{PHYSX}"'), PHYSX)
+        self.assertEqual(mantissa.path_unquoted(r'C:\a;C:\"half quoted"\b'), r"C:\a;C:\half quoted\b")
 
     def test_unquoted_path_unchanged(self):
         p = r"C:\Windows\system32;C:\Program Files (x86)\x;;C:\y"
-        self.assertEqual(maya.path_unquoted(p), p)
+        self.assertEqual(mantissa.path_unquoted(p), p)
 
     def test_an_entry_quoted_for_its_semicolon_left_out(self):
-        self.assertEqual(maya.path_unquoted(r'C:\a;"C:\x;y";C:\b'), r"C:\a;C:\b")
+        self.assertEqual(mantissa.path_unquoted(r'C:\a;"C:\x;y";C:\b'), r"C:\a;C:\b")
 
     def test_vs_env(self):
-        env = maya.vs_env({"Path": rf'"{PHYSX}";C:\b', "OTHER": '"kept"'})
+        env = mantissa.vs_env({"Path": rf'"{PHYSX}";C:\b', "OTHER": '"kept"'})
         self.assertEqual(env, {"Path": rf"{PHYSX};C:\b", "OTHER": '"kept"'})
         src = {"PATH": r"C:\a"}
-        self.assertEqual(maya.vs_env(src), src)
+        self.assertEqual(mantissa.vs_env(src), src)
 
 
 class CmakeStepsEnv(unittest.TestCase):
@@ -46,12 +46,12 @@ class CmakeStepsEnv(unittest.TestCase):
             seen["cmd"], seen["env"] = cmd, env
             return subprocess.CompletedProcess(cmd, 0)
         with tempfile.TemporaryDirectory() as t, \
-                patch.object(maya, "WIN", True), patch.object(maya, "ROOT", Path(t)), \
-                patch.object(maya.S, "find_vcvars", return_value=Path(r"C:\VS\vcvars64.bat")), \
-                patch.object(maya, "run", side_effect=fake_run), patch.object(maya, "say"):
+                patch.object(mantissa, "WIN", True), patch.object(mantissa, "ROOT", Path(t)), \
+                patch.object(mantissa.S, "find_vcvars", return_value=Path(r"C:\VS\vcvars64.bat")), \
+                patch.object(mantissa, "run", side_effect=fake_run), patch.object(mantissa, "say"):
             env = {"PATH": rf'"{PHYSX}";C:\cuda\bin', "CUDA_VISIBLE_DEVICES": "1,0"}
-            self.assertIsNone(maya.cmake_steps(["cmake", "-S", "x"], ["cmake", "--build", "b"], env, "build-maya.bat"))
-            bat = (Path(t) / "build-maya.bat").read_text(encoding="utf-8")
+            self.assertIsNone(mantissa.cmake_steps(["cmake", "-S", "x"], ["cmake", "--build", "b"], env, "build-mantissa.bat"))
+            bat = (Path(t) / "build-mantissa.bat").read_text(encoding="utf-8")
         self.assertIn(r'call "C:\VS\vcvars64.bat"', bat)
         self.assertEqual(seen["cmd"][:2], ["cmd", "/c"])
         self.assertEqual(seen["env"]["PATH"], rf"{PHYSX};C:\cuda\bin")
@@ -64,7 +64,7 @@ class VcvarsWithQuotedPath(unittest.TestCase):
     """The real vcvars64.bat: a quoted PATH entry with a parenthesis stops it; the unquoted environment runs it."""
 
     def test_vcvars_runs(self):
-        vcvars = maya.S.find_vcvars()
+        vcvars = mantissa.S.find_vcvars()
         if vcvars is None:
             self.skipTest("no Visual Studio C++ Build Tools")
         env = dict(os.environ)
@@ -74,7 +74,7 @@ class VcvarsWithQuotedPath(unittest.TestCase):
             bat = Path(t) / "probe.bat"
             bat.write_text(f'@echo off\r\ncall "{vcvars}" >nul\r\nwhere cl >nul || exit /b 7\r\n', encoding="utf-8")
             # (with `env` itself Visual Studio 2022's vcvars64.bat stops: '\NVIDIA was unexpected at this time.')
-            r = subprocess.run(["cmd", "/c", str(bat)], env=maya.vs_env(env), capture_output=True, text=True,
+            r = subprocess.run(["cmd", "/c", str(bat)], env=mantissa.vs_env(env), capture_output=True, text=True,
                                timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 

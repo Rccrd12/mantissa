@@ -25,8 +25,9 @@ def _arguments(text):
     return value
 
 
-SEP = "::"                    # a namespace's function inside Maya: "ns::name"
-SEALED = "maya-r1:"           # Maya's encrypted_content: the reasoning itself, base64 - opaque, not encrypted
+SEP = "::"                    # a namespace's function inside Mantissa: "ns::name"
+SEALED = "mantissa-r1:"       # Mantissa's encrypted_content: the reasoning itself, base64 - opaque, not encrypted
+OLD_SEALED = ("maya-r1:",)    # (a blob from before the rename, sent back by a client: still read)
 SUMMARIES = (None, "auto", "concise", "detailed")
 
 
@@ -35,11 +36,14 @@ def seal(text):
 
 
 def unseal(blob):
-    """The reasoning in one of Maya's blobs; None for another server's (its reasoning cannot be read here)."""
-    if not isinstance(blob, str) or not blob.startswith(SEALED):
+    """The reasoning in one of Mantissa's blobs; None for another server's (its reasoning cannot be read here)."""
+    if not isinstance(blob, str):
+        return None
+    head = next((p for p in (SEALED, *OLD_SEALED) if blob.startswith(p)), None)
+    if head is None:
         return None
     try:
-        return base64.b64decode(blob[len(SEALED):], validate=True).decode("utf-8")
+        return base64.b64decode(blob[len(head):], validate=True).decode("utf-8")
     except ValueError:
         return None
 
@@ -48,7 +52,7 @@ def flat_tools(tools):
     """Responses tools -> the function tools the template renders.
 
     A namespace's functions become "ns::name" functions (Codex CLI groups some of its tools this way); built-in
-    tools Maya cannot run (web_search, local_shell, file_search, ...) are left out, so the model never sees them
+    tools Mantissa cannot run (web_search, local_shell, file_search, ...) are left out, so the model never sees them
     and the rest of the request still works."""
     if tools is None:
         return []
@@ -301,7 +305,7 @@ def normalize_request(req):
                 raise ValueError("reasoning items must contain reasoning_text or summary_text parts")
             text = "".join(p["text"] for p in content)
             if not content and item.get("encrypted_content") is not None:
-                # only the blob: Maya's own gives the reasoning back; another server's cannot be read, so the
+                # only the blob: Mantissa's own gives the reasoning back; another server's cannot be read, so the
                 # item is left out of the prompt (the turn's answer and calls still are)
                 text = unseal(item["encrypted_content"])
                 if text is None:

@@ -23,7 +23,7 @@ class LongPath(unittest.TestCase):
 
     def test_unpack_past_260(self):
         with tempfile.TemporaryDirectory() as t:
-            root = Path(t) / "project-maya"
+            root = Path(t) / "mantissa"
             (root / "third_party").mkdir(parents=True)
             top = "llama.cpp-" + setup.LLAMA_CPP_COMMIT
             deep = "tools/ui/src/" + "/".join(["ChatAttachmentsPreviewCurrentItem"] * 4) + "/Unavailable.svelte"

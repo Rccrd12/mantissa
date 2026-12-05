@@ -23,17 +23,17 @@ CTX = 4096
 
 class Paths(unittest.TestCase):
     def test_where(self):
-        log = os.path.join(tempfile.gettempdir(), "maya", "engine.log")
+        log = os.path.join(tempfile.gettempdir(), "mantissa", "engine.log")
         here = os.path.join(os.path.dirname(os.path.abspath(log)), "transcript.log")
         self.assertEqual(T.path_from({"log": log}, env={}), here)
-        self.assertEqual(T.path_from({}, env={"MAYA_SERVER_LOG": log}), here)
+        self.assertEqual(T.path_from({}, env={"MANTISSA_SERVER_LOG": log}), here)
         self.assertIsNone(T.path_from({}, env={}))
-        self.assertIsNone(T.path_from({"log": log}, env={"MAYA_TRANSCRIPT": "0"}))
+        self.assertIsNone(T.path_from({"log": log}, env={"MANTISSA_TRANSCRIPT": "0"}))
         self.assertIsNone(T.path_from({"log": log, "transcript": "off"}, env={}))
-        self.assertEqual(T.path_from({"log": log}, env={"MAYA_TRANSCRIPT": "x.log"}), os.path.abspath("x.log"))
+        self.assertEqual(T.path_from({"log": log}, env={"MANTISSA_TRANSCRIPT": "x.log"}), os.path.abspath("x.log"))
         self.assertEqual(T.previous_path("/a/transcript.log"), "/a/transcript.previous.log")
-        self.assertEqual(T.max_bytes_from({"MAYA_TRANSCRIPT_MAX_MB": "2"}), 2 * 2**20)
-        self.assertEqual(T.max_bytes_from({"MAYA_TRANSCRIPT_MAX_MB": "x"}), T.DEFAULT_MAX_MB * 2**20)
+        self.assertEqual(T.max_bytes_from({"MANTISSA_TRANSCRIPT_MAX_MB": "2"}), 2 * 2**20)
+        self.assertEqual(T.max_bytes_from({"MANTISSA_TRANSCRIPT_MAX_MB": "x"}), T.DEFAULT_MAX_MB * 2**20)
 
 
 class File(unittest.TestCase):
@@ -172,7 +172,7 @@ class Server(unittest.TestCase):
         self.assertRegex(got, r"===== #\d+ end .* · stop · \d+ tokens")
 
     def test_off_by_default_in_code(self):
-        """No transcript (MAYA_TRANSCRIPT=0, or no log to put it beside): run is the run it was."""
+        """No transcript (MANTISSA_TRANSCRIPT=0, or no log to put it beside): run is the run it was."""
         was, SV.TRANSCRIPT = SV.TRANSCRIPT, None
         try:
             body = self.post("/v1/chat/completions", {"model": "m", "max_tokens": 200,

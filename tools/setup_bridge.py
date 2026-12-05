@@ -1,8 +1,8 @@
 """The setup's side of its screen (tools/setup_tui.py): setup.UI while the screen runs.  setup.py's output functions
 hand a Bridge what they would print, ask and run; it queues all of it for the screen in order, runs the commands with
 their output on the screen as it comes, and keeps what the terminal gets when the screen closes (summary) and
-maya-setup.log.  Nothing here draws: the screen reads `events`, and answers questions through their Future.
-LoadWatch keeps the time of Maya's start, for the dashboard's loading box (setup_dash.py).
+mantissa-setup.log.  Nothing here draws: the screen reads `events`, and answers questions through their Future.
+LoadWatch keeps the time of Mantissa's start, for the dashboard's loading box (setup_dash.py).
 """
 from __future__ import annotations
 
@@ -161,7 +161,7 @@ class Bridge:
     def run(self, cmd, cwd=None, env=None, keep=True, parent_pipe=False):
         """The command with its output on the screen as it comes (stdin closed: nothing can wait for a key).  keep:
         its output also into the log and the summary (not the server's: it runs for days - "live" on the screen).
-        parent_pipe: Maya's server - its stdin a pipe from here instead (--parent-pipe: it stops when this process
+        parent_pipe: Mantissa's server - its stdin a pipe from here instead (--parent-pipe: it stops when this process
         ends, however it ends), and on Windows in a job object that ends it with this process (setup.end_with_me)."""
         if not self._here():
             return None
@@ -201,8 +201,8 @@ class Bridge:
         self.events.put(("out" if keep else "live", line))
 
     def serve(self, cmd, env, info: dict):
-        """Maya's server, after the setup, on the same screen until it ends: its exit code.  `info`: what the screen
-        shows of it (maya.py, server_command)."""
+        """Mantissa's server, after the setup, on the same screen until it ends: its exit code.  `info`: what the screen
+        shows of it (mantissa.py, server_command)."""
         if not self._here():
             return None
         self.events.put(("serve", info))

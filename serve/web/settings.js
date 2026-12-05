@@ -269,7 +269,7 @@ function Connect() {
   const base = location.origin, model = S.health.model, key = !!S.health.api_key;
   const [tab, setTab] = useState("claude");
   const [apikey, setKey] = useState(store.get("apikey", ""));
-  const auth = key ? "<your API key>" : "maya";
+  const auth = key ? "<your API key>" : "mantissa";
   const examples = {
     claude: ["Claude Code", `ANTHROPIC_BASE_URL=${base} ANTHROPIC_AUTH_TOKEN=${auth} claude`],
     openai: ["OpenAI apps and SDKs", `OPENAI_BASE_URL=${base}/v1\nOPENAI_API_KEY=${key ? "<your API key>" : "any-text"}\nmodel: ${model}`],
@@ -413,7 +413,7 @@ function gpuNames(name, count) {
 }
 function facts() {
   const m = S.metrics || {}, eng = m.engine || {}, hw = m.hardware || {}, st = m.hardware_static || {}, storage = m.storage;
-  const ver = eng.maya_version || S.health.version;
+  const ver = eng.mantissa_version || S.health.version;
   const kvPerTok = eng.kv_gb && eng.kv_ctx ? (eng.kv_gb * 1073741824) / eng.kv_ctx : null;
   const k = {int8: "8-bit (INT8)", k8v4: "8-bit keys, 4-bit values", q4_0: "4-bit", fp16: "16-bit", bf16: "16-bit",
              fp8: "8-bit (FP8)"}[eng.kv] || eng.kv;

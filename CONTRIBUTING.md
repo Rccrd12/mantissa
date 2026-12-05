@@ -6,8 +6,8 @@ Reports and pull requests are welcome. These are what helps most.
 
 Open an issue with:
 
-- **`./maya.sh --bench`** (the server stopped) **then `./maya.sh --report`**, and attach `maya-report.txt`. Windows:
-  `START-MAYA.bat --bench` / `--report`. The report includes the bench results.
+- **`./mantissa.sh --bench`** (the server stopped) **then `./mantissa.sh --report`**, and attach `mantissa-report.txt`. Windows:
+  `START-MANTISSA.bat --bench` / `--report`. The report includes the bench results.
 - **A build from source without the installer** is fine too. Send the same things by hand:
   - the exact engine command and environment;
   - GPUs (model, VRAM, PCIe generation and width as `nvidia-smi` shows them), CPU, RAM, disk;
@@ -25,7 +25,7 @@ Name your version (`VERSION`, or the commit). Say what you measured and what you
 
 ## A bug
 
-Run `./maya.sh --report` right after the failure and attach `maya-report.txt`. If the engine stopped, add the end
+Run `./mantissa.sh --report` right after the failure and attach `mantissa-report.txt`. If the engine stopped, add the end
 of its log (the `.log` next to your config).
 
 ## A pull request

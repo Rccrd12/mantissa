@@ -34,17 +34,26 @@ td.log
 /run-*.sh
 /strata-*.json
 /strata-*.log
-/maya-*.json
-/maya-*.json.prev
-/.maya-switch.json
+/mantissa-*.json
+/mantissa-*.json.prev
+/.mantissa-switch.json
 /token-savings.json*
 /vision-memory.json
 /answers/
+/run-mantissa-*.sh
+/run-mantissa-*.bat
+/mantissa-report.txt
+/mantissa-bench.txt
+/build-strata.bat
+/build-mantissa*.bat
+# (the same files under their names from before the rename to Mantissa)
+/maya-*.json
+/maya-*.json.prev
+/.maya-switch.json
 /run-maya-*.sh
 /run-maya-*.bat
 /maya-report.txt
 /maya-bench.txt
-/build-strata.bat
 /build-maya*.bat
 
 # image encoder (setup.py --vision): build output and the generated build script

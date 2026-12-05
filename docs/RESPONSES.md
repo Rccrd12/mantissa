@@ -1,6 +1,6 @@
 # Responses API
 
-Maya accepts `POST /v1/responses`, with JSON or SSE output, using the same model,
+Mantissa accepts `POST /v1/responses`, with JSON or SSE output, using the same model,
 authentication, CORS policy, context limit, and generation engine as Chat Completions,
 for both Qwen4 and Inkling, with their configured chat templates, tool syntax and
 vision paths.
@@ -39,7 +39,7 @@ print(response.output_text)
   sees each function as `namespace::name`; a call comes back as a `function_call`
   with its own `name` plus `namespace`, and history calls are sent back the same
   way. `tool_choice` may name one with `{"type":"function","name":"...","namespace":"..."}`.
-- Built-in tools Maya cannot run (`web_search`, `local_shell`, `file_search`, ...) are
+- Built-in tools Mantissa cannot run (`web_search`, `local_shell`, `file_search`, ...) are
   left out of the prompt instead of failing the request; they stay in the echoed
   `tools`, and the model cannot call them.
 - Truncated function calls have `status:"incomplete"` and do not emit a completed
@@ -65,7 +65,7 @@ print(response.output_text)
 - `include:["reasoning.encrypted_content"]` (Codex CLI with `store:false`): reasoning
   items also carry `encrypted_content`, an opaque blob of the same reasoning
   (encoded, not encrypted). A history reasoning item is read from its text when it
-  has one, else from Maya's blob; another server's blob cannot be read, so that item
+  has one, else from Mantissa's blob; another server's blob cannot be read, so that item
   is left out of the prompt (the rest of the turn is kept).
 - `include:["message.output_text.logprobs"]` and `top_logprobs` are refused with a
   400: neither engine reports token log-probabilities.
@@ -115,7 +115,7 @@ live record and event history as described below.
 
 ### Retention and Isolation
 
-- Storage is **in memory**, per running Maya service; it does not survive a restart.
+- Storage is **in memory**, per running Mantissa service; it does not survive a restart.
 - At most **128 cached responses** and **64 MiB of serialized unique item blocks,
   response metadata and item references** are kept by default. Python object
   overhead, request-owned expanded histories and background records are separate.
@@ -249,8 +249,8 @@ error rather than claiming successful cancellation.
 ## Settings and Metrics
 
 All values are integer server settings, read at Service creation. Put them in the
-config's `env` block, or export them before starting Maya. Names below have the
-prefix **`MAYA_GLM_RESPONSES_`**. Owner cache quotas default to 0 (disabled); all
+config's `env` block, or export them before starting Mantissa. Names below have the
+prefix **`MANTISSA_RESPONSES_`**. Owner cache quotas default to 0 (disabled); all
 other values must be positive. Byte values count serialized data, not process RSS.
 
 | Suffix | Default | Meaning |
@@ -275,7 +275,7 @@ other values must be positive. Byte values count serialized data, not process RS
 | STREAM_TIMEOUT_S | 5 | Background socket write timeout |
 
 `/v1/status` exposes aggregate cache/job statistics. `/metrics/prometheus` exports
-`maya:responses_cache_*` and `maya:responses_jobs_*`, including occupancy, hits,
+`mantissa:responses_cache_*` and `mantissa:responses_jobs_*`, including occupancy, hits,
 misses, writes, rejection/eviction/expiry counts, timings, in-flight assembly,
 queue/running jobs, event bytes and readers. No credential identifiers or prompt
 contents appear in metrics. Request-owned decoded histories are released by their
@@ -294,5 +294,5 @@ Unsupported parameters and item types return HTTP 400 before generation. In part
 - token-level constrained decoding, unsupported JSON Schema keywords, automatic
   input truncation, and non-default service tiers.
 
-Use `/v1/chat/completions` for Maya-specific extensions such as `return_progress`
+Use `/v1/chat/completions` for Mantissa-specific extensions such as `return_progress`
 and `strata_mcp`. The `/v1/status` dialect list advertises the Responses endpoint.

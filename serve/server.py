@@ -1,14 +1,14 @@
 """serve/server.py - plan v0.3 P8: OpenAI and Anthropic endpoints over any engine that maps token ids to tokens.
 
     python -m serve.server --engine mock --port 8095            (a scripted engine, for clients and tests)
-    python -m serve.server --engine maya --config maya.json --port 8080   (the real engine, resident)
+    python -m serve.server --engine mantissa --config mantissa.json --port 8080   (the real engine, resident)
 
 Endpoints: POST /v1/chat/completions and /v1/responses (OpenAI, stream and non-stream), POST /v1/messages (Anthropic, stream and
 non-stream), POST /tokenize and /detokenize, GET /v1/models, GET /models, GET /props, GET /slots, GET /health, GET /mcp. One sequence at a time behind a FIFO (plan: one resident sequence).
 Tools from MCP servers (serve/mcp.py, `"mcp_servers"` in the config or --mcp-config) are offered only to requests that
 ask for them with `"strata_mcp": true` - the web app does; other clients see exactly the API they always saw.
 Images (optional, when the config has a "vision" entry): OpenAI image_url parts and Anthropic image blocks (base64
-data, http(s) URLs or local file paths) go through `maya-vision` (the model's mmproj file) and reach the engine as
+data, http(s) URLs or local file paths) go through `mantissa-vision` (the model's mmproj file) and reach the engine as
 embeddings (`GENI`).  JPEG/PNG/BMP/GIF go straight in; WebP, TIFF, AVIF, ... (agents like omp send WebP) are
 converted to PNG first with Pillow.
 Requests whose prompt plus max tokens exceed the engine's context are REJECTED with 400, never truncated.
@@ -72,13 +72,13 @@ from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
-import maya_names  # noqa: E402  (tools/) the settings' names users see (MAYA_*) and the older ones the code reads
-import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "Qwen4 35B-A3B · UD-Q4_K_S")
+import mantissa_names  # noqa: E402  (tools/) the settings' names users see (MANTISSA_*) and the older ones the code reads
+import mantissa_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "Qwen4 35B-A3B · UD-Q4_K_S")
 
-try:                        # Project Maya's release (the dashboard's About; the engine's INFO carries none)
-    MAYA_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() or None
+try:                        # Mantissa's release (the dashboard's About; the engine's INFO carries none)
+    MANTISSA_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() or None
 except OSError:
-    MAYA_VERSION = None
+    MANTISSA_VERSION = None
 
 
 def wait_gpu_release(pid: int, timeout: float = 60.0):
@@ -98,10 +98,10 @@ def wait_gpu_release(pid: int, timeout: float = 60.0):
             return
         if pid not in pids:
             if time.time() - t0 > 1:
-                print(f"[maya] the GPUs freed the engine's memory in {time.time() - t0:.0f} s", flush=True)
+                print(f"[mantissa] the GPUs freed the engine's memory in {time.time() - t0:.0f} s", flush=True)
             return
         time.sleep(0.5)
-    print(f"[maya] the GPUs still list the old engine after {timeout:.0f} s; starting anyway", flush=True)
+    print(f"[mantissa] the GPUs still list the old engine after {timeout:.0f} s; starting anyway", flush=True)
 
 
 def nvml_pids(pid: int | None, listed: set) -> set:
@@ -123,7 +123,7 @@ def nvml_pids(pid: int | None, listed: set) -> set:
 # the dashboard's Context size range (serve/models.py: the Models page's Engine settings offer the same one)
 CONTEXT_MIN, CONTEXT_FALLBACK_MAX = models.CONTEXT_MIN, models.CONTEXT_FALLBACK_MAX
 CONTEXT_TESTED, CONTEXT_TESTED_DEFAULT = models.CONTEXT_TESTED, models.CONTEXT_TESTED_DEFAULT
-# the engine log's lines a report carries (maya.py's --report reads the same ones)
+# the engine log's lines a report carries (mantissa.py's --report reads the same ones)
 REPORT_LINES = re.compile(r"ERR|error|failed|out of memory|WARNING", re.I)
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -146,7 +146,7 @@ RATE_MIN_SPAN_S = 0.25      # younger than this there is no rate yet: the mean s
 # logged, a queue that had stopped moving (and requests piling up behind it) was indistinguishable from a busy server.
 QUEUE_LOG_S = 5.0
 # A queued request's keep-alive while it waits for its first turn (#483): often enough for any stream-idle timeout,
-# seldom enough to cost nothing (queue_ping_seconds: MAYA_QUEUE_PING_S sets another).
+# seldom enough to cost nothing (queue_ping_seconds: MANTISSA_QUEUE_PING_S sets another).
 QUEUE_PING_S = 2.0
 # The queue watchdog (Service.start_queue_watch): how often it looks, the age at which the first waiter means the
 # queue has stopped moving, and how often it says so again while it stays that way.
@@ -172,7 +172,7 @@ class MockEngine:
                  tok_s: float | None = None):
         self.tok, self.max_context, self.delay = tokenizer, max_context, delay_s
         # tok_s: it writes at about that speed and reports its clock as the engine's DONE does (the Monitor's speeds;
-        # `--engine mock` takes MAYA_MOCK_TOK_S)
+        # `--engine mock` takes MANTISSA_MOCK_TOK_S)
         self.tok_s = tok_s
         end = tokenizer.encode(IM_END, parse_special=True)
         self.scripts = [tokenizer.encode(x, parse_special=True) + end for x in ([script] if isinstance(script, str)
@@ -228,7 +228,7 @@ class FairLock:
         with self._cv:
             n = max(1, int(n))
             if n != self.capacity:
-                print(f"[maya] the engine's places: {self.capacity} -> {n} ({self._used} in use)", flush=True)
+                print(f"[mantissa] the engine's places: {self.capacity} -> {n} ({self._used} in use)", flush=True)
             self.capacity = n
             # A place held for "all of them" was sized by the old capacity: a smaller engine cannot hold more than it
             # has, or the FIFO would stay jammed (waiting for a place that is never free) - the releases that follow
@@ -327,7 +327,7 @@ class FairLock:
                 # A capacity that shrank under a "all places" holder (the engine restarted with fewer conversations)
                 # gives back what it has: raising here would leave the place held for ever - and the next release
                 # would too, with every request behind it waiting for a place that never comes.
-                print(f"[maya] a place was given back that is not held ({k} of {self._used} in use, capacity "
+                print(f"[mantissa] a place was given back that is not held ({k} of {self._used} in use, capacity "
                       f"{self.capacity}): the engine's conversations changed while it ran", flush=True)
                 k = self._used
             self._used -= k
@@ -361,18 +361,18 @@ class FairLock:
 
 
 def queue_ping_seconds() -> float:
-    """MAYA_QUEUE_PING_S: how often a request waiting for its first turn sends a keep-alive (QUEUE_PING_S)."""
+    """MANTISSA_QUEUE_PING_S: how often a request waiting for its first turn sends a keep-alive (QUEUE_PING_S)."""
     try:
-        return max(0.01, float(os.environ.get("MAYA_QUEUE_PING_S", "") or QUEUE_PING_S))
+        return max(0.01, float(os.environ.get("MANTISSA_QUEUE_PING_S", "") or QUEUE_PING_S))
     except ValueError:
         return QUEUE_PING_S
 
 
 def fair_slice_seconds() -> float:
-    """MAYA_FAIR_SLICE_S: a request that has been answering this long while others wait gives the engine to the next
+    """MANTISSA_FAIR_SLICE_S: a request that has been answering this long while others wait gives the engine to the next
     one and queues again behind them (0, the default: it keeps the engine to the end, as before)."""
     try:
-        return max(0.0, float(os.environ.get("MAYA_FAIR_SLICE_S", "0") or 0))
+        return max(0.0, float(os.environ.get("MANTISSA_FAIR_SLICE_S", "0") or 0))
     except ValueError:
         return 0.0
 
@@ -609,10 +609,10 @@ def logprob_entry(tok, t, n_top: int) -> dict | None:
 def model_management_setting(cfg: dict | None, env=None) -> bool:
     """llama.cpp's model management (/models/load, /models/unload, /models/sse: load the model, free its GPU memory,
     watch its state from an API client or a command): on unless the run config has "model_management": false or
-    MAYA_MODEL_MANAGEMENT says 0 / off / false / no; the environment, when set, wins over the config."""
+    MANTISSA_MODEL_MANAGEMENT says 0 / off / false / no; the environment, when set, wins over the config."""
     on = ("1", "on", "true", "yes")
     env = os.environ if env is None else env
-    v = maya_names.lookup(env, "MAYA_MODEL_MANAGEMENT")
+    v = mantissa_names.lookup(env, "MANTISSA_MODEL_MANAGEMENT")
     if v is not None and str(v).strip():
         return str(v).strip().lower() in on
     v = (cfg or {}).get("model_management")
@@ -620,11 +620,11 @@ def model_management_setting(cfg: dict | None, env=None) -> bool:
 
 
 def loop_guard_setting(cfg: dict | None, env=None) -> bool:
-    """The loop guard (serve/loop_guard.py), on unless MAYA_LOOP_GUARD (MAYA_LOOP_GUARD) says 0 / off / false / no
+    """The loop guard (serve/loop_guard.py), on unless MANTISSA_LOOP_GUARD (MANTISSA_LOOP_GUARD) says 0 / off / false / no
     or the run config has "loop_guard": false; the environment, when set, wins over the config."""
     off = ("0", "off", "false", "no", "none")
     env = os.environ if env is None else env
-    v = maya_names.lookup(env, "MAYA_LOOP_GUARD")   # (main: MAYA_* aliased, the config's env applied)
+    v = mantissa_names.lookup(env, "MANTISSA_LOOP_GUARD")   # (main: MANTISSA_* aliased, the config's env applied)
     if v is not None and str(v).strip():
         return str(v).strip().lower() not in off
     v = (cfg or {}).get("loop_guard")
@@ -732,10 +732,10 @@ def logit_bias_of(value, vocab_size: int | None = None) -> dict[int, float]:
 # minutes without a line.  But one that prints nothing for ENGINE_STALL_S and in that time uses no CPU, reads or writes
 # no disk and leaves its GPUs idle is not slow, it is stuck (a deadlock, a driver stall), and waiting cannot help: it is
 # ended, the request gets an error, and the next request starts it again.  One that is silent but working is never
-# ended.  MAYA_ENGINE_STALL_S sets it (0 = off); it needs psutil (setup installs it), without it nothing is ended.
+# ended.  MANTISSA_ENGINE_STALL_S sets it (0 = off); it needs psutil (setup installs it), without it nothing is ended.
 def _stall_seconds() -> float:
     try:
-        return max(0.0, float(os.environ.get("MAYA_ENGINE_STALL_S", "90")))
+        return max(0.0, float(os.environ.get("MANTISSA_ENGINE_STALL_S", "90")))
     except ValueError:
         return 90.0
 
@@ -749,7 +749,7 @@ ENGINE_STALL_S = _stall_seconds()
 # not busy; the waiting requests an engine admits later print "waits for a context" ... and 900 s is far past any read.
 def _quiet_seconds() -> float:
     try:
-        return max(0.0, float(os.environ.get("MAYA_REQUEST_QUIET_S", "900")))
+        return max(0.0, float(os.environ.get("MANTISSA_REQUEST_QUIET_S", "900")))
     except ValueError:
         return 900.0
 
@@ -763,7 +763,7 @@ REQUEST_QUIET_S = _quiet_seconds()
 # this is only when it says it is still waiting; a stuck engine there is ended by the stall watchdog (ENGINE_STALL_S).
 def _drain_seconds() -> float:
     try:
-        return max(1.0, float(os.environ.get("MAYA_DRAIN_S", "60")))
+        return max(1.0, float(os.environ.get("MANTISSA_DRAIN_S", "60")))
     except ValueError:
         return 60.0
 
@@ -802,7 +802,7 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             last = time.time()
             print(text, flush=True)
 
-    say("weights", "[maya] starting the engine: reading the model's weights ...")
+    say("weights", "[mantissa] starting the engine: reading the model's weights ...")
     pos = offset
     while not done.wait(0.5):
         try:
@@ -816,22 +816,22 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             pos += cut
             for line in chunk[:cut].decode("utf-8", "replace").splitlines():
                 if "PLE on" in line or "expert arena:" in line:
-                    say("arena", f"[maya] loading the experts into RAM ({size}) and locking part of them for the GPU.\n"
+                    say("arena", f"[mantissa] loading the experts into RAM ({size}) and locking part of them for the GPU.\n"
                                  "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
                                  "         Please wait and don't close this window; the browser opens when it is ready.")
                 elif " loaded " in line and "GiB at" in line:
-                    say("loaded", "[maya] experts loaded: " + line.split(" loaded ", 1)[1].strip() +
+                    say("loaded", "[mantissa] experts loaded: " + line.split(" loaded ", 1)[1].strip() +
                         f" ({time.time() - t0:.0f} s so far)")
                 elif "expert cache " in line and " slots, " in line and "auto" not in line:
                     n = line.split("expert cache ", 1)[1].split(";")[0].replace(" slots,", " experts,").strip()
-                    say("cache", f"[maya] filling the GPU's expert cache ({n}) ...")
+                    say("cache", f"[mantissa] filling the GPU's expert cache ({n}) ...")
                 elif "session is up" in line:
-                    say("up", "[maya] almost ready ...")
+                    say("up", "[mantissa] almost ready ...")
                 elif "WARNING - " in line:   # the engine's own (e.g. Windows' commit limit capping the RAM tier)
-                    print("[maya] WARNING: " + line.split("WARNING - ", 1)[1].strip(), flush=True)
+                    print("[mantissa] WARNING: " + line.split("WARNING - ", 1)[1].strip(), flush=True)
         if time.time() - last > heartbeat:
             last = time.time()
-            print(f"[maya] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
+            print(f"[mantissa] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
 class StrataEngine:
@@ -880,7 +880,7 @@ class StrataEngine:
             self.info["version"] = None
         for line in self.proc.stdout:
             if line.startswith("NOTE "):
-                print("[maya] " + line[5:].strip(), flush=True)
+                print("[mantissa] " + line[5:].strip(), flush=True)
             if line.startswith("INFO "):
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
@@ -951,7 +951,7 @@ class StrataEngine:
             # is out - taken as ended now, so the next request, even one already waiting, starts a fresh engine
             # instead of writing to this one while it exits
             if line.startswith("END "):
-                print("[maya] " + line[4:].strip(), flush=True)
+                print("[mantissa] " + line[4:].strip(), flush=True)
                 m = END_REASON.search(line)             # (its reason goes into the request's error: EngineFault)
                 self.end_reason = m.group(1).strip() if m else ""
                 self.ended = True
@@ -993,7 +993,7 @@ class StrataEngine:
             self._parse_stat(line)
             return True
         if line.startswith("NOTE "):
-            print("[maya] " + line[5:].strip(), flush=True)
+            print("[mantissa] " + line[5:].strip(), flush=True)
             return True
         return False
 
@@ -1011,12 +1011,12 @@ class StrataEngine:
         for line in reversed(tail.splitlines()):
             if "issue #29" in line:
                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
-                        "line: " + line.strip() + " - please report it at github.com/mw00/project-maya/issues.")
+                        "line: " + line.strip() + " - please report it at github.com/Rccrd12/mantissa/issues.")
             if "a GPU's state is unknown" in line:
                 return ("The engine stopped itself because a GPU took a fault inside a kernel (an illegal address or "
                         "the like), after which that GPU's state is lost; a fresh engine starts with the next request. "
                         "Its log line: " + line.strip() + " - the lines above it name the GPU and the error; please "
-                        "report it at github.com/mw00/project-maya/issues.")
+                        "report it at github.com/Rccrd12/mantissa/issues.")
         rc = getattr(getattr(self, "proc", None), "returncode", None)
         if rc in (-2, -15):   # (#539: read as a lack of RAM)
             return ("A signal from outside ended it (SIGINT or SIGTERM: Ctrl+C, kill, a service manager), not a lack "
@@ -1027,7 +1027,7 @@ class StrataEngine:
             return ("The engine aborted (SIGABRT): a check inside it or inside a library it calls (the GPU's runtime) "
                     "failed - not a lack of RAM; a fresh engine starts with the next request. "
                     + (f"Its log line: {hit[:600]} - please" if hit else "The lines above in its log name it; please")
-                    + " report it at github.com/mw00/project-maya/issues.")
+                    + " report it at github.com/Rccrd12/mantissa/issues.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
@@ -1062,13 +1062,13 @@ class StrataEngine:
             gpu = False
         if now is not None and not gpu and engine_frozen(state["base"], now, t - state["t"]):
             return (f"the engine said nothing for {age:.0f} s and used no CPU, disk or GPU in that time, so it was stuck "
-                    "and has been ended (MAYA_ENGINE_STALL_S sets this, 0 = off)")
+                    "and has been ended (MANTISSA_ENGINE_STALL_S sets this, 0 = off)")
         state["base"], state["t"], state["next"] = now, t, age + ENGINE_STALL_S   # working: look again a window later
         return None
 
     def _end(self, why: str):
         """End a stuck engine now; the next request starts it again (Service.run)."""
-        print(f"[maya] {why}", flush=True)
+        print(f"[mantissa] {why}", flush=True)
         self.ended = True
         try:
             self.proc.kill()
@@ -1364,7 +1364,7 @@ class StrataEngine:
                 elif line.startswith("STAT "):
                     self._parse_stat(line)
                 elif line.startswith("NOTE "):                # what happens to the kept conversations
-                    print("[maya] " + line[5:].strip(), flush=True)
+                    print("[mantissa] " + line[5:].strip(), flush=True)
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
@@ -1387,7 +1387,7 @@ class StrataEngine:
                 # the one before's answer (a request cancelled 70 s into a long prompt: the engine looks
                 # at STOP between the prompt's chunks, and a 32K chunk deep in a long context takes over a minute).
                 # The engine is busy with it either way, so the drain waits; only a stuck engine (the stall watchdog,
-                # MAYA_ENGINE_STALL_S) ends it.  DRAIN_S is when it says so.
+                # MANTISSA_ENGINE_STALL_S) ends it.  DRAIN_S is when it says so.
                 t0 = heard = time.monotonic()
                 said, stall = False, {}
                 while True:
@@ -1398,8 +1398,8 @@ class StrataEngine:
                     # (looked at on every line too: a prompt's progress lines go on while its chunk is read)
                     if not said and time.monotonic() - t0 >= DRAIN_S:
                         said = True
-                        print(f"[maya] stopped, and the engine has not said the request ended after {DRAIN_S:.0f} s "
-                              "(MAYA_DRAIN_S) - it is still working on it (a long prompt is stopped between its "
+                        print(f"[mantissa] stopped, and the engine has not said the request ended after {DRAIN_S:.0f} s "
+                              "(MANTISSA_DRAIN_S) - it is still working on it (a long prompt is stopped between its "
                               "chunks); waiting for it", flush=True)
                     if quiet:
                         why = self._stall_check(heard, stall) if ENGINE_STALL_S > 0 else None
@@ -1421,7 +1421,7 @@ class StrataEngine:
                     if line.startswith("DONE"):
                         self._parse_done(line)
                         if said:
-                            print(f"[maya] the stopped request ended after {heard - t0:.0f} s", flush=True)
+                            print(f"[mantissa] the stopped request ended after {heard - t0:.0f} s", flush=True)
                         break
 
     # How long, after an ERR, the reader waits for the DONE that may follow it: an engine that prints one does so right
@@ -1446,7 +1446,7 @@ class StrataEngine:
             if line.startswith("STAT "):
                 self._parse_stat(line)
             elif line.startswith("NOTE "):
-                print("[maya] " + line[5:].strip(), flush=True)
+                print("[mantissa] " + line[5:].strip(), flush=True)
             else:
                 return                                  # (not this request's end: dropped, as before)
 
@@ -1502,7 +1502,7 @@ class StrataEngine:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
             heard, stall = time.monotonic(), {}
             # how long a wait before the checks (the engine-wide stall watchdog, this request's own quiet): 10 s, or
-            # less when MAYA_REQUEST_QUIET_S is set low (so a test - or a tuned server - sees it in its own time)
+            # less when MANTISSA_REQUEST_QUIET_S is set low (so a test - or a tuned server - sees it in its own time)
             poll_s = 10.0 if REQUEST_QUIET_S <= 0 else min(10.0, max(0.2, REQUEST_QUIET_S / 2))
             want_lp, lp_wait = logprobs_asked(sampling) is not None, None   # (as generate(): a token waits for its LP)
             # the wait goes in short steps, so a client gone away (cancel) sends this request's STOP at once: a long
@@ -1532,8 +1532,8 @@ class StrataEngine:
                     if REQUEST_QUIET_S > 0 and quiet >= REQUEST_QUIET_S:
                         # The engine is alive (the other requests' lines reach them), so silence for this rid is this
                         # request's loss: end it here rather than hold the FIFO place for a line that is not coming.
-                        print(f"[maya] request {rid}: the engine has said nothing of it for {quiet:.0f} s - stopping it "
-                              f"and giving its place in the queue back (MAYA_REQUEST_QUIET_S={REQUEST_QUIET_S:.0f})",
+                        print(f"[mantissa] request {rid}: the engine has said nothing of it for {quiet:.0f} s - stopping it "
+                              f"and giving its place in the queue back (MANTISSA_REQUEST_QUIET_S={REQUEST_QUIET_S:.0f})",
                               flush=True)
                         try:
                             self.proc.stdin.write(f"STOP {rid}\n")
@@ -1597,8 +1597,8 @@ class StrataEngine:
                     try:
                         line = q.get(timeout=max(0.05, end - time.monotonic()))
                     except queue.Empty:
-                        print(f"[maya] request {rid}: stopped, and the engine did not say it had ended within "
-                              f"{DRAIN_S:.0f} s (MAYA_DRAIN_S) - going on; the engine may still be writing it",
+                        print(f"[mantissa] request {rid}: stopped, and the engine did not say it had ended within "
+                              f"{DRAIN_S:.0f} s (MANTISSA_DRAIN_S) - going on; the engine may still be writing it",
                               flush=True)
                         break
                     if line is None or line.startswith("ERR "):
@@ -1641,9 +1641,9 @@ class StrataEngine:
                 pass
 
     def close(self):
-        """QUIT, then wait for the engine to end: with kept conversations (MAYA_GLM_SLOT_KEEP) it first writes the
-        one it holds, so it gets MAYA_ENGINE_QUIT_S seconds (50; llama-swap's unloadTimeout should exceed it)."""
-        wait = float(os.environ.get("MAYA_ENGINE_QUIT_S", "50") or 50)
+        """QUIT, then wait for the engine to end: it gets MANTISSA_ENGINE_QUIT_S seconds (50; llama-swap's unloadTimeout
+        should exceed it)."""
+        wait = float(os.environ.get("MANTISSA_ENGINE_QUIT_S", "50") or 50)
         self._ask_end()
         try:
             if self.can_stop:                           # a request in flight ends at its next step first: QUIT
@@ -1663,15 +1663,15 @@ class StrataEngine:
                 if not line:
                     break
                 if line.startswith("NOTE "):
-                    print("[maya] " + line[5:].strip(), flush=True)
+                    print("[mantissa] " + line[5:].strip(), flush=True)
             self.proc.wait(timeout=max(0.1, end - time.monotonic()))
         except Exception:
-            print(f"[maya] the engine did not end within {wait:.0f} s: stopped", flush=True)
+            print(f"[mantissa] the engine did not end within {wait:.0f} s: stopped", flush=True)
             self.proc.kill()
 
 
 class Vision:
-    """The resident image encoder: `maya-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
+    """The resident image encoder: `mantissa-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     and `VID <video> <out>` lines and writes each picture's embeddings (a video: one record per frame); results
     are cached by the source's hash, so a conversation that sends the same picture again (every turn, with most
     clients) encodes it once.
@@ -1686,7 +1686,7 @@ class Vision:
         self.args, self.log, self.env = self.command_line(cfg), log, env
         # (on demand: a picture the model cannot lend the GPU's memory for this time is read on the CPU instead)
         self.cpu_args = self.command_line(cpu_vision(dict(cfg, max_tokens=cfg.get("cpu_max_tokens"))))
-        self.dir = Path(tempfile.mkdtemp(prefix="maya-vision-"))
+        self.dir = Path(tempfile.mkdtemp(prefix="mantissa-vision-"))
         self.proc = None
         self.lend = self.reclaim = None   # on demand: callables (the engine's VLEND / VRECLAIM), wired by main()
         self.owed = False                 # the engine's memory is not back yet (a reclaim that kept failing)
@@ -1716,7 +1716,7 @@ class Vision:
                 self.lend()
                 args = args + ["--no-warmup"]
             except ValueError as e:     # (the GPU short of memory now - another program took some: the CPU, once)
-                print(f"[maya] images: {e} - this time the pictures are read on the CPU", flush=True)
+                print(f"[mantissa] images: {e} - this time the pictures are read on the CPU", flush=True)
                 args = self.cpu_args
         try:
             self.proc = subprocess.Popen(args,
@@ -1747,7 +1747,7 @@ class Vision:
                 if self.settle():
                     return
                 time.sleep(0.25)
-            print("[maya] the vision encoder's GPU memory is not back yet: prompts are read token by token until "
+            print("[mantissa] the vision encoder's GPU memory is not back yet: prompts are read token by token until "
                   "it is", flush=True)
 
     def settle(self) -> bool:
@@ -1777,7 +1777,7 @@ class Vision:
         if source.startswith("data:"):
             return base64.b64decode(source.split(",", 1)[1])
         if source.startswith(("http://", "https://")):
-            req = urllib.request.Request(source, headers={"User-Agent": "maya"})
+            req = urllib.request.Request(source, headers={"User-Agent": "mantissa"})
             with urllib.request.urlopen(req, timeout=60) as r:
                 return r.read()
         path = source[7:] if source.startswith("file://") else source
@@ -1787,7 +1787,7 @@ class Vision:
 
     @staticmethod
     def normalize(data: bytes) -> bytes:
-        """The formats maya-vision's decoder (stb_image) reads pass through; anything else is converted to PNG."""
+        """The formats mantissa-vision's decoder (stb_image) reads pass through; anything else is converted to PNG."""
         if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or \
                 data[:6] in (b"GIF87a", b"GIF89a"):
             return data
@@ -1867,10 +1867,10 @@ class Vision:
         import shutil
         if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
             raise ValueError("videos need ffmpeg and ffprobe on this PC (Linux: sudo apt install ffmpeg; Windows: winget "
-                             "install Gyan.FFmpeg; macOS: brew install ffmpeg), then restart Maya")
+                             "install Gyan.FFmpeg; macOS: brew install ffmpeg), then restart Mantissa")
         data = self.load(source)
         if self.video_container(data) is None:
-            raise ValueError("this video's format is not one Maya reads: send MP4, MOV, WebM, MKV or AVI")
+            raise ValueError("this video's format is not one Mantissa reads: send MP4, MOV, WebM, MKV or AVI")
         key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
             if key in self.cache:
@@ -1878,12 +1878,12 @@ class Vision:
             vid, out = self.dir / f"{key}.vid", self.dir / f"{key}.sve"
             vid.write_bytes(data)
             # a long video is many frames (every one an image's tokens): refused before it is decoded
-            limit = max(1, int(os.environ.get("MAYA_VIDEO_MAX_FRAMES", "240") or 240))
+            limit = max(1, int(os.environ.get("MANTISSA_VIDEO_MAX_FRAMES", "240") or 240))
             seconds = self.video_seconds(vid)
             if seconds is not None and seconds * self.VIDEO_FPS > limit:
                 vid.unlink(missing_ok=True)
                 raise ValueError(f"the video is {seconds:.0f} s long: {seconds * self.VIDEO_FPS:.0f} frames at "
-                                 f"{self.VIDEO_FPS:g} a second, more than the {limit} Maya reads (MAYA_VIDEO_MAX_FRAMES "
+                                 f"{self.VIDEO_FPS:g} a second, more than the {limit} Mantissa reads (MANTISSA_VIDEO_MAX_FRAMES "
                                  f"sets it; every frame takes an image's share of the context)")
             if self.proc is None:
                 self._start()
@@ -1920,20 +1920,20 @@ class Vision:
             self.proc.kill()
 
 
-CPU_VISION_MAX_TOKENS = 1024   # an encoder on the CPU: at most this many image tokens a picture (MAYA_VISION_CPU_MAX_TOKENS)
+CPU_VISION_MAX_TOKENS = 1024   # an encoder on the CPU: at most this many image tokens a picture (MANTISSA_VISION_CPU_MAX_TOKENS)
 
 
 def cpu_vision(vcfg: dict) -> dict:
     """The vision config for an encoder that runs on the CPU.  Without a "max_tokens" of its own a picture is read at
     the projector's own limit - Inkling 2's is 4096 image tokens, and a picture under it is read at its own size: a
-    full-size screenshot took ~80 s on a laptop's CPU, the ViT's attention growing with the square of the tokens.  On the CPU a picture is read at most at CPU_VISION_MAX_TOKENS (MAYA_VISION_CPU_MAX_TOKENS; 0 =
+    full-size screenshot took ~80 s on a laptop's CPU, the ViT's attention growing with the square of the tokens.  On the CPU a picture is read at most at CPU_VISION_MAX_TOKENS (MANTISSA_VISION_CPU_MAX_TOKENS; 0 =
     the projector's own limit): mtmd scales it down to that, keeping its shape - several times faster to encode, and
     fewer tokens for the model to read.  A config's own "max_tokens" stays."""
     out = dict(vcfg, gpu=False)
     if out.get("max_tokens"):
         return out
     try:
-        cap = int(os.environ.get("MAYA_VISION_CPU_MAX_TOKENS") or CPU_VISION_MAX_TOKENS)
+        cap = int(os.environ.get("MANTISSA_VISION_CPU_MAX_TOKENS") or CPU_VISION_MAX_TOKENS)
     except ValueError:
         cap = CPU_VISION_MAX_TOKENS
     if cap > 0:
@@ -1943,7 +1943,7 @@ def cpu_vision(vcfg: dict) -> dict:
 
 def vision_footprint(vcfg: dict, env: dict, cache_file: Path, gpu: int) -> tuple[int, int] | None:
     """(image token cap, bytes) for the on-demand vision encoder on THIS machine's first GPU: measured once by
-    `maya-vision --measure` (before the model loads, so the GPU is otherwise idle) and cached per encoder file, cap
+    `mantissa-vision --measure` (before the model loads, so the GPU is otherwise idle) and cached per encoder file, cap
     and GPU.  A cap the config does not set is the largest of 4096 / 2048 / 1024 image tokens whose footprint stays
     within 15% of the card (a 32 GB card keeps 4096, an 8-12 GB card gets 1024).  None: no GPU to measure on, or
     no measurement (the encoder failed or printed no well-formed MEM line)."""
@@ -1964,7 +1964,7 @@ def vision_footprint(vcfg: dict, env: dict, cache_file: Path, gpu: int) -> tuple
         if m is None:
             args = [vcfg["exe"], "--mmproj", vcfg["mmproj"], "--model", vcfg["model"], "--gpu", "--max-tokens", str(cap),
                     "--measure"] + (["--no-flash-attn"] if vcfg.get("no_flash_attn") else [])
-            print(f"[maya] images: measuring the vision encoder on this GPU ({cap} image tokens) ...", flush=True)
+            print(f"[mantissa] images: measuring the vision encoder on this GPU ({cap} image tokens) ...", flush=True)
             try:
                 r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=env)
                 # only a measurement that ran to its end (an encoder whose warm-up failed exits 1 without one)
@@ -2006,20 +2006,20 @@ def engine_args(cfg: dict) -> list[str]:
     if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
-    # needs its own room there.  On a card the model already fills (Maya-XS leaves ~130 MB) the third
+    # needs its own room there.  On a card the model already fills (an earlier small model left ~130 MB) the third
     # conversation leaves nothing and the first prompt fails with "the prompt path's room ... out of memory"
     # (measured on a 20 GB RTX 4000 Ada: 2 conversations 24.5 tok/s aggregate, 3 unusable).
-    # MAYA_PAR_MAX caps the conversations asked of the engine before it starts; the requests beyond it wait in
-    # this server's own queue instead of starving the others.  MAYA_PAR_MAX=2 on that card, for example.
+    # MANTISSA_PAR_MAX caps the conversations asked of the engine before it starts; the requests beyond it wait in
+    # this server's own queue instead of starving the others.  MANTISSA_PAR_MAX=2 on that card, for example.
     # (the config's own env keys are renamed to their older STRATA_ names by env_in on load: both are read)
     _env = cfg.get("env") or {}
-    cap = (_env.get("MAYA_PAR_MAX") or _env.get(maya_names.read_as("MAYA_PAR_MAX")) or
-           os.environ.get("MAYA_PAR_MAX"))
+    cap = (_env.get("MANTISSA_PAR_MAX") or _env.get(mantissa_names.read_as("MANTISSA_PAR_MAX")) or
+           os.environ.get("MANTISSA_PAR_MAX"))
     if cap and str(cap).strip().isdigit() and int(str(cap).strip()) >= 1:   # (0: no cap, never --parallel 0)
         cap = int(str(cap).strip())
         for i, a in enumerate(args):
             if a == "--parallel" and i + 1 < len(args) and args[i + 1].isdigit() and int(args[i + 1]) > cap:
-                print("[maya] --parallel %s capped to %d (MAYA_PAR_MAX): the requests beyond it wait in the "
+                print("[mantissa] --parallel %s capped to %d (MANTISSA_PAR_MAX): the requests beyond it wait in the "
                       "queue instead of starving the others" % (args[i + 1], cap), flush=True)
                 args[i + 1] = str(cap)
     return args
@@ -2033,8 +2033,8 @@ def child_env(cfg: dict) -> dict:
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     # engine settings the config carries, under BOTH names: env_in left the config with the
-    # older STRATA_ one, and some of the engines' settings are read by their MAYA_ name alone (issue #686)
-    maya_names.export_env(env, cfg.get("env"))
+    # older STRATA_ one, and some of the engines' settings are read by their MANTISSA_ name alone (issue #686)
+    mantissa_names.export_env(env, cfg.get("env"))
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
@@ -2070,12 +2070,12 @@ class ByteTokenizer:
 
 # ------------------------------------------------------------------------------------------------ core
 def prompt_memo_on() -> bool:
-    """On unless MAYA_PROMPT_MEMO=0 (v1.1.55: the same token ids, a long agent turn prepared faster)."""
-    return os.environ.get("MAYA_PROMPT_MEMO", "1") != "0"
+    """On unless MANTISSA_PROMPT_MEMO=0 (v1.1.55: the same token ids, a long agent turn prepared faster)."""
+    return os.environ.get("MANTISSA_PROMPT_MEMO", "1") != "0"
 
 
-TURN_TRACE = os.environ.get("MAYA_TURN_TRACE", "") not in ("", "0")
-TURN = {}          # (MAYA_TURN_TRACE) this request's clock marks, CLOCK_MONOTONIC ms - the engine's trace line is on the same
+TURN_TRACE = os.environ.get("MANTISSA_TURN_TRACE", "") not in ("", "0")
+TURN = {}          # (MANTISSA_TURN_TRACE) this request's clock marks, CLOCK_MONOTONIC ms - the engine's trace line is on the same
 
 
 def turn_mark(name: str) -> None:
@@ -2086,7 +2086,7 @@ def turn_mark(name: str) -> None:
 def turn_print(n=None) -> None:
     if TURN_TRACE and TURN:
         t0 = TURN.get("http", min(TURN.values()))
-        print("[maya] trace n=%s " % n + " ".join(f"{k}={v - t0:.1f}" for k, v in sorted(TURN.items(), key=lambda x: x[1])) +
+        print("[mantissa] trace n=%s " % n + " ".join(f"{k}={v - t0:.1f}" for k, v in sorted(TURN.items(), key=lambda x: x[1])) +
               f" t0={t0:.1f}", flush=True)
         TURN.clear()
 
@@ -2110,7 +2110,7 @@ def common_prefix(a: str, b: str, block: int = 1 << 16) -> int:
 
 
 class PromptMemo:
-    """The marked prompt's literals and ids by increment (MAYA_PROMPT_MEMO), the same ids as unmark_literals and
+    """The marked prompt's literals and ids by increment (MANTISSA_PROMPT_MEMO), the same ids as unmark_literals and
     tok.encode over the whole prompt.  A new prompt starts as one of the last few: what comes before its last
     special token that surely is one in both is taken from there, and only the rest is unmarked and encoded.
     Why it is the same: encode splits at the special tokens the regex finds left to right and each piece between two is
@@ -2224,7 +2224,7 @@ class PromptMemo:
 
 
 def join_ids_memo(memo: dict, ids, block: int = 4096) -> str:
-    """','.join of ids (MAYA_PROMPT_MEMO), the blocks that start as the last prompt's taken from its string."""
+    """','.join of ids (MANTISSA_PROMPT_MEMO), the blocks that start as the last prompt's taken from its string."""
     ids = [int(t) for t in ids] if not isinstance(ids, list) else ids
     last, text, offs = memo.get("ids", ()), memo.get("text", ""), memo.get("offs", ())
     k = 0
@@ -2354,7 +2354,7 @@ class Service:
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
                        "peak_decode": None}   # the fastest answer's decode: {tok_s, tokens, time} (PEAK_MIN_TOKENS+)
-        # the loop guard (serve/loop_guard.py; MAYA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
+        # the loop guard (serve/loop_guard.py; MANTISSA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
         self.loop_guard = True
         self.loop_guard_counts = {"detected": 0, "penalised": 0, "thinking_closed": 0, "stopped": 0, "tool_repeats": 0,
@@ -2378,7 +2378,7 @@ class Service:
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
-        self.updater = Updater(MAYA_VERSION)             # About > Updates: a newer release, and updating to it
+        self.updater = Updater(MANTISSA_VERSION)             # About > Updates: a newer release, and updating to it
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
         # encodes to its TEXT pieces, whose ids occur inside ordinary answers -
         # stopping on them would cut generation at any '<'.  Only single-token (real special) encodings count.
@@ -2414,7 +2414,7 @@ class Service:
         check_request_sampling(req)
         bias = logit_bias_of(req.get("logit_bias"), len(getattr(self.tok, "tokens", None) or ()) or None)
         if bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
-            raise ValueError("logit_bias: this engine does not apply token biases - update Maya (./maya.sh --setup)")
+            raise ValueError("logit_bias: this engine does not apply token biases - update Mantissa (./mantissa.sh --setup)")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
         # llama.cpp does it, through the logit bias, so the text past the model's natural end stays text it would write
         ignore = req.get("ignore_eos")
@@ -2428,7 +2428,7 @@ class Service:
             if limit <= 0:
                 raise ValueError("ignore_eos: needs max_tokens (the answer would run until the context is full)")
             if (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
-                raise ValueError("ignore_eos: this engine does not apply token biases - update Maya (./maya.sh --setup)")
+                raise ValueError("ignore_eos: this engine does not apply token biases - update Mantissa (./mantissa.sh --setup)")
             bias = {**bias, **{t: -100.0 for t in sorted(self.stop_ids | self.eos_ids)}}
         if "logit_bias" in req or ignore:
             req["logit_bias"] = bias
@@ -2465,15 +2465,15 @@ class Service:
         if memo and not suffix and self._prompt_memo.usable():
             ids = self._prompt_memo.encode(prompt, changed)
             turn_mark("encoded")
-            if os.environ.get("MAYA_PROMPT_MEMO") == "verify":   # (the whole way too: a test's, every prompt)
+            if os.environ.get("MANTISSA_PROMPT_MEMO") == "verify":   # (the whole way too: a test's, every prompt)
                 if changed:
                     p2, plain = unmark_literals(prompt, self.literals)
                     full = self.tok.encode(p2, parse_special=True, plain=plain)
                 else:
                     full = self.tok.encode(prompt, parse_special=True)
                 if full != ids:
-                    raise RuntimeError("MAYA_PROMPT_MEMO: the ids differ from the whole prompt's")
-                print(f"[maya] prompt memo verified: {len(ids)} ids", flush=True)
+                    raise RuntimeError("MANTISSA_PROMPT_MEMO: the ids differ from the whole prompt's")
+                print(f"[mantissa] prompt memo verified: {len(ids)} ids", flush=True)
             return ids
         if not changed:
             return self.tok.encode(prompt + suffix, parse_special=True)
@@ -2490,7 +2490,7 @@ class Service:
                 else:
                     Path(self.shared_path).unlink(missing_ok=True)
             except OSError as e:
-                print(f"[maya] could not save the shared settings: {e}", flush=True)
+                print(f"[mantissa] could not save the shared settings: {e}", flush=True)
         return self.shared
 
     def with_shared(self, req: dict, api: str) -> dict:
@@ -2522,7 +2522,7 @@ class Service:
                 if part is not None and hasattr(part, "close"):
                     part.close()
             except Exception as e:  # noqa: BLE001 - ending anyway
-                print(f"[maya] stopping {type(part).__name__}: {e}", flush=True)
+                print(f"[mantissa] stopping {type(part).__name__}: {e}", flush=True)
 
     def ensure_engine(self):
         """The engine running (the caller holds the FIFO): started again after an idle unload, or after it died in an
@@ -2534,10 +2534,10 @@ class Service:
             if self.engine.alive():                      # (another request started it meanwhile)
                 return
             if self.unloaded:
-                print("[maya] loading the model again after an idle unload (a minute or so) ...", flush=True)
+                print("[mantissa] loading the model again after an idle unload (a minute or so) ...", flush=True)
             else:
                 code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
-                print(f"[maya] the engine had stopped (exit code {code}); starting it again "
+                print(f"[mantissa] the engine had stopped (exit code {code}); starting it again "
                       "(a minute or two) ...", flush=True)
             self.engine.restart()
             self.unloaded = False
@@ -2546,7 +2546,7 @@ class Service:
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))
             if places != self.fifo.capacity:
                 self.fifo.set_capacity(places)
-            print("[maya] the engine is running again", flush=True)
+            print("[mantissa] the engine is running again", flush=True)
 
     def unload(self, idle_for: float | None = None) -> str:
         """End the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, a context
@@ -2565,15 +2565,14 @@ class Service:
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
-            # QUIT (close: with MAYA_GLM_SLOT_KEEP the engine first writes the conversation it holds), then the GPU has
-            # its memory back.  (StrataEngine.stop is the request's STOP, not the engine's end.)
+            # QUIT (close), then the GPU has its memory back.  (StrataEngine.stop is the request's STOP, not the engine's end.)
             self.engine.close()
             self.engine.ended = True
             pid = getattr(getattr(self.engine, "proc", None), "pid", None)
             if pid is not None:
                 wait_gpu_release(pid)
             self.unloaded = True
-            print(f"[maya] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''} (GPU memory and the "
+            print(f"[mantissa] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''} (GPU memory and the "
                   "RAM tier given back); the next request loads it again", flush=True)
             return "unloaded"
         finally:
@@ -2591,7 +2590,7 @@ class Service:
         if not hasattr(self.engine, "close"):
             return
         if self.idle_unload_s:
-            print(f"[maya] the model unloads after {self.idle_unload_s:g} s without requests", flush=True)
+            print(f"[mantissa] the model unloads after {self.idle_unload_s:g} s without requests", flush=True)
 
         def loop():
             while True:
@@ -2603,7 +2602,7 @@ class Service:
                 try:
                     self.unload(idle_for=limit)
                 except Exception as e:  # noqa: BLE001 - tried again at the next turn; the thread keeps running
-                    print(f"[maya] idle unload: {e}", flush=True)
+                    print(f"[mantissa] idle unload: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
     def reloading(self) -> bool:
@@ -2662,14 +2661,14 @@ class Service:
             self.engine.set_context(n)
             self.engine.restart()
         else:                                            # the mock engine: nothing to start
-            time.sleep(float(os.environ.get("MAYA_MOCK_RELOAD_S", "2")))
+            time.sleep(float(os.environ.get("MANTISSA_MOCK_RELOAD_S", "2")))
             self.engine.max_context = n
 
     def _reload(self, old: int, n: int):
         with self.fifo:                                  # the request in flight finishes first
             with self.status_lock:
                 self.reload["state"] = "running"
-            print(f"[maya] reloading the model with a {n}-token context (was {old}) ...", flush=True)
+            print(f"[mantissa] reloading the model with a {n}-token context (was {old}) ...", flush=True)
             err = None
             t0 = time.time()
             try:
@@ -2677,7 +2676,7 @@ class Service:
                 self.engine.load_s = round(time.time() - t0, 1)
             except Exception as e:  # noqa: BLE001 - any failed start: put the old context back
                 err = f"the engine did not start with a {n}-token context ({e})"
-                print(f"[maya] {err}; starting it again with {old} ...", flush=True)
+                print(f"[mantissa] {err}; starting it again with {old} ...", flush=True)
                 try:
                     self._restart_with(old)
                 except Exception as e2:  # noqa: BLE001
@@ -2687,7 +2686,7 @@ class Service:
                 self.fifo.set_capacity(places)
             if err is None:
                 self._save_context(n)
-                print(f"[maya] the model runs with a {n}-token context now", flush=True)
+                print(f"[mantissa] the model runs with a {n}-token context now", flush=True)
             with self.status_lock:
                 self.reload.update(state="failed" if err else "done", error=err, ended=time.time(),
                                    context=self.engine.max_context)
@@ -2712,7 +2711,7 @@ class Service:
             tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
             os.replace(tmp, p)
         except (OSError, ValueError) as e:
-            print(f"[maya] could not save the new context in {self.config_path}: {e}", flush=True)
+            print(f"[mantissa] could not save the new context in {self.config_path}: {e}", flush=True)
 
     def think_budget_info(self) -> dict:
         """The dashboard's Thinking budget: tokens (0 = no limit), whether this model has a think block at all."""
@@ -2725,7 +2724,7 @@ class Service:
         switch keeps it."""
         if self.think_end_id is None:
             raise ValueError("this model has no thinking budget")
-        n = maya_quants.check_thinking_budget(value)
+        n = mantissa_quants.check_thinking_budget(value)
         self.think_budget = n
         saved = False
         if self.config_path:
@@ -2737,29 +2736,29 @@ class Service:
             tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
             os.replace(tmp, p)
             saved = True
-        print(f"[maya] thinking budget: {n or 'no limit'}" + (" (saved)" if saved else ""), flush=True)
+        print(f"[mantissa] thinking budget: {n or 'no limit'}" + (" (saved)" if saved else ""), flush=True)
         return {"budget": n, "supported": True, "saved": saved}
 
     def port_info(self) -> dict:
-        """The dashboard's Port: where the server listens, and whether a new port can apply at once (maya.py started
+        """The dashboard's Port: where the server listens, and whether a new port can apply at once (mantissa.py started
         this server and starts it again on the saved port) or only from the next start."""
         host, port = getattr(self, "listen", None) or ("127.0.0.1", None)
-        return {"port": port, "host": host, "restarts": bool(os.environ.get("MAYA_RESTART_ON_UPDATE")),
+        return {"port": port, "host": host, "restarts": bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE")),
                 "saved": bool(self.config_path), "restarting": getattr(self, "port_restart", None)}
 
     def set_port(self, n: int) -> dict:
-        """The dashboard's Port: n saved into the run config (and Maya's start scripts for it), then - when maya.py
-        started this server - the server ends with RESTART_EXIT after the request in flight, and maya.py starts it again
+        """The dashboard's Port: n saved into the run config (and Mantissa's start scripts for it), then - when mantissa.py
+        started this server - the server ends with RESTART_EXIT after the request in flight, and mantissa.py starts it again
         on n.  The port must be free on this server's address now (a busy one: an error, nothing saved)."""
         host, port = getattr(self, "listen", None) or ("127.0.0.1", None)
         if not 1024 <= n <= 65535:
             raise ValueError("the port must be a number from 1024 to 65535")
         if n == port:
-            raise ValueError(f"Maya listens on {n} already")
+            raise ValueError(f"Mantissa listens on {n} already")
         if not self.config_path:
             raise ValueError("this server runs without a config, so a port cannot be saved: start it with --port")
         if getattr(self, "port_restart", None):
-            raise ValueError("Maya is already moving to another port")
+            raise ValueError("Mantissa is already moving to another port")
         import socket
         try:
             with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -2767,24 +2766,24 @@ class Service:
         except OSError as e:
             raise ValueError(f"port {n} is in use or not allowed here ({e.strerror or e})") from None
         self._save_port(n)
-        restarts = bool(os.environ.get("MAYA_RESTART_ON_UPDATE"))
+        restarts = bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE"))
         if restarts:
             self.port_restart = n
             threading.Thread(target=self._restart_on_port, args=(n,), daemon=True).start()
-        print(f"[maya] the port {n} is saved" + (": Maya starts again on it" if restarts else
+        print(f"[mantissa] the port {n} is saved" + (": Mantissa starts again on it" if restarts else
               " - it applies from the next start"), flush=True)
         return {"port": n, "restarts": restarts}
 
     def _restart_on_port(self, n: int):
         time.sleep(0.5)                                  # (the answer to the page goes out first)
         with self.fifo:                                  # the request in flight finishes first
-            print(f"[maya] starting again on port {n} ...", flush=True)
+            print(f"[mantissa] starting again on port {n} ...", flush=True)
             self.close_for_restart()
             os._exit(RESTART_EXIT)
 
     def _save_port(self, n: int):
-        """"port" in the run config, and --port in Maya's start scripts beside it that start this config (setup writes
-        run-maya-<model>.bat / .sh with the port then chosen; a script would otherwise move it back)."""
+        """"port" in the run config, and --port in Mantissa's start scripts beside it that start this config (setup writes
+        run-mantissa-<model>.bat / .sh with the port then chosen; a script would otherwise move it back)."""
         p = Path(self.config_path)
         cfg = json.loads(p.read_text(encoding="utf-8-sig"))
         cfg["port"] = int(n)
@@ -2800,18 +2799,18 @@ class Service:
                 if new != raw:
                     script.write_bytes(new)
             except OSError as e:
-                print(f"[maya] could not change the port in {script.name}: {e}", flush=True)
+                print(f"[mantissa] could not change the port in {script.name}: {e}", flush=True)
 
     # -------------------------------------------------------------- the Models page (serve/models.py)
     def models_root(self) -> Path:
-        """Where the configs are: beside this server's own (maya.py's folder)."""
+        """Where the configs are: beside this server's own (mantissa.py's folder)."""
         return Path(self.config_path).parent if self.config_path else ROOT
 
     def models_info(self) -> dict:
         """The configs the setup wrote, the running one marked, each with its engine settings; whether a switch or a
-        change to the running one can start Maya again at once (maya.py started this server)."""
+        change to the running one can start Mantissa again at once (mantissa.py started this server)."""
         out = models.listing(self.models_root(), self.config_path)
-        out.update(restarts=bool(os.environ.get("MAYA_RESTART_ON_UPDATE")),
+        out.update(restarts=bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE")),
                    running=Path(self.config_path).name if self.config_path else None,
                    restarting=getattr(self, "model_restart", None),
                    deleted=getattr(self, "deleted", None),          # (the model running before, deleted at this start)
@@ -2824,7 +2823,7 @@ class Service:
     def _model_path(self, name) -> Path:
         name = str(name or "")
         p = self.models_root() / name
-        if (not re.fullmatch(r"maya-[^/\\]+\.json", name) or name.endswith(".shared-settings.json")
+        if (not re.fullmatch(r"mantissa-[^/\\]+\.json", name) or name.endswith(".shared-settings.json")
                 or not p.is_file()):
             raise ValueError(f"no model config named {name!r} here")
         return p
@@ -2834,18 +2833,18 @@ class Service:
 
     def _restart_busy(self):
         if getattr(self, "model_restart", None) or getattr(self, "port_restart", None):
-            raise ValueError("Maya is already starting again")
+            raise ValueError("Mantissa is already starting again")
         if self.reloading() or self.updater.busy():
-            raise ValueError("Maya is reloading or updating; try again when it is done")
+            raise ValueError("Mantissa is reloading or updating; try again when it is done")
 
     def model_settings(self, name, settings, dry_run: bool = False) -> dict:
         """The engine settings of the config `name` (the Models page): checked, and unless dry_run saved into it.  The
-        running model's start Maya again with them (when maya.py started this server), after the request in flight;
+        running model's start Mantissa again with them (when mantissa.py started this server), after the request in flight;
         another model's apply when it is switched to.  dry_run: the command they make, nothing saved."""
         p = self._model_path(name)
         cfg = models.read(p)
         if not cfg:
-            raise ValueError(f"{p.name}: not a config Maya can read")
+            raise ValueError(f"{p.name}: not a config Mantissa can read")
         new = models.apply(cfg, settings)                 # (a ValueError: what is wrong, nothing saved)
         if dry_run:
             return {"command": models.command(new), "settings": models.shown_settings(new)}
@@ -2853,10 +2852,10 @@ class Service:
         if running:
             self._restart_busy()
         out = models.save(p, settings)
-        restarts = bool(running and out["changed"] and os.environ.get("MAYA_RESTART_ON_UPDATE"))
+        restarts = bool(running and out["changed"] and os.environ.get("MANTISSA_RESTART_ON_UPDATE"))
         if restarts:
             self._restart_into(p, "settings")
-        print(f"[maya] {p.name}: engine settings saved" + (": Maya starts again with them" if restarts else
+        print(f"[mantissa] {p.name}: engine settings saved" + (": Mantissa starts again with them" if restarts else
               " - they apply from its next start" if out["changed"] else " (nothing changed)"), flush=True)
         return {**out, "running": running, "restarts": restarts}
 
@@ -2864,7 +2863,7 @@ class Service:
         """The Turbo button: whether it is on, what switching it on changes in the engine's settings, and whether this
         server can start the engine again by itself.  A server with no run config (--config) has only the request-level
         half: the page's greedy decoding, thinking and prompts."""
-        restarts = bool(os.environ.get("MAYA_RESTART_ON_UPDATE"))
+        restarts = bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE"))
         if not self.config_path:
             return {"on": bool(getattr(self, "turbo_mem", False)), "engine": False, "plan": {}, "env": {},
                     "restarts": False, "family": None}
@@ -2874,7 +2873,7 @@ class Service:
 
     def set_turbo(self, on: bool) -> dict:
         """Turbo on or off.  The engine's part (models.turbo_enable / turbo_disable: the context, the expert skipping, the
-        drafting, written into the run config) starts Maya again as a saved engine setting does, after the request in
+        drafting, written into the run config) starts Mantissa again as a saved engine setting does, after the request in
         flight; nothing to restart where the engine already runs so (or without a run config)."""
         if not self.config_path:
             self.turbo_mem = bool(on)
@@ -2882,45 +2881,45 @@ class Service:
         p = Path(self.config_path)
         self._restart_busy()
         out = models.turbo_enable(p) if on else models.turbo_disable(p)
-        restarts = bool(out["changed"] and os.environ.get("MAYA_RESTART_ON_UPDATE"))
+        restarts = bool(out["changed"] and os.environ.get("MANTISSA_RESTART_ON_UPDATE"))
         if restarts:
             self._restart_into(p, "settings")
-        print(f"[maya] Turbo {'on' if on else 'off'}: {p.name}" + (": Maya starts again" if restarts else
+        print(f"[mantissa] Turbo {'on' if on else 'off'}: {p.name}" + (": Mantissa starts again" if restarts else
               " - the engine settings apply from its next start" if out["changed"] else " (the engine needs no restart)"),
               flush=True)
         return {**self.turbo_info(), "restarting_now": restarts, "changed": out["changed"]}
 
     def switch_model(self, name) -> dict:
         """The Models page's Switch: the config `name` becomes the most recently used one (a start without --config
-        picks it), and when maya.py started this server it ends with RESTART_EXIT after the request in flight, leaving
-        maya.py a note (models.SWITCH_FILE) to start that config, on this port."""
+        picks it), and when mantissa.py started this server it ends with RESTART_EXIT after the request in flight, leaving
+        mantissa.py a note (models.SWITCH_FILE) to start that config, on this port."""
         p = self._model_path(name)
         if self._is_running(p):
             raise ValueError(f"{p.name} is the model running now")
         cfg = models.read(p)
-        why = models.missing(cfg)                        # (maya.py would stop at it: no model would run)
+        why = models.missing(cfg)                        # (mantissa.py would stop at it: no model would run)
         if why:
             raise ValueError(f"{p.name} cannot start: {why} - run the setup again to repair it")
         self._restart_busy()
         if models.own_defaults(p):                       # (its model's own sampling and level, as the setup writes)
-            print(f"[maya] {p.name}: its model's own sampling and thinking level written into it", flush=True)
+            print(f"[mantissa] {p.name}: its model's own sampling and thinking level written into it", flush=True)
         os.utime(p)
-        restarts = bool(os.environ.get("MAYA_RESTART_ON_UPDATE"))
+        restarts = bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE"))
         if restarts:
             self._restart_into(p, "switch")
-        print(f"[maya] {p.name} is the model to start" + (": Maya starts again with it" if restarts else
+        print(f"[mantissa] {p.name} is the model to start" + (": Mantissa starts again with it" if restarts else
               " next (a start without --config picks it)"), flush=True)
         return {"to": p.name, "model": cfg.get("model_name") or "", "restarts": restarts}
 
     def delete_model(self, name, files: bool = False, dry_run: bool = False, then=None) -> dict:
         """The Models page's Delete: the config `name` off the list (models.delete), with `files` what its setup
-        downloaded for it as well.  Not while Maya starts again.  The model running: Maya switches to `then` first, and
+        downloaded for it as well.  Not while Mantissa starts again.  The model running: Mantissa switches to `then` first, and
         the next server deletes it (models.DELETE_FILE) once the engine that ran from it is gone.  dry_run: what would
         go (models.delete_plan), nothing deleted."""
         p = self._model_path(name)
         running = self._is_running(p)
         if getattr(self, "model_restart", None):
-            raise ValueError("Maya is starting again; try again when it is done")
+            raise ValueError("Mantissa is starting again; try again when it is done")
         if dry_run:
             return {"file": p.name, "running": running, **models.delete_plan(self.models_root(), p)}
         if files and self.pull_slot().busy():            # (the download may be writing into the same folder)
@@ -2928,15 +2927,15 @@ class Service:
         if running:
             return self._delete_running(p, files, then)
         out = models.delete(self.models_root(), p, bool(files))
-        print(f"[maya] {p.name} deleted" + (f", and its files ({out['freed'] / 2**30:.1f} GB)" if files else
+        print(f"[mantissa] {p.name} deleted" + (f", and its files ({out['freed'] / 2**30:.1f} GB)" if files else
               " (its files stay)"), flush=True)
         return out
 
     def _delete_running(self, p: Path, files: bool, then) -> dict:
         if not then:
-            raise ValueError(f"{p.name} is the model running now: pick the model Maya switches to first")
-        if not os.environ.get("MAYA_RESTART_ON_UPDATE"):
-            raise ValueError("this server was not started by maya.sh or START-MAYA.bat, so it cannot switch to another "
+            raise ValueError(f"{p.name} is the model running now: pick the model Mantissa switches to first")
+        if not os.environ.get("MANTISSA_RESTART_ON_UPDATE"):
+            raise ValueError("this server was not started by mantissa.sh or START-MANTISSA.bat, so it cannot switch to another "
                              f"model by itself: start another model, then delete {p.name}")
         if files:                                        # (checked now: the next server only reports)
             plan = models.delete_plan(self.models_root(), p)
@@ -2952,7 +2951,7 @@ class Service:
         except BaseException:
             note.unlink(missing_ok=True)
             raise
-        print(f"[maya] {p.name} is deleted once {out['to']} runs" + (", with its files" if files else ""), flush=True)
+        print(f"[mantissa] {p.name} is deleted once {out['to']} runs" + (", with its files" if files else ""), flush=True)
         return {"deleting": p.name, "to": out["to"], "files": bool(files), "restarts": True}
 
     def finish_delete(self):
@@ -2969,24 +2968,24 @@ class Service:
             return                                       # (stale, gone already, or not one of these configs)
         if self._is_running(p):                          # (the switch did not happen: it runs again)
             self.deleted = {"file": p.name, "error": "it is the model running now", "time": time.time()}
-            print(f"[maya] {p.name} not deleted: it is the model running now", flush=True)
+            print(f"[mantissa] {p.name} not deleted: it is the model running now", flush=True)
             return
         try:
             out = models.delete(self.models_root(), p, bool(note.get("files")))
         except (OSError, ValueError) as e:
             self.deleted = {"file": p.name, "error": str(e), "time": time.time()}
-            print(f"[maya] {p.name} not deleted: {e}", flush=True)
+            print(f"[mantissa] {p.name} not deleted: {e}", flush=True)
             return
         self.deleted = {**out, "model": note.get("model") or "", "quant": note.get("quant") or "", "time": time.time()}
-        print(f"[maya] {p.name} deleted" + (f", and its files ({out['freed'] / 2**30:.1f} GB)" if out["files"] else
+        print(f"[mantissa] {p.name} deleted" + (f", and its files ({out['freed'] / 2**30:.1f} GB)" if out["files"] else
               " (its files stay)"), flush=True)
 
     def pull_slot(self):
-        """The model download slot (serve/model_pull.py); MAYA_PULL_COMMAND (a JSON list with {model}) replaces the
+        """The model download slot (serve/model_pull.py); MANTISSA_PULL_COMMAND (a JSON list with {model}) replaces the
         setup's command - a test hook."""
         if self.puller is None:
             def command(ident, cfg):
-                hook = os.environ.get("MAYA_PULL_COMMAND")
+                hook = os.environ.get("MANTISSA_PULL_COMMAND")
                 if not hook:
                     return model_pull.setup_command(ident, cfg)
                 return [a.replace("{model}", ident) for a in json.loads(hook)]
@@ -3019,7 +3018,7 @@ class Service:
     def delete_leftover(self, path) -> dict:
         """The Models page's files no model uses: one deleted (models.delete_leftover)."""
         out = models.delete_leftover(self.models_root(), path)
-        print(f"[maya] {out['deleted']} deleted ({out['freed'] / 2**30:.1f} GB): no model here used it", flush=True)
+        print(f"[mantissa] {out['deleted']} deleted ({out['freed'] / 2**30:.1f} GB): no model here used it", flush=True)
         return out
 
     def _restart_into(self, p: Path, why: str):
@@ -3032,8 +3031,8 @@ class Service:
     def _restart_for_models(self, name: str, why: str):
         time.sleep(0.5)                                  # (the answer to the page goes out first)
         with self.fifo:                                  # the request in flight finishes first
-            print(f"[maya] starting again with {name} ..." if why == "switch" else
-                  f"[maya] starting again with {name}'s new engine settings ...", flush=True)
+            print(f"[mantissa] starting again with {name} ..." if why == "switch" else
+                  f"[mantissa] starting again with {name}'s new engine settings ...", flush=True)
             self.close_for_restart()
             os._exit(RESTART_EXIT)
 
@@ -3055,7 +3054,7 @@ class Service:
         hw, st = tel.get("now") or {}, tel.get("static") or {}
         gib = lambda b: f"{b / 2**30:.1f} GB" if isinstance(b, (int, float)) else "?"  # noqa: E731
         import platform
-        out = [f"Project Maya {MAYA_VERSION or '?'} - report of {time.strftime('%Y-%m-%d %H:%M')}",
+        out = [f"Mantissa {MANTISSA_VERSION or '?'} - report of {time.strftime('%Y-%m-%d %H:%M')}",
                f"System: {platform.platform()}, Python {platform.python_version()}",
                f"GPU: {st.get('gpu_name') or 'not readable'} ({gib(hw.get('gpu_mem_total'))} VRAM)",
                f"CPU: {st.get('cpu_name') or '?'}, {st.get('threads') or '?'} threads; RAM {gib(hw.get('ram_total'))}",
@@ -3068,7 +3067,7 @@ class Service:
             try:
                 cfg = json.loads(Path(self.config_path).read_text(encoding="utf-8-sig"))
                 secret = re.compile(r"key|token|secret|password", re.I)
-                env = {maya_names.shown(k): ("***" if secret.search(k) else v) for k, v in (cfg.get("env") or {}).items()}
+                env = {mantissa_names.shown(k): ("***" if secret.search(k) else v) for k, v in (cfg.get("env") or {}).items()}
                 out.append(f"Config: {Path(self.config_path).name}: args {' '.join(map(str, cfg.get('args') or []))}; "
                            f"gpu {cfg.get('gpu')}; env {json.dumps(env)}")
             except (OSError, ValueError):
@@ -3129,10 +3128,10 @@ class Service:
                     active = self.active
                 doing = (f"a request is running ({s.get('phase') or 'working'}, {s.get('generated')} tokens so far)"
                          if s.get("busy") else "nothing is running")
-                print(f"[maya] WARNING: {waiting} request(s) have waited for the engine for up to {oldest:.0f} s and "
+                print(f"[mantissa] WARNING: {waiting} request(s) have waited for the engine for up to {oldest:.0f} s and "
                       f"{doing}; {self.fifo.held_by()}, {active} request(s) counted active. A request that holds the "
-                      f"engine and waits on it for ever stops every request behind it - MAYA_REQUEST_QUIET_S / "
-                      f"MAYA_DRAIN_S bound those waits, so this line is what a wedged FIFO would look like. "
+                      f"engine and waits on it for ever stops every request behind it - MANTISSA_REQUEST_QUIET_S / "
+                      f"MANTISSA_DRAIN_S bound those waits, so this line is what a wedged FIFO would look like. "
                       f"Queue state: GET /status, /metrics (queued, active).", flush=True)
 
         self._queue_watch = threading.Thread(target=loop, daemon=True, name="strata-queue-watch")
@@ -3217,7 +3216,7 @@ class Service:
         live["prompt_reused"] = progress[2] if s.get("busy") and progress and len(progress) > 2 else None
         engine = {"model": self.model, "model_label": self.model_label, "max_context": self.engine.max_context,
                   "images": self.vision is not None,
-                  **dict(getattr(self.engine, "info", {}) or {}), "maya_version": MAYA_VERSION,
+                  **dict(getattr(self.engine, "info", {}) or {}), "mantissa_version": MANTISSA_VERSION,
                   "trained_context": self.trained_context,
 }
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
@@ -3268,7 +3267,7 @@ class Service:
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
         metric names (llamacpp:*) so its dashboards work unchanged; the requests and the engine's expert tiers as
-        maya:*."""
+        mantissa:*."""
         with self.status_lock:
             s, t, active = dict(self.status), dict(self.totals), self.active
             guard = dict(self.loop_guard_counts)
@@ -3288,37 +3287,37 @@ class Service:
              t["output_tokens"] / decode_s if decode_s else 0),
             ("llamacpp:requests_processing", "gauge", "Requests running", max(active, int(bool(s.get("busy"))))),
             ("llamacpp:requests_deferred", "gauge", "Requests waiting their turn", s.get("queued") or 0),
-            ("maya:requests_total", "counter", "Requests finished", t["requests"]),
-            ("maya:decode_peak_tokens_seconds", "gauge",
+            ("mantissa:requests_total", "counter", "Requests finished", t["requests"]),
+            ("mantissa:decode_peak_tokens_seconds", "gauge",
              f"The fastest answer's generation throughput in tokens/s ({PEAK_MIN_TOKENS} tokens or more)",
              (t.get("peak_decode") or {}).get("tok_s") or 0),
-            ("maya:engine_alive", "gauge", "1 while the engine process runs",
+            ("mantissa:engine_alive", "gauge", "1 while the engine process runs",
              int(self.engine.alive()) if hasattr(self.engine, "alive") else 1),
-            ("maya:loop_guard_detected_total", "counter", "Loops the loop guard saw in answers", guard["detected"]),
-            ("maya:loop_guard_penalised_total", "counter",
+            ("mantissa:loop_guard_detected_total", "counter", "Loops the loop guard saw in answers", guard["detected"]),
+            ("mantissa:loop_guard_penalised_total", "counter",
              "Loops broken by dropping the repeats and a short repetition penalty", guard["penalised"]),
-            ("maya:loop_guard_thinking_closed_total", "counter", "Loops in the thinking that closed it",
+            ("mantissa:loop_guard_thinking_closed_total", "counter", "Loops in the thinking that closed it",
              guard["thinking_closed"]),
-            ("maya:loop_guard_stopped_total", "counter", "Answers the loop guard ended (a loop that came back)",
+            ("mantissa:loop_guard_stopped_total", "counter", "Answers the loop guard ended (a loop that came back)",
              guard["stopped"]),
-            ("maya:loop_guard_tool_repeats_total", "counter",
+            ("mantissa:loop_guard_tool_repeats_total", "counter",
              "Tool calls made again and again with the same result that got a note after them", guard["tool_repeats"]),
-            ("maya:loop_guard_tool_blocked_total", "counter",
+            ("mantissa:loop_guard_tool_blocked_total", "counter",
              "Tool calls the loop guard did not let out (made again after its notes)", guard["tool_blocked"]),
-            ("maya:loop_guard_kept_going_total", "counter",
+            ("mantissa:loop_guard_kept_going_total", "counter",
              "Answers that would have ended the turn with nothing in a conversation that repeats itself, kept going",
              guard["kept_going"]),
-            ("maya:loop_guard_collapsed_total", "counter",
+            ("mantissa:loop_guard_collapsed_total", "counter",
              "Prompts the loop guard left the model's repeats out of (a conversation that repeats itself)",
              guard["collapsed"]),
         ]
-        rows += [(f"maya:engine_{k}", "counter" if k in self.PROM_STAT_COUNTERS else "gauge", h, stat[k])
+        rows += [(f"mantissa:engine_{k}", "counter" if k in self.PROM_STAT_COUNTERS else "gauge", h, stat[k])
                  for k, h in self.PROM_STAT.items()
                  if isinstance(stat.get(k), (int, float)) and not isinstance(stat.get(k), bool)]
         for category, values in (("cache", self.responses.stats()), ("jobs", self.response_jobs.stats())):
             gauges = {"entries", "blocks", "bytes", "inflight_bytes", "peak_inflight_bytes", "max_entries",
                       "max_bytes", "ttl_s", "records", "running", "queued", "event_bytes", "readers"}
-            rows += [(f"maya:responses_{category}_{key}", "gauge" if key in gauges else "counter",
+            rows += [(f"mantissa:responses_{category}_{key}", "gauge" if key in gauges else "counter",
                       f"Responses {category} {key}", value) for key, value in values.items()]
         return "".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n"
                        for name, kind, help_, value in rows)
@@ -3341,7 +3340,7 @@ class Service:
         busy, ctx = bool(s.get("busy")), self.engine.max_context
         images = self.vision is not None
         return {
-            "service": "maya", "model": self.model,
+            "service": "mantissa", "model": self.model,
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
@@ -3428,10 +3427,10 @@ class Service:
         if media:
             inkling = getattr(self.template, "inkling", False)
             if self.vision is None and inkling:
-                # Inkling 2: maya-ik2 has no vision tower of its own (the GGUF leaves it out); with a "vision" entry in
-                # the config the image encoder (maya-vision and unsloth's mmproj) reads the pictures
-                raise ValueError(f"{self.model} on maya-ik2 reads text only without the image encoder (a \"vision\" "
-                                 "entry in its config: maya-vision and the model's mmproj file), so it cannot read "
+                # Inkling 2: mantissa-ik2 has no vision tower of its own (the GGUF leaves it out); with a "vision" entry in
+                # the config the image encoder (mantissa-vision and unsloth's mmproj) reads the pictures
+                raise ValueError(f"{self.model} on mantissa-ik2 reads text only without the image encoder (a \"vision\" "
+                                 "entry in its config: mantissa-vision and the model's mmproj file), so it cannot read "
                                  "images or videos: send the request without them (describe the picture in text "
                                  "instead)")
             if inkling and any(kind == "video" for kind, _ in media):
@@ -3590,7 +3589,7 @@ class Service:
         whole body in the server window (#613)."""
         while parser.malformed:
             body = parser.malformed.pop(0)
-            print(f"[maya] a malformed tool call, sent on as written instead of failing the answer "
+            print(f"[mantissa] a malformed tool call, sent on as written instead of failing the answer "
                   f"({len(body)} characters): {body!r}", flush=True)
 
     def _note(self, n, evs, stat):
@@ -3625,10 +3624,10 @@ class Service:
         if r is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
-            print(f"[maya] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
+            print(f"[mantissa] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
         else:
             rate = s["generated"] / max(1e-6, now - r.first_token)
-            print(f"[maya] {s['phase']}: {s['generated']} of max {s.get('max_tokens')} tokens, {rate:.1f} tok/s, "
+            print(f"[mantissa] {s['phase']}: {s['generated']} of max {s.get('max_tokens')} tokens, {rate:.1f} tok/s, "
                   f"{el:.0f} s", flush=True)
         return now
 
@@ -3768,7 +3767,7 @@ class Service:
         try:
             return self._as_written_ids(new)
         except Exception as e:  # noqa: BLE001
-            print(f"[maya] the history's own ids were not used ({type(e).__name__}: {e})", flush=True)
+            print(f"[mantissa] the history's own ids were not used ({type(e).__name__}: {e})", flush=True)
             return new
 
     def _as_written_ids(self, new: list[int]) -> list[int]:
@@ -3824,7 +3823,7 @@ class Service:
                 p = self.template.render(head, tools=tools, **{**kwargs, "add_generation_prompt": False})
                 f = self.template.render(head + tail, tools=tools, **kwargs)
             except Exception as e:                  # (a template that wants more than this: notes only)
-                print(f"[maya] loop guard: cannot block `{rep.name}` with this template ({e})", flush=True)
+                print(f"[mantissa] loop guard: cannot block `{rep.name}` with this template ({e})", flush=True)
                 return None
             if kwargs.get("enable_thinking") is False and f.endswith("<think>"):
                 f += "</think>"                     # (as render_ids)
@@ -3870,7 +3869,7 @@ class Service:
         c = loop_guard.collapse(messages)
         if c is None:
             return messages
-        print(f"[maya] loop guard: the conversation repeats itself - left out of the prompt: {c.paragraphs} pieces "
+        print(f"[mantissa] loop guard: the conversation repeats itself - left out of the prompt: {c.paragraphs} pieces "
               f"of the model's own text it had written before, {c.rounds} tool rounds that repeat earlier ones",
               flush=True)
         with self.status_lock:
@@ -3878,13 +3877,13 @@ class Service:
         return c.messages
 
     def _kept_going(self, kept, text):
-        print(f"[maya] loop guard: the model would end its turn with nothing ({' '.join(text.split())[:80]!r}): "
+        print(f"[mantissa] loop guard: the model would end its turn with nothing ({' '.join(text.split())[:80]!r}): "
               f"kept going ({kept}. time in this answer)", flush=True)
         with self.status_lock:
             self.loop_guard_counts["kept_going"] += 1
 
     def _tool_blocked(self, rep, tries):
-        print(f"[maya] loop guard: `{rep.name}` again after {loop_guard.TOOL_NUDGES} notes ({rep.times} runs, the same "
+        print(f"[mantissa] loop guard: `{rep.name}` again after {loop_guard.TOOL_NUDGES} notes ({rep.times} runs, the same "
               f"result): blocked ({tries}. time in this answer), not run - a note, the thinking steered away and on",
               flush=True)
         with self.status_lock:
@@ -3899,7 +3898,7 @@ class Service:
         rep = loop_guard.tool_repeat(messages)
         if rep is None:
             return messages
-        print(f"[maya] loop guard: `{rep.name}` {rep.times} times with the same arguments and result: a note after it",
+        print(f"[mantissa] loop guard: `{rep.name}` {rep.times} times with the same arguments and result: a note after it",
               flush=True)
         with self.status_lock:
             self.loop_guard_counts["tool_repeats"] += 1
@@ -3907,7 +3906,7 @@ class Service:
 
     def _loop_noted(self, act, written: int):
         """A loop the guard broke: a line in the server window, and the Monitor's count."""
-        print(f"[maya] loop guard: {act.describe()}"
+        print(f"[mantissa] loop guard: {act.describe()}"
               f"{' (now ' + format(written, ',') + ' tokens)' if act.kind != loop_guard.STOP else ''}", flush=True)
         with self.status_lock:
             c = self.loop_guard_counts
@@ -3916,7 +3915,7 @@ class Service:
                loop_guard.STOP: "stopped"}[act.kind]] += 1
 
     def _sliced(self, ids, max_new, sampling, cancel, emb, hold, stat, guard=None) -> Iterator[int | None]:
-        """engine.generate(), in fair slices (MAYA_FAIR_SLICE_S): once this answer has been decoding that long and
+        """engine.generate(), in fair slices (MANTISSA_FAIR_SLICE_S): once this answer has been decoding that long and
         another request waits for the engine, the engine stops here, the FIFO goes to the next request and this one
         queues behind it.  Back in turn, it goes on with prompt + what it already wrote as the new prompt: the
         engine's conversation slots hold this prompt's state, so only the tokens written since are read again (a
@@ -4011,7 +4010,7 @@ class Service:
                 yield think_end
                 if guard is not None:
                     guard.thinking_closed(produced)
-                print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a sentence or line, "
+                print(f"[mantissa] thinking reached its budget ({soft} tokens): closed at the end of a sentence or line, "
                       f"{later} tokens later; answering", flush=True)
                 if cancel.is_set() or self.stopping:
                     break
@@ -4047,7 +4046,7 @@ class Service:
             waiting = self.fifo.waiting()
             place = self.fifo.yield_place(units=1)      # in line, and the place free, in one step: behind whoever waits now
             hold[0] = False
-            print(f"[maya] fair slice: {len(produced)} tokens written, the engine goes to the next request "
+            print(f"[mantissa] fair slice: {len(produced)} tokens written, the engine goes to the next request "
                   f"({waiting} waiting); this one continues after it", flush=True)
             try:
                 while not self.fifo.wait_turn(place, timeout=0.1):
@@ -4070,7 +4069,7 @@ class Service:
             if self.stopping or cancel.is_set():
                 break
             if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
-                print("[maya] the engine had stopped; starting it again (a minute or two) ...", flush=True)
+                print("[mantissa] the engine had stopped; starting it again (a minute or two) ...", flush=True)
                 self.engine.restart()
             cur, left = list(ids) + produced, max_new - len(produced)
             smp = self._resumed_sampling(sampling, produced)   # (the thinking budget counts from where it got to)
@@ -4153,7 +4152,7 @@ class Service:
         client_stops = client_stop_strings(sampling)
         matched = None                                  # the client stop string that ended the answer
         timings, before = None, None                    # this request's timings; the engine's `last` before it
-        raw_ids = []                                    # every generated id (MAYA_DEBUG: dump raw model text)
+        raw_ids = []                                    # every generated id (MANTISSA_DEBUG: dump raw model text)
         guards = []                                     # this request's loop guard (the Monitor's row says what it did)
         # logprobs (a request that asks): each token's entry waits in lp_wait until text goes out, then rides with the
         # first text event (content or reasoning) after it.  The tokens of a tool call and of the end of the thinking
@@ -4197,7 +4196,7 @@ class Service:
                     queued = False
                 waited = time.monotonic() - asked
                 if waited >= QUEUE_LOG_S:               # a long wait is worth a line: it is what a wedged FIFO looked like
-                    print(f"[maya] this request waited {waited:.0f} s for the engine "
+                    print(f"[mantissa] this request waited {waited:.0f} s for the engine "
                           f"({self.fifo.waiting()} request(s) behind it)", flush=True)
                 if cancel.is_set():
                     yield "done", {"finish": "cancel", "completion_tokens": 0}
@@ -4225,14 +4224,14 @@ class Service:
                 # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
                 # left) lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a
                 # side request such as a title, which must still get an answer: a reserve is kept for it (a quarter,
-                # with a preferred floor of MAYA_THINK_RESERVE, 1024, capped at half the limit). A larger
+                # with a preferred floor of MANTISSA_THINK_RESERVE, 1024, capped at half the limit). A larger
                 # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
                 # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
                 # reasoning. The forced </think> also consumes one token of max_new, so account for it.
                 think_budget = self.think_budget
                 soft = None                             # (the budget closed at a sentence's or line's end: _sliced)
                 if budgeted and max_new and int(max_new) <= THINK_TINY_LIMIT:
-                    reserve_floor = max(0, int(os.environ.get("MAYA_THINK_RESERVE", "1024") or 1024))
+                    reserve_floor = max(0, int(os.environ.get("MANTISSA_THINK_RESERVE", "1024") or 1024))
                     reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
                     think_budget = max(1, min(think_budget, int(max_new) - reserve - 1))
                 elif budgeted:
@@ -4265,7 +4264,7 @@ class Service:
                         except ValueError as e:
                             if again or got or NONFINITE not in str(e):
                                 raise
-                            print(f"[maya] the engine's numbers went non-finite before the answer started ({e}): "
+                            print(f"[mantissa] the engine's numbers went non-finite before the answer started ({e}): "
                                   "running the request again from token 0", flush=True)
                         finally:
                             sliced.close()
@@ -4341,7 +4340,7 @@ class Service:
                         if end_think:
                             in_think = False
                             if think_budget > 0 and n == think_budget + 1:
-                                print(f"[maya] thinking reached its budget ({think_budget} tokens"
+                                print(f"[mantissa] thinking reached its budget ({think_budget} tokens"
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
                                 if turn is not None:
@@ -4364,7 +4363,7 @@ class Service:
                                 finish = "stop"
                                 break
                             think_restarts += 1
-                            print(f"[maya] thinking: an end-of-turn marker inside it is a quote - going on with the "
+                            print(f"[mantissa] thinking: an end-of-turn marker inside it is a quote - going on with the "
                                   f"thinking ({think_restarts}. of {THINK_RESTARTS})", flush=True)
                             ids_k, thinks = think_resume
                             steer = self.tok.encode(loop_guard.keep_steer(think_restarts)) if thinks else []
@@ -4508,14 +4507,14 @@ class Service:
                     finish = "error"
                     if e.restarts:
                         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
-                        print(f"[maya] {e}. {note} The next request starts the engine again.", flush=True)
+                        print(f"[mantissa] {e}. {note} The next request starts the engine again.", flush=True)
                     else:
-                        print(f"[maya] {e}. The answer ends there as an error, not as its length.", flush=True)
+                        print(f"[mantissa] {e}. The answer ends there as an error, not as its length.", flush=True)
                     raise
                 except EngineDied as e:
                     finish = "error"
                     note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
-                    print(f"[maya] {e}. {note} The next request starts the engine again."
+                    print(f"[mantissa] {e}. {note} The next request starts the engine again."
                           f"{' Its log: ' + self.engine.log_path if getattr(self.engine, 'log_path', None) else ''}",
                           flush=True)
                     raise
@@ -4525,7 +4524,7 @@ class Service:
                         # dropped the conversation's state, so the next turn reads it from token 0.  It is the
                         # engine's error, not the answer's length (#827): every API reports it as its error
                         finish = "error"
-                        print(f"[maya] the engine's numbers went non-finite after {n} tokens ({e}): the answer ends "
+                        print(f"[mantissa] the engine's numbers went non-finite after {n} tokens ({e}): the answer ends "
                               "there, as an error", flush=True)
                         yield from flush()
                         if held:
@@ -4537,9 +4536,9 @@ class Service:
                                           "was cut there (not the token limit)") from e
                     else:
                         finish = "error"
-                        print(f"[maya] the engine reported an error: {e}", flush=True)
+                        print(f"[mantissa] the engine reported an error: {e}", flush=True)
                         if getattr(e, "body", None):                    # (a malformed tool call: the whole of it, #613)
-                            print(f"[maya] the malformed tool call, whole ({len(e.body)} characters): {e.body!r}", flush=True)
+                            print(f"[mantissa] the malformed tool call, whole ({len(e.body)} characters): {e.body!r}", flush=True)
                         raise
                 finally:
                     gen.close()                         # STOP+drain to THIS request's DONE while still holding the
@@ -4607,10 +4606,10 @@ class Service:
                     rate = last["generated"] / (last["decode_ms"] / 1000) if n and last.get("generated") and \
                         last.get("decode_ms") else (n - 1) / (now - ft) if ft and n > 1 and now > ft else 0.0
                     hit_msg = f", expert cache {hit_rate*100:.1f}% hit" if hit_rate is not None else ""
-                    print(f"[maya] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
+                    print(f"[mantissa] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
                           f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
-                    if os.environ.get("MAYA_DEBUG") and raw_ids:
-                        print(f"[maya] raw: {self.tok.decode(raw_ids)!r}", flush=True)
+                    if os.environ.get("MANTISSA_DEBUG") and raw_ids:
+                        print(f"[mantissa] raw: {self.tok.decode(raw_ids)!r}", flush=True)
                 if queued:                              # never started (a cancel, an error while waiting): not waiting now
                     self.status["queued"] -= 1
                 if hold[1]:
@@ -4684,15 +4683,15 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
 
 
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
-    """One compact line per request while diagnosing blank/empty turns. Set MAYA_DEBUG=1 to enable."""
-    if not os.environ.get("MAYA_DEBUG"):
+    """One compact line per request while diagnosing blank/empty turns. Set MANTISSA_DEBUG=1 to enable."""
+    if not os.environ.get("MANTISSA_DEBUG"):
         return
     last = messages[-1] if messages else {}
     body = last.get("content")
     if isinstance(body, list):
         body = " ".join(p.get("text", "") for p in body if isinstance(p, dict))
     preview = (str(body or "")[:80]).replace("\n", " ")
-    print(f"[maya] req {api}: msgs={len(messages)} tools={len(tools or [])} "
+    print(f"[mantissa] req {api}: msgs={len(messages)} tools={len(tools or [])} "
           f"max_tokens_raw={req.get('max_tokens')!r}/{req.get('max_completion_tokens')!r} "
           f"max_new={max_new} thinking={thinking} stream={bool(req.get('stream'))} "
           f"prompt_tokens={prompt_tokens} last={last.get('role')!r}:{preview!r}", flush=True)
@@ -4771,7 +4770,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             if "r" not in box:
                 break
             r = box["r"]
-            print(f"[maya] tool {c.name}: {'ok' if r['ok'] else 'error'}, {r['chars']:,} characters in "
+            print(f"[mantissa] tool {c.name}: {'ok' if r['ok'] else 'error'}, {r['chars']:,} characters in "
                   f"{r['ms'] / 1000:.1f} s{' (truncated for the model)' if r['truncated'] else ''}", flush=True)
             results.append(r["text"])
             yield "mcp", {"event": "result", "id": c.id, **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")}}
@@ -5017,7 +5016,7 @@ JOB_KEEP_N = 32      # and at most this many finished ones (the oldest go first;
 
 JOBS_DIR: Path | None = None   # the answers' files (answers/ beside the config); None: in RAM only
 JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
-RESTARTED = "Maya restarted before this answer ended; this is what it had written."
+RESTARTED = "Mantissa restarted before this answer ended; this is what it had written."
 
 
 def job_file(jid: str):
@@ -5234,17 +5233,17 @@ def anthropic_collect(events) -> dict:
 # ------------------------------------------------------------------------------------------------ HTTP
 def _backlog() -> int:
     try:
-        return max(5, int(os.environ.get("MAYA_HTTP_BACKLOG") or 256))
+        return max(5, int(os.environ.get("MANTISSA_HTTP_BACKLOG") or 256))
     except ValueError:
         return 256
 
 
 def request_timeout() -> float:
     """Seconds one socket read or write may wait (a client that sends half a request and nothing more must not hold a
-    thread for ever): 300 by default, MAYA_REQUEST_TIMEOUT_S changes it.  Per operation: a long answer that writes
+    thread for ever): 300 by default, MANTISSA_REQUEST_TIMEOUT_S changes it.  Per operation: a long answer that writes
     nothing while it thinks is not cut."""
     try:
-        s = float(os.environ.get("MAYA_REQUEST_TIMEOUT_S", "0"))
+        s = float(os.environ.get("MANTISSA_REQUEST_TIMEOUT_S", "0"))
     except ValueError:
         s = 0.0
     return s if s > 0 else 300.0
@@ -5252,9 +5251,9 @@ def request_timeout() -> float:
 
 def body_limit() -> int:
     """The most a request body may hold, in bytes (it is read into memory): 256 MiB, a million-token conversation with
-    room to spare; MAYA_MAX_BODY_MIB changes it.  A larger one is answered 413 before it is read (Strata #893)."""
+    room to spare; MANTISSA_MAX_BODY_MIB changes it.  A larger one is answered 413 before it is read (Strata #893)."""
     try:
-        mib = int(os.environ.get("MAYA_MAX_BODY_MIB", "0"))
+        mib = int(os.environ.get("MANTISSA_MAX_BODY_MIB", "0"))
     except ValueError:
         mib = 0
     return (mib if mib > 0 else 256) << 20
@@ -5325,7 +5324,7 @@ def make_handler(svc: Service):
                     if total > limit:
                         self.close_connection = True
                         raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
-                                           "(MAYA_MAX_BODY_MIB raises the limit)")
+                                           "(MANTISSA_MAX_BODY_MIB raises the limit)")
                     piece = self.rfile.read(size)
                     if len(piece) != size or self.rfile.read(2) != b"\r\n":
                         raise BadBody(400, "malformed chunked request body")
@@ -5339,7 +5338,7 @@ def make_handler(svc: Service):
             if length > limit:
                 self.close_connection = True                 # not read: the connection ends with the answer
                 raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
-                                   "(MAYA_MAX_BODY_MIB raises the limit)")
+                                   "(MANTISSA_MAX_BODY_MIB raises the limit)")
             return self.rfile.read(length)
 
         def _json(self, code, obj):
@@ -5354,7 +5353,7 @@ def make_handler(svc: Service):
             """llama.cpp's /models/load and /models/unload: Open WebUI's Models page (load / switch)."""
             if not getattr(svc, "model_management", False):
                 self._json(404, {"error": {"message": "model management is off (remove \"model_management\": false, or "
-                                                      "MAYA_MODEL_MANAGEMENT=1, turns it on)"}})
+                                                      "MANTISSA_MODEL_MANAGEMENT=1, turns it on)"}})
                 return
             try:
                 body = json.loads(self._body().decode() or "{}")
@@ -5398,7 +5397,7 @@ def make_handler(svc: Service):
             from this PC - nobody else on the network may download or delete models."""
             if not getattr(svc, "model_management", False):
                 self._json(404, {"error": "model management is off (remove \"model_management\": false, or "
-                                          "MAYA_MODEL_MANAGEMENT=1, turns it on)"})
+                                          "MANTISSA_MODEL_MANAGEMENT=1, turns it on)"})
                 return False
             if manage and not svc.api_key:
                 ip = self.client_address[0] if self.client_address else ""
@@ -5435,7 +5434,7 @@ def make_handler(svc: Service):
             if not self._mapi_gate():
                 return
             if path == "/api/version":
-                self._json(200, {"version": "0.0.0-maya"})
+                self._json(200, {"version": "0.0.0-mantissa"})
             elif path == "/api/tags":
                 self._json(200, {"models": [model_api.tags_entry(m) for m in svc.model_listing()]})
             elif path == "/api/ps":
@@ -5443,7 +5442,7 @@ def make_handler(svc: Service):
             elif path == "/api/catalog":
                 run = models.read(Path(svc.config_path)) if svc.config_path else None   # (its backend: the files offered)
                 self._json(200, {"models": model_pull.catalog(svc.models_root(), cfg=run), "pull": svc.pull_slot().snapshot(),
-                                 "restarts": bool(os.environ.get("MAYA_RESTART_ON_UPDATE"))})
+                                 "restarts": bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE"))})
             elif path == "/api/pull/status":
                 self._json(200, {"pull": svc.pull_slot().snapshot()})
 
@@ -5522,7 +5521,7 @@ def make_handler(svc: Service):
 
         def _mapi_target(self, name) -> bool:
             """The model a chat / generate names: True when it is the one running (or none named); otherwise the answer
-            is sent - 404, or the swap to that installed model (Maya starts again with it: a 503 + Retry-After says so)."""
+            is sent - 404, or the swap to that installed model (Mantissa starts again with it: a 503 + Retry-After says so)."""
             run = next((m for m in svc.model_listing() if m["running"]), None)
             if not name or run is None:
                 return True
@@ -5535,16 +5534,16 @@ def make_handler(svc: Service):
             if not self._mapi_gate(manage=True):
                 return False
             if not getattr(svc, "model_restart", None):
-                if not os.environ.get("MAYA_RESTART_ON_UPDATE"):
-                    self._json(409, {"error": f"{p.name} is installed, but this server was not started by maya.sh or "
-                                              "START-MAYA.bat, so it cannot switch models itself: start it with that model"})
+                if not os.environ.get("MANTISSA_RESTART_ON_UPDATE"):
+                    self._json(409, {"error": f"{p.name} is installed, but this server was not started by mantissa.sh or "
+                                              "START-MANTISSA.bat, so it cannot switch models itself: start it with that model"})
                     return False
                 try:
                     svc.switch_model(p.name)
                 except ValueError as e:
                     self._json(409, {"error": str(e)})
                     return False
-            body = json.dumps({"error": f"loading model {model_api.public_name(p)}: Maya starts again with it (a big model "
+            body = json.dumps({"error": f"loading model {model_api.public_name(p)}: Mantissa starts again with it (a big model "
                                         "takes minutes); retry this request, GET /api/ps shows when it is loaded",
                                "loading": model_api.public_name(p) + ":latest"}).encode()
             self.send_response(503)
@@ -5652,7 +5651,7 @@ def make_handler(svc: Service):
             """llama.cpp's /models/sse: the Models page's live state, a snapshot every few seconds."""
             if not getattr(svc, "model_management", False):
                 self._json(404, {"error": {"message": "model management is off (remove \"model_management\": false, or "
-                                                      "MAYA_MODEL_MANAGEMENT=1, turns it on)"}})
+                                                      "MANTISSA_MODEL_MANAGEMENT=1, turns it on)"}})
                 return
             if not self._authorized():
                 return
@@ -5928,7 +5927,7 @@ def make_handler(svc: Service):
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities)
                                  "videos": isinstance(svc.vision, Vision),
-                                 "version": MAYA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
+                                 "version": MANTISSA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
@@ -6038,7 +6037,7 @@ def make_handler(svc: Service):
         def _fail(self, code, kind, message):
             """An error as JSON, while nothing was sent; once an answer has begun (a stream), only the log has it."""
             if self.answer_started:
-                print(f"[maya] request failed mid-answer: {message}", file=sys.stderr, flush=True)
+                print(f"[mantissa] request failed mid-answer: {message}", file=sys.stderr, flush=True)
                 self.close_connection = True
                 return
             self._json(code, {"error": {"type": kind, "message": message}})
@@ -6140,8 +6139,8 @@ def make_handler(svc: Service):
                     self._json(200, svc.detokenize(req))
                     return
                 if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages") and (svc.reloading() or svc.updater.busy()):
-                    # a context change is reloading the model, or Maya is updating: say so, and when to try again
-                    why = ("Project Maya is updating and starts again in a few minutes" if svc.updater.busy() else
+                    # a context change is reloading the model, or Mantissa is updating: say so, and when to try again
+                    why = ("Mantissa is updating and starts again in a few minutes" if svc.updater.busy() else
                            "the model is reloading with a new context size; try again in a minute")
                     body = json.dumps({"error": {"type": "overloaded_error", "message": why}}).encode()
                     self.send_response(503)
@@ -6220,7 +6219,7 @@ def make_handler(svc: Service):
                 return False
             origin = self.headers.get("Origin")
             if origin and origin.split("://", 1)[-1] != self.headers.get("Host", ""):
-                self._json(403, {"error": {"message": f"{what} only from Maya's own page"}})
+                self._json(403, {"error": {"message": f"{what} only from Mantissa's own page"}})
                 return False
             return True
 
@@ -6314,8 +6313,8 @@ def make_handler(svc: Service):
             except ValueError as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
-            print("[maya] other apps now use the Chat settings: " + ", ".join(f"{k}={v}" for k, v in shared.items())
-                  if shared else "[maya] other apps use their own settings again", flush=True)
+            print("[mantissa] other apps now use the Chat settings: " + ", ".join(f"{k}={v}" for k, v in shared.items())
+                  if shared else "[mantissa] other apps use their own settings again", flush=True)
             self._json(200, {"shared": bool(shared), "defaults": shared})
 
         def _attach(self):
@@ -6333,7 +6332,7 @@ def make_handler(svc: Service):
                 return
             origin = self.headers.get("Origin")
             if origin and origin.split("://", 1)[-1] != self.headers.get("Host", ""):
-                self._json(403, {"error": {"message": "files are read only for Maya's own page"}})
+                self._json(403, {"error": {"message": "files are read only for Mantissa's own page"}})
                 return
             if len(raw) > attach.MAX_BYTES:
                 self._json(413, {"error": {"message": f"the file is over the {attach.MAX_BYTES >> 20} MB a chat "
@@ -6606,7 +6605,7 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
     # socketserver listens with a backlog of 5: an agent or a load of clients opening 30-40 connections at once got
     # "connection reset by peer" on the first ones (Strata 0.1.41); the requests wait in the server's queue instead
-    # (MAYA_HTTP_BACKLOG overrides it)
+    # (MANTISSA_HTTP_BACKLOG overrides it)
     request_queue_size = _backlog()
 
     def server_bind(self):
@@ -6628,10 +6627,10 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
-              "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S",
-              "MAYA_SERVER_LOG", "MAYA_THINK_RESERVE", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
-              "MAYA_UPDATE_CHECK", "MAYA_TRANSCRIPT", "MAYA_TRANSCRIPT_MAX_MB") + \
+SERVER_ENV = ("MANTISSA_ENGINE_STALL_S", "MANTISSA_REQUEST_QUIET_S", "MANTISSA_DRAIN_S", "MANTISSA_HTTP_BACKLOG",
+              "MANTISSA_MAX_BODY_MIB", "MANTISSA_FAIR_SLICE_S",
+              "MANTISSA_SERVER_LOG", "MANTISSA_THINK_RESERVE", "MANTISSA_LOOP_GUARD", "MANTISSA_QUEUE_PING_S",
+              "MANTISSA_UPDATE_CHECK", "MANTISSA_TRANSCRIPT", "MANTISSA_TRANSCRIPT_MAX_MB") + \
     RESPONSE_ENV_KEYS
 
 
@@ -6642,7 +6641,7 @@ def apply_server_env(cfg: dict) -> None:
     for k in SERVER_ENV:
         v = (cfg.get("env") or {}).get(k)
         if v is not None:
-            maya_names.export_env(os.environ, {k: v})      # (under both names: the server reads some by MAYA_ alone)
+            mantissa_names.export_env(os.environ, {k: v})      # (under both names: the server reads some by MANTISSA_ alone)
     ENGINE_STALL_S = _stall_seconds()
     REQUEST_QUIET_S = _quiet_seconds()
     DRAIN_S = _drain_seconds()
@@ -6662,7 +6661,7 @@ def warn_tight_ram(arena_mib) -> None:
         return
     left = total / 2**30 - arena_mib / 1024
     if left < 6:
-        print(f"[maya] WARNING: RAM is tight - the model's experts take {arena_mib / 1024:.1f} GB of this PC's "
+        print(f"[mantissa] WARNING: RAM is tight - the model's experts take {arena_mib / 1024:.1f} GB of this PC's "
               f"{total / 2**30:.0f} GB, leaving {left:.1f} GB for everything else. "
               + ("Linux may stop the engine in the middle of an answer. " if os.name != "nt" else
                  "Windows will slow down (paging to disk). ")
@@ -6755,17 +6754,17 @@ def chat_template_path(tpath) -> Path:
     return tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"
 
 
-def checked_config_effort(cfg: dict, template, maya: bool) -> dict:
+def checked_config_effort(cfg: dict, template, mantissa: bool) -> dict:
     """The run config with its reasoning_effort checked by the model's family (its chat template), before the model
     loads (#807): a config without one gets the model's own level (the real engine).  A bad value stops the start at
     once (SystemExit), a number meant as tokens pointed to thinking_budget."""
-    if "reasoning_effort" not in cfg and maya:          # (a config without one: the model's own level)
-        cfg = dict(cfg, reasoning_effort=maya_quants.model_defaults(cfg)[1])
+    if "reasoning_effort" not in cfg and mantissa:          # (a config without one: the model's own level)
+        cfg = dict(cfg, reasoning_effort=mantissa_quants.model_defaults(cfg)[1])
     if cfg.get("reasoning_effort"):
         try:
             cfg = dict(cfg, reasoning_effort=config_effort(cfg["reasoning_effort"]))
         except ValueError as e:
-            raise SystemExit(f"[maya] config reasoning_effort: {e}")
+            raise SystemExit(f"[mantissa] config reasoning_effort: {e}")
     return cfg
 
 
@@ -6786,48 +6785,48 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "temperature":
             if not number or value < 0:
-                raise SystemExit(f"[maya] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
+                raise SystemExit(f"[mantissa] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
             out[key] = float(value)
         elif key == "top_p":
             if not number or not 0 < value <= 1:
-                raise SystemExit(f"[maya] config sampling.top_p={value!r}: expected 0 < top_p <= 1")
+                raise SystemExit(f"[mantissa] config sampling.top_p={value!r}: expected 0 < top_p <= 1")
             out[key] = float(value)
         elif key == "min_p":
             if not number or not 0 <= value <= 1:
-                raise SystemExit(f"[maya] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
+                raise SystemExit(f"[mantissa] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
             if not number or value != int(value) or not 1 <= value <= 64:
-                raise SystemExit(f"[maya] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
+                raise SystemExit(f"[mantissa] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
             out[key] = int(value)
         elif key == "presence_penalty":
             if not number or value < 0:
-                raise SystemExit(f"[maya] config sampling.presence_penalty={value!r}: expected a number >= 0")
+                raise SystemExit(f"[mantissa] config sampling.presence_penalty={value!r}: expected a number >= 0")
             out[key] = float(value)
         elif key == "frequency_penalty":
             if not number or value < 0:
-                raise SystemExit(f"[maya] config sampling.frequency_penalty={value!r}: expected a number >= 0")
+                raise SystemExit(f"[mantissa] config sampling.frequency_penalty={value!r}: expected a number >= 0")
             out[key] = float(value)
         elif key == "repetition_penalty":
             if not number or value <= 0:
-                raise SystemExit(f"[maya] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
+                raise SystemExit(f"[mantissa] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
             out[key] = float(value)
         elif key == "penalty_last_n":
             if not number or value != int(value) or value < -1:
-                raise SystemExit(f"[maya] config sampling.penalty_last_n={value!r}: expected an integer >= -1 (0 = no "
+                raise SystemExit(f"[mantissa] config sampling.penalty_last_n={value!r}: expected an integer >= -1 (0 = no "
                                  "penalties, -1 = the whole context)")
             out[key] = int(value)
         elif key == "seed":
             if not number or value != int(value) or value <= 0:
-                raise SystemExit(f"[maya] config sampling.seed={value!r}: expected a positive integer")
+                raise SystemExit(f"[mantissa] config sampling.seed={value!r}: expected a positive integer")
             out[key] = int(value)
         elif key == "experimental_speed_projection":
             if not isinstance(value, bool):
-                raise SystemExit(f"[maya] config sampling.experimental_speed_projection={value!r}: expected true or "
+                raise SystemExit(f"[mantissa] config sampling.experimental_speed_projection={value!r}: expected true or "
                                  "false (the default for requests that leave it out, when the engine has the vector)")
             out[key] = value
         else:
-            print(f"[maya] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
+            print(f"[mantissa] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
     return out
 
 
@@ -6835,7 +6834,7 @@ def request_stop(stop: threading.Event, why: str) -> None:
     """The server's stop, once: main() wraps up the request in progress and ends the engine."""
     if not stop.is_set():
         stop.set()
-        print(f"[maya] stopping ({why}): the engine ends", flush=True)
+        print(f"[mantissa] stopping ({why}): the engine ends", flush=True)
 
 
 def wait_for_stop(stop: threading.Event, step: float = 0.5) -> None:
@@ -6934,7 +6933,7 @@ def stop_signals(stop: threading.Event) -> None:
 
 
 def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
-    """--parent-pipe: stdin is a pipe from the program that started the server (maya.py), which writes nothing and
+    """--parent-pipe: stdin is a pipe from the program that started the server (mantissa.py), which writes nothing and
     holds it open while it runs.  Its end - however that program ended: a crash, SIGKILL, Task Manager - closes it,
     and the EOF stops the server (`stop(why)`) as Ctrl+C does.  On POSIX a new parent process does too (the parent
     ended and init or a subreaper took the server).  Both watch from threads of their own."""
@@ -7011,7 +7010,7 @@ class ServerLogTee:
 
 
 class StampedStdout:
-    """stdout with a local `HH:MM:SS ` before each of this server's own lines (`[maya] ...`, #783); the engine's lines and
+    """stdout with a local `HH:MM:SS ` before each of this server's own lines (`[mantissa] ...`, #783); the engine's lines and
     any other text pass through as they are.  A line is stamped when it starts, whatever pieces print() writes it in."""
 
     def __init__(self, stream):
@@ -7021,7 +7020,7 @@ class StampedStdout:
         with self.lock:
             out = []
             for seg in text.splitlines(keepends=True):
-                if self.at_start and seg.startswith("[maya]"):
+                if self.at_start and seg.startswith("[mantissa]"):
                     out.append(time.strftime("%H:%M:%S "))
                 out.append(seg)
                 self.at_start = seg.endswith(chr(10)) or seg.endswith(chr(13))
@@ -7034,7 +7033,7 @@ class StampedStdout:
 
 
 def tee_server_log(path: str) -> None:
-    """This server's own lines (`[maya] ...`) go to `path` as well as this terminal (MAYA_SERVER_LOG=0: terminal
+    """This server's own lines (`[mantissa] ...`) go to `path` as well as this terminal (MANTISSA_SERVER_LOG=0: terminal
     only).  The engine's stderr is already appended there, so the file tells both sides of a request."""
     path = os.path.abspath(path)
     if not path or isinstance(sys.stdout, ServerLogTee):
@@ -7042,9 +7041,9 @@ def tee_server_log(path: str) -> None:
     try:
         handle = open(path, "a", encoding="utf-8", buffering=1)
     except OSError as e:
-        print(f"[maya] this server's lines cannot also go to {path} ({e}): they stay on this terminal", flush=True)
+        print(f"[mantissa] this server's lines cannot also go to {path} ({e}): they stay on this terminal", flush=True)
         return
-    print(f"[maya] this server's lines go to {path} too", flush=True)
+    print(f"[mantissa] this server's lines go to {path} too", flush=True)
     sys.stdout = ServerLogTee(sys.stdout, handle)
 
 
@@ -7076,16 +7075,16 @@ def open_transcript(cfg: dict) -> None:
     try:
         TRANSCRIPT = transcript_log.Transcript(path)
     except OSError as e:
-        print(f"[maya] no transcript at {path} ({e})", flush=True)
+        print(f"[mantissa] no transcript at {path} ({e})", flush=True)
         return
-    print(f"[maya] what the model thinks and writes goes to {path} as it is written "
-          f"(the run before's: {transcript_log.previous_path(path)}; MAYA_TRANSCRIPT=0: off)", flush=True)
+    print(f"[mantissa] what the model thinks and writes goes to {path} as it is written "
+          f"(the run before's: {transcript_log.previous_path(path)}; MANTISSA_TRANSCRIPT=0: off)", flush=True)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--engine", choices=["mock", "maya", "strata"], default="mock")   # (strata: the old name, kept for older scripts)
-    ap.add_argument("--config", help="maya engine config (JSON: exe, args, cwd, tokenizer, model_name), "
+    ap.add_argument("--engine", choices=["mock", "mantissa", "maya", "strata"], default="mock")   # (maya, strata: the old names, for older scripts)
+    ap.add_argument("--config", help="mantissa engine config (JSON: exe, args, cwd, tokenizer, model_name), "
                                      "written by setup.py")
     ap.add_argument("--host", default=None,
                     help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices "
@@ -7106,29 +7105,29 @@ def main() -> int:
     ap.add_argument("--fit-max-tokens", action="store_true",
                     help="clamp max_tokens to the remaining context instead of rejecting the request "
                          "(default: reject with 400, like llama.cpp; also \"fit_max_tokens\": true in the config)")
-    ap.add_argument("--api-key", default=os.environ.get("MAYA_API_KEY", ""),
+    ap.add_argument("--api-key", default=os.environ.get("MANTISSA_API_KEY", ""),
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); several separated by "
-                         "commas; also $MAYA_API_KEY")
+                         "commas; also $MANTISSA_API_KEY")
     ap.add_argument("--mcp-config", help="a JSON file with MCP servers in Claude Desktop's format ({\"mcpServers\": "
                                          "{...}}); the web app's chat can use their tools (also \"mcp_servers\" in "
                                          "the config)")
     ap.add_argument("--parent-pipe", action="store_true",
-                    help="stdin is a pipe from the program that started this server (maya.py), open while it runs: "
+                    help="stdin is a pipe from the program that started this server (mantissa.py), open while it runs: "
                          "when it closes - that program ended, however it ended - the server stops as on Ctrl+C "
                          "(on Linux also when its parent process ends)")
     a = ap.parse_args()
     stop = threading.Event()
     stop_signals(stop)                                  # before any engine starts (#1181); ends it if one comes then
-    if a.engine == "strata":
-        a.engine = "maya"
-    maya_names.alias_env(os.environ)   # (MAYA_* settings under the names the code and the engine read)
-    cfg = maya_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
+    if a.engine in ("maya", "strata"):
+        a.engine = "mantissa"
+    mantissa_names.alias_env(os.environ)   # (MANTISSA_* settings under the names the code and the engine read)
+    cfg = mantissa_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
     apply_server_env(cfg)
-    if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [maya] line, in the log too)
+    if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [mantissa] line, in the log too)
         sys.stdout = StampedStdout(sys.stdout)
     # the server's own lines go to the run's log as well (the engine writes its stderr there): a run whose terminal
-    # was closed leaves the record a stuck queue needs (MAYA_SERVER_LOG=0 keeps them on the terminal only)
-    _srv_log = os.environ.get("MAYA_SERVER_LOG")
+    # was closed leaves the record a stuck queue needs (MANTISSA_SERVER_LOG=0 keeps them on the terminal only)
+    _srv_log = os.environ.get("MANTISSA_SERVER_LOG")
     if _srv_log is None:
         _srv_log = str(cfg.get("log") or "")
     if _srv_log.strip().lower() not in ("", "0", "off", "no", "false", "none"):
@@ -7140,17 +7139,17 @@ def main() -> int:
     try:                                                # before the minutes of loading: is the port free?
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
     except OSError:
-        ap.error(f"port {a.port} is already in use - is Maya (or another server) already running? "
+        ap.error(f"port {a.port} is already in use - is Mantissa (or another server) already running? "
                  f"Close it, or start this one with a different --port")
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
-    for k_ in ("MAYA_PROMPT_MEMO", "MAYA_TURN_TRACE"):   # (the server's own keys, from the run's config; env_in renamed them)
-        if isinstance(cfg.get("env"), dict) and maya_names.read_as(k_) in cfg["env"]:
-            os.environ[k_] = str(cfg["env"][maya_names.read_as(k_)])
-    globals()["TURN_TRACE"] = os.environ.get("MAYA_TURN_TRACE", "") not in ("", "0")
+    for k_ in ("MANTISSA_PROMPT_MEMO", "MANTISSA_TURN_TRACE"):   # (the server's own keys, from the run's config; env_in renamed them)
+        if isinstance(cfg.get("env"), dict) and mantissa_names.read_as(k_) in cfg["env"]:
+            os.environ[k_] = str(cfg["env"][mantissa_names.read_as(k_)])
+    globals()["TURN_TRACE"] = os.environ.get("MANTISSA_TURN_TRACE", "") not in ("", "0")
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer)
-    if a.engine == "maya" and not (tpath / "vocab.json").exists():
+    if a.engine == "mantissa" and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     if (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
@@ -7159,18 +7158,18 @@ def main() -> int:
     # the model's own chat template (exported with its tokenizer), else the original model's.  Read before the load:
     # the config's reasoning_effort is checked here, not after the minutes of loading (#807)
     template = ChatTemplate(chat_template_path(tpath))
-    cfg = checked_config_effort(cfg, template, a.engine == "maya")
-    if a.engine == "maya":
+    cfg = checked_config_effort(cfg, template, a.engine == "mantissa")
+    if a.engine == "mantissa":
         if not cfg:
-            ap.error("--engine maya needs --config")
+            ap.error("--engine mantissa needs --config")
         vision = None
         env = child_env(cfg)
         sampling_defaults = sampling_defaults_from_config(cfg)
         if "sampling" not in cfg:                       # (a config without them: the model's own, not none)
-            sampling_defaults = maya_quants.model_defaults(cfg)[0]
+            sampling_defaults = mantissa_quants.model_defaults(cfg)[0]
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
-            print(f"[maya] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
+            print(f"[mantissa] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
                   flush=True)
         vcfg = cfg.get("vision") or None
         vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg else None
@@ -7185,13 +7184,13 @@ def main() -> int:
             fp = vision_footprint(vcfg, venv, Path(a.config).resolve().with_name("vision-memory.json"),
                                   (gpu_list(cfg) or [0])[0])
             if fp is None:
-                print("[maya] images: the vision encoder could not be measured on the GPU - it runs on the CPU",
+                print("[mantissa] images: the vision encoder could not be measured on the GPU - it runs on the CPU",
                       flush=True)
                 vcfg, on_demand = cpu_vision(vcfg), False
             else:
                 vcfg = dict(vcfg, max_tokens=fp[0])
-                engine_env = dict(env, MAYA_GLM_VISION_LEND_MB=str((fp[1] >> 20) + 1))
-                print(f"[maya] images: the vision encoder needs {fp[1] / 2**30:.2f} GB on this GPU at up to {fp[0]} "
+                engine_env = dict(env, MANTISSA_VISION_LEND_MB=str((fp[1] >> 20) + 1))
+                print(f"[mantissa] images: the vision encoder needs {fp[1] / 2**30:.2f} GB on this GPU at up to {fp[0]} "
                       "image tokens", flush=True)
         if vcfg and not on_demand:
             if not vcfg.get("gpu"):
@@ -7202,7 +7201,7 @@ def main() -> int:
             vision = Vision(vcfg, log=vlog, env=venv)
         print("loading the model (the first start takes a minute or two) ...", flush=True)
         if len(gpu_list(cfg)) > 1:
-            print(f"[maya] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
+            print(f"[mantissa] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
         t0 = time.time()
         engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
         engine.load_s = round(time.time() - t0, 1)      # (the dashboard's estimate of a reload: this start's time)
@@ -7214,57 +7213,57 @@ def main() -> int:
                                 env=venv, start=False)
                 vision.lend = lambda: engine.command("VLEND", "VLENT")
                 vision.reclaim = lambda: engine.command("VRECLAIM", "VRECLAIMED")
-                print(f"[maya] images: the vision encoder starts when a picture arrives, in {lent / 2**30:.2f} GB "
+                print(f"[mantissa] images: the vision encoder starts when a picture arrives, in {lent / 2**30:.2f} GB "
                       "the model lends it", flush=True)
             else:   # the model's GPU memory is too small to lend that much (or an engine without lending)
                 # (the cap measured for the GPU is not the CPU's: the config's own, else CPU_VISION_MAX_TOKENS)
                 vcfg = cpu_vision(dict(vcfg, max_tokens=(cfg.get("vision") or {}).get("max_tokens")))
                 cap = vcfg.get("max_tokens") or "the projector's"
-                print("[maya] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
+                print("[mantissa] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
                       f"runs on the CPU (up to {cap} image tokens a picture; \"resident\": true in the config's "
                       "\"vision\" keeps it on the GPU beside the model)", flush=True)
                 vision = Vision(vcfg, log=vlog, env=venv)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."],
-            tok_s=float(os.environ.get("MAYA_MOCK_TOK_S") or 0) or None), None, {}
+            tok_s=float(os.environ.get("MANTISSA_MOCK_TOK_S") or 0) or None), None, {}
     svc = Service(engine, tok, template,
                   model_name=cfg.get("model_name", "qwen4-35b-a3b"), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
     if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO
         svc.fifo.set_capacity(engine.multi)
-        print(f"[maya] {engine.multi} conversations at once (--parallel)", flush=True)
+        print(f"[mantissa] {engine.multi} conversations at once (--parallel)", flush=True)
     if cfg.get("reasoning_effort"):
         svc.default_effort = cfg["reasoning_effort"]    # (checked before the load: checked_config_effort)
         level = (effort_name if getattr(svc.template, "inkling", False) else effort_level)(
             svc.default_effort) or "none"
         if getattr(svc.template, "forced_thinking", False):   # (a forced-thinking Qwen template: low / medium / xhigh)
             level = QWEN_EFFORT.get(level, level)
-        print(f"[maya] thinking level when a request names none: {level}"
+        print(f"[mantissa] thinking level when a request names none: {level}"
               f"{'' if level == svc.default_effort else f' (the config says {svc.default_effort})'}",
               flush=True)
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
-                           maya_quants.default_thinking_budget(cfg) if a.engine == "maya" else 32768)         if svc.think_end_id is not None else 0
+                           mantissa_quants.default_thinking_budget(cfg) if a.engine == "mantissa" else 32768)         if svc.think_end_id is not None else 0
     svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
     if svc.think_budget:
-        print(f"[maya] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
+        print(f"[mantissa] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
     svc.model_management = model_management_setting(cfg)   # ("model_management": true: llama.cpp's load/unload/sse)
     if svc.model_management:
-        print("[maya] model management: on (/models/load, /models/unload, /models/sse)", flush=True)
-    svc.loop_guard = loop_guard_setting(cfg)            # (MAYA_LOOP_GUARD=0 or "loop_guard": false: off)
+        print("[mantissa] model management: on (/models/load, /models/unload, /models/sse)", flush=True)
+    svc.loop_guard = loop_guard_setting(cfg)            # (MANTISSA_LOOP_GUARD=0 or "loop_guard": false: off)
     if not svc.loop_guard:
-        print("[maya] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
+        print("[mantissa] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
     svc.api_key = a.api_key or cfg.get("api_key", "")
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
     except ValueError as e:
         raise SystemExit(f"config: {e}")
     if svc.cors_origins:
-        print("[maya] browser pages allowed to call /v1/* (CORS): " + ", ".join(svc.cors_origins), flush=True)
+        print("[mantissa] browser pages allowed to call /v1/* (CORS): " + ", ".join(svc.cors_origins), flush=True)
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
-    svc.model_label = maya_quants.config_label(cfg)     # (configs of every release: by their installer record)
+    svc.model_label = mantissa_quants.config_label(cfg)     # (configs of every release: by their installer record)
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves, and what its API would have charged
@@ -7272,7 +7271,7 @@ def main() -> int:
         threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
         kept = jobs_load(p.parent / "answers")          # the web chat's answers of the last day survive a restart
         if kept:
-            print(f"[maya] {kept} web-chat answer(s) of the last day kept for the page (answers/)", flush=True)
+            print(f"[mantissa] {kept} web-chat answer(s) of the last day kept for the page (answers/)", flush=True)
     args = [str(x) for x in cfg.get("args") or []]
     if "--gguf" in args[:-1]:                          # the model's folder: the parent of the GGUF file
         svc.model_dir = Path(args[args.index("--gguf") + 1]).resolve().parent
@@ -7285,14 +7284,14 @@ def main() -> int:
         try:
             svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")))
             if svc.shared:
-                print("[maya] other apps use the Chat settings: " +
+                print("[mantissa] other apps use the Chat settings: " +
                       ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
         except (OSError, ValueError):
             svc.shared = {}
     if hub is not None:
         import atexit
         svc.mcp = hub
-        print(f"[maya] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for the web app's "
+        print(f"[mantissa] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for the web app's "
               f"chat: {', '.join(hub.servers)}", flush=True)
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
@@ -7315,14 +7314,14 @@ def main() -> int:
                   "to the config (clients send it as their API key; the web page asks for it)", flush=True)
         if os.name == "nt":
             print("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for Python, or run "
-                  "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Maya " + str(a.port) + "\" "
+                  "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Mantissa " + str(a.port) + "\" "
                   "-Direction Inbound -Protocol TCP -LocalPort " + str(a.port) + " -Action Allow -Profile Private\n"
                   "       (and set this network to Private in Windows' network settings)", flush=True)
     if a.open:
         import webbrowser
         webbrowser.open(f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}/")
     # SIGTERM (llama-swap's cmdStop, systemd), SIGHUP (the terminal closed), Ctrl+C, Windows' Ctrl+Break and - with
-    # --parent-pipe - the end of maya.py (watch_parent) end the server alike: the engine gets QUIT and time to keep its
+    # --parent-pipe - the end of mantissa.py (watch_parent) end the server alike: the engine gets QUIT and time to keep its
     # conversation.  A second signal while that runs (systemd signals the whole group, then the supervisor again) is
     # ignored instead of cutting it short - except a second Ctrl+C, which ends the server at once (the engine then ends
     # when its input closes).
@@ -7336,19 +7335,19 @@ def main() -> int:
     try:
         httpd.shutdown()
         # a request in progress is wrapped up, not dropped: its thinking is closed and it answers, for up to
-        # MAYA_ENGINE_WRAP_S seconds (40), so the client still gets an answer and the turn ends; past that it is cut.
+        # MANTISSA_ENGINE_WRAP_S seconds (40), so the client still gets an answer and the turn ends; past that it is cut.
         # Requests still queued are refused. Then the engine ends (and keeps its conversation).
         svc.stopping = True
-        wrap_s = float(os.environ.get("MAYA_ENGINE_WRAP_S", "40") or 0)
+        wrap_s = float(os.environ.get("MANTISSA_ENGINE_WRAP_S", "40") or 0)
         if wrap_s > 0 and hasattr(engine, "wrap") and svc.status.get("busy"):
-            print(f"[maya] stopping: the request in progress closes its thinking and answers (up to {wrap_s:.0f} s)",
+            print(f"[mantissa] stopping: the request in progress closes its thinking and answers (up to {wrap_s:.0f} s)",
                   flush=True)
             engine.wrap()
             if svc.fifo.acquire(timeout=wrap_s):
                 svc.fifo.release()
-                print("[maya] stopping: the request in progress finished", flush=True)
+                print("[mantissa] stopping: the request in progress finished", flush=True)
             else:
-                print(f"[maya] stopping: the answer was not done after {wrap_s:.0f} s - cut there", flush=True)
+                print(f"[mantissa] stopping: the answer was not done after {wrap_s:.0f} s - cut there", flush=True)
                 engine.stop()
                 # the cut request ends at its next step (DONE, or an error if the engine died): only then QUIT, so its
                 # last lines are read by the request and not by close()
@@ -7361,7 +7360,7 @@ def main() -> int:
         if hub is not None:
             hub.close()
     except KeyboardInterrupt:                          # a second Ctrl+C: at once
-        print("[maya] stopped at once: the engine ends as its input closes", flush=True)
+        print("[mantissa] stopped at once: the engine ends as its input closes", flush=True)
         return 130
     return 0
 

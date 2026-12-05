@@ -9,11 +9,11 @@
 //   unset or empty                                                 -> the switch's default
 //   anything else: a warning on stderr naming the switch, and the default.
 // Numbers: env_int() / env_num() parse the whole value (strtoll / strtod with an end check) and warn and keep the
-// default for anything that is not a number.  Maya's own switches keep Maya's parsing.  Header-only, host code (no CUDA
+// default for anything that is not a number.  Mantissa's own switches keep Mantissa's parsing.  Header-only, host code (no CUDA
 // dependency), so the CPU tests check it directly.
 #pragma once
 
-#include "strata/platform/env_alias.hpp"   // (an older STRATA_X counts as MAYA_X, once at program start)
+#include "strata/platform/env_alias.hpp"   // (an older STRATA_X counts as MANTISSA_X, once at program start)
 
 #include <cerrno>
 #include <cmath>

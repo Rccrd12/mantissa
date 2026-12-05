@@ -92,7 +92,7 @@ int main() {
     }
     // the deep idle's settings: one that is not set is the fallback
     {
-        check(strata::platform::idle_env("MAYA_IDLE_GATE_TEST_UNSET_VARIABLE", 60) == 60, "an unset setting is the fallback");
+        check(strata::platform::idle_env("MANTISSA_IDLE_GATE_TEST_UNSET_VARIABLE", 60) == 60, "an unset setting is the fallback");
     }
     // the idle sleeps' lengths (#951): unset / empty / not a number is the engine's own length, a number is kept
     // inside its range

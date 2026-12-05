@@ -111,7 +111,7 @@ public:
     bool commit(int n_keep, std::string& err, bool defer = false);
     /// `defer`: the commit graph is launched but not waited for (one host sync less a round).  The next `run`
     /// waits for it; so does `finish_commit`.  `commit_event` is recorded after it, for a stream that must follow
-    /// it (the MTP drafter's round).  MAYA_COMMIT_DEFER=0 turns deferring off (an A/B arm).
+    /// it (the MTP drafter's round).  MANTISSA_COMMIT_DEFER=0 turns deferring off (an A/B arm).
     bool finish_commit(std::string& err);
     cudaEvent_t commit_event() const { return commit_pending_ ? commit_ev_ : nullptr; }
     static bool defer_enabled();
@@ -138,7 +138,7 @@ public:
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     int64_t windows = 0;
-    /// MAYA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
+    /// MANTISSA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
     std::string profile_report();
 
@@ -154,7 +154,7 @@ private:
     int hist_len_ = 0;
     bool head_sampling_ = true;          ///< set_head_sampling
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
-    bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (MAYA_VERIFY_DEVICE_PLAN)
+    bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (MANTISSA_VERIFY_DEVICE_PLAN)
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)

@@ -585,15 +585,15 @@ template<bool UP>
 bool launch_gu_half(int ty, dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                     const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
                     float* dst) {
-#define MAYA_GU_HALF(T) case T: native_gu_half_kernel<T, UP><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, \
+#define MANTISSA_GU_HALF(T) case T: native_gu_half_kernel<T, UP><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, \
                                                                                   ent_tok, X, L, dst); return true;
     switch (ty) {
-        MAYA_GU_HALF(10) MAYA_GU_HALF(11) MAYA_GU_HALF(12) MAYA_GU_HALF(13) MAYA_GU_HALF(14)
-        MAYA_GU_HALF(16) MAYA_GU_HALF(17) MAYA_GU_HALF(18) MAYA_GU_HALF(19) MAYA_GU_HALF(20)
-        MAYA_GU_HALF(21) MAYA_GU_HALF(22) MAYA_GU_HALF(23) MAYA_GU_HALF(29)
+        MANTISSA_GU_HALF(10) MANTISSA_GU_HALF(11) MANTISSA_GU_HALF(12) MANTISSA_GU_HALF(13) MANTISSA_GU_HALF(14)
+        MANTISSA_GU_HALF(16) MANTISSA_GU_HALF(17) MANTISSA_GU_HALF(18) MANTISSA_GU_HALF(19) MANTISSA_GU_HALF(20)
+        MANTISSA_GU_HALF(21) MANTISSA_GU_HALF(22) MANTISSA_GU_HALF(23) MANTISSA_GU_HALF(29)
         default: return false;
     }
-#undef MAYA_GU_HALF
+#undef MANTISSA_GU_HALF
 }
 
 __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
@@ -1194,7 +1194,7 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 }
 }  // namespace strata::kernels
 
-// ---- Volta prompt experts (MAYA_PF_WMMA): a group's experts as one launch of FP16 tensor-core tiles, the weights
+// ---- Volta prompt experts (MANTISSA_PF_WMMA): a group's experts as one launch of FP16 tensor-core tiles, the weights
 // dequantized into shared memory by dq_dispatch (the FP16 path's own formulas), the activations FP16, FP32 sums.
 // Replaces MMQ's dp4a products on sm_70, and the FP16 path's dequantize-to-global + one cuBLAS call per expert.
 #include <mma.h>

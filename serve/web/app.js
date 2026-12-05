@@ -123,4 +123,4 @@ loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); ret
   }
 });
 poll();
-window.maya = {S, chatView};   // for a look from the browser's console
+window.mantissa = {S, chatView};   // for a look from the browser's console

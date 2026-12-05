@@ -26,8 +26,8 @@ import serve.server as SV  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def qwen_cfg(d: Path, name="maya-qwen4-35b.json", mtp=True, **extra) -> Path:
-    """Qwen4-35B-A3B's config as maya.py's setup writes it (write_config_qwen): its pack with the MTP drafter in it."""
+def qwen_cfg(d: Path, name="mantissa-qwen4-35b.json", mtp=True, **extra) -> Path:
+    """Qwen4-35B-A3B's config as mantissa.py's setup writes it (write_config_qwen): its pack with the MTP drafter in it."""
     model = d / "Qwen4-35B-A3B"
     pack = model / "pack"
     pack.mkdir(parents=True, exist_ok=True)
@@ -39,8 +39,8 @@ def qwen_cfg(d: Path, name="maya-qwen4-35b.json", mtp=True, **extra) -> Path:
     args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(gguf), "--spec", "2", "--prefill", "2048",
             "--expert-cache", "auto", "--max-context", "65536", "--kv", "int8", "--vram-reserve-mib", "1200"]
     args += (["--mtp", str(pack / "mtp")] if mtp else []) + ["--vision"]
-    cfg = {"exe": "/b/maya", "args": args, "tokenizer": str(pack / "tokenizer"), "model_name": "qwen4-35b-a3b",
-           "gpu": [0, 1], "port": 8080, "vision": {"mmproj": "/v/mmproj.gguf"}, "env": {"MAYA_EXPERT_RAM_GB": "20"},
+    cfg = {"exe": "/b/mantissa", "args": args, "tokenizer": str(pack / "tokenizer"), "model_name": "qwen4-35b-a3b",
+           "gpu": [0, 1], "port": 8080, "vision": {"mmproj": "/v/mmproj.gguf"}, "env": {"MANTISSA_EXPERT_RAM_GB": "20"},
            "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}, "reasoning_effort": "high",
            "installer": {"family": "qwen", "quant": "unsloth UD-Q4_K_S", "qwen_quant": "qwen4-35b", "models_dir": str(d),
                          "model_dir": str(model), "written": "2026-11-20 09:00"},
@@ -50,13 +50,13 @@ def qwen_cfg(d: Path, name="maya-qwen4-35b.json", mtp=True, **extra) -> Path:
     return p
 
 
-def ik2_cfg(d: Path, name="maya-ik2.json", vision=True) -> Path:
-    """Inkling 2's config as its own start writes it (maya-ik2: --model, its drafter by --draft)."""
+def ik2_cfg(d: Path, name="mantissa-ik2.json", vision=True) -> Path:
+    """Inkling 2's config as its own start writes it (mantissa-ik2: --model, its drafter by --draft)."""
     model = d / "Inkling-2"
     model.mkdir(parents=True, exist_ok=True)
     gguf = model / "Inkling-2-UD-Q4_K_XL.gguf"
     gguf.write_bytes(b"i" * 1000)
-    cfg = {"exe": "/b/maya-ik2", "args": ["--model", str(gguf), "--max-context", "262144"],
+    cfg = {"exe": "/b/mantissa-ik2", "args": ["--model", str(gguf), "--max-context", "262144"],
            "env": {"IK2_KV": "fp8"}, "tokenizer": "ik2/tokenizer", "model_name": "inkling-2", "gpu": [0],
            "sampling": {"temperature": 1.0, "top_p": 1.0}, "reasoning_effort": "auto",
            "installer": {"family": "ik2", "written": "2026-11-21 10:00"}}
@@ -79,7 +79,7 @@ class Settings(unittest.TestCase):
 
     def test_qwen_read(self):
         s = M.settings_of(M.read(qwen_cfg(self.d)))
-        self.assertEqual(s, {"context": 65536, "gpus": [0, 1], "env": {"MAYA_EXPERT_RAM_GB": "20"}, "images": True,
+        self.assertEqual(s, {"context": 65536, "gpus": [0, 1], "env": {"MANTISSA_EXPERT_RAM_GB": "20"}, "images": True,
                              "reserve_mib": 1200, "draft": "mtp", "expert_cache": None, "prefill": 2048, "kv": "int8",
                              "ram_gb": 20})
 
@@ -101,7 +101,7 @@ class Settings(unittest.TestCase):
         self.assertIn("--vision", back["args"])
         self.assertIsNone(M.flag(back["args"], "--vram-reserve-mib"))
         self.assertIsNone(M.flag(back["args"], "--mtp-max-t"))
-        self.assertEqual(back["env"], {"MAYA_EXPERT_RAM_GB": "24"})
+        self.assertEqual(back["env"], {"MANTISSA_EXPERT_RAM_GB": "24"})
         self.assertEqual(M.settings_of(back)["draft"], "mtp")
 
     def test_qwen_drafting_only_with_its_drafter(self):
@@ -129,8 +129,8 @@ class Settings(unittest.TestCase):
             with self.assertRaises(ValueError, msg=k):
                 M.apply(cfg, {"env": {k: "/tmp/x"}})
         own = dict(cfg, env={"LD_LIBRARY_PATH": "/opt/cuda/lib"})
-        kept = M.apply(own, {"env": {"LD_LIBRARY_PATH": "/opt/cuda/lib", "MAYA_X": "1"}})
-        self.assertEqual(kept["env"], {"LD_LIBRARY_PATH": "/opt/cuda/lib", "MAYA_X": "1"})
+        kept = M.apply(own, {"env": {"LD_LIBRARY_PATH": "/opt/cuda/lib", "MANTISSA_X": "1"}})
+        self.assertEqual(kept["env"], {"LD_LIBRARY_PATH": "/opt/cuda/lib", "MANTISSA_X": "1"})
         with self.assertRaises(ValueError):
             M.apply(own, {"env": {"LD_LIBRARY_PATH": "/tmp/evil"}})
 
@@ -166,11 +166,11 @@ class Settings(unittest.TestCase):
         self.assertEqual((off.get("vision"), off["vision_off"]), (None, cfg["vision"]))
         self.assertEqual(M.apply(off, {"images": True})["vision"], cfg["vision"])
         with self.assertRaisesRegex(ValueError, "without its image encoder"):
-            M.apply(M.read(ik2_cfg(self.d, "maya-ik2-text.json", vision=False)), {"images": True})
+            M.apply(M.read(ik2_cfg(self.d, "mantissa-ik2-text.json", vision=False)), {"images": True})
 
     def test_listing(self):
         q, ik = qwen_cfg(self.d), ik2_cfg(self.d)
-        (self.d / "maya-qwen4-35b.shared-settings.json").write_text("{}")
+        (self.d / "mantissa-qwen4-35b.shared-settings.json").write_text("{}")
         os.utime(q, (time.time() - 100, time.time() - 100))
         with mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "RTX 3090", "vram_gb": 24.0}]):
             out = M.listing(self.d, str(q))
@@ -205,15 +205,15 @@ class Settings(unittest.TestCase):
         """The Qwen4 config's quant shows as unsloth's UD-Q4_K_S beside the model's name; the label the server reports
         is "Qwen4-35B-A3B · unsloth UD-Q4_K_S"."""
         cfg = M.read(qwen_cfg(self.d))
-        self.assertEqual(M.quant_label(cfg, Path("maya-qwen4-35b.json")), "unsloth UD-Q4_K_S")
-        self.assertEqual(M.maya_quants.config_label(cfg), "Qwen4-35B-A3B · unsloth UD-Q4_K_S")
+        self.assertEqual(M.quant_label(cfg, Path("mantissa-qwen4-35b.json")), "unsloth UD-Q4_K_S")
+        self.assertEqual(M.mantissa_quants.config_label(cfg), "Qwen4-35B-A3B · unsloth UD-Q4_K_S")
 
 
 class Served(unittest.TestCase):
     """The server on the mock engine, its config beside another model's."""
 
     def setUp(self):
-        os.environ.pop("MAYA_RESTART_ON_UPDATE", None)
+        os.environ.pop("MANTISSA_RESTART_ON_UPDATE", None)
         tok = ByteTokenizer()
         self.svc = Service(MockEngine(tok, "</think>\n\nhello", max_context=32768), tok,
                            ChatTemplate(ROOT / "serve/chat_template.jinja"))
@@ -228,7 +228,7 @@ class Served(unittest.TestCase):
 
     def tearDown(self):
         self.gpus.stop()
-        os.environ.pop("MAYA_RESTART_ON_UPDATE", None)
+        os.environ.pop("MANTISSA_RESTART_ON_UPDATE", None)
         self.httpd.shutdown()
         self.httpd.server_close()
         self.tmp.cleanup()
@@ -258,7 +258,7 @@ class Page(Served):
         """A config's HF_TOKEN / *_API_KEY reach the page masked (as the report leaves them out); a save that sends the
         mask back keeps the value, a new value replaces it."""
         cfg = json.loads(self.cfg.read_text())
-        cfg["env"] = {"HF_TOKEN": "hf_secret", "MAYA_X": "4"}
+        cfg["env"] = {"HF_TOKEN": "hf_secret", "MANTISSA_X": "4"}
         self.cfg.write_text(json.dumps(cfg))
         s, b = self.req("GET", "/api/models")
         self.assertNotIn("hf_secret", json.dumps(b))
@@ -300,7 +300,7 @@ class Page(Served):
         self.assertEqual(s, 400)
 
     def test_running_one_starts_again_with_its_new_settings(self):
-        os.environ["MAYA_RESTART_ON_UPDATE"] = "1"
+        os.environ["MANTISSA_RESTART_ON_UPDATE"] = "1"
         with mock.patch.object(SV.os, "_exit") as ex, mock.patch.object(self.svc, "close_for_restart"):
             s, b = self.req("POST", "/api/models/settings", {"file": self.cfg.name, "settings": {"context": 32768}})
             self.assertEqual((s, b["restarts"]), (202, True))
@@ -319,8 +319,8 @@ class Page(Served):
         s, b = self.req("POST", "/api/models/switch", {"file": self.other.name})
         self.assertEqual((s, b["to"], b["restarts"]), (202, self.other.name, False))
         self.assertGreater(self.other.stat().st_mtime, old + 900)            # (the next start picks it)
-        self.assertFalse((self.d / M.SWITCH_FILE).exists())                   # (no restart: no note for maya.py)
-        os.environ["MAYA_RESTART_ON_UPDATE"] = "1"
+        self.assertFalse((self.d / M.SWITCH_FILE).exists())                   # (no restart: no note for mantissa.py)
+        os.environ["MANTISSA_RESTART_ON_UPDATE"] = "1"
         with mock.patch.object(SV.os, "_exit") as ex, mock.patch.object(self.svc, "close_for_restart"):
             s, b = self.req("POST", "/api/models/switch", {"file": self.other.name})
             for _ in range(50):
@@ -348,16 +348,16 @@ class Page(Served):
         self.assertFalse(M.own_defaults(self.other))                         # (its own already: nothing written)
 
     def test_refused(self):
-        for f in (self.cfg.name, "../maya-x.json", "maya-none.json", "maya-qwen4-35b.shared-settings.json", None):
+        for f in (self.cfg.name, "../mantissa-x.json", "mantissa-none.json", "mantissa-qwen4-35b.shared-settings.json", None):
             s, _ = self.req("POST", "/api/models/switch", {"file": f})
             self.assertEqual(s, 400, f)
         s, _ = self.req("POST", "/api/models/switch", {"file": self.other.name}, {"Origin": "http://elsewhere.example"})
         self.assertEqual(s, 403)
 
     def test_files_gone(self):
-        # a config whose model was deleted: listed as such, and no switch to it (maya.py would stop there, no model
+        # a config whose model was deleted: listed as such, and no switch to it (mantissa.py would stop there, no model
         # running)
-        gone = qwen_cfg(self.d, "maya-gone.json")
+        gone = qwen_cfg(self.d, "mantissa-gone.json")
         cfg = json.loads(gone.read_text())
         cfg["args"] = M.set_flag(cfg["args"], "--pack", str(self.d / "deleted" / "pack"))
         gone.write_text(json.dumps(cfg))
@@ -396,16 +396,16 @@ def quant_cfg(d: Path, quant: str, folder: Path | None = None, pack_name="pack",
         drafter.parent.mkdir(parents=True, exist_ok=True)
         drafter.write_bytes(b"f" * 700)
         args += ["--draft", str(drafter)]
-    cfg = {"exe": "/b/maya", "args": args, "model_name": "qwen4-35b-a3b", "gpu": [0],
+    cfg = {"exe": "/b/mantissa", "args": args, "model_name": "qwen4-35b-a3b", "gpu": [0],
            "vision": {"mmproj": str(folder / "vision" / "mmproj.gguf")},
            "installer": {"family": "qwen", "models_dir": str(models), "quant": quant}}
-    p = d / f"maya-{quant.lower()}.json"
+    p = d / f"mantissa-{quant.lower()}.json"
     p.write_text(json.dumps(cfg, indent=1))
     return p
 
 
 class Delete(unittest.TestCase):
-    """A model off the list, and with its files: what its setup downloaded for it and the pack Maya built - never what
+    """A model off the list, and with its files: what its setup downloaded for it and the pack Mantissa built - never what
     another model runs from, nor a GGUF of your own."""
 
     def setUp(self):
@@ -456,7 +456,7 @@ class Delete(unittest.TestCase):
                          [f"Qwen4-35B-A3B-Q4-{i:05d}-of-00003.gguf" for i in (1, 2, 3)] + ["pack", "vision"])
 
     def test_your_own_gguf_stays(self):
-        # a GGUF folder of your own, outside the models folders: nothing in it is deleted, the pack Maya built in it too
+        # a GGUF folder of your own, outside the models folders: nothing in it is deleted, the pack Mantissa built in it too
         own = self.d / "elsewhere"
         (self.d / "models").mkdir()
         l = quant_cfg(self.d, "Q5", folder=own, models=self.d / "models")
@@ -464,7 +464,7 @@ class Delete(unittest.TestCase):
         self.assertTrue(plan["ok"])
         self.assertEqual(plan["items"], [])
         self.assertIn("Your own model files", plan["kept"][0])
-        self.assertIn("outside Maya's models folders", plan["kept"][1])
+        self.assertIn("outside Mantissa's models folders", plan["kept"][1])
         out = M.delete(self.d, l, files=True)
         self.assertEqual(out["freed"], 0)
         self.assertEqual(len(list(own.glob("*.gguf"))), 3)
@@ -523,7 +523,7 @@ class Delete(unittest.TestCase):
         M.delete(self.d, l, files=True)
         self.assertTrue((outside / "pack" / "index.txt").is_file() and (outside / "mmproj.gguf").is_file())
 
-    def test_a_models_folder_maya_does_not_know(self):
+    def test_a_models_folder_mantissa_does_not_know(self):
         # a config naming a models folder that is not one (a drive's root, gone): nothing of its files is deleted
         l = quant_cfg(self.d, "Q5")
         cfg = json.loads(l.read_text())
@@ -531,7 +531,7 @@ class Delete(unittest.TestCase):
         l.write_text(json.dumps(cfg))
         plan = M.delete_plan(self.d, l)
         self.assertEqual((plan["ok"], plan["items"]), (False, []))
-        self.assertIn("not one Maya downloads into", plan["why"])
+        self.assertIn("not one Mantissa downloads into", plan["why"])
 
     def test_hard_links_are_counted(self):
         m = quant_cfg(self.d, "Q4")
@@ -646,10 +646,10 @@ class DeletePage(Served):
         self.assertTrue(l.exists() and (self.d / "Qwen4-35B-A3B" / "Q5").is_dir())
 
     def test_not_the_one_running(self):
-        for f in (self.cfg.name, "../maya-x.json", "maya-none.json", None):
+        for f in (self.cfg.name, "../mantissa-x.json", "mantissa-none.json", None):
             s, _ = self.req("POST", "/api/models/delete", {"file": f})
             self.assertEqual(s, 400, f)
-        # the running one with a model to switch to: only where Maya can start again by itself
+        # the running one with a model to switch to: only where Mantissa can start again by itself
         s, b = self.req("POST", "/api/models/delete", {"file": self.cfg.name, "then": self.other.name})
         self.assertEqual(s, 400)
         self.assertIn("cannot switch", b["error"]["message"])
@@ -657,7 +657,7 @@ class DeletePage(Served):
         self.assertFalse((self.d / M.DELETE_FILE).exists())
 
     def test_the_running_one_after_a_switch(self):
-        os.environ["MAYA_RESTART_ON_UPDATE"] = "1"
+        os.environ["MANTISSA_RESTART_ON_UPDATE"] = "1"
         with mock.patch.object(Service, "_restart_into") as restart:
             s, b = self.req("POST", "/api/models/delete", {"file": self.cfg.name, "dry_run": True})
             self.assertEqual((s, b["running"]), (200, True))

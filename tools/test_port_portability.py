@@ -1,6 +1,6 @@
 """Portability lint: no GNU-only C++ where MSVC compiles (every source).
 
-Windows NVIDIA builds compile every source's host side with MSVC (maya.py runs vcvars64 + nvcc, cl.exe is the host
+Windows NVIDIA builds compile every source's host side with MSVC (mantissa.py runs vcvars64 + nvcc, cl.exe is the host
 compiler), and nvcc's own front end then runs in MSVC mode for the device side too.  Linux builds use GCC, which takes GNU-only
 constructs, so such a construct builds on Linux and stops every Windows NVIDIA build (an h2f() that used
 __builtin_memcpy: nvcc 12.8 + MSVC 19.44 say 'identifier "__builtin_memcpy" is undefined').  No compiler needed here; the rules follow what nvcc 12.8 + cl.exe

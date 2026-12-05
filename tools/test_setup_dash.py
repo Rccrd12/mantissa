@@ -1,5 +1,5 @@
-"""tools/test_setup_dash.py - Maya's dashboard on its screen (setup_dash.py): the Monitor's numbers from a GET /metrics
-like the server's, the screen's switch from the setup to the dashboard and its log, and ./maya.sh's start on the screen
+"""tools/test_setup_dash.py - Mantissa's dashboard on its screen (setup_dash.py): the Monitor's numbers from a GET /metrics
+like the server's, the screen's switch from the setup to the dashboard and its log, and ./mantissa.sh's start on the screen
 (the real engine's server, no setup steps).  No GPU, no network; needs Textual (skipped without it)."""
 from pathlib import Path
 import io
@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
-import maya  # noqa: E402
+import mantissa  # noqa: E402
 import setup as S  # noqa: E402
 from setup_bridge import Bridge  # noqa: E402
 try:
@@ -55,7 +55,7 @@ def text(renderable, width: int = 120) -> str:
     return console.export_text()
 
 
-@unittest.skipIf(T is None, "Textual is not installed (./maya.sh --setup installs it)")
+@unittest.skipIf(T is None, "Textual is not installed (./mantissa.sh --setup installs it)")
 class Boxes(unittest.TestCase):
     """Each box from GET /metrics, as the web Monitor computes it (serve/web/app.js)."""
 
@@ -157,9 +157,9 @@ class Boxes(unittest.TestCase):
         self.assertIn("107.8 GB pinned for …", text(D.hardware(m, 96)))         # (a card too narrow: cut, marked)
 
 
-@unittest.skipIf(T is None, "Textual is not installed (./maya.sh --setup installs it)")
+@unittest.skipIf(T is None, "Textual is not installed (./mantissa.sh --setup installs it)")
 class Screen(unittest.IsolatedAsyncioTestCase):
-    async def test_maya_running_shows_the_dashboard_and_tab_its_log(self):
+    async def test_mantissa_running_shows_the_dashboard_and_tab_its_log(self):
         server = "import time\nprint('ready: http://127.0.0.1:9/v1')\nprint('[strata] a log line')\ntime.sleep(30)"
         info = {"model": "qwen4-35b-a3b", "quant": "Qwen4-35B-A3B-UD-Q4_K_S", "context": "32768", "dashboard": "http://127.0.0.1:9/",
                 "api": "http://127.0.0.1:9/v1", "log": None, "key": ""}
@@ -167,7 +167,7 @@ class Screen(unittest.IsolatedAsyncioTestCase):
             bridge = Bridge(Path(d) / "setup.log")
             S.UI = bridge
             env = dict(os.environ, PYTHONUNBUFFERED="1")
-            app = T.SetupApp(bridge, lambda: S.UI.serve([sys.executable, "-c", server], env, info), "1.0", "./maya.sh",
+            app = T.SetupApp(bridge, lambda: S.UI.serve([sys.executable, "-c", server], env, info), "1.0", "./mantissa.sh",
                              Path(d) / "setup.log")
             try:
                 async with app.run_test(size=(120, 40)) as pilot:
@@ -197,9 +197,9 @@ class Screen(unittest.IsolatedAsyncioTestCase):
                 bridge.log.close()
 
 
-@unittest.skipIf(T is None, "Textual is not installed (./maya.sh --setup installs it)")
+@unittest.skipIf(T is None, "Textual is not installed (./mantissa.sh --setup installs it)")
 class IdleScreen(unittest.IsolatedAsyncioTestCase):
-    """Issue #685: a screen with Maya ready and no request does as little as it shows - the card's clock once a second
+    """Issue #685: a screen with Mantissa ready and no request does as little as it shows - the card's clock once a second
     (not the spinner's eight), the setup's events looked for less often, and a new reading of the dashboard's boxes
     drawn without laying the whole screen out again."""
 
@@ -211,7 +211,7 @@ class IdleScreen(unittest.IsolatedAsyncioTestCase):
             bridge = Bridge(Path(d) / "setup.log")
             S.UI = bridge
             app = T.SetupApp(bridge, lambda: S.UI.serve([sys.executable, "-c", server], dict(os.environ, PYTHONUNBUFFERED="1"),
-                                                        info), "1.0", "./maya.sh", Path(d) / "setup.log")
+                                                        info), "1.0", "./mantissa.sh", Path(d) / "setup.log")
             try:
                 async with app.run_test(size=(120, 40)) as pilot:
                     t0 = time.time()
@@ -254,7 +254,7 @@ class IdleScreen(unittest.IsolatedAsyncioTestCase):
                 bridge.log.close()
 
 
-@unittest.skipIf(T is None, "Textual is not installed (./maya.sh --setup installs it)")
+@unittest.skipIf(T is None, "Textual is not installed (./mantissa.sh --setup installs it)")
 class Loading(unittest.TestCase):
     """The model's start in the loading box: the time it has taken (the engines print no share of their start)."""
 
@@ -268,35 +268,35 @@ class Loading(unittest.TestCase):
         self.assertLess(time.monotonic() - w.t0, 5)
 
 
-@unittest.skipIf(T is None, "Textual is not installed (./maya.sh --setup installs it)")
+@unittest.skipIf(T is None, "Textual is not installed (./mantissa.sh --setup installs it)")
 class Start(unittest.IsolatedAsyncioTestCase):
-    """./maya.sh on an installed Maya: the real engine (server.py --engine maya) on the screen - its dashboard and
+    """./mantissa.sh on an installed Mantissa: the real engine (server.py --engine mantissa) on the screen - its dashboard and
     log, without the setup's steps or its log; --plain (or no terminal): in the terminal as before."""
 
     async def test_a_start_runs_the_engine_on_the_screen(self):
         got, served = {}, []
-        cmd = [sys.executable, "serve/server.py", "--engine", "maya", "--config", "maya-test.json"]
+        cmd = [sys.executable, "serve/server.py", "--engine", "mantissa", "--config", "mantissa-test.json"]
         ui = SimpleNamespace(serve=lambda c, env, info: served.append((c, info)) or 0)
 
         def run(body, version, log_path, me, steps=True):
             got.update(log=log_path, steps=steps)
             return body()
-        with patch.object(maya, "setup_screen", return_value=True), patch("setup_tui.run", side_effect=run), \
-                patch.object(maya, "server_command", return_value=(cmd, {}, {"dashboard": "http://127.0.0.1:9/"})), \
-                patch.object(maya.S, "UI", ui), patch.object(maya, "run_server") as plain:
-            self.assertEqual(maya.start(Path("maya-test.json"), SimpleNamespace(plain=False, yes=True)), 0)
+        with patch.object(mantissa, "setup_screen", return_value=True), patch("setup_tui.run", side_effect=run), \
+                patch.object(mantissa, "server_command", return_value=(cmd, {}, {"dashboard": "http://127.0.0.1:9/"})), \
+                patch.object(mantissa.S, "UI", ui), patch.object(mantissa, "run_server") as plain:
+            self.assertEqual(mantissa.start(Path("mantissa-test.json"), SimpleNamespace(plain=False, yes=True)), 0)
         self.assertEqual(served[0][0], cmd)
         self.assertEqual(got, {"log": None, "steps": False})   # (the setup's log stays the setup's)
         plain.assert_not_called()
 
     def test_plain_starts_in_the_terminal(self):
-        with patch.object(maya, "setup_screen", return_value=False), \
-                patch.object(maya, "server_command", return_value=(["server"], {}, {})), \
-                patch.object(maya, "run_server", return_value=0) as plain, patch("setup_tui.run") as screen:
-            self.assertEqual(maya.start(Path("maya-test.json"), SimpleNamespace(plain=True, yes=False)), 0)
+        with patch.object(mantissa, "setup_screen", return_value=False), \
+                patch.object(mantissa, "server_command", return_value=(["server"], {}, {})), \
+                patch.object(mantissa, "run_server", return_value=0) as plain, patch("setup_tui.run") as screen:
+            self.assertEqual(mantissa.start(Path("mantissa-test.json"), SimpleNamespace(plain=True, yes=False)), 0)
         plain.assert_called_once()
         screen.assert_not_called()
-        self.assertFalse(maya.setup_screen(SimpleNamespace(plain=True, yes=False), asks=False))
+        self.assertFalse(mantissa.setup_screen(SimpleNamespace(plain=True, yes=False), asks=False))
 
     async def test_the_loading_box_until_ready_and_a_failure_on_the_log_page(self):
         server = "import sys, time\ntime.sleep(1.5)\nprint('ready: http://127.0.0.1:9/v1')\ntime.sleep(2)\nsys.exit(3)"
@@ -305,10 +305,10 @@ class Start(unittest.IsolatedAsyncioTestCase):
 
         def body():
             rc = S.UI.serve([sys.executable, "-c", server], dict(os.environ, PYTHONUNBUFFERED="1"), info)
-            S.fail(f"Maya stopped: its server ended with exit code {rc}", "the reason is in its output")
+            S.fail(f"Mantissa stopped: its server ended with exit code {rc}", "the reason is in its output")
         bridge = Bridge(None)
         S.UI = bridge
-        app = T.SetupApp(bridge, body, "1.0", "./maya.sh", None, steps=False)
+        app = T.SetupApp(bridge, body, "1.0", "./mantissa.sh", None, steps=False)
         try:
             async with app.run_test(size=(120, 40)) as pilot:
                 async def until(cond):
@@ -327,7 +327,7 @@ class Start(unittest.IsolatedAsyncioTestCase):
                 await until(lambda: app.pending is not None)               # the server ended: the failure ...
                 self.assertEqual(app.view, T.LOG)                          # ... on the log's page, in sight
                 self.assertTrue(app.query_one("#page").display)
-                self.assertIn("Maya stopped", str(app.query_one("#ask").border_title))   # (not the setup)
+                self.assertIn("Mantissa stopped", str(app.query_one("#ask").border_title))   # (not the setup)
                 await pilot.press("enter")
             self.assertEqual(app.return_value[0], "fail")
         finally:
@@ -336,46 +336,46 @@ class Start(unittest.IsolatedAsyncioTestCase):
 
     def test_a_failed_start_says_its_engine_s_last_line_and_not_setup_stopped(self):
         with tempfile.TemporaryDirectory() as d:
-            log = Path(d) / "maya.log"
+            log = Path(d) / "mantissa.log"
             log.write_text("strata generate: an earlier start's error\n")
 
             def serve(cmd, env, info):
                 with open(log, "a") as f:
-                    f.write("maya serve: loading the experts\n"
+                    f.write("mantissa serve: loading the experts\n"
                             "strata generate: pack: out of memory\n")
                 return 1
             failed = []
             ui = SimpleNamespace(serve=serve, fail=lambda m, h: failed.append((m, h)), say=lambda m: True)
-            with patch.object(maya, "server_command", return_value=([], {}, {"log": str(log)})), \
+            with patch.object(mantissa, "server_command", return_value=([], {}, {"log": str(log)})), \
                     patch.object(S, "UI", ui), self.assertRaises(SystemExit):
-                maya.serve_on_screen(Path("maya-test.json"), SimpleNamespace())
+                mantissa.serve_on_screen(Path("mantissa-test.json"), SimpleNamespace())
         self.assertIn("its engine's last line: strata generate: pack: out of memory", failed[0][1])
         self.assertNotIn("earlier", failed[0][1])
         app = SimpleNamespace(run=lambda: ("fail", failed[0]), serving={"state": "starting"}, served=[])
         out = io.StringIO()
         try:
             with patch.object(T, "SetupApp", return_value=app), patch("sys.stdout", out), self.assertRaises(SystemExit):
-                T.run(lambda: None, "1.0", None, "./maya.sh", steps=False)
+                T.run(lambda: None, "1.0", None, "./mantissa.sh", steps=False)
         finally:
             S.UI = None
         self.assertIn("pack: out of memory", out.getvalue())
-        self.assertNotIn("Setup stopped", out.getvalue())          # (Maya's server stopped, not the setup)
+        self.assertNotIn("Setup stopped", out.getvalue())          # (Mantissa's server stopped, not the setup)
 
-    async def test_only_maya_s_tabs_and_starting_maya_before_it_runs(self):
+    async def test_only_mantissa_s_tabs_and_starting_mantissa_before_it_runs(self):
         server = "import time\nprint('ready: http://127.0.0.1:9/v1')\ntime.sleep(30)"
         info = {"model": "qwen4-35b-a3b", "quant": "Qwen4-35B-A3B-UD-Q4_K_S", "context": "32768", "dashboard": "http://127.0.0.1:9/",
                 "api": "http://127.0.0.1:9/v1", "log": None, "key": ""}
 
         def body():
-            time.sleep(0.5)                                     # (what runs before Maya: an engine update's compile)
+            time.sleep(0.5)                                     # (what runs before Mantissa: an engine update's compile)
             return S.UI.serve([sys.executable, "-c", server], dict(os.environ, PYTHONUNBUFFERED="1"), info)
         bridge = Bridge(None)
         S.UI = bridge
-        app = T.SetupApp(bridge, body, "1.0", "./maya.sh", None, steps=False)
+        app = T.SetupApp(bridge, body, "1.0", "./mantissa.sh", None, steps=False)
         try:
             async with app.run_test(size=(120, 40)) as pilot:
                 await pilot.pause(0.2)
-                self.assertIn("Starting Maya", app.query_one("#card").plain)
+                self.assertIn("Starting Mantissa", app.query_one("#card").plain)
                 t0 = time.time()
                 while app.state[T.SERVE] != "ready":
                     self.assertLess(time.time() - t0, 20, "the stand-in server did not get ready")

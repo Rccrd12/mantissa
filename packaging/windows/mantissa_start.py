@@ -1,15 +1,15 @@
-"""maya_start.py - starts Inkling 2 Mini from the prebuilt Windows zip (START-MAYA-IK2.bat runs it).
+"""mantissa_start.py - starts Inkling 2 Mini from the prebuilt Windows zip (START-MANTISSA-IK2.bat runs it).
 
-The zip holds maya-ik2.exe and cuBLAS (bin/), a Python of its own (python/) and the server (serve/), so a PC needs only
+The zip holds mantissa-ik2.exe and cuBLAS (bin/), a Python of its own (python/) and the server (serve/), so a PC needs only
 the NVIDIA driver.  This script checks the PC (GPU, driver, RAM, disk), downloads the model on the first start (after
 asking), writes the tokenizer next to it, and starts the OpenAI- and Anthropic-compatible server on
 http://127.0.0.1:18000/v1 (model "inkling-2-mini").
 
-    START-MAYA-IK2.bat                          first start: asks, downloads 17.6 GB into models\\, then serves
-    START-MAYA-IK2.bat --model D:\\x.gguf        a Inkling-2-Mini-UD-Q4_K_XL.gguf you already have
-    START-MAYA-IK2.bat --context 131072          the longest context (default 65536)
-    START-MAYA-IK2.bat --check                   only check the PC
-    START-MAYA-IK2.bat --bench                   the speed test of bench/inkling2-mini/README.md (5,500-token prompt,
+    START-MANTISSA-IK2.bat                          first start: asks, downloads 17.6 GB into models\\, then serves
+    START-MANTISSA-IK2.bat --model D:\\x.gguf        a Inkling-2-Mini-UD-Q4_K_XL.gguf you already have
+    START-MANTISSA-IK2.bat --context 131072          the longest context (default 65536)
+    START-MANTISSA-IK2.bat --check                   only check the PC
+    START-MANTISSA-IK2.bat --bench                   the speed test of bench/inkling2-mini/README.md (5,500-token prompt,
                                                  131K context, 512 tokens): a summary to paste into an issue
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 REPO, FILE = "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-UD-Q4_K_XL.gguf"
 GiB = 1 << 30
-EXPERTS_GIB = 14.7    # the experts a card that cannot hold them keeps in pinned RAM (maya-ik2 checks it again)
+EXPERTS_GIB = 14.7    # the experts a card that cannot hold them keeps in pinned RAM (mantissa-ik2 checks it again)
 MIN_DRIVER = 580      # CUDA 13's runtime needs an R580 driver or newer
 MIN_CC = (8, 0)       # the kernels use Ampere's instructions (RTX 30 and newer, A100, L4)
 
@@ -163,7 +163,7 @@ def bench(model: Path, tok: Path) -> int:
     ids = strata_tokenizer.Tokenizer.from_dir(tok).encode(text)[:5500]
     prompt = ROOT / "prompt-5500.txt"
     prompt.write_text(",".join(map(str, ids)), encoding="utf-8")
-    cmd = [str(ROOT / "bin" / "maya-ik2.exe"), "--model", str(model), "--max-context", "131072",
+    cmd = [str(ROOT / "bin" / "mantissa-ik2.exe"), "--model", str(model), "--max-context", "131072",
            "--tokens", "@" + str(prompt), "--gen", "512"]
     say(f"  Speed test: a {len(ids)}-token prompt, 131072 context, 512 tokens (a few minutes; close other GPU programs)")
     say()
@@ -174,7 +174,7 @@ def bench(model: Path, tok: Path) -> int:
     for line in p.stdout:
         line = line.rstrip()
         say("    " + line)
-        if re.match(r"(plug and play|prompt: |generation: |host RAM|experts .* free:|maya-ik2: (not enough|error))", line) \
+        if re.match(r"(plug and play|prompt: |generation: |host RAM|experts .* free:|mantissa-ik2: (not enough|error))", line) \
                 or "plug and play" in line:
             keep.append(line)
     rc = p.wait()
@@ -186,7 +186,7 @@ def bench(model: Path, tok: Path) -> int:
         ram = "unknown"
     release = (ROOT / "RELEASE").read_text(encoding="utf-8").strip() if (ROOT / "RELEASE").exists() else "unknown"
     report = "\n".join([
-        "### maya-ik2 speed test (prebuilt Windows zip)",
+        "### mantissa-ik2 speed test (prebuilt Windows zip)",
         "",
         f"- GPU: {g.get('name', 'unknown')}, {g.get('vram_gib', 0):.1f} GiB VRAM, driver {g.get('driver', 'unknown')}",
         f"- CPU: {cpu_name()}",
@@ -210,7 +210,7 @@ def bench(model: Path, tok: Path) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="START-MAYA-IK2.bat", description="Inkling 2 Mini on this PC's NVIDIA GPU")
+    ap = argparse.ArgumentParser(prog="START-MANTISSA-IK2.bat", description="Inkling 2 Mini on this PC's NVIDIA GPU")
     ap.add_argument("--model", help=f"an {FILE} you already have (default: models\\{FILE}, downloaded on first start)")
     ap.add_argument("--context", type=int, default=65536, help="the longest conversation in tokens (default 65536; "
                                                                 "up to 131072 on 8 GB, 344064 on 24 GB)")
@@ -222,10 +222,10 @@ def main() -> int:
                                                          "tokens) and a summary to paste into an issue")
     a, extra = ap.parse_known_args()
     os.chdir(ROOT)
-    say("Inkling 2 Mini (maya-ik2) for Windows")
+    say("Inkling 2 Mini (mantissa-ik2) for Windows")
     say()
     model_dir = ROOT / "models"
-    model = Path(a.model or os.environ.get("MAYA_MODEL") or model_dir / FILE)
+    model = Path(a.model or os.environ.get("MANTISSA_MODEL") or model_dir / FILE)
     if a.model and not model.exists():
         return fail(f"{model} does not exist: check the path.")
     ok, _ = check_pc(model_dir, not model.exists())
@@ -246,19 +246,19 @@ def main() -> int:
     if a.bench:
         return bench(model, tok)
     cfg = {
-        "exe": str(ROOT / "bin" / "maya-ik2.exe"),
+        "exe": str(ROOT / "bin" / "mantissa-ik2.exe"),
         "args": ["--model", str(model), "--max-context", str(a.context)],
         "env": {},
         "tokenizer": str(tok),
         "model_name": "inkling-2-mini",
     }
-    cfg_path = ROOT / "maya-ik2.json"
+    cfg_path = ROOT / "mantissa-ik2.json"
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     say()
     say(f"  Loading the model (a minute or two). Then the server answers on http://{a.host}:{a.port}/v1")
     say("  (model \"inkling-2-mini\", OpenAI and Anthropic APIs). Ctrl+C stops it.")
     say()
-    return subprocess.call([sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "maya",
+    return subprocess.call([sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "mantissa",
                             "--config", str(cfg_path), "--host", a.host, "--port", str(a.port), *extra])
 
 

@@ -1,14 +1,14 @@
-"""packaging/windows/package.py - the prebuilt Windows zip of maya-ik2 (Inkling 2 Mini), from a build of it.
+"""packaging/windows/package.py - the prebuilt Windows zip of mantissa-ik2 (Inkling 2 Mini), from a build of it.
 
-    python packaging/windows/package.py --exe build/maya-ik2.exe --cuda C:\\cuda --version v1.0 --out dist
+    python packaging/windows/package.py --exe build/mantissa-ik2.exe --cuda C:\\cuda --version v1.0 --out dist
 
-makes dist/maya-ik2-windows-x64-<version>.zip (and its .sha256) holding:
-  bin/                maya-ik2.exe and the cuBLAS DLLs it loads (cublas64_*.dll, cublasLt64_*.dll; cudart is linked in)
+makes dist/mantissa-ik2-windows-x64-<version>.zip (and its .sha256) holding:
+  bin/                mantissa-ik2.exe and the cuBLAS DLLs it loads (cublas64_*.dll, cublasLt64_*.dll; cudart is linked in)
   python/             the embeddable CPython for Windows with the server's packages, so the PC needs no Python
   serve/, tools/,
-  maya.py, setup.py   the server (serve/server.py imports the rest)
-  maya_start.py,
-  START-MAYA-IK2.bat  the starter: checks the PC, downloads the model when asked, serves http://127.0.0.1:18000/v1
+  mantissa.py, setup.py   the server (serve/server.py imports the rest)
+  mantissa_start.py,
+  START-MANTISSA-IK2.bat  the starter: checks the PC, downloads the model when asked, serves http://127.0.0.1:18000/v1
   docs/inkling2-mini  the configs, for running serve/server.py by hand
   models/             where the first start downloads the model
 
@@ -34,7 +34,7 @@ PACKAGES = ["numpy", "jinja2", "regex", "pyyaml", "tqdm", "requests", "pillow", 
             "huggingface_hub"]
 SKIP = shutil.ignore_patterns("test_*.py", "__pycache__", "*.pyc", "fake_*.py", "*_fake_*.py", "fixtures")
 
-README = """Inkling 2 Mini (maya-ik2) for Windows - prebuilt
+README = """Inkling 2 Mini (mantissa-ik2) for Windows - prebuilt
 ===============================================
 
 What you need: an NVIDIA GPU of the RTX 30, 40 or 50 series (or an A100 / L4) with 4 GB of VRAM or more
@@ -44,13 +44,13 @@ No CUDA toolkit, Visual Studio or Python to install: they are in this folder.
 
 1. Run the -setup.exe (it installs into %LOCALAPPDATA%\\Programs\\Inkling 2 Mini, no admin needed), or extract
    the whole zip into a folder - on an SSD, with ~20 GB free for the model either way.
-2. Start "Inkling 2 Mini" from the Start menu, or double-click START-MAYA-IK2.bat. The first start checks the PC, asks before downloading the model
+2. Start "Inkling 2 Mini" from the Start menu, or double-click START-MANTISSA-IK2.bat. The first start checks the PC, asks before downloading the model
    (Inkling-2-Mini-UD-Q4_K_XL.gguf, 17.6 GB, from huggingface.co/unsloth/Inkling-2-Mini-GGUF) into models\\,
    and writes the tokenizer next to it.
 3. When it says it is ready, talk to http://127.0.0.1:18000/v1 with any OpenAI or Anthropic client,
    model "inkling-2-mini".
 
-Options (START-MAYA-IK2.bat --help):
+Options (START-MANTISSA-IK2.bat --help):
   --model D:\\path\\Inkling-2-Mini-UD-Q4_K_XL.gguf   a copy of the model you already have
   --context 131072                                 the longest conversation in tokens (default 65536)
   --port 18000                                     another port
@@ -61,20 +61,20 @@ Options (START-MAYA-IK2.bat --help):
 At start the engine prints what it picked for this GPU ("plug and play ..."). If it stops with "not enough free
 RAM", close other programs and start again.
 
-Source, build and settings: https://github.com/Rccrd12/maya-ik2 (commit {commit}).
+Source, build and settings: https://github.com/Rccrd12/mantissa (commit {commit}).
 """
 
 THIRD_PARTY = """Third-party components in this folder
 =====================================
 
 bin/cublas64_*.dll, bin/cublasLt64_*.dll: NVIDIA cuBLAS, from the CUDA Toolkit {cuda}, redistributed under the
-  NVIDIA CUDA Toolkit End User License Agreement (https://docs.nvidia.com/cuda/eula/). maya-ik2.exe also links
+  NVIDIA CUDA Toolkit End User License Agreement (https://docs.nvidia.com/cuda/eula/). mantissa-ik2.exe also links
   the CUDA runtime statically. Copyright NVIDIA Corporation.
 python/: the CPython {python} embeddable distribution for Windows, Python Software Foundation License
   (python/LICENSE.txt), and the packages in python/Lib/site-packages, each with its license in its
   *.dist-info folder.
 The model is not included; the first start downloads Inkling 2 Mini (Apache 2.0) from Hugging Face.
-maya-ik2 and the server: MIT (LICENSE), from Project Maya and alesha-pro/maya-inkling-mini.
+mantissa-ik2 and the server: MIT (LICENSE), from Project Maya and alesha-pro/maya-inkling-mini.
 """
 
 
@@ -94,14 +94,14 @@ def embeddable_python(dest: Path) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--exe", required=True, help="the built maya-ik2.exe")
+    ap.add_argument("--exe", required=True, help="the built mantissa-ik2.exe")
     ap.add_argument("--cuda", required=True, help="the CUDA toolkit it was built with (cuBLAS's DLLs are taken from it)")
     ap.add_argument("--version", required=True, help="the release's name, e.g. v1.1.70-win1")
     ap.add_argument("--out", default="dist")
     ap.add_argument("--python-dir", help="an embeddable Python already extracted (default: download it)")
     a = ap.parse_args()
 
-    name = f"maya-ik2-windows-x64-{a.version}"
+    name = f"mantissa-ik2-windows-x64-{a.version}"
     out = Path(a.out).resolve()
     dist = out / name
     if dist.exists():
@@ -109,7 +109,7 @@ def main() -> int:
     (dist / "bin").mkdir(parents=True)
 
     # the engine and cuBLAS (cudart is static: CMakeLists.txt links CUDA::cudart_static on Windows)
-    shutil.copy2(a.exe, dist / "bin" / "maya-ik2.exe")
+    shutil.copy2(a.exe, dist / "bin" / "mantissa-ik2.exe")
     cuda = Path(a.cuda)
     for pat in ("cublas64_*.dll", "cublasLt64_*.dll"):
         dll = find_one(cuda, pat)
@@ -119,17 +119,17 @@ def main() -> int:
     # the server and what it imports
     shutil.copytree(REPO / "serve", dist / "serve", ignore=SKIP)
     shutil.copytree(REPO / "tools", dist / "tools", ignore=SKIP)
-    for f in ("maya.py", "setup.py", "VERSION", "LICENSE"):
+    for f in ("mantissa.py", "setup.py", "VERSION", "LICENSE"):
         shutil.copy2(REPO / f, dist / f)
     (dist / "docs").mkdir()
     shutil.copytree(REPO / "docs" / "inkling2-mini", dist / "docs" / "inkling2-mini")
     shutil.copy2(REPO / "docs" / "SETTINGS.md", dist / "docs" / "SETTINGS.md")   # (every setting; --bench's prompt)
-    shutil.copy2(HERE / "maya_start.py", dist / "maya_start.py")
-    bat = (HERE / "START-MAYA-IK2.bat").read_text(encoding="utf-8")
-    (dist / "START-MAYA-IK2.bat").write_bytes(bat.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii"))
+    shutil.copy2(HERE / "mantissa_start.py", dist / "mantissa_start.py")
+    bat = (HERE / "START-MANTISSA-IK2.bat").read_text(encoding="utf-8")
+    (dist / "START-MANTISSA-IK2.bat").write_bytes(bat.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii"))
     (dist / "models").mkdir()
     (dist / "models" / "the-model-goes-here.txt").write_text(
-        "START-MAYA-IK2.bat downloads Inkling-2-Mini-UD-Q4_K_XL.gguf here on the first start (after asking).\r\n",
+        "START-MANTISSA-IK2.bat downloads Inkling-2-Mini-UD-Q4_K_XL.gguf here on the first start (after asking).\r\n",
         encoding="utf-8")
 
     # the Python: embeddable CPython, its ._pth extended with site-packages and the folder above (serve, tools)

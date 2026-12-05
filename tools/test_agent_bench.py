@@ -1,6 +1,6 @@
 """agent_bench tests (no GPU, no model): the workload is the same for a seed, the texts and requests follow the plan,
 the summary's window, rates and bins, the comparison, the end-token choice, and short runs against a fake streaming
-server (with and without a Maya /metrics).
+server (with and without a Mantissa /metrics).
 Run: python -m unittest discover -s tools -p test_agent_bench.py"""
 import contextlib
 import http.server

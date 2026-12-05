@@ -1,7 +1,7 @@
 # Running Inkling-2-Small - phase 1, the specification
 
-What an Inkling 2 engine in Maya starts from: the model exactly, the file format it reads, a reference forward
-pass every kernel is parity-tested against, and how each op maps onto what Maya's engines already have. Written
+What an Inkling 2 engine in Mantissa starts from: the model exactly, the file format it reads, a reference forward
+pass every kernel is parity-tested against, and how each op maps onto what Mantissa's engines already have. Written
 2026-11-13 against `main` c5842c5 (v1.1.57); the request is issue #974.
 
 ## 1. The model, exactly
@@ -26,7 +26,7 @@ yet):
 
 The format is llama.cpp's Inkling 2 conversion (ggml-org/llama.cpp PR #32187, draft, stacked on Inkling 1's
 #25731), which is what [unsloth/Inkling-2-Small-GGUF](https://huggingface.co/unsloth/Inkling-2-Small-GGUF) ships
-(UD-IQ1_S 172 GB to UD-Q8_K_XL 387 GB). An engine that reads it runs unsloth's files and any of Maya's own.
+(UD-IQ1_S 172 GB to UD-Q8_K_XL 387 GB). An engine that reads it runs unsloth's files and any of Mantissa's own.
 
 `tools/inkling2_gguf.py` writes that layout from the checkpoint (its docstring has the layout in full). It was written
 from the PR's conversion and checked against unsloth's files:
@@ -118,10 +118,10 @@ unsloth's smallest (UD-IQ1_S, 172 GB) is over 128 GB of VRAM + RAM, so the exper
 read from the SSD. A ~150 GB pack (friendly expert types, the dense weights GPTQ'd at 5-6 bits) would fit a 160 GB
 pool; unsloth's KLD (0.092 against their BF16 file, which keeps the experts' original bits) is the bar.
 
-## 6. Phase 2: the engine, `maya-ik2`
+## 6. Phase 2: the engine, `mantissa-ik2`
 
 `src/ik2/` runs unsloth's GGUFs in place (UD-Q4_K_XL: NVFP4 experts in layers 0-39; UD-Q3_K_XL: IQ3_XXS / IQ4_XS),
-CUDA on Linux, Ampere on. Built by CMake beside the other engines (`maya-ik2`, and `ik2_kernels_test` with
+CUDA on Linux, Ampere on. Built by CMake beside the other engines (`mantissa-ik2`, and `ik2_kernels_test` with
 `STRATA_BUILD_TESTS`); a 90 in `CMAKE_CUDA_ARCHITECTURES` builds sm_90a for the Hopper attention.
 
 **Where the weights sit.** The dense weights (attention, router, head: ~4.7 B) are decoded once to FP16 in VRAM. The
@@ -142,7 +142,7 @@ expert on the CPU when that is sooner than its copy (NVFP4 experts, AVX-512).
 (`IK2_EP_SPLIT`, GPU 1's share), each GPU with its own cache and link; attention and the KV cache stay on GPU 0.
 Without it the layers are split between the GPUs.
 
-**Serving.** `--serve` speaks Maya's engine protocol (`serve/server.py`'s `StrataEngine`: `INFO`, `READY <ctx> stop`,
+**Serving.** `--serve` speaks Mantissa's engine protocol (`serve/server.py`'s `StrataEngine`: `INFO`, `READY <ctx> stop`,
 `GEN`, `PP`, `T`, `DONE`, `STOP`), keeps the conversation's cache for its next turn, and ends a request at
 `<|content_model_end_sampling|>` and `<|endoftext|>` (`--eos` to change). The server side:
 
@@ -158,15 +158,15 @@ Without it the layers are split between the GPUs.
 - `tools/strata_tokenizer.py` reads the tokenizer under both names unsloth's files give its pre-tokenizer (`gpt-4o`,
   `inkling`): 442 strings against the model's own `tokenizer.json`, all equal, with both files.
 
-To run it (no setup in `maya.py` yet):
+To run it (no setup in `mantissa.py` yet):
 
     python tools/strata_tokenizer.py --gguf Inkling-2-Small-UD-Q4_K_XL-00001-of-00009.gguf --out ik2 \
         --chat-template tools/ik2/chat_template.jinja --check
     cat > ik2.json <<EOF
-    {"exe": "build/maya-ik2", "args": ["--model", "Inkling-2-Small-UD-Q4_K_XL-00001-of-00009.gguf",
+    {"exe": "build/mantissa-ik2", "args": ["--model", "Inkling-2-Small-UD-Q4_K_XL-00001-of-00009.gguf",
      "--max-context", "65536", "--cache-gb", "200"], "tokenizer": "ik2/tokenizer", "model_name": "inkling-2-small"}
     EOF
-    python serve/server.py --engine maya --config ik2.json
+    python serve/server.py --engine mantissa --config ik2.json
 
 ### 6.1 Measured
 
@@ -199,8 +199,8 @@ as an option); the drafter (`--draft`: 2.4-2.7 tokens a step, but verifying 8 co
 
 ## 7. Next
 
-1. Setup in `maya.py` (download, the RAM / VRAM check, the run config), as Qwen4 has.
-2. Several requests at once; the vision tower inside the engine (pictures work through `maya-vision`: section 8).
+1. Setup in `mantissa.py` (download, the RAM / VRAM check, the run config), as Qwen4 has.
+2. Several requests at once; the vision tower inside the engine (pictures work through `mantissa-vision`: section 8).
 3. A quant of the experts for 160 GB of host memory (section 5).
 
 ## 8. Inkling-2-Mini: the looped model, whole on one 24 GB card
@@ -215,7 +215,7 @@ the block states the core was first given. A pass after the first reads the pass
 layer - for q, k, v and the MoE - each an attention residual over the earlier pass's block states and its final
 stream (`loop_res_query`, `loop_kv_res_query`), let into the layer's input by a gate of rank 64:
 `(1 - tanh(F g)) x + tanh(G g) m`, `g = D [rms(x); rms(m)]`. The weights are a layer's; the KV cache and the conv
-histories are a visit's. `ref/inkling2.py` and `maya-ik2` keep a list of visits; with `num_loops` 1 it is the layers.
+histories are a visit's. `ref/inkling2.py` and `mantissa-ik2` keep a list of visits; with `num_loops` 1 it is the layers.
 
 **The file.** unsloth's Mini GGUFs are in the layout llama.cpp master reads (other tensor and key names, the convs
 not folded, gate and up merged into `ffn_gate_up_exps`); the reference and the engine read both layouts.
@@ -251,7 +251,7 @@ expert's blocks once for up to 8 of its tokens, instead of decoded to FP16 for a
 
 **Measured**, one RTX 3090 (24 GB, 300 W), UD-Q4_K_XL, tok/s:
 
-| | llama.cpp b12590 | `maya-ik2`, FP16 cache | FP8 cache |
+| | llama.cpp b12590 | `mantissa-ik2`, FP16 cache | FP8 cache |
 | --- | --- | --- | --- |
 | A token, 47 tokens deep | 57 | 112 | 110 |
 | 4,096 deep | | 106 | 107 |
@@ -267,7 +267,7 @@ from the FP16 logits whichever kernels read it (KL 1.9e-3 on the tensor cores, 2
 tokens; FP16 on the tensor cores 2.2e-5) - but any two FP8 runs part within a few tokens: a difference of 1e-5
 flips codes of a 3-bit mantissa.
 
-**Pictures** go through `tools/vision`'s `maya-vision` built against a llama.cpp that has the Inkling 2 tower
+**Pictures** go through `tools/vision`'s `mantissa-vision` built against a llama.cpp that has the Inkling 2 tower
 (`PROJECTOR_TYPE_INKLING2V`) and unsloth's `mmproj-BF16.gguf`: the server sends the encoder's rows with the request
 (`GENI`), the engine puts them in place of the image tokens (`--image-token`, 200054) without the embedding's norm.
 640 x 448 is 192 tokens and 22 ms.
@@ -296,7 +296,7 @@ To run it (one GPU): [INKLING2-MINI.md](INKLING2-MINI.md) is the step by step gu
 
     python tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-UD-Q4_K_XL.gguf --out ik2 \
         --chat-template tools/ik2/chat_template.jinja --check
-    python serve/server.py --engine maya --config docs/inkling2-mini/ik2-mini.json
+    python serve/server.py --engine mantissa --config docs/inkling2-mini/ik2-mini.json
 
 The default config keeps every expert in VRAM with a context of 344,064 and the image encoder on the CPU. The
 1,048,576-token profile of the sections below needs `IK2_KV_MANAGED=1`, `IK2_TIER=1`, `IK2_STAGE_COLD=1` and

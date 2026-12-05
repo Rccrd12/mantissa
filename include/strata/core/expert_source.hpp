@@ -465,7 +465,7 @@ public:
     // arena's part CUDA did not register give their pages back to the OS and are read from the model file,
     // unbuffered, when routed - instead of Windows trimming the arena where it likes.  When the RAM is free again
     // they are read back in, hottest first, by a thread of their own.
-    // MAYA_SPILL=1 turns it on (off until measured); MAYA_SPILL_LOW_GB sets the floor (default max(2 GiB, 6% of the RAM)).
+    // MANTISSA_SPILL=1 turns it on (off until measured); MANTISSA_SPILL_LOW_GB sets the floor (default max(2 GiB, 6% of the RAM)).
     /// Arms it (nothing is read or allocated until the RAM runs short): `per_layer` is the most distinct experts one
     /// dispatch asks for (MAXT x k).  False with `why` where it cannot work (no GGUF, large pages, all registered).
     bool enable_spill(int64_t per_layer, std::string& why);
@@ -535,13 +535,13 @@ uint64_t expert_ram_room(uint64_t* avail_out = nullptr, uint64_t* headroom_out =
 /// Whether a resident arena of `bytes` fits in the RAM available now.  Unlike the GGUF tier the arena keeps no page cache
 /// to read through (it reads the file once and owns its memory), so it needs only a margin for the OS and the apps:
 /// max(2 GiB, 6% of the RAM); or, the OS trimming idle programs for it, where the RAM holds it with a quarter (at least
-/// 8 GiB) to spare and half of it is free now.  MAYA_ARENA_MARGIN_GB overrides the margin (and the free RAM alone
+/// 8 GiB) to spare and half of it is free now.  MANTISSA_ARENA_MARGIN_GB overrides the margin (and the free RAM alone
 /// decides).  Measured on a 32 GB laptop: the 18 GiB of Qwen4's experts load and run at 13.6-22 GB free, 1.6-2x the
 /// decode rate of the GGUF tier.
 bool arena_fits(uint64_t bytes, uint64_t* avail_out = nullptr, uint64_t* margin_out = nullptr);
 /// How much of an expert RAM tier to register with CUDA: `requested` (0 = all), except that under Windows' WDDM, where
 /// registered host memory counts against the GPU's shared memory (half the RAM), 0 becomes 40% of the RAM - the rest of
-/// the tier stays resident through the working-set lock, read by the CPU lane as fast.  MAYA_PIN_LIMIT_GB overrides.
+/// the tier stays resident through the working-set lock, read by the CPU lane as fast.  MANTISSA_PIN_LIMIT_GB overrides.
 uint64_t host_pin_limit(uint64_t requested);
 
 //
@@ -567,7 +567,7 @@ public:
     bool open(const std::string& shard1, int64_t n_layers, int64_t n_expert, int64_t per_layer, std::string& err);
     /// Takes up to `budget` bytes of experts into the resident arena, in `order` (hottest first; pairs on a GPU
     /// left out by the caller).  `budget` 0 = what this PC's available RAM allows (less a headroom for the OS, the
-    /// page cache the other experts and the n-gram rows are read through); MAYA_EXPERT_RAM_GB caps it.
+    /// page cache the other experts and the n-gram rows are read through); MANTISSA_EXPERT_RAM_GB caps it.
     /// `max_pinned`: as ArenaExpertSource (0 = register what CUDA takes).  The pairs in `drop` (the GPUs' own) are
     /// released from the page cache.
     bool make_resident(const std::vector<std::pair<int32_t, int32_t>>& order, uint64_t budget, uint64_t max_pinned,
@@ -595,7 +595,7 @@ public:
     const std::string& note() const { return note_; }
     double load_seconds() const { return load_seconds_; }
     /// Before open: read the misses unbuffered on Windows too (FILE_FLAG_NO_BUFFERING; Linux always tries O_DIRECT).
-    /// MAYA_EXPERT_DIRECT=1 asks for it as well, =0 refuses it everywhere.
+    /// MANTISSA_EXPERT_DIRECT=1 asks for it as well, =0 refuses it everywhere.
     void prefer_unbuffered(bool on) { want_direct_ = on; }
     bool unbuffered() const { return direct_; }
     /// The expert's blob into `dst`, read unbuffered when the source can (else through the mapping).  Thread-safe.

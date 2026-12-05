@@ -109,7 +109,7 @@ class ToolContracts(ResponseCase):
         self.assertIn("file_search_call.results", json.dumps(out))
 
     def test_codex_built_in_tools_are_left_out(self):
-        # Codex CLI 0.160.0 sends web_search next to its functions: Maya cannot run it, the model never sees it
+        # Codex CLI 0.160.0 sends web_search next to its functions: Mantissa cannot run it, the model never sees it
         self.script(CALL)
         status, out = self.post(tools=[*TOOLS, {"type": "web_search", "external_web_access": False},
                                        {"type": "local_shell"}], reasoning={"effort": "none", "summary": "auto"})
@@ -165,7 +165,7 @@ class ToolContracts(ResponseCase):
         out = events[-1]["response"]
         reasoning = out["output"][0]
         self.assertEqual(reasoning["type"], "reasoning")
-        self.assertTrue(reasoning["encrypted_content"].startswith("maya-r1:"))
+        self.assertTrue(reasoning["encrypted_content"].startswith("mantissa-r1:"))
         done = [e["item"] for e in events if e["type"] == "response.output_item.done"][0]
         self.assertEqual(done["encrypted_content"], reasoning["encrypted_content"])
         self.assertEqual(out["reasoning"]["summary"], "auto")
@@ -195,6 +195,15 @@ class ToolContracts(ResponseCase):
         for fields in ({"prompt_cache_key": {}}, {"prompt_cache_key": "a" * 257},
                        {"client_metadata": []}, {"client_metadata": {"session": 1}}):
             self.assertEqual(self.post(**fields)[0], 400)
+
+
+class SealedReasoning(unittest.TestCase):
+    def test_a_blob_from_before_the_rename_is_still_read(self):
+        import base64
+        from serve import responses as R
+        self.assertEqual(R.unseal(R.seal("why")), "why")
+        self.assertEqual(R.unseal("maya-r1:" + base64.b64encode(b"old").decode()), "old")
+        self.assertIsNone(R.unseal("other:abc"))
 
 
 if __name__ == "__main__":

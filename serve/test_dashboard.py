@@ -19,21 +19,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (CONTEXT_MIN, MAYA_VERSION, ByteTokenizer, MockEngine, Service, StrataEngine, serve)  # noqa: E402
+from serve.server import (CONTEXT_MIN, MANTISSA_VERSION, ByteTokenizer, MockEngine, Service, StrataEngine, serve)  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class Dashboard(unittest.TestCase):
     def setUp(self):
-        os.environ["MAYA_MOCK_RELOAD_S"] = "0.3"
+        os.environ["MANTISSA_MOCK_RELOAD_S"] = "0.3"
         tok = ByteTokenizer()
         self.engine = MockEngine(tok, "</think>\n\nhello", max_context=32768)
         self.svc = Service(self.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         self.tmp = tempfile.TemporaryDirectory()
-        self.cfg = Path(self.tmp.name) / "maya-test.json"
+        self.cfg = Path(self.tmp.name) / "mantissa-test.json"
         self.cfg.write_text(json.dumps({"exe": "strata", "args": ["--pack", "/x/pack", "--max-context", "32768"],
-                                        "env": {"MAYA_KV_GB": "20", "MY_API_KEY": "secret"}}, indent=1))
+                                        "env": {"MANTISSA_KV_GB": "20", "MY_API_KEY": "secret"}}, indent=1))
         self.svc.config_path = str(self.cfg)
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
@@ -67,7 +67,7 @@ class Dashboard(unittest.TestCase):
 
     def test_health_has_the_version(self):
         s, _, b = self.req("GET", "/health")
-        self.assertEqual(json.loads(b)["version"], MAYA_VERSION)
+        self.assertEqual(json.loads(b)["version"], MANTISSA_VERSION)
 
     def test_health_history_thinking(self):
         """A Qwen template keeps past thinking: the web chat is told to send it back (Inkling's: not)."""
@@ -91,7 +91,7 @@ class Dashboard(unittest.TestCase):
         self.assertEqual((j["reload"]["state"], j["context"]), ("done", 65536))
         args = json.loads(self.cfg.read_text())["args"]
         self.assertEqual(args[args.index("--max-context") + 1], "65536")
-        self.assertEqual(json.loads(self.cfg.read_text())["env"]["MAYA_KV_GB"], "20")   # the rest kept
+        self.assertEqual(json.loads(self.cfg.read_text())["env"]["MANTISSA_KV_GB"], "20")   # the rest kept
         self.assertGreaterEqual(j["load_s"], 0.3)       # (how long that load took: the page's estimate of the next)
         # the setup's own size is kept for the Models page's "Reset to the setup's values", through later reloads
         self.assertEqual(json.loads(self.cfg.read_text())["installer"]["as_set_up"]["context"], 32768)
@@ -139,7 +139,7 @@ class Dashboard(unittest.TestCase):
         self.assertFalse(row["spec_off"])
 
     def test_chat_gets_503_while_reloading(self):
-        os.environ["MAYA_MOCK_RELOAD_S"] = "1.5"
+        os.environ["MANTISSA_MOCK_RELOAD_S"] = "1.5"
         self.req("POST", "/api/context", {"max_context": 16384})
         s, h, b = self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(s, 503)
@@ -167,8 +167,8 @@ class Dashboard(unittest.TestCase):
         s, h, b = self.req("GET", "/api/report")
         text = b.decode()
         self.assertEqual(s, 200)
-        self.assertIn("Project Maya", text)
-        self.assertIn("MAYA_KV_GB", text)   # (a config's settings under the names users see)
+        self.assertIn("Mantissa", text)
+        self.assertIn("MANTISSA_KV_GB", text)   # (a config's settings under the names users see)
         self.assertNotIn("secret", text)
 
     def test_token_count_matches_the_prompt(self):
@@ -226,7 +226,7 @@ class Dashboard(unittest.TestCase):
         self.assertEqual((peak["tok_s"], peak["tokens"], peak["time"]), (top["decode_tok_s"], top["output_tokens"], top["time"]))
         self.assertGreaterEqual(peak["tokens"], PEAK_MIN_TOKENS)
         _, _, b = self.req("GET", "/metrics/prometheus")
-        self.assertIn(f"maya:decode_peak_tokens_seconds {peak['tok_s']}", b.decode())
+        self.assertIn(f"mantissa:decode_peak_tokens_seconds {peak['tok_s']}", b.decode())
         # a short answer, however fast, is not the peak
         self.engine.tok_s = 400000
         self.req("POST", "/v1/chat/completions", {"model": "m", "max_tokens": 5,
@@ -268,15 +268,15 @@ class Dashboard(unittest.TestCase):
 
 
 class Port(unittest.TestCase):
-    """The dashboard's Port: saved into the config and Maya's start script for it; a busy, a reserved or the same port is
-    refused with nothing saved; only Maya's own page may move the server.  (No restart here: maya.py did not start this
-    server, so the port applies from the next start - the restart itself is maya.py's RESTART_EXIT, tested there.)"""
+    """The dashboard's Port: saved into the config and Mantissa's start script for it; a busy, a reserved or the same port is
+    refused with nothing saved; only Mantissa's own page may move the server.  (No restart here: mantissa.py did not start this
+    server, so the port applies from the next start - the restart itself is mantissa.py's RESTART_EXIT, tested there.)"""
 
     def setUp(self):
-        os.environ.pop("MAYA_RESTART_ON_UPDATE", None)
+        os.environ.pop("MANTISSA_RESTART_ON_UPDATE", None)
         Dashboard.setUp(self)
-        self.script = Path(self.tmp.name) / "run-maya-test.bat"
-        self.script.write_bytes(b"@echo off\r\npython maya.py --config " + str(self.cfg).encode() + b" --port 8080 %*\r\n")
+        self.script = Path(self.tmp.name) / "run-mantissa-test.bat"
+        self.script.write_bytes(b"@echo off\r\npython mantissa.py --config " + str(self.cfg).encode() + b" --port 8080 %*\r\n")
 
     tearDown = Dashboard.tearDown
     req = Dashboard.req
@@ -642,7 +642,7 @@ class PageLogic(unittest.TestCase):
 const mem = new Map();
 globalThis.localStorage = {getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)),
                            removeItem: (k) => mem.delete(k), key: (i) => [...mem.keys()][i], get length() { return mem.size; }};
-const read = (k) => JSON.parse(mem.get("maya." + k) || "null");
+const read = (k) => JSON.parse(mem.get("mantissa." + k) || "null");
 const out = {};
 st.S.health = {model: "qwen4-35b-a3b"};
 out.keyQwen = st.prefsKey();

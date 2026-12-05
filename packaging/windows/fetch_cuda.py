@@ -1,7 +1,7 @@
 """packaging/windows/fetch_cuda.py - the parts of a CUDA toolkit the Windows build needs, from NVIDIA's redistributable
 archives (developer.download.nvidia.com/compute/cuda/redist), into one folder laid out as an installed toolkit.
 
-No installer and no admin: the release workflow (.github/workflows/windows-release.yml) builds maya-ik2.exe against
+No installer and no admin: the release workflow (.github/workflows/windows-release.yml) builds mantissa-ik2.exe against
 it, and the zip takes cuBLAS's DLLs from it.  The components are looked up in the release's redistrib_<version>.json,
 and each archive's SHA-256 is checked against it.  A component that release does not have (CUDA 13 split cuda_crt
 and libnvvm out of cuda_nvcc; 12.x has neither) is skipped.

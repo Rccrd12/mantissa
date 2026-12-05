@@ -2,7 +2,7 @@
 template detected and rendered at every level a client names (its effort_map's names, thinking off as "none"), the
 messages it refuses as clients send them (a tool call's arguments as a JSON string, None content) taken, its answers
 - typed segments, not tags - read into reasoning, answer and tool calls however the stream is cut, its end of turn
-a stop, a required tool call opened in its own form, and pictures refused in plain words (maya-ik2 has no vision
+a stop, a required tool call opened in its own form, and pictures refused in plain words (mantissa-ik2 has no vision
 tower yet).
 
     python -m unittest serve.test_inkling2_frontend
@@ -58,7 +58,7 @@ class InkTok(ByteTokenizer):
 
 class Scripted:
     """Request k's answer is scripts[k] (the last one again after that), then the end of sampling.  Records every
-    prompt.  Like maya-ik2: no logprobs, no logit bias, one conversation."""
+    prompt.  Like mantissa-ik2: no logprobs, no logit bias, one conversation."""
 
     def __init__(self, tok, *scripts):
         self.tok, self.max_context, self.scripts = tok, 32768, scripts
@@ -287,7 +287,7 @@ class Serving(unittest.TestCase):
         msgs, tools, kw = openai_to_messages({"messages": [PICTURE]})
         with self.assertRaises(ValueError) as e:
             svc.prepare(msgs, tools, kw, 100)
-        self.assertIn("on maya-ik2 reads text only without the image encoder", str(e.exception))
+        self.assertIn("on mantissa-ik2 reads text only without the image encoder", str(e.exception))
         self.assertEqual(eng.prompts, [])
 
     def test_logprobs_and_bias_are_refused(self):   # (an engine whose INFO names neither)
@@ -299,11 +299,11 @@ class Serving(unittest.TestCase):
 
 
 class Defaults(unittest.TestCase):
-    CFG = {"exe": "/opt/maya/build/maya-ik2", "args": ["--model", "/models/Inkling-2-Small-UD-Q3_K_XL-00001-of-00005.gguf",
+    CFG = {"exe": "/opt/mantissa/build/mantissa-ik2", "args": ["--model", "/models/Inkling-2-Small-UD-Q3_K_XL-00001-of-00005.gguf",
                                                        "--max-context", "32768"], "model_name": "inkling-2-small"}
 
     def test_models_own(self):
-        Q = server.maya_quants
+        Q = server.mantissa_quants
         self.assertEqual(Q.family_of(self.CFG), "ik2")
         self.assertEqual(Q.model_defaults(self.CFG), ({"temperature": 1.0, "top_p": 1.0}, "auto"))
 

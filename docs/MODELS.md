@@ -10,7 +10,7 @@ what is special about it. Back to the [README](../README.md).
 ## Qwen4-35B-A3B
 
 **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (Qwen; 35B parameters, 3B active, Apache 2.0) runs on
-the `maya` engine, from unsloth's GGUF as it is: the setup downloads it, checks each file's sha256 and indexes it in
+the `mantissa` engine, from unsloth's GGUF as it is: the setup downloads it, checks each file's sha256 and indexes it in
 place (`tools/iq_pack.py`), so nothing is converted or copied.
 
 | Files | Size | Runs on |
@@ -23,18 +23,18 @@ place (`tools/iq_pack.py`), so nothing is converted or copied.
   requantized to 2 bits). Every draft is checked by the model, so the answer is the same with or without it.
 - **Context:** 16K to 256K; 64K by default. The KV cache is INT8, and past a few percent of the VRAM it streams from
   pinned RAM.
-- **Pictures:** the model's vision tower (`mmproj-F16.gguf`, 0.9 GB), read by `maya-vision` on the GPU only while a
+- **Pictures:** the model's vision tower (`mmproj-F16.gguf`, 0.9 GB), read by `mantissa-vision` on the GPU only while a
   picture is encoded.
 - **Thinking levels:** none, low, high and xhigh.
 - **Measured:** on an RTX 5070 Laptop 8 GB with a Core Ultra 9 285H and 32 GB of RAM, 53-60 tok/s decoded and prompts
   read at about 1000 tok/s.
 
-Set it up with `./maya.sh --setup` (`START-MAYA.bat --setup` on Windows). Its settings: [SETTINGS.md](SETTINGS.md#qwen4-35b-a3b).
+Set it up with `./mantissa.sh --setup` (`START-MANTISSA.bat --setup` on Windows). Its settings: [SETTINGS.md](SETTINGS.md#qwen4-35b-a3b).
 
 ## Inkling 2 Mini
 
 **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (thinkingmachines; a 26B looped MoE,
-Apache 2.0) runs on the `maya-ik2` engine, from [unsloth's GGUFs](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
+Apache 2.0) runs on the `mantissa-ik2` engine, from [unsloth's GGUFs](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
 as they are. Both the original `inkling2` layout and the `inkling2_loop` layout load, and give the same tokens.
 
 | Files | Size | Runs on |
@@ -43,14 +43,14 @@ as they are. Both the original `inkling2` layout and the `inkling2_loop` layout 
 
 The engine picks its settings at load (`IK2_AUTO`), so a model file and a context size are all it needs. The guide,
 with the speeds measured on 8 to 24 GB: [INKLING2-MINI.md](INKLING2-MINI.md). The Windows download in the
-[releases](https://github.com/Rccrd12/maya-ik2/releases/latest) runs it with no build.
+[releases](https://github.com/Rccrd12/mantissa/releases/latest) runs it with no build.
 
 - **Thinking levels:** none, low, medium, high and xhigh.
 
 ## Inkling-2-Small (by hand, for now)
 
 **[Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small)** (thinkingmachines; 594 B, ~17 B active,
-Apache 2.0) runs on the same `maya-ik2` engine, from unsloth's GGUFs as they are - not from the setup yet: a
+Apache 2.0) runs on the same `mantissa-ik2` engine, from unsloth's GGUFs as they are - not from the setup yet: a
 tokenizer folder and a run config by hand, then `serve/server.py` ([INKLING2.md](INKLING2.md) section 6).
 
 | Files | Size | Runs on |

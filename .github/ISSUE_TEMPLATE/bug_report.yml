@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Run `./maya.sh --report` (Windows: `START-MAYA.bat --report`) and attach the `maya-report.txt` it writes. It holds your hardware, your setup and the engine's log lines. Nothing is sent anywhere by itself, and API keys are left out.
+        Run `./mantissa.sh --report` (Windows: `START-MANTISSA.bat --report`) and attach the `mantissa-report.txt` it writes. It holds your hardware, your setup and the engine's log lines. Nothing is sent anywhere by itself, and API keys are left out.
   - type: textarea
     id: happened
     attributes:
@@ -21,8 +21,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: Maya version
-      description: The `VERSION` file in the Maya folder, or Settings > About in the web page.
+      label: Mantissa version
+      description: The `VERSION` file in the Mantissa folder, or Settings > About in the web page.
     validations:
       required: true
   - type: input
@@ -67,16 +67,16 @@ body:
     id: command
     attributes:
       label: The command or config you used
-      description: For example `./maya.sh --setup --context 131072`, or the settings you changed.
+      description: For example `./mantissa.sh --setup --context 131072`, or the settings you changed.
       render: shell
   - type: textarea
     id: report
     attributes:
-      label: maya-report.txt
+      label: mantissa-report.txt
       description: Drag the file here, or paste its text.
   - type: textarea
     id: log
     attributes:
       label: Log
-      description: The engine's log is `maya-<model>.log` in the Maya folder (the report holds its last lines). Attach more of it if the problem is not in those lines.
+      description: The engine's log is `mantissa-<model>.log` in the Mantissa folder (the report holds its last lines). Attach more of it if the problem is not in those lines.
       render: text

@@ -1,11 +1,12 @@
-// include/strata/platform/env_alias.hpp - Maya's settings are MAYA_X; the older STRATA_X still works as a fallback: every
-// STRATA_X in the environment that has no MAYA_X also sets MAYA_X (the name the code reads; MAYA_X wins when both are
+// include/strata/platform/env_alias.hpp - Mantissa's settings are MANTISSA_X; the older STRATA_X still works as a fallback: every
+// STRATA_X in the environment that has no MANTISSA_X also sets MANTISSA_X (the name the code reads; MANTISSA_X wins when both are
 // set) - so a setting works under either name.  Each program calls it first thing in main(); a header that includes this
 // one also runs it once at program start (the inline variable below), for the programs that never call it.
 #pragma once
 
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,13 +30,18 @@ inline void env_aliases() {
 #endif
     if (env == nullptr) return;
     std::vector<std::pair<std::string, std::string>> add;   // (collected first: setting one may move the table)
-    for (char** e = env; *e != nullptr; ++e) {
-        const char* s = *e;
-        const char* eq = std::strchr(s, '=');
-        if (std::strncmp(s, "STRATA_", 7) != 0 || eq == nullptr || eq <= s + 7) continue;
-        const std::string key = "MAYA_" + std::string(s + 7, eq);
-        if (std::getenv(key.c_str()) != nullptr) continue;   // (MAYA_X is set: it counts)
-        add.emplace_back(key, std::string(eq + 1));
+    for (const char* old : {"MAYA_", "STRATA_"}) {           // (MAYA_X first: it wins over STRATA_X)
+        const size_t n = std::strlen(old);
+        for (char** e = env; *e != nullptr; ++e) {
+            const char* s = *e;
+            const char* eq = std::strchr(s, '=');
+            if (std::strncmp(s, old, n) != 0 || eq == nullptr || eq <= s + n) continue;
+            const std::string key = "MANTISSA_" + std::string(s + n, eq);
+            if (std::getenv(key.c_str()) != nullptr) continue;   // (MANTISSA_X is set: it counts)
+            bool taken = false;
+            for (const auto& kv : add) taken = taken || kv.first == key;
+            if (!taken) add.emplace_back(key, std::string(eq + 1));
+        }
     }
     for (const auto& kv : add) {
 #if defined(_WIN32)

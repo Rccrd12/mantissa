@@ -47,19 +47,19 @@ class Counting(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_kept_across_starts_and_per_model(self):
-        a = SV.Ledger(self.path, "maya-qwen4-35b.json", QWEN, "unsloth UD-Q4_K_S")
+        a = SV.Ledger(self.path, "mantissa-qwen4-35b.json", QWEN, "unsloth UD-Q4_K_S")
         a.set_price(QWEN, PRICE)
         a.add(1_000_000, 900_000, 500_000)
         a.add(1_000_000, 0, 0)
         self.assertAlmostEqual(a.summary()["usd"], 1.1 * 0.15 + 0.9 * 0.03 + 0.5 * 0.60, places=6)
-        b = SV.Ledger(self.path, "maya-ik2.json", INK)                              # (another model starts)
+        b = SV.Ledger(self.path, "mantissa-ik2.json", INK)                              # (another model starts)
         self.assertEqual((b.summary()["usd"], b.summary()["start_usd"]), (a.summary()["usd"], 0.0))
         b.set_price(INK, {"input": 1, "cached": 0.1, "output": 2})
         b.add(2_000_000, 1_000_000, 100_000)
         ink = 1 + 0.1 + 0.2
         r = b.report()
         self.assertAlmostEqual(r["usd"], a.summary()["usd"] + ink, places=6)
-        self.assertEqual([m["key"] for m in r["models"]], ["maya-ik2.json", "maya-qwen4-35b.json"])   # (running first)
+        self.assertEqual([m["key"] for m in r["models"]], ["mantissa-ik2.json", "mantissa-qwen4-35b.json"])   # (running first)
         self.assertEqual(r["models"][1]["tokens"], {"input": 1_100_000, "cached": 900_000, "output": 500_000, "requests": 2})
         self.assertAlmostEqual(r["start"]["usd"], ink, places=6)
         self.assertEqual({p["model"] for p in r["prices"]}, {QWEN, INK})
@@ -71,23 +71,23 @@ class Counting(unittest.TestCase):
         self.assertEqual(q.summary(), {"usd": 0.0, "start_usd": 0.0, "priced": False})
 
     def test_reset(self):
-        a = SV.Ledger(self.path, "maya-qwen4-35b.json", QWEN)
+        a = SV.Ledger(self.path, "mantissa-qwen4-35b.json", QWEN)
         a.add(1_000_000, 0, 0)
         a.set_price(QWEN, {"input": 1, "cached": 0.1, "output": 2})
         a.reset()
-        b = SV.Ledger(self.path, "maya-qwen4-35b.json", QWEN)
+        b = SV.Ledger(self.path, "mantissa-qwen4-35b.json", QWEN)
         self.assertEqual(b.summary()["usd"], 0.0)
         self.assertEqual(b.ref["input"], 1.0)                          # (the page's prices stay)
 
     def test_own_prices_count_every_total_again(self):
-        a = SV.Ledger(self.path, "maya-qwen4-35b.json", QWEN)
+        a = SV.Ledger(self.path, "mantissa-qwen4-35b.json", QWEN)
         a.add(1_000_000, 0, 1_000_000)
         self.assertEqual(a.summary()["usd"], 0.0)                     # (no price: tokens only)
         a.set_price(QWEN, PRICE)
         self.assertAlmostEqual(a.summary()["usd"], 0.75, places=6)
         a.set_price(QWEN, {"input": 0.30, "cached": 0.06, "output": 1.20})
         self.assertAlmostEqual(a.summary()["usd"], 1.50, places=6)
-        p = SV.Ledger(self.path, "maya-qwen4-35b.json", QWEN).price_list()[0]   # (kept in the file)
+        p = SV.Ledger(self.path, "mantissa-qwen4-35b.json", QWEN).price_list()[0]   # (kept in the file)
         self.assertEqual((p["custom"], p["input"]), (True, 0.30))
         for bad in ({"input": -1, "cached": 0, "output": 0}, {"input": "1", "cached": 0, "output": 0}, {"input": 1}):
             with self.assertRaises(ValueError, msg=bad):
@@ -102,9 +102,9 @@ class LedgerPath(unittest.TestCase):
         self.assertEqual(SV.ledger_path(Path("/a/b/run.json"), {}), Path("/a/b") / SV.FILE)
 
     def test_env_names_the_file_and_off_keeps_none(self):
-        self.assertEqual(SV.ledger_path(Path("/a/b/run.json"), {"MAYA_SAVINGS_PATH": "/w/s.json"}), Path("/w/s.json"))
+        self.assertEqual(SV.ledger_path(Path("/a/b/run.json"), {"MANTISSA_SAVINGS_PATH": "/w/s.json"}), Path("/w/s.json"))
         for v in ("off", "OFF", "none"):
-            self.assertIsNone(SV.ledger_path(Path("/a/b/run.json"), {"MAYA_SAVINGS_PATH": v}))
+            self.assertIsNone(SV.ledger_path(Path("/a/b/run.json"), {"MANTISSA_SAVINGS_PATH": v}))
 
     def test_a_failed_save_is_logged_once(self):
         import io
@@ -126,7 +126,7 @@ class Page(unittest.TestCase):
         self.svc = Service(MockEngine(tok, "</think>\n\nhello", max_context=32768), tok,
                            ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name=QWEN)
         self.tmp = tempfile.TemporaryDirectory()
-        self.svc.savings = SV.Ledger(Path(self.tmp.name) / SV.FILE, "maya-qwen4-35b.json", QWEN, "unsloth UD-Q4_K_S")
+        self.svc.savings = SV.Ledger(Path(self.tmp.name) / SV.FILE, "mantissa-qwen4-35b.json", QWEN, "unsloth UD-Q4_K_S")
         self.svc.savings.set_price(QWEN, PRICE)
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
@@ -159,7 +159,7 @@ class Page(unittest.TestCase):
         s, m = self.req("GET", "/metrics")
         self.assertEqual((m["savings"]["usd"], m["savings"]["priced"]), (r["usd"], True))
         self.assertIsNone(m["live"]["prompt_reused"])                     # (the Monitor's Context bar: idle now)
-        self.assertTrue(json.loads((Path(self.tmp.name) / SV.FILE).read_text())["models"]["maya-qwen4-35b.json"])
+        self.assertTrue(json.loads((Path(self.tmp.name) / SV.FILE).read_text())["models"]["mantissa-qwen4-35b.json"])
 
     def test_prices_from_the_page(self):
         self.svc.savings.add(1_000_000, 0, 0)

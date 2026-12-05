@@ -1,8 +1,8 @@
-"""tools/test_maya_quants.py - the models' names (maya_quants.py): the model first, then the files - the setup ids
+"""tools/test_mantissa_quants.py - the models' names (mantissa_quants.py): the model first, then the files - the setup ids
 --model takes, the names on screen, each model's own defaults and the config a family is read from.  No GPU, no
 network.
 
-    python -m unittest tools.test_maya_quants -v
+    python -m unittest tools.test_mantissa_quants -v
 """
 from pathlib import Path
 import subprocess
@@ -11,13 +11,13 @@ from types import SimpleNamespace
 import unittest
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
-import maya  # noqa: E402
-import maya_quants as Q  # noqa: E402
+import mantissa  # noqa: E402
+import mantissa_quants as Q  # noqa: E402
 
-QWEN_CFG = {"exe": "/m/build/maya", "args": ["--pack", "/m/Qwen4-35B-A3B-UD-Q4_K_S/pack"],
+QWEN_CFG = {"exe": "/m/build/mantissa", "args": ["--pack", "/m/Qwen4-35B-A3B-UD-Q4_K_S/pack"],
             "model_name": "qwen4-35b-a3b",
             "installer": {"family": "qwen", "quant": "Qwen4-35B-A3B-UD-Q4_K_S", "qwen_quant": "qwen4-35b"}}
-IK2_CFG = {"exe": "/m/build/maya-ik2", "args": ["--model", "/m/Inkling-2/Inkling-2-UD-Q4_K_XL.gguf"],
+IK2_CFG = {"exe": "/m/build/mantissa-ik2", "args": ["--model", "/m/Inkling-2/Inkling-2-UD-Q4_K_XL.gguf"],
            "installer": {"family": "ik2", "quant": "UD-Q4_K_XL"}}
 
 
@@ -37,8 +37,8 @@ class ModelDefaults(unittest.TestCase):
         self.assertEqual(Q.MODEL_DEFAULTS["ik2"], ({"temperature": 1.0, "top_p": 1.0}, "auto"))
 
     def test_by_the_configs_model(self):
-        for cfg, fam in ((QWEN_CFG, "qwen"), (IK2_CFG, "ik2"), ({"exe": "/b/maya-ik2", "args": []}, "ik2"),
-                         ({"exe": "/b/maya", "args": ["--pack", "/p"]}, "qwen")):
+        for cfg, fam in ((QWEN_CFG, "qwen"), (IK2_CFG, "ik2"), ({"exe": "/b/mantissa-ik2", "args": []}, "ik2"),
+                         ({"exe": "/b/mantissa", "args": ["--pack", "/p"]}, "qwen")):
             s, e = Q.model_defaults(cfg)
             self.assertEqual((s, e), Q.MODEL_DEFAULTS[fam], fam)
             s["temperature"] = 0                                           # (a copy: the table stays)
@@ -62,8 +62,8 @@ class Names(unittest.TestCase):
     def test_config_labels_and_names(self):
         self.assertEqual(Q.config_label(QWEN_CFG), "Qwen4-35B-A3B · unsloth UD-Q4_K_S")
         self.assertEqual(Q.config_label(IK2_CFG), "Inkling-2 · UD-Q4_K_XL")
-        self.assertIsNone(Q.config_label({"exe": "/b/maya", "args": []}))          # (hand-written: no label)
-        self.assertEqual(Q.config_stem("qwen", Q.QWEN4), "maya-qwen4-35b")
+        self.assertIsNone(Q.config_label({"exe": "/b/mantissa", "args": []}))          # (hand-written: no label)
+        self.assertEqual(Q.config_stem("qwen", Q.QWEN4), "mantissa-qwen4-35b")
         self.assertEqual((Q.family_of(QWEN_CFG), Q.family_of(IK2_CFG)), ("qwen", "ik2"))
 
 
@@ -72,7 +72,7 @@ class ModelOption(unittest.TestCase):
 
     def run_opt(self, **kw):
         a = args(**kw)
-        return maya.model_option(a), a
+        return mantissa.model_option(a), a
 
     def test_ids(self):
         for i in Q.QWEN4_IDS:
@@ -92,8 +92,8 @@ class ModelOption(unittest.TestCase):
 
     def test_command_line(self):
         """The parser takes any name (no fixed choices) and refuses an unknown one with the list."""
-        r = subprocess.run([sys.executable, str(Path(maya.__file__)), "--model", "no-such-model-zz", "--check"],
-                           capture_output=True, text=True, timeout=120, env=dict(maya.os.environ, MAYA_SH="1"))
+        r = subprocess.run([sys.executable, str(Path(mantissa.__file__)), "--model", "no-such-model-zz", "--check"],
+                           capture_output=True, text=True, timeout=120, env=dict(mantissa.os.environ, MANTISSA_SH="1"))
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("not a model this setup knows", r.stderr)
 
