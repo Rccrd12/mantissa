@@ -2389,7 +2389,7 @@ int main(int argc, char** argv) {
         int64_t slots = ((int64_t) free_b - reserve) / (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         // A serve on a small card (8 GB): with borrowing the cache is meant to lend the prompt path its buffers, but
-        // a cache of few slots cannot (lend_slots + 128 slots), and the prompt path then allocates them on top - after
+        // a cache of few slots cannot (lend_slots + the slots it keeps, lend_keep), and the prompt path then allocates them on top - after
         // the cache took everything above the reserve.  Together with the verify window, that left ~100 MiB free, and
         // what a first request creates later (cuBLAS state, window graphs: ~100 MiB measured) ran the card out of
         // memory - "verify arena does not fit", cuBLAS status 14, "round capture".  So when the buffers will be the
@@ -2400,13 +2400,14 @@ int main(int argc, char** argv) {
             const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
             auto k_for = [&](int64_t c) { return ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, c) + blob - 1) / blob; };
             auto can_lend = [&](int64_t sl) {
+                const int64_t keep = std::min<int64_t>(128, std::max<int64_t>(16, sl / 8));   // (as lend_keep below)
                 if (o.prefill_auto) {
-                    for (const int64_t c : {8192, 6144, 4096, 3072, 2048, 1024, 512, 256})
-                        if (k_for(c) + 128 <= sl && k_for(c) * 100 <= 85 * sl) return true;
+                    for (const int64_t c : {8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256})
+                        if (k_for(c) + keep <= sl && k_for(c) * 100 <= 85 * sl) return true;
                     return false;
                 }
                 for (int64_t c = o.prefill_chunk; c >= 256; c /= 2)
-                    if (k_for(c) + 128 <= sl) return true;
+                    if (k_for(c) + keep <= sl) return true;
                 return false;
             };
             if (!can_lend(slots)) {
@@ -3485,8 +3486,13 @@ int main(int argc, char** argv) {
     // lent slot's expert is streamed during the prompt and refilled after it; measured on a 12 GB card, 32K Q2_0
     // prompt: 4096 791 tok/s, 6144 878, 8192 973 with 69% of the slots lent).  A request lends only what its own
     // prompt needs (Prefill::relayout), so a big chunk costs short prompts nothing.  0 = none fits.
+    // The slots a lending prompt path leaves the cache (the experts it reads there without streaming them): 128, or an
+    // eighth of a small cache - on a 6 GB card (318 slots, 3% of the experts) keeping 128 held the chunk at 512 and the
+    // prompt at ~500 tok/s against ~1,150 on 8 GB, though those few experts save little: at 512 every other expert
+    // streams in four times as often as at 2048.
+    const auto lend_keep = [&]() -> int64_t { return std::min<int64_t>(128, std::max<int64_t>(16, xcache.slots() / 8)); };
     auto plan_lend = [&](int64_t& chunk) -> int64_t {
-        static constexpr int64_t kAutoChunks[] = {8192, 6144, 4096, 3072, 2048, 1024, 512, 256};
+        static constexpr int64_t kAutoChunks[] = {8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256};
         // at 8192-token chunks nearly every expert streams anyway, so a lent slot costs little: 90% when the
         // copies are DMA from pinned RAM (Q2_0 8192 + a 384-slot ring: 1283 tok/s), 85% when host copies are the
         // limit (lending more only streams more through them).  MANTISSA_PREFILL_LEND_PCT overrides (tuning).
@@ -3499,13 +3505,13 @@ int main(int argc, char** argv) {
         if (o.prefill_auto) {
             for (const int64_t c : kAutoChunks) {
                 const int64_t k = slots_for(c);
-                if (k + 128 <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots()) { chunk = c; return k; }
+                if (k + lend_keep() <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots()) { chunk = c; return k; }
             }
             return 0;
         }
         for (int64_t c = chunk; c >= 256; c /= 2) {
             const int64_t k = slots_for(c);
-            if (k + 128 <= xcache.slots()) { chunk = c; return k; }
+            if (k + lend_keep() <= xcache.slots()) { chunk = c; return k; }
         }
         return 0;
     };
@@ -5280,7 +5286,7 @@ int main(int argc, char** argv) {
             if (k > 0 && request_sized < chunk) {                     // no bigger than this prompt segment needs
                 chunk = request_sized;
                 k = lend_slots(chunk);
-                if (k + 128 > xcache.slots()) k = 0;
+                if (k + lend_keep() > xcache.slots()) k = 0;
                 if (!o.prefill_auto) o.prefill_chunk = chunk;
             }
             if (o.prefill_auto) {
