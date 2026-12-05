@@ -112,9 +112,24 @@ QWEN4_KV_Q4_VRAM = 0.12
 # expert pool faulting, and decoded 46.7 against 42.7 tok/s (medians of 3 interleaved pairs); images unchanged)
 QWEN4_ARGS = ["--ple-io", "direct", "--ple-inflight", "256", "--experts-from-gguf", "auto", "--vram-reserve-mib", "1200",
               "--adapt-every", "1", "--adapt-swaps", "24", "--cuda-loading", "lazy"]
-# unsloth's GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key
-QWEN_UNSLOTH = {QWEN4: (QWEN4_DIR, QWEN4_MANIFEST, QWEN4_MODEL_NAME)}
-QWEN_QUANTS = (QWEN4,)
+# unsloth's GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key, smallest first:
+# UD-Q4_K_S (QWEN4, the setup's own before the others) and the other Q3 and Q4 quants of the same model
+# (mantissa_quants.QWEN4_QUANTS), each in tools/qwen/download_qwen4_35b_<quant>.json.  All are served under the same
+# name; their second shard, the n-gram table, is the same file in all of them (one sha256: linked, not downloaded again).
+QWEN_UNSLOTH = {key: (f"Qwen4-35B-A3B-{quant}",
+                      QWEN4_MANIFEST if key == QWEN4 else
+                      ROOT / "tools" / "qwen" / f"download_qwen4_35b_{quant[3:].lower()}.json", QWEN4_MODEL_NAME)
+                for key, quant in Q.QWEN4_QUANTS.items()}
+QWEN_QUANTS = tuple(QWEN_UNSLOTH)
+# the RAM the PC keeps besides the experts (the system, the engine's dense weights and buffers, the KV cache it streams,
+# the programs open): the setup recommends the largest quant whose experts fit the RAM less this - on 32 GB (31.6 GiB)
+# UD-Q4_K_S, the one measured there (18 GiB of experts; the RAM left at 120K of context was ~0.1 GB)
+QWEN4_RAM_HEADROOM_GIB = 13.0
+# the experts a GPU caches in VRAM are not kept in RAM: the VRAM less the engine's own ~3.3 GiB (dense weights, KV,
+# buffers) and a reserve for the desktop (0.9 GiB up to 7 GiB of VRAM, 1.2 above). The headroom above was measured
+# on an 8 GB GPU, so the recommendation credits only the cache beyond that GPU's (QWEN4_REF_VRAM_GIB)
+QWEN4_ENGINE_VRAM_GIB = 3.3
+QWEN4_REF_VRAM_GIB = 8.0
 QWEN_SHOWN = Q.SHOWN["qwen"]
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
@@ -1878,6 +1893,7 @@ def qwen_entry(quant: str = QWEN4) -> dict:
             "download_gb": sum(v[0] for v in man["files"].values()) / 1e9,
             "ngram_gb": man["files"][man["ngram"]][0] / 1e9,
             "memory_gb": float(man.get("memory_gb") or 47),
+            "experts_gib": float(man.get("experts_gib") or 0) or None,
             "contexts": man.get("contexts"), "vision": man.get("vision")}
 
 
@@ -1959,6 +1975,19 @@ def qwen_places(models: Path, rel: str) -> list:
     return [x / rel for x in dirs]
 
 
+def qwen_same_file(sha: str, name: str) -> list:
+    """The names a published file has in any of the Qwen downloads (the same sha256): `name` first.  The n-gram shard
+    is one file under eight names (Qwen4-35B-A3B-UD-<quant>-00002-of-00002.gguf)."""
+    names = [name]
+    for key in QWEN_UNSLOTH:
+        try:
+            man = read_json(QWEN_UNSLOTH[key][1])
+        except (OSError, ValueError):
+            continue
+        names += [n for n, v in (man.get("files") or {}).items() if len(v) > 1 and v[1] == sha and n not in names]
+    return names
+
+
 def qwen_model_step(a, d: Path, quant: str = QWEN4, models: Path | None = None) -> list | None:
     """The model's files in d (downloaded when they are not there, then checked against their published sha256): [the
     GGUF, or unsloth's shards and MTP head - the first shard first], or None when nothing was downloaded.  A file
@@ -1968,7 +1997,8 @@ def qwen_model_step(a, d: Path, quant: str = QWEN4, models: Path | None = None) 
     files = [d / n for n in m["files"]]
     for f in files:
         if file_incomplete(m, f) and models is not None:
-            link_published(f, m["files"][f.name], m["sha256"][f.name], qwen_places(models, f.name))
+            link_published(f, m["files"][f.name], m["sha256"][f.name],
+                           [p for n in qwen_same_file(m["sha256"][f.name], f.name) for p in qwen_places(models, n)])
     missing = [f for f in files if file_incomplete(m, f)]
     if missing and not offer_download(a, Q.shown("qwen", quant, m["download_gb"]), d, files, m):
         return None
@@ -2012,8 +2042,7 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
     if not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools and \
             all((pack / f).exists() for f in need) and pack_stale(pack, files) is None:
         ok(f"pack already built: {pack}")
-        if quant == QWEN4:
-            qwen4_draft_vocab(pack, files[0], env=dict(os.environ, MANTISSA_GGUF_PY=str(llama / "gguf-py")))
+        qwen4_draft_vocab(pack, files[0], env=dict(os.environ, MANTISSA_GGUF_PY=str(llama / "gguf-py")))
         return pack
     if not os.access(d, os.W_OK):
         fail(f"{d} is not writable: the pack is written next to the GGUF file")
@@ -2241,26 +2270,73 @@ def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path,
     return {"exe": str(VEXE), "mmproj": str(files[0]), "model": str(gguf), "gpu": True}
 
 
-def choose_qwen_quant(a, prev: dict) -> str:
-    """Which Qwen files: --qwen-quant (or a --model id that names them), else Qwen4-35B-A3B's - the one listed."""
-    return getattr(a, "qwen_quant", None) or QWEN4
+def qwen4_cache_gib(vram_gib: float) -> float:
+    """GiB of experts a GPU with this VRAM caches (the VRAM less QWEN4_ENGINE_VRAM_GIB and the desktop's reserve)."""
+    return max(0.0, vram_gib - QWEN4_ENGINE_VRAM_GIB - (0.9 if vram_gib <= 7 else 1.2))
+
+
+def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB) -> str:
+    """The largest of unsloth's quants whose experts, less those the GPU caches beyond an 8 GB one's, fit this RAM
+    with QWEN4_RAM_HEADROOM_GIB to spare (8 GB + 32 GB: UD-Q4_K_S; 16 GB + 32 GB: UD-Q4_K_XL; 6 GB + 32 GB:
+    UD-IQ4_XS; 8 GB + 24 GB: none fits - the smallest, UD-IQ3_XXS)."""
+    room = ram_gib - QWEN4_RAM_HEADROOM_GIB + qwen4_cache_gib(vram_gib) - qwen4_cache_gib(QWEN4_REF_VRAM_GIB)
+    best = QWEN_QUANTS[0]
+    for key in QWEN_QUANTS:
+        try:
+            gib = qwen_entry(key).get("experts_gib")
+        except (SystemExit, OSError, KeyError, ValueError):
+            continue
+        if gib and gib <= room:
+            best = key
+    return best
+
+
+def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: float = QWEN4_REF_VRAM_GIB) -> str:
+    """Which Qwen files: --qwen-quant (or a --model id that names them); else asked - unsloth's Q3 and Q4 quants of
+    Qwen4-35B-A3B, the one this PC's RAM and VRAM fit best recommended (recommended_qwen_quant), the setup's before the
+    default; --yes: the recommended one on a first setup, else the same as before."""
+    given = getattr(a, "qwen_quant", None)
+    if given:
+        return given
+    before = str((prev.get("installer") or {}).get("qwen_quant") or "").lower()
+    if ram_gib is None:
+        return before if before in QWEN_UNSLOTH else QWEN4
+    rec = recommended_qwen_quant(ram_gib, vram_gib)
+    keys, options = [], []
+    for key in QWEN_QUANTS:
+        try:
+            m = qwen_entry(key)
+        except (SystemExit, OSError, KeyError, ValueError):
+            continue
+        keys.append(key)
+        note = "recommended for this PC" if key == rec else ("set up now" if key == before else None)
+        gib = f"{m['experts_gib']:.1f} GiB of experts in RAM" if m.get("experts_gib") else ""
+        options.append((f"{Q.OTHERS[('qwen', key)].split()[-1]}  {m['download_gb']:.1f} GB", note,
+                        f"{gib}; " + str(read_json(QWEN_UNSLOTH[key][1]).get("about") or "")))
+    if not keys:
+        return QWEN4
+    default = keys.index(before) if before in keys else keys.index(rec) if rec in keys else 0
+    pick = choose("Which quant?", ["unsloth's GGUFs of Qwen4-35B-A3B: the smaller, the less RAM its experts take and "
+                                   "the faster on a small GPU;", f"the larger, the closer to the full model. This PC: "
+                                   f"{ram_gib:.0f} GiB of RAM, {vram_gib:.0f} GB of VRAM."], options, default, a.yes)
+    return keys[pick]
 
 
 def set_up_qwen(a, prev: dict) -> Path | None:
     """Qwen4-35B-A3B's steps 1-8: the PC (NVIDIA from V100), the context, the engine (build/mantissa), the files (pinned,
     sha256-checked), the pack and the MTP drafter, the config; then the drafter measured."""
     inst = prev.get("installer") or {}
-    quant = choose_qwen_quant(a, prev)
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    m = qwen_entry(quant)
     pc = check_pc(a)                                   # 1
     total, _ = mem_gb()
     vram = sum(g["vram_gb"] for g in pc["gpus"])
+    step(2, "your choices")                            # 2
+    quant = choose_qwen_quant(a, prev, total, vram)
+    m = qwen_entry(quant)
     if vram + total < m["memory_gb"]:
         warn(f"{vram:.0f} GB of VRAM and {total:.0f} GB of RAM: below the ~{m['memory_gb']:.0f} GB that hold all of its "
              "experts - the engine reads the others from the SSD when they are routed (slower)")
-    step(2, "your choices")                            # 2
     ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - unsloth's GGUF of Qwen4-35B-A3B "
        "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)")
     rec = QWEN4_DEFAULT_CONTEXT
@@ -2316,7 +2392,7 @@ def model_option(a) -> str | None:
         return None
     hit = Q.resolve(a.model)
     if hit is None:
-        return f"--model {a.model}: not a model this setup knows - " + ", ".join(Q.QWEN4_IDS[:2])
+        return f"--model {a.model}: not a model this setup knows - " + ", ".join(QWEN_QUANTS)
     _family, key = hit
     given = getattr(a, "qwen_quant", None)
     if key is not None and given and given != key:
@@ -2349,8 +2425,10 @@ def main() -> int:
     ap.add_argument("--model", metavar="MODEL",
                     help=f"which model (default: {QWEN4}): " + ", ".join(Q.QWEN4_IDS[:2]))
     ap.add_argument("--qwen-quant", choices=list(QWEN_QUANTS),
-                    help=f"Qwen's files: {QWEN4} = Qwen4-35B-A3B in unsloth's UD-Q4_K_S GGUF (~34 GB; one 8 GB GPU "
-                         "and 32 GB of RAM; the same as --model qwen4-35b)")
+                    help=f"Qwen's files: one of unsloth's Q3 / Q4 GGUFs of Qwen4-35B-A3B - {QWEN4} = UD-Q4_K_S (~34 GB; "
+                         "one 8 GB GPU and 32 GB of RAM), qwen4-35b-iq3_xxs = UD-IQ3_XXS (~29 GB, the least RAM) ... "
+                         "qwen4-35b-q4_k_xl = UD-Q4_K_XL (~36 GB); the same as --model <key>.  Not given: asked, the "
+                         "one this PC's RAM fits recommended")
     ap.add_argument("--model-dir", help="use the model's files you already have: their folder; it must be writable - "
                                         "the pack is written inside it")
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "

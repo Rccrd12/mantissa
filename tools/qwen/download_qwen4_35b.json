@@ -9,6 +9,7 @@
  "license": "Apache License 2.0 (Qwen/Qwen4-35B-A3B's card)",
  "about": "IQ4_XS / Q4_K experts (gate/up) and Q5_K (down), 35B parameters, 8 of 256 experts a token",
  "memory_gb": 23,
+ "experts_gib": 18.0,
  "files": {
   "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf": [
    22655508576,
