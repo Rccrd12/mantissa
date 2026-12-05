@@ -126,15 +126,30 @@ export function Seg({options, value, onChange, label, cls = ""}) {
     ${options.map((o) => html`<button type="button" role="radio" aria-checked=${String(o.id === value)} title=${o.title}
       tabIndex=${o.id === value || (none && o === options[0]) ? 0 : -1} onClick=${() => onChange(o.id)}>${o.label}</button>`)}</div>`;
 }
-// the Context size slider (Settings > Chat defaults, and each model's Engine settings on the Models page): one stop per size in
-// `stops` (server.js' ctxStopsIn), the size picked and "now" when it is the one the model has, the range's ends, and
-// `hint` (server.js' ctxHint) under it.  `label`: the name beside the size (empty where the row around it names it).
-export const CtxSlider = ({id, label = "Context size", value, now, stops, disabled, hint, onChange}) => html`<div class="ctx-slider">
-  <label for=${id} class="set-split"><span>${label}</span><b class="num">${ctxfmt(value)} tokens${value === now ? " · now" : ""}</b></label>
-  <input id=${id} type="range" class="range" min="0" max=${stops.length - 1} step="1" disabled=${disabled} aria-label="Context size"
-    aria-valuetext=${`${ctxfmt(value)} tokens`} value=${Math.max(0, stops.indexOf(value))} onInput=${(ev) => onChange(stops[+ev.target.value])}/>
-  <span class="set-split set-split--muted"><span>${ctxfmt(stops[0])}</span><span>${ctxfmt(stops[stops.length - 1])}</span></span>
-  ${hint ? html`<span class="set-row__sub">${hint}</span>` : null}</div>`;
+// the Context size slider (Settings > Chat defaults, and each model's Engine settings on the Models page): one stop per size
+// in `stops` (server.js' ctxStopsIn), each with a tick and its size under the track (the size running now in the ink, its
+// tick coral; with many stops on a narrow slider, every other name and those beside the ends, the size now and the size
+// picked give way), the
+// size picked in large figures on the right, "now" when it is the one the model has.  `label`: the name beside it (empty
+// where the row around it names it), `sub` a line under the name; `hint` (server.js' ctxHint) under the track - a measured
+// cost ("≈ 2.1 GB of GPU memory ...") as a chip.  The track is filled to the thumb (--p, settings.css' .set-range).
+export function CtxSlider({id, label = "Context size", sub, value, now, stops, disabled, hint, onChange}) {
+  const n = stops.length, i = Math.max(0, stops.indexOf(value)), at = (j) => (n > 1 ? j / (n - 1) : 0);
+  const keep = [0, n - 1, stops.indexOf(now), i], near = (j) => keep.some((k) => k >= 0 && Math.abs(k - j) === 1);
+  const minor = (s, j) => n > 6 && !keep.includes(j) && (j % 2 === 1 || near(j));
+  return html`<div class=${`ctx-slider${label ? "" : " ctx-slider--bare"}`}>
+  <div class="ctx-slider__top"><span class="ctx-slider__text">
+      ${label ? html`<label for=${id} class="ctx-slider__label">${label}</label>` : null}
+      ${sub ? html`<span class="ctx-slider__sub">${sub}</span>` : null}</span>
+    <span class="ctx-slider__big" aria-hidden="true"><b class="num">${ctxfmt(value)}</b><span>tokens${value === now ? " · now" : ""}</span></span></div>
+  <span class="ctx-slider__rail">
+    <input id=${id} type="range" class="range set-range" min="0" max=${n - 1} step="1" disabled=${disabled} aria-label="Context size"
+      aria-valuetext=${`${ctxfmt(value)} tokens`} value=${i} style=${`--p:${at(i)}`} onInput=${(ev) => onChange(stops[+ev.target.value])}/>
+    <span class="ctx-slider__stops" aria-hidden="true">${stops.map((s, j) => html`<span style=${`--at:${at(j)}`}
+      class=${`ctx-slider__stop${s === now ? " is-now" : ""}${s === value ? " is-on" : ""}${minor(s, j) ? " is-minor" : ""}`}>${ctxfmt(s)}</span>`)}</span></span>
+  ${hint ? (/^≈/.test(hint) ? html`<span class="ctx-slider__chip"><${Icon} name=${/ RAM /.test(hint) ? "memory" : "gpu"} sm/>${hint}</span>`
+                            : html`<span class="ctx-slider__hint">${hint}</span>`) : null}</div>`;
+}
 
 // ------------------------------------------------------------------ the dialog (confirmations, a text to type, the preview)
 function focusables(root) {
