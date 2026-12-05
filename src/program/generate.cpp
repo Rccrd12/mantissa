@@ -5952,7 +5952,11 @@ int main(int argc, char** argv) {
             drive.d.layers = 0;
             drive.d.experts = 0;
             drive.d.failed = false;
-            apply_pending(false);
+            // the tier's swaps join at the top of the round after the one that queued them, waiting for their copies
+            // if need be: a query here admitted them a round late whenever the copies had not landed yet (with the
+            // drafter's block running beside them they often had not), the VRAM / CPU split then depended on timing
+            // and greedy output forked from run to run (round 7)
+            apply_pending(true);
             const unsigned long long fr0 = fault_trace_on() ? fault_count() : 0;
             if (fault_trace_on() && fr_prev != 0) faults_other += fr0 - fr_prev;
             if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
