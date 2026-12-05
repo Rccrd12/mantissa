@@ -29,6 +29,16 @@ PROMPTS = {
     "math": "Solve step by step: a train leaves at 9:40 at 84 km/h, a second train leaves the same station at 10:15 "
             "at 112 km/h on the same track. When and how far from the station does the second catch the first? "
             "Show every calculation.",
+    "async": "Write a complete, production-ready Python implementation of an asynchronous LRU cache with per-key TTL "
+             "expiration, thread/task safety using asyncio.Lock, optional max memory size limit in bytes, hit/miss "
+             "statistics tracking, and a decorator wrapper @async_lru_cache(maxsize=128, ttl=60.0).\n\nRequirements:\n"
+             "1. Support both sync and async eviction callbacks when an item expires or is evicted due to capacity.\n"
+             "2. Prevent cache stampede (thundering herd) so that concurrent awaits for the same missing key only compute "
+             "the value once and share the result or exception.\n"
+             "3. Include a clean background cleanup task that can be started and stopped via an async context manager "
+             "(__aenter__ / __aexit__).\n"
+             "4. Add full type annotations, docstrings, and a self-contained unittest / asyncio test suite at the bottom "
+             "covering expiration, LRU order, stampede prevention, and memory limits.",
     "chat": "I am planning a weekend in Florence in March with a friend who does not like museums. "
             "What would you suggest we do, eat and see? Keep it friendly and practical.",
 }
