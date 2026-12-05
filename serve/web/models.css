@@ -17,7 +17,11 @@
 .mdl-add__cmd .icon-btn:hover { background: rgba(255, 255, 255, .08); color: var(--st-code-ink); }
 
 /* the grid: a header line, then a row a model (or a download), each cell in its column */
-.mdl-grid { --mdl-cols: minmax(0, 1fr) 76px 68px 64px 56px 72px 290px; gap: 0; padding: 4px 0 8px; overflow: hidden; }
+.mdl-grid { --mdl-cols: minmax(0, 1fr) 76px 68px 64px 56px 72px 290px; gap: 0; padding: 4px 0 8px; overflow: hidden;
+            container: mdl / inline-size; }
+/* (by the sheet's own width, not the window's: with the sidebar open a 1024 window left the names no room) - narrower,
+   the last use goes and the actions' column shrinks; narrower still, a row is stacked as on a phone (below) */
+@container mdl (max-width: 1000px) { .mdl-head, .mdl-row__line { --mdl-cols: minmax(0, 1fr) 76px 68px 64px 56px 72px 170px; } .mdl-used { display: none; } }
 .mdl-head, .mdl-row__line { display: grid; grid-template-columns: var(--mdl-cols); align-items: center; gap: 12px; padding: 0 20px; }
 .mdl-head { height: 40px; border-bottom: 1px solid var(--st-hair); font-size: var(--st-fs-xs); font-weight: 600; color: var(--st-ink-muted); }
 .mdl-head > span:first-child { font-size: var(--st-fs-sm); font-weight: 700; color: var(--st-ink-soft); }
@@ -221,18 +225,8 @@
 .mdl-files__cap { margin-bottom: -6px; font-size: var(--st-fs-xs); font-weight: 600; letter-spacing: .02em; color: var(--st-ink-muted); }
 .mdl-del .mdl-files { max-height: 220px; overflow-y: auto; }
 
-@media (max-width: 767px) {
-  .dialog-scrim.mdl-sheet-scrim { padding: 0; }
-  .dialog.mdl-sheet { width: 100%; height: 100%; max-height: none; border-radius: 0; }
-  .mdl-sheet__head { min-height: 56px; padding-left: 16px; }
-  .mdl-sheet__tabs { padding: 0 12px; }
-  .mdl-sheet__tabs button { flex: 1; height: 44px; justify-content: center; }
-  .mdl-sheet__body { padding: 0 16px; }
-  .mdl-sheet .mdl-edit__foot { margin: 12px -16px 0; padding: 10px 16px calc(12px + env(safe-area-inset-bottom)); }
-  .mdl-sheet .mdl-edit__foot .btn { height: 44px; }
-  .mdl-sheet .mdl-edit__foot .mdl-grow { flex-basis: 100%; height: 0; }   /* (Cancel and Save on a row of their own) */
-  .mdl-sheet .mdl-edit__foot .btn--secondary, .mdl-sheet .mdl-edit__foot .btn--primary { flex: 1; }
-  /* a phone: a row is its name and state over its settings, each with its label */
+/* a narrow sheet (a phone, a small window with the sidebar): a row is its name and state over its settings, each with its label */
+@container mdl (max-width: 760px) {
   .mdl-head > span:not(:first-child) { display: none; }
   .mdl-head { display: flex; padding: 0 16px; }
   .mdl-row__line { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; padding: 12px 16px; }
@@ -254,8 +248,26 @@
   .mdl-open { padding: 0 16px 14px; }
   .mdl-live { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; }
   .mdl-live .mn { font-size: 19px; }
-  .mdl-acts .btn { height: 36px; }
   .mdl-acts__file { flex-basis: 100%; margin-left: 10px; text-align: left; }
+}
+/* (a phone: Switch to this and its ⋯ under the settings - beside the name, its column squeezed the button over the name) */
+@container mdl (max-width: 480px) {
+  .mdl-row:not(.mdl-row--dl):not(.is-running) .mdl-row__main { grid-column: 1 / -1; }
+  .mdl-row:not(.mdl-row--dl):not(.is-running) .mdl-row__state { grid-column: 1 / -1; grid-row: 3; margin-top: 4px; }
+}
+
+@media (max-width: 767px) {
+  .mdl-acts .btn { height: 36px; }
+  .dialog-scrim.mdl-sheet-scrim { padding: 0; }
+  .dialog.mdl-sheet { width: 100%; height: 100%; max-height: none; border-radius: 0; }
+  .mdl-sheet__head { min-height: 56px; padding-left: 16px; }
+  .mdl-sheet__tabs { padding: 0 12px; }
+  .mdl-sheet__tabs button { flex: 1; height: 44px; justify-content: center; }
+  .mdl-sheet__body { padding: 0 16px; }
+  .mdl-sheet .mdl-edit__foot { margin: 12px -16px 0; padding: 10px 16px calc(12px + env(safe-area-inset-bottom)); }
+  .mdl-sheet .mdl-edit__foot .btn { height: 44px; }
+  .mdl-sheet .mdl-edit__foot .mdl-grow { flex-basis: 100%; height: 0; }   /* (Cancel and Save on a row of their own) */
+  .mdl-sheet .mdl-edit__foot .btn--secondary, .mdl-sheet .mdl-edit__foot .btn--primary { flex: 1; }
   .mdl-left__head { padding: 10px 14px 10px 16px; }
   .mdl-left__t { flex-direction: column; gap: 0; }
   .mdl-left__sum { font-size: var(--st-fs-sm); }
