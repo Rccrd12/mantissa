@@ -1436,8 +1436,8 @@ if (w_down[h]->kind != WeightKind::Bf16InF32 || w_up[h]->kind != WeightKind::Bf1
             return false;
         }
         if (q8 && !fused) {
-            err = v.name(pre[h]) + "{down,up,inject} are Q8_0 (MANTISSA_HC_NATIVE=1), which only the fused hyper-connection "
-                  "read takes - unset MANTISSA_HC_NATIVE for this mode";
+            err = v.name(pre[h]) + "{down,up,inject} are Q8_0 (MANTISSA_HC_NATIVE), which only the fused hyper-connection "
+                  "read takes - set MANTISSA_HC_NATIVE=0 for this mode";
             return false;
         }
     }

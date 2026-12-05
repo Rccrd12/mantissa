@@ -2,6 +2,7 @@
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/platform/env_switch.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -14,22 +15,25 @@
 
 namespace strata::core {
 namespace {
-// MANTISSA_HC_NATIVE=1: the hyper-connection weights (hc_{attn,ffn}_{down,up,inject}) are served from the GGUF's
-// own Q8_0 blocks instead of the pack's BF16 copy (`iq_pack.py --compat-bf16` widens them from Q8_0): 1.06 bytes per
+// MANTISSA_HC_NATIVE (on by default): the hyper-connection weights (hc_{attn,ffn}_{down,up,inject}) are served
+// from the GGUF's own Q8_0 blocks instead of the pack's BF16 copy (`iq_pack.py --compat-bf16` widens them from Q8_0): 1.06 bytes per
 // weight instead of 2 (~320 MB less VRAM and dense traffic per token on Qwen4 35B-A3B), and the file's exact values.
 // Read by the fused hyper-connection kernels (fused_gr.cu, WQ8) and, for prompts, dequantized to BF16 per chunk.
-// Opt-in until the field tests have compared it with the BF16 copy.
+// On by default since the field tests (8 GB: +5-6 tok/s decode and 1354 expert slots instead of 1187; 6 GB: more
+// prompt speed too). MANTISSA_HC_NATIVE=0 keeps the BF16 copy. The program turns it off (native_dense_set_hc) for
+// the modes without the fused read (--gpu-stages, layer dumps, stage timing), which only take BF16 weights.
 bool is_hc_weight(const std::string& name) {
     return name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_attn_up.weight") ||
            name.ends_with(".hc_attn_inject.weight") || name.ends_with(".hc_ffn_down.weight") ||
            name.ends_with(".hc_ffn_up.weight") || name.ends_with(".hc_ffn_inject.weight");
 }
+bool g_hc_allowed = true;
 bool hc_native_enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("MANTISSA_HC_NATIVE");
-        return e != nullptr && e[0] == '1';
+    static const bool env_on = [] {
+        const char* e = std::getenv("MANTISSA_HC_NATIVE");   // unset: on; 0/false/off/no: off
+        return e == nullptr || strata::platform::env_switch_value(e);
     }();
-    return on;
+    return env_on && g_hc_allowed;
 }
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
@@ -71,6 +75,8 @@ struct Pending {
 constexpr uint64_t kHcAlign = 256;
 uint64_t hc_aligned(uint64_t b) { return (b + kHcAlign - 1) / kHcAlign * kHcAlign; }
 }
+
+void native_dense_set_hc(bool allowed) { g_hc_allowed = allowed; }
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {

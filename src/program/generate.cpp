@@ -1686,6 +1686,11 @@ int main(int argc, char** argv) {
     }
     // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
     // to the expert cache with --native).  `--keep-canonical` loads both, as before.
+    // The fused hyper-connection read (Plan v0.3 P3): the per-stage and dump measurements need the unfused layout
+    // of R, so they keep the old kernels - and then the hc weights stay in their BF16 form (native_dense.hpp).
+    const bool fused_gr = o.gr_native_mmvf && !o.no_fused_gr && !o.gpu_stages && o.dump_layers.empty() &&
+                          o.dump_halves.empty() && !o.stage_timing;
+    strata::core::native_dense_set_hc(fused_gr);
     std::set<std::string> skip;
     if (!o.keep_canonical) {
         if (!o.native_dense_gguf.empty() &&
@@ -1736,8 +1741,7 @@ int main(int argc, char** argv) {
     strata::core::layer_set_publish_kernel(!o.no_publish_kernel);
     strata::core::layer_set_fused_gdn(!o.no_fused_gdn);
     strata::core::layer_set_fast_select(!o.no_fast_select);
-    strata::core::layer_set_fused_gr(o.gr_native_mmvf && !o.no_fused_gr && !o.gpu_stages && o.dump_layers.empty() &&
-                                     o.dump_halves.empty() && !o.stage_timing);
+    strata::core::layer_set_fused_gr(fused_gr);
     strata::core::layer_set_native_bf16(o.native_bf16);
     strata::core::layer_set_native_flash_attn_short(o.native_flash_attn_short);
     strata::kernels::ple_set_native_bf16(o.native_bf16_extra);

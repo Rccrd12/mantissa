@@ -42,6 +42,11 @@ instead of to the CPU), `--spec-min-p` (how sure the drafter must be to extend a
 threads that compute experts), and prints a value only when it beats the engine's own choice by more than 3%. Put
 what it prints into the config's `"args"`.
 
+**The hyper-connection weights** (`hc_*`, 240 small matrices) are read straight from the GGUF's Q8_0 blocks instead
+of the pack's BF16 copy: about 320 MB of VRAM goes to the expert cache instead (on the 8 GB laptop 1354 slots instead
+of 1187, and +5-6 tok/s decode in the field tests). Answers can differ slightly from the BF16 copy, because they use
+the file's exact values. `MANTISSA_HC_NATIVE=0` goes back to the BF16 copy.
+
 ## Inkling 2 Mini
 
 The Inkling engine picks its own settings at load (`IK2_AUTO`): it measures the free VRAM, the PCIe link and the CPU,
