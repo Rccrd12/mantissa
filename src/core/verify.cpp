@@ -456,6 +456,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         };
         gr_read_group(0, pending, inj2_, inj_);
         stamp(l, 1, grp);
+        if (df_taps_ != nullptr)   // --dflash2: this layer's block input is a target layer's tap
+            for (size_t k = 0; k < df_targets_.size(); ++k)
+                if ((int64_t) df_targets_[k] + 1 == l)
+                    cudaMemcpy2DAsync(df_taps_ + (size_t) tb * df_ld_ + k * N, (size_t) df_ld_ * 4, mixed_ + tb * N,
+                                      (size_t) N * 4, (size_t) N * 4, (size_t) n, cudaMemcpyDeviceToDevice, cs);
         float* xm = mixed_ + tb * N;
         try {
             if (!is_qsa_layer(g, l)) {
