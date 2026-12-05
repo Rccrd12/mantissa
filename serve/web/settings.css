@@ -49,6 +49,7 @@
 .set-item[aria-current="page"] .set-item__tile { background: var(--st-accent-tint); color: var(--st-accent-text); }
 /* the keyboard's ring inside the row, not around it: the fill and the notch stay the page's mark */
 .set-item:focus-visible { outline: 2px solid var(--st-focus); outline-offset: -2px; }
+.set-item[aria-current="page"]:focus-visible { outline: 0; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--st-focus) 65%, transparent); }
 
 /* ---------------------------------------------------------------- the open page */
 .set-panel { display: flex; flex-direction: column; overflow: hidden; background: var(--st-bg); color: var(--st-ink); }
