@@ -27,7 +27,7 @@ What the setup writes into the config's `"args"`, and why:
 | `--expert-profile P` | the pack's `expert-profile.bin` | which experts start in VRAM; `tools/make_profile.py` writes one from your own routing traces (`--dump-routing`) |
 | `--adapt-every 1 --adapt-swaps 24` | on | the adaptive tier moves the experts a conversation uses most into VRAM, a few at a time every round |
 | `--spec 2`, `--mtp DIR` | on | the model's own MTP block drafts tokens in windows of 2 (its 256 experts in 2-bit Q2_0); every draft is checked by the model, so the answer is the same with or without it |
-| `--prefill 2048` | 2048; `auto` up to 6 GB | prompts read in chunks of 2048 tokens; `auto`: the largest chunk the expert cache can lend its buffers (8192 down to 256), so a small card's first prompt does not run out of memory |
+| `--prefill auto` | `auto` up to 12 GB; 2048 from 16 GB | `auto`: prompts read in the largest chunk the expert cache can lend its buffers (8192 down to 256; 4096 on 8 GB), so a small card's first prompt does not run out of memory; on 8 GB an 8192-token prompt read 27-31% faster than in chunks of 2048, the same decode. A number: chunks of that many tokens |
 | `--experts-from-gguf auto` | auto | the experts read straight from the GGUF into RAM (18 GiB, which a 32 GB PC holds whole) |
 | `--ple-io direct --ple-inflight 256` | on | the per-layer n-gram table (the second GGUF shard) read row by row, unbuffered, 256 rows in flight |
 | `--cuda-loading lazy` | lazy | CUDA modules loaded on first use: eager loading also loads all of cuBLAS at the first prompt (+1.9 GB of RAM and ~240 MB of VRAM on the laptop) |

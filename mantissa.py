@@ -102,7 +102,7 @@ QWEN4_KV_Q4_BYTES = 10 * (2 * 2 * 256 // 32 * 18 + 128)
 # streamed: decode the same (52.5/49.4 vs 52.0/49.4 tok/s), prompts 9-13% slower (fewer expert slots), the RAM left
 # free >= 1 GB instead of 18-75 MB, needle-in-a-haystack 12/12 both with needles at 5-95% of the context)
 QWEN4_KV_Q4_VRAM = 0.12
-# the engine's settings measured best for it (on top of write_config_qwen's own, with --spec 2 and --prefill 2048)
+# the engine's settings measured best for it (on top of write_config_qwen's own, with --spec 2 and qwen4_tier's --prefill)
 # (--vram-reserve-mib 1200: on the 8 GB laptop 1200 decodes like 700 - the adaptive tier makes up the ~280 slots -
 # and a 128K prompt there once ran the card out of memory with 700's ~360 MB left free)
 # (--adapt-every 1 --adapt-swaps 24: the adaptive tier's copies a round at a time instead of 96 every 4 rounds -
@@ -114,20 +114,22 @@ QWEN4_ARGS = ["--ple-io", "direct", "--ple-inflight", "256", "--experts-from-ggu
               "--adapt-every", "1", "--adapt-swaps", "24", "--cuda-loading", "lazy"]
 # The settings that depend on the card (qwen4_tier).  The engine holds ~3.0-3.4 GiB of VRAM whatever the card (the
 # dense weights and the head ~2.3, the MTP drafter ~0.3, the KV cache, CUDA's context and graphs) and the expert cache
-# takes what is left above the reserve - ~1.9 MB an expert in UD-Q4_K_S, 10,240 of them.  Measured only on 8 GB
-# (62 tok/s, 1200 MiB reserve); the other rows are set from the code and are what the field tests check:
-#   - under QWEN4_MIN_VRAM_GIB (a 4 GB card: 3.6-3.8 GiB free) the fixed part and the reserve leave the cache empty and
-#     the first prompt's own buffers (~1.5 GiB at 2048 tokens) do not fit: the setup says so and points to Inkling;
+# takes what is left above the reserve - ~1.9 MB an expert in UD-Q4_K_S, 10,240 of them.  Measured on the 8 GB laptop
+# acting as each card (tools/tier_bench.py, MANTISSA_BALLAST_MIB):
+#   - under QWEN4_MIN_VRAM_GIB the engine does not start: a 4 GB card left 2917 MiB free, the dense weights (772), the
+#     native matrices (1424) and the drafter (313) took them and the head (417 MB) found no room - the setup says so
+#     and stops, pointing to Inkling 2 Mini;
 #   - up to 7 GiB (6 GB cards): a 32K context (its KV cache 4-bit and all in VRAM: ~0.2 GiB), 900 MiB of reserve
-#     (~160 experts more than 1200 on a card whose whole cache is ~600) and --prefill auto (the prompt's chunk the
-#     largest the cache can lend, so no first prompt runs out of memory);
-#   - 8-14 GB: as measured on the 8 GB laptop - 64K, 1200 MiB, chunks of 2048;
+#     (~160 experts more than 1200 on a card whose whole cache is ~600): 37.6 tok/s;
+#   - 8-14 GB: 64K, 1200 MiB: 44-45 tok/s on 8 GB;
 #   - 15 GB and more: 128K (4-bit, ~0.9 GiB: under 6% of the card) - the cache keeps most of the experts anyway.
+# --prefill auto (the largest chunk the cache can lend: 4096 on 8 GB) read an 8192-token prompt 27-31% faster than
+# chunks of 2048 on 8 GB, the same decode; above 14.5 GiB it is not measured, so 2048 stays there.
 QWEN4_MIN_VRAM_GIB = 5.5
 QWEN4_RESERVE_MIB = 1200                           # (what every setup before the tiers wrote: kept only when hand-set)
 QWEN4_TIERS = (   # (up to this many GiB of VRAM, the default context, --vram-reserve-mib, --prefill)
     (7.0, 32768, 900, "auto"),
-    (14.5, 65536, 1200, "2048"),
+    (14.5, 65536, 1200, "auto"),
     (float("inf"), 131072, 1200, "2048"),
 )
 # unsloth's GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key
@@ -540,20 +542,14 @@ def ballast_gib(a) -> float:
 
 
 def check_small_gpu(a, vram_gib: float) -> None:
-    """A card under QWEN4_MIN_VRAM_GIB: said before anything is built or downloaded, and the setup stops unless the
-    user goes on (--allow-small-gpu, or "y" when asked; --yes alone stops: going on is not the recommended answer)."""
+    """A card under QWEN4_MIN_VRAM_GIB: the setup stops before anything is built or downloaded - Qwen4-35B-A3B does
+    not start there (measured on a 4 GB card: its fixed weights take all the VRAM, the head finds none)."""
     if not qwen4_tier(vram_gib)["small"]:
         return
-    warn(f"this GPU has {vram_gib:.0f} GB of VRAM: Qwen4-35B-A3B keeps ~3.2 GB there whatever the card (its dense "
-         "weights, the head, the drafter, the context), so on a 4 GB card no experts fit beside it and the first "
-         "prompts may run out of memory. It is made for 6 GB and more. Inkling 2 Mini runs on 4 GB (about 20 tok/s "
-         "measured): docs/INKLING2-MINI.md, or the Windows download in the releases")
-    if getattr(a, "allow_small_gpu", False):
-        ok("--allow-small-gpu: setting it up anyway (a 32K context, the prompt read in small chunks)")
-        return
-    if ask("Set Qwen4-35B-A3B up on this GPU anyway?", ["y", "n"], "n", a.yes) != "y":
-        fail(f"Qwen4-35B-A3B needs a GPU with {QWEN4_MIN_VRAM_GIB + 0.5:.0f} GB of VRAM or more",
-             f"use Inkling 2 Mini on this GPU, or run {ME} --setup --allow-small-gpu to try anyway")
+    fail(f"this GPU has {vram_gib:.1f} GiB of VRAM: Qwen4-35B-A3B keeps ~3.2 GB there whatever the card (its dense "
+         f"weights, the head, the drafter, the context) and does not start under {QWEN4_MIN_VRAM_GIB + 0.5:.0f} GB",
+         "use Inkling 2 Mini on this GPU (about 20 tok/s measured on 4 GB): docs/INKLING2-MINI.md, or the Windows "
+         "download in the releases")
 
 
 def choose_context(a, prev_ctx, contexts=QWEN4_CONTEXTS, recommended=QWEN4_DEFAULT_CONTEXT) -> int:
@@ -2119,7 +2115,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     profile = pack / "expert-profile.bin"
     tier = tier or qwen4_tier(max(0.0, qwen4_vram_gib(pc["gpus"]) - ballast_gib(a)))
     # the Qwen path: the pack, the model file for its native weights and its n-gram table, decode windows of 2 tokens
-    # (the MTP drafter where it measures faster - qwen_draft_calibration), prompts in chunks of 2048, the expert cache
+    # (the MTP drafter where it measures faster - qwen_draft_calibration), prompts in the tier's chunks, the expert cache
     # sized from the free VRAM, the table read unbuffered, the experts all in RAM when they fit; the KV cache as
     # qwen4_kv chose it: --kv-resident, the KV cells past QWEN4_KV_VRAM of the VRAM in pinned RAM; 4-bit, all in VRAM
     args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(ple or gguf), "--spec", "2", "--prefill",
@@ -2443,9 +2439,6 @@ def main() -> int:
     ap.add_argument("--gpu", type=int, help="run on this one GPU (nvidia-smi's numbering)")
     ap.add_argument("--gpus", help=f"split the model's layers across these GPUs (up to {MAX_GPUS}), e.g. 0,1 or "
                                    "0,1,2,3")
-    ap.add_argument("--allow-small-gpu", action="store_true",
-                    help=f"set Qwen4-35B-A3B up on a GPU under {QWEN4_MIN_VRAM_GIB + 0.5:.0f} GB of VRAM without asking "
-                         "(it is made for 6 GB and more: on 4 GB no experts fit in VRAM)")
     ap.add_argument("--context", type=int, help="context length in tokens (default by the VRAM: 32K up to 6 GB, 64K "
                                                 "8-12 GB, 128K from 16 GB; a setup "
                                                  "flag: a start of an installed config keeps its own, see --config)")

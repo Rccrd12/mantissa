@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """tools/tier_bench.py - Qwen4-35B-A3B on smaller cards, measured on this one: the installed config run with the
-settings the setup writes for a 6 or 4 GB card (mantissa.qwen4_tier), the VRAM above that held by the engine itself
-(MANTISSA_BALLAST_MIB), then --bench.  An 8 GB laptop so measures the 8, 6 and 4 GB rows of docs/MODELS.md without
+settings the setup writes for a smaller card (mantissa.qwen4_tier), the VRAM above that held by the engine itself
+(MANTISSA_BALLAST_MIB), then --bench.  An 8 GB laptop so measures the 8 and 6 GB rows of docs/MODELS.md without
 other cards.  With --ram-gib the RAM is limited too (tools/ram_hog.py holds the rest), so a 32 GB PC acts as a 16 GB one.
 
-    python tools/tier_bench.py                          # the 8, 6 and 4 GB rows on this GPU
+    python tools/tier_bench.py                          # the 8 and 6 GB rows on this GPU
     python tools/tier_bench.py --cards 6 --ram-gib 16   # a 6 GB card in a 16 GB PC
     python tools/tier_bench.py --list                   # only print the settings each row would run with
     python tools/tier_bench.py --env MANTISSA_HC_NATIVE=1 --tag hc  # an arm: each row with that setting too
@@ -82,7 +82,7 @@ def first_float(pattern: str, text: str) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=Path, help="the installed Qwen4 config (default: the most recently used)")
-    ap.add_argument("--cards", default="8,6,4", help="the cards to act as, in GB (default 8,6,4)")
+    ap.add_argument("--cards", default="8,6", help="the cards to act as, in GB (default 8,6; a 4 GB one does not start)")
     ap.add_argument("--ram-gib", type=float, help="limit the RAM to this many GiB in all (tools/ram_hog.py holds the "
                                                  "rest while the rows run), e.g. 16")
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",

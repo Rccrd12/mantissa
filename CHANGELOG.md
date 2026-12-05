@@ -38,13 +38,13 @@ Qwen4-35B-A3B (on `mantissa`, with its 2-bit MTP drafter).
 Qwen4-35B-A3B on smaller cards:
 
 - **The setup chooses by the card's VRAM** the context (32K under 7 GiB, 64K up to 14.5 GiB, 128K above), the VRAM
-  kept free (`--vram-reserve-mib`: 900 MiB on 6 GB cards, 1200 above) and the prompt chunk (`--prefill auto` on 6 GB,
-  2048 above). A config from before with the old default reserve 1200 gets the new one; a reserve set by hand stays.
+  kept free (`--vram-reserve-mib`: 900 MiB on 6 GB cards, 1200 above) and the prompt chunk (`--prefill auto` up to
+  12 GB: on 8 GB an 8192-token prompt read 27-31% faster than in chunks of 2048; 2048 from 16 GB, not measured). A config from before with the old default reserve 1200 gets the new one; a reserve set by hand stays.
   `--vram-reserve-mib` on the command line is now applied (it was read and ignored).
-- **A GPU under 5.5 GiB** is said before anything is built: no expert fits in its VRAM, so Qwen4 reads them all from
-  RAM. The setup asks, `--allow-small-gpu` goes on; Inkling 2 Mini is the model for those cards.
+- **A GPU under 5.5 GiB:** the setup stops before anything is built and points to Inkling 2 Mini. Qwen4 does not
+  start there (an 8 GB card acting as a 4 GB one: its fixed weights took the VRAM, the head found none).
 - **The engine on a small card:** the server's prompt chunk is halved until its buffers fit the free VRAM (the start
   failed before); with no expert cache the adaptive tier stays off (it crashed) and the prompt path no longer asks
   for 1.5 GiB. When the weights do not fit, the message says how much VRAM was free.
-- **`tools/tier_bench.py`** measures the 8, 6 and 4 GB rows on one 8 GB card (`MANTISSA_BALLAST_MIB` holds the rest
+- **`tools/tier_bench.py`** measures the 8 and 6 GB rows (or any other) on one 8 GB card (`MANTISSA_BALLAST_MIB` holds the rest
   of the VRAM), and with `--ram-gib 16` in a 16 GB PC.

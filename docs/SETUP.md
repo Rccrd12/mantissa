@@ -109,7 +109,6 @@ WantedBy=multi-user.target
 | `--context N` | context length in tokens (default by the VRAM: 32768 up to 6 GB, 65536 for 8-12 GB, 131072 from 16 GB) |
 | `--gpu N` / `--gpus 0,1` | run on this one GPU, or split the layers across these GPUs (up to 16) |
 | `--vram-reserve-mib N` | the VRAM left free beside the expert cache (default 900 up to 6 GB, else 1200) |
-| `--allow-small-gpu` | set Qwen4 up on a GPU under 6 GB without asking: it is made for 6 GB and more (on 4 GB no experts fit in VRAM; Inkling 2 Mini runs there) |
 | `--env KEY=VALUE` | an engine setting kept in the config ([SETTINGS.md](SETTINGS.md)) |
 | `--no-vision` | text only: no image encoder |
 | `--calibrate` | measure whether the MTP drafter decodes faster on this PC and keep the faster (`--drafting on\|off` chooses without measuring) |

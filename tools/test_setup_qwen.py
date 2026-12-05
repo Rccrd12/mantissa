@@ -293,7 +293,7 @@ class Qwen4(unittest.TestCase):
         self.assertAlmostEqual(mantissa.qwen_kv_gb(131072, kv="q4_0"), 0.86, places=2)
 
     def test_config(self):
-        """Its measured settings: windows of 2 with the MTP drafter, prompts in chunks of 2048, the n-gram table read
+        """Its measured settings: windows of 2 with the MTP drafter, prompts in the chunks the cache lends, the n-gram table read
         unbuffered with 256 rows in flight, the experts all in RAM when they fit, INT8 KV with the resident cells; the
         card's thinking-mode sampling and its template's default effort, high."""
         d = self.d / "Qwen4-35B-A3B-UD-Q4_K_S"
@@ -313,7 +313,7 @@ class Qwen4(unittest.TestCase):
         self.assertEqual([val(k) for k in ("--spec", "--prefill", "--ple-io", "--ple-inflight", "--experts-from-gguf",
                                            "--kv", "--kv-resident", "--max-context", "--mtp", "--vram-reserve-mib",
                                            "--adapt-every", "--adapt-swaps", "--cuda-loading")],
-                         ["2", "2048", "direct", "256", "auto", "int8", "20480", "65536", str(pack / "mtp"), "1200",
+                         ["2", "auto", "direct", "256", "auto", "int8", "20480", "65536", str(pack / "mtp"), "1200",
                           "1", "24", "lazy"])
         self.assertEqual(args.count("--vram-reserve-mib"), 1)
         self.assertEqual(args.count("--spec"), 1)
@@ -341,18 +341,18 @@ class Qwen4(unittest.TestCase):
 
 class Tiers(unittest.TestCase):
     """The settings by the card's VRAM (qwen4_tier): 6 GB a 32K context, 900 MiB of reserve and the prompt chunk
-    the cache can lend; 8-12 GB as measured on the 8 GB laptop; 16 GB and more 128K; under 5.5 GiB the setup stops
-    unless asked to go on."""
+    the cache can lend; 8-12 GB 64K, also with that chunk (measured on the 8 GB laptop); 16 GB and more 128K in chunks
+    of 2048; under 5.5 GiB the setup stops."""
 
     def test_rows(self):
         row = lambda v: (lambda t: (t["context"], t["reserve_mib"], t["prefill"], t["small"]))(mantissa.qwen4_tier(v))  # noqa: E731
         self.assertEqual(row(4.0), (32768, 900, "auto", True))
         self.assertEqual(row(6.0), (32768, 900, "auto", False))
-        self.assertEqual(row(8151 / 1024), (65536, 1200, "2048", False))
-        self.assertEqual(row(12.0), (65536, 1200, "2048", False))
+        self.assertEqual(row(8151 / 1024), (65536, 1200, "auto", False))
+        self.assertEqual(row(12.0), (65536, 1200, "auto", False))
         self.assertEqual(row(16.0), (131072, 1200, "2048", False))
         self.assertEqual(row(24.0), (131072, 1200, "2048", False))
-        self.assertEqual(row(0.0), (65536, 1200, "2048", False))      # (not known: the measured row)
+        self.assertEqual(row(0.0), (65536, 1200, "auto", False))      # (not known: the measured row)
 
     def test_vram(self):
         self.assertEqual(mantissa.qwen4_vram_gib([{"vram_gb": 8.0}, {"vram_gb": 6.0}]), 14.0)
@@ -370,13 +370,12 @@ class Tiers(unittest.TestCase):
             self.assertEqual(mantissa.ballast_gib(type("A", (), dict(env=[]))()), 0.0)
 
     def test_small_gpu(self):
-        a = type("A", (), dict(yes=True, allow_small_gpu=False))()
-        with patch.object(mantissa, "warn"), patch.object(mantissa, "ok"):
-            mantissa.check_small_gpu(a, 6.0)                            # (6 GB: nothing asked)
-            with self.assertRaises(SystemExit), patch.object(mantissa, "fail", side_effect=SystemExit):
-                mantissa.check_small_gpu(a, 4.0)                        # (--yes: going on is not the recommended answer)
-            a.allow_small_gpu = True
-            mantissa.check_small_gpu(a, 4.0)
+        """A 6 GB card goes on; under QWEN4_MIN_VRAM_GIB (a 4 GB card, where the engine does not start) it stops."""
+        with patch.object(mantissa, "fail", side_effect=SystemExit):
+            mantissa.check_small_gpu(None, 6.0)
+            mantissa.check_small_gpu(None, 0.0)                         # (unknown: not stopped)
+            with self.assertRaises(SystemExit):
+                mantissa.check_small_gpu(None, 3.96)
 
     def test_config(self):
         """A 6 GB card's config: --prefill auto and 900 MiB; a config before with the old default 1200 does not hold
