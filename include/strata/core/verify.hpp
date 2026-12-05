@@ -104,6 +104,14 @@ public:
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
+    /// The DFlash 2 drafter's taps (--dflash2): window row t's block input of layer targets[k] + 1 (the
+    /// hyper-connection read's mixed row) is copied to taps + t * ld + k * n_embd.  Set before the first `run`
+    /// (the windows' graphs carry the copies); the stages of a layer split each copy their own layers.
+    void set_dflash2_taps(float* taps, int64_t ld, const std::vector<int>& targets) {
+        df_taps_ = taps; df_ld_ = ld; df_targets_ = targets;
+        if (next_) next_->set_dflash2_taps(taps, ld, targets);
+    }
+    cudaStream_t stream() const { return cs_; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
 
@@ -161,6 +169,9 @@ private:
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;
     Verifier* next_ = nullptr;
+    float* df_taps_ = nullptr;          ///< set_dflash2_taps
+    int64_t df_ld_ = 0;
+    std::vector<int> df_targets_;
     void* next_user_ = nullptr;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     bool capture_commit(std::string& err);

@@ -1,0 +1,36 @@
+{
+ "_": "Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B, architecture qwen4exp) in unsloth's UD-IQ3_S GGUF, on the `mantissa` engine's Qwen path like UD-Q4_K_S (download_qwen4_35b.json, which says how). Two shards: 1 the weights with the MTP block at blk.40, 2 the per-layer n-gram table alone (IQ4_NL) - byte for byte the same file in every Q3/Q4 quant (one sha256), so the setup hard-links it from another quant's folder instead of downloading it again. Routed experts: IQ3_XXS / IQ3_S / IQ4_XS gate/up, IQ3_S / IQ4_XS / Q4_K down; token embedding Q5_K - 14.5 GiB in RAM. \"revision\" is the commit both files were checked at; each sha256 is from the Hugging Face API, and the tensor types from the file's header.",
+ "name": "Qwen4-35B-A3B-UD-IQ3_S",
+ "model": "Qwen4-35B-A3B",
+ "quant": "UD-IQ3_S",
+ "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+ "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+ "folder": "UD-IQ3_S",
+ "license": "Apache License 2.0 (Qwen/Qwen4-35B-A3B's card)",
+ "about": "IQ3_XXS / IQ3_S / IQ4_XS gate/up, IQ3_S / IQ4_XS / Q4_K down; token embedding Q5_K; 35B parameters, 8 of 256 experts a token",
+ "memory_gb": 18,
+ "experts_gib": 14.5,
+ "files": {
+  "Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf": [
+   18288935008,
+   "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74"
+  ],
+  "Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ]
+ },
+ "ngram": "Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf",
+ "vision": {
+  "_": "Pictures: the model's own vision tower (27 blocks, 1152 wide, Qwen3-VL's merger into 2048) as llama.cpp's mmproj, at the root of unsloth's repo, the same revision. mantissa-vision reads it (the vocabulary from shard 1, opened vocab-only); it is on the GPU only while a picture is encoded, in VRAM the engine lends it from its expert cache.",
+  "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+  "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+  "folder": "",
+  "files": {
+   "mmproj-F16.gguf": [
+    899283200,
+    "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+   ]
+  }
+ }
+}
