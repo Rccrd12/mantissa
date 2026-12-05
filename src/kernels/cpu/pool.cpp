@@ -314,11 +314,16 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
     const std::vector<int> cores = physical_cores(true);
     n_ = n_workers > 0 ? n_workers : (int) cores.size();
     // The default on a hybrid CPU with cores outside the L3 (the 285H: 6 P + 8 E in it, 2 LP E-cores on the SoC
-    // tile): the L3's cores less the host's and one left to the OS and the GPU driver - a pool phase waits for its
-    // slowest worker, and on the 285H 6, 8 and 12 workers decode Qwen4-35B alike while 13 (every L3 core) is slower.
+    // tile): the L3's cores less the host's and five left to the OS and the GPU driver - a pool phase waits for its
+    // slowest worker, and 13 workers (every L3 core) decode slower.  It was "less two" (12 workers on the 285H) until
+    // the field test of the 8 GB laptop: with 12 workers the E-cores ran at 90% while decoding and an ordinary thread
+    // woke up to 18-22 ms late at p99 (40 ms at worst; typing lagged), with 8 at 1 ms (4 ms at worst, as idle), for
+    // 59 tok/s instead of 61 and the same prompt speed.  At least the L3's cores less one, up to 4, on a small CPU.
     // MANTISSA_POOL_CORES (an explicit order) and --pool-workers keep their own count.
-    if (n_workers <= 0 && g_l3_cores.load() > 0 && std::getenv("MANTISSA_POOL_CORES") == nullptr)
-        n_ = (std::min)(n_, (std::max)(1, g_l3_cores.load() - 2));
+    if (n_workers <= 0 && g_l3_cores.load() > 0 && std::getenv("MANTISSA_POOL_CORES") == nullptr) {
+        const int l3 = g_l3_cores.load();
+        n_ = (std::min)(n_, (std::max)({1, (std::min)(4, l3 - 1), l3 - 6}));
+    }
     if (n_ < 1) n_ = 1;
     scratch_.resize((size_t) n_);
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
