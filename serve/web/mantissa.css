@@ -135,9 +135,33 @@ html, body { background: var(--mt-ground); }
 .chat-head .icon-btn { border-radius: var(--st-r-md); }
 
 /* ---------------------------------------------------------------- messages */
-.you__bubble { border-radius: 22px 22px 8px 22px; background: var(--st-surface-2); padding: 12px 18px; }
+.you__bubble { border-radius: 22px 22px 6px 22px; background: var(--st-surface-2); padding: 12px 18px; }
 .answer { color: var(--st-ink); }
-.think > summary { border-radius: var(--st-r-pill); border: 1px solid var(--st-line-strong); margin-left: 0; padding: 0 12px; }
+/* (the light theme's green for text on white: the dark theme's pale one is set on :root above) */
+[data-theme="light"] .thread { --st-ok-text: #047857; }
+/* a code block (md.js): the language and how many lines on its head, the copy a labelled key; the lines numbered in a
+   gutter that stays put when the code scrolls sideways (gone when the lines wrap, and on a phone) */
+.code { position: relative; border: 0; border-radius: var(--mt-r-card, 12px); }
+.code::after { content: ""; position: absolute; inset: 0; z-index: 2; border-radius: inherit; box-shadow: inset 0 0 0 1px var(--st-line); pointer-events: none; }
+[data-theme="light"] .code::after { display: none; }
+.code__head { justify-content: flex-start; height: 42px; padding: 0 7px 0 14px; background: var(--st-code-head); font-size: 12.5px; color: var(--st-code-dim); }
+.code__lang { font-weight: 700; color: var(--st-code-ink); }
+.code__lines { margin-left: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.code__actions { margin-left: auto; }
+.code__btn { border-radius: var(--mt-r-ctl, 8px); }
+.code__btn--label { margin-left: 4px; padding: 0 10px; background: rgba(255, 255, 255, .07); color: var(--st-code-ink); font-weight: 650; }
+.code__writing { display: inline-flex; align-items: center; gap: 7px; padding-right: 8px; color: var(--st-accent-text); font-weight: 650; }
+.code__writing .spin { color: var(--st-accent); }
+[data-theme="light"] .code__writing { color: var(--st-accent-2); }
+.code__body { display: flex; max-height: 70vh; overflow: auto; }
+.code__body > pre { flex: 1 0 auto; min-width: 0; max-height: none; overflow: visible; padding: 16px 18px; }
+.code__gut { position: sticky; left: 0; z-index: 1; flex: none; min-width: 38px; padding: 16px 2px 16px 16px; background: var(--st-code-bg);
+             color: #55585f; font-family: var(--st-font-mono); font-size: 13.5px; line-height: 1.62; text-align: right; white-space: pre; user-select: none; }
+.code__body > pre, .code__body > pre code { line-height: 1.62; }
+.code.is-wrapped .code__gut { display: none; }
+.code.is-wrapped .code__body > pre { flex: 1 1 auto; }
+@media (max-width: 640px) { .code__gut, .code__lines { display: none; } .code__body > pre { padding: 14px; font-size: 12.5px; } }
+.set-block .code__gut { display: none; }
 
 /* ---------------------------------------------------------------- the message box */
 .chat__dock::before { background: linear-gradient(to bottom, transparent, var(--st-bg)); }

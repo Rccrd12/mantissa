@@ -245,67 +245,195 @@
 
 /* an answer */
 .answer { display: flex; flex-direction: column; gap: 10px; font-size: var(--st-fs-chat); line-height: var(--st-lh-chat); min-width: 0; }
-.think { align-self: flex-start; max-width: 100%; }
-.think > summary { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; margin-left: -10px; border-radius: var(--st-r-sm);
-                   color: var(--st-ink-muted); font-size: var(--st-fs-md); list-style: none; cursor: pointer; user-select: none; }
-.think > summary::-webkit-details-marker { display: none; }
-.think > summary:hover { background: var(--st-surface-2); color: var(--st-ink-soft); }
-.think > summary .chev { transform: rotate(-90deg); }
-.think[open] > summary .chev { transform: none; }
-.think.is-live .think__title { background: linear-gradient(90deg, var(--st-ink-muted) 0%, var(--st-ink) 50%, var(--st-ink-muted) 100%);
-                               background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
-                               animation: shimmer 1.6s linear infinite; }
-@keyframes shimmer { to { background-position: -200% 0; } }
-.think__body { margin: 6px 0 4px; padding: 2px 0 2px 16px; border-left: 2px solid var(--st-line-strong); color: var(--st-ink-muted);
-               font-size: var(--st-fs-md); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow-y: auto; }
 .answer__body:empty { display: none; }
-.answer__body.is-streaming > :last-child:not(.code):not(.tool):not(.md-math):not(.md-table):not(.md-rows):not(.rc-callout):not(.md-tasks):not(.md-rule)::after, .answer__body.is-streaming > :last-child > li:last-child::after {
+.answer__body.is-streaming > :last-child:not(.code):not(.tool-solo):not(.md-math):not(.md-table):not(.md-rows):not(.rc-callout):not(.md-tasks):not(.md-rule)::after, .answer__body.is-streaming > :last-child > li:last-child::after {
   content: ""; display: inline-block; width: 9px; height: 18px; margin-left: 3px; vertical-align: -3px; border-radius: 2px;
   background: var(--st-accent); animation: pulse 1s ease-in-out infinite; }
 .answer__body.is-streaming > ul:last-child::after, .answer__body.is-streaming > ol:last-child::after { display: none; }
-.answer__wait { height: 26px; display: flex; align-items: center; }
-.dot-pulse { width: 10px; height: 10px; border-radius: 50%; background: var(--st-ink); animation: pulse 1s ease-in-out infinite; }
+.answer__note { margin: 0; font-size: var(--st-fs-md); color: var(--st-ink-muted); }
 .answer__actions { display: flex; align-items: center; gap: 2px; margin-left: -8px; min-height: 32px; }
 .answer__meta { margin-left: 8px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); font-variant-numeric: tabular-nums; }
-/* the answer's tokens and speed on its bar, as Lumo: "698 tokens · 44 tok/s", its details on hover or focus, above it
-   (below when the chat has no room above) - labels on the left, dim, values on the right, a rule before the question read */
-.msg-speed { position: relative; margin-left: 6px; padding: 0 5px; font-size: var(--st-fs-sm); color: var(--st-ink-muted);
-             white-space: nowrap; cursor: default; outline: none; }
+.thread .spin { flex: none; width: 13px; height: 13px; border-radius: 50%; border: 1.75px solid color-mix(in srgb, currentColor 28%, transparent);
+                border-top-color: currentColor; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .thread .spin { animation-duration: 2.4s; } }
+
+/* the reasoning (trace.js): closed, a capsule - its title, a bar standing for the whole reasoning with a coral tick at
+   each tool call, the true numbers; live or opened, a card with its steps on a rail, the tool calls square nodes on it */
+.think { align-self: stretch; min-width: 0; }
+.think[hidden] { display: none; }
+.think-cap { align-self: flex-start; display: inline-flex; align-items: center; gap: 9px; max-width: 100%; height: 34px; padding: 0 9px 0 11px;
+             border: 1px solid var(--mt-ctl-bd, var(--st-line-strong)); border-radius: var(--mt-r-ctl, 8px); background: var(--st-fill);
+             box-shadow: var(--mt-ctl-hi, none); color: var(--st-ink-soft); font: inherit; font-size: var(--st-fs-md); font-weight: 650;
+             white-space: nowrap; cursor: pointer; }
+.think-cap:hover { background: var(--st-fill-hover); color: var(--st-ink); }
+.think-cap:focus-visible, .think-head__btn:focus-visible, .think-hide:focus-visible, .trace-run__btn:focus-visible {
+  outline: none; box-shadow: 0 0 0 2px var(--st-focus); }
+.think-cap .chev { flex: none; color: var(--st-ink-muted); transform: rotate(-90deg); margin-left: -2px; }
+.think-cap__ico { flex: none; color: var(--st-accent-text); }
+.think-cap__title { overflow: hidden; text-overflow: ellipsis; }
+.think-cap__nums, .think-head__stats { font-family: var(--st-font-mono); font-size: 12px; font-weight: 500; color: var(--st-ink-muted); }
+.think-cap.is-wait { background: transparent; cursor: default; color: var(--st-ink-soft); }
+.think-cap.is-wait .spin { color: var(--st-accent); }
+.think[data-state="wait"], .think[data-state="cap"] { display: flex; }
+.think:not([data-state="wait"]):not([data-state="cap"]) > .think-cap,
+.think[data-state="wait"] > .think-card, .think[data-state="cap"] > .think-card { display: none; }
+.think-cap.is-stopped .think-cap__ico { color: var(--st-ink-muted); }
+/* the bar: fixed width, whatever the length */
+.trace-bar { position: relative; flex: none; width: 58px; height: 12px; }
+.trace-bar__fill { position: absolute; left: 0; right: 0; top: 4px; height: 4px; border-radius: 2px;
+                   background: color-mix(in srgb, var(--st-ink-muted) 34%, transparent); }
+.trace-bar i { position: absolute; top: 0; width: 3px; height: 12px; margin-left: -1.5px; border-radius: 1.5px; background: var(--st-accent); }
+
+.think-card { border-radius: var(--mt-r-card, 12px); background: var(--st-card); box-shadow: inset 0 0 0 1px var(--st-line); }
+.think-head { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 0 10px 0 16px; font-variant-numeric: tabular-nums; }
+.think-head__title { font-size: var(--st-fs-md); font-weight: 750; white-space: nowrap; }
+.think-head__stats { margin-left: auto; display: flex; align-items: baseline; gap: 14px; white-space: nowrap; }
+.think-head__stats span { color: var(--st-ink-soft); }
+.think-head__stats small { font-size: 11.5px; color: var(--st-ink-muted); }
+.think-pulse { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--st-accent); margin-right: 1px;
+               box-shadow: 0 0 0 4px var(--st-accent-tint); animation: pulse 1.4s ease-in-out infinite; }
+.think-lv { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 7px; border: 1px solid var(--mt-ctl-bd, var(--st-line-strong));
+            border-radius: var(--mt-r-chip, 7px); font-size: 12px; font-weight: 650; color: var(--st-ink-soft); white-space: nowrap; }
+.think-lv .gauge { width: 13px; height: 13px; stroke-width: 2.2; color: var(--st-accent-text); }
+.think-hide { flex: none; height: 28px; padding: 0 10px; border: 1px solid var(--mt-ctl-bd, var(--st-line-strong)); border-radius: var(--mt-r-ctl, 8px);
+              background: var(--st-fill); box-shadow: var(--mt-ctl-hi, none); color: var(--st-ink-soft); font: inherit; font-size: 12.5px; font-weight: 650; cursor: pointer; }
+.think-hide:hover { background: var(--st-fill-hover); color: var(--st-ink); }
+.think-head__btn { display: flex; align-items: center; gap: 10px; width: calc(100% + 26px); min-height: 48px; margin: 0 -10px 0 -16px; padding: 0 12px 0 16px;
+                   border: 0; border-radius: var(--mt-r-card, 12px) var(--mt-r-card, 12px) 0 0; background: none; color: var(--st-ink); font: inherit; text-align: left; cursor: pointer; }
+.think-head__btn .chev { flex: none; color: var(--st-ink-muted); transform: rotate(180deg); }
+.think-head__btn .think-cap__ico { margin-right: -1px; }
+.think-card:not(.is-live) .think-head { border-bottom: 1px solid var(--st-line); }
+.think-card.is-hidden .trace { display: none; }
+
+/* the rail: a step a row, its node on a line that runs through them */
+.trace { display: flex; flex-direction: column; padding: 2px 18px 14px 14px; }
+.think-card:not(.is-live) .trace { padding-top: 14px; }
+.trace-row { position: relative; display: grid; grid-template-columns: 20px minmax(0, 1fr); column-gap: 12px; }
+.trace-row::before { content: ""; position: absolute; left: 9.25px; top: 0; bottom: 0; width: 1.5px; background: var(--st-line-strong); }
+.trace-row:first-child::before { top: 14px; }
+.trace-row:last-child::before { bottom: auto; height: 14px; }
+.trace-row:only-child::before { display: none; }
+.trace-node { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; padding-top: 10px; }
+.trace-node i { width: 7px; height: 7px; border-radius: 50%; background: var(--st-ink-muted); box-shadow: 0 0 0 3px var(--st-card); }
+.trace-text { min-width: 0; padding-bottom: 10px; font-size: 14.5px; line-height: 1.7; color: var(--st-ink-muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.trace-step.is-line .trace-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trace-step.is-now .trace-node { padding-top: 9px; }
+.trace-step.is-now .trace-node i { width: 9px; height: 9px; background: var(--st-accent); box-shadow: 0 0 0 3px var(--st-card), 0 0 0 6px var(--st-accent-tint); }
+.trace-step.is-now .trace-text { padding-bottom: 4px; color: var(--st-ink-soft); }
+.trace-step.is-now .trace-text::after { content: ""; display: inline-block; width: 8px; height: 16px; margin-left: 3px; vertical-align: -3px;
+                                        border-radius: 2px; background: var(--st-accent); animation: pulse 1s ease-in-out infinite; }
+/* (the step being written, when long: its last lines, the ones before fading out at the top) */
+.trace-step.is-long .trace-text { max-height: calc(1.7em * 7 + 4px); overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end;
+                                  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 2.6em); mask-image: linear-gradient(to bottom, transparent, #000 2.6em); }
+.trace-step.is-long .trace-text::after { display: none; }
+.trace-sum .trace-node i { width: 9px; height: 9px; background: var(--st-card); box-shadow: inset 0 0 0 1.5px var(--st-ink-muted), 0 0 0 3px var(--st-card); }
+.trace-sum .trace-text { font-family: var(--st-font-mono); font-size: 12px; line-height: 1.7; padding: 3px 0 8px; color: var(--st-ink-muted); }
+.trace-sum[data-sig="sum"] .trace-text::before { content: "…  "; }
+.trace-tool .trace-node { padding-top: 8px; }
+.trace-sq { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 7px; background: var(--st-accent-tint); color: var(--st-accent-text);
+            box-shadow: 0 0 0 3px var(--st-card); }
+.trace-sq .st-icon { width: 13px; height: 13px; }
+.trace-tool .tool { margin: 0 0 10px; }
+.trace-run .trace-node { gap: 3px; padding-top: 11px; }
+.trace-run .trace-node i { width: 3.5px; height: 3.5px; box-shadow: 0 0 0 2px var(--st-card); }
+.trace-run__btn { justify-self: start; display: inline-flex; align-items: center; gap: 6px; height: 30px; margin: 4px 0 10px -8px; padding: 0 8px;
+                  border: 0; border-radius: var(--mt-r-ctl, 8px); background: transparent; color: var(--st-ink-muted); font: inherit; cursor: pointer; }
+.trace-run__btn:hover { background: var(--st-fill); color: var(--st-ink-soft); }
+.trace-run__btn .trace-text { padding: 0; font-family: var(--st-font-mono); font-size: 12px; color: inherit; white-space: nowrap; }
+.trace-run__btn .trace-text::before { content: "…  "; }
+.trace-run__btn .chev { color: var(--st-ink-muted); }
+.trace-end .trace-node { padding-top: 5px; }
+.trace-end__dot { display: grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; background: var(--st-ok-tint); color: var(--st-ok-text);
+                  box-shadow: 0 0 0 3px var(--st-card); }
+.trace-end__dot .st-icon { width: 10px; height: 10px; stroke-width: 3; }
+.trace-end.is-stop .trace-end__dot, .trace-end.is-edit .trace-end__dot { background: var(--st-fill); color: var(--st-ink-muted); }
+.trace-end.is-error .trace-end__dot { background: var(--st-danger-tint); color: var(--st-danger-text); }
+.trace-end .trace-text { padding: 1px 0 0; font-size: 13px; }
+
+/* an MCP tool call: in the trace, or in the answer's text where the model called it while writing */
+.tool { border-radius: var(--mt-r-card, 12px); background: var(--st-inset); box-shadow: inset 0 0 0 1px var(--st-line); font-size: var(--st-fs-md); min-width: 0; }
+.tool[data-state="error"] { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--st-danger) 40%, transparent); }
+.tool > summary { display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 4px 10px 4px 12px; list-style: none; cursor: pointer;
+                  border-radius: inherit; font-size: 13px; color: var(--st-ink-muted); }
+.tool > summary::-webkit-details-marker { display: none; }
+.tool > summary:hover { background: color-mix(in srgb, var(--st-fill) 60%, transparent); }
+.tool > summary:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--st-focus); }
+.tool > summary .chev { flex: none; color: var(--st-ink-muted); transform: rotate(-90deg); transition: transform var(--st-dur); }
+.tool[open] > summary .chev { transform: none; }
+.tool__name { font-family: var(--st-font-mono); font-size: 12.5px; font-weight: 600; color: var(--st-ink); white-space: nowrap; }
+.tool__server { flex: none; padding: 1px 7px; border-radius: var(--mt-r-chip, 7px); background: var(--st-fill); font-size: 12px; font-weight: 600;
+                color: var(--st-ink-soft); white-space: nowrap; }
+.tool__preview { flex: 1; min-width: 0; font-family: var(--st-font-mono); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tool__st { flex: none; display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 650; white-space: nowrap; }
+.tool__st .st-icon { width: 13px; height: 13px; }
+.tool__st .num { font-family: var(--st-font-mono); font-weight: 500; }
+.tool__st--ok { color: var(--st-ok-text); } .tool__st--run { color: var(--st-accent-text); }
+.tool__st--err { color: var(--st-danger-text); } .tool__st--warn { color: var(--st-warn-text); }
+.tool__body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); column-gap: 10px; padding: 0 12px; }
+.tool[open] > .tool__body { padding-bottom: 12px; }
+.tool__body:empty { display: none; }
+.tool__col { min-width: 0; display: flex; flex-direction: column; }
+.tool__label { padding: 4px 0 6px; font-size: 11.5px; font-weight: 700; color: var(--st-ink-muted); }
+.tool__pre { flex: 1; margin: 0; max-height: 320px; overflow: auto; padding: 9px 11px; border-radius: var(--mt-r-ctl, 8px); background: var(--st-code-bg);
+             color: var(--st-code-ink); font-family: var(--st-font-mono); font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-solo { margin: 4px 0; }
+@media (max-width: 640px) {
+  .tool__server { display: none; }
+  .tool__body { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
+  .trace { padding: 2px 12px 12px 10px; }
+  .think-head { padding-left: 14px; gap: 8px; }
+  .think-head__btn .think-lv, .think-head__btn .trace-bar { display: none; }
+  .think-cap__nums { display: none; }
+  .msg-error__text, .msg-error__btns { margin-left: 0; }
+}
+
+/* an error under what the answer had written: what happened, when, Try again and Copy error */
+.msg-error { margin-top: 6px; padding: 14px 16px 16px; border-radius: var(--mt-r-card, 12px); background: var(--st-danger-tint); }
+.msg-error__head { display: flex; align-items: center; gap: 9px; color: var(--st-danger-text); }
+.msg-error__head b { font-size: var(--st-fs-md); }
+.msg-error__when { margin-left: auto; font-family: var(--st-font-mono); font-size: 12px; color: var(--st-ink-muted); }
+.msg-error__text { margin: 6px 0 0 25px; font-size: var(--st-fs-md); line-height: 1.6; color: var(--st-ink-soft); }
+.msg-error__btns { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0 25px; }
+.msg-error__btns .btn { border-radius: var(--mt-r-ctl, 8px); }
+.msg-error__retry { background: var(--st-ink); color: var(--st-bg); }
+.msg-error__retry:hover { background: var(--st-ink-soft); color: var(--st-bg); }
+.msg-error__copy { border: 1px solid color-mix(in srgb, var(--st-ink-muted) 35%, transparent); }
+
+/* the answer's tokens and speed on its bar, as Lumo: "698 tokens · 44 tok/s" (figures in mono, units a tone lower), its
+   details on hover or focus, above it (below when the chat has no room above) - labels on the left, dim, values on the
+   right, a rule before the question read */
+.msg-speed { position: relative; display: inline-flex; align-items: center; height: 28px; margin-left: 8px; padding: 0 10px 0 8px;
+             border: 1px solid var(--mt-ctl-bd, var(--st-line-strong)); border-radius: var(--mt-r-ctl, 8px);
+             font-size: 12.5px; color: var(--st-ink-muted); white-space: nowrap; cursor: default; outline: none; }
 .msg-speed[hidden] { display: none; }
-.msg-speed:hover .msg-speed-text, .msg-speed:focus-visible .msg-speed-text { color: var(--st-ink-soft); }
-.msg-speed:focus-visible { border-radius: 6px; box-shadow: 0 0 0 2px var(--st-focus, var(--st-accent)); }
+.msg-speed-text { display: inline-flex; align-items: center; gap: 6px; }
+.msg-speed-text > .st-icon { width: 14px; height: 14px; color: var(--st-accent-text); }
+.nu b { font-family: var(--st-font-mono); font-weight: 500; font-size: 12px; color: var(--st-ink-soft); }
+.msg-speed-text .sep, .reply-speed .sep { width: 3px; height: 3px; border-radius: 50%; background: currentColor; opacity: .5; }
+.msg-speed:hover, .msg-speed:focus-visible { color: var(--st-ink-soft); background: var(--st-fill); }
+.msg-speed:hover .nu b, .msg-speed:focus-visible .nu b { color: var(--st-ink); }
+.msg-speed:focus-visible { box-shadow: 0 0 0 2px var(--st-focus, var(--st-accent)); }
 .speed-details { position: absolute; z-index: 20; left: -8px; bottom: calc(100% + 6px); min-width: 260px; padding: 8px 13px;
-                 border-radius: 12px; background: var(--st-surface); box-shadow: var(--st-shadow-pop); font-size: var(--st-fs-sm);
+                 border-radius: var(--mt-r-card, 12px); background: var(--st-surface); box-shadow: var(--st-shadow-pop); font-size: var(--st-fs-sm);
                  color: var(--st-ink-soft); white-space: nowrap; opacity: 0; visibility: hidden; pointer-events: none;
                  transition: opacity .12s ease-out, visibility .12s; }
 .msg-speed.below .speed-details { bottom: auto; top: calc(100% + 6px); }
 .msg-speed:hover .speed-details, .msg-speed:focus-visible .speed-details { opacity: 1; visibility: visible; }
 @media (hover: none) { .msg-speed:focus .speed-details { opacity: 1; visibility: visible; } }   /* (a tap, on a phone) */
-/* the answer being written, as Lumo: "698 tokens · 44 tok/s" on a line under its text, a glowing dot before it */
-.reply-speed { display: flex; align-items: center; gap: 7px; margin-top: 6px; font-size: var(--st-fs-sm); color: var(--st-ink-muted);
-               white-space: nowrap; user-select: none; }
-.reply-speed[hidden] { display: none; }
-.reply-speed.live::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--st-accent);
-                            box-shadow: 0 0 6px var(--st-accent); }
 .speed-row { display: flex; justify-content: space-between; gap: 24px; line-height: 24px; }
 .speed-row > span:first-child { color: var(--st-ink-muted); }
+.speed-row > .num { font-family: var(--st-font-mono); font-size: 12px; }
 .speed-rule { height: 1px; margin: 5px 0; background: var(--st-hair); }
-
-/* an MCP tool call inside an answer */
-.tool { margin: 4px 0; border: 0; border-radius: var(--st-r-md); background: var(--st-card); font-size: var(--st-fs-md); }
-.tool[data-state="error"] { border-color: color-mix(in srgb, var(--st-danger) 35%, var(--st-line)); }
-.tool > summary { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 6px 12px; list-style: none; cursor: pointer; }
-.tool > summary::-webkit-details-marker { display: none; }
-.tool > summary > .st-icon:first-child { color: var(--st-accent-text); }
-.tool > summary > .st-icon:last-child { color: var(--st-ink-muted); transform: rotate(-90deg); transition: transform var(--st-dur); }
-.tool[open] > summary > .st-icon:last-child { transform: none; }
-.tool__name { font-family: var(--st-font-mono); font-size: var(--st-fs-sm); font-weight: 600; white-space: nowrap; }
-.tool__server, .tool__ms { font-size: var(--st-fs-xs); color: var(--st-ink-muted); white-space: nowrap; }
-.tool__preview { flex: 1; min-width: 0; font-size: var(--st-fs-sm); color: var(--st-ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tool__body { padding: 0 12px 12px; }
-.tool__label { margin: 8px 0 4px; font-size: var(--st-fs-xs); font-weight: 600; color: var(--st-ink-muted); }
-.tool__pre { margin: 0; max-height: 320px; overflow: auto; padding: 10px 12px; border-radius: var(--st-r-sm); background: var(--st-code-bg);
-             color: var(--st-code-ink); font-family: var(--st-font-mono); font-size: var(--st-fs-xs); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* the answer being written: "Writing · 698 tokens · 44 tok/s" under its text */
+.reply-speed { align-self: flex-start; display: inline-flex; align-items: center; gap: 7px; height: 28px; padding: 0 11px 0 9px;
+               border: 1px solid color-mix(in srgb, var(--st-accent) 45%, transparent); border-radius: var(--mt-r-ctl, 8px);
+               font-size: 12.5px; color: var(--st-accent-text); white-space: nowrap; user-select: none; }
+.reply-speed[hidden] { display: none; }
+.reply-speed__nums { display: inline-flex; align-items: center; gap: 7px; }
+.reply-speed__nums::before { content: ""; width: 3px; height: 3px; border-radius: 50%; background: currentColor; opacity: .5; }
+.reply-speed .nu { color: var(--st-ink-muted); }
+.reply-speed .nu b { color: var(--st-ink-soft); }
 
 /* ---------------------------------------------------------------- the message box */
 .chat__dock { flex: none; padding: 0 24px; position: relative; }
@@ -387,7 +515,8 @@
 .idea:hover { background: var(--st-surface-2); color: var(--st-ink); }
 .idea .st-icon { color: var(--st-accent-text); }
 
-.jump { position: absolute; z-index: 5; left: 50%; bottom: 150px; transform: translateX(-50%); display: grid; place-items: center;
+/* (in the dock, just above whatever it holds - the message box, the files on it, the bar of a message being edited) */
+.jump { position: absolute; z-index: 5; left: 50%; bottom: calc(100% + 12px); transform: translateX(-50%); display: grid; place-items: center;
         width: 36px; height: 36px; padding: 0; border-radius: 50%; border: 0; background: var(--st-fill);
         color: var(--st-ink); box-shadow: var(--st-shadow-pop); }
 .drop { position: absolute; inset: 12px; z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
@@ -489,7 +618,6 @@
   .composer-note { padding: 8px 0 6px; }
   .greeting--phone { padding: 16px; gap: 18px; }
   .greeting--phone h1 { margin-bottom: 4px; font-size: 22px; }
-  .jump { bottom: 130px; }
   /* (clear of the notch and the home indicator: a field under the status bar cannot be touched) */
   .dialog-scrim { padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom)); }
   .dialog-scrim--top { padding-top: max(12px, env(safe-area-inset-top)); }
