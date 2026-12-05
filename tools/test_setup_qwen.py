@@ -320,14 +320,21 @@ class Qwen4Quants(unittest.TestCase):
         self.assertEqual(asked, [[s1]])
 
     def test_recommended(self):
-        """The largest quant whose experts leave QWEN4_RAM_HEADROOM_GIB of the RAM: 32 GB UD-Q4_K_S (as before),
-        less the smallest, 64 GB the largest."""
+        """The largest quant whose experts, less the VRAM cache beyond an 8 GB GPU's, leave QWEN4_RAM_HEADROOM_GIB of
+        the RAM: 8 GB + 32 GB UD-Q4_K_S (as before), less RAM the smallest, more VRAM or RAM larger ones."""
         rec = mantissa.recommended_qwen_quant
         self.assertEqual(rec(31.6), Q4)
+        self.assertEqual(rec(31.6, 7.96), Q4)
         self.assertEqual(rec(23.6), "qwen4-35b-iq3_xxs")
         self.assertEqual(rec(15.6), "qwen4-35b-iq3_xxs")
         self.assertEqual(rec(28.0), "qwen4-35b-q3_k_xl")
         self.assertEqual(rec(63.0), "qwen4-35b-q4_k_xl")
+        self.assertEqual(rec(31.6, 6.0), "qwen4-35b-iq4_xs")
+        self.assertEqual(rec(31.6, 4.0), "qwen4-35b-q3_k_xl")
+        self.assertEqual(rec(31.6, 16.0), "qwen4-35b-q4_k_xl")
+        self.assertEqual(rec(15.6, 16.0), "qwen4-35b-iq3_xxs")
+        self.assertEqual(rec(23.6, 16.0), Q4)
+        self.assertEqual(mantissa.qwen4_cache_gib(3.0), 0.0)
 
     def test_choice(self):
         """--qwen-quant wins; --yes takes the recommended one on a first setup and the one set up before otherwise;
@@ -339,6 +346,7 @@ class Qwen4Quants(unittest.TestCase):
         with patch.object(mantissa, "ask", lambda q, opts, default, y: default):
             self.assertEqual(pick(yes(), {}, 31.6), Q4)
             self.assertEqual(pick(yes(), {}, 23.6), "qwen4-35b-iq3_xxs")
+            self.assertEqual(pick(yes(), {}, 31.6, 16.0), "qwen4-35b-q4_k_xl")
             self.assertEqual(pick(yes(), before, 31.6), "qwen4-35b-iq4_xs")
         self.assertEqual(pick(yes(), before), "qwen4-35b-iq4_xs")
         self.assertEqual(pick(yes(), {}), Q4)

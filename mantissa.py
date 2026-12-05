@@ -117,6 +117,11 @@ QWEN_QUANTS = tuple(QWEN_UNSLOTH)
 # the programs open): the setup recommends the largest quant whose experts fit the RAM less this - on 32 GB (31.6 GiB)
 # UD-Q4_K_S, the one measured there (18 GiB of experts; the RAM left at 120K of context was ~0.1 GB)
 QWEN4_RAM_HEADROOM_GIB = 13.0
+# the experts a GPU caches in VRAM are not kept in RAM: the VRAM less the engine's own ~3.3 GiB (dense weights, KV,
+# buffers) and a reserve for the desktop (0.9 GiB up to 7 GiB of VRAM, 1.2 above). The headroom above was measured
+# on an 8 GB GPU, so the recommendation credits only the cache beyond that GPU's (QWEN4_REF_VRAM_GIB)
+QWEN4_ENGINE_VRAM_GIB = 3.3
+QWEN4_REF_VRAM_GIB = 8.0
 QWEN_SHOWN = Q.SHOWN["qwen"]
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
@@ -2242,23 +2247,30 @@ def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path,
     return {"exe": str(VEXE), "mmproj": str(files[0]), "model": str(gguf), "gpu": True}
 
 
-def recommended_qwen_quant(ram_gib: float) -> str:
-    """The largest of unsloth's quants whose experts fit this RAM with QWEN4_RAM_HEADROOM_GIB to spare (32 GB:
-    UD-Q4_K_S; 24 GB: none fits - the smallest, UD-IQ3_XXS)."""
+def qwen4_cache_gib(vram_gib: float) -> float:
+    """GiB of experts a GPU with this VRAM caches (the VRAM less QWEN4_ENGINE_VRAM_GIB and the desktop's reserve)."""
+    return max(0.0, vram_gib - QWEN4_ENGINE_VRAM_GIB - (0.9 if vram_gib <= 7 else 1.2))
+
+
+def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB) -> str:
+    """The largest of unsloth's quants whose experts, less those the GPU caches beyond an 8 GB one's, fit this RAM
+    with QWEN4_RAM_HEADROOM_GIB to spare (8 GB + 32 GB: UD-Q4_K_S; 16 GB + 32 GB: UD-Q4_K_XL; 6 GB + 32 GB:
+    UD-IQ4_XS; 8 GB + 24 GB: none fits - the smallest, UD-IQ3_XXS)."""
+    room = ram_gib - QWEN4_RAM_HEADROOM_GIB + qwen4_cache_gib(vram_gib) - qwen4_cache_gib(QWEN4_REF_VRAM_GIB)
     best = QWEN_QUANTS[0]
     for key in QWEN_QUANTS:
         try:
             gib = qwen_entry(key).get("experts_gib")
         except (SystemExit, OSError, KeyError, ValueError):
             continue
-        if gib and gib <= ram_gib - QWEN4_RAM_HEADROOM_GIB:
+        if gib and gib <= room:
             best = key
     return best
 
 
-def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None) -> str:
+def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: float = QWEN4_REF_VRAM_GIB) -> str:
     """Which Qwen files: --qwen-quant (or a --model id that names them); else asked - unsloth's Q3 and Q4 quants of
-    Qwen4-35B-A3B, the one this PC's RAM fits best recommended (recommended_qwen_quant), the setup's before the
+    Qwen4-35B-A3B, the one this PC's RAM and VRAM fit best recommended (recommended_qwen_quant), the setup's before the
     default; --yes: the recommended one on a first setup, else the same as before."""
     given = getattr(a, "qwen_quant", None)
     if given:
@@ -2266,7 +2278,7 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None) -> str:
     before = str((prev.get("installer") or {}).get("qwen_quant") or "").lower()
     if ram_gib is None:
         return before if before in QWEN_UNSLOTH else QWEN4
-    rec = recommended_qwen_quant(ram_gib)
+    rec = recommended_qwen_quant(ram_gib, vram_gib)
     keys, options = [], []
     for key in QWEN_QUANTS:
         try:
@@ -2274,7 +2286,7 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None) -> str:
         except (SystemExit, OSError, KeyError, ValueError):
             continue
         keys.append(key)
-        note = "recommended for this PC's RAM" if key == rec else ("set up now" if key == before else None)
+        note = "recommended for this PC" if key == rec else ("set up now" if key == before else None)
         gib = f"{m['experts_gib']:.1f} GiB of experts in RAM" if m.get("experts_gib") else ""
         options.append((f"{Q.OTHERS[('qwen', key)].split()[-1]}  {m['download_gb']:.1f} GB", note,
                         f"{gib}; " + str(read_json(QWEN_UNSLOTH[key][1]).get("about") or "")))
@@ -2283,7 +2295,7 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None) -> str:
     default = keys.index(before) if before in keys else keys.index(rec) if rec in keys else 0
     pick = choose("Which quant?", ["unsloth's GGUFs of Qwen4-35B-A3B: the smaller, the less RAM its experts take and "
                                    "the faster on a small GPU;", f"the larger, the closer to the full model. This PC: "
-                                   f"{ram_gib:.0f} GiB of RAM."], options, default, a.yes)
+                                   f"{ram_gib:.0f} GiB of RAM, {vram_gib:.0f} GB of VRAM."], options, default, a.yes)
     return keys[pick]
 
 
@@ -2297,7 +2309,7 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     total, _ = mem_gb()
     vram = sum(g["vram_gb"] for g in pc["gpus"])
     step(2, "your choices")                            # 2
-    quant = choose_qwen_quant(a, prev, total)
+    quant = choose_qwen_quant(a, prev, total, vram)
     m = qwen_entry(quant)
     if vram + total < m["memory_gb"]:
         warn(f"{vram:.0f} GB of VRAM and {total:.0f} GB of RAM: below the ~{m['memory_gb']:.0f} GB that hold all of its "

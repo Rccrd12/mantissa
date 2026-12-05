@@ -15,8 +15,10 @@ downloads one, checks each file's sha256 and indexes it in place (`tools/iq_pack
 
 Any of unsloth's eight Q3 and Q4 quants runs. Each is two files: the weights with the MTP block, which differ, and
 the per-layer n-gram table (11.5 GB, IQ4_NL), which is the same file in all eight, so a second quant downloads only its
-first file. The setup asks which one and recommends the largest whose experts leave about 13 GiB of the RAM free
-(32 GB: UD-Q4_K_S; 24 GB or less: UD-IQ3_XXS); `--qwen-quant` (or `--model`) names one without asking.
+first file. The setup asks which one and recommends the largest whose experts leave about 13 GiB of the RAM free with an
+8 GB GPU; a GPU with more VRAM caches more experts there (its VRAM less ~3.3 GiB for the engine and ~1.2 GiB for the
+desktop), which the RAM no longer holds, and a smaller one fewer (8 GB + 32 GB: UD-Q4_K_S; 6 GB + 32 GB: UD-IQ4_XS;
+4 GB + 32 GB: UD-Q3_K_XL; 16 GB + 32 GB: UD-Q4_K_XL; 24 GB of RAM or less: UD-IQ3_XXS); `--qwen-quant` (or `--model`) names one without asking.
 
 | `--qwen-quant` | Files | Download | Experts in RAM |
 | --- | --- | ---: | ---: |
@@ -29,8 +31,8 @@ first file. The setup asks which one and recommends the largest whose experts le
 | `qwen4-35b-q4_k_m` | UD-Q4_K_M: IQ4_XS / Q4_K / Q5_K experts, Q5_K / Q6_K down | 35.2 GB | 18.8 GiB |
 | `qwen4-35b-q4_k_xl` | UD-Q4_K_XL: Q4_K / Q5_K experts, Q5_K / Q6_K down | 36.2 GB | 19.9 GiB |
 
-All run on NVIDIA from Volta (V100) on, Linux and Windows, made for one 8 GB GPU; the RAM they need is about the
-experts plus 13 GiB. The tensor types of every file, layer by layer, are in
+All run on NVIDIA from Volta (V100) on, Linux and Windows, made for one 8 GB GPU; with it, the RAM they need is about
+the experts plus 13 GiB. The tensor types of every file, layer by layer, are in
 [bench/qwen4-quants.md](../bench/qwen4-quants.md).
 
 - **Experts:** 40 layers of 256, 8 a token. They sit in RAM (18 GiB in UD-Q4_K_S); the ones a conversation uses most stay in VRAM,

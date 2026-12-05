@@ -13,8 +13,9 @@ repository's git history and on Project Maya's releases page.
 UD-Q3_K_XL, UD-IQ4_XS, UD-IQ4_NL, UD-Q4_K_M and UD-Q4_K_XL: 28.7 to 36.2 GB, with 13.2 to 19.9 GiB of experts in RAM
 ([docs/MODELS.md](docs/MODELS.md#qwen4-35b-a3b)).
 
-- **The setup asks which one**, and recommends the largest whose experts leave about 13 GiB of the RAM free (32 GB:
-  UD-Q4_K_S, as before; 24 GB or less: UD-IQ3_XXS). `--qwen-quant` or `--model` names one without asking
+- **The setup asks which one**, and recommends the largest whose experts leave about 13 GiB of the RAM free, less
+  the experts a GPU larger than 8 GB caches in VRAM (8 GB + 32 GB: UD-Q4_K_S, as before; 6 GB + 32 GB: UD-IQ4_XS;
+  16 GB + 32 GB: UD-Q4_K_XL; 24 GB of RAM or less: UD-IQ3_XXS). `--qwen-quant` or `--model` names one without asking
   (`qwen4-35b-iq3_xxs` ... `qwen4-35b-q4_k_xl`; `qwen4-35b` is still UD-Q4_K_S). The Models page lists all eight.
 - **The n-gram table is downloaded once:** it is the same 11.5 GB file in every quant, so a second quant hard-links
   it from the first one's folder and downloads only its own weights.
