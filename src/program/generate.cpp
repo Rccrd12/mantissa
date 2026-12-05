@@ -5899,7 +5899,7 @@ int main(int argc, char** argv) {
         std::vector<double> df_q(32, 0.0);
         int df_n = 0;
         double df_ms = 0;
-        // MANTISSA_DFLASH2_PROF=1: the GPU time of the verifier's commit, the drafter's commit and its block, a round
+        // MANTISSA_DFLASH2_PROF=1: the GPU time of the drafter's commit, its block and the verifier's commit, a round
         static const bool df_prof = [] { const char* v = std::getenv("MANTISSA_DFLASH2_PROF"); return v != nullptr && std::atoi(v) != 0; }();
         cudaEvent_t df_ev[4] = {};
         double df_gpu_ms[3] = {0, 0, 0};
@@ -5983,7 +5983,7 @@ int main(int argc, char** argv) {
             bool adapt_ok = true;
             const bool adapt_now = !drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0;
             if (adapt_now && adapt_on_thread) adapt_thr = std::thread([&] { adapt_ok = adapt(); });
-            bool will_draft = use_mtp;   // (worked out first: the draft is queued behind a deferred commit)
+            bool will_draft = use_mtp || use_df;   // (worked out first: the draft is queued behind a deferred commit)
             {
                 size_t n_out = produced.size();
                 bool eos_pre = false;
@@ -5995,12 +5995,31 @@ int main(int argc, char** argv) {
                 will_draft = will_draft && !eos_pre && (int64_t) n_out < o.max_new;
             }
             const bool defer = will_draft && strata::core::Verifier::defer_enabled();
-            if (df_prof) cudaEventRecord(df_ev[0], ver.stream());
-            if (!ver.commit(a + 1, err, defer) || (defer && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
+            // --dflash2: the kept rows join the drafter's context and its block from the new token goes out first, ahead
+            // of the verifier's commit (which it does not read) and of the adaptive tier's host work: take() below
+            // waits for the block alone (Basalt orders them so; the tier's ~3.5 ms a round ran before the block)
+            bool df_launched = false;
+            if (use_df) {
+                const Clock::time_point td = Clock::now();
+                if (df_prof) cudaEventRecord(df_ev[0], ver.stream());
+                bool ok = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
+                if (df_prof) cudaEventRecord(df_ev[1], ver.stream());
+                if (ok && will_draft) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
+                if (df_prof) cudaEventRecord(df_ev[2], ver.stream());
+                df_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+                if (!ok) {
+                    if (adapt_thr.joinable()) adapt_thr.join();
+                    std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
+                    return 1;
+                }
+            }
+            if (!ver.commit(a + 1, err, defer) ||
+                (defer && use_mtp && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
                 return 1;
             }
+            if (df_prof && use_df) cudaEventRecord(df_ev[3], ver.stream());   // (after the verifier's commit)
             ++rounds;
             drafts_total += T - 1;
             drafts_ok += a;
@@ -6034,20 +6053,14 @@ int main(int argc, char** argv) {
             }
             const unsigned long long fr2 = fault_trace_on() ? fault_count() : 0;
             if (adapt_now && !adapt_on_thread) adapt_ok = adapt();   // (the GPU commits and drafts meanwhile)
-            bool drafted = defer ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) o.spec_min_p)
+            bool drafted = defer && use_mtp ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) o.spec_min_p)
                                  : !use_mtp || (int64_t) produced.size() >= o.max_new ||
                                        mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
                                                  (float) o.spec_min_p);
             if (use_df) {   // the kept rows join the block drafter's context, then one block from the new token
                 if (!from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
                 const Clock::time_point td = Clock::now();
-                if (df_prof) cudaEventRecord(df_ev[1], ver.stream());
-                drafted = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
-                if (df_prof) cudaEventRecord(df_ev[2], ver.stream());
-                drafted = drafted &&
-                          ((int64_t) produced.size() >= o.max_new || dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err));
-                if (df_prof) cudaEventRecord(df_ev[3], ver.stream());
-                df_n = drafted ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(o.spec - 1, 31)) : 0;
+                df_n = df_launched ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(o.spec - 1, 31)) : 0;
                 df_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
                 if (df_prof && cudaEventSynchronize(df_ev[3]) == cudaSuccess) {   // MANTISSA_DFLASH2_PROF=1: GPU spans
                     for (int k = 0; k < 3; ++k) {
@@ -6135,7 +6148,7 @@ int main(int argc, char** argv) {
                         (long long) dflash2.rounds, (double) dflash2.vram_bytes() / 1048576.0);
             std::printf("%-24s %s\n", "window costs (ms)", policy.cost_text().c_str());
             if (df_prof_n > 0)
-                std::printf("%-24s %.3f ms verifier commit, %.3f ms drafter commit, %.3f ms block a round (GPU, %lld rounds)\n",
+                std::printf("%-24s %.3f ms drafter commit, %.3f ms block, %.3f ms verifier commit a round (GPU, %lld rounds)\n",
                             "dflash2 gpu", df_gpu_ms[0] / (double) df_prof_n, df_gpu_ms[1] / (double) df_prof_n,
                             df_gpu_ms[2] / (double) df_prof_n, (long long) df_prof_n);
         }

@@ -99,6 +99,13 @@ private:
     };
     void* dev(size_t bytes, bool& ok);
     void forward(cudaStream_t s);   // the block, from tok_[0] and pos_[0] on the device (captured once as a graph)
+    /// MANTISSA_DFLASH2_PROF=2: the block run eagerly 32 times with events between its stages, the mean of each
+    /// stage printed once (the first draft that has a context).
+    void profile_stages(cudaStream_t s);
+    void mark(int stage, cudaStream_t s);   // (an event at stage boundary `stage` while profiling)
+    std::vector<cudaEvent_t> prof_ev_;
+    std::vector<int> prof_stage_;
+    bool profiled_ = false;
     void note_one(int32_t t, cudaStream_t s);
     /// y[T][m.rows] = x[T][m.K] m^T, 8 rows at a time (a Q8_0 m: x quantized to q8_1 in xq_ first; a BF16 m: x as is).
     void gemm(const Mat& m, const float* x, float* y, int T, cudaStream_t s) const;
@@ -128,6 +135,7 @@ private:
     std::vector<int64_t> cell_pos_;     // per ring cell: the position it holds (-1: none) and its token
     std::vector<int32_t> cell_tok_;
     cudaGraphExec_t graph_ = nullptr;
+    cudaEvent_t done_ = nullptr;   // recorded after each block: take() waits for it, not for what follows on the stream
     bool graph_off_ = false;
     // scratch
     float* taps_ = nullptr;

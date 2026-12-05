@@ -176,6 +176,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     for (int32_t* p : {h_ctx_, h_cols_, h_pos_})
         if (p) cudaFreeHost(p);
     if (graph_) cudaGraphExecDestroy(graph_);
+    if (done_) cudaEventDestroy(done_);
 }
 
 void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
@@ -606,32 +607,42 @@ void Dflash2Drafter::forward(cudaStream_t s) {
     cudaMemcpyAsync(tok_, h_tok_, 4, cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(pos_, h_pos_, 8, cudaMemcpyHostToDevice, s);
     native_embed()->gather_dev(tok_, B, x_, s);
+    mark(0, s);
     for (int l = 0; l < c_.layers; ++l) {
         const Layer& D = L_[(size_t) l];
         // attention, between the convolution's two halves
         k::native_qsa_rms_norm_weighted(x_, D.attn_norm, xn_, (int) N, B, c_.eps, s);
         gemm(D.conv_a, xn_, dyn_, B, s);
         k::dflash2::dyn_conv2(xn_, dyn_, 4 * groups, D.base_a, bh_, B, N, c_.conv_group, s);
+        mark(1, s);
         gemm(D.q, bh_, q_, B, s);
         gemm(D.k, bh_, kb_, B, s);
         gemm(D.v, bh_, vb_, B, s);
+        mark(2, s);
         k::dflash2::qk_prepare(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, c_.theta, 0, B, c_.n_head, c_.n_kv, qo_,
                                ring_k_[(size_t) l], ring_v_[(size_t) l], cap_, s, pos_);
+        mark(3, s);
         k::dflash2::window_attn(qo_, ring_k_[(size_t) l], ring_v_[(size_t) l], 0, B, c_.n_head, c_.n_kv, c_.window, cap_,
                                 c_.causal, ao_, att_, s, pos_);
+        mark(4, s);
         gemm(D.o, ao_, tmp_, B, s);
         k::dflash2::dyn_conv2(tmp_, dyn_ + 2 * groups, 4 * groups, D.base_a + 2 * N, bh_, B, N, c_.conv_group, s);
         k::add_inplace(x_, bh_, (int64_t) B * N, s);
+        mark(5, s);
         // the MLP, likewise
         k::native_qsa_rms_norm_weighted(x_, D.post_norm, xn_, (int) N, B, c_.eps, s);
         gemm(D.conv_f, xn_, dyn_, B, s);
         k::dflash2::dyn_conv2(xn_, dyn_, 4 * groups, D.base_f, bh_, B, N, c_.conv_group, s);
+        mark(6, s);
         gemm(D.gate, bh_, g_, B, s);
         gemm(D.up, bh_, u_, B, s);
+        mark(7, s);
         k::dflash2::swiglu(g_, u_, h_, (int64_t) B * c_.ff, s);
         gemm(D.down, h_, tmp_, B, s);
+        mark(8, s);
         k::dflash2::dyn_conv2(tmp_, dyn_ + 2 * groups, 4 * groups, D.base_f + 2 * N, bh_, B, N, c_.conv_group, s);
         k::add_inplace(x_, bh_, (int64_t) B * N, s);
+        mark(9, s);
     }
     // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
     k::native_qsa_rms_norm_weighted(x_ + N, norm_, xn_, (int) N, D1, c_.eps, s);
@@ -640,11 +651,52 @@ void Dflash2Drafter::forward(cudaStream_t s) {
         k::native_mmvq(head_->type(), dhead_, xq_, logits_, (int) N, (int) n_cols_, D1, s);
     else
         k::native_mmvq(head_->type(), head_->weights(), xq_, logits_, (int) N, (int) n_cols_, D1, s);
+    mark(10, s);
     k::dflash2::topk_logprobs(logits_, D1, (int) n_cols_, dvocab_, c_.top_k, cand_ids_, cand_lp_, s, cols_dev_);
+    mark(11, s);
     gemm(sel_h_, xn_, selh_, D1, s);
+    mark(12, s);
     k::dflash2::candidate_path(cand_ids_, cand_lp_, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, ids_, conf_, s);
     cudaMemcpyAsync(h_ids_, ids_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
     cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
+    mark(13, s);
+}
+
+void Dflash2Drafter::mark(int stage, cudaStream_t s) {
+    if (prof_ev_.empty() || prof_stage_.size() >= prof_ev_.size()) return;
+    cudaEventRecord(prof_ev_[prof_stage_.size()], s);
+    prof_stage_.push_back(stage);
+}
+
+void Dflash2Drafter::profile_stages(cudaStream_t s) {
+    static const char* const kName[14] = {"start (embedding)", "attn norm + conv", "q k v", "qk prep (rope, cache)",
+                                          "window attention", "o + conv + add", "mlp norm + conv", "gate + up",
+                                          "swiglu + down", "conv + add", "head (norm, quantize, mmvq)", "top-k",
+                                          "selector projection", "candidate path + copies"};
+    constexpr int kRuns = 32;
+    prof_ev_.resize(16 + 9 * (size_t) c_.layers);
+    for (cudaEvent_t& e : prof_ev_) cudaEventCreate(&e);
+    double ms[14] = {};
+    double total = 0;
+    for (int r = 0; r < kRuns; ++r) {
+        prof_stage_.clear();
+        mark(0, s);   // (the copies of tok and pos and the embedding land in stage 0)
+        forward(s);
+        cudaStreamSynchronize(s);
+        for (size_t i = 1; i < prof_stage_.size(); ++i) {
+            float t = 0.0f;
+            cudaEventElapsedTime(&t, prof_ev_[i - 1], prof_ev_[i]);
+            ms[prof_stage_[i]] += t;
+            total += t;
+        }
+    }
+    std::fprintf(stderr, "mantissa dflash2: block stages (eager, mean of %d, %d layers summed): %.3f ms in all\n", kRuns,
+                 c_.layers, total / kRuns);
+    for (int k = 0; k < 14; ++k)
+        if (ms[k] > 0) std::fprintf(stderr, "  %-28s %.3f ms\n", kName[k], ms[k] / kRuns);
+    for (cudaEvent_t& e : prof_ev_) cudaEventDestroy(e);
+    prof_ev_.clear();
+    prof_stage_.clear();
 }
 
 bool Dflash2Drafter::draft(int32_t anchor, int64_t pos, cudaStream_t s, std::string& err) {
@@ -658,6 +710,11 @@ bool Dflash2Drafter::draft(int32_t anchor, int64_t pos, cudaStream_t s, std::str
     h_tok_[0] = anchor;
     h_pos_[0] = (int32_t) pos;
     for (int t = 0; t < c_.block; ++t) cell_pos_[(size_t) ((pos + t) % cap_)] = -1;   // (the block's own cells)
+    if (!profiled_ && pos >= 64) {   // MANTISSA_DFLASH2_PROF=2: the stages once, with a context behind the block
+        profiled_ = true;
+        static const bool on = [] { const char* v = std::getenv("MANTISSA_DFLASH2_PROF"); return v != nullptr && std::atoi(v) >= 2; }();
+        if (on) profile_stages(s);
+    }
     try {
         if (graph_ == nullptr && !graph_off_) {   // captured once: the block reads its anchor and position on the device
             cudaGraph_t g = nullptr;
@@ -682,6 +739,11 @@ bool Dflash2Drafter::draft(int32_t anchor, int64_t pos, cudaStream_t s, std::str
         err = std::string("dflash2 draft: ") + e.what();
         return false;
     }
+    if (done_ == nullptr && cudaEventCreateWithFlags(&done_, cudaEventDisableTiming) != cudaSuccess) done_ = nullptr;
+    if (done_ != nullptr && cudaEventRecord(done_, s) != cudaSuccess) {
+        cudaEventDestroy(done_);
+        done_ = nullptr;
+    }
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: draft failed on the device"; return false; }
     ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++rounds;
@@ -689,7 +751,9 @@ bool Dflash2Drafter::draft(int32_t anchor, int64_t pos, cudaStream_t s, std::str
 }
 
 int Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n) {
-    cudaStreamSynchronize(s);
+    // the block's own event: what was queued behind it (the verifier's commit) need not finish first
+    if (done_ != nullptr) cudaEventSynchronize(done_);
+    else cudaStreamSynchronize(s);
     const int n = std::min(drafts(), max_n);
     std::copy(h_ids_, h_ids_ + n, ids);
     std::copy(h_conf_, h_conf_ + n, conf);
