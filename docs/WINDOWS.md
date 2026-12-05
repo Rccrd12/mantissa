@@ -20,7 +20,6 @@ It needs the NVIDIA driver 580 or newer, 8 GB of VRAM or more and 32 GB of RAM.
   before deleting them.
 * The installer isn't code-signed yet: SmartScreen may show "Windows protected your PC" (**More info**, then
   **Run anyway**).
-* `Mantissa-Windows-portable.zip` is the same folder: extract it and double-click `START-MANTISSA.bat`.
 
 How it's built: `.github/workflows/windows-release.yml` and [packaging/windows](../packaging/windows/README.md).
 

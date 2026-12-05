@@ -12,7 +12,7 @@ Double-click <code>Mantissa-Setup.exe</code>, start Mantissa from the Start menu
 <a href="docs/models/qwen4-35b-a3b.md"><b>Qwen4-35B-A3B: the full guide</b></a> ·
 <a href="docs/models/inkling-2-mini.md"><b>Inkling 2 Mini: the full guide</b></a> ·
 <a href="#quick-start"><b>Quick start</b></a> ·
-<a href="https://github.com/Rccrd12/mantissa/releases/latest"><b>All downloads</b></a>
+<a href="https://github.com/Rccrd12/mantissa/releases"><b>Releases</b></a>
 </p>
 
 Mantissa runs models that don't fit on your GPU from the GGUF files as Unsloth publishes them, computed as they are: no pruning, no requantizing. The experts that don't fit on the card stay in RAM, the ones the conversation is using are kept in VRAM, and the CPU computes the rest at the same time. Each model gets an engine built around its own shape, and each is plug and play: give it the model and a context size, and it picks the rest.
@@ -46,7 +46,6 @@ Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 p
 * **About twice llama.cpp's best** on the 8 GB laptop at 128K (35–40 tok/s against 17–20), and faster on long prompts too: 37K tokens in 33–37 s.
 * **From 24 GB down to 4 GB.** The fastest engine measured on the same file from 16 GB down, about 20 tok/s on 4 GB, and every expert in VRAM on a 24 GB card.
 * **Plug and play.** At load it measures the VRAM, the PCIe link and the CPU, and sets itself.
-* **Prebuilt for Windows.** [Download](https://github.com/Rccrd12/mantissa/releases/latest), run, nothing to compile.
 
 **[Inkling 2 Mini: the full guide →](docs/models/inkling-2-mini.md)** Benchmarks on the laptop and from 24 GB down to 4 GB, setup, how it works, limits.
 
@@ -69,7 +68,7 @@ You need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 8 GB of VRAM or more, th
 2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long your conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it (34.2 GB, after showing you the size and asking), and builds its index.
 3. The chat, the monitor and the models open in your browser at http://127.0.0.1:8080. Other programs can use the same model at `http://127.0.0.1:8080/v1` (OpenAI) or `/v1/messages` (Anthropic).
 
-Closing Mantissa's window stops it. Every release also has `Mantissa-Windows-portable.zip`, the same app as a folder to extract.
+Closing Mantissa's window stops it.
 
 ### Linux, or from the source
 
@@ -82,7 +81,7 @@ git clone https://github.com/Rccrd12/mantissa && cd mantissa
 
 The first run checks the PC, builds the engine, asks before downloading the model (34.2 GB) and opens the dashboard on http://127.0.0.1:8080. More in [the Qwen4 guide](docs/models/qwen4-35b-a3b.md#quick-start).
 
-**Inkling 2 Mini** (NVIDIA RTX 30 or newer, 4 GB of VRAM or more, 24 GB of RAM): on Windows, the [latest release](https://github.com/Rccrd12/mantissa/releases/latest) has an installer and a zip, nothing to compile. On Linux, or to build it yourself: [the Inkling guide](docs/models/inkling-2-mini.md#build-from-source-linux-and-windows).
+**Inkling 2 Mini** (NVIDIA RTX 30 or newer, 4 GB of VRAM or more, 24 GB of RAM): built from the source on Linux and Windows: [the Inkling guide](docs/models/inkling-2-mini.md#build-from-source-linux-and-windows).
 
 Both answer as an OpenAI- and Anthropic-compatible server. Numbers from your own card are welcome as a [Speed report](https://github.com/Rccrd12/mantissa/issues/new?template=speed_report.yml). The rest of the docs: [models](docs/MODELS.md), [setup](docs/SETUP.md), [settings](docs/SETTINGS.md), [Windows](docs/WINDOWS.md).
 

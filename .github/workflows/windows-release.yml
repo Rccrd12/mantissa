@@ -9,7 +9,8 @@
 #   per-user installer (package.py, mantissa-ik2.iss).
 # A tester needs only the NVIDIA driver (580 or newer: CUDA 13), no CUDA toolkit, Visual Studio or Python.
 #
-# A tag v* builds them and makes a DRAFT release: a maintainer reads it and presses Publish.  "Run workflow" with
+# A tag v* builds them and makes a DRAFT release with Mantissa-Setup.exe alone (the portable zip and Inkling's files
+# stay the run's artifacts): a maintainer reads it and presses Publish.  "Run workflow" with
 # release_tag does the same without pushing a tag first (the tag is made at the commit when the draft is published).  A
 # pull request that changes the packaging, or "Run workflow" by hand, builds the same files as Actions artifacts only.
 name: windows-release
@@ -318,17 +319,12 @@ jobs:
 
   release:
     if: github.ref_type == 'tag' || github.event.inputs.release_tag != ''
-    needs: [ik2, app]
+    needs: [app]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      # (the release's files only: not the app job's intermediate engines)
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          pattern: mantissa-ik2-windows-x64-*
-          merge-multiple: true
+      # (the release holds Mantissa-Setup.exe alone; the portable zip and Inkling's files stay this run's artifacts)
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -348,13 +344,7 @@ jobs:
           2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long the conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it from Hugging Face after showing the size and asking, and builds its index.
           3. The chat opens in your browser at \`http://127.0.0.1:8080/\` when the model is ready. Other programs can use \`http://127.0.0.1:8080/v1\` (OpenAI) or \`/v1/messages\` (Anthropic).
 
-          \`Mantissa-Windows-portable.zip\` is the same app as a folder: extract it and double-click \`START-MANTISSA.bat\`.
-
-          ### Inkling 2 Mini (mantissa-ik2)
-
-          \`mantissa-ik2-windows-x64-${RELEASE_TAG}-setup.exe\` (or the \`.zip\`) serves Inkling 2 Mini on \`http://127.0.0.1:18000/v1\`, model \`inkling-2-mini\`: an NVIDIA RTX 30 / 40 / 50 series GPU (or A100 / L4) with 4 GB of VRAM or more (8 GB for ~35-40 tok/s), driver 580 or newer, 24 GB of RAM or more (32 GB comfortable), ~20 GB of disk. Start **Inkling 2 Mini** from the Start menu; the first start asks before downloading the model (17.6 GB). \`START-MANTISSA-IK2.bat --model D:\\path\\Inkling-2-Mini-UD-Q4_K_XL.gguf\` uses a copy you already have.
-
-          Built with CUDA ${CUDA_VERSION} (Mantissa for sm_75, 80, 86, 89 and 120; mantissa-ik2 for sm_80, 86, 89 and 120) by the [windows-release workflow](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
+          Built with CUDA ${CUDA_VERSION} for sm_75, 80, 86, 89 and 120 by the [windows-release workflow](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
           EOF
-          gh release create "$RELEASE_TAG" dist/*.exe dist/*.zip dist/*.sha256 --repo "$GITHUB_REPOSITORY" \
+          gh release create "$RELEASE_TAG" dist/Mantissa-Setup.exe dist/Mantissa-Setup.exe.sha256 --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --draft --title "Mantissa $RELEASE_TAG for Windows" --notes-file notes.md

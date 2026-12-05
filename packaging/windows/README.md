@@ -15,7 +15,7 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   `build/` (the engine, cuBLAS, the CUDA runtime, `MANTISSA-BUILD.json` saying `"prebuilt"`), `build-vision/`,
   `python/` (the embeddable CPython 3.12 with the setup's packages and Textual), `serve/`, `tools/`, `docs/`,
   llama.cpp's `gguf-py`, `START-MANTISSA.bat` (from `START-MANTISSA-APP.bat`), `mantissa_app.py`, `mantissa.ico` - and
-  the same folder as `Mantissa-Windows-portable.zip`.
+  the same folder as `Mantissa-Windows-portable.zip` (an artifact of the workflow's run, not in the release).
 * With `"prebuilt"` in `build/MANTISSA-BUILD.json`, `mantissa.py` (`prebuilt()`) asks for no CUDA toolkit, compiler or
   CMake: it checks that the GPU is one the engine was compiled for and the driver, and never compiles. The rest of the
   setup is the source's own: the context, the model found on the PC or downloaded after asking, the pack, the config,
@@ -47,6 +47,7 @@ double-clicks `START-MANTISSA-IK2.bat`.
 ## A release
 
 Push a tag `v*` (for example `v1.2.0`: the dashboard's update check reads plain `vX.Y.Z` tags). The workflow builds both, and makes a **draft** release
-with them and their `.sha256`; read it and press Publish. Or, without pushing a tag: "Run workflow" on the Actions page with `release_tag` set does the
+with `Mantissa-Setup.exe` and its `.sha256` alone (the portable zip and Inkling's zip and installer stay the run's
+artifacts); read it and press Publish. Or, without pushing a tag: "Run workflow" on the Actions page with `release_tag` set does the
 same (the tag is made at that commit when the draft is published). A pull request that changes these files, or "Run
 workflow" with `release_tag` empty, builds the same files as an artifact only.
