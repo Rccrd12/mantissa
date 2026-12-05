@@ -138,7 +138,6 @@ html, body { background: var(--mt-ground); }
 .you__bubble { border-radius: 22px 22px 6px 22px; background: var(--st-surface-2); padding: 12px 18px; }
 .answer { color: var(--st-ink); }
 /* (the light theme's green for text on white: the dark theme's pale one is set on :root above) */
-[data-theme="light"] .thread { --st-ok-text: #047857; }
 /* a code block (md.js): the language and how many lines on its head, the copy a labelled key; the lines numbered in a
    gutter that stays put when the code scrolls sideways (gone when the lines wrap, and on a phone) */
 .code { position: relative; border: 0; border-radius: var(--mt-r-card, 12px); }
