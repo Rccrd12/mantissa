@@ -659,7 +659,7 @@ function Savings() {
   const since = r && r.since ? new Date(r.since * 1000).toLocaleDateString([], {month: "short", day: "numeric"}) : "";
   const models = (r && r.models) || [];
   return html`${err ? html`<p class="set-note">${err}</p>` : !r ? html`<p class="set-note">Reading the prices…</p>`
-      : !(r.price_list || []).length ? html`<p class="set-note">Nothing is counted on this server: it runs without a model config.</p>`
+      : !(r.price_list || []).length ? html`<p class="set-note">Nothing to count: this server runs no model. Mantissa counts the tokens, and what they would have cost, once it runs one.</p>`
       : html`<section class="set-sec"><div class=${`set-group hero${models.length ? "" : " hero--one"}`}>
           <div class="hero__total"><span class="hero__k">Saved, compared with the API</span><b class="num">${usd(r.usd)}</b>
             <span class="hero__s">${since ? `since ${since}, ` : ""}at each model's API prices</span></div>
@@ -705,6 +705,10 @@ function UpdateCard() {
     title = "Couldn't check for updates";
     text = `${u.error}. Mantissa v${u.current || "?"} is running.`;
     acts = again("Try again");
+  } else if (u.none_published) {
+    title = `Mantissa v${u.current || "?"} is running`;
+    text = `${u.none_published} has no release published on GitHub yet, so there is nothing newer to get. Checked${when ? ` at ${when}` : ""}.`;
+    acts = again("Check again");
   } else if (u.latest) {
     tone = "ok"; icon = "check";
     title = "Up to date";

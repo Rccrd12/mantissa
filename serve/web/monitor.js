@@ -48,9 +48,9 @@ function Banners({m}) {
   if (eng.gpu_commit_capped_gb > 0) {   // (Windows: the page file kept experts off the GPU)
     out.push(["warn", `${fmt(eng.gpu_commit_capped_gb)} GB of experts stay off the GPU: Windows' page file is too small to hold them there. A page file of ${fmt(eng.pagefile_hint_gb)} GB keeps them on the GPU (System > About > Advanced system settings > Performance > Advanced > Virtual memory), then restart Mantissa.`]);
   }
-  const gpus = (m.hardware || {}).gpus || [{index: null, temp: (m.hardware || {}).gpu_temp}];
+  const gpus = (m.hardware || {}).gpus || [{index: null, temp: (m.hardware || {}).gpu_temp, temp_slow: (m.hardware || {}).gpu_temp_slow}];
   for (const g of gpus) {
-    if (g.temp != null && g.temp >= 87) out.push(["warn", `${g.index == null ? "The GPU" : `GPU ${g.index}`} is at ${fmt(g.temp)} °C: it may slow itself down to cool off.`]);
+    if (g.temp != null && g.temp >= hotOf(g)) out.push(["warn", `${g.index == null ? "The GPU" : `GPU ${g.index}`} is at ${fmt(g.temp)} °C: it may slow itself down to cool off.`]);
   }
   if (!out.length) return null;
   return html`<div class="banners">${out.map(([k, t]) => html`<div class=${`callout callout--${k}`} role=${k === "danger" ? "alert" : "status"}>
@@ -413,11 +413,12 @@ function gpuSegs(g, eng) {
     .map((d) => ({key: d.key, bytes: p[d.key] || 0, label: d.key === "drafter" && draft ? `Drafter (${draft})` : d.label}))
     .concat([{key: "free", label: "Free", bytes: g.free || 0}]);
 }
-// a GPU's NVML readings under its bar: load, power, temperature (warm from 80 °C, hot from 87) and PCIe link
+// a GPU's NVML readings under its bar: load, power, temperature (warm 7 °C before the card slows itself, hot from there)
+// and PCIe link
 function GpuStats({r}) {
   if (!r) return null;
   const gen = r.pcie_gen_max || r.pcie_gen, mb = r.pcie_rx_mb;
-  const heat = r.temp >= 87 ? "is-hot" : r.temp >= 80 ? "is-warm" : "";
+  const heat = r.temp >= hotOf(r) ? "is-hot" : r.temp >= hotOf(r) - 7 ? "is-warm" : "";
   return html`<span class="gpustat num">
     ${r.util != null ? html`<span><b>${fmt(r.util)}%</b> load</span>` : null}
     ${r.power != null ? html`<span><b>${fmt(r.power)}</b>${r.power_limit ? ` / ${fmt(r.power_limit)}` : ""} W</span>` : null}
@@ -555,7 +556,7 @@ function GpuMap({m}) {
 
 // ------------------------------------------------------------------ this machine: a meter a reading
 // Each reading a row: what it is (and a line under it), a meter where the reading has a top (a share, the card's VRAM,
-// the power limit, the RAM; the GPU's heat on a 100 °C scale with ticks where it gets warm (80) and slows itself (87)),
+// the power limit, the RAM; the GPU's heat on a 100 °C scale with ticks where it gets warm and where it slows itself),
 // else its last minute - and the figure.  No NVIDIA card: its five rows are left out.
 const METRICS = [
   {key: "gpu", label: "GPU active", icon: "gpu", series: "gpu_util", gpu: true,
@@ -570,7 +571,10 @@ const METRICS = [
   {key: "disk", label: "Disk read", icon: "disk", series: "disk_read_mb", tone: "info",
    tip: "What the drives read this second. A file the system already holds in RAM (its file cache) needs no read, so a model or n-gram table read before shows 0."},
 ];
-const WARM = 80, HOT = 87;
+// where a card slows itself to cool off: its own limit as its driver gives it (NVML), else 87 °C, where most do; warm
+// from 7 °C before
+const HOT = 87;
+const hotOf = (r) => (r && r.temp_slow) || HOT;
 // "Intel(R) Xeon(R) Processor @ 2.30GHz" -> "Intel Xeon"
 const cpuName = (s) => String(s || "").replace(/\((R|TM)\)/gi, "").replace(/\s+@.*$/, "").replace(/\b(CPU|Processor)\b/g, "")
   .replace(/\s+\d+-Core.*$/i, "").replace(/\s+/g, " ").trim();
@@ -588,6 +592,7 @@ function Machine({m, gpuEach}) {
   const big = hw.disk_read_mb != null && hw.disk_read_mb >= 1000;
   const frac = (a, b) => (a == null || !b ? null : Math.max(0, Math.min(1, a / b)));
   const gname = gpuName({name: (st.gpu_name || "").split(" + ")[0]});
+  const hot = hotOf({temp_slow: hw.gpu_temp_slow});
   // [the figure, its decimals, its unit, the line under the label, the meter's fill (null: the minute's line instead)]
   const v = {
     gpu: [hw.gpu_util, 0, "%", each ? per((g) => (g.util == null ? "–" : `${fmt(g.util)}%`)) : multi ? `mean of ${gpus.length} cards` : gname, frac(hw.gpu_util, 100)],
@@ -598,7 +603,7 @@ function Machine({m, gpuEach}) {
             each ? per((g) => (g.power == null ? "–" : `${fmt(g.power)}${g.power_limit ? `/${fmt(g.power_limit)}` : ""} W`))
                  : hw.gpu_power_limit ? `of its limit${multi ? ` (all ${gpus.length} cards)` : ""}` : "",
             frac(hw.gpu_power, hw.gpu_power_limit)],
-    temp: [hw.gpu_temp, 0, "°C", each ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : `${multi ? `hottest of ${gpus.length} cards · ` : ""}slows itself from ${HOT} °C`,
+    temp: [hw.gpu_temp, 0, "°C", each ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : `${multi ? `hottest of ${gpus.length} cards · ` : ""}${hw.gpu_temp_slow ? "slows itself" : "cards usually slow"} from ${hot} °C`,
            frac(hw.gpu_temp, 100)],
     pcie: [gen ? `Gen${gen}` : null, 0, hw.gpu_pcie_width ? `x${hw.gpu_pcie_width}` : "",
            each ? per((g) => `${sameLink ? "" : `${link(g)} `}${rate(g.pcie_rx_mb)}`)
@@ -610,7 +615,7 @@ function Machine({m, gpuEach}) {
       : [big ? hw.disk_read_mb / 1024 : hw.disk_read_mb, big ? 2 : hw.disk_read_mb < 10 ? 1 : 0, big ? "GB/s" : "MB/s",
          hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`, null],
   };
-  const heat = hw.gpu_temp >= HOT ? "is-hot" : hw.gpu_temp >= WARM ? "is-warm" : "";
+  const heat = hw.gpu_temp >= hot ? "is-hot" : hw.gpu_temp >= hot - 7 ? "is-warm" : "";
   const sub = [hasGpu ? gname + (multi ? ` ×${gpus.length}` : "") : "no NVIDIA GPU readings", cpuName(st.cpu_name),
                hw.ram_total ? `${gb(hw.ram_total, 0)} GB` : ""].filter(Boolean).join(" · ");
   return html`<section class="card machine" aria-label=${here("This machine", "Your PC")}>
@@ -621,7 +626,7 @@ function Machine({m, gpuEach}) {
         <span class="mrow__ic"><${Icon} name=${x.icon} sm/></span>
         <span class="mrow__l"><b>${x.label}</b><small class=${each && x.gpu ? "is-each" : ""}>${line}</small></span>
         ${f != null ? html`<span class=${`meter2${x.key === "temp" ? ` meter2--temp ${heat}` : ""}`} aria-hidden="true"><i style=${`width:${(100 * f).toFixed(1)}%`}></i>
-            ${x.key === "temp" ? html`<b style=${`left:${WARM}%`}></b><b class="is-hot" style=${`left:${HOT}%`}></b>` : null}</span>`
+            ${x.key === "temp" ? html`<b style=${`left:${hot - 7}%`}></b><b class="is-hot" style=${`left:${Math.min(hot, 100)}%`}></b>` : null}</span>`
           : html`<${Spark} values=${(h[x.series] || []).slice(-SPAN)} tone=${x.tone || ""} cls="mrow__spark"/>`}
         <${Mn} v=${val} d=${d} unit=${unit} cls="mrow__v"/></div>`;
     })}</div>
