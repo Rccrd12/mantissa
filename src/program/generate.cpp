@@ -44,9 +44,6 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
-#if defined(__x86_64__) || defined(_M_X64)
-#include <xmmintrin.h>
-#endif
 #include "strata/core/dflash2.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/failure.hpp"
@@ -298,7 +295,6 @@ struct Options {
     bool stop_eos = false;
     std::vector<int64_t> eos_ids = {248044, 248046};
     bool spec_split = false;   ///< opt-in split verify window (the overlap study: exact, ~7% slower)
-    int spec_split_min = 2;    ///< --spec-split-min N: only windows of N rows or more are split (wide block-drafter windows)
     /// --serve, multi-GPU layer split: "K" or "K1,K2,.." (the first layer of each later stage) or "auto" (placed
     /// from each GPU's free VRAM); empty = one GPU
     std::string layer_split;
@@ -603,33 +599,6 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
         std::fwrite(ids, sizeof(int32_t), (size_t) k, t->routing);
         std::fwrite(weights, sizeof(float), (size_t) k, t->routing);
     }
-}
-
-/// MANTISSA_CPU_WARM=1: while the CPU waits for the GPU to reach a layer, it reads ahead (prefetch) the RAM copies of
-/// the missed experts the last window routed there; the next window's pool often needs some of them again.
-size_t drive_warm(void* user, int64_t layer, const int32_t* ids, int n, size_t off, size_t budget) {
-    Drive* t = (Drive*) user;
-    strata::core::ExpertDispatch& d = t->d;
-    if (d.src == nullptr || d.host_res == nullptr) return SIZE_MAX;
-    const size_t bb = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
-    if (bb == 0) return SIZE_MAX;
-    size_t i = off / bb, b = off % bb, done = 0;
-    while (i < (size_t) n && done < budget) {
-        const int32_t e = ids[i];
-        const uint8_t* p = (e >= 0 && e < d.n_expert && d.host_res[(size_t) layer * (size_t) d.n_expert + (size_t) e] < 0)
-                               ? d.src->blob(layer, e) : nullptr;
-        if (p == nullptr) { ++i; b = 0; continue; }
-        const size_t end = std::min(bb, b + (budget - done));
-#if defined(__x86_64__) || defined(_M_X64)
-        for (size_t x = b; x < end; x += 64) _mm_prefetch((const char*) (p + x), _MM_HINT_T1);
-#else
-        for (size_t x = b; x < end; x += 64) __builtin_prefetch(p + x);
-#endif
-        done += end - b;
-        b = end;
-        if (b >= bb) { ++i; b = 0; }
-    }
-    return i >= (size_t) n ? SIZE_MAX : i * bb + b;
 }
 
 /// Plan v0.3 P6: the pool for a verify window.
@@ -1303,7 +1272,6 @@ int main(int argc, char** argv) {
         }
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;
-        else if (a == "--spec-split-min") { o.spec_split = true; o.spec_split_min = std::max(2, std::atoi(next("--spec-split-min"))); }
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
         else if (a == "--split-device") o.split_device = next("--split-device");
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
@@ -3706,7 +3674,7 @@ int main(int argc, char** argv) {
         for (int st = 0; st < n_stages && n_stages > 1; ++st) {
             split_drive.plan[st] = stage_ver(st).plan_sink();
             if (st > 0) {
-                stage_ver(st).set_split(o.spec_split, o.spec_split_min);
+                stage_ver(st).set_split(o.spec_split);
                 stage_ver(st).set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
             }
         }
@@ -3714,7 +3682,7 @@ int main(int argc, char** argv) {
         const strata::core::PoolMultiFn win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
         void* const win_pool_user = n_stages > 1 ? (void*) &split_drive : (void*) &drive;
         mem_mark("the verifier and the drafter's binding");
-        ver.set_split(o.spec_split, o.spec_split_min);
+        ver.set_split(o.spec_split);
         // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
         // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
@@ -5678,10 +5646,6 @@ int main(int argc, char** argv) {
         }
         const bool use_mtp = !o.mtp.empty();
         const bool use_df = dflash2.on();
-        if (const char* w = std::getenv("MANTISSA_CPU_WARM"); w != nullptr && std::atoi(w) != 0) {
-            ver.set_warm(&drive_warm, &drive);
-            std::fprintf(stderr, "mantissa generate: the CPU reads ahead the last window's experts while it waits\n");
-        }
         if (use_df) {
             ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets);
             // the prompt's latest 768 tokens that the draft vocabulary lacks join the drafter's head
@@ -5696,7 +5660,7 @@ int main(int argc, char** argv) {
         }
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
-        ver.set_split(o.spec_split, o.spec_split_min);
+        ver.set_split(o.spec_split);
         // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
         // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy

@@ -22,7 +22,6 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
-#include <cstdint>
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -43,7 +42,6 @@
 #include <vector>
 #include <chrono>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -353,7 +351,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
-    const int G = (split_ && T >= split_min_t_) ? 2 : 1;
+    const int G = (split_ && T >= 2) ? 2 : 1;
     static const bool dec_batch = [] { const char* v = std::getenv("MANTISSA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     auto stamp = [&](int64_t l, int i, int grp) { if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs); };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
@@ -1047,20 +1045,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         auto last_flush = a;
         uint32_t spins = 0;
         progress_at("verify window: waiting for the GPU to reach layer", l);
-        // the CPU's wait: the last window's experts of this layer read ahead (MANTISSA_CPU_WARM=1)
-        if (warm_fn_ != nullptr && warm_ids_.size() != (size_t) g.n_layers * kWarmMax) {
-            warm_ids_.assign((size_t) g.n_layers * kWarmMax, -1);
-            warm_n_.assign((size_t) g.n_layers, 0);
-        }
-        const int wn = warm_fn_ != nullptr && grp == 0 ? warm_n_[(size_t) l] : 0;
-        size_t woff = wn > 0 ? 0 : SIZE_MAX;
         while (*seq < want) {
-            if (woff != SIZE_MAX) {
-                woff = warm_fn_(warm_user_, l, warm_ids_.data() + (size_t) l * kWarmMax, wn, woff, 16384);
-                spins += 64;
-            } else {
-                strata_cpu_pause();
-            }
+            strata_cpu_pause();
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
@@ -1080,17 +1066,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
-        if (warm_fn_ != nullptr) {   // this window's distinct experts of the layer, for the next window's wait
-            int32_t* w = warm_ids_.data() + (size_t) l * kWarmMax;
-            int& wc = warm_n_[(size_t) l];
-            if (grp == 0) wc = 0;
-            const int32_t* ids = h_ids_ + (size_t) tb * ss.k;
-            for (int64_t i = 0; i < (int64_t) n * ss.k && wc < kWarmMax; ++i) {
-                bool seen = false;
-                for (int j = 0; j < wc && !seen; ++j) seen = w[j] == ids[i];
-                if (!seen) w[wc++] = ids[i];
-            }
-        }
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
