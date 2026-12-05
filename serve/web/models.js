@@ -6,7 +6,7 @@
 // off the list, and with its downloaded files - ticked - the dialog naming them and the GB freed; the running one only
 // after a switch to another); and the files in the models folders no model uses (POST /api/models/leftovers deletes one).
 import {html, useEffect, useRef, useState} from "./preact.js";
-import {api, ctxfmt, esc, fmt, isPhone, modelName, relTime} from "./lib.js";
+import {api, ctxfmt, esc, fmt, here, isPhone, modelName, relTime} from "./lib.js";
 import {S, confirmDialog, copyText, emit, toast} from "./state.js";
 import {estimateTokens, newChat} from "./chats.js";
 import {setSide, showView} from "./sidebar.js";
@@ -748,7 +748,7 @@ function watchPull() {
       const was = MS.cat.pull, out = await api("api/pull/status");
       MS.cat.pull = out.pull;
       if (was && out.pull && was.state !== out.pull.state && out.pull.state === "success") {
-        toast("success", "Download finished", `${out.pull.model} is on this PC and in the list.`, 8000);
+        toast("success", "Download finished", `${out.pull.model} is on ${here("this PC", "your PC")} and in the list.`, 8000);
         await loadModels();
         loadCatalog();
         return;
@@ -948,7 +948,7 @@ export function ModelsPage() {
         <button type="button" class="icon-btn" aria-label="New chat" title="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></div></header>` : null}
     <div class="mon__scroll"><div class="mon__page mdl__page">
       <div class="mon__head">
-        <div><h1>Models</h1><p>The models set up on this machine. Mantissa runs one at a time.</p></div>
+        <div><h1>Models</h1><p>The models set up on ${here("this machine", "your PC")}. Mantissa runs one at a time.</p></div>
         <div class="mon__acts"><button type="button" class=${`btn btn--secondary btn--sm${MS.add ? " is-on" : ""}`} aria-expanded=${String(MS.add)}
           onClick=${() => { MS.add = !MS.add; emit(); if (MS.add) { loadCatalog(); setTimeout(() => { const el = document.getElementById("mdl-dl"); if (el) el.scrollIntoView({block: "nearest", behavior: "smooth"}); }, 50); } }}><${Icon} name="plus" sm/>Add a model</button></div>
       </div>
@@ -964,8 +964,8 @@ export function ModelsPage() {
         : !D ? html`<div class="card mon__wait">Reading the models…</div>`
         : !D.models.length ? html`<section class="card mdl-add mdl-empty" aria-label="No model yet">
             <p>No model is set up in this folder yet. The setup downloads one and writes its config, which appears here:</p><${Cmds}/></section>`
-        : html`<section class="card mdl-grid" aria-label="On this machine">
-            <div class="mdl-head" aria-hidden="true"><span>On this machine</span><span>Size</span><span>Context</span><span>Draft</span><span>GPUs</span><span>Images</span></div>
+        : html`<section class="card mdl-grid" aria-label=${here("On this machine", "On your PC")}>
+            <div class="mdl-head" aria-hidden="true"><span>${here("On this machine", "On your PC")}</span><span>Size</span><span>Context</span><span>Draft</span><span>GPUs</span><span>Images</span></div>
             ${D.models.map((m) => html`<${ModelRow} m=${m} key=${m.file}/>`)}</section>`}
       ${MS.add || pulling(D && D.pull) ? html`<${Download}/>` : null}
       ${MS.add ? html`<section class="card mdl-add" aria-label="Run the setup yourself">

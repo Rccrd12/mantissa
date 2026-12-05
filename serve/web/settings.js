@@ -9,7 +9,7 @@
 // title fixed above it; a value the user changed from the model's own carries a coral dot, the default and a way back.
 // On a phone the dialog fills the screen and opens on the list of pages; a page has a way back to it.
 import {html, useEffect, useRef, useState} from "./preact.js";
-import {MOD, api, ctxfmt, fmt, gb, isPhone, modelName, store} from "./lib.js";
+import {MOD, api, ctxfmt, fmt, gb, here, isPhone, modelName, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, S, confirmDialog, copyText, emit, presetOf, resetPrefs, savePrefs, setTheme,
         themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
@@ -96,7 +96,7 @@ const INTRO = {
   tools: () => "Local tool servers the model may call in this page's chat.",
   savings: () => "What each model's own API would have charged for the same tokens: the sidebar's Saved line.",
   data: () => `Chats, images and attached files are kept in this browser only (${fmt(S.chats.length)} chat${S.chats.length === 1 ? "" : "s"} now). The server keeps none of them. Model files are managed on Models.`,
-  about: () => "The version running, this PC, and a report to share when something goes wrong.",
+  about: () => `The version running, ${here("this PC", "your PC")}, and a report to share when something goes wrong.`,
 };
 
 // an inset group of rows: a caption above it (and what the section says on its right), a note under it
@@ -379,7 +379,7 @@ function Tools() {
   const servers = S.mcp.servers || [];
   const ready = servers.filter((s) => s.status === "ready" || s.status === "stopped");
   return html`<${Group}>
-    <${Row} icon="tool" label="Let the model use MCP tools" sub="They run on this machine with your rights, when the model decides to call them. Only this page's chat uses them.">
+    <${Row} icon="tool" label="Let the model use MCP tools" sub=${`They run on ${here("this machine", "your PC")} with your rights, when the model decides to call them. Only this page's chat uses them.`}>
       <${Switch} label="Let the model use MCP tools" on=${P.mcp !== false} onChange=${(v) => savePrefs({mcp: v})}/><//><//>
     ${servers.length ? html`<${Group} cap=${`Servers in the run config · ${fmt(S.mcp.tools)} tools · ${ready.length} of ${servers.length} connected`}>
       ${servers.map((s) => {
@@ -775,7 +775,7 @@ function About() {
     <${Group} cap="This server"><dl class="facts">${facts().map(([k, v]) => html`<div class="facts__row"><dt>${k}</dt><dd>${v}</dd></div>`)}</dl><//>
     <${Group}>
     <${Row} icon="report" label="Troubleshooting" cls="set-row--wrap"
-      sub="A report for a GitHub issue: the versions, this PC, the engine's settings and the telling lines of its log, never the API key. Read it before you share it.">
+      sub=${`A report for a GitHub issue: the versions, ${here("this PC", "your PC")}, the engine's settings and the telling lines of its log, never the API key. Read it before you share it.`}>
       <button type="button" class="btn btn--secondary btn--sm" onClick=${show}>${log != null ? "Hide" : "Show engine log"}</button>
       <button type="button" class="btn btn--primary btn--sm" onClick=${copy}><${Icon} name="report" sm/>Copy report</button><//>
     ${log != null ? html`<pre class="report">${log}</pre>` : null}<//>`;

@@ -2,7 +2,7 @@
 // (an answer is painted in place while it streams), the message box with its thinking speedometer, and a new chat's
 // greeting: the box with the model that answers it on top, and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
-import {SPRITE, coarse, ctxfmt, esc, fmt, isPhone, modelName, timeStr, tokfmt} from "./lib.js";
+import {SPRITE, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
 import {mcpOn} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
@@ -51,7 +51,7 @@ function ModelMenu({open, close, anchor}) {
   return html`<${Menu} open=${open} onClose=${close} anchor=${anchor} label="Model" align="left" cls="model-menu" width=${372}>
     <div class="model-menu__card"><${ModelLogo} model=${h.model} size=${44}/>
       <span><span class="model-menu__name"><b>${modelName(h.model, !!h.model_label)}</b><${StateBadge} s=${modelState()}/></span>
-        <span class="model-menu__sub">${h.model_label || h.model} · on this machine${h.version ? ` · v${h.version}` : ""}</span></span></div>
+        <span class="model-menu__sub">${h.model_label || h.model} · ${here("on this machine", "on your PC")}${h.version ? ` · v${h.version}` : ""}</span></span></div>
     <div class="model-menu__stats num">
       <div class="stat-tile"><small>Context used</small>${c
         ? html`<b>${c.approx ? "≈" : ""}${tokfmt(c.tokens)}<span> of ${ctxfmt(c.max)}</span></b>
@@ -527,8 +527,9 @@ function Composer({strip}) {
 function note() {
   if (S.hint) return S.hint;
   if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
-  return S.health.mcp_tools && mcpOn() ? "Runs on this machine. Nothing leaves it, unless an MCP tool you turned on reaches the web."
-                                       : "Runs on this machine. Nothing leaves it.";
+  const mcp = S.health.mcp_tools && mcpOn();
+  if (remote) return mcp ? "Runs on your PC, not on this device. MCP tools you turned on can reach the web." : "Runs on your PC, not on this device.";
+  return mcp ? "Runs on this machine. Nothing leaves it, unless an MCP tool you turned on reaches the web." : "Runs on this machine. Nothing leaves it.";
 }
 
 // ------------------------------------------------------------------ a new chat: the model and the box, ideas

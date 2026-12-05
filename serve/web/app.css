@@ -309,10 +309,11 @@
 .think:not([data-state="wait"]):not([data-state="cap"]) > .think-cap,
 .think[data-state="wait"] > .think-card, .think[data-state="cap"] > .think-card { display: none; }
 .think-cap.is-stopped .think-cap__ico { color: var(--st-ink-muted); }
-/* the marks: at most 8, whatever the length - a dot a step (or a stretch), a coral square at a tool call */
+/* the marks: at most 8, whatever the length - a dot a step (or a stretch), a coral square at a tool call; even sizes in
+   an even box, so the square and the dots share one centre (a 7px square sat half a pixel low) */
 .trace-marks { flex: none; display: inline-flex; align-items: center; gap: 4px; height: 12px; padding: 0 1px; }
 .trace-marks i { width: 6px; height: 6px; border-radius: 50%; background: color-mix(in srgb, var(--st-ink-muted) 60%, transparent); }
-.trace-marks b { width: 7px; height: 7px; border-radius: 2px; background: var(--st-accent); }
+.trace-marks b { width: 8px; height: 8px; border-radius: 2px; background: var(--st-accent); }
 
 .think-card { border-radius: var(--mt-r-card, 12px); background: var(--st-card); box-shadow: inset 0 0 0 1px var(--st-line); }
 .think-head { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 0 10px 0 16px; font-variant-numeric: tabular-nums; }

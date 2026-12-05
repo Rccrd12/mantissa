@@ -1,7 +1,7 @@
 // serve/web/monitor.js - the Monitor: the model's speed and what it is doing now, where its experts live, what fills each
 // GPU, the hardware, and the recent requests - all from the server's /metrics (every second) and the engine's STAT lines.
 import {html, useRef, useState} from "./preact.js";
-import {GIB, ago, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
+import {GIB, ago, ctxfmt, fmt, gb, here, isPhone, kfmt, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
 import {fetchReport, reqAll, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
@@ -613,8 +613,8 @@ function Machine({m, gpuEach}) {
   const heat = hw.gpu_temp >= HOT ? "is-hot" : hw.gpu_temp >= WARM ? "is-warm" : "";
   const sub = [hasGpu ? gname + (multi ? ` ×${gpus.length}` : "") : "no NVIDIA GPU readings", cpuName(st.cpu_name),
                hw.ram_total ? `${gb(hw.ram_total, 0)} GB` : ""].filter(Boolean).join(" · ");
-  return html`<section class="card machine" aria-label="This machine">
-    <div class="card__head"><span class="card__title">This machine</span><span class="card__sub">${sub}</span></div>
+  return html`<section class="card machine" aria-label=${here("This machine", "Your PC")}>
+    <div class="card__head"><span class="card__title">${here("This machine", "Your PC")}</span><span class="card__sub">${sub}</span></div>
     <div class="mrows">${METRICS.filter((x) => hasGpu || !x.gpu).map((x) => {
       const [val, d, unit, line, f] = v[x.key];
       return html`<div class=${`mrow mrow--${x.key}`} title=${x.tip}>
@@ -706,7 +706,7 @@ export function MonitorPage() {
         <button type="button" class="icon-btn" aria-label="New chat" title="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button></div></header>` : null}
     <div class="mon__scroll"><div class="mon__page">
       <div class="mon__head">
-        <div><h1>Monitor</h1><p>The model, its experts and this machine, live.</p></div>
+        <div><h1>Monitor</h1><p>The model, its experts and ${here("this machine", "your PC")}, live.</p></div>
         <div class="mon__acts"><span class=${`pill pill--${st.tone}`} role="status"><i class="status__dot"></i>${st.text}${busy ? ` · ${took(live.elapsed_s)}` : ""}</span>
           <button type="button" class="btn btn--secondary btn--sm" onClick=${copy}><${Icon} name="report" sm/>Copy report</button></div>
       </div>
