@@ -533,7 +533,7 @@ function Phone() {
               inputmode=${mode === "pin" ? "numeric" : undefined} maxLength=${mode === "pin" ? 8 : 200} value=${secret}
               onInput=${(e) => setSecret(mode === "pin" ? e.target.value.replace(/\D/g, "") : e.target.value)}
               onKeyDown=${(e) => { if (e.key === "Enter" && okSecret) setMode(mode); }}/>
-            <button type="button" class="btn btn--primary btn--sm" disabled=${!okSecret || busy} onClick=${() => setMode(mode)}>
+            <button type="button" class="btn btn--primary" disabled=${!okSecret || busy} onClick=${() => setMode(mode)}>
               ${a.mode === mode && a.secret[mode] ? `Change ${mode === "pin" ? "PIN" : "password"}` : `Use this ${mode === "pin" ? "PIN" : "password"}`}</button>
           </div>` : mode !== a.mode ? html`<div class="phone-secret">
             <button type="button" class=${`btn ${mode === "none" ? "btn--danger" : "btn--primary"} btn--sm`} disabled=${busy} onClick=${() => setMode(mode)}>

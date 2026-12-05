@@ -351,7 +351,7 @@
 .seg--fill { display: flex; align-self: stretch; }
 .seg--fill button { flex: 1 1 0; }
 .phone-secret { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.phone-secret .input { flex: 0 1 280px; min-width: 0; height: 34px; }
+.phone-secret .input { flex: 0 1 280px; min-width: 0; height: 34px; }   /* (as tall as its button beside it) */
 .phone-secret .callout { flex: 1 1 100%; }
 .input.input--pin { font-family: var(--st-font-mono); letter-spacing: .3em; }
 .input.input--pin::placeholder { font-family: var(--st-font); letter-spacing: normal; }
@@ -489,6 +489,7 @@
   .phone-home { grid-template-columns: minmax(0, 1fr); gap: 20px; }
   .seg--fill button { padding: 0 6px; }
   .phone-secret .input { flex: 1 1 100%; height: 40px; font-size: 16px; }   /* (16px: iOS zooms into a smaller field) */
+  .phone-secret .btn { height: 40px; }
   .phone-key { max-width: none; flex: 1 1 100%; margin: 0; }
   .set-cap-note { text-align: left; }
 }
