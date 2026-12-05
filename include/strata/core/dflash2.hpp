@@ -61,8 +61,12 @@ public:
     /// The tap slot whose rows layer l's block input gives (target l - 1), or -1.
     int tap_slot_for_input_of(int64_t l) const;
 
-    /// Context: tap rows [row0, row0 + n) are positions pos .. pos + n - 1.
-    bool commit(int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    /// Context: tap rows [row0, row0 + n) are positions pos .. pos + n - 1, holding `toks` (host, may be null).
+    bool commit(int row0, int n, int64_t pos, const int32_t* toks, cudaStream_t s, std::string& err);
+    /// A conversation goes on from position `keep` (a server request: its first `keep` tokens, `toks`, are the
+    /// session's already): the ring's positions before it stay in use back to the last one whose cell holds another
+    /// position or another token; the drafts attend nothing older.
+    void restart(int64_t keep, const int32_t* toks);
     /// A block from `anchor` at `pos`: its drafts land in pinned memory, read by take() once `s` has run.
     bool draft(int32_t anchor, int64_t pos, cudaStream_t s, std::string& err);
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
@@ -111,6 +115,8 @@ private:
     std::vector<int32_t> ctx_tok_;      // the context rows' tokens (-1: unused)
     int ctx_used_ = 0, ctx_next_ = 0;
     int32_t *h_ctx_ = nullptr, *cols_dev_ = nullptr, *h_cols_ = nullptr, *pos_ = nullptr, *h_pos_ = nullptr;
+    std::vector<int64_t> cell_pos_;     // per ring cell: the position it holds (-1: none) and its token
+    std::vector<int32_t> cell_tok_;
     cudaGraphExec_t graph_ = nullptr;
     bool graph_off_ = false;
     // scratch

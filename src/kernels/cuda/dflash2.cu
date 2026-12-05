@@ -86,7 +86,7 @@ __global__ void window_attn_part_kernel(const float* __restrict__ q, const __hal
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int kh = h / (nh / nkv);
     const int64_t hi = causal ? pos0 + t + 1 : pos0 + T;
-    const int64_t lo = max((int64_t) 0, pos0 + t - window + 1);
+    const int64_t lo = max(pos_dev != nullptr ? (int64_t) pos_dev[1] : (int64_t) 0, pos0 + t - window + 1);
     const int64_t c0 = lo + (int64_t) sp * kSplit;
     const int n = (int) max((int64_t) 0, min((int64_t) kSplit, hi - c0));
     float* out = part + (((size_t) t * nh + h) * S + sp) * kPart;

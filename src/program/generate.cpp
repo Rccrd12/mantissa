@@ -2059,9 +2059,8 @@ int main(int argc, char** argv) {
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
     // --dflash2 drafts in place of the MTP (its draft vocabulary stays: the block drafter's head scores it)
     if (!o.dflash2.empty()) {
-        if (o.serve || multi_gpu || o.spec < 2 || o.prefill_chunk <= 0) {
-            std::fprintf(stderr, "mantissa generate: --dflash2 needs --spec T (T >= 2) and --prefill CHUNK, one GPU and "
-                                 "the command line (not --serve yet)\n");
+        if (multi_gpu || o.spec < 2 || o.prefill_chunk <= 0) {
+            std::fprintf(stderr, "mantissa generate: --dflash2 needs --spec T (T >= 2), --prefill CHUNK and one GPU\n");
             return 2;
         }
         if (o.dflash2_vocab.empty() && !o.mtp.empty()) o.dflash2_vocab = o.mtp + "/draft_vocab.bin";
@@ -3523,7 +3522,7 @@ int main(int argc, char** argv) {
         return 0;
     };
     if (o.serve) {
-        if (o.spec < 2 || o.mtp.empty() || o.prefill_chunk <= 0 ||
+        if (o.spec < 2 || (o.mtp.empty() && !dflash2.on()) || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
             std::fprintf(stderr, "mantissa serve: needs --spec T, --mtp DIR and --prefill CHUNK (and a fillable "
                                  "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
@@ -3666,10 +3665,16 @@ int main(int argc, char** argv) {
                           " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
             std::fprintf(stderr, "mantissa serve: layer split: layers %s, one hand-off per window\n", plan_s.c_str());
         }
+        const bool s_mtp = !o.mtp.empty(), s_df = dflash2.on();
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err) ||
-            !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head, ver.final_R_all(), err)) {
+            (s_mtp && !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head, ver.final_R_all(), err))) {
             std::fprintf(stderr, "mantissa serve: %s\n", err.c_str());
             return 1;
+        }
+        if (s_df) {   // the windows and the prompt chunks write the block drafter's taps
+            ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets);
+            sp.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), strata::core::Dflash2Drafter::kTapRows,
+                                dflash2.config().targets);
         }
         for (int st = 0; st < n_stages && n_stages > 1; ++st) {
             split_drive.plan[st] = stage_ver(st).plan_sink();
@@ -3763,8 +3768,23 @@ int main(int argc, char** argv) {
             std::vector<int32_t> nxt((size_t) T);
             for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
             // E-9: batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
-            const bool batched = !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
-            if (!e.empty() || (!batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            if (s_mtp) {
+                const bool batched = !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
+                if (!e.empty() || (!batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            }
+            if (s_df) {   // the chunk's rows the drafter's window will read (the prompt's last `window` positions)
+                const int64_t nt = std::min<int64_t>(T, strata::core::Dflash2Drafter::kTapRows), first = p0 + T - nt;
+                const int64_t lo = std::max<int64_t>(first, pp_total - 1 - dflash2.config().window);
+                if (lo < p0 + T) {
+                    std::vector<int32_t> toks((size_t) (p0 + T - lo));
+                    for (size_t i = 0; i < toks.size(); ++i) toks[i] = (int32_t) cur[(size_t) lo + i];
+                    if (!dflash2.commit((int) (lo - first), (int) (p0 + T - lo), lo, toks.data(), (cudaStream_t) main_cs, e) ||
+                        cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
+                        if (e.empty()) e = "dflash2: a prompt commit failed";
+                        return false;
+                    }
+                }
+            }
             // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
             const int64_t done = p0 + T;
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
@@ -4009,7 +4029,7 @@ int main(int argc, char** argv) {
         constexpr uint64_t kVisMargin = (uint64_t) 128 << 20;   // VRAM left free beside the encoder
         const bool vis_tail_ok = xcache.lendable() && !host_res.empty() && d_res != nullptr && srcp != nullptr;
         constexpr uint64_t vis_keep = 0;   // (no slot is needed while the encoder runs or for the refill)
-        const uint64_t vis_mtp_tail = !o.mtp.empty() ? mtp.lendable_bytes() : 0;
+        const uint64_t vis_mtp_tail = s_mtp ? mtp.lendable_bytes() : 0;
         uint64_t vis_cap = 0;
         if (vis_need > 0) {
             size_t free_b = 0, total_b = 0;
@@ -4075,7 +4095,7 @@ int main(int argc, char** argv) {
         int64_t rounds = 0;
         const int S = o.spec;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
-        if (S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
+        if (S_mtp < S && s_mtp) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
@@ -4517,7 +4537,14 @@ int main(int argc, char** argv) {
             }
             // KV streaming: the drafter's ring may hold cells past `resume` from a longer turn; the main layers'
             // host copies and slots are always current (every writer writes both), so they need nothing
-            if (resume > 0 && reread_to <= 0) mtp.kv_restore(resume);
+            if (resume > 0 && reread_to <= 0 && s_mtp) mtp.kv_restore(resume);
+            if (s_df) {   // the drafter's ring keeps what this conversation's first tokens left in it; its head, the prompt's words
+                std::vector<int32_t> c32(cur.size());
+                for (size_t i = 0; i < cur.size(); ++i) c32[i] = (int32_t) cur[i];
+                dflash2.restart(reread_to > 0 ? 0 : resume, c32.data());
+                const size_t r0n = c32.size() > 768 ? c32.size() - 768 : 0;
+                dflash2.note(c32.data() + r0n, (int64_t) (c32.size() - r0n), ver.stream());
+            }
             tr("request", n, geni ? 1 : 0);
             mtp.set_prompt_len(n);
             const int64_t read_from = reread_to > 0 ? 0 : resume;
@@ -4571,7 +4598,9 @@ int main(int argc, char** argv) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         return false;
                     }
-                    if (!ver.commit(T, e) || !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e)) return false;
+                    if (!ver.commit(T, e) || (s_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e)) ||
+                        (s_df && !dflash2.commit(0, T, q, win.data(), ver.stream(), e)))
+                        return false;
                     q += T;
                 }
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
@@ -4785,6 +4814,10 @@ int main(int argc, char** argv) {
             int32_t x = (int32_t) ids[(size_t) (n - 1)];
             std::vector<int32_t> drafts((size_t) S, 0), window((size_t) S), outv((size_t) S);
             std::vector<float> dprob((size_t) S, 0.0f);
+            std::vector<int32_t> df_ids(32, 0);   // --dflash2: the last block's drafts and their chances
+            std::vector<float> df_conf(32, 0.0f);
+            std::vector<double> df_q(32, 0.0);
+            int df_n = 0;
             std::vector<int32_t> sbuf((size_t) S, 0);
             if (o.suffix_draft > 0) {
                 sfx.reset();
@@ -4838,6 +4871,12 @@ int main(int argc, char** argv) {
                 if (req_spec_min_p > 0.0) {
                     T = 1;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
+                }
+                if (s_df) {   // the block drafter: the cost-aware window over its drafts
+                    policy.set_context(p);
+                    policy.chain(df_conf.data(), df_n, df_q.data());
+                    T = o.dflash2_t > 0 ? std::min({o.dflash2_t, S, df_n + 1}) : policy.window(df_q.data(), df_n, S);
+                    for (int i = 0; i < df_n; ++i) drafts[(size_t) i] = df_ids[(size_t) i];
                 }
                 if (first_window || force_end) T = 1;
                 // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
@@ -4937,7 +4976,7 @@ int main(int argc, char** argv) {
                     }
                     will_draft = !eos_pre && produced_n + n_emit < max_new;
                 }
-                const bool defer = will_draft && strata::core::Verifier::defer_enabled();
+                const bool defer = will_draft && s_mtp && strata::core::Verifier::defer_enabled();
                 if (!ver.commit(a + 1, err, defer) ||
                     (defer && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
                     if (adapt_thr.joinable()) adapt_thr.join();
@@ -4989,10 +5028,17 @@ int main(int argc, char** argv) {
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
                 if (adapt_now && !adapt_on_thread) run_adapt();   // (the GPU commits and drafts meanwhile)
-                const bool drafted = defer ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) req_spec_min_p)
-                                           : eos || produced_n >= max_new ||
-                                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
-                                                           (float) req_spec_min_p);
+                bool drafted = defer ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) req_spec_min_p)
+                                     : !s_mtp || eos || produced_n >= max_new ||
+                                           mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
+                                                     (float) req_spec_min_p);
+                if (s_df && drafted) {   // the kept rows join the drafter's context (the next turn goes on from them too)
+                    if (!from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
+                    drafted = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err) &&
+                              (eos || produced_n >= max_new || dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err));
+                    df_n = drafted && !eos && produced_n < max_new
+                               ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(S - 1, 31)) : 0;
+                }
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -5014,9 +5060,11 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
-                if (timed_round && !eos)
-                    policy.observe(from_sfx, T, a, sfx_match,
-                                   std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                if (timed_round && !eos) {
+                    const double rms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+                    if (s_df && !from_sfx) policy.observe_cost(T, rms);
+                    else policy.observe(from_sfx, T, a, sfx_match, rms);
+                }
                 // A CHECKPOINT INSIDE THE ANSWER (--decode-cache-every): the state after everything consumed so far,
                 // which the session holds after the commit (taken once the draft and the adaptive tier are done:
                 // nothing else is on the GPU).  The last two of this answer are kept (the older ones go), so a prompt
@@ -5305,7 +5353,10 @@ int main(int argc, char** argv) {
                 const int64_t nt = std::min<int64_t>(T, strata::core::Dflash2Drafter::kTapRows), first = p0 + T - nt;
                 const int64_t lo = std::max<int64_t>(first, n_batched - dflash2.config().window);
                 if (lo >= p0 + T) return true;
-                if (!dflash2.commit((int) (lo - first), (int) (p0 + T - lo), lo, (cudaStream_t) main_cs, e)) return false;
+                std::vector<int32_t> toks((size_t) (p0 + T - lo));
+                for (size_t i = 0; i < toks.size(); ++i) toks[i] = (int32_t) o.tokens[(size_t) lo + i];
+                if (!dflash2.commit((int) (lo - first), (int) (p0 + T - lo), lo, toks.data(), (cudaStream_t) main_cs, e))
+                    return false;
                 return cudaStreamSynchronize((cudaStream_t) main_cs) == cudaSuccess || (e = "dflash2: a prompt commit failed", false);
             };
         }
@@ -5781,7 +5832,7 @@ int main(int argc, char** argv) {
                 drive.d.failed = false;
                 if (!ver.run(T, win.data(), p, &drive_pool_multi, &drive, outw.data(), err) || drive.d.failed ||
                     !ver.commit(T, err) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, p, err)) ||
-                    (use_df && !dflash2.commit(0, T, p, ver.stream(), err)) || !dump_window(p, T)) {
+                    (use_df && !dflash2.commit(0, T, p, win.data(), ver.stream(), err)) || !dump_window(p, T)) {
                     if (drive.d.failed && drive.d.fail) err = drive.d.fail;
                     std::fprintf(stderr, "mantissa generate: reading the prompt for --dump-logits: %s\n", err.c_str());
                     return 1;
@@ -5945,7 +5996,7 @@ int main(int argc, char** argv) {
             if (use_df) {   // the kept rows join the block drafter's context, then one block from the new token
                 if (!from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
                 const Clock::time_point td = Clock::now();
-                drafted = dflash2.commit(0, a + 1, p, ver.stream(), err) &&
+                drafted = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err) &&
                           ((int64_t) produced.size() >= o.max_new || dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err));
                 df_n = drafted ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(o.spec - 1, 31)) : 0;
                 df_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();

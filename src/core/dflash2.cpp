@@ -467,16 +467,19 @@ bool Dflash2Drafter::load(const std::string& dir, const ModelGeometry& g, const 
     cand_ids_ = (int32_t*) dev((size_t) kRows * c_.top_k * 4, ok);
     cand_lp_ = (float*) dev((size_t) kRows * c_.top_k * 4, ok);
     tok_ = (int32_t*) dev(64 * 4, ok);
-    pos_ = (int32_t*) dev(4, ok);
+    pos_ = (int32_t*) dev(8, ok);   // the block's position, then the ring's first valid one
     ids_ = (int32_t*) dev(64 * 4, ok);
     conf_ = (float*) dev(64 * 4, ok);
     if (!ok || cudaHostAlloc((void**) &h_tok_, 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_conf_, 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_pos_, 4, cudaHostAllocDefault) != cudaSuccess) {
+        cudaHostAlloc((void**) &h_pos_, 8, cudaHostAllocDefault) != cudaSuccess) {
         err = "dflash2: out of device memory for its rings and scratch";
         return false;
     }
+    cell_pos_.assign((size_t) cap_, -1);
+    cell_tok_.assign((size_t) cap_, -1);
+    h_pos_[0] = h_pos_[1] = 0;
     for (uint16_t* r : ring_k_) cudaMemset(r, 0, (size_t) (cap_ * KV * 2));
     for (uint16_t* r : ring_v_) cudaMemset(r, 0, (size_t) (cap_ * KV * 2));
     cudaMemset(taps_, 0, (size_t) kTapRows * NT * N * 4);
@@ -533,9 +536,27 @@ void Dflash2Drafter::gemm(const Mat& m, const float* x, float* y, int T, cudaStr
     }
 }
 
-bool Dflash2Drafter::commit(int row0, int n, int64_t pos, cudaStream_t s, std::string& err) {
+void Dflash2Drafter::restart(int64_t keep, const int32_t* toks) {
+    if (!loaded_) return;
+    int64_t q = keep;
+    while (q > 0 && keep - q < c_.window) {
+        const size_t c = (size_t) ((q - 1) % cap_);
+        if (cell_pos_[c] != q - 1 || toks == nullptr || cell_tok_[c] != toks[q - 1]) break;
+        --q;
+    }
+    h_pos_[1] = (int32_t) q;
+    for (int64_t c = 0; c < cap_; ++c)   // (cells past `keep` belong to a turn that is not this one's)
+        if (cell_pos_[(size_t) c] >= keep) cell_pos_[(size_t) c] = -1;
+}
+
+bool Dflash2Drafter::commit(int row0, int n, int64_t pos, const int32_t* toks, cudaStream_t s, std::string& err) {
     if (n <= 0) return true;
     if (!loaded_ || row0 < 0 || row0 + n > kTapRows) { err = "dflash2: a commit outside the drafter's rows"; return false; }
+    for (int i = 0; i < n; ++i) {
+        const size_t c = (size_t) ((pos + i) % cap_);
+        cell_pos_[c] = pos + i;
+        cell_tok_[c] = toks != nullptr ? toks[i] : -1;
+    }
     namespace k = strata::kernels;
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
     try {
@@ -565,7 +586,7 @@ void Dflash2Drafter::forward(cudaStream_t s) {
     const int B = c_.block, D1 = B - 1;
     const int64_t N = n_embd_, groups = N / c_.conv_group;
     cudaMemcpyAsync(tok_, h_tok_, 4, cudaMemcpyHostToDevice, s);
-    cudaMemcpyAsync(pos_, h_pos_, 4, cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(pos_, h_pos_, 8, cudaMemcpyHostToDevice, s);
     native_embed()->gather_dev(tok_, B, x_, s);
     for (int l = 0; l < c_.layers; ++l) {
         const Layer& D = L_[(size_t) l];
@@ -618,6 +639,7 @@ bool Dflash2Drafter::draft(int32_t anchor, int64_t pos, cudaStream_t s, std::str
     }
     h_tok_[0] = anchor;
     h_pos_[0] = (int32_t) pos;
+    for (int t = 0; t < c_.block; ++t) cell_pos_[(size_t) ((pos + t) % cap_)] = -1;   // (the block's own cells)
     try {
         if (graph_ == nullptr && !graph_off_) {   // captured once: the block reads its anchor and position on the device
             cudaGraph_t g = nullptr;
