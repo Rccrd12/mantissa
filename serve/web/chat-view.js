@@ -528,7 +528,7 @@ function note() {
   if (S.hint) return S.hint;
   if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
   const mcp = S.health.mcp_tools && mcpOn();
-  if (remote) return mcp ? "Runs on your PC, not on this device. MCP tools you turned on can reach the web." : "Runs on your PC, not on this device.";
+  if (remote) return mcp ? "Runs on your PC. MCP tools you turned on can reach the web." : "Runs on your PC.";
   return mcp ? "Runs on this machine. Nothing leaves it, unless an MCP tool you turned on reaches the web." : "Runs on this machine. Nothing leaves it.";
 }
 
