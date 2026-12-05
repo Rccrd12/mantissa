@@ -295,6 +295,9 @@
 .model-card .pill { height: 24px; padding: 0 9px; gap: 6px; font-size: var(--st-fs-xs); }
 .model-card__facts { display: flex; flex-wrap: wrap; gap: 2px 18px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
 .model-card__facts b { margin-left: 6px; font-size: var(--st-fs-md); font-weight: 600; color: var(--st-ink); }
+/* the card has the buttons' own fill: Switch model one step lighter, so it reads as a button */
+.model-card > .btn--secondary { background: var(--st-fill-hover); }
+.model-card > .btn--secondary:hover { background: color-mix(in srgb, var(--st-fill-hover), var(--st-ink) 8%); }
 /* a phone: the card one row (a button: the Models page) */
 .model-card--phone { width: 100%; flex-wrap: nowrap; gap: 12px; padding: 10px 12px 10px 10px; color: var(--st-ink); text-align: left; }
 .model-card--phone:active { background: var(--st-surface-2); }
