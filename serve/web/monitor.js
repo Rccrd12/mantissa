@@ -63,6 +63,7 @@ function Banners({m}) {
 // belongs to is the one running while that count stands, the last one finished once it is one more.  A request whose
 // reading this page did not see (too quick for a poll, or the page opened later) shows its final rate.
 const PF = {peak: null, reading: false, n: null};
+const FEW_READ = 64;      // fewer new prompt tokens than this: no prefill rate (speeds)
 function prefillPeak(m) {
   const live = m.live || {}, n = m.totals && m.totals.requests != null ? m.totals.requests : null;
   if (live.state === "reading") {
@@ -86,10 +87,16 @@ function speeds(m) {
   const gen = live.state === "generating", many = live.active > 1;
   const speed = many ? (h.tok_s || []).at(-1) : gen ? live.tok_s : last ? last.decode_tok_s : null;
   const pk = prefillPeak(m);
-  const prefill = pk && pk.rate != null ? pk.rate : live.state !== "idle" ? live.prefill_tok_s_mean
+  let prefill = pk && pk.rate != null ? pk.rate : live.state !== "idle" ? live.prefill_tok_s_mean
     : last ? (last.prefill_tok_s != null ? last.prefill_tok_s
               : last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null)
     : null;
+  // a prompt read once its start came from the cache can leave a handful of new tokens (a chat's next message: 5 read,
+  // 208 reused): their time is the engine's fixed cost of a step, not its reading speed - no rate below FEW_READ (the
+  // line under it says how many tokens and how long)
+  const read = live.state === "reading" ? null : gen ? (live.prompt_tokens != null ? live.prompt_tokens - (live.prompt_reused || 0) : null)
+    : live.state === "idle" && last ? Math.max(0, last.prompt_tokens - (last.reused || 0)) : null;
+  if (read != null && read < FEW_READ) prefill = null;
   const dwhat = many ? `${live.writing} writing` : gen ? "writing now" : live.state === "reading" ? "reading the prompt" : last ? "last request" : "waiting";
   const pwhat = live.state === "reading" ? "reading now" : pk && pk.label ? pk.label : gen ? "this request" : last ? "last request" : "waiting";
   return {speed, prefill, dwhat, pwhat};
@@ -126,7 +133,7 @@ function Readout({m}) {
       <${Spark} values=${(h.tok_s || []).slice(-SPAN)} cls="rd__spark"/>
     </div>
     <div class="rd__more">
-      <div class="rd__cell" title="Prompt tokens read per second (the prefill), counting only the tokens read - not the ones reused from the conversation cache. While a prompt is read and after: the highest rate of that reading.">
+      <div class="rd__cell" title="Prompt tokens read per second (the prefill), counting only the tokens read - not the ones reused from the conversation cache. While a prompt is read and after: the highest rate of that reading. Under 64 new tokens there is no rate: their time is the engine's fixed cost of a step, not its speed.">
         <span class="rd__lab"><i class="key key--prefill"></i>Prefill<em>· ${pwhat}</em></span>
         <${Mn} v=${prefill == null ? null : Math.round(prefill)} unit="tok/s" cls="rd__n"/><span class="rd__f">${pfoot}</span></div>
       <div class="rd__cell"><span class="rd__lab">Time per token</span>
@@ -671,7 +678,7 @@ function Requests({m}) {
       <tbody>${rows.length ? rows.map((r) => {
         const [tone, text] = FINISH[r.finish] || ["muted", r.finish || "–"];
         const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
-        const pre = r.prefill_tok_s != null ? r.prefill_tok_s
+        const pre = r.prompt_tokens - (r.reused || 0) < FEW_READ ? null : r.prefill_tok_s != null ? r.prefill_tok_s
           : r.prompt_ms > 0 && r.prompt_tokens > (r.reused || 0) ? (r.prompt_tokens - (r.reused || 0)) / (r.prompt_ms / 1000) : null;
         return html`<tr><td class="l">${t}</td><td class="l nowrap"><${Badge} tone=${tone}>${text}<//>
             ${r.api ? html` <span class="table__api">${API_NAMES[r.api] || r.api}</span>` : null}
