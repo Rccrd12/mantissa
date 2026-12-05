@@ -243,14 +243,14 @@ class Answer extends Component {
     const key = sp ? JSON.stringify(sp) : "";
     if (sp && el.dataset.key !== key) {
       el.dataset.key = key;
-      el.firstChild.innerHTML = `<svg class="st-icon st-icon--sm" aria-hidden="true"><use href="${SPRITE}#i-bolt"/></svg>${numsHtml(sp.text)}`;
+      // as Lumo: "2 min ago · 6,911 tokens · 56 tok/sec", plain text after the buttons (the age kept current by tickAges)
+      el.firstChild.innerHTML = `${m.time ? `<span class="msg-speed-ago" data-t="${m.time}">${esc(agoText(m.time))}</span> · ` : ""}${esc(sp.text)}`;
       el.lastChild.replaceChildren(...sp.rows.map((r) => {
         if (!r) { const d = document.createElement("div"); d.className = "speed-rule"; return d; }
         const d = document.createElement("div"), a = document.createElement("span"), b = document.createElement("span");
         d.className = "speed-row";
         a.textContent = r[0];
         b.textContent = r[1];
-        b.className = "num";
         d.append(a, b);
         return d;
       }));
@@ -276,11 +276,27 @@ class Answer extends Component {
 }
 
 // ------------------------------------------------------------------ an answer's tokens and speed, as Lumo shows them
-const tokensText = (n) => `${fmt(Math.round(n))} tokens`;
-// "44 tok/s" (a decimal under 10), or null while it would mean nothing (under half a second, a single token)
+// (the thousands always grouped, as Lumo: "5,120 tokens" - toLocaleString leaves a 4-digit figure ungrouped in Italian)
+const tokensText = (n) => `${Math.round(n).toLocaleString(undefined, {useGrouping: "always"})} tokens`;
+// how long ago an answer was written, as Lumo's bar says it: "now", "2 min ago", "1 h ago", then the day and time
+function agoText(t) {
+  const s = (Date.now() - t) / 1000;
+  if (s < 60) return "now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return new Date(t).toLocaleString([], {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"});
+}
+// the bars' ages, kept current while the page is open (a minute's tick is enough for "min ago")
+setInterval(() => {
+  for (const e of document.querySelectorAll(".msg-speed-ago[data-t]")) {
+    const t = agoText(+e.dataset.t);
+    if (e.textContent !== t) e.textContent = t;
+  }
+}, 20000);
+// "44 tok/sec" (Lumo's unit; a decimal under 10), or null while it would mean nothing (under half a second, a single token)
 function rateText(sp) {
   const r = sp.rate || (sp.secs >= 0.5 && sp.tokens >= 2 ? sp.tokens / sp.secs : null);
-  return r ? `${fmt(r, r < 10 ? 1 : 0)} tok/s` : null;
+  return r ? `${fmt(r, r < 10 ? 1 : 0)} tok/sec` : null;
 }
 // the answer being written: its tokens so far (the engine's count when it is the one answer running, else the stream's)
 // and how fast - the engine's live rate, else the tokens over the time since the first; null before the first token
@@ -301,24 +317,31 @@ function thinkTokens(m) {
   const secs = m._t0 ? (performance.now() - m._t0) / 1000 : 0;
   return {n, rate: secs >= 0.5 && n >= 2 ? (one && live.tok_s) || n / secs : null};
 }
-// what the bar shows ("698 tokens · 44 tok/s") and the rows of its details: the reasoning and the answer, the speed;
+// what the bar shows ("698 tokens · 44 tok/sec") and the rows of its details: the reasoning and the answer, the speed;
 // then the question read and the whole turn's time, under a rule. An answer saved before keeps its old line.
 export function speedView(m) {
   const sp = m.speed;
   if (!sp) {
+    // an answer saved before (its line: "7896 tokens · 58,9 tok/s · read 213 new prompt tokens in 0,9 s (208 reused) ·
+    // 2 tool calls"): the same rows, from what that line kept - the reasoning and the whole time it never had
     const parts = (m.meta || "").split(" · ").filter((t) => t && !/^stopped/i.test(t));
-    if (!parts.length || !/tokens$/.test(parts[0])) return null;
-    const head = parts[1] && /tok\/s$/.test(parts[1]) ? 2 : 1;
-    const rest = parts.slice(head).map((t) => [t[0].toUpperCase() + t.slice(1), ""]);
-    return {text: parts.slice(0, head).join(" · "), rows: rest.length ? rest : [["Answer", parts[0]]]};
+    const n = parts.length && /^([\d.,\s]+) tokens$/.exec(parts[0]);
+    if (!n) return null;
+    const num = (t) => Number(t.replace(/[^\d]/g, ""));
+    const r = parts[1] && /^([\d.,]+) tok\/s$/.exec(parts[1]);
+    const rd = parts.map((t) => /^read ([\d.,\s]+) new prompt tokens in ([\d.,]+) s/i.exec(t)).find(Boolean);
+    const tokens = num(n[1]), rateT = r ? `${r[1]} tok/sec` : null;
+    const rows = [["Answer", tokensText(tokens)]];
+    if (rateT) rows.push(["Speed", rateT]);
+    if (rd) rows.push(null, ["Reading the question", `${tokensText(num(rd[1]))} · ${rd[2]} s`]);    // (null: the rule)
+    return {text: rateT ? `${tokensText(tokens)} · ${rateT}` : tokensText(tokens), rows};
   }
   const rate = rateText(sp), reasoning = Math.min(sp.reasoning || 0, sp.tokens);
   const read = sp.promptSecs > 0 ? (sp.promptTokens != null ? `${tokensText(sp.promptTokens)} · ${secondsText(sp.promptSecs)}`
                                                               : secondsText(sp.promptSecs)) : null;
-  const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
   const first = [reasoning > 0 ? ["Reasoning", tokensText(reasoning)] : null, ["Answer", tokensText(sp.tokens - reasoning)],
                  rate ? ["Speed", rate] : null];
-  const second = [read ? ["Reading the question", read] : null, ran ? ["Tool calls", fmt(ran)] : null,
+  const second = [read ? ["Reading the question", read] : null,
                   sp.totalSecs > 0 ? ["Total time", secondsText(sp.totalSecs)] : null];
   const rule = second.some(Boolean) ? [0] : [];
   return {text: rate ? `${tokensText(sp.tokens)} · ${rate}` : tokensText(sp.tokens),

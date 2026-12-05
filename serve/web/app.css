@@ -430,31 +430,28 @@
 .msg-error__retry:hover { background: var(--st-ink-soft); color: var(--st-bg); }
 .msg-error__copy { border: 1px solid color-mix(in srgb, var(--st-ink-muted) 35%, transparent); }
 
-/* the answer's tokens and speed on its bar, as Lumo: "698 tokens · 44 tok/s" (figures in mono, units a tone lower), its
-   details on hover or focus, above it (below when the chat has no room above) - labels on the left, dim, values on the
-   right, a rule before the question read */
-.msg-speed { position: relative; display: inline-flex; align-items: center; height: 28px; margin-left: 8px; padding: 0 10px 0 8px;
-             border: 1px solid var(--mt-ctl-bd, var(--st-line-strong)); border-radius: var(--mt-r-ctl, 8px);
-             font-size: 12.5px; color: var(--st-ink-muted); white-space: nowrap; cursor: default; outline: none; }
+/* the answer's tokens and speed on its bar, as Lumo: "2 min ago · 698 tokens · 44 tok/sec", plain dim text after the
+   buttons; its details on hover or focus, above it (below when the chat has no room above) - labels on the left, dim,
+   values on the right, a rule before the question read and the total time */
+.msg-speed { position: relative; display: inline-flex; align-items: center; height: 28px; margin-left: 6px; padding: 0 4px;
+             border-radius: 6px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); font-variant-numeric: tabular-nums;
+             white-space: nowrap; cursor: default; outline: none; }
 .msg-speed[hidden] { display: none; }
-.msg-speed-text { display: inline-flex; align-items: center; gap: 6px; }
-.msg-speed-text > .st-icon { width: 14px; height: 14px; color: var(--st-accent-text); }
-.nu b { font-family: var(--st-font-mono); font-weight: 500; font-size: 12px; color: var(--st-ink-soft); }
-.msg-speed-text .sep, .reply-speed .sep { width: 3px; height: 3px; border-radius: 50%; background: currentColor; opacity: .5; }
-.msg-speed:hover, .msg-speed:focus-visible { color: var(--st-ink-soft); background: var(--st-fill); }
-.msg-speed:hover .nu b, .msg-speed:focus-visible .nu b { color: var(--st-ink); }
+.msg-speed-text { display: inline; }
 .msg-speed:focus-visible { box-shadow: 0 0 0 2px var(--st-focus, var(--st-accent)); }
-.speed-details { position: absolute; z-index: 20; left: -8px; bottom: calc(100% + 6px); min-width: 260px; padding: 8px 13px;
-                 border-radius: var(--mt-r-card, 12px); background: var(--st-surface); box-shadow: var(--st-shadow-pop); font-size: var(--st-fs-sm);
+.nu b { font-family: var(--st-font-mono); font-weight: 500; font-size: 12px; color: var(--st-ink-soft); }
+.reply-speed .sep { width: 3px; height: 3px; border-radius: 50%; background: currentColor; opacity: .5; }
+.speed-details { position: absolute; z-index: 20; left: -8px; bottom: calc(100% + 8px); min-width: 280px; padding: 9px 16px;
+                 border: 1px solid var(--st-line); border-radius: var(--mt-r-card, 12px); background: var(--st-surface);
+                 box-shadow: var(--st-shadow-pop); font-size: var(--st-fs-md); font-variant-numeric: tabular-nums;
                  color: var(--st-ink-soft); white-space: nowrap; opacity: 0; visibility: hidden; pointer-events: none;
                  transition: opacity .12s ease-out, visibility .12s; }
-.msg-speed.below .speed-details { bottom: auto; top: calc(100% + 6px); }
+.msg-speed.below .speed-details { bottom: auto; top: calc(100% + 8px); }
 .msg-speed:hover .speed-details, .msg-speed:focus-visible .speed-details { opacity: 1; visibility: visible; }
 @media (hover: none) { .msg-speed:focus .speed-details { opacity: 1; visibility: visible; } }   /* (a tap, on a phone) */
-.speed-row { display: flex; justify-content: space-between; gap: 24px; line-height: 24px; }
+.speed-row { display: flex; justify-content: space-between; gap: 32px; line-height: 28px; }
 .speed-row > span:first-child { color: var(--st-ink-muted); }
-.speed-row > .num { font-family: var(--st-font-mono); font-size: 12px; }
-.speed-rule { height: 1px; margin: 5px 0; background: var(--st-hair); }
+.speed-rule { height: 1px; margin: 6px 0; background: var(--st-line); }
 /* the answer being written: "Writing · 698 tokens · 44 tok/s" under its text */
 .reply-speed { align-self: flex-start; display: inline-flex; align-items: center; gap: 7px; height: 28px; padding: 0 11px 0 9px;
                border: 1px solid color-mix(in srgb, var(--st-accent) 45%, transparent); border-radius: var(--mt-r-ctl, 8px);
