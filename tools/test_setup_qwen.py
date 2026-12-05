@@ -280,6 +280,18 @@ class Qwen4(unittest.TestCase):
         self.assertIsNone(mantissa.qwen4_kv_resident(16384, 8.0))
         self.assertIsNone(mantissa.qwen4_kv_resident(65536, 32.0))
 
+    def test_kv_choice(self):
+        """INT8 in VRAM up to the resident window; past it 4-bit all in VRAM while that fits 12% of the VRAM (8 GB: up
+        to 128K, measured at 120K); past that INT8 streamed (8 GB at 256K, 6 GB at 128K)."""
+        vram = 8151 / 1024                                 # (the laptop's RTX 5070 as nvidia-smi reports it)
+        self.assertEqual(mantissa.qwen4_kv(16384, vram), ("int8", None))
+        for ctx in (32768, 65536, 131072):
+            self.assertEqual(mantissa.qwen4_kv(ctx, vram), ("q4_0", None))
+        self.assertEqual(mantissa.qwen4_kv(262144, vram), ("int8", 20480))
+        self.assertEqual(mantissa.qwen4_kv(131072, 6.0), ("int8", 12288))
+        self.assertEqual(mantissa.qwen4_kv(262144, 16.0), ("q4_0", None))
+        self.assertAlmostEqual(mantissa.qwen_kv_gb(131072, kv="q4_0"), 0.86, places=2)
+
     def test_config(self):
         """Its measured settings: windows of 2 with the MTP drafter, prompts in chunks of 2048, the n-gram table read
         unbuffered with 256 rows in flight, the experts all in RAM when they fit, INT8 KV with the resident cells; the
@@ -314,6 +326,17 @@ class Qwen4(unittest.TestCase):
             p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / Q4_SHARDS[0], 16384, self.d, d,
                                        None, Q4, d / Q4_SHARDS[1])
         self.assertNotIn("--kv-resident", json.loads(p.read_text())["args"])
+        self.assertNotIn("--kv-streaming", json.loads(p.read_text())["args"])
+        # 4-bit all in VRAM: --kv q4_0 with streaming off, whatever --kv the config before had
+        old = json.loads(p.read_text())
+        old["args"][old["args"].index("--kv") + 1] = "int8"
+        p.write_text(json.dumps(old))
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / Q4_SHARDS[0], 131072, self.d, d,
+                                       None, Q4, d / Q4_SHARDS[1], None, "q4_0")
+        args = json.loads(p.read_text())["args"]
+        self.assertEqual((val("--kv"), val("--kv-streaming"), args.count("--kv")), ("q4_0", "off", 1))
+        self.assertNotIn("--kv-resident", args)
 
 
 if __name__ == "__main__":

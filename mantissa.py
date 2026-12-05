@@ -83,7 +83,8 @@ QWEN_KV = "int8"
 # RAM (the engine's resident arena: --experts-from-gguf auto), the most-routed in VRAM.  Measured on a laptop (RTX 5070
 # Laptop 8 GB, Core Ultra 9 285H, 32 GB): 53-60 tok/s decoded with its MTP drafts in windows of 2 (--spec 2), prompts
 # read at ~1000 tok/s; its n-gram table read unbuffered (--ple-io direct, 256 rows in flight).  Past QWEN4_KV_VRAM of
-# the VRAM the KV cache streams from pinned RAM (--kv-resident: 64K at the speed of 16K on 8 GB).
+# the VRAM the KV cache goes 4-bit and stays all in VRAM (--kv q4_0 --kv-streaming off) while that fits
+# QWEN4_KV_Q4_VRAM of it, else it streams from pinned RAM (--kv-resident) - qwen4_kv.
 QWEN4 = "qwen4-35b"                                # (its key: --qwen-quant, the installer record's qwen_quant)
 QWEN4_DIR = "Qwen4-35B-A3B-UD-Q4_K_S"              # (its folder in the models folder, the installer's "quant")
 QWEN4_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_35b.json"
@@ -94,6 +95,13 @@ QWEN4_DEFAULT_CONTEXT = 65536
 # scale a 64 values, and the indexer's pooled keys
 QWEN4_KV_BYTES = 10 * (2 * 2 * 256 + 2 * 2 * 256 // 64 * 2 + 128)
 QWEN4_KV_VRAM = 0.03                               # (the share of the VRAM the resident KV cells may take)
+# KV bytes a context token in 4 bits (--kv q4_0: K and V rotated, a Q4_0 block of 18 bytes a 32 values; the indexer's
+# keys as before)
+QWEN4_KV_Q4_BYTES = 10 * (2 * 2 * 256 // 32 * 18 + 128)
+# (the share of the VRAM a 4-bit KV cache all in VRAM may take: 128K on 8 GB.  Measured there at 120K against INT8
+# streamed: decode the same (52.5/49.4 vs 52.0/49.4 tok/s), prompts 9-13% slower (fewer expert slots), the RAM left
+# free >= 1 GB instead of 18-75 MB, needle-in-a-haystack 12/12 both with needles at 5-95% of the context)
+QWEN4_KV_Q4_VRAM = 0.12
 # the engine's settings measured best for it (on top of write_config_qwen's own, with --spec 2 and --prefill 2048)
 # (--vram-reserve-mib 1200: on the 8 GB laptop 1200 decodes like 700 - the adaptive tier makes up the ~280 slots -
 # and a 128K prompt there once ran the card out of memory with 700's ~360 MB left free)
@@ -1873,9 +1881,9 @@ def qwen_entry(quant: str = QWEN4) -> dict:
             "contexts": man.get("contexts"), "vision": man.get("vision")}
 
 
-def qwen_kv_gb(ctx: int, quant: str = QWEN4) -> float:
-    """GB of VRAM the context's KV cache takes (the GatedDeltaNet layers' state is fixed: ~0.1 GB)."""
-    return ctx * QWEN4_KV_BYTES / 2**30
+def qwen_kv_gb(ctx: int, quant: str = QWEN4, kv: str = QWEN_KV) -> float:
+    """GB of VRAM the context's KV cache takes, INT8 or 4-bit (the GatedDeltaNet layers' state is fixed: ~0.1 GB)."""
+    return ctx * (QWEN4_KV_Q4_BYTES if kv == "q4_0" else QWEN4_KV_BYTES) / 2**30
 
 
 def qwen4_kv_resident(ctx: int, vram: float) -> int | None:
@@ -1884,6 +1892,18 @@ def qwen4_kv_resident(ctx: int, vram: float) -> int | None:
     at 16K's decode rate), or None when the whole context fits that."""
     cells = int(QWEN4_KV_VRAM * vram * 2**30 / QWEN4_KV_BYTES) // 4096 * 4096
     return max(cells, 4096) if ctx > cells else None
+
+
+def qwen4_kv(ctx: int, vram: float) -> tuple[str, int | None]:
+    """Qwen4-35B-A3B's KV cache (--kv, --kv-resident): INT8 all in VRAM when it fits QWEN4_KV_VRAM; past that 4-bit
+    all in VRAM while that fits QWEN4_KV_Q4_VRAM (8 GB: up to 128K - no pinned RAM copy, so the 18 GiB of experts keep
+    their RAM); past that too INT8 with qwen4_kv_resident's cells in VRAM and the rest streamed from pinned RAM."""
+    resident = qwen4_kv_resident(ctx, vram)
+    if resident is None:
+        return QWEN_KV, None
+    if ctx * QWEN4_KV_Q4_BYTES <= QWEN4_KV_Q4_VRAM * vram * 2**30:
+        return "q4_0", None
+    return QWEN_KV, resident
 
 
 def qwen_dir(a, models: Path, prev: dict, quant: str = QWEN4) -> Path:
@@ -2024,7 +2044,7 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
 
 def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int, models: Path, d: Path,
                       vision: dict | None = None, quant: str = QWEN4, ple: Path | None = None,
-                      kv_resident: int | None = None) -> Path:
+                      kv_resident: int | None = None, kv: str = QWEN_KV) -> Path:
     """mantissa-qwen4-35b.json and its start script.  A setup again keeps what the config before says that this one does not ask: its engine settings,
     where the server listens and its key; the model's own sampling and thinking level every setup.  ple: the shard
     that holds the n-gram table (unsloth's shard 2), else the GGUF itself."""
@@ -2035,12 +2055,14 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     profile = pack / "expert-profile.bin"
     # the Qwen path: the pack, the model file for its native weights and its n-gram table, decode windows of 2 tokens
     # (the MTP drafter where it measures faster - qwen_draft_calibration), prompts in chunks of 2048, the expert cache
-    # sized from the free VRAM, the table read unbuffered, the experts all in RAM when they fit; --kv-resident: the KV
-    # cells past QWEN4_KV_VRAM of the VRAM in pinned RAM
+    # sized from the free VRAM, the table read unbuffered, the experts all in RAM when they fit; the KV cache as
+    # qwen4_kv chose it: --kv-resident, the KV cells past QWEN4_KV_VRAM of the VRAM in pinned RAM; 4-bit, all in VRAM
     args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(ple or gguf), "--spec", "2", "--prefill",
-            "2048", "--expert-cache", "auto", "--max-context", str(ctx), "--kv", QWEN_KV] + QWEN4_ARGS
+            "2048", "--expert-cache", "auto", "--max-context", str(ctx), "--kv", kv] + QWEN4_ARGS
     if kv_resident:
         args += ["--kv-resident", str(kv_resident)]
+    elif kv == "q4_0":
+        args += ["--kv-streaming", "off"]
     if profile.exists():
         args += ["--expert-profile", str(profile)]
     # (the engine's server needs the MTP drafter loaded - the setup always builds it; drafting off is --mtp-max-t 1)
@@ -2048,7 +2070,8 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
         args += ["--mtp", str(pack / "mtp")]
     if vision:                                         # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
-    kept = keep_args(old.get("args") or [], args, ("--mtp-max-t", "--kv", "--vram-reserve-mib", "--pool-workers",
+    # (--kv not kept: the setup picks it with the context - an INT8 kept past 20K on 8 GB would fill the VRAM)
+    kept = keep_args(old.get("args") or [], args, ("--mtp-max-t", "--vram-reserve-mib", "--pool-workers",
                                                    "--experts-from-gguf", "--ple-io"))
     inst = {"family": "qwen", "quant": QWEN_UNSLOTH[quant][0], "qwen_quant": quant}
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup: its card's)
@@ -2242,11 +2265,11 @@ def set_up_qwen(a, prev: dict) -> Path | None:
        "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)")
     rec = QWEN4_DEFAULT_CONTEXT
     ctx = choose_context(a, prev_ctx, QWEN4_CONTEXTS, rec)
-    resident = qwen4_kv_resident(ctx, min(g["vram_gb"] for g in pc["gpus"]))
+    kv, resident = qwen4_kv(ctx, min(g["vram_gb"] for g in pc["gpus"]))
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's VRAM)" if ctx == rec else "") +
        (f"; its KV cache: {qwen_kv_gb(resident, quant):.1f} GB of VRAM for the latest {resident} tokens, the rest "
         f"{qwen_kv_gb(ctx - resident, quant):.1f} GB of RAM" if resident else
-        f"; its KV cache: {qwen_kv_gb(ctx, quant):.1f} GB of VRAM"))
+        f"; its KV cache: {qwen_kv_gb(ctx, quant, kv):.1f} GB of VRAM" + (" (4-bit)" if kv == "q4_0" else "")))
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else N.own_models_dirs(ROOT)[0])
     d = qwen_dir(a, models, prev, quant)
@@ -2259,7 +2282,7 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if m.get("mtp") else None, quant)   # 6
     vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant)                    # 7
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
-                                 d / m["ngram"], resident)  # 8
+                                 d / m["ngram"], resident, kv)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
         how = drafting_choice(a, "the MTP drafter", "10-40")
         if how != "measure":
