@@ -18,6 +18,9 @@ It needs the NVIDIA driver 580 or newer, 8 GB of VRAM or more and 32 GB of RAM.
 * The models go into `Mantissa-data\models` beside the install folder (pick another drive on the installer's folder
   page). A newer `Mantissa-Setup.exe` installs over the old one and keeps them, and the configs; uninstalling asks
   before deleting them.
+* **Updates happen in the app.** When a new version is out, a note in the page's bottom right corner says so;
+  **Update** downloads it while you keep chatting, then Mantissa closes, installs it silently (no installer
+  window, no admin) and opens again by itself, and the page reloads.
 * The installer isn't code-signed yet: SmartScreen may show "Windows protected your PC" (**More info**, then
   **Run anyway**).
 

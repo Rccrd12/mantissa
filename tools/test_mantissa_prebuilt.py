@@ -131,3 +131,35 @@ class Prebuilt(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AppUpdate(unittest.TestCase):
+    """The dashboard's update of the Windows app: mantissa.py hands it to mantissa_app.py, which runs the installer."""
+
+    def test_mantissa_py_hands_the_update_over(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            (root / mantissa.APP_UPDATE).write_text('{"installer": "x.exe"}')
+            a = args(port=None, host=None, api_key=None, config=None)
+            with patch.object(mantissa, "ROOT", root), patch.object(mantissa, "prebuilt", return_value=META), \
+                    patch.object(mantissa.subprocess, "call", side_effect=AssertionError("started again")):
+                self.assertEqual(mantissa.after_server(mantissa.UPDATE_EXIT, a), mantissa.UPDATE_EXIT)
+            with patch.object(mantissa, "ROOT", root), patch.object(mantissa, "prebuilt", return_value={}), \
+                    patch.object(mantissa, "WIN", True), patch.object(mantissa.subprocess, "call", return_value=0) as c:
+                self.assertEqual(mantissa.after_server(mantissa.UPDATE_EXIT, a), 0)   # (a git checkout: as before)
+                c.assert_called_once()
+
+    def test_the_starter(self):
+        sys.path.insert(0, str(ROOT / "packaging" / "windows"))
+        import mantissa_app as A
+        with tempfile.TemporaryDirectory() as t:
+            note = Path(t) / ".mantissa-update.json"
+            with patch.object(A, "APP_UPDATE", note):
+                self.assertFalse(A.install_update())            # (no update)
+                note.write_text(json.dumps({"installer": str(Path(t) / "missing.exe"), "tag": "v1.0.1"}))
+                with patch.object(A.subprocess, "Popen", side_effect=AssertionError("ran")):
+                    self.assertFalse(A.install_update())        # (its installer gone, or not Windows: nothing runs)
+                self.assertFalse(note.exists())                 # (and it is not tried again at the next start)
+        self.assertIn("/VERYSILENT", A.INSTALL_PS)
+        self.assertIn("START-MANTISSA.bat", A.INSTALL_PS)
+        self.assertIn("--after-update", A.INSTALL_PS)

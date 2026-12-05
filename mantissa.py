@@ -58,6 +58,7 @@ ME = "START-MANTISSA.bat" if WIN else "./mantissa.sh"      # how this is started
 UPDATE_EXIT = 75                                   # the server's exit after the dashboard updated Mantissa (serve/update.py)
 RESTART_EXIT = 76                                  # ... after it saved a new port: start again on the saved one
 SWITCH_FILE = ".mantissa-switch.json"                  # ... or the Models page's note: the config to start (serve/models.py)
+APP_UPDATE = ".mantissa-update.json"                   # ... Mantissa for Windows: the installer to run (serve/update.py)
 ROOT = S.ROOT
 BUILD = ROOT / "build"
 EXE = BUILD / ("mantissa.exe" if WIN else "mantissa")
@@ -1451,7 +1452,8 @@ def server_command(cfg_path: Path, a) -> tuple:
         cmd += ["--api-key", a.api_key]
     if a.gpus or a.gpu is not None:                    # this start only, on these cards
         cmd += ["--gpu", str(a.gpus or a.gpu)]
-    if WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+    if (WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) \
+            and os.environ.get("MANTISSA_OPEN") != "0":  # (0: after the app's update - its page reloads by itself)
         cmd.append("--open")                           # a desktop: the browser opens when the model is ready
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else None
@@ -1575,6 +1577,11 @@ def after_server(rc: int, a) -> int:
     question)."""
     if rc not in (UPDATE_EXIT, RESTART_EXIT):
         return rc
+    if rc == UPDATE_EXIT and (ROOT / APP_UPDATE).exists() and prebuilt():
+        # (Mantissa for Windows: the dashboard downloaded the new installer - mantissa_app.py runs it once this ends)
+        say()
+        say("  Updated from the dashboard: Mantissa closes, installs the new version and opens again ...")
+        return UPDATE_EXIT
     again = [sys.executable, str(HERE / "mantissa.py"), "--yes"]
     # (a new port from the dashboard: not this start's --port - the config's, which it saved, applies)
     port = None if rc == RESTART_EXIT else a.port

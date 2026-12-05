@@ -27,8 +27,9 @@ No CUDA toolkit, Visual Studio, Python or Git to install, only the NVIDIA driver
 usual setup without the build (the PC, the context, the model found on the PC or downloaded after asking, its pack),
 then the chat opens in the browser; a second start while it runs just opens the page. The release holds that file
 alone. `mantissa.py` treats an engine whose `build/MANTISSA-BUILD.json` says `"prebuilt"` as installed:
-it asks for no toolkit, compiler or CMake and never compiles. The dashboard's update note for this install points to
-the new installer.
+it asks for no toolkit, compiler or CMake and never compiles. New versions install from the page: a note in the bottom right corner
+says one is out, and Update downloads its installer (checked against its sha256), closes Mantissa, installs it with no
+window and opens Mantissa again; the page reloads by itself.
 
 The engine now holds only what runs here: Inkling (Inkling 2 Mini and Inkling-2-Small, on `mantissa-ik2`) and
 Qwen4-35B-A3B (on `mantissa`, with its 2-bit MTP drafter).

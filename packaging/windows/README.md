@@ -21,6 +21,11 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   setup is the source's own: the context, the model found on the PC or downloaded after asking, the pack, the config,
   the page opened in the browser when the model is ready.
 * `mantissa_app.py`: what the Start menu's "Mantissa" runs. A second start while Mantissa runs only opens the page.
+* Updates: the page shows a note in the bottom right corner when a release is out (`announceUpdate`, serve/web/server.js).
+  Its Update has the server download the release's `Mantissa-Setup.exe` and check it against its `.sha256`
+  (`serve/update.py`, `_update_app`), note it in `.mantissa-update.json` and end; `mantissa_app.py` then starts a
+  PowerShell with no window that waits for every program of the folder to end, runs the installer with `/VERYSILENT`
+  and starts `START-MANTISSA.bat --after-update`. The release's tag must match `VERSION` (the workflow checks).
 * `mantissa.iss`: `Mantissa-Setup.exe` (Inno Setup 6, per-user, no admin) into `%LOCALAPPDATA%\Programs\Mantissa`:
   the Start menu entries (Mantissa, set up again, check this PC, speed test), an optional desktop shortcut, a warning
   when no NVIDIA GPU answers. An update installs over the last one and keeps the configs and the models

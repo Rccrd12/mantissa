@@ -272,6 +272,9 @@ jobs:
           if ("$env:RELEASE_TAG" -ne "") { $v = "$env:RELEASE_TAG" } else { $v = "dev-$("${{ github.sha }}".Substring(0, 7))" }
           $num = ($v -replace '^v', '') -replace '[^0-9.].*$', ''
           if ($num -notmatch '^\d+(\.\d+){1,3}$') { $num = "0.0.0" }
+          # (the dashboard's update check compares the tag with VERSION: a release must say its own version)
+          $file = (Get-Content VERSION -Raw).Trim()
+          if ("$env:RELEASE_TAG" -ne "" -and $num -ne $file) { throw "the tag $v is not VERSION ($file): bump VERSION first" }
           "version=$v" >> $env:GITHUB_OUTPUT
           "number=$num" >> $env:GITHUB_OUTPUT
       - name: Package Mantissa for Windows
@@ -326,6 +329,21 @@ jobs:
           if (-not (Test-Path $lnk)) { throw "no Start menu entry ($lnk)" }
           & "$dir\python\python.exe" "$dir\mantissa_app.py" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "the installed Mantissa does not start" }
+          # the in-app update, as after the dashboard's Update: the starter runs the downloaded installer silently, with
+          # no window, once it has ended, then starts Mantissa again
+          $upd = "$env:RUNNER_TEMP\upd"
+          New-Item -ItemType Directory -Force $upd | Out-Null
+          Copy-Item "dist\Mantissa-Setup.exe" "$upd\Mantissa-Setup-test.exe"
+          @{installer = "$upd\Mantissa-Setup-test.exe"; tag = "test"} | ConvertTo-Json | Set-Content -Encoding utf8 "$dir\.mantissa-update.json"
+          & "$dir\python\python.exe" -c "import sys; sys.path.insert(0, r'$dir'); import mantissa_app as A; sys.exit(0 if A.install_update() else 1)"
+          if ($LASTEXITCODE -ne 0) { throw "the starter did not start the update's installer" }
+          for ($i = 0; $i -lt 180 -and -not (Test-Path "$upd\Mantissa-Setup-test.log.exit"); $i++) { Start-Sleep -Seconds 1 }
+          if (-not (Test-Path "$upd\Mantissa-Setup-test.log.exit")) { throw "the update's installer did not run" }
+          $code = (Get-Content "$upd\Mantissa-Setup-test.log.exit" | Select-Object -First 1).Trim()
+          if ($code -ne "0") { Get-Content "$upd\Mantissa-Setup-test.log" | Select-Object -Last 30; throw "the update's installer exited with $code" }
+          Write-Host "in-app update: installed silently ($i s)"
+          Start-Sleep -Seconds 5
+          Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$dir\", 'OrdinalIgnoreCase') } | Stop-Process -Force
           $un = Start-Process "$dir\unins000.exe" -Wait -PassThru -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
           if ($un.ExitCode -ne 0) { throw "the uninstaller exited with $($un.ExitCode)" }
           Start-Sleep -Seconds 3
