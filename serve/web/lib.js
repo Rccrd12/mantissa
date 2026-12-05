@@ -1,7 +1,21 @@
 // serve/web/lib.js - small helpers every part of the page uses: formatting, this browser's storage (localStorage for
 // settings, IndexedDB for the chats), the server's address and key, the clipboard and file downloads.
 
-export const SPRITE = "web/sprite.svg";
+// the icons: <use href="#i-name"> on the sprite that app.js puts in the page before its first render (inlineSprite).
+// Not <use href="web/sprite.svg#i-name">: each icon drawn later would ask the server for the file again (it is served
+// no-cache), so with the server stopped or restarting every new icon came out blank - the sidebar's buttons among them
+export const SPRITE = "";
+export async function inlineSprite(url = "web/sprite.svg") {
+  if (document.getElementById("mt-sprite")) return;
+  try {
+    const r = await fetch(url);
+    if (!r.ok) return;
+    const box = document.createElement("div");
+    box.id = "mt-sprite"; box.hidden = true; box.setAttribute("aria-hidden", "true");
+    box.innerHTML = await r.text();
+    document.body.prepend(box);
+  } catch { /* no icons: the page still works */ }
+}
 
 export const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 export const fmt = (n, d = 0) => (n == null || Number.isNaN(n) ? "–"
@@ -177,5 +191,10 @@ export function modelName(id) {
 
 // the platform's modifier key, as the shortcuts are shown
 export const MOD = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? "⌘" : "Ctrl";
+// this page opened on another device (a phone at home or over Tailscale): the model runs on the PC that serves it, so the
+// page never says "this machine" there - here("this PC", "your PC") picks the words for where the page is open
+export const remote = typeof location !== "undefined"     // (none in node, where the tests read this file)
+  && !/^(localhost|127(\.\d{1,3}){3}|\[?::1\]?)$/i.test(location.hostname);
+export const here = (local, away) => (remote ? away : local);
 export const isPhone = () => matchMedia("(max-width: 767px)").matches;
 export const coarse = () => matchMedia("(pointer: coarse)").matches;
