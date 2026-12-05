@@ -4922,7 +4922,9 @@ int main(int argc, char** argv) {
                 drive.d.layers = 0;
                 drive.d.experts = 0;
                 drive.d.failed = false;
-                apply_pending(false);
+                // (--dflash2: with a wait, as in the CLI's loop: the block runs beside the tier's copies, and a query
+                // admitted the swaps a round late whenever they had not landed, so output depended on timing)
+                apply_pending(s_df);
                 if (hist_n > 0) {
                     // the tails the penalties count over, ONE PER ROW: the tokens the state has consumed, the
                     // fed-back head `x` (it joins `consumed` only after this window commits), then the drafts
@@ -4999,9 +5001,23 @@ int main(int argc, char** argv) {
                     }
                     will_draft = !eos_pre && produced_n + n_emit < max_new;
                 }
-                const bool defer = will_draft && s_mtp && strata::core::Verifier::defer_enabled();
+                // --dflash2: the kept rows join the drafter's context (the next turn goes on from them too) and its
+                // block from the new token goes out first, ahead of the verifier's commit and of the adaptive tier's
+                // host work (as in the CLI's loop); take() below waits for the block alone
+                bool df_launched = false;
+                if (s_df) {
+                    if (!from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
+                    bool ok = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
+                    if (ok && will_draft) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
+                    if (!ok) {
+                        if (adapt_thr.joinable()) adapt_thr.join();
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                }
+                const bool defer = will_draft && (s_mtp || s_df) && strata::core::Verifier::defer_enabled();
                 if (!ver.commit(a + 1, err, defer) ||
-                    (defer && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
+                    (defer && s_mtp && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
                     if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
                     std::fflush(stdout);
@@ -5051,16 +5067,15 @@ int main(int argc, char** argv) {
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
                 if (adapt_now && !adapt_on_thread) run_adapt();   // (the GPU commits and drafts meanwhile)
-                bool drafted = defer ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) req_spec_min_p)
-                                     : !s_mtp || eos || produced_n >= max_new ||
-                                           mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
-                                                     (float) req_spec_min_p);
-                if (s_df && drafted) {   // the kept rows join the drafter's context (the next turn goes on from them too)
-                    if (!from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
-                    drafted = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err) &&
-                              (eos || produced_n >= max_new || dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err));
-                    df_n = drafted && !eos && produced_n < max_new
-                               ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(S - 1, 31)) : 0;
+                bool drafted = defer && s_mtp ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) req_spec_min_p)
+                                              : !s_mtp || eos || produced_n >= max_new ||
+                                                    mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
+                                                              (float) req_spec_min_p);
+                if (s_df) {
+                    df_n = df_launched ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(S - 1, 31)) : 0;
+                    // the deferred commit is done before anything below reads the session (a checkpoint, the next
+                    // request): it was queued behind the block, so this waits for it alone
+                    if (defer && !ver.finish_commit(err)) drafted = false;
                 }
                 {
                     const Clock::time_point tw3 = Clock::now();
