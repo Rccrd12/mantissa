@@ -98,11 +98,25 @@ def check_thinking_budget(value) -> int:
 
 # Our own quants: (family, the setup's key for it, its tier, its setup id) - none published for these models yet
 QUANTS: tuple = ()
-# the other files the setup offers, as shown after the model's name
-OTHERS = {("qwen", "qwen4-35b"): "unsloth UD-Q4_K_S"}   # (Qwen4-35B-A3B in unsloth's GGUF: mantissa.QWEN4)
 # unsloth's UD-Q4_K_S of Qwen4-35B-A3B: the setup ids it is asked for by (the first: the Models page's)
 QWEN4_IDS = ("qwen4-35b", "qwen4-35b-a3b", "qwen4-35b-a3b-ud-q4_k_s", "qwen4-35b-ud-q4_k_s", "qwen4")
 QWEN4 = "qwen4-35b"
+# unsloth's other Q3 and Q4 GGUFs of Qwen4-35B-A3B, smallest first: the setup's key (mantissa.QWEN_UNSLOTH) -> the quant.
+# UD-Q4_K_S keeps its key from before ("qwen4-35b": the installs and configs that name it).
+QWEN4_QUANTS = {"qwen4-35b-iq3_xxs": "UD-IQ3_XXS", "qwen4-35b-iq3_s": "UD-IQ3_S", "qwen4-35b-q3_k_xl": "UD-Q3_K_XL",
+                "qwen4-35b-iq4_xs": "UD-IQ4_XS", "qwen4-35b-iq4_nl": "UD-IQ4_NL", QWEN4: "UD-Q4_K_S",
+                "qwen4-35b-q4_k_m": "UD-Q4_K_M", "qwen4-35b-q4_k_xl": "UD-Q4_K_XL"}
+# the other files the setup offers, as shown after the model's name
+OTHERS = {("qwen", key): f"unsloth {quant}" for key, quant in QWEN4_QUANTS.items()}
+
+
+def qwen4_ids(key: str) -> tuple:
+    """The setup ids one of Qwen4-35B-A3B's quants is asked for by, its key first ("qwen4-35b-iq3_xxs",
+    "qwen4-35b-a3b-ud-iq3_xxs", "qwen4-35b-ud-iq3_xxs"); UD-Q4_K_S's are QWEN4_IDS."""
+    if key == QWEN4:
+        return QWEN4_IDS
+    q = QWEN4_QUANTS[key].lower()                       # "ud-iq3_xxs"
+    return key, f"qwen4-35b-a3b-{q}", f"qwen4-35b-{q}"
 
 
 def tier(family: str, key: str | None) -> str | None:
@@ -147,8 +161,9 @@ def resolve(name: str, downloads=()) -> tuple | None:
     for k in downloads:
         if low == k.lower():
             return "qwen", k
-    if low in QWEN4_IDS:
-        return "qwen", QWEN4
+    for key in QWEN4_QUANTS:
+        if low in qwen4_ids(key):
+            return "qwen", key
     return None
 
 

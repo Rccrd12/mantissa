@@ -19,8 +19,9 @@ What the setup writes into the config's `"args"`, and why:
 
 | Flag | Default | What it does |
 | --- | --- | --- |
-| `--max-context N` | 65536 | the context; the setup offers 16K to 256K. Past a few percent of the VRAM the KV cache streams from pinned RAM (`--kv-resident`), so 64K decodes at about the speed of 16K on an 8 GB card |
+| `--max-context N` | 65536 | the context; the setup offers 16K to 256K. Past 3% of the VRAM (20K tokens on an 8 GB card) the KV cache goes 4-bit and stays all in VRAM (`--kv q4_0 --kv-streaming off`) while that takes at most 12% of the VRAM (128K on 8 GB); a longer context keeps INT8 and streams the cells past 3% from pinned RAM (`--kv-resident`) |
 | `--kv int8` | int8 | the KV cache in INT8 with an FP16 scale every 64 values: the attention runs as fast as with FP16 and leaves half that VRAM to experts |
+| `--kv q4_0` | past 20K on 8 GB | the KV cache in 4 bits after a Hadamard rotation, all in VRAM. Measured on the 8 GB laptop at 120K against INT8 streamed: the same decode speed, prompts 9-13% slower (fewer expert slots), over 1 GB of RAM left free instead of under 100 MB, and the same needle-in-a-haystack score (12/12, needles at 5-95% of the context) |
 | `--expert-cache auto` | auto | the experts kept in VRAM: the free VRAM less the reserve. The rest are computed on the CPU from RAM or copied over PCIe, split as the engine measures at start |
 | `--vram-reserve-mib N` | 1200 | the VRAM left free beside the expert cache. On an 8 GB laptop 1200 decodes like 700, and a 128K prompt once ran the card out of memory with 700 |
 | `--expert-profile P` | the pack's `expert-profile.bin` | which experts start in VRAM; `tools/make_profile.py` writes one from your own routing traces (`--dump-routing`) |

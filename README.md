@@ -23,7 +23,7 @@ Mantissa runs models that don't fit on your GPU from the GGUF files as Unsloth p
 | llama.cpp b12966, best settings found | 29–30 tok/s | 769 tok/s |
 | llama.cpp b12966, defaults | 29–31 tok/s | 307 tok/s |
 
-Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 pack, in turns on another day: 39 tok/s against 24, and 1,050 tok/s against 266 on the long prompt. With a 128K context Mantissa still decodes at 48–62 tok/s. [All the numbers →](docs/models/qwen4-35b-a3b.md#against-other-engines)
+Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 pack, in turns on another day: 49–56 tok/s against 23–27, and 1,178 tok/s against 242 on the long prompt. With a 128K context Mantissa still decodes at 48–62 tok/s. [All the numbers →](docs/models/qwen4-35b-a3b.md#against-other-engines)
 
 * **Drafts with its own MTP block.** Two tokens per step, all checked by the model.
 * **Learns the conversation.** The experts the text keeps using move into VRAM as you chat.
