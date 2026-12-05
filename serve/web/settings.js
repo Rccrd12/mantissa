@@ -394,6 +394,11 @@ function UpdateCard() {
     title = "Up to date";
     text = `v${u.current} is the latest release. Checked on GitHub${when ? ` at ${when}` : ""}.`;
     acts = again("Check again");
+  } else if (u.checked) {                // GitHub answered: no release published yet
+    tone = "ok"; icon = "check";
+    title = "Up to date";
+    text = `No release is published on GitHub yet, so v${u.current || "?"} is the newest. Checked${when ? ` at ${when}` : ""}.`;
+    acts = again("Check again");
   } else {
     title = "Checking for updates…";
   }

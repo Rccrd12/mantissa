@@ -44,7 +44,8 @@ then the chat opens in the browser; a second start while it runs just opens the 
 alone. `mantissa.py` treats an engine whose `build/MANTISSA-BUILD.json` says `"prebuilt"` as installed:
 it asks for no toolkit, compiler or CMake and never compiles. New versions install from the page: a note in the bottom right corner
 says one is out, and Update downloads its installer (checked against its sha256), closes Mantissa, installs it with no
-window and opens Mantissa again; the page reloads by itself.
+window and opens Mantissa again; the page reloads by itself. A repository with no release published yet (only drafts)
+is no longer "Couldn't check for updates (Not Found)" in Settings: it is up to date.
 
 The engine now holds only what runs here: Inkling (Inkling 2 Mini and Inkling-2-Small, on `mantissa-ik2`) and
 Qwen4-35B-A3B (on `mantissa`, with its 2-bit MTP drafter).

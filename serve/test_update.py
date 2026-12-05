@@ -57,6 +57,25 @@ class Pieces(unittest.TestCase):
             u.check()                                   # within the retry pause: not asked again
             again.assert_not_called()
 
+    def test_no_release_published_yet_is_up_to_date(self):
+        u = U.Updater("1.0.17")                         # GitHub answers 404 when only drafts exist
+        err = U.urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+        with mock.patch.object(U.urllib.request, "urlopen", side_effect=err):
+            info = u.check()
+        self.assertIsNone(info["error"])
+        self.assertIsNone(info["latest"])
+        self.assertTrue(info["checked"])
+        self.assertFalse(info["newer"])
+        with mock.patch.object(U.urllib.request, "urlopen") as again:
+            u.check()                                   # asked again in six hours, not ten minutes
+            again.assert_not_called()
+
+    def test_a_rate_limit_is_still_said(self):
+        u = U.Updater("1.0.17")
+        err = U.urllib.error.HTTPError("u", 403, "rate limit exceeded", {}, None)
+        with mock.patch.object(U.urllib.request, "urlopen", side_effect=err):
+            self.assertIn("GitHub could not be reached", u.check()["error"])
+
     def test_check_off(self):
         with mock.patch.dict(os.environ, {"MANTISSA_UPDATE_CHECK": "0"}), \
                 mock.patch.object(U.urllib.request, "urlopen") as net:

@@ -125,9 +125,20 @@ class Updater:
             self.error = None
             self.checked = time.time()
             self.next_check = self.checked + CHECK_EVERY
-        except (OSError, ValueError) as e:              # offline, GitHub's rate limit, a proxy: say so, ask later
-            self.error = f"GitHub could not be reached ({getattr(e, 'reason', None) or e})"
-            self.next_check = time.time() + RETRY_AFTER
+        except urllib.error.HTTPError as e:
+            if e.code != 404:                           # GitHub's rate limit, a proxy: say so, ask later
+                self._unreached(e)
+                return
+            self.latest = None                          # no release published yet (drafts don't count): up to date
+            self.error = None
+            self.checked = time.time()
+            self.next_check = self.checked + CHECK_EVERY
+        except (OSError, ValueError) as e:              # offline, a proxy, a tag that is not a version: say so, ask later
+            self._unreached(e)
+
+    def _unreached(self, e):
+        self.error = f"GitHub could not be reached ({getattr(e, 'reason', None) or e})"
+        self.next_check = time.time() + RETRY_AFTER
 
     def newer(self) -> bool:
         cur, new = vtuple(self.current), vtuple(self.latest and self.latest["version"])
