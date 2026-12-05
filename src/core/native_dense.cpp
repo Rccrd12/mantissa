@@ -14,9 +14,27 @@
 
 namespace strata::core {
 namespace {
+// MANTISSA_HC_NATIVE=1: the hyper-connection weights (hc_{attn,ffn}_{down,up,inject}) are served from the GGUF's
+// own Q8_0 blocks instead of the pack's BF16 copy (`iq_pack.py --compat-bf16` widens them from Q8_0): 1.06 bytes per
+// weight instead of 2 (~320 MB less VRAM and dense traffic per token on Qwen4 35B-A3B), and the file's exact values.
+// Read by the fused hyper-connection kernels (fused_gr.cu, WQ8) and, for prompts, dequantized to BF16 per chunk.
+// Opt-in until the field tests have compared it with the BF16 copy.
+bool is_hc_weight(const std::string& name) {
+    return name.ends_with(".hc_attn_down.weight") || name.ends_with(".hc_attn_up.weight") ||
+           name.ends_with(".hc_attn_inject.weight") || name.ends_with(".hc_ffn_down.weight") ||
+           name.ends_with(".hc_ffn_up.weight") || name.ends_with(".hc_ffn_inject.weight");
+}
+bool hc_native_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("MANTISSA_HC_NATIVE");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
+    if (is_hc_weight(name)) return hc_native_enabled() && tensor.type == 8;   // GGML_TYPE_Q8_0 only
     // Match the native PLE kernel: Q2_0, IQ3_XXS and IQ4_XS. Other keys retain the packed BF16 fallback.
     if (name == "blk.1.ple_key.weight")
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23);
@@ -154,7 +172,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
-                if (!ref.quantized() || tensor.shape.size() != 2 ||
+                const bool hc = is_hc_weight(tensor.name);   // its pack copy is BF16 (--compat-bf16), not quantized
+                if ((!ref.quantized() && !hc) || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
@@ -169,7 +188,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (status != cudaSuccess) {
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
                 }
-                max_in = (std::max)(max_in, (int) ref.ne0);
+                if (!hc) max_in = (std::max)(max_in, (int) ref.ne0);   // (the hc kernels never use the q8_1 scratch)
                 total += bytes;
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data)});
             }
