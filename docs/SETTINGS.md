@@ -94,6 +94,7 @@ Engine flags: `--max-context N` (262144), `--parallel N` (1: up to 8 concurrent 
 | `MANTISSA_VISION_CPU_MAX_TOKENS` | 1024 | the server: the image tokens a picture gets at most when the image encoder runs on the CPU and the `"vision"` entry sets no `"max_tokens"` (mtmd scales the picture down to it, keeping its shape). Inkling 2's projector allows 4096, and a full-size screenshot took ~80 s on a laptop's CPU. `0`: the projector's own limit |
 | `IK2_FOLLOW_CHUNK_MIB` | 64 | the pieces in which the cache's VRAM is given back and taken again |
 | `IK2_VRAM_LOG` | off | `1`: the GPU's memory (used, free, this process's in host memory) on stderr at load, at each request's start, after its prompt, every 128 tokens and at its end |
+| `MANTISSA_BALLAST_MIB` | 0 | tests only: `mantissa` (Qwen4) takes this many MiB of VRAM before it loads and holds them until it ends, so a card acts as a smaller one (an 8 GB one with 2048 as a 6 GB one). `tools/tier_bench.py` sets it for each row; the setup, given it in `--env`, writes the settings of the card it leaves |
 | `IK2_SUP` | 16384 (4096 when VRAM is short) | the tokens of one layer-major prompt pass (each pass copies every expert it misses once); a pass's scratch (~280 KB a token) comes out of the expert cache |
 | `IK2_PF_P` | `0.999` | the prompt prefetch: an expert is copied ahead when the chance that some token of the layer picks it is at least this |
 | `IK2_WGMMA` | on | `0`: the mma.sync attention on Hopper too (the wgmma one needs a build with sm_90a) |

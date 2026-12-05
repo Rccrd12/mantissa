@@ -407,5 +407,28 @@ class Tiers(unittest.TestCase):
         self.assertEqual(write(A(700))[2], "700")
 
 
+class TierBench(unittest.TestCase):
+    def test_tier_config(self):
+        """tools/tier_bench.py: an 8 GB card's config acting as a 6 and a 4 GB one - the tier's settings, the KV for
+        that card and the ballast that holds the rest; as itself, the config as it is (an old ballast dropped)."""
+        import tier_bench
+        cfg = {"args": ["--native", "x", "--max-context", "65536", "--vram-reserve-mib", "1200", "--prefill", "2048",
+                        "--kv", "int8", "--kv-resident", "20480"], "env": {"MANTISSA_BALLAST_MIB": "512", "A": "1"}}
+        six = tier_bench.tier_config(cfg, 5.96, 7.96)
+        a = six["args"]
+        val = lambda k: a[a.index(k) + 1] if k in a[:-1] else None  # noqa: E731
+        t = mantissa.qwen4_tier(5.96)
+        kv, resident = mantissa.qwen4_kv(t["context"], 5.96)
+        self.assertEqual((val("--max-context"), val("--vram-reserve-mib"), val("--prefill"), val("--kv")),
+                         (str(t["context"]), str(t["reserve_mib"]), t["prefill"], kv))
+        self.assertEqual(val("--kv-resident"), str(resident) if resident else None)
+        self.assertEqual(a.count("--max-context"), 1)
+        self.assertEqual(six["env"], {"A": "1", "MANTISSA_BALLAST_MIB": "2048"})
+        same = tier_bench.tier_config(cfg, 7.96, 7.96)
+        self.assertEqual(same["args"], cfg["args"])
+        self.assertEqual(same["env"], {"A": "1"})
+        self.assertEqual(cfg["env"]["MANTISSA_BALLAST_MIB"], "512")     # (the installed config untouched)
+
+
 if __name__ == "__main__":
     unittest.main()
