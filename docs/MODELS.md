@@ -10,24 +10,44 @@ what is special about it. Back to the [README](../README.md).
 ## Qwen4-35B-A3B
 
 **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (Qwen; 35B parameters, 3B active, Apache 2.0) runs on
-the `mantissa` engine, from unsloth's GGUF as it is: the setup downloads it, checks each file's sha256 and indexes it in
-place (`tools/iq_pack.py`), so nothing is converted or copied.
+the `mantissa` engine, from [unsloth's GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) as they are: the setup
+downloads one, checks each file's sha256 and indexes it in place (`tools/iq_pack.py`), so nothing is converted or copied.
 
-| Files | Size | Runs on |
-| --- | --- | --- |
-| [unsloth's UD-Q4_K_S](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (IQ4_XS / Q4_K experts, Q5_K down) | 34.2 GB in two files: the weights with the MTP block (22.7 GB) and the per-layer n-gram table (11.5 GB) | NVIDIA from Volta (V100) on, Linux and Windows. Made for one 8 GB GPU in a PC with 32 GB of RAM |
+Any of unsloth's eight Q3 and Q4 quants runs. Each is two files: the weights with the MTP block, which differ, and
+the per-layer n-gram table (11.5 GB, IQ4_NL), which is the same file in all eight, so a second quant downloads only its
+first file. The setup asks which one and recommends the largest whose experts leave about 13 GiB of the RAM free with an
+8 GB GPU; a GPU with more VRAM caches more experts there (its VRAM less ~3.3 GiB for the engine and ~1.2 GiB for the
+desktop), which the RAM no longer holds, and a smaller one fewer (8 GB + 32 GB: UD-Q4_K_S; 6 GB + 32 GB: UD-IQ4_XS;
+16 GB + 32 GB: UD-Q4_K_XL; 24 GB of RAM or less: UD-IQ3_XXS); `--qwen-quant` (or `--model`) names one without asking.
 
-- **Experts:** 40 layers of 256, 8 a token. Their 18 GiB sit in RAM; the ones a conversation uses most stay in VRAM,
+| `--qwen-quant` | Files | Download | Experts in RAM |
+| --- | --- | ---: | ---: |
+| `qwen4-35b-iq3_xxs` | UD-IQ3_XXS: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / Q4_K / IQ4_XS down | 28.7 GB | 13.2 GiB |
+| `qwen4-35b-iq3_s` | UD-IQ3_S: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / IQ4_XS / Q4_K down | 29.8 GB | 14.5 GiB |
+| `qwen4-35b-q3_k_xl` | UD-Q3_K_XL: IQ3_S / IQ4_XS experts, Q4_K down | 30.9 GB | 15.0 GiB |
+| `qwen4-35b-iq4_xs` | UD-IQ4_XS: IQ4_XS experts, Q4_K down | 32.0 GB | 16.2 GiB |
+| `qwen4-35b-iq4_nl` | UD-IQ4_NL: IQ4_XS / Q4_K experts, Q4_K / Q5_K down | 33.1 GB | 17.0 GiB |
+| `qwen4-35b` | **UD-Q4_K_S** (measured below): IQ4_XS / Q4_K experts, Q5_K down | 34.2 GB | 18.0 GiB |
+| `qwen4-35b-q4_k_m` | UD-Q4_K_M: IQ4_XS / Q4_K / Q5_K experts, Q5_K / Q6_K down | 35.2 GB | 18.8 GiB |
+| `qwen4-35b-q4_k_xl` | UD-Q4_K_XL: Q4_K / Q5_K experts, Q5_K / Q6_K down | 36.2 GB | 19.9 GiB |
+
+All run on NVIDIA from Volta (V100) on, Linux and Windows, made for one 8 GB GPU; with it, the RAM they need is about
+the experts plus 13 GiB. 6 GB GPUs work too (measured on 8 GB acting as 6, UD-Q4_K_S: decode 41-48 tok/s against
+54-59, prompts ~800 tok/s against ~1,150-1,600). On 4 GB none starts, whatever the quant: the engine's own weights
+take the VRAM; the setup stops there and points to Inkling 2 Mini, which runs on 4 GB. The tensor types of every file, layer by layer, are in
+[bench/qwen4-quants.md](../bench/qwen4-quants.md).
+
+- **Experts:** 40 layers of 256, 8 a token. They sit in RAM (18 GiB in UD-Q4_K_S); the ones a conversation uses most stay in VRAM,
   and the rest are computed on the CPU or copied over PCIe, as the engine measures at start.
 - **Drafting:** the model's own MTP block, built by the setup from the GGUF (`tools/mtp_from_gguf.py`, its experts
   requantized to 2 bits). Every draft is checked by the model, so the answer is the same with or without it.
-- **Context:** 16K to 256K; 64K by default. The KV cache is INT8, and past a few percent of the VRAM it streams from
+- **Context:** 16K to 256K; by default 32K up to 6 GB of VRAM, 64K for 8-12 GB, 128K from 16 GB. The KV cache is INT8, and past a few percent of the VRAM it streams from
   pinned RAM.
 - **Pictures:** the model's vision tower (`mmproj-F16.gguf`, 0.9 GB), read by `mantissa-vision` on the GPU only while a
   picture is encoded.
 - **Thinking levels:** none, low, high and xhigh.
-- **Measured:** on an RTX 5070 Laptop 8 GB with a Core Ultra 9 285H and 32 GB of RAM, 53-60 tok/s decoded and prompts
-  read at about 1000 tok/s.
+- **Measured** (UD-Q4_K_S): on an RTX 5070 Laptop 8 GB with a Core Ultra 9 285H and 32 GB of RAM, 53-60 tok/s decoded
+  and prompts read at about 1000 tok/s. The other quants are new here and not measured yet.
 
 Set it up with `./mantissa.sh --setup` (`START-MANTISSA.bat --setup` on Windows). Its settings: [SETTINGS.md](SETTINGS.md#qwen4-35b-a3b).
 
