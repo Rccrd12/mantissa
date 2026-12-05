@@ -6,8 +6,9 @@ import {SPRITE, coarse, ctxfmt, esc, fmt, isPhone, modelName, timeStr, tokfmt} f
 import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
 import {mcpOn} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
-        regenerate, removeAttachment, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
+        regenerate, removeAttachment, resumePending, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
+import {errorHtml, inTrace, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
 import {MS, loadModels} from "./models.js";
 import {CODING_IDEAS} from "./turbo-core.js";
@@ -101,42 +102,26 @@ function UserMsg({m, i}) {
     </div></div>`;
 }
 
-// One MCP tool call in the answer: a compact block (name, state, a one-line preview) that opens to the arguments and the
-// result as the model read it.  Its body is built only while open: a result can be 20,000 characters.
-const TOOL_STATE = {writing: ["badge--info", "Writing"], running: ["badge--accent", "Running"], done: ["", "Done"],
-                    error: ["badge--danger", "Error"], skipped: ["badge--warn", "Not run"]};
-const ico = (name) => `<svg class="st-icon st-icon--sm" aria-hidden="true"><use href="${SPRITE}#i-${name}"/></svg>`;
-function toolHtml(t, k) {
-  const [cls, label] = TOOL_STATE[t.state] || ["", t.state];
-  const args = t.arguments == null ? "" : JSON.stringify(t.arguments, null, 2);
-  const preview = t.result != null ? t.result : args.replace(/\s+/g, " ");
-  let body = "";
-  if (t.open) {
-    body = `<div class="tool__label">Arguments</div><pre class="tool__pre">${esc(args || "(being written)")}</pre>`;
-    if (t.result != null) {
-      body += `<div class="tool__label">${t.ok ? "Result" : "Error"}${t.chars ? ` · ${fmt(t.chars)} characters` : ""}` +
-              `${t.truncated ? ", cut for the model" : ""}</div><pre class="tool__pre">${esc(t.result)}</pre>`;
-    }
-  }
-  return `<details class="tool" data-tool="${k}" data-state="${esc(t.state)}"${t.open ? " open" : ""}>` +
-    `<summary>${ico("tool")}<span class="tool__name" title="${esc(t.name || "")}">${esc(t.tool || t.name || "tool")}</span>` +
-    (t.server ? `<span class="tool__server">${esc(t.server)}</span>` : "") +
-    `<span class="tool__preview">${esc(preview.slice(0, 200))}</span>` +
-    `<span class="badge ${cls}">${esc(label)}</span>${t.ms != null && t.state !== "skipped" ? `<span class="tool__ms">${fmt(t.ms / 1000, 1)} s</span>` : ""}` +
-    `${ico("chevron")}</summary><div class="tool__body">${body}</div></details>`;
-}
-// the answer's text with the tool blocks where the model called them
+// the answer's text with the tool blocks it called while writing it, where it called them (those it called while it
+// thought are in its reasoning's trace: trace.js)
 function answerHtml(m, streaming) {
-  if (!m.tools || !m.tools.length) return streaming ? streamingMarkdown(m) : markdown(m.text || "");
+  const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => !inTrace(m, t));
+  if (!tools.length) return streaming ? streamingMarkdown(m) : markdown(m.text || "");
   let out = "", pos = 0;
-  m.tools.forEach((t, k) => {
+  for (const [t, k] of tools) {
     const at = Math.min(Math.max(t.at || 0, pos), m.text.length);
     if (at > pos) out += markdown(m.text.slice(pos, at));
     pos = at;
-    out += toolHtml(t, k);
-  });
+    out += `<div class="tool-solo">${toolHtml(t, k)}</div>`;
+  }
   return out + markdown(m.text.slice(pos), streaming);
 }
+// the numbers of the parts of an answer being written, "<b>698</b> tokens · <b>44</b> tok/s": the figures in mono, the
+// units a tone lower
+const numsHtml = (text) => text.split(" · ").map((p) => {
+  const x = /^([\d.,\s]+[KM]?)\s+(.*)$/.exec(p);
+  return x ? `<span class="nu"><b>${esc(x[1])}</b> ${esc(x[2])}</span>` : `<span class="nu">${esc(p)}</span>`;
+}).join(`<i class="sep" aria-hidden="true"></i>`);
 
 // An answer: painted in place (it repaints up to every frame while it streams), not re-rendered by the page
 class Answer extends Component {
@@ -144,12 +129,21 @@ class Answer extends Component {
     super();
     this.sig = "";
     this.paint = () => this.update(this.props, true);
-    this.onToggle = () => {
-      const d = this.det;
-      if (d._auto) { d._auto = false; return; }          // our own open/close, not the reader's
-      d.dataset.touched = "1";
-      const body = d.querySelector(".think__body");
-      if (d.open && body.dataset.pending) { body.textContent = this.props.m.reasoning; delete body.dataset.pending; }
+    // the reasoning's box: open it, close it, hide the live steps, open a folded run - and the keyboard follows
+    this.onThink = (e) => {
+      const to = traceClick(e, this.props.m, this.det);
+      if (to === null && !e.target.closest("[data-run]")) return;
+      this.paint();
+      const f = to && this.det.querySelector(to);
+      if (f) f.focus({preventScroll: true});
+    };
+    // the error's buttons: Try again (a lost connection is taken up again; anything else asks again), Copy error
+    this.onBody = (e) => {
+      const b = e.target.closest("[data-a]");
+      if (!b) return;
+      const m = this.props.m;
+      if (b.dataset.a === "copy-error") copyText(m.error || "", true);
+      else if (b.dataset.a === "retry") { if (m.lost && m.pending && m.job) resumePending(true); else regenerate(); }
     };
     // the answer's numbers on its bar, as Lumo: hovered or focused, their details open above them, or below when the
     // chat has no room above
@@ -167,7 +161,10 @@ class Answer extends Component {
     };
   }
   componentDidMount() { painters.set(this.props.m, this.paint); this.update(this.props, true); }
-  componentWillUnmount() { if (painters.get(this.props.m) === this.paint) painters.delete(this.props.m); }
+  componentWillUnmount() {
+    if (painters.get(this.props.m) === this.paint) painters.delete(this.props.m);
+    clearInterval(this.clock);
+  }
   shouldComponentUpdate(np) {
     if (np.m !== this.props.m) return true;
     this.update(np, false);
@@ -182,75 +179,69 @@ class Answer extends Component {
   update({m, last}, force) {
     if (!this.base) return;
     const streaming = !!S.busy && S.busy.msg === m;
+    // (while it streams, its clock ticks on between tokens: a tool running, the prompt being read)
+    if (streaming && !this.clock) this.clock = setInterval(() => this.paint(), 500);
+    if (!streaming && this.clock) { clearInterval(this.clock); this.clock = null; }
+    const live = (S.metrics && S.metrics.live) || {};
     const sig = [m.text.length, (m.reasoning || "").length, (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
-                 m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show].join("|");
+                 m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show,
+                 streaming ? `${Math.floor(performance.now() / 250)}${live.prompt_read}` : ""].join("|");
     if (!force && sig === this.sig) return;
     this.sig = sig;
-    const det = this.det;
-    if (m.reasoning) {
-      det.hidden = false;
-      const thinkingNow = streaming && !m.text;
-      det.querySelector(".think__title").textContent = thinkingNow ? "Thinking…" :
-        m.thinkSecs != null ? `Thought for ${fmt(m.thinkSecs, 1)} s` : "Thoughts";
-      det.classList.toggle("is-live", thinkingNow);
-      const body = det.querySelector(".think__body");
-      if (det.open || thinkingNow) {
-        // (live: the box's own scroll follows the newest thoughts down, as the chat does - unless the reader scrolled it up)
-        const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
-        body.textContent = m.reasoning;
-        if (thinkingNow && atEnd) body.scrollTop = body.scrollHeight;
-      } else body.dataset.pending = "1";
-      // open while it streams (if wanted), closed once the answer starts - unless the reader toggled it themselves
-      if (thinkingNow && P.show && !det.dataset.touched && !det.open) { det._auto = true; det.open = true; }
-      if (!thinkingNow && det.open && !det.dataset.touched) { det._auto = true; det.open = false; }
-    } else {
-      det.hidden = true;
-    }
+    // the reasoning: a card while it thinks, then a capsule that opens to its trace (trace.js)
+    const lv = LEVELS.find((l) => l.id === m.level);
+    const tok = streaming ? thinkTokens(m) : null;
+    const state = paintTrace(this.det, m, {
+      streaming, show: P.show, level: lv && lv.id !== "none" ? lv : null,
+      live: tok && {tokens: tok.n, rate: tok.rate, secs: m._th0 ? (performance.now() - m._th0) / 1000 : null},
+      reading: streaming && live.state === "reading" ? {tokens: live.prompt_total || live.prompt_tokens,
+        pct: live.prompt_total ? (100 * (live.prompt_read || 0)) / live.prompt_total : null} : null});
     const body = this.body;
-    if (m.error) {
-      body.innerHTML = `<div class="msg-error"></div>`;
-      body.firstChild.textContent = m.error;
-    } else if (!m.text && streaming && !(m.tools && m.tools.length)) {
-      body.innerHTML = m.reasoning ? "" : `<p class="answer__wait"><span class="dot-pulse"></span></p>`;
-    } else {
-      patchHtml(body, answerHtml(m, streaming));
+    const thinking = state === "live" || state === "wait";
+    let html = !m.text && streaming && thinking ? "" : answerHtml(m, streaming);
+    // an answer stopped, or cut off, before its text says so - and an error goes under what was written, not over it
+    if (m.stopped && !m.text && !m.error) {
+      html += `<p class="answer__note">${m.reasoning ? "Stopped while thinking. Nothing was written." : "Stopped before it wrote anything."}</p>`;
     }
+    if (m.error) html += errorHtml(m, last && !S.busy);
+    patchHtml(body, html);
     body.classList.toggle("is-streaming", streaming && !!m.text);
-    // as Lumo: "698 tokens · 44 tok/s" under the answer being written, a glowing dot before it
-    const lv = streaming && !m.error ? liveSpeed(m) : null, line = this.liveEl;
-    line.hidden = !lv;
-    if (lv && line.lastChild.textContent !== lv) line.lastChild.textContent = lv;
+    // as Lumo: "Writing · 698 tokens · 44 tok/s" under the answer being written
+    const ls = streaming && !m.error && m.text ? liveSpeed(m) : null, line = this.liveEl;
+    line.hidden = !ls;
+    if (ls && line._t !== ls) { line._t = ls; line.lastChild.innerHTML = numsHtml(ls); }
     const acts = this.acts;
-    // (a stop stays in sight, and so does the tool rounds' limit; the numbers go on the bar, their details on hover)
+    // (a stop stays in sight - on the reasoning's capsule when there is one -, and so does the tool rounds' limit; the
+    //  numbers go on the bar, their details on hover)
     acts.querySelector(".answer__meta").textContent = streaming ? "" :
-      m.limit ? `Stopped at the limit of ${m.limit} tool rounds` : m.stopped ? "Stopped" : "";
+      m.limit ? `Stopped at the limit of ${m.limit} tool rounds` : m.stopped && m.text ? "Stopped" : "";
     const sp = streaming ? null : speedView(m), el = this.speedEl;
     el.hidden = !sp;
     const key = sp ? JSON.stringify(sp) : "";
     if (sp && el.dataset.key !== key) {
       el.dataset.key = key;
-      el.firstChild.textContent = sp.text;
+      el.firstChild.innerHTML = `<svg class="st-icon st-icon--sm" aria-hidden="true"><use href="${SPRITE}#i-bolt"/></svg>${numsHtml(sp.text)}`;
       el.lastChild.replaceChildren(...sp.rows.map((r) => {
         if (!r) { const d = document.createElement("div"); d.className = "speed-rule"; return d; }
         const d = document.createElement("div"), a = document.createElement("span"), b = document.createElement("span");
         d.className = "speed-row";
         a.textContent = r[0];
         b.textContent = r[1];
+        b.className = "num";
         d.append(a, b);
         return d;
       }));
     }
     acts.querySelector("[data-a=copy]").hidden = streaming || !m.text;
-    acts.querySelector("[data-a=regen]").hidden = streaming || !!S.busy || !last;   // the last answer only, when nothing runs
+    // (the last answer only, when nothing runs - and not under an error, which has its own Try again)
+    acts.querySelector("[data-a=regen]").hidden = streaming || !!S.busy || !last || !!m.error;
     acts.hidden = streaming;
   }
   render() {
     return html`<article class="answer" data-id=${this.props.m.id}>
-      <details class="think" hidden ref=${(e) => { this.det = e; }} onToggle=${this.onToggle}>
-        <summary><span class="think__title"></span><${Icon} name="chevron" sm cls="chev"/></summary>
-        <div class="think__body"></div></details>
-      <div class="answer__body prose" ref=${(e) => { this.body = e; }}></div>
-      <div class="reply-speed live num" hidden ref=${(e) => { this.liveEl = e; }}><span></span></div>
+      <div class="think" hidden ref=${(e) => { this.det = e; }} onClick=${this.onThink}></div>
+      <div class="answer__body prose" ref=${(e) => { this.body = e; }} onClick=${this.onBody}></div>
+      <div class="reply-speed live" hidden ref=${(e) => { this.liveEl = e; }}><span class="spin" aria-hidden="true"></span><span class="reply-speed__word">Writing</span><span class="reply-speed__nums num"></span></div>
       <div class="answer__actions" ref=${(e) => { this.acts = e; }}>
         <button type="button" class="icon-btn icon-btn--sm" data-a="copy" aria-label="Copy the answer" title="Copy" onClick=${this.copy}><${Icon} name="copy" sm/></button>
         <button type="button" class="icon-btn icon-btn--sm" data-a="regen" aria-label="Write this answer again" title="Regenerate" onClick=${regenerate}><${Icon} name="refresh" sm/></button>
@@ -262,12 +253,6 @@ class Answer extends Component {
 }
 
 // ------------------------------------------------------------------ an answer's tokens and speed, as Lumo shows them
-// "1,2 s", "4 min 39 s": tenths under a minute
-function secondsText(secs) {
-  if (secs < 60) return `${fmt(secs, secs < 10 ? 1 : 0)} s`;
-  const m = Math.floor(Math.round(secs) / 60), s = Math.round(secs) % 60;
-  return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : s ? `${m} min ${s} s` : `${m} min`;
-}
 const tokensText = (n) => `${fmt(Math.round(n))} tokens`;
 // "44 tok/s" (a decimal under 10), or null while it would mean nothing (under half a second, a single token)
 function rateText(sp) {
@@ -283,6 +268,15 @@ function liveSpeed(m) {
   const secs = m._t0 ? (performance.now() - m._t0) / 1000 : 0;
   const rate = rateText({tokens: n, secs, rate: one ? live.tok_s : null});
   return rate ? `${tokensText(n)} · ${rate}` : tokensText(n);
+}
+// the reasoning being written: its tokens so far (the engine's count while it is the one answer running and nothing
+// else is written yet, else the stream's) and how fast - for the live card
+function thinkTokens(m) {
+  const live = (S.metrics && S.metrics.live) || {}, one = live.state === "generating" && (live.active || 1) === 1;
+  const n = one && live.generated && !m.text ? Math.max(live.generated, m._nr || 0) : m._nr;
+  if (!n) return null;
+  const secs = m._t0 ? (performance.now() - m._t0) / 1000 : 0;
+  return {n, rate: secs >= 0.5 && n >= 2 ? (one && live.tok_s) || n / secs : null};
 }
 // what the bar shows ("698 tokens · 44 tok/s") and the rows of its details: the reasoning and the answer, the speed;
 // then the question read and the whole turn's time, under a rule. An answer saved before keeps its old line.
@@ -573,9 +567,9 @@ export function ChatPage() {
     <div class="chat__scroll" ref=${scroller} onScroll=${onScroll}>
       ${empty ? html`<${Greeting} phone=${phone}/>` : html`<${Thread}/>`}
     </div>
-    ${jump && !empty ? html`<button type="button" class="jump" onClick=${() => scrollDown(true)} aria-label="Scroll to the latest">
-      <${Icon} name="arrow-down" sm/></button>` : null}
-    ${empty && !phone ? html`<p class="composer-note composer-note--foot">${note()}</p>` : html`<div class="chat__dock"><${Composer}/></div>`}
+    ${empty && !phone ? html`<p class="composer-note composer-note--foot">${note()}</p>` : html`<div class="chat__dock">
+      ${jump && !empty ? html`<button type="button" class="jump" onClick=${() => scrollDown(true)} aria-label="Scroll to the latest">
+        <${Icon} name="arrow-down" sm/></button>` : null}<${Composer}/></div>`}
     ${drop ? html`<div class="drop" aria-hidden="true"><${Icon} name="attach" lg/><span>Drop files${S.health.images ? " or images" : ""} to attach them</span></div>` : null}
   </main>`;
 }
