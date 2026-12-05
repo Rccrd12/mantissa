@@ -103,6 +103,7 @@ WantedBy=multi-user.target
 | `--check` | only check this PC and exit |
 | `--yes` | take the recommended answers (the model download still needs `--download-model`) |
 | `--no-start` | set up, but do not start the dashboard |
+| `--qwen-quant KEY` | which of unsloth's Q3 / Q4 GGUFs of Qwen4-35B-A3B, without asking: `qwen4-35b-iq3_xxs` (the least RAM) to `qwen4-35b-q4_k_xl`, `qwen4-35b` = UD-Q4_K_S ([MODELS.md](MODELS.md#qwen4-35b-a3b)) |
 | `--model-dir DIR` | use the model's files you already have: their folder (it must be writable: the pack is written there) |
 | `--import-model FOLDER` | use files downloaded some other way: found by size and sha256 (`--copy` copies them instead of moving or linking) |
 | `--models-dir DIR` | where downloaded models go, each in a folder named after it |
