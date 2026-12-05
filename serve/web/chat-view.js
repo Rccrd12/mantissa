@@ -26,10 +26,10 @@ function Meter({c}) {
     <${MeterRing} c=${c}/>${c.approx ? "≈" : ""}${tokfmt(c.tokens)}<small>/ ${ctxfmt(c.max)}</small></span>`;
 }
 
-// the model's state as a badge: Ready (idle and connected), else what it is doing
+// the model's state as a badge: Ready (idle and connected), else what it is doing (the sidebar's words: status())
 function modelState() {
-  const st = status(true), ready = S.conn === "ok" && st.text === "Idle";
-  return {ready, text: ready ? "Ready" : st.text, tone: ready ? "ok" : st.tone};
+  const st = status(true);
+  return {ready: st.word === "Ready", text: st.text, tone: st.tone};
 }
 const StateBadge = ({s}) => html`<span class=${`badge badge--${s.tone}`}><i class="badge__dot"></i>${s.text}</span>`;
 // the last answer's speed, when this model has written one since the server started (null before: never a made-up one)

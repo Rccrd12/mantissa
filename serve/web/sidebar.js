@@ -1,7 +1,7 @@
 // serve/web/sidebar.js - the sidebar (new chat, search, Models, Monitor, Settings; the chats: pinned, in folders, then by day;
 // the model's status and what it saved against its API), a chat's ⋯ menu, and the search dialog.
 import {html, useEffect, useLayoutEffect, useMemo, useRef, useState} from "./preact.js";
-import {MOD, api, ctxfmt, dayGroup, fmt, isPhone, modelName, relTime, store} from "./lib.js";
+import {MOD, api, ctxfmt, dayGroup, fmt, isPhone, modelName, relTime, store, tokfmt} from "./lib.js";
 import {S, confirmDialog, emit, toast} from "./state.js";
 import {chatInstructions, chatTitle, ctxMeter, deleteChat, exportChat, moveToFolder, newChat, newFolder, openChat, pinChat,
         renameChat, renameFolder, deleteFolder, toggleFolder} from "./chats.js";
@@ -31,7 +31,8 @@ export function status(plain = false) {
     const fig = live.tok_s && !plain ? `${fmt(live.tok_s, 1)} tok/s` : "";
     return {tone: "accent", text: (fig ? `Writing · ${fig}` : "Writing") + many, word: "Writing", fig: fig + many};
   }
-  return {tone: "muted", text: ["Idle", plain ? "" : ctx].filter(Boolean).join(" · "), word: "Idle", fig: plain ? "" : ctx};
+  // (idle and connected: Ready, as the new chat's box and the model's menu say it - one word for one state)
+  return {tone: "ok", text: ["Ready", plain ? "" : ctx].filter(Boolean).join(" · "), word: "Ready", fig: plain ? "" : ctx};
 }
 
 // ------------------------------------------------------------------ a chat's ⋯ menu (in the sidebar and the header)
@@ -265,8 +266,8 @@ function SavedLine() {
   </div>`;
 }
 
-// the open chat's context: what the header's meter shows (this chat, or the request being answered: what it read in
-// blue, what it wrote in coral), as a bar under the model's state
+// the open chat's context: what the header's meter shows, in its figures (2.6K there, so not 2.7k here) - this chat, or
+// the request being answered: what it read in blue, what it wrote in coral - as a bar under the model's state
 function CtxBar() {
   const c = ctxMeter();
   if (!c) return null;
@@ -274,7 +275,7 @@ function CtxBar() {
   const w = (n) => `width:${Math.max(0, Math.min(100, (100 * n) / c.max))}%`;
   return html`<span class=${`status-card__meter${c.level ? ` is-${c.level}` : ""}`} title=${c.title}>
     <span class="status-card__bar" aria-hidden="true"><i class="is-read" style=${w(c.tokens - wrote)}></i>${wrote ? html`<i class="is-wrote" style=${w(wrote)}></i>` : null}</span>
-    <span class="status-card__fig"><span>Context <b>${c.approx ? "~" : ""}${ctxfmt(c.tokens)}</b> / ${ctxfmt(c.max)}</span>
+    <span class="status-card__fig"><span>Context <b>${c.approx ? "≈" : ""}${tokfmt(c.tokens)}</b> / ${ctxfmt(c.max)}</span>
       <span>${fmt(c.pct, c.pct < 10 ? 1 : 0)}%</span></span></span>`;
 }
 
@@ -284,7 +285,7 @@ function StatusCard() {
   const name = S.health.model_label || modelName(S.health.model);
   const bar = S.view === "monitor" ? null : html`<${CtxBar}/>`;   // (the Monitor's Context card shows it)
   // (with the bar, the context's size is on it: the state line keeps the state and its figure)
-  const fig = st.word ? (st.word === "Idle" && ctxMeter() && S.view !== "monitor" ? "" : st.fig) : "";
+  const fig = st.word ? (st.word === "Ready" && ctxMeter() && S.view !== "monitor" ? "" : st.fig) : "";
   return html`<div class="side__foot">
     <${SavedLine}/>
     <button type="button" class="status-card" onClick=${() => showView("monitor")} aria-label=${`${name}, ${st.text}. Open the Monitor`}>
