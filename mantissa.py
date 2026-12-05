@@ -117,7 +117,8 @@ QWEN4_ARGS = ["--ple-io", "direct", "--ple-inflight", "256", "--experts-from-ggu
 # takes what is left above the reserve - ~1.9 MB an expert in UD-Q4_K_S, 10,240 of them.  Measured on the 8 GB laptop
 # acting as each card (tools/tier_bench.py, MANTISSA_BALLAST_MIB):
 #   - under QWEN4_MIN_VRAM_GIB the engine does not start: a 4 GB card left 2917 MiB free, the dense weights (772), the
-#     native matrices (1424) and the drafter (313) took them and the head (417 MB) found no room - the setup says so
+#     native matrices (1424) and the drafter (313) took them and the head (417 MB) found no room; with the hc weights
+#     in Q8_0 (MANTISSA_HC_NATIVE, ~320 MB less) it loads but leaves 0 MiB for the prompt path - the setup says so
 #     and stops, pointing to Inkling 2 Mini;
 #   - up to 7 GiB (6 GB cards): a 32K context (its KV cache 4-bit and all in VRAM: ~0.2 GiB), 900 MiB of reserve
 #     (~160 experts more than 1200 on a card whose whole cache is ~600): 37.6 tok/s;
