@@ -44,6 +44,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
+#include "strata/core/dflash2.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/failure.hpp"
 #include "strata/core/native_dense.hpp"
@@ -275,6 +276,11 @@ struct Options {
     /// Plan v0.3 P6: the MTP draft layer's runtime directory (tools/mtp_from_gguf.py); drafts come from it.
     std::string mtp;
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
+    /// The DFlash 2 block drafter (RadixArk/Qwen4-35B-A3B-Dflash2: config.json and model.safetensors) in place of the
+    /// MTP; its head scores `dflash2_vocab` (default: the --mtp directory's draft_vocab.bin).  `dflash2_t` > 0 fixes
+    /// the window at that many rows (a measurement); 0 = the cost-aware window.
+    std::string dflash2, dflash2_vocab;
+    int dflash2_t = 0;
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
     double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)
@@ -417,6 +423,9 @@ void usage() {
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
                  "                       when it pays (default 3; 0 = MTP only)\n"
                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
+                 "  --dflash2 DIR        draft with the DFlash 2 block drafter in DIR (config.json, model.safetensors)\n"
+                 "                       instead of the MTP; its head scores --mtp DIR's draft_vocab.bin (--dflash2-vocab\n"
+                 "                       FILE).  The window is the cost-aware one, at most --spec rows (--dflash2-t N fixes it)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
@@ -1252,6 +1261,9 @@ int main(int argc, char** argv) {
         else if (a == "--spec-oracle") o.spec_oracle = next("--spec-oracle");
         else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(next("--spec-corrupt"));
         else if (a == "--mtp") o.mtp = next("--mtp");
+        else if (a == "--dflash2") o.dflash2 = next("--dflash2");
+        else if (a == "--dflash2-vocab") o.dflash2_vocab = next("--dflash2-vocab");
+        else if (a == "--dflash2-t") o.dflash2_t = std::max(0, std::atoi(next("--dflash2-t")));
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
         else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
@@ -2045,6 +2057,16 @@ int main(int argc, char** argv) {
 
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
+    // --dflash2 drafts in place of the MTP (its draft vocabulary stays: the block drafter's head scores it)
+    if (!o.dflash2.empty()) {
+        if (o.serve || multi_gpu || o.spec < 2 || o.prefill_chunk <= 0) {
+            std::fprintf(stderr, "mantissa generate: --dflash2 needs --spec T (T >= 2) and --prefill CHUNK, one GPU and "
+                                 "the command line (not --serve yet)\n");
+            return 2;
+        }
+        if (o.dflash2_vocab.empty() && !o.mtp.empty()) o.dflash2_vocab = o.mtp + "/draft_vocab.bin";
+        o.mtp.clear();
+    }
     strata::core::MtpDrafter mtp;
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
@@ -2347,6 +2369,19 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "mantissa generate: experimental native Q5_K head, %llu bytes\n",
                      (unsigned long long) native_head.weight_bytes());
+    }
+    // the block drafter, before the expert cache is sized around what is left
+    strata::core::Dflash2Drafter dflash2;
+    if (!o.dflash2.empty()) {
+        if (!native_head.loaded() || !native_pack) {
+            std::fprintf(stderr, "mantissa generate: --dflash2 needs a native pack and its native head\n");
+            return 2;
+        }
+        if (!dflash2.load(o.dflash2, g, &native_head, o.dflash2_vocab, err)) {
+            std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
+            return 1;
+        }
+        mem_mark("the DFlash 2 drafter");
     }
     std::vector<float> logits((size_t) n_vocab);
     float* d_logits = nullptr;
@@ -5262,6 +5297,18 @@ int main(int argc, char** argv) {
             return 1;
         }
         mem_mark("the prompt path's init");
+        if (dflash2.on()) {
+            // each chunk's last rows of the target layers' taps; the drafter keeps the prompt's last `window` positions
+            prefill.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), strata::core::Dflash2Drafter::kTapRows,
+                                     dflash2.config().targets);
+            prefill.on_chunk = [&](const float*, int64_t T, int64_t p0, std::string& e) -> bool {
+                const int64_t nt = std::min<int64_t>(T, strata::core::Dflash2Drafter::kTapRows), first = p0 + T - nt;
+                const int64_t lo = std::max<int64_t>(first, n_batched - dflash2.config().window);
+                if (lo >= p0 + T) return true;
+                if (!dflash2.commit((int) (lo - first), (int) (p0 + T - lo), lo, (cudaStream_t) main_cs, e)) return false;
+                return cudaStreamSynchronize((cudaStream_t) main_cs) == cudaSuccess || (e = "dflash2: a prompt commit failed", false);
+            };
+        }
         if (!o.mtp.empty()) {
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
                 std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
@@ -5598,6 +5645,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         const bool use_mtp = !o.mtp.empty();
+        const bool use_df = dflash2.on();
+        if (use_df) ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets);
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
@@ -5725,7 +5774,7 @@ int main(int argc, char** argv) {
                 drive.d.failed = false;
                 if (!ver.run(T, win.data(), p, &drive_pool_multi, &drive, outw.data(), err) || drive.d.failed ||
                     !ver.commit(T, err) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, p, err)) ||
-                    !dump_window(p, T)) {
+                    (use_df && !dflash2.commit(0, T, p, ver.stream(), err)) || !dump_window(p, T)) {
                     if (drive.d.failed && drive.d.fail) err = drive.d.fail;
                     std::fprintf(stderr, "mantissa generate: reading the prompt for --dump-logits: %s\n", err.c_str());
                     return 1;
@@ -5763,6 +5812,12 @@ int main(int argc, char** argv) {
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
         unsigned long long faults_window = 0, faults_commit = 0, faults_draft = 0, faults_other = 0, fr_prev = 0;
         const unsigned long long pool_faults0 = drive.pool_faults;
+        // --dflash2: the last block's drafts and their chances
+        std::vector<int32_t> df_ids(32, 0);
+        std::vector<float> df_conf(32, 0.0f);
+        std::vector<double> df_q(32, 0.0);
+        int df_n = 0;
+        double df_ms = 0;
         while ((int64_t) produced.size() < o.max_new) {
             const Clock::time_point t0 = Clock::now();
             int T = S_mtp;
@@ -5770,13 +5825,19 @@ int main(int argc, char** argv) {
                 T = 1;
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
             }
+            if (use_df) {   // the cost-aware window over the block's drafts (or a fixed one)
+                policy.set_context(p);
+                policy.chain(df_conf.data(), df_n, df_q.data());
+                T = o.dflash2_t > 0 ? std::min({o.dflash2_t, o.spec, df_n + 1}) : policy.window(df_q.data(), df_n, o.spec);
+                for (int i = 0; i < df_n; ++i) drafts[(size_t) i] = df_ids[(size_t) i];
+            }
             if (first_window) T = 1;
             bool from_sfx = false;
             int sfx_match = 0;
             if (o.suffix_draft > 0 && !first_window) {
                 const int k = sfx.propose(o.spec - 1, sbuf.data());
                 sfx_match = sfx.last_match();
-                if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
+                if (k > 0 && (!(use_mtp || use_df) || sbuf[0] == drafts[0])) {
                     const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                     if (pk.lookup) { T = pk.t; from_sfx = true; }
                 }
@@ -5790,7 +5851,7 @@ int main(int argc, char** argv) {
             window[0] = x;
             for (int i = 1; i < T; ++i) {
                 const size_t at = produced.size() - 1 + (size_t) i;
-                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : use_mtp ? drafts[(size_t) i - 1]
+                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : (use_mtp || use_df) ? drafts[(size_t) i - 1]
                                                     : at < oracle.size() ? (int32_t) oracle[at] : 0;
                 if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
                 window[(size_t) i] = d;
@@ -5870,10 +5931,18 @@ int main(int argc, char** argv) {
             }
             const unsigned long long fr2 = fault_trace_on() ? fault_count() : 0;
             if (adapt_now && !adapt_on_thread) adapt_ok = adapt();   // (the GPU commits and drafts meanwhile)
-            const bool drafted = defer ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) o.spec_min_p)
-                                       : !use_mtp || (int64_t) produced.size() >= o.max_new ||
-                                             mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
-                                                       (float) o.spec_min_p);
+            bool drafted = defer ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) o.spec_min_p)
+                                 : !use_mtp || (int64_t) produced.size() >= o.max_new ||
+                                       mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
+                                                 (float) o.spec_min_p);
+            if (use_df) {   // the kept rows join the block drafter's context, then one block from the new token
+                if (!from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
+                const Clock::time_point td = Clock::now();
+                drafted = dflash2.commit(0, a + 1, p, ver.stream(), err) &&
+                          ((int64_t) produced.size() >= o.max_new || dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err));
+                df_n = drafted ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(o.spec - 1, 31)) : 0;
+                df_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+            }
             if (adapt_thr.joinable()) adapt_thr.join();
             if (srcp == &arena_src) arena_src.maintain();   // (between two windows: see the server loop)
             if (fault_trace_on()) {
@@ -5890,7 +5959,8 @@ int main(int argc, char** argv) {
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
-            if (timed_round) policy.observe(from_sfx, T, a, sfx_match, round_ms);
+            if (timed_round && use_df && !from_sfx) policy.observe_cost(T, round_ms);
+            else if (timed_round) policy.observe(from_sfx, T, a, sfx_match, round_ms);
             if (rounds % 64 == 0)
                 std::fprintf(stderr, "mantissa generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
                              (long long) produced.size(), (long long) rounds);
@@ -5899,7 +5969,7 @@ int main(int argc, char** argv) {
                     "speculation", (long long) rounds, o.spec, (long long) drafts_ok, (long long) drafts_total,
                     drafts_total > 0 ? (double) drafts_ok / (double) drafts_total : 0.0,
                     rounds > 0 ? (double) (drafts_ok + rounds) / (double) rounds : 0.0);
-        if (o.spec_min_p > 0.0) {
+        if (o.spec_min_p > 0.0 || use_df) {
             std::printf("%-24s", "window sizes");
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);
             std::printf("  (min draft probability %.2f)\n", o.spec_min_p);
@@ -5945,6 +6015,12 @@ int main(int argc, char** argv) {
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
                         drive.d.pcie_num);
         (void) pool_ms0;
+        if (use_df && rounds > 0) {
+            std::printf("%-24s %.3f ms/round committing and drafting (%.3f queuing), %lld blocks, %.0f MiB of VRAM\n",
+                        "dflash2", df_ms / (double) rounds, dflash2.ms_draft / (double) std::max<int64_t>(1, dflash2.rounds),
+                        (long long) dflash2.rounds, (double) dflash2.vram_bytes() / 1048576.0);
+            std::printf("%-24s %s\n", "window costs (ms)", policy.cost_text().c_str());
+        }
         if (use_mtp && rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds), MTP prompt %.1f ms, %.0f MiB of VRAM\n", "mtp",
                         mtp.ms_draft / (double) mtp.rounds, (long long) mtp.rounds, mtp.ms_prefill,
