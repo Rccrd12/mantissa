@@ -328,6 +328,7 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/dequant_bf16.cu
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/verify_kernels.cu
+                          src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
@@ -410,7 +411,7 @@ if(STRATA_ENABLE_CUDA)
   # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp)
+    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   if(WIN32 AND STRATA_ENABLE_CUDA)
@@ -549,6 +550,10 @@ if(STRATA_ENABLE_CUDA)
   target_include_directories(iq1_s_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(iq1_s_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   add_test(NAME iq1_s_parity COMMAND iq1_s_parity)
+  add_executable(embed_kquant_parity src/kernels/embed_kquant_parity.cpp)
+  target_include_directories(embed_kquant_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(embed_kquant_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+  add_test(NAME embed_kquant_parity COMMAND embed_kquant_parity)
   # not a ctest: needs 2 GPUs + peer access; run by hand when a driver wedges on P2P (see NEXT-STEPS.md)
   add_executable(peer_probe src/kernels/peer_probe.cu)
   target_include_directories(peer_probe PRIVATE ${_strata_gpu_include_directories})

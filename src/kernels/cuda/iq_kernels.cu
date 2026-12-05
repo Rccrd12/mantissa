@@ -931,6 +931,81 @@ __device__ void dq_q5_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 
+// ---- the K-quants and Q8_0, for the token embedding only (NativeEmbed: unsloth's Qwen4 UD-IQ3_S, UD-IQ4_XS and
+// UD-Q4_K_M store token_embd in Q5_K).  llama.cpp's dequantize.cuh arithmetic, refolded onto this file's
+// 32 threads per 256-value superblock.  embed_supported() admits them; iq_supported() - and with it every MMVQ,
+// FP16 and grouped-expert path that keys on it - does not change.
+__device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, int& m) {
+    if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
+    else { d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
+}
+// Q4_K: thread (il, ir) = (tid/8, tid%8) writes 4 low nibbles at 64 il + 4 ir and 4 high ones 32 further
+template<typename dst_t>
+__device__ void dq_q4_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_q4_K* x = (const block_q4_K*) vx + ibs;
+    const int il = tid / 8, ir = tid % 8;
+    const float dall = __low2float(x->dm), dmin = __high2float(x->dm);
+    int sc, m;
+    scale_min_k4(2 * il + 0, x->scales, sc, m);
+    const float d1 = dall * sc, m1 = dmin * m;
+    scale_min_k4(2 * il + 1, x->scales, sc, m);
+    const float d2 = dall * sc, m2 = dmin * m;
+    const uint8_t* q = x->qs + 32 * il + 4 * ir;
+    dst_t* y = yy + 64 * il + 4 * ir;
+    for (int l = 0; l < 4; ++l) {
+        y[l + 0] = cvt<dst_t>(d1 * (q[l] & 0xF) - m1);
+        y[l + 32] = cvt<dst_t>(d2 * (q[l] >> 4) - m2);
+    }
+}
+// Q5_K: llama.cpp's 64-thread form (il, ir) = (t/16, t%16), two values each, run as t = tid and tid + 32
+template<typename dst_t>
+__device__ void dq_q5_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_q5_K* x = (const block_q5_K*) vx + ibs;
+    const float dall = __low2float(x->dm), dmin = __high2float(x->dm);
+    for (int t = tid; t < 64; t += 32) {
+        const int il = t / 16, ir = t % 16;
+        int sc, m;
+        scale_min_k4(2 * il + 0, x->scales, sc, m);
+        const float d1 = dall * sc, m1 = dmin * m;
+        scale_min_k4(2 * il + 1, x->scales, sc, m);
+        const float d2 = dall * sc, m2 = dmin * m;
+        const uint8_t* ql = x->qs + 32 * il + 2 * ir;
+        const uint8_t* qh = x->qh + 2 * ir;
+        dst_t* y = yy + 64 * il + 2 * ir;
+        const uint8_t hm1 = (uint8_t) (1 << (2 * il)), hm2 = (uint8_t) (hm1 << 1);
+        for (int l = 0; l < 2; ++l) {
+            y[l + 0] = cvt<dst_t>(d1 * ((ql[l] & 0xF) + ((qh[l] & hm1) ? 16 : 0)) - m1);
+            y[l + 32] = cvt<dst_t>(d2 * ((ql[l] >> 4) + ((qh[l] & hm2) ? 16 : 0)) - m2);
+        }
+    }
+}
+// Q6_K: llama.cpp's 64-thread form (ip, il) = (t/32, t%32), four values each, run as t = tid and tid + 32
+template<typename dst_t>
+__device__ void dq_q6_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_q6_K* x = (const block_q6_K*) vx + ibs;
+    const float d = __half2float(x->d);
+    for (int ip = 0; ip < 2; ++ip) {
+        const int il = tid, is = 8 * ip + il / 16;
+        const uint8_t* ql = x->ql + 64 * ip + il;
+        const uint8_t qh = x->qh[32 * ip + il];
+        const int8_t* sc = x->scales + is;
+        dst_t* y = yy + 128 * ip + il;
+        y[0] = cvt<dst_t>(d * sc[0] * ((int8_t) ((ql[0] & 0xF) | (((qh >> 0) & 3) << 4)) - 32));
+        y[32] = cvt<dst_t>(d * sc[2] * ((int8_t) ((ql[32] & 0xF) | (((qh >> 2) & 3) << 4)) - 32));
+        y[64] = cvt<dst_t>(d * sc[4] * ((int8_t) ((ql[0] >> 4) | (((qh >> 4) & 3) << 4)) - 32));
+        y[96] = cvt<dst_t>(d * sc[6] * ((int8_t) ((ql[32] >> 4) | (((qh >> 6) & 3) << 4)) - 32));
+    }
+}
+// Q8_0: 8 blocks of 32 per superblock; thread tid writes 8 values of block tid/4
+template<typename dst_t>
+__device__ void dq_q8_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_q8_0* x = (const block_q8_0*) vx + ibs * (QK_K / QK8_0) + tid / 4;
+    const float d = __half2float(x->d);
+    const int j0 = 8 * (tid % 4);
+    dst_t* y = yy + 32 * (tid / 4) + j0;
+    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * x->qs[j0 + j]);
+}
+
 template<typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
@@ -946,6 +1021,10 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 23: dq_iq4_xs(vx, ibs, y, tid); break;
         case 11: dq_q3_k(vx, ibs, y, tid); break;
         case 42: dq_q2_0(vx, ibs, y, tid); break;
+        case 12: dq_q4_k(vx, ibs, y, tid); break;   // (embed_supported only)
+        case 13: dq_q5_k(vx, ibs, y, tid); break;
+        case 14: dq_q6_k(vx, ibs, y, tid); break;
+        case 8: dq_q8_0(vx, ibs, y, tid); break;
         default: break;
     }
 }
@@ -980,6 +1059,7 @@ bool is_iq(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 |
 }  // namespace
 
 bool iq_supported(int t) noexcept { return is_iq(t); }
+bool embed_supported(int t) noexcept { return is_iq(t) || t == 8 || t == 12 || t == 13 || t == 14; }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
@@ -1055,14 +1135,14 @@ __global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, siz
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream) {
     if (n_tok <= 0) return;
-    if (n_embd % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_embed_rows: bad arguments\n"); std::exit(1); }
+    if (n_embd % 256 != 0 || !embed_supported(t)) { std::fprintf(stderr, "iq_embed_rows: bad arguments\n"); std::exit(1); }
     embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) n_tok), 32, 0, (cudaStream_t) stream>>>(
         t, (const uint8_t*) table, row_bytes, tokens, n_embd, out);
     check("iq_embed_rows");
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
-    if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f32: bad arguments\n"); std::exit(1); }
+    if (n % 256 != 0 || !embed_supported(t)) { std::fprintf(stderr, "iq_dequant_f32: bad arguments\n"); std::exit(1); }
     dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst);
     check("iq_dequant_f32");
 }

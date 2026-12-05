@@ -20,7 +20,7 @@ takes 20-40 minutes plus the download:
    finds is checked against its published sha256 and used where it is: hard-linked into the model folder (the same
    drive: one copy on the disk), linked to (another drive), or copied after a yes when Windows allows no link (that
    needs Developer Mode). A file of the same name that is another version (unsloth uploaded it again) is named and not
-   used. What it does not find, it shows - the source, the size (34.2 GB in two files) and the exact `curl` commands -
+   used. What it does not find, it shows - the source, the size (28.7 to 36.2 GB in two files, by quant) and the exact `curl` commands -
    and downloads only when you answer `y` (or with `--download-model`); every file is checked against its published
    sha256. You can run the commands yourself instead, or use files you already have: `--model-dir DIR`, or
    `--import-model PATH` for files downloaded some other way (found by size and sha256, whatever their names);
@@ -109,6 +109,7 @@ WantedBy=multi-user.target
 | `--check` | only check this PC and exit |
 | `--yes` | take the recommended answers (the model download still needs `--download-model`) |
 | `--no-start` | set up, but do not start the dashboard |
+| `--qwen-quant KEY` | which of unsloth's Q3 / Q4 GGUFs of Qwen4-35B-A3B, without asking: `qwen4-35b-iq3_xxs` (the least RAM) to `qwen4-35b-q4_k_xl`, `qwen4-35b` = UD-Q4_K_S ([MODELS.md](MODELS.md#qwen4-35b-a3b)) |
 | `--model-dir DIR` | use the model's files you already have: their folder (it must be writable: the pack is written there) |
 | `--import-model PATH ...` | use files downloaded some other way, in these folders or these files: found by size and sha256 (Inkling 2 Mini by its name and header) and linked into the models folder, nothing moved (`--copy` copies the ones no link can be made to) |
 | `--no-search` | do not look for the model's files on this PC before downloading them |
