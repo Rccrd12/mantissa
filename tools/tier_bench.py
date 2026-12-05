@@ -7,6 +7,8 @@ other cards.  With --ram-gib the RAM is limited too (tools/ram_hog.py holds the 
     python tools/tier_bench.py                          # the 8, 6 and 4 GB rows on this GPU
     python tools/tier_bench.py --cards 6 --ram-gib 16   # a 6 GB card in a 16 GB PC
     python tools/tier_bench.py --list                   # only print the settings each row would run with
+    python tools/tier_bench.py --env MANTISSA_HC_NATIVE=1 --tag hc  # an arm: each row with that setting too
+    python tools/tier_bench.py --prefill auto --tag auto            # an arm: each row with that prompt chunk
 
 The installed config is not changed: each row's config is written to tier-bench/ (not among the installed models), its
 --bench output kept as tier-bench/bench-<card>gb[-<ram>gb].txt, and a table of the rows printed and written to
@@ -83,6 +85,10 @@ def main() -> int:
     ap.add_argument("--cards", default="8,6,4", help="the cards to act as, in GB (default 8,6,4)")
     ap.add_argument("--ram-gib", type=float, help="limit the RAM to this many GiB in all (tools/ram_hog.py holds the "
                                                  "rest while the rows run), e.g. 16")
+    ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
+                    help="an engine setting added to every row (an arm of a test; repeat for more)")
+    ap.add_argument("--prefill", help="every row's prompt chunk instead of its tier's (auto, 2048, 4096...)")
+    ap.add_argument("--tag", default="", help="added to the rows' file names, so an arm keeps its own")
     ap.add_argument("--list", action="store_true", help="print each row's settings and exit")
     a = ap.parse_args()
 
@@ -113,12 +119,17 @@ def main() -> int:
     try:
         for card, gib in cards:
             tcfg = tier_config(cfg, gib, vram)
+            for kv in a.env:
+                k, _, v = kv.partition("=")
+                tcfg["env"][k.strip()] = v.strip()
+            if a.prefill:
+                tcfg["args"] = set_arg(tcfg["args"], "--prefill", a.prefill)
             args = tcfg["args"]
             val = lambda k: args[args.index(k) + 1] if k in args[:-1] else "-"   # noqa: E731
-            name = f"{card:.0f}gb" + (f"-{a.ram_gib:.0f}gb" if a.ram_gib else "")
+            name = f"{card:.0f}gb" + (f"-{a.ram_gib:.0f}gb" if a.ram_gib else "") + (f"-{a.tag}" if a.tag else "")
             what = (f"{card:.0f} GB: context {val('--max-context')}, reserve {val('--vram-reserve-mib')} MiB, prompt "
                     f"chunk {val('--prefill')}, KV {val('--kv')}, ballast "
-                    f"{tcfg['env'].get('MANTISSA_BALLAST_MIB', '0')} MiB")
+                    f"{tcfg['env'].get('MANTISSA_BALLAST_MIB', '0')} MiB" + "".join(f", {x}" for x in a.env))
             print(what)
             if a.list:
                 continue
@@ -135,9 +146,9 @@ def main() -> int:
     if rows:
         md = ["| Row | Settings | Decode, mean tok/s | Prefill, tok/s (first length) |", "| --- | --- | ---: | ---: |"]
         md += [f"| {n} | {w} | {d} | {pf} |" for n, w, d, pf in rows]
-        (OUT / "summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+        (OUT / f"summary{'-' + a.tag if a.tag else ''}.md").write_text("\n".join(md) + "\n", encoding="utf-8")
         print("\n".join(md))
-        print(f"written: {OUT / 'summary.md'} and each row's bench-*.txt")
+        print(f"written: {OUT / ('summary' + ('-' + a.tag if a.tag else '') + '.md')} and each row's bench-*.txt")
     return 0
 
 
