@@ -158,8 +158,9 @@ export function CtxSlider({id, label = "Context size", sub, value, now, stops, d
 }
 
 // ------------------------------------------------------------------ the dialog (confirmations, a text to type, the preview)
+// (a[href], not [href]: every icon's <use href> matched it, so the first "focusable" was an icon and Shift+Tab left the dialog)
 function focusables(root) {
-  return [...root.querySelectorAll('button, [href], input, select, textarea, iframe, [tabindex]:not([tabindex="-1"])')]
+  return [...root.querySelectorAll('button, a[href], input, select, textarea, iframe, [tabindex]:not([tabindex="-1"])')]
     .filter((e) => !e.disabled && !e.hidden && e.offsetParent !== null);
 }
 export function trapTab(e, root) {
