@@ -5307,6 +5307,24 @@ int main(int argc, char** argv) {
         }
         if (borrow == nullptr)
             std::fprintf(stderr, "mantissa generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
+        // Buffers of its own (a cache too small to lend, as on a 6 GB card or one held by a ballast): no bigger than
+        // this prompt needs, then halved until they leave kOwnFloor of VRAM free - as serve does.  Before, a 300-token
+        // prompt allocated a 2048-token chunk's buffers and the run stopped ("device buffers ... do not fit").
+        if (borrow == nullptr && !multi_gpu && o.prefill_chunk > 256) {
+            constexpr int64_t kOwnFloor = 448ll << 20;
+            const int64_t was = o.prefill_chunk;
+            o.prefill_chunk = std::max<int64_t>(256, request_chunk(n_batched, o.prefill_chunk));
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
+                while (o.prefill_chunk > 256 &&
+                       (int64_t) strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk) + kOwnFloor > (int64_t) free_b)
+                    o.prefill_chunk = std::max<int64_t>(256, o.prefill_chunk / 2);
+            else
+                cudaGetLastError();
+            if (o.prefill_chunk != was)
+                std::fprintf(stderr, "mantissa generate: prompt chunk %lld -> %lld tokens: its own buffers, %lld MiB of "
+                                     "VRAM free\n", (long long) was, (long long) o.prefill_chunk, (long long) (free_b >> 20));
+        }
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {

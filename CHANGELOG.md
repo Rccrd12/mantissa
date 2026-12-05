@@ -44,7 +44,8 @@ Qwen4-35B-A3B on smaller cards:
 - **A GPU under 5.5 GiB:** the setup stops before anything is built and points to Inkling 2 Mini. Qwen4 does not
   start there (an 8 GB card acting as a 4 GB one: its fixed weights took the VRAM, the head found none).
 - **The engine on a small card:** the server's prompt chunk is halved until its buffers fit the free VRAM (the start
-  failed before); with no expert cache the adaptive tier stays off (it crashed) and the prompt path no longer asks
+  failed before), and so is `generate`'s, no bigger than the prompt (a 300-token prompt with a cache too small to
+  lend stopped with "device buffers ... do not fit"); with no expert cache the adaptive tier stays off (it crashed) and the prompt path no longer asks
   for 1.5 GiB. When the weights do not fit, the message says how much VRAM was free.
   After a prompt that ran out of VRAM the next conversation no longer stops the engine (CUDA's error from the failed
   allocation was left set; the engine's exit then hung, 34 minutes in a field test).
