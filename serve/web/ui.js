@@ -31,7 +31,8 @@ export const Gauge = ({level, cls = ""}) => html`
     stroke-linejoin="round" aria-hidden="true"><path d="M3.34 19a10 10 0 1 1 17.32 0"/>
     <path d="M12 14V8.5" transform=${`rotate(${NEEDLE[level] ?? 25} 12 14)`}/></svg>`;
 
-export const Kbd = ({k}) => html`<kbd class="kbd">${k}</kbd>`;
+// a shortcut as keycaps: "Ctrl ⇧ O" is three keys, a <kbd> each inside the combination's <kbd> (as HTML nests them)
+export const Kbd = ({k}) => html`<kbd class="kbd">${String(k).split(" ").filter(Boolean).map((x) => html`<kbd>${x}</kbd>`)}</kbd>`;
 
 // ------------------------------------------------------------------ closing a popup: a click outside it, or Escape
 export function useDismiss(open, close, ...refs) {

@@ -11,7 +11,8 @@ function saveFolders() { store.set("folders", S.folders); store.set("folders-ope
 export const titleOf = (msgs) => {
   const u = msgs.find((m) => m.role === "user" && (m.text || (m.files || []).length));
   const t = u ? (u.text || (u.files || []).map((f) => f.name).join(", ")) : "";
-  return t.replace(/\s+/g, " ").trim().slice(0, 60) || "New chat";
+  const w = t.replace(/\s+/g, " ").trim();      // (cut at a word, with "…": not "…e restituis")
+  return (w.length > 60 ? `${w.slice(0, 60).replace(/\s+\S*$/, "")}…` : w) || "New chat";
 };
 export const chatTitle = (c) => c.title || (c.messages.length ? titleOf(c.messages) : "New chat");
 export function newChatObj() {
