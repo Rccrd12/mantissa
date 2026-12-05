@@ -2817,7 +2817,8 @@ class Service:
                    loaded=not hasattr(self.engine, "alive") or bool(self.engine.alive()),
                    can_unload=all(hasattr(self.engine, x) for x in ("close", "restart", "alive")),
                    pull=self.pull_slot().snapshot(),                # (the download running now, or the last one)
-                   leftovers=models.leftovers(self.models_root()))
+                   leftovers=models.leftovers(self.models_root()),
+                   quants=models.downloaded_quants(self.models_root()))   # (Qwen4's other quants, downloaded here)
         return out
 
     def _model_path(self, name) -> Path:
@@ -2910,6 +2911,28 @@ class Service:
         print(f"[mantissa] {p.name} is the model to start" + (": Mantissa starts again with it" if restarts else
               " next (a start without --config picks it)"), flush=True)
         return {"to": p.name, "model": cfg.get("model_name") or "", "restarts": restarts}
+
+    def switch_quant(self, key) -> dict:
+        """The Models page's Switch on another Qwen4 quant downloaded here (models.downloaded_quants): the Qwen config is
+        pointed at that quant's folder - its pack and files, every engine setting kept (models.quant_config; the config
+        before is kept beside it, <config>.prev) - and Mantissa starts again with it, as a switch or saved settings do."""
+        if self.pull_slot().busy():                      # (the setup may be writing the same config)
+            raise ValueError("a model is downloading or being set up; switch when it is done")
+        p = next((c for c in models.config_paths(self.models_root()) if models.family(models.read(c)) == "qwen"), None)
+        if p is None:
+            raise ValueError("no Qwen4 config here to point at it: set it up from Add a model")
+        cfg = models.read(p)
+        new = models.quant_config(cfg, self.models_root(), str(key or ""))   # (a ValueError: why not)
+        self._restart_busy()
+        running = self._is_running(p)
+        models._commit(p, cfg, new)
+        print(f"[mantissa] {p.name} now runs {new['installer']['quant']} (the config before: {p.name}.prev)", flush=True)
+        if not running:
+            return {**self.switch_model(p.name), "quant": new["installer"]["quant"]}
+        restarts = bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE"))
+        if restarts:
+            self._restart_into(p, "switch")
+        return {"to": p.name, "model": cfg.get("model_name") or "", "restarts": restarts, "quant": new["installer"]["quant"]}
 
     def delete_model(self, name, files: bool = False, dry_run: bool = False, then=None) -> dict:
         """The Models page's Delete: the config `name` off the list (models.delete), with `files` what its setup
@@ -6261,7 +6284,7 @@ def make_handler(svc: Service):
                 if not isinstance(req, dict):
                     raise ValueError("the request body must be a JSON object")
                 if what == "switch":
-                    out = svc.switch_model(req.get("file"))
+                    out = svc.switch_quant(req["quant"]) if req.get("quant") else svc.switch_model(req.get("file"))
                 elif what == "delete":
                     out = svc.delete_model(req.get("file"), bool(req.get("files")), bool(req.get("dry_run")),
                                            req.get("then"))

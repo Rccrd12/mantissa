@@ -158,6 +158,36 @@ def context_range(trained: int | None, current: int, engine_kind: str = "") -> d
 
 
 # ------------------------------------------------------------------ what a config can be switched to
+# DFlash 2 (the engine's --dflash2 DIR: a block drafter that drafts in place of the MTP, its head scoring the MTP's
+# draft vocabulary): its flags, kept together; while Drafting is MTP or off they wait in the config's "dflash2_off"
+DFLASH2_FLAGS = ("--dflash2", "--dflash2-vocab", "--dflash2-t", "--dflash2-weights")
+
+
+def dflash2_args(args: list) -> list:
+    """The DFlash 2 flags in `args`, with their values."""
+    out = []
+    for f in DFLASH2_FLAGS:
+        v = flag(args, f)
+        if v is not None:
+            out += [f, str(v)]
+    return out
+
+
+def dflash2_paths(cfg: dict) -> list:
+    """DFlash 2's drafter folder (and its vocabulary file) the config names, on or switched off."""
+    on, off = cfg.get("args") or [], cfg.get("dflash2_off") or []
+    return [v for a in (on, off) for v in (flag(a, "--dflash2"), flag(a, "--dflash2-vocab")) if isinstance(v, str) and v]
+
+
+def qwen_dflash2(cfg: dict) -> Path | None:
+    """The DFlash 2 drafter folder the config drafts with or keeps switched off, when it is on this PC."""
+    for a in (cfg.get("args") or [], cfg.get("dflash2_off") or []):
+        d = flag(a, "--dflash2")
+        if d and Path(d).is_dir():
+            return Path(d)
+    return None
+
+
 def qwen_mtp(cfg: dict) -> Path | None:
     """Qwen's MTP drafter: the one the config drafts with, else the one its setup built in the pack (<pack>/mtp,
     tools/mtp_from_gguf.py), or None."""
@@ -176,7 +206,8 @@ def choices(cfg: dict) -> dict:
 
 def _choices(cfg: dict) -> dict:
     if family(cfg) == "qwen":                          # (images: the setup's mantissa-vision entry, on or kept off)
-        return {"draft": ["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"],
+        return {"draft": (["dflash2"] if qwen_dflash2(cfg) is not None else []) +
+                         (["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"]),
                 "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
     # Inkling: mantissa-ik2's --draft is Inkling-2-Mini's drafter, given by hand (not offered); images: the vision entry
     return {"draft": [], "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
@@ -191,7 +222,8 @@ def settings_of(cfg: dict) -> dict:
         ec, pf = flag(args, "--expert-cache", "auto"), flag(args, "--prefill", "auto")
         ram = mantissa_names.lookup(env, "MANTISSA_EXPERT_RAM_GB")
         out.update(images=bool(cfg.get("vision")), reserve_mib=_int(flag(args, "--vram-reserve-mib")),
-                   draft="mtp" if flag(args, "--mtp") and flag(args, "--mtp-max-t") != "1" else "none",
+                   draft="none" if flag(args, "--mtp-max-t") == "1" else "dflash2" if flag(args, "--dflash2") else
+                   "mtp" if flag(args, "--mtp") else "none",
                    expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                    kv=flag(args, "--kv", "fp16"), ram_gb=_int(ram))
         return out
@@ -282,10 +314,19 @@ def apply(cfg: dict, settings: dict) -> dict:
     if fam == "qwen":
         if s.get("draft") not in can["draft"]:
             raise ValueError("Drafting: this pack has no MTP drafter (the setup builds it)" if s.get("draft") == "mtp"
-                             else "Drafting: MTP or none")
+                             else "Drafting: this config names no DFlash 2 drafter on this PC"
+                             if s.get("draft") == "dflash2" else "Drafting: DFlash 2, MTP or none")
         if qwen_mtp(cfg) is not None:   # (loaded either way - the server needs it; "none" keeps its drafts off)
             args = set_flag(args, "--mtp", qwen_mtp(cfg))
-        args = drop_flag(args, "--mtp-max-t") if s["draft"] == "mtp" else set_flag(args, "--mtp-max-t", 1)
+        args = drop_flag(args, "--mtp-max-t") if s["draft"] in ("mtp", "dflash2") else set_flag(args, "--mtp-max-t", 1)
+        df = dflash2_args(args) or list(out.get("dflash2_off") or [])
+        for f in DFLASH2_FLAGS:
+            args = drop_flag(args, f)
+        out.pop("dflash2_off", None)
+        if s["draft"] == "dflash2":                     # (DFlash 2 drafts in place of the MTP, which stays loaded)
+            args += df
+        elif df:
+            out["dflash2_off"] = df                     # (kept, so DFlash 2 can be switched on again)
         # (images: the config's "vision" - mantissa-vision with the model's mmproj - and the engine's bare --vision flag)
         args = [x for x in args if x != "--vision"] + (["--vision"] if out.get("vision") else [])
         reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free")
@@ -537,7 +578,7 @@ def turbo_patch(cfg: dict) -> dict:
     if (cur.get("parallel") or 1) > 1:
         patch["parallel"] = 1
     want = TURBO_DRAFT.get(fam)
-    if want and want in can["draft"] and cur.get("draft") != want:
+    if want and want in can["draft"] and cur.get("draft") not in (want, "dflash2"):   # (DFlash 2: left as it is)
         patch["draft"] = want
     return patch
 
@@ -667,6 +708,7 @@ def runs_from(cfg: dict) -> list:
     found += [Path(inst[k]) for k in ("model_dir", "gguf", "gguf_dir") if isinstance(inst.get(k), str) and inst[k]]
     found += [Path(v) for v in (flag(cfg.get("args") or [], "--draft"), flag(cfg.get("args") or [], "--mtp"),
                                 cfg.get("tokenizer")) if isinstance(v, str) and v]
+    found += [Path(v) for v in dflash2_paths(cfg)]   # (DFlash 2's block drafter, also while it is switched off)
     found += vision_files(cfg)
     return [r for r in map(_res, found) if r is not None]
 
@@ -925,12 +967,140 @@ def _has_pack(p: Path) -> bool:
         return False
 
 
+# ------------------------------------------------------------------ Qwen4's other quants, downloaded here
+# The setup keeps one config for Qwen4-35B-A3B (mantissa-qwen4-35b.json: Lumo reads it by that name): setting up another
+# quant rewrites it, and the quant before stays in its folder.  A quant whose files are all there (each at its published
+# size) with the pack the setup built for them is a model the page can switch to: the config is pointed at its folder,
+# every engine setting kept; one without its pack (or its files) is listed as files no model uses, saying which.
+QWEN_PACK_NEEDS = ("index.txt", "native_experts.txt", "dense.bin", "tokenizer/vocab.json", "mtp/dense.txt")
+
+
+def qwen_manifest(root: Path, key: str) -> dict:
+    """A Qwen4 quant's manifest (tools/qwen/download_qwen4_35b[_<quant>].json beside the configs), or {}."""
+    quant = mantissa_quants.QWEN4_QUANTS.get(key)
+    if not quant:
+        return {}
+    name = "download_qwen4_35b.json" if key == mantissa_quants.QWEN4 else f"download_qwen4_35b_{quant[3:].lower()}.json"
+    m = read(Path(root) / "tools" / "qwen" / name)
+    return m if isinstance(m.get("files"), dict) and m.get("ngram") else {}
+
+
+def qwen_quant_folder(key: str) -> str:
+    """The folder the setup downloads a quant into (mantissa.py's QWEN_UNSLOTH)."""
+    return f"Qwen4-35B-A3B-{mantissa_quants.QWEN4_QUANTS[key]}"
+
+
+def _qwen_files_whole(folder: Path, man: dict) -> bool:
+    try:
+        return all((folder / n).stat().st_size == v[0] for n, v in man["files"].items())
+    except (OSError, TypeError, IndexError):
+        return False
+
+
+def _qwen_pack_ready(folder: Path, man: dict) -> bool:
+    """The pack in folder/pack is whole and was built for these very files (its sources.json: their sizes and times,
+    as mantissa.py's pack_stale reads it)."""
+    pack = folder / "pack"
+    if not all((pack / f).exists() for f in QWEN_PACK_NEEDS):
+        return False
+    try:
+        rec = {r.get("name"): r for r in json.loads((pack / "sources.json").read_text(encoding="utf-8")).get("files")}
+        for n in man["files"]:
+            st = (folder / n).stat()
+            if (rec.get(n) or {}).get("size") != st.st_size or (rec.get(n) or {}).get("mtime_ns") != st.st_mtime_ns:
+                return False
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return True
+
+
+def qwen_quant_of_folder(folder: Path) -> str | None:
+    """The quant key whose download folder this is (by its name), or None."""
+    return next((k for k in mantissa_quants.QWEN4_QUANTS if folder.name == qwen_quant_folder(k)), None)
+
+
+def downloaded_quants(root: Path) -> list:
+    """Qwen4's quants downloaded whole in the models folders that the Qwen config does not run now: [{"id" (the setup's
+    key), "model", "quant" (as the page shows it), "folder", "bytes", "ready" (its pack is built for these files: a
+    switch needs no setup), "why" (else what is missing)}], the config's models folder first."""
+    qwen = [read(p) for p in config_paths(root)]
+    qwen = [c for c in qwen if family(c) == "qwen"]
+    used = {_res(model_folder(c)) for c in qwen}
+    out, seen = [], set()
+    for d in models_dirs(root):
+        for key in mantissa_quants.QWEN4_QUANTS:
+            folder = d / qwen_quant_folder(key)
+            man = qwen_manifest(root, key)
+            if key in seen or not man or not folder.is_dir() or _res(folder) in used or not _qwen_files_whole(folder, man):
+                continue
+            seen.add(key)
+            ready = _qwen_pack_ready(folder, man)
+            out.append({"id": key, "model": "qwen4-35b-a3b", "quant": mantissa_quants.OTHERS.get(("qwen", key), key),
+                        "folder": str(folder), "bytes": sum(v[0] for v in man["files"].values()), "ready": ready,
+                        "why": None if ready else "its pack is not built yet: set it up from Add a model",
+                        "can_switch": ready and bool(qwen)})
+    return out
+
+
+def quant_config(cfg: dict, root: Path, key: str) -> dict:
+    """The Qwen config `cfg` pointed at the quant `key` downloaded here (downloaded_quants): its pack, model files,
+    tokenizer, MTP drafter, expert profile and image encoder's files from that folder, every engine setting kept.  A
+    ValueError when the quant is not ready."""
+    q = next((x for x in downloaded_quants(root) if x["id"] == key), None)
+    if q is None:
+        raise ValueError(f"{key}: not a Qwen4 quant downloaded whole here")
+    if not q["ready"]:
+        raise ValueError(f"{q['quant']}: {q['why']}")
+    man, new = qwen_manifest(root, key), Path(q["folder"])
+    old = model_folder(cfg)
+    first = new / next(iter(man["files"]))
+    pack = new / "pack"
+    out = copy.deepcopy(cfg)
+    args = [str(a) for a in out.get("args") or []]
+    args = set_flag(args, "--pack", pack)
+    args = set_flag(args, "--native", first)
+    args = set_flag(args, "--ple-gguf", new / man["ngram"])
+    if flag(args, "--mtp"):
+        args = set_flag(args, "--mtp", pack / "mtp")
+    if flag(args, "--expert-profile"):
+        args = set_flag(args, "--expert-profile", pack / "expert-profile.bin") \
+            if (pack / "expert-profile.bin").exists() else drop_flag(args, "--expert-profile")
+
+    def moved(v):                                      # (another path in the old model folder: the same one in the new)
+        if old is None or not isinstance(v, str):
+            return v
+        try:
+            rel = Path(v).relative_to(old)
+        except ValueError:
+            return v
+        there = new / rel
+        return str(there) if there.exists() else v
+    args = [moved(a) for a in args]
+    out["args"] = args
+    out["tokenizer"] = str(pack / "tokenizer")
+    for k in ("vision", "vision_off"):
+        if isinstance(out.get(k), dict):
+            v = dict(out[k])
+            v["model"] = str(first)
+            mm = v.get("mmproj")
+            if isinstance(mm, str) and (new / "vision" / Path(mm).name).exists():
+                v["mmproj"] = str(new / "vision" / Path(mm).name)
+            out[k] = v
+    if out.get("dflash2_off"):
+        out["dflash2_off"] = [moved(a) for a in out["dflash2_off"]]
+    inst = dict(out.get("installer") or {})
+    inst.update(quant=new.name, qwen_quant=key, model_dir=str(new))
+    out["installer"] = inst
+    return out
+
+
 def leftovers(root: Path) -> dict:
     """{"folders": the models folders, "items": [{"path", "name", "bytes", "folder" (a folder, else a file), "pack" (a
     pack Mantissa built is in it), "hub" (downloaded from the Hugging Face Hub), "modified"}], "bytes"}: what no model here
     runs from, largest first."""
     project, home = _res(root), Path.home().resolve()
     refs = [r for p in config_paths(root) for r in runs_from(read(p))]
+    refs += [r for r in (_res(q["folder"]) for q in downloaded_quants(root)) if r is not None]   # (listed as models)
     dirs, items = models_dirs(root), []
 
     def entries(d: Path) -> list:
@@ -942,9 +1112,13 @@ def leftovers(root: Path) -> dict:
     def add(e: Path):
         n = _size(e)
         if n >= LEFTOVER_MIN:
+            key = qwen_quant_of_folder(e) if e.is_dir() else None
             items.append({"path": str(e), "name": e.name, "bytes": n, "folder": e.is_dir(),
                           "pack": e.is_dir() and _has_pack(e), "hub": (e / ".cache" / "huggingface").is_dir(),
-                          "modified": e.stat().st_mtime})
+                          "modified": e.stat().st_mtime,
+                          # (a quant's folder: which one, and that its model files are not all there)
+                          "quant": mantissa_quants.OTHERS.get(("qwen", key)) if key else None,
+                          "files_missing": bool(key) and not _qwen_files_whole(e, qwen_manifest(root, key))})
 
     for d in dirs:
         for e in entries(d):

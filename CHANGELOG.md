@@ -21,6 +21,14 @@ yes. A file of the same name that is another upload of it is named, and the publ
   files instead of moving them: the app or folder they came from keeps them.
 - **The Windows release of Inkling 2 Mini** (`START-MANTISSA-IK2.bat`) looks for the model in the same places before
   it downloads it, also where Lumo found it, and uses it where it is.
+- **The Models page lists every Qwen4 quant downloaded here.** The setup keeps one config for Qwen4, so setting up
+  another quant used to leave the one before as "files no model uses". Now a quant whose files are all there with its
+  pack is a card with Switch to this: the Qwen4 config is pointed at its folder, every engine setting kept (the config
+  before stays beside it, `.prev`). A quant folder that holds only its pack says which quant it is and that its model
+  files are missing.
+- **DFlash 2** (`--dflash2 DIR` in a Qwen4 config): its drafter's folder is no longer listed as files no model uses,
+  the card's Draft says DFlash 2, Drafting offers DFlash 2, MTP or Off (switched off, it waits in the config to be
+  switched on again), Turbo leaves it on, and a setup again keeps it.
 
 **Qwen4-35B-A3B in any of unsloth's Q3 and Q4 GGUFs.** Besides UD-Q4_K_S, the setup now offers UD-IQ3_XXS, UD-IQ3_S,
 UD-Q3_K_XL, UD-IQ4_XS, UD-IQ4_NL, UD-Q4_K_M and UD-Q4_K_XL: 28.7 to 36.2 GB, with 13.2 to 19.9 GiB of experts in RAM
