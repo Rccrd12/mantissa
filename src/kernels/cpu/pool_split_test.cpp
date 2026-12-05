@@ -45,7 +45,12 @@ int main(int argc, char** argv) {
         for (int t = 0; t < cpu::MAXT; ++t)
             cpu::s2_expert_vnni_q(blobs[(size_t) b].data(), act[(size_t) t], ref.data() + ((size_t) b * cpu::MAXT + t) * cpu::H, ws);
 
-    setenv("MANTISSA_POOL_SPIN_US", "30", 1);   // workers sleep between most phases: late wake-ups all the time
+    // workers sleep between most phases: late wake-ups all the time
+#ifdef _WIN32
+    _putenv_s("MANTISSA_POOL_SPIN_US", "30");   // (MSVC has no setenv)
+#else
+    setenv("MANTISSA_POOL_SPIN_US", "30", 1);
+#endif
     cpu::ExpertPool pool(3, false, true);
     std::vector<float> out((size_t) NB * cpu::MAXT * cpu::H);
     int bad = 0;
