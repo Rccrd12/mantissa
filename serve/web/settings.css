@@ -153,6 +153,9 @@
 .tprev__fold { height: 28px; padding: 0 8px 0 12px; border-radius: var(--mt-r-chip, 7px); border: 1px solid var(--st-line-strong);
                font-weight: 600; color: var(--st-ink-soft); }
 .tprev__fold .st-icon { color: var(--st-ink-muted); }
+.tprev__fold--cap { gap: 8px; padding: 0 8px 0 10px; border-color: var(--mt-ctl-bd, var(--st-line-strong)); border-radius: var(--mt-r-ctl, 8px);
+                    background: var(--st-fill); box-shadow: var(--mt-ctl-hi, none); }
+.tprev__fold .st-icon.tprev__ico { color: var(--st-accent-text); }
 .tprev__text { min-width: 0; color: var(--st-ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tprev__text--a { color: var(--st-ink-soft); }
 .tprev__text--off { font-style: italic; }

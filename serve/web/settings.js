@@ -144,6 +144,7 @@ const Mini = ({k, cut}) => html`<span class=${`mini mini--${k}${cut ? " mini--cu
   <span class="mini__side"><i></i><i></i></span><span class="mini__page"><i></i><i></i><i class="mini__send"></i></span></span>`;
 const Thumb = ({k}) => html`<span class="thumb">${k === "system" ? html`<${Mini} k="dark"/><${Mini} k="light" cut/>` : html`<${Mini} k=${k}/>`}</span>`;
 // "Show thinking as it's written", before and after: what a chat shows while the model thinks, and once it answers
+// (after: the chat's own capsule, trace.js - its bulb, the fixed bar with a tool call's tick)
 const ThinkPreview = ({on}) => html`<div class="tprev" aria-hidden="true">
   <div class="tprev__row"><span class="tprev__when">While it thinks</span>
     ${on ? html`<span class="tprev__live"><i></i>Thinking<b class="num">2.1 s</b></span>
@@ -151,7 +152,8 @@ const ThinkPreview = ({on}) => html`<div class="tprev" aria-hidden="true">
       : html`<span class="tprev__fold"><i></i>Thinking<b class="num">2.1 s</b><${Icon} name="chevron-right" sm/></span>
         <span class="tprev__text tprev__text--off">Folded: open it to read along</span>`}</div>
   <div class="tprev__row"><span class="tprev__when">Once the answer starts</span>
-    <span class="tprev__fold">Thought for <b class="num">3.9 s</b><${Icon} name="chevron-right" sm/></span>
+    <span class="tprev__fold tprev__fold--cap"><${Icon} name="thinking" sm cls="tprev__ico"/>Thought for <b class="num">3.9 s</b>
+      <span class="trace-bar"><span class="trace-bar__fill"></span><i style="left:38%"></i></span><${Icon} name="chevron-right" sm/></span>
     <span class="tprev__text tprev__text--a">The standard library's <code>csv</code> module is enough.</span></div></div>`;
 // a shortcut as keycaps, one a key
 const Keys = ({k}) => html`<span class="keys">${k.split(" ").map((x) => html`<${Kbd} k=${x}/>`)}</span>`;
