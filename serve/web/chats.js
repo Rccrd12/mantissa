@@ -455,7 +455,7 @@ export async function answer(resumeJob = null) {
           m.pending = true;
           saveChat(chat);                                     // a reload can take this answer back up
         }
-        if (j.error) { finished = true; throw new Error(j.error.message || "the engine reported an error"); }
+        if (j.error) { finished = true; throw Object.assign(new Error(j.error.message || "the engine reported an error"), {engine: true}); }
         if (j.usage) usage = j.usage;
         if (j.timings) m.timings = j.timings;
         if (j.strata_mcp) { onTool(m, j.strata_mcp); emit(); }
@@ -501,7 +501,9 @@ export async function answer(resumeJob = null) {
           if (finished) return;
         }
       } catch (e2) {
-        if (e2.name === "AbortError" || e2 === gone) throw e2;
+        // (the answer's own error, as "Mantissa restarted before this answer ended": to the answer, not retried - else
+        // the next try found nothing more and the cut answer ended as if whole)
+        if (e2.name === "AbortError" || e2 === gone || e2.engine) throw e2;
         /* still offline: try again */
       }
       // (checked after a try, not before one: a page woken from a long sleep tries once before it gives up)
