@@ -35,8 +35,10 @@ GB). The dashboard's Context size goes up to 1M too.
 (Qwen4-35B-A3B or Inkling 2 Mini), its quant (GSQ-RCO IQ3_XXS recommended under 10 GB of VRAM, as before), the context,
 the folder the model goes to (typed or picked with Browse, the free space checked) and the speed test are on one card,
 set to what fits the PC; Install starts the rest, which asks nothing more. A quant already on the PC (the models folder,
-Hugging Face's or LM Studio's) says "On this PC" and comes chosen. When the search does not find the model, the setup
-asks before downloading it: show the folder where you have it (any file name) and it is used from there, or Download. The steps on the left are five (This PC, Choices, Download,
+Hugging Face's or LM Studio's) says "On this PC" and comes chosen. After Install the setup looks for every quant on the
+PC at once: the one chosen is used from where it is; when only others are there, it asks whether to use one of them or
+download the one chosen; when none is, it asks before downloading: show the folder where you have it (any file name)
+and it is used from there, or Download. The steps on the left are five (This PC, Choices, Download,
 Preparing, Speed test), Inkling's four. The commands, the licenses and the rest stay in `mantissa-setup.log`. A failure says why
 and what to do, with Try again and the log; closing the window stops the setup, and the next start continues where it
 stopped. If Mantissa stops with an error later, the window says why with the end of its output instead of a console.

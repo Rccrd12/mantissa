@@ -2384,6 +2384,7 @@ def inkling_model_step(a, d: Path) -> Path | None:
             found, _other = MI.search([{"key": INKLING_FILE, "names": [INKLING_FILE], "size": None}],
                                       lambda _, path: None if inkling_whole(path) else "not whole, or not Inkling 2 Mini",
                                       progress=looking, exclude=[gguf])
+
             S.progress(None)
             src = found.get(INKLING_FILE)
         if src is not None and Path(src) != gguf:
@@ -2391,7 +2392,8 @@ def inkling_model_step(a, d: Path) -> Path | None:
         elif src is None:
             say("  Not found on this PC.")
     if not inkling_whole(gguf) and in_window() and getattr(S.UI, "locate", None):
-        window_not_found(INKLING_SHOWN, INKLING_GB, lambda root: inkling_place(a, inkling_in(root), gguf))
+        window_not_found(INKLING_SHOWN, INKLING_GB,
+                         lambda root: {"ik2"} if inkling_place(a, inkling_in(root), gguf) else set())
     if not inkling_whole(gguf):
         if not offer_download(a, f"{INKLING_SHOWN} ({INKLING_GB:.0f} GB)", d, [gguf], inkling_form()):
             return None
@@ -2583,17 +2585,74 @@ def inkling_on_pc(models: Path) -> bool:
     return any(inkling_whole(p) for p in [models / INKLING_DIR / INKLING_FILE] + MI.elsewhere(INKLING_FILE, INKLING_REPO))
 
 
-def find_on_pc(a, wanted: list, only: Path | None = None) -> None:
+def models_on_pc(a, models: Path, keys: list, inkling: bool, roots: list | None = None) -> tuple:
+    """(Mantissa's window, before the choices) which of Qwen's quants `keys` (and Inkling 2 Mini, when `inkling`) this
+    PC has: the models folder and the other apps' first, then every drive once (mantissa_import.search, a few minutes
+    at most), or only `roots` (a folder the user showed); a file taken by its name and published size here, its sha256
+    checked once its quant is chosen.  Returns (the ids found - a quant's key, "ik2" -, the folders they are in: where
+    the model's step looks again)."""
+    have, where = set(), []
+    left = [k for k in keys if roots is not None or not qwen_on_pc(models, k)]
+    have |= set(keys) - set(left)
+    ink = inkling and (roots is not None or not inkling_on_pc(models))
+    if inkling and not ink:
+        have.add("ik2")
+    if inkling and roots is not None:                  # (a folder shown: Inkling's GGUF there under any name)
+        src = next((x for r in roots for x in [inkling_in(r)] if x), None)
+        if src is not None:
+            have.add("ik2")
+            where.append(src.parent)
+            ink = False
+    if (getattr(a, "no_search", False) and roots is None) or not (left or ink):
+        return have, where
+    wanted, sizes = [], {}
+    for key in left:
+        m = qwen_entry(key)
+        d = models / QWEN_UNSLOTH[key][0]
+        for n in m["files"]:
+            w = search_form(d / n, m)
+            w["key"] = f"{key}|{n}"
+            sizes[w["key"]] = w["size"]
+            wanted.append(w)
+    if ink:
+        wanted.append({"key": "ik2|", "names": [INKLING_FILE], "size": None, "repo": INKLING_REPO, "folder": ""})
+
+    def verify(key: str, path: Path) -> str | None:
+        if key == "ik2|":
+            return None if inkling_whole(path) else "not a whole Inkling 2 Mini GGUF"
+        try:
+            return None if path.stat().st_size == sizes[key] else "another size"
+        except OSError as e:
+            return str(e)
+
+    def looking(folders: int, here: Path):
+        S.progress(f"looking on the drives: {folders:,} folders ({str(here)[:60]})")
+    if roots is None:
+        say("  Looking for models on this PC ...")
+    found, _ = MI.search(wanted, verify, roots=roots, progress=looking, away=None if roots is None else ())
+    S.progress(None)
+    for key in left:
+        files = [k for k in sizes if k.startswith(key + "|")]
+        if all(k in found for k in files):
+            have.add(key)
+            where += [found[k].parent for k in files]
+    if "ik2|" in found:
+        have.add("ik2")
+        where.append(found["ik2|"].parent)
+    return have, list(dict.fromkeys(where))
+
+
+def find_on_pc(a, wanted: list) -> None:
     """The model's files not in place yet that this PC already has - another app's download (Hugging Face's cache,
     LM Studio, Unsloth Studio), a copy in Downloads or any other folder: looked for as Lumo looks for them
     (mantissa_import.search: those apps' folders, then every drive by the file's name or its exact size, Windows' and
     programs' folders left out, at most 5 minutes), checked (the published size, then the sha256) and used where they
     are - hard-linked into place (the same drive: one copy on the disk), else linked to, else copied after a yes.
     wanted: [(the file's place, its download's form m)].  A file of the same name that is another version is said, and
-    not used (the download fetches the published one).  --no-search: none of it.  only: that folder alone (where the
-    user said the model is)."""
+    not used (the download fetches the published one).  --no-search: none of it.  a.search_roots (window_find_quants
+    looked on every drive already): those folders alone."""
     need = [(f, m) for f, m in wanted if file_incomplete(m, f)]
-    if (getattr(a, "no_search", False) and only is None) or not need:
+    if getattr(a, "no_search", False) or not need:
         return
     forms = {str(f): search_form(f, m) for f, m in need}
 
@@ -2619,15 +2678,13 @@ def find_on_pc(a, wanted: list, only: Path | None = None) -> None:
 
     def looking(folders: int, where: Path):
         S.progress(f"looking on the drives: {folders:,} folders ({str(where)[:60]})")
-    if only is not None:
-        say(f"  Looking for the model in {only} ...")
-    elif in_window():
+    if in_window():
         say("  Looking for the model on this PC ...")
     else:
         say(f"  Looking for {'it' if len(need) == 1 else 'them'} on this PC first (Hugging Face's and LM Studio's "
             f"folders, then every drive; a few minutes at most - {ME} --no-search skips it) ...")
     found, other = MI.search(list(forms.values()), verify, progress=looking, exclude=[f for f, _ in need],
-                             roots=None if only is None else [only], away=None if only is None else ())
+                             roots=getattr(a, "search_roots", None), away=None if getattr(a, "search_roots", None) is None else ())
     S.progress(None)
     for path, key, why in other:
         if forms[key]["loud"]:
@@ -2647,22 +2704,24 @@ def find_on_pc(a, wanted: list, only: Path | None = None) -> None:
         ok(f"{w['dest'].name}: found in {src.parent} - {done}" + (" it" if done == "linked to" else "") +
            ", not downloaded" + (" (one copy on the disk)" if done == "linked" else ""))
     if not found:
-        say("  Not found on this PC." if only is None else f"  Not in {only}.")
+        say("  Not found on this PC.")
 
 
-def window_not_found(what: str, gb: float, look) -> None:
+def window_not_found(what: str, gb: float, look) -> set:
     """(Mantissa's window) the model was not found on this PC: download it, or the user shows where it is - a folder
-    (or the file) looked at with look(folder) -> True when the model is in place now; not there: asked again."""
+    (or the file) looked at with look(folder) -> what it found there (empty: nothing, asked again).  Returns that, or
+    an empty set for the download."""
     intro = ("Mantissa looked in the usual places. If you downloaded it already, show where it is and Mantissa uses it "
              "from there.")
     while True:
         where = S.UI.locate(f"{what} is not on this PC", [intro], f"Download it ({max(1, round(gb))} GB)")
         if not where:
-            return
+            return set()
         p = Path(where)
         root = p.parent if p.is_file() else p
-        if look(root):
-            return
+        got = look(root)
+        if got:
+            return got
         intro = f"It is not in {root}. Choose another folder, or download it."
 
 
@@ -2679,9 +2738,35 @@ def qwen_same_file(sha: str, name: str) -> list:
     return names
 
 
-def qwen_model_step(a, d: Path, quant: str = QWEN4, models: Path | None = None, extra_gb: float = 0) -> list | None:
+def window_find_quants(a, models: Path, quant: str, gb: float) -> str:
+    """(Mantissa's window, step 5) every quant this PC has, looked for at once (models_on_pc): the one chosen there - it;
+    others there instead - use one of them, or download the one chosen; none - the user shows where the model is, or
+    it is downloaded.  The quant to set up; a.search_roots: the folders the model's files are in, where step 5 checks
+    them (their sha256) and links them."""
+    have, a.search_roots = models_on_pc(a, models, list(QWEN_QUANTS), False)
+    if quant in have:
+        return quant
+    if not have:
+        def look(root: Path) -> set:
+            got, where = models_on_pc(a, models, list(QWEN_QUANTS), False, roots=[root])
+            a.search_roots = list(dict.fromkeys(a.search_roots + where))
+            return got
+        have = window_not_found("The model", gb, look)
+        if quant in have or not have:
+            return quant
+    other = [k for k in QWEN_QUANTS if k in have]
+    name = lambda k: Q.OTHERS[("qwen", k)].split()[-1]   # noqa: E731
+    pick = choose(f"{name(quant)} is not on this PC", [f"{'This quant is' if len(other) == 1 else 'These quants are'}"
+                                                       " on this PC: use one, or download the one you chose."],
+                  [(f"{name(k)}  {qwen_entry(k)['download_gb']:.1f} GB", "on this PC", None) for k in other] +
+                  [(f"Download {name(quant)}  about {max(1, round(gb))} GB", None, None)], 0, a.yes)
+    return other[pick] if pick < len(other) else quant
+
+
+def qwen_model_step(a, d: Path, quant: str = QWEN4, models: Path | None = None, extra_gb: float = 0) -> list | str | None:
     """The model's files in d (downloaded when they are not there, then checked against their published sha256): [the
-    GGUF, or unsloth's shards and MTP head - the first shard first], or None when nothing was downloaded.  A file
+    GGUF, or unsloth's shards and MTP head - the first shard first], or None when nothing was downloaded; in Mantissa's
+    window, another quant's key when the user chose one this PC has instead (window_find_quants).  A file
     another Qwen setup here already has (the same sha256) is hard-linked from it."""
     step(5, f"the model ({Q.shown('qwen', quant)})")
     m = qwen_entry(quant)
@@ -2692,12 +2777,13 @@ def qwen_model_step(a, d: Path, quant: str = QWEN4, models: Path | None = None, 
                            [p for n in qwen_same_file(m["sha256"][f.name], f.name) for p in qwen_places(models, n)])
     v = None if getattr(a, "no_vision", False) else qwen_vision_model(quant)   # (its vision tower too: one search)
     wanted = [(f, m) for f in files] + ([(d / "vision" / n, v) for n in v["files"]] if v else [])
+    if in_window() and models is not None and any(file_incomplete(m, f) for f in files) and \
+            getattr(a, "search_roots", None) is None and not getattr(a, "no_search", False):
+        other = window_find_quants(a, models, quant, float(m["download_gb"]) + extra_gb)
+        if other != quant:
+            return other                               # (another quant on this PC: set_up_qwen goes on with it)
     find_on_pc(a, wanted)
     missing = [f for f in files if file_incomplete(m, f)]
-    if missing and in_window() and getattr(S.UI, "locate", None):
-        window_not_found("The model", float(m["download_gb"]) + extra_gb,
-                         lambda root: (find_on_pc(a, wanted, root), not any(file_incomplete(m, f) for f in files))[1])
-        missing = [f for f in files if file_incomplete(m, f)]
     if missing and not offer_download(a, Q.shown("qwen", quant, m["download_gb"]), d, files, m, extra_gb):
         return None
     for f in files:                                    # (a file that was already there: checked once, then remembered)
@@ -3217,6 +3303,12 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama)                    # 4
     files = qwen_model_step(a, d, quant, models, qwen_extras_gb(a, pc, d, models, quant))   # 5
+    while isinstance(files, str):                      # (another quant this PC has, chosen instead)
+        quant = a.qwen_quant = files
+        m = qwen_entry(quant)
+        d = qwen_dir(a, models, prev, quant)
+        ok(f"model: {Q.shown('qwen', quant, m['download_gb'])}")
+        files = qwen_model_step(a, d, quant, models, qwen_extras_gb(a, pc, d, models, quant))
     if files is None:
         return None
     pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if m.get("mtp") else None, quant)   # 6

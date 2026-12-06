@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -608,6 +609,59 @@ class OnThisPC(unittest.TestCase):
             with open(d / n, "r+b") as f:                  # (one cut short: not there)
                 f.truncate(10)
             self.assertFalse(mantissa.qwen_on_pc(models, key))
+
+    def test_every_quant_looked_for_at_once(self):
+        """Step 5's search in the window: a quant's files anywhere under the folders searched, under their names, at
+        their published sizes - its key and their folder; a quant with one file missing is not there."""
+        key, two = mantissa.QWEN_QUANTS[0], mantissa.QWEN_QUANTS[1]
+        a = types.SimpleNamespace(no_search=False)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mantissa, "configs", return_value=[]), \
+                patch.object(mantissa.MI, "elsewhere", return_value=[]), patch.object(mantissa, "say"):
+            got = Path(tmp) / "Downloads" / "x"
+            got.mkdir(parents=True)
+            for k, cut in ((key, False), (two, True)):
+                m = mantissa.qwen_entry(k)
+                names = list(m["files"])
+                for n in names[1:] if cut else names:     # (its first shard missing)
+                    with open(got / n, "wb") as f:
+                        f.truncate(m["files"][mantissa.hf_name(m, got / n)])
+            have, where = mantissa.models_on_pc(a, Path(tmp) / "models", [key, two], False, roots=[Path(tmp)])
+            self.assertEqual((have, where), ({key}, [got]))
+
+
+class OtherQuants(unittest.TestCase):
+    def test_the_quants_this_pc_has_are_offered(self):
+        """Mantissa's window, step 5: the quant chosen is not on this PC but others are - use one of them, or download
+        the one chosen; none - the user shows a folder (another quant there: offered too), or downloads."""
+        q = list(mantissa.QWEN_QUANTS)
+        a = types.SimpleNamespace(yes=False)
+        seen = {}
+
+        def choose(question, intro, options, default, yes, outro=()):
+            seen.update(question=question, labels=[o[0] for o in options], default=default)
+            return seen["pick"]
+
+        def on_pc(found, shown=()):
+            def f(a, models, keys, inkling, roots=None):
+                return (set(shown), [Path("/x")]) if roots else (set(found), [Path("/m")])
+            return f
+        with patch.object(mantissa, "choose", choose):
+            with patch.object(mantissa, "models_on_pc", on_pc({q[0], q[6]})):
+                self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[0], 29), q[0])   # (the one chosen)
+                seen["pick"] = 1
+                self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[2], 29), q[6])
+                self.assertEqual(len(seen["labels"]), 3)                   # (two found, and the download)
+                self.assertTrue(seen["labels"][-1].startswith("Download "))
+                seen["pick"] = 2
+                self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[2], 29), q[2])
+            ui = types.SimpleNamespace(locate=lambda question, intro, download: "/x")
+            with patch.object(mantissa, "models_on_pc", on_pc(set(), {q[4]})), patch.object(mantissa.S, "UI", ui):
+                seen["pick"] = 0
+                self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[0], 29), q[4])
+                self.assertEqual(a.search_roots, [Path("/m"), Path("/x")])
+            ui = types.SimpleNamespace(locate=lambda question, intro, download: None)
+            with patch.object(mantissa, "models_on_pc", on_pc(set())), patch.object(mantissa.S, "UI", ui):
+                self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[0], 29), q[0])    # (downloaded)
 
 
 class Contexts(unittest.TestCase):
