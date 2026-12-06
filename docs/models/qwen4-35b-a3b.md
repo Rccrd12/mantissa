@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on Mantissa: the full guide
 
-[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen; 35B parameters, 3B active, Apache 2.0) runs on Mantissa's `mantissa` engine, from [Unsloth's UD-Q4_K_S GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) as it is. It is made for one 8 GB GPU in a PC with 32 GB of RAM. On an 8 GB laptop GPU it decodes at 54–62 tok/s, with the model's own MTP block drafting: about twice llama.cpp b12966 (default or tuned) and Strata, 1.3–1.6× Unsloth Studio, and it reads long prompts 1.6–5× faster than all of them.
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen; 35B parameters, 3B active, Apache 2.0) runs on Mantissa's `mantissa` engine, from [Unsloth's GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) as they are. It is made for one 8 GB GPU in a PC with 32 GB of RAM. With the setup's defaults, UD-IQ4_XS and the [DFlash 2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), an 8 GB laptop GPU writes code at 78–87 tok/s. Against other engines it was measured before DFlash 2, with the model's own MTP block drafting and UD-Q4_K_S: 54–62 tok/s, about twice llama.cpp b12966 (default or tuned) and Strata, 1.3–1.6× Unsloth Studio, and long prompts read 1.6–5× faster than all of them.
 
 Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkling-2-mini.md) · every flag: [SETTINGS.md](../SETTINGS.md#qwen4-35b-a3b) · the setup in detail: [SETUP.md](../SETUP.md)
 
@@ -14,9 +14,9 @@ Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkli
 
 | Where | Result | Why |
 |---|---|---|
-| **8 GB laptop, decode** | 54–62 tok/s against 29–31 for llama.cpp b12966 (its defaults or the best expert offload found) and 34–42 for Unsloth Studio | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. The model's own MTP block drafts tokens, and the model checks every draft |
-| **8 GB laptop, a 128K context** | 56–62 tok/s near the start of a chat, 48–56 deep into it. A needle at 120K is found | The KV cache is INT8. Past a window kept in VRAM it streams from RAM, and its RAM copy only grows as the conversation does |
-| **8 GB laptop, reading a prompt** | About 900–1,400 tok/s: 1,204 on a 5,500-token prompt, against 769 for tuned llama.cpp, about 305 for llama.cpp's defaults and Unsloth Studio, and 242 for Strata | Prompts are read in chunks of 2,048 tokens |
+| **8 GB laptop, decode** | 78–87 tok/s writing code with the setup's defaults (UD-IQ4_XS, DFlash 2). Before DFlash 2 (UD-Q4_K_S, MTP): 54–62 tok/s on mixed prompts, against 29–31 for llama.cpp b12966 (its defaults or the best expert offload found) and 34–42 for Unsloth Studio | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. A drafter proposes up to 8 tokens, and the model checks every draft |
+| **8 GB laptop, a 128K context** | With DFlash 2: 50–54 tok/s after a 120K–126K-token prompt, with no out-of-memory. With MTP: 56–62 tok/s near the start of a chat, 48–56 deep into it. A needle at 120K is found | The KV cache is INT8. Past a window kept in VRAM it streams from RAM, and its RAM copy only grows as the conversation does |
+| **8 GB laptop, reading a prompt** | About 900–1,300 tok/s, and about 1,200 at 120K tokens. On a 5,500-token prompt: 1,204 tok/s, against 769 for tuned llama.cpp, about 305 for llama.cpp's defaults and Unsloth Studio, and 242 for Strata | Prompts are read in chunks of 2,048 tokens |
 | **Pictures** | Read by the model's own vision tower. A description took 6.7 s on the laptop | The image encoder borrows VRAM from the expert cache only while it runs, then gives it back |
 | **Setup** | One command checks the PC, builds the engine, downloads and checks the model and starts the dashboard | Every setting the laptop needed is the default, and the server picks the expert cache's size at start |
 
@@ -24,9 +24,30 @@ Measured so far on one machine, the laptop below. Numbers from other cards are w
 
 ## Benchmarks
 
-All on an HP Omen laptop: RTX 5070 Laptop GPU 8 GB (PCIe Gen5 x8, 45 W), Core Ultra 9 285H, 32 GB of RAM, Windows 11, CUDA 13.5. The model is Unsloth's Qwen4-35B-A3B UD-Q4_K_S, run with the setup's config: 64K context, MTP drafting (`--spec 2`), the adaptive tier, INT8 KV. On this laptop runs vary by 10–20% with temperature and what Windows is doing, so the arms of every comparison below ran interleaved.
+All on an HP Omen laptop: RTX 5070 Laptop GPU 8 GB (PCIe Gen5 x8, 45 W), Core Ultra 9 285H, 32 GB of RAM, Windows 11, CUDA 13.5. On this laptop runs vary by 10–20% with the GPU's temperature and what Windows is doing, so the arms of every comparison below ran interleaved.
 
-### Decode, through the server
+### The setup's defaults: UD-IQ4_XS and DFlash 2
+
+The config the setup writes for an 8 GB card: UD-IQ4_XS, the DFlash 2 drafter (`--dflash2 DIR --spec 8`), a 700 MiB VRAM reserve, INT8 KV, the adaptive tier. Through the server, on a prompt asking for code, thinking off:
+
+| Writing code | Decode |
+|---|---:|
+| Greedy | 85–87 tok/s (UD-Q4_K_S, the same way: 73–79) |
+| Temperature 1.0 | 81.4 tok/s (with a 1,200 MiB reserve: 76.3) |
+| A 9,388-token answer, temperature 1.0, the chat page open | 78.6 tok/s |
+| After a 120K / 126K-token prompt, 128K context | 49.6 / 54.1 tok/s |
+
+* **Why code.** The drafter proposes up to 8 tokens and the model checks them in one round. On code it gets 77–80% of them right, about 3.5–4 tokens per round, and a round takes 46–48 ms. On prose, and on text sampled at temperature 1.0, it gets fewer right, so the decode is slower. Prose hasn't been measured with DFlash 2 yet.
+* **Why UD-IQ4_XS.** Its experts are smaller, so the same VRAM holds more of them: 1,720 with the 700 MiB reserve, against 1,412 with 1,200 MiB and 1,107 for UD-Q4_K_S. About 70% of the experts each token needs are then found on the card. It also holds 1.8 GiB less in RAM.
+* **Prompts** are read at about 900 tok/s on 1,700 tokens, 1,180 on 7,000, 1,290 on 13,700, and 1,194 / 1,209 on 120K / 126K. A 126K-token prompt takes about 104 s.
+* **VRAM** never went below 1,262 MiB free, at 120K and 126K tokens too, because the KV cache past its window in VRAM streams from RAM.
+* **Other apps.** A browser rendering the answer takes CPU time from the experts the CPU computes. A 7,900-token answer ran at 58.9 tok/s with the chat page open before the page was fixed to repaint less often, and at 76.2 with it closed.
+
+### Before DFlash 2: UD-Q4_K_S and the MTP drafter
+
+The numbers below, and the comparison with other engines, were measured with the setup's config before DFlash 2: UD-Q4_K_S, 64K context, the model's own MTP block drafting (`--spec 2`), the adaptive tier, INT8 KV, a 1,200 MiB reserve. They haven't been run again with DFlash 2.
+
+#### Decode, through the server
 
 Greedy, 256-token answers, 4 interleaved cycles per arm, one warm-up thrown away, medians:
 
@@ -36,7 +57,7 @@ Greedy, 256-token answers, 4 interleaved cycles per arm, one warm-up thrown away
 
 On creative writing at temperature 1.0 the drafts are accepted less often. 256-token stories gave 54–55 tok/s once warm, and 50–53 on the first request.
 
-### A 128K context on 8 GB
+#### A 128K context on 8 GB
 
 `--max-context 131072 --kv int8 --kv-resident 20480`, decode in tok/s at different depths, medians of 2–3 interleaved cycles:
 
@@ -52,7 +73,7 @@ Prompts read at about 1,300 tok/s at every depth (1,330–1,410 from 16K to 120K
 
 ### Against other engines
 
-Same laptop, the same Unsloth UD-Q4_K_S file, a 64K context, everything through each engine's OpenAI-compatible server and measured the same way by the client: 256 greedy tokens, thinking off, prompts of 65, 2.2K and 5.5K tokens, each starting with a line of its own so no engine answers from a prompt cache. One warm-up thrown away, then 3 cycles with the engines in turn, one at a time on the GPU; medians, in tok/s:
+Measured before DFlash 2, with Mantissa on UD-Q4_K_S and the MTP drafter. Same laptop, the same Unsloth UD-Q4_K_S file, a 64K context, everything through each engine's OpenAI-compatible server and measured the same way by the client: 256 greedy tokens, thinking off, prompts of 65, 2.2K and 5.5K tokens, each starting with a line of its own so no engine answers from a prompt cache. One warm-up thrown away, then 3 cycles with the engines in turn, one at a time on the GPU; medians, in tok/s:
 
 | Engine | Decode, 65 / 2.2K / 5.5K-token prompt | Prompt reading, 2.2K / 5.5K |
 |---|---:|---:|
@@ -63,7 +84,7 @@ Same laptop, the same Unsloth UD-Q4_K_S file, a 64K context, everything through 
 
 * **llama.cpp's best settings:** `-ngl 99 -fa on -ncmoe 37 -b 4096 -ub 4096`. With 34, 35 or 36 expert layers on the CPU it ran out of VRAM at a 64K context, at load or on the first request. Its MoE cache and its MTP drafting didn't do better in earlier tries.
 * **Unsloth Studio** runs the same llama.cpp b12966. It picked a 32K context by itself (the others ran at 64K), 35 expert layers on the CPU, a Q8 KV cache and MTP drafting with 2 tokens.
-* **Mantissa** ran the setup's config. VRAM in use: Mantissa 6.0 GiB, llama.cpp 6.0–7.2 GiB, Unsloth Studio 7.3 GiB.
+* **Mantissa** ran the setup's config of the time (MTP drafter, 1,200 MiB reserve). VRAM in use: Mantissa 6.0 GiB, llama.cpp 6.0–7.2 GiB, Unsloth Studio 7.3 GiB.
 
 **Strata.** [Strata](https://github.com/Niko1221/Strata) 0.2.27 runs its own Qwen4 packs, not the GGUF, so it ran with the pack it picks for an 8 GB card: Compact, 11.5 GB of experts at about 2.1 bits plus an 11.5 GB lookup table, at its factory settings with a 64K context. It keeps 25% of its experts on the card. Its MTP draft layer loads, but its server drafts nothing on this card, with the setup's settings or the ones its docs suggest for cards under 14 GB (`--draft-vocab en`, a deeper `--spec`). Forced on in its engine's own test mode it works (74% of first drafts accepted) but decodes 0.8× as fast: with 75% of the experts in RAM, checking 2–3 tokens pulls in many more experts over PCIe. So on 8 GB it runs best without drafts, as measured here; Strata publishes no numbers for Qwen4 on an 8 GB card (its own: 79–80 tok/s with Compact on an M5 Max). It ran on another day, in turns with Mantissa, the same protocol, with 18–20 GB of RAM free before each start:
 
@@ -76,14 +97,14 @@ On a short question Strata starts answering first; Mantissa decodes about 2× fa
 
 ### When the RAM is short
 
-The experts take 18 GiB of RAM. When the PC can't give the engine that much, it reads them from the GGUF file as needed and decodes at 21–25 tok/s, against about 51 with them all in RAM on the same PC with the user's apps open.
+Measured with UD-Q4_K_S, whose experts take 18 GiB of RAM (UD-IQ4_XS: 16.2 GiB). When the PC can't give the engine that much, it reads them from the GGUF file as needed and decodes at 21–25 tok/s, against about 51 with them all in RAM on the same PC with the user's apps open.
 
 ## Quick start
 
 You need:
 - an NVIDIA GPU from Volta (V100) on, with 8 GB of VRAM or more;
 - 32 GB of RAM;
-- about 37 GB of disk for the model, its pack and the picture encoder, on an NVMe SSD;
+- about 37 GB of disk for the model, its pack, the drafter and the picture encoder, on an NVMe SSD;
 - Linux or Windows 10/11, with the CUDA toolkit (12.8, or 13.x) and a C++ compiler. On Windows that is Visual Studio 2022 Build Tools; [WINDOWS.md](../WINDOWS.md) has the steps.
 
 ```bash
@@ -94,10 +115,11 @@ git clone https://github.com/Rccrd12/mantissa && cd mantissa
 The first run takes 20–40 minutes plus the download:
 1. It checks the PC and asks which GPUs and how much context to use.
 2. It builds the engine for your GPU.
-3. It shows the model's files (34.2 GB in two) and downloads them only when you answer `y`, then checks each against its published sha256.
+3. It recommends a quant for your card and RAM (UD-IQ4_XS on 8 GB, 32.0 GB in two files), shows the files and downloads them only when you answer `y`, then checks each against its published sha256.
 4. It builds the pack, the engine's index of the files plus the MTP drafter.
 5. It offers the picture encoder.
-6. It starts the dashboard on http://127.0.0.1:8080.
+6. It offers the DFlash 2 drafter (0.8 GB, sha256-checked). `--no-dflash2` skips it, and the MTP drafter is used.
+7. It starts the dashboard on http://127.0.0.1:8080.
 
 Later runs just start it. Every step and option is in [SETUP.md](../SETUP.md).
 
@@ -113,12 +135,12 @@ Thinking has four levels: `none`, `low`, `high` (the default) and `xhigh`. The t
 
 ## How it fits in 8 GB
 
-Qwen4-35B-A3B has 40 layers of 256 experts, 8 of them per token. The experts are 18 GiB; an 8 GB card holds a part of them next to the dense weights and the KV cache.
+Qwen4-35B-A3B has 40 layers of 256 experts, 8 of them per token. The experts are 16.2 GiB in UD-IQ4_XS and 18 GiB in UD-Q4_K_S; an 8 GB card holds a part of them next to the dense weights and the KV cache.
 
 1. **The experts live in RAM, read straight from the GGUF.** Nothing is converted. On Windows at most 40% of the RAM is registered with CUDA, and the rest is locked, because Windows counts registered memory against the GPU.
 2. **A VRAM cache of the experts in use, which moves as the conversation goes.** Every round the adaptive tier swaps up to 24 experts towards the ones the text is using. With it off, decode falls from about 52 to 38 tok/s. Which experts start in VRAM comes from a profile written by the setup, or from your own routing traces (`tools/make_profile.py`).
 3. **The CPU computes the experts that miss.** It runs them from RAM with AVX2 / AVX-VNNI kernels, bit for bit ggml's. A share goes over PCIe instead, as the engine measures at start. The GPU's own layers run as CUDA graphs.
-4. **The model drafts for itself.** Its MTP block, rebuilt by the setup from the GGUF with its experts in 2 bits, drafts windows of 2 tokens. The model then checks them all at once. The drafter's output head reads only the 33,044 most useful rows of the vocabulary, and the check still scores all of it.
+4. **A drafter proposes tokens, and the model checks them all at once.** By default it is DFlash 2, RadixArk's drafter for this model (0.8 GB), which proposes up to 8 tokens per round, on one GPU. Without it (`--no-dflash2`, or a model split across GPUs), the model's own MTP block drafts windows of 2 tokens: the setup rebuilds it from the GGUF with its experts in 2 bits. Either drafter's output head reads only the 33,044 most useful rows of the vocabulary, and the check still scores all of it.
 5. **The KV cache is INT8, and most of it can sit in RAM.** A window of recent tokens stays in VRAM (`--kv-resident`). The RAM copy of the rest only grows as the conversation reaches it, so 128K costs 0.2 GiB of RAM at start instead of 1.3.
 
 The model is computed as the GGUF holds it, with no pruning and no requantizing: only the drafter's experts are 2-bit. Every draft is checked by the model, so drafting doesn't change the answer. The one exception is a near tie between two tokens, where the different window shapes can round the other way.
@@ -127,6 +149,8 @@ The model is computed as the GGUF holds it, with no pruning and no requantizing:
 
 * **One machine measured.** Every number above comes from one laptop. Desktop cards, PCIe x16 links, 12–24 GB cards and Linux haven't been benchmarked yet.
 * **32 GB of RAM.** The experts need 18 GiB in RAM to run at full speed. At 128K a 32 GB PC is tight once other apps hold a few GB, so the setup defaults to 64K.
-* **One quant.** The setup installs Unsloth's UD-Q4_K_S, the one these numbers come from.
+* **Two quants measured here.** UD-IQ4_XS (the setup's choice on cards under 10 GB) and UD-Q4_K_S. The other six run, with their speeds measured only on a 24 GB L4 ([bench/qwen4-quants.md](../../bench/qwen4-quants.md)).
+* **DFlash 2 measured on code.** Prose and other engines haven't been measured with it yet.
+* **The DFlash 2 drafter declares no license** on its model card. The setup shows where it comes from and asks before downloading it; `--no-dflash2` uses only the model's own MTP block.
 * **NVIDIA only.** CUDA from Volta (V100) on; there is no AMD or Apple path.
 * **One request at a time.** Concurrent requests queue.
