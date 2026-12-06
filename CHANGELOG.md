@@ -39,6 +39,14 @@ setup can download, GSQ-RCO IQ3_XXS included, each with its size and its own Dow
   one, its number when it has several (GPU 0, GPU 0, 1), the full name and VRAM in its tooltip. A config that names no
   GPU (Inkling 2 Mini's showed a dash) says the GPU 0 the engine starts on.
 
+**A request that asks for more tokens than the context has left gets an answer, not an error.** The server rejected
+any request whose prompt plus max tokens exceeded the context, with "requests are never truncated": an agent that
+asks for nearly the whole context on every call (Lumo asked 122,872 of 131,072 tokens) stopped as soon as its prompt
+grew past a few thousand tokens. Now the max tokens is lowered to what the prompt leaves, as llama.cpp does, and the
+answer ends with `length` if it reaches the end of the context. Only a prompt that leaves no room at all is still a
+400 (`context_length_exceeded`, so clients compact), and the prompt is never cut. `"fit_max_tokens": false` in the
+config, or `--no-fit-max-tokens`, rejects the overshoot as before.
+
 **The sampling presets are each model's own, as its developer publishes them.** Settings › Chat defaults offered
 Precise, Balanced (temperature 0.6) and Creative (min-p 0.05), none of them Qwen4's. Qwen4-35B-A3B now has the two sets
 its card recommends: **Thinking** (temperature 1.0, top-p 0.95, top-k 20, its default) and **No thinking** (thinking Off,
@@ -72,6 +80,12 @@ yes. A file of the same name that is another upload of it is named, and the publ
 is looked for the same way before it is offered for download (another Mantissa's folder already had it: found on the
 first test of the Windows installer).
 
+- **`START-UI-DEV.bat`** (`./ui-dev.sh`) opens the app with the mock engine, to work on how it looks and behaves while
+  the GPU does something else: no model, no GPU, on port 8090 beside Mantissa's 8095. It opens in a window of its own
+  (WebView2 through pywebview; `--browser`, or no WebView2: the browser), and closing it stops the server;
+  `Mantissa.exe --start START-UI-DEV.bat` shows it in Mantissa's own app window instead. The answers are the files in `serve/fixtures/ui_demo/` in turn (headings, lists, code, a table, a formula,
+  a long reasoning, none at all); a change in `serve/web` shows at the next reload. It writes nothing outside its folder
+  (its own `.venv-ui` and `.ui-dev-webview`, no config, no log).
 - **`--import-model`** takes files as well as folders, several at once (Lumo passes the files it found), recognises
   Inkling 2 Mini (by its name and GGUF header: no revision of it is pinned) and Qwen's vision tower, and links the
   files instead of moving them: the app or folder they came from keeps them.

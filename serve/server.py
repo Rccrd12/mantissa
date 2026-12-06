@@ -11,7 +11,9 @@ Images (optional, when the config has a "vision" entry): OpenAI image_url parts 
 data, http(s) URLs or local file paths) go through `mantissa-vision` (the model's mmproj file) and reach the engine as
 embeddings (`GENI`).  JPEG/PNG/BMP/GIF go straight in; WebP, TIFF, AVIF, ... (agents like omp send WebP) are
 converted to PNG first with Pillow.
-Requests whose prompt plus max tokens exceed the engine's context are REJECTED with 400, never truncated.
+A max tokens larger than what the prompt leaves of the context is lowered to that room (as llama.cpp does: the answer
+ends with "length" at the context's end); only a prompt that leaves no room is rejected with 400 - the prompt itself is
+never truncated.  `"fit_max_tokens": false` in the config (or --no-fit-max-tokens) rejects the overshoot instead.
 An unset (or 0, or -1) max tokens means "unlimited": whatever the prompt leaves of the context.
 
 The engine boundary is `Engine.generate(prompt_ids, max_new, sampling, cancel) -> iterator of token ids`.
@@ -456,7 +458,7 @@ def died_text(e: Exception) -> str:
 
 
 class ContextOverflow(ValueError):
-    """A request too long for the context (rejected, never truncated): a 400 with OpenAI's error code and wording -
+    """A prompt too long for the context (rejected, never truncated): a 400 with OpenAI's error code and wording -
     "maximum context length is N tokens" - which OpenAI-compatible clients (opencode, pi-ai, OpenClaw) recognise as a
     context overflow and answer by compacting the conversation (#432)."""
     code = "context_length_exceeded"
@@ -2378,9 +2380,9 @@ class RequestStat:
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen4-35b-a3b",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
-                 fit_max_tokens: bool = False):
+                 fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
-        self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
+        self.fit_max_tokens = fit_max_tokens          # clamp the output cap to the room (--no-fit-max-tokens: 400)
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
@@ -3716,7 +3718,7 @@ class Service:
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:
                 raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
-                                      f"({len(ids)} tokens) leaves no room to answer in the context; requests are "
+                                      f"({len(ids)} tokens) leaves no room to answer in the context; the prompt is "
                                       "never truncated")
             max_new = room
         elif max_new > room:
@@ -3724,7 +3726,7 @@ class Service:
                 raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
                                       "are never truncated")
-            max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
+            max_new = room                  # a shorter completion beats a 400 (llama.cpp's way); room >= 1 here
         thinking = kwargs.get("enable_thinking", True) is not False
         if thinking and self.think_end_id is not None:
             # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
@@ -7606,9 +7608,10 @@ def main() -> int:
                     help='unload the model after this many seconds without requests, so other programs can use the GPU '
                          'memory and the RAM; the next request loads it again (also "idle_unload_s" in the config; '
                          '0: never)')
-    ap.add_argument("--fit-max-tokens", action="store_true",
-                    help="clamp max_tokens to the remaining context instead of rejecting the request "
-                         "(default: reject with 400, like llama.cpp; also \"fit_max_tokens\": true in the config)")
+    ap.add_argument("--fit-max-tokens", action=argparse.BooleanOptionalAction, default=None,
+                    help="lower a max_tokens larger than what the prompt leaves of the context to that room, as "
+                         "llama.cpp does (the default); --no-fit-max-tokens rejects such a request with 400 instead "
+                         "(also \"fit_max_tokens\": false in the config).  A prompt that leaves no room is always a 400")
     ap.add_argument("--api-key", default=os.environ.get("MANTISSA_API_KEY", ""),
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); several separated by "
                          "commas; also $MANTISSA_API_KEY")
@@ -7772,7 +7775,8 @@ def main() -> int:
     svc = Service(engine, tok, template,
                   model_name=cfg.get("model_name", "qwen4-35b-a3b"), vision=vision,
                   sampling_defaults=sampling_defaults,
-                  fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
+                  fit_max_tokens=(a.fit_max_tokens if a.fit_max_tokens is not None
+                                  else cfg.get("fit_max_tokens") is not False))
     if first_load is not None:
         svc.standby, svc.unloaded = first_load, True
         svc.standby_images = bool(cfg.get("vision"))
