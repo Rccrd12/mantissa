@@ -75,9 +75,10 @@ STOPPED = "Setup stopped. Fix the item above and run it again - everything alrea
 
 def tell_app_window(msg, hint=None) -> None:
     """Mantissa for Windows' window (packaging/windows/app: MANTISSA_APP_READY names its note) waits for a server that
-    will not come: it says why, and brings this console to the front."""
+    will not come: it says why (with the end of Mantissa's output: no console shows it).  Not while the setup runs in the
+    window itself (tools/setup_web.py): its page says why, with Try again."""
     path = os.environ.get("MANTISSA_APP_READY")
-    if not path:
+    if not path or getattr(UI, "in_window", False):
         return
     try:
         with open(path, "w", encoding="utf-8") as f:

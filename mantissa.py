@@ -8,6 +8,7 @@
 On Windows START-MANTISSA.bat takes the same options.  Both make the private Python environment (.venv) and run this
 file.  Its helpers (setup.py) do the PC checks, pip, llama.cpp's source and resumable downloads.
 
+In Mantissa for Windows' app (Mantissa.exe) the setup runs in the app's window (tools/setup_web.py), with no console.
 In a terminal the setup runs on a screen of its own (tools/setup_tui.py): the steps, what runs now with a progress
 bar, and the questions as menus - then the server runs on the same screen, and every later start too: its dashboard
 (the Monitor's numbers from the engine's GET /metrics), its server's output, Ctrl+C stops it.  Its library, Textual,
@@ -2045,6 +2046,14 @@ def setup_screen(a, asks: bool = True) -> bool:
     return True
 
 
+def setup_in_window(a) -> bool:
+    """Whether the setup runs in Mantissa for Windows' own window (tools/setup_web.py: its page, the questions as
+    buttons) - Mantissa.exe started this (MANTISSA_APP=1, its note MANTISSA_APP_READY) and runs it with no console -
+    rather than in a terminal; not with --plain or --yes."""
+    return os.environ.get("MANTISSA_APP") == "1" and bool(os.environ.get("MANTISSA_APP_READY")) and \
+        not getattr(a, "plain", False) and not getattr(a, "yes", False)
+
+
 def set_up(a, prev: dict) -> Path | None:
     """Steps 1-8, then the drafter measured: the config written, or None when the model was not downloaded.  `prev`:
     the config of the setup before (its answers are the defaults)."""
@@ -2909,7 +2918,11 @@ def main() -> int:
         say(f"This PC can run it. Run {ME} without --check to set it up.")
         return 0
     rc = None                                          # the server's exit code, when it ran on the setup's screen
-    if setup_screen(a):
+    if setup_in_window(a):                             # (Mantissa for Windows: in its window, no console)
+        import setup_web
+        cfg_path = setup_web.run(lambda: set_up(a, prev), version, ROOT / "mantissa-setup.log", ME,
+                                 os.environ.get("MANTISSA_APP_READY"), os.environ.get("MANTISSA_APP_TOKEN", ""))
+    elif setup_screen(a):
         import setup_tui
         cfg_path, rc = setup_tui.run(lambda: set_up_and_serve(a, prev), version, ROOT / "mantissa-setup.log",
                                      ME) or (None, None)

@@ -10,7 +10,9 @@ START-UI-DEV.bat installs in .venv-ui); without pywebview or WebView2 the page o
 stops the server.  The page is http://127.0.0.1:8090/ (not 8095, Mantissa's own port, so both can run at once).
 The window keeps its settings and chats in .ui-dev-webview here, apart from Mantissa's.
 Started by Mantissa's own app (`Mantissa.exe --start START-UI-DEV.bat`, MANTISSA_APP=1) it only serves: the app's window
-shows the page, and closing it stops the server.
+shows the page, and closing it stops the server.  `Mantissa.exe --start START-UI-DEV.bat --setup` first shows the setup's
+page in the window (tools/setup_web.py) with a made-up setup: its steps, its questions, a download (nothing is checked
+or installed; MANTISSA_DEMO_FAIL=1 ends it with a failure).
 The answers are the files in serve/fixtures/ui_demo/, one a message in turn, round and round: headings, lists, code, a
 table, a formula, a long reasoning, none at all.  Edit them, or add one, and start this again.
 The files in serve/web are read at every request: change one and reload the page (F5, or right-click > Reload).
@@ -107,12 +109,28 @@ def window(url: str) -> bool:
         return False
 
 
+def demo_setup() -> bool:
+    """`Mantissa.exe --start START-UI-DEV.bat --setup`: the setup's page (tools/setup_web.py) in the app's window with a
+    made-up setup - its steps, its questions, a download - before the mock engine's page; nothing is checked or
+    installed.  False: it was stopped, or nothing was "downloaded"."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import setup_web
+    done = setup_web.run(lambda: setup_web.demo_body(float(os.environ.get("MANTISSA_DEMO_PACE", "1"))), "dev", None,
+                         "START-UI-DEV.bat", os.environ.get("MANTISSA_APP_READY"),
+                         os.environ.get("MANTISSA_APP_TOKEN", ""))
+    return done is not None
+
+
 def main(argv: list | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ["--serve"]:
         return serve(args[1:])
     if os.environ.get("MANTISSA_APP") == "1":           # (Mantissa.exe --start START-UI-DEV.bat: its window shows the
         args = [x for x in args if x != "--browser"]    # page and stops the server when closed; no window here)
+        if "--setup" in args:                           # (... --setup: first a made-up setup in the window)
+            args = [x for x in args if x != "--setup"]
+            if not demo_setup():
+                return 0
         return serve(with_port(args)[0])
     browser = "--browser" in args
     args = [x for x in args if x != "--browser"]

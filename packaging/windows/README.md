@@ -23,21 +23,27 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
 * `app/`: `Mantissa.exe`, the app's window - Tauri 2 on Microsoft Edge WebView2 (the WebView2 Runtime is part of
   Windows 10 and 11), as Lumo is; the workflow builds it with `cargo build --release --locked`. The Start menu's
   "Mantissa" runs it. Its window opens at once on its own page (`app/splash/`, embedded in the exe) and it runs
-  `START-MANTISSA.bat` in a console of its own, minimized (`CREATE_NEW_CONSOLE`), with `MANTISSA_APP=1`,
-  `MANTISSA_APP_TOKEN` (a secret of this start), `MANTISSA_APP_READY` (`.mantissa-app-ready.json`) and
-  `MANTISSA_OPEN=0`. The server writes its address to that note once it listens (`app_note`, serve/server.py) and
-  `{"state": "restarting"}` while it starts again (a model switch, new settings, an update); the window then shows
-  its page, again only when the address changes (the page reloads itself after a restart). The first start's setup
-  (`{"state": "setup"}`, from `mantissa_app.py`) brings the console to the front; so does a server silent for 6 s
-  (not a restart), until it answers again. Closing the window sends `POST /api/app/quit` with the secret (only from
-  this PC; the server stops as on Ctrl+C) and the app ends with Mantissa; before the server listens Mantissa is ended
-  at once (`taskkill /T`). A second start brings the window to the front (tauri-plugin-single-instance; while it
+  `START-MANTISSA.bat` with no window (`CREATE_NO_WINDOW`: a console nobody sees, which Python, the engine, pip and
+  curl share, so none of them opens one; its output in `mantissa-output.log`, the start before's in
+  `mantissa-output.prev.log`), with `MANTISSA_APP=1`, `MANTISSA_APP_TOKEN` (a secret of this start),
+  `MANTISSA_APP_READY` (`.mantissa-app-ready.json`) and `MANTISSA_OPEN=0`. The server writes its address to that note
+  once it listens (`app_note`, serve/server.py) and `{"state": "restarting"}` while it starts again (a model switch,
+  new settings, an update); the window then shows its page, again only when the address changes (the page reloads
+  itself after a restart). The first start's setup runs in the window: `mantissa.py` serves its page
+  (`tools/setup_web.py`, `tools/setup_page/`: the steps, what runs now with its progress, the questions as cards with
+  buttons, each step's checks and output) on 127.0.0.1 and writes its address to the note with `{"state": "setup"}`;
+  once the setup is done the page says the model loads until the server's page replaces it. A failure stays on the
+  setup's page with Try again (exit 77: the app starts the setup again) and the log. Mantissa stopping with an error
+  any other time (`setup.fail` leaves `{"state": "failed"}` in the note, or an exit code) puts the splash back with
+  why, the end of `mantissa-output.log`, Try again and Open the log. Closing the window sends `POST /api/app/quit`
+  with the secret (only from this PC; the server - or the setup - stops as on Ctrl+C) and the app ends with Mantissa;
+  while the model loads before the server listens Mantissa is ended at once (`taskkill /T`). A second start brings the window to the front (tauri-plugin-single-instance; while it
   stops, Mantissa starts again after). Links to other sites open in the browser; the window's title is the page's;
   its place and size come back (`.mantissa-window.json`); the page's storage (its settings, the chats) is WebView2's
   in `%LOCALAPPDATA%\com.rccrd12.mantissa`, removed on uninstall. `Mantissa.exe --self-test <url>` (the workflow)
   shows a page and checks its storage; the workflow also runs the app end to end with the server's mock engine. Built in a checkout it runs the checkout's
   `START-MANTISSA.bat` (it looks in the folders above it). `Mantissa.exe --start <script>` runs that script in place of `START-MANTISSA.bat` (a checkout's `START-UI-DEV.bat`: the app with
-  the mock engine). Other arguments go to `START-MANTISSA.bat` (the Start menu's "set up again" is
+  the mock engine; `--start START-UI-DEV.bat --setup` first shows the setup's page with a made-up setup). Other arguments go to `START-MANTISSA.bat` (the Start menu's "set up again" is
   `Mantissa.exe --setup`). Its version
   (`app/Cargo.toml`, `app/tauri.conf.json`) is `VERSION`'s (serve/test_app.py checks it).
 * `mantissa_app.py`: what `START-MANTISSA.bat` runs. A second start while Mantissa runs exits 78 for `Mantissa.exe`

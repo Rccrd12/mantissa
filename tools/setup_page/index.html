@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mantissa - Setup</title>
+<!-- The setup in Mantissa's window (tools/setup_web.py serves it): the steps, what runs now, the questions as cards.
+     The look is Mantissa's own (serve/web/mantissa.css: dark grey panels, the coral accent, Manrope). -->
+<link rel="stylesheet" href="setup.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="rail" aria-label="Steps">
+    <div class="brand">
+      <img src="icon.png" width="36" height="36" alt="">
+      <div>
+        <div class="brand__name">Mantissa</div>
+        <div class="brand__sub" id="sub">Setup</div>
+      </div>
+    </div>
+    <div class="meter" aria-hidden="true"><div class="meter__fill" id="meter"></div></div>
+    <ol class="steps" id="steps"></ol>
+    <p class="rail__foot" id="foot">Everything finished is kept: closing the window stops the setup, and it continues
+      from there next time.</p>
+  </aside>
+  <main class="page" id="page">
+    <header class="head">
+      <div>
+        <div class="head__kicker" id="kicker">Setting Mantissa up</div>
+        <h1 class="head__title" id="title">Starting…</h1>
+      </div>
+      <button class="btn btn--quiet" id="back" hidden>Back to the current step</button>
+    </header>
+    <div class="body" id="body">
+      <section class="card ask" id="ask" hidden aria-live="polite"></section>
+      <section class="card now" id="now" hidden>
+        <div class="now__row">
+          <span class="spin" aria-hidden="true"></span>
+          <span class="now__what" id="doing"></span>
+          <span class="now__time" id="doing-time"></span>
+        </div>
+        <div class="bar" id="bar" hidden><div class="bar__fill" id="bar-fill"></div></div>
+        <div class="now__info" id="bar-info"></div>
+        <div class="now__last" id="last"></div>
+      </section>
+      <section class="checks" id="checks" aria-label="Checks"></section>
+      <section class="details" id="details-box" hidden>
+        <button class="details__toggle" id="details-toggle" aria-expanded="false">
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Details</span><span class="details__count" id="details-count"></span>
+        </button>
+        <pre class="log" id="log" hidden></pre>
+      </section>
+    </div>
+  </main>
+</div>
+<script src="setup.js"></script>
+</body>
+</html>

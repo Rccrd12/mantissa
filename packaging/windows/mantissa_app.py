@@ -1,13 +1,15 @@
 """mantissa_app.py - what START-MANTISSA.bat runs in Mantissa for Windows (packaging/windows/package_app.py puts both in
 the installed folder).  The Start menu's "Mantissa" is Mantissa.exe, the app's window (packaging/windows/app): it runs
-START-MANTISSA.bat in a console of its own, minimized (MANTISSA_APP=1), and shows the server's page.
+START-MANTISSA.bat with no window (MANTISSA_APP=1; its output in mantissa-output.log), and shows the setup's page
+(tools/setup_web.py) the first time, the server's page after.
 
 * Mantissa is already running (its console holds mantissa-app.lock): for Mantissa.exe, exit 78 (it starts this one
   once that one has ended); started by hand, the page opens in the browser - a second engine would not fit beside the
   first.
-* Otherwise mantissa.py runs in this console, with the arguments given: the first time the setup on its own screen
-  (the PC check, the context, the model found on the PC or downloaded after asking, its pack), then the model - the
-  console comes to the front for it; every later time the server straight away, with no model loaded
+* Otherwise mantissa.py runs in this process, with the arguments given: the first time the setup - in the app's window
+  (tools/setup_web.py: the PC check, the quant and the context as buttons, the model found on the PC or downloaded
+  after asking with its progress, its pack), on its own screen in a console when run by hand - then the model; every
+  later time the server straight away, with no model loaded
   (MANTISSA_START_UNLOADED: --start-unloaded): the window shows the page at once, on its Models page, where the model
   and its engine settings are chosen and Load loads it (a request loads it too).  Started by hand, the page opens in
   the browser instead.  Closing the window, or the console, stops Mantissa.
@@ -136,7 +138,7 @@ def setting_up(argv: list) -> bool:
 
 
 def tell_window(argv: list) -> None:
-    """(Mantissa.exe) the setup runs in this console: the window brings it to the front, and says so."""
+    """(Mantissa.exe) the setup starts: the window says so until the setup's page (tools/setup_web.py) replaces it."""
     note = os.environ.get("MANTISSA_APP_READY")
     if app() and note and setting_up(argv):
         try:

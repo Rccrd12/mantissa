@@ -1,0 +1,733 @@
+"""The setup in Mantissa's own window (Mantissa for Windows: Mantissa.exe, packaging/windows/app) instead of a console:
+the steps, what runs now with its progress, the questions as cards with buttons, a failure with Try again.
+
+mantissa.py uses it when Mantissa.exe started it (MANTISSA_APP=1 with MANTISSA_APP_READY, the window's note): the setup
+is the same code as on the terminal's screen (tools/setup_tui.py) - setup.py's output functions hand everything to a
+Bridge (setup_bridge.py) - and this module turns the Bridge's events into a board the window's page reads.  A small HTTP
+server on 127.0.0.1 (a port the OS picks) serves the page (tools/setup_page/, Mantissa's fonts and icon from serve/web)
+and the board; the window's note names its address, and Mantissa.exe shows it as it shows the server's page later.
+
+* GET /api/state?rev=N   the board, once it has changed since N (a long poll: 20 s at most)
+* GET /api/out?step=S&from=K   a step's output lines from K on
+* POST /api/answer {"id", "value"}   the answer to the question on the board
+* POST /api/open-log   the setup's whole output (mantissa-setup.log) in Notepad
+* POST /api/app/quit   (Mantissa.exe, with its secret: its window was closed) the setup stops; what is done is kept
+* GET /health   200 while this runs (Mantissa.exe checks the page it shows is still there)
+
+The API wants this start's token (in the page's address, then a header), and only 127.0.0.1 as the Host: another
+site open in a browser cannot read the board nor answer for the user.
+
+Once the setup is done the board says Mantissa starts (the model loads) until the server's own page replaces it in the
+window; this server then ends.  A failure stays on the page with its hint until it is read: Try again starts the setup
+again (exit RETRY_EXIT for Mantissa.exe), Close ends Mantissa.
+
+    python tools/setup_web.py --demo      the page with a made-up setup, in the browser (no GPU, nothing installed)
+"""
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import queue
+import re
+import secrets
+import sys
+import threading
+import time
+from collections import deque
+from concurrent.futures import Future
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(1, str(Path(__file__).resolve().parents[1]))       # (setup.py)
+from setup_bridge import Bridge, curl_meter, describe  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+PAGE = Path(__file__).resolve().parent / "setup_page"
+WEB = ROOT / "serve" / "web"
+# mantissa.py's steps (setup.step), as the terminal's screen names them
+STEPS = {1: "This PC", 2: "Choices", 3: "Packages", 4: "Engine", 5: "Model", 6: "Pack", 7: "Images", 8: "Config",
+         9: "Tuning"}
+RETRY_EXIT = 77                     # the setup failed and Try again was pressed: Mantissa.exe starts it again
+OUT_KEEP = 2000                     # a step's output lines the page can show (the log keeps all of them)
+POLL_S = 20.0                       # GET /api/state's longest wait for a change
+NINJA = re.compile(r"\[(\d+)/(\d+)\] ")               # ninja's "[412/1033] Building CUDA object ..."
+PAIR = re.compile(r"\b(\w+) = ([^,()]+?)\s*(?=,|\(|$)")   # "m = measure, y = draft with it, n = no drafting (m/y/n)"
+COMMAND = re.compile(r"^(curl|mkdir|wget|hf|huggingface-cli|git|pip|python\S*|cmake|\S+\.(?:bat|exe|sh))\b")
+TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+         ".png": "image/png", ".svg": "image/svg+xml", ".woff2": "font/woff2"}
+
+
+def paragraphs(lines: list) -> list:
+    """Lines printed for a terminal (cut to its width, two spaces in) -> what a page shows: {"text"} paragraphs, the
+    lines of one sentence joined, and {"code"} for a command or a path set further in."""
+    out: list = []
+    for raw in lines:
+        if not raw.strip():
+            out.append(None)                            # (a blank line ends a paragraph)
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        text = raw.strip()
+        if text.startswith("> "):
+            text = text[2:]
+        code = indent >= 4 or bool(COMMAND.match(text))
+        last = out[-1] if out else None
+        if code:
+            out.append({"code": text})
+        elif last and "text" in last:
+            last["text"] += " " + text
+        else:
+            out.append({"text": text})
+    return [p for p in out if p]
+
+
+def question_of(text: str, choices: list, default: str) -> tuple:
+    """setup.ask's question and its answers -> (title, [(label, value)], default index): y/n as Yes / No, "m = measure,
+    y = ..." as those words; the "(y/n)" at the end goes."""
+    q = re.sub(r"\s*\((?:\w+/)+\w+\)\s*$", "", text.strip()).replace(" with these commands?", "?")
+    if [c.lower() for c in choices] == ["y", "n"]:
+        return q, [("Yes", choices[0]), ("No", choices[1])], choices.index(default) if default in choices else 0
+    named = {k.lower(): v.strip() for k, v in PAIR.findall(q)}
+    if named and all(c.lower() in named for c in choices):
+        q = PAIR.sub("", q).strip(" ,:;-")
+        labels = [(named[c.lower()][:1].upper() + named[c.lower()][1:], c) for c in choices]
+    else:
+        labels = [(c, c) for c in choices]
+    return q, labels, choices.index(default) if default in choices else 0
+
+
+class Board:
+    """What the page shows, made from the Bridge's events (one thread: pump) - the steps with their checks and output,
+    what runs now, the progress bar, the question waiting for an answer - and the page's answers back to the setup."""
+
+    def __init__(self, bridge: Bridge, version: str, me: str, log_path: Path | None):
+        self.bridge, self.version, self.me = bridge, version, me
+        self.log_path = log_path
+        self.cv = threading.Condition()
+        self.rev = 0
+        self.model = ""
+        self.steps: dict = {0: self._step(0, "Starting")}
+        self.cur = 0
+        self.doing, self.doing_since, self.said_doing = "", time.time(), False
+        self.bar = None                                  # (share done, what it says)
+        self.bar_since = 0.0
+        self.last = ""
+        self.said: list = []                            # the lines said since the last question: the next one's context
+        self.question = None                            # what the page shows
+        self.pending = None                             # (its id, the Future the setup waits on, the values)
+        self.qid = 0
+        self.phase = "setup"                            # setup -> starting | failed | stopped
+        self.failure = None
+        self.retry = False
+
+    @staticmethod
+    def _step(n: int, title: str) -> dict:
+        return {"n": n, "title": title, "state": "wait", "t0": None, "t1": None, "notes": [], "out": deque(maxlen=OUT_KEEP),
+                "lines": 0}
+
+    # ---------------------------------------------------------------------------------------- the Bridge's events
+    def pump(self) -> None:
+        while True:
+            event = self.bridge.events.get()
+            if event[0] == "quit":
+                return
+            with self.cv:
+                getattr(self, "ev_" + event[0], self.ev_other)(*event[1:])
+                self.rev += 1
+                self.cv.notify_all()
+
+    def ev_other(self, *args) -> None:
+        """(an event this page has no use for: the terminal's dashboard's)"""
+        for a in args:
+            if isinstance(a, Future) and not a.done():
+                a.set_result(None)
+
+    def out(self, kind: str, text: str) -> None:
+        s = self.steps[self.cur]
+        s["out"].append((kind, text))
+        s["lines"] += 1
+
+    def ev_model(self, name: str) -> None:
+        self.model = name
+
+    def ev_say(self, msg: str) -> None:
+        self.out("say", msg)
+        line = msg.strip()
+        self.said.append(msg)
+        if line.endswith("..."):                        # "Compiling the engine for sm_86 (...) ...": what runs now
+            self.doing, self.doing_since, self.said_doing = line.rstrip(". "), time.time(), True
+        elif line and not line.startswith(">"):
+            self.last = line
+
+    def ev_step(self, n: int, title: str) -> None:
+        self.end_step()
+        s = self.steps[n] = self._step(n, title[:1].upper() + title[1:])
+        s["state"], s["t0"] = "run", time.time()
+        self.cur = n
+        self.doing, self.bar, self.last, self.said = "", None, "", []
+
+    def end_step(self, state: str | None = None) -> None:
+        s = self.steps.get(self.cur)
+        if s and s["state"] == "run":
+            s["t1"] = time.time()
+            s["state"] = state or ("warn" if any(k == "warn" for k, _ in s["notes"]) else "done")
+
+    def ev_ok(self, msg: str) -> None:
+        self.steps[self.cur]["notes"].append(("ok", msg))
+        self.out("ok", msg)
+        self.last = msg
+        self.said = []
+
+    def ev_warn(self, msg: str) -> None:
+        self.steps[self.cur]["notes"].append(("warn", msg))
+        self.out("warn", msg)
+        self.last = msg
+
+    def ev_out(self, line: str) -> None:
+        self.out("out", line)
+        m = NINJA.match(line)
+        if m:
+            done, total = int(m.group(1)), int(m.group(2))
+            if self.bar is None:
+                self.bar_since = time.time()
+            took = time.time() - self.bar_since
+            left = (f" · about {clock(took * (total - done) / done)} left"
+                    if took > 15 and done > total * 0.03 else "")
+            self.bar = (done / total, f"{done} of {total}{left}")
+
+    ev_live = ev_out
+
+    def ev_status(self, line: str) -> None:
+        meter = curl_meter(line)
+        if meter:
+            self.bar = meter
+        elif line.strip():
+            self.last = line.strip()
+
+    def ev_progress(self, msg, frac) -> None:
+        if msg is None:
+            self.bar = None
+        elif frac is not None:
+            self.bar = (frac, msg)
+        else:
+            self.last = msg
+
+    def ev_run(self, cmd: list) -> None:
+        if not self.said_doing or Path(cmd[0]).stem.lower() == "curl":
+            self.doing, self.doing_since, self.said_doing = describe(cmd), time.time(), False
+        self.bar = None
+
+    def ev_ran(self, rc: int) -> None:
+        self.bar = None
+        self.doing, self.said_doing = "", False
+
+    def ask_page(self, kind: str, fut: Future, question: str, intro: list, options: list, values: list, default: int,
+                 outro: list, context: list) -> None:
+        self.qid += 1
+        self.pending = (self.qid, fut, values)
+        self.question = {"id": self.qid, "kind": kind, "question": question, "intro": intro, "outro": outro,
+                         "context": context, "default": default, "values": list(values),
+                         "options": [{"label": lab, "note": note, "about": about} for lab, note, about in options]}
+
+    def ev_ask(self, question: str, choices: list, default: str, fut: Future) -> None:
+        title, labels, d = question_of(question, choices, default)
+        context = paragraphs(self.said)
+        if not title and context and "text" in context[0]:
+            title = context.pop(0)["text"]
+        self.ask_page("yn" if choices == ["y", "n"] else "ask", fut, title or "Your choice", [], [(lab, None, None) for
+                      lab, _ in labels], [v for _, v in labels], d, [], context)
+
+    def ev_choose(self, question, intro, options, default, outro, fut: Future) -> None:
+        self.ask_page("choose", fut, question.strip(), [" ".join(x.strip() for x in intro)], list(options),
+                      list(range(len(options))), default, [" ".join(x.strip() for x in outro)] if outro else [],
+                      paragraphs(self.said))
+
+    def ev_fail(self, msg: str, hint, fut: Future) -> None:
+        self.end_step("fail")
+        self.doing, self.bar = "", None
+        self.failure = {"msg": msg, "hint": hint or ""}
+        self.phase = "failed"
+        self.ask_page("fail", fut, msg, [hint] if hint else [], [("Try again", None, None), ("Close", None, None)],
+                      ["retry", "close"], 0, [], [])
+
+    def ev_end(self, end: tuple) -> None:
+        kind = end[0]
+        self.end_step("fail" if kind in ("fail", "error") else None)
+        self.doing, self.bar, self.question, self.pending = "", None, None, None
+        if kind == "done":
+            self.phase = "starting" if end[1] is not None else "nothing"
+            self.doing, self.doing_since = "Starting Mantissa", time.time()
+        elif kind == "stopped":
+            self.phase = "stopped"
+        else:
+            self.phase = "failed"
+            if self.failure is None:
+                self.failure = {"msg": str(end[1]) if kind == "error" else f"the setup ended ({end[1]})", "hint": ""}
+
+    # ---------------------------------------------------------------------------------------- the page's side
+    def state(self) -> dict:
+        steps = []
+        for n, s in sorted(self.steps.items()):
+            if n == 0:
+                continue
+            steps.append({k: s[k] for k in ("n", "title", "state", "t0", "t1", "lines")} |
+                         {"short": STEPS.get(n, s["title"]), "notes": [{"kind": k, "text": t} for k, t in s["notes"]]})
+        known = {s["n"] for s in steps}
+        for n, title in STEPS.items():              # (the steps still to come, as the terminal's tabs show them)
+            if n not in known and n > self.cur:
+                steps.append({"n": n, "title": title, "short": title, "state": "wait", "t0": None, "t1": None,
+                              "lines": 0, "notes": []})
+        steps.sort(key=lambda s: s["n"])
+        return {"rev": self.rev, "now": time.time(), "version": self.version, "model": self.model, "phase": self.phase,
+                "cur": self.cur, "steps": steps, "doing": self.doing, "doing_since": self.doing_since,
+                "bar": {"frac": max(0.0, min(1.0, float(self.bar[0]))), "info": self.bar[1]} if self.bar else None,
+                "last": self.last, "question": self.question, "failure": self.failure,
+                "log": str(self.log_path) if self.log_path else ""}
+
+    def wait(self, rev: int, timeout: float = POLL_S) -> dict:
+        with self.cv:
+            self.cv.wait_for(lambda: self.rev != rev, timeout=timeout)
+            return self.state()
+
+    def lines(self, step: int, start: int) -> dict:
+        with self.cv:
+            s = self.steps.get(step)
+            if s is None:
+                return {"lines": [], "next": 0}
+            out, total = list(s["out"]), s["lines"]
+        first = total - len(out)                        # (the oldest still kept)
+        start = max(start, first)
+        return {"lines": [{"kind": k, "text": t} for k, t in out[start - first:]], "next": total}
+
+    def answer(self, qid: int, value) -> bool:
+        with self.cv:
+            if self.pending is None or self.pending[0] != qid:
+                return False
+            _, fut, values = self.pending
+            if value not in values:
+                return False
+            self.pending, self.question = None, None
+            if value == "retry":
+                self.retry = True
+            self.said = []
+            self.rev += 1
+            self.cv.notify_all()
+        fut.set_result(value)
+        return True
+
+    def stop(self) -> None:
+        """The window was closed: the setup stops (what is finished is kept, and continues next time)."""
+        self.bridge.stop()
+        with self.cv:
+            pending, self.pending, self.question = self.pending, None, None
+            self.phase = "stopped"
+            self.rev += 1
+            self.cv.notify_all()
+        if pending is not None and not pending[1].done():
+            pending[1].set_exception(KeyboardInterrupt())
+
+
+def clock(s: float) -> str:
+    s = int(s)
+    return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+# -------------------------------------------------------------------------------------------- the page's server
+class Handler(BaseHTTPRequestHandler):
+    server_version = "MantissaSetup"
+    board: Board
+    token: str
+    app_token: str
+    port: int
+
+    def log_message(self, *args) -> None:               # (the setup's output is the log, not every request)
+        pass
+
+    def _send(self, code: int, body: bytes, ctype: str = "application/json", cache: bool = False) -> None:
+        try:
+            self._write(code, body, ctype, cache)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass                                        # (the page went away mid-answer: a reload, the window closed)
+
+    def _write(self, code: int, body: bytes, ctype: str, cache: bool) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "max-age=3600" if cache else "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if ctype.startswith("text/html"):
+            self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; "
+                                                        "style-src 'self'; script-src 'self'; frame-ancestors 'none'")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, value, code: int = 200) -> None:
+        self._send(code, json.dumps(value).encode("utf-8"))
+
+    def _host_ok(self) -> bool:
+        return self.headers.get("Host", "") in (f"127.0.0.1:{self.port}", f"localhost:{self.port}")
+
+    def _token_ok(self) -> bool:
+        return hmac.compare_digest(self.headers.get("X-Setup-Token", ""), self.token)
+
+    def do_GET(self) -> None:
+        if not self._host_ok():
+            return self._send(403, b"{}")
+        u = urlparse(self.path)
+        q = {k: v[-1] for k, v in parse_qs(u.query).items()}
+        if u.path == "/health":
+            return self._json({"ok": True, "setup": True})
+        if u.path.startswith("/api/"):
+            if not self._token_ok():
+                return self._json({"error": "token"}, 403)
+            try:
+                if u.path == "/api/state":
+                    return self._json(self.board.wait(int(q.get("rev", "-1"))))
+                if u.path == "/api/out":
+                    return self._json(self.board.lines(int(q.get("step", "0")), int(q.get("from", "0"))))
+            except ValueError:
+                return self._json({"error": "bad request"}, 400)
+            return self._json({"error": "not found"}, 404)
+        f = static(u.path)
+        if f is None:
+            return self._send(404, b"not found", "text/plain")
+        self._send(200, f.read_bytes(), TYPES.get(f.suffix, "application/octet-stream"), cache=f.suffix == ".woff2")
+
+    do_HEAD = do_GET
+
+    def do_POST(self) -> None:
+        if not self._host_ok():
+            return self._json({"error": "host"}, 403)
+        u = urlparse(self.path)
+        try:
+            n = min(int(self.headers.get("Content-Length") or 0), 1 << 16)
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except ValueError:
+            return self._json({"error": "bad request"}, 400)
+        if u.path == "/api/app/quit":                   # (Mantissa.exe: its window was closed)
+            if not (self.app_token and hmac.compare_digest(self.headers.get("X-Mantissa-App", ""), self.app_token)):
+                return self._json({"error": "forbidden"}, 403)
+            if self.board.phase == "starting":          # (the setup is done: the window ends what runs now itself)
+                return self._json({"error": "the setup is over"}, 409)
+            self._json({"ok": True})
+            self.board.stop()
+            return None
+        if not self._token_ok():
+            return self._json({"error": "token"}, 403)
+        if u.path == "/api/answer":
+            try:
+                ok = self.board.answer(int(body.get("id")), body.get("value"))
+            except (TypeError, ValueError):
+                ok = False
+            return self._json({"ok": ok}, 200 if ok else 409)
+        if u.path == "/api/open-log":
+            return self._json({"ok": open_file(self.board.log_path)})
+        return self._json({"error": "not found"}, 404)
+
+
+def static(path: str) -> Path | None:
+    """The page's files: tools/setup_page/, and Mantissa's fonts and icon from serve/web."""
+    if path in ("/", "/index.html"):
+        return PAGE / "index.html"
+    if path == "/icon.png":
+        return WEB / "icon-192.png"
+    name = path.rsplit("/", 1)[-1]
+    if not re.fullmatch(r"[\w.-]+", name) or name.startswith("."):
+        return None
+    for base, prefix in ((PAGE, "/"), (WEB / "fonts", "/fonts/")):
+        if path == prefix + name and (base / name).is_file() and (base / name).suffix in TYPES:
+            return base / name
+    return None
+
+
+def open_file(path: Path | None) -> bool:
+    if path is None or not Path(path).is_file():
+        return False
+    try:
+        if os.name == "nt":
+            os.startfile(str(path))                     # noqa: S606 - the setup's own log, in its default app
+        else:
+            import subprocess
+            subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except OSError:
+        return False
+
+
+def write_note(note_path: str | None, note: dict) -> None:
+    """The window's note (MANTISSA_APP_READY), written whole: a temporary file, then renamed."""
+    if not note_path:
+        return
+    try:
+        tmp = f"{note_path}.{os.getpid()}.tmp"
+        Path(tmp).write_text(json.dumps(note), encoding="utf-8")
+        os.replace(tmp, note_path)
+    except OSError:
+        pass
+
+
+def read_note(note_path: str | None) -> dict:
+    try:
+        return json.loads(Path(note_path).read_text(encoding="utf-8")) if note_path else {}
+    except (OSError, ValueError):
+        return {}
+
+
+class QuietServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address) -> None:
+        """(a connection the page dropped is no error worth a traceback in the setup's output)"""
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+
+class Page:
+    """The page's server, in a thread of its own, for as long as the window may show it."""
+
+    def __init__(self, board: Board, port: int = 0, app_token: str = "", token: str | None = None):
+        self.token = token or secrets.token_urlsafe(24)
+        handler = type("BoundHandler", (Handler,), {"board": board, "token": self.token, "app_token": app_token})
+        self.httpd = QuietServer(("127.0.0.1", port), handler)
+        self.httpd.daemon_threads = True
+        handler.port = self.httpd.server_address[1]
+        self.port = handler.port
+        self.url = f"http://127.0.0.1:{self.port}/?t={self.token}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, name="setup-page", daemon=True)
+
+    def start(self) -> "Page":
+        self.thread.start()
+        return self
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def linger(page: Page, note_path: str | None, longest_s: float = 3 * 3600) -> None:
+    """After the setup: the page keeps saying Mantissa starts until the window shows the server's page (its note names
+    another address) or says why it stopped; then this server ends."""
+    def watch():
+        end = time.time() + longest_s
+        while time.time() < end:
+            note = read_note(note_path)
+            url = str(note.get("url") or "")
+            if (url and not url.startswith(f"http://127.0.0.1:{page.port}/")) or note.get("state") == "failed" or \
+                    not note_path:
+                time.sleep(15)                          # (the window moves on first)
+                break
+            time.sleep(1)
+        page.close()
+    threading.Thread(target=watch, name="setup-page-linger", daemon=True).start()
+
+
+def run(body, version: str, log_path: Path | None, me: str, note_path: str | None = None, app_token: str = "",
+        port: int = 0, on_ready=None):
+    """body() - mantissa.py's set_up - with the window's page in front of it: returns what it returns (the config, or
+    None when the model was not downloaded).  A failure stays on the page until it is read; Try again exits with
+    RETRY_EXIT (Mantissa.exe starts the setup again), Close ends Mantissa.  A stop (the window closed) is a
+    KeyboardInterrupt here.  log_path: the setup's whole output."""
+    import setup as S
+    bridge = Bridge(log_path)
+    board = Board(bridge, version, me, log_path)
+    page = Page(board, port, app_token).start()
+    pump = threading.Thread(target=board.pump, name="setup-board", daemon=True)
+    pump.start()
+    S.UI = bridge
+    S.UI.in_window = True                               # (setup.fail: the page says why, not the window's own splash)
+    ends: queue.SimpleQueue = queue.SimpleQueue()
+
+    def work():
+        try:
+            end = ("done", body())
+        except KeyboardInterrupt:
+            end = ("stopped", None)
+        except SystemExit as e:
+            end = ("fail", bridge.failure or (f"the setup ended (exit {e.code})", None))
+        except BaseException as e:                      # noqa: BLE001 - a bug: raised again below
+            end = ("error", e)
+        bridge.events.put(("end", end))
+        ends.put(end)
+
+    worker = threading.Thread(target=work, name="setup", daemon=True)
+    bridge.thread = worker
+    write_note(note_path, {"state": "setup", "url": page.url, "pid": os.getpid()})
+    print(f"The setup runs in Mantissa's window: {page.url.split('?')[0]}", flush=True)
+    if on_ready:
+        on_ready(page.url)
+    worker.start()
+    try:
+        while True:
+            try:
+                end = ends.get(timeout=0.5)
+                break
+            except queue.Empty:
+                continue
+    except KeyboardInterrupt:
+        board.stop()
+        end = ("stopped", None)
+    bridge.closed = True
+    with board.cv:                                      # (the board has taken the end before anything else happens)
+        board.cv.wait_for(lambda: board.phase != "setup", timeout=5)
+    kind, value = end
+    if kind == "done" and value is None and board.phase == "nothing":
+        kind, value = again_or_close(board)
+    S.UI = None
+    for line in bridge.summary(whole=kind != "done" or value is None):
+        print(line)
+    if log_path:
+        print(f"\n  The setup's whole output: {log_path}", flush=True)
+    bridge.log.close()
+    if kind == "done":
+        linger(page, note_path)
+        return value
+    page.close()
+    if kind == "again":
+        print("  Starting the setup again.", flush=True)
+        raise SystemExit(RETRY_EXIT)
+    if kind == "closed":
+        raise SystemExit(0)
+    if kind == "fail":
+        msg, hint = value
+        print(f"\n  [X]  {msg}" + (f"\n       {hint}" if hint else ""), flush=True)
+        if board.retry:
+            print("  Starting the setup again.", flush=True)
+            raise SystemExit(RETRY_EXIT)
+        raise SystemExit(0)                             # (read and closed on the page: Mantissa ends)
+    if kind == "error":
+        raise value
+    print(f"  Stopped: everything finished so far is kept, and {me} continues where it stopped.", flush=True)
+    raise KeyboardInterrupt
+
+
+def again_or_close(board: Board) -> tuple:
+    """The model was not downloaded (the answer was No): the page says so, and asks whether to set up again."""
+    fut: Future = Future()
+    with board.cv:
+        board.ask_page("nothing", fut, "Nothing was downloaded",
+                       ["Mantissa needs the model's files to run. Set up again when you are ready to download them; "
+                        "everything finished so far is kept."],
+                       [("Set up again", None, None), ("Close", None, None)], ["retry", "close"], 0, [], [])
+        board.rev += 1
+        board.cv.notify_all()
+    try:
+        return ("again", None) if fut.result() == "retry" else ("closed", None)
+    except KeyboardInterrupt:
+        return "stopped", None
+
+
+# -------------------------------------------------------------------------------------------- --demo
+def demo_body(fast: float = 1.0):
+    """A made-up setup with each kind of event (no GPU, nothing installed): the page's look, in a browser."""
+    import setup as S
+
+    def nap(s):
+        time.sleep(s * fast)
+
+    S.model_named("Qwen4-35B-A3B")
+    S.say("v2.0.0 - Qwen4-35B-A3B on your own GPU(s).")
+    S.step(1, "this PC")
+    S.say("  Looking at this PC ...")
+    nap(1.0)
+    S.ok("Python 3.12.10 (C:\\Users\\you\\AppData\\Local\\Programs\\Mantissa\\python)")
+    nap(.4)
+    S.ok("RAM: 31 GB, 16 GB available now - it runs with 32 GB; more RAM keeps more experts close and is faster")
+    nap(.4)
+    S.ok("CPU: Intel(R) Core(TM) Ultra 9 285H (AVX2, 16 threads)")
+    nap(.4)
+    S.ok("GPU 0: NVIDIA GeForce RTX 5070 Laptop GPU, 8.0 GB, compute 12.0, driver 581.15")
+    S.ok("the engine comes compiled for this GPU (sm_120): no CUDA toolkit or compiler needed")
+    S.step(2, "your choices")
+    rows = [("GSQ-RCO-IQ3_XXS  27.1 GB", "recommended for this PC",
+             "11.3 GiB of experts in RAM; IQ1_M-IQ3_S experts chosen layer by layer (GSQ-RCO), BF16 token embedding"),
+            ("UD-IQ3_XXS  28.7 GB", None, "12.6 GiB of experts in RAM; unsloth's dynamic 3-bit"),
+            ("UD-IQ3_S  29.8 GB", None, "13.5 GiB of experts in RAM; unsloth's dynamic 3-bit"),
+            ("UD-Q3_K_XL  30.9 GB", None, "14.5 GiB of experts in RAM; unsloth's dynamic 3-bit, larger"),
+            ("UD-IQ4_XS  32.0 GB", None, "15.5 GiB of experts in RAM; unsloth's dynamic 4-bit"),
+            ("UD-IQ4_NL  33.1 GB", None, "16.5 GiB of experts in RAM; unsloth's dynamic 4-bit"),
+            ("UD-Q4_K_S  34.2 GB", None, "17.5 GiB of experts in RAM; unsloth's dynamic 4-bit, measured the most"),
+            ("UD-Q4_K_M  35.2 GB", None, "18.4 GiB of experts in RAM"),
+            ("UD-Q4_K_XL  36.2 GB", None, "19.3 GiB of experts in RAM; the closest to the full model")]
+    pick = S.UI.choose("Which quant?", ["Qwen4-35B-A3B's GGUFs (ISTA-DASLab's GSQ-RCO, unsloth's): the smaller, the less "
+                                        "RAM its experts take and the faster on a small GPU;", "the larger, the closer "
+                                        "to the full model. This PC: 31 GiB of RAM, 8 GB of VRAM."], rows, 0)
+    S.ok(f"model: Qwen4-35B-A3B {rows[pick][0].split()[0]}")
+    ctx = S.UI.choose("Context?", ["Context length = how much text the model sees at once (the chat, files, tool "
+                                   "output). A longer one takes", "VRAM from the expert cache, so answers get a little "
+                                   "slower:"],
+                      [("16K tokens", None, None), ("32K tokens", None, None), ("64K tokens", "recommended", None),
+                       ("128K tokens", None, None), ("256K tokens", None, None)], 2)
+    S.ok(f"context: {[16384, 32768, 65536, 131072, 262144][ctx]} tokens; its KV cache: 0.7 GB of VRAM")
+    S.step(3, "Python packages")
+    S.say("  Checking the Python packages ...")
+    nap(1.2)
+    S.ok("the Python packages are in place")
+    S.step(4, "the engine")
+    S.ok("prebuilt engine for sm_120: nothing to compile")
+    S.step(5, "the model")
+    S.say("  GSQ-RCO-IQ3_XXS: ISTA-DASLab's GSQ-RCO quant of Qwen4-35B-A3B.")
+    S.say("  Source: https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF; the files' own license applies.")
+    S.say("  The model is 27.1 GB in 2 files; 2 still to download, about 27 GB, into")
+    S.say("    D:\\Mantissa-data\\models\\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS   (412 GB free there)")
+    S.say("  The exact commands (resumable: running them again continues an interrupted download):")
+    S.say("    mkdir D:\\Mantissa-data\\models\\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS")
+    S.say("    curl -L --fail --retry 5 -C - -o D:\\...\\model-00001-of-00002.gguf https://huggingface.co/...")
+    if S.ask("  Download about 27 GB now with these commands? (y/n)", ["y", "n"], "n", False) != "y":
+        S.say("Nothing was downloaded.")
+        return None
+    S.UI.events.put(("run", ["curl", "-o", "model-00001-of-00002.gguf", "https://huggingface.co/..."]))
+    for i in range(0, 101, 2):
+        S.UI.events.put(("status", f" {i:>2} 25.3G  {i:>2} {i * 0.253:.1f}G    0     0  85.1M      0  0:05:00  "
+                                   f"0:00:{i // 2:02d}  0:04:00 88.2M"))
+        nap(.08)
+    S.UI.events.put(("ran", 0))
+    S.ok("model-00001-of-00002.gguf downloaded")
+    S.ok("model-00002-of-00002.gguf downloaded")
+    S.step(6, "the pack")
+    S.say("  Building the pack (the engine's index of the model files) ...")
+    for i in range(1, 41):
+        S.progress(f"layer {i} of 40", i / 40)
+        nap(.05)
+    S.progress(None)
+    S.ok("pack built")
+    S.step(7, "images")
+    S.warn("the vision files are not published for this quant yet: text only for now")
+    S.step(8, "the config")
+    S.ok("mantissa-qwen4-35b.json written")
+    S.say("  the DFlash 2 drafter: Mantissa can measure on this PC whether drafting makes answers faster (10-40 "
+          "minutes, the")
+    S.say("  model loaded twice), or you choose now and skip the measuring.")
+    r = S.ask("  m = measure, y = draft with it, n = no drafting (m/y/n)", ["m", "y", "n"], "m", False)
+    if r == "m":
+        S.step(9, "speed calibration: DFlash 2, the MTP drafter or none")
+        for i in range(1, 6):
+            S.progress(f"round {i} of 5", i / 5)
+            nap(.6)
+        S.progress(None)
+        S.ok("DFlash 2: 61.4 tok/s against 52.0 without: drafting kept")
+    if os.environ.get("MANTISSA_DEMO_FAIL"):
+        S.fail("not enough free space in D:\\Mantissa-data\\models: about 30 GB are needed",
+               "free some space, or put the model on another drive")
+    return Path("mantissa-qwen4-35b.json")
+
+
+def main(argv: list) -> int:
+    if "--demo" not in argv:
+        print(__doc__)
+        return 2
+    import webbrowser
+    port = 8093
+    if "--port" in argv[:-1]:
+        port = int(argv[argv.index("--port") + 1])
+    done = run(lambda: demo_body(float(os.environ.get("MANTISSA_DEMO_PACE", "1"))), "2.0.0", None,
+               "START-MANTISSA.bat", port=port,
+               on_ready=(lambda u: print("demo page:", u, flush=True)) if "--no-browser" in argv else webbrowser.open)
+    print("demo setup ended:", done, flush=True)
+    if done is not None and "--no-browser" not in argv:
+        time.sleep(30)                                  # (the page's last card: Mantissa starts)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
