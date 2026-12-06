@@ -122,6 +122,16 @@ llama.cpp's best decode is its MTP arm on every card (without drafting: 92, 108,
 * **Prompt reading from 16 GB.** The setup gives cards from 16 GB 2,048-token prompt chunks. With `--prefill auto` in the config's `"args"` the same engine read prompts 15–20% faster on every card from 16 GB, and decode stayed the same (16 GB: 5,639 / 6,787 tok/s on the 2.1K / 5.3K prompts against 4,760 / 5,746; 24 GB: 5,623 / 6,845 against 4,890 / 5,852; 96 GB: 6,148 / 8,121 against 5,384 / 6,755). `--prefill 8192` measured the same as `auto`. The setup doesn't choose `auto` there yet.
 * **MTP instead of DFlash 2.** On the same cards the MTP drafter decoded faster on the shortest prompt (171–176 tok/s against 143–159) and slower on code (204–210 against 280–315) and on the 2.1K prompt (190–194 against 223–243), so DFlash 2 stays the default.
 
+**6 GB of VRAM.** On the same machine, with 6 GB less 600 MiB free and a 32K context for every engine, and the RAM cut by another process to what a 32 GB PC (25 GiB free) or a 24 GB PC (17 GiB free) leaves with the system and a browser open. That process's memory can't go to swap, so this is harsher than a real PC; the disk read 2.3 GB/s. Mixed prompts / code / reading 2.1K and 5.3K tokens, in tok/s, against llama.cpp's best arm:
+
+| PC | Mantissa | llama.cpp | Mantissa / llama.cpp |
+|---|---|---|---|
+| 32 GB, UD-IQ4_XS | 110 / 174 / 2,589 and 3,171 | 69 / 101 / 2,357 and 2,926 | 1.59× decode |
+| 24 GB, GSQ-RCO IQ3_XXS (the setup's choice under 10 GB) | 76 / 102 / 3,055 and 2,004 | 57 / 65 / 1,837 and 659 | 1.33× decode, 1.56× code |
+| 24 GB, UD-IQ4_XS (its experts don't fit the RAM) | 12.7 / 13.8 / 37 and 40 | 2.3–3.3 / 1.5–2.0 / 11–39 | 3.8× decode |
+
+On a 24 GB PC take GSQ-RCO IQ3_XXS, as the setup does on a card under 10 GB: UD-IQ4_XS's 16.2 GiB of experts don't fit beside the system, and both engines then read them from the disk. On Colab the engine couldn't read the notebook's cgroup and took half the RAM as free; the 24 GB rows set `MANTISSA_EXPERT_RAM_GB=11` and `--experts-from-gguf on` for UD-IQ4_XS, the choice a 24 GB PC with 17 GiB free makes.
+
 ### When the RAM is short
 
 Measured with UD-Q4_K_S, whose experts take 18 GiB of RAM (UD-IQ4_XS: 16.2 GiB). When the PC can't give the engine that much, it reads them from the GGUF file as needed and decodes at 21–25 tok/s, against about 51 with them all in RAM on the same PC with the user's apps open.
@@ -129,7 +139,7 @@ Measured with UD-Q4_K_S, whose experts take 18 GiB of RAM (UD-IQ4_XS: 16.2 GiB).
 ## Quick start
 
 You need:
-- an NVIDIA GPU from Volta (V100) on, with 6 GB of VRAM or more; 8 GB recommended. On 6 GB the setup picks a 32K context, and decode is about 15-25% slower (measured on the 8 GB card acting as a 6 GB one, UD-Q4_K_S with the MTP drafter: 41-48 tok/s against 54-59). Under 6 GB it doesn't start, and the setup points to Inkling 2 Mini, which runs on 4 GB;
+- an NVIDIA GPU from Volta (V100) on, with 6 GB of VRAM or more; 8 GB recommended. On 6 GB the setup picks a 32K context, and decode is about 15-35% slower than on 8 GB (on the 8 GB card acting as a 6 GB one, UD-Q4_K_S with the MTP drafter: 41-48 tok/s against 54-59; on the cloud GPU, UD-IQ4_XS with DFlash 2: 110 against 161, [6 GB of VRAM](#on-gpus-with-16-gb-or-more)). Under 6 GB it doesn't start, and the setup points to Inkling 2 Mini, which runs on 4 GB;
 - 32 GB of RAM;
 - about 37 GB of disk for the model, its pack, the drafter and the picture encoder, on an NVMe SSD;
 - Linux or Windows 10/11, with the CUDA toolkit (12.8, or 13.x) and a C++ compiler. On Windows that is Visual Studio 2022 Build Tools; [WINDOWS.md](../WINDOWS.md) has the steps.
