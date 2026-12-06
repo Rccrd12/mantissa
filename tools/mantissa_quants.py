@@ -101,13 +101,31 @@ QUANTS: tuple = ()
 # unsloth's UD-Q4_K_S of Qwen4-35B-A3B: the setup ids it is asked for by (the first: the Models page's)
 QWEN4_IDS = ("qwen4-35b", "qwen4-35b-a3b", "qwen4-35b-a3b-ud-q4_k_s", "qwen4-35b-ud-q4_k_s", "qwen4")
 QWEN4 = "qwen4-35b"
-# unsloth's other Q3 and Q4 GGUFs of Qwen4-35B-A3B, smallest first: the setup's key (mantissa.QWEN_UNSLOTH) -> the quant.
-# UD-Q4_K_S keeps its key from before ("qwen4-35b": the installs and configs that name it).
-QWEN4_QUANTS = {"qwen4-35b-iq3_xxs": "UD-IQ3_XXS", "qwen4-35b-iq3_s": "UD-IQ3_S", "qwen4-35b-q3_k_xl": "UD-Q3_K_XL",
+# Qwen4-35B-A3B's GGUFs the setup offers, smallest first: the setup's key (mantissa.QWEN_UNSLOTH) -> the quant.
+# ISTA-DASLab's GSQ-RCO IQ3_XXS first (11.3 GiB of experts; the one recommended on a GPU under 10 GB: as fast as
+# UD-IQ4_XS on the 8 GB laptop with DFlash 2, prompts read 9-15% faster, 4 GB more RAM free), then unsloth's Q3 and Q4.
+# UD-Q4_K_S keeps its key from before ("qwen4-35b": the installs and configs that name it).  Each key's manifest is
+# tools/qwen/download_qwen4_35b_<the key past "qwen4-35b-">.json (qwen4_manifest_name; Lumo reads them by that name).
+QWEN4_GSQ = "qwen4-35b-gsq-iq3_xxs"
+QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
+                "qwen4-35b-iq3_xxs": "UD-IQ3_XXS", "qwen4-35b-iq3_s": "UD-IQ3_S", "qwen4-35b-q3_k_xl": "UD-Q3_K_XL",
                 "qwen4-35b-iq4_xs": "UD-IQ4_XS", "qwen4-35b-iq4_nl": "UD-IQ4_NL", QWEN4: "UD-Q4_K_S",
                 "qwen4-35b-q4_k_m": "UD-Q4_K_M", "qwen4-35b-q4_k_xl": "UD-Q4_K_XL"}
+# who made each quant's files (unsloth unless named here)
+QWEN4_MAKERS = {QWEN4_GSQ: "ISTA-DASLab"}
 # the other files the setup offers, as shown after the model's name
-OTHERS = {("qwen", key): f"unsloth {quant}" for key, quant in QWEN4_QUANTS.items()}
+OTHERS = {("qwen", key): f"{QWEN4_MAKERS.get(key, 'unsloth')} {quant}" for key, quant in QWEN4_QUANTS.items()}
+
+
+def qwen4_maker(key: str) -> str:
+    """Who made a Qwen4 quant's files: "unsloth", "ISTA-DASLab"."""
+    return QWEN4_MAKERS.get(key, "unsloth")
+
+
+def qwen4_manifest_name(key: str) -> str:
+    """A Qwen4 quant's manifest in tools/qwen: download_qwen4_35b.json for UD-Q4_K_S, else
+    download_qwen4_35b_<key past "qwen4-35b-">.json (download_qwen4_35b_iq4_xs.json, download_qwen4_35b_gsq-iq3_xxs.json)."""
+    return "download_qwen4_35b.json" if key == QWEN4 else f"download_qwen4_35b_{key[len('qwen4-35b-'):]}.json"
 
 
 def qwen4_ids(key: str) -> tuple:
@@ -115,7 +133,7 @@ def qwen4_ids(key: str) -> tuple:
     "qwen4-35b-a3b-ud-iq3_xxs", "qwen4-35b-ud-iq3_xxs"); UD-Q4_K_S's are QWEN4_IDS."""
     if key == QWEN4:
         return QWEN4_IDS
-    q = QWEN4_QUANTS[key].lower()                       # "ud-iq3_xxs"
+    q = QWEN4_QUANTS[key].lower()                       # "ud-iq3_xxs", "gsq-rco-iq3_xxs"
     return key, f"qwen4-35b-a3b-{q}", f"qwen4-35b-{q}"
 
 

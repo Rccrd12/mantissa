@@ -14,7 +14,7 @@ Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkli
 
 | Where | Result | Why |
 |---|---|---|
-| **8 GB laptop, decode** | With the setup's defaults (UD-IQ4_XS, DFlash 2): 78–87 tok/s writing code, 57–67 on mixed prompts, against 29–31 for llama.cpp b12966 (its defaults or the best expert offload found) and 34–42 for Unsloth Studio | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. A drafter proposes up to 8 tokens, and the model checks every draft |
+| **8 GB laptop, decode** | With UD-IQ4_XS and DFlash 2: 78–87 tok/s writing code, 57–67 on mixed prompts, against 29–31 for llama.cpp b12966 (its defaults or the best expert offload found) and 34–42 for Unsloth Studio | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. A drafter proposes up to 8 tokens, and the model checks every draft |
 | **8 GB laptop, a 128K context** | With DFlash 2: 50–54 tok/s after a 120K–126K-token prompt, with no out-of-memory. With MTP: 56–62 tok/s near the start of a chat, 48–56 deep into it. A needle at 120K is found | The KV cache is INT8. Past a window kept in VRAM it streams from RAM, and its RAM copy only grows as the conversation does |
 | **8 GB laptop, reading a prompt** | About 900–1,300 tok/s, and about 1,200 at 120K tokens. On a 5,500-token prompt: 1,215 tok/s, against 769 for tuned llama.cpp, about 305 for llama.cpp's defaults and Unsloth Studio, and 242 for Strata | Prompts are read in chunks of 2,048 tokens |
 | **Pictures** | Read by the model's own vision tower. A description took 6.7 s on the laptop | The image encoder borrows VRAM from the expert cache only while it runs, then gives it back |
@@ -26,9 +26,11 @@ Measured so far on one machine, the laptop below. Numbers from other cards are w
 
 All on an HP Omen laptop: RTX 5070 Laptop GPU 8 GB (PCIe Gen5 x8, 45 W), Core Ultra 9 285H, 32 GB of RAM, Windows 11, CUDA 13.5. On this laptop runs vary by 10–20% with the GPU's temperature and what Windows is doing, so the arms of every comparison below ran interleaved.
 
-### The setup's defaults: UD-IQ4_XS and DFlash 2
+### UD-IQ4_XS and DFlash 2
 
-The config the setup writes for an 8 GB card: UD-IQ4_XS, the DFlash 2 drafter (`--dflash2 DIR --spec 8`), a 700 MiB VRAM reserve, INT8 KV, the adaptive tier. Through the server, on a prompt asking for code, thinking off:
+The setup now recommends ISTA-DASLab's GSQ-RCO IQ3_XXS on cards under 10 GB, measured against UD-IQ4_XS in alternated runs: the same decode (58.7 / 67.7 / 69.9 tok/s on 65 / 2.2K / 5.5K-token prompts against 56.3 / 68.4 / 68.1, and 87.6 on code against 84.4), prompts read 9–15% faster, 4 GB more RAM free ([docs/MODELS.md](../MODELS.md#qwen4-35b-a3b)). The numbers below are UD-IQ4_XS's.
+
+The config the setup wrote for an 8 GB card before it: UD-IQ4_XS, the DFlash 2 drafter (`--dflash2 DIR --spec 8`), a 700 MiB VRAM reserve, INT8 KV, the adaptive tier. Through the server, on a prompt asking for code, thinking off:
 
 | Writing code | Decode |
 |---|---:|
@@ -119,7 +121,7 @@ git clone https://github.com/Rccrd12/mantissa && cd mantissa
 The first run takes 20–40 minutes plus the download:
 1. It checks the PC and asks which GPUs and how much context to use.
 2. It builds the engine for your GPU.
-3. It recommends a quant for your card and RAM (UD-IQ4_XS on 8 GB, 32.0 GB in two files), shows the files and downloads them only when you answer `y`, then checks each against its published sha256.
+3. It recommends a quant for your card and RAM (ISTA-DASLab's GSQ-RCO IQ3_XXS on 8 GB, 27.1 GB in two files), shows the files and downloads them only when you answer `y`, then checks each against its published sha256.
 4. It builds the pack, the engine's index of the files plus the MTP drafter.
 5. It offers the picture encoder.
 6. It offers the DFlash 2 drafter (0.8 GB, sha256-checked). `--no-dflash2` skips it, and the MTP drafter is used.
@@ -153,7 +155,7 @@ The model is computed as the GGUF holds it, with no pruning and no requantizing:
 
 * **One machine measured.** Every number above comes from one laptop. Desktop cards, PCIe x16 links, 12–24 GB cards and Linux haven't been benchmarked yet.
 * **32 GB of RAM.** The experts need 18 GiB in RAM to run at full speed. At 128K a 32 GB PC is tight once other apps hold a few GB, so the setup defaults to 64K.
-* **Two quants measured here.** UD-IQ4_XS (the setup's choice on cards under 10 GB) and UD-Q4_K_S. The other six run, with their speeds measured only on a 24 GB L4 ([bench/qwen4-quants.md](../../bench/qwen4-quants.md)).
+* **Three quants measured here.** GSQ-RCO IQ3_XXS (the setup's choice on cards under 10 GB), UD-IQ4_XS and UD-Q4_K_S. The other six run, with their speeds measured only on a 24 GB L4 ([bench/qwen4-quants.md](../../bench/qwen4-quants.md)).
 * **DFlash 2 measured on code.** Prose and other engines haven't been measured with it yet.
 * **The DFlash 2 drafter declares no license** on its model card. The setup shows where it comes from and asks before downloading it; `--no-dflash2` uses only the model's own MTP block.
 * **NVIDIA only.** CUDA from Volta (V100) on; there is no AMD or Apple path.

@@ -21,7 +21,7 @@ Mantissa runs models that don't fit on your GPU from the GGUF files as Unsloth p
 
 [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B): 35B parameters, 3B active, on one 8 GB GPU and 32 GB of RAM.
 
-With the setup's defaults on an RTX 5070 Laptop 8 GB (UD-IQ4_XS, the DFlash 2 drafter), through the server:
+On an RTX 5070 Laptop 8 GB with UD-IQ4_XS and the DFlash 2 drafter, through the server:
 
 | Writing code | Decode |
 |---|---:|
@@ -30,6 +30,8 @@ With the setup's defaults on an RTX 5070 Laptop 8 GB (UD-IQ4_XS, the DFlash 2 dr
 | A 9,400-token answer, temperature 1.0, chat page open | 79 tok/s |
 
 Prompts are read at 900–1,300 tok/s, and still at about 1,200 tok/s at 120K tokens, where it decodes at 50–54 tok/s. Code is where the drafter guesses best: on prose fewer drafts are accepted, and the decode is slower.
+
+On 8 GB the setup now recommends ISTA-DASLab's [GSQ-RCO IQ3_XXS](docs/MODELS.md#qwen4-35b-a3b): the same decode (87.6 tok/s writing code, against 84.4 for UD-IQ4_XS in the same runs), prompts read 9–15% faster, 4 GB more RAM free and a smaller download.
 
 Against other engines on the same laptop, a 64K context, three prompts of 65, 2,200 and 5,500 tokens, 256 greedy tokens each:
 

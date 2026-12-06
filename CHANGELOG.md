@@ -9,6 +9,37 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**The dashboard in the Windows console has no more "?" in boxes.** START-MANTISSA.bat's window, outside Windows
+Terminal, draws each character in its one font, and Consolas has no quadrants, eighth blocks, braille or check mark:
+the throughput's big digits, its sparkline, the logo and the spinner came out as rows of "?". The screen now asks the
+console's font (GDI) which of them it has and, where it lacks them, draws with the half blocks every console font has:
+the digits as wide as before, the logo a column a pixel, the sparkline in three steps, the spinner as `|/-\`. Windows
+Terminal, VS Code's terminal and Linux keep the drawing as it was.
+
+**The sampling presets are each model's own, as its developer publishes them.** Settings › Chat defaults offered
+Precise, Balanced (temperature 0.6) and Creative (min-p 0.05), none of them Qwen4's. Qwen4-35B-A3B now has the two sets
+its card recommends: **Thinking** (temperature 1.0, top-p 0.95, top-k 20, its default) and **No thinking** (thinking Off,
+temperature 0.7, top-p 0.8, top-k 20, presence penalty 1.5), and **Exact** (temperature 0, the same answer every time).
+Inkling 2 Mini has **Recommended** (temperature 1.0, top-p 1.0: Thinking Machines publishes none, these are Unsloth's)
+and Exact. Before the server named the model's defaults (the UI dev page's mock engine names none), the page showed
+0.60 as "the model's default"; now the model's own 1.00.
+
+- **The temperature's box at 0** said "0 · exact", wider than the box: it says 0.00, as the other values do.
+
+**Qwen4 reads long prompts 5-10% faster.** On the streamed prompt path (chunks of 2,048 tokens or more), every expert
+the GPU does not hold used to be copied from RAM into a slot of VRAM and then copied again, on the card, into the group
+of experts MMQ multiplies at once: 2.1 s of a 32K-token prompt's 18 s on the 8 GB laptop. Now it is copied from RAM
+straight to its place in the group, and only the experts already in VRAM are gathered. On an RTX 5070 Laptop with
+UD-IQ4_XS: 16K tokens at 1,856 tok/s instead of 1,712, 32K at 1,904 instead of 1,757, 4K at about 1,430-1,500 instead
+of 1,350. The prompt reads as well as before: over 256 positions of an 8K-token prompt the logits differ from the
+old path's less than the old path's differ from themselves read in chunks of 4,096 instead of 6,144 (mean KL 0.011
+against 0.015, the same top-1 on 96%), with the same next-token loss. `MANTISSA_PREFILL_DIRECT=0` goes back to the
+old path, bit for bit; `MANTISSA_PREFILL_GROUP` (8-64, default 16) sets the experts per group.
+
+- **`--prefill N` on the command line** where N's buffers do not fit beside the expert cache now reads in the largest
+  halved chunk that fits, as the server already did. On 8 GB, `--prefill 8192` fell to chunks of 256 tokens with
+  buffers of its own: 16K tokens at 420-450 tok/s instead of about 1,650.
+
 **The setup finds a model you already have.** Before it downloads Qwen4-35B-A3B (any of its quants), it looks for its files on the PC as
 Lumo looks for Inkling's: Hugging Face's cache (Unsloth Studio's too), LM Studio's models folders, then every drive -
 Downloads, Desktop or any other folder - by the file's name or its exact size, leaving out Windows' and programs'
@@ -57,6 +88,14 @@ UD-Q3_K_XL, UD-IQ4_XS, UD-IQ4_NL, UD-Q4_K_M and UD-Q4_K_XL: 28.7 to 36.2 GB, wit
   and Q8_0 (`embed_supported()`; test: `embed_kquant_parity`). Every other tensor type in these files already had a
   kernel; [bench/qwen4-quants.md](bench/qwen4-quants.md) lists them layer by layer.
 - Only UD-Q4_K_S is measured so far; the others' speeds come next.
+
+**ISTA-DASLab's GSQ-RCO IQ3_XXS of Qwen4-35B-A3B, the setup's choice on 8 GB.** On a GPU under 10 GB the setup now
+recommends it (`qwen4-35b-gsq-iq3_xxs`, first in its menu and on the Models page) instead of UD-IQ4_XS. On the 8 GB laptop
+with DFlash 2 it decodes as fast (58.7-69.9 tok/s on mixed prompts, 87.6 on code, against 56.3-68.4 and 84.4), reads
+prompts 9-15% faster and leaves 4 GB more RAM free: its experts take 11.3 GiB against 16.2, and 3,053 of them fit the
+VRAM cache against 1,780. Its first file is 15.5 GB; the second is unsloth's n-gram table. The engine now reads a BF16
+token embedding, and uploads BF16 `attn_k` / `attn_v` as Q8_0, byte for byte the blocks llama.cpp makes from them
+(`bf16_q8_0_test`). An install already set up keeps its quant ([docs/MODELS.md](docs/MODELS.md#qwen4-35b-a3b)).
 
 **The project is now Mantissa.** Every name with "maya" in it is renamed: `./mantissa.sh` and `START-MANTISSA.bat`
 (`mantissa.py`), the engines `mantissa` (Qwen4) and `mantissa-ik2` (Inkling), the image encoder `mantissa-vision`,

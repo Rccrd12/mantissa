@@ -1006,6 +1006,15 @@ __device__ void dq_q8_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * x->qs[j0 + j]);
 }
 
+// BF16 (30): no blocks, so a "superblock" is 256 values - 8 a thread.  Only a token embedding is BF16 here
+// (ISTA-DASLab's Qwen4 GSQ-RCO GGUFs keep token_embd unquantized); exact, as BF16 is the high half of an FP32.
+template<typename dst_t>
+__device__ void dq_bf16(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const uint16_t* x = (const uint16_t*) vx + ibs * QK_K + 8 * tid;
+    dst_t* y = yy + 8 * tid;
+    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(__uint_as_float((uint32_t) x[j] << 16));
+}
+
 template<typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
@@ -1025,6 +1034,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 13: dq_q5_k(vx, ibs, y, tid); break;
         case 14: dq_q6_k(vx, ibs, y, tid); break;
         case 8: dq_q8_0(vx, ibs, y, tid); break;
+        case 30: dq_bf16(vx, ibs, y, tid); break;   // (embed_supported only)
         default: break;
     }
 }
@@ -1059,7 +1069,7 @@ bool is_iq(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 |
 }  // namespace
 
 bool iq_supported(int t) noexcept { return is_iq(t); }
-bool embed_supported(int t) noexcept { return is_iq(t) || t == 8 || t == 12 || t == 13 || t == 14; }
+bool embed_supported(int t) noexcept { return is_iq(t) || t == 8 || t == 12 || t == 13 || t == 14 || t == 30; }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
@@ -1081,6 +1091,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 10: return (size_t) (n / 256) * sizeof(block_q2_K);   // native_expert_layout's Q2_K rows
         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
+        case 30: return (size_t) n * 2;   // BF16
         default: return 0;
     }
 }

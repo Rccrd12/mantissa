@@ -7070,7 +7070,7 @@ def clean_shared_defaults(d) -> dict:
         elif key == "top_p":
             if not number or not 0 < value <= 1:
                 raise ValueError("top_p: 0 < top_p <= 1")
-        elif key == "min_p":                            # the Chat's Min-p (the Creative preset's 0.05)
+        elif key == "min_p":                            # the Chat's Min-p
             if not number or not 0 <= value < 1:
                 raise ValueError("min_p: 0 <= min_p < 1")
         elif key == "top_k":

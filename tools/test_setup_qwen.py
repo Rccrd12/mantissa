@@ -235,6 +235,7 @@ class Vision(unittest.TestCase):
 NGRAM_SHA = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
 # unsloth's Q3 / Q4 GGUFs of Qwen4-35B-A3B: key -> (quant, shard 1's size, its sha256, experts GiB), from the files'
 # headers and the Hugging Face API at Q4_REV (bench/qwen4-quants.md)
+GSQ = "qwen4-35b-gsq-iq3_xxs"   # ISTA-DASLab's GSQ-RCO IQ3_XXS: tested on its own (test_gsq_rco)
 QUANTS = {
     "qwen4-35b-iq3_xxs": ("UD-IQ3_XXS", 17214963808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb", 13.2),
     "qwen4-35b-iq3_s": ("UD-IQ3_S", 18288935008, "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74", 14.5),
@@ -263,7 +264,7 @@ class Qwen4Quants(unittest.TestCase):
         shutil.rmtree(self.d, ignore_errors=True)
 
     def test_manifests(self):
-        self.assertEqual(mantissa.QWEN_QUANTS, tuple(QUANTS))   # (smallest first: the setup's menu order)
+        self.assertEqual(mantissa.QWEN_QUANTS, (GSQ, *QUANTS))   # (smallest first: the setup's menu order)
         for key, (quant, size, sha, gib) in QUANTS.items():
             m = mantissa.qwen_entry(key)
             s1, s2 = (f"Qwen4-35B-A3B-{quant}-0000{i}-of-00002.gguf" for i in (1, 2))
@@ -292,8 +293,29 @@ class Qwen4Quants(unittest.TestCase):
         """The n-gram shard of any quant is found, by its sha256, under another quant's name in that quant's folder."""
         names = mantissa.qwen_same_file(NGRAM_SHA, "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf")
         self.assertEqual(names[0], "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf")
-        self.assertEqual(len(names), len(QUANTS))
+        # unsloth's eight, and ISTA-DASLab's GSQ-RCO IQ3_XXS, whose shard 2 is unsloth's table under its own name
+        self.assertEqual(len(names), len(QUANTS) + 1)
+        self.assertIn("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", names)
         self.assertEqual(mantissa.qwen_same_file(QUANTS[Q4][2], "x.gguf"), ["x.gguf", Q4_SHARDS[0]])
+
+    def test_gsq_rco(self):
+        """ISTA-DASLab's GSQ-RCO IQ3_XXS: first in the menu (the smallest), its shard 1 from ISTA-DASLab's repo, its
+        shard 2 unsloth's n-gram table, fetched under unsloth's name; its manifest named after its key (Lumo's rule)."""
+        self.assertEqual(mantissa.QWEN_QUANTS[0], GSQ)
+        self.assertEqual(Q.resolve("qwen4-35b-a3b-gsq-rco-iq3_xxs"), ("qwen", GSQ))
+        self.assertEqual(Q.shown("qwen", GSQ), "Qwen4-35B-A3B · ISTA-DASLab GSQ-RCO-IQ3_XXS")
+        self.assertEqual(mantissa.QWEN_UNSLOTH[GSQ][1].name, "download_qwen4_35b_gsq-iq3_xxs.json")
+        m = mantissa.qwen_entry(GSQ)
+        s1, s2 = m["files"]
+        self.assertEqual((m["files"][s1], m["sha256"][s1]),
+                         (15537914144, "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"))
+        self.assertEqual((m["ngram"], m["sha256"][s2], m["experts_gib"]), (s2, NGRAM_SHA, 11.3))
+        self.assertIn("/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/", mantissa.file_url(m, s1))
+        self.assertTrue(mantissa.file_url(m, s2).endswith(
+            "/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/"
+            "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"))
+        self.assertEqual(mantissa.QWEN_UNSLOTH[GSQ][0], "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS")
+        self.assertEqual(mantissa.qwen_vision_model(GSQ)["sha256"], mantissa.qwen_vision_model(Q4)["sha256"])
 
     def test_ngram_shard_linked(self):
         """A second quant's set-up links the n-gram shard from the first one's folder (same size and sha256, another
@@ -320,34 +342,28 @@ class Qwen4Quants(unittest.TestCase):
         self.assertEqual(asked, [[s1]])
 
     def test_recommended(self):
-        """The largest quant whose experts, less the VRAM cache beyond an 8 GB GPU's, leave QWEN4_RAM_HEADROOM_GIB of
-        the RAM, and on a card under 10 GiB none larger than UD-IQ4_XS: 8 GB + 32 GB UD-IQ4_XS, less RAM the smallest,
-        more VRAM larger ones."""
+        """On a card under 10 GiB, ISTA-DASLab's GSQ-RCO IQ3_XXS whatever the RAM; on a larger one the largest quant whose
+        experts, less the VRAM cache beyond an 8 GB GPU's, leave QWEN4_RAM_HEADROOM_GIB of the RAM, else the smallest."""
         rec = mantissa.recommended_qwen_quant
-        self.assertEqual(rec(31.6), "qwen4-35b-iq4_xs")
-        self.assertEqual(rec(31.6, 7.96), "qwen4-35b-iq4_xs")
-        self.assertEqual(rec(23.6), "qwen4-35b-iq3_xxs")
-        self.assertEqual(rec(15.6), "qwen4-35b-iq3_xxs")
-        self.assertEqual(rec(28.0), "qwen4-35b-q3_k_xl")
-        self.assertEqual(rec(63.0), "qwen4-35b-iq4_xs")
+        for ram, vram in ((31.6, 8.0), (31.6, 7.96), (23.6, 8.0), (15.6, 8.0), (28.0, 8.0), (63.0, 8.0), (31.6, 6.0),
+                          (31.6, 4.0)):
+            self.assertEqual(rec(ram, vram), GSQ, (ram, vram))
         self.assertEqual(rec(63.0, 16.0), "qwen4-35b-q4_k_xl")
-        self.assertEqual(rec(31.6, 6.0), "qwen4-35b-iq4_xs")
-        self.assertEqual(rec(31.6, 4.0), "qwen4-35b-q3_k_xl")
         self.assertEqual(rec(31.6, 16.0), "qwen4-35b-q4_k_xl")
-        self.assertEqual(rec(15.6, 16.0), "qwen4-35b-iq3_xxs")
+        self.assertEqual(rec(15.6, 16.0), GSQ)
         self.assertEqual(rec(23.6, 16.0), Q4)
         self.assertEqual(mantissa.qwen4_cache_gib(3.0), 0.0)
 
     def test_choice(self):
         """--qwen-quant wins; --yes takes the recommended one on a first setup and the one set up before otherwise;
-        no RAM reading (an older caller): the one before, else UD-Q4_K_S; 8 GB + 32 GB recommends UD-IQ4_XS."""
+        no RAM reading (an older caller): the one before, else UD-Q4_K_S; 8 GB + 32 GB recommends GSQ-RCO IQ3_XXS."""
         pick = mantissa.choose_qwen_quant
         yes = lambda q=None: type("A", (), {"qwen_quant": q, "yes": True})()   # noqa: E731
         before = {"installer": {"qwen_quant": "qwen4-35b-iq4_xs"}}
         self.assertEqual(pick(yes("qwen4-35b-q4_k_m"), before, 31.6), "qwen4-35b-q4_k_m")
         with patch.object(mantissa, "ask", lambda q, opts, default, y: default):
-            self.assertEqual(pick(yes(), {}, 31.6), "qwen4-35b-iq4_xs")
-            self.assertEqual(pick(yes(), {}, 23.6), "qwen4-35b-iq3_xxs")
+            self.assertEqual(pick(yes(), {}, 31.6), GSQ)
+            self.assertEqual(pick(yes(), {}, 23.6), GSQ)
             self.assertEqual(pick(yes(), {}, 31.6, 16.0), "qwen4-35b-q4_k_xl")
             self.assertEqual(pick(yes(), before, 31.6), "qwen4-35b-iq4_xs")
         self.assertEqual(pick(yes(), before), "qwen4-35b-iq4_xs")
