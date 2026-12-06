@@ -48,7 +48,7 @@ WizardStyle=modern
 CloseApplications=yes
 
 [Messages]
-WelcomeLabel2=This installs Mantissa [ver]: big mixture-of-experts models on your own NVIDIA GPU, with a chat in your browser and an OpenAI-compatible server.%n%nYou need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 8 GB of VRAM or more, the NVIDIA driver 580 or newer, 32 GB of RAM and about 40 GB free on an SSD.%n%nNothing else to install: no CUDA, Visual Studio or Python. The first start downloads the model (after asking).
+WelcomeLabel2=This installs Mantissa [ver]: big mixture-of-experts models on your own NVIDIA GPU, with a chat in your browser and an OpenAI-compatible server.%n%nYou need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 6 GB of VRAM or more (8 GB recommended), the NVIDIA driver 580 or newer, 32 GB of RAM and about 40 GB free on an SSD.%n%nNothing else to install: no CUDA, Visual Studio or Python. The first start finds the model if it is already on the PC, or downloads it (after asking).
 SelectDirBrowseLabel=Mantissa goes into this folder, and the models (about 35 GB) into Mantissa-data beside it. A fast SSD is best. To continue, click Next.
 
 [Tasks]
