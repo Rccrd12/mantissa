@@ -329,15 +329,14 @@ jobs:
           Write-Host "Mantissa.exe --self-test: exit $($win.ExitCode): $said"
           Remove-Item "$d\mantissa-self-test.txt" -ErrorAction SilentlyContinue
           if ($win.ExitCode -ne 0) { throw "Mantissa's window did not show the page (Mantissa.exe --self-test)" }
-          # the app end to end, with the server's mock engine for Mantissa: Mantissa.exe runs START-MANTISSA.bat in a
-          # console, the server writes its note and the window shows its page; only the window's secret stops it, and
-          # closing the window stops the server, then the app
+          # the app end to end, with the server's mock engine for Mantissa (Mantissa.exe --start, as with a checkout's
+          # START-UI-DEV.bat): Mantissa.exe runs the script in a console, the server writes its note and the window shows
+          # its page; only the window's secret stops it, and closing the window stops the server, then the app
           $e2e = "$env:RUNNER_TEMP\app-e2e"
           New-Item -ItemType Directory -Force $e2e | Out-Null
-          Copy-Item "$d\Mantissa.exe" $e2e
           $py = (Resolve-Path "$d\python\python.exe").Path
-          "@echo off`r`n`"$py`" `"$root\serve\server.py`" --engine mock --port 18090`r`nexit /b %errorlevel%`r`n" | Set-Content -Encoding ascii "$e2e\START-MANTISSA.bat"
-          $app = Start-Process "$e2e\Mantissa.exe" -PassThru
+          "@echo off`r`n`"$py`" `"$root\serve\server.py`" --engine mock --port 18090`r`nexit /b %errorlevel%`r`n" | Set-Content -Encoding ascii "$e2e\START-TEST.bat"
+          $app = Start-Process "$d\Mantissa.exe" -PassThru -ArgumentList "--start", "$e2e\START-TEST.bat"
           $note = "$e2e\.mantissa-app-ready.json"
           for ($i = 0; $i -lt 90 -and -not (Test-Path $note); $i++) { Start-Sleep 1 }
           if (-not (Test-Path $note)) { throw "the server Mantissa.exe started never said it listens ($note)" }

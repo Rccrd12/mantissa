@@ -17,6 +17,10 @@
 //! * `Mantissa.exe --self-test <url>`: the window loads <url>, its storage is written and read, and the app ends with 0
 //!   (the release workflow's check that WebView2 shows Mantissa's page).
 //!
+//! * `Mantissa.exe --start <script>`: that script in place of START-MANTISSA.bat, its folder in place of this one (the
+//!   notes, the window's place): a checkout's START-UI-DEV.bat, the app with the mock engine, while the GPU is busy.
+//!   It runs beside an installed Mantissa (no single instance).
+//!
 //! The other arguments go to START-MANTISSA.bat (the Start menu's "Mantissa - set up again" is `Mantissa.exe --setup`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -54,6 +58,7 @@ struct State {
 
 struct App {
     root: PathBuf,
+    start: PathBuf, // START-MANTISSA.bat (or --start's script)
     token: String,
     args: Vec<String>,
     s: Mutex<State>,
@@ -68,16 +73,31 @@ fn app() -> &'static Arc<App> {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let self_test = argv.iter().position(|a| a == "--self-test").map(|i| argv.get(i + 1).cloned().unwrap_or_default());
-    let root = std::env::current_exe()
+    let other = argv.iter().position(|a| a == "--start").and_then(|i| argv.get(i + 1)).map(|p| {
+        let p = PathBuf::from(p);
+        std::path::absolute(&p).unwrap_or(p) // (not canonicalize: cmd.exe takes no \\?\ path)
+    });
+    let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    let args = argv.into_iter().filter(|a| plain_arg(a)).collect();
-    let _ = APP.set(Arc::new(App { root, token: token(), args, s: Mutex::new(State::default()) }));
+    let start = other.clone().unwrap_or_else(|| exe_dir.join("START-MANTISSA.bat"));
+    let root = start.parent().map(Path::to_path_buf).unwrap_or(exe_dir);
+    let mut skip = false;
+    let args = argv
+        .iter()
+        .filter(|a| {
+            let s = skip || *a == "--start" || *a == "--self-test";
+            skip = *a == "--start" || *a == "--self-test";
+            !s && plain_arg(a)
+        })
+        .cloned()
+        .collect();
+    let _ = APP.set(Arc::new(App { root, start, token: token(), args, s: Mutex::new(State::default()) }));
     sys::app_id();
 
     let mut builder = tauri::Builder::default();
-    if self_test.is_none() {
+    if self_test.is_none() && other.is_none() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|h, _argv, _cwd| started_again(h)));
     }
     let test = self_test.clone();
@@ -102,7 +122,7 @@ fn main() {
 
 /// An argument for START-MANTISSA.bat: the Start menu's (--setup ...); nothing cmd.exe would read as its own.
 fn plain_arg(a: &str) -> bool {
-    a != "--self-test" && !a.is_empty() && !a.chars().any(|c| "\"&|<>^%!\r\n".contains(c)) && !a.starts_with("http")
+    !a.is_empty() && !a.chars().any(|c| "\"&|<>^%!\r\n".contains(c)) && !a.starts_with("http")
 }
 
 /// This start's secret for /api/app/quit: only this app stops the server that way.
@@ -298,7 +318,7 @@ fn keep_place(w: &WebviewWindow) {
 fn run_backend(h: AppHandle) {
     loop {
         let a = app();
-        let bat = a.root.join("START-MANTISSA.bat");
+        let bat = a.start.clone();
         let _ = std::fs::remove_file(a.root.join(READY));
         status(&h, "Starting Mantissa…", "", false);
         let spawned = sys::spawn(&bat, &a.args, &a.root, &[
