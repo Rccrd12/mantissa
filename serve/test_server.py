@@ -197,7 +197,9 @@ class MaxTokens(unittest.TestCase):
             status, _, prompt, _ = self.call("openai", max_tokens=1)
             self.assertEqual(status, 200)
             self.assertEqual(self.call("openai", max_tokens=CTX - prompt)[0], 200)
-            self.assertEqual(self.call("openai", max_tokens=CTX - prompt + 1)[0], 400)
+            self.assertEqual(self.engine.last_max_new, CTX - prompt)
+            self.assertEqual(self.call("openai", max_tokens=CTX - prompt + 1)[0], 200)   # (lowered to the room)
+            self.assertEqual(self.engine.last_max_new, CTX - prompt)
 
     def test_unset_budget_is_the_rest_of_the_context(self):
         cases = {"openai": [{"max_tokens": -1}, {"max_tokens": 0}, {}, {"max_tokens": None},
@@ -222,6 +224,56 @@ class MaxTokens(unittest.TestCase):
                 self.assertEqual(s, 200, b)
                 self.assertEqual(self.engine.last_max_new, want)
                 self.assertEqual(ct, want)
+
+    def test_explicit_budget_over_the_context_is_lowered_to_the_room(self):
+        """A max tokens larger than what the prompt leaves is lowered to that room, as llama.cpp does: an agent that
+        asks for the whole context on every request (Lumo asked 122,872 of 131,072 with a 12,399-token prompt) gets
+        its answer, not a 400."""
+        for api in ("openai", "anthropic"):
+            for budget in (CTX, CTX * 4):
+                with self.subTest(api=api, budget=budget):
+                    s, b, pt, ct = self.call(api, max_tokens=budget)
+                    self.assertEqual(s, 200, b)
+                    self.assertEqual(self.engine.last_max_new, CTX - CTX_SLACK - pt)
+        with self.subTest("one over the room"):
+            _, _, pt, _ = self.call("openai", max_tokens=1)
+            s, b, _, _ = self.call("openai", max_tokens=CTX - CTX_SLACK - pt + 1)
+            self.assertEqual(s, 200, b)
+            self.assertEqual(self.engine.last_max_new, CTX - CTX_SLACK - pt)
+
+    def test_explicit_budget_with_no_room_is_rejected(self):
+        """Only a prompt that leaves no room is a 400 - the prompt is never truncated."""
+        _, _, pt0, _ = self.call("openai", max_tokens=1)
+        overhead = pt0 - len("hi")
+        for api in ("openai", "anthropic"):
+            _, _, pa, _ = self.call(api, max_tokens=1)
+            text = "y" * (CTX - CTX_SLACK - overhead - (pa - pt0))
+            with self.subTest(api=api):
+                s, b, _, _ = self.call(api, text=text, max_tokens=100)
+                self.assertEqual(s, 400, b)
+                self.assertIn("no room to answer", b["error"]["message"])
+                self.assertEqual(b["error"]["code"], "context_length_exceeded")      # (#432)
+                self.assertIn(f"maximum context length is {CTX} tokens", b["error"]["message"])
+
+
+class StrictMaxTokens(unittest.TestCase):
+    """"fit_max_tokens": false (--no-fit-max-tokens): an explicit budget that overshoots the context is a 400."""
+
+    @classmethod
+    def setUpClass(cls):
+        tok = ByteTokenizer()
+        cls.engine = RecordingEngine(tok, "</think>\n\n" + ANSWER, max_context=CTX)
+        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), fit_max_tokens=False)
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    post = MaxTokens.post
+    call = MaxTokens.call
 
     def test_explicit_budget_over_the_context_is_rejected(self):
         for api in ("openai", "anthropic"):
@@ -271,7 +323,8 @@ class MaxTokens(unittest.TestCase):
 
 
 class FitMaxTokens(unittest.TestCase):
-    """PR #24: --fit-max-tokens clamps an explicit budget that overshoots the context instead of a 400."""
+    """PR #24: --fit-max-tokens clamps an explicit budget that overshoots the context instead of a 400 (the default
+    since then; the flag still works)."""
 
     @classmethod
     def setUpClass(cls):
