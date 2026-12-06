@@ -9,6 +9,13 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**The dashboard in the Windows console has no more "?" in boxes.** START-MANTISSA.bat's window, outside Windows
+Terminal, draws each character in its one font, and Consolas has no quadrants, eighth blocks, braille or check mark:
+the throughput's big digits, its sparkline, the logo and the spinner came out as rows of "?". The screen now asks the
+console's font (GDI) which of them it has and, where it lacks them, draws with the half blocks every console font has:
+the digits as wide as before, the logo a column a pixel, the sparkline in three steps, the spinner as `|/-\`. Windows
+Terminal, VS Code's terminal and Linux keep the drawing as it was.
+
 **The Models page lists each model once, its quants under it.** Every quant was a row of its own, so Qwen4-35B-A3B
 appeared twice (UD-IQ4_XS and UD-Q4_K_S) beside Inkling 2 Mini. Now Qwen4-35B-A3B and Inkling 2 Mini have a row each,
 with their engine settings and actions as before, and under it a **Quantization** list: the quant the model runs
