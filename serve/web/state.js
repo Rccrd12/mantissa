@@ -11,6 +11,7 @@ export const S = {
   mcp: {servers: [], tools: 0},
   ctxInfo: null,            // GET /api/context
   portInfo: null,           // GET /api/port
+  access: null,             // GET /api/access: Settings > Use on your phone
   thinkBudget: null,        // GET /api/thinking-budget: {budget, supported, saved}
   update: null,             // GET /api/update
   updateWatch: null,        // {to, down}: an update in progress
@@ -58,9 +59,12 @@ export function toast(kind, title, text = "", ms = 3500, action = null) {
   const t = {id: ++toastId, kind, title, text, action};
   S.toasts = [...S.toasts, t].slice(-4);
   emit();
-  setTimeout(() => dismissToast(t.id), ms);
+  if (ms > 0) setTimeout(() => dismissToast(t.id), ms);   // (0: until it is closed)
+  return t.id;
 }
 export function dismissToast(id) { S.toasts = S.toasts.filter((t) => t.id !== id); emit(); }
+// a toast still shown, changed (a download's progress)
+export function changeToast(id, fields) { S.toasts = S.toasts.map((t) => (t.id === id ? {...t, ...fields} : t)); emit(); }
 export async function copyText(text, quiet = false) {
   await writeClipboard(text);
   if (!quiet) toast("success", "Copied to clipboard", "", 1800);

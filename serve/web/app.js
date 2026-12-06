@@ -2,9 +2,9 @@
 // local: the page needs nothing from the network).  The state lives in state.js; the server's side in server.js; the chats
 // in chats.js.
 import {html, render, useEffect, useRef, useState} from "./preact.js";
-import {isPhone} from "./lib.js";
+import {inlineSprite, isPhone} from "./lib.js";
 import {S, applyScheme, applyTheme, closeDialog, emit, useStore} from "./state.js";
-import {loadHealth, loadMcp, loadUpdate, poll, whenHealth} from "./server.js";
+import {announceUpdate, loadHealth, loadMcp, loadUpdate, poll, whenHealth} from "./server.js";
 import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, send, stopAnswer,
         updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";
@@ -109,12 +109,13 @@ addEventListener("hashchange", route);
 const startQuestion = new URLSearchParams(location.search).get("q");   // /?q=... starts a chat (a shortcut)
 if (startQuestion) history.replaceState(null, "", location.pathname + location.hash);
 S.current = newChatObj();
+await inlineSprite();
 render(html`<${App}/>`, document.getElementById("app"));
 route();
 whenHealth(() => updateCtxMeter());
 loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); return loadHealth(); }).then(loadMcp).then(() => {
   loadTurbo();                                     // (the Turbo button: on or off)
-  loadUpdate();                                    // (Settings' dot when a new version is out)
+  loadUpdate().then((u) => announceUpdate(u));      // (Settings' dot, and a note in the corner, when a new version is out)
   resumePending(true);
   if (startQuestion) {
     if (S.current.messages.length) openChat(newChatObj());
