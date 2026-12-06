@@ -9,7 +9,9 @@
 #include <climits>
 #include <cstdlib>
 #include <exception>
+#include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 
@@ -35,10 +37,33 @@ bool hc_native_enabled() {
     }();
     return env_on && g_hc_allowed;
 }
-bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
+// "blk.N.hc_attn_" / "blk.N.hc_ffn_": the group a hyper-connection weight belongs to (its down, up and inject)
+std::string hc_group(const std::string& name) {
+    for (const char* tail : {"down.weight", "up.weight", "inject.weight"})
+        if (name.ends_with(tail)) return name.substr(0, name.size() - std::strlen(tail));
+    return name;
+}
+// The groups whose down, up and inject are all Q8_0 in the GGUF. The fused read takes a group's three in one format,
+// so a group with one matrix in another type (UD-IQ4_XS and UD-IQ3_S ship hc_*_up as Q6_K, which the pack widens to
+// BF16) keeps the BF16 copy for all three, instead of mixing Q8_0 and BF16 and failing at the first request.
+std::set<std::string> hc_q8_groups(const std::vector<std::string>& shards) {
+    std::map<std::string, int> q8;   // group -> how many of its three are Q8_0; -1 once one is not
+    for (const auto& path : shards) {
+        strata::GgufFile gguf(path);
+        for (const auto& tensor : gguf.tensors()) {
+            if (!is_hc_weight(tensor.name)) continue;
+            int& n = q8[hc_group(tensor.name)];
+            if (n >= 0) n = tensor.type == 8 ? n + 1 : -1;   // GGML_TYPE_Q8_0
+        }
+    }
+    std::set<std::string> out;
+    for (const auto& [group, n] : q8) if (n == 3) out.insert(group);
+    return out;
+}
+bool eligible(const strata::TensorInfo& tensor, bool include_ple_key, const std::set<std::string>& hc_ok) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
-    if (is_hc_weight(name)) return hc_native_enabled() && tensor.type == 8;   // GGML_TYPE_Q8_0 only
+    if (is_hc_weight(name)) return hc_native_enabled() && tensor.type == 8 && hc_ok.count(hc_group(name));
     // Match the native PLE kernel: Q2_0, IQ3_XXS and IQ4_XS. Other keys retain the packed BF16 fallback.
     if (name == "blk.1.ple_key.weight")
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23);
@@ -81,11 +106,12 @@ void native_dense_set_hc(bool allowed) { g_hc_allowed = allowed; }
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {
     try {
+        const auto hc_ok = hc_native_enabled() ? hc_q8_groups(shards) : std::set<std::string>{};
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             const int trunk = trunk_layers(gguf);
             for (const auto& tensor : gguf.tensors())
-                if (eligible(tensor, include_ple_key) && !in_mtp_block(tensor, trunk) &&
+                if (eligible(tensor, include_ple_key, hc_ok) && !in_mtp_block(tensor, trunk) &&
                     strata::kernels::native_mmvq_supported(tensor.type) &&
                     tensor.shape.size() == 2)
                     out.insert(tensor.name);
@@ -116,12 +142,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         bool have_architecture = false;
         DevicePtr hc_pool;
         uint64_t hc_total = 0, hc_at = 0;
+        const auto hc_ok = hc_native_enabled() ? hc_q8_groups(shards) : std::set<std::string>{};
         if (hc_native_enabled()) {
             for (const auto& path : shards) {
                 strata::GgufFile gguf(path);
                 const int trunk = trunk_layers(gguf);
                 for (const auto& tensor : gguf.tensors())
-                    if (is_hc_weight(tensor.name) && eligible(tensor, include_ple_key) && !in_mtp_block(tensor, trunk) &&
+                    if (is_hc_weight(tensor.name) && eligible(tensor, include_ple_key, hc_ok) && !in_mtp_block(tensor, trunk) &&
                         tensor.shape.size() == 2 && tensor.shape[0] <= INT_MAX && tensor.shape[1] <= INT_MAX)
                         hc_total += hc_aligned(strata::kernels::native_mmvq_weight_bytes(
                             tensor.type, (int) tensor.shape[0], (int) tensor.shape[1]));
@@ -196,7 +223,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             const int trunk = trunk_layers(gguf);
             for (const auto& tensor : gguf.tensors()) {
-                if (!eligible(tensor, include_ple_key) || in_mtp_block(tensor, trunk)) continue;
+                if (!eligible(tensor, include_ple_key, hc_ok) || in_mtp_block(tensor, trunk)) continue;
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
                 }
