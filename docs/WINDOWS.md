@@ -7,7 +7,7 @@ Back to the [README](../README.md).
 The quickest way: **[Mantissa-Setup.exe](https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe)** from the latest release. It installs Mantissa for your user (into
 `%LOCALAPPDATA%\Programs\Mantissa`, no admin) with Qwen4-35B-A3B's engine and the image encoder already compiled for
 the RTX 20, 30, 40 and 50 series, and a Python of its own: no CUDA toolkit, Visual Studio, Python or Git to install.
-It needs the NVIDIA driver 580 or newer, 8 GB of VRAM or more and 32 GB of RAM.
+It needs the NVIDIA driver 580 or newer, 6 GB of VRAM or more (8 GB recommended) and 32 GB of RAM.
 
 * **Mantissa** in the Start menu runs the same setup and dashboard as `START-MANTISSA.bat` from the source, minus the
   build: the first start checks the PC, asks for the context length, finds the model on the PC or downloads it after

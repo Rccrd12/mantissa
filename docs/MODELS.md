@@ -50,7 +50,7 @@ take the VRAM; the setup stops there and points to Inkling 2 Mini, which runs on
   picture is encoded.
 - **Thinking levels:** none, low, high and xhigh.
 - **Measured** on an RTX 5070 Laptop 8 GB with a Core Ultra 9 285H and 32 GB of RAM: with UD-IQ4_XS and the DFlash 2
-  drafter, 78-87 tok/s writing code; with UD-Q4_K_S and the MTP drafter, 54-62 tok/s decoded (depending on the prompt);
+  drafter, 78-87 tok/s writing code and 57-67 tok/s on mixed prompts; with UD-Q4_K_S and the MTP drafter, 54-62 tok/s;
   prompts read at about 900-1,300 tok/s with either. Against other engines in
   [the Qwen4 guide](models/qwen4-35b-a3b.md#against-other-engines). The other quants are not measured on 8 GB yet.
 
