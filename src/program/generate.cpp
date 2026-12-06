@@ -5429,8 +5429,13 @@ int main(int argc, char** argv) {
             if (o.prefill_auto) {
                 o.prefill_chunk = k > 0 ? chunk : request_chunk(n_batched, 1024);
                 std::fprintf(stderr, "mantissa generate: prompt chunk auto: %lld tokens\n", (long long) o.prefill_chunk);
-            } else if (chunk != o.prefill_chunk) {
-                k = 0;                                 // a fixed chunk that does not fit: its own buffers, as before
+            } else if (chunk != o.prefill_chunk && k > 0) {
+                // a fixed chunk whose buffers do not fit in the lendable slots: the halved chunk that fits, lent, as
+                // serve does.  Before, it took buffers of its own on top of the full cache, and on an 8 GB laptop
+                // `--prefill 8192` fell to 256-token chunks: 16K tokens at 420-450 tok/s instead of ~1,650 at 4096.
+                std::fprintf(stderr, "mantissa generate: prompt chunk %lld -> %lld tokens so its buffers fit in the "
+                                     "expert cache\n", (long long) o.prefill_chunk, (long long) chunk);
+                o.prefill_chunk = chunk;
             }
             const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
             if (k > 0) {   // the lent slots are refilled after the prompt

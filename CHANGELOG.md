@@ -9,6 +9,20 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**Qwen4 reads long prompts 5-10% faster.** On the streamed prompt path (chunks of 2,048 tokens or more), every expert
+the GPU does not hold used to be copied from RAM into a slot of VRAM and then copied again, on the card, into the group
+of experts MMQ multiplies at once: 2.1 s of a 32K-token prompt's 18 s on the 8 GB laptop. Now it is copied from RAM
+straight to its place in the group, and only the experts already in VRAM are gathered. On an RTX 5070 Laptop with
+UD-IQ4_XS: 16K tokens at 1,856 tok/s instead of 1,712, 32K at 1,904 instead of 1,757, 4K at about 1,430-1,500 instead
+of 1,350. The prompt reads as well as before: over 256 positions of an 8K-token prompt the logits differ from the
+old path's less than the old path's differ from themselves read in chunks of 4,096 instead of 6,144 (mean KL 0.011
+against 0.015, the same top-1 on 96%), with the same next-token loss. `MANTISSA_PREFILL_DIRECT=0` goes back to the
+old path, bit for bit; `MANTISSA_PREFILL_GROUP` (8-64, default 16) sets the experts per group.
+
+- **`--prefill N` on the command line** where N's buffers do not fit beside the expert cache now reads in the largest
+  halved chunk that fits, as the server already did. On 8 GB, `--prefill 8192` fell to chunks of 256 tokens with
+  buffers of its own: 16K tokens at 420-450 tok/s instead of about 1,650.
+
 **An answer is written smoothly.** The page repaints an answer every 100-400 ms (it slowed the model down at every frame), so
 its words came in small jumps. Now the text comes at a steady pace, cut after whole words, about a third of a second
 behind the model, and each new word fades in on its own, spread over the time to the next repaint: it reads as a flow, as
