@@ -980,7 +980,7 @@ def qwen_manifest(root: Path, key: str) -> dict:
     quant = mantissa_quants.QWEN4_QUANTS.get(key)
     if not quant:
         return {}
-    name = "download_qwen4_35b.json" if key == mantissa_quants.QWEN4 else f"download_qwen4_35b_{quant[3:].lower()}.json"
+    name = mantissa_quants.qwen4_manifest_name(key)
     m = read(Path(root) / "tools" / "qwen" / name)
     return m if isinstance(m.get("files"), dict) and m.get("ngram") else {}
 

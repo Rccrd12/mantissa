@@ -52,12 +52,13 @@ UD-Q3_K_XL, UD-IQ4_XS, UD-IQ4_NL, UD-Q4_K_M and UD-Q4_K_XL: 28.7 to 36.2 GB, wit
   kernel; [bench/qwen4-quants.md](bench/qwen4-quants.md) lists them layer by layer.
 - Only UD-Q4_K_S is measured so far; the others' speeds come next.
 
-**Experimental: ISTA-DASLab's GSQ-RCO IQ3_XXS of Qwen4-35B-A3B** (`--qwen-quant qwen4-35b-gsq-iq3_xxs`, only when
-named: not in the setup's menu, never recommended). Its experts take 11.3 GiB of RAM against UD-IQ4_XS's 16.2. The
-engine now reads a BF16 token embedding, and uploads BF16 `attn_k` / `attn_v` as Q8_0, byte for byte the blocks
-llama.cpp makes from them (`bf16_q8_0_test`); the second file is unsloth's n-gram table. On the 8 GB laptop with
-DFlash 2 it decodes as fast as UD-IQ4_XS (58.7-69.9 tok/s on mixed prompts, 87.6 on code), reads prompts 9-15% faster
-and leaves 4 GB more RAM free ([docs/MODELS.md](docs/MODELS.md#qwen4-35b-a3b)).
+**ISTA-DASLab's GSQ-RCO IQ3_XXS of Qwen4-35B-A3B, the setup's choice on 8 GB.** On a GPU under 10 GB the setup now
+recommends it (`qwen4-35b-gsq-iq3_xxs`, first in its menu and on the Models page) instead of UD-IQ4_XS. On the 8 GB laptop
+with DFlash 2 it decodes as fast (58.7-69.9 tok/s on mixed prompts, 87.6 on code, against 56.3-68.4 and 84.4), reads
+prompts 9-15% faster and leaves 4 GB more RAM free: its experts take 11.3 GiB against 16.2, and 3,053 of them fit the
+VRAM cache against 1,780. Its first file is 15.5 GB; the second is unsloth's n-gram table. The engine now reads a BF16
+token embedding, and uploads BF16 `attn_k` / `attn_v` as Q8_0, byte for byte the blocks llama.cpp makes from them
+(`bf16_q8_0_test`). An install already set up keeps its quant ([docs/MODELS.md](docs/MODELS.md#qwen4-35b-a3b)).
 
 **The project is now Mantissa.** Every name with "maya" in it is renamed: `./mantissa.sh` and `START-MANTISSA.bat`
 (`mantissa.py`), the engines `mantissa` (Qwen4) and `mantissa-ik2` (Inkling), the image encoder `mantissa-vision`,
