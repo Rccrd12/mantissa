@@ -645,6 +645,34 @@ class PageLogic(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         return json.loads(r.stdout.strip().splitlines()[-1])
 
+    def test_presets_are_each_models_published_sampling(self):
+        # Qwen4: its card's two sets (thinking on, off) and Exact; Inkling: its own (Unsloth's) and Exact; the built-in
+        # defaults before the server names any are the model's own, not another's
+        got = self.node("""
+const out = {};
+st.setFamily("qwen4-35b-a3b"); st.loadPrefs();
+out.qwen = {names: st.PRESET_NAMES, temp: st.DEFAULTS.temperature, now: st.presetOf(st.P)};
+st.savePrefs(st.presetPatch("instant"));
+out.instant = {p: [st.P.temperature, st.P.top_p, st.P.top_k, st.P.presence_penalty, st.P.thinking], now: st.presetOf(st.P)};
+st.savePrefs(st.presetPatch("thinking"));
+out.back = {p: [st.P.temperature, st.P.top_p, st.P.presence_penalty, st.P.thinking], now: st.presetOf(st.P)};
+st.savePrefs({thinking: "xhigh"}); st.savePrefs(st.presetPatch("thinking"));
+out.keeps = st.P.thinking;
+st.savePrefs(st.presetPatch("exact"));
+out.exact = st.presetOf(st.P);
+st.setFamily("inkling-2-mini"); st.loadPrefs();
+out.ink = {names: st.PRESET_NAMES, d: [st.DEFAULTS.temperature, st.DEFAULTS.top_p, st.DEFAULTS.top_k], now: st.presetOf(st.P)};
+console.log(JSON.stringify(out));
+""")
+        self.assertEqual(got["qwen"], {"names": {"thinking": "Thinking", "instant": "No thinking", "exact": "Exact"},
+                                       "temp": 1.0, "now": "thinking"})
+        self.assertEqual(got["instant"], {"p": [0.7, 0.8, 20, 1.5, "none"], "now": "instant"})
+        self.assertEqual(got["back"], {"p": [1.0, 0.95, "", "high"], "now": "thinking"})
+        self.assertEqual(got["keeps"], "xhigh")
+        self.assertEqual(got["exact"], "exact")
+        self.assertEqual(got["ink"], {"names": {"recommended": "Recommended", "exact": "Exact"}, "d": [1.0, 1.0, 0],
+                                      "now": "recommended"})
+
     def test_each_family_keeps_its_own_chat_defaults(self):
         # Qwen4 and Inkling each keep their own chat settings: a temperature set on the one is not the other's
         got = self.node("""

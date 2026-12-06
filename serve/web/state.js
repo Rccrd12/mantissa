@@ -144,7 +144,9 @@ export function setScheme(c) {
 // ------------------------------------------------------------------ the chat settings (each model keeps its own)
 // thinking: each model's own levels (the run config's level wins: loadHealth)
 // (the penalties: blank, none sent - no model has any as a standard; its user may set them)
-export const DEFAULTS = {thinking: "high", temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0, max: "", seed: "", show: true,
+// (the sampling: each model's own as its developer publishes it - SAMPLING_DEFAULTS, set by setFamily - until the
+// server's run config names its own: loadHealth)
+export const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0, max: "", seed: "", show: true,
                          mcp: true, system: "", sys_default: false,
                          repetition_penalty: "", frequency_penalty: "", presence_penalty: ""};
 export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_penalty"];
@@ -152,6 +154,26 @@ export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_p
 // Inkling 2 (its template's effort, 0 to 1): Off, Low 0.2, Medium 0.7, High 0.9 (its default), XHigh 0.99
 const THINK_LEVELS = {qwen4: ["none", "low", "high", "xhigh"], inkling: ["none", "low", "medium", "high", "xhigh"]};
 const THINK_DEFAULT = {qwen4: "high", inkling: "high"};
+// Each model's sampling as its developer publishes it (checked 2026-12-06):
+// - Qwen4-35B-A3B: Qwen/Qwen4-35B-A3B's card ("Best Practices") and generation_config.json - thinking on: temperature
+//   1.0, top_p 0.95, top_k 20, min_p 0, no presence or repetition penalty; thinking off: temperature 0.7, top_p 0.8,
+//   top_k 20, min_p 0, presence_penalty 1.5.  No other set (none for code): only these two.
+// - Inkling 2 Mini: Thinking Machines' card names none (and ships no generation_config.json); Unsloth's guide to it:
+//   temperature 1.0, top_p 1.0, top_k 0 (off), min_p 0 - tools/mantissa_quants.py's MODEL_DEFAULTS, the same.
+const SAMPLING_DEFAULTS = {qwen4: {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0},
+                           inkling: {temperature: 1.0, top_p: 1.0, top_k: 0, min_p: 0}};
+// The presets: those values, by the names of what they are for, and Exact (temperature 0, the same question gives the
+// same answer - no developer's, for a test or a comparison).  A preset sets every value it names; a blank penalty is
+// none sent (presence_penalty: "" takes off one set before).  Qwen's two are for thinking on and off, so they set that
+// too: No thinking the level Off, Thinking ("on") any level but Off - the model's default when it was Off.
+const EXACT = {temperature: 0};
+const FAMILY_PRESETS = {
+  qwen4: {thinking: {...SAMPLING_DEFAULTS.qwen4, presence_penalty: "", thinking: "on"},
+          instant: {temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0, presence_penalty: 1.5, thinking: "none"},
+          exact: EXACT},
+  inkling: {recommended: {...SAMPLING_DEFAULTS.inkling, presence_penalty: ""}, exact: EXACT},
+};
+const NAMES = {thinking: "Thinking", instant: "No thinking", recommended: "Recommended", exact: "Exact"};
 const LEVEL = {none: ["Off", "Answers right away"], low: ["Low", "A short think"], medium: ["Medium", "A moderate think"],
                high: ["High", "Thinks it through"], xhigh: ["XHigh", "Thinks hard"]};
 export const THINK_TITLES = {
@@ -166,11 +188,16 @@ export const THINK_TITLES = {
 export const familyOf = (model = S.health.model) => (/inkling/i.test(model || "") ? "inkling" : "qwen4");
 export let THINKING = THINK_LEVELS.qwen4;
 export let LEVELS = [];
+export let PRESETS = FAMILY_PRESETS.qwen4;        // the running model's presets (live bindings), and their names
+export let PRESET_NAMES = {};
 export function setFamily(model) {
   const f = familyOf(model);
   THINKING = THINK_LEVELS[f];
   LEVELS = THINKING.map((id) => ({id, name: LEVEL[id][0], desc: LEVEL[id][1]}));
   DEFAULTS.thinking = THINK_DEFAULT[f];
+  Object.assign(DEFAULTS, SAMPLING_DEFAULTS[f]);  // (the server's run config, read after this, wins: loadHealth)
+  PRESETS = FAMILY_PRESETS[f];
+  PRESET_NAMES = Object.fromEntries(Object.keys(PRESETS).map((k) => [k, NAMES[k]]));
   return f;
 }
 setFamily("");
@@ -181,15 +208,20 @@ export function thinkPill(level) {
   const n = LEVELS.length, i = Math.max(0, LEVELS.findIndex((l) => l.id === level));
   return {i, n, at: (i * 100) / n, width: 100 / n};
 }
-export const PRESETS = {precise: {temperature: 0}, balanced: {temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0},
-                        creative: {temperature: 1.0, top_p: 0.95, top_k: 0, min_p: 0.05}};
-export const PRESET_NAMES = {precise: "Precise", balanced: "Balanced", creative: "Creative"};
+const same = (p, k, v) => (k === "thinking" ? (v === "on" ? p.thinking !== "none" : p.thinking === v)
+                                           : Math.abs(+(p[k] ?? 0) - +v) < 1e-9);
 export function presetOf(p) {
   const t = +p.temperature;
   for (const [k, v] of Object.entries(PRESETS)) {
-    if (Object.entries(v).every(([kk, vv]) => (kk === "temperature" || t > 0) && Math.abs(+p[kk] - vv) < 1e-9)) return k;
+    if (Object.entries(v).every(([kk, vv]) => (kk === "temperature" || t > 0) && same(p, kk, vv))) return k;
   }
   return null;
+}
+// what picking a preset saves: its values, its thinking level as P's ("on": the one chosen, the model's own after Off)
+export function presetPatch(id) {
+  const v = {...PRESETS[id]};
+  if (v.thinking === "on") v.thinking = P.thinking !== "none" ? P.thinking : DEFAULTS.thinking;
+  return v;
 }
 
 // a level this model does not offer (a chat started on another model, or an older page's Max): the nearest it has -
