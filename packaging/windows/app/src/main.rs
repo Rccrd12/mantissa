@@ -143,7 +143,11 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("Mantissa's window");
-    built.run(|_, _| {});
+    built.run(|_, e| {
+        if let tauri::RunEvent::Exit = e {
+            log("the window's loop ended");
+        }
+    });
 }
 
 /// An argument for START-MANTISSA.bat: the Start menu's (--setup ...); nothing cmd.exe would read as its own.
@@ -407,7 +411,7 @@ fn run_backend(h: AppHandle) {
         }
         if quitting {
             log("Mantissa stopped: the app ends");
-            h.exit(0);
+            end(&h);
             return;
         }
         match rc {
@@ -416,7 +420,7 @@ fn run_backend(h: AppHandle) {
                 front(&h);
                 status(&h, "Updating Mantissa…", "The new version installs by itself and opens in a minute or two.", false);
                 std::thread::sleep(Duration::from_secs(3));
-                h.exit(0); // (the installer waits for every program of this folder to end, this one too)
+                end(&h); // (the installer waits for every program of this folder to end, this one too)
                 return;
             }
             BUSY_EXIT => {
@@ -426,11 +430,21 @@ fn run_backend(h: AppHandle) {
                 continue;
             }
             _ => {
-                h.exit(0); // (the console closed, or Mantissa stopped: a failure was shown there, and waited for a key)
+                end(&h); // (the console closed, or Mantissa stopped: a failure was shown there, and waited for a key)
                 return;
             }
         }
     }
+}
+
+/// The app's end, Mantissa having ended.  Tauri's exit, and the process's own a moment later: the end asked from
+/// this thread, with the window hidden, did not always reach the window's loop (the workflow's end-to-end test waited
+/// for it in vain, now and then), and nothing is left to save by then.
+fn end(h: &AppHandle) {
+    h.exit(0);
+    std::thread::sleep(Duration::from_secs(3));
+    log("the window's loop did not end: the app ends anyway");
+    std::process::exit(0);
 }
 
 /// The window's close: the server asked to stop (its request in progress answers, the engine ends); before the server
