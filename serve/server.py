@@ -741,6 +741,10 @@ def _stall_seconds() -> float:
 
 
 ENGINE_STALL_S = _stall_seconds()
+# Service.warm_up: the short answer an engine gives once it has loaded, before the first request (as --bench's own
+# warm-up), long enough for the decode windows of every size the drafter asks for to come up
+WARM_UP_QUESTION = "Say hello in five languages."
+WARM_UP_TOKENS = 48
 # A request whose OWN lines stop (T / PP / DONE / ERR for its rid) is not slow, it is lost: the engine is working on
 # other requests, so the engine-wide stall check above never fires, and this one waited for a line that no longer came
 # while it held its place in the FIFO - four of those under --parallel and every request behind them waited for ever
@@ -2042,6 +2046,39 @@ def child_env(cfg: dict) -> dict:
     return env
 
 
+def learned_experts_path(config_path: str | os.PathLike) -> Path:
+    """Where a run config's engine keeps the experts this PC's conversations use, from one start to the next: beside the
+    config (`qwen4-....json` -> `qwen4-....experts-learned.bin`)."""
+    return Path(str(Path(config_path).with_suffix("")) + ".experts-learned.bin")
+
+
+def learned_experts_env(cfg: dict, config_path: str | os.PathLike | None, env: dict | None = None) -> dict:
+    """The engine variables that make the next start's expert cache begin where this one ended (the experts the
+    conversations used, learned_experts_path), unless the config or the environment already says where:
+    - Qwen4 (`mantissa`): MANTISSA_EXPERT_PROFILE_LEARNED - the engine starts from that profile when it is there and fits
+      the model (else the pack's expert-profile.bin), and writes what its adaptive VRAM tier learned there after
+      requests and at QUIT;
+    - Inkling (`mantissa-ik2`): IK2_WARM and IK2_WARM_SAVE on the same file - the cache filled at load with the experts
+      the prompts picked most (it starts empty otherwise), their counts written there after requests and at QUIT.
+    Engines without the feature ignore the variables.  MANTISSA_LEARNED_EXPERTS=0 (environment or config "env"): off,
+    every start from the pack's profile (Qwen4) or an empty cache (Inkling)."""
+    if not config_path:
+        return {}
+    have = {**os.environ, **(env or {}), **{str(k): str(v) for k, v in (cfg.get("env") or {}).items()}}
+    if str(mantissa_names.lookup(have, "MANTISSA_LEARNED_EXPERTS", "1")).strip().lower() in ("0", "off", "no", "false"):
+        return {}
+    path = str(learned_experts_path(config_path))
+    if models.family(cfg) == "ik2":
+        if have.get("IK2_WARM") or have.get("IK2_WARM_SAVE"):   # (a profile of one's own, or saving set by hand)
+            return {}
+        return {"IK2_WARM": path, "IK2_WARM_SAVE": path}
+    args = [str(x) for x in cfg.get("args") or []]
+    if "--expert-profile" not in args or "--expert-profile-learned" in args or \
+            mantissa_names.lookup(have, "MANTISSA_EXPERT_PROFILE_LEARNED"):
+        return {}                                       # (no profile to start from: the cache fills on first use)
+    return {"MANTISSA_EXPERT_PROFILE_LEARNED": path}
+
+
 class ByteTokenizer:
     """Tiny stand-in tokenizer for tests without the pack: one id per UTF-8 byte, specials as ids >= 256."""
     SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
@@ -2519,6 +2556,35 @@ class Service:
                     req["output_config"] = {"effort": effort}
         return req
 
+    def warm_up(self) -> bool:
+        """One short answer before the first request (WARM_UP_QUESTION, thinking off, the run's sampling): an engine
+        that has just loaded pays, on its first request, for the CUDA kernels loaded on first use (Qwen4 runs with
+        --cuda-loading lazy), the decode windows' CUDA graphs captured the first time each window size comes up and the
+        sampler's first run - Qwen4's first 256-token answer measured 50-53 tok/s against 54-55 once warm.  Paid here,
+        while the model is still loading, the user's first answer starts warm.  The answer is thrown away and counts
+        nowhere (not in the Monitor's requests, the savings or the transcript).  MANTISSA_WARMUP=0: off.  False when
+        it did not run or failed (the server goes on either way)."""
+        if os.environ.get("MANTISSA_WARMUP", "1").strip().lower() in ("0", "off", "no", "false"):
+            return False
+        if not isinstance(self.engine, StrataEngine):
+            return False
+        t0 = time.time()
+        try:
+            ids, _, _ = self.prepare([{"role": "user", "content": WARM_UP_QUESTION}], None,
+                                     {"enable_thinking": False}, guard=False)
+            sampling = {k: v for k, v in {**self.sampling_defaults, **self.shared}.items()
+                        if k in ("temperature", "top_p", "top_k", "min_p")}
+            n = 0
+            for t in self.engine.generate(ids, WARM_UP_TOKENS, sampling, threading.Event()):
+                if t is not None:
+                    n += 1
+        except Exception as e:  # noqa: BLE001 - a warm-up that failed is only a slower first answer
+            print(f"[mantissa] warm-up skipped: {type(e).__name__}: {e}", flush=True)
+            return False
+        print(f"[mantissa] warm-up: one short answer ({len(ids)} + {n} tokens in {time.time() - t0:.1f} s), so the "
+              "first one starts at full speed", flush=True)
+        return True
+
     def close_for_restart(self):
         """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
         for part in (self.response_jobs, self.engine, self.vision, self.mcp):
@@ -2664,6 +2730,7 @@ class Service:
             self.engine.stop()
             self.engine.set_context(n)
             self.engine.restart()
+            self.warm_up()                               # (the page waits for the reload; no request does)
         else:                                            # the mock engine: nothing to start
             time.sleep(float(os.environ.get("MANTISSA_MOCK_RELOAD_S", "2")))
             self.engine.max_context = n
@@ -7519,6 +7586,11 @@ def main() -> int:
             ap.error("--engine mantissa needs --config")
         vision = None
         env = child_env(cfg)
+        learned = learned_experts_env(cfg, a.config, env)   # (the cache starts where the last run's ended)
+        if learned:
+            env.update(learned)
+            print("[mantissa] expert cache: starts from the experts the last runs used "
+                  f"({learned_experts_path(a.config).name}, MANTISSA_LEARNED_EXPERTS=0: off)", flush=True)
         sampling_defaults = sampling_defaults_from_config(cfg)
         if "sampling" not in cfg:                       # (a config without them: the model's own, not none)
             sampling_defaults = mantissa_quants.model_defaults(cfg)[0]
@@ -7653,6 +7725,7 @@ def main() -> int:
               f"chat: {', '.join(hub.servers)}", flush=True)
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
+    svc.warm_up()                                       # (before the port opens: the first answer starts warm)
     httpd = serve(svc, host=a.host, port=a.port)
     svc.start_idle_unload()
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host

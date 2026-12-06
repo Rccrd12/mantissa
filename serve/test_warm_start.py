@@ -1,0 +1,132 @@
+"""A warm start: the short answer the server has the engine give before the first request (Service.warm_up), and the
+variables that make the engine's expert cache start where the last run's ended (learned_experts_env)."""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import unittest.mock
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from serve.frontend import ChatTemplate  # noqa: E402
+from serve.server import (WARM_UP_TOKENS, ByteTokenizer, MockEngine, Service, StrataEngine,  # noqa: E402
+                          learned_experts_env, learned_experts_path)
+from serve.test_multi import script_exe  # noqa: E402
+
+# an engine that writes each GEN line it reads to the file named by its last argument (StrataEngine adds --serve first), then answers two tokens
+ENGINE = r'''
+import sys
+log = open(sys.argv[-1], "a", encoding="utf-8")
+print("READY 4096 stop", flush=True)
+for line in sys.stdin:
+    if line.startswith("QUIT"):
+        break
+    if not line.startswith("GEN"):
+        continue
+    log.write(line)
+    log.flush()
+    print("T 66", "T 67", "DONE 2 3 1.0 1.0 stop 0 0 0 0 0", sep="\n", flush=True)
+'''
+
+
+class WarmUp(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        exe = d / "engine.py"
+        exe.write_text(f"#!{sys.executable}\n" + ENGINE, encoding="utf-8")
+        exe.chmod(0o755)
+        self.log = d / "gen.log"
+        self.eng = StrataEngine(script_exe(exe), [str(self.log)])
+        tok = ByteTokenizer()
+        self.svc = Service(self.eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"),
+                           sampling_defaults={"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5})
+
+    def tearDown(self):
+        self.eng.proc.kill()
+        self.eng.proc.wait()
+        self.tmp.cleanup()
+
+    def lines(self):
+        return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+
+    def test_one_short_answer_with_the_run_sampling(self):
+        with unittest.mock.patch.dict(os.environ, {"MANTISSA_WARMUP": "1"}):
+            self.assertTrue(self.svc.warm_up())
+        [line] = self.lines()
+        self.assertTrue(line.startswith(f"GEN {WARM_UP_TOKENS} "), line)
+        self.assertIn("temperature=0.7", line)                # (the sampled path, as the first real answer's)
+        self.assertIn("top_k=20", line)
+        # nothing counted as a request: the Monitor, the savings and the history start at zero
+        self.assertEqual(self.svc.totals["requests"], 0)
+        self.assertEqual(len(self.svc.history), 0)
+        # and the engine answers the next request as before
+        self.assertEqual([t for t in self.eng.generate([1, 2], 4, {}, threading.Event()) if t is not None], [66, 67])
+
+    def test_off(self):
+        with unittest.mock.patch.dict(os.environ, {"MANTISSA_WARMUP": "0"}):
+            self.assertFalse(self.svc.warm_up())
+        self.assertEqual(self.lines(), [])
+
+    def test_a_failure_is_only_a_slower_first_answer(self):
+        self.eng.proc.kill()
+        self.eng.proc.wait()
+        with unittest.mock.patch.dict(os.environ, {"MANTISSA_WARMUP": "1"}):
+            self.assertFalse(self.svc.warm_up())              # (no exception: the server goes on)
+
+    def test_not_for_the_mock_engine(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.assertFalse(svc.warm_up())
+
+
+class LearnedExperts(unittest.TestCase):
+    QWEN = {"exe": "build/mantissa", "args": ["--pack", "p", "--expert-profile", "p/expert-profile.bin"]}
+    IK2 = {"exe": "build/mantissa-ik2", "args": ["--model", "m.gguf"]}
+
+    def env(self, cfg, config="/x/configs/qwen4-iq4.json", **extra):
+        with unittest.mock.patch.dict(os.environ, {}, clear=False):
+            for k in ("MANTISSA_LEARNED_EXPERTS", "STRATA_LEARNED_EXPERTS", "MAYA_LEARNED_EXPERTS", "IK2_WARM",
+                      "IK2_WARM_SAVE", "MANTISSA_EXPERT_PROFILE_LEARNED"):
+                os.environ.pop(k, None)
+            os.environ.update(extra)
+            return learned_experts_env(cfg, config)
+
+    def test_path_beside_the_config(self):
+        self.assertEqual(learned_experts_path("/x/configs/qwen4-iq4.json"),
+                         Path("/x/configs/qwen4-iq4.experts-learned.bin"))
+
+    def test_qwen(self):
+        self.assertEqual(self.env(self.QWEN),
+                         {"MANTISSA_EXPERT_PROFILE_LEARNED": str(Path("/x/configs/qwen4-iq4.experts-learned.bin"))})
+
+    def test_qwen_without_a_profile(self):
+        self.assertEqual(self.env({"exe": "build/mantissa", "args": ["--pack", "p"]}), {})
+
+    def test_qwen_set_by_hand(self):
+        cfg = dict(self.QWEN, args=self.QWEN["args"] + ["--expert-profile-learned", "mine.bin"])
+        self.assertEqual(self.env(cfg), {})
+        self.assertEqual(self.env(dict(self.QWEN, env={"MANTISSA_EXPERT_PROFILE_LEARNED": "mine.bin"})), {})
+
+    def test_inkling(self):
+        p = str(Path("/x/configs/inkling.experts-learned.bin"))
+        self.assertEqual(self.env(self.IK2, "/x/configs/inkling.json"), {"IK2_WARM": p, "IK2_WARM_SAVE": p})
+
+    def test_inkling_profile_of_ones_own(self):
+        self.assertEqual(self.env(dict(self.IK2, env={"IK2_WARM": "picks.bin"}), "/x/inkling.json"), {})
+        self.assertEqual(self.env(self.IK2, "/x/inkling.json", IK2_WARM="picks.bin"), {})
+
+    def test_off(self):
+        self.assertEqual(self.env(self.QWEN, MANTISSA_LEARNED_EXPERTS="0"), {})
+        self.assertEqual(self.env(dict(self.IK2, env={"STRATA_LEARNED_EXPERTS": "off"}), "/x/inkling.json"), {})
+
+    def test_no_config(self):
+        self.assertEqual(self.env(self.QWEN, None), {})
+
+
+if __name__ == "__main__":
+    unittest.main()

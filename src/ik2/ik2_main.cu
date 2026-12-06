@@ -2048,6 +2048,56 @@ void use_dev(int d) {
     g_s = g_dev[d].s, g_cs = g_dev[d].cs, g_ev = g_dev[d].ev, g_blas = g_dev[d].blas;
 }
 
+// IK2_WARM_SAVE=FILE (the server sets it, with IK2_WARM, on the same file beside the run's config): how often the prompts
+// picked each expert - the counts the prefetch keeps (W.use, every GPU's summed; seeded from IK2_WARM's file at load,
+// so the file carries the earlier runs too, at a weight of 100k picks a layer) - written in IK2_WARM's format after a
+// request (at most once every IK2_WARM_SAVE_S seconds, 30 by default: ~1 MB, a few ms between requests) and when the
+// engine ends, so the next start fills its expert cache with them instead of starting empty.  Written to FILE.tmp and
+// moved over FILE, so a start never reads half a file.
+bool g_warm_dirty = false;
+double g_warm_saved_at = 0;
+void warm_save(bool force) {
+    const char* f = getenv("IK2_WARM_SAVE");
+    if (!f || !*f || !g_warm_dirty || g_dev.empty()) return;
+    static const double every = getenv("IK2_WARM_SAVE_S") ? std::max(0.0, std::atof(getenv("IK2_WARM_SAVE_S"))) : 30.0;
+    if (g_warm_saved_at == 0) g_warm_saved_at = now();   // (the clock starts at the first request: the server's
+                                                          //  warm-up answer alone is not worth a file)
+    if (!force && now() - g_warm_saved_at < every) return;
+    const double t0 = now();
+    g_warm_dirty = false;
+    g_warm_saved_at = t0;
+    const size_t n_layer = g_dev[0].W.use_tot.size();
+    if (n_layer == 0 || g_dev[0].W.use.size() % n_layer) return;   // (no prompt read yet: nothing counted)
+    const size_t n = g_dev[0].W.use.size();
+    std::vector<uint64_t> cnt(n, 0);
+    uint64_t total = 0;
+    for (const DevCtx& D : g_dev)
+        if (D.W.use.size() == n)
+            for (size_t i = 0; i < n; ++i) cnt[i] += D.W.use[i], total += D.W.use[i];
+    if (total == 0) return;
+    const std::string tmp = std::string(f) + ".tmp";
+    FILE* o = std::fopen(tmp.c_str(), "wb");
+    if (!o) {
+        std::fprintf(stderr, "warm: the picks were not saved: cannot create %s\n", tmp.c_str());
+        return;
+    }
+    const int32_t hdr[2] = {(int32_t) n_layer, (int32_t) (n / n_layer)};
+    bool ok = std::fwrite(hdr, 4, 2, o) == 2 && std::fwrite(cnt.data(), 8, n, o) == n;
+    ok = std::fclose(o) == 0 && ok;
+#ifdef _WIN32
+    ok = ok && MoveFileExA(tmp.c_str(), f, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    ok = ok && std::rename(tmp.c_str(), f) == 0;
+#endif
+    if (!ok) {
+        std::remove(tmp.c_str());
+        std::fprintf(stderr, "warm: the picks were not saved: cannot write %s\n", f);
+        return;
+    }
+    std::fprintf(stderr, "warm: the experts this run picked saved for the next start (%s, %.0f ms)\n", f,
+                 (now() - t0) * 1e3);
+}
+
 // (kCand: sampling's candidates - the resident token path finds the largest logits on the device, g_cand; any other
 // path gives the logits as kLogits does and leaves g_cand.n at -1)
 enum class OutMode { kNone, kArgmax, kLogits, kCand };
@@ -8287,6 +8337,8 @@ int main(int argc, char** argv) {
             std::printf("DONE %d %d %zu %.1f %.1f %s 0 0 %d\n", r.rid, r.n_out, r.ids.size(), p_ms, d_ms, r.reason,
                         r.cached);
             std::fflush(stdout);
+            g_warm_dirty = true;
+            warm_save(false);
             if (r.slot >= 0) {
                 if (r.prefilling) reset_slot(r.slot);
                 slots[r.slot].busy = false;
@@ -8830,6 +8882,7 @@ int main(int argc, char** argv) {
                 g_cancel = 0;
             }
         }
+        warm_save(true);   // (QUIT, or the end of the input)
         std::fflush(stdout);
         std::_Exit(0);   // (QUIT in --parallel: out at once - the OS frees the pinned runs and the driver's state; a full
                          //  teardown took >30 s - from the original Maya)
@@ -9638,7 +9691,10 @@ int main(int argc, char** argv) {
                 std::printf("@END %s %zu %d %.3f %.3f\n", reason, ids.size(), cached, t1 - t0, now() - t1);
             std::fflush(stdout);
             busy = false;
+            g_warm_dirty = true;
+            warm_save(false);
         }
+        warm_save(true);   // (QUIT, or the end of the input)
         std::fflush(stdout);
         std::_Exit(0);   // (QUIT / end of input: out at once - the OS frees the pinned runs and the driver's state; a full
                          //  teardown took >30 s - from the original Maya)

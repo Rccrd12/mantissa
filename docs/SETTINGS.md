@@ -25,6 +25,7 @@ What the setup writes into the config's `"args"`, and why:
 | `--expert-cache auto` | auto | the experts kept in VRAM: the free VRAM less the reserve. The rest are computed on the CPU from RAM (on the 8 GB laptop that decoded 69-70 tok/s against 65 when a share went over PCIe; `--pcie-frac N` sends one) |
 | `--vram-reserve-mib N` | 900 up to 6 GB, else 1200 | the VRAM left free beside the expert cache. On an 8 GB laptop 1200 decodes like 700, and a 128K prompt once ran the card out of memory with 700. On a 6 GB card 900 leaves ~160 more experts in VRAM (not measured yet). A new setup keeps a value set by hand, not the 1200 earlier setups wrote |
 | `--expert-profile P` | the pack's `expert-profile.bin` | which experts start in VRAM; `tools/make_profile.py` writes one from your own routing traces (`--dump-routing`) |
+| `--expert-profile-learned P` | the server sets it (`MANTISSA_EXPERT_PROFILE_LEARNED`): `<config>.experts-learned.bin` beside the run's config | the VRAM tier starts from P instead of `--expert-profile` when P is there and fits the model, and the engine writes what its adaptive tier learned there (the experts in VRAM first, then by the routing it counted) after requests, at most every 30 s, and when it ends: a start begins with the experts this PC's conversations use, not the pack's general profile. `MANTISSA_LEARNED_EXPERTS=0`: off |
 | `--adapt-every 1 --adapt-swaps 24` | on | the adaptive tier moves the experts a conversation uses most into VRAM, a few at a time every round |
 | `--spec 2`, `--mtp DIR` | on | the model's own MTP block drafts tokens in windows of 2 (its 256 experts in 2-bit Q2_0); every draft is checked by the model, so the answer is the same with or without it |
 | `--prefill auto` | `auto` up to 12 GB; 2048 from 16 GB | `auto`: prompts read in the largest chunk the expert cache can lend its buffers (8192 down to 256; 4096 on 8 GB), so a small card's first prompt does not run out of memory; on 8 GB an 8192-token prompt read 27-31% faster than in chunks of 2048, the same decode. A number: chunks of that many tokens |
@@ -73,7 +74,8 @@ Engine flags: `--max-context N` (262144), `--parallel N` (1: up to 8 concurrent 
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `IK2_KV` | `f16` | `fp8`: the KV cache in FP8 E4M3, half the bytes (the full layers' 32 KB a token -> 16 KB); against the reference it changed 5 of 48 top-1 tokens where FP16 changed none (docs/INKLING2.md 6.1) |
-| `IK2_WARM` | off | a profile of how often each expert is picked (written by `IK2_POP_OUT=FILE` over some prompts): the cache filled with the most picked at load, and the prompts' prefetch seeded with the counts. The first requests then do not start from an empty cache (a 600-token first request 7.0 -> 4.2 s on an H200) |
+| `IK2_WARM` | the server sets it to `<config>.experts-learned.bin` | a profile of how often each expert is picked (written by `IK2_POP_OUT=FILE` over some prompts, or by `IK2_WARM_SAVE`): the cache filled with the most picked at load, and the prompts' prefetch seeded with the counts. The first requests then do not start from an empty cache (a 600-token first request 7.0 -> 4.2 s on an H200) |
+| `IK2_WARM_SAVE` | the server sets it, on the same file as `IK2_WARM` | the counts the prompts' prefetch keeps (seeded from `IK2_WARM`'s file, so earlier runs count too) written in `IK2_WARM`'s format after requests (at most every `IK2_WARM_SAVE_S` seconds, 30) and when the engine ends: each start fills its cache with the experts this PC's prompts pick most instead of starting empty. Unlike `IK2_POP_OUT` it keeps the fast paths. `MANTISSA_LEARNED_EXPERTS=0` (or an `IK2_WARM` of your own): the server sets neither |
 | `IK2_EP` | off | `1` with `--gpus 2`: expert parallel - each layer's experts dealt to both GPUs by how often they are picked, each GPU its own cache and link; attention and the KV cache on GPU 0. Decode 22 -> 42 tok/s on two RTX PRO 6000s. Off, `--gpus 2` splits the layers |
 | `IK2_EP_SPLIT` | `0.55` | GPU 1's share of the picks under `IK2_EP` (GPU 0 also holds the dense weights and the cache of the KV) |
 | `IK2_TP` | off | `1` with `--gpus 2`: the experts tensor parallel instead (each GPU half of every expert): decode 42.8 vs EP's 41.3 tok/s, prompts slower |
@@ -124,6 +126,21 @@ Engine flags: `--max-context N` (262144), `--parallel N` (1: up to 8 concurrent 
 | `IK2_DENSE` | FP16; `q8` when every expert stays in VRAM | `q8`: the dense weights kept as the GGUF's Q8_0 blocks (half an FP16 copy's bytes), a token's products straight over them, planar (`mv_q8p`); a prompt chunk decodes a matrix to FP16 for its GEMM. `f16`: the FP16 copy |
 | `IK2_PROF`, `IK2_STATS` | off | each request's time by phase; where its experts came from (cached, prefetched, copied on a miss, the CPU) |
 | `IK2_TRACE`, `IK2_POP_OUT`, `IK2_FORCE`, `IK2_LOGITS_OUT`, `IK2_MARGIN`, `IK2_VERIFY_CHECK`, `IK2_UP_MS`, `IK2_ALLOC_THREADS` | off | measurement: every layer's picks to a file; the pick counts (for `IK2_WARM`); fixed tokens fed (`--tokens` runs: two builds compared on the same text, and how often each one's pick agrees); every generated token's logits to a file (with `IK2_FORCE`: two builds' logits over the same tokens); the drafter's checks (`--draft`); the CPU lane's estimate of an expert's copy time; threads allocating host memory |
+
+## A warm start
+
+The first answer after the model loads used to be slower than the next ones: on Qwen4 the CUDA kernels load on first
+use (`--cuda-loading lazy`) and each decode window's CUDA graph is captured the first time its size comes up (a
+256-token story measured 50-53 tok/s on the first request, 54-55 once warm), and Inkling's expert cache started empty.
+Two things now happen at load:
+
+- **A warm-up answer.** Before the server opens its port it has the engine answer "Say hello in five languages." (48
+  tokens, thinking off, the run's sampling) and throws the answer away: it counts nowhere. A context change from the
+  dashboard does the same after its reload. `MANTISSA_WARMUP=0`: off.
+- **The experts the last runs used.** Beside the run's config, `<config>.experts-learned.bin` keeps what the expert
+  cache learned (Qwen4: `--expert-profile-learned`; Inkling: `IK2_WARM` and `IK2_WARM_SAVE`), written after requests
+  and when the engine ends; the next start fills the VRAM with them. Delete the file to start again from the pack's
+  profile (Qwen4) or an empty cache (Inkling). `MANTISSA_LEARNED_EXPERTS=0`: off.
 
 ## The thinking level and the thinking budget
 

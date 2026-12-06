@@ -9,6 +9,21 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**The first answer after a start is as fast as the next ones.** An engine that had just loaded paid, during the first
+answer, for what it does only once: on Qwen4 the CUDA kernels loaded on first use and the CUDA graph of each decode
+window size captured the first time it came up (a 256-token story measured 50-53 tok/s on the first request against
+54-55 once warm), and Inkling's expert cache started empty, every expert of the first prompt copied over PCIe. Now:
+
+- **A warm-up answer at load.** Before the server opens its port, the engine answers one short question (48 tokens,
+  thinking off, the run's sampling) and the answer is thrown away: it is not in the Monitor, the history or the
+  savings. Loading takes a second or two more. `MANTISSA_WARMUP=0`: off.
+- **The expert cache starts where the last run ended.** The engine keeps the experts this PC's conversations used in
+  `<config>.experts-learned.bin`, beside the run's config, after requests (at most every 30 s) and when it ends, and the
+  next start fills the VRAM with them: on Qwen4 instead of the pack's general profile (`--expert-profile-learned`,
+  what the adaptive tier learned: the experts in VRAM first, then by the routing it counted), on Inkling instead of an
+  empty cache (`IK2_WARM` and the new `IK2_WARM_SAVE`, the counts the prompts' prefetch keeps; the fast paths stay on,
+  unlike `IK2_POP_OUT`). A file another model wrote, or a damaged one, is ignored. `MANTISSA_LEARNED_EXPERTS=0`: off.
+
 **The dashboard in the Windows console has no more "?" in boxes.** START-MANTISSA.bat's window, outside Windows
 Terminal, draws each character in its one font, and Consolas has no quadrants, eighth blocks, braille or check mark:
 the throughput's big digits, its sparkline, the logo and the spinner came out as rows of "?". The screen now asks the
