@@ -9,6 +9,16 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**The sampling presets are each model's own, as its developer publishes them.** Settings › Chat defaults offered
+Precise, Balanced (temperature 0.6) and Creative (min-p 0.05), none of them Qwen4's. Qwen4-35B-A3B now has the two sets
+its card recommends: **Thinking** (temperature 1.0, top-p 0.95, top-k 20, its default) and **No thinking** (thinking Off,
+temperature 0.7, top-p 0.8, top-k 20, presence penalty 1.5), and **Exact** (temperature 0, the same answer every time).
+Inkling 2 Mini has **Recommended** (temperature 1.0, top-p 1.0: Thinking Machines publishes none, these are Unsloth's)
+and Exact. Before the server named the model's defaults (the UI dev page's mock engine names none), the page showed
+0.60 as "the model's default"; now the model's own 1.00.
+
+- **The temperature's box at 0** said "0 · exact", wider than the box: it says 0.00, as the other values do.
+
 **Qwen4 reads long prompts 5-10% faster.** On the streamed prompt path (chunks of 2,048 tokens or more), every expert
 the GPU does not hold used to be copied from RAM into a slot of VRAM and then copied again, on the card, into the group
 of experts MMQ multiplies at once: 2.1 s of a 32K-token prompt's 18 s on the 8 GB laptop. Now it is copied from RAM
