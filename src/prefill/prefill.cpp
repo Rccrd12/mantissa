@@ -97,9 +97,14 @@ double g_pinned_share = 1.0;
 // 8192-token chunks: 96 slots 1153 tok/s, 384 1294 (the next layer's experts arrive during its attention half) -
 // and 96 when a large share goes through host copies (IQ3_S on 64 GB, a third unpinned: 96 slots 1216, 256 1070 -
 // the host copies are the limit and the bigger ring only takes cache slots).  MANTISSA_PREFILL_RING overrides.
+bool dg_wanted();
+// With the direct groups (dg_wanted) and host copies the limit, 144: a group waits for its last expert, so a deeper
+// ring keeps the copies ahead - an RTX 5070 Laptop (UD-IQ4_XS, 74% pinned, chunks of 6144 either way) read 16K / 32K
+// tokens at 1,856 / 1,904 tok/s with 144 slots against 1,805 / 1,892 with 96 ('wait copy' 947 -> 309 ms at 32K);
+// 192 lowered the auto chunk to 4096.
 inline int ring_slots(size_t T) {
     const char* v = std::getenv("MANTISSA_PREFILL_RING");
-    const int r = v ? std::atoi(v) : (g_pinned_share >= 0.9 ? 384 : 96);
+    const int r = v ? std::atoi(v) : (g_pinned_share >= 0.9 ? 384 : dg_wanted() ? 144 : 96);
     const int big = r < 16 ? 16 : r > RING_MAX ? RING_MAX : r;
     return (int64_t) T >= STREAM_ALL_MIN ? big : STAGE;
 }
