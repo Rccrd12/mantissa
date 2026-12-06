@@ -7887,7 +7887,8 @@ def main() -> int:
               f"{'' if level == svc.default_effort else f' (the config says {svc.default_effort})'}",
               flush=True)
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
-                           mantissa_quants.default_thinking_budget(cfg) if a.engine == "mantissa" else 32768)         if svc.think_end_id is not None else 0
+                           mantissa_quants.default_thinking_budget(cfg) if a.engine == "mantissa" else
+                           mantissa_quants.DEFAULT_THINK_BUDGET)         if svc.think_end_id is not None else 0
     svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
     if svc.think_budget:
         print(f"[mantissa] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
@@ -7925,6 +7926,7 @@ def main() -> int:
                          daemon=True).start()
     elif "--pack" in args[:-1]:                         # Qwen's pack: its folder
         svc.model_dir = Path(args[args.index("--pack") + 1]).resolve().parent
+        svc.trained_context = models.QWEN_TRAINED_CONTEXT   # (1M natively; the engine tested up to 256K: "untested")
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         try:

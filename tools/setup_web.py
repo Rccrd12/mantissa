@@ -48,8 +48,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PAGE = Path(__file__).resolve().parent / "setup_page"
 WEB = ROOT / "serve" / "web"
 # mantissa.py's steps (setup.step), as the terminal's screen names them
-STEPS = {1: "This PC", 2: "Choices", 3: "Packages", 4: "Engine", 5: "Model", 6: "Pack", 7: "Images", 8: "Config",
-         9: "Tuning"}
+STEPS = {1: "This PC", 2: "Choices", 3: "Download", 4: "Download", 5: "Download", 6: "Preparing", 7: "Preparing",
+         8: "Preparing", 9: "Speed test"}     # (the page lists the steps of one name as one)
 RETRY_EXIT = 77                     # the setup failed and Try again was pressed: Mantissa.exe starts it again
 OUT_KEEP = 2000                     # a step's output lines the page can show (the log keeps all of them)
 POLL_S = 20.0                       # GET /api/state's longest wait for a change
@@ -83,6 +83,36 @@ def paragraphs(lines: list) -> list:
     return [p for p in out if p]
 
 
+PAREN = re.compile(r"\s*\([^()]*\)")
+TECH = re.compile(r"\s*\([^()]*(?:--|\.bat\b|\.sh\b|sudo |\bpip\b)[^()]*\)")
+
+
+def plain(text: str) -> str:
+    """A step's title or what runs now, as the page says it: no parentheses ("the pack (the engine's index of the
+    model file) and the MTP drafter" -> "the pack and the MTP drafter")."""
+    t = text
+    while PAREN.search(t):
+        t = PAREN.sub("", t)
+    return t.strip() or text.strip()
+
+
+def brief(kind: str, text: str) -> str:
+    """A check under a step, as the page shows it: an ok line up to its first " - " or "; ", without parentheses
+    ("model: X - unsloth's GGUF of ... (Apache License 2.0, ...)" -> "model: X"); a warning whole (its reason is what
+    it is for), less what is for a terminal (an option, a script, a command)."""
+    if kind == "warn":
+        return TECH.sub("", text).strip()
+    return plain(re.split(r" - |; ", text, maxsplit=1)[0])
+
+
+def window_hint(hint: str, me: str) -> str:
+    """A failure's hint on the page: its parts that are not a command to type ("let the download finish, or delete the
+    file and run START-MANTISSA.bat --download-model" -> "let the download finish") - the page has Try again."""
+    parts = re.split(r",? or |, then |; ", hint or "")
+    keep = [x for x in parts if me not in x and " --" not in x and not x.lstrip().startswith("--")]
+    return ", or ".join(x.strip() for x in keep if x.strip())
+
+
 def question_of(text: str, choices: list, default: str) -> tuple:
     """setup.ask's question and its answers -> (title, [(label, value)], default index): y/n as Yes / No, "m = measure,
     y = ..." as those words; the "(y/n)" at the end goes."""
@@ -99,8 +129,40 @@ def question_of(text: str, choices: list, default: str) -> tuple:
 
 
 class WindowBridge(Bridge):
-    """The Bridge with what only the window asks: a folder (setup.UI.folder, when setup.UI.in_window)."""
+    """The Bridge with what only the window asks (setup.UI.in_window): a folder, a yes or no with its facts."""
     in_window = True
+
+    def plan(self, steps: dict) -> bool:
+        """The steps this setup has, {n: short name}, when they are not STEPS (Inkling 2 Mini has fewer)."""
+        return self._emit(("plan", {int(k): str(v) for k, v in steps.items()}))
+
+    def confirm(self, question: str, facts: list, yes: str = "Yes", no: str = "No"):
+        """A question with a few facts under it ([(name, value)]) and two buttons: True for `yes`."""
+        if not self._here():
+            return None
+        answer = self._wait("confirm", question.strip(), [(str(k), str(v)) for k, v in facts], yes, no)
+        self._note("answer", f"  {question.strip()} " + " · ".join(f"{k}: {v}" for k, v in facts) +
+                   f" -> {yes if answer else no}")
+        return bool(answer)
+
+    def choices(self, spec: dict):
+        """Every choice on one card (Board.ev_choices: the models, their quants and contexts, the folder, the speed
+        test), Install sends them: {"model": its id, "quant": the quant's id, "context": tokens, "folder": a path,
+        "measure": bool}."""
+        if not self._here():
+            return None
+        got = self._wait("choices", spec)
+        self._note("answer", "  Your choices: " + " · ".join(f"{k}: {v}" for k, v in got.items()))
+        return got
+
+    def locate(self, question: str, intro: list, download: str):
+        """The model not found on this PC: where the user has it (a folder or the file, on this PC), or None for
+        `download` (the button that downloads it)."""
+        if not self._here():
+            return None
+        where = self._wait("locate", question.strip(), list(intro), download)
+        self._note("answer", f"  {question.strip()} -> {where or download}")
+        return where or None
 
     def folder(self, question: str, intro: list, default, need_gb: float, sub: str = ""):
         """Where the models go: the path typed or picked on the page (checked there: writable, room for the model)."""
@@ -121,6 +183,7 @@ class Board:
         self.cv = threading.Condition()
         self.rev = 0
         self.model = ""
+        self.plan = dict(STEPS)                         # the steps the page lists (setup.UI.plan: another set)
         self.steps: dict = {0: self._step(0, "Starting")}
         self.cur = 0
         self.doing, self.doing_since, self.said_doing = "", time.time(), False
@@ -165,18 +228,23 @@ class Board:
     def ev_model(self, name: str) -> None:
         self.model = name
 
+    def ev_plan(self, steps: dict) -> None:
+        self.plan = dict(steps)
+
     def ev_say(self, msg: str) -> None:
         self.out("say", msg)
         line = msg.strip()
         self.said.append(msg)
         indent = len(msg) - len(msg.lstrip(" "))
         if line.endswith("..."):                        # "Compiling the engine for sm_86 (...) ...": what runs now
-            self.doing, self.doing_since, self.said_doing = line.rstrip(". "), time.time(), True
+            self.doing, self.doing_since, self.said_doing = plain(line.rstrip(". ")), time.time(), True
+            self.last, self.said = "", []
         elif line and not line.startswith(">") and indent < 4 and not COMMAND.match(line):
-            self.last = line                            # (a command, a path set in: not what the card says)
+            self.last = plain(line)                     # (a command, a path set in: not what the card says)
 
     def ev_step(self, n: int, title: str) -> None:
         self.end_step()
+        title = plain(title)
         s = self.steps[n] = self._step(n, title[:1].upper() + title[1:])
         s["state"], s["t0"] = "run", time.time()
         self.cur = n
@@ -189,15 +257,15 @@ class Board:
             s["state"] = state or ("warn" if any(k == "warn" for k, _ in s["notes"]) else "done")
 
     def ev_ok(self, msg: str) -> None:
-        self.steps[self.cur]["notes"].append(("ok", msg))
+        self.steps[self.cur]["notes"].append(("ok", brief("ok", msg)))
         self.out("ok", msg)
-        self.last = msg
+        self.last = brief("ok", msg)
         self.said = []
 
     def ev_warn(self, msg: str) -> None:
-        self.steps[self.cur]["notes"].append(("warn", msg))
+        self.steps[self.cur]["notes"].append(("warn", brief("warn", msg)))
         self.out("warn", msg)
-        self.last = msg
+        self.last = brief("warn", msg)
 
     def ev_out(self, line: str) -> None:
         self.out("out", line)
@@ -224,9 +292,9 @@ class Board:
         if msg is None:
             self.bar = None
         elif frac is not None:
-            self.bar = (frac, msg)
+            self.bar = (frac, re.sub(r"\s*\(\d+%\)", "", msg))   # (the page puts the share in front itself)
         else:
-            self.last = msg
+            self.last = plain(msg)
 
     def ev_run(self, cmd: list) -> None:
         if not self.said_doing or Path(cmd[0]).stem.lower() == "curl":
@@ -247,7 +315,7 @@ class Board:
 
     def ev_ask(self, question: str, choices: list, default: str, fut: Future) -> None:
         title, labels, d = question_of(question, choices, default)
-        context = paragraphs(self.said)
+        context = [p for p in paragraphs(self.said) if "text" in p]    # (no commands: they are in the log)
         if not title and context and "text" in context[0]:
             title = context.pop(0)["text"]
         self.ask_page("yn" if choices == ["y", "n"] else "ask", fut, title or "Your choice", [], [(lab, None, None) for
@@ -255,8 +323,44 @@ class Board:
 
     def ev_choose(self, question, intro, options, default, outro, fut: Future) -> None:
         self.ask_page("choose", fut, question.strip(), [" ".join(x.strip() for x in intro)], list(options),
-                      list(range(len(options))), default, [" ".join(x.strip() for x in outro)] if outro else [],
-                      paragraphs(self.said))
+                      list(range(len(options))), default, [" ".join(x.strip() for x in outro)] if outro else [], [])
+
+    def ev_confirm(self, question: str, facts: list, yes: str, no: str, fut: Future) -> None:
+        """A yes or no with its facts (what, how much, where): nothing said before it (that is in the log)."""
+        self.ask_page("confirm", fut, question, [], [(yes, None, None), (no, None, None)], [True, False], 0, [], [])
+        self.question["facts"] = [{"name": k, "value": v} for k, v in facts]
+
+    def ev_choices(self, spec: dict, fut: Future) -> None:
+        """The choices' card: spec = {"question", "intro", "models": [{"id", "label", "note", "about", "measure",
+        "quants": [{"id", "label", "size_gb", "need_gb", "sub", "note", "about", "memory": [a text per context]}],
+        "quant", "contexts": [{"value", "label", "note"}], "context"}], "model", "path", "measure_label",
+        "measure_about"} - the page keeps what is chosen; answer() checks it."""
+        self.ask_page("choices", fut, spec.get("question") or "Your choices", list(spec.get("intro") or []), [], [], 0,
+                      [], [])
+        self.question.update({k: spec[k] for k in ("models", "model", "path", "measure_label", "measure_about")
+                              if k in spec})
+        self.question["can_pick"] = os.name == "nt"
+
+    def ev_locate(self, question: str, intro: list, download: str, fut: Future) -> None:
+        """Where the model is, typed or picked (Browse...), or `download`: "" for it."""
+        self.ask_page("locate", fut, question, [" ".join(x.strip() for x in intro)], [(download, None, None)], [""], 0,
+                      [], [])
+        self.question["can_pick"] = os.name == "nt"
+
+    def chosen(self, value) -> dict | None:
+        """The choices' card's answer as the setup takes it, or None when it is not one the card offered."""
+        q = self.question
+        try:
+            m = q["models"][int(value["model"])]
+            qu = m["quants"][int(value["quant"])]
+            ctx = m["contexts"][int(value["context"])]
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None
+        info = folder_info(str(value.get("folder") or ""), float(qu["need_gb"]), qu["sub"])
+        if info["error"]:
+            return None
+        return {"model": m["id"], "quant": qu["id"], "context": int(ctx["value"]), "folder": info["path"],
+                "measure": bool(m.get("measure")) and bool(value.get("measure"))}
 
     def ev_folder(self, question: str, intro: list, default: str, need_gb: float, sub: str, fut: Future) -> None:
         """Where the models go: a path, typed or picked (Browse... : Windows' own folder dialog)."""
@@ -269,6 +373,7 @@ class Board:
         self.doing, self.bar = "", None
         self.failure = {"msg": msg, "hint": hint or ""}
         self.phase = "failed"
+        hint = window_hint(hint, self.me)
         self.ask_page("fail", fut, msg, [hint] if hint else [], [("Try again", None, None), ("Close", None, None)],
                       ["retry", "close"], 0, [], [])
 
@@ -293,9 +398,9 @@ class Board:
             if n == 0:
                 continue
             steps.append({k: s[k] for k in ("n", "title", "state", "t0", "t1", "lines")} |
-                         {"short": STEPS.get(n, s["title"]), "notes": [{"kind": k, "text": t} for k, t in s["notes"]]})
+                         {"short": self.plan.get(n, s["title"]), "notes": [{"kind": k, "text": t} for k, t in s["notes"]]})
         known = {s["n"] for s in steps}
-        for n, title in STEPS.items():              # (the steps still to come, as the terminal's tabs show them)
+        for n, title in self.plan.items():          # (the steps still to come, as the terminal's tabs show them)
             if n not in known and n > self.cur:
                 steps.append({"n": n, "title": title, "short": title, "state": "wait", "t0": None, "t1": None,
                               "lines": 0, "notes": []})
@@ -326,7 +431,17 @@ class Board:
             if self.pending is None or self.pending[0] != qid:
                 return False
             _, fut, values = self.pending
-            if self.question and self.question["kind"] == "folder":
+            if self.question and self.question["kind"] == "choices":
+                value = self.chosen(value) if isinstance(value, dict) else None
+                if value is None:
+                    return False
+            elif self.question and self.question["kind"] == "locate":
+                if value != "":
+                    place = model_place(value if isinstance(value, str) else "")
+                    if not place["exists"]:
+                        return False
+                    value = place["path"]
+            elif self.question and self.question["kind"] == "folder":
                 q = self.question
                 info = folder_info(value if isinstance(value, str) else "", q["need_gb"], q["sub"])
                 if info["error"]:
@@ -414,8 +529,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(self.board.wait(int(q.get("rev", "-1"))))
                 if u.path == "/api/folder":             # (what the page says under the path as it is typed)
                     asked = self.board.question or {}
-                    return self._json(folder_info(q.get("path", ""), float(asked.get("need_gb") or 0),
-                                                  str(asked.get("sub") or "")))
+                    need, sub = float(asked.get("need_gb") or 0), str(asked.get("sub") or "")
+                    if asked.get("kind") == "choices":  # (the quant chosen: one the card offers)
+                        qu = next((x for m in asked["models"] for x in m["quants"] if x["sub"] == q.get("sub")), None)
+                        need, sub = (float(qu["need_gb"]), qu["sub"]) if qu else (0.0, "")
+                    return self._json(folder_info(q.get("path", ""), need, sub))
+                if u.path == "/api/have":               # (where the user says the model is: there or not)
+                    return self._json(model_place(q.get("path", "")))
                 if u.path == "/api/out":
                     return self._json(self.board.lines(int(q.get("step", "0")), int(q.get("from", "0"))))
             except ValueError:
@@ -458,6 +578,14 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/open-log":
             return self._json({"ok": open_file(self.board.log_path)})
         return self._json({"error": "not found"}, 404)
+
+
+def model_place(raw: str) -> dict:
+    """Where the user says the model already is (a folder, or the file): the path it means, whether it is there."""
+    raw = str(raw or "").strip().strip('"')
+    p = Path(os.path.expandvars(raw)).expanduser() if raw else None
+    ok = bool(p and p.is_absolute() and p.exists())
+    return {"path": str(p) if p else "", "exists": ok}
 
 
 def folder_info(raw: str, need_gb: float, sub: str = "") -> dict:
@@ -737,57 +865,83 @@ def demo_body(fast: float = 1.0):
     S.ok("GPU 0: NVIDIA GeForce RTX 5070 Laptop GPU, 8.0 GB, compute 12.0, driver 581.15")
     S.ok("the engine comes compiled for this GPU (sm_120): no CUDA toolkit or compiler needed")
     S.step(2, "your choices")
-    rows = [("GSQ-RCO-IQ3_XXS  27.1 GB", "recommended for this PC",
+    rows = [("GSQ-RCO-IQ3_XXS", 27.1, "recommended for this PC",
              "11.3 GiB of experts in RAM; IQ1_M-IQ3_S experts chosen layer by layer (GSQ-RCO), BF16 token embedding"),
-            ("UD-IQ3_XXS  28.7 GB", None, "12.6 GiB of experts in RAM; unsloth's dynamic 3-bit"),
-            ("UD-IQ3_S  29.8 GB", None, "13.5 GiB of experts in RAM; unsloth's dynamic 3-bit"),
-            ("UD-Q3_K_XL  30.9 GB", None, "14.5 GiB of experts in RAM; unsloth's dynamic 3-bit, larger"),
-            ("UD-IQ4_XS  32.0 GB", None, "15.5 GiB of experts in RAM; unsloth's dynamic 4-bit"),
-            ("UD-IQ4_NL  33.1 GB", None, "16.5 GiB of experts in RAM; unsloth's dynamic 4-bit"),
-            ("UD-Q4_K_S  34.2 GB", None, "17.5 GiB of experts in RAM; unsloth's dynamic 4-bit, measured the most"),
-            ("UD-Q4_K_M  35.2 GB", None, "18.4 GiB of experts in RAM"),
-            ("UD-Q4_K_XL  36.2 GB", None, "19.3 GiB of experts in RAM; the closest to the full model")]
-    pick = S.UI.choose("Which quant?", ["Qwen4-35B-A3B's GGUFs (ISTA-DASLab's GSQ-RCO, unsloth's): the smaller, the less "
-                                        "RAM its experts take and the faster on a small GPU;", "the larger, the closer "
-                                        "to the full model. This PC: 31 GiB of RAM, 8 GB of VRAM."], rows, 0)
-    S.ok(f"model: Qwen4-35B-A3B {rows[pick][0].split()[0]}")
-    ctx = S.UI.choose("Context?", ["Context length = how much text the model sees at once (the chat, files, tool "
-                                   "output). A longer one takes", "VRAM from the expert cache, so answers get a little "
-                                   "slower:"],
-                      [("16K tokens", None, None), ("32K tokens", None, None), ("64K tokens", "recommended", None),
-                       ("128K tokens", None, None), ("256K tokens", None, None)], 2)
-    S.ok(f"context: {[16384, 32768, 65536, 131072, 262144][ctx]} tokens; its KV cache: 0.7 GB of VRAM")
-    where = S.UI.folder("Where should the model go?", ["Mantissa downloads the model into a folder of its own inside "
-                                                       "this one. Use a fast SSD: the engine reads the experts from "
-                                                       "there while it answers."],
-                        Path.home() / "Mantissa-data" / "models", 30.1, "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS")
-    S.ok(f"model folder: {Path(where) / 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS'}")
+            ("UD-IQ3_XXS", 28.7, None, "12.6 GiB of experts in RAM; unsloth's dynamic 3-bit"),
+            ("UD-IQ3_S", 29.8, None, "13.5 GiB of experts in RAM; unsloth's dynamic 3-bit"),
+            ("UD-Q3_K_XL", 30.9, None, "14.5 GiB of experts in RAM; unsloth's dynamic 3-bit, larger"),
+            ("UD-IQ4_XS", 32.0, None, "15.5 GiB of experts in RAM; unsloth's dynamic 4-bit"),
+            ("UD-IQ4_NL", 33.1, None, "16.5 GiB of experts in RAM; unsloth's dynamic 4-bit"),
+            ("UD-Q4_K_S", 34.2, None, "17.5 GiB of experts in RAM; unsloth's dynamic 4-bit, measured the most"),
+            ("UD-Q4_K_M", 35.2, None, "18.4 GiB of experts in RAM"),
+            ("UD-Q4_K_XL", 36.2, None, "19.3 GiB of experts in RAM; the closest to the full model")]
+    sizes = [("16K", "0.1 GB of VRAM"), ("32K", "0.2 GB of VRAM"), ("64K", "0.4 GB of VRAM"), ("128K", "0.8 GB of VRAM"),
+             ("256K", "0.2 GB of VRAM + 2.7 GB of RAM"), ("512K", "0.2 GB of VRAM + 5.6 GB of RAM"),
+             ("1M", "0.2 GB of VRAM + 11.3 GB of RAM")]
+    ctx = lambda ks, rec: [{"value": int(k[:-1]) * (1048576 if k.endswith("M") else 1024), "label": k,   # noqa: E731
+                            "note": "recommended for this PC" if k == rec else None} for k in ks]
+    got = S.UI.choices({
+        "question": "How should Mantissa be set up?",
+        "intro": ["All set to what fits this PC best. Change what you like, then Install."],
+        "models": [{"id": "qwen", "label": "Qwen4-35B-A3B", "note": "recommended", "measure": True,
+                    "about": "The larger model: 35B parameters, reads pictures, contexts up to 1M. Its experts sit in "
+                             "RAM and the most used in VRAM.",
+                    "quants": [{"id": q, "label": q, "size_gb": gb + 1.7, "need_gb": gb + 4.7,
+                                "sub": f"Qwen4-35B-A3B-{q}", "note": note, "about": about + ".",
+                                "memory": [f"{v} for its memory" for _, v in sizes]} for q, gb, note, about in rows],
+                    "quant": 0, "contexts": ctx([k for k, _ in sizes], "64K"), "context": 2},
+                   {"id": "ik2", "label": "Inkling 2 Mini", "note": None, "measure": False,
+                    "about": "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits in "
+                             "VRAM and it is very fast; on a smaller one its experts sit in RAM.",
+                    "quants": [{"id": "", "label": "UD-Q4_K_XL", "size_gb": 17.6, "need_gb": 18.6,
+                                "sub": "Inkling-2-Mini", "note": None, "about": "", "memory": None}],
+                    "quant": 0, "contexts": ctx(["16K", "32K", "64K", "128K"], "64K"), "context": 2}],
+        "model": 0, "path": str(Path.home() / "Mantissa-data" / "models"),
+        "measure_label": "Measure the speed at the end",
+        "measure_about": "10-40 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
+                         "it uses DFlash 2."})
+    if got is None:
+        return None
+    S.ok(f"model: {got['model']} {got['quant']}")
+    S.ok(f"context: {got['context'] // 1024}K tokens")
+    S.ok(f"model folder: {got['folder']}")
+    measure = got["measure"]
+    if not measure:
+        S.UI.plan({k: v for k, v in STEPS.items() if k != 9})
     S.step(3, "Python packages")
     S.say("  Checking the Python packages ...")
     nap(1.2)
     S.ok("the Python packages are in place")
     S.step(4, "the engine")
     S.ok("prebuilt engine for sm_120: nothing to compile")
-    S.step(5, "the model")
-    S.say("  GSQ-RCO-IQ3_XXS: ISTA-DASLab's GSQ-RCO quant of Qwen4-35B-A3B.")
-    S.say("  Source: https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF; the files' own license applies.")
-    S.say("  The model is 27.1 GB in 2 files; 2 still to download, about 27 GB, into")
-    S.say("    D:\\Mantissa-data\\models\\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS   (412 GB free there)")
-    S.say("  The exact commands (resumable: running them again continues an interrupted download):")
-    S.say("    mkdir D:\\Mantissa-data\\models\\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS")
-    S.say("    curl -L --fail --retry 5 -C - -o D:\\...\\model-00001-of-00002.gguf https://huggingface.co/...")
-    if S.ask("  Download about 27 GB now with these commands? (y/n)", ["y", "n"], "n", False) != "y":
-        S.say("Nothing was downloaded.")
-        return None
-    S.UI.events.put(("run", ["curl", "-o", "model-00001-of-00002.gguf", "https://huggingface.co/..."]))
+    S.step(5, "the model (Qwen4-35B-A3B · ISTA-DASLab GSQ-RCO-IQ3_XXS)")
+    S.say("  Looking for the model on this PC ...")
+    for i in range(1, 30):
+        S.progress(f"looking on the drives: {i * 1200:,} folders (C:\\Users\\you)")
+        nap(.05)
+    S.progress(None)
+    S.say("  Not found on this PC.")
+    intro = "Mantissa looked in the usual places. If you downloaded it already, show where it is and Mantissa uses it " \
+            "from there."
+    while True:
+        where = S.UI.locate("The model is not on this PC", [intro], "Download it (29 GB)")
+        if not where:
+            break
+        S.say(f"  Looking for the model in {where} ...")
+        nap(1.0)
+        if "qwen" in where.lower():
+            S.ok(f"the model: found in {where} - linked, not downloaded")
+            break
+        intro = f"It is not in {where}. Choose another folder, or download it."
+    S.say("  Downloading the model ...")
     for i in range(0, 101, 2):
-        S.UI.events.put(("status", f" {i:>2} 25.3G  {i:>2} {i * 0.253:.1f}G    0     0  85.1M      0  0:05:00  "
-                                   f"0:00:{i // 2:02d}  0:04:00 88.2M"))
+        left = max(1, (100 - i) // 20)
+        S.progress(f"{i * 0.271:.1f} / 27.1 GB · 197 MB/s · {left} min left", i / 100)
         nap(.08)
-    S.UI.events.put(("ran", 0))
+    S.progress(None)
     S.ok("model-00001-of-00002.gguf downloaded")
     S.ok("model-00002-of-00002.gguf downloaded")
-    S.step(6, "the pack")
+    S.step(6, "the pack (the engine's index of the model file) and the MTP drafter")
     S.say("  Building the pack (the engine's index of the model files) ...")
     for i in range(1, 41):
         S.progress(f"layer {i} of 40", i / 40)
@@ -796,19 +950,16 @@ def demo_body(fast: float = 1.0):
     S.ok("pack built")
     S.step(7, "images")
     S.warn("the vision files are not published for this quant yet: text only for now")
-    S.step(8, "the config")
-    S.ok("mantissa-qwen4-35b.json written")
-    S.say("  the DFlash 2 drafter: Mantissa can measure on this PC whether drafting makes answers faster (10-40 "
-          "minutes, the")
-    S.say("  model loaded twice), or you choose now and skip the measuring.")
-    r = S.ask("  m = measure, y = draft with it, n = no drafting (m/y/n)", ["m", "y", "n"], "m", False)
-    if r == "m":
-        S.step(9, "speed calibration: DFlash 2, the MTP drafter or none")
+    S.step(8, "the configuration")
+    S.ok("Ready")
+    if measure:
+        S.step(9, "measuring the drafter")
+        S.say("  Measuring the speed on this PC (a few minutes) ...")
         for i in range(1, 6):
             S.progress(f"round {i} of 5", i / 5)
             nap(.6)
         S.progress(None)
-        S.ok("DFlash 2: 61.4 tok/s against 52.0 without: drafting kept")
+        S.ok("Drafter: DFlash 2, 1.6x as fast as the MTP drafter on this PC")
     if os.environ.get("MANTISSA_DEMO_FAIL"):
         S.fail("not enough free space in D:\\Mantissa-data\\models: about 30 GB are needed",
                "free some space, or put the model on another drive")

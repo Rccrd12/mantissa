@@ -29,7 +29,8 @@ import mantissa_quants  # noqa: E402  (tools/) the quants' names users see, and 
 SWITCH_FILE = ".mantissa-switch.json"           # the server's note to mantissa.py: start this config next (a switch)
 DELETE_FILE = ".mantissa-delete.json"           # ... and to the next server: delete this config (it was the one running)
 CONTEXTS = [8192, 32768, 65536, 131072]       # the setup's choices (a config's own size is offered too)
-QWEN_CONTEXTS = [32768, 65536, 131072, 262144]                    # ... and Qwen's (mantissa.py's QWEN_CONTEXTS)
+QWEN_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... and Qwen's (mantissa.py's QWEN4_CONTEXTS)
+QWEN_TRAINED_CONTEXT = 1048576  # Qwen4-35B-A3B's own context (its card: 1M natively); its pack does not say
 CONTEXT_MIN = 4096          # the dashboard's Context size: the smallest it offers ...
 CONTEXT_FALLBACK_MAX = 262144   # ... and the largest when the model file does not say what it was trained for
 CONTEXT_TESTED = {}      # the largest context offered without an "untested" warning, by engine (others: the default)
@@ -136,7 +137,10 @@ _trained: dict = {}
 
 def trained_context_of(cfg: dict) -> int | None:
     """A config's model's trained context, as the server reads it when it runs that config (Inkling: its GGUF's header
-    beside --model; Qwen's pack does not say); kept once found (a header read is not free)."""
+    beside --model; Qwen4-35B-A3B's, QWEN_TRAINED_CONTEXT: its pack does not say); kept once found (a header read is
+    not free)."""
+    if family(cfg) == "qwen":
+        return QWEN_TRAINED_CONTEXT
     m = flag(cfg.get("args") or [], "--model")
     if not m or family(cfg) != "ik2":
         return None

@@ -1,4 +1,4 @@
-"""The thinking budget: 32768 by default (a quant may name its own; a user's value kept) and the dashboard's field
+"""The thinking budget: 0 (no limit) by default (a quant may name its own; a user's value kept) and the dashboard's field
 (live + saved)."""
 import json
 import sys
@@ -18,9 +18,9 @@ IK2 = {"exe": "x/mantissa-ik2", "args": ["--model", "m.gguf"], "installer": {"fa
 
 
 class Default(unittest.TestCase):
-    def test_32768_and_nothing_written(self):
+    def test_no_limit_and_nothing_written(self):
         for cfg in (QWEN, IK2, {**QWEN, "thinking_budget": 32768}):
-            self.assertEqual(Q.default_thinking_budget(cfg), 32768)
+            self.assertEqual(Q.default_thinking_budget(cfg), 0)
             self.assertIsNone(Q.thinking_budget_for(cfg))
 
     def test_a_quants_own_default(self):

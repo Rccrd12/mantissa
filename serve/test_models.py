@@ -184,17 +184,17 @@ class Settings(unittest.TestCase):
 
     def test_context_range_per_model(self):
         # the Engine settings' Context size slider: Settings > Model's range for each model - up to what the model was
-        # trained for (Inkling: its GGUF's header), else 256K (Qwen's pack does not say), never below the config's own
+        # trained for (Inkling: its GGUF's header; Qwen4-35B-A3B: 1M, its card), else 256K, never below the config's own
         q, ik = qwen_cfg(self.d), ik2_cfg(self.d)
         M._trained.clear()
         with mock.patch.object(M, "machine_gpus", return_value=[]):
             got = {m["family"]: m["context_range"] for m in M.listing(self.d, None)["models"]}
-        self.assertEqual(got["qwen"], {"min": 4096, "max": 262144, "trained": None, "tested": 262144})
+        self.assertEqual(got["qwen"], {"min": 4096, "max": 1048576, "trained": 1048576, "tested": 262144})
         self.assertEqual(got["ik2"], {"min": 4096, "max": 262144, "trained": None, "tested": 262144})
         cfg = json.loads(q.read_text())
-        cfg["args"][cfg["args"].index("--max-context") + 1] = "524288"
+        cfg["args"][cfg["args"].index("--max-context") + 1] = "2097152"
         q.write_text(json.dumps(cfg))
-        self.assertEqual(M.describe(q, None)["context_range"]["max"], 524288)
+        self.assertEqual(M.describe(q, None)["context_range"]["max"], 2097152)   # (never below the config's own)
         # Inkling: the GGUF header beside --model (the server's own reading), kept once read
         with mock.patch.object(M, "trained_context", return_value=1048576) as tc:
             for _ in range(2):

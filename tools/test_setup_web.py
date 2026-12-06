@@ -111,7 +111,50 @@ class TestText(unittest.TestCase):
         self.assertEqual(labels, [("1", "1"), ("2", "2")])
 
 
+class TestPlain(unittest.TestCase):
+    def test_the_page_says_it_short(self):
+        self.assertEqual(W.plain("the pack (the engine's index of the model file) and the MTP drafter"),
+                         "the pack and the MTP drafter")
+        self.assertEqual(W.plain("the model (Qwen4-35B-A3B · ISTA-DASLab GSQ-RCO-IQ3_XXS)"), "the model")
+        self.assertEqual(W.brief("ok", "model: Qwen4-35B-A3B · UD-Q4_K_S (34 GB) - unsloth's GGUF of Qwen4-35B-A3B "
+                                       "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)"), "model: Qwen4-35B-A3B · UD-Q4_K_S")
+        self.assertEqual(W.brief("ok", "context: 64K tokens (recommended for this PC's VRAM); its KV cache: 0.4 GB"),
+                         "context: 64K tokens")
+        self.assertEqual(W.brief("ok", "Python 3.12.10 (C:\\Mantissa\\python)"), "Python 3.12.10")
+        self.assertEqual(W.brief("warn", "D:\\ is on a spinning hard disk: use an NVMe SSD (--models-dir)"),
+                         "D:\\ is on a spinning hard disk: use an NVMe SSD")
+        self.assertEqual(W.brief("warn", "a disk (slow) is slow"), "a disk (slow) is slow")
+        me = "START-MANTISSA.bat"
+        self.assertEqual(W.window_hint("let the download finish, or delete the file and run START-MANTISSA.bat "
+                                       "--download-model", me), "let the download finish")
+        self.assertEqual(W.window_hint("check the connection, then run START-MANTISSA.bat --download-model again: it "
+                                       "continues where it stopped", me), "check the connection")
+        self.assertEqual(W.window_hint("run START-MANTISSA.bat --setup to repair it", me), "")
+        self.assertEqual(W.window_hint("free some space", me), "free some space")
+
+
 class TestBoard(unittest.TestCase):
+    def test_a_setup_with_fewer_steps(self):
+        # Inkling 2 Mini: its own steps on the page (setup.UI.plan), not the nine of Qwen4-35B-A3B's
+        b = W.Board(W.WindowBridge(None), "9", "START-MANTISSA.bat", None)
+        b.ev_step(1, "checking this PC")
+        b.ev_plan({1: "This PC", 2: "Choices", 4: "Engine", 5: "Model", 6: "Tokenizer", 8: "Config"})
+        b.ev_step(2, "your choices")
+        st = b.state()["steps"]
+        self.assertEqual([(x["n"], x["short"]) for x in st],
+                         [(1, "This PC"), (2, "Choices"), (4, "Engine"), (5, "Model"), (6, "Tokenizer"), (8, "Config")])
+
+    def test_what_runs_now_and_the_bar_say_it_once(self):
+        b = W.Board(W.WindowBridge(None), "9", "START-MANTISSA.bat", None)
+        b.ev_step(5, "the model (Qwen4-35B-A3B · ISTA-DASLab GSQ-RCO-IQ3_XXS)")
+        self.assertEqual(b.steps[5]["title"], "The model")
+        b.ev_say("  Looking for them on this PC first (Hugging Face's and LM Studio's folders) ...")
+        self.assertEqual(b.doing, "Looking for them on this PC first")
+        b.ev_say("  Downloading the model ...")
+        self.assertEqual(b.doing, "Downloading the model")
+        b.ev_progress("4.1 / 27.1 GB (15%) · 197 MB/s · 1 min left", 0.15)
+        self.assertEqual(b.bar, (0.15, "4.1 / 27.1 GB · 197 MB/s · 1 min left"))
+
     def test_what_the_card_says_is_never_a_command(self):
         b = W.Board(W.WindowBridge(None), "9", "START-MANTISSA.bat", None)
         b.ev_step(5, "the model")
@@ -141,8 +184,13 @@ class TestPage(unittest.TestCase):
                                 ("UD-Q4_K_S  34.2 GB", None, "17.5 GiB")], 0)
             S.say("  The model is 27.1 GB, into")
             S.say(r"    D:\models   (412 GB free there)")
-            yes = S.ask("  Download about 27 GB now with these commands? (y/n)", ["y", "n"], "n", False)
-            return f"{pick}-{yes}"
+            S.say("  The exact commands:")
+            S.say(r"    curl -L -o D:\models\a.gguf https://huggingface.co/x")
+            yes = S.UI.confirm("Download the model now?", [("Model", "Qwen4"), ("Size", "about 27 GB")], "Download",
+                               "Not now")
+            S.say("  Building ...")
+            again = S.ask("  Copy it (1 GB)? (y/n)", ["y", "n"], "y", False)
+            return f"{pick}-{yes}-{again}"
 
         r = Run(body)
         self.assertEqual(r.state_note["state"], "setup")
@@ -165,15 +213,21 @@ class TestPage(unittest.TestCase):
         self.assertEqual(call(r.url, "POST", "/api/answer", {"id": q["id"], "value": 7}, r.token)[0], 409)
         self.assertEqual(call(r.url, "POST", "/api/answer", {"id": q["id"] + 1, "value": 1}, r.token)[0], 409)
         self.assertEqual(call(r.url, "POST", "/api/answer", {"id": q["id"], "value": 1}, r.token)[0], 200)
+        # the download: what, how much, where - and nothing said before it (the commands are in the log only)
+        s = r.state(lambda s: s["question"] is not None and s["question"]["kind"] == "confirm")
+        q = s["question"]
+        self.assertEqual((q["question"], q["context"], q["values"]), ("Download the model now?", [], [True, False]))
+        self.assertEqual([o["label"] for o in q["options"]], ["Download", "Not now"])
+        self.assertEqual(q["facts"], [{"name": "Model", "value": "Qwen4"}, {"name": "Size", "value": "about 27 GB"}])
+        self.assertEqual(call(r.url, "POST", "/api/answer", {"id": q["id"], "value": True}, r.token)[0], 200)
+        # a question after a line that says what runs: none of the lines before it
         s = r.state(lambda s: s["question"] is not None and s["question"]["kind"] == "yn")
         q = s["question"]
-        self.assertEqual(q["question"], "Download about 27 GB now?")
-        self.assertEqual(q["values"], ["y", "n"])
-        self.assertEqual(q["context"], [{"text": "The model is 27.1 GB, into"}, {"code": r"D:\models   (412 GB free there)"}])
+        self.assertEqual((q["question"], q["context"]), ("Copy it (1 GB)?", []))
         self.assertEqual(call(r.url, "POST", "/api/answer", {"id": q["id"], "value": "y"}, r.token)[0], 200)
         r.end()
         self.assertIsNone(r.error)
-        self.assertEqual(r.result, "1-y")
+        self.assertEqual(r.result, "1-True-y")
         # done: the page says Mantissa starts while the model loads (the window ends what runs now itself)
         s = r.state(lambda s: s["phase"] == "starting")
         code, _ = call(r.url, "POST", "/api/app/quit", {}, headers={"X-Mantissa-App": "secret-of-this-start"})
@@ -200,6 +254,70 @@ class TestPage(unittest.TestCase):
             self.assertEqual(call(r.url, "POST", "/api/answer", {"id": q["id"], "value": want}, r.token)[0], 200)
             r.end()
             self.assertEqual(r.result, want)
+
+    def test_every_choice_on_one_card(self):
+        """The choices' card: the models with their quants and contexts, the folder (checked for the quant chosen),
+        the speed test; Install sends them all, an answer the card does not offer is refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = {"question": "How should Mantissa be set up?", "intro": ["All set."], "model": 0, "path": tmp,
+                    "measure_label": "Measure", "measure_about": "10-40 minutes",
+                    "models": [{"id": "qwen", "label": "Qwen4", "note": "recommended", "about": "", "measure": True,
+                                "quants": [{"id": "q3", "label": "Q3", "size_gb": 1, "need_gb": 1, "sub": "Q-3",
+                                            "note": None, "about": "", "memory": ["a", "b"]},
+                                           {"id": "q4", "label": "Q4", "size_gb": 2, "need_gb": 1e9, "sub": "Q-4",
+                                            "note": None, "about": "", "memory": ["a", "b"]}],
+                                "quant": 0, "context": 1,
+                                "contexts": [{"value": 32768, "label": "32K"}, {"value": 65536, "label": "64K"}]},
+                               {"id": "ik2", "label": "Inkling", "note": None, "about": "", "measure": False,
+                                "quants": [{"id": "", "label": "Q4", "size_gb": 1, "need_gb": 1, "sub": "Ink",
+                                            "note": None, "about": "", "memory": None}],
+                                "quant": 0, "context": 0, "contexts": [{"value": 16384, "label": "16K"}]}]}
+
+            def body():
+                S.step(2, "your choices")
+                return S.UI.choices(spec)
+
+            r = Run(body)
+            q = r.state(lambda s: s["question"] is not None)["question"]
+            self.assertEqual((q["kind"], q["model"], q["path"], len(q["models"])), ("choices", 0, tmp, 2))
+            # the folder as the page checks it: for the quant chosen (the larger one does not fit)
+            self.assertEqual(call(r.url, path=f"/api/folder?path={tmp}&sub=Q-3", token=r.token)[1]["error"], "")
+            self.assertIn("free there", call(r.url, path=f"/api/folder?path={tmp}&sub=Q-4", token=r.token)[1]["error"])
+            post = lambda v: call(r.url, "POST", "/api/answer", {"id": q["id"], "value": v}, r.token)[0]  # noqa: E731
+            self.assertEqual(post({"model": 0, "quant": 1, "context": 0, "folder": tmp, "measure": True}), 409)
+            self.assertEqual(post({"model": 0, "quant": 5, "context": 0, "folder": tmp, "measure": True}), 409)
+            self.assertEqual(post({"model": 1, "quant": 0, "context": 1, "folder": tmp, "measure": True}), 409)
+            self.assertEqual(post("q3"), 409)
+            self.assertEqual(post({"model": 1, "quant": 0, "context": 0, "folder": tmp, "measure": True}), 200)
+            r.end()
+            self.assertIsNone(r.error)
+            self.assertEqual(r.result, {"model": "ik2", "quant": "", "context": 16384, "folder": tmp,
+                                        "measure": False})        # (Inkling has no speed test)
+
+    def test_not_found_the_user_shows_where_it_is(self):
+        """The model not found: a place on this PC where the user has it (checked as it is typed), or "" for the
+        download - anything else refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            def body():
+                S.step(5, "the model")
+                one = S.UI.locate("The model is not on this PC", ["Show where it is."], "Download it (29 GB)")
+                two = S.UI.locate("The model is not on this PC", ["It is not there."], "Download it (29 GB)")
+                return one, two
+
+            r = Run(body)
+            q = r.state(lambda s: s["question"] is not None)["question"]
+            self.assertEqual((q["kind"], [o["label"] for o in q["options"]]), ("locate", ["Download it (29 GB)"]))
+            nowhere = str(Path(tmp) / "nowhere")
+            self.assertFalse(call(r.url, path=f"/api/have?path={nowhere}", token=r.token)[1]["exists"])
+            post = lambda v: call(r.url, "POST", "/api/answer", {"id": q["id"], "value": v}, r.token)[0]  # noqa: E731
+            self.assertEqual(post(nowhere), 409)
+            self.assertEqual(post("relative"), 409)
+            self.assertEqual(post(tmp), 200)
+            q = r.state(lambda s: s["question"] is not None and s["question"]["id"] != q["id"])["question"]
+            self.assertEqual(post(""), 200)
+            r.end()
+            self.assertIsNone(r.error)
+            self.assertEqual(r.result, (tmp, None))
 
     def test_a_folder_without_room_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

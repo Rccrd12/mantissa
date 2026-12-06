@@ -30,8 +30,8 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   once it listens (`app_note`, serve/server.py) and `{"state": "restarting"}` while it starts again (a model switch,
   new settings, an update); the window then shows its page, again only when the address changes (the page reloads
   itself after a restart). The first start's setup runs in the window: `mantissa.py` serves its page
-  (`tools/setup_web.py`, `tools/setup_page/`: the steps, what runs now with its progress, the questions as cards with
-  buttons, each step's checks and output) on 127.0.0.1 and writes its address to the note with `{"state": "setup"}`;
+  (`tools/setup_web.py`, `tools/setup_page/`: the steps, every choice on one card with Install - `mantissa.py`'s
+  `window_choices` - what runs now with its progress, each step's checks; the commands, licenses and output only in `mantissa-setup.log`) on 127.0.0.1 and writes its address to the note with `{"state": "setup"}`;
   once the setup is done the page says the model loads until the server's page replaces it. A failure stays on the
   setup's page with Try again (exit 77: the app starts the setup again) and the log. Mantissa stopping with an error
   any other time (`setup.fail` leaves `{"state": "failed"}` in the note, or an exit code) puts the splash back with

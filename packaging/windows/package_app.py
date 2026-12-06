@@ -1,12 +1,14 @@
 """packaging/windows/package_app.py - Mantissa for Windows: the folder Mantissa-Setup.exe installs (mantissa.iss), and
 the same folder as a portable zip, from the engines the release workflow compiled.
 
-    python packaging/windows/package_app.py --engine build/mantissa.exe --vision build-vision/bin/mantissa-vision.exe \\
+    python packaging/windows/package_app.py --engine build/mantissa.exe --ik2 build/mantissa-ik2.exe \\
+        --vision build-vision/bin/mantissa-vision.exe \\
         --cuda C:\\cuda --llama third_party/llama.cpp --archs 75,80,86,89,120 --ptx 120 --version v1.2.0 --out dist
 
 makes dist/Mantissa/ (and dist/Mantissa-Windows-portable.zip with its .sha256), laid out as a source checkout is, so
 mantissa.py runs from it unchanged - except that nothing is compiled there (mantissa.prebuilt()):
-  build/              mantissa.exe (Qwen4-35B-A3B's engine, for the GPUs in --archs), the CUDA libraries it and the
+  build/              mantissa.exe (Qwen4-35B-A3B's engine, for the GPUs in --archs), mantissa-ik2.exe (Inkling 2
+                      Mini's, for those from sm_80: the setup offers it there), the CUDA libraries they and the
                       vision encoder load (cuBLAS, the CUDA runtime), MANTISSA-BUILD.json saying "prebuilt"
   build-vision/bin/   mantissa-vision.exe, the image encoder (llama.cpp's mtmd), and its MANTISSA-BUILD.json
   python/             the embeddable CPython for Windows with the setup's and the server's packages and Textual (the
@@ -115,6 +117,8 @@ def sha256_file(path: Path) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", required=True, help="the built mantissa.exe (STRATA_PORTABLE=ON)")
+    ap.add_argument("--ik2", help="the built mantissa-ik2.exe (STRATA_PORTABLE=ON): Inkling 2 Mini's engine (without "
+                                  "it the setup offers Qwen4-35B-A3B alone)")
     ap.add_argument("--vision", help="the built mantissa-vision.exe (without it the model reads text only)")
     ap.add_argument("--cuda", required=True, help="the CUDA toolkit it was built with (its DLLs are taken from it)")
     ap.add_argument("--llama", required=True, help="the llama.cpp checkout at the pinned commit (its gguf-py)")
@@ -145,6 +149,8 @@ def main() -> int:
     build = dist / "build"
     build.mkdir()
     shutil.copy2(a.engine, build / "mantissa.exe")
+    if a.ik2:
+        shutil.copy2(a.ik2, build / "mantissa-ik2.exe")
     for pat in CUDA_DLLS:
         hits = sorted(p for p in cuda.rglob(pat) if p.is_file())
         if not hits:
@@ -154,7 +160,7 @@ def main() -> int:
         print(f"build: {hits[0].name} ({hits[0].stat().st_size / 2**20:.0f} MiB)", flush=True)
         shutil.copy2(hits[0], build / hits[0].name)
     stamp = {"prebuilt": a.version, "commit": commit, "archs": archs, "ptx": a.ptx, "cuda": cuda_ver,
-             "driver_min": DRIVER_MIN, "targets": ["mantissa"], "date": time.strftime("%Y-%m-%d %H:%M")}
+             "driver_min": DRIVER_MIN, "targets": ["mantissa"] + (["mantissa-ik2"] if a.ik2 else []), "date": time.strftime("%Y-%m-%d %H:%M")}
     (build / "MANTISSA-BUILD.json").write_text(json.dumps(stamp, indent=1), encoding="utf-8")
     if a.vision:
         vbin = dist / "build-vision" / "bin"

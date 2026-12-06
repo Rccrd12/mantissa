@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -332,7 +333,7 @@ class Qwen4Quants(unittest.TestCase):
         same = lambda h, n: [n, Q4_SHARDS[1]] if h == sha else [n]   # noqa: E731
         asked = []
 
-        def offer(a, label, d, files, m):
+        def offer(a, label, d, files, m, extra_gb=0):
             asked.append([f.name for f in files if mantissa.file_incomplete(m, f)])
             return False
         with patch.object(mantissa, "qwen_entry", lambda k: entry), patch.object(mantissa, "qwen_same_file", same), \
@@ -504,6 +505,22 @@ class Qwen4(unittest.TestCase):
         self.assertEqual(mantissa.without_dflash2(list(args))[args.index("--spec") + 1], "2")
         self.assertNotIn("--dflash2", mantissa.without_dflash2(list(args)))
         self.assertEqual(mantissa.without_dflash2(["--spec", "2"]), ["--spec", "2"])
+        # the calibration keeping the MTP drafter: DFlash 2's flags wait in "dflash2_off", so the dashboard's Drafting
+        # still offers it (they were dropped before: Drafting showed MTP and Off only)
+        tok = type("T", (), dict(encode=lambda self, t, parse_special=False: [1, 2, 3]))()
+        st = type(sys)("strata_tokenizer")
+        st.Tokenizer = type("Tok", (), dict(from_dir=staticmethod(lambda d: tok)))
+        for rates, kept in (([50.0, 60.0], False), ([70.0, 60.0], True), ([60.0, 62.0], True)):   # (within 5%: DFlash 2)
+            with patch.object(mantissa, "ROOT", self.d), patch.dict(sys.modules, {"strata_tokenizer": st}), \
+                    patch.object(mantissa, "qwen_decode_rate", side_effect=list(rates)), \
+                    patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
+                self.assertEqual(mantissa.qwen_dflash2_calibration(p), kept)
+            c = json.loads(p.read_text())
+            self.assertEqual("--dflash2" in c["args"], kept)
+            self.assertEqual(c.get("dflash2_off"), None if kept else ["--dflash2", str(df)])
+            if not kept:
+                c["args"] += c.pop("dflash2_off")         # (as the dashboard switches it on again)
+                p.write_text(json.dumps(c))
 
 
 class Tiers(unittest.TestCase):
@@ -571,6 +588,106 @@ class Tiers(unittest.TestCase):
         p.write_text(json.dumps(c))
         self.assertEqual(write(A())[2], "1500")
         self.assertEqual(write(A(700))[2], "700")
+
+
+class OnThisPC(unittest.TestCase):
+    def test_a_quant_already_here_is_seen_in_a_moment(self):
+        """The choices' card marks a quant whose files are in the models folder at their published sizes (sparse files
+        here: nothing is read, the sha256 is checked later)."""
+        key = mantissa.QWEN_QUANTS[0]
+        m = mantissa.qwen_entry(key)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mantissa, "configs", return_value=[]), \
+                patch.object(mantissa.MI, "elsewhere", return_value=[]):
+            models = Path(tmp)
+            self.assertFalse(mantissa.qwen_on_pc(models, key))
+            d = models / mantissa.QWEN_UNSLOTH[key][0]
+            d.mkdir()
+            for n in m["files"]:
+                with open(d / n, "wb") as f:
+                    f.truncate(m["files"][mantissa.hf_name(m, d / n)])
+            self.assertTrue(mantissa.qwen_on_pc(models, key))
+            with open(d / n, "r+b") as f:                  # (one cut short: not there)
+                f.truncate(10)
+            self.assertFalse(mantissa.qwen_on_pc(models, key))
+
+    def test_every_quant_looked_for_at_once(self):
+        """Step 5's search in the window: a quant's files anywhere under the folders searched, under their names, at
+        their published sizes - its key and their folder; a quant with one file missing is not there."""
+        key, two = mantissa.QWEN_QUANTS[0], mantissa.QWEN_QUANTS[1]
+        a = types.SimpleNamespace(no_search=False)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mantissa, "configs", return_value=[]), \
+                patch.object(mantissa.MI, "elsewhere", return_value=[]), patch.object(mantissa, "say"):
+            got = Path(tmp) / "Downloads" / "x"
+            got.mkdir(parents=True)
+            for k, cut in ((key, False), (two, True)):
+                m = mantissa.qwen_entry(k)
+                names = list(m["files"])
+                for n in names[1:] if cut else names:     # (its first shard missing)
+                    with open(got / n, "wb") as f:
+                        f.truncate(m["files"][mantissa.hf_name(m, got / n)])
+            have, where = mantissa.models_on_pc(a, Path(tmp) / "models", [key, two], False, roots=[Path(tmp)])
+            self.assertEqual((have, where), ({key}, [got]))
+
+
+class OtherQuants(unittest.TestCase):
+    def test_the_quants_this_pc_has_are_offered(self):
+        """Mantissa's window, step 5: the quant chosen is not on this PC but others are - use one of them, or download
+        the one chosen; none - the user shows a folder (another quant there: offered too), or downloads."""
+        q = list(mantissa.QWEN_QUANTS)
+        a = types.SimpleNamespace(yes=False)
+        seen = {}
+
+        def choose(question, intro, options, default, yes, outro=()):
+            seen.update(question=question, labels=[o[0] for o in options], default=default)
+            return seen["pick"]
+
+        def on_pc(found, shown=()):
+            def f(a, models, keys, inkling, roots=None):
+                return (set(shown), [Path("/x")]) if roots else (set(found), [Path("/m")])
+            return f
+        with patch.object(mantissa, "choose", choose):
+            with patch.object(mantissa, "models_on_pc", on_pc({q[0], q[6]})):
+                self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[0], 29), q[0])   # (the one chosen)
+                seen["pick"] = 1
+                self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[2], 29), q[6])
+                self.assertEqual(len(seen["labels"]), 3)                   # (two found, and the download)
+                self.assertTrue(seen["labels"][-1].startswith("Download "))
+                seen["pick"] = 2
+                self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[2], 29), q[2])
+            ui = types.SimpleNamespace(locate=lambda question, intro, download: "/x")
+            with patch.object(mantissa, "models_on_pc", on_pc(set(), {q[4]})), patch.object(mantissa.S, "UI", ui):
+                seen["pick"] = 0
+                self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[0], 29), q[4])
+                self.assertEqual(a.search_roots, [Path("/m"), Path("/x")])
+            ui = types.SimpleNamespace(locate=lambda question, intro, download: None)
+            with patch.object(mantissa, "models_on_pc", on_pc(set())), patch.object(mantissa.S, "UI", ui):
+                self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[0], 29), q[0])    # (downloaded)
+
+
+class Contexts(unittest.TestCase):
+    """The context's menu: up to 1M (Qwen4-35B-A3B's own), each size with the memory its KV cache takes on this card,
+    the one for the VRAM recommended."""
+
+    def test_menu(self):
+        seen = {}
+
+        def choose(question, intro, options, default, yes, outro=()):
+            seen["options"], seen["default"] = options, default
+            return len(options) - 1
+
+        a = type("A", (), dict(context=None, yes=False))()
+        with patch.object(mantissa, "choose", choose):
+            got = mantissa.choose_context(a, None, mantissa.QWEN4_CONTEXTS, 65536,
+                                          lambda c: mantissa.qwen4_kv_text(c, 8.0))
+        self.assertEqual(got, 1048576)
+        labels = [o[0] for o in seen["options"]]
+        self.assertEqual(labels[-3:], ["256K tokens", "512K tokens", "1M tokens"])
+        self.assertEqual([o[1] for o in seen["options"]], [None, None, "recommended", None, None, None, None])
+        self.assertEqual(seen["default"], 2)
+        self.assertEqual(seen["options"][2][2], "0.4 GB of VRAM for its memory")              # (4-bit, all in VRAM)
+        self.assertRegex(seen["options"][-1][2], r"^0\.\d GB of VRAM \+ 1\d\.\d GB of RAM for its memory$")
+        a.context = 4096                                                                     # (--context: not asked)
+        self.assertEqual(mantissa.choose_context(a, None), 4096)
 
 
 class TierBench(unittest.TestCase):

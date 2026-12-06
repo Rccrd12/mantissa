@@ -15,9 +15,31 @@ part of Windows 10 and 11) instead of a browser tab, with Mantissa's icon in the
 loads it (or just write: the first message loads the one shown). Nothing takes the GPU until then. No console opens:
 Mantissa, its engine and everything they start run with no window, their output in `mantissa-output.log`.
 
-**The first setup runs in the app's window.** The PC check, the quant (GSQ-RCO IQ3_XXS recommended under 10 GB of
-VRAM, as before), the context, the folder the model goes to (typed or picked with Browse, the free space checked), the download with its progress bar, the pack and the drafter's measuring are steps in
-Mantissa's window, the questions as cards with buttons, each step's checks and output a click away. A failure says why
+**Inkling 2 Mini in Mantissa for Windows.** The setup asks which model first: Qwen4-35B-A3B (recommended) or Inkling 2
+Mini, whose engine (`mantissa-ik2.exe`, from the RTX 30 series on) now comes with Mantissa-Setup.exe. Inkling's setup
+is shorter: the context (up to 128K under a 24 GB card, 256K on one), the folder, the model found on the PC or
+downloaded after asking (17.6 GB), its tokenizer, the config; it reads text only for now. A card too small for Qwen4 gets
+Inkling without the question, an RTX 20 gets Qwen4. `--model inkling-2-mini` sets it up without asking.
+
+**The thinking budget is 0 (no limit) by default**, in the setup's configs and in Settings; a value you saved stays.
+
+**Drafting.** The speed calibration measures three answers of 256 tokens with each drafter (two in code) and keeps
+DFlash 2 unless the MTP drafter is at least 5% faster, and the window says what it chose with both speeds. When it
+keeps the MTP drafter, DFlash 2 stays one of Drafting's choices on the Models page (it was dropped from the config).
+
+**Contexts up to 1M for Qwen4-35B-A3B.** The setup offers 512K and 1M besides 16K-256K (the model's own context is
+1M), each with the VRAM and RAM its memory takes on this card; the recommendation still goes by the VRAM (64K on 8-14
+GB). The dashboard's Context size goes up to 1M too.
+
+**The first setup runs in the app's window, and asks everything on one card.** After the PC check, the model
+(Qwen4-35B-A3B or Inkling 2 Mini), its quant (GSQ-RCO IQ3_XXS recommended under 10 GB of VRAM, as before), the context,
+the folder the model goes to (typed or picked with Browse, the free space checked) and the speed test are on one card,
+set to what fits the PC; Install starts the rest, which asks nothing more. A quant already on the PC (the models folder,
+Hugging Face's or LM Studio's) says "On this PC" and comes chosen. After Install the setup looks for every quant on the
+PC at once: the one chosen is used from where it is; when only others are there, it asks whether to use one of them or
+download the one chosen; when none is, it asks before downloading: show the folder where you have it (any file name)
+and it is used from there, or Download. The steps on the left are five (This PC, Choices, Download,
+Preparing, Speed test), Inkling's four. The commands, the licenses and the rest stay in `mantissa-setup.log`. A failure says why
 and what to do, with Try again and the log; closing the window stops the setup, and the next start continues where it
 stopped. If Mantissa stops with an error later, the window says why with the end of its output instead of a console.
 `START-MANTISSA.bat` run by hand keeps the setup's screen in the console.

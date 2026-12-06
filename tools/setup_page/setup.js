@@ -21,7 +21,6 @@ let skew = 0;            // the setup's clock minus this page's (seconds)
 let viewed = null;       // the step shown (null: the one running)
 let shownQ = null;       // the question on the page: its id
 let pick = 0;            // the option chosen in a list
-let logStep = null, logNext = 0, logOpen = false, logBusy = false;
 
 function h(tag, attrs, ...kids) {
   const e = document.createElement(tag);
@@ -84,39 +83,64 @@ function gone() {
 // ------------------------------------------------------------------------------------------------ drawing
 function render() {
   const s = S;
-  const running = s.steps.find((x) => x.n === s.cur);
-  const view = viewed != null ? s.steps.find((x) => x.n === viewed) : running;
+  const steps = grouped(s.steps, s.cur);
+  const running = steps.find((x) => x.ns.includes(s.cur));
+  const view = viewed != null ? steps.find((x) => x.n === viewed) : running;
   $("sub").textContent = [s.model || "Setup", s.version ? `v${s.version}` : ""].filter(Boolean).join(" · ");
-  drawSteps(s, view);
-  drawHead(s, view, running);
+  drawSteps(s, steps, view, running);
+  drawHead(s, steps, view, running);
   drawAsk(s);
   drawNow(s, view, running);
-  const shown = s.phase === "starting" && viewed == null ? null : view;   // (done: the card alone)
-  drawChecks(shown);
-  drawLog(shown);
+  drawChecks(view);                     // (done too: the last step's results under the card - the drafter's)
 }
 
-function drawSteps(s, view) {
+/** The setup's steps as the rail lists them: the ones the plan gives the same short name (3-5: "Download") are one,
+    running while any of them is, its checks all of theirs. */
+function grouped(steps, cur) {
+  const out = [];
+  for (const st of steps) {
+    const g = out[out.length - 1];
+    if (g && st.short && g.short === st.short) g.parts.push(st);
+    else out.push({ n: st.n, short: st.short, parts: [st] });
+  }
+  return out.map(({ n, short, parts }) => {
+    const states = parts.map((p) => p.state);
+    const ns = parts.map((p) => p.n);
+    const started = parts.filter((p) => p.t0);
+    const state = states.includes("fail") ? "fail"
+      : states.includes("run") ? "run"
+      : states.every((x) => x === "wait") ? "wait"
+      : states.includes("wait") ? "run"                  // (one done, the next not started yet)
+      : states.includes("warn") ? "warn" : "done";
+    const now_ = parts.find((p) => p.n === cur && p.t0) || started[started.length - 1];
+    return { n, ns, short, state, title: parts.length > 1 && short ? short : now_ ? now_.title : parts[0].title,
+             t0: started.length ? started[0].t0 : null,
+             t1: state === "done" || state === "warn" || state === "fail" ? Math.max(...started.map((p) => p.t1 || 0)) || null : null,
+             notes: parts.flatMap((p) => p.notes) };
+  });
+}
+
+function drawSteps(s, steps, view, running) {
   const list = $("steps");
-  list.replaceChildren(...s.steps.map((st) => {
+  list.replaceChildren(...steps.map((st) => {
     const t = st.t0 ? clock((st.t1 || now()) - st.t0) : "";
     const icon = st.state === "run" ? "" : ICON[st.state] || "";
     return h("li", {},
       h("button", {
         class: `step step--${st.state}${view && view.n === st.n ? " is-viewed" : ""}`,
         disabled: st.state === "wait",
-        "aria-current": st.n === s.cur ? "step" : null,
-        onclick: () => { viewed = st.n === s.cur ? null : st.n; render(); },
+        "aria-current": st === running ? "step" : null,
+        onclick: () => { viewed = st === running ? null : st.n; render(); },
       }, h("span", { class: "dot", html: icon }), h("span", { class: "step__title", title: st.title }, st.short || st.title),
          h("span", { class: "step__time" }, st.state === "run" ? t : st.t1 ? t : "")));
   }));
-  const done = s.steps.filter((x) => ["done", "warn"].includes(x.state)).length;
-  const total = s.steps.length || 1;
+  const done = steps.filter((x) => ["done", "warn"].includes(x.state)).length;
+  const total = steps.length || 1;
   $("meter").style.width = `${s.phase === "starting" ? 100 : Math.round(100 * done / total)}%`;
 }
 
-function drawHead(s, view, running) {
-  const idx = view ? s.steps.indexOf(view) + 1 : 0;
+function drawHead(s, steps, view, running) {
+  const idx = view ? steps.indexOf(view) + 1 : 0;
   const titles = {
     starting: ["All set", "Starting Mantissa"],
     failed: ["Setting Mantissa up", "The setup stopped"],
@@ -124,8 +148,8 @@ function drawHead(s, view, running) {
     nothing: ["Setting Mantissa up", "Nothing was downloaded"],
   };
   let [kicker, title] = titles[s.phase] || ["Setting Mantissa up", view ? view.title : "Starting…"];
-  if (viewed != null && view) [kicker, title] = [`Step ${idx} of ${s.steps.length}`, view.title];
-  else if (s.phase === "setup" && view) kicker = `Step ${idx} of ${s.steps.length}`;
+  if (viewed != null && view) [kicker, title] = [`Step ${idx} of ${steps.length}`, view.title];
+  else if (s.phase === "setup" && view) kicker = `Step ${idx} of ${steps.length}`;
   $("kicker").textContent = kicker;
   $("title").textContent = title;
   $("back").hidden = viewed == null;
@@ -161,47 +185,9 @@ function drawChecks(view) {
   if (!view) { box.replaceChildren(); return; }
   box.replaceChildren(...view.notes.map((n) =>
     h("div", { class: `check check--${n.kind}` }, h("span", { class: "ico", html: ICON[n.kind] || "" }),
-      h("span", { class: "check__text" }, n.text))));
+      h("span", { class: "check__text" }, cap(n.text)))));
 }
 
-// ------------------------------------------------------------------------------------------------ the output
-function drawLog(view) {
-  const box = $("details-box");
-  if (!view || !view.lines) { box.hidden = true; return; }
-  box.hidden = false;
-  $("details-count").textContent = `${view.lines} line${view.lines === 1 ? "" : "s"}`;
-  if (logStep !== view.n) {
-    logStep = view.n;
-    logNext = 0;
-    $("log").replaceChildren();
-  }
-  if (logOpen) fetchLog();
-}
-
-async function fetchLog() {
-  if (logBusy || logStep == null) return;
-  logBusy = true;
-  try {
-    const step = logStep;
-    const r = await api(`/api/out?step=${step}&from=${logNext}`);
-    if (step !== logStep) return;
-    const pre = $("log");
-    const atEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
-    const frag = document.createDocumentFragment();
-    for (const l of r.lines) frag.append(h("span", { class: `l-${l.kind}` }, (l.kind === "ok" ? "✓ " : l.kind === "warn" ? "! " : "") + l.text + "\n"));
-    pre.append(frag);
-    while (pre.childNodes.length > 3000) pre.firstChild.remove();
-    logNext = r.next;
-    if (atEnd) pre.scrollTop = pre.scrollHeight;
-  } catch (e) { /* the next state brings it */ } finally { logBusy = false; }
-}
-
-$("details-toggle").addEventListener("click", () => {
-  logOpen = !logOpen;
-  $("details-toggle").setAttribute("aria-expanded", String(logOpen));
-  $("log").hidden = !logOpen;
-  if (logOpen) { fetchLog().then(() => { const p = $("log"); p.scrollTop = p.scrollHeight; }); }
-});
 $("back").addEventListener("click", () => { viewed = null; render(); });
 
 // ------------------------------------------------------------------------------------------------ a question
@@ -218,12 +204,23 @@ function drawAsk(s) {
   shownQ = q.id;
   pick = q.default || 0;
   box.className = `card ask ask--${q.kind}`;
-  const kicker = { fail: "What went wrong", nothing: "Nothing to start yet", choose: "Your choice", folder: "Your choice" }[q.kind] || "Question";
+  const kicker = { fail: "What went wrong", nothing: "Nothing to start yet", choose: "Your choice", folder: "Your choice",
+                   choices: "Your choices", locate: "Not found" }[q.kind] || "Question";
   const kids = [h("div", { class: "ask__kicker" }, kicker), h("h2", { class: "ask__title" }, cap(q.question))];
   for (const t of q.intro || []) if (t) kids.push(h("p", { class: "ask__text" }, cap(t)));
-  kids.push(...context(q.context || []));
+  kids.push(...(q.context || []).map((p) => h("p", { class: "ask__text" }, cap(p.text))));
+  if (q.facts) kids.push(h("dl", { class: "facts" }, q.facts.flatMap((f) => [h("dt", {}, f.name), h("dd", {}, cap(f.value))])));
   let actions;
-  if (q.kind === "folder") {
+  if (q.kind === "choices") {
+    kids.push(...choicesForm(q));
+    actions = [h("span", { class: "grow total", id: "total" }),
+               h("button", { class: "btn btn--pri", id: "go", onclick: () => answer(q, { ...form }) }, "Install")];
+  } else if (q.kind === "locate") {
+    kids.push(haveField(q));
+    actions = [h("button", { class: "btn", onclick: () => answer(q, "") }, q.options[0].label),
+               h("button", { class: "btn btn--pri", id: "go", disabled: true, onclick: () => answer(q, form.have) },
+                 "Use it from there")];
+  } else if (q.kind === "folder") {
     kids.push(folderField(q));
     actions = [h("span", { class: "grow" }),
                h("button", { class: "btn btn--pri", id: "go", onclick: () => answer(q, $("folder").value) }, "Continue")];
@@ -246,7 +243,10 @@ function drawAsk(s) {
   kids.push(h("div", { class: "ask__actions" }, actions));
   box.replaceChildren(...kids);
   if (q.kind === "folder") showFolder(q.info);
-  const first = box.querySelector(q.kind === "choose" ? ".opt.is-on" : q.kind === "folder" ? "#go" : ".btn--pri");
+  if (q.kind === "choices") drawChoices(q);
+  if (q.kind === "locate") { form = { have: "" }; bad.have = true; bad.folder = false; }
+  const first = box.querySelector(q.kind === "choose" ? ".opt.is-on" : q.kind === "folder" || q.kind === "choices" ? "#go"
+    : q.kind === "locate" ? "#have" : ".btn--pri");
   if (first) first.focus({ preventScroll: true });
   $("body").scrollTop = 0;
 }
@@ -257,24 +257,162 @@ function folderField(q) {
   const input = h("input", { class: "field", id: "folder", type: "text", spellcheck: "false", autocomplete: "off",
                              value: q.path, "aria-label": "The models folder" });
   let timer = null;
-  input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => checkFolder(input.value), 250); });
-  input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); answer(q, input.value); } });
+  input.addEventListener("input", () => {
+    if (q.kind === "choices") form.folder = input.value;
+    clearTimeout(timer); timer = setTimeout(() => checkFolder(input.value), 250);
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); answer(q, q.kind === "choices" ? { ...form } : input.value); }
+  });
   const row = h("div", { class: "folder" }, input);
   if (q.can_pick) {
     row.append(h("button", { class: "btn", onclick: async (e) => {
-      e.currentTarget.disabled = true;
+      const b = e.currentTarget;
+    b.disabled = true;
       try {
         const r = await api("/api/pick-folder", { start: input.value });
-        if (r.path) { input.value = r.path; checkFolder(r.path); }
-      } finally { e.currentTarget.disabled = false; }
+        if (r.path) { input.value = r.path; if (q.kind === "choices") form.folder = r.path; checkFolder(r.path); }
+      } finally { b.disabled = false; }
     } }, "Browse…"));
   }
   return h("div", {}, row, h("p", { class: "folder__info", id: "folder-info" }),
-           h("p", { class: "ask__outro" }, `The model goes into its own folder inside it: ${q.sub}`));
+           q.kind === "choices" ? null : h("p", { class: "ask__outro" }, `The model goes into its own folder inside it: ${q.sub}`));
+}
+
+// ------------------------------------------------------------------------------------------------ the choices
+/** Every choice on one card (the model, its quant, the context, the folder, the drafter measured or not), set to
+    what fits this PC; Install sends them all.  Nothing is asked after it. */
+let form = {};
+
+const chosenModel = (q) => q.models[form.model];
+const chosenQuant = (q) => chosenModel(q).quants[form.quant];
+
+function choicesForm(q) {
+  const m = q.models[q.model];
+  form = { model: q.model, quant: m.quant, context: m.context, folder: q.path, measure: true };
+  bad.folder = bad.have = false;
+  const row = (label, id, ...kids) => h("div", { class: "row", id }, h("div", { class: "row__label" }, label),
+                                        h("div", { class: "row__ctl" }, ...kids));
+  return [h("div", { class: "rows" },
+    row("Model", "row-model", h("div", { class: "seg seg--wide", id: "models", role: "radiogroup", "aria-label": "Model" }),
+        h("p", { class: "row__about", id: "model-about" })),
+    row("Quant", "row-quant", h("div", { class: "pick", id: "quant" }),
+        h("p", { class: "row__about", id: "quant-about" })),
+    row("Context", "row-context", h("div", { class: "seg", id: "contexts", role: "radiogroup", "aria-label": "Context" }),
+        h("p", { class: "row__about", id: "context-about" })),
+    row("Folder", "row-folder", folderField(q)),
+    row("Speed test", "row-measure", h("label", { class: "tick" },
+          h("input", { type: "checkbox", id: "measure", checked: true,
+                        onchange: (e) => { form.measure = e.target.checked; } }),
+          h("span", {}, q.measure_label)),
+        h("p", { class: "row__about" }, q.measure_about)))];
+}
+
+/** The card after a change: what the model chosen offers (its quants, contexts), what it downloads. */
+function drawChoices(q) {
+  const m = chosenModel(q);
+  if (form.quant >= m.quants.length) form.quant = m.quant;
+  if (form.context >= m.contexts.length) form.context = m.context;
+  const qu = chosenQuant(q);
+  $("row-model").hidden = q.models.length < 2;
+  segs($("models"), q.models.map((x) => [x.label, x.note]), form.model, (i) => {
+    form.model = i; form.quant = q.models[i].quant; form.context = q.models[i].context; drawChoices(q);
+  });
+  $("model-about").textContent = m.about || "";
+  $("row-quant").hidden = m.quants.length < 2;
+  dropdown($("quant"), m.quants, form.quant, (i) => { form.quant = i; drawChoices(q); });
+  $("quant-about").textContent = qu.about || "";
+  segs($("contexts"), m.contexts.map((c) => [c.label, c.note]), form.context, (i) => { form.context = i; drawChoices(q); });
+  const memory = qu.memory ? qu.memory[form.context] : "";
+  const ctx = m.contexts[form.context];
+  $("context-about").textContent = [ctx.note ? cap(ctx.note) : "", memory ? cap(memory) : ""].filter(Boolean).join(". ") ||
+    "How much text the model sees at once: the chat, files, tool output.";
+  $("row-measure").hidden = !m.measure;
+  $("total").textContent = qu.on_pc ? "Already on this PC: nothing to download for the model"
+    : `About ${Math.round(qu.size_gb)} GB to download`;
+  checkFolder(form.folder);
+}
+
+/** A list to pick one from, drawn like the page (Windows' own menu of a <select> is white and blue): the one chosen
+    on a button, the others in a panel under it - the name, its size, "Recommended" on the one for this PC. */
+function dropdown(box, items, on, pick) {
+  const line = (x) => [h("span", { class: "pick__name" }, x.label),
+                       h("span", { class: "pick__size" }, `${x.size_gb.toFixed(1)} GB`),
+                       x.note ? h("span", { class: "opt__note" }, cap(x.note)) : null];
+  const close = () => { box.classList.remove("is-open"); btn.setAttribute("aria-expanded", "false"); };
+  const btn = h("button", { class: "pick__btn", type: "button", "aria-haspopup": "listbox", "aria-expanded": "false",
+                            onclick: () => {
+                              const open = !box.classList.contains("is-open");
+                              box.classList.toggle("is-open", open);
+                              btn.setAttribute("aria-expanded", String(open));
+                              if (open) (list.querySelector(".is-on") || list.firstChild).focus();
+                            } },
+                ...line(items[on]), h("span", { class: "pick__caret", "aria-hidden": "true" }));
+  const list = h("ul", { class: "pick__list", role: "listbox" }, items.map((x, i) => h("li", {
+    class: `pick__item${i === on ? " is-on" : ""}`, role: "option", "aria-selected": String(i === on), tabindex: "-1",
+    onclick: () => { close(); pick(i); },
+    onkeydown: (e) => {
+      const all = [...list.children], k = all.indexOf(e.currentTarget);
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault(); e.stopPropagation();
+        all[(k + (e.key === "ArrowDown" ? 1 : all.length - 1)) % all.length].focus();
+      } else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); close(); pick(k); }
+      else if (e.key === "Escape") { e.preventDefault(); close(); btn.focus(); }
+    },
+  }, ...line(x))));
+  box.replaceChildren(btn, list);
+}
+document.addEventListener("click", (e) => {
+  for (const b of document.querySelectorAll(".pick.is-open")) if (!b.contains(e.target)) b.classList.remove("is-open");
+});
+
+/** The model not found: where the user has it (a folder, or the file) - typed or picked with Browse. */
+function haveField(q) {
+  const input = h("input", { class: "field", id: "have", type: "text", spellcheck: "false", autocomplete: "off",
+                             placeholder: "The folder with the model's .gguf files", "aria-label": "Where the model is" });
+  let timer = null;
+  input.addEventListener("input", () => {
+    form.have = input.value.trim();
+    clearTimeout(timer); timer = setTimeout(checkHave, 250);
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !bad.have) { e.preventDefault(); answer(q, form.have); }
+  });
+  const browse = h("button", { class: "btn", onclick: async (e) => {
+    const b = e.currentTarget;
+    b.disabled = true;
+    try {
+      const r = await api("/api/pick-folder", { start: input.value });
+      if (r.path) { input.value = r.path; form.have = r.path; checkHave(); }
+    } finally { b.disabled = false; }
+  } }, "Browse…");
+  return h("div", {}, h("div", { class: "folder" }, input, q.can_pick ? browse : null),
+           h("p", { class: "folder__info", id: "have-info" }));
+}
+
+async function checkHave() {
+  const el = $("have-info");
+  if (!form.have) { el.textContent = ""; bad.have = true; gate(); return; }
+  try {
+    const r = await api(`/api/have?path=${encodeURIComponent(form.have)}`);
+    el.classList.toggle("is-bad", !r.exists);
+    el.textContent = r.exists ? "" : "This folder is not on this PC.";
+    bad.have = !r.exists;
+    gate();
+  } catch (e) { /* typed on */ }
+}
+
+function segs(box, items, on, pick) {
+  box.replaceChildren(...items.map(([label, note], i) => h("button", {
+    class: `seg__btn${i === on ? " is-on" : ""}${note ? " is-rec" : ""}`, role: "radio", "aria-checked": String(i === on),
+    title: note ? cap(note) : null, onclick: () => pick(i),
+  }, label)));
 }
 
 async function checkFolder(path) {
-  try { showFolder(await api(`/api/folder?path=${encodeURIComponent(path)}`)); } catch (e) { /* typed on */ }
+  const q = S && S.question;
+  const more = q && q.kind === "choices" ? `&need=${chosenQuant(q).need_gb}&sub=${encodeURIComponent(chosenQuant(q).sub)}` : "";
+  try { showFolder(await api(`/api/folder?path=${encodeURIComponent(path)}${more}`)); } catch (e) { /* typed on */ }
 }
 
 function showFolder(info) {
@@ -282,26 +420,15 @@ function showFolder(info) {
   if (!el || !info) return;
   el.classList.toggle("is-bad", !!info.error);
   el.textContent = info.error || `${Math.round(info.free_gb)} GB free there · the model needs about ${Math.round(info.need_gb)} GB`;
-  const go = $("go");
-  if (go) go.disabled = !!info.error;
+  if (S && S.question && S.question.kind === "choices") el.textContent = info.error || `${Math.round(info.free_gb)} GB free there`;
+  bad.folder = !!info.error;
+  gate();
 }
+
+const bad = { folder: false, have: false };   // (what keeps Install or Continue off)
+function gate() { const go = $("go"); if (go) go.disabled = bad.folder || bad.have; }
 
 function cap(t) { t = String(t || "").trim(); return t.charAt(0).toUpperCase() + t.slice(1); }
-
-/** The lines said before a question: paragraphs, a path or a value set in; the exact commands - with the paragraph
- *  that introduces them and what follows them (run them yourself, --import-model) - folded away. */
-function context(paras) {
-  const out = [], more = [];
-  const isCmd = (p) => p.code != null && /^(curl|mkdir|wget|git|hf|python)\b/.test(p.code);
-  const first = paras.findIndex(isCmd);
-  paras.forEach((p, i) => {
-    const el = p.code != null ? h("div", { class: "ask__code" }, p.code) : h("p", { class: "ask__text" }, cap(p.text));
-    const intro = first > 0 && i === first - 1 && p.text != null && /:\s*$/.test(p.text);
-    (first >= 0 && (i >= first || intro) ? more : out).push(el);
-  });
-  if (more.length) out.push(h("details", { class: "ask__more" }, h("summary", {}, "The exact commands"), ...more));
-  return out;
-}
 
 function option(o, i) {
   const [name, ...rest] = o.label.split(/\s{2,}/);
@@ -331,11 +458,11 @@ async function answer(q, i) {
   if (!q || shownQ !== q.id) return;
   for (const b of $("ask").querySelectorAll("button")) b.disabled = true;
   try {
-    const value = q.kind === "choose" ? i : q.kind === "folder" ? i : valueOf(q, i);
+    const value = ["choose", "folder", "choices", "locate"].includes(q.kind) ? i : valueOf(q, i);
     const r = await api("/api/answer", { id: q.id, value });
-    if (!r.ok && q.kind === "folder") {
+    if (!r.ok && (q.kind === "folder" || q.kind === "choices")) {
       for (const b of $("ask").querySelectorAll("button")) b.disabled = false;
-      checkFolder(value);
+      checkFolder(q.kind === "folder" ? value : value.folder);
     } else if (!r.ok) shownQ = null;
   } catch (e) {
     for (const b of $("ask").querySelectorAll("button")) b.disabled = false;
