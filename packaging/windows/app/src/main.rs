@@ -68,6 +68,18 @@ struct App {
 }
 
 static APP: OnceLock<Arc<App>> = OnceLock::new();
+static T0: OnceLock<Instant> = OnceLock::new();
+
+/// What the app did, for a report (mantissa-app.log beside the notes; started again with each start).
+fn log(what: &str) {
+    let Some(a) = APP.get() else { return };
+    let t = T0.get_or_init(Instant::now).elapsed().as_secs_f32();
+    let line = format!("{t:8.1} s  {what}\n");
+    let p = a.root.join("mantissa-app.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
 
 fn app() -> &'static Arc<App> {
     APP.get().expect("started")
@@ -104,7 +116,10 @@ fn main() {
         })
         .cloned()
         .collect();
+    let _ = T0.set(Instant::now());
+    let _ = std::fs::remove_file(root.join("mantissa-app.log"));
     let _ = APP.set(Arc::new(App { root, start, token: token(), args, s: Mutex::new(State::default()) }));
+    log(&format!("Mantissa.exe {}: starts {}", env!("CARGO_PKG_VERSION"), app().start.display()));
     sys::app_id();
 
     let mut builder = tauri::Builder::default();
@@ -342,8 +357,12 @@ fn run_backend(h: AppHandle) {
             ("MANTISSA_START_UNLOADED", std::env::var("MANTISSA_START_UNLOADED").unwrap_or_else(|_| "1".into())),
         ]);
         let (pid, process) = match spawned {
-            Ok(x) => x,
+            Ok(x) => {
+                log(&format!("started, pid {}", x.0));
+                x
+            }
             Err(e) => {
+                log(&format!("could not start {}: {e}", bat.display()));
                 status(&h, "Mantissa did not start", &format!("{} could not be started: {e}. Install Mantissa again with Mantissa-Setup.exe.", bat.display()), true);
                 return;
             }
@@ -359,6 +378,7 @@ fn run_backend(h: AppHandle) {
         // its console window (to minimize it, and to bring it back when the server goes silent)
         for _ in 0..50 {
             if let Some(c) = sys::console_of(pid) {
+                log("its console found");
                 a.s.lock().unwrap().console = c;
                 break;
             }
@@ -368,6 +388,7 @@ fn run_backend(h: AppHandle) {
             std::thread::sleep(Duration::from_millis(200));
         }
         let rc = sys::wait(process);
+        log(&format!("ended with {rc}"));
         let (quitting, again) = {
             let mut s = a.s.lock().unwrap();
             s.process = 0;
@@ -385,6 +406,7 @@ fn run_backend(h: AppHandle) {
             continue;
         }
         if quitting {
+            log("Mantissa stopped: the app ends");
             h.exit(0);
             return;
         }
@@ -423,8 +445,9 @@ fn stop() {
         s.quitting = true;
         (s.pid, s.page.clone())
     };
-    let asked = page.map(|u| http(&u, "POST", "/api/app/quit", Some(&a.token)) == Some(200)).unwrap_or(false);
-    if !asked {
+    let answer = page.as_ref().and_then(|u| http(u, "POST", "/api/app/quit", Some(&a.token)));
+    log(&format!("the window closed: the server asked to stop ({answer:?})"));
+    if answer != Some(200) {
         sys::end_tree(pid);
         return;
     }
@@ -437,6 +460,7 @@ fn stop() {
         drop(s);
         std::thread::sleep(Duration::from_millis(250));
     }
+    log("the stop took too long: ended");
     sys::end_tree(pid);
 }
 
@@ -469,6 +493,7 @@ fn watch(h: AppHandle) {
         let url = note.get("url").and_then(Value::as_str).and_then(|u| Url::parse(u).ok()).filter(local);
         let state = note.get("state").and_then(Value::as_str).unwrap_or("");
         if state == "setup" && !setup_shown && console != 0 {
+            log("the setup runs in the console");
             setup_shown = true;
             sys::show(console, true);
             status(&h, "Setting Mantissa up", "In its console window: the PC check, the context, the model.", false);
@@ -485,6 +510,7 @@ fn watch(h: AppHandle) {
             let same = page.as_ref().map(|p| p.origin() == u.origin()).unwrap_or(false);
             if !same {
                 if let Some(w) = h.get_webview_window(WINDOW) {
+                    log(&format!("the server listens: {u}"));
                     if w.navigate(u.clone()).is_ok() {
                         let mut s = a.s.lock().unwrap();
                         s.page = Some(u.clone());
@@ -527,6 +553,7 @@ fn watch(h: AppHandle) {
         };
         let mut s = a.s.lock().unwrap();
         if long && !s.shown && console != 0 {
+            log("the server does not answer: its console shown");
             s.shown = true;
             drop(s);
             sys::show(console, true);

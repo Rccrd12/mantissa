@@ -350,7 +350,12 @@ jobs:
           catch { $code = [int]$_.Exception.Response.StatusCode }
           if ($code -ne 403) { throw "POST /api/app/quit without the window's secret answered $code, not 403" }
           if (-not $app.CloseMainWindow()) { throw "Mantissa.exe has no window to close" }
-          if (-not $app.WaitForExit(120000)) { throw "Mantissa.exe did not end after its window closed" }
+          $ended = $app.WaitForExit(120000)
+          Write-Host "Mantissa.exe's log:"; Get-Content "$e2e\mantissa-app.log" -ErrorAction SilentlyContinue
+          if (-not $ended) {
+            Get-CimInstance Win32_Process | Where-Object { $_.Name -in "cmd.exe", "python.exe", "Mantissa.exe" } | Format-Table ProcessId, ParentProcessId, Name, CommandLine -AutoSize | Out-String -Width 300 | Write-Host
+            throw "Mantissa.exe did not end after its window closed"
+          }
           if ($app.ExitCode -ne 0) { throw "Mantissa.exe ended with $($app.ExitCode)" }
           if (Test-Path $note) { throw "the server's note is still there: the server did not end" }
           $up = $true
