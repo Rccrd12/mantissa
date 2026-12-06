@@ -65,7 +65,8 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
             have.add((Q.family_of(c), str(Q.config_key(c))))
     ccs = _nvidia_ccs() if ccs is None else ccs
     extra = other_sizes if other_sizes is not None else _other_sizes()
-    return [{"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "other", "by": by, "note": "",
+    return [{"id": ident, "family": fam, "name": Q.shown(fam, key),
+             "quant": Q.tier(fam, key) or Q.OTHERS.get((fam, key)) or key, "group": "other", "by": by, "note": "",
              "installed": (fam, key) in have, "size_gb": extra.get(ident)}
             for ident, fam, key, by in OTHER if _offered(fam, key, ccs)]
 
