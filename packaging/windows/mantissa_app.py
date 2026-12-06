@@ -1,20 +1,21 @@
-"""mantissa_app.py - what the Start menu's "Mantissa" runs in Mantissa for Windows (START-MANTISSA.bat in the installed
-folder; packaging/windows/package_app.py puts both there).
+"""mantissa_app.py - what START-MANTISSA.bat runs in Mantissa for Windows (packaging/windows/package_app.py puts both in
+the installed folder).  The Start menu's "Mantissa" is Mantissa.exe, the app's window (packaging/windows/app): it runs
+START-MANTISSA.bat in a console of its own, minimized (MANTISSA_APP=1), and shows the server's page.
 
-* Mantissa is already running (its console holds mantissa-app.lock): its window comes to the front (or the page opens
-  in the browser), and that's all - a second engine would not fit beside the first.
+* Mantissa is already running (its console holds mantissa-app.lock): for Mantissa.exe, exit 76 (it starts this one
+  once that one has ended); started by hand, the page opens in the browser - a second engine would not fit beside the
+  first.
 * Otherwise mantissa.py runs in this console, with the arguments given: the first time the setup on its own screen
-  (the PC check, the context, the model found on the PC or downloaded after asking, its pack), then the model; every
-  later time the server straight away, with no model loaded (MANTISSA_START_UNLOADED: --start-unloaded): the page
-  opens at once on its Models page, where the model and its engine settings are chosen and Load loads it (a request
-  loads it too).  The page is in Mantissa's own window (mantissa_window.py: MANTISSA_WINDOW tells the server to use
-  it; --browser: the browser instead) and the console is minimized; closing the window, or the console, stops
-  Mantissa.
+  (the PC check, the context, the model found on the PC or downloaded after asking, its pack), then the model - the
+  console comes to the front for it; every later time the server straight away, with no model loaded
+  (MANTISSA_START_UNLOADED: --start-unloaded): the window shows the page at once, on its Models page, where the model
+  and its engine settings are chosen and Load loads it (a request loads it too).  Started by hand, the page opens in
+  the browser instead.  Closing the window, or the console, stops Mantissa.
 * The dashboard downloaded an update (serve/update.py: the release's Mantissa-Setup.exe, checked against its sha256,
   noted in .mantissa-update.json) and Mantissa ended for it: the installer runs silently once every program of this
-  folder has ended - no installer window, no admin, the models and the settings kept - and then this folder's
-  START-MANTISSA.bat starts the new version (--after-update: Mantissa's window opens again; in the browser, the page
-  that asked reloads by itself, no new tab).
+  folder has ended - Mantissa.exe too (exit 75 tells it) - with no installer window, no admin, the models and the
+  settings kept, and then Mantissa.exe opens the new version (started by hand: START-MANTISSA.bat --after-update; the
+  browser's page that asked reloads by itself, no new tab).
 """
 from __future__ import annotations
 
@@ -30,13 +31,14 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LOCK = HERE / "mantissa-app.lock"
-WINDOW = HERE / "mantissa_window.py"   # Mantissa's own window (the server opens it when the model is ready)
 DEFAULT_PORT = 8080
-UPDATE_EXIT = 75                    # mantissa.py's exit after the dashboard's update (serve/update.py)
+UPDATE_EXIT = 75                    # mantissa.py's exit after the dashboard's update (serve/update.py); Mantissa.exe's too
+BUSY_EXIT = 76                      # (for Mantissa.exe) another Mantissa holds this folder
 APP_UPDATE = HERE / ".mantissa-update.json"
 # what runs the installer once Mantissa has ended: PowerShell with no window (CREATE_NO_WINDOW), as it is on every
 # Windows 10/11.  It waits for every program started from this folder (python.exe, the engine) to end, runs the
-# installer silently into this folder, and starts Mantissa again whatever the installer answered (its log says why).
+# installer silently into this folder, and starts Mantissa again whatever the installer answered (its log says why):
+# Mantissa.exe when it was the app that updated, else START-MANTISSA.bat.
 INSTALL_PS = r"""
 $ErrorActionPreference = 'SilentlyContinue'
 $root = $env:MANTISSA_ROOT
@@ -49,7 +51,14 @@ for ($i = 0; $i -lt 60; $i++) {
 $p = Start-Process -FilePath $env:MANTISSA_INSTALLER -Wait -PassThru -ArgumentList @(
   '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOCANCEL', ('/DIR="' + $root + '"'), ('/LOG="' + $env:MANTISSA_LOG + '"'))
 Set-Content -Path ($env:MANTISSA_LOG + '.exit') -Value $p.ExitCode
-Start-Process -FilePath (Join-Path $root 'START-MANTISSA.bat') -ArgumentList '--after-update' -WorkingDirectory $root
+$app = Join-Path $root 'Mantissa.exe'
+$wasApp = $env:MANTISSA_APP -eq '1'
+Get-ChildItem Env: | Where-Object { $_.Name -like 'MANTISSA_*' } | ForEach-Object { Remove-Item ("Env:" + $_.Name) }
+if ($wasApp -and (Test-Path $app)) {
+  Start-Process -FilePath $app -WorkingDirectory $root
+} else {
+  Start-Process -FilePath (Join-Path $root 'START-MANTISSA.bat') -ArgumentList '--after-update' -WorkingDirectory $root
+}
 """
 
 
@@ -95,23 +104,16 @@ def take_lock():
     return f
 
 
-def focus_window() -> bool:
-    """Mantissa's window, when one is open, brought to the front."""
-    if os.name != "nt" or not WINDOW.is_file():
-        return False
-    try:
-        sys.path.insert(0, str(HERE))
-        import mantissa_window
-        return mantissa_window.focus()
-    except Exception:  # noqa: BLE001 - the browser then
-        return False
+def app() -> bool:
+    """Started by Mantissa.exe, the app's window (MANTISSA_APP=1)."""
+    return os.environ.get("MANTISSA_APP") == "1"
 
 
 def already_running() -> int:
+    if app():
+        print("Mantissa is already running in another window: this one starts once that one has ended.", flush=True)
+        return BUSY_EXIT
     url = f"http://127.0.0.1:{port()}/"
-    if focus_window():
-        print("Mantissa is already running: its window is in front.", flush=True)
-        return 0
     if answers(url + "manifest.webmanifest"):
         print(f"Mantissa is already running: opening {url}", flush=True)
         webbrowser.open(url)
@@ -119,6 +121,28 @@ def already_running() -> int:
     print("Mantissa is already starting in its other window: the page opens there when the model is ready.", flush=True)
     time.sleep(6)
     return 0
+
+
+def setting_up(argv: list) -> bool:
+    """Whether mantissa.py starts with the setup: asked for, or no model set up in this folder yet."""
+    if "--setup" in argv:
+        return True
+    sys.path.insert(0, str(HERE / "tools"))
+    try:
+        import mantissa_names as N
+        return not list(N.config_files(HERE))
+    except Exception:  # noqa: BLE001 - mantissa.py decides
+        return False
+
+
+def tell_window(argv: list) -> None:
+    """(Mantissa.exe) the setup runs in this console: the window brings it to the front, and says so."""
+    note = os.environ.get("MANTISSA_APP_READY")
+    if app() and note and setting_up(argv):
+        try:
+            Path(note).write_text(json.dumps({"state": "setup"}), encoding="utf-8")
+        except OSError:
+            pass
 
 
 def install_update() -> bool:
@@ -149,27 +173,15 @@ def install_update() -> bool:
     return True
 
 
-def use_window(argv: list) -> list:
-    """MANTISSA_WINDOW for the server (serve/server.py, open_page): the page in Mantissa's window - unless --browser
-    (taken out of the arguments, which go to mantissa.py) or MANTISSA_WINDOW=0 asks for the browser."""
-    browser = "--browser" in argv or os.environ.get("MANTISSA_WINDOW") == "0"
-    if browser or not WINDOW.is_file():
-        os.environ.pop("MANTISSA_WINDOW", None)
-    else:
-        os.environ["MANTISSA_WINDOW"] = str(WINDOW)
-    return [x for x in argv if x != "--browser"]
-
-
 def main(argv: list) -> int:
-    argv = use_window(argv)
     os.environ.setdefault("MANTISSA_START_UNLOADED", "1")   # (an app: it opens, then the model is chosen; 0: loaded)
     if "--after-update" in argv:
         argv = [x for x in argv if x != "--after-update"]
-        if not os.environ.get("MANTISSA_WINDOW"):  # (the browser's page that asked for it reloads by itself; the
-            os.environ["MANTISSA_OPEN"] = "0"      #  window closed with the version before: it opens again)
+        os.environ["MANTISSA_OPEN"] = "0"      # (the browser's page that asked for it reloads by itself)
     lock = take_lock()
     if lock is None:
         return already_running()
+    tell_window(argv)
     # (in this process, not a child: Ctrl+C and closing the window reach mantissa.py as they do from a terminal, and
     #  the lock lives exactly as long as it does)
     sys.argv = [str(HERE / "mantissa.py"), *argv]
@@ -181,7 +193,9 @@ def main(argv: list) -> int:
     finally:
         lock.close()
     if rc == UPDATE_EXIT:
-        return 0 if install_update() else 1
+        if not install_update():
+            return 1
+        return UPDATE_EXIT if app() else 0     # (Mantissa.exe ends too: the installer waits for it)
     return rc
 
 

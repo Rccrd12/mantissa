@@ -2435,6 +2435,7 @@ class Service:
         # vision encoder: measured, then lent the engine's memory); None once the model has loaded
         self.standby = None
         self.standby_images = False                      # (the config has the vision encoder: the page offers pictures)
+        self.app_quit = None                             # (main: the stop, for Mantissa.exe's POST /api/app/quit)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self.updater = Updater(MANTISSA_VERSION)             # About > Updates: a newer release, and updating to it
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
@@ -2575,6 +2576,7 @@ class Service:
 
     def close_for_restart(self):
         """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
+        app_note(state="restarting")                    # (Mantissa.exe's window keeps the page: it starts again)
         for part in (self.response_jobs, self.engine, self.vision, self.mcp):
             try:
                 if part is not None and hasattr(part, "close"):
@@ -5935,6 +5937,19 @@ def make_handler(svc: Service):
             m = re.search(r"(?:^|;)\s*" + access.COOKIE + r"=([A-Za-z0-9_-]{20,200})", self.headers.get("Cookie") or "")
             return m.group(1) if m else None
 
+        def _app_quit(self):
+            """POST /api/app/quit: Mantissa for Windows' window was closed (packaging/windows/app: Mantissa.exe started
+            this Mantissa with MANTISSA_APP_TOKEN, and sends it back in X-Mantissa-App) - the server stops as on Ctrl+C.
+            Only from this PC, only with that secret."""
+            want = os.environ.get("MANTISSA_APP_TOKEN") or ""
+            got = self.headers.get("X-Mantissa-App") or ""
+            if (self.who is None or self.who.cls != "loopback" or len(want) < 16 or svc.app_quit is None
+                    or not hmac.compare_digest(want.encode(), got.encode())):
+                self._json(403, {"error": {"type": "forbidden", "message": "not Mantissa's window"}})
+                return
+            self._json(200, {"stopping": True})
+            svc.app_quit()
+
         def _gate(self, path: str) -> bool:
             """This PC goes on (to the API key checks of before); another device goes on signed in (the cookie), with the
             API key, or - with no protection chosen - from home or Tailscale.  Else only the sign-in page and its files:
@@ -6427,6 +6442,9 @@ def make_handler(svc: Service):
             turn_mark("http")
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             if not self._gate(path):
+                return
+            if path == "/api/app/quit":                 # (Mantissa.exe's window closed: its own secret, no API key)
+                self._app_quit()
                 return
             if path in ("/api/login", "/api/logout"):   # (no API key: signing in is how a browser gets past it)
                 if not self._foreign_page():
@@ -7265,27 +7283,34 @@ def request_stop(stop: threading.Event, why: str) -> None:
         print(f"[mantissa] stopping ({why}): the engine ends", flush=True)
 
 
-def open_page(url: str, stop_with) -> str:
-    """--open, once the model is ready: the page in Mantissa's own window in Mantissa for Windows (MANTISSA_WINDOW,
-    which its START-MANTISSA.bat sets, names packaging/windows/mantissa_window.py: closing the window stops the server,
-    `stop_with(why)`), else in the browser.  What opened it: "window" or "browser"."""
-    win = os.environ.get("MANTISSA_WINDOW")
-    if win and Path(win).is_file():
-        try:
-            import importlib.util
-            spec = importlib.util.spec_from_file_location("mantissa_window", win)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            if mod.show(url, lambda: stop_with("Mantissa's window was closed")):
-                print(f"[mantissa] the page opens in Mantissa's window: {url} (closing the window stops Mantissa)",
-                      flush=True)
-                return "window"
-        except Exception as e:                          # noqa: BLE001 - the browser still shows the page
-            print(f"[mantissa] Mantissa's window did not open ({type(e).__name__}: {e}): the page opens in the browser",
-                  flush=True)
+APP_NOTE_PID = [None]
+
+
+def app_note(**note) -> None:
+    """Mantissa for Windows' window (packaging/windows/app: Mantissa.exe) reads the note MANTISSA_APP_READY names: the
+    server's page once it listens ({"url", "pid"}: the window shows it), {"state": "restarting"} while it starts again
+    (a model switch, new settings, an update: the window waits, the page reloads by itself), none once it has ended.
+    Written whole (a temporary file, then renamed): the window never reads half of it."""
+    path = os.environ.get("MANTISSA_APP_READY")
+    if not path:
+        return
+    try:
+        if note:
+            tmp = f"{path}.{os.getpid()}.tmp"
+            Path(tmp).write_text(json.dumps(note), encoding="utf-8")
+            os.replace(tmp, path)
+            APP_NOTE_PID[0] = os.getpid() if note.get("url") else None
+        elif APP_NOTE_PID[0] == os.getpid():            # (only this server's own address)
+            APP_NOTE_PID[0] = None
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def open_page(url: str) -> None:
+    """--open, once the server listens: its page in the browser."""
     import webbrowser
     webbrowser.open(url)
-    return "browser"
 
 
 def wait_for_stop(stop: threading.Event, step: float = 0.5) -> None:
@@ -7798,6 +7823,13 @@ def main() -> int:
     httpd = serve(svc, host=a.host, port=a.port)
     svc.start_idle_unload()
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
+    # (not loaded yet: the page opens on the Models page, where the model is chosen and loaded)
+    page = f"http://{here}:{a.port}/" + ("#models" if svc.standby is not None else "")
+    svc.app_quit = lambda: request_stop(stop, "Mantissa's window was closed")
+    app_note(url=page, pid=os.getpid())                 # (Mantissa for Windows: its window shows the page now)
+    if os.environ.get("MANTISSA_APP_READY"):
+        import atexit
+        atexit.register(app_note)                       # (the server ended: the window knows it is gone)
     print(f"ready: http://{here}:{a.port}/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, "
           f"context {engine.max_context} tokens{', images on' if vision else ''}"
           f"{', API key required' if svc.api_key else ''})", flush=True)
@@ -7819,9 +7851,8 @@ def main() -> int:
                   "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Mantissa " + str(a.port) + "\" "
                   "-Direction Inbound -Protocol TCP -LocalPort " + str(a.port) + " -Action Allow -Profile Private\n"
                   "       (and set this network to Private in Windows' network settings)", flush=True)
-    if a.open:   # (not loaded yet: the page opens on the Models page, where the model is chosen and loaded)
-        open_page(f"http://{here}:{a.port}/" + ("#models" if svc.standby is not None else ""),
-                  lambda why: request_stop(stop, why))
+    if a.open:
+        open_page(page)
     # SIGTERM (llama-swap's cmdStop, systemd), SIGHUP (the terminal closed), Ctrl+C, Windows' Ctrl+Break and - with
     # --parent-pipe - the end of mantissa.py (watch_parent) end the server alike: the engine gets QUIT and time to keep its
     # conversation.  A second signal while that runs (systemd signals the whole group, then the supervisor again) is

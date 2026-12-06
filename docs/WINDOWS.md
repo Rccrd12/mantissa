@@ -11,14 +11,15 @@ It needs the NVIDIA driver 580 or newer, 6 GB of VRAM or more (8 GB recommended)
 
 * **Mantissa** in the Start menu runs the same setup and dashboard as `START-MANTISSA.bat` from the source, minus the
   build: the first start checks the PC, asks for the context length, finds the model on the PC or downloads it after
-  asking, builds its index, then opens the page in Mantissa's own window (Microsoft Edge WebView2, part of Windows 10
-  and 11), with its icon in the taskbar; the console with the setup and the engine's log is minimized meanwhile.
+  asking, builds its index, then shows the page in Mantissa's own window (`Mantissa.exe`, built with Tauri on
+  Microsoft Edge WebView2, part of Windows 10 and 11), with its icon in the taskbar. The window opens at once; the
+  console beside it, minimized, has the engine's log (the first start's setup runs in it, in front).
   Later starts open the window at once with no model loaded, on the Models page: pick the model and its engine
   settings there and press **Load** (or just write: the first message loads it). Nothing uses the GPU until then. Starting it while it's already running brings the window to the front.
   Closing the window stops Mantissa. The page is still a web page: a browser at `http://127.0.0.1:8080/`, or your
-  phone, opens it as before, and `START-MANTISSA.bat --browser` starts Mantissa with the page in the browser instead
-  of the window. The window keeps its own settings and chats (in the install folder's `webview`), so chats written
-  in a browser before stay in that browser.
+  phone, opens it as before, and `START-MANTISSA.bat` run by hand starts Mantissa with the page in the browser
+  instead of the window. The window keeps its own settings and chats, so chats written in a browser before stay in
+  that browser.
 * **Mantissa - set up again** asks the setup's questions again; **check this PC** and **speed test** are the
   `--check` and `--bench` of the source.
 * The models go into `Mantissa-data\models` beside the install folder (pick another drive on the installer's folder

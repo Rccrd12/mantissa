@@ -13,8 +13,9 @@ mantissa.py runs from it unchanged - except that nothing is compiled there (mant
                       setup's screen), so the PC needs no Python
   serve/, tools/, mantissa.py, setup.py, docs/, README.md, VERSION, LICENSE
   third_party/        llama.cpp's gguf-py (the pack builder reads the GGUF with it) and the setup screen's wheels
-  START-MANTISSA.bat, mantissa_app.py, mantissa.ico   what the Start menu's "Mantissa" runs
-  mantissa_window.py  Mantissa's own window (WebView2 through pywebview, in python/): the page, not a browser tab
+  Mantissa.exe        the app's window (packaging/windows/app, --app): what the Start menu's "Mantissa" runs; it runs
+                      START-MANTISSA.bat (mantissa_app.py) in a console of its own and shows the server's page
+  START-MANTISSA.bat, mantissa_app.py, mantissa.ico
 The models are not in it: the first start finds them on the PC or downloads them after asking, into
 Mantissa-data\\models beside the folder.
 
@@ -48,9 +49,6 @@ PACKAGES = [p for p in S.PY_PACKAGES if p not in ("cmake", "ninja")]
 SKIP = shutil.ignore_patterns("test_*.py", "__pycache__", "*.pyc", "fake_*.py", "*_fake_*.py", "fixtures", "test",
                               "node_modules", "*.mjs")
 CUDA_DLLS = ("cublas64_*.dll", "cublasLt64_*.dll", "cudart64_*.dll")
-# Mantissa's window (mantissa_window.py): pywebview on WebView2, through pythonnet (.NET Framework, part of Windows)
-WINDOW_PACKAGES = ["pywebview==6.2.1", "pythonnet==3.2.1"]
-PROXY_TOOLS = "proxy_tools==0.1.0"   # (pywebview's, published only as source: made into a wheel here, pure Python)
 
 README = """Mantissa for Windows
 ====================
@@ -67,11 +65,11 @@ Studio or Python to install: they are in this folder.
 2. The first time it checks the PC, asks how long the conversations may be, finds the model if it is already on the PC
    (or downloads it from Hugging Face after showing you the size and asking), and builds its index: about 20-60
    minutes, most of it the download.
-3. Mantissa's window opens (the page is also at http://127.0.0.1:8080/ in a browser): the first time with the model
+3. Mantissa's window shows the page (also at http://127.0.0.1:8080/ in a browser): the first time with the model
    loaded, later on its Models page with none loaded - choose one and its settings, then Load (or just write).
    Other programs talk to http://127.0.0.1:8080/v1 (OpenAI) or /v1/messages (Anthropic).
 
-Closing Mantissa's window stops it (START-MANTISSA.bat --browser: the page in the browser instead).
+Closing Mantissa's window stops it (START-MANTISSA.bat run by hand: the page in the browser instead).
 Start menu > Mantissa - set up again: another context length or model.
 The models go into Mantissa-data\\models beside this folder (uninstalling asks before deleting them).
 
@@ -87,10 +85,10 @@ build/cublas64_*.dll, build/cublasLt64_*.dll, build/cudart64_*.dll: NVIDIA cuBLA
 build-vision/bin/mantissa-vision.exe: built with llama.cpp and ggml (MIT, third_party/llama.cpp/LICENSE).
 third_party/llama.cpp/gguf-py: llama.cpp's GGUF reader (MIT, third_party/llama.cpp/LICENSE).
 python/: the CPython {python} embeddable distribution for Windows, Python Software Foundation License
-  (python/LICENSE.txt), and the packages in python/Lib/site-packages, each with its license in its *.dist-info folder
-  (among them pywebview, BSD 3-Clause, with Microsoft's WebView2 SDK libraries in webview/lib, and pythonnet, MIT).
-Mantissa's window uses the Microsoft Edge WebView2 Runtime that comes with Windows (not in this folder).
+  (python/LICENSE.txt), and the packages in python/Lib/site-packages, each with its license in its *.dist-info folder.
 The models are not included: the first start downloads them from Hugging Face (Qwen4-35B-A3B: Apache 2.0).
+Mantissa.exe: Mantissa's window, built with Tauri (MIT / Apache 2.0); it shows the page with the Microsoft Edge
+  WebView2 Runtime that comes with Windows (not in this folder).
 Mantissa: MIT (LICENSE).
 """
 
@@ -126,6 +124,7 @@ def main() -> int:
     ap.add_argument("--out", default="dist")
     ap.add_argument("--python-dir", help="an embeddable Python already extracted (default: download it)")
     ap.add_argument("--no-zip", action="store_true", help="the folder only")
+    ap.add_argument("--app", help="the built Mantissa.exe, the app's window (packaging/windows/app)")
     a = ap.parse_args()
 
     out = Path(a.out).resolve()
@@ -176,7 +175,10 @@ def main() -> int:
     shutil.copy2(llama / "LICENSE", tp / "llama.cpp" / "LICENSE")
     shutil.copytree(REPO / "third_party" / "wheels", tp / "wheels")
     shutil.copy2(HERE / "mantissa_app.py", dist / "mantissa_app.py")
-    shutil.copy2(HERE / "mantissa_window.py", dist / "mantissa_window.py")
+    if a.app:
+        shutil.copy2(a.app, dist / "Mantissa.exe")
+    else:
+        print("package_app: no --app: no Mantissa.exe (the Start menu's Mantissa needs it)", flush=True)
     (dist / "START-MANTISSA.bat").write_bytes(crlf((HERE / "START-MANTISSA-APP.bat").read_text(encoding="utf-8")))
     icon(dist / "mantissa.ico")
 
@@ -194,16 +196,10 @@ def main() -> int:
     site.mkdir(parents=True, exist_ok=True)
     wheels = REPO / "third_party" / "wheels"
     textual = max(wheels.glob("textual-*.whl")).name.split("-")[1]   # (the version mantissa.setup_screen looks for)
-    built = out / "wheels-built"                                      # (proxy_tools: no wheel on PyPI)
-    shutil.rmtree(built, ignore_errors=True)
-    subprocess.check_call([sys.executable, "-m", "pip", "wheel", "--quiet", "--disable-pip-version-check", "--no-deps",
-                           "--no-binary=:all:", "--use-pep517", "--wheel-dir", str(built), PROXY_TOOLS])
     subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
                            "--no-compile", "--only-binary=:all:", "--platform", "win_amd64", "--python-version",
                            IK2.PYTHON.rsplit(".", 1)[0], "--implementation", "cp", "--target", str(site),
-                           "--find-links", str(wheels), "--find-links", str(built), *PACKAGES, f"textual=={textual}",
-                           *WINDOW_PACKAGES])
-    shutil.rmtree(built, ignore_errors=True)
+                           "--find-links", str(wheels), *PACKAGES, f"textual=={textual}"])
     # S.pip_install's record: the setup finds them installed and installs nothing (there is no pip here)
     (py / ".strata-pip.json").write_text(json.dumps(sorted(PACKAGES), indent=0), encoding="utf-8")
 

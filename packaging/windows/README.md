@@ -14,41 +14,50 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
 * `package_app.py`: the folder `dist/Mantissa`, laid out as a source checkout so `mantissa.py` runs from it unchanged -
   `build/` (the engine, cuBLAS, the CUDA runtime, `MANTISSA-BUILD.json` saying `"prebuilt"`), `build-vision/`,
   `python/` (the embeddable CPython 3.12 with the setup's packages and Textual), `serve/`, `tools/`, `docs/`,
-  llama.cpp's `gguf-py`, `START-MANTISSA.bat` (from `START-MANTISSA-APP.bat`), `mantissa_app.py`, `mantissa_window.py`,
-  `mantissa.ico` - and the same folder as `Mantissa-Windows-portable.zip` (an artifact of the workflow's run, not in
-  the release).  `python/` also has pywebview and pythonnet for the window (pinned in `WINDOW_PACKAGES`; pywebview's
-  `proxy_tools` is published only as source, so it is made into a wheel there).
+  llama.cpp's `gguf-py`, `Mantissa.exe` (the app's window, `--app`), `START-MANTISSA.bat` (from
+  `START-MANTISSA-APP.bat`), `mantissa_app.py`, `mantissa.ico` - and the same folder as `Mantissa-Windows-portable.zip`
+  (an artifact of the workflow's run, not in the release).
 * With `"prebuilt"` in `build/MANTISSA-BUILD.json`, `mantissa.py` (`prebuilt()`) asks for no CUDA toolkit, compiler or
   CMake: it checks that the GPU is one the engine was compiled for and the driver, and never compiles. The rest of the
-  setup is the source's own: the context, the model found on the PC or downloaded after asking, the pack, the config,
-  Mantissa's window opened when the model is ready.
-* `mantissa_app.py`: what the Start menu's "Mantissa" runs. A second start while Mantissa runs only brings its window
-  to the front (or opens the page). It sets `MANTISSA_WINDOW` for the server (`--browser`: not) and
+  setup is the source's own: the context, the model found on the PC or downloaded after asking, the pack, the config.
+* `app/`: `Mantissa.exe`, the app's window - Tauri 2 on Microsoft Edge WebView2 (the WebView2 Runtime is part of
+  Windows 10 and 11), as Lumo is; the workflow builds it with `cargo build --release --locked`. The Start menu's
+  "Mantissa" runs it. Its window opens at once on its own page (`app/splash/`, embedded in the exe) and it runs
+  `START-MANTISSA.bat` in a console of its own, minimized (`CREATE_NEW_CONSOLE`), with `MANTISSA_APP=1`,
+  `MANTISSA_APP_TOKEN` (a secret of this start), `MANTISSA_APP_READY` (`.mantissa-app-ready.json`) and
+  `MANTISSA_OPEN=0`. The server writes its address to that note once it listens (`app_note`, serve/server.py) and
+  `{"state": "restarting"}` while it starts again (a model switch, new settings, an update); the window then shows
+  its page, again only when the address changes (the page reloads itself after a restart). The first start's setup
+  (`{"state": "setup"}`, from `mantissa_app.py`) brings the console to the front; so does a server silent for 6 s
+  (not a restart), until it answers again. Closing the window sends `POST /api/app/quit` with the secret (only from
+  this PC; the server stops as on Ctrl+C) and the app ends with Mantissa; before the server listens Mantissa is ended
+  at once (`taskkill /T`). A second start brings the window to the front (tauri-plugin-single-instance; while it
+  stops, Mantissa starts again after). Links to other sites open in the browser; the window's title is the page's;
+  its place and size come back (`.mantissa-window.json`); the page's storage (its settings, the chats) is WebView2's
+  in `%LOCALAPPDATA%\com.rccrd12.mantissa`, removed on uninstall. `Mantissa.exe --self-test <url>` (the workflow)
+  shows a page and checks its storage; the workflow also runs the app end to end with the server's mock engine. Other
+  arguments go to `START-MANTISSA.bat` (the Start menu's "set up again" is `Mantissa.exe --setup`). Its version
+  (`app/Cargo.toml`, `app/tauri.conf.json`) is `VERSION`'s (serve/test_app.py checks it).
+* `mantissa_app.py`: what `START-MANTISSA.bat` runs. A second start while Mantissa runs exits 76 for `Mantissa.exe`
+  (it starts once the other has ended), or opens the page in the browser when run by hand. It sets
   `MANTISSA_START_UNLOADED=1` (unless set): `mantissa.py` starts the most recently used model's server with
-  `--start-unloaded` - no engine running, the page opened at once on `#models`, where the model and its engine
+  `--start-unloaded` - no engine running, the page shown at once on `#models`, where the model and its engine
   settings are chosen; Load (`/models/load`) or the first request loads it (`Service.standby`: the vision encoder
   with it). A switch from the Models page loads the model chosen; new settings or a new address keep it unloaded
-  (the switch note's `unloaded`). The first start after the setup loads the model it set up.
-* `mantissa_window.py`: Mantissa's own window. With `MANTISSA_WINDOW`, the server's `--open` (`open_page`,
-  serve/server.py) calls its `show()` when the model is ready instead of opening the browser: it starts the window
-  with `pythonw.exe` (Microsoft Edge WebView2 through pywebview: the WebView2 Runtime is part of Windows 10 and 11),
-  minimizes the console, and stops the server when the person closes the window. A server started again (a model
-  switch, new engine settings) finds the window open (`.mantissa-window.json`) and watches it in turn; the window
-  shows the console again while no server runs. The page's storage (its settings, the chats) is the folder's
-  `webview\`, kept by updates. No WebView2 or a window that fails to start: the page opens in the browser. The
-  window's place and size come back; links to other sites open in the browser; downloads ask where to save; the
-  right-click menu has the editing commands only. `--self-test` (the workflow's smoke test) shows a page in it on the
-  runner and checks it.
+  (the switch note's `unloaded`). The first start after the setup loads the model it set up. Run by hand
+  (`START-MANTISSA.bat`), the page opens in the browser as before. `START-MANTISSA.bat` waits for a key after a
+  failure, but not after 75 (an update) or 76.
 * Updates: the page shows a note in the bottom right corner when a release is out (`announceUpdate`, serve/web/server.js).
   Its Update has the server download the release's `Mantissa-Setup.exe` and check it against its `.sha256`
   (`serve/update.py`, `_update_app`), note it in `.mantissa-update.json` and end; `mantissa_app.py` then starts a
   PowerShell with no window that waits for every program of the folder to end, runs the installer with `/VERYSILENT`
-  and starts `START-MANTISSA.bat --after-update` (Mantissa's window, which ended with the version before, opens
-  again). The release's tag must match `VERSION` (the workflow checks).
+  and opens `Mantissa.exe` again (which ended too: `mantissa_app.py` exits 75 for it; run by hand,
+  `START-MANTISSA.bat --after-update`). The release's tag must match `VERSION` (the workflow checks).
 * `mantissa.iss`: `Mantissa-Setup.exe` (Inno Setup 6, per-user, no admin) into `%LOCALAPPDATA%\Programs\Mantissa`:
   the Start menu entries (Mantissa, set up again, check this PC, speed test), an optional desktop shortcut, a warning
-  when no NVIDIA GPU answers. "Mantissa" and the desktop shortcut carry the window's AppUserModelID
-  (`Rccrd12.Mantissa`): the window's taskbar button is theirs, with Mantissa's icon, and pinning it pins them. An update installs over the last one and keeps the configs and the models
+  when no NVIDIA GPU answers. "Mantissa", "set up again" and the desktop shortcut run `Mantissa.exe`;
+  "Mantissa" and the desktop shortcut carry its AppUserModelID (`Rccrd12.Mantissa`): the window's taskbar button is
+  theirs, with Mantissa's icon, and pinning it pins them. An update installs over the last one and keeps the configs and the models
   (`Mantissa-data\models` beside the folder); uninstalling asks before deleting the models.
 * The installer and the programs are not code-signed (SmartScreen warns once). Signing needs a certificate: the
   workflow would sign `Mantissa-Setup.exe` and the programs in it before the release step.
