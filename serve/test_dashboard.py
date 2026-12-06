@@ -856,6 +856,17 @@ console.log(JSON.stringify(out));""")
         r = subprocess.run(["node", "--test", *tests], capture_output=True, encoding="utf-8", timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
 
+    def test_answer_streams_in_light_ink(self):
+        # an answer being written comes at a steady pace, each new word fading in (serve/web/ink.js; Settings >
+        # Appearance > Smooth writing): never ahead of what arrived, cut after whole words, all of it once complete
+        import subprocess
+        web = ROOT / "serve" / "web"
+        self.assertIn("inkPaint(body, m);", (web / "chat-view.js").read_text(encoding="utf-8"))
+        self.assertIn(".ink-w {", (web / "app.css").read_text(encoding="utf-8"))
+        r = subprocess.run(["node", str(ROOT / "tools" / "test_chat_ink.mjs")], capture_output=True, encoding="utf-8",
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
+
     def test_context_slider_reaches_each_models_own_top(self):
         # the Models page's Context size: Settings > Model's stops over each model's range (its trained context, up to
         # 1M), the size a config has kept as a stop of its own

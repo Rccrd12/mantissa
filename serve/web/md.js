@@ -116,8 +116,9 @@ export function markdown(text, streaming = false) {
 }
 // While a long answer streams, the part before its last blank line (outside a code block) is rendered once and kept;
 // only the tail is rendered again each frame (a 14K-token answer stays smooth).
-export function streamingMarkdown(m) {
-  const t = m.text;
+// `upto`: how much of the text shows (ink.js inkUpTo).
+export function streamingMarkdown(m, upto = m.text.length) {
+  const t = m.text.slice(0, upto);
   if (t.length < 6000) return markdown(t, true);
   const c = m._md || (Object.defineProperty(m, "_md", {value: {upto: 0, html: ""}, enumerable: false, writable: true}), m._md);
   let cut = t.lastIndexOf("\n\n", t.length - 3);

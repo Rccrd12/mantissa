@@ -40,7 +40,7 @@ const PAGES = Object.fromEntries(GROUPS.flatMap((g) => g.items).map((i) => [i.id
 const OLD_IDS = {model: "chat", connection: "connect", openai: "connect", anthropic: "connect"};
 // what the search box finds a page by, besides its name: the settings on it
 const FIND = {
-  general: "theme dark light system look colours show thinking keyboard shortcuts keys",
+  general: "theme dark light system look colours show thinking smooth writing fade keyboard shortcuts keys",
   chat: "model context size tokens port engine sampling presets precise balanced creative thinking level temperature top-p top-k " +
         "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget",
   instr: "system prompt instructions new chats",
@@ -176,6 +176,9 @@ function General() {
     <${Row} icon="thinking" label="Show thinking as it's written" sub="It folds away into “Thought for …” once the answer starts.">
       <${Switch} label="Show thinking as it's written" on=${P.show} onChange=${(v) => savePrefs({show: v})}/><//>
     <${ThinkPreview} on=${P.show}/><//>
+    <${Group}>
+    <${Row} icon="wrap" label="Smooth writing" sub="An answer comes in at a steady pace, each word fading in. Off: the words show as they arrive, in small jumps - the least CPU, which Mantissa's experts share.">
+      <${Switch} label="Smooth writing" on=${P.ink} onChange=${(v) => savePrefs({ink: v})}/><//><//>
     ${isPhone() ? null   /* (a phone: Enter is a new line and there are no shortcuts to list) */
       : html`<${Group} cap="Keyboard shortcuts" cls="set-group--keys">
       ${SHORTCUTS.map(([h, rows]) => html`<div class="keys__col"><span class="keys__head">${h}</span>

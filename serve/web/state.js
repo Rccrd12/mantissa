@@ -144,7 +144,7 @@ export function setScheme(c) {
 // ------------------------------------------------------------------ the chat settings (each model keeps its own)
 // thinking: each model's own levels (the run config's level wins: loadHealth)
 // (the penalties: blank, none sent - no model has any as a standard; its user may set them)
-export const DEFAULTS = {thinking: "high", temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0, max: "", seed: "", show: true,
+export const DEFAULTS = {thinking: "high", temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0, max: "", seed: "", show: true, ink: true,
                          mcp: true, system: "", sys_default: false,
                          repetition_penalty: "", frequency_penalty: "", presence_penalty: ""};
 export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_penalty"];

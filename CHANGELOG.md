@@ -9,6 +9,14 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**An answer is written smoothly.** The page repaints an answer every 100-400 ms (it slowed the model down at every frame), so
+its words came in small jumps. Now the text comes at a steady pace, cut after whole words, about a third of a second
+behind the model, and each new word fades in on its own, spread over the time to the next repaint: it reads as a flow, as
+Lumo's answers do. Unlike Lumo's ink (a script every frame, all the Markdown drawn again at every word: 4-5 times this
+page's CPU), the fades are CSS animations and nothing more is drawn: in headless Chromium without a GPU, an upper bound,
+the page took 12-13% of a core while writing instead of 8%, Lumo's way 39-51%. Code blocks grow as before, formulas
+show whole. Settings › Appearance › **Smooth writing** turns it off (the system's "reduce motion" does too).
+
 **The setup finds a model you already have.** Before it downloads Qwen4-35B-A3B (any of its quants), it looks for its files on the PC as
 Lumo looks for Inkling's: Hugging Face's cache (Unsloth Studio's too), LM Studio's models folders, then every drive -
 Downloads, Desktop or any other folder - by the file's name or its exact size, leaving out Windows' and programs'

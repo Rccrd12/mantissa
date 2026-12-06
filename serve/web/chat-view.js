@@ -8,6 +8,7 @@ import {mcpOn} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
         regenerate, removeAttachment, resumePending, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
+import {inkPaint, inkUpTo} from "./ink.js";
 import {errorHtml, inTrace, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
 import {MS, loadModels} from "./models.js";
@@ -127,17 +128,19 @@ function UserMsg({m, i}) {
 
 // the answer's text with the tool blocks it called while writing it, where it called them (those it called while it
 // thought are in its reasoning's trace: trace.js)
+// (while it streams, as far as its ink got: ink.js)
 function answerHtml(m, streaming) {
-  const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => !inTrace(m, t));
-  if (!tools.length) return streaming ? streamingMarkdown(m) : markdown(m.text || "");
+  const upto = inkUpTo(m, streaming), text = (m.text || "").slice(0, upto);
+  const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => !inTrace(m, t) && (t.at || 0) <= upto);
+  if (!tools.length) return streaming ? streamingMarkdown(m, upto) : markdown(text);
   let out = "", pos = 0;
   for (const [t, k] of tools) {
-    const at = Math.min(Math.max(t.at || 0, pos), m.text.length);
-    if (at > pos) out += markdown(m.text.slice(pos, at));
+    const at = Math.min(Math.max(t.at || 0, pos), text.length);
+    if (at > pos) out += markdown(text.slice(pos, at));
     pos = at;
     out += `<div class="tool-solo">${toolHtml(t, k)}</div>`;
   }
-  return out + markdown(m.text.slice(pos), streaming);
+  return out + markdown(text.slice(pos), streaming);
 }
 // the numbers of the parts of an answer being written, "<b>698</b> tokens · <b>44</b> tok/s": the figures in mono, the
 // units a tone lower
@@ -228,6 +231,7 @@ class Answer extends Component {
     }
     if (m.error) html += errorHtml(m, last && !S.busy);
     patchHtml(body, html);
+    inkPaint(body, m);
     body.classList.toggle("is-streaming", streaming && !!m.text);
     // as Lumo: "Writing · 698 tokens · 44 tok/s" under the answer being written
     const ls = streaming && !m.error && m.text ? liveSpeed(m) : null, line = this.liveEl;

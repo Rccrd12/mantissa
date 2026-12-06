@@ -4,6 +4,7 @@
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
 import {mcpOn} from "./server.js";
+import {inkBehind} from "./ink.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -424,6 +425,7 @@ export async function answer(resumeJob = null) {
     lastPaint = performance.now();
     f();
     scrollDown();
+    if (inkBehind(m)) schedule();                  // (its ink not caught up yet: the next words come without new tokens)
   };
   // a repaint at most every PAINT_MS (more apart as the answer grows): each one renders the Markdown still open (a code
   // block being written: all of it) and patches the page, and at one a token the page took a CPU core's third on its own
