@@ -335,7 +335,7 @@ jobs:
           $e2e = "$env:RUNNER_TEMP\app-e2e"
           New-Item -ItemType Directory -Force $e2e | Out-Null
           $py = (Resolve-Path "$d\python\python.exe").Path
-          "@echo off`r`n`"$py`" `"$root\serve\server.py`" --engine mock --port 18090`r`nexit /b %errorlevel%`r`n" | Set-Content -Encoding ascii "$e2e\START-TEST.bat"
+          "@echo off`r`nset MANTISSA_STOP_LONGEST_S=30`r`n`"$py`" -u `"$root\serve\server.py`" --engine mock --port 18090 > `"$e2e\server.out`" 2>&1`r`nexit /b %errorlevel%`r`n" | Set-Content -Encoding ascii "$e2e\START-TEST.bat"
           $app = Start-Process "$d\Mantissa.exe" -PassThru -ArgumentList "--start", "$e2e\START-TEST.bat"
           $note = "$e2e\.mantissa-app-ready.json"
           for ($i = 0; $i -lt 90 -and -not (Test-Path $note); $i++) { Start-Sleep 1 }
@@ -352,11 +352,13 @@ jobs:
           if (-not $app.CloseMainWindow()) { throw "Mantissa.exe has no window to close" }
           $ended = $app.WaitForExit(120000)
           Write-Host "Mantissa.exe's log:"; Get-Content "$e2e\mantissa-app.log" -ErrorAction SilentlyContinue
+          Write-Host "the server's output:"; Get-Content "$e2e\server.out" -ErrorAction SilentlyContinue | Select-Object -Last 80
           if (-not $ended) {
             Get-CimInstance Win32_Process | Where-Object { $_.Name -in "cmd.exe", "python.exe", "Mantissa.exe" } | Format-Table ProcessId, ParentProcessId, Name, CommandLine -AutoSize | Out-String -Width 300 | Write-Host
             throw "Mantissa.exe did not end after its window closed"
           }
           if ($app.ExitCode -ne 0) { throw "Mantissa.exe ended with $($app.ExitCode)" }
+          if (Select-String -Path "$e2e\server.out" -Pattern "the stop took more than" -Quiet) { throw "the server's stop hung (its stacks are above)" }
           if (Test-Path $note) { throw "the server's note is still there: the server did not end" }
           $up = $true
           try { Invoke-WebRequest "http://127.0.0.1:18090/health" -UseBasicParsing -TimeoutSec 3 | Out-Null } catch { $up = $false }

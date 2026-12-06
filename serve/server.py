@@ -7283,6 +7283,31 @@ def request_stop(stop: threading.Event, why: str) -> None:
         print(f"[mantissa] stopping ({why}): the engine ends", flush=True)
 
 
+def stop_watchdog() -> None:
+    """main()'s stop that never ends (something holds the process): after MANTISSA_STOP_LONGEST_S seconds (180:
+    a request's wrap-up, 40 s, and the engine's QUIT, 50 s, fit well inside) every thread's stack is printed - what
+    held it - and the process ends."""
+    try:
+        longest = float(os.environ.get("MANTISSA_STOP_LONGEST_S", "180") or 0)
+    except ValueError:
+        longest = 180.0
+    if longest <= 0:
+        return
+
+    def watch():
+        time.sleep(longest)
+        print(f"[mantissa] the stop took more than {longest:.0f} s: what held it, then the server ends", flush=True)
+        try:
+            import faulthandler
+            faulthandler.dump_traceback(file=sys.stdout, all_threads=True)
+            sys.stdout.flush()
+        except Exception:  # noqa: BLE001 - ending anyway
+            pass
+        app_note()
+        os._exit(0)
+    threading.Thread(target=watch, name="stop-watchdog", daemon=True).start()
+
+
 APP_NOTE_PID = [None]
 
 
@@ -7865,6 +7890,7 @@ def main() -> int:
         wait_for_stop(stop)
     except KeyboardInterrupt:
         request_stop(stop, "Ctrl+C")
+    stop_watchdog()                                     # (main()'s own stop only: never in a test's process)
     try:
         svc.httpd.shutdown()                            # (the page's listen switch may have replaced the first one)
         # a request in progress is wrapped up, not dropped: its thinking is closed and it answers, for up to
