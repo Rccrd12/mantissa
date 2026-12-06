@@ -230,6 +230,13 @@ struct Options {
     /// trace is what the plan's `h = 0.6447` refers to, and compulsory-miss measured 0.4864 because it fills
     /// with whatever the prompt touched FIRST.  Empty means no profile.
     std::string expert_profile;
+    /// --expert-profile-learned P (or MANTISSA_EXPERT_PROFILE_LEARNED; the server sets it beside the run's config):
+    /// the VRAM tier starts from P instead of `expert_profile` when P is there and fits this model, and --serve writes
+    /// what the adaptive tier learned there (rank_learned_profile: the experts resident in VRAM first, then by the
+    /// routing counted) after a request at most once every `learned_save_s` seconds and at QUIT - so a start begins
+    /// with the experts this PC's conversations used, not the pack's general profile.  Needs `expert_profile`.
+    std::string expert_profile_learned;
+    double learned_save_s = 30.0;
     /// R4.2d: **ON by default**, because the measurement is unambiguous and the alternative is known-broken.
     /// Without it, 17 of 10,562 layers had the hit work done when the pool returned; with it, 9,190.  The
     /// A/B arm is `--no-hit-poke`.
@@ -458,6 +465,9 @@ void usage() {
                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
                  "  --expert-profile P   R4.2e: pre-load the VRAM tier from a `profile.bin` (see\n"
                  "                       tools/make_profile.py) instead of admitting on first use.\n"
+                 "  --expert-profile-learned P  with --expert-profile: start from P when it is there and fits\n"
+                 "                       the model, and (--serve) keep what the VRAM tier learned in P after\n"
+                 "                       requests and at QUIT (also MANTISSA_EXPERT_PROFILE_LEARNED)\n"
                  "  --no-hit-poke        R4.2d's A/B arm.  The hit path pokes the driver once right after its\n"
                  "                       launch so the GPU starts while the CPU pool runs; without it the work\n"
                  "                       waits for the next driver entry and does not overlap at all.\n"
@@ -1347,6 +1357,7 @@ int main(int argc, char** argv) {
         else if (a == "--expert-cache-per-layer") o.expert_cache_per_layer = true;
         else if (a == "--no-hit-poke") o.no_hit_poke = true;
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
+        else if (a == "--expert-profile-learned") o.expert_profile_learned = next("--expert-profile-learned");
         else if (a == "--gpu-stages") o.gpu_stages = true;
         else if (a == "--mmap-experts") o.mmap_experts = true;
         else if (a == "--experts-from-gguf") {
@@ -2271,18 +2282,38 @@ int main(int argc, char** argv) {
     mem_mark("the weights, the session and the drafter");
     strata::core::ExpertCache xcache;
     std::vector<std::pair<int32_t, int32_t>> profile;
+    std::vector<std::pair<int32_t, int32_t>> profile_prior;   // (the ranking the start used, whole: the learned save's prior)
+    if (o.expert_profile_learned.empty())
+        if (const char* v = std::getenv("MANTISSA_EXPERT_PROFILE_LEARNED"); v != nullptr) o.expert_profile_learned = v;
     if (!o.expert_profile.empty()) {
         int64_t pslots = 0;
-        if (!strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
+        // the experts this PC's conversations used last time (--expert-profile-learned), when that file is there and
+        // fits this model; else (none yet, another model's, a damaged one) the pack's profile
+        bool learned = false;
+        if (!o.expert_profile_learned.empty() && std::filesystem::exists(o.expert_profile_learned)) {
+            std::string lerr;
+            learned = strata::core::read_expert_profile(o.expert_profile_learned, g.n_layers, g.n_expert, profile,
+                                                        pslots, lerr) && !profile.empty();
+            if (learned)
+                std::fprintf(stderr, "mantissa generate: the VRAM tier starts from the experts the last runs used (%s)\n",
+                             o.expert_profile_learned.c_str());
+            else
+                std::fprintf(stderr, "mantissa generate: %s - the pack's profile instead\n",
+                             lerr.empty() ? "the learned profile is empty" : lerr.c_str());
+        }
+        if (!learned &&
+            !strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
         }
+        profile_prior = profile;
         // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the
         // file).  `--expert-cache 0` used to take the count the profile was built for; the profile now ranks
         // every pair (issue #46: a card that holds more than the old 8,000 used to stop there), so it means auto.
         if (o.expert_cache == 0) o.expert_cache = -1;
         std::fprintf(stderr, "mantissa generate: profile %s: %zu ranked pairs, built for %lld slots\n",
-                     o.expert_profile.c_str(), profile.size(), (long long) pslots);
+                     learned ? o.expert_profile_learned.c_str() : o.expert_profile.c_str(), profile.size(),
+                     (long long) pslots);
     }
     // ---- layer split across GPUs: "auto" places the split points by a cost model of one decode window, measured on
     // the 5080 + 3090 rig (bench/results/2026-09-29-layer-split):
@@ -4258,6 +4289,35 @@ int main(int argc, char** argv) {
         // not there any more), so the engine finds a chunk that fits instead of failing every prompt.
         int64_t chunk_cap = o.prefill_chunk;
         constexpr int64_t kMinPromptChunk = 256;   // the layout's floor: a chunk smaller than this is not read
+        // --expert-profile-learned: what the VRAM tier learned, kept for the next start - after a request (at most once
+        // every learned_save_s seconds: ~80 KB, a few ms, between requests) and when the engine ends.  The experts
+        // in VRAM now first (a swap still copying counts as landed, the vision encoder's lent ones as back), then by the
+        // routing the adaptive tier counted, then by the ranking this start used.
+        bool learned_dirty = false;
+        Clock::time_point learned_saved_at = Clock::now();
+        auto save_learned = [&](bool force) {
+            if (o.expert_profile_learned.empty() || !learned_dirty || host_res.empty()) return;
+            if (!force && std::chrono::duration<double>(Clock::now() - learned_saved_at).count() < o.learned_save_s) return;
+            const auto t0 = Clock::now();
+            apply_pending(false);
+            std::vector<uint8_t> resident(host_res.size(), 0);
+            for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
+            for (const auto& [i, slot] : pending) resident[(size_t) i] = 1;
+            for (const auto& [i, slot] : vis_lent) resident[(size_t) i] = 1;
+            const std::vector<double> heat(drive.d.usage.begin(), drive.d.usage.end());
+            std::string le;
+            if (strata::core::write_expert_profile(
+                    o.expert_profile_learned, g.n_layers, g.n_expert,
+                    strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat, profile_prior), le)) {
+                std::fprintf(stderr, "mantissa serve: the experts this run used saved for the next start (%s, %.0f ms)\n",
+                             o.expert_profile_learned.c_str(),
+                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            } else {
+                std::fprintf(stderr, "mantissa serve: the experts this run used were not saved: %s\n", le.c_str());
+            }
+            learned_dirty = false;
+            learned_saved_at = Clock::now();
+        };
         while (next_line(line)) {
             if (line == "QUIT") break;
             // the watchdog watches a request from here until this iteration ends, whichever way it ends; a request
@@ -5349,6 +5409,8 @@ int main(int argc, char** argv) {
                         (long long) req_hits, (long long) req_look);
             std::fflush(stdout);
             if (drive.routing != nullptr) std::fflush(drive.routing);   // the routing trace survives a crash and is watchable mid-session
+            learned_dirty = true;
+            save_learned(false);
             const int64_t fresh = n - resume;
             std::fprintf(stderr, "mantissa serve: prompt %lld tokens = %lld reused + %lld read in %.0f ms (%.1f tok/s), "
                                  "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s\n",
@@ -5399,6 +5461,7 @@ int main(int argc, char** argv) {
                              (double) (remote_experts[(size_t) r].full_row_bytes() - full_before[(size_t) r]) / 1048576.0,
                              remote_experts[(size_t) r].ms_begin(), remote_experts[(size_t) r].ms_wait());
         }
+        save_learned(true);   // (QUIT, or the server's end closed stdin)
         return 0;
     }
 
