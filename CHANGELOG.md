@@ -16,7 +16,7 @@ loads it (or just write: the first message loads the one shown). Nothing takes t
 Mantissa, its engine and everything they start run with no window, their output in `mantissa-output.log`.
 
 **The first setup runs in the app's window.** The PC check, the quant (GSQ-RCO IQ3_XXS recommended under 10 GB of
-VRAM, as before), the context, the download with its progress bar, the pack and the drafter's measuring are steps in
+VRAM, as before), the context, the folder the model goes to (typed or picked with Browse, the free space checked), the download with its progress bar, the pack and the drafter's measuring are steps in
 Mantissa's window, the questions as cards with buttons, each step's checks and output a click away. A failure says why
 and what to do, with Try again and the log; closing the window stops the setup, and the next start continues where it
 stopped. If Mantissa stops with an error later, the window says why with the end of its output instead of a console.
