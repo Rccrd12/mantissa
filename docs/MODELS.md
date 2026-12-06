@@ -39,8 +39,20 @@ setup's menu, never recommended). [Their GGUF](https://huggingface.co/ISTA-DASLa
 same tensor types as unsloth's i-quants, chosen tensor by tensor: IQ1_M to IQ3_S experts, 11.3 GiB in RAM (UD-IQ4_XS:
 16.2), a BF16 token embedding, BF16 `attn_k` / `attn_v` (uploaded as the Q8_0 blocks llama.cpp makes from them). Its
 first file is 15.5 GB; the second is unsloth's n-gram table, linked from a quant already here or downloaded from unsloth.
-ISTA-DASLab measure 99.6% of the full model on AIME25, GPQA-Diamond and LiveCodeBench v6; its speed against UD-IQ4_XS
-on the 8 GB laptop is not measured yet.
+ISTA-DASLab measure 99.6% of the full model on AIME25, GPQA-Diamond and LiveCodeBench v6. On the 8 GB laptop, against
+UD-IQ4_XS with the same engine and settings (DFlash 2, 64K, the setup's 700 MiB reserve; 3 alternated cycles, medians):
+
+| | GSQ-RCO IQ3_XXS | UD-IQ4_XS |
+| --- | ---: | ---: |
+| Decode, 65 / 2.2K / 5.5K-token prompt (tok/s) | 58.7 / 67.7 / 69.9 | 56.3 / 68.4 / 68.1 |
+| Decode, writing code (tok/s) | 87.6 | 84.4 |
+| Prompt reading, 2.2K / 5.5K (tok/s) | 1,126 / 1,462 | 979 / 1,342 |
+| Experts in the VRAM cache / found there | 3,053 / 79-88% | 1,780 / 66-80% |
+| RAM free with the server loaded | 7.7-8.3 GB | 3.8 GB |
+| Top-1 / top-5 = llama.cpp b13002's, teacher-forced | 96.1% / 100% | 94.5% / 99.6% |
+
+Decode is the same within the laptop's run-to-run spread; prompts are read 9-15% faster and 4 GB more RAM stays free.
+Its token embedding takes 970 MiB of mapped host memory (UD-IQ4_XS's Q5_K one: 333 MiB).
 
 All run on NVIDIA from Volta (V100) on, Linux and Windows, made for one 8 GB GPU; with it, the RAM they need is about
 the experts plus 13 GiB. 6 GB GPUs work too (measured on 8 GB acting as 6, UD-Q4_K_S: decode 41-48 tok/s against
