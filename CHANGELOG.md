@@ -21,6 +21,10 @@ is shorter: the context (up to 128K under a 24 GB card, 256K on one), the folder
 downloaded after asking (17.6 GB), its tokenizer, the config; it reads text only for now. A card too small for Qwen4 gets
 Inkling without the question, an RTX 20 gets Qwen4. `--model inkling-2-mini` sets it up without asking.
 
+**A new logo.** A 1, its decimal point and the digits after it, lower and fainter as they go: a number's mantissa.
+It is the app's icon (the taskbar, the Start menu, the installer, the splash) and the tab's and home screen's, and it
+heads the sidebar and the sign-in page. Its source is `assets/mantissa-logo.svg`.
+
 **The thinking budget is 0 (no limit) by default**, in the setup's configs and in Settings; a value you saved stays.
 
 **Drafting.** The speed calibration measures three answers of 256 tokens with each drafter (two in code) and keeps
