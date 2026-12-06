@@ -14,7 +14,9 @@ Lumo looks for Inkling's: Hugging Face's cache (Unsloth Studio's too), LM Studio
 Downloads, Desktop or any other folder - by the file's name or its exact size, leaving out Windows' and programs'
 folders (a few minutes at most; `--no-search` skips it). What it finds is checked against the published sha256 and used
 where it is: hard-linked into the model folder (one copy on the disk), linked to from another drive, or copied after a
-yes. A file of the same name that is another upload of it is named, and the published one is downloaded.
+yes. A file of the same name that is another upload of it is named, and the published one is downloaded. The DFlash 2 drafter
+is looked for the same way before it is offered for download (another Mantissa's folder already had it: found on the
+first test of the Windows installer).
 
 - **`--import-model`** takes files as well as folders, several at once (Lumo passes the files it found), recognises
   Inkling 2 Mini (by its name and GGUF header: no revision of it is pinned) and Qwen's vision tower, and links the

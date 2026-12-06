@@ -356,6 +356,37 @@ class SetupFindsTests(unittest.TestCase):
                     patch.object(mantissa, "say"):
                 self.assertTrue(mantissa.sha256_checked(files[0], sha(BIG)))
 
+    def test_the_dflash2_drafter_already_on_the_pc_is_used_not_downloaded(self):
+        """Another Mantissa's Mantissa-data (a checkout's, an earlier install's) has the DFlash 2 drafter: the setup
+        links both files into its own models folder and offers no download."""
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            other = root / "drive/Users/me/Mantissa-data/models" / mantissa.QWEN4_DFLASH2_DIR
+            other.mkdir(parents=True)
+            cfg, weights = b'{"x": 1}', b"W" * 4096
+            (other / "config.json").write_bytes(cfg)
+            (other / "model.safetensors").write_bytes(weights)
+            m = {"about": "DFlash 2", "repo": "RadixArk/Qwen4-35B-A3B-Dflash2", "revision": "r", "folder": "",
+                 "files": {"config.json": len(cfg), "model.safetensors": len(weights)},
+                 "sha256": {"config.json": sha(cfg), "model.safetensors": sha(weights)},
+                 "download_gb": (len(cfg) + len(weights)) / 1e9}
+            models = root / "app-data/models"
+            models.mkdir(parents=True)
+            a = argparse.Namespace(no_search=False, yes=True, no_dflash2=False)
+            with patch.object(MI, "drives", return_value=[root / "drive"]), \
+                    patch.object(MI, "away_mounts", return_value=set()), \
+                    patch.dict(os.environ, {"HOME": str(root / "home"), "USERPROFILE": str(root / "home")}), \
+                    patch.object(mantissa, "qwen_dflash2_model", return_value=m), \
+                    patch.object(mantissa, "offer_download", side_effect=AssertionError("offered a download")), \
+                    patch.object(mantissa, "say"), patch.object(mantissa, "ok"), patch.object(mantissa, "warn"), \
+                    patch.object(mantissa.S, "progress"):
+                os.environ.pop("HF_HOME", None)
+                os.environ.pop("HF_HUB_CACHE", None)
+                dd = mantissa.qwen_dflash2_step(a, {"gpus": [{"index": 0}]}, models)
+            self.assertEqual(dd, models / mantissa.QWEN4_DFLASH2_DIR)
+            for n in m["files"]:
+                self.assertTrue((dd / n).samefile(other / n), n)
+
     def test_no_search_does_nothing(self):
         a = argparse.Namespace(no_search=True, yes=True)
         with patch.object(MI, "search", side_effect=AssertionError("searched")):

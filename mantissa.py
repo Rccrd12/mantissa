@@ -2591,7 +2591,7 @@ def qwen_dflash2_model() -> dict | None:
 
 def qwen_dflash2_step(a, pc: dict, models: Path) -> Path | None:
     """The DFlash 2 drafter's folder (<models folder>/QWEN4_DFLASH2_DIR: config.json and model.safetensors, the same
-    for every quant), downloaded after a yes like the model; None (said why) when it is skipped, on a layer split (the
+    for every quant), found on the PC as the model is (find_on_pc), else downloaded after a yes like the model; None (said why) when it is skipped, on a layer split (the
     engine drafts with it on one GPU only) or not downloaded - the MTP drafter then drafts."""
     if getattr(a, "no_dflash2", False):
         ok("DFlash 2 drafter: skipped (--no-dflash2): the MTP drafter drafts")
@@ -2605,6 +2605,7 @@ def qwen_dflash2_step(a, pc: dict, models: Path) -> Path | None:
         return None
     dd = models / QWEN4_DFLASH2_DIR
     files = [dd / n for n in m["files"]]
+    find_on_pc(a, [(f, m) for f in files])            # (another Mantissa's folder, Hugging Face's cache: used where it is)
     if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the DFlash 2 drafter", dd, files, m):
         warn(f"the DFlash 2 drafter was not downloaded: the MTP drafter drafts ({ME} --setup asks again)")
         return None
