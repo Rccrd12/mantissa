@@ -126,9 +126,10 @@ function Readout({m}) {
     <div class="rd__cell rd__cell--hero">
       <span class="rd__lab"><i class="key key--decode"></i>Decode<em>· ${dwhat}</em></span>
       <${Mn} v=${speed} d=${1} unit="tok/s" cls="rd__n"/>
-      ${/* the peak under the live Decode (beside it on a phone), small: a reference, not a second headline */ ""}
+      ${/* the best since Mantissa started under the live Decode (beside it on a phone), small: a reference, not a second
+            headline - and named so, "Peak" under "last request" read as that request's own */ ""}
       <span class="rd__f rd__peak" title=${peak ? `The highest decode speed since Mantissa started: ${fmt(peak.tok_s, 1)} tok/s at ${at}, ${fmt(peak.tokens)} tokens into the answer. Live speeds and finished answers count, from 32 tokens on.`
-          : "The highest decode speed since Mantissa started. Live speeds and finished answers count, from 32 tokens on."}>Peak <b>${peak ? fmt(peak.tok_s, 1) : "–"}</b>${peak ? html`<span class="rd__at"> at ${at}</span>` : null}</span>
+          : "The highest decode speed since Mantissa started. Live speeds and finished answers count, from 32 tokens on."}>Best since start <b>${peak ? fmt(peak.tok_s, 1) : "–"}</b>${peak ? html` tok/s<span class="rd__at"> · ${at}</span>` : null}</span>
       ${/* (a phone has no chart: the minute's decode under the hero instead) */ ""}
       <${Spark} values=${(h.tok_s || []).slice(-SPAN)} cls="rd__spark"/>
     </div>
