@@ -230,6 +230,8 @@ class Pull(Api):
     def test_catalog_and_pull_stream(self):
         s, b = self.req("GET", "/api/catalog")
         self.assertEqual({m["id"] for m in b["models"]}, set(model_pull.Q.QWEN4_QUANTS))   # (GSQ-RCO and unsloth's 8)
+        quants = {m["id"]: m["quant"] for m in b["models"]}       # (the Models page lists them under the model, by quant)
+        self.assertEqual((quants["qwen4-35b"], quants["qwen4-35b-gsq-iq3_xxs"]), ("unsloth UD-Q4_K_S", "ISTA-DASLab GSQ-RCO-IQ3_XXS"))
         self.hook()
         s, body, _ = self.raw("POST", "/api/pull", {"model": "qwen4-35b"})
         ev = [json.loads(x) for x in body.splitlines()]

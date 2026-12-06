@@ -9,6 +9,16 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**The Models page lists each model once, its quants under it.** Every quant was a row of its own, so Qwen4-35B-A3B
+appeared twice (UD-IQ4_XS and UD-Q4_K_S) beside Inkling 2 Mini. Now Qwen4-35B-A3B and Inkling 2 Mini have a row each,
+with their engine settings and actions as before, and under it a **Quantization** list: the quant the model runs
+(ticked, *In use*), the ones downloaded here (*Switch to this*, the engine settings kept) and, folded away, the ones the
+setup can download, GSQ-RCO IQ3_XXS included, each with its size and its own Download button and progress.
+
+- **The GPUs column said "0"**, the GPU's number. It is now **GPU** and names the card (RTX 5070 Laptop) when the PC has
+  one, its number when it has several (GPU 0, GPU 0, 1), the full name and VRAM in its tooltip. A config that names no
+  GPU (Inkling 2 Mini's showed a dash) says the GPU 0 the engine starts on.
+
 **The sampling presets are each model's own, as its developer publishes them.** Settings › Chat defaults offered
 Precise, Balanced (temperature 0.6) and Creative (min-p 0.05), none of them Qwen4's. Qwen4-35B-A3B now has the two sets
 its card recommends: **Thinking** (temperature 1.0, top-p 0.95, top-k 20, its default) and **No thinking** (thinking Off,
