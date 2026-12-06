@@ -134,9 +134,9 @@ use (`--cuda-loading lazy`) and each decode window's CUDA graph is captured the 
 256-token story measured 50-53 tok/s on the first request, 54-55 once warm), and Inkling's expert cache started empty.
 Two things now happen at load:
 
-- **A warm-up answer.** Before the server opens its port it has the engine answer "Say hello in five languages." (48
-  tokens, thinking off, the run's sampling) and throws the answer away: it counts nowhere. A context change from the
-  dashboard does the same after its reload. `MANTISSA_WARMUP=0`: off.
+- **A warm-up answer.** Each time the model loads (the server's start, the Windows app's first load, a load after an
+  idle unload or a context change) the server has the engine answer "Say hello in five languages." (48 tokens, thinking
+  off, the run's sampling) and throws the answer away: it counts nowhere. `MANTISSA_WARMUP=0`: off.
 - **The experts the last runs used.** Beside the run's config, `<config>.experts-learned.bin` keeps what the expert
   cache learned (Qwen4: `--expert-profile-learned`; Inkling: `IK2_WARM` and `IK2_WARM_SAVE`), written after requests
   and when the engine ends; the next start fills the VRAM with them. Delete the file to start again from the pack's

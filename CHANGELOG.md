@@ -9,14 +9,28 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and
+the models open at once in Mantissa's window (`Mantissa.exe`, built with Tauri as Lumo is, on Microsoft Edge WebView2,
+part of Windows 10 and 11) instead of a browser tab, with Mantissa's icon in the taskbar, on the Models page: choose the model and its engine settings there, and Load
+loads it (or just write: the first message loads the one shown). Nothing takes the GPU until then. The console with
+the engine's log is minimized beside it (the first start's setup runs in it, in front) and comes back if the server
+stops answering.
+The server's `--start-unloaded` does the same anywhere (the Windows app passes it; `MANTISSA_START_UNLOADED=0` loads
+at the start as before); the first start after the setup still loads the model it just set up. Closing the window stops Mantissa (the request in progress answers first), as closing the console did; starting it
+again from the Start menu while it runs brings the window to the front. A model switch keeps the window, an update
+installs silently and opens it again. The window keeps its own settings and chats, so chats written in a browser
+before stay in that browser. Your phone and other programs reach the server as before, and `START-MANTISSA.bat` run by
+hand opens the page in the browser.
+
 **The first answer after a start is as fast as the next ones.** An engine that had just loaded paid, during the first
 answer, for what it does only once: on Qwen4 the CUDA kernels loaded on first use and the CUDA graph of each decode
 window size captured the first time it came up (a 256-token story measured 50-53 tok/s on the first request against
 54-55 once warm), and Inkling's expert cache started empty, every expert of the first prompt copied over PCIe. Now:
 
-- **A warm-up answer at load.** Before the server opens its port, the engine answers one short question (48 tokens,
-  thinking off, the run's sampling) and the answer is thrown away: it is not in the Monitor, the history or the
-  savings. Loading takes a second or two more. `MANTISSA_WARMUP=0`: off.
+- **A warm-up answer at load.** Each time the model loads (at the server's start, or in the Windows app when it is
+  chosen or the first message asks for it, after an idle unload, after a context change), the engine answers one short
+  question (48 tokens, thinking off, the run's sampling) and the answer is thrown away: it is not in the Monitor, the
+  history or the savings. Loading takes a second or two more. `MANTISSA_WARMUP=0`: off.
 - **The expert cache starts where the last run ended.** The engine keeps the experts this PC's conversations used in
   `<config>.experts-learned.bin`, beside the run's config, after requests (at most every 30 s) and when it ends, and the
   next start fills the VRAM with them: on Qwen4 instead of the pack's general profile (`--expert-profile-learned`,

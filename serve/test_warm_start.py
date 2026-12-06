@@ -78,6 +78,24 @@ class WarmUp(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"MANTISSA_WARMUP": "1"}):
             self.assertFalse(self.svc.warm_up())              # (no exception: the server goes on)
 
+    def test_not_before_the_model_loads(self):
+        # --start-unloaded (the Windows app): no engine yet - it warms up when ensure_engine loads it
+        eng = StrataEngine.not_started("engine", ["--max-context", "4096"])
+        tok = ByteTokenizer()
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        with unittest.mock.patch.dict(os.environ, {"MANTISSA_WARMUP": "1"}):
+            self.assertFalse(svc.warm_up())
+
+    def test_ensure_engine_warms_up_a_load(self):
+        self.eng.proc.kill()
+        self.eng.proc.wait()
+        self.eng.ended = True
+        with unittest.mock.patch.dict(os.environ, {"MANTISSA_WARMUP": "1"}):
+            self.svc.ensure_engine()                          # (started again, as after an idle unload)
+        self.assertTrue(self.eng.alive())
+        [line] = self.lines()
+        self.assertTrue(line.startswith(f"GEN {WARM_UP_TOKENS} "), line)
+
     def test_not_for_the_mock_engine(self):
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))

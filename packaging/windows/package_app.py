@@ -13,7 +13,9 @@ mantissa.py runs from it unchanged - except that nothing is compiled there (mant
                       setup's screen), so the PC needs no Python
   serve/, tools/, mantissa.py, setup.py, docs/, README.md, VERSION, LICENSE
   third_party/        llama.cpp's gguf-py (the pack builder reads the GGUF with it) and the setup screen's wheels
-  START-MANTISSA.bat, mantissa_app.py, mantissa.ico   what the Start menu's "Mantissa" runs
+  Mantissa.exe        the app's window (packaging/windows/app, --app): what the Start menu's "Mantissa" runs; it runs
+                      START-MANTISSA.bat (mantissa_app.py) in a console of its own and shows the server's page
+  START-MANTISSA.bat, mantissa_app.py, mantissa.ico
 The models are not in it: the first start finds them on the PC or downloads them after asking, into
 Mantissa-data\\models beside the folder.
 
@@ -52,7 +54,7 @@ README = """Mantissa for Windows
 ====================
 
 Big mixture-of-experts models on a small NVIDIA GPU: Qwen4-35B-A3B at 54-62 tok/s on an 8 GB laptop GPU, with a chat,
-a monitor and the models in your browser, and an OpenAI / Anthropic compatible server for other programs.
+a monitor and the models in a window of its own, and an OpenAI / Anthropic compatible server for other programs.
 
 What you need: an NVIDIA GPU of the RTX 20, 30, 40 or 50 series with 6 GB of VRAM or more (8 GB
 recommended), the NVIDIA driver
@@ -63,10 +65,12 @@ Studio or Python to install: they are in this folder.
 2. The first time it checks the PC, asks how long the conversations may be, finds the model if it is already on the PC
    (or downloads it from Hugging Face after showing you the size and asking), and builds its index: about 20-60
    minutes, most of it the download.
-3. The page opens in your browser when the model is ready: http://127.0.0.1:8080/
+3. Mantissa's window shows the page (also at http://127.0.0.1:8080/ in a browser): the first time with the model
+   loaded, later on its Models page with none loaded - choose one and its settings, then Load (or just write).
    Other programs talk to http://127.0.0.1:8080/v1 (OpenAI) or /v1/messages (Anthropic).
 
-Closing Mantissa's window stops it. Start menu > Mantissa - set up again: another context length or model.
+Closing Mantissa's window stops it (START-MANTISSA.bat run by hand: the page in the browser instead).
+Start menu > Mantissa - set up again: another context length or model.
 The models go into Mantissa-data\\models beside this folder (uninstalling asks before deleting them).
 
 Help and source: https://github.com/Rccrd12/mantissa (release {version}, commit {commit}).
@@ -83,6 +87,8 @@ third_party/llama.cpp/gguf-py: llama.cpp's GGUF reader (MIT, third_party/llama.c
 python/: the CPython {python} embeddable distribution for Windows, Python Software Foundation License
   (python/LICENSE.txt), and the packages in python/Lib/site-packages, each with its license in its *.dist-info folder.
 The models are not included: the first start downloads them from Hugging Face (Qwen4-35B-A3B: Apache 2.0).
+Mantissa.exe: Mantissa's window, built with Tauri (MIT / Apache 2.0); it shows the page with the Microsoft Edge
+  WebView2 Runtime that comes with Windows (not in this folder).
 Mantissa: MIT (LICENSE).
 """
 
@@ -118,6 +124,7 @@ def main() -> int:
     ap.add_argument("--out", default="dist")
     ap.add_argument("--python-dir", help="an embeddable Python already extracted (default: download it)")
     ap.add_argument("--no-zip", action="store_true", help="the folder only")
+    ap.add_argument("--app", help="the built Mantissa.exe, the app's window (packaging/windows/app)")
     a = ap.parse_args()
 
     out = Path(a.out).resolve()
@@ -168,6 +175,10 @@ def main() -> int:
     shutil.copy2(llama / "LICENSE", tp / "llama.cpp" / "LICENSE")
     shutil.copytree(REPO / "third_party" / "wheels", tp / "wheels")
     shutil.copy2(HERE / "mantissa_app.py", dist / "mantissa_app.py")
+    if a.app:
+        shutil.copy2(a.app, dist / "Mantissa.exe")
+    else:
+        print("package_app: no --app: no Mantissa.exe (the Start menu's Mantissa needs it)", flush=True)
     (dist / "START-MANTISSA.bat").write_bytes(crlf((HERE / "START-MANTISSA-APP.bat").read_text(encoding="utf-8")))
     icon(dist / "mantissa.ico")
 

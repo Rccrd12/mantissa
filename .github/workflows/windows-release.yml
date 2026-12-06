@@ -4,7 +4,8 @@
 #   user installs with one double-click.  Qwen4-35B-A3B's engine (mantissa.exe) and the image encoder
 #   (mantissa-vision.exe) compiled for the RTX 20 / 30 / 40 / 50 series (sm_75 / 80 / 86 / 89 / 120, PTX for newer
 #   cards), with a Python of its own and the setup, the server and the web page: the Start menu's "Mantissa" checks the
-#   PC, finds or downloads the model (after asking) and opens the page.  packaging/windows/package_app.py, mantissa.iss.
+#   PC, finds or downloads the model (after asking) and opens the page in a window of its own (Mantissa.exe, Tauri).
+#   packaging/windows/package_app.py, mantissa.iss, app/.
 # * mantissa-ik2 (Inkling 2 Mini): mantissa-ik2.exe for sm_80 / 86 / 89 / 120 with its starter, as a zip and a
 #   per-user installer (package.py, mantissa-ik2.iss).
 # A tester needs only the NVIDIA driver (580 or newer: CUDA 13), no CUDA toolkit, Visual Studio or Python.
@@ -277,10 +278,26 @@ jobs:
           if ("$env:RELEASE_TAG" -ne "" -and $num -ne $file) { throw "the tag $v is not VERSION ($file): bump VERSION first" }
           "version=$v" >> $env:GITHUB_OUTPUT
           "number=$num" >> $env:GITHUB_OUTPUT
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            packaging/windows/app/target
+          key: mantissa-app-${{ runner.os }}-${{ hashFiles('packaging/windows/app/Cargo.lock') }}
+          restore-keys: mantissa-app-${{ runner.os }}-
+      - name: Mantissa.exe, the app's window (Tauri, packaging/windows/app)
+        run: |
+          cargo build --release --locked --manifest-path packaging/windows/app/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+          $exe = "packaging\windows\app\target\release\Mantissa.exe"
+          Write-Host "Mantissa.exe: $([math]::Round((Get-Item $exe).Length / 1MB, 1)) MiB"
       - name: Package Mantissa for Windows
         run: |
           python -m pip install --quiet pillow
-          python packaging/windows/package_app.py --engine compiled/app-engine/mantissa.exe `
+          python packaging/windows/package_app.py --app packaging/windows/app/target/release/Mantissa.exe `
+            --engine compiled/app-engine/mantissa.exe `
             --vision compiled/app-vision/mantissa-vision.exe --cuda "$env:RUNNER_TEMP\cuda" --llama third_party/llama.cpp `
             --archs "$env:APP_ARCH_LIST" --ptx "$env:APP_PTX" --version "${{ steps.name.outputs.version }}" --out dist
           if ($LASTEXITCODE -ne 0) { throw "package_app.py failed" }
@@ -301,6 +318,52 @@ jobs:
           $root = (Resolve-Path $d).Path
           & "$d\python\python.exe" -c "import sys; sys.path[:0] = [r'$root', r'$root\tools', r'$root\third_party\llama.cpp\gguf-py']; import mantissa, gguf, textual, numpy, jinja2, regex, yaml, PIL, psutil, jsonschema, requests, tqdm; m = mantissa.prebuilt(); assert m.get('prebuilt'), m; print('prebuilt', m['prebuilt'], m['archs'])"
           if ($LASTEXITCODE -ne 0) { throw "the bundled Python is missing a package, or the engine is not seen as prebuilt" }
+          # Mantissa's window: WebView2 (the runner has its Runtime, as Windows 10 and 11 do) shows Mantissa's page,
+          # served for the test, and its storage works (Mantissa.exe --self-test)
+          $web = Start-Process "$d\python\python.exe" -PassThru -WindowStyle Hidden `
+            -ArgumentList "-m", "http.server", "18089", "--bind", "127.0.0.1", "--directory", "$root\serve\web"
+          for ($i = 0; $i -lt 30; $i++) { try { Invoke-WebRequest "http://127.0.0.1:18089/" -UseBasicParsing -TimeoutSec 2 | Out-Null; break } catch { Start-Sleep 1 } }
+          $win = Start-Process "$d\Mantissa.exe" -PassThru -Wait -ArgumentList "--self-test", "http://127.0.0.1:18089/"
+          Stop-Process -Id $web.Id -Force
+          $said = Get-Content "$d\mantissa-self-test.txt" -ErrorAction SilentlyContinue
+          Write-Host "Mantissa.exe --self-test: exit $($win.ExitCode): $said"
+          Remove-Item "$d\mantissa-self-test.txt" -ErrorAction SilentlyContinue
+          if ($win.ExitCode -ne 0) { throw "Mantissa's window did not show the page (Mantissa.exe --self-test)" }
+          # the app end to end, with the server's mock engine for Mantissa (Mantissa.exe --start, as with a checkout's
+          # START-UI-DEV.bat): Mantissa.exe runs the script in a console, the server writes its note and the window shows
+          # its page; only the window's secret stops it, and closing the window stops the server, then the app
+          $e2e = "$env:RUNNER_TEMP\app-e2e"
+          New-Item -ItemType Directory -Force $e2e | Out-Null
+          $py = (Resolve-Path "$d\python\python.exe").Path
+          "@echo off`r`nset MANTISSA_STOP_LONGEST_S=30`r`n`"$py`" -u `"$root\serve\server.py`" --engine mock --port 18090 > `"$e2e\server.out`" 2>&1`r`nexit /b %errorlevel%`r`n" | Set-Content -Encoding ascii "$e2e\START-TEST.bat"
+          $app = Start-Process "$d\Mantissa.exe" -PassThru -ArgumentList "--start", "$e2e\START-TEST.bat"
+          $note = "$e2e\.mantissa-app-ready.json"
+          for ($i = 0; $i -lt 90 -and -not (Test-Path $note); $i++) { Start-Sleep 1 }
+          if (-not (Test-Path $note)) { throw "the server Mantissa.exe started never said it listens ($note)" }
+          Write-Host "the server's note: $(Get-Content $note)"
+          Start-Sleep 8
+          $app.Refresh()
+          if ($app.HasExited) { throw "Mantissa.exe ended on its own (exit $($app.ExitCode))" }
+          Write-Host "Mantissa.exe's window: '$($app.MainWindowTitle)'"
+          $code = 0
+          try { Invoke-WebRequest -Method Post "http://127.0.0.1:18090/api/app/quit" -Headers @{"X-Mantissa-App" = "not-the-secret-0000"} -UseBasicParsing | Out-Null }
+          catch { $code = [int]$_.Exception.Response.StatusCode }
+          if ($code -ne 403) { throw "POST /api/app/quit without the window's secret answered $code, not 403" }
+          if (-not $app.CloseMainWindow()) { throw "Mantissa.exe has no window to close" }
+          $ended = $app.WaitForExit(120000)
+          Write-Host "Mantissa.exe's log:"; Get-Content "$e2e\mantissa-app.log" -ErrorAction SilentlyContinue
+          Write-Host "the server's output:"; Get-Content "$e2e\server.out" -ErrorAction SilentlyContinue | Select-Object -Last 80
+          if (-not $ended) {
+            Get-CimInstance Win32_Process | Where-Object { $_.Name -in "cmd.exe", "python.exe", "Mantissa.exe" } | Format-Table ProcessId, ParentProcessId, Name, CommandLine -AutoSize | Out-String -Width 300 | Write-Host
+            throw "Mantissa.exe did not end after its window closed"
+          }
+          if ($app.ExitCode -ne 0) { throw "Mantissa.exe ended with $($app.ExitCode)" }
+          if (Select-String -Path "$e2e\server.out" -Pattern "the stop took more than" -Quiet) { throw "the server's stop hung (its stacks are above)" }
+          if (Test-Path $note) { throw "the server's note is still there: the server did not end" }
+          $up = $true
+          try { Invoke-WebRequest "http://127.0.0.1:18090/health" -UseBasicParsing -TimeoutSec 3 | Out-Null } catch { $up = $false }
+          if ($up) { throw "the server still answers after Mantissa's window closed" }
+          Write-Host "Mantissa.exe: started the server, showed its page, stopped it with its window"
           # the setup itself, up to the GPU check (no GPU here): it must not ask for a CUDA toolkit or a compiler
           $out = & "$d\python\python.exe" "$d\mantissa.py" --check --plain 2>&1 | Out-String
           Write-Host $out
@@ -322,26 +385,35 @@ jobs:
           $setup = Start-Process "dist\Mantissa-Setup.exe" -Wait -PassThru `
             -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$dir"
           if ($setup.ExitCode -ne 0) { throw "the installer exited with $($setup.ExitCode)" }
-          foreach ($f in "START-MANTISSA.bat", "build\mantissa.exe", "build-vision\bin\mantissa-vision.exe", "python\python.exe", "mantissa.ico") {
+          foreach ($f in "Mantissa.exe", "START-MANTISSA.bat", "build\mantissa.exe", "build-vision\bin\mantissa-vision.exe", "python\python.exe", "mantissa.ico") {
             if (-not (Test-Path "$dir\$f")) { throw "not installed: $f" }
           }
           $lnk = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Mantissa\Mantissa.lnk"
           if (-not (Test-Path $lnk)) { throw "no Start menu entry ($lnk)" }
           & "$dir\python\python.exe" "$dir\mantissa_app.py" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "the installed Mantissa does not start" }
-          # the in-app update, as after the dashboard's Update: the starter runs the downloaded installer silently, with
-          # no window, once it has ended, then starts Mantissa again
+          # the in-app update, as after the dashboard's Update in Mantissa's window (MANTISSA_APP): the starter runs the
+          # downloaded installer silently, with no window, once it has ended, then Mantissa.exe opens again
           $upd = "$env:RUNNER_TEMP\upd"
           New-Item -ItemType Directory -Force $upd | Out-Null
           Copy-Item "dist\Mantissa-Setup.exe" "$upd\Mantissa-Setup-test.exe"
           @{installer = "$upd\Mantissa-Setup-test.exe"; tag = "test"} | ConvertTo-Json | Set-Content -Encoding utf8 "$dir\.mantissa-update.json"
+          $env:MANTISSA_APP = "1"
           & "$dir\python\python.exe" -c "import sys; sys.path.insert(0, r'$dir'); import mantissa_app as A; sys.exit(0 if A.install_update() else 1)"
           if ($LASTEXITCODE -ne 0) { throw "the starter did not start the update's installer" }
+          Remove-Item Env:MANTISSA_APP
           for ($i = 0; $i -lt 180 -and -not (Test-Path "$upd\Mantissa-Setup-test.log.exit"); $i++) { Start-Sleep -Seconds 1 }
           if (-not (Test-Path "$upd\Mantissa-Setup-test.log.exit")) { throw "the update's installer did not run" }
           $code = (Get-Content "$upd\Mantissa-Setup-test.log.exit" | Select-Object -First 1).Trim()
           if ($code -ne "0") { Get-Content "$upd\Mantissa-Setup-test.log" | Select-Object -Last 30; throw "the update's installer exited with $code" }
           Write-Host "in-app update: installed silently ($i s)"
+          $again = $null
+          for ($i = 0; $i -lt 30 -and -not $again; $i++) {
+            Start-Sleep -Seconds 1
+            $again = Get-Process -Name Mantissa -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -ieq "$dir\Mantissa.exe" }
+          }
+          if (-not $again) { throw "Mantissa.exe did not open again after the update" }
+          Write-Host "in-app update: Mantissa.exe opened again"
           Start-Sleep -Seconds 5
           Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$dir\", 'OrdinalIgnoreCase') } | Stop-Process -Force
           $un = Start-Process "$dir\unins000.exe" -Wait -PassThru -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
@@ -385,7 +457,7 @@ jobs:
 
           1. Run \`Mantissa-Setup.exe\` (it installs for your user only, no admin). Windows may say it protected your PC, because the installer is not signed yet: click **More info**, then **Run anyway**.
           2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long the conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it from Hugging Face after showing the size and asking, and builds its index.
-          3. The chat opens in your browser at \`http://127.0.0.1:8080/\` when the model is ready. Other programs can use \`http://127.0.0.1:8080/v1\` (OpenAI) or \`/v1/messages\` (Anthropic).
+          3. Mantissa's window opens with the chat (in a browser too: \`http://127.0.0.1:8080/\`). After the first time it opens at once with no model loaded: choose the model and its settings on the Models page and press **Load**, or just write. Other programs can use \`http://127.0.0.1:8080/v1\` (OpenAI) or \`/v1/messages\` (Anthropic).
 
           Built with CUDA ${CUDA_VERSION} for sm_75, 80, 86, 89 and 120 by the [windows-release workflow](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
           EOF
