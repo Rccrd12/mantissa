@@ -1,7 +1,7 @@
 <h1 align="center">Mantissa</h1>
 
 <p align="center"><b>Big mixture-of-experts models on small GPUs.</b><br>
-<b>Qwen4-35B-A3B at 54–62 tok/s and Inkling 2 Mini at 35–40 tok/s, each on one 8 GB laptop GPU: about twice llama.cpp, and faster than Unsloth Studio and Strata.</b></p>
+<b>Qwen4-35B-A3B at 78–87 tok/s writing code and Inkling 2 Mini at 35–40 tok/s, each on one 8 GB laptop GPU.<br>Measured side by side: about twice llama.cpp, and faster than Unsloth Studio and Strata.</b></p>
 
 <h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">⬇ Download for Windows</a></h3>
 
@@ -21,19 +21,31 @@ Mantissa runs models that don't fit on your GPU from the GGUF files as Unsloth p
 
 [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B): 35B parameters, 3B active, on one 8 GB GPU and 32 GB of RAM.
 
-| RTX 5070 Laptop 8 GB, the same GGUF, 64K context | Decode | Reading a 5,500-token prompt |
+With the setup's defaults on an RTX 5070 Laptop 8 GB (UD-IQ4_XS, the DFlash 2 drafter), through the server:
+
+| Writing code | Decode |
+|---|---:|
+| Greedy | 85–87 tok/s |
+| Temperature 1.0 | 81 tok/s |
+| A 9,400-token answer, temperature 1.0, chat page open | 79 tok/s |
+
+Prompts are read at 900–1,300 tok/s, and still at about 1,200 tok/s at 120K tokens, where it decodes at 50–54 tok/s. Code is where the drafter guesses best: on prose fewer drafts are accepted, and the decode is slower.
+
+Against other engines, on the same laptop with the same GGUF and a 64K context. Mantissa ran its previous defaults here, the MTP drafter and UD-Q4_K_S, since this comparison came before DFlash 2:
+
+| Mixed prompts, 256 greedy tokens | Decode | Reading a 5,500-token prompt |
 |---|---:|---:|
-| **Mantissa** | **54–61 tok/s** | **1,204 tok/s** |
+| **Mantissa** (MTP drafter, UD-Q4_K_S) | **54–61 tok/s** | **1,204 tok/s** |
 | Unsloth Studio, automatic settings | 34–42 tok/s | 305 tok/s |
 | llama.cpp b12966, best settings found | 29–30 tok/s | 769 tok/s |
 | llama.cpp b12966, defaults | 29–31 tok/s | 307 tok/s |
 
-Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 pack, in turns on another day: 49–56 tok/s against 23–27, and 1,178 tok/s against 242 on the long prompt. With a 128K context Mantissa still decodes at 48–62 tok/s. [All the numbers →](docs/models/qwen4-35b-a3b.md#against-other-engines)
+Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 pack, in turns on another day: 49–56 tok/s against 23–27, and 1,178 tok/s against 242 on the long prompt. [All the numbers →](docs/models/qwen4-35b-a3b.md#benchmarks)
 
-* **Drafts with its own MTP block.** Two tokens per step, all checked by the model.
+* **Drafts up to 8 tokens at a time** with the DFlash 2 drafter (0.8 GB, asked before it downloads), or two with the model's own MTP block. The model checks every draft.
 * **Learns the conversation.** The experts the text keeps using move into VRAM as you chat.
 * **Reads pictures** with the model's own vision tower.
-* **One installer on Windows.** [Mantissa-Setup.exe](https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe) comes with the engine compiled: it checks the PC, finds or downloads the model and opens the chat. On Linux, `./mantissa.sh` builds and starts it.
+* **One installer on Windows.** [Mantissa-Setup.exe](https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe) comes with the engine compiled: it checks the PC, finds or downloads the model and its drafter and opens the chat. On Linux, `./mantissa.sh` builds and starts it.
 
 **[Qwen4-35B-A3B: the full guide →](docs/models/qwen4-35b-a3b.md)** Benchmarks, setup, how it fits in 8 GB, limits.
 
@@ -53,7 +65,7 @@ Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 p
 
 * **Experts in RAM, a VRAM cache of the ones in use.** The cache follows the conversation, and it gives VRAM back when the desktop needs it.
 * **The CPU computes the experts that miss.** Copying an expert over PCIe costs more than computing it where it sits, so the GPU and the CPU work side by side.
-* **Drafting that doesn't change the answer.** Qwen4's MTP block and Inkling's DSpark drafter propose tokens, and the model checks every one.
+* **Drafting that doesn't change the answer.** Qwen4's DFlash 2 drafter (or its own MTP block) and Inkling's DSpark drafter propose tokens, and the model checks every one.
 * **Long contexts on small cards.** INT8 / FP8 KV caches that take memory only as the conversation grows, with most of it in RAM when VRAM is short.
 * **A server and a dashboard.** OpenAI, Anthropic and Responses APIs with streaming, tool calls, pictures and thinking levels, plus a chat dashboard in the browser.
 * **Windows and Linux**, on NVIDIA GPUs.
@@ -65,7 +77,7 @@ Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 p
 You need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 8 GB of VRAM or more, the NVIDIA driver 580 or newer, 32 GB of RAM and about 40 GB free on an SSD.
 
 1. Download **[Mantissa-Setup.exe](https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe)** and double-click it. It installs for your user only, with no admin rights, and brings everything it needs: no CUDA toolkit, Visual Studio or Python. The installer isn't signed yet, so Windows may say it protected your PC: click **More info**, then **Run anyway**.
-2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long your conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it (34.2 GB, after showing you the size and asking), and builds its index.
+2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long your conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it (32.0 GB on an 8 GB card, after showing you the size and asking), offers the DFlash 2 drafter (0.8 GB), and builds its index.
 3. The chat, the monitor and the models open in your browser at http://127.0.0.1:8080. Other programs can use the same model at `http://127.0.0.1:8080/v1` (OpenAI) or `/v1/messages` (Anthropic).
 
 Closing Mantissa's window stops it.
@@ -79,7 +91,7 @@ git clone https://github.com/Rccrd12/mantissa && cd mantissa
 ./mantissa.sh          # Windows: START-MANTISSA.bat
 ```
 
-The first run checks the PC, builds the engine, asks before downloading the model (34.2 GB) and opens the dashboard on http://127.0.0.1:8080. More in [the Qwen4 guide](docs/models/qwen4-35b-a3b.md#quick-start).
+The first run checks the PC, builds the engine, asks before downloading the model (32.0 GB on an 8 GB card) and the drafter (0.8 GB) and opens the dashboard on http://127.0.0.1:8080. More in [the Qwen4 guide](docs/models/qwen4-35b-a3b.md#quick-start).
 
 **Inkling 2 Mini** (NVIDIA RTX 30 or newer, 4 GB of VRAM or more, 24 GB of RAM): built from the source on Linux and Windows: [the Inkling guide](docs/models/inkling-2-mini.md#build-from-source-linux-and-windows).
 
@@ -96,8 +108,8 @@ Contributions to the original Inkling project that this one builds on:
 * [@joeldeteves](https://github.com/joeldeteves): `--parallel` continuous batching with a paged KV pool ([#5](https://github.com/alesha-pro/maya-inkling-mini/pull/5)).
 * [@mkultraware](https://github.com/mkultraware): the Windows `serve_multi` fix and host-RAM conversation caching ([#10](https://github.com/alesha-pro/maya-inkling-mini/pull/10), [#11](https://github.com/alesha-pro/maya-inkling-mini/pull/11)).
 
-Weights: [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and its drafter by Thinking Machines, [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) by the Qwen team, GGUFs by [Unsloth](https://huggingface.co/unsloth). Mantissa is the engine [Lumo](https://github.com/Rccrd12/Lumo) runs for Inkling 2 Mini.
+Weights: [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and its drafter by Thinking Machines, [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) by the Qwen team, its [DFlash 2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) by RadixArk, GGUFs by [Unsloth](https://huggingface.co/unsloth). Mantissa is the engine [Lumo](https://github.com/Rccrd12/Lumo) runs for Inkling 2 Mini.
 
 ## License
 
-The code is MIT, like the projects it comes from ([LICENSE](LICENSE), which keeps their copyright notices). The Inkling 2 Mini and Qwen4-35B-A3B weights are Apache 2.0.
+The code is MIT, like the projects it comes from ([LICENSE](LICENSE), which keeps their copyright notices). The Inkling 2 Mini and Qwen4-35B-A3B weights are Apache 2.0. The DFlash 2 drafter's model card declares no license: the setup shows where it comes from and asks before downloading it, and `--no-dflash2` drafts with the model's own MTP block instead.
