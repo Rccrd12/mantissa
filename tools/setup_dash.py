@@ -18,8 +18,8 @@ from textual.containers import Center, Horizontal, VerticalScroll
 from textual.widgets import Static
 
 from setup_bridge import LoadWatch
-from setup_look import (ACCENT, ACCENT2, ACCENT_TEXT, DANGER, FAINT, INFO_TEXT, INK, INK_SOFT, MUTED, OK, QUADRANTS,
-                        WARN, Card, bar, clock, gradient, mix, title)
+from setup_look import (ACCENT, ACCENT2, ACCENT_TEXT, DANGER, FAINT, INFO_TEXT, INK, INK_SOFT, MUTED, OK,
+                        WARN, Card, bar, cell, clock, gradient, mix, pick, title)
 
 # font8x8's digits (public domain, as the logo's letters), for the throughput in big
 DIGITS = {"0": (0x3E, 0x63, 0x73, 0x7B, 0x6F, 0x67, 0x3E, 0x00), "1": (0x0C, 0x0E, 0x0C, 0x0C, 0x0C, 0x0C, 0x3F, 0x00),
@@ -30,6 +30,7 @@ DIGITS = {"0": (0x3E, 0x63, 0x73, 0x7B, 0x6F, 0x67, 0x3E, 0x00), "1": (0x0C, 0x0
           ".": (0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00), "-": (0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x00),
           "%": (0x00, 0x63, 0x33, 0x18, 0x0C, 0x66, 0x63, 0x00)}
 BLOCKS = "▁▂▃▄▅▆▇█"
+PLAIN_BLOCKS = "_▄█"                                 # (the sparkline where the console has no eighths)
 # the Qwen engine's STAT lines: the experts VRAM does not hold are computed on the CPU, from RAM or read from the model
 # file (page cache or SSD)
 TIERS = (("ram_fetch", "On the CPU", INFO_TEXT, "/tok"), ("disk", "From the model file", WARN, "/tok"))
@@ -81,8 +82,8 @@ def big(s: str) -> list:
         px = [[DIGITS[c][r] >> b & 1 for b in range(8)] for r in range(8)]
         cells = range(1, 2) if c == "." else range(4)
         for i, r in enumerate(range(0, 8, 2)):
-            rows[i] += "".join(QUADRANTS[px[r][2 * x] | px[r][2 * x + 1] << 1 | px[r + 1][2 * x] << 2 |
-                                         px[r + 1][2 * x + 1] << 3] for x in cells)
+            rows[i] += "".join(cell(px[r][2 * x] | px[r][2 * x + 1] << 1 | px[r + 1][2 * x] << 2 |
+                                    px[r + 1][2 * x + 1] << 3) for x in cells)
     return rows
 
 
@@ -94,10 +95,10 @@ def spark(values, width: int, top=None, color: str | None = None) -> Text:
         step = len(v) / width
         v = [max(v[int(i * step):max(int(i * step) + 1, int((i + 1) * step))]) for i in range(width)]
     hi = max([top or 0.0, *v, 1e-9])
-    t = Text(" " * (width - len(v)))
+    t, blocks = Text(" " * (width - len(v))), pick(BLOCKS, PLAIN_BLOCKS)
     for i, x in enumerate(v):
-        level = min(len(BLOCKS) - 1, int(x / hi * (len(BLOCKS) - 1) + 0.5)) if x > 0 else -1
-        t.append(BLOCKS[max(level, 0)], FAINT if level < 0 else color or mix(ACCENT, ACCENT2, i / max(1, len(v) - 1)))
+        level = min(len(blocks) - 1, int(x / hi * (len(blocks) - 1) + 0.5)) if x > 0 else -1
+        t.append(blocks[max(level, 0)], FAINT if level < 0 else color or mix(ACCENT, ACCENT2, i / max(1, len(v) - 1)))
     return t
 
 

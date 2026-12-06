@@ -19,6 +19,7 @@ try:
     from rich.console import Console
     from rich.text import Text
     import setup_dash as D
+    import setup_look as L
     import setup_tui as T
 except ImportError:
     D = T = None
@@ -68,6 +69,17 @@ class Boxes(unittest.TestCase):
                      "2.4k / 32K", "Requests"):
             self.assertIn(want, out)
         self.assertEqual(len(D.big("28.5")), 4)          # (the speed in font8x8, as the logo)
+
+    def test_throughput_in_a_console_without_the_glyphs(self):   # (Windows' old console in Consolas)
+        L.drawn.cache_clear()
+        self.addCleanup(L.drawn.cache_clear)
+        with patch.multiple(L, os=SimpleNamespace(name="nt", environ={}), console_font_has=lambda chars: False):
+            digits = D.big("28.5")
+            self.assertEqual([len(r) for r in digits], [13] * 4)   # (as wide as in quadrants: the box keeps its layout)
+            self.assertTrue(set("".join(digits)) <= set(L.HALVES))
+            self.assertTrue(set(D.spark([1, 5, 9], 8).plain) <= set(D.PLAIN_BLOCKS + " "))
+            out = text(D.speed(METRICS, 56))
+            self.assertFalse(set(out) & set(L.QUADRANTS[1:] + D.BLOCKS) - set(L.HALVES), out)
 
     def test_where_the_experts_live(self):
         out = text(D.tiers(METRICS, 56))
