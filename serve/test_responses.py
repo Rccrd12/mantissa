@@ -185,9 +185,13 @@ class Responses(ResponseCase):
         self.assertEqual(out["output"][0]["status"], "incomplete")
         events = self.stream(max_output_tokens=5)
         self.assertEqual(events[-1]["type"], "response.incomplete")
-        status, out = self.post(max_output_tokens=8192)
+        self.script("Hello")
+        status, out = self.post(max_output_tokens=8192)   # more than the prompt leaves: lowered to the room
+        self.assertEqual(status, 200, out)
+        self.assertEqual(self.engine.max_new, self.svc.context_room(len(self.engine.last_prompt)))
+        status, out = self.post(input="y" * 8192, max_output_tokens=5)   # no room at all: rejected, never truncated
         self.assertEqual(status, 400)
-        self.assertIn("exceeds the context", out["error"]["message"])
+        self.assertIn("no room to answer", out["error"]["message"])
         self.assertEqual(out["error"]["code"], "context_length_exceeded")   # (#432)
 
     def test_named_tool_choice_and_shared_defaults(self):
@@ -291,7 +295,8 @@ class Responses(ResponseCase):
             self.assertEqual(self.engine.image_bytes, b"\x01\x02")
             self.assertEqual(self.tok.decode(self.engine.last_prompt).count("<|image_pad|>"), 6)
             self.assertFalse(Path(self.engine.last_embeddings).exists())
-            status, _ = self.post(input=history, max_output_tokens=8192)
+            # a request that fails after its pictures were read (no room left to answer) leaves no file behind
+            status, _ = self.post(input=history + [{"role": "user", "content": "y" * 8192}])
             self.assertEqual(status, 400)
             self.assertFalse(list(Path(directory).glob("req-*.sve")))
 

@@ -9,6 +9,14 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**A request that asks for more tokens than the context has left gets an answer, not an error.** The server rejected
+any request whose prompt plus max tokens exceeded the context, with "requests are never truncated": an agent that
+asks for nearly the whole context on every call (Lumo asked 122,872 of 131,072 tokens) stopped as soon as its prompt
+grew past a few thousand tokens. Now the max tokens is lowered to what the prompt leaves, as llama.cpp does, and the
+answer ends with `length` if it reaches the end of the context. Only a prompt that leaves no room at all is still a
+400 (`context_length_exceeded`, so clients compact), and the prompt is never cut. `"fit_max_tokens": false` in the
+config, or `--no-fit-max-tokens`, rejects the overshoot as before.
+
 **The sampling presets are each model's own, as its developer publishes them.** Settings › Chat defaults offered
 Precise, Balanced (temperature 0.6) and Creative (min-p 0.05), none of them Qwen4's. Qwen4-35B-A3B now has the two sets
 its card recommends: **Thinking** (temperature 1.0, top-p 0.95, top-k 20, its default) and **No thinking** (thinking Off,
