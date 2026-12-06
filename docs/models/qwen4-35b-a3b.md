@@ -116,7 +116,7 @@ Measured on 2026-12-06 on a Google Colab G4: one NVIDIA RTX PRO 6000 Blackwell S
 
 llama.cpp's best decode is its MTP arm on every card (without drafting: 92, 108, 129 and 177–184 tok/s); its best prompt reading is the tuned arm. GSQ-RCO IQ3_XXS, which keeps fewer bytes per expert, decoded 171 / 180 / 189 tok/s at 8 / 12 / 16 GB and 178–186 from 24 GB.
 
-* **Where the model does not fit (8–16 GB)**, Mantissa is ahead, as on the laptop. The margin is smaller here (1.6× at 8 GB, against 2× on the laptop) because this machine's CPU and PCIe x16 link make llama.cpp's experts in RAM cheap too: it decodes 103 tok/s on 8 GB here against 29–30 on the laptop. A desktop with a 12–16 GB card and an ordinary CPU should land between the two.
+* **Where the model does not fit (8–16 GB)**, Mantissa is ahead of llama.cpp, as on the laptop. The margin is smaller here (1.6× at 8 GB, against 2× on the laptop) because this machine's CPU and PCIe x16 link make llama.cpp's experts in RAM cheap too: it decodes 103 tok/s on 8 GB here against 29–30 on the laptop. A desktop with a 12–16 GB card and an ordinary CPU should land between the two.
 * **Where it fits (24 GB and up)**, llama.cpp is faster on mixed prompts and reads prompts about twice as fast. Mantissa's speed stops growing at 12 GB: it decodes about 190 tok/s from 12 GB to 96 GB, with every expert in VRAM from 24 GB (21 GB of VRAM in use).
 * **What is missing.** The Qwen engine is built around the expert cache: the adaptive tier moving experts, the misses computed on the CPU, the host deciding where each expert is. When every expert is on the card none of that is needed, but the engine runs the same way: a DFlash 2 round (about 3.5 tokens) takes about 18 ms here, where llama.cpp writes one token in 5.4 ms without drafting. Where those 18 ms go hasn't been profiled yet. The Inkling engine has the path this calls for (every expert in VRAM, a token's launches with nothing from the host in between: `IK2_FAST`); the Qwen engine does not have one yet. Until it does, on a GPU that holds the whole model llama.cpp is the faster choice for prose, and Mantissa for code.
 * **Prompt reading from 16 GB.** The setup gives cards from 16 GB 2,048-token prompt chunks. With `--prefill auto` in the config's `"args"` the same engine read prompts 15–20% faster on every card from 16 GB, and decode stayed the same (16 GB: 5,639 / 6,787 tok/s on the 2.1K / 5.3K prompts against 4,760 / 5,746; 24 GB: 5,623 / 6,845 against 4,890 / 5,852; 96 GB: 6,148 / 8,121 against 5,384 / 6,755). `--prefill 8192` measured the same as `auto`. The setup doesn't choose `auto` there yet.
@@ -131,6 +131,20 @@ llama.cpp's best decode is its MTP arm on every card (without drafting: 92, 108,
 | 24 GB, UD-IQ4_XS (its experts don't fit the RAM) | 12.7 / 13.8 / 37 and 40 | 2.3–3.3 / 1.5–2.0 / 11–39 | 3.8× decode |
 
 On a 24 GB PC take GSQ-RCO IQ3_XXS, as the setup does on a card under 10 GB: UD-IQ4_XS's 16.2 GiB of experts don't fit beside the system, and both engines then read them from the disk. On Colab the engine couldn't read the notebook's cgroup and took half the RAM as free; the 24 GB rows set `MANTISSA_EXPERT_RAM_GB=11` and `--experts-from-gguf on` for UD-IQ4_XS, the choice a 24 GB PC with 17 GiB free makes.
+
+**Strata on the same cards.** [Strata](https://github.com/Niko1221/Strata) 0.2.28 (engine 0.1.75.1, CUDA 13) ran the same UD-IQ4_XS, prepared by its own setup, with the settings that setup wrote (expert cache auto, 4,096-token prompt chunks, INT8 KV, `--spec 2` lookup drafting, MTP off: its setup doesn't download the draft layer for a GGUF), the context set to 64K (32K on 6 GB), the same client and prompts. Its setup warns that on Blackwell its engine is built but not yet run with this model. In tok/s, Mantissa / Strata:
+
+| Card | Decode, mixed prompts | Writing code | Reading 5.3K tokens |
+|---|---:|---:|---:|
+| 6 GB, a 32 GB PC's RAM | **110** / 81 (1.36×) | **174** / 90 | **3,171** / 1,613 |
+| 8 GB | 161 / 164 (0.98×) | **228** / 161 | 5,365 / **8,584** |
+| 12 GB | 190 / 192 (0.99×) | **267** / 186 | 6,890 / **10,441** |
+| 16 GB | 190 / **202** (0.94×) | **290** / 201 | 5,724 / **11,277** |
+| 24 GB | 193 / **235** (0.82×) | **298** / 246 | 5,795 / **12,174** |
+| 32 GB | 193 / **233** (0.83×) | **301** / 243 | 6,707 / **12,097** |
+| 96 GB (all of it) | 195 / **236** (0.83×) | **295** / 243 | 6,676 / **12,214** |
+
+On this machine Strata decodes mixed prompts as fast as Mantissa on 8–12 GB and faster from 16 GB, reads prompts 1.6–2× faster from 8 GB, and from 24 GB, with every expert in VRAM (21 GB in use), decodes as fast as llama.cpp with MTP and reads prompts faster than it. Mantissa stays ahead on code on every card (1.2–1.4×, DFlash 2) and on 6 GB. On the 8 GB laptop Strata, with its Compact pack, decoded 23–27 tok/s against Mantissa's 49–56 (above); with UD-IQ4_XS on this machine's CPU and PCIe x16 the gap closes.
 
 ### When the RAM is short
 
