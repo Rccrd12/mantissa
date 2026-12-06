@@ -7925,6 +7925,7 @@ def main() -> int:
                          daemon=True).start()
     elif "--pack" in args[:-1]:                         # Qwen's pack: its folder
         svc.model_dir = Path(args[args.index("--pack") + 1]).resolve().parent
+        svc.trained_context = models.QWEN_TRAINED_CONTEXT   # (1M natively; the engine tested up to 256K: "untested")
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         try:

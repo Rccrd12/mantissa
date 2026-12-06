@@ -332,7 +332,7 @@ class Qwen4Quants(unittest.TestCase):
         same = lambda h, n: [n, Q4_SHARDS[1]] if h == sha else [n]   # noqa: E731
         asked = []
 
-        def offer(a, label, d, files, m):
+        def offer(a, label, d, files, m, extra_gb=0):
             asked.append([f.name for f in files if mantissa.file_incomplete(m, f)])
             return False
         with patch.object(mantissa, "qwen_entry", lambda k: entry), patch.object(mantissa, "qwen_same_file", same), \
@@ -571,6 +571,32 @@ class Tiers(unittest.TestCase):
         p.write_text(json.dumps(c))
         self.assertEqual(write(A())[2], "1500")
         self.assertEqual(write(A(700))[2], "700")
+
+
+class Contexts(unittest.TestCase):
+    """The context's menu: up to 1M (Qwen4-35B-A3B's own), each size with the memory its KV cache takes on this card,
+    the one for the VRAM recommended, past what the engine was tested with marked untested."""
+
+    def test_menu(self):
+        seen = {}
+
+        def choose(question, intro, options, default, yes, outro=()):
+            seen["options"], seen["default"] = options, default
+            return len(options) - 1
+
+        a = type("A", (), dict(context=None, yes=False))()
+        with patch.object(mantissa, "choose", choose):
+            got = mantissa.choose_context(a, None, mantissa.QWEN4_CONTEXTS, 65536,
+                                          lambda c: mantissa.qwen4_kv_text(c, 8.0))
+        self.assertEqual(got, 1048576)
+        labels = [o[0] for o in seen["options"]]
+        self.assertEqual(labels[-3:], ["256K tokens", "512K tokens", "1M tokens"])
+        self.assertEqual([o[1] for o in seen["options"]], [None, None, "recommended", None, None, "untested", "untested"])
+        self.assertEqual(seen["default"], 2)
+        self.assertEqual(seen["options"][2][2], "0.4 GB of VRAM for its memory")              # (4-bit, all in VRAM)
+        self.assertRegex(seen["options"][-1][2], r"^0\.\d GB of VRAM \+ 1\d\.\d GB of RAM for its memory$")
+        a.context = 4096                                                                     # (--context: not asked)
+        self.assertEqual(mantissa.choose_context(a, None), 4096)
 
 
 class TierBench(unittest.TestCase):

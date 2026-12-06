@@ -21,7 +21,6 @@ let skew = 0;            // the setup's clock minus this page's (seconds)
 let viewed = null;       // the step shown (null: the one running)
 let shownQ = null;       // the question on the page: its id
 let pick = 0;            // the option chosen in a list
-let logStep = null, logNext = 0, logOpen = false, logBusy = false;
 
 function h(tag, attrs, ...kids) {
   const e = document.createElement(tag);
@@ -93,7 +92,6 @@ function render() {
   drawNow(s, view, running);
   const shown = s.phase === "starting" && viewed == null ? null : view;   // (done: the card alone)
   drawChecks(shown);
-  drawLog(shown);
 }
 
 function drawSteps(s, view) {
@@ -161,47 +159,9 @@ function drawChecks(view) {
   if (!view) { box.replaceChildren(); return; }
   box.replaceChildren(...view.notes.map((n) =>
     h("div", { class: `check check--${n.kind}` }, h("span", { class: "ico", html: ICON[n.kind] || "" }),
-      h("span", { class: "check__text" }, n.text))));
+      h("span", { class: "check__text" }, cap(n.text)))));
 }
 
-// ------------------------------------------------------------------------------------------------ the output
-function drawLog(view) {
-  const box = $("details-box");
-  if (!view || !view.lines) { box.hidden = true; return; }
-  box.hidden = false;
-  $("details-count").textContent = `${view.lines} line${view.lines === 1 ? "" : "s"}`;
-  if (logStep !== view.n) {
-    logStep = view.n;
-    logNext = 0;
-    $("log").replaceChildren();
-  }
-  if (logOpen) fetchLog();
-}
-
-async function fetchLog() {
-  if (logBusy || logStep == null) return;
-  logBusy = true;
-  try {
-    const step = logStep;
-    const r = await api(`/api/out?step=${step}&from=${logNext}`);
-    if (step !== logStep) return;
-    const pre = $("log");
-    const atEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
-    const frag = document.createDocumentFragment();
-    for (const l of r.lines) frag.append(h("span", { class: `l-${l.kind}` }, (l.kind === "ok" ? "✓ " : l.kind === "warn" ? "! " : "") + l.text + "\n"));
-    pre.append(frag);
-    while (pre.childNodes.length > 3000) pre.firstChild.remove();
-    logNext = r.next;
-    if (atEnd) pre.scrollTop = pre.scrollHeight;
-  } catch (e) { /* the next state brings it */ } finally { logBusy = false; }
-}
-
-$("details-toggle").addEventListener("click", () => {
-  logOpen = !logOpen;
-  $("details-toggle").setAttribute("aria-expanded", String(logOpen));
-  $("log").hidden = !logOpen;
-  if (logOpen) { fetchLog().then(() => { const p = $("log"); p.scrollTop = p.scrollHeight; }); }
-});
 $("back").addEventListener("click", () => { viewed = null; render(); });
 
 // ------------------------------------------------------------------------------------------------ a question
@@ -221,7 +181,8 @@ function drawAsk(s) {
   const kicker = { fail: "What went wrong", nothing: "Nothing to start yet", choose: "Your choice", folder: "Your choice" }[q.kind] || "Question";
   const kids = [h("div", { class: "ask__kicker" }, kicker), h("h2", { class: "ask__title" }, cap(q.question))];
   for (const t of q.intro || []) if (t) kids.push(h("p", { class: "ask__text" }, cap(t)));
-  kids.push(...context(q.context || []));
+  kids.push(...(q.context || []).map((p) => h("p", { class: "ask__text" }, cap(p.text))));
+  if (q.facts) kids.push(h("dl", { class: "facts" }, q.facts.flatMap((f) => [h("dt", {}, f.name), h("dd", {}, cap(f.value))])));
   let actions;
   if (q.kind === "folder") {
     kids.push(folderField(q));
@@ -287,21 +248,6 @@ function showFolder(info) {
 }
 
 function cap(t) { t = String(t || "").trim(); return t.charAt(0).toUpperCase() + t.slice(1); }
-
-/** The lines said before a question: paragraphs, a path or a value set in; the exact commands - with the paragraph
- *  that introduces them and what follows them (run them yourself, --import-model) - folded away. */
-function context(paras) {
-  const out = [], more = [];
-  const isCmd = (p) => p.code != null && /^(curl|mkdir|wget|git|hf|python)\b/.test(p.code);
-  const first = paras.findIndex(isCmd);
-  paras.forEach((p, i) => {
-    const el = p.code != null ? h("div", { class: "ask__code" }, p.code) : h("p", { class: "ask__text" }, cap(p.text));
-    const intro = first > 0 && i === first - 1 && p.text != null && /:\s*$/.test(p.text);
-    (first >= 0 && (i >= first || intro) ? more : out).push(el);
-  });
-  if (more.length) out.push(h("details", { class: "ask__more" }, h("summary", {}, "The exact commands"), ...more));
-  return out;
-}
 
 function option(o, i) {
   const [name, ...rest] = o.label.split(/\s{2,}/);

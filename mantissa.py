@@ -91,7 +91,8 @@ QWEN4 = "qwen4-35b"                                # (its key: --qwen-quant, the
 QWEN4_DIR = "Qwen4-35B-A3B-UD-Q4_K_S"              # (its folder in the models folder, the installer's "quant")
 QWEN4_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_35b.json"
 QWEN4_MODEL_NAME = "qwen4-35b-a3b"
-QWEN4_CONTEXTS = [16384, 32768, 65536, 131072, 262144]
+QWEN4_CONTEXTS = [16384, 32768, 65536, 131072, 262144, 524288, 1048576]   # (natively 1M: its card)
+QWEN4_TESTED_CONTEXT = 262144                      # (the longest run end to end on the engine: past it, "untested")
 QWEN4_DEFAULT_CONTEXT = 65536
 # KV bytes a context token: 10 sparse-attention layers (every 4th of 40) x K and V (2 heads x 256) in INT8 with an FP16
 # scale a 64 values, and the indexer's pooled keys
@@ -316,6 +317,12 @@ def choose(question: str, intro: list, options: list, default: int, yes: bool, o
     for line in outro:
         say("     " + line)
     return int(ask(question, [str(i) for i in range(1, len(options) + 1)], str(default + 1), yes)) - 1
+
+
+def in_window() -> bool:
+    """The setup runs in Mantissa for Windows' window (tools/setup_web.py), not on a terminal: what it says is shorter
+    there - no commands, no options to type."""
+    return bool(getattr(S.UI, "in_window", False))
 
 
 def gpu_label(g) -> str:
@@ -628,15 +635,28 @@ def check_small_gpu(a, vram_gib: float) -> None:
          "download in the releases")
 
 
-def choose_context(a, prev_ctx, contexts=QWEN4_CONTEXTS, recommended=QWEN4_DEFAULT_CONTEXT) -> int:
+def choose_context(a, prev_ctx, contexts=QWEN4_CONTEXTS, recommended=QWEN4_DEFAULT_CONTEXT, memory=None,
+                   tested=QWEN4_TESTED_CONTEXT) -> int:
+    """The context: --context, else asked - each size with the memory its KV cache takes (memory(size) -> text), the
+    one for this PC's VRAM recommended, the sizes past `tested` marked untested."""
     if a.context:
         return a.context
     default = prev_ctx if prev_ctx in contexts else recommended
-    pick = choose("Context?", ["Context length = how much text the model sees at once (the chat, files, tool output). "
-                               "A longer one takes", "VRAM from the expert cache, so answers get a little slower:"],
-                  [(f"{context_label(c)} tokens", "recommended" if c == recommended else None, None) for c in contexts],
+    pick = choose("Context?", ["How much text the model sees at once: the chat, files, tool output.",
+                               "A longer one takes more memory, and answers get a little slower."],
+                  [(f"{context_label(c)} tokens", "recommended" if c == recommended else
+                    "untested" if c > tested else None, memory(c) if memory else None) for c in contexts],
                   contexts.index(default), a.yes)
     return contexts[pick]
+
+
+def qwen4_kv_text(ctx: int, vram: float, quant: str = QWEN4) -> str:
+    """What a context's KV cache takes on this card, as the context's menu says it."""
+    kv, resident = qwen4_kv(ctx, vram)
+    if resident:
+        return (f"{qwen_kv_gb(resident, quant):.1f} GB of VRAM + {qwen_kv_gb(ctx - resident, quant):.1f} GB of RAM "
+                "for its memory")
+    return f"{qwen_kv_gb(ctx, quant, kv):.1f} GB of VRAM for its memory"
 
 
 def shard_names(m: dict, pattern: str | None = None) -> list:
@@ -1236,10 +1256,11 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
                 have = sum(size(s) for s in shards)
                 rate = (have - base) / max(1e-3, last - t0)
                 eta = (total - have) / rate if rate > 0 and total > have else 0
-                left = f" · {int(eta // 3600)} h {int(eta % 3600 // 60):02d} min left" if eta else ""
-                share = f" ({100 * have / total:.0f}%)" if total else ""
-                S.progress(f"{have / 1e9:.1f} / {total / 1e9:.1f} GB{share} · {rate / 1e6:.0f} MB/s{left} · "
-                         f"{len(running)} files at once", have / total if total else None)
+                left = (f" · {int(eta // 3600)} h {int(eta % 3600 // 60):02d} min left" if eta >= 3600 else
+                        f" · {max(1, int(eta // 60))} min left" if eta else "")
+                share = f" ({100 * have / total:.0f}%)" if total and not in_window() else ""   # (the window: its bar)
+                S.progress(f"{have / 1e9:.1f} / {total / 1e9:.1f} GB{share} · {rate / 1e6:.0f} MB/s{left}" +
+                           ("" if in_window() else f" · {len(running)} files at once"), have / total if total else None)
     finally:
         for p in running.values():   # (stopped half way: no curl keeps writing behind the setup's back)
             p.terminate()
@@ -1286,9 +1307,11 @@ def linked_downloads(m: dict, d: Path, missing: list) -> dict:
     return out
 
 
-def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) -> bool:
+def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None, extra_gb: float = 0) -> bool:
     """Shows what would be downloaded - the source, the size, the exact commands - and downloads only after a yes
-    (or --download-model).  False: nothing was downloaded."""
+    (or --download-model).  False: nothing was downloaded.  In Mantissa's window the question says only what, how
+    much (extra_gb: what the setup downloads after it, counted in) and where - the rest goes to the log - and its yes
+    is the yes of the setup's downloads after it too."""
     missing = [s for s in shards if file_incomplete(m, s)]
     urls = {s: file_url(m, hf_name(m, s)) for s in shards}
     on_disk = sum(s.stat().st_size for s in shards if s.exists()) / 1e9
@@ -1323,6 +1346,7 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) 
     if free < here + also + 3:
         fail(f"not enough free space in {d}: about {here + also + 3:.0f} GB are needed (the model" +
              (f", {m.get('also_what', 'more files')}" if also else "") + " + its pack)",
+             "free some space, or choose a folder on another drive: Try again asks for it" if in_window() else
              f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
              (r"D:\Mantissa-models" if WIN else "/path/on/nvme"))
     for where, (gb_free, need) in linked.items():
@@ -1352,13 +1376,15 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) 
         fail(f"{m['repo']} is gated and no Hugging Face token was found",
              f"accept its terms at https://huggingface.co/{m['repo']}, then set HF_TOKEN (a read token from "
              f"https://huggingface.co/settings/tokens) or run `hf auth login`, and run {ME} again")
-    if not a.download_model and ask(f"  Download about {remaining:.0f} GB now with these commands? (y/n)",
-                                    ["y", "n"], "n", False) != "y":
+    if not a.download_model and not (
+            window_download(a, quant, remaining + extra_gb, d, free) if in_window() else
+            ask(f"  Download about {remaining:.0f} GB now with these commands? (y/n)", ["y", "n"], "n", False) == "y"):
         say()
         say(f"Nothing was downloaded. When the files are in place, run {ME} again "
             f"({ME} --download-model downloads them without asking).")
         return False
     d.mkdir(parents=True, exist_ok=True)
+    say(f"  Downloading {quant if quant.startswith('the ') else 'the model'} ...")
     if curl:
         fetch_files(m, shards, missing, urls)
     for s in missing:
@@ -1374,6 +1400,19 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) 
                  f"run {ME} --download-model again")
         ok(f"{s.name} downloaded")
     return True
+
+
+def window_download(a, what: str, gb: float, d: Path, free: float) -> bool:
+    """offer_download's question in Mantissa's window: what, how much, where - Download or Not now.  A yes stands for
+    the setup's other downloads (the vision tower, the drafter): they are not asked again."""
+    model = not what.startswith("the ")
+    name = re.sub(r"\s*\(\d+ GB\)$", "", what)
+    yes = S.UI.confirm(f"Download {'the model' if model else what} now?",
+                       [("Model" if model else "What", name), ("Size", f"about {max(1, round(gb))} GB"),
+                        ("Folder", f"{d}  ({free:.0f} GB free)")], "Download", "Not now")
+    if yes:
+        a.download_model = True
+    return bool(yes)
 
 
 # ------------------------------------------------------------------------------------------------ 6. the pack
@@ -1516,6 +1555,13 @@ def drafting_choice(a, drafter: str, minutes: str) -> str:
         return a.drafting
     if getattr(a, "no_speed_calibration", False):
         return "on"
+    if in_window():
+        pick = choose("Measure the drafter?", [f"{drafter[:1].upper() + drafter[1:]} guesses a few words ahead, which "
+                                               "can make answers faster. Mantissa can measure whether it does on "
+                                               f"this PC: {minutes} minutes."],
+                      [("Measure it", "recommended", None), ("Use it without measuring", None, None),
+                       ("Don't use it", None, None)], 0, a.yes)
+        return ("measure", "on", "off")[pick]
     say()
     say(f"  {drafter}: Mantissa can measure on this PC whether drafting makes answers faster ({minutes} minutes, the")
     say("  model loaded twice), or you choose now and skip the measuring.")
@@ -2211,8 +2257,11 @@ def find_on_pc(a, wanted: list) -> None:
 
     def looking(folders: int, where: Path):
         S.progress(f"looking on the drives: {folders:,} folders ({str(where)[:60]})")
-    say(f"  Looking for {'it' if len(need) == 1 else 'them'} on this PC first (Hugging Face's and LM Studio's folders, "
-        f"then every drive; a few minutes at most - {ME} --no-search skips it) ...")
+    if in_window():
+        say("  Looking for the model on this PC ...")
+    else:
+        say(f"  Looking for {'it' if len(need) == 1 else 'them'} on this PC first (Hugging Face's and LM Studio's "
+            f"folders, then every drive; a few minutes at most - {ME} --no-search skips it) ...")
     found, other = MI.search(list(forms.values()), verify, progress=looking, exclude=[f for f, _ in need])
     S.progress(None)
     for path, key, why in other:
@@ -2249,7 +2298,7 @@ def qwen_same_file(sha: str, name: str) -> list:
     return names
 
 
-def qwen_model_step(a, d: Path, quant: str = QWEN4, models: Path | None = None) -> list | None:
+def qwen_model_step(a, d: Path, quant: str = QWEN4, models: Path | None = None, extra_gb: float = 0) -> list | None:
     """The model's files in d (downloaded when they are not there, then checked against their published sha256): [the
     GGUF, or unsloth's shards and MTP head - the first shard first], or None when nothing was downloaded.  A file
     another Qwen setup here already has (the same sha256) is hard-linked from it."""
@@ -2263,7 +2312,7 @@ def qwen_model_step(a, d: Path, quant: str = QWEN4, models: Path | None = None) 
     v = None if getattr(a, "no_vision", False) else qwen_vision_model(quant)   # (its vision tower too: one search)
     find_on_pc(a, [(f, m) for f in files] + ([(d / "vision" / n, v) for n in v["files"]] if v else []))
     missing = [f for f in files if file_incomplete(m, f)]
-    if missing and not offer_download(a, Q.shown("qwen", quant, m["download_gb"]), d, files, m):
+    if missing and not offer_download(a, Q.shown("qwen", quant, m["download_gb"]), d, files, m, extra_gb):
         return None
     for f in files:                                    # (a file that was already there: checked once, then remembered)
         if not sha256_checked(f, m["sha256"][f.name]):
@@ -2310,8 +2359,9 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
     if not os.access(d, os.W_OK):
         fail(f"{d} is not writable: the pack is written next to the GGUF file")
     env = dict(os.environ, MANTISSA_GGUF_PY=str(llama / "gguf-py"))
-    say("  Writing the index of every tensor, the small float weights (about 1.5 GB) and the tokenizer; the experts and")
-    say("  the n-gram table stay in the GGUF file (a few minutes) ...")
+    say("  The pack: the index of every tensor, the small float weights (about 1.5 GB) and the tokenizer; the experts")
+    say("  and the n-gram table stay in the GGUF file.")
+    say("  Building the pack (a few minutes) ...")
     # (--compat-bf16: the projections the engine reads as BF16 - the hyper-connections' mixes, the router - are
     #  quantized in this GGUF: they are dequantized and rounded to BF16, the experts and the n-gram table unchanged)
     run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(files[0]), "--out", str(pack),
@@ -2342,7 +2392,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     where the server listens and its key; the model's own sampling and thinking level every setup.  ple: the shard
     that holds the n-gram table (unsloth's shard 2), else the GGUF itself.  dflash2: the DFlash 2 drafter's folder -
     it drafts in place of the MTP drafter, in windows of up to QWEN4_DFLASH2_SPEC tokens."""
-    step(8, "the configuration and the start script")
+    step(8, "the configuration" if in_window() else "the configuration and the start script")
     port = a.port or 8080
     cfg_path = ROOT / f"{Q.config_stem('qwen', quant)}.json"
     old = read_json(cfg_path)
@@ -2410,7 +2460,9 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")
-    ok(f"start script: {write_run_script(cfg_path, port)}")
+    script = write_run_script(cfg_path, port)
+    if not in_window():                                # (the window starts it by itself)
+        ok(f"start script: {script}")
     return cfg_path
 
 
@@ -2472,8 +2524,8 @@ def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
     prompts = [tok.encode("<|im_start|>user\n" + q + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
                           parse_special=True) for q in BENCH_TOPICS[:2]]
     say()
-    say("  Measuring the DFlash 2 drafter against the MTP drafter on this PC: two answers written with each (the model")
-    say("  loads twice, a few minutes) ...")
+    say("  Two answers written with each drafter on this PC, the model loaded twice.")
+    say("  Measuring the DFlash 2 drafter against the MTP drafter (a few minutes) ...")
     with open(ROOT / "mantissa-dflash2-calibration.log", "w", encoding="utf-8") as log:
         df = qwen_decode_rate(dict(cfg, args=args), prompts[0], [], log, tuple(prompts[1:]))
         mtp = qwen_decode_rate(dict(cfg, args=without_dflash2(list(args))), prompts[0], [], log, tuple(prompts[1:]))
@@ -2515,8 +2567,8 @@ def qwen_draft_calibration(cfg_path: Path) -> bool | None:
             del args[i:i + 2]
     args += ["--mtp", str(mtp)]
     say()
-    say("  Measuring the MTP drafter on this PC: one answer written with and without it (the model loads twice,")
-    say("  a few minutes) ...")
+    say("  One answer written with and without the MTP drafter on this PC, the model loaded twice.")
+    say("  Measuring the MTP drafter (a few minutes) ...")
     with open(ROOT / "mantissa-mtp-calibration.log", "w", encoding="utf-8") as log:
         off = qwen_decode_rate(dict(cfg, args=args), ids, ["--mtp-max-t", "1"], log)
         on = qwen_decode_rate(dict(cfg, args=args), ids, [], log)
@@ -2688,10 +2740,9 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: flo
     if not keys:
         return QWEN4
     default = keys.index(before) if before in keys else keys.index(rec) if rec in keys else 0
-    pick = choose("Which quant?", ["Qwen4-35B-A3B's GGUFs (ISTA-DASLab's GSQ-RCO, unsloth's): the smaller, the less RAM "
-                                   "its experts take and "
-                                   "the faster on a small GPU;", f"the larger, the closer to the full model. This PC: "
-                                   f"{ram_gib:.0f} GiB of RAM, {vram_gib:.0f} GB of VRAM."], options, default, a.yes)
+    pick = choose("Which quant?", ["The smaller, the faster on a small GPU; the larger, the closer to the full model.",
+                                   f"This PC: {ram_gib:.0f} GB of RAM, {vram_gib:.0f} GB of VRAM."],
+                  options, default, a.yes)
     return keys[pick]
 
 
@@ -2703,6 +2754,17 @@ def ask_models_dir(models: Path, m: dict, quant: str) -> Path:
                        ["Mantissa downloads the model into a folder of its own inside this one. Use a fast SSD: the "
                         "engine reads the experts from there while it answers."], models, need, QWEN_UNSLOTH[quant][0])
     return Path(path).expanduser().resolve() if path else models
+
+
+def qwen_extras_gb(a, pc: dict, d: Path, models: Path, quant: str) -> float:
+    """GB the setup downloads after the model (the vision tower, the DFlash 2 drafter), not on this PC yet: Mantissa's
+    window asks once for all of it."""
+    if not in_window():
+        return 0.0
+    v = None if getattr(a, "no_vision", False) else qwen_vision_model(quant)
+    dm = None if getattr(a, "no_dflash2", False) or len(pc["gpus"]) > 1 else qwen_dflash2_model()
+    return sum(x["files"][f.name] / 1e9 for x, where in ((v, d / "vision"), (dm, models / QWEN4_DFLASH2_DIR)) if x
+               for f in (where / n for n in x["files"]) if file_incomplete(x, f))
 
 
 def set_up_qwen(a, prev: dict) -> Path | None:
@@ -2729,21 +2791,26 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - unsloth's GGUF of Qwen4-35B-A3B "
        "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)")
     rec = tier["context"]
-    ctx = choose_context(a, prev_ctx, QWEN4_CONTEXTS, rec)
-    kv, resident = qwen4_kv(ctx, min(g["vram_gb"] for g in pc["gpus"]))
-    ok(f"context: {ctx} tokens" + (" (recommended for this PC's VRAM)" if ctx == rec else "") +
+    card = min(g["vram_gb"] for g in pc["gpus"])
+    ctx = choose_context(a, prev_ctx, QWEN4_CONTEXTS, rec, lambda c: qwen4_kv_text(c, card, quant))
+    kv, resident = qwen4_kv(ctx, card)
+    ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens" +
+       (" (recommended for this PC's VRAM)" if ctx == rec else "") +
        (f"; its KV cache: {qwen_kv_gb(resident, quant):.1f} GB of VRAM for the latest {resident} tokens, the rest "
         f"{qwen_kv_gb(ctx - resident, quant):.1f} GB of RAM" if resident else
         f"; its KV cache: {qwen_kv_gb(ctx, quant, kv):.1f} GB of VRAM" + (" (4-bit)" if kv == "q4_0" else "")))
+    if ctx > QWEN4_TESTED_CONTEXT:
+        warn(f"{context_label(ctx)} tokens: the model is made for it, but the engine is tested up to "
+             f"{context_label(QWEN4_TESTED_CONTEXT)}")
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else N.own_models_dirs(ROOT)[0])
-    if getattr(S.UI, "in_window", False) and not a.models_dir and not a.model_dir:
+    if in_window() and not a.models_dir and not a.model_dir:
         models = ask_models_dir(models, m, quant)       # (Mantissa for Windows' window: --models-dir as a question)
     d = qwen_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama)                    # 4
-    files = qwen_model_step(a, d, quant, models)       # 5
+    files = qwen_model_step(a, d, quant, models, qwen_extras_gb(a, pc, d, models, quant))   # 5
     if files is None:
         return None
     pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if m.get("mtp") else None, quant)   # 6
@@ -2757,8 +2824,8 @@ def set_up_qwen(a, prev: dict) -> Path | None:
             keep_drafting(cfg_path, how == "on")
         else:
             if S.UI is not None:
-                S.UI.step(9, "speed calibration: " + ("DFlash 2, the MTP drafter or none" if dflash2 else
-                                                      "the MTP drafter or none"))
+                S.UI.step(9, "measuring the drafter" if in_window() else "speed calibration: " +
+                          ("DFlash 2, the MTP drafter or none" if dflash2 else "the MTP drafter or none"))
             speed_calibration(cfg_path)
     return cfg_path
 

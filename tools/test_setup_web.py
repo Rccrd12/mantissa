@@ -111,7 +111,40 @@ class TestText(unittest.TestCase):
         self.assertEqual(labels, [("1", "1"), ("2", "2")])
 
 
+class TestPlain(unittest.TestCase):
+    def test_the_page_says_it_short(self):
+        self.assertEqual(W.plain("the pack (the engine's index of the model file) and the MTP drafter"),
+                         "the pack and the MTP drafter")
+        self.assertEqual(W.plain("the model (Qwen4-35B-A3B · ISTA-DASLab GSQ-RCO-IQ3_XXS)"), "the model")
+        self.assertEqual(W.brief("ok", "model: Qwen4-35B-A3B · UD-Q4_K_S (34 GB) - unsloth's GGUF of Qwen4-35B-A3B "
+                                       "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)"), "model: Qwen4-35B-A3B · UD-Q4_K_S")
+        self.assertEqual(W.brief("ok", "context: 64K tokens (recommended for this PC's VRAM); its KV cache: 0.4 GB"),
+                         "context: 64K tokens")
+        self.assertEqual(W.brief("ok", "Python 3.12.10 (C:\\Mantissa\\python)"), "Python 3.12.10")
+        self.assertEqual(W.brief("warn", "D:\\ is on a spinning hard disk: use an NVMe SSD (--models-dir)"),
+                         "D:\\ is on a spinning hard disk: use an NVMe SSD")
+        self.assertEqual(W.brief("warn", "a disk (slow) is slow"), "a disk (slow) is slow")
+        me = "START-MANTISSA.bat"
+        self.assertEqual(W.window_hint("let the download finish, or delete the file and run START-MANTISSA.bat "
+                                       "--download-model", me), "let the download finish")
+        self.assertEqual(W.window_hint("check the connection, then run START-MANTISSA.bat --download-model again: it "
+                                       "continues where it stopped", me), "check the connection")
+        self.assertEqual(W.window_hint("run START-MANTISSA.bat --setup to repair it", me), "")
+        self.assertEqual(W.window_hint("free some space", me), "free some space")
+
+
 class TestBoard(unittest.TestCase):
+    def test_what_runs_now_and_the_bar_say_it_once(self):
+        b = W.Board(W.WindowBridge(None), "9", "START-MANTISSA.bat", None)
+        b.ev_step(5, "the model (Qwen4-35B-A3B · ISTA-DASLab GSQ-RCO-IQ3_XXS)")
+        self.assertEqual(b.steps[5]["title"], "The model")
+        b.ev_say("  Looking for them on this PC first (Hugging Face's and LM Studio's folders) ...")
+        self.assertEqual(b.doing, "Looking for them on this PC first")
+        b.ev_say("  Downloading the model ...")
+        self.assertEqual(b.doing, "Downloading the model")
+        b.ev_progress("4.1 / 27.1 GB (15%) · 197 MB/s · 1 min left", 0.15)
+        self.assertEqual(b.bar, (0.15, "4.1 / 27.1 GB · 197 MB/s · 1 min left"))
+
     def test_what_the_card_says_is_never_a_command(self):
         b = W.Board(W.WindowBridge(None), "9", "START-MANTISSA.bat", None)
         b.ev_step(5, "the model")
@@ -141,8 +174,13 @@ class TestPage(unittest.TestCase):
                                 ("UD-Q4_K_S  34.2 GB", None, "17.5 GiB")], 0)
             S.say("  The model is 27.1 GB, into")
             S.say(r"    D:\models   (412 GB free there)")
-            yes = S.ask("  Download about 27 GB now with these commands? (y/n)", ["y", "n"], "n", False)
-            return f"{pick}-{yes}"
+            S.say("  The exact commands:")
+            S.say(r"    curl -L -o D:\models\a.gguf https://huggingface.co/x")
+            yes = S.UI.confirm("Download the model now?", [("Model", "Qwen4"), ("Size", "about 27 GB")], "Download",
+                               "Not now")
+            S.say("  Building ...")
+            again = S.ask("  Copy it (1 GB)? (y/n)", ["y", "n"], "y", False)
+            return f"{pick}-{yes}-{again}"
 
         r = Run(body)
         self.assertEqual(r.state_note["state"], "setup")
@@ -165,15 +203,21 @@ class TestPage(unittest.TestCase):
         self.assertEqual(call(r.url, "POST", "/api/answer", {"id": q["id"], "value": 7}, r.token)[0], 409)
         self.assertEqual(call(r.url, "POST", "/api/answer", {"id": q["id"] + 1, "value": 1}, r.token)[0], 409)
         self.assertEqual(call(r.url, "POST", "/api/answer", {"id": q["id"], "value": 1}, r.token)[0], 200)
+        # the download: what, how much, where - and nothing said before it (the commands are in the log only)
+        s = r.state(lambda s: s["question"] is not None and s["question"]["kind"] == "confirm")
+        q = s["question"]
+        self.assertEqual((q["question"], q["context"], q["values"]), ("Download the model now?", [], [True, False]))
+        self.assertEqual([o["label"] for o in q["options"]], ["Download", "Not now"])
+        self.assertEqual(q["facts"], [{"name": "Model", "value": "Qwen4"}, {"name": "Size", "value": "about 27 GB"}])
+        self.assertEqual(call(r.url, "POST", "/api/answer", {"id": q["id"], "value": True}, r.token)[0], 200)
+        # a question after a line that says what runs: none of the lines before it
         s = r.state(lambda s: s["question"] is not None and s["question"]["kind"] == "yn")
         q = s["question"]
-        self.assertEqual(q["question"], "Download about 27 GB now?")
-        self.assertEqual(q["values"], ["y", "n"])
-        self.assertEqual(q["context"], [{"text": "The model is 27.1 GB, into"}, {"code": r"D:\models   (412 GB free there)"}])
+        self.assertEqual((q["question"], q["context"]), ("Copy it (1 GB)?", []))
         self.assertEqual(call(r.url, "POST", "/api/answer", {"id": q["id"], "value": "y"}, r.token)[0], 200)
         r.end()
         self.assertIsNone(r.error)
-        self.assertEqual(r.result, "1-y")
+        self.assertEqual(r.result, "1-True-y")
         # done: the page says Mantissa starts while the model loads (the window ends what runs now itself)
         s = r.state(lambda s: s["phase"] == "starting")
         code, _ = call(r.url, "POST", "/api/app/quit", {}, headers={"X-Mantissa-App": "secret-of-this-start"})
