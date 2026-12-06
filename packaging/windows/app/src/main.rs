@@ -12,7 +12,7 @@
 //! * Started again while it runs: its window comes to the front (tauri-plugin-single-instance).
 //! * The dashboard's update: the server ends for it, mantissa_app.py starts the installer (silent, once every program of
 //!   this folder has ended) and ends with 75; the window says so and closes, and the installer opens Mantissa.exe again.
-//! * 76: another Mantissa (START-MANTISSA.bat in a console) holds the folder: this one starts once it has ended.
+//! * 78: another Mantissa (START-MANTISSA.bat in a console) holds the folder: this one starts once it has ended.
 //! * Links to other sites open in the browser.
 //! * `Mantissa.exe --self-test <url>`: the window loads <url>, its storage is written and read, and the app ends with 0
 //!   (the release workflow's check that WebView2 shows Mantissa's page).
@@ -20,6 +20,8 @@
 //! * `Mantissa.exe --start <script>`: that script in place of START-MANTISSA.bat, its folder in place of this one (the
 //!   notes, the window's place): a checkout's START-UI-DEV.bat, the app with the mock engine, while the GPU is busy.
 //!   It runs beside an installed Mantissa (no single instance).
+//!
+//! Built in a checkout (packaging\windows\app\target\release), it runs the checkout's own START-MANTISSA.bat.
 //!
 //! The other arguments go to START-MANTISSA.bat (the Start menu's "Mantissa - set up again" is `Mantissa.exe --setup`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -38,7 +40,7 @@ const WINDOW: &str = "main";
 const READY: &str = ".mantissa-app-ready.json"; // the server's note: {"url", "pid"} or {"state": "setup" | "restarting"}
 const PLACE: &str = ".mantissa-window.json"; // the window's place and size, from the last time
 const UPDATE_EXIT: i64 = 75; // mantissa_app.py: the update's installer runs, Mantissa opens again after it
-const BUSY_EXIT: i64 = 76; // mantissa_app.py: another Mantissa holds this folder
+const BUSY_EXIT: i64 = 78; // mantissa_app.py: another Mantissa holds this folder
 const QUIET_S: u64 = 6; // the server silent this long (not a restart): its console comes back, it says why
 const RESTART_LONGEST_S: u64 = 900; // a restart (a switch loads a model) silent longer than this: the console too
 const STOP_LONGEST_S: u64 = 200; // a stop's longest wait (mantissa.py waits 150 s for the server): then ended
@@ -81,7 +83,15 @@ fn main() {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    let start = other.clone().unwrap_or_else(|| exe_dir.join("START-MANTISSA.bat"));
+    // (beside the exe when installed; built in a checkout - packaging\windows\app\target\release - the checkout's own)
+    let start = other.clone().unwrap_or_else(|| {
+        exe_dir
+            .ancestors()
+            .take(6)
+            .map(|d| d.join("START-MANTISSA.bat"))
+            .find(|b| b.is_file())
+            .unwrap_or_else(|| exe_dir.join("START-MANTISSA.bat"))
+    });
     let root = start.parent().map(Path::to_path_buf).unwrap_or(exe_dir);
     let mut skip = false;
     let args = argv
@@ -326,6 +336,9 @@ fn run_backend(h: AppHandle) {
             ("MANTISSA_APP_TOKEN", a.token.clone()),
             ("MANTISSA_APP_READY", a.root.join(READY).to_string_lossy().into_owned()),
             ("MANTISSA_OPEN", "0".into()),
+            // (an app: it opens, then the model is chosen on the Models page - mantissa_app.py says the same; a
+            //  checkout's START-MANTISSA.bat runs mantissa.py without it)
+            ("MANTISSA_START_UNLOADED", std::env::var("MANTISSA_START_UNLOADED").unwrap_or_else(|_| "1".into())),
         ]);
         let (pid, process) = match spawned {
             Ok(x) => x,

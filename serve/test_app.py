@@ -1,7 +1,7 @@
 """serve/test_app.py - Mantissa for Windows as an app: Mantissa.exe, its window (packaging/windows/app, Tauri), runs
 START-MANTISSA.bat with MANTISSA_APP_READY and MANTISSA_APP_TOKEN - the server writes its address to that note once it
 listens and "restarting" while it starts again, and stops on POST /api/app/quit with that secret only; mantissa_app.py
-answers the window (76: another Mantissa runs, 75: the update installs, the setup's note); the server starts with no
+answers the window (78: another Mantissa runs, 75: the update installs, the setup's note); the server starts with no
 model loaded (--start-unloaded) and loads the one chosen on the Models page.  No window is shown here (the release
 workflow runs Mantissa.exe on Windows: --self-test, and the app end to end).
 
@@ -257,9 +257,9 @@ class Package(unittest.TestCase):
 
     def test_the_bat_hands_75_and_76_to_the_window_without_waiting(self):
         bat = (PKG / "START-MANTISSA-APP.bat").read_text(encoding="utf-8")
-        for code in ("75", "76"):
+        for code in ("75", "78"):
             self.assertIn(f'if "%rc%"=="{code}" exit /b {code}', bat)
-        self.assertLess(bat.index("exit /b 76"), bat.rindex("pause"))
+        self.assertLess(bat.index("exit /b 78"), bat.rindex("pause"))
         main = (PKG / "app" / "src" / "main.rs").read_text(encoding="utf-8")
         self.assertIn(f"const UPDATE_EXIT: i64 = {APP.UPDATE_EXIT};", main)
         self.assertIn(f"const BUSY_EXIT: i64 = {APP.BUSY_EXIT};", main)

@@ -19,8 +19,8 @@ rem the engine's CUDA libraries (cuBLAS) are in build\: the engine and the visio
 set "PATH=%~dp0build;%PATH%"
 "python\python.exe" mantissa_app.py %*
 set "rc=%errorlevel%"
-rem 75: an update installs (Mantissa.exe opens it after); 76: another Mantissa runs (Mantissa.exe waits for it)
+rem 75: an update installs (Mantissa.exe opens it after); 78: another Mantissa runs (Mantissa.exe waits for it)
 if "%rc%"=="75" exit /b 75
-if "%rc%"=="76" exit /b 76
+if "%rc%"=="78" exit /b 78
 if not "%rc%"=="0" pause
 exit /b %rc%

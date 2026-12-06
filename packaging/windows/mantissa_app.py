@@ -2,7 +2,7 @@
 the installed folder).  The Start menu's "Mantissa" is Mantissa.exe, the app's window (packaging/windows/app): it runs
 START-MANTISSA.bat in a console of its own, minimized (MANTISSA_APP=1), and shows the server's page.
 
-* Mantissa is already running (its console holds mantissa-app.lock): for Mantissa.exe, exit 76 (it starts this one
+* Mantissa is already running (its console holds mantissa-app.lock): for Mantissa.exe, exit 78 (it starts this one
   once that one has ended); started by hand, the page opens in the browser - a second engine would not fit beside the
   first.
 * Otherwise mantissa.py runs in this console, with the arguments given: the first time the setup on its own screen
@@ -33,7 +33,7 @@ HERE = Path(__file__).resolve().parent
 LOCK = HERE / "mantissa-app.lock"
 DEFAULT_PORT = 8080
 UPDATE_EXIT = 75                    # mantissa.py's exit after the dashboard's update (serve/update.py); Mantissa.exe's too
-BUSY_EXIT = 76                      # (for Mantissa.exe) another Mantissa holds this folder
+BUSY_EXIT = 78                      # (for Mantissa.exe) another Mantissa holds this folder (not 76: RESTART_EXIT)
 APP_UPDATE = HERE / ".mantissa-update.json"
 # what runs the installer once Mantissa has ended: PowerShell with no window (CREATE_NO_WINDOW), as it is on every
 # Windows 10/11.  It waits for every program started from this folder (python.exe, the engine) to end, runs the

@@ -35,12 +35,12 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   stops, Mantissa starts again after). Links to other sites open in the browser; the window's title is the page's;
   its place and size come back (`.mantissa-window.json`); the page's storage (its settings, the chats) is WebView2's
   in `%LOCALAPPDATA%\com.rccrd12.mantissa`, removed on uninstall. `Mantissa.exe --self-test <url>` (the workflow)
-  shows a page and checks its storage; the workflow also runs the app end to end with the server's mock engine. `Mantissa.exe
-  --start <script>` runs that script in place of `START-MANTISSA.bat` (a checkout's `START-UI-DEV.bat`: the app with
+  shows a page and checks its storage; the workflow also runs the app end to end with the server's mock engine. Built in a checkout it runs the checkout's
+  `START-MANTISSA.bat` (it looks in the folders above it). `Mantissa.exe --start <script>` runs that script in place of `START-MANTISSA.bat` (a checkout's `START-UI-DEV.bat`: the app with
   the mock engine). Other arguments go to `START-MANTISSA.bat` (the Start menu's "set up again" is
   `Mantissa.exe --setup`). Its version
   (`app/Cargo.toml`, `app/tauri.conf.json`) is `VERSION`'s (serve/test_app.py checks it).
-* `mantissa_app.py`: what `START-MANTISSA.bat` runs. A second start while Mantissa runs exits 76 for `Mantissa.exe`
+* `mantissa_app.py`: what `START-MANTISSA.bat` runs. A second start while Mantissa runs exits 78 for `Mantissa.exe`
   (it starts once the other has ended), or opens the page in the browser when run by hand. It sets
   `MANTISSA_START_UNLOADED=1` (unless set): `mantissa.py` starts the most recently used model's server with
   `--start-unloaded` - no engine running, the page shown at once on `#models`, where the model and its engine
@@ -48,7 +48,7 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   with it). A switch from the Models page loads the model chosen; new settings or a new address keep it unloaded
   (the switch note's `unloaded`). The first start after the setup loads the model it set up. Run by hand
   (`START-MANTISSA.bat`), the page opens in the browser as before. `START-MANTISSA.bat` waits for a key after a
-  failure, but not after 75 (an update) or 76.
+  failure, but not after 75 (an update) or 78.
 * Updates: the page shows a note in the bottom right corner when a release is out (`announceUpdate`, serve/web/server.js).
   Its Update has the server download the release's `Mantissa-Setup.exe` and check it against its `.sha256`
   (`serve/update.py`, `_update_app`), note it in `.mantissa-update.json` and end; `mantissa_app.py` then starts a
