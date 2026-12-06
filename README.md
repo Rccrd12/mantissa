@@ -46,6 +46,8 @@ Unsloth Studio and llama.cpp ran Unsloth's UD-Q4_K_S, a day earlier. Mantissa on
 
 Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 pack, in turns: 23–27 tok/s, and 242 tok/s on the long prompt (Mantissa in the same session, with the MTP drafter: 49–56 and 1,178). [All the numbers →](docs/models/qwen4-35b-a3b.md#benchmarks)
 
+**On bigger GPUs.** On one RTX PRO 6000 cut down to 8–32 GB, against llama.cpp on the same UD-IQ4_XS: from 8 to 16 GB Mantissa decodes 1.4–1.7× faster than llama.cpp's best and reads prompts 1.1–1.9× faster. From 24 GB, where the whole model fits in VRAM, llama.cpp with its MTP drafting is faster (Mantissa 0.8× on mixed prompts, 0.5–0.6× reading prompts), and Mantissa stays ahead only on code. [Why, and what is missing →](docs/models/qwen4-35b-a3b.md#on-gpus-with-16-gb-or-more)
+
 * **Drafts up to 8 tokens at a time** with the DFlash 2 drafter (0.8 GB, asked before it downloads), or two with the model's own MTP block. The model checks every draft.
 * **Learns the conversation.** The experts the text keeps using move into VRAM as you chat.
 * **Reads pictures** with the model's own vision tower.

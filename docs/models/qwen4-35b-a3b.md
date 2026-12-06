@@ -20,7 +20,7 @@ Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkli
 | **Pictures** | Read by the model's own vision tower. A description took 6.7 s on the laptop | The image encoder borrows VRAM from the expert cache only while it runs, then gives it back |
 | **Setup** | One command checks the PC, builds the engine, downloads and checks the model and starts the dashboard | Every setting the laptop needed is the default, and the server picks the expert cache's size at start |
 
-Measured so far on one machine, the laptop below. Numbers from other cards are welcome as a [Speed report](https://github.com/Rccrd12/mantissa/issues/new?template=speed_report.yml).
+Measured on the laptop below, and from 8 to 96 GB on a cloud GPU ([On GPUs with 16 GB or more](#on-gpus-with-16-gb-or-more)). Numbers from other cards are welcome as a [Speed report](https://github.com/Rccrd12/mantissa/issues/new?template=speed_report.yml).
 
 ## Benchmarks
 
@@ -101,6 +101,26 @@ Same laptop, a 64K context, everything through each engine's OpenAI-compatible s
 
 On a short question Strata starts answering first; Mantissa decodes 2–3× faster and reads long prompts 4–5× faster. With less free RAM (13 GB) the gap narrows: an earlier run in the same conditions gave Mantissa 38–40 tok/s against Strata's 24–25, since Mantissa keeps 18 GiB of experts in RAM and Strata's pack is half that.
 
+### On GPUs with 16 GB or more
+
+Measured on 2026-12-06 on a Google Colab G4: one NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB, PCIe Gen5 x16), an AMD EPYC 9B45 with 48 vCPU, 177 GiB of RAM, Linux. Each card size is that GPU with another process holding the rest of the VRAM, so the engine has the card's size less 600 MiB free when it starts; Mantissa ran the config its setup writes for a card of that size, with DFlash 2. The protocol is the one above (64K context, prompts of 65, 2.1K and 5.3K tokens and a code prompt of 70, 256 greedy tokens, thinking off, measured by the same client), with a warm-up thrown away and the median of 2 cycles. llama.cpp `8e821c7` (master that day) ran the same UD-IQ4_XS three ways: its defaults, the best settings found on the laptop (`-fa on -b 4096 -ub 4096`) and Unsloth Studio's choices there (MTP drafting of 2 tokens, Q8 KV cache). Its own `--fit` placed the layers on every card. In tok/s, Mantissa against llama.cpp's best arm on each line:
+
+| Card | Decode, mixed prompts (mean of 3): Mantissa / llama.cpp | Writing code | Reading 5.3K tokens |
+|---|---:|---:|---:|
+| 8 GB | **161** / 103 (1.57×) | **228** / 122 | **5,365** / 3,271 |
+| 12 GB | **190** / 115 (1.65×) | **267** / 140 | **6,890** / 4,009 |
+| 16 GB | **190** / 138 (1.38×) | **290** / 165 | **5,724** / 5,210 |
+| 24 GB | 193 / **228** (0.85×) | **298** / 269 | 5,795 / **10,742** |
+| 32 GB | 193 / **233** (0.83×) | **301** / 272 | 6,707 / **10,748** |
+| 96 GB (all of it) | 195 / **236** (0.83×) | **295** / 277 | 6,676 / **10,719** |
+
+llama.cpp's best decode is its MTP arm on every card (without drafting: 92, 108, 129 and 177–184 tok/s); its best prompt reading is the tuned arm. GSQ-RCO IQ3_XXS, which keeps fewer bytes per expert, decoded 171 / 180 / 189 tok/s at 8 / 12 / 16 GB and 178–186 from 24 GB.
+
+* **Where the model does not fit (8–16 GB)**, Mantissa is ahead, as on the laptop. The margin is smaller here (1.6× at 8 GB, against 2× on the laptop) because this machine's CPU and PCIe x16 link make llama.cpp's experts in RAM cheap too: it decodes 103 tok/s on 8 GB here against 29–30 on the laptop. A desktop with a 12–16 GB card and an ordinary CPU should land between the two.
+* **Where it fits (24 GB and up)**, llama.cpp is faster on mixed prompts and reads prompts about twice as fast. Mantissa's speed stops growing at 12 GB: it decodes about 190 tok/s from 12 GB to 96 GB, with every expert in VRAM from 24 GB (21 GB of VRAM in use).
+* **What is missing.** The Qwen engine is built around the expert cache: the adaptive tier moving experts, the misses computed on the CPU, the host deciding where each expert is. When every expert is on the card none of that is needed, but the engine runs the same way: a DFlash 2 round (about 3.5 tokens) takes about 18 ms here, where llama.cpp writes one token in 5.4 ms without drafting. Where those 18 ms go hasn't been profiled yet. The Inkling engine has the path this calls for (every expert in VRAM, a token's launches with nothing from the host in between: `IK2_FAST`); the Qwen engine does not have one yet. Until it does, on a GPU that holds the whole model llama.cpp is the faster choice for prose, and Mantissa for code.
+* **Prompt reading from 16 GB.** The setup gives cards from 16 GB 2,048-token prompt chunks; on 12 GB, with `--prefill auto`, the same engine read 6,890 tok/s against 5,724 on 16 GB. `--prefill auto` in the config's `"args"` may be faster on these cards; it hasn't been measured there yet.
+
 ### When the RAM is short
 
 Measured with UD-Q4_K_S, whose experts take 18 GiB of RAM (UD-IQ4_XS: 16.2 GiB). When the PC can't give the engine that much, it reads them from the GGUF file as needed and decodes at 21–25 tok/s, against about 51 with them all in RAM on the same PC with the user's apps open.
@@ -153,7 +173,8 @@ The model is computed as the GGUF holds it, with no pruning and no requantizing:
 
 ## Limits
 
-* **One machine measured.** Every number above comes from one laptop. Desktop cards, PCIe x16 links, 12–24 GB cards and Linux haven't been benchmarked yet.
+* **Cards that hold the whole model.** From 24 GB llama.cpp with its MTP drafting decodes mixed prompts faster (Mantissa 0.8×) and reads prompts about twice as fast: the Qwen engine has no path yet for every expert in VRAM ([On GPUs with 16 GB or more](#on-gpus-with-16-gb-or-more)).
+* **Two machines measured.** The laptop, and one cloud GPU cut down to 8–32 GB. Real 12–24 GB desktop cards and Windows desktops haven't been benchmarked yet.
 * **32 GB of RAM.** The experts need 18 GiB in RAM to run at full speed. At 128K a 32 GB PC is tight once other apps hold a few GB, so the setup defaults to 64K.
 * **Three quants measured here.** GSQ-RCO IQ3_XXS (the setup's choice on cards under 10 GB), UD-IQ4_XS and UD-Q4_K_S. The other six run, with their speeds measured only on a 24 GB L4 ([bench/qwen4-quants.md](../../bench/qwen4-quants.md)).
 * **DFlash 2 measured on code.** Prose and other engines haven't been measured with it yet.
