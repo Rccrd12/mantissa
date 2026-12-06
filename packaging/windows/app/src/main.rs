@@ -43,7 +43,8 @@ const UPDATE_EXIT: i64 = 75; // mantissa_app.py: the update's installer runs, Ma
 const BUSY_EXIT: i64 = 78; // mantissa_app.py: another Mantissa holds this folder
 const QUIET_S: u64 = 6; // the server silent this long (not a restart): its console comes back, it says why
 const RESTART_LONGEST_S: u64 = 900; // a restart (a switch loads a model) silent longer than this: the console too
-const STOP_LONGEST_S: u64 = 200; // a stop's longest wait (mantissa.py waits 150 s for the server): then ended
+const STOP_LONGEST_S: u64 = 200;
+const SLOW_S: u64 = 20; // no server yet after this long: the splash points at the console // a stop's longest wait (mantissa.py waits 150 s for the server): then ended
 
 #[derive(Default)]
 struct State {
@@ -447,16 +448,18 @@ fn watch(h: AppHandle) {
     let mut restarting_since: Option<Instant> = None;
     let mut asked: Option<Instant> = None;
     let mut setup_shown = false;
+    let mut slow_said = false;
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let (process, console, page, quitting) = {
+        let (process, console, page, quitting, started) = {
             let s = a.s.lock().unwrap();
-            (s.process, s.console, s.page.clone(), s.quitting)
+            (s.process, s.console, s.page.clone(), s.quitting, s.started)
         };
         if process == 0 || quitting {
             quiet_since = None;
             restarting_since = None;
             setup_shown = false;
+            slow_said = false;
             continue;
         }
         let note: Value = std::fs::read_to_string(a.root.join(READY))
@@ -469,6 +472,13 @@ fn watch(h: AppHandle) {
             setup_shown = true;
             sys::show(console, true);
             status(&h, "Setting Mantissa up", "In its console window: the PC check, the context, the model.", false);
+        }
+        // (no server yet after a while - the engine compiled again after an update, a model checked: its console says)
+        if page.is_none() && url.is_none() && !setup_shown && !slow_said
+            && started.map(|t| t.elapsed() > Duration::from_secs(SLOW_S)).unwrap_or(false)
+        {
+            slow_said = true;
+            status(&h, "Starting Mantissa…", "Taking a while: its console, in the taskbar, shows what it is doing.", false);
         }
         restarting_since = if state == "restarting" { restarting_since.or(Some(Instant::now())) } else { None };
         if let Some(u) = url {
