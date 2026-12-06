@@ -144,7 +144,14 @@ On a 24 GB PC take GSQ-RCO IQ3_XXS, as the setup does on a card under 10 GB: UD-
 | 32 GB | 193 / **233** (0.83×) | **301** / 243 | 6,707 / **12,097** |
 | 96 GB (all of it) | 195 / **236** (0.83×) | **295** / 243 | 6,676 / **12,214** |
 
-On this machine Strata decodes mixed prompts as fast as Mantissa on 8–12 GB and faster from 16 GB, reads prompts 1.6–2× faster from 8 GB, and from 24 GB, with every expert in VRAM (21 GB in use), decodes as fast as llama.cpp with MTP and reads prompts faster than it. Mantissa stays ahead on code on every card (1.2–1.4×, DFlash 2) and on 6 GB. On the 8 GB laptop Strata, with its Compact pack, decoded 23–27 tok/s against Mantissa's 49–56 (above); with UD-IQ4_XS on this machine's CPU and PCIe x16 the gap closes.
+On this machine Strata decodes mixed prompts as fast as Mantissa on 8–12 GB and faster from 16 GB, reads prompts 1.6–2× faster from 8 GB, and from 24 GB, with every expert in VRAM (21 GB in use), decodes as fast as llama.cpp with MTP and reads prompts faster than it. Mantissa stays ahead on code on every card (1.2–1.4×, DFlash 2) and on 6 GB. The machine decides it. On the 8 GB laptop (RTX 5070 Laptop, Core Ultra 9 285H, 31 GB of RAM, 16–19 GB free before each start), the same day, on the same UD-IQ4_XS with Mantissa 2.0.0 (DFlash 2) and Strata 0.2.28 (the settings its setup wrote for the card: lookup drafting, no MTP), a 64K context, the same client, 2 rounds in turns, the medians:
+
+| 8 GB laptop | Decode, 77 / 2.5K / 6.9K-token prompt · code | Reading 2.5K / 6.9K tokens |
+|---|---:|---:|
+| **Mantissa** 2.0.0 | **49.7 / 56.4 / 56.3 · 79.1** | **1,304** / 1,339 |
+| Strata 0.2.28 | 15.3 / 14.0 / 13.3 · 12.4 | 598 / **1,401** |
+
+Mantissa decodes 3.3–4.2× faster on mixed prompts and 6.4× on code, and reads the 2.5K prompt 2.2× faster; on the 6.9K one they are level. There Strata keeps about 1,750 experts on the card (80% of the lookups hit) and the laptop's CPU computes the rest; on the cloud GPU its 48 EPYC cores and PCIe Gen5 x16 make those misses cheap. (The prompts are cut at 4 characters a token here, so they came out at 2.5K and 6.9K tokens rather than 2.1K and 5.3K.)
 
 ### When the RAM is short
 
