@@ -303,7 +303,6 @@ jobs:
           Write-Host "Mantissa.exe: $([math]::Round((Get-Item $exe).Length / 1MB, 1)) MiB"
       - name: Package Mantissa for Windows
         run: |
-          python -m pip install --quiet pillow
           python packaging/windows/package_app.py --app packaging/windows/app/target/release/Mantissa.exe `
             --engine compiled/app-engine/mantissa.exe --ik2 compiled/app-engine/mantissa-ik2.exe `
             --vision compiled/app-vision/mantissa-vision.exe --cuda "$env:RUNNER_TEMP\cuda" --llama third_party/llama.cpp `

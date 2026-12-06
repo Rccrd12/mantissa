@@ -8,14 +8,16 @@ export const Icon = ({name, sm, lg, cls = ""}) => html`
   <svg class=${`st-icon${sm ? " st-icon--sm" : ""}${lg ? " st-icon--lg" : ""}${cls ? " " + cls : ""}`} aria-hidden="true">
     <use href=${`${SPRITE}#i-${name}`}/></svg>`;
 
-// the Mantissa mark: a rounded tile in the accent, an "m" and its decimal point (the same picture as the tab and home-screen
-// icons, which are drawn from it in the accent's dark-theme colour)
+// the Mantissa mark: a dark tile, a 1, its decimal point in the accent and the digits after it, lower and fainter as they
+// go (a number's mantissa).  The same picture as the tab, home-screen and app icons (made from it, in these colours,
+// which stay the same in both themes, as an app's icon does)
 export const MantissaMark = ({size = 28}) => html`
   <svg class="mantissa-mark" width=${size} height=${size} viewBox="0 0 32 32" aria-hidden="true">
-    <rect width="32" height="32" rx="10" fill="var(--st-accent)"/>
-    <path d="M7 22v-6.5a3.25 3.25 0 0 1 6.5 0V22M13.5 15.5a3.25 3.25 0 0 1 6.5 0V22" fill="none" stroke="var(--st-accent-ink)"
-      stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-    <circle cx="24.2" cy="21.4" r="1.8" fill="var(--st-accent-ink)"/></svg>`;
+    <rect width="32" height="32" rx="8" fill="#17181b"/>
+    <rect x="5.5" y="9" width="3" height="14" rx="1.5" fill="#ececee"/><circle cx="11.5" cy="21.1" r="1.9" fill="#ff8a5b"/>
+    <rect x="14.5" y="11" width="3" height="12" rx="1.5" fill="#ececee"/>
+    <rect x="19" y="14" width="3" height="9" rx="1.5" fill="#ececee" fill-opacity=".72"/>
+    <rect x="23.5" y="17" width="3" height="6" rx="1.5" fill="#ececee" fill-opacity=".45"/></svg>`;
 
 export function ModelLogo({model, size = 32, cls = ""}) {
   const l = modelLogo(model);
