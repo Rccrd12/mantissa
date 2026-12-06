@@ -30,9 +30,9 @@ yes. A file of the same name that is another upload of it is named, and the publ
   the card's Draft says DFlash 2, Drafting offers DFlash 2, MTP or Off (switched off, it waits in the config to be
   switched on again), Turbo leaves it on, and a setup again keeps it.
 
-**Inkling 2 Mini decodes ~6% faster on a Core Ultra.** On a hybrid CPU with cores outside its L3, plug and play now
-gives the CPU lane the L3's cores less five (9 threads on a Core Ultra 9 285H, 7 before): 35.6 tok/s instead of 33.6 after a
-5,500-token prompt on the 8 GB laptop, with the PC as responsive. `--threads N` still wins. The Inkling guide also says
+**Inkling 2 Mini decodes ~8% faster on a Core Ultra.** On a hybrid CPU with cores outside its L3, plug and play now
+gives the CPU lane the L3's cores less five (9 threads on a Core Ultra 9 285H, 7 before): 36.6 tok/s instead of 33.8 after a
+5,500-token prompt on the 8 GB laptop (median of 3 runs each, alternated), the same tokens, the PC as responsive. `--threads N` still wins. The Inkling guide also says
 why its drafter and the smaller quants don't help on 8 GB.
 
 **Qwen4-35B-A3B in any of unsloth's Q3 and Q4 GGUFs.** Besides UD-Q4_K_S, the setup now offers UD-IQ3_XXS, UD-IQ3_S,

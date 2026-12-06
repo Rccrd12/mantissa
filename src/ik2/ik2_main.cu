@@ -1550,7 +1550,10 @@ struct ExpertCache {
         // IK2_BIG_POOL_SLOTS=N (a field test, off by default): the pool of the biggest slots - Inkling-2-Mini's
         // UD-Q4_K_XL: the Q8_0 experts of layers 20-23, 8.1 MiB a slot against 4.3, visited once a token where the
         // looped layers 6-17 are visited three times - holds at most N slots (32 at least), and its VRAM goes to the
-        // other pools.  Its misses go to the CPU lane; a prompt runs its layers' experts in groups that fit.
+        // other pools.  Its misses go to the CPU lane; a prompt runs its layers' experts in groups that fit.  RTX 5070
+        // Laptop, 5,500-token prompt, 3 runs: 144 slots (as by default) 34.5 tok/s; 64 (736 NVFP4 slots, not 585)
+        // 33.9-36.3; 32 (796) 32.5-35.9; prompts 1-5% slower.  A gain of ~4%, within the laptop's noise, and the
+        // answers change after ~150 tokens (the CPU lane sums those experts in another order): not the default yet.
         if (const char* v = getenv("IK2_BIG_POOL_SLOTS"); v && *v && pools.size() > 1) {
             const size_t p = pools.size() - 1;   // (by_sb: the biggest slots last)
             pmax[p] = std::min(pmax[p], std::max(kSmallFloor, std::atoi(v)));
@@ -6762,7 +6765,8 @@ int main(int argc, char** argv) {
             // bound, but on a Core Ultra 9 285H (14 cores in the L3) 7 lane threads left decode short of it: 5,500-token
             // prompt, 256 tokens, 3 runs each, 7 / 9 / 11 / 13 lane threads (--threads 8 / 10 / 12 / 14) 33.6 / 35.6 /
             // 35.1 / 32.8 tok/s, an ordinary thread's 5 ms sleep 1.0 / 1.0 / 1.5 / 2.8 ms late at p99 (the PC stays
-            // responsive at 9; at 13 the lane waits for its slowest threads).  Elsewhere 8, as before.
+            // responsive at 9; at 13 the lane waits for its slowest threads).  Elsewhere 8, as before.  (Pinning the 9 to the
+            // L3's cores was slower, the OS's choice kept: 32.4 tok/s on the 14 as a set, 30.2 on a core each, 34.6 unpinned)
             if (!threads_set) {
                 const int l3 = l3_core_count();
                 if (l3 > 0 && l3 - 4 > threads) {
@@ -6895,10 +6899,9 @@ int main(int argc, char** argv) {
     //  over PCIe, and the lane measured 16.4 against 16.8 tok/s - IK2_CPU=1 to try it)
     if (getenv("IK2_CPU") && std::atoi(getenv("IK2_CPU")) && ik2::cpu::available() && threads > 1 && n_gpu == 1)
         g_pool = new ik2::cpu::Pool(threads - 1);
-    if (g_pool) {
+    if (g_pool)
         note(std::string("CPU lane: ") + ik2::cpu::isa_name() + " kernels, " + std::to_string(threads - 1) + " threads");
-        if (!ik2::cpu::pin_note().empty()) note(ik2::cpu::pin_note());
-    } else if (getenv("IK2_CPU") && std::atoi(getenv("IK2_CPU")))
+    else if (getenv("IK2_CPU") && std::atoi(getenv("IK2_CPU")))
         note(std::string("CPU lane off (kernels: ") + ik2::cpu::isa_name() + ", threads " + std::to_string(threads) +
              ", GPUs " + std::to_string(n_gpu) + "): every missing expert is copied over PCIe");
     if (getenv("IK2_CPU_Q8")) g_cpu_q8 = std::atoi(getenv("IK2_CPU_Q8")) != 0;

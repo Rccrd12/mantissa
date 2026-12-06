@@ -11,7 +11,6 @@
 #include <deque>
 #include <functional>
 #include <mutex>
-#include <string>
 #include <thread>
 #include <vector>
 
@@ -21,8 +20,6 @@ namespace ik2::cpu {
 bool available();
 /// Which kernels the lane uses: "avx512", "avx2" or "none".
 const char* isa_name();
-/// What IK2_CPU_PIN does to the lane's threads, for the start's note ("" when it is off).
-std::string pin_note();
 /// The scalar reference kernels, for tests that compare them with the vector ones.
 void force_scalar_for_test(const uint8_t* W, int K, int r0, int r1, const float* x, float* out, bool q8);
 
