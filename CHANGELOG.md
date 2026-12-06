@@ -29,8 +29,7 @@ keeps the MTP drafter, DFlash 2 stays one of Drafting's choices on the Models pa
 
 **Contexts up to 1M for Qwen4-35B-A3B.** The setup offers 512K and 1M besides 16K-256K (the model's own context is
 1M), each with the VRAM and RAM its memory takes on this card; the recommendation still goes by the VRAM (64K on 8-14
-GB). The sizes past 256K, the longest the engine was tested with, say "untested"; the dashboard's Context size goes up
-to 1M too.
+GB). The dashboard's Context size goes up to 1M too.
 
 **The first setup runs in the app's window.** The PC check, the quant (GSQ-RCO IQ3_XXS recommended under 10 GB of
 VRAM, as before), the context, the folder the model goes to (typed or picked with Browse, the free space checked), the download with its progress bar, the pack and the drafter's measuring are steps in

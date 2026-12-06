@@ -816,7 +816,7 @@ def demo_body(fast: float = 1.0):
              ("1M", "0.2 GB of VRAM + 11.3 GB of RAM")]
     ctx = S.UI.choose("Context?", ["How much text the model sees at once: the chat, files, tool output.",
                                    "A longer one takes more memory, and answers get a little slower."],
-                      [(f"{k} tokens", "recommended" if k == "64K" else "untested" if k in ("512K", "1M") else None,
+                      [(f"{k} tokens", "recommended" if k == "64K" else None,
                         f"{v} for its memory") for k, v in sizes], 2)
     S.ok(f"context: {sizes[ctx][0]} tokens (recommended for this PC's VRAM); its KV cache: 0.4 GB of VRAM (4-bit)")
     where = S.UI.folder("Where should the model go?", ["Mantissa downloads the model into a folder of its own inside "

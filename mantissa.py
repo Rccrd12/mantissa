@@ -92,7 +92,6 @@ QWEN4_DIR = "Qwen4-35B-A3B-UD-Q4_K_S"              # (its folder in the models f
 QWEN4_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_35b.json"
 QWEN4_MODEL_NAME = "qwen4-35b-a3b"
 QWEN4_CONTEXTS = [16384, 32768, 65536, 131072, 262144, 524288, 1048576]   # (natively 1M: its card)
-QWEN4_TESTED_CONTEXT = 262144                      # (the longest run end to end on the engine: past it, "untested")
 QWEN4_DEFAULT_CONTEXT = 65536
 # KV bytes a context token: 10 sparse-attention layers (every 4th of 40) x K and V (2 heads x 256) in INT8 with an FP16
 # scale a 64 values, and the indexer's pooled keys
@@ -655,17 +654,16 @@ def check_small_gpu(a, vram_gib: float) -> None:
          "download in the releases")
 
 
-def choose_context(a, prev_ctx, contexts=QWEN4_CONTEXTS, recommended=QWEN4_DEFAULT_CONTEXT, memory=None,
-                   tested=QWEN4_TESTED_CONTEXT) -> int:
+def choose_context(a, prev_ctx, contexts=QWEN4_CONTEXTS, recommended=QWEN4_DEFAULT_CONTEXT, memory=None) -> int:
     """The context: --context, else asked - each size with the memory its KV cache takes (memory(size) -> text), the
-    one for this PC's VRAM recommended, the sizes past `tested` marked untested."""
+    one for this PC's VRAM recommended."""
     if a.context:
         return a.context
     default = prev_ctx if prev_ctx in contexts else recommended
     pick = choose("Context?", ["How much text the model sees at once: the chat, files, tool output.",
                                "A longer one takes more memory, and answers get a little slower."],
-                  [(f"{context_label(c)} tokens", "recommended" if c == recommended else
-                    "untested" if c > tested else None, memory(c) if memory else None) for c in contexts],
+                  [(f"{context_label(c)} tokens", "recommended" if c == recommended else None,
+                    memory(c) if memory else None) for c in contexts],
                   contexts.index(default), a.yes)
     return contexts[pick]
 
@@ -2209,7 +2207,7 @@ def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     big = g["vram_gb"] >= INKLING_BIG_VRAM_GB
     contexts = [c for c in INKLING_CONTEXTS if big or c <= 131072]
-    ctx = choose_context(a, prev_ctx, contexts, INKLING_DEFAULT_CONTEXT, None, contexts[-1])
+    ctx = choose_context(a, prev_ctx, contexts, INKLING_DEFAULT_CONTEXT)
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
     other = (before or {}).get("installer") or {}
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
@@ -3035,9 +3033,6 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
        (f"; its KV cache: {qwen_kv_gb(resident, quant):.1f} GB of VRAM for the latest {resident} tokens, the rest "
         f"{qwen_kv_gb(ctx - resident, quant):.1f} GB of RAM" if resident else
         f"; its KV cache: {qwen_kv_gb(ctx, quant, kv):.1f} GB of VRAM" + (" (4-bit)" if kv == "q4_0" else "")))
-    if ctx > QWEN4_TESTED_CONTEXT:
-        warn(f"{context_label(ctx)} tokens: the model is made for it, but the engine is tested up to "
-             f"{context_label(QWEN4_TESTED_CONTEXT)}")
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else N.own_models_dirs(ROOT)[0])
     if in_window() and not a.models_dir and not a.model_dir:

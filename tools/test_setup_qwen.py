@@ -591,7 +591,7 @@ class Tiers(unittest.TestCase):
 
 class Contexts(unittest.TestCase):
     """The context's menu: up to 1M (Qwen4-35B-A3B's own), each size with the memory its KV cache takes on this card,
-    the one for the VRAM recommended, past what the engine was tested with marked untested."""
+    the one for the VRAM recommended."""
 
     def test_menu(self):
         seen = {}
@@ -607,7 +607,7 @@ class Contexts(unittest.TestCase):
         self.assertEqual(got, 1048576)
         labels = [o[0] for o in seen["options"]]
         self.assertEqual(labels[-3:], ["256K tokens", "512K tokens", "1M tokens"])
-        self.assertEqual([o[1] for o in seen["options"]], [None, None, "recommended", None, None, "untested", "untested"])
+        self.assertEqual([o[1] for o in seen["options"]], [None, None, "recommended", None, None, None, None])
         self.assertEqual(seen["default"], 2)
         self.assertEqual(seen["options"][2][2], "0.4 GB of VRAM for its memory")              # (4-bit, all in VRAM)
         self.assertRegex(seen["options"][-1][2], r"^0\.\d GB of VRAM \+ 1\d\.\d GB of RAM for its memory$")
