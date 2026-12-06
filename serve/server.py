@@ -3695,7 +3695,12 @@ class Service:
     def count_tokens(self, req: dict) -> dict:
         """POST /api/tokens: how many tokens this chat request's prompt takes - the same template, thinking level,
         tools and tokenizer as prepare(), with nothing run (no image encoder: a picture or a video counts as its
-        marker, so the count is approximate then).  The web app's context meter."""
+        marker, so the count is approximate then).  The web app's context meter.  {"text": ...} alone: that text's
+        tokens (a file the page is about to attach)."""
+        if isinstance(req.get("text"), str) and "messages" not in req:
+            # a file's text alone (the page asks before it attaches a big one: is it over the context?), its special
+            # tokens' text read as text - as the file goes into the prompt
+            return {"tokens": len(self.tok.encode(req["text"], parse_special=False)), "max_context": self.engine.max_context}
         messages, tools, kw = self.chat_prompt(req)
         media = media_of(messages)
         return {"tokens": len(self.render_ids(messages, tools, kw)), "images": len(media),

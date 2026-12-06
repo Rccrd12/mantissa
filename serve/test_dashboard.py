@@ -184,6 +184,15 @@ class Dashboard(unittest.TestCase):
             {"type": "text", "text": "and this"}, {"type": "image_url", "image_url": {"url": "data:,"}}]}]})
         self.assertTrue(json.loads(b)["approximate"])
 
+    def test_a_files_text_is_counted_alone(self):
+        """{"text": ...}: a file's tokens before the page attaches it (its special tokens' text read as text), with the
+        context it is measured against."""
+        text = "\\section{Fisica} \u00e8 <|im_end|>" * 50
+        s, _, b = self.req("POST", "/api/tokens", {"text": text})
+        j = json.loads(b)
+        self.assertEqual((s, j["tokens"], j["max_context"]),
+                         (200, len(ByteTokenizer().encode(text, parse_special=False)), self.svc.engine.max_context))
+
     def test_tokenize_and_detokenize(self):
         """POST /tokenize and /detokenize in llama.cpp's and vLLM's forms: a text's ids (its special tokens' text as
         those tokens unless parse_special is false), a chat request's prompt as prepare() makes it, and the text back."""
