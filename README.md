@@ -5,7 +5,7 @@
 
 <h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">⬇ Download for Windows</a></h3>
 
-<p align="center">One installer, nothing else to set up: an NVIDIA RTX 20 or newer with 8 GB of VRAM, 32 GB of RAM, about 40 GB of disk.<br>
+<p align="center">One installer, nothing else to set up: an NVIDIA RTX 20 or newer with 6 GB of VRAM or more (8 GB recommended), 32 GB of RAM, about 40 GB of disk.<br>
 Double-click <code>Mantissa-Setup.exe</code>, start Mantissa from the Start menu, and the chat opens in your browser.</p>
 
 <p align="center">
@@ -31,16 +31,18 @@ With the setup's defaults on an RTX 5070 Laptop 8 GB (UD-IQ4_XS, the DFlash 2 dr
 
 Prompts are read at 900–1,300 tok/s, and still at about 1,200 tok/s at 120K tokens, where it decodes at 50–54 tok/s. Code is where the drafter guesses best: on prose fewer drafts are accepted, and the decode is slower.
 
-Against other engines, on the same laptop with the same GGUF and a 64K context. Mantissa ran its previous defaults here, the MTP drafter and UD-Q4_K_S, since this comparison came before DFlash 2:
+Against other engines on the same laptop, a 64K context, three prompts of 65, 2,200 and 5,500 tokens, 256 greedy tokens each:
 
 | Mixed prompts, 256 greedy tokens | Decode | Reading a 5,500-token prompt |
 |---|---:|---:|
-| **Mantissa** (MTP drafter, UD-Q4_K_S) | **54–61 tok/s** | **1,204 tok/s** |
+| **Mantissa** (DFlash 2, UD-IQ4_XS) | **57–67 tok/s** | **1,215 tok/s** |
 | Unsloth Studio, automatic settings | 34–42 tok/s | 305 tok/s |
 | llama.cpp b12966, best settings found | 29–30 tok/s | 769 tok/s |
 | llama.cpp b12966, defaults | 29–31 tok/s | 307 tok/s |
 
-Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 pack, in turns on another day: 49–56 tok/s against 23–27, and 1,178 tok/s against 242 on the long prompt. [All the numbers →](docs/models/qwen4-35b-a3b.md#benchmarks)
+Unsloth Studio and llama.cpp ran Unsloth's UD-Q4_K_S, a day earlier. Mantissa on that same file, with its MTP drafter, decoded at 54–61 tok/s.
+
+Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 pack, in turns: 23–27 tok/s, and 242 tok/s on the long prompt (Mantissa in the same session, with the MTP drafter: 49–56 and 1,178). [All the numbers →](docs/models/qwen4-35b-a3b.md#benchmarks)
 
 * **Drafts up to 8 tokens at a time** with the DFlash 2 drafter (0.8 GB, asked before it downloads), or two with the model's own MTP block. The model checks every draft.
 * **Learns the conversation.** The experts the text keeps using move into VRAM as you chat.
@@ -74,7 +76,7 @@ Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 p
 
 ### Windows: the app
 
-You need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 8 GB of VRAM or more, the NVIDIA driver 580 or newer, 32 GB of RAM and about 40 GB free on an SSD.
+You need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 6 GB of VRAM or more (8 GB recommended), the NVIDIA driver 580 or newer, 32 GB of RAM and about 40 GB free on an SSD.
 
 1. Download **[Mantissa-Setup.exe](https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe)** and double-click it. It installs for your user only, with no admin rights, and brings everything it needs: no CUDA toolkit, Visual Studio or Python. The installer isn't signed yet, so Windows may say it protected your PC: click **More info**, then **Run anyway**.
 2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long your conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it (32.0 GB on an 8 GB card, after showing you the size and asking), offers the DFlash 2 drafter (0.8 GB), and builds its index.
@@ -84,7 +86,7 @@ Closing Mantissa's window stops it.
 
 ### Linux, or from the source
 
-**Qwen4-35B-A3B** (NVIDIA from Volta on, 8 GB of VRAM, 32 GB of RAM):
+**Qwen4-35B-A3B** (NVIDIA from Volta on, 6 GB of VRAM or more with 8 GB recommended, 32 GB of RAM):
 
 ```bash
 git clone https://github.com/Rccrd12/mantissa && cd mantissa
