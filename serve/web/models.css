@@ -17,11 +17,11 @@
 .mdl-add__cmd .icon-btn:hover { background: rgba(255, 255, 255, .08); color: var(--st-code-ink); }
 
 /* the grid: a header line, then a row a model (or a download), each cell in its column */
-.mdl-grid { --mdl-cols: minmax(0, 1fr) 76px 68px 64px 56px 72px 290px; gap: 0; padding: 4px 0 8px; overflow: hidden;
+.mdl-grid { --mdl-cols: minmax(0, 1fr) 76px 68px 64px 116px 64px 290px; gap: 0; padding: 4px 0 8px; overflow: hidden;
             container: mdl / inline-size; }
 /* (by the sheet's own width, not the window's: with the sidebar open a 1024 window left the names no room) - narrower,
    the last use goes and the actions' column shrinks; narrower still, a row is stacked as on a phone (below) */
-@container mdl (max-width: 1000px) { .mdl-head, .mdl-row__line { --mdl-cols: minmax(0, 1fr) 76px 68px 64px 56px 72px 170px; } .mdl-used { display: none; } }
+@container mdl (max-width: 1000px) { .mdl-head, .mdl-row__line, .mdl-q { --mdl-cols: minmax(0, 1fr) 76px 68px 64px 116px 64px 170px; } .mdl-used { display: none; } }
 .mdl-head, .mdl-row__line { display: grid; grid-template-columns: var(--mdl-cols); align-items: center; gap: 12px; padding: 0 20px; }
 .mdl-head { height: 40px; border-bottom: 1px solid var(--st-hair); font-size: var(--st-fs-xs); font-weight: 600; color: var(--st-ink-muted); }
 .mdl-head > span:first-child { font-size: var(--st-fs-sm); font-weight: 700; color: var(--st-ink-soft); }
@@ -34,7 +34,7 @@
 .mdl-row__name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .mdl-row__name b { font-size: var(--st-fs-base); font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mdl-row__name code, .mdl-row__name > span { font-size: var(--st-fs-xs); font-weight: 500; color: var(--st-ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mdl-c { min-width: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.mdl-c { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .mdl-c .mn__u { font-size: var(--st-fs-xs); }
 .mdl-k { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; font-style: normal; }   /* (said, not shown: the header shows it) */
 .mdl-row__state { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-width: 0; }
@@ -56,6 +56,38 @@
 .mdl-acts__file { flex: 1 1 160px; min-width: 0; margin-left: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right;
                   font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
 .mdl-card__del:not(:disabled):hover { color: var(--st-danger-text); }
+/* a model's quants, under its line: one a line in the grid's columns (its name under the model's, its size under Size),
+   the one the model runs ticked; the quants the setup can download folded under them */
+.mdl-qs { display: flex; flex-direction: column; padding: 0 0 12px; }
+.mdl-qs__cap { padding: 0 20px 4px 74px; font-size: var(--st-fs-xs); font-weight: 600; color: var(--st-ink-muted); }
+.mdl-qs__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.mdl-q { display: grid; grid-template-columns: var(--mdl-cols); align-items: center; gap: 12px; min-height: 46px; padding: 3px 20px;
+         font-size: var(--st-fs-md); font-weight: 600; color: var(--st-ink); }
+.mdl-q__main { display: flex; align-items: center; gap: 12px; min-width: 0; padding-left: 54px; }
+.mdl-q__dot { display: grid; place-items: center; width: 18px; height: 18px; flex: none; box-sizing: border-box; border-radius: 50%;
+              border: 1.5px solid var(--st-line-strong); color: var(--st-accent-ink); }
+.mdl-q.is-on .mdl-q__dot { background: var(--st-accent); border-color: var(--st-accent); }
+.mdl-q__dot .st-icon { width: 11px; height: 11px; --st-icon-stroke: 3; }
+.mdl-q--dl .mdl-q__dot { border-style: dashed; }
+.mdl-q__name { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.mdl-q__name code { font-size: var(--st-fs-sm); font-weight: 500; color: var(--st-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mdl-q--dl .mdl-q__name code { color: var(--st-ink-soft); }
+.mdl-q__name > span { font-size: var(--st-fs-xs); font-weight: 500; color: var(--st-ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mdl-q__size { min-width: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.mdl-q__size .mn__u { font-size: var(--st-fs-xs); }
+.mdl-q--dl .mdl-q__size { color: var(--st-ink-soft); font-weight: 500; }
+.mdl-q__mid { grid-column: span 4; min-width: 0; display: flex; }
+.mdl-q__mid .mdl-prog { grid-column: auto; flex: 1; }
+.mdl-q__note { min-width: 0; font-size: var(--st-fs-xs); font-weight: 500; color: var(--st-ink-muted); line-height: 1.35; }
+.mdl-q__note.is-warn { color: var(--st-warn-text); }
+.mdl-q__on { display: inline-flex; align-items: center; height: 28px; padding: 0 2px; font-size: var(--st-fs-sm); font-weight: 600; color: var(--st-accent-text); }
+.mdl-q__state { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-width: 0; }
+.mdl-q__state .btn { height: 30px; }
+.mdl-qs__more { align-self: flex-start; height: 30px; margin: 2px 0 0 62px; padding: 0 12px; gap: 6px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.mdl-qs__more:hover { color: var(--st-ink); }
+.mdl-qs__more .st-icon { transition: transform var(--st-dur); }
+.mdl-qs__more .st-icon.is-open { transform: rotate(90deg); }
+.mdl-model > .mdl-row__line { padding-bottom: 6px; }
 /* a download: its row in the same columns, the progress across the middle ones */
 .mdl-row__ic { display: grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: var(--mt-r-ctl, 8px); background: var(--st-surface-2); color: var(--st-ink-muted); }
 .mdl-prog { grid-column: span 4; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
@@ -237,6 +269,7 @@
   .mdl-row:not(.mdl-row--dl) .mdl-row__main { grid-column: 1 / 7; }
   .mdl-row:not(.mdl-row--dl) .mdl-row__state { grid-column: 7; }
   .mdl-row:not(.mdl-row--dl) .mdl-c:nth-of-type(n) { padding-left: 0; }
+  .mdl-row:not(.mdl-row--dl) .mdl-c { overflow: visible; }
   .mdl-k { position: static; width: auto; height: auto; clip-path: none; display: block; font-size: 11px; font-weight: 500; color: var(--st-ink-muted); }
   .mdl-row--dl .mdl-c { grid-row: 1; grid-column: 2; }
   .mdl-row--dl .mdl-k { display: none; }
@@ -246,6 +279,13 @@
   .mdl-used { display: none; }
   .mdl-row__warn { margin: 0 16px 12px; }
   .mdl-open { padding: 0 16px 14px; }
+  .mdl-qs__cap { padding: 2px 16px 4px; }
+  .mdl-q { grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px 12px; padding: 6px 16px; }
+  .mdl-q__main { padding-left: 0; }
+  .mdl-q__mid { grid-column: 1 / -1; grid-row: 2; padding-left: 30px; }
+  .mdl-q__mid:empty { display: none; }
+  .mdl-q .mdl-k { display: none; }
+  .mdl-qs__more { margin-left: 8px; }
   .mdl-live { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; }
   .mdl-live .mn { font-size: 19px; }
   .mdl-acts__file { flex-basis: 100%; margin-left: 10px; text-align: left; }
@@ -253,7 +293,13 @@
 /* (a phone: Switch to this and its ⋯ under the settings - beside the name, its column squeezed the button over the name) */
 @container mdl (max-width: 480px) {
   .mdl-row:not(.mdl-row--dl):not(.is-running) .mdl-row__main { grid-column: 1 / -1; }
-  .mdl-row:not(.mdl-row--dl):not(.is-running) .mdl-row__state { grid-column: 1 / -1; grid-row: 3; margin-top: 4px; }
+  .mdl-row:not(.mdl-row--dl):not(.is-running) .mdl-row__state { grid-column: 1 / -1; grid-row: 4; margin-top: 4px; }
+  .mdl-row:not(.mdl-row--dl) .mdl-c.mdl-c--gpu { grid-column: 1 / -1; grid-row: 3; }   /* (the card's name: a line of its own, not over Images) */
+  .mdl-q { grid-template-columns: minmax(0, 1fr) auto; }
+  .mdl-q__state { grid-column: 1 / -1; grid-row: 3; justify-content: flex-start; padding-left: 30px; }
+  .mdl-q.is-on { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .mdl-q.is-on .mdl-q__state { grid-column: 3; grid-row: 1; padding-left: 0; }
+  .mdl-q__size { grid-column: 2; grid-row: 1; text-align: right; }
 }
 
 @media (max-width: 767px) {

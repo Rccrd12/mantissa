@@ -18,7 +18,7 @@ import {Mn} from "./monitor.js";
 // ({file, tab: overview / engine / storage, from: the button}); plans: each model's files, as deleting it would go
 // (the delete's dry run); want: the sheet to open on the running model once the list is read (Settings' link)
 export const MS = {data: null, err: null, add: false, edit: null, draft: null, tab: 0, preview: null, sheet: null, plans: {},
-                   want: null, check: "", saving: false, restart: null, del: null, gone: null, cat: null, catErr: null, loadBusy: null,
+                   moreQ: {}, want: null, check: "", saving: false, restart: null, del: null, gone: null, cat: null, catErr: null, loadBusy: null,
                    left: false};
 
 export async function loadModels() {
@@ -877,28 +877,10 @@ async function switchQuant(q) {
   }
 }
 
-function QuantRow({q}) {
-  const r = MS.restart, qw = (MS.data.models || []).find((x) => x.family === "qwen"), s = qw ? qw.settings : null;
-  const cells = [["Size", html`<${Mn} v=${q.bytes / 1e9} d=${q.bytes < 1e10 ? 1 : 0} unit="GB"/>`],
-                 ["Context", s ? ctxfmt(s.context) : "–"], ["Draft", s ? shownDraft(s) : "–"],
-                 ["GPUs", s ? s.gpus.join(", ") || "–" : "–"], ["Images", s ? (s.images ? "on" : "off") : "–"]];
-  return html`<div class="mdl-row" role="group" aria-label=${`Qwen4 35B A3B ${q.quant}`}>
-    <div class="mdl-row__line">
-      <span class="mdl-row__main"><${ModelLogo} model=${q.model} size=${40}/>
-        <span class="mdl-row__name" title=${q.folder}><b>${modelName(q.model)}</b><code>${q.quant}</code></span></span>
-      ${cells.map(([k, v]) => html`<span class="mdl-c" title=${k !== "Size" ? "As the Qwen4 config runs: a switch keeps its settings" : undefined}><i class="mdl-k">${k} </i>${v}</span>`)}
-      <span class="mdl-row__state">${q.can_switch
-        ? html`<button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r} onClick=${() => switchQuant(q)}><${Icon} name="swap" sm/>Switch to this</button>`
-        : html`<span class="pill pill--warn" title=${q.why || ""}>Not set up</span>`}</span>
-    </div>
-    ${q.can_switch ? null : html`<div class="mdl-warn mdl-row__warn">${q.why ? `${q.why[0].toUpperCase()}${q.why.slice(1)}.` : "No Qwen4 config here yet: set it up from Add a model."}</div>`}
-  </div>`;
-}
-
 // ------------------------------------------------------------------ a model's row (the models' sheet: one grid)
-// Its name and files, then its settings in aligned columns (Size, Context, Draft, GPUs, Images) and its state; the running
-// model's row opened under it: its live figures (from the Monitor's /metrics) and its actions.  The others' actions in
-// their ⋯ menu, beside Switch to this.
+// Its name, then its settings in aligned columns (Size, Context, Draft, GPU, Images) and its state; its quants under it
+// (Quants); the running model's row opened: its live figures (from the Monitor's /metrics) and its actions.  The others'
+// actions in their ⋯ menu, beside Switch to this.
 const shownDraft = (s) => DRAFTS[s.draft] || s.draft || "–";      // (an engine whose drafting is not a setting here: a dash)
 function RowMenu({m, why}) {
   const [open, setOpen] = useState(false), btn = useRef(null);
@@ -928,14 +910,139 @@ function LiveFigures() {
                 ["Requests served", html`<${Mn} v=${t.requests}/>`]].filter(Boolean);
   return html`<div class="mdl-live">${figs.map(([k, v]) => html`<span><small>${k}</small>${v}</span>`)}</div>`;
 }
-function ModelRow({m}) {
-  const s = m.settings, r = MS.restart, sheet = MS.sheet && MS.sheet.file === m.file ? MS.sheet.tab : null;
+// the GPU column: the card's name when the PC has one GPU ("RTX 5070 Laptop"), its number when it has several (the
+// number the setup and Engine settings' GPUs give it); its full name in the title.  A config that names none starts on
+// GPU 0 (mantissa.py's default).
+function gpuCell(s) {
+  const all = MS.data.gpus || [], ids = s.gpus.length ? s.gpus : [0];
+  const of = (i) => all.find((g) => g.index === i) || {};
+  const nameOf = (i) => shortGpu(of(i).name).replace(/ GPU$/, "");
+  const title = (s.gpus.length ? "" : "Its config names no GPU: the engine starts on GPU 0.\n") + ids.map((i) =>
+    [`GPU ${i}`, of(i).name, of(i).vram_gb ? `${fmt(of(i).vram_gb)} GB` : null].filter(Boolean).join(" · ")).join("\n");
+  const shown = all.length <= 1 && ids.length === 1 && nameOf(ids[0]) ? nameOf(ids[0])
+    : ids.length > 2 ? `${ids.length} GPUs` : `GPU ${ids.join(", ")}`;
+  return {shown, title};
+}
+
+// ------------------------------------------------------------------ a model and its quants
+// The models set up here, one block a model: its configs (each a quant set up), Qwen4's quants downloaded here (switched
+// to by pointing its config at them) and the quants of the same model the setup can download (the catalog).  The block's
+// line is the config the model runs (the running one, else the one used last); the quants are listed under it.
+function groupsOf(D) {
+  const gs = [];
+  for (const m of D.models) {
+    let g = gs.find((x) => x.family === m.family && x.model === m.model);
+    if (!g) gs.push(g = {family: m.family, model: m.model, cfgs: [], quants: [], cat: []});
+    g.cfgs.push(m);
+  }
+  for (const q of D.quants || []) {                    // (downloaded Qwen4 quants: the Qwen4 config runs them)
+    let g = gs.find((x) => x.family === "qwen" && x.model === q.model) || gs.find((x) => x.family === "qwen");
+    if (!g) gs.push(g = {family: "qwen", model: q.model, cfgs: [], quants: [], cat: []});
+    g.quants.push(q);
+  }
+  for (const g of gs) {
+    g.head = g.cfgs.find((m) => m.running) || [...g.cfgs].sort((x, y) => (y.used || 0) - (x.used || 0))[0] || null;
+    g.cfgs = [g.head, ...g.cfgs.filter((m) => m !== g.head)].filter(Boolean);
+    g.name = g.head ? shownOf(g.head) : modelName(g.model);
+    const have = new Set([...g.cfgs.map((m) => m.key), ...g.quants.map((q) => q.id)].filter(Boolean));
+    g.cat = MS.cat && g === gs.find((x) => x.family === g.family)
+      ? MS.cat.models.filter((c) => c.family === g.family && !c.installed && !have.has(c.id)) : [];
+  }
+  return gs;
+}
+
+const quantOf = (c) => c.quant || String(c.name).split(" · ").slice(1).join(" · ") || c.name;
+// a quant's name as its files' maker and the quant ("unsloth UD-IQ4_XS": UD-IQ4_XS, by unsloth), the maker known from
+// the catalog; a name without one stays whole
+function madeBy(label) {
+  const makers = new Set(["unsloth", ...((MS.cat && MS.cat.models) || []).map((c) => c.by).filter(Boolean)]);
+  const [first, ...rest] = String(label || "").split(" ");
+  return rest.length && makers.has(first) ? {quant: rest.join(" "), by: first} : {quant: String(label || ""), by: null};
+}
+const gb = (b) => (b >= 1e8 ? html`<${Mn} v=${b / 1e9} d=${b < 1e10 ? 1 : 0} unit="GB"/>` : "–");
+
+// a quant's line under its model: what it is, its size, and what can be done with it (In use / Switch to this /
+// Download), in the grid's columns
+function QuantLine({cls = "", name, sub, size, mid, state, label, current}) {
+  const q = madeBy(name);
+  sub = [q.by ? `by ${q.by}` : null, sub].filter(Boolean).join(" · ");
+  name = q.quant;
+  return html`<li class=${`mdl-q${current ? " is-on" : ""}${cls}`} aria-label=${label} aria-current=${current ? "true" : undefined}>
+    <span class="mdl-q__main"><span class="mdl-q__dot" aria-hidden="true">${current ? html`<${Icon} name="check" sm/>` : null}</span>
+      <span class="mdl-q__name"><code>${name}</code>${sub ? html`<span>${sub}</span>` : null}</span></span>
+    <span class="mdl-q__size"><i class="mdl-k">Size </i>${size}</span>
+    <span class="mdl-q__mid">${mid}</span>
+    <span class="mdl-q__state">${state}</span></li>`;
+}
+
+function Quants({g}) {
+  const r = MS.restart, C = MS.cat, p = C && C.pull, busy = pulling(p);
+  const open = !!(MS.moreQ && MS.moreQ[g.family]);
+  const running = g.head && g.head.running;
+  const lines = [];
+  g.cfgs.forEach((m, i) => {
+    const why = deleteBlock(m);
+    lines.push(html`<${QuantLine} key=${m.file} name=${m.quant} label=${`${g.name} ${m.quant}`} current=${i === 0} size=${gb(m.size)}
+      sub=${i === 0 ? null : m.used ? `used ${relTime(m.used * 1000)}` : null}
+      mid=${m.missing && i > 0 ? html`<span class="mdl-q__note is-warn">It can't start: ${m.missing}.</span>` : null}
+      state=${i === 0 ? html`<span class="mdl-q__on" title=${running ? `${g.name} runs this quant now` : `${g.name} starts with this quant`}>
+          ${running ? "In use" : "Selected"}</span>`
+        : html`${m.ok ? html`<button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r} onClick=${() => switchTo(m)}>
+            <${Icon} name="swap" sm/>Switch to this</button>` : html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>`}
+          <${RowMenu} m=${m} why=${why}/>`}/>`);
+  });
+  for (const q of g.quants) {
+    lines.push(html`<${QuantLine} key=${q.id} name=${q.quant} label=${`${g.name} ${q.quant}`} size=${gb(q.bytes)}
+      sub="downloaded"
+      mid=${q.can_switch ? html`<span class="mdl-q__note">A switch keeps ${g.name}'s engine settings</span>`
+        : html`<span class="mdl-q__note is-warn">${q.why ? `${q.why[0].toUpperCase()}${q.why.slice(1)}.` : "No Qwen4 config here yet: set it up from Add a model."}</span>`}
+      state=${q.can_switch ? html`<button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r} onClick=${() => switchQuant(q)}>
+          <${Icon} name="swap" sm/>Switch to this</button>`
+        : html`<span class="pill pill--warn" title=${q.why || ""}>Not set up</span>`}/>`);
+  }
+  // the quants the setup can download: folded away (the one downloading always shown)
+  const mine = (c) => p && p.model === c.id && (busy || p.state === "error");
+  const cat = g.cat.filter((c) => open || mine(c));
+  const dl = (c) => {
+    const pct = mine(c) && p.percent != null ? p.percent : null;
+    return html`<${QuantLine} key=${c.id} cls=" mdl-q--dl" name=${quantOf(c)} label=${`${g.name} ${quantOf(c)}, to download`}
+      size=${c.size_gb ? html`<${Mn} v=${c.size_gb} unit="GB"/>` : "–"} sub=${c.note || null}
+      mid=${mine(c) ? html`<span class="mdl-prog"><span class=${`mdl-prog__bar${p.state === "error" ? " is-error" : ""}`} role=${busy ? "progressbar" : "alert"}
+            aria-valuemin="0" aria-valuemax="100" aria-valuenow=${pct == null ? undefined : pct} aria-label=${`Downloading ${quantOf(c)}`}><i style=${`width:${pct == null ? 4 : pct}%`}></i></span>
+          <span class="mdl-prog__txt num">${p.state === "error" ? `It stopped: ${p.error}`
+            : p.total ? `${bytes(p.completed)} of ${bytes(p.total)}${pct != null ? ` · ${pct}%` : ""}${p.bytes_per_s ? ` · ${fmt(p.bytes_per_s / 1e6, 0)} MB/s` : ""}`
+            : p.message || "The setup is starting…"}</span></span>`
+        : busy ? html`<span class="mdl-q__note">waits for the download running</span>` : null}
+      state=${mine(c) && busy ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${cancelPull}>Cancel</button>`
+        : html`<button type="button" class="btn btn--ghost btn--sm" disabled=${busy} onClick=${() => startPull(c)}><${Icon} name="download" sm/>Download</button>`}/>`;
+  };
+  const toggle = () => { MS.moreQ = {...(MS.moreQ || {}), [g.family]: !open}; emit(); };
+  const id = `mdl-qs-${g.family}`;
+  return html`<div class="mdl-qs">
+    <span class="mdl-qs__cap" id=${id}>Quantization</span>
+    <ul class="mdl-qs__list" aria-labelledby=${id}>${lines}${cat.map(dl)}</ul>
+    ${g.cat.length > (open ? 0 : cat.length) ? html`<button type="button" class="btn btn--ghost btn--sm mdl-qs__more" aria-expanded=${String(open)} onClick=${toggle}>
+      <${Icon} name="chevron-right" sm cls=${open ? "is-open" : ""}/>${open ? "Hide the quants to download"
+        : `${g.cat.length - cat.length} more ${g.cat.length - cat.length === 1 ? "quant" : "quants"} to download`}</button>` : null}
+  </div>`;
+}
+
+function ModelGroup({g}) {
+  const m = g.head, r = MS.restart;
+  if (!m) {                                            // (Qwen4 quants downloaded, no Qwen4 config here: not set up)
+    return html`<div class="mdl-row mdl-model" role="group" aria-label=${g.name}>
+      <div class="mdl-row__line"><span class="mdl-row__main"><${ModelLogo} model=${g.model} size=${40}/>
+        <span class="mdl-row__name"><b>${g.name}</b><span>not set up</span></span></span>
+        ${["Size", "Context", "Draft", "GPU", "Images"].map((k) => html`<span class="mdl-c"><i class="mdl-k">${k} </i>–</span>`)}
+        <span class="mdl-row__state"></span></div>
+      <${Quants} g=${g}/></div>`;
+  }
+  const s = m.settings, sheet = MS.sheet && MS.sheet.file === m.file ? MS.sheet.tab : null;
   const stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
-  const loading = r && r.why === "switch" && r.file === m.file;
-  const why = deleteBlock(m);
-  const gbs = m.size >= 1e8 ? m.size / 1e9 : null;
-  const cells = [["Size", gbs == null ? "–" : html`<${Mn} v=${gbs} d=${gbs < 10 ? 1 : 0} unit="GB"/>`], ["Context", ctxfmt(s.context)],
-                 ["Draft", shownDraft(s)], ["GPUs", s.gpus.join(", ") || "–"],
+  const loading = r && r.why === "switch" && g.cfgs.some((x) => x.file === r.file);
+  const why = deleteBlock(m), gpu = gpuCell(s);
+  const n = g.cfgs.length + g.quants.length;
+  const cells = [["Size", gb(m.size)], ["Context", ctxfmt(s.context)], ["Draft", shownDraft(s)], ["GPU", gpu.shown],
                  ["Images", s.images ? "on" : m.choices.text_only ? "text only" : "off"]];
   const state = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || MS.loadBusy ? "info" : MS.data.loaded ? "accent" : "warn"}`} role="status">
         <i class=${`status__dot${stopping || restarting || MS.loadBusy ? " is-pulse" : ""}`}></i>${stopping ? "Stopping…" : restarting ? "Restarting…"
@@ -945,15 +1052,18 @@ function ModelRow({m}) {
     : html`${m.used ? html`<span class="mdl-used">used ${relTime(m.used * 1000)}</span>` : null}
         <button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>
         <${RowMenu} m=${m} why=${why}/>`;
-  return html`<div class=${`mdl-row${m.running ? " is-running" : ""}${loading ? " is-loading" : ""}`} role="group" aria-label=${titleOf(m)}>
+  const title = {Draft: !s.draft ? "Drafting is not a setting of this engine here" : undefined, GPU: gpu.title,
+                 Size: `${m.quant}, the quant it ${m.running ? "runs" : "starts with"}`};
+  return html`<div class=${`mdl-row mdl-model${m.running ? " is-running" : ""}${loading ? " is-loading" : ""}`} role="group" aria-label=${g.name}>
     <div class="mdl-row__line">
       <span class="mdl-row__main"><${ModelLogo} model=${m.model} size=${40}/>
-        <span class="mdl-row__name" title=${[setUpOn(m.written), m.file].filter(Boolean).join(" · ")}><b>${shownOf(m)}</b>
-          <code>${m.quant}${s.parallel > 1 ? ` · ${s.parallel} at once` : ""}</code></span></span>
-      ${cells.map(([k, v]) => html`<span class="mdl-c" title=${k === "Draft" && !s.draft ? "Drafting is not a setting of this engine here" : undefined}><i class="mdl-k">${k} </i>${v}</span>`)}
+        <span class="mdl-row__name" title=${[setUpOn(m.written), m.file].filter(Boolean).join(" · ")}><b>${g.name}</b>
+          <span>${n} ${n === 1 ? "quant" : "quants"} on ${here("this PC", "your PC")}${s.parallel > 1 ? ` · ${s.parallel} answers at once` : ""}</span></span></span>
+      ${cells.map(([k, v]) => html`<span class=${`mdl-c mdl-c--${k.toLowerCase()}`} title=${title[k]}><i class="mdl-k">${k} </i>${v}</span>`)}
       <span class="mdl-row__state">${state}</span>
     </div>
     ${m.missing && !m.running ? html`<div class="mdl-warn mdl-row__warn">It can't start: ${m.missing}. Run the setup again to repair it (<code>./mantissa.sh --setup</code>).</div>` : null}
+    <${Quants} g=${g}/>
     ${m.running ? html`<div class="mdl-open">
       <${LiveFigures}/>
       <div class="mdl-acts">
@@ -977,6 +1087,7 @@ function ModelRow({m}) {
 export function ModelsPage() {
   useEffect(() => {
     loadModels();
+    if (!MS.cat) loadCatalog();                   // (each model's quants to download, under it)
     const again = () => loadModels();             // (a context size reloaded from Settings: the configs say it now)
     window.addEventListener("mantissa:context", again);
     return () => window.removeEventListener("mantissa:context", again);
@@ -1012,9 +1123,8 @@ export function ModelsPage() {
         : !D.models.length ? html`<section class="card mdl-add mdl-empty" aria-label="No model yet">
             <p>No model is set up in this folder yet. The setup downloads one and writes its config, which appears here:</p><${Cmds}/></section>`
         : html`<section class="card mdl-grid" aria-label=${here("On this machine", "On your PC")}>
-            <div class="mdl-head" aria-hidden="true"><span>${here("On this machine", "On your PC")}</span><span>Size</span><span>Context</span><span>Draft</span><span>GPUs</span><span>Images</span></div>
-            ${D.models.map((m) => html`<${ModelRow} m=${m} key=${m.file}/>`)}
-            ${(D.quants || []).map((q) => html`<${QuantRow} q=${q} key=${q.id}/>`)}</section>`}
+            <div class="mdl-head" aria-hidden="true"><span>${here("On this machine", "On your PC")}</span><span>Size</span><span>Context</span><span>Draft</span><span>GPU</span><span>Images</span></div>
+            ${groupsOf(D).map((g) => html`<${ModelGroup} g=${g} key=${`${g.family}:${g.model}`}/>`)}</section>`}
       ${MS.add || pulling(D && D.pull) ? html`<${Download}/>` : null}
       ${MS.add ? html`<section class="card mdl-add" aria-label="Run the setup yourself">
         <b>Or run the setup yourself</b>
