@@ -90,6 +90,7 @@ Type: files; Name: "{app}\run-mantissa-*.bat"
 Type: files; Name: "{app}\mantissa-app.lock"
 Type: files; Name: "{app}\.mantissa-*.json"
 Type: files; Name: "{app}\.mantissa-*.tmp"
+Type: files; Name: "{app}\*.experts-learned.bin"
 ; Mantissa.exe's window: the page's storage (its settings, the chats) and WebView2's cache
 Type: filesandordirs; Name: "{localappdata}\com.rccrd12.mantissa"
 Type: filesandordirs; Name: "{app}\__pycache__"
@@ -122,7 +123,15 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  App: String;
 begin
+  // what Mantissa wrote in its folder besides the names [UninstallDelete] lists (the experts it learned, a bench's or
+  // another version's files): the folder goes whole, so a new install starts from the setup.  Only a folder named
+  // Mantissa (the default {localappdata}\Programs\Mantissa), never a folder of the user's own chosen as the target.
+  App := ExpandConstant('{app}');
+  if (CurUninstallStep = usPostUninstall) and DirExists(App) and (CompareText(ExtractFileName(App), 'Mantissa') = 0) then
+    DelTree(App, True, True, True);
   if (CurUninstallStep = usPostUninstall) and DirExists(ModelsDir()) and (not UninstallSilent()) then
     if MsgBox('Also delete the models Mantissa downloaded?' + #13#10#13#10 + ModelsDir() + #13#10#13#10 +
               'They take tens of GB. Keep them if you will install Mantissa again: it finds them there.',

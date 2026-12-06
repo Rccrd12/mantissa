@@ -477,10 +477,17 @@ jobs:
           Write-Host "in-app update: Mantissa.exe opened again"
           Start-Sleep -Seconds 5
           Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$dir\", 'OrdinalIgnoreCase') } | Stop-Process -Force
+          Set-Content "$dir\mantissa-qwen4-35b.json" "{}"
+          Set-Content "$dir\mantissa-qwen4-35b.experts-learned.bin" "x"
+          New-Item -ItemType Directory "$dir\left-by-another-version" | Out-Null
+          Set-Content "$dir\left-by-another-version\x.txt" "x"
           $un = Start-Process "$dir\unins000.exe" -Wait -PassThru -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
           if ($un.ExitCode -ne 0) { throw "the uninstaller exited with $($un.ExitCode)" }
           Start-Sleep -Seconds 3
           if (Test-Path "$dir\build\mantissa.exe") { throw "the uninstaller left the engine behind" }
+          # what Mantissa writes there itself (a config, the experts it learned, a file of another version): gone too,
+          # so installing again starts from the setup
+          if (Test-Path $dir) { throw "the uninstaller left $dir behind: $((Get-ChildItem -Recurse -Name $dir) -join ', ')" }
           Write-Host "installer: ok"
       - uses: actions/upload-artifact@v4
         with:
