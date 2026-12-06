@@ -3,8 +3,9 @@
 # * Mantissa for Windows - Mantissa-Setup.exe (and the same folder as Mantissa-Windows-portable.zip): the app a new
 #   user installs with one double-click.  Qwen4-35B-A3B's engine (mantissa.exe) and the image encoder
 #   (mantissa-vision.exe) compiled for the RTX 20 / 30 / 40 / 50 series (sm_75 / 80 / 86 / 89 / 120, PTX for newer
-#   cards), with a Python of its own and the setup, the server and the web page: the Start menu's "Mantissa" checks the
-#   PC, finds or downloads the model (after asking) and opens the page in a window of its own (Mantissa.exe, Tauri).
+#   cards), Inkling 2 Mini's (mantissa-ik2.exe) for the same from sm_80, with a Python of its own and the setup, the
+#   server and the web page: the Start menu's "Mantissa" checks the PC, asks which model, finds or downloads it (after
+#   asking) and opens the page in a window of its own (Mantissa.exe, Tauri).
 #   packaging/windows/package_app.py, mantissa.iss, app/.
 # * mantissa-ik2 (Inkling 2 Mini): mantissa-ik2.exe for sm_80 / 86 / 89 / 120 with its starter, as a zip and a
 #   per-user installer (package.py, mantissa-ik2.iss).
@@ -142,8 +143,10 @@ jobs:
       - uses: actions/cache@v4
         id: cache
         with:
-          path: build/mantissa.exe
-          key: app-engine-${{ env.CUDA_VERSION }}-${{ env.APP_ARCHS }}-${{ env.LLAMA_CPP_COMMIT }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'include/**', 'third_party/ggml/**') }}
+          path: |
+            build/mantissa.exe
+            build/mantissa-ik2.exe
+          key: app-engines-${{ env.CUDA_VERSION }}-${{ env.APP_ARCHS }}-${{ env.LLAMA_CPP_COMMIT }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'include/**', 'third_party/ggml/**') }}
       - uses: actions/checkout@v4
         if: steps.cache.outputs.cache-hit != 'true'
         with:
@@ -175,17 +178,22 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_PORTABLE=ON `
             "-DCMAKE_CUDA_COMPILER=$nvcc" "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_ARCHITECTURES=$env:APP_ARCHS" `
             -DSTRATA_NATIVE_EXPERTS=ON "-DSTRATA_GGML_DIR=$PWD\third_party\llama.cpp" -DSTRATA_BUILD_TESTS=OFF
-      - name: Build mantissa.exe
+      # (mantissa-ik2: Inkling 2 Mini's engine, the same portable build - its kernels for the archs from sm_80 on,
+      #  CMakeLists.txt picks them out of APP_ARCHS)
+      - name: Build mantissa.exe and mantissa-ik2.exe
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           $cuda = "$env:RUNNER_TEMP\cuda"
           $env:CUDA_PATH = $cuda
           $env:PATH = "$cuda\bin;$cuda\bin\x64;$env:PATH"
-          cmake --build build -j 4 --target mantissa
+          cmake --build build -j 4 --target mantissa mantissa-ik2
+          if ($LASTEXITCODE -ne 0) { throw "the build failed" }
       - uses: actions/upload-artifact@v4
         with:
           name: app-engine
-          path: build/mantissa.exe
+          path: |
+            build/mantissa.exe
+            build/mantissa-ik2.exe
           retention-days: 3
 
   # the image encoder: llama.cpp's mtmd with ggml-cuda (tools/vision), as mantissa.py compiles it, for the same GPUs
@@ -297,7 +305,7 @@ jobs:
         run: |
           python -m pip install --quiet pillow
           python packaging/windows/package_app.py --app packaging/windows/app/target/release/Mantissa.exe `
-            --engine compiled/app-engine/mantissa.exe `
+            --engine compiled/app-engine/mantissa.exe --ik2 compiled/app-engine/mantissa-ik2.exe `
             --vision compiled/app-vision/mantissa-vision.exe --cuda "$env:RUNNER_TEMP\cuda" --llama third_party/llama.cpp `
             --archs "$env:APP_ARCH_LIST" --ptx "$env:APP_PTX" --version "${{ steps.name.outputs.version }}" --out dist
           if ($LASTEXITCODE -ne 0) { throw "package_app.py failed" }
@@ -307,6 +315,8 @@ jobs:
           $env:PATH = "$PWD\$d\build;$env:PATH"   # (as START-MANTISSA.bat sets it)
           $out = & "$d\build\mantissa.exe" --help 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) { throw "mantissa.exe did not start (exit $($LASTEXITCODE): a missing DLL?) $out" }
+          $out = & "$d\build\mantissa-ik2.exe" --help 2>&1 | Out-String
+          if ($out -notmatch "unknown argument") { throw "mantissa-ik2.exe did not start (a missing DLL?) $out" }
           $out = & "$d\build-vision\bin\mantissa-vision.exe" 2>&1 | Out-String
           if ($out -notmatch "usage: mantissa-vision") { throw "mantissa-vision.exe did not start (exit $($LASTEXITCODE): a missing DLL?) $out" }
           & "$d\python\python.exe" "$d\mantissa.py" --help | Out-Null
@@ -316,7 +326,7 @@ jobs:
           & "$d\python\python.exe" "$d\mantissa_app.py" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "mantissa_app.py --help failed" }
           $root = (Resolve-Path $d).Path
-          & "$d\python\python.exe" -c "import sys; sys.path[:0] = [r'$root', r'$root\tools', r'$root\third_party\llama.cpp\gguf-py']; import mantissa, gguf, textual, numpy, jinja2, regex, yaml, PIL, psutil, jsonschema, requests, tqdm; m = mantissa.prebuilt(); assert m.get('prebuilt'), m; print('prebuilt', m['prebuilt'], m['archs'])"
+          & "$d\python\python.exe" -c "import sys; sys.path[:0] = [r'$root', r'$root\tools', r'$root\third_party\llama.cpp\gguf-py']; import mantissa, gguf, textual, numpy, jinja2, regex, yaml, PIL, psutil, jsonschema, requests, tqdm; m = mantissa.prebuilt(); assert m.get('prebuilt'), m; assert mantissa.IK2_EXE.exists(); import strata_tokenizer; print('prebuilt', m['prebuilt'], m['archs'])"
           if ($LASTEXITCODE -ne 0) { throw "the bundled Python is missing a package, or the engine is not seen as prebuilt" }
           # Mantissa's window: WebView2 (the runner has its Runtime, as Windows 10 and 11 do) shows Mantissa's page,
           # served for the test, and its storage works (Mantissa.exe --self-test)
@@ -383,8 +393,9 @@ jobs:
           if ($consoles) { $consoles | Format-Table Id, Name, MainWindowTitle | Out-String | Write-Host; throw "a console window opened beside Mantissa's" }
           $base, $tok = $url -split '/\?t='
           $h = @{ "X-Setup-Token" = $tok }
-          # (the quant, the context, the models folder, the download, the drafter's measuring: each its default, but yes)
-          for ($n = 0; $n -lt 5; $n++) {
+          # (the model, the quant, the context, the models folder, the download, the drafter's measuring: each its
+          #  default, the folder one of the test's)
+          for ($n = 0; $n -lt 6; $n++) {
             $q = $null
             for ($i = 0; $i -lt 100 -and -not $q; $i++) {
               $q = (Invoke-RestMethod "$base/api/state?rev=-1" -Headers $h).question

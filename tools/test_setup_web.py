@@ -134,6 +134,16 @@ class TestPlain(unittest.TestCase):
 
 
 class TestBoard(unittest.TestCase):
+    def test_a_setup_with_fewer_steps(self):
+        # Inkling 2 Mini: its own steps on the page (setup.UI.plan), not the nine of Qwen4-35B-A3B's
+        b = W.Board(W.WindowBridge(None), "9", "START-MANTISSA.bat", None)
+        b.ev_step(1, "checking this PC")
+        b.ev_plan({1: "This PC", 2: "Choices", 4: "Engine", 5: "Model", 6: "Tokenizer", 8: "Config"})
+        b.ev_step(2, "your choices")
+        st = b.state()["steps"]
+        self.assertEqual([(x["n"], x["short"]) for x in st],
+                         [(1, "This PC"), (2, "Choices"), (4, "Engine"), (5, "Model"), (6, "Tokenizer"), (8, "Config")])
+
     def test_what_runs_now_and_the_bar_say_it_once(self):
         b = W.Board(W.WindowBridge(None), "9", "START-MANTISSA.bat", None)
         b.ev_step(5, "the model (Qwen4-35B-A3B · ISTA-DASLab GSQ-RCO-IQ3_XXS)")

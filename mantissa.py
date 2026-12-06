@@ -160,6 +160,22 @@ QWEN_QUANTS = tuple(QWEN_UNSLOTH)      # (the setup's menu, smallest first, and 
 QWEN_KEYS = QWEN_QUANTS
 # Inkling 2 Mini as unsloth publishes it (the Windows release downloads it; Lumo starts it): where --import-model puts it
 INKLING_DIR, INKLING_FILE, INKLING_MMPROJ = "Inkling-2-Mini", "Inkling-2-Mini-UD-Q4_K_XL.gguf", "mmproj-BF16.gguf"
+# ... and set up here when its engine is there (Mantissa for Windows: build/mantissa-ik2.exe, compiled for sm_80 on):
+# the GGUF used in place (no pack), its tokenizer written from it, the engine's own settings for the card (its "auto"
+# start, docs/inkling2-mini/ik2-mini-auto.json).  Text only.  The context lives in VRAM: up to 128K under a 24 GB card
+# (mantissa_start.py's limits: 131,072 on 8 GB, 344,064 on 24 GB).
+IK2_EXE = BUILD / ("mantissa-ik2.exe" if WIN else "mantissa-ik2")
+INKLING_REPO = "unsloth/Inkling-2-Mini-GGUF"
+INKLING_SHOWN = "Inkling 2 Mini"
+INKLING_MODEL_NAME = "inkling-2-mini"
+INKLING_IDS = ("inkling-2-mini", "inkling-2", "inkling", "ik2")      # (--model)
+INKLING_GB = 17.6
+INKLING_MIN_CC = 80
+INKLING_CONTEXTS = [16384, 32768, 65536, 131072, 262144]
+INKLING_DEFAULT_CONTEXT = 65536
+INKLING_BIG_VRAM_GB = 22                           # (a card that holds every expert: contexts past 128K)
+INKLING_CONFIG = "mantissa-inkling-2-mini"
+INKLING_STEPS = {1: "This PC", 2: "Choices", 4: "Engine", 5: "Model", 6: "Tokenizer", 8: "Config"}
 # the RAM the PC keeps besides the experts (the system, the engine's dense weights and buffers, the KV cache it streams,
 # the programs open): the setup recommends the largest quant whose experts fit the RAM less this - on 32 GB (31.6 GiB)
 # UD-Q4_K_S, the one measured there (18 GiB of experts; the RAM left at 120K of context was ~0.1 GB)
@@ -2102,11 +2118,184 @@ def setup_in_window(a) -> bool:
 
 def set_up(a, prev: dict) -> Path | None:
     """Steps 1-8, then the drafter measured: the config written, or None when the model was not downloaded.  `prev`:
-    the config of the setup before (its answers are the defaults)."""
+    the config of the setup before (its answers are the defaults).  Where Inkling 2 Mini's engine is there too (Mantissa
+    for Windows), the model is asked first: Qwen4-35B-A3B or Inkling 2 Mini."""
+    family = getattr(a, "family", None) or ("qwen" if getattr(a, "qwen_quant", None) or not IK2_EXE.exists() else None)
+    pc, choosing = None, False
+    if family is None:
+        S.model_named("")                              # (named once chosen)
+        pc = check_pc(a)                               # 1
+        step(2, "your choices")                        # 2
+        family, choosing = choose_family(a, prev, pc), True
+    of = lambda fam: (prev if prev and config_family(prev) == fam else   # noqa: E731
+                      next((c for c in map(read_json, configs()) if config_family(c) == fam), {}))
+    if family == "ik2":
+        return set_up_inkling(a, of("ik2"), pc, prev)
     S.model_named(QWEN_SHOWN)
-    if prev and config_family(prev) != "qwen":
-        prev = next((c for c in map(read_json, configs()) if config_family(c) == "qwen"), {})
-    return set_up_qwen(a, prev)
+    return set_up_qwen(a, of("qwen"), pc, choosing)
+
+
+def inkling_gpu(pc: dict) -> dict | None:
+    """The GPU Inkling 2 Mini runs on (its engine takes one): the chosen one with the most VRAM that it was compiled
+    for (sm_80 on), or None."""
+    fit = [g for g in pc["gpus"] if int(g.get("arch") or 0) >= INKLING_MIN_CC and not g.get("unified_memory")]
+    return max(fit, key=lambda g: g["vram_gb"]) if fit else None
+
+
+def choose_family(a, prev: dict, pc: dict) -> str:
+    """Which model: Qwen4-35B-A3B (recommended) or Inkling 2 Mini - recommended on a card too small for Qwen4, and the
+    only one there; Qwen4 alone on a GPU older than Inkling's engine takes (an RTX 20).  A setup again: the one before."""
+    g = inkling_gpu(pc)
+    if g is None:
+        say("  Inkling 2 Mini needs an RTX 30 or newer: setting up Qwen4-35B-A3B")
+        return "qwen"
+    small = qwen4_tier(qwen4_vram_gib(pc["gpus"]))["small"]
+    rec = 1 if small else 0
+    before = 1 if prev and config_family(prev) == "ik2" else 0 if prev else rec
+    options = [("Qwen4-35B-A3B  27-36 GB", None if small else "recommended",
+                "The larger model: 35B parameters, reads pictures, contexts up to 1M. Its experts sit in RAM and the "
+                "most used in VRAM."),
+               (f"Inkling 2 Mini  {INKLING_GB:.1f} GB", "recommended" if small else None,
+                "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits in VRAM and it "
+                "is very fast; on a smaller one its experts sit in RAM.")]
+    later = "the Start menu's \"Mantissa - set up again\"" if WIN else f"{ME} --setup"
+    pick = choose("Which model?", [f"Both run on this PC's GPU. You can set up the other one later with {later}."],
+                  options, before, getattr(a, "yes", False))
+    return ("qwen", "ik2")[pick]
+
+
+def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
+    """Inkling 2 Mini's steps: the PC (an NVIDIA GPU from sm_80), the context and the folder, its engine
+    (build/mantissa-ik2), the GGUF (found on the PC or downloaded after asking: unsloth's UD-Q4_K_XL, used in place),
+    its tokenizer, the config."""
+    S.model_named(INKLING_SHOWN)
+    if in_window():
+        S.UI.plan(INKLING_STEPS)
+    chose = pc is not None
+    pc = pc or check_pc(a)                             # 1
+    g = inkling_gpu(pc)
+    if g is None:
+        fail("Inkling 2 Mini's engine needs an NVIDIA GPU from the RTX 30 series on (compute capability 8.0)",
+             "set up Qwen4-35B-A3B instead, which runs from the RTX 20 series on")
+    if not chose:
+        step(2, "your choices")                        # 2
+    inst = prev.get("installer") or {}
+    prev_args = prev.get("args") or []
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    big = g["vram_gb"] >= INKLING_BIG_VRAM_GB
+    contexts = [c for c in INKLING_CONTEXTS if big or c <= 131072]
+    ctx = choose_context(a, prev_ctx, contexts, INKLING_DEFAULT_CONTEXT, None, contexts[-1])
+    ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
+    other = (before or {}).get("installer") or {}
+    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
+              Path(inst.get("models_dir") or other.get("models_dir") or N.own_models_dirs(ROOT)[0]))
+    if in_window() and not a.models_dir:
+        models = ask_models_dir(models, INKLING_GB + 1, INKLING_DIR)
+    d = models / INKLING_DIR
+    ok(f"model folder: {d}")
+    step(4, "the engine")                              # 4
+    if not IK2_EXE.exists():
+        fail(f"Inkling 2 Mini's engine is missing ({IK2_EXE})", "install Mantissa again")
+    ok(f"engine: {IK2_EXE.name}, for {g['name']}")
+    gguf = inkling_model_step(a, d)                    # 5
+    if gguf is None:
+        return None
+    tok = inkling_tokenizer_step(d, gguf)              # 6
+    return write_config_inkling(a, g, gguf, tok, ctx, models, d)   # 8
+
+
+def inkling_form() -> dict:
+    """Inkling 2 Mini's GGUF as offer_download's form: unsloth's file at the repo's head, checked by its own header (no
+    revision pinned, as Lumo and the Inkling zip download it)."""
+    return {"about": "Inkling 2 Mini in unsloth's UD-Q4_K_XL GGUF", "repo": INKLING_REPO, "revision": "main",
+            "folder": "", "file": INKLING_FILE, "shards": 1, "sha256": {}, "download_gb": INKLING_GB}
+
+
+def inkling_whole(p: Path) -> bool:
+    return p.is_file() and MI.whole_gguf(p, "inkling2", 10 * 10**9) is None
+
+
+def inkling_model_step(a, d: Path) -> Path | None:
+    """Step 5: <d>/Inkling-2-Mini-UD-Q4_K_XL.gguf - already there, found on this PC (Hugging Face's and LM Studio's
+    folders, then every drive by its name: linked into place, or copied after a yes), else downloaded after a yes."""
+    step(5, f"the model ({INKLING_SHOWN})")
+    gguf = d / INKLING_FILE
+    if not inkling_whole(gguf) and not getattr(a, "no_search", False):
+        src = next((p for p in MI.elsewhere(INKLING_FILE, INKLING_REPO) if inkling_whole(p)), None)
+        if src is None:
+            say("  Looking for the model on this PC ...")
+
+            def looking(folders: int, where: Path):
+                S.progress(f"looking on the drives: {folders:,} folders ({str(where)[:60]})")
+            found, _other = MI.search([{"key": INKLING_FILE, "names": [INKLING_FILE], "size": None}],
+                                      lambda _, path: None if inkling_whole(path) else "not whole, or not Inkling 2 Mini",
+                                      progress=looking, exclude=[gguf])
+            S.progress(None)
+            src = found.get(INKLING_FILE)
+        if src is not None and Path(src) != gguf:
+            size = Path(src).stat().st_size
+            done = MI.link_or_copy(Path(src), gguf, size, False)
+            if done is None and ask(f"  {INKLING_FILE} is in {Path(src).parent}, on another drive: copy it "
+                                    f"({size / 1e9:.1f} GB, faster than the download; the original stays)? (y/n)",
+                                    ["y", "n"], "y", a.yes) == "y":
+                done = MI.link_or_copy(Path(src), gguf, size, True)
+            if done is not None:
+                ok(f"{INKLING_FILE}: found in {Path(src).parent} - {done}, not downloaded")
+        elif src is None:
+            say("  Not found on this PC.")
+    if not inkling_whole(gguf):
+        if not offer_download(a, f"{INKLING_SHOWN} ({INKLING_GB:.0f} GB)", d, [gguf], inkling_form()):
+            return None
+        if not inkling_whole(gguf):
+            fail(f"{gguf} is not a whole Inkling 2 Mini GGUF after the download", "run the setup again: it continues")
+    ok(f"{INKLING_SHOWN}: {gguf.stat().st_size / 1e9:.1f} GB in {d}")
+    return gguf
+
+
+def inkling_tokenizer_step(d: Path, gguf: Path) -> Path:
+    """Step 6: the tokenizer the server reads, written from the GGUF once (<d>/ik2/tokenizer), with the chat template
+    Mantissa keeps for Inkling (tools/ik2/chat_template.jinja)."""
+    step(6, "the tokenizer")
+    tok = d / "ik2"
+    if not (tok / "tokenizer" / "vocab.json").exists():
+        say("  Writing the tokenizer from the model file ...")
+        import strata_tokenizer
+        strata_tokenizer.extract(str(gguf), str(tok), str(ROOT / "tools" / "ik2" / "chat_template.jinja"))
+    ok("tokenizer: written from the model file")
+    return tok / "tokenizer"
+
+
+def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path) -> Path:
+    """mantissa-inkling-2-mini.json (and its start script): the engine with its own settings for the card, the context,
+    the GPU; what the config before says that this setup does not ask (the server's address and key, engine
+    settings set by hand) kept."""
+    step(8, "the configuration" if in_window() else "the configuration and the start script")
+    port = a.port or 8080
+    cfg_path = ROOT / f"{INKLING_CONFIG}.json"
+    old = read_json(cfg_path)
+    inst = {"family": "ik2", "quant": "UD-Q4_K_XL"}
+    sampling, effort = Q.model_defaults({"installer": inst})
+    cfg = {"exe": str(IK2_EXE), "args": ["--model", str(gguf), "--max-context", str(ctx)], "cwd": str(ROOT),
+           "tokenizer": str(tok), "model_name": INKLING_MODEL_NAME, "gpu": [g["index"]],
+           "sampling": sampling, "reasoning_effort": effort, "lib_dirs": [str(BUILD)], "port": port}
+    for k in ("host", "api_key", "cors_origins", "mcp_servers"):
+        if old.get(k) is not None:
+            cfg[k] = old[k]
+    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    if env:
+        cfg["env"] = env
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    cfg["log"] = str(cfg_path.with_suffix(".log"))
+    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    ok("Ready" if in_window() else f"config: {cfg_path}")
+    script = write_run_script(cfg_path, port)
+    if not in_window():
+        ok(f"start script: {script}")
+    return cfg_path
 
 
 # ------------------------------------------------------------------------------------------------ Qwen4-35B-A3B
@@ -2454,12 +2643,12 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
         cfg["host"] = a.host
     if a.api_key:
         cfg["api_key"] = a.api_key
-    if kept:
+    if kept and not in_window():
         ok("kept from the config before: " + ", ".join(kept))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
-    ok(f"config: {cfg_path}")
+    ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
     if not in_window():                                # (the window starts it by itself)
         ok(f"start script: {script}")
@@ -2525,7 +2714,7 @@ def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
                           parse_special=True) for q in BENCH_TOPICS[:2]]
     say()
     say("  Two answers written with each drafter on this PC, the model loaded twice.")
-    say("  Measuring the DFlash 2 drafter against the MTP drafter (a few minutes) ...")
+    say("  Measuring the speed on this PC (a few minutes) ...")
     with open(ROOT / "mantissa-dflash2-calibration.log", "w", encoding="utf-8") as log:
         df = qwen_decode_rate(dict(cfg, args=args), prompts[0], [], log, tuple(prompts[1:]))
         mtp = qwen_decode_rate(dict(cfg, args=without_dflash2(list(args))), prompts[0], [], log, tuple(prompts[1:]))
@@ -2537,8 +2726,12 @@ def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
     cfg["args"] = args if use else without_dflash2(args)
     cfg.setdefault("installer", {})["dflash2_calibration"] = {"dflash2": df, "mtp": mtp, "date": time.strftime("%Y-%m-%d")}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
-    ok(f"DFlash 2 drafter {'ON' if use else 'off (the MTP drafter drafts)'}: {df / mtp:.2f}x the MTP drafter's decode "
-       "on this PC")
+    if in_window():
+        ok(f"Drafter: DFlash 2, {df / mtp:.1f}x as fast as the MTP drafter on this PC" if use else
+           f"Drafter: the MTP drafter, faster than DFlash 2 on this PC ({mtp / df:.1f}x)")
+    else:
+        ok(f"DFlash 2 drafter {'ON' if use else 'off (the MTP drafter drafts)'}: {df / mtp:.2f}x the MTP drafter's "
+           "decode on this PC")
     return use
 
 
@@ -2568,7 +2761,7 @@ def qwen_draft_calibration(cfg_path: Path) -> bool | None:
     args += ["--mtp", str(mtp)]
     say()
     say("  One answer written with and without the MTP drafter on this PC, the model loaded twice.")
-    say("  Measuring the MTP drafter (a few minutes) ...")
+    say("  Measuring the speed on this PC (a few minutes) ...")
     with open(ROOT / "mantissa-mtp-calibration.log", "w", encoding="utf-8") as log:
         off = qwen_decode_rate(dict(cfg, args=args), ids, ["--mtp-max-t", "1"], log)
         on = qwen_decode_rate(dict(cfg, args=args), ids, [], log)
@@ -2581,7 +2774,11 @@ def qwen_draft_calibration(cfg_path: Path) -> bool | None:
     cfg["args"] = args
     cfg.setdefault("installer", {})["mtp_calibration"] = {"off": off, "on": on, "date": time.strftime("%Y-%m-%d")}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
-    ok(f"MTP drafting {'ON' if use else 'off'}: {on / off:.2f}x the decode without it on this PC")
+    if in_window():
+        ok(f"Drafter: on, {on / off:.1f}x as fast as without it on this PC" if use else
+           f"Drafter: off, it measured {on / off:.1f}x the speed without it here")
+    else:
+        ok(f"MTP drafting {'ON' if use else 'off'}: {on / off:.2f}x the decode without it on this PC")
     return use
 
 
@@ -2746,13 +2943,13 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: flo
     return keys[pick]
 
 
-def ask_models_dir(models: Path, m: dict, quant: str) -> Path:
+def ask_models_dir(models: Path, need_gb: float, sub: str) -> Path:
     """(The setup in Mantissa for Windows' window: tools/setup_web.py) where the models go - the page's folder card,
-    typed or picked with Windows' folder dialog, checked for room - instead of --models-dir."""
-    need = float(m["download_gb"]) + float(m.get("also_gb") or 0) + 3      # (offer_download's own margin: the pack)
+    typed or picked with Windows' folder dialog, checked for room (need_gb, less what is in <folder>/sub) - instead of
+    --models-dir."""
     path = S.UI.folder("Where should the model go?",
                        ["Mantissa downloads the model into a folder of its own inside this one. Use a fast SSD: the "
-                        "engine reads the experts from there while it answers."], models, need, QWEN_UNSLOTH[quant][0])
+                        "engine reads the experts from there while it answers."], models, need_gb, sub)
     return Path(path).expanduser().resolve() if path else models
 
 
@@ -2767,13 +2964,14 @@ def qwen_extras_gb(a, pc: dict, d: Path, models: Path, quant: str) -> float:
                for f in (where / n for n in x["files"]) if file_incomplete(x, f))
 
 
-def set_up_qwen(a, prev: dict) -> Path | None:
+def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -> Path | None:
     """Qwen4-35B-A3B's steps 1-8: the PC (NVIDIA from V100), the context, the engine (build/mantissa), the files (pinned,
-    sha256-checked), the pack and the MTP drafter, the config; then the drafter measured."""
+    sha256-checked), the pack and the MTP drafter, the config; then the drafter measured.  pc: check_pc's, when the
+    model was chosen (choosing: step 2 is open already)."""
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    pc = check_pc(a)                                   # 1
+    pc = pc or check_pc(a)                             # 1
     total, _ = mem_gb()
     vram = sum(g["vram_gb"] for g in pc["gpus"])
     card_gib = qwen4_vram_gib(pc["gpus"])
@@ -2782,7 +2980,8 @@ def set_up_qwen(a, prev: dict) -> Path | None:
         ok(f"MANTISSA_BALLAST_MIB: set up as a {card_gib:.1f} GB card")
     tier = qwen4_tier(card_gib)
     check_small_gpu(a, card_gib)
-    step(2, "your choices")                            # 2
+    if not choosing:
+        step(2, "your choices")                        # 2
     quant = choose_qwen_quant(a, prev, total, card_gib if card_gib > 0 else vram)
     m = qwen_entry(quant)
     if vram + total < m["memory_gb"]:
@@ -2805,7 +3004,8 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else N.own_models_dirs(ROOT)[0])
     if in_window() and not a.models_dir and not a.model_dir:
-        models = ask_models_dir(models, m, quant)       # (Mantissa for Windows' window: --models-dir as a question)
+        models = ask_models_dir(models, float(m["download_gb"]) + float(m.get("also_gb") or 0) + 3,  # (+ the pack)
+                                QWEN_UNSLOTH[quant][0])  # (Mantissa for Windows' window: --models-dir as a question)
     d = qwen_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
@@ -2850,6 +3050,11 @@ def model_option(a) -> str | None:
     does not know, or for files --qwen-quant names otherwise; else None."""
     if not a.model:
         return None
+    if a.model.strip().lower() in INKLING_IDS:
+        if getattr(a, "qwen_quant", None):
+            return f"--model {a.model} is Inkling 2 Mini, but --qwen-quant names Qwen4-35B-A3B's files: give one of them"
+        a.family = "ik2"
+        return None
     hit = Q.resolve(a.model)
     if hit is None:
         return f"--model {a.model}: not a model this setup knows - " + ", ".join(QWEN_KEYS)
@@ -2887,7 +3092,8 @@ def main() -> int:
     ap.add_argument("--download-model", action="store_true",
                     help="download the model without asking (the commands and the size are still printed)")
     ap.add_argument("--model", metavar="MODEL",
-                    help=f"which model (default: {QWEN4}): " + ", ".join(Q.QWEN4_IDS[:2]))
+                    help=f"which model (default: {QWEN4}): " + ", ".join(Q.QWEN4_IDS[:2]) +
+                         f", or {INKLING_IDS[0]} (Inkling 2 Mini, where its engine is there: Mantissa for Windows)")
     ap.add_argument("--qwen-quant", choices=list(QWEN_KEYS),
                     help=f"Qwen's files: one of the GGUFs of Qwen4-35B-A3B - qwen4-35b-gsq-iq3_xxs = ISTA-DASLab's "
                          "GSQ-RCO IQ3_XXS (~27 GB with unsloth's n-gram table, the least RAM; the one for a GPU under "

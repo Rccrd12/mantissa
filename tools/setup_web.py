@@ -132,6 +132,10 @@ class WindowBridge(Bridge):
     """The Bridge with what only the window asks (setup.UI.in_window): a folder, a yes or no with its facts."""
     in_window = True
 
+    def plan(self, steps: dict) -> bool:
+        """The steps this setup has, {n: short name}, when they are not STEPS (Inkling 2 Mini has fewer)."""
+        return self._emit(("plan", {int(k): str(v) for k, v in steps.items()}))
+
     def confirm(self, question: str, facts: list, yes: str = "Yes", no: str = "No"):
         """A question with a few facts under it ([(name, value)]) and two buttons: True for `yes`."""
         if not self._here():
@@ -160,6 +164,7 @@ class Board:
         self.cv = threading.Condition()
         self.rev = 0
         self.model = ""
+        self.plan = dict(STEPS)                         # the steps the page lists (setup.UI.plan: another set)
         self.steps: dict = {0: self._step(0, "Starting")}
         self.cur = 0
         self.doing, self.doing_since, self.said_doing = "", time.time(), False
@@ -203,6 +208,9 @@ class Board:
 
     def ev_model(self, name: str) -> None:
         self.model = name
+
+    def ev_plan(self, steps: dict) -> None:
+        self.plan = dict(steps)
 
     def ev_say(self, msg: str) -> None:
         self.out("say", msg)
@@ -339,9 +347,9 @@ class Board:
             if n == 0:
                 continue
             steps.append({k: s[k] for k in ("n", "title", "state", "t0", "t1", "lines")} |
-                         {"short": STEPS.get(n, s["title"]), "notes": [{"kind": k, "text": t} for k, t in s["notes"]]})
+                         {"short": self.plan.get(n, s["title"]), "notes": [{"kind": k, "text": t} for k, t in s["notes"]]})
         known = {s["n"] for s in steps}
-        for n, title in STEPS.items():              # (the steps still to come, as the terminal's tabs show them)
+        for n, title in self.plan.items():          # (the steps still to come, as the terminal's tabs show them)
             if n not in known and n > self.cur:
                 steps.append({"n": n, "title": title, "short": title, "state": "wait", "t0": None, "t1": None,
                               "lines": 0, "notes": []})
@@ -783,6 +791,12 @@ def demo_body(fast: float = 1.0):
     S.ok("GPU 0: NVIDIA GeForce RTX 5070 Laptop GPU, 8.0 GB, compute 12.0, driver 581.15")
     S.ok("the engine comes compiled for this GPU (sm_120): no CUDA toolkit or compiler needed")
     S.step(2, "your choices")
+    S.UI.choose("Which model?", ["Both run on this PC's GPU. You can set up the other one later with the Start menu's "
+                                 "\"Mantissa - set up again\"."],
+                [("Qwen4-35B-A3B  27-36 GB", "recommended", "The larger model: 35B parameters, reads pictures, contexts "
+                  "up to 1M. Its experts sit in RAM and the most used in VRAM."),
+                 ("Inkling 2 Mini  17.6 GB", None, "The smaller one: a smaller download, text only here. On a 24 GB "
+                  "card all of it fits in VRAM and it is very fast; on a smaller one its experts sit in RAM.")], 0)
     rows = [("GSQ-RCO-IQ3_XXS  27.1 GB", "recommended for this PC",
              "11.3 GiB of experts in RAM; IQ1_M-IQ3_S experts chosen layer by layer (GSQ-RCO), BF16 token embedding"),
             ("UD-IQ3_XXS  28.7 GB", None, "12.6 GiB of experts in RAM; unsloth's dynamic 3-bit"),
@@ -850,19 +864,19 @@ def demo_body(fast: float = 1.0):
     S.step(7, "images")
     S.warn("the vision files are not published for this quant yet: text only for now")
     S.step(8, "the configuration")
-    S.ok("config: D:\\Mantissa\\mantissa-qwen4-35b.json")
+    S.ok("Ready")
     r = S.UI.choose("Measure the drafter?", ["The DFlash 2 drafter guesses a few words ahead, which can make answers "
                                              "faster. Mantissa can measure whether it does on this PC: 10-40 minutes."],
                     [("Measure it", "recommended", None), ("Use it without measuring", None, None),
                      ("Don't use it", None, None)], 0)
     if r == 0:
         S.step(9, "measuring the drafter")
-        S.say("  Measuring the DFlash 2 drafter against the MTP drafter (a few minutes) ...")
+        S.say("  Measuring the speed on this PC (a few minutes) ...")
         for i in range(1, 6):
             S.progress(f"round {i} of 5", i / 5)
             nap(.6)
         S.progress(None)
-        S.ok("DFlash 2: 61.4 tok/s against 52.0 without: drafting kept")
+        S.ok("Drafter: DFlash 2, 1.6x as fast as the MTP drafter on this PC")
     if os.environ.get("MANTISSA_DEMO_FAIL"):
         S.fail("not enough free space in D:\\Mantissa-data\\models: about 30 GB are needed",
                "free some space, or put the model on another drive")

@@ -90,8 +90,7 @@ function render() {
   drawHead(s, view, running);
   drawAsk(s);
   drawNow(s, view, running);
-  const shown = s.phase === "starting" && viewed == null ? null : view;   // (done: the card alone)
-  drawChecks(shown);
+  drawChecks(view);                     // (done too: the last step's results under the card - the drafter's)
 }
 
 function drawSteps(s, view) {
