@@ -589,6 +589,27 @@ class Tiers(unittest.TestCase):
         self.assertEqual(write(A(700))[2], "700")
 
 
+class OnThisPC(unittest.TestCase):
+    def test_a_quant_already_here_is_seen_in_a_moment(self):
+        """The choices' card marks a quant whose files are in the models folder at their published sizes (sparse files
+        here: nothing is read, the sha256 is checked later)."""
+        key = mantissa.QWEN_QUANTS[0]
+        m = mantissa.qwen_entry(key)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mantissa, "configs", return_value=[]), \
+                patch.object(mantissa.MI, "elsewhere", return_value=[]):
+            models = Path(tmp)
+            self.assertFalse(mantissa.qwen_on_pc(models, key))
+            d = models / mantissa.QWEN_UNSLOTH[key][0]
+            d.mkdir()
+            for n in m["files"]:
+                with open(d / n, "wb") as f:
+                    f.truncate(m["files"][mantissa.hf_name(m, d / n)])
+            self.assertTrue(mantissa.qwen_on_pc(models, key))
+            with open(d / n, "r+b") as f:                  # (one cut short: not there)
+                f.truncate(10)
+            self.assertFalse(mantissa.qwen_on_pc(models, key))
+
+
 class Contexts(unittest.TestCase):
     """The context's menu: up to 1M (Qwen4-35B-A3B's own), each size with the memory its KV cache takes on this card,
     the one for the VRAM recommended."""

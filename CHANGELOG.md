@@ -31,11 +31,13 @@ keeps the MTP drafter, DFlash 2 stays one of Drafting's choices on the Models pa
 1M), each with the VRAM and RAM its memory takes on this card; the recommendation still goes by the VRAM (64K on 8-14
 GB). The dashboard's Context size goes up to 1M too.
 
-**The first setup runs in the app's window.** The PC check, the quant (GSQ-RCO IQ3_XXS recommended under 10 GB of
-VRAM, as before), the context, the folder the model goes to (typed or picked with Browse, the free space checked), the download with its progress bar, the pack and the drafter's measuring are steps in
-Mantissa's window, the questions as cards with buttons and each step's checks in a line. The download asks in three lines
-(the model, its size, the folder) with Download or Not now, once for the model, its vision tower and the drafter; the
-commands, the licenses and the rest stay in `mantissa-setup.log`. A failure says why
+**The first setup runs in the app's window, and asks everything on one card.** After the PC check, the model
+(Qwen4-35B-A3B or Inkling 2 Mini), its quant (GSQ-RCO IQ3_XXS recommended under 10 GB of VRAM, as before), the context,
+the folder the model goes to (typed or picked with Browse, the free space checked) and the speed test are on one card,
+set to what fits the PC; Install starts the rest, which asks nothing more. A quant already on the PC (the models folder,
+Hugging Face's or LM Studio's) says "On this PC" and comes chosen; "I have it already, somewhere else" takes the folder
+of your own copy, looked at before anything is downloaded. The steps on the left are five (This PC, Choices, Download,
+Preparing, Speed test), Inkling's four. The commands, the licenses and the rest stay in `mantissa-setup.log`. A failure says why
 and what to do, with Try again and the log; closing the window stops the setup, and the next start continues where it
 stopped. If Mantissa stops with an error later, the window says why with the end of its output instead of a console.
 `START-MANTISSA.bat` run by hand keeps the setup's screen in the console.

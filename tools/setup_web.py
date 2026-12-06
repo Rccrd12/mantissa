@@ -48,8 +48,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PAGE = Path(__file__).resolve().parent / "setup_page"
 WEB = ROOT / "serve" / "web"
 # mantissa.py's steps (setup.step), as the terminal's screen names them
-STEPS = {1: "This PC", 2: "Choices", 3: "Packages", 4: "Engine", 5: "Model", 6: "Pack", 7: "Images", 8: "Config",
-         9: "Tuning"}
+STEPS = {1: "This PC", 2: "Choices", 3: "Download", 4: "Download", 5: "Download", 6: "Preparing", 7: "Preparing",
+         8: "Preparing", 9: "Speed test"}     # (the page lists the steps of one name as one)
 RETRY_EXIT = 77                     # the setup failed and Try again was pressed: Mantissa.exe starts it again
 OUT_KEEP = 2000                     # a step's output lines the page can show (the log keeps all of them)
 POLL_S = 20.0                       # GET /api/state's longest wait for a change
@@ -144,6 +144,16 @@ class WindowBridge(Bridge):
         self._note("answer", f"  {question.strip()} " + " · ".join(f"{k}: {v}" for k, v in facts) +
                    f" -> {yes if answer else no}")
         return bool(answer)
+
+    def choices(self, spec: dict):
+        """Every choice on one card (Board.ev_choices: the models, their quants and contexts, the folder, the speed
+        test), Install sends them: {"model": its id, "quant": the quant's id, "context": tokens, "folder": a path,
+        "measure": bool}."""
+        if not self._here():
+            return None
+        got = self._wait("choices", spec)
+        self._note("answer", "  Your choices: " + " · ".join(f"{k}: {v}" for k, v in got.items()))
+        return got
 
     def folder(self, question: str, intro: list, default, need_gb: float, sub: str = ""):
         """Where the models go: the path typed or picked on the page (checked there: writable, room for the model)."""
@@ -311,6 +321,34 @@ class Board:
         self.ask_page("confirm", fut, question, [], [(yes, None, None), (no, None, None)], [True, False], 0, [], [])
         self.question["facts"] = [{"name": k, "value": v} for k, v in facts]
 
+    def ev_choices(self, spec: dict, fut: Future) -> None:
+        """The choices' card: spec = {"question", "intro", "models": [{"id", "label", "note", "about", "measure",
+        "quants": [{"id", "label", "size_gb", "need_gb", "sub", "note", "about", "memory": [a text per context]}],
+        "quant", "contexts": [{"value", "label", "note"}], "context"}], "model", "path", "measure_label",
+        "measure_about"} - the page keeps what is chosen; answer() checks it."""
+        self.ask_page("choices", fut, spec.get("question") or "Your choices", list(spec.get("intro") or []), [], [], 0,
+                      [], [])
+        self.question.update({k: spec[k] for k in ("models", "model", "path", "measure_label", "measure_about")
+                              if k in spec})
+        self.question["can_pick"] = os.name == "nt"
+
+    def chosen(self, value) -> dict | None:
+        """The choices' card's answer as the setup takes it, or None when it is not one the card offered."""
+        q = self.question
+        try:
+            m = q["models"][int(value["model"])]
+            qu = m["quants"][int(value["quant"])]
+            ctx = m["contexts"][int(value["context"])]
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None
+        info = folder_info(str(value.get("folder") or ""), float(qu["need_gb"]), qu["sub"])
+        have = str(value.get("have") or "").strip().strip('"')
+        if info["error"] or (have and not model_place(have)["exists"]):
+            return None
+        return {"model": m["id"], "quant": qu["id"], "context": int(ctx["value"]), "folder": info["path"],
+                "measure": bool(m.get("measure")) and bool(value.get("measure")),
+                "have": model_place(have)["path"] if have else ""}
+
     def ev_folder(self, question: str, intro: list, default: str, need_gb: float, sub: str, fut: Future) -> None:
         """Where the models go: a path, typed or picked (Browse... : Windows' own folder dialog)."""
         self.ask_page("folder", fut, question, [" ".join(x.strip() for x in intro)], [], [], 0, [], [])
@@ -380,7 +418,11 @@ class Board:
             if self.pending is None or self.pending[0] != qid:
                 return False
             _, fut, values = self.pending
-            if self.question and self.question["kind"] == "folder":
+            if self.question and self.question["kind"] == "choices":
+                value = self.chosen(value) if isinstance(value, dict) else None
+                if value is None:
+                    return False
+            elif self.question and self.question["kind"] == "folder":
                 q = self.question
                 info = folder_info(value if isinstance(value, str) else "", q["need_gb"], q["sub"])
                 if info["error"]:
@@ -468,8 +510,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(self.board.wait(int(q.get("rev", "-1"))))
                 if u.path == "/api/folder":             # (what the page says under the path as it is typed)
                     asked = self.board.question or {}
-                    return self._json(folder_info(q.get("path", ""), float(asked.get("need_gb") or 0),
-                                                  str(asked.get("sub") or "")))
+                    need, sub = float(asked.get("need_gb") or 0), str(asked.get("sub") or "")
+                    if asked.get("kind") == "choices":  # (the quant chosen: one the card offers)
+                        qu = next((x for m in asked["models"] for x in m["quants"] if x["sub"] == q.get("sub")), None)
+                        need, sub = (float(qu["need_gb"]), qu["sub"]) if qu else (0.0, "")
+                    return self._json(folder_info(q.get("path", ""), need, sub))
+                if u.path == "/api/have":               # (where the user says the model is: there or not)
+                    return self._json(model_place(q.get("path", "")))
                 if u.path == "/api/out":
                     return self._json(self.board.lines(int(q.get("step", "0")), int(q.get("from", "0"))))
             except ValueError:
@@ -512,6 +559,14 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/open-log":
             return self._json({"ok": open_file(self.board.log_path)})
         return self._json({"error": "not found"}, 404)
+
+
+def model_place(raw: str) -> dict:
+    """Where the user says the model already is (a folder, or the file): the path it means, whether it is there."""
+    raw = str(raw or "").strip().strip('"')
+    p = Path(os.path.expandvars(raw)).expanduser() if raw else None
+    ok = bool(p and p.is_absolute() and p.exists())
+    return {"path": str(p) if p else "", "exists": ok}
 
 
 def folder_info(raw: str, need_gb: float, sub: str = "") -> dict:
@@ -791,39 +846,49 @@ def demo_body(fast: float = 1.0):
     S.ok("GPU 0: NVIDIA GeForce RTX 5070 Laptop GPU, 8.0 GB, compute 12.0, driver 581.15")
     S.ok("the engine comes compiled for this GPU (sm_120): no CUDA toolkit or compiler needed")
     S.step(2, "your choices")
-    S.UI.choose("Which model?", ["Both run on this PC's GPU. You can set up the other one later with the Start menu's "
-                                 "\"Mantissa - set up again\"."],
-                [("Qwen4-35B-A3B  27-36 GB", "recommended", "The larger model: 35B parameters, reads pictures, contexts "
-                  "up to 1M. Its experts sit in RAM and the most used in VRAM."),
-                 ("Inkling 2 Mini  17.6 GB", None, "The smaller one: a smaller download, text only here. On a 24 GB "
-                  "card all of it fits in VRAM and it is very fast; on a smaller one its experts sit in RAM.")], 0)
-    rows = [("GSQ-RCO-IQ3_XXS  27.1 GB", "recommended for this PC",
+    rows = [("GSQ-RCO-IQ3_XXS", 27.1, "recommended for this PC",
              "11.3 GiB of experts in RAM; IQ1_M-IQ3_S experts chosen layer by layer (GSQ-RCO), BF16 token embedding"),
-            ("UD-IQ3_XXS  28.7 GB", None, "12.6 GiB of experts in RAM; unsloth's dynamic 3-bit"),
-            ("UD-IQ3_S  29.8 GB", None, "13.5 GiB of experts in RAM; unsloth's dynamic 3-bit"),
-            ("UD-Q3_K_XL  30.9 GB", None, "14.5 GiB of experts in RAM; unsloth's dynamic 3-bit, larger"),
-            ("UD-IQ4_XS  32.0 GB", None, "15.5 GiB of experts in RAM; unsloth's dynamic 4-bit"),
-            ("UD-IQ4_NL  33.1 GB", None, "16.5 GiB of experts in RAM; unsloth's dynamic 4-bit"),
-            ("UD-Q4_K_S  34.2 GB", None, "17.5 GiB of experts in RAM; unsloth's dynamic 4-bit, measured the most"),
-            ("UD-Q4_K_M  35.2 GB", None, "18.4 GiB of experts in RAM"),
-            ("UD-Q4_K_XL  36.2 GB", None, "19.3 GiB of experts in RAM; the closest to the full model")]
-    pick = S.UI.choose("Which quant?", ["The smaller, the faster on a small GPU; the larger, the closer to the full "
-                                        "model.", "This PC: 31 GB of RAM, 8 GB of VRAM."], rows, 0)
-    S.ok(f"model: Qwen4-35B-A3B · ISTA-DASLab {rows[pick][0].split()[0]} (27 GB) - unsloth's GGUF of Qwen4-35B-A3B "
-         "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)")
+            ("UD-IQ3_XXS", 28.7, None, "12.6 GiB of experts in RAM; unsloth's dynamic 3-bit"),
+            ("UD-IQ3_S", 29.8, None, "13.5 GiB of experts in RAM; unsloth's dynamic 3-bit"),
+            ("UD-Q3_K_XL", 30.9, None, "14.5 GiB of experts in RAM; unsloth's dynamic 3-bit, larger"),
+            ("UD-IQ4_XS", 32.0, None, "15.5 GiB of experts in RAM; unsloth's dynamic 4-bit"),
+            ("UD-IQ4_NL", 33.1, None, "16.5 GiB of experts in RAM; unsloth's dynamic 4-bit"),
+            ("UD-Q4_K_S", 34.2, None, "17.5 GiB of experts in RAM; unsloth's dynamic 4-bit, measured the most"),
+            ("UD-Q4_K_M", 35.2, None, "18.4 GiB of experts in RAM"),
+            ("UD-Q4_K_XL", 36.2, None, "19.3 GiB of experts in RAM; the closest to the full model")]
     sizes = [("16K", "0.1 GB of VRAM"), ("32K", "0.2 GB of VRAM"), ("64K", "0.4 GB of VRAM"), ("128K", "0.8 GB of VRAM"),
              ("256K", "0.2 GB of VRAM + 2.7 GB of RAM"), ("512K", "0.2 GB of VRAM + 5.6 GB of RAM"),
              ("1M", "0.2 GB of VRAM + 11.3 GB of RAM")]
-    ctx = S.UI.choose("Context?", ["How much text the model sees at once: the chat, files, tool output.",
-                                   "A longer one takes more memory, and answers get a little slower."],
-                      [(f"{k} tokens", "recommended" if k == "64K" else None,
-                        f"{v} for its memory") for k, v in sizes], 2)
-    S.ok(f"context: {sizes[ctx][0]} tokens (recommended for this PC's VRAM); its KV cache: 0.4 GB of VRAM (4-bit)")
-    where = S.UI.folder("Where should the model go?", ["Mantissa downloads the model into a folder of its own inside "
-                                                       "this one. Use a fast SSD: the engine reads the experts from "
-                                                       "there while it answers."],
-                        Path.home() / "Mantissa-data" / "models", 30.1, "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS")
-    S.ok(f"model folder: {Path(where) / 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS'}")
+    ctx = lambda ks, rec: [{"value": int(k[:-1]) * (1048576 if k.endswith("M") else 1024), "label": k,   # noqa: E731
+                            "note": "recommended for this PC" if k == rec else None} for k in ks]
+    got = S.UI.choices({
+        "question": "How should Mantissa be set up?",
+        "intro": ["All set to what fits this PC best. Change what you like, then Install."],
+        "models": [{"id": "qwen", "label": "Qwen4-35B-A3B", "note": "recommended", "measure": True,
+                    "about": "The larger model: 35B parameters, reads pictures, contexts up to 1M. Its experts sit in "
+                             "RAM and the most used in VRAM.",
+                    "quants": [{"id": q, "label": q, "size_gb": gb + 1.7, "need_gb": gb + 4.7,
+                                "sub": f"Qwen4-35B-A3B-{q}", "note": note, "about": about + ".",
+                                "memory": [f"{v} for its memory" for _, v in sizes]} for q, gb, note, about in rows],
+                    "quant": 0, "contexts": ctx([k for k, _ in sizes], "64K"), "context": 2},
+                   {"id": "ik2", "label": "Inkling 2 Mini", "note": None, "measure": False,
+                    "about": "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits in "
+                             "VRAM and it is very fast; on a smaller one its experts sit in RAM.",
+                    "quants": [{"id": "", "label": "UD-Q4_K_XL", "size_gb": 17.6, "need_gb": 18.6,
+                                "sub": "Inkling-2-Mini", "note": None, "about": "", "memory": None}],
+                    "quant": 0, "contexts": ctx(["16K", "32K", "64K", "128K"], "64K"), "context": 2}],
+        "model": 0, "path": str(Path.home() / "Mantissa-data" / "models"),
+        "measure_label": "Measure the speed at the end",
+        "measure_about": "10-40 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
+                         "it uses DFlash 2."})
+    if got is None:
+        return None
+    S.ok(f"model: {got['model']} {got['quant']}")
+    S.ok(f"context: {got['context'] // 1024}K tokens")
+    S.ok(f"model folder: {got['folder']}")
+    measure = got["measure"]
+    if not measure:
+        S.UI.plan({k: v for k, v in STEPS.items() if k != 9})
     S.step(3, "Python packages")
     S.say("  Checking the Python packages ...")
     nap(1.2)
@@ -837,15 +902,6 @@ def demo_body(fast: float = 1.0):
         nap(.05)
     S.progress(None)
     S.say("  Not found on this PC.")
-    S.say("  GSQ-RCO-IQ3_XXS: ISTA-DASLab's GSQ-RCO quant of Qwen4-35B-A3B.")
-    S.say("  The exact commands (resumable: running them again continues an interrupted download):")
-    S.say("    curl -L --fail --retry 5 -C - -o D:\\...\\model-00001-of-00002.gguf https://huggingface.co/...")
-    folder = Path(where) / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS"
-    if not S.UI.confirm("Download the model now?", [("Model", "Qwen4-35B-A3B · ISTA-DASLab GSQ-RCO-IQ3_XXS"),
-                                                     ("Size", "about 29 GB"), ("Folder", f"{folder}  (412 GB free)")],
-                        "Download", "Not now"):
-        S.say("Nothing was downloaded.")
-        return None
     S.say("  Downloading the model ...")
     for i in range(0, 101, 2):
         left = max(1, (100 - i) // 20)
@@ -865,11 +921,7 @@ def demo_body(fast: float = 1.0):
     S.warn("the vision files are not published for this quant yet: text only for now")
     S.step(8, "the configuration")
     S.ok("Ready")
-    r = S.UI.choose("Measure the drafter?", ["The DFlash 2 drafter guesses a few words ahead, which can make answers "
-                                             "faster. Mantissa can measure whether it does on this PC: 10-40 minutes."],
-                    [("Measure it", "recommended", None), ("Use it without measuring", None, None),
-                     ("Don't use it", None, None)], 0)
-    if r == 0:
+    if measure:
         S.step(9, "measuring the drafter")
         S.say("  Measuring the speed on this PC (a few minutes) ...")
         for i in range(1, 6):

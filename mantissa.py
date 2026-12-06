@@ -174,7 +174,9 @@ INKLING_CONTEXTS = [16384, 32768, 65536, 131072, 262144]
 INKLING_DEFAULT_CONTEXT = 65536
 INKLING_BIG_VRAM_GB = 22                           # (a card that holds every expert: contexts past 128K)
 INKLING_CONFIG = "mantissa-inkling-2-mini"
-INKLING_STEPS = {1: "This PC", 2: "Choices", 4: "Engine", 5: "Model", 6: "Tokenizer", 8: "Config"}
+INKLING_STEPS = {1: "This PC", 2: "Choices", 4: "Download", 5: "Download", 6: "Preparing", 8: "Preparing"}
+QWEN_STEPS_NO_9 = {1: "This PC", 2: "Choices", 3: "Download", 4: "Download", 5: "Download", 6: "Preparing",
+                   7: "Preparing", 8: "Preparing"}   # (the window's steps when the speed test is left out)
 # the RAM the PC keeps besides the experts (the system, the engine's dense weights and buffers, the KV cache it streams,
 # the programs open): the setup recommends the largest quant whose experts fit the RAM less this - on 32 GB (31.6 GiB)
 # UD-Q4_K_S, the one measured there (18 GiB of experts; the RAM left at 120K of context was ~0.1 GB)
@@ -2143,13 +2145,14 @@ def set_up(a, prev: dict) -> Path | None:
     for Windows), the model is asked first: Qwen4-35B-A3B or Inkling 2 Mini."""
     family = getattr(a, "family", None) or ("qwen" if getattr(a, "qwen_quant", None) or not IK2_EXE.exists() else None)
     pc, choosing = None, False
+    of = lambda fam: (prev if prev and config_family(prev) == fam else   # noqa: E731
+                      next((c for c in map(read_json, configs()) if config_family(c) == fam), {}))
     if family is None:
         S.model_named("")                              # (named once chosen)
         pc = check_pc(a)                               # 1
         step(2, "your choices")                        # 2
-        family, choosing = choose_family(a, prev, pc), True
-    of = lambda fam: (prev if prev and config_family(prev) == fam else   # noqa: E731
-                      next((c for c in map(read_json, configs()) if config_family(c) == fam), {}))
+        family = window_choices(a, prev, pc, of) if in_window() and not a.context and not a.model_dir else None
+        family, choosing = family or choose_family(a, prev, pc), True
     if family == "ik2":
         return set_up_inkling(a, of("ik2"), pc, prev)
     S.model_named(QWEN_SHOWN)
@@ -2185,6 +2188,113 @@ def choose_family(a, prev: dict, pc: dict) -> str:
     pick = choose("Which model?", [f"Both run on this PC's GPU. You can set up the other one later with {later}."],
                   options, before, getattr(a, "yes", False))
     return ("qwen", "ik2")[pick]
+
+
+def window_choices(a, prev: dict, pc: dict, of) -> str | None:
+    """(Mantissa for Windows' window) every choice on one card: the model (Qwen4-35B-A3B where the card holds it,
+    Inkling 2 Mini where its engine runs), its quant, the context, the models folder, the speed test - set to what fits
+    this PC, or to the setup's before; Install starts the rest, which asks nothing more (they become --qwen-quant,
+    --context, --models-dir, --download-model and --drafting).  The model chosen, or None (neither fits: the questions
+    one by one, which say why)."""
+    g = inkling_gpu(pc) if IK2_EXE.exists() else None
+    card_gib = qwen4_vram_gib(pc["gpus"])
+    if card_gib > 0 and ballast_gib(a) > 0:
+        card_gib = max(0.5, card_gib - ballast_gib(a))
+    tier = qwen4_tier(card_gib)
+    if tier["small"] and g is None:
+        return None
+    total, _ = mem_gb()
+    models = []
+    if not tier["small"]:
+        p = of("qwen")
+        inst, args = p.get("installer") or {}, p.get("args") or []
+        card = min(g_["vram_gb"] for g_ in pc["gpus"])
+        rec = recommended_qwen_quant(total, card_gib if card_gib > 0 else sum(x["vram_gb"] for x in pc["gpus"]))
+        before = str(inst.get("qwen_quant") or "").lower()
+        where = Path(inst.get("models_dir") or N.own_models_dirs(ROOT)[0])
+        dm = None if getattr(a, "no_dflash2", False) or len(pc["gpus"]) > 1 else qwen_dflash2_model()
+        quants = []
+        for key in QWEN_QUANTS:
+            try:
+                m = qwen_entry(key)
+            except (SystemExit, OSError, KeyError, ValueError):
+                continue
+            v = None if getattr(a, "no_vision", False) else qwen_vision_model(key)
+            extra = sum(x["download_gb"] for x in (v, dm) if x)
+            gib = f"{m['experts_gib']:.1f} GiB of experts in RAM" if m.get("experts_gib") else ""
+            about = str(read_json(QWEN_UNSLOTH[key][1]).get("about") or "")
+            here = qwen_on_pc(where, key)
+            quants.append({"id": key, "label": Q.OTHERS[("qwen", key)].split()[-1], "on_pc": here,
+                           "size_gb": round(float(m["download_gb"]) + extra, 1),
+                           "need_gb": round(float(m["download_gb"]) + float(m.get("also_gb") or 0) + extra + 3, 1),
+                           "sub": QWEN_UNSLOTH[key][0],
+                           "note": " · ".join(x for x in ("on this PC" if here else "",
+                                                          "recommended for this PC" if key == rec else
+                                                          "set up now" if key == before else "") if x) or None,
+                           "about": "; ".join(x for x in (gib, about) if x) + ".",
+                           "memory": [qwen4_kv_text(c, card, key) for c in QWEN4_CONTEXTS]})
+        keys = [x["id"] for x in quants]
+        have = [x["id"] for x in quants if x["on_pc"]]
+        rec = before if before in keys else rec if rec in have or not have else have[0]   # (one on this PC first)
+        prev_ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else None
+        ctx = prev_ctx if prev_ctx in QWEN4_CONTEXTS else tier["context"]
+        if quants:
+            models.append({"id": "qwen", "label": QWEN_SHOWN, "note": "recommended", "measure": True,
+                           "about": "The larger model: 35B parameters, reads pictures, contexts up to 1M. Its experts "
+                                    "sit in RAM and the most used in VRAM.",
+                           "quants": quants,
+                           "quant": keys.index(rec) if rec in keys else 0, "on_pc": bool(have),
+                           "contexts": [{"value": c, "label": context_label(c), "note": "recommended for this PC"
+                                         if c == tier["context"] else None} for c in QWEN4_CONTEXTS],
+                           "context": QWEN4_CONTEXTS.index(ctx)})
+    else:
+        ok(f"Model: {INKLING_SHOWN}, since {QWEN_SHOWN} needs more than this GPU's {card_gib:.0f} GB")
+    if g is not None:
+        p = of("ik2")
+        args = p.get("args") or []
+        contexts = [c for c in INKLING_CONTEXTS if g["vram_gb"] >= INKLING_BIG_VRAM_GB or c <= 131072]
+        prev_ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else None
+        ctx = prev_ctx if prev_ctx in contexts else INKLING_DEFAULT_CONTEXT
+        here = inkling_on_pc(Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0]))
+        models.append({"id": "ik2", "label": INKLING_SHOWN, "note": None if models else "recommended",
+                       "measure": False, "on_pc": here,
+                       "about": "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits "
+                                "in VRAM and it is very fast; on a smaller one its experts sit in RAM.",
+                       "quants": [{"id": "", "label": "UD-Q4_K_XL", "size_gb": INKLING_GB, "need_gb": INKLING_GB + 1,
+                                   "sub": INKLING_DIR, "note": "on this PC" if here else None, "about": "",
+                                   "memory": None, "on_pc": here}],
+                       "quant": 0,
+                       "contexts": [{"value": c, "label": context_label(c), "note": "recommended for this PC"
+                                     if c == INKLING_DEFAULT_CONTEXT else None} for c in contexts],
+                       "context": contexts.index(ctx)})
+    elif models:
+        ok(f"Model: {QWEN_SHOWN}, since {INKLING_SHOWN} needs an RTX 30 or newer")
+    first = (1 if config_family(prev) == "ik2" else 0) if prev else \
+        next((i for i, m in enumerate(models) if m["on_pc"]), 0)    # (the setup's before, else one on this PC)
+    first = min(first, len(models) - 1)
+    before = next(((c.get("installer") or {}).get("models_dir") for c in (prev, of("qwen"), of("ik2"))
+                   if (c.get("installer") or {}).get("models_dir")), None)
+    folder = Path(a.models_dir).expanduser().resolve() if a.models_dir else Path(before or N.own_models_dirs(ROOT)[0])
+    drafter = "the DFlash 2 drafter" if not tier["small"] and dm else "the MTP drafter"
+    got = S.UI.choices({
+        "question": "How should Mantissa be set up?",
+        "intro": ["All set to what fits this PC best. Change what you like, then Install."],
+        "models": models, "model": first, "path": str(folder),
+        "measure_label": "Measure the speed at the end",
+        "measure_about": "10-40 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
+                         f"it uses {'DFlash 2' if drafter.startswith('the DFlash') else 'the MTP drafter'}."})
+    if not got:
+        return None
+    if got["model"] == "qwen":
+        a.qwen_quant = got["quant"]
+        a.drafting = "measure" if got["measure"] else "on"
+        if not got["measure"]:
+            S.UI.plan(QWEN_STEPS_NO_9)
+    a.context = got["context"]
+    a.models_dir = got["folder"]
+    a.have_model = got.get("have") or None
+    a.download_model = True
+    return got["model"]
 
 
 def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
@@ -2243,8 +2353,16 @@ def inkling_model_step(a, d: Path) -> Path | None:
     folders, then every drive by its name: linked into place, or copied after a yes), else downloaded after a yes."""
     step(5, f"the model ({INKLING_SHOWN})")
     gguf = d / INKLING_FILE
-    if not inkling_whole(gguf) and not getattr(a, "no_search", False):
-        src = next((p for p in MI.elsewhere(INKLING_FILE, INKLING_REPO) if inkling_whole(p)), None)
+    have = have_root(a)
+    if not inkling_whole(gguf) and have is not None:     # (where the user said it is: any name)
+        hits = MI.scan([have], lambda name, size: name.lower().endswith(".gguf"), budget=60, away=())
+        src = next((p for p, _ in sorted(hits, key=lambda x: -x[1]) if inkling_whole(p)), None)
+        if src is None:
+            warn(f"The model is not in {have}")
+    else:
+        src = None
+    if not inkling_whole(gguf) and (src is not None or not getattr(a, "no_search", False)):
+        src = src or next((p for p in MI.elsewhere(INKLING_FILE, INKLING_REPO) if inkling_whole(p)), None)
         if src is None:
             say("  Looking for the model on this PC ...")
 
@@ -2425,6 +2543,47 @@ def qwen_places(models: Path, rel: str) -> list:
     return [x / rel for x in dirs]
 
 
+def search_form(f: Path, m: dict) -> dict:
+    """The file f of the download m as mantissa_import.search looks for it: its names, its published size, where its
+    repository's other copies are kept."""
+    hub = hf_name(m, f)
+    repo, _ = (m.get("sources") or {}).get(hub) or (m.get("repo"), m.get("revision"))
+    folder = ((m.get("source_folders") or {}).get(hub, m.get("folder", "")) if hub in (m.get("sources") or {})
+              else m.get("folder", ""))
+    names = [f.name, hub] + (qwen_same_file(m["sha256"][f.name], f.name) if m.get("format") == "qwen-gguf" else [])
+    return {"key": str(f), "names": list(dict.fromkeys(names)), "size": m["files"][hub], "repo": repo,
+            "folder": folder, "sha": m["sha256"][f.name], "dest": f, "loud": QWEN_SHOWN.lower() in f.name.lower()}
+
+
+def qwen_on_pc(models: Path, key: str) -> bool:
+    """(The choices' card: a few seconds) whether this PC seems to have the quant's model files already - in the models
+    folder, another Qwen setup's, Hugging Face's or LM Studio's folders, by their published size (the setup checks
+    their sha256 before it uses them; the drives are searched only then)."""
+    m = qwen_entry(key)
+    d = models / QWEN_UNSLOTH[key][0]
+    for n in m["files"]:
+        w = search_form(d / n, m)
+        places = [d / n] + qwen_places(models, n) + [p for x in w["names"] if w["repo"]
+                                                     for p in MI.elsewhere(x, w["repo"], w["folder"])]
+        if not any(p.is_file() and p.stat().st_size == w["size"] for p in places):
+            return False
+    return True
+
+
+def inkling_on_pc(models: Path) -> bool:
+    """(The choices' card) whether Inkling 2 Mini's GGUF is in the models folder, Hugging Face's or LM Studio's."""
+    return any(inkling_whole(p) for p in [models / INKLING_DIR / INKLING_FILE] + MI.elsewhere(INKLING_FILE, INKLING_REPO))
+
+
+def have_root(a) -> Path | None:
+    """Where the user said the model is (the choices' card: "I have it elsewhere"), searched before anything else."""
+    have = getattr(a, "have_model", None)
+    if not have:
+        return None
+    p = Path(have).expanduser()
+    return p.parent if p.is_file() else p
+
+
 def find_on_pc(a, wanted: list) -> None:
     """The model's files not in place yet that this PC already has - another app's download (Hugging Face's cache,
     LM Studio, Unsloth Studio), a copy in Downloads or any other folder: looked for as Lumo looks for them
@@ -2436,16 +2595,7 @@ def find_on_pc(a, wanted: list) -> None:
     need = [(f, m) for f, m in wanted if file_incomplete(m, f)]
     if getattr(a, "no_search", False) or not need:
         return
-    forms = {}
-    for f, m in need:
-        hub = hf_name(m, f)
-        repo, _ = (m.get("sources") or {}).get(hub) or (m.get("repo"), m.get("revision"))
-        folder = ((m.get("source_folders") or {}).get(hub, m.get("folder", "")) if hub in (m.get("sources") or {})
-                  else m.get("folder", ""))
-        names = [f.name, hub] + (qwen_same_file(m["sha256"][f.name], f.name) if m.get("format") == "qwen-gguf" else [])
-        forms[str(f)] = {"key": str(f), "names": list(dict.fromkeys(names)), "size": m["files"][hub],
-                         "repo": repo, "folder": folder, "sha": m["sha256"][f.name], "dest": f,
-                         "loud": QWEN_SHOWN.lower() in f.name.lower()}
+    forms = {str(f): search_form(f, m) for f, m in need}
 
     def verify(key: str, path: Path) -> str | None:
         w = forms[key]
@@ -2474,8 +2624,13 @@ def find_on_pc(a, wanted: list) -> None:
     else:
         say(f"  Looking for {'it' if len(need) == 1 else 'them'} on this PC first (Hugging Face's and LM Studio's "
             f"folders, then every drive; a few minutes at most - {ME} --no-search skips it) ...")
-    found, other = MI.search(list(forms.values()), verify, progress=looking, exclude=[f for f, _ in need])
+    have = have_root(a)
+    found, other = MI.search(list(forms.values()), verify, progress=looking, exclude=[f for f, _ in need],
+                             roots=[have] + MI.drives() if have else None)
     S.progress(None)
+    if have and not any(Path(os.path.abspath(p)).is_relative_to(os.path.abspath(have)) for p in found.values()):
+        warn(f"The model is not in {have}" + (": another version of it" if any(
+            Path(os.path.abspath(p)).is_relative_to(os.path.abspath(have)) for p, _, _ in other) else ""))
     for path, key, why in other:
         if forms[key]["loud"]:
             warn(f"{path}: not used - {why}; the published one is downloaded")

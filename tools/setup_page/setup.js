@@ -83,37 +83,64 @@ function gone() {
 // ------------------------------------------------------------------------------------------------ drawing
 function render() {
   const s = S;
-  const running = s.steps.find((x) => x.n === s.cur);
-  const view = viewed != null ? s.steps.find((x) => x.n === viewed) : running;
+  const steps = grouped(s.steps, s.cur);
+  const running = steps.find((x) => x.ns.includes(s.cur));
+  const view = viewed != null ? steps.find((x) => x.n === viewed) : running;
   $("sub").textContent = [s.model || "Setup", s.version ? `v${s.version}` : ""].filter(Boolean).join(" · ");
-  drawSteps(s, view);
-  drawHead(s, view, running);
+  drawSteps(s, steps, view, running);
+  drawHead(s, steps, view, running);
   drawAsk(s);
   drawNow(s, view, running);
   drawChecks(view);                     // (done too: the last step's results under the card - the drafter's)
 }
 
-function drawSteps(s, view) {
+/** The setup's steps as the rail lists them: the ones the plan gives the same short name (3-5: "Download") are one,
+    running while any of them is, its checks all of theirs. */
+function grouped(steps, cur) {
+  const out = [];
+  for (const st of steps) {
+    const g = out[out.length - 1];
+    if (g && st.short && g.short === st.short) g.parts.push(st);
+    else out.push({ n: st.n, short: st.short, parts: [st] });
+  }
+  return out.map(({ n, short, parts }) => {
+    const states = parts.map((p) => p.state);
+    const ns = parts.map((p) => p.n);
+    const started = parts.filter((p) => p.t0);
+    const state = states.includes("fail") ? "fail"
+      : states.includes("run") ? "run"
+      : states.every((x) => x === "wait") ? "wait"
+      : states.includes("wait") ? "run"                  // (one done, the next not started yet)
+      : states.includes("warn") ? "warn" : "done";
+    const now_ = parts.find((p) => p.n === cur && p.t0) || started[started.length - 1];
+    return { n, ns, short, state, title: parts.length > 1 && short ? short : now_ ? now_.title : parts[0].title,
+             t0: started.length ? started[0].t0 : null,
+             t1: state === "done" || state === "warn" || state === "fail" ? Math.max(...started.map((p) => p.t1 || 0)) || null : null,
+             notes: parts.flatMap((p) => p.notes) };
+  });
+}
+
+function drawSteps(s, steps, view, running) {
   const list = $("steps");
-  list.replaceChildren(...s.steps.map((st) => {
+  list.replaceChildren(...steps.map((st) => {
     const t = st.t0 ? clock((st.t1 || now()) - st.t0) : "";
     const icon = st.state === "run" ? "" : ICON[st.state] || "";
     return h("li", {},
       h("button", {
         class: `step step--${st.state}${view && view.n === st.n ? " is-viewed" : ""}`,
         disabled: st.state === "wait",
-        "aria-current": st.n === s.cur ? "step" : null,
-        onclick: () => { viewed = st.n === s.cur ? null : st.n; render(); },
+        "aria-current": st === running ? "step" : null,
+        onclick: () => { viewed = st === running ? null : st.n; render(); },
       }, h("span", { class: "dot", html: icon }), h("span", { class: "step__title", title: st.title }, st.short || st.title),
          h("span", { class: "step__time" }, st.state === "run" ? t : st.t1 ? t : "")));
   }));
-  const done = s.steps.filter((x) => ["done", "warn"].includes(x.state)).length;
-  const total = s.steps.length || 1;
+  const done = steps.filter((x) => ["done", "warn"].includes(x.state)).length;
+  const total = steps.length || 1;
   $("meter").style.width = `${s.phase === "starting" ? 100 : Math.round(100 * done / total)}%`;
 }
 
-function drawHead(s, view, running) {
-  const idx = view ? s.steps.indexOf(view) + 1 : 0;
+function drawHead(s, steps, view, running) {
+  const idx = view ? steps.indexOf(view) + 1 : 0;
   const titles = {
     starting: ["All set", "Starting Mantissa"],
     failed: ["Setting Mantissa up", "The setup stopped"],
@@ -121,8 +148,8 @@ function drawHead(s, view, running) {
     nothing: ["Setting Mantissa up", "Nothing was downloaded"],
   };
   let [kicker, title] = titles[s.phase] || ["Setting Mantissa up", view ? view.title : "Starting…"];
-  if (viewed != null && view) [kicker, title] = [`Step ${idx} of ${s.steps.length}`, view.title];
-  else if (s.phase === "setup" && view) kicker = `Step ${idx} of ${s.steps.length}`;
+  if (viewed != null && view) [kicker, title] = [`Step ${idx} of ${steps.length}`, view.title];
+  else if (s.phase === "setup" && view) kicker = `Step ${idx} of ${steps.length}`;
   $("kicker").textContent = kicker;
   $("title").textContent = title;
   $("back").hidden = viewed == null;
@@ -177,13 +204,18 @@ function drawAsk(s) {
   shownQ = q.id;
   pick = q.default || 0;
   box.className = `card ask ask--${q.kind}`;
-  const kicker = { fail: "What went wrong", nothing: "Nothing to start yet", choose: "Your choice", folder: "Your choice" }[q.kind] || "Question";
+  const kicker = { fail: "What went wrong", nothing: "Nothing to start yet", choose: "Your choice", folder: "Your choice",
+                   choices: "Your choices" }[q.kind] || "Question";
   const kids = [h("div", { class: "ask__kicker" }, kicker), h("h2", { class: "ask__title" }, cap(q.question))];
   for (const t of q.intro || []) if (t) kids.push(h("p", { class: "ask__text" }, cap(t)));
   kids.push(...(q.context || []).map((p) => h("p", { class: "ask__text" }, cap(p.text))));
   if (q.facts) kids.push(h("dl", { class: "facts" }, q.facts.flatMap((f) => [h("dt", {}, f.name), h("dd", {}, cap(f.value))])));
   let actions;
-  if (q.kind === "folder") {
+  if (q.kind === "choices") {
+    kids.push(...choicesForm(q));
+    actions = [h("span", { class: "grow total", id: "total" }),
+               h("button", { class: "btn btn--pri", id: "go", onclick: () => answer(q, { ...form }) }, "Install")];
+  } else if (q.kind === "folder") {
     kids.push(folderField(q));
     actions = [h("span", { class: "grow" }),
                h("button", { class: "btn btn--pri", id: "go", onclick: () => answer(q, $("folder").value) }, "Continue")];
@@ -206,7 +238,8 @@ function drawAsk(s) {
   kids.push(h("div", { class: "ask__actions" }, actions));
   box.replaceChildren(...kids);
   if (q.kind === "folder") showFolder(q.info);
-  const first = box.querySelector(q.kind === "choose" ? ".opt.is-on" : q.kind === "folder" ? "#go" : ".btn--pri");
+  if (q.kind === "choices") drawChoices(q);
+  const first = box.querySelector(q.kind === "choose" ? ".opt.is-on" : q.kind === "folder" || q.kind === "choices" ? "#go" : ".btn--pri");
   if (first) first.focus({ preventScroll: true });
   $("body").scrollTop = 0;
 }
@@ -217,24 +250,174 @@ function folderField(q) {
   const input = h("input", { class: "field", id: "folder", type: "text", spellcheck: "false", autocomplete: "off",
                              value: q.path, "aria-label": "The models folder" });
   let timer = null;
-  input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => checkFolder(input.value), 250); });
-  input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); answer(q, input.value); } });
+  input.addEventListener("input", () => {
+    if (q.kind === "choices") form.folder = input.value;
+    clearTimeout(timer); timer = setTimeout(() => checkFolder(input.value), 250);
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); answer(q, q.kind === "choices" ? { ...form } : input.value); }
+  });
   const row = h("div", { class: "folder" }, input);
   if (q.can_pick) {
     row.append(h("button", { class: "btn", onclick: async (e) => {
       e.currentTarget.disabled = true;
       try {
         const r = await api("/api/pick-folder", { start: input.value });
-        if (r.path) { input.value = r.path; checkFolder(r.path); }
+        if (r.path) { input.value = r.path; if (q.kind === "choices") form.folder = r.path; checkFolder(r.path); }
       } finally { e.currentTarget.disabled = false; }
     } }, "Browse…"));
   }
   return h("div", {}, row, h("p", { class: "folder__info", id: "folder-info" }),
-           h("p", { class: "ask__outro" }, `The model goes into its own folder inside it: ${q.sub}`));
+           q.kind === "choices" ? null : h("p", { class: "ask__outro" }, `The model goes into its own folder inside it: ${q.sub}`));
+}
+
+// ------------------------------------------------------------------------------------------------ the choices
+/** Every choice on one card (the model, its quant, the context, the folder, the drafter measured or not), set to
+    what fits this PC; Install sends them all.  Nothing is asked after it. */
+let form = {};
+
+const chosenModel = (q) => q.models[form.model];
+const chosenQuant = (q) => chosenModel(q).quants[form.quant];
+
+function choicesForm(q) {
+  const m = q.models[q.model];
+  form = { model: q.model, quant: m.quant, context: m.context, folder: q.path, measure: true, have: "" };
+  bad.folder = bad.have = false;
+  const row = (label, id, ...kids) => h("div", { class: "row", id }, h("div", { class: "row__label" }, label),
+                                        h("div", { class: "row__ctl" }, ...kids));
+  return [h("div", { class: "rows" },
+    row("Model", "row-model", h("div", { class: "seg seg--wide", id: "models", role: "radiogroup", "aria-label": "Model" }),
+        h("p", { class: "row__about", id: "model-about" })),
+    row("Quant", "row-quant", h("div", { class: "pick", id: "quant" }),
+        h("p", { class: "row__about", id: "quant-about" })),
+    row("Context", "row-context", h("div", { class: "seg", id: "contexts", role: "radiogroup", "aria-label": "Context" }),
+        h("p", { class: "row__about", id: "context-about" })),
+    row("Folder", "row-folder", folderField(q)),
+    row("", "row-have", haveField()),
+    row("Speed test", "row-measure", h("label", { class: "tick" },
+          h("input", { type: "checkbox", id: "measure", checked: true,
+                        onchange: (e) => { form.measure = e.target.checked; } }),
+          h("span", {}, q.measure_label)),
+        h("p", { class: "row__about" }, q.measure_about)))];
+}
+
+/** The card after a change: what the model chosen offers (its quants, contexts), what it downloads. */
+function drawChoices(q) {
+  const m = chosenModel(q);
+  if (form.quant >= m.quants.length) form.quant = m.quant;
+  if (form.context >= m.contexts.length) form.context = m.context;
+  const qu = chosenQuant(q);
+  $("row-model").hidden = q.models.length < 2;
+  segs($("models"), q.models.map((x) => [x.label, x.note]), form.model, (i) => {
+    form.model = i; form.quant = q.models[i].quant; form.context = q.models[i].context; drawChoices(q);
+  });
+  $("model-about").textContent = m.about || "";
+  $("row-quant").hidden = m.quants.length < 2;
+  dropdown($("quant"), m.quants, form.quant, (i) => { form.quant = i; drawChoices(q); });
+  $("quant-about").textContent = qu.about || "";
+  segs($("contexts"), m.contexts.map((c) => [c.label, c.note]), form.context, (i) => { form.context = i; drawChoices(q); });
+  const memory = qu.memory ? qu.memory[form.context] : "";
+  const ctx = m.contexts[form.context];
+  $("context-about").textContent = [ctx.note ? cap(ctx.note) : "", memory ? cap(memory) : ""].filter(Boolean).join(". ") ||
+    "How much text the model sees at once: the chat, files, tool output.";
+  $("row-measure").hidden = !m.measure;
+  $("row-have").hidden = !!qu.on_pc;
+  if (qu.on_pc && form.have) { form.have = ""; bad.have = false; drawHave(); }
+  $("total").textContent = qu.on_pc ? "Already on this PC: nothing to download for the model"
+    : `About ${Math.round(qu.size_gb)} GB to download`;
+  checkFolder(form.folder);
+}
+
+/** A list to pick one from, drawn like the page (Windows' own menu of a <select> is white and blue): the one chosen
+    on a button, the others in a panel under it - the name, its size, "Recommended" on the one for this PC. */
+function dropdown(box, items, on, pick) {
+  const line = (x) => [h("span", { class: "pick__name" }, x.label),
+                       h("span", { class: "pick__size" }, `${x.size_gb.toFixed(1)} GB`),
+                       x.note ? h("span", { class: "opt__note" }, cap(x.note)) : null];
+  const close = () => { box.classList.remove("is-open"); btn.setAttribute("aria-expanded", "false"); };
+  const btn = h("button", { class: "pick__btn", type: "button", "aria-haspopup": "listbox", "aria-expanded": "false",
+                            onclick: () => {
+                              const open = !box.classList.contains("is-open");
+                              box.classList.toggle("is-open", open);
+                              btn.setAttribute("aria-expanded", String(open));
+                              if (open) (list.querySelector(".is-on") || list.firstChild).focus();
+                            } },
+                ...line(items[on]), h("span", { class: "pick__caret", "aria-hidden": "true" }));
+  const list = h("ul", { class: "pick__list", role: "listbox" }, items.map((x, i) => h("li", {
+    class: `pick__item${i === on ? " is-on" : ""}`, role: "option", "aria-selected": String(i === on), tabindex: "-1",
+    onclick: () => { close(); pick(i); },
+    onkeydown: (e) => {
+      const all = [...list.children], k = all.indexOf(e.currentTarget);
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault(); e.stopPropagation();
+        all[(k + (e.key === "ArrowDown" ? 1 : all.length - 1)) % all.length].focus();
+      } else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); close(); pick(k); }
+      else if (e.key === "Escape") { e.preventDefault(); close(); btn.focus(); }
+    },
+  }, ...line(x))));
+  box.replaceChildren(btn, list);
+}
+document.addEventListener("click", (e) => {
+  for (const b of document.querySelectorAll(".pick.is-open")) if (!b.contains(e.target)) b.classList.remove("is-open");
+});
+
+/** "I have it already": where the user's own copy of the model is (a folder, or the file) - looked at before
+    anything is downloaded.  Empty: the setup looks on this PC by itself. */
+function haveField() {
+  const input = h("input", { class: "field", id: "have", type: "text", spellcheck: "false", autocomplete: "off",
+                             placeholder: "The folder with the model's .gguf files", "aria-label": "Your copy of the model" });
+  let timer = null;
+  input.addEventListener("input", () => {
+    form.have = input.value.trim();
+    clearTimeout(timer); timer = setTimeout(checkHave, 250);
+  });
+  const browse = h("button", { class: "btn", onclick: async (e) => {
+    e.currentTarget.disabled = true;
+    try {
+      const r = await api("/api/pick-folder", { start: input.value || form.folder });
+      if (r.path) { input.value = r.path; form.have = r.path; checkHave(); }
+    } finally { e.currentTarget.disabled = false; }
+  } }, "Browse…");
+  const open = h("button", { class: "btn btn--quiet link", id: "have-open", onclick: () => {
+    $("have-box").hidden = false; open.hidden = true; input.focus();
+  } }, "I have it already, somewhere else");
+  return h("div", {}, open,
+           h("div", { id: "have-box", hidden: true },
+             h("div", { class: "folder" }, input, S && S.question && S.question.can_pick ? browse : null),
+             h("p", { class: "folder__info", id: "have-info" },
+               "Mantissa looks there first, and downloads only what is not there.")));
+}
+
+function drawHave() {
+  const input = $("have");
+  if (input) input.value = form.have;
+  if (!form.have) $("have-info").textContent = "Mantissa looks there first, and downloads only what is not there.";
+}
+
+async function checkHave() {
+  const el = $("have-info");
+  if (!form.have) { el.classList.remove("is-bad"); bad.have = false; gate(); drawHave(); return; }
+  try {
+    const r = await api(`/api/have?path=${encodeURIComponent(form.have)}`);
+    el.classList.toggle("is-bad", !r.exists);
+    el.textContent = r.exists ? "Mantissa looks there first, and downloads only what is not there."
+                              : "This folder is not on this PC.";
+    bad.have = !r.exists;
+    gate();
+  } catch (e) { /* typed on */ }
+}
+
+function segs(box, items, on, pick) {
+  box.replaceChildren(...items.map(([label, note], i) => h("button", {
+    class: `seg__btn${i === on ? " is-on" : ""}${note ? " is-rec" : ""}`, role: "radio", "aria-checked": String(i === on),
+    title: note ? cap(note) : null, onclick: () => pick(i),
+  }, label)));
 }
 
 async function checkFolder(path) {
-  try { showFolder(await api(`/api/folder?path=${encodeURIComponent(path)}`)); } catch (e) { /* typed on */ }
+  const q = S && S.question;
+  const more = q && q.kind === "choices" ? `&need=${chosenQuant(q).need_gb}&sub=${encodeURIComponent(chosenQuant(q).sub)}` : "";
+  try { showFolder(await api(`/api/folder?path=${encodeURIComponent(path)}${more}`)); } catch (e) { /* typed on */ }
 }
 
 function showFolder(info) {
@@ -242,9 +425,13 @@ function showFolder(info) {
   if (!el || !info) return;
   el.classList.toggle("is-bad", !!info.error);
   el.textContent = info.error || `${Math.round(info.free_gb)} GB free there · the model needs about ${Math.round(info.need_gb)} GB`;
-  const go = $("go");
-  if (go) go.disabled = !!info.error;
+  if (S && S.question && S.question.kind === "choices") el.textContent = info.error || `${Math.round(info.free_gb)} GB free there`;
+  bad.folder = !!info.error;
+  gate();
 }
+
+const bad = { folder: false, have: false };   // (what keeps Install or Continue off)
+function gate() { const go = $("go"); if (go) go.disabled = bad.folder || bad.have; }
 
 function cap(t) { t = String(t || "").trim(); return t.charAt(0).toUpperCase() + t.slice(1); }
 
@@ -276,11 +463,11 @@ async function answer(q, i) {
   if (!q || shownQ !== q.id) return;
   for (const b of $("ask").querySelectorAll("button")) b.disabled = true;
   try {
-    const value = q.kind === "choose" ? i : q.kind === "folder" ? i : valueOf(q, i);
+    const value = q.kind === "choose" || q.kind === "folder" || q.kind === "choices" ? i : valueOf(q, i);
     const r = await api("/api/answer", { id: q.id, value });
-    if (!r.ok && q.kind === "folder") {
+    if (!r.ok && (q.kind === "folder" || q.kind === "choices")) {
       for (const b of $("ask").querySelectorAll("button")) b.disabled = false;
-      checkFolder(value);
+      checkFolder(q.kind === "folder" ? value : value.folder);
     } else if (!r.ok) shownQ = null;
   } catch (e) {
     for (const b of $("ask").querySelectorAll("button")) b.disabled = false;

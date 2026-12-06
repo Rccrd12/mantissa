@@ -255,6 +255,51 @@ class TestPage(unittest.TestCase):
             r.end()
             self.assertEqual(r.result, want)
 
+    def test_every_choice_on_one_card(self):
+        """The choices' card: the models with their quants and contexts, the folder (checked for the quant chosen),
+        the speed test; Install sends them all, an answer the card does not offer is refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = {"question": "How should Mantissa be set up?", "intro": ["All set."], "model": 0, "path": tmp,
+                    "measure_label": "Measure", "measure_about": "10-40 minutes",
+                    "models": [{"id": "qwen", "label": "Qwen4", "note": "recommended", "about": "", "measure": True,
+                                "quants": [{"id": "q3", "label": "Q3", "size_gb": 1, "need_gb": 1, "sub": "Q-3",
+                                            "note": None, "about": "", "memory": ["a", "b"]},
+                                           {"id": "q4", "label": "Q4", "size_gb": 2, "need_gb": 1e9, "sub": "Q-4",
+                                            "note": None, "about": "", "memory": ["a", "b"]}],
+                                "quant": 0, "context": 1,
+                                "contexts": [{"value": 32768, "label": "32K"}, {"value": 65536, "label": "64K"}]},
+                               {"id": "ik2", "label": "Inkling", "note": None, "about": "", "measure": False,
+                                "quants": [{"id": "", "label": "Q4", "size_gb": 1, "need_gb": 1, "sub": "Ink",
+                                            "note": None, "about": "", "memory": None}],
+                                "quant": 0, "context": 0, "contexts": [{"value": 16384, "label": "16K"}]}]}
+
+            def body():
+                S.step(2, "your choices")
+                return S.UI.choices(spec)
+
+            r = Run(body)
+            q = r.state(lambda s: s["question"] is not None)["question"]
+            self.assertEqual((q["kind"], q["model"], q["path"], len(q["models"])), ("choices", 0, tmp, 2))
+            # the folder as the page checks it: for the quant chosen (the larger one does not fit)
+            self.assertEqual(call(r.url, path=f"/api/folder?path={tmp}&sub=Q-3", token=r.token)[1]["error"], "")
+            self.assertIn("free there", call(r.url, path=f"/api/folder?path={tmp}&sub=Q-4", token=r.token)[1]["error"])
+            post = lambda v: call(r.url, "POST", "/api/answer", {"id": q["id"], "value": v}, r.token)[0]  # noqa: E731
+            self.assertEqual(post({"model": 0, "quant": 1, "context": 0, "folder": tmp, "measure": True}), 409)
+            self.assertEqual(post({"model": 0, "quant": 5, "context": 0, "folder": tmp, "measure": True}), 409)
+            self.assertEqual(post({"model": 1, "quant": 0, "context": 1, "folder": tmp, "measure": True}), 409)
+            self.assertEqual(post("q3"), 409)
+            # the user's own copy of the model: a place on this PC, or refused
+            nowhere = str(Path(tmp) / "nowhere")
+            self.assertFalse(call(r.url, path=f"/api/have?path={nowhere}", token=r.token)[1]["exists"])
+            self.assertTrue(call(r.url, path=f"/api/have?path={tmp}", token=r.token)[1]["exists"])
+            self.assertEqual(post({"model": 1, "quant": 0, "context": 0, "folder": tmp, "have": nowhere}), 409)
+            self.assertEqual(post({"model": 1, "quant": 0, "context": 0, "folder": tmp, "measure": True,
+                                   "have": tmp}), 200)
+            r.end()
+            self.assertIsNone(r.error)
+            self.assertEqual(r.result, {"model": "ik2", "quant": "", "context": 16384, "folder": tmp,
+                                        "measure": False, "have": tmp})   # (Inkling has no speed test)
+
     def test_a_folder_without_room_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIn("free there", W.folder_info(tmp, 1e9)["error"])

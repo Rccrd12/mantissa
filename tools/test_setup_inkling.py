@@ -57,6 +57,83 @@ class Choice(unittest.TestCase):
             self.assertEqual(mantissa.choose_family(args(), {}, {"gpus": [GPU(86, 4.0)]}), "ik2")
             self.assertEqual(mantissa.choose_family(args(), {}, {"gpus": [GPU(75, 8.0)]}), "qwen")
 
+    def test_every_choice_on_one_card_in_the_window(self):
+        """Mantissa's window: one card - both models on an RTX 30 with 8 GB (Qwen4 first, its quant for this PC,
+        its contexts up to 1M with their memory), Inkling alone on 4 GB, Qwen4 alone on an RTX 20; Install's answer
+        becomes --qwen-quant, --context, --models-dir, --download-model and --drafting."""
+        seen = {}
+
+        class UI:
+            in_window = True
+
+            def __init__(self, answer):
+                self.answer = answer
+
+            def choices(self, spec):
+                seen["spec"] = spec
+                return self.answer(spec)
+
+            def plan(self, steps):
+                seen["plan"] = steps
+
+        def card(gpu, answer):
+            seen.clear()
+            a = args(drafting=None)
+            with tempfile.TemporaryDirectory() as tmp, patch.object(mantissa.S, "UI", UI(answer)), \
+                    patch.object(mantissa, "IK2_EXE", Path(__file__)), patch.object(mantissa, "ok"), \
+                    patch.object(mantissa, "mem_gb", return_value=(32.0, 20.0)):
+                got = mantissa.window_choices(a, {}, {"gpus": [gpu]}, lambda fam: {})
+                seen["tmp"] = tmp
+            return got, a, seen.get("spec")
+
+        qwen = lambda s: {"model": "qwen", "quant": s["models"][0]["quants"][s["models"][0]["quant"]]["id"],  # noqa: E731
+                          "context": 65536, "folder": "D:/models", "measure": False}
+        got, a, spec = card(GPU(120, 8.0), qwen)
+        self.assertEqual([m["id"] for m in spec["models"]], ["qwen", "ik2"])
+        q = spec["models"][0]
+        self.assertEqual([c["label"] for c in q["contexts"]][-2:], ["512K", "1M"])
+        self.assertEqual(q["contexts"][q["context"]]["value"], 65536)               # (8 GB: 64K)
+        self.assertEqual(q["quants"][q["quant"]]["note"], "recommended for this PC")
+        self.assertTrue(all(len(x["memory"]) == len(q["contexts"]) for x in q["quants"]))
+        self.assertEqual((got, a.context, a.models_dir, a.download_model, a.drafting),
+                         ("qwen", 65536, "D:/models", True, "on"))
+        self.assertEqual(a.qwen_quant, q["quants"][q["quant"]]["id"])
+        self.assertNotIn(9, seen["plan"])                                           # (no speed test: no step 9)
+        got, a, spec = card(GPU(86, 4.0), lambda s: {"model": "ik2", "quant": "", "context": 32768,
+                                                     "folder": "D:/models", "measure": False})
+        self.assertEqual(([m["id"] for m in spec["models"]], got, a.qwen_quant), (["ik2"], "ik2", None))
+        got, a, spec = card(GPU(75, 8.0), qwen)
+        self.assertEqual([m["id"] for m in spec["models"]], ["qwen"])
+        # a 4 GB RTX 20: neither fits - the questions one by one (which say why)
+        self.assertEqual(card(GPU(75, 4.0), qwen)[0], None)
+
+    def test_the_users_own_copy_is_looked_at_first(self):
+        """"I have it already": the folder the user gave is looked at before anything is downloaded - Inkling's GGUF
+        there under any name; not there: said, and the search and the download go on as before."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mine = Path(tmp) / "mine" / "deep"
+            mine.mkdir(parents=True)
+            (mine / "renamed.gguf").write_bytes(b"x" * 10)
+            d = Path(tmp) / "models" / mantissa.INKLING_DIR
+            d.mkdir(parents=True)
+            whole = lambda p: Path(p).name == "renamed.gguf" or (Path(p) == d / mantissa.INKLING_FILE and p.exists())  # noqa: E731
+
+            def link(src, dest, size, may_copy):
+                shutil.copyfile(src, dest)
+                return "linked"
+            with patch.object(mantissa, "inkling_whole", whole), patch.object(mantissa.MI, "link_or_copy", link), \
+                    patch.object(mantissa, "step"), patch.object(mantissa, "ok"), \
+                    patch.object(mantissa, "warn") as warn, patch.object(mantissa, "offer_download") as offer:
+                got = mantissa.inkling_model_step(args(have_model=str(Path(tmp) / "mine")), d)
+                self.assertEqual(got, d / mantissa.INKLING_FILE)
+                offer.assert_not_called()
+                warn.assert_not_called()
+                (d / mantissa.INKLING_FILE).unlink()
+                offer.return_value = False
+                self.assertIsNone(mantissa.inkling_model_step(args(have_model=str(Path(tmp) / "models")), d))
+                self.assertIn("not in", warn.call_args[0][0])
+                offer.assert_called_once()
+
     def test_not_asked_without_its_engine(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(mantissa, "IK2_EXE", Path(tmp) / "none.exe"), \
                 patch.object(mantissa, "set_up_qwen", return_value="q") as q, \
