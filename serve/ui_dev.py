@@ -9,6 +9,8 @@ The app opens in a window of its own, as Mantissa for Windows does (Microsoft Ed
 START-UI-DEV.bat installs in .venv-ui); without pywebview or WebView2 the page opens in the browser.  Closing the window
 stops the server.  The page is http://127.0.0.1:8090/ (not 8095, Mantissa's own port, so both can run at once).
 The window keeps its settings and chats in .ui-dev-webview here, apart from Mantissa's.
+Started by Mantissa's own app (`Mantissa.exe --start START-UI-DEV.bat`, MANTISSA_APP=1) it only serves: the app's window
+shows the page, and closing it stops the server.
 The answers are the files in serve/fixtures/ui_demo/, one a message in turn, round and round: headings, lists, code, a
 table, a formula, a long reasoning, none at all.  Edit them, or add one, and start this again.
 The files in serve/web are read at every request: change one and reload the page (F5, or right-click > Reload).
@@ -109,6 +111,9 @@ def main(argv: list | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:1] == ["--serve"]:
         return serve(args[1:])
+    if os.environ.get("MANTISSA_APP") == "1":           # (Mantissa.exe --start START-UI-DEV.bat: its window shows the
+        args = [x for x in args if x != "--browser"]    # page and stops the server when closed; no window here)
+        return serve(with_port(args)[0])
     browser = "--browser" in args
     args = [x for x in args if x != "--browser"]
     args, port = with_port(args)

@@ -20,8 +20,8 @@ first test of the Windows installer).
 
 - **`START-UI-DEV.bat`** (`./ui-dev.sh`) opens the app with the mock engine, to work on how it looks and behaves while
   the GPU does something else: no model, no GPU, on port 8090 beside Mantissa's 8095. It opens in a window of its own
-  (WebView2 through pywebview, as Mantissa for Windows; `--browser`, or no WebView2: the browser), and closing it stops
-  the server. The answers are the files in `serve/fixtures/ui_demo/` in turn (headings, lists, code, a table, a formula,
+  (WebView2 through pywebview; `--browser`, or no WebView2: the browser), and closing it stops the server;
+  `Mantissa.exe --start START-UI-DEV.bat` shows it in Mantissa's own app window instead. The answers are the files in `serve/fixtures/ui_demo/` in turn (headings, lists, code, a table, a formula,
   a long reasoning, none at all); a change in `serve/web` shows at the next reload. It writes nothing outside its folder
   (its own `.venv-ui` and `.ui-dev-webview`, no config, no log).
 - **`--import-model`** takes files as well as folders, several at once (Lumo passes the files it found), recognises

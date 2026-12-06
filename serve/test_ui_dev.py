@@ -80,3 +80,15 @@ def test_window_then_closed_stops_the_server(monkeypatch, tmp_path):
 def test_no_pywebview_the_browser(monkeypatch):
     monkeypatch.setitem(sys.modules, "webview", None)   # (import webview: ImportError)
     assert ui_dev.window("http://127.0.0.1:1/") is False
+
+
+def test_started_by_the_app_it_only_serves(monkeypatch):
+    seen = {}
+    monkeypatch.setenv("MANTISSA_APP", "1")
+    for k in DEV_ENV:
+        monkeypatch.setenv(k, "x")
+    monkeypatch.setattr(ui_dev, "serve", lambda args: seen.setdefault("args", args) and 0)
+    monkeypatch.setattr(ui_dev, "window", lambda url: seen.setdefault("window", url))
+    monkeypatch.setattr(ui_dev.webbrowser, "open", lambda url: seen.setdefault("browser", url))
+    ui_dev.main(["--browser"])
+    assert seen == {"args": ["--port", "8090"]}
