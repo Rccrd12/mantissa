@@ -205,7 +205,7 @@ function drawAsk(s) {
   pick = q.default || 0;
   box.className = `card ask ask--${q.kind}`;
   const kicker = { fail: "What went wrong", nothing: "Nothing to start yet", choose: "Your choice", folder: "Your choice",
-                   choices: "Your choices" }[q.kind] || "Question";
+                   choices: "Your choices", locate: "Not found" }[q.kind] || "Question";
   const kids = [h("div", { class: "ask__kicker" }, kicker), h("h2", { class: "ask__title" }, cap(q.question))];
   for (const t of q.intro || []) if (t) kids.push(h("p", { class: "ask__text" }, cap(t)));
   kids.push(...(q.context || []).map((p) => h("p", { class: "ask__text" }, cap(p.text))));
@@ -215,6 +215,11 @@ function drawAsk(s) {
     kids.push(...choicesForm(q));
     actions = [h("span", { class: "grow total", id: "total" }),
                h("button", { class: "btn btn--pri", id: "go", onclick: () => answer(q, { ...form }) }, "Install")];
+  } else if (q.kind === "locate") {
+    kids.push(haveField(q));
+    actions = [h("button", { class: "btn", onclick: () => answer(q, "") }, q.options[0].label),
+               h("button", { class: "btn btn--pri", id: "go", disabled: true, onclick: () => answer(q, form.have) },
+                 "Use it from there")];
   } else if (q.kind === "folder") {
     kids.push(folderField(q));
     actions = [h("span", { class: "grow" }),
@@ -239,7 +244,9 @@ function drawAsk(s) {
   box.replaceChildren(...kids);
   if (q.kind === "folder") showFolder(q.info);
   if (q.kind === "choices") drawChoices(q);
-  const first = box.querySelector(q.kind === "choose" ? ".opt.is-on" : q.kind === "folder" || q.kind === "choices" ? "#go" : ".btn--pri");
+  if (q.kind === "locate") { form = { have: "" }; bad.have = true; bad.folder = false; }
+  const first = box.querySelector(q.kind === "choose" ? ".opt.is-on" : q.kind === "folder" || q.kind === "choices" ? "#go"
+    : q.kind === "locate" ? "#have" : ".btn--pri");
   if (first) first.focus({ preventScroll: true });
   $("body").scrollTop = 0;
 }
@@ -260,11 +267,12 @@ function folderField(q) {
   const row = h("div", { class: "folder" }, input);
   if (q.can_pick) {
     row.append(h("button", { class: "btn", onclick: async (e) => {
-      e.currentTarget.disabled = true;
+      const b = e.currentTarget;
+    b.disabled = true;
       try {
         const r = await api("/api/pick-folder", { start: input.value });
         if (r.path) { input.value = r.path; if (q.kind === "choices") form.folder = r.path; checkFolder(r.path); }
-      } finally { e.currentTarget.disabled = false; }
+      } finally { b.disabled = false; }
     } }, "Browse…"));
   }
   return h("div", {}, row, h("p", { class: "folder__info", id: "folder-info" }),
@@ -281,7 +289,7 @@ const chosenQuant = (q) => chosenModel(q).quants[form.quant];
 
 function choicesForm(q) {
   const m = q.models[q.model];
-  form = { model: q.model, quant: m.quant, context: m.context, folder: q.path, measure: true, have: "" };
+  form = { model: q.model, quant: m.quant, context: m.context, folder: q.path, measure: true };
   bad.folder = bad.have = false;
   const row = (label, id, ...kids) => h("div", { class: "row", id }, h("div", { class: "row__label" }, label),
                                         h("div", { class: "row__ctl" }, ...kids));
@@ -293,7 +301,6 @@ function choicesForm(q) {
     row("Context", "row-context", h("div", { class: "seg", id: "contexts", role: "radiogroup", "aria-label": "Context" }),
         h("p", { class: "row__about", id: "context-about" })),
     row("Folder", "row-folder", folderField(q)),
-    row("", "row-have", haveField()),
     row("Speed test", "row-measure", h("label", { class: "tick" },
           h("input", { type: "checkbox", id: "measure", checked: true,
                         onchange: (e) => { form.measure = e.target.checked; } }),
@@ -321,8 +328,6 @@ function drawChoices(q) {
   $("context-about").textContent = [ctx.note ? cap(ctx.note) : "", memory ? cap(memory) : ""].filter(Boolean).join(". ") ||
     "How much text the model sees at once: the chat, files, tool output.";
   $("row-measure").hidden = !m.measure;
-  $("row-have").hidden = !!qu.on_pc;
-  if (qu.on_pc && form.have) { form.have = ""; bad.have = false; drawHave(); }
   $("total").textContent = qu.on_pc ? "Already on this PC: nothing to download for the model"
     : `About ${Math.round(qu.size_gb)} GB to download`;
   checkFolder(form.folder);
@@ -361,47 +366,37 @@ document.addEventListener("click", (e) => {
   for (const b of document.querySelectorAll(".pick.is-open")) if (!b.contains(e.target)) b.classList.remove("is-open");
 });
 
-/** "I have it already": where the user's own copy of the model is (a folder, or the file) - looked at before
-    anything is downloaded.  Empty: the setup looks on this PC by itself. */
-function haveField() {
+/** The model not found: where the user has it (a folder, or the file) - typed or picked with Browse. */
+function haveField(q) {
   const input = h("input", { class: "field", id: "have", type: "text", spellcheck: "false", autocomplete: "off",
-                             placeholder: "The folder with the model's .gguf files", "aria-label": "Your copy of the model" });
+                             placeholder: "The folder with the model's .gguf files", "aria-label": "Where the model is" });
   let timer = null;
   input.addEventListener("input", () => {
     form.have = input.value.trim();
     clearTimeout(timer); timer = setTimeout(checkHave, 250);
   });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !bad.have) { e.preventDefault(); answer(q, form.have); }
+  });
   const browse = h("button", { class: "btn", onclick: async (e) => {
-    e.currentTarget.disabled = true;
+    const b = e.currentTarget;
+    b.disabled = true;
     try {
-      const r = await api("/api/pick-folder", { start: input.value || form.folder });
+      const r = await api("/api/pick-folder", { start: input.value });
       if (r.path) { input.value = r.path; form.have = r.path; checkHave(); }
-    } finally { e.currentTarget.disabled = false; }
+    } finally { b.disabled = false; }
   } }, "Browse…");
-  const open = h("button", { class: "btn btn--quiet link", id: "have-open", onclick: () => {
-    $("have-box").hidden = false; open.hidden = true; input.focus();
-  } }, "I have it already, somewhere else");
-  return h("div", {}, open,
-           h("div", { id: "have-box", hidden: true },
-             h("div", { class: "folder" }, input, S && S.question && S.question.can_pick ? browse : null),
-             h("p", { class: "folder__info", id: "have-info" },
-               "Mantissa looks there first, and downloads only what is not there.")));
-}
-
-function drawHave() {
-  const input = $("have");
-  if (input) input.value = form.have;
-  if (!form.have) $("have-info").textContent = "Mantissa looks there first, and downloads only what is not there.";
+  return h("div", {}, h("div", { class: "folder" }, input, q.can_pick ? browse : null),
+           h("p", { class: "folder__info", id: "have-info" }));
 }
 
 async function checkHave() {
   const el = $("have-info");
-  if (!form.have) { el.classList.remove("is-bad"); bad.have = false; gate(); drawHave(); return; }
+  if (!form.have) { el.textContent = ""; bad.have = true; gate(); return; }
   try {
     const r = await api(`/api/have?path=${encodeURIComponent(form.have)}`);
     el.classList.toggle("is-bad", !r.exists);
-    el.textContent = r.exists ? "Mantissa looks there first, and downloads only what is not there."
-                              : "This folder is not on this PC.";
+    el.textContent = r.exists ? "" : "This folder is not on this PC.";
     bad.have = !r.exists;
     gate();
   } catch (e) { /* typed on */ }
@@ -463,7 +458,7 @@ async function answer(q, i) {
   if (!q || shownQ !== q.id) return;
   for (const b of $("ask").querySelectorAll("button")) b.disabled = true;
   try {
-    const value = q.kind === "choose" || q.kind === "folder" || q.kind === "choices" ? i : valueOf(q, i);
+    const value = ["choose", "folder", "choices", "locate"].includes(q.kind) ? i : valueOf(q, i);
     const r = await api("/api/answer", { id: q.id, value });
     if (!r.ok && (q.kind === "folder" || q.kind === "choices")) {
       for (const b of $("ask").querySelectorAll("button")) b.disabled = false;

@@ -288,17 +288,36 @@ class TestPage(unittest.TestCase):
             self.assertEqual(post({"model": 0, "quant": 5, "context": 0, "folder": tmp, "measure": True}), 409)
             self.assertEqual(post({"model": 1, "quant": 0, "context": 1, "folder": tmp, "measure": True}), 409)
             self.assertEqual(post("q3"), 409)
-            # the user's own copy of the model: a place on this PC, or refused
-            nowhere = str(Path(tmp) / "nowhere")
-            self.assertFalse(call(r.url, path=f"/api/have?path={nowhere}", token=r.token)[1]["exists"])
-            self.assertTrue(call(r.url, path=f"/api/have?path={tmp}", token=r.token)[1]["exists"])
-            self.assertEqual(post({"model": 1, "quant": 0, "context": 0, "folder": tmp, "have": nowhere}), 409)
-            self.assertEqual(post({"model": 1, "quant": 0, "context": 0, "folder": tmp, "measure": True,
-                                   "have": tmp}), 200)
+            self.assertEqual(post({"model": 1, "quant": 0, "context": 0, "folder": tmp, "measure": True}), 200)
             r.end()
             self.assertIsNone(r.error)
             self.assertEqual(r.result, {"model": "ik2", "quant": "", "context": 16384, "folder": tmp,
-                                        "measure": False, "have": tmp})   # (Inkling has no speed test)
+                                        "measure": False})        # (Inkling has no speed test)
+
+    def test_not_found_the_user_shows_where_it_is(self):
+        """The model not found: a place on this PC where the user has it (checked as it is typed), or "" for the
+        download - anything else refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            def body():
+                S.step(5, "the model")
+                one = S.UI.locate("The model is not on this PC", ["Show where it is."], "Download it (29 GB)")
+                two = S.UI.locate("The model is not on this PC", ["It is not there."], "Download it (29 GB)")
+                return one, two
+
+            r = Run(body)
+            q = r.state(lambda s: s["question"] is not None)["question"]
+            self.assertEqual((q["kind"], [o["label"] for o in q["options"]]), ("locate", ["Download it (29 GB)"]))
+            nowhere = str(Path(tmp) / "nowhere")
+            self.assertFalse(call(r.url, path=f"/api/have?path={nowhere}", token=r.token)[1]["exists"])
+            post = lambda v: call(r.url, "POST", "/api/answer", {"id": q["id"], "value": v}, r.token)[0]  # noqa: E731
+            self.assertEqual(post(nowhere), 409)
+            self.assertEqual(post("relative"), 409)
+            self.assertEqual(post(tmp), 200)
+            q = r.state(lambda s: s["question"] is not None and s["question"]["id"] != q["id"])["question"]
+            self.assertEqual(post(""), 200)
+            r.end()
+            self.assertIsNone(r.error)
+            self.assertEqual(r.result, (tmp, None))
 
     def test_a_folder_without_room_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

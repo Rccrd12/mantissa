@@ -107,32 +107,36 @@ class Choice(unittest.TestCase):
         # a 4 GB RTX 20: neither fits - the questions one by one (which say why)
         self.assertEqual(card(GPU(75, 4.0), qwen)[0], None)
 
-    def test_the_users_own_copy_is_looked_at_first(self):
-        """"I have it already": the folder the user gave is looked at before anything is downloaded - Inkling's GGUF
-        there under any name; not there: said, and the search and the download go on as before."""
+    def test_not_found_the_user_shows_where_it_is(self):
+        """Mantissa's window, the model not found: the user shows a folder - not there, asked again; there (Inkling's
+        GGUF under any name, folders deep), it is put in place and nothing is downloaded."""
         with tempfile.TemporaryDirectory() as tmp:
             mine = Path(tmp) / "mine" / "deep"
             mine.mkdir(parents=True)
             (mine / "renamed.gguf").write_bytes(b"x" * 10)
             d = Path(tmp) / "models" / mantissa.INKLING_DIR
             d.mkdir(parents=True)
-            whole = lambda p: Path(p).name == "renamed.gguf" or (Path(p) == d / mantissa.INKLING_FILE and p.exists())  # noqa: E731
+            gguf = d / mantissa.INKLING_FILE
+            whole = lambda p: Path(p).name == "renamed.gguf" or (Path(p) == gguf and gguf.exists())  # noqa: E731
+            asked = []
+
+            class UI:
+                in_window = True
+
+                def locate(self, question, intro, download):
+                    asked.append(intro[0])
+                    return [str(Path(tmp) / "models"), str(Path(tmp) / "mine")][len(asked) - 1]
 
             def link(src, dest, size, may_copy):
                 shutil.copyfile(src, dest)
                 return "linked"
             with patch.object(mantissa, "inkling_whole", whole), patch.object(mantissa.MI, "link_or_copy", link), \
-                    patch.object(mantissa, "step"), patch.object(mantissa, "ok"), \
-                    patch.object(mantissa, "warn") as warn, patch.object(mantissa, "offer_download") as offer:
-                got = mantissa.inkling_model_step(args(have_model=str(Path(tmp) / "mine")), d)
-                self.assertEqual(got, d / mantissa.INKLING_FILE)
-                offer.assert_not_called()
-                warn.assert_not_called()
-                (d / mantissa.INKLING_FILE).unlink()
-                offer.return_value = False
-                self.assertIsNone(mantissa.inkling_model_step(args(have_model=str(Path(tmp) / "models")), d))
-                self.assertIn("not in", warn.call_args[0][0])
-                offer.assert_called_once()
+                    patch.object(mantissa.S, "UI", UI()), patch.object(mantissa, "step"), \
+                    patch.object(mantissa, "ok"), patch.object(mantissa, "offer_download") as offer:
+                self.assertEqual(mantissa.inkling_model_step(args(), d), gguf)
+            offer.assert_not_called()
+            self.assertEqual(len(asked), 2)
+            self.assertIn("It is not in", asked[1])
 
     def test_not_asked_without_its_engine(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(mantissa, "IK2_EXE", Path(tmp) / "none.exe"), \

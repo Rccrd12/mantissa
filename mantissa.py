@@ -2292,7 +2292,6 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
             S.UI.plan(QWEN_STEPS_NO_9)
     a.context = got["context"]
     a.models_dir = got["folder"]
-    a.have_model = got.get("have") or None
     a.download_model = True
     return got["model"]
 
@@ -2348,21 +2347,35 @@ def inkling_whole(p: Path) -> bool:
     return p.is_file() and MI.whole_gguf(p, "inkling2", 10 * 10**9) is None
 
 
+def inkling_in(folder: Path) -> Path | None:
+    """Inkling 2 Mini's GGUF in a folder the user showed (any name, a minute at most), or None."""
+    hits = MI.scan([folder], lambda name, size: name.lower().endswith(".gguf"), budget=60, away=())
+    return next((p for p, _ in sorted(hits, key=lambda x: -x[1]) if inkling_whole(p)), None)
+
+
+def inkling_place(a, src: Path | None, gguf: Path) -> bool:
+    """Inkling's GGUF found at src put in place (linked, or copied after a yes): whether it is there now."""
+    if src is None:
+        return False
+    if src != gguf:
+        size = src.stat().st_size
+        done = MI.link_or_copy(src, gguf, size, False)
+        if done is None and ask(f"  {INKLING_FILE} is in {src.parent}, on another drive: copy it "
+                                f"({size / 1e9:.1f} GB, faster than the download; the original stays)? (y/n)",
+                                ["y", "n"], "y", a.yes) == "y":
+            done = MI.link_or_copy(src, gguf, size, True)
+        if done is not None:
+            ok(f"{INKLING_FILE}: found in {src.parent} - {done}, not downloaded")
+    return inkling_whole(gguf)
+
+
 def inkling_model_step(a, d: Path) -> Path | None:
     """Step 5: <d>/Inkling-2-Mini-UD-Q4_K_XL.gguf - already there, found on this PC (Hugging Face's and LM Studio's
     folders, then every drive by its name: linked into place, or copied after a yes), else downloaded after a yes."""
     step(5, f"the model ({INKLING_SHOWN})")
     gguf = d / INKLING_FILE
-    have = have_root(a)
-    if not inkling_whole(gguf) and have is not None:     # (where the user said it is: any name)
-        hits = MI.scan([have], lambda name, size: name.lower().endswith(".gguf"), budget=60, away=())
-        src = next((p for p, _ in sorted(hits, key=lambda x: -x[1]) if inkling_whole(p)), None)
-        if src is None:
-            warn(f"The model is not in {have}")
-    else:
-        src = None
-    if not inkling_whole(gguf) and (src is not None or not getattr(a, "no_search", False)):
-        src = src or next((p for p in MI.elsewhere(INKLING_FILE, INKLING_REPO) if inkling_whole(p)), None)
+    if not inkling_whole(gguf) and not getattr(a, "no_search", False):
+        src = next((p for p in MI.elsewhere(INKLING_FILE, INKLING_REPO) if inkling_whole(p)), None)
         if src is None:
             say("  Looking for the model on this PC ...")
 
@@ -2374,16 +2387,11 @@ def inkling_model_step(a, d: Path) -> Path | None:
             S.progress(None)
             src = found.get(INKLING_FILE)
         if src is not None and Path(src) != gguf:
-            size = Path(src).stat().st_size
-            done = MI.link_or_copy(Path(src), gguf, size, False)
-            if done is None and ask(f"  {INKLING_FILE} is in {Path(src).parent}, on another drive: copy it "
-                                    f"({size / 1e9:.1f} GB, faster than the download; the original stays)? (y/n)",
-                                    ["y", "n"], "y", a.yes) == "y":
-                done = MI.link_or_copy(Path(src), gguf, size, True)
-            if done is not None:
-                ok(f"{INKLING_FILE}: found in {Path(src).parent} - {done}, not downloaded")
+            inkling_place(a, Path(src), gguf)
         elif src is None:
             say("  Not found on this PC.")
+    if not inkling_whole(gguf) and in_window() and getattr(S.UI, "locate", None):
+        window_not_found(INKLING_SHOWN, INKLING_GB, lambda root: inkling_place(a, inkling_in(root), gguf))
     if not inkling_whole(gguf):
         if not offer_download(a, f"{INKLING_SHOWN} ({INKLING_GB:.0f} GB)", d, [gguf], inkling_form()):
             return None
@@ -2575,25 +2583,17 @@ def inkling_on_pc(models: Path) -> bool:
     return any(inkling_whole(p) for p in [models / INKLING_DIR / INKLING_FILE] + MI.elsewhere(INKLING_FILE, INKLING_REPO))
 
 
-def have_root(a) -> Path | None:
-    """Where the user said the model is (the choices' card: "I have it elsewhere"), searched before anything else."""
-    have = getattr(a, "have_model", None)
-    if not have:
-        return None
-    p = Path(have).expanduser()
-    return p.parent if p.is_file() else p
-
-
-def find_on_pc(a, wanted: list) -> None:
+def find_on_pc(a, wanted: list, only: Path | None = None) -> None:
     """The model's files not in place yet that this PC already has - another app's download (Hugging Face's cache,
     LM Studio, Unsloth Studio), a copy in Downloads or any other folder: looked for as Lumo looks for them
     (mantissa_import.search: those apps' folders, then every drive by the file's name or its exact size, Windows' and
     programs' folders left out, at most 5 minutes), checked (the published size, then the sha256) and used where they
     are - hard-linked into place (the same drive: one copy on the disk), else linked to, else copied after a yes.
     wanted: [(the file's place, its download's form m)].  A file of the same name that is another version is said, and
-    not used (the download fetches the published one).  --no-search: none of it."""
+    not used (the download fetches the published one).  --no-search: none of it.  only: that folder alone (where the
+    user said the model is)."""
     need = [(f, m) for f, m in wanted if file_incomplete(m, f)]
-    if getattr(a, "no_search", False) or not need:
+    if (getattr(a, "no_search", False) and only is None) or not need:
         return
     forms = {str(f): search_form(f, m) for f, m in need}
 
@@ -2619,18 +2619,16 @@ def find_on_pc(a, wanted: list) -> None:
 
     def looking(folders: int, where: Path):
         S.progress(f"looking on the drives: {folders:,} folders ({str(where)[:60]})")
-    if in_window():
+    if only is not None:
+        say(f"  Looking for the model in {only} ...")
+    elif in_window():
         say("  Looking for the model on this PC ...")
     else:
         say(f"  Looking for {'it' if len(need) == 1 else 'them'} on this PC first (Hugging Face's and LM Studio's "
             f"folders, then every drive; a few minutes at most - {ME} --no-search skips it) ...")
-    have = have_root(a)
     found, other = MI.search(list(forms.values()), verify, progress=looking, exclude=[f for f, _ in need],
-                             roots=[have] + MI.drives() if have else None)
+                             roots=None if only is None else [only], away=None if only is None else ())
     S.progress(None)
-    if have and not any(Path(os.path.abspath(p)).is_relative_to(os.path.abspath(have)) for p in found.values()):
-        warn(f"The model is not in {have}" + (": another version of it" if any(
-            Path(os.path.abspath(p)).is_relative_to(os.path.abspath(have)) for p, _, _ in other) else ""))
     for path, key, why in other:
         if forms[key]["loud"]:
             warn(f"{path}: not used - {why}; the published one is downloaded")
@@ -2649,7 +2647,23 @@ def find_on_pc(a, wanted: list) -> None:
         ok(f"{w['dest'].name}: found in {src.parent} - {done}" + (" it" if done == "linked to" else "") +
            ", not downloaded" + (" (one copy on the disk)" if done == "linked" else ""))
     if not found:
-        say("  Not found on this PC.")
+        say("  Not found on this PC." if only is None else f"  Not in {only}.")
+
+
+def window_not_found(what: str, gb: float, look) -> None:
+    """(Mantissa's window) the model was not found on this PC: download it, or the user shows where it is - a folder
+    (or the file) looked at with look(folder) -> True when the model is in place now; not there: asked again."""
+    intro = ("Mantissa looked in the usual places. If you downloaded it already, show where it is and Mantissa uses it "
+             "from there.")
+    while True:
+        where = S.UI.locate(f"{what} is not on this PC", [intro], f"Download it ({max(1, round(gb))} GB)")
+        if not where:
+            return
+        p = Path(where)
+        root = p.parent if p.is_file() else p
+        if look(root):
+            return
+        intro = f"It is not in {root}. Choose another folder, or download it."
 
 
 def qwen_same_file(sha: str, name: str) -> list:
@@ -2677,8 +2691,13 @@ def qwen_model_step(a, d: Path, quant: str = QWEN4, models: Path | None = None, 
             link_published(f, m["files"][f.name], m["sha256"][f.name],
                            [p for n in qwen_same_file(m["sha256"][f.name], f.name) for p in qwen_places(models, n)])
     v = None if getattr(a, "no_vision", False) else qwen_vision_model(quant)   # (its vision tower too: one search)
-    find_on_pc(a, [(f, m) for f in files] + ([(d / "vision" / n, v) for n in v["files"]] if v else []))
+    wanted = [(f, m) for f in files] + ([(d / "vision" / n, v) for n in v["files"]] if v else [])
+    find_on_pc(a, wanted)
     missing = [f for f in files if file_incomplete(m, f)]
+    if missing and in_window() and getattr(S.UI, "locate", None):
+        window_not_found("The model", float(m["download_gb"]) + extra_gb,
+                         lambda root: (find_on_pc(a, wanted, root), not any(file_incomplete(m, f) for f in files))[1])
+        missing = [f for f in files if file_incomplete(m, f)]
     if missing and not offer_download(a, Q.shown("qwen", quant, m["download_gb"]), d, files, m, extra_gb):
         return None
     for f in files:                                    # (a file that was already there: checked once, then remembered)

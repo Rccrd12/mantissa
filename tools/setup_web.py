@@ -155,6 +155,15 @@ class WindowBridge(Bridge):
         self._note("answer", "  Your choices: " + " · ".join(f"{k}: {v}" for k, v in got.items()))
         return got
 
+    def locate(self, question: str, intro: list, download: str):
+        """The model not found on this PC: where the user has it (a folder or the file, on this PC), or None for
+        `download` (the button that downloads it)."""
+        if not self._here():
+            return None
+        where = self._wait("locate", question.strip(), list(intro), download)
+        self._note("answer", f"  {question.strip()} -> {where or download}")
+        return where or None
+
     def folder(self, question: str, intro: list, default, need_gb: float, sub: str = ""):
         """Where the models go: the path typed or picked on the page (checked there: writable, room for the model)."""
         if not self._here():
@@ -332,6 +341,12 @@ class Board:
                               if k in spec})
         self.question["can_pick"] = os.name == "nt"
 
+    def ev_locate(self, question: str, intro: list, download: str, fut: Future) -> None:
+        """Where the model is, typed or picked (Browse...), or `download`: "" for it."""
+        self.ask_page("locate", fut, question, [" ".join(x.strip() for x in intro)], [(download, None, None)], [""], 0,
+                      [], [])
+        self.question["can_pick"] = os.name == "nt"
+
     def chosen(self, value) -> dict | None:
         """The choices' card's answer as the setup takes it, or None when it is not one the card offered."""
         q = self.question
@@ -342,12 +357,10 @@ class Board:
         except (KeyError, IndexError, TypeError, ValueError):
             return None
         info = folder_info(str(value.get("folder") or ""), float(qu["need_gb"]), qu["sub"])
-        have = str(value.get("have") or "").strip().strip('"')
-        if info["error"] or (have and not model_place(have)["exists"]):
+        if info["error"]:
             return None
         return {"model": m["id"], "quant": qu["id"], "context": int(ctx["value"]), "folder": info["path"],
-                "measure": bool(m.get("measure")) and bool(value.get("measure")),
-                "have": model_place(have)["path"] if have else ""}
+                "measure": bool(m.get("measure")) and bool(value.get("measure"))}
 
     def ev_folder(self, question: str, intro: list, default: str, need_gb: float, sub: str, fut: Future) -> None:
         """Where the models go: a path, typed or picked (Browse... : Windows' own folder dialog)."""
@@ -422,6 +435,12 @@ class Board:
                 value = self.chosen(value) if isinstance(value, dict) else None
                 if value is None:
                     return False
+            elif self.question and self.question["kind"] == "locate":
+                if value != "":
+                    place = model_place(value if isinstance(value, str) else "")
+                    if not place["exists"]:
+                        return False
+                    value = place["path"]
             elif self.question and self.question["kind"] == "folder":
                 q = self.question
                 info = folder_info(value if isinstance(value, str) else "", q["need_gb"], q["sub"])
@@ -902,6 +921,18 @@ def demo_body(fast: float = 1.0):
         nap(.05)
     S.progress(None)
     S.say("  Not found on this PC.")
+    intro = "Mantissa looked in the usual places. If you downloaded it already, show where it is and Mantissa uses it " \
+            "from there."
+    while True:
+        where = S.UI.locate("The model is not on this PC", [intro], "Download it (29 GB)")
+        if not where:
+            break
+        S.say(f"  Looking for the model in {where} ...")
+        nap(1.0)
+        if "qwen" in where.lower():
+            S.ok(f"the model: found in {where} - linked, not downloaded")
+            break
+        intro = f"It is not in {where}. Choose another folder, or download it."
     S.say("  Downloading the model ...")
     for i in range(0, 101, 2):
         left = max(1, (100 - i) // 20)
