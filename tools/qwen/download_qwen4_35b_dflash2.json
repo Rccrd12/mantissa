@@ -1,0 +1,20 @@
+{
+ "_": "DFlash 2, the block drafter of Qwen4-35B-A3B (RadixArk/Qwen4-35B-A3B-Dflash2): 5 layers that read the target's hidden states at layers 19/23/27/31/35 and draft 8 tokens at once; the engine's --dflash2 loads the folder (config.json and model.safetensors, 420 MiB on the GPU in Q8_0) in place of the MTP drafter, whose draft vocabulary it still reads from --mtp. The same files for every quant. \"revision\" is the commit both files were checked at; model.safetensors' sha256 is the Hugging Face API's LFS oid; config.json is not in LFS, so its sha256 was computed from the file at that revision (its git blob id, b2daeb1fd1a7ba4cd3949be7a999338747fe97ee, matches the API's).",
+ "name": "Qwen4-35B-A3B-Dflash2",
+ "model": "Qwen4-35B-A3B",
+ "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+ "revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+ "folder": "",
+ "license": "none declared on the model card (checked 2026-12-06; base model Qwen/Qwen4-35B-A3B, Apache License 2.0)",
+ "about": "DFlash 2 block drafter for Qwen4-35B-A3B: 5 layers, drafts 8 tokens at once",
+ "files": {
+  "config.json": [
+   2072,
+   "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"
+  ],
+  "model.safetensors": [
+   790326352,
+   "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"
+  ]
+ }
+}

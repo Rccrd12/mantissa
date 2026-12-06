@@ -29,7 +29,9 @@ takes 20-40 minutes plus the download:
    (`--repack` builds it again);
 7. **pictures**: compiles the image encoder (10-20 minutes, once) and fetches the vision tower (0.9 GB, shown and
    asked first); `--no-vision` skips it;
-8. writes `mantissa-<model>.json` and `run-mantissa-<model>.sh`, offers to measure whether the MTP drafter makes answers faster
+8. **Qwen4-35B-A3B's DFlash 2 drafter** (RadixArk/Qwen4-35B-A3B-Dflash2, 0.8 GB, shown and asked first, sha256-checked):
+   it drafts up to 8 tokens at once in place of the MTP drafter, on one GPU; `--no-dflash2` skips it;
+9. writes `mantissa-<model>.json` and `run-mantissa-<model>.sh`, offers to measure whether the drafter makes answers faster
    on this PC (10-40 minutes; `--drafting on|off` chooses without measuring), and starts the dashboard.
 
 > **The start takes a minute or two**: the engine reads the experts into RAM and warms its caches.
@@ -116,9 +118,10 @@ WantedBy=multi-user.target
 | `--models-dir DIR` | where downloaded models go, each in a folder named after it |
 | `--context N` | context length in tokens (default by the VRAM: 32768 up to 6 GB, 65536 for 8-12 GB, 131072 from 16 GB) |
 | `--gpu N` / `--gpus 0,1` | run on this one GPU, or split the layers across these GPUs (up to 16) |
-| `--vram-reserve-mib N` | the VRAM left free beside the expert cache (default 900 up to 6 GB, else 1200) |
+| `--vram-reserve-mib N` | the VRAM left free beside the expert cache (default 900 up to 6 GB, 700 for 8-14 GB, 1200 from 16 GB) |
 | `--env KEY=VALUE` | an engine setting kept in the config ([SETTINGS.md](SETTINGS.md)) |
 | `--no-vision` | text only: no image encoder |
+| `--no-dflash2` | Qwen4-35B-A3B: draft with the MTP drafter, not DFlash 2 (no 0.8 GB download) |
 | `--calibrate` | measure whether the MTP drafter decodes faster on this PC and keep the faster (`--drafting on\|off` chooses without measuring) |
 | `--port N`, `--host ADDR`, `--api-key KEY` | where the dashboard and the API listen (default `127.0.0.1:8080`), and the key they require |
 | `--nvcc PATH`, `--host-compiler g++-12`, `--llama-dir DIR` | the CUDA toolkit, the C++ compiler and the llama.cpp checkout to build with |

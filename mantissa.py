@@ -123,7 +123,11 @@ QWEN4_ARGS = ["--ple-io", "direct", "--ple-inflight", "256", "--experts-from-ggu
 #     and stops, pointing to Inkling 2 Mini;
 #   - up to 7 GiB (6 GB cards): a 32K context (its KV cache 4-bit and all in VRAM: ~0.2 GiB), 900 MiB of reserve
 #     (~160 experts more than 1200 on a card whose whole cache is ~600): 37.6 tok/s;
-#   - 8-14 GB: 64K, 1200 MiB: 44-45 tok/s on 8 GB;
+#   - 8-14 GB: 64K, 700 MiB: 44-45 tok/s on 8 GB
+#     with 1200 and the MTP drafter; with DFlash 2 and UD-IQ4_XS 700 took the cache from 1412 to 1720 experts and a
+#     code answer at temperature 1.0 from 76.3 to 81.4 tok/s, nvidia-smi showing >= 1262 MiB free while it decoded;
+#     at --max-context 131072 a 126K-token prompt left the same 1262 MiB free (the KV past --kv-resident streams
+#     from RAM, so the VRAM does not grow with the prompt): no longer reserve for a longer context;
 #   - 15 GB and more: 128K (4-bit, ~0.9 GiB: under 6% of the card) - the cache keeps most of the experts anyway.
 # --prefill auto (the largest chunk the cache can lend: 4096 on 8 GB) read an 8192-token prompt 27-31% faster than
 # chunks of 2048 on 8 GB, the same decode; above 14.5 GiB it is not measured, so 2048 stays there.
@@ -131,9 +135,18 @@ QWEN4_MIN_VRAM_GIB = 5.5
 QWEN4_RESERVE_MIB = 1200                           # (what every setup before the tiers wrote: kept only when hand-set)
 QWEN4_TIERS = (   # (up to this many GiB of VRAM, the default context, --vram-reserve-mib, --prefill)
     (7.0, 32768, 900, "auto"),
-    (14.5, 65536, 1200, "auto"),
+    (14.5, 65536, 700, "auto"),
     (float("inf"), 131072, 1200, "2048"),
 )
+# DFlash 2 (RadixArk/Qwen4-35B-A3B-Dflash2: a 5-layer block drafter that reads the target's hidden states at layers
+# 19/23/27/31/35 and drafts 8 tokens at once; the engine's --dflash2, in place of the MTP drafter, one GPU only).  Its
+# config.json and model.safetensors (pinned, sha256-checked: tools/qwen/download_qwen4_35b_dflash2.json) are the same
+# for every quant, so they live in one folder of the models folder.  Measured on the 8 GB laptop with UD-IQ4_XS on a
+# code prompt: 85-87 tok/s greedy against 62.6 with the MTP drafter (--spec 2), and 76-86 through the server at
+# temperature 1.0; on a short chat in prose (UD-Q4_K_S) about the same as the MTP drafter.  The windows go up to QWEN4_DFLASH2_SPEC tokens (its block; the engine cuts each one by cost).
+QWEN4_DFLASH2_DIR = "Qwen4-35B-A3B-Dflash2"
+QWEN4_DFLASH2_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_35b_dflash2.json"
+QWEN4_DFLASH2_SPEC = 8
 # unsloth's GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key, smallest first:
 # UD-Q4_K_S (QWEN4, the setup's own before the others) and the other Q3 and Q4 quants of the same model
 # (mantissa_quants.QWEN4_QUANTS), each in tools/qwen/download_qwen4_35b_<quant>.json.  All are served under the same
@@ -150,10 +163,14 @@ INKLING_DIR, INKLING_FILE, INKLING_MMPROJ = "Inkling-2-Mini", "Inkling-2-Mini-UD
 # UD-Q4_K_S, the one measured there (18 GiB of experts; the RAM left at 120K of context was ~0.1 GB)
 QWEN4_RAM_HEADROOM_GIB = 13.0
 # the experts a GPU caches in VRAM are not kept in RAM: the VRAM less the engine's own ~3.3 GiB (dense weights, KV,
-# buffers) and the tier's reserve for the desktop (qwen4_tier: 900 MiB up to 7 GiB of VRAM, 1200 above). The headroom above was measured
-# on an 8 GB GPU, so the recommendation credits only the cache beyond that GPU's (QWEN4_REF_VRAM_GIB)
+# buffers) and the tier's reserve for the desktop (qwen4_tier). The headroom above was measured on an 8 GB GPU with
+# 1200 MiB of reserve, so the recommendation credits only the cache beyond that GPU's then (QWEN4_REF_CACHE_GIB)
 QWEN4_ENGINE_VRAM_GIB = 3.3
 QWEN4_REF_VRAM_GIB = 8.0
+QWEN4_REF_CACHE_GIB = QWEN4_REF_VRAM_GIB - QWEN4_ENGINE_VRAM_GIB - 1200 / 1024
+# (the largest quant recommended on a card under QWEN4_IQ4_VRAM_GIB: recommended_qwen_quant)
+QWEN4_IQ4 = "qwen4-35b-iq4_xs"
+QWEN4_IQ4_VRAM_GIB = 10.0
 QWEN_SHOWN = Q.SHOWN["qwen"]
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
@@ -1482,7 +1499,11 @@ def keep_args(old: list, new: list, flags: tuple) -> list:
 
 
 def speed_calibration(cfg_path: Path, why: str = "") -> bool:
-    """The speed calibration: the MTP drafter or none, measured on this PC (qwen_draft_calibration)."""
+    """The speed calibration: the DFlash 2 drafter against the MTP drafter when the config has it
+    (qwen_dflash2_calibration), then - when the MTP drafter is the one kept - the MTP drafter or none
+    (qwen_draft_calibration), measured on this PC."""
+    if qwen_dflash2_calibration(cfg_path):
+        return True
     return bool(qwen_draft_calibration(cfg_path) is not None)
 
 
@@ -1501,6 +1522,16 @@ def drafting_choice(a, drafter: str, minutes: str) -> str:
     return {"m": "measure", "y": "on", "n": "off"}[r]
 
 
+def without_dflash2(args: list) -> list:
+    """args (in place) drafting with the MTP drafter instead of DFlash 2: no --dflash2, windows of 2 (--spec 2)."""
+    if "--dflash2" in args[:-1]:
+        i = args.index("--dflash2")
+        del args[i:i + 2]
+        if "--spec" in args[:-1]:
+            args[args.index("--spec") + 1] = "2"
+    return args
+
+
 def keep_drafting(cfg_path: Path, on: bool) -> None:
     """The user's choice instead of the speed calibration: the config drafts with its MTP drafter (on) or not, and
     installer.mtp_calibration records the choice - so a start does not measure by itself (--calibrate measures any
@@ -1513,11 +1544,13 @@ def keep_drafting(cfg_path: Path, on: bool) -> None:
     if "--mtp" not in args[:-1]:   # (the server needs the drafter loaded either way)
         args += ["--mtp", str(Path(args[args.index("--pack") + 1]) / "mtp")]
     if not on:
+        without_dflash2(args)
         args += ["--mtp-max-t", "1"]
     cfg.setdefault("installer", {})["mtp_calibration"] = {"date": time.strftime("%Y-%m-%d %H:%M"),
                                                            "skipped": "chosen", "kept": "mtp" if on else "none"}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
-    ok(f"speed calibration skipped: {'drafts with the MTP drafter' if on else 'decodes without drafting'}, as chosen")
+    drafter = "the DFlash 2 drafter" if "--dflash2" in args[:-1] else "the MTP drafter"
+    ok(f"speed calibration skipped: {'drafts with ' + drafter if on else 'decodes without drafting'}, as chosen")
 
 
 def server_command(cfg_path: Path, a) -> tuple:
@@ -2283,10 +2316,12 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
 
 def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int, models: Path, d: Path,
                       vision: dict | None = None, quant: str = QWEN4, ple: Path | None = None,
-                      kv_resident: int | None = None, kv: str = QWEN_KV, tier: dict | None = None) -> Path:
+                      kv_resident: int | None = None, kv: str = QWEN_KV, tier: dict | None = None,
+                      dflash2: Path | None = None) -> Path:
     """mantissa-qwen4-35b.json and its start script.  A setup again keeps what the config before says that this one does not ask: its engine settings,
     where the server listens and its key; the model's own sampling and thinking level every setup.  ple: the shard
-    that holds the n-gram table (unsloth's shard 2), else the GGUF itself."""
+    that holds the n-gram table (unsloth's shard 2), else the GGUF itself.  dflash2: the DFlash 2 drafter's folder -
+    it drafts in place of the MTP drafter, in windows of up to QWEN4_DFLASH2_SPEC tokens."""
     step(8, "the configuration and the start script")
     port = a.port or 8080
     cfg_path = ROOT / f"{Q.config_stem('qwen', quant)}.json"
@@ -2297,7 +2332,8 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # (the MTP drafter where it measures faster - qwen_draft_calibration), prompts in the tier's chunks, the expert cache
     # sized from the free VRAM, the table read unbuffered, the experts all in RAM when they fit; the KV cache as
     # qwen4_kv chose it: --kv-resident, the KV cells past QWEN4_KV_VRAM of the VRAM in pinned RAM; 4-bit, all in VRAM
-    args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(ple or gguf), "--spec", "2", "--prefill",
+    spec = str(QWEN4_DFLASH2_SPEC) if dflash2 else "2"
+    args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(ple or gguf), "--spec", spec, "--prefill",
             tier["prefill"], "--expert-cache", "auto", "--max-context", str(ctx), "--kv", kv] + QWEN4_ARGS + \
            ["--vram-reserve-mib", str(getattr(a, "vram_reserve_mib", None) if getattr(a, "vram_reserve_mib", None) is not None
                                         else tier["reserve_mib"])]
@@ -2310,6 +2346,8 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # (the engine's server needs the MTP drafter loaded - the setup always builds it; drafting off is --mtp-max-t 1)
     if (pack / "mtp" / "dense.txt").exists():
         args += ["--mtp", str(pack / "mtp")]
+    if dflash2:                                        # (the engine then loads it instead of the MTP drafter)
+        args += ["--dflash2", str(dflash2)]
     if vision:                                         # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
     # (--kv not kept: the setup picks it with the context - an INT8 kept past 20K on 8 GB would fill the VRAM)
@@ -2356,9 +2394,10 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     return cfg_path
 
 
-def qwen_decode_rate(cfg: dict, ids: list, extra: list, log) -> float | None:
+def qwen_decode_rate(cfg: dict, ids: list, extra: list, log, more: tuple = ()) -> float | None:
     """The config's engine through its server protocol, as the dashboard runs it (a layer split over several GPUs
-    works only there): a warm-up answer, then `ids` answered greedily, 192 tokens - its decode rate, or None."""
+    works only there): a warm-up answer, then `ids` (and each prompt of `more`, the same load) answered greedily, 192
+    tokens each - its decode rate over them all, or None."""
     sys.path.insert(0, str(ROOT))
     import serve.server as SV
     try:
@@ -2368,8 +2407,8 @@ def qwen_decode_rate(cfg: dict, ids: list, extra: list, log) -> float | None:
     except OSError:
         return None
 
-    def gen(n_new):
-        p.stdin.write(f"GEN {n_new} temperature=0 " + ",".join(map(str, ids)) + "\n")
+    def gen(n_new, prompt):
+        p.stdin.write(f"GEN {n_new} temperature=0 " + ",".join(map(str, prompt)) + "\n")
         p.stdin.flush()
         for line in p.stdout:
             if line.startswith("DONE") or line.startswith("ERR"):
@@ -2382,8 +2421,8 @@ def qwen_decode_rate(cfg: dict, ids: list, extra: list, log) -> float | None:
                 break
         else:
             return None
-        gen(32)                                          # (warm-up: the first answer after a start is slower)
-        f = gen(192)
+        gen(32, ids)                                     # (warm-up: the first answer after a start is slower)
+        done = [gen(192, prompt) for prompt in (ids, *more)]
         p.stdin.write("QUIT\n")
         p.stdin.flush()
         p.wait(timeout=120)
@@ -2391,7 +2430,44 @@ def qwen_decode_rate(cfg: dict, ids: list, extra: list, log) -> float | None:
         p.kill()
         return None
     # DONE <generated> <prompt> <prompt ms> <decode ms> ...
-    return int(f[1]) / float(f[4]) * 1000.0 if f[0] == "DONE" and len(f) > 4 and float(f[4]) > 0 else None
+    if not all(f[0] == "DONE" and len(f) > 4 for f in done):
+        return None
+    ms = sum(float(f[4]) for f in done)
+    return sum(int(f[1]) for f in done) / ms * 1000.0 if ms > 0 else None
+
+
+def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
+    """The DFlash 2 drafter against the MTP drafter on this PC: the same answers (a code question and one in prose,
+    BENCH_TOPICS' first two, greedy) decoded with each, the engine's own decode rate over both.  DFlash 2 is kept when
+    it is at least as fast; else the config drafts with the MTP drafter (--dflash2 dropped, windows of 2) and True is
+    not returned - the MTP calibration then decides between it and none.  None: the config has no DFlash 2 drafter,
+    or it could not be measured (the reason said; the config is left as it was)."""
+    cfg = read_json(cfg_path)
+    args = list(cfg.get("args") or [])
+    if "--dflash2" not in args[:-1]:
+        return None
+    sys.path.insert(0, str(ROOT / "tools"))
+    import strata_tokenizer as ST
+    tok = ST.Tokenizer.from_dir(Path(cfg["tokenizer"]))
+    prompts = [tok.encode("<|im_start|>user\n" + q + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                          parse_special=True) for q in BENCH_TOPICS[:2]]
+    say()
+    say("  Measuring the DFlash 2 drafter against the MTP drafter on this PC: two answers written with each (the model")
+    say("  loads twice, a few minutes) ...")
+    with open(ROOT / "mantissa-dflash2-calibration.log", "w", encoding="utf-8") as log:
+        df = qwen_decode_rate(dict(cfg, args=args), prompts[0], [], log, tuple(prompts[1:]))
+        mtp = qwen_decode_rate(dict(cfg, args=without_dflash2(list(args))), prompts[0], [], log, tuple(prompts[1:]))
+    if df is None or mtp is None:
+        warn("the DFlash 2 drafter could not be measured (mantissa-dflash2-calibration.log says why): the config "
+             "keeps it")
+        return None
+    use = df >= mtp
+    cfg["args"] = args if use else without_dflash2(args)
+    cfg.setdefault("installer", {})["dflash2_calibration"] = {"dflash2": df, "mtp": mtp, "date": time.strftime("%Y-%m-%d")}
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    ok(f"DFlash 2 drafter {'ON' if use else 'off (the MTP drafter drafts)'}: {df / mtp:.2f}x the MTP drafter's decode "
+       "on this PC")
+    return use
 
 
 def qwen_draft_calibration(cfg_path: Path) -> bool | None:
@@ -2401,6 +2477,8 @@ def qwen_draft_calibration(cfg_path: Path) -> bool | None:
     is not at least 3% faster.  True / False: drafting on / off; None: not measured (the reason said)."""
     cfg = read_json(cfg_path)
     args = cfg.get("args") or []
+    if "--dflash2" in args[:-1]:                       # (the DFlash 2 drafter drafts: --mtp-max-t does not turn it off)
+        return None
     pack = Path(args[args.index("--pack") + 1])
     mtp = pack / "mtp"
     if not (mtp / "dense.txt").exists():
@@ -2500,6 +2578,44 @@ def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path,
     return {"exe": str(VEXE), "mmproj": str(files[0]), "model": str(gguf), "gpu": True}
 
 
+def qwen_dflash2_model() -> dict | None:
+    """The DFlash 2 block drafter as offer_download's form (QWEN4_DFLASH2_MANIFEST), or None when it is not there."""
+    man = read_json(QWEN4_DFLASH2_MANIFEST)
+    if not man.get("files") or not man.get("repo") or not man.get("revision"):
+        return None
+    return {"about": man.get("about") or "the DFlash 2 block drafter of Qwen4-35B-A3B",
+            "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
+            "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
+            "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
+
+
+def qwen_dflash2_step(a, pc: dict, models: Path) -> Path | None:
+    """The DFlash 2 drafter's folder (<models folder>/QWEN4_DFLASH2_DIR: config.json and model.safetensors, the same
+    for every quant), downloaded after a yes like the model; None (said why) when it is skipped, on a layer split (the
+    engine drafts with it on one GPU only) or not downloaded - the MTP drafter then drafts."""
+    if getattr(a, "no_dflash2", False):
+        ok("DFlash 2 drafter: skipped (--no-dflash2): the MTP drafter drafts")
+        return None
+    if len(pc["gpus"]) > 1:
+        ok("DFlash 2 drafter: not on a layer split (it drafts on one GPU): the MTP drafter drafts")
+        return None
+    m = qwen_dflash2_model()
+    if m is None:
+        warn(f"{QWEN4_DFLASH2_MANIFEST} is missing: the MTP drafter drafts")
+        return None
+    dd = models / QWEN4_DFLASH2_DIR
+    files = [dd / n for n in m["files"]]
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the DFlash 2 drafter", dd, files, m):
+        warn(f"the DFlash 2 drafter was not downloaded: the MTP drafter drafts ({ME} --setup asks again)")
+        return None
+    for f in files:                                    # (offer_download checked the ones it fetched; these too)
+        if not sha256_checked(f, m["sha256"][f.name]):
+            f.unlink(missing_ok=True)
+            fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
+    ok(f"DFlash 2 drafter: {dd} ({m['download_gb']:.1f} GB) - windows of up to {QWEN4_DFLASH2_SPEC} tokens")
+    return dd
+
+
 def qwen4_cache_gib(vram_gib: float) -> float:
     """GiB of experts a GPU with this VRAM caches (the VRAM less QWEN4_ENGINE_VRAM_GIB and the desktop's reserve)."""
     return max(0.0, vram_gib - QWEN4_ENGINE_VRAM_GIB - qwen4_tier(vram_gib)["reserve_mib"] / 1024)
@@ -2508,8 +2624,10 @@ def qwen4_cache_gib(vram_gib: float) -> float:
 def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB) -> str:
     """The largest of unsloth's quants whose experts, less those the GPU caches beyond an 8 GB one's, fit this RAM
     with QWEN4_RAM_HEADROOM_GIB to spare (8 GB + 32 GB: UD-Q4_K_S; 16 GB + 32 GB: UD-Q4_K_XL; 6 GB + 32 GB:
-    UD-IQ4_XS; 8 GB + 24 GB: none fits - the smallest, UD-IQ3_XXS)."""
-    room = ram_gib - QWEN4_RAM_HEADROOM_GIB + qwen4_cache_gib(vram_gib) - qwen4_cache_gib(QWEN4_REF_VRAM_GIB)
+    UD-IQ4_XS; 8 GB + 24 GB: none fits - the smallest, UD-IQ3_XXS).  On a card under QWEN4_IQ4_VRAM_GIB nothing
+    larger than UD-IQ4_XS is recommended: measured on the 8 GB laptop with the DFlash 2 drafter, 85-87 tok/s on a code
+    prompt against UD-Q4_K_S's 73-79 (its smaller experts: 1472 in the cache against 1162), and 1.8 GiB less RAM."""
+    room = ram_gib - QWEN4_RAM_HEADROOM_GIB + qwen4_cache_gib(vram_gib) - QWEN4_REF_CACHE_GIB
     best = QWEN_QUANTS[0]
     for key in QWEN_QUANTS:
         try:
@@ -2518,6 +2636,12 @@ def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB)
             continue
         if gib and gib <= room:
             best = key
+    if 0 < vram_gib < QWEN4_IQ4_VRAM_GIB and QWEN4_IQ4 in QWEN_UNSLOTH:
+        try:
+            if (qwen_entry(best).get("experts_gib") or 0) > (qwen_entry(QWEN4_IQ4).get("experts_gib") or 0):
+                return QWEN4_IQ4
+        except (SystemExit, OSError, KeyError, ValueError):
+            pass
     return best
 
 
@@ -2592,17 +2716,19 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     if files is None:
         return None
     pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if m.get("mtp") else None, quant)   # 6
+    dflash2 = qwen_dflash2_step(a, pc, models)
     vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant)                    # 7
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
-                                 d / m["ngram"], resident, kv, tier)  # 8
+                                 d / m["ngram"], resident, kv, tier, dflash2)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
-        how = drafting_choice(a, "the MTP drafter", "10-40")
+        how = drafting_choice(a, "the DFlash 2 drafter" if dflash2 else "the MTP drafter", "10-40")
         if how != "measure":
             keep_drafting(cfg_path, how == "on")
         else:
             if S.UI is not None:
-                S.UI.step(9, "speed calibration: the MTP drafter or none")
-            qwen_draft_calibration(cfg_path)
+                S.UI.step(9, "speed calibration: " + ("DFlash 2, the MTP drafter or none" if dflash2 else
+                                                      "the MTP drafter or none"))
+            speed_calibration(cfg_path)
     return cfg_path
 
 
@@ -2673,6 +2799,8 @@ def main() -> int:
                                         "the pack is written inside it")
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "
                                                              "its files)")
+    ap.add_argument("--no-dflash2", action="store_true", help="Qwen4-35B-A3B: draft with the MTP drafter, not the "
+                                                              "DFlash 2 block drafter (saves its 0.8 GB download)")
     ap.add_argument("--models-dir", help="where downloaded models go, each in a folder named after it (default: "
                                          "Mantissa-data/models next to this folder); use a fast NVMe SSD")
     ap.add_argument("--gpu", type=int, help="run on this one GPU (nvidia-smi's numbering)")
