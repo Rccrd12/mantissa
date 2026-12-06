@@ -607,9 +607,17 @@ fn http(base: &Url, method: &str, path: &str, token: Option<&str>) -> Option<u16
         body.len()
     );
     c.write_all(req.as_bytes()).ok()?;
-    let mut head = [0u8; 64];
-    let n = c.read(&mut head).ok()?;
-    let line = String::from_utf8_lossy(&head[..n]);
+    // the whole answer read (Connection: close: until the server closes): a socket closed with part of it unread is
+    // reset on Windows, and the server's write of the rest failed - /api/app/quit then never stopped it
+    let mut answer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while answer.len() < 1 << 20 {
+        match c.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => answer.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let line = String::from_utf8_lossy(&answer[..answer.len().min(64)]).into_owned();
     line.split_whitespace().nth(1)?.parse().ok()
 }
 

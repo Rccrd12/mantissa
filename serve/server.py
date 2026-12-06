@@ -5949,8 +5949,10 @@ def make_handler(svc: Service):
                     or not hmac.compare_digest(want.encode(), got.encode())):
                 self._json(403, {"error": {"type": "forbidden", "message": "not Mantissa's window"}})
                 return
-            self._json(200, {"stopping": True})
-            svc.app_quit()
+            try:
+                self._json(200, {"stopping": True})
+            finally:                                    # (stopping even when the window hung up before the whole answer
+                svc.app_quit()                          #  reached it: Windows then resets the connection, the write fails)
 
         def _gate(self, path: str) -> bool:
             """This PC goes on (to the API key checks of before); another device goes on signed in (the cookie), with the
