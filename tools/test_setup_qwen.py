@@ -504,6 +504,22 @@ class Qwen4(unittest.TestCase):
         self.assertEqual(mantissa.without_dflash2(list(args))[args.index("--spec") + 1], "2")
         self.assertNotIn("--dflash2", mantissa.without_dflash2(list(args)))
         self.assertEqual(mantissa.without_dflash2(["--spec", "2"]), ["--spec", "2"])
+        # the calibration keeping the MTP drafter: DFlash 2's flags wait in "dflash2_off", so the dashboard's Drafting
+        # still offers it (they were dropped before: Drafting showed MTP and Off only)
+        tok = type("T", (), dict(encode=lambda self, t, parse_special=False: [1, 2, 3]))()
+        st = type(sys)("strata_tokenizer")
+        st.Tokenizer = type("Tok", (), dict(from_dir=staticmethod(lambda d: tok)))
+        for rates, kept in (([50.0, 60.0], False), ([70.0, 60.0], True)):
+            with patch.object(mantissa, "ROOT", self.d), patch.dict(sys.modules, {"strata_tokenizer": st}), \
+                    patch.object(mantissa, "qwen_decode_rate", side_effect=list(rates)), \
+                    patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
+                self.assertEqual(mantissa.qwen_dflash2_calibration(p), kept)
+            c = json.loads(p.read_text())
+            self.assertEqual("--dflash2" in c["args"], kept)
+            self.assertEqual(c.get("dflash2_off"), None if kept else ["--dflash2", str(df)])
+            if not kept:
+                c["args"] += c.pop("dflash2_off")         # (as the dashboard switches it on again)
+                p.write_text(json.dumps(c))
 
 
 class Tiers(unittest.TestCase):

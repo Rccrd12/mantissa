@@ -494,7 +494,8 @@ def check_pc(a) -> dict:
     chosen = choose_gpus(a, found, min_cc)
     archs = sorted({int(g["arch"]) for g in chosen})
     vram = sum(g["vram_gb"] for g in chosen)
-    ok("using " + " + ".join(gpu_label(g) for g in chosen) +
+    ok(("GPU: " + " + ".join(f"{g['name']}, {g['vram_gb']:.0f} GB" for g in chosen)) if in_window() else
+       "using " + " + ".join(gpu_label(g) for g in chosen) +
        ("" if len(chosen) < 2 else f": the model's layers are split across the {len(chosen)}"))
     if any(g.get("unified_memory") for g in chosen):
         say("  the GPU's memory is the system's RAM: the engine fills it with the most-used experts and leaves the "
@@ -568,7 +569,8 @@ def check_pc(a) -> dict:
     else:
         ok((f"CMake {scv[0]}.{scv[1]} is older than 3.24" if sc else "no CMake on PATH") +
            ": a current one goes into .venv in step 3 (pip)")
-    ok(f"Python {sys.version.split()[0]} ({sys.prefix})")
+    if not in_window():                                # (its own Python, there: nothing to say)
+        ok(f"Python {sys.version.split()[0]} ({sys.prefix})")
 
     total, avail = mem_gb()
     ok(f"RAM: {total:.0f} GB, {avail:.0f} GB available now" +
@@ -732,10 +734,11 @@ def tools_step(a, packages=PY_PACKAGES) -> Path:
         if ask("  Download them now?", ["y", "n"], "y", a.yes) != "y":
             fail("nothing was downloaded", f"run {ME} again when you are ready (or pass --llama-dir with a "
                                            f"llama.cpp checkout at commit {S.LLAMA_CPP_COMMIT[:10]})")
-    S.pip_install(list(packages), ", ".join(packages))
+    S.pip_install(list(packages), "the Python packages" if in_window() else ", ".join(packages))
     if not llama_ok:
         llama = S.get_llama_cpp()
-    ok(f"llama.cpp {S.LLAMA_CPP_COMMIT[:10]}: {llama}")
+    if not in_window():
+        ok(f"llama.cpp {S.LLAMA_CPP_COMMIT[:10]}: {llama}")
     return llama
 
 
@@ -947,7 +950,8 @@ def build_step(a, pc, llama: Path, target: str = "mantissa") -> dict:
     step(4, "the engine")
     pre = prebuilt()
     if pre and target == "mantissa":                   # (Mantissa for Windows: check_pc saw it runs on these GPUs)
-        ok(f"engine: prebuilt for " + ", ".join(f"sm_{x}" for x in pre.get("archs") or []) + f": {EXE}")
+        ok("engine: ready for this GPU, nothing to compile" if in_window() else
+           f"engine: prebuilt for " + ", ".join(f"sm_{x}" for x in pre.get("archs") or []) + f": {EXE}")
         return pre
     src = S.source_hash(S.ENGINE_SOURCES)              # src/, include/, third_party/ggml, CMakeLists.txt
     meta = read_json(STAMP)
@@ -1585,13 +1589,27 @@ def drafting_choice(a, drafter: str, minutes: str) -> str:
     return {"m": "measure", "y": "on", "n": "off"}[r]
 
 
+DFLASH2_FLAGS = ("--dflash2", "--dflash2-vocab", "--dflash2-t", "--dflash2-weights")   # (serve/models.py's)
+
+
+def dflash2_flags(args: list) -> list:
+    """The DFlash 2 flags in args, with their values (a config keeps them in "dflash2_off" while the MTP drafter or
+    none drafts: the dashboard's Drafting can switch DFlash 2 on again)."""
+    out = []
+    for f in DFLASH2_FLAGS:
+        if f in args[:-1]:
+            out += [f, args[args.index(f) + 1]]
+    return out
+
+
 def without_dflash2(args: list) -> list:
-    """args (in place) drafting with the MTP drafter instead of DFlash 2: no --dflash2, windows of 2 (--spec 2)."""
-    if "--dflash2" in args[:-1]:
-        i = args.index("--dflash2")
-        del args[i:i + 2]
-        if "--spec" in args[:-1]:
-            args[args.index("--spec") + 1] = "2"
+    """args (in place) drafting with the MTP drafter instead of DFlash 2: none of its flags, windows of 2 (--spec 2)."""
+    if "--dflash2" in args[:-1] and "--spec" in args[:-1]:
+        args[args.index("--spec") + 1] = "2"
+    for f in DFLASH2_FLAGS:
+        if f in args[:-1]:
+            i = args.index(f)
+            del args[i:i + 2]
     return args
 
 
@@ -1607,6 +1625,8 @@ def keep_drafting(cfg_path: Path, on: bool) -> None:
     if "--mtp" not in args[:-1]:   # (the server needs the drafter loaded either way)
         args += ["--mtp", str(Path(args[args.index("--pack") + 1]) / "mtp")]
     if not on:
+        if dflash2_flags(args):                        # (kept: the dashboard's Drafting can switch it on again)
+            cfg["dflash2_off"] = dflash2_flags(args)
         without_dflash2(args)
         args += ["--mtp-max-t", "1"]
     cfg.setdefault("installer", {})["mtp_calibration"] = {"date": time.strftime("%Y-%m-%d %H:%M"),
@@ -2723,7 +2743,11 @@ def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
              "keeps it")
         return None
     use = df >= mtp
-    cfg["args"] = args if use else without_dflash2(args)
+    cfg["args"] = args if use else without_dflash2(list(args))
+    if not use:                                        # (its flags wait there: the dashboard's Drafting offers it still)
+        cfg["dflash2_off"] = dflash2_flags(args)
+    else:
+        cfg.pop("dflash2_off", None)
     cfg.setdefault("installer", {})["dflash2_calibration"] = {"dflash2": df, "mtp": mtp, "date": time.strftime("%Y-%m-%d")}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     if in_window():

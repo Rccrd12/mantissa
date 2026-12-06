@@ -375,7 +375,7 @@ function qwenFields(m, d, s, ch, gpus) {
         hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
           : "This model was set up without its image encoder: the setup adds it."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} label="Drafting" flag="--mtp-max-t" changed=${ch("draft")}
+      html`<${Row} label="Drafting" changed=${ch("draft")}
         hint=${(df ? "DFlash 2, the block drafter this config names, drafts in place of the MTP block. " : "") +
           (mtp ? "The model's own MTP block drafts a few tokens for the model to check: the same answer. Off keeps it loaded with its drafts off. The setup measures which is faster on this PC."
           : "This pack has no MTP drafter: the setup builds it from the model file.")}>
