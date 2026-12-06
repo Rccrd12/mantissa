@@ -54,7 +54,8 @@ README = """Mantissa for Windows
 Big mixture-of-experts models on a small NVIDIA GPU: Qwen4-35B-A3B at 54-62 tok/s on an 8 GB laptop GPU, with a chat,
 a monitor and the models in your browser, and an OpenAI / Anthropic compatible server for other programs.
 
-What you need: an NVIDIA GPU of the RTX 20, 30, 40 or 50 series with 8 GB of VRAM or more, the NVIDIA driver
+What you need: an NVIDIA GPU of the RTX 20, 30, 40 or 50 series with 6 GB of VRAM or more (8 GB
+recommended), the NVIDIA driver
 {driver} or newer, 32 GB of RAM, and about 40 GB free on an SSD for the model. No CUDA toolkit, Visual
 Studio or Python to install: they are in this folder.
 
