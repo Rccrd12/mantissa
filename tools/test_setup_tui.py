@@ -477,6 +477,30 @@ class Screen(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(L.mix("#000000", "#ffffff", 0.5), "#808080")
         self.assertEqual(len(L.splash("Qwen4-35B-A3B").plain.splitlines()), len(rows) + 3)   # (the logo, the tagline, its rule, the link)
 
+    def test_a_console_without_the_glyphs(self):        # (Windows' old console in Consolas: a "?" in a box for each)
+        def plain(has: bool):
+            L.drawn.cache_clear()
+            return patch.multiple(L, os=SimpleNamespace(name="nt", environ={}), console_font_has=lambda chars: has)
+        self.addCleanup(L.drawn.cache_clear)
+        with plain(True):
+            self.assertTrue(set("".join(L.big("mantissa."))) <= set(L.QUADRANTS))
+            self.assertEqual(L.pick("✓", "√"), "✓")
+        with plain(False):
+            rows = L.big("mantissa.")
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(len({len(r) for r in rows}), 1)
+            self.assertTrue(set("".join(rows)) <= set(L.HALVES))
+            self.assertLessEqual(len(rows[0]), 60)       # (a column a pixel, the letters' empty columns left out)
+            self.assertEqual(L.pick("✓", "√"), "√")
+            self.assertEqual(L.cell(0b0110), "█")        # (▞: its upper pair and its lower pair each lit)
+            self.assertEqual(L.cell(0b0010), "▀")
+            self.assertEqual(L.cell(0b1000), "▄")
+            self.assertIn(T.SetupApp.spinner(SimpleNamespace(frame=1)), T.PLAIN_SPIN)
+        with patch.multiple(L, os=SimpleNamespace(name="nt", environ={"WT_SESSION": "1"}),
+                            console_font_has=lambda chars: False):
+            L.drawn.cache_clear()
+            self.assertTrue(L.drawn(L.QUADRANTS))       # (Windows Terminal falls back to another font)
+
 
 if __name__ == "__main__":
     unittest.main()

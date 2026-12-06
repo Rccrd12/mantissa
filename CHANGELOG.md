@@ -22,6 +22,13 @@ installs silently and opens it again. The window keeps its own settings and chat
 before stay in that browser. Your phone and other programs reach the server as before, and `START-MANTISSA.bat` run by
 hand opens the page in the browser.
 
+**The dashboard in the Windows console has no more "?" in boxes.** START-MANTISSA.bat's window, outside Windows
+Terminal, draws each character in its one font, and Consolas has no quadrants, eighth blocks, braille or check mark:
+the throughput's big digits, its sparkline, the logo and the spinner came out as rows of "?". The screen now asks the
+console's font (GDI) which of them it has and, where it lacks them, draws with the half blocks every console font has:
+the digits as wide as before, the logo a column a pixel, the sparkline in three steps, the spinner as `|/-\`. Windows
+Terminal, VS Code's terminal and Linux keep the drawing as it was.
+
 **The sampling presets are each model's own, as its developer publishes them.** Settings › Chat defaults offered
 Precise, Balanced (temperature 0.6) and Creative (min-p 0.05), none of them Qwen4's. Qwen4-35B-A3B now has the two sets
 its card recommends: **Thinking** (temperature 1.0, top-p 0.95, top-k 20, its default) and **No thinking** (thinking Off,
