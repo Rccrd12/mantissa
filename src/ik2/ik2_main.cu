@@ -212,6 +212,76 @@ int physical_core_count() {
     return (int) seen.size();
 #endif
 }
+// The physical cores that share an L3 cache, on a hybrid CPU that has cores outside every L3 (a Core Ultra's low-power
+// E-cores on the SoC tile: the 285H's 6 P + 8 E cores are in its L3, its 2 LP E-cores are not); -1 on any other CPU
+// or when not known.  The CPU lane's default thread count follows it (plug and play, below).
+int l3_core_count() {
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (!len) return -1;
+    std::vector<char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(),
+                                         &len))
+        return -1;
+    std::vector<std::pair<WORD, KAFFINITY>> cores;   // (group, the core's logical processors)
+    for (const char *p = buf.data(), *end = p + len; p < end;) {
+        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
+        if (e->Relationship == RelationProcessorCore) cores.push_back({e->Processor.GroupMask[0].Group, e->Processor.GroupMask[0].Mask});
+        p += e->Size;
+    }
+    DWORD clen = 0;
+    GetLogicalProcessorInformationEx(RelationCache, nullptr, &clen);
+    if (!clen) return -1;
+    std::vector<char> cbuf(clen);
+    if (!GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) cbuf.data(), &clen))
+        return -1;
+    std::vector<bool> in(cores.size(), false);
+    bool any = false;
+    for (const char *q = cbuf.data(), *end = q + clen; q < end;) {
+        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) q;
+        if (e->Relationship == RelationCache && e->Cache.Level == 3) {
+            any = true;
+            for (size_t i = 0; i < cores.size(); ++i)
+                if (cores[i].first == e->Cache.GroupMask.Group && (cores[i].second & e->Cache.GroupMask.Mask)) in[i] = true;
+        }
+        q += e->Size;
+    }
+    const int n = (int) std::count(in.begin(), in.end(), true);
+    return any && n > 0 && n < (int) cores.size() ? n : -1;
+#else
+    std::vector<std::pair<long, long>> all, l3;   // (package, core) of every allowed CPU, and of those with an L3
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) != 0) return -1;
+    auto read_long = [](const char* path) {
+        long v = -1;
+        if (std::FILE* f = std::fopen(path, "r")) {
+            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
+            std::fclose(f);
+        }
+        return v;
+    };
+    bool any = false;
+    for (int i = 0; i < CPU_SETSIZE; ++i) {
+        if (!CPU_ISSET(i, &set)) continue;
+        char path[112];
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", i);
+        const long pk = read_long(path);
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/core_id", i);
+        const long co = read_long(path);
+        if (pk < 0 || co < 0) return -1;
+        const auto id = std::make_pair(pk, co);
+        if (std::find(all.begin(), all.end(), id) == all.end()) all.push_back(id);
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index3/level", i);
+        if (read_long(path) == 3) {
+            any = true;
+            if (std::find(l3.begin(), l3.end(), id) == l3.end()) l3.push_back(id);
+        }
+    }
+    return any && !l3.empty() && l3.size() < all.size() ? (int) l3.size() : -1;
+#endif
+}
 // The host's memory, in bytes (0: not known).  free: the RAM free now (Windows: the standby list counts); commit: what
 // can still be committed - Windows: RAM + page file left (pinned memory is committed: past it an allocation fails);
 // Linux: MemAvailable + SwapFree; total: the RAM in all.
@@ -1476,6 +1546,18 @@ struct ExpertCache {
             for (int l : grps[p].layers) layer_pool[l] = (int) p;
             pmax[p] = pools[p].n_layers * E;
             pmin[p] = std::min(min_base, pmax[p]);
+        }
+        // IK2_BIG_POOL_SLOTS=N (a field test, off by default): the pool of the biggest slots - Inkling-2-Mini's
+        // UD-Q4_K_XL: the Q8_0 experts of layers 20-23, 8.1 MiB a slot against 4.3, visited once a token where the
+        // looped layers 6-17 are visited three times - holds at most N slots (32 at least), and its VRAM goes to the
+        // other pools.  Its misses go to the CPU lane; a prompt runs its layers' experts in groups that fit.  RTX 5070
+        // Laptop, 5,500-token prompt, 3 runs: 144 slots (as by default) 34.5 tok/s; 64 (736 NVFP4 slots, not 585)
+        // 33.9-36.3; 32 (796) 32.5-35.9; prompts 1-5% slower.  A gain of ~4%, within the laptop's noise, and the
+        // answers change after ~150 tokens (the CPU lane sums those experts in another order): not the default yet.
+        if (const char* v = getenv("IK2_BIG_POOL_SLOTS"); v && *v && pools.size() > 1) {
+            const size_t p = pools.size() - 1;   // (by_sb: the biggest slots last)
+            pmax[p] = std::min(pmax[p], std::max(kSmallFloor, std::atoi(v)));
+            pmin[p] = std::min(pmin[p], pmax[p]);
         }
         auto used_for = [&](double spl) {
             size_t u = 0;
@@ -6677,6 +6759,20 @@ int main(int argc, char** argv) {
                 char m[48];
                 std::snprintf(m, sizeof m, ", host -> GPU %.1f GB/s", gbps);
                 why += m;
+            }
+            // The CPU lane's threads (--threads less the host's one) on a hybrid CPU with cores outside its L3: the
+            // L3's cores less five (left to the host, the OS and the GPU driver), 8 at least.  The lane is memory
+            // bound, but on a Core Ultra 9 285H (14 cores in the L3) 7 lane threads left decode short of it: 5,500-token
+            // prompt, 256 tokens, 3 runs each, 7 / 9 / 11 / 13 lane threads (--threads 8 / 10 / 12 / 14) 33.6 / 35.6 /
+            // 35.1 / 32.8 tok/s, an ordinary thread's 5 ms sleep 1.0 / 1.0 / 1.5 / 2.8 ms late at p99 (the PC stays
+            // responsive at 9; at 13 the lane waits for its slowest threads).  Elsewhere 8, as before.  (Pinning the 9 to the
+            // L3's cores was slower, the OS's choice kept: 32.4 tok/s on the 14 as a set, 30.2 on a core each, 34.6 unpinned)
+            if (!threads_set) {
+                const int l3 = l3_core_count();
+                if (l3 > 0 && l3 - 4 > threads) {
+                    threads = l3 - 4;
+                    set += std::string(set.empty() ? "" : " ") + "--threads " + std::to_string(threads);
+                }
             }
             if (ik2::cpu::available() && threads > 1) {
                 def("IK2_CPU", "1");
