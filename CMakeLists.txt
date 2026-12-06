@@ -924,6 +924,11 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(native_down_multi_test src/kernels/cpu/native_down_multi_test.cpp)
     target_link_libraries(native_down_multi_test PRIVATE strata_kernels_cpu)
     add_test(NAME native_down_multi_test COMMAND native_down_multi_test)
+    # a BF16 projection as NativeDense uploads it (Q8_0, GSQ-RCO's attn_k / attn_v) vs ggml_quantize_chunk's blocks
+    add_executable(bf16_q8_0_test tests/core/bf16_q8_0_test.cpp)
+    target_include_directories(bf16_q8_0_test PRIVATE include)
+    target_link_libraries(bf16_q8_0_test PRIVATE ggml-base)
+    add_test(NAME bf16_q8_0_test COMMAND bf16_q8_0_test)
     # the multi-token expert rows (iq_avx512 / iq_avx2) bit for bit against ggml-cpu's dot, and the split rows for a
     # window of tokens against the same tokens one at a time
     if(STRATA_CPU_X86)   # (#471: x86-only kernels - native rows, the IQ1_S rows without pdep)

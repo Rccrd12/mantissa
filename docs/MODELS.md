@@ -14,17 +14,18 @@ what is special about it. Back to the [README](../README.md). The full guide of 
 the `mantissa` engine, from [unsloth's GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) as they are: the setup
 downloads one, checks each file's sha256 and indexes it in place (`tools/iq_pack.py`), so nothing is converted or copied.
 
-Any of unsloth's eight Q3 and Q4 quants runs. Each is two files: the weights with the MTP block, which differ, and
-the per-layer n-gram table (11.5 GB, IQ4_NL), which is the same file in all eight, so a second quant downloads only its
-first file. The setup asks which one and recommends the largest whose experts leave about 13 GiB of the RAM free with an
-8 GB GPU; a GPU with more VRAM caches more experts there (its VRAM less ~3.3 GiB for the engine and ~1.2 GiB for the
-desktop), which the RAM no longer holds, and a smaller one fewer. On a GPU under 10 GB it recommends nothing larger
-than UD-IQ4_XS: its smaller experts fill more of the cache, and with the DFlash 2 drafter an 8 GB laptop decoded a
-code prompt at 85-87 tok/s against UD-Q4_K_S's 73-79, with 1.8 GiB less in RAM (8 GB or 6 GB + 32 GB: UD-IQ4_XS;
-16 GB + 32 GB: UD-Q4_K_XL; 24 GB of RAM or less: UD-IQ3_XXS); `--qwen-quant` (or `--model`) names one without asking.
+Any of unsloth's eight Q3 and Q4 quants runs, and ISTA-DASLab's GSQ-RCO IQ3_XXS. Each is two files: the weights with
+the MTP block, which differ, and the per-layer n-gram table (11.5 GB, IQ4_NL), which is the same file in all of them, so
+a second quant downloads only its first file. The setup asks which one. On a GPU under 10 GB it recommends GSQ-RCO
+IQ3_XXS, whatever the RAM: on the 8 GB laptop it decodes as fast as UD-IQ4_XS (the one before), reads prompts 9-15%
+faster and leaves 4 GB more RAM free (below). On a larger GPU it recommends the largest whose experts leave about
+13 GiB of the RAM free, less the experts the GPU caches beyond an 8 GB one's (its VRAM less ~3.3 GiB for the engine and
+the desktop's reserve), and the smallest when none fits (16 GB + 32 GB: UD-Q4_K_XL); `--qwen-quant` (or `--model`)
+names one without asking.
 
 | `--qwen-quant` | Files | Download | Experts in RAM |
 | --- | --- | ---: | ---: |
+| `qwen4-35b-gsq-iq3_xxs` | **ISTA-DASLab GSQ-RCO IQ3_XXS** (the choice under 10 GB): IQ1_M ... IQ3_S experts and down, per layer | 27.1 GB | 11.3 GiB |
 | `qwen4-35b-iq3_xxs` | UD-IQ3_XXS: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / Q4_K / IQ4_XS down | 28.7 GB | 13.2 GiB |
 | `qwen4-35b-iq3_s` | UD-IQ3_S: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / IQ4_XS / Q4_K down | 29.8 GB | 14.5 GiB |
 | `qwen4-35b-q3_k_xl` | UD-Q3_K_XL: IQ3_S / IQ4_XS experts, Q4_K down | 30.9 GB | 15.0 GiB |
@@ -33,6 +34,25 @@ code prompt at 85-87 tok/s against UD-Q4_K_S's 73-79, with 1.8 GiB less in RAM (
 | `qwen4-35b` | **UD-Q4_K_S** (measured below): IQ4_XS / Q4_K experts, Q5_K down | 34.2 GB | 18.0 GiB |
 | `qwen4-35b-q4_k_m` | UD-Q4_K_M: IQ4_XS / Q4_K / Q5_K experts, Q5_K / Q6_K down | 35.2 GB | 18.8 GiB |
 | `qwen4-35b-q4_k_xl` | UD-Q4_K_XL: Q4_K / Q5_K experts, Q5_K / Q6_K down | 36.2 GB | 19.9 GiB |
+
+**ISTA-DASLab's GSQ-RCO IQ3_XXS** (`qwen4-35b-gsq-iq3_xxs`). [Their GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) uses the
+same tensor types as unsloth's i-quants, chosen tensor by tensor: IQ1_M to IQ3_S experts, 11.3 GiB in RAM (UD-IQ4_XS:
+16.2), a BF16 token embedding, BF16 `attn_k` / `attn_v` (uploaded as the Q8_0 blocks llama.cpp makes from them). Its
+first file is 15.5 GB; the second is unsloth's n-gram table, linked from a quant already here or downloaded from unsloth.
+ISTA-DASLab measure 99.6% of the full model on AIME25, GPQA-Diamond and LiveCodeBench v6. On the 8 GB laptop, against
+UD-IQ4_XS with the same engine and settings (DFlash 2, 64K, the setup's 700 MiB reserve; 3 alternated cycles, medians):
+
+| | GSQ-RCO IQ3_XXS | UD-IQ4_XS |
+| --- | ---: | ---: |
+| Decode, 65 / 2.2K / 5.5K-token prompt (tok/s) | 58.7 / 67.7 / 69.9 | 56.3 / 68.4 / 68.1 |
+| Decode, writing code (tok/s) | 87.6 | 84.4 |
+| Prompt reading, 2.2K / 5.5K (tok/s) | 1,126 / 1,462 | 979 / 1,342 |
+| Experts in the VRAM cache / found there | 3,053 / 79-88% | 1,780 / 66-80% |
+| RAM free with the server loaded | 7.7-8.3 GB | 3.8 GB |
+| Top-1 / top-5 = llama.cpp b13002's, teacher-forced | 96.1% / 100% | 94.5% / 99.6% |
+
+Decode is the same within the laptop's run-to-run spread; prompts are read 9-15% faster and 4 GB more RAM stays free.
+Its token embedding takes 970 MiB of mapped host memory (UD-IQ4_XS's Q5_K one: 333 MiB).
 
 All run on NVIDIA from Volta (V100) on, Linux and Windows, made for one 8 GB GPU; with it, the RAM they need is about
 the experts plus 13 GiB. 6 GB GPUs work too (measured on 8 GB acting as 6, UD-Q4_K_S: decode 41-48 tok/s against
@@ -49,7 +69,8 @@ take the VRAM; the setup stops there and points to Inkling 2 Mini, which runs on
 - **Pictures:** the model's vision tower (`mmproj-F16.gguf`, 0.9 GB), read by `mantissa-vision` on the GPU only while a
   picture is encoded.
 - **Thinking levels:** none, low, high and xhigh.
-- **Measured** on an RTX 5070 Laptop 8 GB with a Core Ultra 9 285H and 32 GB of RAM: with UD-IQ4_XS and the DFlash 2
+- **Measured** on an RTX 5070 Laptop 8 GB with a Core Ultra 9 285H and 32 GB of RAM: with GSQ-RCO IQ3_XXS and the
+  DFlash 2 drafter, 87.6 tok/s writing code and 58.7-69.9 on mixed prompts (the table above); with UD-IQ4_XS and the DFlash 2
   drafter, 78-87 tok/s writing code and 57-67 tok/s on mixed prompts; with UD-Q4_K_S and the MTP drafter, 54-62 tok/s;
   prompts read at about 900-1,300 tok/s with either. Against other engines in
   [the Qwen4 guide](models/qwen4-35b-a3b.md#against-other-engines). The other quants are not measured on 8 GB yet.

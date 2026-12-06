@@ -147,15 +147,15 @@ QWEN4_TIERS = (   # (up to this many GiB of VRAM, the default context, --vram-re
 QWEN4_DFLASH2_DIR = "Qwen4-35B-A3B-Dflash2"
 QWEN4_DFLASH2_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_35b_dflash2.json"
 QWEN4_DFLASH2_SPEC = 8
-# unsloth's GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key, smallest first:
-# UD-Q4_K_S (QWEN4, the setup's own before the others) and the other Q3 and Q4 quants of the same model
-# (mantissa_quants.QWEN4_QUANTS), each in tools/qwen/download_qwen4_35b_<quant>.json.  All are served under the same
-# name; their second shard, the n-gram table, is the same file in all of them (one sha256: linked, not downloaded again).
-QWEN_UNSLOTH = {key: (f"Qwen4-35B-A3B-{quant}",
-                      QWEN4_MANIFEST if key == QWEN4 else
-                      ROOT / "tools" / "qwen" / f"download_qwen4_35b_{quant[3:].lower()}.json", QWEN4_MODEL_NAME)
+# The GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key, smallest first
+# (mantissa_quants.QWEN4_QUANTS): ISTA-DASLab's GSQ-RCO IQ3_XXS, then unsloth's UD-Q4_K_S (QWEN4, the setup's own
+# before the others) and its other Q3 and Q4 quants, each in tools/qwen/download_qwen4_35b_<key>.json
+# (Q.qwen4_manifest_name).  All are served under the same name; their second shard, the n-gram table, is the same file
+# in all of them (one sha256: linked, not downloaded again).
+QWEN_UNSLOTH = {key: (f"Qwen4-35B-A3B-{quant}", ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key), QWEN4_MODEL_NAME)
                 for key, quant in Q.QWEN4_QUANTS.items()}
-QWEN_QUANTS = tuple(QWEN_UNSLOTH)
+QWEN_QUANTS = tuple(QWEN_UNSLOTH)      # (the setup's menu, smallest first, and what --qwen-quant takes)
+QWEN_KEYS = QWEN_QUANTS
 # Inkling 2 Mini as unsloth publishes it (the Windows release downloads it; Lumo starts it): where --import-model puts it
 INKLING_DIR, INKLING_FILE, INKLING_MMPROJ = "Inkling-2-Mini", "Inkling-2-Mini-UD-Q4_K_XL.gguf", "mmproj-BF16.gguf"
 # the RAM the PC keeps besides the experts (the system, the engine's dense weights and buffers, the KV cache it streams,
@@ -168,9 +168,9 @@ QWEN4_RAM_HEADROOM_GIB = 13.0
 QWEN4_ENGINE_VRAM_GIB = 3.3
 QWEN4_REF_VRAM_GIB = 8.0
 QWEN4_REF_CACHE_GIB = QWEN4_REF_VRAM_GIB - QWEN4_ENGINE_VRAM_GIB - 1200 / 1024
-# (the largest quant recommended on a card under QWEN4_IQ4_VRAM_GIB: recommended_qwen_quant)
-QWEN4_IQ4 = "qwen4-35b-iq4_xs"
-QWEN4_IQ4_VRAM_GIB = 10.0
+# (the quant recommended on a card under QWEN4_SMALL_VRAM_GIB, whatever the RAM: recommended_qwen_quant)
+QWEN4_SMALL = Q.QWEN4_GSQ
+QWEN4_SMALL_VRAM_GIB = 10.0
 QWEN_SHOWN = Q.SHOWN["qwen"]
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
@@ -2053,7 +2053,8 @@ def qwen_entry(quant: str = QWEN4) -> dict:
     if not man.get("files") or not man.get("revision") or not man.get("ngram"):
         fail(f"{path} is missing or damaged", f"restore it (git checkout tools/qwen/{path.name})")
     src = man.get("sources") or {}
-    return {"about": f"{man.get('model', 'Qwen4-35B-A3B')} in unsloth's {man.get('quant', 'UD-Q4_K_S')} GGUF "
+    return {"about": f"{man.get('model', 'Qwen4-35B-A3B')} in {man.get('publisher', 'unsloth')}'s "
+                     f"{man.get('quant', 'UD-Q4_K_S')} GGUF "
                      f"({man.get('about', '')}); {man.get('license', 'Apache License 2.0')}",
             "format": "qwen-gguf", "repo": man["repo"], "revision": man["revision"],
             "folder": man.get("folder", ""),
@@ -2061,6 +2062,7 @@ def qwen_entry(quant: str = QWEN4) -> dict:
             "sha256": {k: v[1] for k, v in man["files"].items()},
             "sources": {k: (v["repo"], v["revision"]) for k, v in src.items()},
             "source_folders": {k: v.get("folder", "") for k, v in src.items()},
+            "hub_names": dict(man.get("hub_names") or {}),
             "ngram": man["ngram"], "mtp": man.get("mtp"),
             "download_gb": sum(v[0] for v in man["files"].values()) / 1e9,
             "ngram_gb": man["files"][man["ngram"]][0] / 1e9,
@@ -2623,11 +2625,12 @@ def qwen4_cache_gib(vram_gib: float) -> float:
 
 
 def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB) -> str:
-    """The largest of unsloth's quants whose experts, less those the GPU caches beyond an 8 GB one's, fit this RAM
-    with QWEN4_RAM_HEADROOM_GIB to spare (8 GB + 32 GB: UD-Q4_K_S; 16 GB + 32 GB: UD-Q4_K_XL; 6 GB + 32 GB:
-    UD-IQ4_XS; 8 GB + 24 GB: none fits - the smallest, UD-IQ3_XXS).  On a card under QWEN4_IQ4_VRAM_GIB nothing
-    larger than UD-IQ4_XS is recommended: measured on the 8 GB laptop with the DFlash 2 drafter, 85-87 tok/s on a code
-    prompt against UD-Q4_K_S's 73-79 (its smaller experts: 1472 in the cache against 1162), and 1.8 GiB less RAM."""
+    """The largest quant whose experts, less those the GPU caches beyond an 8 GB one's, fit this RAM with
+    QWEN4_RAM_HEADROOM_GIB to spare (16 GB + 32 GB: UD-Q4_K_XL; when none fits, the smallest: GSQ-RCO IQ3_XXS).  On a
+    card under QWEN4_SMALL_VRAM_GIB it is ISTA-DASLab's GSQ-RCO IQ3_XXS (QWEN4_SMALL): measured on the 8 GB laptop with
+    the DFlash 2 drafter against UD-IQ4_XS (the one before), the same decode (58.7 / 67.7 / 69.9 tok/s on 65 / 2.2K /
+    5.5K-token prompts against 56.3 / 68.4 / 68.1; 87.6 on code against 84.4), prompts read 9-15% faster, 3,053 experts
+    in the cache against 1,780 and about 4 GB more RAM free."""
     room = ram_gib - QWEN4_RAM_HEADROOM_GIB + qwen4_cache_gib(vram_gib) - QWEN4_REF_CACHE_GIB
     best = QWEN_QUANTS[0]
     for key in QWEN_QUANTS:
@@ -2637,17 +2640,13 @@ def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB)
             continue
         if gib and gib <= room:
             best = key
-    if 0 < vram_gib < QWEN4_IQ4_VRAM_GIB and QWEN4_IQ4 in QWEN_UNSLOTH:
-        try:
-            if (qwen_entry(best).get("experts_gib") or 0) > (qwen_entry(QWEN4_IQ4).get("experts_gib") or 0):
-                return QWEN4_IQ4
-        except (SystemExit, OSError, KeyError, ValueError):
-            pass
+    if 0 < vram_gib < QWEN4_SMALL_VRAM_GIB and QWEN4_SMALL in QWEN_UNSLOTH:
+        return QWEN4_SMALL
     return best
 
 
 def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: float = QWEN4_REF_VRAM_GIB) -> str:
-    """Which Qwen files: --qwen-quant (or a --model id that names them); else asked - unsloth's Q3 and Q4 quants of
+    """Which Qwen files: --qwen-quant (or a --model id that names them); else asked - ISTA-DASLab's and unsloth's quants of
     Qwen4-35B-A3B, the one this PC's RAM and VRAM fit best recommended (recommended_qwen_quant), the setup's before the
     default; --yes: the recommended one on a first setup, else the same as before."""
     given = getattr(a, "qwen_quant", None)
@@ -2671,7 +2670,8 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: flo
     if not keys:
         return QWEN4
     default = keys.index(before) if before in keys else keys.index(rec) if rec in keys else 0
-    pick = choose("Which quant?", ["unsloth's GGUFs of Qwen4-35B-A3B: the smaller, the less RAM its experts take and "
+    pick = choose("Which quant?", ["Qwen4-35B-A3B's GGUFs (ISTA-DASLab's GSQ-RCO, unsloth's): the smaller, the less RAM "
+                                   "its experts take and "
                                    "the faster on a small GPU;", f"the larger, the closer to the full model. This PC: "
                                    f"{ram_gib:.0f} GiB of RAM, {vram_gib:.0f} GB of VRAM."], options, default, a.yes)
     return keys[pick]
@@ -2755,7 +2755,7 @@ def model_option(a) -> str | None:
         return None
     hit = Q.resolve(a.model)
     if hit is None:
-        return f"--model {a.model}: not a model this setup knows - " + ", ".join(QWEN_QUANTS)
+        return f"--model {a.model}: not a model this setup knows - " + ", ".join(QWEN_KEYS)
     _family, key = hit
     given = getattr(a, "qwen_quant", None)
     if key is not None and given and given != key:
@@ -2791,11 +2791,12 @@ def main() -> int:
                     help="download the model without asking (the commands and the size are still printed)")
     ap.add_argument("--model", metavar="MODEL",
                     help=f"which model (default: {QWEN4}): " + ", ".join(Q.QWEN4_IDS[:2]))
-    ap.add_argument("--qwen-quant", choices=list(QWEN_QUANTS),
-                    help=f"Qwen's files: one of unsloth's Q3 / Q4 GGUFs of Qwen4-35B-A3B - {QWEN4} = UD-Q4_K_S (~34 GB; "
-                         "one 8 GB GPU and 32 GB of RAM), qwen4-35b-iq3_xxs = UD-IQ3_XXS (~29 GB, the least RAM) ... "
+    ap.add_argument("--qwen-quant", choices=list(QWEN_KEYS),
+                    help=f"Qwen's files: one of the GGUFs of Qwen4-35B-A3B - qwen4-35b-gsq-iq3_xxs = ISTA-DASLab's "
+                         "GSQ-RCO IQ3_XXS (~27 GB with unsloth's n-gram table, the least RAM; the one for a GPU under "
+                         f"10 GB), unsloth's {QWEN4} = UD-Q4_K_S (~34 GB), qwen4-35b-iq3_xxs = UD-IQ3_XXS (~29 GB) ... "
                          "qwen4-35b-q4_k_xl = UD-Q4_K_XL (~36 GB); the same as --model <key>.  Not given: asked, the "
-                         "one this PC's RAM fits recommended")
+                         "one this PC's GPU and RAM fit recommended")
     ap.add_argument("--model-dir", help="use the model's files you already have: their folder; it must be writable - "
                                         "the pack is written inside it")
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "
