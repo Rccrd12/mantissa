@@ -668,22 +668,43 @@ export function addFiles(files) {
       continue;
     }
     if (!isTextFile(f)) { addViaServer(f); continue; }
-    if (f.size > textLimit()) {
-      const ctx = S.health.max_context;
-      toast("warn", "File too large", `${f.name} (${sizeLabel(f.size)}) is over the limit for this model's ${ctx ? ctxfmt(ctx) + "-token " : ""}context ` +
-        `(${sizeLabel(textLimit())}).${ctx ? " A larger context size in Settings raises it; or attach a part of the file." : ""}`);
-      continue;
-    }
+    if (f.size > ATTACH_MAX) { toast("warn", "File too large", `${f.name} is over ${sizeLabel(ATTACH_MAX)}.`); continue; }
     const r = new FileReader();
     r.onload = () => {
       const text = String(r.result);
       // a text name on a file that is not UTF-8 text (UTF-16, Latin-1, a binary): the server knows more encodings and
       // says what it is
       if (text.includes("\u0000") || text.includes("\ufffd")) { addViaServer(f); return; }
+      // past the size the context surely holds (about 4 bytes a token), its tokens are counted before it is attached
+      if (f.size > textLimit()) { attachIfFits(f, text); return; }
       attached({kind: "file", name: f.name, text});
     };
     r.readAsText(f);
   }
+}
+// a big text file: its real tokens (the server's tokenizer), attached when they fit in the context with the chat so far
+// and room for the answer (ANSWER_ROOM) - a byte count says little (LaTeX, code and Italian are not 4 bytes a token).
+// The server can't count (stopped, an older one): attached, with the estimate and a warning
+const answerRoom = (max) => Math.min(8192, Math.round(max / 8));
+async function attachIfFits(f, text) {
+  const max = S.health.max_context;
+  let tokens = null;
+  try { tokens = (await api("api/tokens", {method: "POST", body: {text}})).tokens; } catch { /* below */ }
+  if (typeof tokens !== "number" || !max) {
+    attached({kind: "file", name: f.name, text});
+    toast("warn", "Attached, not counted", `${f.name} (${sizeLabel(f.size)}): its tokens could not be counted - about ` +
+      `${fmt(Math.round(text.length / 4))} by its size${max ? `, for a ${ctxfmt(max)}-token context` : ""}. If it does not fit, the answer says so.`, 9000);
+    return;
+  }
+  const used = S.ctx && S.ctx.tokens != null ? S.ctx.tokens : 0, room = max - used - answerRoom(max);
+  if (tokens > room) {
+    toast("warn", "File too large", `${f.name} is ${fmt(tokens)} tokens: ${used ? `with this chat's ${fmt(used)} ` : ""}` +
+      `it does not fit in this model's ${ctxfmt(max)}-token context, with room for the answer (${fmt(Math.max(0, room))} tokens free). ` +
+      "A larger context size in Settings, or a part of the file.", 10000);
+    return;
+  }
+  attached({kind: "file", name: f.name, text});
+  toast("info", "Attached", `${f.name}: ${fmt(tokens)} tokens of the ${ctxfmt(max)}-token context.`, 6000);
 }
 // one file read by the server: its text arrives as an ordinary text part, a scanned PDF's pages as pictures for the
 // vision path like any attached image; the toast says what came of it, and anything unreadable says why
