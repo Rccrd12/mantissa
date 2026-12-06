@@ -59,6 +59,18 @@ BF16_OUTPUT = {"output_hc_down.weight", "output_hc_up.weight"}
 
 ARCHITECTURES = ("qwen4exp",)
 
+# BF16 tensors the engine serves from the GGUF itself, so the pack holds only their shape (as for a quantized one):
+# a BF16 token embedding (NativeEmbed reads BF16) and the GDN/QSA projections that NativeDense uploads as Q8_0
+# (src/core/native_dense.cpp upload_type; ISTA-DASLab's GSQ-RCO GGUFs keep attn_k / attn_v in BF16).
+NATIVE_FROM_BF16 = (".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight", ".attn_q.weight",
+                    ".attn_k.weight", ".attn_v.weight", ".attn_output.weight")
+
+
+def served_from_bf16(name: str, type_name: str, arch: str = "qwen4exp") -> bool:
+    if arch != "qwen4exp" or type_name != "BF16":
+        return False
+    return name == "token_embd.weight" or (name.startswith("blk.") and name.endswith(NATIVE_FROM_BF16))
+
 
 def needs_bf16(name: str, type_name: str, arch: str = "qwen4exp") -> bool:
     if name in BF16_OUTPUT:
@@ -179,7 +191,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
                 return 1
             ne0, ne1 = index_shape(t.shape)
             convert = compat_bf16 and needs_bf16(t.name, t.type_name, arch) and t.type_name != "BF16"
-            if t.type_name in FLOAT or convert:
+            if (t.type_name in FLOAT or convert) and not served_from_bf16(t.name, t.type_name, arch):
                 raw = tensor_bytes(mm, g, t).tobytes()
                 if convert:
                     raw = bf16_bytes(np.frombuffer(raw, dtype=np.uint8), t.type_name)

@@ -1,4 +1,5 @@
 #include "strata/core/native_dense.hpp"
+#include "strata/core/bf16_q8_0.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -14,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <vector>
 
 namespace strata::core {
 namespace {
@@ -73,6 +75,18 @@ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key, const std:
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
 }
+// The GGUF type a matrix is uploaded in: its own when native_mmvq reads it, Q8_0 for a BF16 GDN/QSA projection
+// (ISTA-DASLab's GSQ-RCO GGUFs keep attn_k / attn_v in BF16; unsloth's ship them as Q8_0, the blocks
+// bf16_row_to_q8_0 rebuilds from the same values), -1 for neither. The hyper-connection weights and the PLE key
+// keep their own rules.
+int upload_type(const strata::TensorInfo& tensor) {
+    if (strata::kernels::native_mmvq_supported(tensor.type)) return tensor.type;
+    static const char* bf16_ok[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight", ".attn_q.weight",
+                                    ".attn_k.weight", ".attn_v.weight", ".attn_output.weight"};
+    if (tensor.type != 30 || tensor.shape.size() != 2 || tensor.shape[0] % kQ8_0Elems != 0) return -1;   // 30: BF16
+    for (const char* suffix : bf16_ok) if (tensor.name.ends_with(suffix)) return 8;                     // 8: Q8_0
+    return -1;
+}
 // the trunk's layers: a GGUF that ships its MTP block counts it into block_count (nextn_predict_layers more) - the
 // runner serves the trunk, so blk.<trunk>.* and above are not its (and have no canonical entry)
 int trunk_layers(const strata::GgufFile& gguf) {
@@ -112,8 +126,7 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
             const int trunk = trunk_layers(gguf);
             for (const auto& tensor : gguf.tensors())
                 if (eligible(tensor, include_ple_key, hc_ok) && !in_mtp_block(tensor, trunk) &&
-                    strata::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
+                    upload_type(tensor) >= 0 && tensor.shape.size() == 2)
                     out.insert(tensor.name);
         }
         return true;
@@ -233,15 +246,24 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
-                if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
+                const int type = upload_type(tensor);
+                if (type < 0) continue;
                 const bool hc = is_hc_weight(tensor.name);   // its pack copy is BF16 (--compat-bf16), not quantized
                 if ((!ref.quantized() && !hc) || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
-                const auto bytes = strata::kernels::native_mmvq_weight_bytes(
-                    tensor.type, (int) ref.ne0, (int) ref.ne1);
+                const auto bytes = strata::kernels::native_mmvq_weight_bytes(type, (int) ref.ne0, (int) ref.ne1);
+                // a BF16 projection: its Q8_0 blocks, row by row (a few MB: attn_k / attn_v of a QSA layer)
+                std::vector<uint8_t> converted;
+                if (type != (int) tensor.type) {
+                    converted.resize(bytes);
+                    const auto* src = reinterpret_cast<const uint16_t*>(gguf.tensor_data(tensor));
+                    const size_t row_bytes = bytes / (size_t) ref.ne1;
+                    for (int64_t r = 0; r < ref.ne1; ++r)
+                        bf16_row_to_q8_0(src + (size_t) r * (size_t) ref.ne0, ref.ne0, converted.data() + r * row_bytes);
+                }
                 void* allocation = nullptr;
                 void* in_pool = nullptr;
                 cudaError_t status = cudaSuccess;
@@ -258,13 +280,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 DevicePtr data(allocation);
                 void* dst = hc ? in_pool : data.get();
                 if (status == cudaSuccess)
-                    status = cudaMemcpy(dst, gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice);
+                    status = cudaMemcpy(dst, converted.empty() ? gguf.tensor_data(tensor) : converted.data(), bytes,
+                                        cudaMemcpyHostToDevice);
                 if (status != cudaSuccess) {
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
                 }
                 if (!hc) max_in = (std::max)(max_in, (int) ref.ne0);   // (the hc kernels never use the q8_1 scratch)
                 total += bytes;
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), in_pool});
+                pending.push_back(Pending{&ref, type, bytes, std::move(data), in_pool});
             }
         }
         if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }

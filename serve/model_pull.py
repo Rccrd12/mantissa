@@ -23,8 +23,9 @@ PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB
 
 # The files the setup offers: (catalog id - the setup's --model id, family, the setup's key, who made them).  The
 # Models page lists them under "Other quants".
-# Qwen4-35B-A3B: unsloth's Q3 and Q4 GGUFs, smallest first (mantissa_quants.QWEN4_QUANTS; the catalog id is the key)
-OTHER = tuple((key, "qwen", key, "unsloth") for key in Q.QWEN4_QUANTS)
+# Qwen4-35B-A3B: ISTA-DASLab's GSQ-RCO IQ3_XXS, then unsloth's Q3 and Q4 GGUFs, smallest first
+# (mantissa_quants.QWEN4_QUANTS; the catalog id is the key)
+OTHER = tuple((key, "qwen", key, Q.qwen4_maker(key)) for key in Q.QWEN4_QUANTS)
 QWEN_MIN_CC = 70                                     # (mantissa.MIN_CC: V100 on)
 
 
