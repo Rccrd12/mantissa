@@ -210,6 +210,87 @@ class Window(unittest.TestCase):
         run.assert_called_once_with("http://127.0.0.1:8080/", console=99)
 
 
+class StartUnloaded(unittest.TestCase):
+    """--start-unloaded (Mantissa for Windows): the server answers at once with no engine running, the page opens on the
+    Models page, and the model loads when /models/load (the Models page's Load) or a request asks - with the real
+    server and serve/fake_multi_engine.py as the engine."""
+
+    def setUp(self):
+        from serve import test_stop as T
+        if not T.FAKE_ENGINE:
+            self.skipTest("the pack tokenizer needs the regex package")
+        self.T = T
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        cfg = T.fake_config(self.tmp)
+        c = __import__("json").loads(cfg.read_text())
+        c["args"] = ["--max-context", "4096", "1"]
+        cfg.write_text(__import__("json").dumps(c))
+        self.port = T.free_port()
+        self.p = T.Proc(T.server_cmd(cfg, self.port) + ["--start-unloaded"])
+        self.addCleanup(self.p.close)
+        self.assertTrue(self.p.until("ready: http", 60), self.p.seen)
+        self.base = f"http://127.0.0.1:{self.port}"
+
+    def call(self, path, body=None):
+        import json
+        import urllib.request
+        req = urllib.request.Request(self.base + path, data=None if body is None else json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read())
+
+    def engines(self) -> int:
+        return sum("fake_multi_engine" in " ".join(c.cmdline()) for c in __import__("psutil").Process(
+            self.p.p.pid).children(recursive=True))
+
+    def test_it_answers_with_no_model_then_loads_it_when_asked(self):
+        self.assertIn("the model is not loaded", "\n".join(self.p.seen))
+        h = self.call("/health")
+        self.assertTrue(h["unloaded"])
+        self.assertEqual(h["max_context"], 4096)                  # (the config's, until the engine says it)
+        m = self.call("/api/models")
+        self.assertFalse(m["loaded"])
+        self.assertTrue(m["can_unload"])
+        try:
+            self.assertEqual(self.engines(), 0)                   # nothing started: no GPU memory taken
+        except ImportError:
+            pass
+        self.assertEqual(self.call("/models/load", {})["status"]["value"], "loaded")
+        self.assertTrue(self.p.until("loading the model now", 10))
+        self.assertTrue(self.call("/api/models")["loaded"])
+        self.assertFalse(self.call("/health")["unloaded"])
+        self.assertEqual(self.call("/models/load", {})["status"]["value"], "loaded")   # (once)
+        self.assertEqual("\n".join(self.p.seen).count("loading the model now"), 1)
+
+    def test_a_request_loads_it(self):
+        import urllib.error
+        try:   # (the fake engine answers ids the byte tokenizer has no text for: an error, after the load)
+            self.call("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4})
+        except urllib.error.HTTPError as e:
+            self.assertIn("outside the vocabulary", e.read().decode())
+        self.assertTrue(self.p.until("loading the model now", 10))
+        self.assertTrue(self.call("/api/models")["loaded"])
+
+    def test_the_context_changes_without_a_load(self):
+        out = self.call("/api/context", {"max_context": 8192})
+        self.assertEqual(out["reload"]["state"], "done")
+        self.assertEqual(self.call("/health")["max_context"], 8192)
+        self.assertFalse(self.call("/api/models")["loaded"])
+        self.assertTrue(self.p.until("will load with a 8192-token context", 10))
+
+
+class NotStarted(unittest.TestCase):
+    """StrataEngine.not_started: an engine that never ran is ended and closes quietly; restart() starts it."""
+
+    def test_an_engine_not_started_yet(self):
+        e = SRV.StrataEngine.not_started("/nonexistent/strata", ["--pack", "p", "--max-context", "8192"])
+        self.assertFalse(e.alive())
+        self.assertEqual((e.max_context, e.model_path, e.multi), (8192, "p", 0))
+        e.close()                                                  # (the server's end with no model loaded)
+        self.assertEqual(SRV.StrataEngine.not_started("x", []).max_context, 0)
+
+
 class App(unittest.TestCase):
     """mantissa_app.py: MANTISSA_WINDOW for the server, --browser for the browser; after an update the window opens
     again (MANTISSA_OPEN=0 only for the browser's page, which reloads by itself)."""

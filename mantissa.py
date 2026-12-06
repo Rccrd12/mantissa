@@ -1595,6 +1595,8 @@ def server_command(cfg_path: Path, a) -> tuple:
     if (WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) \
             and os.environ.get("MANTISSA_OPEN") != "0":  # (0: after the app's update - its page reloads by itself)
         cmd.append("--open")                           # a desktop: the browser opens when the model is ready
+    if os.environ.get("MANTISSA_START_UNLOADED") == "1":
+        cmd.append("--start-unloaded")                 # (Mantissa for Windows: the page at once, the model when chosen)
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else None
     gpus = str(a.gpus or a.gpu if a.gpus or a.gpu is not None else cfg.get("gpu", 0)).strip("[]").split(",")
@@ -1737,6 +1739,10 @@ def after_server(rc: int, a) -> int:
     if note.get("config") and Path(note["config"]).is_file() and time.time() - float(note.get("time") or 0) < 600:
         config, why = Path(note["config"]), note.get("why")
         port = note.get("port") or port
+    # Mantissa for Windows starts with no model loaded (--start-unloaded): one not loaded yet stays so when its settings
+    # or the address changed; a switch loads the model chosen
+    if os.environ.get("MANTISSA_START_UNLOADED") == "1" and not note.get("unloaded"):
+        os.environ["MANTISSA_START_UNLOADED"] = "0"
     for flag, v in (("--port", port), ("--host", a.host), ("--api-key", a.api_key),
                     ("--gpu", a.gpu), ("--gpus", a.gpus), ("--config", config)):
         if v is not None:
@@ -2876,7 +2882,8 @@ def main() -> int:
     setting_up = a.setup or a.check or a.model or a.model_dir or a.rebuild or a.repack or a.download_model
     if have and not setting_up and (a.calibrate or not a.no_start):
         pick = have[0]
-        if len(have) > 1:
+        # (Mantissa for Windows starts the most recently used one, not loaded: its Models page chooses among them)
+        if len(have) > 1 and os.environ.get("MANTISSA_START_UNLOADED") != "1":
             say()
             for i, c in enumerate(have, 1):
                 say(f"  {i}) {c.name}")
@@ -2887,6 +2894,8 @@ def main() -> int:
             if a.no_start:
                 return 0
         return start(pick, a)
+    if os.environ.get("MANTISSA_START_UNLOADED") == "1":
+        os.environ["MANTISSA_START_UNLOADED"] = "0"    # (the setup chose the model: it loads straight after it)
     if not have and a.calibrate:
         say("Nothing is set up yet: the setup runs first, then the measuring.")
     prev = read_json(have[0]) if have else {}

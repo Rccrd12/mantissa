@@ -67,7 +67,8 @@ Studio or Python to install: they are in this folder.
 2. The first time it checks the PC, asks how long the conversations may be, finds the model if it is already on the PC
    (or downloads it from Hugging Face after showing you the size and asking), and builds its index: about 20-60
    minutes, most of it the download.
-3. Mantissa's window opens when the model is ready (the page is also at http://127.0.0.1:8080/ in a browser).
+3. Mantissa's window opens (the page is also at http://127.0.0.1:8080/ in a browser): the first time with the model
+   loaded, later on its Models page with none loaded - choose one and its settings, then Load (or just write).
    Other programs talk to http://127.0.0.1:8080/v1 (OpenAI) or /v1/messages (Anthropic).
 
 Closing Mantissa's window stops it (START-MANTISSA.bat --browser: the page in the browser instead).

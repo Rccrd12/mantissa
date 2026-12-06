@@ -69,7 +69,7 @@ Type: filesandordirs; Name: "{app}\build-vision"
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
-Name: "{group}\Mantissa"; Filename: "{app}\START-MANTISSA.bat"; WorkingDir: "{app}"; IconFilename: "{app}\mantissa.ico"; Comment: "Start Mantissa: the model, and its window"; AppUserModelID: "Rccrd12.Mantissa"
+Name: "{group}\Mantissa"; Filename: "{app}\START-MANTISSA.bat"; WorkingDir: "{app}"; IconFilename: "{app}\mantissa.ico"; Comment: "Start Mantissa: its window, then the model you choose"; AppUserModelID: "Rccrd12.Mantissa"
 Name: "{group}\Mantissa - set up again"; Filename: "{app}\START-MANTISSA.bat"; Parameters: "--setup"; WorkingDir: "{app}"; IconFilename: "{app}\mantissa.ico"; Comment: "Another context length or model, or the setup again"
 Name: "{group}\Mantissa - check this PC"; Filename: "{cmd}"; Parameters: "/k ""{app}\START-MANTISSA.bat"" --check"; WorkingDir: "{app}"; IconFilename: "{app}\mantissa.ico"
 Name: "{group}\Mantissa - speed test"; Filename: "{cmd}"; Parameters: "/k ""{app}\START-MANTISSA.bat"" --bench"; WorkingDir: "{app}"; IconFilename: "{app}\mantissa.ico"; Comment: "A standard speed test of the installed model (a few minutes); writes mantissa-bench.txt"

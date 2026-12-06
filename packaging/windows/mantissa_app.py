@@ -5,9 +5,11 @@ folder; packaging/windows/package_app.py puts both there).
   in the browser), and that's all - a second engine would not fit beside the first.
 * Otherwise mantissa.py runs in this console, with the arguments given: the first time the setup on its own screen
   (the PC check, the context, the model found on the PC or downloaded after asking, its pack), then the model; every
-  later time the model straight away.  The page opens in Mantissa's own window when the model is ready
-  (mantissa_window.py: MANTISSA_WINDOW tells the server to use it; --browser: the browser instead) and the console
-  is minimized; closing the window, or the console, stops Mantissa.
+  later time the server straight away, with no model loaded (MANTISSA_START_UNLOADED: --start-unloaded): the page
+  opens at once on its Models page, where the model and its engine settings are chosen and Load loads it (a request
+  loads it too).  The page is in Mantissa's own window (mantissa_window.py: MANTISSA_WINDOW tells the server to use
+  it; --browser: the browser instead) and the console is minimized; closing the window, or the console, stops
+  Mantissa.
 * The dashboard downloaded an update (serve/update.py: the release's Mantissa-Setup.exe, checked against its sha256,
   noted in .mantissa-update.json) and Mantissa ended for it: the installer runs silently once every program of this
   folder has ended - no installer window, no admin, the models and the settings kept - and then this folder's
@@ -160,6 +162,7 @@ def use_window(argv: list) -> list:
 
 def main(argv: list) -> int:
     argv = use_window(argv)
+    os.environ.setdefault("MANTISSA_START_UNLOADED", "1")   # (an app: it opens, then the model is chosen; 0: loaded)
     if "--after-update" in argv:
         argv = [x for x in argv if x != "--after-update"]
         if not os.environ.get("MANTISSA_WINDOW"):  # (the browser's page that asked for it reloads by itself; the

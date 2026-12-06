@@ -23,7 +23,12 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   setup is the source's own: the context, the model found on the PC or downloaded after asking, the pack, the config,
   Mantissa's window opened when the model is ready.
 * `mantissa_app.py`: what the Start menu's "Mantissa" runs. A second start while Mantissa runs only brings its window
-  to the front (or opens the page). It sets `MANTISSA_WINDOW` for the server (`--browser`: not).
+  to the front (or opens the page). It sets `MANTISSA_WINDOW` for the server (`--browser`: not) and
+  `MANTISSA_START_UNLOADED=1` (unless set): `mantissa.py` starts the most recently used model's server with
+  `--start-unloaded` - no engine running, the page opened at once on `#models`, where the model and its engine
+  settings are chosen; Load (`/models/load`) or the first request loads it (`Service.standby`: the vision encoder
+  with it). A switch from the Models page loads the model chosen; new settings or a new address keep it unloaded
+  (the switch note's `unloaded`). The first start after the setup loads the model it set up.
 * `mantissa_window.py`: Mantissa's own window. With `MANTISSA_WINDOW`, the server's `--open` (`open_page`,
   serve/server.py) calls its `show()` when the model is ready instead of opening the browser: it starts the window
   with `pythonw.exe` (Microsoft Edge WebView2 through pywebview: the WebView2 Runtime is part of Windows 10 and 11),

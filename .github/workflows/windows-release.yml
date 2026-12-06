@@ -390,7 +390,7 @@ jobs:
 
           1. Run \`Mantissa-Setup.exe\` (it installs for your user only, no admin). Windows may say it protected your PC, because the installer is not signed yet: click **More info**, then **Run anyway**.
           2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long the conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it from Hugging Face after showing the size and asking, and builds its index.
-          3. Mantissa's window opens with the chat when the model is ready (in a browser too: \`http://127.0.0.1:8080/\`). Other programs can use \`http://127.0.0.1:8080/v1\` (OpenAI) or \`/v1/messages\` (Anthropic).
+          3. Mantissa's window opens with the chat (in a browser too: \`http://127.0.0.1:8080/\`). After the first time it opens at once with no model loaded: choose the model and its settings on the Models page and press **Load**, or just write. Other programs can use \`http://127.0.0.1:8080/v1\` (OpenAI) or \`/v1/messages\` (Anthropic).
 
           Built with CUDA ${CUDA_VERSION} for sm_75, 80, 86, 89 and 120 by the [windows-release workflow](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
           EOF

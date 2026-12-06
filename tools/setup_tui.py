@@ -318,9 +318,10 @@ class SetupApp(App):
         if is_ready(line):
             s["state"], s["since"], self.state[SERVE] = "ready", time.monotonic(), "ready"
             self.draw_tabs()
-        elif "reloading the model" in line or "the engine had stopped" in line:   # (a load again: from 0%)
-            self.query_one(Dashboard).load.reset()
+        elif "reloading the model" in line or "the engine had stopped" in line or "loading the model now" in line:
+            self.query_one(Dashboard).load.reset()             # (a load again, or the first of --start-unloaded: 0%)
             s["state"], s["since"], self.state[SERVE] = ("Reloading the model" if "reloading" in line else
+                                                         "Loading the model" if "loading the model now" in line else
                                                          "Starting the engine again"), time.monotonic(), "run"
         elif m:
             s["speed"] = f"{m.group(1)} tokens at {m.group(2)} tok/s"

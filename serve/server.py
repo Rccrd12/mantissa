@@ -834,6 +834,26 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             print(f"[mantissa] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
+class _NoProcess:
+    """StrataEngine.not_started's process: none yet - to whatever asks, one that has ended (closing it, ending it or
+    waiting for it does nothing)."""
+    pid = None
+    returncode = 0
+
+    def __init__(self):
+        import io
+        self.stdin, self.stdout = io.StringIO(), io.StringIO()
+
+    def poll(self):
+        return 0
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        pass
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -909,6 +929,34 @@ class StrataEngine:
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.lines: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True).start()
+
+    @classmethod
+    def not_started(cls, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
+                    env: dict | None = None) -> "StrataEngine":
+        """--start-unloaded: the engine as an idle unload leaves it - nothing running, nothing on the GPU - and started by
+        restart() when a request or the Models page's Load asks for it.  Its context is the config's --max-context until
+        the engine's READY says it (a request's size check comes before the start)."""
+        self = cls.__new__(cls)
+        self.spawn = (exe, list(args), cwd, log, env)
+        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
+        self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
+        self.log_path, self.log = log, subprocess.DEVNULL
+        self.proc = _NoProcess()
+        self.ended, self.end_reason = True, ""
+        ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else ""
+        self.max_context = int(ctx) if str(ctx).isdigit() else 0
+        self.can_stop = self.can_pause = False
+        self.multi = 0
+        self._routes, self._routes_lock, self._rids = {}, threading.Lock(), itertools.count(1)
+        self._tls = threading.local()
+        self.last = {}
+        self.info, self.vram = {}, []
+        self.prefill_tok_s_mean, self.progress = None, None
+        try:
+            self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
+        except (OSError, ValueError):
+            self.info["version"] = None
+        return self
 
     def set_context(self, n: int):
         """The next start's context: --max-context in the command (restart() runs it)."""
@@ -1083,13 +1131,15 @@ class StrataEngine:
             return None
 
     def restart(self):
-        """Start the engine again (the same command) after it died; the new process has its own line queue."""
-        try:
-            self.proc.kill()
-            self.proc.wait(timeout=20)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        wait_gpu_release(self.proc.pid)
+        """Start the engine again (the same command) after it died; the new process has its own line queue.  (The first
+        start, too, of an engine made by not_started.)"""
+        if self.proc.pid is not None:                   # (not_started's: no process yet)
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=20)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            wait_gpu_release(self.proc.pid)
         with self._routes_lock:                         # requests still waiting on the dead one: it is gone
             for q in self._routes.values():
                 q.put(None)
@@ -2381,6 +2431,10 @@ class Service:
         self.keep_alive_s = None                          # a request's keep_alive (None: idle_unload_s; -1: never)
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
+        # --start-unloaded: the model's first load, not done yet - what it does before and after the engine starts (the
+        # vision encoder: measured, then lent the engine's memory); None once the model has loaded
+        self.standby = None
+        self.standby_images = False                      # (the config has the vision encoder: the page offers pictures)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self.updater = Updater(MANTISSA_VERSION)             # About > Updates: a newer release, and updating to it
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
@@ -2537,13 +2591,19 @@ class Service:
         with self._engine_start:
             if self.engine.alive():                      # (another request started it meanwhile)
                 return
-            if self.unloaded:
-                print("[mantissa] loading the model again after an idle unload (a minute or so) ...", flush=True)
+            if self.standby is not None:                 # --start-unloaded: the first load (it starts the engine)
+                print("[mantissa] loading the model now (asked for by a request or the Models page; a minute or two) "
+                      "...", flush=True)
+                self.standby()
+                self.standby = None
             else:
-                code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
-                print(f"[mantissa] the engine had stopped (exit code {code}); starting it again "
-                      "(a minute or two) ...", flush=True)
-            self.engine.restart()
+                if self.unloaded:
+                    print("[mantissa] loading the model again after an idle unload (a minute or so) ...", flush=True)
+                else:
+                    code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
+                    print(f"[mantissa] the engine had stopped (exit code {code}); starting it again "
+                          "(a minute or two) ...", flush=True)
+                self.engine.restart()
             self.unloaded = False
             # the FIFO's places are the conversations the restarted engine reports: a start that came back with other
             # numbers (a different --parallel, no multi= at all) queued or over-admitted every request from here on
@@ -2653,8 +2713,17 @@ class Service:
         with self.status_lock:
             if self.reload and self.reload.get("state") in ("waiting", "running"):
                 raise ValueError("the model is already reloading")
-            self.reload = {"state": "waiting", "from": self.engine.max_context, "to": n, "started": time.time(),
-                           "error": None}
+            old = self.engine.max_context
+            if self.standby is not None and hasattr(self.engine, "set_context"):
+                # (--start-unloaded, not loaded yet: nothing to reload - the size its load will use, and saved)
+                self.engine.set_context(n)
+                self.engine.max_context = n
+                self._save_context(n)
+                self.reload = {"state": "done", "from": old, "to": n, "started": time.time(), "ended": time.time(),
+                               "error": None, "context": n}
+                print(f"[mantissa] the model will load with a {n}-token context (was {old})", flush=True)
+                return dict(self.reload)
+            self.reload = {"state": "waiting", "from": old, "to": n, "started": time.time(), "error": None}
             reload = dict(self.reload)
         threading.Thread(target=self._reload, args=(reload["from"], n), daemon=True).start()
         return reload
@@ -3140,7 +3209,10 @@ class Service:
 
     def _restart_into(self, p: Path, why: str):
         _, port = getattr(self, "listen", None) or ("127.0.0.1", None)
-        note = {"config": str(p.resolve()), "port": port, "why": why, "time": time.time()}
+        note = {"config": str(p.resolve()), "port": port, "why": why, "time": time.time(),
+                # (a model not loaded yet stays so after its settings or the address change; a switch loads the one
+                #  chosen)
+                "unloaded": self.standby is not None and why != "switch"}
         (self.models_root() / models.SWITCH_FILE).write_text(json.dumps(note), encoding="utf-8")
         self.model_restart = {"to": p.name, "why": why, "started": time.time()}
         threading.Thread(target=self._restart_for_models, args=(p.name, why), daemon=True).start()
@@ -3544,6 +3616,9 @@ class Service:
         media = media_of(messages)
         if media:
             inkling = getattr(self.template, "inkling", False)
+            if self.vision is None and self.standby is not None:   # (--start-unloaded: the encoder loads with the model)
+                with self._turn([False, False], cancel, units=None):
+                    self.ensure_engine()
             if self.vision is None and inkling:
                 # Inkling 2: mantissa-ik2 has no vision tower of its own (the GGUF leaves it out); with a "vision" entry in
                 # the config the image encoder (mantissa-vision and unsloth's mmproj) reads the pictures
@@ -3630,6 +3705,9 @@ class Service:
                 for _, (path, _) in enc:
                     f.write(path.read_bytes())
             self.embeddings.path = combined
+        if self.engine.max_context <= 0 and self.standby is not None:   # (--start-unloaded, a config with no
+            with self._turn([False, False], cancel, units=None):         #  --max-context: the load says it)
+                self.ensure_engine()
         if self.engine.max_context <= 0:   # (a reload / /models/load: the start has not reported its context yet)
             raise BadBody(503, "the model is starting; try again in a moment")
         room = self.context_room(len(ids))
@@ -6219,7 +6297,8 @@ def make_handler(svc: Service):
                                  "max_context": svc.engine.max_context, "model": svc.model,
                                  "max_text_file": text_file_limit(svc.engine.max_context),
                                  "model_label": svc.model_label,
-                                 "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
+                                 "images": svc.vision is not None or (svc.standby is not None and svc.standby_images),
+                                 "api_key": bool(svc.api_key), "defaults": rec,
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities)
                                  "videos": isinstance(svc.vision, Vision),
                                  "version": MANTISSA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
@@ -7470,6 +7549,9 @@ def main() -> int:
     ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
                     help="pack tokenizer directory (falls back to a byte tokenizer if absent)")
     ap.add_argument("--open", action="store_true", help="open the local page in the browser once the model is ready")
+    ap.add_argument("--start-unloaded", action="store_true",
+                    help="start without loading the model: the page and the API answer at once, and the model loads "
+                         "when the Models page's Load or a request asks for it (Mantissa for Windows starts so)")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help='unload the model after this many seconds without requests, so other programs can use the GPU '
                          'memory and the RAM; the next request loads it again (also "idle_unload_s" in the config; '
@@ -7557,34 +7639,43 @@ def main() -> int:
         # the engine lends the encoder the tail of its expert cache while it encodes, sized by what the encoder
         # measured on this GPU ("resident": true keeps the encoder running beside the model, holding its VRAM)
         on_demand = bool(vcfg) and vcfg.get("gpu") and not vcfg.get("resident")
-        engine_env = env
-        if on_demand:
-            fp = vision_footprint(vcfg, venv, Path(a.config).resolve().with_name("vision-memory.json"),
-                                  (gpu_list(cfg) or [0])[0])
-            if fp is None:
-                print("[mantissa] images: the vision encoder could not be measured on the GPU - it runs on the CPU",
+
+        def vision_before() -> dict:
+            """The image encoder before the engine starts - measured on the GPU (on demand), or started (resident, or on
+            the CPU) - and the engine's environment."""
+            nonlocal vcfg, on_demand, vision
+            engine_env = env
+            if on_demand:
+                fp = vision_footprint(vcfg, venv, Path(a.config).resolve().with_name("vision-memory.json"),
+                                      (gpu_list(cfg) or [0])[0])
+                if fp is None:
+                    print("[mantissa] images: the vision encoder could not be measured on the GPU - it runs on the CPU",
+                          flush=True)
+                    vcfg, on_demand = cpu_vision(vcfg), False
+                else:
+                    vcfg = dict(vcfg, max_tokens=fp[0])
+                    engine_env = dict(env, MANTISSA_VISION_LEND_MB=str((fp[1] >> 20) + 1))
+                    print(f"[mantissa] images: the vision encoder needs {fp[1] / 2**30:.2f} GB on this GPU at up to "
+                          f"{fp[0]} image tokens", flush=True)
+            if vcfg and not on_demand and vision is None:
+                if not vcfg.get("gpu"):
+                    vcfg = cpu_vision(vcfg)
+                print("loading the vision encoder ..." + (f" (on the CPU, up to {vcfg['max_tokens']} image tokens a "
+                                                          "picture)" if not vcfg.get("gpu") and vcfg.get("max_tokens")
+                                                         else ""), flush=True)
+                vision = Vision(vcfg, log=vlog, env=venv)
+            if len(gpu_list(cfg)) > 1:
+                print(f"[mantissa] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})",
                       flush=True)
-                vcfg, on_demand = cpu_vision(vcfg), False
-            else:
-                vcfg = dict(vcfg, max_tokens=fp[0])
-                engine_env = dict(env, MANTISSA_VISION_LEND_MB=str((fp[1] >> 20) + 1))
-                print(f"[mantissa] images: the vision encoder needs {fp[1] / 2**30:.2f} GB on this GPU at up to {fp[0]} "
-                      "image tokens", flush=True)
-        if vcfg and not on_demand:
-            if not vcfg.get("gpu"):
-                vcfg = cpu_vision(vcfg)
-            print("loading the vision encoder ..." + (f" (on the CPU, up to {vcfg['max_tokens']} image tokens a "
-                                                      "picture)" if not vcfg.get("gpu") and vcfg.get("max_tokens")
-                                                     else ""), flush=True)
-            vision = Vision(vcfg, log=vlog, env=venv)
-        print("loading the model (the first start takes a minute or two) ...", flush=True)
-        if len(gpu_list(cfg)) > 1:
-            print(f"[mantissa] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
-        t0 = time.time()
-        engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
-        engine.load_s = round(time.time() - t0, 1)      # (the dashboard's estimate of a reload: this start's time)
-        warn_tight_ram(engine.info.get("arena_mib"))
-        if on_demand:
+            return engine_env
+
+        def vision_after(engine) -> None:
+            """The engine has started: the encoder it lends memory to (on demand), or on the CPU when it can't."""
+            nonlocal vcfg, vision
+            engine.load_s = round(time.time() - engine.t0, 1)   # (the dashboard's estimate of a reload: this start's)
+            warn_tight_ram(engine.info.get("arena_mib"))
+            if not on_demand:
+                return
             lent = int(engine.info.get("vision_lend") or 0)
             if lent > 0:
                 vision = Vision(dict(vcfg, cpu_max_tokens=(cfg.get("vision") or {}).get("max_tokens")), log=vlog,
@@ -7601,14 +7692,42 @@ def main() -> int:
                       f"runs on the CPU (up to {cap} image tokens a picture; \"resident\": true in the config's "
                       "\"vision\" keeps it on the GPU beside the model)", flush=True)
                 vision = Vision(vcfg, log=vlog, env=venv)
+
+        if a.start_unloaded:
+            # Mantissa for Windows (the app): the page opens at once, and the model loads when it is chosen - the Models
+            # page's Load, or the first request; the vision encoder with it (Service.standby)
+            engine = StrataEngine.not_started(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"),
+                                              env=env)
+
+            def first_load():
+                exe, args_, cwd, log_, _ = engine.spawn
+                engine.spawn = (exe, args_, cwd, log_, vision_before())
+                engine.t0 = time.time()
+                engine.restart()
+                vision_after(engine)
+                svc.vision = vision
+        else:
+            first_load = None
+            engine_env = vision_before()
+            print("loading the model (the first start takes a minute or two) ...", flush=True)
+            t0 = time.time()
+            engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
+            engine.t0 = t0
+            vision_after(engine)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."],
             tok_s=float(os.environ.get("MANTISSA_MOCK_TOK_S") or 0) or None), None, {}
+        first_load = None
     svc = Service(engine, tok, template,
                   model_name=cfg.get("model_name", "qwen4-35b-a3b"), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
+    if first_load is not None:
+        svc.standby, svc.unloaded = first_load, True
+        svc.standby_images = bool(cfg.get("vision"))
+        print("[mantissa] the model is not loaded: it loads when the Models page's Load, or a request, asks for it",
+              flush=True)
     if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO
         svc.fifo.set_capacity(engine.multi)
         print(f"[mantissa] {engine.multi} conversations at once (--parallel)", flush=True)
@@ -7700,8 +7819,9 @@ def main() -> int:
                   "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Mantissa " + str(a.port) + "\" "
                   "-Direction Inbound -Protocol TCP -LocalPort " + str(a.port) + " -Action Allow -Profile Private\n"
                   "       (and set this network to Private in Windows' network settings)", flush=True)
-    if a.open:
-        open_page(f"http://{here}:{a.port}/", lambda why: request_stop(stop, why))
+    if a.open:   # (not loaded yet: the page opens on the Models page, where the model is chosen and loaded)
+        open_page(f"http://{here}:{a.port}/" + ("#models" if svc.standby is not None else ""),
+                  lambda why: request_stop(stop, why))
     # SIGTERM (llama-swap's cmdStop, systemd), SIGHUP (the terminal closed), Ctrl+C, Windows' Ctrl+Break and - with
     # --parent-pipe - the end of mantissa.py (watch_parent) end the server alike: the engine gets QUIT and time to keep its
     # conversation.  A second signal while that runs (systemd signals the whole group, then the supervisor again) is

@@ -13,7 +13,8 @@ It needs the NVIDIA driver 580 or newer, 6 GB of VRAM or more (8 GB recommended)
   build: the first start checks the PC, asks for the context length, finds the model on the PC or downloads it after
   asking, builds its index, then opens the page in Mantissa's own window (Microsoft Edge WebView2, part of Windows 10
   and 11), with its icon in the taskbar; the console with the setup and the engine's log is minimized meanwhile.
-  Later starts load the model straight away. Starting it while it's already running brings the window to the front.
+  Later starts open the window at once with no model loaded, on the Models page: pick the model and its engine
+  settings there and press **Load** (or just write: the first message loads it). Nothing uses the GPU until then. Starting it while it's already running brings the window to the front.
   Closing the window stops Mantissa. The page is still a web page: a browser at `http://127.0.0.1:8080/`, or your
   phone, opens it as before, and `START-MANTISSA.bat --browser` starts Mantissa with the page in the browser instead
   of the window. The window keeps its own settings and chats (in the install folder's `webview`), so chats written
