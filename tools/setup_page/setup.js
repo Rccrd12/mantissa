@@ -321,7 +321,7 @@ function drawChoices(q) {
   $("model-about").textContent = m.about || "";
   $("row-quant").hidden = m.quants.length < 2;
   dropdown($("quant"), m.quants, form.quant, (i) => { form.quant = i; drawChoices(q); });
-  $("quant-about").textContent = qu.about || "";
+  $("quant-about").textContent = "A larger quant answers a little better, and takes more space and memory.";
   segs($("contexts"), m.contexts.map((c) => [c.label, c.note]), form.context, (i) => { form.context = i; drawChoices(q); });
   const memory = qu.memory ? qu.memory[form.context] : "";
   const ctx = m.contexts[form.context];
