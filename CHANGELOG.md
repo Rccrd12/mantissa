@@ -16,6 +16,16 @@ console's font (GDI) which of them it has and, where it lacks them, draws with t
 the digits as wide as before, the logo a column a pixel, the sparkline in three steps, the spinner as `|/-\`. Windows
 Terminal, VS Code's terminal and Linux keep the drawing as it was.
 
+**The Models page lists each model once, its quants under it.** Every quant was a row of its own, so Qwen4-35B-A3B
+appeared twice (UD-IQ4_XS and UD-Q4_K_S) beside Inkling 2 Mini. Now Qwen4-35B-A3B and Inkling 2 Mini have a row each,
+with their engine settings and actions as before, and under it a **Quantization** list: the quant the model runs
+(ticked, *In use*), the ones downloaded here (*Switch to this*, the engine settings kept) and, folded away, the ones the
+setup can download, GSQ-RCO IQ3_XXS included, each with its size and its own Download button and progress.
+
+- **The GPUs column said "0"**, the GPU's number. It is now **GPU** and names the card (RTX 5070 Laptop) when the PC has
+  one, its number when it has several (GPU 0, GPU 0, 1), the full name and VRAM in its tooltip. A config that names no
+  GPU (Inkling 2 Mini's showed a dash) says the GPU 0 the engine starts on.
+
 **A request that asks for more tokens than the context has left gets an answer, not an error.** The server rejected
 any request whose prompt plus max tokens exceeded the context, with "requests are never truncated": an agent that
 asks for nearly the whole context on every call (Lumo asked 122,872 of 131,072 tokens) stopped as soon as its prompt

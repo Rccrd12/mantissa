@@ -178,6 +178,7 @@ class Settings(unittest.TestCase):
         qm, im = out["models"][1], out["models"][0]
         self.assertEqual((qm["running"], qm["quant"], qm["family"]), (True, "unsloth UD-Q4_K_S", "qwen"))
         self.assertEqual((im["running"], im["quant"], im["family"], im["size"]), (False, "ik2", "ik2", 1000))
+        self.assertEqual(qm["key"], "qwen4-35b")              # (the setup's key: the page matches the catalog's quants by it)
         self.assertEqual((qm["contexts"], im["contexts"]), (M.QWEN_CONTEXTS, M.CONTEXTS))
         self.assertEqual([x["index"] for x in out["gpus"]], [0, 1])               # (GPU 1: named by a config only)
 
