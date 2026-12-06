@@ -111,6 +111,18 @@ class TestText(unittest.TestCase):
         self.assertEqual(labels, [("1", "1"), ("2", "2")])
 
 
+class TestBoard(unittest.TestCase):
+    def test_what_the_card_says_is_never_a_command(self):
+        b = W.Board(W.WindowBridge(None), "9", "START-MANTISSA.bat", None)
+        b.ev_step(5, "the model")
+        b.ev_say("  The model is 27.1 GB in 2 files")
+        b.ev_say(r"    mkdir D:\models\Qwen")
+        b.ev_say(r"    D:\models\Qwen   (412 GB free there)")
+        b.ev_say("  > curl -L -o a.gguf https://huggingface.co/x")
+        b.ev_say("mkdir D:\\models")
+        self.assertEqual(b.last, "The model is 27.1 GB in 2 files")
+
+
 class TestPage(unittest.TestCase):
     def tearDown(self):
         S.UI = None
@@ -166,6 +178,35 @@ class TestPage(unittest.TestCase):
         s = r.state(lambda s: s["phase"] == "starting")
         code, _ = call(r.url, "POST", "/api/app/quit", {}, headers={"X-Mantissa-App": "secret-of-this-start"})
         self.assertEqual(code, 409)
+
+    def test_the_models_folder_typed_or_picked_and_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def body():
+                S.step(2, "your choices")
+                return S.UI.folder("Where should the model go?", ["a fast SSD"], Path(tmp) / "models", 1.0, "Qwen")
+
+            r = Run(body)
+            s = r.state(lambda s: s["question"] is not None)
+            q = s["question"]
+            self.assertEqual((q["kind"], q["path"], q["sub"]), ("folder", str(Path(tmp) / "models"), "Qwen"))
+            self.assertEqual(q["info"]["error"], "")                # (not there yet: made by the download)
+            code, info = call(r.url, path="/api/folder?path=relative/path", token=r.token)
+            self.assertTrue(info["error"])
+            code, info = call(r.url, path="/api/folder?path=" + str(Path(tmp) / "x"), token=r.token)
+            self.assertEqual(info["error"], "")
+            self.assertGreater(info["free_gb"], 0)
+            self.assertEqual(call(r.url, "POST", "/api/answer", {"id": q["id"], "value": "nope"}, r.token)[0], 409)
+            want = str(Path(tmp) / "elsewhere")
+            self.assertEqual(call(r.url, "POST", "/api/answer", {"id": q["id"], "value": want}, r.token)[0], 200)
+            r.end()
+            self.assertEqual(r.result, want)
+
+    def test_a_folder_without_room_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("free there", W.folder_info(tmp, 1e9)["error"])
+            (Path(tmp) / "Qwen").mkdir()
+            (Path(tmp) / "Qwen" / "a.gguf").write_bytes(b"x" * 1000)
+            self.assertEqual(W.folder_info(tmp, 0.0000005, "Qwen")["need_gb"], 0)   # (a download begun there counts)
 
     def test_only_this_start_and_this_pc_reach_the_api(self):
         def body():

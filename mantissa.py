@@ -2695,6 +2695,16 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: flo
     return keys[pick]
 
 
+def ask_models_dir(models: Path, m: dict, quant: str) -> Path:
+    """(The setup in Mantissa for Windows' window: tools/setup_web.py) where the models go - the page's folder card,
+    typed or picked with Windows' folder dialog, checked for room - instead of --models-dir."""
+    need = float(m["download_gb"]) + float(m.get("also_gb") or 0) + 3      # (offer_download's own margin: the pack)
+    path = S.UI.folder("Where should the model go?",
+                       ["Mantissa downloads the model into a folder of its own inside this one. Use a fast SSD: the "
+                        "engine reads the experts from there while it answers."], models, need, QWEN_UNSLOTH[quant][0])
+    return Path(path).expanduser().resolve() if path else models
+
+
 def set_up_qwen(a, prev: dict) -> Path | None:
     """Qwen4-35B-A3B's steps 1-8: the PC (NVIDIA from V100), the context, the engine (build/mantissa), the files (pinned,
     sha256-checked), the pack and the MTP drafter, the config; then the drafter measured."""
@@ -2727,6 +2737,8 @@ def set_up_qwen(a, prev: dict) -> Path | None:
         f"; its KV cache: {qwen_kv_gb(ctx, quant, kv):.1f} GB of VRAM" + (" (4-bit)" if kv == "q4_0" else "")))
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else N.own_models_dirs(ROOT)[0])
+    if getattr(S.UI, "in_window", False) and not a.models_dir and not a.model_dir:
+        models = ask_models_dir(models, m, quant)       # (Mantissa for Windows' window: --models-dir as a question)
     d = qwen_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3

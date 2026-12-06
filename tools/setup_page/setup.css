@@ -139,6 +139,14 @@ button{font:inherit;color:inherit}
            color:var(--accent-text);white-space:nowrap}
 .opt__about{grid-column:2 / -1;margin-top:6px;font-size:13px;color:var(--ink-muted);line-height:1.5}
 .opt:not(.is-on) .opt__about{display:none}
+.folder{display:flex;gap:8px;margin-top:16px}
+.field{flex:1;min-width:0;height:40px;padding:0 12px;border-radius:var(--r-ctl);border:1px solid var(--ctl-bd);
+       background:var(--inset);color:var(--ink);font:13.5px/1 var(--mono);user-select:text;cursor:text}
+.field:hover{border-color:var(--ctl-bd-hover)}
+.field:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-tint)}
+.folder .btn{height:40px}
+.folder__info{margin:8px 0 0;font-size:13.5px;color:var(--ok-text)}
+.folder__info.is-bad{color:var(--danger-text)}
 .ask__outro{margin:12px 0 0;font-size:13px;color:var(--ink-faint)}
 .ask__actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;align-items:center;margin-top:18px}
 .ask__actions .grow{flex:1}

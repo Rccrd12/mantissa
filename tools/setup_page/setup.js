@@ -218,12 +218,16 @@ function drawAsk(s) {
   shownQ = q.id;
   pick = q.default || 0;
   box.className = `card ask ask--${q.kind}`;
-  const kicker = { fail: "What went wrong", nothing: "Nothing to start yet", choose: "Your choice" }[q.kind] || "Question";
+  const kicker = { fail: "What went wrong", nothing: "Nothing to start yet", choose: "Your choice", folder: "Your choice" }[q.kind] || "Question";
   const kids = [h("div", { class: "ask__kicker" }, kicker), h("h2", { class: "ask__title" }, cap(q.question))];
   for (const t of q.intro || []) if (t) kids.push(h("p", { class: "ask__text" }, cap(t)));
   kids.push(...context(q.context || []));
   let actions;
-  if (q.kind === "choose") {
+  if (q.kind === "folder") {
+    kids.push(folderField(q));
+    actions = [h("span", { class: "grow" }),
+               h("button", { class: "btn btn--pri", id: "go", onclick: () => answer(q, $("folder").value) }, "Continue")];
+  } else if (q.kind === "choose") {
     kids.push(h("ul", { class: "opts", role: "radiogroup", "aria-label": q.question }, q.options.map((o, i) => option(o, i))));
     for (const t of q.outro || []) if (t) kids.push(h("p", { class: "ask__outro" }, t));
     actions = [h("span", { class: "keys grow" }, h("kbd", {}, "↑"), " ", h("kbd", {}, "↓"), " choose  ", h("kbd", {}, "Enter"), " continue"),
@@ -241,9 +245,45 @@ function drawAsk(s) {
   }
   kids.push(h("div", { class: "ask__actions" }, actions));
   box.replaceChildren(...kids);
-  const first = box.querySelector(q.kind === "choose" ? ".opt.is-on" : ".btn--pri");
+  if (q.kind === "folder") showFolder(q.info);
+  const first = box.querySelector(q.kind === "choose" ? ".opt.is-on" : q.kind === "folder" ? "#go" : ".btn--pri");
   if (first) first.focus({ preventScroll: true });
   $("body").scrollTop = 0;
+}
+
+// ------------------------------------------------------------------------------------------------ a folder
+/** The models folder: its path (typed, or picked with Windows' own dialog), then the room there, checked as it is typed. */
+function folderField(q) {
+  const input = h("input", { class: "field", id: "folder", type: "text", spellcheck: "false", autocomplete: "off",
+                             value: q.path, "aria-label": "The models folder" });
+  let timer = null;
+  input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => checkFolder(input.value), 250); });
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); answer(q, input.value); } });
+  const row = h("div", { class: "folder" }, input);
+  if (q.can_pick) {
+    row.append(h("button", { class: "btn", onclick: async (e) => {
+      e.currentTarget.disabled = true;
+      try {
+        const r = await api("/api/pick-folder", { start: input.value });
+        if (r.path) { input.value = r.path; checkFolder(r.path); }
+      } finally { e.currentTarget.disabled = false; }
+    } }, "Browse…"));
+  }
+  return h("div", {}, row, h("p", { class: "folder__info", id: "folder-info" }),
+           h("p", { class: "ask__outro" }, `The model goes into its own folder inside it: ${q.sub}`));
+}
+
+async function checkFolder(path) {
+  try { showFolder(await api(`/api/folder?path=${encodeURIComponent(path)}`)); } catch (e) { /* typed on */ }
+}
+
+function showFolder(info) {
+  const el = $("folder-info");
+  if (!el || !info) return;
+  el.classList.toggle("is-bad", !!info.error);
+  el.textContent = info.error || `${Math.round(info.free_gb)} GB free there · the model needs about ${Math.round(info.need_gb)} GB`;
+  const go = $("go");
+  if (go) go.disabled = !!info.error;
 }
 
 function cap(t) { t = String(t || "").trim(); return t.charAt(0).toUpperCase() + t.slice(1); }
@@ -291,8 +331,12 @@ async function answer(q, i) {
   if (!q || shownQ !== q.id) return;
   for (const b of $("ask").querySelectorAll("button")) b.disabled = true;
   try {
-    const r = await api("/api/answer", { id: q.id, value: q.kind === "choose" ? i : valueOf(q, i) });
-    if (!r.ok) shownQ = null;
+    const value = q.kind === "choose" ? i : q.kind === "folder" ? i : valueOf(q, i);
+    const r = await api("/api/answer", { id: q.id, value });
+    if (!r.ok && q.kind === "folder") {
+      for (const b of $("ask").querySelectorAll("button")) b.disabled = false;
+      checkFolder(value);
+    } else if (!r.ok) shownQ = null;
   } catch (e) {
     for (const b of $("ask").querySelectorAll("button")) b.disabled = false;
   }

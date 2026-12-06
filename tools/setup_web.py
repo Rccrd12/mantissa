@@ -98,6 +98,19 @@ def question_of(text: str, choices: list, default: str) -> tuple:
     return q, labels, choices.index(default) if default in choices else 0
 
 
+class WindowBridge(Bridge):
+    """The Bridge with what only the window asks: a folder (setup.UI.folder, when setup.UI.in_window)."""
+    in_window = True
+
+    def folder(self, question: str, intro: list, default, need_gb: float, sub: str = ""):
+        """Where the models go: the path typed or picked on the page (checked there: writable, room for the model)."""
+        if not self._here():
+            return None
+        path = self._wait("folder", question.strip(), list(intro), str(default), float(need_gb), sub)
+        self._note("answer", f"  {question.strip()} {path}")
+        return path
+
+
 class Board:
     """What the page shows, made from the Bridge's events (one thread: pump) - the steps with their checks and output,
     what runs now, the progress bar, the question waiting for an answer - and the page's answers back to the setup."""
@@ -156,10 +169,11 @@ class Board:
         self.out("say", msg)
         line = msg.strip()
         self.said.append(msg)
+        indent = len(msg) - len(msg.lstrip(" "))
         if line.endswith("..."):                        # "Compiling the engine for sm_86 (...) ...": what runs now
             self.doing, self.doing_since, self.said_doing = line.rstrip(". "), time.time(), True
-        elif line and not line.startswith(">"):
-            self.last = line
+        elif line and not line.startswith(">") and indent < 4 and not COMMAND.match(line):
+            self.last = line                            # (a command, a path set in: not what the card says)
 
     def ev_step(self, n: int, title: str) -> None:
         self.end_step()
@@ -244,6 +258,12 @@ class Board:
                       list(range(len(options))), default, [" ".join(x.strip() for x in outro)] if outro else [],
                       paragraphs(self.said))
 
+    def ev_folder(self, question: str, intro: list, default: str, need_gb: float, sub: str, fut: Future) -> None:
+        """Where the models go: a path, typed or picked (Browse... : Windows' own folder dialog)."""
+        self.ask_page("folder", fut, question, [" ".join(x.strip() for x in intro)], [], [], 0, [], [])
+        self.question.update({"path": default, "need_gb": need_gb, "sub": sub, "can_pick": os.name == "nt",
+                              "info": folder_info(default, need_gb, sub)})
+
     def ev_fail(self, msg: str, hint, fut: Future) -> None:
         self.end_step("fail")
         self.doing, self.bar = "", None
@@ -306,12 +326,18 @@ class Board:
             if self.pending is None or self.pending[0] != qid:
                 return False
             _, fut, values = self.pending
-            if value not in values:
+            if self.question and self.question["kind"] == "folder":
+                q = self.question
+                info = folder_info(value if isinstance(value, str) else "", q["need_gb"], q["sub"])
+                if info["error"]:
+                    return False
+                value = info["path"]
+            elif value not in values:
                 return False
             self.pending, self.question = None, None
             if value == "retry":
                 self.retry = True
-            self.said = []
+            self.said, self.last = [], ""                # (what led to the question is not what runs after it)
             self.rev += 1
             self.cv.notify_all()
         fut.set_result(value)
@@ -386,6 +412,10 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if u.path == "/api/state":
                     return self._json(self.board.wait(int(q.get("rev", "-1"))))
+                if u.path == "/api/folder":             # (what the page says under the path as it is typed)
+                    asked = self.board.question or {}
+                    return self._json(folder_info(q.get("path", ""), float(asked.get("need_gb") or 0),
+                                                  str(asked.get("sub") or "")))
                 if u.path == "/api/out":
                     return self._json(self.board.lines(int(q.get("step", "0")), int(q.get("from", "0"))))
             except ValueError:
@@ -423,9 +453,78 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 ok = False
             return self._json({"ok": ok}, 200 if ok else 409)
+        if u.path == "/api/pick-folder":                # (Browse...: Windows' own folder dialog)
+            return self._json({"path": pick_folder(str(body.get("start") or ""))})
         if u.path == "/api/open-log":
             return self._json({"ok": open_file(self.board.log_path)})
         return self._json({"error": "not found"}, 404)
+
+
+def folder_info(raw: str, need_gb: float, sub: str = "") -> dict:
+    """A models folder typed or picked on the page: the path it means, the free space there, and why it cannot be
+    used (empty when it can).  need_gb: what the model needs, less what is already in <path>/<sub> (a download begun
+    there before)."""
+    import shutil
+    raw = str(raw or "").strip().strip('"')
+    out = {"path": raw, "free_gb": None, "need_gb": round(need_gb, 1), "error": ""}
+    if not raw:
+        out["error"] = "Write the folder's whole path, or choose it with Browse."
+        return out
+    p = Path(os.path.expandvars(raw)).expanduser()
+    if not p.is_absolute() or (os.name == "nt" and not p.drive):
+        out["error"] = r"Write the folder's whole path, for example D:\Mantissa-models."
+        return out
+    out["path"] = str(p)
+    base = p
+    while not base.exists() and base.parent != base:
+        base = base.parent
+    if not base.is_dir():
+        out["error"] = f"{base} is a file, not a folder." if base.exists() else f"{p.anchor} is not a drive on this PC."
+        return out
+    if not os.access(base, os.W_OK):
+        out["error"] = "Mantissa cannot write there: choose a folder of yours."
+        return out
+    have = 0
+    if sub and (p / sub).is_dir():
+        have = sum(f.stat().st_size for f in (p / sub).glob("*.gguf") if f.is_file()) / 1e9
+    need = max(0.0, need_gb - have)
+    free = shutil.disk_usage(base).free / 1e9
+    out.update(free_gb=round(free, 1), need_gb=round(need, 1))
+    if free < need:
+        out["error"] = f"Only {free:.0f} GB free there: the model needs about {need:.0f} GB."
+    return out
+
+
+PICK_PS = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.FolderBrowserDialog
+$d.Description = 'Where Mantissa keeps its models (each in a folder of its own)'
+$d.ShowNewFolderButton = $true
+if ($env:MANTISSA_PICK_START -and (Test-Path $env:MANTISSA_PICK_START)) { $d.SelectedPath = $env:MANTISSA_PICK_START }
+$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false }
+if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }
+"""
+
+
+def pick_folder(start: str = "") -> str:
+    """Windows' own folder dialog, in front of the window: the folder chosen, or "" (cancelled, or not Windows)."""
+    if os.name != "nt":
+        return ""
+    import base64
+    import subprocess
+    base = Path(start)
+    while start and not base.exists() and base.parent != base:
+        base = base.parent
+    cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
+           base64.b64encode(PICK_PS.encode("utf-16-le")).decode("ascii")]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=3600, env=dict(os.environ, MANTISSA_PICK_START=str(base)),
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.decode("utf-8", "replace").strip()
 
 
 def static(path: str) -> Path | None:
@@ -529,13 +628,12 @@ def run(body, version: str, log_path: Path | None, me: str, note_path: str | Non
     RETRY_EXIT (Mantissa.exe starts the setup again), Close ends Mantissa.  A stop (the window closed) is a
     KeyboardInterrupt here.  log_path: the setup's whole output."""
     import setup as S
-    bridge = Bridge(log_path)
+    bridge = WindowBridge(log_path)
     board = Board(bridge, version, me, log_path)
     page = Page(board, port, app_token).start()
     pump = threading.Thread(target=board.pump, name="setup-board", daemon=True)
     pump.start()
-    S.UI = bridge
-    S.UI.in_window = True                               # (setup.fail: the page says why, not the window's own splash)
+    S.UI = bridge                                       # (in_window - setup.fail: the page says why, not the splash)
     ends: queue.SimpleQueue = queue.SimpleQueue()
 
     def work():
@@ -659,6 +757,11 @@ def demo_body(fast: float = 1.0):
                       [("16K tokens", None, None), ("32K tokens", None, None), ("64K tokens", "recommended", None),
                        ("128K tokens", None, None), ("256K tokens", None, None)], 2)
     S.ok(f"context: {[16384, 32768, 65536, 131072, 262144][ctx]} tokens; its KV cache: 0.7 GB of VRAM")
+    where = S.UI.folder("Where should the model go?", ["Mantissa downloads the model into a folder of its own inside "
+                                                       "this one. Use a fast SSD: the engine reads the experts from "
+                                                       "there while it answers."],
+                        Path.home() / "Mantissa-data" / "models", 30.1, "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS")
+    S.ok(f"model folder: {Path(where) / 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS'}")
     S.step(3, "Python packages")
     S.say("  Checking the Python packages ...")
     nap(1.2)
