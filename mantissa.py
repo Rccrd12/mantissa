@@ -155,7 +155,14 @@ QWEN_UNSLOTH = {key: (f"Qwen4-35B-A3B-{quant}",
                       QWEN4_MANIFEST if key == QWEN4 else
                       ROOT / "tools" / "qwen" / f"download_qwen4_35b_{quant[3:].lower()}.json", QWEN4_MODEL_NAME)
                 for key, quant in Q.QWEN4_QUANTS.items()}
-QWEN_QUANTS = tuple(QWEN_UNSLOTH)
+QWEN_QUANTS = tuple(QWEN_UNSLOTH)      # (the setup's menu and its recommendation: unsloth's, smallest first)
+# and the other publishers' (mantissa_quants.QWEN4_EXPERIMENTAL), set up only when --qwen-quant names one; each in
+# tools/qwen/download_qwen4_35b_<quant>.json (GSQ-RCO-IQ3_XXS: download_qwen4_35b_gsq_rco_iq3_xxs.json)
+QWEN_UNSLOTH |= {key: (f"Qwen4-35B-A3B-{quant}",
+                       ROOT / "tools" / "qwen" / f"download_qwen4_35b_{quant.lower().replace('-', '_')}.json",
+                       QWEN4_MODEL_NAME)
+                 for key, (_, quant) in Q.QWEN4_EXPERIMENTAL.items()}
+QWEN_KEYS = tuple(QWEN_UNSLOTH)        # (what --qwen-quant takes)
 # Inkling 2 Mini as unsloth publishes it (the Windows release downloads it; Lumo starts it): where --import-model puts it
 INKLING_DIR, INKLING_FILE, INKLING_MMPROJ = "Inkling-2-Mini", "Inkling-2-Mini-UD-Q4_K_XL.gguf", "mmproj-BF16.gguf"
 # the RAM the PC keeps besides the experts (the system, the engine's dense weights and buffers, the KV cache it streams,
@@ -2053,7 +2060,8 @@ def qwen_entry(quant: str = QWEN4) -> dict:
     if not man.get("files") or not man.get("revision") or not man.get("ngram"):
         fail(f"{path} is missing or damaged", f"restore it (git checkout tools/qwen/{path.name})")
     src = man.get("sources") or {}
-    return {"about": f"{man.get('model', 'Qwen4-35B-A3B')} in unsloth's {man.get('quant', 'UD-Q4_K_S')} GGUF "
+    return {"about": f"{man.get('model', 'Qwen4-35B-A3B')} in {man.get('publisher', 'unsloth')}'s "
+                     f"{man.get('quant', 'UD-Q4_K_S')} GGUF "
                      f"({man.get('about', '')}); {man.get('license', 'Apache License 2.0')}",
             "format": "qwen-gguf", "repo": man["repo"], "revision": man["revision"],
             "folder": man.get("folder", ""),
@@ -2061,6 +2069,7 @@ def qwen_entry(quant: str = QWEN4) -> dict:
             "sha256": {k: v[1] for k, v in man["files"].items()},
             "sources": {k: (v["repo"], v["revision"]) for k, v in src.items()},
             "source_folders": {k: v.get("folder", "") for k, v in src.items()},
+            "hub_names": dict(man.get("hub_names") or {}),
             "ngram": man["ngram"], "mtp": man.get("mtp"),
             "download_gb": sum(v[0] for v in man["files"].values()) / 1e9,
             "ngram_gb": man["files"][man["ngram"]][0] / 1e9,
@@ -2755,7 +2764,7 @@ def model_option(a) -> str | None:
         return None
     hit = Q.resolve(a.model)
     if hit is None:
-        return f"--model {a.model}: not a model this setup knows - " + ", ".join(QWEN_QUANTS)
+        return f"--model {a.model}: not a model this setup knows - " + ", ".join(QWEN_KEYS)
     _family, key = hit
     given = getattr(a, "qwen_quant", None)
     if key is not None and given and given != key:
@@ -2791,11 +2800,12 @@ def main() -> int:
                     help="download the model without asking (the commands and the size are still printed)")
     ap.add_argument("--model", metavar="MODEL",
                     help=f"which model (default: {QWEN4}): " + ", ".join(Q.QWEN4_IDS[:2]))
-    ap.add_argument("--qwen-quant", choices=list(QWEN_QUANTS),
+    ap.add_argument("--qwen-quant", choices=list(QWEN_KEYS),
                     help=f"Qwen's files: one of unsloth's Q3 / Q4 GGUFs of Qwen4-35B-A3B - {QWEN4} = UD-Q4_K_S (~34 GB; "
                          "one 8 GB GPU and 32 GB of RAM), qwen4-35b-iq3_xxs = UD-IQ3_XXS (~29 GB, the least RAM) ... "
                          "qwen4-35b-q4_k_xl = UD-Q4_K_XL (~36 GB); the same as --model <key>.  Not given: asked, the "
-                         "one this PC's RAM fits recommended")
+                         "one this PC's RAM fits recommended.  Experimental, only when named here: qwen4-35b-gsq-iq3_xxs "
+                         "= ISTA-DASLab's GSQ-RCO IQ3_XXS (15.5 GB, with unsloth's n-gram table; 11.3 GiB of experts)")
     ap.add_argument("--model-dir", help="use the model's files you already have: their folder; it must be writable - "
                                         "the pack is written inside it")
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "

@@ -80,6 +80,28 @@ class CompatibilityTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), before)
             self.assertEqual(len(json.loads((root / "compat-bf16.json").read_text())["tensors"]), 7)
 
+    def test_bf16_embedding_and_attention_are_served_natively(self):
+        # ISTA-DASLab's GSQ-RCO GGUFs: token_embd and the QSA attn_k / attn_v in BF16. The engine reads them from the
+        # GGUF (NativeEmbed; NativeDense as Q8_0), so the pack keeps only their shape, as for a quantized tensor; the
+        # BF16 control weights still go into dense.bin.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            source = root / "model.gguf"
+            values = np.linspace(-1, 1, 256, dtype=np.float32).reshape(2, 128)
+            served = ["token_embd.weight", "blk.3.attn_k.weight", "blk.3.attn_v.weight"]
+            write_gguf(source, [(n, values, Q.BF16) for n in served] + [
+                ("blk.3.indexer.k_proj.weight", values, Q.BF16),
+                ("blk.3.attn_q.weight", values, Q.Q8_0),
+            ])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(iq_pack.index_standalone(source, root, iq_pack.Model(source)), 0)
+            _, rows = iq_pack.read_index(root / "index.txt")
+            for name in served + ["blk.3.attn_q.weight"]:
+                self.assertEqual(rows[name][4], "0", name)
+                self.assertEqual(rows[name][9], "8", name)
+            self.assertEqual(rows["blk.3.indexer.k_proj.weight"][2], "4")
+            self.assertEqual((root / "dense.bin").read_bytes()[:512], quants.quantize(values, Q.BF16).tobytes())
+
     def test_default_still_refuses_inexact_f32_router(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)

@@ -106,8 +106,13 @@ QWEN4 = "qwen4-35b"
 QWEN4_QUANTS = {"qwen4-35b-iq3_xxs": "UD-IQ3_XXS", "qwen4-35b-iq3_s": "UD-IQ3_S", "qwen4-35b-q3_k_xl": "UD-Q3_K_XL",
                 "qwen4-35b-iq4_xs": "UD-IQ4_XS", "qwen4-35b-iq4_nl": "UD-IQ4_NL", QWEN4: "UD-Q4_K_S",
                 "qwen4-35b-q4_k_m": "UD-Q4_K_M", "qwen4-35b-q4_k_xl": "UD-Q4_K_XL"}
+# Other publishers' GGUFs of Qwen4-35B-A3B the setup takes only when --qwen-quant names them (not in its menu, never
+# recommended, not on the Models page): the setup's key -> (publisher, quant).  ISTA-DASLab's GSQ-RCO IQ3_XXS: the same
+# GGUF tensor types as unsloth's i-quants, 11.3 GiB of experts (UD-IQ4_XS: 16.2); being measured against UD-IQ4_XS.
+QWEN4_EXPERIMENTAL = {"qwen4-35b-gsq-iq3_xxs": ("ISTA-DASLab", "GSQ-RCO-IQ3_XXS")}
 # the other files the setup offers, as shown after the model's name
-OTHERS = {("qwen", key): f"unsloth {quant}" for key, quant in QWEN4_QUANTS.items()}
+OTHERS = {("qwen", key): f"unsloth {quant}" for key, quant in QWEN4_QUANTS.items()} | \
+    {("qwen", key): f"{who} {quant}" for key, (who, quant) in QWEN4_EXPERIMENTAL.items()}
 
 
 def qwen4_ids(key: str) -> tuple:
@@ -115,7 +120,7 @@ def qwen4_ids(key: str) -> tuple:
     "qwen4-35b-a3b-ud-iq3_xxs", "qwen4-35b-ud-iq3_xxs"); UD-Q4_K_S's are QWEN4_IDS."""
     if key == QWEN4:
         return QWEN4_IDS
-    q = QWEN4_QUANTS[key].lower()                       # "ud-iq3_xxs"
+    q = (QWEN4_QUANTS.get(key) or QWEN4_EXPERIMENTAL[key][1]).lower()   # "ud-iq3_xxs", "gsq-rco-iq3_xxs"
     return key, f"qwen4-35b-a3b-{q}", f"qwen4-35b-{q}"
 
 
@@ -161,7 +166,7 @@ def resolve(name: str, downloads=()) -> tuple | None:
     for k in downloads:
         if low == k.lower():
             return "qwen", k
-    for key in QWEN4_QUANTS:
+    for key in (*QWEN4_QUANTS, *QWEN4_EXPERIMENTAL):
         if low in qwen4_ids(key):
             return "qwen", key
     return None

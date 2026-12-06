@@ -34,6 +34,14 @@ code prompt at 85-87 tok/s against UD-Q4_K_S's 73-79, with 1.8 GiB less in RAM (
 | `qwen4-35b-q4_k_m` | UD-Q4_K_M: IQ4_XS / Q4_K / Q5_K experts, Q5_K / Q6_K down | 35.2 GB | 18.8 GiB |
 | `qwen4-35b-q4_k_xl` | UD-Q4_K_XL: Q4_K / Q5_K experts, Q5_K / Q6_K down | 36.2 GB | 19.9 GiB |
 
+**Experimental: ISTA-DASLab's GSQ-RCO IQ3_XXS** (`--qwen-quant qwen4-35b-gsq-iq3_xxs`, only when named: not in the
+setup's menu, never recommended). [Their GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) uses the
+same tensor types as unsloth's i-quants, chosen tensor by tensor: IQ1_M to IQ3_S experts, 11.3 GiB in RAM (UD-IQ4_XS:
+16.2), a BF16 token embedding, BF16 `attn_k` / `attn_v` (uploaded as the Q8_0 blocks llama.cpp makes from them). Its
+first file is 15.5 GB; the second is unsloth's n-gram table, linked from a quant already here or downloaded from unsloth.
+ISTA-DASLab measure 99.6% of the full model on AIME25, GPQA-Diamond and LiveCodeBench v6; its speed against UD-IQ4_XS
+on the 8 GB laptop is not measured yet.
+
 All run on NVIDIA from Volta (V100) on, Linux and Windows, made for one 8 GB GPU; with it, the RAM they need is about
 the experts plus 13 GiB. 6 GB GPUs work too (measured on 8 GB acting as 6, UD-Q4_K_S: decode 41-48 tok/s against
 54-59, prompts ~800 tok/s against ~1,150-1,600). On 4 GB none starts, whatever the quant: the engine's own weights

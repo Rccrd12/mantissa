@@ -1,4 +1,4 @@
-// src/kernels/embed_kquant_parity.cpp - the token-embedding dequantizers for Q8_0, Q4_K, Q5_K and Q6_K against
+// src/kernels/embed_kquant_parity.cpp - the token-embedding dequantizers for Q8_0, Q4_K, Q5_K, Q6_K and BF16 against
 // ggml's own interpretation.
 //
 //   build/embed_kquant_parity
@@ -37,6 +37,7 @@ int main() {
         {GGML_TYPE_Q4_K, "Q4_K", {0, 2}, 144, 256},
         {GGML_TYPE_Q5_K, "Q5_K", {0, 2}, 176, 256},
         {GGML_TYPE_Q6_K, "Q6_K", {208}, 210, 256},
+        {GGML_TYPE_BF16, "BF16", {}, 512, 256},   // ISTA-DASLab's GSQ-RCO GGUFs (a "block" here: 256 values)
     };
     int failures = 0;
     cudaStream_t s;
@@ -55,6 +56,13 @@ int main() {
         }
         std::vector<uint8_t> raw(row_bytes * kRows);
         for (auto& b : raw) b = (uint8_t) byte(rng);
+        if (c.type == GGML_TYPE_BF16) {   // random bytes would hold NaNs: BF16 values of real-looking weights instead
+            std::normal_distribution<float> nd(0.0f, 0.02f);
+            for (size_t i = 0; i < raw.size() / 2; ++i) {
+                const uint16_t h = ggml_fp32_to_bf16(nd(rng)).bits;
+                std::memcpy(raw.data() + 2 * i, &h, 2);
+            }
+        }
         for (size_t blk = 0; blk < raw.size() / c.block_bytes; ++blk)
             for (int off : c.scale_offsets) {
                 float d = ud(rng);

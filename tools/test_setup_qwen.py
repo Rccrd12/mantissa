@@ -292,8 +292,29 @@ class Qwen4Quants(unittest.TestCase):
         """The n-gram shard of any quant is found, by its sha256, under another quant's name in that quant's folder."""
         names = mantissa.qwen_same_file(NGRAM_SHA, "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf")
         self.assertEqual(names[0], "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf")
-        self.assertEqual(len(names), len(QUANTS))
+        # unsloth's eight, and ISTA-DASLab's GSQ-RCO IQ3_XXS, whose shard 2 is unsloth's table under its own name
+        self.assertEqual(len(names), len(QUANTS) + len(Q.QWEN4_EXPERIMENTAL))
+        self.assertIn("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", names)
         self.assertEqual(mantissa.qwen_same_file(QUANTS[Q4][2], "x.gguf"), ["x.gguf", Q4_SHARDS[0]])
+
+    def test_experimental_quant_named_only(self):
+        """ISTA-DASLab's GSQ-RCO IQ3_XXS: --qwen-quant takes it, the menu and the recommendation do not; its shard 1
+        from ISTA-DASLab's repo, its shard 2 unsloth's n-gram table, fetched under unsloth's name."""
+        key = "qwen4-35b-gsq-iq3_xxs"
+        self.assertIn(key, mantissa.QWEN_KEYS)
+        self.assertNotIn(key, mantissa.QWEN_QUANTS)
+        for ram in (16.0, 23.5, 31.6, 63.0):
+            self.assertNotEqual(mantissa.recommended_qwen_quant(ram, 8.0), key)
+        self.assertEqual(Q.resolve("qwen4-35b-a3b-gsq-rco-iq3_xxs"), ("qwen", key))
+        m = mantissa.qwen_entry(key)
+        s1, s2 = m["files"]
+        self.assertEqual(m["ngram"], s2)
+        self.assertEqual(m["sha256"][s2], NGRAM_SHA)
+        self.assertIn("/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/", mantissa.file_url(m, s1))
+        self.assertTrue(mantissa.file_url(m, s2).endswith(
+            "/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/"
+            "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"))
+        self.assertEqual(mantissa.QWEN_UNSLOTH[key][0], "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS")
 
     def test_ngram_shard_linked(self):
         """A second quant's set-up links the n-gram shard from the first one's folder (same size and sha256, another
