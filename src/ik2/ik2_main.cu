@@ -1547,6 +1547,15 @@ struct ExpertCache {
             pmax[p] = pools[p].n_layers * E;
             pmin[p] = std::min(min_base, pmax[p]);
         }
+        // IK2_BIG_POOL_SLOTS=N (a field test, off by default): the pool of the biggest slots - Inkling-2-Mini's
+        // UD-Q4_K_XL: the Q8_0 experts of layers 20-23, 8.1 MiB a slot against 4.3, visited once a token where the
+        // looped layers 6-17 are visited three times - holds at most N slots (32 at least), and its VRAM goes to the
+        // other pools.  Its misses go to the CPU lane; a prompt runs its layers' experts in groups that fit.
+        if (const char* v = getenv("IK2_BIG_POOL_SLOTS"); v && *v && pools.size() > 1) {
+            const size_t p = pools.size() - 1;   // (by_sb: the biggest slots last)
+            pmax[p] = std::min(pmax[p], std::max(kSmallFloor, std::atoi(v)));
+            pmin[p] = std::min(pmin[p], pmax[p]);
+        }
         auto used_for = [&](double spl) {
             size_t u = 0;
             for (size_t p = 0; p < pools.size(); ++p) {
@@ -6886,9 +6895,10 @@ int main(int argc, char** argv) {
     //  over PCIe, and the lane measured 16.4 against 16.8 tok/s - IK2_CPU=1 to try it)
     if (getenv("IK2_CPU") && std::atoi(getenv("IK2_CPU")) && ik2::cpu::available() && threads > 1 && n_gpu == 1)
         g_pool = new ik2::cpu::Pool(threads - 1);
-    if (g_pool)
+    if (g_pool) {
         note(std::string("CPU lane: ") + ik2::cpu::isa_name() + " kernels, " + std::to_string(threads - 1) + " threads");
-    else if (getenv("IK2_CPU") && std::atoi(getenv("IK2_CPU")))
+        if (!ik2::cpu::pin_note().empty()) note(ik2::cpu::pin_note());
+    } else if (getenv("IK2_CPU") && std::atoi(getenv("IK2_CPU")))
         note(std::string("CPU lane off (kernels: ") + ik2::cpu::isa_name() + ", threads " + std::to_string(threads) +
              ", GPUs " + std::to_string(n_gpu) + "): every missing expert is copied over PCIe");
     if (getenv("IK2_CPU_Q8")) g_cpu_q8 = std::atoi(getenv("IK2_CPU_Q8")) != 0;

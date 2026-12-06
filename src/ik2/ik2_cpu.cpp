@@ -11,6 +11,17 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #endif
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <sched.h>
+#endif
+#include <cstdio>
+#include <string>
 
 namespace ik2::cpu {
 
@@ -69,7 +80,99 @@ inline void relax(uint32_t& spin) {
     else std::this_thread::yield();
 }
 
+// IK2_CPU_PIN: where the lane's workers may run.  0 (the default): anywhere, the OS's choice.  1: on the cores in an
+// L3, all of them each (a hybrid Core Ultra's low-power E-cores on the SoC tile, outside the compute tile's L3 and
+// with a fraction of its memory bandwidth, left out: a batch waits for its slowest worker).  2: worker i on core i of
+// those, the fastest first (EfficiencyClass), the first one left to the host thread.  Windows; elsewhere a note.
+struct Core {
+    int group = 0, bit = 0, eff = 0;
+    bool l3 = false;
+};
+std::vector<Core> l3_cores() {   // the cores in an L3 (every core where none is reported), the fastest first
+    std::vector<Core> out;
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (!len) return out;
+    std::vector<char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(),
+                                         &len))
+        return out;
+    std::vector<Core> all;
+    for (const char *p = buf.data(), *end = p + len; p < end;) {
+        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
+        if (e->Relationship == RelationProcessorCore) {
+            const GROUP_AFFINITY& g = e->Processor.GroupMask[0];
+            for (int b = 0; b < 64; ++b)
+                if (g.Mask & (1ull << b)) {
+                    all.push_back({(int) g.Group, b, (int) e->Processor.EfficiencyClass, false});
+                    break;
+                }
+        }
+        p += e->Size;
+    }
+    DWORD clen = 0;
+    GetLogicalProcessorInformationEx(RelationCache, nullptr, &clen);
+    bool any = false;
+    if (clen) {
+        std::vector<char> cbuf(clen);
+        if (GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) cbuf.data(), &clen))
+            for (const char *q = cbuf.data(), *end = q + clen; q < end;) {
+                const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) q;
+                if (e->Relationship == RelationCache && e->Cache.Level == 3) {
+                    any = true;
+                    for (Core& c : all)
+                        if (c.group == e->Cache.GroupMask.Group && ((e->Cache.GroupMask.Mask >> c.bit) & 1)) c.l3 = true;
+                }
+                q += e->Size;
+            }
+    }
+    for (Core& c : all)
+        if (c.l3 || !any) out.push_back(c);
+    std::stable_sort(out.begin(), out.end(), [](const Core& a, const Core& b) { return a.eff > b.eff; });
+#endif
+    return out;
+}
+int pin_mode() {
+    static const int m = std::getenv("IK2_CPU_PIN") ? std::atoi(std::getenv("IK2_CPU_PIN")) : 0;
+    return m;
+}
+// the calling worker (number i of the lane) where IK2_CPU_PIN puts it
+void pin_worker(int i) {
+    const int mode = pin_mode();
+    if (mode <= 0) return;
+#if defined(_WIN32)
+    static const std::vector<Core> cores = l3_cores();
+    if (cores.empty()) return;
+    GROUP_AFFINITY ga{};
+    ga.Group = (WORD) cores[0].group;
+    if (mode == 1) {
+        for (const Core& c : cores)
+            if (c.group == cores[0].group) ga.Mask |= (KAFFINITY) 1 << c.bit;
+    } else {
+        const Core& c = cores[(size_t) (i + 1) % cores.size()];   // (core 0, the fastest, left to the host thread)
+        ga.Group = (WORD) c.group;
+        ga.Mask = (KAFFINITY) 1 << c.bit;
+    }
+    SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr);
+#else
+    (void) i;
+#endif
+}
+
 }  // namespace
+
+std::string pin_note() {
+    const int mode = pin_mode();
+    if (mode <= 0) return "";
+#if defined(_WIN32)
+    const std::vector<Core> cores = l3_cores();
+    return "IK2_CPU_PIN=" + std::to_string(mode) + ": the lane's threads on " +
+           (mode == 1 ? "the " + std::to_string(cores.size()) + " cores in an L3" : std::string("a core each of those in an L3"));
+#else
+    return "IK2_CPU_PIN: Windows only, ignored";
+#endif
+}
 
 bool available() {
     return isa() != Isa::none;
@@ -77,7 +180,8 @@ bool available() {
 
 Pool::Pool(int n) {
     for (int i = 0; i < n; ++i)
-        th_.emplace_back([this]() {
+        th_.emplace_back([this, i]() {
+            pin_worker(i);
             uint32_t seen = 0;   // the last batch this worker took part in
             for (;;) {
                 std::function<void()> f;
