@@ -369,6 +369,8 @@ jobs:
           $e2s = "$env:RUNNER_TEMP\app-e2e-setup"
           New-Item -ItemType Directory -Force $e2s | Out-Null
           "@echo off`r`nset MANTISSA_DEMO_PACE=0.05`r`nset MANTISSA_STOP_LONGEST_S=30`r`n`"$py`" -u `"$root\serve\ui_dev.py`" --setup --port 18091`r`nexit /b %errorlevel%`r`n" | Set-Content -Encoding ascii "$e2s\START-TEST.bat"
+          # (the windows already open - the runner's own terminal - are not Mantissa's)
+          $before = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { $_.Id })
           $app = Start-Process "$d\Mantissa.exe" -PassThru -ArgumentList "--start", "$e2s\START-TEST.bat"
           $note = "$e2s\.mantissa-app-ready.json"
           $url = $null
@@ -377,7 +379,7 @@ jobs:
             try { $n = Get-Content $note -Raw | ConvertFrom-Json; if ($n.state -eq "setup" -and $n.url) { $url = $n.url } } catch {}
           }
           if (-not $url) { Get-Content "$e2s\mantissa-output.log" -ErrorAction SilentlyContinue; throw "the setup's page never came" }
-          $consoles = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Name -in "cmd", "python", "conhost", "OpenConsole", "WindowsTerminal" }
+          $consoles = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Id -notin $before -and $_.Id -ne $app.Id }
           if ($consoles) { $consoles | Format-Table Id, Name, MainWindowTitle | Out-String | Write-Host; throw "a console window opened beside Mantissa's" }
           $base, $tok = $url -split '/\?t='
           $h = @{ "X-Setup-Token" = $tok }
