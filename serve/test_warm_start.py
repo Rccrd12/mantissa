@@ -102,6 +102,34 @@ class WarmUp(unittest.TestCase):
         self.assertFalse(svc.warm_up())
 
 
+class SignalGroup(unittest.TestCase):
+    """The console's Ctrl+C reaches the server only: the engine ends by QUIT (or its input closing) and keeps the
+    experts it learned."""
+
+    def test_engine_in_its_own_group(self):
+        from serve.server import own_signal_group
+        kw = own_signal_group()
+        if os.name == "nt":
+            self.assertTrue(kw["creationflags"])
+        else:
+            self.assertTrue(kw.get("process_group") == 0 or "preexec_fn" in kw)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_engine_not_in_the_server_group(self):
+        # (a terminal's Ctrl+C goes to the foreground group, the server's: not to the engine's own)
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "engine.py"
+            exe.write_text(f"#!{sys.executable}\n" + ENGINE, encoding="utf-8")
+            exe.chmod(0o755)
+            eng = StrataEngine(script_exe(exe), [str(Path(d) / "gen.log")])
+            try:
+                self.assertNotEqual(os.getpgid(eng.proc.pid), os.getpgid(0))
+                self.assertEqual([t for t in eng.generate([1], 4, {}, threading.Event()) if t is not None], [66, 67])
+            finally:
+                eng.proc.kill()
+                eng.proc.wait()
+
+
 class LearnedExperts(unittest.TestCase):
     QWEN = {"exe": "build/mantissa", "args": ["--pack", "p", "--expert-profile", "p/expert-profile.bin"]}
     IK2 = {"exe": "build/mantissa-ik2", "args": ["--model", "m.gguf"]}

@@ -38,6 +38,18 @@ window size captured the first time it came up (a 256-token story measured 50-53
   empty cache (`IK2_WARM` and the new `IK2_WARM_SAVE`, the counts the prompts' prefetch keeps; the fast paths stay on,
   unlike `IK2_POP_OUT`). A file another model wrote, or a damaged one, is ignored. `MANTISSA_LEARNED_EXPERTS=0`: off.
 
+Measured on an RTX 5070 Laptop 8 GB, GSQ-RCO IQ3_XXS with DFlash 2, a 64K context, "Write a short story about a
+lighthouse keeper." at temperature 1.0, 256 tokens, three fresh starts each: with the warm-up the first request
+captures no decode window (5-6 before) and reads its prompt in 340-375 ms instead of 510-590, and decodes at 58.0 tok/s
+on average instead of 52.7-54.3 (the runs vary by about 5 tok/s at temperature 1.0); loading takes 1.3 s more. Started
+from the learned experts, the first request's expert cache hit rate is 90.2-90.9% instead of 84.5-86.9%.
+
+- **Ctrl+C in the console no longer kills the engine with the server.** The engine runs in a process group of its
+  own, so Ctrl+C / Ctrl+Break (and a terminal's SIGINT) reach the server only, which ends the engine with QUIT as it
+  meant to: the engine wraps up and writes what it keeps at its end. Before, on Windows the engine died in the same
+  second ("the engine did not end within 50 s: stopped") and the learned experts were saved only by the 30-second
+  saves during requests.
+
 **The dashboard in the Windows console has no more "?" in boxes.** START-MANTISSA.bat's window, outside Windows
 Terminal, draws each character in its one font, and Consolas has no quadrants, eighth blocks, braille or check mark:
 the throughput's big digits, its sparkline, the logo and the spinner came out as rows of "?". The screen now asks the

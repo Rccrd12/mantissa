@@ -885,7 +885,8 @@ class StrataEngine:
             threading.Thread(target=narrate_start, args=(log, log_start, args, loading),
                              daemon=True).start()
         self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
+                                     stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env,
+                                     **own_signal_group())
         track_spawned(self.proc)
         self.max_context = 0
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
@@ -7428,6 +7429,18 @@ _SPAWNED: list = []
 _STARTING = [True]          # until main() has the server up: a stop signal ends the engine and the server at once
 
 
+def own_signal_group() -> dict:
+    """Popen's arguments that keep the console's Ctrl+C / Ctrl+Break (Windows) or the terminal's SIGINT (POSIX) from
+    reaching the engine: the server takes them and ends the engine itself (QUIT: it wraps up, keeps its conversation and
+    the experts it learned - <config>.experts-learned.bin), and a second Ctrl+C ends the server, whose end closes the
+    engine's input, which ends it the same way.  Before, the engine got the same event as the server and died at once:
+    nothing it keeps at its end was written (measured on Windows: "the engine did not end within 50 s" in the same
+    second as the Ctrl+Break, the learned experts never saved at the end).  end_spawned still ends it if it is left."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)}
+    return {"process_group": 0} if sys.version_info >= (3, 11) else {"preexec_fn": os.setpgrp}
+
+
 def track_spawned(proc) -> None:
     """Register a program the server started (engine.stop / close still end it the usual way)."""
     _SPAWNED[:] = [p for p in _SPAWNED if p.poll() is None]
@@ -7752,8 +7765,10 @@ def main() -> int:
         learned = learned_experts_env(cfg, a.config, env)   # (the cache starts where the last run's ended)
         if learned:
             env.update(learned)
-            print("[mantissa] expert cache: starts from the experts the last runs used "
-                  f"({learned_experts_path(a.config).name}, MANTISSA_LEARNED_EXPERTS=0: off)", flush=True)
+            lp = learned_experts_path(a.config)
+            print("[mantissa] expert cache: " + ("starts from the experts the last runs used" if lp.exists() else
+                                                 "the experts this PC uses are kept for the next start") +
+                  f" ({lp.name}, MANTISSA_LEARNED_EXPERTS=0: off)", flush=True)
         sampling_defaults = sampling_defaults_from_config(cfg)
         if "sampling" not in cfg:                       # (a config without them: the model's own, not none)
             sampling_defaults = mantissa_quants.model_defaults(cfg)[0]
