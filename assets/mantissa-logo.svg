@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 32 32">
+  <!-- Mantissa's logo: a 1, its decimal point and the digits after it, lower and fainter as they go.  The app's icons
+       (serve/web/icon-*.png, packaging/windows/app/icons, the splash's) are this picture; the page draws it in ui.js. -->
+  <rect width="32" height="32" rx="8" fill="#17181b"/>
+  <rect x="5.5" y="9" width="3" height="14" rx="1.5" fill="#ececee"/>
+  <circle cx="11.5" cy="21.1" r="1.9" fill="#ff8a5b"/>
+  <rect x="14.5" y="11" width="3" height="12" rx="1.5" fill="#ececee"/>
+  <rect x="19" y="14" width="3" height="9" rx="1.5" fill="#ececee" fill-opacity=".72"/>
+  <rect x="23.5" y="17" width="3" height="6" rx="1.5" fill="#ececee" fill-opacity=".45"/>
+</svg>

@@ -100,10 +100,8 @@ def crlf(text: str) -> bytes:
 
 
 def icon(dest: Path) -> None:
-    """mantissa.ico (16-256 px) from the page's own icon."""
-    from PIL import Image
-    img = Image.open(REPO / "serve" / "web" / "icon-512.png").convert("RGBA")
-    img.save(dest, format="ICO", sizes=[(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)])
+    """mantissa.ico (16-256 px): the app's own icon, each size drawn at that size (assets/mantissa-logo.svg)."""
+    shutil.copy2(HERE / "app" / "icons" / "icon.ico", dest)
 
 
 def sha256_file(path: Path) -> str:
