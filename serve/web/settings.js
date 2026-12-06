@@ -10,8 +10,8 @@
 // On a phone the dialog fills the screen and opens on the list of pages; a page has a way back to it.
 import {html, useEffect, useRef, useState} from "./preact.js";
 import {MOD, api, ctxfmt, fmt, gb, here, isPhone, modelName, store} from "./lib.js";
-import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, S, confirmDialog, copyText, emit, presetOf, resetPrefs, savePrefs, setTheme,
-        themeChoice, thinkTitles, toast} from "./state.js";
+import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, emit, presetOf, presetPatch,
+        resetPrefs, savePrefs, setTheme, themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
 import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
         reloadWhenBack,
@@ -41,7 +41,7 @@ const OLD_IDS = {model: "chat", connection: "connect", openai: "connect", anthro
 // what the search box finds a page by, besides its name: the settings on it
 const FIND = {
   general: "theme dark light system look colours show thinking keyboard shortcuts keys",
-  chat: "model context size tokens port engine sampling presets precise balanced creative thinking level temperature top-p top-k " +
+  chat: "model context size tokens port engine sampling presets thinking no thinking instant recommended exact level temperature top-p top-k " +
         "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget",
   instr: "system prompt instructions new chats",
   connect: "api openai anthropic base url address key claude code curl sdk examples",
@@ -270,10 +270,16 @@ function useSaved() {
 const Saved = ({on}) => html`<span class=${`set-saved${on ? " is-on" : ""}`}>
   <span class="set-saved__mark" aria-hidden="true"><${Icon} name="check" sm/>Saved</span>
   <span class="set-saved__say" role="status" aria-live="polite">${on ? "Saved" : ""}</span></span>`;
-const PRESET_CARDS = [
-  {id: "precise", label: "Precise", sub: "temp 0 · exact", title: "Temperature 0: the same question gives the same answer"},
-  {id: "balanced", label: "Balanced", sub: "0.6 · top-p 0.95 · top-k 20", title: "Temperature 0.6, top-p 0.95, top-k 20"},
-  {id: "creative", label: "Creative", sub: "1.0 · top-p 0.95 · min-p 0.05", title: "Temperature 1.0, top-p 0.95, min-p 0.05"}];
+// the presets' cards (PRESETS, state.js: each model's own, by its developer): what each is for, then its values
+const PRESET_CARD = {
+  thinking: {sub: "1.0 · top-p 0.95 · top-k 20",
+             title: "Qwen's settings with thinking on, the model's default: temperature 1.0, top-p 0.95, top-k 20"},
+  instant: {sub: "0.7 · top-p 0.8 · presence 1.5",
+            title: "Qwen's settings with thinking off: Thinking Off, temperature 0.7, top-p 0.8, top-k 20, presence penalty 1.5"},
+  recommended: {sub: "1.0 · top-p 1.0",
+                title: "The model's default: temperature 1.0, top-p 1.0, no top-k or min-p (Unsloth's guide; Thinking Machines names none)"},
+  exact: {sub: "temp 0 · same answer", title: "Temperature 0: the same question gives the same answer (no developer's preset)"}};
+const presetCards = () => Object.keys(PRESETS).map((id) => ({id, label: PRESET_NAMES[id], ...PRESET_CARD[id]}));
 // the thinking level as bars that rise with it (the longer it thinks, the taller), lit up to the level picked
 function Thinking({set, reset}) {
   const titles = thinkTitles(), i = LEVELS.findIndex((l) => l.id === P.thinking), cur = LEVELS[i] || LEVELS[0];
@@ -310,7 +316,7 @@ function ChatDefaults({flash}) {
   const reset = (keys) => { resetPrefs(keys); syncShared(); flash(); };   // (the model's own again)
   const sliders = [
     {k: "temperature", label: "Temperature", hint: "0 always picks the likeliest word", min: 0, max: 1.5, step: 0.05,
-     fmt: (v) => (+v === 0 ? "0 · exact" : (+v).toFixed(2))},
+     fmt: (v) => (+v).toFixed(2)},
     {k: "top_p", label: "Top-p", hint: "keeps the likeliest words", min: 0.05, max: 1, step: 0.05, fmt: (v) => (+v).toFixed(2), off: greedy},
     {k: "top_k", label: "Top-k", hint: "0 is off", min: 0, max: 64, step: 1, fmt: (v) => (+v > 0 ? String(v) : "off"), off: greedy},
     {k: "min_p", label: "Min-p", hint: "drops far less likely words", min: 0, max: 0.5, step: 0.01,
@@ -332,7 +338,12 @@ function ChatDefaults({flash}) {
   return html`<${ModelCtx}/>
     <${Group} cap="Sampling" extra=${html`<${Custom} keys=${SAMPLING} onReset=${() => reset(SAMPLING)}/>`}>
     <div class="set-block"><span class="set-row__label">Presets</span>
-      <${Choices} cls="presets" label="Presets" value=${preset} onChange=${(id) => set(PRESETS[id])} options=${PRESET_CARDS}
+      <${Choices} cls=${`presets presets--${Object.keys(PRESETS).length}`} label="Presets" value=${preset}
+        onChange=${(id) => {
+          const patch = presetPatch(id);
+          set(patch);
+          if (patch.thinking && S.current && !S.current.messages.length) S.current.thinking = patch.thinking;   // (as Thinking's)
+        }} options=${presetCards()}
         item=${(o) => html`<b>${o.label}</b><span class="num">${o.sub}</span><i class="presets__pick"></i>`}/></div>
     <${Thinking} set=${set} reset=${reset}/>
     ${sliders.map((r) => html`<${Slider} key=${r.k} r=${r} set=${set} reset=${reset}/>`)}<//>
