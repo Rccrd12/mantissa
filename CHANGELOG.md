@@ -9,6 +9,13 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**The dashboard in the Windows console has no more "?" in boxes.** START-MANTISSA.bat's window, outside Windows
+Terminal, draws each character in its one font, and Consolas has no quadrants, eighth blocks, braille or check mark:
+the throughput's big digits, its sparkline, the logo and the spinner came out as rows of "?". The screen now asks the
+console's font (GDI) which of them it has and, where it lacks them, draws with the half blocks every console font has:
+the digits as wide as before, the logo a column a pixel, the sparkline in three steps, the spinner as `|/-\`. Windows
+Terminal, VS Code's terminal and Linux keep the drawing as it was.
+
 **A request that asks for more tokens than the context has left gets an answer, not an error.** The server rejected
 any request whose prompt plus max tokens exceeded the context, with "requests are never truncated": an agent that
 asks for nearly the whole context on every call (Lumo asked 122,872 of 131,072 tokens) stopped as soon as its prompt

@@ -30,7 +30,8 @@ from textual.widgets.option_list import Option
 from setup_bridge import TAIL, Bridge, curl_meter, describe
 from setup_dash import Dashboard
 from setup_look import (ACCENT, ACCENT_TEXT, DANGER, EDGE, FAINT, INK, LINE, MUTED, OK, OK_TEXT, SETUP_CSS, THEME,
-                        TINT, Card, Output, StopScreen, clock, hints, serving_card, setup_card, splash, styled, title)
+                        TINT, Card, Output, StopScreen, clock, fit_scrollbars, hints, pick, serving_card, setup_card,
+                        splash, styled, title)
 
 # mantissa.py's steps (setup.step) as tabs, the tuning after them, then Mantissa running (Bridge.serve): its dashboard, its log
 STEPS = {1: "This PC", 2: "Choices", 3: "Packages", 4: "Engine", 5: "Model", 6: "Pack", 7: "Images", 8: "Config",
@@ -57,6 +58,7 @@ def health_ok(api: str) -> bool:
 
 DONE = re.compile(r"\] done: (\d+) tokens in [\d.]+ s \(([\d.]+) tok/s\)")   # the server, after an answer
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+PLAIN_SPIN = "|/-\\"                                     # (where the console has no braille)
 DRAIN_S, IDLE_DRAIN_S = 0.05, 0.25                        # the setup's events: looked for this often / when quiet
 TICK_S, IDLE_TICK_S = 0.12, 1.0                        # the card's timer: a spinner moving / only seconds counting
 NINJA = re.compile(r"\[(\d+)/(\d+)\] ")               # ninja's "[412/1033] Building CUDA object ..."
@@ -372,7 +374,8 @@ class SetupApp(App):
     def ev_fail(self, msg: str, hint, fut: Future) -> None:
         self.end_step("fail")
         self.set_doing("")
-        self.query_one("#output", RichLog).write(Text.assemble(("✗ ", f"bold {DANGER}"), (msg, f"bold {DANGER}")))
+        self.query_one("#output", RichLog).write(Text.assemble((pick("✗", "x") + " ", f"bold {DANGER}"),
+                                                                (msg, f"bold {DANGER}")))
         again = "" if self.serving is not None else f" - fix it and run {self.me} again: everything finished is kept"
         self.show_question(fut, "fail", msg, [hint] if hint else [], [(f"Exit{again}", None, None)], [None], 0, [])
 
@@ -504,14 +507,18 @@ class SetupApp(App):
         if self.state.get(self.cur) == "run":
             self.draw_tabs()
         if self.serving is None or self.pending:
-            self.query_one("#card", Card).show(setup_card(self, SPIN[self.frame % len(SPIN)]))
+            self.query_one("#card", Card).show(setup_card(self, self.spinner()))
         else:                                           # (the log's page and the dashboard show the same card)
-            text = serving_card(self.serving, SPIN[self.frame % len(SPIN)])
+            text = serving_card(self.serving, self.spinner())
             self.query_one("#card", Card).show(text)
             self.query_one("#dash-card", Card).show(text)
 
+    def spinner(self) -> str:
+        spin = pick(SPIN, PLAIN_SPIN)
+        return spin[self.frame % len(spin)]
+
     def draw_tabs(self) -> None:
-        spin = SPIN[self.frame % len(SPIN)]
+        spin = self.spinner()
         tabs = []
         for n in STEPS:
             if n > 8 and n not in self.times or n < SERVE and not self.steps:   # (the tuning and Mantissa: once
@@ -554,6 +561,7 @@ def run(body, version: str, log_path: Path | None, me: str, steps: bool = True):
     bridge = Bridge(log_path)
     S.UI = bridge
     app = SetupApp(bridge, body, version, me, log_path, steps)
+    fit_scrollbars()
     try:
         end = app.run()
     except BaseException:

@@ -4,6 +4,8 @@ Ctrl+C question and the output box.  Nothing here runs a command or waits for th
 """
 from __future__ import annotations
 
+import functools
+import os
 import re
 import time
 
@@ -30,13 +32,102 @@ FONT = {"m": (0x00, 0x00, 0x33, 0x7F, 0x7F, 0x6B, 0x63, 0x00), "a": (0x00, 0x00,
         "i": (0x0C, 0x00, 0x0E, 0x0C, 0x0C, 0x0C, 0x1E, 0x00), "s": (0x00, 0x00, 0x3E, 0x03, 0x1E, 0x30, 0x1F, 0x00),
         ".": (0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00)}
 QUADRANTS = " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█"
+HALVES = " ▀▄█"                                 # (every console font has them: Consolas, Lucida Console, Terminal)
+
+
+@functools.cache
+def drawn(chars: str) -> bool:
+    """Whether the console draws every one of `chars`.  Terminals fall back to another font for a character theirs
+    lacks; the old Windows console (conhost, START-MANTISSA.bat's window outside Windows Terminal) does not: a
+    character its font lacks - Consolas has no quadrants, eighth blocks, braille or check mark - is a "?" in a box.
+    There the font is asked (GDI); a console that cannot be asked gets the plain characters."""
+    if os.name != "nt" or os.environ.get("WT_SESSION") or os.environ.get("TERM_PROGRAM"):
+        return True                                 # (Windows Terminal, VS Code's terminal...: they fall back)
+    try:
+        return console_font_has(chars)
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
+def console_font_has(chars: str) -> bool:
+    """Whether the Windows console's font has a glyph for each of `chars` (False: it is not a console)."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Coord(ctypes.Structure):
+        _fields_ = [("X", w.SHORT), ("Y", w.SHORT)]
+
+    class FontInfo(ctypes.Structure):               # CONSOLE_FONT_INFOEX
+        _fields_ = [("cbSize", w.ULONG), ("nFont", w.DWORD), ("dwFontSize", Coord), ("FontFamily", w.UINT),
+                    ("FontWeight", w.UINT), ("FaceName", w.WCHAR * 32)]
+
+    k32, gdi, u32 = ctypes.WinDLL("kernel32"), ctypes.WinDLL("gdi32"), ctypes.WinDLL("user32")
+    k32.GetStdHandle.restype, k32.GetStdHandle.argtypes = w.HANDLE, [w.DWORD]
+    k32.GetCurrentConsoleFontEx.argtypes = [w.HANDLE, w.BOOL, ctypes.POINTER(FontInfo)]
+    u32.GetDC.restype, u32.GetDC.argtypes = w.HDC, [w.HWND]
+    u32.ReleaseDC.argtypes = [w.HWND, w.HDC]
+    gdi.CreateFontW.restype = w.HFONT
+    gdi.CreateFontW.argtypes = [ctypes.c_int] * 5 + [w.DWORD] * 8 + [w.LPCWSTR]
+    gdi.SelectObject.restype, gdi.SelectObject.argtypes = w.HGDIOBJ, [w.HDC, w.HGDIOBJ]
+    gdi.DeleteObject.argtypes = [w.HGDIOBJ]
+    gdi.GetTextFaceW.argtypes = [w.HDC, ctypes.c_int, w.LPWSTR]
+    gdi.GetGlyphIndicesW.restype = w.DWORD
+    gdi.GetGlyphIndicesW.argtypes = [w.HDC, w.LPCWSTR, ctypes.c_int, ctypes.POINTER(w.WORD), w.DWORD]
+    info = FontInfo(cbSize=ctypes.sizeof(FontInfo))
+    if not k32.GetCurrentConsoleFontEx(k32.GetStdHandle(0xFFFFFFF5), False, ctypes.byref(info)) or not info.FaceName:
+        return False                                # (STD_OUTPUT_HANDLE, -11)
+    dc = u32.GetDC(None)
+    if not dc:
+        return False
+    font = gdi.CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, info.FaceName)   # (DEFAULT_CHARSET)
+    old = gdi.SelectObject(dc, font) if font else None
+    try:
+        face, glyphs = ctypes.create_unicode_buffer(64), (w.WORD * len(chars))()
+        gdi.GetTextFaceW(dc, 64, face)              # (GDI puts another font in place of one it does not have)
+        n = gdi.GetGlyphIndicesW(dc, chars, len(chars), glyphs, 1)   # (GGI_MARK_NONEXISTING_GLYPHS: 0xFFFF)
+        return bool(font) and face.value.lower() == info.FaceName.lower() and n == len(chars) and 0xFFFF not in glyphs
+    finally:
+        if old:
+            gdi.SelectObject(dc, old)
+        if font:
+            gdi.DeleteObject(font)
+        u32.ReleaseDC(None, dc)
+
+
+def pick(fancy: str, plain: str) -> str:
+    """`fancy` where the console draws all of it, else `plain`."""
+    return fancy if drawn(fancy) else plain
+
+
+def cell(bits: int) -> str:
+    """A character of 2 x 2 pixels (bit 0 upper left, 1 upper right, 2 lower left, 3 lower right): its quadrant;
+    where the console has no quadrants, the half blocks of its upper and lower pair (font8x8's digits have strokes two
+    pixels wide)."""
+    return QUADRANTS[bits] if drawn(QUADRANTS) else HALVES[bool(bits & 3) | bool(bits & 12) << 1]
+
+
+def fit_scrollbars() -> None:
+    """Textual's scrollbars end their thumb in eighth blocks: whole cells where the console lacks them."""
+    from textual.scrollbar import ScrollBarRender
+    for bars in ("VERTICAL_BARS", "HORIZONTAL_BARS"):
+        if not drawn("".join(getattr(ScrollBarRender, bars)).strip()):
+            setattr(ScrollBarRender, bars, [" "] * len(getattr(ScrollBarRender, bars)))
 
 
 def big(word: str) -> list:
-    """`word` in FONT: its rows of quadrant characters, the blank ones left out, all as wide as the widest."""
-    px = [[FONT[c][r] >> b & 1 for c in word for b in range(8)] for r in range(8)]
-    rows = ["".join(QUADRANTS[px[r][x] | px[r][x + 1] << 1 | px[r + 1][x] << 2 | px[r + 1][x + 1] << 3]
-                    for x in range(0, len(px[0]), 2)) for r in range(0, 8, 2)]
+    """`word` in FONT: its rows of quadrant characters, the blank ones left out, all as wide as the widest.  Where the
+    console has no quadrants, a column a pixel in half blocks, each letter's empty columns left out but one between
+    them (two pixels to a character would run the letters together)."""
+    if drawn(QUADRANTS):
+        px = [[FONT[c][r] >> b & 1 for c in word for b in range(8)] for r in range(8)]
+        rows = ["".join(cell(px[r][x] | px[r][x + 1] << 1 | px[r + 1][x] << 2 | px[r + 1][x + 1] << 3)
+                        for x in range(0, len(px[0]), 2)) for r in range(0, 8, 2)]
+    else:
+        cols = []
+        for c in word:
+            used = [b for b in range(8) if any(FONT[c][r] >> b & 1 for r in range(8))]
+            cols += [[FONT[c][r] >> b & 1 for r in range(8)] for b in range(used[0], used[-1] + 1)] + [[0] * 8]
+        rows = ["".join(HALVES[col[r] | col[r + 1] << 1] for col in cols) for r in range(0, 8, 2)]
     width = max(len(row.rstrip()) for row in rows)
     return [row[:width] for row in rows if row.strip()]
 
@@ -91,7 +182,7 @@ def styled(kind: str, text: str) -> Text:
         return Text(f"── {name[:1].upper() + name[1:]}", f"bold {ACCENT_TEXT}")
     line = text[2:] if text.startswith("  ") else text
     if kind == "ok":                                    # "[ok] ..."
-        return Text.assemble(("✓ ", OK), (line[5:], INK))
+        return Text.assemble((pick("✓", "√") + " ", OK), (line[5:], INK))
     if kind == "warn":                                  # "[!]  ..."
         return Text.assemble(("! ", f"bold {WARN}"), (line[5:], WARN))
     if kind == "answer":
