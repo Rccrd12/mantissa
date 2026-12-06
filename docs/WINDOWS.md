@@ -11,8 +11,13 @@ It needs the NVIDIA driver 580 or newer, 6 GB of VRAM or more (8 GB recommended)
 
 * **Mantissa** in the Start menu runs the same setup and dashboard as `START-MANTISSA.bat` from the source, minus the
   build: the first start checks the PC, asks for the context length, finds the model on the PC or downloads it after
-  asking, builds its index, then opens the page in the browser. Later starts load the model straight away. Starting
-  it while it's already running just opens the page.
+  asking, builds its index, then opens the page in Mantissa's own window (Microsoft Edge WebView2, part of Windows 10
+  and 11), with its icon in the taskbar; the console with the setup and the engine's log is minimized meanwhile.
+  Later starts load the model straight away. Starting it while it's already running brings the window to the front.
+  Closing the window stops Mantissa. The page is still a web page: a browser at `http://127.0.0.1:8080/`, or your
+  phone, opens it as before, and `START-MANTISSA.bat --browser` starts Mantissa with the page in the browser instead
+  of the window. The window keeps its own settings and chats (in the install folder's `webview`), so chats written
+  in a browser before stay in that browser.
 * **Mantissa - set up again** asks the setup's questions again; **check this PC** and **speed test** are the
   `--check` and `--bench` of the source.
 * The models go into `Mantissa-data\models` beside the install folder (pick another drive on the installer's folder
@@ -20,7 +25,7 @@ It needs the NVIDIA driver 580 or newer, 6 GB of VRAM or more (8 GB recommended)
   before deleting them.
 * **Updates happen in the app.** When a new version is out, a note in the page's bottom right corner says so;
   **Update** downloads it while you keep chatting, then Mantissa closes, installs it silently (no installer
-  window, no admin) and opens again by itself, and the page reloads.
+  window, no admin) and opens again by itself, in its window.
 * The installer isn't code-signed yet: SmartScreen may show "Windows protected your PC" (**More info**, then
   **Run anyway**).
 

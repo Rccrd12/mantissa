@@ -4,7 +4,8 @@
 #   user installs with one double-click.  Qwen4-35B-A3B's engine (mantissa.exe) and the image encoder
 #   (mantissa-vision.exe) compiled for the RTX 20 / 30 / 40 / 50 series (sm_75 / 80 / 86 / 89 / 120, PTX for newer
 #   cards), with a Python of its own and the setup, the server and the web page: the Start menu's "Mantissa" checks the
-#   PC, finds or downloads the model (after asking) and opens the page.  packaging/windows/package_app.py, mantissa.iss.
+#   PC, finds or downloads the model (after asking) and opens the page in a window of its own.
+#   packaging/windows/package_app.py, mantissa.iss, mantissa_window.py.
 # * mantissa-ik2 (Inkling 2 Mini): mantissa-ik2.exe for sm_80 / 86 / 89 / 120 with its starter, as a zip and a
 #   per-user installer (package.py, mantissa-ik2.iss).
 # A tester needs only the NVIDIA driver (580 or newer: CUDA 13), no CUDA toolkit, Visual Studio or Python.
@@ -301,6 +302,10 @@ jobs:
           $root = (Resolve-Path $d).Path
           & "$d\python\python.exe" -c "import sys; sys.path[:0] = [r'$root', r'$root\tools', r'$root\third_party\llama.cpp\gguf-py']; import mantissa, gguf, textual, numpy, jinja2, regex, yaml, PIL, psutil, jsonschema, requests, tqdm; m = mantissa.prebuilt(); assert m.get('prebuilt'), m; print('prebuilt', m['prebuilt'], m['archs'])"
           if ($LASTEXITCODE -ne 0) { throw "the bundled Python is missing a package, or the engine is not seen as prebuilt" }
+          # Mantissa's window, with the bundled Python: WebView2 (the runner has its Runtime, as Windows 10 and 11 do)
+          # shows a page served for the test, its storage works, then it closes (mantissa_window.py --self-test)
+          & "$d\python\python.exe" "$d\mantissa_window.py" --self-test
+          if ($LASTEXITCODE -ne 0) { throw "Mantissa's window did not work (mantissa_window.py --self-test)" }
           # the setup itself, up to the GPU check (no GPU here): it must not ask for a CUDA toolkit or a compiler
           $out = & "$d\python\python.exe" "$d\mantissa.py" --check --plain 2>&1 | Out-String
           Write-Host $out
@@ -322,7 +327,7 @@ jobs:
           $setup = Start-Process "dist\Mantissa-Setup.exe" -Wait -PassThru `
             -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$dir"
           if ($setup.ExitCode -ne 0) { throw "the installer exited with $($setup.ExitCode)" }
-          foreach ($f in "START-MANTISSA.bat", "build\mantissa.exe", "build-vision\bin\mantissa-vision.exe", "python\python.exe", "mantissa.ico") {
+          foreach ($f in "START-MANTISSA.bat", "build\mantissa.exe", "build-vision\bin\mantissa-vision.exe", "python\python.exe", "python\pythonw.exe", "mantissa_window.py", "mantissa.ico") {
             if (-not (Test-Path "$dir\$f")) { throw "not installed: $f" }
           }
           $lnk = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Mantissa\Mantissa.lnk"
@@ -385,7 +390,7 @@ jobs:
 
           1. Run \`Mantissa-Setup.exe\` (it installs for your user only, no admin). Windows may say it protected your PC, because the installer is not signed yet: click **More info**, then **Run anyway**.
           2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long the conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it from Hugging Face after showing the size and asking, and builds its index.
-          3. The chat opens in your browser at \`http://127.0.0.1:8080/\` when the model is ready. Other programs can use \`http://127.0.0.1:8080/v1\` (OpenAI) or \`/v1/messages\` (Anthropic).
+          3. Mantissa's window opens with the chat when the model is ready (in a browser too: \`http://127.0.0.1:8080/\`). Other programs can use \`http://127.0.0.1:8080/v1\` (OpenAI) or \`/v1/messages\` (Anthropic).
 
           Built with CUDA ${CUDA_VERSION} for sm_75, 80, 86, 89 and 120 by the [windows-release workflow](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
           EOF

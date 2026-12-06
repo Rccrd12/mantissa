@@ -1,16 +1,18 @@
 """mantissa_app.py - what the Start menu's "Mantissa" runs in Mantissa for Windows (START-MANTISSA.bat in the installed
 folder; packaging/windows/package_app.py puts both there).
 
-* Mantissa is already running (its window holds mantissa-app.lock): the page opens in the browser, and that's all -
-  a second engine would not fit beside the first.
-* Otherwise mantissa.py runs in this window, with the arguments given: the first time the setup on its own screen
+* Mantissa is already running (its console holds mantissa-app.lock): its window comes to the front (or the page opens
+  in the browser), and that's all - a second engine would not fit beside the first.
+* Otherwise mantissa.py runs in this console, with the arguments given: the first time the setup on its own screen
   (the PC check, the context, the model found on the PC or downloaded after asking, its pack), then the model; every
-  later time the model straight away.  The page opens in the browser when the model is ready; closing the window
-  stops Mantissa.
+  later time the model straight away.  The page opens in Mantissa's own window when the model is ready
+  (mantissa_window.py: MANTISSA_WINDOW tells the server to use it; --browser: the browser instead) and the console
+  is minimized; closing the window, or the console, stops Mantissa.
 * The dashboard downloaded an update (serve/update.py: the release's Mantissa-Setup.exe, checked against its sha256,
   noted in .mantissa-update.json) and Mantissa ended for it: the installer runs silently once every program of this
-  folder has ended - no installer window, no admin, the models and the settings kept - and then this window's
-  START-MANTISSA.bat starts the new version (--after-update: the page that asked reloads by itself, no new tab).
+  folder has ended - no installer window, no admin, the models and the settings kept - and then this folder's
+  START-MANTISSA.bat starts the new version (--after-update: Mantissa's window opens again; in the browser, the page
+  that asked reloads by itself, no new tab).
 """
 from __future__ import annotations
 
@@ -26,6 +28,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LOCK = HERE / "mantissa-app.lock"
+WINDOW = HERE / "mantissa_window.py"   # Mantissa's own window (the server opens it when the model is ready)
 DEFAULT_PORT = 8080
 UPDATE_EXIT = 75                    # mantissa.py's exit after the dashboard's update (serve/update.py)
 APP_UPDATE = HERE / ".mantissa-update.json"
@@ -90,8 +93,23 @@ def take_lock():
     return f
 
 
+def focus_window() -> bool:
+    """Mantissa's window, when one is open, brought to the front."""
+    if os.name != "nt" or not WINDOW.is_file():
+        return False
+    try:
+        sys.path.insert(0, str(HERE))
+        import mantissa_window
+        return mantissa_window.focus()
+    except Exception:  # noqa: BLE001 - the browser then
+        return False
+
+
 def already_running() -> int:
     url = f"http://127.0.0.1:{port()}/"
+    if focus_window():
+        print("Mantissa is already running: its window is in front.", flush=True)
+        return 0
     if answers(url + "manifest.webmanifest"):
         print(f"Mantissa is already running: opening {url}", flush=True)
         webbrowser.open(url)
@@ -129,10 +147,23 @@ def install_update() -> bool:
     return True
 
 
+def use_window(argv: list) -> list:
+    """MANTISSA_WINDOW for the server (serve/server.py, open_page): the page in Mantissa's window - unless --browser
+    (taken out of the arguments, which go to mantissa.py) or MANTISSA_WINDOW=0 asks for the browser."""
+    browser = "--browser" in argv or os.environ.get("MANTISSA_WINDOW") == "0"
+    if browser or not WINDOW.is_file():
+        os.environ.pop("MANTISSA_WINDOW", None)
+    else:
+        os.environ["MANTISSA_WINDOW"] = str(WINDOW)
+    return [x for x in argv if x != "--browser"]
+
+
 def main(argv: list) -> int:
-    if "--after-update" in argv:   # (started again by the update: the page that asked for it reloads by itself)
+    argv = use_window(argv)
+    if "--after-update" in argv:
         argv = [x for x in argv if x != "--after-update"]
-        os.environ["MANTISSA_OPEN"] = "0"
+        if not os.environ.get("MANTISSA_WINDOW"):  # (the browser's page that asked for it reloads by itself; the
+            os.environ["MANTISSA_OPEN"] = "0"      #  window closed with the version before: it opens again)
     lock = take_lock()
     if lock is None:
         return already_running()

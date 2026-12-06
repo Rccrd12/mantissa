@@ -1,7 +1,8 @@
 ; packaging/windows/mantissa.iss - Mantissa-Setup.exe (Inno Setup 6): Mantissa for Windows, the folder package_app.py
 ; made.  The release workflow compiles it after package_app.py:
 ;   ISCC /DAppVersion=1.2.0 /DSourceDir=dist\Mantissa /DOutputDir=dist mantissa.iss
-; Per-user (no admin): into %LOCALAPPDATA%\Programs\Mantissa, "Mantissa" in the Start menu.  The models are not in it:
+; Per-user (no admin): into %LOCALAPPDATA%\Programs\Mantissa, "Mantissa" in the Start menu (with the AppUserModelID of
+; Mantissa's window, mantissa_window.py APP_ID: the window's taskbar button is this shortcut's, and pins it).  The models are not in it:
 ; the first start finds them on the PC or downloads them (after asking) into Mantissa-data\models beside that folder,
 ; which an update keeps and an uninstall deletes only when asked.
 
@@ -48,7 +49,7 @@ WizardStyle=modern
 CloseApplications=yes
 
 [Messages]
-WelcomeLabel2=This installs Mantissa [ver]: big mixture-of-experts models on your own NVIDIA GPU, with a chat in your browser and an OpenAI-compatible server.%n%nYou need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 6 GB of VRAM or more (8 GB recommended), the NVIDIA driver 580 or newer, 32 GB of RAM and about 40 GB free on an SSD.%n%nNothing else to install: no CUDA, Visual Studio or Python. The first start finds the model if it is already on the PC, or downloads it (after asking).
+WelcomeLabel2=This installs Mantissa [ver]: big mixture-of-experts models on your own NVIDIA GPU, with a chat in a window of its own and an OpenAI-compatible server.%n%nYou need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 6 GB of VRAM or more (8 GB recommended), the NVIDIA driver 580 or newer, 32 GB of RAM and about 40 GB free on an SSD.%n%nNothing else to install: no CUDA, Visual Studio or Python. The first start finds the model if it is already on the PC, or downloads it (after asking).
 SelectDirBrowseLabel=Mantissa goes into this folder, and the models (about 35 GB) into Mantissa-data beside it. A fast SSD is best. To continue, click Next.
 
 [Tasks]
@@ -68,13 +69,13 @@ Type: filesandordirs; Name: "{app}\build-vision"
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
-Name: "{group}\Mantissa"; Filename: "{app}\START-MANTISSA.bat"; WorkingDir: "{app}"; IconFilename: "{app}\mantissa.ico"; Comment: "Start Mantissa: the model, and its page in the browser"
+Name: "{group}\Mantissa"; Filename: "{app}\START-MANTISSA.bat"; WorkingDir: "{app}"; IconFilename: "{app}\mantissa.ico"; Comment: "Start Mantissa: the model, and its window"; AppUserModelID: "Rccrd12.Mantissa"
 Name: "{group}\Mantissa - set up again"; Filename: "{app}\START-MANTISSA.bat"; Parameters: "--setup"; WorkingDir: "{app}"; IconFilename: "{app}\mantissa.ico"; Comment: "Another context length or model, or the setup again"
 Name: "{group}\Mantissa - check this PC"; Filename: "{cmd}"; Parameters: "/k ""{app}\START-MANTISSA.bat"" --check"; WorkingDir: "{app}"; IconFilename: "{app}\mantissa.ico"
 Name: "{group}\Mantissa - speed test"; Filename: "{cmd}"; Parameters: "/k ""{app}\START-MANTISSA.bat"" --bench"; WorkingDir: "{app}"; IconFilename: "{app}\mantissa.ico"; Comment: "A standard speed test of the installed model (a few minutes); writes mantissa-bench.txt"
 Name: "{group}\Mantissa folder"; Filename: "{app}"
 Name: "{group}\Uninstall Mantissa"; Filename: "{uninstallexe}"
-Name: "{userdesktop}\Mantissa"; Filename: "{app}\START-MANTISSA.bat"; WorkingDir: "{app}"; IconFilename: "{app}\mantissa.ico"; Tasks: desktopicon
+Name: "{userdesktop}\Mantissa"; Filename: "{app}\START-MANTISSA.bat"; WorkingDir: "{app}"; IconFilename: "{app}\mantissa.ico"; AppUserModelID: "Rccrd12.Mantissa"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\START-MANTISSA.bat"; WorkingDir: "{app}"; Description: "Start Mantissa now (the first start sets it up and asks before downloading the model)"; Flags: postinstall nowait skipifsilent shellexec
@@ -88,6 +89,8 @@ Type: files; Name: "{app}\run-mantissa-*.bat"
 Type: files; Name: "{app}\mantissa-app.lock"
 Type: files; Name: "{app}\.mantissa-*.json"
 Type: filesandordirs; Name: "{app}\__pycache__"
+; Mantissa's window: the page's storage (its settings, the chats) and WebView2's cache
+Type: filesandordirs; Name: "{app}\webview"
 Type: filesandordirs; Name: "{app}\serve"
 Type: filesandordirs; Name: "{app}\tools"
 Type: filesandordirs; Name: "{app}\build"

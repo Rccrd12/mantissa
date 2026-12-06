@@ -7186,6 +7186,29 @@ def request_stop(stop: threading.Event, why: str) -> None:
         print(f"[mantissa] stopping ({why}): the engine ends", flush=True)
 
 
+def open_page(url: str, stop_with) -> str:
+    """--open, once the model is ready: the page in Mantissa's own window in Mantissa for Windows (MANTISSA_WINDOW,
+    which its START-MANTISSA.bat sets, names packaging/windows/mantissa_window.py: closing the window stops the server,
+    `stop_with(why)`), else in the browser.  What opened it: "window" or "browser"."""
+    win = os.environ.get("MANTISSA_WINDOW")
+    if win and Path(win).is_file():
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("mantissa_window", win)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if mod.show(url, lambda: stop_with("Mantissa's window was closed")):
+                print(f"[mantissa] the page opens in Mantissa's window: {url} (closing the window stops Mantissa)",
+                      flush=True)
+                return "window"
+        except Exception as e:                          # noqa: BLE001 - the browser still shows the page
+            print(f"[mantissa] Mantissa's window did not open ({type(e).__name__}: {e}): the page opens in the browser",
+                  flush=True)
+    import webbrowser
+    webbrowser.open(url)
+    return "browser"
+
+
 def wait_for_stop(stop: threading.Event, step: float = 0.5) -> None:
     """main()'s wait until the server stops. It polls the flag and never waits on the Event: the signal handlers
     (stop_signals) run on this same thread, between steps, and call stop.set() - while Event.wait holds the Event's
@@ -7678,8 +7701,7 @@ def main() -> int:
                   "-Direction Inbound -Protocol TCP -LocalPort " + str(a.port) + " -Action Allow -Profile Private\n"
                   "       (and set this network to Private in Windows' network settings)", flush=True)
     if a.open:
-        import webbrowser
-        webbrowser.open(f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}/")
+        open_page(f"http://{here}:{a.port}/", lambda why: request_stop(stop, why))
     # SIGTERM (llama-swap's cmdStop, systemd), SIGHUP (the terminal closed), Ctrl+C, Windows' Ctrl+Break and - with
     # --parent-pipe - the end of mantissa.py (watch_parent) end the server alike: the engine gets QUIT and time to keep its
     # conversation.  A second signal while that runs (systemd signals the whole group, then the supervisor again) is

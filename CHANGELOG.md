@@ -9,6 +9,15 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**Mantissa for Windows opens in a window of its own.** When the model is ready, the chat, the monitor and the models
+open in Mantissa's window (Microsoft Edge WebView2, part of Windows 10 and 11) instead of a browser tab, with
+Mantissa's icon in the taskbar; the console with the setup and the engine's log is minimized meanwhile and comes back
+while Mantissa stops or starts again. Closing the window stops Mantissa, as closing the console did; starting it
+again from the Start menu while it runs brings the window to the front. A model switch keeps the window, an update
+opens it again. The window keeps its own settings and chats, so chats written in a browser before stay in that
+browser. Your phone and other programs reach the server as before, and `START-MANTISSA.bat --browser` uses the
+browser instead of the window (so does a PC without WebView2).
+
 **The setup finds a model you already have.** Before it downloads Qwen4-35B-A3B (any of its quants), it looks for its files on the PC as
 Lumo looks for Inkling's: Hugging Face's cache (Unsloth Studio's too), LM Studio's models folders, then every drive -
 Downloads, Desktop or any other folder - by the file's name or its exact size, leaving out Windows' and programs'

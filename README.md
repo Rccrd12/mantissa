@@ -6,7 +6,7 @@
 <h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">⬇ Download for Windows</a></h3>
 
 <p align="center">One installer, nothing else to set up: an NVIDIA RTX 20 or newer with 6 GB of VRAM or more (8 GB recommended), 32 GB of RAM, about 40 GB of disk.<br>
-Double-click <code>Mantissa-Setup.exe</code>, start Mantissa from the Start menu, and the chat opens in your browser.</p>
+Double-click <code>Mantissa-Setup.exe</code>, start Mantissa from the Start menu, and the chat opens in a window of its own.</p>
 
 <p align="center">
 <a href="docs/models/qwen4-35b-a3b.md"><b>Qwen4-35B-A3B: the full guide</b></a> ·
@@ -80,7 +80,7 @@ You need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 6 GB of VRAM or more (8 
 
 1. Download **[Mantissa-Setup.exe](https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe)** and double-click it. It installs for your user only, with no admin rights, and brings everything it needs: no CUDA toolkit, Visual Studio or Python. The installer isn't signed yet, so Windows may say it protected your PC: click **More info**, then **Run anyway**.
 2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long your conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it (32.0 GB on an 8 GB card, after showing you the size and asking), offers the DFlash 2 drafter (0.8 GB), and builds its index.
-3. The chat, the monitor and the models open in your browser at http://127.0.0.1:8080. Other programs can use the same model at `http://127.0.0.1:8080/v1` (OpenAI) or `/v1/messages` (Anthropic).
+3. The chat, the monitor and the models open in Mantissa's own window (the same page works in a browser at http://127.0.0.1:8080, and on your phone from Settings › Use on your phone). Other programs can use the same model at `http://127.0.0.1:8080/v1` (OpenAI) or `/v1/messages` (Anthropic).
 
 Closing Mantissa's window stops it.
 
