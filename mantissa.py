@@ -122,9 +122,11 @@ QWEN4_ARGS = ["--ple-io", "direct", "--ple-inflight", "256", "--experts-from-ggu
 #     and stops, pointing to Inkling 2 Mini;
 #   - up to 7 GiB (6 GB cards): a 32K context (its KV cache 4-bit and all in VRAM: ~0.2 GiB), 900 MiB of reserve
 #     (~160 experts more than 1200 on a card whose whole cache is ~600): 37.6 tok/s;
-#   - 8-14 GB: 64K, 700 MiB (QWEN4_RESERVE_MIB, 1200, when the context is longer: qwen4_reserve): 44-45 tok/s on 8 GB
+#   - 8-14 GB: 64K, 700 MiB: 44-45 tok/s on 8 GB
 #     with 1200 and the MTP drafter; with DFlash 2 and UD-IQ4_XS 700 took the cache from 1412 to 1720 experts and a
 #     code answer at temperature 1.0 from 76.3 to 81.4 tok/s, nvidia-smi showing >= 1262 MiB free while it decoded;
+#     at --max-context 131072 a 126K-token prompt left the same 1262 MiB free (the KV past --kv-resident streams
+#     from RAM, so the VRAM does not grow with the prompt): no longer reserve for a longer context;
 #   - 15 GB and more: 128K (4-bit, ~0.9 GiB: under 6% of the card) - the cache keeps most of the experts anyway.
 # --prefill auto (the largest chunk the cache can lend: 4096 on 8 GB) read an 8192-token prompt 27-31% faster than
 # chunks of 2048 on 8 GB, the same decode; above 14.5 GiB it is not measured, so 2048 stays there.
@@ -550,14 +552,6 @@ def qwen4_tier(vram_gib: float) -> dict:
         if vram_gib < top and (vram_gib > 0 or ctx == QWEN4_DEFAULT_CONTEXT):   # (0: not known - the measured row)
             break
     return {"context": ctx, "reserve_mib": reserve, "prefill": prefill, "small": 0 < vram_gib < QWEN4_MIN_VRAM_GIB}
-
-
-def qwen4_reserve(tier: dict, ctx: int) -> dict:
-    """The tier for this context: past QWEN4_DEFAULT_CONTEXT the reserve is at least QWEN4_RESERVE_MIB (on the 8 GB
-    laptop a 128K prompt once ran the card out of memory with 700 MiB of reserve, ~360 MB left free)."""
-    if ctx > QWEN4_DEFAULT_CONTEXT and tier["reserve_mib"] < QWEN4_RESERVE_MIB:
-        return {**tier, "reserve_mib": QWEN4_RESERVE_MIB}
-    return tier
 
 
 def qwen4_vram_gib(gpus: list) -> float:
@@ -2185,7 +2179,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     cfg_path = ROOT / f"{Q.config_stem('qwen', quant)}.json"
     old = read_json(cfg_path)
     profile = pack / "expert-profile.bin"
-    tier = qwen4_reserve(tier or qwen4_tier(max(0.0, qwen4_vram_gib(pc["gpus"]) - ballast_gib(a))), ctx)
+    tier = tier or qwen4_tier(max(0.0, qwen4_vram_gib(pc["gpus"]) - ballast_gib(a)))
     # the Qwen path: the pack, the model file for its native weights and its n-gram table, decode windows of 2 tokens
     # (the MTP drafter where it measures faster - qwen_draft_calibration), prompts in the tier's chunks, the expert cache
     # sized from the free VRAM, the table read unbuffered, the experts all in RAM when they fit; the KV cache as
@@ -2647,7 +2641,7 @@ def main() -> int:
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "
                                                              "its files)")
     ap.add_argument("--no-dflash2", action="store_true", help="Qwen4-35B-A3B: draft with the MTP drafter, not the "
-                                                              "DFlash 2 block drafter (saves its 0.4 GB download)")
+                                                              "DFlash 2 block drafter (saves its 0.8 GB download)")
     ap.add_argument("--models-dir", help="where downloaded models go, each in a folder named after it (default: "
                                          "Mantissa-data/models next to this folder); use a fast NVMe SSD")
     ap.add_argument("--gpu", type=int, help="run on this one GPU (nvidia-smi's numbering)")

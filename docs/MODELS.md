@@ -18,7 +18,9 @@ Any of unsloth's eight Q3 and Q4 quants runs. Each is two files: the weights wit
 the per-layer n-gram table (11.5 GB, IQ4_NL), which is the same file in all eight, so a second quant downloads only its
 first file. The setup asks which one and recommends the largest whose experts leave about 13 GiB of the RAM free with an
 8 GB GPU; a GPU with more VRAM caches more experts there (its VRAM less ~3.3 GiB for the engine and ~1.2 GiB for the
-desktop), which the RAM no longer holds, and a smaller one fewer (8 GB + 32 GB: UD-Q4_K_S; 6 GB + 32 GB: UD-IQ4_XS;
+desktop), which the RAM no longer holds, and a smaller one fewer. On a GPU under 10 GB it recommends nothing larger
+than UD-IQ4_XS: its smaller experts fill more of the cache, and with the DFlash 2 drafter an 8 GB laptop decoded a
+code prompt at 85-87 tok/s against UD-Q4_K_S's 73-79, with 1.8 GiB less in RAM (8 GB or 6 GB + 32 GB: UD-IQ4_XS;
 16 GB + 32 GB: UD-Q4_K_XL; 24 GB of RAM or less: UD-IQ3_XXS); `--qwen-quant` (or `--model`) names one without asking.
 
 | `--qwen-quant` | Files | Download | Experts in RAM |

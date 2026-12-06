@@ -460,6 +460,35 @@ class Qwen4(unittest.TestCase):
         self.assertEqual((val("--kv"), val("--kv-streaming"), args.count("--kv")), ("q4_0", "off", 1))
         self.assertNotIn("--kv-resident", args)
 
+    def test_dflash2(self):
+        """The DFlash 2 drafter: its pinned manifest (both files at one revision, sha256-checked), its folder in the
+        config beside the MTP drafter (whose draft vocabulary it reads) with windows of 8, the reserve the same at 128K
+        (measured: the VRAM does not grow with the prompt); off, the MTP drafter's windows of 2 again."""
+        m = mantissa.qwen_dflash2_model()
+        self.assertEqual((m["repo"], m["revision"], m["folder"]),
+                         ("RadixArk/Qwen4-35B-A3B-Dflash2", "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7", ""))
+        self.assertEqual(m["files"], {"config.json": 2072, "model.safetensors": 790326352})
+        for name, sha in m["sha256"].items():
+            self.assertRegex(sha, r"^[0-9a-f]{64}$", name)
+        self.assertAlmostEqual(m["download_gb"], 0.79, delta=0.01)
+        d = self.d / "Qwen4-35B-A3B-UD-IQ4_XS"
+        pack = d / "pack"
+        (pack / "tokenizer").mkdir(parents=True)
+        (pack / "mtp").mkdir()
+        (pack / "mtp" / "dense.txt").write_text("x")
+        df = self.d / mantissa.QWEN4_DFLASH2_DIR
+        a = type("A", (), dict(port=None, env=[], host=None, api_key=None))()
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 131072, self.d, d,
+                                           None, Q4, d / "g2.gguf", None, "q4_0", dflash2=df)
+        args = json.loads(p.read_text())["args"]
+        val = lambda k: args[args.index(k) + 1]   # noqa: E731
+        self.assertEqual([val(k) for k in ("--spec", "--dflash2", "--mtp", "--vram-reserve-mib")],
+                         ["8", str(df), str(pack / "mtp"), "700"])
+        self.assertEqual(mantissa.without_dflash2(list(args))[args.index("--spec") + 1], "2")
+        self.assertNotIn("--dflash2", mantissa.without_dflash2(list(args)))
+        self.assertEqual(mantissa.without_dflash2(["--spec", "2"]), ["--spec", "2"])
+
 
 class Tiers(unittest.TestCase):
     """The settings by the card's VRAM (qwen4_tier): 6 GB a 32K context, 900 MiB of reserve and the prompt chunk
