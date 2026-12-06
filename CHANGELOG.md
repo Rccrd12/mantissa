@@ -22,6 +22,34 @@ installs silently and opens it again. The window keeps its own settings and chat
 before stay in that browser. Your phone and other programs reach the server as before, and `START-MANTISSA.bat` run by
 hand opens the page in the browser.
 
+**The first answer after a start is as fast as the next ones.** An engine that had just loaded paid, during the first
+answer, for what it does only once: on Qwen4 the CUDA kernels loaded on first use and the CUDA graph of each decode
+window size captured the first time it came up (a 256-token story measured 50-53 tok/s on the first request against
+54-55 once warm), and Inkling's expert cache started empty, every expert of the first prompt copied over PCIe. Now:
+
+- **A warm-up answer at load.** Each time the model loads (at the server's start, or in the Windows app when it is
+  chosen or the first message asks for it, after an idle unload, after a context change), the engine answers one short
+  question (48 tokens, thinking off, the run's sampling) and the answer is thrown away: it is not in the Monitor, the
+  history or the savings. Loading takes a second or two more. `MANTISSA_WARMUP=0`: off.
+- **The expert cache starts where the last run ended.** The engine keeps the experts this PC's conversations used in
+  `<config>.experts-learned.bin`, beside the run's config, after requests (at most every 30 s) and when it ends, and the
+  next start fills the VRAM with them: on Qwen4 instead of the pack's general profile (`--expert-profile-learned`,
+  what the adaptive tier learned: the experts in VRAM first, then by the routing it counted), on Inkling instead of an
+  empty cache (`IK2_WARM` and the new `IK2_WARM_SAVE`, the counts the prompts' prefetch keeps; the fast paths stay on,
+  unlike `IK2_POP_OUT`). A file another model wrote, or a damaged one, is ignored. `MANTISSA_LEARNED_EXPERTS=0`: off.
+
+Measured on an RTX 5070 Laptop 8 GB, GSQ-RCO IQ3_XXS with DFlash 2, a 64K context, "Write a short story about a
+lighthouse keeper." at temperature 1.0, 256 tokens, three fresh starts each: with the warm-up the first request
+captures no decode window (5-6 before) and reads its prompt in 340-375 ms instead of 510-590, and decodes at 58.0 tok/s
+on average instead of 52.7-54.3 (the runs vary by about 5 tok/s at temperature 1.0); loading takes 1.3 s more. Started
+from the learned experts, the first request's expert cache hit rate is 90.2-90.9% instead of 84.5-86.9%.
+
+- **Ctrl+C in the console no longer kills the engine with the server.** The engine runs in a process group of its
+  own, so Ctrl+C / Ctrl+Break (and a terminal's SIGINT) reach the server only, which ends the engine with QUIT as it
+  meant to: the engine wraps up and writes what it keeps at its end. Before, on Windows the engine died in the same
+  second ("the engine did not end within 50 s: stopped") and the learned experts were saved only by the 30-second
+  saves during requests.
+
 **The dashboard in the Windows console has no more "?" in boxes.** START-MANTISSA.bat's window, outside Windows
 Terminal, draws each character in its one font, and Consolas has no quadrants, eighth blocks, braille or check mark:
 the throughput's big digits, its sparkline, the logo and the spinner came out as rows of "?". The screen now asks the
