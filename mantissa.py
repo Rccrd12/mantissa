@@ -58,6 +58,7 @@ ME = "START-MANTISSA.bat" if WIN else "./mantissa.sh"      # how this is started
 UPDATE_EXIT = 75                                   # the server's exit after the dashboard updated Mantissa (serve/update.py)
 RESTART_EXIT = 76                                  # ... after it saved a new port: start again on the saved one
 SWITCH_FILE = ".mantissa-switch.json"                  # ... or the Models page's note: the config to start (serve/models.py)
+APP_UPDATE = ".mantissa-update.json"                   # ... Mantissa for Windows: the installer to run (serve/update.py)
 ROOT = S.ROOT
 BUILD = ROOT / "build"
 EXE = BUILD / ("mantissa.exe" if WIN else "mantissa")
@@ -122,7 +123,11 @@ QWEN4_ARGS = ["--ple-io", "direct", "--ple-inflight", "256", "--experts-from-ggu
 #     and stops, pointing to Inkling 2 Mini;
 #   - up to 7 GiB (6 GB cards): a 32K context (its KV cache 4-bit and all in VRAM: ~0.2 GiB), 900 MiB of reserve
 #     (~160 experts more than 1200 on a card whose whole cache is ~600): 37.6 tok/s;
-#   - 8-14 GB: 64K, 1200 MiB: 44-45 tok/s on 8 GB;
+#   - 8-14 GB: 64K, 700 MiB: 44-45 tok/s on 8 GB
+#     with 1200 and the MTP drafter; with DFlash 2 and UD-IQ4_XS 700 took the cache from 1412 to 1720 experts and a
+#     code answer at temperature 1.0 from 76.3 to 81.4 tok/s, nvidia-smi showing >= 1262 MiB free while it decoded;
+#     at --max-context 131072 a 126K-token prompt left the same 1262 MiB free (the KV past --kv-resident streams
+#     from RAM, so the VRAM does not grow with the prompt): no longer reserve for a longer context;
 #   - 15 GB and more: 128K (4-bit, ~0.9 GiB: under 6% of the card) - the cache keeps most of the experts anyway.
 # --prefill auto (the largest chunk the cache can lend: 4096 on 8 GB) read an 8192-token prompt 27-31% faster than
 # chunks of 2048 on 8 GB, the same decode; above 14.5 GiB it is not measured, so 2048 stays there.
@@ -130,9 +135,18 @@ QWEN4_MIN_VRAM_GIB = 5.5
 QWEN4_RESERVE_MIB = 1200                           # (what every setup before the tiers wrote: kept only when hand-set)
 QWEN4_TIERS = (   # (up to this many GiB of VRAM, the default context, --vram-reserve-mib, --prefill)
     (7.0, 32768, 900, "auto"),
-    (14.5, 65536, 1200, "auto"),
+    (14.5, 65536, 700, "auto"),
     (float("inf"), 131072, 1200, "2048"),
 )
+# DFlash 2 (RadixArk/Qwen4-35B-A3B-Dflash2: a 5-layer block drafter that reads the target's hidden states at layers
+# 19/23/27/31/35 and drafts 8 tokens at once; the engine's --dflash2, in place of the MTP drafter, one GPU only).  Its
+# config.json and model.safetensors (pinned, sha256-checked: tools/qwen/download_qwen4_35b_dflash2.json) are the same
+# for every quant, so they live in one folder of the models folder.  Measured on the 8 GB laptop with UD-IQ4_XS on a
+# code prompt: 85-87 tok/s greedy against 62.6 with the MTP drafter (--spec 2), and 76-86 through the server at
+# temperature 1.0; on a short chat in prose (UD-Q4_K_S) about the same as the MTP drafter.  The windows go up to QWEN4_DFLASH2_SPEC tokens (its block; the engine cuts each one by cost).
+QWEN4_DFLASH2_DIR = "Qwen4-35B-A3B-Dflash2"
+QWEN4_DFLASH2_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_35b_dflash2.json"
+QWEN4_DFLASH2_SPEC = 8
 # unsloth's GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key, smallest first:
 # UD-Q4_K_S (QWEN4, the setup's own before the others) and the other Q3 and Q4 quants of the same model
 # (mantissa_quants.QWEN4_QUANTS), each in tools/qwen/download_qwen4_35b_<quant>.json.  All are served under the same
@@ -142,15 +156,21 @@ QWEN_UNSLOTH = {key: (f"Qwen4-35B-A3B-{quant}",
                       ROOT / "tools" / "qwen" / f"download_qwen4_35b_{quant[3:].lower()}.json", QWEN4_MODEL_NAME)
                 for key, quant in Q.QWEN4_QUANTS.items()}
 QWEN_QUANTS = tuple(QWEN_UNSLOTH)
+# Inkling 2 Mini as unsloth publishes it (the Windows release downloads it; Lumo starts it): where --import-model puts it
+INKLING_DIR, INKLING_FILE, INKLING_MMPROJ = "Inkling-2-Mini", "Inkling-2-Mini-UD-Q4_K_XL.gguf", "mmproj-BF16.gguf"
 # the RAM the PC keeps besides the experts (the system, the engine's dense weights and buffers, the KV cache it streams,
 # the programs open): the setup recommends the largest quant whose experts fit the RAM less this - on 32 GB (31.6 GiB)
 # UD-Q4_K_S, the one measured there (18 GiB of experts; the RAM left at 120K of context was ~0.1 GB)
 QWEN4_RAM_HEADROOM_GIB = 13.0
 # the experts a GPU caches in VRAM are not kept in RAM: the VRAM less the engine's own ~3.3 GiB (dense weights, KV,
-# buffers) and the tier's reserve for the desktop (qwen4_tier: 900 MiB up to 7 GiB of VRAM, 1200 above). The headroom above was measured
-# on an 8 GB GPU, so the recommendation credits only the cache beyond that GPU's (QWEN4_REF_VRAM_GIB)
+# buffers) and the tier's reserve for the desktop (qwen4_tier). The headroom above was measured on an 8 GB GPU with
+# 1200 MiB of reserve, so the recommendation credits only the cache beyond that GPU's then (QWEN4_REF_CACHE_GIB)
 QWEN4_ENGINE_VRAM_GIB = 3.3
 QWEN4_REF_VRAM_GIB = 8.0
+QWEN4_REF_CACHE_GIB = QWEN4_REF_VRAM_GIB - QWEN4_ENGINE_VRAM_GIB - 1200 / 1024
+# (the largest quant recommended on a card under QWEN4_IQ4_VRAM_GIB: recommended_qwen_quant)
+QWEN4_IQ4 = "qwen4-35b-iq4_xs"
+QWEN4_IQ4_VRAM_GIB = 10.0
 QWEN_SHOWN = Q.SHOWN["qwen"]
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
@@ -181,6 +201,26 @@ def configs() -> list:
     """The installed models' configs, the most recently used first - not the dashboard's settings the server keeps
     beside each (<config>.shared-settings.json), which a restart took for a config of the CUDA backend."""
     return sorted(N.config_files(ROOT), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def prebuilt() -> dict:
+    """The engine that came compiled with Mantissa for Windows (Mantissa-Setup.exe, packaging/windows/package_app.py):
+    build/MANTISSA-BUILD.json says "prebuilt" (the release), "archs" (the GPUs compiled for, e.g. [75, 86, 120]), "ptx"
+    (newer GPUs run that one's PTX), "driver_min".  Nothing is compiled then, and no CUDA toolkit, compiler or CMake is
+    needed; its CUDA libraries sit beside it (lib_dirs).  {} in a source checkout."""
+    meta = read_json(STAMP)
+    if not meta.get("prebuilt") or not EXE.exists():
+        return {}
+    return {**meta, "lib_dirs": [str(BUILD)], "nvcc": None, "host_compiler": None}
+
+
+def prebuilt_runs(cc: int, meta: dict) -> bool:
+    """Whether the prebuilt engine runs on a GPU of compute capability `cc` (75 = sm_75): compiled for it or for an
+    older GPU of the same generation (sm_86's code runs on an 8.9 card), or newer than its PTX's (the driver compiles
+    that for the card)."""
+    if any(int(x) // 10 == cc // 10 and int(x) <= cc for x in meta.get("archs") or []):
+        return True
+    return bool(meta.get("ptx")) and cc >= int(meta["ptx"])
 
 
 def zfs_arc_gb(path: str = "/proc/spl/kstat/zfs/arcstats") -> float:
@@ -367,7 +407,8 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
     if not usable:
         fail("none of the GPUs can run this model",
              f"it needs an NVIDIA GPU of compute capability {min_cc / 10:.1f} or newer (" +
-             ("V100 and newer)" if min_cc < 80 else "RTX 30 / A100 and newer)"))
+             ("V100 and newer)" if min_cc < 75 else "RTX 20 / T4 and newer)" if min_cc < 80 else
+              "RTX 30 / A100 and newer)"))
     best = sorted(usable, key=lambda g: (-round(g["vram_gb"]), g["index"]))
     # A card with under a quarter of the biggest one's VRAM (a 2 GB display card beside 32 GB ones) still gets whole
     # layers of the split and runs out of memory at the pack; the automatic pick leaves it out (--gpus still takes it).
@@ -411,6 +452,9 @@ def check_pc(a) -> dict:
     if not (WIN or sys.platform.startswith("linux")):
         fail("it runs on Linux and Windows", "the engine needs an NVIDIA GPU and CUDA")
     min_cc = MIN_CC
+    pre = prebuilt()                                   # (Mantissa for Windows: the engine came compiled)
+    if pre:
+        min_cc = max(MIN_CC, min(int(x) for x in pre.get("archs") or [MIN_CC]))
     if S.is_wsl():
         warn("this is WSL2, which is not supported: WSL2's driver pins only about 1 GB of RAM for the GPU, and the "
              "engine's RAM tier pins tens of GB. Use a native Linux install.")
@@ -433,11 +477,22 @@ def check_pc(a) -> dict:
             "rest to the RAM tier and the SSD, so the free RAM at the start is what the pool can take")
     problems = []                                      # (what is wrong, how to fix it): all of them at once
 
-    nvcc, nv = find_nvcc(archs, a.nvcc)
+    nvcc, nv = (None, None) if pre else find_nvcc(archs, a.nvcc)
+    vcvars = None
     lo, hi = nvcc_range(archs)
     want = f"CUDA {lo[0]}.{lo[1]} or newer" + (
         f" but older than {hi[0]}.0 (CUDA 13 dropped Volta and Pascal)" if hi else "")
-    if nvcc is None:
+    if pre:
+        # nothing to compile: no CUDA toolkit, C++ compiler or CMake - the GPUs must be ones it was compiled for
+        cant = [g for g in chosen if not prebuilt_runs(int(g["arch"]), pre)]
+        if cant:
+            problems.append((", ".join(gpu_label(g) for g in cant) + " is not one of the GPUs this prebuilt engine was "
+                             "compiled for (" + ", ".join(f"sm_{x}" for x in pre.get("archs") or []) + ")",
+                             "set Mantissa up from its source instead (it compiles the engine for this GPU): "
+                             "https://github.com/Rccrd12/mantissa#quick-start"))
+        else:
+            ok(f"engine: prebuilt ({pre['prebuilt']}, CUDA {pre.get('cuda', '13')}), nothing to compile")
+    elif nvcc is None:
         problems.append((f"the CUDA toolkit (nvcc) is not installed; these GPUs need {want}", toolkit_hint(archs)))
     elif nv is None:
         problems.append((f"{nvcc} does not say its version (nvcc --version)", "pass the toolkit's nvcc with --nvcc"))
@@ -449,7 +504,7 @@ def check_pc(a) -> dict:
         ok(f"CUDA toolkit {nv[0]}.{nv[1]}: {nvcc}")
 
     drv = min(S.driver_major(g) for g in chosen)
-    need_drv = 580 if nv and nv >= (13, 0) else 525
+    need_drv = int(pre.get("driver_min") or 580) if pre else 580 if nv and nv >= (13, 0) else 525
     if drv < need_drv:
         problems.append((f"the NVIDIA driver {chosen[0]['driver']} is too old: {need_drv} or newer is needed",
                          ("" if WIN else "Ubuntu: sudo ubuntu-drivers install, then restart; or ") +
@@ -457,7 +512,9 @@ def check_pc(a) -> dict:
     else:
         ok(f"NVIDIA driver {chosen[0]['driver']}")
 
-    if WIN:
+    if pre:
+        pass
+    elif WIN:
         vcvars = S.find_vcvars(nvcc=nvcc)
         if vcvars is None:
             problems.append(("the C++ compiler (Visual Studio Build Tools, 'Desktop development with C++') is "
@@ -478,9 +535,11 @@ def check_pc(a) -> dict:
     else:
         ok("C++ compiler: " + (S.out(["g++", "--version"]).splitlines() or ["g++"])[0])
 
-    sc = pick_cmake() or shutil.which("cmake")
+    sc = None if pre else pick_cmake() or shutil.which("cmake")
     scv = tool_version(sc) if sc else (0, 0)
-    if scv >= (3, 24):
+    if pre:
+        pass
+    elif scv >= (3, 24):
         ok(f"CMake {scv[0]}.{scv[1]}")
     else:
         ok((f"CMake {scv[0]}.{scv[1]} is older than 3.24" if sc else "no CMake on PATH") +
@@ -612,11 +671,15 @@ def config_family(cfg: dict) -> str:
 def tools_step(a, packages=PY_PACKAGES) -> Path:
     """The Python packages (into .venv) and llama.cpp's source at the pinned commit - listed, and asked, first."""
     step(3, "Python packages and llama.cpp's source")
+    pre = prebuilt()
+    if pre:   # (Mantissa for Windows: its Python came with the packages, and nothing is compiled - no CMake or Ninja)
+        packages = [p for p in packages if p not in ("cmake", "ninja")]
     stamp = Path(sys.prefix) / ".strata-pip.json"          # S.pip_install's record of what it installed
     have = read_json(stamp) if stamp.exists() else []
     need = [p for p in packages if p not in (have if isinstance(have, list) else [])]
     llama = Path(a.llama_dir).expanduser().resolve() if a.llama_dir else ROOT / "third_party" / "llama.cpp"
-    llama_ok = (llama / "ggml" / "CMakeLists.txt").exists() and (llama / "gguf-py").is_dir()
+    # (the prebuilt engine needs only gguf-py, for the pack builder: it came with it)
+    llama_ok = (llama / "gguf-py").is_dir() and (bool(pre) or (llama / "ggml" / "CMakeLists.txt").exists())
     if a.llama_dir and not llama_ok:
         fail(f"{llama} is not a llama.cpp checkout (its ggml/ and gguf-py/ folders are missing)")
     downloads = []
@@ -845,6 +908,10 @@ def toolchain_for(archs, nvcc_given: str | None, hc_given: str | None) -> tuple:
 
 def build_step(a, pc, llama: Path, target: str = "mantissa") -> dict:
     step(4, "the engine")
+    pre = prebuilt()
+    if pre and target == "mantissa":                   # (Mantissa for Windows: check_pc saw it runs on these GPUs)
+        ok(f"engine: prebuilt for " + ", ".join(f"sm_{x}" for x in pre.get("archs") or []) + f": {EXE}")
+        return pre
     src = S.source_hash(S.ENGINE_SOURCES)              # src/, include/, third_party/ggml, CMakeLists.txt
     meta = read_json(STAMP)
     exe = exe_for_target(target)
@@ -863,7 +930,7 @@ def refresh_engine(cfg: dict) -> None:
     """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed."""
     meta = read_json(STAMP)
     exe = Path(cfg["exe"]).resolve()
-    if not meta or exe != EXE.resolve():
+    if not meta or exe != EXE.resolve() or meta.get("prebuilt"):   # (prebuilt: a new release installs a new one)
         return
     src = S.source_hash(S.ENGINE_SOURCES)
     if meta.get("src") == src and "mantissa" in (meta.get("targets") or ["mantissa"]):
@@ -983,28 +1050,46 @@ def import_catalog(models: Path) -> list:
         q = tolerant(qwen_entry, quant)
         if q:
             entry(qdir, qdir, q)
+            v = tolerant(qwen_vision_model, quant)
+            if v:
+                entry(qdir, f"{qdir}/vision", v)
+    # Inkling 2 Mini (the Windows release's and Lumo's): no revision pinned, so by its name and its GGUF header, in
+    # <models>/Inkling-2-Mini where Lumo and the release look; its vision tower only beside it
+    cat.append({"label": INKLING_DIR, "rel": f"{INKLING_DIR}/{INKLING_FILE}", "size": None, "sha": [],
+                "names": [INKLING_FILE], "check": "inkling2", "least": 10 * 10**9})
+    cat.append({"label": INKLING_DIR, "rel": f"{INKLING_DIR}/{INKLING_MMPROJ}", "size": None, "sha": [],
+                "names": [INKLING_MMPROJ], "check": "", "least": 10**8, "beside": f"{INKLING_DIR}/{INKLING_FILE}"})
     return cat
 
 
-def import_model(a, folder: str) -> int:
-    """--import-model <folder>: find the published model files in a folder by their size and sha256 (whatever the
-    downloader named them, in whatever subfolders, also a Hugging Face cache's blobs/snapshots), and move them (same
-    drive) or copy them (another drive: --copy) into the models folder's layout; then print what was found, what
-    is missing and what did not match.  Nothing that did not match is touched; nothing is deleted."""
-    src = Path(folder).expanduser().resolve()
-    if not src.is_dir():
-        fail(f"{folder} is not a folder", f"{ME} --import-model <the folder with the downloaded files>")
+def import_model(a, folders) -> int:
+    """--import-model <folder or file> ...: find the published model files there by their size and sha256 (whatever
+    the downloader named them, in whatever subfolders, also a Hugging Face cache's blobs/snapshots; Inkling's by name
+    and header), and use them where they are: hard-linked into the models folder's layout (the same drive), linked
+    to (another drive), or copied (--copy, or a yes) when no link can be made; then print what was found, what is
+    missing and what did not match.  Nothing is moved or deleted.  Lumo passes the files it found this way."""
+    srcs = [Path(os.path.abspath(Path(f).expanduser())) for f in ([folders] if isinstance(folders, str) else folders)]
+    for f, src in zip([folders] if isinstance(folders, str) else folders, srcs):
+        if not src.exists():
+            fail(f"{f} is not there", f"{ME} --import-model <the folder with the downloaded files, or the files>")
     have = configs()
     inst = (read_json(have[0]).get("installer") or {}) if have else {}
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else
               Path(inst["data_dir"]) / "models" if inst.get("data_dir") else N.own_models_dirs(ROOT)[0])
     cat = import_catalog(models)
-    say(f"  Looking in {src} for Mantissa's model files (by size and sha256, not by name); they go to {models}")
-    got = MI.find(src, cat, progress=say)
+    say(f"  Looking in {', '.join(map(str, srcs))} for Mantissa's model files (by size and sha256, not by name); "
+        f"they are used from {models}")
+    files = []
+    for src in srcs:
+        if src.is_dir():
+            files += MI.files_under(src)
+        else:
+            files.append((src, src.resolve(), src.stat().st_size))   # (a cache's link: found by its name)
+    got = MI.find(srcs[0], cat, progress=say, files=files)
     placed, shared = MI.choose(got["found"])
     if not placed and not shared:
-        warn("none of the files there is one of Mantissa's published model files")
+        warn("none of the files there is one of Mantissa's model files")
     for path, _, size, hits in placed:
         say(f"  found  {path.name}  ({size / 1e9:.2f} GB)  ->  {hits[0]['rel']}" +
             (f" (+{len(hits) - 1} more places)" if len(hits) > 1 else ""))
@@ -1026,28 +1111,31 @@ def import_model(a, folder: str) -> int:
             say(f"      {p}  ({s / 1e9:.2f} GB)" if s >= 1e8 else f"      {p}  ({s / 1e6:.1f} MB)")
     if not placed:
         return 1
-    anchor = next(p for p in [models, *models.parents] if p.exists())
-    apart = [p for p, r, _, _ in placed if not MI.same_drive(r, anchor) or os.path.abspath(p) != str(r)]
-    copy = bool(a.copy)
-    if apart and not copy:
-        say()
-        say(f"  {len(apart)} file(s) are on another drive than {models} (or are links into a cache): they can only be "
-            "copied - the original stays where it is, so the space is used twice.")
-        copy = ask("  Copy them? (y/n)", ["y", "n"], "n", a.yes) == "y"
-    elif not (a.yes or a.copy):
-        say()
-        if ask(f"  Move {len(placed)} file(s) into {models}? (y/n)", ["y", "n"], "y", False) != "y":
-            say("  Nothing was moved.")
-            return 0
-    moved = copied = 0
-    skipped_now = []
+    linked = copied = 0
+    skipped_now, unlinked = [], []
     for path, real, size, hits in placed:
-        r = MI.place(path, real, size, hits, models, copy, say)
-        moved, copied = moved + r["moved"], copied + r["copied"]
+        r = MI.place(path, real, size, hits, models, bool(a.copy), say)
+        linked, copied = linked + r["linked"], copied + r["copied"]
         skipped_now += r["skipped"]
+        if r["unlinked"]:
+            unlinked.append((path, real, size, r["unlinked"]))
+    if unlinked and not a.copy:
+        say()
+        say(f"  {len(unlinked)} file(s) are on another drive than {models} and no link to them can be made there" +
+            (" (Windows: that needs Developer Mode)" if WIN else "") + ": they can only be copied - the original "
+            "stays, so the space is used twice.")
+        if ask("  Copy them? (y/n)", ["y", "n"], "n", a.yes) == "y":
+            for path, real, size, entries in unlinked:
+                r = MI.place(path, real, size, entries, models, True, say)
+                copied += r["copied"]
+                skipped_now += r["skipped"] + [f"{path.name}: not copied to {models}" for _ in r["unlinked"]]
+        else:
+            skipped_now += [f"{p} is on another drive: pass --copy to copy it into {models} (the original stays)"
+                            for p, _, _, _ in unlinked]
     for line in skipped_now:
         warn(line)
-    ok(f"{moved} file(s) moved, {copied} copied into {models}; they are recorded as verified (no second check)")
+    ok(f"{linked} file(s) used where they are (linked), {copied} copied into {models}; they are recorded as verified "
+       "(no second check)")
     say(f"  Now run {ME} --setup and pick the model (or {ME} --setup --model <name>): the files are used where they are.")
     return 0
 
@@ -1411,7 +1499,11 @@ def keep_args(old: list, new: list, flags: tuple) -> list:
 
 
 def speed_calibration(cfg_path: Path, why: str = "") -> bool:
-    """The speed calibration: the MTP drafter or none, measured on this PC (qwen_draft_calibration)."""
+    """The speed calibration: the DFlash 2 drafter against the MTP drafter when the config has it
+    (qwen_dflash2_calibration), then - when the MTP drafter is the one kept - the MTP drafter or none
+    (qwen_draft_calibration), measured on this PC."""
+    if qwen_dflash2_calibration(cfg_path):
+        return True
     return bool(qwen_draft_calibration(cfg_path) is not None)
 
 
@@ -1430,6 +1522,16 @@ def drafting_choice(a, drafter: str, minutes: str) -> str:
     return {"m": "measure", "y": "on", "n": "off"}[r]
 
 
+def without_dflash2(args: list) -> list:
+    """args (in place) drafting with the MTP drafter instead of DFlash 2: no --dflash2, windows of 2 (--spec 2)."""
+    if "--dflash2" in args[:-1]:
+        i = args.index("--dflash2")
+        del args[i:i + 2]
+        if "--spec" in args[:-1]:
+            args[args.index("--spec") + 1] = "2"
+    return args
+
+
 def keep_drafting(cfg_path: Path, on: bool) -> None:
     """The user's choice instead of the speed calibration: the config drafts with its MTP drafter (on) or not, and
     installer.mtp_calibration records the choice - so a start does not measure by itself (--calibrate measures any
@@ -1442,11 +1544,13 @@ def keep_drafting(cfg_path: Path, on: bool) -> None:
     if "--mtp" not in args[:-1]:   # (the server needs the drafter loaded either way)
         args += ["--mtp", str(Path(args[args.index("--pack") + 1]) / "mtp")]
     if not on:
+        without_dflash2(args)
         args += ["--mtp-max-t", "1"]
     cfg.setdefault("installer", {})["mtp_calibration"] = {"date": time.strftime("%Y-%m-%d %H:%M"),
                                                            "skipped": "chosen", "kept": "mtp" if on else "none"}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
-    ok(f"speed calibration skipped: {'drafts with the MTP drafter' if on else 'decodes without drafting'}, as chosen")
+    drafter = "the DFlash 2 drafter" if "--dflash2" in args[:-1] else "the MTP drafter"
+    ok(f"speed calibration skipped: {'drafts with ' + drafter if on else 'decodes without drafting'}, as chosen")
 
 
 def server_command(cfg_path: Path, a) -> tuple:
@@ -1488,7 +1592,8 @@ def server_command(cfg_path: Path, a) -> tuple:
         cmd += ["--api-key", a.api_key]
     if a.gpus or a.gpu is not None:                    # this start only, on these cards
         cmd += ["--gpu", str(a.gpus or a.gpu)]
-    if WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+    if (WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) \
+            and os.environ.get("MANTISSA_OPEN") != "0":  # (0: after the app's update - its page reloads by itself)
         cmd.append("--open")                           # a desktop: the browser opens when the model is ready
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else None
@@ -1612,6 +1717,11 @@ def after_server(rc: int, a) -> int:
     question)."""
     if rc not in (UPDATE_EXIT, RESTART_EXIT):
         return rc
+    if rc == UPDATE_EXIT and (ROOT / APP_UPDATE).exists() and prebuilt():
+        # (Mantissa for Windows: the dashboard downloaded the new installer - mantissa_app.py runs it once this ends)
+        say()
+        say("  Updated from the dashboard: Mantissa closes, installs the new version and opens again ...")
+        return UPDATE_EXIT
     again = [sys.executable, str(HERE / "mantissa.py"), "--yes"]
     # (a new port from the dashboard: not this start's --port - the config's, which it saved, applies)
     port = None if rc == RESTART_EXIT else a.port
@@ -2037,6 +2147,75 @@ def qwen_places(models: Path, rel: str) -> list:
     return [x / rel for x in dirs]
 
 
+def find_on_pc(a, wanted: list) -> None:
+    """The model's files not in place yet that this PC already has - another app's download (Hugging Face's cache,
+    LM Studio, Unsloth Studio), a copy in Downloads or any other folder: looked for as Lumo looks for them
+    (mantissa_import.search: those apps' folders, then every drive by the file's name or its exact size, Windows' and
+    programs' folders left out, at most 5 minutes), checked (the published size, then the sha256) and used where they
+    are - hard-linked into place (the same drive: one copy on the disk), else linked to, else copied after a yes.
+    wanted: [(the file's place, its download's form m)].  A file of the same name that is another version is said, and
+    not used (the download fetches the published one).  --no-search: none of it."""
+    need = [(f, m) for f, m in wanted if file_incomplete(m, f)]
+    if getattr(a, "no_search", False) or not need:
+        return
+    forms = {}
+    for f, m in need:
+        hub = hf_name(m, f)
+        repo, _ = (m.get("sources") or {}).get(hub) or (m.get("repo"), m.get("revision"))
+        folder = ((m.get("source_folders") or {}).get(hub, m.get("folder", "")) if hub in (m.get("sources") or {})
+                  else m.get("folder", ""))
+        names = [f.name, hub] + (qwen_same_file(m["sha256"][f.name], f.name) if m.get("format") == "qwen-gguf" else [])
+        forms[str(f)] = {"key": str(f), "names": list(dict.fromkeys(names)), "size": m["files"][hub],
+                         "repo": repo, "folder": folder, "sha": m["sha256"][f.name], "dest": f,
+                         "loud": QWEN_SHOWN.lower() in f.name.lower()}
+
+    def verify(key: str, path: Path) -> str | None:
+        w = forms[key]
+        try:
+            size = path.stat().st_size
+        except OSError as e:
+            return str(e)
+        if size != w["size"]:
+            return f"{size:,} bytes, the published file has {w['size']:,}"
+        shown = f"checking {path.name} in {path.parent} ({size / 1e9:.1f} GB)"
+        read = [0]
+
+        def tick(n):
+            read[0] += n
+            S.progress(f"{shown}: {100 * read[0] // size}%", read[0] / size)
+        digest = MI.sha256_of(path, tick)
+        S.progress(None)
+        want = w["sha"]
+        return None if digest in [x.lower() for x in ([want] if isinstance(want, str) else want)] else \
+            "another version of it (its sha256 is not the published one)"
+
+    def looking(folders: int, where: Path):
+        S.progress(f"looking on the drives: {folders:,} folders ({str(where)[:60]})")
+    say(f"  Looking for {'it' if len(need) == 1 else 'them'} on this PC first (Hugging Face's and LM Studio's folders, "
+        f"then every drive; a few minutes at most - {ME} --no-search skips it) ...")
+    found, other = MI.search(list(forms.values()), verify, progress=looking, exclude=[f for f, _ in need])
+    S.progress(None)
+    for path, key, why in other:
+        if forms[key]["loud"]:
+            warn(f"{path}: not used - {why}; the published one is downloaded")
+    for key, src in found.items():
+        w = forms[key]
+        done = MI.link_or_copy(src, w["dest"], w["size"], False)
+        if done is None:
+            say(f"  {src.name} is in {src.parent}, on another drive, and no link to it can be made there" +
+                (" (Windows: that needs Developer Mode)" if WIN else "") + ".")
+            if ask(f"  Copy it ({w['size'] / 1e9:.1f} GB, faster than the download; the original stays)? (y/n)",
+                   ["y", "n"], "y", a.yes) == "y":
+                done = MI.link_or_copy(src, w["dest"], w["size"], True)
+        if done is None:
+            continue
+        MI.record(w["dest"])
+        ok(f"{w['dest'].name}: found in {src.parent} - {done}" + (" it" if done == "linked to" else "") +
+           ", not downloaded" + (" (one copy on the disk)" if done == "linked" else ""))
+    if not found:
+        say("  Not found on this PC.")
+
+
 def qwen_same_file(sha: str, name: str) -> list:
     """The names a published file has in any of the Qwen downloads (the same sha256): `name` first.  The n-gram shard
     is one file under eight names (Qwen4-35B-A3B-UD-<quant>-00002-of-00002.gguf)."""
@@ -2061,6 +2240,8 @@ def qwen_model_step(a, d: Path, quant: str = QWEN4, models: Path | None = None) 
         if file_incomplete(m, f) and models is not None:
             link_published(f, m["files"][f.name], m["sha256"][f.name],
                            [p for n in qwen_same_file(m["sha256"][f.name], f.name) for p in qwen_places(models, n)])
+    v = None if getattr(a, "no_vision", False) else qwen_vision_model(quant)   # (its vision tower too: one search)
+    find_on_pc(a, [(f, m) for f in files] + ([(d / "vision" / n, v) for n in v["files"]] if v else []))
     missing = [f for f in files if file_incomplete(m, f)]
     if missing and not offer_download(a, Q.shown("qwen", quant, m["download_gb"]), d, files, m):
         return None
@@ -2135,10 +2316,12 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
 
 def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int, models: Path, d: Path,
                       vision: dict | None = None, quant: str = QWEN4, ple: Path | None = None,
-                      kv_resident: int | None = None, kv: str = QWEN_KV, tier: dict | None = None) -> Path:
+                      kv_resident: int | None = None, kv: str = QWEN_KV, tier: dict | None = None,
+                      dflash2: Path | None = None) -> Path:
     """mantissa-qwen4-35b.json and its start script.  A setup again keeps what the config before says that this one does not ask: its engine settings,
     where the server listens and its key; the model's own sampling and thinking level every setup.  ple: the shard
-    that holds the n-gram table (unsloth's shard 2), else the GGUF itself."""
+    that holds the n-gram table (unsloth's shard 2), else the GGUF itself.  dflash2: the DFlash 2 drafter's folder -
+    it drafts in place of the MTP drafter, in windows of up to QWEN4_DFLASH2_SPEC tokens."""
     step(8, "the configuration and the start script")
     port = a.port or 8080
     cfg_path = ROOT / f"{Q.config_stem('qwen', quant)}.json"
@@ -2149,7 +2332,8 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # (the MTP drafter where it measures faster - qwen_draft_calibration), prompts in the tier's chunks, the expert cache
     # sized from the free VRAM, the table read unbuffered, the experts all in RAM when they fit; the KV cache as
     # qwen4_kv chose it: --kv-resident, the KV cells past QWEN4_KV_VRAM of the VRAM in pinned RAM; 4-bit, all in VRAM
-    args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(ple or gguf), "--spec", "2", "--prefill",
+    spec = str(QWEN4_DFLASH2_SPEC) if dflash2 else "2"
+    args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(ple or gguf), "--spec", spec, "--prefill",
             tier["prefill"], "--expert-cache", "auto", "--max-context", str(ctx), "--kv", kv] + QWEN4_ARGS + \
            ["--vram-reserve-mib", str(getattr(a, "vram_reserve_mib", None) if getattr(a, "vram_reserve_mib", None) is not None
                                         else tier["reserve_mib"])]
@@ -2162,6 +2346,8 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # (the engine's server needs the MTP drafter loaded - the setup always builds it; drafting off is --mtp-max-t 1)
     if (pack / "mtp" / "dense.txt").exists():
         args += ["--mtp", str(pack / "mtp")]
+    if dflash2:                                        # (the engine then loads it instead of the MTP drafter)
+        args += ["--dflash2", str(dflash2)]
     if vision:                                         # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
     # (--kv not kept: the setup picks it with the context - an INT8 kept past 20K on 8 GB would fill the VRAM)
@@ -2172,8 +2358,10 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
                                                   old_args[old_args.index("--vram-reserve-mib") + 1] ==
                                                   str(QWEN4_RESERVE_MIB)):
         del old_args[old_args.index("--vram-reserve-mib"):old_args.index("--vram-reserve-mib") + 2]
+    # (DFlash 2's block drafter, named by hand or from the Models page: the same for every quant, kept)
     kept = keep_args(old_args, args, ("--mtp-max-t", "--vram-reserve-mib", "--pool-workers",
-                                      "--experts-from-gguf", "--ple-io"))
+                                      "--experts-from-gguf", "--ple-io", "--dflash2", "--dflash2-vocab",
+                                      "--dflash2-t", "--dflash2-weights"))
     inst = {"family": "qwen", "quant": QWEN_UNSLOTH[quant][0], "qwen_quant": quant}
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup: its card's)
     cfg = {"exe": str(EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
@@ -2182,7 +2370,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
            **({"vision": vision} if vision else {})}
-    for k in ("host", "api_key", "cors_origins", "mcp_servers", "layer_split"):
+    for k in ("host", "api_key", "cors_origins", "mcp_servers", "layer_split", "dflash2_off"):
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
@@ -2206,9 +2394,10 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     return cfg_path
 
 
-def qwen_decode_rate(cfg: dict, ids: list, extra: list, log) -> float | None:
+def qwen_decode_rate(cfg: dict, ids: list, extra: list, log, more: tuple = ()) -> float | None:
     """The config's engine through its server protocol, as the dashboard runs it (a layer split over several GPUs
-    works only there): a warm-up answer, then `ids` answered greedily, 192 tokens - its decode rate, or None."""
+    works only there): a warm-up answer, then `ids` (and each prompt of `more`, the same load) answered greedily, 192
+    tokens each - its decode rate over them all, or None."""
     sys.path.insert(0, str(ROOT))
     import serve.server as SV
     try:
@@ -2218,8 +2407,8 @@ def qwen_decode_rate(cfg: dict, ids: list, extra: list, log) -> float | None:
     except OSError:
         return None
 
-    def gen(n_new):
-        p.stdin.write(f"GEN {n_new} temperature=0 " + ",".join(map(str, ids)) + "\n")
+    def gen(n_new, prompt):
+        p.stdin.write(f"GEN {n_new} temperature=0 " + ",".join(map(str, prompt)) + "\n")
         p.stdin.flush()
         for line in p.stdout:
             if line.startswith("DONE") or line.startswith("ERR"):
@@ -2232,8 +2421,8 @@ def qwen_decode_rate(cfg: dict, ids: list, extra: list, log) -> float | None:
                 break
         else:
             return None
-        gen(32)                                          # (warm-up: the first answer after a start is slower)
-        f = gen(192)
+        gen(32, ids)                                     # (warm-up: the first answer after a start is slower)
+        done = [gen(192, prompt) for prompt in (ids, *more)]
         p.stdin.write("QUIT\n")
         p.stdin.flush()
         p.wait(timeout=120)
@@ -2241,7 +2430,44 @@ def qwen_decode_rate(cfg: dict, ids: list, extra: list, log) -> float | None:
         p.kill()
         return None
     # DONE <generated> <prompt> <prompt ms> <decode ms> ...
-    return int(f[1]) / float(f[4]) * 1000.0 if f[0] == "DONE" and len(f) > 4 and float(f[4]) > 0 else None
+    if not all(f[0] == "DONE" and len(f) > 4 for f in done):
+        return None
+    ms = sum(float(f[4]) for f in done)
+    return sum(int(f[1]) for f in done) / ms * 1000.0 if ms > 0 else None
+
+
+def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
+    """The DFlash 2 drafter against the MTP drafter on this PC: the same answers (a code question and one in prose,
+    BENCH_TOPICS' first two, greedy) decoded with each, the engine's own decode rate over both.  DFlash 2 is kept when
+    it is at least as fast; else the config drafts with the MTP drafter (--dflash2 dropped, windows of 2) and True is
+    not returned - the MTP calibration then decides between it and none.  None: the config has no DFlash 2 drafter,
+    or it could not be measured (the reason said; the config is left as it was)."""
+    cfg = read_json(cfg_path)
+    args = list(cfg.get("args") or [])
+    if "--dflash2" not in args[:-1]:
+        return None
+    sys.path.insert(0, str(ROOT / "tools"))
+    import strata_tokenizer as ST
+    tok = ST.Tokenizer.from_dir(Path(cfg["tokenizer"]))
+    prompts = [tok.encode("<|im_start|>user\n" + q + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                          parse_special=True) for q in BENCH_TOPICS[:2]]
+    say()
+    say("  Measuring the DFlash 2 drafter against the MTP drafter on this PC: two answers written with each (the model")
+    say("  loads twice, a few minutes) ...")
+    with open(ROOT / "mantissa-dflash2-calibration.log", "w", encoding="utf-8") as log:
+        df = qwen_decode_rate(dict(cfg, args=args), prompts[0], [], log, tuple(prompts[1:]))
+        mtp = qwen_decode_rate(dict(cfg, args=without_dflash2(list(args))), prompts[0], [], log, tuple(prompts[1:]))
+    if df is None or mtp is None:
+        warn("the DFlash 2 drafter could not be measured (mantissa-dflash2-calibration.log says why): the config "
+             "keeps it")
+        return None
+    use = df >= mtp
+    cfg["args"] = args if use else without_dflash2(args)
+    cfg.setdefault("installer", {})["dflash2_calibration"] = {"dflash2": df, "mtp": mtp, "date": time.strftime("%Y-%m-%d")}
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    ok(f"DFlash 2 drafter {'ON' if use else 'off (the MTP drafter drafts)'}: {df / mtp:.2f}x the MTP drafter's decode "
+       "on this PC")
+    return use
 
 
 def qwen_draft_calibration(cfg_path: Path) -> bool | None:
@@ -2251,6 +2477,8 @@ def qwen_draft_calibration(cfg_path: Path) -> bool | None:
     is not at least 3% faster.  True / False: drafting on / off; None: not measured (the reason said)."""
     cfg = read_json(cfg_path)
     args = cfg.get("args") or []
+    if "--dflash2" in args[:-1]:                       # (the DFlash 2 drafter drafts: --mtp-max-t does not turn it off)
+        return None
     pack = Path(args[args.index("--pack") + 1])
     mtp = pack / "mtp"
     if not (mtp / "dense.txt").exists():
@@ -2302,6 +2530,11 @@ def vision_encoder_ready(a, pc: dict, meta: dict, llama: Path) -> bool:
     """build-vision's mantissa-vision for this PC's GPUs, compiled when it is not there or its source changed."""
     src = S.source_hash(("tools/vision",))
     vmeta = read_json(VSTAMP)
+    if vmeta.get("prebuilt") and VEXE.exists():        # (Mantissa for Windows: it came compiled with the engine)
+        return True
+    if prebuilt():
+        warn(f"this Mantissa came without the vision encoder ({VEXE}): the model reads text only")
+        return False
     if VEXE.exists() and not a.rebuild and vmeta.get("src") == src \
             and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs", [])):
         return True
@@ -2345,6 +2578,44 @@ def qwen_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, gguf: Path,
     return {"exe": str(VEXE), "mmproj": str(files[0]), "model": str(gguf), "gpu": True}
 
 
+def qwen_dflash2_model() -> dict | None:
+    """The DFlash 2 block drafter as offer_download's form (QWEN4_DFLASH2_MANIFEST), or None when it is not there."""
+    man = read_json(QWEN4_DFLASH2_MANIFEST)
+    if not man.get("files") or not man.get("repo") or not man.get("revision"):
+        return None
+    return {"about": man.get("about") or "the DFlash 2 block drafter of Qwen4-35B-A3B",
+            "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
+            "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
+            "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
+
+
+def qwen_dflash2_step(a, pc: dict, models: Path) -> Path | None:
+    """The DFlash 2 drafter's folder (<models folder>/QWEN4_DFLASH2_DIR: config.json and model.safetensors, the same
+    for every quant), downloaded after a yes like the model; None (said why) when it is skipped, on a layer split (the
+    engine drafts with it on one GPU only) or not downloaded - the MTP drafter then drafts."""
+    if getattr(a, "no_dflash2", False):
+        ok("DFlash 2 drafter: skipped (--no-dflash2): the MTP drafter drafts")
+        return None
+    if len(pc["gpus"]) > 1:
+        ok("DFlash 2 drafter: not on a layer split (it drafts on one GPU): the MTP drafter drafts")
+        return None
+    m = qwen_dflash2_model()
+    if m is None:
+        warn(f"{QWEN4_DFLASH2_MANIFEST} is missing: the MTP drafter drafts")
+        return None
+    dd = models / QWEN4_DFLASH2_DIR
+    files = [dd / n for n in m["files"]]
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the DFlash 2 drafter", dd, files, m):
+        warn(f"the DFlash 2 drafter was not downloaded: the MTP drafter drafts ({ME} --setup asks again)")
+        return None
+    for f in files:                                    # (offer_download checked the ones it fetched; these too)
+        if not sha256_checked(f, m["sha256"][f.name]):
+            f.unlink(missing_ok=True)
+            fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
+    ok(f"DFlash 2 drafter: {dd} ({m['download_gb']:.1f} GB) - windows of up to {QWEN4_DFLASH2_SPEC} tokens")
+    return dd
+
+
 def qwen4_cache_gib(vram_gib: float) -> float:
     """GiB of experts a GPU with this VRAM caches (the VRAM less QWEN4_ENGINE_VRAM_GIB and the desktop's reserve)."""
     return max(0.0, vram_gib - QWEN4_ENGINE_VRAM_GIB - qwen4_tier(vram_gib)["reserve_mib"] / 1024)
@@ -2353,8 +2624,10 @@ def qwen4_cache_gib(vram_gib: float) -> float:
 def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB) -> str:
     """The largest of unsloth's quants whose experts, less those the GPU caches beyond an 8 GB one's, fit this RAM
     with QWEN4_RAM_HEADROOM_GIB to spare (8 GB + 32 GB: UD-Q4_K_S; 16 GB + 32 GB: UD-Q4_K_XL; 6 GB + 32 GB:
-    UD-IQ4_XS; 8 GB + 24 GB: none fits - the smallest, UD-IQ3_XXS)."""
-    room = ram_gib - QWEN4_RAM_HEADROOM_GIB + qwen4_cache_gib(vram_gib) - qwen4_cache_gib(QWEN4_REF_VRAM_GIB)
+    UD-IQ4_XS; 8 GB + 24 GB: none fits - the smallest, UD-IQ3_XXS).  On a card under QWEN4_IQ4_VRAM_GIB nothing
+    larger than UD-IQ4_XS is recommended: measured on the 8 GB laptop with the DFlash 2 drafter, 85-87 tok/s on a code
+    prompt against UD-Q4_K_S's 73-79 (its smaller experts: 1472 in the cache against 1162), and 1.8 GiB less RAM."""
+    room = ram_gib - QWEN4_RAM_HEADROOM_GIB + qwen4_cache_gib(vram_gib) - QWEN4_REF_CACHE_GIB
     best = QWEN_QUANTS[0]
     for key in QWEN_QUANTS:
         try:
@@ -2363,6 +2636,12 @@ def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB)
             continue
         if gib and gib <= room:
             best = key
+    if 0 < vram_gib < QWEN4_IQ4_VRAM_GIB and QWEN4_IQ4 in QWEN_UNSLOTH:
+        try:
+            if (qwen_entry(best).get("experts_gib") or 0) > (qwen_entry(QWEN4_IQ4).get("experts_gib") or 0):
+                return QWEN4_IQ4
+        except (SystemExit, OSError, KeyError, ValueError):
+            pass
     return best
 
 
@@ -2437,17 +2716,19 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     if files is None:
         return None
     pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if m.get("mtp") else None, quant)   # 6
+    dflash2 = qwen_dflash2_step(a, pc, models)
     vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant)                    # 7
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
-                                 d / m["ngram"], resident, kv, tier)  # 8
+                                 d / m["ngram"], resident, kv, tier, dflash2)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
-        how = drafting_choice(a, "the MTP drafter", "10-40")
+        how = drafting_choice(a, "the DFlash 2 drafter" if dflash2 else "the MTP drafter", "10-40")
         if how != "measure":
             keep_drafting(cfg_path, how == "on")
         else:
             if S.UI is not None:
-                S.UI.step(9, "speed calibration: the MTP drafter or none")
-            qwen_draft_calibration(cfg_path)
+                S.UI.step(9, "speed calibration: " + ("DFlash 2, the MTP drafter or none" if dflash2 else
+                                                      "the MTP drafter or none"))
+            speed_calibration(cfg_path)
     return cfg_path
 
 
@@ -2494,13 +2775,17 @@ def main() -> int:
                     help="take the recommended answers (the model download still needs --download-model)")
     ap.add_argument("--plain", action="store_true",
                     help="the setup in plain text, the answers typed (not on the setup's own screen)")
-    ap.add_argument("--import-model", metavar="FOLDER",
+    ap.add_argument("--import-model", metavar="PATH", nargs="+",
                     help="use model files downloaded some other way (a download manager, a copy from another PC, a "
-                         "Hugging Face cache): finds the published files in FOLDER by size and sha256 (any names, "
-                         "any subfolders) and moves them into the models folder, or copies them with --copy when "
-                         "they are on another drive")
+                         "Hugging Face cache, Lumo's search): finds the published files in these folders or files by "
+                         "size and sha256 (any names, any subfolders; Inkling 2 Mini by name) and uses them where "
+                         "they are - linked into the models folder, nothing moved - or copies them with --copy when "
+                         "no link can be made (another drive)")
     ap.add_argument("--copy", action="store_true",
-                    help="with --import-model: copy files that cannot be moved (another drive); the originals stay")
+                    help="with --import-model: copy files that cannot be linked (another drive); the originals stay")
+    ap.add_argument("--no-search", action="store_true",
+                    help="the setup does not look on this PC for the model's files before downloading them (it looks "
+                         "where Lumo does: Hugging Face's and LM Studio's folders, then every drive, by name and size)")
     ap.add_argument("--download-model", action="store_true",
                     help="download the model without asking (the commands and the size are still printed)")
     ap.add_argument("--model", metavar="MODEL",
@@ -2514,6 +2799,8 @@ def main() -> int:
                                         "the pack is written inside it")
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "
                                                              "its files)")
+    ap.add_argument("--no-dflash2", action="store_true", help="Qwen4-35B-A3B: draft with the MTP drafter, not the "
+                                                              "DFlash 2 block drafter (saves its 0.8 GB download)")
     ap.add_argument("--models-dir", help="where downloaded models go, each in a folder named after it (default: "
                                          "Mantissa-data/models next to this folder); use a fast NVMe SSD")
     ap.add_argument("--gpu", type=int, help="run on this one GPU (nvidia-smi's numbering)")

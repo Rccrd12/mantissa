@@ -9,6 +9,27 @@ repository's git history and on Project Maya's releases page.
 
 ## Unreleased
 
+**The setup finds a model you already have.** Before it downloads Qwen4-35B-A3B (any of its quants), it looks for its files on the PC as
+Lumo looks for Inkling's: Hugging Face's cache (Unsloth Studio's too), LM Studio's models folders, then every drive -
+Downloads, Desktop or any other folder - by the file's name or its exact size, leaving out Windows' and programs'
+folders (a few minutes at most; `--no-search` skips it). What it finds is checked against the published sha256 and used
+where it is: hard-linked into the model folder (one copy on the disk), linked to from another drive, or copied after a
+yes. A file of the same name that is another upload of it is named, and the published one is downloaded.
+
+- **`--import-model`** takes files as well as folders, several at once (Lumo passes the files it found), recognises
+  Inkling 2 Mini (by its name and GGUF header: no revision of it is pinned) and Qwen's vision tower, and links the
+  files instead of moving them: the app or folder they came from keeps them.
+- **The Windows release of Inkling 2 Mini** (`START-MANTISSA-IK2.bat`) looks for the model in the same places before
+  it downloads it, also where Lumo found it, and uses it where it is.
+- **The Models page lists every Qwen4 quant downloaded here.** The setup keeps one config for Qwen4, so setting up
+  another quant used to leave the one before as "files no model uses". Now a quant whose files are all there with its
+  pack is a card with Switch to this: the Qwen4 config is pointed at its folder, every engine setting kept (the config
+  before stays beside it, `.prev`). A quant folder that holds only its pack says which quant it is and that its model
+  files are missing.
+- **DFlash 2** (`--dflash2 DIR` in a Qwen4 config): its drafter's folder is no longer listed as files no model uses,
+  the card's Draft says DFlash 2, Drafting offers DFlash 2, MTP or Off (switched off, it waits in the config to be
+  switched on again), Turbo leaves it on, and a setup again keeps it.
+
 **Qwen4-35B-A3B in any of unsloth's Q3 and Q4 GGUFs.** Besides UD-Q4_K_S, the setup now offers UD-IQ3_XXS, UD-IQ3_S,
 UD-Q3_K_XL, UD-IQ4_XS, UD-IQ4_NL, UD-Q4_K_M and UD-Q4_K_XL: 28.7 to 36.2 GB, with 13.2 to 19.9 GiB of experts in RAM
 ([docs/MODELS.md](docs/MODELS.md#qwen4-35b-a3b)).
@@ -29,12 +50,23 @@ UD-Q3_K_XL, UD-IQ4_XS, UD-IQ4_NL, UD-Q4_K_M and UD-Q4_K_XL: 28.7 to 36.2 GB, wit
 the settings `MANTISSA_*`, the configs `mantissa-<model>.json`. The old names still work for now, so nothing has to
 change on update:
 
-- `./maya.sh`, `START-MAYA.bat` and `maya.py` start the renamed ones; `serve/server.py --engine maya` still works.
+- `serve/server.py --engine maya` still works. The old launchers `./maya.sh`, `START-MAYA.bat` and `maya.py` are gone:
+  use `./mantissa.sh`, `START-MANTISSA.bat` and `mantissa.py`.
 - A `MAYA_X` setting (environment, a config's `"env"`, `cmake -DMAYA_X=...`) counts as `MANTISSA_X` when that one is
   not set.
 - A config from before (`maya-<model>.json`) is still found, and one that names `build/maya` or `build/maya-ik2`
   runs the renamed engine once it is built. The first start after updating builds the engine again (its name changed).
 - Models in `Maya-data/models` stay where they are; the dashboard keeps its chats and settings from before.
+
+**Mantissa for Windows: one installer.** Every release now has `Mantissa-Setup.exe`: Qwen4-35B-A3B's engine and the
+image encoder already compiled (RTX 20, 30, 40 and 50 series), a Python of its own, and "Mantissa" in the Start menu.
+No CUDA toolkit, Visual Studio, Python or Git to install, only the NVIDIA driver 580 or newer. The first start runs the
+usual setup without the build (the PC, the context, the model found on the PC or downloaded after asking, its pack),
+then the chat opens in the browser; a second start while it runs just opens the page. The release holds that file
+alone. `mantissa.py` treats an engine whose `build/MANTISSA-BUILD.json` says `"prebuilt"` as installed:
+it asks for no toolkit, compiler or CMake and never compiles. New versions install from the page: a note in the bottom right corner
+says one is out, and Update downloads its installer (checked against its sha256), closes Mantissa, installs it with no
+window and opens Mantissa again; the page reloads by itself.
 
 The engine now holds only what runs here: Inkling (Inkling 2 Mini and Inkling-2-Small, on `mantissa-ik2`) and
 Qwen4-35B-A3B (on `mantissa`, with its 2-bit MTP drafter).

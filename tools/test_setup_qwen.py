@@ -297,7 +297,7 @@ class Qwen4Quants(unittest.TestCase):
 
     def test_ngram_shard_linked(self):
         """A second quant's set-up links the n-gram shard from the first one's folder (same size and sha256, another
-        name) and downloads only its own first shard."""
+        name) and downloads only its own first shard.  (The search of the PC is off: this one is about the setups here.)"""
         import hashlib
         body = b"ngram" * 1000
         sha = hashlib.sha256(body).hexdigest()
@@ -315,20 +315,22 @@ class Qwen4Quants(unittest.TestCase):
             return False
         with patch.object(mantissa, "qwen_entry", lambda k: entry), patch.object(mantissa, "qwen_same_file", same), \
                 patch.object(mantissa, "configs", lambda: []), patch.object(mantissa, "offer_download", offer):
-            self.assertIsNone(mantissa.qwen_model_step(type("A", (), {})(), iq3, "qwen4-35b-iq3_xxs", self.d))
+            self.assertIsNone(mantissa.qwen_model_step(type("A", (), {"no_search": True})(), iq3, "qwen4-35b-iq3_xxs", self.d))
         self.assertTrue(os.path.samefile(q4 / Q4_SHARDS[1], iq3 / s2))
         self.assertEqual(asked, [[s1]])
 
     def test_recommended(self):
         """The largest quant whose experts, less the VRAM cache beyond an 8 GB GPU's, leave QWEN4_RAM_HEADROOM_GIB of
-        the RAM: 8 GB + 32 GB UD-Q4_K_S (as before), less RAM the smallest, more VRAM or RAM larger ones."""
+        the RAM, and on a card under 10 GiB none larger than UD-IQ4_XS: 8 GB + 32 GB UD-IQ4_XS, less RAM the smallest,
+        more VRAM larger ones."""
         rec = mantissa.recommended_qwen_quant
-        self.assertEqual(rec(31.6), Q4)
-        self.assertEqual(rec(31.6, 7.96), Q4)
+        self.assertEqual(rec(31.6), "qwen4-35b-iq4_xs")
+        self.assertEqual(rec(31.6, 7.96), "qwen4-35b-iq4_xs")
         self.assertEqual(rec(23.6), "qwen4-35b-iq3_xxs")
         self.assertEqual(rec(15.6), "qwen4-35b-iq3_xxs")
         self.assertEqual(rec(28.0), "qwen4-35b-q3_k_xl")
-        self.assertEqual(rec(63.0), "qwen4-35b-q4_k_xl")
+        self.assertEqual(rec(63.0), "qwen4-35b-iq4_xs")
+        self.assertEqual(rec(63.0, 16.0), "qwen4-35b-q4_k_xl")
         self.assertEqual(rec(31.6, 6.0), "qwen4-35b-iq4_xs")
         self.assertEqual(rec(31.6, 4.0), "qwen4-35b-q3_k_xl")
         self.assertEqual(rec(31.6, 16.0), "qwen4-35b-q4_k_xl")
@@ -338,13 +340,13 @@ class Qwen4Quants(unittest.TestCase):
 
     def test_choice(self):
         """--qwen-quant wins; --yes takes the recommended one on a first setup and the one set up before otherwise;
-        no RAM reading (an older caller): the one before, else UD-Q4_K_S."""
+        no RAM reading (an older caller): the one before, else UD-Q4_K_S; 8 GB + 32 GB recommends UD-IQ4_XS."""
         pick = mantissa.choose_qwen_quant
         yes = lambda q=None: type("A", (), {"qwen_quant": q, "yes": True})()   # noqa: E731
         before = {"installer": {"qwen_quant": "qwen4-35b-iq4_xs"}}
         self.assertEqual(pick(yes("qwen4-35b-q4_k_m"), before, 31.6), "qwen4-35b-q4_k_m")
         with patch.object(mantissa, "ask", lambda q, opts, default, y: default):
-            self.assertEqual(pick(yes(), {}, 31.6), Q4)
+            self.assertEqual(pick(yes(), {}, 31.6), "qwen4-35b-iq4_xs")
             self.assertEqual(pick(yes(), {}, 23.6), "qwen4-35b-iq3_xxs")
             self.assertEqual(pick(yes(), {}, 31.6, 16.0), "qwen4-35b-q4_k_xl")
             self.assertEqual(pick(yes(), before, 31.6), "qwen4-35b-iq4_xs")
@@ -433,7 +435,7 @@ class Qwen4(unittest.TestCase):
         self.assertEqual([val(k) for k in ("--spec", "--prefill", "--ple-io", "--ple-inflight", "--experts-from-gguf",
                                            "--kv", "--kv-resident", "--max-context", "--mtp", "--vram-reserve-mib",
                                            "--adapt-every", "--adapt-swaps", "--cuda-loading")],
-                         ["2", "auto", "direct", "256", "auto", "int8", "20480", "65536", str(pack / "mtp"), "1200",
+                         ["2", "auto", "direct", "256", "auto", "int8", "20480", "65536", str(pack / "mtp"), "700",
                           "1", "24", "lazy"])
         self.assertEqual(args.count("--vram-reserve-mib"), 1)
         self.assertEqual(args.count("--spec"), 1)
@@ -458,6 +460,35 @@ class Qwen4(unittest.TestCase):
         self.assertEqual((val("--kv"), val("--kv-streaming"), args.count("--kv")), ("q4_0", "off", 1))
         self.assertNotIn("--kv-resident", args)
 
+    def test_dflash2(self):
+        """The DFlash 2 drafter: its pinned manifest (both files at one revision, sha256-checked), its folder in the
+        config beside the MTP drafter (whose draft vocabulary it reads) with windows of 8, the reserve the same at 128K
+        (measured: the VRAM does not grow with the prompt); off, the MTP drafter's windows of 2 again."""
+        m = mantissa.qwen_dflash2_model()
+        self.assertEqual((m["repo"], m["revision"], m["folder"]),
+                         ("RadixArk/Qwen4-35B-A3B-Dflash2", "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7", ""))
+        self.assertEqual(m["files"], {"config.json": 2072, "model.safetensors": 790326352})
+        for name, sha in m["sha256"].items():
+            self.assertRegex(sha, r"^[0-9a-f]{64}$", name)
+        self.assertAlmostEqual(m["download_gb"], 0.79, delta=0.01)
+        d = self.d / "Qwen4-35B-A3B-UD-IQ4_XS"
+        pack = d / "pack"
+        (pack / "tokenizer").mkdir(parents=True)
+        (pack / "mtp").mkdir()
+        (pack / "mtp" / "dense.txt").write_text("x")
+        df = self.d / mantissa.QWEN4_DFLASH2_DIR
+        a = type("A", (), dict(port=None, env=[], host=None, api_key=None))()
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 131072, self.d, d,
+                                           None, Q4, d / "g2.gguf", None, "q4_0", dflash2=df)
+        args = json.loads(p.read_text())["args"]
+        val = lambda k: args[args.index(k) + 1]   # noqa: E731
+        self.assertEqual([val(k) for k in ("--spec", "--dflash2", "--mtp", "--vram-reserve-mib")],
+                         ["8", str(df), str(pack / "mtp"), "700"])
+        self.assertEqual(mantissa.without_dflash2(list(args))[args.index("--spec") + 1], "2")
+        self.assertNotIn("--dflash2", mantissa.without_dflash2(list(args)))
+        self.assertEqual(mantissa.without_dflash2(["--spec", "2"]), ["--spec", "2"])
+
 
 class Tiers(unittest.TestCase):
     """The settings by the card's VRAM (qwen4_tier): 6 GB a 32K context, 900 MiB of reserve and the prompt chunk
@@ -468,11 +499,11 @@ class Tiers(unittest.TestCase):
         row = lambda v: (lambda t: (t["context"], t["reserve_mib"], t["prefill"], t["small"]))(mantissa.qwen4_tier(v))  # noqa: E731
         self.assertEqual(row(4.0), (32768, 900, "auto", True))
         self.assertEqual(row(6.0), (32768, 900, "auto", False))
-        self.assertEqual(row(8151 / 1024), (65536, 1200, "auto", False))
-        self.assertEqual(row(12.0), (65536, 1200, "auto", False))
+        self.assertEqual(row(8151 / 1024), (65536, 700, "auto", False))
+        self.assertEqual(row(12.0), (65536, 700, "auto", False))
         self.assertEqual(row(16.0), (131072, 1200, "2048", False))
         self.assertEqual(row(24.0), (131072, 1200, "2048", False))
-        self.assertEqual(row(0.0), (65536, 1200, "auto", False))      # (not known: the measured row)
+        self.assertEqual(row(0.0), (65536, 700, "auto", False))       # (not known: the measured row)
 
     def test_vram(self):
         self.assertEqual(mantissa.qwen4_vram_gib([{"vram_gb": 8.0}, {"vram_gb": 6.0}]), 14.0)
