@@ -321,14 +321,16 @@ class Qwen4Quants(unittest.TestCase):
 
     def test_recommended(self):
         """The largest quant whose experts, less the VRAM cache beyond an 8 GB GPU's, leave QWEN4_RAM_HEADROOM_GIB of
-        the RAM: 8 GB + 32 GB UD-Q4_K_S (as before), less RAM the smallest, more VRAM or RAM larger ones."""
+        the RAM, and on a card under 10 GiB none larger than UD-IQ4_XS: 8 GB + 32 GB UD-IQ4_XS, less RAM the smallest,
+        more VRAM larger ones."""
         rec = mantissa.recommended_qwen_quant
-        self.assertEqual(rec(31.6), Q4)
-        self.assertEqual(rec(31.6, 7.96), Q4)
+        self.assertEqual(rec(31.6), "qwen4-35b-iq4_xs")
+        self.assertEqual(rec(31.6, 7.96), "qwen4-35b-iq4_xs")
         self.assertEqual(rec(23.6), "qwen4-35b-iq3_xxs")
         self.assertEqual(rec(15.6), "qwen4-35b-iq3_xxs")
         self.assertEqual(rec(28.0), "qwen4-35b-q3_k_xl")
-        self.assertEqual(rec(63.0), "qwen4-35b-q4_k_xl")
+        self.assertEqual(rec(63.0), "qwen4-35b-iq4_xs")
+        self.assertEqual(rec(63.0, 16.0), "qwen4-35b-q4_k_xl")
         self.assertEqual(rec(31.6, 6.0), "qwen4-35b-iq4_xs")
         self.assertEqual(rec(31.6, 4.0), "qwen4-35b-q3_k_xl")
         self.assertEqual(rec(31.6, 16.0), "qwen4-35b-q4_k_xl")
@@ -338,13 +340,13 @@ class Qwen4Quants(unittest.TestCase):
 
     def test_choice(self):
         """--qwen-quant wins; --yes takes the recommended one on a first setup and the one set up before otherwise;
-        no RAM reading (an older caller): the one before, else UD-Q4_K_S."""
+        no RAM reading (an older caller): the one before, else UD-Q4_K_S; 8 GB + 32 GB recommends UD-IQ4_XS."""
         pick = mantissa.choose_qwen_quant
         yes = lambda q=None: type("A", (), {"qwen_quant": q, "yes": True})()   # noqa: E731
         before = {"installer": {"qwen_quant": "qwen4-35b-iq4_xs"}}
         self.assertEqual(pick(yes("qwen4-35b-q4_k_m"), before, 31.6), "qwen4-35b-q4_k_m")
         with patch.object(mantissa, "ask", lambda q, opts, default, y: default):
-            self.assertEqual(pick(yes(), {}, 31.6), Q4)
+            self.assertEqual(pick(yes(), {}, 31.6), "qwen4-35b-iq4_xs")
             self.assertEqual(pick(yes(), {}, 23.6), "qwen4-35b-iq3_xxs")
             self.assertEqual(pick(yes(), {}, 31.6, 16.0), "qwen4-35b-q4_k_xl")
             self.assertEqual(pick(yes(), before, 31.6), "qwen4-35b-iq4_xs")
@@ -433,7 +435,7 @@ class Qwen4(unittest.TestCase):
         self.assertEqual([val(k) for k in ("--spec", "--prefill", "--ple-io", "--ple-inflight", "--experts-from-gguf",
                                            "--kv", "--kv-resident", "--max-context", "--mtp", "--vram-reserve-mib",
                                            "--adapt-every", "--adapt-swaps", "--cuda-loading")],
-                         ["2", "auto", "direct", "256", "auto", "int8", "20480", "65536", str(pack / "mtp"), "1200",
+                         ["2", "auto", "direct", "256", "auto", "int8", "20480", "65536", str(pack / "mtp"), "700",
                           "1", "24", "lazy"])
         self.assertEqual(args.count("--vram-reserve-mib"), 1)
         self.assertEqual(args.count("--spec"), 1)
@@ -468,11 +470,11 @@ class Tiers(unittest.TestCase):
         row = lambda v: (lambda t: (t["context"], t["reserve_mib"], t["prefill"], t["small"]))(mantissa.qwen4_tier(v))  # noqa: E731
         self.assertEqual(row(4.0), (32768, 900, "auto", True))
         self.assertEqual(row(6.0), (32768, 900, "auto", False))
-        self.assertEqual(row(8151 / 1024), (65536, 1200, "auto", False))
-        self.assertEqual(row(12.0), (65536, 1200, "auto", False))
+        self.assertEqual(row(8151 / 1024), (65536, 700, "auto", False))
+        self.assertEqual(row(12.0), (65536, 700, "auto", False))
         self.assertEqual(row(16.0), (131072, 1200, "2048", False))
         self.assertEqual(row(24.0), (131072, 1200, "2048", False))
-        self.assertEqual(row(0.0), (65536, 1200, "auto", False))      # (not known: the measured row)
+        self.assertEqual(row(0.0), (65536, 700, "auto", False))       # (not known: the measured row)
 
     def test_vram(self):
         self.assertEqual(mantissa.qwen4_vram_gib([{"vram_gb": 8.0}, {"vram_gb": 6.0}]), 14.0)
