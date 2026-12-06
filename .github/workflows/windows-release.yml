@@ -364,6 +364,54 @@ jobs:
           try { Invoke-WebRequest "http://127.0.0.1:18090/health" -UseBasicParsing -TimeoutSec 3 | Out-Null } catch { $up = $false }
           if ($up) { throw "the server still answers after Mantissa's window closed" }
           Write-Host "Mantissa.exe: started the server, showed its page, stopped it with its window"
+          # the first setup in the app's window, with no console: a made-up setup (serve/ui_dev.py --setup:
+          # tools/setup_web.py's page) answered through its page's API, then the mock engine's page replaces it
+          $e2s = "$env:RUNNER_TEMP\app-e2e-setup"
+          New-Item -ItemType Directory -Force $e2s | Out-Null
+          "@echo off`r`nset MANTISSA_DEMO_PACE=0.05`r`nset MANTISSA_STOP_LONGEST_S=30`r`n`"$py`" -u `"$root\serve\ui_dev.py`" --setup --port 18091`r`nexit /b %errorlevel%`r`n" | Set-Content -Encoding ascii "$e2s\START-TEST.bat"
+          # (the windows already open - the runner's own terminal - are not Mantissa's)
+          $before = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { $_.Id })
+          $app = Start-Process "$d\Mantissa.exe" -PassThru -ArgumentList "--start", "$e2s\START-TEST.bat"
+          $note = "$e2s\.mantissa-app-ready.json"
+          $url = $null
+          for ($i = 0; $i -lt 90 -and -not $url; $i++) {
+            Start-Sleep 1
+            try { $n = Get-Content $note -Raw | ConvertFrom-Json; if ($n.state -eq "setup" -and $n.url) { $url = $n.url } } catch {}
+          }
+          if (-not $url) { Get-Content "$e2s\mantissa-output.log" -ErrorAction SilentlyContinue; throw "the setup's page never came" }
+          $consoles = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Id -notin $before -and $_.Id -ne $app.Id }
+          if ($consoles) { $consoles | Format-Table Id, Name, MainWindowTitle | Out-String | Write-Host; throw "a console window opened beside Mantissa's" }
+          $base, $tok = $url -split '/\?t='
+          $h = @{ "X-Setup-Token" = $tok }
+          # (the quant, the context, the models folder, the download, the drafter's measuring: each its default, but yes)
+          for ($n = 0; $n -lt 5; $n++) {
+            $q = $null
+            for ($i = 0; $i -lt 100 -and -not $q; $i++) {
+              $q = (Invoke-RestMethod "$base/api/state?rev=-1" -Headers $h).question
+              if (-not $q) { Start-Sleep -Milliseconds 300 }
+            }
+            if (-not $q) { throw "the setup did not ask its next question" }
+            $v = switch ($q.kind) { "folder" { "$e2s\models" } "yn" { "y" } "choose" { [int]$q.default } default { $q.values[$q.default] } }
+            Write-Host "the setup asks ($($q.kind)): $($q.question) -> $v"
+            Invoke-RestMethod -Method Post "$base/api/answer" -Headers $h -ContentType "application/json" -Body (@{ id = $q.id; value = $v } | ConvertTo-Json) | Out-Null
+            for ($i = 0; $i -lt 50; $i++) {       # (the next question is another one)
+              $now = (Invoke-RestMethod "$base/api/state?rev=-1" -Headers $h).question
+              if (-not $now -or $now.id -ne $q.id) { break }
+              Start-Sleep -Milliseconds 100
+            }
+          }
+          $served = $false
+          for ($i = 0; $i -lt 90 -and -not $served; $i++) {
+            Start-Sleep 1
+            try { $n = Get-Content $note -Raw | ConvertFrom-Json; $served = $n.url -like "http://127.0.0.1:18091/*" } catch {}
+          }
+          Start-Sleep 4
+          Write-Host "Mantissa.exe's log:"; Get-Content "$e2s\mantissa-app.log" -ErrorAction SilentlyContinue
+          if (-not $served) { Get-Content "$e2s\mantissa-output.log" -ErrorAction SilentlyContinue | Select-Object -Last 60; throw "the server's page never followed the setup's" }
+          if (-not (Select-String -Path "$e2s\mantissa-app.log" -Pattern "the server listens" -Quiet)) { throw "the window did not move on to the server's page" }
+          if (-not $app.CloseMainWindow()) { throw "Mantissa.exe has no window to close" }
+          if (-not $app.WaitForExit(120000)) { throw "Mantissa.exe did not end after its window closed (after the setup)" }
+          Write-Host "Mantissa.exe: the setup in its window, no console, then the server's page"
           # the setup itself, up to the GPU check (no GPU here): it must not ask for a CUDA toolkit or a compiler
           $out = & "$d\python\python.exe" "$d\mantissa.py" --check --plain 2>&1 | Out-String
           Write-Host $out

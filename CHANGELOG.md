@@ -12,9 +12,15 @@ repository's git history and on Project Maya's releases page.
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and
 the models open at once in Mantissa's window (`Mantissa.exe`, built with Tauri as Lumo is, on Microsoft Edge WebView2,
 part of Windows 10 and 11) instead of a browser tab, with Mantissa's icon in the taskbar, on the Models page: choose the model and its engine settings there, and Load
-loads it (or just write: the first message loads the one shown). Nothing takes the GPU until then. The console with
-the engine's log is minimized beside it (the first start's setup runs in it, in front) and comes back if the server
-stops answering.
+loads it (or just write: the first message loads the one shown). Nothing takes the GPU until then. No console opens:
+Mantissa, its engine and everything they start run with no window, their output in `mantissa-output.log`.
+
+**The first setup runs in the app's window.** The PC check, the quant (GSQ-RCO IQ3_XXS recommended under 10 GB of
+VRAM, as before), the context, the folder the model goes to (typed or picked with Browse, the free space checked), the download with its progress bar, the pack and the drafter's measuring are steps in
+Mantissa's window, the questions as cards with buttons, each step's checks and output a click away. A failure says why
+and what to do, with Try again and the log; closing the window stops the setup, and the next start continues where it
+stopped. If Mantissa stops with an error later, the window says why with the end of its output instead of a console.
+`START-MANTISSA.bat` run by hand keeps the setup's screen in the console.
 The server's `--start-unloaded` does the same anywhere (the Windows app passes it; `MANTISSA_START_UNLOADED=0` loads
 at the start as before); the first start after the setup still loads the model it just set up. Closing the window stops Mantissa (the request in progress answers first), as closing the console did; starting it
 again from the Start menu while it runs brings the window to the front. A model switch keeps the window, an update

@@ -8,6 +8,7 @@
 On Windows START-MANTISSA.bat takes the same options.  Both make the private Python environment (.venv) and run this
 file.  Its helpers (setup.py) do the PC checks, pip, llama.cpp's source and resumable downloads.
 
+In Mantissa for Windows' app (Mantissa.exe) the setup runs in the app's window (tools/setup_web.py), with no console.
 In a terminal the setup runs on a screen of its own (tools/setup_tui.py): the steps, what runs now with a progress
 bar, and the questions as menus - then the server runs on the same screen, and every later start too: its dashboard
 (the Monitor's numbers from the engine's GET /metrics), its server's output, Ctrl+C stops it.  Its library, Textual,
@@ -2045,6 +2046,14 @@ def setup_screen(a, asks: bool = True) -> bool:
     return True
 
 
+def setup_in_window(a) -> bool:
+    """Whether the setup runs in Mantissa for Windows' own window (tools/setup_web.py: its page, the questions as
+    buttons) - Mantissa.exe started this (MANTISSA_APP=1, its note MANTISSA_APP_READY) and runs it with no console -
+    rather than in a terminal; not with --plain or --yes."""
+    return os.environ.get("MANTISSA_APP") == "1" and bool(os.environ.get("MANTISSA_APP_READY")) and \
+        not getattr(a, "plain", False) and not getattr(a, "yes", False)
+
+
 def set_up(a, prev: dict) -> Path | None:
     """Steps 1-8, then the drafter measured: the config written, or None when the model was not downloaded.  `prev`:
     the config of the setup before (its answers are the defaults)."""
@@ -2686,6 +2695,16 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: flo
     return keys[pick]
 
 
+def ask_models_dir(models: Path, m: dict, quant: str) -> Path:
+    """(The setup in Mantissa for Windows' window: tools/setup_web.py) where the models go - the page's folder card,
+    typed or picked with Windows' folder dialog, checked for room - instead of --models-dir."""
+    need = float(m["download_gb"]) + float(m.get("also_gb") or 0) + 3      # (offer_download's own margin: the pack)
+    path = S.UI.folder("Where should the model go?",
+                       ["Mantissa downloads the model into a folder of its own inside this one. Use a fast SSD: the "
+                        "engine reads the experts from there while it answers."], models, need, QWEN_UNSLOTH[quant][0])
+    return Path(path).expanduser().resolve() if path else models
+
+
 def set_up_qwen(a, prev: dict) -> Path | None:
     """Qwen4-35B-A3B's steps 1-8: the PC (NVIDIA from V100), the context, the engine (build/mantissa), the files (pinned,
     sha256-checked), the pack and the MTP drafter, the config; then the drafter measured."""
@@ -2718,6 +2737,8 @@ def set_up_qwen(a, prev: dict) -> Path | None:
         f"; its KV cache: {qwen_kv_gb(ctx, quant, kv):.1f} GB of VRAM" + (" (4-bit)" if kv == "q4_0" else "")))
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else N.own_models_dirs(ROOT)[0])
+    if getattr(S.UI, "in_window", False) and not a.models_dir and not a.model_dir:
+        models = ask_models_dir(models, m, quant)       # (Mantissa for Windows' window: --models-dir as a question)
     d = qwen_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
@@ -2909,7 +2930,11 @@ def main() -> int:
         say(f"This PC can run it. Run {ME} without --check to set it up.")
         return 0
     rc = None                                          # the server's exit code, when it ran on the setup's screen
-    if setup_screen(a):
+    if setup_in_window(a):                             # (Mantissa for Windows: in its window, no console)
+        import setup_web
+        cfg_path = setup_web.run(lambda: set_up(a, prev), version, ROOT / "mantissa-setup.log", ME,
+                                 os.environ.get("MANTISSA_APP_READY"), os.environ.get("MANTISSA_APP_TOKEN", ""))
+    elif setup_screen(a):
         import setup_tui
         cfg_path, rc = setup_tui.run(lambda: set_up_and_serve(a, prev), version, ROOT / "mantissa-setup.log",
                                      ME) or (None, None)

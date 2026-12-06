@@ -312,6 +312,23 @@ class Package(unittest.TestCase):
         self.assertIn(f"const BUSY_EXIT: i64 = {APP.BUSY_EXIT};", main)
         self.assertIn('"START-MANTISSA.bat"', main)
 
+    def test_no_console_window(self):
+        """Mantissa.exe runs START-MANTISSA.bat with no window (its output in a file), the bat waits for no key then,
+        and the setup's Try again (tools/setup_web.py) is the exit code the window starts it again on."""
+        main = (PKG / "app" / "src" / "main.rs").read_text(encoding="utf-8")
+        self.assertIn("CREATE_NO_WINDOW", main)
+        self.assertNotIn("CREATE_NEW_CONSOLE", main)
+        self.assertIn('const OUTPUT: &str = "mantissa-output.log";', main)
+        sys.path.insert(0, str(ROOT / "tools"))
+        import setup_web
+        self.assertIn(f"const RETRY_EXIT: i64 = {setup_web.RETRY_EXIT};", main)
+        self.assertNotIn(setup_web.RETRY_EXIT, (APP.UPDATE_EXIT, APP.BUSY_EXIT, 76))   # (76: mantissa.py RESTART_EXIT)
+        bat = (PKG / "START-MANTISSA-APP.bat").read_text(encoding="utf-8")
+        self.assertLess(bat.index('if "%MANTISSA_APP%"=="1" exit /b %rc%'), bat.rindex("pause"))
+        for f in ("index.html", "setup.css", "setup.js"):
+            self.assertTrue((ROOT / "tools" / "setup_page" / f).is_file(), f)
+        self.assertTrue((ROOT / "serve" / "web" / "fonts" / "manrope-latin-wght.woff2").is_file())
+
     def test_the_names_they_share(self):
         main = (PKG / "app" / "src" / "main.rs").read_text(encoding="utf-8")
         conf = json.loads((PKG / "app" / "tauri.conf.json").read_text(encoding="utf-8"))
