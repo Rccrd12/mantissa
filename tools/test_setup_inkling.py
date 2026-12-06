@@ -49,12 +49,12 @@ class Choice(unittest.TestCase):
             self.assertEqual(seen["question"], "Which model?")
             self.assertEqual([o[1] for o in seen["options"]], ["recommended", None])
             self.assertEqual(seen["default"], 0)
-            # a card too small for Qwen4: Inkling recommended; a setup again of Inkling: Inkling first
-            mantissa.choose_family(args(), {}, {"gpus": [GPU(86, 4.0)]})
-            self.assertEqual(([o[1] for o in seen["options"]], seen["default"]), ([None, "recommended"], 1))
+            # a setup again of Inkling: Inkling first
             mantissa.choose_family(args(), {"exe": "x/mantissa-ik2.exe"}, {"gpus": [GPU(120, 8.0)]})
             self.assertEqual(seen["default"], 1)
-        with patch.object(mantissa, "choose", side_effect=AssertionError("asked")), patch.object(mantissa, "say"):
+        # not asked: a card too small for Qwen4 gets Inkling, an RTX 20 Qwen4
+        with patch.object(mantissa, "choose", side_effect=AssertionError("asked")), patch.object(mantissa, "ok"):
+            self.assertEqual(mantissa.choose_family(args(), {}, {"gpus": [GPU(86, 4.0)]}), "ik2")
             self.assertEqual(mantissa.choose_family(args(), {}, {"gpus": [GPU(75, 8.0)]}), "qwen")
 
     def test_not_asked_without_its_engine(self):

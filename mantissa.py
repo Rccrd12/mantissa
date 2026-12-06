@@ -647,8 +647,10 @@ def check_small_gpu(a, vram_gib: float) -> None:
     not start there (measured on a 4 GB card: its fixed weights take all the VRAM, the head finds none)."""
     if not qwen4_tier(vram_gib)["small"]:
         return
-    fail(f"this GPU has {vram_gib:.1f} GiB of VRAM: Qwen4-35B-A3B keeps ~3.2 GB there whatever the card (its dense "
-         f"weights, the head, the drafter, the context) and does not start under {QWEN4_MIN_VRAM_GIB + 0.5:.0f} GB",
+    later = "the Start menu's \"Mantissa - set up again\"" if WIN else f"{ME} --setup --model inkling-2-mini"
+    fail(f"this GPU has {vram_gib:.0f} GB of VRAM, and Qwen4-35B-A3B needs at least "
+         f"{QWEN4_MIN_VRAM_GIB + 0.5:.0f} GB",
+         f"set up Inkling 2 Mini instead, which runs on this GPU: {later}" if IK2_EXE.exists() else
          "use Inkling 2 Mini on this GPU (about 20 tok/s measured on 4 GB): docs/INKLING2-MINI.md, or the Windows "
          "download in the releases")
 
@@ -2164,19 +2166,21 @@ def inkling_gpu(pc: dict) -> dict | None:
 
 
 def choose_family(a, prev: dict, pc: dict) -> str:
-    """Which model: Qwen4-35B-A3B (recommended) or Inkling 2 Mini - recommended on a card too small for Qwen4, and the
-    only one there; Qwen4 alone on a GPU older than Inkling's engine takes (an RTX 20).  A setup again: the one before."""
+    """Which model: Qwen4-35B-A3B (recommended) or Inkling 2 Mini.  Not asked on a card too small for Qwen4 (Inkling
+    there) nor on a GPU older than Inkling's engine takes, an RTX 20 (Qwen4 there).  A setup again: the one before."""
     g = inkling_gpu(pc)
     if g is None:
-        say("  Inkling 2 Mini needs an RTX 30 or newer: setting up Qwen4-35B-A3B")
+        ok("Model: Qwen4-35B-A3B, since Inkling 2 Mini needs an RTX 30 or newer")
         return "qwen"
-    small = qwen4_tier(qwen4_vram_gib(pc["gpus"]))["small"]
-    rec = 1 if small else 0
-    before = 1 if prev and config_family(prev) == "ik2" else 0 if prev else rec
-    options = [("Qwen4-35B-A3B  27-36 GB", None if small else "recommended",
+    vram = qwen4_vram_gib(pc["gpus"])
+    if qwen4_tier(vram)["small"]:
+        ok(f"Model: Inkling 2 Mini, since Qwen4-35B-A3B needs more than this GPU's {vram:.0f} GB")
+        return "ik2"
+    before = 1 if prev and config_family(prev) == "ik2" else 0
+    options = [("Qwen4-35B-A3B  27-36 GB", "recommended",
                 "The larger model: 35B parameters, reads pictures, contexts up to 1M. Its experts sit in RAM and the "
                 "most used in VRAM."),
-               (f"Inkling 2 Mini  {INKLING_GB:.1f} GB", "recommended" if small else None,
+               (f"Inkling 2 Mini  {INKLING_GB:.1f} GB", None,
                 "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits in VRAM and it "
                 "is very fast; on a smaller one its experts sit in RAM.")]
     later = "the Start menu's \"Mantissa - set up again\"" if WIN else f"{ME} --setup"
@@ -2269,7 +2273,7 @@ def inkling_model_step(a, d: Path) -> Path | None:
             return None
         if not inkling_whole(gguf):
             fail(f"{gguf} is not a whole Inkling 2 Mini GGUF after the download", "run the setup again: it continues")
-    ok(f"{INKLING_SHOWN}: {gguf.stat().st_size / 1e9:.1f} GB in {d}")
+    ok(f"{INKLING_SHOWN}: {gguf.stat().st_size / 1e9:.1f} GB" + ("" if in_window() else f" in {d}"))
     return gguf
 
 
@@ -2528,7 +2532,8 @@ def qwen_model_step(a, d: Path, quant: str = QWEN4, models: Path | None = None, 
         if not sha256_checked(f, m["sha256"][f.name]):
             fail(f"{f.name}: the sha256 does not match the published one - still being downloaded, or damaged",
                  f"let the download finish, or delete the file and run {ME} --download-model")
-    ok(f"{Q.shown('qwen', quant)}: {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}")
+    ok(f"{Q.shown('qwen', quant)}: {sum(f.stat().st_size for f in files) / 1e9:.1f} GB" +
+       ("" if in_window() else f" in {d}"))
     if rotational(d):
         warn(f"{d} is on a spinning hard disk: the engine reads the n-gram table ({m.get('ngram_gb', 52):.0f} GB) from "
              "it row by row on every token, and the experts RAM cannot hold - use an NVMe SSD (--models-dir)")
@@ -2563,7 +2568,7 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
     need = PACK_FILES + ("mtp/dense.txt", "mtp/experts.bin")
     if not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools and \
             all((pack / f).exists() for f in need) and pack_stale(pack, files) is None:
-        ok(f"pack already built: {pack}")
+        ok("pack: ready" if in_window() else f"pack already built: {pack}")
         qwen4_draft_vocab(pack, files[0], env=dict(os.environ, MANTISSA_GGUF_PY=str(llama / "gguf-py")))
         return pack
     if not os.access(d, os.W_OK):
@@ -2590,7 +2595,7 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
     rec = read_json(pack / PACK_SOURCES)
     rec["tools"] = tools
     (pack / PACK_SOURCES).write_text(json.dumps(rec, indent=1), encoding="utf-8")
-    ok(f"pack: {pack}")
+    ok("pack: built" if in_window() else f"pack: {pack}")
     return pack
 
 
@@ -2913,7 +2918,8 @@ def qwen_dflash2_step(a, pc: dict, models: Path) -> Path | None:
         if not sha256_checked(f, m["sha256"][f.name]):
             f.unlink(missing_ok=True)
             fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
-    ok(f"DFlash 2 drafter: {dd} ({m['download_gb']:.1f} GB) - windows of up to {QWEN4_DFLASH2_SPEC} tokens")
+    ok("DFlash 2 drafter: ready" if in_window() else
+       f"DFlash 2 drafter: {dd} ({m['download_gb']:.1f} GB) - windows of up to {QWEN4_DFLASH2_SPEC} tokens")
     return dd
 
 
