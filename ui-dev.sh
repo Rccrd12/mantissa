@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Mantissa's web app with the mock engine (serve/ui_dev.py): no model, no GPU. Opens http://127.0.0.1:8090/;
+# Mantissa's app with the mock engine (serve/ui_dev.py): no model, no GPU. Opens http://127.0.0.1:8090/ (in a window
+# of its own if pywebview is installed in .venv-ui, else in the browser);
 # change a file in serve/web and reload the page. Windows: START-UI-DEV.bat.
 set -e
 cd "$(dirname "$0")"

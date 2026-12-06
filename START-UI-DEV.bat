@@ -1,8 +1,9 @@
 @echo off
 rem Mantissa's web app with the mock engine, to work on how it looks and behaves: no model, no GPU, nothing installed
-rem system-wide. Opens http://127.0.0.1:8090/ (Mantissa itself stays on 8095, so both can run at once).
-rem Change a file in serve\web and reload the page. Close this window to stop it.
-rem START-UI-DEV.bat --port 8091 : another port; set MANTISSA_MOCK_TOK_S=40 first : slower writing.
+rem system-wide. The app opens in a window of its own (WebView2, as Mantissa for Windows), on port 8090 (Mantissa itself
+rem stays on 8095, so both can run at once). Change a file in serve\web and reload the page (F5). Closing the window
+rem stops it. START-UI-DEV.bat --browser : the page in the browser instead; --port 8091 : another port;
+rem set MANTISSA_MOCK_TOK_S=40 first : slower writing.
 setlocal
 title Mantissa UI (mock engine, no GPU)
 cd /d "%~dp0"
@@ -27,8 +28,11 @@ if not exist ".venv-ui\Scripts\python.exe" (
 )
 
 :deps
-".venv-ui\Scripts\python.exe" -c "import jinja2" >nul 2>nul
-if errorlevel 1 ".venv-ui\Scripts\python.exe" -m pip install --quiet --disable-pip-version-check jinja2 psutil
+".venv-ui\Scripts\python.exe" -c "import jinja2, psutil, webview" >nul 2>nul
+if errorlevel 1 (
+  echo  Installing what the app needs into .venv-ui (once^) ...
+  ".venv-ui\Scripts\python.exe" -m pip install --quiet --disable-pip-version-check jinja2 psutil pywebview==6.2.1
+)
 ".venv-ui\Scripts\python.exe" serve\ui_dev.py %*
 if errorlevel 1 pause
 exit /b
