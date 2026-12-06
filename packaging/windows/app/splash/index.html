@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mantissa</title>
+<!-- Mantissa's window while its server starts (packaging/windows/app): the app's own page, embedded in Mantissa.exe.
+     The page of the server replaces it when the server answers; src/main.rs sets the line below (splash.js). -->
+<link rel="stylesheet" href="splash.css">
+</head>
+<body>
+<main>
+  <img src="icon.png" width="72" height="72" alt="">
+  <h1>Mantissa</h1>
+  <p id="status" role="status">Starting…</p>
+  <p id="detail"></p>
+  <div id="spin" aria-hidden="true"></div>
+</main>
+<script src="splash.js"></script>
+</body>
+</html>

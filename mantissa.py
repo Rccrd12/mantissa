@@ -1566,12 +1566,15 @@ def server_command(cfg_path: Path, a) -> tuple:
         cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     args = cfg.get("args") or []
     pack = Path(args[args.index("--pack") + 1]) if "--pack" in args[:-1] else None
-    for p, what in ((Path(cfg.get("exe", "")), "the engine"), (pack, "the pack"),
+    # (Qwen's engine reads a pack; Inkling's, mantissa-ik2.exe, the GGUF itself: --model, no pack)
+    gguf = next((Path(args[args.index(f) + 1]) for f in ("--model", "--gguf") if f in args[:-1]), None)
+    model = (pack, "the pack") if pack is not None or gguf is None else (gguf, "the model file")
+    for p, what in ((Path(cfg.get("exe", "")), "the engine"), model,
                     (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
     # a model file changed after its pack was built (pack_stale, #155): the pack's places in it are wrong
-    src = pack_source(pack)
+    src = pack_source(pack) if pack is not None else None
     if src is not None and all(s.exists() for s in shard_set(pack.parent / src)):
         why = pack_stale(pack, shard_set(pack.parent / src))
         if why is not None:
@@ -1595,6 +1598,8 @@ def server_command(cfg_path: Path, a) -> tuple:
     if (WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) \
             and os.environ.get("MANTISSA_OPEN") != "0":  # (0: after the app's update - its page reloads by itself)
         cmd.append("--open")                           # a desktop: the browser opens when the model is ready
+    if os.environ.get("MANTISSA_START_UNLOADED") == "1":
+        cmd.append("--start-unloaded")                 # (Mantissa for Windows: the page at once, the model when chosen)
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else None
     gpus = str(a.gpus or a.gpu if a.gpus or a.gpu is not None else cfg.get("gpu", 0)).strip("[]").split(",")
@@ -1737,6 +1742,10 @@ def after_server(rc: int, a) -> int:
     if note.get("config") and Path(note["config"]).is_file() and time.time() - float(note.get("time") or 0) < 600:
         config, why = Path(note["config"]), note.get("why")
         port = note.get("port") or port
+    # Mantissa for Windows starts with no model loaded (--start-unloaded): one not loaded yet stays so when its settings
+    # or the address changed; a switch loads the model chosen
+    if os.environ.get("MANTISSA_START_UNLOADED") == "1" and not note.get("unloaded"):
+        os.environ["MANTISSA_START_UNLOADED"] = "0"
     for flag, v in (("--port", port), ("--host", a.host), ("--api-key", a.api_key),
                     ("--gpu", a.gpu), ("--gpus", a.gpus), ("--config", config)):
         if v is not None:
@@ -2877,7 +2886,8 @@ def main() -> int:
     setting_up = a.setup or a.check or a.model or a.model_dir or a.rebuild or a.repack or a.download_model
     if have and not setting_up and (a.calibrate or not a.no_start):
         pick = have[0]
-        if len(have) > 1:
+        # (Mantissa for Windows starts the most recently used one, not loaded: its Models page chooses among them)
+        if len(have) > 1 and os.environ.get("MANTISSA_START_UNLOADED") != "1":
             say()
             for i, c in enumerate(have, 1):
                 say(f"  {i}) {c.name}")
@@ -2888,6 +2898,8 @@ def main() -> int:
             if a.no_start:
                 return 0
         return start(pick, a)
+    if os.environ.get("MANTISSA_START_UNLOADED") == "1":
+        os.environ["MANTISSA_START_UNLOADED"] = "0"    # (the setup chose the model: it loads straight after it)
     if not have and a.calibrate:
         say("Nothing is set up yet: the setup runs first, then the measuring.")
     prev = read_json(have[0]) if have else {}

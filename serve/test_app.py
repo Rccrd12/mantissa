@@ -1,0 +1,334 @@
+"""serve/test_app.py - Mantissa for Windows as an app: Mantissa.exe, its window (packaging/windows/app, Tauri), runs
+START-MANTISSA.bat with MANTISSA_APP_READY and MANTISSA_APP_TOKEN - the server writes its address to that note once it
+listens and "restarting" while it starts again, and stops on POST /api/app/quit with that secret only; mantissa_app.py
+answers the window (78: another Mantissa runs, 75: the update installs, the setup's note); the server starts with no
+model loaded (--start-unloaded) and loads the one chosen on the Models page.  No window is shown here (the release
+workflow runs Mantissa.exe on Windows: --self-test, and the app end to end).
+
+    python -m unittest serve.test_app -v
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import serve.server as SRV  # noqa: E402
+
+PKG = ROOT / "packaging" / "windows"
+
+
+def load(name: str):
+    spec = importlib.util.spec_from_file_location(name, PKG / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+APP = load("mantissa_app")
+
+
+class AppNote(unittest.TestCase):
+    """serve/server.py app_note: what Mantissa.exe's window reads."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.note = self.tmp / ".mantissa-app-ready.json"
+        self.addCleanup(SRV.APP_NOTE_PID.__setitem__, 0, None)
+
+    def read(self):
+        return json.loads(self.note.read_text(encoding="utf-8"))
+
+    def test_nothing_without_the_window(self):
+        env = {k: v for k, v in os.environ.items() if k != "MANTISSA_APP_READY"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            SRV.app_note(url="http://127.0.0.1:8080/", pid=1)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_the_address_then_restarting_then_gone(self):
+        with mock.patch.dict(os.environ, {"MANTISSA_APP_READY": str(self.note)}):
+            SRV.app_note(url="http://127.0.0.1:8080/#models", pid=os.getpid())
+            self.assertEqual(self.read(), {"url": "http://127.0.0.1:8080/#models", "pid": os.getpid()})
+            SRV.app_note()                                     # (the server's end: its address goes)
+            self.assertFalse(self.note.exists())
+            SRV.app_note(url="http://127.0.0.1:8080/", pid=os.getpid())
+            svc = SRV.Service.__new__(SRV.Service)
+            svc.response_jobs = svc.engine = svc.vision = svc.mcp = None
+            svc.close_for_restart()                            # (a switch, new settings, an update)
+            self.assertEqual(self.read(), {"state": "restarting"})
+            SRV.app_note()                                     # (not its address any more: left for the next server)
+            self.assertEqual(self.read(), {"state": "restarting"})
+        self.assertEqual([p.name for p in self.tmp.iterdir()], [self.note.name])   # (no temporary file left)
+
+
+class Quit(unittest.TestCase):
+    """The real server (the mock engine) started as Mantissa.exe starts it: its note, and POST /api/app/quit."""
+
+    def setUp(self):
+        from serve import test_stop as T
+        self.T = T
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.note = self.tmp / ".mantissa-app-ready.json"
+        self.token = "0123456789abcdef0123456789abcdef"
+        self.port = T.free_port()
+        env = dict(os.environ, MANTISSA_APP_READY=str(self.note), MANTISSA_APP_TOKEN=self.token)
+        self.p = T.Proc([sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "mock", "--port", str(self.port)],
+                        env=env)
+        self.addCleanup(self.p.close)
+        self.assertTrue(self.p.until("ready: http", 60), self.p.seen)
+
+    def post(self, token):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/app/quit", data=b"{}", method="POST",
+                                     headers={"Content-Type": "application/json", **({"X-Mantissa-App": token}
+                                                                                     if token is not None else {})})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def test_the_note_says_where_and_only_the_secret_stops_it(self):
+        note = json.loads(self.note.read_text(encoding="utf-8"))
+        self.assertEqual(note, {"url": f"http://127.0.0.1:{self.port}/", "pid": self.p.p.pid})
+        self.assertEqual(self.post(None), 403)
+        self.assertEqual(self.post("0123456789abcdef0123456789abcdee"), 403)
+        self.assertIsNone(self.p.p.poll())
+        self.assertEqual(self.post(self.token), 200)
+        self.assertTrue(self.p.until("Mantissa's window was closed", 10), self.p.seen)
+        self.assertEqual(self.p.p.wait(timeout=60), 0)
+        self.assertFalse(self.note.exists())                   # (the window knows it has ended)
+
+
+class StartUnloaded(unittest.TestCase):
+    """--start-unloaded (Mantissa for Windows): the server answers at once with no engine running, the page opens on the
+    Models page, and the model loads when /models/load (the Models page's Load) or a request asks - with the real
+    server and serve/fake_multi_engine.py as the engine."""
+
+    def setUp(self):
+        from serve import test_stop as T
+        if not T.FAKE_ENGINE:
+            self.skipTest("the pack tokenizer needs the regex package")
+        self.T = T
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        cfg = T.fake_config(self.tmp)
+        c = __import__("json").loads(cfg.read_text())
+        c["args"] = ["--max-context", "4096", "1"]
+        cfg.write_text(__import__("json").dumps(c))
+        self.port = T.free_port()
+        self.p = T.Proc(T.server_cmd(cfg, self.port) + ["--start-unloaded"])
+        self.addCleanup(self.p.close)
+        self.assertTrue(self.p.until("ready: http", 60), self.p.seen)
+        self.base = f"http://127.0.0.1:{self.port}"
+
+    def call(self, path, body=None):
+        import json
+        import urllib.request
+        req = urllib.request.Request(self.base + path, data=None if body is None else json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read())
+
+    def engines(self) -> int:
+        return sum("fake_multi_engine" in " ".join(c.cmdline()) for c in __import__("psutil").Process(
+            self.p.p.pid).children(recursive=True))
+
+    def test_it_answers_with_no_model_then_loads_it_when_asked(self):
+        self.assertIn("the model is not loaded", "\n".join(self.p.seen))
+        h = self.call("/health")
+        self.assertTrue(h["unloaded"])
+        self.assertEqual(h["max_context"], 4096)                  # (the config's, until the engine says it)
+        m = self.call("/api/models")
+        self.assertFalse(m["loaded"])
+        self.assertTrue(m["can_unload"])
+        try:
+            self.assertEqual(self.engines(), 0)                   # nothing started: no GPU memory taken
+        except ImportError:
+            pass
+        self.assertEqual(self.call("/models/load", {})["status"]["value"], "loaded")
+        self.assertTrue(self.p.until("loading the model now", 10))
+        self.assertTrue(self.call("/api/models")["loaded"])
+        self.assertFalse(self.call("/health")["unloaded"])
+        self.assertEqual(self.call("/models/load", {})["status"]["value"], "loaded")   # (once)
+        self.assertEqual("\n".join(self.p.seen).count("loading the model now"), 1)
+
+    def test_a_request_loads_it(self):
+        import urllib.error
+        try:   # (the fake engine answers ids the byte tokenizer has no text for: an error, after the load)
+            self.call("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4})
+        except urllib.error.HTTPError as e:
+            self.assertIn("outside the vocabulary", e.read().decode())
+        self.assertTrue(self.p.until("loading the model now", 10))
+        self.assertTrue(self.call("/api/models")["loaded"])
+
+    def test_the_context_changes_without_a_load(self):
+        out = self.call("/api/context", {"max_context": 8192})
+        self.assertEqual(out["reload"]["state"], "done")
+        self.assertEqual(self.call("/health")["max_context"], 8192)
+        self.assertFalse(self.call("/api/models")["loaded"])
+        self.assertTrue(self.p.until("will load with a 8192-token context", 10))
+
+
+class NotStarted(unittest.TestCase):
+    """StrataEngine.not_started: an engine that never ran is ended and closes quietly; restart() starts it."""
+
+    def test_an_engine_not_started_yet(self):
+        e = SRV.StrataEngine.not_started("/nonexistent/strata", ["--pack", "p", "--max-context", "8192"])
+        self.assertFalse(e.alive())
+        self.assertEqual((e.max_context, e.model_path, e.multi), (8192, "p", 0))
+        e.close()                                                  # (the server's end with no model loaded)
+        self.assertEqual(SRV.StrataEngine.not_started("x", []).max_context, 0)
+
+
+class App(unittest.TestCase):
+    """mantissa_app.py, started by Mantissa.exe (MANTISSA_APP=1) or by hand."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def env(self, **kw):
+        base = {k: v for k, v in os.environ.items() if not k.startswith("MANTISSA_")}
+        return mock.patch.dict(os.environ, {**base, **kw}, clear=True)
+
+    def test_another_mantissa_running(self):
+        with self.env(MANTISSA_APP="1"), mock.patch.object(APP, "take_lock", return_value=None), \
+                mock.patch("builtins.print"):
+            self.assertEqual(APP.main([]), APP.BUSY_EXIT)          # (Mantissa.exe starts it once that one ends)
+        with self.env(), mock.patch.object(APP, "take_lock", return_value=None), \
+                mock.patch.object(APP, "answers", return_value=True), mock.patch("webbrowser.open") as browser, \
+                mock.patch("builtins.print"):
+            self.assertEqual(APP.main([]), 0)                       # (by hand: its page in the browser)
+        browser.assert_called_once()
+
+    def test_after_an_update(self):
+        with self.env(), mock.patch.object(APP, "take_lock", return_value=None), \
+                mock.patch.object(APP, "already_running", return_value=0):
+            self.assertEqual(APP.main(["--after-update"]), 0)
+            self.assertEqual(os.environ.get("MANTISSA_OPEN"), "0")   # (the page that asked reloads by itself)
+            self.assertEqual(os.environ.get("MANTISSA_START_UNLOADED"), "1")
+
+    def test_the_update_ends_the_window_too(self):
+        class Lock:
+            def close(self):
+                pass
+        for env, rc in (({"MANTISSA_APP": "1"}, APP.UPDATE_EXIT), ({}, 0)):
+            with self.env(**env), mock.patch.object(APP, "take_lock", return_value=Lock()), \
+                    mock.patch.object(APP.runpy, "run_path", side_effect=SystemExit(APP.UPDATE_EXIT)), \
+                    mock.patch.object(APP, "install_update", return_value=True):
+                self.assertEqual(APP.main([]), rc, env)
+
+    def test_the_setup_tells_the_window(self):
+        note = self.tmp / "ready.json"
+        with self.env(MANTISSA_APP="1", MANTISSA_APP_READY=str(note)), mock.patch.object(APP, "HERE", self.tmp):
+            APP.tell_window([])                                     # (no model set up here: the setup runs)
+            self.assertEqual(json.loads(note.read_text()), {"state": "setup"})
+            note.unlink()
+            (self.tmp / "mantissa-qwen.json").write_text("{}")
+            APP.tell_window(["--port", "9000"])
+            self.assertFalse(note.exists())                         # (a model set up: the server straight away)
+            APP.tell_window(["--setup"])
+            self.assertTrue(note.exists())
+        with self.env(MANTISSA_APP_READY=str(note)):                # (by hand: no window to tell)
+            note.unlink()
+            APP.tell_window(["--setup"])
+            self.assertFalse(note.exists())
+
+    def test_the_installer_opens_the_app_again(self):
+        self.assertIn("Mantissa.exe", APP.INSTALL_PS)
+        self.assertIn("--after-update", APP.INSTALL_PS)
+        self.assertIn("$env:MANTISSA_APP -eq '1'", APP.INSTALL_PS)
+
+
+class SwitchToInkling(unittest.TestCase):
+    """The Models page's switch to Inkling 2 Mini starts mantissa.py with mantissa-ik2.json: its engine reads the GGUF
+    (--model), there is no pack - the start checked for one and stopped ("the pack is missing (None)")."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
+        import mantissa as M
+        self.M = M
+        for f in ("mantissa-ik2.exe", "model.gguf", "tok/vocab.json"):
+            (self.tmp / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.tmp / f).write_text("x")
+
+    def config(self, **kw):
+        c = {"exe": str(self.tmp / "mantissa-ik2.exe"), "tokenizer": str(self.tmp / "tok"), "model_name": "inkling-2-mini",
+             "args": ["--model", str(self.tmp / "model.gguf"), "--max-context", "131072"], "port": 8095, **kw}
+        p = self.tmp / "mantissa-ik2.json"
+        p.write_text(json.dumps(c))
+        return p
+
+    def command(self, cfg):
+        from types import SimpleNamespace
+        a = SimpleNamespace(port=None, host=None, api_key=None, gpus=None, gpu=None)
+        with mock.patch("builtins.print"), mock.patch.object(self.M.S, "UI", None), \
+                mock.patch.dict(os.environ, {"MANTISSA_OPEN": "0", "MANTISSA_START_UNLOADED": "0"}):
+            return self.M.server_command(cfg, a)[0]
+
+    def test_inkling_starts_without_a_pack(self):
+        cmd = self.command(self.config())
+        self.assertEqual(cmd[cmd.index("--config") + 1], str(self.tmp / "mantissa-ik2.json"))
+        self.assertEqual(cmd[cmd.index("--port") + 1], "8095")
+
+    def test_its_model_file_missing_still_stops_it(self):
+        (self.tmp / "model.gguf").unlink()
+        with self.assertRaises(SystemExit), mock.patch("builtins.print"):
+            self.command(self.config())
+
+    def test_a_failed_start_tells_the_window(self):
+        note = self.tmp / "ready.json"
+        with mock.patch.dict(os.environ, {"MANTISSA_APP_READY": str(note)}), mock.patch("builtins.print"), \
+                mock.patch.object(self.M.S, "UI", None), self.assertRaises(SystemExit):
+            self.M.S.fail("mantissa-ik2.json: the model file is missing", "run it with --setup")
+        self.assertEqual(json.loads(note.read_text()), {"state": "failed", "why": "mantissa-ik2.json: the model file "
+                                                        "is missing", "hint": "run it with --setup"})
+
+
+class Package(unittest.TestCase):
+    """What Mantissa.exe (packaging/windows/app) and the rest of the folder must agree on."""
+
+    def test_the_bat_hands_75_and_76_to_the_window_without_waiting(self):
+        bat = (PKG / "START-MANTISSA-APP.bat").read_text(encoding="utf-8")
+        for code in ("75", "78"):
+            self.assertIn(f'if "%rc%"=="{code}" exit /b {code}', bat)
+        self.assertLess(bat.index("exit /b 78"), bat.rindex("pause"))
+        main = (PKG / "app" / "src" / "main.rs").read_text(encoding="utf-8")
+        self.assertIn(f"const UPDATE_EXIT: i64 = {APP.UPDATE_EXIT};", main)
+        self.assertIn(f"const BUSY_EXIT: i64 = {APP.BUSY_EXIT};", main)
+        self.assertIn('"START-MANTISSA.bat"', main)
+
+    def test_the_names_they_share(self):
+        main = (PKG / "app" / "src" / "main.rs").read_text(encoding="utf-8")
+        conf = json.loads((PKG / "app" / "tauri.conf.json").read_text(encoding="utf-8"))
+        iss = (PKG / "mantissa.iss").read_text(encoding="utf-8")
+        self.assertIn('"/api/app/quit"', main)
+        self.assertIn("X-Mantissa-App", main)
+        self.assertIn('const READY: &str = ".mantissa-app-ready.json";', main)
+        self.assertIn("{localappdata}\\" + conf["identifier"], iss)    # (the window's storage goes on uninstall)
+        self.assertIn('AppUserModelID: "Rccrd12.Mantissa"', iss)
+        self.assertIn('"Rccrd12.Mantissa"', main)
+        self.assertIn('Filename: "{app}\\Mantissa.exe"', iss)
+        self.assertIn("window.mantissaStatus", (PKG / "app" / "splash" / "splash.js").read_text(encoding="utf-8"))
+        self.assertIn("window.mantissaStatus", main)
+        version = (ROOT / "VERSION").read_text().strip()
+        self.assertEqual(conf["version"], version)
+        self.assertIn(f'version = "{version}"', (PKG / "app" / "Cargo.toml").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()
