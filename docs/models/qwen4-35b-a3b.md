@@ -151,7 +151,7 @@ On this machine Strata decodes mixed prompts as fast as Mantissa on 8–12 GB an
 | **Mantissa** 2.0.0 | **49.7 / 56.4 / 56.3 · 79.1** | **1,304** / 1,339 |
 | Strata 0.2.28 | 15.3 / 14.0 / 13.3 · 12.4 | 598 / **1,401** |
 
-Mantissa decodes 3.3–4.2× faster on mixed prompts and 6.4× on code, and reads the 2.5K prompt 2.2× faster; on the 6.9K one they are level. There Strata keeps about 1,750 experts on the card (80% of the lookups hit) and the laptop's CPU computes the rest; on the cloud GPU its 48 EPYC cores and PCIe Gen5 x16 make those misses cheap. (The prompts are cut at 4 characters a token here, so they came out at 2.5K and 6.9K tokens rather than 2.1K and 5.3K.)
+Mantissa decodes 3.3–4.2× faster on mixed prompts and 6.4× on code, and reads the 2.5K prompt 2.2× faster; on the 6.9K one they are level. The free RAM decides most of it: with 15 GiB available Strata keeps 8 GiB of headroom, so it held only 7 GiB of experts in RAM and read the rest from the SSD (its log: "experts via mmap (not enough RAM for the expert arena)"), its prompt path too; Mantissa, with the same RAM free, kept more of them close. So this row is a laptop with 16–19 GB free, not an 8 GB + 32 GB PC with 25 GB free, where Strata would hold every expert in RAM; that case isn't measured yet. (The prompts are cut at 4 characters a token here, so they came out at 2.5K and 6.9K tokens rather than 2.1K and 5.3K.)
 
 ### When the RAM is short
 
