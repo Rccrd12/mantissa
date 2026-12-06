@@ -706,5 +706,108 @@ class DeletePage(Served):
         self.assertEqual(s, 400)
 
 
+def stamp(folder: Path, names) -> None:
+    """A pack built for these files, as the setup leaves it (its sources.json: their sizes and times)."""
+    pack = folder / "pack"
+    for f in M.QWEN_PACK_NEEDS + ("expert-profile.bin",):
+        (pack / f).parent.mkdir(parents=True, exist_ok=True)
+        (pack / f).write_text("x\n")
+    st = {n: (folder / n).stat() for n in names}
+    (pack / "sources.json").write_text(json.dumps({"files": [{"name": n, "size": st[n].st_size,
+                                                              "mtime_ns": st[n].st_mtime_ns} for n in names]}))
+
+
+class Quants(Served):
+    """Qwen4's other quants downloaded here: listed as models, switched to by pointing the Qwen config at them; DFlash 2's
+    drafter counted as used, and shown as the draft."""
+
+    def setUp(self):
+        super().setUp()
+        self.models = self.d / "models"
+        cfg = json.loads(self.cfg.read_text())
+        cfg["installer"]["models_dir"] = str(self.models)
+        self.df = self.models / "Qwen4-35B-A3B-Dflash2"
+        self.df.mkdir(parents=True)
+        (self.df / "model.safetensors").write_bytes(b"d" * 2000)
+        cfg["args"] += ["--dflash2", str(self.df), "--dflash2-t", "4"]
+        self.cfg.write_text(json.dumps(cfg))
+        self.small = mock.patch.object(M, "LEFTOVER_MIN", 500)
+        self.small.start()
+        self.names = ["Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"]
+        man = {"files": {self.names[0]: [3000, "a" * 64], self.names[1]: [1500, "b" * 64]}, "ngram": self.names[1]}
+        (self.d / "tools" / "qwen").mkdir(parents=True)
+        (self.d / "tools" / "qwen" / "download_qwen4_35b_iq4_xs.json").write_text(json.dumps(man))
+        (self.d / "tools" / "qwen" / "download_qwen4_35b_q4_k_m.json").write_text(json.dumps(
+            {"files": {"Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": [4000, "c" * 64]}, "ngram": "x"}))
+        self.iq4 = self.models / "Qwen4-35B-A3B-UD-IQ4_XS"
+        (self.iq4 / "vision").mkdir(parents=True)
+        (self.iq4 / self.names[0]).write_bytes(b"q" * 3000)
+        (self.iq4 / self.names[1]).write_bytes(b"n" * 1500)
+        (self.iq4 / "vision" / "mmproj.gguf").write_bytes(b"v" * 10)
+        stamp(self.iq4, self.names)
+        self.km = self.models / "Qwen4-35B-A3B-UD-Q4_K_M"           # (its pack alone: its model files are gone)
+        (self.km / "pack").mkdir(parents=True)
+        (self.km / "pack" / "index.txt").write_bytes(b"i" * 2000)
+
+    def tearDown(self):
+        self.small.stop()
+        super().tearDown()
+
+    def test_listed_as_a_model_and_the_pack_alone_said_so(self):
+        s, b = self.req("GET", "/api/models")
+        self.assertEqual([(q["id"], q["ready"], q["can_switch"], q["quant"]) for q in b["quants"]],
+                         [("qwen4-35b-iq4_xs", True, True, "unsloth UD-IQ4_XS")])
+        left = {Path(i["path"]).name: i for i in b["leftovers"]["items"]}
+        self.assertEqual(set(left), {"Qwen4-35B-A3B-UD-Q4_K_M"})      # (not the DFlash 2 drafter, not IQ4_XS)
+        self.assertEqual((left["Qwen4-35B-A3B-UD-Q4_K_M"]["quant"], left["Qwen4-35B-A3B-UD-Q4_K_M"]["files_missing"]),
+                         ("unsloth UD-Q4_K_M", True))
+        mine = next(m for m in b["models"] if m["file"] == self.cfg.name)
+        self.assertEqual(mine["settings"]["draft"], "dflash2")
+        self.assertIn("dflash2", mine["choices"]["draft"])
+
+    def test_a_pack_built_for_other_files_is_not_ready(self):
+        (self.iq4 / self.names[0]).write_bytes(b"r" * 3000)        # (written again after the pack)
+        os.utime(self.iq4 / self.names[0], ns=(1, 1))
+        q = M.downloaded_quants(self.d)[0]
+        self.assertEqual((q["ready"], q["can_switch"]), (False, False))
+        s, b = self.req("POST", "/api/models/switch", {"quant": "qwen4-35b-iq4_xs"})
+        self.assertEqual(s, 400)
+        self.assertIn("pack", b["error"]["message"])
+
+    def test_switch_points_the_config_at_it_and_keeps_every_setting(self):
+        before = json.loads(self.cfg.read_text())
+        s, b = self.req("POST", "/api/models/switch", {"quant": "qwen4-35b-iq4_xs"})
+        self.assertEqual((s, b["restarts"], b["quant"]), (202, False, "Qwen4-35B-A3B-UD-IQ4_XS"))
+        cfg = json.loads(self.cfg.read_text())
+        a = cfg["args"]
+        self.assertEqual((M.flag(a, "--pack"), M.flag(a, "--native"), M.flag(a, "--ple-gguf"), M.flag(a, "--mtp")),
+                         (str(self.iq4 / "pack"), str(self.iq4 / self.names[0]), str(self.iq4 / self.names[1]),
+                          str(self.iq4 / "pack" / "mtp")))
+        for f in ("--max-context", "--kv", "--vram-reserve-mib", "--dflash2", "--dflash2-t"):
+            self.assertEqual(M.flag(a, f), M.flag(before["args"], f), f)
+        self.assertEqual((cfg["env"], cfg["gpu"], cfg["tokenizer"]), (before["env"], before["gpu"],
+                                                                     str(self.iq4 / "pack" / "tokenizer")))
+        self.assertEqual(cfg["vision"]["model"], str(self.iq4 / self.names[0]))
+        self.assertEqual((cfg["installer"]["qwen_quant"], cfg["installer"]["model_dir"]),
+                         ("qwen4-35b-iq4_xs", str(self.iq4)))
+        self.assertTrue((self.d / (self.cfg.name + ".prev")).is_file())
+        s, b = self.req("GET", "/api/models")                      # (IQ4_XS is the config's now: not listed twice)
+        self.assertEqual(b["quants"], [])
+
+    def test_dflash2_switched_off_and_on_again(self):
+        cfg = json.loads(self.cfg.read_text())
+        off = M.apply(cfg, {"draft": "mtp"})
+        self.assertIsNone(M.flag(off["args"], "--dflash2"))
+        self.assertEqual(off["dflash2_off"], ["--dflash2", str(self.df), "--dflash2-t", "4"])
+        self.assertEqual(M.settings_of(off)["draft"], "mtp")
+        self.assertIn(self.df.resolve(), M.runs_from(off))       # (still counted as used: Drafting can bring it back)
+        on = M.apply(off, {"draft": "dflash2"})
+        self.assertEqual((M.flag(on["args"], "--dflash2"), M.flag(on["args"], "--dflash2-t")), (str(self.df), "4"))
+        self.assertNotIn("dflash2_off", on)
+        none = M.apply(cfg, {"draft": "none"})
+        self.assertEqual((M.flag(none["args"], "--mtp-max-t"), M.settings_of(none)["draft"]), ("1", "none"))
+        self.assertEqual(M.turbo_patch(cfg), {})                 # (Turbo leaves DFlash 2 as it is)
+
+
 if __name__ == "__main__":
     unittest.main()

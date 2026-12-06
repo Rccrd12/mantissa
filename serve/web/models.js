@@ -62,7 +62,7 @@ function saidDeleted(x) {
 // (m.shown: the server's own name for a model whose API id does not say it all; others: from the id)
 const shownOf = (m) => m.shown || modelName(m.model);
 const titleOf = (m) => `${shownOf(m)} ${m.quant}`;
-const DRAFTS = {mtp: "MTP", none: "off"};
+const DRAFTS = {dflash2: "DFlash 2", mtp: "MTP", none: "off"};
 const size = (b) => (b >= 1e8 ? `${fmt(b / 1e9, b < 1e10 ? 1 : 0)} GB` : null);
 const setUpOn = (w) => {
   const d = w ? new Date(String(w).replace(" ", "T")) : null;
@@ -364,7 +364,7 @@ function ik2Fields(m, d, s, ch, gpus) {
 const QWEN_KV = [{id: "fp16", label: "FP16", bytes: 21760}, {id: "int8", label: "INT8", bytes: 11840},
                  {id: "k8v4", label: "K8 V4", bytes: 9440}, {id: "q4_0", label: "Q4_0", bytes: 7040}];
 function qwenFields(m, d, s, ch, gpus) {
-  const mtp = m.choices.draft.includes("mtp");
+  const mtp = m.choices.draft.includes("mtp"), df = m.choices.draft.includes("dflash2");
   const kv = QWEN_KV.find((f) => f.id === d.kv) || QWEN_KV[0];
   const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 8000, unit: "experts", subLabel: "Experts in the GPU's pool"});
   const pf = AutoOr({label: "Prompt chunk", k: "prefill", d, dflt: 4096, unit: "tokens", subLabel: "Tokens a prompt is read in at a time"});
@@ -376,9 +376,11 @@ function qwenFields(m, d, s, ch, gpus) {
           : "This model was set up without its image encoder: the setup adds it."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
       html`<${Row} label="Drafting" flag="--mtp-max-t" changed=${ch("draft")}
-        hint=${mtp ? "The model's own MTP block drafts a few tokens for the model to check: the same answer. Off keeps it loaded with its drafts off. The setup measures which is faster on this PC."
-          : "This pack has no MTP drafter: the setup builds it from the model file."}>
-        <${Seg} label="Drafting" value=${d.draft} options=${[...(mtp ? [{id: "mtp", label: "MTP"}] : []), {id: "none", label: "Off"}]}
+        hint=${(df ? "DFlash 2, the block drafter this config names, drafts in place of the MTP block. " : "") +
+          (mtp ? "The model's own MTP block drafts a few tokens for the model to check: the same answer. Off keeps it loaded with its drafts off. The setup measures which is faster on this PC."
+          : "This pack has no MTP drafter: the setup builds it from the model file.")}>
+        <${Seg} label="Drafting" value=${d.draft} options=${[...(df ? [{id: "dflash2", label: "DFlash 2"}] : []),
+          ...(mtp ? [{id: "mtp", label: "MTP"}] : []), {id: "none", label: "Off"}]}
           onChange=${(v) => setDraft({draft: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="VRAM kept free" flag="--vram-reserve-mib" changed=${ch("reserve_mib")}
@@ -841,11 +843,56 @@ function Leftovers({L}) {
       again somewhere else. Mantissa may not have downloaded all of them, so look before you delete.</span>
     <ul class="mdl-left__list">${L.items.map((x) => html`<li key=${x.path}>
       <span class="mdl-left__text"><span class="mdl-left__name"><${Icon} name=${x.folder ? "folder" : "disk"} sm/><b>${x.name}</b>
-        ${x.pack ? html`<span class="mdl-badge">Mantissa pack</span>` : null}${x.hub ? html`<span class="mdl-badge">Hugging Face</span>` : null}</span>
+        ${x.pack ? html`<span class="mdl-badge">Mantissa pack</span>` : null}${x.hub ? html`<span class="mdl-badge">Hugging Face</span>` : null}
+        ${x.quant ? html`<span class="mdl-badge">${x.quant}${x.files_missing ? ", model files missing" : ""}</span>` : null}</span>
         <code>${x.path}</code><span>${bytes(x.bytes)} · changed ${relTime(x.modified * 1000)}</span></span>
       <button type="button" class="btn btn--ghost btn--sm" aria-label=${`Delete ${x.name}`} disabled=${!!MS.restart}
         onClick=${() => deleteLeftover(x)}><${Icon} name="trash" sm/>Delete</button></li>`)}</ul>` : null}
   </section>`;
+}
+
+// ------------------------------------------------------------------ Qwen4's other quants, downloaded here
+// The setup keeps one config for Qwen4 (setting up another quant rewrites it): a quant downloaded whole, with its pack,
+// is switched to by pointing that config at its folder (POST api/models/switch {quant}), every engine setting kept.
+async function switchQuant(q) {
+  const run = (MS.data.models || []).find((x) => x.running), restarts = MS.data.restarts;
+  const name = `Qwen4 35B A3B ${q.quant}`;
+  const ok = await confirmDialog(`Switch to ${name}?`,
+    `<p>The Qwen4 config runs <b>${esc(q.quant)}</b> from <code>${esc(q.folder)}</code>, with the same engine settings; ` +
+    "the quant it ran stays in its folder and on this list. " +
+    (restarts ? `Mantissa stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads it: a few minutes.</p>`
+      : "This server was not started by mantissa.sh or START-MANTISSA.bat: it applies from Mantissa's next start.</p>"),
+    restarts ? "Switch model" : "Start it next");
+  if (!ok) return;
+  try {
+    const out = await api("api/models/switch", {method: "POST", body: {quant: q.id}});
+    if (!out.restarts) {
+      toast("success", "Saved as the next model", `${name} starts the next time Mantissa starts.`, 8000);
+      loadModels();
+      return;
+    }
+    watchRestart({why: "switch", file: out.to, name});
+  } catch (e) {
+    toast("error", "The model did not change", e.message, 8000);
+  }
+}
+
+function QuantRow({q}) {
+  const r = MS.restart, qw = (MS.data.models || []).find((x) => x.family === "qwen"), s = qw ? qw.settings : null;
+  const cells = [["Size", html`<${Mn} v=${q.bytes / 1e9} d=${q.bytes < 1e10 ? 1 : 0} unit="GB"/>`],
+                 ["Context", s ? ctxfmt(s.context) : "–"], ["Draft", s ? shownDraft(s) : "–"],
+                 ["GPUs", s ? s.gpus.join(", ") || "–" : "–"], ["Images", s ? (s.images ? "on" : "off") : "–"]];
+  return html`<div class="mdl-row" role="group" aria-label=${`Qwen4 35B A3B ${q.quant}`}>
+    <div class="mdl-row__line">
+      <span class="mdl-row__main"><${ModelLogo} model=${q.model} size=${40}/>
+        <span class="mdl-row__name" title=${q.folder}><b>${modelName(q.model)}</b><code>${q.quant}</code></span></span>
+      ${cells.map(([k, v]) => html`<span class="mdl-c" title=${k !== "Size" ? "As the Qwen4 config runs: a switch keeps its settings" : undefined}><i class="mdl-k">${k} </i>${v}</span>`)}
+      <span class="mdl-row__state">${q.can_switch
+        ? html`<button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r} onClick=${() => switchQuant(q)}><${Icon} name="swap" sm/>Switch to this</button>`
+        : html`<span class="pill pill--warn" title=${q.why || ""}>Not set up</span>`}</span>
+    </div>
+    ${q.can_switch ? null : html`<div class="mdl-warn mdl-row__warn">${q.why ? `${q.why[0].toUpperCase()}${q.why.slice(1)}.` : "No Qwen4 config here yet: set it up from Add a model."}</div>`}
+  </div>`;
 }
 
 // ------------------------------------------------------------------ a model's row (the models' sheet: one grid)
@@ -966,7 +1013,8 @@ export function ModelsPage() {
             <p>No model is set up in this folder yet. The setup downloads one and writes its config, which appears here:</p><${Cmds}/></section>`
         : html`<section class="card mdl-grid" aria-label=${here("On this machine", "On your PC")}>
             <div class="mdl-head" aria-hidden="true"><span>${here("On this machine", "On your PC")}</span><span>Size</span><span>Context</span><span>Draft</span><span>GPUs</span><span>Images</span></div>
-            ${D.models.map((m) => html`<${ModelRow} m=${m} key=${m.file}/>`)}</section>`}
+            ${D.models.map((m) => html`<${ModelRow} m=${m} key=${m.file}/>`)}
+            ${(D.quants || []).map((q) => html`<${QuantRow} q=${q} key=${q.id}/>`)}</section>`}
       ${MS.add || pulling(D && D.pull) ? html`<${Download}/>` : null}
       ${MS.add ? html`<section class="card mdl-add" aria-label="Run the setup yourself">
         <b>Or run the setup yourself</b>
