@@ -15,6 +15,18 @@ part of Windows 10 and 11) instead of a browser tab, with Mantissa's icon in the
 loads it (or just write: the first message loads the one shown). Nothing takes the GPU until then. No console opens:
 Mantissa, its engine and everything they start run with no window, their output in `mantissa-output.log`.
 
+**Inkling 2 Mini in Mantissa for Windows.** The setup asks which model first: Qwen4-35B-A3B (recommended) or Inkling 2
+Mini, whose engine (`mantissa-ik2.exe`, from the RTX 30 series on) now comes with Mantissa-Setup.exe. Inkling's setup
+is shorter: the context (up to 128K under a 24 GB card, 256K on one), the folder, the model found on the PC or
+downloaded after asking (17.6 GB), its tokenizer, the config; it reads text only for now. On a card too small for Qwen4
+it is the one recommended. `--model inkling-2-mini` sets it up without asking.
+
+**The thinking budget is 0 (no limit) by default**, in the setup's configs and in Settings; a value you saved stays.
+
+**Drafting.** The speed calibration measures three answers of 256 tokens with each drafter (two in code) and keeps
+DFlash 2 unless the MTP drafter is at least 5% faster, and the window says what it chose with both speeds. When it
+keeps the MTP drafter, DFlash 2 stays one of Drafting's choices on the Models page (it was dropped from the config).
+
 **Contexts up to 1M for Qwen4-35B-A3B.** The setup offers 512K and 1M besides 16K-256K (the model's own context is
 1M), each with the VRAM and RAM its memory takes on this card; the recommendation still goes by the VRAM (64K on 8-14
 GB). The sizes past 256K, the longest the engine was tested with, say "untested"; the dashboard's Context size goes up

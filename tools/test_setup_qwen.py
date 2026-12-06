@@ -509,7 +509,7 @@ class Qwen4(unittest.TestCase):
         tok = type("T", (), dict(encode=lambda self, t, parse_special=False: [1, 2, 3]))()
         st = type(sys)("strata_tokenizer")
         st.Tokenizer = type("Tok", (), dict(from_dir=staticmethod(lambda d: tok)))
-        for rates, kept in (([50.0, 60.0], False), ([70.0, 60.0], True)):
+        for rates, kept in (([50.0, 60.0], False), ([70.0, 60.0], True), ([60.0, 62.0], True)):   # (within 5%: DFlash 2)
             with patch.object(mantissa, "ROOT", self.d), patch.dict(sys.modules, {"strata_tokenizer": st}), \
                     patch.object(mantissa, "qwen_decode_rate", side_effect=list(rates)), \
                     patch.object(mantissa, "ok"), patch.object(mantissa, "say"):

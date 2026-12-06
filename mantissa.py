@@ -1590,6 +1590,7 @@ def drafting_choice(a, drafter: str, minutes: str) -> str:
 
 
 DFLASH2_FLAGS = ("--dflash2", "--dflash2-vocab", "--dflash2-t", "--dflash2-weights")   # (serve/models.py's)
+DFLASH2_MARGIN = 0.05                              # the MTP drafter replaces DFlash 2 only when this much faster
 
 
 def dflash2_flags(args: list) -> list:
@@ -2675,10 +2676,11 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     return cfg_path
 
 
-def qwen_decode_rate(cfg: dict, ids: list, extra: list, log, more: tuple = ()) -> float | None:
+def qwen_decode_rate(cfg: dict, ids: list, extra: list, log, more: tuple = (), n_new: int = 192,
+                     warm: int = 32) -> float | None:
     """The config's engine through its server protocol, as the dashboard runs it (a layer split over several GPUs
-    works only there): a warm-up answer, then `ids` (and each prompt of `more`, the same load) answered greedily, 192
-    tokens each - its decode rate over them all, or None."""
+    works only there): a warm-up answer (`warm` tokens), then `ids` (and each prompt of `more`, the same load) answered
+    greedily, `n_new` tokens each - its decode rate over them all, or None."""
     sys.path.insert(0, str(ROOT))
     import serve.server as SV
     try:
@@ -2702,8 +2704,8 @@ def qwen_decode_rate(cfg: dict, ids: list, extra: list, log, more: tuple = ()) -
                 break
         else:
             return None
-        gen(32, ids)                                     # (warm-up: the first answer after a start is slower)
-        done = [gen(192, prompt) for prompt in (ids, *more)]
+        gen(warm, ids)                                   # (warm-up: the first answer after a start is slower)
+        done = [gen(n_new, prompt) for prompt in (ids, *more)]
         p.stdin.write("QUIT\n")
         p.stdin.flush()
         p.wait(timeout=120)
@@ -2718,11 +2720,15 @@ def qwen_decode_rate(cfg: dict, ids: list, extra: list, log, more: tuple = ()) -
 
 
 def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
-    """The DFlash 2 drafter against the MTP drafter on this PC: the same answers (a code question and one in prose,
-    BENCH_TOPICS' first two, greedy) decoded with each, the engine's own decode rate over both.  DFlash 2 is kept when
-    it is at least as fast; else the config drafts with the MTP drafter (--dflash2 dropped, windows of 2) and True is
-    not returned - the MTP calibration then decides between it and none.  None: the config has no DFlash 2 drafter,
-    or it could not be measured (the reason said; the config is left as it was)."""
+    """The DFlash 2 drafter against the MTP drafter on this PC: the same answers (BENCH_TOPICS: two code questions and
+    one in prose, greedy, 256 tokens each after a 96-token warm-up) decoded with each, the engine's own decode rate over
+    them all.  DFlash 2 is kept unless the MTP drafter is at least DFLASH2_MARGIN faster (a single short measure moves
+    by a few percent, and DFlash 2 gains the most on code, which agents write: measured on the 8 GB laptop 85-87
+    tok/s on code against 62.6, about the same as the MTP drafter on prose); else the config drafts with the MTP
+    drafter (DFlash 2's flags kept in "dflash2_off", for the dashboard) and True is not returned - the MTP calibration
+    then decides between it and none.  None: the config has no DFlash 2 drafter, or it could not be measured (the
+    reason said; the config is left as it was).  (Before 2.0.0: two answers of 192 tokens, one in prose, and the MTP
+    drafter kept as soon as it measured faster at all.)"""
     cfg = read_json(cfg_path)
     args = list(cfg.get("args") or [])
     if "--dflash2" not in args[:-1]:
@@ -2731,18 +2737,19 @@ def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
     import strata_tokenizer as ST
     tok = ST.Tokenizer.from_dir(Path(cfg["tokenizer"]))
     prompts = [tok.encode("<|im_start|>user\n" + q + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
-                          parse_special=True) for q in BENCH_TOPICS[:2]]
+                          parse_special=True) for q in BENCH_TOPICS[:3]]
     say()
-    say("  Two answers written with each drafter on this PC, the model loaded twice.")
+    say("  Three answers written with each drafter on this PC, the model loaded twice.")
     say("  Measuring the speed on this PC (a few minutes) ...")
     with open(ROOT / "mantissa-dflash2-calibration.log", "w", encoding="utf-8") as log:
-        df = qwen_decode_rate(dict(cfg, args=args), prompts[0], [], log, tuple(prompts[1:]))
-        mtp = qwen_decode_rate(dict(cfg, args=without_dflash2(list(args))), prompts[0], [], log, tuple(prompts[1:]))
+        df = qwen_decode_rate(dict(cfg, args=args), prompts[0], [], log, tuple(prompts[1:]), 256, 96)
+        mtp = qwen_decode_rate(dict(cfg, args=without_dflash2(list(args))), prompts[0], [], log, tuple(prompts[1:]),
+                               256, 96)
     if df is None or mtp is None:
         warn("the DFlash 2 drafter could not be measured (mantissa-dflash2-calibration.log says why): the config "
              "keeps it")
         return None
-    use = df >= mtp
+    use = mtp < df * (1 + DFLASH2_MARGIN)
     cfg["args"] = args if use else without_dflash2(list(args))
     if not use:                                        # (its flags wait there: the dashboard's Drafting offers it still)
         cfg["dflash2_off"] = dflash2_flags(args)
@@ -2751,8 +2758,8 @@ def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
     cfg.setdefault("installer", {})["dflash2_calibration"] = {"dflash2": df, "mtp": mtp, "date": time.strftime("%Y-%m-%d")}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     if in_window():
-        ok(f"Drafter: DFlash 2, {df / mtp:.1f}x as fast as the MTP drafter on this PC" if use else
-           f"Drafter: the MTP drafter, faster than DFlash 2 on this PC ({mtp / df:.1f}x)")
+        ok(f"Drafter: DFlash 2, {df:.0f} tok/s against {mtp:.0f} with the MTP drafter on this PC" if use else
+           f"Drafter: the MTP drafter, {mtp:.0f} tok/s against {df:.0f} with DFlash 2 on this PC")
     else:
         ok(f"DFlash 2 drafter {'ON' if use else 'off (the MTP drafter drafts)'}: {df / mtp:.2f}x the MTP drafter's "
            "decode on this PC")
