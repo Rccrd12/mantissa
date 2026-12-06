@@ -383,15 +383,22 @@ jobs:
           if ($consoles) { $consoles | Format-Table Id, Name, MainWindowTitle | Out-String | Write-Host; throw "a console window opened beside Mantissa's" }
           $base, $tok = $url -split '/\?t='
           $h = @{ "X-Setup-Token" = $tok }
-          foreach ($v in @(0, 2, "y", "m")) {   # (the quant, the context, the download, the drafter's measuring)
+          # (the quant, the context, the models folder, the download, the drafter's measuring: each its default, but yes)
+          for ($n = 0; $n -lt 5; $n++) {
             $q = $null
             for ($i = 0; $i -lt 100 -and -not $q; $i++) {
               $q = (Invoke-RestMethod "$base/api/state?rev=-1" -Headers $h).question
               if (-not $q) { Start-Sleep -Milliseconds 300 }
             }
             if (-not $q) { throw "the setup did not ask its next question" }
-            Write-Host "the setup asks: $($q.question) -> $v"
+            $v = switch ($q.kind) { "folder" { "$e2s\models" } "yn" { "y" } "choose" { [int]$q.default } default { $q.values[$q.default] } }
+            Write-Host "the setup asks ($($q.kind)): $($q.question) -> $v"
             Invoke-RestMethod -Method Post "$base/api/answer" -Headers $h -ContentType "application/json" -Body (@{ id = $q.id; value = $v } | ConvertTo-Json) | Out-Null
+            for ($i = 0; $i -lt 50; $i++) {       # (the next question is another one)
+              $now = (Invoke-RestMethod "$base/api/state?rev=-1" -Headers $h).question
+              if (-not $now -or $now.id -ne $q.id) { break }
+              Start-Sleep -Milliseconds 100
+            }
           }
           $served = $false
           for ($i = 0; $i -lt 90 -and -not $served; $i++) {
