@@ -473,6 +473,7 @@ fn watch(h: AppHandle) {
     let mut asked: Option<Instant> = None;
     let mut setup_shown = false;
     let mut slow_said = false;
+    let mut failed_shown = false;
     loop {
         std::thread::sleep(Duration::from_millis(500));
         let (process, console, page, quitting, started) = {
@@ -484,6 +485,7 @@ fn watch(h: AppHandle) {
             restarting_since = None;
             setup_shown = false;
             slow_said = false;
+            failed_shown = false;
             continue;
         }
         let note: Value = std::fs::read_to_string(a.root.join(READY))
@@ -504,6 +506,21 @@ fn watch(h: AppHandle) {
         {
             slow_said = true;
             status(&h, "Starting Mantissa…", "Taking a while: its console, in the taskbar, shows what it is doing.", false);
+        }
+        // (mantissa.py stopped before a server came - a model's file missing, a failed check: setup.fail says so)
+        if state == "failed" && !failed_shown {
+            failed_shown = true;
+            let why = note.get("why").and_then(Value::as_str).unwrap_or("");
+            let hint = note.get("hint").and_then(Value::as_str).unwrap_or("");
+            log(&format!("Mantissa stopped: {why}"));
+            splash_again(&h);
+            status(&h, "Mantissa stopped", &format!("{why}. {hint}. Its console, in front now, says more; close it to end."), true);
+            sys::show(console, true);
+            quiet_since = None;
+            continue;
+        }
+        if state != "failed" {
+            failed_shown = false;
         }
         restarting_since = if state == "restarting" { restarting_since.or(Some(Instant::now())) } else { None };
         if let Some(u) = url {

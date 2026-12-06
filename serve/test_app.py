@@ -252,6 +252,53 @@ class App(unittest.TestCase):
         self.assertIn("$env:MANTISSA_APP -eq '1'", APP.INSTALL_PS)
 
 
+class SwitchToInkling(unittest.TestCase):
+    """The Models page's switch to Inkling 2 Mini starts mantissa.py with mantissa-ik2.json: its engine reads the GGUF
+    (--model), there is no pack - the start checked for one and stopped ("the pack is missing (None)")."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
+        import mantissa as M
+        self.M = M
+        for f in ("mantissa-ik2.exe", "model.gguf", "tok/vocab.json"):
+            (self.tmp / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.tmp / f).write_text("x")
+
+    def config(self, **kw):
+        c = {"exe": str(self.tmp / "mantissa-ik2.exe"), "tokenizer": str(self.tmp / "tok"), "model_name": "inkling-2-mini",
+             "args": ["--model", str(self.tmp / "model.gguf"), "--max-context", "131072"], "port": 8095, **kw}
+        p = self.tmp / "mantissa-ik2.json"
+        p.write_text(json.dumps(c))
+        return p
+
+    def command(self, cfg):
+        from types import SimpleNamespace
+        a = SimpleNamespace(port=None, host=None, api_key=None, gpus=None, gpu=None)
+        with mock.patch("builtins.print"), mock.patch.object(self.M.S, "UI", None), \
+                mock.patch.dict(os.environ, {"MANTISSA_OPEN": "0", "MANTISSA_START_UNLOADED": "0"}):
+            return self.M.server_command(cfg, a)[0]
+
+    def test_inkling_starts_without_a_pack(self):
+        cmd = self.command(self.config())
+        self.assertEqual(cmd[cmd.index("--config") + 1], str(self.tmp / "mantissa-ik2.json"))
+        self.assertEqual(cmd[cmd.index("--port") + 1], "8095")
+
+    def test_its_model_file_missing_still_stops_it(self):
+        (self.tmp / "model.gguf").unlink()
+        with self.assertRaises(SystemExit), mock.patch("builtins.print"):
+            self.command(self.config())
+
+    def test_a_failed_start_tells_the_window(self):
+        note = self.tmp / "ready.json"
+        with mock.patch.dict(os.environ, {"MANTISSA_APP_READY": str(note)}), mock.patch("builtins.print"), \
+                mock.patch.object(self.M.S, "UI", None), self.assertRaises(SystemExit):
+            self.M.S.fail("mantissa-ik2.json: the model file is missing", "run it with --setup")
+        self.assertEqual(json.loads(note.read_text()), {"state": "failed", "why": "mantissa-ik2.json: the model file "
+                                                        "is missing", "hint": "run it with --setup"})
+
+
 class Package(unittest.TestCase):
     """What Mantissa.exe (packaging/windows/app) and the rest of the folder must agree on."""
 

@@ -1566,12 +1566,15 @@ def server_command(cfg_path: Path, a) -> tuple:
         cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     args = cfg.get("args") or []
     pack = Path(args[args.index("--pack") + 1]) if "--pack" in args[:-1] else None
-    for p, what in ((Path(cfg.get("exe", "")), "the engine"), (pack, "the pack"),
+    # (Qwen's engine reads a pack; Inkling's, mantissa-ik2.exe, the GGUF itself: --model, no pack)
+    gguf = next((Path(args[args.index(f) + 1]) for f in ("--model", "--gguf") if f in args[:-1]), None)
+    model = (pack, "the pack") if pack is not None or gguf is None else (gguf, "the model file")
+    for p, what in ((Path(cfg.get("exe", "")), "the engine"), model,
                     (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
     # a model file changed after its pack was built (pack_stale, #155): the pack's places in it are wrong
-    src = pack_source(pack)
+    src = pack_source(pack) if pack is not None else None
     if src is not None and all(s.exists() for s in shard_set(pack.parent / src)):
         why = pack_stale(pack, shard_set(pack.parent / src))
         if why is not None:

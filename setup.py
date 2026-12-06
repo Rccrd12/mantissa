@@ -73,7 +73,21 @@ def warn(msg):
 STOPPED = "Setup stopped. Fix the item above and run it again - everything already done is kept and skipped."
 
 
+def tell_app_window(msg, hint=None) -> None:
+    """Mantissa for Windows' window (packaging/windows/app: MANTISSA_APP_READY names its note) waits for a server that
+    will not come: it says why, and brings this console to the front."""
+    path = os.environ.get("MANTISSA_APP_READY")
+    if not path:
+        return
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"state": "failed", "why": str(msg), "hint": str(hint or "")}, f)
+    except OSError:
+        pass
+
+
 def fail(msg, hint=None, end=STOPPED):
+    tell_app_window(msg, hint)
     if UI is not None:
         UI.fail(msg, hint)             # shown until it is read; the setup ends there (the lines below follow it)
     say(f"\n  [X]  {msg}")
