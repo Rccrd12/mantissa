@@ -362,6 +362,15 @@ if(STRATA_ENABLE_CUDA)
     # the bound leaves room for a slower CPU under ctest -j)
     set_tests_properties(pf_wmma_parity PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
   endif()
+  # the VRAM experts with several tokens a group (a weight row read once for 2 or 4 of them) against each token in a
+  # group of its own, bit for bit, every expert format (GPU, synthetic, no model); skips with 77 without a GPU
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    add_executable(hit_multi_parity src/kernels/hit_multi_parity.cpp)
+    target_include_directories(hit_multi_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(hit_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME hit_multi_parity COMMAND hit_multi_parity)
+    set_tests_properties(hit_multi_parity PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+  endif()
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/ggml)
   target_include_directories(strata_kernels PRIVATE third_party/ggml)
   # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
