@@ -1218,6 +1218,40 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) {
 #endif
 }
 
+// The layer's blobs in one call (CUDA 12.8+): on WDDM each cudaMemcpyAsync is a trip through the driver, about 13 us,
+// on the thread that publishes the CPU's work.  MANTISSA_DMA_BATCH=0 keeps one call per blob; a refused batch does too,
+// from then on.
+bool Verifier::dma_batch(Verifier* v, uint8_t* stage, const uint8_t* const* src, int n, size_t bytes) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    static std::atomic<bool> on{[] { const char* e = std::getenv("MANTISSA_DMA_BATCH"); return e == nullptr || std::atoi(e) != 0; }()};
+    if (!on.load(std::memory_order_relaxed) || n > (int) kStagingBlobs) return false;
+    void* dst[kStagingBlobs];
+    size_t sizes[kStagingBlobs];
+    for (int i = 0; i < n; ++i) { dst[i] = stage + (size_t) i * bytes; sizes[i] = bytes; }
+    cudaMemcpyAttributes attr = {};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    attr.srcLocHint.type = cudaMemLocationTypeHost;
+    attr.dstLocHint.type = cudaMemLocationTypeDevice;
+    attr.dstLocHint.id = v->device_ < 0 ? 0 : v->device_;
+    attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+    size_t attr_idx = 0;
+#if CUDART_VERSION >= 13000
+    const cudaError_t e = cudaMemcpyBatchAsync(dst, (const void* const*) src, sizes, (size_t) n, &attr, &attr_idx, 1, v->copy_);
+#else
+    size_t fail = 0;
+    const cudaError_t e = cudaMemcpyBatchAsync(dst, (void**) src, sizes, (size_t) n, &attr, &attr_idx, 1, &fail, v->copy_);
+#endif
+    if (e == cudaSuccess) return true;
+    (void) cudaGetLastError();
+    on.store(false, std::memory_order_relaxed);
+    std::fprintf(stderr, "verify: batched DMA refused (%s), one copy per blob\n", cudaGetErrorString(e));
+    return false;
+#else
+    (void) v; (void) stage; (void) src; (void) n; (void) bytes;
+    return false;
+#endif
+}
+
 // Plan v0.3 P6: the PCIe share by DMA.  The copy engine moves the blobs while the CPU computes its own share and the
 // GPU its VRAM experts; a host function raises flag B when they have landed (the graph waits for it before the PCIe
 // groups).  Staging is split between the two token groups of a split window.
@@ -1226,7 +1260,8 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
     const uint32_t want = v->cur_layer_ + 1;
     if (n <= 0) { raise_flag(v->h_flagB_, want); return; }
     uint8_t* stage = (uint8_t*) v->sink_.staging;                  // this group's half in a split window
-    for (int i = 0; i < n; ++i) cudaMemcpyAsync(stage + (size_t) i * bytes, src[i], bytes, cudaMemcpyHostToDevice, v->copy_);
+    if (!dma_batch(v, stage, src, n, bytes))
+        for (int i = 0; i < n; ++i) cudaMemcpyAsync(stage + (size_t) i * bytes, src[i], bytes, cudaMemcpyHostToDevice, v->copy_);
     FlagSet& fs = v->flag_sets_[v->cur_layer_ % (sizeof v->flag_sets_ / sizeof v->flag_sets_[0])];
     fs.flag = v->h_flagB_;
     fs.value = want;

@@ -52,10 +52,12 @@ the three steps (an A/B arm), `MANTISSA_POOL_TASKS=k` sets the parts per thread 
 
 **The VRAM experts, a weight row once for several tokens.** In a decode window of several tokens an expert in VRAM is
 often routed by more than one of them (on JSON, windows of 8 tokens, most of them). Its gate/up and down rows are now
-read and decoded once for 4, then 2, of those tokens at a time instead of once per token; the sums are the same bits. On
-an RTX 5070 Laptop a window of 8 tokens costs about 3 to 4 ms less (60.6 against 63.6 ms with UD-IQ4_XS, 64.9 against
-68.8 with IQ3_XXS); windows of 1 to 4 tokens cost the same. `MANTISSA_HIT_MULTI=0` keeps one token at a time (an A/B
-arm).
+read and decoded once for 4, 3 or 2 of those tokens at a time instead of once per token: each block's weights decoded
+once and applied to every token's activations, the IQ3_XXS grid read from shared memory, and the groups of experts
+shared by at most 24 rows of thread blocks (`MANTISSA_HIT_GY=n` sets the 24, 0 for one row per group). The sums are the
+same bits. On an RTX 5070 Laptop (Qwen4 35B IQ3_XXS, JSON) the VRAM experts take 10.4 ms a window instead of 14.8; the
+tokens a second gain less (+1.6%), because the GPU then waits on the CPU's experts. `MANTISSA_HIT_MULTI=0` keeps one
+token at a time (an A/B arm).
 
 **The window's size after slow rounds.** DFlash 2's window takes the size that commits the most tokens a millisecond by
 each size's measured round time. A round's time moves with the experts it reads, not only with its size, so a few slow
@@ -63,6 +65,13 @@ rounds of 8 rows could price 8 rows out, and a size not chosen is not measured a
 stayed for 189 rounds where 8 commit 12% more a millisecond. A size not measured for 32 rounds is now tried again
 (while its drafts likely hold), its round replacing its old figure. `MANTISSA_WINDOW_RECHECK=n` sets the 32
 (0: 256, as before). `MANTISSA_WINDOW_TRACE=1` writes each window's choice to stderr (`WT` lines).
+
+**The PCIe share (with `--pcie-frac N`).** Of a layer's experts missing from VRAM, a share goes over PCIe only on a
+layer with 4 or more of them (as Basalt does; `MANTISSA_PCIE_MIN_MISS=n` sets the 4), the ones with the most rows first
+(`MANTISSA_PCIE_BY_ROWS=0`: in routing order). `MANTISSA_PCIE_MODE=dma` moves them with the copy engine (the layer's
+blobs in one call on CUDA 12.8 or newer, `MANTISSA_DMA_BATCH=0` one call each), `kernel` with a copy kernel;
+`MANTISSA_PCIE_FRAC=x` sets the share when the config does not. Off by default: on the laptop at 0.55 it gave JSON
++4.8% but conversation -6%.
 
 **The CPU's i-quant rows on AVX-VNNI.** On a CPU with AVX-VNNI (Intel Core 12th gen and Core Ultra, AMD Zen 5) the
 IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S and IQ4_XS expert rows add each token's products with one `vpdpwssd`, as the K-quant
