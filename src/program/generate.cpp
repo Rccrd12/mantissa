@@ -1687,6 +1687,11 @@ int main(int argc, char** argv) {
     // link (the copy kernel, since 0.1.14), so on a slower link it must shrink or the window waits for it.  The
     // real H2D bandwidth is probed once; from 20 GB/s up (x16 PCIe 4/5) the measured default stays.  The canonical
     // pack's 0.2 was never measured against the link, so it is left alone.  `--calibrate` measures it outright.
+    // MANTISSA_PCIE_MODE=dma|kernel|direct: --pcie-mode where the command line leaves it at auto (A/B runs)
+    if (const char* v = std::getenv("MANTISSA_PCIE_MODE"); v != nullptr && *v != '\0' && o.pcie_mode == "auto") {
+        o.pcie_mode = v;
+        std::fprintf(stderr, "mantissa generate: MANTISSA_PCIE_MODE: --pcie-mode %s\n", v);
+    }
     // MANTISSA_PCIE_FRAC=f: --pcie-frac f where the command line gives none (A/B runs of the share; tools/dflash2_bench.py --ab)
     if (const char* v = std::getenv("MANTISSA_PCIE_FRAC"); v != nullptr && *v != '\0' && o.pcie_frac < 0.0) {
         o.pcie_frac = std::clamp(std::atof(v), 0.0, 1.0);
