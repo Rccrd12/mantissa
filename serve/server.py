@@ -745,8 +745,8 @@ def cjk_token_ids(tok) -> list[int]:
     return out
 
 
-CJK_NOTE = ("Write without any Chinese, Japanese or Korean characters: they cannot be shown here. When the user writes "
-            "in one of those languages, answer in English.")
+CJK_NOTE = ("This chat cannot display Chinese, Japanese or Korean characters, so do not write any. If the user writes in "
+            "one of those languages, answer in English.")
 
 
 def with_cjk_note(messages: list) -> list:
