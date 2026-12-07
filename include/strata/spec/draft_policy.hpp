@@ -109,6 +109,10 @@ private:
     std::array<std::array<double, kMaxT + 1>, kBands> cost_{}, cost_n_{};   // round ms by band and window size
     std::array<std::array<double, kMaxT + 1>, kBands> last_{};              // the round each size was last measured
     std::array<std::array<bool, kMaxT + 1>, kBands> seeded_{};              // a figure copied from another band
+    static constexpr int kRing = 8;                                         // the robust figure's last rounds
+    std::array<std::array<std::array<double, kRing>, kMaxT + 1>, kBands> ring_{};
+    std::array<std::array<int, kMaxT + 1>, kBands> ring_n_{};               // rounds in it (at most kRing)
+    std::array<std::array<int, kMaxT + 1>, kBands> ring_at_{};              // where the next one goes
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kBuckets> win_{};                   // lookup windows, decayed (trust())

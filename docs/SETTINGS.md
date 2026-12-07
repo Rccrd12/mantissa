@@ -67,11 +67,11 @@ each size's measured round time. A round's time moves with the experts it reads,
 rounds of 8 rows could price 8 rows out, and a size not chosen is not measured again: on JSON with UD-IQ4_XS, 7 rows
 stayed for 189 rounds where 8 commit 12% more a millisecond. A size not measured for 32 rounds is now tried again
 (while its drafts likely hold), its round replacing its old figure. `MANTISSA_WINDOW_RECHECK=n` sets the 32
-(0: 256, as before). A size's first rounds (three, after a start or a recheck) count by the cheapest of them, and the
-round that captures a size's graph does not count: on JSON with IQ3_XXS, 8 rows' capture (283 ms) and a cold round
-(305 ms) kept 5 and 6 rows for 37 rounds where 8 cost 52 ms a round. A size priced too low is chosen and its own
-rounds correct it; one priced too high would not be (`MANTISSA_WINDOW_ROBUST=0`: the rounds averaged and the capture
-counted, as before). `MANTISSA_WINDOW_TRACE=1` writes each window's choice to stderr (`WT` lines).
+(0: 256, as before). Each size's figure is the lower median of its last 8 rounds, and the round that captures a
+size's graph does not count: a round's time has a long tail that does not depend on its size (JSON, IQ3_XXS: 8 rows
+52 ms at the median, 113 at p90), and a running mean carried the stalls into the figure of the size chosen most while
+a size probed a few times kept its quiet rounds; 8 rows' capture (283 ms) and a cold round (305) kept 5 and 6 rows for
+37 rounds (`MANTISSA_WINDOW_ROBUST=0`: the running mean, the capture counted, as before). `MANTISSA_WINDOW_TRACE=1` writes each window's choice to stderr (`WT` lines).
 
 **The PCIe share (with `--pcie-frac N`).** Of a layer's experts missing from VRAM, a share goes over PCIe only on a
 layer with 4 or more of them (as Basalt does; `MANTISSA_PCIE_MIN_MISS=n` sets the 4), the ones with the most rows first

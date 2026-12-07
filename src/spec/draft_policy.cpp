@@ -288,18 +288,34 @@ void DraftPolicy::observe_cost(int rows, double ms, bool cold) {
     const double cap = sample_cap(rows), w = ms > cap ? kOutlierW : 1.0;
     ms = std::min(ms, cap);
     // A size tried again after a stretch without: this round, not the old figure (a figure kept only when cheaper
-    // locked 7 rows in again on the laptop: 8 rows' cost stayed 9 ms above 7's), as a first probe.  Its probe rounds
-    // (the first kProbes) count by the cheapest of them, so a stall or a cold round among them cannot price the size
-    // out until the next recheck (laptop, JSON, IQ3_XXS: 8 rows' first rounds 283 and 305 ms, then 52 a round, kept 5
-    // and 6 rows for 37 rounds; with a PCIe share 8 rows at 88.9 kept 7 for 172).  Once the size is chosen its own
-    // rounds move the figure (the running mean): an optimistic figure is corrected by measuring it, a pessimistic one
-    // never is.  MANTISSA_WINDOW_ROBUST=0: the probe rounds averaged (the behaviour before).
-    if (due(rows)) {
+    // locked 7 rows in again on the laptop: 8 rows' cost stayed 9 ms above 7's), as a first probe.
+    //
+    // MANTISSA_WINDOW_ROBUST (the default): every size's figure is the lower median of its last kRing rounds, and a
+    // round that captured the size's graph is not one of them.  A round's time has a long tail that does not depend on
+    // its size (laptop, JSON, IQ3_XXS: 8 rows 52 ms at the median, 113 at p90, single rounds of 200-1000 ms): a
+    // running mean carries a stall into the figure of the size chosen most, while a size probed a few times keeps
+    // its quiet rounds, so the whole block lost to 6 and 7 rows it beats (8 rows' capture, 283 ms, and a cold round,
+    // 305, kept 5 and 6 rows for 37 rounds; a mean of 71 ms against 52 kept 7 rows in 146 rounds of 1000).  The same
+    // median for every size compares them alike.  =0: the running mean, the capture counted (the behaviour before).
+    if (robust()) {
+        auto& rg = ring_[(size_t) band_][rows];
+        int& rn = ring_n_[(size_t) band_][rows];
+        int& ra = ring_at_[(size_t) band_][rows];
+        if (due(rows) || seeded_[(size_t) band_][rows]) {   // (a recheck, or a figure from another band: from scratch)
+            rn = ra = 0;
+            cn = 0.0;
+        }
+        rg[(size_t) ra] = ms;
+        ra = (ra + 1) % kRing;
+        rn = std::min(rn + 1, kRing);
+        double v[kRing];
+        std::copy(rg.begin(), rg.begin() + rn, v);
+        std::sort(v, v + rn);
+        c = v[(rn - 1) / 2];
+        cn += w;
+    } else if (due(rows)) {
         c = ms;
         cn = 1.0;
-    } else if (cn > 0 && cn < kProbes && robust() && !seeded_[(size_t) band_][rows]) {
-        c = std::min(c, ms);   // (not below a figure copied from another band: this band's own rounds average with it)
-        cn += w;
     } else {
         const double a = w * std::max(kCostAlpha, 1.0 / (cn + w));   // (a running mean over the first rounds)
         c = cn > 0 ? (1.0 - a) * c + a * ms : ms;

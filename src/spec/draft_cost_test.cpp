@@ -260,6 +260,25 @@ int main() {
             }
             check(eights == 25, "a cold first round of the whole block: it wins once a probe measures it");
         }
+        {   // the laptop's rounds (JSON, IQ3_XXS, wr3): a long tail that does not depend on the size (8 rows 52 ms at the
+            // median, 113 at p90), 6 and 7 rows a little cheaper than 8; the whole block pays and must stay chosen
+            DraftPolicy k(16);
+            const std::vector<float> c94(7, 0.94f);
+            double q94[7];
+            k.chain(c94.data(), 7, q94);
+            std::mt19937 rng(11);
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            const auto real = [](int r) { return 46.0 + 0.75 * r; };   // 6 rows 50.5, 7 rows 51.25, 8 rows 52
+            int eights = 0, n = 0;
+            for (int i = 0; i < 1000; ++i) {
+                const int w = k.window(q94, 7, 16);
+                double ms = real(w) * (0.92 + 0.16 * u01(rng));
+                if (u01(rng) < 0.12) ms *= 1.5 + 2.5 * u01(rng);   // a stall: 1.5-4x, one round in eight
+                k.observe_cost(w, ms);
+                if (i >= 100) { eights += w == 8; ++n; }
+            }
+            check(eights > 0.9 * n, "stalls of any size: the whole block that pays stays chosen");
+        }
         const std::vector<float> c60(5, 0.6f);
         double q60[5];
         p.chain(c60.data(), 5, q60);
