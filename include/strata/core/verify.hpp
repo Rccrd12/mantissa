@@ -72,8 +72,14 @@ public:
     /// parameters would otherwise be baked forever - so this can change between requests freely.
     void set_sampling(const strata::kernels::SamplerParams& sp) {
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
+        sampling_.logit_bias = bias_on_ ? bias_ : nullptr;   // (the bias is set_bias's)
         if (next_) next_->set_sampling(sp);
     }
+    /// A request's logit_bias for the head's picks: n_vocab floats from the host (-inf bans a token), or nullptr for
+    /// none (zeros: every pick as without it).  The recorded greedy pick reads this buffer - its pointer is in the
+    /// captured graph, its contents are the request's - so a greedy request with a bias costs no sampling again after
+    /// the replay; a sampled or penalized one gets it in run()'s sampling.  Between windows only.
+    bool set_bias(const float* host, std::string& err);
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -266,6 +272,8 @@ private:
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
+    float* bias_ = nullptr;              ///< n_vocab: set_bias's (zeros when off), read by the recorded greedy pick
+    bool bias_on_ = false;
     uint16_t* sh_bf16_ = nullptr;
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
