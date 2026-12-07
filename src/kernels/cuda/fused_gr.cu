@@ -567,6 +567,115 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     }
 }
 
+// The T sums of a warp at once: v[k] is this lane's part of token k (0 for k >= T).  The xor tree of `warp_sum`, the
+// same pairs at the same levels (a lane and its partner add the same two numbers, and a + b is b + a), but at each of
+// the first three levels a lane passes on the half of its tokens its partner keeps: 4 + 2 + 1 + 1 + 1 shuffles for 8
+// sums instead of 8 x 5.  Token (lane >> 2) & 7's sum ends in this lane.
+static_assert(kFusedGrMaxT == 8, "warp_sum8: a window of at most 8 tokens");
+__device__ __forceinline__ float warp_sum8(const float* v, int lane) {
+    const bool b4 = lane & 16, b3 = lane & 8, b2 = lane & 4;
+    float u[4], w[2];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float keep = b4 ? v[i + 4] : v[i], send = b4 ? v[i] : v[i + 4];
+        u[i] = keep + __shfl_xor_sync(0xffffffffu, send, 16);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float keep = b3 ? u[i + 2] : u[i], send = b3 ? u[i] : u[i + 2];
+        w[i] = keep + __shfl_xor_sync(0xffffffffu, send, 8);
+    }
+    float x = (b2 ? w[1] : w[0]) + __shfl_xor_sync(0xffffffffu, b2 ? w[0] : w[1], 4);
+    x += __shfl_xor_sync(0xffffffffu, x, 2);
+    x += __shfl_xor_sync(0xffffffffu, x, 1);
+    return x;
+}
+
+// `gr_up_multi_kernel` with the window's activations in registers: a lane's chunk of lo is the same for every row,
+// so each lane loads its 8 values of each token once (64 registers) instead of once a row from shared memory, and the
+// 8 sums go through `warp_sum8`.  4 warps a block and 16 rows a warp keep the 128 blocks in one wave at 4 blocks an
+// SM.  The same chunk order, the same dots and the same tree, so the same bits.  MANTISSA_HC_UP_REG=0: the other one.
+constexpr int UPR_THREADS = 128;
+constexpr int UPR_WARPS = UPR_THREADS / 32;
+template <int N, int LR, class P>
+__global__ void __launch_bounds__(UPR_THREADS, 4) gr_up_reg_kernel(GrMulti m) {
+    STRATA_PDL_ENTRY();
+    __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
+    __shared__ float g[kFusedGrMaxT][HC][UPM_COLS];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int T = m.T;
+    const int d0 = blockIdx.x * UPM_COLS;
+    for (int i = t; i < T * LR; i += UPR_THREADS) {
+        const int k = i / LR, e = i % LR;
+        lo[k][((e >> 2) & 1) * (LR / 2) + (e >> 3) * 4 + (e & 3)] = m.a[k].lo[e];
+    }
+    __syncthreads();
+    float4 xl[kFusedGrMaxT], xh[kFusedGrMaxT];
+#pragma unroll
+    for (int k = 0; k < kFusedGrMaxT; ++k) {
+        const float4* l4 = reinterpret_cast<const float4*>(lo[k]);
+        xl[k] = k < T ? l4[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        xh[k] = k < T ? l4[LR / 8 + lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    const bool two = lane < LR / 8 - 32;
+    for (int r = warp; r < HC * UPM_COLS; r += UPR_WARPS) {
+        const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+        const uint16_t* wr = m.a[0].w_up + (size_t) i * P::row_u16(LR);
+        const typename P::C wa = P::load(wr, lane);
+        const typename P::C wb = two ? P::load(wr, 32 + lane) : P::zero();
+        float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
+        bool apply = false;
+        if (lane < T) {
+            const FusedGrArgs& a = m.a[lane];
+            rv = a.R[i];
+            wn = a.w_norm[i];
+            rsc = a.rs[c];
+            apply = a.apply;
+            if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
+        }
+        float fa[8];
+        P::expand(wa, fa);
+        const float sa = P::scale(wa);
+        float v[kFusedGrMaxT];
+#pragma unroll
+        for (int k = 0; k < kFusedGrMaxT; ++k) v[k] = k < T ? dot_f<P>(fa, sa, xl[k], xh[k]) : 0.0f;
+        if (LR / 8 > 32 && two) {
+            float fb[8];
+            P::expand(wb, fb);
+            const float sb = P::scale(wb);
+#pragma unroll
+            for (int k = 0; k < kFusedGrMaxT; ++k) {
+                if (k >= T) continue;
+                const float4* l4 = reinterpret_cast<const float4*>(lo[k]);
+                v[k] += dot_f<P>(fb, sb, l4[32 + lane], l4[LR / 8 + 32 + lane]);
+            }
+        }
+        const float red = warp_sum8(v, lane);
+        const float mine = __shfl_sync(0xffffffffu, red, (lane & 7) << 2);
+        if (lane < T) {
+            if (apply) {
+                rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
+                m.a[lane].R_out[i] = rv;
+            }
+            const float x = rv * wn * rsc;
+            g[lane][c][dd] = x * sigmoidf_(mine);
+        }
+    }
+    __syncthreads();
+    for (int i = t; i < T * UPM_COLS; i += UPR_THREADS) {
+        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) s += g[k][c][col];
+        m.a[k].mixed[d0 + col] = s / (float) HC;
+    }
+}
+
+inline bool up_reg() {
+    static const bool on = [] { const char* e = std::getenv("MANTISSA_HC_UP_REG"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
 template <int N, int LR, class P>
 void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                      unsigned long long* stamp_buf, int stamp_i0) {
@@ -627,7 +736,8 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
         }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
-    strata::kernels::pdl::launch(gr_up_multi_kernel<N, LR, P>, UPM_BLOCKS_OF<N>, THREADS, 0, st, m);
+    if (up_reg()) strata::kernels::pdl::launch(gr_up_reg_kernel<N, LR, P>, UPM_BLOCKS_OF<N>, UPR_THREADS, 0, st, m);
+    else strata::kernels::pdl::launch(gr_up_multi_kernel<N, LR, P>, UPM_BLOCKS_OF<N>, THREADS, 0, st, m);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));
