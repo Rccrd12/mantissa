@@ -222,7 +222,6 @@ struct GrMulti {
     FusedGrArgs a[kFusedGrMaxT];
     float* xn;
     int T;
-    int down_tok;    // gr_down_db_kernel: tokens a block (blockIdx.y picks the group); kFusedGrMaxT = one group
 };
 
 // Step 1 of `gr_down_kernel`, one block per token, same threads and reduction order: rs[t] and xn[t] to global.
@@ -414,10 +413,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_db_kernel(GrMulti m) {
     static_assert(D % DB_TILE == 0, "fused_gr: the double-buffered tile must divide 4 * n_embd");
     extern __shared__ __align__(16) float tile[];   // [2][T][DB_TILE]
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    // this block's tokens: k0 .. k0 + T - 1.  A token's sums are its own (its chunks in the same order whatever block
-    // reads them), so splitting the window over more blocks changes no bit, only how many SMs do the work.
-    const int k0 = blockIdx.y * m.down_tok;
-    const int T = m.T - k0 < m.down_tok ? m.T - k0 : m.down_tok;
+    const int T = m.T;
     const bool inject_block = blockIdx.x == DOWN_BLOCKS;
     const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
     const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC));
@@ -428,7 +424,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_db_kernel(GrMulti m) {
         for (int i = t; i < T * (DB_TILE / 4); i += THREADS) {
             const int k = i / (DB_TILE / 4), off = i - k * (DB_TILE / 4);
             // float4 `off` is half (off & 1) of chunk off / 2: halves 0 first, then halves 1 (see `dot_f`)
-            cp16(dst + k * DB_TILE + (off & 1) * (DB_TILE / 2) + (off >> 1) * 4, m.xn + (size_t) (k0 + k) * D + base + off * 4);
+            cp16(dst + k * DB_TILE + (off & 1) * (DB_TILE / 2) + (off >> 1) * 4, m.xn + (size_t) k * D + base + off * 4);
         }
         cp_commit();
     };
@@ -474,24 +470,14 @@ __global__ void __launch_bounds__(THREADS) gr_down_db_kernel(GrMulti m) {
     for (int k = 0; k < kFusedGrMaxT; ++k) {
         if (k >= T || lane != k) continue;
         if (inject_block) {
-            m.a[k0 + k].inject_out[row] = s[k];
+            m.a[k].inject_out[row] = s[k];
         } else {
             const float x = s[k] / (float) HC;
-            m.a[k0 + k].lo[row] = x / (1.0f + __expf(-x));
+            m.a[k].lo[row] = x / (1.0f + __expf(-x));
         }
     }
 }
 
-// MANTISSA_HC_DOWN_TOK=n: gr_down_db_kernel takes n tokens a block (1..8; 8 = the whole window in 33 blocks, which
-// leaves most of the laptop's SMs a block of 2 warps a scheduler)
-inline int down_tok() {
-    static const int n = [] {
-        const char* e = std::getenv("MANTISSA_HC_DOWN_TOK");
-        const int v = e ? std::atoi(e) : kFusedGrMaxT;
-        return v < 1 ? 1 : (v > kFusedGrMaxT ? kFusedGrMaxT : v);
-    }();
-    return n;
-}
 // MANTISSA_HC_DOWN_DB=0: the down step's tiles one at a time again (A/B runs)
 inline bool down_db() {
     static const bool on = [] { const char* e = std::getenv("MANTISSA_HC_DOWN_DB"); return !(e && e[0] == '0'); }();
@@ -684,7 +670,6 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
     cudaStream_t st = (cudaStream_t) stream;
     m.xn = xn_scratch;
     m.T = n_tok;
-    m.down_tok = down_tok();
     if constexpr (N % (THREADS * 4) == 0) {
         if (norm_split()) strata::kernels::pdl::launch(gr_norm_split_kernel<N>, n_tok * HC, THREADS, 0, st, m);
         else strata::kernels::pdl::launch(gr_norm_multi_kernel<N>, n_tok, THREADS, 0, st, m);
@@ -720,9 +705,7 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
     const int chunk_tok = (dev >= 0 && dev < 64 && chunk[dev]) ? chunk[dev] : kFusedGrMaxT;
     static_assert(2 * DB_TILE == TILE_OF<2048>, "the double-buffered tiles take the old tile's bytes");
     if (chunk_tok >= n_tok && D_OF<N> % DB_TILE == 0 && 2 * DB_TILE <= TILE_OF<N> && down_db()) {
-        const int tb = m.down_tok < n_tok ? m.down_tok : n_tok;
-        strata::kernels::pdl::launch(gr_down_db_kernel<N, LR, P>, dim3(DOWN_BLOCKS_OF<LR> + 1, (n_tok + tb - 1) / tb), THREADS,
-                                     (size_t) tb * 2 * DB_TILE * sizeof(float), st, m);
+        strata::kernels::pdl::launch(gr_down_db_kernel<N, LR, P>, DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) n_tok * 2 * DB_TILE * sizeof(float), st, m);
     } else if (chunk_tok >= n_tok) {
         strata::kernels::pdl::launch(gr_down_multi_kernel<N, LR, P>, DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) n_tok * TILE_OF<N> * sizeof(float), st, m);
     } else {
