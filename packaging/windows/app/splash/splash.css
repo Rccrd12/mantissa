@@ -15,7 +15,7 @@ body.failed #status { color: #fda4af; }
 #tail { text-align: left; margin: 1.2rem 0 0; max-height: 40vh; overflow: auto; background: #212226; border-radius: 12px;
         padding: 12px 14px; font: 12px/1.5 "Cascadia Code", Consolas, monospace; color: #c3c5cc; white-space: pre-wrap;
         overflow-wrap: anywhere; user-select: text; cursor: text; }
-#actions { display: flex; gap: 8px; justify-content: center; margin-top: 1rem; }
+#actions, #busy { display: flex; gap: 8px; justify-content: center; margin-top: 1rem; }
 .btn { display: inline-flex; align-items: center; height: 36px; padding: 0 16px; border-radius: 8px; border: 1px solid #3a3c42;
        background: #26272b; color: #ececee; font-weight: 600; font-size: 14px; text-decoration: none; }
 .btn:hover { background: #2c2d32; border-color: #4d4f56; }

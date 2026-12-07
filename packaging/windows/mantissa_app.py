@@ -33,6 +33,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LOCK = HERE / "mantissa-app.lock"
+HOLDER = HERE / ".mantissa-app.pid"    # (who holds it: Mantissa.exe offers to end it - "Close the other Mantissa")
 DEFAULT_PORT = 8080
 UPDATE_EXIT = 75                    # mantissa.py's exit after the dashboard's update (serve/update.py); Mantissa.exe's too
 BUSY_EXIT = 78                      # (for Mantissa.exe) another Mantissa holds this folder (not 76: RESTART_EXIT)
@@ -103,6 +104,10 @@ def take_lock():
     except OSError:
         f.close()
         return None
+    try:
+        HOLDER.write_text(str(os.getpid()), encoding="ascii")
+    except OSError:
+        pass
     return f
 
 
