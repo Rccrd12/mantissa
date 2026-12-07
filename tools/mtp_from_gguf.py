@@ -144,6 +144,7 @@ def main() -> int:
     # ---- the experts: per expert, so the whole block never sits in RAM as float32
     gate_t, up_t, down_t = (tens[f"blk.{b}.ffn_{k}_exps.weight"] for k in ("gate", "up", "down"))
     raw = [np.asarray(t.data) for t in (gate_t, up_t, down_t)]
+    said = time.time()
     with open(out / "experts.bin.tmp", "wb") as f:
         for e in range(ne_):
             g = dequantize(raw[0][e], gate_t.tensor_type).reshape(ff_, h_)
@@ -152,8 +153,9 @@ def main() -> int:
             gu = q2_0(np.concatenate([g, u], axis=0)).reshape(2 * ff_, h_ // 64 * 18)
             dn = q2_0(d).reshape(h_, ff_ // 64 * 18)
             f.write(blob_of(gu, dn, h_, ff_))
-            if (e + 1) % 128 == 0:
-                print(f"  experts {e + 1}/{ne_} ({time.time() - t0:.0f} s)", flush=True)
+            if e + 1 == ne_ or time.time() - said >= 2:  # ("[done/total] ": the setup's window draws its bar from it)
+                said = time.time()
+                print(f"[{e + 1}/{ne_}] the MTP drafter's experts ({said - t0:.0f} s)", flush=True)
     (out / "experts.bin.tmp").replace(out / "experts.bin")
     # ---- the rest, by the drafter's names
     eh = f32("nextn.eh_proj.weight")                     # (H, 2H): rows out, columns in

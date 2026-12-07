@@ -23,6 +23,12 @@ folder are now in the window: Settings › About › This PC, **Set up again** (
 window: this PC checked again, the model and its context chosen again) and **Open folder**. Uninstall from Windows'
 Settings › Apps; the speed test and the PC check alone stay as `START-MANTISSA.bat --bench` and `--check`.
 
+**The setup shows how far each part has come.** Every long part of the setup has its bar with a percentage, in
+the window and in the terminal: the download, the model found on the PC being checked (by its bytes), the search on
+the drives (against the 5 minutes it may take at most), a copy from another drive, the pack's tensors, the MTP
+drafter's experts, the sha256 check after a download, and the drafter's measuring (the model loading, the warm-up and
+each answer, with each drafter).
+
 **Inkling 2 Mini in Mantissa for Windows.** The setup asks which model first: Qwen4-35B-A3B (recommended) or Inkling 2
 Mini, whose engine (`mantissa-ik2.exe`, from the RTX 30 series on) now comes with Mantissa-Setup.exe. Inkling's setup
 is shorter: the context (up to 1M on any card; past what the GPU holds, about 128K under 24 GB and 336K on one, the

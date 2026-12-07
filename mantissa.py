@@ -1032,15 +1032,45 @@ def file_incomplete(m: dict, path: Path):
     return None if have == want else f"{have:,} of {want:,} bytes"
 
 
-def sha256_ok(path: Path, want) -> bool:
+def sha256_ok(path: Path, want, tick=None) -> bool:
     """`want`: the published sha256, or a list of them - a file published again with only its header changed (v1.0.28:
-    the architecture spelled as llama.cpp spells it) keeps the earlier download valid."""
+    the architecture spelled as llama.cpp spells it) keeps the earlier download valid.  tick(bytes): as it reads."""
     import hashlib
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for b in iter(lambda: f.read(64 << 20), b""):
             h.update(b)
+            if tick:
+                tick(len(b))
     return h.hexdigest() in [w.lower() for w in ([want] if isinstance(want, str) else want)]
+
+
+def bytes_bar(shown: str, size: int):
+    """tick(n): n more bytes of `size` read, written or copied - the setup's bar ("<shown>: 12.3 / 27.1 GB", its share
+    in front), now and then; tick(None) ends it."""
+    done, last = [0], [0.0]
+
+    def tick(n) -> None:
+        if n is None:
+            S.progress(None)
+            return
+        done[0] += n
+        if time.monotonic() - last[0] >= 0.5 or done[0] >= size:
+            last[0] = time.monotonic()
+            share = "" if in_window() else f" ({100 * done[0] // max(1, size)}%)"
+            S.progress(f"{shown}: {done[0] / 1e9:.1f} / {size / 1e9:.1f} GB{share}", min(1.0, done[0] / max(1, size)))
+    return tick
+
+
+def drive_search():
+    """looking(folders, where) for MI.search: the folders read so far, with the share of the longest the search may
+    take (MI.SCAN_BUDGET: it ends sooner once it finds the files) as its bar."""
+    t0 = time.monotonic()
+
+    def looking(folders: int, where: Path) -> None:
+        S.progress(f"looking on the drives: {folders:,} folders, {MI.SCAN_BUDGET / 60:.0f} min at most "
+                   f"({str(where)[:60]})", min(0.99, (time.monotonic() - t0) / MI.SCAN_BUDGET))
+    return looking
 
 
 VERIFIED = ".mantissa-verified.json"                   # in a model folder: the files whose sha256 matched, by size and time
@@ -1055,8 +1085,12 @@ def sha256_checked(path: Path, want) -> bool:
     if seen.get("size") == st.st_size and seen.get("mtime_ns") == st.st_mtime_ns:
         return True
     say(f"  checking {path.name}'s sha256 ...")
-    if not sha256_ok(path, want):
-        return False
+    tick = bytes_bar(f"checking {path.name}", st.st_size)
+    try:
+        if not sha256_ok(path, want, tick):
+            return False
+    finally:
+        tick(None)
     book[path.name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
     try:
         (path.parent / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
@@ -2386,7 +2420,11 @@ def inkling_place(a, src: Path | None, gguf: Path) -> bool:
         if done is None and ask(f"  {INKLING_FILE} is in {src.parent}, on another drive: copy it "
                                 f"({size / 1e9:.1f} GB, faster than the download; the original stays)? (y/n)",
                                 ["y", "n"], "y", a.yes) == "y":
-            done = MI.link_or_copy(src, gguf, size, True)
+            tick = bytes_bar(f"copying {INKLING_FILE}", size)
+            try:
+                done = MI.link_or_copy(src, gguf, size, True, tick)
+            finally:
+                tick(None)
         if done is not None:
             ok(f"{INKLING_FILE}: found in {src.parent} - {done}, not downloaded")
     return inkling_whole(gguf)
@@ -2402,11 +2440,9 @@ def inkling_model_step(a, d: Path) -> Path | None:
         if src is None:
             say("  Looking for the model on this PC ...")
 
-            def looking(folders: int, where: Path):
-                S.progress(f"looking on the drives: {folders:,} folders ({str(where)[:60]})")
             found, _other = MI.search([{"key": INKLING_FILE, "names": [INKLING_FILE], "size": None}],
                                       lambda _, path: None if inkling_whole(path) else "not whole, or not Inkling 2 Mini",
-                                      progress=looking, exclude=[gguf])
+                                      progress=drive_search(), exclude=[gguf])
 
             S.progress(None)
             src = found.get(INKLING_FILE)
@@ -2648,11 +2684,9 @@ def models_on_pc(a, models: Path, keys: list, inkling: bool, roots: list | None 
         except OSError as e:
             return str(e)
 
-    def looking(folders: int, here: Path):
-        S.progress(f"looking on the drives: {folders:,} folders ({str(here)[:60]})")
     if roots is None:
         say("  Looking for models on this PC ...")
-    found, _ = MI.search(wanted, verify, roots=roots, progress=looking, away=None if roots is None else ())
+    found, _ = MI.search(wanted, verify, roots=roots, progress=drive_search(), away=None if roots is None else ())
     S.progress(None)
     for key in left:
         files = [k for k in sizes if k.startswith(key + "|")]
@@ -2687,20 +2721,16 @@ def find_on_pc(a, wanted: list) -> None:
             return str(e)
         if size != w["size"]:
             return f"{size:,} bytes, the published file has {w['size']:,}"
-        shown = f"checking {path.name} in {path.parent} ({size / 1e9:.1f} GB)"
-        read = [0]
-
-        def tick(n):
-            read[0] += n
-            S.progress(f"{shown}: {100 * read[0] // size}%", read[0] / size)
-        digest = MI.sha256_of(path, tick)
-        S.progress(None)
+        tick = bytes_bar(f"checking {path.name} in {str(path.parent)[:60]}", size)
+        try:
+            digest = MI.sha256_of(path, tick)
+        finally:
+            tick(None)
         want = w["sha"]
         return None if digest in [x.lower() for x in ([want] if isinstance(want, str) else want)] else \
             "another version of it (its sha256 is not the published one)"
 
-    def looking(folders: int, where: Path):
-        S.progress(f"looking on the drives: {folders:,} folders ({str(where)[:60]})")
+    looking = drive_search()
     if in_window():
         say("  Looking for the model on this PC ...")
     else:
@@ -2720,7 +2750,11 @@ def find_on_pc(a, wanted: list) -> None:
                 (" (Windows: that needs Developer Mode)" if WIN else "") + ".")
             if ask(f"  Copy it ({w['size'] / 1e9:.1f} GB, faster than the download; the original stays)? (y/n)",
                    ["y", "n"], "y", a.yes) == "y":
-                done = MI.link_or_copy(src, w["dest"], w["size"], True)
+                tick = bytes_bar(f"copying {src.name}", w["size"])
+                try:
+                    done = MI.link_or_copy(src, w["dest"], w["size"], True, tick)
+                finally:
+                    tick(None)
         if done is None:
             continue
         MI.record(w["dest"])
@@ -2962,11 +2996,23 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     return cfg_path
 
 
+def phases(total: int, label):
+    """now(what): the measuring's next part begins - the setup's bar: label(what), the parts done of `total`."""
+    done = [0]
+
+    def now(what: str) -> None:
+        S.progress(label(what), min(1.0, done[0] / total))
+        done[0] += 1
+    return now
+
+
 def qwen_decode_rate(cfg: dict, ids: list, extra: list, log, more: tuple = (), n_new: int = 192,
-                     warm: int = 32) -> float | None:
+                     warm: int = 32, now=None) -> float | None:
     """The config's engine through its server protocol, as the dashboard runs it (a layer split over several GPUs
     works only there): a warm-up answer (`warm` tokens), then `ids` (and each prompt of `more`, the same load) answered
-    greedily, `n_new` tokens each - its decode rate over them all, or None."""
+    greedily, `n_new` tokens each - its decode rate over them all, or None.  now(what): each of its 2 + 1 + len(more)
+    parts as it begins (phases)."""
+    now = now or (lambda what: None)
     sys.path.insert(0, str(ROOT))
     import serve.server as SV
     try:
@@ -2985,13 +3031,18 @@ def qwen_decode_rate(cfg: dict, ids: list, extra: list, log, more: tuple = (), n
         return ["EOF"]
 
     try:
+        now("loading the model")
         for line in p.stdout:
             if line.startswith("READY"):
                 break
         else:
             return None
+        now("a warm-up answer")
         gen(warm, ids)                                   # (warm-up: the first answer after a start is slower)
-        done = [gen(n_new, prompt) for prompt in (ids, *more)]
+        done = []
+        for i, prompt in enumerate((ids, *more)):
+            now(f"answer {i + 1} of {1 + len(more)}")
+            done.append(gen(n_new, prompt))
         p.stdin.write("QUIT\n")
         p.stdin.flush()
         p.wait(timeout=120)
@@ -3027,10 +3078,17 @@ def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
     say()
     say("  Three answers written with each drafter on this PC, the model loaded twice.")
     say("  Measuring the speed on this PC (a few minutes) ...")
+    which = [0]
+    now = phases(2 * (2 + len(prompts)),
+                 lambda what: f"{('with DFlash 2', 'with the MTP drafter')[which[0]]}: {what}")
     with open(ROOT / "mantissa-dflash2-calibration.log", "w", encoding="utf-8") as log:
-        df = qwen_decode_rate(dict(cfg, args=args), prompts[0], [], log, tuple(prompts[1:]), 256, 96)
-        mtp = qwen_decode_rate(dict(cfg, args=without_dflash2(list(args))), prompts[0], [], log, tuple(prompts[1:]),
-                               256, 96)
+        try:
+            df = qwen_decode_rate(dict(cfg, args=args), prompts[0], [], log, tuple(prompts[1:]), 256, 96, now)
+            which[0] = 1
+            mtp = qwen_decode_rate(dict(cfg, args=without_dflash2(list(args))), prompts[0], [], log,
+                                   tuple(prompts[1:]), 256, 96, now)
+        finally:
+            S.progress(None)
     if df is None or mtp is None:
         warn("the DFlash 2 drafter could not be measured (mantissa-dflash2-calibration.log says why): the config "
              "keeps it")
@@ -3079,9 +3137,15 @@ def qwen_draft_calibration(cfg_path: Path) -> bool | None:
     say()
     say("  One answer written with and without the MTP drafter on this PC, the model loaded twice.")
     say("  Measuring the speed on this PC (a few minutes) ...")
+    which = [0]
+    now = phases(2 * 3, lambda what: f"{('without drafting', 'with the MTP drafter')[which[0]]}: {what}")
     with open(ROOT / "mantissa-mtp-calibration.log", "w", encoding="utf-8") as log:
-        off = qwen_decode_rate(dict(cfg, args=args), ids, ["--mtp-max-t", "1"], log)
-        on = qwen_decode_rate(dict(cfg, args=args), ids, [], log)
+        try:
+            off = qwen_decode_rate(dict(cfg, args=args), ids, ["--mtp-max-t", "1"], log, now=now)
+            which[0] = 1
+            on = qwen_decode_rate(dict(cfg, args=args), ids, [], log, now=now)
+        finally:
+            S.progress(None)
     if off is None or on is None:
         warn("the drafter could not be measured (mantissa-mtp-calibration.log says why): decoding without it")
         return None

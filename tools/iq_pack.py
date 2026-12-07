@@ -35,6 +35,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import time
 
 import numpy as np
 
@@ -156,6 +157,19 @@ def tensor_bytes(mm, g, t) -> np.ndarray:
     return mm[g.data_start + t.offset: g.data_start + t.offset + n]
 
 
+def ticker(total: int, what: str, every: float = 2.0):
+    """tick(done): a "[done/total] what" line now and then (every `every` seconds, and the last) - the setup's window
+    and terminal draw a bar with its percentage from it (setup_web's and setup_tui's NINJA)."""
+    last = [None]
+
+    def tick(done: int) -> None:
+        now = time.monotonic()
+        if done >= total or last[0] is None or now - last[0] >= every:
+            last[0] = now
+            print(f"[{done}/{total}] {what}", flush=True)
+    return tick
+
+
 def is_expert(name: str) -> bool:
     return name.startswith("blk.") and name.endswith(("_exps.weight",))
 
@@ -175,10 +189,14 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False, arch: st
     rows, at = [], 0
     served = 0
     converted = []
+    todo = sum(not (is_expert(t.name) or t.name in NOT_IN_PACK) for _, t, _, _ in model.where.values())
+    tick, done = ticker(todo, "tensors of the pack"), 0
     with open(out / "dense.bin", "wb") as fo:
         for name, (g, t, mm, _) in model.where.items():
             if is_expert(t.name) or t.name in NOT_IN_PACK:
                 continue
+            done += 1
+            tick(done)
             if block_count is not None and name.startswith("blk."):
                 il = name.split(".")[1]
                 if il.isdigit() and int(il) >= block_count:
