@@ -50,6 +50,13 @@ the thread that finished the last part), its down rows, with the last parts of e
 E-cores) every layer waited twice for the slowest one. The results are the same bits. `MANTISSA_POOL_FUSED=0` keeps
 the three steps (an A/B arm), `MANTISSA_POOL_TASKS=k` sets the parts per thread (default 8 in one batch, 3 in steps).
 
+**The VRAM experts, a weight row once for several tokens.** In a decode window of several tokens an expert in VRAM is
+often routed by more than one of them (on JSON, windows of 8 tokens, most of them). Its gate/up and down rows are now
+read and decoded once for 4, then 2, of those tokens at a time instead of once per token; the sums are the same bits. On
+an RTX 5070 Laptop a window of 8 tokens costs about 3 to 4 ms less (60.6 against 63.6 ms with UD-IQ4_XS, 64.9 against
+68.8 with IQ3_XXS); windows of 1 to 4 tokens cost the same. `MANTISSA_HIT_MULTI=0` keeps one token at a time (an A/B
+arm).
+
 **RTX 50: the kernels launched as programmatic dependents (off by default).** `MANTISSA_PDL=1` launches the decode
 window's kernels, about a thousand in a row, with programmatic dependent launch on a GPU of compute capability 9.0 or
 newer (among consumer cards only the RTX 50 series): each one is scheduled while the one before it finishes and waits
