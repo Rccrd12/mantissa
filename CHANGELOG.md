@@ -47,6 +47,11 @@ writing the files). The folder being downloaded is no longer offered under files
 downloads with its pack and leaves the Qwen4 config as it is (it was rewritten, its engine settings and port reset,
 even while it ran): Switch to this points it there. A model downloaded does not become the one the next start opens.
 
+**The chat holds on to its answers better.** Stop pressed right after sending (while a picture, a video or a PDF was
+still being read) now stops the answer: it ran on for nobody. An answer taken back up after a reload keeps the text
+written so far until the rest arrives (it was blanked, and lost when the answer had expired). A connection that goes
+dead without an error is noticed within 45 seconds and reconnected, and an unreachable Mantissa says so in plain words.
+
 **Drafting.** The speed calibration measures three answers of 256 tokens with each drafter (two in code) and keeps
 DFlash 2 unless the MTP drafter is at least 5% faster, and the window says what it chose with both speeds. When it
 keeps the MTP drafter, DFlash 2 stays one of Drafting's choices on the Models page (it was dropped from the config).

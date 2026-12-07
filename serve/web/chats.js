@@ -375,13 +375,16 @@ const sleepOrVisible = (ms) => new Promise((ok) => {
 });
 const setHint = (t) => { S.hint = t || ""; emit(); };
 
+const STALL_MS = 45000;
 // One answer, streamed: a new one (POST), or - after a page reload - the one still running on the server (resumeJob)
 export async function answer(resumeJob = null) {
   const chat = S.current, messages = chat.messages;
   let m;
+  let blank = null;                                // (resumed: what was written so far, replaced once the server sends it)
   if (resumeJob) {
     m = messages[messages.length - 1];
-    Object.assign(m, {text: "", reasoning: "", tools: [], error: undefined, errorAfter: undefined, meta: undefined, speed: undefined,
+    blank = () => Object.assign(m, {text: "", reasoning: "", tools: []});
+    Object.assign(m, {error: undefined, errorAfter: undefined, meta: undefined, speed: undefined,
                       stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _th0: undefined});
   } else {
     // (level: the thinking level it was asked with, for its reasoning's card)
@@ -437,9 +440,13 @@ export async function answer(resumeJob = null) {
   };
   const consume = async (r) => {
     const reader = r.body.getReader(), dec = new TextDecoder();
-    let buf = "";
+    let buf = "", idle = null;
+    // a connection that went dead without an error (a phone changing networks, a laptop waking): the server writes at
+    // least every 10 s (keep-alives), so 45 s of nothing ends this read and the page reconnects to the answer
+    const arm = () => { clearTimeout(idle); idle = setTimeout(() => reader.cancel().catch(() => {}), STALL_MS); };
     for (;;) {
-      const {value, done} = await reader.read();
+      arm();
+      const {value, done} = await reader.read().finally(() => clearTimeout(idle));
       if (done) break;
       buf += dec.decode(value, {stream: true});
       let nl;
@@ -501,6 +508,7 @@ export async function answer(resumeJob = null) {
         if (r2.status === 404) throw gone;
         if (r2.ok) {
           setHint("");
+          if (blank && nRecv === 0) { blank(); blank = null; }   // (the answer again from its start: the old text goes now)
           t0 = Date.now();                         // (it reached the answer: the 10 minutes count from here again)
           await consume(r2);
           if (finished) return;
@@ -524,7 +532,7 @@ export async function answer(resumeJob = null) {
   };
   try {
     if (resumeJob) {
-      await follow(new Error("This answer was cut off when the page was reloaded, and the server no longer has it."));
+      await follow(new Error("Mantissa no longer has the rest of this answer (it keeps them for a day, and not across a restart)."));
     } else {
       const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
                                                      signal: controller.signal});
@@ -543,7 +551,11 @@ export async function answer(resumeJob = null) {
       m.error = `The connection to the answer was lost (${e.message || e}). Come back to this page or reload it to take ` +
                 "the answer up again - it runs to its end on the server, which keeps it for a day.";
       if (chat !== S.current) toast("error", "Connection lost", m.error, 6000);
-    } else { m.error = e.message || String(e); if (chat !== S.current) toast("error", "The request failed", m.error, 6000); }
+    } else {
+      // (fetch's own words - "Failed to fetch", "Load failed", "NetworkError…" - say nothing to a person)
+      m.error = e instanceof TypeError ? "No connection to Mantissa. Check that it is running, then try again." : e.message || String(e);
+      if (chat !== S.current) toast("error", "The request failed", m.error, 6000);
+    }
     // (a toast only for a chat not on screen: the open one shows the error under its answer, with Try again)
     if (m.error && m.time) m.errorAfter = Math.round((Date.now() - m.time) / 100) / 10;   // (the error's "after 2.9 s")
   }
