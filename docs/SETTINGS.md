@@ -43,6 +43,13 @@ instead of to the CPU), `--spec-min-p` (how sure the drafter must be to extend a
 threads that compute experts), and prints a value only when it beats the engine's own choice by more than 3%. Put
 what it prints into the config's `"args"`.
 
+**The CPU's experts, one batch a layer.** The experts of a layer missing from VRAM are computed by the CPU pool in one
+batch: each expert's gate/up rows in parts, then, as soon as its own parts are done and its intermediate quantized (by
+the thread that finished the last part), its down rows, with the last parts of each list a quarter of the others. Until
+2.0.1 these were three steps with a wait for every thread between them, so on a CPU with fast and slow cores (P- and
+E-cores) every layer waited twice for the slowest one. The results are the same bits. `MANTISSA_POOL_FUSED=0` keeps
+the three steps (an A/B arm), `MANTISSA_POOL_TASKS=k` sets the parts per thread (default 8 in one batch, 3 in steps).
+
 **RTX 50: the kernels launched as programmatic dependents (off by default).** `MANTISSA_PDL=1` launches the decode
 window's kernels, about a thousand in a row, with programmatic dependent launch on a GPU of compute capability 9.0 or
 newer (among consumer cards only the RTX 50 series): each one is scheduled while the one before it finishes and waits

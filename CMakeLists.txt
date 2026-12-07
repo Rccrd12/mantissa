@@ -917,6 +917,13 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(native_split_test src/kernels/cpu/native_split_test.cpp)
     target_link_libraries(native_split_test PRIVATE strata_kernels_cpu)
     add_test(NAME native_split_test COMMAND native_split_test)
+    # a native layer's CPU experts through the pool: the one batch a layer, and the three phases, bit for bit
+    add_executable(pool_native_test src/kernels/cpu/pool_native_test.cpp)
+    target_link_libraries(pool_native_test PRIVATE strata_kernels_cpu)
+    add_test(NAME pool_native_test COMMAND pool_native_test 2000)
+    add_test(NAME pool_native_test_phases COMMAND pool_native_test 500)
+    set_tests_properties(pool_native_test PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MANTISSA_POOL_SPIN_US=50")
+    set_tests_properties(pool_native_test_phases PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MANTISSA_POOL_FUSED=0")
     # a native layer whose gate and up are of two types (as some mixed quants keep): layout, rows vs ggml-cpu, pack index
     add_executable(native_mixed_test src/kernels/cpu/native_mixed_test.cpp)
     target_link_libraries(native_mixed_test PRIVATE strata_kernels_cpu)
