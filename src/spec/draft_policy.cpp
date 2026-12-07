@@ -276,8 +276,8 @@ void DraftPolicy::observe_cost(int rows, double ms) {
     // a stall, a cold read: twice what the size is known to cost at most, as a quarter of a round
     const double cap = sample_cap(rows), w = ms > cap ? kOutlierW : 1.0;
     ms = std::min(ms, cap);
-    if (due(rows) && ms < c) {   // tried again after a stretch without, and cheaper: this round, not the old figure
-        c = ms;                    // (a dearer one goes in as usual: a figure too low is corrected by being chosen)
+    if (due(rows)) {   // tried again after a stretch without: this round, not the old figure (a figure kept only
+        c = ms;        // when cheaper locked 7 rows in again on the laptop: 8 rows' cost stayed 9 ms above 7's)
         cn = kProbes;
     } else {
         const double a = w * std::max(kCostAlpha, 1.0 / (cn + w));   // (a running mean over the first rounds)

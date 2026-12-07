@@ -47,6 +47,16 @@
 
 namespace strata::core {
 
+// MANTISSA_PCIE_MIN_MISS=n: a verify window's layer sends a PCIe share only with n or more misses (default 4, as
+// Basalt's batch windows; 0 or 1: every layer, as before)
+static int pcie_min_miss() {
+    static const int n = [] {
+        const char* v = std::getenv("MANTISSA_PCIE_MIN_MISS");
+        return v != nullptr && *v != '\0' ? std::max(0, std::atoi(v)) : 4;
+    }();
+    return n;
+}
+
 // MANTISSA_PCIE_BY_ROWS=0: a verify window's PCIe share is its last misses in routing order (before 2.0.1), not the
 // ones with the most rows
 static bool pcie_by_rows() {
@@ -935,7 +945,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         }
         const bool pcie_ok = d.pcie_num > 0 && d.src->device_alias(d.layers, 0) != nullptr;
-        const int m = pcie_ok ? (nmiss * d.pcie_num) >> 8 : 0;
+        // as Basalt's batch windows: only a layer with pcie_min_miss() or more misses sends a share over PCIe (a
+        // layer with fewer leaves the CPU little to save, and the card waits for the copies all the same)
+        const int m = pcie_ok && nmiss >= pcie_min_miss() ? (nmiss * d.pcie_num) >> 8 : 0;
         // which misses cross: by default the m with the most rows in the window (after Basalt's bus_by_rows, MIT): their
         // weights cross once and the card computes all their rows, where the pool's time a missed expert hardly depends
         // on its rows.  MANTISSA_PCIE_BY_ROWS=0: the last m in routing order, as before.
