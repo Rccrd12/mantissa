@@ -277,6 +277,20 @@ void DraftPolicy::observe_drafts(const float* conf, int offered, int accepted) {
     }
 }
 
+std::string DraftPolicy::trace_text(const double* q, int n) const {
+    std::string s;
+    char b[64];
+    double e = 1.0;
+    for (int r = 1; r <= std::min(n + 1, kMaxT); ++r) {
+        if (r > 1) e += q[r - 2];
+        const double c = row_ms(r);
+        std::snprintf(b, sizeof b, " %d:%.1f%s%s/q%.2f/v%.4f", r, c, cost_n_[(size_t) band_][r] > 0 ? "" : "*",
+                      stale(r) ? "s" : "", r > 1 ? q[r - 2] : 1.0, e / c);
+        s += b;
+    }
+    return s;
+}
+
 std::string DraftPolicy::cost_text() const {
     static const char* const kName[kBands] = {"ctx<8K:", "ctx<64K:", "ctx>=64K:"};
     std::string s;

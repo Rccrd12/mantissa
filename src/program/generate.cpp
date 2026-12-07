@@ -561,6 +561,12 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
 // MANTISSA_FAULT_TRACE=1: the process's page faults (Windows: soft and hard; Linux: major) split by decode phase, to find
 // which memory the OS keeps taking away under pressure (~125k faults/s at 30 GB of 32 on the 8 GB laptop, Qwen4 35B).
 // One GetProcessMemoryInfo per phase boundary: a few us a round, off by default.
+// MANTISSA_WINDOW_TRACE=1: a line on stderr each DFlash 2 window (server loop): its size, what it kept, its time, and
+// every size's cost, chain and tokens a millisecond as the policy saw them when it chose
+bool window_trace() {
+    static const bool on = std::getenv("MANTISSA_WINDOW_TRACE") != nullptr;
+    return on;
+}
 bool fault_trace_on() {
     static const bool on = std::getenv("MANTISSA_FAULT_TRACE") != nullptr;
     return on;
@@ -5025,6 +5031,7 @@ int main(int argc, char** argv) {
             static int dc_request = 0;   // (MANTISSA_DECODE_CKPT_ROUNDTRIP=alt: the check on every other request)
             ++dc_request;
             if (cancelled) finish = "cancel";
+            std::string wt_line;   // (MANTISSA_WINDOW_TRACE: this window's sizes as the policy saw them)
             while (!cancelled && produced_n < max_new) {
                 int T = S_mtp;
                 if (req_spec_min_p > 0.0) {
@@ -5036,6 +5043,7 @@ int main(int argc, char** argv) {
                     policy.chain(df_conf.data(), df_n, df_q.data());
                     T = o.dflash2_t > 0 ? std::min({o.dflash2_t, S, df_n + 1}) : policy.window(df_q.data(), df_n, S);
                     for (int i = 0; i < df_n; ++i) drafts[(size_t) i] = df_ids[(size_t) i];
+                    if (window_trace()) wt_line = policy.trace_text(df_q.data(), df_n);
                 }
                 if (first_window || force_end) T = 1;
                 // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
@@ -5238,6 +5246,9 @@ int main(int argc, char** argv) {
                     const double rms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
                     if (s_df && !from_sfx) policy.observe_cost(T, rms);
                     else policy.observe(from_sfx, T, a, sfx_match, rms);
+                    if (window_trace() && s_df)
+                        std::fprintf(stderr, "WT p=%lld n=%d T=%d a=%d ms=%.2f sfx=%d |%s\n", (long long) p, df_n, T, a, rms,
+                                     from_sfx ? 1 : 0, wt_line.c_str());
                 }
                 // A CHECKPOINT INSIDE THE ANSWER (--decode-cache-every): the state after everything consumed so far,
                 // which the session holds after the commit (taken once the draft and the adaptive tier are done:
@@ -6092,6 +6103,7 @@ int main(int argc, char** argv) {
         struct LogCloser { FILE*& f; ~LogCloser() { if (f) std::fclose(f); } } draft_log_closer{draft_log};
         if (!o.draft_log.empty() && draft_log == nullptr)
             std::fprintf(stderr, "mantissa generate: cannot write --draft-log %s\n", o.draft_log.c_str());
+        std::string wt_line;   // (MANTISSA_WINDOW_TRACE: this window's sizes as the policy saw them)
         while ((int64_t) produced.size() < o.max_new) {
             const Clock::time_point t0 = Clock::now();
             int T = S_mtp;
@@ -6104,6 +6116,7 @@ int main(int argc, char** argv) {
                 policy.chain(df_conf.data(), df_n, df_q.data());
                 T = o.dflash2_t > 0 ? std::min({o.dflash2_t, o.spec, df_n + 1}) : policy.window(df_q.data(), df_n, o.spec);
                 for (int i = 0; i < df_n; ++i) drafts[(size_t) i] = df_ids[(size_t) i];
+                if (window_trace()) wt_line = policy.trace_text(df_q.data(), df_n);
             }
             if (first_window) T = 1;
             bool from_sfx = false;
@@ -6273,6 +6286,9 @@ int main(int argc, char** argv) {
             total_ms += round_ms;
             if (timed_round && use_df && !from_sfx) policy.observe_cost(T, round_ms);
             else if (timed_round) policy.observe(from_sfx, T, a, sfx_match, round_ms);
+            if (window_trace() && use_df)
+                std::fprintf(stderr, "WT p=%lld n=%d T=%d a=%d ms=%.2f sfx=%d |%s\n", (long long) p, df_n, T, a, round_ms,
+                             from_sfx ? 1 : 0, wt_line.c_str());
             if (rounds % 64 == 0)
                 std::fprintf(stderr, "mantissa generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
                              (long long) produced.size(), (long long) rounds);

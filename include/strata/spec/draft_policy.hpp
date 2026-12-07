@@ -86,6 +86,9 @@ public:
     void observe_drafts(const float* conf, int offered, int accepted);
     /// The measured cost of every size, by band: "ctx<8K: 1:41.8(12) 2:44.0(30) ..." (the log's line; empty: none).
     std::string cost_text() const;
+    /// MANTISSA_WINDOW_TRACE's line for one window: each size's cost as the window sees it ("c" row_ms, "*" not yet
+    /// measured, "s" stale), the drafts' chain q and the tokens a millisecond each size would give.
+    std::string trace_text(const double* q, int n) const;
 
 private:
     static int bucket(int match);
