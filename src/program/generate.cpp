@@ -569,34 +569,48 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
 // One GetProcessMemoryInfo per phase boundary: a few us a round, off by default.
 // MANTISSA_WINDOW_TRACE=1: a line on stderr each DFlash 2 window (server loop): its size, what it kept, its time, and
 // every size's cost, chain and tokens a millisecond as the policy saw them when it chose
-// The RTX 50's default PCIe share (Options::pcie_auto), decided once: decoding starts at 0, and after the first
-// windows (48, and 1 GB of expert rows on the CPU: a light stretch reads slow) the CPU's speed over its rows phases is
-// set against the link's probe.  Under it the share pays (the GPU reads a missed expert faster than the CPU computes
-// it), over it the CPU keeps them all.
+// The RTX 50's default PCIe share (Options::pcie_auto): decoding starts at 0, and every period (48 windows and 1 GB of
+// expert rows on the CPU) the CPU's speed over its rows phases is set against the link's probe.  Under it the share
+// pays (the GPU reads a missed expert faster than the CPU computes it), over it the CPU keeps them all.  A light
+// stretch reads slow (UD-IQ4_XS, chat: 16 GB/s once against 35-45), so a change takes two periods in a row that agree,
+// and at most 4 changes (each captures the windows again).
 struct PcieAuto {
-    bool pending = false;
+    bool active = false, on = false;
     double frac = 0.0, link = 0.0, ms0 = 0.0;
     int64_t b0 = 0;
-    int windows = 0;
-    void start(bool on, double f, double gbps, const strata::kernels::cpu::ExpertPool& pool) {
-        pending = on;
+    int windows = 0, agree = 0, changes = 0;
+    void start(bool use, double f, double gbps, const strata::kernels::cpu::ExpertPool& pool) {
+        active = use;
+        on = false;
         frac = f;
         link = gbps;
+        agree = changes = 0;
+        mark(pool);
+    }
+    void mark(const strata::kernels::cpu::ExpertPool& pool) {
         ms0 = pool.ms_multi_gu + pool.ms_multi_down;
         b0 = pool.multi_bytes;
         windows = 0;
     }
-    /// After a timed window: the share to take now (> 0), else 0.
-    double step(const strata::kernels::cpu::ExpertPool& pool) {
-        if (!pending || ++windows < 48) return 0.0;
+    /// After a timed window: +1 take the share now, -1 drop it, 0 keep things as they are.
+    int step(const strata::kernels::cpu::ExpertPool& pool) {
+        if (!active || ++windows < 48) return 0;
         const double ms = pool.ms_multi_gu + pool.ms_multi_down - ms0;
         const int64_t b = pool.multi_bytes - b0;
-        if (b < (int64_t) 1 << 30 || !(ms > 0.0)) return 0.0;
-        pending = false;
+        if (b < (int64_t) 1 << 30 || !(ms > 0.0)) return 0;
+        mark(pool);
         const double cpu = (double) b / 1e6 / ms;
-        std::fprintf(stderr, "mantissa generate: the CPU's expert rows %.1f GB/s, the link %.1f GB/s: pcie_frac %.2f\n",
-                     cpu, link, cpu < link ? frac : 0.0);
-        return cpu < link ? frac : 0.0;
+        const bool want = cpu < link;
+        agree = want != on ? agree + 1 : 0;
+        const bool change = agree >= 2;
+        std::fprintf(stderr, "mantissa generate: the CPU's expert rows %.1f GB/s, the link %.1f GB/s: pcie_frac %.2f%s\n",
+                     cpu, link, change ? (want ? frac : 0.0) : (on ? frac : 0.0),
+                     change ? "" : want != on ? " (once more to change)" : "");
+        if (!change) return 0;
+        on = want;
+        agree = 0;
+        if (++changes >= 4) active = false;
+        return on ? 1 : -1;
     }
 };
 
@@ -4033,7 +4047,7 @@ int main(int argc, char** argv) {
         drive.d.plan = ver.plan_sink();
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         ver.set_no_pcie(split_drive.n <= 1 && drive.d.pcie_num == 0);   // (a layer split's stages keep the path)
-        PcieAuto pcie_auto;   // (one decision for the server's life: the requests after it take the share as their default)
+        PcieAuto pcie_auto;   // (across the server's requests: the ones after a change start with it)
         pcie_auto.start(o.pcie_auto && split_drive.n <= 1, o.pcie_auto_frac, o.pcie_link_gbps, pool);
         // (no residency table - no expert cache, a card that holds only the fixed weights: nothing to adapt, and
         //  adapt() would read host_res, which is empty)
@@ -5321,10 +5335,10 @@ int main(int argc, char** argv) {
                     if (s_df && !from_sfx) policy.observe_cost(T, rms, ver.captures() != caps0);
                     else policy.observe(from_sfx, T, a, sfx_match, rms);
                     if (req_pcie_frac == o.pcie_frac)   // (a request that sets its own share is not measured)
-                        if (const double f = pcie_auto.step(pool); f > 0.0) {
-                            o.pcie_frac = req_pcie_frac = f;
-                            drive.d.pcie_num = std::max(1, std::min(256, (int) (f * 256.0 + 0.5)));
-                            ver.set_no_pcie(false);
+                        if (const int c = pcie_auto.step(pool); c != 0) {   // (the requests after it start so too)
+                            o.pcie_frac = req_pcie_frac = c > 0 ? pcie_auto.frac : 0.0;
+                            drive.d.pcie_num = c > 0 ? std::max(1, std::min(256, (int) (pcie_auto.frac * 256.0 + 0.5))) : 0;
+                            ver.set_no_pcie(c < 0);
                             for (int st = 0; st < split_drive.n; ++st) split_drive.pcie_num[st] = drive.d.pcie_num;
                         }
                     if (window_trace() && s_df)
@@ -6371,9 +6385,9 @@ int main(int argc, char** argv) {
             if (timed_round && use_df && !from_sfx) policy.observe_cost(T, round_ms, ver.captures() != caps0);
             else if (timed_round) policy.observe(from_sfx, T, a, sfx_match, round_ms);
             if (timed_round)
-                if (const double f = pcie_auto.step(pool); f > 0.0) {   // (the next window is captured again with the share)
-                    drive.d.pcie_num = std::max(1, std::min(256, (int) (f * 256.0 + 0.5)));
-                    ver.set_no_pcie(false);
+                if (const int c = pcie_auto.step(pool); c != 0) {   // (the next windows are captured again)
+                    drive.d.pcie_num = c > 0 ? std::max(1, std::min(256, (int) (pcie_auto.frac * 256.0 + 0.5))) : 0;
+                    ver.set_no_pcie(c < 0);
                 }
             if (window_trace() && use_df)
                 std::fprintf(stderr, "WT p=%lld n=%d T=%d a=%d ms=%.2f sfx=%d |%s\n", (long long) p, df_n, T, a, round_ms,

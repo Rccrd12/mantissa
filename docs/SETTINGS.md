@@ -80,8 +80,9 @@ blobs in one call on CUDA 12.8 or newer, `MANTISSA_DMA_BATCH=0` one call each), 
 `MANTISSA_PCIE_FRAC=x` sets the share when the config does not. On an RTX 50 with DFlash 2 the dense projections on
 tensor cores (below) leave the GPU waiting for the CPU's experts, and a share of 0.55 with the copy kernel (scaled
 down on a link under 20 GB/s) pays where the CPU computes a missed expert slower than the link carries it: decoding
-starts at 0, and after 48 windows the CPU's speed over its expert rows (the `pool multi` line's GB/s) is set against
-the link's probe. On the laptop the IQ3_XXS pack's rows run at 18-21 GB/s against 21-25 (the share: JSON 142 -> 170
+starts at 0, and every 48 windows (and 1 GB of rows) the CPU's speed over its expert rows (the `pool multi` line's
+GB/s) is set against the link's probe; a light stretch reads slow (UD-IQ4_XS, chat: 16 GB/s once against 35-45), so
+the share changes only when two such periods in a row agree, at most 4 times. On the laptop the IQ3_XXS pack's rows run at 18-21 GB/s against 21-25 (the share: JSON 142 -> 170
 tok/s, prose and chat even), the UD-IQ4_XS pack's at 43-46 (the share: JSON 150 -> 131), so the first takes it and
 the second does not (`MANTISSA_PCIE_AUTO=0`: the share at once). The copy kernel runs on a stream of its own beside
 the layer's VRAM experts, with 2 blocks a multiprocessor (`MANTISSA_PCIE_SIDE_BLOCKS=n`), so the link and VRAM work
