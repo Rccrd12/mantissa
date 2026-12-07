@@ -61,6 +61,17 @@ struct WBf16 {
     }
     __device__ __forceinline__ static float dot(const C& w, const float* x) { return dot8(w, x); }
     __device__ __forceinline__ static C zero() { return make_uint4(0, 0, 0, 0); }
+    // the chunk's 8 values as floats, once for all the tokens of a window (see `F`)
+    __device__ __forceinline__ static void expand(const C& w, float* f) {
+        const uint32_t v[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            f[2 * j] = __uint_as_float(v[j] << 16);
+            f[2 * j + 1] = __uint_as_float(v[j] & 0xffff0000u);
+        }
+    }
+    __device__ __forceinline__ static float scale(const C&) { return 1.0f; }
+    static constexpr bool kScaled = false;
 };
 struct WQ8 {
     struct C { float d; uint32_t a, b; };
@@ -74,16 +85,41 @@ struct WQ8 {
         c.b = (uint32_t) __ldg(q + 2) | ((uint32_t) __ldg(q + 3) << 16);
         return c;
     }
+    // The 8 codes as floats, exactly: the code's byte with its sign bit flipped (0..255, the code + 128) goes in
+    // the low byte of 2^23's bits, and 2^23 + 128 taken off leaves the code.  A byte permute and an add, full rate,
+    // where (float) (int8_t) is an I2F at a quarter of it - and the same value, so the same sums.
+    __device__ __forceinline__ static void expand(const C& w, float* f) {
+        const uint32_t a = w.a ^ 0x80808080u, b = w.b ^ 0x80808080u;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            f[k] = __uint_as_float(__byte_perm(a, 0x4B00u, 0x5440u | k)) - 8388736.0f;
+            f[4 + k] = __uint_as_float(__byte_perm(b, 0x4B00u, 0x5440u | k)) - 8388736.0f;
+        }
+    }
+    __device__ __forceinline__ static float scale(const C& w) { return w.d; }
+    static constexpr bool kScaled = true;
     __device__ __forceinline__ static float dot(const C& w, const float* x) {
+        float f[8];
+        expand(w, f);
         float acc = 0.0f;
 #pragma unroll
-        for (int k = 0; k < 4; ++k) acc = fmaf((float) (int8_t) (w.a >> (8 * k)), x[k], acc);
-#pragma unroll
-        for (int k = 0; k < 4; ++k) acc = fmaf((float) (int8_t) (w.b >> (8 * k)), x[4 + k], acc);
+        for (int k = 0; k < 8; ++k) acc = fmaf(f[k], x[k], acc);
         return acc * w.d;
     }
     __device__ __forceinline__ static C zero() { return C{0.0f, 0u, 0u}; }
 };
+
+// A chunk expanded once and dotted with each token's 8 values: the dot of `P::dot` step for step (the fmas in the
+// element order, then the scale), so the same bits.  The token's 8 values are two float4s, `lo4` (elements 0..3) and
+// `hi4` (4..7): the multi-token kernels keep them in two halves of shared memory, so a warp's 32 float4 loads are
+// 512 consecutive bytes (one chunk of 8 floats a lane, 32 bytes apart, is a 2-way bank conflict on each load).
+template <class P>
+__device__ __forceinline__ float dot_f(const float* f, float sc, const float4 lo4, const float4 hi4) {
+    float acc = 0.0f;
+    acc = fmaf(f[0], lo4.x, acc); acc = fmaf(f[1], lo4.y, acc); acc = fmaf(f[2], lo4.z, acc); acc = fmaf(f[3], lo4.w, acc);
+    acc = fmaf(f[4], hi4.x, acc); acc = fmaf(f[5], hi4.y, acc); acc = fmaf(f[6], hi4.z, acc); acc = fmaf(f[7], hi4.w, acc);
+    return P::kScaled ? acc * sc : acc;
+}
 
 template <int N, int LR, class P>
 __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
@@ -387,7 +423,8 @@ __global__ void __launch_bounds__(THREADS) gr_down_db_kernel(GrMulti m) {
         const int base = it * DB_TILE;
         for (int i = t; i < T * (DB_TILE / 4); i += THREADS) {
             const int k = i / (DB_TILE / 4), off = i - k * (DB_TILE / 4);
-            cp16(dst + k * DB_TILE + off * 4, m.xn + (size_t) k * D + base + off * 4);
+            // float4 `off` is half (off & 1) of chunk off / 2: halves 0 first, then halves 1 (see `dot_f`)
+            cp16(dst + k * DB_TILE + (off & 1) * (DB_TILE / 2) + (off >> 1) * 4, m.xn + (size_t) k * D + base + off * 4);
         }
         cp_commit();
     };
@@ -409,10 +446,18 @@ __global__ void __launch_bounds__(THREADS) gr_down_db_kernel(GrMulti m) {
         if (active) {
 #pragma unroll
             for (int q = 0; q < TQ; ++q) {
-                const int j = lane + 32 * q;
+                const int j = lane + 32 * q;     // the chunk within this tile
+                float f[8];
+                P::expand(wv[q], f);
+                const float sc = P::scale(wv[q]);
 #pragma unroll
-                for (int k = 0; k < kFusedGrMaxT; ++k)
-                    if (k < T) acc[k] += P::dot(wv[q], cur + k * DB_TILE + j * 8);
+                for (int k = 0; k < kFusedGrMaxT; ++k) {
+                    if (k < T) {
+                        const float* x = cur + k * DB_TILE;
+                        acc[k] += dot_f<P>(f, sc, reinterpret_cast<const float4*>(x)[j],
+                                           reinterpret_cast<const float4*>(x + DB_TILE / 2)[j]);
+                    }
+                }
             }
         }
         __syncthreads();                                   // tile it is consumed before tile it + 2 lands in its buffer
@@ -452,7 +497,11 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = m.T;
     const int d0 = blockIdx.x * UPM_COLS;
-    for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+    // lo in two halves: element e of chunk e / 8 at (e % 8 / 4) * LR / 2 + e / 8 * 4 + e % 4 (see `dot_f`)
+    for (int i = t; i < T * LR; i += THREADS) {
+        const int k = i / LR, e = i % LR;
+        lo[k][((e >> 2) & 1) * (LR / 2) + (e >> 3) * 4 + (e & 3)] = m.a[k].lo[e];
+    }
     __syncthreads();
     for (int r = warp; r < HC * UPM_COLS; r += WARPS) {
         const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
@@ -470,12 +519,18 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
             apply = a.apply;
             if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
         }
+        float fa[8], fb[8];
+        P::expand(wa, fa);
+        P::expand(wb, fb);
+        const float sa = P::scale(wa), sb = P::scale(wb);
+        const bool two = lane < LR / 8 - 32;
         float mine = 0.0f;
 #pragma unroll
         for (int k = 0; k < kFusedGrMaxT; ++k) {
             if (k >= T) break;
-            float acc = P::dot(wa, lo[k] + lane * 8);
-            if (lane < LR / 8 - 32) acc += P::dot(wb, lo[k] + (32 + lane) * 8);
+            const float4* l4 = reinterpret_cast<const float4*>(lo[k]);
+            float acc = dot_f<P>(fa, sa, l4[lane], l4[LR / 8 + lane]);
+            if (two) acc += dot_f<P>(fb, sb, l4[32 + lane], l4[LR / 8 + 32 + lane]);
             acc = warp_sum(acc);
             if (lane == k) mine = acc;
         }
