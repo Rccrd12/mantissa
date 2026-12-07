@@ -31,7 +31,7 @@ Settings › Apps; the speed test and the PC check alone stay as `START-MANTISSA
 
 **The setup shows how far each part has come.** Every long part of the setup has its bar with a percentage, in
 the window and in the terminal: the download, the model found on the PC being checked (by its bytes), the search on
-the drives (against the 5 minutes it may take at most), a copy from another drive, the pack's tensors, the MTP
+the drives (the share of their folders read, 100% once all are), a copy from another drive, the pack's tensors, the MTP
 drafter's experts, the sha256 check after a download, and the drafter's measuring (the model loading, the warm-up and
 each answer, with each drafter).
 

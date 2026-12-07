@@ -1069,13 +1069,11 @@ def bytes_bar(shown: str, size: int):
 
 
 def drive_search():
-    """looking(folders, where) for MI.search: the folders read so far, with the share of the longest the search may
-    take (MI.SCAN_BUDGET: it ends sooner once it finds the files) as its bar."""
-    t0 = time.monotonic()
-
-    def looking(folders: int, where: Path) -> None:
-        S.progress(f"looking on the drives: {folders:,} folders, {MI.SCAN_BUDGET / 60:.0f} min at most "
-                   f"({str(where)[:60]})", min(0.99, (time.monotonic() - t0) / MI.SCAN_BUDGET))
+    """looking(folders, where, done) for MI.search: the folders read so far, and as its bar the share of the drives'
+    folders read (MI.scan's `done`: 1 once every folder was read; never behind the share of the longest the search may
+    take, MI.SCAN_BUDGET)."""
+    def looking(folders: int, where: Path, done: float) -> None:
+        S.progress(f"looking on the drives: {folders:,} folders ({str(where)[:60]})", done)
     return looking
 
 
