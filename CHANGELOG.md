@@ -14,6 +14,8 @@ the models open at once in Mantissa's window (`Mantissa.exe`, built with Tauri a
 part of Windows 10 and 11) instead of a browser tab, with Mantissa's icon in the taskbar, on the Models page: choose the model and its engine settings there, and Load
 loads it (or just write: the first message loads the one shown). Nothing takes the GPU until then. No console opens:
 Mantissa, its engine and everything they start run with no window, their output in `mantissa-output.log`.
+They end with the window, even when Mantissa.exe is ended from Task Manager; a Mantissa left running another way
+(a console, an older version) makes the window say so, with Close the other Mantissa.
 
 **Inkling 2 Mini in Mantissa for Windows.** The setup asks which model first: Qwen4-35B-A3B (recommended) or Inkling 2
 Mini, whose engine (`mantissa-ik2.exe`, from the RTX 30 series on) now comes with Mantissa-Setup.exe. Inkling's setup
@@ -25,6 +27,10 @@ Inkling without the question, an RTX 20 gets Qwen4. `--model inkling-2-mini` set
 **A new logo.** A 1, its decimal point and the digits after it, lower and fainter as they go: a number's mantissa.
 It is the app's icon (the taskbar, the Start menu, the installer, the splash) and the tab's and home screen's, and it
 heads the sidebar and the sign-in page. Its source is `assets/mantissa-logo.svg`.
+
+**The thinking box keeps one height while the model thinks.** It grew and shrank with every step (from one line to
+seven and back), and the chat jumped up and down with it. Now it is as tall all along, and the reasoning scrolls
+inside it, following the last line; scroll up in it to read back, and it follows again once you are at the bottom.
 
 **The thinking budget is 0 (no limit) by default**, in the setup's configs and in Settings; a value you saved stays.
 

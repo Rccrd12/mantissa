@@ -16,7 +16,10 @@
 //! * Started again while it runs: its window comes to the front (tauri-plugin-single-instance).
 //! * The dashboard's update: the server ends for it, mantissa_app.py starts the installer (silent, once every program of
 //!   this folder has ended) and ends with 75; the window says so and closes, and the installer opens Mantissa.exe again.
-//! * 78: another Mantissa (START-MANTISSA.bat in a console) holds the folder: this one starts once it has ended.
+//! * 78: another Mantissa (START-MANTISSA.bat in a console, or one left running by a Mantissa.exe ended from Task
+//!   Manager before 2.0.0) holds the folder: this one starts once it has ended, and Close the other Mantissa ends it.
+//! * Mantissa runs in a job that ends with this app: Mantissa.exe ended from Task Manager ("End task") ends Mantissa,
+//!   its server and its engine too, instead of leaving them holding the folder and the GPU's memory.
 //! * Links to other sites open in the browser.
 //! * `Mantissa.exe --self-test <url>`: the window loads <url>, its storage is written and read, and the app ends with 0
 //!   (the release workflow's check that WebView2 shows Mantissa's page).
@@ -49,6 +52,7 @@ const PLACE: &str = ".mantissa-window.json"; // the window's place and size, fro
 const UPDATE_EXIT: i64 = 75; // mantissa_app.py: the update's installer runs, Mantissa opens again after it
 const RETRY_EXIT: i64 = 77; // tools/setup_web.py: the setup failed, and Try again was pressed on its page
 const BUSY_EXIT: i64 = 78; // mantissa_app.py: another Mantissa holds this folder
+const HOLDER: &str = ".mantissa-app.pid"; // mantissa_app.py: the process that holds the folder (mantissa-app.lock)
 const STOP_LONGEST_S: u64 = 200; // a stop's longest wait (mantissa.py waits 150 s for the server): then ended
 const SLOW_S: u64 = 8; // no page yet after this long: the splash shows the last line Mantissa printed
 const TAIL_LINES: usize = 18; // the lines of its output a failure shows
@@ -75,6 +79,7 @@ struct Status {
     still: bool,
     tail: String,
     failed: bool,
+    busy: bool, // another Mantissa holds the folder: Close the other Mantissa shows
 }
 
 struct App {
@@ -255,6 +260,12 @@ fn action(u: &Url) -> bool {
             sys::open(&out.to_string_lossy());
         }
         "/action/setup-log" => sys::open(&a.root.join(SETUP_LOG).to_string_lossy()),
+        "/action/end-other" => {
+            if let Some(pid) = holder(&a.root) {
+                log(&format!("Close the other Mantissa: pid {pid} ended"));
+                sys::end_tree(pid);
+            }
+        }
         _ => {}
     }
     true
@@ -297,12 +308,13 @@ fn set_status(h: &AppHandle, st: Status) {
 fn show_status(w: &WebviewWindow, st: &Status) {
     if w.url().map(|u| splash(&u)).unwrap_or(false) {
         let _ = w.eval(format!(
-            "window.mantissaStatus && window.mantissaStatus({}, {}, {}, {}, {})",
+            "window.mantissaStatus && window.mantissaStatus({}, {}, {}, {}, {}, {})",
             json!(st.line),
             json!(st.detail),
             st.still,
             json!(st.tail),
-            st.failed
+            st.failed,
+            st.busy
         ));
     }
 }
@@ -339,7 +351,7 @@ fn show_failure(h: &AppHandle, rc: Option<i64>) {
         ),
     };
     splash_again(h);
-    set_status(h, Status { line, detail, still: true, tail: output_tail(TAIL_LINES), failed: true });
+    set_status(h, Status { line, detail, still: true, tail: output_tail(TAIL_LINES), failed: true, busy: false });
     front(h);
 }
 
@@ -503,6 +515,7 @@ fn run_backend(h: AppHandle) {
         }
         match rc {
             UPDATE_EXIT => {
+                sys::outlive(); // (the installer, if it could not leave the job, outlives this app)
                 splash_again(&h);
                 front(&h);
                 status(&h, "Updating Mantissa…", "The new version installs by itself and opens in a minute or two.", false);
@@ -512,7 +525,18 @@ fn run_backend(h: AppHandle) {
             }
             BUSY_EXIT => {
                 splash_again(&h);
-                status(&h, "Mantissa is already running in another window", "This one starts as soon as that one has ended.", false);
+                let other = holder(&a.root).is_some();
+                set_status(&h, Status {
+                    line: "Mantissa is already running".into(),
+                    detail: if other {
+                        "Another Mantissa runs from this folder, maybe with no window (one ended from Task Manager leaves it running). This one starts as soon as that one has ended, or close it here."
+                    } else {
+                        "This one starts as soon as the other one has ended."
+                    }
+                    .into(),
+                    busy: other,
+                    ..Default::default()
+                });
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
             }
@@ -543,6 +567,16 @@ fn run_backend(h: AppHandle) {
             }
         }
     }
+}
+
+/// The process that holds this folder (mantissa_app.py's note): its pid while it runs this folder's own Python
+/// (python\python.exe here), None otherwise - a pid the note names may since be another program's.
+fn holder(root: &Path) -> Option<u32> {
+    let pid: u32 = std::fs::read_to_string(root.join(HOLDER)).ok()?.trim().parse().ok()?;
+    let exe = sys::image(pid)?;
+    let own = std::fs::canonicalize(root).ok()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    exe.starts_with(&own).then_some(pid)
 }
 
 /// The app's end, Mantissa having ended.  Tauri's exit, and the process's own a moment later: the end asked from
@@ -740,7 +774,14 @@ mod sys {
     use std::path::Path;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -753,6 +794,58 @@ mod sys {
         let id = wide(std::ffi::OsStr::new("Rccrd12.Mantissa"));
         unsafe {
             let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(id.as_ptr()));
+        }
+    }
+
+    /// The job Mantissa runs in (this app's only, its handle held until the app ends): when the app ends - closed, or
+    /// ended from Task Manager - Windows ends every process in it (KILL_ON_JOB_CLOSE).  BREAKAWAY_OK: the update's
+    /// installer leaves it (mantissa_app.py starts it with CREATE_BREAKAWAY_FROM_JOB).  None when Windows refuses one.
+    fn job() -> Option<HANDLE> {
+        static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let raw = (*JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+            if set_limits(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.0 | JOB_OBJECT_LIMIT_BREAKAWAY_OK.0) {
+                Some(job.0 as usize)
+            } else {
+                let _ = CloseHandle(job);
+                None
+            }
+        }))?;
+        Some(HANDLE(raw as *mut std::ffi::c_void))
+    }
+
+    unsafe fn set_limits(job: HANDLE, flags: u32) -> bool {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags.0 = flags;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .is_ok()
+    }
+
+    /// What runs in the job outlives this app from now on (the update: the installer, should it still be in the job).
+    pub fn outlive() {
+        if let Some(job) = job() {
+            unsafe {
+                let _ = set_limits(job, JOB_OBJECT_LIMIT_BREAKAWAY_OK.0);
+            }
+        }
+    }
+
+    /// The program a process runs (its full path), None when it is gone or not readable.
+    pub fn image(pid: u32) -> Option<std::path::PathBuf> {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = vec![0u16; 1024];
+            let mut n = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+            let mut code = 0u32;
+            let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == 259; // (STILL_ACTIVE)
+            let _ = CloseHandle(h);
+            (ok && alive).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])))
         }
     }
 
@@ -782,6 +875,12 @@ mod sys {
             c.env(k, v);
         }
         let child = c.spawn().map_err(|e| e.to_string())?;
+        // (in the job before cmd.exe has read its script: what it starts - Python, the server, the engine - is in it too)
+        use std::os::windows::io::AsRawHandle;
+        let in_job = job().map(|j| unsafe { AssignProcessToJobObject(j, HANDLE(child.as_raw_handle())).is_ok() }).unwrap_or(false);
+        if !in_job {
+            super::log("not in the app's job: Mantissa.exe ended from Task Manager would leave Mantissa running");
+        }
         let pid = child.id();
         Ok((pid, child.into_raw_handle() as isize))
     }
@@ -829,4 +928,8 @@ mod sys {
     }
     pub fn end_tree(_pid: u32) {}
     pub fn open(_url: &str) {}
+    pub fn outlive() {}
+    pub fn image(_pid: u32) -> Option<std::path::PathBuf> {
+        None
+    }
 }
