@@ -1835,6 +1835,8 @@ def after_server(rc: int, a) -> int:
     # or the address changed; a switch loads the model chosen
     if os.environ.get("MANTISSA_START_UNLOADED") == "1" and not note.get("unloaded"):
         os.environ["MANTISSA_START_UNLOADED"] = "0"
+    elif note.get("unloaded") and why in ("settings", "access"):   # (unloaded by the page, then a restart: it stays so)
+        os.environ["MANTISSA_START_UNLOADED"] = "1"
     for flag, v in (("--port", port), ("--host", a.host), ("--api-key", a.api_key),
                     ("--gpu", a.gpu), ("--gpus", a.gpus), ("--config", config)):
         if v is not None:

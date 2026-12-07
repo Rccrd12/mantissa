@@ -21,10 +21,20 @@ export const MS = {data: null, err: null, add: false, edit: null, draft: null, t
                    moreQ: {}, want: null, check: "", saving: false, restart: null, del: null, gone: null, cat: null, catErr: null, loadBusy: null,
                    left: false};
 
+let loadingTimer = null;
 export async function loadModels() {
   try {
     MS.data = await api("api/models");
     MS.err = null;
+    // a switch or a restart already under way (the page was reloaded meanwhile): watched again, not offered again
+    const r = MS.data.restarting;
+    if (r && !MS.restart && MS.data.restarts) {
+      const m = MS.data.models.find((x) => x.file === r.to);
+      watchRestart({why: r.why, file: r.to, name: m ? titleOf(m) : r.to});
+    }
+    // a load this page did not start (a request, another window): read again until it is done
+    clearTimeout(loadingTimer);
+    if (MS.data.loading && !MS.loadBusy) loadingTimer = setTimeout(() => { if (S.view === "models") loadModels(); }, 2000);
     MS.plans = {};                                     // (read again when a Storage tab or a Delete asks)
     saidDeleted(MS.data.deleted);
     if (MS.want) {
@@ -72,6 +82,18 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 // a GPU as the Monitor names it: "RTX 5060 Ti", not "NVIDIA GeForce RTX 5060 Ti"
 const shortGpu = (n) => (n || "").replace(/^NVIDIA /, "").replace(/^GeForce /, "");
 // ------------------------------------------------------------------ Mantissa starting again (a switch, or new settings)
+// answers running or waiting on the server now: this page's own, or one it lost (a reload, a closed window, another
+// app) - they go on until they end, so the page alone cannot say
+async function answering() {
+  if (S.busy) return true;
+  try {
+    const s = await api("status");
+    return !!(s.busy || s.queued);
+  } catch (e) {
+    return !!(MS.data && MS.data.answering);
+  }
+}
+
 async function watchRestart(r) {
   MS.restart = r;
   emit();
@@ -92,12 +114,12 @@ async function watchRestart(r) {
   }
   MS.restart = null;
   emit();
-  toast("error", "Mantissa is not back yet", "The terminal it runs in shows why. This page reconnects when it is.", 30000);
+  toast("error", "Mantissa is not back yet", "It may still be loading the model. This page reconnects when it is back.", 30000);
 }
 
 async function switchTo(m) {
   const run = (MS.data.models || []).find((x) => x.running);
-  const restarts = MS.data.restarts;
+  const restarts = MS.data.restarts, busy = await answering();
   const ok = await confirmDialog(`Switch to ${titleOf(m)}?`,
     (restarts
       ? `<p>Mantissa stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads <b>${esc(titleOf(m))}</b> from ` +
@@ -105,7 +127,7 @@ async function switchTo(m) {
         `<li>Your chats stay here. The chat settings start at ${esc(titleOf(m))}'s own standard parameters and thinking ` +
         "level: a model's are not another's.</li>" +
         `<li>Apps using the API get a “try again” until it is back, then the model name <code>${esc(m.model)}</code>.</li>` +
-        (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>"
+        (busy ? "<li>The answer being written stops.</li>" : "") + "</ul>"
       : `<p><b>${esc(titleOf(m))}</b> becomes the model Mantissa starts next. This server was not started by mantissa.sh or ` +
         "START-MANTISSA.bat, so it cannot start again by itself: stop it and start Mantissa again.</p>"),
     restarts ? "Switch model" : "Start it next");
@@ -127,16 +149,26 @@ async function switchTo(m) {
 // Unload: the engine ends and the GPU has its memory back (POST /models/unload); Load starts it again (/models/load, a
 // few minutes).  Any request to the API loads it too.
 async function loadOrUnload(op) {
-  MS.loadBusy = op === "load" ? "load" : null;
+  if (op === "unload" && await answering()) {
+    const run = (MS.data.models || []).find((x) => x.running);
+    const ok = await confirmDialog(`Unload ${run ? titleOf(run) : "the model"}?`,
+      "<p>An answer is being written. Unloading stops it.</p>", "Stop and unload");
+    if (!ok) return;
+  }
+  MS.loadBusy = op;
   emit();
   try {
-    await api(`models/${op}`, {method: "POST", body: {}});
+    // (the page's Unload stops what runs first: an answer the page lost would otherwise keep the model busy)
+    await api(`models/${op}`, {method: "POST", body: op === "unload" ? {stop_answers: true} : {}});
   } catch (e) {
     toast("error", op === "load" ? "The model did not load" : "The model did not unload", e.message, 8000);
   }
   MS.loadBusy = null;
   await loadModels();
 }
+
+// the running model's state while it loads or unloads (this page's Load / Unload, or a load a request started)
+const busyWord = () => MS.loadBusy === "unload" ? "Unloading…" : MS.loadBusy || (MS.data && MS.data.loading) ? "Loading…" : null;
 
 // ------------------------------------------------------------------ a model's sheet: Overview, Engine, Storage
 // (the engine settings a draft while the sheet is open: Cancel, Close or Esc drop it)
@@ -712,8 +744,8 @@ function Sheet() {
     setTimeout(() => { const b = box.current && box.current.querySelector('.mdl-sheet__tabs [aria-selected="true"]'); if (b) b.focus(); }, 0);
   };
   const r = MS.restart, stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
-  const pill = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || MS.loadBusy ? "info" : MS.data.loaded ? "accent" : "warn"}`}>
-      <i class="status__dot"></i>${stopping ? "Stopping…" : restarting ? "Restarting…" : MS.loadBusy ? "Loading…" : MS.data.loaded ? "Running" : "Unloaded"}</span>`
+  const pill = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || busyWord() ? "info" : MS.data.loaded ? "accent" : "warn"}`}>
+      <i class="status__dot"></i>${stopping ? "Stopping…" : restarting ? "Restarting…" : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Unloaded"}</span>`
     : !m.ok ? html`<span class="pill pill--warn">${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>` : null;
   return html`<div class="dialog-scrim mdl-sheet-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeSheet(); }}>
     <div ref=${box} class="dialog mdl-sheet" role="dialog" aria-modal="true" aria-labelledby="mdl-sheet-title" onKeyDown=${keys}>
@@ -856,11 +888,12 @@ function Leftovers({L}) {
 // is switched to by pointing that config at its folder (POST api/models/switch {quant}), every engine setting kept.
 async function switchQuant(q) {
   const run = (MS.data.models || []).find((x) => x.running), restarts = MS.data.restarts;
-  const name = `Qwen4 35B A3B ${q.quant}`;
+  const name = `Qwen4 35B A3B ${q.quant}`, busy = restarts && await answering();
   const ok = await confirmDialog(`Switch to ${name}?`,
     `<p>The Qwen4 config runs <b>${esc(q.quant)}</b> from <code>${esc(q.folder)}</code>, with the same engine settings; ` +
     "the quant it ran stays in its folder and on this list. " +
-    (restarts ? `Mantissa stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads it: a few minutes.</p>`
+    (restarts ? `Mantissa stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads it: a few minutes.` +
+      (busy ? " The answer being written stops." : "") + "</p>"
       : "This server was not started by mantissa.sh or START-MANTISSA.bat: it applies from Mantissa's next start.</p>"),
     restarts ? "Switch model" : "Start it next");
   if (!ok) return;
@@ -991,7 +1024,7 @@ function Quants({g}) {
       mid=${m.missing && i > 0 ? html`<span class="mdl-q__note is-warn">It can't start: ${m.missing}.</span>` : null}
       state=${i === 0 ? html`<span class="mdl-q__on" title=${running ? `${g.name} runs this quant now` : `${g.name} starts with this quant`}>
           ${running ? "In use" : "Selected"}</span>`
-        : html`${m.ok ? html`<button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r} onClick=${() => switchTo(m)}>
+        : html`${m.ok ? html`<button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r || !!MS.loadBusy} onClick=${() => switchTo(m)}>
             <${Icon} name="swap" sm/>Switch to this</button>` : html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>`}
           <${RowMenu} m=${m} why=${why}/>`}/>`);
   });
@@ -1049,13 +1082,13 @@ function ModelGroup({g}) {
   const n = g.cfgs.length + g.quants.length;
   const cells = [["Size", gb(m.size)], ["Context", ctxfmt(s.context)], ["Draft", shownDraft(s)], ["GPU", gpu.shown],
                  ["Images", s.images ? "on" : m.choices.text_only ? "text only" : "off"]];
-  const state = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || MS.loadBusy ? "info" : MS.data.loaded ? "accent" : "warn"}`} role="status">
-        <i class=${`status__dot${stopping || restarting || MS.loadBusy ? " is-pulse" : ""}`}></i>${stopping ? "Stopping…" : restarting ? "Restarting…"
-          : MS.loadBusy ? "Loading…" : MS.data.loaded ? "Running" : "Unloaded"}</span>`
+  const state = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || busyWord() ? "info" : MS.data.loaded ? "accent" : "warn"}`} role="status">
+        <i class=${`status__dot${stopping || restarting || busyWord() ? " is-pulse" : ""}`}></i>${stopping ? "Stopping…" : restarting ? "Restarting…"
+          : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Unloaded"}</span>`
     : loading ? html`<span class="pill pill--info" role="status"><i class="status__dot is-pulse"></i>Loading…</span>`
     : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span><${RowMenu} m=${m} why=${why}/>`
     : html`${m.used ? html`<span class="mdl-used">used ${relTime(m.used * 1000)}</span>` : null}
-        <button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>
+        <button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r || !!MS.loadBusy} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>
         <${RowMenu} m=${m} why=${why}/>`;
   const title = {Draft: !s.draft ? "Drafting is not a setting of this engine here" : undefined, GPU: gpu.title,
                  Size: `${m.quant}, the quant it ${m.running ? "runs" : "starts with"}`};
@@ -1079,7 +1112,7 @@ function ModelGroup({g}) {
           onClick=${() => openSheet(m, "overview")}><${Icon} name="info" sm/>Details</button>
         <button type="button" class=${`btn btn--ghost btn--sm${sheet === "storage" ? " is-on" : ""}`} aria-haspopup="dialog"
           onClick=${() => openSheet(m, "storage")}><${Icon} name="disk" sm/>Storage</button>
-        ${MS.data.can_unload && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!MS.loadBusy}
+        ${MS.data.can_unload && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!busyWord()}
           onClick=${() => loadOrUnload(MS.data.loaded ? "unload" : "load")}><${Icon} name=${MS.data.loaded ? "stop" : "refresh"} sm/>${MS.data.loaded ? "Unload" : "Load"}</button>` : null}
         <button type="button" class="btn btn--ghost btn--sm mdl-card__del" aria-haspopup="dialog" aria-label=${`Delete ${titleOf(m)}`}
           disabled=${!!why} title=${why || `Delete ${titleOf(m)} and free its disk space`} onClick=${() => askDelete(m)}><${Icon} name="trash" sm/>Delete</button>
@@ -1117,7 +1150,8 @@ export function ModelsPage() {
       </div>
       ${r ? html`<div class="callout callout--info" role="status"><${Icon} name="info" sm/><span>
           <b>${r.why === "switch" ? `Switching to ${r.name}.` : `Restarting ${r.name} with the new engine settings.`}</b>
-          ${" "}Mantissa finishes the answer it is writing, then loads the model (a few minutes). This page reloads when it is back.</span></div>` : null}
+          ${" "}${r.why === "switch" ? "Mantissa loads it now (a few minutes)." : "Mantissa finishes the answer it is writing, then loads the model again (a few minutes)."}
+          ${" "}This page reloads when it is back.</span></div>` : null}
       ${MS.gone ? html`<div class="callout callout--ok" role="status"><${Icon} name="check" sm/><span>
           <b>${MS.gone.name} is deleted.</b>${" "}${MS.gone.files ? `${bytes(MS.gone.freed)} freed on the disk.`
             : MS.gone.folder ? `Its files stay in ${MS.gone.folder}.` : ""}${MS.gone.users.length

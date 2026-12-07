@@ -2442,6 +2442,7 @@ class Service:
         self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
         self.active = 0                                 # requests with the engine now (several: READY multi=<n>)
         self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
+        self.cancels: set = set()                       # every request's cancel, queued or running (stop_answers)
         self.latest_request: RequestStat | None = None  # the request that last got the engine
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
@@ -2715,6 +2716,31 @@ class Service:
             return "unloaded"
         finally:
             self.fifo.release()
+
+    def loading(self) -> bool:
+        """The model being loaded now (ensure_engine: the Models page's Load, or a request that found it unloaded)."""
+        lock = getattr(self, "_engine_start", None)
+        return bool(lock is not None and lock.locked())
+
+    def answering(self) -> int:
+        """Requests running or waiting for the engine now - a web-chat answer the page lost (a reload, a closed window)
+        runs on until it ends, so the page alone does not know."""
+        with self.status_lock:
+            return max(len(self.cancels), int(self.active) + int(self.status.get("queued") or 0))
+
+    def stop_answers(self, wait_s: float = 0.0) -> int:
+        """Stop every answer running or waiting (the Models page's Switch and Unload: the user chose to end them), and
+        with wait_s wait up to that long for them to give the engine back.  How many were stopped."""
+        with self.status_lock:
+            cancels = list(self.cancels)
+        for c in cancels:
+            c.set()
+        if cancels:
+            print(f"[mantissa] {len(cancels)} answer(s) stopped for the Models page", flush=True)
+        end = time.monotonic() + wait_s
+        while wait_s and self.answering() and time.monotonic() < end:
+            time.sleep(0.05)
+        return len(cancels)
 
     def idle_limit(self) -> float:
         """Seconds without a request before the model unloads: the last request's keep_alive, else the config's
@@ -3052,7 +3078,9 @@ class Service:
                    running=Path(self.config_path).name if self.config_path else None,
                    restarting=getattr(self, "model_restart", None),
                    deleted=getattr(self, "deleted", None),          # (the model running before, deleted at this start)
-                   loaded=not hasattr(self.engine, "alive") or bool(self.engine.alive()),
+                   loaded=(not hasattr(self.engine, "alive") or bool(self.engine.alive())) and not self.loading(),
+                   loading=self.loading(),                          # (the weights being read: neither Load nor Unload)
+                   answering=self.answering(),                      # (answers running or waiting: Switch / Unload stop them)
                    can_unload=all(hasattr(self.engine, x) for x in ("close", "restart", "alive")),
                    pull=self.pull_slot().snapshot(),                # (the download running now, or the last one)
                    leftovers=models.leftovers(self.models_root()),
@@ -3287,13 +3315,16 @@ class Service:
         note = {"config": str(p.resolve()), "port": port, "why": why, "time": time.time(),
                 # (a model not loaded yet stays so after its settings or the address change; a switch loads the one
                 #  chosen)
-                "unloaded": self.standby is not None and why != "switch"}
+                "unloaded": why != "switch" and (self.standby is not None or bool(self.unloaded) or
+                                                 (hasattr(self.engine, "alive") and not self.engine.alive()))}
         (self.models_root() / models.SWITCH_FILE).write_text(json.dumps(note), encoding="utf-8")
         self.model_restart = {"to": p.name, "why": why, "started": time.time()}
         threading.Thread(target=self._restart_for_models, args=(p.name, why), daemon=True).start()
 
     def _restart_for_models(self, name: str, why: str):
         time.sleep(0.5)                                  # (the answer to the page goes out first)
+        if why == "switch":                              # (the answers of the model that goes end here: an Inkling
+            self.stop_answers()                          #  answer could think for half an hour before the switch)
         with self.fifo:                                  # the request in flight finishes first
             print(f"[mantissa] starting again with {name} ..." if why == "switch" else
                   "[mantissa] starting again on the new address ..." if why == "access" else
@@ -3465,6 +3496,7 @@ class Service:
         else:
             state = "unloaded" if self.unloaded else "idle"
         live = {"state": state, "queued": s.get("queued", 0), "active": active,   # (answering at once: --parallel)
+                "loading": self.loading(),          # (the model being loaded now: the Models page's Load, or a request)
                 "writing": writing, "spec_off": spec_off,   # (the request(s) running asked for no drafting)
                 "phase": s.get("phase") if s.get("busy") else None,
                 "prompt_tokens": s.get("prompt_tokens") if s.get("busy") else None,
@@ -4464,6 +4496,9 @@ class Service:
             queued = True                               # counted as waiting until its turn comes (below, or in finally)
         hold = [False, False]                           # holds the FIFO (fair slices let go of it); counts as active
         asked = time.monotonic()
+        if cancel is not None:
+            with self.status_lock:
+                self.cancels.add(cancel)
         try:
             yield from self._queue_wait(hold, cancel)   # (#483: keep-alives while queued; the turn taken there)
             with self._turn(hold, cancel):
@@ -4828,6 +4863,7 @@ class Service:
                 Path(emb).unlink(missing_ok=True)
             book = None                                 # (the savings' count: after the lock, it writes a file)
             with self.status_lock:
+                self.cancels.discard(cancel)
                 self.current_requests.discard(stat)
                 if counted:
                     # only this request's DONE counts: same object means no DONE arrived (death, error, disconnect);
@@ -5170,6 +5206,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 last["usage"]["completion_tokens_details"] = {"reasoning_tokens": x["reasoning_tokens"]}
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
+            if x["finish"] == "cancel":                 # (stopped here - the page's Stop, or the Models page's Switch or
+                last["strata_stopped"] = True           #  Unload: the web app marks the answer stopped, not complete)
             yield last
 
 
@@ -5654,6 +5692,8 @@ def make_handler(svc: Service):
                 self._json(404, {"error": {"message": "model not found"}})
                 return
             if op == "unload":
+                if (body or {}).get("stop_answers") is True:   # the Models page's Unload: what runs stops first
+                    svc.stop_answers(wait_s=15)
                 state = svc.unload()
                 if state == "busy":
                     self._json(409, {"error": {"message": "a request is running or waiting; unload when idle"}})

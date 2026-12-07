@@ -461,6 +461,7 @@ export async function answer(resumeJob = null) {
         }
         if (j.error) { finished = true; throw Object.assign(new Error(j.error.message || "the engine reported an error"), {engine: true}); }
         if (j.usage) usage = j.usage;
+        if (j.strata_stopped) m.stopped = true;               // (stopped on the server: a switch or an unload)
         if (j.timings) m.timings = j.timings;
         if (j.strata_mcp) { onTool(m, j.strata_mcp); emit(); }
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};

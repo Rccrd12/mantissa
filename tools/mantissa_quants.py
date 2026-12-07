@@ -211,4 +211,8 @@ def config_label(cfg: dict) -> str | None:
     not write."""
     if not isinstance(cfg.get("installer"), dict):
         return None
-    return shown(family_of(cfg), config_key(cfg))
+    fam, key = family_of(cfg), config_key(cfg)
+    if fam == "ik2" and "mini" in str(cfg.get("model_name") or "").lower():   # (Inkling 2 Mini, not Inkling 2)
+        what = tier(fam, key) or OTHERS.get((fam, key)) or key
+        return "Inkling-2-Mini" + (SEP + what if what else "")
+    return shown(fam, key)
