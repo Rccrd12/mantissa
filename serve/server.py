@@ -3086,8 +3086,15 @@ class Service:
                    # (none while a download runs: its folder looks unused until the setup writes its config)
                    leftovers=models.leftovers(self.models_root()) if not self.pull_slot().busy() else
                    {"folders": [], "items": [], "bytes": 0},
-                   quants=models.downloaded_quants(self.models_root()))   # (Qwen4's other quants, downloaded here)
+                   quants=self._quants_here())                       # (Qwen4's other quants, downloaded here)
         return out
+
+    def _quants_here(self) -> list:
+        """models.downloaded_quants, without the one the download running sets up: its files are whole before the setup
+        has checked them and built its pack - it stays the download's row (its progress, Cancel) until the setup ends."""
+        slot = self.pull_slot()
+        busy = slot.current.id if slot.busy() else None
+        return [q for q in models.downloaded_quants(self.models_root()) if q["id"] != busy]
 
     def _model_path(self, name) -> Path:
         name = str(name or "")
@@ -5820,7 +5827,10 @@ def make_handler(svc: Service):
                 self._json(200, self._mapi_ps())
             elif path == "/api/catalog":
                 run = models.read(Path(svc.config_path)) if svc.config_path else None   # (its backend: the files offered)
-                self._json(200, {"models": model_pull.catalog(svc.models_root(), cfg=run), "pull": svc.pull_slot().snapshot(),
+                slot = svc.pull_slot()
+                self._json(200, {"models": model_pull.catalog(svc.models_root(), cfg=run,
+                                                              setting_up=slot.current.id if slot.busy() else None),
+                                 "pull": slot.snapshot(),
                                  "restarts": bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE"))})
             elif path == "/api/pull/status":
                 self._json(200, {"pull": svc.pull_slot().snapshot()})

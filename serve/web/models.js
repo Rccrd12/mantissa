@@ -794,6 +794,20 @@ function watchPull() {
   }, 2000);
 }
 
+// what the download is doing, in words: the bytes coming in, then the setup's own work on them (it reads every file's
+// sha256, builds the pack and the drafter, maybe measures the speed) - each with its share, the Cancel button still there
+const PHASES = {check: "Checking the files", copy: "Copying the files", prepare: "Preparing the model",
+  measure: "Measuring the speed on this PC", finish: "Finishing"};
+function pullText(p) {
+  const words = PHASES[p.phase];
+  if (words) return p.phase_percent != null ? `${words} · ${p.phase_percent}%` : `${words}…`;
+  if (!p.total) return p.phase === "download" ? "Downloading…" : "The setup is starting…";
+  return `${bytes(p.completed)} of ${bytes(p.total)}${p.percent != null ? ` · ${p.percent}%` : ""}` +
+    `${p.bytes_per_s ? ` · ${fmt(p.bytes_per_s / 1e6, 0)} MB/s` : ""}`;
+}
+// the bar: the bytes' share while they come in, then the phase's (full when the setup does not say it)
+const pullPct = (p) => (PHASES[p.phase] ? (p.phase_percent != null ? p.phase_percent : 100) : p.percent);
+
 async function startPull(c) {
   try {
     const out = await api("api/pull", {method: "POST", body: {model: c.id, detach: true}});
@@ -818,7 +832,7 @@ function Download() {
   const C = MS.cat, p = C && C.pull, busy = pulling(p);
   const row = (c) => {
     const mine = p && p.model === c.id && (busy || p.state === "error");
-    const pct = mine && p.percent != null ? p.percent : null;
+    const pct = mine ? pullPct(p) : null;
     return html`<div class="mdl-row mdl-row--dl" key=${c.id}><div class="mdl-row__line">
       <span class="mdl-row__main"><span class="mdl-row__ic"><${Icon} name="download" sm/></span>
         <span class="mdl-row__name"><b title=${c.name}>${c.name}</b><span>${[c.group === "other" && c.by ? `by ${c.by}` : "", c.note || ""].filter(Boolean).join(" · ")}</span></span></span>
@@ -826,8 +840,7 @@ function Download() {
       <span class="mdl-prog">${mine ? html`<span class=${`mdl-prog__bar${p.state === "error" ? " is-error" : ""}`} role=${busy ? "progressbar" : "alert"} aria-valuemin="0" aria-valuemax="100"
             aria-valuenow=${pct == null ? undefined : pct} aria-label=${`Downloading ${c.name}`}><i style=${`width:${pct == null ? 4 : pct}%`}></i></span>
           <span class="mdl-prog__txt num">${p.state === "error" ? `It stopped: ${p.error}`
-            : p.total ? `${bytes(p.completed)} of ${bytes(p.total)}${pct != null ? ` · ${pct}%` : ""}${p.bytes_per_s ? ` · ${fmt(p.bytes_per_s / 1e6, 0)} MB/s` : ""}`
-            : p.message || "The setup is starting…"}</span>`
+            : pullText(p)}</span>`
         : busy && !c.installed ? html`<span class="mdl-prog__txt">waits for the download running</span>` : null}</span>
       <span class="mdl-row__state">${c.installed ? html`<span class="pill pill--accent">Installed</span>`
         : mine && busy ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${cancelPull}>Cancel</button>`
@@ -1041,14 +1054,13 @@ function Quants({g}) {
   const mine = (c) => p && p.model === c.id && (busy || p.state === "error");
   const cat = g.cat.filter((c) => open || mine(c));
   const dl = (c) => {
-    const pct = mine(c) && p.percent != null ? p.percent : null;
+    const pct = mine(c) ? pullPct(p) : null;
     return html`<${QuantLine} key=${c.id} cls=" mdl-q--dl" name=${quantOf(c)} label=${`${g.name} ${quantOf(c)}, to download`}
       size=${c.size_gb ? html`<${Mn} v=${c.size_gb} unit="GB"/>` : "–"} sub=${c.note || null}
       mid=${mine(c) ? html`<span class="mdl-prog"><span class=${`mdl-prog__bar${p.state === "error" ? " is-error" : ""}`} role=${busy ? "progressbar" : "alert"}
             aria-valuemin="0" aria-valuemax="100" aria-valuenow=${pct == null ? undefined : pct} aria-label=${`Downloading ${quantOf(c)}`}><i style=${`width:${pct == null ? 4 : pct}%`}></i></span>
           <span class="mdl-prog__txt num">${p.state === "error" ? `It stopped: ${p.error}`
-            : p.total ? `${bytes(p.completed)} of ${bytes(p.total)}${pct != null ? ` · ${pct}%` : ""}${p.bytes_per_s ? ` · ${fmt(p.bytes_per_s / 1e6, 0)} MB/s` : ""}`
-            : p.message || "The setup is starting…"}</span></span>`
+            : pullText(p)}</span></span>`
         : busy ? html`<span class="mdl-q__note">waits for the download running</span>` : null}
       state=${mine(c) && busy ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${cancelPull}>Cancel</button>`
         : html`<button type="button" class="btn btn--ghost btn--sm" disabled=${busy} onClick=${() => startPull(c)}><${Icon} name="download" sm/>Download</button>`}/>`;
