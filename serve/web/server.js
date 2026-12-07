@@ -339,6 +339,7 @@ export function sharedDefaults(s) {
   for (const k of PENALTIES) if (s[k] !== "" && s[k] != null && Number.isFinite(+s[k])) d[k] = +s[k];   // (only those set)
   if (s.seed) d.seed = +s.seed;
   if (s.max) d.max_tokens = +s.max;
+  if (s.block_cjk && S.health && S.health.block_cjk) d.block_cjk = true;
   return d;
 }
 export async function saveShared(on) {

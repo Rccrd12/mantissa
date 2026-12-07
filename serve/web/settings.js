@@ -330,7 +330,8 @@ function ChatDefaults({flash}) {
     } catch (e) { toast("error", "Not saved for other apps", e.message, 6000); }
   };
   const names = {reasoning_effort: "thinking", temperature: "temperature", top_p: "top-p", top_k: "top-k", min_p: "min-p", seed: "seed", max_tokens: "max tokens",
-                 repetition_penalty: "repetition penalty", frequency_penalty: "frequency penalty", presence_penalty: "presence penalty"};
+                 repetition_penalty: "repetition penalty", frequency_penalty: "frequency penalty", presence_penalty: "presence penalty",
+                 block_cjk: "CJK characters blocked"};
   const sharedNow = S.shared.on && S.shared.now && Object.keys(S.shared.now).length
     ? "API clients get now: " + Object.entries(S.shared.now).map(([k, v]) => `${names[k] || k} ${v}`).join(", ")
     : "API clients get them for anything they don't set themselves.";
@@ -364,6 +365,9 @@ function ChatDefaults({flash}) {
         <input class="input" inputmode="decimal" placeholder=${ph} value=${P[k]} aria-label=${`${label} penalty`}
           onInput=${(e) => set({[k]: e.target.value.replace(/[^\d.]/g, "")})}/></label>`)}
     </div></div><//>
+    ${S.health && S.health.block_cjk ? html`<${Group} cap="Answers">
+    <${Row} icon="chat" label="Block Chinese, Japanese and Korean characters" sub="Only in the answer: the thinking stays as the model writes it.">
+      <${Switch} label="Block Chinese, Japanese and Korean characters" on=${!!P.block_cjk} onChange=${(v) => set({block_cjk: v})}/><//><//>` : null}
     <${Group} cap="Other apps" note="The OpenAI and Anthropic APIs both take them: a request's own settings still win.">
     <${Row} icon="swap" label="Use these for other apps too" sub=${sharedNow}>
       <${Switch} label="Use these for other apps too" on=${S.shared.on} onChange=${share}/><//><//>`;
