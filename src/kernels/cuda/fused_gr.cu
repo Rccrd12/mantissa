@@ -232,6 +232,53 @@ __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
     for (int i = t; i < D; i += THREADS) xn[i] *= s_rs[i / N];
 }
 
+// gr_norm_multi_kernel with a block per (token, stream): where N is a multiple of THREADS * 4, thread t's float4s of
+// stream c are exactly the ones it added into ss[c] there, in the same order, and the block's warp and part sums are
+// the same steps - so the same rs and xn bits, from 4 times the blocks (a window's T blocks left most SMs idle).
+template <int N>
+__global__ void __launch_bounds__(THREADS) gr_norm_split_kernel(GrMulti m) {
+    STRATA_PDL_ENTRY();
+    static_assert(N % (THREADS * 4) == 0, "gr_norm_split_kernel: a stream is whole steps of the block");
+    __shared__ float part[WARPS];
+    __shared__ float s_rs;
+    const int tok = blockIdx.x / HC, c = blockIdx.x % HC;
+    const FusedGrArgs& a = m.a[tok];
+    float* xn = m.xn + (size_t) tok * D_OF<N>;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+    float ss = 0.0f;
+    for (int i = c * N + t * 4; i < (c + 1) * N; i += THREADS * 4) {
+        const int d = i - c * N;
+        float4 r = *reinterpret_cast<const float4*>(a.R + i);
+        if (a.apply) {
+            const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
+            r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
+            r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+        }
+        const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
+        float sq = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+        ss += sq;
+        *reinterpret_cast<float4*>(xn + i) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+    }
+    const float v = warp_sum(ss);
+    if (lane == 0) part[warp] = v;
+    __syncthreads();
+    if (t == 0) {
+        float sum = 0.0f;
+        for (int w = 0; w < WARPS; ++w) sum += part[w];
+        s_rs = rsqrtf(sum / (float) N + a.eps);
+        a.rs[c] = s_rs;
+    }
+    __syncthreads();
+    for (int i = c * N + t; i < (c + 1) * N; i += THREADS) xn[i] *= s_rs;
+}
+
+// MANTISSA_HC_NORM_SPLIT=0: the norm a block per token again (A/B runs)
+inline bool norm_split() {
+    static const bool on = [] { const char* e = std::getenv("MANTISSA_HC_NORM_SPLIT"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
 template <int N> constexpr int TILE_OF = N;       // xn floats per token staged at a time: 320 chunks of 8, 10 per lane at 2560
 // the tile must divide D = 4 N and hold whole uint4 chunks for every lane (TQ = TILE / 8 / 32 per lane)
 template <int N> constexpr bool TILE_OK = D_OF<N> % TILE_OF<N> == 0 && TILE_OF<N> % 256 == 0;
@@ -364,7 +411,12 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
     cudaStream_t st = (cudaStream_t) stream;
     m.xn = xn_scratch;
     m.T = n_tok;
-    strata::kernels::pdl::launch(gr_norm_multi_kernel<N>, n_tok, THREADS, 0, st, m);
+    if constexpr (N % (THREADS * 4) == 0) {
+        if (norm_split()) strata::kernels::pdl::launch(gr_norm_split_kernel<N>, n_tok * HC, THREADS, 0, st, m);
+        else strata::kernels::pdl::launch(gr_norm_multi_kernel<N>, n_tok, THREADS, 0, st, m);
+    } else {
+        strata::kernels::pdl::launch(gr_norm_multi_kernel<N>, n_tok, THREADS, 0, st, m);
+    }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
     // the shared-memory opt-in is a per-DEVICE setting: once per device, not once per process (a layer split
     // runs this kernel on two cards)

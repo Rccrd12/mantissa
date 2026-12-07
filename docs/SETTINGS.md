@@ -105,6 +105,8 @@ the same tokens.
 of the pack's BF16 copy: about 320 MB of VRAM goes to the expert cache instead (on the 8 GB laptop 1354 slots instead
 of 1187, and +5-6 tok/s decode in the field tests). Answers can differ slightly from the BF16 copy, because they use
 the file's exact values. `MANTISSA_HC_NATIVE=0` goes back to the BF16 copy.
+In a decode window the read's norm takes a block per token and stream instead of one per token (a window's 8 blocks
+left most of the GPU idle); the same bits. `MANTISSA_HC_NORM_SPLIT=0` keeps a block per token.
 
 ## Inkling 2 Mini
 
