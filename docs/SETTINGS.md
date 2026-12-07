@@ -126,6 +126,11 @@ the file's exact values. `MANTISSA_HC_NATIVE=0` goes back to the BF16 copy.
 In a decode window the read's norm takes a block per token and stream instead of one per token (a window's 8 blocks
 left most of the GPU idle), and its down step copies the next activation tile in while it uses this one; the same
 bits. `MANTISSA_HC_NORM_SPLIT=0` keeps a block per token, `MANTISSA_HC_DOWN_DB=0` one tile at a time.
+Each weight chunk is turned into floats once for all the window's tokens (a byte permute and an add, not an I2F), the
+activations sit in shared memory without bank conflicts, the up step keeps its activations in registers and reduces
+the window's sums together, and both steps are built once a window size so a chunk's dots run side by side: on the
+laptop (IQ3_XXS, JSON) down + up went from 5.4 to 4.5 ms a round, the same bits. `MANTISSA_HC_UP_REG=0` brings back
+the up step of shared-memory reads, `MANTISSA_HC_STATIC_T=0` the window size read at run time.
 
 ## Inkling 2 Mini
 
