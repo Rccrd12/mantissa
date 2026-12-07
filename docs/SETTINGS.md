@@ -57,7 +57,10 @@ once and applied to every token's activations, the IQ3_XXS grid read from shared
 shared by at most 24 rows of thread blocks (`MANTISSA_HIT_GY=n` sets the 24, 0 for one row per group). The sums are the
 same bits. On an RTX 5070 Laptop (Qwen4 35B IQ3_XXS, JSON) the VRAM experts take 10.4 ms a window instead of 14.8; the
 tokens a second gain less (+1.6%), because the GPU then waits on the CPU's experts. `MANTISSA_HIT_MULTI=0` keeps one
-token at a time (an A/B arm).
+token at a time (an A/B arm). A down row of 16 calls (n_ff 512 of an i-quant) takes two a warp instead of leaving
+half of its warp idle (`MANTISSA_DOWN_H16=0`: a warp a row), and the swiglu and the q8_1 quantize between gate/up and
+down are one kernel over the entries the window uses (`MANTISSA_EXPERT_FUSE=0`: two, over every possible entry); the
+same bits either way.
 
 **The window's size after slow rounds.** DFlash 2's window takes the size that commits the most tokens a millisecond by
 each size's measured round time. A round's time moves with the experts it reads, not only with its size, so a few slow

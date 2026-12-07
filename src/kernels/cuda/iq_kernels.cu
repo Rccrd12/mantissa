@@ -804,19 +804,81 @@ __device__ __forceinline__ int down_rows(const uint8_t* wr, const block_q8_1* hq
     return e;
 }
 
+// A down row of 16 calls (n_ff 512 of an i-quant: 2 blocks of 8) leaves half of row_dot's warp idle: two rows a warp,
+// a half-warp each, lane t making the call lane t made.  row_dot's sum is then (s + lane t + 16's 0) and the xor
+// 8, 4, 2, 1 steps, which stay inside the half: the same bits.
+template<int TY, int NC>
+__device__ __forceinline__ void row_dot_h16(const uint8_t* row, const block_q8_1* x, int xb, int t, float* s,
+                                            const uint32_t* grid) {
+    using F = Fmt<TY>;
+    const int kbx = t / F::ipb, iqs = F::step * (t % F::ipb);
+    const block_q8_1* base = x + (size_t) kbx * (F::qk / 32);
+    if constexpr (kSplit<TY>) {
+        if constexpr (TY != 18) (void) grid;
+        const typename Split<TY>::W w = Split<TY>::load(row, kbx, iqs, TY == 18 && grid == nullptr ? iq3xxs_grid : grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) s[c] = __fadd_rn(0.0f, Split<TY>::apply(w, base + (size_t) c * (size_t) xb, iqs));
+    } else {
+        (void) grid;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) s[c] = __fadd_rn(0.0f, F::dot(row, base + (size_t) c * (size_t) xb, kbx, iqs));
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        s[c] = __fadd_rn(s[c], 0.0f);   // (row_dot's xor-16 step: the idle half's 0)
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+    }
+}
+
+template<int TD, int NC>
+__device__ __forceinline__ int down_rows_h16(const uint8_t* wr, const block_q8_1* hq, int hb, int t, bool st,
+                                             const int32_t* ent_dst, int e, int e1, float* out, int64_t n_embd, int r,
+                                             const uint32_t* grid) {
+    for (; e + NC <= e1; e += NC) {
+        float s[NC];
+        row_dot_h16<TD, NC>(wr, hq + (size_t) e * hb, hb, t, s, grid);
+        if (st && t == 0) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) out[(size_t) ent_dst[e + c] * n_embd + r] = s[c];
+        }
+    }
+    return e;
+}
+
 template<int TD>
 __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                           const int32_t* __restrict__ grp_start,
                                                           const int32_t* __restrict__ n_groups,
                                                           const int32_t* __restrict__ ent_dst,
                                                           const block_q8_1* __restrict__ hq, NativeExpertLayout L,
-                                                          float* __restrict__ out, int wide) {
+                                                          float* __restrict__ out, int wide, int h16) {
     STRATA_PDL_ENTRY();
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
     __shared__ uint32_t grid_buf[kStageGrid<TD> ? 256 : 1];
     const uint32_t* grid = wide ? stage_grid<TD>(grid_buf) : nullptr;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (h16) {   // 16 rows a block, two a warp (the caller checked the row is 16 calls)
+        const int r = blockIdx.x * 16 + warp * 2 + (lane >> 4), t = lane & 15;
+        if (blockIdx.x * 16 + warp * 2 >= L.n_embd) return;   // (both halves: the shuffles keep the whole warp)
+        const bool st = r < L.n_embd;
+        const int rr = st ? r : (int) L.n_embd - 1;
+        const size_t w_off = L.down_off + (size_t) rr * L.d_row;
+        const int hb = (int) (L.n_ff / 32);
+        for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+            const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+            const int e1 = grp_start[g + 1];
+            int e = grp_start[g];
+            if (wide) {
+                e = down_rows_h16<TD, 4>(wr, hq, hb, t, st, ent_dst, e, e1, out, L.n_embd, rr, grid);
+                if (e + 3 == e1) e = down_rows_h16<TD, 3>(wr, hq, hb, t, st, ent_dst, e, e1, out, L.n_embd, rr, grid);
+                e = down_rows_h16<TD, 2>(wr, hq, hb, t, st, ent_dst, e, e1, out, L.n_embd, rr, grid);
+            }
+            e = down_rows_h16<TD, 1>(wr, hq, hb, t, st, ent_dst, e, e1, out, L.n_embd, rr, wide ? grid : nullptr);
+        }
+        return;
+    }
     const int r = blockIdx.x * 8 + warp;
     if (r >= L.n_embd) return;
     const size_t w_off = L.down_off + (size_t) r * L.d_row;
@@ -850,6 +912,36 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __
         sum += __shfl_xor_sync(0xffffffffu, sum, o);
     }
     const float d = fminf(amax / 127.0f, 65504.0f);   // finite in FP16 (upstream #1448); below that nothing changes
+    const int8_t q = amax == 0.0f ? 0 : fmaxf(-127.0f, fminf(127.0f, roundf(xi / d)));
+    const long long ib = i / 32, iqs = i % 32;
+    y[ib].qs[iqs] = q;
+    if (iqs == 0) y[ib].ds = make_half2(d, fmaxf(-65504.0f, fminf(65504.0f, sum)));
+}
+
+// swiglu_entries_kernel and quantize_q8_1_kernel in one, over the entries the groups use (grp_start[n_groups] of the
+// cap_entries the launch covers): the same h, in a register instead of a round trip, so the same q8_1 bits.
+__global__ void swiglu_q8_1_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                           block_q8_1* __restrict__ y, float limit, const int32_t* __restrict__ grp_start,
+                                           const int32_t* __restrict__ n_groups, int n_ff, long long cap) {
+    STRATA_PDL_ENTRY();
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cap || i >= (long long) grp_start[*n_groups] * n_ff) return;   // (n_ff % 32 == 0: whole warps leave)
+    float xi;
+    if (limit == INFINITY) {
+        const float g = gate[i];
+        xi = (g / (1.0f + __expf(-g))) * up[i];
+    } else {
+        const float g = fminf(gate[i], limit);
+        const float u = fminf(fmaxf(up[i], -limit), limit);
+        xi = (g / (1.0f + expf(-g))) * u;
+    }
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const float d = fminf(amax / 127.0f, 65504.0f);
     const int8_t q = amax == 0.0f ? 0 : fmaxf(-127.0f, fminf(127.0f, roundf(xi / d)));
     const long long ib = i / 32, iqs = i % 32;
     y[ib].qs[iqs] = q;
@@ -1418,6 +1510,28 @@ static int hit_grid_rows() {
     return n;
 }
 
+// MANTISSA_EXPERT_FUSE=0: swiglu and the q8_1 quantize as two kernels over every possible entry again (A/B runs)
+static bool expert_fuse() {
+    static const bool on = [] { const char* e = std::getenv("MANTISSA_EXPERT_FUSE"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+// The down rows that take two a warp (row_dot_h16): 16 calls a row.  MANTISSA_DOWN_H16=0: a warp a row (A/B runs).
+static int down_calls(int t, int64_t n_ff) {
+    switch (t) {
+        case 6: return (int) (n_ff / 32) * 2;
+        case 20: return (int) (n_ff / 32) * 2;
+        case 42: return (int) (n_ff / 64) * 2;
+        case 10: case 11: case 12: case 13: return (int) (n_ff / 256) * 16;
+        case 14: return (int) (n_ff / 256) * 32;
+        default: return (int) (n_ff / 256) * 8;   // the i-quants 16..23, 29
+    }
+}
+static bool down_h16(const NativeExpertLayout& L) {
+    static const bool on = [] { const char* e = std::getenv("MANTISSA_DOWN_H16"); return !(e && e[0] == '0'); }();
+    return on && L.n_ff % 256 == 0 && down_calls(L.d_type, L.n_ff) == 16;
+}
+
 // MANTISSA_HIT_MULTI=0: a group's entries one at a time again (each re-reading the weight row), for A/B runs
 static bool hit_multi() {
     static const bool on = [] {
@@ -1487,26 +1601,32 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     check("native_expert_grouped/gu");
     const long long nh = (long long) cap_entries * L.n_ff;
-    strata::kernels::pdl::launch(swiglu_entries_kernel, (unsigned) ((nh + 255) / 256), 256, 0, s, gate, up, h, swiglu_limit, nh);
-    strata::kernels::pdl::launch(quantize_q8_1_kernel, (unsigned) ((nh + 255) / 256), 256, 0, s, h, hq, nh);
-    const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) gy);
+    if (expert_fuse() && L.n_ff % 32 == 0) {
+        strata::kernels::pdl::launch(swiglu_q8_1_entries_kernel, (unsigned) ((nh + 255) / 256), 256, 0, s, gate, up, hq,
+                                     swiglu_limit, grp_start, n_groups, (int) L.n_ff, nh);
+    } else {
+        strata::kernels::pdl::launch(swiglu_entries_kernel, (unsigned) ((nh + 255) / 256), 256, 0, s, gate, up, h, swiglu_limit, nh);
+        strata::kernels::pdl::launch(quantize_q8_1_kernel, (unsigned) ((nh + 255) / 256), 256, 0, s, h, hq, nh);
+    }
+    const int h16 = down_h16(L) ? 1 : 0;
+    const dim3 gd((unsigned) (h16 ? (L.n_embd + 15) / 16 : (L.n_embd + 7) / 8), (unsigned) gy);
     switch (L.d_type) {
-        case 6: strata::kernels::pdl::launch(native_down_kernel<6>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 18: strata::kernels::pdl::launch(native_down_kernel<18>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 20: strata::kernels::pdl::launch(native_down_kernel<20>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 23: strata::kernels::pdl::launch(native_down_kernel<23>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 42: strata::kernels::pdl::launch(native_down_kernel<42>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 10: strata::kernels::pdl::launch(native_down_kernel<10>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 11: strata::kernels::pdl::launch(native_down_kernel<11>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 12: strata::kernels::pdl::launch(native_down_kernel<12>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 13: strata::kernels::pdl::launch(native_down_kernel<13>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 14: strata::kernels::pdl::launch(native_down_kernel<14>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 16: strata::kernels::pdl::launch(native_down_kernel<16>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 17: strata::kernels::pdl::launch(native_down_kernel<17>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 19: strata::kernels::pdl::launch(native_down_kernel<19>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 21: strata::kernels::pdl::launch(native_down_kernel<21>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 22: strata::kernels::pdl::launch(native_down_kernel<22>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
-        case 29: strata::kernels::pdl::launch(native_down_kernel<29>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide); break;
+        case 6: strata::kernels::pdl::launch(native_down_kernel<6>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 18: strata::kernels::pdl::launch(native_down_kernel<18>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 20: strata::kernels::pdl::launch(native_down_kernel<20>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 23: strata::kernels::pdl::launch(native_down_kernel<23>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 42: strata::kernels::pdl::launch(native_down_kernel<42>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 10: strata::kernels::pdl::launch(native_down_kernel<10>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 11: strata::kernels::pdl::launch(native_down_kernel<11>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 12: strata::kernels::pdl::launch(native_down_kernel<12>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 13: strata::kernels::pdl::launch(native_down_kernel<13>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 14: strata::kernels::pdl::launch(native_down_kernel<14>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 16: strata::kernels::pdl::launch(native_down_kernel<16>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 17: strata::kernels::pdl::launch(native_down_kernel<17>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 19: strata::kernels::pdl::launch(native_down_kernel<19>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 21: strata::kernels::pdl::launch(native_down_kernel<21>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 22: strata::kernels::pdl::launch(native_down_kernel<22>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 29: strata::kernels::pdl::launch(native_down_kernel<29>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); return false;
     }
     check("native_expert_grouped/down");

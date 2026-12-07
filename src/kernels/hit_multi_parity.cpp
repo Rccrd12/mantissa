@@ -36,8 +36,10 @@ struct Case { int gu, u, d; };
 
 // one layer: NE experts, T tokens each routed to K of them; the grouped plan (one group an expert, its entries
 // together) against the single plan (one group an entry), the same entry order so the scratch rows match
-int run(const Case& c, int seed) {
-    const int64_t H = 512, FF = 256;
+uint64_t g_hash = 1469598103934665603ull;   // FNV-1a of every grouped output's bits, over all the cases
+
+int run(const Case& c, int seed, int64_t FF) {
+    const int64_t H = 512;
     const int NE = 6, T = 8, K = 4, NT = T * K;
     const auto L = strata::kernels::native_expert_layout(c.gu, c.u, c.d, H, FF);
     if (L.bytes == 0) { std::printf("  %d/%d/%d: no layout\n", c.gu, c.u, c.d); return 1; }
@@ -115,13 +117,16 @@ int run(const Case& c, int seed) {
     CK(cudaMemcpy(s.data(), out_s, s.size() * 4, cudaMemcpyDeviceToHost));
     size_t diff = 0, nonzero = 0;
     for (size_t i = 0; i < g.size(); ++i) {
+        uint32_t b;
+        std::memcpy(&b, &g[i], 4);
+        for (int k = 0; k < 4; ++k) g_hash = (g_hash ^ ((b >> (8 * k)) & 0xFF)) * 1099511628211ull;
         diff += std::memcmp(&g[i], &s[i], 4) != 0;
         nonzero += g[i] != 0.0f;
     }
     for (void* p : {(void*) dw, d_tok, d_dst, d_x, d_gptr, d_gst, d_sptr, d_sst, d_ng, d_nsg, scr, (void*) out_g, (void*) out_s})
         cudaFree(p);
-    std::printf("  gate %2d up %2d down %2d: %d groups (sizes 1:%d 2:%d 3:%d 4:%d 5-8:%d), %zu values differ, %zu nonzero%s\n",
-                c.gu, c.u, c.d, ng, sizes[1], sizes[2], sizes[3], sizes[4], sizes[5] + sizes[6] + sizes[7] + sizes[8],
+    std::printf("  n_ff %3lld gate %2d up %2d down %2d: %d groups (sizes 1:%d 2:%d 3:%d 4:%d 5-8:%d), %zu values differ, %zu nonzero%s\n",
+                (long long) FF, c.gu, c.u, c.d, ng, sizes[1], sizes[2], sizes[3], sizes[4], sizes[5] + sizes[6] + sizes[7] + sizes[8],
                 diff, nonzero, ok ? "" : " (not launched)");
     return (!ok || diff != 0 || nonzero < g.size() / 2) ? 1 : 0;
 }
@@ -137,7 +142,10 @@ int main() {
         {14, 14, 10}, {42, 42, 11}, {18, 21, 23}, {16, 23, 18},
     };
     int fails = 0, seed = 7;
-    for (const auto& c : cases) fails += run(c, seed++);
+    for (const int64_t ff : {256, 512})   // (512: an i-quant down row of 16 calls, two a warp)
+        for (const auto& c : cases) fails += run(c, seed++, ff);
+    // the same hash with MANTISSA_DOWN_H16=0, MANTISSA_EXPERT_FUSE=0 or MANTISSA_HIT_MULTI=0: the same bits
+    std::printf("hit_multi_parity: outputs hash %016llx\n", (unsigned long long) g_hash);
     std::printf("hit_multi_parity: %s\n", fails ? "FAILED" : "OK");
     return fails ? 1 : 0;
 }
