@@ -173,6 +173,9 @@ def main():
     ap.add_argument("--pdl-ab", action="store_true",
                     help="every arm twice in turn, the first with MANTISSA_PDL=1, the second with MANTISSA_PDL=0 "
                          "(name-pdl0), with the generated ids compared")
+    ap.add_argument("--ab", metavar="NAME=VALUE",
+                    help="every arm twice in turn, the second with NAME=VALUE in its environment (name-b), in ABBA "
+                         "order, with the generated ids compared (e.g. MANTISSA_POOL_FUSED=0)")
     ap.add_argument("--seed", type=int, default=1, help="the sampling seed of bconv and bprose (each run the same)")
     ap.add_argument("--extra", default="", help="more CLI args for every run, split on spaces (e.g. '--pcie-frac 0.7')")
     a = ap.parse_args()
@@ -223,8 +226,10 @@ def main():
     for cyc in range(a.cycles):
         for n in names:
             runs = [(nm, ex, None) for nm, ex in arms]
-            if a.pdl_ab:
-                runs = [x for nm, ex in arms for x in ((nm, ex, {"MANTISSA_PDL": "1"}), (nm + "-pdl0", ex, {"MANTISSA_PDL": "0"}))]
+            if a.pdl_ab or a.ab:
+                k, v = a.ab.split("=", 1) if a.ab else ("MANTISSA_PDL", "0")
+                first = {"MANTISSA_PDL": "1"} if a.pdl_ab else None
+                runs = [x for nm, ex in arms for x in ((nm, ex, first), (nm + ("-pdl0" if a.pdl_ab else "-b"), ex, {k: v}))]
                 if cyc % 2:   # ABBA: the order alternates between cycles
                     runs = [x for i in range(0, len(runs), 2) for x in (runs[i + 1], runs[i])]
             for name, extra, env in runs:
@@ -237,14 +242,15 @@ def main():
                 if r["rc"] != 0:
                     print("   ", " | ".join(r.get("tail", [])), flush=True)
     (out / "results.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
-    if a.pdl_ab:   # greedy fixtures must write the same ids with the RTX 50 path on and off
+    if a.pdl_ab or a.ab:   # greedy fixtures must write the same ids in both arms
+        sfx, what = ("-pdl0", "with and without PDL") if a.pdl_ab else ("-b", "with and without " + a.ab)
         for key, rs in list(res.items()):
             name, n = key.split("|")
-            if name.endswith("-pdl0") or f"{name}-pdl0|{n}" not in res:
+            if name.endswith(sfx) or f"{name}{sfx}|{n}" not in res:
                 continue
             on = {r.get("out_sha") for r in rs}
-            off = {r.get("out_sha") for r in res[f"{name}-pdl0|{n}"]}
-            print(f"same tokens with and without PDL, {name} {n}: {'yes' if on == off and len(on) == 1 else 'NO'} "
+            off = {r.get("out_sha") for r in res[f"{name}{sfx}|{n}"]}
+            print(f"same tokens {what}, {name} {n}: {'yes' if on == off and len(on) == 1 else 'NO'} "
                   f"({', '.join(sorted(map(str, on)))} / {', '.join(sorted(map(str, off)))})")
     med = lambda v: f"{statistics.median(v):.2f}" if v else "-"
     print("\narm   prompt  tok/s  tok/round  ms/round  accept")
