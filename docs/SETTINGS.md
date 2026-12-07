@@ -77,6 +77,14 @@ blobs in one call on CUDA 12.8 or newer, `MANTISSA_DMA_BATCH=0` one call each), 
 IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S and IQ4_XS expert rows add each token's products with one `vpdpwssd`, as the K-quant
 rows already did; the same bits. `MANTISSA_NO_AVXVNNI_IQ=1` keeps the AVX2 form.
 
+**RTX 50: the dense projections on int8 tensor cores (off by default, being measured).** `MANTISSA_DENSE_TC=1` runs a
+decode window's GDN qkv, z and output projections and QSA q and output projections with Basalt's dense kernels (MIT):
+each 32-value block's integer dot for 16 rows and 8 tokens in one `mma.sync`, the weights staged in shared memory by
+bulk copies. Compute capability 9.0 or newer (on consumer cards the RTX 50 series); Q4_K, Q5_K, Q6_K, Q3_K, Q8_0,
+IQ4_XS and IQ3_S weights, the others keep the mat-vec. The same terms as the mat-vec added in another order, so the
+logits agree to a float rounding, not in bits. `MANTISSA_DENSE_TC_MASK` picks the projections (1 GDN qkv, 2 GDN z, 4
+GDN out, 8 QSA q, 16 QSA out, 64 the output head; default 31).
+
 **RTX 50: the kernels launched as programmatic dependents (off by default).** `MANTISSA_PDL=1` launches the decode
 window's kernels, about a thousand in a row, with programmatic dependent launch on a GPU of compute capability 9.0 or
 newer (among consumer cards only the RTX 50 series): each one is scheduled while the one before it finishes and waits

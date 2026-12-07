@@ -303,6 +303,7 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/elementwise.cu
                           src/kernels/cuda/bf16_gemv.cu
                           src/kernels/cuda/native_mmvq.cu
+                          src/kernels/cuda/dense_tc.cu
                           src/kernels/cuda/native_bf16.cu
                           src/kernels/cuda/native_gr_norm.cu
                           src/kernels/cuda/native_moe.cu
@@ -370,6 +371,11 @@ if(STRATA_ENABLE_CUDA)
     target_link_libraries(hit_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME hit_multi_parity COMMAND hit_multi_parity)
     set_tests_properties(hit_multi_parity PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    add_executable(dense_tc_parity src/kernels/dense_tc_parity.cpp)
+    target_include_directories(dense_tc_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(dense_tc_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME dense_tc_parity COMMAND dense_tc_parity)
+    set_tests_properties(dense_tc_parity PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
   endif()
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/ggml)
   target_include_directories(strata_kernels PRIVATE third_party/ggml)
