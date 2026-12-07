@@ -3710,6 +3710,8 @@ int main(int argc, char** argv) {
         constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap * (size_t) strata::kernels::kVerifyMaxT;
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
+        float* d_bias = nullptr;           // a request's logit_bias (n_vocab floats), allocated at the first that has one
+        std::vector<float> bias_stage;
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
         if (const strata::core::OnDevice on_h(hist_dev); cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
             std::fprintf(stderr, "mantissa serve: the penalty-history allocation failed\n");
@@ -4188,6 +4190,7 @@ int main(int argc, char** argv) {
         {
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
+            std::printf("INFO logit_bias=1\n");   // (v2.0.0: logit_bias= and bias_after= on GEN / GENI)
             std::printf("INFO context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f engine=" STRATA_VERSION "\n",
@@ -4438,6 +4441,11 @@ int main(int argc, char** argv) {
             // tokens the answer starts (the next token is ID, the template's </think>)
             int64_t req_think_budget = 0, req_think_end = -1;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+            // (v2.0.0) logit_bias=ID:B,ID:B,... (OpenAI's: B in -100..100, -100 bans the token) and bias_after=ID: the
+            // bias starts after that token is written - the template's </think>, so a ban keeps out of the answer
+            // only and the reasoning stays as the model writes it (the Chat settings' "Block CJK characters")
+            std::vector<std::pair<int64_t, float>> req_bias;
+            int64_t req_bias_after = -1;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -4467,6 +4475,21 @@ int main(int argc, char** argv) {
                     else if (key == "spec_min_p") req_spec_min_p = std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "think_budget") req_think_budget = std::max(0LL, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "think_end") req_think_end = std::atoll(tok.c_str() + eq + 1);
+                    else if (key == "bias_after") req_bias_after = std::atoll(tok.c_str() + eq + 1);
+                    else if (key == "logit_bias") {
+                        const char* b = tok.c_str() + eq + 1;
+                        while (*b != '\0') {
+                            char* e = nullptr;
+                            const long long id = std::strtoll(b, &e, 10);
+                            if (e == b || *e != ':') break;
+                            b = e + 1;
+                            const float bv = std::strtof(b, &e);
+                            if (e == b) break;
+                            req_bias.emplace_back((int64_t) id, bv);
+                            b = e;
+                            if (*b == ',') ++b;
+                        }
+                    }
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
             }
@@ -4854,6 +4877,24 @@ int main(int argc, char** argv) {
             req_sp.penalty_freq = req_penalty_freq;
             req_sp.penalty_present = req_penalty_present;
             req_sp.counter = 0;
+            // the request's logit_bias: n_vocab floats on the head's device (-100 and below: -inf, a ban), handed to
+            // the sampler now - or, with bias_after, once that token is written (the decode loop below)
+            bool bias_wait = false;
+            if (!req_bias.empty()) {
+                bias_stage.assign((size_t) n_vocab, 0.0f);
+                for (const auto& [id, bv] : req_bias)
+                    if (id >= 0 && id < n_vocab) bias_stage[(size_t) id] = bv <= -100.0f ? -INFINITY : bv;
+                const strata::core::OnDevice on_b(hist_dev);
+                if (d_bias == nullptr && cudaMalloc(&d_bias, (size_t) n_vocab * sizeof(float)) != cudaSuccess) {
+                    d_bias = nullptr;   // (1 MB: never seen to fail; the answer then goes without the bias, said so)
+                    std::printf("NOTE the logit_bias buffer could not be allocated: this answer has no bias\n");
+                    std::fflush(stdout);
+                } else {
+                    cudaMemcpy(d_bias, bias_stage.data(), (size_t) n_vocab * sizeof(float), cudaMemcpyHostToDevice);
+                    bias_wait = req_bias_after >= 0;
+                    req_sp.logit_bias = bias_wait ? nullptr : d_bias;
+                }
+            }
             ver.set_sampling(req_sp);
             drive.d.pcie_num = std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
@@ -5106,6 +5147,16 @@ int main(int argc, char** argv) {
                         if (outv[(size_t) i] == (int32_t) req_think_end) { think_left = 0; break; }
                         if (--think_left == 0) { a = i; force_end = true; break; }   // (kept up to here)
                     }
+                }
+                if (bias_wait) {                       // (bias_after: the window is kept up to that token, the bias on
+                    for (int i = 0; i <= a; ++i)       //  from the next pick - the ones after it were picked without)
+                        if (outv[(size_t) i] == (int32_t) req_bias_after) {
+                            a = i;
+                            bias_wait = false;
+                            req_sp.logit_bias = d_bias;
+                            ver.set_sampling(req_sp);
+                            break;
+                        }
                 }
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 const Clock::time_point tw1 = Clock::now();

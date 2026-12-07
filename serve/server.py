@@ -701,6 +701,48 @@ def check_request_sampling(req: dict) -> None:
             req["loop_guard"] = bool(guard)
         else:
             raise ValueError("loop_guard: true or false")
+    block = req.get("block_cjk")                    # Chinese, Japanese and Korean characters kept out of the answer
+    if block is not None and not isinstance(block, bool):
+        if isinstance(block, str) and block.strip().lower() in ("true", "false", "on", "off", "1", "0"):
+            req["block_cjk"] = block.strip().lower() in ("true", "on", "1")
+        elif isinstance(block, int) and block in (0, 1):
+            req["block_cjk"] = bool(block)
+        else:
+            raise ValueError("block_cjk: true or false")
+
+
+def cjk_bytes(b: bytes) -> bool:
+    """Whether a token's bytes hold a Chinese, Japanese or Korean character, or the start of one (a byte-level token can
+    be a piece of a character: its lead byte says which block it starts): the CJK punctuation, kana, bopomofo, Hangul
+    jamo and syllables, the ideographs (extension A, the unified block, the compatibility ones, extensions B and
+    later) and the full-width forms.  The bytes that go on a character (0x80-0xBF) are left alone: every accented
+    letter has them."""
+    n = len(b)
+    for i, x in enumerate(b):
+        nx = b[i + 1] if i + 1 < n else None
+        if 0xE3 <= x <= 0xE9 or 0xEB <= x <= 0xED:     # U+3000-9FFF, U+B000-D7FF
+            return True
+        if x == 0xEA and (nx is None or nx >= 0xB0):    # U+AC00-AFFF (Hangul) - a lone lead byte: most likely too
+            return True
+        if nx is not None and (x == 0xE1 and 0x84 <= nx <= 0x87 or        # U+1100-11FF Hangul jamo
+                               x == 0xE2 and 0xBA <= nx <= 0xBF or        # U+2E80-2FFF radicals
+                               x == 0xEF and (0xA4 <= nx <= 0xAB or nx in (0xBC, 0xBD)) or   # U+F900-FAFF, FF00-FF7F
+                               x == 0xF0 and 0xA0 <= nx <= 0xBF):         # U+20000-3FFFF extensions B on
+            return True
+    return False
+
+
+def cjk_token_ids(tok) -> list[int]:
+    """The vocabulary's tokens with a CJK character or a piece of one (cjk_bytes): what "block_cjk" bans."""
+    out = []
+    for i in range(len(getattr(tok, "tokens", None) or ())):
+        try:
+            b = tok.token_bytes(i) if hasattr(tok, "token_bytes") else tok.decode([i]).encode("utf-8")
+        except (KeyError, IndexError, ValueError):
+            continue
+        if b and cjk_bytes(b):
+            out.append(i)
+    return out
 
 
 def logit_bias_of(value, vocab_size: int | None = None) -> dict[int, float]:
@@ -1261,6 +1303,9 @@ class StrataEngine:
         bias = sampling.get("logit_bias")      # {id: bias}, checked by the handler (logit_bias_of)
         bias_key = (" logit_bias=" + ",".join(f"{int(i)}:{float(b):g}" for i, b in sorted(bias.items()))
                     if isinstance(bias, dict) and bias else "")
+        after = sampling.get("_bias_after")    # (block_cjk with the thinking on: from the template's </think> on)
+        if bias_key and isinstance(after, int) and not isinstance(after, bool) and after >= 0:
+            bias_key += f" bias_after={after}"
         penalty_keys = StrataEngine.penalty_keys(sampling)
         if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) <= 0.0:
             # temperature 0 is greedy: the engine reads temperature=0 as that whatever else the line says, and no other
@@ -2506,6 +2551,24 @@ class Service:
         self.eos_ids = {sid["eos"]} if isinstance(sid.get("eos"), int) else set(self.stop_ids)
         # the special literals that stay text inside a message (frontend.mark_literals): every one the vocabulary has
         self.literals = literal_tags(getattr(tokenizer, "special_tokens", None))
+
+    def cjk_supported(self) -> bool:
+        """Whether "block_cjk" works here: an engine that applies a logit bias (INFO logit_bias=1) and a vocabulary."""
+        return (getattr(self.engine, "info", None) or {}).get("logit_bias") == 1 and \
+            bool(getattr(self.tok, "tokens", None))
+
+    def with_cjk_block(self, sampling: dict, in_think: bool) -> dict:
+        """The sampling with the CJK tokens banned (cjk_token_ids, read once).  With the thinking on, from the
+        template's </think> on (the engine's bias_after): the reasoning stays as the model writes it - a model that
+        reasons a stretch in Chinese reasons worse when it may not.  A request's own logit_bias wins for its tokens,
+        and then counts from the start (ignore_eos's bans among them)."""
+        if getattr(self, "_cjk_ids", None) is None:
+            self._cjk_ids = cjk_token_ids(self.tok)
+        own = sampling.get("logit_bias") or {}
+        out = {**sampling, "logit_bias": {**{i: -100.0 for i in self._cjk_ids}, **own}}
+        if in_think and not own and self.think_end_id is not None:
+            out["_bias_after"] = self.think_end_id
+        return out
 
     def check_request(self, req: dict) -> None:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
@@ -4039,7 +4102,10 @@ class Service:
     @staticmethod
     def _resumed_sampling(sampling, produced):
         """The sampling for an engine call that goes on after `produced`: the thinking budget counts from where it got
-        to (and is gone once the thinking was closed)."""
+        to (and is gone once the thinking was closed); a bias waiting for the thinking's end is on from the start once
+        it was written."""
+        if (sampling or {}).get("_bias_after") is not None and sampling["_bias_after"] in produced:
+            sampling = {k: v for k, v in sampling.items() if k != "_bias_after"}
         tb = (sampling or {}).get("_think_budget")
         if not (isinstance(tb, int) and tb > 0):
             return sampling
@@ -4604,6 +4670,8 @@ class Service:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
                     if soft is not None:
                         sampling["_think_soft"] = soft
+                if (sampling or {}).get("block_cjk") is True and self.cjk_supported():
+                    sampling = self.with_cjk_block(sampling, in_think)
 
                 def attempts(prompt, left):
                     """The engine's tokens.  When its numbers went non-finite (a NaN or an infinity in a route: the
@@ -4755,7 +4823,7 @@ class Service:
                                 if answered and thinks and self.think_end_id is not None:
                                     ids_k, thinks = [*ids_k, self.think_end_id], False
                                     sampling = {k: v for k, v in (sampling or {}).items()
-                                                if k not in ("_think_budget", "_think_soft", "_think_end")}
+                                                if k not in ("_think_budget", "_think_soft", "_think_end", "_bias_after")}
                                 steer = self.tok.encode(loop_guard.keep_steer(kept)) if thinks else []
                                 seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                                 if turn is not None:
@@ -6515,6 +6583,8 @@ def make_handler(svc: Service):
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
+                                 # the Chat settings' "Block CJK characters": an engine that applies a logit bias
+                                 "block_cjk": svc.cjk_supported(),
                                  })
             elif path == "/api/context":
                 # the dashboard's Context size: the range, the measured cost of the current size, a reload's state
@@ -7353,7 +7423,7 @@ ACCESS_NAMES = {"none": "no protection (home and Tailscale only)", "pin": "a PIN
 
 
 SHARED_KEYS = ("reasoning_effort", "temperature", "top_p", "top_k", "seed", "max_tokens", "experimental_speed_projection",
-               "repetition_penalty", "frequency_penalty", "presence_penalty")
+               "repetition_penalty", "frequency_penalty", "presence_penalty", "block_cjk")
 
 
 def clean_shared_defaults(d) -> dict:
@@ -7394,9 +7464,9 @@ def clean_shared_defaults(d) -> dict:
         elif key in ("frequency_penalty", "presence_penalty"):
             if not number or not -2 <= value <= 2:
                 raise ValueError(f"{key}: -2..2 (0 = off)")
-        elif key == "experimental_speed_projection":
+        elif key in ("experimental_speed_projection", "block_cjk"):
             if not isinstance(value, bool):
-                raise ValueError("experimental_speed_projection: true or false")
+                raise ValueError(f"{key}: true or false")
         else:
             raise ValueError(f"unknown setting {key!r}")
         out[key] = float(value) if key in ("temperature", "top_p", "min_p") or key.endswith("_penalty") else value

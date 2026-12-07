@@ -3090,3 +3090,88 @@ class EngineEndTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CjkTok(ThinkTok):
+    """ThinkTok with its vocabulary listed (one id a byte, then the specials), as the real tokenizer lists it."""
+    tokens = list(range(256 + len(ThinkTok.SPECIALS)))
+
+    def token_bytes(self, i):
+        return bytes([i]) if i < 256 else self.SPECIALS[i - 256].encode()
+
+
+class BlockCjk(unittest.TestCase):
+    """The Chat settings' "Block Chinese, Japanese and Korean characters": the vocabulary's CJK tokens banned through the
+    engine's logit bias - in the answer only, the thinking left as the model writes it (bias_after=</think>)."""
+
+    def test_which_bytes(self):
+        for text in ("中", "文字", "こんにちは", "カタカナ", "한국어", "，", "。", "（", "㐀", "𠀀", "丽"):
+            self.assertTrue(S.cjk_bytes(text.encode()), text)
+        for text in ("a", "é", "ñ", "ü", "€", "—", "“", "😀", "→", "Ω", "Привет", "مرحبا", "�", "﻿"):
+            self.assertFalse(S.cjk_bytes(text.encode()), text)
+        self.assertTrue(S.cjk_bytes(b"\xe4\xb8"))          # (a piece of 中: its lead byte)
+        self.assertTrue(S.cjk_bytes(b" \xe6"))
+        self.assertFalse(S.cjk_bytes(b"\xb8\xad"))         # (the bytes that go on a character: accents have them too)
+        self.assertFalse(S.cjk_bytes(b"\xf0"))             # (an emoji's lead byte as well)
+
+    def test_ids_and_keys(self):
+        ids = S.cjk_token_ids(CjkTok())
+        self.assertIn(0xE4, ids)
+        self.assertNotIn(ord("a"), ids)
+        self.assertNotIn(0xC3, ids)
+        keys = StrataEngine.sampling_keys({"temperature": 0, "logit_bias": {5: -100.0}, "_bias_after": 9}).split()
+        self.assertIn("logit_bias=5:-100", keys)
+        self.assertIn("bias_after=9", keys)
+        self.assertNotIn("bias_after=9", StrataEngine.sampling_keys({"temperature": 0, "_bias_after": 9}))
+
+    def test_setting_values(self):
+        req = {"block_cjk": "on"}
+        S.check_request_sampling(req)
+        self.assertIs(req["block_cjk"], True)
+        with self.assertRaises(ValueError):
+            S.check_request_sampling({"block_cjk": "maybe"})
+        self.assertEqual(S.clean_shared_defaults({"block_cjk": True}), {"block_cjk": True})
+        with self.assertRaises(ValueError):
+            S.clean_shared_defaults({"block_cjk": "yes please"})
+
+    def test_a_resumed_call_has_it_from_the_start_once_the_thinking_ended(self):
+        smp = {"logit_bias": {1: -100.0}, "_bias_after": 9}
+        self.assertEqual(Service._resumed_sampling(smp, [3, 4]), smp)
+        self.assertNotIn("_bias_after", Service._resumed_sampling(smp, [3, 9, 4]))
+
+    def run_one(self, effort, extra=None, info=None):
+        tok = CjkTok()
+        engine = BudgetEngine(tok, "Hmm.", "Done.")
+        if info is not None:
+            engine.info = info
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        body = {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 200, "reasoning_effort": effort,
+                "block_cjk": True, **(extra or {})}
+        from serve.frontend import openai_to_messages
+        from serve.server import openai_chunks, openai_collect
+        svc.check_request(body)
+        msgs, schemas, kw = openai_to_messages(body)
+        ids, thinking, max_new = svc.prepare(msgs, schemas, kw, 200)
+        out = openai_collect(openai_chunks(svc, body, ids, thinking, schemas, max_new, threading.Event()))
+        return out["choices"][0]["message"], engine.calls, engine, svc
+
+    def test_out_of_the_answer_only(self):
+        _, calls, engine, _ = self.run_one("high")
+        self.assertEqual(calls[0]["logit_bias"].get(0xE4), -100.0)
+        self.assertEqual(calls[0]["_bias_after"], engine.end)
+        self.assertIn(f"bias_after={engine.end}", StrataEngine.sampling_keys(calls[0]))
+
+    def test_thinking_off_from_the_start(self):
+        _, calls, _, _ = self.run_one("none")
+        self.assertEqual(calls[0]["logit_bias"].get(0xE4), -100.0)
+        self.assertNotIn("_bias_after", calls[0])
+
+    def test_a_bias_of_its_own_counts_from_the_start(self):
+        _, calls, _, _ = self.run_one("high", {"logit_bias": {"65": 3}})
+        self.assertEqual((calls[0]["logit_bias"][65], calls[0]["logit_bias"][0xE4]), (3.0, -100.0))
+        self.assertNotIn("_bias_after", calls[0])
+
+    def test_an_engine_without_a_bias_answers_as_before(self):
+        _, calls, _, svc = self.run_one("high", info={})
+        self.assertFalse(svc.cjk_supported())
+        self.assertNotIn("logit_bias", calls[0])

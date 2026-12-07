@@ -62,6 +62,14 @@ After the last byte the bar no longer stays at 100 % for minutes: it says what t
 (Checking the files, Preparing the model, Finishing), and the quant shows as downloaded only once it is ready. The
 progress counts the whole download, the vision tower too, so its size is the one the row shows.
 
+**Block Chinese, Japanese and Korean characters, in the answer only.** Chat settings › Answers has a switch for it
+(Qwen4: Inkling's engine does not apply it yet, and the switch is not shown there). The vocabulary's CJK tokens, and the
+pieces of such characters, are banned from the model's choices through the engine's logit bias; with the thinking on,
+only from the end of the reasoning on (`bias_after`, the template's `</think>`), so a model that reasons a stretch in
+Chinese still does, and the answer is written without them. Apps get it as `"block_cjk": true` in a request, or from
+the Chat settings shared with them. The Qwen4 engine now applies a request's `logit_bias` (OpenAI's field), greedy
+too, and says so (`INFO logit_bias=1`).
+
 **The chat holds on to its answers better.** Stop pressed right after sending (while a picture, a video or a PDF was
 still being read) now stops the answer: it ran on for nobody. An answer taken back up after a reload keeps the text
 written so far until the rest arrives (it was blanked, and lost when the answer had expired). A connection that goes
