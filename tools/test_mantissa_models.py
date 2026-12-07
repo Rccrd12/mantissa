@@ -154,6 +154,27 @@ class RestartAfterUpdate(unittest.TestCase):
         self.assertFalse(left)
 
 
+    def test_set_up_again_runs_the_setup_in_the_window_not_a_model(self):   # (Settings > About's Set up again)
+        import json
+        import time
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / mantissa.SWITCH_FILE).write_text(json.dumps({"why": "setup", "port": 8123, "time": time.time()}))
+            a = SimpleNamespace(port=None, host=None, api_key=None, gpu=None, gpus="0,1", config=Path("/x/mantissa-m.json"))
+            with patch.object(mantissa, "ROOT", d), patch.object(mantissa, "say"), patch.object(mantissa, "WIN", False), \
+                    patch.object(mantissa.os, "execv") as execv:
+                mantissa.after_server(mantissa.RESTART_EXIT, a)
+            left = (d / mantissa.SWITCH_FILE).exists()
+        argv = execv.call_args.args[1]
+        self.assertIn("--setup", argv)
+        # (its questions, in the window: not --yes, which setup_in_window refuses, and no config to start)
+        self.assertNotIn("--yes", argv)
+        self.assertNotIn("--config", argv)
+        self.assertEqual(argv[argv.index("--port") + 1], "8123")
+        self.assertEqual(argv[argv.index("--gpus") + 1], "0,1")
+        self.assertFalse(left)
+
+
 class RunScript(unittest.TestCase):
     """run-mantissa-<model>.sh starts its config through mantissa.py - on the screen in a terminal, as ./mantissa.sh does - not
     the server alone in the terminal."""

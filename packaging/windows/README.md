@@ -43,8 +43,8 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   in `%LOCALAPPDATA%\com.rccrd12.mantissa`, removed on uninstall. `Mantissa.exe --self-test <url>` (the workflow)
   shows a page and checks its storage; the workflow also runs the app end to end with the server's mock engine. Built in a checkout it runs the checkout's
   `START-MANTISSA.bat` (it looks in the folders above it). `Mantissa.exe --start <script>` runs that script in place of `START-MANTISSA.bat` (a checkout's `START-UI-DEV.bat`: the app with
-  the mock engine; `--start START-UI-DEV.bat --setup` first shows the setup's page with a made-up setup). Other arguments go to `START-MANTISSA.bat` (the Start menu's "set up again" is
-  `Mantissa.exe --setup`). Its version
+  the mock engine; `--start START-UI-DEV.bat --setup` first shows the setup's page with a made-up setup). Other arguments go to `START-MANTISSA.bat` (`Mantissa.exe --setup` starts with the
+  setup). Its version
   (`app/Cargo.toml`, `app/tauri.conf.json`) is `VERSION`'s (serve/test_app.py checks it).
 * `mantissa_app.py`: what `START-MANTISSA.bat` runs. A second start while Mantissa runs exits 78 for `Mantissa.exe`
   (it starts once the other has ended), or opens the page in the browser when run by hand. It sets
@@ -62,9 +62,10 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   and opens `Mantissa.exe` again (which ended too: `mantissa_app.py` exits 75 for it; run by hand,
   `START-MANTISSA.bat --after-update`). The release's tag must match `VERSION` (the workflow checks).
 * `mantissa.iss`: `Mantissa-Setup.exe` (Inno Setup 6, per-user, no admin) into `%LOCALAPPDATA%\Programs\Mantissa`:
-  the Start menu entries (Mantissa, set up again, check this PC, speed test), an optional desktop shortcut, a warning
-  when no NVIDIA GPU answers. "Mantissa", "set up again" and the desktop shortcut run `Mantissa.exe`;
-  "Mantissa" and the desktop shortcut carry its AppUserModelID (`Rccrd12.Mantissa`): the window's taskbar button is
+  one Start menu entry, Mantissa (setting up again and opening its folder are in its window, Settings > About: the
+  server's `/api/app/setup` and `/api/app/folder`; the uninstall is in Windows' Settings > Apps; an update removes the
+  Start menu folder of the releases before 2.0.0), an optional desktop shortcut, a warning when no NVIDIA GPU answers.
+  Both run `Mantissa.exe` and carry its AppUserModelID (`Rccrd12.Mantissa`): the window's taskbar button is
   theirs, with Mantissa's icon, and pinning it pins them. An update installs over the last one and keeps the configs and the models
   (`Mantissa-data\models` beside the folder); uninstalling asks before deleting the models.
 * The installer and the programs are not code-signed (SmartScreen warns once). Signing needs a certificate: the

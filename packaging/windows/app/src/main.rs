@@ -30,7 +30,8 @@
 //!
 //! Built in a checkout (packaging\windows\app\target\release), it runs the checkout's own START-MANTISSA.bat.
 //!
-//! The other arguments go to START-MANTISSA.bat (the Start menu's "Mantissa - set up again" is `Mantissa.exe --setup`).
+//! The other arguments go to START-MANTISSA.bat (`Mantissa.exe --setup` starts with the setup; in the window it is
+//! Settings > About > Set up again).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::io::{Read, Write};

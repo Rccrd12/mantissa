@@ -3329,14 +3329,49 @@ class Service:
 
     def _restart_for_models(self, name: str, why: str):
         time.sleep(0.5)                                  # (the answer to the page goes out first)
-        if why == "switch":                              # (the answers of the model that goes end here: an Inkling
+        if why in ("switch", "setup"):                   # (the answers of the model that goes end here: an Inkling
             self.stop_answers()                          #  answer could think for half an hour before the switch)
         with self.fifo:                                  # the request in flight finishes first
             print(f"[mantissa] starting again with {name} ..." if why == "switch" else
+                  "[mantissa] closing the model: the setup starts in Mantissa's window ..." if why == "setup" else
                   "[mantissa] starting again on the new address ..." if why == "access" else
                   f"[mantissa] starting again with {name}'s new engine settings ...", flush=True)
             self.close_for_restart()
             os._exit(RESTART_EXIT)
+
+    def app_info(self) -> dict:
+        """Settings > About's This PC, in Mantissa for Windows' window (Mantissa.exe: MANTISSA_APP, its note): whether
+        the setup can run again from there, and whether Mantissa's folder can be opened (Windows)."""
+        window = os.environ.get("MANTISSA_APP") == "1" and bool(os.environ.get("MANTISSA_APP_READY"))
+        return {"window": window, "setup": window and bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE")),
+                "folder": os.name == "nt", "path": str(self.models_root())}
+
+    def setup_again(self) -> dict:
+        """Settings > About's Set up again (what the Start menu's "Mantissa - set up again" did): the server ends with
+        RESTART_EXIT, as a switch does, leaving mantissa.py a note (models.SWITCH_FILE, why "setup") to run the setup in
+        the window instead of a model - this PC checked, the model and its context chosen again - then the model set up
+        starts.  Only in Mantissa for Windows' window, whose setup page takes over."""
+        if not self.app_info()["setup"]:
+            raise ValueError("only Mantissa's window can run the setup from here: run START-MANTISSA.bat --setup "
+                             "(./mantissa.sh --setup) instead")
+        self._restart_busy()
+        _, port = getattr(self, "listen", None) or ("127.0.0.1", None)
+        (self.models_root() / models.SWITCH_FILE).write_text(json.dumps({"why": "setup", "port": port,
+                                                                          "time": time.time()}), encoding="utf-8")
+        name = Path(self.config_path).name if self.config_path else ""
+        self.model_restart = {"to": name, "why": "setup", "started": time.time()}
+        threading.Thread(target=self._restart_for_models, args=(name, "setup"), daemon=True).start()
+        print("[mantissa] the setup runs again (Settings > About)", flush=True)
+        return {"restarts": True}
+
+    def open_folder(self) -> dict:
+        """Settings > About's Open folder: Mantissa's folder in File Explorer, on this PC (what the Start menu's
+        "Mantissa folder" did)."""
+        path = self.models_root()
+        if not self.app_info()["folder"]:
+            raise ValueError(f"only on Windows; Mantissa's folder is {path}")
+        os.startfile(str(path))                          # noqa: S606 - Explorer on Mantissa's own folder
+        return {"opened": str(path)}
 
     def storage(self) -> dict | None:
         """The model's folder and the free space on its drive (About)."""
@@ -6084,6 +6119,22 @@ def make_handler(svc: Service):
             finally:                                    # (stopping even when the window hung up before the whole answer
                 svc.app_quit()                          #  reached it: Windows then resets the connection, the write fails)
 
+        def _app_action(self, what: str):
+            """POST /api/app/setup, /api/app/folder: Settings > About's This PC (svc.setup_again, svc.open_folder) - from
+            this PC and Mantissa's own page only."""
+            self._body()
+            if not self._own_page("the folder opens" if what == "folder" else "the setup runs again"):
+                return
+            if self.who is None or self.who.cls != "loopback":
+                self._json(403, {"error": {"type": "forbidden", "message": "only on the PC Mantissa runs on"}})
+                return
+            try:
+                out = svc.setup_again() if what == "setup" else svc.open_folder()
+            except (ValueError, OSError) as e:
+                self._json(409, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
+
         def _gate(self, path: str) -> bool:
             """This PC goes on (to the API key checks of before); another device goes on signed in (the cookie), with the
             API key, or - with no protection chosen - from home or Tailscale.  Else only the sign-in page and its files:
@@ -6466,6 +6517,10 @@ def make_handler(svc: Service):
                 # the dashboard's Port: where the server listens, and whether a new one applies at once
                 if self._authorized():
                     self._json(200, svc.port_info())
+            elif path == "/api/app":
+                # Settings > About's This PC: the setup again and Mantissa's folder, in Mantissa for Windows' window
+                if self._authorized():
+                    self._json(200, svc.app_info())
             elif path == "/api/access":
                 # Settings > Use on your phone: this PC, or a device signed in (or with the key) - not one let in by "none"
                 if self.who.cls != "loopback" and not self.session and not self._key_ok():
@@ -6613,6 +6668,9 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/port":
                     self._port()
+                    return
+                if path in ("/api/app/setup", "/api/app/folder"):
+                    self._app_action(path.rsplit("/", 1)[1])
                     return
                 if path == "/api/thinking-budget":
                     body = self._body()

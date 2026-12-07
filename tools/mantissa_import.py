@@ -356,11 +356,22 @@ def whole_gguf(path: Path, arch_prefix: str = "", least: int = 0) -> str | None:
     return None if size >= need else f"short: {size:,} of {need:,} bytes"
 
 
-def link_or_copy(src: Path, dest: Path, size: int, may_copy: bool) -> str | None:
+def copy_file(src: Path, dest: Path, progress=None) -> None:
+    """shutil.copyfile, in 64 MB pieces: progress(bytes) after each (the setup's bar)."""
+    if progress is None:
+        shutil.copyfile(src, dest)
+        return
+    with open(src, "rb") as fi, open(dest, "wb") as fo:
+        for b in iter(lambda: fi.read(64 << 20), b""):
+            fo.write(b)
+            progress(len(b))
+
+
+def link_or_copy(src: Path, dest: Path, size: int, may_copy: bool, progress=None) -> str | None:
     """Put the file src at dest without moving it (its other app keeps it): a hard link on the same drive (one copy on
-    the disk), else a link to it (another drive: the file stays used where it is), else - may_copy - a copy.  What
-    was done ("linked", "linked to", "copied"), or None.  A file already at dest (a download cut short) is replaced
-    only once the new one is in place."""
+    the disk), else a link to it (another drive: the file stays used where it is), else - may_copy - a copy
+    (progress(bytes) as it goes).  What was done ("linked", "linked to", "copied"), or None.  A file already at dest
+    (a download cut short) is replaced only once the new one is in place."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".mantissa-import")
     tmp.unlink(missing_ok=True)
@@ -375,7 +386,7 @@ def link_or_copy(src: Path, dest: Path, size: int, may_copy: bool) -> str | None
         except (OSError, NotImplementedError):
             if may_copy:
                 try:
-                    shutil.copyfile(src, tmp)
+                    copy_file(src, tmp, progress)
                     if tmp.stat().st_size != size:
                         raise OSError("the copy is not as big as the original")
                     done = "copied"
