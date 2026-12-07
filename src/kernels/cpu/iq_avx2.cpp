@@ -472,11 +472,48 @@ IQ256_VNNI_ATTR void row_dot_k_vnni(const uint8_t* row, int nblocks, const block
         }
     }
 }
+
+// The i-quant rows (IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS) the same way: row_dot with each token's madd + add as one
+// vpdpwssd (after Basalt's iq_avx2_vnni.cpp, MIT).  The same int32 lanes, so the same bits.  Behind iq_vnni():
+// AVX-VNNI found and MANTISSA_NO_AVXVNNI_IQ not set (=1 keeps the AVX2 form, the A/B arm).
+template <int TY, int NT>
+IQ256_VNNI_ATTR void row_dot_vnni(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
+        __m256i acci[NT];
+        for (int t = 0; t < NT; ++t) acci[t] = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+            for (int half = 0; half < 2; ++half) {
+                __m256i g, sgn, sc;
+                Fmt32<TY>::decode(blk, j, half, g, sgn, sc);
+                const int off = 64 * j + 32 * half;
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
+                    const __m256i ys = _mm256_sign_epi8(yv, sgn);
+                    acci[t] = _mm256_dpwssd_avx_epi32(acci[t], _mm256_maddubs_epi16(g, ys), sc);
+                }
+            }
+        }
+        const float dx = h2f(u16(blk));
+        for (int t = 0; t < NT; ++t)
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
+    }
+    for (int t = 0; t < NT; ++t) res[t] = Fmt32<TY>::K * hsum_ggml(accf[t]);
+}
 #endif
 
 bool k_vnni_probe();
 inline bool k_vnni() {
     static const bool on = k_vnni_probe();
+    return on;
+}
+inline bool iq_vnni() {
+    static const bool on = [] {
+        const char* v = std::getenv("MANTISSA_NO_AVXVNNI_IQ");
+        return k_vnni() && !(v != nullptr && std::atoi(v) != 0);
+    }();
     return on;
 }
 
@@ -636,7 +673,12 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
 #endif
         row_dot_k<TY, NT>(row, nblocks, y, res);
     }
-    else                    row_dot<TY, NT>(row, nblocks, y, res);
+    else {
+#if defined(IQ256_K_VNNI)
+        if (iq_vnni()) { row_dot_vnni<TY, NT>(row, nblocks, y, res); return; }
+#endif
+        row_dot<TY, NT>(row, nblocks, y, res);
+    }
 }
 
 // MANTISSA_ROW_PREFETCH=N: the row loops prefetch the weight row N rows ahead (gate and up both) into L2 - a measurement
