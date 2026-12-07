@@ -953,19 +953,24 @@ bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
 
 int dense_tc_mask() {
     static const int mask = [] {
+        // On by default on an RTX 50 (compute capability 12.x, measured there: the laptop's 5070, JSON 154 -> 163
+        // tok/s with the PCIe share it makes room for); MANTISSA_DENSE_TC=1 takes it on any 9.0+ GPU, =0 turns it off.
         const char* e = std::getenv("MANTISSA_DENSE_TC");
-        if (e == nullptr || std::atoi(e) == 0) return 0;
+        const int want = e == nullptr || *e == '\0' ? -1 : std::atoi(e) != 0 ? 1 : 0;
+        if (want == 0) return 0;
         const char* m = std::getenv("MANTISSA_DENSE_TC_MASK");
-        const int bits = m != nullptr && *m != '\0' ? std::atoi(m) : 0x1f;
+        const int bits = m != nullptr && *m != '\0' ? std::atoi(m) : 0x5f;
         int dev = 0, major = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
             return 0;
+        if (want < 0 && major < 12) return 0;
         cudaFuncAttributes a{};   // the kernels need sm_90 code in this build (a PTX JIT from an older one has none)
         if (major < 9 || cudaFuncGetAttributes(&a, dense_tc_tile_kernel<8>) != cudaSuccess || a.ptxVersion < 90) {
-            std::fprintf(stderr, "mantissa: MANTISSA_DENSE_TC needs compute capability 9.0 and a build for it: off\n");
+            if (want > 0)
+                std::fprintf(stderr, "mantissa: MANTISSA_DENSE_TC needs compute capability 9.0 and a build for it: off\n");
             return 0;
         }
-        std::fprintf(stderr, "mantissa: dense projections on int8 tensor cores (MANTISSA_DENSE_TC, mask %d)\n", bits);
+        std::fprintf(stderr, "mantissa: dense projections on int8 tensor cores (mask %d; MANTISSA_DENSE_TC=0: off)\n", bits);
         return bits;
     }();
     return mask;

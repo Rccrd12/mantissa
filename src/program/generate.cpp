@@ -54,6 +54,7 @@
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/dense_tc.hpp"
 #include "strata/core/progress.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
@@ -1697,7 +1698,13 @@ int main(int argc, char** argv) {
         o.pcie_frac = std::clamp(std::atof(v), 0.0, 1.0);
         std::fprintf(stderr, "mantissa generate: MANTISSA_PCIE_FRAC: pcie_frac %.2f\n", o.pcie_frac);
     }
-    if (o.pcie_frac < 0.0 && !o.dflash2.empty()) {
+    // With the window's dense projections on tensor cores (dense_tc.hpp: an RTX 50 by default) the GPU waits for the
+    // CPU's experts, and a share of them over PCIe pays: the laptop (RTX 5070 Laptop, JSON, IQ3_XXS, --dflash2) 154 ->
+    // 163 tok/s at 0.55 with the copy kernel, the CPU wait 10.5 -> 1.5 ms a window; prose and chat even.  The share
+    // and the link probe below as for MANTISSA_PCIE_FRAC_NATIVE=0.55; --pcie-frac sets it.
+    const bool tc_room = native_pack && !o.dflash2.empty() && strata::kernels::dense_tc_mask() != 0 &&
+                         std::getenv("MANTISSA_PCIE_FRAC_NATIVE") == nullptr;
+    if (o.pcie_frac < 0.0 && !o.dflash2.empty() && !tc_room) {
         // --dflash2's windows run 5-8 rows: on Riccardo's RTX 5070 Laptop (round 5, the async prompt) reading a share
         // of the missed experts over PCIe cost more than computing them all on the CPU (62.0 -> 79.4 tok/s with
         // --pcie-frac 0; the rings' wait 30.6 -> 17.5 ms a window).  --pcie-frac sets it as before.
@@ -1711,6 +1718,7 @@ int main(int argc, char** argv) {
     // MANTISSA_PCIE_FRAC_NATIVE=0.55 or --pcie-frac bring the share back, and `--calibrate` still sweeps it.
     double native_base = 0.0;
     if (const char* v = std::getenv("MANTISSA_PCIE_FRAC_NATIVE")) native_base = std::clamp(std::atof(v), 0.0, 1.0);
+    else if (tc_room) native_base = 0.55;
     if (o.pcie_frac < 0.0 && native_pack && native_base <= 0.0) {
         o.pcie_frac = 0.0;
         std::fprintf(stderr, "mantissa generate: pcie_frac 0: every missed expert is computed on the CPU (--pcie-frac N "

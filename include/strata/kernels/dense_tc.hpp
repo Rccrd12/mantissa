@@ -22,8 +22,9 @@ namespace strata::kernels {
 /// Whether dense_tc takes this matrix (type, n_in a multiple of 512; IQ3_S only where every 16-row tile has a block).
 bool dense_tc_supported(int ggml_type, int n_in, int n_out, const void* weights) noexcept;
 
-/// Which projections take dense_tc (bits: 1 GDN qkv, 2 GDN z, 4 GDN out, 8 QSA q, 16 QSA out, 64 the head): 0 unless
-/// MANTISSA_DENSE_TC=1 on a 9.0+ GPU with a build for it; MANTISSA_DENSE_TC_MASK sets the bits (default 31: all but the head).
+/// Which projections take dense_tc (bits: 1 GDN qkv, 2 GDN z, 4 GDN out, 8 QSA q, 16 QSA out, 64 the head): by default
+/// all of them (95) on a 12.x GPU (an RTX 50) with a build for it, else 0; MANTISSA_DENSE_TC=1 takes it on a 9.0+ GPU,
+/// =0 turns it off; MANTISSA_DENSE_TC_MASK sets the bits.
 int dense_tc_mask();
 
 void dense_tc(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,

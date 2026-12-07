@@ -77,8 +77,11 @@ a size probed a few times kept its quiet rounds; 8 rows' capture (283 ms) and a 
 layer with 4 or more of them (as Basalt does; `MANTISSA_PCIE_MIN_MISS=n` sets the 4), the ones with the most rows first
 (`MANTISSA_PCIE_BY_ROWS=0`: in routing order). `MANTISSA_PCIE_MODE=dma` moves them with the copy engine (the layer's
 blobs in one call on CUDA 12.8 or newer, `MANTISSA_DMA_BATCH=0` one call each), `kernel` with a copy kernel;
-`MANTISSA_PCIE_FRAC=x` sets the share when the config does not. Off by default: on the laptop at 0.55 it gave JSON
-+4.8% but conversation -6%.
+`MANTISSA_PCIE_FRAC=x` sets the share when the config does not. On an RTX 50 with DFlash 2 the default is 0.55 with
+the copy kernel (scaled down on a link under 20 GB/s), because the dense projections on tensor cores (below) leave
+the GPU waiting for the CPU's experts: on the laptop (JSON, IQ3_XXS) 154 -> 163 tok/s, the CPU wait 10.5 -> 1.5 ms a
+window, prose and chat even. Elsewhere it stays off (without the tensor cores, at 0.55: JSON +4.8%, conversation -6%);
+`MANTISSA_PCIE_FRAC_NATIVE=x` sets the default share.
 
 **The CPU's i-quant rows on AVX-VNNI.** On a CPU with AVX-VNNI (Intel Core 12th gen and Core Ultra, AMD Zen 5) the
 IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S and IQ4_XS expert rows add each token's products with one `vpdpwssd`, as the K-quant
@@ -87,13 +90,16 @@ its own one-token dot there too, as does IQ3_S, their grid rows read by one gath
 loads).
 `MANTISSA_NO_AVXVNNI_IQ=1` keeps the AVX2 form.
 
-**RTX 50: the dense projections on int8 tensor cores (off by default, being measured).** `MANTISSA_DENSE_TC=1` runs a
-decode window's GDN qkv, z and output projections and QSA q and output projections with Basalt's dense kernels (MIT):
+**RTX 50: the dense projections on int8 tensor cores (on by default on an RTX 50).** A decode window's GDN qkv, z and
+output projections, QSA q and output projections and the output head run with Basalt's dense kernels (MIT):
 each 32-value block's integer dot for 16 rows and 8 tokens in one `mma.sync`, the weights staged in shared memory by
 bulk copies. Compute capability 9.0 or newer (on consumer cards the RTX 50 series); Q4_K, Q5_K, Q6_K, Q3_K, Q8_0,
 IQ4_XS and IQ3_S weights, the others keep the mat-vec. The same terms as the mat-vec added in another order, so the
-logits agree to a float rounding, not in bits. `MANTISSA_DENSE_TC_MASK` picks the projections (1 GDN qkv, 2 GDN z, 4
-GDN out, 8 QSA q, 16 QSA out, 64 the output head; default 31).
+logits agree to a float rounding, not in bits, so a greedy answer can take another path (the laptop's JSON test
+puts a newline after its opening bracket, then writes the same items). On the laptop the projections take 3.1 ms less a window and the head 1.7 ms less. On by
+default on compute capability 12.x (the RTX 50, where it was measured); `MANTISSA_DENSE_TC=1` takes it on 9.0 and
+newer, `=0` turns it off. `MANTISSA_DENSE_TC_MASK` picks the projections (1 GDN qkv, 2 GDN z, 4 GDN out, 8 QSA q, 16
+QSA out, 64 the output head; default 95, all).
 
 **RTX 50: the kernels launched as programmatic dependents (off by default).** `MANTISSA_PDL=1` launches the decode
 window's kernels, about a thousand in a row, with programmatic dependent launch on a GPU of compute capability 9.0 or
