@@ -58,6 +58,9 @@ without a word: they wait for it now (the page says so). Cancel ends the downloa
 writing the files). The folder being downloaded is no longer offered under files no model uses. Another Qwen4 quant
 downloads with its pack and leaves the Qwen4 config as it is (it was rewritten, its engine settings and port reset,
 even while it ran): Switch to this points it there. A model downloaded does not become the one the next start opens.
+After the last byte the bar no longer stays at 100 % for minutes: it says what the setup does then, with its share
+(Checking the files, Preparing the model, Finishing), and the quant shows as downloaded only once it is ready. The
+progress counts the whole download, the vision tower too, so its size is the one the row shows.
 
 **The chat holds on to its answers better.** Stop pressed right after sending (while a picture, a video or a PDF was
 still being read) now stops the answer: it ran on for nobody. An answer taken back up after a reload keeps the text

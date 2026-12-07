@@ -238,7 +238,8 @@ class Pull(Api):
         ev = [json.loads(x) for x in body.splitlines()]
         self.assertEqual(ev[-1], {"status": "success"})
         down = [e for e in ev if e.get("total")]
-        self.assertTrue(down and down[-1]["total"] == 3 * 10 ** 9)
+        # (the whole download as the page's row says it: the model's files and its vision tower)
+        self.assertTrue(down and down[-1]["total"] == max(3 * 10 ** 9, self.svc.pull_slot().current.expected))
         self.assertEqual(self.req("GET", "/api/pull/status")[1]["pull"]["state"], "success")
 
     def test_pull_not_in_catalog_and_failure(self):
@@ -325,6 +326,68 @@ class Pull(Api):
                 break
             time.sleep(0.05)
         self.assertGreaterEqual(self.cfg.stat().st_mtime, (self.d / "mantissa-new.json").stat().st_mtime)
+
+    def test_what_the_setup_does_after_the_bytes(self):
+        """The bar stayed at "32 GB of 32 GB · 100% · 195 MB/s" with Cancel for minutes while the setup read the files'
+        sha256 and built the pack and the MTP drafter; and it said 32 GB beside the row's 33 (the vision tower after)."""
+        p = model_pull.Pull("qwen4-35b", [sys.executable, "-c", "import time; time.sleep(30)"], expected=33_000_000_000)
+        self.addCleanup(p.cancel)
+        snap = lambda: {k: p.snapshot()[k] for k in ("state", "phase", "phase_percent", "completed", "total", "percent")}  # noqa: E731
+        p._line("=== Step 5: the model's files ===")
+        self.assertEqual((p.state, p.phase), ("starting", None))
+        p._line("Downloading the model ...")
+        self.assertEqual((p.state, p.phase), ("downloading", "download"))
+        p._line("16.0 / 32.0 GB (50%) · 195 MB/s · 2 files at once")
+        self.assertEqual(snap(), {"state": "downloading", "phase": "download", "phase_percent": None,
+                                  "completed": 16_000_000_000, "total": 33_000_000_000, "percent": 48})
+        p._line("32.0 / 32.0 GB (100%) · 195 MB/s · 0 files at once")
+        p._line("checking Qwen4-UD-IQ4_XS-00001-of-00002.gguf's sha256 ...")
+        self.assertEqual(snap()["phase"], "finish")
+        p._line("checking Qwen4-UD-IQ4_XS-00001-of-00002.gguf: 5.1 / 20.5 GB")
+        self.assertEqual((snap()["phase"], snap()["phase_percent"], p.snapshot()["bytes_per_s"]), ("check", 24, None))
+        p._line("checking Qwen4-UD-IQ4_XS-00001-of-00002.gguf: 20.5 / 20.5 GB")
+        p._line("[ok] Qwen4-UD-IQ4_XS-00001-of-00002.gguf downloaded")
+        self.assertEqual(snap()["phase"], "finish")
+        p._line("=== Step 6: the pack ===")
+        p._line("Building the pack (a few minutes) ...")
+        p._line("[20/40] tensors of the pack")
+        self.assertEqual((snap()["phase"], snap()["phase_percent"]), ("prepare", 25))
+        p._line("The MTP drafter from the model's NextN block (its 256 experts requantized to 2 bits; a few minutes) ...")
+        p._line("[128/256] the MTP drafter's experts (40 s)")
+        self.assertEqual((snap()["phase"], snap()["phase_percent"]), ("prepare", 75))
+        p._line("[256/256] the MTP drafter's experts (80 s)")
+        p._line("[ok] pack: built")
+        self.assertEqual(snap()["phase"], "finish")
+        p._line("Downloading the vision tower ...")                # (after the model: its total carries on)
+        p._line("0.5 / 0.9 GB (55%) · 90 MB/s")
+        self.assertEqual(snap(), {"state": "downloading", "phase": "download", "phase_percent": None,
+                                  "completed": 32_500_000_000, "total": 33_000_000_000, "percent": 98})
+        p._line("Measuring the speed on this PC (a few minutes) ...")
+        self.assertEqual((snap()["phase"], snap()["phase_percent"]), ("measure", None))
+        self.assertTrue(p.active())
+        p.cancel()
+        p._line("12.0 / 32.0 GB")                                # (after Cancel: nothing changes it)
+        self.assertEqual(snap()["state"], "cancelled")
+
+    def test_the_quant_being_set_up_is_not_a_downloaded_one_yet(self):
+        """The quant's files were whole before the setup checked them and built its pack: it showed among the downloaded
+        quants ("Not set up") and its row with the progress and Cancel went away."""
+        from serve.test_models import qwen_cfg
+        qwen_cfg(self.d)
+        key = "qwen4-35b-iq4_xs"
+        whole = [{"id": key, "model": "qwen4-35b-a3b", "quant": "unsloth UD-IQ4_XS", "folder": str(self.d / "IQ4_XS"),
+                  "bytes": 1, "ready": True, "why": None, "can_switch": True}]
+        with mock.patch.object(model_pull.models, "downloaded_quants", return_value=whole):
+            self.assertEqual([q["id"] for q in self.req("GET", "/api/models")[1]["quants"]], [key])
+            installed = {c["id"]: c["installed"] for c in self.req("GET", "/api/catalog")[1]["models"]}
+            self.assertTrue(installed[key])                     # (its pack built: the Qwen4 config switches to it)
+            self.hook("import time\ntime.sleep(30)\n")
+            p = self.svc.pull_slot().start(key, None)
+            self.addCleanup(p.cancel)
+            self.assertEqual(self.req("GET", "/api/models")[1]["quants"], [])
+            installed = {c["id"]: c["installed"] for c in self.req("GET", "/api/catalog")[1]["models"]}
+            self.assertFalse(installed[key])
+        self.assertGreater(p.expected, 30e9)                    # (the row's size: the model and its vision tower)
 
     def test_progress_line(self):
         m = model_pull.PROGRESS.search("  12.3 / 96.5 GB (13%) · 40 MB/s · 4 files at once")
