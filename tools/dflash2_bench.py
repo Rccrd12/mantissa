@@ -173,7 +173,7 @@ def main():
     ap.add_argument("--pdl-ab", action="store_true",
                     help="every arm twice in turn, the first with MANTISSA_PDL=1, the second with MANTISSA_PDL=0 "
                          "(name-pdl0), with the generated ids compared")
-    ap.add_argument("--ab", metavar="NAME=VALUE",
+    ap.add_argument("--ab", metavar="NAME=VALUE[,NAME=VALUE...]",
                     help="every arm twice in turn, the second with NAME=VALUE in its environment (name-b), in ABBA "
                          "order, with the generated ids compared (e.g. MANTISSA_POOL_FUSED=0)")
     ap.add_argument("--seed", type=int, default=1, help="the sampling seed of bconv and bprose (each run the same)")
@@ -227,9 +227,10 @@ def main():
         for n in names:
             runs = [(nm, ex, None) for nm, ex in arms]
             if a.pdl_ab or a.ab:
-                k, v = a.ab.split("=", 1) if a.ab else ("MANTISSA_PDL", "0")
+                # --ab NAME=VALUE[,NAME=VALUE...]: every pair in the second arm's environment
+                benv = dict(kv.split("=", 1) for kv in a.ab.split(",")) if a.ab else {"MANTISSA_PDL": "0"}
                 first = {"MANTISSA_PDL": "1"} if a.pdl_ab else None
-                runs = [x for nm, ex in arms for x in ((nm, ex, first), (nm + ("-pdl0" if a.pdl_ab else "-b"), ex, {k: v}))]
+                runs = [x for nm, ex in arms for x in ((nm, ex, first), (nm + ("-pdl0" if a.pdl_ab else "-b"), ex, benv))]
                 if cyc % 2:   # ABBA: the order alternates between cycles
                     runs = [x for i in range(0, len(runs), 2) for x in (runs[i + 1], runs[i])]
             for name, extra, env in runs:
