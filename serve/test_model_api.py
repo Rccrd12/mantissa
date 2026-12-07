@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -262,6 +263,69 @@ class Pull(Api):
         first.proc.wait(10)
         self.assertEqual(first.snapshot()["state"], "cancelled")
 
+    def test_no_restart_and_no_leftovers_while_a_model_downloads(self):
+        """A restart (switch, saved settings, Turbo) ended the setup that downloads (its output pipe closed); the
+        folder being downloaded showed as files no model uses, with Delete."""
+        self.hook("import time\ntime.sleep(30)\n")
+        p = self.svc.pull_slot().start("qwen4-35b", None)
+        self.addCleanup(p.cancel)
+        part = self.d / "Qwen4-35B-A3B-Q4_K_M"
+        part.mkdir()
+        (part / "x.gguf").write_bytes(b"x" * (2 << 20))
+        os.environ["MANTISSA_RESTART_ON_UPDATE"] = "1"
+        s, b = self.req("POST", "/api/models/switch", {"file": self.other.name})
+        self.assertEqual(s, 400)
+        self.assertIn("downloading", b["error"]["message"])
+        self.assertEqual(self.req("POST", "/api/models/settings", {"file": self.cfg.name, "settings": {"context": 32768}})[0], 400)
+        self.assertEqual(self.req("GET", "/api/models")[1]["leftovers"]["items"], [])
+        s, b = self.req("POST", "/api/models/leftovers", {"path": str(part)})
+        self.assertEqual(s, 400)
+        self.assertTrue(part.is_dir())
+
+    @unittest.skipIf(os.name == "nt", "a process group on POSIX; Windows ends the tree with taskkill /T")
+    def test_cancel_ends_what_the_setup_started(self):
+        """Cancel ended the setup but not the curls it runs, which went on writing the files."""
+        pidfile = self.d / "child.pid"
+        self.hook("import subprocess,sys,time\n"
+                  f"c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                  f"open({str(pidfile)!r}, 'w').write(str(c.pid))\ntime.sleep(60)\n")
+        p = self.svc.pull_slot().start("qwen4-35b", None)
+        for _ in range(100):
+            if pidfile.exists() and pidfile.read_text():
+                break
+            time.sleep(0.05)
+        child = int(pidfile.read_text())
+        p.cancel()
+        p.proc.wait(10)
+        for _ in range(100):
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            try:                                          # (a zombie of the setup's: reaped by nobody here)
+                if open(f"/proc/{child}/stat").read().split()[2] == "Z":
+                    break
+            except OSError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("the setup's child process outlived Cancel")
+
+    def test_a_downloaded_model_does_not_take_over_the_next_start(self):
+        """The setup's new config was the newest file: the next start picked it instead of the model in use."""
+        self.hook("print('ok')\n")
+        os.utime(self.other, (time.time() - 100, time.time() - 100))
+        os.utime(self.cfg, (time.time() - 50, time.time() - 50))
+        script = f"import os\nopen({str(self.d / 'mantissa-new.json')!r}, 'w').write('{{}}')\n"
+        self.hook(script)
+        p = self.svc.pull_slot().start("qwen4-35b", None)
+        p.proc.wait(10)
+        for _ in range(100):
+            if p.state == "success":
+                break
+            time.sleep(0.05)
+        self.assertGreaterEqual(self.cfg.stat().st_mtime, (self.d / "mantissa-new.json").stat().st_mtime)
+
     def test_progress_line(self):
         m = model_pull.PROGRESS.search("  12.3 / 96.5 GB (13%) · 40 MB/s · 4 files at once")
         self.assertEqual((m.group(1), m.group(2), m.group(3), m.group(4)), ("12.3", "96.5", "13", "40"))
@@ -329,6 +393,22 @@ class OtherQuantsTest(unittest.TestCase):
         a = argparse.Namespace(model=cmd[cmd.index("--model") + 1], qwen_quant=None)
         self.assertIsNone(mantissa.model_option(a))
         self.assertEqual(a.family, "ik2")
+
+    def test_another_qwen_quant_leaves_the_qwen_config_as_it_is(self):
+        """The page's download of another Qwen4 quant rewrote the Qwen4 config (maybe the one running): its settings
+        reset, its port 8080 again, the drafter measured beside the model running.  Now only the files and the pack:
+        the page's Switch points the config at them."""
+        got = []
+        slot = model_pull.Puller(self.root, lambda ident, cfg, keep_config=False: got.append(keep_config) or
+                                 [sys.executable, "-c", "print('ok')"])
+        slot.start("qwen4-35b", None).proc.wait(10)
+        self.assertEqual(got, [False])                     # (no Qwen4 config yet: the setup writes it)
+        from serve.test_models import qwen_cfg
+        qwen_cfg(self.root)
+        slot.start("qwen4-35b-q4_k_m", None).proc.wait(10)
+        self.assertEqual(got, [False, True])
+        self.assertIn("--keep-config", model_pull.setup_command("qwen4-35b-q4_k_m", None, True))
+        self.assertIn('ap.add_argument("--keep-config"', (model_pull.ROOT / "mantissa.py").read_text(encoding="utf-8"))
 
     def test_setup_commands(self):
         cmd = model_pull.setup_command("qwen4-35b", {"installer": {"models_dir": "/m"}})
