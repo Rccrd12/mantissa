@@ -17,7 +17,8 @@ Mantissa, its engine and everything they start run with no window, their output 
 
 **Inkling 2 Mini in Mantissa for Windows.** The setup asks which model first: Qwen4-35B-A3B (recommended) or Inkling 2
 Mini, whose engine (`mantissa-ik2.exe`, from the RTX 30 series on) now comes with Mantissa-Setup.exe. Inkling's setup
-is shorter: the context (up to 128K under a 24 GB card, 256K on one), the folder, the model found on the PC or
+is shorter: the context (up to 1M on any card; past what the GPU holds, about 128K under 24 GB and 336K on one, the
+card says that a chat that long stops the model), the folder, the model found on the PC or
 downloaded after asking (17.6 GB), its tokenizer, the config; it reads text only for now. A card too small for Qwen4 gets
 Inkling without the question, an RTX 20 gets Qwen4. `--model inkling-2-mini` sets it up without asking.
 
