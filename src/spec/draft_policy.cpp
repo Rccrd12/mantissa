@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -28,7 +29,22 @@ constexpr int kProbes = 3;       // a lookup window size is tried this often bef
 constexpr long long kBandEdge[DraftPolicy::kBands - 1] = {8192, 65536};   // (a band from each edge on)
 constexpr double kOutlier = 2.0;      // a round time counts as at most this x what its size is known to cost,
 constexpr double kOutlierW = 0.25;    // and then as this much of a round
-constexpr double kStale = 256.0;      // rounds without a measurement after which a size's cost is taken again
+constexpr double kStale = 256.0;      // rounds without a measurement after which a size no longer caps a smaller one's
+// rounds without a measurement after which a size is tried again, its next round replacing its cost: a size priced
+// out by a slow round or two is otherwise never measured again while a smaller one is chosen, and the round time
+// moves with what the window reads, not only with its size (RTX 5070 Laptop, JSON, UD-IQ4_XS: one 121 ms round of
+// 8 rows kept 7 rows chosen for 189 rounds; 8 rows committed 0.112 tokens a ms, 7 rows 0.100)
+constexpr double kRecheck = 32.0;
+// MANTISSA_WINDOW_RECHECK=n: n rounds in place of kRecheck (0: kStale's, the behaviour before; an A/B arm)
+double recheck_rounds() {
+    static const double r = [] {
+        const char* v = std::getenv("MANTISSA_WINDOW_RECHECK");
+        if (v == nullptr || *v == '\0') return kRecheck;
+        const int n = std::atoi(v);
+        return n <= 0 ? kStale : (double) n;
+    }();
+    return r;
+}
 constexpr double kTryOdds = 0.5;      // a size not known well enough is tried while its drafts all hold this often
 constexpr double kOddsDecay = 0.995;  // the block drafts' acceptance table: older drafts fade (per cell)
 
@@ -172,7 +188,11 @@ bool DraftPolicy::stale(int rows) const {
     return cost_n_[(size_t) band_][rows] > 0 && rounds_ - last_[(size_t) band_][rows] > kStale;
 }
 
-bool DraftPolicy::unsure(int rows) const { return cost_n_[(size_t) band_][rows] < kProbes || stale(rows); }
+bool DraftPolicy::due(int rows) const {
+    return cost_n_[(size_t) band_][rows] > 0 && rounds_ - last_[(size_t) band_][rows] > recheck_rounds();
+}
+
+bool DraftPolicy::unsure(int rows) const { return cost_n_[(size_t) band_][rows] < kProbes || due(rows); }
 
 double DraftPolicy::row_ms(int rows) const {
     rows = std::clamp(rows, 1, kMaxT);
@@ -225,7 +245,7 @@ void DraftPolicy::plan(const double* const* q, const int* len, const int* cap, i
     }
     const int planned = best_r - base;
     for (int j = 0; j < planned; ++j) ++rows[order[(size_t) j]];
-    // a size not known well enough (fewer than kProbes rounds, or none for kStale): the smallest one past the plan is
+    // a size not known well enough (fewer than kProbes rounds, or none for kRecheck): the smallest one past the plan is
     // tried, its rows the next drafts in that order, while each of them holds at least kTryOdds of the time - so a
     // cost measured once in a slow stretch, or only guessed, cannot keep a size out for good (the drafts are verified
     // either way: only this round's speed is at stake)
@@ -256,7 +276,7 @@ void DraftPolicy::observe_cost(int rows, double ms) {
     // a stall, a cold read: twice what the size is known to cost at most, as a quarter of a round
     const double cap = sample_cap(rows), w = ms > cap ? kOutlierW : 1.0;
     ms = std::min(ms, cap);
-    if (stale(rows)) {   // measured again after a long stretch: this round, not the old figure
+    if (due(rows)) {   // measured again after a stretch without: this round, not the old figure
         c = ms;
         cn = kProbes;
     } else {

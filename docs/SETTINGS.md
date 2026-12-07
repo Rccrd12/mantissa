@@ -57,6 +57,17 @@ an RTX 5070 Laptop a window of 8 tokens costs about 3 to 4 ms less (60.6 against
 68.8 with IQ3_XXS); windows of 1 to 4 tokens cost the same. `MANTISSA_HIT_MULTI=0` keeps one token at a time (an A/B
 arm).
 
+**The window's size after slow rounds.** DFlash 2's window takes the size that commits the most tokens a millisecond by
+each size's measured round time. A round's time moves with the experts it reads, not only with its size, so a few slow
+rounds of 8 rows could price 8 rows out, and a size not chosen is not measured again: on JSON with UD-IQ4_XS, 7 rows
+stayed for 189 rounds where 8 commit 12% more a millisecond. A size not measured for 32 rounds is now tried again
+(while its drafts likely hold), its round replacing its old figure. `MANTISSA_WINDOW_RECHECK=n` sets the 32
+(0: 256, as before). `MANTISSA_WINDOW_TRACE=1` writes each window's choice to stderr (`WT` lines).
+
+**The CPU's i-quant rows on AVX-VNNI.** On a CPU with AVX-VNNI (Intel Core 12th gen and Core Ultra, AMD Zen 5) the
+IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S and IQ4_XS expert rows add each token's products with one `vpdpwssd`, as the K-quant
+rows already did; the same bits. `MANTISSA_NO_AVXVNNI_IQ=1` keeps the AVX2 form.
+
 **RTX 50: the kernels launched as programmatic dependents (off by default).** `MANTISSA_PDL=1` launches the decode
 window's kernels, about a thousand in a row, with programmatic dependent launch on a GPU of compute capability 9.0 or
 newer (among consumer cards only the RTX 50 series): each one is scheduled while the one before it finishes and waits

@@ -208,13 +208,37 @@ int main() {
         check(p.window(q90, 5, 16) == 6, "before the slow stretch: the whole block");
         for (int i = 0; i < 40; ++i) p.observe_cost(6, 120.0);   // a slow stretch (a prompt's cold experts, say)
         check(p.window(q90, 5, 16) == 5, "a slow stretch prices the whole block out");
-        for (int i = 0; i < 100; ++i) p.observe_cost(5, cost(5));
-        check(p.window(q90, 5, 16) == 5, "100 rounds later: not tried yet");
-        for (int i = 0; i < 200; ++i) p.observe_cost(5, cost(5));
-        check(p.window(q90, 5, 16) == 6, "300 rounds later: the stale size is tried again");
+        for (int i = 0; i < 20; ++i) p.observe_cost(5, cost(5));
+        check(p.window(q90, 5, 16) == 5, "20 rounds later: not tried yet");
+        for (int i = 0; i < 20; ++i) p.observe_cost(5, cost(5));
+        check(p.window(q90, 5, 16) == 6, "40 rounds later: the size priced out is tried again");
+        p.observe_cost(6, 130.0);   // ... in a slow round again
+        check(p.window(q90, 5, 16) == 5, "... a slow round keeps it out");
+        for (int i = 0; i < 40; ++i) p.observe_cost(5, cost(5));
+        check(p.window(q90, 5, 16) == 6, "... until it is due again");
         p.observe_cost(6, cost(6));
         check(std::fabs(p.cost_ms(6) - cost(6)) < 1e-9, "... its new round replaces the old figure");
         check(p.window(q90, 5, 16) == 6, "... and it is taken again, now that it pays");
+        {   // the laptop's case (JSON, UD-IQ4_XS): every round's time moves with what it reads, 8 rows a little dearer
+            // than 7; a few slow rounds of 8 must not keep 7 for good
+            DraftPolicy j(16);
+            const std::vector<float> c97(7, 0.97f);
+            double q97[7];
+            j.chain(c97.data(), 7, q97);
+            std::mt19937 rng(5);
+            std::uniform_real_distribution<double> noise(0.85, 1.15);
+            const auto jc = [](int r) { return 30.0 + 4.0 * r; };   // 7 rows 58 ms, 8 rows 62
+            teach(j, 1, 8, 5, jc);
+            int eights = 0, n = 0;
+            for (int i = 0; i < 600; ++i) {
+                const int w = j.window(q97, 7, 16);
+                double ms = jc(w) * noise(rng);
+                if (i >= 100 && i < 103 && w == 8) ms = 2.0 * jc(8);    // three slow rounds (the trace: 104, 113, 121 ms)
+                j.observe_cost(w, ms);
+                if (i > 100) { eights += w == 8; ++n; }
+            }
+            check(eights > 0.85 * n, "slow rounds of the dearer size that pays: it is still chosen most rounds");
+        }
         const std::vector<float> c60(5, 0.6f);
         double q60[5];
         p.chain(c60.data(), 5, q60);

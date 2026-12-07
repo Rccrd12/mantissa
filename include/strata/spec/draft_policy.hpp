@@ -96,7 +96,8 @@ private:
     double row_ms(int rows) const;     // the cost-aware window's cost of a size (never above a larger fresh one's)
     double sample_cap(int rows) const; // a round time counts as this at most (twice what the size is known to cost)
     bool stale(int rows) const;        // measured, but not for kStale rounds
-    bool unsure(int rows) const;       // fewer than kProbes rounds, or stale
+    bool due(int rows) const;          // measured, but not for kRecheck rounds: tried again, its next round replacing it
+    bool unsure(int rows) const;       // fewer than kProbes rounds, or due
 
     static constexpr int kOddsPos = 8, kOddsBins = 10;   // accept_rate's table: draft position x confidence tenth
 
