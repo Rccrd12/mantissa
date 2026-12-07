@@ -171,8 +171,8 @@ def main():
                     help="time the window's GPU stages and the drafter's (MANTISSA_VERIFY_PROFILE, MANTISSA_DFLASH2_PROF): "
                          "where a round's fixed cost goes; the stamps cost a little, so compare speeds without it")
     ap.add_argument("--pdl-ab", action="store_true",
-                    help="every arm twice in turn, the second with MANTISSA_PDL=0 (name-pdl0): the RTX 50 path against "
-                         "the launches every other GPU takes, with the generated ids compared")
+                    help="every arm twice in turn, the first with MANTISSA_PDL=1, the second with MANTISSA_PDL=0 "
+                         "(name-pdl0), with the generated ids compared")
     ap.add_argument("--seed", type=int, default=1, help="the sampling seed of bconv and bprose (each run the same)")
     ap.add_argument("--extra", default="", help="more CLI args for every run, split on spaces (e.g. '--pcie-frac 0.7')")
     a = ap.parse_args()
@@ -224,7 +224,7 @@ def main():
         for n in names:
             runs = [(nm, ex, None) for nm, ex in arms]
             if a.pdl_ab:
-                runs = [x for nm, ex in arms for x in ((nm, ex, None), (nm + "-pdl0", ex, {"MANTISSA_PDL": "0"}))]
+                runs = [x for nm, ex in arms for x in ((nm, ex, {"MANTISSA_PDL": "1"}), (nm + "-pdl0", ex, {"MANTISSA_PDL": "0"}))]
                 if cyc % 2:   # ABBA: the order alternates between cycles
                     runs = [x for i in range(0, len(runs), 2) for x in (runs[i + 1], runs[i])]
             for name, extra, env in runs:

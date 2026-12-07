@@ -7,9 +7,10 @@
 // before the GPU has routed it). With PDL the next kernel is launched while the one before it finishes and waits in
 // `griddepcontrol.wait` for its results, so the launch and the block start overlap the tail of the kernel before.
 //
-// PDL needs compute capability 9.0 or newer, so among consumer cards only the RTX 50 series (12.0) has it; it is on
-// by default there and nowhere else, and every other GPU runs the same launches as before (triple chevrons, no
-// attribute). MANTISSA_PDL=0 turns it off on an RTX 50, MANTISSA_PDL=1 also turns it on on 9.0 / 10.x cards.
+// PDL needs compute capability 9.0 or newer, so among consumer cards only the RTX 50 series (12.0) has it. It is off
+// by default: on an RTX 5070 Laptop (WDDM) it wrote the same tokens at the same speed, within the noise, because the
+// window waits on the CPU lane rather than on launch gaps. MANTISSA_PDL=1 turns it on on any 9.0+ card; without it
+// every GPU runs the same launches as before (triple chevrons, no attribute).
 //
 // The contract: a kernel launched with pdl::launch starts with STRATA_PDL_ENTRY(), before its first read or write of
 // global memory. griddepcontrol.wait returns only once every grid it depends on has COMPLETED and its writes are

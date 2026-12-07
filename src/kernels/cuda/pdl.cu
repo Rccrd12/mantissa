@@ -32,7 +32,7 @@ bool decide(int dev) {
     if (env != nullptr && *env != '\0')
         on = strata::platform::env_switch_value(env) && p.major >= 9;   // =1: every card that has PDL; =0: none
     else
-        on = p.major == 12;   // the default: the RTX 50 series (12.0) and the GB10 (12.1), where it was developed
+        on = false;   // off by default: on an RTX 5070 Laptop (WDDM) it measured the same speed, within the noise
     on = on && cuda_ok;
     if (on || (env != nullptr && *env != '\0'))
         std::fprintf(stderr, "mantissa: programmatic dependent launch %s on GPU %d (%s, sm_%d%d)%s\n", on ? "on" : "off",
