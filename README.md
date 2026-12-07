@@ -69,7 +69,7 @@ Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 p
 ## The engine
 
 * **Experts in RAM, a VRAM cache of the ones in use.** The cache follows the conversation, and it gives VRAM back when the desktop needs it.
-* **The CPU computes the experts that miss.** The GPU and the CPU work side by side; on an RTX 50, where the GPU's tensor cores leave it room, a share of the misses is copied over PCIe from RAM and computed on the GPU instead.
+* **The CPU computes the experts that miss.** The GPU and the CPU work side by side; on an RTX 50, where the GPU's tensor cores leave it room and the CPU computes a pack's experts slower than the link carries them, a share of the misses is copied over PCIe from RAM and computed on the GPU instead.
 * **Drafting that doesn't change the answer.** Qwen4's DFlash 2 drafter (or its own MTP block) and Inkling's DSpark drafter propose tokens, and the model checks every one.
 * **Long contexts on small cards.** INT8 / FP8 KV caches that take memory only as the conversation grows, with most of it in RAM when VRAM is short.
 * **A server and a dashboard.** OpenAI, Anthropic and Responses APIs with streaming, tool calls, pictures and thinking levels, plus a chat dashboard in the browser. A `max_tokens` past the end of the context is lowered to the room the prompt leaves, as llama.cpp does, so agents' long budgets don't fail.

@@ -77,11 +77,14 @@ a size probed a few times kept its quiet rounds; 8 rows' capture (283 ms) and a 
 layer with 4 or more of them (as Basalt does; `MANTISSA_PCIE_MIN_MISS=n` sets the 4), the ones with the most rows first
 (`MANTISSA_PCIE_BY_ROWS=0`: in routing order). `MANTISSA_PCIE_MODE=dma` moves them with the copy engine (the layer's
 blobs in one call on CUDA 12.8 or newer, `MANTISSA_DMA_BATCH=0` one call each), `kernel` with a copy kernel;
-`MANTISSA_PCIE_FRAC=x` sets the share when the config does not. On an RTX 50 with DFlash 2 the default is 0.55 with
-the copy kernel (scaled down on a link under 20 GB/s), because the dense projections on tensor cores (below) leave
-the GPU waiting for the CPU's experts: on the laptop (JSON, IQ3_XXS) 154 -> 163 tok/s, the CPU wait 10.5 -> 1.5 ms a
-window, prose and chat even. Elsewhere it stays off (without the tensor cores, at 0.55: JSON +4.8%, conversation -6%);
-`MANTISSA_PCIE_FRAC_NATIVE=x` sets the default share.
+`MANTISSA_PCIE_FRAC=x` sets the share when the config does not. On an RTX 50 with DFlash 2 the dense projections on
+tensor cores (below) leave the GPU waiting for the CPU's experts, and a share of 0.55 with the copy kernel (scaled
+down on a link under 20 GB/s) pays where the CPU computes a missed expert slower than the link carries it: decoding
+starts at 0, and after 48 windows the CPU's speed over its expert rows (the `pool multi` line's GB/s) is set against
+the link's probe. On the laptop the IQ3_XXS pack's rows run at 18-21 GB/s against 21-25 (the share: JSON 142 -> 170
+tok/s, prose and chat even), the UD-IQ4_XS pack's at 43-46 (the share: JSON 150 -> 131), so the first takes it and
+the second does not (`MANTISSA_PCIE_AUTO=0`: the share at once). Elsewhere it stays off (without the tensor cores, at
+0.55: JSON +4.8%, conversation -6%); `MANTISSA_PCIE_FRAC_NATIVE=x` sets the default share.
 
 **The CPU's i-quant rows on AVX-VNNI.** On a CPU with AVX-VNNI (Intel Core 12th gen and Core Ultra, AMD Zen 5) the
 IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S and IQ4_XS expert rows add each token's products with one `vpdpwssd`, as the K-quant
