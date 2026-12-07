@@ -344,6 +344,101 @@ __global__ void __launch_bounds__(THREADS) gr_down_multi_kernel(GrMulti m) {
     }
 }
 
+// gr_down_multi_kernel with the activation tiles double-buffered: 1024 floats a token per tile, the next tile copied
+// in (cp.async, sm_80+) while this one is used.  A lane's chunks come in the same order (lane + 32 q over the whole
+// row, the tiles only cut it in other places), so the same sums bit for bit; the same 8 KB of shared memory a token.
+constexpr int DB_TILE = 1024;
+__device__ __forceinline__ void cp16(float* dst, const float* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src)
+                 : "memory");
+#else
+    *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(src);
+#endif
+}
+__device__ __forceinline__ void cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void cp_wait_1() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
+}
+
+template <int N, int LR, class P>
+__global__ void __launch_bounds__(THREADS) gr_down_db_kernel(GrMulti m) {
+    STRATA_PDL_ENTRY();
+    constexpr int D = D_OF<N>;
+    constexpr int DOWN_BLOCKS = DOWN_BLOCKS_OF<LR>;
+    constexpr int TQ = DB_TILE / 8 / 32;   // uint4 weight chunks per lane per tile
+    constexpr int NTILE = D / DB_TILE;
+    static_assert(D % DB_TILE == 0, "fused_gr: the double-buffered tile must divide 4 * n_embd");
+    extern __shared__ __align__(16) float tile[];   // [2][T][DB_TILE]
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int T = m.T;
+    const bool inject_block = blockIdx.x == DOWN_BLOCKS;
+    const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
+    const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC));
+    const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * P::row_u16(D);
+    auto stage = [&](int it) {
+        float* dst = tile + (size_t) (it & 1) * T * DB_TILE;
+        const int base = it * DB_TILE;
+        for (int i = t; i < T * (DB_TILE / 4); i += THREADS) {
+            const int k = i / (DB_TILE / 4), off = i - k * (DB_TILE / 4);
+            cp16(dst + k * DB_TILE + off * 4, m.xn + (size_t) k * D + base + off * 4);
+        }
+        cp_commit();
+    };
+    float acc[kFusedGrMaxT];
+#pragma unroll
+    for (int k = 0; k < kFusedGrMaxT; ++k) acc[k] = 0.0f;
+    stage(0);
+    for (int it = 0; it < NTILE; ++it) {
+        typename P::C wv[TQ];
+        if (active) {
+#pragma unroll
+            for (int q = 0; q < TQ; ++q) wv[q] = P::load(wrow, it * DB_TILE / 8 + lane + 32 * q);
+        }
+        if (it + 1 < NTILE) stage(it + 1);
+        else cp_commit();                                  // (an empty group: wait_group 1 then waits for this tile)
+        cp_wait_1();
+        __syncthreads();                                   // tile it is in for every thread
+        const float* cur = tile + (size_t) (it & 1) * T * DB_TILE;
+        if (active) {
+#pragma unroll
+            for (int q = 0; q < TQ; ++q) {
+                const int j = lane + 32 * q;
+#pragma unroll
+                for (int k = 0; k < kFusedGrMaxT; ++k)
+                    if (k < T) acc[k] += P::dot(wv[q], cur + k * DB_TILE + j * 8);
+            }
+        }
+        __syncthreads();                                   // tile it is consumed before tile it + 2 lands in its buffer
+    }
+    if (!active) return;
+    float s[kFusedGrMaxT];
+#pragma unroll
+    for (int k = 0; k < kFusedGrMaxT; ++k) s[k] = k < T ? warp_sum(acc[k]) : 0.0f;
+#pragma unroll
+    for (int k = 0; k < kFusedGrMaxT; ++k) {
+        if (k >= T || lane != k) continue;
+        if (inject_block) {
+            m.a[k].inject_out[row] = s[k];
+        } else {
+            const float x = s[k] / (float) HC;
+            m.a[k].lo[row] = x / (1.0f + __expf(-x));
+        }
+    }
+}
+
+// MANTISSA_HC_DOWN_DB=0: the down step's tiles one at a time again (A/B runs)
+inline bool down_db() {
+    static const bool on = [] { const char* e = std::getenv("MANTISSA_HC_DOWN_DB"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
 constexpr int UPM_COLS = 16;                      // columns per block (x 4 streams = 64 rows, 8 per warp)
 template <int N> constexpr int UPM_BLOCKS_OF = N / UPM_COLS;   // 160 at N = 2560
 
@@ -431,6 +526,7 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
         int want = (int) (kFusedGrMaxT * TILE_OF<N> * sizeof(float));
         if (optin > 0 && want > optin) want = optin;
         cudaFuncSetAttribute(gr_down_multi_kernel<N, LR, P>, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
+        cudaFuncSetAttribute(gr_down_db_kernel<N, LR, P>, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
         cudaGetLastError();      // drop any error the attempt left behind
         // Turing port: the down kernel stages n_tok*TILE floats of dynamic shared memory - 80 KB at the full
         // 8 tokens.  A card whose opt-in is below that (Turing: 64 KB, so 7+ tokens fail to launch as
@@ -443,7 +539,10 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
         attr[dev] = true;
     }
     const int chunk_tok = (dev >= 0 && dev < 64 && chunk[dev]) ? chunk[dev] : kFusedGrMaxT;
-    if (chunk_tok >= n_tok) {
+    static_assert(2 * DB_TILE == TILE_OF<2048>, "the double-buffered tiles take the old tile's bytes");
+    if (chunk_tok >= n_tok && D_OF<N> % DB_TILE == 0 && 2 * DB_TILE <= TILE_OF<N> && down_db()) {
+        strata::kernels::pdl::launch(gr_down_db_kernel<N, LR, P>, DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) n_tok * 2 * DB_TILE * sizeof(float), st, m);
+    } else if (chunk_tok >= n_tok) {
         strata::kernels::pdl::launch(gr_down_multi_kernel<N, LR, P>, DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) n_tok * TILE_OF<N> * sizeof(float), st, m);
     } else {
         for (int c0 = 0; c0 < n_tok; c0 += chunk_tok) {

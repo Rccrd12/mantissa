@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <random>
 #include <vector>
 
@@ -36,6 +37,8 @@ void finite_halves(std::vector<uint8_t>& b) {   // no Inf/NaN fp16 anywhere a sc
 int sb_bytes(int t) {   // a 256-value super-block's bytes
     return t == 8 ? 272 : t == 12 ? 144 : t == 13 ? 176 : t == 14 ? 210 : t == 11 ? 110 : t == 21 ? 110 : 136;
 }
+
+cudaStream_t g_st = nullptr;   // (native_mmvq refuses the null stream)
 
 int run(int type, int n_in, int n_out, int seed) {
     if (!strata::kernels::dense_tc_supported(type, n_in, n_out, (const void*) 256)) {
@@ -70,13 +73,13 @@ int run(int type, int n_in, int n_out, int seed) {
     CK(cudaMalloc(&y1, ny * 4));
     CK(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dx, hx.data(), hx.size(), cudaMemcpyHostToDevice));
-    strata::kernels::native_mmvq(type, dw, dx, yr, n_in, n_out, 8, nullptr);
-    strata::kernels::dense_tc(type, dw, dx, y8, n_in, n_out, 8, nullptr);
-    strata::kernels::dense_tc(type, dw, dx, y12, n_in, n_out, NC, nullptr);
+    strata::kernels::native_mmvq(type, dw, dx, yr, n_in, n_out, 8, g_st);
+    strata::kernels::dense_tc(type, dw, dx, y8, n_in, n_out, 8, g_st);
+    strata::kernels::dense_tc(type, dw, dx, y12, n_in, n_out, NC, g_st);
     for (int c = 0; c < NC; ++c)
-        strata::kernels::dense_tc(type, dw, dx + (size_t) c * xrow, y1 + (size_t) c * n_out, n_in, n_out, 1, nullptr);
+        strata::kernels::dense_tc(type, dw, dx + (size_t) c * xrow, y1 + (size_t) c * n_out, n_in, n_out, 1, g_st);
     CK(cudaGetLastError());
-    CK(cudaDeviceSynchronize());
+    CK(cudaStreamSynchronize(g_st));
     std::vector<float> r(ny), a8(ny), a12(ny), a1(ny);
     CK(cudaMemcpy(r.data(), yr, (size_t) n_out * 8 * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(a8.data(), y8, (size_t) n_out * 8 * 4, cudaMemcpyDeviceToHost));
@@ -109,12 +112,21 @@ int main() {
     if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) { std::printf("dense_tc_parity: no GPU, skipped\n"); return 77; }
     CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0));
     if (major < 9) { std::printf("dense_tc_parity: compute capability below 9.0, skipped\n"); return 77; }
+    CK(cudaStreamCreate(&g_st));
     int fails = 0, seed = 1;
     const int types[] = {8, 12, 13, 14, 23, 11, 21};
     // (n_in, n_out): few tiles (a block each), many tiles of short rows (whole tiles), long rows (512-value chunks)
     const int shapes[][2] = {{2048, 256}, {2048, 4096}, {4096, 2048}, {8192, 1024}};
     for (int t : types)
-        for (const auto& s : shapes) fails += run(t, s[0], s[1], seed++);
+        for (const auto& s : shapes) {
+            try {
+                fails += run(t, s[0], s[1], seed++);
+            } catch (const std::exception& e) {
+                std::printf("  type %2d %5d x %5d: %s  <-- FAIL\n", t, s[1], s[0], e.what());
+                ++fails;
+            }
+            std::fflush(stdout);
+        }
     std::printf(fails == 0 ? "dense_tc_parity: OK\n" : "dense_tc_parity: %d FAILED\n", fails);
     return fails == 0 ? 0 : 1;
 }
