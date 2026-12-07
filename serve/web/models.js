@@ -1024,7 +1024,7 @@ function Quants({g}) {
       mid=${m.missing && i > 0 ? html`<span class="mdl-q__note is-warn">It can't start: ${m.missing}.</span>` : null}
       state=${i === 0 ? html`<span class="mdl-q__on" title=${running ? `${g.name} runs this quant now` : `${g.name} starts with this quant`}>
           ${running ? "In use" : "Selected"}</span>`
-        : html`${m.ok ? html`<button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r || !!MS.loadBusy} onClick=${() => switchTo(m)}>
+        : html`${m.ok ? html`<button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r || !!MS.loadBusy || pulling(MS.cat && MS.cat.pull)} onClick=${() => switchTo(m)}>
             <${Icon} name="swap" sm/>Switch to this</button>` : html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>`}
           <${RowMenu} m=${m} why=${why}/>`}/>`);
   });
@@ -1033,7 +1033,7 @@ function Quants({g}) {
       sub="downloaded"
       mid=${q.can_switch ? html`<span class="mdl-q__note">A switch keeps ${g.name}'s engine settings</span>`
         : html`<span class="mdl-q__note is-warn">${q.why ? `${q.why[0].toUpperCase()}${q.why.slice(1)}.` : "No Qwen4 config here yet: set it up from Add a model."}</span>`}
-      state=${q.can_switch ? html`<button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r} onClick=${() => switchQuant(q)}>
+      state=${q.can_switch ? html`<button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r || busy} onClick=${() => switchQuant(q)}>
           <${Icon} name="swap" sm/>Switch to this</button>`
         : html`<span class="pill pill--warn" title=${q.why || ""}>Not set up</span>`}/>`);
   }
@@ -1088,7 +1088,7 @@ function ModelGroup({g}) {
     : loading ? html`<span class="pill pill--info" role="status"><i class="status__dot is-pulse"></i>Loading…</span>`
     : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span><${RowMenu} m=${m} why=${why}/>`
     : html`${m.used ? html`<span class="mdl-used">used ${relTime(m.used * 1000)}</span>` : null}
-        <button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r || !!MS.loadBusy} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>
+        <button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r || !!MS.loadBusy || pulling(MS.cat && MS.cat.pull)} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>
         <${RowMenu} m=${m} why=${why}/>`;
   const title = {Draft: !s.draft ? "Drafting is not a setting of this engine here" : undefined, GPU: gpu.title,
                  Size: `${m.quant}, the quant it ${m.running ? "runs" : "starts with"}`};

@@ -3321,6 +3321,12 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if m.get("mtp") else None, quant)   # 6
     dflash2 = qwen_dflash2_step(a, pc, models)
     vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant)                    # 7
+    keep = next((c for c in configs() if config_family(read_json(c)) == "qwen"), None) \
+        if getattr(a, "keep_config", False) else None
+    if keep is not None:                               # (the Models page's download: the Qwen4 config, maybe the one
+        ok(f"{Q.shown('qwen', quant)}: ready in {d}; {keep.name} stays as it is - "   # running now, is not rewritten;
+           "switch to it on the Models page")                                       # the page's Switch points it there)
+        return keep
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
                                  d / m["ngram"], resident, kv, tier, dflash2)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
@@ -3379,6 +3385,9 @@ def main() -> int:
     ap.add_argument("--setup", action="store_true", help="set up again instead of starting the installed model")
     ap.add_argument("--check", action="store_true", help="only check this PC and exit")
     ap.add_argument("--no-start", action="store_true", help="set up, but do not start the dashboard")
+    ap.add_argument("--keep-config", action="store_true",
+                    help="Qwen4-35B-A3B: download and pack another quant, but leave the Qwen4 config as it is (the "
+                         "Models page's download: its Switch points the config at the quant)")
     ap.add_argument("--yes", action="store_true",
                     help="take the recommended answers (the model download still needs --download-model)")
     ap.add_argument("--plain", action="store_true",

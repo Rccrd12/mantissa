@@ -111,20 +111,40 @@ def _other_sizes() -> dict:
     return _other_gb
 
 
-def setup_command(model_id: str, cfg: dict | None) -> list:
-    """The setup run that downloads `model_id` the way this install was set up (its models folder)."""
+def setup_command(model_id: str, cfg: dict | None, keep_config: bool = False) -> list:
+    """The setup run that downloads `model_id` the way this install was set up (its models folder).  keep_config:
+    another Qwen4 quant where a Qwen4 config is set up already - the files and their pack only, the config (maybe the
+    one running) left as it is: the page's Switch points it at them (models.quant_config)."""
     inst = (cfg or {}).get("installer") or {}
     cmd = [sys.executable, str(ROOT / "mantissa.py"), "--setup", "--model", model_id, "--download-model", "--yes",
-           "--plain", "--no-start"]
+           "--plain", "--no-start"] + (["--keep-config"] if keep_config else [])
     if inst.get("models_dir"):
         cmd += ["--models-dir", str(inst["models_dir"])]
     return cmd
 
 
+def end_tree(proc) -> None:
+    """End a process and everything it started (the setup's downloads: terminate() alone left its curls writing)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                           timeout=30)
+        else:
+            import signal
+            os.killpg(proc.pid, signal.SIGTERM)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.terminate()                               # (already gone: nothing happens)
+    except OSError:
+        pass
+
+
 class Pull:
     """One download: its child process, the last progress and the last lines of the setup's output."""
 
-    def __init__(self, model_id: str, command: list, cwd: Path = ROOT):
+    def __init__(self, model_id: str, command: list, cwd: Path = ROOT, on_success=None):
         self.id = model_id
         self.started = time.time()
         self.state = "starting"                        # starting, downloading, success, error, cancelled
@@ -132,9 +152,13 @@ class Pull:
         self.speed = None
         self.error = None
         self.log: list = []
+        self.on_success = on_success                   # (called once the setup ended well)
         self._lock = threading.Lock()
+        # (a group of its own: Cancel ends the setup and the downloads it runs - curl, several at once - together)
+        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)} \
+            if os.name == "nt" else {"start_new_session": True}
         self.proc = subprocess.Popen(command, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUNBUFFERED": "1"})
+                                     stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUNBUFFERED": "1"}, **group)
         threading.Thread(target=self._read, daemon=True).start()
 
     def _line(self, text: str):
@@ -168,6 +192,11 @@ class Pull:
                 return
             if rc == 0:
                 self.state = "success"
+                if self.on_success is not None:
+                    try:
+                        self.on_success()
+                    except OSError:
+                        pass
             else:
                 self.state = "error"
                 self.error = next((ln for ln in reversed(self.log) if ln.strip()), f"the setup stopped (code {rc})")
@@ -177,7 +206,7 @@ class Pull:
             if self.state in ("success", "error", "cancelled"):
                 return
             self.state = "cancelled"
-        self.proc.terminate()
+        end_tree(self.proc)
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -208,7 +237,20 @@ class Puller:
         with self._lock:
             if self.current is not None and self.current.active():
                 raise ValueError(f"{self.current.id} is downloading; wait for it or cancel it")
-            self.current = Pull(ident, (self.command or setup_command)(ident, cfg))
+            fam = next(c["family"] for c in catalog(self.root, cfg, other_sizes={}) if c["id"] == ident)
+            configs = models.config_paths(self.root)
+            keep = fam == "qwen" and any(models.family(models.read(p)) == "qwen" for p in configs)
+            # the model used last stays the one a start picks (the setup's new config would be the newest file)
+            newest = max(configs, key=lambda p: p.stat().st_mtime, default=None)
+            stamp = newest.stat().st_mtime if newest is not None else None
+
+            def keep_order():
+                if newest is not None and newest.is_file():
+                    os.utime(newest, (time.time(), max(time.time(), stamp)))
+            fn = self.command or setup_command
+            import inspect
+            cmd = fn(ident, cfg, keep_config=keep) if "keep_config" in inspect.signature(fn).parameters else fn(ident, cfg)
+            self.current = Pull(ident, cmd, on_success=keep_order)
             return self.current
 
     def snapshot(self) -> dict | None:

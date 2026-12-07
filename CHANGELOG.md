@@ -35,6 +35,12 @@ say so when one runs; the chat marks it stopped. The page also says when the mod
 Ready), shows Unloading while it unloads, keeps watching a switch after a reload instead of offering it again, keeps
 a model you unloaded unloaded after new engine settings, and names Inkling 2 Mini as such (it said Inkling-2).
 
+**Downloads from the Models page are safer.** A switch, saved engine settings or Turbo during a download ended it
+without a word: they wait for it now (the page says so). Cancel ends the downloads themselves too (they went on
+writing the files). The folder being downloaded is no longer offered under files no model uses. Another Qwen4 quant
+downloads with its pack and leaves the Qwen4 config as it is (it was rewritten, its engine settings and port reset,
+even while it ran): Switch to this points it there. A model downloaded does not become the one the next start opens.
+
 **Drafting.** The speed calibration measures three answers of 256 tokens with each drafter (two in code) and keeps
 DFlash 2 unless the MTP drafter is at least 5% faster, and the window says what it chose with both speeds. When it
 keeps the MTP drafter, DFlash 2 stays one of Drafting's choices on the Models page (it was dropped from the config).

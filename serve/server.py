@@ -3083,7 +3083,9 @@ class Service:
                    answering=self.answering(),                      # (answers running or waiting: Switch / Unload stop them)
                    can_unload=all(hasattr(self.engine, x) for x in ("close", "restart", "alive")),
                    pull=self.pull_slot().snapshot(),                # (the download running now, or the last one)
-                   leftovers=models.leftovers(self.models_root()),
+                   # (none while a download runs: its folder looks unused until the setup writes its config)
+                   leftovers=models.leftovers(self.models_root()) if not self.pull_slot().busy() else
+                   {"folders": [], "items": [], "bytes": 0},
                    quants=models.downloaded_quants(self.models_root()))   # (Qwen4's other quants, downloaded here)
         return out
 
@@ -3103,6 +3105,8 @@ class Service:
             raise ValueError("Mantissa is already starting again")
         if self.reloading() or self.updater.busy():
             raise ValueError("Mantissa is reloading or updating; try again when it is done")
+        if self.pull_slot().busy():                      # (a restart ends the setup that downloads: its output
+            raise ValueError("a model is downloading: wait for it to finish, or cancel it, then try again")   # pipe)
 
     def model_settings(self, name, settings, dry_run: bool = False) -> dict:
         """The engine settings of the config `name` (the Models page): checked, and unless dry_run saved into it.  The
@@ -3273,10 +3277,10 @@ class Service:
         """The model download slot (serve/model_pull.py); MANTISSA_PULL_COMMAND (a JSON list with {model}) replaces the
         setup's command - a test hook."""
         if self.puller is None:
-            def command(ident, cfg):
+            def command(ident, cfg, keep_config=False):
                 hook = os.environ.get("MANTISSA_PULL_COMMAND")
                 if not hook:
-                    return model_pull.setup_command(ident, cfg)
+                    return model_pull.setup_command(ident, cfg, keep_config)
                 return [a.replace("{model}", ident) for a in json.loads(hook)]
             self.puller = model_pull.Puller(self.models_root(), command)
         return self.puller
@@ -3306,6 +3310,8 @@ class Service:
 
     def delete_leftover(self, path) -> dict:
         """The Models page's files no model uses: one deleted (models.delete_leftover)."""
+        if self.pull_slot().busy():                      # (the folder being downloaded looks unused until its config)
+            raise ValueError("a model is downloading: delete files when it is done")
         out = models.delete_leftover(self.models_root(), path)
         print(f"[mantissa] {out['deleted']} deleted ({out['freed'] / 2**30:.1f} GB): no model here used it", flush=True)
         return out
