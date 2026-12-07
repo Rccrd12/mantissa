@@ -29,7 +29,7 @@ On an RTX 5070 Laptop 8 GB with UD-IQ4_XS and the DFlash 2 drafter, through the 
 | Temperature 1.0 | 81 tok/s |
 | A 9,400-token answer, temperature 1.0, chat page open | 79 tok/s |
 
-On structured output (Basalt's JSON prompt, greedy, 7,230 tokens) the same laptop decodes **172–175 tok/s** with GSQ-RCO IQ3_XXS and DFlash 2: the drafter's 8-token windows are accepted about 7.4 tokens at a time.
+On structured output (Basalt's JSON prompt, greedy, 7,230 tokens) the same laptop decodes **171–175 tok/s** with GSQ-RCO IQ3_XXS and DFlash 2: the drafter's 8-token windows are accepted about 7.4 tokens at a time.
 
 Prompts are read at 1,000–1,500 tok/s up to a few thousand tokens, at about 1,850–1,900 tok/s at 16–32K, and still at about 1,200 tok/s at 120K tokens, where it decodes at 50–54 tok/s. Code is where the drafter guesses best: on prose fewer drafts are accepted, and the decode is slower.
 
