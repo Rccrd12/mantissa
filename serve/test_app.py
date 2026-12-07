@@ -213,6 +213,18 @@ class App(unittest.TestCase):
             self.assertEqual(APP.main([]), 0)                       # (by hand: its page in the browser)
         browser.assert_called_once()
 
+    def test_the_lock_names_who_holds_it(self):
+        """The lock's holder writes its pid beside it: Mantissa.exe's "Close the other Mantissa" ends that process (one
+        left running by a Mantissa.exe ended from Task Manager); a second one does not get the lock."""
+        with mock.patch.object(APP, "LOCK", self.tmp / "mantissa-app.lock"), \
+                mock.patch.object(APP, "HOLDER", self.tmp / ".mantissa-app.pid"):
+            lock = APP.take_lock()
+            self.assertIsNotNone(lock)
+            self.addCleanup(lock.close)
+            self.assertEqual((self.tmp / ".mantissa-app.pid").read_text(), str(os.getpid()))
+            if os.name != "nt":                 # (msvcrt's lock is the process's own: a second take in it succeeds)
+                self.assertIsNone(APP.take_lock())
+
     def test_after_an_update(self):
         with self.env(), mock.patch.object(APP, "take_lock", return_value=None), \
                 mock.patch.object(APP, "already_running", return_value=0):
