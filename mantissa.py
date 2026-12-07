@@ -190,9 +190,15 @@ QWEN4_RAM_HEADROOM_GIB = 13.0
 QWEN4_ENGINE_VRAM_GIB = 3.3
 QWEN4_REF_VRAM_GIB = 8.0
 QWEN4_REF_CACHE_GIB = QWEN4_REF_VRAM_GIB - QWEN4_ENGINE_VRAM_GIB - 1200 / 1024
-# (the quant recommended on a card under QWEN4_SMALL_VRAM_GIB, whatever the RAM: recommended_qwen_quant)
+# (the quant recommended on a card under QWEN4_SMALL_VRAM_GIB with less RAM than QWEN4_IQ4_RAM_GIB:
+#  recommended_qwen_quant)
 QWEN4_SMALL = Q.QWEN4_GSQ
 QWEN4_SMALL_VRAM_GIB = 10.0
+# from 32 GB of RAM (Windows reads a 32 GB PC as 31-32 GiB, less with graphics sharing it), unsloth's UD-IQ4_XS is the
+# least recommended, on any card: measured on the 8 GB laptop (RTX 5070 Laptop, 32 GB) as fast as GSQ-RCO IQ3_XXS with
+# DFlash 2 and better answers, for 5 GB more to download and about 5 GB more RAM (16 GB against 11)
+QWEN4_IQ4 = "qwen4-35b-iq4_xs"
+QWEN4_IQ4_RAM_GIB = 29.0
 QWEN_SHOWN = Q.SHOWN["qwen"]
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
@@ -3275,11 +3281,13 @@ def qwen4_cache_gib(vram_gib: float) -> float:
 
 def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB) -> str:
     """The largest quant whose experts, less those the GPU caches beyond an 8 GB one's, fit this RAM with
-    QWEN4_RAM_HEADROOM_GIB to spare (16 GB + 32 GB: UD-Q4_K_XL; when none fits, the smallest: GSQ-RCO IQ3_XXS).  On a
-    card under QWEN4_SMALL_VRAM_GIB it is ISTA-DASLab's GSQ-RCO IQ3_XXS (QWEN4_SMALL): measured on the 8 GB laptop with
-    the DFlash 2 drafter against UD-IQ4_XS (the one before), the same decode (58.7 / 67.7 / 69.9 tok/s on 65 / 2.2K /
-    5.5K-token prompts against 56.3 / 68.4 / 68.1; 87.6 on code against 84.4), prompts read 9-15% faster, 3,053 experts
-    in the cache against 1,780 and about 4 GB more RAM free."""
+    QWEN4_RAM_HEADROOM_GIB to spare (16 GB + 32 GB: UD-Q4_K_XL; when none fits, the smallest: GSQ-RCO IQ3_XXS) - and
+    from QWEN4_IQ4_RAM_GIB (a 32 GB PC) never less than UD-IQ4_XS.  On a card under QWEN4_SMALL_VRAM_GIB: UD-IQ4_XS
+    from 32 GB of RAM (2.0.0, Riccardo's choice: the same speed on the 8 GB laptop with DFlash 2, better answers, for
+    20.5 GB to download against 15.5 and 16 GB of RAM against 11), else ISTA-DASLab's GSQ-RCO IQ3_XXS (QWEN4_SMALL):
+    measured on the 8 GB laptop with DFlash 2 against UD-IQ4_XS, the same decode (58.7 / 67.7 / 69.9 tok/s on 65 /
+    2.2K / 5.5K-token prompts against 56.3 / 68.4 / 68.1; 87.6 on code against 84.4), prompts read 9-15% faster, 3,053
+    experts in the cache against 1,780 and about 4 GB more RAM free."""
     room = ram_gib - QWEN4_RAM_HEADROOM_GIB + qwen4_cache_gib(vram_gib) - QWEN4_REF_CACHE_GIB
     best = QWEN_QUANTS[0]
     for key in QWEN_QUANTS:
@@ -3289,8 +3297,14 @@ def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB)
             continue
         if gib and gib <= room:
             best = key
-    if 0 < vram_gib < QWEN4_SMALL_VRAM_GIB and QWEN4_SMALL in QWEN_UNSLOTH:
-        return QWEN4_SMALL
+    iq4 = ram_gib >= QWEN4_IQ4_RAM_GIB and QWEN4_IQ4 in QWEN_UNSLOTH
+    if 0 < vram_gib < QWEN4_SMALL_VRAM_GIB:
+        if iq4:
+            return QWEN4_IQ4
+        if QWEN4_SMALL in QWEN_UNSLOTH:
+            return QWEN4_SMALL
+    if iq4 and QWEN_QUANTS.index(best) < QWEN_QUANTS.index(QWEN4_IQ4):
+        return QWEN4_IQ4
     return best
 
 
@@ -3491,7 +3505,9 @@ def main() -> int:
     ap.add_argument("--qwen-quant", choices=list(QWEN_KEYS),
                     help=f"Qwen's files: one of the GGUFs of Qwen4-35B-A3B - qwen4-35b-gsq-iq3_xxs = ISTA-DASLab's "
                          "GSQ-RCO IQ3_XXS (~27 GB with unsloth's n-gram table, the least RAM; the one for a GPU under "
-                         f"10 GB), unsloth's {QWEN4} = UD-Q4_K_S (~34 GB), qwen4-35b-iq3_xxs = UD-IQ3_XXS (~29 GB) ... "
+                         "10 GB with less than 32 GB of RAM), qwen4-35b-iq4_xs = UD-IQ4_XS (~32 GB; the one for a GPU "
+                         f"under 10 GB from 32 GB of RAM), unsloth's {QWEN4} = UD-Q4_K_S (~34 GB), qwen4-35b-iq3_xxs = "
+                         "UD-IQ3_XXS (~29 GB) ... "
                          "qwen4-35b-q4_k_xl = UD-Q4_K_XL (~36 GB); the same as --model <key>.  Not given: asked, the "
                          "one this PC's GPU and RAM fit recommended")
     ap.add_argument("--model-dir", help="use the model's files you already have: their folder; it must be writable - "

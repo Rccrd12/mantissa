@@ -31,7 +31,7 @@ On an RTX 5070 Laptop 8 GB with UD-IQ4_XS and the DFlash 2 drafter, through the 
 
 Prompts are read at 1,000–1,500 tok/s up to a few thousand tokens, at about 1,850–1,900 tok/s at 16–32K, and still at about 1,200 tok/s at 120K tokens, where it decodes at 50–54 tok/s. Code is where the drafter guesses best: on prose fewer drafts are accepted, and the decode is slower.
 
-On 8 GB the setup now recommends ISTA-DASLab's [GSQ-RCO IQ3_XXS](docs/MODELS.md#qwen4-35b-a3b): the same decode (87.6 tok/s writing code, against 84.4 for UD-IQ4_XS in the same runs), prompts read 9–15% faster, 4 GB more RAM free and a smaller download.
+On 8 GB with 32 GB of RAM the setup recommends unsloth's [UD-IQ4_XS](docs/MODELS.md#qwen4-35b-a3b): as fast as ISTA-DASLab's GSQ-RCO IQ3_XXS with DFlash 2, with better answers. With less RAM it recommends GSQ-RCO IQ3_XXS: the same decode (87.6 tok/s writing code, against 84.4 for UD-IQ4_XS in the same runs), prompts read 9–15% faster, 4 GB more RAM free and a smaller download.
 
 Against other engines on the same laptop, a 64K context, three prompts of 65, 2,200 and 5,500 tokens, 256 greedy tokens each:
 
@@ -82,7 +82,7 @@ Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 p
 You need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 6 GB of VRAM or more (8 GB recommended), the NVIDIA driver 580 or newer, 32 GB of RAM and about 40 GB free on an SSD.
 
 1. Download **[Mantissa-Setup.exe](https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe)** and double-click it. It installs for your user only, with no admin rights, and brings everything it needs: no CUDA toolkit, Visual Studio or Python. The installer isn't signed yet, so Windows may say it protected your PC: click **More info**, then **Run anyway**.
-2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long your conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it (27.1 GB on a GPU under 10 GB, ISTA-DASLab's GSQ-RCO IQ3_XXS, after showing you the size and asking), offers the DFlash 2 drafter (0.8 GB), and builds its index.
+2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long your conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it (32.0 GB on a GPU under 10 GB with 32 GB of RAM, unsloth's UD-IQ4_XS; 27.1 GB with less RAM, ISTA-DASLab's GSQ-RCO IQ3_XXS; after showing you the size and asking), offers the DFlash 2 drafter (0.8 GB), and builds its index.
 3. The chat, the monitor and the models open in Mantissa's own window, with no model loaded until you pick one on its Models page (the same page works in a browser at http://127.0.0.1:8080, and on your phone from Settings › Use on your phone). Other programs can use the same model at `http://127.0.0.1:8080/v1` (OpenAI) or `/v1/messages` (Anthropic).
 
 Closing Mantissa's window stops it.
@@ -98,7 +98,7 @@ git clone https://github.com/Rccrd12/mantissa && cd mantissa
 ./mantissa.sh          # Windows: START-MANTISSA.bat
 ```
 
-The first run checks the PC, builds the engine, asks before downloading the model (27.1 GB on a GPU under 10 GB) and the drafter (0.8 GB) and opens the dashboard on http://127.0.0.1:8080. More in [the Qwen4 guide](docs/models/qwen4-35b-a3b.md#quick-start).
+The first run checks the PC, builds the engine, asks before downloading the model (32.0 GB on a GPU under 10 GB with 32 GB of RAM) and the drafter (0.8 GB) and opens the dashboard on http://127.0.0.1:8080. More in [the Qwen4 guide](docs/models/qwen4-35b-a3b.md#quick-start).
 
 **Inkling 2 Mini** (NVIDIA RTX 30 or newer, 4 GB of VRAM or more, 24 GB of RAM): built from the source on Linux and Windows: [the Inkling guide](docs/models/inkling-2-mini.md#build-from-source-linux-and-windows).
 

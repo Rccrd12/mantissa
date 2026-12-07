@@ -17,6 +17,12 @@ Mantissa, its engine and everything they start run with no window, their output 
 They end with the window, even when Mantissa.exe is ended from Task Manager; a Mantissa left running another way
 (a console, an older version) makes the window say so, with Close the other Mantissa.
 
+**UD-IQ4_XS is the setup's choice on a PC with 32 GB of RAM.** On a GPU under 10 GB the setup recommends unsloth's
+UD-IQ4_XS from 32 GB of RAM: on the 8 GB laptop (RTX 5070 Laptop, 32 GB) with DFlash 2 it decodes as fast as GSQ-RCO
+IQ3_XXS and answers better, for 20.5 GB to download against 15.5 and 16 GB of RAM against 11. Under 32 GB GSQ-RCO
+IQ3_XXS stays the choice. On a larger GPU the recommendation is never less than UD-IQ4_XS from 32 GB of RAM. A quant
+already on the PC, or set up before, still comes first.
+
 **One Mantissa in the Start menu.** The installer makes a single entry, Mantissa (and the desktop shortcut, if
 chosen), and an update removes the Start menu folder of before, with its six entries. Setting up again and Mantissa's
 folder are now in the window: Settings › About › This PC, **Set up again** (the model closes and the setup runs in the
@@ -86,7 +92,7 @@ keeps the MTP drafter, DFlash 2 stays one of Drafting's choices on the Models pa
 GB). The dashboard's Context size goes up to 1M too.
 
 **The first setup runs in the app's window, and asks everything on one card.** After the PC check, the model
-(Qwen4-35B-A3B or Inkling 2 Mini), its quant (GSQ-RCO IQ3_XXS recommended under 10 GB of VRAM, as before), the context,
+(Qwen4-35B-A3B or Inkling 2 Mini), its quant (under 10 GB of VRAM, UD-IQ4_XS recommended from 32 GB of RAM, GSQ-RCO IQ3_XXS under it), the context,
 the folder the model goes to (typed or picked with Browse, the free space checked) and the speed test are on one card,
 set to what fits the PC; Install starts the rest, which asks nothing more. A quant already on the PC (the models folder,
 Hugging Face's or LM Studio's) says "On this PC" and comes chosen. After Install the setup looks for every quant on the
@@ -233,8 +239,8 @@ UD-Q3_K_XL, UD-IQ4_XS, UD-IQ4_NL, UD-Q4_K_M and UD-Q4_K_XL: 28.7 to 36.2 GB, wit
   kernel; [bench/qwen4-quants.md](bench/qwen4-quants.md) lists them layer by layer.
 - Only UD-Q4_K_S is measured so far; the others' speeds come next.
 
-**ISTA-DASLab's GSQ-RCO IQ3_XXS of Qwen4-35B-A3B, the setup's choice on 8 GB.** On a GPU under 10 GB the setup now
-recommends it (`qwen4-35b-gsq-iq3_xxs`, first in its menu and on the Models page) instead of UD-IQ4_XS. On the 8 GB laptop
+**ISTA-DASLab's GSQ-RCO IQ3_XXS of Qwen4-35B-A3B, the setup's choice on 8 GB with less than 32 GB of RAM.** On a GPU
+under 10 GB the setup recommends it under 32 GB of RAM (from 32 GB, UD-IQ4_XS: above) (`qwen4-35b-gsq-iq3_xxs`, first in its menu and on the Models page) instead of UD-IQ4_XS. On the 8 GB laptop
 with DFlash 2 it decodes as fast (58.7-69.9 tok/s on mixed prompts, 87.6 on code, against 56.3-68.4 and 84.4), reads
 prompts 9-15% faster and leaves 4 GB more RAM free: its experts take 11.3 GiB against 16.2, and 3,053 of them fit the
 VRAM cache against 1,780. Its first file is 15.5 GB; the second is unsloth's n-gram table. The engine now reads a BF16
