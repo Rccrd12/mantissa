@@ -213,7 +213,10 @@ int main() {
         for (int i = 0; i < 20; ++i) p.observe_cost(5, cost(5));
         check(p.window(q90, 5, 16) == 6, "40 rounds later: the size priced out is tried again");
         p.observe_cost(6, 130.0);   // ... in a slow round again
-        check(p.window(q90, 5, 16) == 5, "... a slow round keeps it out");
+        check(p.window(q90, 5, 16) == 6, "... one slow round alone does not keep it out: tried again");
+        p.observe_cost(6, 130.0);
+        p.observe_cost(6, 130.0);
+        check(p.window(q90, 5, 16) == 5, "... slow in every try: kept out");
         for (int i = 0; i < 40; ++i) p.observe_cost(5, cost(5));
         check(p.window(q90, 5, 16) == 6, "... until it is due again");
         p.observe_cost(6, cost(6));

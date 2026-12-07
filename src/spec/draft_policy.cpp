@@ -277,9 +277,9 @@ void DraftPolicy::observe_cost(int rows, double ms) {
     const double cap = sample_cap(rows), w = ms > cap ? kOutlierW : 1.0;
     ms = std::min(ms, cap);
     if (due(rows)) {   // tried again after a stretch without: this round, not the old figure (a figure kept only
-        c = ms;        // when cheaper locked 7 rows in again on the laptop: 8 rows' cost stayed 9 ms above 7's)
-        cn = kProbes;
-    } else {
+        c = ms;        // when cheaper locked 7 rows in again on the laptop: 8 rows' cost stayed 9 ms above 7's),
+        cn = 1.0;      // as a first probe: the next rounds of the size average with it, so one slow round alone
+    } else {           // cannot price it out again (laptop, JSON with a PCIe share: 8 rows at 88.9 kept 7 for 172 rounds)
         const double a = w * std::max(kCostAlpha, 1.0 / (cn + w));   // (a running mean over the first rounds)
         c = cn > 0 ? (1.0 - a) * c + a * ms : ms;
         cn += w;
