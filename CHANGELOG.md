@@ -23,6 +23,15 @@ IQ3_XXS and answers better, for 20.5 GB to download against 15.5 and 16 GB of RA
 IQ3_XXS stays the choice. On a larger GPU the recommendation is never less than UD-IQ4_XS from 32 GB of RAM. A quant
 already on the PC, or set up before, still comes first.
 
+**Faster on the RTX 50 series, closer to Basalt.** On an RTX 5070 Laptop 8 GB (Qwen4 35B GSQ-RCO IQ3_XXS, DFlash 2,
+basalt-bench's JSON prompt) the decode went from 120-125 to about 173 tokens a second (Basalt 0.7.1: 191), UD-IQ4_XS to
+about 154. The CPU computes a layer's missing experts in one batch instead of three steps; a VRAM expert reads a weight
+row once for all the window's tokens that chose it; the dense projections and the head run on int8 tensor cores (from
+Basalt, credited in the README and LICENSE: answers can differ slightly from before); the share of missing experts
+sent over PCIe is decided while generating, from the CPU's measured speed against the link's, and copied beside the
+VRAM experts; the window size follows the median cost of each size; and the hyper-connection kernels take 4.5 ms a
+window instead of 5.4, with the same bits. Other GPUs keep their own paths.
+
 **One Mantissa in the Start menu.** The installer makes a single entry, Mantissa (and the desktop shortcut, if
 chosen), and an update removes the Start menu folder of before, with its six entries. Setting up again and Mantissa's
 folder are now in the window: Settings › About › This PC, **Set up again** (the model closes and the setup runs in the

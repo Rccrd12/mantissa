@@ -31,7 +31,7 @@ On an RTX 5070 Laptop 8 GB with UD-IQ4_XS and the DFlash 2 drafter, through the 
 
 Prompts are read at 1,000–1,500 tok/s up to a few thousand tokens, at about 1,850–1,900 tok/s at 16–32K, and still at about 1,200 tok/s at 120K tokens, where it decodes at 50–54 tok/s. Code is where the drafter guesses best: on prose fewer drafts are accepted, and the decode is slower.
 
-On 8 GB with 32 GB of RAM the setup recommends unsloth's [UD-IQ4_XS](docs/MODELS.md#qwen4-35b-a3b): as fast as ISTA-DASLab's GSQ-RCO IQ3_XXS with DFlash 2, with better answers. With less RAM it recommends GSQ-RCO IQ3_XXS: the same decode (87.6 tok/s writing code, against 84.4 for UD-IQ4_XS in the same runs), prompts read 9–15% faster, 4 GB more RAM free and a smaller download.
+On 8 GB with 32 GB of RAM the setup recommends unsloth's [UD-IQ4_XS](docs/MODELS.md#qwen4-35b-a3b): as fast as ISTA-DASLab's GSQ-RCO IQ3_XXS with DFlash 2 writing code, with better answers (on structured output IQ3_XXS is now about 7% faster). With less RAM it recommends GSQ-RCO IQ3_XXS: the same decode (87.6 tok/s writing code, against 84.4 for UD-IQ4_XS in the same runs), prompts read 9–15% faster, 4 GB more RAM free and a smaller download.
 
 Against other engines on the same laptop, a 64K context, three prompts of 65, 2,200 and 5,500 tokens, 256 greedy tokens each:
 
@@ -45,6 +45,8 @@ Against other engines on the same laptop, a 64K context, three prompts of 65, 2,
 Unsloth Studio and llama.cpp ran Unsloth's UD-Q4_K_S, a day earlier. Mantissa on that same file, with its MTP drafter, decoded at 54–61 tok/s.
 
 Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 pack, in turns: 23–27 tok/s, and 242 tok/s on the long prompt (Mantissa in the same session, with the MTP drafter: 49–56 and 1,178). [All the numbers →](docs/models/qwen4-35b-a3b.md#benchmarks)
+
+Against [Basalt](https://github.com/jesdga95/basalt) 0.7.1 on the same laptop, on basalt-bench's JSON prompt (greedy): Mantissa decodes at 172–175 tok/s with GSQ-RCO IQ3_XXS and about 154 with UD-IQ4_XS, Basalt at 191 with its NVFP4 experts.
 
 * **Drafts up to 8 tokens at a time** with the DFlash 2 drafter (0.8 GB, asked before it downloads), or two with the model's own MTP block. The model checks every draft.
 * **Learns the conversation.** The experts the text keeps using move into VRAM as you chat.
