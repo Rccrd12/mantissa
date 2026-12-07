@@ -67,6 +67,14 @@ still being read) now stops the answer: it ran on for nobody. An answer taken ba
 written so far until the rest arrives (it was blanked, and lost when the answer had expired). A connection that goes
 dead without an error is noticed within 45 seconds and reconnected, and an unreachable Mantissa says so in plain words.
 
+**A loaded model no longer makes the PC stutter.** With the window open, Mantissa read the GPU's numbers through NVML
+once a second, every one of them (the load, the memory, the temperature, the power, the PCIe link and its throughput,
+which samples the bus for 20 ms, twice, and the processes on the card), even on the chat and with the window hidden,
+for numbers only the Monitor shows. Each reading is a call into the driver, and on an RTX 30 or newer into the GPU's
+own processor: once a second, the desktop stuttered, the keyboard most of all, with the model only loaded. The GPU
+is now read only while a page shows its numbers (the Monitor, the Models page, Settings) or an answer is written;
+the chat page and a hidden window leave it alone, and the last readings stand until somebody looks.
+
 **Drafting.** The speed calibration measures three answers of 256 tokens with each drafter (two in code) and keeps
 DFlash 2 unless the MTP drafter is at least 5% faster, and the window says what it chose with both speeds. When it
 keeps the MTP drafter, DFlash 2 stays one of Drafting's choices on the Models page (it was dropped from the config).

@@ -340,6 +340,38 @@ class Sampler(unittest.TestCase):
         self.assertEqual(t.pause(), 1.0)                       # somebody read the numbers
         self.assertEqual(T.Telemetry(gpu_index=0, reader=r, start=False).pause(), 1.0)   # no busy(): as before
 
+    def test_an_idle_unwatched_server_leaves_the_gpu_alone(self):
+        """With the model only loaded, NVML read once a second made the desktop stutter: unwatched and idle, a reading
+        does not ask the reader (the GPU's last numbers stand), and the first look reads the GPU again."""
+        r = reader()
+        self.addCleanup(r._stop)
+        busy = [False]
+        t = T.Telemetry(gpu_index=0, reader=r, start=False, busy=lambda: busy[0])
+        calls = []
+        real = t.nv.call
+        t.nv.call = lambda req: (calls.append(req.get("op")), real(req))[1]
+        self.assertFalse(t.quiet())                            # (just started: watched)
+        first = t.sample(gpu=not t.quiet())
+        self.assertEqual(calls, ["read"])
+        self.assertIn("gpu_util", first)
+        t.now = first
+        t.watched_at -= T.WATCH_S + 1
+        self.assertTrue(t.quiet())
+        later = t.sample(gpu=not t.quiet())
+        self.assertEqual(calls, ["read"])                      # the GPU not asked
+        self.assertEqual({k: v for k, v in later.items() if k.startswith("gpu_") or k in ("gpus", "vram")},
+                         {k: v for k, v in first.items() if k.startswith("gpu_") or k in ("gpus", "vram")})
+        self.assertIn("ram_total", later)                      # the rest is read as before
+        t.snapshot(look=False)
+        self.assertTrue(t.quiet())                             # a poll that shows no hardware is no look
+        busy[0] = True
+        self.assertFalse(t.quiet())                            # a request runs: the GPU is read
+        busy[0] = False
+        t.snapshot()
+        self.assertFalse(t.quiet())                            # a look
+        t.sample(gpu=not t.quiet())
+        self.assertEqual(calls, ["read", "read"])
+
     def test_the_loop_keeps_the_series_a_second_apart_and_wakes_from_its_long_pause(self):
         import threading
         import time

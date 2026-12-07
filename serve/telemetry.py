@@ -861,9 +861,13 @@ class Telemetry:
         rep = self.nv.call({"op": "read", "idx": self.idx}) or {}
         return [(i, r) for i, r in zip(self.idx, rep.get("gpus") or []) if isinstance(r, dict)]
 
-    def sample(self):
+    def sample(self, gpu=True):
+        """One reading.  `gpu` False: NVML is not asked this time, and the GPU's last readings stand (see quiet())."""
         s = {}
-        reads = self._gpu_reads()
+        if not gpu:
+            with self.lock:
+                s.update({k: v for k, v in self.now.items() if k.startswith("gpu_") or k in ("gpus", "vram")})
+        reads = self._gpu_reads() if gpu else None
         if reads:
             g = {k: v for k, v in reads[0][1].items() if k != "procs"}
             if len(reads) > 1:
@@ -916,19 +920,29 @@ class Telemetry:
         if self._slow:
             self._wake.set()
 
+    def quiet(self) -> bool:
+        """No request runs and nobody has read the numbers for WATCH_S: the sampler then reads every IDLE_S, and
+        leaves the GPU alone - only the CPU, the RAM and the disk are read, and the GPU's last readings stand.  Every
+        NVML reading is a call into the driver (and the GPU's own processor, on an RTX 30 or newer), and the PCIe
+        throughput alone samples the bus for 20 ms, twice: read once a second for numbers no one looks at, it made
+        the whole desktop stutter (the keyboard most of all) with the model only loaded.  A look (snapshot, touch)
+        brings the GPU readings back with the next one, at once."""
+        if self.busy is None or time.monotonic() - self.watched_at <= WATCH_S:
+            return False
+        try:
+            return not self.busy()
+        except Exception:  # noqa: BLE001 - not known: the usual pace
+            return False
+
     def pause(self) -> float:
         """The seconds to the next reading."""
-        quiet = self.busy is not None and time.monotonic() - self.watched_at > WATCH_S
-        try:
-            return IDLE_S if quiet and not self.busy() else 1.0
-        except Exception:  # noqa: BLE001 - not known: the usual pace
-            return 1.0
+        return IDLE_S if self.quiet() else 1.0
 
     def _loop(self):
         last = time.monotonic()
         while True:
             try:
-                s = self.sample()
+                s = self.sample(gpu=not self.quiet())
             except Exception:  # noqa: BLE001 - a reading that fails is empty this second; the sampler goes on
                 s = {}
             now = time.monotonic()
@@ -951,8 +965,11 @@ class Telemetry:
             else:
                 time.sleep(wait)
 
-    def snapshot(self):
-        self.touch()                                 # (somebody reads the numbers)
+    def snapshot(self, look=True):
+        """The readings and their history.  `look` False: what is asked is not the hardware (the chat page's poll, for
+        its other numbers), so the sampler is not brought back to its once-a-second pace - see quiet()."""
+        if look:
+            self.touch()                             # (somebody reads the numbers)
         with self.lock:
             return {"now": dict(self.now), "history": {k: list(v) for k, v in self.hist.items()},
                     "static": dict(self.static)}
