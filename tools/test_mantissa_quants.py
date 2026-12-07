@@ -62,6 +62,8 @@ class Names(unittest.TestCase):
     def test_config_labels_and_names(self):
         self.assertEqual(Q.config_label(QWEN_CFG), "Qwen4-35B-A3B · unsloth UD-Q4_K_S")
         self.assertEqual(Q.config_label(IK2_CFG), "Inkling-2 · UD-Q4_K_XL")
+        # Inkling 2 Mini (the setup's model_name): its own name, not Inkling 2's
+        self.assertEqual(Q.config_label({**IK2_CFG, "model_name": "inkling-2-mini"}), "Inkling-2-Mini · UD-Q4_K_XL")
         self.assertIsNone(Q.config_label({"exe": "/b/mantissa", "args": []}))          # (hand-written: no label)
         self.assertEqual(Q.config_stem("qwen", Q.QWEN4), "mantissa-qwen4-35b")
         self.assertEqual((Q.family_of(QWEN_CFG), Q.family_of(IK2_CFG)), ("qwen", "ik2"))

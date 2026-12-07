@@ -34,6 +34,13 @@ inside it, following the last line; scroll up in it to read back, and it follows
 
 **The thinking budget is 0 (no limit) by default**, in the setup's configs and in Settings; a value you saved stays.
 
+**Switching models no longer waits for an answer nobody reads.** An answer the page lost (a reload, a closed window)
+runs on in Mantissa until it ends, and it kept the Models page from switching or unloading: Unload said a request was
+running, and a switch waited for it (an Inkling answer can think for half an hour). Switch and Unload now stop it, and
+say so when one runs; the chat marks it stopped. The page also says when the model is not loaded or loading (it said
+Ready), shows Unloading while it unloads, keeps watching a switch after a reload instead of offering it again, keeps
+a model you unloaded unloaded after new engine settings, and names Inkling 2 Mini as such (it said Inkling-2).
+
 **Drafting.** The speed calibration measures three answers of 256 tokens with each drafter (two in code) and keeps
 DFlash 2 unless the MTP drafter is at least 5% faster, and the window says what it chose with both speeds. When it
 keeps the MTP drafter, DFlash 2 stays one of Drafting's choices on the Models page (it was dropped from the config).
