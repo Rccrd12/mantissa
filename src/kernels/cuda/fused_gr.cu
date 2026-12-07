@@ -1,5 +1,6 @@
 // src/kernels/cuda/fused_gr.cu - see include/strata/kernels/fused_gr.hpp.
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -86,6 +87,7 @@ struct WQ8 {
 
 template <int N, int LR, class P>
 __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
+    STRATA_PDL_ENTRY();
     constexpr int D = D_OF<N>;
     constexpr int DOWN_BLOCKS = DOWN_BLOCKS_OF<LR>;
     __shared__ __align__(16) float xn[D];
@@ -146,6 +148,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
 
 template <int N, int LR, class P>
 __global__ void __launch_bounds__(THREADS) gr_up_kernel(FusedGrArgs a) {
+    STRATA_PDL_ENTRY();
     __shared__ __align__(16) float lo[LR];
     __shared__ float g[HC][UP_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -188,6 +191,7 @@ struct GrMulti {
 // Step 1 of `gr_down_kernel`, one block per token, same threads and reduction order: rs[t] and xn[t] to global.
 template <int N>
 __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
+    STRATA_PDL_ENTRY();
     constexpr int D = D_OF<N>;
     __shared__ float part[WARPS][HC];
     __shared__ float s_rs[HC];
@@ -237,6 +241,7 @@ template <int N> constexpr bool TILE_OK = D_OF<N> % TILE_OF<N> == 0 && TILE_OF<N
 // tile is staged, so the DRAM and L2 traffic are in flight together.
 template <int N, int LR, class P>
 __global__ void __launch_bounds__(THREADS) gr_down_multi_kernel(GrMulti m) {
+    STRATA_PDL_ENTRY();
     constexpr int D = D_OF<N>;
     constexpr int DOWN_BLOCKS = DOWN_BLOCKS_OF<LR>;
     constexpr int TILE = TILE_OF<N>;
@@ -299,6 +304,7 @@ template <int N> constexpr int UPM_BLOCKS_OF = N / UPM_COLS;   // 160 at N = 256
 // sum, and lane k runs token k's epilogue - the T epilogues in parallel instead of one after another.
 template <int N, int LR, class P>
 __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
+    STRATA_PDL_ENTRY();
     __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
     __shared__ float g[kFusedGrMaxT][HC][UPM_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -358,7 +364,7 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
     cudaStream_t st = (cudaStream_t) stream;
     m.xn = xn_scratch;
     m.T = n_tok;
-    gr_norm_multi_kernel<N><<<n_tok, THREADS, 0, st>>>(m);
+    strata::kernels::pdl::launch(gr_norm_multi_kernel<N>, n_tok, THREADS, 0, st, m);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
     // the shared-memory opt-in is a per-DEVICE setting: once per device, not once per process (a layer split
     // runs this kernel on two cards)
@@ -386,7 +392,7 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
     }
     const int chunk_tok = (dev >= 0 && dev < 64 && chunk[dev]) ? chunk[dev] : kFusedGrMaxT;
     if (chunk_tok >= n_tok) {
-        gr_down_multi_kernel<N, LR, P><<<DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) n_tok * TILE_OF<N> * sizeof(float), st>>>(m);
+        strata::kernels::pdl::launch(gr_down_multi_kernel<N, LR, P>, DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) n_tok * TILE_OF<N> * sizeof(float), st, m);
     } else {
         for (int c0 = 0; c0 < n_tok; c0 += chunk_tok) {
             const int ct = n_tok - c0 < chunk_tok ? n_tok - c0 : chunk_tok;
@@ -394,11 +400,11 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
             c.xn = xn_scratch + (size_t) c0 * D_OF<N>;
             c.T = ct;
             for (int k = 0; k < ct; ++k) c.a[k] = a[c0 + k];
-            gr_down_multi_kernel<N, LR, P><<<DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) ct * TILE_OF<N> * sizeof(float), st>>>(c);
+            strata::kernels::pdl::launch(gr_down_multi_kernel<N, LR, P>, DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) ct * TILE_OF<N> * sizeof(float), st, c);
         }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
-    gr_up_multi_kernel<N, LR, P><<<UPM_BLOCKS_OF<N>, THREADS, 0, st>>>(m);
+    strata::kernels::pdl::launch(gr_up_multi_kernel<N, LR, P>, UPM_BLOCKS_OF<N>, THREADS, 0, st, m);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));
@@ -408,8 +414,8 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
 
 template <int N, int LR, class P>
 void launch_single(const FusedGrArgs& a, cudaStream_t st) {
-    gr_down_kernel<N, LR, P><<<DOWN_BLOCKS_OF<LR> + 1, THREADS, 0, st>>>(a);
-    gr_up_kernel<N, LR, P><<<N / UP_COLS, THREADS, 0, st>>>(a);
+    strata::kernels::pdl::launch(gr_down_kernel<N, LR, P>, DOWN_BLOCKS_OF<LR> + 1, THREADS, 0, st, a);
+    strata::kernels::pdl::launch(gr_up_kernel<N, LR, P>, N / UP_COLS, THREADS, 0, st, a);
 }
 
 }  // namespace

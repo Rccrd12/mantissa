@@ -19,6 +19,7 @@
 // BF16 path affects only the scalar gate: it reads the original F32 input and uses pinned CUDA MMVF plus
 // an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -53,6 +54,7 @@ bool native_bf16 = false;
 // float64 and a float32 exp differs in the last bits.  The multiplication by `up` is the reference's order.
 __global__ void swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                               float* __restrict__ out, int n) {
+    STRATA_PDL_ENTRY();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const double x = (double) gate[i];
@@ -60,6 +62,7 @@ __global__ void swiglu_kernel(const float* __restrict__ gate, const float* __res
 }
 
 __global__ void native_swiglu_kernel(const float* gate, const float* up, float* out, int n) {
+    STRATA_PDL_ENTRY();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     // Pinned CUDA unary.cuh op_silu, then unary_gated_op_kernel's multiply.
@@ -69,6 +72,7 @@ __global__ void native_swiglu_kernel(const float* gate, const float* up, float* 
 }
 
 __global__ void to_f16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, int n) {
+    STRATA_PDL_ENTRY();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = f16_from_f32(in[i]);
 }
@@ -108,6 +112,7 @@ __device__ __forceinline__ double warp_sum_d(double v) {
 
 __global__ void scalar_gate_kernel(const uint16_t* __restrict__ x_bf16, const uint16_t* __restrict__ w_bf16,
                                    float* __restrict__ out, int n_embd) {
+    STRATA_PDL_ENTRY();
     __shared__ double scratch[8];   // 8 warps: the launch is <<<1, 256>>>
     double acc = 0.0;
     for (int i = threadIdx.x; i < n_embd; i += blockDim.x)
@@ -126,16 +131,19 @@ __global__ void scalar_gate_kernel(const uint16_t* __restrict__ x_bf16, const ui
 }
 
 __global__ void scale_kernel(float* __restrict__ out, const float* __restrict__ g, int n) {
+    STRATA_PDL_ENTRY();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] *= g[0];
 }
 
 __global__ void native_scalar_sigmoid_kernel(float* gate) {
+    STRATA_PDL_ENTRY();
     // Match the single-token CUDA sigmoid's FP32 fast-math operations without changing legacy kernels'
     // compilation flags. The dot product was already reduced by the pinned native MMVF implementation.
     gate[0] = __fdividef(1.0f, 1.0f + __expf(-gate[0]));
 }
-__global__ void native_scalar_sigmoid_multi_kernel(float* gate) {   // thread t = token t, same expression
+__global__ void native_scalar_sigmoid_multi_kernel(float* gate) {
+    STRATA_PDL_ENTRY();   // thread t = token t, same expression
     gate[threadIdx.x] = __fdividef(1.0f, 1.0f + __expf(-gate[threadIdx.x]));
 }
 
@@ -143,6 +151,7 @@ __global__ void native_scalar_sigmoid_multi_kernel(float* gate) {   // thread t 
 __global__ void moe_combine_kernel(const float* __restrict__ parts, const float* __restrict__ weights,
                                    const float* __restrict__ shared, float* __restrict__ y, int n_embd,
                                    int k, int has_shared) {
+    STRATA_PDL_ENTRY();
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n_embd) return;
     // Accumulate in DOUBLE, in the reference's own order (`for i in range(k): out[t] += w[t,i] * g[0]`).
@@ -160,6 +169,7 @@ void shared_expert_set_native_bf16(bool enabled) { native_bf16 = enabled; }
 
 namespace {
 __global__ void scale_rows_kernel(float* __restrict__ out, const float* __restrict__ g, int n) {
+    STRATA_PDL_ENTRY();
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[(size_t) t * n + i] *= g[t];
@@ -176,24 +186,23 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
     native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     const int n = (int) (n_ff * n_tok);
-    native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
+    strata::kernels::pdl::launch(native_swiglu_kernel, (unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs, gate, up, gate, n);
     native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
     static const bool batch = [] { const char* v = std::getenv("MANTISSA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), one sigmoid launch
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
-        native_scalar_sigmoid_multi_kernel<<<1, n_tok, 0, cs>>>(g);
+        strata::kernels::pdl::launch(native_scalar_sigmoid_multi_kernel, 1, n_tok, 0, cs, g);
     } else
     for (int t = 0; t < n_tok; ++t) {
         if (native_bf16) {
             bf16_gemv_fp32_mmvf(x + (size_t) t * n_embd, gate_inp_bf16, g + t, n_embd, 1, stream);
-            native_scalar_sigmoid_kernel<<<1, 1, 0, cs>>>(g + t);
+            strata::kernels::pdl::launch(native_scalar_sigmoid_kernel, 1, 1, 0, cs, g + t);
         } else {
-            scalar_gate_kernel<<<1, 256, 0, cs>>>(x_bf16 + (size_t) t * n_embd, gate_inp_bf16, g + t, (int) n_embd);
+            strata::kernels::pdl::launch(scalar_gate_kernel, 1, 256, 0, cs, x_bf16 + (size_t) t * n_embd, gate_inp_bf16, g + t, (int) n_embd);
         }
     }
-    scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok), THREADS, 0, cs>>>(
-        out, g, (int) n_embd);
+    strata::kernels::pdl::launch(scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok), THREADS, 0, cs, out, g, (int) n_embd);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
 }
@@ -274,9 +283,9 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     else
         gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
     if (native_projection)
-        native_swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
+        strata::kernels::pdl::launch(native_swiglu_kernel, g_ff, THREADS, 0, (cudaStream_t) stream, gate, up, gate, (int) n_ff);
     else
-        swiglu_kernel<<<g_ff, THREADS, 0, (cudaStream_t) stream>>>(gate, up, gate, (int) n_ff);
+        strata::kernels::pdl::launch(swiglu_kernel, g_ff, THREADS, 0, (cudaStream_t) stream, gate, up, gate, (int) n_ff);
 
     // down: (n_ff) -> (n_embd), and THE INTERMEDIATE IS QUANTIZED TO THE DOWN WEIGHT'S OWN CONTRACT - which is
     // what `ggml_mul_mat` does for every matmul in the model.  It used to be rounded to fp16 with no
@@ -307,11 +316,11 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
     // round trip.  256 threads is the reduction's width, not the problem's size.
     if (use_native) {
         bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, g, n_embd, 1, stream);
-        native_scalar_sigmoid_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(g);
+        strata::kernels::pdl::launch(native_scalar_sigmoid_kernel, 1, 1, 0, (cudaStream_t) stream, g);
     } else {
-        scalar_gate_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(x_bf16, gate_inp_bf16, g, (int) n_embd);
+        strata::kernels::pdl::launch(scalar_gate_kernel, 1, 256, 0, (cudaStream_t) stream, x_bf16, gate_inp_bf16, g, (int) n_embd);
     }
-    scale_kernel<<<g_embd, THREADS, 0, (cudaStream_t) stream>>>(out, g, (int) n_embd);
+    strata::kernels::pdl::launch(scale_kernel, g_embd, THREADS, 0, (cudaStream_t) stream, out, g, (int) n_embd);
 
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
@@ -332,7 +341,7 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
         std::exit(1);
     }
     const unsigned grid = (unsigned) ((n_embd + THREADS - 1) / THREADS);
-    moe_combine_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(parts, weights, shared, y, (int) n_embd,
+    strata::kernels::pdl::launch(moe_combine_kernel, grid, THREADS, 0, (cudaStream_t) stream, parts, weights, shared, y, (int) n_embd,
                                                                    (int) k, shared != nullptr);
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();

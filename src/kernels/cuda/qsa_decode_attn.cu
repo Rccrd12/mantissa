@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 
@@ -88,6 +89,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
                                                              int page_size, float scale, float* __restrict__ part_acc,
                                                              float* __restrict__ part_m, float* __restrict__ part_l,
                                                              int n_chunks, int cap = 0, long long scratch_stride = 0) {
+    STRATA_PDL_ENTRY();
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
@@ -184,6 +186,7 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict_
                                                         const float* __restrict__ part_m,
                                                         const float* __restrict__ part_l, int n_chunks,
                                                         float* __restrict__ attn, long long scratch_stride = 0) {
+    STRATA_PDL_ENTRY();
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
@@ -218,22 +221,22 @@ void launch_attn(int kv_mode, const dim3& grid, cudaStream_t st, const float* q,
     const int c = batched ? (int) cap : 0;
     const long long sst = batched ? stride : 0;
     if (kv_mode == 3)
-        attn_chunk_kernel<G, 3><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, nkv, ps, scale, part_acc, part_m,
+        strata::kernels::pdl::launch(attn_chunk_kernel<G, 3>, grid, THREADS, 0, st, q, pools, ids, steps, nkv, ps, scale, part_acc, part_m,
                                                            part_l, n_chunks, c, sst);
     else if (kv_mode == 2)
-        attn_chunk_kernel<G, 2><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, nkv, ps, scale, part_acc, part_m,
+        strata::kernels::pdl::launch(attn_chunk_kernel<G, 2>, grid, THREADS, 0, st, q, pools, ids, steps, nkv, ps, scale, part_acc, part_m,
                                                            part_l, n_chunks, c, sst);
     else if (kv_mode == 1)
-        attn_chunk_kernel<G, 1><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, nkv, ps, scale, part_acc, part_m,
+        strata::kernels::pdl::launch(attn_chunk_kernel<G, 1>, grid, THREADS, 0, st, q, pools, ids, steps, nkv, ps, scale, part_acc, part_m,
                                                            part_l, n_chunks, c, sst);
     else
-        attn_chunk_kernel<G, 0><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, nkv, ps, scale, part_acc, part_m,
+        strata::kernels::pdl::launch(attn_chunk_kernel<G, 0>, grid, THREADS, 0, st, q, pools, ids, steps, nkv, ps, scale, part_acc, part_m,
                                                            part_l, n_chunks, c, sst);
     if (batched)
-        attn_merge_kernel<G><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l,
+        strata::kernels::pdl::launch(attn_merge_kernel<G>, dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st, part_acc, part_m, part_l,
                                                                                         n_chunks, attn, stride);
     else
-        attn_merge_kernel<G><<<(unsigned) s.n_head, HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn);
+        strata::kernels::pdl::launch(attn_merge_kernel<G>, (unsigned) s.n_head, HD, 0, st, part_acc, part_m, part_l, n_chunks, attn, 0LL);
 }
 
 void launch_attn_g(int kv_mode, const dim3& grid, cudaStream_t st, const float* q, const QsaAttnPools& pools,

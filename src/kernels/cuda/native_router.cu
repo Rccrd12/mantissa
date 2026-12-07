@@ -22,6 +22,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/pdl.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cfloat>
@@ -47,6 +48,7 @@ template <int NE, int K>
 __launch_bounds__(256, 1)
 __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
                       float* __restrict__ weights) {
+    STRATA_PDL_ENTRY();
     static_assert(NE % 32 == 0 && NE / 32 <= 32 && K >= 1 && K <= 32, "native router: unsupported instance");
     constexpr int V = NE / 32;    // values per lane: 16 at 512 experts
     // Preserve the pinned 32x8 block geometry; only row zero is active here.
@@ -119,8 +121,8 @@ namespace {
 void launch(const float* logits, int32_t* ids, float* weights, int n_tok, int64_t n_expert, int64_t k, void* stream) {
     const dim3 grid((unsigned) n_tok), block(32, 8);
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (n_expert == 512 && k == 10) route<512, 10><<<grid, block, 0, st>>>(logits, ids, weights);
-    else route<256, 8><<<grid, block, 0, st>>>(logits, ids, weights);
+    if (n_expert == 512 && k == 10) strata::kernels::pdl::launch(route<512, 10>, grid, block, 0, st, logits, ids, weights);
+    else strata::kernels::pdl::launch(route<256, 8>, grid, block, 0, st, logits, ids, weights);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

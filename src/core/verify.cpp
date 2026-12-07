@@ -19,6 +19,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -136,6 +137,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     g_diag_verifier.store(this);
     diag_verify_fn().store(&diag_active_verifier);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
+    // the RTX 50 path (programmatic dependent launch) is decided here, outside the window's capture, and said once
+    (void) strata::kernels::pdl::enabled();
     wt_ = &wt;
     g_ = &g;
     ss_ = &ss;

@@ -43,6 +43,15 @@ instead of to the CPU), `--spec-min-p` (how sure the drafter must be to extend a
 threads that compute experts), and prints a value only when it beats the engine's own choice by more than 3%. Put
 what it prints into the config's `"args"`.
 
+**RTX 50: the kernels launched as programmatic dependents.** On a GPU of compute capability 12.x (the RTX 50 series,
+and the GB10) the decode window's kernels, about a thousand in a row, are launched with programmatic dependent launch:
+each one is scheduled while the one before it finishes and waits on the GPU for its results, instead of being
+scheduled only after it. Every token comes out the same; only the gaps between the kernels shrink. Other GPUs run the
+same launches as before (Volta to Ada have no such launch). The start prints `programmatic dependent launch on`.
+`MANTISSA_PDL=0` turns it off; `MANTISSA_PDL=1` also turns it on on a 9.0 or 10.x card (H100, B200: not measured).
+It needs CUDA 12.3 or newer, runtime and driver. `tools/dflash2_bench.py --pdl-ab` measures it against the launches
+of before, in turns, and checks that both write the same tokens.
+
 **The hyper-connection weights** (`hc_*`, 240 small matrices) are read straight from the GGUF's Q8_0 blocks instead
 of the pack's BF16 copy: about 320 MB of VRAM goes to the expert cache instead (on the 8 GB laptop 1354 slots instead
 of 1187, and +5-6 tok/s decode in the field tests). Answers can differ slightly from the BF16 copy, because they use
