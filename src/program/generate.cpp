@@ -1687,6 +1687,11 @@ int main(int argc, char** argv) {
     // link (the copy kernel, since 0.1.14), so on a slower link it must shrink or the window waits for it.  The
     // real H2D bandwidth is probed once; from 20 GB/s up (x16 PCIe 4/5) the measured default stays.  The canonical
     // pack's 0.2 was never measured against the link, so it is left alone.  `--calibrate` measures it outright.
+    // MANTISSA_PCIE_FRAC=f: --pcie-frac f where the command line gives none (A/B runs of the share; tools/dflash2_bench.py --ab)
+    if (const char* v = std::getenv("MANTISSA_PCIE_FRAC"); v != nullptr && *v != '\0' && o.pcie_frac < 0.0) {
+        o.pcie_frac = std::clamp(std::atof(v), 0.0, 1.0);
+        std::fprintf(stderr, "mantissa generate: MANTISSA_PCIE_FRAC: pcie_frac %.2f\n", o.pcie_frac);
+    }
     if (o.pcie_frac < 0.0 && !o.dflash2.empty()) {
         // --dflash2's windows run 5-8 rows: on Riccardo's RTX 5070 Laptop (round 5, the async prompt) reading a share
         // of the missed experts over PCIe cost more than computing them all on the CPU (62.0 -> 79.4 tok/s with
