@@ -745,6 +745,27 @@ def cjk_token_ids(tok) -> list[int]:
     return out
 
 
+CJK_NOTE = ("Write without any Chinese, Japanese or Korean characters: they cannot be shown here. When the user writes "
+            "in one of those languages, answer in English.")
+
+
+def with_cjk_note(messages: list) -> list:
+    """The messages with CJK_NOTE in the system message (one at the start when there is none): without it a model asked
+    in Chinese, its thinking off, starts the answer with whatever is likeliest once the CJK tokens are banned - a stray
+    fragment it then goes on from (" Les Givral's 2025 ...")."""
+    if messages and messages[0].get("role") in ("system", "developer"):
+        first = dict(messages[0])
+        c = first.get("content")
+        if isinstance(c, str):
+            first["content"] = (c.rstrip() + "\n\n" + CJK_NOTE) if c.strip() else CJK_NOTE
+        elif isinstance(c, list):
+            first["content"] = [*c, {"type": "text", "text": "\n\n" + CJK_NOTE}]
+        else:
+            first["content"] = CJK_NOTE
+        return [first, *messages[1:]]
+    return [{"role": "system", "content": CJK_NOTE}, *messages]
+
+
 def logit_bias_of(value, vocab_size: int | None = None) -> dict[int, float]:
     """OpenAI's logit_bias - {"<token id>": bias, ...}, bias -100..100 - as {id: bias}; {} for none.  A bias of -100
     bans the token.  Anything else is a 400 (ValueError) naming the field, before anything is sent."""
@@ -3782,7 +3803,7 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
-    def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None):
+    def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None, cjk=False):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
         starts the answer with the call's opening, thinking off; that text goes back in kwargs["_prefill"] for run().
@@ -3790,6 +3811,8 @@ class Service:
         a note after that result (_tool_repeat); one it made again after TOOL_NUDGES such notes is blocked in this
         answer (kwargs["_blocked"] for run(), _block_suffixes); and in a conversation that repeats itself an answer
         may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix)."""
+        if cjk:                                     # (block_cjk: the model told, so the bans don't surprise it)
+            messages = with_cjk_note(messages)
         on = self.loop_guard if guard is None else guard
         blocked = loop_guard.tool_blocked(messages) if on else {}
         looping = bool(blocked) or bool(on and loop_guard.echoes(messages))
@@ -4215,6 +4238,13 @@ class Service:
                 continue
             return seq + new[j:]
         return new
+
+    def _cjk_on(self, sampling) -> bool:
+        """"block_cjk" for this request: its own when it sends one, else the Chat settings shared with apps - and only
+        where the engine applies it (cjk_supported)."""
+        own = (sampling or {}).get("block_cjk")
+        on = own if isinstance(own, bool) else (self.shared or {}).get("block_cjk") is True
+        return bool(on) and self.cjk_supported()
 
     def _loop_guard_on(self, sampling) -> bool:
         """The loop guard for this request: its own "loop_guard" when it sends one, else the server's."""
@@ -5214,7 +5244,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         # a required tool call applies to the first answer only: after the tools ran, the model answers freely
         kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked")}
         sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
-        ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling))
+        ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling),
+                                             cjk=svc._cjk_on(sampling))
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
@@ -6048,7 +6079,8 @@ def make_handler(svc: Service):
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq)
             max_new = int(oreq.get("max_tokens") or 0)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq),
+                                                 cjk=svc._cjk_on(oreq))
             if kw.get("_prefill"):
                 oreq = {**oreq, "_prefill": kw["_prefill"]}
             oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
@@ -7110,7 +7142,7 @@ def make_handler(svc: Service):
                 if cancel.is_set():
                     raise ValueError("generation was cancelled before preparation")
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
-                                                     guard=svc._loop_guard_on(sampling))
+                                                     guard=svc._loop_guard_on(sampling), cjk=svc._cjk_on(sampling))
                 if kw.get("_prefill"):
                     sampling["_prefill"] = kw["_prefill"]
                 sampling["_blocked"] = kw.get("_blocked")
@@ -7146,7 +7178,8 @@ def make_handler(svc: Service):
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
             turn_mark("prepare_start")
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
+                                                 cjk=svc._cjk_on(req))
             turn_mark("prepared")
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
@@ -7252,7 +7285,8 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req)
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
+                                                 cjk=svc._cjk_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)

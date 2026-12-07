@@ -3151,7 +3151,8 @@ class BlockCjk(unittest.TestCase):
         from serve.server import openai_chunks, openai_collect
         svc.check_request(body)
         msgs, schemas, kw = openai_to_messages(body)
-        ids, thinking, max_new = svc.prepare(msgs, schemas, kw, 200)
+        ids, thinking, max_new = svc.prepare(msgs, schemas, kw, 200, cjk=svc._cjk_on(body))
+        self.prompt = tok.decode(ids)
         out = openai_collect(openai_chunks(svc, body, ids, thinking, schemas, max_new, threading.Event()))
         return out["choices"][0]["message"], engine.calls, engine, svc
 
@@ -3175,3 +3176,15 @@ class BlockCjk(unittest.TestCase):
         _, calls, _, svc = self.run_one("high", info={})
         self.assertFalse(svc.cjk_supported())
         self.assertNotIn("logit_bias", calls[0])
+
+    def test_the_model_is_told(self):
+        """Asked in Chinese, its thinking off, at temperature 0, the model began with a stray fragment once its CJK
+        tokens were banned (" Les Givral's 2025 ...") and went on from it: the system message now says it."""
+        self.run_one("none")
+        self.assertIn(S.CJK_NOTE, self.prompt)
+        self.run_one("none", {"messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"}]})
+        self.assertIn("Be brief.\n\n" + S.CJK_NOTE, self.prompt)
+        self.run_one("none", {"block_cjk": False})
+        self.assertNotIn(S.CJK_NOTE, self.prompt)
+        self.run_one("none", info={})                    # (an engine that cannot ban them: not said either)
+        self.assertNotIn(S.CJK_NOTE, self.prompt)

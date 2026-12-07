@@ -114,6 +114,24 @@ void Verifier::diag(std::FILE* f) const {
                  rd(h_seq_), rd(h_flag_), rd(h_flagA_), rd(h_flagB_));
 }
 
+bool Verifier::set_bias(const float* host, std::string& err) {
+    bool ok = true;
+    if (next_ != nullptr) ok = next_->set_bias(host, err);   // (a layer split: the head is on the last stage)
+    if (bias_ == nullptr || n_vocab_ <= 0 || (host == nullptr && !bias_on_)) return ok;
+    const OnDevice on(device_);
+    const size_t bytes = (size_t) n_vocab_ * sizeof(float);
+    cudaError_t e = host != nullptr ? cudaMemcpyAsync(bias_, host, bytes, cudaMemcpyHostToDevice, cs_)
+                                    : cudaMemsetAsync(bias_, 0, bytes, cs_);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(cs_);
+    if (e != cudaSuccess) {
+        err = std::string("verify: the logit bias could not be written: ") + cudaGetErrorString(e);
+        return false;
+    }
+    bias_on_ = host != nullptr;
+    sampling_.logit_bias = bias_on_ ? bias_ : nullptr;
+    return ok;
+}
+
 Verifier::~Verifier() {
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
@@ -258,6 +276,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sh_bf16_ = b.take<uint16_t>(T * N); sh_gate_ = b.take<float>(T * (uint64_t) g.n_ff);
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+        bias_ = b.take<float>((uint64_t) n_vocab_);       // (the arena is zeroed: no bias until set_bias)
         hist_snap_ = b.take<float>(T * HS);
     };
     Bump count;
@@ -816,9 +835,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
+        // The request's logit_bias is read from bias_ (zeros without one: the same picks): set_bias.
         SamplerParams sp;
         sp.greedy = true;
         sp.temperature = 0.0f;
+        sp.logit_bias = bias_;
         sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
     }
     stamp(g.n_layers, 1, 0);
@@ -1130,7 +1151,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {   // (a bias: greedy too)
+    if (head_sampling_ && (sampled || hist_d_ != nullptr)) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);

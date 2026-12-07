@@ -3710,8 +3710,7 @@ int main(int argc, char** argv) {
         constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap * (size_t) strata::kernels::kVerifyMaxT;
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
-        float* d_bias = nullptr;           // a request's logit_bias (n_vocab floats), allocated at the first that has one
-        std::vector<float> bias_stage;
+        std::vector<float> bias_stage;     // a request's logit_bias, n_vocab floats (the verifier's set_bias)
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
         if (const strata::core::OnDevice on_h(hist_dev); cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
             std::fprintf(stderr, "mantissa serve: the penalty-history allocation failed\n");
@@ -4877,25 +4876,21 @@ int main(int argc, char** argv) {
             req_sp.penalty_freq = req_penalty_freq;
             req_sp.penalty_present = req_penalty_present;
             req_sp.counter = 0;
-            // the request's logit_bias: n_vocab floats on the head's device (-100 and below: -inf, a ban), handed to
-            // the sampler now - or, with bias_after, once that token is written (the decode loop below)
+            // the request's logit_bias: n_vocab floats (-100 and below: -inf, a ban) in the verifier's head (set_bias)
+            // now - or, with bias_after, once that token is written (the decode loop below)
             bool bias_wait = false;
             if (!req_bias.empty()) {
                 bias_stage.assign((size_t) n_vocab, 0.0f);
                 for (const auto& [id, bv] : req_bias)
                     if (id >= 0 && id < n_vocab) bias_stage[(size_t) id] = bv <= -100.0f ? -INFINITY : bv;
-                const strata::core::OnDevice on_b(hist_dev);
-                if (d_bias == nullptr && cudaMalloc(&d_bias, (size_t) n_vocab * sizeof(float)) != cudaSuccess) {
-                    d_bias = nullptr;   // (1 MB: never seen to fail; the answer then goes without the bias, said so)
-                    std::printf("NOTE the logit_bias buffer could not be allocated: this answer has no bias\n");
-                    std::fflush(stdout);
-                } else {
-                    cudaMemcpy(d_bias, bias_stage.data(), (size_t) n_vocab * sizeof(float), cudaMemcpyHostToDevice);
-                    bias_wait = req_bias_after >= 0;
-                    req_sp.logit_bias = bias_wait ? nullptr : d_bias;
-                }
+                bias_wait = req_bias_after >= 0;
             }
             ver.set_sampling(req_sp);
+            if (std::string be; !ver.set_bias(!req_bias.empty() && !bias_wait ? bias_stage.data() : nullptr, be)) {
+                std::printf("NOTE %s: this answer has no bias\n", be.c_str());   // (never seen: 1 MB written)
+                std::fflush(stdout);
+                bias_wait = false;
+            }
             drive.d.pcie_num = std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
@@ -5153,8 +5148,10 @@ int main(int argc, char** argv) {
                         if (outv[(size_t) i] == (int32_t) req_bias_after) {
                             a = i;
                             bias_wait = false;
-                            req_sp.logit_bias = d_bias;
-                            ver.set_sampling(req_sp);
+                            if (std::string be; !ver.set_bias(bias_stage.data(), be)) {
+                                std::printf("NOTE %s: this answer has no bias\n", be.c_str());
+                                std::fflush(stdout);
+                            }
                             break;
                         }
                 }
