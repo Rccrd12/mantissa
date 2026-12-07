@@ -5225,6 +5225,19 @@ def carry_embeddings(local, path, chunks):
     yield from chunks
 
 
+def client_gone(handler) -> bool:
+    """The client closed (or reset) its connection already: end-of-file waiting on it (watch_client's test, once)."""
+    import select
+    import socket
+    try:
+        ready, _, _ = select.select([handler.connection], [], [], 0)
+        return bool(ready) and handler.connection.recv(1, socket.MSG_PEEK) == b""
+    except ConnectionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def watch_client(handler, cancel: threading.Event, every: float = 0.5) -> None:
     """A request's client watched on its own thread (#314): an API request writes nothing while it waits in the queue,
     and a non-streamed one nothing until its answer is done, so a client that timed out or went away was only noticed
@@ -7012,7 +7025,15 @@ def make_handler(svc: Service):
                 return self._json(200, openai_collect(with_partial(chunks, openai_texts),
                                                       logprobs=logprobs_asked(req) is not None))
             if req.get("strata_resume") is True:
-                # the web app: the answer runs on if the connection drops; the page reconnects to it by id
+                # the web app: the answer runs on if the connection drops; the page reconnects to it by id - unless
+                # it went before it had the id (its Stop while a picture, a video or a PDF was read): nothing runs then
+                if client_gone(self):
+                    chunks.close()
+                    emb = getattr(svc.embeddings, "path", None)   # (a picture's embeddings, prepared for nothing)
+                    if emb:
+                        Path(emb).unlink(missing_ok=True)
+                    print("[mantissa] the page left before its answer started (its Stop): not run", flush=True)
+                    return
                 first = next(chunks)
                 job = StreamJob(first["id"], itertools.chain(
                     [first], carry_embeddings(svc.embeddings, getattr(svc.embeddings, "path", None), chunks)), cancel)

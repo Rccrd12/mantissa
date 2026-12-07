@@ -745,7 +745,7 @@ function Sheet() {
   };
   const r = MS.restart, stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
   const pill = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || busyWord() ? "info" : MS.data.loaded ? "accent" : "warn"}`}>
-      <i class="status__dot"></i>${stopping ? "Stopping…" : restarting ? "Restarting…" : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Unloaded"}</span>`
+      <i class="status__dot"></i>${stopping ? "Stopping…" : restarting ? "Restarting…" : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Not loaded"}</span>`
     : !m.ok ? html`<span class="pill pill--warn">${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>` : null;
   return html`<div class="dialog-scrim mdl-sheet-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeSheet(); }}>
     <div ref=${box} class="dialog mdl-sheet" role="dialog" aria-modal="true" aria-labelledby="mdl-sheet-title" onKeyDown=${keys}>
@@ -1084,7 +1084,7 @@ function ModelGroup({g}) {
                  ["Images", s.images ? "on" : m.choices.text_only ? "text only" : "off"]];
   const state = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || busyWord() ? "info" : MS.data.loaded ? "accent" : "warn"}`} role="status">
         <i class=${`status__dot${stopping || restarting || busyWord() ? " is-pulse" : ""}`}></i>${stopping ? "Stopping…" : restarting ? "Restarting…"
-          : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Unloaded"}</span>`
+          : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Not loaded"}</span>`
     : loading ? html`<span class="pill pill--info" role="status"><i class="status__dot is-pulse"></i>Loading…</span>`
     : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span><${RowMenu} m=${m} why=${why}/>`
     : html`${m.used ? html`<span class="mdl-used">used ${relTime(m.used * 1000)}</span>` : null}
@@ -1172,7 +1172,7 @@ export function ModelsPage() {
       </section>` : null}
       ${D ? html`<${Leftovers} L=${D.leftovers}/>` : null}
       ${D && D.models.length ? html`<p class="mdl-foot"><${Icon} name="info" sm/><span>${D.restarts
-        ? "Switching, or saving the running model's engine settings, starts Mantissa again through its start script, as a port change does. Each model keeps its own chat settings."
+        ? "Switching models, or saving the running model's engine settings, restarts Mantissa. Each model keeps its own chat settings."
         : "This server was not started by mantissa.sh or START-MANTISSA.bat, so it cannot start again by itself: a switch or new settings apply from Mantissa's next start."}</span></p>` : null}
     </div></div>
     ${MS.sheet ? html`<${Sheet} key=${MS.sheet.file}/>` : null}
