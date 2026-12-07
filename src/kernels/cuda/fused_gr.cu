@@ -394,15 +394,21 @@ __global__ void __launch_bounds__(THREADS) gr_down_db_kernel(GrMulti m) {
     float acc[kFusedGrMaxT];
 #pragma unroll
     for (int k = 0; k < kFusedGrMaxT; ++k) acc[k] = 0.0f;
+    // the weights double-buffered in registers too: tile it + 1's chunks are loaded before tile it's dots, so their
+    // DRAM latency hides behind the dots (laptop: 33 us a launch with the loads at the top of each tile)
+    typename P::C wv[TQ], wnext[TQ];
+    if (active) {
+#pragma unroll
+        for (int q = 0; q < TQ; ++q) wv[q] = P::load(wrow, lane + 32 * q);
+    }
     stage(0);
     for (int it = 0; it < NTILE; ++it) {
-        typename P::C wv[TQ];
-        if (active) {
-#pragma unroll
-            for (int q = 0; q < TQ; ++q) wv[q] = P::load(wrow, it * DB_TILE / 8 + lane + 32 * q);
-        }
         if (it + 1 < NTILE) stage(it + 1);
         else cp_commit();                                  // (an empty group: wait_group 1 then waits for this tile)
+        if (active && it + 1 < NTILE) {
+#pragma unroll
+            for (int q = 0; q < TQ; ++q) wnext[q] = P::load(wrow, (it + 1) * DB_TILE / 8 + lane + 32 * q);
+        }
         cp_wait_1();
         __syncthreads();                                   // tile it is in for every thread
         const float* cur = tile + (size_t) (it & 1) * T * DB_TILE;
@@ -416,6 +422,8 @@ __global__ void __launch_bounds__(THREADS) gr_down_db_kernel(GrMulti m) {
             }
         }
         __syncthreads();                                   // tile it is consumed before tile it + 2 lands in its buffer
+#pragma unroll
+        for (int q = 0; q < TQ; ++q) wv[q] = wnext[q];
     }
     if (!active) return;
     float s[kFusedGrMaxT];
@@ -452,24 +460,38 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = m.T;
     const int d0 = blockIdx.x * UPM_COLS;
-    for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
-    __syncthreads();
-    for (int r = warp; r < HC * UPM_COLS; r += WARPS) {
+    // a warp's rows (8: r = warp + WARPS u), their weights and epilogue inputs loaded for all of them first, before the
+    // lo staging and the dots - each row's loads waited in turn before (laptop: 34 us a launch); the same sums
+    constexpr int RPW = HC * UPM_COLS / WARPS;
+    static_assert(HC * UPM_COLS % WARPS == 0, "fused_gr: whole rows per warp");
+    typename P::C wa_[RPW], wb_[RPW];
+    float rv_[RPW], wn_[RPW], rsc_[RPW], bo_[RPW], ip_[RPW];
+    const bool apply = lane < T && m.a[lane].apply;
+#pragma unroll
+    for (int u = 0; u < RPW; ++u) {
+        const int r = warp + WARPS * u;
         const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
         const uint16_t* wr = m.a[0].w_up + (size_t) i * P::row_u16(LR);
-        const typename P::C wa = P::load(wr, lane);
-        const typename P::C wb = lane < LR / 8 - 32 ? P::load(wr, 32 + lane) : P::zero();
-        // the epilogue inputs of this lane's token, fetched while the dots run
-        float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
-        bool apply = false;
+        wa_[u] = P::load(wr, lane);
+        wb_[u] = lane < LR / 8 - 32 ? P::load(wr, 32 + lane) : P::zero();
+        rv_[u] = wn_[u] = rsc_[u] = bo_[u] = ip_[u] = 0.0f;
         if (lane < T) {
             const FusedGrArgs& a = m.a[lane];
-            rv = a.R[i];
-            wn = a.w_norm[i];
-            rsc = a.rs[c];
-            apply = a.apply;
-            if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
+            rv_[u] = a.R[i];
+            wn_[u] = a.w_norm[i];
+            rsc_[u] = a.rs[c];
+            if (apply) { bo_[u] = a.bo_prev[d0 + dd]; ip_[u] = a.inj_prev[c]; }
         }
+    }
+    for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < RPW; ++u) {
+        const int r = warp + WARPS * u;
+        const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+        const typename P::C wa = wa_[u], wb = wb_[u];
+        float rv = rv_[u];
+        const float wn = wn_[u], rsc = rsc_[u], bo = bo_[u], ip = ip_[u];
         float mine = 0.0f;
 #pragma unroll
         for (int k = 0; k < kFusedGrMaxT; ++k) {
