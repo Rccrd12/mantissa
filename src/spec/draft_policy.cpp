@@ -48,6 +48,16 @@ double recheck_rounds() {
 constexpr double kTryOdds = 0.5;      // a size not known well enough is tried while its drafts all hold this often
 constexpr double kOddsDecay = 0.995;  // the block drafts' acceptance table: older drafts fade (per cell)
 
+// MANTISSA_WINDOW_ROBUST=0: the probe rounds averaged and a graph-capturing round priced like any other (the behaviour
+// before; an A/B arm)
+bool robust() {
+    static const bool on = [] {
+        const char* v = std::getenv("MANTISSA_WINDOW_ROBUST");
+        return v == nullptr || *v == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 double unit(double c) { return c > 0.0 ? std::min(c, 1.0) : 0.0; }   // (NaN: 0)
 
 }  // namespace
@@ -161,6 +171,7 @@ void DraftPolicy::set_context(long long pos) {
                     cost_[(size_t) b][t] = cost_[(size_t) src][t];
                     cost_n_[(size_t) b][t] = 1.0;
                     last_[(size_t) b][t] = rounds_;
+                    seeded_[(size_t) b][t] = true;
                 }
             break;
         }
@@ -267,24 +278,35 @@ int DraftPolicy::window(const double* q, int n, int cap) const {
     return rows;
 }
 
-void DraftPolicy::observe_cost(int rows, double ms) {
+void DraftPolicy::observe_cost(int rows, double ms, bool cold) {
     rows = std::clamp(rows, 1, kMaxT);
     rounds_ += 1.0;
-    if (!(ms > 0)) return;
+    if (!(ms > 0) || (cold && robust())) return;   // (a capture: 283 ms for 8 rows that then cost 52 on the laptop)
     double& c = cost_[(size_t) band_][rows];
     double& cn = cost_n_[(size_t) band_][rows];
     // a stall, a cold read: twice what the size is known to cost at most, as a quarter of a round
     const double cap = sample_cap(rows), w = ms > cap ? kOutlierW : 1.0;
     ms = std::min(ms, cap);
-    if (due(rows)) {   // tried again after a stretch without: this round, not the old figure (a figure kept only
-        c = ms;        // when cheaper locked 7 rows in again on the laptop: 8 rows' cost stayed 9 ms above 7's),
-        cn = 1.0;      // as a first probe: the next rounds of the size average with it, so one slow round alone
-    } else {           // cannot price it out again (laptop, JSON with a PCIe share: 8 rows at 88.9 kept 7 for 172 rounds)
+    // A size tried again after a stretch without: this round, not the old figure (a figure kept only when cheaper
+    // locked 7 rows in again on the laptop: 8 rows' cost stayed 9 ms above 7's), as a first probe.  Its probe rounds
+    // (the first kProbes) count by the cheapest of them, so a stall or a cold round among them cannot price the size
+    // out until the next recheck (laptop, JSON, IQ3_XXS: 8 rows' first rounds 283 and 305 ms, then 52 a round, kept 5
+    // and 6 rows for 37 rounds; with a PCIe share 8 rows at 88.9 kept 7 for 172).  Once the size is chosen its own
+    // rounds move the figure (the running mean): an optimistic figure is corrected by measuring it, a pessimistic one
+    // never is.  MANTISSA_WINDOW_ROBUST=0: the probe rounds averaged (the behaviour before).
+    if (due(rows)) {
+        c = ms;
+        cn = 1.0;
+    } else if (cn > 0 && cn < kProbes && robust() && !seeded_[(size_t) band_][rows]) {
+        c = std::min(c, ms);   // (not below a figure copied from another band: this band's own rounds average with it)
+        cn += w;
+    } else {
         const double a = w * std::max(kCostAlpha, 1.0 / (cn + w));   // (a running mean over the first rounds)
         c = cn > 0 ? (1.0 - a) * c + a * ms : ms;
         cn += w;
     }
     last_[(size_t) band_][rows] = rounds_;
+    seeded_[(size_t) band_][rows] = false;
 }
 
 void DraftPolicy::observe_drafts(const float* conf, int offered, int accepted) {

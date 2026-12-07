@@ -5075,6 +5075,7 @@ int main(int argc, char** argv) {
                 }
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
+                const long long caps0 = ver.captures();   // (a round that captures its graph: not a cost)
                 if (p + T > o.max_context) break;
                 window[0] = x;
                 for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf[(size_t) i - 1] : drafts[(size_t) i - 1];
@@ -5259,7 +5260,7 @@ int main(int argc, char** argv) {
                 }
                 if (timed_round && !eos) {
                     const double rms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
-                    if (s_df && !from_sfx) policy.observe_cost(T, rms);
+                    if (s_df && !from_sfx) policy.observe_cost(T, rms, ver.captures() != caps0);
                     else policy.observe(from_sfx, T, a, sfx_match, rms);
                     if (window_trace() && s_df)
                         std::fprintf(stderr, "WT p=%lld n=%d T=%d a=%d ms=%.2f sfx=%d |%s\n", (long long) p, df_n, T, a, rms,
@@ -6168,6 +6169,7 @@ int main(int argc, char** argv) {
             apply_pending(true);
             const unsigned long long fr0 = fault_trace_on() ? fault_count() : 0;
             if (fault_trace_on() && fr_prev != 0) faults_other += fr0 - fr_prev;
+            const long long caps0 = ver.captures();   // (a round that captures its graph: not a cost)
             if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
                 std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
                 return 1;
@@ -6299,7 +6301,7 @@ int main(int argc, char** argv) {
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
-            if (timed_round && use_df && !from_sfx) policy.observe_cost(T, round_ms);
+            if (timed_round && use_df && !from_sfx) policy.observe_cost(T, round_ms, ver.captures() != caps0);
             else if (timed_round) policy.observe(from_sfx, T, a, sfx_match, round_ms);
             if (window_trace() && use_df)
                 std::fprintf(stderr, "WT p=%lld n=%d T=%d a=%d ms=%.2f sfx=%d |%s\n", (long long) p, df_n, T, a, round_ms,

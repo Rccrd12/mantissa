@@ -127,6 +127,9 @@ public:
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
+    /// Window graphs captured so far, by this stage and the next ones: a window whose run captured one took the
+    /// capture's time too (the draft policy does not take it as the size's cost).
+    long long captures() const { return captures_ + (next_ ? next_->captures() : 0); }
     /// The last window's head logits, rows [0, rows) (n_vocab floats each, raw: before any sampling), copied to
     /// `host`; valid until the next `run` (--dump-logits, issue #658).
     bool read_head_logits(int rows, float* host, std::string& err);
@@ -174,6 +177,7 @@ private:
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;
     Verifier* next_ = nullptr;
+    long long captures_ = 0;   ///< capture() calls that captured a window graph
     float* df_taps_ = nullptr;          ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_targets_;

@@ -81,7 +81,8 @@ public:
     void plan(const double* const* q, const int* len, const int* cap, int n, int max_rows, int fixed_rows,
               double fixed_tokens, int* rows) const;
     /// After a round or step of the cost-aware window: its rows in all and its time (the drafting included).
-    void observe_cost(int rows, double ms);
+    /// `cold`: the round captured its window's graph (the first of its size): counted as a round, its time not a cost.
+    void observe_cost(int rows, double ms, bool cold = false);
     /// After a block drafter's window: its drafts' confidences, how many were verified, how many held.
     void observe_drafts(const float* conf, int offered, int accepted);
     /// The measured cost of every size, by band: "ctx<8K: 1:41.8(12) 2:44.0(30) ..." (the log's line; empty: none).
@@ -107,6 +108,7 @@ private:
     double rounds_ = 0;                                    // observe_cost() calls so far
     std::array<std::array<double, kMaxT + 1>, kBands> cost_{}, cost_n_{};   // round ms by band and window size
     std::array<std::array<double, kMaxT + 1>, kBands> last_{};              // the round each size was last measured
+    std::array<std::array<bool, kMaxT + 1>, kBands> seeded_{};              // a figure copied from another band
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kBuckets> win_{};                   // lookup windows, decayed (trust())
