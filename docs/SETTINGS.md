@@ -76,7 +76,8 @@ blobs in one call on CUDA 12.8 or newer, `MANTISSA_DMA_BATCH=0` one call each), 
 **The CPU's i-quant rows on AVX-VNNI.** On a CPU with AVX-VNNI (Intel Core 12th gen and Core Ultra, AMD Zen 5) the
 IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S and IQ4_XS expert rows add each token's products with one `vpdpwssd`, as the K-quant
 rows already did; the same bits. An IQ3_XXS expert routed by one token of the window (on JSON most of the CPU's) takes
-its own one-token dot there too, its grid rows read by one gather (`MANTISSA_IQ3_GATHER=0`: scalar loads).
+its own one-token dot there too, as does IQ3_S, their grid rows read by one gather (`MANTISSA_IQ3_GATHER=0`: scalar
+loads).
 `MANTISSA_NO_AVXVNNI_IQ=1` keeps the AVX2 form.
 
 **RTX 50: the dense projections on int8 tensor cores (off by default, being measured).** `MANTISSA_DENSE_TC=1` runs a

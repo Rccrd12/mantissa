@@ -1012,6 +1012,64 @@ inline float dot1_iq3_s(const uint8_t* row, int nb, const block_q8_K* y) {
     return hsum_ggml(accumf);
 }
 
+#if defined(IQ256_K_VNNI)
+// dot1_iq3_s on AVX-VNNI, as dot1_iq3_xxs_vnni: vpdpwssd, and each half's 9-bit grid indices built in a vector and
+// gathered (G).  ggml's bits.
+template <bool G>
+IQ256_VNNI_ATTR float dot1_iq3_s_vnni(const uint8_t* row, int nb, const block_q8_K* y) {
+    const __m256i mask1 = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+                                           2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i mask2 = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
+    const __m256i shl = _mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1), bit8 = _mm256_set1_epi32(256);
+    const block_iq3_s* x = (const block_iq3_s*) row;
+    __m256 accumf = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d = h2f(x[i].d) * y[i].d;
+        const uint8_t* qs = x[i].qs;
+        const uint8_t* qh = x[i].qh;
+        const uint8_t* signs = x[i].signs;
+        const int8_t* q8 = y[i].qs;
+        __m256i sumi1 = _mm256_setzero_si256(), sumi2 = _mm256_setzero_si256();
+#if defined(__GNUC__)
+#pragma GCC unroll 4
+#endif
+        for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
+            const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
+            const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
+            const uint32_t h0 = qh[ib32], h1 = qh[ib32 + 1];
+            __m256i q2_1, q2_2;
+            if constexpr (G) {
+                const __m256i i0 = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) qs)),
+                                                   _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int) h0), shl), bit8));
+                const __m256i i1 = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (qs + 8))),
+                                                   _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int) h1), shl), bit8));
+                q2_1 = _mm256_i32gather_epi32((const int*) iq3s_grid, i0, 4);
+                q2_2 = _mm256_i32gather_epi32((const int*) iq3s_grid, i1, 4);
+            } else {
+#define G3(k, h) (int) iq3s_grid[qs[k] | ((h << (8 - (k & 7))) & 256)]
+                q2_1 = _mm256_set_epi32(G3(7, h0), G3(6, h0), G3(5, h0), G3(4, h0), G3(3, h0), G3(2, h0), G3(1, h0), G3(0, h0));
+                q2_2 = _mm256_set_epi32(G3(15, h1), G3(14, h1), G3(13, h1), G3(12, h1), G3(11, h1), G3(10, h1), G3(9, h1),
+                                        G3(8, h1));
+#undef G3
+            }
+            qs += 16;
+            __m256i aux = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int) u32(signs)), mask1), mask2);
+            const __m256i s2_1 = _mm256_cmpeq_epi8(aux, mask2);
+            const __m256i q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(s2_1, q8_1), s2_1);
+            aux = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int) u32(signs + 4)), mask1), mask2);
+            const __m256i s2_2 = _mm256_cmpeq_epi8(aux, mask2);
+            const __m256i q8s_2 = _mm256_sub_epi8(_mm256_xor_si256(s2_2, q8_2), s2_2);
+            signs += 8;
+            const int sc = x[i].scales[ib32 / 2];
+            sumi1 = _mm256_dpwssd_avx_epi32(sumi1, _mm256_maddubs_epi16(q2_1, q8s_1), _mm256_set1_epi16((short) (2 * (sc & 0xf) + 1)));
+            sumi2 = _mm256_dpwssd_avx_epi32(sumi2, _mm256_maddubs_epi16(q2_2, q8s_2), _mm256_set1_epi16((short) (2 * (sc >> 4) + 1)));
+        }
+        accumf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1, sumi2)), accumf);
+    }
+    return hsum_ggml(accumf);
+}
+#endif
+
 template <int TY>
 void rows1(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     const int nb = n / QK_K;
@@ -1034,13 +1092,16 @@ void rows1(const uint8_t* w, size_t row_bytes, int n, const void* const* act, in
         return;
     }
 #if defined(IQ256_K_VNNI)
-    if (TY == 18 && iq_vnni()) {
+    if ((TY == 18 || TY == 21) && iq_vnni()) {
         static const bool gather = [] { const char* v = std::getenv("MANTISSA_IQ3_GATHER"); return v == nullptr || std::atoi(v) != 0; }();
         for (int r = r0; r < r1; ++r) {
             const uint8_t* row = w + (size_t) r * row_bytes;
             for (int t = 0; t < nt; ++t) {
                 const block_q8_K* y = (const block_q8_K*) act[t];
-                out[t][r] = gather ? dot1_iq3_xxs_vnni<true>(row, nb, y) : dot1_iq3_xxs_vnni<false>(row, nb, y);
+                if constexpr (TY == 18)
+                    out[t][r] = gather ? dot1_iq3_xxs_vnni<true>(row, nb, y) : dot1_iq3_xxs_vnni<false>(row, nb, y);
+                else
+                    out[t][r] = gather ? dot1_iq3_s_vnni<true>(row, nb, y) : dot1_iq3_s_vnni<false>(row, nb, y);
             }
         }
         return;
