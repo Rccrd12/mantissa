@@ -339,6 +339,13 @@
 /* the rail: a step a row, its node on a line that runs through them */
 .trace { display: flex; flex-direction: column; padding: 2px 18px 14px 14px; }
 .think-card:not(.is-live) .trace { padding-top: 14px; }
+/* (live, one fixed height: the text scrolls inside it and follows the last line, so the page never moves while it thinks;
+   where it is stays on top, the lines going under it fade out; the scrollbar shows on hover) */
+.think-card.is-live .trace { display: block; height: 272px; overflow-y: auto; overscroll-behavior: contain; }
+.think-card.is-live .trace:not(:hover) { scrollbar-color: transparent transparent; }
+.think-card.is-live .trace-sum { position: sticky; top: -2px; z-index: 2; background: var(--st-card); }
+.think-card.is-live .trace-sum::after { content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 22px; pointer-events: none;
+                                        background: linear-gradient(var(--st-card), transparent); }
 .trace-row { position: relative; display: grid; grid-template-columns: 20px minmax(0, 1fr); column-gap: 12px; }
 .trace-row::before { content: ""; position: absolute; left: 9.25px; top: 0; bottom: 0; width: 1.5px; background: var(--st-line-strong); }
 .trace-row:first-child::before { top: 14px; }
@@ -347,16 +354,11 @@
 .trace-node { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; padding-top: 10px; }
 .trace-node i { width: 7px; height: 7px; border-radius: 50%; background: var(--st-ink-muted); box-shadow: 0 0 0 3px var(--st-card); }
 .trace-text { min-width: 0; padding-bottom: 10px; font-size: 14.5px; line-height: 1.7; color: var(--st-ink-muted); white-space: pre-wrap; overflow-wrap: anywhere; }
-.trace-step.is-line .trace-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .trace-step.is-now .trace-node { padding-top: 9px; }
 .trace-step.is-now .trace-node i { width: 9px; height: 9px; background: var(--st-accent); box-shadow: 0 0 0 3px var(--st-card), 0 0 0 6px var(--st-accent-tint); }
 .trace-step.is-now .trace-text { padding-bottom: 4px; color: var(--st-ink-soft); }
 .trace-step.is-now .trace-text::after { content: ""; display: inline-block; width: 8px; height: 16px; margin-left: 3px; vertical-align: -3px;
                                         border-radius: 2px; background: var(--st-accent); animation: pulse 1s ease-in-out infinite; }
-/* (the step being written, when long: its last lines, the ones before fading out at the top) */
-.trace-step.is-long .trace-text { max-height: calc(1.7em * 7 + 4px); overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end;
-                                  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 2.6em); mask-image: linear-gradient(to bottom, transparent, #000 2.6em); }
-.trace-step.is-long .trace-text::after { display: none; }
 .trace-sum .trace-node i { width: 9px; height: 9px; background: var(--st-card); box-shadow: inset 0 0 0 1.5px var(--st-ink-muted), 0 0 0 3px var(--st-card); }
 .trace-sum .trace-text { font-family: var(--st-font-mono); font-size: 12px; line-height: 1.7; padding: 3px 0 8px; color: var(--st-ink-muted); }
 .trace-sum[data-sig="sum"] .trace-text::before { content: "…  "; }
@@ -412,6 +414,7 @@
   .tool__server { display: none; }
   .tool__body { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
   .trace { padding: 2px 12px 12px 10px; }
+  .think-card.is-live .trace { height: 232px; }
   .think-head { padding-left: 14px; gap: 8px; }
   .think-head__btn .think-lv, .think-head__btn .trace-marks { display: none; }
   .think-cap__nums { display: none; }

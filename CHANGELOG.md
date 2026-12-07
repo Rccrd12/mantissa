@@ -28,6 +28,10 @@ Inkling without the question, an RTX 20 gets Qwen4. `--model inkling-2-mini` set
 It is the app's icon (the taskbar, the Start menu, the installer, the splash) and the tab's and home screen's, and it
 heads the sidebar and the sign-in page. Its source is `assets/mantissa-logo.svg`.
 
+**The thinking box keeps one height while the model thinks.** It grew and shrank with every step (from one line to
+seven and back), and the chat jumped up and down with it. Now it is as tall all along, and the reasoning scrolls
+inside it, following the last line; scroll up in it to read back, and it follows again once you are at the bottom.
+
 **The thinking budget is 0 (no limit) by default**, in the setup's configs and in Settings; a value you saved stays.
 
 **Drafting.** The speed calibration measures three answers of 256 tokens with each drafter (two in code) and keeps
