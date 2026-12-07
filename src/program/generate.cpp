@@ -573,7 +573,8 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
 // expert rows on the CPU) the CPU's speed over its rows phases is set against the link's probe.  Under it the share
 // pays (the GPU reads a missed expert faster than the CPU computes it), over it the CPU keeps them all.  A light
 // stretch reads slow (UD-IQ4_XS, chat: 16 GB/s once against 35-45), so a change takes two periods in a row that agree,
-// and at most 4 changes (each captures the windows again).
+// and at most 4 changes (each captures the windows again).  The share also pays a little past the break-even (the GPU
+// and the CPU then split the misses): it is taken under 1.15x the link.
 struct PcieAuto {
     bool active = false, on = false;
     double frac = 0.0, link = 0.0, ms0 = 0.0;
@@ -599,8 +600,10 @@ struct PcieAuto {
         const int64_t b = pool.multi_bytes - b0;
         if (b < (int64_t) 1 << 30 || !(ms > 0.0)) return 0;
         mark(pool);
+        // (the reading moves with the share: IQ3_XXS 23.2-23.4 GB/s at 0, 17-22 at 0.55, as the CPU's lighter load reads
+        //  slower - so the share is taken under 1.15x the link and kept under 1.3x; UD-IQ4_XS reads 35-50 at 0)
         const double cpu = (double) b / 1e6 / ms;
-        const bool want = cpu < link;
+        const bool want = cpu < (on ? 1.3 : 1.15) * link;
         agree = want != on ? agree + 1 : 0;
         const bool change = agree >= 2;
         std::fprintf(stderr, "mantissa generate: the CPU's expert rows %.1f GB/s, the link %.1f GB/s: pcie_frac %.2f%s\n",
