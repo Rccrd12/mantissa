@@ -72,7 +72,7 @@ Studio or Python to install: they are in this folder.
    Other programs talk to http://127.0.0.1:8080/v1 (OpenAI) or /v1/messages (Anthropic).
 
 Closing Mantissa's window stops it (START-MANTISSA.bat run by hand: the page in the browser instead).
-Start menu > Mantissa - set up again: another context length or model.
+Mantissa's Settings > About > Set up again: another context length or model; Open folder: this folder.
 The models go into Mantissa-data\\models beside this folder (uninstalling asks before deleting them).
 
 Help and source: https://github.com/Rccrd12/mantissa (release {version}, commit {commit}).

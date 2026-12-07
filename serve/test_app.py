@@ -111,6 +111,58 @@ class Quit(unittest.TestCase):
         self.assertFalse(self.note.exists())                   # (the window knows it has ended)
 
 
+class ThisPC(unittest.TestCase):
+    """Settings > About's This PC in Mantissa's window (the Start menu has only Mantissa): GET /api/app, and POST
+    /api/app/setup - the server ends with RESTART_EXIT leaving mantissa.py its note to run the setup - from the page only."""
+
+    def start(self, app: bool):
+        from serve import test_stop as T
+        if not T.FAKE_ENGINE:
+            self.skipTest("the pack tokenizer needs the regex package")
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        cfg = T.fake_config(self.tmp)                          # (its folder is where the note goes, not this checkout)
+        self.port = T.free_port()
+        env = dict(os.environ, MANTISSA_RESTART_ON_UPDATE="1")
+        for k in ("MANTISSA_APP", "MANTISSA_APP_READY"):
+            env.pop(k, None)
+        if app:
+            env.update(MANTISSA_APP="1", MANTISSA_APP_READY=str(self.tmp / ".mantissa-app-ready.json"))
+        self.p = T.Proc(T.server_cmd(cfg, self.port) + ["--start-unloaded"], env=env)
+        self.addCleanup(self.p.close)
+        self.assertTrue(self.p.until("ready: http", 60), self.p.seen)
+
+    def call(self, path, body=None, headers=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", method="GET" if body is None else "POST",
+                                     data=None if body is None else body,
+                                     headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, None
+
+    def test_in_the_window_set_up_again_ends_the_server_for_the_setup(self):
+        self.start(app=True)
+        code, info = self.call("/api/app")
+        self.assertEqual((code, info["window"], info["setup"], info["folder"]), (200, True, True, os.name == "nt"))
+        self.assertEqual(self.call("/api/app/setup", b"{}", {"Origin": "http://example.com"})[0], 403)
+        self.assertEqual(self.call("/api/app/setup", b"{}", {"Content-Type": "text/plain"})[0], 415)
+        self.assertIsNone(self.p.p.poll())
+        self.assertEqual(self.call("/api/app/setup", b"{}"), (200, {"restarts": True}))
+        self.assertEqual(self.p.p.wait(timeout=60), 76)        # (RESTART_EXIT: mantissa.py reads the note)
+        note = json.loads((self.tmp / ".mantissa-switch.json").read_text(encoding="utf-8"))
+        self.assertEqual((note["why"], note["port"]), ("setup", self.port))
+
+    def test_without_the_window_nothing_to_show_and_no_setup(self):
+        self.start(app=False)
+        code, info = self.call("/api/app")
+        self.assertEqual((code, info["window"], info["setup"]), (200, False, False))
+        self.assertEqual(self.call("/api/app/setup", b"{}")[0], 409)
+        self.assertIsNone(self.p.p.poll())
+        self.assertFalse((self.tmp / ".mantissa-switch.json").exists())
+
+
 class StartUnloaded(unittest.TestCase):
     """--start-unloaded (Mantissa for Windows): the server answers at once with no engine running, the page opens on the
     Models page, and the model loads when /models/load (the Models page's Load) or a request asks - with the real

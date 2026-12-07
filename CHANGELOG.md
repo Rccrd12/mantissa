@@ -17,6 +17,12 @@ Mantissa, its engine and everything they start run with no window, their output 
 They end with the window, even when Mantissa.exe is ended from Task Manager; a Mantissa left running another way
 (a console, an older version) makes the window say so, with Close the other Mantissa.
 
+**One Mantissa in the Start menu.** The installer makes a single entry, Mantissa (and the desktop shortcut, if
+chosen), and an update removes the Start menu folder of before, with its six entries. Setting up again and Mantissa's
+folder are now in the window: Settings › About › This PC, **Set up again** (the model closes and the setup runs in the
+window: this PC checked again, the model and its context chosen again) and **Open folder**. Uninstall from Windows'
+Settings › Apps; the speed test and the PC check alone stay as `START-MANTISSA.bat --bench` and `--check`.
+
 **Inkling 2 Mini in Mantissa for Windows.** The setup asks which model first: Qwen4-35B-A3B (recommended) or Inkling 2
 Mini, whose engine (`mantissa-ik2.exe`, from the RTX 30 series on) now comes with Mantissa-Setup.exe. Inkling's setup
 is shorter: the context (up to 1M on any card; past what the GPU holds, about 128K under 24 GB and 336K on one, the

@@ -448,8 +448,9 @@ jobs:
           foreach ($f in "Mantissa.exe", "START-MANTISSA.bat", "build\mantissa.exe", "build-vision\bin\mantissa-vision.exe", "python\python.exe", "mantissa.ico") {
             if (-not (Test-Path "$dir\$f")) { throw "not installed: $f" }
           }
-          $lnk = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Mantissa\Mantissa.lnk"
-          if (-not (Test-Path $lnk)) { throw "no Start menu entry ($lnk)" }
+          $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs"
+          if (-not (Test-Path "$menu\Mantissa.lnk")) { throw "no Start menu entry ($menu\Mantissa.lnk)" }
+          if (Test-Path "$menu\Mantissa") { throw "a Start menu folder besides the one entry ($menu\Mantissa)" }
           & "$dir\python\python.exe" "$dir\mantissa_app.py" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "the installed Mantissa does not start" }
           # the in-app update, as after the dashboard's Update in Mantissa's window (MANTISSA_APP): the starter runs the

@@ -651,7 +651,7 @@ def check_small_gpu(a, vram_gib: float) -> None:
     not start there (measured on a 4 GB card: its fixed weights take all the VRAM, the head finds none)."""
     if not qwen4_tier(vram_gib)["small"]:
         return
-    later = "the Start menu's \"Mantissa - set up again\"" if WIN else f"{ME} --setup --model inkling-2-mini"
+    later = "Set up again in Mantissa's Settings > About" if WIN else f"{ME} --setup --model inkling-2-mini"
     fail(f"this GPU has {vram_gib:.0f} GB of VRAM, and Qwen4-35B-A3B needs at least "
          f"{QWEN4_MIN_VRAM_GIB + 0.5:.0f} GB",
          f"set up Inkling 2 Mini instead, which runs on this GPU: {later}" if IK2_EXE.exists() else
@@ -1828,7 +1828,23 @@ def after_server(rc: int, a) -> int:
     except OSError:
         pass
     why = None
-    if note.get("config") and Path(note["config"]).is_file() and time.time() - float(note.get("time") or 0) < 600:
+    fresh = time.time() - float(note.get("time") or 0) < 600
+    if note.get("why") == "setup" and fresh:
+        # Settings > About's Set up again (Mantissa for Windows' window): the setup, in the window (not --yes, no
+        # --config: its questions), on the same port - then the model it set up starts
+        again = [sys.executable, str(HERE / "mantissa.py"), "--setup"]
+        for flag, v in (("--port", note.get("port") or a.port), ("--host", a.host), ("--api-key", a.api_key),
+                        ("--gpu", a.gpu), ("--gpus", a.gpus)):
+            if v is not None:
+                again += [flag, str(v)]
+        say()
+        say("  Set up again from the dashboard: the model closes and the setup starts ...")
+        sys.stdout.flush()
+        if WIN:
+            return subprocess.call(again)
+        os.execv(sys.executable, again)
+        return 0
+    if note.get("config") and Path(note["config"]).is_file() and fresh:
         config, why = Path(note["config"]), note.get("why")
         port = note.get("port") or port
     # Mantissa for Windows starts with no model loaded (--start-unloaded): one not loaded yet stays so when its settings
@@ -2189,7 +2205,7 @@ def choose_family(a, prev: dict, pc: dict) -> str:
                (f"Inkling 2 Mini  {INKLING_GB:.1f} GB", None,
                 "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits in VRAM and it "
                 "is very fast; on a smaller one its experts sit in RAM.")]
-    later = "the Start menu's \"Mantissa - set up again\"" if WIN else f"{ME} --setup"
+    later = "Set up again in Mantissa's Settings > About" if WIN else f"{ME} --setup"
     pick = choose("Which model?", [f"Both run on this PC's GPU. You can set up the other one later with {later}."],
                   options, before, getattr(a, "yes", False))
     return ("qwen", "ik2")[pick]
