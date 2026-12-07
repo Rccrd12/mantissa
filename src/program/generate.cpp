@@ -2290,6 +2290,11 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "mantissa generate: expert arena: no SSD spill (%s)\n", why.c_str());
         }
     }
+    // MANTISSA_POOL_WORKERS=n: --pool-workers n where the command line leaves it at 0 (A/B runs of the pool's size)
+    if (const char* v = std::getenv("MANTISSA_POOL_WORKERS"); v != nullptr && *v != '\0' && o.pool_workers == 0) {
+        o.pool_workers = std::max(0, std::atoi(v));
+        std::fprintf(stderr, "mantissa generate: MANTISSA_POOL_WORKERS: --pool-workers %d\n", o.pool_workers);
+    }
     strata::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker);
     if (o.no_ple_prefetch) strata::kernels::ple_prefetch_enable(false);
     // ---- R4's slot storage.  Allocated AFTER the weights and the session, so `cudaMemGetInfo` inside `open`
