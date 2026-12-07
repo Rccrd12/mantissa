@@ -4,8 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mantissa</title>
-<!-- Mantissa's window while its server starts (packaging/windows/app): the app's own page, embedded in Mantissa.exe.
-     The page of the server replaces it when the server answers; src/main.rs sets the line below (splash.js). -->
+<!-- Mantissa's window while its server (or its setup's page) starts (packaging/windows/app): the app's own page,
+     embedded in Mantissa.exe.  The page the note names replaces it; src/main.rs sets the lines below (splash.js).
+     A failure shows the end of Mantissa's output, Try again and the log: links to /action/..., which the app does. -->
 <link rel="stylesheet" href="splash.css">
 </head>
 <body>
@@ -15,6 +16,14 @@
   <p id="status" role="status">Starting…</p>
   <p id="detail"></p>
   <div id="spin" aria-hidden="true"></div>
+  <pre id="tail" hidden></pre>
+  <div id="actions" hidden>
+    <a class="btn" href="/action/log">Open the log</a>
+    <a class="btn btn--pri" href="/action/retry">Try again</a>
+  </div>
+  <div id="busy" hidden>
+    <a class="btn btn--pri" href="/action/end-other">Close the other Mantissa</a>
+  </div>
 </main>
 <script src="splash.js"></script>
 </body>

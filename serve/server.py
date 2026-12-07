@@ -701,6 +701,69 @@ def check_request_sampling(req: dict) -> None:
             req["loop_guard"] = bool(guard)
         else:
             raise ValueError("loop_guard: true or false")
+    block = req.get("block_cjk")                    # Chinese, Japanese and Korean characters kept out of the answer
+    if block is not None and not isinstance(block, bool):
+        if isinstance(block, str) and block.strip().lower() in ("true", "false", "on", "off", "1", "0"):
+            req["block_cjk"] = block.strip().lower() in ("true", "on", "1")
+        elif isinstance(block, int) and block in (0, 1):
+            req["block_cjk"] = bool(block)
+        else:
+            raise ValueError("block_cjk: true or false")
+
+
+def cjk_bytes(b: bytes) -> bool:
+    """Whether a token's bytes hold a Chinese, Japanese or Korean character, or the start of one (a byte-level token can
+    be a piece of a character: its lead byte says which block it starts): the CJK punctuation, kana, bopomofo, Hangul
+    jamo and syllables, the ideographs (extension A, the unified block, the compatibility ones, extensions B and
+    later) and the full-width forms.  The bytes that go on a character (0x80-0xBF) are left alone: every accented
+    letter has them."""
+    n = len(b)
+    for i, x in enumerate(b):
+        nx = b[i + 1] if i + 1 < n else None
+        if 0xE3 <= x <= 0xE9 or 0xEB <= x <= 0xED:     # U+3000-9FFF, U+B000-D7FF
+            return True
+        if x == 0xEA and (nx is None or nx >= 0xB0):    # U+AC00-AFFF (Hangul) - a lone lead byte: most likely too
+            return True
+        if nx is not None and (x == 0xE1 and 0x84 <= nx <= 0x87 or        # U+1100-11FF Hangul jamo
+                               x == 0xE2 and 0xBA <= nx <= 0xBF or        # U+2E80-2FFF radicals
+                               x == 0xEF and (0xA4 <= nx <= 0xAB or nx in (0xBC, 0xBD)) or   # U+F900-FAFF, FF00-FF7F
+                               x == 0xF0 and 0xA0 <= nx <= 0xBF):         # U+20000-3FFFF extensions B on
+            return True
+    return False
+
+
+def cjk_token_ids(tok) -> list[int]:
+    """The vocabulary's tokens with a CJK character or a piece of one (cjk_bytes): what "block_cjk" bans."""
+    out = []
+    for i in range(len(getattr(tok, "tokens", None) or ())):
+        try:
+            b = tok.token_bytes(i) if hasattr(tok, "token_bytes") else tok.decode([i]).encode("utf-8")
+        except (KeyError, IndexError, ValueError):
+            continue
+        if b and cjk_bytes(b):
+            out.append(i)
+    return out
+
+
+CJK_NOTE = ("This chat cannot display Chinese, Japanese or Korean characters, so do not write any. If the user writes in "
+            "one of those languages, answer in English.")
+
+
+def with_cjk_note(messages: list) -> list:
+    """The messages with CJK_NOTE in the system message (one at the start when there is none): without it a model asked
+    in Chinese, its thinking off, starts the answer with whatever is likeliest once the CJK tokens are banned - a stray
+    fragment it then goes on from (" Les Givral's 2025 ...")."""
+    if messages and messages[0].get("role") in ("system", "developer"):
+        first = dict(messages[0])
+        c = first.get("content")
+        if isinstance(c, str):
+            first["content"] = (c.rstrip() + "\n\n" + CJK_NOTE) if c.strip() else CJK_NOTE
+        elif isinstance(c, list):
+            first["content"] = [*c, {"type": "text", "text": "\n\n" + CJK_NOTE}]
+        else:
+            first["content"] = CJK_NOTE
+        return [first, *messages[1:]]
+    return [{"role": "system", "content": CJK_NOTE}, *messages]
 
 
 def logit_bias_of(value, vocab_size: int | None = None) -> dict[int, float]:
@@ -1261,6 +1324,9 @@ class StrataEngine:
         bias = sampling.get("logit_bias")      # {id: bias}, checked by the handler (logit_bias_of)
         bias_key = (" logit_bias=" + ",".join(f"{int(i)}:{float(b):g}" for i, b in sorted(bias.items()))
                     if isinstance(bias, dict) and bias else "")
+        after = sampling.get("_bias_after")    # (block_cjk with the thinking on: from the template's </think> on)
+        if bias_key and isinstance(after, int) and not isinstance(after, bool) and after >= 0:
+            bias_key += f" bias_after={after}"
         penalty_keys = StrataEngine.penalty_keys(sampling)
         if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) <= 0.0:
             # temperature 0 is greedy: the engine reads temperature=0 as that whatever else the line says, and no other
@@ -2442,6 +2508,7 @@ class Service:
         self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
         self.active = 0                                 # requests with the engine now (several: READY multi=<n>)
         self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
+        self.cancels: set = set()                       # every request's cancel, queued or running (stop_answers)
         self.latest_request: RequestStat | None = None  # the request that last got the engine
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
@@ -2505,6 +2572,24 @@ class Service:
         self.eos_ids = {sid["eos"]} if isinstance(sid.get("eos"), int) else set(self.stop_ids)
         # the special literals that stay text inside a message (frontend.mark_literals): every one the vocabulary has
         self.literals = literal_tags(getattr(tokenizer, "special_tokens", None))
+
+    def cjk_supported(self) -> bool:
+        """Whether "block_cjk" works here: an engine that applies a logit bias (INFO logit_bias=1) and a vocabulary."""
+        return (getattr(self.engine, "info", None) or {}).get("logit_bias") == 1 and \
+            bool(getattr(self.tok, "tokens", None))
+
+    def with_cjk_block(self, sampling: dict, in_think: bool) -> dict:
+        """The sampling with the CJK tokens banned (cjk_token_ids, read once).  With the thinking on, from the
+        template's </think> on (the engine's bias_after): the reasoning stays as the model writes it - a model that
+        reasons a stretch in Chinese reasons worse when it may not.  A request's own logit_bias wins for its tokens,
+        and then counts from the start (ignore_eos's bans among them)."""
+        if getattr(self, "_cjk_ids", None) is None:
+            self._cjk_ids = cjk_token_ids(self.tok)
+        own = sampling.get("logit_bias") or {}
+        out = {**sampling, "logit_bias": {**{i: -100.0 for i in self._cjk_ids}, **own}}
+        if in_think and not own and self.think_end_id is not None:
+            out["_bias_after"] = self.think_end_id
+        return out
 
     def check_request(self, req: dict) -> None:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
@@ -2715,6 +2800,31 @@ class Service:
             return "unloaded"
         finally:
             self.fifo.release()
+
+    def loading(self) -> bool:
+        """The model being loaded now (ensure_engine: the Models page's Load, or a request that found it unloaded)."""
+        lock = getattr(self, "_engine_start", None)
+        return bool(lock is not None and lock.locked())
+
+    def answering(self) -> int:
+        """Requests running or waiting for the engine now - a web-chat answer the page lost (a reload, a closed window)
+        runs on until it ends, so the page alone does not know."""
+        with self.status_lock:
+            return max(len(self.cancels), int(self.active) + int(self.status.get("queued") or 0))
+
+    def stop_answers(self, wait_s: float = 0.0) -> int:
+        """Stop every answer running or waiting (the Models page's Switch and Unload: the user chose to end them), and
+        with wait_s wait up to that long for them to give the engine back.  How many were stopped."""
+        with self.status_lock:
+            cancels = list(self.cancels)
+        for c in cancels:
+            c.set()
+        if cancels:
+            print(f"[mantissa] {len(cancels)} answer(s) stopped for the Models page", flush=True)
+        end = time.monotonic() + wait_s
+        while wait_s and self.answering() and time.monotonic() < end:
+            time.sleep(0.05)
+        return len(cancels)
 
     def idle_limit(self) -> float:
         """Seconds without a request before the model unloads: the last request's keep_alive, else the config's
@@ -3052,12 +3162,23 @@ class Service:
                    running=Path(self.config_path).name if self.config_path else None,
                    restarting=getattr(self, "model_restart", None),
                    deleted=getattr(self, "deleted", None),          # (the model running before, deleted at this start)
-                   loaded=not hasattr(self.engine, "alive") or bool(self.engine.alive()),
+                   loaded=(not hasattr(self.engine, "alive") or bool(self.engine.alive())) and not self.loading(),
+                   loading=self.loading(),                          # (the weights being read: neither Load nor Unload)
+                   answering=self.answering(),                      # (answers running or waiting: Switch / Unload stop them)
                    can_unload=all(hasattr(self.engine, x) for x in ("close", "restart", "alive")),
                    pull=self.pull_slot().snapshot(),                # (the download running now, or the last one)
-                   leftovers=models.leftovers(self.models_root()),
-                   quants=models.downloaded_quants(self.models_root()))   # (Qwen4's other quants, downloaded here)
+                   # (none while a download runs: its folder looks unused until the setup writes its config)
+                   leftovers=models.leftovers(self.models_root()) if not self.pull_slot().busy() else
+                   {"folders": [], "items": [], "bytes": 0},
+                   quants=self._quants_here())                       # (Qwen4's other quants, downloaded here)
         return out
+
+    def _quants_here(self) -> list:
+        """models.downloaded_quants, without the one the download running sets up: its files are whole before the setup
+        has checked them and built its pack - it stays the download's row (its progress, Cancel) until the setup ends."""
+        slot = self.pull_slot()
+        busy = slot.current.id if slot.busy() else None
+        return [q for q in models.downloaded_quants(self.models_root()) if q["id"] != busy]
 
     def _model_path(self, name) -> Path:
         name = str(name or "")
@@ -3075,6 +3196,8 @@ class Service:
             raise ValueError("Mantissa is already starting again")
         if self.reloading() or self.updater.busy():
             raise ValueError("Mantissa is reloading or updating; try again when it is done")
+        if self.pull_slot().busy():                      # (a restart ends the setup that downloads: its output
+            raise ValueError("a model is downloading: wait for it to finish, or cancel it, then try again")   # pipe)
 
     def model_settings(self, name, settings, dry_run: bool = False) -> dict:
         """The engine settings of the config `name` (the Models page): checked, and unless dry_run saved into it.  The
@@ -3245,10 +3368,10 @@ class Service:
         """The model download slot (serve/model_pull.py); MANTISSA_PULL_COMMAND (a JSON list with {model}) replaces the
         setup's command - a test hook."""
         if self.puller is None:
-            def command(ident, cfg):
+            def command(ident, cfg, keep_config=False):
                 hook = os.environ.get("MANTISSA_PULL_COMMAND")
                 if not hook:
-                    return model_pull.setup_command(ident, cfg)
+                    return model_pull.setup_command(ident, cfg, keep_config)
                 return [a.replace("{model}", ident) for a in json.loads(hook)]
             self.puller = model_pull.Puller(self.models_root(), command)
         return self.puller
@@ -3278,6 +3401,8 @@ class Service:
 
     def delete_leftover(self, path) -> dict:
         """The Models page's files no model uses: one deleted (models.delete_leftover)."""
+        if self.pull_slot().busy():                      # (the folder being downloaded looks unused until its config)
+            raise ValueError("a model is downloading: delete files when it is done")
         out = models.delete_leftover(self.models_root(), path)
         print(f"[mantissa] {out['deleted']} deleted ({out['freed'] / 2**30:.1f} GB): no model here used it", flush=True)
         return out
@@ -3287,19 +3412,57 @@ class Service:
         note = {"config": str(p.resolve()), "port": port, "why": why, "time": time.time(),
                 # (a model not loaded yet stays so after its settings or the address change; a switch loads the one
                 #  chosen)
-                "unloaded": self.standby is not None and why != "switch"}
+                "unloaded": why != "switch" and (self.standby is not None or bool(self.unloaded) or
+                                                 (hasattr(self.engine, "alive") and not self.engine.alive()))}
         (self.models_root() / models.SWITCH_FILE).write_text(json.dumps(note), encoding="utf-8")
         self.model_restart = {"to": p.name, "why": why, "started": time.time()}
         threading.Thread(target=self._restart_for_models, args=(p.name, why), daemon=True).start()
 
     def _restart_for_models(self, name: str, why: str):
         time.sleep(0.5)                                  # (the answer to the page goes out first)
+        if why in ("switch", "setup"):                   # (the answers of the model that goes end here: an Inkling
+            self.stop_answers()                          #  answer could think for half an hour before the switch)
         with self.fifo:                                  # the request in flight finishes first
             print(f"[mantissa] starting again with {name} ..." if why == "switch" else
+                  "[mantissa] closing the model: the setup starts in Mantissa's window ..." if why == "setup" else
                   "[mantissa] starting again on the new address ..." if why == "access" else
                   f"[mantissa] starting again with {name}'s new engine settings ...", flush=True)
             self.close_for_restart()
             os._exit(RESTART_EXIT)
+
+    def app_info(self) -> dict:
+        """Settings > About's This PC, in Mantissa for Windows' window (Mantissa.exe: MANTISSA_APP, its note): whether
+        the setup can run again from there, and whether Mantissa's folder can be opened (Windows)."""
+        window = os.environ.get("MANTISSA_APP") == "1" and bool(os.environ.get("MANTISSA_APP_READY"))
+        return {"window": window, "setup": window and bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE")),
+                "folder": os.name == "nt", "path": str(self.models_root())}
+
+    def setup_again(self) -> dict:
+        """Settings > About's Set up again (what the Start menu's "Mantissa - set up again" did): the server ends with
+        RESTART_EXIT, as a switch does, leaving mantissa.py a note (models.SWITCH_FILE, why "setup") to run the setup in
+        the window instead of a model - this PC checked, the model and its context chosen again - then the model set up
+        starts.  Only in Mantissa for Windows' window, whose setup page takes over."""
+        if not self.app_info()["setup"]:
+            raise ValueError("only Mantissa's window can run the setup from here: run START-MANTISSA.bat --setup "
+                             "(./mantissa.sh --setup) instead")
+        self._restart_busy()
+        _, port = getattr(self, "listen", None) or ("127.0.0.1", None)
+        (self.models_root() / models.SWITCH_FILE).write_text(json.dumps({"why": "setup", "port": port,
+                                                                          "time": time.time()}), encoding="utf-8")
+        name = Path(self.config_path).name if self.config_path else ""
+        self.model_restart = {"to": name, "why": "setup", "started": time.time()}
+        threading.Thread(target=self._restart_for_models, args=(name, "setup"), daemon=True).start()
+        print("[mantissa] the setup runs again (Settings > About)", flush=True)
+        return {"restarts": True}
+
+    def open_folder(self) -> dict:
+        """Settings > About's Open folder: Mantissa's folder in File Explorer, on this PC (what the Start menu's
+        "Mantissa folder" did)."""
+        path = self.models_root()
+        if not self.app_info()["folder"]:
+            raise ValueError(f"only on Windows; Mantissa's folder is {path}")
+        os.startfile(str(path))                          # noqa: S606 - Explorer on Mantissa's own folder
+        return {"opened": str(path)}
 
     def storage(self) -> dict | None:
         """The model's folder and the free space on its drive (About)."""
@@ -3465,6 +3628,7 @@ class Service:
         else:
             state = "unloaded" if self.unloaded else "idle"
         live = {"state": state, "queued": s.get("queued", 0), "active": active,   # (answering at once: --parallel)
+                "loading": self.loading(),          # (the model being loaded now: the Models page's Load, or a request)
                 "writing": writing, "spec_off": spec_off,   # (the request(s) running asked for no drafting)
                 "phase": s.get("phase") if s.get("busy") else None,
                 "prompt_tokens": s.get("prompt_tokens") if s.get("busy") else None,
@@ -3639,7 +3803,7 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
-    def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None):
+    def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None, cjk=False):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
         starts the answer with the call's opening, thinking off; that text goes back in kwargs["_prefill"] for run().
@@ -3647,6 +3811,8 @@ class Service:
         a note after that result (_tool_repeat); one it made again after TOOL_NUDGES such notes is blocked in this
         answer (kwargs["_blocked"] for run(), _block_suffixes); and in a conversation that repeats itself an answer
         may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix)."""
+        if cjk:                                     # (block_cjk: the model told, so the bans don't surprise it)
+            messages = with_cjk_note(messages)
         on = self.loop_guard if guard is None else guard
         blocked = loop_guard.tool_blocked(messages) if on else {}
         looping = bool(blocked) or bool(on and loop_guard.echoes(messages))
@@ -3959,7 +4125,10 @@ class Service:
     @staticmethod
     def _resumed_sampling(sampling, produced):
         """The sampling for an engine call that goes on after `produced`: the thinking budget counts from where it got
-        to (and is gone once the thinking was closed)."""
+        to (and is gone once the thinking was closed); a bias waiting for the thinking's end is on from the start once
+        it was written."""
+        if (sampling or {}).get("_bias_after") is not None and sampling["_bias_after"] in produced:
+            sampling = {k: v for k, v in sampling.items() if k != "_bias_after"}
         tb = (sampling or {}).get("_think_budget")
         if not (isinstance(tb, int) and tb > 0):
             return sampling
@@ -4069,6 +4238,13 @@ class Service:
                 continue
             return seq + new[j:]
         return new
+
+    def _cjk_on(self, sampling) -> bool:
+        """"block_cjk" for this request: its own when it sends one, else the Chat settings shared with apps - and only
+        where the engine applies it (cjk_supported)."""
+        own = (sampling or {}).get("block_cjk")
+        on = own if isinstance(own, bool) else (self.shared or {}).get("block_cjk") is True
+        return bool(on) and self.cjk_supported()
 
     def _loop_guard_on(self, sampling) -> bool:
         """The loop guard for this request: its own "loop_guard" when it sends one, else the server's."""
@@ -4464,6 +4640,9 @@ class Service:
             queued = True                               # counted as waiting until its turn comes (below, or in finally)
         hold = [False, False]                           # holds the FIFO (fair slices let go of it); counts as active
         asked = time.monotonic()
+        if cancel is not None:
+            with self.status_lock:
+                self.cancels.add(cancel)
         try:
             yield from self._queue_wait(hold, cancel)   # (#483: keep-alives while queued; the turn taken there)
             with self._turn(hold, cancel):
@@ -4521,6 +4700,8 @@ class Service:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
                     if soft is not None:
                         sampling["_think_soft"] = soft
+                if (sampling or {}).get("block_cjk") is True and self.cjk_supported():
+                    sampling = self.with_cjk_block(sampling, in_think)
 
                 def attempts(prompt, left):
                     """The engine's tokens.  When its numbers went non-finite (a NaN or an infinity in a route: the
@@ -4672,7 +4853,7 @@ class Service:
                                 if answered and thinks and self.think_end_id is not None:
                                     ids_k, thinks = [*ids_k, self.think_end_id], False
                                     sampling = {k: v for k, v in (sampling or {}).items()
-                                                if k not in ("_think_budget", "_think_soft", "_think_end")}
+                                                if k not in ("_think_budget", "_think_soft", "_think_end", "_bias_after")}
                                 steer = self.tok.encode(loop_guard.keep_steer(kept)) if thinks else []
                                 seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                                 if turn is not None:
@@ -4828,6 +5009,7 @@ class Service:
                 Path(emb).unlink(missing_ok=True)
             book = None                                 # (the savings' count: after the lock, it writes a file)
             with self.status_lock:
+                self.cancels.discard(cancel)
                 self.current_requests.discard(stat)
                 if counted:
                     # only this request's DONE counts: same object means no DONE arrived (death, error, disconnect);
@@ -5062,7 +5244,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         # a required tool call applies to the first answer only: after the tools ran, the model answers freely
         kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked")}
         sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
-        ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling))
+        ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling),
+                                             cjk=svc._cjk_on(sampling))
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
@@ -5170,6 +5353,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 last["usage"]["completion_tokens_details"] = {"reasoning_tokens": x["reasoning_tokens"]}
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
+            if x["finish"] == "cancel":                 # (stopped here - the page's Stop, or the Models page's Switch or
+                last["strata_stopped"] = True           #  Unload: the web app marks the answer stopped, not complete)
             yield last
 
 
@@ -5179,6 +5364,19 @@ def carry_embeddings(local, path, chunks):
     in the prompt then went to the engine as plain pad tokens and the model answered about a black / blank picture."""
     local.path = path                                  # runs on the thread that first pulls from the generator
     yield from chunks
+
+
+def client_gone(handler) -> bool:
+    """The client closed (or reset) its connection already: end-of-file waiting on it (watch_client's test, once)."""
+    import select
+    import socket
+    try:
+        ready, _, _ = select.select([handler.connection], [], [], 0)
+        return bool(ready) and handler.connection.recv(1, socket.MSG_PEEK) == b""
+    except ConnectionError:
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def watch_client(handler, cancel: threading.Event, every: float = 0.5) -> None:
@@ -5654,6 +5852,8 @@ def make_handler(svc: Service):
                 self._json(404, {"error": {"message": "model not found"}})
                 return
             if op == "unload":
+                if (body or {}).get("stop_answers") is True:   # the Models page's Unload: what runs stops first
+                    svc.stop_answers(wait_s=15)
                 state = svc.unload()
                 if state == "busy":
                     self._json(409, {"error": {"message": "a request is running or waiting; unload when idle"}})
@@ -5726,7 +5926,10 @@ def make_handler(svc: Service):
                 self._json(200, self._mapi_ps())
             elif path == "/api/catalog":
                 run = models.read(Path(svc.config_path)) if svc.config_path else None   # (its backend: the files offered)
-                self._json(200, {"models": model_pull.catalog(svc.models_root(), cfg=run), "pull": svc.pull_slot().snapshot(),
+                slot = svc.pull_slot()
+                self._json(200, {"models": model_pull.catalog(svc.models_root(), cfg=run,
+                                                              setting_up=slot.current.id if slot.busy() else None),
+                                 "pull": slot.snapshot(),
                                  "restarts": bool(os.environ.get("MANTISSA_RESTART_ON_UPDATE"))})
             elif path == "/api/pull/status":
                 self._json(200, {"pull": svc.pull_slot().snapshot()})
@@ -5876,7 +6079,8 @@ def make_handler(svc: Service):
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq)
             max_new = int(oreq.get("max_tokens") or 0)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq),
+                                                 cjk=svc._cjk_on(oreq))
             if kw.get("_prefill"):
                 oreq = {**oreq, "_prefill": kw["_prefill"]}
             oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
@@ -6024,6 +6228,22 @@ def make_handler(svc: Service):
                 self._json(200, {"stopping": True})
             finally:                                    # (stopping even when the window hung up before the whole answer
                 svc.app_quit()                          #  reached it: Windows then resets the connection, the write fails)
+
+        def _app_action(self, what: str):
+            """POST /api/app/setup, /api/app/folder: Settings > About's This PC (svc.setup_again, svc.open_folder) - from
+            this PC and Mantissa's own page only."""
+            self._body()
+            if not self._own_page("the folder opens" if what == "folder" else "the setup runs again"):
+                return
+            if self.who is None or self.who.cls != "loopback":
+                self._json(403, {"error": {"type": "forbidden", "message": "only on the PC Mantissa runs on"}})
+                return
+            try:
+                out = svc.setup_again() if what == "setup" else svc.open_folder()
+            except (ValueError, OSError) as e:
+                self._json(409, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
 
         def _gate(self, path: str) -> bool:
             """This PC goes on (to the API key checks of before); another device goes on signed in (the cookie), with the
@@ -6395,6 +6615,8 @@ def make_handler(svc: Service):
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
+                                 # the Chat settings' "Block CJK characters": an engine that applies a logit bias
+                                 "block_cjk": svc.cjk_supported(),
                                  })
             elif path == "/api/context":
                 # the dashboard's Context size: the range, the measured cost of the current size, a reload's state
@@ -6407,6 +6629,10 @@ def make_handler(svc: Service):
                 # the dashboard's Port: where the server listens, and whether a new one applies at once
                 if self._authorized():
                     self._json(200, svc.port_info())
+            elif path == "/api/app":
+                # Settings > About's This PC: the setup again and Mantissa's folder, in Mantissa for Windows' window
+                if self._authorized():
+                    self._json(200, svc.app_info())
             elif path == "/api/access":
                 # Settings > Use on your phone: this PC, or a device signed in (or with the key) - not one let in by "none"
                 if self.who.cls != "loopback" and not self.session and not self._key_ok():
@@ -6554,6 +6780,9 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/port":
                     self._port()
+                    return
+                if path in ("/api/app/setup", "/api/app/folder"):
+                    self._app_action(path.rsplit("/", 1)[1])
                     return
                 if path == "/api/thinking-budget":
                     body = self._body()
@@ -6913,7 +7142,7 @@ def make_handler(svc: Service):
                 if cancel.is_set():
                     raise ValueError("generation was cancelled before preparation")
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
-                                                     guard=svc._loop_guard_on(sampling))
+                                                     guard=svc._loop_guard_on(sampling), cjk=svc._cjk_on(sampling))
                 if kw.get("_prefill"):
                     sampling["_prefill"] = kw["_prefill"]
                 sampling["_blocked"] = kw.get("_blocked")
@@ -6949,7 +7178,8 @@ def make_handler(svc: Service):
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
             turn_mark("prepare_start")
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
+                                                 cjk=svc._cjk_on(req))
             turn_mark("prepared")
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
@@ -6966,7 +7196,15 @@ def make_handler(svc: Service):
                 return self._json(200, openai_collect(with_partial(chunks, openai_texts),
                                                       logprobs=logprobs_asked(req) is not None))
             if req.get("strata_resume") is True:
-                # the web app: the answer runs on if the connection drops; the page reconnects to it by id
+                # the web app: the answer runs on if the connection drops; the page reconnects to it by id - unless
+                # it went before it had the id (its Stop while a picture, a video or a PDF was read): nothing runs then
+                if client_gone(self):
+                    chunks.close()
+                    emb = getattr(svc.embeddings, "path", None)   # (a picture's embeddings, prepared for nothing)
+                    if emb:
+                        Path(emb).unlink(missing_ok=True)
+                    print("[mantissa] the page left before its answer started (its Stop): not run", flush=True)
+                    return
                 first = next(chunks)
                 job = StreamJob(first["id"], itertools.chain(
                     [first], carry_embeddings(svc.embeddings, getattr(svc.embeddings, "path", None), chunks)), cancel)
@@ -7047,7 +7285,8 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req)
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
+                                                 cjk=svc._cjk_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
@@ -7218,7 +7457,7 @@ ACCESS_NAMES = {"none": "no protection (home and Tailscale only)", "pin": "a PIN
 
 
 SHARED_KEYS = ("reasoning_effort", "temperature", "top_p", "top_k", "seed", "max_tokens", "experimental_speed_projection",
-               "repetition_penalty", "frequency_penalty", "presence_penalty")
+               "repetition_penalty", "frequency_penalty", "presence_penalty", "block_cjk")
 
 
 def clean_shared_defaults(d) -> dict:
@@ -7259,9 +7498,9 @@ def clean_shared_defaults(d) -> dict:
         elif key in ("frequency_penalty", "presence_penalty"):
             if not number or not -2 <= value <= 2:
                 raise ValueError(f"{key}: -2..2 (0 = off)")
-        elif key == "experimental_speed_projection":
+        elif key in ("experimental_speed_projection", "block_cjk"):
             if not isinstance(value, bool):
-                raise ValueError("experimental_speed_projection: true or false")
+                raise ValueError(f"{key}: true or false")
         else:
             raise ValueError(f"unknown setting {key!r}")
         out[key] = float(value) if key in ("temperature", "top_p", "min_p") or key.endswith("_penalty") else value
@@ -7887,7 +8126,8 @@ def main() -> int:
               f"{'' if level == svc.default_effort else f' (the config says {svc.default_effort})'}",
               flush=True)
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
-                           mantissa_quants.default_thinking_budget(cfg) if a.engine == "mantissa" else 32768)         if svc.think_end_id is not None else 0
+                           mantissa_quants.default_thinking_budget(cfg) if a.engine == "mantissa" else
+                           mantissa_quants.DEFAULT_THINK_BUDGET)         if svc.think_end_id is not None else 0
     svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
     if svc.think_budget:
         print(f"[mantissa] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
@@ -7925,6 +8165,7 @@ def main() -> int:
                          daemon=True).start()
     elif "--pack" in args[:-1]:                         # Qwen's pack: its folder
         svc.model_dir = Path(args[args.index("--pack") + 1]).resolve().parent
+        svc.trained_context = models.QWEN_TRAINED_CONTEXT   # (1M natively; the engine tested up to 256K: "untested")
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         try:

@@ -1,6 +1,7 @@
 // serve/web/trace.js - an answer's reasoning as a trace: its steps (a paragraph each) on a vertical rail, the MCP tool
-// calls it made as square nodes where it made them.  While the model thinks, a live card: its clock, the step it is on in
-// full and the last one or two as single lines - never the whole list, which runs to hundreds of steps on a long think.
+// calls it made as square nodes where it made them.  While the model thinks, a live card of one fixed height: its clock,
+// and its last steps scrolling inside it, the one being written at the bottom - never the whole list, which runs to
+// hundreds of steps on a long think.
 // Afterwards a capsule: "Thought for 4 min", at most 8 marks standing for the whole reasoning (a square at a tool call),
 // and the true numbers; opened, the trace - its first and last steps, each tool call with the steps around it, and the
 // runs in between folded into one row that opens a slice at a time.  Painted in place (chat-view.js' Answer), its rows
@@ -176,6 +177,7 @@ const levelHtml = (lv) => lv ? `<span class="think-lv"><svg class="gauge" viewBo
 const VIEW = new WeakMap();
 export const viewOf = (m) => { let v = VIEW.get(m); if (!v) VIEW.set(m, v = {open: false, hide: null, runs: new Map()}); return v; };
 export const RUN_SLICE = 40;          // a folded run opens this many steps at a time
+const LIVE_CHARS = 6000;              // the live card keeps about this much of the reasoning to scroll back to
 
 // el: the answer's .think box.  o: {streaming, level ({id, name} or null), live ({tokens, rate, secs} while it thinks),
 // reading ({tokens, pct} while the prompt is read), show (P.show: the live card's steps shown by default)}.
@@ -189,6 +191,11 @@ export function paintTrace(el, m, o) {
     el._built = true;
     el.innerHTML = `<button type="button" class="think-cap" aria-expanded="false"></button>` +
       `<div class="think-card"><div class="think-head"></div><div class="trace" role="list"></div></div>`;
+    const rail = el.querySelector(".trace");
+    rail.addEventListener("scroll", () => {
+      if (Math.abs(rail.scrollTop - (rail._top || 0)) < 2) return;   // (the scroll it made itself)
+      rail._follow = rail.scrollTop + rail.clientHeight >= rail.scrollHeight - 24;
+    }, {passive: true});
   }
   el.hidden = !state;
   el.dataset.state = state;
@@ -254,21 +261,18 @@ export function paintTrace(el, m, o) {
 
   const rows = [];
   if (state === "live") {
-    // the step it is on, in full; the one or two before it on a line each; above them, where it is
+    // where it is, then its last steps in full, the one being written at the bottom: the card keeps one height (app.css)
+    // and the text scrolls inside it, following the last line - a new step, a long one, a tool call never move the page
     const L = o.live || {}, nSteps = items.filter((x) => x[0] === "s").length;
-    const shown = items.slice(-3), before = items.length - shown.length;
-    rows.push({key: "sum", sig: "sum", text: [`Step ${fmt(Math.max(1, nSteps))}`, L.tokens ? `${ktok(L.tokens)} tokens` : null,
+    let from = items.length, chars = 0;
+    while (from > 0 && items.length - from < 12 && chars < LIVE_CHARS) { const x = items[--from]; if (x[0] === "s") chars += x[2] - x[1]; }
+    rows.push({key: "sum", sig: from ? "sum" : "sum0", text: [`Step ${fmt(Math.max(1, nSteps))}`, L.tokens ? `${ktok(L.tokens)} tokens` : null,
                                               L.rate ? `${fmt(L.rate, L.rate < 10 ? 1 : 0)} tok/s` : null].filter(Boolean).join(" · "),
                html: `<div class="trace-row trace-sum" role="listitem"><span class="trace-node"><i></i></span><div class="trace-text num"></div></div>`});
-    if (!before) rows[0].sig = "sum0";
-    shown.forEach((x, i) => {
-      const isLast = i === shown.length - 1;
+    items.slice(from).forEach((x, i, shown) => {
       if (x[0] === "t") rows.push(toolRow(m, x[1]));
-      else rows.push(stepRow(`s${x[1]}`, isLast ? "is-now" : "is-line", isLast ? r.slice(x[1], x[2]) : r.slice(x[1], Math.min(x[2], x[1] + 300))));
+      else rows.push(stepRow(`s${x[1]}`, i === shown.length - 1 ? "is-now" : "is-full", r.slice(x[1], x[2])));
     });
-    // (the step being written is clipped to its last lines: a long paragraph does not push the card down)
-    const now = rows[rows.length - 1];
-    if (now && now.sig === "is-now" && now.text.length > 520) now.sig = "is-now is-long";
   } else {
     // the trace, folded: the first step, each tool call with the step before and after it, the last three steps; the runs
     // in between one row each ("… 142 steps · ≈18.4K tokens"), opened a slice at a time
@@ -304,6 +308,9 @@ export function paintTrace(el, m, o) {
                html: `<div class="trace-row trace-end is-${end[0]}" role="listitem"><span class="trace-node"><span class="trace-end__dot">${ico(end[0])}</span></span><div class="trace-text"></div></div>`});
   }
   sync(rail, rows);
+  // (live, the box follows the last line - unless the reader scrolled up in it, until they scroll back down)
+  if (state === "live") { if (rail._follow !== false) { rail.scrollTop = rail.scrollHeight; rail._top = rail.scrollTop; } }
+  else rail._follow = true;
   return state;
 }
 // a click inside the reasoning's box: open or close it, hide the live steps, open a folded run.  Returns where the

@@ -45,7 +45,9 @@ def model_key(cfg: dict) -> str:
 
 
 # The thinking budget (the config's "thinking_budget": tokens, 0 = no limit; the reasoning ends there and the answer
-# starts): 32768 unless a quant names its own (QUANT_THINK_BUDGET, keyed by (family, tier)).
+# starts): 0 - no limit, the model thinks as long as it needs - unless a quant names its own (QUANT_THINK_BUDGET, keyed
+# by (family, tier)).  Before 2.0.0 it was 32768 (OLD_THINK_BUDGET).
+DEFAULT_THINK_BUDGET = 0
 OLD_THINK_BUDGET = 32768
 QUANT_THINK_BUDGET: dict = {}
 THINK_BUDGET_MIN, THINK_BUDGET_MAX = 256, 262144
@@ -61,8 +63,8 @@ def tier_of(cfg: dict) -> str:
 
 
 def default_thinking_budget(cfg: dict) -> int:
-    """The thinking budget a config without one runs with: its quant's (QUANT_THINK_BUDGET), else 32768."""
-    return QUANT_THINK_BUDGET.get((model_key(cfg), tier_of(cfg)), OLD_THINK_BUDGET)
+    """The thinking budget a config without one runs with: its quant's (QUANT_THINK_BUDGET), else 0 (no limit)."""
+    return QUANT_THINK_BUDGET.get((model_key(cfg), tier_of(cfg)), DEFAULT_THINK_BUDGET)
 
 
 def thinking_budget_for(cfg: dict) -> int | None:
@@ -70,7 +72,7 @@ def thinking_budget_for(cfg: dict) -> int | None:
     set (installer.thinking_budget_set, written by the dashboard's field) or any value but the old default stays; a
     config of a quant with its own default (QUANT_THINK_BUDGET) and none set, or still at the old 32768, gets it."""
     new = default_thinking_budget(cfg)
-    if new == OLD_THINK_BUDGET or (cfg.get("installer") or {}).get("thinking_budget_set"):
+    if new == DEFAULT_THINK_BUDGET or (cfg.get("installer") or {}).get("thinking_budget_set"):
         return None
     value = cfg.get("thinking_budget")
     return new if value is None or value == OLD_THINK_BUDGET else None
@@ -209,4 +211,8 @@ def config_label(cfg: dict) -> str | None:
     not write."""
     if not isinstance(cfg.get("installer"), dict):
         return None
-    return shown(family_of(cfg), config_key(cfg))
+    fam, key = family_of(cfg), config_key(cfg)
+    if fam == "ik2" and "mini" in str(cfg.get("model_name") or "").lower():   # (Inkling 2 Mini, not Inkling 2)
+        what = tier(fam, key) or OTHERS.get((fam, key)) or key
+        return "Inkling-2-Mini" + (SEP + what if what else "")
+    return shown(fam, key)

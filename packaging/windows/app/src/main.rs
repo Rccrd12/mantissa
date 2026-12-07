@@ -1,18 +1,25 @@
 //! Mantissa.exe: Mantissa for Windows as an app (what the Start menu's "Mantissa" runs).
 //!
 //! Its window opens at once, on its own page (splash/: "Starting…"), and it starts Mantissa beside it:
-//! START-MANTISSA.bat (mantissa_app.py, then mantissa.py and the server) in a console of its own, minimized - the
-//! console holds the setup the first time, and the server's log after.  The server, once it listens, writes its address
-//! to the note MANTISSA_APP_READY names (serve/server.py, app_note), and the window shows its page: with no model loaded
-//! yet, the Models page, where the model and its engine settings are chosen and Load loads it.
+//! START-MANTISSA.bat (mantissa_app.py, then mantissa.py and the server) with no window of its own - a console nobody
+//! sees (CREATE_NO_WINDOW), which every program it starts (Python, the engine, curl, pip) shares, so none opens one -
+//! its output in mantissa-output.log.  The first time, the setup runs in this window: mantissa.py serves its page
+//! (tools/setup_web.py: the PC check, the questions as buttons, the downloads' progress) and names it in the note
+//! MANTISSA_APP_READY names, as the server does once it listens (serve/server.py, app_note); the window shows the page
+//! the note names: with no model loaded yet, the server's Models page, where the model and its engine settings are
+//! chosen and Load loads it.
 //!
-//! * Closing the window stops Mantissa: the server is asked to stop (POST /api/app/quit, with this start's
-//!   MANTISSA_APP_TOKEN) - the request in progress answers, the engine ends - and the app ends with it.  Closing the
-//!   console stops it too.
+//! * Closing the window stops Mantissa: the server (or the setup) is asked to stop (POST /api/app/quit, with this
+//!   start's MANTISSA_APP_TOKEN) - the request in progress answers, the engine ends - and the app ends with it.
+//! * Mantissa stops on its own with an error: the window says why, with the end of its output, Try again and the log.
+//! * 77: the setup failed and Try again was pressed on its page: it starts again.
 //! * Started again while it runs: its window comes to the front (tauri-plugin-single-instance).
 //! * The dashboard's update: the server ends for it, mantissa_app.py starts the installer (silent, once every program of
 //!   this folder has ended) and ends with 75; the window says so and closes, and the installer opens Mantissa.exe again.
-//! * 78: another Mantissa (START-MANTISSA.bat in a console) holds the folder: this one starts once it has ended.
+//! * 78: another Mantissa (START-MANTISSA.bat in a console, or one left running by a Mantissa.exe ended from Task
+//!   Manager before 2.0.0) holds the folder: this one starts once it has ended, and Close the other Mantissa ends it.
+//! * Mantissa runs in a job that ends with this app: Mantissa.exe ended from Task Manager ("End task") ends Mantissa,
+//!   its server and its engine too, instead of leaving them holding the folder and the GPU's memory.
 //! * Links to other sites open in the browser.
 //! * `Mantissa.exe --self-test <url>`: the window loads <url>, its storage is written and read, and the app ends with 0
 //!   (the release workflow's check that WebView2 shows Mantissa's page).
@@ -23,7 +30,8 @@
 //!
 //! Built in a checkout (packaging\windows\app\target\release), it runs the checkout's own START-MANTISSA.bat.
 //!
-//! The other arguments go to START-MANTISSA.bat (the Start menu's "Mantissa - set up again" is `Mantissa.exe --setup`).
+//! The other arguments go to START-MANTISSA.bat (`Mantissa.exe --setup` starts with the setup; in the window it is
+//! Settings > About > Set up again).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::io::{Read, Write};
@@ -37,26 +45,42 @@ use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 const WINDOW: &str = "main";
-const READY: &str = ".mantissa-app-ready.json"; // the server's note: {"url", "pid"} or {"state": "setup" | "restarting"}
+const READY: &str = ".mantissa-app-ready.json"; // the server's (or the setup's) note: {"url", "pid"}, {"state": ...}
+const OUTPUT: &str = "mantissa-output.log"; // what Mantissa prints (no console shows it); the one before: .prev.log
+const OUTPUT_PREV: &str = "mantissa-output.prev.log";
+const SETUP_LOG: &str = "mantissa-setup.log";
 const PLACE: &str = ".mantissa-window.json"; // the window's place and size, from the last time
 const UPDATE_EXIT: i64 = 75; // mantissa_app.py: the update's installer runs, Mantissa opens again after it
+const RETRY_EXIT: i64 = 77; // tools/setup_web.py: the setup failed, and Try again was pressed on its page
 const BUSY_EXIT: i64 = 78; // mantissa_app.py: another Mantissa holds this folder
-const QUIET_S: u64 = 6; // the server silent this long (not a restart): its console comes back, it says why
-const RESTART_LONGEST_S: u64 = 900; // a restart (a switch loads a model) silent longer than this: the console too
-const STOP_LONGEST_S: u64 = 200;
-const SLOW_S: u64 = 20; // no server yet after this long: the splash points at the console // a stop's longest wait (mantissa.py waits 150 s for the server): then ended
+const HOLDER: &str = ".mantissa-app.pid"; // mantissa_app.py: the process that holds the folder (mantissa-app.lock)
+const STOP_LONGEST_S: u64 = 200; // a stop's longest wait (mantissa.py waits 150 s for the server): then ended
+const SLOW_S: u64 = 8; // no page yet after this long: the splash shows the last line Mantissa printed
+const TAIL_LINES: usize = 18; // the lines of its output a failure shows
 
 #[derive(Default)]
 struct State {
     pid: u32,
     process: isize, // the backend's process handle (cmd.exe running START-MANTISSA.bat), 0 when none runs
-    console: isize, // its console window
-    shown: bool,    // the console brought back by this app (so it minimizes it again)
-    page: Option<Url>, // the server's page the window shows
-    status: (String, String, bool),
+    page: Option<Url>, // the page the window shows: the setup's, then the server's
+    status: Status,
     quitting: bool,
     again: bool, // started again while stopping: it starts once the stop is done
+    retry: bool, // Try again on the splash, after a failure
+    failure: Option<(String, String)>, // what the note said when Mantissa stopped (why, what to do)
     started: Option<Instant>,
+}
+
+/// The splash's lines (splash/splash.js): what happens, a detail, still (no spinner), the end of Mantissa's output and
+/// whether Try again shows (a failure).
+#[derive(Default, Clone)]
+struct Status {
+    line: String,
+    detail: String,
+    still: bool,
+    tail: String,
+    failed: bool,
+    busy: bool, // another Mantissa holds the folder: Close the other Mantissa shows
 }
 
 struct App {
@@ -224,12 +248,39 @@ fn splash(u: &Url) -> bool {
     matches!(u.scheme(), "tauri") || u.host_str() == Some("tauri.localhost")
 }
 
+/// The splash's buttons are links to /action/<what> on its own origin: done here, never loaded.
+fn action(u: &Url) -> bool {
+    if !splash(u) || !u.path().starts_with("/action/") {
+        return false;
+    }
+    let a = app();
+    match u.path() {
+        "/action/retry" => a.s.lock().unwrap().retry = true,
+        "/action/log" => {
+            let out = a.root.join(OUTPUT);
+            sys::open(&out.to_string_lossy());
+        }
+        "/action/setup-log" => sys::open(&a.root.join(SETUP_LOG).to_string_lossy()),
+        "/action/end-other" => {
+            if let Some(pid) = holder(&a.root) {
+                log(&format!("Close the other Mantissa: pid {pid} ended"));
+                sys::end_tree(pid);
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 fn local(u: &Url) -> bool {
     matches!(u.scheme(), "http" | "https") && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
 /// What the window may show: its own page, the server's (on this PC), blank pages; any other site opens in the browser.
 fn allowed(u: &Url) -> bool {
+    if action(u) {
+        return false;
+    }
     if splash(u) || local(u) || matches!(u.scheme(), "about" | "blob" | "data") {
         return true;
     }
@@ -245,21 +296,71 @@ fn outside(u: &Url) {
 
 /// The splash's lines (splash/splash.js), kept for when it shows again.
 fn status(h: &AppHandle, line: &str, detail: &str, still: bool) {
-    let st = (line.to_string(), detail.to_string(), still);
+    set_status(h, Status { line: line.into(), detail: detail.into(), still, ..Default::default() });
+}
+
+fn set_status(h: &AppHandle, st: Status) {
     app().s.lock().unwrap().status = st.clone();
     if let Some(w) = h.get_webview_window(WINDOW) {
         show_status(&w, &st);
     }
 }
 
-fn show_status(w: &WebviewWindow, st: &(String, String, bool)) {
+fn show_status(w: &WebviewWindow, st: &Status) {
     if w.url().map(|u| splash(&u)).unwrap_or(false) {
         let _ = w.eval(format!(
-            "window.mantissaStatus && window.mantissaStatus({}, {}, {})",
-            json!(st.0),
-            json!(st.1),
-            st.2
+            "window.mantissaStatus && window.mantissaStatus({}, {}, {}, {}, {}, {})",
+            json!(st.line),
+            json!(st.detail),
+            st.still,
+            json!(st.tail),
+            st.failed,
+            st.busy
         ));
+    }
+}
+
+/// The end of what Mantissa printed (mantissa-output.log): its last `n` lines that say something.
+fn output_tail(n: usize) -> String {
+    let Ok(mut f) = std::fs::File::open(app().root.join(OUTPUT)) else { return String::new() };
+    use std::io::{Seek, SeekFrom};
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = f.seek(SeekFrom::Start(len.saturating_sub(16 * 1024)));
+    let mut b = Vec::new();
+    let _ = f.read_to_end(&mut b);
+    let text = String::from_utf8_lossy(&b);
+    let lines: Vec<&str> = text
+        .split(['\n', '\r'])
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// Mantissa stopped with an error: the splash says why (the note's words, when it left some), with the end of its
+/// output, Try again and the log; the window stays until it is closed or Try again is pressed.
+fn show_failure(h: &AppHandle, rc: Option<i64>) {
+    let failure = app().s.lock().unwrap().failure.clone();
+    let (line, detail) = match failure {
+        Some((why, hint)) => ("Mantissa stopped".to_string(), cap(&[why, hint].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(". "))),
+        None => (
+            "Mantissa stopped".to_string(),
+            match rc {
+                Some(rc) => format!("It ended with exit code {rc} before its page could open. The end of what it printed is below."),
+                None => "It did not start. The end of what it printed is below.".to_string(),
+            },
+        ),
+    };
+    splash_again(h);
+    set_status(h, Status { line, detail, still: true, tail: output_tail(TAIL_LINES), failed: true, busy: false });
+    front(h);
+}
+
+fn cap(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
     }
 }
 
@@ -344,21 +445,27 @@ fn keep_place(w: &WebviewWindow) {
 
 // ------------------------------------------------------------------------------------------------ Mantissa itself
 
-/// START-MANTISSA.bat in a console of its own, minimized, until it ends - and what its end means.
+/// START-MANTISSA.bat with no window (its output in mantissa-output.log), until it ends - and what its end means.
 fn run_backend(h: AppHandle) {
     loop {
         let a = app();
         let bat = a.start.clone();
         let _ = std::fs::remove_file(a.root.join(READY));
+        let _ = std::fs::rename(a.root.join(OUTPUT), a.root.join(OUTPUT_PREV)); // (the last start's, for a report)
         status(&h, "Starting Mantissa…", "", false);
-        let spawned = sys::spawn(&bat, &a.args, &a.root, &[
+        let out = a.root.join(OUTPUT);
+        let spawned = sys::spawn(&bat, &a.args, &a.root, &out, &[
             ("MANTISSA_APP", "1".into()),
             ("MANTISSA_APP_TOKEN", a.token.clone()),
             ("MANTISSA_APP_READY", a.root.join(READY).to_string_lossy().into_owned()),
+            ("MANTISSA_APP_OUTPUT", out.to_string_lossy().into_owned()),
             ("MANTISSA_OPEN", "0".into()),
             // (an app: it opens, then the model is chosen on the Models page - mantissa_app.py says the same; a
             //  checkout's START-MANTISSA.bat runs mantissa.py without it)
             ("MANTISSA_START_UNLOADED", std::env::var("MANTISSA_START_UNLOADED").unwrap_or_else(|_| "1".into())),
+            // (its output goes to a file: as it comes, and in UTF-8 whatever the PC's code page)
+            ("PYTHONUNBUFFERED", "1".into()),
+            ("PYTHONIOENCODING", "utf-8".into()),
         ]);
         let (pid, process) = match spawned {
             Ok(x) => {
@@ -367,7 +474,13 @@ fn run_backend(h: AppHandle) {
             }
             Err(e) => {
                 log(&format!("could not start {}: {e}", bat.display()));
-                status(&h, "Mantissa did not start", &format!("{} could not be started: {e}. Install Mantissa again with Mantissa-Setup.exe.", bat.display()), true);
+                splash_again(&h);
+                set_status(&h, Status {
+                    line: "Mantissa did not start".into(),
+                    detail: format!("{} could not be started: {e}. Install Mantissa again with Mantissa-Setup.exe.", bat.display()),
+                    still: true,
+                    ..Default::default()
+                });
                 return;
             }
         };
@@ -375,28 +488,15 @@ fn run_backend(h: AppHandle) {
             let mut s = a.s.lock().unwrap();
             s.pid = pid;
             s.process = process;
-            s.console = 0;
-            s.shown = false;
+            s.failure = None;
+            s.retry = false;
             s.started = Some(Instant::now());
-        }
-        // its console window (to minimize it, and to bring it back when the server goes silent)
-        for _ in 0..50 {
-            if let Some(c) = sys::console_of(pid) {
-                log("its console found");
-                a.s.lock().unwrap().console = c;
-                break;
-            }
-            if !sys::running(process) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
         }
         let rc = sys::wait(process);
         log(&format!("ended with {rc}"));
         let (quitting, again) = {
             let mut s = a.s.lock().unwrap();
             s.process = 0;
-            s.console = 0;
             s.page = None;
             let r = (s.quitting, s.again);
             s.quitting = false;
@@ -416,6 +516,7 @@ fn run_backend(h: AppHandle) {
         }
         match rc {
             UPDATE_EXIT => {
+                sys::outlive(); // (the installer, if it could not leave the job, outlives this app)
                 splash_again(&h);
                 front(&h);
                 status(&h, "Updating Mantissa…", "The new version installs by itself and opens in a minute or two.", false);
@@ -425,16 +526,58 @@ fn run_backend(h: AppHandle) {
             }
             BUSY_EXIT => {
                 splash_again(&h);
-                status(&h, "Mantissa is already running in another window", "This one starts as soon as that one has ended (close its console).", false);
+                let other = holder(&a.root).is_some();
+                set_status(&h, Status {
+                    line: "Mantissa is already running".into(),
+                    detail: if other {
+                        "Another Mantissa runs from this folder, maybe with no window (one ended from Task Manager leaves it running). This one starts as soon as that one has ended, or close it here."
+                    } else {
+                        "This one starts as soon as the other one has ended."
+                    }
+                    .into(),
+                    busy: other,
+                    ..Default::default()
+                });
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
             }
-            _ => {
-                end(&h); // (the console closed, or Mantissa stopped: a failure was shown there, and waited for a key)
+            RETRY_EXIT => {
+                log("the setup starts again (Try again)");
+                splash_again(&h);
+                continue;
+            }
+            0 => {
+                end(&h); // (Mantissa stopped: a failure read and closed on the setup's page ends with 0 too)
                 return;
+            }
+            _ => {
+                // (no console shows what went wrong: the window does, until it is closed or Try again is pressed)
+                log("Mantissa stopped with an error: the window says why");
+                show_failure(&h, Some(rc));
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let mut s = a.s.lock().unwrap();
+                    if s.retry {
+                        s.retry = false;
+                        break;
+                    }
+                }
+                log("Try again");
+                splash_again(&h);
+                continue;
             }
         }
     }
+}
+
+/// The process that holds this folder (mantissa_app.py's note): its pid while it runs this folder's own Python
+/// (python\python.exe here), None otherwise - a pid the note names may since be another program's.
+fn holder(root: &Path) -> Option<u32> {
+    let pid: u32 = std::fs::read_to_string(root.join(HOLDER)).ok()?.trim().parse().ok()?;
+    let exe = sys::image(pid)?;
+    let own = std::fs::canonicalize(root).ok()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    exe.starts_with(&own).then_some(pid)
 }
 
 /// The app's end, Mantissa having ended.  Tauri's exit, and the process's own a moment later: the end asked from
@@ -478,28 +621,23 @@ fn stop() {
     sys::end_tree(pid);
 }
 
-/// The server's note, read every half second: its page shown when it listens (again, if its address changed); the setup's
-/// console in front; the console back when the server goes silent, minimized again when it answers.
+/// The note, read every half second: the page it names shown (the setup's, then the server's; again when its address
+/// changes); while there is none, what Mantissa does now on the splash; a failure it names, on the splash.
 fn watch(h: AppHandle) {
     let a = app();
-    let mut quiet_since: Option<Instant> = None;
-    let mut restarting_since: Option<Instant> = None;
-    let mut asked: Option<Instant> = None;
-    let mut setup_shown = false;
-    let mut slow_said = false;
-    let mut failed_shown = false;
+    let mut setup_said = false;
+    let mut failed_seen = false;
+    let mut said = String::new();
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let (process, console, page, quitting, started) = {
+        let (process, page, quitting, started) = {
             let s = a.s.lock().unwrap();
-            (s.process, s.console, s.page.clone(), s.quitting, s.started)
+            (s.process, s.page.clone(), s.quitting, s.started)
         };
         if process == 0 || quitting {
-            quiet_since = None;
-            restarting_since = None;
-            setup_shown = false;
-            slow_said = false;
-            failed_shown = false;
+            setup_said = false;
+            failed_seen = false;
+            said.clear();
             continue;
         }
         let note: Value = std::fs::read_to_string(a.root.join(READY))
@@ -508,86 +646,48 @@ fn watch(h: AppHandle) {
             .unwrap_or(Value::Null);
         let url = note.get("url").and_then(Value::as_str).and_then(|u| Url::parse(u).ok()).filter(local);
         let state = note.get("state").and_then(Value::as_str).unwrap_or("");
-        if state == "setup" && !setup_shown && console != 0 {
-            log("the setup runs in the console");
-            setup_shown = true;
-            sys::show(console, true);
-            status(&h, "Setting Mantissa up", "In its console window: the PC check, the context, the model.", false);
-        }
-        // (no server yet after a while - the engine compiled again after an update, a model checked: its console says)
-        if page.is_none() && url.is_none() && !setup_shown && !slow_said
-            && started.map(|t| t.elapsed() > Duration::from_secs(SLOW_S)).unwrap_or(false)
-        {
-            slow_said = true;
-            status(&h, "Starting Mantissa…", "Taking a while: its console, in the taskbar, shows what it is doing.", false);
-        }
-        // (mantissa.py stopped before a server came - a model's file missing, a failed check: setup.fail says so)
-        if state == "failed" && !failed_shown {
-            failed_shown = true;
-            let why = note.get("why").and_then(Value::as_str).unwrap_or("");
-            let hint = note.get("hint").and_then(Value::as_str).unwrap_or("");
-            log(&format!("Mantissa stopped: {why}"));
-            splash_again(&h);
-            status(&h, "Mantissa stopped", &format!("{why}. {hint}. Its console, in front now, says more; close it to end."), true);
-            sys::show(console, true);
-            quiet_since = None;
+        // (mantissa.py stopped before a page came - a model's file missing, a failed check: setup.fail says why; the
+        //  splash shows it once the process has ended, with the end of its output)
+        if state == "failed" {
+            if !failed_seen {
+                failed_seen = true;
+                let why = note.get("why").and_then(Value::as_str).unwrap_or("").to_string();
+                let hint = note.get("hint").and_then(Value::as_str).unwrap_or("").to_string();
+                log(&format!("Mantissa stopped: {why}"));
+                a.s.lock().unwrap().failure = Some((why, hint));
+                status(&h, "Mantissa is stopping…", "", false);
+            }
             continue;
         }
-        if state != "failed" {
-            failed_shown = false;
+        failed_seen = false;
+        if state == "setup" && url.is_none() && !setup_said {
+            setup_said = true;
+            status(&h, "Setting Mantissa up…", "Checking this PC.", false);
         }
-        restarting_since = if state == "restarting" { restarting_since.or(Some(Instant::now())) } else { None };
         if let Some(u) = url {
-            let same = page.as_ref().map(|p| p.origin() == u.origin()).unwrap_or(false);
+            let same = page.as_ref().map(|p| p == &u || (p.origin() == u.origin() && state != "setup")).unwrap_or(false);
             if !same {
                 if let Some(w) = h.get_webview_window(WINDOW) {
-                    log(&format!("the server listens: {u}"));
+                    log(&format!("{}: {}", if state == "setup" { "the setup's page" } else { "the server listens" }, u.as_str().split('?').next().unwrap_or("")));
                     if w.navigate(u.clone()).is_ok() {
-                        let mut s = a.s.lock().unwrap();
-                        s.page = Some(u.clone());
-                        if setup_shown || s.shown {
-                            s.shown = false;
-                            drop(s);
-                            sys::show(console, false);
-                            front(&h);
-                        } else if console != 0 {
-                            drop(s);
-                            sys::show(console, false); // (minimized already; started by hand it may not be)
+                        a.s.lock().unwrap().page = Some(u.clone());
+                        if page.is_some() {
+                            front(&h); // (the setup is done: the chat comes to the front, ready)
                         }
-                        setup_shown = false;
                     }
                 }
-                quiet_since = None;
-                continue;
-            }
-        }
-        // the page shows the server's: is it still there?
-        let Some(p) = page else { continue };
-        if asked.map(|t| t.elapsed() < Duration::from_secs(2)).unwrap_or(false) {
-            continue;
-        }
-        asked = Some(Instant::now());
-        if http(&p, "GET", "/health", None) == Some(200) {
-            quiet_since = None;
-            let mut s = a.s.lock().unwrap();
-            if s.shown {
-                s.shown = false;
-                drop(s);
-                sys::show(console, false);
             }
             continue;
         }
-        let since = *quiet_since.get_or_insert_with(Instant::now);
-        let long = match restarting_since {
-            Some(r) => r.elapsed() > Duration::from_secs(RESTART_LONGEST_S),
-            None => since.elapsed() > Duration::from_secs(QUIET_S),
-        };
-        let mut s = a.s.lock().unwrap();
-        if long && !s.shown && console != 0 {
-            log("the server does not answer: its console shown");
-            s.shown = true;
-            drop(s);
-            sys::show(console, true);
+        // no page yet, a while after the start (an update's first start, a model checked): the last line it printed
+        if page.is_none() && started.map(|t| t.elapsed() > Duration::from_secs(SLOW_S)).unwrap_or(false) {
+            let last = output_tail(1);
+            let last: String = last.chars().take(160).collect();
+            if !last.is_empty() && last != said {
+                said = last.clone();
+                let line = if setup_said { "Setting Mantissa up…" } else { "Starting Mantissa…" };
+                status(&h, line, &last, false);
+            }
         }
     }
 }
@@ -673,17 +773,18 @@ mod sys {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::CommandExt;
     use std::path::Path;
-    use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
-    use windows::Win32::System::Console::{AttachConsole, FreeConsole, GetConsoleWindow};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
     use windows::Win32::System::Threading::{
-        CreateProcessW, GetExitCodeProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, INFINITE,
-        PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
+        GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
@@ -697,51 +798,92 @@ mod sys {
         }
     }
 
-    /// `cmd.exe /d /c ""<bat>" args"` in a new console, minimized and not activated: (pid, process handle).
-    pub fn spawn(bat: &Path, args: &[String], cwd: &Path, env: &[(&str, String)]) -> Result<(u32, isize), String> {
+    /// The job Mantissa runs in (this app's only, its handle held until the app ends): when the app ends - closed, or
+    /// ended from Task Manager - Windows ends every process in it (KILL_ON_JOB_CLOSE).  BREAKAWAY_OK: the update's
+    /// installer leaves it (mantissa_app.py starts it with CREATE_BREAKAWAY_FROM_JOB).  None when Windows refuses one.
+    fn job() -> Option<HANDLE> {
+        static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let raw = (*JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+            if set_limits(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.0 | JOB_OBJECT_LIMIT_BREAKAWAY_OK.0) {
+                Some(job.0 as usize)
+            } else {
+                let _ = CloseHandle(job);
+                None
+            }
+        }))?;
+        Some(HANDLE(raw as *mut std::ffi::c_void))
+    }
+
+    unsafe fn set_limits(job: HANDLE, flags: u32) -> bool {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags.0 = flags;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .is_ok()
+    }
+
+    /// What runs in the job outlives this app from now on (the update: the installer, should it still be in the job).
+    pub fn outlive() {
+        if let Some(job) = job() {
+            unsafe {
+                let _ = set_limits(job, JOB_OBJECT_LIMIT_BREAKAWAY_OK.0);
+            }
+        }
+    }
+
+    /// The program a process runs (its full path), None when it is gone or not readable.
+    pub fn image(pid: u32) -> Option<std::path::PathBuf> {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = vec![0u16; 1024];
+            let mut n = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+            let mut code = 0u32;
+            let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == 259; // (STILL_ACTIVE)
+            let _ = CloseHandle(h);
+            (ok && alive).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])))
+        }
+    }
+
+    /// `cmd.exe /d /c ""<bat>" args"` with no window (CREATE_NO_WINDOW: a console nobody sees, which the programs it
+    /// starts share, so none of them opens one), its output into `out` and nothing to read: (pid, process handle).
+    pub fn spawn(bat: &Path, args: &[String], cwd: &Path, out: &Path, env: &[(&str, String)]) -> Result<(u32, isize), String> {
+        use std::os::windows::io::IntoRawHandle;
         if !bat.is_file() {
             return Err("it is missing".into());
         }
-        for (k, v) in env {
-            // (inherited by the child: this process reads none of them)
-            std::env::set_var(k, v);
-        }
         let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
-        let mut line = format!("\"{}\" /d /c \"\"{}\"", comspec, bat.display());
+        let mut line = format!("/d /c \"\"{}\"", bat.display());
         for a in args {
             line.push_str(&format!(" \"{a}\""));
         }
         line.push('"');
-        let mut cmd: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
-        let dir = wide(cwd.as_os_str());
-        let si = STARTUPINFOW {
-            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-            dwFlags: STARTF_USESHOWWINDOW,
-            wShowWindow: SW_SHOWMINNOACTIVE.0 as u16,
-            ..Default::default()
-        };
-        let mut pi = PROCESS_INFORMATION::default();
-        unsafe {
-            CreateProcessW(
-                PCWSTR::null(),
-                Some(PWSTR(cmd.as_mut_ptr())),
-                None,
-                None,
-                false,
-                CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
-                None,
-                PCWSTR(dir.as_ptr()),
-                &si,
-                &mut pi,
-            )
-            .map_err(|e| e.message().to_string())?;
-            let _ = CloseHandle(pi.hThread);
+        let log = std::fs::File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
+        let err = log.try_clone().map_err(|e| e.to_string())?;
+        let mut c = std::process::Command::new(comspec);
+        c.raw_arg(line)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(log)
+            .stderr(err)
+            .creation_flags(CREATE_NO_WINDOW.0);
+        for (k, v) in env {
+            c.env(k, v);
         }
-        Ok((pi.dwProcessId, pi.hProcess.0 as isize))
-    }
-
-    pub fn running(process: isize) -> bool {
-        unsafe { WaitForSingleObject(HANDLE(process as *mut _), 0) != WAIT_OBJECT_0 }
+        let child = c.spawn().map_err(|e| e.to_string())?;
+        // (in the job before cmd.exe has read its script: what it starts - Python, the server, the engine - is in it too)
+        use std::os::windows::io::AsRawHandle;
+        let in_job = job().map(|j| unsafe { AssignProcessToJobObject(j, HANDLE(child.as_raw_handle())).is_ok() }).unwrap_or(false);
+        if !in_job {
+            super::log("not in the app's job: Mantissa.exe ended from Task Manager would leave Mantissa running");
+        }
+        let pid = child.id();
+        Ok((pid, child.into_raw_handle() as isize))
     }
 
     /// Its exit code once it has ended (the handle closed).
@@ -754,33 +896,6 @@ mod sys {
             let _ = CloseHandle(h);
         }
         code as i64
-    }
-
-    /// The console window of process `pid` (attached to for a moment).
-    pub fn console_of(pid: u32) -> Option<isize> {
-        unsafe {
-            let _ = FreeConsole();
-            AttachConsole(pid).ok()?;
-            let w = GetConsoleWindow();
-            let _ = FreeConsole();
-            (!w.0.is_null()).then_some(w.0 as isize)
-        }
-    }
-
-    /// The console in front (`front`), or minimized.
-    pub fn show(console: isize, front: bool) {
-        let w = HWND(console as *mut _);
-        unsafe {
-            if console == 0 || !IsWindow(Some(w)).as_bool() {
-                return;
-            }
-            if front {
-                let _ = ShowWindow(w, SW_RESTORE);
-                let _ = SetForegroundWindow(w);
-            } else {
-                let _ = ShowWindow(w, SW_SHOWMINNOACTIVE);
-            }
-        }
     }
 
     /// Mantissa ended at once, with everything it started (the engine too).
@@ -806,19 +921,16 @@ mod sys {
 mod sys {
     use std::path::Path;
     pub fn app_id() {}
-    pub fn spawn(_bat: &Path, _args: &[String], _cwd: &Path, _env: &[(&str, String)]) -> Result<(u32, isize), String> {
+    pub fn spawn(_bat: &Path, _args: &[String], _cwd: &Path, _out: &Path, _env: &[(&str, String)]) -> Result<(u32, isize), String> {
         Err("Mantissa.exe runs on Windows".into())
-    }
-    pub fn running(_process: isize) -> bool {
-        false
     }
     pub fn wait(_process: isize) -> i64 {
         1
     }
-    pub fn console_of(_pid: u32) -> Option<isize> {
-        None
-    }
-    pub fn show(_console: isize, _front: bool) {}
     pub fn end_tree(_pid: u32) {}
     pub fn open(_url: &str) {}
+    pub fn outlive() {}
+    pub fn image(_pid: u32) -> Option<std::path::PathBuf> {
+        None
+    }
 }

@@ -47,6 +47,26 @@
 
 namespace strata::core {
 
+// MANTISSA_PCIE_MIN_MISS=n: a verify window's layer sends a PCIe share only with n or more misses (default 4, as
+// Basalt's batch windows; 0 or 1: every layer, as before)
+static int pcie_min_miss() {
+    static const int n = [] {
+        const char* v = std::getenv("MANTISSA_PCIE_MIN_MISS");
+        return v != nullptr && *v != '\0' ? std::max(0, std::atoi(v)) : 4;
+    }();
+    return n;
+}
+
+// MANTISSA_PCIE_BY_ROWS=0: a verify window's PCIe share is its last misses in routing order (before 2.0.1), not the
+// ones with the most rows
+static bool pcie_by_rows() {
+    static const bool on = [] {
+        const char* v = std::getenv("MANTISSA_PCIE_BY_ROWS");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return on;
+}
+
 namespace detail {
 
 int pick_reads_at_once(const std::vector<int>& counts, const std::vector<double>& mbps, double tol) {
@@ -925,7 +945,31 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         }
         const bool pcie_ok = d.pcie_num > 0 && d.src->device_alias(d.layers, 0) != nullptr;
-        const int m = pcie_ok ? (nmiss * d.pcie_num) >> 8 : 0;
+        // as Basalt's batch windows: only a layer with pcie_min_miss() or more misses sends a share over PCIe (a
+        // layer with fewer leaves the CPU little to save, and the card waits for the copies all the same)
+        const int m = pcie_ok && nmiss >= pcie_min_miss() ? (nmiss * d.pcie_num) >> 8 : 0;
+        // which misses cross: by default the m with the most rows in the window (after Basalt's bus_by_rows, MIT): their
+        // weights cross once and the card computes all their rows, where the pool's time a missed expert hardly depends
+        // on its rows.  MANTISSA_PCIE_BY_ROWS=0: the last m in routing order, as before.
+        uint8_t by_rows[128] = {};
+        const bool rows_first = m > 0 && pcie_by_rows();
+        if (rows_first) {
+            int cand[128], rows[128], nc = 0;
+            for (int q = 0; q < nd; ++q) {
+                const int64_t i0 = distinct[q];
+                const int32_t e = ids[i0];
+                if (e < 0 || e >= d.n_expert || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
+                if (d.src->blob(d.layers, e) == nullptr || !d.src->pinned(d.layers, e)) continue;
+                int c = 0;
+                for (int64_t i = i0; i < n; ++i) c += first_of[i] == i0;
+                cand[nc] = q;
+                rows[nc++] = c;
+            }
+            int order[128];
+            for (int j = 0; j < nc; ++j) order[j] = j;
+            std::stable_sort(order, order + nc, [&](int a, int b) { return rows[a] > rows[b]; });
+            for (int j = 0; j < nc && j < m; ++j) by_rows[cand[order[j]]] = 1;
+        }
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
@@ -942,7 +986,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
                 } else {
-                    if (miss_rank >= nmiss - m && fetches < P.staging_cap && fetches < 64) {
+                    if ((rows_first ? by_rows[q] != 0 : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->blob(d.layers, e);
                         if (src != nullptr && d.src->pinned(d.layers, e)) {
                             kd = 1;

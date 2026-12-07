@@ -81,11 +81,15 @@ public:
     void plan(const double* const* q, const int* len, const int* cap, int n, int max_rows, int fixed_rows,
               double fixed_tokens, int* rows) const;
     /// After a round or step of the cost-aware window: its rows in all and its time (the drafting included).
-    void observe_cost(int rows, double ms);
+    /// `cold`: the round captured its window's graph (the first of its size): counted as a round, its time not a cost.
+    void observe_cost(int rows, double ms, bool cold = false);
     /// After a block drafter's window: its drafts' confidences, how many were verified, how many held.
     void observe_drafts(const float* conf, int offered, int accepted);
     /// The measured cost of every size, by band: "ctx<8K: 1:41.8(12) 2:44.0(30) ..." (the log's line; empty: none).
     std::string cost_text() const;
+    /// MANTISSA_WINDOW_TRACE's line for one window: each size's cost as the window sees it ("c" row_ms, "*" not yet
+    /// measured, "s" stale), the drafts' chain q and the tokens a millisecond each size would give.
+    std::string trace_text(const double* q, int n) const;
 
 private:
     static int bucket(int match);
@@ -93,7 +97,8 @@ private:
     double row_ms(int rows) const;     // the cost-aware window's cost of a size (never above a larger fresh one's)
     double sample_cap(int rows) const; // a round time counts as this at most (twice what the size is known to cost)
     bool stale(int rows) const;        // measured, but not for kStale rounds
-    bool unsure(int rows) const;       // fewer than kProbes rounds, or stale
+    bool due(int rows) const;          // measured, but not for kRecheck rounds: tried again, its next round replacing it
+    bool unsure(int rows) const;       // fewer than kProbes rounds, or due
 
     static constexpr int kOddsPos = 8, kOddsBins = 10;   // accept_rate's table: draft position x confidence tenth
 
@@ -103,6 +108,11 @@ private:
     double rounds_ = 0;                                    // observe_cost() calls so far
     std::array<std::array<double, kMaxT + 1>, kBands> cost_{}, cost_n_{};   // round ms by band and window size
     std::array<std::array<double, kMaxT + 1>, kBands> last_{};              // the round each size was last measured
+    std::array<std::array<bool, kMaxT + 1>, kBands> seeded_{};              // a figure copied from another band
+    static constexpr int kRing = 8;                                         // the robust figure's last rounds
+    std::array<std::array<std::array<double, kRing>, kMaxT + 1>, kBands> ring_{};
+    std::array<std::array<int, kMaxT + 1>, kBands> ring_n_{};               // rounds in it (at most kRing)
+    std::array<std::array<int, kMaxT + 1>, kBands> ring_at_{};              // where the next one goes
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kBuckets> win_{};                   // lookup windows, decayed (trust())

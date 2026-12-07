@@ -65,17 +65,16 @@ Type: filesandordirs; Name: "{app}\docs"
 Type: filesandordirs; Name: "{app}\third_party"
 Type: filesandordirs; Name: "{app}\build"
 Type: filesandordirs; Name: "{app}\build-vision"
+; the Start menu folder of the releases before 2.0.0 (Mantissa, set up again, check this PC, speed test, folder, uninstall)
+Type: filesandordirs; Name: "{autoprograms}\Mantissa"
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 
 [Icons]
-Name: "{group}\Mantissa"; Filename: "{app}\Mantissa.exe"; WorkingDir: "{app}"; Comment: "Start Mantissa: its window, then the model you choose"; AppUserModelID: "Rccrd12.Mantissa"
-Name: "{group}\Mantissa - set up again"; Filename: "{app}\Mantissa.exe"; Parameters: "--setup"; WorkingDir: "{app}"; Comment: "Another context length or model, or the setup again"
-Name: "{group}\Mantissa - check this PC"; Filename: "{cmd}"; Parameters: "/k ""{app}\START-MANTISSA.bat"" --check"; WorkingDir: "{app}"; IconFilename: "{app}\mantissa.ico"
-Name: "{group}\Mantissa - speed test"; Filename: "{cmd}"; Parameters: "/k ""{app}\START-MANTISSA.bat"" --bench"; WorkingDir: "{app}"; IconFilename: "{app}\mantissa.ico"; Comment: "A standard speed test of the installed model (a few minutes); writes mantissa-bench.txt"
-Name: "{group}\Mantissa folder"; Filename: "{app}"
-Name: "{group}\Uninstall Mantissa"; Filename: "{uninstallexe}"
+; one entry in the Start menu, Mantissa: setting up again and its folder are in its window (Settings > About), the
+; uninstall in Windows' Settings > Apps
+Name: "{autoprograms}\Mantissa"; Filename: "{app}\Mantissa.exe"; WorkingDir: "{app}"; Comment: "Start Mantissa: its window, then the model you choose"; AppUserModelID: "Rccrd12.Mantissa"
 Name: "{userdesktop}\Mantissa"; Filename: "{app}\Mantissa.exe"; WorkingDir: "{app}"; AppUserModelID: "Rccrd12.Mantissa"; Tasks: desktopicon
 
 [Run]
@@ -90,6 +89,7 @@ Type: files; Name: "{app}\run-mantissa-*.bat"
 Type: files; Name: "{app}\mantissa-app.lock"
 Type: files; Name: "{app}\.mantissa-*.json"
 Type: files; Name: "{app}\.mantissa-*.tmp"
+Type: files; Name: "{app}\*.experts-learned.bin"
 ; Mantissa.exe's window: the page's storage (its settings, the chats) and WebView2's cache
 Type: filesandordirs; Name: "{localappdata}\com.rccrd12.mantissa"
 Type: filesandordirs; Name: "{app}\__pycache__"
@@ -122,7 +122,15 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  App: String;
 begin
+  // what Mantissa wrote in its folder besides the names [UninstallDelete] lists (the experts it learned, a bench's or
+  // another version's files): the folder goes whole, so a new install starts from the setup.  Only a folder named
+  // Mantissa (the default {localappdata}\Programs\Mantissa), never a folder of the user's own chosen as the target.
+  App := ExpandConstant('{app}');
+  if (CurUninstallStep = usPostUninstall) and DirExists(App) and (CompareText(ExtractFileName(App), 'Mantissa') = 0) then
+    DelTree(App, True, True, True);
   if (CurUninstallStep = usPostUninstall) and DirExists(ModelsDir()) and (not UninstallSilent()) then
     if MsgBox('Also delete the models Mantissa downloaded?' + #13#10#13#10 + ModelsDir() + #13#10#13#10 +
               'They take tens of GB. Keep them if you will install Mantissa again: it finds them there.',

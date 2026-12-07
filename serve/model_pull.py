@@ -19,6 +19,13 @@ import mantissa_quants as Q  # noqa: E402  (tools/) the quants the setup offers
 from serve import models  # noqa: E402
 # the setup's progress line: "12.3 / 96.5 GB (13%) · 40 MB/s · 4 files at once"
 PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB/s)?")
+# what the setup does after the bytes are in, as its output says it: its phases ("phase" in Pull.snapshot) - a file's
+# sha256 read ("checking <file>: 3.2 / 20.5 GB"), a file copied from elsewhere on the PC ("copying <file>: ..."), the
+# pack and the MTP drafter built (tools/iq_pack.py's and tools/mtp_from_gguf.py's "[12/40] ..." lines), the speed
+# measured on this PC; anything after a phase ended: "finish"
+DOWNLOADING = re.compile(r"^Downloading .+ \.\.\.$")          # (offer_download: a download begins - the model, the vision tower...)
+COUNT = re.compile(r"^\[(\d+)/(\d+)\] (.*)")
+PACK_START, DRAFTER_START, MEASURE_START = "Building the pack", "The MTP drafter from", "Measuring the speed"
 
 
 # The files the setup offers: (catalog id - the setup's --model id, family, the setup's key, who made them).  The
@@ -27,6 +34,12 @@ PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB
 # (mantissa_quants.QWEN4_QUANTS; the catalog id is the key)
 OTHER = tuple((key, "qwen", key, Q.qwen4_maker(key)) for key in Q.QWEN4_QUANTS)
 QWEN_MIN_CC = 70                                     # (mantissa.MIN_CC: V100 on)
+# Inkling 2 Mini (unsloth's UD-Q4_K_XL): a model of its own on the Models page, offered where its engine is
+# (build/mantissa-ik2: Mantissa for Windows) and a GPU it was compiled for (mantissa.INKLING_MIN_CC: sm_80 on)
+INKLING = ("inkling-2-mini", "ik2", "UD-Q4_K_XL", "unsloth")
+INKLING_MIN_CC = 80
+INKLING_GB = 17.6                                    # (mantissa.INKLING_GB)
+IK2_EXE = ROOT / "build" / ("mantissa-ik2.exe" if os.name == "nt" else "mantissa-ik2")
 
 
 def _offered(fam: str, key: str, ccs: list) -> bool:
@@ -53,25 +66,40 @@ def _nvidia_ccs() -> list:
     return found
 
 
-def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_sizes: dict | None = None) -> list:
+def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_sizes: dict | None = None,
+            setting_up: str | None = None) -> list:
     """The models the setup can download: [{"id" (the setup's --model id), "family", "name" (as users see it), "group"
     ("other": the files the setup offers, by their makers), "by", "note", "installed" (a config here runs it),
     "size_gb" (None when the setup tells it at its start)}].  cfg: the running model's config; ccs: the NVIDIA GPUs'
-    compute capabilities (None: read)."""
+    compute capabilities (None: read); setting_up: the id the download running sets up (not installed until it ends)."""
     have = set()
     for p in models.config_paths(root):
         c = models.read(p)
         if isinstance(c.get("installer"), dict):
             have.add((Q.family_of(c), str(Q.config_key(c))))
+    # (another Qwen4 quant downloaded and its pack built: installed too - the Qwen4 config switches to it)
+    have |= {("qwen", q["id"]) for q in models.downloaded_quants(root) if q["ready"] and q["id"] != setting_up}
     ccs = _nvidia_ccs() if ccs is None else ccs
     extra = other_sizes if other_sizes is not None else _other_sizes()
-    return [{"id": ident, "family": fam, "name": Q.shown(fam, key),
-             "quant": Q.tier(fam, key) or Q.OTHERS.get((fam, key)) or key, "group": "other", "by": by, "note": "",
-             "installed": (fam, key) in have, "size_gb": extra.get(ident)}
-            for ident, fam, key, by in OTHER if _offered(fam, key, ccs)]
+    out = [{"id": ident, "family": fam, "name": Q.shown(fam, key),
+            "quant": Q.tier(fam, key) or Q.OTHERS.get((fam, key)) or key, "group": "other", "by": by, "note": "",
+            "installed": (fam, key) in have, "size_gb": extra.get(ident)}
+           for ident, fam, key, by in OTHER if _offered(fam, key, ccs)]
+    if inkling_offered(ccs):
+        ident, fam, key, by = INKLING
+        out.append({"id": ident, "family": fam, "model": ident, "name": "Inkling 2 Mini", "quant": f"{by} {key}",
+                    "group": "model", "by": by, "note": "", "installed": (fam, key) in have, "size_gb": INKLING_GB})
+    return out
+
+
+def inkling_offered(ccs: list) -> bool:
+    """Whether the setup can set Inkling 2 Mini up here: its engine is there and a GPU it runs on (mantissa.py's
+    inkling_gpu: sm_80 on; no GPU readable: not offered, its setup would stop at the PC check)."""
+    return IK2_EXE.is_file() and bool(ccs) and max(ccs) >= INKLING_MIN_CC
 
 
 _other_gb: dict = {}
+_other_bytes: dict = {}                                # (the same, in bytes: a download's whole, Pull's total)
 
 
 def _other_sizes() -> dict:
@@ -89,35 +117,67 @@ def _other_sizes() -> dict:
             vision = mantissa.qwen_vision_model(key)
             gb = mantissa.qwen_entry(key)["download_gb"] + (vision["download_gb"] if vision else 0)
             _other_gb[ident] = round(float(gb), 1)
+            _other_bytes[ident] = int(round(float(gb) * 1e9))
         except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: no size shown
             continue
     return _other_gb
 
 
-def setup_command(model_id: str, cfg: dict | None) -> list:
-    """The setup run that downloads `model_id` the way this install was set up (its models folder)."""
+def setup_command(model_id: str, cfg: dict | None, keep_config: bool = False) -> list:
+    """The setup run that downloads `model_id` the way this install was set up (its models folder).  keep_config:
+    another Qwen4 quant where a Qwen4 config is set up already - the files and their pack only, the config (maybe the
+    one running) left as it is: the page's Switch points it at them (models.quant_config)."""
     inst = (cfg or {}).get("installer") or {}
     cmd = [sys.executable, str(ROOT / "mantissa.py"), "--setup", "--model", model_id, "--download-model", "--yes",
-           "--plain", "--no-start"]
+           "--plain", "--no-start"] + (["--keep-config"] if keep_config else [])
     if inst.get("models_dir"):
         cmd += ["--models-dir", str(inst["models_dir"])]
     return cmd
 
 
+def end_tree(proc) -> None:
+    """End a process and everything it started (the setup's downloads: terminate() alone left its curls writing)."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                           timeout=30)
+        else:
+            import signal
+            os.killpg(proc.pid, signal.SIGTERM)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.terminate()                               # (already gone: nothing happens)
+    except OSError:
+        pass
+
+
 class Pull:
     """One download: its child process, the last progress and the last lines of the setup's output."""
 
-    def __init__(self, model_id: str, command: list, cwd: Path = ROOT):
+    def __init__(self, model_id: str, command: list, cwd: Path = ROOT, on_success=None, expected: int = 0):
         self.id = model_id
         self.started = time.time()
         self.state = "starting"                        # starting, downloading, success, error, cancelled
+        # what "downloading" is doing: "download" (bytes coming in), then the setup's work on them - "check" (the
+        # sha256 read), "copy", "prepare" (the pack and the MTP drafter), "measure" (the speed on this PC), "finish"
+        self.phase = None
+        self.phase_frac = None                         # (the share of the phase done, when the setup says it)
+        self.expected = int(expected or 0)             # (bytes the whole download takes: the catalog's size)
+        self.before = 0                                # (bytes of the downloads before this one: the vision tower after the model)
+        self.seg_have = self.seg_total = 0             # (the download running now, as the setup counts it)
         self.completed = self.total = 0
         self.speed = None
         self.error = None
         self.log: list = []
+        self.on_success = on_success                   # (called once the setup ended well)
         self._lock = threading.Lock()
+        # (a group of its own: Cancel ends the setup and the downloads it runs - curl, several at once - together)
+        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)} \
+            if os.name == "nt" else {"start_new_session": True}
         self.proc = subprocess.Popen(command, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUNBUFFERED": "1"})
+                                     stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUNBUFFERED": "1"}, **group)
         threading.Thread(target=self._read, daemon=True).start()
 
     def _line(self, text: str):
@@ -126,12 +186,46 @@ class Pull:
             return
         m = PROGRESS.search(text)
         with self._lock:
-            if m:
-                self.state = "downloading"
-                self.completed, self.total = int(float(m.group(1)) * 1e9), int(float(m.group(2)) * 1e9)
+            if self.state == "cancelled":
+                return
+            if m and not text.startswith(("checking ", "copying ")):
+                self.state, self.phase, self.phase_frac = "downloading", "download", None
+                self.seg_have, self.seg_total = int(float(m.group(1)) * 1e9), int(float(m.group(2)) * 1e9)
+                self.completed = self.before + self.seg_have
+                self.total = max(self.expected, self.before + self.seg_total)
                 self.speed = float(m.group(4)) * 1e6 if m.group(4) else None
-            else:
-                self.log = (self.log + [text])[-40:]
+                return
+            if m:                                      # (a file's sha256 read, or a file copied: a phase of its own)
+                self.state, self.phase = "downloading", "check" if text.startswith("checking ") else "copy"
+                self.phase_frac = min(1.0, float(m.group(1)) / max(1e-9, float(m.group(2))))
+                self.speed = None
+                return
+            self.log = (self.log + [text])[-40:]
+            c = COUNT.match(text)
+            if DOWNLOADING.match(text):                # (another download after one: the totals carry on from it)
+                if self.seg_total:
+                    self.before += self.seg_total
+                self.seg_have = self.seg_total = 0
+                self._phase("download", None)
+            elif text.startswith(PACK_START):
+                self._phase("prepare", 0.0)
+            elif text.startswith(DRAFTER_START):
+                self._phase("prepare", 0.5)
+            elif text.startswith(MEASURE_START):
+                self._phase("measure", None)
+            elif c and self.phase == "prepare":        # (the pack: the first half; the drafter: the second)
+                share = int(c.group(1)) / max(1, int(c.group(2)))
+                self._phase("prepare", (0.5 if "drafter" in c.group(3) else 0.0) + share / 2)
+            elif self.phase in ("download", "check", "copy", "prepare") and self._phase_done():
+                self._phase("finish", None)            # (a phase ended, what comes next not told yet)
+
+    def _phase(self, phase: str, frac):
+        self.state, self.phase, self.phase_frac, self.speed = "downloading", phase, frac, None
+
+    def _phase_done(self) -> bool:
+        if self.phase == "download":
+            return self.seg_total > 0 and self.seg_have >= self.seg_total
+        return self.phase_frac is not None and self.phase_frac >= 1.0
 
     def _read(self):
         buf = b""
@@ -151,6 +245,11 @@ class Pull:
                 return
             if rc == 0:
                 self.state = "success"
+                if self.on_success is not None:
+                    try:
+                        self.on_success()
+                    except OSError:
+                        pass
             else:
                 self.state = "error"
                 self.error = next((ln for ln in reversed(self.log) if ln.strip()), f"the setup stopped (code {rc})")
@@ -160,13 +259,15 @@ class Pull:
             if self.state in ("success", "error", "cancelled"):
                 return
             self.state = "cancelled"
-        self.proc.terminate()
+        end_tree(self.proc)
 
     def snapshot(self) -> dict:
         with self._lock:
             pct = int(100 * self.completed / self.total) if self.total else None
             return {"model": self.id, "state": self.state, "completed": self.completed, "total": self.total,
                     "percent": pct, "bytes_per_s": self.speed, "error": self.error, "started": self.started,
+                    "phase": self.phase,
+                    "phase_percent": None if self.phase_frac is None else int(100 * self.phase_frac),
                     "message": self.log[-1] if self.log else "", "log": list(self.log[-12:])}
 
     def active(self) -> bool:
@@ -191,7 +292,24 @@ class Puller:
         with self._lock:
             if self.current is not None and self.current.active():
                 raise ValueError(f"{self.current.id} is downloading; wait for it or cancel it")
-            self.current = Pull(ident, (self.command or setup_command)(ident, cfg))
+            fam = next(c["family"] for c in catalog(self.root, cfg, other_sizes={}) if c["id"] == ident)
+            configs = models.config_paths(self.root)
+            keep = fam == "qwen" and any(models.family(models.read(p)) == "qwen" for p in configs)
+            # the model used last stays the one a start picks (the setup's new config would be the newest file)
+            newest = max(configs, key=lambda p: p.stat().st_mtime, default=None)
+            stamp = newest.stat().st_mtime if newest is not None else None
+
+            def keep_order():
+                if newest is not None and newest.is_file():
+                    os.utime(newest, (time.time(), max(time.time(), stamp)))
+            fn = self.command or setup_command
+            import inspect
+            cmd = fn(ident, cfg, keep_config=keep) if "keep_config" in inspect.signature(fn).parameters else fn(ident, cfg)
+            # (the whole download's size as the page's row says it: the model's files and its vision tower)
+            expected = _other_bytes.get(ident, 0) if _other_sizes() else 0
+            if not expected and ident == INKLING[0]:
+                expected = int(INKLING_GB * 1e9)
+            self.current = Pull(ident, cmd, on_success=keep_order, expected=expected)
             return self.current
 
     def snapshot(self) -> dict | None:

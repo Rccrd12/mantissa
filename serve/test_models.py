@@ -184,17 +184,17 @@ class Settings(unittest.TestCase):
 
     def test_context_range_per_model(self):
         # the Engine settings' Context size slider: Settings > Model's range for each model - up to what the model was
-        # trained for (Inkling: its GGUF's header), else 256K (Qwen's pack does not say), never below the config's own
+        # trained for (Inkling: its GGUF's header; Qwen4-35B-A3B: 1M, its card), else 256K, never below the config's own
         q, ik = qwen_cfg(self.d), ik2_cfg(self.d)
         M._trained.clear()
         with mock.patch.object(M, "machine_gpus", return_value=[]):
             got = {m["family"]: m["context_range"] for m in M.listing(self.d, None)["models"]}
-        self.assertEqual(got["qwen"], {"min": 4096, "max": 262144, "trained": None, "tested": 262144})
+        self.assertEqual(got["qwen"], {"min": 4096, "max": 1048576, "trained": 1048576, "tested": 262144})
         self.assertEqual(got["ik2"], {"min": 4096, "max": 262144, "trained": None, "tested": 262144})
         cfg = json.loads(q.read_text())
-        cfg["args"][cfg["args"].index("--max-context") + 1] = "524288"
+        cfg["args"][cfg["args"].index("--max-context") + 1] = "2097152"
         q.write_text(json.dumps(cfg))
-        self.assertEqual(M.describe(q, None)["context_range"]["max"], 524288)
+        self.assertEqual(M.describe(q, None)["context_range"]["max"], 2097152)   # (never below the config's own)
         # Inkling: the GGUF header beside --model (the server's own reading), kept once read
         with mock.patch.object(M, "trained_context", return_value=1048576) as tc:
             for _ in range(2):
@@ -347,6 +347,44 @@ class Page(Served):
         self.assertEqual((got["sampling"], got["reasoning_effort"]), ({"temperature": 1.0, "top_p": 1.0}, "auto"))
         self.assertTrue((self.d / (self.other.name + ".prev")).exists())
         self.assertFalse(M.own_defaults(self.other))                         # (its own already: nothing written)
+
+    def _long_answer(self):
+        """An answer running on the server that nobody reads any more (the web app's strata_resume: a reload, a closed
+        window) - the case where the page said nothing ran and the model would not switch or unload."""
+        self.svc.engine.delay = 0.05                                          # (hello at 20 tok/s, repeated: ~minutes)
+        self.svc.engine.script = self.svc.engine.scripts[0] = self.svc.engine.script[:-1] * 200
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "stream": True,
+                           "strata_resume": True}).encode()
+        r = urllib.request.urlopen(urllib.request.Request(self.base + "/v1/chat/completions", data=body,
+                                                          headers={"Content-Type": "application/json"}), timeout=30)
+        r.readline()                                                          # (it has started)
+        r.close()                                                             # ... and nobody reads it now
+        for _ in range(100):
+            if self.svc.answering():
+                break
+            time.sleep(0.02)
+        self.assertEqual(self.req("GET", "/api/models")[1]["answering"], 1)
+
+    def test_a_switch_stops_the_answer_nobody_reads(self):
+        os.environ["MANTISSA_RESTART_ON_UPDATE"] = "1"
+        self._long_answer()
+        t0 = time.time()
+        with mock.patch.object(SV.os, "_exit") as ex, mock.patch.object(self.svc, "close_for_restart"):
+            s, b = self.req("POST", "/api/models/switch", {"file": self.other.name})
+            self.assertEqual((s, b["restarts"]), (202, True))
+            for _ in range(200):
+                if ex.called:
+                    break
+                time.sleep(0.05)
+        ex.assert_called_once_with(SV.RESTART_EXIT)
+        self.assertLess(time.time() - t0, 8)                                 # (not the minutes the answer had left)
+        self.assertEqual(self.svc.answering(), 0)
+
+    def test_stop_answers(self):
+        self._long_answer()
+        self.assertEqual(self.svc.stop_answers(wait_s=5), 1)
+        self.assertEqual((self.svc.answering(), self.svc.status["busy"]), (0, False))
+        self.assertEqual(self.svc.stop_answers(), 0)                         # (nothing left to stop)
 
     def test_refused(self):
         for f in (self.cfg.name, "../mantissa-x.json", "mantissa-none.json", "mantissa-qwen4-35b.shared-settings.json", None):

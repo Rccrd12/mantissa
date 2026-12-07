@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
@@ -25,6 +26,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(const float* __res
                                                               const float* __restrict__ qkv,
                                                               const float* __restrict__ w, float* __restrict__ h,
                                                               int C, int qk_heads, float eps, int t_begin) {
+    STRATA_PDL_ENTRY();
     __shared__ float part[S / 32];
     const int t = t_begin + blockIdx.y;
     const int c = blockIdx.x * S + threadIdx.x;
@@ -51,6 +53,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(const float* __res
 
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
                                        const int32_t* __restrict__ n_keep) {
+    STRATA_PDL_ENTRY();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const int n = *n_keep;
@@ -71,6 +74,7 @@ __global__ void __launch_bounds__(256) gdn_ab_multi_kernel(const float* __restri
                                                            const float* __restrict__ dt,
                                                            const float* __restrict__ ssm_a, float* __restrict__ gate,
                                                            float* __restrict__ beta, int n, int h_v, int T) {
+    STRATA_PDL_ENTRY();
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= 2 * h_v) return;
     const bool is_beta = row >= h_v;
@@ -119,6 +123,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
                                                                      const float* __restrict__ gamma, float eps,
                                                                      float* __restrict__ y, int h_k, int h_v, int T,
                                                                      const int32_t* __restrict__ n_keep, int t_out_begin) {
+    STRATA_PDL_ENTRY();
     __shared__ float sk[S], sq[S];
     __shared__ float red[RG][S];
     __shared__ float wsum[S * RG / 32];
@@ -184,6 +189,7 @@ __global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, c
                                             int64_t n, int code_bits, int code_bias, int group_elems,
                                             unsigned long long row_codes, unsigned long long row_groups,
                                             float* __restrict__ out) {
+    STRATA_PDL_ENTRY();
     const int t = blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -200,6 +206,7 @@ __global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, c
 }
 
 __global__ void broadcast_streams_kernel(const float* __restrict__ x, float* __restrict__ R, int64_t n, int hc) {
+    STRATA_PDL_ENTRY();
     const int t = blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * hc) return;
@@ -208,6 +215,7 @@ __global__ void broadcast_streams_kernel(const float* __restrict__ x, float* __r
 
 __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __restrict__ src, int64_t stride,
                                     const int32_t* __restrict__ index, int64_t n) {
+    STRATA_PDL_ENTRY();
     const int idx = *index;
     if (idx < 0) return;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
@@ -216,6 +224,7 @@ __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __rest
 
 __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
                                    uint4* __restrict__ dst, long long per) {
+    STRATA_PDL_ENTRY();
     const long long total = (long long) *n * per;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
          i += (long long) gridDim.x * blockDim.x) {
@@ -225,12 +234,14 @@ __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, c
 }
 
 __global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes) {
+    STRATA_PDL_ENTRY();
     const int k = threadIdx.x;
     if (k < *n) ptr[k] = base + (unsigned long long) k * (unsigned long long) bytes;
 }
 
 __global__ void add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
                                              float* __restrict__ R, int64_t n, int hc) {
+    STRATA_PDL_ENTRY();
     const int t = blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * hc) return;
@@ -239,6 +250,7 @@ __global__ void add_streams_broadcast_kernel(const float* __restrict__ h, const 
 
 __global__ void ident_hits_kernel(const int32_t* __restrict__ ids, int n, int32_t* __restrict__ slot,
                                   int32_t* __restrict__ dst, int32_t* __restrict__ count) {
+    STRATA_PDL_ENTRY();
     const int i = threadIdx.x;
     if (i < n) { slot[i] = ids[i]; dst[i] = i; }
     if (i == 0) *count = n;
@@ -248,6 +260,7 @@ __global__ void ident_hits_kernel(const int32_t* __restrict__ ids, int n, int32_
 template<typename E>
 __global__ void gather_rows_kernel(const E* __restrict__ src, long long row_e, const int32_t* __restrict__ ids,
                                    long long n, E* __restrict__ dst) {
+    STRATA_PDL_ENTRY();
     const long long total = n * row_e;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long) gridDim.x * blockDim.x) {
         const long long r = i / row_e, o = i - r * row_e;
@@ -256,12 +269,14 @@ __global__ void gather_rows_kernel(const E* __restrict__ src, long long row_e, c
 }
 
 __global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
+    STRATA_PDL_ENTRY();
     const int i = threadIdx.x;
     if (i < n) ids[i] = table[ids[i]];
 }
 
 __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
                                     float* __restrict__ probs) {
+    STRATA_PDL_ENTRY();
     __shared__ float part[32];
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
@@ -281,6 +296,7 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
 __global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t stride, const int32_t* __restrict__ ids,
                                   const int32_t* __restrict__ row_dev, float* __restrict__ R_dst,
                                   int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs, float* out_p) {
+    STRATA_PDL_ENTRY();
     const int row = *row_dev;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < stride; i += (int64_t) gridDim.x * blockDim.x)
         R_dst[i] = R_src[(size_t) row * stride + i];
@@ -293,6 +309,7 @@ __global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t strid
 }
 
 __global__ void dense_steps_kernel(const int32_t* __restrict__ cells, int n, int32_t* __restrict__ steps) {
+    STRATA_PDL_ENTRY();
     const int i = threadIdx.x;
     if (i >= n) return;
     const int c = cells[i];
@@ -304,33 +321,34 @@ __global__ void dense_steps_kernel(const int32_t* __restrict__ cells, int n, int
 
 }  // namespace
 
-void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
+void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
+                 int blocks) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
-    fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16));
+    strata::kernels::pdl::launch(fetch_blobs_kernel, blocks > 0 ? blocks : 48 * 8, 256, 0, (cudaStream_t) stream, src, n,
+                                 (uint4*) dst, (long long) (blob_bytes / 16));
     check("fetch_blobs");
 }
 
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream) {
-    rebase_ptrs_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ptr, n, (unsigned long long) base, (long long) blob_bytes);
+    strata::kernels::pdl::launch(rebase_ptrs_kernel, 1, 128, 0, (cudaStream_t) stream, ptr, n, (unsigned long long) base, (long long) blob_bytes);
     check("rebase_ptrs");
 }
 
 void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
-    add_streams_broadcast_kernel<<<dim3((unsigned) ((n_embd * hc + 255) / 256), (unsigned) n_tok), 256, 0,
-                                   (cudaStream_t) stream>>>(h, e, R, n_embd, hc);
+    strata::kernels::pdl::launch(add_streams_broadcast_kernel, dim3((unsigned) ((n_embd * hc + 255) / 256), (unsigned) n_tok), 256, 0, (cudaStream_t) stream, h, e, R, n_embd, hc);
     check("add_streams_broadcast");
 }
 
 void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t* count, void* stream) {
     if (n < 1 || n > 1024) { std::fprintf(stderr, "ident_hits: n out of range\n"); std::exit(1); }
-    ident_hits_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(ids, n, slot, dst, count);
+    strata::kernels::pdl::launch(ident_hits_kernel, 1, 1024, 0, (cudaStream_t) stream, ids, n, slot, dst, count);
     check("ident_hits");
 }
 
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
                 int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs, float* out_p) {
-    mtp_select_kernel<<<16, 256, 0, (cudaStream_t) stream>>>(R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
+    strata::kernels::pdl::launch(mtp_select_kernel, 16, 256, 0, (cudaStream_t) stream, R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
                                                              probs, out_p);
     check("mtp_select");
 }
@@ -338,26 +356,27 @@ void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const 
 void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {
     cudaStream_t s = (cudaStream_t) stream;
     if (row_bytes % 16 == 0)
-        gather_rows_kernel<<<48 * 8, 256, 0, s>>>((const uint4*) src, row_bytes / 16, ids, n, (uint4*) dst);
+        strata::kernels::pdl::launch(gather_rows_kernel<uint4>, 48 * 8, 256, 0, s, (const uint4*) src, row_bytes / 16, ids, n, (uint4*) dst);
     else if (row_bytes % 4 == 0)
-        gather_rows_kernel<<<48 * 8, 256, 0, s>>>((const uint32_t*) src, row_bytes / 4, ids, n, (uint32_t*) dst);
+        strata::kernels::pdl::launch(gather_rows_kernel<uint32_t>, 48 * 8, 256, 0, s, (const uint32_t*) src, row_bytes / 4, ids, n, (uint32_t*) dst);
     else
-        gather_rows_kernel<<<48 * 8, 256, 0, s>>>(src, row_bytes, ids, n, dst);
+        strata::kernels::pdl::launch(gather_rows_kernel<uint8_t>, 48 * 8, 256, 0, s, src, row_bytes, ids, n, dst);
     check("gather_rows");
 }
 
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
-    map_ids_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(ids, table, n);
+    strata::kernels::pdl::launch(map_ids_kernel, 1, 64, 0, (cudaStream_t) stream, ids, table, n);
     check("map_ids");
 }
 
 void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
-    row_top_prob_kernel<<<n_rows, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
+    strata::kernels::pdl::launch(row_top_prob_kernel, n_rows, 1024, 0, (cudaStream_t) stream, logits, n_vocab, ids, probs);
     check("row_top_prob");
 }
 
 namespace {
 __global__ void window_ids_kernel(int32_t* steps, int window, int32_t* ids, long long stride) {
+    STRATA_PDL_ENTRY();
     const int q = blockIdx.y;
     int32_t* st = steps + q * 4;
     const int n_kv = st[1];
@@ -371,12 +390,12 @@ __global__ void window_ids_kernel(int32_t* steps, int window, int32_t* ids, long
 }  // namespace
 
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream) {
-    window_ids_kernel<<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride);
+    strata::kernels::pdl::launch(window_ids_kernel, dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream, steps, window, ids, (long long) ids_stride);
     check("window_ids");
 }
 
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream) {
-    dense_steps_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(cells, n, steps);
+    strata::kernels::pdl::launch(dense_steps_kernel, 1, 64, 0, (cudaStream_t) stream, cells, n, steps);
     check("dense_steps");
 }
 
@@ -386,13 +405,12 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
         std::fprintf(stderr, "gdn_conv_l2_multi: invalid arguments\n");
         std::exit(1);
     }
-    gdn_conv_l2_multi_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
-        history, qkv, conv_w, h, channels, qk_heads, eps, t_begin);
+    strata::kernels::pdl::launch(gdn_conv_l2_multi_kernel, dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream, history, qkv, conv_w, h, channels, qk_heads, eps, t_begin);
     check("gdn_conv_l2_multi");
 }
 
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream) {
-    gdn_conv_commit_kernel<<<(unsigned) ((channels + 255) / 256), 256, 0, (cudaStream_t) stream>>>(history, qkv,
+    strata::kernels::pdl::launch(gdn_conv_commit_kernel, (unsigned) ((channels + 255) / 256), 256, 0, (cudaStream_t) stream, history, qkv,
                                                                                                  channels, n_keep);
     check("gdn_conv_commit");
 }
@@ -403,8 +421,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         std::fprintf(stderr, "gdn_ab_multi: invalid arguments\n");
         std::exit(1);
     }
-    gdn_ab_multi_kernel<<<(unsigned) ((2 * h_v + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
-        x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+    strata::kernels::pdl::launch(gdn_ab_multi_kernel, (unsigned) ((2 * h_v + 7) / 8), 256, 0, (cudaStream_t) stream, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
     check("gdn_ab_multi");
 }
 
@@ -416,13 +433,13 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
     }
-    gdn_step_norm_multi_kernel<<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
-        state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+    strata::kernels::pdl::launch(gdn_step_norm_multi_kernel, (unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream, state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
     check("gdn_step_norm_multi");
 }
 
 namespace {
 __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
+    STRATA_PDL_ENTRY();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     while (*flag < value) {}   // Pascal (sm_6x) has no __nanosleep: a plain spin
 #else
@@ -437,6 +454,7 @@ __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
                                      uint32_t ring) {
+    STRATA_PDL_ENTRY();
     // one thread: at most kVerifyMaxT * 10 entries, the host's exact loop
     for (int i = 0; i < n; ++i) {
         const int32_t e = ids[i];
@@ -475,6 +493,7 @@ __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int
     *skip = ring;
 }
 __global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
+    STRATA_PDL_ENTRY();
     if (*skip == value) return;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     while (*flag < value) {}   // Pascal (sm_6x) has no __nanosleep: a plain spin
@@ -485,11 +504,13 @@ __global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t v
 }
 __global__ void copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n,
                                        const uint32_t* skip, uint32_t value) {
+    STRATA_PDL_ENTRY();
     if (*skip == value) return;
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
 __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile float4* src, long long n4,
                                     const uint32_t* skip, uint32_t value) {
+    STRATA_PDL_ENTRY();
     const bool zero = *skip == value;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long long) gridDim.x * blockDim.x)
         dst[i] = zero ? make_float4(0.f, 0.f, 0.f, 0.f) : const_cast<const float4*>(src)[i];
@@ -499,18 +520,18 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream) {
-    resident_plan_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
+    strata::kernels::pdl::launch(resident_plan_kernel, 1, 1, 0, (cudaStream_t) stream, ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
                                                              blob, plan, capx, skip, ring);
     check("resident_plan");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
-    wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);
+    strata::kernels::pdl::launch(wait_flag_ge_or_kernel, 1, 1, 0, (cudaStream_t) stream, flag, value, skip);
     check("wait_flag_ge_or");
 }
 void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
                                  void* stream) {
     if (n <= 0) return;
-    copy_i32_unless_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n, skip, value);
+    strata::kernels::pdl::launch(copy_i32_unless_kernel, 1, 128, 0, (cudaStream_t) stream, dst, (const volatile int32_t*) src, (int) n, skip, value);
     check("copy_i32_from_mapped_unless");
 }
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
@@ -518,34 +539,32 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
     if (n <= 0) return;
     const long long n4 = n / 4;
     const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
-    copy_or_zero_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4, skip,
+    strata::kernels::pdl::launch(copy_or_zero_kernel, blocks, 256, 0, (cudaStream_t) stream, (float4*) dst, (const volatile float4*) src, n4, skip,
                                                                     value);
     check("copy_or_zero_from_mapped");
 }
 
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
-    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
+    strata::kernels::pdl::launch(wait_flag_ge_kernel, 1, 1, 0, (cudaStream_t) stream, flag, value);
     check("wait_flag_ge");
 }
 
 void embedding_gather_dev(const uint8_t* codes, const float* scales, const float* offsets, const int32_t* tokens,
                           int n_tok, int64_t n, int code_bits, int code_bias, int group_elems, uint64_t row_codes,
                           uint64_t row_groups, float* out, void* stream) {
-    embedding_gather_dev_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_tok), 256, 0,
-                                  (cudaStream_t) stream>>>(codes, scales, offsets, tokens, n, code_bits, code_bias,
+    strata::kernels::pdl::launch(embedding_gather_dev_kernel, dim3((unsigned) ((n + 255) / 256), (unsigned) n_tok), 256, 0, (cudaStream_t) stream, codes, scales, offsets, tokens, n, code_bits, code_bias,
                                                            group_elems, row_codes, row_groups, out);
     check("embedding_gather_dev");
 }
 
 void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
-    broadcast_streams_kernel<<<dim3((unsigned) ((n_embd * hc + 255) / 256), (unsigned) n_tok), 256, 0,
-                               (cudaStream_t) stream>>>(x, R, n_embd, hc);
+    strata::kernels::pdl::launch(broadcast_streams_kernel, dim3((unsigned) ((n_embd * hc + 255) / 256), (unsigned) n_tok), 256, 0, (cudaStream_t) stream, x, R, n_embd, hc);
     check("broadcast_streams");
 }
 
 void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* index, int64_t n, void* stream) {
     const unsigned blocks = (unsigned) ((n + 255) / 256 < 64 ? (n + 255) / 256 : 64);
-    copy_indexed_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(dst, src, stride, index, n);
+    strata::kernels::pdl::launch(copy_indexed_kernel, blocks, 256, 0, (cudaStream_t) stream, dst, src, stride, index, n);
     check("copy_indexed");
 }
 

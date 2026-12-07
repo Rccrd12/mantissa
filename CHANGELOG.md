@@ -12,9 +12,107 @@ repository's git history and on Project Maya's releases page.
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and
 the models open at once in Mantissa's window (`Mantissa.exe`, built with Tauri as Lumo is, on Microsoft Edge WebView2,
 part of Windows 10 and 11) instead of a browser tab, with Mantissa's icon in the taskbar, on the Models page: choose the model and its engine settings there, and Load
-loads it (or just write: the first message loads the one shown). Nothing takes the GPU until then. The console with
-the engine's log is minimized beside it (the first start's setup runs in it, in front) and comes back if the server
-stops answering.
+loads it (or just write: the first message loads the one shown). Nothing takes the GPU until then. No console opens:
+Mantissa, its engine and everything they start run with no window, their output in `mantissa-output.log`.
+They end with the window, even when Mantissa.exe is ended from Task Manager; a Mantissa left running another way
+(a console, an older version) makes the window say so, with Close the other Mantissa.
+
+**UD-IQ4_XS is the setup's choice on a PC with 32 GB of RAM.** On a GPU under 10 GB the setup recommends unsloth's
+UD-IQ4_XS from 32 GB of RAM: on the 8 GB laptop (RTX 5070 Laptop, 32 GB) with DFlash 2 it decodes as fast as GSQ-RCO
+IQ3_XXS and answers better, for 20.5 GB to download against 15.5 and 16 GB of RAM against 11. Under 32 GB GSQ-RCO
+IQ3_XXS stays the choice. On a larger GPU the recommendation is never less than UD-IQ4_XS from 32 GB of RAM. A quant
+already on the PC, or set up before, still comes first.
+
+**Faster on the RTX 50 series, closer to Basalt.** On an RTX 5070 Laptop 8 GB (Qwen4 35B GSQ-RCO IQ3_XXS, DFlash 2,
+basalt-bench's JSON prompt) the decode went from 120-125 to about 173 tokens a second (Basalt 0.7.1: 191), UD-IQ4_XS to
+about 154. The CPU computes a layer's missing experts in one batch instead of three steps; a VRAM expert reads a weight
+row once for all the window's tokens that chose it; the dense projections and the head run on int8 tensor cores (from
+Basalt, credited in the README and LICENSE: answers can differ slightly from before); the share of missing experts
+sent over PCIe is decided while generating, from the CPU's measured speed against the link's, and copied beside the
+VRAM experts; the window size follows the median cost of each size; and the hyper-connection kernels take 4.5 ms a
+window instead of 5.4, with the same bits. Other GPUs keep their own paths.
+
+**One Mantissa in the Start menu.** The installer makes a single entry, Mantissa (and the desktop shortcut, if
+chosen), and an update removes the Start menu folder of before, with its six entries. Setting up again and Mantissa's
+folder are now in the window: Settings › About › This PC, **Set up again** (the model closes and the setup runs in the
+window: this PC checked again, the model and its context chosen again) and **Open folder**. Uninstall from Windows'
+Settings › Apps; the speed test and the PC check alone stay as `START-MANTISSA.bat --bench` and `--check`.
+
+**The setup shows how far each part has come.** Every long part of the setup has its bar with a percentage, in
+the window and in the terminal: the download, the model found on the PC being checked (by its bytes), the search on
+the drives (against the 5 minutes it may take at most), a copy from another drive, the pack's tensors, the MTP
+drafter's experts, the sha256 check after a download, and the drafter's measuring (the model loading, the warm-up and
+each answer, with each drafter).
+
+**Inkling 2 Mini in Mantissa for Windows.** The setup asks which model first: Qwen4-35B-A3B (recommended) or Inkling 2
+Mini, whose engine (`mantissa-ik2.exe`, from the RTX 30 series on) now comes with Mantissa-Setup.exe. Inkling's setup
+is shorter: the context (up to 1M on any card; past what the GPU holds, about 128K under 24 GB and 336K on one, the
+card says that a chat that long stops the model), the folder, the model found on the PC or
+downloaded after asking (17.6 GB), its tokenizer, the config; it reads text only for now. A card too small for Qwen4 gets
+Inkling without the question, an RTX 20 gets Qwen4. `--model inkling-2-mini` sets it up without asking.
+
+**A new logo.** A 1, its decimal point and the digits after it, lower and fainter as they go: a number's mantissa.
+It is the app's icon (the taskbar, the Start menu, the installer, the splash) and the tab's and home screen's, and it
+heads the sidebar and the sign-in page. Its source is `assets/mantissa-logo.svg`.
+
+**The thinking box keeps one height while the model thinks.** It grew and shrank with every step (from one line to
+seven and back), and the chat jumped up and down with it. Now it is as tall all along, and the reasoning scrolls
+inside it, following the last line; scroll up in it to read back, and it follows again once you are at the bottom.
+
+**The thinking budget is 0 (no limit) by default**, in the setup's configs and in Settings; a value you saved stays.
+
+**Switching models no longer waits for an answer nobody reads.** An answer the page lost (a reload, a closed window)
+runs on in Mantissa until it ends, and it kept the Models page from switching or unloading: Unload said a request was
+running, and a switch waited for it (an Inkling answer can think for half an hour). Switch and Unload now stop it, and
+say so when one runs; the chat marks it stopped. The page also says when the model is not loaded or loading (it said
+Ready), shows Unloading while it unloads, keeps watching a switch after a reload instead of offering it again, keeps
+a model you unloaded unloaded after new engine settings, and names Inkling 2 Mini as such (it said Inkling-2).
+
+**Downloads from the Models page are safer.** A switch, saved engine settings or Turbo during a download ended it
+without a word: they wait for it now (the page says so). Cancel ends the downloads themselves too (they went on
+writing the files). The folder being downloaded is no longer offered under files no model uses. Another Qwen4 quant
+downloads with its pack and leaves the Qwen4 config as it is (it was rewritten, its engine settings and port reset,
+even while it ran): Switch to this points it there. A model downloaded does not become the one the next start opens.
+After the last byte the bar no longer stays at 100 % for minutes: it says what the setup does then, with its share
+(Checking the files, Preparing the model, Finishing), and the quant shows as downloaded only once it is ready. The
+progress counts the whole download, the vision tower too, so its size is the one the row shows.
+
+**Block Chinese, Japanese and Korean characters, in the answer only.** Chat settings › Answers has a switch for it
+(Qwen4: Inkling's engine does not apply it yet, and the switch is not shown there). The vocabulary's CJK tokens, and the
+pieces of such characters, are banned from the model's choices through the engine's logit bias; with the thinking on,
+only from the end of the reasoning on (`bias_after`, the template's `</think>`), so a model that reasons a stretch in
+Chinese still does, and the answer is written without them. The model is told too (a line in the system message:
+asked in Chinese with its thinking off, it began with a stray fragment once those tokens were banned). Apps get it as
+`"block_cjk": true` in a request, or from the Chat settings shared with them. The Qwen4 engine now applies a
+request's `logit_bias` (OpenAI's field), greedy too, at no cost in speed (the recorded greedy pick reads the bias),
+and says so (`INFO logit_bias=1`).
+
+**The chat holds on to its answers better.** Stop pressed right after sending (while a picture, a video or a PDF was
+still being read) now stops the answer: it ran on for nobody. An answer taken back up after a reload keeps the text
+written so far until the rest arrives (it was blanked, and lost when the answer had expired). A connection that goes
+dead without an error is noticed within 45 seconds and reconnected, and an unreachable Mantissa says so in plain words.
+
+**Drafting.** The speed calibration measures three answers of 256 tokens with each drafter (two in code) and keeps
+DFlash 2 unless the MTP drafter is at least 5% faster, and the window says what it chose with both speeds. When it
+keeps the MTP drafter, DFlash 2 stays one of Drafting's choices on the Models page (it was dropped from the config).
+
+**Contexts up to 1M for Qwen4-35B-A3B.** The setup offers 512K and 1M besides 16K-256K (the model's own context is
+1M), each with the VRAM and RAM its memory takes on this card; the recommendation still goes by the VRAM (64K on 8-14
+GB). The dashboard's Context size goes up to 1M too.
+
+**The first setup runs in the app's window, and asks everything on one card.** After the PC check, the model
+(Qwen4-35B-A3B or Inkling 2 Mini), its quant (under 10 GB of VRAM, UD-IQ4_XS recommended from 32 GB of RAM, GSQ-RCO IQ3_XXS under it), the context,
+the folder the model goes to (typed or picked with Browse, the free space checked) and the speed test are on one card,
+set to what fits the PC; Install starts the rest, which asks nothing more. A quant already on the PC (the models folder,
+Hugging Face's or LM Studio's) says "On this PC" and comes chosen. After Install the setup looks for every quant on the
+PC at once: the one chosen is used from where it is; when only others are there, it asks whether to use one of them or
+download the one chosen; when none is, it asks before downloading: show the folder where you have it (any file name)
+and it is used from there, or Download. The steps on the left are five (This PC, Choices, Download,
+Preparing, Speed test), Inkling's four. In a large or maximised window the page stays in one column in the middle,
+a little larger. The commands, the licenses and the rest stay in `mantissa-setup.log`. A failure says why
+and what to do, with Try again and the log; closing the window stops the setup, and the next start continues where it
+stopped. If Mantissa stops with an error later, the window says why with the end of its output instead of a console.
+`START-MANTISSA.bat` run by hand keeps the setup's screen in the console.
 The server's `--start-unloaded` does the same anywhere (the Windows app passes it; `MANTISSA_START_UNLOADED=0` loads
 at the start as before); the first start after the setup still loads the model it just set up. Closing the window stops Mantissa (the request in progress answers first), as closing the console did; starting it
 again from the Start menu while it runs brings the window to the front. A model switch keeps the window, an update
@@ -62,6 +160,8 @@ appeared twice (UD-IQ4_XS and UD-Q4_K_S) beside Inkling 2 Mini. Now Qwen4-35B-A3
 with their engine settings and actions as before, and under it a **Quantization** list: the quant the model runs
 (ticked, *In use*), the ones downloaded here (*Switch to this*, the engine settings kept) and, folded away, the ones the
 setup can download, GSQ-RCO IQ3_XXS included, each with its size and its own Download button and progress.
+Inkling 2 Mini not set up yet is there too, with its size and Download, on a PC whose GPU runs it (an RTX 30 or
+newer) and in Add a model; before, only a model set up could be seen.
 
 - **The GPUs column said "0"**, the GPU's number. It is now **GPU** and names the card (RTX 5070 Laptop) when the PC has
   one, its number when it has several (GPU 0, GPU 0, 1), the full name and VRAM in its tooltip. A config that names no
@@ -148,8 +248,8 @@ UD-Q3_K_XL, UD-IQ4_XS, UD-IQ4_NL, UD-Q4_K_M and UD-Q4_K_XL: 28.7 to 36.2 GB, wit
   kernel; [bench/qwen4-quants.md](bench/qwen4-quants.md) lists them layer by layer.
 - Only UD-Q4_K_S is measured so far; the others' speeds come next.
 
-**ISTA-DASLab's GSQ-RCO IQ3_XXS of Qwen4-35B-A3B, the setup's choice on 8 GB.** On a GPU under 10 GB the setup now
-recommends it (`qwen4-35b-gsq-iq3_xxs`, first in its menu and on the Models page) instead of UD-IQ4_XS. On the 8 GB laptop
+**ISTA-DASLab's GSQ-RCO IQ3_XXS of Qwen4-35B-A3B, the setup's choice on 8 GB with less than 32 GB of RAM.** On a GPU
+under 10 GB the setup recommends it under 32 GB of RAM (from 32 GB, UD-IQ4_XS: above) (`qwen4-35b-gsq-iq3_xxs`, first in its menu and on the Models page) instead of UD-IQ4_XS. On the 8 GB laptop
 with DFlash 2 it decodes as fast (58.7-69.9 tok/s on mixed prompts, 87.6 on code, against 56.3-68.4 and 84.4), reads
 prompts 9-15% faster and leaves 4 GB more RAM free: its experts take 11.3 GiB against 16.2, and 3,053 of them fit the
 VRAM cache against 1,780. Its first file is 15.5 GB; the second is unsloth's n-gram table. The engine now reads a BF16

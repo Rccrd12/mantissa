@@ -246,6 +246,28 @@ private:
     };
     const NativeFmt* nfmt_ = nullptr;
     std::vector<SplitBufMulti> split_multi_;
+    // run_split_multi_native's one batch per layer (mode 8, after Basalt's pool, MIT): every expert's gate/up parts,
+    // then its down parts, in ONE phase.  An expert's down parts start once its own gate/up parts are done and its
+    // intermediate is quantized (by whoever finishes its last gate/up part), so there is no barrier between the
+    // steps and the cores' speed differences (the 285H's E-cores) cost one tail a layer instead of two.  The last
+    // `fused_tail_` parts of each list are a quarter of the others, so that tail is a quarter of a task.
+    struct alignas(64) FusedExpert {
+        std::atomic<int> gu_left{0};   // gate/up parts not finished yet
+        std::atomic<int> ready{0};     // the intermediate is quantized: the down parts may run
+    };
+    std::unique_ptr<FusedExpert[]> fused_;
+    int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
+    /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then
+    /// `fused_tail_` quarter-size ones.
+    int part_row(int part, int parts, int rows) const;
+    /// Expert e of the multi batch: gate/up rows [r0, r1) into its intermediate, its quantization, down rows [r0, r1).
+    void native_gu_range(int e, int r0, int r1);
+    void native_quantize(int e);
+    void native_down_range(int e, int r0, int r1);
+    /// A down part claimed before its expert's intermediate is ready: its rows into the cache, then a bounded wait.
+    void prefetch_until_ready(int e, const uint8_t* p, size_t bytes);
+    void wait_ready(int e);
+    std::atomic<uint64_t> warm_sink_{0};
 };
 
 }  // namespace strata::kernels::cpu

@@ -1,5 +1,6 @@
 // src/kernels/cuda/elementwise.cu - P2.S5's glue kernels.  See the header for why each exists.
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/pdl.hpp"
 
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -20,6 +21,7 @@ __global__ void embedding_gather_kernel(const uint8_t* __restrict__ codes,
                                        const float* __restrict__ offsets, int64_t n,
                                        int code_bits, int code_bias, int group_elems,
                                        float* __restrict__ out) {
+    STRATA_PDL_ENTRY();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int per_byte = 8 / code_bits;
@@ -38,6 +40,7 @@ __device__ __forceinline__ float softplus_dev(float x) { return x > 20.0f ? x : 
 
 __global__ void gdn_gate_kernel(const float* __restrict__ alpha, const float* __restrict__ dt,
                                 const float* __restrict__ ssm_a, float* __restrict__ gate, int64_t h_v) {
+    STRATA_PDL_ENTRY();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= h_v) return;
     const int64_t t = i / h_v;      // `n_tokens` is the leading dim; the real call has one token
@@ -47,6 +50,7 @@ __global__ void gdn_gate_kernel(const float* __restrict__ alpha, const float* __
 }
 
 __global__ void scale_kernel(float* __restrict__ x, int64_t n, float s) {
+    STRATA_PDL_ENTRY();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] *= s;
 }
@@ -54,21 +58,25 @@ __global__ void scale_kernel(float* __restrict__ x, int64_t n, float s) {
 // `dst[i] += src[i]`.  See the header: this is what lets R4's GPU half and CPU half run at the same
 // time and still add up to one `parts` buffer.
 __global__ void add_kernel(float* __restrict__ dst, const float* __restrict__ src, long long n) {
+    STRATA_PDL_ENTRY();
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] += src[i];
 }
 
 __global__ void to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
+    STRATA_PDL_ENTRY();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = f16_from_f32(x[i]);
 }
 
 __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
+    STRATA_PDL_ENTRY();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = bf16_from_f32(x[i]);
 }
 
 __global__ void silu_kernel(float* __restrict__ x, int64_t n) {
+    STRATA_PDL_ENTRY();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     // DOUBLE then cast, matching `ref/gdn.py`'s numpy: its arrays are f32 but `np.exp` on an f32 array is
@@ -86,6 +94,7 @@ inline unsigned grid_for(int64_t n) { return (unsigned) ((n + THREADS - 1) / THR
 /// call is 30 rows.  A warp reduction with NO shared memory and NO barrier is the shape that fits.
 __global__ void rms_norm_weighted_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t rows,
                                          int64_t cols, float eps) {
+    STRATA_PDL_ENTRY();
 
     const int lane = threadIdx.x & 31;
     const int64_t row = ((int64_t) blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
@@ -133,8 +142,7 @@ void embedding_gather(const uint8_t* codes, const float* scales, const float* of
                       int64_t n, int code_bits, int code_bias, int group_elems,
                       float* out, void* stream) {
     if (n <= 0) return;
-    embedding_gather_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(
-        codes, scales, offsets, n, code_bits, code_bias, group_elems, out);
+    strata::kernels::pdl::launch(embedding_gather_kernel, grid_for(n), THREADS, 0, (cudaStream_t) stream, codes, scales, offsets, n, code_bits, code_bias, group_elems, out);
     check_launch("embedding_gather");
 }
 
@@ -142,42 +150,42 @@ void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* ga
               int64_t h_v, void* stream) {
     if (n_tokens <= 0 || h_v <= 0) return;
     const int64_t n = n_tokens * h_v;
-    gdn_gate_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(alpha, dt, ssm_a, gate, h_v);
+    strata::kernels::pdl::launch(gdn_gate_kernel, grid_for(n), THREADS, 0, (cudaStream_t) stream, alpha, dt, ssm_a, gate, h_v);
     check_launch("gdn_gate");
     sync_if_needed(stream, "gdn_gate");
 }
 
 void scale_inplace(float* x, int64_t n, float s, void* stream) {
     if (n <= 0) return;
-    scale_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, n, s);
+    strata::kernels::pdl::launch(scale_kernel, grid_for(n), THREADS, 0, (cudaStream_t) stream, x, n, s);
     check_launch("scale_inplace");
     sync_if_needed(stream, "scale_inplace");
 }
 
 void add_inplace(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
-    add_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(dst, src, n);
+    strata::kernels::pdl::launch(add_kernel, grid_for(n), THREADS, 0, (cudaStream_t) stream, dst, src, n);
     check_launch("add_inplace");
     sync_if_needed(stream, "add_inplace");
 }
 
 void f32_to_f16_bulk(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
-    to_f16_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, y, n);
+    strata::kernels::pdl::launch(to_f16_kernel, grid_for(n), THREADS, 0, (cudaStream_t) stream, x, y, n);
     check_launch("f32_to_f16_bulk");
     sync_if_needed(stream, "f32_to_f16_bulk");
 }
 
 void f32_to_bf16_bulk(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
-    to_bf16_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, y, n);
+    strata::kernels::pdl::launch(to_bf16_kernel, grid_for(n), THREADS, 0, (cudaStream_t) stream, x, y, n);
     check_launch("f32_to_bf16_bulk");
     sync_if_needed(stream, "f32_to_bf16_bulk");
 }
 
 void silu_inplace(float* x, int64_t n, void* stream) {
     if (n <= 0) return;
-    silu_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, n);
+    strata::kernels::pdl::launch(silu_kernel, grid_for(n), THREADS, 0, (cudaStream_t) stream, x, n);
     check_launch("silu_inplace");
     sync_if_needed(stream, "silu_inplace");
 }
@@ -202,11 +210,13 @@ void silu_inplace(float* x, int64_t n, void* stream) {
 /// call was flushing the whole pipeline enough to make it appear.  A 10-22 us driver call per iteration is a
 /// very expensive substitute for one fence instruction.
 __global__ void doorbell_ring_kernel(uint32_t* seq) {
+    STRATA_PDL_ENTRY();
     __threadfence_system();
     *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
 }
 
 __global__ void doorbell_wait_kernel(const volatile uint32_t* flag, const volatile uint32_t* seq) {
+    STRATA_PDL_ENTRY();
     const uint32_t want = *seq;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     while (*flag != want) {}   // Pascal (sm_6x) has no __nanosleep: a plain spin
@@ -218,11 +228,12 @@ __global__ void doorbell_wait_kernel(const volatile uint32_t* flag, const volati
 
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) {
     if (d_flag == nullptr || d_seq == nullptr) return;
-    doorbell_wait_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_flag, d_seq);
+    strata::kernels::pdl::launch(doorbell_wait_kernel, 1, 1, 0, (cudaStream_t) stream, d_flag, d_seq);
     check_launch("doorbell_wait");
 }
 
 __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t n4) {
+    STRATA_PDL_ENTRY();
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
         const float4 v = const_cast<const float4*>(src)[i];
         dst[i] = v;
@@ -233,6 +244,7 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
 // pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
 __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
                                              const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count) {
+    STRATA_PDL_ENTRY();
     const int row = blockIdx.x;
     __shared__ int hit;
     if (threadIdx.x == 0) {
@@ -257,7 +269,7 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
         std::fprintf(stderr, "copy_rows_from_mapped: width must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
     }
-    copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src,
+    strata::kernels::pdl::launch(copy_rows_from_mapped_kernel, (unsigned) rows, 128, 0, (cudaStream_t) stream, (float4*) dst, (const volatile float4*) src,
                                                                                   width / 4, hit_rows, count);
 }
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
@@ -268,13 +280,14 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     }
     const int64_t n4 = n / 4;
     const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
-    copy_from_mapped_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4);
+    strata::kernels::pdl::launch(copy_from_mapped_kernel, blocks, 256, 0, (cudaStream_t) stream, (float4*) dst, (const volatile float4*) src, n4);
     check_launch("copy_from_mapped");
 }
 
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                         const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                                         float* w_out, uint32_t* seq) {
+    STRATA_PDL_ENTRY();
     for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
     if ((int) threadIdx.x < k) { ids_out[threadIdx.x] = ids[threadIdx.x]; w_out[threadIdx.x] = w[threadIdx.x]; }
     __threadfence_system();
@@ -288,24 +301,25 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
                       int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream) {
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish: k too large\n"); std::exit(1); }
-    doorbell_publish_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, weights, (int) n, (int) k, x_out, ids_out,
+    strata::kernels::pdl::launch(doorbell_publish_kernel, 1, 1024, 0, (cudaStream_t) stream, x, ids, weights, (int) n, (int) k, x_out, ids_out,
                                                                     weights_out, d_seq);
     check_launch("doorbell_publish");
 }
 
 __global__ void copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n) {
+    STRATA_PDL_ENTRY();
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
 
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
     if (n <= 0) return;
-    copy_i32_from_mapped_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n);
+    strata::kernels::pdl::launch(copy_i32_from_mapped_kernel, 1, 128, 0, (cudaStream_t) stream, dst, (const volatile int32_t*) src, (int) n);
     check_launch("copy_i32_from_mapped");
 }
 
 void doorbell_ring(uint32_t* d_seq, void* stream) {
     if (d_seq == nullptr) return;
-    doorbell_ring_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_seq);
+    strata::kernels::pdl::launch(doorbell_ring_kernel, 1, 1, 0, (cudaStream_t) stream, d_seq);
     check_launch("doorbell_ring");
     sync_if_needed(stream, "doorbell_ring");
 }
@@ -316,7 +330,7 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
     // launching a block per row for a 2-row call.
     const unsigned warps_per_block = 4;
     const unsigned grid = (unsigned) ((rows + warps_per_block - 1) / warps_per_block);
-    rms_norm_weighted_kernel<<<grid, warps_per_block * 32, 0, (cudaStream_t) stream>>>(x, w, rows, cols, eps);
+    strata::kernels::pdl::launch(rms_norm_weighted_kernel, grid, warps_per_block * 32, 0, (cudaStream_t) stream, x, w, rows, cols, eps);
     check_launch("rms_norm_weighted");
     sync_if_needed(stream, "rms_norm_weighted");
 }

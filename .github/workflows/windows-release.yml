@@ -3,8 +3,9 @@
 # * Mantissa for Windows - Mantissa-Setup.exe (and the same folder as Mantissa-Windows-portable.zip): the app a new
 #   user installs with one double-click.  Qwen4-35B-A3B's engine (mantissa.exe) and the image encoder
 #   (mantissa-vision.exe) compiled for the RTX 20 / 30 / 40 / 50 series (sm_75 / 80 / 86 / 89 / 120, PTX for newer
-#   cards), with a Python of its own and the setup, the server and the web page: the Start menu's "Mantissa" checks the
-#   PC, finds or downloads the model (after asking) and opens the page in a window of its own (Mantissa.exe, Tauri).
+#   cards), Inkling 2 Mini's (mantissa-ik2.exe) for the same from sm_80, with a Python of its own and the setup, the
+#   server and the web page: the Start menu's "Mantissa" checks the PC, asks which model, finds or downloads it (after
+#   asking) and opens the page in a window of its own (Mantissa.exe, Tauri).
 #   packaging/windows/package_app.py, mantissa.iss, app/.
 # * mantissa-ik2 (Inkling 2 Mini): mantissa-ik2.exe for sm_80 / 86 / 89 / 120 with its starter, as a zip and a
 #   per-user installer (package.py, mantissa-ik2.iss).
@@ -142,8 +143,10 @@ jobs:
       - uses: actions/cache@v4
         id: cache
         with:
-          path: build/mantissa.exe
-          key: app-engine-${{ env.CUDA_VERSION }}-${{ env.APP_ARCHS }}-${{ env.LLAMA_CPP_COMMIT }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'include/**', 'third_party/ggml/**') }}
+          path: |
+            build/mantissa.exe
+            build/mantissa-ik2.exe
+          key: app-engines-${{ env.CUDA_VERSION }}-${{ env.APP_ARCHS }}-${{ env.LLAMA_CPP_COMMIT }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'include/**', 'third_party/ggml/**') }}
       - uses: actions/checkout@v4
         if: steps.cache.outputs.cache-hit != 'true'
         with:
@@ -175,17 +178,22 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_PORTABLE=ON `
             "-DCMAKE_CUDA_COMPILER=$nvcc" "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_ARCHITECTURES=$env:APP_ARCHS" `
             -DSTRATA_NATIVE_EXPERTS=ON "-DSTRATA_GGML_DIR=$PWD\third_party\llama.cpp" -DSTRATA_BUILD_TESTS=OFF
-      - name: Build mantissa.exe
+      # (mantissa-ik2: Inkling 2 Mini's engine, the same portable build - its kernels for the archs from sm_80 on,
+      #  CMakeLists.txt picks them out of APP_ARCHS)
+      - name: Build mantissa.exe and mantissa-ik2.exe
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           $cuda = "$env:RUNNER_TEMP\cuda"
           $env:CUDA_PATH = $cuda
           $env:PATH = "$cuda\bin;$cuda\bin\x64;$env:PATH"
-          cmake --build build -j 4 --target mantissa
+          cmake --build build -j 4 --target mantissa mantissa-ik2
+          if ($LASTEXITCODE -ne 0) { throw "the build failed" }
       - uses: actions/upload-artifact@v4
         with:
           name: app-engine
-          path: build/mantissa.exe
+          path: |
+            build/mantissa.exe
+            build/mantissa-ik2.exe
           retention-days: 3
 
   # the image encoder: llama.cpp's mtmd with ggml-cuda (tools/vision), as mantissa.py compiles it, for the same GPUs
@@ -295,9 +303,8 @@ jobs:
           Write-Host "Mantissa.exe: $([math]::Round((Get-Item $exe).Length / 1MB, 1)) MiB"
       - name: Package Mantissa for Windows
         run: |
-          python -m pip install --quiet pillow
           python packaging/windows/package_app.py --app packaging/windows/app/target/release/Mantissa.exe `
-            --engine compiled/app-engine/mantissa.exe `
+            --engine compiled/app-engine/mantissa.exe --ik2 compiled/app-engine/mantissa-ik2.exe `
             --vision compiled/app-vision/mantissa-vision.exe --cuda "$env:RUNNER_TEMP\cuda" --llama third_party/llama.cpp `
             --archs "$env:APP_ARCH_LIST" --ptx "$env:APP_PTX" --version "${{ steps.name.outputs.version }}" --out dist
           if ($LASTEXITCODE -ne 0) { throw "package_app.py failed" }
@@ -307,6 +314,8 @@ jobs:
           $env:PATH = "$PWD\$d\build;$env:PATH"   # (as START-MANTISSA.bat sets it)
           $out = & "$d\build\mantissa.exe" --help 2>&1 | Out-String
           if ($LASTEXITCODE -ne 0) { throw "mantissa.exe did not start (exit $($LASTEXITCODE): a missing DLL?) $out" }
+          $out = & "$d\build\mantissa-ik2.exe" --help 2>&1 | Out-String
+          if ($out -notmatch "unknown argument") { throw "mantissa-ik2.exe did not start (a missing DLL?) $out" }
           $out = & "$d\build-vision\bin\mantissa-vision.exe" 2>&1 | Out-String
           if ($out -notmatch "usage: mantissa-vision") { throw "mantissa-vision.exe did not start (exit $($LASTEXITCODE): a missing DLL?) $out" }
           & "$d\python\python.exe" "$d\mantissa.py" --help | Out-Null
@@ -316,7 +325,7 @@ jobs:
           & "$d\python\python.exe" "$d\mantissa_app.py" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "mantissa_app.py --help failed" }
           $root = (Resolve-Path $d).Path
-          & "$d\python\python.exe" -c "import sys; sys.path[:0] = [r'$root', r'$root\tools', r'$root\third_party\llama.cpp\gguf-py']; import mantissa, gguf, textual, numpy, jinja2, regex, yaml, PIL, psutil, jsonschema, requests, tqdm; m = mantissa.prebuilt(); assert m.get('prebuilt'), m; print('prebuilt', m['prebuilt'], m['archs'])"
+          & "$d\python\python.exe" -c "import sys; sys.path[:0] = [r'$root', r'$root\tools', r'$root\third_party\llama.cpp\gguf-py']; import mantissa, gguf, textual, numpy, jinja2, regex, yaml, PIL, psutil, jsonschema, requests, tqdm; m = mantissa.prebuilt(); assert m.get('prebuilt'), m; assert mantissa.IK2_EXE.exists(); import strata_tokenizer; print('prebuilt', m['prebuilt'], m['archs'])"
           if ($LASTEXITCODE -ne 0) { throw "the bundled Python is missing a package, or the engine is not seen as prebuilt" }
           # Mantissa's window: WebView2 (the runner has its Runtime, as Windows 10 and 11 do) shows Mantissa's page,
           # served for the test, and its storage works (Mantissa.exe --self-test)
@@ -364,6 +373,57 @@ jobs:
           try { Invoke-WebRequest "http://127.0.0.1:18090/health" -UseBasicParsing -TimeoutSec 3 | Out-Null } catch { $up = $false }
           if ($up) { throw "the server still answers after Mantissa's window closed" }
           Write-Host "Mantissa.exe: started the server, showed its page, stopped it with its window"
+          # the first setup in the app's window, with no console: a made-up setup (serve/ui_dev.py --setup:
+          # tools/setup_web.py's page) answered through its page's API, then the mock engine's page replaces it
+          $e2s = "$env:RUNNER_TEMP\app-e2e-setup"
+          New-Item -ItemType Directory -Force $e2s | Out-Null
+          "@echo off`r`nset MANTISSA_DEMO_PACE=0.05`r`nset MANTISSA_STOP_LONGEST_S=30`r`n`"$py`" -u `"$root\serve\ui_dev.py`" --setup --port 18091`r`nexit /b %errorlevel%`r`n" | Set-Content -Encoding ascii "$e2s\START-TEST.bat"
+          # (the windows already open - the runner's own terminal - are not Mantissa's)
+          $before = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { $_.Id })
+          $app = Start-Process "$d\Mantissa.exe" -PassThru -ArgumentList "--start", "$e2s\START-TEST.bat"
+          $note = "$e2s\.mantissa-app-ready.json"
+          $url = $null
+          for ($i = 0; $i -lt 90 -and -not $url; $i++) {
+            Start-Sleep 1
+            try { $n = Get-Content $note -Raw | ConvertFrom-Json; if ($n.state -eq "setup" -and $n.url) { $url = $n.url } } catch {}
+          }
+          if (-not $url) { Get-Content "$e2s\mantissa-output.log" -ErrorAction SilentlyContinue; throw "the setup's page never came" }
+          $consoles = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Id -notin $before -and $_.Id -ne $app.Id }
+          if ($consoles) { $consoles | Format-Table Id, Name, MainWindowTitle | Out-String | Write-Host; throw "a console window opened beside Mantissa's" }
+          $base, $tok = $url -split '/\?t='
+          $h = @{ "X-Setup-Token" = $tok }
+          # (the choices' card - the model, its quant, the context, the models folder, the speed test: each its
+          #  default, the folder one of the test's - then nothing more; any other question: its default)
+          for ($n = 0; $n -lt 6; $n++) {
+            $q = $null
+            for ($i = 0; $i -lt ($(if ($n) { 20 } else { 100 })) -and -not $q; $i++) {
+              $q = (Invoke-RestMethod "$base/api/state?rev=-1" -Headers $h).question
+              if (-not $q) { Start-Sleep -Milliseconds 300 }
+            }
+            if (-not $q) { if ($n) { break } else { throw "the setup did not ask its choices" } }
+            $v = switch ($q.kind) {
+              "choices" { $m = $q.models[[int]$q.model]; @{ model = [int]$q.model; quant = [int]$m.quant; context = [int]$m.context; folder = "$e2s\models"; measure = $true } }
+              "folder" { "$e2s\models" } "yn" { "y" } "choose" { [int]$q.default } default { $q.values[$q.default] } }
+            Write-Host "the setup asks ($($q.kind)): $($q.question) -> $v"
+            Invoke-RestMethod -Method Post "$base/api/answer" -Headers $h -ContentType "application/json" -Body (@{ id = $q.id; value = $v } | ConvertTo-Json -Depth 4) | Out-Null
+            for ($i = 0; $i -lt 50; $i++) {       # (the next question is another one)
+              $now = (Invoke-RestMethod "$base/api/state?rev=-1" -Headers $h).question
+              if (-not $now -or $now.id -ne $q.id) { break }
+              Start-Sleep -Milliseconds 100
+            }
+          }
+          $served = $false
+          for ($i = 0; $i -lt 90 -and -not $served; $i++) {
+            Start-Sleep 1
+            try { $n = Get-Content $note -Raw | ConvertFrom-Json; $served = $n.url -like "http://127.0.0.1:18091/*" } catch {}
+          }
+          Start-Sleep 4
+          Write-Host "Mantissa.exe's log:"; Get-Content "$e2s\mantissa-app.log" -ErrorAction SilentlyContinue
+          if (-not $served) { Get-Content "$e2s\mantissa-output.log" -ErrorAction SilentlyContinue | Select-Object -Last 60; throw "the server's page never followed the setup's" }
+          if (-not (Select-String -Path "$e2s\mantissa-app.log" -Pattern "the server listens" -Quiet)) { throw "the window did not move on to the server's page" }
+          if (-not $app.CloseMainWindow()) { throw "Mantissa.exe has no window to close" }
+          if (-not $app.WaitForExit(120000)) { throw "Mantissa.exe did not end after its window closed (after the setup)" }
+          Write-Host "Mantissa.exe: the setup in its window, no console, then the server's page"
           # the setup itself, up to the GPU check (no GPU here): it must not ask for a CUDA toolkit or a compiler
           $out = & "$d\python\python.exe" "$d\mantissa.py" --check --plain 2>&1 | Out-String
           Write-Host $out
@@ -388,8 +448,9 @@ jobs:
           foreach ($f in "Mantissa.exe", "START-MANTISSA.bat", "build\mantissa.exe", "build-vision\bin\mantissa-vision.exe", "python\python.exe", "mantissa.ico") {
             if (-not (Test-Path "$dir\$f")) { throw "not installed: $f" }
           }
-          $lnk = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Mantissa\Mantissa.lnk"
-          if (-not (Test-Path $lnk)) { throw "no Start menu entry ($lnk)" }
+          $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs"
+          if (-not (Test-Path "$menu\Mantissa.lnk")) { throw "no Start menu entry ($menu\Mantissa.lnk)" }
+          if (Test-Path "$menu\Mantissa") { throw "a Start menu folder besides the one entry ($menu\Mantissa)" }
           & "$dir\python\python.exe" "$dir\mantissa_app.py" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "the installed Mantissa does not start" }
           # the in-app update, as after the dashboard's Update in Mantissa's window (MANTISSA_APP): the starter runs the
@@ -416,10 +477,17 @@ jobs:
           Write-Host "in-app update: Mantissa.exe opened again"
           Start-Sleep -Seconds 5
           Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$dir\", 'OrdinalIgnoreCase') } | Stop-Process -Force
+          Set-Content "$dir\mantissa-qwen4-35b.json" "{}"
+          Set-Content "$dir\mantissa-qwen4-35b.experts-learned.bin" "x"
+          New-Item -ItemType Directory "$dir\left-by-another-version" | Out-Null
+          Set-Content "$dir\left-by-another-version\x.txt" "x"
           $un = Start-Process "$dir\unins000.exe" -Wait -PassThru -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
           if ($un.ExitCode -ne 0) { throw "the uninstaller exited with $($un.ExitCode)" }
           Start-Sleep -Seconds 3
           if (Test-Path "$dir\build\mantissa.exe") { throw "the uninstaller left the engine behind" }
+          # what Mantissa writes there itself (a config, the experts it learned, a file of another version): gone too,
+          # so installing again starts from the setup
+          if (Test-Path $dir) { throw "the uninstaller left $dir behind: $((Get-ChildItem -Recurse -Name $dir) -join ', ')" }
           Write-Host "installer: ok"
       - uses: actions/upload-artifact@v4
         with:

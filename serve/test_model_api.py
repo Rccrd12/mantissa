@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -237,7 +238,8 @@ class Pull(Api):
         ev = [json.loads(x) for x in body.splitlines()]
         self.assertEqual(ev[-1], {"status": "success"})
         down = [e for e in ev if e.get("total")]
-        self.assertTrue(down and down[-1]["total"] == 3 * 10 ** 9)
+        # (the whole download as the page's row says it: the model's files and its vision tower)
+        self.assertTrue(down and down[-1]["total"] == max(3 * 10 ** 9, self.svc.pull_slot().current.expected))
         self.assertEqual(self.req("GET", "/api/pull/status")[1]["pull"]["state"], "success")
 
     def test_pull_not_in_catalog_and_failure(self):
@@ -261,6 +263,131 @@ class Pull(Api):
         self.assertEqual(self.req("POST", "/api/pull/cancel", {})[1], {"cancelled": True})
         first.proc.wait(10)
         self.assertEqual(first.snapshot()["state"], "cancelled")
+
+    def test_no_restart_and_no_leftovers_while_a_model_downloads(self):
+        """A restart (switch, saved settings, Turbo) ended the setup that downloads (its output pipe closed); the
+        folder being downloaded showed as files no model uses, with Delete."""
+        self.hook("import time\ntime.sleep(30)\n")
+        p = self.svc.pull_slot().start("qwen4-35b", None)
+        self.addCleanup(p.cancel)
+        part = self.d / "Qwen4-35B-A3B-Q4_K_M"
+        part.mkdir()
+        (part / "x.gguf").write_bytes(b"x" * (2 << 20))
+        os.environ["MANTISSA_RESTART_ON_UPDATE"] = "1"
+        s, b = self.req("POST", "/api/models/switch", {"file": self.other.name})
+        self.assertEqual(s, 400)
+        self.assertIn("downloading", b["error"]["message"])
+        self.assertEqual(self.req("POST", "/api/models/settings", {"file": self.cfg.name, "settings": {"context": 32768}})[0], 400)
+        self.assertEqual(self.req("GET", "/api/models")[1]["leftovers"]["items"], [])
+        s, b = self.req("POST", "/api/models/leftovers", {"path": str(part)})
+        self.assertEqual(s, 400)
+        self.assertTrue(part.is_dir())
+
+    @unittest.skipIf(os.name == "nt", "a process group on POSIX; Windows ends the tree with taskkill /T")
+    def test_cancel_ends_what_the_setup_started(self):
+        """Cancel ended the setup but not the curls it runs, which went on writing the files."""
+        pidfile = self.d / "child.pid"
+        self.hook("import subprocess,sys,time\n"
+                  f"c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                  f"open({str(pidfile)!r}, 'w').write(str(c.pid))\ntime.sleep(60)\n")
+        p = self.svc.pull_slot().start("qwen4-35b", None)
+        for _ in range(100):
+            if pidfile.exists() and pidfile.read_text():
+                break
+            time.sleep(0.05)
+        child = int(pidfile.read_text())
+        p.cancel()
+        p.proc.wait(10)
+        for _ in range(100):
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            try:                                          # (a zombie of the setup's: reaped by nobody here)
+                if open(f"/proc/{child}/stat").read().split()[2] == "Z":
+                    break
+            except OSError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("the setup's child process outlived Cancel")
+
+    def test_a_downloaded_model_does_not_take_over_the_next_start(self):
+        """The setup's new config was the newest file: the next start picked it instead of the model in use."""
+        self.hook("print('ok')\n")
+        os.utime(self.other, (time.time() - 100, time.time() - 100))
+        os.utime(self.cfg, (time.time() - 50, time.time() - 50))
+        script = f"import os\nopen({str(self.d / 'mantissa-new.json')!r}, 'w').write('{{}}')\n"
+        self.hook(script)
+        p = self.svc.pull_slot().start("qwen4-35b", None)
+        p.proc.wait(10)
+        for _ in range(100):
+            if p.state == "success":
+                break
+            time.sleep(0.05)
+        self.assertGreaterEqual(self.cfg.stat().st_mtime, (self.d / "mantissa-new.json").stat().st_mtime)
+
+    def test_what_the_setup_does_after_the_bytes(self):
+        """The bar stayed at "32 GB of 32 GB · 100% · 195 MB/s" with Cancel for minutes while the setup read the files'
+        sha256 and built the pack and the MTP drafter; and it said 32 GB beside the row's 33 (the vision tower after)."""
+        p = model_pull.Pull("qwen4-35b", [sys.executable, "-c", "import time; time.sleep(30)"], expected=33_000_000_000)
+        self.addCleanup(p.cancel)
+        snap = lambda: {k: p.snapshot()[k] for k in ("state", "phase", "phase_percent", "completed", "total", "percent")}  # noqa: E731
+        p._line("=== Step 5: the model's files ===")
+        self.assertEqual((p.state, p.phase), ("starting", None))
+        p._line("Downloading the model ...")
+        self.assertEqual((p.state, p.phase), ("downloading", "download"))
+        p._line("16.0 / 32.0 GB (50%) · 195 MB/s · 2 files at once")
+        self.assertEqual(snap(), {"state": "downloading", "phase": "download", "phase_percent": None,
+                                  "completed": 16_000_000_000, "total": 33_000_000_000, "percent": 48})
+        p._line("32.0 / 32.0 GB (100%) · 195 MB/s · 0 files at once")
+        p._line("checking Qwen4-UD-IQ4_XS-00001-of-00002.gguf's sha256 ...")
+        self.assertEqual(snap()["phase"], "finish")
+        p._line("checking Qwen4-UD-IQ4_XS-00001-of-00002.gguf: 5.1 / 20.5 GB")
+        self.assertEqual((snap()["phase"], snap()["phase_percent"], p.snapshot()["bytes_per_s"]), ("check", 24, None))
+        p._line("checking Qwen4-UD-IQ4_XS-00001-of-00002.gguf: 20.5 / 20.5 GB")
+        p._line("[ok] Qwen4-UD-IQ4_XS-00001-of-00002.gguf downloaded")
+        self.assertEqual(snap()["phase"], "finish")
+        p._line("=== Step 6: the pack ===")
+        p._line("Building the pack (a few minutes) ...")
+        p._line("[20/40] tensors of the pack")
+        self.assertEqual((snap()["phase"], snap()["phase_percent"]), ("prepare", 25))
+        p._line("The MTP drafter from the model's NextN block (its 256 experts requantized to 2 bits; a few minutes) ...")
+        p._line("[128/256] the MTP drafter's experts (40 s)")
+        self.assertEqual((snap()["phase"], snap()["phase_percent"]), ("prepare", 75))
+        p._line("[256/256] the MTP drafter's experts (80 s)")
+        p._line("[ok] pack: built")
+        self.assertEqual(snap()["phase"], "finish")
+        p._line("Downloading the vision tower ...")                # (after the model: its total carries on)
+        p._line("0.5 / 0.9 GB (55%) · 90 MB/s")
+        self.assertEqual(snap(), {"state": "downloading", "phase": "download", "phase_percent": None,
+                                  "completed": 32_500_000_000, "total": 33_000_000_000, "percent": 98})
+        p._line("Measuring the speed on this PC (a few minutes) ...")
+        self.assertEqual((snap()["phase"], snap()["phase_percent"]), ("measure", None))
+        self.assertTrue(p.active())
+        p.cancel()
+        p._line("12.0 / 32.0 GB")                                # (after Cancel: nothing changes it)
+        self.assertEqual(snap()["state"], "cancelled")
+
+    def test_the_quant_being_set_up_is_not_a_downloaded_one_yet(self):
+        """The quant's files were whole before the setup checked them and built its pack: it showed among the downloaded
+        quants ("Not set up") and its row with the progress and Cancel went away."""
+        from serve.test_models import qwen_cfg
+        qwen_cfg(self.d)
+        key = "qwen4-35b-iq4_xs"
+        whole = [{"id": key, "model": "qwen4-35b-a3b", "quant": "unsloth UD-IQ4_XS", "folder": str(self.d / "IQ4_XS"),
+                  "bytes": 1, "ready": True, "why": None, "can_switch": True}]
+        with mock.patch.object(model_pull.models, "downloaded_quants", return_value=whole):
+            self.assertEqual([q["id"] for q in self.req("GET", "/api/models")[1]["quants"]], [key])
+            installed = {c["id"]: c["installed"] for c in self.req("GET", "/api/catalog")[1]["models"]}
+            self.assertTrue(installed[key])                     # (its pack built: the Qwen4 config switches to it)
+            self.hook("import time\ntime.sleep(30)\n")
+            p = self.svc.pull_slot().start(key, None)
+            self.addCleanup(p.cancel)
+            self.assertEqual(self.req("GET", "/api/models")[1]["quants"], [])
+            installed = {c["id"]: c["installed"] for c in self.req("GET", "/api/catalog")[1]["models"]}
+            self.assertFalse(installed[key])
+        self.assertGreater(p.expected, 30e9)                    # (the row's size: the model and its vision tower)
 
     def test_progress_line(self):
         m = model_pull.PROGRESS.search("  12.3 / 96.5 GB (13%) · 40 MB/s · 4 files at once")
@@ -297,6 +424,54 @@ class OtherQuantsTest(unittest.TestCase):
         self.assertEqual([m["id"] for m in self.cat(ccs=(70,))], every)
         self.assertEqual([m["id"] for m in self.cat(ccs=(61, 89))], every)
         self.assertEqual([m["id"] for m in self.cat(ccs=())], every)  # (no GPU readable: the setup's check says)
+
+    def test_inkling_where_its_engine_and_gpu_are(self):
+        """Inkling 2 Mini: a model of its own (not under Qwen4's quants), offered with its engine and an RTX 30 on."""
+        exe = self.root / "mantissa-ik2"
+        with mock.patch.object(model_pull, "IK2_EXE", exe):
+            self.assertNotIn("inkling-2-mini", [m["id"] for m in self.cat(ccs=(120,))])   # (no engine: Linux)
+            exe.write_bytes(b"x")
+            ink = [m for m in self.cat(ccs=(120,)) if m["id"] == "inkling-2-mini"]
+            self.assertEqual(len(ink), 1)
+            self.assertEqual((ink[0]["family"], ink[0]["group"], ink[0]["model"], ink[0]["installed"]),
+                             ("ik2", "model", "inkling-2-mini", False))
+            self.assertNotIn("inkling-2-mini", [m["id"] for m in self.cat(ccs=(75,))])   # (an RTX 20: Qwen4 only)
+            self.assertNotIn("inkling-2-mini", [m["id"] for m in self.cat(ccs=())])      # (no GPU readable)
+            self.assertIn("inkling-2-mini", [m["id"] for m in self.cat(ccs=(75, 86))])
+            (self.root / "mantissa-inkling-2-mini.json").write_text(json.dumps(
+                {"exe": "mantissa-ik2", "installer": {"family": "ik2", "quant": "UD-Q4_K_XL"}}))
+            with mock.patch.object(model_pull.models, "config_paths",
+                                   return_value=[self.root / "mantissa-inkling-2-mini.json"]):
+                ink = [m for m in self.cat(ccs=(86,)) if m["id"] == "inkling-2-mini"]
+            self.assertTrue(ink[0]["installed"])
+
+    def test_inkling_as_the_setup_has_it(self):
+        sys.path.insert(0, str(model_pull.ROOT))
+        import mantissa
+        ident, fam, key, _ = model_pull.INKLING
+        self.assertIn(ident, mantissa.INKLING_IDS)
+        self.assertEqual((model_pull.INKLING_MIN_CC, model_pull.INKLING_GB), (mantissa.INKLING_MIN_CC, mantissa.INKLING_GB))
+        self.assertEqual(model_pull.IK2_EXE, mantissa.IK2_EXE)
+        cmd = model_pull.setup_command(ident, None)
+        a = argparse.Namespace(model=cmd[cmd.index("--model") + 1], qwen_quant=None)
+        self.assertIsNone(mantissa.model_option(a))
+        self.assertEqual(a.family, "ik2")
+
+    def test_another_qwen_quant_leaves_the_qwen_config_as_it_is(self):
+        """The page's download of another Qwen4 quant rewrote the Qwen4 config (maybe the one running): its settings
+        reset, its port 8080 again, the drafter measured beside the model running.  Now only the files and the pack:
+        the page's Switch points the config at them."""
+        got = []
+        slot = model_pull.Puller(self.root, lambda ident, cfg, keep_config=False: got.append(keep_config) or
+                                 [sys.executable, "-c", "print('ok')"])
+        slot.start("qwen4-35b", None).proc.wait(10)
+        self.assertEqual(got, [False])                     # (no Qwen4 config yet: the setup writes it)
+        from serve.test_models import qwen_cfg
+        qwen_cfg(self.root)
+        slot.start("qwen4-35b-q4_k_m", None).proc.wait(10)
+        self.assertEqual(got, [False, True])
+        self.assertIn("--keep-config", model_pull.setup_command("qwen4-35b-q4_k_m", None, True))
+        self.assertIn('ap.add_argument("--keep-config"', (model_pull.ROOT / "mantissa.py").read_text(encoding="utf-8"))
 
     def test_setup_commands(self):
         cmd = model_pull.setup_command("qwen4-35b", {"installer": {"models_dir": "/m"}})

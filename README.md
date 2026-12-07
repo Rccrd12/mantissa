@@ -31,7 +31,7 @@ On an RTX 5070 Laptop 8 GB with UD-IQ4_XS and the DFlash 2 drafter, through the 
 
 Prompts are read at 1,000–1,500 tok/s up to a few thousand tokens, at about 1,850–1,900 tok/s at 16–32K, and still at about 1,200 tok/s at 120K tokens, where it decodes at 50–54 tok/s. Code is where the drafter guesses best: on prose fewer drafts are accepted, and the decode is slower.
 
-On 8 GB the setup now recommends ISTA-DASLab's [GSQ-RCO IQ3_XXS](docs/MODELS.md#qwen4-35b-a3b): the same decode (87.6 tok/s writing code, against 84.4 for UD-IQ4_XS in the same runs), prompts read 9–15% faster, 4 GB more RAM free and a smaller download.
+On 8 GB with 32 GB of RAM the setup recommends unsloth's [UD-IQ4_XS](docs/MODELS.md#qwen4-35b-a3b): as fast as ISTA-DASLab's GSQ-RCO IQ3_XXS with DFlash 2 writing code, with better answers (on structured output IQ3_XXS is now about 7% faster). With less RAM it recommends GSQ-RCO IQ3_XXS: the same decode (87.6 tok/s writing code, against 84.4 for UD-IQ4_XS in the same runs), prompts read 9–15% faster, 4 GB more RAM free and a smaller download.
 
 Against other engines on the same laptop, a 64K context, three prompts of 65, 2,200 and 5,500 tokens, 256 greedy tokens each:
 
@@ -45,6 +45,8 @@ Against other engines on the same laptop, a 64K context, three prompts of 65, 2,
 Unsloth Studio and llama.cpp ran Unsloth's UD-Q4_K_S, a day earlier. Mantissa on that same file, with its MTP drafter, decoded at 54–61 tok/s.
 
 Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 pack, in turns: 23–27 tok/s, and 242 tok/s on the long prompt (Mantissa in the same session, with the MTP drafter: 49–56 and 1,178). [All the numbers →](docs/models/qwen4-35b-a3b.md#benchmarks)
+
+Against [Basalt](https://github.com/jesdga95/basalt) 0.7.1 on the same laptop, on basalt-bench's JSON prompt (greedy): Mantissa decodes at 172–175 tok/s with GSQ-RCO IQ3_XXS and about 154 with UD-IQ4_XS, Basalt at 191 with its NVFP4 experts.
 
 **On bigger GPUs.** On one RTX PRO 6000 cut down to 8–32 GB, against llama.cpp on the same UD-IQ4_XS: from 8 to 16 GB Mantissa decodes 1.4–1.7× faster than llama.cpp's best and reads prompts 1.1–1.9× faster. From 24 GB, where the whole model fits in VRAM, llama.cpp with its MTP drafting is faster (Mantissa 0.8× on mixed prompts, 0.5–0.6× reading prompts), and Mantissa stays ahead only on code. Strata 0.2.28 on the same file and cards decodes as fast as Mantissa on 8–12 GB, faster from 16 GB (up to 1.2×), and reads prompts 1.6–2× faster from 8 GB; Mantissa is ahead of it on code (1.2–1.4×) and on 6 GB (1.36×), and on the 8 GB laptop with the same file and 16–19 GB of RAM free, where Strata reads part of its experts from the SSD, it decodes 3.3–6.4× faster than Strata. [Why, and what is missing →](docs/models/qwen4-35b-a3b.md#on-gpus-with-16-gb-or-more)
 
@@ -71,7 +73,7 @@ Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 p
 ## The engine
 
 * **Experts in RAM, a VRAM cache of the ones in use.** The cache follows the conversation, and it gives VRAM back when the desktop needs it.
-* **The CPU computes the experts that miss.** Copying an expert over PCIe costs more than computing it where it sits, so the GPU and the CPU work side by side.
+* **The CPU computes the experts that miss.** The GPU and the CPU work side by side; on an RTX 50, where the GPU's tensor cores leave it room and the CPU computes a pack's experts slower than the link carries them, a share of the misses is copied over PCIe from RAM and computed on the GPU instead.
 * **Drafting that doesn't change the answer.** Qwen4's DFlash 2 drafter (or its own MTP block) and Inkling's DSpark drafter propose tokens, and the model checks every one.
 * **Long contexts on small cards.** INT8 / FP8 KV caches that take memory only as the conversation grows, with most of it in RAM when VRAM is short.
 * **A server and a dashboard.** OpenAI, Anthropic and Responses APIs with streaming, tool calls, pictures and thinking levels, plus a chat dashboard in the browser. A `max_tokens` past the end of the context is lowered to the room the prompt leaves, as llama.cpp does, so agents' long budgets don't fail.
@@ -84,7 +86,7 @@ Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 p
 You need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 6 GB of VRAM or more (8 GB recommended), the NVIDIA driver 580 or newer, 32 GB of RAM and about 40 GB free on an SSD.
 
 1. Download **[Mantissa-Setup.exe](https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe)** and double-click it. It installs for your user only, with no admin rights, and brings everything it needs: no CUDA toolkit, Visual Studio or Python. The installer isn't signed yet, so Windows may say it protected your PC: click **More info**, then **Run anyway**.
-2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long your conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it (27.1 GB on a GPU under 10 GB, ISTA-DASLab's GSQ-RCO IQ3_XXS, after showing you the size and asking), offers the DFlash 2 drafter (0.8 GB), and builds its index.
+2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long your conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it (32.0 GB on a GPU under 10 GB with 32 GB of RAM, unsloth's UD-IQ4_XS; 27.1 GB with less RAM, ISTA-DASLab's GSQ-RCO IQ3_XXS; after showing you the size and asking), offers the DFlash 2 drafter (0.8 GB), and builds its index.
 3. The chat, the monitor and the models open in Mantissa's own window, with no model loaded until you pick one on its Models page (the same page works in a browser at http://127.0.0.1:8080, and on your phone from Settings › Use on your phone). Other programs can use the same model at `http://127.0.0.1:8080/v1` (OpenAI) or `/v1/messages` (Anthropic).
 
 Closing Mantissa's window stops it.
@@ -100,7 +102,7 @@ git clone https://github.com/Rccrd12/mantissa && cd mantissa
 ./mantissa.sh          # Windows: START-MANTISSA.bat
 ```
 
-The first run checks the PC, builds the engine, asks before downloading the model (27.1 GB on a GPU under 10 GB) and the drafter (0.8 GB) and opens the dashboard on http://127.0.0.1:8080. More in [the Qwen4 guide](docs/models/qwen4-35b-a3b.md#quick-start).
+The first run checks the PC, builds the engine, asks before downloading the model (32.0 GB on a GPU under 10 GB with 32 GB of RAM) and the drafter (0.8 GB) and opens the dashboard on http://127.0.0.1:8080. More in [the Qwen4 guide](docs/models/qwen4-35b-a3b.md#quick-start).
 
 **Inkling 2 Mini** (NVIDIA RTX 30 or newer, 4 GB of VRAM or more, 24 GB of RAM): built from the source on Linux and Windows: [the Inkling guide](docs/models/inkling-2-mini.md#build-from-source-linux-and-windows).
 
@@ -111,6 +113,8 @@ Both answer as an OpenAI- and Anthropic-compatible server. Numbers from your own
 ## Credits
 
 The Inkling engine is based on [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini), which built the Inkling engine for Inkling 2 Mini: the loop, the path that keeps every expert in VRAM, the tensor-core kernels for NVFP4 experts and attention, FP8 KV, and speculative decoding with the official DSpark drafter. That work is part of [Project Maya](https://github.com/mw00/project-maya) by Peasant Smith ([@mw00](https://github.com/mw00)) and the Maya contributors, which grew out of [Strata](https://github.com/Niko1221/Strata) by Niko1221. Most of the core is offered back to Project Maya in [mw00/project-maya#1095](https://github.com/mw00/project-maya/pull/1095).
+
+The Qwen4 decode window's dense projections on int8 tensor cores and its PCIe rules (a share only on layers with 4 or more misses, the experts with the most tokens first) come from [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (MIT).
 
 Contributions to the original Inkling project that this one builds on:
 * [@ImagineNotChetng](https://github.com/ImagineNotChetng): the 8 GB cache and CPU miss path, and `ik2-mini-8gb.json` ([#4](https://github.com/alesha-pro/maya-inkling-mini/pull/4)), which is where this project started.

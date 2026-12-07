@@ -276,6 +276,22 @@ int tasks_per_thread() {
     }();
     return v;
 }
+// MANTISSA_POOL_FUSED=0: a native layer's CPU experts in three phases (gate/up rows, the quantization on the host, down
+// rows) as before 2.0.1, instead of one batch where each expert's down rows follow its own gate/up rows (the A/B arm).
+bool pool_fused() {
+    static const bool v = [] { const char* e = std::getenv("MANTISSA_POOL_FUSED"); return !(e && e[0] == '0'); }();
+    return v;
+}
+// The fused batch's parts per thread: MANTISSA_POOL_TASKS when set, else 8 (Basalt's AVX-2 value; its quarter-size
+// tail parts keep the claims few enough).
+int fused_tasks_per_thread() {
+    static const int v = [] {
+        const char* e = std::getenv("MANTISSA_POOL_TASKS");
+        const int k = e ? std::atoi(e) : 8;
+        return k >= 1 && k <= 32 ? k : 8;
+    }();
+    return v;
+}
 // MANTISSA_POOL_TAIL=1: where a slow pool phase lost its time (the GPU waits on the slowest task of every layer's
 // phase).  Each task's thread, start and end are recorded; every 4096 phases one line gives the phase time's
 // percentiles and, for the phases over 100 us, whether the slowest thread was held MID-TASK (its task ran more
@@ -333,6 +349,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works) : host_works_(h
     strata::core::diag_pool_fn().store(&diag_active_pool);
     split_.resize((size_t) kMaxSplit);
     split_multi_.resize((size_t) kMaxSplitMulti);
+    fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
     if (host_works_) raise_priority_this_thread();   // the host runs jobs too: the same priority as its workers
     threads_.reserve((size_t) n_);
     unsigned long long all_mask = 0;   // the pool's cores, for MANTISSA_POOL_PIN=soft
@@ -507,6 +524,29 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const int e = (int) i / parts_b_, part = (int) i % parts_b_;
             const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
+        } else if (mode_ == 8) {
+            // the fused batch: every gate/up part (all claimed before any down part), then the down parts
+            const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
+            if ((int) i < n * pg) {
+                const int e = (int) i / pg, part = (int) i % pg;
+                native_gu_range(e, part_row(part, pg, (int) nfmt_->n_ff), part_row(part + 1, pg, (int) nfmt_->n_ff));
+                FusedExpert& fe = fused_[(size_t) e];
+                if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {   // the expert's last gate/up part
+                    native_quantize(e);
+                    fe.ready.store(1, std::memory_order_release);
+                }
+            } else {
+                const int k = (int) i - n * pg, e = k / pd, part = k % pd;
+                const int r0 = part_row(part, pd, (int) nfmt_->n_embd), r1 = part_row(part + 1, pd, (int) nfmt_->n_embd);
+                // every gate/up part was claimed before this one, so this waits only for parts already running; the
+                // wait would leave the memory bus idle, so it first reads this part's down rows into the cache
+                if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
+                    prefetch_until_ready(e, mjobs_[e].blob + nfmt_->down_off + (size_t) r0 * nfmt_->d_row,
+                                         (size_t) (r1 - r0) * nfmt_->d_row);
+                    wait_ready(e);
+                }
+                native_down_range(e, r0, r1);
+            }
         } else if (mode_ >= 5) {
             // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows
             const int per = (int) (mode_ == 5 ? nfmt_->n_ff : nfmt_->n_embd);   // (the model's sizes, not cpu::H/FF)
@@ -514,34 +554,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             for (int64_t r = g0; r < g1;) {
                 const int e = (int) (r / per), r0 = (int) (r % per);
                 const int r1 = (int) std::min<int64_t>(per, r0 + (g1 - r));
-                SplitBufMulti& sb = split_multi_[(size_t) e];
-                if (mode_ == 5 && nfmt_->gu_type == 42 && q2_own_kernels()) {
-                    // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
-                    thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
-                    float* gp[MAXT];
-                    float* up[MAXT];
-                    for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
-                    const int nbk = (int) (nfmt_->n_embd / 64);
-                    q2_rows_any(mjobs_[e].blob, nfmt_->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
-                    q2_rows_any(mjobs_[e].blob + nfmt_->up_off, nfmt_->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
-                    for (int t = 0; t < mjobs_[e].nt; ++t)
-                        for (int r = r0; r < r1; ++r)
-                            sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
-                } else if (mode_ == 5) {
-                    float* ff[MAXT];
-                    for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
-                    native_gu_rows(*nfmt_, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-                } else if (nfmt_->d_type == 42 && q2_own_kernels()) {
-                    // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
-                    const ActQ* a2[MAXT];
-                    for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
-                    q2_rows_any(mjobs_[e].blob + nfmt_->down_off, nfmt_->d_row, (int) (nfmt_->n_ff / 64), a2,
-                                mjobs_[e].nt, mjobs_[e].out, r0, r1);
-                } else {
-                    const void* hq[MAXT];
-                    for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
-                    native_down_rows(*nfmt_, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
-                }
+                if (mode_ == 5) native_gu_range(e, r0, r1);
+                else native_down_range(e, r0, r1);
                 r += r1 - r0;
             }
         } else {
@@ -566,6 +580,87 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         }
         if (tr) tr_end_[i] = now_ns();
         done_.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void ExpertPool::native_gu_range(int e, int r0, int r1) {
+    SplitBufMulti& sb = split_multi_[(size_t) e];
+    const ExpertJobMulti& j = mjobs_[e];
+    if (nfmt_->gu_type == 42 && q2_own_kernels()) {
+        // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
+        thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
+        float* gp[MAXT];
+        float* up[MAXT];
+        for (int t = 0; t < j.nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
+        const int nbk = (int) (nfmt_->n_embd / 64);
+        q2_rows_any(j.blob, nfmt_->gu_row, nbk, j.act, j.nt, gp, r0, r1);
+        q2_rows_any(j.blob + nfmt_->up_off, nfmt_->gu_row, nbk, j.act, j.nt, up, r0, r1);
+        for (int t = 0; t < j.nt; ++t)
+            for (int r = r0; r < r1; ++r)
+                sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
+        return;
+    }
+    float* ff[MAXT];
+    for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
+    native_gu_rows(*nfmt_, j.blob, j.nact, j.nt, ff, r0, r1);
+}
+
+void ExpertPool::native_quantize(int e) {
+    SplitBufMulti& sb = split_multi_[(size_t) e];
+    for (int t = 0; t < mjobs_[e].nt; ++t)
+        if (nfmt_->d_type == 42 && q2_own_kernels()) act_quant_any(sb.ff[t], (int) nfmt_->n_ff, sb.a2[t]);
+        else native_quant_h(*nfmt_, sb.ff[t], sb.hq[t]);
+}
+
+void ExpertPool::native_down_range(int e, int r0, int r1) {
+    SplitBufMulti& sb = split_multi_[(size_t) e];
+    const ExpertJobMulti& j = mjobs_[e];
+    if (nfmt_->d_type == 42 && q2_own_kernels()) {
+        // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
+        const ActQ* a2[MAXT];
+        for (int t = 0; t < j.nt; ++t) a2[t] = &sb.a2[t];
+        q2_rows_any(j.blob + nfmt_->down_off, nfmt_->d_row, (int) (nfmt_->n_ff / 64), a2, j.nt, j.out, r0, r1);
+        return;
+    }
+    const void* hq[MAXT];
+    for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
+    native_down_rows(*nfmt_, j.blob, hq, j.nt, j.out, r0, r1);
+}
+
+int ExpertPool::part_row(int part, int parts, int rows) const {
+    // the last fused_tail_ parts are a quarter of the others: the threads that finish early pick up short parts, so
+    // the wait for the slowest one before an expert's down rows, and at the end of the layer, is a quarter of a part
+    const int small = (std::min)(fused_tail_, parts / 2), big = parts - small;
+    const int64_t units = 4 * (int64_t) (std::min)(part, big) + (std::max)(0, part - big);
+    return (int) ((int64_t) rows * units / (4 * (int64_t) big + small));
+}
+
+void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) {
+    // into the cache by a load a line (a software prefetch is a hint a core drops when its miss queue is full),
+    // checking every 4 KB whether the wait is already over
+    uint64_t acc = 0;
+    for (size_t o = 0; o < bytes; o += 64) {
+        acc += *(const volatile uint64_t*) (p + o);
+        if ((o & 4095) == 4032 && fused_[(size_t) e].ready.load(std::memory_order_relaxed) != 0) break;
+    }
+    warm_sink_.fetch_add(acc, std::memory_order_relaxed);
+}
+
+void ExpertPool::wait_ready(int e) {
+    uint32_t spins = 0;
+    std::chrono::steady_clock::time_point t0{};
+    while (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
+        strata_cpu_pause();
+        if ((++spins & 1023u) != 0) continue;
+        const auto now = std::chrono::steady_clock::now();
+        if (spins == 1024u) t0 = now;
+        else if (now - t0 > kStall) {
+            std::fprintf(stderr, "mantissa: the CPU expert pool stalled: the gate/up rows of expert %d of the batch did "
+                                 "not finish (%u of %d tasks done) - stopping the engine so the server can start it "
+                                 "again\n", e, done_.load(), njobs_);
+            std::fflush(stderr);
+            std::abort();
+        }
     }
 }
 
@@ -687,21 +782,42 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
+    const int threads = n_ + (host_works_ ? 1 : 0);
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         mjobs_ = jobs + b0;
         nfmt_ = &f;
-        const int threads = n_ + (host_works_ ? 1 : 0);
+        if (pool_fused() && n_ > 1) {
+            // one batch for the layer; the parts follow the two projections' shares of the bytes, and the batch's
+            // time is shared out the same way (the three steps overlap, so they are not timed apart)
+            const double gu_share = (double) f.down_off / (double) f.bytes;
+            const int tpt = fused_tasks_per_thread();
+            fused_n_ = nb;
+            fused_tail_ = threads;
+            fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
+            fused_d_parts_ = (std::min)((int) f.n_embd,
+                                        (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
+            for (int e = 0; e < nb; ++e) {
+                fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
+                fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
+            }
+            const int tasks = nb * (fused_gu_parts_ + fused_d_parts_);
+            if (tasks <= 0xffff) {
+                const auto a = std::chrono::steady_clock::now();
+                run_phase(8, tasks);   // (begin_batch's release publishes the counters above)
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+                ms_multi_gu += ms * gu_share;
+                ms_multi_down += ms * (1.0 - gu_share);
+                continue;
+            }
+        }
         mtasks_ = tasks_per_thread() * threads;
         mrows_ = (int64_t) nb * f.n_ff;
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_);
         const auto b = std::chrono::steady_clock::now();
-        for (int e = 0; e < nb; ++e)
-            for (int t = 0; t < mjobs_[e].nt; ++t)
-                if (f.d_type == 42 && q2_own_kernels()) act_quant_any(split_multi_[(size_t) e].ff[t], (int) f.n_ff, split_multi_[(size_t) e].a2[t]);
-                else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+        for (int e = 0; e < nb; ++e) native_quantize(e);
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         run_phase(6, mtasks_);

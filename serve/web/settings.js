@@ -49,7 +49,7 @@ const FIND = {
   tools: "mcp servers tools",
   savings: "usage savings prices dollars cost api start over",
   data: "data privacy clear delete chats browser",
-  about: "about version updates troubleshooting report log gpu cpu ram hardware",
+  about: "about version updates troubleshooting report log gpu cpu ram hardware setup again check folder",
 };
 const matches = (id, q) => {
   const text = `${PAGES[id].label} ${FIND[id]}`.toLowerCase();
@@ -330,7 +330,8 @@ function ChatDefaults({flash}) {
     } catch (e) { toast("error", "Not saved for other apps", e.message, 6000); }
   };
   const names = {reasoning_effort: "thinking", temperature: "temperature", top_p: "top-p", top_k: "top-k", min_p: "min-p", seed: "seed", max_tokens: "max tokens",
-                 repetition_penalty: "repetition penalty", frequency_penalty: "frequency penalty", presence_penalty: "presence penalty"};
+                 repetition_penalty: "repetition penalty", frequency_penalty: "frequency penalty", presence_penalty: "presence penalty",
+                 block_cjk: "CJK characters blocked"};
   const sharedNow = S.shared.on && S.shared.now && Object.keys(S.shared.now).length
     ? "API clients get now: " + Object.entries(S.shared.now).map(([k, v]) => `${names[k] || k} ${v}`).join(", ")
     : "API clients get them for anything they don't set themselves.";
@@ -364,6 +365,9 @@ function ChatDefaults({flash}) {
         <input class="input" inputmode="decimal" placeholder=${ph} value=${P[k]} aria-label=${`${label} penalty`}
           onInput=${(e) => set({[k]: e.target.value.replace(/[^\d.]/g, "")})}/></label>`)}
     </div></div><//>
+    ${S.health && S.health.block_cjk ? html`<${Group} cap="Answers">
+    <${Row} icon="chat" label="Block Chinese, Japanese and Korean characters" sub="Only in the answer: the thinking stays as the model writes it.">
+      <${Switch} label="Block Chinese, Japanese and Korean characters" on=${!!P.block_cjk} onChange=${(v) => set({block_cjk: v})}/><//><//>` : null}
     <${Group} cap="Other apps" note="The OpenAI and Anthropic APIs both take them: a request's own settings still win.">
     <${Row} icon="swap" label="Use these for other apps too" sub=${sharedNow}>
       <${Switch} label="Use these for other apps too" on=${S.shared.on} onChange=${share}/><//><//>`;
@@ -776,6 +780,35 @@ function facts() {
     ["Model folder", storage ? `${storage.path} · ${gb(storage.free, 0)} GB free of ${gb(storage.total, 0)} GB` : null],
   ].filter((r) => r[1] != null && r[1] !== "");
 }
+// Mantissa for Windows' window: the setup again and Mantissa's folder (the Start menu has only Mantissa)
+function ThisPC() {
+  const [a, setA] = useState(null);
+  useEffect(() => { api("api/app").then(setA, () => setA(null)); }, []);
+  if (!a || !a.window || !(a.setup || a.folder)) return null;
+  const setup = async () => {
+    const ok = await confirmDialog("Set Mantissa up again?",
+      "<p>The model closes and the setup opens in this window, as the first time:</p><ul>" +
+      "<li>it checks this PC again: the GPU, its driver, the RAM and the disk;</li>" +
+      "<li>you choose the model and its context again (a model already on this PC is used; nothing downloads without asking);</li>" +
+      "<li>then the model you chose starts.</li></ul>" + (S.busy ? "<p>The answer being written stops.</p>" : ""), "Set up again");
+    if (!ok) return;
+    try { await api("api/app/setup", {method: "POST", body: {}}); }
+    catch (e) { toast("error", "The setup did not start", e.message, 6000); return; }
+    S.hint = "The setup is starting…";
+    emit();
+    toast("info", "Setting Mantissa up again", "The model closes; the setup opens here in a few seconds.", 10000);
+  };
+  const folder = async () => {
+    try { await api("api/app/folder", {method: "POST", body: {}}); }
+    catch (e) { toast("error", "The folder did not open", e.message, 6000); }
+  };
+  return html`<${Group} cap="This PC">
+    ${a.setup ? html`<${Row} icon="refresh" label="Set up again" cls="set-row--wrap"
+      sub="Check this PC again, choose another model or context: the setup of the first start, in this window.">
+      <button type="button" class="btn btn--secondary btn--sm" onClick=${setup}>Set up again</button><//>` : null}
+    ${a.folder ? html`<${Row} icon="folder" label="Mantissa's folder" cls="set-row--wrap" sub=${a.path}>
+      <button type="button" class="btn btn--secondary btn--sm" onClick=${folder}>Open folder</button><//>` : null}<//>`;
+}
 function About() {
   const [log, setLog] = useState(null);
   const copy = async () => {
@@ -787,6 +820,7 @@ function About() {
     try { setLog(await fetchReport()); } catch (e) { toast("error", "No report", e.message, 5000); }
   };
   return html`<${UpdateCard}/>
+    <${ThisPC}/>
     <${Group} cap="This server"><dl class="facts">${facts().map(([k, v]) => html`<div class="facts__row"><dt>${k}</dt><dd>${v}</dd></div>`)}</dl><//>
     <${Group}>
     <${Row} icon="report" label="Troubleshooting" cls="set-row--wrap"

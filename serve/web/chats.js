@@ -375,13 +375,16 @@ const sleepOrVisible = (ms) => new Promise((ok) => {
 });
 const setHint = (t) => { S.hint = t || ""; emit(); };
 
+const STALL_MS = 45000;
 // One answer, streamed: a new one (POST), or - after a page reload - the one still running on the server (resumeJob)
 export async function answer(resumeJob = null) {
   const chat = S.current, messages = chat.messages;
   let m;
+  let blank = null;                                // (resumed: what was written so far, replaced once the server sends it)
   if (resumeJob) {
     m = messages[messages.length - 1];
-    Object.assign(m, {text: "", reasoning: "", tools: [], error: undefined, errorAfter: undefined, meta: undefined, speed: undefined,
+    blank = () => Object.assign(m, {text: "", reasoning: "", tools: []});
+    Object.assign(m, {error: undefined, errorAfter: undefined, meta: undefined, speed: undefined,
                       stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _th0: undefined});
   } else {
     // (level: the thinking level it was asked with, for its reasoning's card)
@@ -406,6 +409,7 @@ export async function answer(resumeJob = null) {
     }
     // the penalties the user set (blank: none sent - no model has any as a standard)
     for (const k of PENALTIES) if (P[k] !== "" && P[k] != null && Number.isFinite(+P[k])) body[k] = +P[k];
+    if (S.health && S.health.block_cjk) body.block_cjk = !!P.block_cjk;   // (Chat settings: out of the answer only)
     if (P.seed) body.seed = +P.seed;
     if (P.max) body.max_tokens = +P.max;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
@@ -437,9 +441,13 @@ export async function answer(resumeJob = null) {
   };
   const consume = async (r) => {
     const reader = r.body.getReader(), dec = new TextDecoder();
-    let buf = "";
+    let buf = "", idle = null;
+    // a connection that went dead without an error (a phone changing networks, a laptop waking): the server writes at
+    // least every 10 s (keep-alives), so 45 s of nothing ends this read and the page reconnects to the answer
+    const arm = () => { clearTimeout(idle); idle = setTimeout(() => reader.cancel().catch(() => {}), STALL_MS); };
     for (;;) {
-      const {value, done} = await reader.read();
+      arm();
+      const {value, done} = await reader.read().finally(() => clearTimeout(idle));
       if (done) break;
       buf += dec.decode(value, {stream: true});
       let nl;
@@ -461,6 +469,7 @@ export async function answer(resumeJob = null) {
         }
         if (j.error) { finished = true; throw Object.assign(new Error(j.error.message || "the engine reported an error"), {engine: true}); }
         if (j.usage) usage = j.usage;
+        if (j.strata_stopped) m.stopped = true;               // (stopped on the server: a switch or an unload)
         if (j.timings) m.timings = j.timings;
         if (j.strata_mcp) { onTool(m, j.strata_mcp); emit(); }
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
@@ -500,6 +509,7 @@ export async function answer(resumeJob = null) {
         if (r2.status === 404) throw gone;
         if (r2.ok) {
           setHint("");
+          if (blank && nRecv === 0) { blank(); blank = null; }   // (the answer again from its start: the old text goes now)
           t0 = Date.now();                         // (it reached the answer: the 10 minutes count from here again)
           await consume(r2);
           if (finished) return;
@@ -523,7 +533,7 @@ export async function answer(resumeJob = null) {
   };
   try {
     if (resumeJob) {
-      await follow(new Error("This answer was cut off when the page was reloaded, and the server no longer has it."));
+      await follow(new Error("Mantissa no longer has the rest of this answer (it keeps them for a day, and not across a restart)."));
     } else {
       const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
                                                      signal: controller.signal});
@@ -542,7 +552,11 @@ export async function answer(resumeJob = null) {
       m.error = `The connection to the answer was lost (${e.message || e}). Come back to this page or reload it to take ` +
                 "the answer up again - it runs to its end on the server, which keeps it for a day.";
       if (chat !== S.current) toast("error", "Connection lost", m.error, 6000);
-    } else { m.error = e.message || String(e); if (chat !== S.current) toast("error", "The request failed", m.error, 6000); }
+    } else {
+      // (fetch's own words - "Failed to fetch", "Load failed", "NetworkError…" - say nothing to a person)
+      m.error = e instanceof TypeError ? "No connection to Mantissa. Check that it is running, then try again." : e.message || String(e);
+      if (chat !== S.current) toast("error", "The request failed", m.error, 6000);
+    }
     // (a toast only for a chat not on screen: the open one shows the error under its answer, with Try again)
     if (m.error && m.time) m.errorAfter = Math.round((Date.now() - m.time) / 100) / 10;   // (the error's "after 2.9 s")
   }

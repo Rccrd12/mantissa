@@ -165,3 +165,20 @@ class StreamJobFiles(StreamJobs.__bases__[0]):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClientGone(unittest.TestCase):
+    """The web app's Stop before its answer had an id (a picture or a PDF still being read): the server sees the page
+    gone and runs nothing, instead of the whole answer for nobody."""
+
+    def test_a_closed_connection_is_seen(self):
+        import socket
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        h = type("H", (), {"connection": a})()
+        self.assertFalse(S.client_gone(h))
+        b.sendall(b"GET / HTTP/1.1\r\n")                   # (data from the client is not an end)
+        self.assertFalse(S.client_gone(h))
+        b.close()
+        a.recv(64)
+        self.assertTrue(S.client_gone(h))

@@ -23,6 +23,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_rope.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/mrope.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -40,6 +41,7 @@ bool overlaps(const void* a, size_t an, const void* b, size_t bn) {
 }
 __global__ void apply(const float* x, float* out, int rows, int width,
                       int n_rot, float theta_scale, const int* positions, const int32_t* mtab) {
+    STRATA_PDL_ENTRY();
     const int row = blockIdx.y;
     const int pair = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows || pair >= width / 2) return;
@@ -89,8 +91,7 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
     }
     // Match pinned host-side float powf before device fast powf/trigonometry.
     const float theta_scale = powf(freq_base, -2.0f / n_rot);
-    apply<<<dim3((head_dim / 2 + 127) / 128, rows), 128, 0,
-              static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, theta_scale, positions, mrope_table());
+    strata::kernels::pdl::launch(apply, dim3((head_dim / 2 + 127) / 128, rows), 128, 0, static_cast<cudaStream_t>(stream), x, out, rows, head_dim, n_rot, theta_scale, positions, mrope_table());
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

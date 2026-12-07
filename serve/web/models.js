@@ -21,10 +21,20 @@ export const MS = {data: null, err: null, add: false, edit: null, draft: null, t
                    moreQ: {}, want: null, check: "", saving: false, restart: null, del: null, gone: null, cat: null, catErr: null, loadBusy: null,
                    left: false};
 
+let loadingTimer = null;
 export async function loadModels() {
   try {
     MS.data = await api("api/models");
     MS.err = null;
+    // a switch or a restart already under way (the page was reloaded meanwhile): watched again, not offered again
+    const r = MS.data.restarting;
+    if (r && !MS.restart && MS.data.restarts) {
+      const m = MS.data.models.find((x) => x.file === r.to);
+      watchRestart({why: r.why, file: r.to, name: m ? titleOf(m) : r.to});
+    }
+    // a load this page did not start (a request, another window): read again until it is done
+    clearTimeout(loadingTimer);
+    if (MS.data.loading && !MS.loadBusy) loadingTimer = setTimeout(() => { if (S.view === "models") loadModels(); }, 2000);
     MS.plans = {};                                     // (read again when a Storage tab or a Delete asks)
     saidDeleted(MS.data.deleted);
     if (MS.want) {
@@ -72,6 +82,18 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 // a GPU as the Monitor names it: "RTX 5060 Ti", not "NVIDIA GeForce RTX 5060 Ti"
 const shortGpu = (n) => (n || "").replace(/^NVIDIA /, "").replace(/^GeForce /, "");
 // ------------------------------------------------------------------ Mantissa starting again (a switch, or new settings)
+// answers running or waiting on the server now: this page's own, or one it lost (a reload, a closed window, another
+// app) - they go on until they end, so the page alone cannot say
+async function answering() {
+  if (S.busy) return true;
+  try {
+    const s = await api("status");
+    return !!(s.busy || s.queued);
+  } catch (e) {
+    return !!(MS.data && MS.data.answering);
+  }
+}
+
 async function watchRestart(r) {
   MS.restart = r;
   emit();
@@ -92,12 +114,12 @@ async function watchRestart(r) {
   }
   MS.restart = null;
   emit();
-  toast("error", "Mantissa is not back yet", "The terminal it runs in shows why. This page reconnects when it is.", 30000);
+  toast("error", "Mantissa is not back yet", "It may still be loading the model. This page reconnects when it is back.", 30000);
 }
 
 async function switchTo(m) {
   const run = (MS.data.models || []).find((x) => x.running);
-  const restarts = MS.data.restarts;
+  const restarts = MS.data.restarts, busy = await answering();
   const ok = await confirmDialog(`Switch to ${titleOf(m)}?`,
     (restarts
       ? `<p>Mantissa stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads <b>${esc(titleOf(m))}</b> from ` +
@@ -105,7 +127,7 @@ async function switchTo(m) {
         `<li>Your chats stay here. The chat settings start at ${esc(titleOf(m))}'s own standard parameters and thinking ` +
         "level: a model's are not another's.</li>" +
         `<li>Apps using the API get a “try again” until it is back, then the model name <code>${esc(m.model)}</code>.</li>` +
-        (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>"
+        (busy ? "<li>The answer being written stops.</li>" : "") + "</ul>"
       : `<p><b>${esc(titleOf(m))}</b> becomes the model Mantissa starts next. This server was not started by mantissa.sh or ` +
         "START-MANTISSA.bat, so it cannot start again by itself: stop it and start Mantissa again.</p>"),
     restarts ? "Switch model" : "Start it next");
@@ -127,16 +149,26 @@ async function switchTo(m) {
 // Unload: the engine ends and the GPU has its memory back (POST /models/unload); Load starts it again (/models/load, a
 // few minutes).  Any request to the API loads it too.
 async function loadOrUnload(op) {
-  MS.loadBusy = op === "load" ? "load" : null;
+  if (op === "unload" && await answering()) {
+    const run = (MS.data.models || []).find((x) => x.running);
+    const ok = await confirmDialog(`Unload ${run ? titleOf(run) : "the model"}?`,
+      "<p>An answer is being written. Unloading stops it.</p>", "Stop and unload");
+    if (!ok) return;
+  }
+  MS.loadBusy = op;
   emit();
   try {
-    await api(`models/${op}`, {method: "POST", body: {}});
+    // (the page's Unload stops what runs first: an answer the page lost would otherwise keep the model busy)
+    await api(`models/${op}`, {method: "POST", body: op === "unload" ? {stop_answers: true} : {}});
   } catch (e) {
     toast("error", op === "load" ? "The model did not load" : "The model did not unload", e.message, 8000);
   }
   MS.loadBusy = null;
   await loadModels();
 }
+
+// the running model's state while it loads or unloads (this page's Load / Unload, or a load a request started)
+const busyWord = () => MS.loadBusy === "unload" ? "Unloading…" : MS.loadBusy || (MS.data && MS.data.loading) ? "Loading…" : null;
 
 // ------------------------------------------------------------------ a model's sheet: Overview, Engine, Storage
 // (the engine settings a draft while the sheet is open: Cancel, Close or Esc drop it)
@@ -375,7 +407,7 @@ function qwenFields(m, d, s, ch, gpus) {
         hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
           : "This model was set up without its image encoder: the setup adds it."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} label="Drafting" flag="--mtp-max-t" changed=${ch("draft")}
+      html`<${Row} label="Drafting" changed=${ch("draft")}
         hint=${(df ? "DFlash 2, the block drafter this config names, drafts in place of the MTP block. " : "") +
           (mtp ? "The model's own MTP block drafts a few tokens for the model to check: the same answer. Off keeps it loaded with its drafts off. The setup measures which is faster on this PC."
           : "This pack has no MTP drafter: the setup builds it from the model file.")}>
@@ -712,8 +744,8 @@ function Sheet() {
     setTimeout(() => { const b = box.current && box.current.querySelector('.mdl-sheet__tabs [aria-selected="true"]'); if (b) b.focus(); }, 0);
   };
   const r = MS.restart, stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
-  const pill = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || MS.loadBusy ? "info" : MS.data.loaded ? "accent" : "warn"}`}>
-      <i class="status__dot"></i>${stopping ? "Stopping…" : restarting ? "Restarting…" : MS.loadBusy ? "Loading…" : MS.data.loaded ? "Running" : "Unloaded"}</span>`
+  const pill = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || busyWord() ? "info" : MS.data.loaded ? "accent" : "warn"}`}>
+      <i class="status__dot"></i>${stopping ? "Stopping…" : restarting ? "Restarting…" : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Not loaded"}</span>`
     : !m.ok ? html`<span class="pill pill--warn">${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>` : null;
   return html`<div class="dialog-scrim mdl-sheet-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeSheet(); }}>
     <div ref=${box} class="dialog mdl-sheet" role="dialog" aria-modal="true" aria-labelledby="mdl-sheet-title" onKeyDown=${keys}>
@@ -762,6 +794,20 @@ function watchPull() {
   }, 2000);
 }
 
+// what the download is doing, in words: the bytes coming in, then the setup's own work on them (it reads every file's
+// sha256, builds the pack and the drafter, maybe measures the speed) - each with its share, the Cancel button still there
+const PHASES = {check: "Checking the files", copy: "Copying the files", prepare: "Preparing the model",
+  measure: "Measuring the speed on this PC", finish: "Finishing"};
+function pullText(p) {
+  const words = PHASES[p.phase];
+  if (words) return p.phase_percent != null ? `${words} · ${p.phase_percent}%` : `${words}…`;
+  if (!p.total) return p.phase === "download" ? "Downloading…" : "The setup is starting…";
+  return `${bytes(p.completed)} of ${bytes(p.total)}${p.percent != null ? ` · ${p.percent}%` : ""}` +
+    `${p.bytes_per_s ? ` · ${fmt(p.bytes_per_s / 1e6, 0)} MB/s` : ""}`;
+}
+// the bar: the bytes' share while they come in, then the phase's (full when the setup does not say it)
+const pullPct = (p) => (PHASES[p.phase] ? (p.phase_percent != null ? p.phase_percent : 100) : p.percent);
+
 async function startPull(c) {
   try {
     const out = await api("api/pull", {method: "POST", body: {model: c.id, detach: true}});
@@ -786,7 +832,7 @@ function Download() {
   const C = MS.cat, p = C && C.pull, busy = pulling(p);
   const row = (c) => {
     const mine = p && p.model === c.id && (busy || p.state === "error");
-    const pct = mine && p.percent != null ? p.percent : null;
+    const pct = mine ? pullPct(p) : null;
     return html`<div class="mdl-row mdl-row--dl" key=${c.id}><div class="mdl-row__line">
       <span class="mdl-row__main"><span class="mdl-row__ic"><${Icon} name="download" sm/></span>
         <span class="mdl-row__name"><b title=${c.name}>${c.name}</b><span>${[c.group === "other" && c.by ? `by ${c.by}` : "", c.note || ""].filter(Boolean).join(" · ")}</span></span></span>
@@ -794,8 +840,7 @@ function Download() {
       <span class="mdl-prog">${mine ? html`<span class=${`mdl-prog__bar${p.state === "error" ? " is-error" : ""}`} role=${busy ? "progressbar" : "alert"} aria-valuemin="0" aria-valuemax="100"
             aria-valuenow=${pct == null ? undefined : pct} aria-label=${`Downloading ${c.name}`}><i style=${`width:${pct == null ? 4 : pct}%`}></i></span>
           <span class="mdl-prog__txt num">${p.state === "error" ? `It stopped: ${p.error}`
-            : p.total ? `${bytes(p.completed)} of ${bytes(p.total)}${pct != null ? ` · ${pct}%` : ""}${p.bytes_per_s ? ` · ${fmt(p.bytes_per_s / 1e6, 0)} MB/s` : ""}`
-            : p.message || "The setup is starting…"}</span>`
+            : pullText(p)}</span>`
         : busy && !c.installed ? html`<span class="mdl-prog__txt">waits for the download running</span>` : null}</span>
       <span class="mdl-row__state">${c.installed ? html`<span class="pill pill--accent">Installed</span>`
         : mine && busy ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${cancelPull}>Cancel</button>`
@@ -856,11 +901,12 @@ function Leftovers({L}) {
 // is switched to by pointing that config at its folder (POST api/models/switch {quant}), every engine setting kept.
 async function switchQuant(q) {
   const run = (MS.data.models || []).find((x) => x.running), restarts = MS.data.restarts;
-  const name = `Qwen4 35B A3B ${q.quant}`;
+  const name = `Qwen4 35B A3B ${q.quant}`, busy = restarts && await answering();
   const ok = await confirmDialog(`Switch to ${name}?`,
     `<p>The Qwen4 config runs <b>${esc(q.quant)}</b> from <code>${esc(q.folder)}</code>, with the same engine settings; ` +
     "the quant it ran stays in its folder and on this list. " +
-    (restarts ? `Mantissa stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads it: a few minutes.</p>`
+    (restarts ? `Mantissa stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads it: a few minutes.` +
+      (busy ? " The answer being written stops." : "") + "</p>"
       : "This server was not started by mantissa.sh or START-MANTISSA.bat: it applies from Mantissa's next start.</p>"),
     restarts ? "Switch model" : "Start it next");
   if (!ok) return;
@@ -940,6 +986,10 @@ function groupsOf(D) {
     if (!g) gs.push(g = {family: "qwen", model: q.model, cfgs: [], quants: [], cat: []});
     g.quants.push(q);
   }
+  for (const c of (MS.cat && MS.cat.models) || []) {   // (a model the setup offers and none of it here: to download)
+    if (c.group === "model" && !c.installed && !gs.some((x) => x.family === c.family))
+      gs.push({family: c.family, model: c.model || c.id, cfgs: [], quants: [], cat: [], avail: true});
+  }
   for (const g of gs) {
     g.head = g.cfgs.find((m) => m.running) || [...g.cfgs].sort((x, y) => (y.used || 0) - (x.used || 0))[0] || null;
     g.cfgs = [g.head, ...g.cfgs.filter((m) => m !== g.head)].filter(Boolean);
@@ -977,7 +1027,7 @@ function QuantLine({cls = "", name, sub, size, mid, state, label, current}) {
 
 function Quants({g}) {
   const r = MS.restart, C = MS.cat, p = C && C.pull, busy = pulling(p);
-  const open = !!(MS.moreQ && MS.moreQ[g.family]);
+  const open = g.avail || !!(MS.moreQ && MS.moreQ[g.family]);   // (a model not here: its download always shown)
   const running = g.head && g.head.running;
   const lines = [];
   g.cfgs.forEach((m, i) => {
@@ -987,7 +1037,7 @@ function Quants({g}) {
       mid=${m.missing && i > 0 ? html`<span class="mdl-q__note is-warn">It can't start: ${m.missing}.</span>` : null}
       state=${i === 0 ? html`<span class="mdl-q__on" title=${running ? `${g.name} runs this quant now` : `${g.name} starts with this quant`}>
           ${running ? "In use" : "Selected"}</span>`
-        : html`${m.ok ? html`<button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r} onClick=${() => switchTo(m)}>
+        : html`${m.ok ? html`<button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r || !!MS.loadBusy || pulling(MS.cat && MS.cat.pull)} onClick=${() => switchTo(m)}>
             <${Icon} name="swap" sm/>Switch to this</button>` : html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>`}
           <${RowMenu} m=${m} why=${why}/>`}/>`);
   });
@@ -996,7 +1046,7 @@ function Quants({g}) {
       sub="downloaded"
       mid=${q.can_switch ? html`<span class="mdl-q__note">A switch keeps ${g.name}'s engine settings</span>`
         : html`<span class="mdl-q__note is-warn">${q.why ? `${q.why[0].toUpperCase()}${q.why.slice(1)}.` : "No Qwen4 config here yet: set it up from Add a model."}</span>`}
-      state=${q.can_switch ? html`<button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r} onClick=${() => switchQuant(q)}>
+      state=${q.can_switch ? html`<button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r || busy} onClick=${() => switchQuant(q)}>
           <${Icon} name="swap" sm/>Switch to this</button>`
         : html`<span class="pill pill--warn" title=${q.why || ""}>Not set up</span>`}/>`);
   }
@@ -1004,14 +1054,13 @@ function Quants({g}) {
   const mine = (c) => p && p.model === c.id && (busy || p.state === "error");
   const cat = g.cat.filter((c) => open || mine(c));
   const dl = (c) => {
-    const pct = mine(c) && p.percent != null ? p.percent : null;
+    const pct = mine(c) ? pullPct(p) : null;
     return html`<${QuantLine} key=${c.id} cls=" mdl-q--dl" name=${quantOf(c)} label=${`${g.name} ${quantOf(c)}, to download`}
       size=${c.size_gb ? html`<${Mn} v=${c.size_gb} unit="GB"/>` : "–"} sub=${c.note || null}
       mid=${mine(c) ? html`<span class="mdl-prog"><span class=${`mdl-prog__bar${p.state === "error" ? " is-error" : ""}`} role=${busy ? "progressbar" : "alert"}
             aria-valuemin="0" aria-valuemax="100" aria-valuenow=${pct == null ? undefined : pct} aria-label=${`Downloading ${quantOf(c)}`}><i style=${`width:${pct == null ? 4 : pct}%`}></i></span>
           <span class="mdl-prog__txt num">${p.state === "error" ? `It stopped: ${p.error}`
-            : p.total ? `${bytes(p.completed)} of ${bytes(p.total)}${pct != null ? ` · ${pct}%` : ""}${p.bytes_per_s ? ` · ${fmt(p.bytes_per_s / 1e6, 0)} MB/s` : ""}`
-            : p.message || "The setup is starting…"}</span></span>`
+            : pullText(p)}</span></span>`
         : busy ? html`<span class="mdl-q__note">waits for the download running</span>` : null}
       state=${mine(c) && busy ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${cancelPull}>Cancel</button>`
         : html`<button type="button" class="btn btn--ghost btn--sm" disabled=${busy} onClick=${() => startPull(c)}><${Icon} name="download" sm/>Download</button>`}/>`;
@@ -1021,7 +1070,7 @@ function Quants({g}) {
   return html`<div class="mdl-qs">
     <span class="mdl-qs__cap" id=${id}>Quantization</span>
     <ul class="mdl-qs__list" aria-labelledby=${id}>${lines}${cat.map(dl)}</ul>
-    ${g.cat.length > (open ? 0 : cat.length) ? html`<button type="button" class="btn btn--ghost btn--sm mdl-qs__more" aria-expanded=${String(open)} onClick=${toggle}>
+    ${!g.avail && g.cat.length > (open ? 0 : cat.length) ? html`<button type="button" class="btn btn--ghost btn--sm mdl-qs__more" aria-expanded=${String(open)} onClick=${toggle}>
       <${Icon} name="chevron-right" sm cls=${open ? "is-open" : ""}/>${open ? "Hide the quants to download"
         : `${g.cat.length - cat.length} more ${g.cat.length - cat.length === 1 ? "quant" : "quants"} to download`}</button>` : null}
   </div>`;
@@ -1029,10 +1078,11 @@ function Quants({g}) {
 
 function ModelGroup({g}) {
   const m = g.head, r = MS.restart;
-  if (!m) {                                            // (Qwen4 quants downloaded, no Qwen4 config here: not set up)
+  if (!m) {                                            // (Qwen4 quants downloaded, no Qwen4 config here: not set up;
+                                                       //  a model the setup offers, not here: to download)
     return html`<div class="mdl-row mdl-model" role="group" aria-label=${g.name}>
       <div class="mdl-row__line"><span class="mdl-row__main"><${ModelLogo} model=${g.model} size=${40}/>
-        <span class="mdl-row__name"><b>${g.name}</b><span>not set up</span></span></span>
+        <span class="mdl-row__name"><b>${g.name}</b><span>${g.avail ? `not on ${here("this machine", "your PC")} yet` : "not set up"}</span></span></span>
         ${["Size", "Context", "Draft", "GPU", "Images"].map((k) => html`<span class="mdl-c"><i class="mdl-k">${k} </i>–</span>`)}
         <span class="mdl-row__state"></span></div>
       <${Quants} g=${g}/></div>`;
@@ -1044,13 +1094,13 @@ function ModelGroup({g}) {
   const n = g.cfgs.length + g.quants.length;
   const cells = [["Size", gb(m.size)], ["Context", ctxfmt(s.context)], ["Draft", shownDraft(s)], ["GPU", gpu.shown],
                  ["Images", s.images ? "on" : m.choices.text_only ? "text only" : "off"]];
-  const state = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || MS.loadBusy ? "info" : MS.data.loaded ? "accent" : "warn"}`} role="status">
-        <i class=${`status__dot${stopping || restarting || MS.loadBusy ? " is-pulse" : ""}`}></i>${stopping ? "Stopping…" : restarting ? "Restarting…"
-          : MS.loadBusy ? "Loading…" : MS.data.loaded ? "Running" : "Unloaded"}</span>`
+  const state = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || busyWord() ? "info" : MS.data.loaded ? "accent" : "warn"}`} role="status">
+        <i class=${`status__dot${stopping || restarting || busyWord() ? " is-pulse" : ""}`}></i>${stopping ? "Stopping…" : restarting ? "Restarting…"
+          : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Not loaded"}</span>`
     : loading ? html`<span class="pill pill--info" role="status"><i class="status__dot is-pulse"></i>Loading…</span>`
     : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span><${RowMenu} m=${m} why=${why}/>`
     : html`${m.used ? html`<span class="mdl-used">used ${relTime(m.used * 1000)}</span>` : null}
-        <button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>
+        <button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r || !!MS.loadBusy || pulling(MS.cat && MS.cat.pull)} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>
         <${RowMenu} m=${m} why=${why}/>`;
   const title = {Draft: !s.draft ? "Drafting is not a setting of this engine here" : undefined, GPU: gpu.title,
                  Size: `${m.quant}, the quant it ${m.running ? "runs" : "starts with"}`};
@@ -1074,7 +1124,7 @@ function ModelGroup({g}) {
           onClick=${() => openSheet(m, "overview")}><${Icon} name="info" sm/>Details</button>
         <button type="button" class=${`btn btn--ghost btn--sm${sheet === "storage" ? " is-on" : ""}`} aria-haspopup="dialog"
           onClick=${() => openSheet(m, "storage")}><${Icon} name="disk" sm/>Storage</button>
-        ${MS.data.can_unload && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!MS.loadBusy}
+        ${MS.data.can_unload && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!busyWord()}
           onClick=${() => loadOrUnload(MS.data.loaded ? "unload" : "load")}><${Icon} name=${MS.data.loaded ? "stop" : "refresh"} sm/>${MS.data.loaded ? "Unload" : "Load"}</button>` : null}
         <button type="button" class="btn btn--ghost btn--sm mdl-card__del" aria-haspopup="dialog" aria-label=${`Delete ${titleOf(m)}`}
           disabled=${!!why} title=${why || `Delete ${titleOf(m)} and free its disk space`} onClick=${() => askDelete(m)}><${Icon} name="trash" sm/>Delete</button>
@@ -1112,7 +1162,8 @@ export function ModelsPage() {
       </div>
       ${r ? html`<div class="callout callout--info" role="status"><${Icon} name="info" sm/><span>
           <b>${r.why === "switch" ? `Switching to ${r.name}.` : `Restarting ${r.name} with the new engine settings.`}</b>
-          ${" "}Mantissa finishes the answer it is writing, then loads the model (a few minutes). This page reloads when it is back.</span></div>` : null}
+          ${" "}${r.why === "switch" ? "Mantissa loads it now (a few minutes)." : "Mantissa finishes the answer it is writing, then loads the model again (a few minutes)."}
+          ${" "}This page reloads when it is back.</span></div>` : null}
       ${MS.gone ? html`<div class="callout callout--ok" role="status"><${Icon} name="check" sm/><span>
           <b>${MS.gone.name} is deleted.</b>${" "}${MS.gone.files ? `${bytes(MS.gone.freed)} freed on the disk.`
             : MS.gone.folder ? `Its files stay in ${MS.gone.folder}.` : ""}${MS.gone.users.length
@@ -1133,7 +1184,7 @@ export function ModelsPage() {
       </section>` : null}
       ${D ? html`<${Leftovers} L=${D.leftovers}/>` : null}
       ${D && D.models.length ? html`<p class="mdl-foot"><${Icon} name="info" sm/><span>${D.restarts
-        ? "Switching, or saving the running model's engine settings, starts Mantissa again through its start script, as a port change does. Each model keeps its own chat settings."
+        ? "Switching models, or saving the running model's engine settings, restarts Mantissa. Each model keeps its own chat settings."
         : "This server was not started by mantissa.sh or START-MANTISSA.bat, so it cannot start again by itself: a switch or new settings apply from Mantissa's next start."}</span></p>` : null}
     </div></div>
     ${MS.sheet ? html`<${Sheet} key=${MS.sheet.file}/>` : null}

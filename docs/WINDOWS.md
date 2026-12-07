@@ -20,8 +20,11 @@ It needs the NVIDIA driver 580 or newer, 6 GB of VRAM or more (8 GB recommended)
   phone, opens it as before, and `START-MANTISSA.bat` run by hand starts Mantissa with the page in the browser
   instead of the window. The window keeps its own settings and chats, so chats written in a browser before stay in
   that browser.
-* **Mantissa - set up again** asks the setup's questions again; **check this PC** and **speed test** are the
-  `--check` and `--bench` of the source.
+* **Mantissa** is the only entry in the Start menu. In its window, Settings > About > This PC has **Set up again**
+  (the model closes and the setup runs in the window: this PC checked again, the model and its context chosen again)
+  and **Open folder** (Mantissa's folder in File Explorer). Uninstall it from Windows' Settings > Apps. The speed test
+  (`--bench`) and the PC check alone (`--check`) are `START-MANTISSA.bat --bench` and `--check` in a terminal, in
+  Mantissa's folder.
 * The models go into `Mantissa-data\models` beside the install folder (pick another drive on the installer's folder
   page). A newer `Mantissa-Setup.exe` installs over the old one and keeps them, and the configs; uninstalling asks
   before deleting them.
