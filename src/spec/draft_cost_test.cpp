@@ -208,13 +208,77 @@ int main() {
         check(p.window(q90, 5, 16) == 6, "before the slow stretch: the whole block");
         for (int i = 0; i < 40; ++i) p.observe_cost(6, 120.0);   // a slow stretch (a prompt's cold experts, say)
         check(p.window(q90, 5, 16) == 5, "a slow stretch prices the whole block out");
-        for (int i = 0; i < 100; ++i) p.observe_cost(5, cost(5));
-        check(p.window(q90, 5, 16) == 5, "100 rounds later: not tried yet");
-        for (int i = 0; i < 200; ++i) p.observe_cost(5, cost(5));
-        check(p.window(q90, 5, 16) == 6, "300 rounds later: the stale size is tried again");
+        for (int i = 0; i < 20; ++i) p.observe_cost(5, cost(5));
+        check(p.window(q90, 5, 16) == 5, "20 rounds later: not tried yet");
+        for (int i = 0; i < 20; ++i) p.observe_cost(5, cost(5));
+        check(p.window(q90, 5, 16) == 6, "40 rounds later: the size priced out is tried again");
+        p.observe_cost(6, 130.0);   // ... in a slow round again
+        check(p.window(q90, 5, 16) == 6, "... one slow round alone does not keep it out: tried again");
+        p.observe_cost(6, 130.0);
+        p.observe_cost(6, 130.0);
+        check(p.window(q90, 5, 16) == 5, "... slow in every try: kept out");
+        for (int i = 0; i < 40; ++i) p.observe_cost(5, cost(5));
+        check(p.window(q90, 5, 16) == 6, "... until it is due again");
         p.observe_cost(6, cost(6));
         check(std::fabs(p.cost_ms(6) - cost(6)) < 1e-9, "... its new round replaces the old figure");
         check(p.window(q90, 5, 16) == 6, "... and it is taken again, now that it pays");
+        {   // the laptop's case (JSON, UD-IQ4_XS): every round's time moves with what it reads, 8 rows a little dearer
+            // than 7; a few slow rounds of 8 must not keep 7 for good
+            DraftPolicy j(16);
+            const std::vector<float> c97(7, 0.97f);
+            double q97[7];
+            j.chain(c97.data(), 7, q97);
+            std::mt19937 rng(5);
+            std::uniform_real_distribution<double> noise(0.85, 1.15);
+            const auto jc = [](int r) { return 30.0 + 4.0 * r; };   // 7 rows 58 ms, 8 rows 62
+            teach(j, 1, 8, 5, jc);
+            int eights = 0, n = 0;
+            for (int i = 0; i < 600; ++i) {
+                const int w = j.window(q97, 7, 16);
+                double ms = jc(w) * noise(rng);
+                if (i >= 100 && i < 103 && w == 8) ms = 2.0 * jc(8);    // three slow rounds (the trace: 104, 113, 121 ms)
+                j.observe_cost(w, ms);
+                if (i > 100) { eights += w == 8; ++n; }
+            }
+            check(eights > 0.85 * n, "slow rounds of the dearer size that pays: it is still chosen most rounds");
+        }
+        {   // the laptop's warm-up (JSON, IQ3_XXS, the trace): 8 rows' first round captures its graph (283 ms), the next
+            // is a cold one (305 ms), then 52 a round; 5 rows cost 50.  The whole block must win within a few rounds.
+            DraftPolicy k(16);
+            const std::vector<float> c95(7, 0.95f);
+            double q95[7];
+            k.chain(c95.data(), 7, q95);
+            for (int i = 0; i < 5; ++i) k.observe_cost(5, 50.0);
+            k.observe_cost(8, 283.0, true);
+            check(k.cost_ms(8) < 100.0, "a round that captured its graph is not a cost");
+            k.observe_cost(8, 305.0);
+            int eights = 0;
+            for (int i = 0; i < 40; ++i) {   // (the sizes between are probed on the way: 6 and 7 rows a little dearer than 5)
+                const int w = k.window(q95, 7, 16);
+                k.observe_cost(w, w == 8 ? 52.0 : 50.0 + 0.7 * (w - 5));
+                if (i >= 15) eights += w == 8;
+            }
+            check(eights == 25, "a cold first round of the whole block: it wins once a probe measures it");
+        }
+        {   // the laptop's rounds (JSON, IQ3_XXS, wr3): a long tail that does not depend on the size (8 rows 52 ms at the
+            // median, 113 at p90), 6 and 7 rows a little cheaper than 8; the whole block pays and must stay chosen
+            DraftPolicy k(16);
+            const std::vector<float> c94(7, 0.94f);
+            double q94[7];
+            k.chain(c94.data(), 7, q94);
+            std::mt19937 rng(11);
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            const auto real = [](int r) { return 46.0 + 0.75 * r; };   // 6 rows 50.5, 7 rows 51.25, 8 rows 52
+            int eights = 0, n = 0;
+            for (int i = 0; i < 1000; ++i) {
+                const int w = k.window(q94, 7, 16);
+                double ms = real(w) * (0.92 + 0.16 * u01(rng));
+                if (u01(rng) < 0.12) ms *= 1.5 + 2.5 * u01(rng);   // a stall: 1.5-4x, one round in eight
+                k.observe_cost(w, ms);
+                if (i >= 100) { eights += w == 8; ++n; }
+            }
+            check(eights > 0.9 * n, "stalls of any size: the whole block that pays stays chosen");
+        }
         const std::vector<float> c60(5, 0.6f);
         double q60[5];
         p.chain(c60.data(), 5, q60);

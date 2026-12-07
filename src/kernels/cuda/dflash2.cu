@@ -1,5 +1,6 @@
 // src/kernels/cuda/dflash2.cu - see include/strata/kernels/dflash2.hpp.
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -39,6 +40,7 @@ __global__ void qk_prepare_kernel(const float* __restrict__ q, const float* __re
                                   float theta, int64_t pos0, int nh, int nkv, int head0, float* __restrict__ q_out,
                                   __half* __restrict__ kc, __half* __restrict__ vc, int64_t cap,
                                   const int32_t* __restrict__ pos_dev) {
+    STRATA_PDL_ENTRY();
     if (pos_dev != nullptr) pos0 += *pos_dev;
     __shared__ float red[4];
     __shared__ float row[HD];
@@ -79,6 +81,7 @@ __global__ void window_attn_part_kernel(const float* __restrict__ q, const __hal
                                         const __half* __restrict__ vc, int64_t pos0, int T, int nh, int nkv,
                                         int64_t window, int64_t cap, bool causal, float* __restrict__ part,
                                         const int32_t* __restrict__ pos_dev) {
+    STRATA_PDL_ENTRY();
     __shared__ float sc[kSplit];
     __shared__ float red[4];
     if (pos_dev != nullptr) pos0 += *pos_dev;
@@ -136,6 +139,7 @@ __global__ void window_attn_part_kernel(const float* __restrict__ q, const __hal
 }
 
 __global__ void window_attn_combine_kernel(const float* __restrict__ part, int nh, int S, float* __restrict__ out) {
+    STRATA_PDL_ENTRY();
     const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const float* p = part + ((size_t) t * nh + h) * S * kPart;
     float M = -INFINITY;
@@ -153,6 +157,7 @@ __global__ void window_attn_combine_kernel(const float* __restrict__ part, int n
 
 __global__ void dyn_conv2_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int64_t ld_dyn,
                                  const float* __restrict__ base, float* __restrict__ out, int64_t T, int64_t H, int group) {
+    STRATA_PDL_ENTRY();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * H) return;
     const int64_t t = i / H, c = i % H;
@@ -164,6 +169,7 @@ __global__ void dyn_conv2_kernel(const float* __restrict__ x, const float* __res
 }
 
 __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ h, int64_t n) {
+    STRATA_PDL_ENTRY();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float a = g[i];
@@ -175,6 +181,7 @@ constexpr int TOPK_THREADS = 512;
 // block a row: its max and log-sum-exp, then `top` rounds of the best column not yet taken
 __global__ void topk_kernel(const float* __restrict__ logits, int ld, const int32_t* __restrict__ map, int top,
                             int32_t* __restrict__ ids, float* __restrict__ lp, const int32_t* __restrict__ cols_dev) {
+    STRATA_PDL_ENTRY();
     const int cols = cols_dev != nullptr ? min(ld, *cols_dev) : ld;
     __shared__ float rv[TOPK_THREADS / 32];
     __shared__ int ri[TOPK_THREADS / 32];
@@ -245,6 +252,7 @@ __global__ void candidate_path_kernel(const int32_t* __restrict__ cand_ids, cons
                                       const float* __restrict__ h, const uint16_t* __restrict__ pred,
                                       const uint16_t* __restrict__ succ, int rank, const int32_t* __restrict__ anchor,
                                       int n, int32_t* __restrict__ ids, float* __restrict__ conf) {
+    STRATA_PDL_ENTRY();
     extern __shared__ float ph[];   // [rank]
     __shared__ float score[32];
     __shared__ int32_t prev_s;
@@ -301,7 +309,7 @@ void qk_prepare(const float* q, const float* k, const float* v, const float* q_n
     if (T <= 0) return;
     const int head0 = q != nullptr ? 0 : nh;
     const dim3 grid((unsigned) T, (unsigned) (nh + nkv - head0));
-    qk_prepare_kernel<<<grid, HD, 0, (cudaStream_t) stream>>>(q, k, v, q_norm, k_norm, eps, theta, pos0, nh, nkv, head0,
+    strata::kernels::pdl::launch(qk_prepare_kernel, grid, HD, 0, (cudaStream_t) stream, q, k, v, q_norm, k_norm, eps, theta, pos0, nh, nkv, head0,
                                                                q_out, (__half*) kc, (__half*) vc, cap, pos_dev);
     check("qk_prepare");
 }
@@ -316,23 +324,22 @@ void window_attn(const float* q, const uint16_t* kc, const uint16_t* vc, int64_t
                  const int32_t* pos_dev) {
     if (T <= 0) return;
     const int S = (int) ((window + T + kSplit - 1) / kSplit);
-    window_attn_part_kernel<<<dim3((unsigned) T, (unsigned) nh, (unsigned) S), HD, 0, (cudaStream_t) stream>>>(
-        q, (const __half*) kc, (const __half*) vc, pos0, T, nh, nkv, window, cap, causal, scratch, pos_dev);
+    strata::kernels::pdl::launch(window_attn_part_kernel, dim3((unsigned) T, (unsigned) nh, (unsigned) S), HD, 0, (cudaStream_t) stream, q, (const __half*) kc, (const __half*) vc, pos0, T, nh, nkv, window, cap, causal, scratch, pos_dev);
     check("window_attn");
-    window_attn_combine_kernel<<<dim3((unsigned) T, (unsigned) nh), HD, 0, (cudaStream_t) stream>>>(scratch, nh, S, out);
+    strata::kernels::pdl::launch(window_attn_combine_kernel, dim3((unsigned) T, (unsigned) nh), HD, 0, (cudaStream_t) stream, scratch, nh, S, out);
     check("window_attn combine");
 }
 
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
                int group, void* stream) {
     if (T <= 0) return;
-    dyn_conv2_kernel<<<blocks_for(T * H, 256), 256, 0, (cudaStream_t) stream>>>(x, dyn, ld_dyn, base, out, T, H, group);
+    strata::kernels::pdl::launch(dyn_conv2_kernel, blocks_for(T * H, 256), 256, 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H, group);
     check("dyn_conv2");
 }
 
 void swiglu(const float* g, const float* u, float* h, int64_t n, void* stream) {
     if (n <= 0) return;
-    swiglu_kernel<<<blocks_for(n, 256), 256, 0, (cudaStream_t) stream>>>(g, u, h, n);
+    strata::kernels::pdl::launch(swiglu_kernel, blocks_for(n, 256), 256, 0, (cudaStream_t) stream, g, u, h, n);
     check("swiglu");
 }
 
@@ -343,7 +350,7 @@ void topk_logprobs(const float* logits, int rows, int cols, const int32_t* map, 
         std::fprintf(stderr, "mantissa dflash2: %d candidates a row (at most 32)\n", top);
         std::exit(1);
     }
-    topk_kernel<<<(unsigned) rows, TOPK_THREADS, 0, (cudaStream_t) stream>>>(logits, cols, map, top, ids, lp, cols_dev);
+    strata::kernels::pdl::launch(topk_kernel, (unsigned) rows, TOPK_THREADS, 0, (cudaStream_t) stream, logits, cols, map, top, ids, lp, cols_dev);
     check("topk_logprobs");
 }
 
@@ -354,8 +361,7 @@ void candidate_path(const int32_t* cand_ids, const float* cand_lp, int top, cons
         std::fprintf(stderr, "mantissa dflash2: candidate_path with %d candidates of rank %d\n", top, rank);
         std::exit(1);
     }
-    candidate_path_kernel<<<1, rank, (size_t) rank * sizeof(float), (cudaStream_t) stream>>>(
-        cand_ids, cand_lp, top, h, pred, succ, rank, anchor, n, ids, conf);
+    strata::kernels::pdl::launch(candidate_path_kernel, 1, rank, (size_t) rank * sizeof(float), (cudaStream_t) stream, cand_ids, cand_lp, top, h, pred, succ, rank, anchor, n, ids, conf);
     check("candidate_path");
 }
 

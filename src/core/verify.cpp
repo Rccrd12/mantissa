@@ -19,6 +19,9 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/dense_tc.hpp"
+#include "strata/kernels/pdl.hpp"
+#include "strata/platform/env_switch.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -50,6 +53,15 @@
 
 namespace strata::core {
 namespace {
+
+// a window's dense projection: on int8 tensor cores where MANTISSA_DENSE_TC takes it (dense_tc.hpp's bits), else the
+// GGUF mat-vec
+void dense_mm(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* cs) {
+    if ((strata::kernels::dense_tc_mask() & bit) != 0 && strata::kernels::dense_tc_supported(type, n_in, n_out, w))
+        strata::kernels::dense_tc(type, w, xq, y, n_in, n_out, n, cs);
+    else
+        strata::kernels::native_mmvq(type, w, xq, y, n_in, n_out, n, cs);
+}
 
 constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
@@ -141,6 +153,11 @@ Verifier::~Verifier() {
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     if (commit_ev_) cudaEventDestroy(commit_ev_);
     if (cs_) cudaStreamDestroy(cs_);
+    if (side_) { cudaStreamSynchronize(side_); cudaStreamDestroy(side_); }
+    for (int i = 0; i < 2; ++i) {
+        if (ev_fork_[i]) cudaEventDestroy(ev_fork_[i]);
+        if (ev_join_[i]) cudaEventDestroy(ev_join_[i]);
+    }
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
@@ -154,6 +171,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     g_diag_verifier.store(this);
     diag_verify_fn().store(&diag_active_verifier);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
+    // the RTX 50 path (programmatic dependent launch) is decided here, outside the window's capture, and said once
+    (void) strata::kernels::pdl::enabled();
     wt_ = &wt;
     g_ = &g;
     ss_ = &ss;
@@ -305,6 +324,26 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "verify: stream create failed";
         return false;
+    }
+    // the copy kernel's PCIe share beside the layer's VRAM groups: the copy waits on the link, the groups on VRAM, so
+    // the two overlap (one after the other, the window waited ~7 ms for the copies on the laptop).  The copy takes SMs
+    // from the groups: on the laptop (JSON, IQ3_XXS) a window's experts + copy wait 17.6 ms in line, 15.7 with 2 blocks
+    // a multiprocessor, 15.0 with 1, 16.5 with a third of one - 1 a multiprocessor.  MANTISSA_PCIE_SIDE=0: in line.
+    if (std::getenv("MANTISSA_PCIE_SIDE") == nullptr || std::atoi(std::getenv("MANTISSA_PCIE_SIDE")) != 0) {
+        int dev = 0, sms = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        bool ok = sms > 0 && cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) == cudaSuccess;
+        for (int i = 0; ok && i < 2; ++i)
+            ok = cudaEventCreateWithFlags(&ev_fork_[i], cudaEventDisableTiming) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&ev_join_[i], cudaEventDisableTiming) == cudaSuccess;
+        if (!ok) {
+            cudaGetLastError();
+            if (side_) cudaStreamDestroy(side_);
+            side_ = nullptr;
+        }
+        side_blocks_ = sms;
+        if (const char* b = std::getenv("MANTISSA_PCIE_SIDE_BLOCKS")) side_blocks_ = std::max(1, std::atoi(b));
     }
     // E-6: a layer whose routed experts are all resident is planned on the device (MANTISSA_VERIFY_DEVICE_PLAN=1: on;
     // exact, but neutral on RIBPC 1-2 GPUs: off by default)
@@ -505,7 +544,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
                 native_quantize_q8_1(xm, xq_, (int) N, n, cs);
-                native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
+                dense_mm(1, wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
                 stamp(l, 2, grp);
                 gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb);
                 stamp(l, 3, grp);
@@ -513,14 +552,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
                              n, cs);
                 stamp(l, 4, grp);
-                native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, cs);
+                dense_mm(2, wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, cs);
                 stamp(l, 5, grp);
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, nullptr, cs, tb);
                 stamp(l, 6, grp);
                 native_quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, cs);
-                native_mmvq(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n, cs);
+                dense_mm(4, wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n, cs);
             } else {
                 // ======================= QSA =======================
                 const int64_t qi = qsa_idx[(size_t) l];
@@ -586,8 +625,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                               (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                               (float) qsa_freq_base(), cs);
                 stamp(l, 9, grp);
-                native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD),
-                            n, cs);
+                dense_mm(8, wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD),
+                         n, cs);
                 if (qb) {
                     if (cudaMemcpy2DAsync(qcur_ + tb * NH * HD, (size_t) HD * 4, qfull_ + tb * NH * 2 * HD, (size_t) HD * 2 * 4,
                                           (size_t) HD * 4, (size_t) (n * NH), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
@@ -642,7 +681,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 14, grp);
                 native_quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, cs);
-                native_mmvq(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, cs);
+                dense_mm(16, wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, cs);
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -741,21 +780,37 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             return true;   // launched
         };
+        // the copy kernel's share: on the side stream, forked here (after the plan's copy) and joined before its
+        // groups, so the copy runs beside the VRAM groups; it writes staging and the plan's PCIe pointers, which the
+        // VRAM groups do not read
+        const bool side = !no_pcie_ && sink_.pcie_mode == 2 && side_ != nullptr;
+        auto stage_share = [&](cudaStream_t st, int blocks) {
+            if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, st);
+            else wait_flag_ge(m_flagB_, ring, st);                 // the PCIe share is in staging (DMA) or mapped
+            if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
+                const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, st, blocks);
+                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), st);
+            }
+        };
+        if (side) {
+            cudaEventRecord(ev_fork_[grp], cs);
+            cudaStreamWaitEvent(side_, ev_fork_[grp], 0);
+            stage_share(side_, side_blocks_);
+            cudaEventRecord(ev_join_[grp], side_);
+        }
         if (!grouped(p_ptr, p_start, p_counts)) {   // (the PCIe call below has the same types: it cannot fail then)
             err = "verify layer " + std::to_string(l) + ": no device kernel for its expert types";
             return false;
         }
         stamp(l, 20, grp);
-        if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
-        else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
-        if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
-            const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-            uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
-            fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-            rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+        if (!no_pcie_) {   // (set_no_pcie: the pool plans no PCIe share, the group would be empty)
+            if (side) cudaStreamWaitEvent(cs, ev_join_[grp], 0);
+            else stage_share(cs, 0);
+            stamp(l, 21, grp);
+            grouped(p_ptr2, p_start2, p_counts + 2);
         }
-        stamp(l, 21, grp);
-        grouped(p_ptr2, p_start2, p_counts + 2);
         stamp(l, 22, grp);
         if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
             wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
@@ -826,7 +881,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (head_ != nullptr && head_->loaded()) {
             try {
                 native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
-                native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                dense_mm(64, head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
                 return false;
@@ -872,8 +927,24 @@ std::string Verifier::profile_report() {
     return out;
 }
 
+void Verifier::set_no_pcie(bool on) {
+    static const bool keep = strata::platform::env_switch("MANTISSA_PCIE_GROUP_ALWAYS");
+    on = on && !keep;
+    if (on == no_pcie_) return;
+    no_pcie_ = on;
+    // the windows captured with the other choice are captured again at their next use
+    if (device_ >= 0) cudaSetDevice(device_);
+    if (cs_) cudaStreamSynchronize(cs_);   // (between requests: a deferred commit may still run)
+    for (cudaGraphExec_t& e : exec_)
+        if (e != nullptr) {
+            cudaGraphExecDestroy(e);
+            e = nullptr;
+        }
+}
+
 bool Verifier::capture(int T, std::string& err) {
     if (exec_[T] != nullptr) return true;
+    ++captures_;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
         return false;
@@ -1218,6 +1289,40 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) {
 #endif
 }
 
+// The layer's blobs in one call (CUDA 12.8+): on WDDM each cudaMemcpyAsync is a trip through the driver, about 13 us,
+// on the thread that publishes the CPU's work.  MANTISSA_DMA_BATCH=0 keeps one call per blob; a refused batch does too,
+// from then on.
+bool Verifier::dma_batch(Verifier* v, uint8_t* stage, const uint8_t* const* src, int n, size_t bytes) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    static std::atomic<bool> on{[] { const char* e = std::getenv("MANTISSA_DMA_BATCH"); return e == nullptr || std::atoi(e) != 0; }()};
+    if (!on.load(std::memory_order_relaxed) || n > (int) kStagingBlobs) return false;
+    void* dst[kStagingBlobs];
+    size_t sizes[kStagingBlobs];
+    for (int i = 0; i < n; ++i) { dst[i] = stage + (size_t) i * bytes; sizes[i] = bytes; }
+    cudaMemcpyAttributes attr = {};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    attr.srcLocHint.type = cudaMemLocationTypeHost;
+    attr.dstLocHint.type = cudaMemLocationTypeDevice;
+    attr.dstLocHint.id = v->device_ < 0 ? 0 : v->device_;
+    attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+    size_t attr_idx = 0;
+#if CUDART_VERSION >= 13000
+    const cudaError_t e = cudaMemcpyBatchAsync(dst, (const void* const*) src, sizes, (size_t) n, &attr, &attr_idx, 1, v->copy_);
+#else
+    size_t fail = 0;
+    const cudaError_t e = cudaMemcpyBatchAsync(dst, (void**) src, sizes, (size_t) n, &attr, &attr_idx, 1, &fail, v->copy_);
+#endif
+    if (e == cudaSuccess) return true;
+    (void) cudaGetLastError();
+    on.store(false, std::memory_order_relaxed);
+    std::fprintf(stderr, "verify: batched DMA refused (%s), one copy per blob\n", cudaGetErrorString(e));
+    return false;
+#else
+    (void) v; (void) stage; (void) src; (void) n; (void) bytes;
+    return false;
+#endif
+}
+
 // Plan v0.3 P6: the PCIe share by DMA.  The copy engine moves the blobs while the CPU computes its own share and the
 // GPU its VRAM experts; a host function raises flag B when they have landed (the graph waits for it before the PCIe
 // groups).  Staging is split between the two token groups of a split window.
@@ -1226,7 +1331,8 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
     const uint32_t want = v->cur_layer_ + 1;
     if (n <= 0) { raise_flag(v->h_flagB_, want); return; }
     uint8_t* stage = (uint8_t*) v->sink_.staging;                  // this group's half in a split window
-    for (int i = 0; i < n; ++i) cudaMemcpyAsync(stage + (size_t) i * bytes, src[i], bytes, cudaMemcpyHostToDevice, v->copy_);
+    if (!dma_batch(v, stage, src, n, bytes))
+        for (int i = 0; i < n; ++i) cudaMemcpyAsync(stage + (size_t) i * bytes, src[i], bytes, cudaMemcpyHostToDevice, v->copy_);
     FlagSet& fs = v->flag_sets_[v->cur_layer_ % (sizeof v->flag_sets_ / sizeof v->flag_sets_[0])];
     fs.flag = v->h_flagB_;
     fs.value = want;

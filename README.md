@@ -69,7 +69,7 @@ Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 p
 ## The engine
 
 * **Experts in RAM, a VRAM cache of the ones in use.** The cache follows the conversation, and it gives VRAM back when the desktop needs it.
-* **The CPU computes the experts that miss.** Copying an expert over PCIe costs more than computing it where it sits, so the GPU and the CPU work side by side.
+* **The CPU computes the experts that miss.** The GPU and the CPU work side by side; on an RTX 50, where the GPU's tensor cores leave it room and the CPU computes a pack's experts slower than the link carries them, a share of the misses is copied over PCIe from RAM and computed on the GPU instead.
 * **Drafting that doesn't change the answer.** Qwen4's DFlash 2 drafter (or its own MTP block) and Inkling's DSpark drafter propose tokens, and the model checks every one.
 * **Long contexts on small cards.** INT8 / FP8 KV caches that take memory only as the conversation grows, with most of it in RAM when VRAM is short.
 * **A server and a dashboard.** OpenAI, Anthropic and Responses APIs with streaming, tool calls, pictures and thinking levels, plus a chat dashboard in the browser. A `max_tokens` past the end of the context is lowered to the room the prompt leaves, as llama.cpp does, so agents' long budgets don't fail.
@@ -109,6 +109,8 @@ Both answer as an OpenAI- and Anthropic-compatible server. Numbers from your own
 ## Credits
 
 The Inkling engine is based on [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini), which built the Inkling engine for Inkling 2 Mini: the loop, the path that keeps every expert in VRAM, the tensor-core kernels for NVFP4 experts and attention, FP8 KV, and speculative decoding with the official DSpark drafter. That work is part of [Project Maya](https://github.com/mw00/project-maya) by Peasant Smith ([@mw00](https://github.com/mw00)) and the Maya contributors, which grew out of [Strata](https://github.com/Niko1221/Strata) by Niko1221. Most of the core is offered back to Project Maya in [mw00/project-maya#1095](https://github.com/mw00/project-maya/pull/1095).
+
+The Qwen4 decode window's dense projections on int8 tensor cores and its PCIe rules (a share only on layers with 4 or more misses, the experts with the most tokens first) come from [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (MIT).
 
 Contributions to the original Inkling project that this one builds on:
 * [@ImagineNotChetng](https://github.com/ImagineNotChetng): the 8 GB cache and CPU miss path, and `ik2-mini-8gb.json` ([#4](https://github.com/alesha-pro/maya-inkling-mini/pull/4)), which is where this project started.

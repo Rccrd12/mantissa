@@ -11,6 +11,11 @@ model.safetensors, ~0.8 GB) when DIR has no model.safetensors yet.
 Arms, each prompt (code, math, chat) in turn: base (--mtp --spec 2), df (--dflash2, the cost-aware window up to 8),
 df8 (--dflash2 --dflash2-t 8: every window 8 rows), mtp4 and mtp8 (base at --spec 4 and 8), dfbf (df with --dflash2-weights bf16), dfbf8 (df8 likewise).
 Prints a table and writes results.json beside the logs.
+
+--prompts bconv,bstruct,bprose runs basalt-bench's three decode prompts (bench/basalt-fixtures: its token ids as they
+are, its lengths - 1,200 / up to 8,192 / 1,200 tokens - and its sampling: temperature 0.6, top-p 0.95, top-k 20 for
+bconv and bprose, greedy for bstruct), stopping at the end of the turn as basalt-bench does, so the tok/s compare with
+its "Conversation", "Structured output" and "Prose" on the same PC.  --max-new does not apply to them.
 """
 from __future__ import annotations
 
@@ -44,6 +49,13 @@ PROMPTS = {
     "chat": "I am planning a weekend in Florence in March with a friend who does not like museums. "
             "What would you suggest we do, eat and see? Keep it friendly and practical.",
 }
+# basalt-bench's decode prompts (bench/basalt-fixtures/README.md): file, max new tokens, temperature (0: greedy)
+BASALT = {
+    "bconv": ("conv.ids", 1200, 0.6),
+    "bstruct": ("struct.ids", 8192, 0.0),
+    "bprose": ("prose.ids", 1200, 0.6),
+}
+BASALT_DIR = Path(__file__).resolve().parent.parent / "bench" / "basalt-fixtures"
 HF = "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/"
 
 
@@ -99,9 +111,9 @@ def grab(pat, text, conv=str):
 ENV = dict(os.environ)
 
 
-def run(cmd, log: Path):
+def run(cmd, log: Path, env=None):
     t = time.time()
-    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", env=ENV)
+    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", env=dict(ENV, **(env or {})))
     log.write_text("CMD " + " ".join(cmd) + "\n\nSTDOUT\n" + p.stdout + "\n\nSTDERR\n" + p.stderr, encoding="utf-8")
     out = p.stdout
     r = {"rc": p.returncode, "wall_s": round(time.time() - t, 1)}
@@ -114,10 +126,15 @@ def run(cmd, log: Path):
         r.update(rounds=int(m.group(1)), accept=float(m.group(5)), tok_round=float(m.group(6)))
         if r.get("ms"):
             r["ms_round"] = round(r["ms"] / r["rounds"], 2)
+    m = re.search(r"^output\s*:(.*)$", out, re.M)
+    if m:   # the generated ids, to check that two arms (MANTISSA_PDL=0 and on) wrote the same tokens
+        import hashlib
+        r["out_sha"] = hashlib.sha256(m.group(1).strip().encode()).hexdigest()[:12]
     for key, pat in (("windows", r"^window sizes\s+(.*)$"), ("dflash2", r"^dflash2\s+(.*)$"),
                      ("costs", r"^window costs \(ms\)\s+(.*)$"), ("verify", r"^verify window\s+(.*)$"),
                      ("accepted", r"^accepted per round\s+(.*)$"), ("pool", r"^pool multi\s+(.*)$"),
-                     ("pcie", r"^pcie experts\s+(.*)$"), ("dispatch", r"^dispatch\s+(.*)$")):
+                     ("pcie", r"^pcie experts\s+(.*)$"), ("dispatch", r"^dispatch\s+(.*)$"),
+                     ("stages", r"^verify stages\s+(.*)$"), ("dflash2_gpu", r"^dflash2 gpu\s+(.*)$")):
         v = grab(pat, out)
         if v:
             r[key] = v.strip()
@@ -150,8 +167,21 @@ def main():
     ap.add_argument("--cycles", type=int, default=1)
     ap.add_argument("--out", default="dflash2_round")
     ap.add_argument("--env", action="append", default=[], help="NAME=VALUE for every run (e.g. MANTISSA_CPU_WARM=1)")
+    ap.add_argument("--profile", action="store_true",
+                    help="time the window's GPU stages and the drafter's (MANTISSA_VERIFY_PROFILE, MANTISSA_DFLASH2_PROF): "
+                         "where a round's fixed cost goes; the stamps cost a little, so compare speeds without it")
+    ap.add_argument("--pdl-ab", action="store_true",
+                    help="every arm twice in turn, the first with MANTISSA_PDL=1, the second with MANTISSA_PDL=0 "
+                         "(name-pdl0), with the generated ids compared")
+    ap.add_argument("--ab", metavar="NAME=VALUE[,NAME=VALUE...]",
+                    help="every arm twice in turn, the second with NAME=VALUE in its environment (name-b), in ABBA "
+                         "order, with the generated ids compared (e.g. MANTISSA_POOL_FUSED=0)")
+    ap.add_argument("--seed", type=int, default=1, help="the sampling seed of bconv and bprose (each run the same)")
     ap.add_argument("--extra", default="", help="more CLI args for every run, split on spaces (e.g. '--pcie-frac 0.7')")
     a = ap.parse_args()
+    if a.profile:
+        ENV["MANTISSA_VERIFY_PROFILE"] = "1"
+        ENV["MANTISSA_DFLASH2_PROF"] = "1"
     for kv in a.env:
         k, _, v = kv.partition("=")
         ENV[k] = v
@@ -159,15 +189,28 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     fetch(Path(a.dflash2))
     base = [a.exe] + [l.strip() for l in Path(a.cmd_file).read_text(encoding="utf-8").splitlines() if l.strip()]
-    tdir = a.tokenizer or json.loads(Path(a.config).read_text(encoding="utf-8"))["tokenizer"]
-    tok = load_tokenizer(Path(tdir))
-    common = ["--max-new", str(a.max_new), "--greedy"] + a.extra.split()
     names = [n for n in a.prompts.split(",") if n]
-    files = {}
+    unknown = [n for n in names if n not in PROMPTS and n not in BASALT]
+    if unknown:
+        ap.error(f"unknown prompts {', '.join(unknown)} (known: {', '.join(list(PROMPTS) + list(BASALT))})")
+    files, gen = {}, {}
+    tok = None
     for n in names:
+        if n in BASALT:   # basalt-bench's ids as they are, its length and sampling, stopping at the end of the turn
+            fname, max_new, temp = BASALT[n]
+            files[n] = BASALT_DIR / fname
+            gen[n] = ["--max-new", str(max_new), "--stop-eos"] + (
+                ["--seed", str(a.seed), "--temperature", str(temp), "--top-p", "0.95", "--top-k", "20"] if temp > 0
+                else ["--greedy"])
+            continue
+        if tok is None:
+            tdir = a.tokenizer or json.loads(Path(a.config).read_text(encoding="utf-8"))["tokenizer"]
+            tok = load_tokenizer(Path(tdir))
         f = out / f"{n}.ids"
         f.write_text(" ".join(str(i) for i in chat_ids(tok, PROMPTS[n])), encoding="utf-8")
         files[n] = f
+        gen[n] = ["--max-new", str(a.max_new), "--greedy"]
+    common = a.extra.split()
     spec = str(a.spec)
     all_arms = {
         "base": ["--mtp", a.mtp, "--spec", "2"],
@@ -182,14 +225,34 @@ def main():
     res = {}
     for cyc in range(a.cycles):
         for n in names:
-            for name, extra in arms:
-                r = run(base + ["--tokens-file", str(files[n])] + extra + common, out / f"{n}-{name}-{cyc}.log")
+            runs = [(nm, ex, None) for nm, ex in arms]
+            if a.pdl_ab or a.ab:
+                # --ab NAME=VALUE[,NAME=VALUE...]: every pair in the second arm's environment
+                benv = dict(kv.split("=", 1) for kv in a.ab.split(",")) if a.ab else {"MANTISSA_PDL": "0"}
+                first = {"MANTISSA_PDL": "1"} if a.pdl_ab else None
+                runs = [x for nm, ex in arms for x in ((nm, ex, first), (nm + ("-pdl0" if a.pdl_ab else "-b"), ex, benv))]
+                if cyc % 2:   # ABBA: the order alternates between cycles
+                    runs = [x for i in range(0, len(runs), 2) for x in (runs[i + 1], runs[i])]
+            for name, extra, env in runs:
+                r = run(base + ["--tokens-file", str(files[n])] + extra + gen[n] + common, out / f"{n}-{name}-{cyc}.log",
+                        env)
                 res.setdefault(f"{name}|{n}", []).append(r)
-                print(f"cycle {cyc} {name:5} {n:5} {r.get('tps', 'FAIL')} tok/s  {r.get('tok_round', '-')} tok/round  "
-                      f"{r.get('ms_round', '-')} ms/round  {r.get('windows', '')}", flush=True)
+                print(f"cycle {cyc} {name:5} {n:7} {r.get('tps', 'FAIL')} tok/s  {r.get('tokens', '-')} tokens  "
+                      f"{r.get('tok_round', '-')} tok/round  {r.get('ms_round', '-')} ms/round  out {r.get('out_sha', '-')}  "
+                      f"{r.get('windows', '')}", flush=True)
                 if r["rc"] != 0:
                     print("   ", " | ".join(r.get("tail", [])), flush=True)
     (out / "results.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
+    if a.pdl_ab or a.ab:   # greedy fixtures must write the same ids in both arms
+        sfx, what = ("-pdl0", "with and without PDL") if a.pdl_ab else ("-b", "with and without " + a.ab)
+        for key, rs in list(res.items()):
+            name, n = key.split("|")
+            if name.endswith(sfx) or f"{name}{sfx}|{n}" not in res:
+                continue
+            on = {r.get("out_sha") for r in rs}
+            off = {r.get("out_sha") for r in res[f"{name}{sfx}|{n}"]}
+            print(f"same tokens {what}, {name} {n}: {'yes' if on == off and len(on) == 1 else 'NO'} "
+                  f"({', '.join(sorted(map(str, on)))} / {', '.join(sorted(map(str, off)))})")
     med = lambda v: f"{statistics.median(v):.2f}" if v else "-"
     print("\narm   prompt  tok/s  tok/round  ms/round  accept")
     for key, rs in res.items():
@@ -198,7 +261,8 @@ def main():
         print(f"{name:5} {n:6} {med(pick('tps')):>6} {med(pick('tok_round')):>9} {med(pick('ms_round')):>9} "
               f"{med(pick('accept')):>7}")
         last = rs[-1]
-        for k in ("dflash2", "costs", "windows", "accepted", "verify", "pool", "pcie", "dispatch", "probe", "cache_slots"):
+        for k in ("dflash2", "dflash2_gpu", "costs", "windows", "accepted", "verify", "stages", "pool", "pcie", "dispatch",
+                  "probe", "cache_slots"):
             if k in last:
                 print(f"      {k}: {last[k]}")
 

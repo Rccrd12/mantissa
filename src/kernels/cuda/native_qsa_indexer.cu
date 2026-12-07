@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/mrope.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -44,6 +45,7 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
                         float* __restrict__ tail, float* __restrict__ dead,
                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, const int32_t* __restrict__ mtab) {
+    STRATA_PDL_ENTRY();
     const int pos = *pos_dev, d = threadIdx.x;
     if (pos < 0 || pos >= max_cells) return;
     const int slot = pos % R;
@@ -124,6 +126,7 @@ __device__ __forceinline__ float norm_scale(float mean, float* partials, int d) 
 __global__ void append_first(const float* __restrict__ raw, const float* __restrict__ gamma, float epsilon,
                              float* __restrict__ dead, float* __restrict__ pooled, float theta_scale,
                              const int32_t* __restrict__ mtab) {
+    STRATA_PDL_ENTRY();
     const int d = threadIdx.x;
     __shared__ float values[D];
     __shared__ float partials[32];
@@ -148,6 +151,7 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
                               const float* __restrict__ gamma, float epsilon, const float* __restrict__ tail,
                               const float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                               int64_t first_block, int64_t last_block, float theta_scale, const int32_t* __restrict__ mtab) {
+    STRATA_PDL_ENTRY();
     const int64_t b = first_block + blockIdx.x;
     const int d = threadIdx.x;
     __shared__ float values[D];
@@ -177,6 +181,7 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
 }
 // the tail after the batch: slot s holds the key of the batch's last cell with cell % 4 == s (s < 3), if any
 __global__ void append_tail(const float* __restrict__ raw, int64_t n, int64_t p0, float* __restrict__ tail) {
+    STRATA_PDL_ENTRY();
     const int s = blockIdx.x, d = threadIdx.x;
     if (d >= D) return;
     const int64_t last = p0 + n - 1;
@@ -212,7 +217,7 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
     for (int i = 0; i < 7; ++i) for (int j = i + 1; j < 7; ++j)
         if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
     const float theta_scale = powf(freq_base, -2.0f / ROT);
-    append<<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_base,gamma,epsilon,
+    strata::kernels::pdl::launch(append, 1, THREADS, 0, static_cast<cudaStream_t>(stream), raw,relative_pos_device,pos_base,gamma,epsilon,
         b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,mrope_table());
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
@@ -228,15 +233,15 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const float theta_scale = powf(freq_base, -2.0f / ROT);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int32_t* mtab = mrope_table();
-    if (p0 == 0) append_first<<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale, mtab);
+    if (p0 == 0) strata::kernels::pdl::launch(append_first, 1, THREADS, 0, st, raw, gamma, epsilon, b.dead, b.pooled, theta_scale, mtab);
     // completed blocks: those whose last cell (4b+3) lies in [p0, p0 + n)
     const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;       // the smallest b with 4b+3 >= p0
     const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;   // the largest b with 4b+3 <= p0+n-1
     if (hi >= first)
-        append_blocks<<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon, b.tail,
+        strata::kernels::pdl::launch(append_blocks, (unsigned) (hi - first + 1), THREADS, 0, st, raw, n, p0, pos_base, gamma, epsilon, b.tail,
                                                                        b.dead, b.pooled, b.block_pos, first, hi,
                                                                        theta_scale, mtab);
-    append_tail<<<R - 1, D, 0, st>>>(raw, n, p0, b.tail);
+    strata::kernels::pdl::launch(append_tail, R - 1, D, 0, st, raw, n, p0, b.tail);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
