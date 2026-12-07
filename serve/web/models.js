@@ -940,6 +940,10 @@ function groupsOf(D) {
     if (!g) gs.push(g = {family: "qwen", model: q.model, cfgs: [], quants: [], cat: []});
     g.quants.push(q);
   }
+  for (const c of (MS.cat && MS.cat.models) || []) {   // (a model the setup offers and none of it here: to download)
+    if (c.group === "model" && !c.installed && !gs.some((x) => x.family === c.family))
+      gs.push({family: c.family, model: c.model || c.id, cfgs: [], quants: [], cat: [], avail: true});
+  }
   for (const g of gs) {
     g.head = g.cfgs.find((m) => m.running) || [...g.cfgs].sort((x, y) => (y.used || 0) - (x.used || 0))[0] || null;
     g.cfgs = [g.head, ...g.cfgs.filter((m) => m !== g.head)].filter(Boolean);
@@ -977,7 +981,7 @@ function QuantLine({cls = "", name, sub, size, mid, state, label, current}) {
 
 function Quants({g}) {
   const r = MS.restart, C = MS.cat, p = C && C.pull, busy = pulling(p);
-  const open = !!(MS.moreQ && MS.moreQ[g.family]);
+  const open = g.avail || !!(MS.moreQ && MS.moreQ[g.family]);   // (a model not here: its download always shown)
   const running = g.head && g.head.running;
   const lines = [];
   g.cfgs.forEach((m, i) => {
@@ -1021,7 +1025,7 @@ function Quants({g}) {
   return html`<div class="mdl-qs">
     <span class="mdl-qs__cap" id=${id}>Quantization</span>
     <ul class="mdl-qs__list" aria-labelledby=${id}>${lines}${cat.map(dl)}</ul>
-    ${g.cat.length > (open ? 0 : cat.length) ? html`<button type="button" class="btn btn--ghost btn--sm mdl-qs__more" aria-expanded=${String(open)} onClick=${toggle}>
+    ${!g.avail && g.cat.length > (open ? 0 : cat.length) ? html`<button type="button" class="btn btn--ghost btn--sm mdl-qs__more" aria-expanded=${String(open)} onClick=${toggle}>
       <${Icon} name="chevron-right" sm cls=${open ? "is-open" : ""}/>${open ? "Hide the quants to download"
         : `${g.cat.length - cat.length} more ${g.cat.length - cat.length === 1 ? "quant" : "quants"} to download`}</button>` : null}
   </div>`;
@@ -1029,10 +1033,11 @@ function Quants({g}) {
 
 function ModelGroup({g}) {
   const m = g.head, r = MS.restart;
-  if (!m) {                                            // (Qwen4 quants downloaded, no Qwen4 config here: not set up)
+  if (!m) {                                            // (Qwen4 quants downloaded, no Qwen4 config here: not set up;
+                                                       //  a model the setup offers, not here: to download)
     return html`<div class="mdl-row mdl-model" role="group" aria-label=${g.name}>
       <div class="mdl-row__line"><span class="mdl-row__main"><${ModelLogo} model=${g.model} size=${40}/>
-        <span class="mdl-row__name"><b>${g.name}</b><span>not set up</span></span></span>
+        <span class="mdl-row__name"><b>${g.name}</b><span>${g.avail ? `not on ${here("this machine", "your PC")} yet` : "not set up"}</span></span></span>
         ${["Size", "Context", "Draft", "GPU", "Images"].map((k) => html`<span class="mdl-c"><i class="mdl-k">${k} </i>–</span>`)}
         <span class="mdl-row__state"></span></div>
       <${Quants} g=${g}/></div>`;

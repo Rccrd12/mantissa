@@ -298,6 +298,38 @@ class OtherQuantsTest(unittest.TestCase):
         self.assertEqual([m["id"] for m in self.cat(ccs=(61, 89))], every)
         self.assertEqual([m["id"] for m in self.cat(ccs=())], every)  # (no GPU readable: the setup's check says)
 
+    def test_inkling_where_its_engine_and_gpu_are(self):
+        """Inkling 2 Mini: a model of its own (not under Qwen4's quants), offered with its engine and an RTX 30 on."""
+        exe = self.root / "mantissa-ik2"
+        with mock.patch.object(model_pull, "IK2_EXE", exe):
+            self.assertNotIn("inkling-2-mini", [m["id"] for m in self.cat(ccs=(120,))])   # (no engine: Linux)
+            exe.write_bytes(b"x")
+            ink = [m for m in self.cat(ccs=(120,)) if m["id"] == "inkling-2-mini"]
+            self.assertEqual(len(ink), 1)
+            self.assertEqual((ink[0]["family"], ink[0]["group"], ink[0]["model"], ink[0]["installed"]),
+                             ("ik2", "model", "inkling-2-mini", False))
+            self.assertNotIn("inkling-2-mini", [m["id"] for m in self.cat(ccs=(75,))])   # (an RTX 20: Qwen4 only)
+            self.assertNotIn("inkling-2-mini", [m["id"] for m in self.cat(ccs=())])      # (no GPU readable)
+            self.assertIn("inkling-2-mini", [m["id"] for m in self.cat(ccs=(75, 86))])
+            (self.root / "mantissa-inkling-2-mini.json").write_text(json.dumps(
+                {"exe": "mantissa-ik2", "installer": {"family": "ik2", "quant": "UD-Q4_K_XL"}}))
+            with mock.patch.object(model_pull.models, "config_paths",
+                                   return_value=[self.root / "mantissa-inkling-2-mini.json"]):
+                ink = [m for m in self.cat(ccs=(86,)) if m["id"] == "inkling-2-mini"]
+            self.assertTrue(ink[0]["installed"])
+
+    def test_inkling_as_the_setup_has_it(self):
+        sys.path.insert(0, str(model_pull.ROOT))
+        import mantissa
+        ident, fam, key, _ = model_pull.INKLING
+        self.assertIn(ident, mantissa.INKLING_IDS)
+        self.assertEqual((model_pull.INKLING_MIN_CC, model_pull.INKLING_GB), (mantissa.INKLING_MIN_CC, mantissa.INKLING_GB))
+        self.assertEqual(model_pull.IK2_EXE, mantissa.IK2_EXE)
+        cmd = model_pull.setup_command(ident, None)
+        a = argparse.Namespace(model=cmd[cmd.index("--model") + 1], qwen_quant=None)
+        self.assertIsNone(mantissa.model_option(a))
+        self.assertEqual(a.family, "ik2")
+
     def test_setup_commands(self):
         cmd = model_pull.setup_command("qwen4-35b", {"installer": {"models_dir": "/m"}})
         self.assertEqual(cmd[cmd.index("--model"):cmd.index("--download-model")], ["--model", "qwen4-35b"])

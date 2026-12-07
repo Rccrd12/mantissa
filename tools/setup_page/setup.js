@@ -325,7 +325,8 @@ function drawChoices(q) {
   segs($("contexts"), m.contexts.map((c) => [c.label, c.note]), form.context, (i) => { form.context = i; drawChoices(q); });
   const memory = qu.memory ? qu.memory[form.context] : "";
   const ctx = m.contexts[form.context];
-  $("context-about").textContent = [ctx.note ? cap(ctx.note) : "", memory ? cap(memory) : ""].filter(Boolean).join(". ") ||
+  $("context-about").textContent = [ctx.note ? cap(ctx.note) : "", ctx.about ? cap(ctx.about) : "", memory ? cap(memory) : ""]
+    .filter(Boolean).join(". ") ||
     "How much text the model sees at once: the chat, files, tool output.";
   $("row-measure").hidden = !m.measure;
   $("total").textContent = qu.on_pc ? "Already on this PC: nothing to download for the model"

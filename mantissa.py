@@ -170,9 +170,12 @@ INKLING_MODEL_NAME = "inkling-2-mini"
 INKLING_IDS = ("inkling-2-mini", "inkling-2", "inkling", "ik2")      # (--model)
 INKLING_GB = 17.6
 INKLING_MIN_CC = 80
-INKLING_CONTEXTS = [16384, 32768, 65536, 131072, 262144]
+INKLING_CONTEXTS = [16384, 32768, 65536, 131072, 262144, 524288, 1048576]   # (every card: the KV rows grow with the chat)
 INKLING_DEFAULT_CONTEXT = 65536
 INKLING_BIG_VRAM_GB = 22                           # (a card that holds every expert: contexts past 128K)
+# what the VRAM holds of the context (mantissa_start.py's limits): offered past it too, said - the engine backs the KV
+# rows only as far as the chat reaches (IK2_KV_GROW, Windows' default), and stops when a chat needs more than the GPU has
+INKLING_FITS, INKLING_FITS_BIG = 131072, 344064
 INKLING_CONFIG = "mantissa-inkling-2-mini"
 INKLING_STEPS = {1: "This PC", 2: "Choices", 4: "Download", 5: "Download", 6: "Preparing", 8: "Preparing"}
 QWEN_STEPS_NO_9 = {1: "This PC", 2: "Choices", 3: "Download", 4: "Download", 5: "Download", 6: "Preparing",
@@ -2252,7 +2255,8 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
     if g is not None:
         p = of("ik2")
         args = p.get("args") or []
-        contexts = [c for c in INKLING_CONTEXTS if g["vram_gb"] >= INKLING_BIG_VRAM_GB or c <= 131072]
+        contexts = INKLING_CONTEXTS
+        fits = INKLING_FITS_BIG if g["vram_gb"] >= INKLING_BIG_VRAM_GB else INKLING_FITS
         prev_ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else None
         ctx = prev_ctx if prev_ctx in contexts else INKLING_DEFAULT_CONTEXT
         here = inkling_on_pc(Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0]))
@@ -2265,7 +2269,9 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                                    "memory": None, "on_pc": here}],
                        "quant": 0,
                        "contexts": [{"value": c, "label": context_label(c), "note": "recommended for this PC"
-                                     if c == INKLING_DEFAULT_CONTEXT else None} for c in contexts],
+                                     if c == INKLING_DEFAULT_CONTEXT else None,
+                                     "about": f"this GPU holds about {context_label(fits)}: a chat longer than that "
+                                              "stops the model" if c > fits else None} for c in contexts],
                        "context": contexts.index(ctx)})
     elif models:
         ok(f"Model: {QWEN_SHOWN}, since {INKLING_SHOWN} needs an RTX 30 or newer")
@@ -2314,8 +2320,7 @@ def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    big = g["vram_gb"] >= INKLING_BIG_VRAM_GB
-    contexts = [c for c in INKLING_CONTEXTS if big or c <= 131072]
+    contexts = INKLING_CONTEXTS
     ctx = choose_context(a, prev_ctx, contexts, INKLING_DEFAULT_CONTEXT)
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
     other = (before or {}).get("installer") or {}

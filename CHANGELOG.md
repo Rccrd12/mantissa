@@ -17,7 +17,8 @@ Mantissa, its engine and everything they start run with no window, their output 
 
 **Inkling 2 Mini in Mantissa for Windows.** The setup asks which model first: Qwen4-35B-A3B (recommended) or Inkling 2
 Mini, whose engine (`mantissa-ik2.exe`, from the RTX 30 series on) now comes with Mantissa-Setup.exe. Inkling's setup
-is shorter: the context (up to 128K under a 24 GB card, 256K on one), the folder, the model found on the PC or
+is shorter: the context (up to 1M on any card; past what the GPU holds, about 128K under 24 GB and 336K on one, the
+card says that a chat that long stops the model), the folder, the model found on the PC or
 downloaded after asking (17.6 GB), its tokenizer, the config; it reads text only for now. A card too small for Qwen4 gets
 Inkling without the question, an RTX 20 gets Qwen4. `--model inkling-2-mini` sets it up without asking.
 
@@ -95,6 +96,8 @@ appeared twice (UD-IQ4_XS and UD-Q4_K_S) beside Inkling 2 Mini. Now Qwen4-35B-A3
 with their engine settings and actions as before, and under it a **Quantization** list: the quant the model runs
 (ticked, *In use*), the ones downloaded here (*Switch to this*, the engine settings kept) and, folded away, the ones the
 setup can download, GSQ-RCO IQ3_XXS included, each with its size and its own Download button and progress.
+Inkling 2 Mini not set up yet is there too, with its size and Download, on a PC whose GPU runs it (an RTX 30 or
+newer) and in Add a model; before, only a model set up could be seen.
 
 - **The GPUs column said "0"**, the GPU's number. It is now **GPU** and names the card (RTX 5070 Laptop) when the PC has
   one, its number when it has several (GPU 0, GPU 0, 1), the full name and VRAM in its tooltip. A config that names no

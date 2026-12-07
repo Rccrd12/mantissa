@@ -189,7 +189,8 @@ class SetUp(unittest.TestCase):
     def test_a_setup(self):
         cfg_path, seen = self.run_setup([GPU(120, 8.0, 0)])
         self.assertEqual(seen["questions"], ["Which model?", "Context?"])
-        self.assertEqual(seen["contexts"], ["16K tokens", "32K tokens", "64K tokens", "128K tokens"])   # (8 GB)
+        self.assertEqual(seen["contexts"], ["16K tokens", "32K tokens", "64K tokens", "128K tokens", "256K tokens",
+                                            "512K tokens", "1M tokens"])   # (8 GB too: the KV rows grow with the chat)
         self.assertEqual(cfg_path.name, "mantissa-inkling-2-mini.json")
         cfg = json.loads(cfg_path.read_text())
         gguf = self.d / "models" / mantissa.INKLING_DIR / mantissa.INKLING_FILE
@@ -201,9 +202,37 @@ class SetUp(unittest.TestCase):
 
     def test_a_big_card_and_its_longer_contexts(self):
         cfg_path, seen = self.run_setup([GPU(89, 24.0, 2)], ask_ctx=4)
-        self.assertEqual(seen["contexts"][-1], "256K tokens")
+        self.assertEqual(seen["contexts"][-1], "1M tokens")
         cfg = json.loads(cfg_path.read_text())
         self.assertEqual((cfg["args"][-1], cfg["gpu"]), ("262144", [2]))
+
+    def test_past_what_the_gpu_holds_said_on_the_card(self):
+        """Every context up to 1M on any card; past what its VRAM holds (128K under 22 GB, 336K on 24 GB) the card
+        says a chat that long stops the model, without the recommended mark."""
+        seen = {}
+
+        class UI:
+            in_window = True
+
+            def choices(self, spec):
+                seen["spec"] = spec
+                return {"model": "ik2", "quant": "", "context": 65536, "folder": "D:/models", "measure": False}
+
+            def plan(self, steps):
+                pass
+
+        for vram, fits, limit in ((8.0, "128K", 131072), (24.0, "336K", 344064)):
+            with patch.object(mantissa.S, "UI", UI()), patch.object(mantissa, "IK2_EXE", Path(__file__)), \
+                    patch.object(mantissa, "ok"), patch.object(mantissa, "mem_gb", return_value=(32.0, 20.0)):
+                mantissa.window_choices(args(drafting=None), {}, {"gpus": [GPU(120, vram)]}, lambda fam: {})
+            ik = next(m for m in seen["spec"]["models"] if m["id"] == "ik2")
+            self.assertEqual([c["label"] for c in ik["contexts"]][-3:], ["256K", "512K", "1M"])
+            for c in ik["contexts"]:
+                past = c["value"] > limit
+                self.assertEqual(bool(c["about"]), past, (vram, c["label"]))
+                if past:
+                    self.assertIn(f"about {fits}", c["about"])
+                    self.assertIsNone(c["note"])
 
     def test_not_downloaded(self):
         with patch.object(mantissa, "offer_download", return_value=False) as offer:
