@@ -828,6 +828,65 @@ inline float dot1_iq3_xxs(const uint8_t* row, int nb, const block_q8_K* y) {
     return 0.25f * hsum_ggml(accumf);
 }
 
+#if defined(IQ256_K_VNNI)
+// The same dot on AVX-VNNI: each half's madd + add as one vpdpwssd, and the eight grid rows of a half by one
+// vpgatherdd (G) instead of eight scalar loads and inserts.  The same int32 lanes and float steps: ggml's bits.  An
+// expert routed by one token of the window takes this (on JSON 85% of the CPU's), the rows of several tokens
+// row_dot_vnni.  MANTISSA_IQ3_GATHER=0: the grid by scalar loads (an A/B arm).
+template <bool G>
+IQ256_VNNI_ATTR float dot1_iq3_xxs_vnni(const uint8_t* row, int nb, const block_q8_K* y) {
+    const __m256i shifts = _mm256_setr_epi32(0, 0, 7, 7, 14, 14, 21, 21);
+    const __m256i spread = _mm256_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12,
+                                            0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12);
+    const __m256i bits = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
+    const __m256i parity = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0));
+    const auto neg = [&](uint32_t w) {   // 0xFF where the value's sign bit is set
+        __m256i s = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int) w), shifts), _mm256_set1_epi32(127));
+        s = _mm256_or_si256(s, _mm256_shuffle_epi8(parity, _mm256_and_si256(_mm256_xor_si256(s, _mm256_srli_epi32(s, 4)),
+                                                                            _mm256_set1_epi8(15))));
+        s = _mm256_shuffle_epi8(s, spread);
+        return _mm256_cmpeq_epi8(_mm256_and_si256(s, bits), bits);
+    };
+    const auto grid8 = [](const uint8_t* q) {
+        if constexpr (G)
+            return _mm256_i32gather_epi32((const int*) iq3xxs_grid, _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) q)), 4);
+        else
+            return _mm256_set_epi32((int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]],
+                                    (int) iq3xxs_grid[q[4]], (int) iq3xxs_grid[q[3]], (int) iq3xxs_grid[q[2]],
+                                    (int) iq3xxs_grid[q[1]], (int) iq3xxs_grid[q[0]]);
+    };
+    const block_iq3_xxs* x = (const block_iq3_xxs*) row;
+    __m256 accumf = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d = h2f(x[i].d) * y[i].d;
+        const uint8_t* q3 = x[i].qs;
+        const uint8_t* gas = x[i].qs + QK_K / 4;
+        const int8_t* q8 = y[i].qs;
+        __m256i sumi1 = _mm256_setzero_si256(), sumi2 = _mm256_setzero_si256();
+#if defined(__GNUC__)
+#pragma GCC unroll 4
+#endif
+        for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
+            const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
+            const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
+            const __m256i q2_1 = grid8(q3);
+            const __m256i q2_2 = grid8(q3 + 8);
+            q3 += 16;
+            const uint32_t a0 = u32(gas), a1 = u32(gas + 4);
+            gas += 8;
+            const __m256i n0 = neg(a0), n1 = neg(a1);
+            const __m256i q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(q8_1, n0), n0);
+            const __m256i q8s_2 = _mm256_sub_epi8(_mm256_xor_si256(q8_2, n1), n1);
+            sumi1 = _mm256_dpwssd_avx_epi32(sumi1, _mm256_maddubs_epi16(q2_1, q8s_1), _mm256_set1_epi16((short) (2 * (a0 >> 28) + 1)));
+            sumi2 = _mm256_dpwssd_avx_epi32(sumi2, _mm256_maddubs_epi16(q2_2, q8s_2), _mm256_set1_epi16((short) (2 * (a1 >> 28) + 1)));
+        }
+        accumf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1, sumi2)), accumf);
+    }
+    return 0.25f * hsum_ggml(accumf);
+}
+#endif
+
 // IQ2_XXS (a gate/up type) on AVX2, one token: ggml's dot with its decode moved off Broadwell's shuffle port - each
 // half's four grid rows by broadcast loads + blends (tab4) instead of set_epi64x's inserts, the sign vectors built in
 // registers (dot1_iq3_xxs' neg: the two formats share the 7-bit sign + parity scheme) instead of four keven_signs loads
@@ -974,6 +1033,19 @@ void rows1(const uint8_t* w, size_t row_bytes, int n, const void* const* act, in
         }
         return;
     }
+#if defined(IQ256_K_VNNI)
+    if (TY == 18 && iq_vnni()) {
+        static const bool gather = [] { const char* v = std::getenv("MANTISSA_IQ3_GATHER"); return v == nullptr || std::atoi(v) != 0; }();
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* row = w + (size_t) r * row_bytes;
+            for (int t = 0; t < nt; ++t) {
+                const block_q8_K* y = (const block_q8_K*) act[t];
+                out[t][r] = gather ? dot1_iq3_xxs_vnni<true>(row, nb, y) : dot1_iq3_xxs_vnni<false>(row, nb, y);
+            }
+        }
+        return;
+    }
+#endif
     for (int r = r0; r < r1; ++r) {
         const uint8_t* row = w + (size_t) r * row_bytes;
         for (int t = 0; t < nt; ++t) {
