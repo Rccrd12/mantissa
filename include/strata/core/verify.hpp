@@ -207,6 +207,11 @@ private:
     cudaGraphExec_t exec_[9] = {};
     cudaGraphExec_t commit_exec_ = nullptr;
     cudaEvent_t commit_ev_ = nullptr;   ///< recorded after a deferred commit
+    /// The copy kernel's PCIe share on a stream of its own, beside the layer's VRAM groups (MANTISSA_PCIE_SIDE=0: after
+    /// them on the window's stream); fork / join per group, and the copy's block count (2 a multiprocessor).
+    cudaStream_t side_ = nullptr;
+    cudaEvent_t ev_fork_[2] = {}, ev_join_[2] = {};
+    int side_blocks_ = 0;
     bool commit_pending_ = false;
 
     // mapped staging (host pointer, device alias)

@@ -135,6 +135,11 @@ Verifier::~Verifier() {
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     if (commit_ev_) cudaEventDestroy(commit_ev_);
     if (cs_) cudaStreamDestroy(cs_);
+    if (side_) { cudaStreamSynchronize(side_); cudaStreamDestroy(side_); }
+    for (int i = 0; i < 2; ++i) {
+        if (ev_fork_[i]) cudaEventDestroy(ev_fork_[i]);
+        if (ev_join_[i]) cudaEventDestroy(ev_join_[i]);
+    }
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
@@ -300,6 +305,25 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "verify: stream create failed";
         return false;
+    }
+    // the copy kernel's PCIe share beside the layer's VRAM groups: the copy waits on the link, the groups on VRAM, so
+    // the two overlap (one after the other, the window waited ~7 ms for the copies on the laptop); 2 blocks a
+    // multiprocessor keep the link busy and leave the groups their SMs.  MANTISSA_PCIE_SIDE=0: after the groups.
+    if (std::getenv("MANTISSA_PCIE_SIDE") == nullptr || std::atoi(std::getenv("MANTISSA_PCIE_SIDE")) != 0) {
+        int dev = 0, sms = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        bool ok = sms > 0 && cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) == cudaSuccess;
+        for (int i = 0; ok && i < 2; ++i)
+            ok = cudaEventCreateWithFlags(&ev_fork_[i], cudaEventDisableTiming) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&ev_join_[i], cudaEventDisableTiming) == cudaSuccess;
+        if (!ok) {
+            cudaGetLastError();
+            if (side_) cudaStreamDestroy(side_);
+            side_ = nullptr;
+        }
+        side_blocks_ = 2 * sms;
+        if (const char* b = std::getenv("MANTISSA_PCIE_SIDE_BLOCKS")) side_blocks_ = std::max(1, std::atoi(b));
     }
     // E-6: a layer whose routed experts are all resident is planned on the device (MANTISSA_VERIFY_DEVICE_PLAN=1: on;
     // exact, but neutral on RIBPC 1-2 GPUs: off by default)
@@ -736,20 +760,34 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             return true;   // launched
         };
+        // the copy kernel's share: on the side stream, forked here (after the plan's copy) and joined before its
+        // groups, so the copy runs beside the VRAM groups; it writes staging and the plan's PCIe pointers, which the
+        // VRAM groups do not read
+        const bool side = !no_pcie_ && sink_.pcie_mode == 2 && side_ != nullptr;
+        auto stage_share = [&](cudaStream_t st, int blocks) {
+            if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, st);
+            else wait_flag_ge(m_flagB_, ring, st);                 // the PCIe share is in staging (DMA) or mapped
+            if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
+                const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, st, blocks);
+                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), st);
+            }
+        };
+        if (side) {
+            cudaEventRecord(ev_fork_[grp], cs);
+            cudaStreamWaitEvent(side_, ev_fork_[grp], 0);
+            stage_share(side_, side_blocks_);
+            cudaEventRecord(ev_join_[grp], side_);
+        }
         if (!grouped(p_ptr, p_start, p_counts)) {   // (the PCIe call below has the same types: it cannot fail then)
             err = "verify layer " + std::to_string(l) + ": no device kernel for its expert types";
             return false;
         }
         stamp(l, 20, grp);
         if (!no_pcie_) {   // (set_no_pcie: the pool plans no PCIe share, the group would be empty)
-            if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
-            else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
-            if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
-                const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-                uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
-                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
-            }
+            if (side) cudaStreamWaitEvent(cs, ev_join_[grp], 0);
+            else stage_share(cs, 0);
             stamp(l, 21, grp);
             grouped(p_ptr2, p_start2, p_counts + 2);
         }
