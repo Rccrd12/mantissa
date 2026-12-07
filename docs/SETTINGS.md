@@ -86,8 +86,9 @@ the share changes only when two such periods in a row agree, at most 4 times. It
 speed and kept under 1.3x (the reading falls with the CPU's load: IQ3_XXS reads 23 GB/s at 0, 17-22 with the share). On the laptop the IQ3_XXS pack's rows run at 18-21 GB/s against 21-25 (the share: JSON 142 -> 170
 tok/s, prose and chat even), the UD-IQ4_XS pack's at 43-46 (the share: JSON 150 -> 131), so the first takes it and
 the second does not (`MANTISSA_PCIE_AUTO=0`: the share at once). The copy kernel runs on a stream of its own beside
-the layer's VRAM experts, with 2 blocks a multiprocessor (`MANTISSA_PCIE_SIDE_BLOCKS=n`), so the link and VRAM work
-at once (`MANTISSA_PCIE_SIDE=0`: the copy after the VRAM experts, as before); the same bits. Elsewhere it stays off (without the tensor cores, at
+the layer's VRAM experts, with 1 block a multiprocessor (`MANTISSA_PCIE_SIDE_BLOCKS=n`), so the link and VRAM work
+at once: on the laptop (JSON, IQ3_XXS) 38.9 -> 36.3 ms a window; more blocks take SMs from the VRAM experts
+(`MANTISSA_PCIE_SIDE=0`: the copy after the VRAM experts, as before); the same bits. Elsewhere it stays off (without the tensor cores, at
 0.55: JSON +4.8%, conversation -6%); `MANTISSA_PCIE_FRAC_NATIVE=x` sets the default share.
 
 **The CPU's i-quant rows on AVX-VNNI.** On a CPU with AVX-VNNI (Intel Core 12th gen and Core Ultra, AMD Zen 5) the

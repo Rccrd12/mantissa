@@ -307,8 +307,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     // the copy kernel's PCIe share beside the layer's VRAM groups: the copy waits on the link, the groups on VRAM, so
-    // the two overlap (one after the other, the window waited ~7 ms for the copies on the laptop); 2 blocks a
-    // multiprocessor keep the link busy and leave the groups their SMs.  MANTISSA_PCIE_SIDE=0: after the groups.
+    // the two overlap (one after the other, the window waited ~7 ms for the copies on the laptop).  The copy takes SMs
+    // from the groups: on the laptop (JSON, IQ3_XXS) a window's experts + copy wait 17.6 ms in line, 15.7 with 2 blocks
+    // a multiprocessor, 15.0 with 1, 16.5 with a third of one - 1 a multiprocessor.  MANTISSA_PCIE_SIDE=0: in line.
     if (std::getenv("MANTISSA_PCIE_SIDE") == nullptr || std::atoi(std::getenv("MANTISSA_PCIE_SIDE")) != 0) {
         int dev = 0, sms = 0;
         cudaGetDevice(&dev);
@@ -322,7 +323,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             if (side_) cudaStreamDestroy(side_);
             side_ = nullptr;
         }
-        side_blocks_ = 2 * sms;
+        side_blocks_ = sms;
         if (const char* b = std::getenv("MANTISSA_PCIE_SIDE_BLOCKS")) side_blocks_ = std::max(1, std::atoi(b));
     }
     // E-6: a layer whose routed experts are all resident is planned on the device (MANTISSA_VERIFY_DEVICE_PLAN=1: on;
