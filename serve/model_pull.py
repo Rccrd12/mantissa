@@ -27,6 +27,12 @@ PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB
 # (mantissa_quants.QWEN4_QUANTS; the catalog id is the key)
 OTHER = tuple((key, "qwen", key, Q.qwen4_maker(key)) for key in Q.QWEN4_QUANTS)
 QWEN_MIN_CC = 70                                     # (mantissa.MIN_CC: V100 on)
+# Inkling 2 Mini (unsloth's UD-Q4_K_XL): a model of its own on the Models page, offered where its engine is
+# (build/mantissa-ik2: Mantissa for Windows) and a GPU it was compiled for (mantissa.INKLING_MIN_CC: sm_80 on)
+INKLING = ("inkling-2-mini", "ik2", "UD-Q4_K_XL", "unsloth")
+INKLING_MIN_CC = 80
+INKLING_GB = 17.6                                    # (mantissa.INKLING_GB)
+IK2_EXE = ROOT / "build" / ("mantissa-ik2.exe" if os.name == "nt" else "mantissa-ik2")
 
 
 def _offered(fam: str, key: str, ccs: list) -> bool:
@@ -65,10 +71,21 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
             have.add((Q.family_of(c), str(Q.config_key(c))))
     ccs = _nvidia_ccs() if ccs is None else ccs
     extra = other_sizes if other_sizes is not None else _other_sizes()
-    return [{"id": ident, "family": fam, "name": Q.shown(fam, key),
-             "quant": Q.tier(fam, key) or Q.OTHERS.get((fam, key)) or key, "group": "other", "by": by, "note": "",
-             "installed": (fam, key) in have, "size_gb": extra.get(ident)}
-            for ident, fam, key, by in OTHER if _offered(fam, key, ccs)]
+    out = [{"id": ident, "family": fam, "name": Q.shown(fam, key),
+            "quant": Q.tier(fam, key) or Q.OTHERS.get((fam, key)) or key, "group": "other", "by": by, "note": "",
+            "installed": (fam, key) in have, "size_gb": extra.get(ident)}
+           for ident, fam, key, by in OTHER if _offered(fam, key, ccs)]
+    if inkling_offered(ccs):
+        ident, fam, key, by = INKLING
+        out.append({"id": ident, "family": fam, "model": ident, "name": "Inkling 2 Mini", "quant": f"{by} {key}",
+                    "group": "model", "by": by, "note": "", "installed": (fam, key) in have, "size_gb": INKLING_GB})
+    return out
+
+
+def inkling_offered(ccs: list) -> bool:
+    """Whether the setup can set Inkling 2 Mini up here: its engine is there and a GPU it runs on (mantissa.py's
+    inkling_gpu: sm_80 on; no GPU readable: not offered, its setup would stop at the PC check)."""
+    return IK2_EXE.is_file() and bool(ccs) and max(ccs) >= INKLING_MIN_CC
 
 
 _other_gb: dict = {}

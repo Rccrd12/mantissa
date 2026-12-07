@@ -95,6 +95,8 @@ appeared twice (UD-IQ4_XS and UD-Q4_K_S) beside Inkling 2 Mini. Now Qwen4-35B-A3
 with their engine settings and actions as before, and under it a **Quantization** list: the quant the model runs
 (ticked, *In use*), the ones downloaded here (*Switch to this*, the engine settings kept) and, folded away, the ones the
 setup can download, GSQ-RCO IQ3_XXS included, each with its size and its own Download button and progress.
+Inkling 2 Mini not set up yet is there too, with its size and Download, on a PC whose GPU runs it (an RTX 30 or
+newer) and in Add a model; before, only a model set up could be seen.
 
 - **The GPUs column said "0"**, the GPU's number. It is now **GPU** and names the card (RTX 5070 Laptop) when the PC has
   one, its number when it has several (GPU 0, GPU 0, 1), the full name and VRAM in its tooltip. A config that names no
