@@ -3955,6 +3955,7 @@ int main(int argc, char** argv) {
         }
         drive.d.plan = ver.plan_sink();
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
+        ver.set_no_pcie(split_drive.n <= 1 && drive.d.pcie_num == 0);   // (a layer split's stages keep the path)
         // (no residency table - no expert cache, a card that holds only the fixed weights: nothing to adapt, and
         //  adapt() would read host_res, which is empty)
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !host_res.empty())
@@ -4856,6 +4857,7 @@ int main(int argc, char** argv) {
             req_sp.counter = 0;
             ver.set_sampling(req_sp);
             drive.d.pcie_num = std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
+            ver.set_no_pcie(split_drive.n <= 1 && drive.d.pcie_num == 0);
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
                 split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)
@@ -5919,6 +5921,7 @@ int main(int argc, char** argv) {
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
+        ver.set_no_pcie(drive.d.pcie_num == 0);
         const int64_t pcie0 = drive.d.pcie_experts;
         // (no residency table - no expert cache, a card that holds only the fixed weights: nothing to adapt, and
         //  adapt() would read host_res, which is empty)
