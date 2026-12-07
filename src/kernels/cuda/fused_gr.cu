@@ -403,7 +403,11 @@ __device__ __forceinline__ void cp_wait_1() {
 #endif
 }
 
-template <int N, int LR, class P>
+// TT > 0: the kernel built for a window of exactly TT tokens (m.T == TT), so every `k < T` test is settled when it is
+// compiled and the T dots of a chunk are straight-line code the scheduler can interleave; with the test left to the
+// run, each token's dot sat behind its own branch and ran after the one before (the fixed-latency stalls Nsight
+// Compute showed).  TT = 0: T from m.T (MANTISSA_HC_STATIC_T=0).  The same sums either way.
+template <int N, int LR, class P, int TT>
 __global__ void __launch_bounds__(THREADS) gr_down_db_kernel(GrMulti m) {
     STRATA_PDL_ENTRY();
     constexpr int D = D_OF<N>;
@@ -413,7 +417,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_db_kernel(GrMulti m) {
     static_assert(D % DB_TILE == 0, "fused_gr: the double-buffered tile must divide 4 * n_embd");
     extern __shared__ __align__(16) float tile[];   // [2][T][DB_TILE]
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int T = m.T;
+    const int T = TT ? TT : m.T;
     const bool inject_block = blockIdx.x == DOWN_BLOCKS;
     const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
     const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC));
@@ -583,13 +587,13 @@ __device__ __forceinline__ float warp_sum8(const float* v, int lane) {
 // SM.  The same chunk order, the same dots and the same tree, so the same bits.  MANTISSA_HC_UP_REG=0: the other one.
 constexpr int UPR_THREADS = 128;
 constexpr int UPR_WARPS = UPR_THREADS / 32;
-template <int N, int LR, class P>
+template <int N, int LR, class P, int TT>   // TT: as in gr_down_db_kernel
 __global__ void __launch_bounds__(UPR_THREADS, 4) gr_up_reg_kernel(GrMulti m) {
     STRATA_PDL_ENTRY();
     __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
     __shared__ float g[kFusedGrMaxT][HC][UPM_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int T = m.T;
+    const int T = TT ? TT : m.T;
     const int d0 = blockIdx.x * UPM_COLS;
     for (int i = t; i < T * LR; i += UPR_THREADS) {
         const int k = i / LR, e = i % LR;
@@ -657,6 +661,19 @@ __global__ void __launch_bounds__(UPR_THREADS, 4) gr_up_reg_kernel(GrMulti m) {
     }
 }
 
+inline bool static_t() {
+    static const bool on = [] { const char* e = std::getenv("MANTISSA_HC_STATIC_T"); return !(e && e[0] == '0'); }();
+    return on;
+}
+// the TT instances of a kernel, 0 (T from the arguments) and 1..kFusedGrMaxT, by a T known only at the run
+#define STRATA_HC_FOR_T(T, F) \
+    switch (static_t() ? (T) : 0) { \
+    case 1: F(1); break; case 2: F(2); break; case 3: F(3); break; case 4: F(4); break; \
+    case 5: F(5); break; case 6: F(6); break; case 7: F(7); break; case 8: F(8); break; \
+    default: F(0); break; \
+    }
+static_assert(kFusedGrMaxT == 8, "STRATA_HC_FOR_T: one case a window size");
+
 inline bool up_reg() {
     static const bool on = [] { const char* e = std::getenv("MANTISSA_HC_UP_REG"); return !(e && e[0] == '0'); }();
     return on;
@@ -690,7 +707,9 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
         int want = (int) (kFusedGrMaxT * TILE_OF<N> * sizeof(float));
         if (optin > 0 && want > optin) want = optin;
         cudaFuncSetAttribute(gr_down_multi_kernel<N, LR, P>, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
-        cudaFuncSetAttribute(gr_down_db_kernel<N, LR, P>, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
+#define STRATA_HC_DB_ATTR(TT) cudaFuncSetAttribute(gr_down_db_kernel<N, LR, P, TT>, cudaFuncAttributeMaxDynamicSharedMemorySize, want)
+        for (int tt = 0; tt <= kFusedGrMaxT; ++tt) { STRATA_HC_FOR_T(tt, STRATA_HC_DB_ATTR) }
+#undef STRATA_HC_DB_ATTR
         cudaGetLastError();      // drop any error the attempt left behind
         // Turing port: the down kernel stages n_tok*TILE floats of dynamic shared memory - 80 KB at the full
         // 8 tokens.  A card whose opt-in is below that (Turing: 64 KB, so 7+ tokens fail to launch as
@@ -705,7 +724,9 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
     const int chunk_tok = (dev >= 0 && dev < 64 && chunk[dev]) ? chunk[dev] : kFusedGrMaxT;
     static_assert(2 * DB_TILE == TILE_OF<2048>, "the double-buffered tiles take the old tile's bytes");
     if (chunk_tok >= n_tok && D_OF<N> % DB_TILE == 0 && 2 * DB_TILE <= TILE_OF<N> && down_db()) {
-        strata::kernels::pdl::launch(gr_down_db_kernel<N, LR, P>, DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) n_tok * 2 * DB_TILE * sizeof(float), st, m);
+#define STRATA_HC_DB(TT) strata::kernels::pdl::launch(gr_down_db_kernel<N, LR, P, TT>, DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) n_tok * 2 * DB_TILE * sizeof(float), st, m)
+        STRATA_HC_FOR_T(n_tok, STRATA_HC_DB)
+#undef STRATA_HC_DB
     } else if (chunk_tok >= n_tok) {
         strata::kernels::pdl::launch(gr_down_multi_kernel<N, LR, P>, DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) n_tok * TILE_OF<N> * sizeof(float), st, m);
     } else {
@@ -719,8 +740,13 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
         }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
-    if (up_reg()) strata::kernels::pdl::launch(gr_up_reg_kernel<N, LR, P>, UPM_BLOCKS_OF<N>, UPR_THREADS, 0, st, m);
-    else strata::kernels::pdl::launch(gr_up_multi_kernel<N, LR, P>, UPM_BLOCKS_OF<N>, THREADS, 0, st, m);
+#define STRATA_HC_UP(TT) strata::kernels::pdl::launch(gr_up_reg_kernel<N, LR, P, TT>, UPM_BLOCKS_OF<N>, UPR_THREADS, 0, st, m)
+    if (up_reg()) {
+        STRATA_HC_FOR_T(n_tok, STRATA_HC_UP)
+    } else {
+        strata::kernels::pdl::launch(gr_up_multi_kernel<N, LR, P>, UPM_BLOCKS_OF<N>, THREADS, 0, st, m);
+    }
+#undef STRATA_HC_UP
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));
