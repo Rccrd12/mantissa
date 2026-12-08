@@ -1594,14 +1594,28 @@ uint64_t host_pin_limit(uint64_t requested) {
     return cap;
 }
 
+uint64_t ram_keep_bytes() {
+    static const uint64_t keep = [] {
+        const char* v = std::getenv("MANTISSA_RAM_KEEP_GB");
+        if (v == nullptr || *v == '\0') return kRamKeepDefault;
+        char* end = nullptr;
+        const double gb = std::strtod(v, &end);
+        if (end == v || !(gb >= 0.0) || gb > 1024.0) return kRamKeepDefault;   // (not a number: the default)
+        return (uint64_t) (gb * 1073741824.0);
+    }();
+    return keep;
+}
+
 uint64_t expert_ram_room(uint64_t* avail_out, uint64_t* headroom_out, bool unbuffered) {
     uint64_t avail = 0;
     const uint64_t total = total_memory_bytes();
     if (!available_memory_bytes(avail)) avail = total / 2;   // (no reading of it: assume half the RAM is free)
     // the file cache the other experts are read through needs this much; read unbuffered (O_DIRECT) they need none, and
-    // the OS, the server and the engine's own buffers are what stays free
+    // the OS, the server and the engine's own buffers are what stays free - and never less than the RAM kept for the
+    // user's programs (ram_keep_bytes)
     uint64_t headroom = unbuffered ? std::max<uint64_t>(4ull << 30, total / 100 * 8)
                                    : std::max<uint64_t>(6ull << 30, total / 100 * 12);
+    headroom = std::max(headroom, ram_keep_bytes());
     if (const char* v = std::getenv("MANTISSA_EXPERT_HEADROOM_GB")) {   // (a measurement knob)
         const double gb = std::atof(v);
         if (gb >= 0.0) headroom = (uint64_t) (gb * 1073741824.0);
@@ -1615,7 +1629,14 @@ bool arena_fits(uint64_t bytes, uint64_t* avail_out, uint64_t* margin_out) {
     uint64_t avail = 0;
     const uint64_t total = total_memory_bytes();
     if (!available_memory_bytes(avail)) avail = total / 2;
-    uint64_t margin = std::max<uint64_t>(2ull << 30, total / 100 * 6);
+    // The arena is locked: Windows can't page it out, so what it takes the user's programs lose.  It is taken only
+    // where the free RAM holds it and still leaves ram_keep_bytes() to them (6 GiB by default).  Before, it left 2 GiB
+    // (6% of the RAM) - and below that it was taken anyway, the OS trimming the idle programs for it: on the 32 GB
+    // laptop 3.3 GB were left with the model only loaded, Windows wrote the user's programs out to the SSD (up to
+    // 61,000 pages a second) and read them back when they were used again: the PC stuttered, typing most of all.  A PC
+    // where the arena would leave less reads the experts from the GGUF with a RAM cache of what is free less that
+    // margin (expert_ram_room): on that laptop 6-8 GiB of cache decode at 51-61 tok/s against the arena's ~71.
+    uint64_t margin = std::max<uint64_t>(std::max<uint64_t>(2ull << 30, total / 100 * 6), ram_keep_bytes());
     if (const char* v = std::getenv("MANTISSA_ARENA_MARGIN_GB")) {
         const double gb = std::atof(v);
         if (gb >= 0.0) margin = (uint64_t) (gb * 1073741824.0);
@@ -1623,12 +1644,11 @@ bool arena_fits(uint64_t bytes, uint64_t* avail_out, uint64_t* margin_out) {
     if (avail_out) *avail_out = avail;
     if (margin_out) *margin_out = margin;
     if (avail >= bytes + margin) return true;
-    // The free RAM undercounts what the arena can have: the OS trims idle programs' pages when the arena is locked.
-    // Measured on the 32 GB laptop with the user's apps open: 13.6-16.1 GB available at the choice, the 18 GiB arena
-    // loaded anyway and decoded 51 tok/s against the GGUF tier's 25.  So also take it where the RAM itself holds the
-    // arena with a quarter of it (at least 8 GiB) left to everything else, while at least half the arena is free now
-    // (a PC whose RAM is really in use keeps the tier).  MANTISSA_ARENA_MARGIN_GB set: the free RAM alone decides.
-    if (std::getenv("MANTISSA_ARENA_MARGIN_GB") != nullptr) return false;
+    // MANTISSA_RAM_KEEP_GB=0 only (the user asked for speed over the other programs): the arena is also taken where the
+    // RAM itself holds it with a quarter (at least 8 GiB) to spare and half of it is free now - the OS trims the idle
+    // programs for it (measured on the 32 GB laptop: 13.6-16.1 GB available at the choice, the 18 GiB arena decoded
+    // 51 tok/s against the old GGUF tier's 25).  MANTISSA_ARENA_MARGIN_GB set: the free RAM alone decides.
+    if (std::getenv("MANTISSA_ARENA_MARGIN_GB") != nullptr || ram_keep_bytes() > 0) return false;
     const uint64_t keep = std::max<uint64_t>(8ull << 30, total / 4);
     return total >= bytes + keep && avail >= bytes / 2;
 }
