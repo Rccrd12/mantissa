@@ -318,6 +318,54 @@ class Langfix(unittest.TestCase):
                 self.assertEqual((env.get("MANTISSA_LANGFIX"), env.get("MANTISSA_X")), (want, "1"))
 
 
+class NgramTable(unittest.TestCase):
+    """The n-gram table: each quant's own IQ4_NL shard 2, or unsloth's Q8_0 copy with --ngram-table q8_0 (kept by a
+    setup again)."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.patches = [patch.object(mantissa, n, lambda *a, **k: None) for n in ("say", "ok", "warn", "step")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def a(self, **kw):
+        return type("A", (), dict(dict(ngram_table=None), **kw))()
+
+    def test_manifest_pinned(self):
+        m = mantissa.qwen_ngram_q8_model()
+        self.assertEqual((m["repo"], m["revision"], m["folder"]), ("unsloth/Qwen4-35B-A3B-GGUF", Q4_REV, "engram"))
+        self.assertEqual(m["files"], {"Qwen4-35B-A3B-engram-Q8_0.gguf": 21760487616})
+        self.assertTrue(mantissa.file_url(m, "Qwen4-35B-A3B-engram-Q8_0.gguf").endswith(
+            f"/resolve/{Q4_REV}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"))
+
+    def test_choice(self):
+        q8 = str(self.d / "ngram" / "Qwen4-35B-A3B-engram-Q8_0.gguf")
+        self.assertEqual(mantissa.qwen_ngram_choice(self.a(), {}), "iq4_nl")
+        self.assertEqual(mantissa.qwen_ngram_choice(self.a(), {"args": ["--ple-gguf", q8]}), "q8_0")
+        self.assertEqual(mantissa.qwen_ngram_choice(self.a(ngram_table="iq4_nl"), {"args": ["--ple-gguf", q8]}),
+                         "iq4_nl")
+        self.assertEqual(mantissa.qwen_ngram_choice(self.a(), {"args": ["--ple-gguf", "/m/x-00002-of-00002.gguf"]}),
+                         "iq4_nl")
+
+    def test_step(self):
+        shard2 = self.d / "q" / "x-00002-of-00002.gguf"
+        models = self.d / "models"
+        self.assertEqual(mantissa.qwen_ngram_step(self.a(), models, shard2, {}), shard2)
+        with patch.object(mantissa, "find_on_pc", lambda *x: None), \
+                patch.object(mantissa, "offer_download", lambda *x, **k: False):   # (a no: the IQ4_NL one stays)
+            self.assertEqual(mantissa.qwen_ngram_step(self.a(ngram_table="q8_0"), models, shard2, {}), shard2)
+        f = models / "ngram" / "Qwen4-35B-A3B-engram-Q8_0.gguf"
+        with patch.object(mantissa, "find_on_pc", lambda *x: None), \
+                patch.object(mantissa, "file_incomplete", lambda *x: None), \
+                patch.object(mantissa, "sha256_checked", lambda *x: True):
+            self.assertEqual(mantissa.qwen_ngram_step(self.a(ngram_table="q8_0"), models, shard2, {}), f)
+
+
 class Qwen4Quants(unittest.TestCase):
     """unsloth's eight Q3 / Q4 GGUFs of Qwen4-35B-A3B: one pinned manifest each, smallest first, the n-gram shard one
     file under eight names (linked, not downloaded again), the ids, the quant the RAM recommends and the choice."""

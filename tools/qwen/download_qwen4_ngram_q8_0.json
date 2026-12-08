@@ -1,0 +1,19 @@
+{
+ "_": "Qwen4-35B-A3B's n-gram table (per_layer_token_embd, 20B parameters at layer 2) in Q8_0, from unsloth's engram/ folder, in place of the IQ4_NL one every Q3 and Q4 quant ships as its shard 2. unsloth's engram/README.md: relative RMSE against BF16 0.0053 for Q8_0, 0.0758 for IQ4_NL; their guide: with the Q8_0 table UD-Q4_K_XL's mean KLD falls by about 6%. The engine reads the table from the SSD row by row (--ple-io direct), so it takes disk, not RAM: 21.8 GB instead of 11.5. The Hub name ends in .gguf_file (hub_names) so repo scanners skip it; here it is a .gguf. sha256: the Hugging Face API's LFS oid at this revision.",
+ "name": "Qwen4-35B-A3B-engram-Q8_0",
+ "model": "Qwen4-35B-A3B",
+ "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+ "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+ "folder": "engram",
+ "license": "Apache License 2.0 (Qwen/Qwen4-35B-A3B's card)",
+ "about": "Qwen4-35B-A3B's n-gram table in Q8_0 (closer to the BF16 original than the IQ4_NL one in each quant's shard 2)",
+ "files": {
+  "Qwen4-35B-A3B-engram-Q8_0.gguf": [
+   21760487616,
+   "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec"
+  ]
+ },
+ "hub_names": {
+  "Qwen4-35B-A3B-engram-Q8_0.gguf": "Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+ }
+}

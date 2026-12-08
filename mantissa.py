@@ -155,6 +155,11 @@ QWEN4_DFLASH2_SPEC = 8
 # correction lowers, from the head's own input, the scripts the language being written practically never uses
 # (Basalt: 109 of 210 answers with a leak, 21 with it).  On by default; --no-langfix leaves it out.
 QWEN4_LANGFIX_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_langfix.json"
+# The n-gram table (--ple-gguf): "iq4_nl", the one each Q3 / Q4 quant ships as its shard 2 (11.5 GB), or "q8_0",
+# unsloth's engram/ copy in Q8_0 (21.8 GB: tools/qwen/download_qwen4_ngram_q8_0.json), relative RMSE against BF16
+# 0.0053 against 0.0758.  The engine reads it from the SSD row by row, so a larger table costs disk, not RAM.
+QWEN4_NGRAM_TABLES = ("iq4_nl", "q8_0")
+QWEN4_NGRAM_Q8_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_ngram_q8_0.json"
 # The GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key, smallest first
 # (mantissa_quants.QWEN4_QUANTS): ISTA-DASLab's GSQ-RCO IQ3_XXS, then unsloth's UD-Q4_K_S (QWEN4, the setup's own
 # before the others) and its other Q3 and Q4 quants, each in tools/qwen/download_qwen4_35b_<key>.json
@@ -3322,6 +3327,52 @@ def qwen_langfix_step(a, models: Path) -> Path | None:
     return f
 
 
+def qwen_ngram_q8_model() -> dict | None:
+    """The Q8_0 n-gram table as offer_download's form (QWEN4_NGRAM_Q8_MANIFEST), or None when it is not there."""
+    man = read_json(QWEN4_NGRAM_Q8_MANIFEST)
+    if not man.get("files") or not man.get("repo") or not man.get("revision"):
+        return None
+    return {"about": man["about"], "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
+            "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
+            "hub_names": man.get("hub_names") or {}, "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
+
+
+def qwen_ngram_choice(a, old: dict) -> str:
+    """The n-gram table this setup uses (QWEN4_NGRAM_TABLES): --ngram-table's, else the config before's (its
+    --ple-gguf the Q8_0 file), else "iq4_nl"."""
+    if getattr(a, "ngram_table", None):
+        return a.ngram_table
+    args = list(old.get("args") or [])
+    m = qwen_ngram_q8_model()
+    if m and "--ple-gguf" in args[:-1] and Path(args[args.index("--ple-gguf") + 1]).name in m["files"]:
+        return "q8_0"
+    return "iq4_nl"
+
+
+def qwen_ngram_step(a, models: Path, shard2: Path, old: dict) -> Path:
+    """The n-gram table's file for --ple-gguf: the quant's own shard 2 (IQ4_NL), or with "q8_0" (qwen_ngram_choice)
+    unsloth's Q8_0 copy in <models folder>/ngram/, found on the PC or downloaded after a yes like the model.  Back to
+    shard 2 (said why) when the Q8_0 one is not had."""
+    if qwen_ngram_choice(a, old) != "q8_0":
+        return shard2
+    m = qwen_ngram_q8_model()
+    if m is None:
+        warn(f"{QWEN4_NGRAM_Q8_MANIFEST} is missing: the n-gram table stays IQ4_NL")
+        return shard2
+    dd = models / "ngram"
+    files = [dd / n for n in m["files"]]
+    find_on_pc(a, [(f, m) for f in files])
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the Q8_0 n-gram table", dd, files, m):
+        warn(f"the Q8_0 n-gram table was not downloaded: it stays IQ4_NL ({ME} --setup --ngram-table q8_0 asks again)")
+        return shard2
+    for f in files:
+        if not sha256_checked(f, m["sha256"][f.name]):
+            f.unlink(missing_ok=True)
+            fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
+    ok("n-gram table: Q8_0" if in_window() else f"n-gram table: {files[0]} (Q8_0, {m['download_gb']:.1f} GB)")
+    return files[0]
+
+
 def qwen4_cache_gib(vram_gib: float) -> float:
     """GiB of experts a GPU with this VRAM caches (the VRAM less QWEN4_ENGINE_VRAM_GIB and the desktop's reserve)."""
     return max(0.0, vram_gib - QWEN4_ENGINE_VRAM_GIB - qwen4_tier(vram_gib)["reserve_mib"] / 1024)
@@ -3462,6 +3513,7 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if m.get("mtp") else None, quant)   # 6
     dflash2 = qwen_dflash2_step(a, pc, models)
     langfix = qwen_langfix_step(a, models)
+    ngram = qwen_ngram_step(a, models, d / m["ngram"], read_json(ROOT / f"{Q.config_stem('qwen', quant)}.json"))
     vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant)                    # 7
     keep = next((c for c in configs() if config_family(read_json(c)) == "qwen"), None) \
         if getattr(a, "keep_config", False) else None
@@ -3470,7 +3522,7 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
            "switch to it on the Models page")                                       # the page's Switch points it there)
         return keep
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
-                                 d / m["ngram"], resident, kv, tier, dflash2, langfix)  # 8
+                                 ngram, resident, kv, tier, dflash2, langfix)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
         how = drafting_choice(a, "the DFlash 2 drafter" if dflash2 else "the MTP drafter", "10-40")
         if how != "measure":
@@ -3564,6 +3616,10 @@ def main() -> int:
                                                              "its files)")
     ap.add_argument("--no-dflash2", action="store_true", help="Qwen4-35B-A3B: draft with the MTP drafter, not the "
                                                               "DFlash 2 block drafter (saves its 0.8 GB download)")
+    ap.add_argument("--ngram-table", choices=QWEN4_NGRAM_TABLES, help="Qwen4-35B-A3B: the n-gram table, iq4_nl (each "
+                                                                      "quant's own, 11.5 GB) or q8_0 (unsloth's, 21.8 GB "
+                                                                      "more on disk, closer to the original); default: "
+                                                                      "the config before's, else iq4_nl")
     ap.add_argument("--no-langfix", action="store_true", help="Qwen4-35B-A3B: run without the language correction "
                                                               "(fewer Chinese characters and English words in answers "
                                                               "in other languages; a 30 MB file)")
