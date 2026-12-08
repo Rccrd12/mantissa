@@ -57,6 +57,9 @@ BLOCKS: dict[str, dict] = {
                              "(from its own pack)"},
     "kda": {"label": "Kimi Delta Attention (GDN with a per-channel decay)", "status": "removed",
             "where": "glm5-next: include/strata/kernels/glm_kda.hpp, src/core/glm_*"},
+    "swa": {"label": "sliding-window GQA attention", "status": "partial",
+            "where": "the Inkling engine's attention has a sliding window, but its own (relative bias, sinks); the "
+                     "Qwen4 engine has none"},
     "inkling_attn": {"label": "Inkling attention (relative bias, sinks, sliding window, convs)", "status": "ik2",
                      "where": "src/ik2"},
     "ssm": {"label": "a state-space mixer of another kind (Mamba-like)", "status": "new", "where": ""},
@@ -73,6 +76,9 @@ BLOCKS: dict[str, dict] = {
                   "where": "glm-dsa, hy_v4_flash, minimax-m3 (their first layers); the Qwen4 engine has none"},
     "ffn?": {"label": "a feed-forward not recognised", "status": "new", "where": ""},
     # the rest
+    "dense_beside_moe": {"label": "a dense feed-forward beside the experts, every layer", "status": "new",
+                         "where": "the shared expert is the nearest (one more expert a token, but wider here)"},
+    "softcap": {"label": "logit soft-capping (tanh)", "status": "new", "where": "a few lines in the head or attention"},
     "shexp": {"label": "shared expert", "status": "mantissa",
               "where": "src/kernels/cuda/shared_expert.cu (as wide as the routed experts)"},
     "router_softmax": {"label": "softmax top-k router", "status": "mantissa", "where": "native_router.cu"},
@@ -99,6 +105,10 @@ QWEN4EXP_FIXED = (("attention.layer_norm_rms_epsilon", 1e-6, 1e-9), ("rope.freq_
 FUSED_GR = ((2560, 320), (2048, 256))                 # fused_gr.cu: (n_embd, hc low rank)
 ROUTER = ((512, 10), (256, 8))                        # native_router.cu: (experts, experts a token)
 MTP_GROUPED = ((2048, 512),)                          # s2_expert_grouped.cu: (n_embd, n_ff), the MTP drafter
+
+# the expert types the GPU's expert kernels take (native_mmvq_supported in src/kernels/cuda/native_mmvq.cu)
+GPU_EXPERT_TYPES = {"Q4_0", "Q5_0", "Q8_0", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS", "Q2_0", "IQ2_XXS",
+                    "IQ2_XS", "IQ3_XXS", "IQ3_S", "IQ2_S", "IQ1_M"}
 
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 LAYER_RE = re.compile(r"^blk\.(\d+)\.(.+?)(\.weight|\.bias)?$")
@@ -209,7 +219,7 @@ def mixer_of(s: set[str]) -> str:
         return "mla+indexer" if indexer else "mla"
     if any(t.startswith(x) for t in s for x in ("attn_rel", "attn_k_conv", "attn_r_clip")):
         return "inkling_attn"
-    if has(s, "attn_q", "attn_k", "attn_v") or has(s, "attn_qkv"):
+    if has(s, "attn_q", "attn_k") or has(s, "attn_qkv"):
         if indexer:
             return "qsa" if has(s, "indexer.q_proj", "indexer.k_proj") else "gqa+indexer"
         return "gqa"
@@ -223,13 +233,15 @@ def ffn_of(s: set[str]) -> str:
         return "moe"
     if has(s, "ffn_routed_up"):
         return "moe_latent"
-    if has(s, "ffn_up", "ffn_down"):
+    if {"ffn_up", "ffn_down"} <= s:
         return "dense_ffn"
     return "ffn?"
 
 
 def extras_of(s: set[str], arch_meta: dict) -> list[str]:
     out = []
+    if (has(s, "ffn_gate_up_exps") or has(s, "ffn_up_exps")) and {"ffn_up", "ffn_down"} <= s:
+        out.append("dense_beside_moe")
     if has(s, "ffn_up_shexp") or has(s, "ffn_down_shexp"):
         out.append("shexp")
     if has(s, "ffn_gate_inp"):
@@ -302,10 +314,23 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
         n_layers = max(per_layer) + 1 if per_layer else 0
 
     # the layers, grouped by their blocks
+    swa_pat = am.get("attention.sliding_window_pattern")
+    window = int(first_num(am.get("attention.sliding_window")) or 0)
+    def is_swa(il: int) -> bool:
+        if not window:
+            return False
+        if isinstance(swa_pat, list) and il < len(swa_pat):
+            return bool(swa_pat[il])
+        if isinstance(swa_pat, int) and swa_pat > 0:   # (every n-th layer global, the others sliding)
+            return il % swa_pat != swa_pat - 1
+        return True
     kinds = []
     for il in range(n_layers):
         s = per_layer.get(il, set())
-        kinds.append((mixer_of(s), ffn_of(s), tuple(extras_of(s, am))))
+        m_ = mixer_of(s)
+        if m_ == "gqa" and is_swa(il):
+            m_ = "swa"
+        kinds.append((m_, ffn_of(s), tuple(extras_of(s, am))))
     groups: list[dict] = []          # one per kind of layer, in the order each first appears
     for il, k in enumerate(kinds):
         g = next((g for g in groups if g["kind"] == k), None)
@@ -322,6 +347,8 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
             used[e] += 1
     for e in used_extra:
         used[e] += n_layers
+    if first_num(am.get("final_logit_softcapping")) or first_num(am.get("attn_logit_softcapping")):
+        used["softcap"] += 1
 
     blocks = [{"block": b, "layers": n, **BLOCKS.get(b, {"label": b, "status": "new", "where": ""})}
               for b, n in sorted(used.items(), key=lambda kv: (-kv[1], kv[0]))]
@@ -338,20 +365,35 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
     k_used = int(first_num(am.get("expert_used_count")) or 0)
     moe_layers = [il for il in range(n_layers) if kinds[il][1] in ("moe", "moe_gate_up", "moe_latent")]
     expert_avg = (bytes_by["experts"] / (n_expert * len(moe_layers))) if n_expert and moe_layers else 0.0
-    kv_tok = 0
-    head_kv = first_num(am.get("attention.head_count_kv")) or first_num(am.get("attention.head_count")) or 0
+    # the KV cache: INT8 with an FP16 scale a 64 values (1.06 B a value); MLA's latent row in FP16; a sliding-window
+    # layer holds its window at most; a layer without attn_v uses its keys as values (one row)
+    hkv_meta = am.get("attention.head_count_kv")
+    n_head = first_num(am.get("attention.head_count")) or 0
     key_len = first_num(am.get("attention.key_length")) or 0
     val_len = first_num(am.get("attention.value_length")) or key_len
-    if not key_len and first_num(am.get("embedding_length")) and first_num(am.get("attention.head_count")):
-        key_len = val_len = first_num(am["embedding_length"]) // first_num(am["attention.head_count"])
+    if not key_len and first_num(am.get("embedding_length")) and n_head:
+        key_len = val_len = first_num(am["embedding_length"]) // n_head
+    key_swa = first_num(am.get("attention.key_length_swa")) or key_len
+    val_swa = first_num(am.get("attention.value_length_swa")) or key_swa
     kv_lora = first_num(am.get("attention.kv_lora_rank")) or 0
     rope_dim = first_num(am.get("rope.dimension_count")) or 0
-    for m_, _, _ in kinds:
+    kv_tok, kv_ctx = 0, 0
+    for il, (m_, _, _) in enumerate(kinds):
+        if isinstance(hkv_meta, list) and il < len(hkv_meta):
+            hkv = hkv_meta[il]
+        else:
+            hkv = first_num(hkv_meta) or n_head
         if m_ in ("mla", "mla+indexer"):
-            kv_tok += int((kv_lora + rope_dim) * 2)                          # the latent row, FP16
-        elif m_ in ("gqa", "qsa", "gqa+indexer", "inkling_attn"):
-            kv_tok += int(head_kv * (key_len + val_len) * 1.06)              # INT8 with an FP16 scale a 64 values
-    kv_ctx = kv_tok * context
+            row = int((kv_lora + rope_dim) * 2)
+        elif m_ in ("gqa", "qsa", "gqa+indexer", "inkling_attn", "swa"):
+            k_, v_ = (key_swa, val_swa) if m_ == "swa" else (key_len, val_len)
+            if not has(per_layer.get(il, set()), "attn_v") and not has(per_layer.get(il, set()), "attn_qkv"):
+                v_ = 0
+            row = int(hkv * (k_ + v_) * 1.06)
+        else:
+            continue
+        kv_tok += row
+        kv_ctx += row * (min(context, window) if m_ == "swa" else context)
 
     dense_gpu = bytes_by["dense"]
     cards = []
@@ -376,8 +418,9 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
         "expert_avg_bytes": int(expert_avg), "routed_bytes_a_token": int(expert_avg * k_used * len(moe_layers)),
         "kv_bytes_a_token": kv_tok, "context": context, "kv_bytes_at_context": kv_ctx, "cards": cards,
         "unknown_types": dict(unknown_types),
-        "types": dict(Counter(t.type_name for t in tensors if "_exps" in t.name)),
+        "types": dict(Counter(t.type_name for t in tensors if "_exps.weight" in t.name)),
     }
+    report["types_without_gpu_kernel"] = sorted(set(report["types"]) - GPU_EXPERT_TYPES)
     if arch == "qwen4exp":
         report["qwen4exp"] = qwen4exp_checks(md, am, per_layer, report)
     return report
@@ -462,6 +505,9 @@ def text(rep: dict) -> str:
     say(f"  Routed experts {gib(by.get('experts', 0))} ({rep['expert_avg_bytes'] / 2**20:.2f} MiB an expert, "
         f"{gib(rep['routed_bytes_a_token'])} routed a token)  types: "
         + ", ".join(f"{k} {v}" for k, v in sorted(rep["types"].items(), key=lambda kv: -kv[1])))
+    if rep["types_without_gpu_kernel"]:
+        say("                 no GPU expert kernel for " + ", ".join(rep["types_without_gpu_kernel"])
+            + " (native_mmvq.cu): those experts cannot be computed from the VRAM cache yet")
     say(f"  Dense weights  {gib(by.get('dense', 0))}   embeddings and tables {gib(by.get('embeddings', 0))}")
     say(f"  KV cache       {rep['kv_bytes_a_token']:,} B a token, {gib(rep['kv_bytes_at_context'])} at "
         f"{rep['context']:,} tokens (INT8; MLA's latent rows FP16)")

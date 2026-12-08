@@ -176,6 +176,7 @@ class Inspect(unittest.TestCase):
         self.assertEqual(st["mla"], "removed")
         self.assertEqual(st["moe"], "mantissa")
         self.assertEqual(st["router_sigmoid"], "ik2")
+        self.assertEqual(rep["types_without_gpu_kernel"], [])
         self.assertEqual(rep["kv_bytes_a_token"], 4 * (512 + 64) * 2)
         self.assertEqual(rep["drafter"]["layers"], 1)
 
@@ -189,6 +190,34 @@ class Inspect(unittest.TestCase):
         # a small model: every expert fits on the bigger cards, the share never past 1
         self.assertEqual(rep["cards"][-1]["share"], 1.0)
         self.assertLessEqual(rep["cards"][0]["expert_slots"], rep["cards"][-1]["expert_slots"])
+
+    def test_gemma4_shaped_model_sliding_layers_and_a_dense_ffn_beside_the_experts(self):
+        a = "gemma4."
+        meta = {"general.architecture": "gemma4", a + "block_count": 6, a + "embedding_length": 1024,
+                a + "attention.head_count": 16, a + "attention.head_count_kv": [8, 8, 2, 8, 8, 2],
+                a + "attention.key_length": 512, a + "attention.key_length_swa": 256,
+                a + "attention.sliding_window": 1024, a + "attention.sliding_window_pattern": 3,
+                a + "expert_count": 16, a + "expert_used_count": 4, a + "final_logit_softcapping": 30.0}
+        t = []
+        for il in range(6):
+            p = f"blk.{il}."
+            t += [(p + "attn_q.weight", [1024, 4096], "Q8_0"), (p + "attn_k.weight", [1024, 2048], "Q8_0"),
+                  (p + "ffn_gate.weight", [1024, 2048], "Q8_0"), (p + "ffn_up.weight", [1024, 2048], "Q8_0"),
+                  (p + "ffn_down.weight", [2048, 1024], "Q8_0"), (p + "ffn_gate_inp.weight", [1024, 16], "F32"),
+                  (p + "ffn_gate_up_exps.weight", [1024, 1024, 16], "Q4_K"),
+                  (p + "ffn_down_exps.weight", [512, 1024, 16], "Q4_K"), (p + "ffn_down_exps.scale", [16], "F32")]
+            if il % 3 != 2:
+                t.append((p + "attn_v.weight", [1024, 2048], "Q8_0"))
+        rep = self.run_on(meta, t, context=4096)
+        self.assertEqual([(g["layers"], g["mixer"]) for g in rep["groups"]], [("0-1,3-4", "swa"), ("2,5", "gqa")])
+        self.assertIn("dense_beside_moe", rep["groups"][0]["extras"])
+        st = {b["block"]: b["status"] for b in rep["blocks"]}
+        self.assertEqual((st["dense_beside_moe"], st["softcap"], st["moe_gate_up"]), ("new", "new", "ik2"))
+        swa_row, glob_row = int(8 * 512 * 1.06), int(2 * 512 * 1.06)       # the global layers: keys only
+        self.assertEqual(rep["kv_bytes_a_token"], 4 * swa_row + 2 * glob_row)
+        self.assertEqual(rep["kv_bytes_at_context"], 4 * swa_row * 1024 + 2 * glob_row * 4096)
+        self.assertEqual(rep["types"], {"Q4_K": 12})
+        self.assertEqual(rep["types_without_gpu_kernel"], [])
 
     def test_inkling_shape_goes_to_the_inkling_engine(self):
         meta = {"general.architecture": "inkling2_loop", "inkling2_loop.block_count": 1,
