@@ -63,6 +63,12 @@ windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
 where each is written in Mantissa, its MTP drafter if it has one, and the bytes of its experts and KV cache
 ([MODELS.md](docs/MODELS.md#a-model-mantissa-does-not-run-yet)).
 
+**The Qwen4 engine reads which layers are full attention from the model file.** Before, every 4th layer was, by a
+rule written in the engine; now the file's own tensors say it layer by layer (`attn_q` on a full-attention layer,
+`attn_qkv` on a linear one, checked against `attention.recurrent_layers` when the file has it), so a qwen4exp model
+with its full-attention layers elsewhere runs them where they are. Qwen3.8 and Qwen4 have them every 4th layer, and
+run the same layers as before. `tests/core/layer_kinds_test.cpp` (no GPU) checks both.
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and

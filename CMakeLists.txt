@@ -222,6 +222,15 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/env_switch_test.cpp")
   add_test(NAME env_switch_test COMMAND env_switch_test)
 endif()
 
+# ---- layer_kinds_test ------------------------------------------------------
+# Which layers are full attention, read from the model file (ModelGeometry::full_attention, the ModelSpec's first
+# step): synthetic qwen4exp GGUFs through geometry_from_gguf, host code only (layout.cpp, no CUDA runtime).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/layer_kinds_test.cpp")
+  add_executable(layer_kinds_test EXCLUDE_FROM_ALL tests/core/layer_kinds_test.cpp src/core/layout.cpp)
+  target_link_libraries(layer_kinds_test PRIVATE strata_artifact)
+  add_test(NAME layer_kinds_test COMMAND layer_kinds_test)
+endif()
+
 # ---- idle_gate_test --------------------------------------------------------
 # The gate an idle engine's service threads sleep on, and a request's line wakes (strata/platform/idle_gate.hpp):
 # host code only, like env_switch_test above.
