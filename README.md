@@ -1,4 +1,4 @@
-<h1 align="center">Mantissa</h1>
+<h1 align="center"><img src="assets/mantissa-logo.svg" width="40" align="top" alt=""> Mantissa</h1>
 
 <p align="center"><b>Big mixture-of-experts models on small GPUs.</b><br>
 <b>Qwen4-35B-A3B at 78–87 tok/s writing code and Inkling 2 Mini at 35–40 tok/s, each on one 8 GB laptop GPU.<br>Measured side by side: about twice llama.cpp, and faster than Unsloth Studio and Strata.</b></p>
