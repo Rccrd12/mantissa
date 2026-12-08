@@ -1,8 +1,9 @@
 // tools/gemma4/llama_logits.cpp - llama.cpp's own logits for a prompt, the reference a new model's port is held to.
 //
-//     llama_logits -m MODEL.gguf -f PROMPT.txt -n 32 -o OUT [-ngl 0] [-t 16]
+//     llama_logits -m MODEL.gguf (-f PROMPT.txt | -T IDS.txt) -n 32 -o OUT [-ngl 0] [-t 16]
 //
-// PROMPT.txt is the exact text (chat format included; special tokens are parsed).  The prompt is read in one batch
+// PROMPT.txt is the exact text (chat format included; special tokens are parsed); IDS.txt, token ids instead
+// (space separated: a test model with no real tokenizer).  The prompt is read in one batch
 // with logits on every position, then N tokens are generated greedy, one at a time.  Writes:
 //
 //   OUT.tokens   the prompt's token ids, a line, then the generated ones, a line (space separated)
@@ -25,7 +26,7 @@
 
 int main(int argc, char** argv) {
     std::setlocale(LC_NUMERIC, "C");
-    std::string model_path, prompt_path, out = "llama";
+    std::string model_path, prompt_path, ids_path, out = "llama";
     int n_gen = 32, ngl = 0, threads = 0;
     for (int i = 1; i < argc; ++i) {
         auto next = [&](const char* what) -> const char* {
@@ -34,17 +35,18 @@ int main(int argc, char** argv) {
         };
         if (!std::strcmp(argv[i], "-m")) model_path = next("-m");
         else if (!std::strcmp(argv[i], "-f")) prompt_path = next("-f");
+        else if (!std::strcmp(argv[i], "-T")) ids_path = next("-T");
         else if (!std::strcmp(argv[i], "-n")) n_gen = std::atoi(next("-n"));
         else if (!std::strcmp(argv[i], "-o")) out = next("-o");
         else if (!std::strcmp(argv[i], "-ngl")) ngl = std::atoi(next("-ngl"));
         else if (!std::strcmp(argv[i], "-t")) threads = std::atoi(next("-t"));
         else { std::fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
-    if (model_path.empty() || prompt_path.empty()) {
-        std::fprintf(stderr, "usage: llama_logits -m MODEL.gguf -f PROMPT.txt [-n 32] [-o OUT] [-ngl 0] [-t N]\n");
+    if (model_path.empty() || (prompt_path.empty() == ids_path.empty())) {
+        std::fprintf(stderr, "usage: llama_logits -m MODEL.gguf (-f PROMPT.txt | -T IDS.txt) [-n 32] [-o OUT] [-ngl 0] [-t N]\n");
         return 2;
     }
-    std::ifstream pf(prompt_path, std::ios::binary);
+    std::ifstream pf(prompt_path.empty() ? ids_path : prompt_path, std::ios::binary);
     std::stringstream ss;
     ss << pf.rdbuf();
     const std::string prompt = ss.str();
@@ -57,12 +59,19 @@ int main(int argc, char** argv) {
     const llama_vocab* vocab = llama_model_get_vocab(model);
     const int n_vocab = llama_vocab_n_tokens(vocab);
 
-    const int n_prompt = -llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(), nullptr, 0, true, true);
-    std::vector<llama_token> toks((size_t) n_prompt);
-    if (llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(), toks.data(), n_prompt, true, true) < 0) {
-        std::fprintf(stderr, "tokenize failed\n");
-        return 1;
+    std::vector<llama_token> toks;
+    if (!ids_path.empty()) {
+        std::stringstream is(prompt);
+        for (int t; is >> t;) toks.push_back(t);
+    } else {
+        const int n = -llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(), nullptr, 0, true, true);
+        toks.resize((size_t) n);
+        if (llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(), toks.data(), n, true, true) < 0) {
+            std::fprintf(stderr, "tokenize failed\n");
+            return 1;
+        }
     }
+    const int n_prompt = (int) toks.size();
 
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = (uint32_t) (n_prompt + n_gen + 8);

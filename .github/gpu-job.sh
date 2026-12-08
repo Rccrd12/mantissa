@@ -65,16 +65,18 @@ PYEOF
 [ -s "$OUT/prompt.txt" ] || { say "- the chat template did not render"; exit 1; }
 say "- prompt: \`$(head -c 300 "$OUT/prompt.txt" | tr '\n' '|')\`"
 
-# 4. llama.cpp's CPU logits: the reference
+# 4. llama.cpp's CPU logits: the reference (once)
 t0=$(date +%s)
-"$G/llama_logits" -m "$G/$F" -f "$OUT/prompt.txt" -n 32 -o "$G/ref-cpu" -ngl 0 -t "$(nproc)" > "$OUT/ref-cpu.log" 2>&1 || say "- CPU reference FAILED"
+[ -s "$G/ref-cpu.logits" ] || "$G/llama_logits" -m "$G/$F" -f "$OUT/prompt.txt" -n 32 -o "$G/ref-cpu" -ngl 0 -t "$(nproc)" > "$OUT/ref-cpu.log" 2>&1 || say "- CPU reference FAILED"
 cp "$G/ref-cpu.tokens" "$G/ref-cpu.txt" "$OUT/" 2>/dev/null
 say "- CPU reference in $(( $(date +%s) - t0 )) s: $(tail -1 "$G/ref-cpu.txt" 2>/dev/null)"
 
-# 5. llama.cpp's speed on this card: the experts on the CPU (all, then the first 20 layers'), the rest on the GPU
-for n in 30 20 16; do
+# 5. llama.cpp's speed on this card: the experts on the CPU (all, then the first 20 layers'), the rest on the GPU (once)
+[ -s "$G/llama-bench.md" ] && cp "$G/llama-bench.md" "$OUT/llama-bench.md"
+[ -s "$G/llama-bench.md" ] || for n in 30 20 16; do
   "$LB/llama-bench" -m "$G/$F" -ngl 99 -ncmoe $n -p 512 -n 128 -r 2 -t "$(nproc)" -o md >> "$OUT/llama-bench.md" 2>> "$OUT/llama-bench.err" || echo "ncmoe $n failed" >> "$OUT/llama-bench.md"
 done
+cp "$OUT/llama-bench.md" "$G/llama-bench.md" 2>/dev/null
 say ""
 say "### llama.cpp on this card (experts of the first N layers on the CPU)"
 say ""
@@ -86,3 +88,35 @@ say '```'
 head -60 "$OUT/inspect.txt" >> "$S"
 say '```'
 nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv >> "$S"
+
+# 6. ref/gemma4.py against llama.cpp: the tiny random model, then the real one over the reference's tokens
+export PYTHONPATH=$G/llama.cpp/gguf-py
+export LLAMA_LOGITS=$G/llama_logits
+say ""
+say "### ref/gemma4.py against llama.cpp"
+say ""
+say '```'
+"$PY" tests/gemma4_ref_test.py 2>&1 | tail -3 >> "$S"
+t0=$(date +%s)
+"$PY" tests/gemma4_ref_check.py "$G/ref-cpu" "$G/$F" 2>&1 | tail -3 >> "$S"
+say "(the real model: $(( $(date +%s) - t0 )) s)"
+say '```'
+
+# 7. which of unsloth's quants have experts the GPU kernels read (no Q5_1): their headers, by ranged requests
+say ""
+say "### unsloth's quants: the experts' types"
+say ""
+for q in $(grep -E '\.gguf$' "$OUT/hf-files.txt" | grep -v -i -E 'mmproj|mtp|bf16|f16|-0000[2-9]-' ); do
+  "$PY" tools/gguf_inspect.py --json "hf:$HF/$q" > "$OUT/inspect-$(basename "$q").json" 2>"$OUT/inspect-$(basename "$q").err"
+  "$PY" - "$OUT/inspect-$(basename "$q").json" "$q" >> "$S" <<'PYEOF'
+import json, sys
+try:
+    r = json.load(open(sys.argv[1]))
+except Exception as e:
+    print(f"- {sys.argv[2]}: unreadable ({e})"); sys.exit()
+gib = lambda b: f"{b / 2**30:.2f} GiB"
+print(f"- {sys.argv[2]}: experts {', '.join(f'{k} {v}' for k, v in r.get('types', {}).items())}; "
+      f"no GPU kernel: {', '.join(r.get('types_without_gpu_kernel') or []) or 'none'}; "
+      f"routed {gib(r.get('bytes', {}).get('experts', 0))}, {gib(r.get('routed_bytes_a_token', 0))} a token")
+PYEOF
+done
