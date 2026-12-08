@@ -9,7 +9,6 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -483,96 +482,6 @@ __global__ void __launch_bounds__(THREADS) gr_down_db_kernel(GrMulti m) {
     }
 }
 
-// MANTISSA_HC_PF=1 (screening): gr_down_db_kernel with the NEXT tile's weight chunks loaded before this tile's dots,
-// so a warp has two tiles of its row in flight instead of one (33 blocks on the card: the DRAM queue was short).  The
-// same chunks in the same order into the same sums, so the same bits.
-template <int N, int LR, class P, int TT>
-__global__ void __launch_bounds__(THREADS) gr_down_pf_kernel(GrMulti m) {
-    STRATA_PDL_ENTRY();
-    constexpr int D = D_OF<N>;
-    constexpr int DOWN_BLOCKS = DOWN_BLOCKS_OF<LR>;
-    constexpr int TQ = DB_TILE / 8 / 32;
-    constexpr int NTILE = D / DB_TILE;
-    static_assert(D % DB_TILE == 0, "fused_gr: the double-buffered tile must divide 4 * n_embd");
-    extern __shared__ __align__(16) float tile[];   // [2][T][DB_TILE]
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int T = TT ? TT : m.T;
-    const bool inject_block = blockIdx.x == DOWN_BLOCKS;
-    const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
-    const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC));
-    const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * P::row_u16(D);
-    auto stage = [&](int it) {
-        float* dst = tile + (size_t) (it & 1) * T * DB_TILE;
-        const int base = it * DB_TILE;
-        for (int i = t; i < T * (DB_TILE / 4); i += THREADS) {
-            const int k = i / (DB_TILE / 4), off = i - k * (DB_TILE / 4);
-            cp16(dst + k * DB_TILE + (off & 1) * (DB_TILE / 2) + (off >> 1) * 4, m.xn + (size_t) k * D + base + off * 4);
-        }
-        cp_commit();
-    };
-    float acc[kFusedGrMaxT];
-#pragma unroll
-    for (int k = 0; k < kFusedGrMaxT; ++k) acc[k] = 0.0f;
-    typename P::C cur[TQ], nxt[TQ];
-    if (active) {
-#pragma unroll
-        for (int q = 0; q < TQ; ++q) cur[q] = P::load(wrow, lane + 32 * q);
-    }
-    stage(0);
-    for (int it = 0; it < NTILE; ++it) {
-        if (active && it + 1 < NTILE) {
-#pragma unroll
-            for (int q = 0; q < TQ; ++q) nxt[q] = P::load(wrow, (it + 1) * DB_TILE / 8 + lane + 32 * q);
-        }
-        if (it + 1 < NTILE) stage(it + 1);
-        else cp_commit();
-        cp_wait_1();
-        __syncthreads();
-        const float* buf = tile + (size_t) (it & 1) * T * DB_TILE;
-        if (active) {
-#pragma unroll
-            for (int q = 0; q < TQ; ++q) {
-                const int j = lane + 32 * q;
-                float f[8];
-                P::expand(cur[q], f);
-                const float sc = P::scale(cur[q]);
-#pragma unroll
-                for (int k = 0; k < kFusedGrMaxT; ++k) {
-                    if (k < T) {
-                        const float* x = buf + k * DB_TILE;
-                        acc[k] += dot_f<P>(f, sc, reinterpret_cast<const float4*>(x)[j],
-                                           reinterpret_cast<const float4*>(x + DB_TILE / 2)[j]);
-                    }
-                }
-            }
-#pragma unroll
-            for (int q = 0; q < TQ; ++q) cur[q] = nxt[q];
-        }
-        __syncthreads();
-    }
-    if (!active) return;
-    float s[kFusedGrMaxT];
-#pragma unroll
-    for (int k = 0; k < kFusedGrMaxT; ++k) s[k] = k < T ? warp_sum(acc[k]) : 0.0f;
-#pragma unroll
-    for (int k = 0; k < kFusedGrMaxT; ++k) {
-        if (k >= T || lane != k) continue;
-        if (inject_block) {
-            m.a[k].inject_out[row] = s[k];
-        } else {
-            const float x = s[k] / (float) HC;
-            m.a[k].lo[row] = x / (1.0f + __expf(-x));
-        }
-    }
-}
-
-// MANTISSA_HC_PF=1 (screening): the down and up steps with more of their weights in flight (gr_down_pf_kernel,
-// gr_up_pf_kernel); the same bits.  Off by default until it is measured.
-inline bool hc_pf() {
-    static const bool on = [] { const char* e = std::getenv("MANTISSA_HC_PF"); return e && e[0] == '1'; }();
-    return on;
-}
-
 // MANTISSA_HC_DOWN_DB=0: the down step's tiles one at a time again (A/B runs)
 inline bool down_db() {
     static const bool on = [] { const char* e = std::getenv("MANTISSA_HC_DOWN_DB"); return !(e && e[0] == '0'); }();
@@ -752,93 +661,6 @@ __global__ void __launch_bounds__(UPR_THREADS, 4) gr_up_reg_kernel(GrMulti m) {
     }
 }
 
-// MANTISSA_HC_PF=1 (screening), Q8_0 weights and hc_lr 256 (Qwen4): gr_up_reg_kernel with the block's 64 weight rows
-// (4 streams x 16 columns, four contiguous runs of 16 rows) copied into shared memory with cp.async as soon as the
-// block starts, all at once, instead of one 272-byte row a warp at a time behind the dots and shuffles of the row
-// before; the window's activations come straight from `lo` into registers (the same values the staged copy gave).
-// The same chunks, dots and tree, so the same bits.
-constexpr int UPF_ROW_BYTES = 256 / 32 * 34;     // a Q8_0 row of 256
-static_assert(UPF_ROW_BYTES % 16 == 0, "gr_up_pf_kernel: rows of whole 16-byte pieces");
-template <int N, int TT>
-__global__ void __launch_bounds__(UPR_THREADS, 4) gr_up_pf_kernel(GrMulti m) {
-    STRATA_PDL_ENTRY();
-    constexpr int LR = 256;
-    constexpr int PIECES = UPM_COLS * UPF_ROW_BYTES / 16;     // 16-byte pieces of one stream's run of rows
-    __shared__ __align__(16) uint16_t wsh[HC * UPM_COLS * UPF_ROW_BYTES / 2];
-    __shared__ float g[kFusedGrMaxT][HC][UPM_COLS];
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int T = TT ? TT : m.T;
-    const int d0 = blockIdx.x * UPM_COLS;
-    {
-        const char* src = reinterpret_cast<const char*>(m.a[0].w_up);
-        char* dst = reinterpret_cast<char*>(wsh);
-        for (int i = t; i < HC * PIECES; i += UPR_THREADS) {
-            const int c = i / PIECES, p = i - c * PIECES;
-            cp16(reinterpret_cast<float*>(dst + (size_t) (c * PIECES + p) * 16),
-                 reinterpret_cast<const float*>(src + ((size_t) (c * N + d0) * UPF_ROW_BYTES + (size_t) p * 16)));
-        }
-        cp_commit();
-    }
-    float4 xl[kFusedGrMaxT], xh[kFusedGrMaxT];
-#pragma unroll
-    for (int k = 0; k < kFusedGrMaxT; ++k) {
-        xl[k] = xh[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (k < T) {
-            const float4* l4 = reinterpret_cast<const float4*>(m.a[k].lo);
-            xl[k] = l4[2 * lane];       // elements 8 lane .. 8 lane + 3
-            xh[k] = l4[2 * lane + 1];   // elements 8 lane + 4 .. 8 lane + 7
-        }
-    }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-#endif
-    __syncthreads();
-    for (int r = warp; r < HC * UPM_COLS; r += UPR_WARPS) {
-        const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
-        // WQ8::load from shared memory: chunk `lane` of the row (block lane / 4, codes (lane % 4) * 8 ..)
-        const uint16_t* blk = wsh + (size_t) r * (UPF_ROW_BYTES / 2) + (lane >> 2) * 17;
-        const uint16_t* q = blk + 1 + (lane & 3) * 4;
-        WQ8::C wa;
-        wa.d = __half2float(__ushort_as_half(blk[0]));
-        wa.a = (uint32_t) q[0] | ((uint32_t) q[1] << 16);
-        wa.b = (uint32_t) q[2] | ((uint32_t) q[3] << 16);
-        float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
-        bool apply = false;
-        if (lane < T) {
-            const FusedGrArgs& a = m.a[lane];
-            rv = a.R[i];
-            wn = a.w_norm[i];
-            rsc = a.rs[c];
-            apply = a.apply;
-            if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
-        }
-        float fa[8];
-        WQ8::expand(wa, fa);
-        const float sa = WQ8::scale(wa);
-        float v[kFusedGrMaxT];
-#pragma unroll
-        for (int k = 0; k < kFusedGrMaxT; ++k) v[k] = k < T ? dot_f<WQ8>(fa, sa, xl[k], xh[k]) : 0.0f;
-        const float red = warp_sum8(v, lane);
-        const float mine = __shfl_sync(0xffffffffu, red, (lane & 7) << 2);
-        if (lane < T) {
-            if (apply) {
-                rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
-                m.a[lane].R_out[i] = rv;
-            }
-            const float x = rv * wn * rsc;
-            g[lane][c][dd] = x * sigmoidf_(mine);
-        }
-    }
-    __syncthreads();
-    for (int i = t; i < T * UPM_COLS; i += UPR_THREADS) {
-        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
-        float s = 0.0f;
-#pragma unroll
-        for (int c = 0; c < HC; ++c) s += g[k][c][col];
-        m.a[k].mixed[d0 + col] = s / (float) HC;
-    }
-}
-
 inline bool static_t() {
     static const bool on = [] { const char* e = std::getenv("MANTISSA_HC_STATIC_T"); return !(e && e[0] == '0'); }();
     return on;
@@ -888,9 +710,6 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
 #define STRATA_HC_DB_ATTR(TT) cudaFuncSetAttribute(gr_down_db_kernel<N, LR, P, TT>, cudaFuncAttributeMaxDynamicSharedMemorySize, want)
         for (int tt = 0; tt <= kFusedGrMaxT; ++tt) { STRATA_HC_FOR_T(tt, STRATA_HC_DB_ATTR) }
 #undef STRATA_HC_DB_ATTR
-#define STRATA_HC_PF_ATTR(TT) cudaFuncSetAttribute(gr_down_pf_kernel<N, LR, P, TT>, cudaFuncAttributeMaxDynamicSharedMemorySize, want)
-        for (int tt = 0; tt <= kFusedGrMaxT; ++tt) { STRATA_HC_FOR_T(tt, STRATA_HC_PF_ATTR) }
-#undef STRATA_HC_PF_ATTR
         cudaGetLastError();      // drop any error the attempt left behind
         // Turing port: the down kernel stages n_tok*TILE floats of dynamic shared memory - 80 KB at the full
         // 8 tokens.  A card whose opt-in is below that (Turing: 64 KB, so 7+ tokens fail to launch as
@@ -904,11 +723,7 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
     }
     const int chunk_tok = (dev >= 0 && dev < 64 && chunk[dev]) ? chunk[dev] : kFusedGrMaxT;
     static_assert(2 * DB_TILE == TILE_OF<2048>, "the double-buffered tiles take the old tile's bytes");
-    if (chunk_tok >= n_tok && D_OF<N> % DB_TILE == 0 && 2 * DB_TILE <= TILE_OF<N> && down_db() && hc_pf()) {
-#define STRATA_HC_PF(TT) strata::kernels::pdl::launch(gr_down_pf_kernel<N, LR, P, TT>, DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) n_tok * 2 * DB_TILE * sizeof(float), st, m)
-        STRATA_HC_FOR_T(n_tok, STRATA_HC_PF)
-#undef STRATA_HC_PF
-    } else if (chunk_tok >= n_tok && D_OF<N> % DB_TILE == 0 && 2 * DB_TILE <= TILE_OF<N> && down_db()) {
+    if (chunk_tok >= n_tok && D_OF<N> % DB_TILE == 0 && 2 * DB_TILE <= TILE_OF<N> && down_db()) {
 #define STRATA_HC_DB(TT) strata::kernels::pdl::launch(gr_down_db_kernel<N, LR, P, TT>, DOWN_BLOCKS_OF<LR> + 1, THREADS, (size_t) n_tok * 2 * DB_TILE * sizeof(float), st, m)
         STRATA_HC_FOR_T(n_tok, STRATA_HC_DB)
 #undef STRATA_HC_DB
@@ -926,21 +741,6 @@ void read_multi_impl(GrMulti& m, const FusedGrArgs* a, int n_tok, float* xn_scra
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
 #define STRATA_HC_UP(TT) strata::kernels::pdl::launch(gr_up_reg_kernel<N, LR, P, TT>, UPM_BLOCKS_OF<N>, UPR_THREADS, 0, st, m)
-    if constexpr (LR == 256 && std::is_same<P, WQ8>::value) {
-        bool aligned = ((uintptr_t) a[0].w_up & 15) == 0;   // cp.async takes 16-byte pieces, lo is read as float4s
-        for (int k = 0; k < n_tok; ++k) aligned = aligned && ((uintptr_t) a[k].lo & 15) == 0;
-        if (up_reg() && hc_pf() && aligned) {
-#define STRATA_HC_UPF(TT) strata::kernels::pdl::launch(gr_up_pf_kernel<N, TT>, UPM_BLOCKS_OF<N>, UPR_THREADS, 0, st, m)
-            STRATA_HC_FOR_T(n_tok, STRATA_HC_UPF)
-#undef STRATA_HC_UPF
-            const cudaError_t e = cudaGetLastError();
-            if (e != cudaSuccess) {
-                std::fprintf(stderr, "fused_gr_read_multi: %s\n", cudaGetErrorString(e));
-                std::exit(1);
-            }
-            return;
-        }
-    }
     if (up_reg()) {
         STRATA_HC_FOR_T(n_tok, STRATA_HC_UP)
     } else {

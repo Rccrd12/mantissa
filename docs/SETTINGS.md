@@ -131,9 +131,6 @@ activations sit in shared memory without bank conflicts, the up step keeps its a
 the window's sums together, and both steps are built once a window size so a chunk's dots run side by side: on the
 laptop (IQ3_XXS, JSON) down + up went from 5.4 to 4.5 ms a round, the same bits. `MANTISSA_HC_UP_REG=0` brings back
 the up step of shared-memory reads, `MANTISSA_HC_STATIC_T=0` the window size read at run time.
-`MANTISSA_HC_PF=1` (being measured, off by default) keeps more of the weights in flight: the down step loads the
-next tile's weights before it uses this one, and the up step (Q8_0, Qwen4) copies its block's 64 weight rows into
-shared memory all at once when it starts instead of one row a warp behind the row before; the same bits.
 
 ## Inkling 2 Mini
 
