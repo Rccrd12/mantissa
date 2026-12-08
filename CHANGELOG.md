@@ -7,7 +7,56 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## Unreleased
+## 2.0.1 (not released yet)
+
+**Qwen's updated MTP layer for Qwen4-35B-A3B, and it drafts by default.** On 2026-12-07 Qwen updated only the weights
+of the model's MTP (multi-token prediction) layer: on unsloth's bench (B200, UD-Q4_K_XL, 3 drafts) the second and third
+drafted tokens hold 68% and 54% of the time instead of 49% and 16%. The setup now downloads that layer alone (unsloth's
+`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, pinned and sha256-checked, shown and asked first) and builds the MTP drafter
+from it, for every quant: ISTA-DASLab's GSQ-RCO IQ3_XXS too, whose file still has the layer of before. The model files
+are not downloaded again. A pack set up with 2.0.0 is kept, and only its drafter is built again (a few minutes).
+`--mtp-from-model` keeps the layer in the model's own file.
+
+The new MTP drafter proposes 2 tokens a round instead of 1 (`--spec 3`) and drafts by default, in place of DFlash 2.
+Measured on the 8 GB laptop (RTX 5070 Laptop, GSQ-RCO IQ3_XXS, the drafters interleaved in one process), in tokens a
+second:
+
+| | new MTP, 2 drafts | new MTP, 1 draft | DFlash 2 |
+|---|---|---|---|
+| code | **88.8** | 76.7 | 82.9 |
+| chat | 73.3 | **73.8** | 67.1 |
+| basalt-bench conversation | **78.0** | 77.2 | 74.8 |
+| basalt-bench prose | 79.3 | **80.5** | 73.3 |
+| basalt-bench structured output (JSON) | 107.0 | 92.8 | **171.9** |
+
+Its second draft is verified only when the drafter gives it a 30% chance or more (`--spec-min-p 0.3`, a new setup
+writes it with the new layer's drafter). Measured the same way against windows of 3 always: code 90.2 against 87.1,
+chat 79.2 against 75.1, prose 79.8 against 79.3, structured output 98.9 both: code keeps the 2 drafts' gain, chat and
+prose are back at 1 draft's speed or above.
+
+DFlash 2 still writes structured output much faster (7.4 tokens a round). `--mtp-max-t 2` drafts 1 token a round
+again.
+
+**Drafting Auto: the MTP and DFlash 2 take turns by the text, by default where both are on the PC** (the engine's
+`--draft-switch`; Drafting on the Models page offers Auto, DFlash 2, MTP and off). Both drafters stay loaded and follow
+every committed token. The other drafter is tried for a few rounds now and then, and DFlash 2 at once when the MTP's
+drafts all hold several rounds running (predictable text); the drafter changes only when a trial shows a clear lead.
+On the 8 GB laptop (GSQ-RCO IQ3_XXS, tok/s, 2 runs each, interleaved):
+
+| | new MTP | Auto | DFlash 2 |
+|---|---|---|---|
+| code | 79.3 | **81.1** | 68.4 |
+| chat | **77.4** | 73.3 | 60.8 |
+| basalt-bench conversation | 78.6 | 75.5 | **81.0** |
+| basalt-bench prose | 72.7 | **79.4** | 70.7 |
+| basalt-bench structured output (JSON) | 103.3 | 147.8 | **158.2** |
+
+On JSON it switches once and drafts 94% of its rounds with DFlash 2. The two drafters together take ~0.47 GB more VRAM
+(on 8 GB, 2190 experts in the GPU's cache instead of 2590): most of what Auto loses on chat. The setup's measurement
+still compares it with the MTP drafter on this PC and keeps the MTP drafter if that is 5% faster.
+
+**Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
+windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
 
 **Fewer Chinese characters and English words in Qwen4's Italian.** Qwen4-35B-A3B mixes other languages' words into
 its answers (in BF16 too, on every engine). The engine now applies yi-sudo's language correction (qwen4-langfix,

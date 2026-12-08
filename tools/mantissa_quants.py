@@ -8,6 +8,7 @@ Two families: "qwen" (Qwen4-35B-A3B on the `mantissa` engine's Qwen path) and "i
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 FAMILIES = ("qwen", "ik2")
@@ -117,6 +118,42 @@ QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
 QWEN4_MAKERS = {QWEN4_GSQ: "ISTA-DASLab"}
 # the other files the setup offers, as shown after the model's name
 OTHERS = {("qwen", key): f"{QWEN4_MAKERS.get(key, 'unsloth')} {quant}" for key, quant in QWEN4_QUANTS.items()}
+
+
+# The windows the Qwen4 drafters' tokens are verified in (the engine's --spec: 1 + the drafts a round).  DFlash 2 drafts a
+# block of 8 and the engine cuts each window by cost.  The MTP drafter drafts one token after another, its windows
+# fixed: 2 (one draft) when it was built from the MTP layer in the quants' shard 1, where a second draft held 49% of
+# the time and a third 16% on unsloth's bench (and their own guide found depth 3 slower than 2); 3 (two drafts) when it
+# was built from the layer Qwen updated on 2026-12-07 (tools/qwen/download_qwen4_mtp.json), where they hold 68% and 54%
+# - 1 + 0.85 + 0.68 = 2.53 tokens a round against 1.85, for a round that costs ~1.26x a window of 2 (the engine's
+# window-cost shape, src/spec/draft_policy.cpp: 1.7 / 1.35), about +8%.  Not measured on the 8 GB laptop yet: with
+# --mtp-max-t 2 a config drafts in windows of 2 again without a new setup.
+QWEN4_DFLASH2_SPEC = 8
+QWEN4_MTP_SPEC = 3
+QWEN4_MTP_SPEC_BEFORE = 2
+# The updated layer's second draft is verified only when the drafter gives it this chance or more (--spec-min-p): on the
+# 8 GB laptop (GSQ-RCO IQ3_XXS, one process; spec 3 / spec 3 + min-p 0.3, tok/s) code 87.1 / 90.2, chat 75.1 / 79.2,
+# basalt-bench's conversation 80.4 / 82.6 (min-p 0.5 against 0.3: spec 3 alone had an outlier) and prose 79.3 / 79.8,
+# structured output 98.9 / 98.9 - its gain on code kept, chat and prose back to the 1-draft windows' speed
+QWEN4_MTP_MIN_P = 0.3
+MTP_SOURCE = "source.json"     # in <pack>/mtp: the file the drafter was built from (tools/mtp_from_gguf.py's input)
+
+
+def mtp_source(mtp_dir) -> dict:
+    """<pack>/mtp's record of the file its drafter was built from: {"file", "path", "size", "mtime_ns", "tools",
+    "layer" (the MTP layer's date when it was the updated one, download_qwen4_mtp.json's "layer"; None: the quant's
+    own)}, or {} for a drafter built before 2.0.1."""
+    try:
+        rec = json.loads((Path(mtp_dir) / MTP_SOURCE).read_text(encoding="utf-8"))
+        return rec if isinstance(rec, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def qwen4_mtp_spec(mtp_dir) -> int:
+    """The windows the MTP drafter in `mtp_dir` drafts in (--spec): QWEN4_MTP_SPEC when it was built from Qwen's
+    updated MTP layer, else QWEN4_MTP_SPEC_BEFORE."""
+    return QWEN4_MTP_SPEC if mtp_dir and mtp_source(mtp_dir).get("layer") else QWEN4_MTP_SPEC_BEFORE
 
 
 def qwen4_maker(key: str) -> str:

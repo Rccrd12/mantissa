@@ -77,6 +77,48 @@ class Engine(unittest.TestCase):
         for k, (n, got) in out.items():
             self.assertEqual(got, n, k)
 
+    def test_each_request_sees_its_own_prompt_progress(self):
+        # a request's prompt_progress pings read engine.progress on its own thread: with one shared field they could
+        # carry another request's numbers (and a new request blanked the one still reading)
+        seen = {}
+
+        def one(k):
+            ids = list(range(k * 100, k * 100 + 10 + 7 * k))
+            totals = set()
+            for _ in self.engine.generate(ids, 10, {}, threading.Event()):
+                pr = self.engine.progress
+                if pr is not None:
+                    totals.add(pr[1])
+                time.sleep(0.002)                      # (the others' PP lines land meanwhile)
+            seen[k] = (len(ids), totals)
+
+        ths = [threading.Thread(target=one, args=(k,)) for k in range(3)]
+        [t.start() for t in ths]
+        [t.join(30) for t in ths]
+        self.assertEqual(len(seen), 3)
+        for k, (n, totals) in seen.items():
+            self.assertEqual(totals, {n}, k)
+        self.assertIsNotNone(self.engine.progress)     # (the Monitor's thread: the latest reading of any of them)
+
+    def test_concurrent_writes_to_the_engine_stay_whole_lines(self):
+        # every line to the engine goes through _send (or its lock): GEN, STOP <rid>, PAUSE from several threads at once
+        import io
+
+        class Pipe(io.StringIO):
+            def write(self, s):                        # (a write that gives the other threads time to run in it)
+                for ch in s:
+                    super().write(ch)
+                    time.sleep(0)
+                return len(s)
+
+        e = StrataEngine.__new__(StrataEngine)
+        e.proc = type("P", (), {"stdin": Pipe()})()
+        lines = [f"GEN 10 rid={k} {','.join(str(i) for i in range(200))}\n" for k in range(8)]
+        ths = [threading.Thread(target=e._send, args=(ln,)) for ln in lines]
+        [t.start() for t in ths]
+        [t.join(30) for t in ths]
+        self.assertEqual(sorted(e.proc.stdin.getvalue().splitlines(keepends=True)), sorted(lines))
+
     def test_a_restart_does_not_hand_out_a_number_a_request_already_has(self):
         """restart() rebuilt the rid counter (from 1) and the routing table while the old engine's requests were still
         unwinding: a request that came in then took an old rid, the engine's lines for it went into THAT request's
