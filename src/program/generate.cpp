@@ -2592,6 +2592,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "mantissa generate: the logits buffer failed\n");
         return 1;
     }
+    // --draft-switch: the MTP drafter will read DFlash 2's draft-head rows (share_head) instead of a copy of its own
+    // allocated after the cache, out of the reserve - so the reserve need not hold that copy, and the cache gets it
+    if (!o.mtp.empty() && dflash2.on() && o.dflash2_vocab == o.mtp + "/draft_vocab.bin" && native_head.loaded()) {
+        const int head_mib = (int) (((int64_t) dflash2.base_rows() * (int64_t) native_head.row_bytes()) >> 20);
+        o.vram_reserve_mib = std::max(o.vram_reserve_mib - head_mib, 0);
+    }
     const bool auto_cache = o.expert_cache < 0;
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
@@ -5773,6 +5779,9 @@ int main(int argc, char** argv) {
             };
         }
         if (!o.mtp.empty()) {
+            // (--draft-switch: one copy of the head - before this first bind, which allocates the MTP's own otherwise)
+            if (dflash2.on() && o.dflash2_vocab == o.mtp + "/draft_vocab.bin")
+                mtp.share_head(dflash2.base_head(), dflash2.base_ids(), dflash2.base_rows());
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
                 std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
                 return 1;
