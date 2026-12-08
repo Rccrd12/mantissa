@@ -17,6 +17,17 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 import mantissa  # noqa: E402
 
+_NO_GEMMA4 = patch.object(mantissa, "GEMMA4_EXE", ROOT / "build" / "no-mantissa-gemma4")   # (Gemma 4: test_setup_gemma4)
+
+
+def setUpModule():
+    _NO_GEMMA4.start()
+
+
+def tearDownModule():
+    _NO_GEMMA4.stop()
+
+
 GPU = lambda arch, gb, i=0: {"index": i, "name": f"RTX {arch}", "vram_gb": gb, "arch": str(arch)}  # noqa: E731
 
 

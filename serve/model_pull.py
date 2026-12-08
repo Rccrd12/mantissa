@@ -40,6 +40,12 @@ INKLING = ("inkling-2-mini", "ik2", "UD-Q4_K_XL", "unsloth")
 INKLING_MIN_CC = 80
 INKLING_GB = 17.6                                    # (mantissa.INKLING_GB)
 IK2_EXE = ROOT / "build" / ("mantissa-ik2.exe" if os.name == "nt" else "mantissa-ik2")
+# Gemma 4 26B-A4B (unsloth's UD-Q4_K_XL): the same, where mantissa-gemma4 is (build/) and a GPU it runs on
+# (mantissa.GEMMA4_MIN_CC: sm_75 on)
+GEMMA4 = ("gemma-4-26b-a4b", "gemma4", "UD-Q4_K_XL", "unsloth")
+GEMMA4_MIN_CC = 75
+GEMMA4_GB = 17.0                                     # (mantissa.GEMMA4_GB)
+GEMMA4_EXE = ROOT / "build" / ("mantissa-gemma4.exe" if os.name == "nt" else "mantissa-gemma4")
 
 
 def _offered(fam: str, key: str, ccs: list) -> bool:
@@ -89,7 +95,17 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
         ident, fam, key, by = INKLING
         out.append({"id": ident, "family": fam, "model": ident, "name": "Inkling 2 Mini", "quant": f"{by} {key}",
                     "group": "model", "by": by, "note": "", "installed": (fam, key) in have, "size_gb": INKLING_GB})
+    if gemma4_offered(ccs):
+        ident, fam, key, by = GEMMA4
+        out.append({"id": ident, "family": fam, "model": ident, "name": "Gemma 4 26B-A4B", "quant": f"{by} {key}",
+                    "group": "model", "by": by, "note": "", "installed": (fam, key) in have, "size_gb": GEMMA4_GB})
     return out
+
+
+def gemma4_offered(ccs: list) -> bool:
+    """Whether the setup can set Gemma 4 26B-A4B up here: its engine is there and a GPU it runs on (mantissa.py's
+    gemma4_gpu: sm_75 on; no GPU readable: not offered)."""
+    return GEMMA4_EXE.is_file() and bool(ccs) and max(ccs) >= GEMMA4_MIN_CC
 
 
 def inkling_offered(ccs: list) -> bool:
@@ -309,6 +325,8 @@ class Puller:
             expected = _other_bytes.get(ident, 0) if _other_sizes() else 0
             if not expected and ident == INKLING[0]:
                 expected = int(INKLING_GB * 1e9)
+            if not expected and ident == GEMMA4[0]:
+                expected = int(GEMMA4_GB * 1e9)
             self.current = Pull(ident, cmd, on_success=keep_order, expected=expected)
             return self.current
 

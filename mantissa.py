@@ -187,6 +187,26 @@ INKLING_BIG_VRAM_GB = 22                           # (a card that holds every ex
 # rows only as far as the chat reaches (IK2_KV_GROW, Windows' default), and stops when a chat needs more than the GPU has
 INKLING_FITS, INKLING_FITS_BIG = 131072, 344064
 INKLING_CONFIG = "mantissa-inkling-2-mini"
+# Gemma 4 26B-A4B (Google's mixture of experts, 4B active), set up the same way when its engine is there
+# (build/mantissa-gemma4: src/gemma4/gemma4_main.cu): unsloth's UD-Q4_K_XL GGUF used in place, its tokenizer written
+# from it with Google's chat template (tools/gemma4/chat_template.jinja), text only.  Its experts the VRAM does not
+# hold are computed by the CPU from RAM (the engine's CPU lane).  Trained for 256K of context.
+GEMMA4_EXE = BUILD / ("mantissa-gemma4.exe" if WIN else "mantissa-gemma4")
+GEMMA4_REPO = "unsloth/gemma-4-26B-A4B-it-GGUF"
+GEMMA4_DIR, GEMMA4_FILE = "gemma-4-26B-A4B-it", "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf"
+GEMMA4_SHOWN = "Gemma 4 26B-A4B"
+GEMMA4_MODEL_NAME = "gemma-4-26b-a4b"
+GEMMA4_IDS = ("gemma-4-26b-a4b", "gemma-4-26b", "gemma-4", "gemma4", "gemma")      # (--model)
+GEMMA4_GB = 17.0
+GEMMA4_MIN_CC = 75                                 # (the same kernels as the Qwen path: from the RTX 20 series on)
+GEMMA4_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]
+GEMMA4_DEFAULT_CONTEXT = 32768
+GEMMA4_CONFIG = "mantissa-gemma-4-26b-a4b"
+# its context's VRAM: the 5 full-attention layers keep K and V in F16 for every position (20,480 bytes a token), the 25
+# sliding ones a fixed ring (~0.21 GiB) - taken from the experts' cache, which has the VRAM that is left (8 GB at 32K:
+# ~140 of ~860 slots, ~15% more experts computed by the CPU)
+GEMMA4_KV_BYTES, GEMMA4_RING_GIB = 20480, 0.21
+GEMMA4_KEPT_FLAGS = ("--cache-gb", "--chunk", "--cpu-threads")   # (set on the Models page: a setup again keeps them)
 INKLING_STEPS = {1: "This PC", 2: "Choices", 4: "Download", 5: "Download", 6: "Preparing", 8: "Preparing"}
 QWEN_STEPS_NO_9 = {1: "This PC", 2: "Choices", 3: "Download", 4: "Download", 5: "Download", 6: "Preparing",
                    7: "Preparing", 8: "Preparing"}   # (the window's steps when the speed test is left out)
@@ -2218,7 +2238,8 @@ def set_up(a, prev: dict) -> Path | None:
     """Steps 1-8, then the drafter measured: the config written, or None when the model was not downloaded.  `prev`:
     the config of the setup before (its answers are the defaults).  Where Inkling 2 Mini's engine is there too (Mantissa
     for Windows), the model is asked first: Qwen4-35B-A3B or Inkling 2 Mini."""
-    family = getattr(a, "family", None) or ("qwen" if getattr(a, "qwen_quant", None) or not IK2_EXE.exists() else None)
+    family = getattr(a, "family", None) or ("qwen" if getattr(a, "qwen_quant", None) or not
+                                            (IK2_EXE.exists() or GEMMA4_EXE.exists()) else None)
     pc, choosing = None, False
     of = lambda fam: (prev if prev and config_family(prev) == fam else   # noqa: E731
                       next((c for c in map(read_json, configs()) if config_family(c) == fam), {}))
@@ -2230,6 +2251,8 @@ def set_up(a, prev: dict) -> Path | None:
         family, choosing = family or choose_family(a, prev, pc), True
     if family == "ik2":
         return set_up_inkling(a, of("ik2"), pc, prev)
+    if family == "gemma4":
+        return set_up_gemma4(a, of("gemma4"), pc, prev)
     S.model_named(QWEN_SHOWN)
     return set_up_qwen(a, of("qwen"), pc, choosing)
 
@@ -2243,7 +2266,11 @@ def inkling_gpu(pc: dict) -> dict | None:
 
 def choose_family(a, prev: dict, pc: dict) -> str:
     """Which model: Qwen4-35B-A3B (recommended) or Inkling 2 Mini.  Not asked on a card too small for Qwen4 (Inkling
-    there) nor on a GPU older than Inkling's engine takes, an RTX 20 (Qwen4 there).  A setup again: the one before."""
+    there) nor on a GPU older than Inkling's engine takes, an RTX 20 (Qwen4 there).  A setup again: the one before.
+    Where Gemma 4's engine is there too (build/mantissa-gemma4), Gemma 4 26B-A4B is a third choice."""
+    gem = gemma4_gpu(pc) if GEMMA4_EXE.exists() else None
+    if gem is not None:
+        return choose_family3(a, prev, pc)
     g = inkling_gpu(pc)
     if g is None:
         ok("Model: Qwen4-35B-A3B, since Inkling 2 Mini needs an RTX 30 or newer")
@@ -2265,6 +2292,34 @@ def choose_family(a, prev: dict, pc: dict) -> str:
     return ("qwen", "ik2")[pick]
 
 
+GEMMA4_ABOUT = ("Google's model: 26B parameters, 4B of them at work for each token, text only here. Its experts sit in "
+                "VRAM as far as they fit, the others are computed by the CPU.")
+
+
+def choose_family3(a, prev: dict, pc: dict) -> str:
+    """Which model, where Gemma 4's engine is there: Qwen4-35B-A3B (recommended, where the card holds it), Inkling 2
+    Mini (where its engine is there and the card is an RTX 30 or newer) and Gemma 4 26B-A4B.  One left: that one, not
+    asked.  A setup again: the one before first."""
+    fams = []
+    if not qwen4_tier(qwen4_vram_gib(pc["gpus"]))["small"]:
+        fams.append(("qwen", f"Qwen4-35B-A3B  27-36 GB", "The larger model: 35B parameters, reads pictures, contexts up "
+                     "to 1M. Its experts sit in RAM and the most used in VRAM."))
+    if IK2_EXE.exists() and inkling_gpu(pc) is not None:
+        fams.append(("ik2", f"Inkling 2 Mini  {INKLING_GB:.1f} GB", "A smaller download, text only here. On a 24 GB "
+                     "card all of it fits in VRAM and it is very fast; on a smaller one its experts sit in RAM."))
+    fams.append(("gemma4", f"{GEMMA4_SHOWN}  {GEMMA4_GB:.0f} GB", GEMMA4_ABOUT))
+    if len(fams) == 1:
+        ok(f"Model: {GEMMA4_SHOWN}, the one that runs on this GPU")
+        return "gemma4"
+    ids = [f[0] for f in fams]
+    before = ids.index(config_family(prev)) if prev and config_family(prev) in ids else 0
+    later = "Set up again in Mantissa's Settings > About" if WIN else f"{ME} --setup"
+    pick = choose("Which model?", [f"They all run on this PC's GPU. You can set up another one later with {later}."],
+                  [(label, "recommended" if i == 0 else None, about) for i, (_, label, about) in enumerate(fams)],
+                  before, getattr(a, "yes", False))
+    return ids[pick]
+
+
 def window_choices(a, prev: dict, pc: dict, of) -> str | None:
     """(Mantissa for Windows' window) every choice on one card: the model (Qwen4-35B-A3B where the card holds it,
     Inkling 2 Mini where its engine runs), its quant, the context, the models folder, the speed test - set to what fits
@@ -2272,11 +2327,12 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
     --context, --models-dir, --download-model and --drafting).  The model chosen, or None (neither fits: the questions
     one by one, which say why)."""
     g = inkling_gpu(pc) if IK2_EXE.exists() else None
+    gem = gemma4_gpu(pc) if GEMMA4_EXE.exists() else None
     card_gib = qwen4_vram_gib(pc["gpus"])
     if card_gib > 0 and ballast_gib(a) > 0:
         card_gib = max(0.5, card_gib - ballast_gib(a))
     tier = qwen4_tier(card_gib)
-    if tier["small"] and g is None:
+    if tier["small"] and g is None and gem is None:
         return None
     total, _ = mem_gb()
     models = []
@@ -2324,7 +2380,8 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                                          if c == tier["context"] else None} for c in QWEN4_CONTEXTS],
                            "context": QWEN4_CONTEXTS.index(ctx)})
     else:
-        ok(f"Model: {INKLING_SHOWN}, since {QWEN_SHOWN} needs more than this GPU's {card_gib:.0f} GB")
+        ok(f"Model: {INKLING_SHOWN if g is not None else GEMMA4_SHOWN}, since {QWEN_SHOWN} needs more than this GPU's "
+           f"{card_gib:.0f} GB")
     if g is not None:
         p = of("ik2")
         args = p.get("args") or []
@@ -2346,12 +2403,27 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                                      "about": f"this GPU holds about {context_label(fits)}: a chat longer than that "
                                               "stops the model" if c > fits else None} for c in contexts],
                        "context": contexts.index(ctx)})
-    elif models:
+    elif models and IK2_EXE.exists():
         ok(f"Model: {QWEN_SHOWN}, since {INKLING_SHOWN} needs an RTX 30 or newer")
-    first = (1 if config_family(prev) == "ik2" else 0) if prev else \
+    if gem is not None:
+        p = of("gemma4")
+        args = p.get("args") or []
+        prev_ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else None
+        ctx = prev_ctx if prev_ctx in GEMMA4_CONTEXTS else GEMMA4_DEFAULT_CONTEXT
+        here = gemma4_on_pc(Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0]))
+        models.append({"id": "gemma4", "label": GEMMA4_SHOWN, "note": None if models else "recommended",
+                       "measure": False, "on_pc": here, "about": GEMMA4_ABOUT,
+                       "quants": [{"id": "", "label": "UD-Q4_K_XL", "size_gb": GEMMA4_GB, "need_gb": GEMMA4_GB + 1,
+                                   "sub": GEMMA4_DIR, "note": "on this PC" if here else None, "about": "",
+                                   "memory": [gemma4_kv_text(c) for c in GEMMA4_CONTEXTS], "on_pc": here}],
+                       "quant": 0,
+                       "contexts": [{"value": c, "label": context_label(c), "note": "recommended for this PC"
+                                     if c == GEMMA4_DEFAULT_CONTEXT else None} for c in GEMMA4_CONTEXTS],
+                       "context": GEMMA4_CONTEXTS.index(ctx)})
+    first = next((i for i, m in enumerate(models) if m["id"] == config_family(prev)), 0) if prev else \
         next((i for i, m in enumerate(models) if m["on_pc"]), 0)    # (the setup's before, else one on this PC)
     first = min(first, len(models) - 1)
-    before = next(((c.get("installer") or {}).get("models_dir") for c in (prev, of("qwen"), of("ik2"))
+    before = next(((c.get("installer") or {}).get("models_dir") for c in (prev, of("qwen"), of("ik2"), of("gemma4"))
                    if (c.get("installer") or {}).get("models_dir")), None)
     folder = Path(a.models_dir).expanduser().resolve() if a.models_dir else Path(before or N.own_models_dirs(ROOT)[0])
     # (the MTP drafter of Qwen's updated MTP layer drafts when the setup can download it: write_config_qwen)
@@ -2529,6 +2601,178 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
     if not in_window():
         ok(f"start script: {script}")
     return cfg_path
+
+
+# ------------------------------------------------------------------------------------------------ Gemma 4 26B-A4B
+def gemma4_gpu(pc: dict) -> dict | None:
+    """The GPU Gemma 4 runs on (mantissa-gemma4 takes one): the one with the most VRAM it was compiled for, or None."""
+    fit = [g for g in pc["gpus"] if int(g.get("arch") or 0) >= GEMMA4_MIN_CC and not g.get("unified_memory")]
+    return max(fit, key=lambda g: g["vram_gb"]) if fit else None
+
+
+def set_up_gemma4(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
+    """Gemma 4 26B-A4B's steps, as Inkling's: the PC (an NVIDIA GPU), the context and the folder, its engine
+    (build/mantissa-gemma4), the GGUF (found on the PC or downloaded after asking: unsloth's UD-Q4_K_XL, used in place),
+    its tokenizer, the config."""
+    S.model_named(GEMMA4_SHOWN)
+    if in_window():
+        S.UI.plan(INKLING_STEPS)
+    chose = pc is not None
+    pc = pc or check_pc(a)                             # 1
+    g = gemma4_gpu(pc)
+    if g is None:
+        fail(f"{GEMMA4_SHOWN}'s engine needs an NVIDIA GPU from the RTX 20 series on (compute capability 7.5)",
+             "set up Qwen4-35B-A3B instead")
+    if not chose:
+        step(2, "your choices")                        # 2
+    inst = prev.get("installer") or {}
+    prev_args = prev.get("args") or []
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    ctx = choose_context(a, prev_ctx, GEMMA4_CONTEXTS, GEMMA4_DEFAULT_CONTEXT, gemma4_kv_text)
+    ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
+    other = (before or {}).get("installer") or {}
+    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
+              Path(inst.get("models_dir") or other.get("models_dir") or N.own_models_dirs(ROOT)[0]))
+    if in_window() and not a.models_dir:
+        models = ask_models_dir(models, GEMMA4_GB + 1, GEMMA4_DIR)
+    d = models / GEMMA4_DIR
+    ok(f"model folder: {d}")
+    step(4, "the engine")                              # 4
+    if not GEMMA4_EXE.exists():
+        fail(f"{GEMMA4_SHOWN}'s engine is missing ({GEMMA4_EXE})", "install Mantissa again")
+    ok(f"engine: {GEMMA4_EXE.name}, for {g['name']}")
+    gguf = gemma4_model_step(a, d)                     # 5
+    if gguf is None:
+        return None
+    tok = gemma4_tokenizer_step(d, gguf)               # 6
+    return write_config_gemma4(a, g, gguf, tok, ctx, models, d)   # 8
+
+
+def gemma4_kv_text(ctx: int) -> str:
+    """What a context takes on the GPU, as the context's menu says it."""
+    return f"{ctx * GEMMA4_KV_BYTES / 2**30 + GEMMA4_RING_GIB:.1f} GB of VRAM for its memory, taken from the experts' cache"
+
+
+def gemma4_form() -> dict:
+    """Gemma 4's GGUF as offer_download's form: unsloth's file at the repo's head, checked by its own header."""
+    return {"about": f"{GEMMA4_SHOWN} in unsloth's UD-Q4_K_XL GGUF; Gemma terms of use", "repo": GEMMA4_REPO,
+            "revision": "main", "folder": "", "file": GEMMA4_FILE, "shards": 1, "sha256": {}, "download_gb": GEMMA4_GB}
+
+
+def gemma4_whole(p: Path) -> bool:
+    return p.is_file() and MI.whole_gguf(p, "gemma4", 10 * 10**9) is None
+
+
+def gemma4_in(folder: Path) -> Path | None:
+    """Gemma 4's GGUF in a folder the user showed (any name, a minute at most), or None."""
+    hits = MI.scan([folder], lambda name, size: name.lower().endswith(".gguf"), budget=60, away=())
+    return next((p for p, _ in sorted(hits, key=lambda x: -x[1]) if gemma4_whole(p)), None)
+
+
+def gemma4_place(a, src: Path | None, gguf: Path) -> bool:
+    """Gemma 4's GGUF found at src put in place (linked, or copied after a yes): whether it is there now."""
+    if src is None:
+        return False
+    if src != gguf:
+        size = src.stat().st_size
+        done = MI.link_or_copy(src, gguf, size, False)
+        if done is None and ask(f"  {GEMMA4_FILE} is in {src.parent}, on another drive: copy it "
+                                f"({size / 1e9:.1f} GB, faster than the download; the original stays)? (y/n)",
+                                ["y", "n"], "y", a.yes) == "y":
+            tick = bytes_bar(f"copying {GEMMA4_FILE}", size)
+            try:
+                done = MI.link_or_copy(src, gguf, size, True, tick)
+            finally:
+                tick(None)
+        if done is not None:
+            ok(f"{GEMMA4_FILE}: found in {src.parent} - {done}, not downloaded")
+    return gemma4_whole(gguf)
+
+
+def gemma4_model_step(a, d: Path) -> Path | None:
+    """Step 5: <d>/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf - already there, found on this PC (Hugging Face's and LM Studio's
+    folders, then every drive by its name: linked into place, or copied after a yes), else downloaded after a yes."""
+    step(5, f"the model ({GEMMA4_SHOWN})")
+    gguf = d / GEMMA4_FILE
+    if not gemma4_whole(gguf) and not getattr(a, "no_search", False):
+        src = next((p for p in MI.elsewhere(GEMMA4_FILE, GEMMA4_REPO) if gemma4_whole(p)), None)
+        if src is None:
+            say("  Looking for the model on this PC ...")
+            found, _other = MI.search([{"key": GEMMA4_FILE, "names": [GEMMA4_FILE], "size": None}],
+                                      lambda _, path: None if gemma4_whole(path) else f"not whole, or not {GEMMA4_SHOWN}",
+                                      progress=drive_search(), exclude=[gguf])
+            S.progress(None)
+            src = found.get(GEMMA4_FILE)
+        if src is not None and Path(src) != gguf:
+            gemma4_place(a, Path(src), gguf)
+        elif src is None:
+            say("  Not found on this PC.")
+    if not gemma4_whole(gguf) and in_window() and getattr(S.UI, "locate", None):
+        window_not_found(GEMMA4_SHOWN, GEMMA4_GB,
+                         lambda root: {"gemma4"} if gemma4_place(a, gemma4_in(root), gguf) else set())
+    if not gemma4_whole(gguf):
+        if not offer_download(a, f"{GEMMA4_SHOWN} ({GEMMA4_GB:.0f} GB)", d, [gguf], gemma4_form()):
+            return None
+        if not gemma4_whole(gguf):
+            fail(f"{gguf} is not a whole {GEMMA4_SHOWN} GGUF after the download", "run the setup again: it continues")
+    ok(f"{GEMMA4_SHOWN}: {gguf.stat().st_size / 1e9:.1f} GB" + ("" if in_window() else f" in {d}"))
+    return gguf
+
+
+def gemma4_tokenizer_step(d: Path, gguf: Path) -> Path:
+    """Step 6: the tokenizer the server reads, written from the GGUF once (<d>/gemma4/tokenizer), with the chat
+    template Mantissa keeps for Gemma 4 (tools/gemma4/chat_template.jinja: the GGUF's own, llama.cpp's copy)."""
+    step(6, "the tokenizer")
+    tok = d / "gemma4"
+    if not (tok / "tokenizer" / "vocab.json").exists():
+        say("  Writing the tokenizer from the model file ...")
+        import strata_tokenizer
+        strata_tokenizer.extract(str(gguf), str(tok), str(ROOT / "tools" / "gemma4" / "chat_template.jinja"))
+    ok("tokenizer: written from the model file")
+    return tok / "tokenizer"
+
+
+def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path) -> Path:
+    """mantissa-gemma-4-26b-a4b.json (and its start script): mantissa-gemma4 on the GGUF with the context, on the GPU
+    (its expert cache, chunk and CPU lane its own: the Models page sets them); what the config before says that this
+    setup does not ask (the server's address and key, engine settings set by hand) kept."""
+    step(8, "the configuration" if in_window() else "the configuration and the start script")
+    port = a.port or 8080
+    cfg_path = ROOT / f"{GEMMA4_CONFIG}.json"
+    old = read_json(cfg_path)
+    inst = {"family": "gemma4", "quant": "UD-Q4_K_XL"}
+    sampling, effort = Q.model_defaults({"installer": inst})
+    args = ["--model", str(gguf), "--max-context", str(ctx)]
+    old_args = [str(x) for x in old.get("args") or []]
+    for f in GEMMA4_KEPT_FLAGS:                        # (the Models page's engine settings, kept)
+        if f in old_args[:-1]:
+            args += [f, old_args[old_args.index(f) + 1]]
+    cfg = {"exe": str(GEMMA4_EXE), "args": args, "cwd": str(ROOT),
+           "tokenizer": str(tok), "model_name": GEMMA4_MODEL_NAME, "gpu": [g["index"]],
+           "sampling": sampling, "reasoning_effort": effort, "lib_dirs": [str(BUILD)], "port": port}
+    for k in ("host", "api_key", "cors_origins", "mcp_servers"):
+        if old.get(k) is not None:
+            cfg[k] = old[k]
+    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    if env:
+        cfg["env"] = env
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    cfg["log"] = str(cfg_path.with_suffix(".log"))
+    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    ok("Ready" if in_window() else f"config: {cfg_path}")
+    script = write_run_script(cfg_path, port)
+    if not in_window():
+        ok(f"start script: {script}")
+    return cfg_path
+
+
+def gemma4_on_pc(models: Path) -> bool:
+    """Gemma 4's GGUF is on this PC: in the models folder, or where Hugging Face or LM Studio keep it."""
+    return any(gemma4_whole(p) for p in [models / GEMMA4_DIR / GEMMA4_FILE] + MI.elsewhere(GEMMA4_FILE, GEMMA4_REPO))
 
 
 # ------------------------------------------------------------------------------------------------ Qwen4-35B-A3B
@@ -3599,6 +3843,11 @@ def model_option(a) -> str | None:
             return f"--model {a.model} is Inkling 2 Mini, but --qwen-quant names Qwen4-35B-A3B's files: give one of them"
         a.family = "ik2"
         return None
+    if a.model.strip().lower() in GEMMA4_IDS:
+        if getattr(a, "qwen_quant", None):
+            return f"--model {a.model} is {GEMMA4_SHOWN}, but --qwen-quant names Qwen4-35B-A3B's files: give one of them"
+        a.family = "gemma4"
+        return None
     hit = Q.resolve(a.model)
     if hit is None:
         return f"--model {a.model}: not a model this setup knows - " + ", ".join(QWEN_KEYS)
@@ -3640,7 +3889,8 @@ def main() -> int:
                     help="download the model without asking (the commands and the size are still printed)")
     ap.add_argument("--model", metavar="MODEL",
                     help=f"which model (default: {QWEN4}): " + ", ".join(Q.QWEN4_IDS[:2]) +
-                         f", or {INKLING_IDS[0]} (Inkling 2 Mini, where its engine is there: Mantissa for Windows)")
+                         f", {INKLING_IDS[0]} (Inkling 2 Mini, where its engine is there: Mantissa for Windows) or "
+                         f"{GEMMA4_IDS[0]} (Gemma 4 26B-A4B, where its engine is there)")
     ap.add_argument("--qwen-quant", choices=list(QWEN_KEYS),
                     help=f"Qwen's files: one of the GGUFs of Qwen4-35B-A3B - qwen4-35b-gsq-iq3_xxs = ISTA-DASLab's "
                          "GSQ-RCO IQ3_XXS (~27 GB with unsloth's n-gram table, the least RAM; the one for a GPU under "
