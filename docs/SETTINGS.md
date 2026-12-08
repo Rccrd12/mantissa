@@ -132,6 +132,11 @@ the window's sums together, and both steps are built once a window size so a chu
 laptop (IQ3_XXS, JSON) down + up went from 5.4 to 4.5 ms a round, the same bits. `MANTISSA_HC_UP_REG=0` brings back
 the up step of shared-memory reads, `MANTISSA_HC_STATIC_T=0` the window size read at run time.
 
+**The experts' weight rows through shared memory (being measured, off by default).** `MANTISSA_EXPERT_STAGE=1` has
+each warp of the grouped expert kernels copy its weight row into shared memory with wide, contiguous loads before
+the dots, which then read the copy: the formats' small per-call loads stop filling the L1 (Nsight Compute: 77-86% of
+the sectors fetched unused). The same bytes and arithmetic, so the same bits.
+
 ## Inkling 2 Mini
 
 The Inkling engine picks its own settings at load (`IK2_AUTO`): it measures the free VRAM, the PCIe link and the CPU,
