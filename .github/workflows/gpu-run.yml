@@ -9,6 +9,9 @@ on:
       parts:
         description: "the parts of .github/gpu-job.sh to run (comma-separated; all)"
         default: all
+      variants:
+        description: "speed part: the engine flag sets to compare, |-separated (--flag=value)"
+        default: ""
   push:
     branches: ["claude/**"]
 
@@ -28,6 +31,7 @@ jobs:
       - name: The job
         env:
           PARTS: ${{ github.event.inputs.parts || 'all' }}
+          VARIANTS: ${{ github.event.inputs.variants }}
         run: |
           OUT="$HOME/gpu-out/${{ github.run_id }}"
           mkdir -p "$OUT"

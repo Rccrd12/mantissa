@@ -69,6 +69,7 @@ if [ -n "$MTP" ] && [ ! -f "$G/$(basename "$MTP").ok" ]; then
   say "- downloaded the MTP drafter $MTP"
 fi
 "$PY" tools/gguf_inspect.py "$G/$F" > "$OUT/inspect.txt" 2>&1
+say "- $F: $(stat -c %s "$G/$F") bytes"
 
 # 2. llama.cpp at a pinned commit, with CUDA for the card
 LC=0a59041a37667478c8dd35f5b37ed264455372ef
@@ -257,6 +258,45 @@ A farmer has 17 sheep, all but 9 run away, then he buys twice as many as he has 
 MSGS
   timeout 1200 "$PY" tools/gemma4/cache_sim.py "$TR"/p*.trace --slots "$(grep -o 'cache of [0-9]* slots' "$TR/p1.txt" | grep -o '[0-9]*')" \
     --gbps "$(grep -o 'host to GPU [0-9.]*' "$TR/p1.txt" | grep -o '[0-9.]*$')" >> "$S" 2>&1
+  say '```'
+fi
+
+# decode speed, A/B: the same four prompts (256 tokens each, greedy, the CPU lane off) under each variant in VARIANTS
+# (the engine's own flags; "base" is none), and a long prompt's prefill
+if want speed && [ -n "$ENG" ]; then
+  say ""
+  say "### decode speed"
+  say ""
+  say '```'
+  SP=$OUT/speed; mkdir -p "$SP"
+  "$PY" -m pip -q install regex > /dev/null 2>&1
+  n=0
+  while IFS= read -r msg; do
+    n=$((n + 1)); th=; [ $n -eq 4 ] && th=--think
+    "$PY" tools/gemma4/prompt_ids.py "$G/$F" "$SP/p$n.ids" "$msg" $th > /dev/null || say "prompt $n FAILED"
+  done <<'MSGS'
+Write a Python function that checks whether a string is a palindrome, ignoring case and punctuation, and explain it briefly.
+Scrivi un racconto breve, di circa quattrocento parole, su un guardiano del faro in Liguria che trova una lettera in una bottiglia.
+Explain step by step how a transformer language model turns a prompt into the next token, for an experienced programmer who has never studied machine learning.
+A farmer has 17 sheep, all but 9 run away, then he buys twice as many as he has left and sells a third of them. How many sheep does he have? Check your reasoning.
+MSGS
+  VARIANTS=${VARIANTS:-"--overlap=0|--overlap=1"}
+  IFS='|' read -ra VS <<< "$VARIANTS"
+  for v in "${VS[@]}"; do
+    flags=${v//=/ }; [ "$v" = base ] && flags=
+    tot=0
+    for n in 1 2 3 4; do
+      timeout 600 "$ENG" --model "$G/$F" --tokens "@$SP/p$n.ids" --gen 256 --max-context 4096 --cpu-threads 0 $flags > "$SP/v-$n.txt" 2>&1
+      r=$(grep -o '[0-9.]* tok/s); expert' "$SP/v-$n.txt" | grep -o '^[0-9.]*')
+      say "$v p$n: ${r:-FAILED} tok/s  $(grep -o 'expert cache .*copied' "$SP/v-$n.txt")"
+      grep '^generated' "$SP/v-$n.txt" | cut -c1-90 >> "$S"
+    done
+  done
+  "$PY" -c "import sys; t=open(sys.argv[1]).read().split(); print(' '.join(t[:1] + t[1:] * 25))" "$SP/p1.ids" > "$SP/long.ids"
+  for v in "${VS[@]}"; do
+    timeout 600 "$ENG" --model "$G/$F" --tokens "@$SP/long.ids" --gen 16 --chunk 256 --max-context 2048 $([ "$v" = base ] || echo "${v//=/ }") > "$SP/long.txt" 2>&1
+    say "$v long prompt: $(grep -E '^prompt' "$SP/long.txt" | cut -c1-120)"
+  done
   say '```'
 fi
 
