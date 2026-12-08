@@ -9,7 +9,8 @@ stays one argument.  --dflash2 DIR is downloaded from Hugging Face (RadixArk/Qwe
 model.safetensors, ~0.8 GB) when DIR has no model.safetensors yet.
 
 Arms, each prompt (code, math, chat) in turn: base (--mtp --spec 2), df (--dflash2, the cost-aware window up to 8),
-df8 (--dflash2 --dflash2-t 8: every window 8 rows), mtp4 and mtp8 (base at --spec 4 and 8), dfbf (df with --dflash2-weights bf16), dfbf8 (df8 likewise).
+df8 (--dflash2 --dflash2-t 8: every window 8 rows), mtp3, mtp4, mtp5 and mtp8 (base at --spec 3, 4, 5 and 8: 2, 3, 4
+and 7 drafts a round - with the MTP drafter built from Qwen's updated MTP layer, 2.0.1's default is --spec 3), dfbf (df with --dflash2-weights bf16), dfbf8 (df8 likewise).
 Prints a table and writes results.json beside the logs.
 
 --prompts bconv,bstruct,bprose runs basalt-bench's three decode prompts (bench/basalt-fixtures: its token ids as they
@@ -214,7 +215,9 @@ def main():
     spec = str(a.spec)
     all_arms = {
         "base": ["--mtp", a.mtp, "--spec", "2"],
+        "mtp3": ["--mtp", a.mtp, "--spec", "3"],
         "mtp4": ["--mtp", a.mtp, "--spec", "4"],
+        "mtp5": ["--mtp", a.mtp, "--spec", "5"],
         "mtp8": ["--mtp", a.mtp, "--spec", "8"],
         "df": ["--mtp", a.mtp, "--dflash2", a.dflash2, "--spec", spec],
         "df8": ["--mtp", a.mtp, "--dflash2", a.dflash2, "--spec", spec, "--dflash2-t", spec],
