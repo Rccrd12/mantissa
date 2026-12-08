@@ -456,6 +456,30 @@ PYEOF
   say '```'
 fi
 
+# a Hugging Face repository's files with their bytes and sha256 (LIST: "owner/repo" or "owner/repo/folder", space-separated;
+# huggingface.co is reachable from here, not from where the work is written), and the revision they are at
+if want hflist; then
+  say ""
+  say "### Hugging Face files"
+  say ""
+  say '```'
+  for spec in ${LIST:-}; do
+    repo=$(echo "$spec" | cut -d/ -f1-2); sub=$(echo "$spec" | cut -s -d/ -f3-)
+    rev=$(curl -s "https://huggingface.co/api/models/$repo" | "$PY" -c 'import json,sys; print(json.load(sys.stdin).get("sha"))')
+    say "$repo @ $rev ${sub:+($sub)}"
+    curl -s "https://huggingface.co/api/models/$repo/tree/$rev/$sub" > "$OUT/tree.json"
+    "$PY" - "$OUT/tree.json" >> "$S" 2>&1 <<'PYEOF'
+import json, sys
+for f in json.load(open(sys.argv[1])):
+    lfs = f.get("lfs") or {}
+    print("%-64s %-6s %16s %s" % (f["path"], f.get("type"), format(lfs.get("size", f.get("size", 0)), ","), lfs.get("oid", "")))
+PYEOF
+  done
+  ls -la "$HOME/mantissa-models" 2>/dev/null | head -20 >> "$S"
+  df -h "$HOME" | tail -1 >> "$S"
+  say '```'
+fi
+
 # 7. ref/gemma4.py on the real model over the same tokens: every layer against the engine's, and both sets of logits
 #    against llama.cpp's (which of the three is off)
 if want ref3 && [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then
