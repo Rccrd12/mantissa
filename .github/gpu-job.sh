@@ -300,6 +300,90 @@ MSGS
   say '```'
 fi
 
+# the app end to end (APP_REF, default the Gemma 4 integration's branch): its setup on this GGUF (linked into place,
+# no download), then its server with mantissa-gemma4, and chat requests - thinking off, thinking on, a tool call
+if want app && [ -n "$ENG" ]; then
+  say ""
+  say "### the app: setup, server, chat"
+  say ""
+  say '```'
+  APP_REF=${APP_REF:-claude/project-thread-qh2o2e}
+  A=$G/app
+  [ -d "$A/.git" ] || git clone -q https://github.com/Rccrd12/mantissa "$A"
+  git -C "$A" fetch -q origin "$APP_REF" && git -C "$A" checkout -q -f --detach FETCH_HEAD &&
+    say "app at $APP_REF $(git -C "$A" rev-parse --short HEAD)"
+  mkdir -p "$A/build" "$OUT/app-models/gemma-4-26B-A4B-it"
+  cp "$ENG" "$A/build/mantissa-gemma4"
+  ln -f "$G/$F" "$OUT/app-models/gemma-4-26B-A4B-it/$F" 2>/dev/null || ln -sf "$G/$F" "$OUT/app-models/gemma-4-26B-A4B-it/$F"
+  "$PY" -m pip -q install regex jinja2 > /dev/null 2>&1
+  ( cd "$A" && timeout 900 "$PY" mantissa.py --setup --no-start --yes --plain --no-search --model gemma-4-26b-a4b \
+      --models-dir "$OUT/app-models" --context 8192 --port 8099 ) > "$OUT/app-setup.txt" 2>&1
+  say "setup: exit $?"
+  tail -15 "$OUT/app-setup.txt" | cut -c1-200 >> "$S"
+  CFG=$A/mantissa-gemma-4-26b-a4b.json
+  if [ -s "$CFG" ]; then
+    "$PY" -c "import json,sys; c=json.load(open(sys.argv[1])); print('config:', c.get('exe'), c.get('args'), c.get('tokenizer'))" "$CFG" >> "$S"
+    ( cd "$A" && exec "$PY" serve/server.py --engine mantissa --config "$CFG" --port 8099 ) > "$OUT/app-server.txt" 2>&1 &
+    SRV=$!
+    for i in $(seq 1 120); do curl -sf http://127.0.0.1:8099/v1/models > /dev/null 2>&1 && break; sleep 2; done
+    curl -sf http://127.0.0.1:8099/v1/models | cut -c1-200 >> "$S" || say "the server did not answer"
+    "$PY" - >> "$S" 2>&1 <<'PYEOF'
+import json, time, urllib.request
+def chat(body):
+    t0 = time.time()
+    r = urllib.request.Request("http://127.0.0.1:8099/v1/chat/completions", json.dumps(body).encode(),
+                               {"Content-Type": "application/json"})
+    try:
+        out = json.load(urllib.request.urlopen(r, timeout=600))
+    except Exception as e:
+        print("  FAILED:", e, getattr(e, "read", lambda: b"")()[:300])
+        return
+    m = out["choices"][0]["message"]
+    print(f"  {time.time() - t0:.1f} s, finish {out['choices'][0].get('finish_reason')}, usage {out.get('usage')}")
+    print("  reasoning:", repr((m.get("reasoning_content") or "")[:300]))
+    print("  content:", repr((m.get("content") or "")[:400]))
+    if m.get("tool_calls"):
+        print("  tool_calls:", json.dumps(m["tool_calls"])[:400])
+    return m
+model = "gemma-4-26b-a4b"
+print("thinking off:")
+chat({"model": model, "messages": [{"role": "user", "content": "In one sentence: why is the sky blue?"}],
+      "max_tokens": 200, "reasoning_effort": "none"})
+print("thinking on:")
+chat({"model": model, "messages": [{"role": "user", "content": "Which is larger, 9.11 or 9.9? Answer briefly."}],
+      "max_tokens": 1500, "reasoning_effort": "high"})
+tools = [{"type": "function", "function": {"name": "get_weather", "description": "The current weather in a city",
+          "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "the city"}},
+                         "required": ["city"]}}}]
+print("a tool call:")
+msgs = [{"role": "user", "content": "What's the weather like in Paris right now?"}]
+m = chat({"model": model, "messages": msgs, "tools": tools, "max_tokens": 300, "reasoning_effort": "none"})
+if m and m.get("tool_calls"):
+    tc = m["tool_calls"][0]
+    msgs += [{"role": "assistant", "content": m.get("content") or "", "tool_calls": m["tool_calls"]},
+             {"role": "tool", "tool_call_id": tc.get("id"), "content": json.dumps({"temp_c": 14, "sky": "light rain"})}]
+    print("the tool's answer back:")
+    chat({"model": model, "messages": msgs, "tools": tools, "max_tokens": 200, "reasoning_effort": "none"})
+print("Italian, streamed:")
+r = urllib.request.Request("http://127.0.0.1:8099/v1/chat/completions", json.dumps(
+    {"model": model, "messages": [{"role": "user", "content": "Ciao! Presentati in due frasi."}], "max_tokens": 120,
+     "stream": True, "reasoning_effort": "none"}).encode(), {"Content-Type": "application/json"})
+t0, text, n = time.time(), "", 0
+for line in urllib.request.urlopen(r, timeout=300):
+    line = line.decode().strip()
+    if line.startswith("data: ") and line != "data: [DONE]":
+        d = json.loads(line[6:])
+        for ch in d.get("choices") or []:
+            text += (ch.get("delta") or {}).get("content") or ""
+            n += 1
+print(f"  {n} chunks in {time.time() - t0:.1f} s: {text[:300]!r}")
+PYEOF
+    kill $SRV 2>/dev/null; sleep 3; pkill -f mantissa-gemma4 2>/dev/null
+    grep -iE "error|traceback" "$OUT/app-server.txt" | head -10 | cut -c1-200 >> "$S"
+  fi
+  say '```'
+fi
+
 # 7. ref/gemma4.py on the real model over the same tokens: every layer against the engine's, and both sets of logits
 #    against llama.cpp's (which of the three is off)
 if want ref3 && [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then

@@ -5,7 +5,7 @@
 //
 //   * The weights other than the routed experts on the GPU as the GGUF stores them, multiplied by native_mmvq
 //     (Q8_0, the K types, Q4_1 / Q5_1 ...; F32 / F16 / BF16 by a plain kernel here).
-//   * The routed experts in pinned host memory, and a cache of them in VRAM (--cache-gb, least recently used out);
+//   * The routed experts in pinned host memory, and a cache of them in VRAM (--cache-gb; --policy lfu: the least used out);
 //     --cache-gb 0 reads them over PCIe where they are (mapped host memory).
 //   * A token at a time, prompt included.  The router's top 8 are picked on the host (the expert to copy is a host
 //     decision anyway).  The KV cache in F16: the sliding layers' a ring of the window's 1024 positions, the full
@@ -739,11 +739,13 @@ struct Engine {
                      host_bytes / 1073741824.0, all_pinned ? "pinned" : "pageable", now_s() - t0);
     }
 
-    // --policy lfu: the slot to give up is the one whose expert has the least use, counted with a decay (x0.98 a pass:
+    // --policy lfu (the default; measured on an RTX 5060 at 6.7 GB/s: decode +1.5 to +14% over lru on four kinds of
+    // prompt, prefill +21%): the slot to give up is the one whose expert has the least use, counted with a decay (x0.98 a pass:
     // a growing increment, renormalized before it overflows) - tools/gemma4/cache_sim.py's lfu.  An expert the
     // current layer has touched is never the one (its weights are about to be read).  lru (the default): the least
     // recently used.
-    bool lfu = false;
+    bool lfu = true;
+    double lfu_decay = 0.98;            // --lfu-decay
     std::vector<double> score;          // [layer * n_expert + e]
     std::vector<long> touched;          // the layer pass that last touched a key
     double score_inc = 1.0;
@@ -753,7 +755,7 @@ struct Engine {
         score[key] += score_inc;
     }
     void next_pass() {
-        score_inc /= 0.98;
+        score_inc /= lfu_decay;
         if (score_inc > 1e200) {
             for (double& v : score) v /= score_inc;
             score_inc = 1.0;
@@ -1151,7 +1153,8 @@ int main(int argc, char** argv) {
     std::string model, tokens, dump, trace;
     int gen = 0, max_ctx = 4096, chunk = 64, cpu_threads = -1, cpu_max_t = 4, admit_n = 2;
     bool overlap = true;
-    std::string policy = "lru";
+    std::string policy = "lfu";
+    double lfu_decay = 0.98;
     int prefetch_n = 0;
     double cache_gb = -1;
     bool serve = false, profile = false;
@@ -1177,6 +1180,7 @@ int main(int argc, char** argv) {
         else if (a == "--admit") admit_n = std::max(0, std::atoi(next().c_str()));
         else if (a == "--overlap") overlap = std::atoi(next().c_str()) != 0;
         else if (a == "--prefetch") prefetch_n = std::max(0, std::min(32, std::atoi(next().c_str())));
+        else if (a == "--lfu-decay") lfu_decay = std::min(0.9999, std::max(0.5, std::atof(next().c_str())));
         else if (a == "--policy") { policy = next(); if (policy != "lru" && policy != "lfu") die("--policy lru|lfu"); }
         else if (a == "--eos") eos = parse_ids(next());
         else if (a == "--help" || a == "-h") {
@@ -1197,6 +1201,7 @@ int main(int argc, char** argv) {
     e.overlap = overlap;
     e.prefetch = prefetch_n;
     e.lfu = policy == "lfu";
+    e.lfu_decay = lfu_decay;
     e.logit_rows = dump.empty() ? 1 : chunk;
     e.load(model, cache_gb);
     if (eos.empty()) {
