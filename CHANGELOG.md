@@ -51,9 +51,12 @@ On the 8 GB laptop (GSQ-RCO IQ3_XXS, tok/s, 2 runs each, interleaved):
 | basalt-bench prose | 72.7 | **79.4** | 70.7 |
 | basalt-bench structured output (JSON) | 103.3 | 147.8 | **158.2** |
 
-On JSON it switches once and drafts 94% of its rounds with DFlash 2. The two drafters together take ~0.47 GB more VRAM
-(on 8 GB, 2190 experts in the GPU's cache instead of 2590): most of what Auto loses on chat. The setup's measurement
-still compares it with the MTP drafter on this PC and keeps the MTP drafter if that is 5% faster.
+On JSON it switches once and drafts 94% of its rounds with DFlash 2. An answer that is JSON from its first token
+(`response_format` json_object or json_schema, no reasoning first) starts on DFlash 2. The two drafters read one copy of
+the draft head (53 MiB less VRAM than two) and together take ~0.42 GB more VRAM than the MTP drafter alone: on 8 GB,
+2190 experts in the GPU's cache instead of 2590. Measured alone (the MTP drafter, 3 runs each), that smaller cache costs
+nothing on chat and prose and ~6% on the basalt-bench conversation. The setup's measurement still compares Auto with the
+MTP drafter on this PC and keeps the MTP drafter if that is 5% faster.
 
 **Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
 windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
