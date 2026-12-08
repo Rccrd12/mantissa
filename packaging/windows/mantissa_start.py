@@ -183,8 +183,8 @@ def find_model(search_drives: bool) -> Path | None:
         return p
     say(f"  Looking for {FILE} on this PC first (every drive, by its name; a few minutes at most) ...")
 
-    def looking(folders: int, where: Path) -> None:
-        print(f"\r  {folders:,} folders ({str(where)[:60]})   ", end="", flush=True)
+    def looking(folders: int, where: Path, done: float) -> None:
+        print(f"\r  {100 * done:3.0f}% · {folders:,} folders ({str(where)[:60]})   ", end="", flush=True)
     found, other = MI.search([{"key": FILE, "names": [FILE], "size": None}],
                              lambda _, path: None if whole(path) else "not whole, or not Inkling 2 Mini",
                              progress=looking)

@@ -295,31 +295,37 @@ def scan(roots: list, want, budget: float = SCAN_BUDGET, depth: int = SCAN_DEPTH
          skip=SKIP, away=None) -> list:
     """Every file under roots that want(name, size) takes, as [(path, size)]: folders SKIP names are left out (any
     case, at any depth), so are links and junctions to folders (they lead to folders searched anyway, or in circles);
-    no deeper than `depth`, no longer than `budget` seconds.  enough(found): stop early.  progress(folders, path):
-    now and then."""
+    no deeper than `depth`, no longer than `budget` seconds.  enough(found): stop early.  progress(folders, path, done):
+    about every second, and once more at the end - done, from 0 to 1, the share of the folders' tree read so far (each
+    root an equal share, each folder's split among the folders in it: a folder read to its end counts whole) or of
+    the budget's time gone, whichever is more; 1 when every folder was read."""
     import time
     started = last = time.monotonic()
-    found, folders = [], 0
+    found, folders, done = [], 0, 0.0
     seen = {os.path.normcase(os.path.abspath(m))       # (a folder in `seen` is not read: what is mounted from away)
             for m in (away_mounts() if away is None and os.name != "nt" else (away or ()))}
-    stack = [(Path(r), 0) for r in reversed(roots)]
+    stack = [(Path(r), 0, 1.0 / len(roots)) for r in reversed(roots)]
+    here = Path(roots[0]) if roots else Path(".")
     while stack:
         now = time.monotonic()
         if now - started > budget or (enough and enough(found)):
             break
-        here, level = stack.pop()
+        here, level, share = stack.pop()
         key = os.path.normcase(os.path.abspath(here))
         if key in seen:
+            done += share
             continue
         seen.add(key)
         folders += 1
-        if progress and now - last > 2:
+        if progress and now - last >= 1:
             last = now
-            progress(folders, here)
+            progress(folders, here, min(0.99, max(done, (now - started) / budget)))
         try:
             entries = list(os.scandir(here))
         except OSError:
+            done += share
             continue
+        inside = []
         for e in entries:
             try:
                 if e.is_dir(follow_symlinks=False):
@@ -327,13 +333,19 @@ def scan(roots: list, want, budget: float = SCAN_BUDGET, depth: int = SCAN_DEPTH
                     if (level < depth and lower not in skip and not e.is_symlink()
                             and not getattr(e, "is_junction", lambda: False)()
                             and not (level == 0 and os.name != "nt" and here == Path("/") and lower in SKIP_ROOT_POSIX)):
-                        stack.append((Path(e.path), level + 1))
+                        inside.append(Path(e.path))
                     continue
                 size = e.stat().st_size if e.is_file() else None   # (a link to a file: the file's size)
             except OSError:
                 continue
             if size is not None and want(e.name, size):
                 found.append((Path(e.path), size))
+        if inside:
+            stack += [(f, level + 1, share / len(inside)) for f in inside]
+        else:
+            done += share
+    if progress:
+        progress(folders, here, 1.0 if not stack else min(0.99, max(done, (time.monotonic() - started) / budget)))
     return found
 
 
