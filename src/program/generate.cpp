@@ -1883,7 +1883,10 @@ int main(int argc, char** argv) {
             return 2;
         }
         const strata::core::ModelGeometry& g0 = model_geo;
-        if (!native_embed.load(shard_with(o.native_preset, "token_embd.weight"), g0.n_embd, g0.n_vocab, err)) {
+        // MANTISSA_EMBED_Q8=1: a BF16 token table (GSQ-RCO) pinned as Q8_0, 455 MiB less RAM for Qwen4 35B (970 -> 515) - room the
+        // experts' RAM tier takes on a 16 GB PC.  Off by default: the embeddings move by Q8_0's rounding.
+        const bool embed_q8 = strata::platform::env_switch("MANTISSA_EMBED_Q8");
+        if (!native_embed.load(shard_with(o.native_preset, "token_embd.weight"), g0.n_embd, g0.n_vocab, err, embed_q8)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
         }
