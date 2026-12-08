@@ -190,13 +190,14 @@ QWEN4_RAM_HEADROOM_GIB = 13.0
 QWEN4_ENGINE_VRAM_GIB = 3.3
 QWEN4_REF_VRAM_GIB = 8.0
 QWEN4_REF_CACHE_GIB = QWEN4_REF_VRAM_GIB - QWEN4_ENGINE_VRAM_GIB - 1200 / 1024
-# (the quant recommended on a card under QWEN4_SMALL_VRAM_GIB with less RAM than QWEN4_IQ4_RAM_GIB:
-#  recommended_qwen_quant)
+# (the quant recommended on a card under QWEN4_SMALL_VRAM_GIB, whatever the RAM: recommended_qwen_quant)
 QWEN4_SMALL = Q.QWEN4_GSQ
 QWEN4_SMALL_VRAM_GIB = 10.0
 # from 32 GB of RAM (Windows reads a 32 GB PC as 31-32 GiB, less with graphics sharing it), unsloth's UD-IQ4_XS is the
-# least recommended, on any card: measured on the 8 GB laptop (RTX 5070 Laptop, 32 GB) as fast as GSQ-RCO IQ3_XXS with
-# DFlash 2 and better answers, for 5 GB more to download and about 5 GB more RAM (16 GB against 11)
+# least recommended on a card from QWEN4_SMALL_VRAM_GIB.  Under it GSQ-RCO IQ3_XXS even with 32 GB: on the 8 GB laptop
+# (RTX 5070 Laptop, 32 GB) UD-IQ4_XS's 16.25 GiB of experts left 0.5 GB of RAM free with the app open, Windows paged
+# about 10 GB of the engine out, the CPU's expert rows fell to 8-37 GB/s and the decode to ~50 tok/s, while IQ3_XXS
+# decodes about 7% faster on structured output with about 4 GB more RAM free
 QWEN4_IQ4 = "qwen4-35b-iq4_xs"
 QWEN4_IQ4_RAM_GIB = 29.0
 QWEN_SHOWN = Q.SHOWN["qwen"]
@@ -3280,10 +3281,9 @@ def qwen4_cache_gib(vram_gib: float) -> float:
 def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB) -> str:
     """The largest quant whose experts, less those the GPU caches beyond an 8 GB one's, fit this RAM with
     QWEN4_RAM_HEADROOM_GIB to spare (16 GB + 32 GB: UD-Q4_K_XL; when none fits, the smallest: GSQ-RCO IQ3_XXS) - and
-    from QWEN4_IQ4_RAM_GIB (a 32 GB PC) never less than UD-IQ4_XS.  On a card under QWEN4_SMALL_VRAM_GIB: UD-IQ4_XS
-    from 32 GB of RAM (2.0.0, Riccardo's choice: the same speed on the 8 GB laptop with DFlash 2, better answers, for
-    20.5 GB to download against 15.5 and 16 GB of RAM against 11), else ISTA-DASLab's GSQ-RCO IQ3_XXS (QWEN4_SMALL):
-    measured on the 8 GB laptop with DFlash 2 against UD-IQ4_XS, the same decode (58.7 / 67.7 / 69.9 tok/s on 65 /
+    from QWEN4_IQ4_RAM_GIB (a 32 GB PC) never less than UD-IQ4_XS.  On a card under QWEN4_SMALL_VRAM_GIB, whatever the
+    RAM: ISTA-DASLab's GSQ-RCO IQ3_XXS (QWEN4_SMALL; 2.0.0, Riccardo's choice: UD-IQ4_XS on 32 GB filled the RAM and
+    Windows paged the engine out, see QWEN4_IQ4): measured on the 8 GB laptop with DFlash 2 against UD-IQ4_XS, the same decode (58.7 / 67.7 / 69.9 tok/s on 65 /
     2.2K / 5.5K-token prompts against 56.3 / 68.4 / 68.1; 87.6 on code against 84.4), prompts read 9-15% faster, 3,053
     experts in the cache against 1,780 and about 4 GB more RAM free."""
     room = ram_gib - QWEN4_RAM_HEADROOM_GIB + qwen4_cache_gib(vram_gib) - QWEN4_REF_CACHE_GIB
@@ -3297,10 +3297,10 @@ def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB)
             best = key
     iq4 = ram_gib >= QWEN4_IQ4_RAM_GIB and QWEN4_IQ4 in QWEN_UNSLOTH
     if 0 < vram_gib < QWEN4_SMALL_VRAM_GIB:
-        if iq4:
-            return QWEN4_IQ4
         if QWEN4_SMALL in QWEN_UNSLOTH:
             return QWEN4_SMALL
+        if iq4:
+            return QWEN4_IQ4
     if iq4 and QWEN_QUANTS.index(best) < QWEN_QUANTS.index(QWEN4_IQ4):
         return QWEN4_IQ4
     return best

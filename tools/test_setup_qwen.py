@@ -343,14 +343,13 @@ class Qwen4Quants(unittest.TestCase):
         self.assertEqual(asked, [[s1]])
 
     def test_recommended(self):
-        """On a card under 10 GiB, unsloth's UD-IQ4_XS from 32 GB of RAM, ISTA-DASLab's GSQ-RCO IQ3_XXS under it; on a
+        """On a card under 10 GiB ISTA-DASLab's GSQ-RCO IQ3_XXS, whatever the RAM; on a
         larger one the largest quant whose experts, less the VRAM cache beyond an 8 GB GPU's, leave
         QWEN4_RAM_HEADROOM_GIB of the RAM (never less than UD-IQ4_XS from 32 GB), else the smallest."""
         rec = mantissa.recommended_qwen_quant
-        for ram, vram in ((23.6, 8.0), (15.6, 8.0), (28.0, 8.0), (23.6, 6.0), (28.9, 7.96)):
+        for ram, vram in ((23.6, 8.0), (15.6, 8.0), (28.0, 8.0), (23.6, 6.0), (28.9, 7.96),
+                          (31.6, 8.0), (31.6, 7.96), (29.5, 8.0), (63.0, 8.0), (31.6, 6.0), (31.6, 4.0)):
             self.assertEqual(rec(ram, vram), GSQ, (ram, vram))
-        for ram, vram in ((31.6, 8.0), (31.6, 7.96), (29.5, 8.0), (63.0, 8.0), (31.6, 6.0), (31.6, 4.0)):
-            self.assertEqual(rec(ram, vram), "qwen4-35b-iq4_xs", (ram, vram))
         self.assertEqual(rec(31.6, 10.0), "qwen4-35b-q4_k_xl")   # (a larger card: the largest that fits, IQ4_XS or more)
         self.assertEqual(rec(63.0, 16.0), "qwen4-35b-q4_k_xl")
         self.assertEqual(rec(31.6, 16.0), "qwen4-35b-q4_k_xl")
@@ -360,14 +359,14 @@ class Qwen4Quants(unittest.TestCase):
 
     def test_choice(self):
         """--qwen-quant wins; --yes takes the recommended one on a first setup and the one set up before otherwise;
-        no RAM reading (an older caller): the one before, else UD-Q4_K_S; 8 GB + 32 GB recommends UD-IQ4_XS, 8 GB +
-        24 GB GSQ-RCO IQ3_XXS."""
+        no RAM reading (an older caller): the one before, else UD-Q4_K_S; 8 GB with 32 or 24 GB recommends GSQ-RCO
+        IQ3_XXS."""
         pick = mantissa.choose_qwen_quant
         yes = lambda q=None: type("A", (), {"qwen_quant": q, "yes": True})()   # noqa: E731
         before = {"installer": {"qwen_quant": "qwen4-35b-iq4_xs"}}
         self.assertEqual(pick(yes("qwen4-35b-q4_k_m"), before, 31.6), "qwen4-35b-q4_k_m")
         with patch.object(mantissa, "ask", lambda q, opts, default, y: default):
-            self.assertEqual(pick(yes(), {}, 31.6), "qwen4-35b-iq4_xs")
+            self.assertEqual(pick(yes(), {}, 31.6), GSQ)
             self.assertEqual(pick(yes(), {}, 23.6), GSQ)
             self.assertEqual(pick(yes(), {}, 31.6, 16.0), "qwen4-35b-q4_k_xl")
             self.assertEqual(pick(yes(), before, 31.6), "qwen4-35b-iq4_xs")
