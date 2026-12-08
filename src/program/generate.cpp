@@ -52,6 +52,7 @@
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/spec/draft_policy.hpp"
+#include "strata/spec/draft_switch.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dense_tc.hpp"
@@ -291,6 +292,9 @@ struct Options {
     std::string dflash2, dflash2_vocab;
     int dflash2_t = 0;
     bool dflash2_bf16 = false;   ///< --dflash2-weights bf16: the drafter's projections in the checkpoint's BF16
+    /// --draft-switch (--serve): both --mtp and --dflash2 loaded, and each round drafted by the one that has been
+    /// committing more tokens a millisecond on this text (strata/spec/draft_switch.hpp)
+    bool draft_switch = false;
     std::string draft_log;       ///< --draft-log FILE: one line per decode window (the CLI's decode)
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
@@ -441,6 +445,8 @@ void usage() {
                  "  --dflash2 DIR        draft with the DFlash 2 block drafter in DIR (config.json, model.safetensors)\n"
                  "                       instead of the MTP; its head scores --mtp DIR's draft_vocab.bin (--dflash2-vocab\n"
                  "                       FILE).  The window is the cost-aware one, at most --spec rows (--dflash2-t N fixes it)\n"
+                 "  --draft-switch       with --mtp and --dflash2: keep both drafters and let each round draft\n"
+                 "                       with the one that pays on this text (the MTP's windows: --mtp-max-t, default 3)\n"
                  "  --draft-log FILE     one line per decode window: W pos T accepted lookup | drafts | target tokens |\n"
                  "                       the drafter's chances (the CLI's decode)\n"
                  "  --dflash2-weights q8|bf16  the drafter's projections rounded to Q8_0 (default) or in the checkpoint's\n"
@@ -1339,6 +1345,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") o.mtp = next("--mtp");
         else if (a == "--dflash2") o.dflash2 = next("--dflash2");
         else if (a == "--dflash2-vocab") o.dflash2_vocab = next("--dflash2-vocab");
+        else if (a == "--draft-switch") o.draft_switch = true;
         else if (a == "--dflash2-t") o.dflash2_t = std::max(0, std::atoi(next("--dflash2-t")));
         else if (a == "--draft-log") o.draft_log = next("--draft-log");
         else if (a == "--dflash2-weights") {
@@ -1589,6 +1596,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    // --draft-switch: DFlash 2's windows go up to --spec, the MTP's are its own - 3 rows (2 drafts) unless
+    // --mtp-max-t says (the MTP drafter of Qwen's updated MTP layer, the only one the setup switches with)
+    if (o.draft_switch && o.mtp_max_t == 0) o.mtp_max_t = 3;
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -2224,7 +2234,15 @@ int main(int argc, char** argv) {
             return 2;
         }
         if (o.dflash2_vocab.empty() && !o.mtp.empty()) o.dflash2_vocab = o.mtp + "/draft_vocab.bin";
-        o.mtp.clear();
+        // --draft-switch keeps the MTP beside it (the decode loop picks one a round); otherwise it drafts alone
+        if (o.draft_switch && o.mtp.empty()) {
+            std::fprintf(stderr, "mantissa generate: --draft-switch needs --mtp DIR and --dflash2 DIR\n");
+            return 2;
+        }
+        if (!o.draft_switch) o.mtp.clear();
+    } else if (o.draft_switch) {
+        std::fprintf(stderr, "mantissa generate: --draft-switch needs --mtp DIR and --dflash2 DIR\n");
+        return 2;
     }
     strata::core::MtpDrafter mtp;
     if (!o.mtp.empty()) {
@@ -5109,6 +5127,11 @@ int main(int argc, char** argv) {
             std::vector<float> df_conf(32, 0.0f);
             std::vector<double> df_q(32, 0.0);
             int df_n = 0;
+            // --draft-switch: both drafters follow every committed token, and the one that has been committing more
+            // tokens a millisecond on this request's text drafts the next round (df_now: DFlash 2 drafted this one)
+            const bool s_both = s_mtp && s_df;
+            strata::spec::DraftSwitch dswitch;
+            bool df_now = s_df && !s_both;
             std::vector<int32_t> sbuf((size_t) S, 0);
             if (o.suffix_draft > 0) {
                 sfx.reset();
@@ -5164,7 +5187,7 @@ int main(int argc, char** argv) {
                     T = 1;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
                 }
-                if (s_df) {   // the block drafter: the cost-aware window over its drafts
+                if (df_now) {   // the block drafter: the cost-aware window over its drafts
                     policy.set_context(p);
                     policy.chain(df_conf.data(), df_n, df_q.data());
                     T = o.dflash2_t > 0 ? std::min({o.dflash2_t, S, df_n + 1}) : policy.window(df_q.data(), df_n, S);
@@ -5287,11 +5310,15 @@ int main(int argc, char** argv) {
                 // --dflash2: the kept rows join the drafter's context (the next turn goes on from them too) and its
                 // block from the new token goes out first, ahead of the verifier's commit and of the adaptive tier's
                 // host work (as in the CLI's loop); take() below waits for the block alone
+                // (--draft-switch: the block drafter's context follows every round, and it drafts the rounds it is
+                // chosen for; the MTP the others)
                 bool df_launched = false;
+                const bool df_next = s_both ? will_draft && dswitch.next() == strata::spec::DraftSwitch::kDflash2 : s_df;
+                const bool mtp_next = s_mtp && !df_next;
                 if (s_df) {
-                    if (!from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
+                    if (df_now && !from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
                     bool ok = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
-                    if (ok && will_draft) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
+                    if (ok && will_draft && df_next) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
                     if (!ok) {
                         if (adapt_thr.joinable()) adapt_thr.join();
                         std::printf("ERR %s\n", err.c_str());
@@ -5300,7 +5327,7 @@ int main(int argc, char** argv) {
                 }
                 const bool defer = will_draft && (s_mtp || s_df) && strata::core::Verifier::defer_enabled();
                 if (!ver.commit(a + 1, err, defer) ||
-                    (defer && s_mtp && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
+                    (defer && mtp_next && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
                     if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
                     std::fflush(stdout);
@@ -5350,10 +5377,14 @@ int main(int argc, char** argv) {
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
                 if (adapt_now && !adapt_on_thread) run_adapt();   // (the GPU commits and drafts meanwhile)
-                bool drafted = defer && s_mtp ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) req_spec_min_p)
-                                              : !s_mtp || eos || produced_n >= max_new ||
-                                                    mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
-                                                              (float) req_spec_min_p);
+                bool drafted = defer && mtp_next ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) req_spec_min_p)
+                                                 : !mtp_next || eos || produced_n >= max_new ||
+                                                       mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
+                                                                 (float) req_spec_min_p);
+                // --draft-switch, DFlash 2 drafting next: the MTP's own cells still take the round's kept rows (its
+                // round reads them back as context), on its stream while the block runs on the verifier's
+                if (s_both && df_next && drafted && !eos && produced_n < max_new)
+                    drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err);
                 if (s_df) {
                     df_n = df_launched ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(S - 1, 31)) : 0;
                     // the deferred commit is done before anything below reads the session (a checkpoint, the next
@@ -5383,8 +5414,15 @@ int main(int argc, char** argv) {
                 }
                 if (timed_round && !eos) {
                     const double rms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
-                    if (s_df && !from_sfx) policy.observe_cost(T, rms, ver.captures() != caps0);
-                    else policy.observe(from_sfx, T, a, sfx_match, rms);
+                    const bool cold = ver.captures() != caps0;
+                    if (df_now && !from_sfx) policy.observe_cost(T, rms, cold);
+                    // (--draft-switch: an MTP round's time is not the block drafter's window cost: its tokens only)
+                    else policy.observe(from_sfx, T, a, sfx_match, s_both && !from_sfx ? 0.0 : rms);
+                    // (every round the switch chose a drafter for: a lookup window, a capture or a thinking budget's
+                    // forced token not measured)
+                    if (s_both)
+                        dswitch.observe(df_now ? strata::spec::DraftSwitch::kDflash2 : strata::spec::DraftSwitch::kMtp,
+                                        a + 1, !from_sfx && !cold && T > 1 ? rms : 0.0, a == T - 1);
                     if (req_pcie_frac == o.pcie_frac)   // (a request that sets its own share is not measured)
                         if (const int c = pcie_auto.step(pool); c != 0) {   // (the requests after it start so too)
                             o.pcie_frac = req_pcie_frac = c > 0 ? pcie_auto.frac : 0.0;
@@ -5392,7 +5430,7 @@ int main(int argc, char** argv) {
                             ver.set_no_pcie(c < 0);
                             for (int st = 0; st < split_drive.n; ++st) split_drive.pcie_num[st] = drive.d.pcie_num;
                         }
-                    if (window_trace() && s_df)
+                    if (window_trace() && df_now)
                         std::fprintf(stderr, "WT p=%lld n=%d T=%d a=%d ms=%.2f sfx=%d |%s\n", (long long) p, df_n, T, a, rms,
                                      from_sfx ? 1 : 0, wt_line.c_str());
                 }
@@ -5440,7 +5478,17 @@ int main(int argc, char** argv) {
                 if (stop_req.load()) { finish = "cancel"; break; }
                 x = outv[(size_t) a];
                 p += a + 1;
+                df_now = df_next;
             }
+            if (s_both && dswitch.rounds(strata::spec::DraftSwitch::kMtp) + dswitch.rounds(strata::spec::DraftSwitch::kDflash2) > 0)
+                std::fprintf(stderr, "mantissa serve: draft switch: MTP %lld rounds (%.1f tokens, %.3f tok/ms), DFlash 2 %lld "
+                                     "(%.1f, %.3f tok/ms), %lld switches, drafting with %s at the end\n",
+                             (long long) dswitch.rounds(strata::spec::DraftSwitch::kMtp),
+                             dswitch.tokens(strata::spec::DraftSwitch::kMtp), dswitch.rate(strata::spec::DraftSwitch::kMtp),
+                             (long long) dswitch.rounds(strata::spec::DraftSwitch::kDflash2),
+                             dswitch.tokens(strata::spec::DraftSwitch::kDflash2),
+                             dswitch.rate(strata::spec::DraftSwitch::kDflash2), (long long) dswitch.switches(),
+                             dswitch.best() == strata::spec::DraftSwitch::kDflash2 ? "DFlash 2" : "the MTP");
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
@@ -6054,6 +6102,10 @@ int main(int argc, char** argv) {
         }
         const bool use_mtp = !o.mtp.empty();
         const bool use_df = dflash2.on();
+        // --draft-switch: both drafters follow every committed token; df_now: DFlash 2 drafted this round's window
+        const bool use_both = use_mtp && use_df;
+        strata::spec::DraftSwitch dswitch;
+        bool df_now = use_df && !use_both;
         if (use_df) {
             ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets);
             // the prompt's latest 768 tokens that the draft vocabulary lacks join the drafter's head
@@ -6259,7 +6311,7 @@ int main(int argc, char** argv) {
                 T = 1;
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
             }
-            if (use_df) {   // the cost-aware window over the block's drafts (or a fixed one)
+            if (df_now) {   // the cost-aware window over the block's drafts (or a fixed one)
                 policy.set_context(p);
                 policy.chain(df_conf.data(), df_n, df_q.data());
                 T = o.dflash2_t > 0 ? std::min({o.dflash2_t, o.spec, df_n + 1}) : policy.window(df_q.data(), df_n, o.spec);
@@ -6346,12 +6398,14 @@ int main(int argc, char** argv) {
             // of the verifier's commit (which it does not read) and of the adaptive tier's host work: take() below
             // waits for the block alone (Basalt orders them so; the tier's ~3.5 ms a round ran before the block)
             bool df_launched = false;
+            const bool df_next = use_both ? will_draft && dswitch.next() == strata::spec::DraftSwitch::kDflash2 : use_df;
+            const bool mtp_next = use_mtp && !df_next;
             if (use_df) {
                 const Clock::time_point td = Clock::now();
                 if (df_prof) cudaEventRecord(df_ev[0], ver.stream());
                 bool ok = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
                 if (df_prof) cudaEventRecord(df_ev[1], ver.stream());
-                if (ok && will_draft) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
+                if (ok && will_draft && df_next) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
                 if (df_prof) cudaEventRecord(df_ev[2], ver.stream());
                 df_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
                 if (!ok) {
@@ -6361,7 +6415,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (!ver.commit(a + 1, err, defer) ||
-                (defer && use_mtp && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
+                (defer && mtp_next && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
                 return 1;
@@ -6400,12 +6454,15 @@ int main(int argc, char** argv) {
             }
             const unsigned long long fr2 = fault_trace_on() ? fault_count() : 0;
             if (adapt_now && !adapt_on_thread) adapt_ok = adapt();   // (the GPU commits and drafts meanwhile)
-            bool drafted = defer && use_mtp ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) o.spec_min_p)
-                                 : !use_mtp || (int64_t) produced.size() >= o.max_new ||
+            bool drafted = defer && mtp_next ? mtp.draft_collect(drafts.data(), err, dprob.data(), (float) o.spec_min_p)
+                                 : !mtp_next || (int64_t) produced.size() >= o.max_new ||
                                        mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
                                                  (float) o.spec_min_p);
+            // (--draft-switch, DFlash 2 drafting next: the MTP's cells still take the kept rows, as in the server's loop)
+            if (use_both && df_next && drafted && (int64_t) produced.size() < o.max_new)
+                drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err);
             if (use_df) {   // the kept rows join the block drafter's context, then one block from the new token
-                if (!from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
+                if (df_now && !from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
                 const Clock::time_point td = Clock::now();
                 df_n = df_launched ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(o.spec - 1, 31)) : 0;
                 df_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
@@ -6433,14 +6490,19 @@ int main(int argc, char** argv) {
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
-            if (timed_round && use_df && !from_sfx) policy.observe_cost(T, round_ms, ver.captures() != caps0);
-            else if (timed_round) policy.observe(from_sfx, T, a, sfx_match, round_ms);
+            const bool cold = ver.captures() != caps0;
+            if (timed_round && df_now && !from_sfx) policy.observe_cost(T, round_ms, cold);
+            else if (timed_round) policy.observe(from_sfx, T, a, sfx_match, use_both && !from_sfx ? 0.0 : round_ms);
+            if (timed_round && use_both)
+                dswitch.observe(df_now ? strata::spec::DraftSwitch::kDflash2 : strata::spec::DraftSwitch::kMtp, a + 1,
+                                !from_sfx && !cold && T > 1 ? round_ms : 0.0, a == T - 1);
+            df_now = df_next;
             if (timed_round)
                 if (const int c = pcie_auto.step(pool); c != 0) {   // (the next windows are captured again)
                     drive.d.pcie_num = c > 0 ? std::max(1, std::min(256, (int) (pcie_auto.frac * 256.0 + 0.5))) : 0;
                     ver.set_no_pcie(c < 0);
                 }
-            if (window_trace() && use_df)
+            if (window_trace() && use_df && !use_both)
                 std::fprintf(stderr, "WT p=%lld n=%d T=%d a=%d ms=%.2f sfx=%d |%s\n", (long long) p, df_n, T, a, round_ms,
                              from_sfx ? 1 : 0, wt_line.c_str());
             if (rounds % 64 == 0)
@@ -6511,6 +6573,15 @@ int main(int argc, char** argv) {
                             "dflash2 gpu", df_gpu_ms[0] / (double) df_prof_n, df_gpu_ms[1] / (double) df_prof_n,
                             df_gpu_ms[2] / (double) df_prof_n, (long long) df_prof_n);
         }
+        if (use_both && rounds > 0)
+            std::printf("%-24s MTP %lld rounds (%.2f tokens, %.4f tok/ms), DFlash 2 %lld rounds (%.2f, %.4f tok/ms), "
+                        "%lld switches, %s at the end\n", "draft switch",
+                        (long long) dswitch.rounds(strata::spec::DraftSwitch::kMtp),
+                        dswitch.tokens(strata::spec::DraftSwitch::kMtp), dswitch.rate(strata::spec::DraftSwitch::kMtp),
+                        (long long) dswitch.rounds(strata::spec::DraftSwitch::kDflash2),
+                        dswitch.tokens(strata::spec::DraftSwitch::kDflash2),
+                        dswitch.rate(strata::spec::DraftSwitch::kDflash2), (long long) dswitch.switches(),
+                        dswitch.best() == strata::spec::DraftSwitch::kDflash2 ? "DFlash 2" : "the MTP");
         if (use_mtp && rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds), MTP prompt %.1f ms, %.0f MiB of VRAM\n", "mtp",
                         mtp.ms_draft / (double) mtp.rounds, (long long) mtp.rounds, mtp.ms_prefill,

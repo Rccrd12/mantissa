@@ -847,6 +847,57 @@ class Quants(Served):
         self.assertEqual((M.flag(none["args"], "--mtp-max-t"), M.settings_of(none)["draft"]), ("1", "none"))
         self.assertEqual(M.turbo_patch(cfg), {})                 # (Turbo leaves DFlash 2 as it is)
 
+    def test_the_windows_follow_the_drafter(self):
+        """2.0.1: Drafting to and from DFlash 2 sets the windows - its 8, the MTP drafter's 2, or 3 when the drafter
+        was built from Qwen's updated MTP layer (its record in <pack>/mtp); the file it was built from counts as used."""
+        cfg = json.loads(self.cfg.read_text())
+        cfg["args"] = M.set_flag(cfg["args"], "--spec", 8)
+        self.assertEqual(M.flag(M.apply(cfg, {"draft": "mtp"})["args"], "--spec"), "2")
+        self.assertEqual(M.flag(M.apply(cfg, {"draft": "none"})["args"], "--spec"), "2")
+        head = self.models / "Qwen4-35B-A3B-MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
+        head.parent.mkdir(parents=True)
+        head.write_bytes(b"m" * 3000)
+        mtp = Path(M.flag(cfg["args"], "--mtp"))
+        (mtp / "source.json").write_text(json.dumps({"file": head.name, "path": str(head), "layer": "2026-12-07"}))
+        off = M.apply(cfg, {"draft": "mtp"})
+        self.assertEqual(M.flag(off["args"], "--spec"), "3")
+        self.assertEqual(M.flag(M.apply(off, {"draft": "dflash2"})["args"], "--spec"), "8")
+        hand = M.set_flag(off["args"], "--spec", 4)              # (a hand-set window stays while the drafter does)
+        self.assertEqual(M.flag(M.apply({**off, "args": hand}, {"context": 32768})["args"], "--spec"), "4")
+        self.assertIn(head.resolve(), M.runs_from(off))
+        self.assertNotIn(str(head.parent), [i["path"] for i in M.leftovers(self.d)["items"]])
+
+    def test_auto_drafting_keeps_both_drafters(self):
+        """Drafting Auto (both drafters loaded, the engine's --draft-switch): offered only with DFlash 2 and the MTP on
+        this PC; DFlash 2's 8 rows, the MTP's rounds at its own window; the other choices take the switch away."""
+        cfg = json.loads(self.cfg.read_text())
+        self.assertIn("auto", M.choices(cfg)["draft"])
+        mtp = Path(M.flag(cfg["args"], "--mtp"))
+        (mtp / "source.json").write_text(json.dumps({"file": "mtp.gguf", "layer": "2026-12-07"}))
+        auto = M.apply(M.apply(cfg, {"draft": "mtp"}), {"draft": "auto"})
+        a = auto["args"]
+        self.assertEqual(M.settings_of(auto)["draft"], "auto")
+        self.assertIn(M.DRAFT_SWITCH, a)
+        self.assertEqual((M.flag(a, "--spec"), M.flag(a, "--mtp-max-t")), ("8", "3"))
+        self.assertTrue(M.flag(a, "--dflash2") and M.flag(a, "--mtp"))
+        self.assertNotIn("dflash2_off", auto)
+        df = M.apply(auto, {"draft": "dflash2"})
+        self.assertNotIn(M.DRAFT_SWITCH, df["args"])
+        self.assertEqual((M.flag(df["args"], "--spec"), M.flag(df["args"], "--mtp-max-t")), ("8", None))
+        self.assertEqual(M.settings_of(df)["draft"], "dflash2")
+        back = M.apply(auto, {"draft": "mtp"})
+        self.assertNotIn(M.DRAFT_SWITCH, back["args"])
+        self.assertEqual((M.flag(back["args"], "--spec"), M.flag(back["args"], "--dflash2")), ("3", None))
+        self.assertTrue(back["dflash2_off"])
+        self.assertEqual(M.settings_of(M.apply(back, {"draft": "auto"}))["draft"], "auto")
+        self.assertEqual(M.flag(M.apply(auto, {"draft": "none"})["args"], "--mtp-max-t"), "1")
+        self.assertEqual(M.turbo_patch(auto), {})                 # (Turbo leaves Auto as it is)
+        cfg.pop("dflash2_off", None)
+        cfg["args"] = [x for x in M.drop_flag(M.drop_flag(cfg["args"], "--dflash2"), "--dflash2-vocab")]
+        self.assertNotIn("auto", M.choices(cfg)["draft"])
+        with self.assertRaisesRegex(ValueError, "DFlash 2"):
+            M.apply(cfg, {"draft": "auto"})
+
 
 if __name__ == "__main__":
     unittest.main()
