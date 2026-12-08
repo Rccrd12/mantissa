@@ -81,7 +81,7 @@ __device__ __forceinline__ float vec_dot_q2_0_q8_1(const void* __restrict__ vbq,
 }
 
 __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
-                                                      const int& kbx, const int& iqs) {
+                                                      const int& kbx, const int& iqs, const uint64_t* gtab = iq2xxs_grid) {
     const block_iq2_xxs* bq2 = (const block_iq2_xxs*) vbq + kbx;
     const int q2 = get_int_b2(bq2->qs, iqs);
     const uint8_t* aux8 = (const uint8_t*) &q2;
@@ -89,7 +89,7 @@ __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(const void* __restrict__ v
     int sumi = 0;
 #pragma unroll
     for (int k0 = 0; k0 < 8; k0 += 2) {
-        const uint2 grid_pos = ((const uint2*) iq2xxs_grid)[aux8[k0 / 2]];
+        const uint2 grid_pos = ((const uint2*) gtab)[aux8[k0 / 2]];
         const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
         const int grid0 = __vsub4(grid_pos.x ^ signs0, signs0);
@@ -107,7 +107,7 @@ __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(const void* __restrict__ v
 }
 
 __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
-                                                     const int& kbx, const int& iqs) {
+                                                     const int& kbx, const int& iqs, const uint64_t* gtab = iq2xs_grid) {
     const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
     const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
     const uint16_t* q2 = (const uint16_t*) &q2_packed;
@@ -116,7 +116,7 @@ __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(const void* __restrict__ vb
     int sumi0 = 0, sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const uint2 grid_pos = ((const uint2*) iq2xs_grid)[q2[l0 / 2] & 0x1FF];
+        const uint2 grid_pos = ((const uint2*) gtab)[q2[l0 / 2] & 0x1FF];
         const uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
@@ -138,7 +138,7 @@ __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(const void* __restrict__ vb
 }
 
 __device__ __forceinline__ float vec_dot_iq2_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
-                                                    const int& kbx, const int& iqs) {
+                                                    const int& kbx, const int& iqs, const uint64_t* gtab = iq2s_grid) {
     const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
     const int qs_packed = get_int_b2(bq2->qs, iqs / 2);
     const uint8_t* qs = (const uint8_t*) &qs_packed;
@@ -150,7 +150,7 @@ __device__ __forceinline__ float vec_dot_iq2_s_q8_1(const void* __restrict__ vbq
     int sumi0 = 0, sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int* grid_pos = (const int*) (iq2s_grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
+        const int* grid_pos = (const int*) (gtab + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
         const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
         const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
         const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
@@ -197,7 +197,7 @@ __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(const void* __restrict__ v
 }
 
 __device__ __forceinline__ float vec_dot_iq3_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
-                                                    const int& kbx, const int& iqs) {
+                                                    const int& kbx, const int& iqs, const uint32_t* gtab = iq3s_grid) {
     const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
     const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
     const uint8_t* qs = (const uint8_t*) &qs_packed;
@@ -207,8 +207,8 @@ __device__ __forceinline__ float vec_dot_iq3_s_q8_1(const void* __restrict__ vbq
     int sumi = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int2 grid_pos = make_int2(iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
-                                        iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+        const int2 grid_pos = make_int2(gtab[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
+                                        gtab[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
         const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
         const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
@@ -431,6 +431,25 @@ template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_0_q8_1(v, y, kbx, iqs); } };
 #include "iq_kquant.cuh"   // Fmt<10> .. Fmt<14>, the K-quants (Q2_K .. Q6_K) for native_expert_grouped
 
+// Fmt<TY>::dot, with the format's grid read from `grid` (a block's shared-memory copy, `stage_grid`) where one is
+// given: the same table values, so the same bits.  MANTISSA_GRID_SMEM=1 (screening): IQ2_XXS, IQ2_XS, IQ2_S and
+// IQ3_S too, whose random 4-8 byte lookups into the global table each fetched a whole 32-byte sector.
+template<int TY>
+__device__ __forceinline__ float fdot(const void* v, const block_q8_1* y, int kbx, int iqs, const uint32_t* grid) {
+    if constexpr (TY == 21) {
+        return grid ? vec_dot_iq3_s_q8_1(v, y, kbx, iqs, grid) : Fmt<21>::dot(v, y, kbx, iqs);
+    } else if constexpr (TY == 16) {
+        return grid ? vec_dot_iq2_xxs_q8_1(v, y, kbx, iqs, (const uint64_t*) grid) : Fmt<16>::dot(v, y, kbx, iqs);
+    } else if constexpr (TY == 17) {
+        return grid ? vec_dot_iq2_xs_q8_1(v, y, kbx, iqs, (const uint64_t*) grid) : Fmt<17>::dot(v, y, kbx, iqs);
+    } else if constexpr (TY == 22) {
+        return grid ? vec_dot_iq2_s_q8_1(v, y, kbx, iqs, (const uint64_t*) grid) : Fmt<22>::dot(v, y, kbx, iqs);
+    } else {
+        (void) grid;
+        return Fmt<TY>::dot(v, y, kbx, iqs);
+    }
+}
+
 // ---------------------------------------------------------------- decode once, apply per token (after Basalt, MIT)
 // A format with a Split has its dot cut in two: `load` (the weight side of one call: the grid lookups, the signs, the
 // scale) and `apply` (the activation side: the dp4a chain and the same integer and float steps as Fmt<TY>::dot).
@@ -517,15 +536,23 @@ template<> struct Split<20> {   // IQ4_NL
     }
 };
 
-// The IQ3_XXS grid (256 words) in a block's shared memory: every thread of the block calls it before any returns.
-template<int TY> inline constexpr bool kStageGrid = TY == 18;
+// The format's grid in a block's shared memory: every thread of the block calls it before any returns.  IQ3_XXS
+// always (256 words); with MANTISSA_GRID_SMEM=1 (bit 2 of the kernels' `wide`) also IQ3_S (512 words), IQ2_XXS
+// (512), IQ2_XS (1024) and IQ2_S (2048).
+template<int TY> inline constexpr bool kStageGrid = TY == 18 || TY == 21 || TY == 16 || TY == 17 || TY == 22;
+template<int TY> inline constexpr int kGridWords =
+    TY == 18 ? 256 : TY == 21 ? 512 : TY == 16 ? 512 : TY == 17 ? 1024 : TY == 22 ? 2048 : 1;
 template<int TY>
-__device__ __forceinline__ const uint32_t* stage_grid(uint32_t* buf) {
+__device__ __forceinline__ const uint32_t* stage_grid(uint32_t* buf, int wide) {
     if constexpr (kStageGrid<TY>) {
-        for (int i = threadIdx.x; i < 256; i += blockDim.x) buf[i] = iq3xxs_grid[i];
+        if (TY != 18 && !(wide & 2)) return nullptr;   // (uniform: every thread of the block takes the same way)
+        const uint32_t* src = TY == 18 ? iq3xxs_grid : TY == 21 ? iq3s_grid
+                            : (const uint32_t*) (TY == 16 ? iq2xxs_grid : TY == 17 ? iq2xs_grid : iq2s_grid);
+        for (int i = threadIdx.x; i < kGridWords<TY>; i += blockDim.x) buf[i] = src[i];
         __syncthreads();
         return buf;
     } else {
+        (void) buf; (void) wide;
         return nullptr;
     }
 }
@@ -538,12 +565,13 @@ __device__ __forceinline__ float warp_sum(float v) {
 
 // One row against one q8_1 activation, the whole warp: call k = (block, part) is lane-strided.
 template<int TY>
-__device__ __forceinline__ float row_dot(const uint8_t* row, const block_q8_1* x, int nb, int lane) {
+__device__ __forceinline__ float row_dot(const uint8_t* row, const block_q8_1* x, int nb, int lane,
+                                        const uint32_t* grid = nullptr) {
     using F = Fmt<TY>;
     float s = 0.0f;
     for (int k = lane; k < nb * F::ipb; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        s += F::dot(row, x + kbx * (F::qk / 32), kbx, iqs);
+        s += fdot<TY>(row, x + kbx * (F::qk / 32), kbx, iqs, grid);
     }
     return warp_sum(s);
 }
@@ -570,7 +598,7 @@ __device__ __forceinline__ void row_dot_multi(const uint8_t* row, const block_q8
             for (int c = 0; c < NC; ++c) s[c] += Split<TY>::apply(w, base + (size_t) c * (size_t) xb, iqs);
         } else {
 #pragma unroll
-            for (int c = 0; c < NC; ++c) s[c] += F::dot(row, base + (size_t) c * (size_t) xb, kbx, iqs);
+            for (int c = 0; c < NC; ++c) s[c] += fdot<TY>(row, base + (size_t) c * (size_t) xb, kbx, iqs, grid);
         }
     }
 #pragma unroll
@@ -593,7 +621,7 @@ __device__ __forceinline__ void row_dot_gather(const uint8_t* row, const block_q
             for (int c = 0; c < NC; ++c) s[c] += Split<TY>::apply(w, xs[c] + off, iqs);
         } else {
 #pragma unroll
-            for (int c = 0; c < NC; ++c) s[c] += F::dot(row, xs[c] + off, kbx, iqs);
+            for (int c = 0; c < NC; ++c) s[c] += fdot<TY>(row, xs[c] + off, kbx, iqs, grid);
         }
     }
 #pragma unroll
@@ -698,8 +726,8 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
     STRATA_PDL_ENTRY();
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
-    __shared__ uint32_t grid_buf[kStageGrid<TG> ? 256 : 1];
-    const uint32_t* grid = wide ? stage_grid<TG>(grid_buf) : nullptr;   // (before any thread of the block returns)
+    __shared__ __align__(8) uint32_t grid_buf[kGridWords<TG>];
+    const uint32_t* grid = wide ? stage_grid<TG>(grid_buf, wide) : nullptr;   // (before any thread of the block returns)
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * GU_ROWS + warp;             // 0 .. 2*n_ff
     if (row >= 2 * L.n_ff) return;
@@ -715,7 +743,7 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
         if (e + 3 == e1) e = hit_rows<TG, 3>(wr, xq, xb, nb, lane, ent_tok, e, e1, wide, dst, L.n_ff, r, grid);
         e = hit_rows<TG, 2>(wr, xq, xb, nb, lane, ent_tok, e, e1, wide, dst, L.n_ff, r, grid);
         for (; e < e1; ++e) {
-            const float s = row_dot<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane);
+            const float s = row_dot<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane, grid);
             if (lane == 0) dst[(size_t) e * L.n_ff + r] = s;
         }
     }
@@ -733,8 +761,8 @@ __global__ void __launch_bounds__(256) native_gu_half_kernel(const unsigned long
     STRATA_PDL_ENTRY();
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
-    __shared__ uint32_t grid_buf[kStageGrid<TG> ? 256 : 1];
-    const uint32_t* grid = wide ? stage_grid<TG>(grid_buf) : nullptr;
+    __shared__ __align__(8) uint32_t grid_buf[kGridWords<TG>];
+    const uint32_t* grid = wide ? stage_grid<TG>(grid_buf, wide) : nullptr;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * GU_ROWS + warp;              // 0 .. n_ff
     if (r >= L.n_ff) return;
@@ -747,7 +775,7 @@ __global__ void __launch_bounds__(256) native_gu_half_kernel(const unsigned long
         if (e + 3 == e1) e = hit_rows<TG, 3>(wr, xq, xb, nb, lane, ent_tok, e, e1, wide, dst, L.n_ff, r, grid);
         e = hit_rows<TG, 2>(wr, xq, xb, nb, lane, ent_tok, e, e1, wide, dst, L.n_ff, r, grid);
         for (; e < e1; ++e) {
-            const float s = row_dot<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane);
+            const float s = row_dot<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane, grid);
             if (lane == 0) dst[(size_t) e * L.n_ff + r] = s;
         }
     }
@@ -821,7 +849,7 @@ __device__ __forceinline__ void row_dot_h16(const uint8_t* row, const block_q8_1
     } else {
         (void) grid;
 #pragma unroll
-        for (int c = 0; c < NC; ++c) s[c] = __fadd_rn(0.0f, F::dot(row, base + (size_t) c * (size_t) xb, kbx, iqs));
+        for (int c = 0; c < NC; ++c) s[c] = __fadd_rn(0.0f, fdot<TY>(row, base + (size_t) c * (size_t) xb, kbx, iqs, grid));
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
@@ -856,8 +884,8 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
     STRATA_PDL_ENTRY();
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
-    __shared__ uint32_t grid_buf[kStageGrid<TD> ? 256 : 1];
-    const uint32_t* grid = wide ? stage_grid<TD>(grid_buf) : nullptr;
+    __shared__ __align__(8) uint32_t grid_buf[kGridWords<TD>];
+    const uint32_t* grid = wide ? stage_grid<TD>(grid_buf, wide) : nullptr;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (h16) {   // 16 rows a block, two a warp (the caller checked the row is 16 calls)
         const int r = blockIdx.x * 16 + warp * 2 + (lane >> 4), t = lane & 15;
@@ -893,7 +921,7 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
             e = down_rows<TD, 2>(wr, hq, hb, nb, lane, ent_dst, e, e1, out, L.n_embd, r, grid);
         }
         for (; e < e1; ++e) {
-            const float s = row_dot<TD>(wr, hq + (size_t) e * hb, nb, lane);
+            const float s = row_dot<TD>(wr, hq + (size_t) e * hb, nb, lane, grid);
             if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s;
         }
     }
@@ -1510,6 +1538,12 @@ static int hit_grid_rows() {
     return n;
 }
 
+// MANTISSA_GRID_SMEM=1: the IQ2 and IQ3_S grids in shared memory too (screening, off by default)
+static bool grid_smem() {
+    static const bool on = [] { const char* e = std::getenv("MANTISSA_GRID_SMEM"); return e && e[0] == '1'; }();
+    return on;
+}
+
 // MANTISSA_EXPERT_FUSE=0: swiglu and the q8_1 quantize as two kernels over every possible entry again (A/B runs)
 static bool expert_fuse() {
     static const bool on = [] { const char* e = std::getenv("MANTISSA_EXPERT_FUSE"); return !(e && e[0] == '0'); }();
@@ -1559,7 +1593,7 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     if (cap_groups <= 0 || cap_entries <= 0) return true;
     cudaStream_t s = (cudaStream_t) stream;
-    const int wide = hit_multi() ? 1 : 0;
+    const int wide = hit_multi() ? (grid_smem() ? 3 : 1) : 0;   // bit 2: MANTISSA_GRID_SMEM
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
     float* gate = (float*) scratch;
     float* up = (float*) ((uint8_t*) scratch + fa);
