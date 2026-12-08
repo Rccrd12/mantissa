@@ -480,6 +480,34 @@ PYEOF
   say '```'
 fi
 
+# another Qwen4-35B-A3B quant (QWEN_QUANT, a --qwen-quant key) set up the way a user's is, in the A/B workflow's head
+# checkout moved to this commit, then the standard bench (./mantissa.sh --bench): does the engine take its tensor types
+if want qwen; then
+  say ""
+  say "### Qwen4-35B-A3B $QWEN_QUANT"
+  say ""
+  say '```'
+  QA=$HOME/mantissa-ab/head
+  QM=$HOME/mantissa-models
+  find "$HOME/gpu-out" -mindepth 1 -maxdepth 1 -type d ! -name "$(basename "$OUT")" -exec sh -c 'rm -rf "$1"/real/dump "$1"/tiny "$1"/quants "$1"/trace' _ {} \; 2>/dev/null
+  df -h "$HOME" | tail -1 >> "$S"
+  git -C "$QA" fetch -q origin claude/project-thread-hp0fp7 && git -C "$QA" checkout -q --force FETCH_HEAD && say "checkout $(git -C "$QA" log --oneline -1 | cut -c1-80)"
+  t0=$(date +%s)
+  ( cd "$QA" && timeout 7200 ./mantissa.sh --setup --yes --plain --download-model --no-start --no-vision --drafting on \
+      --qwen-quant "$QWEN_QUANT" --models-dir "$QM" ) > "$OUT/qwen-setup.txt" 2>&1
+  say "setup: exit $? in $(( $(date +%s) - t0 )) s"
+  grep -E '\[ok\]|\[!!\]|FAIL|rror|GiB|GB' "$OUT/qwen-setup.txt" | tail -25 | cut -c1-200 >> "$S"
+  CF=$(ls -t "$QA"/mantissa-qwen4-35b*.json 2>/dev/null | head -1)
+  if [ -n "$CF" ]; then
+    say "config: $CF"
+    ( cd "$QA" && timeout 1800 ./mantissa.sh --bench --config "$CF" ) > "$OUT/qwen-bench.txt" 2>&1
+    say "bench: exit $?"
+    tail -30 "$OUT/qwen-bench.txt" | cut -c1-200 >> "$S"
+  fi
+  df -h "$HOME" | tail -1 >> "$S"
+  say '```'
+fi
+
 # 7. ref/gemma4.py on the real model over the same tokens: every layer against the engine's, and both sets of logits
 #    against llama.cpp's (which of the three is off)
 if want ref3 && [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then

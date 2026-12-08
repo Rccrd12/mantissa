@@ -113,7 +113,7 @@ QWEN4_GSQ = "qwen4-35b-gsq-iq3_xxs"
 QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
                 "qwen4-35b-iq3_xxs": "UD-IQ3_XXS", "qwen4-35b-iq3_s": "UD-IQ3_S", "qwen4-35b-q3_k_xl": "UD-Q3_K_XL",
                 "qwen4-35b-iq4_xs": "UD-IQ4_XS", "qwen4-35b-iq4_nl": "UD-IQ4_NL", QWEN4: "UD-Q4_K_S",
-                "qwen4-35b-q4_k_m": "UD-Q4_K_M", "qwen4-35b-q4_k_xl": "UD-Q4_K_XL"}
+                "qwen4-35b-q4_k_m": "UD-Q4_K_M", "qwen4-35b-q4_k_xl": "UD-Q4_K_XL", "qwen4-35b-q5_k_m": "UD-Q5_K_M"}
 # who made each quant's files (unsloth unless named here)
 QWEN4_MAKERS = {QWEN4_GSQ: "ISTA-DASLab"}
 # the other files the setup offers, as shown after the model's name
