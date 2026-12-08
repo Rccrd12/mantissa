@@ -92,5 +92,96 @@ class PackGuardTests(unittest.TestCase):
             self.assertTrue(built)                       # changed: built again
             self.assertIsNone(mantissa.pack_stale(self.pack, self.shards))   # and recorded anew
 
+
+class MtpLayerTests(unittest.TestCase):
+    """2.0.1: the MTP drafter built from Qwen's updated MTP layer (a file of its own) - the drafter alone built again on
+    a ready pack, a 2.0.0 pack's record taken for the pack's own, and shard 1's layer when the file cannot be read."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = Path(self.tmp.name)
+        self.shards = [self.d / f"Qwen4-35B-A3B-test-0000{i}-of-00002.gguf" for i in (1, 2)]
+        for s in self.shards:
+            s.write_bytes(b"GGUF" + bytes(1024))
+        self.head = self.d / "MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
+        self.head.parent.mkdir()
+        self.head.write_bytes(b"GGUF" + bytes(64))
+        self.pack = self.d / "pack"
+        for f in mantissa.PACK_FILES + ("mtp/dense.txt", "mtp/experts.bin", "mtp/draft_vocab.bin"):
+            (self.pack / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.pack / f).write_text("")
+        mantissa.stamp_pack(self.pack, self.shards)
+        self.calls = []
+        self.fail_head = False
+
+    def fake_run(self, cmd, **kw):
+        cmd = [str(c) for c in cmd]
+        self.calls.append(cmd)
+        if cmd[1].endswith("mtp_from_gguf.py") and self.fail_head and cmd[cmd.index("--gguf") + 1] == str(self.head):
+            return SimpleNamespace(returncode=1)
+        return SimpleNamespace(returncode=0)
+
+    def step(self, src=None, layer=None):
+        a = SimpleNamespace(repack=False)
+        with patch.object(mantissa, "run", side_effect=self.fake_run), patch.object(mantissa, "say"), \
+                patch.object(mantissa, "ok"), patch.object(mantissa, "warn"), patch.object(mantissa, "step"):
+            return mantissa.qwen_pack_step(a, self.d, self.shards, self.d, src, mantissa.QWEN4, layer)
+
+    def tools_run(self):
+        return [Path(c[1]).name for c in self.calls]
+
+    def test_a_200_pack_builds_only_the_drafter_from_the_new_layer(self):
+        rec = mantissa.read_json(self.pack / mantissa.PACK_SOURCES)
+        rec["tools"] = mantissa.QWEN_PACK_TOOLS_200[0]
+        (self.pack / mantissa.PACK_SOURCES).write_text(mantissa.json.dumps(rec))
+        with patch.object(mantissa.S, "source_hash", side_effect=lambda parts: mantissa.QWEN_PACK_TOOLS_200[1]
+                          if tuple(parts) == mantissa.QWEN_PACK_TOOLS else "mtp-tools"):
+            self.step(self.head, "2026-12-07")
+            self.assertEqual(self.tools_run(), ["mtp_from_gguf.py"])        # (not iq_pack.py: the pack stays)
+            self.assertEqual(self.calls[0][self.calls[0].index("--gguf") + 1], str(self.head))
+            rec = mantissa.Q.mtp_source(self.pack / "mtp")
+            self.assertEqual((rec["file"], rec["layer"], rec["tools"]), (self.head.name, "2026-12-07", "mtp-tools"))
+            self.assertEqual(mantissa.Q.qwen4_mtp_spec(self.pack / "mtp"), mantissa.Q.QWEN4_MTP_SPEC)
+            self.assertEqual(mantissa.read_json(self.pack / mantissa.PACK_SOURCES)["tools"],
+                             mantissa.QWEN_PACK_TOOLS_200[1])                 # (the record now the pack's own)
+            self.calls.clear()
+            self.step(self.head, "2026-12-07")
+            self.assertEqual(self.calls, [])                                   # built: kept
+            self.step(None, None)                                              # (the layer not downloaded this time)
+            self.assertEqual(self.tools_run(), ["mtp_from_gguf.py"])
+            self.assertEqual(mantissa.Q.qwen4_mtp_spec(self.pack / "mtp"), mantissa.Q.QWEN4_MTP_SPEC_BEFORE)
+
+    def test_a_200_record_with_other_pack_tools_builds_the_pack(self):
+        rec = mantissa.read_json(self.pack / mantissa.PACK_SOURCES)
+        rec["tools"] = mantissa.QWEN_PACK_TOOLS_200[0]
+        (self.pack / mantissa.PACK_SOURCES).write_text(mantissa.json.dumps(rec))
+        with patch.object(mantissa.S, "source_hash", return_value="changed"):
+            self.step(self.head, "2026-12-07")
+        self.assertIn("iq_pack.py", self.tools_run())
+
+    def test_a_drafter_from_before_the_record_is_kept_without_the_new_layer(self):
+        rec = mantissa.read_json(self.pack / mantissa.PACK_SOURCES)
+        rec["tools"] = mantissa.S.source_hash(mantissa.QWEN_PACK_TOOLS)
+        (self.pack / mantissa.PACK_SOURCES).write_text(mantissa.json.dumps(rec))
+        self.step(None, None)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(mantissa.Q.qwen4_mtp_spec(self.pack / "mtp"), mantissa.Q.QWEN4_MTP_SPEC_BEFORE)
+
+    def test_an_unreadable_layer_falls_back_to_shard_1_once(self):
+        rec = mantissa.read_json(self.pack / mantissa.PACK_SOURCES)
+        rec["tools"] = mantissa.S.source_hash(mantissa.QWEN_PACK_TOOLS)
+        (self.pack / mantissa.PACK_SOURCES).write_text(mantissa.json.dumps(rec))
+        self.fail_head = True
+        self.step(self.head, "2026-12-07")
+        self.assertEqual([c[c.index("--gguf") + 1] for c in self.calls], [str(self.head), str(self.shards[0])])
+        rec = mantissa.Q.mtp_source(self.pack / "mtp")
+        self.assertEqual((rec["file"], rec["layer"]), (self.shards[0].name, None))
+        self.assertEqual(mantissa.Q.qwen4_mtp_spec(self.pack / "mtp"), mantissa.Q.QWEN4_MTP_SPEC_BEFORE)
+        self.calls.clear()
+        self.step(self.head, "2026-12-07")
+        self.assertEqual(self.calls, [])                 # (the same file is not tried again)
+
+
 if __name__ == "__main__":
     unittest.main()

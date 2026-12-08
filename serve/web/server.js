@@ -110,6 +110,25 @@ export function speculationView(m, now = Date.now() / 1000) {
           short: `${fmt(pct, 0)}%`, detail: offered != null && offered > 0 ? `${fmt(acc)} of ${fmt(offered)} drafted` : ""};
 }
 
+// Settings' About: the drafters the engine runs with, in words (engine.speculation: MTP, DFlash 2, Lookup; empty: off).
+// The engine's INFO mtp= says only that the MTP block is loaded - which it is with DFlash 2 drafting and with Drafting off.
+const SPEC_WHAT = {"MTP": "the model's draft block proposes the next tokens", "DFlash 2": "a block drafter proposes up to 8 tokens at once",
+                   "Lookup": "repeats from the prompt are proposed"};
+export function speculationText(eng = {}) {
+  const modes = Array.isArray(eng.speculation) ? eng.speculation : null;
+  if (modes == null) return eng.mtp == null ? null : +eng.mtp ? "MTP" : "off";    // (a server that does not say)
+  if (!modes.length) return eng.mtp == null ? null : "off";    // (an engine with no MTP block to say about, as Inkling's: no row)
+  const what = modes.includes("MTP") && modes.includes("DFlash 2")
+    ? ["the MTP block and DFlash 2 take turns, each where it drafts faster", ...modes.filter((x) => x === "Lookup").map((x) => SPEC_WHAT[x])]
+    : modes.map((x) => SPEC_WHAT[x] || x);
+  return `${modes.join(" + ")}: ${what.join("; ")}, the full model checks them`;
+}
+// the Monitor's GPU map: the drafter's name on its part of the bar ("" when none drafts: its block may still be loaded)
+export function gpuDrafter(eng = {}) {
+  if (!Array.isArray(eng.speculation)) return +eng.mtp ? "MTP" : "";
+  return eng.speculation.filter((x) => x !== "Lookup").join(" + ");
+}
+
 // "Where the experts live": the experts in VRAM, in RAM and on the SSD only, each with its bytes (the engine's
 // vram_gb / ram_gb / disk_gb; a count alone when an engine reports no bytes)
 export function tierShares(n, eng = {}) {
@@ -345,6 +364,7 @@ export function sharedDefaults(s) {
   for (const k of PENALTIES) if (s[k] !== "" && s[k] != null && Number.isFinite(+s[k])) d[k] = +s[k];   // (only those set)
   if (s.seed) d.seed = +s.seed;
   if (s.max) d.max_tokens = +s.max;
+  if (s.block_cjk && S.health && S.health.block_cjk) d.block_cjk = true;
   return d;
 }
 export async function saveShared(on) {

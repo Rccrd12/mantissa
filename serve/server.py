@@ -701,6 +701,69 @@ def check_request_sampling(req: dict) -> None:
             req["loop_guard"] = bool(guard)
         else:
             raise ValueError("loop_guard: true or false")
+    block = req.get("block_cjk")                    # Chinese, Japanese and Korean characters kept out of the answer
+    if block is not None and not isinstance(block, bool):
+        if isinstance(block, str) and block.strip().lower() in ("true", "false", "on", "off", "1", "0"):
+            req["block_cjk"] = block.strip().lower() in ("true", "on", "1")
+        elif isinstance(block, int) and block in (0, 1):
+            req["block_cjk"] = bool(block)
+        else:
+            raise ValueError("block_cjk: true or false")
+
+
+def cjk_bytes(b: bytes) -> bool:
+    """Whether a token's bytes hold a Chinese, Japanese or Korean character, or the start of one (a byte-level token can
+    be a piece of a character: its lead byte says which block it starts): the CJK punctuation, kana, bopomofo, Hangul
+    jamo and syllables, the ideographs (extension A, the unified block, the compatibility ones, extensions B and
+    later) and the full-width forms.  The bytes that go on a character (0x80-0xBF) are left alone: every accented
+    letter has them."""
+    n = len(b)
+    for i, x in enumerate(b):
+        nx = b[i + 1] if i + 1 < n else None
+        if 0xE3 <= x <= 0xE9 or 0xEB <= x <= 0xED:     # U+3000-9FFF, U+B000-D7FF
+            return True
+        if x == 0xEA and (nx is None or nx >= 0xB0):    # U+AC00-AFFF (Hangul) - a lone lead byte: most likely too
+            return True
+        if nx is not None and (x == 0xE1 and 0x84 <= nx <= 0x87 or        # U+1100-11FF Hangul jamo
+                               x == 0xE2 and 0xBA <= nx <= 0xBF or        # U+2E80-2FFF radicals
+                               x == 0xEF and (0xA4 <= nx <= 0xAB or nx in (0xBC, 0xBD)) or   # U+F900-FAFF, FF00-FF7F
+                               x == 0xF0 and 0xA0 <= nx <= 0xBF):         # U+20000-3FFFF extensions B on
+            return True
+    return False
+
+
+def cjk_token_ids(tok) -> list[int]:
+    """The vocabulary's tokens with a CJK character or a piece of one (cjk_bytes): what "block_cjk" bans."""
+    out = []
+    for i in range(len(getattr(tok, "tokens", None) or ())):
+        try:
+            b = tok.token_bytes(i) if hasattr(tok, "token_bytes") else tok.decode([i]).encode("utf-8")
+        except (KeyError, IndexError, ValueError):
+            continue
+        if b and cjk_bytes(b):
+            out.append(i)
+    return out
+
+
+CJK_NOTE = ("This chat cannot display Chinese, Japanese or Korean characters, so do not write any. If the user writes in "
+            "one of those languages, answer in English.")
+
+
+def with_cjk_note(messages: list) -> list:
+    """The messages with CJK_NOTE in the system message (one at the start when there is none): without it a model asked
+    in Chinese, its thinking off, starts the answer with whatever is likeliest once the CJK tokens are banned - a stray
+    fragment it then goes on from (" Les Givral's 2025 ...")."""
+    if messages and messages[0].get("role") in ("system", "developer"):
+        first = dict(messages[0])
+        c = first.get("content")
+        if isinstance(c, str):
+            first["content"] = (c.rstrip() + "\n\n" + CJK_NOTE) if c.strip() else CJK_NOTE
+        elif isinstance(c, list):
+            first["content"] = [*c, {"type": "text", "text": "\n\n" + CJK_NOTE}]
+        else:
+            first["content"] = CJK_NOTE
+        return [first, *messages[1:]]
+    return [{"role": "system", "content": CJK_NOTE}, *messages]
 
 
 def logit_bias_of(value, vocab_size: int | None = None) -> dict[int, float]:
@@ -965,6 +1028,20 @@ class StrataEngine:
             self.info["version"] = None
         return self
 
+    def _pipe_lock(self) -> threading.Lock:
+        """The engine's input is written whole lines at a time under this lock: with --parallel each request's thread
+        writes its GEN, its STOP <rid> and its PAUSE to the one pipe while others write theirs (and the server's own STOP,
+        WRAP and QUIT come from other threads too), and a text stream is not safe to write from several threads at once."""
+        lock = self.__dict__.get("_stdin_lock")
+        return lock if lock is not None else self.__dict__.setdefault("_stdin_lock", threading.Lock())
+
+    def _send(self, *lines: str):
+        """Lines to the engine (each ends with a newline), then flushed - under _pipe_lock.  OSError: the pipe is gone."""
+        with self._pipe_lock():
+            for line in lines:
+                self.proc.stdin.write(line)
+            self.proc.stdin.flush()
+
     def set_context(self, n: int):
         """The next start's context: --max-context in the command (restart() runs it)."""
         exe, args, cwd, log, env = self.spawn
@@ -974,22 +1051,6 @@ class StrataEngine:
         else:
             args += ["--max-context", str(int(n))]
         self.spawn = (exe, args, cwd, log, env)
-
-    def stop(self, timeout: float = 60.0):
-        """Ask the engine to end (QUIT: it frees its GPU memory itself), and end it if it does not in time - then wait
-        until the GPUs have that memory back."""
-        try:
-            self.proc.stdin.write("QUIT\n")
-            self.proc.stdin.flush()
-            self.proc.wait(timeout=timeout)
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            try:
-                self.proc.kill()
-                self.proc.wait(timeout=20)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        self.ended = True
-        wait_gpu_release(self.proc.pid)
 
     def _pump(self, proc=None, lines=None):
         # This start's process and line queue: a later start (restart) has its own.  An engine's output can close
@@ -1174,6 +1235,24 @@ class StrataEngine:
         self.info = {**info, **self.info}
 
     @property
+    def progress(self):
+        """(read, total, reuse, ms) of the prompt being read, from the PP lines.  With several conversations at once
+        (multi), a request's thread sees its own prompt's: one shared field gave a request's prompt_progress pings
+        another request's numbers (or none, a new request having blanked it).  Any other thread (the Monitor) sees the
+        latest of them."""
+        t = getattr(self, "_tls", None)
+        if self.multi and t is not None and getattr(t, "rid", None) is not None:
+            return getattr(t, "progress", None)
+        return self.__dict__.get("_progress")
+
+    @progress.setter
+    def progress(self, v):
+        t = getattr(self, "_tls", None)
+        if self.multi and t is not None and getattr(t, "rid", None) is not None:
+            t.progress = v
+        self.__dict__["_progress"] = v
+
+    @property
     def last(self) -> dict:
         """The last DONE's figures.  With several conversations at once (multi), the figures of the request this thread
         runs (#310): requests decoded together finish within a step of each other, and one shared field let a request
@@ -1261,6 +1340,9 @@ class StrataEngine:
         bias = sampling.get("logit_bias")      # {id: bias}, checked by the handler (logit_bias_of)
         bias_key = (" logit_bias=" + ",".join(f"{int(i)}:{float(b):g}" for i, b in sorted(bias.items()))
                     if isinstance(bias, dict) and bias else "")
+        after = sampling.get("_bias_after")    # (block_cjk with the thinking on: from the template's </think> on)
+        if bias_key and isinstance(after, int) and not isinstance(after, bool) and after >= 0:
+            bias_key += f" bias_after={after}"
         penalty_keys = StrataEngine.penalty_keys(sampling)
         if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) <= 0.0:
             # temperature 0 is greedy: the engine reads temperature=0 as that whatever else the line says, and no other
@@ -1350,12 +1432,13 @@ class StrataEngine:
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         try:
             turn_mark("gen_start")
-            if prompt_memo_on():
-                self.proc.stdin.write(f"{head} {join_ids_memo(self.__dict__.setdefault('_join_memo', {}), ids)}\n")
-            else:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-            turn_mark("gen_written")
-            self.proc.stdin.flush()
+            with self._pipe_lock():
+                if prompt_memo_on():
+                    self.proc.stdin.write(f"{head} {join_ids_memo(self.__dict__.setdefault('_join_memo', {}), ids)}\n")
+                else:
+                    self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+                turn_mark("gen_written")
+                self.proc.stdin.flush()
             turn_mark("gen_flushed")
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
@@ -1435,8 +1518,7 @@ class StrataEngine:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 if self.can_stop:
                     try:
-                        self.proc.stdin.write("STOP\n")
-                        self.proc.stdin.flush()
+                        self._send("STOP\n")
                     except OSError:
                         pass
                 # Not bounded like the multi one: one conversation shares one line queue, so going on before this
@@ -1511,8 +1593,7 @@ class StrataEngine:
         """One control line between requests (the engine's VLEND / VRECLAIM) -> its answer line; ValueError on
         the engine's ERR or no answer.  The caller holds the service's FIFO, so no request is reading the lines."""
         try:
-            self.proc.stdin.write(line + "\n")
-            self.proc.stdin.flush()
+            self._send(line + "\n")
         except OSError:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         end = time.time() + timeout
@@ -1532,8 +1613,7 @@ class StrataEngine:
         """The server is stopping: a request still thinking closes its reasoning at the next token and answers."""
         self._ask_end()
         try:
-            self.proc.stdin.write("WRAP\n")
-            self.proc.stdin.flush()
+            self._send("WRAP\n")
         except OSError:
             pass
 
@@ -1553,8 +1633,7 @@ class StrataEngine:
         done = False
         try:
             try:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-                self.proc.stdin.flush()
+                self._send(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             except OSError:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
             heard, stall = time.monotonic(), {}
@@ -1593,8 +1672,7 @@ class StrataEngine:
                               f"and giving its place in the queue back (MANTISSA_REQUEST_QUIET_S={REQUEST_QUIET_S:.0f})",
                               flush=True)
                         try:
-                            self.proc.stdin.write(f"STOP {rid}\n")
-                            self.proc.stdin.flush()
+                            self._send(f"STOP {rid}\n")
                         except OSError:
                             pass
                         done = True                        # nothing of its own to drain: later lines are dropped
@@ -1642,8 +1720,7 @@ class StrataEngine:
         finally:
             if not done:                                  # the consumer stopped early: stop this request, drain it
                 try:
-                    self.proc.stdin.write(f"STOP {rid}\n")
-                    self.proc.stdin.flush()
+                    self._send(f"STOP {rid}\n")
                 except OSError:
                     pass
                 # The drain is bounded: an engine that does not honour the STOP (or whose DONE for this rid was
@@ -1679,11 +1756,8 @@ class StrataEngine:
         if rid is None and self.multi:
             self._ask_end()
         try:
-            if rid is not None:
-                self.proc.stdin.write(f"PAUSE {rid}{' keep' if keep else ''}\n")
-            else:
-                self.proc.stdin.write("PAUSE keep\n" if keep else "PAUSE\n")
-            self.proc.stdin.flush()
+            self._send(f"PAUSE {rid}{' keep' if keep else ''}\n" if rid is not None else
+                       "PAUSE keep\n" if keep else "PAUSE\n")
         except OSError:
             pass
 
@@ -1692,8 +1766,7 @@ class StrataEngine:
         self._ask_end()
         if self.can_stop:
             try:
-                self.proc.stdin.write("STOP\n")
-                self.proc.stdin.flush()
+                self._send("STOP\n")
             except OSError:
                 pass
 
@@ -1703,10 +1776,8 @@ class StrataEngine:
         wait = float(os.environ.get("MANTISSA_ENGINE_QUIT_S", "50") or 50)
         self._ask_end()
         try:
-            if self.can_stop:                           # a request in flight ends at its next step first: QUIT
-                self.proc.stdin.write("STOP\n")         # alone lets it run to max_tokens before the engine ends
-            self.proc.stdin.write("QUIT\n")
-            self.proc.stdin.flush()
+            # a request in flight ends at its next step first: QUIT alone lets it run to max_tokens before the engine ends
+            self._send(*(["STOP\n"] if self.can_stop else []), "QUIT\n")
             end = time.monotonic() + wait
             src = getattr(self, "lines", None)          # after start-up the pump thread owns stdout: read its queue
             while self.proc.poll() is None and time.monotonic() < end:
@@ -2361,16 +2432,24 @@ class Detokenizer:
         return delta
 
 
-def speculation_modes(info: dict, lookup=None) -> list:
-    """The drafters an engine runs with, for the Monitor's Speculation: MTP (its INFO mtp=) and the prompt lookup (its
-    INFO lookup=).  Empty: drafting is off."""
+def speculation_modes(info: dict, lookup=None, args=None) -> list:
+    """The drafters an engine runs with, for the Monitor's Speculation and Settings' About: MTP (its INFO mtp=), DFlash 2
+    and the prompt lookup (its INFO lookup=).  Empty: drafting is off.  `args`, the engine's command: the Qwen engine
+    loads its MTP block whatever Drafting says (INFO mtp=1), so the command says which drafter drafts - DFlash 2 in its
+    place (--dflash2; with --draft-switch the two take turns), none at all with --mtp-max-t 1 (Drafting off)."""
     def on(v):
         try:
             return float(v) > 0
         except (TypeError, ValueError):
             return False
+    args = [str(a) for a in (args or [])]
+    flag = lambda k: args[args.index(k) + 1] if k in args[:-1] else None   # noqa: E731
     modes = []
-    if on(info.get("mtp")):
+    if flag("--dflash2"):
+        modes += ["MTP", "DFlash 2"] if "--draft-switch" in args and on(info.get("mtp")) else ["DFlash 2"]
+    elif flag("--mtp-max-t") == "1":
+        pass
+    elif on(info.get("mtp")):
         modes.append("MTP")
     lk = lookup if lookup is not None else info.get("lookup")
     if on(lk):
@@ -2506,6 +2585,24 @@ class Service:
         self.eos_ids = {sid["eos"]} if isinstance(sid.get("eos"), int) else set(self.stop_ids)
         # the special literals that stay text inside a message (frontend.mark_literals): every one the vocabulary has
         self.literals = literal_tags(getattr(tokenizer, "special_tokens", None))
+
+    def cjk_supported(self) -> bool:
+        """Whether "block_cjk" works here: an engine that applies a logit bias (INFO logit_bias=1) and a vocabulary."""
+        return (getattr(self.engine, "info", None) or {}).get("logit_bias") == 1 and \
+            bool(getattr(self.tok, "tokens", None))
+
+    def with_cjk_block(self, sampling: dict, in_think: bool) -> dict:
+        """The sampling with the CJK tokens banned (cjk_token_ids, read once).  With the thinking on, from the
+        template's </think> on (the engine's bias_after): the reasoning stays as the model writes it - a model that
+        reasons a stretch in Chinese reasons worse when it may not.  A request's own logit_bias wins for its tokens,
+        and then counts from the start (ignore_eos's bans among them)."""
+        if getattr(self, "_cjk_ids", None) is None:
+            self._cjk_ids = cjk_token_ids(self.tok)
+        own = sampling.get("logit_bias") or {}
+        out = {**sampling, "logit_bias": {**{i: -100.0 for i in self._cjk_ids}, **own}}
+        if in_think and not own and self.think_end_id is not None:
+            out["_bias_after"] = self.think_end_id
+        return out
 
     def check_request(self, req: dict) -> None:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
@@ -2830,7 +2927,12 @@ class Service:
 
     def _restart_with(self, n: int):
         if hasattr(self.engine, "set_context"):
-            self.engine.stop()
+            # QUIT (close): the engine frees its GPU memory and saves what it learned itself, then restart() starts it.
+            # (StrataEngine.stop is a request's STOP: an earlier stop() that sent QUIT was shadowed by it, so a reload
+            # sent STOP and restart() killed the engine.)
+            if not hasattr(self.engine, "alive") or self.engine.alive():
+                self.engine.close()
+            self.engine.ended = True
             self.engine.set_context(n)
             self.engine.restart()
             self.warm_up()                               # (the page waits for the reload; no request does)
@@ -3565,7 +3667,9 @@ class Service:
                   "trained_context": self.trained_context,
 }
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
-        engine["speculation"] = speculation_modes(engine, lookup=self.lookup)
+        spawn = getattr(self.engine, "spawn", None)
+        engine["speculation"] = speculation_modes(engine, lookup=self.lookup,
+                                                  args=spawn[1] if isinstance(spawn, tuple) and len(spawn) > 1 else None)
         with self.status_lock:
             reload = dict(self.reload) if self.reload else None
         # `look` False (`?hw=0`): a page that shows no hardware numbers - the readings are the last ones taken, and the
@@ -3722,7 +3826,7 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
-    def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None):
+    def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None, cjk=False):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
         starts the answer with the call's opening, thinking off; that text goes back in kwargs["_prefill"] for run().
@@ -3730,6 +3834,8 @@ class Service:
         a note after that result (_tool_repeat); one it made again after TOOL_NUDGES such notes is blocked in this
         answer (kwargs["_blocked"] for run(), _block_suffixes); and in a conversation that repeats itself an answer
         may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix)."""
+        if cjk:                                     # (block_cjk: the model told, so the bans don't surprise it)
+            messages = with_cjk_note(messages)
         on = self.loop_guard if guard is None else guard
         blocked = loop_guard.tool_blocked(messages) if on else {}
         looping = bool(blocked) or bool(on and loop_guard.echoes(messages))
@@ -4042,7 +4148,10 @@ class Service:
     @staticmethod
     def _resumed_sampling(sampling, produced):
         """The sampling for an engine call that goes on after `produced`: the thinking budget counts from where it got
-        to (and is gone once the thinking was closed)."""
+        to (and is gone once the thinking was closed); a bias waiting for the thinking's end is on from the start once
+        it was written."""
+        if (sampling or {}).get("_bias_after") is not None and sampling["_bias_after"] in produced:
+            sampling = {k: v for k, v in sampling.items() if k != "_bias_after"}
         tb = (sampling or {}).get("_think_budget")
         if not (isinstance(tb, int) and tb > 0):
             return sampling
@@ -4152,6 +4261,13 @@ class Service:
                 continue
             return seq + new[j:]
         return new
+
+    def _cjk_on(self, sampling) -> bool:
+        """"block_cjk" for this request: its own when it sends one, else the Chat settings shared with apps - and only
+        where the engine applies it (cjk_supported)."""
+        own = (sampling or {}).get("block_cjk")
+        on = own if isinstance(own, bool) else (self.shared or {}).get("block_cjk") is True
+        return bool(on) and self.cjk_supported()
 
     def _loop_guard_on(self, sampling) -> bool:
         """The loop guard for this request: its own "loop_guard" when it sends one, else the server's."""
@@ -4607,6 +4723,8 @@ class Service:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
                     if soft is not None:
                         sampling["_think_soft"] = soft
+                if (sampling or {}).get("block_cjk") is True and self.cjk_supported():
+                    sampling = self.with_cjk_block(sampling, in_think)
 
                 def attempts(prompt, left):
                     """The engine's tokens.  When its numbers went non-finite (a NaN or an infinity in a route: the
@@ -4758,7 +4876,7 @@ class Service:
                                 if answered and thinks and self.think_end_id is not None:
                                     ids_k, thinks = [*ids_k, self.think_end_id], False
                                     sampling = {k: v for k, v in (sampling or {}).items()
-                                                if k not in ("_think_budget", "_think_soft", "_think_end")}
+                                                if k not in ("_think_budget", "_think_soft", "_think_end", "_bias_after")}
                                 steer = self.tok.encode(loop_guard.keep_steer(kept)) if thinks else []
                                 seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                                 if turn is not None:
@@ -5149,7 +5267,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         # a required tool call applies to the first answer only: after the tools ran, the model answers freely
         kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked")}
         sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
-        ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling))
+        ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling),
+                                             cjk=svc._cjk_on(sampling))
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
@@ -5983,7 +6102,8 @@ def make_handler(svc: Service):
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq)
             max_new = int(oreq.get("max_tokens") or 0)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq),
+                                                 cjk=svc._cjk_on(oreq))
             if kw.get("_prefill"):
                 oreq = {**oreq, "_prefill": kw["_prefill"]}
             oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
@@ -6521,6 +6641,8 @@ def make_handler(svc: Service):
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
+                                 # the Chat settings' "Block CJK characters": an engine that applies a logit bias
+                                 "block_cjk": svc.cjk_supported(),
                                  })
             elif path == "/api/context":
                 # the dashboard's Context size: the range, the measured cost of the current size, a reload's state
@@ -7046,7 +7168,7 @@ def make_handler(svc: Service):
                 if cancel.is_set():
                     raise ValueError("generation was cancelled before preparation")
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
-                                                     guard=svc._loop_guard_on(sampling))
+                                                     guard=svc._loop_guard_on(sampling), cjk=svc._cjk_on(sampling))
                 if kw.get("_prefill"):
                     sampling["_prefill"] = kw["_prefill"]
                 sampling["_blocked"] = kw.get("_blocked")
@@ -7082,7 +7204,8 @@ def make_handler(svc: Service):
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
             turn_mark("prepare_start")
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
+                                                 cjk=svc._cjk_on(req))
             turn_mark("prepared")
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
@@ -7188,7 +7311,8 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req)
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
+                                                 cjk=svc._cjk_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
@@ -7359,7 +7483,7 @@ ACCESS_NAMES = {"none": "no protection (home and Tailscale only)", "pin": "a PIN
 
 
 SHARED_KEYS = ("reasoning_effort", "temperature", "top_p", "top_k", "seed", "max_tokens", "experimental_speed_projection",
-               "repetition_penalty", "frequency_penalty", "presence_penalty")
+               "repetition_penalty", "frequency_penalty", "presence_penalty", "block_cjk")
 
 
 def clean_shared_defaults(d) -> dict:
@@ -7400,9 +7524,9 @@ def clean_shared_defaults(d) -> dict:
         elif key in ("frequency_penalty", "presence_penalty"):
             if not number or not -2 <= value <= 2:
                 raise ValueError(f"{key}: -2..2 (0 = off)")
-        elif key == "experimental_speed_projection":
+        elif key in ("experimental_speed_projection", "block_cjk"):
             if not isinstance(value, bool):
-                raise ValueError("experimental_speed_projection: true or false")
+                raise ValueError(f"{key}: true or false")
         else:
             raise ValueError(f"unknown setting {key!r}")
         out[key] = float(value) if key in ("temperature", "top_p", "min_p") or key.endswith("_penalty") else value

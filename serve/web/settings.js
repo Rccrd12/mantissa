@@ -9,12 +9,12 @@
 // title fixed above it; a value the user changed from the model's own carries a coral dot, the default and a way back.
 // On a phone the dialog fills the screen and opens on the list of pages; a page has a way back to it.
 import {html, useEffect, useRef, useState} from "./preact.js";
-import {MOD, api, ctxfmt, fmt, gb, here, isPhone, modelName, store} from "./lib.js";
+import {MOD, api, ctxfmt, decimalText, fmt, gb, here, isPhone, modelName, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, emit, presetOf, presetPatch,
         resetPrefs, savePrefs, setTheme, themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
 import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
-        reloadWhenBack,
+        reloadWhenBack, speculationText,
         budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared} from "./server.js";
 import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
@@ -330,7 +330,8 @@ function ChatDefaults({flash}) {
     } catch (e) { toast("error", "Not saved for other apps", e.message, 6000); }
   };
   const names = {reasoning_effort: "thinking", temperature: "temperature", top_p: "top-p", top_k: "top-k", min_p: "min-p", seed: "seed", max_tokens: "max tokens",
-                 repetition_penalty: "repetition penalty", frequency_penalty: "frequency penalty", presence_penalty: "presence penalty"};
+                 repetition_penalty: "repetition penalty", frequency_penalty: "frequency penalty", presence_penalty: "presence penalty",
+                 block_cjk: "CJK characters blocked"};
   const sharedNow = S.shared.on && S.shared.now && Object.keys(S.shared.now).length
     ? "API clients get now: " + Object.entries(S.shared.now).map(([k, v]) => `${names[k] || k} ${v}`).join(", ")
     : "API clients get them for anything they don't set themselves.";
@@ -362,8 +363,11 @@ function ChatDefaults({flash}) {
       ${[["repetition_penalty", "Repetition", "1.0 off, e.g. 1.1"], ["frequency_penalty", "Frequency", "0 off, e.g. 0.3"],
          ["presence_penalty", "Presence", "0 off, e.g. 0.3"]].map(([k, label, ph]) => html`<label class="field">${lbl(k, label)}
         <input class="input" inputmode="decimal" placeholder=${ph} value=${P[k]} aria-label=${`${label} penalty`}
-          onInput=${(e) => set({[k]: e.target.value.replace(/[^\d.]/g, "")})}/></label>`)}
+          onInput=${(e) => set({[k]: decimalText(e.target.value)})}/></label>`)}
     </div></div><//>
+    ${S.health && S.health.block_cjk ? html`<${Group} cap="Answers">
+    <${Row} icon="chat" label="Block Chinese, Japanese and Korean characters" sub="Only in the answer: the thinking stays as the model writes it.">
+      <${Switch} label="Block Chinese, Japanese and Korean characters" on=${!!P.block_cjk} onChange=${(v) => set({block_cjk: v})}/><//><//>` : null}
     <${Group} cap="Other apps" note="The OpenAI and Anthropic APIs both take them: a request's own settings still win.">
     <${Row} icon="swap" label="Use these for other apps too" sub=${sharedNow}>
       <${Switch} label="Use these for other apps too" on=${S.shared.on} onChange=${share}/><//><//>`;
@@ -613,7 +617,7 @@ function Data() {
 const PRICE_FIELDS = [["input", "Input"], ["cached", "Cached input"], ["output", "Output"]];
 const priceShow = (k, v) => (v == null ? "" : Number.isInteger(Math.round(v * 1e6) / 1e4) ? v.toFixed(2) : String(v));   // ($0.50)
 const priceText = (x) => Object.fromEntries(["input", "cached", "output"].map((k) => [k, priceShow(k, x[k])]));
-const priceNum = (v) => (/^\s*(\d+\.?\d*|\.\d+)\s*$/.test(v) ? Number(v) : NaN);
+const priceNum = (v) => { v = String(v).replace(",", "."); return /^\s*(\d+\.?\d*|\.\d+)\s*$/.test(v) ? Number(v) : NaN; };
 function PriceCard({p, onSaved}) {
   const [d, setD] = useState(priceText(p));
   useEffect(() => setD(priceText(p)), [JSON.stringify(p)]);
@@ -766,8 +770,7 @@ function facts() {
     ["Experts", eng.experts ? `${fmt(eng.experts)} routed; room for ${fmt(eng.expert_slots || 0)} in VRAM` +
                  `${eng.ram_slots ? ` and ${fmt(eng.ram_slots)} in RAM` : ""}` +
                  `${+eng.expert_slots + (+eng.ram_slots || 0) >= +eng.experts ? "" : ", the rest read from the SSD"}` : null],
-    ["Speculation", eng.mtp == null ? null : +eng.mtp ? "MTP: the model's draft block proposes the next token, the full model checks it"
-                  : "off (one GPU, or no draft block in this model file)"],
+    ["Speculation", speculationText(eng)],
     ["Images", eng.images != null ? (eng.images ? "On" : "Off") : (S.health.images ? "On" : "Off")],
     ["GPU", st.gpu_name ? `${gpuNames(st.gpu_name, gpus.length)}${hw.gpu_mem_total ? ` · ${gb(hw.gpu_mem_total, 0)} GB` : ""}` : "not readable (NVML)"],
     ["PCIe", pcie],

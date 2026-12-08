@@ -1,6 +1,7 @@
 // src/kernels/cuda/kv_q4.cu - see include/strata/kernels/kv_q4.hpp. Q4_0 KV with Walsh-Hadamard rotation
 // (from PR #21 by code-martin; KV-streaming integration and the deterministic group maximum added on merge).
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
 
@@ -23,6 +24,7 @@ void check(const char* what) {
 // Fast Walsh-Hadamard Transform for N = 256: one warp per row, 8 values per lane in registers.
 // Orthonormal (scale 1/sqrt(256) = 1/16), so it is its own inverse.
 __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t n_rows, float scale) {
+    STRATA_PDL_ENTRY();
     constexpr int warp_size = 32;
     constexpr int N = 256;
     constexpr int el_w = N / warp_size;   // 8
@@ -102,6 +104,7 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                     const float* __restrict__ kcur, const float* __restrict__ vcur,
                                     int kv_heads, int head_dim, int page_size, KvHostPools host) {
+    STRATA_PDL_ENTRY();
     const long long pos = (long long) __ldg(step + kStepPos);
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
     const bool is_v = blockIdx.z == 1;
@@ -121,6 +124,7 @@ __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
                                           const float* __restrict__ K, const float* __restrict__ V,
                                           int kv_heads, int head_dim, int page_size, int is_v_grid, KvHostPools host,
                                           KvHostPools stage) {
+    STRATA_PDL_ENTRY();
     const long long t = blockIdx.x;
     const long long pos = pos0 + t;
     const int h = blockIdx.y, b = blockIdx.z, th = threadIdx.x;
@@ -140,6 +144,7 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                                     uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+    STRATA_PDL_ENTRY();
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int blocks_per_head = head_dim / QK4_0;                        // 8
     const int bytes_per_head = blocks_per_head * sizeof(block_q4_0);    // 144
@@ -185,8 +190,7 @@ void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
     if (n_rows <= 0) return;
     const int rows_per_block = 4;
     const int64_t num_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
-    fwht256_kernel<<<dim3((unsigned) num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
-        src, dst, n_rows, 1.0f / 16.0f);
+    strata::kernels::pdl::launch(fwht256_kernel, dim3((unsigned) num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream, src, dst, n_rows, 1.0f / 16.0f);
     check("fwht256 launch");
 }
 
@@ -195,8 +199,7 @@ void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, 
                        const KvHostPools* host) {
     need_256(s, "kv_append_q4");
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), 2);
-    kv_append_q4_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
-        k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+    strata::kernels::pdl::launch(kv_append_q4_kernel, grid, 32, 0, (cudaStream_t) stream, k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
         host ? *host : KvHostPools{});
     check("kv_append_q4 launch");
 }
@@ -209,7 +212,7 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
     cudaStream_t cs = (cudaStream_t) stream;
     const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
     for (int is_v = 0; is_v < 2; ++is_v)
-        kv_append_q4_batch_kernel<<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V, (int) s.n_head_kv,
+        strata::kernels::pdl::launch(kv_append_q4_batch_kernel, grid, 32, 0, cs, k_q4, v_q4, page_table, pos0, K, V, (int) s.n_head_kv,
                                                        (int) s.head_dim, (int) s.page_size, is_v, h, st);
     check("kv_append_q4 batch launch");
 }
@@ -222,8 +225,7 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
     const int64_t total_blocks = max_ids * s.n_head_kv * blocks_per_head;
     const int rows_per_block = 4;
     const unsigned num_blocks = (unsigned) ((total_blocks + rows_per_block - 1) / rows_per_block);
-    kv_gather_q4_kernel<<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
-        k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
+    strata::kernels::pdl::launch(kv_gather_q4_kernel, dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream, k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
         v_scratch);
     check("kv_gather_q4 launch");
 }

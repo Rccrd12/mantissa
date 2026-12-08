@@ -7,6 +7,57 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## 2.0.1 (not released yet)
+
+**Qwen's updated MTP layer for Qwen4-35B-A3B, and it drafts by default.** On 2026-12-07 Qwen updated only the weights
+of the model's MTP (multi-token prediction) layer: on unsloth's bench (B200, UD-Q4_K_XL, 3 drafts) the second and third
+drafted tokens hold 68% and 54% of the time instead of 49% and 16%. The setup now downloads that layer alone (unsloth's
+`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, pinned and sha256-checked, shown and asked first) and builds the MTP drafter
+from it, for every quant: ISTA-DASLab's GSQ-RCO IQ3_XXS too, whose file still has the layer of before. The model files
+are not downloaded again. A pack set up with 2.0.0 is kept, and only its drafter is built again (a few minutes).
+`--mtp-from-model` keeps the layer in the model's own file.
+
+The new MTP drafter proposes 2 tokens a round instead of 1 (`--spec 3`) and drafts by default, in place of DFlash 2.
+Measured on the 8 GB laptop (RTX 5070 Laptop, GSQ-RCO IQ3_XXS, the drafters interleaved in one process), in tokens a
+second:
+
+| | new MTP, 2 drafts | new MTP, 1 draft | DFlash 2 |
+|---|---|---|---|
+| code | **88.8** | 76.7 | 82.9 |
+| chat | 73.3 | **73.8** | 67.1 |
+| basalt-bench conversation | **78.0** | 77.2 | 74.8 |
+| basalt-bench prose | 79.3 | **80.5** | 73.3 |
+| basalt-bench structured output (JSON) | 107.0 | 92.8 | **171.9** |
+
+Its second draft is verified only when the drafter gives it a 30% chance or more (`--spec-min-p 0.3`, a new setup
+writes it with the new layer's drafter). Measured the same way against windows of 3 always: code 90.2 against 87.1,
+chat 79.2 against 75.1, prose 79.8 against 79.3, structured output 98.9 both: code keeps the 2 drafts' gain, chat and
+prose are back at 1 draft's speed or above.
+
+DFlash 2 still writes structured output much faster (7.4 tokens a round). `--mtp-max-t 2` drafts 1 token a round
+again.
+
+**Drafting Auto: the MTP and DFlash 2 take turns by the text, by default where both are on the PC** (the engine's
+`--draft-switch`; Drafting on the Models page offers Auto, DFlash 2, MTP and off). Both drafters stay loaded and follow
+every committed token. The other drafter is tried for a few rounds now and then, and DFlash 2 at once when the MTP's
+drafts all hold several rounds running (predictable text); the drafter changes only when a trial shows a clear lead.
+On the 8 GB laptop (GSQ-RCO IQ3_XXS, tok/s, 2 runs each, interleaved):
+
+| | new MTP | Auto | DFlash 2 |
+|---|---|---|---|
+| code | 79.3 | **81.1** | 68.4 |
+| chat | **77.4** | 73.3 | 60.8 |
+| basalt-bench conversation | 78.6 | 75.5 | **81.0** |
+| basalt-bench prose | 72.7 | **79.4** | 70.7 |
+| basalt-bench structured output (JSON) | 103.3 | 147.8 | **158.2** |
+
+On JSON it switches once and drafts 94% of its rounds with DFlash 2. The two drafters together take ~0.47 GB more VRAM
+(on 8 GB, 2190 experts in the GPU's cache instead of 2590): most of what Auto loses on chat. The setup's measurement
+still compares it with the MTP drafter on this PC and keeps the MTP drafter if that is 5% faster.
+
+**Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
+windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and
@@ -17,6 +68,22 @@ Mantissa, its engine and everything they start run with no window, their output 
 They end with the window, even when Mantissa.exe is ended from Task Manager; a Mantissa left running another way
 (a console, an older version) makes the window say so, with Close the other Mantissa.
 
+**GSQ-RCO IQ3_XXS is the setup's choice on a GPU under 10 GB, with 32 GB of RAM too.** On the 8 GB laptop (RTX 5070
+Laptop, 32 GB) unsloth's UD-IQ4_XS, with its 16 GiB of experts, left 0.5 GB of RAM free with the app open: Windows
+paged about 10 GB of the engine out, the CPU's expert rows fell to 8-37 GB/s and the decode to about 50 tok/s.
+GSQ-RCO IQ3_XXS decodes as fast writing code and about 7% faster on structured output, with about 4 GB more RAM free
+and 5 GB less to download. On a larger GPU the recommendation is never less than UD-IQ4_XS from 32 GB of RAM. A quant
+already on the PC, or set up before, still comes first.
+
+**Faster on the RTX 50 series, closer to Basalt.** On an RTX 5070 Laptop 8 GB (Qwen4 35B GSQ-RCO IQ3_XXS, DFlash 2,
+basalt-bench's JSON prompt) the decode went from 120-125 to about 173 tokens a second (Basalt 0.7.1: 191), UD-IQ4_XS to
+about 154. The CPU computes a layer's missing experts in one batch instead of three steps; a VRAM expert reads a weight
+row once for all the window's tokens that chose it; the dense projections and the head run on int8 tensor cores (from
+Basalt, credited in the README and LICENSE: answers can differ slightly from before); the share of missing experts
+sent over PCIe is decided while generating, from the CPU's measured speed against the link's, and copied beside the
+VRAM experts; the window size follows the median cost of each size; and the hyper-connection kernels take 4.5 ms a
+window instead of 5.4, with the same bits. Other GPUs keep their own paths.
+
 **One Mantissa in the Start menu.** The installer makes a single entry, Mantissa (and the desktop shortcut, if
 chosen), and an update removes the Start menu folder of before, with its six entries. Setting up again and Mantissa's
 folder are now in the window: Settings › About › This PC, **Set up again** (the model closes and the setup runs in the
@@ -25,7 +92,7 @@ Settings › Apps; the speed test and the PC check alone stay as `START-MANTISSA
 
 **The setup shows how far each part has come.** Every long part of the setup has its bar with a percentage, in
 the window and in the terminal: the download, the model found on the PC being checked (by its bytes), the search on
-the drives (against the 5 minutes it may take at most), a copy from another drive, the pack's tensors, the MTP
+the drives (the share of their folders read, 100% once all are), a copy from another drive, the pack's tensors, the MTP
 drafter's experts, the sha256 check after a download, and the drafter's measuring (the model loading, the warm-up and
 each answer, with each drafter).
 
@@ -62,6 +129,16 @@ After the last byte the bar no longer stays at 100 % for minutes: it says what t
 (Checking the files, Preparing the model, Finishing), and the quant shows as downloaded only once it is ready. The
 progress counts the whole download, the vision tower too, so its size is the one the row shows.
 
+**Block Chinese, Japanese and Korean characters, in the answer only.** Chat settings › Answers has a switch for it
+(Qwen4: Inkling's engine does not apply it yet, and the switch is not shown there). The vocabulary's CJK tokens, and the
+pieces of such characters, are banned from the model's choices through the engine's logit bias; with the thinking on,
+only from the end of the reasoning on (`bias_after`, the template's `</think>`), so a model that reasons a stretch in
+Chinese still does, and the answer is written without them. The model is told too (a line in the system message:
+asked in Chinese with its thinking off, it began with a stray fragment once those tokens were banned). Apps get it as
+`"block_cjk": true` in a request, or from the Chat settings shared with them. The Qwen4 engine now applies a
+request's `logit_bias` (OpenAI's field), greedy too, at no cost in speed (the recorded greedy pick reads the bias),
+and says so (`INFO logit_bias=1`).
+
 **The chat holds on to its answers better.** Stop pressed right after sending (while a picture, a video or a PDF was
 still being read) now stops the answer: it ran on for nobody. An answer taken back up after a reload keeps the text
 written so far until the rest arrives (it was blanked, and lost when the answer had expired). A connection that goes
@@ -84,7 +161,7 @@ keeps the MTP drafter, DFlash 2 stays one of Drafting's choices on the Models pa
 GB). The dashboard's Context size goes up to 1M too.
 
 **The first setup runs in the app's window, and asks everything on one card.** After the PC check, the model
-(Qwen4-35B-A3B or Inkling 2 Mini), its quant (GSQ-RCO IQ3_XXS recommended under 10 GB of VRAM, as before), the context,
+(Qwen4-35B-A3B or Inkling 2 Mini), its quant (under 10 GB of VRAM, GSQ-RCO IQ3_XXS recommended), the context,
 the folder the model goes to (typed or picked with Browse, the free space checked) and the speed test are on one card,
 set to what fits the PC; Install starts the rest, which asks nothing more. A quant already on the PC (the models folder,
 Hugging Face's or LM Studio's) says "On this PC" and comes chosen. After Install the setup looks for every quant on the
@@ -231,8 +308,8 @@ UD-Q3_K_XL, UD-IQ4_XS, UD-IQ4_NL, UD-Q4_K_M and UD-Q4_K_XL: 28.7 to 36.2 GB, wit
   kernel; [bench/qwen4-quants.md](bench/qwen4-quants.md) lists them layer by layer.
 - Only UD-Q4_K_S is measured so far; the others' speeds come next.
 
-**ISTA-DASLab's GSQ-RCO IQ3_XXS of Qwen4-35B-A3B, the setup's choice on 8 GB.** On a GPU under 10 GB the setup now
-recommends it (`qwen4-35b-gsq-iq3_xxs`, first in its menu and on the Models page) instead of UD-IQ4_XS. On the 8 GB laptop
+**ISTA-DASLab's GSQ-RCO IQ3_XXS of Qwen4-35B-A3B, the setup's choice on 8 GB with less than 32 GB of RAM.** On a GPU
+under 10 GB the setup recommends it under 32 GB of RAM (from 32 GB, UD-IQ4_XS: above) (`qwen4-35b-gsq-iq3_xxs`, first in its menu and on the Models page) instead of UD-IQ4_XS. On the 8 GB laptop
 with DFlash 2 it decodes as fast (58.7-69.9 tok/s on mixed prompts, 87.6 on code, against 56.3-68.4 and 84.4), reads
 prompts 9-15% faster and leaves 4 GB more RAM free: its experts take 11.3 GiB against 16.2, and 3,053 of them fit the
 VRAM cache against 1,780. Its first file is 15.5 GB; the second is unsloth's n-gram table. The engine now reads a BF16

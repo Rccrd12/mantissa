@@ -72,8 +72,14 @@ public:
     /// parameters would otherwise be baked forever - so this can change between requests freely.
     void set_sampling(const strata::kernels::SamplerParams& sp) {
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
+        sampling_.logit_bias = bias_on_ ? bias_ : nullptr;   // (the bias is set_bias's)
         if (next_) next_->set_sampling(sp);
     }
+    /// A request's logit_bias for the head's picks: n_vocab floats from the host (-inf bans a token), or nullptr for
+    /// none (zeros: every pick as without it).  The recorded greedy pick reads this buffer - its pointer is in the
+    /// captured graph, its contents are the request's - so a greedy request with a bias costs no sampling again after
+    /// the replay; a sampled or penalized one gets it in run()'s sampling.  Between windows only.
+    bool set_bias(const float* host, std::string& err);
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -127,6 +133,9 @@ public:
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
+    /// Window graphs captured so far, by this stage and the next ones: a window whose run captured one took the
+    /// capture's time too (the draft policy does not take it as the size's cost).
+    long long captures() const { return captures_ + (next_ ? next_->captures() : 0); }
     /// The last window's head logits, rows [0, rows) (n_vocab floats each, raw: before any sampling), copied to
     /// `host`; valid until the next `run` (--dump-logits, issue #658).
     bool read_head_logits(int rows, float* host, std::string& err);
@@ -142,7 +151,11 @@ public:
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
     /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
     void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
-    /// the pool never plans a PCIe share (--pcie-frac 0): the window skips that path.  Before the first run.
+    /// the pool never plans a PCIe share (--pcie-frac 0, the DFlash 2 default): the window leaves out that path - the
+    /// wait for flag B and the PCIe group's launches, ~1 ms a window on an 8 GB laptop for an empty group. A change
+    /// drops the captured windows, which are captured again at their next use (a request's own pcie_frac).
+    /// MANTISSA_PCIE_GROUP_ALWAYS=1 keeps the path in every window, as before.
+    void set_no_pcie(bool on);
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     int64_t windows = 0;
@@ -162,6 +175,7 @@ private:
     int hist_len_ = 0;
     bool head_sampling_ = true;          ///< set_head_sampling
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
+    bool no_pcie_ = false;                ///< set_no_pcie: the windows are captured without the PCIe share's path
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (MANTISSA_VERIFY_DEVICE_PLAN)
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
@@ -169,6 +183,7 @@ private:
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;
     Verifier* next_ = nullptr;
+    long long captures_ = 0;   ///< capture() calls that captured a window graph
     float* df_taps_ = nullptr;          ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_targets_;
@@ -198,6 +213,11 @@ private:
     cudaGraphExec_t exec_[9] = {};
     cudaGraphExec_t commit_exec_ = nullptr;
     cudaEvent_t commit_ev_ = nullptr;   ///< recorded after a deferred commit
+    /// The copy kernel's PCIe share on a stream of its own, beside the layer's VRAM groups (MANTISSA_PCIE_SIDE=0: after
+    /// them on the window's stream); fork / join per group, and the copy's block count (1 a multiprocessor).
+    cudaStream_t side_ = nullptr;
+    cudaEvent_t ev_fork_[2] = {}, ev_join_[2] = {};
+    int side_blocks_ = 0;
     bool commit_pending_ = false;
 
     // mapped staging (host pointer, device alias)
@@ -218,6 +238,7 @@ private:
     struct FlagSet { uint32_t* flag; uint32_t value; };
     FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
+    static bool dma_batch(Verifier* v, uint8_t* stage, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
@@ -251,6 +272,8 @@ private:
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
+    float* bias_ = nullptr;              ///< n_vocab: set_bias's (zeros when off), read by the recorded greedy pick
+    bool bias_on_ = false;
     uint16_t* sh_bf16_ = nullptr;
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM

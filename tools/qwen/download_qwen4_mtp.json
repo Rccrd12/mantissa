@@ -1,0 +1,17 @@
+{
+ "_": "Qwen4-35B-A3B's MTP (NextN) layer as Qwen updated it on 2026-12-07 (unsloth's \"Official Qwen4 MTP update\", discussion #66 of unsloth/Qwen4-35B-A3B-GGUF: only the MTP layer's weights changed; on unsloth's B200 bench with 3 drafts the 2nd and 3rd drafted tokens held 68% and 54% of the time instead of 49% and 16%, the mean accepted length 3.07 instead of 2.51). unsloth put the new layer into shard 1 of every quant, at a new commit; the setup's quants stay pinned at the files before (downloaded on many PCs, and ISTA-DASLab's GSQ-RCO shard 1 has the old layer too), and the MTP drafter is built from this standalone GGUF instead (tools/mtp_from_gguf.py): the layer at blk.40 in Q8_0, with a token embedding and head the drafter does not read (it scores the model's own head). The same file for every quant, so it lives in one folder of the models folder. Q8_0 as the source: the drafter requantizes the experts to Q2_0 and the projections to Q8_0. Not named download_qwen4_35b*.json: those are the quants (Lumo lists them by that name). \"revision\" is the commit the file was checked at; its sha256 is from the Hugging Face API.",
+ "name": "Qwen4-35B-A3B-MTP",
+ "model": "Qwen4-35B-A3B",
+ "layer": "2026-12-07",
+ "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+ "revision": "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
+ "folder": "MTP",
+ "license": "Apache License 2.0 (Qwen/Qwen4-35B-A3B's card)",
+ "about": "the MTP layer of Qwen4-35B-A3B as Qwen updated it on 2026-12-07, Q8_0",
+ "files": {
+  "mtp-Qwen4-35B-A3B-Q8_0.gguf": [
+   2006805984,
+   "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"
+  ]
+ }
+}

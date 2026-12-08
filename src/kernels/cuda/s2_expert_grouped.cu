@@ -14,6 +14,7 @@
 // The two agree to float rounding and not to the bit, which is the same contract `s_gemv_parity` carries for
 // the same reason.  `bench/micro/moe_hit_parity.cu` is the check.
 #include "strata/kernels/s2_expert_grouped.hpp"
+#include "strata/kernels/pdl.hpp"
 
 #include "strata/kernels/quantize_act.hpp"
 
@@ -120,6 +121,7 @@ __global__ void gu_kernel(const uint8_t* __restrict__ blob_base, const int32_t* 
                           const float* __restrict__ x_scales, float* __restrict__ gate_up, int n_hits,
                           const int32_t* __restrict__ d_count = nullptr,
                           const int32_t* __restrict__ dst_index = nullptr, int tok_div = 0) {
+    STRATA_PDL_ENTRY();
     const int warps_per_block = (int) (blockDim.x >> 5);
     const long long slot = (long long) blockIdx.x * warps_per_block + (threadIdx.x >> 5);
     const long long rows_per_hit = 2LL * FF;
@@ -161,6 +163,7 @@ __global__ void gu_kernel(const uint8_t* __restrict__ blob_base, const int32_t* 
 /// SiLU on the GATE and multiplied by up - the reading `docs/semantics.md` records, and the one that is wrong
 /// the other way round in a way that still produces a finite number.
 __global__ void swiglu_kernel(float* __restrict__ gate_up, long long n_pairs) {
+    STRATA_PDL_ENTRY();
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_pairs) return;
     const float g = gate_up[i];
@@ -176,6 +179,7 @@ __global__ void down_kernel(const uint8_t* __restrict__ blob_base, const int32_t
                             const int32_t* __restrict__ dst_index, long long blob_bytes,
                             const uint8_t* __restrict__ h_q8_0, const float* __restrict__ h_scales,
                             float* __restrict__ out, int n_hits, const int32_t* __restrict__ d_count = nullptr) {
+    STRATA_PDL_ENTRY();
     const int warps_per_block = (int) (blockDim.x >> 5);
     const long long row = (long long) blockIdx.x * warps_per_block + (threadIdx.x >> 5);
     const long long total = (long long) n_hits * H;
@@ -197,6 +201,7 @@ __global__ void down_kernel(const uint8_t* __restrict__ blob_base, const int32_t
 // The CPU subtracts the weight bias after its eight FMA accumulators have been reduced. Moving the
 // subtraction into each integer dot, as the legacy kernel does, changes rounding even with equal scales.
 __global__ void activation_correction_kernel(const uint8_t* q8, const float* scales, float* hx, int chunks) {
+    STRATA_PDL_ENTRY();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= chunks) return;
     const int8_t* q = (const int8_t*) (q8 + (size_t) c * 34 + 2);
@@ -244,6 +249,7 @@ __global__ void cpu_order_projection_kernel(const uint8_t* blob_base, const int3
                                               const int32_t* destinations, long long blob_bytes,
                                               const uint8_t* xq, const float* xs, const float* hx,
                                               float* out, int n_hits) {
+    STRATA_PDL_ENTRY();
     constexpr int rows_per_hit = DOWN ? H : 2 * FF;
     const int row = blockIdx.x * (blockDim.x / 8) + threadIdx.x / 8;
     if (row >= n_hits * rows_per_hit) return;
@@ -264,6 +270,7 @@ __global__ void cpu_order_projection_kernel(const uint8_t* blob_base, const int3
 }
 
 __global__ void cpu_order_swiglu_kernel(float* gu, int pairs) {
+    STRATA_PDL_ENTRY();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= pairs) return;
     const float g = gu[i];
@@ -275,6 +282,7 @@ __global__ void cpu_order_swiglu_kernel(float* gu, int pairs) {
 
 __global__ void cpu_order_quantize_kernel(const float* x, uint8_t* blocks, float* scales,
                                            float* hx, int chunks) {
+    STRATA_PDL_ENTRY();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= chunks) return;
     const float* xb = x + c * 32;
@@ -342,15 +350,15 @@ void moe_hit_grouped_s2(const uint8_t* blob_base, const int32_t* slot_index, con
     {
         const long long rows = n_hits * 2LL * FF;
         const unsigned blocks = (unsigned) ((rows + warps - 1) / warps);
-        gu_kernel<<<blocks, THREADS, 0, cs>>>(blob_base, slot_index, blob_bytes, x_q8_0, x_scales, gate_up,
-                                              (int) n_hits);
+        strata::kernels::pdl::launch(gu_kernel, blocks, THREADS, 0, cs, blob_base, slot_index, blob_bytes, x_q8_0, x_scales, gate_up,
+                                              (int) n_hits, nullptr, nullptr, 0);
         check("moe_hit_grouped_s2/gu", stream);
     }
     // 2. silu(gate) * up.
     {
         const long long pairs = n_hits * (long long) FF;
         const unsigned blocks = (unsigned) ((pairs + THREADS - 1) / THREADS);
-        swiglu_kernel<<<blocks, THREADS, 0, cs>>>(gate_up, pairs);
+        strata::kernels::pdl::launch(swiglu_kernel, blocks, THREADS, 0, cs, gate_up, pairs);
         check("moe_hit_grouped_s2/swiglu", stream);
     }
     // 3. the intermediate's own contract, which is `ggml_mul_mat`'s rule and NOT a choice: the down weight is
@@ -364,8 +372,8 @@ void moe_hit_grouped_s2(const uint8_t* blob_base, const int32_t* slot_index, con
     {
         const long long rows = n_hits * (long long) H;
         const unsigned blocks = (unsigned) ((rows + warps - 1) / warps);
-        down_kernel<<<blocks, THREADS, 0, cs>>>(blob_base, slot_index, dst_index, blob_bytes, h_q8_0,
-                                                x_scales != nullptr ? h_scales : nullptr, out, (int) n_hits);
+        strata::kernels::pdl::launch(down_kernel, blocks, THREADS, 0, cs, blob_base, slot_index, dst_index, blob_bytes, h_q8_0,
+                                                x_scales != nullptr ? h_scales : nullptr, out, (int) n_hits, nullptr);
         check("moe_hit_grouped_s2/down", stream);
     }
 }
@@ -376,6 +384,7 @@ namespace {
 __global__ void hit_select_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ res_row, int k,
                                   int n_expert, int32_t* __restrict__ slot, int32_t* __restrict__ dst,
                                   int32_t* __restrict__ count) {
+    STRATA_PDL_ENTRY();
     const int lane = threadIdx.x;
     int s = -1;
     if (lane < k) {
@@ -396,6 +405,7 @@ __global__ void hit_select_kernel(const int32_t* __restrict__ ids, const int32_t
 __global__ void hit_select_multi_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ res_row, int n,
                                         int n_expert, int32_t* __restrict__ slot, int32_t* __restrict__ dst,
                                         int32_t* __restrict__ count) {
+    STRATA_PDL_ENTRY();
     __shared__ int warp_count[4];
     const int i = threadIdx.x, lane = i & 31, warp = i >> 5;
     int s = -1;
@@ -418,6 +428,7 @@ __global__ void hit_select_multi_kernel(const int32_t* __restrict__ ids, const i
 
 __global__ void add_hits_kernel(float* __restrict__ parts, const float* __restrict__ hit_out,
                                 const int32_t* __restrict__ dst, const int32_t* __restrict__ count, int n_embd) {
+    STRATA_PDL_ENTRY();
     const int h = blockIdx.y;
     if (h >= *count) return;
     const size_t row = (size_t) dst[h] * (size_t) n_embd;
@@ -429,7 +440,7 @@ __global__ void add_hits_kernel(float* __restrict__ parts, const float* __restri
 void moe_hit_select(const int32_t* ids, const int32_t* res_row, int k, int n_expert, int32_t* slot, int32_t* dst,
                     int32_t* count, void* stream) {
     if (k < 1 || k > 32) { std::fprintf(stderr, "moe_hit_select: k must be 1..32\n"); std::exit(1); }
-    hit_select_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(ids, res_row, k, n_expert, slot, dst, count);
+    strata::kernels::pdl::launch(hit_select_kernel, 1, 32, 0, (cudaStream_t) stream, ids, res_row, k, n_expert, slot, dst, count);
     check("moe_hit_select", stream);
 }
 
@@ -446,21 +457,19 @@ void moe_hit_grouped_s2_dev(const uint8_t* blob_base, const int32_t* slot_index,
     float* h_scales = (float*) ((uint8_t*) scratch + gu_bytes + q8_bytes);
     {
         const long long rows = cap * 2LL * FF;
-        gu_kernel<<<(unsigned) ((rows + warps - 1) / warps), THREADS, 0, cs>>>(
-            blob_base, slot_index, blob_bytes, x_q8_0, x_scales, gate_up, (int) cap, d_count);
+        strata::kernels::pdl::launch(gu_kernel, (unsigned) ((rows + warps - 1) / warps), THREADS, 0, cs, blob_base, slot_index, blob_bytes, x_q8_0, x_scales, gate_up, (int) cap, d_count, nullptr, 0);
         check("moe_hit_grouped_s2_dev/gu", stream);
     }
     {
         const long long pairs = cap * (long long) FF;
-        swiglu_kernel<<<(unsigned) ((pairs + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate_up, pairs);
+        strata::kernels::pdl::launch(swiglu_kernel, (unsigned) ((pairs + THREADS - 1) / THREADS), THREADS, 0, cs, gate_up, pairs);
         check("moe_hit_grouped_s2_dev/swiglu", stream);
     }
     if (x_scales != nullptr) quantize_q8_0_scaled(gate_up, h_q8_0, h_scales, cap * (int64_t) FF, stream);
     else quantize_q8_0(gate_up, h_q8_0, cap * (int64_t) FF, stream);
     {
         const long long rows = cap * (long long) H;
-        down_kernel<<<(unsigned) ((rows + warps - 1) / warps), THREADS, 0, cs>>>(
-            blob_base, slot_index, dst_index, blob_bytes, h_q8_0, x_scales != nullptr ? h_scales : nullptr, out,
+        strata::kernels::pdl::launch(down_kernel, (unsigned) ((rows + warps - 1) / warps), THREADS, 0, cs, blob_base, slot_index, dst_index, blob_bytes, h_q8_0, x_scales != nullptr ? h_scales : nullptr, out,
             (int) cap, d_count);
         check("moe_hit_grouped_s2_dev/down", stream);
     }
@@ -469,7 +478,7 @@ void moe_hit_grouped_s2_dev(const uint8_t* blob_base, const int32_t* slot_index,
 void moe_hit_select_multi(const int32_t* ids, const int32_t* res_row, int n, int n_expert, int32_t* slot, int32_t* dst,
                           int32_t* count, void* stream) {
     if (n < 1 || n > 128) { std::fprintf(stderr, "moe_hit_select_multi: n must be 1..128\n"); std::exit(1); }
-    hit_select_multi_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, res_row, n, n_expert, slot, dst, count);
+    strata::kernels::pdl::launch(hit_select_multi_kernel, 1, 128, 0, (cudaStream_t) stream, ids, res_row, n, n_expert, slot, dst, count);
     check("moe_hit_select_multi", stream);
 }
 
@@ -486,21 +495,19 @@ void moe_hit_grouped_s2_multi(const uint8_t* blob_base, const int32_t* slot_inde
     float* h_scales = (float*) ((uint8_t*) scratch + gu_bytes + q8_bytes);
     {
         const long long rows = cap * 2LL * FF;
-        gu_kernel<<<(unsigned) ((rows + warps - 1) / warps), THREADS, 0, cs>>>(
-            blob_base, slot_index, blob_bytes, x_q8_0, x_scales, gate_up, (int) cap, d_count, dst_index, k_per_token);
+        strata::kernels::pdl::launch(gu_kernel, (unsigned) ((rows + warps - 1) / warps), THREADS, 0, cs, blob_base, slot_index, blob_bytes, x_q8_0, x_scales, gate_up, (int) cap, d_count, dst_index, k_per_token);
         check("moe_hit_grouped_s2_multi/gu", stream);
     }
     {
         const long long pairs = cap * (long long) FF;
-        swiglu_kernel<<<(unsigned) ((pairs + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate_up, pairs);
+        strata::kernels::pdl::launch(swiglu_kernel, (unsigned) ((pairs + THREADS - 1) / THREADS), THREADS, 0, cs, gate_up, pairs);
         check("moe_hit_grouped_s2_multi/swiglu", stream);
     }
     if (x_scales != nullptr) quantize_q8_0_scaled(gate_up, h_q8_0, h_scales, cap * (int64_t) FF, stream);
     else quantize_q8_0(gate_up, h_q8_0, cap * (int64_t) FF, stream);
     {
         const long long rows = cap * (long long) H;
-        down_kernel<<<(unsigned) ((rows + warps - 1) / warps), THREADS, 0, cs>>>(
-            blob_base, slot_index, dst_index, blob_bytes, h_q8_0, x_scales != nullptr ? h_scales : nullptr, out,
+        strata::kernels::pdl::launch(down_kernel, (unsigned) ((rows + warps - 1) / warps), THREADS, 0, cs, blob_base, slot_index, dst_index, blob_bytes, h_q8_0, x_scales != nullptr ? h_scales : nullptr, out,
             (int) cap, d_count);
         check("moe_hit_grouped_s2_multi/down", stream);
     }
@@ -555,6 +562,7 @@ __global__ void __launch_bounds__(256) gu_grouped_kernel(const unsigned long lon
                                                          const uint8_t* __restrict__ x_q8_0,
                                                          const float* __restrict__ x_scales,
                                                          float* __restrict__ gate_up, int cap_entries) {
+    STRATA_PDL_ENTRY();
     __shared__ int xs_q[GMAX][H / 4];          // the entries' int8 activations as words (2560 B each)
     __shared__ float xs_d[GMAX][H / 32];
     const int g = blockIdx.y;
@@ -620,6 +628,7 @@ __global__ void __launch_bounds__(256) down_grouped_kernel(const unsigned long l
                                                            const uint8_t* __restrict__ h_q8_0,
                                                            const float* __restrict__ h_scales,
                                                            float* __restrict__ out) {
+    STRATA_PDL_ENTRY();
     __shared__ int hs_q[GMAX][FF / 4];
     __shared__ float hs_d[GMAX][FF / 32];
     const int g = blockIdx.y;
@@ -670,6 +679,7 @@ __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, in
                                       long long blob, unsigned long long* __restrict__ grp_ptr,
                                       int32_t* __restrict__ grp_start, int32_t* __restrict__ counts,
                                       int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) {
+    STRATA_PDL_ENTRY();
     __shared__ int e_s[128], first_s[128], size_s[128], gidx_s[128], gstart_s[129];
     const int i = threadIdx.x;
     const int e = i < n ? ids[i] : -1;
@@ -713,7 +723,7 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
                         int32_t* ent_tok, void* stream) {
     if (n < 1 || n > 128) { std::fprintf(stderr, "moe_group_resident: n must be 1..128\n"); std::exit(1); }
-    group_resident_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n, k_per_tok, base, (long long) blob, grp_ptr,
+    strata::kernels::pdl::launch(group_resident_kernel, 1, 128, 0, (cudaStream_t) stream, ids, n, k_per_tok, base, (long long) blob, grp_ptr,
                                                                grp_start, counts, ent_dst, ent_tok);
     check("moe_group_resident", stream);
 }
@@ -730,20 +740,18 @@ void grouped_s2_run(const unsigned long long* grp_ptr, const int32_t* grp_start,
     uint8_t* h_q8_0 = (uint8_t*) scratch + gu_bytes;
     float* h_scales = (float*) ((uint8_t*) scratch + gu_bytes + q8_bytes);
     {
-        gu_grouped_kernel<H, FF><<<dim3((unsigned) (2 * FF / GU_ROWS), (unsigned) cap_groups), 256, 0, cs>>>(
-            grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+        strata::kernels::pdl::launch(gu_grouped_kernel<H, FF>, dim3((unsigned) (2 * FF / GU_ROWS), (unsigned) cap_groups), 256, 0, cs, grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
         check("moe_grouped_s2/gu", stream);
     }
     {
         const long long pairs = cap_entries * (long long) FF;
-        swiglu_kernel<<<(unsigned) ((pairs + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate_up, pairs);
+        strata::kernels::pdl::launch(swiglu_kernel, (unsigned) ((pairs + THREADS - 1) / THREADS), THREADS, 0, cs, gate_up, pairs);
         check("moe_grouped_s2/swiglu", stream);
     }
     if (x_scales != nullptr) quantize_q8_0_scaled(gate_up, h_q8_0, h_scales, cap_entries * (int64_t) FF, stream);
     else quantize_q8_0(gate_up, h_q8_0, cap_entries * (int64_t) FF, stream);
     {
-        down_grouped_kernel<H, FF><<<dim3((unsigned) (H / D_ROWS), (unsigned) cap_groups), 256, 0, cs>>>(
-            grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, x_scales != nullptr ? h_scales : nullptr, out);
+        strata::kernels::pdl::launch(down_grouped_kernel<H, FF>, dim3((unsigned) (H / D_ROWS), (unsigned) cap_groups), 256, 0, cs, grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, x_scales != nullptr ? h_scales : nullptr, out);
         check("moe_grouped_s2/down", stream);
     }
 }
@@ -772,7 +780,7 @@ void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const i
                  int64_t n_embd, void* stream) {
     if (cap <= 0) return;
     const dim3 grid((unsigned) ((n_embd + 255) / 256 < 8 ? (n_embd + 255) / 256 : 8), (unsigned) cap);
-    add_hits_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(parts, hit_out, dst, count, (int) n_embd);
+    strata::kernels::pdl::launch(add_hits_kernel, grid, 256, 0, (cudaStream_t) stream, parts, hit_out, dst, count, (int) n_embd);
     check("moe_hit_add", stream);
 }
 
@@ -794,13 +802,10 @@ void moe_hit_grouped_s2_cpu_order(const uint8_t* blob_base, const int32_t* slot_
     float* hs = (float*) (hq + q8_bytes);
     float* hh = (float*) ((uint8_t*) hs + scale_bytes);
     float* xh = (float*) ((uint8_t*) hh + scale_bytes);
-    activation_correction_kernel<<<(H / 32 + THREADS - 1) / THREADS, THREADS, 0, cs>>>(
-        x_q8_0, x_scales, xh, H / 32);
+    strata::kernels::pdl::launch(activation_correction_kernel, (H / 32 + THREADS - 1) / THREADS, THREADS, 0, cs, x_q8_0, x_scales, xh, H / 32);
     check("cpu_order/input_correction", stream);
     const int rows_per_block = THREADS / 8;
-    cpu_order_projection_kernel<false><<<(unsigned) ((n_hits * 2 * FF + rows_per_block - 1) / rows_per_block),
-                                            THREADS, 0, cs>>>(
-        blob_base, slot_index, dst_index, blob_bytes, x_q8_0, x_scales, xh, gu, (int) n_hits);
+    strata::kernels::pdl::launch(cpu_order_projection_kernel<false>, (unsigned) ((n_hits * 2 * FF + rows_per_block - 1) / rows_per_block), THREADS, 0, cs, blob_base, slot_index, dst_index, blob_bytes, x_q8_0, x_scales, xh, gu, (int) n_hits);
     check("cpu_order/gate_up", stream);
     if (gate_up_trace != nullptr &&
         cudaMemcpyAsync(gate_up_trace, gu, (size_t) n_hits * 2 * FF * sizeof(float),
@@ -808,15 +813,11 @@ void moe_hit_grouped_s2_cpu_order(const uint8_t* blob_base, const int32_t* slot_
         std::fprintf(stderr, "cpu_order/gate_up_trace copy failed\n");
         std::exit(1);
     }
-    cpu_order_swiglu_kernel<<<(unsigned) ((n_hits * FF + THREADS - 1) / THREADS), THREADS, 0, cs>>>(
-        gu, (int) n_hits * FF);
+    strata::kernels::pdl::launch(cpu_order_swiglu_kernel, (unsigned) ((n_hits * FF + THREADS - 1) / THREADS), THREADS, 0, cs, gu, (int) n_hits * FF);
     check("cpu_order/swiglu", stream);
-    cpu_order_quantize_kernel<<<(unsigned) ((n_hits * (FF / 32) + THREADS - 1) / THREADS), THREADS, 0, cs>>>(
-        gu, hq, hs, hh, (int) n_hits * (FF / 32));
+    strata::kernels::pdl::launch(cpu_order_quantize_kernel, (unsigned) ((n_hits * (FF / 32) + THREADS - 1) / THREADS), THREADS, 0, cs, gu, hq, hs, hh, (int) n_hits * (FF / 32));
     check("cpu_order/intermediate_quantize", stream);
-    cpu_order_projection_kernel<true><<<(unsigned) ((n_hits * H + rows_per_block - 1) / rows_per_block),
-                                           THREADS, 0, cs>>>(
-        blob_base, slot_index, dst_index, blob_bytes, hq, hs, hh, out, (int) n_hits);
+    strata::kernels::pdl::launch(cpu_order_projection_kernel<true>, (unsigned) ((n_hits * H + rows_per_block - 1) / rows_per_block), THREADS, 0, cs, blob_base, slot_index, dst_index, blob_bytes, hq, hs, hh, out, (int) n_hits);
     check("cpu_order/down", stream);
 }
 

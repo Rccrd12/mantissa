@@ -303,6 +303,7 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/elementwise.cu
                           src/kernels/cuda/bf16_gemv.cu
                           src/kernels/cuda/native_mmvq.cu
+                          src/kernels/cuda/dense_tc.cu
                           src/kernels/cuda/native_bf16.cu
                           src/kernels/cuda/native_gr_norm.cu
                           src/kernels/cuda/native_moe.cu
@@ -330,6 +331,7 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
+                          src/kernels/cuda/pdl.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
@@ -360,6 +362,20 @@ if(STRATA_ENABLE_CUDA)
     # (its double reference is the long part: ~1 min on a 3 GHz desktop CPU since it reads the FP16 values once;
     # the bound leaves room for a slower CPU under ctest -j)
     set_tests_properties(pf_wmma_parity PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+  endif()
+  # the VRAM experts with several tokens a group (a weight row read once for 2 or 4 of them) against each token in a
+  # group of its own, bit for bit, every expert format (GPU, synthetic, no model); skips with 77 without a GPU
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    add_executable(hit_multi_parity src/kernels/hit_multi_parity.cpp)
+    target_include_directories(hit_multi_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(hit_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME hit_multi_parity COMMAND hit_multi_parity)
+    set_tests_properties(hit_multi_parity PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    add_executable(dense_tc_parity src/kernels/dense_tc_parity.cpp)
+    target_include_directories(dense_tc_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(dense_tc_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME dense_tc_parity COMMAND dense_tc_parity)
+    set_tests_properties(dense_tc_parity PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
   endif()
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/ggml)
   target_include_directories(strata_kernels PRIVATE third_party/ggml)
@@ -746,7 +762,8 @@ endif()
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests, exactly as P2.S3 specifies.
 # Plan v0.3 P6: speculation components that need no GPU.
-add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp)
+add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
+                               src/spec/draft_switch.cpp)
 target_include_directories(strata_spec PUBLIC include)
 if(STRATA_BUILD_TESTS)
   add_executable(suffix_drafter_test src/spec/suffix_drafter_test.cpp)
@@ -762,6 +779,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(draft_cost_test src/spec/draft_cost_test.cpp)
   target_link_libraries(draft_cost_test PRIVATE strata_spec)
   add_test(NAME draft_cost_test COMMAND draft_cost_test)
+  # the serve loop's choice between the MTP and DFlash 2 drafters (--draft-switch): simulated prose, code and JSON
+  add_executable(draft_switch_test src/spec/draft_switch_test.cpp)
+  target_link_libraries(draft_switch_test PRIVATE strata_spec)
+  add_test(NAME draft_switch_test COMMAND draft_switch_test)
   # the serve loop's conversation-cache retention policy (header-only, no library to link)
   add_executable(conv_cache_test src/program/conv_cache_test.cpp)
   target_include_directories(conv_cache_test PRIVATE include)
@@ -916,6 +937,13 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(native_split_test src/kernels/cpu/native_split_test.cpp)
     target_link_libraries(native_split_test PRIVATE strata_kernels_cpu)
     add_test(NAME native_split_test COMMAND native_split_test)
+    # a native layer's CPU experts through the pool: the one batch a layer, and the three phases, bit for bit
+    add_executable(pool_native_test src/kernels/cpu/pool_native_test.cpp)
+    target_link_libraries(pool_native_test PRIVATE strata_kernels_cpu)
+    add_test(NAME pool_native_test COMMAND pool_native_test 2000)
+    add_test(NAME pool_native_test_phases COMMAND pool_native_test 500)
+    set_tests_properties(pool_native_test PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MANTISSA_POOL_SPIN_US=50")
+    set_tests_properties(pool_native_test_phases PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MANTISSA_POOL_FUSED=0")
     # a native layer whose gate and up are of two types (as some mixed quants keep): layout, rows vs ggml-cpu, pack index
     add_executable(native_mixed_test src/kernels/cpu/native_mixed_test.cpp)
     target_link_libraries(native_mixed_test PRIVATE strata_kernels_cpu)

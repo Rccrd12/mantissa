@@ -343,12 +343,14 @@ class Qwen4Quants(unittest.TestCase):
         self.assertEqual(asked, [[s1]])
 
     def test_recommended(self):
-        """On a card under 10 GiB, ISTA-DASLab's GSQ-RCO IQ3_XXS whatever the RAM; on a larger one the largest quant whose
-        experts, less the VRAM cache beyond an 8 GB GPU's, leave QWEN4_RAM_HEADROOM_GIB of the RAM, else the smallest."""
+        """On a card under 10 GiB ISTA-DASLab's GSQ-RCO IQ3_XXS, whatever the RAM; on a
+        larger one the largest quant whose experts, less the VRAM cache beyond an 8 GB GPU's, leave
+        QWEN4_RAM_HEADROOM_GIB of the RAM (never less than UD-IQ4_XS from 32 GB), else the smallest."""
         rec = mantissa.recommended_qwen_quant
-        for ram, vram in ((31.6, 8.0), (31.6, 7.96), (23.6, 8.0), (15.6, 8.0), (28.0, 8.0), (63.0, 8.0), (31.6, 6.0),
-                          (31.6, 4.0)):
+        for ram, vram in ((23.6, 8.0), (15.6, 8.0), (28.0, 8.0), (23.6, 6.0), (28.9, 7.96),
+                          (31.6, 8.0), (31.6, 7.96), (29.5, 8.0), (63.0, 8.0), (31.6, 6.0), (31.6, 4.0)):
             self.assertEqual(rec(ram, vram), GSQ, (ram, vram))
+        self.assertEqual(rec(31.6, 10.0), "qwen4-35b-q4_k_xl")   # (a larger card: the largest that fits, IQ4_XS or more)
         self.assertEqual(rec(63.0, 16.0), "qwen4-35b-q4_k_xl")
         self.assertEqual(rec(31.6, 16.0), "qwen4-35b-q4_k_xl")
         self.assertEqual(rec(15.6, 16.0), GSQ)
@@ -357,7 +359,8 @@ class Qwen4Quants(unittest.TestCase):
 
     def test_choice(self):
         """--qwen-quant wins; --yes takes the recommended one on a first setup and the one set up before otherwise;
-        no RAM reading (an older caller): the one before, else UD-Q4_K_S; 8 GB + 32 GB recommends GSQ-RCO IQ3_XXS."""
+        no RAM reading (an older caller): the one before, else UD-Q4_K_S; 8 GB with 32 or 24 GB recommends GSQ-RCO
+        IQ3_XXS."""
         pick = mantissa.choose_qwen_quant
         yes = lambda q=None: type("A", (), {"qwen_quant": q, "yes": True})()   # noqa: E731
         before = {"installer": {"qwen_quant": "qwen4-35b-iq4_xs"}}
@@ -391,6 +394,50 @@ class Qwen4(unittest.TestCase):
         self.assertEqual(Q.config_stem("qwen", Q4), "mantissa-qwen4-35b")
         for name in ("qwen4-35b", "Qwen4-35B-A3B", "qwen4-35b-a3b-ud-q4_k_s", "qwen4"):
             self.assertEqual(Q.resolve(name), ("qwen", Q4), name)
+
+    def test_updated_mtp_layer_pinned(self):
+        """2.0.1: Qwen's updated MTP layer, one Q8_0 file for every quant at a pinned commit (not a quant: its manifest
+        is not named download_qwen4_35b*.json, which Lumo lists as quants); the drafter built from it drafts in windows
+        of 3, and with DFlash 2 on the PC the two take turns by the text (Drafting Auto)."""
+        m = mantissa.qwen_mtp_model()
+        self.assertEqual((m["repo"], m["revision"], m["folder"], m["layer"]),
+                         ("unsloth/Qwen4-35B-A3B-GGUF", "400b9113d44de8dfb8541a690aebbeaf8f597d3b", "MTP", "2026-12-07"))
+        self.assertEqual(m["files"], {"mtp-Qwen4-35B-A3B-Q8_0.gguf": 2006805984})
+        self.assertEqual(m["sha256"]["mtp-Qwen4-35B-A3B-Q8_0.gguf"],
+                         "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6")
+        self.assertEqual(mantissa.file_url(m, "mtp-Qwen4-35B-A3B-Q8_0.gguf"),
+                         "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/"
+                         "400b9113d44de8dfb8541a690aebbeaf8f597d3b/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
+        self.assertFalse(mantissa.QWEN4_MTP_MANIFEST.name.startswith("download_qwen4_35b"))
+        d = self.d / "Qwen4-35B-A3B-UD-IQ4_XS"
+        pack = d / "pack"
+        (pack / "tokenizer").mkdir(parents=True)
+        (pack / "mtp").mkdir()
+        (pack / "mtp" / "dense.txt").write_text("x")
+        (pack / "mtp" / Q.MTP_SOURCE).write_text(json.dumps({"file": "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+                                                             "layer": "2026-12-07"}))
+        a = type("A", (), dict(port=None, env=[], host=None, api_key=None))()
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536, self.d, d,
+                                           None, Q4, d / "g2.gguf", None, "int8")
+            args = json.loads(p.read_text())["args"]
+            self.assertEqual(args[args.index("--spec") + 1], "3")
+            self.assertEqual(args[args.index("--spec-min-p") + 1], "0.3")   # (its second draft only when likely)
+            p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536, self.d, d,
+                                           None, Q4, d / "g2.gguf", None, "int8", dflash2=self.d / "df")
+        cfg = json.loads(p.read_text())
+        args = cfg["args"]   # (Drafting Auto: the new MTP drafter and DFlash 2 take turns by the text)
+        self.assertEqual((args[args.index("--spec") + 1], "--dflash2" in args, mantissa.DRAFT_SWITCH in args),
+                         ("8", True, True))
+        self.assertNotIn("dflash2_off", cfg)
+        self.assertEqual(mantissa.without_dflash2(["--mtp", str(pack / "mtp"), "--spec", "8", "--dflash2", "x",
+                                                   mantissa.DRAFT_SWITCH]),
+                         ["--mtp", str(pack / "mtp"), "--spec", "3"])
+        (pack / "mtp" / Q.MTP_SOURCE).unlink()       # (the drafter of the model's own layer: windows of 2, no min-p)
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            args = json.loads(mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536,
+                                                         self.d, d, None, Q4, d / "g2.gguf", None, "int8").read_text())["args"]
+        self.assertEqual((args[args.index("--spec") + 1], "--spec-min-p" in args), ("2", False))
 
     def test_manifest_pinned(self):
         m = mantissa.qwen_entry(Q4)

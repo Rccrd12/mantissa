@@ -27,7 +27,9 @@ What the setup writes into the config's `"args"`, and why:
 | `--expert-profile P` | the pack's `expert-profile.bin` | which experts start in VRAM; `tools/make_profile.py` writes one from your own routing traces (`--dump-routing`) |
 | `--expert-profile-learned P` | the server sets it (`MANTISSA_EXPERT_PROFILE_LEARNED`): `<config>.experts-learned.bin` beside the run's config | the VRAM tier starts from P instead of `--expert-profile` when P is there and fits the model, and the engine writes what its adaptive tier learned there (the experts in VRAM first, then by the routing it counted) after requests, at most every 30 s, and when it ends: a start begins with the experts this PC's conversations use, not the pack's general profile. `MANTISSA_LEARNED_EXPERTS=0`: off |
 | `--adapt-every 1 --adapt-swaps 24` | on | the adaptive tier moves the experts a conversation uses most into VRAM, a few at a time every round |
-| `--spec 2`, `--mtp DIR` | on | the model's own MTP block drafts tokens in windows of 2 (its 256 experts in 2-bit Q2_0); every draft is checked by the model, so the answer is the same with or without it |
+| `--spec 3`, `--mtp DIR` | on | the model's MTP block drafts tokens in windows of 3 (2 drafts a round) when it was built from the layer Qwen updated on 2026-12-07, of 2 when it was built from the one in the model's own file (its 256 experts in 2-bit Q2_0); every draft is checked by the model, so the answer is the same with or without it. `--mtp-max-t 2` drafts 1 a round again |
+| `--spec-min-p 0.3` | with the updated layer's drafter | a window's second draft only when the drafter gives it a 30% chance or more: on the 8 GB laptop code 90.2 tok/s against 87.1 with windows of 3 always, chat 79.2 against 75.1, prose 79.8 against 79.3. A request's `spec_min_p` sets its own |
+| `--draft-switch` (with `--dflash2 DIR`, `--spec 8`) | with the updated layer's drafter and DFlash 2 (Drafting Auto on the Models page) | both drafters loaded, and each round drafted by the one that has been committing more tokens a millisecond on the text being written: the MTP on prose, chat and code, DFlash 2 where most of its block of 8 holds (structured output: JSON, tables). The other drafter is tried for a few rounds now and then (less often after trials that change nothing), and DFlash 2 at once after 4 rounds where every MTP draft held; the drafter changes only when a trial shows a clear lead. Both follow every committed token, so a switch costs nothing to catch up. The MTP's windows are 3 rows unless `--mtp-max-t` says. The answer is the same. Both drafters take ~0.47 GB more VRAM than one (on 8 GB, 2190 experts in the GPU's cache instead of 2590) |
 | `--prefill auto` | `auto` up to 12 GB; 2048 from 16 GB | `auto`: prompts read in the largest chunk the expert cache can lend its buffers (8192 down to 256; 4096 on 8 GB), so a small card's first prompt does not run out of memory; on 8 GB an 8192-token prompt read 27-31% faster than in chunks of 2048, the same decode. A number: chunks of that many tokens |
 | `--experts-from-gguf auto` | auto | the experts read straight from the GGUF into RAM (18 GiB, which a 32 GB PC holds whole) |
 | `--ple-io direct --ple-inflight 256` | on | the per-layer n-gram table (the second GGUF shard) read row by row, unbuffered, 256 rows in flight |
@@ -43,10 +45,94 @@ instead of to the CPU), `--spec-min-p` (how sure the drafter must be to extend a
 threads that compute experts), and prints a value only when it beats the engine's own choice by more than 3%. Put
 what it prints into the config's `"args"`.
 
+**The CPU's experts, one batch a layer.** The experts of a layer missing from VRAM are computed by the CPU pool in one
+batch: each expert's gate/up rows in parts, then, as soon as its own parts are done and its intermediate quantized (by
+the thread that finished the last part), its down rows, with the last parts of each list a quarter of the others. Until
+2.0.1 these were three steps with a wait for every thread between them, so on a CPU with fast and slow cores (P- and
+E-cores) every layer waited twice for the slowest one. The results are the same bits. `MANTISSA_POOL_FUSED=0` keeps
+the three steps (an A/B arm), `MANTISSA_POOL_TASKS=k` sets the parts per thread (default 8 in one batch, 3 in steps).
+
+**The VRAM experts, a weight row once for several tokens.** In a decode window of several tokens an expert in VRAM is
+often routed by more than one of them (on JSON, windows of 8 tokens, most of them). Its gate/up and down rows are now
+read and decoded once for 4, 3 or 2 of those tokens at a time instead of once per token: each block's weights decoded
+once and applied to every token's activations, the IQ3_XXS grid read from shared memory, and the groups of experts
+shared by at most 24 rows of thread blocks (`MANTISSA_HIT_GY=n` sets the 24, 0 for one row per group). The sums are the
+same bits. On an RTX 5070 Laptop (Qwen4 35B IQ3_XXS, JSON) the VRAM experts take 10.4 ms a window instead of 14.8; the
+tokens a second gain less (+1.6%), because the GPU then waits on the CPU's experts. `MANTISSA_HIT_MULTI=0` keeps one
+token at a time (an A/B arm). A down row of 16 calls (n_ff 512 of an i-quant) takes two a warp instead of leaving
+half of its warp idle (`MANTISSA_DOWN_H16=0`: a warp a row), and the swiglu and the q8_1 quantize between gate/up and
+down are one kernel over the entries the window uses (`MANTISSA_EXPERT_FUSE=0`: two, over every possible entry); the
+same bits either way.
+
+**The window's size after slow rounds.** DFlash 2's window takes the size that commits the most tokens a millisecond by
+each size's measured round time. A round's time moves with the experts it reads, not only with its size, so a few slow
+rounds of 8 rows could price 8 rows out, and a size not chosen is not measured again: on JSON with UD-IQ4_XS, 7 rows
+stayed for 189 rounds where 8 commit 12% more a millisecond. A size not measured for 32 rounds is now tried again
+(while its drafts likely hold), its round replacing its old figure. `MANTISSA_WINDOW_RECHECK=n` sets the 32
+(0: 256, as before). Each size's figure is the lower median of its last 8 rounds, and the round that captures a
+size's graph does not count: a round's time has a long tail that does not depend on its size (JSON, IQ3_XXS: 8 rows
+52 ms at the median, 113 at p90), and a running mean carried the stalls into the figure of the size chosen most while
+a size probed a few times kept its quiet rounds; 8 rows' capture (283 ms) and a cold round (305) kept 5 and 6 rows for
+37 rounds (`MANTISSA_WINDOW_ROBUST=0`: the running mean, the capture counted, as before). `MANTISSA_WINDOW_TRACE=1` writes each window's choice to stderr (`WT` lines).
+
+**The PCIe share (with `--pcie-frac N`).** Of a layer's experts missing from VRAM, a share goes over PCIe only on a
+layer with 4 or more of them (as Basalt does; `MANTISSA_PCIE_MIN_MISS=n` sets the 4), the ones with the most rows first
+(`MANTISSA_PCIE_BY_ROWS=0`: in routing order). `MANTISSA_PCIE_MODE=dma` moves them with the copy engine (the layer's
+blobs in one call on CUDA 12.8 or newer, `MANTISSA_DMA_BATCH=0` one call each), `kernel` with a copy kernel;
+`MANTISSA_PCIE_FRAC=x` sets the share when the config does not. On an RTX 50 with DFlash 2 the dense projections on
+tensor cores (below) leave the GPU waiting for the CPU's experts, and a share of 0.55 with the copy kernel (scaled
+down on a link under 20 GB/s) pays where the CPU computes a missed expert slower than the link carries it: decoding
+starts at 0, and every 48 windows (and 1 GB of rows) the CPU's speed over its expert rows (the `pool multi` line's
+GB/s) is set against the link's probe; a light stretch reads slow (UD-IQ4_XS, chat: 16 GB/s once against 35-45), so
+the share changes only when two such periods in a row agree, at most 4 times. It is taken under 1.15x the link's
+speed and kept under 1.3x (the reading falls with the CPU's load: IQ3_XXS reads 23 GB/s at 0, 17-22 with the share). On the laptop the IQ3_XXS pack's rows run at 18-21 GB/s against 21-25 (the share: JSON 142 -> 170
+tok/s, prose and chat even), the UD-IQ4_XS pack's at 43-46 (the share: JSON 150 -> 131), so the first takes it and
+the second does not (`MANTISSA_PCIE_AUTO=0`: the share at once). The copy kernel runs on a stream of its own beside
+the layer's VRAM experts, with 1 block a multiprocessor (`MANTISSA_PCIE_SIDE_BLOCKS=n`), so the link and VRAM work
+at once: on the laptop (JSON, IQ3_XXS) 38.9 -> 36.3 ms a window; more blocks take SMs from the VRAM experts
+(`MANTISSA_PCIE_SIDE=0`: the copy after the VRAM experts, as before); the same bits. Elsewhere it stays off (without the tensor cores, at
+0.55: JSON +4.8%, conversation -6%); `MANTISSA_PCIE_FRAC_NATIVE=x` sets the default share.
+
+**The CPU's i-quant rows on AVX-VNNI.** On a CPU with AVX-VNNI (Intel Core 12th gen and Core Ultra, AMD Zen 5) the
+IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S and IQ4_XS expert rows add each token's products with one `vpdpwssd`, as the K-quant
+rows already did; the same bits. An IQ3_XXS expert routed by one token of the window (on JSON most of the CPU's) takes
+its own one-token dot there too, as does IQ3_S, their grid rows read by one gather (`MANTISSA_IQ3_GATHER=0`: scalar
+loads).
+`MANTISSA_NO_AVXVNNI_IQ=1` keeps the AVX2 form.
+
+**RTX 50: the dense projections on int8 tensor cores (on by default on an RTX 50).** A decode window's GDN qkv, z and
+output projections, QSA q and output projections and the output head run with Basalt's dense kernels (MIT):
+each 32-value block's integer dot for 16 rows and 8 tokens in one `mma.sync`, the weights staged in shared memory by
+bulk copies. Compute capability 9.0 or newer (on consumer cards the RTX 50 series); Q4_K, Q5_K, Q6_K, Q3_K, Q8_0,
+IQ4_XS and IQ3_S weights, the others keep the mat-vec. The same terms as the mat-vec added in another order, so the
+logits agree to a float rounding, not in bits, so a greedy answer can take another path (the laptop's JSON test
+puts a newline after its opening bracket, then writes the same items). On the laptop the projections take 3.1 ms less a window and the head 1.7 ms less. On by
+default on compute capability 12.x (the RTX 50, where it was measured); `MANTISSA_DENSE_TC=1` takes it on 9.0 and
+newer, `=0` turns it off. `MANTISSA_DENSE_TC_MASK` picks the projections (1 GDN qkv, 2 GDN z, 4 GDN out, 8 QSA q, 16
+QSA out, 64 the output head; default 95, all).
+
+**RTX 50: the kernels launched as programmatic dependents (off by default).** `MANTISSA_PDL=1` launches the decode
+window's kernels, about a thousand in a row, with programmatic dependent launch on a GPU of compute capability 9.0 or
+newer (among consumer cards only the RTX 50 series): each one is scheduled while the one before it finishes and waits
+on the GPU for its results, instead of being scheduled only after it. Every token comes out the same. On an RTX 5070
+Laptop (WDDM, Qwen4 35B, basalt-bench's prompts) it measured the same speed within the noise, because the window waits
+on the CPU's experts rather than on the gaps between kernels, so it stays off; it may help where the experts all sit
+in VRAM. The start prints `programmatic dependent launch on`. It needs CUDA 12.3 or newer, runtime and driver.
+`tools/dflash2_bench.py --pdl-ab` measures it against the launches of before, in turns, and checks that both write
+the same tokens.
+
 **The hyper-connection weights** (`hc_*`, 240 small matrices) are read straight from the GGUF's Q8_0 blocks instead
 of the pack's BF16 copy: about 320 MB of VRAM goes to the expert cache instead (on the 8 GB laptop 1354 slots instead
 of 1187, and +5-6 tok/s decode in the field tests). Answers can differ slightly from the BF16 copy, because they use
 the file's exact values. `MANTISSA_HC_NATIVE=0` goes back to the BF16 copy.
+In a decode window the read's norm takes a block per token and stream instead of one per token (a window's 8 blocks
+left most of the GPU idle), and its down step copies the next activation tile in while it uses this one; the same
+bits. `MANTISSA_HC_NORM_SPLIT=0` keeps a block per token, `MANTISSA_HC_DOWN_DB=0` one tile at a time.
+Each weight chunk is turned into floats once for all the window's tokens (a byte permute and an add, not an I2F), the
+activations sit in shared memory without bank conflicts, the up step keeps its activations in registers and reduces
+the window's sums together, and both steps are built once a window size so a chunk's dots run side by side: on the
+laptop (IQ3_XXS, JSON) down + up went from 5.4 to 4.5 ms a round, the same bits. `MANTISSA_HC_UP_REG=0` brings back
+the up step of shared-memory reads, `MANTISSA_HC_STATIC_T=0` the window size read at run time.
 
 ## Inkling 2 Mini
 

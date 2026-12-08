@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
@@ -26,6 +27,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
                                                                         const float* __restrict__ q_idx,
                                                                         const int32_t* __restrict__ steps,
                                                                         int64_t max_blocks, float* __restrict__ out) {
+    STRATA_PDL_ENTRY();
     const int64_t qi = blockIdx.y;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
@@ -60,6 +62,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
                                                                               const float* __restrict__ q_idx,
                                                                               const int32_t* __restrict__ steps, int nq,
                                                                               int64_t max_blocks, float* __restrict__ out) {
+    STRATA_PDL_ENTRY();
     const int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5);
     if (b >= max_blocks) return;
     const int lane = threadIdx.x & 31;
@@ -96,6 +99,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
 __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restrict__ scores,
                                                             const int32_t* __restrict__ steps, int64_t max_blocks,
                                                             int64_t cap, int32_t* __restrict__ ids) {
+    STRATA_PDL_ENTRY();
     __shared__ int hist[256];
     __shared__ int s_a[TOPK_T], s_b[TOPK_T];
     __shared__ int s_digit, s_above;
@@ -234,6 +238,7 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __res
                                                               const int32_t* __restrict__ steps, int64_t nq,
                                                               int64_t max_blocks, int64_t reach,
                                                               float* __restrict__ out) {
+    STRATA_PDL_ENTRY();
     extern __shared__ __align__(16) float sm[];
     float* sQ = sm;                                   // [TC_QT][TC_QS]
     float* sK = sm + TC_QT * TC_QS;                   // [TC_NB][TC_KS]
@@ -322,6 +327,7 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
                                                                const float* __restrict__ q_idx,
                                                                const int32_t* __restrict__ steps,
                                                                int64_t max_blocks, float* __restrict__ out) {
+    STRATA_PDL_ENTRY();
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
@@ -381,6 +387,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
 __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __restrict__ scores,
                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
                                                               int64_t cap, int32_t* __restrict__ ids) {
+    STRATA_PDL_ENTRY();
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_warp[33];
     __shared__ int s_digit, s_above;
@@ -483,11 +490,10 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     static const bool per_query = std::getenv("MANTISSA_QSA_SCORES_PER_QUERY") != nullptr;   // the old grid, for A/B
     if (nq <= SCORE_MULTI && !per_query) {
-        block_scores_multi_kernel<<<(unsigned) ((reach + SCORE_WARPS - 1) / SCORE_WARPS), SCORE_WARPS * 32, 0,
-                                    (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
+        strata::kernels::pdl::launch(block_scores_multi_kernel, (unsigned) ((reach + SCORE_WARPS - 1) / SCORE_WARPS), SCORE_WARPS * 32, 0, (cudaStream_t) stream, pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
     } else {
         const dim3 grid((unsigned) ((reach + SCORE_WARPS - 1) / SCORE_WARPS), (unsigned) nq);
-        block_scores_kernel<<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps,
+        strata::kernels::pdl::launch(block_scores_kernel, grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream, pooled, dead, q_idx, steps,
                                                                                   max_blocks, scores);
     }
     const cudaError_t e = cudaGetLastError();
@@ -527,9 +533,9 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const int64_t per = (int64_t) TC_NB * TC_ITER;
     const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + TC_QT - 1) / TC_QT));
-    block_scores_tc_kernel<<<grid, 128, bytes, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach,
+    strata::kernels::pdl::launch(block_scores_tc_kernel, grid, 128, bytes, (cudaStream_t) stream, pooled, q_idx, steps, nq, max_blocks, reach,
                                                                          scores);
-    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
+    strata::kernels::pdl::launch(block_scores_tail_kernel, (unsigned) nq, 32, 0, (cudaStream_t) stream, dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
@@ -542,7 +548,7 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
         std::fprintf(stderr, "qsa_block_topk: unsupported geometry or cap\n");
         std::exit(1);
     }
-    block_topk_kernel<<<(unsigned) nq, TOPK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    strata::kernels::pdl::launch(block_topk_kernel, (unsigned) nq, TOPK_T, 0, (cudaStream_t) stream, scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
@@ -561,7 +567,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         std::fprintf(stderr, "qsa_block_topk: unsupported geometry or cap\n");
         std::exit(1);
     }
-    block_topk_reg_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    strata::kernels::pdl::launch(block_topk_reg_kernel, (unsigned) nq, TK_T, 0, (cudaStream_t) stream, scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }

@@ -72,7 +72,7 @@ function saidDeleted(x) {
 // (m.shown: the server's own name for a model whose API id does not say it all; others: from the id)
 const shownOf = (m) => m.shown || modelName(m.model);
 const titleOf = (m) => `${shownOf(m)} ${m.quant}`;
-const DRAFTS = {dflash2: "DFlash 2", mtp: "MTP", none: "off"};
+const DRAFTS = {auto: "Auto", dflash2: "DFlash 2", mtp: "MTP", none: "off"};
 const size = (b) => (b >= 1e8 ? `${fmt(b / 1e9, b < 1e10 ? 1 : 0)} GB` : null);
 const setUpOn = (w) => {
   const d = w ? new Date(String(w).replace(" ", "T")) : null;
@@ -396,7 +396,8 @@ function ik2Fields(m, d, s, ch, gpus) {
 const QWEN_KV = [{id: "fp16", label: "FP16", bytes: 21760}, {id: "int8", label: "INT8", bytes: 11840},
                  {id: "k8v4", label: "K8 V4", bytes: 9440}, {id: "q4_0", label: "Q4_0", bytes: 7040}];
 function qwenFields(m, d, s, ch, gpus) {
-  const mtp = m.choices.draft.includes("mtp"), df = m.choices.draft.includes("dflash2");
+  const mtp = m.choices.draft.includes("mtp"), df = m.choices.draft.includes("dflash2"),
+    auto = m.choices.draft.includes("auto");
   const kv = QWEN_KV.find((f) => f.id === d.kv) || QWEN_KV[0];
   const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 8000, unit: "experts", subLabel: "Experts in the GPU's pool"});
   const pf = AutoOr({label: "Prompt chunk", k: "prefill", d, dflt: 4096, unit: "tokens", subLabel: "Tokens a prompt is read in at a time"});
@@ -408,10 +409,12 @@ function qwenFields(m, d, s, ch, gpus) {
           : "This model was set up without its image encoder: the setup adds it."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
       html`<${Row} label="Drafting" changed=${ch("draft")}
-        hint=${(df ? "DFlash 2, the block drafter this config names, drafts in place of the MTP block. " : "") +
+        hint=${(auto ? "Auto keeps both drafters and drafts each stretch with the faster one on that text: the MTP on prose, chat and code, DFlash 2 on structured output like JSON. " : "") +
+          (df ? "DFlash 2, the block drafter this config names, drafts in place of the MTP block. " : "") +
           (mtp ? "The model's own MTP block drafts a few tokens for the model to check: the same answer. Off keeps it loaded with its drafts off. The setup measures which is faster on this PC."
           : "This pack has no MTP drafter: the setup builds it from the model file.")}>
-        <${Seg} label="Drafting" value=${d.draft} options=${[...(df ? [{id: "dflash2", label: "DFlash 2"}] : []),
+        <${Seg} label="Drafting" value=${d.draft} options=${[...(auto ? [{id: "auto", label: "Auto"}] : []),
+          ...(df ? [{id: "dflash2", label: "DFlash 2"}] : []),
           ...(mtp ? [{id: "mtp", label: "MTP"}] : []), {id: "none", label: "Off"}]}
           onChange=${(v) => setDraft({draft: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,

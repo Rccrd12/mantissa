@@ -37,18 +37,45 @@ export function setThinking(level) {
   updateCtxMeter();
 }
 const slim = (c) => ({...c, messages: c.messages.map((m) => ({...m, images: (m.images || []).map((i) => ({name: i.name}))}))});
+const FALLBACK = "mantissa.chats-fallback";
+function saveFallback() {
+  try { localStorage.setItem(FALLBACK, JSON.stringify(S.chats.slice(0, 30).map(slim))); }
+  catch (e) { /* full: the newest chats only next time */ }
+}
+const hasFallback = () => { try { return localStorage.getItem(FALLBACK) !== null; } catch (e) { return false; } };
 export async function persist(c = S.current) {
   if (!c || !c.messages.length) return;
   if (!S.chats.includes(c)) S.chats.unshift(c);
   const plain = JSON.parse(JSON.stringify(c));    // no transient fields (the streaming cache is not enumerable)
-  try {
-    if (dbBroken) throw new Error("no IndexedDB");
-    await db.put(plain);
-  } catch (e) {
-    dbBroken = true;
-    try { localStorage.setItem("mantissa.chats-fallback", JSON.stringify(S.chats.slice(0, 30).map(slim))); }
-    catch (e2) { /* full: the newest chats only next time */ }
+  if (!dbBroken) {
+    try { await db.put(plain); return; }
+    catch (e) {
+      // One save that failed (the disk's quota for this site, an aborted transaction) is not IndexedDB gone: the next
+      // save tries it again.  It used to switch this page to localStorage for good - and the next load, reading
+      // IndexedDB, lost every chat saved after it (and brought back those deleted since).  Meanwhile the chats go to
+      // localStorage as well, which loadChats takes back.
+      console.warn("[mantissa] a chat was not saved in IndexedDB:", e);
+    }
   }
+  saveFallback();
+}
+// The chats loadChats found in IndexedDB, with those saved to localStorage when IndexedDB refused them: a chat that is
+// there only, or newer there, is taken (its pictures from IndexedDB's copy, which the localStorage one has by name only).
+// -> [chats, the chats taken from localStorage]
+export function mergeFallback(chats, kept) {
+  const out = [...chats], taken = [];
+  for (const f of kept || []) {
+    if (!f || !f.id || !Array.isArray(f.messages)) continue;
+    const at = out.findIndex((c) => c.id === f.id), have = at >= 0 ? out[at] : null;
+    if (have && (have.updated || 0) >= (f.updated || 0)) continue;
+    if (have) {
+      const pics = new Map(have.messages.map((m) => [m.id, m.images]));
+      for (const m of f.messages) if (m.id && pics.get(m.id) && (pics.get(m.id) || []).length === (m.images || []).length) m.images = pics.get(m.id);
+      out.splice(at, 1, f);
+    } else out.push(f);
+    taken.push(f);
+  }
+  return [out, taken];
 }
 export function saveChat(c = S.current) {
   if (!c) return;
@@ -62,6 +89,13 @@ export async function loadChats() {
   let chats;
   try { chats = await db.all(); }
   catch (e) { dbBroken = true; chats = store.get("chats-fallback", []); }
+  if (!dbBroken && hasFallback()) {               // saves IndexedDB refused (persist): back into it
+    const [all, taken] = mergeFallback(chats, store.get("chats-fallback", []));
+    chats = all;
+    let moved = true;
+    for (const c of taken) { try { await db.put(c); } catch (e) { moved = false; } }
+    if (moved) { try { localStorage.removeItem(FALLBACK); } catch (e) { /* ignore */ } }
+  }
   if (!chats.length) {                            // the single chat of earlier versions becomes the first one
     const old = store.get("chat", []);
     if (old.length) {
@@ -110,9 +144,7 @@ export async function deleteChat(c) {
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
   S.chats = S.chats.filter((x) => x !== c);
   try { if (!dbBroken) await db.del(c.id); } catch (e) { /* ignore */ }
-  if (dbBroken) {
-    try { localStorage.setItem("mantissa.chats-fallback", JSON.stringify(S.chats.slice(0, 30).map(slim))); } catch (e) { /* ignore */ }
-  }
+  if (dbBroken || hasFallback()) saveFallback();   // (a copy kept there must not bring it back at the next load)
   if (S.current === c) openChat(S.chats[0] || newChatObj());
   focusInput();
   emit();
@@ -409,6 +441,7 @@ export async function answer(resumeJob = null) {
     }
     // the penalties the user set (blank: none sent - no model has any as a standard)
     for (const k of PENALTIES) if (P[k] !== "" && P[k] != null && Number.isFinite(+P[k])) body[k] = +P[k];
+    if (S.health && S.health.block_cjk) body.block_cjk = !!P.block_cjk;   // (Chat settings: out of the answer only)
     if (P.seed) body.seed = +P.seed;
     if (P.max) body.max_tokens = +P.max;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it

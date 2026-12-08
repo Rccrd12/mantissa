@@ -22,6 +22,7 @@
 // [320, 10240] so it holds `w_up[i][k]` with k contiguous - `ref/gr.py`'s (hc*n_embd, hc_lr) row-major.  Both
 // index with no permutation at all.
 #include "strata/kernels/gr.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
@@ -135,6 +136,7 @@ __device__ double block_sum(double v, double* scratch) {
 template <bool FP32_ACT>
 __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restrict__ w_norm, float eps,
                                int n_embd, float* __restrict__ xn, uint16_t* __restrict__ xq) {
+    STRATA_PDL_ENTRY();
     __shared__ double scratch[8];
     const int c = blockIdx.x;
     const float* Rc = R + (size_t) c * n_embd;
@@ -164,6 +166,7 @@ __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restr
 template <typename Activation>
 __global__ void gr_down_kernel(const Activation* __restrict__ xq, const uint16_t* __restrict__ w_down, int hc_dim,
                                int hc_lr, int hc, Activation* __restrict__ lq) {
+    STRATA_PDL_ENTRY();
     const int k = blockIdx.x;
     if (k >= hc_lr) return;
     const int lane = threadIdx.x & 31;
@@ -233,6 +236,7 @@ __global__ void gr_down_kernel(const Activation* __restrict__ xq, const uint16_t
 template <typename Activation>
 __global__ void gr_gate_kernel(const Activation* __restrict__ lq, const uint16_t* __restrict__ w_up,
                                const float* __restrict__ xn, int hc_dim, int hc_lr, float* __restrict__ gated) {
+    STRATA_PDL_ENTRY();
     const int i = blockIdx.x * WARPS + (threadIdx.x >> 5);
     if (i >= hc_dim) return;
     const int lane = threadIdx.x & 31;
@@ -249,6 +253,7 @@ __global__ void gr_gate_kernel(const Activation* __restrict__ lq, const uint16_t
 /// `mixed[d] = mean over c of gated[c][d]`.  Flat elementwise: the mean is over the streams, which are
 /// strided by n_embd, so no cross-thread reduction is needed at all.
 __global__ void gr_mean_kernel(const float* __restrict__ gated, int n_embd, int hc, float* __restrict__ mixed) {
+    STRATA_PDL_ENTRY();
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= n_embd) return;
     float m = 0.0f;
@@ -265,6 +270,7 @@ __global__ void gr_mean_kernel(const float* __restrict__ gated, int n_embd, int 
 template <typename Activation>
 __global__ void gr_inject_kernel(const Activation* __restrict__ xq, const uint16_t* __restrict__ w_inject,
                                  int hc_dim, int hc, float* __restrict__ inject) {
+    STRATA_PDL_ENTRY();
     const int c = threadIdx.x >> 5;
     if (c >= hc) return;
     const int lane = threadIdx.x & 31;
@@ -282,6 +288,7 @@ __global__ void gr_inject_kernel(const Activation* __restrict__ xq, const uint16
 
 __global__ void gr_write_kernel(const float* __restrict__ R, const float* __restrict__ block_out,
                                 const float* __restrict__ inject, int n_embd, int hc, float* __restrict__ out) {
+    STRATA_PDL_ENTRY();
     // w = 2*sigmoid(inject/hc), computed once per stream in shared rather than per element.
     extern __shared__ unsigned char smem_raw[];
     float* w = (float*) smem_raw;
@@ -372,18 +379,16 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
         // Pinned qwen4exp uses fused HC pre for layers and the unfused graph for il=-1.
         native_gr_pre_gated(ws.xn, ws.gated, mixed, n_embd, hc, w_inject != nullptr, stream);
     } else if (use_fp32) {
-        gr_norm_kernel<true><<<hc, THREADS, 0, st>>>(R, w_norm, eps, n_embd, ws.xn, ws.xq);
-        gr_down_kernel<float><<<hc_lr, THREADS, 0, st>>>(ws.xn, w_down, hc_dim, hc_lr, hc, ws.lo);
-        gr_gate_kernel<float><<<(hc_dim + WARPS - 1) / WARPS, THREADS, 0, st>>>(
-            ws.lo, w_up, ws.xn, hc_dim, hc_lr, ws.gated);
+        strata::kernels::pdl::launch(gr_norm_kernel<true>, hc, THREADS, 0, st, R, w_norm, eps, n_embd, ws.xn, ws.xq);
+        strata::kernels::pdl::launch(gr_down_kernel<float>, hc_lr, THREADS, 0, st, ws.xn, w_down, hc_dim, hc_lr, hc, ws.lo);
+        strata::kernels::pdl::launch(gr_gate_kernel<float>, (hc_dim + WARPS - 1) / WARPS, THREADS, 0, st, ws.lo, w_up, ws.xn, hc_dim, hc_lr, ws.gated);
     } else {
-        gr_norm_kernel<false><<<hc, THREADS, 0, st>>>(R, w_norm, eps, n_embd, ws.xn, ws.xq);
-        gr_down_kernel<uint16_t><<<hc_lr, THREADS, 0, st>>>(ws.xq, w_down, hc_dim, hc_lr, hc, ws.lq);
-        gr_gate_kernel<uint16_t><<<(hc_dim + WARPS - 1) / WARPS, THREADS, 0, st>>>(
-            ws.lq, w_up, ws.xn, hc_dim, hc_lr, ws.gated);
+        strata::kernels::pdl::launch(gr_norm_kernel<false>, hc, THREADS, 0, st, R, w_norm, eps, n_embd, ws.xn, ws.xq);
+        strata::kernels::pdl::launch(gr_down_kernel<uint16_t>, hc_lr, THREADS, 0, st, ws.xq, w_down, hc_dim, hc_lr, hc, ws.lq);
+        strata::kernels::pdl::launch(gr_gate_kernel<uint16_t>, (hc_dim + WARPS - 1) / WARPS, THREADS, 0, st, ws.lq, w_up, ws.xn, hc_dim, hc_lr, ws.gated);
     }
     if (!use_native)
-        gr_mean_kernel<<<(n_embd + THREADS - 1) / THREADS, THREADS, 0, st>>>(ws.gated, n_embd, hc, mixed);
+        strata::kernels::pdl::launch(gr_mean_kernel, (n_embd + THREADS - 1) / THREADS, THREADS, 0, st, ws.gated, n_embd, hc, mixed);
     // Absent for the final mixer, and then nothing is written - computing an injection nobody reads would be
     // a claim, not a convenience.
     if (w_inject != nullptr) {
@@ -391,9 +396,9 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
         if (use_native)
             bf16_gemv_fp32_mmvf(ws.xn, w_inject, inject, hc_dim, hc, stream);
         else if (use_fp32)
-            gr_inject_kernel<float><<<1, nthreads, 0, st>>>(ws.xn, w_inject, hc_dim, hc, inject);
+            strata::kernels::pdl::launch(gr_inject_kernel<float>, 1, nthreads, 0, st, ws.xn, w_inject, hc_dim, hc, inject);
         else
-            gr_inject_kernel<uint16_t><<<1, nthreads, 0, st>>>(ws.xq, w_inject, hc_dim, hc, inject);
+            strata::kernels::pdl::launch(gr_inject_kernel<uint16_t>, 1, nthreads, 0, st, ws.xq, w_inject, hc_dim, hc, inject);
     }
 
     const cudaError_t e = cudaGetLastError();
@@ -418,8 +423,7 @@ void gr_write(const float* R, const float* block_out, const float* inject, const
     if (native_mmvf)
         native_gr_post(R, block_out, inject, R_out, (int) s.n_embd, (int) s.hc, stream);
     else
-        gr_write_kernel<<<blocks, THREADS, (size_t) s.hc * sizeof(float), (cudaStream_t) stream>>>(
-            R, block_out, inject, (int) s.n_embd, (int) s.hc, R_out);
+        strata::kernels::pdl::launch(gr_write_kernel, blocks, THREADS, (size_t) s.hc * sizeof(float), (cudaStream_t) stream, R, block_out, inject, (int) s.n_embd, (int) s.hc, R_out);
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {
