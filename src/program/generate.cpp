@@ -944,6 +944,58 @@ void mem_regions_report() {
 #endif
 }
 
+// ---- the RAM tier takes back what the VRAM tier evicts (with the experts read from the GGUF: GgufExpertSource).
+// The RAM tier holds the experts no GPU holds; a swap that brings a RAM expert into VRAM and evicts a VRAM-only one
+// used to leave the arriving expert in RAM twice and the evicted one nowhere but the SSD - ~10,000 swaps in 1,200
+// tokens wore the tiers down to a copy and a gap.  Now the evicted expert's bytes are copied off the card into a
+// staging row before the arriving one overwrites its slot (the same stream, so in order), and once the copies have
+// landed they go into the arriving expert's RAM slot (one layer, one size).  MANTISSA_HANDOVER=0: off.
+struct HandOver {
+    struct Row { int32_t layer, from, to; };
+    std::vector<Row> rows;
+    uint8_t* stage = nullptr;   ///< pinned (portable), `cap` rows of `row` bytes
+    size_t row = 0, cap = 0;
+    int64_t done = 0;
+    bool open(bool from_gguf, int swaps, uint64_t max_blob) {
+        const char* v = std::getenv("MANTISSA_HANDOVER");
+        if (!from_gguf || swaps <= 0 || max_blob == 0 || (v != nullptr && v[0] == '0')) return false;
+        row = (size_t) ((max_blob + 4095) & ~uint64_t{4095});
+        cap = (size_t) swaps;
+        if (cudaHostAlloc((void**) &stage, row * cap, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            stage = nullptr;
+            std::fprintf(stderr, "mantissa generate: no staging for the RAM tier's hand-over (%.0f MiB): evicted experts "
+                                 "go back to the SSD\n", (double) (row * cap) / 1048576.0);
+            return false;
+        }
+        return true;
+    }
+    ~HandOver() { if (stage != nullptr) cudaFreeHost(stage); }
+    /// Before the arriving expert's copy into `dev_slot` is queued on `stream`: the evicted one's bytes off the card.
+    void take(strata::core::GgufExpertSource& src, int32_t layer, int32_t from, int32_t to, const void* dev_slot,
+              size_t bytes, cudaStream_t stream) {
+        if (stage == nullptr || rows.size() >= cap || bytes > row || !src.stable(layer, from) || src.stable(layer, to))
+            return;
+        if (cudaMemcpyAsync(stage + rows.size() * row, dev_slot, bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        rows.push_back({layer, from, to});
+    }
+    /// Once the stream's copies have landed (between windows: nothing reads the arriving expert's RAM slot then).
+    void land(strata::core::GgufExpertSource& src) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const Row& h = rows[r];
+            uint8_t* dst = src.resident_blob(h.layer, h.from);
+            if (dst == nullptr) continue;
+            std::memcpy(dst, stage + r * row, (size_t) lay.blob_bytes(h.layer));
+            if (src.hand_over(h.layer, h.from, h.to)) ++done;
+        }
+        rows.clear();
+    }
+};
+
 void mem_mark(const char* where) {
     static const bool on = std::getenv("MANTISSA_TRACE") != nullptr || fault_trace_on();
     if (!on) return;
@@ -4066,6 +4118,9 @@ int main(int argc, char** argv) {
         std::vector<std::pair<int32_t, int32_t>> pending;
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
+        HandOver handover;
+        if (handover.open(from_gguf, o.adapt_swaps, strata::kernels::cpu::expert_layout().max_blob))
+            std::fprintf(stderr, "mantissa serve: the RAM tier takes back the experts the VRAM tier evicts\n");
         // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
         auto res_upload = [&]() {
             if (d_res != nullptr)
@@ -4085,6 +4140,7 @@ int main(int argc, char** argv) {
                     else if (cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
                 }
             for (auto& st : stages) st->adapt_live = false;
+            handover.land(gguf_src);
             for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
             pending.clear();
             res_upload();
@@ -4133,10 +4189,14 @@ int main(int argc, char** argv) {
                     std::string ferr;
                     if (!(gs ? gs->cache.fill_slot_blocking(slot, b, ferr, nbytes)
                              : xcache.fill_slot_blocking(slot, b, ferr, nbytes))) return false;
-                } else if (cudaMemcpyAsync(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b,
-                                           (size_t) nbytes, cudaMemcpyHostToDevice,
-                                           gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) {
-                    return false;
+                } else {
+                    if (gs == nullptr)   // (the main card: a layer split's stages keep the old way)
+                        handover.take(gguf_src, s.layer, s.in, s.out, xcache.device_slot(slot), (size_t) nbytes,
+                                      adapt_stream);
+                    if (cudaMemcpyAsync(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b,
+                                        (size_t) nbytes, cudaMemcpyHostToDevice,
+                                        gs ? gs->adapt_stream : adapt_stream) != cudaSuccess)
+                        return false;
                 }
                 if (gs) gs->adapt_live = true;
                 else main_live = true;
@@ -6097,10 +6157,14 @@ int main(int argc, char** argv) {
         std::vector<std::pair<int32_t, int32_t>> pending;
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
+        HandOver handover;
+        if (handover.open(from_gguf, o.adapt_swaps, strata::kernels::cpu::expert_layout().max_blob))
+            std::fprintf(stderr, "mantissa generate: the RAM tier takes back the experts the VRAM tier evicts\n");
         auto apply_pending = [&](bool wait) {
             if (pending.empty()) return;
             if (wait) cudaEventSynchronize(adapt_ev);
             else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
+            handover.land(gguf_src);
             for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
             pending.clear();
             if (d_res != nullptr)
@@ -6140,12 +6204,27 @@ int main(int argc, char** argv) {
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
                 const uint8_t* b = srcp->blob(s.layer, s.in);
-                // asynchronous: the copies run while the MTP drafts; the next window waits for them
-                if (slot < 0 || b == nullptr ||
-                    cudaMemcpyAsync(xcache.device_slot(slot), b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer),
-                                    cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
+                const size_t nbytes = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
+                if (slot < 0 || b == nullptr) {
                     std::fprintf(stderr, "mantissa generate: an adaptive refill failed\n");
                     return false;
+                }
+                if (!srcp->stable(s.layer, s.in)) {
+                    // an expert staged from the model file: its ring slot is reused before a queued copy may read it
+                    // (as the server's loop) - copied and waited for
+                    std::string ferr;
+                    if (!xcache.fill_slot_blocking(slot, b, ferr, (int64_t) nbytes)) {
+                        std::fprintf(stderr, "mantissa generate: an adaptive refill failed (%s)\n", ferr.c_str());
+                        return false;
+                    }
+                } else {
+                    handover.take(gguf_src, s.layer, s.in, s.out, xcache.device_slot(slot), nbytes, adapt_stream);
+                    // asynchronous: the copies run while the MTP drafts; the next window waits for them
+                    if (cudaMemcpyAsync(xcache.device_slot(slot), b, nbytes, cudaMemcpyHostToDevice, adapt_stream) !=
+                        cudaSuccess) {
+                        std::fprintf(stderr, "mantissa generate: an adaptive refill failed\n");
+                        return false;
+                    }
                 }
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed

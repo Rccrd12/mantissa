@@ -600,6 +600,14 @@ public:
     bool unbuffered() const { return direct_; }
     /// The expert's blob into `dst`, read unbuffered when the source can (else through the mapping).  Thread-safe.
     void read_blob(int64_t layer, int64_t expert, uint8_t* dst) const;
+    /// The RAM tier's own bytes of (layer, expert) - writable, for hand_over - or nullptr when the tier holds none.
+    uint8_t* resident_blob(int64_t layer, int64_t expert);
+    /// The RAM tier's slot of (layer, `from`) now holds (layer, `to`): the caller has written `to`'s bytes there.
+    /// One layer's experts all have its size, so the slot (and its registration slice) fits.  The VRAM tier calls it
+    /// when it swaps in `from` and evicts `to`: the expert leaving the GPU takes the RAM slot of the one arriving,
+    /// so VRAM and RAM never hold the same expert and none is lost to the SSD.  False (nothing changed) unless `from`
+    /// is resident and `to` is not.
+    bool hand_over(int64_t layer, int64_t from, int64_t to);
 
 private:
     struct Map {

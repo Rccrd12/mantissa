@@ -2198,6 +2198,24 @@ const uint8_t* GgufExpertSource::blob(int64_t layer, int64_t expert) {
     return dst;
 }
 
+uint8_t* GgufExpertSource::resident_blob(int64_t layer, int64_t expert) {
+    if (!valid(layer, expert) || res_base_ == nullptr) return nullptr;
+    const uint64_t off = res_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+    return off == kNone ? nullptr : const_cast<uint8_t*>(res_base_) + off;   // (the arena is ours: PinnedArena)
+}
+
+bool GgufExpertSource::hand_over(int64_t layer, int64_t from, int64_t to) {
+    if (!valid(layer, from) || !valid(layer, to) || from == to) return false;
+    const size_t f = (size_t) layer * (size_t) n_expert_ + (size_t) from;
+    const size_t t = (size_t) layer * (size_t) n_expert_ + (size_t) to;
+    if (res_off_[f] == kNone || res_off_[t] != kNone) return false;
+    res_off_[t] = res_off_[f];
+    res_off_[f] = kNone;
+    // a ring slot still naming `to` holds the bytes the file has: right, but the RAM tier's are the ones read now
+    if (const int32_t s0 = ring_of_[t]; s0 >= 0 && ring_owner_[(size_t) s0] == (int64_t) t) ring_of_[t] = -1;
+    return true;
+}
+
 bool GgufExpertSource::stable(int64_t layer, int64_t expert) const {
     return valid(layer, expert) && res_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != kNone;
 }
