@@ -270,6 +270,16 @@ math.mx .mx-grid-aligned .mx-cell-pair {
   padding-left: 1.5em;
 }
 
+/* A right-aligned column (aligned's left sides, an array's r): Chromium lays a cell's math from its start whatever its
+   text-align, so the = of aligned rows did not line up.  The cell is set right to left, what it holds left to right. */
+math.mx mtd[style*="text-align: right"] {
+  direction: rtl;
+}
+
+math.mx mtd[style*="text-align: right"] > * {
+  direction: ltr;
+}
+
 math.mx .mx-grid-cases mtd {
   padding: 0.15em 1em 0.15em 0.15em;
 }

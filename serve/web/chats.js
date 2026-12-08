@@ -203,10 +203,18 @@ export function userText(m) {
   const files = (m.files || []).filter((f) => f.text != null);
   return [m.text, ...files.map(fileBlock)].filter((s) => s).join("\n\n");
 }
+// How to write math, as Lumo asks every model that answers in its chat (src-tauri/src/chat.rs, math_note): the page draws
+// standard TeX as MathML (text.js), and a model told nothing writes its formulas as plain text (lim(x→0) (e^x − 1)/x²).
+// It ends every chat's system message, after the user's own instructions; the API's own clients never get it.
+export const MATH_NOTE = "Write math as $…$ or $$…$$ with standard LaTeX commands only: never macros defined in the " +
+  "user's own files, even when quoting them.";
+export function systemText(chat) {
+  const own = (chat.system || "").trim();
+  return own ? `${own}\n\n${MATH_NOTE}` : MATH_NOTE;
+}
 // `light`: pictures as placeholders (the context meter's count needs only where they are)
 export function apiMessages(chat, msgs = chat.messages, light = false) {
-  const out = [];
-  if (chat.system && chat.system.trim()) out.push({role: "system", content: chat.system.trim()});
+  const out = [{role: "system", content: systemText(chat)}];
   for (const m of msgs) {
     if (m.role === "user") {
       const imgs = (m.images || []).filter((i) => i.url);
@@ -262,7 +270,7 @@ function draftChat() {
                     files: S.attachments.filter((a) => a.kind === "file")}];
 }
 export function estimateTokens(msgs, c = S.current) {   // an older server without /api/tokens: about 3.5 characters a token
-  let chars = (c.system || "").length;
+  let chars = systemText(c).length;
   for (const m of msgs) chars += m.role === "user" ? userText(m).length : (m.text || "").length;
   return Math.round(chars / 3.5) + 8 * msgs.length;
 }

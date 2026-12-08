@@ -7,6 +7,14 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**Formulas are drawn, not written as plain text.** The chat page asks the model to write math as `$…$` or `$$…$$` in
+standard LaTeX, with the same sentence Lumo sends every model, at the end of each chat's system message (after the
+chat's own instructions). Without it the model wrote `lim(x→0) (e^x − 1)/x²`, which the page has nothing to draw from;
+now it is drawn as MathML, as Lumo draws it. Only the page sends it: the API's own clients (Lumo, agents, scripts) get
+nothing added. The left sides of `aligned` rows are now set right, so their `=` line up.
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and
