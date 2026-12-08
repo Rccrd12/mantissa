@@ -169,6 +169,18 @@ Measured with UD-Q4_K_S, whose experts take 18 GiB of RAM (UD-IQ4_XS: 16.2 GiB).
 
 The conversation's speed moves about 15% from run to run (the drafts it accepts change with the text); the structured output writes the same tokens in every row since the PCIe share. The last row is the same laptop with 32 GB at the default temperature. A 16 GB PC with Windows and a browser open leaves the engine about 5–6 GiB for its experts: about 45–50 tok/s in a conversation. The engine chooses how much on its own (the RAM available when it starts, less what Windows keeps free); `MANTISSA_RAM_LRU=0` keeps the old fixed set and `MANTISSA_PCIE_START_ON=0` starts without the PCIe share.
 
+Long contexts on the same 16 GB setup (`--kv-streaming on`: 32K cells per layer in VRAM, the rest of the KV in RAM; real prompts made of source files and documents, 200 tokens answered, each answer checked against the files). The KV's RAM grows with the context, so the experts got less of it at 512K and 1M:
+
+| Context | Experts in RAM | Prompt reading | First token | Decode |
+|---|---:|---:|---:|---:|
+| 32K | 4 GiB | 817 tok/s | 39 s | 30.8 tok/s |
+| 128K | 4 GiB | 882 tok/s | 2 min 25 s | 28.4 tok/s |
+| 256K | 4 GiB | 795 tok/s | 5 min 22 s | 27.7 tok/s |
+| 512K | 3 GiB | 491 tok/s | 17 min | 19.5 tok/s |
+| 1M | 2 GiB | 224 tok/s | 77 min | 12.5 tok/s |
+
+Past 256K the prompt reading slows mostly because the engine takes smaller chunks (6,144 tokens up to 256K, 4,096 at 512K, 2,048 at 1M) and each chunk brings about 9,500 experts to the GPU whatever its size (5–7 s of a chunk's 7–9 s); the last chunks of a 512K or 1M prompt also take 1.4–1.7× the first, as the attention looks over more context.
+
 ## Quick start
 
 You need:
