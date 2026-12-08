@@ -96,7 +96,9 @@ say "- prompt: \`$(head -c 300 "$OUT/prompt.txt" | tr '\n' '|')\`"
 
 # 4. llama.cpp's CPU logits: the reference (once)
 t0=$(date +%s)
-[ -s "$G/ref-cpu.logits" ] || "$G/llama_logits" -m "$G/$F" -f "$OUT/prompt.txt" -n 32 -o "$G/ref-cpu" -ngl 0 -t "$(nproc)" > "$OUT/ref-cpu.log" 2>&1 || say "- CPU reference FAILED"
+# (written under another name and moved when whole: a run cancelled halfway leaves no partial reference behind)
+[ -s "$G/ref-cpu.logits" ] || { "$G/llama_logits" -m "$G/$F" -f "$OUT/prompt.txt" -n 32 -o "$G/ref-tmp" -ngl 0 -t "$(nproc)" > "$OUT/ref-cpu.log" 2>&1 &&
+  for x in tokens txt logits; do mv "$G/ref-tmp.$x" "$G/ref-cpu.$x"; done; } || say "- CPU reference FAILED"
 cp "$G/ref-cpu.tokens" "$G/ref-cpu.txt" "$OUT/" 2>/dev/null
 say "- CPU reference in $(( $(date +%s) - t0 )) s: $(tail -1 "$G/ref-cpu.txt" 2>/dev/null)"
 

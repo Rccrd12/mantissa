@@ -555,6 +555,23 @@ if(STRATA_ENABLE_CUDA)
     endif()
   endif()
 
+  # mantissa-gemma4: Gemma 4's mixture-of-experts models (src/gemma4/gemma4_main.cu), on native_mmvq's kernels
+  if(STRATA_ENABLE_CUDA)
+    add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu)
+    target_include_directories(mantissa-gemma4 PRIVATE include ${_strata_gpu_include_directories})
+    target_link_libraries(mantissa-gemma4 PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    if(MSVC)
+      target_compile_options(mantissa-gemma4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+    endif()
+    if(STRATA_BUILD_TESTS)
+      add_executable(q41_q51_mmvq_test tests/q41_q51_mmvq_test.cu)
+      target_include_directories(q41_q51_mmvq_test PRIVATE include ${_strata_gpu_include_directories})
+      target_link_libraries(q41_q51_mmvq_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+      add_test(NAME q41_q51_mmvq_test COMMAND q41_q51_mmvq_test)
+      set_tests_properties(q41_q51_mmvq_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    endif()
+  endif()
+
   add_executable(dequant_s2_parity src/kernels/dequant_s2_parity.cpp)
   # The tests are HOST C++ files that call cudaMalloc/cudaMemcpy themselves, so they need the toolkit headers
   # and cudart explicitly: enabling the CUDA language gives those to .cu sources automatically, but a .cpp
