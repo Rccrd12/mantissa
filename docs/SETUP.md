@@ -26,11 +26,17 @@ takes 20-40 minutes plus the download:
    `--import-model PATH` for files downloaded some other way (found by size and sha256, whatever their names);
 6. builds the *pack* - the engine's index of the model files and the MTP drafter, about 1.5 GB, written into the
    model folder (a few minutes). The pack records the files, and a start refuses it if they change afterwards
-   (`--repack` builds it again);
+   (`--repack` builds it again). For Qwen4-35B-A3B the MTP drafter is built from the MTP layer Qwen updated on
+   2026-12-07 (unsloth's `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, shown and asked first, sha256-checked, one file
+   for every quant), which drafts 2 tokens a round instead of 1; `--mtp-from-model` uses the layer in the model's own
+   file instead. A pack set up before is kept: only its drafter is built again;
 7. **pictures**: compiles the image encoder (10-20 minutes, once) and fetches the vision tower (0.9 GB, shown and
    asked first); `--no-vision` skips it;
 8. **Qwen4-35B-A3B's DFlash 2 drafter** (RadixArk/Qwen4-35B-A3B-Dflash2, 0.8 GB, shown and asked first, sha256-checked):
-   it drafts up to 8 tokens at once in place of the MTP drafter, on one GPU; `--no-dflash2` skips it;
+   it drafts up to 8 tokens at once, on one GPU; `--no-dflash2` skips it. Since 2.0.1 it takes turns with the MTP drafter
+   built from Qwen's updated layer (Drafting Auto, `--draft-switch`): the MTP drafter on code, chat and prose, DFlash 2
+   on structured output such as JSON, chosen by the text as it is written. Drafting on the Models page also offers
+   either one alone;
 9. writes `mantissa-<model>.json` and `run-mantissa-<model>.sh`, offers to measure whether the drafter makes answers faster
    on this PC (10-40 minutes; `--drafting on|off` chooses without measuring), and starts the dashboard.
 
@@ -122,6 +128,7 @@ WantedBy=multi-user.target
 | `--env KEY=VALUE` | an engine setting kept in the config ([SETTINGS.md](SETTINGS.md)) |
 | `--no-vision` | text only: no image encoder |
 | `--no-dflash2` | Qwen4-35B-A3B: draft with the MTP drafter, not DFlash 2 (no 0.8 GB download) |
+| `--mtp-from-model` | Qwen4-35B-A3B: build the MTP drafter from the MTP layer in the model's own file (the one before Qwen's 2026-12-07 update), not from the updated one (no 2.0 GB download) |
 | `--calibrate` | measure whether the MTP drafter decodes faster on this PC and keep the faster (`--drafting on\|off` chooses without measuring) |
 | `--port N`, `--host ADDR`, `--api-key KEY` | where the dashboard and the API listen (default `127.0.0.1:8080`), and the key they require |
 | `--nvcc PATH`, `--host-compiler g++-12`, `--llama-dir DIR` | the CUDA toolkit, the C++ compiler and the llama.cpp checkout to build with |

@@ -5,7 +5,7 @@ from contextvars import ContextVar
 
 KEYWORDS = {"type", "properties", "required", "additionalProperties", "items", "enum", "const", "anyOf",
             "minItems", "maxItems", "minLength", "maxLength", "minimum", "maximum", "exclusiveMinimum",
-            "exclusiveMaximum", "multipleOf", "description", "title"}
+            "exclusiveMaximum", "multipleOf", "description", "title", "$defs", "$ref"}
 MAX_BYTES = 4 * 1024 * 1024
 VALIDATION_CONTEXT = ContextVar("responses_validation_context", default=None)
 _VALIDATOR_TYPE = None
@@ -62,7 +62,12 @@ def compile_schema(schema, strict=False):
     global _VALIDATOR_TYPE
     if not isinstance(schema, dict) or schema.get("type") != "object":
         raise ValueError("schema root must be an object")
-    stack, nodes = [(schema, 0)], 0
+    # definitions at the root and references to them (Pydantic writes a nested model so: "$defs" and "#/$defs/Name"); no
+    # other reference (another place in the schema, a file, an address) is followed
+    defs = schema.get("$defs", {})
+    if not isinstance(defs, dict):
+        raise ValueError("$defs must be an object")
+    stack, nodes = [(schema, 0)] + [(d, 1) for d in defs.values()], 0
     while stack:
         node, depth = stack.pop()
         nodes += 1
@@ -71,6 +76,12 @@ def compile_schema(schema, strict=False):
         unsupported = set(node) - KEYWORDS
         if unsupported:
             raise ValueError("unsupported schema keywords: " + ", ".join(sorted(unsupported)))
+        if "$defs" in node and node is not schema:
+            raise ValueError("$defs is supported at the schema root only")
+        if "$ref" in node:
+            ref = node["$ref"]
+            if not isinstance(ref, str) or not ref.startswith("#/$defs/") or ref[len("#/$defs/"):] not in defs:
+                raise ValueError("$ref must point to a definition in the root $defs (#/$defs/<name>)")
         props = node.get("properties", {})
         if not isinstance(props, dict):
             raise ValueError("schema properties must be an object")

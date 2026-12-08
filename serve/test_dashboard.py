@@ -107,6 +107,12 @@ class Dashboard(unittest.TestCase):
             ({"engine_kind": "qwen", "mtp": 1, "lookup": 0}, {}, ["MTP"]),
             ({"engine_kind": "qwen", "mtp": 0, "lookup": 0}, {}, []),
             ({"engine_kind": "qwen", "mtp": 0}, {"lookup": True}, ["Lookup"]),
+            # the Qwen engine loads its MTP block either way: the command says which drafter drafts
+            ({"mtp": 1}, {"args": ["--mtp", "m", "--dflash2", "d"]}, ["DFlash 2"]),
+            ({"mtp": 1}, {"args": ["--mtp", "m", "--mtp-max-t", "1"]}, []),            # (Drafting off)
+            ({"mtp": 1, "lookup": 3}, {"args": ["--mtp", "m", "--mtp-max-t", "1"]}, ["Lookup"]),
+            ({"mtp": 1}, {"args": ["--mtp", "m", "--mtp-max-t", "3"]}, ["MTP"]),
+            ({"mtp": 1}, {"args": ["--mtp", "m", "--dflash2", "d", "--draft-switch"]}, ["MTP", "DFlash 2"]),
         ]
         for info, kw, want in cases:
             with self.subTest(info=info, kw=kw):
@@ -333,6 +339,22 @@ class ContextCost(unittest.TestCase):
         eng.spawn = ("strata", ["--pack", "p", "--max-context", "32768"], None, None, None)
         eng.set_context(131072)
         self.assertEqual(eng.spawn[1], ["--pack", "p", "--max-context", "131072"])
+
+    def test_a_reload_quits_the_engine_before_it_starts_again(self):
+        # the reload ends the engine with QUIT (close: it frees its GPU memory and saves what it learned), not with a
+        # request's STOP, after which restart() killed it; an engine already gone is not asked
+        from types import SimpleNamespace
+        from serve.server import Service
+        for alive in (True, False):
+            with self.subTest(alive=alive):
+                calls = []
+                eng = SimpleNamespace(alive=lambda: alive, close=lambda: calls.append("close"),
+                                      stop=lambda: calls.append("stop"), set_context=lambda n: calls.append(f"ctx {n}"),
+                                      restart=lambda: calls.append("restart"))
+                Service._restart_with(SimpleNamespace(engine=eng, warm_up=lambda: calls.append("warm")), 65536)
+                self.assertEqual(calls, (["close"] if alive else []) + ["ctx 65536", "restart", "warm"])
+                self.assertTrue(eng.ended)
+        self.assertNotIn("timeout", __import__("inspect").signature(StrataEngine.stop).parameters)   # (one stop())
 
 
 GB = 2**30
@@ -781,6 +803,53 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(got["zeroKept"]["text"], "0% (0 of 40)")                  # a real 0%: drafted, none kept
         self.assertEqual(got["last"]["text"], "50% (600 of 1,200)")
         self.assertEqual(got["oldServer"]["state"], "none")
+
+    def test_the_drafter_is_named_from_the_server_s_speculation(self):
+        # Settings' About and the Monitor's GPU map name the drafter that drafts (engine.speculation), not INFO mtp=,
+        # which says only that the MTP block is loaded - it is with DFlash 2 drafting and with Drafting off too
+        got = self.node("""
+const t = (s, mtp) => ({text: sv.speculationText({speculation: s, mtp}), name: sv.gpuDrafter({speculation: s, mtp})});
+console.log(JSON.stringify({df: t(["DFlash 2"], 1), off: t([], 1), mtp: t(["MTP", "Lookup"], 1), both: t(["MTP", "DFlash 2"], 1),
+  old: t(undefined, 1), oldOff: t(undefined, 0), none: t(undefined, undefined)}));""")
+        self.assertTrue(got["df"]["text"].startswith("DFlash 2: a block drafter"), got["df"])
+        self.assertEqual(got["df"]["name"], "DFlash 2")
+        self.assertEqual((got["off"]["text"], got["off"]["name"]), ("off", ""))
+        self.assertTrue(got["mtp"]["text"].startswith("MTP + Lookup: the model's draft block"), got["mtp"])
+        self.assertEqual(got["mtp"]["name"], "MTP")
+        self.assertIn("take turns", got["both"]["text"])
+        self.assertEqual(got["both"]["name"], "MTP + DFlash 2")
+        self.assertEqual((got["old"]["text"], got["old"]["name"]), ("MTP", "MTP"))      # (a server that does not say)
+        self.assertEqual((got["oldOff"]["text"], got["oldOff"]["name"]), ("off", ""))
+        self.assertIsNone(got["none"]["text"])
+
+    def test_a_decimal_comma_is_a_point(self):
+        # Settings' penalties: "1,1" (an Italian keyboard's decimal key) was 11; the prices refused it
+        got = self.node("""
+const lib = await import(web + "/lib.js");
+console.log(JSON.stringify(["1,1", "1.1", "0,3", ",5", "1.2.3", "1,2,3", "a1b", "", "2"].map(lib.decimalText)));""")
+        self.assertEqual(got, ["1.1", "1.1", "0.3", ".5", "1.23", "1.23", "1", "", "2"])
+
+    def test_chats_indexeddb_refused_come_back_from_localstorage(self):
+        # a save IndexedDB refused goes to localStorage too; the next load takes back what is only there or newer there
+        # (the pictures from IndexedDB's copy) - before, one refused save switched the page to localStorage for good
+        # and the next load, reading IndexedDB, lost the chats saved since
+        got = self.node("""
+const ch = await import(web + "/chats.js");
+const pic = [{name: "a.png", url: "data:image/png;base64,AAAA"}];
+const idb = [{id: "a", updated: 5, messages: [{id: "m1", role: "user", text: "hi", images: pic}]},
+             {id: "b", updated: 9, messages: [{id: "m2", role: "user", text: "kept"}]}];
+const ls = [{id: "a", updated: 7, messages: [{id: "m1", role: "user", text: "hi", images: [{name: "a.png"}]},
+                                             {id: "m3", role: "assistant", text: "newer"}]},
+            {id: "b", updated: 3, messages: [{id: "m2", role: "user", text: "older"}]},
+            {id: "c", updated: 4, messages: [{id: "m4", role: "user", text: "only here"}]}, null, {id: "d"}];
+const [all, taken] = ch.mergeFallback(idb, ls);
+console.log(JSON.stringify({ids: all.map((c) => c.id), taken: taken.map((c) => c.id),
+  a: all.find((c) => c.id === "a"), b: all.find((c) => c.id === "b").messages[0].text}));""")
+        self.assertEqual(sorted(got["ids"]), ["a", "b", "c"])
+        self.assertEqual(sorted(got["taken"]), ["a", "c"])
+        self.assertEqual(len(got["a"]["messages"]), 2)                      # (the newer copy, with its answer)
+        self.assertEqual(got["a"]["messages"][0]["images"][0]["url"], "data:image/png;base64,AAAA")   # (its picture back)
+        self.assertEqual(got["b"], "kept")                                    # (IndexedDB's is newer: it stays)
 
     def test_experts_on_the_ssd_have_their_bytes_like_the_other_tiers(self):
         got = self.node("""

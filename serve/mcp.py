@@ -33,6 +33,9 @@ import urllib.request
 
 PROTOCOL = "2025-06-18"               # the MCP revision Strata asks for; the server's answer is used as given
 DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0}
+# The most an HTTP server's answer may be (a JSON body, or the event stream up to the answering event): one is read in
+# memory whole, and a server that sends without end would take the server's RAM.  A result is cut far below this anyway.
+MAX_ANSWER_BYTES = 32 << 20
 
 
 class McpError(RuntimeError):
@@ -283,7 +286,9 @@ class HttpTransport:
                 if "text/event-stream" in ctype:
                     found = self._from_events(r, rid)
                 else:
-                    body = r.read()
+                    body = r.read(MAX_ANSWER_BYTES + 1)
+                    if len(body) > MAX_ANSWER_BYTES:
+                        raise McpError(f"the server's answer is larger than {MAX_ANSWER_BYTES >> 20} MB")
                     found = None
                     parsed = json.loads(body) if body.strip() else None
                     for m in parsed if isinstance(parsed, list) else [parsed]:
@@ -316,9 +321,17 @@ class HttpTransport:
     @staticmethod
     def _from_events(r, rid):
         """Read the event stream until the event that answers `rid` (it may carry notifications first)."""
-        data = []
-        for raw in r:
+        data, size = [], 0
+        while True:
+            raw = r.readline(MAX_ANSWER_BYTES + 1)
+            if not raw:
+                break
+            size += len(raw)                             # (one event's bytes: a long stream of small ones is fine)
+            if size > MAX_ANSWER_BYTES:
+                raise McpError(f"the server's answer is larger than {MAX_ANSWER_BYTES >> 20} MB")
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            if not line:
+                size = 0
             if line.startswith("data:"):
                 data.append(line[5:].lstrip(" "))
             elif not line and data:
