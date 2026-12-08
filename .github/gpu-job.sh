@@ -392,11 +392,14 @@ if want quants && [ -n "$ENG" ]; then
   say "### the repository's files and other quantizations"
   say ""
   say '```'
-  curl -s "https://huggingface.co/api/models/$HF/tree/main?recursive=true" | "$PY" -c '
+  curl -s "https://huggingface.co/api/models/$HF/tree/main?recursive=true" > "$OUT/hf-tree.json"
+  "$PY" - "$OUT/hf-tree.json" >> "$S" 2>&1 <<'PYEOF'
 import json, sys
-for f in json.load(sys.stdin):
+for f in json.load(open(sys.argv[1])):
     if f.get("type") == "file":
-        print(f"{f[\"path\"]:70s} {(f.get(\"lfs\") or {}).get(\"size\", f.get(\"size\", 0)):>14,d}")' >> "$S"
+        size = (f.get("lfs") or {}).get("size", f.get("size", 0))
+        print("%-72s %16s" % (f["path"], format(size, ",")))
+PYEOF
   df -h "$G" | tail -1 >> "$S"
   QD=$OUT/quants; mkdir -p "$QD"
   for q in ${FILES:-}; do
