@@ -110,6 +110,44 @@ class KeyedCalls(unittest.TestCase):
             self.assertEqual(json.loads(streamed), {"city": "Paris", "days": 3}, pieces)
 
 
+class ParameterTagInAValue(unittest.TestCase):
+    """A value holding `</parameter>` itself (an XML file, code that writes the tag) is not cut there: a `</parameter>`
+    closes the value only before the next `<parameter=`, the `</function>` or the body's end (Qwen4-35B-A3B #72)."""
+    NOTE = "<x>\n</parameter>\n<y/>\n</parameter> and on"
+    CALL = ("<tool_call>\n<function=get_weather>\n<parameter=note>\n" + NOTE + "\n</parameter>\n<parameter=days>\n3\n"
+            "</parameter>\n</function>\n</tool_call>")
+
+    def test_whole(self):
+        c = parse_tool_call(self.CALL[len("<tool_call>"):-len("</tool_call>")], TOOLS[0])
+        self.assertEqual(c.arguments, {"note": self.NOTE, "days": 3})
+
+    def test_streamed_in_every_piece_size(self):
+        for n in (None, 1, 2, 3, 5, 7, 13):
+            ev = run(self.CALL, n)
+            self.assertEqual([c.arguments for c in calls(ev)], [{"note": self.NOTE, "days": 3}], n)
+            streamed = "".join(e.text for e in ev if e.kind == "tool_args")
+            self.assertEqual(json.loads(streamed), {"note": self.NOTE, "days": 3}, n)
+
+    def test_raw_value_and_the_last_one(self):
+        # a value not declared a string (raw), and a literal in the call's last value, closed by </function>
+        call = ("<tool_call>\n<function=bash>\n<parameter=command>\necho '</parameter>'\n</parameter>\n</function>"
+                "\n</tool_call>")
+        for n in (None, 1, 4):
+            self.assertEqual([c.arguments for c in calls(run(call, n))], [{"command": "echo '</parameter>'"}])
+        undeclared = ("<tool_call>\n<function=f>\n<parameter=a>\n[1,\n</parameter>\n2]\n</parameter>\n</function>"
+                      "\n</tool_call>")
+        for n in (None, 1, 4):
+            self.assertEqual([c.arguments for c in calls(run(undeclared, n, tools=[]))], [{"a": "[1,\n</parameter>\n2]"}])
+
+    def test_plain_calls_read_as_before(self):
+        self.assertEqual([c.arguments for c in calls(run(QWEN, 3))], [{"city": "Paris", "days": 3}])
+        # no </function> after the value: its </parameter> still closes it (the body's end)
+        body = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>"
+        self.assertEqual(parse_tool_call(body, TOOLS[0]).arguments, {"city": "Paris"})
+        # what follows is neither a tag nor the end: the first </parameter>, as before
+        self.assertEqual(parse_tool_call(body + "\ntrailing", TOOLS[0]).arguments, {"city": "Paris"})
+
+
 class QuotedCalls(unittest.TestCase):
     """A call quoted in the answer's code fence or inline code is text; at the top level it is a call."""
 
