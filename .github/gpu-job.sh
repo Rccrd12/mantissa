@@ -134,13 +134,17 @@ if [ -n "$ENG" ]; then
   say ""
   say '```'
   T=$OUT/tiny; mkdir -p "$T/dump"
-  "$PY" tests/gemma4_tiny.py "$T/tiny.gguf" && \
-    "$ENG" --model "$T/tiny.gguf" --tokens "1 5 9 14 20 33 40 41 7 3 60 12" --gen 6 --dump "$T/dump" > "$T/run.txt" 2>&1
-  tail -3 "$T/run.txt" >> "$S"
-  "$PY" tools/gemma4_compare.py ref "$T/tiny.gguf" "$T/dump" 2>&1 | tail -8 >> "$S"
-  say "tiny: exit $?"
+  "$PY" tests/gemma4_tiny.py "$T/tiny.gguf"
+  # passes of 64, 4 (the sliding layers' ring wraps: window 5 + 4) and 1 token
+  for ch in 64 4 1; do
+    mkdir -p "$T/dump$ch"
+    "$ENG" --model "$T/tiny.gguf" --tokens "1 5 9 14 20 33 40 41 7 3 60 12" --gen 6 --chunk $ch --dump "$T/dump$ch" > "$T/run$ch.txt" 2>&1
+    tail -2 "$T/run$ch.txt" >> "$S"
+    "$PY" tools/gemma4_compare.py ref "$T/tiny.gguf" "$T/dump$ch" 2>&1 | tail -9 >> "$S"
+    say "tiny, passes of $ch: exit $?"
+  done
   R=$OUT/real; mkdir -p "$R/dump"
-  timeout 1800 "$ENG" --model "$G/$F" --tokens "@$G/ref-cpu.tokens" --dump "$R/dump" --max-context 1024 > "$R/teacher.txt" 2>&1
+  timeout 1800 "$ENG" --model "$G/$F" --tokens "@$G/ref-cpu.tokens" --dump "$R/dump" --chunk 16 --max-context 1024 > "$R/teacher.txt" 2>&1
   say "real, teacher-forced over llama.cpp's tokens: exit $?"
   grep -E '^gemma4:|^prompt' "$R/teacher.txt" | tail -6 >> "$S"
   "$PY" tools/gemma4_compare.py llama "$G/ref-cpu" "$R/dump" 2>&1 | tail -4 >> "$S"
@@ -150,7 +154,13 @@ if [ -n "$ENG" ]; then
   say "generation: exit $?"
   grep -E '^prompt|^generated' "$R/gen.txt" | cut -c1-400 >> "$S"
   timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 48 --max-context 1024 --profile > "$R/profile.txt" 2>&1
-  grep -E '^prompt|^profile' "$R/profile.txt" >> "$S"
+  grep -E '^prompt|^profile|host to GPU' "$R/profile.txt" >> "$S"
+  # a long prompt (the question 27 times, ~1000 tokens): prefill in passes of 64 and 256
+  "$PY" -c "import sys; t=open(sys.argv[1]).read().split(); print(' '.join(t[:1] + t[1:] * 27))" "$R/prompt.ids" > "$R/long.ids"
+  for ch in 64 256; do
+    timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/long.ids" --gen 16 --chunk $ch --max-context 2048 > "$R/long$ch.txt" 2>&1
+    say "long prompt, passes of $ch: exit $? $(grep -E '^prompt' "$R/long$ch.txt")"
+  done
   "$PY" - "$G/$F" "$R/gen.txt" >> "$S" 2>&1 <<'PYEOF'
 import sys
 import gguf

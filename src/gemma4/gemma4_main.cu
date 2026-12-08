@@ -114,9 +114,13 @@ __global__ void k_rms(const float* __restrict__ x, const float* __restrict__ w, 
     for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * r * (w ? w[i] : 1.0f);
 }
 
-// y = base + rms(x, w), then * out_scale (out_scale: a device scalar or null)
+// y = base + rms(x, w), then * out_scale (out_scale: a device scalar or null); a block a row of n
 __global__ void k_add_rms(const float* __restrict__ base, const float* __restrict__ x, const float* __restrict__ w,
                           float* __restrict__ y, int n, float eps, const float* __restrict__ out_scale) {
+    const size_t o = (size_t) blockIdx.x * n;
+    base += o;
+    x += o;
+    y += o;
     float ss = 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) ss += x[i] * x[i];
     ss = block_sum(ss);
@@ -154,10 +158,11 @@ __global__ void k_softcap(float* y, float cap, int n) {
     if (i < n) y[i] = tanhf(y[i] / cap) * cap;
 }
 
-// NEOX rope over the first n_rot dims of each of H heads of D, in place: pairs (i, i + n_rot/2),
-// theta_i = pos * base^(-2i/n_rot) / factor_i (the angle in double: positions reach the thousands)
-__global__ void k_rope(float* x, int D, int n_rot, int pos, double base, const float* __restrict__ factors) {
-    float* xh = x + (size_t) blockIdx.x * D;
+// NEOX rope over the first n_rot dims of each of H heads of D, in place, token blockIdx.y at position pos0 + y: pairs
+// (i, i + n_rot/2), theta_i = pos * base^(-2i/n_rot) / factor_i (the angle in double: positions reach the thousands)
+__global__ void k_rope(float* x, int H, int D, int n_rot, int pos0, double base, const float* __restrict__ factors) {
+    float* xh = x + ((size_t) blockIdx.y * H + blockIdx.x) * D;
+    const int pos = pos0 + (int) blockIdx.y;
     const int half = n_rot / 2;
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         double inv = pow(base, -2.0 * i / n_rot);
@@ -170,47 +175,88 @@ __global__ void k_rope(float* x, int D, int n_rot, int pos, double base, const f
     }
 }
 
-// the KV cache's row for this position: n floats to F16
-__global__ void k_to_half(const float* x, __half* y, int n) {
+// the KV cache's rows for the chunk's tokens (token y at position pos0 + y, slot pos % ring): n floats each, to F16
+__global__ void k_store(const float* __restrict__ x, __half* __restrict__ cache, int n, int pos0, int ring) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __float2half(x[i]);
+    if (i >= n) return;
+    const int pos = pos0 + (int) blockIdx.y;
+    cache[(size_t) (pos % ring) * n + i] = __float2half(x[(size_t) blockIdx.y * n + i]);
 }
 
-// one query head a block: softmax(q . k_j) over the n cached positions (scale 1), then . v; GQA: rep query heads a
-// KV head.  The positions' order does not matter, so a sliding layer's ring is read as it lies.
+// Attention, one query head of one token a block (grid: Hq x T): softmax(q . k_p) . v_p over the positions p the token
+// sees - causal, and on a sliding layer the last `window` - with the softmax online (a running max and sum a warp, the
+// warps merged at the end), so no scores are stored.  Scale 1; GQA: rep query heads a KV head; position p in slot
+// p % ring.  D at most 32 * ADPL.
+constexpr int ADPL = 16;
 __global__ void k_attn(const float* __restrict__ q, const __half* __restrict__ K, const __half* __restrict__ V,
-                       float* __restrict__ out, float* __restrict__ scores, int Hk, int D, int n, int rep,
-                       int score_stride) {
-    extern __shared__ float qs[];
-    const int h = blockIdx.x, kh = h / rep;
-    for (int d = threadIdx.x; d < D; d += blockDim.x) qs[d] = q[(size_t) h * D + d];
-    __syncthreads();
-    float* sc = scores + (size_t) h * score_stride;
+                       float* __restrict__ out, int Hq, int Hk, int D, int rep, int pos0, int window, int ring) {
+    __shared__ float sm[32], sl[32];
+    extern __shared__ float sacc[];   // [warps][D]
+    const int h = blockIdx.x, t = blockIdx.y, kh = h / rep, pos = pos0 + t;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
-    for (int j = warp; j < n; j += nw) {
-        const __half* kr = K + ((size_t) j * Hk + kh) * D;
-        float s = 0.0f;
-        for (int d = lane; d < D; d += 32) s += qs[d] * __half2float(kr[d]);
-        s = warp_sum(s);
-        if (lane == 0) sc[j] = s;
+    const int lo = window > 0 ? max(0, pos - window + 1) : 0;
+    const float* qh = q + ((size_t) t * Hq + h) * D;
+    float qd[ADPL], acc[ADPL];
+#pragma unroll
+    for (int i = 0; i < ADPL; ++i) {
+        const int d = lane + 32 * i;
+        qd[i] = d < D ? qh[d] : 0.0f;
+        acc[i] = 0.0f;
+    }
+    float m = -INFINITY, l = 0.0f;
+    for (int p = lo + warp; p <= pos; p += nw) {
+        const size_t row = ((size_t) (p % ring) * Hk + kh) * D;
+        float sc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < ADPL; ++i) {
+            const int d = lane + 32 * i;
+            if (d < D) sc += qd[i] * __half2float(K[row + d]);
+        }
+        sc = warp_sum(sc);
+        const float mn = fmaxf(m, sc), corr = expf(m - mn), e = expf(sc - mn);
+        l = l * corr + e;
+#pragma unroll
+        for (int i = 0; i < ADPL; ++i) {
+            const int d = lane + 32 * i;
+            if (d < D) acc[i] = acc[i] * corr + e * __half2float(V[row + d]);
+        }
+        m = mn;
+    }
+    if (lane == 0) { sm[warp] = m; sl[warp] = l; }
+#pragma unroll
+    for (int i = 0; i < ADPL; ++i) {
+        const int d = lane + 32 * i;
+        if (d < D) sacc[warp * D + d] = acc[i];
     }
     __syncthreads();
-    float m = -INFINITY;
-    for (int j = threadIdx.x; j < n; j += blockDim.x) m = fmaxf(m, sc[j]);
-    m = block_max(m);
-    float z = 0.0f;
-    for (int j = threadIdx.x; j < n; j += blockDim.x) {
-        const float e = expf(sc[j] - m);
-        sc[j] = e;
-        z += e;
-    }
-    z = block_sum(z);   // (its __syncthreads also orders the sc writes before the reads below)
-    const float iz = 1.0f / z;
+    float M = -INFINITY;
+    for (int w = 0; w < nw; ++w) M = fmaxf(M, sm[w]);
+    float Lsum = 0.0f;
+    for (int w = 0; w < nw; ++w) if (sl[w] > 0.0f) Lsum += sl[w] * expf(sm[w] - M);
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
-        float acc = 0.0f;
-        for (int j = 0; j < n; ++j) acc += sc[j] * __half2float(V[((size_t) j * Hk + kh) * D + d]);
-        out[(size_t) h * D + d] = acc * iz;
+        float o = 0.0f;
+        for (int w = 0; w < nw; ++w) if (sl[w] > 0.0f) o += sacc[w * D + d] * expf(sm[w] - M);
+        out[((size_t) t * Hq + h) * D + d] = o / Lsum;
     }
+}
+
+// dst row i = src row rows[i] (n wide)
+__global__ void k_gather(const float* __restrict__ src, const int* __restrict__ rows, float* __restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[(size_t) blockIdx.y * n + i] = src[(size_t) rows[blockIdx.y] * n + i];
+}
+// dst row rows[i] += w[i] * src row i (n wide; a row at most once a call)
+__global__ void k_scatter_add(const float* __restrict__ src, const int* __restrict__ rows, const float* __restrict__ w,
+                              float* __restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[(size_t) rows[blockIdx.y] * n + i] += w[blockIdx.y] * src[(size_t) blockIdx.y * n + i];
+}
+// fused gate | up rows of 2f: y row = gelu(gate) * up (f wide)
+__global__ void k_gelu_mul_fused(const float* __restrict__ gu, float* __restrict__ y, int f) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= f) return;
+    const float* r = gu + (size_t) blockIdx.y * 2 * f;
+    y[(size_t) blockIdx.y * f + i] = gelu_tanh(r[i]) * r[f + i];
 }
 
 // y = W x for F32 / F16 / BF16 weights (rows of n_in), a warp a row
@@ -344,10 +390,16 @@ struct Engine {
     size_t vram_weights = 0;
 
     // activations
-    float *h, *x, *q, *kk, *vv, *att, *o, *a, *y, *g1, *u1, *m1, *mlp, *rt, *rl, *z, *gu, *act, *eo, *moe, *f, *logits,
-        *scores;
-    void* q8;   // Q8_1 scratch
+    // a pass of up to `chunk` tokens goes through the model layer by layer: activations [chunk][width]
+    int chunk = 64, logit_rows = 1;
+    float *h, *x, *q, *kk, *vv, *att, *o, *a, *y, *g1, *u1, *m1, *mlp, *rt, *rl, *z, *gu, *act, *eo, *moe, *f, *logits;
+    float *zg;               // an expert's tokens' inputs, gathered
+    int* d_rows;             // the layer's experts' token lists, on the device
+    float* d_wts;            //   and their weights
+    void* q8;                // Q8_1 scratch
     float *h_logits = nullptr, *h_rl = nullptr, *h_embd = nullptr;   // pinned host
+    int* h_rows = nullptr;
+    float* h_wts = nullptr;
 
     // the expert cache: slots of slot_bytes in VRAM, least recently used out
     uint8_t* cache = nullptr;
@@ -441,20 +493,31 @@ struct Engine {
         return w;
     }
 
-    // y = W x (W's n_in inputs, n_out outputs)
-    void mv(const DW& w, const float* xin, float* yout) {
-        mv_raw(w.p, w.type, w.n_in, w.n_out, xin, yout);
+    // Y = W X over ncols columns (X [ncols][n_in], Y [ncols][n_out]): native_mmvq 8 columns at a time
+    void mv(const DW& w, const float* xin, float* yout, int ncols = 1) {
+        mv_raw(w.p, w.type, w.n_in, w.n_out, xin, yout, ncols);
     }
-    void mv_raw(const void* p, int type, int n_in, int n_out, const float* xin, float* yout) {
-        switch (type) {
-        case 0: k_mv_plain<float><<<(n_out + 7) / 8, 256, 0, s>>>((const float*) p, xin, yout, n_in, n_out); break;
-        case 1: k_mv_plain<__half><<<(n_out + 7) / 8, 256, 0, s>>>((const __half*) p, xin, yout, n_in, n_out); break;
-        case 30:
-            k_mv_plain<__nv_bfloat16><<<(n_out + 7) / 8, 256, 0, s>>>((const __nv_bfloat16*) p, xin, yout, n_in, n_out);
-            break;
-        default:
-            k::native_quantize_q8_1(xin, q8, n_in, 1, s);
-            k::native_mmvq(type, p, q8, yout, n_in, n_out, 1, s);
+    void mv_raw(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols = 1) {
+        for (int c0 = 0; c0 < ncols; c0 += 8) {
+            const int nc = std::min(8, ncols - c0);
+            const float* xc = xin + (size_t) c0 * n_in;
+            float* yc = yout + (size_t) c0 * n_out;
+            switch (type) {
+            case 0:
+            case 1:
+            case 30:
+                for (int j = 0; j < nc; ++j) {
+                    const float* xj = xc + (size_t) j * n_in;
+                    float* yj = yc + (size_t) j * n_out;
+                    if (type == 0) k_mv_plain<float><<<(n_out + 7) / 8, 256, 0, s>>>((const float*) p, xj, yj, n_in, n_out);
+                    else if (type == 1) k_mv_plain<__half><<<(n_out + 7) / 8, 256, 0, s>>>((const __half*) p, xj, yj, n_in, n_out);
+                    else k_mv_plain<__nv_bfloat16><<<(n_out + 7) / 8, 256, 0, s>>>((const __nv_bfloat16*) p, xj, yj, n_in, n_out);
+                }
+                break;
+            default:
+                k::native_quantize_q8_1(xc, q8, n_in, nc, s);
+                k::native_mmvq(type, p, q8, yc, n_in, n_out, nc, s);
+            }
         }
     }
 
@@ -483,6 +546,7 @@ struct Engine {
         c.softcap = (float) meta_f(*g, A + "final_logit_softcapping", 0.0);
         if (meta_i(*g, A + "attention.shared_kv_layers", 0)) die("shared KV layers (Gemma 4 E2B / E4B): not in this engine yet");
         if (meta_i(*g, A + "embedding_length_per_layer_input", 0)) die("per-layer embeddings (Gemma 4 E2B / E4B): not in this engine yet");
+        if (c.n_used > 64) die("more than 64 experts a token");
         if (c.n_expert == 0) die("a dense Gemma 4: not in this engine yet (it is made for the mixture-of-experts ones)");
         {
             strata::MetaValue v;
@@ -569,7 +633,7 @@ struct Engine {
             host_bytes += all;
             slot_bytes = std::max(slot_bytes, l.gu_bytes + l.dn_bytes);
             // the KV cache
-            l.slots = l.swa ? c.window : max_ctx;
+            l.slots = l.swa ? std::min(c.window + chunk, max_ctx) : max_ctx;   // (a pass's tokens beyond the window)
             CK(cudaMalloc(&l.Kc, (size_t) l.slots * l.Hk * l.D * 2));
             CK(cudaMalloc(&l.Vc, (size_t) l.slots * l.Hk * l.D * 2));
             vram_weights += (size_t) l.slots * l.Hk * l.D * 4;
@@ -578,14 +642,18 @@ struct Engine {
         // activations
         const int qmax = c.n_head * std::max(c.head_full, c.head_swa);
         const int wide = std::max({c.n_embd, qmax, c.n_ff, 2 * c.n_ff_exp, c.n_expert});
-        float** bufs[] = {&h, &x, &q, &kk, &vv, &att, &o, &a, &y, &g1, &u1, &m1, &mlp, &rt, &rl, &z, &gu, &act, &eo, &moe, &f};
-        for (float** b : bufs) CK(cudaMalloc(b, (size_t) wide * 4));
-        CK(cudaMalloc(&logits, (size_t) c.n_vocab * 4));
-        CK(cudaMalloc(&scores, (size_t) c.n_head * std::max(max_ctx, c.window) * 4));
-        CK(cudaMalloc(&q8, k::native_q8_1_bytes(((wide + 255) / 256) * 256, 1)));
-        CK(cudaHostAlloc(&h_logits, (size_t) c.n_vocab * 4, 0));
-        CK(cudaHostAlloc(&h_rl, (size_t) c.n_expert * 4, 0));
-        CK(cudaHostAlloc(&h_embd, (size_t) c.n_embd * 4, 0));
+        float** bufs[] = {&h, &x, &q, &kk, &vv, &att, &o, &a, &y, &g1, &u1, &m1, &mlp, &rt, &rl, &z, &gu, &act, &eo, &moe, &f, &zg};
+        for (float** b : bufs) CK(cudaMalloc(b, (size_t) chunk * wide * 4));
+        CK(cudaMalloc(&logits, (size_t) logit_rows * c.n_vocab * 4));
+        CK(cudaMalloc(&q8, k::native_q8_1_bytes(((wide + 255) / 256) * 256, 8)));
+        CK(cudaMalloc(&d_rows, (size_t) chunk * c.n_used * 4));
+        CK(cudaMalloc(&d_wts, (size_t) chunk * c.n_used * 4));
+        CK(cudaHostAlloc(&h_logits, (size_t) logit_rows * c.n_vocab * 4, 0));
+        CK(cudaHostAlloc(&h_rl, (size_t) chunk * c.n_expert * 4, 0));
+        CK(cudaHostAlloc(&h_embd, (size_t) chunk * c.n_embd * 4, 0));
+        CK(cudaHostAlloc(&h_rows, (size_t) chunk * c.n_used * 4, 0));
+        CK(cudaHostAlloc(&h_wts, (size_t) chunk * c.n_used * 4, 0));
+        vram_weights += (size_t) (22 * chunk * wide + logit_rows * c.n_vocab) * 4;
 
         // the expert cache: what VRAM is left, less a margin
         size_t free_b = 0, total_b = 0;
@@ -601,6 +669,19 @@ struct Engine {
             CK(cudaMalloc(&cache, (size_t) n_slots * slot_bytes));
             slot_key.assign(n_slots, -1);
         }
+        // the link's speed, host to device, from pinned memory (what a missed expert costs)
+        double pcie_gbs = 0;
+        if (n_slots > 0 && L[0].pinned) {
+            const size_t n = std::min<size_t>(slot_bytes * 16, (size_t) n_slots * slot_bytes);
+            CK(cudaMemcpyAsync(cache, L[0].host_gu, std::min(n, L[0].gu_bytes * c.n_expert), cudaMemcpyHostToDevice, s));
+            CK(cudaStreamSynchronize(s));
+            const double t1 = now_s();
+            for (int r = 0; r < 4; ++r)
+                CK(cudaMemcpyAsync(cache, L[0].host_gu, std::min(n, L[0].gu_bytes * c.n_expert), cudaMemcpyHostToDevice, s));
+            CK(cudaStreamSynchronize(s));
+            pcie_gbs = 4.0 * std::min(n, L[0].gu_bytes * c.n_expert) / (now_s() - t1) / 1e9;
+        }
+        std::fprintf(stderr, "gemma4: host to GPU %.1f GB/s\n", pcie_gbs);
         std::fprintf(stderr,
                      "gemma4: %d layers, %d wide, %d experts (%d a token), vocab %d; on the GPU %.2f GiB of weights + KV, "
                      "an expert cache of %d slots (%.2f GiB, %.1f%% of the experts); experts in host memory %.2f GiB (%s); "
@@ -657,10 +738,12 @@ struct Engine {
         CK(cudaStreamSynchronize(s));
     }
 
-    // one token at position pos; the logits (softcapped) left in h_logits when want_logits
-    void step(int token, int pos, bool want_logits) {
-        if (pos >= max_ctx) die("past --max-context");
-        if (token < 0 || token >= c.n_vocab) die("token " + std::to_string(token) + " out of the vocabulary");
+    // T tokens (at most `chunk`) at positions pos0 .. pos0 + T - 1, layer by layer.  The logits (softcapped) of the last
+    // token - of every token when all_logits (T at most logit_rows) - left in h_logits.
+    void forward(const int* toks, int T, int pos0, bool want_logits, bool all_logits = false) {
+        if (T < 1 || T > chunk) die("a pass of " + std::to_string(T) + " tokens");
+        if (pos0 + T > max_ctx) die("past --max-context");
+        if (all_logits && T > logit_rows) die("all logits of more than logit_rows tokens");
         const int E = c.n_embd;
         if (profile) {
             CK(cudaStreamSynchronize(s));
@@ -669,96 +752,121 @@ struct Engine {
         {
             const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
             CK(cudaStreamSynchronize(s));   // h_embd is reused
-            if (!dequant_row((int) embd->type, g->tensor_data(*embd) + (size_t) token * rb, E, h_embd))
-                die(std::string("token_embd in ") + embd->type_name() + ": no dequantizer");
             const float sc = std::sqrt((float) E);
-            for (int i = 0; i < E; ++i) h_embd[i] *= sc;
-            CK(cudaMemcpyAsync(h, h_embd, (size_t) E * 4, cudaMemcpyHostToDevice, s));
+            for (int t = 0; t < T; ++t) {
+                if (toks[t] < 0 || toks[t] >= c.n_vocab) die("token " + std::to_string(toks[t]) + " out of the vocabulary");
+                float* r = h_embd + (size_t) t * E;
+                if (!dequant_row((int) embd->type, g->tensor_data(*embd) + (size_t) toks[t] * rb, E, r))
+                    die(std::string("token_embd in ") + embd->type_name() + ": no dequantizer");
+                for (int i = 0; i < E; ++i) r[i] *= sc;
+            }
+            CK(cudaMemcpyAsync(h, h_embd, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
         }
+        std::vector<std::vector<std::pair<int, float>>> users(c.n_expert);   // an expert's tokens and their weights
         for (int li = 0; li < c.n_layers; ++li) {
             Layer& l = L[li];
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
             if (li == 0) mark(4);
             // attention
-            rms(h, l.attn_norm, x, E);
-            mv(l.q, x, q);
-            mv(l.k, x, kk);
-            if (l.has_v) mv(l.v, x, vv);
-            else CK(cudaMemcpyAsync(vv, kk, (size_t) Hk * D * 4, cudaMemcpyDeviceToDevice, s));
-            rms(q, l.q_norm, q, D, Hq);
-            rms(kk, l.k_norm, kk, D, Hk);
-            rms(vv, nullptr, vv, D, Hk);
+            rms(h, l.attn_norm, x, E, T);
+            mv(l.q, x, q, T);
+            mv(l.k, x, kk, T);
+            if (l.has_v) mv(l.v, x, vv, T);
+            else CK(cudaMemcpyAsync(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice, s));
+            rms(q, l.q_norm, q, D, T * Hq);
+            rms(kk, l.k_norm, kk, D, T * Hk);
+            rms(vv, nullptr, vv, D, T * Hk);
             const int n_rot = l.swa ? c.rot_swa : c.rot_full;
             const double base = l.swa ? c.base_swa : c.base_full;
             const float* fac = l.swa ? nullptr : rope_freqs;
-            k_rope<<<Hq, 128, 0, s>>>(q, D, n_rot, pos, base, fac);
-            k_rope<<<Hk, 128, 0, s>>>(kk, D, n_rot, pos, base, fac);
-            const int slot = l.swa ? pos % l.slots : pos;
-            k_to_half<<<nblk(Hk * D), TB, 0, s>>>(kk, l.Kc + (size_t) slot * Hk * D, Hk * D);
-            k_to_half<<<nblk(Hk * D), TB, 0, s>>>(vv, l.Vc + (size_t) slot * Hk * D, Hk * D);
-            const int n = std::min(pos + 1, l.slots);
-            k_attn<<<Hq, TB, (size_t) D * 4, s>>>(q, l.Kc, l.Vc, att, scores, Hk, D, n, Hq / Hk, std::max(max_ctx, c.window));
-            mv(l.o, att, o);
-            k_add_rms<<<1, TB, 0, s>>>(h, o, l.post_attn, a, E, c.eps, nullptr);
+            k_rope<<<dim3(Hq, T), 128, 0, s>>>(q, Hq, D, n_rot, pos0, base, fac);
+            k_rope<<<dim3(Hk, T), 128, 0, s>>>(kk, Hk, D, n_rot, pos0, base, fac);
+            k_store<<<dim3(nblk(Hk * D), T), TB, 0, s>>>(kk, l.Kc, Hk * D, pos0, l.slots);
+            k_store<<<dim3(nblk(Hk * D), T), TB, 0, s>>>(vv, l.Vc, Hk * D, pos0, l.slots);
+            k_attn<<<dim3(Hq, T), TB, (size_t) (TB / 32) * D * 4, s>>>(q, l.Kc, l.Vc, att, Hq, Hk, D, Hq / Hk, pos0,
+                                                                       l.swa ? c.window : 0, l.slots);
+            mv(l.o, att, o, T);
+            k_add_rms<<<T, TB, 0, s>>>(h, o, l.post_attn, a, E, c.eps, nullptr);
             mark(0);
             // the dense MLP
-            rms(a, l.ffn_norm, y, E);
-            mv(l.gate, y, g1);
-            mv(l.up, y, u1);
-            k_gelu_mul<<<nblk(l.gate.n_out), TB, 0, s>>>(g1, u1, m1, l.gate.n_out);
-            mv(l.down, m1, mlp);
-            rms(mlp, l.post_ffw1, mlp, E);
+            rms(a, l.ffn_norm, y, E, T);
+            mv(l.gate, y, g1, T);
+            mv(l.up, y, u1, T);
+            k_gelu_mul<<<nblk(T * l.gate.n_out), TB, 0, s>>>(g1, u1, m1, T * l.gate.n_out);
+            mv(l.down, m1, mlp, T);
+            rms(mlp, l.post_ffw1, mlp, E, T);
             mark(1);
             // the router: softmax(rms(a) / sqrt(n_embd) * scale . Wr), its top n_used renormalized - on the host
-            rms(a, l.router_scale, rt, E, 1, 1.0f / std::sqrt((float) E));
-            mv(l.router, rt, rl);
-            CK(cudaMemcpyAsync(h_rl, rl, (size_t) c.n_expert * 4, cudaMemcpyDeviceToHost, s));
+            rms(a, l.router_scale, rt, E, T, 1.0f / std::sqrt((float) E));
+            mv(l.router, rt, rl, T);
+            CK(cudaMemcpyAsync(h_rl, rl, (size_t) T * c.n_expert * 4, cudaMemcpyDeviceToHost, s));
             CK(cudaStreamSynchronize(s));
+            for (auto& u : users) u.clear();
             std::vector<int> idx(c.n_expert);
-            for (int e = 0; e < c.n_expert; ++e) idx[e] = e;
-            std::stable_sort(idx.begin(), idx.end(), [&](int i, int j) { return h_rl[i] > h_rl[j]; });
-            double mx = h_rl[idx[0]], sum = 0;
-            std::vector<double> pr(c.n_used);
-            for (int j = 0; j < c.n_used; ++j) sum += (pr[j] = std::exp((double) h_rl[idx[j]] - mx));
-            // (softmax over all, then renormalized over the picks: the full softmax's denominator cancels)
+            for (int t = 0; t < T; ++t) {
+                const float* r = h_rl + (size_t) t * c.n_expert;
+                for (int e = 0; e < c.n_expert; ++e) idx[e] = e;
+                std::stable_sort(idx.begin(), idx.end(), [&](int i, int j) { return r[i] > r[j]; });
+                // (softmax over all, renormalized over the picks: the full softmax's denominator cancels)
+                double sum = 0, pr[64];
+                for (int j = 0; j < c.n_used; ++j) sum += (pr[j] = std::exp((double) r[idx[j]] - (double) r[idx[0]]));
+                for (int j = 0; j < c.n_used; ++j)
+                    users[idx[j]].push_back({t, (float) (pr[j] / sum * l.down_scale[idx[j]])});
+            }
+            // the experts' token lists, in expert order (ref/gemma4.py sums the experts in that order), to the device
+            std::vector<int> off(c.n_expert + 1, 0);
+            for (int e = 0, n = 0; e < c.n_expert; ++e) {
+                off[e] = n;
+                for (auto& [t, w] : users[e]) { h_rows[n] = t; h_wts[n] = w; ++n; }
+                off[e + 1] = n;
+            }
+            CK(cudaMemcpyAsync(d_rows, h_rows, (size_t) off[c.n_expert] * 4, cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(d_wts, h_wts, (size_t) off[c.n_expert] * 4, cudaMemcpyHostToDevice, s));
             mark(2);
-            rms(a, l.pre_ffw2, z, E);
-            CK(cudaMemsetAsync(moe, 0, (size_t) E * 4, s));
-            std::vector<int> picks(idx.begin(), idx.begin() + c.n_used);
-            std::vector<int> order(c.n_used);
-            for (int j = 0; j < c.n_used; ++j) order[j] = j;
-            std::sort(order.begin(), order.end(), [&](int i, int j) { return picks[i] < picks[j]; });   // ref's order
+            rms(a, l.pre_ffw2, z, E, T);
+            CK(cudaMemsetAsync(moe, 0, (size_t) T * E * 4, s));
             const int ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
-            for (int jj : order) {
-                const int e = picks[jj];
+            for (int e = 0; e < c.n_expert; ++e) {
+                const int n = off[e + 1] - off[e];
+                if (n == 0) continue;
                 const uint8_t *gp, *dp;
                 expert_ptrs(li, e, gp, dp);
-                mv_raw(gp, l.gu_type, E, 2 * ffe, z, gu);
-                k_gelu_mul<<<nblk(ffe), TB, 0, s>>>(gu, gu + ffe, act, ffe);
-                mv_raw(dp, l.dn_type, ffe, E, act, eo);
-                k_axpy<<<nblk(E), TB, 0, s>>>(moe, eo, (float) (pr[jj] / sum * l.down_scale[e]), E);
+                const float* zin = z;
+                if (T > 1) {
+                    k_gather<<<dim3(nblk(E), n), TB, 0, s>>>(z, d_rows + off[e], zg, E);
+                    zin = zg;
+                }
+                mv_raw(gp, l.gu_type, E, 2 * ffe, zin, gu, n);
+                k_gelu_mul_fused<<<dim3(nblk(ffe), n), TB, 0, s>>>(gu, act, ffe);
+                mv_raw(dp, l.dn_type, ffe, E, act, eo, n);
+                k_scatter_add<<<dim3(nblk(E), n), TB, 0, s>>>(eo, d_rows + off[e], d_wts + off[e], moe, E);
             }
             mark(3);
-            rms(moe, l.post_ffw2, moe, E);
-            k_add<<<nblk(E), TB, 0, s>>>(mlp, moe, f, E);
-            k_add_rms<<<1, TB, 0, s>>>(a, f, l.post_ffw, h, E, c.eps, l.out_scale);
-            if (!dump_dir.empty()) dump_vec(dump_out[li], h, E);
+            rms(moe, l.post_ffw2, moe, E, T);
+            k_add<<<nblk(T * E), TB, 0, s>>>(mlp, moe, f, T * E);
+            k_add_rms<<<T, TB, 0, s>>>(a, f, l.post_ffw, h, E, c.eps, l.out_scale);
+            if (!dump_dir.empty()) dump_vec(dump_out[li], h, T * E);
         }
         mark(4);
         if (want_logits) {
-            rms(h, out_norm, x, E);
-            mv(head, x, logits);
-            if (c.softcap > 0) k_softcap<<<nblk(c.n_vocab), TB, 0, s>>>(logits, c.softcap, c.n_vocab);
-            CK(cudaMemcpyAsync(h_logits, logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, s));
+            const int rows = all_logits ? T : 1;
+            const float* hin = h + (size_t) (T - rows) * E;
+            rms(hin, out_norm, x, E, rows);
+            mv(head, x, logits, rows);
+            if (c.softcap > 0) k_softcap<<<nblk(rows * c.n_vocab), TB, 0, s>>>(logits, c.softcap, rows * c.n_vocab);
+            CK(cudaMemcpyAsync(h_logits, logits, (size_t) rows * c.n_vocab * 4, cudaMemcpyDeviceToHost, s));
             CK(cudaStreamSynchronize(s));
-            if (!dump_dir.empty()) dump_logits.insert(dump_logits.end(), h_logits, h_logits + c.n_vocab);
+            if (!dump_dir.empty()) dump_logits.insert(dump_logits.end(), h_logits, h_logits + (size_t) rows * c.n_vocab);
+            last_row = rows - 1;
         }
         mark(5);
         CK(cudaGetLastError());
     }
 
+    int last_row = 0;
     int argmax() const {
-        return (int) (std::max_element(h_logits, h_logits + c.n_vocab) - h_logits);
+        const float* r = h_logits + (size_t) last_row * c.n_vocab;
+        return (int) (std::max_element(r, r + c.n_vocab) - r);
     }
 
     void write_dumps(const std::vector<int>& toks) {
@@ -794,7 +902,7 @@ static std::vector<int> parse_ids(const std::string& s0) {
 
 int main(int argc, char** argv) {
     std::string model, tokens, dump;
-    int gen = 0, max_ctx = 4096;
+    int gen = 0, max_ctx = 4096, chunk = 64;
     double cache_gb = -1;
     bool serve = false, profile = false;
     std::vector<int> eos;
@@ -812,6 +920,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-context") max_ctx = std::atoi(next().c_str());
         else if (a == "--serve") serve = true;
         else if (a == "--profile") profile = true;
+        else if (a == "--chunk") chunk = std::max(1, std::atoi(next().c_str()));
         else if (a == "--eos") eos = parse_ids(next());
         else if (a == "--help" || a == "-h") {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
@@ -823,6 +932,8 @@ int main(int argc, char** argv) {
     Engine e;
     e.max_ctx = max_ctx;
     e.profile = profile;
+    e.chunk = chunk;
+    e.logit_rows = dump.empty() ? 1 : chunk;
     e.load(model, cache_gb);
     if (eos.empty()) {
         const strata::MetaValue* v = e.g->get("tokenizer.ggml.eos_token_id");
@@ -850,14 +961,17 @@ int main(int argc, char** argv) {
         }
         const double t0 = now_s();
         const bool all_logits = !dump.empty();
-        for (size_t i = 0; i < toks.size(); ++i) e.step(toks[i], (int) i, all_logits || i + 1 == toks.size());
+        for (size_t p0 = 0; p0 < toks.size(); p0 += (size_t) chunk) {
+            const int n = (int) std::min(toks.size() - p0, (size_t) chunk);
+            e.forward(toks.data() + p0, n, (int) p0, all_logits || p0 + n == toks.size(), all_logits);
+        }
         const double t1 = now_s();
         std::vector<int> out;
         for (int n = 0; n < gen; ++n) {
             const int t = e.argmax();
             out.push_back(t);
             if (is_eos(t)) break;
-            e.step(t, (int) (toks.size() + out.size() - 1), true);
+            e.forward(&t, 1, (int) (toks.size() + out.size() - 1), true, all_logits);
         }
         const double t2 = now_s();
         std::vector<int> all = toks;
@@ -902,7 +1016,10 @@ int main(int argc, char** argv) {
         std::vector<int> ids = parse_ids(ids_s);
         if (ids.empty() || (int) ids.size() + max_new > max_ctx) { std::printf("ERR context\n"); std::fflush(stdout); continue; }
         const double t0 = now_s();
-        for (size_t i = 0; i < ids.size(); ++i) e.step(ids[i], (int) i, i + 1 == ids.size());
+        for (size_t p0 = 0; p0 < ids.size(); p0 += (size_t) chunk) {
+            const int n = (int) std::min(ids.size() - p0, (size_t) chunk);
+            e.forward(ids.data() + p0, n, (int) p0, p0 + n == ids.size());
+        }
         const double t1 = now_s();
         std::printf("PP %zu %zu %.0f %.1f 0\n", ids.size(), ids.size(), (t1 - t0) * 1e3, ids.size() / (t1 - t0));
         std::fflush(stdout);
@@ -913,7 +1030,7 @@ int main(int argc, char** argv) {
             std::printf("T %d\n", t);
             std::fflush(stdout);
             if (is_eos(t)) { reason = "stop"; ++n_out; break; }
-            if (n_out + 1 < max_new) e.step(t, (int) (ids.size() + n_out), true);
+            if (n_out + 1 < max_new) e.forward(&t, 1, (int) (ids.size() + n_out), true);
         }
         const double t2 = now_s();
         std::printf("DONE %d %zu %.1f %.1f %s 0 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (t2 - t1) * 1e3, reason);
