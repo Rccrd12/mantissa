@@ -233,6 +233,35 @@ __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, c
     }
 }
 
+// Megakernel stage 1: the next layer's weights into L2 during the CPU wait (no PDL: it runs on a stream of its own)
+__global__ void l2_warm_kernel(const unsigned long long* __restrict__ ptr, const unsigned long long* __restrict__ bytes,
+                               int n, int mode, int step, unsigned* __restrict__ sink) {
+    const long long stride = (long long) gridDim.x * blockDim.x;
+    const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned acc = 0;
+    for (int s = 0; s < n; ++s) {
+        const char* base = (const char*) ptr[s];
+        const long long lines = (long long) ((bytes[s] + (unsigned long long) step - 1) / (unsigned long long) step);
+        for (long long i = tid; i < lines; i += stride) {
+            const char* a = base + i * step;
+            if (mode == 3) {
+                unsigned v;
+                asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(a));
+                acc ^= v;
+            } else if (mode == 2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(a));
+#else
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
+#endif
+            } else {
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
+            }
+        }
+    }
+    if (mode == 3 && acc == 0x9e3779b9u && sink != nullptr) sink[0] = acc;
+}
+
 __global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes) {
     STRATA_PDL_ENTRY();
     const int k = threadIdx.x;
@@ -328,6 +357,14 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
     strata::kernels::pdl::launch(fetch_blobs_kernel, blocks > 0 ? blocks : 48 * 8, 256, 0, (cudaStream_t) stream, src, n,
                                  (uint4*) dst, (long long) (blob_bytes / 16));
     check("fetch_blobs");
+}
+
+void l2_warm(const unsigned long long* ptr, const unsigned long long* bytes, int n, int mode, int step,
+             unsigned* sink, int blocks, void* stream) {
+    if (n <= 0 || blocks <= 0) return;
+    if (step < 16) step = 16;
+    l2_warm_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(ptr, bytes, n, mode, step, sink);
+    check("l2_warm");
 }
 
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream) {

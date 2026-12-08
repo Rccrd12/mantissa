@@ -71,6 +71,12 @@ void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* i
 /// into VRAM before the grouped expert kernel reads them.  Launched for a capacity of `cap` blobs.
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
                  int blocks = 0);   ///< blocks: 0 = 384
+/// Megakernel stage 1 (MANTISSA_L2_WARM): bring n weight spans (ptr[i], bytes[i], device memory) into the L2 cache
+/// while the window waits on the CPU's experts, one request every `step` bytes, so the next layer's dense kernels
+/// read them from L2. Reads only: no result changes. mode 1: prefetch.global.L2, 2: the same with evict_last (sm_80+),
+/// 3: real loads through L2 (`sink` is written only if an impossible sum comes out, so the loads are kept).
+void l2_warm(const unsigned long long* ptr, const unsigned long long* bytes, int n, int mode, int step,
+             unsigned* sink, int blocks, void* stream);
 /// ptr[k] = base + k * blob_bytes for k < *n (the staged copies `fetch_blobs` made).
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream);
 

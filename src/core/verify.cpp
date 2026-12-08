@@ -159,6 +159,12 @@ Verifier::~Verifier() {
         if (ev_join_[i]) cudaEventDestroy(ev_join_[i]);
     }
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
+    if (warm_) { cudaStreamSynchronize(warm_); cudaStreamDestroy(warm_); }
+    if (ev_warm_fork_) cudaEventDestroy(ev_warm_fork_);
+    if (ev_warm_join_) cudaEventDestroy(ev_warm_join_);
+    if (warm_ptr_) cudaFree(warm_ptr_);
+    if (warm_bytes_) cudaFree(warm_bytes_);
+    if (warm_sink_) cudaFree(warm_sink_);
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
                      h_flagA_, h_plan_, h_flagB_};
@@ -345,6 +351,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         side_blocks_ = sms;
         if (const char* b = std::getenv("MANTISSA_PCIE_SIDE_BLOCKS")) side_blocks_ = std::max(1, std::atoi(b));
     }
+    if (!init_l2_warm(wt, g)) {   // (an optional stage: a failure leaves it off, never the window)
+        cudaGetLastError();
+        warm_mode_ = 0;
+    }
     // E-6: a layer whose routed experts are all resident is planned on the device (MANTISSA_VERIFY_DEVICE_PLAN=1: on;
     // exact, but neutral on RIBPC 1-2 GPUs: off by default)
     {
@@ -362,6 +372,100 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     std::fprintf(stderr, "mantissa verify: window up to %d tokens, %.1f MiB of device buffers\n", max_t,
                  (double) count.used / 1048576.0);
+    return true;
+}
+
+namespace {
+// The order a layer's chain reads its weights in (the hyper-connection read, the mixer, its output, the FFN's
+// hyper-connection, the router, the shared expert), so a cap keeps the ones read first.
+int warm_rank(const std::string& n) {
+    if (n.find("hc_attn_") != std::string::npos) return 0;
+    if (n.find("attn_output") != std::string::npos || n.find("ssm_out") != std::string::npos) return 2;
+    if (n.find("hc_ffn_") != std::string::npos) return 3;
+    if (n.find("ffn_gate_inp") != std::string::npos && n.find("shexp") == std::string::npos) return 4;
+    if (n.find("shexp") != std::string::npos) return 5;
+    return 1;
+}
+}  // namespace
+
+bool Verifier::init_l2_warm(const WeightTable& wt, const ModelGeometry& g) {
+    const char* m = std::getenv("MANTISSA_L2_WARM");
+    warm_mode_ = m != nullptr ? std::max(0, std::min(3, std::atoi(m))) : 0;
+    const bool report = warm_mode_ != 0 || prof_on_;
+    if (!report) return true;
+    if (const char* v = std::getenv("MANTISSA_L2_WARM_AT")) warm_at_ = std::atoi(v) != 0 ? 1 : 0;
+    if (const char* v = std::getenv("MANTISSA_L2_WARM_STEP")) warm_step_ = std::max(16, std::atoi(v));
+    int dev = 0, sms = 0, l2 = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+    warm_blocks_ = std::max(1, sms);
+    if (const char* v = std::getenv("MANTISSA_L2_WARM_BLOCKS")) warm_blocks_ = std::max(1, std::atoi(v));
+    uint64_t cap = (uint64_t) l2 / 4 * 3;
+    if (const char* v = std::getenv("MANTISSA_L2_WARM_MB")) cap = (uint64_t) (std::atof(v) * 1048576.0);
+
+    // every layer's dense weights as the window's kernels read them: the native GGUF copy where one serves the
+    // tensor, else the canonical one; never the routed experts (ffn_*_exps), which live in the cache or in RAM
+    std::vector<std::vector<std::pair<int, std::pair<unsigned long long, unsigned long long>>>> per((size_t) g.n_layers);
+    for (const auto& kv : wt.all()) {
+        const std::string& name = kv.first;
+        if (name.rfind("blk.", 0) != 0 || name.find("_exps") != std::string::npos) continue;
+        const int64_t l = std::atoll(name.c_str() + 4);
+        if (l < 0 || l >= g.n_layers) continue;
+        const WeightRef& w = kv.second;
+        unsigned long long p = 0, b = 0;
+        if (w.native_data != nullptr && w.native_type >= 0 && w.ne0 > 0 && w.ne1 > 0) {
+            p = (unsigned long long) w.native_data;
+            b = (unsigned long long) strata::kernels::native_mmvq_weight_bytes(w.native_type, (int) w.ne0, (int) w.ne1);
+        } else if (w.data != nullptr && w.resident) {
+            p = (unsigned long long) w.data;
+            b = w.bytes;
+        }
+        if (p == 0 || b == 0) continue;
+        per[(size_t) l].push_back({warm_rank(name), {p, b}});
+    }
+    std::vector<unsigned long long> ptr, bytes;
+    warm_off_.assign((size_t) g.n_layers, 0);
+    warm_n_.assign((size_t) g.n_layers, 0);
+    double sum[2] = {0, 0}, kept[2] = {0, 0};
+    int cnt[2] = {0, 0};
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        auto& v = per[(size_t) l];
+        std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        const int k = is_qsa_layer(g, l) ? 1 : 0;
+        warm_off_[(size_t) l] = (int) ptr.size();
+        uint64_t left = cap;
+        for (const auto& e : v) {
+            sum[k] += (double) e.second.second;
+            if (left == 0) continue;
+            const unsigned long long take = std::min<unsigned long long>(e.second.second, left);
+            ptr.push_back(e.second.first);
+            bytes.push_back(take);
+            left -= take;
+            kept[k] += (double) take;
+        }
+        warm_n_[(size_t) l] = (int) ptr.size() - warm_off_[(size_t) l];
+        ++cnt[k];
+    }
+    const double mib = 1048576.0;
+    std::fprintf(stderr, "mantissa verify: a layer's dense weights read by a window: GDN %.1f MiB, QSA %.1f MiB (L2 %.0f MiB)\n",
+                 cnt[0] ? sum[0] / cnt[0] / mib : 0.0, cnt[1] ? sum[1] / cnt[1] / mib : 0.0, (double) l2 / mib);
+    if (warm_mode_ == 0) return true;
+    if (ptr.empty()) { warm_mode_ = 0; return true; }
+    const size_t nb = ptr.size() * sizeof(unsigned long long);
+    if (cudaMalloc((void**) &warm_ptr_, nb) != cudaSuccess || cudaMalloc((void**) &warm_bytes_, nb) != cudaSuccess ||
+        cudaMalloc((void**) &warm_sink_, 64) != cudaSuccess ||
+        cudaMemcpy(warm_ptr_, ptr.data(), nb, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(warm_bytes_, bytes.data(), nb, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&warm_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_warm_fork_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_warm_join_, cudaEventDisableTiming) != cudaSuccess)
+        return false;
+    static const char* modes[4] = {"", "prefetch", "prefetch evict_last", "loads"};
+    std::fprintf(stderr, "mantissa verify: L2 warm on (%s, %s): up to %.1f MiB of the next layer, GDN %.1f / QSA %.1f MiB "
+                         "a layer, %d blocks, a request every %d bytes\n",
+                 modes[warm_mode_], warm_at_ ? "after the VRAM experts" : "at the doorbell", (double) cap / mib,
+                 cnt[0] ? kept[0] / cnt[0] / mib : 0.0, cnt[1] ? kept[1] / cnt[1] / mib : 0.0, warm_blocks_, warm_step_);
     return true;
 }
 
@@ -414,6 +518,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     auto stamp = [&](int64_t l, int i, int grp) { if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs); };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     groups_[T] = G;
+    // megakernel stage 1: the next layer's dense weights into L2 on a stream of its own, joined at the window's end
+    bool warmed = false;
+    auto warm_layer = [&](int64_t lw, int grp) {
+        if (warm_mode_ == 0 || warm_ == nullptr || grp != 0 || lw >= le_ || warm_n_[(size_t) lw] == 0) return;
+        cudaEventRecord(ev_warm_fork_, cs);
+        cudaStreamWaitEvent(warm_, ev_warm_fork_, 0);
+        strata::kernels::l2_warm(warm_ptr_ + warm_off_[(size_t) lw], warm_bytes_ + warm_off_[(size_t) lw],
+                                 warm_n_[(size_t) lw], warm_mode_, warm_step_, warm_sink_, warm_blocks_, warm_);
+        warmed = true;
+    };
 
     // ---- the window's inputs, from mapped staging
     copy_i32_from_mapped(tok_, m_tok_, T, cs);
@@ -711,6 +825,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                           (uint32_t) ((l - lb_) * G + grp + 1), cs);
         doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                          m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
+        if (warm_at_ == 0) warm_layer(l + 1, grp);
         stamp(l, 17, grp);
         {
             const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
@@ -805,6 +920,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return false;
         }
         stamp(l, 20, grp);
+        if (warm_at_ != 0) warm_layer(l + 1, grp);
         if (!no_pcie_) {   // (set_no_pcie: the pool plans no PCIe share, the group would be empty)
             if (side) cudaStreamWaitEvent(cs, ev_join_[grp], 0);
             else stage_share(cs, 0);
@@ -853,6 +969,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!post(l, grp)) return false;
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
         }
+    if (warmed) {   // the warm stream back into the window (a capture must end with every fork joined)
+        cudaEventRecord(ev_warm_join_, warm_);
+        cudaStreamWaitEvent(cs, ev_warm_join_, 0);
+    }
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         for (int t = 0; t < T; ++t) {
             copy_from_mapped(hand_out_ + (size_t) t * HB, Rt(t), HC * N, cs);

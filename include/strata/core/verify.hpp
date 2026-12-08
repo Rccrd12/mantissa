@@ -218,6 +218,20 @@ private:
     cudaStream_t side_ = nullptr;
     cudaEvent_t ev_fork_[2] = {}, ev_join_[2] = {};
     int side_blocks_ = 0;
+    /// Megakernel stage 1 (MANTISSA_L2_WARM=1|2|3, off by default): while layer l's experts run and the window waits
+    /// on the CPU's, a stream of its own reads layer l+1's dense weights (everything of blk.<l+1> but the routed
+    /// experts) into L2, so its chain of small kernels starts from the cache. Reads only: the same bits.
+    /// MANTISSA_L2_WARM_AT=0 starts it at the doorbell instead of after the VRAM experts, MANTISSA_L2_WARM_MB caps a
+    /// layer's bytes (default 3/4 of the L2), MANTISSA_L2_WARM_STEP the bytes between requests (32),
+    /// MANTISSA_L2_WARM_BLOCKS the blocks (one a multiprocessor).
+    int warm_mode_ = 0, warm_at_ = 1, warm_step_ = 32, warm_blocks_ = 0;
+    cudaStream_t warm_ = nullptr;
+    cudaEvent_t ev_warm_fork_ = nullptr, ev_warm_join_ = nullptr;
+    unsigned long long* warm_ptr_ = nullptr;     // device: every layer's spans, layer by layer
+    unsigned long long* warm_bytes_ = nullptr;
+    unsigned* warm_sink_ = nullptr;
+    std::vector<int> warm_off_, warm_n_;
+    bool init_l2_warm(const WeightTable& wt, const ModelGeometry& g);
     bool commit_pending_ = false;
 
     // mapped staging (host pointer, device alias)
