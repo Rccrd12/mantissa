@@ -37,8 +37,7 @@ class Choice(unittest.TestCase):
         self.assertIn("give one of them", mantissa.model_option(args(model="gemma4", qwen_quant="qwen4-35b")))
 
     def test_a_file_by_its_id(self):
-        two = {**mantissa.GEMMA4_QUANTS, "UD-IQ4_XS": ("gemma-4-26B-A4B-it-UD-IQ4_XS.gguf", 13.5, "smaller")}
-        with patch.object(mantissa, "GEMMA4_QUANTS", two):
+        if True:
             self.assertEqual(mantissa.gemma4_id("UD-IQ4_XS"), "gemma-4-26b-a4b-iq4_xs")
             self.assertEqual(mantissa.gemma4_id("UD-Q4_K_XL"), "gemma-4-26b-a4b")
             a = args(model="gemma-4-26b-a4b-iq4_xs", gemma4_quant=None)
@@ -90,7 +89,8 @@ class Choice(unittest.TestCase):
 
             def choices(self, spec):
                 seen["spec"] = spec
-                return {"model": "gemma4", "quant": "", "context": 65536, "folder": "D:/models", "measure": False}
+                return {"model": "gemma4", "quant": "UD-IQ4_XS", "context": 65536, "folder": "D:/models",
+                        "measure": False}
 
             def plan(self, steps):
                 pass
@@ -107,13 +107,14 @@ class Choice(unittest.TestCase):
         got, a, spec = card(GPU(120, 8.0))
         self.assertEqual([m["id"] for m in spec["models"]], ["qwen", "ik2", "gemma4"])
         g = spec["models"][2]
-        self.assertEqual((g["label"], g["note"], g["quants"][0]["label"], g["measure"]),
-                         ("Gemma 4 26B-A4B", None, "UD-Q4_K_XL", False))
+        self.assertEqual((g["label"], g["note"], g["measure"]), ("Gemma 4 26B-A4B", None, False))
+        self.assertEqual([q["label"] for q in g["quants"]], ["UD-IQ3_XXS", "UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q5_K_XL"])
+        self.assertEqual((g["quants"][g["quant"]]["id"], g["quants"][g["quant"]]["note"]), ("UD-Q4_K_XL", "recommended"))
         self.assertEqual([c["label"] for c in g["contexts"]], ["8K", "16K", "32K", "64K", "128K", "256K"])
         self.assertEqual(g["contexts"][g["context"]]["value"], 32768)
         self.assertEqual(len(g["quants"][0]["memory"]), len(g["contexts"]))
-        self.assertEqual((got, a.context, a.models_dir, a.download_model, a.qwen_quant),
-                         ("gemma4", 65536, "D:/models", True, None))
+        self.assertEqual((got, a.context, a.models_dir, a.download_model, a.qwen_quant, a.gemma4_quant),
+                         ("gemma4", 65536, "D:/models", True, None, "UD-IQ4_XS"))
         self.assertEqual(spec["model"], 0)
         self.assertEqual(card(GPU(120, 8.0), {"exe": "x/mantissa-gemma4.exe"})[2]["model"], 2)   # (set up before)
         # an RTX 20 with 4 GB: Gemma 4 alone, recommended
@@ -168,7 +169,7 @@ class SetUp(unittest.TestCase):
 
     def test_a_setup(self):
         cfg_path, seen = self.run_setup([GPU(86, 12.0, 1)])
-        self.assertEqual(seen["questions"], ["Context?"])               # (--model named it)
+        self.assertEqual(seen["questions"], ["Which file?", "Context?"])   # (--model named the model, not its file)
         self.assertEqual(seen["contexts"], ["8K tokens", "16K tokens", "32K tokens", "64K tokens", "128K tokens",
                                             "256K tokens"])
         self.assertEqual(seen["memory"][2], "0.9 GB of VRAM for its memory, taken from the experts' cache")   # (32K)
@@ -195,7 +196,7 @@ class SetUp(unittest.TestCase):
         self.assertEqual((cfg["api_key"], cfg["env"]), ("k", {"A": "1"}))
 
     def test_the_file_asked_where_there_are_more(self):
-        two = {"UD-IQ4_XS": ("gemma-4-26B-A4B-it-UD-IQ4_XS.gguf", 13.5, "smaller"), **mantissa.GEMMA4_QUANTS}
+        two = mantissa.GEMMA4_QUANTS
         (self.d / "models" / mantissa.GEMMA4_DIR).mkdir(parents=True)
         (self.d / "models" / mantissa.GEMMA4_DIR / two["UD-IQ4_XS"][0]).write_bytes(b"g")
         picked = {}
@@ -203,7 +204,7 @@ class SetUp(unittest.TestCase):
         def choose(question, intro, options, default, yes, outro=()):
             if question == "Which file?":
                 picked["options"], picked["default"] = [o[0] for o in options], default
-                return 0
+                return 1
             return default
 
         with patch.object(mantissa, "GEMMA4_QUANTS", two), patch.object(mantissa, "choose", choose):
@@ -217,7 +218,8 @@ class SetUp(unittest.TestCase):
                     patch.object(mantissa, "configs", return_value=[]), \
                     patch.object(mantissa, "step"), patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
                 cfg = json.loads(mantissa.set_up(a, {}).read_text())
-        self.assertEqual(picked, {"options": ["UD-IQ4_XS  13.5 GB", "UD-Q4_K_XL  17.0 GB"], "default": 1})
+        self.assertEqual(picked, {"options": ["UD-IQ3_XXS  11.4 GB", "UD-IQ4_XS  13.6 GB", "UD-Q4_K_XL  17.0 GB",
+                                              "UD-Q5_K_XL  21.2 GB"], "default": 2})
         self.assertEqual(cfg["installer"]["quant"], "UD-IQ4_XS")
         self.assertTrue(cfg["args"][1].endswith("gemma-4-26B-A4B-it-UD-IQ4_XS.gguf"))
         self.assertEqual(mantissa.Q.config_label(cfg), "Gemma-4-26B-A4B · unsloth UD-IQ4_XS")

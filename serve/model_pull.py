@@ -46,7 +46,8 @@ IK2_EXE = ROOT / "build" / ("mantissa-ik2.exe" if os.name == "nt" else "mantissa
 GEMMA4 = ("gemma-4-26b-a4b", "gemma4", "UD-Q4_K_XL", "unsloth")
 GEMMA4_MIN_CC = 75
 GEMMA4_GB = 17.01                                    # (mantissa.GEMMA4_GB)
-GEMMA4_OTHER: dict = {}                              # {catalog id: (quant, GB)}: none yet
+GEMMA4_OTHER = {"gemma-4-26b-a4b-iq3_xxs": ("UD-IQ3_XXS", 11.42), "gemma-4-26b-a4b-iq4_xs": ("UD-IQ4_XS", 13.60),
+                "gemma-4-26b-a4b-q5_k_xl": ("UD-Q5_K_XL", 21.22)}   # {catalog id: (quant, GB)}
 GEMMA4_EXE = ROOT / "build" / ("mantissa-gemma4.exe" if os.name == "nt" else "mantissa-gemma4")
 
 

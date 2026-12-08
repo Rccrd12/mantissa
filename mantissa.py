@@ -195,8 +195,17 @@ GEMMA4_EXE = BUILD / ("mantissa-gemma4.exe" if WIN else "mantissa-gemma4")
 GEMMA4_REPO = "unsloth/gemma-4-26B-A4B-it-GGUF"
 GEMMA4_DIR = "gemma-4-26B-A4B-it"
 # the GGUFs the setup offers, smallest first: quant -> (its file, its size in GB, what the menu says of it).  Only files
-# mantissa-gemma4 was run on are listed.
-GEMMA4_QUANTS = {"UD-Q4_K_XL": ("gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf", 17.01, "the one the engine was built on")}
+# mantissa-gemma4 was run on are listed: on an RTX 5060 8 GB (eb417d2; -log p of a test text, llama.cpp's on UD-Q4_K_XL
+# 0.0731; tokens/s on one prompt, a shared machine) - UD-IQ3_XXS 0.207, 36 tok/s; UD-IQ4_XS 0.110, 28; UD-Q4_K_XL
+# 0.0740, 22-33; UD-Q5_K_XL 0.0737, 16.8 (no better than Q4_K_XL there, slower: its experts fill less of the VRAM)
+GEMMA4_QUANTS = {
+    "UD-IQ3_XXS": ("gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf", 11.42,
+                   "the smallest and fastest, but its answers are clearly worse - for a PC short of RAM"),
+    "UD-IQ4_XS": ("gemma-4-26B-A4B-it-UD-IQ4_XS.gguf", 13.60, "faster, its answers a little worse"),
+    "UD-Q4_K_XL": ("gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf", 17.01, "the best balance of speed and quality"),
+    "UD-Q5_K_XL": ("gemma-4-26B-A4B-it-UD-Q5_K_XL.gguf", 21.22,
+                   "as good as UD-Q4_K_XL, slower on a card under 12 GB; for a GPU of 12 GB or more"),
+}
 GEMMA4_QUANT = "UD-Q4_K_XL"                        # (the default: --gemma4-quant, the installer record's quant)
 GEMMA4_FILE = GEMMA4_QUANTS[GEMMA4_QUANT][0]
 GEMMA4_SHOWN = "Gemma 4 26B-A4B"
@@ -2419,6 +2428,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         before_q = str((p.get("installer") or {}).get("quant") or "")
         gq = [{"id": k, "label": k, "size_gb": gb, "need_gb": round(gb + 1, 1), "sub": GEMMA4_DIR,
                "note": " · ".join(x for x in ("on this PC" if gemma4_on_pc(where, k) else "",
+                                              "recommended" if k == GEMMA4_QUANT else
                                               "set up now" if k == before_q else "") if x) or None,
                "about": about[:1].upper() + about[1:] + ".", "memory": [gemma4_kv_text(c) for c in GEMMA4_CONTEXTS],
                "on_pc": gemma4_on_pc(where, k)} for k, (_, gb, about) in GEMMA4_QUANTS.items()]
