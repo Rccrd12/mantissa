@@ -619,6 +619,10 @@ public:
     void release_held();
     /// Experts read into the RAM tier by the cache since open.
     int64_t installed() const { return installed_; }
+    /// Of staged(): the misses blob() read itself, on the caller's thread (no stager had them: not named by
+    /// begin_layer, or their slot was refilled since), and the ones begin_layer found no RAM slot to take for.
+    int64_t sync_reads() const { return sync_reads_; }
+    int64_t no_victim() const { return no_victim_; }
     bool lru() const { return lru_; }
 
 private:
@@ -664,7 +668,7 @@ private:
     std::vector<int64_t> last_use_;        ///< per pair: the begin_layer epoch it was last routed in
     std::vector<uint8_t> held_;
     std::vector<size_t> held_list_;
-    int64_t installed_ = 0;
+    int64_t installed_ = 0, sync_reads_ = 0, no_victim_ = 0;
     uint64_t off_of(size_t i) const {
         if (i < res_off_.size() && res_off_[i] != kNone) return res_off_[i];
         if (i < inst_off_.size()) return inst_off_[i];

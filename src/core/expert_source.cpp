@@ -1700,7 +1700,7 @@ void GgufExpertSource::close() {
     last_use_.clear();
     held_.clear();
     held_list_.clear();
-    installed_ = 0;
+    installed_ = sync_reads_ = no_victim_ = 0;
     res_layer_start_.clear();
     dev_slice_.clear();
     registered_bytes_ = 0;
@@ -2259,6 +2259,7 @@ const uint8_t* GgufExpertSource::blob(int64_t layer, int64_t expert) {
         return ring_.data() + (size_t) s0 * ring_stride_;
     }
     uint8_t* dst = ring_.data() + (size_t) take_slot(i) * ring_stride_;
+    ++sync_reads_;
     if (direct_) for (int r = 0; r < 3; ++r) assemble_part(layer, expert, r, dst);
     else assemble(layer, expert, dst);
     return dst;
@@ -2418,6 +2419,7 @@ void GgufExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
                 }
                 continue;
             }
+            ++no_victim_;
         }
         if (st_ != nullptr) {   // its slot now; a stager assembles it while the pool quantizes the activation
             const int64_t s = take_slot(i);

@@ -575,14 +575,18 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
 // stretch reads slow (UD-IQ4_XS, chat: 16 GB/s once against 35-45), so a change takes two periods in a row that agree,
 // and at most 4 changes (each captures the windows again).  The share also pays a little past the break-even (the GPU
 // and the CPU then split the misses): it is taken under 1.15x the link.
+// With the experts from the GGUF and a RAM tier that holds only part of them (16 GB PCs), decoding starts WITH the
+// share: the policy needs ~128 windows to take it and a short answer ends before (the 16 GB laptop runs, struct: 50.9
+// tok/s at 0 for all 79 rounds, 59-62 with 0.75-0.9; the pool 121 -> 71 ms a round).  MANTISSA_PCIE_START_ON=0: at 0.
 struct PcieAuto {
     bool active = false, on = false;
     double frac = 0.0, link = 0.0, ms0 = 0.0;
     int64_t b0 = 0;
     int windows = 0, agree = 0, changes = 0;
-    void start(bool use, double f, double gbps, const strata::kernels::cpu::ExpertPool& pool) {
+    /// `start_on`: the share from the first window (the policy still measures, and drops it if the CPU is the faster).
+    void start(bool use, double f, double gbps, const strata::kernels::cpu::ExpertPool& pool, bool start_on = false) {
         active = use;
-        on = false;
+        on = use && start_on;
         frac = f;
         link = gbps;
         agree = changes = 0;
@@ -616,6 +620,13 @@ struct PcieAuto {
         return on ? 1 : -1;
     }
 };
+
+/// Whether decoding starts with the PCIe share on (PcieAuto::start's start_on): the RAM tier holds part of the experts.
+bool pcie_start_on(bool from_gguf, int64_t resident, int64_t all) {
+    if (!from_gguf || resident >= all) return false;
+    const char* v = std::getenv("MANTISSA_PCIE_START_ON");
+    return v == nullptr || v[0] != '0';
+}
 
 bool window_trace() {
     static const bool on = std::getenv("MANTISSA_WINDOW_TRACE") != nullptr;
@@ -4101,10 +4112,17 @@ int main(int argc, char** argv) {
             }
         }
         drive.d.plan = ver.plan_sink();
+        const bool pcie_on0 = o.pcie_auto && split_drive.n <= 1 &&
+                              pcie_start_on(from_gguf, from_gguf ? gguf_src.resident_blobs() : 0, g.n_layers * g.n_expert);
+        if (pcie_on0) {
+            o.pcie_frac = o.pcie_auto_frac;
+            std::fprintf(stderr, "mantissa generate: pcie_frac %.2f from the first window (the RAM tier holds part of the "
+                                 "experts; the CPU's row speed may still drop it)\n", o.pcie_frac);
+        }
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         ver.set_no_pcie(split_drive.n <= 1 && drive.d.pcie_num == 0);   // (a layer split's stages keep the path)
         PcieAuto pcie_auto;   // (across the server's requests: the ones after a change start with it)
-        pcie_auto.start(o.pcie_auto && split_drive.n <= 1, o.pcie_auto_frac, o.pcie_link_gbps, pool);
+        pcie_auto.start(o.pcie_auto && split_drive.n <= 1, o.pcie_auto_frac, o.pcie_link_gbps, pool, pcie_on0);
         // (no residency table - no expert cache, a card that holds only the fixed weights: nothing to adapt, and
         //  adapt() would read host_res, which is empty)
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !host_res.empty())
@@ -6138,12 +6156,19 @@ int main(int argc, char** argv) {
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         drive.d.plan = ver.plan_sink();
+        const bool pcie_on0 = o.pcie_auto &&
+                              pcie_start_on(from_gguf, from_gguf ? gguf_src.resident_blobs() : 0, g.n_layers * g.n_expert);
+        if (pcie_on0) {
+            o.pcie_frac = o.pcie_auto_frac;
+            std::fprintf(stderr, "mantissa generate: pcie_frac %.2f from the first window (the RAM tier holds part of the "
+                                 "experts; the CPU's row speed may still drop it)\n", o.pcie_frac);
+        }
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
         ver.set_no_pcie(drive.d.pcie_num == 0);
         PcieAuto pcie_auto;
-        pcie_auto.start(o.pcie_auto, o.pcie_auto_frac, o.pcie_link_gbps, pool);
+        pcie_auto.start(o.pcie_auto, o.pcie_auto_frac, o.pcie_link_gbps, pool, pcie_on0);
         const int64_t pcie0 = drive.d.pcie_experts;
         // (no residency table - no expert cache, a card that holds only the fixed weights: nothing to adapt, and
         //  adapt() would read host_res, which is empty)
@@ -6583,11 +6608,13 @@ int main(int argc, char** argv) {
                         (long long) swaps_total, o.adapt_every, ms_adapt / rounds);
         if (rounds > 0 && from_gguf)
             std::printf("%-24s %.2f GiB of experts in RAM, %lld read from the file in all (%.1f a round; %lld of them "
-                        "into the RAM tier's cache), %lld evicted from VRAM back into RAM\n", "experts from the GGUF",
+                        "into the RAM tier's cache, %lld read outside the stagers, %lld with no RAM slot free), %lld "
+                        "evicted from VRAM back into RAM\n", "experts from the GGUF",
                         (double) gguf_src.resident_bytes() / 1073741824.0,
                         (long long) (gguf_src.staged() + gguf_src.installed()),
                         (double) (gguf_src.staged() + gguf_src.installed()) / (double) rounds,
-                        (long long) gguf_src.installed(), (long long) handover.done);
+                        (long long) gguf_src.installed(), (long long) gguf_src.sync_reads(),
+                        (long long) gguf_src.no_victim(), (long long) handover.done);
         if (rounds > 0 && drive.d.pcie_num > 0)
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
