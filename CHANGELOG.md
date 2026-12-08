@@ -17,10 +17,11 @@ Mantissa, its engine and everything they start run with no window, their output 
 They end with the window, even when Mantissa.exe is ended from Task Manager; a Mantissa left running another way
 (a console, an older version) makes the window say so, with Close the other Mantissa.
 
-**UD-IQ4_XS is the setup's choice on a PC with 32 GB of RAM.** On a GPU under 10 GB the setup recommends unsloth's
-UD-IQ4_XS from 32 GB of RAM: on the 8 GB laptop (RTX 5070 Laptop, 32 GB) with DFlash 2 it decodes as fast as GSQ-RCO
-IQ3_XXS and answers better, for 20.5 GB to download against 15.5 and 16 GB of RAM against 11. Under 32 GB GSQ-RCO
-IQ3_XXS stays the choice. On a larger GPU the recommendation is never less than UD-IQ4_XS from 32 GB of RAM. A quant
+**GSQ-RCO IQ3_XXS is the setup's choice on a GPU under 10 GB, with 32 GB of RAM too.** On the 8 GB laptop (RTX 5070
+Laptop, 32 GB) unsloth's UD-IQ4_XS, with its 16 GiB of experts, left 0.5 GB of RAM free with the app open: Windows
+paged about 10 GB of the engine out, the CPU's expert rows fell to 8-37 GB/s and the decode to about 50 tok/s.
+GSQ-RCO IQ3_XXS decodes as fast writing code and about 7% faster on structured output, with about 4 GB more RAM free
+and 5 GB less to download. On a larger GPU the recommendation is never less than UD-IQ4_XS from 32 GB of RAM. A quant
 already on the PC, or set up before, still comes first.
 
 **Faster on the RTX 50 series, closer to Basalt.** On an RTX 5070 Laptop 8 GB (Qwen4 35B GSQ-RCO IQ3_XXS, DFlash 2,
@@ -101,7 +102,7 @@ keeps the MTP drafter, DFlash 2 stays one of Drafting's choices on the Models pa
 GB). The dashboard's Context size goes up to 1M too.
 
 **The first setup runs in the app's window, and asks everything on one card.** After the PC check, the model
-(Qwen4-35B-A3B or Inkling 2 Mini), its quant (under 10 GB of VRAM, UD-IQ4_XS recommended from 32 GB of RAM, GSQ-RCO IQ3_XXS under it), the context,
+(Qwen4-35B-A3B or Inkling 2 Mini), its quant (under 10 GB of VRAM, GSQ-RCO IQ3_XXS recommended), the context,
 the folder the model goes to (typed or picked with Browse, the free space checked) and the speed test are on one card,
 set to what fits the PC; Install starts the rest, which asks nothing more. A quant already on the PC (the models folder,
 Hugging Face's or LM Studio's) says "On this PC" and comes chosen. After Install the setup looks for every quant on the

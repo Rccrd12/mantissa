@@ -16,10 +16,11 @@ downloads one, checks each file's sha256 and indexes it in place (`tools/iq_pack
 
 Any of unsloth's eight Q3 and Q4 quants runs, and ISTA-DASLab's GSQ-RCO IQ3_XXS. Each is two files: the weights with
 the MTP block, which differ, and the per-layer n-gram table (11.5 GB, IQ4_NL), which is the same file in all of them, so
-a second quant downloads only its first file. The setup asks which one. On a GPU under 10 GB it recommends UD-IQ4_XS
-with 32 GB of RAM or more: on the 8 GB laptop it decodes as fast as GSQ-RCO IQ3_XXS with DFlash 2 and answers better,
-for 5 GB more to download and about 16 GB of RAM against 11. With less RAM it recommends GSQ-RCO IQ3_XXS, which reads
-prompts 9-15% faster and leaves 4 GB more RAM free (below). On a larger GPU it recommends the largest whose experts
+a second quant downloads only its first file. The setup asks which one. On a GPU under 10 GB it recommends GSQ-RCO
+IQ3_XXS whatever the RAM: it decodes as fast as UD-IQ4_XS writing code and about 7% faster on structured output, reads
+prompts 9-15% faster and leaves 4 GB more RAM free (below). UD-IQ4_XS answers a little better, but on 32 GB of RAM its
+16 GiB of experts left the 8 GB laptop 0.5 GB free with the app open, Windows paged about 10 GB of the engine out and
+the decode fell to about 50 tok/s. On a larger GPU it recommends the largest whose experts
 leave about 13 GiB of the RAM free, less the experts the GPU caches beyond an 8 GB one's (its VRAM less ~3.3 GiB for
 the engine and the desktop's reserve), never less than UD-IQ4_XS from 32 GB of RAM, and the smallest when none fits
 (16 GB + 32 GB: UD-Q4_K_XL); `--qwen-quant` (or `--model`)
@@ -27,7 +28,7 @@ names one without asking.
 
 | `--qwen-quant` | Files | Download | Experts in RAM |
 | --- | --- | ---: | ---: |
-| `qwen4-35b-gsq-iq3_xxs` | **ISTA-DASLab GSQ-RCO IQ3_XXS** (the choice under 10 GB of VRAM and 32 GB of RAM): IQ1_M ... IQ3_S experts and down, per layer | 27.1 GB | 11.3 GiB |
+| `qwen4-35b-gsq-iq3_xxs` | **ISTA-DASLab GSQ-RCO IQ3_XXS** (the choice under 10 GB of VRAM): IQ1_M ... IQ3_S experts and down, per layer | 27.1 GB | 11.3 GiB |
 | `qwen4-35b-iq3_xxs` | UD-IQ3_XXS: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / Q4_K / IQ4_XS down | 28.7 GB | 13.2 GiB |
 | `qwen4-35b-iq3_s` | UD-IQ3_S: IQ3_XXS / IQ3_S / IQ4_XS experts, IQ3_S / IQ4_XS / Q4_K down | 29.8 GB | 14.5 GiB |
 | `qwen4-35b-q3_k_xl` | UD-Q3_K_XL: IQ3_S / IQ4_XS experts, Q4_K down | 30.9 GB | 15.0 GiB |
