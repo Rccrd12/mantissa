@@ -132,15 +132,6 @@ the window's sums together, and both steps are built once a window size so a chu
 laptop (IQ3_XXS, JSON) down + up went from 5.4 to 4.5 ms a round, the same bits. `MANTISSA_HC_UP_REG=0` brings back
 the up step of shared-memory reads, `MANTISSA_HC_STATIC_T=0` the window size read at run time.
 
-**The i-quant grids in shared memory (being measured, off by default).** `MANTISSA_GRID_SMEM=1` copies the IQ3_S,
-IQ2_XXS, IQ2_XS and IQ2_S decode tables into each block of the grouped expert kernels, as IQ3_XXS's already is: a
-lookup of 4-8 bytes no longer fetches a 32-byte sector of the global table. The same values, so the same bits.
-
-**The experts' activations in shared memory (being measured, off by default).** `MANTISSA_XS_SMEM=1` has each block
-of the grouped expert kernels copy its group's q8_1 activations into shared memory once, where its 8 warps read them:
-from global memory each lane's 4-byte read, 36 bytes from its neighbour's, fetched a whole 32-byte sector. The same
-bytes, so the same bits. Qwen4's geometry (n_embd 2048, n_ff 512); others read global memory as before.
-
 ## Inkling 2 Mini
 
 The Inkling engine picks its own settings at load (`IK2_AUTO`): it measures the free VRAM, the PCIe link and the CPU,
