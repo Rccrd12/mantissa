@@ -272,6 +272,8 @@ private:
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
+    bool lf_on_ = false;      ///< MANTISSA_LANGFIX: the head's logits get the language correction (kernels/langfix.hpp)
+    float* lf_p_ = nullptr;   ///< its per-row probe scratch, in the arena (null when off)
     float* bias_ = nullptr;              ///< n_vocab: set_bias's (zeros when off), read by the recorded greedy pick
     bool bias_on_ = false;
     uint16_t* sh_bf16_ = nullptr;

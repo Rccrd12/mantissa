@@ -7,6 +7,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/langfix.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -208,6 +209,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
+    // the opt-in language correction (MANTISSA_LANGFIX) on the stage that runs the head: its tables on this card now,
+    // outside any capture; its scratch is carved last in the arena below (unset: nothing carved, nothing recorded)
+    lf_on_ = le_ >= g.n_layers && strata::kernels::langfix_requested();
+    if (lf_on_ && !strata::kernels::langfix_prepare(g.n_embd, n_vocab_, err)) return false;
 
     const strata::kernels::QsaShapes s = shapes_of(g);
     cap_ = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
@@ -297,6 +302,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         bias_ = b.take<float>((uint64_t) n_vocab_);       // (the arena is zeroed: no bias until set_bias)
         hist_snap_ = b.take<float>(T * HS);
+        lf_p_ = lf_on_ ? b.take<float>((uint64_t) strata::kernels::langfix_scratch_floats((int) T)) : nullptr;
     };
     Bump count;
     carve(count);
@@ -887,6 +893,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return false;
             }
         }
+        // MANTISSA_LANGFIX: every row (a decode step, each position of a draft window, the prompt's last token) gets
+        // the language correction from its head input, before any sampling reads it - the recorded greedy pick and
+        // the host-side sampling after the replay alike
+        if (lf_p_ != nullptr)
+            strata::kernels::langfix_apply(head_mixed_, head_logits_, T, (int64_t) N, n_vocab_, lf_p_, cs);
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
