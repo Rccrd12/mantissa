@@ -1,6 +1,7 @@
 """tools/gemma4/serve_smoke.py - mantissa-gemma4 --serve, spoken to as serve/server.py does: a greedy request, the
 same conversation continued (its prompt starts as the first one's tokens: the engine goes on from its context), a
-sampled request, and a STOP in the middle of one.
+sampled request, a STOP in the middle of one, and a
+thinking budget (think_budget / think_end).
 
     python tools/gemma4/serve_smoke.py ENGINE MODEL PROMPT_IDS_FILE
 Prints each request's PP / DONE lines and its first tokens; exits 1 if a request ends without DONE or the continued
@@ -68,6 +69,11 @@ def main():
     if len(c) > 12:
         ok = False
         print("  STOP did not stop it")
+    print("thinking budget of 3 (think_end=101): the 4th token is 101")
+    d, _ = gen("GEN 8 temperature=0 think_budget=3 think_end=101", ids)
+    if len(d) < 4 or d[3] != 101 or d[:3] != a[:3]:
+        ok = False
+        print("  the budget did not close the thinking")
     p.stdin.write("QUIT\n")
     p.stdin.flush()
     p.wait(timeout=60)

@@ -422,6 +422,9 @@ struct Engine {
     // (at most admit_per_layer a layer), so the cache keeps learning
     std::unique_ptr<g4cpu::Pool> pool;
     int cpu_max_t = 4, admit_per_layer = 2;
+    // --overlap 1 (the default): a layer's missing experts are copied on the copy stream, all queued at once, while the
+    // compute stream does the cached ones first (0: each copied on the compute stream just before it is used)
+    bool overlap = true;
     cudaStream_t cs = nullptr;                 // the cache's admissions
     std::vector<cudaEvent_t> slot_ev;          // a slot's admission copy, done
     std::vector<char> slot_pending;
@@ -693,13 +696,14 @@ struct Engine {
             slot_ev.resize(n_slots);
             for (auto& ev : slot_ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
             slot_pending.assign(n_slots, 0);
+            // the copy stream (--overlap's copies, the CPU lane's admissions)
+            CK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
+            CK(cudaEventCreateWithFlags(&ev_now, cudaEventDisableTiming));
         }
         // the CPU lane
         if (cpu_threads < 0) cpu_threads = std::max(1, (int) std::thread::hardware_concurrency() / 2);
         if (cpu_threads > 0 && n_slots > 0 && all_pinned && g4cpu::available()) {
             pool = std::make_unique<g4cpu::Pool>(cpu_threads);
-            CK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
-            CK(cudaEventCreateWithFlags(&ev_now, cudaEventDisableTiming));
             CK(cudaHostAlloc(&h_z, (size_t) cpu_max_t * c.n_embd * 4, 0));
             CK(cudaHostAlloc(&h_moe, (size_t) cpu_max_t * c.n_embd * 4, 0));
             CK(cudaMalloc(&d_moe_cpu, (size_t) cpu_max_t * c.n_embd * 4));
@@ -957,7 +961,31 @@ struct Engine {
             std::vector<CpuJob> cpu_jobs;
             std::vector<int> to_admit;
             const int ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
-            for (int e = 0; e < c.n_expert; ++e) {
+            // the order the GPU takes them in: with overlap, the cached ones first (touched now, so no copy below
+            // takes their slot), and the copies of the others queued at once on the copy stream behind them
+            std::vector<int> order;
+            if (overlap && n_slots > 0) {
+                std::vector<int> miss;
+                for (int e = 0; e < c.n_expert; ++e) {
+                    if (off[e + 1] == off[e]) continue;
+                    if (lookup(li * c.n_expert + e) >= 0) order.push_back(e);
+                    else if (!lane) miss.push_back(e);
+                    else order.push_back(e);          // (the lane's: sorted out below)
+                }
+                if (!miss.empty()) {
+                    CK(cudaEventRecord(ev_now, s));
+                    for (int e : miss) {
+                        admit(li, e, ev_now);
+                        --admitted;                   // (a miss, not the lane's admission)
+                        ++misses;
+                        --hits;                       // (expert_ptrs counts it as a hit below)
+                    }
+                }
+                order.insert(order.end(), miss.begin(), miss.end());
+            } else {
+                for (int e = 0; e < c.n_expert; ++e) order.push_back(e);
+            }
+            for (int e : order) {
                 const int n = off[e + 1] - off[e];
                 if (n == 0) continue;
                 if (lane && !cached(li, e)) {   // the CPU's
@@ -1050,6 +1078,7 @@ static std::vector<int> parse_ids(const std::string& s0) {
 int main(int argc, char** argv) {
     std::string model, tokens, dump, trace;
     int gen = 0, max_ctx = 4096, chunk = 64, cpu_threads = -1, cpu_max_t = 4, admit_n = 2;
+    bool overlap = true;
     double cache_gb = -1;
     bool serve = false, profile = false;
     std::vector<int> eos;
@@ -1072,6 +1101,7 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
         else if (a == "--cpu-max-tokens") cpu_max_t = std::max(1, std::atoi(next().c_str()));
         else if (a == "--admit") admit_n = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--overlap") overlap = std::atoi(next().c_str()) != 0;
         else if (a == "--eos") eos = parse_ids(next());
         else if (a == "--help" || a == "-h") {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
@@ -1088,6 +1118,7 @@ int main(int argc, char** argv) {
     e.cpu_threads = cpu_threads;
     e.cpu_max_t = cpu_max_t;
     e.admit_per_layer = admit_n;
+    e.overlap = overlap;
     e.logit_rows = dump.empty() ? 1 : chunk;
     e.load(model, cache_gb);
     if (eos.empty()) {
@@ -1205,6 +1236,9 @@ int main(int argc, char** argv) {
         if (rest.empty()) { std::printf("ERR no ids\n"); std::fflush(stdout); continue; }
         float temp = 0.0f, top_p = 1.0f, min_p = 0.0f, pen_rep = 1.0f, pen_freq = 0.0f, pen_pres = 0.0f;
         int top_k = 0, pen_n = 64;
+        // the thinking budget, as the server sends it (src/program/generate.cpp's): think_budget=N think_end=ID - after
+        // N tokens of thinking the next one is ID (Gemma 4's <channel|>), whatever the model would have written
+        long think_budget = 0, think_end = -1;
         for (size_t i = 0; i + 1 < rest.size(); ++i) {
             const size_t eq = rest[i].find('=');
             if (eq == std::string::npos) continue;
@@ -1218,7 +1252,11 @@ int main(int argc, char** argv) {
             else if (k == "penalty_freq") pen_freq = std::strtof(v.c_str(), nullptr);
             else if (k == "penalty_present") pen_pres = std::strtof(v.c_str(), nullptr);
             else if (k == "penalty_last_n") pen_n = std::atoi(v.c_str());
+            else if (k == "think_budget") think_budget = std::max(0L, std::atol(v.c_str()));
+            else if (k == "think_end") think_end = std::atol(v.c_str());
         }
+        long think_left = think_budget > 0 && think_end >= 0 ? think_budget : 0;
+        bool force_end = false;
         std::vector<int> ids = parse_ids(rest.back());
         if (ids.empty() || (int) ids.size() + max_new > max_ctx) {
             std::printf("ERR context: %zu + %d tokens, the engine holds %d\n", ids.size(), max_new, max_ctx);
@@ -1306,6 +1344,13 @@ int main(int argc, char** argv) {
                         if ((r -= pr[i]) <= 0) { t = cand[i]; break; }
                     }
                 }
+            }
+            if (force_end) {                     // (the budget ran out at the last token: the answer starts here)
+                t = (int) think_end;
+                force_end = false;
+            } else if (think_left > 0) {
+                if (t == (int) think_end) think_left = 0;
+                else if (--think_left == 0) force_end = true;
             }
             std::printf("T %d\n", t);
             std::fflush(stdout);
