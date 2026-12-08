@@ -280,6 +280,10 @@ Scrivi un racconto breve, di circa quattrocento parole, su un guardiano del faro
 Explain step by step how a transformer language model turns a prompt into the next token, for an experienced programmer who has never studied machine learning.
 A farmer has 17 sheep, all but 9 run away, then he buys twice as many as he has left and sells a third of them. How many sheep does he have? Check your reasoning.
 MSGS
+  # (what else the machine is doing: a slower run than the last one is often the host, not the change)
+  uptime >> "$S"
+  ps -eo pcpu,pmem,etime,comm --sort=-pcpu | head -6 >> "$S"
+  nvidia-smi --query-gpu=utilization.gpu,memory.used,clocks.sm,clocks.mem,temperature.gpu,power.draw,pcie.link.gen.current,pcie.link.width.current --format=csv >> "$S"
   VARIANTS=${VARIANTS:-"--overlap=0|--overlap=1"}
   IFS='|' read -ra VS <<< "$VARIANTS"
   for v in "${VS[@]}"; do
