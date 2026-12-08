@@ -4141,6 +4141,7 @@ int main(int argc, char** argv) {
                 }
             for (auto& st : stages) st->adapt_live = false;
             handover.land(gguf_src);
+            if (from_gguf) gguf_src.release_held();   // (the copies from the RAM tier's slots have landed)
             for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
             pending.clear();
             res_upload();
@@ -4197,6 +4198,8 @@ int main(int argc, char** argv) {
                                         (size_t) nbytes, cudaMemcpyHostToDevice,
                                         gs ? gs->adapt_stream : adapt_stream) != cudaSuccess)
                         return false;
+                    // (the RAM tier's cache leaves this slot alone until the copy has landed: apply_pending)
+                    if (from_gguf) gguf_src.hold(s.layer, s.in);
                 }
                 if (gs) gs->adapt_live = true;
                 else main_live = true;
@@ -5202,7 +5205,7 @@ int main(int argc, char** argv) {
             int64_t dec_windows = 0, dec_T = 0;
             const int64_t decode_hits0 = drive.d.cache_hits;
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
-            const int64_t staged0 = from_gguf ? gguf_src.staged() : arena_src.file_reads();
+            const int64_t staged0 = from_gguf ? gguf_src.staged() + gguf_src.installed() : arena_src.file_reads();
             const int64_t spill_ev0 = arena_src.spill_events();
             const Clock::time_point stat_t0 = Clock::now();
             int64_t stat_next = 8;
@@ -5391,7 +5394,7 @@ int main(int argc, char** argv) {
                     const double nt = (double) produced_n;
                     const int64_t h = drive.d.cache_hits - decode_hits0;
                     const int64_t look = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused - decode_look0;
-                    const int64_t staged = (from_gguf ? gguf_src.staged() : arena_src.file_reads()) - staged0;
+                    const int64_t staged = (from_gguf ? gguf_src.staged() + gguf_src.installed() : arena_src.file_reads()) - staged0;
                     std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=0 "
                                 "vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f "
                                 "disk_gb=%.1f draft_acc=%lld draft_off=%lld\n",
@@ -6165,6 +6168,7 @@ int main(int argc, char** argv) {
             if (wait) cudaEventSynchronize(adapt_ev);
             else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
             handover.land(gguf_src);
+            if (from_gguf) gguf_src.release_held();   // (the copies from the RAM tier's slots have landed)
             for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
             pending.clear();
             if (d_res != nullptr)
@@ -6225,6 +6229,8 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "mantissa generate: an adaptive refill failed\n");
                         return false;
                     }
+                    // (the RAM tier's cache leaves this slot alone until the copy has landed: apply_pending)
+                    if (from_gguf) gguf_src.hold(s.layer, s.in);
                 }
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
@@ -6576,10 +6582,12 @@ int main(int argc, char** argv) {
             std::printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",
                         (long long) swaps_total, o.adapt_every, ms_adapt / rounds);
         if (rounds > 0 && from_gguf)
-            std::printf("%-24s %.2f GiB of experts in RAM, %lld read from the file in all (%.1f a round), %lld evicted "
-                        "from VRAM back into RAM\n", "experts from the GGUF",
-                        (double) gguf_src.resident_bytes() / 1073741824.0, (long long) gguf_src.staged(),
-                        (double) gguf_src.staged() / (double) rounds, (long long) handover.done);
+            std::printf("%-24s %.2f GiB of experts in RAM, %lld read from the file in all (%.1f a round; %lld of them "
+                        "into the RAM tier's cache), %lld evicted from VRAM back into RAM\n", "experts from the GGUF",
+                        (double) gguf_src.resident_bytes() / 1073741824.0,
+                        (long long) (gguf_src.staged() + gguf_src.installed()),
+                        (double) (gguf_src.staged() + gguf_src.installed()) / (double) rounds,
+                        (long long) gguf_src.installed(), (long long) handover.done);
         if (rounds > 0 && drive.d.pcie_num > 0)
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
