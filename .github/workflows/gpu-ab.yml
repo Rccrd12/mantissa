@@ -28,9 +28,8 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: gpu
-  cancel-in-progress: false
+# (no concurrency group: the one runner takes one job at a time, and a group would cancel a pending run when
+#  another is queued)
 
 jobs:
   ab:
@@ -102,6 +101,11 @@ jobs:
             echo "== B run $r ($HEAD)"
             "$PY" "$AB/head/tools/ab_engine.py" --config "$AB/head/mantissa-qwen4-35b.json" --out "$OUT/b$r.json"
           done
+          # the tokens, deterministic: no drafting (--mtp-max-t 1), A B A B again
+          for r in 3 4; do
+            "$PY" "$AB/head/tools/ab_engine.py" --config "$AB/base/mantissa-qwen4-35b.json" --out "$OUT/a$r.json" --extra "--mtp-max-t 1"
+            "$PY" "$AB/head/tools/ab_engine.py" --config "$AB/head/mantissa-qwen4-35b.json" --out "$OUT/b$r.json" --extra "--mtp-max-t 1"
+          done
           {
             echo '## gpu-ab'
             echo
@@ -109,11 +113,16 @@ jobs:
             echo "B: \`$HEAD\` ($(git -C "$AB/head" log --oneline -1))  "
             echo "GPU: $(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader)  "
             echo
+            echo 'Speed, as installed (drafting on):'
             echo '```'
             "$PY" "$AB/head/tools/ab_engine.py" --compare "$OUT/a1.json" "$OUT/b1.json" "$OUT/a2.json" "$OUT/b2.json"
             echo '```'
+            echo 'Tokens, deterministic (no drafting, --mtp-max-t 1):'
+            echo '```'
+            "$PY" "$AB/head/tools/ab_engine.py" --compare "$OUT/a3.json" "$OUT/b3.json" "$OUT/a4.json" "$OUT/b4.json"
+            echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
-          "$PY" "$AB/head/tools/ab_engine.py" --compare "$OUT/a1.json" "$OUT/b1.json" "$OUT/a2.json" "$OUT/b2.json" > /dev/null
+          "$PY" "$AB/head/tools/ab_engine.py" --compare "$OUT/a3.json" "$OUT/b3.json" "$OUT/a4.json" "$OUT/b4.json" > /dev/null
 
       - name: Keep the runs
         if: always()

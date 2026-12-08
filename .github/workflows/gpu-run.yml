@@ -11,9 +11,8 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: gpu
-  cancel-in-progress: false
+# (no concurrency group: the one runner takes one job at a time, and a group would cancel a pending run when
+#  another is queued)
 
 jobs:
   run:

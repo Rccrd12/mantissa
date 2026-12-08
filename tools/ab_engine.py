@@ -9,6 +9,12 @@ engine_args and child_env), answers --bench's three questions and two more (code
 and writes each answer's token ids and its decode tokens a second.  --exe runs another build with the same config:
 that is the A/B of an engine change, everything else held still.
 
+--extra adds engine arguments: '--mtp-max-t 1' turns drafting off, which makes a run deterministic (with drafting the
+verify windows round differently from run to run, so even one engine's two runs differ).
+
+--extra adds engine arguments: '--mtp-max-t 1' turns drafting off, which makes a run deterministic (with drafting the
+verify windows round differently from run to run, so even one engine's two runs differ).
+
 --compare takes runs in pairs (A then B, as interleaved on the GPU): whether every answer has the same tokens in
 every run, the first token where two differ, and the decode speed of each side (mean over the answers, then the
 mean and spread over the runs).  It exits 1 when the tokens differ between A and B while the A runs agree.
@@ -39,7 +45,7 @@ def chat(q: str) -> str:
     return f"<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
 
-def run(cfg_path: Path, out: Path, exe: str | None, max_new: int) -> int:
+def run(cfg_path: Path, out: Path, exe: str | None, max_new: int, extra: list[str] | None = None) -> int:
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "tools"))
     import serve.server as SV                      # the server's own engine command and environment
@@ -52,9 +58,9 @@ def run(cfg_path: Path, out: Path, exe: str | None, max_new: int) -> int:
     exe = exe or cfg["exe"]
     log_path = out.with_suffix(".log")
     t0 = time.time()
-    res = {"exe": str(exe), "config": str(cfg_path), "answers": []}
+    res = {"exe": str(exe), "config": str(cfg_path), "extra": list(extra or []), "answers": []}
     with open(log_path, "w", encoding="utf-8") as log:
-        p = subprocess.Popen([exe, "--serve"] + SV.engine_args(cfg), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        p = subprocess.Popen([exe, "--serve"] + SV.engine_args(cfg) + list(extra or []), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=log, text=True, env=SV.child_env(cfg), cwd=cfg.get("cwd") or str(ROOT), bufsize=1)
         multi = False
 
@@ -164,13 +170,15 @@ def main() -> int:
     ap.add_argument("--out", type=Path)
     ap.add_argument("--exe")
     ap.add_argument("--max-new", type=int, default=256)
+    ap.add_argument("--extra", default="", help="more engine arguments, e.g. '--mtp-max-t 1' (no drafting: a "
+                                                "deterministic run, the one a token-for-token comparison needs)")
     ap.add_argument("--compare", type=Path, nargs="+")
     a = ap.parse_args()
     if a.compare:
         return compare(a.compare)
     if not a.config or not a.out:
         ap.error("--config and --out (or --compare)")
-    return run(a.config, a.out, a.exe, a.max_new)
+    return run(a.config, a.out, a.exe, a.max_new, a.extra.split())
 
 
 if __name__ == "__main__":
