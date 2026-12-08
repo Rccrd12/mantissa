@@ -58,19 +58,18 @@ still compares it with the MTP drafter on this PC and keeps the MTP drafter if t
 **Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
 windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
 
-**A loaded model no longer makes the PC stutter.** On the 32 GB laptop, with the model only loaded, the PC
-stuttered, typing most of all. The experts' RAM tier (11.3 GiB for GSQ-RCO IQ3_XXS) is locked and was all registered
-with CUDA, so nothing of it could be given back: 14.7 GB were free before the load and 3.3 GB after, and Windows wrote
-the user's programs out to the SSD (up to 61,000 pages a second) and read them back, three to four times as often as
-without the model, whenever they were used again. Under Windows the experts now give RAM back when the PC needs it:
-all of them are loaded as before, and when the free RAM falls under 4 GB (10% of the RAM on a larger PC) the ones the
-GPU already holds, then the least used, give their pages back and are read from the model file if they are needed;
-when the RAM is free again they come back. It is watched between requests too, every 250 ms, not only while an
-answer is written. So that part of the tier can go, CUDA registers 20% of the RAM instead of 40% (the CPU reads the
-rest as fast). `MANTISSA_SPILL=0` keeps everything locked, `MANTISSA_SPILL_LOW_GB` sets the floor. The window also
-stops reading the GPU through NVML once a second for numbers only the Monitor, the Models page and Settings show: the
-chat page and a hidden window leave it alone (the measurement found no system hitch from those readings, but they
-were work for nothing).
+**Low memory, for a PC you use while the model is loaded.** On the 32 GB laptop, with the model only loaded, the PC
+stuttered, typing most of all: the experts' RAM tier (11.3 GiB for GSQ-RCO IQ3_XXS) is locked and all registered with
+CUDA, so 14.7 GB free before the load became 3.3 GB after, and Windows wrote the user's programs out to the SSD (up to
+61,000 pages a second) and read them back, three to four times as often as without the model, whenever they were used
+again. The Models page's engine settings now have **Low memory** (off by default, `MANTISSA_SPILL=1`): when the free
+RAM falls under 4 GB (10% of the RAM on a larger PC) the experts the GPU already holds, then the least used, give
+their pages back and are read from the model file if they are needed; when the RAM is free again they come back. It
+is watched between requests too, every 250 ms, not only while an answer is written, and so that part of the tier can
+go, CUDA registers 20% of the RAM instead of 40% (the CPU reads the rest as fast). Off, every expert stays in RAM as
+before. The window also stops reading the GPU through NVML once a second for numbers only the Monitor, the Models
+page and Settings show: the chat page and a hidden window leave it alone (the measurement found no system hitch from
+those readings, but they were work for nothing).
 
 ## 2.0.0 (2026-12-06)
 

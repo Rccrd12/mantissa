@@ -468,7 +468,7 @@ public:
     // arena's part CUDA did not register give their pages back to the OS and are read from the model file,
     // unbuffered, when routed - instead of Windows trimming the arena where it likes.  When the RAM is free again
     // they are read back in, hottest first, by a thread of their own.
-    // On by default under Windows (arena_spill_wanted; MANTISSA_SPILL=0 / 1 decides), watched between decode windows and,
+    // MANTISSA_SPILL=1 (the Models page's Low memory; off by default) turns it on; it is watched between decode windows and,
     // between requests, every 250 ms; MANTISSA_SPILL_LOW_GB sets the floor (default max(4 GiB, 10% of the RAM)).  The
     // experts the GPU's cache holds go first, then the least used.
     /// Arms it (nothing is read or allocated until the RAM runs short): `per_layer` is the most distinct experts one
@@ -548,8 +548,8 @@ bool arena_fits(uint64_t bytes, uint64_t* avail_out = nullptr, uint64_t* margin_
 /// registered host memory counts against the GPU's shared memory (half the RAM), 0 becomes 40% of the RAM - the rest of
 /// the tier stays resident through the working-set lock, read by the CPU lane as fast.  MANTISSA_PIN_LIMIT_GB overrides.
 uint64_t host_pin_limit(uint64_t requested);
-/// Whether the arena gives RAM back when the PC runs short (ArenaExpertSource::enable_spill): on by default under
-/// Windows, MANTISSA_SPILL=0 / 1 decides.
+/// Whether the arena gives RAM back when the PC runs short (ArenaExpertSource::enable_spill): MANTISSA_SPILL=1, the
+/// Models page's Low memory.  Off by default.
 bool arena_spill_wanted();
 /// The arena's registration cap: host_pin_limit(requested), except that with the spill on (a single GPU under Windows,
 /// requested 0) it registers 20% of the RAM, so that the rest can be given back.

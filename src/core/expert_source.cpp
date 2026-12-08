@@ -1584,13 +1584,10 @@ int drive_reads_at_once(int dfd, uint64_t file_bytes, uint64_t piece, std::strin
 }  // namespace
 
 bool arena_spill_wanted() {
+    // the Models page's Low memory (MANTISSA_SPILL=1): for a PC used for other things while the model is loaded - with
+    // the whole arena locked the 32 GB laptop had 3.3 GB free and stuttered.  Off by default: every expert stays in RAM
     const char* v = std::getenv("MANTISSA_SPILL");
-    if (v != nullptr && *v != '\0') return std::atoi(v) != 0;
-#if defined(_WIN32)
-    return true;    // the PC stuttered with the whole arena locked and the RAM short (3.3 GB free on the 32 GB laptop)
-#else
-    return false;   // (Linux: not measured)
-#endif
+    return v != nullptr && *v != '\0' && std::atoi(v) != 0;
 }
 
 uint64_t arena_pin_request(uint64_t requested) {

@@ -428,7 +428,10 @@ function qwenFields(m, d, s, ch, gpus) {
       html`<${Row} label="Experts in RAM" flag="MANTISSA_EXPERT_RAM_GB" changed=${ch("ram_gb")}
         hint="The experts the GPU does not hold stay in RAM, the most-used first, as far as the free RAM goes; the rest are read from the SSD. A number caps that RAM."
         warn=${whole(d.ram_gb) ? null : "A whole number of GB, or empty for all the engine can take."}>
-        <${Num} label="Experts in RAM" value=${d.ram_gb} ph="auto" unit="GB" on=${(v) => setDraft({ram_gb: v})}/><//>`]},
+        <${Num} label="Experts in RAM" value=${d.ram_gb} ph="auto" unit="GB" on=${(v) => setDraft({ram_gb: v})}/><//>`,
+      html`<${Row} label="Low memory" flag="MANTISSA_SPILL" changed=${ch("low_memory")}
+        hint="For a PC you use for other things while the model is loaded: when Windows runs short of RAM (under 4 GB free), the experts give some back, also while the model is idle, and take it again once it is free. Those experts are read from the SSD meanwhile, so answers can be slower then. Off: every expert stays in RAM, the fastest.">
+        <${Switch} label="Low memory" on=${!!d.low_memory} onChange=${(v) => setDraft({low_memory: v})}/><//>`]},
     {label: "Prompts and cache", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill" changed=${ch("prefill")}
         hint="Auto takes the largest chunk the expert pool can lend."
