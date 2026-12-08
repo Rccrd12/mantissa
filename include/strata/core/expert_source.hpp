@@ -532,20 +532,14 @@ private:
 
 // ================================ THE MODEL FILE ITSELF (v1.1.32) ================================
 
-/// The RAM the engine leaves to Windows and the user's programs when it chooses where the experts live: a locked
-/// arena or a RAM cache that would leave less makes the OS page the programs out, and the PC stutters (the keyboard
-/// most of all).  6 GiB by default; MANTISSA_RAM_KEEP_GB overrides it (0: the arena may squeeze the other programs,
-/// the old behaviour).
-constexpr uint64_t kRamKeepDefault = 6ull << 30;
-uint64_t ram_keep_bytes();
 /// The bytes of experts this PC's RAM can take now: the available RAM less the headroom kept for the OS and the page
-/// cache (12% of the RAM, at least 6 GiB; at least ram_keep_bytes()).  `total_out`/`avail_out`/`headroom_out` report the three numbers.
+/// cache (12% of the RAM, at least 6 GiB).  `total_out`/`avail_out`/`headroom_out` report the three numbers.
 uint64_t expert_ram_room(uint64_t* avail_out = nullptr, uint64_t* headroom_out = nullptr, bool unbuffered = false);
 /// Whether a resident arena of `bytes` fits in the RAM available now.  Unlike the GGUF tier the arena keeps no page cache
 /// to read through (it reads the file once and owns its memory), so it needs only a margin for the OS and the apps:
-/// max(2 GiB, 6% of the RAM, ram_keep_bytes()).  With MANTISSA_RAM_KEEP_GB=0 also where the RAM holds it with a quarter
-/// (at least 8 GiB) to spare and half of it is free now, the OS trimming idle programs for it.  MANTISSA_ARENA_MARGIN_GB
-/// overrides the margin (and the free RAM alone decides).  Measured on a 32 GB laptop: the 18 GiB of Qwen4's experts load and run at 13.6-22 GB free, 1.6-2x the
+/// max(2 GiB, 6% of the RAM); or, the OS trimming idle programs for it, where the RAM holds it with a quarter (at least
+/// 8 GiB) to spare and half of it is free now.  MANTISSA_ARENA_MARGIN_GB overrides the margin (and the free RAM alone
+/// decides).  Measured on a 32 GB laptop: the 18 GiB of Qwen4's experts load and run at 13.6-22 GB free, 1.6-2x the
 /// decode rate of the GGUF tier.
 bool arena_fits(uint64_t bytes, uint64_t* avail_out = nullptr, uint64_t* margin_out = nullptr);
 /// How much of an expert RAM tier to register with CUDA: `requested` (0 = all), except that under Windows' WDDM, where
