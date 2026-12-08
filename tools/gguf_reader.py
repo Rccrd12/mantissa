@@ -74,14 +74,19 @@ class TensorInfo:
 
 
 class GGUFFile:
-    def __init__(self, path: pathlib.Path):
+    def __init__(self, path: pathlib.Path, fh=None):
+        """`fh`: an open binary stream to read the header from instead of `path` (tools/gguf_inspect.py's ranged
+        reads of a remote file); `path` then only names it."""
         self.path = pathlib.Path(path)
         self.metadata: dict[str, Any] = {}
         self.tensors: list[TensorInfo] = []
         self.version = 0
         self.alignment = 32
-        with self.path.open("rb") as fh:
+        if fh is not None:
             self._parse(fh)
+        else:
+            with self.path.open("rb") as f:
+                self._parse(f)
         self.data_start = self._data_start
 
     # ------------------------------------------------------------------ internals

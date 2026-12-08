@@ -58,6 +58,11 @@ still compares it with the MTP drafter on this PC and keeps the MTP drafter if t
 **Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
 windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
 
+**A model Mantissa does not run yet, read before it is downloaded.** `tools/gguf_inspect.py` reads a GGUF's header
+(a local file, or one on Hugging Face by ranged requests: a few MB) and lists the model's blocks layer by layer with
+where each is written in Mantissa, its MTP drafter if it has one, and the bytes of its experts and KV cache
+([MODELS.md](docs/MODELS.md#a-model-mantissa-does-not-run-yet)).
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and

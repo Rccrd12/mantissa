@@ -7,6 +7,7 @@ what is special about it. Back to the [README](../README.md). The full guide of 
 - [Qwen4-35B-A3B](#qwen4-35b-a3b)
 - [Inkling 2 Mini](#inkling-2-mini)
 - [Inkling-2-Small (by hand, for now)](#inkling-2-small-by-hand-for-now)
+- [A model Mantissa does not run yet](#a-model-mantissa-does-not-run-yet)
 
 ## Qwen4-35B-A3B
 
@@ -107,3 +108,13 @@ tokenizer folder and a run config by hand, then `serve/server.py` ([INKLING2.md]
 | unsloth's UD-Q3_K_XL (IQ3_XXS / IQ4_XS experts) | 266 GiB; ~260 GiB of pinned RAM | the same; H200: 44.6 tok/s |
 
 Text only, one request at a time. Its engine settings: [SETTINGS.md](SETTINGS.md#inkling-2-small).
+
+## A model Mantissa does not run yet
+
+`python tools/gguf_inspect.py MODEL.gguf` (or `hf:ORG/REPO/PATH.gguf` for a file on Hugging Face) reads a GGUF's
+header only, a few MB and never the weights, and says how much of the model Mantissa already knows: the engine that
+runs it today if any, each layer's blocks and where each one is written (the Qwen4 engine, the Inkling engine, an
+engine removed on 2026-12-04 and still in git history at `dc2c5177^`, or nowhere yet), whether the file carries an MTP
+drafter, and the bytes of its experts, dense weights and KV cache with an estimate of the experts a 6 to 24 GB card
+keeps in VRAM. For a qwen4exp file it also says what the engine refuses at load and which fused kernels have an
+instance for its sizes. `--json` gives the same as JSON.
