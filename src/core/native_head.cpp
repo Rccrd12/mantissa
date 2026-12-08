@@ -1,13 +1,9 @@
 #include "strata/core/native_head.hpp"
-#include "strata/core/bf16_q8_0.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
-#include <algorithm>
-#include <thread>
-#include <vector>
 #include <climits>
 #include <cstring>
 #include <exception>
@@ -113,7 +109,7 @@ NativeEmbed::~NativeEmbed() {
     if (host_) cudaFreeHost(host_);
 }
 
-bool NativeEmbed::load(const std::string& path, int64_t n_embd, int64_t n_vocab, std::string& err, bool to_q8) {
+bool NativeEmbed::load(const std::string& path, int64_t n_embd, int64_t n_vocab, std::string& err) {
     try {
         strata::GgufFile gguf(path);
         const strata::TensorInfo* t = nullptr;
@@ -125,37 +121,21 @@ bool NativeEmbed::load(const std::string& path, int64_t n_embd, int64_t n_vocab,
                   "dequantizer";
             return false;
         }
-        // a BF16 table (GSQ-RCO's: 970 MiB pinned for Qwen4 35B) as the Q8_0 blocks llama-quantize makes from it (the
-        // type unsloth's quants ship), half the pinned RAM - the RAM a 16 GB PC's expert cache wants
-        const bool as_q8 = to_q8 && t->type == 30 && n_embd % kQ8_0Elems == 0;
-        const int type = as_q8 ? 8 : (int) t->type;
-        row_ = strata::kernels::iq_row_bytes(type, n_embd);
+        row_ = strata::kernels::iq_row_bytes((int) t->type, n_embd);
         bytes_ = (uint64_t) row_ * (uint64_t) n_vocab;
         if (cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
             host_ = nullptr;
             err = "native embedding: cannot pin " + std::to_string(bytes_ >> 20) + " MiB";
             return false;
         }
-        if (!as_q8) {
-            std::memcpy(host_, gguf.tensor_data(*t), bytes_);
-        } else {
-            const auto* src = (const uint16_t*) gguf.tensor_data(*t);
-            const int nt = std::clamp((int) std::thread::hardware_concurrency(), 1, 16);
-            std::vector<std::thread> pool;
-            for (int w = 0; w < nt; ++w)
-                pool.emplace_back([&, w] {
-                    for (int64_t r = w; r < n_vocab; r += nt)
-                        bf16_row_to_q8_0(src + (size_t) r * (size_t) n_embd, n_embd, (uint8_t*) host_ + (size_t) r * row_);
-                });
-            for (auto& th : pool) th.join();
-        }
+        std::memcpy(host_, gguf.tensor_data(*t), bytes_);
         void* d = nullptr;
         if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess) {
             err = "native embedding: no device alias for the mapped table";
             return false;
         }
         dev_ = d;
-        type_ = type;
+        type_ = (int) t->type;
         n_embd_ = n_embd;
         n_vocab_ = n_vocab;
         return true;

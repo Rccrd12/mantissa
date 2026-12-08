@@ -43,8 +43,7 @@ public:
     ~NativeEmbed();
     NativeEmbed(const NativeEmbed&) = delete;
     NativeEmbed& operator=(const NativeEmbed&) = delete;
-    /// `to_q8`: a BF16 table is kept as Q8_0 (half the pinned RAM; the embeddings move by Q8_0's rounding).
-    bool load(const std::string& gguf, int64_t n_embd, int64_t n_vocab, std::string& err, bool to_q8 = false);
+    bool load(const std::string& gguf, int64_t n_embd, int64_t n_vocab, std::string& err);
     /// Rows for device token ids.
     void gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const;
     /// One row for a host token id.
