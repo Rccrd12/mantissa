@@ -847,6 +847,26 @@ class Quants(Served):
         self.assertEqual((M.flag(none["args"], "--mtp-max-t"), M.settings_of(none)["draft"]), ("1", "none"))
         self.assertEqual(M.turbo_patch(cfg), {})                 # (Turbo leaves DFlash 2 as it is)
 
+    def test_the_windows_follow_the_drafter(self):
+        """2.0.1: Drafting to and from DFlash 2 sets the windows - its 8, the MTP drafter's 2, or 3 when the drafter
+        was built from Qwen's updated MTP layer (its record in <pack>/mtp); the file it was built from counts as used."""
+        cfg = json.loads(self.cfg.read_text())
+        cfg["args"] = M.set_flag(cfg["args"], "--spec", 8)
+        self.assertEqual(M.flag(M.apply(cfg, {"draft": "mtp"})["args"], "--spec"), "2")
+        self.assertEqual(M.flag(M.apply(cfg, {"draft": "none"})["args"], "--spec"), "2")
+        head = self.models / "Qwen4-35B-A3B-MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
+        head.parent.mkdir(parents=True)
+        head.write_bytes(b"m" * 3000)
+        mtp = Path(M.flag(cfg["args"], "--mtp"))
+        (mtp / "source.json").write_text(json.dumps({"file": head.name, "path": str(head), "layer": "2026-12-07"}))
+        off = M.apply(cfg, {"draft": "mtp"})
+        self.assertEqual(M.flag(off["args"], "--spec"), "3")
+        self.assertEqual(M.flag(M.apply(off, {"draft": "dflash2"})["args"], "--spec"), "8")
+        hand = M.set_flag(off["args"], "--spec", 4)              # (a hand-set window stays while the drafter does)
+        self.assertEqual(M.flag(M.apply({**off, "args": hand}, {"context": 32768})["args"], "--spec"), "4")
+        self.assertIn(head.resolve(), M.runs_from(off))
+        self.assertNotIn(str(head.parent), [i["path"] for i in M.leftovers(self.d)["items"]])
+
 
 if __name__ == "__main__":
     unittest.main()

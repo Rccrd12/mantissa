@@ -7,6 +7,22 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## 2.0.1 (not released yet)
+
+**Qwen's updated MTP layer for Qwen4-35B-A3B.** On 2026-12-07 Qwen updated only the weights of the model's MTP
+(multi-token prediction) layer: on unsloth's bench (B200, UD-Q4_K_XL, 3 drafts) the second and third drafted tokens
+hold 68% and 54% of the time instead of 49% and 16%, and llama.cpp decodes 15-20% faster. The setup now downloads that
+layer alone (unsloth's `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, pinned and sha256-checked, shown and asked first) and
+builds the MTP drafter from it, for every quant: ISTA-DASLab's GSQ-RCO IQ3_XXS too, whose file still has the layer of
+before. The model files are not downloaded again. A pack set up with 2.0.0 is kept, and only its drafter is built again
+(a few minutes). `--mtp-from-model` keeps the layer in the model's own file. The MTP drafter built from the new layer
+proposes 2 tokens a round instead of 1 (`--spec 3`): from unsloth's acceptance and the engine's cost of a window, about
+8% more tokens a second where it drafts. Not measured on the 8 GB laptop yet: DFlash 2 stays the default there, and the
+setup's speed test still picks between the two on each PC. `--mtp-max-t 2` drafts 1 a round again.
+
+**Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
+windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and

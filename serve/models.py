@@ -322,6 +322,12 @@ def apply(cfg: dict, settings: dict) -> dict:
                              if s.get("draft") == "dflash2" else "Drafting: DFlash 2, MTP or none")
         if qwen_mtp(cfg) is not None:   # (loaded either way - the server needs it; "none" keeps its drafts off)
             args = set_flag(args, "--mtp", qwen_mtp(cfg))
+        # the windows follow the drafter when Drafting goes to or from DFlash 2: its block of 8, the MTP drafter's own
+        # (3 from Qwen's updated MTP layer, 2 from the one before) - DFlash 2's 8 left behind made the MTP draft 7
+        # tokens a round
+        if (settings_of(cfg)["draft"] == "dflash2") != (s["draft"] == "dflash2") and flag(args, "--spec") is not None:
+            args = set_flag(args, "--spec", mantissa_quants.QWEN4_DFLASH2_SPEC if s["draft"] == "dflash2" else
+                            mantissa_quants.qwen4_mtp_spec(qwen_mtp(cfg)))
         args = drop_flag(args, "--mtp-max-t") if s["draft"] in ("mtp", "dflash2") else set_flag(args, "--mtp-max-t", 1)
         df = dflash2_args(args) or list(out.get("dflash2_off") or [])
         for f in DFLASH2_FLAGS:
@@ -713,6 +719,10 @@ def runs_from(cfg: dict) -> list:
     found += [Path(v) for v in (flag(cfg.get("args") or [], "--draft"), flag(cfg.get("args") or [], "--mtp"),
                                 cfg.get("tokenizer")) if isinstance(v, str) and v]
     found += [Path(v) for v in dflash2_paths(cfg)]   # (DFlash 2's block drafter, also while it is switched off)
+    # (the file its MTP drafter was built from - Qwen's updated MTP layer: a setup again needs it, the engine does not)
+    mtp = qwen_mtp(cfg) if pack else None
+    src = mantissa_quants.mtp_source(mtp).get("path") if mtp else None
+    found += [Path(src)] if isinstance(src, str) and src else []
     found += vision_files(cfg)
     return [r for r in map(_res, found) if r is not None]
 
