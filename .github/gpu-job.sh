@@ -286,16 +286,23 @@ MSGS
   nvidia-smi --query-gpu=utilization.gpu,memory.used,clocks.sm,clocks.mem,temperature.gpu,power.draw,pcie.link.gen.current,pcie.link.width.current --format=csv >> "$S"
   VARIANTS=${VARIANTS:-"--overlap=0|--overlap=1"}
   IFS='|' read -ra VS <<< "$VARIANTS"
-  for v in "${VS[@]}"; do
-    flags=${v//=/ }; [ "$v" = base ] && flags=
-    tot=0
-    for n in 1 2 3 4; do
+  # (interleaved - each prompt under every variant in turn, ROUNDS times - so the host's own drift, a shared machine's
+  #  load, falls on all of them alike)
+  for round in $(seq 1 "${ROUNDS:-2}"); do
+  for n in 1 2 3 4; do
+    for v in "${VS[@]}"; do
+      flags=${v//=/ }; [ "$v" = base ] && flags=
       timeout 600 "$ENG" --model "$G/$F" --tokens "@$SP/p$n.ids" --gen 256 --max-context 4096 --cpu-threads 0 $flags > "$SP/v-$n.txt" 2>&1
       r=$(grep -o '[0-9.]* tok/s); expert' "$SP/v-$n.txt" | grep -o '^[0-9.]*')
       say "$v p$n: ${r:-FAILED} tok/s  $(grep -o 'expert cache .*copied' "$SP/v-$n.txt")"
-      grep '^generated' "$SP/v-$n.txt" | cut -c1-90 >> "$S"
+      echo "$v|${r:-0}" >> "$SP/rates"
     done
   done
+  done
+  # each variant's mean over its runs, and its ratio to the first variant's
+  awk -F'|' '{ s[$1] += $2; c[$1]++; if (!($1 in o)) { o[$1] = ++k; name[k] = $1 } }
+    END { for (i = 1; i <= k; i++) { m = s[name[i]] / c[name[i]]; if (i == 1) b = m;
+          printf "mean %-40s %6.2f tok/s  %+5.1f%%\n", name[i], m, (m / b - 1) * 100 } }' "$SP/rates" >> "$S"
   "$PY" -c "import sys; t=open(sys.argv[1]).read().split(); print(' '.join(t[:1] + t[1:] * 25))" "$SP/p1.ids" > "$SP/long.ids"
   for v in "${VS[@]}"; do
     timeout 600 "$ENG" --model "$G/$F" --tokens "@$SP/long.ids" --gen 16 --chunk 256 --max-context 2048 $([ "$v" = base ] || echo "${v//=/ }") > "$SP/long.txt" 2>&1
