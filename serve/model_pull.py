@@ -40,11 +40,13 @@ INKLING = ("inkling-2-mini", "ik2", "UD-Q4_K_XL", "unsloth")
 INKLING_MIN_CC = 80
 INKLING_GB = 17.6                                    # (mantissa.INKLING_GB)
 IK2_EXE = ROOT / "build" / ("mantissa-ik2.exe" if os.name == "nt" else "mantissa-ik2")
-# Gemma 4 26B-A4B (unsloth's UD-Q4_K_XL): the same, where mantissa-gemma4 is (build/) and a GPU it runs on
-# (mantissa.GEMMA4_MIN_CC: sm_75 on)
+# Gemma 4 26B-A4B (unsloth's GGUFs): the same, where mantissa-gemma4 is (build/) and a GPU it runs on
+# (mantissa.GEMMA4_MIN_CC: sm_75 on).  Its default file a model of its own, the others under it (mantissa.GEMMA4_QUANTS:
+# catalog id = --model id, mantissa.gemma4_id -> GB)
 GEMMA4 = ("gemma-4-26b-a4b", "gemma4", "UD-Q4_K_XL", "unsloth")
 GEMMA4_MIN_CC = 75
-GEMMA4_GB = 17.0                                     # (mantissa.GEMMA4_GB)
+GEMMA4_GB = 17.01                                    # (mantissa.GEMMA4_GB)
+GEMMA4_OTHER: dict = {}                              # {catalog id: (quant, GB)}: none yet
 GEMMA4_EXE = ROOT / "build" / ("mantissa-gemma4.exe" if os.name == "nt" else "mantissa-gemma4")
 
 
@@ -99,6 +101,9 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
         ident, fam, key, by = GEMMA4
         out.append({"id": ident, "family": fam, "model": ident, "name": "Gemma 4 26B-A4B", "quant": f"{by} {key}",
                     "group": "model", "by": by, "note": "", "installed": (fam, key) in have, "size_gb": GEMMA4_GB})
+        for oid, (q, gb) in GEMMA4_OTHER.items():
+            out.append({"id": oid, "family": fam, "name": "Gemma 4 26B-A4B", "quant": f"{by} {q}", "group": "other",
+                        "by": by, "note": "", "installed": (fam, q) in have, "size_gb": gb})
     return out
 
 
@@ -327,6 +332,8 @@ class Puller:
                 expected = int(INKLING_GB * 1e9)
             if not expected and ident == GEMMA4[0]:
                 expected = int(GEMMA4_GB * 1e9)
+            if not expected and ident in GEMMA4_OTHER:
+                expected = int(GEMMA4_OTHER[ident][1] * 1e9)
             self.current = Pull(ident, cmd, on_success=keep_order, expected=expected)
             return self.current
 

@@ -486,6 +486,10 @@ class OtherQuantsTest(unittest.TestCase):
         a = argparse.Namespace(model=cmd[cmd.index("--model") + 1], qwen_quant=None)
         self.assertIsNone(mantissa.model_option(a))
         self.assertEqual(a.family, "gemma4")
+        # its other files: the setup's own, by the same ids and sizes
+        self.assertEqual({mantissa.gemma4_id(q): (q, gb) for q, (_, gb, _) in mantissa.GEMMA4_QUANTS.items()
+                          if q != mantissa.GEMMA4_QUANT}, model_pull.GEMMA4_OTHER)
+        self.assertEqual(mantissa.GEMMA4_QUANT, key)
 
     def test_another_qwen_quant_leaves_the_qwen_config_as_it_is(self):
         """The page's download of another Qwen4 quant rewrote the Qwen4 config (maybe the one running): its settings

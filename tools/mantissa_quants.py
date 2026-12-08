@@ -122,7 +122,6 @@ QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
 QWEN4_MAKERS = {QWEN4_GSQ: "ISTA-DASLab"}
 # the other files the setup offers, as shown after the model's name
 OTHERS = {("qwen", key): f"{QWEN4_MAKERS.get(key, 'unsloth')} {quant}" for key, quant in QWEN4_QUANTS.items()}
-OTHERS[("gemma4", "UD-Q4_K_XL")] = "unsloth UD-Q4_K_XL"   # (Gemma-4-26B-A4B: unsloth's GGUF, the one the setup offers)
 
 
 # The windows the Qwen4 drafters' tokens are verified in (the engine's --spec: 1 + the drafts a round).  DFlash 2 drafts a
@@ -201,7 +200,7 @@ def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
     """The files as users see them, the model's name first: "Qwen4-35B-A3B · unsloth UD-Q4_K_S", with gb "... (21
     GB)"; no key: the model."""
     name = SHOWN.get(family, family)
-    what = tier(family, key) or OTHERS.get((family, key)) or key
+    what = tier(family, key) or OTHERS.get((family, key)) or (f"unsloth {key}" if family == "gemma4" and key else key)
     return (name + SEP + what if what else name) + (f" ({gb:.0f} GB)" if gb else "")
 
 

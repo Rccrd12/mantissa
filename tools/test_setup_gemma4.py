@@ -36,6 +36,18 @@ class Choice(unittest.TestCase):
             self.assertEqual(a.family, "gemma4")
         self.assertIn("give one of them", mantissa.model_option(args(model="gemma4", qwen_quant="qwen4-35b")))
 
+    def test_a_file_by_its_id(self):
+        two = {**mantissa.GEMMA4_QUANTS, "UD-IQ4_XS": ("gemma-4-26B-A4B-it-UD-IQ4_XS.gguf", 13.5, "smaller")}
+        with patch.object(mantissa, "GEMMA4_QUANTS", two):
+            self.assertEqual(mantissa.gemma4_id("UD-IQ4_XS"), "gemma-4-26b-a4b-iq4_xs")
+            self.assertEqual(mantissa.gemma4_id("UD-Q4_K_XL"), "gemma-4-26b-a4b")
+            a = args(model="gemma-4-26b-a4b-iq4_xs", gemma4_quant=None)
+            self.assertIsNone(mantissa.model_option(a))
+            self.assertEqual((a.family, a.gemma4_quant), ("gemma4", "UD-IQ4_XS"))
+            self.assertIn("give one of them", mantissa.model_option(args(model="gemma-4-26b-a4b-iq4_xs",
+                                                                         gemma4_quant="UD-Q4_K_XL")))
+        self.assertIsNone(mantissa.gemma4_quant_of("gemma-4-26b-a4b"))
+
     def test_the_card(self):
         self.assertIsNone(mantissa.gemma4_gpu({"gpus": [GPU(61, 8.0)]}))          # (a GTX 10: no)
         self.assertEqual(mantissa.gemma4_gpu({"gpus": [GPU(75, 8.0), GPU(89, 24.0, 1)]})["index"], 1)
@@ -181,6 +193,34 @@ class SetUp(unittest.TestCase):
         cfg = json.loads(cfg_path.read_text())
         self.assertEqual(cfg["args"][2:], ["--max-context", "65536", "--cache-gb", "6", "--cpu-threads", "0"])
         self.assertEqual((cfg["api_key"], cfg["env"]), ("k", {"A": "1"}))
+
+    def test_the_file_asked_where_there_are_more(self):
+        two = {"UD-IQ4_XS": ("gemma-4-26B-A4B-it-UD-IQ4_XS.gguf", 13.5, "smaller"), **mantissa.GEMMA4_QUANTS}
+        (self.d / "models" / mantissa.GEMMA4_DIR).mkdir(parents=True)
+        (self.d / "models" / mantissa.GEMMA4_DIR / two["UD-IQ4_XS"][0]).write_bytes(b"g")
+        picked = {}
+
+        def choose(question, intro, options, default, yes, outro=()):
+            if question == "Which file?":
+                picked["options"], picked["default"] = [o[0] for o in options], default
+                return 0
+            return default
+
+        with patch.object(mantissa, "GEMMA4_QUANTS", two), patch.object(mantissa, "choose", choose):
+            a = args(models_dir=str(self.d / "models"), family="gemma4")
+            with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "BUILD", self.d / "build"), \
+                    patch.object(mantissa, "GEMMA4_EXE", self.exe), \
+                    patch.object(mantissa, "check_pc", return_value={"gpus": [GPU(86, 8.0)]}), \
+                    patch.object(mantissa, "gemma4_whole", lambda p: p.is_file()), \
+                    patch.object(mantissa, "gemma4_tokenizer_step", lambda d, g: d / "gemma4" / "tokenizer"), \
+                    patch.object(mantissa, "write_run_script", lambda p, port: self.d / "run.bat"), \
+                    patch.object(mantissa, "configs", return_value=[]), \
+                    patch.object(mantissa, "step"), patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
+                cfg = json.loads(mantissa.set_up(a, {}).read_text())
+        self.assertEqual(picked, {"options": ["UD-IQ4_XS  13.5 GB", "UD-Q4_K_XL  17.0 GB"], "default": 1})
+        self.assertEqual(cfg["installer"]["quant"], "UD-IQ4_XS")
+        self.assertTrue(cfg["args"][1].endswith("gemma-4-26B-A4B-it-UD-IQ4_XS.gguf"))
+        self.assertEqual(mantissa.Q.config_label(cfg), "Gemma-4-26B-A4B · unsloth UD-IQ4_XS")
 
     def test_a_card_it_does_not_run_on(self):
         with self.assertRaises(SystemExit):

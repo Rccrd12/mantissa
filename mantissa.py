@@ -193,11 +193,16 @@ INKLING_CONFIG = "mantissa-inkling-2-mini"
 # hold are computed by the CPU from RAM (the engine's CPU lane).  Trained for 256K of context.
 GEMMA4_EXE = BUILD / ("mantissa-gemma4.exe" if WIN else "mantissa-gemma4")
 GEMMA4_REPO = "unsloth/gemma-4-26B-A4B-it-GGUF"
-GEMMA4_DIR, GEMMA4_FILE = "gemma-4-26B-A4B-it", "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf"
+GEMMA4_DIR = "gemma-4-26B-A4B-it"
+# the GGUFs the setup offers, smallest first: quant -> (its file, its size in GB, what the menu says of it).  Only files
+# mantissa-gemma4 was run on are listed.
+GEMMA4_QUANTS = {"UD-Q4_K_XL": ("gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf", 17.01, "the one the engine was built on")}
+GEMMA4_QUANT = "UD-Q4_K_XL"                        # (the default: --gemma4-quant, the installer record's quant)
+GEMMA4_FILE = GEMMA4_QUANTS[GEMMA4_QUANT][0]
 GEMMA4_SHOWN = "Gemma 4 26B-A4B"
 GEMMA4_MODEL_NAME = "gemma-4-26b-a4b"
 GEMMA4_IDS = ("gemma-4-26b-a4b", "gemma-4-26b", "gemma-4", "gemma4", "gemma")      # (--model)
-GEMMA4_GB = 17.0
+GEMMA4_GB = GEMMA4_QUANTS[GEMMA4_QUANT][1]
 GEMMA4_MIN_CC = 75                                 # (the same kernels as the Qwen path: from the RTX 20 series on)
 GEMMA4_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]
 GEMMA4_DEFAULT_CONTEXT = 32768
@@ -2238,8 +2243,8 @@ def set_up(a, prev: dict) -> Path | None:
     """Steps 1-8, then the drafter measured: the config written, or None when the model was not downloaded.  `prev`:
     the config of the setup before (its answers are the defaults).  Where Inkling 2 Mini's engine is there too (Mantissa
     for Windows), the model is asked first: Qwen4-35B-A3B or Inkling 2 Mini."""
-    family = getattr(a, "family", None) or ("qwen" if getattr(a, "qwen_quant", None) or not
-                                            (IK2_EXE.exists() or GEMMA4_EXE.exists()) else None)
+    family = getattr(a, "family", None) or ("gemma4" if getattr(a, "gemma4_quant", None) else None) or \
+        ("qwen" if getattr(a, "qwen_quant", None) or not (IK2_EXE.exists() or GEMMA4_EXE.exists()) else None)
     pc, choosing = None, False
     of = lambda fam: (prev if prev and config_family(prev) == fam else   # noqa: E731
                       next((c for c in map(read_json, configs()) if config_family(c) == fam), {}))
@@ -2410,13 +2415,18 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         args = p.get("args") or []
         prev_ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else None
         ctx = prev_ctx if prev_ctx in GEMMA4_CONTEXTS else GEMMA4_DEFAULT_CONTEXT
-        here = gemma4_on_pc(Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0]))
+        where = Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0])
+        before_q = str((p.get("installer") or {}).get("quant") or "")
+        gq = [{"id": k, "label": k, "size_gb": gb, "need_gb": round(gb + 1, 1), "sub": GEMMA4_DIR,
+               "note": " · ".join(x for x in ("on this PC" if gemma4_on_pc(where, k) else "",
+                                              "set up now" if k == before_q else "") if x) or None,
+               "about": about[:1].upper() + about[1:] + ".", "memory": [gemma4_kv_text(c) for c in GEMMA4_CONTEXTS],
+               "on_pc": gemma4_on_pc(where, k)} for k, (_, gb, about) in GEMMA4_QUANTS.items()]
+        here = any(x["on_pc"] for x in gq)
+        pick = before_q if before_q in GEMMA4_QUANTS else GEMMA4_QUANT
         models.append({"id": "gemma4", "label": GEMMA4_SHOWN, "note": None if models else "recommended",
                        "measure": False, "on_pc": here, "about": GEMMA4_ABOUT,
-                       "quants": [{"id": "", "label": "UD-Q4_K_XL", "size_gb": GEMMA4_GB, "need_gb": GEMMA4_GB + 1,
-                                   "sub": GEMMA4_DIR, "note": "on this PC" if here else None, "about": "",
-                                   "memory": [gemma4_kv_text(c) for c in GEMMA4_CONTEXTS], "on_pc": here}],
-                       "quant": 0,
+                       "quants": gq, "quant": list(GEMMA4_QUANTS).index(pick),
                        "contexts": [{"value": c, "label": context_label(c), "note": "recommended for this PC"
                                      if c == GEMMA4_DEFAULT_CONTEXT else None} for c in GEMMA4_CONTEXTS],
                        "context": GEMMA4_CONTEXTS.index(ctx)})
@@ -2438,6 +2448,8 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                          f"it uses {'DFlash 2' if drafter.startswith('the DFlash') else 'the MTP drafter'}."})
     if not got:
         return None
+    if got["model"] == "gemma4" and got.get("quant") in GEMMA4_QUANTS:
+        a.gemma4_quant = got["quant"]
     if got["model"] == "qwen":
         a.qwen_quant = got["quant"]
         a.drafting = "measure" if got["measure"] else "on"
@@ -2604,6 +2616,38 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
 
 
 # ------------------------------------------------------------------------------------------------ Gemma 4 26B-A4B
+def gemma4_id(quant: str) -> str:
+    """A quant's --model id (the Models page's catalog id): gemma-4-26b-a4b for the default, else
+    gemma-4-26b-a4b-<quant without UD->, lower case."""
+    return GEMMA4_IDS[0] if quant == GEMMA4_QUANT else GEMMA4_IDS[0] + "-" + quant.lower().removeprefix("ud-")
+
+
+def gemma4_quant_of(name: str | None) -> str | None:
+    """The quant a --model id names (gemma4_id), or None."""
+    n = str(name or "").strip().lower()
+    return next((q for q in GEMMA4_QUANTS if q != GEMMA4_QUANT and gemma4_id(q) == n), None)
+
+
+def gemma4_quant(a, prev: dict) -> str:
+    """The file: --gemma4-quant (or --model's), else the one set up before, else asked where there are more than one
+    (the default first), else the default."""
+    q = getattr(a, "gemma4_quant", None)
+    if q:
+        if q not in GEMMA4_QUANTS:
+            fail(f"--gemma4-quant {q}: not one of {', '.join(GEMMA4_QUANTS)}")
+        return q
+    before = str((prev.get("installer") or {}).get("quant") or "")
+    if len(GEMMA4_QUANTS) == 1:
+        return GEMMA4_QUANT
+    keys = list(GEMMA4_QUANTS)
+    default = keys.index(before) if before in keys else keys.index(GEMMA4_QUANT)
+    pick = choose("Which file?", [f"{GEMMA4_SHOWN} in unsloth's GGUFs: a smaller one leaves more VRAM for the experts, "
+                                  "a larger one answers a little better."],
+                  [(f"{k}  {gb:.1f} GB", "recommended" if k == GEMMA4_QUANT else None, about)
+                   for k, (_, gb, about) in GEMMA4_QUANTS.items()], default, getattr(a, "yes", False))
+    return keys[pick]
+
+
 def gemma4_gpu(pc: dict) -> dict | None:
     """The GPU Gemma 4 runs on (mantissa-gemma4 takes one): the one with the most VRAM it was compiled for, or None."""
     fit = [g for g in pc["gpus"] if int(g.get("arch") or 0) >= GEMMA4_MIN_CC and not g.get("unified_memory")]
@@ -2628,24 +2672,27 @@ def set_up_gemma4(a, prev: dict, pc: dict | None, before: dict | None = None) ->
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    quant = gemma4_quant(a, prev)
+    gb = GEMMA4_QUANTS[quant][1]
+    ok(f"file: unsloth's {quant} ({gb:.1f} GB)")
     ctx = choose_context(a, prev_ctx, GEMMA4_CONTEXTS, GEMMA4_DEFAULT_CONTEXT, gemma4_kv_text)
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
     other = (before or {}).get("installer") or {}
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst.get("models_dir") or other.get("models_dir") or N.own_models_dirs(ROOT)[0]))
     if in_window() and not a.models_dir:
-        models = ask_models_dir(models, GEMMA4_GB + 1, GEMMA4_DIR)
+        models = ask_models_dir(models, gb + 1, GEMMA4_DIR)
     d = models / GEMMA4_DIR
     ok(f"model folder: {d}")
     step(4, "the engine")                              # 4
     if not GEMMA4_EXE.exists():
         fail(f"{GEMMA4_SHOWN}'s engine is missing ({GEMMA4_EXE})", "install Mantissa again")
     ok(f"engine: {GEMMA4_EXE.name}, for {g['name']}")
-    gguf = gemma4_model_step(a, d)                     # 5
+    gguf = gemma4_model_step(a, d, quant)              # 5
     if gguf is None:
         return None
     tok = gemma4_tokenizer_step(d, gguf)               # 6
-    return write_config_gemma4(a, g, gguf, tok, ctx, models, d)   # 8
+    return write_config_gemma4(a, g, gguf, tok, ctx, models, d, quant)   # 8
 
 
 def gemma4_kv_text(ctx: int) -> str:
@@ -2653,10 +2700,11 @@ def gemma4_kv_text(ctx: int) -> str:
     return f"{ctx * GEMMA4_KV_BYTES / 2**30 + GEMMA4_RING_GIB:.1f} GB of VRAM for its memory, taken from the experts' cache"
 
 
-def gemma4_form() -> dict:
+def gemma4_form(quant: str = GEMMA4_QUANT) -> dict:
     """Gemma 4's GGUF as offer_download's form: unsloth's file at the repo's head, checked by its own header."""
-    return {"about": f"{GEMMA4_SHOWN} in unsloth's UD-Q4_K_XL GGUF; Gemma terms of use", "repo": GEMMA4_REPO,
-            "revision": "main", "folder": "", "file": GEMMA4_FILE, "shards": 1, "sha256": {}, "download_gb": GEMMA4_GB}
+    name, gb, _ = GEMMA4_QUANTS[quant]
+    return {"about": f"{GEMMA4_SHOWN} in unsloth's {quant} GGUF; Gemma terms of use", "repo": GEMMA4_REPO,
+            "revision": "main", "folder": "", "file": name, "shards": 1, "sha256": {}, "download_gb": gb}
 
 
 def gemma4_whole(p: Path) -> bool:
@@ -2676,42 +2724,44 @@ def gemma4_place(a, src: Path | None, gguf: Path) -> bool:
     if src != gguf:
         size = src.stat().st_size
         done = MI.link_or_copy(src, gguf, size, False)
-        if done is None and ask(f"  {GEMMA4_FILE} is in {src.parent}, on another drive: copy it "
+        if done is None and ask(f"  {gguf.name} is in {src.parent}, on another drive: copy it "
                                 f"({size / 1e9:.1f} GB, faster than the download; the original stays)? (y/n)",
                                 ["y", "n"], "y", a.yes) == "y":
-            tick = bytes_bar(f"copying {GEMMA4_FILE}", size)
+            tick = bytes_bar(f"copying {gguf.name}", size)
             try:
                 done = MI.link_or_copy(src, gguf, size, True, tick)
             finally:
                 tick(None)
         if done is not None:
-            ok(f"{GEMMA4_FILE}: found in {src.parent} - {done}, not downloaded")
+            ok(f"{gguf.name}: found in {src.parent} - {done}, not downloaded")
     return gemma4_whole(gguf)
 
 
-def gemma4_model_step(a, d: Path) -> Path | None:
-    """Step 5: <d>/gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf - already there, found on this PC (Hugging Face's and LM Studio's
-    folders, then every drive by its name: linked into place, or copied after a yes), else downloaded after a yes."""
+def gemma4_model_step(a, d: Path, quant: str = GEMMA4_QUANT) -> Path | None:
+    """Step 5: <d>/<the quant's file> (gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) - already there, found on this PC (Hugging
+    Face's and LM Studio's folders, then every drive by its name: linked into place, or copied after a yes), else
+    downloaded after a yes."""
     step(5, f"the model ({GEMMA4_SHOWN})")
-    gguf = d / GEMMA4_FILE
+    name, gb, _ = GEMMA4_QUANTS[quant]
+    gguf = d / name
     if not gemma4_whole(gguf) and not getattr(a, "no_search", False):
-        src = next((p for p in MI.elsewhere(GEMMA4_FILE, GEMMA4_REPO) if gemma4_whole(p)), None)
+        src = next((p for p in MI.elsewhere(name, GEMMA4_REPO) if gemma4_whole(p)), None)
         if src is None:
             say("  Looking for the model on this PC ...")
-            found, _other = MI.search([{"key": GEMMA4_FILE, "names": [GEMMA4_FILE], "size": None}],
+            found, _other = MI.search([{"key": name, "names": [name], "size": None}],
                                       lambda _, path: None if gemma4_whole(path) else f"not whole, or not {GEMMA4_SHOWN}",
                                       progress=drive_search(), exclude=[gguf])
             S.progress(None)
-            src = found.get(GEMMA4_FILE)
+            src = found.get(name)
         if src is not None and Path(src) != gguf:
             gemma4_place(a, Path(src), gguf)
         elif src is None:
             say("  Not found on this PC.")
     if not gemma4_whole(gguf) and in_window() and getattr(S.UI, "locate", None):
-        window_not_found(GEMMA4_SHOWN, GEMMA4_GB,
+        window_not_found(GEMMA4_SHOWN, gb,
                          lambda root: {"gemma4"} if gemma4_place(a, gemma4_in(root), gguf) else set())
     if not gemma4_whole(gguf):
-        if not offer_download(a, f"{GEMMA4_SHOWN} ({GEMMA4_GB:.0f} GB)", d, [gguf], gemma4_form()):
+        if not offer_download(a, f"{GEMMA4_SHOWN} {quant} ({gb:.0f} GB)", d, [gguf], gemma4_form(quant)):
             return None
         if not gemma4_whole(gguf):
             fail(f"{gguf} is not a whole {GEMMA4_SHOWN} GGUF after the download", "run the setup again: it continues")
@@ -2732,7 +2782,8 @@ def gemma4_tokenizer_step(d: Path, gguf: Path) -> Path:
     return tok / "tokenizer"
 
 
-def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path) -> Path:
+def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path,
+                        quant: str = GEMMA4_QUANT) -> Path:
     """mantissa-gemma-4-26b-a4b.json (and its start script): mantissa-gemma4 on the GGUF with the context, on the GPU
     (its expert cache, chunk and CPU lane its own: the Models page sets them); what the config before says that this
     setup does not ask (the server's address and key, engine settings set by hand) kept."""
@@ -2740,7 +2791,7 @@ def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pat
     port = a.port or 8080
     cfg_path = ROOT / f"{GEMMA4_CONFIG}.json"
     old = read_json(cfg_path)
-    inst = {"family": "gemma4", "quant": "UD-Q4_K_XL"}
+    inst = {"family": "gemma4", "quant": quant}
     sampling, effort = Q.model_defaults({"installer": inst})
     args = ["--model", str(gguf), "--max-context", str(ctx)]
     old_args = [str(x) for x in old.get("args") or []]
@@ -2770,9 +2821,10 @@ def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pat
     return cfg_path
 
 
-def gemma4_on_pc(models: Path) -> bool:
-    """Gemma 4's GGUF is on this PC: in the models folder, or where Hugging Face or LM Studio keep it."""
-    return any(gemma4_whole(p) for p in [models / GEMMA4_DIR / GEMMA4_FILE] + MI.elsewhere(GEMMA4_FILE, GEMMA4_REPO))
+def gemma4_on_pc(models: Path, quant: str = GEMMA4_QUANT) -> bool:
+    """A Gemma 4 GGUF is on this PC: in the models folder, or where Hugging Face or LM Studio keep it."""
+    name = GEMMA4_QUANTS[quant][0]
+    return any(gemma4_whole(p) for p in [models / GEMMA4_DIR / name] + MI.elsewhere(name, GEMMA4_REPO))
 
 
 # ------------------------------------------------------------------------------------------------ Qwen4-35B-A3B
@@ -3843,9 +3895,14 @@ def model_option(a) -> str | None:
             return f"--model {a.model} is Inkling 2 Mini, but --qwen-quant names Qwen4-35B-A3B's files: give one of them"
         a.family = "ik2"
         return None
-    if a.model.strip().lower() in GEMMA4_IDS:
+    if a.model.strip().lower() in GEMMA4_IDS or gemma4_quant_of(a.model):
         if getattr(a, "qwen_quant", None):
             return f"--model {a.model} is {GEMMA4_SHOWN}, but --qwen-quant names Qwen4-35B-A3B's files: give one of them"
+        q, given = gemma4_quant_of(a.model), getattr(a, "gemma4_quant", None)
+        if q and given and given != q:
+            return f"--model {a.model} is {GEMMA4_SHOWN} {q}, but --gemma4-quant says {given}: give one of them"
+        if q:
+            a.gemma4_quant = q
         a.family = "gemma4"
         return None
     hit = Q.resolve(a.model)
@@ -3885,6 +3942,8 @@ def main() -> int:
     ap.add_argument("--no-search", action="store_true",
                     help="the setup does not look on this PC for the model's files before downloading them (it looks "
                          "where Lumo does: Hugging Face's and LM Studio's folders, then every drive, by name and size)")
+    ap.add_argument("--gemma4-quant", choices=list(GEMMA4_QUANTS), default=None,
+                    help=f"Gemma 4 26B-A4B's file (default {GEMMA4_QUANT}; implies --model {GEMMA4_IDS[0]})")
     ap.add_argument("--download-model", action="store_true",
                     help="download the model without asking (the commands and the size are still printed)")
     ap.add_argument("--model", metavar="MODEL",
