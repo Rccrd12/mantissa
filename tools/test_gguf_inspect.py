@@ -156,6 +156,10 @@ class Inspect(unittest.TestCase):
         self.assertEqual(rep["bytes"]["experts"], 4 * per_layer)
         self.assertEqual(rep["expert_avg_bytes"], per_layer // 256)
 
+    def test_layers_of_one_kind_are_grouped_wherever_they_are(self):
+        rep = self.run_on(*qwen4exp(n_layers=8))
+        self.assertEqual([(g["layers"], g["mixer"]) for g in rep["groups"]], [("0-2,4-6", "gdn"), ("3,7", "qsa")])
+
     def test_qwen4exp_with_other_constants_is_refused_and_other_sizes_run_slower(self):
         rep = self.run_on(*qwen4exp(n_embd=3072, ne=128, k=4, eps=1e-5))
         q = rep["qwen4exp"]

@@ -306,12 +306,13 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
     for il in range(n_layers):
         s = per_layer.get(il, set())
         kinds.append((mixer_of(s), ffn_of(s), tuple(extras_of(s, am))))
-    groups: list[dict] = []
+    groups: list[dict] = []          # one per kind of layer, in the order each first appears
     for il, k in enumerate(kinds):
-        if groups and groups[-1]["kind"] == k:
-            groups[-1]["layers"].append(il)
-        else:
+        g = next((g for g in groups if g["kind"] == k), None)
+        if g is None:
             groups.append({"kind": k, "layers": [il]})
+        else:
+            g["layers"].append(il)
     used_extra = {"loop"} if any(k.startswith("loop.") for k in am) else set()
     used = Counter()
     for m_, f_, ex in kinds:
@@ -443,7 +444,8 @@ def text(rep: dict) -> str:
     say("  Layers")
     for g in rep["groups"]:
         ex = (" + " + ", ".join(g["extras"])) if g["extras"] else ""
-        say(f"    {g['layers']:<14} ({g['count']:>2})  {g['mixer']} | {g['ffn']}{ex}")
+        say(f"    ({g['count']:>3})  {g['mixer']} | {g['ffn']}{ex}")
+        say(f"           layers {g['layers']}")
     say("")
     say("  Blocks                                                              layers  where")
     for b in rep["blocks"]:
