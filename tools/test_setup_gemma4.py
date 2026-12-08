@@ -171,7 +171,7 @@ class SetUp(unittest.TestCase):
         self.assertEqual(seen["questions"], ["Context?"])               # (--model named it)
         self.assertEqual(seen["contexts"], ["8K tokens", "16K tokens", "32K tokens", "64K tokens", "128K tokens",
                                             "256K tokens"])
-        self.assertEqual(seen["memory"][2], "0.8 GB of VRAM for its memory, taken from the experts' cache")   # (32K)
+        self.assertEqual(seen["memory"][2], "0.9 GB of VRAM for its memory, taken from the experts' cache")   # (32K)
         self.assertEqual(cfg_path.name, "mantissa-gemma-4-26b-a4b.json")
         cfg = json.loads(cfg_path.read_text())
         gguf = self.d / "models" / mantissa.GEMMA4_DIR / mantissa.GEMMA4_FILE

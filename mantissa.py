@@ -208,9 +208,9 @@ GEMMA4_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]
 GEMMA4_DEFAULT_CONTEXT = 32768
 GEMMA4_CONFIG = "mantissa-gemma-4-26b-a4b"
 # its context's VRAM: the 5 full-attention layers keep K and V in F16 for every position (20,480 bytes a token), the 25
-# sliding ones a fixed ring (~0.21 GiB) - taken from the experts' cache, which has the VRAM that is left (8 GB at 32K:
-# ~140 of ~860 slots, ~15% more experts computed by the CPU)
-GEMMA4_KV_BYTES, GEMMA4_RING_GIB = 20480, 0.21
+# sliding ones a fixed ring and the activations (~0.31 GiB, with its 256-token passes) - taken from the experts' cache,
+# which has the VRAM that is left (8 GB at 32K: ~140 of ~860 slots, ~15% more experts computed by the CPU)
+GEMMA4_KV_BYTES, GEMMA4_RING_GIB = 20480, 0.31
 GEMMA4_KEPT_FLAGS = ("--cache-gb", "--chunk", "--cpu-threads")   # (set on the Models page: a setup again keeps them)
 INKLING_STEPS = {1: "This PC", 2: "Choices", 4: "Download", 5: "Download", 6: "Preparing", 8: "Preparing"}
 QWEN_STEPS_NO_9 = {1: "This PC", 2: "Choices", 3: "Download", 4: "Download", 5: "Download", 6: "Preparing",
