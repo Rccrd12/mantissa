@@ -1,0 +1,124 @@
+# An engine change against main on a real NVIDIA GPU: the same tokens, and how fast.
+#
+# Runs only on a self-hosted runner labelled `gpu` (a rented card, say), and only when someone with write access asks:
+# by hand (Actions -> gpu-ab -> Run workflow, or the API), or a push to a claude/ branch whose commit message holds
+# [gpu].  Never on a pull request: a fork's code must not reach the runner.
+#
+# It keeps two checkouts, base and head, in ~/mantissa-ab (each with its own .venv and build, so later runs only
+# recompile what changed) and the model files in ~/mantissa-models (downloaded once).  Each side is set up the way
+# a user's is (./mantissa.sh --setup --yes), then tools/ab_engine.py runs both engines in turn, twice, on the same
+# config: A B A B, greedy.  The summary says whether the tokens are identical and the decode speed of each side.
+name: gpu-ab
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "the reference: a branch, tag or commit"
+        default: main
+      head:
+        description: "the change: a branch, tag or commit"
+        required: true
+      quant:
+        description: "Qwen4-35B-A3B's GGUF (mantissa.sh --qwen-quant)"
+        default: qwen4-35b-gsq-iq3_xxs
+  push:
+    branches: ["claude/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu-ab
+  cancel-in-progress: false
+
+jobs:
+  ab:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[gpu]')
+    runs-on: [self-hosted, linux, gpu]
+    timeout-minutes: 360
+    env:
+      BASE: ${{ github.event_name == 'workflow_dispatch' && inputs.base || 'main' }}
+      HEAD: ${{ github.event_name == 'workflow_dispatch' && inputs.head || github.sha }}
+      QUANT: ${{ github.event_name == 'workflow_dispatch' && inputs.quant || 'qwen4-35b-gsq-iq3_xxs' }}
+      REPO: https://github.com/${{ github.repository }}
+    steps:
+      - name: The machine
+        run: |
+          nvidia-smi
+          nproc; free -g; df -h "$HOME"
+          echo "AB=$HOME/mantissa-ab" >> "$GITHUB_ENV"
+          echo "MODELS=$HOME/mantissa-models" >> "$GITHUB_ENV"
+
+      - name: What the setup needs (Python with venv, git, a C++ compiler)
+        run: |
+          need=""
+          command -v git >/dev/null || need="$need git"
+          command -v g++ >/dev/null || need="$need g++"
+          python3 -c 'import venv, ensurepip' 2>/dev/null || need="$need python3 python3-venv python3-pip"
+          if [ -n "$need" ]; then
+            SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
+            $SUDO apt-get update -q && $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y -q $need
+          fi
+          command -v nvcc || ls /usr/local/cuda/bin/nvcc
+
+      - name: The two checkouts
+        run: |
+          mkdir -p "$AB" "$MODELS"
+          for side in base head; do
+            ref=$BASE; [ $side = head ] && ref=$HEAD
+            [ -d "$AB/$side/.git" ] || git clone -q "$REPO" "$AB/$side"
+            git -C "$AB/$side" fetch -q origin "$ref"
+            git -C "$AB/$side" checkout -q --force FETCH_HEAD
+            echo "$side: $ref = $(git -C "$AB/$side" log --oneline -1)"
+          done
+
+      - name: Set up base (the model is downloaded the first time)
+        working-directory: ${{ env.AB }}/base
+        run: ./mantissa.sh --setup --yes --plain --download-model --no-start --no-vision --drafting on --qwen-quant "$QUANT" --models-dir "$MODELS"
+
+      - name: Set up head
+        working-directory: ${{ env.AB }}/head
+        run: ./mantissa.sh --setup --yes --plain --download-model --no-start --no-vision --drafting on --qwen-quant "$QUANT" --models-dir "$MODELS"
+
+      - name: Host tests (no GPU)
+        run: |
+          cmake -S "$AB/head" -B "$AB/host-tests" -DSTRATA_BUILD_TESTS=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_BUILD_TYPE=Release > /dev/null
+          for t in layer_kinds_test gguf_reader_test; do
+            if grep -q "add_executable($t" "$AB/head/CMakeLists.txt"; then
+              cmake --build "$AB/host-tests" --target $t -j "$(nproc)" > /dev/null && "$AB/host-tests/$t"
+            fi
+          done
+
+      - name: A/B, interleaved (A B A B)
+        run: |
+          PY="$AB/head/.venv/bin/python"
+          OUT="$AB/out/${{ github.run_id }}"
+          mkdir -p "$OUT"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          for r in 1 2; do
+            echo "== A run $r ($BASE)"
+            "$PY" "$AB/head/tools/ab_engine.py" --config "$AB/base/mantissa-qwen4-35b.json" --out "$OUT/a$r.json"
+            echo "== B run $r ($HEAD)"
+            "$PY" "$AB/head/tools/ab_engine.py" --config "$AB/head/mantissa-qwen4-35b.json" --out "$OUT/b$r.json"
+          done
+          {
+            echo '## gpu-ab'
+            echo
+            echo "A: \`$BASE\` ($(git -C "$AB/base" log --oneline -1))  "
+            echo "B: \`$HEAD\` ($(git -C "$AB/head" log --oneline -1))  "
+            echo "GPU: $(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader)  "
+            echo
+            echo '```'
+            "$PY" "$AB/head/tools/ab_engine.py" --compare "$OUT/a1.json" "$OUT/b1.json" "$OUT/a2.json" "$OUT/b2.json"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          "$PY" "$AB/head/tools/ab_engine.py" --compare "$OUT/a1.json" "$OUT/b1.json" "$OUT/a2.json" "$OUT/b2.json" > /dev/null
+
+      - name: Keep the runs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-ab-${{ github.run_id }}
+          path: ${{ env.OUT }}
+          if-no-files-found: ignore
