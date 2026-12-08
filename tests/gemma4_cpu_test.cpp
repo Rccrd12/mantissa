@@ -12,7 +12,7 @@
 #include <vector>
 
 static void put_h(uint8_t* p, float f) {
-    const uint16_t u = _cvtss_sh(f, 0);
+    const uint16_t u = (uint16_t) _mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(f), 0), 0);
     std::memcpy(p, &u, 2);
 }
 

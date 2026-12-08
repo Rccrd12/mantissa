@@ -20,7 +20,8 @@ namespace g4cpu {
 bool available() {
 #if !defined(__AVX2__)
     return false;
-#elif defined(_MSC_VER)
+#else
+#ifdef _MSC_VER
     int r[4];
     __cpuidex(r, 1, 0);
     const bool fma = (r[2] >> 12) & 1, f16c = (r[2] >> 29) & 1, osx = (r[2] >> 27) & 1;
@@ -30,6 +31,7 @@ bool available() {
 #else
     __builtin_cpu_init();
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#endif
 #endif
 }
 
@@ -182,7 +184,7 @@ static inline float hsum(__m256 v) {
 static inline float h2f(const uint8_t* p) {
     uint16_t u;
     std::memcpy(&u, p, 2);
-    return _cvtsh_ss(u);
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(u)));
 }
 // 16 bytes of nibbles: the low nibbles (elements 0..15) then the high ones (16..31)
 static inline __m256i nibbles32(const uint8_t* p) {
