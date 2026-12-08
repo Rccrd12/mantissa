@@ -1,0 +1,88 @@
+#!/bin/bash
+# The job .github/workflows/gpu-run.yml runs on the GPU runner: whatever the work in progress needs measured on a real
+# card.  It changes with that work; the run's summary and its files (the artifact) are what it reports.
+# $1: the folder for the files to keep.  Writes $1/summary.md.
+set -uo pipefail
+OUT=$1
+REPO_DIR=$(pwd)
+G=$HOME/gemma4
+mkdir -p "$G" "$OUT"
+S=$OUT/summary.md
+say() { echo "$@" | tee -a "$S"; }
+PY=$HOME/mantissa-ab/head/.venv/bin/python
+[ -x "$PY" ] || PY=python3
+
+say "## Gemma 4 26B-A4B: the reference"
+say ""
+# 1. the model, from Hugging Face (downloaded once)
+HF=unsloth/gemma-4-26B-A4B-it-GGUF
+F=gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf
+curl -s "https://huggingface.co/api/models/$HF" | "$PY" -c 'import json,sys; print("\n".join(s["rfilename"] for s in json.load(sys.stdin)["siblings"]))' > "$OUT/hf-files.txt"
+if [ ! -f "$G/$F.ok" ]; then
+  t0=$(date +%s)
+  curl -sS -L --fail -C - -o "$G/$F" "https://huggingface.co/$HF/resolve/main/$F" && touch "$G/$F.ok"
+  say "- downloaded $F ($(du -h "$G/$F" | cut -f1)) in $(( $(date +%s) - t0 )) s"
+fi
+MTP=$(grep -i '^mtp.*\.gguf$' "$OUT/hf-files.txt" | grep -i q8_0 | head -1)
+if [ -n "$MTP" ] && [ ! -f "$G/$(basename "$MTP").ok" ]; then
+  curl -sS -L --fail -C - -o "$G/$(basename "$MTP")" "https://huggingface.co/$HF/resolve/main/$MTP" && touch "$G/$(basename "$MTP").ok"
+  say "- downloaded the MTP drafter $MTP"
+fi
+"$PY" tools/gguf_inspect.py "$G/$F" > "$OUT/inspect.txt" 2>&1
+
+# 2. llama.cpp at a pinned commit, with CUDA for the card
+LC=0a59041a37667478c8dd35f5b37ed264455372ef
+if [ ! -x "$G/llama.cpp/build/bin/llama-bench" ] || [ "$(git -C "$G/llama.cpp" rev-parse HEAD 2>/dev/null)" != "$LC" ]; then
+  [ -d "$G/llama.cpp/.git" ] || git clone -q https://github.com/ggml-org/llama.cpp "$G/llama.cpp"
+  git -C "$G/llama.cpp" fetch -q origin "$LC" && git -C "$G/llama.cpp" checkout -q "$LC"
+  export PATH=/usr/local/cuda/bin:$PATH
+  t0=$(date +%s)
+  cmake -S "$G/llama.cpp" -B "$G/llama.cpp/build" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 \
+        -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF > "$OUT/llama-cmake.log" 2>&1
+  cmake --build "$G/llama.cpp/build" --target llama llama-bench -j "$(nproc)" > "$OUT/llama-build.log" 2>&1 || { say "- llama.cpp build FAILED (llama-build.log)"; exit 1; }
+  say "- built llama.cpp $LC with CUDA in $(( $(date +%s) - t0 )) s"
+fi
+LB=$G/llama.cpp/build/bin
+g++ -O2 -std=c++17 tools/gemma4/llama_logits.cpp -I"$G/llama.cpp/include" -I"$G/llama.cpp/ggml/include" -L"$LB" -lllama \
+    -Wl,-rpath,"$LB" -o "$G/llama_logits" || { say "- llama_logits build FAILED"; exit 1; }
+
+# 3. the prompt, in the model's own chat format (its template, rendered by jinja2)
+"$PY" - "$G/$F" "$OUT/prompt.txt" <<'PYEOF'
+import sys
+sys.path.insert(0, "tools")
+from gguf_reader import GGUFFile
+import jinja2
+g = GGUFFile(sys.argv[1])
+tmpl = g.metadata["tokenizer.chat_template"]
+msgs = [{"role": "user", "content": "Write a Python function that checks whether a string is a palindrome, ignoring case and punctuation, and explain it briefly."}]
+env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+env.globals["raise_exception"] = lambda m: (_ for _ in ()).throw(Exception(m))
+env.globals["strftime_now"] = lambda f: "2026-12-08"
+text = env.from_string(tmpl).render(messages=msgs, add_generation_prompt=True, bos_token="<bos>", enable_thinking=False)
+open(sys.argv[2], "w").write(text)
+open(sys.argv[2] + ".template", "w").write(tmpl)
+PYEOF
+[ -s "$OUT/prompt.txt" ] || { say "- the chat template did not render"; exit 1; }
+say "- prompt: \`$(head -c 300 "$OUT/prompt.txt" | tr '\n' '|')\`"
+
+# 4. llama.cpp's CPU logits: the reference
+t0=$(date +%s)
+"$G/llama_logits" -m "$G/$F" -f "$OUT/prompt.txt" -n 32 -o "$G/ref-cpu" -ngl 0 -t "$(nproc)" > "$OUT/ref-cpu.log" 2>&1 || say "- CPU reference FAILED"
+cp "$G/ref-cpu.tokens" "$G/ref-cpu.txt" "$OUT/" 2>/dev/null
+say "- CPU reference in $(( $(date +%s) - t0 )) s: $(tail -1 "$G/ref-cpu.txt" 2>/dev/null)"
+
+# 5. llama.cpp's speed on this card: the experts on the CPU (all, then the first 20 layers'), the rest on the GPU
+for n in 30 20 16; do
+  "$LB/llama-bench" -m "$G/$F" -ngl 99 -ncmoe $n -p 512 -n 128 -r 2 -t "$(nproc)" -o md >> "$OUT/llama-bench.md" 2>> "$OUT/llama-bench.err" || echo "ncmoe $n failed" >> "$OUT/llama-bench.md"
+done
+say ""
+say "### llama.cpp on this card (experts of the first N layers on the CPU)"
+say ""
+cat "$OUT/llama-bench.md" >> "$S"
+say ""
+say "### What the model is made of"
+say ""
+say '```'
+head -60 "$OUT/inspect.txt" >> "$S"
+say '```'
+nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv >> "$S"

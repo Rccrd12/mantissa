@@ -29,7 +29,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: gpu-ab
+  group: gpu
   cancel-in-progress: false
 
 jobs:

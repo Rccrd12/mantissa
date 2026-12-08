@@ -1,0 +1,39 @@
+# A job on the GPU runner (a self-hosted runner labelled gpu, such as a rented card): .github/gpu-job.sh from the pushed
+# commit, whatever the work in progress needs measured on a real card.  Only on a push to a claude/ branch whose commit
+# message holds [gpu-run], or by hand; never on a pull request.  The summary is the job's own; its files are the artifact.
+name: gpu-run
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["claude/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpu
+  cancel-in-progress: false
+
+jobs:
+  run:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[gpu-run]')
+    runs-on: [self-hosted, linux, gpu]
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: The job
+        run: |
+          OUT="$HOME/gpu-out/${{ github.run_id }}"
+          mkdir -p "$OUT"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          bash .github/gpu-job.sh "$OUT"; rc=$?
+          cat "$OUT/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+          exit $rc
+      - name: Keep the files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-run-${{ github.run_id }}
+          path: ${{ env.OUT }}
+          if-no-files-found: ignore
