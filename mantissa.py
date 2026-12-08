@@ -3030,6 +3030,10 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # (the engine's server needs the MTP drafter loaded - the setup always builds it; drafting off is --mtp-max-t 1)
     if (pack / "mtp" / "dense.txt").exists():
         args += ["--mtp", str(pack / "mtp")]
+        # (the updated layer's 2-draft windows keep their second draft only when it is likely: Q.QWEN4_MTP_MIN_P.  The
+        #  engine reads it for the MTP's windows alone: DFlash 2 sizes its own)
+        if Q.mtp_source(pack / "mtp").get("layer"):
+            args += ["--spec-min-p", str(Q.QWEN4_MTP_MIN_P)]
     if dflash2:                                        # (the engine then loads it instead of the MTP drafter)
         args += ["--dflash2", str(dflash2)]
     if vision:                                         # (pictures: GENI requests, each image's rows at its pad tokens)

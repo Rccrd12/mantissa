@@ -29,6 +29,11 @@ second:
 | basalt-bench prose | 79.3 | **80.5** | 73.3 |
 | basalt-bench structured output (JSON) | 107.0 | 92.8 | **171.9** |
 
+Its second draft is verified only when the drafter gives it a 30% chance or more (`--spec-min-p 0.3`, a new setup
+writes it with the new layer's drafter). Measured the same way against windows of 3 always: code 90.2 against 87.1,
+chat 79.2 against 75.1, prose 79.8 against 79.3, structured output 98.9 both: code keeps the 2 drafts' gain, chat and
+prose are back at 1 draft's speed or above.
+
 DFlash 2 still writes structured output much faster (7.4 tokens a round): it stays one switch away, under Drafting on
 the Models page. `--mtp-max-t 2` drafts 1 token a round again.
 

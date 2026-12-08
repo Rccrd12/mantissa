@@ -131,6 +131,11 @@ OTHERS = {("qwen", key): f"{QWEN4_MAKERS.get(key, 'unsloth')} {quant}" for key, 
 QWEN4_DFLASH2_SPEC = 8
 QWEN4_MTP_SPEC = 3
 QWEN4_MTP_SPEC_BEFORE = 2
+# The updated layer's second draft is verified only when the drafter gives it this chance or more (--spec-min-p): on the
+# 8 GB laptop (GSQ-RCO IQ3_XXS, one process; spec 3 / spec 3 + min-p 0.3, tok/s) code 87.1 / 90.2, chat 75.1 / 79.2,
+# basalt-bench's conversation 80.4 / 82.6 (min-p 0.5 against 0.3: spec 3 alone had an outlier) and prose 79.3 / 79.8,
+# structured output 98.9 / 98.9 - its gain on code kept, chat and prose back to the 1-draft windows' speed
+QWEN4_MTP_MIN_P = 0.3
 MTP_SOURCE = "source.json"     # in <pack>/mtp: the file the drafter was built from (tools/mtp_from_gguf.py's input)
 
 

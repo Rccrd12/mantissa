@@ -422,6 +422,7 @@ class Qwen4(unittest.TestCase):
                                            None, Q4, d / "g2.gguf", None, "int8")
             args = json.loads(p.read_text())["args"]
             self.assertEqual(args[args.index("--spec") + 1], "3")
+            self.assertEqual(args[args.index("--spec-min-p") + 1], "0.3")   # (its second draft only when likely)
             p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536, self.d, d,
                                            None, Q4, d / "g2.gguf", None, "int8", dflash2=self.d / "df")
         cfg = json.loads(p.read_text())
@@ -430,6 +431,11 @@ class Qwen4(unittest.TestCase):
         self.assertEqual(cfg["dflash2_off"], ["--dflash2", str(self.d / "df")])
         self.assertEqual(mantissa.without_dflash2(["--mtp", str(pack / "mtp"), "--spec", "8", "--dflash2", "x"]),
                          ["--mtp", str(pack / "mtp"), "--spec", "3"])
+        (pack / "mtp" / Q.MTP_SOURCE).unlink()       # (the drafter of the model's own layer: windows of 2, no min-p)
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            args = json.loads(mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536,
+                                                         self.d, d, None, Q4, d / "g2.gguf", None, "int8").read_text())["args"]
+        self.assertEqual((args[args.index("--spec") + 1], "--spec-min-p" in args), ("2", False))
 
     def test_manifest_pinned(self):
         m = mantissa.qwen_entry(Q4)
