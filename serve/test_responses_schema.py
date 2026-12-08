@@ -67,6 +67,9 @@ class StructuredResponses(ResponseCase):
 
     def test_schema_subset_rejects_refs_bad_schemas_and_unknown_keywords(self):
         schemas = [{**SCHEMA, "$ref": "https://example.test/schema"},
+                   {**SCHEMA, "properties": {"count": {"$ref": "#/$defs/Missing"}}, "$defs": {}},
+                   {**SCHEMA, "properties": {"count": {"$ref": "#/properties/other"}}},
+                   {**SCHEMA, "properties": {"count": {"type": "object", "$defs": {}}}},
                    {**SCHEMA, "patternProperties": {}}, {"type": "array"},
                    {"type": "object", "properties": {"a": {"type": "bogus"}}},
                    {"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": False}]
@@ -85,6 +88,24 @@ class StructuredResponses(ResponseCase):
         for script in ('{"items":[]}', '{"items":[true]}', '{"items":[11]}'):
             self.script(script)
             self.assertEqual(self.post(text=fmt)[0], 500)
+
+    def test_nested_models_through_root_definitions(self):
+        # a nested Pydantic model: its schema in the root's $defs, a #/$defs/<name> reference where it is used (strict:
+        # the definition's object follows the same rules)
+        point = {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+                 "required": ["x", "y"], "additionalProperties": False, "title": "Point"}
+        schema = {"type": "object", "properties": {"start": {"$ref": "#/$defs/Point"},
+                                                   "path": {"type": "array", "items": {"$ref": "#/$defs/Point"}}},
+                  "required": ["start", "path"], "additionalProperties": False, "$defs": {"Point": point}}
+        fmt = {"format": {"type": "json_schema", "name": "route", "schema": schema, "strict": True}}
+        self.script('{"start":{"x":1,"y":2},"path":[{"x":3,"y":4}]}')
+        self.assertEqual(self.post(text=fmt)[0], 200)
+        for script in ('{"start":{"x":1},"path":[]}', '{"start":{"x":1,"y":2},"path":[{"x":"3","y":4}]}'):
+            self.script(script)
+            self.assertEqual(self.post(text=fmt)[0], 500)
+        loose = {**point, "additionalProperties": True}                       # (strict: checked inside $defs too)
+        status, _ = self.post(text={"format": {**fmt["format"], "schema": {**schema, "$defs": {"Point": loose}}}})
+        self.assertEqual(status, 400)
 
     def test_validation_buffer_and_deadline_limits_release_the_engine(self):
         self.script('{"count":3}')

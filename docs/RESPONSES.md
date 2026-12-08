@@ -168,9 +168,11 @@ objects/properties/required/additionalProperties, arrays/items, enum/const/anyOf
 basic and nullable types, numeric bounds/multipleOf, string length and array length.
 The root must be an object. Strict object schemas must set
 `additionalProperties:false` and require every property; optional values can be
-represented with a nullable type. References, definitions, patterns, formats,
-conditionals and unknown keywords are rejected before generation. Limits: 64 KiB,
-512 schema nodes and 24 schema nesting levels.
+represented with a nullable type. Definitions in the root `$defs` and `$ref`
+references to them (`#/$defs/<name>`, as Pydantic writes nested models) are
+supported; other references, patterns, formats, conditionals and unknown keywords
+are rejected before generation. Limits: 64 KiB, 512 schema nodes and 24 schema
+nesting levels.
 
 This is **validate-before-publish**, not token-level constrained decoding. JSON
 instructions are added to the model prompt. When structured output or a strict
