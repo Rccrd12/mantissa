@@ -673,8 +673,22 @@ struct Engine {
         // activations
         const int qmax = c.n_head * std::max(c.head_full, c.head_swa);
         const int wide = std::max({c.n_embd, qmax, c.n_ff, 2 * c.n_ff_exp, c.n_expert});
-        float** bufs[] = {&h, &x, &q, &kk, &vv, &att, &o, &a, &y, &g1, &u1, &m1, &mlp, &rt, &rl, &z, &gu, &act, &eo, &moe, &f, &zg};
-        for (float** b : bufs) CK(cudaMalloc(b, (size_t) chunk * wide * 4));
+        int kvmax = 0;
+        for (const Layer& l : L) kvmax = std::max(kvmax, l.Hk * l.D);
+        // each as wide as what it holds (a pass of chunk rows; rl one row more, --prefetch's guess): at passes of 256,
+        // 64 MB rather than 184 at the widest for all - the rest goes to the expert cache
+        const std::pair<float**, int> bufs[] = {
+            {&h, c.n_embd}, {&x, c.n_embd}, {&q, qmax}, {&kk, kvmax}, {&vv, kvmax}, {&att, qmax}, {&o, c.n_embd},
+            {&a, c.n_embd}, {&y, c.n_embd}, {&g1, c.n_ff}, {&u1, c.n_ff}, {&m1, c.n_ff}, {&mlp, c.n_embd},
+            {&rt, c.n_embd}, {&z, c.n_embd}, {&gu, 2 * c.n_ff_exp}, {&act, c.n_ff_exp}, {&eo, c.n_embd},
+            {&moe, c.n_embd}, {&f, c.n_embd}, {&zg, c.n_embd}};
+        size_t act_bytes = 0;
+        for (auto& [b, w] : bufs) {
+            CK(cudaMalloc(b, (size_t) chunk * w * 4));
+            act_bytes += (size_t) chunk * w * 4;
+        }
+        CK(cudaMalloc(&rl, (size_t) (chunk + 1) * c.n_expert * 4));
+        act_bytes += (size_t) (chunk + 1) * c.n_expert * 4;
         CK(cudaMalloc(&logits, (size_t) logit_rows * c.n_vocab * 4));
         CK(cudaMalloc(&q8, k::native_q8_1_bytes(((wide + 255) / 256) * 256, 8)));
         CK(cudaMalloc(&d_rows, (size_t) chunk * c.n_used * 4));
@@ -684,7 +698,7 @@ struct Engine {
         CK(cudaHostAlloc(&h_embd, (size_t) chunk * c.n_embd * 4, 0));
         CK(cudaHostAlloc(&h_rows, (size_t) chunk * c.n_used * 4, 0));
         CK(cudaHostAlloc(&h_wts, (size_t) chunk * c.n_used * 4, 0));
-        vram_weights += (size_t) (22 * chunk * wide + logit_rows * c.n_vocab) * 4;
+        vram_weights += act_bytes + (size_t) logit_rows * c.n_vocab * 4;
 
         // the expert cache: what VRAM is left, less a margin
         size_t free_b = 0, total_b = 0;
@@ -1151,7 +1165,7 @@ static std::vector<int> parse_ids(const std::string& s0) {
 
 int main(int argc, char** argv) {
     std::string model, tokens, dump, trace;
-    int gen = 0, max_ctx = 4096, chunk = 64, cpu_threads = -1, cpu_max_t = 4, admit_n = 2;
+    int gen = 0, max_ctx = 4096, chunk = 256, cpu_threads = -1, cpu_max_t = 4, admit_n = 2;
     bool overlap = true;
     std::string policy = "lfu";
     double lfu_decay = 0.98;
@@ -1185,7 +1199,7 @@ int main(int argc, char** argv) {
         else if (a == "--eos") eos = parse_ids(next());
         else if (a == "--help" || a == "-h") {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
-                      "                [--cache-gb G] [--max-context N] [--chunk 64] [--eos a,b] [--profile]\n"
+                      "                [--cache-gb G] [--max-context N] [--chunk 256] [--eos a,b] [--profile]\n"
                       "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]");
             return 0;
         } else die("unknown option " + a);
