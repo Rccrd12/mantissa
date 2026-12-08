@@ -2225,7 +2225,8 @@ bool GgufExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (res_off_[i] != kNone) std::memcpy(dst, res_base_ + res_off_[i], (size_t) lay.bytes[(size_t) layer]);
-    else assemble(layer, expert, dst);
+    else read_blob(layer, expert, dst);   // (unbuffered where the misses are: the prompt's copies kept the mapping's
+                                          //  pages in the working set, ~3.5 GiB on a 37-token prompt with 16 GB)
     return true;
 }
 
