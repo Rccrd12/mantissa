@@ -99,6 +99,20 @@ open(sys.argv[2] + ".template", "w").write(tmpl)
 PYEOF
 [ -s "$OUT/prompt.txt" ] || { say "- the chat template did not render"; exit 1; }
 say "- prompt: \`$(head -c 300 "$OUT/prompt.txt" | tr '\n' '|')\`"
+# the tokenizer, as the GGUF describes it (what the server needs to encode a prompt)
+"$PY" - "$G/$F" >> "$S" 2>&1 <<'PYEOF'
+import sys
+sys.path.insert(0, "tools")
+from gguf_reader import GGUFFile
+m = GGUFFile(sys.argv[1]).metadata
+keys = sorted(k for k in m if k.startswith("tokenizer.") and k not in ("tokenizer.chat_template",))
+for k in keys:
+    v = m[k]
+    if isinstance(v, (list, tuple)):
+        print(f"- {k}: {len(v)} items, first {[x for x in v[:8]]}")
+    else:
+        print(f"- {k}: {v!r}"[:200])
+PYEOF
 
 # 4. llama.cpp's CPU logits: the reference (once)
 t0=$(date +%s)
