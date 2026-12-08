@@ -66,7 +66,9 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
                             unmark_literals, LiteralMemo,
-                            INK_CALL, INK_END, INK_EOS, INK_MODEL, INK_OTHER_TEXT, INK_TEXT, INK_THINK, InklingRewriter)
+                            INK_CALL, INK_END, INK_EOS, INK_MODEL, INK_OTHER_TEXT, INK_TEXT, INK_THINK, InklingRewriter,
+                            G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
+                            Gemma4Rewriter)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
@@ -2569,14 +2571,17 @@ class Service:
         self.stop_ids = set(_special_ids(IM_END) + _special_ids("<|endoftext|>") + _special_ids("<|user|>") +
                             _special_ids("<|observation|>") +
                             # Inkling 2 with <|content_model_end_sampling|>
-                            _special_ids("<|content_model_end_sampling|>"))
+                            _special_ids("<|content_model_end_sampling|>") +
+                            # Gemma 4: its turn's end, its end of text, and <|tool_response> - written after its calls,
+                            # where the results go in
+                            _special_ids(G4_TURN_END) + _special_ids(G4_EOS) + _special_ids(G4_RESPONSE))
         # a model that spells a role marker out of ordinary pieces ('<|', 'user', '|>') has ended its turn just the
         # same: the text stops there.  Only markers that are special tokens in this vocabulary count.
         self.stop_texts = [s for s in ("<|user|>", "<|observation|>", "<|endoftext|>") if _special_ids(s)]
         # the thinking budget (run config `thinking_budget`, tokens; 0 = none): a reasoning block that reaches it is
         # closed with the template's </think> and the answer follows
         self.think_budget = 0
-        end = _special_ids("</think>")
+        end = _special_ids("</think>") or _special_ids(G4_CHANNEL_END)   # (Gemma 4's thinking ends at <channel|>)
         self.think_end_id = end[0] if end else None
         # the tokens the engine itself ends a request at, whatever the server does (see THINK_RESTARTS): a tokenizer
         # that names its "eos" ends there only; otherwise the engine ends at every turn-end token of its vocabulary,
@@ -3856,6 +3861,10 @@ class Service:
                 # Inkling 2: a call is a model message of its own, <|message_model|>NAME<|content_invoke_tool_json|>
                 # {"name": .., "args": ..}: the prompt opens it; the parser reads it through InklingRewriter
                 prefill = "<|message_model|>" + (force + "<|content_invoke_tool_json|>" if force else "")
+            elif getattr(self.template, "gemma4", False):
+                # Gemma 4: <|tool_call>call:NAME{...}, after the empty thinking channel its template writes with the
+                # thinking off; the parser reads it through Gemma4Rewriter
+                prefill = G4_CALL + "call:" + (force + "{" if force else "")
             else:
                 prefill = CALL_START + "\n" + (f"<function={force}>\n" if force else "")
         if not prefill and not tools and getattr(self.template, "inkling", False) and \
@@ -3887,6 +3896,9 @@ class Service:
                                  "entry in its config: mantissa-vision and the model's mmproj file), so it cannot read "
                                  "images or videos: send the request without them (describe the picture in text "
                                  "instead)")
+            if self.vision is None and getattr(self.template, "gemma4", False):
+                raise ValueError(f"{self.model} on mantissa-gemma4 reads text only for now, so it cannot read images or "
+                                 "videos: send the request without them (describe the picture in text instead)")
             if inkling and any(kind == "video" for kind, _ in media):
                 raise ValueError(f"{self.model} reads pictures, not videos")
             if self.vision is None:
@@ -4283,7 +4295,7 @@ class Service:
         result loop_guard.block_result, a user message loop_guard.block_note and the next assistant turn's opening
         (`thinks`: that opening is an open thinking block, which run() starts with loop_guard.block_steer).  None for
         a template with no supported call boundary or one that does not render a turn as a prefix of the next."""
-        call_end = CALL_END
+        call_end = getattr(self.template, "call_end", CALL_END)   # (Gemma 4's: <tool_call|>)
         out = {}
         for key, rep in blocked.items():
             call = {"id": "call_loop_guard", "type": "function",
@@ -4598,6 +4610,7 @@ class Service:
             # is the answer's, not the reasoning's)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
                                 stream_tools=True, inkling=getattr(self.template, "inkling", False),
+                                gemma4=getattr(self.template, "gemma4", False),
                                 strict_tools=responses, single_tool=single_tool)
         parser = new_parser()
         # calls the loop guard blocks in this answer (prepare, _block_suffixes): {(name, args): (ToolRepeat, ids)}.
@@ -7899,6 +7912,17 @@ def transcript_section(parser, text: str) -> str | None:
     the model is in - its thinking, its text, a tool call - which the parser's own state does not tell apart (a call
     straight after the thinking leaves it in "reasoning").  None: the section it is in (a mark between segments)."""
     rw = getattr(parser, "rewriter", None)
+    if isinstance(rw, Gemma4Rewriter):                  # (Gemma 4: its channel, its text, its calls)
+        mark = text.strip()
+        if mark == G4_CHANNEL:
+            return "thinking"
+        if mark == G4_CHANNEL_END:
+            return "answer"
+        if mark == G4_CALL:
+            return "tool call"
+        if mark == G4_CALL_END:
+            return None
+        return {"chan": "thinking", "think": "thinking", "text": "answer", "call": "tool call"}.get(rw.mode)
     if isinstance(rw, InklingRewriter):
         mark = text.strip()
         if mark == INK_THINK:

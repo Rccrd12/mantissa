@@ -357,7 +357,31 @@ function fieldsOf(m, d) {
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" · ") || "on this PC"}</span></span></button>`;
     })}</div>`}/>`;
-  return m.family === "qwen" ? qwenFields(m, d, s, ch, gpus) : ik2Fields(m, d, s, ch, gpus);
+  return m.family === "qwen" ? qwenFields(m, d, s, ch, gpus) : m.family === "gemma4" ? gemma4Fields(m, d, s, ch, gpus)
+    : ik2Fields(m, d, s, ch, gpus);
+}
+
+// Gemma 4's (mantissa-gemma4: one GPU, one answer at a time, text only; it stops at a flag it does not know, so only its own
+// are offered)
+function gemma4Fields(m, d, s, ch, gpus) {
+  return [
+    {label: "Model", rows: [contextRow(m, d, ch, {})]},
+    {label: "GPUs and memory", rows: [gpus,
+      html`<${Row} label="Expert cache" flag="--cache-gb" changed=${ch("cache_gb")}
+        hint="The VRAM the experts are cached in. Empty: the free VRAM, less 700 MB."
+        warn=${[decimal(d.cache_gb) ? null : "A number of GB, or empty for the default.",
+                d.gpus.length > 1 ? "Gemma 4's engine runs on one GPU: pick one." : null].filter(Boolean).join(" ") || null}>
+        <${Dec} label="Expert cache" value=${d.cache_gb} ph="auto" unit="GB" on=${(v) => setDraft({cache_gb: v})}/><//>`]},
+    {label: "Speed", rows: [
+      html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
+        hint="The prompt tokens one pass reads at most. Empty: the engine's own."
+        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
+        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
+      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
+        hint="The threads that compute the experts not in VRAM on the CPU. 0: none, they wait for the GPU. Empty: half the CPU's."
+        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
+  ];
 }
 
 // Inkling 2's (mantissa-ik2: it stops at a flag it does not know, so only its own are offered; pictures through its "vision"

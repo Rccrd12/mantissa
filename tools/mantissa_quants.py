@@ -4,16 +4,17 @@
     setup ids       --model qwen4-35b                               resolve(name)
     configs         mantissa-qwen4-35b.json                             config_stem(family, key)
 
-Two families: "qwen" (Qwen4-35B-A3B on the `mantissa` engine's Qwen path) and "ik2" (Inkling 2 on mantissa-ik2, run by hand).
+Three families: "qwen" (Qwen4-35B-A3B on the `mantissa` engine's Qwen path), "ik2" (Inkling 2 on mantissa-ik2) and
+"gemma4" (Gemma 4 26B-A4B on mantissa-gemma4).
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-FAMILIES = ("qwen", "ik2")
-MODEL = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2"}
-SHOWN = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2"}   # the model's name on screen; its ids stay
+FAMILIES = ("qwen", "ik2", "gemma4")
+MODEL = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2", "gemma4": "Gemma-4-26B-A4B"}
+SHOWN = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2", "gemma4": "Gemma-4-26B-A4B"}   # the model's name on screen; its ids stay
 SEP = " · "
 
 # Each model's own defaults - what its config gets (the setup, the dashboard's switch to it) and what a config without
@@ -26,6 +27,9 @@ MODEL_DEFAULTS = {
     # Inkling-2 (mantissa-ik2, docs/INKLING2.md): thinkingmachines' card and files name no sampling (no
     # generation_config.json), so plain sampling - temperature 1.0, top_p 1.0; "auto" its template's own effort (0.9)
     "ik2": ({"temperature": 1.0, "top_p": 1.0}, "auto"),
+    # Gemma-4-26B-A4B (mantissa-gemma4): Google's card - temperature 1.0, top_p 0.95, top_k 64; its thinking on (its
+    # template has no levels: any level is on, "none" off)
+    "gemma4": ({"temperature": 1.0, "top_p": 0.95, "top_k": 64}, "high"),
 }
 # A quant with its own sampling or thinking level, keyed by (family, tier): none today
 QUANT_SAMPLING: dict = {}
@@ -118,6 +122,7 @@ QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
 QWEN4_MAKERS = {QWEN4_GSQ: "ISTA-DASLab"}
 # the other files the setup offers, as shown after the model's name
 OTHERS = {("qwen", key): f"{QWEN4_MAKERS.get(key, 'unsloth')} {quant}" for key, quant in QWEN4_QUANTS.items()}
+OTHERS[("gemma4", "UD-Q4_K_XL")] = "unsloth UD-Q4_K_XL"   # (Gemma-4-26B-A4B: unsloth's GGUF, the one the setup offers)
 
 
 # The windows the Qwen4 drafters' tokens are verified in (the engine's --spec: 1 + the drafts a round).  DFlash 2 drafts a
@@ -225,9 +230,12 @@ def resolve(name: str, downloads=()) -> tuple | None:
 
 
 def family_of(cfg: dict) -> str:
-    """"ik2" for an Inkling 2 config (mantissa-ik2), else "qwen" (the `mantissa` engine's Qwen path)."""
+    """"ik2" for an Inkling 2 config (mantissa-ik2), "gemma4" for a Gemma 4 one (mantissa-gemma4), else "qwen" (the
+    `mantissa` engine's Qwen path)."""
     inst = cfg.get("installer") or {}
     exe = Path(str(cfg.get("exe", ""))).name
+    if inst.get("family") == "gemma4" or exe.startswith("mantissa-gemma4"):
+        return "gemma4"
     if inst.get("family") == "ik2" or exe.startswith("mantissa-ik2"):   # (Inkling 2: run by hand so far, no setup)
         return "ik2"
     return "qwen"
