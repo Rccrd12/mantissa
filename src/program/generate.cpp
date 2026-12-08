@@ -446,7 +446,7 @@ void usage() {
                  "                       instead of the MTP; its head scores --mtp DIR's draft_vocab.bin (--dflash2-vocab\n"
                  "                       FILE).  The window is the cost-aware one, at most --spec rows (--dflash2-t N fixes it)\n"
                  "  --draft-switch       with --mtp and --dflash2: keep both drafters and let each round draft\n"
-                 "                       with the one that pays on this text (the MTP's windows: --mtp-max-t)\n"
+                 "                       with the one that pays on this text (the MTP's windows: --mtp-max-t, default 3)\n"
                  "  --draft-log FILE     one line per decode window: W pos T accepted lookup | drafts | target tokens |\n"
                  "                       the drafter's chances (the CLI's decode)\n"
                  "  --dflash2-weights q8|bf16  the drafter's projections rounded to Q8_0 (default) or in the checkpoint's\n"
@@ -1596,6 +1596,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    // --draft-switch: DFlash 2's windows go up to --spec, the MTP's are its own - 3 rows (2 drafts) unless
+    // --mtp-max-t says (the MTP drafter of Qwen's updated MTP layer, the only one the setup switches with)
+    if (o.draft_switch && o.mtp_max_t == 0) o.mtp_max_t = 3;
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.

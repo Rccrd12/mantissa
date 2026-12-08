@@ -34,15 +34,26 @@ writes it with the new layer's drafter). Measured the same way against windows o
 chat 79.2 against 75.1, prose 79.8 against 79.3, structured output 98.9 both: code keeps the 2 drafts' gain, chat and
 prose are back at 1 draft's speed or above.
 
-DFlash 2 still writes structured output much faster (7.4 tokens a round): it stays one switch away, under Drafting on
-the Models page. `--mtp-max-t 2` drafts 1 token a round again.
+DFlash 2 still writes structured output much faster (7.4 tokens a round). `--mtp-max-t 2` drafts 1 token a round
+again.
 
-**Drafting Auto: the MTP and DFlash 2 take turns by the text** (the engine's `--draft-switch`), offered on the Models
-page where both drafters are on the PC. Both stay loaded and follow every committed token; each round drafts with the
-one that has been committing more tokens a millisecond lately, the other tried for 3 rounds every 48 (and DFlash 2 at
-once after 4 rounds where every MTP draft held, the sign of predictable text). In a simulation at the laptop's measured
-speeds prose and code stay on the MTP, JSON goes to DFlash 2 within its first rounds, each within 5% of its faster
-drafter, and the trials cost 0.3% on prose. Not the default until it is measured on the laptop.
+**Drafting Auto: the MTP and DFlash 2 take turns by the text, by default where both are on the PC** (the engine's
+`--draft-switch`; Drafting on the Models page offers Auto, DFlash 2, MTP and off). Both drafters stay loaded and follow
+every committed token. The other drafter is tried for a few rounds now and then, and DFlash 2 at once when the MTP's
+drafts all hold several rounds running (predictable text); the drafter changes only when a trial shows a clear lead.
+On the 8 GB laptop (GSQ-RCO IQ3_XXS, tok/s, 2 runs each, interleaved):
+
+| | new MTP | Auto | DFlash 2 |
+|---|---|---|---|
+| code | 79.3 | **81.1** | 68.4 |
+| chat | **77.4** | 73.3 | 60.8 |
+| basalt-bench conversation | 78.6 | 75.5 | **81.0** |
+| basalt-bench prose | 72.7 | **79.4** | 70.7 |
+| basalt-bench structured output (JSON) | 103.3 | 147.8 | **158.2** |
+
+On JSON it switches once and drafts 94% of its rounds with DFlash 2. The two drafters together take ~0.47 GB more VRAM
+(on 8 GB, 2190 experts in the GPU's cache instead of 2590): most of what Auto loses on chat. The setup's measurement
+still compares it with the MTP drafter on this PC and keeps the MTP drafter if that is 5% faster.
 
 **Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
 windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.

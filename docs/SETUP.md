@@ -33,9 +33,10 @@ takes 20-40 minutes plus the download:
 7. **pictures**: compiles the image encoder (10-20 minutes, once) and fetches the vision tower (0.9 GB, shown and
    asked first); `--no-vision` skips it;
 8. **Qwen4-35B-A3B's DFlash 2 drafter** (RadixArk/Qwen4-35B-A3B-Dflash2, 0.8 GB, shown and asked first, sha256-checked):
-   it drafts up to 8 tokens at once in place of the MTP drafter, on one GPU; `--no-dflash2` skips it. Since 2.0.1 the
-   MTP drafter built from Qwen's updated layer drafts by default (faster on code, chat and prose on the 8 GB laptop) and
-   DFlash 2 stays one switch away under Drafting on the Models page (much faster on structured output such as JSON);
+   it drafts up to 8 tokens at once, on one GPU; `--no-dflash2` skips it. Since 2.0.1 it takes turns with the MTP drafter
+   built from Qwen's updated layer (Drafting Auto, `--draft-switch`): the MTP drafter on code, chat and prose, DFlash 2
+   on structured output such as JSON, chosen by the text as it is written. Drafting on the Models page also offers
+   either one alone;
 9. writes `mantissa-<model>.json` and `run-mantissa-<model>.sh`, offers to measure whether the drafter makes answers faster
    on this PC (10-40 minutes; `--drafting on|off` chooses without measuring), and starts the dashboard.
 
