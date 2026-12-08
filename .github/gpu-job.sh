@@ -35,8 +35,12 @@ ENG=$B/mantissa-gemma4
 if nvcc $NF --use_fast_math -c src/kernels/cuda/native_mmvq.cu -o "$B/mmvq.o" > "$OUT/engine-build.log" 2>&1 &&
    nvcc $NF -c src/kernels/cuda/iq_kernels.cu -o "$B/iq.o" >> "$OUT/engine-build.log" 2>&1 &&
    nvcc $NF -c src/kernels/cuda/pdl.cu -o "$B/pdl.o" >> "$OUT/engine-build.log" 2>&1 &&
-   nvcc $NF src/gemma4/gemma4_main.cu "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" >> "$OUT/engine-build.log" 2>&1; then
+   g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude -c src/gemma4/gemma4_cpu.cpp -o "$B/g4cpu.o" >> "$OUT/engine-build.log" 2>&1 &&
+   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
   say "- mantissa-gemma4 built"
+  g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude tests/gemma4_cpu_test.cpp src/gemma4/gemma4_cpu.cpp -o "$B/g4cputest" -lpthread &&
+    say "- the CPU lane's kernels: $("$B/g4cputest" | tail -1)"
+  say "- CPU: $(nproc) threads, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
 else
   say "- mantissa-gemma4 build FAILED"; tail -20 "$OUT/engine-build.log" | sed 's/^/    /' | tee -a "$S"; ENG=
 fi
@@ -154,7 +158,13 @@ if [ -n "$ENG" ]; then
   say "generation: exit $?"
   grep -E '^prompt|^generated' "$R/gen.txt" | cut -c1-400 >> "$S"
   timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 48 --max-context 1024 --profile > "$R/profile.txt" 2>&1
-  grep -E '^prompt|^profile|host to GPU' "$R/profile.txt" >> "$S"
+  grep -E '^prompt|^profile|host to GPU|CPU lane' "$R/profile.txt" >> "$S"
+  # the CPU lane: off, then with 8, 16 and 32 threads (128 tokens each)
+  for th in 0 8 16 32; do
+    timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 --cpu-threads $th > "$R/lane$th.txt" 2>&1
+    say "CPU lane, $th threads: exit $? $(grep -E '^prompt' "$R/lane$th.txt")"
+    grep '^generated' "$R/lane$th.txt" | cut -c1-120 >> "$S"
+  done
   # a long prompt (the question 27 times, ~1000 tokens): prefill in passes of 64 and 256
   "$PY" -c "import sys; t=open(sys.argv[1]).read().split(); print(' '.join(t[:1] + t[1:] * 27))" "$R/prompt.ids" > "$R/long.ids"
   for ch in 64 256; do

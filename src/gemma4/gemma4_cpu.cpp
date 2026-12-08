@@ -1,0 +1,377 @@
+// src/gemma4/gemma4_cpu.cpp - see gemma4_cpu.hpp.  Built with AVX2, FMA and F16C (CMake sets them on this file only;
+// main checks available() before using the lane).
+#include "gemma4_cpu.hpp"
+
+#include "strata/artifact/dequant.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
+namespace g4cpu {
+
+bool available() {
+#if !defined(__AVX2__)
+    return false;
+#elif defined(_MSC_VER)
+    int r[4];
+    __cpuidex(r, 1, 0);
+    const bool fma = (r[2] >> 12) & 1, f16c = (r[2] >> 29) & 1, osx = (r[2] >> 27) & 1;
+    __cpuidex(r, 7, 0);
+    const bool avx2 = (r[1] >> 5) & 1;
+    return fma && f16c && osx && avx2;
+#else
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#endif
+}
+
+void quantize(const float* x, int n, Q8& o) {
+    const int nb = n / 32;
+    o.n = n;
+    o.x = x;
+    o.q.resize((size_t) n);
+    o.d.resize(nb);
+    o.sum.resize(nb);
+    for (int b = 0; b < nb; ++b) {
+        const float* v = x + b * 32;
+        float amax = 0.0f, s = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            amax = std::max(amax, std::fabs(v[i]));
+            s += v[i];
+        }
+        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        for (int i = 0; i < 32; ++i) o.q[(size_t) b * 32 + i] = (int8_t) std::lrintf(v[i] * id);
+        o.d[b] = d;
+        o.sum[b] = s;
+    }
+    // the K types' view: one scale a 256 (llama.cpp's Q8_K), and each 32's sum of the int8 values
+    const int nk = n / 256;
+    o.qk.resize(nk ? (size_t) n : 0);
+    o.dk.resize(nk);
+    o.bsum.resize((size_t) nk * 8);
+    for (int b = 0; b < nk; ++b) {
+        const float* v = x + b * 256;
+        float amax = 0.0f;
+        for (int i = 0; i < 256; ++i) amax = std::max(amax, std::fabs(v[i]));
+        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        for (int j = 0; j < 8; ++j) {
+            int sj = 0;
+            for (int i = 0; i < 32; ++i) {
+                const int q = (int) std::lrintf(v[j * 32 + i] * id);
+                o.qk[(size_t) b * 256 + j * 32 + i] = (int8_t) q;
+                sj += q;
+            }
+            o.bsum[(size_t) b * 8 + j] = sj;
+        }
+        o.dk[b] = d;
+    }
+}
+
+bool fast(int type) {
+#if defined(__AVX2__)
+    return type == 2 || type == 3 || type == 6 || type == 7 || type == 8 || type == 12;
+#else
+    (void) type;
+    return false;
+#endif
+}
+
+// ---- the dequantizer path (any type strata can dequantize), and the scalar reference
+static int block_of(int type, int& bytes) {
+    int e = 0;
+    switch (type) {
+    case 0: e = 1; bytes = 4; break;
+    case 1: case 30: e = 1; bytes = 2; break;
+    case 2: e = 32; bytes = 18; break;
+    case 3: e = 32; bytes = 20; break;
+    case 6: e = 32; bytes = 22; break;
+    case 7: e = 32; bytes = 24; break;
+    case 8: e = 32; bytes = 34; break;
+    case 20: e = 32; bytes = 18; break;
+    case 11: e = 256; bytes = 110; break;
+    case 12: e = 256; bytes = 144; break;
+    case 13: e = 256; bytes = 176; break;
+    case 14: e = 256; bytes = 210; break;
+    case 23: e = 256; bytes = 136; break;
+    default: return 0;
+    }
+    return e;
+}
+
+static bool dequant_block(int type, const uint8_t* p, float* out, int e) {
+    using namespace strata;
+    switch (type) {
+    case 0: dequantize_f32(p, out, e); return true;
+    case 1: dequantize_f16(p, out, e); return true;
+    case 30: dequantize_bf16(p, out, e); return true;
+    case 2: dequantize_q4_0(p, out); return true;
+    case 6: dequantize_q5_0(p, out); return true;
+    case 8: dequantize_q8_0(p, out); return true;
+    case 20: dequantize_iq4_nl(p, out); return true;
+    case 11: dequantize_q3_K(p, out); return true;
+    case 12: dequantize_q4_K(p, out); return true;
+    case 13: dequantize_q5_K(p, out); return true;
+    case 14: dequantize_q6_K(p, out); return true;
+    case 23: dequantize_iq4_xs(p, out); return true;
+    case 3:
+    case 7: {
+        const float d = fp16_to_fp32(read_u16(p)), m = fp16_to_fp32(read_u16(p + 2));
+        uint32_t qh = 0;
+        if (type == 7) std::memcpy(&qh, p + 4, 4);
+        const uint8_t* qs = p + (type == 3 ? 4 : 8);
+        for (int j = 0; j < 16; ++j) {
+            int a = qs[j] & 0xF, c = qs[j] >> 4;
+            if (type == 7) { a |= ((qh >> j) & 1) << 4; c |= ((qh >> (j + 16)) & 1) << 4; }
+            out[j] = d * a + m;
+            out[j + 16] = d * c + m;
+        }
+        return true;
+    }
+    default: return false;
+    }
+}
+
+bool dequant_row(int type, const uint8_t* row, int n, float* out) {
+    int bb = 0;
+    const int be = block_of(type, bb);
+    if (be == 0) return false;
+    if (be == 1) return dequant_block(type, row, out, n);
+    for (int b = 0; b < n / be; ++b) dequant_block(type, row + (size_t) b * bb, out + (size_t) b * be, be);
+    return true;
+}
+
+bool rows_scalar(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out) {
+    int bb = 0;
+    const int be = block_of(type, bb);
+    if (be == 0) return false;
+    const int n = x.n;
+    std::vector<float> w((size_t) std::max(be, 256));
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = W + (size_t) r * row_bytes;
+        double s = 0.0;
+        if (be == 1) {
+            std::vector<float> all((size_t) n);
+            dequant_block(type, row, all.data(), n);
+            for (int i = 0; i < n; ++i) s += (double) all[i] * x.x[i];
+        } else {
+            for (int b = 0; b < n / be; ++b) {
+                dequant_block(type, row + (size_t) b * bb, w.data(), be);
+                for (int i = 0; i < be; ++i) s += (double) w[i] * x.x[(size_t) b * be + i];
+            }
+        }
+        out[r - r0] = (float) s;
+    }
+    return true;
+}
+
+#if defined(__AVX2__)
+static inline float hsum(__m256 v) {
+    __m128 a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    a = _mm_add_ps(a, _mm_movehl_ps(a, a));
+    a = _mm_add_ss(a, _mm_movehdup_ps(a));
+    return _mm_cvtss_f32(a);
+}
+static inline float h2f(const uint8_t* p) {
+    uint16_t u;
+    std::memcpy(&u, p, 2);
+    return _cvtsh_ss(u);
+}
+// 16 bytes of nibbles: the low nibbles (elements 0..15) then the high ones (16..31)
+static inline __m256i nibbles32(const uint8_t* p) {
+    const __m128i t = _mm_loadu_si128((const __m128i*) p);
+    const __m256i b = _mm256_set_m128i(_mm_srli_epi16(t, 4), t);
+    return _mm256_and_si256(b, _mm256_set1_epi8(0x0F));
+}
+// 32 bits to 32 bytes, 0xFF where the bit is set (bit j -> byte j)
+static inline __m256i bits32(const uint8_t* p) {
+    uint32_t x32;
+    std::memcpy(&x32, p, 4);
+    const __m256i shuf = _mm256_set_epi64x(0x0303030303030303LL, 0x0202020202020202LL, 0x0101010101010101LL, 0);
+    __m256i b = _mm256_shuffle_epi8(_mm256_set1_epi32((int) x32), shuf);
+    b = _mm256_or_si256(b, _mm256_set1_epi64x(0x7fbfdfeff7fbfdfeLL));
+    return _mm256_cmpeq_epi8(b, _mm256_set1_epi64x(-1));
+}
+// sum over 32 of unsigned codes (0..127) times signed int8, as 8 int32 lanes
+static inline __m256i dot_u8s8(__m256i u, __m256i s) {
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1));
+}
+
+// one row of a 32-element-block type: sum_b dot(codes_b, q_b) * d_b * d8_b + offset terms
+template <int TYPE>
+static float row32(const uint8_t* row, const Q8& x) {
+    constexpr int BB = TYPE == 2 ? 18 : TYPE == 3 ? 20 : TYPE == 6 ? 22 : TYPE == 7 ? 24 : 34;
+    const int nb = x.n / 32;
+    __m256 acc = _mm256_setzero_ps();
+    float off = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = row + (size_t) b * BB;
+        const __m256i q8 = _mm256_loadu_si256((const __m256i*) (x.q.data() + (size_t) b * 32));
+        const float d8 = x.d[b];
+        float d;
+        __m256i dot;
+        if (TYPE == 8) {   // signed weights: |w| . sign(q8, w)
+            d = h2f(p);
+            const __m256i w = _mm256_loadu_si256((const __m256i*) (p + 2));
+            dot = dot_u8s8(_mm256_sign_epi8(w, w), _mm256_sign_epi8(q8, w));
+        } else {
+            d = h2f(p);
+            __m256i c;
+            if (TYPE == 2 || TYPE == 3) c = nibbles32(p + (TYPE == 2 ? 2 : 4));
+            else {
+                c = nibbles32(p + (TYPE == 6 ? 6 : 8));
+                c = _mm256_or_si256(c, _mm256_and_si256(bits32(p + (TYPE == 6 ? 2 : 4)), _mm256_set1_epi8(0x10)));
+            }
+            dot = dot_u8s8(c, q8);
+            // the codes' offset: Q4_0 -8, Q5_0 -16 (times the quantized block's sum, as the integer part sees it); Q4_1 /
+            // Q5_1 + m times the block's sum
+            if (TYPE == 2 || TYPE == 6) {
+                int qs = 0;
+                for (int i = 0; i < 32; ++i) qs += x.q[(size_t) b * 32 + i];
+                off -= (TYPE == 2 ? 8.0f : 16.0f) * d * d8 * (float) qs;
+            } else {
+                off += h2f(p + 2) * x.sum[b];
+            }
+        }
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d * d8), _mm256_cvtepi32_ps(dot), acc);
+    }
+    return hsum(acc) + off;
+}
+
+// Q4_K: 256-element super-blocks of 8 sub-blocks of 32, each d * sc_j * code - dmin * m_j; x in Q8_K (one scale a
+// super-block), so a super-block's 8 sub-block dots, times their 6-bit scales, add up as integers
+static float row_q4k(const uint8_t* row, const Q8& x) {
+    const int nsb = x.n / 256;
+    __m256 acc = _mm256_setzero_ps();
+    float off = 0.0f;
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = row + (size_t) sb * 144;
+        const float d = h2f(p), dmin = h2f(p + 2);
+        const uint8_t* scales = p + 4;
+        const uint8_t* qs = p + 16;
+        const int8_t* q8 = x.qk.data() + (size_t) sb * 256;
+        uint8_t sc[8], mn[8];
+        for (int j = 0; j < 8; ++j) strata::get_scale_min_k4(j, scales, sc[j], mn[j]);
+        __m256i ai = _mm256_setzero_si256();
+        for (int c = 0; c < 4; ++c) {   // 64 elements: sub-blocks 2c (low nibbles) and 2c + 1 (high)
+            const __m256i v = _mm256_loadu_si256((const __m256i*) (qs + 32 * c));
+            const __m256i lo = _mm256_and_si256(v, m4), hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m4);
+            const __m256i pl = _mm256_maddubs_epi16(lo, _mm256_loadu_si256((const __m256i*) (q8 + 64 * c)));
+            const __m256i ph = _mm256_maddubs_epi16(hi, _mm256_loadu_si256((const __m256i*) (q8 + 64 * c + 32)));
+            ai = _mm256_add_epi32(ai, _mm256_madd_epi16(pl, _mm256_set1_epi16(sc[2 * c])));
+            ai = _mm256_add_epi32(ai, _mm256_madd_epi16(ph, _mm256_set1_epi16(sc[2 * c + 1])));
+        }
+        const float dk = x.dk[sb];
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d * dk), _mm256_cvtepi32_ps(ai), acc);
+        int ms = 0;
+        for (int j = 0; j < 8; ++j) ms += mn[j] * x.bsum[(size_t) sb * 8 + j];
+        off -= dmin * dk * (float) ms;
+    }
+    return hsum(acc) + off;
+}
+#endif
+
+bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out) {
+#if defined(__AVX2__)
+    float (*f)(const uint8_t*, const Q8&) = nullptr;
+    switch (type) {
+    case 2: f = row32<2>; break;
+    case 3: f = row32<3>; break;
+    case 6: f = row32<6>; break;
+    case 7: f = row32<7>; break;
+    case 8: f = row32<8>; break;
+    case 12: f = row_q4k; break;
+    default: break;
+    }
+    if (f) {
+        for (int r = r0; r < r1; ++r) out[r - r0] = f(W + (size_t) r * row_bytes, x);
+        return true;
+    }
+#endif
+    return rows_scalar(type, W, row_bytes, r0, r1, x, out);
+}
+
+// ---- the pool
+// the next item of batch g, or -1 (that batch is over: all its items taken, or a newer one started) - a compare and
+// swap, so a worker late from an older batch never takes, and loses, an item of this one
+int Pool::take(unsigned g, int n) {
+    uint64_t v = next_.load(std::memory_order_acquire);
+    for (;;) {
+        if ((unsigned) (v >> 32) != g || (int) (uint32_t) v >= n) return -1;
+        if (next_.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) return (int) (uint32_t) v;
+    }
+}
+Pool::Pool(int threads) {
+    for (int i = 1; i < threads; ++i) th_.emplace_back([this] { work(); });
+}
+Pool::~Pool() {
+    {
+        std::lock_guard<std::mutex> l(m_);
+        stop_ = true;
+        gen_.fetch_add(1);
+        next_.store((uint64_t) gen_.load() << 32);
+    }
+    cv_.notify_all();
+    for (auto& t : th_) t.join();
+}
+void Pool::work() {
+    unsigned seen = 0;
+    for (;;) {
+        // spin a little for the next batch (they come every few tens of microseconds while decoding), then sleep
+        int spins = 0;
+        while (gen_.load(std::memory_order_acquire) == seen && spins < 20000) {
+#if defined(__AVX2__)
+            _mm_pause();
+#endif
+            ++spins;
+        }
+        if (gen_.load(std::memory_order_acquire) == seen) {
+            std::unique_lock<std::mutex> l(m_);
+            sleeping_.fetch_add(1);
+            cv_.wait(l, [&] { return gen_.load() != seen; });
+            sleeping_.fetch_sub(1);
+        }
+        seen = gen_.load(std::memory_order_acquire);
+        if (stop_) return;
+        const std::function<void(int)>* f = f_;
+        const int n = n_;
+        // items carry the batch's number: a worker late from the last batch takes nothing from this one
+        for (int i; (i = take(seen, n)) >= 0;) {
+            (*f)(i);
+            done_.fetch_add(1, std::memory_order_release);
+        }
+    }
+}
+void Pool::run(int n, const std::function<void(int)>& f) {
+    if (n <= 0) return;
+    unsigned g;
+    {
+        std::lock_guard<std::mutex> l(m_);
+        f_ = &f;
+        n_ = n;
+        done_.store(0);
+        g = gen_.load() + 1;
+        next_.store((uint64_t) g << 32);
+        gen_.store(g, std::memory_order_release);
+    }
+    if (sleeping_.load()) cv_.notify_all();
+    for (int i; (i = take(g, n)) >= 0;) {
+        f(i);
+        done_.fetch_add(1, std::memory_order_release);
+    }
+    while (done_.load(std::memory_order_acquire) < n) {
+#if defined(__AVX2__)
+        _mm_pause();
+#endif
+    }
+}
+
+}  // namespace g4cpu
