@@ -58,6 +58,20 @@ still compares it with the MTP drafter on this PC and keeps the MTP drafter if t
 **Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
 windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
 
+**A loaded model no longer makes the PC stutter.** On the 32 GB laptop, with the model only loaded, the PC
+stuttered, typing most of all. The experts' RAM tier (11.3 GiB for GSQ-RCO IQ3_XXS) is locked and was all registered
+with CUDA, so nothing of it could be given back: 14.7 GB were free before the load and 3.3 GB after, and Windows wrote
+the user's programs out to the SSD (up to 61,000 pages a second) and read them back, three to four times as often as
+without the model, whenever they were used again. Under Windows the experts now give RAM back when the PC needs it:
+all of them are loaded as before, and when the free RAM falls under 4 GB (10% of the RAM on a larger PC) the ones the
+GPU already holds, then the least used, give their pages back and are read from the model file if they are needed;
+when the RAM is free again they come back. It is watched between requests too, every 250 ms, not only while an
+answer is written. So that part of the tier can go, CUDA registers 20% of the RAM instead of 40% (the CPU reads the
+rest as fast). `MANTISSA_SPILL=0` keeps everything locked, `MANTISSA_SPILL_LOW_GB` sets the floor. The window also
+stops reading the GPU through NVML once a second for numbers only the Monitor, the Models page and Settings show: the
+chat page and a hidden window leave it alone (the measurement found no system hitch from those readings, but they
+were work for nothing).
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and
@@ -143,14 +157,6 @@ and says so (`INFO logit_bias=1`).
 still being read) now stops the answer: it ran on for nobody. An answer taken back up after a reload keeps the text
 written so far until the rest arrives (it was blanked, and lost when the answer had expired). A connection that goes
 dead without an error is noticed within 45 seconds and reconnected, and an unreachable Mantissa says so in plain words.
-
-**A loaded model no longer makes the PC stutter.** With the window open, Mantissa read the GPU's numbers through NVML
-once a second, every one of them (the load, the memory, the temperature, the power, the PCIe link and its throughput,
-which samples the bus for 20 ms, twice, and the processes on the card), even on the chat and with the window hidden,
-for numbers only the Monitor shows. Each reading is a call into the driver, and on an RTX 30 or newer into the GPU's
-own processor: once a second, the desktop stuttered, the keyboard most of all, with the model only loaded. The GPU
-is now read only while a page shows its numbers (the Monitor, the Models page, Settings) or an answer is written;
-the chat page and a hidden window leave it alone, and the last readings stand until somebody looks.
 
 **Drafting.** The speed calibration measures three answers of 256 tokens with each drafter (two in code) and keeps
 DFlash 2 unless the MTP drafter is at least 5% faster, and the window says what it chose with both speeds. When it

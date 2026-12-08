@@ -22,6 +22,7 @@
 #include <fstream>
 #include <filesystem>
 #include <sstream>
+#include <tuple>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1582,6 +1583,28 @@ int drive_reads_at_once(int dfd, uint64_t file_bytes, uint64_t piece, std::strin
 #endif
 }  // namespace
 
+bool arena_spill_wanted() {
+    const char* v = std::getenv("MANTISSA_SPILL");
+    if (v != nullptr && *v != '\0') return std::atoi(v) != 0;
+#if defined(_WIN32)
+    return true;    // the PC stuttered with the whole arena locked and the RAM short (3.3 GB free on the 32 GB laptop)
+#else
+    return false;   // (Linux: not measured)
+#endif
+}
+
+uint64_t arena_pin_request(uint64_t requested) {
+    // the spill can give back only the experts CUDA did not register: with all of them registered it could give back
+    // none, so a single GPU under Windows registers 20% of the RAM (6.3 GB of 32) instead of 40% when it is on - the CPU
+    // reads the others as fast (MANTISSA_PIN_LIMIT_GB still decides, in host_pin_limit)
+    if (requested == 0 && arena_spill_wanted()) {
+#if defined(_WIN32)
+        requested = total_memory_bytes() / 100 * 20;
+#endif
+    }
+    return host_pin_limit(requested);
+}
+
 uint64_t host_pin_limit(uint64_t requested) {
     uint64_t cap = requested;
 #if defined(_WIN32)
@@ -2479,8 +2502,7 @@ bool ArenaExpertSource::interior(int64_t idx, uint64_t& a0, uint64_t& a1) const 
 
 bool ArenaExpertSource::enable_spill(int64_t per_layer, std::string& why) {
     why.clear();
-    // (off by default until measured on the 32 GB laptop: MANTISSA_SPILL=1 turns it on)
-    if (const char* v = std::getenv("MANTISSA_SPILL"); v == nullptr || std::atoi(v) == 0) return false;
+    if (!arena_spill_wanted()) return false;
     if (arena_ == nullptr || base_ == nullptr || n_expert_ <= 0) { why = "no arena"; return false; }
     if (spill_on_) return true;
     const PinnedArena* a = (const PinnedArena*) arena_;
@@ -2498,7 +2520,8 @@ bool ArenaExpertSource::enable_spill(int64_t per_layer, std::string& why) {
     lock_back_ = a->locked_bytes > 0;
     per_layer_ = per_layer;
     const uint64_t total = total_memory_bytes();
-    spill_low_ = std::max<uint64_t>(2 * kGiB, total / 100 * 6);
+    // the floor: under it Windows starts paging the user's programs out (the 32 GB laptop stuttered at 3.3 GB free)
+    spill_low_ = std::max<uint64_t>(4 * kGiB, total / 100 * 10);
     if (const char* v = std::getenv("MANTISSA_SPILL_LOW_GB")) {
         const double gb = std::atof(v);
         if (gb >= 0.0) spill_low_ = (uint64_t) (gb * (double) kGiB);
@@ -2627,12 +2650,14 @@ void ArenaExpertSource::spill_to(uint64_t want_free, uint64_t avail) {
         spill_any_ = true;
         std::fprintf(stderr, "mantissa: %s\n", g->note().c_str());
     }
-    // the least used first; the experts CUDA registered stay (the GPU reads them over PCIe)
-    std::vector<std::pair<uint32_t, int32_t>> cand;
+    // the experts the GPU's cache holds first (their RAM copy is read only if the cache lets them go), then the least
+    // used; the experts CUDA registered stay (the GPU reads them over PCIe)
+    std::vector<std::tuple<int, uint32_t, int32_t>> cand;
     cand.reserve((size_t) blobs_);
     for (int64_t i = 0; i < blobs_; ++i) {
         if (state_[(size_t) i].load(std::memory_order_acquire) != 0 || pinned(i / n_expert_, i % n_expert_)) continue;
-        cand.emplace_back(uses_[(size_t) i].load(std::memory_order_relaxed), (int32_t) i);
+        const int on_gpu = gpu_res_ != nullptr && gpu_res_[i] >= 0;
+        cand.emplace_back(on_gpu ? 0 : 1, uses_[(size_t) i].load(std::memory_order_relaxed), (int32_t) i);
     }
     std::sort(cand.begin(), cand.end());
     const uint64_t need = want_free > avail ? want_free - avail : 0;
@@ -2645,11 +2670,12 @@ void ArenaExpertSource::spill_to(uint64_t want_free, uint64_t avail) {
         std::lock_guard<std::mutex> lk(spill_mu_);
         for (const auto& c : cand) {
             if (freed >= need) break;
+            const int32_t idx = std::get<2>(c);
             uint64_t a0 = 0, a1 = 0;
-            if (!interior(c.second, a0, a1)) continue;
-            state_[(size_t) c.second].store(1, std::memory_order_release);
+            if (!interior(idx, a0, a1)) continue;
+            state_[(size_t) idx].store(1, std::memory_order_release);
             if (!strata::platform::release_pages((uint8_t*) base_ + a0, a1 - a0)) {
-                state_[(size_t) c.second].store(0, std::memory_order_release);
+                state_[(size_t) idx].store(0, std::memory_order_release);
                 break;
             }
             freed += a1 - a0;

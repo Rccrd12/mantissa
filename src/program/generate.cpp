@@ -2415,8 +2415,9 @@ int main(int argc, char** argv) {
         // allocation - measured on the 5080 + 3090 rig: cudaMemGetInfo and the next cudaMalloc fail)
         // (one GPU under Windows: 40% of the RAM - host_pin_limit; the whole 18 GiB of Qwen4's experts registered
         //  left the native head no VRAM to upload into on a 32 GB laptop)
+        //  - and with the spill on, 20%: arena_pin_request)
         const uint64_t pin_limit =
-            strata::core::host_pin_limit((o.expert_cache_remote[0] > 0 || multi_gpu) ? (8ull << 30) : 0);
+            strata::core::arena_pin_request((o.expert_cache_remote[0] > 0 || multi_gpu) ? (8ull << 30) : 0);
         if (!arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, err, pin_limit)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
@@ -4311,6 +4312,15 @@ int main(int argc, char** argv) {
         }).detach();
         auto next_line = [&](std::string& out) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
+            // between requests the arena still watches the free RAM (its spill): the model only loaded is when the
+            // user's other programs are used, and a RAM the arena leaves short makes Windows page them out (the PC
+            // stutters).  No request runs here, so no expert pointer is out.
+            while (srcp == &arena_src && arena_src.spill_armed() && !in_eof && in_lines.empty()) {
+                if (in_cv.wait_for(lk, std::chrono::milliseconds(250), [&] { return !in_lines.empty() || in_eof; })) break;
+                lk.unlock();
+                arena_src.maintain();
+                lk.lock();
+            }
             in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
             if (in_lines.empty()) return false;
             out = std::move(in_lines.front());
