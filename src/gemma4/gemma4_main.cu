@@ -443,6 +443,10 @@ struct Engine {
         prof_t = t;
     }
     std::string dump_dir;
+    // --trace: the experts each token picked, a record per pass: int32 pos0, int32 T, then [layer][T][n_used] uint8
+    // (tools/gemma4/cache_sim.py replays it under other cache policies)
+    FILE* trace = nullptr;
+    std::vector<uint8_t> trace_buf;
     std::vector<std::vector<float>> dump_out;   // per layer, [T][n_embd]
     std::vector<float> dump_logits;
 
@@ -918,6 +922,7 @@ struct Engine {
             CK(cudaMemcpyAsync(h_rl, rl, (size_t) T * c.n_expert * 4, cudaMemcpyDeviceToHost, s));
             if (lane) CK(cudaMemcpyAsync(h_z, z, (size_t) T * E * 4, cudaMemcpyDeviceToHost, s));
             CK(cudaStreamSynchronize(s));
+            if (trace && li == 0) trace_buf.assign((size_t) c.n_layers * T * c.n_used, 0);
             for (auto& u : users) u.clear();
             std::vector<int> idx(c.n_expert);
             for (int t = 0; t < T; ++t) {
@@ -929,6 +934,14 @@ struct Engine {
                 for (int j = 0; j < c.n_used; ++j) sum += (pr[j] = std::exp((double) r[idx[j]] - (double) r[idx[0]]));
                 for (int j = 0; j < c.n_used; ++j)
                     users[idx[j]].push_back({t, (float) (pr[j] / sum * l.down_scale[idx[j]])});
+                if (trace)
+                    for (int j = 0; j < c.n_used; ++j) trace_buf[((size_t) li * T + t) * c.n_used + j] = (uint8_t) idx[j];
+            }
+            if (trace && li == c.n_layers - 1) {
+                const int32_t hdr[2] = {pos0, T};
+                std::fwrite(hdr, 4, 2, trace);
+                std::fwrite(trace_buf.data(), 1, trace_buf.size(), trace);
+                std::fflush(trace);
             }
             // the experts' token lists, in expert order (ref/gemma4.py sums the experts in that order), to the device
             std::vector<int> off(c.n_expert + 1, 0);
@@ -1035,7 +1048,7 @@ static std::vector<int> parse_ids(const std::string& s0) {
 }
 
 int main(int argc, char** argv) {
-    std::string model, tokens, dump;
+    std::string model, tokens, dump, trace;
     int gen = 0, max_ctx = 4096, chunk = 64, cpu_threads = -1, cpu_max_t = 4, admit_n = 2;
     double cache_gb = -1;
     bool serve = false, profile = false;
@@ -1050,6 +1063,7 @@ int main(int argc, char** argv) {
         else if (a == "--tokens") tokens = next();
         else if (a == "--gen") gen = std::atoi(next().c_str());
         else if (a == "--dump") dump = next();
+        else if (a == "--trace") trace = next();
         else if (a == "--cache-gb") cache_gb = std::atof(next().c_str());
         else if (a == "--max-context") max_ctx = std::atoi(next().c_str());
         else if (a == "--serve") serve = true;
@@ -1079,12 +1093,12 @@ int main(int argc, char** argv) {
     if (eos.empty()) {
         const strata::MetaValue* v = e.g->get("tokenizer.ggml.eos_token_id");
         if (v && v->is_num()) eos.push_back((int) v->num());
-        // the end of a turn, by name (Gemma 3's <end_of_turn>, Gemma 4's <turn|>)
+        // the end of a turn, by name (Gemma 3's <end_of_turn>, Gemma 4's <turn|>); <|tool_response>: a tool call ends there (llama.cpp stops on it too)
         strata::MetaValue toks;
         if (e.g->get_full("tokenizer.ggml.tokens", toks))
             for (size_t i = 0; i < toks.items.size(); ++i) {
                 const std::string& t = toks.items[i].s;
-                if (t == "<end_of_turn>" || t == "<turn|>" || t == "<|turn_end|>" || t == "<eos>") eos.push_back((int) i);
+                if (t == "<end_of_turn>" || t == "<turn|>" || t == "<|turn_end|>" || t == "<eos>" || t == "<|tool_response>") eos.push_back((int) i);
             }
     }
     std::fprintf(stderr, "gemma4: stop tokens");
@@ -1092,6 +1106,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "\n");
     auto is_eos = [&](int t) { return std::find(eos.begin(), eos.end(), t) != eos.end(); };
 
+    if (!trace.empty() && !(e.trace = std::fopen(trace.c_str(), "wb"))) die("cannot write " + trace);
     if (!serve) {
         if (tokens.empty()) die("--tokens or --serve");
         std::vector<int> toks = parse_ids(tokens);

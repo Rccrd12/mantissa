@@ -232,6 +232,34 @@ PYEOF
   say '```'
 fi
 
+# the experts each token picks, over longer generations of different kinds (code, Italian prose, an explanation, a
+# thinking answer), and how other cache policies would do on them (tools/gemma4/cache_sim.py)
+if want trace && [ -n "$ENG" ]; then
+  say ""
+  say "### routing traces and the cache policies"
+  say ""
+  say '```'
+  TR=$OUT/trace; mkdir -p "$TR" "$G/traces"
+  "$PY" -m pip -q install regex > /dev/null 2>&1
+  n=0
+  while IFS= read -r msg; do
+    n=$((n + 1)); th=; [ $n -eq 4 ] && th=--think
+    "$PY" tools/gemma4/prompt_ids.py "$G/$F" "$TR/p$n.ids" "$msg" $th > /dev/null || { say "prompt $n FAILED"; continue; }
+    timeout 900 "$ENG" --model "$G/$F" --tokens "@$TR/p$n.ids" --gen 512 --max-context 4096 --cpu-threads 0 \
+      --trace "$TR/p$n.trace" > "$TR/p$n.txt" 2>&1
+    say "prompt $n: exit $? $(grep -E '^prompt' "$TR/p$n.txt")"
+    cp "$TR/p$n.trace" "$G/traces/"
+  done <<'MSGS'
+Write a Python function that checks whether a string is a palindrome, ignoring case and punctuation, and explain it briefly.
+Scrivi un racconto breve, di circa quattrocento parole, su un guardiano del faro in Liguria che trova una lettera in una bottiglia.
+Explain step by step how a transformer language model turns a prompt into the next token, for an experienced programmer who has never studied machine learning.
+A farmer has 17 sheep, all but 9 run away, then he buys twice as many as he has left and sells a third of them. How many sheep does he have? Check your reasoning.
+MSGS
+  timeout 1200 "$PY" tools/gemma4/cache_sim.py "$TR"/p*.trace --slots "$(grep -o 'cache of [0-9]* slots' "$TR/p1.txt" | grep -o '[0-9]*')" \
+    --gbps "$(grep -o 'host to GPU [0-9.]*' "$TR/p1.txt" | grep -o '[0-9.]*$')" >> "$S" 2>&1
+  say '```'
+fi
+
 # 7. ref/gemma4.py on the real model over the same tokens: every layer against the engine's, and both sets of logits
 #    against llama.cpp's (which of the three is off)
 if want ref3 && [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then
