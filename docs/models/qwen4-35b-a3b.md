@@ -157,6 +157,18 @@ Mantissa decodes 3.3–4.2× faster on mixed prompts and 6.4× on code, and read
 
 Measured with UD-Q4_K_S, whose experts take 18 GiB of RAM (UD-IQ4_XS: 16.2 GiB). When the PC can't give the engine that much, it reads them from the GGUF file as needed and decodes at 21–25 tok/s, against about 51 with them all in RAM on the same PC with the user's apps open.
 
+**16 GB of RAM.** GSQ-RCO IQ3_XXS's experts take 11.3 GiB, so a 16 GB PC holds part of them. The part in RAM is a cache that follows the conversation: an expert neither the GPU nor the RAM holds is read from the SSD into the slot of its layer's least recently used one, and an expert the GPU's adaptive tier evicts takes the RAM slot of the one it brings in. With part of the experts in RAM the GPU also takes a share of the missing ones over PCIe from the first answer. Measured on the 8 GB laptop (RTX 5070 Laptop, NVMe), the RAM given to the experts capped with `MANTISSA_EXPERT_RAM_GB`, 600 tokens, DFlash 2, decode in tok/s:
+
+| Experts in RAM | Conversation (greedy) | Structured output | SSD reads, conversation | Engine's working set |
+|---|---:|---:|---:|---:|
+| 4 GiB, fixed (before) | 15–18 | 20 | 50–56 MiB a token | 6.3 GiB |
+| 4 GiB | 33–38 | 71 | 17 MiB a token | 6.3 GiB |
+| 6 GiB | 52 | 94 | 6 MiB a token | 8.3 GiB |
+| 8 GiB | 61 | 129 | 0.9 MiB a token | 10.3 GiB |
+| all (11.3 GiB, 32 GB PC) | 71 | 122 | none | |
+
+The conversation's speed moves about 15% from run to run (the drafts it accepts change with the text); the structured output writes the same tokens in every row since the PCIe share. The last row is the same laptop with 32 GB at the default temperature. A 16 GB PC with Windows and a browser open leaves the engine about 5–6 GiB for its experts: about 45–50 tok/s in a conversation. The engine chooses how much on its own (the RAM available when it starts, less what Windows keeps free); `MANTISSA_RAM_LRU=0` keeps the old fixed set and `MANTISSA_PCIE_START_ON=0` starts without the PCIe share.
+
 ## Quick start
 
 You need:
