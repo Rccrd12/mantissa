@@ -500,7 +500,8 @@ def text(rep: dict) -> str:
     say("")
     d = rep["drafter"]
     say("  Drafter        " + (f"MTP / NextN in the file ({gib(d['bytes'])})" if d else
-                               "none in the file: drafts only from the generic suffix drafter (repeated text)"))
+                               "none in this file (a model's MTP may be published as a file of its own: "
+                               "inspect that one too); without one, only the generic suffix drafter (repeated text)"))
     by = rep["bytes"]
     say(f"  Routed experts {gib(by.get('experts', 0))} ({rep['expert_avg_bytes'] / 2**20:.2f} MiB an expert, "
         f"{gib(rep['routed_bytes_a_token'])} routed a token)  types: "
