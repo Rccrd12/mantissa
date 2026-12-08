@@ -2351,7 +2351,9 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
     before = next(((c.get("installer") or {}).get("models_dir") for c in (prev, of("qwen"), of("ik2"))
                    if (c.get("installer") or {}).get("models_dir")), None)
     folder = Path(a.models_dir).expanduser().resolve() if a.models_dir else Path(before or N.own_models_dirs(ROOT)[0])
-    drafter = "the DFlash 2 drafter" if not tier["small"] and dm else "the MTP drafter"
+    # (the MTP drafter of Qwen's updated MTP layer drafts when the setup can download it: write_config_qwen)
+    drafter = "the DFlash 2 drafter" if not tier["small"] and dm and (getattr(a, "mtp_from_model", False) or
+                                                                       qwen_mtp_model() is None) else "the MTP drafter"
     got = S.UI.choices({
         "question": "How should Mantissa be set up?",
         "intro": ["All set to what fits this PC best. Change what you like, then Install."],
@@ -3056,6 +3058,13 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
+    # (2.0.1: the MTP drafter built from Qwen's updated MTP layer drafts, DFlash 2 waits in "dflash2_off" - the Models
+    #  page's Drafting switches to it.  On the 8 GB laptop, GSQ-RCO IQ3_XXS, one process, the new MTP drafter in
+    #  windows of 3 against DFlash 2: code 88.8 / 82.9 tok/s, chat 73.3 / 67.1, basalt-bench's conversation 78.0 / 74.8
+    #  and prose 79.3 / 73.3; DFlash 2 kept its lead only on structured output, 171.9 / 107.0)
+    if "--dflash2" in args[:-1] and Q.mtp_source(pack / "mtp").get("layer"):
+        cfg["dflash2_off"] = dflash2_flags(args)
+        cfg["args"] = args = without_dflash2(args)
     # (a test's MANTISSA_BALLAST_MIB lasts only as long as the setup that set it: a setup again without it gives the
     #  card its VRAM back)
     env = {k: v for k, v in (old.get("env") or {}).items() if k != N.read_as("MANTISSA_BALLAST_MIB")}
@@ -3543,6 +3552,7 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
                                  d / m["ngram"], resident, kv, tier, dflash2)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
+        dflash2 = "--dflash2" in (read_json(cfg_path).get("args") or [])[:-1]   # (the drafter the config drafts with)
         how = drafting_choice(a, "the DFlash 2 drafter" if dflash2 else "the MTP drafter", "10-40")
         if how != "measure":
             keep_drafting(cfg_path, how == "on")

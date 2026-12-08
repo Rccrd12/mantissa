@@ -398,7 +398,7 @@ class Qwen4(unittest.TestCase):
     def test_updated_mtp_layer_pinned(self):
         """2.0.1: Qwen's updated MTP layer, one Q8_0 file for every quant at a pinned commit (not a quant: its manifest
         is not named download_qwen4_35b*.json, which Lumo lists as quants); the drafter built from it drafts in windows
-        of 3, written into the config and kept when DFlash 2 gives way to it."""
+        of 3, and drafts by default: DFlash 2 waits in dflash2_off."""
         m = mantissa.qwen_mtp_model()
         self.assertEqual((m["repo"], m["revision"], m["folder"], m["layer"]),
                          ("unsloth/Qwen4-35B-A3B-GGUF", "400b9113d44de8dfb8541a690aebbeaf8f597d3b", "MTP", "2026-12-07"))
@@ -424,9 +424,12 @@ class Qwen4(unittest.TestCase):
             self.assertEqual(args[args.index("--spec") + 1], "3")
             p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536, self.d, d,
                                            None, Q4, d / "g2.gguf", None, "int8", dflash2=self.d / "df")
-        args = json.loads(p.read_text())["args"]
-        self.assertEqual(args[args.index("--spec") + 1], "8")
-        self.assertEqual(mantissa.without_dflash2(list(args))[args.index("--spec") + 1], "3")
+        cfg = json.loads(p.read_text())
+        args = cfg["args"]   # (the new MTP drafter drafts; DFlash 2 waits in dflash2_off, for the Models page)
+        self.assertEqual((args[args.index("--spec") + 1], "--dflash2" in args), ("3", False))
+        self.assertEqual(cfg["dflash2_off"], ["--dflash2", str(self.d / "df")])
+        self.assertEqual(mantissa.without_dflash2(["--mtp", str(pack / "mtp"), "--spec", "8", "--dflash2", "x"]),
+                         ["--mtp", str(pack / "mtp"), "--spec", "3"])
 
     def test_manifest_pinned(self):
         m = mantissa.qwen_entry(Q4)
