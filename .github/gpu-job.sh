@@ -26,6 +26,19 @@ else
   say "- Q4_1/Q5_1 matvec: build FAILED"; tail -20 "$OUT/q41_q51-build.log" | sed 's/^/    /' | tee -a "$S"
 fi
 rm -f "$OUT/q41_q51_mmvq_test"
+# mantissa-gemma4: its own sources at -O3, the kernels' with --use_fast_math as the CMake build has them
+B=$HOME/gemma4-build; mkdir -p "$B"
+NF="-O3 -std=c++17 -arch=sm_120 -Iinclude -Ithird_party/ggml"
+ENG=$B/mantissa-gemma4
+if nvcc $NF --use_fast_math -c src/kernels/cuda/native_mmvq.cu -o "$B/mmvq.o" > "$OUT/engine-build.log" 2>&1 &&
+   nvcc $NF -c src/kernels/cuda/iq_kernels.cu -o "$B/iq.o" >> "$OUT/engine-build.log" 2>&1 &&
+   nvcc $NF -c src/kernels/cuda/pdl.cu -o "$B/pdl.o" >> "$OUT/engine-build.log" 2>&1 &&
+   nvcc $NF src/gemma4/gemma4_main.cu "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" >> "$OUT/engine-build.log" 2>&1; then
+  say "- mantissa-gemma4 built"
+else
+  say "- mantissa-gemma4 build FAILED"; tail -20 "$OUT/engine-build.log" | sed 's/^/    /' | tee -a "$S"; ENG=
+fi
+free -g | head -2 | sed 's/^/    /' | tee -a "$S"
 say ""
 
 say "## Gemma 4 26B-A4B: the reference"
@@ -105,9 +118,52 @@ head -60 "$OUT/inspect.txt" >> "$S"
 say '```'
 nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv >> "$S"
 
-# 6. ref/gemma4.py against llama.cpp: the tiny random model, then the real one over the reference's tokens
 export PYTHONPATH=$G/llama.cpp/gguf-py
 export LLAMA_LOGITS=$G/llama_logits
+
+# 6. mantissa-gemma4: the tiny model against ref/gemma4.py (every layer), the real one against llama.cpp's logits
+if [ -n "$ENG" ]; then
+  say ""
+  say "### mantissa-gemma4"
+  say ""
+  say '```'
+  T=$OUT/tiny; mkdir -p "$T/dump"
+  "$PY" tests/gemma4_tiny.py "$T/tiny.gguf" && \
+    "$ENG" --model "$T/tiny.gguf" --tokens "1 5 9 14 20 33 40 41 7 3 60 12" --gen 6 --dump "$T/dump" > "$T/run.txt" 2>&1
+  tail -3 "$T/run.txt" >> "$S"
+  "$PY" tools/gemma4_compare.py ref "$T/tiny.gguf" "$T/dump" 2>&1 | tail -8 >> "$S"
+  say "tiny: exit $?"
+  R=$OUT/real; mkdir -p "$R/dump"
+  timeout 1800 "$ENG" --model "$G/$F" --tokens "@$G/ref-cpu.tokens" --dump "$R/dump" --max-context 1024 > "$R/teacher.txt" 2>&1
+  say "real, teacher-forced over llama.cpp's tokens: exit $?"
+  grep -E '^gemma4:|^prompt' "$R/teacher.txt" | tail -6 >> "$S"
+  "$PY" tools/gemma4_compare.py llama "$G/ref-cpu" "$R/dump" 2>&1 | tail -3 >> "$S"
+  say "compare: exit $?"
+  head -1 "$G/ref-cpu.tokens" > "$R/prompt.ids"
+  timeout 1800 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 > "$R/gen.txt" 2>&1
+  say "generation: exit $?"
+  grep -E '^prompt|^generated' "$R/gen.txt" | cut -c1-400 >> "$S"
+  "$PY" - "$G/$F" "$R/gen.txt" >> "$S" 2>&1 <<'PYEOF'
+import sys
+import gguf
+r = gguf.GGUFReader(sys.argv[1])
+f = r.fields["tokenizer.ggml.tokens"]
+vocab = [bytes(f.parts[i]).decode("utf-8", "replace") for i in f.data]
+line = [l for l in open(sys.argv[2]) if l.startswith("generated:")]
+ids = [int(t) for t in line[0].split()[1:]] if line else []
+out = []
+for t in ids:
+    s = vocab[t]
+    if s.startswith("<0x") and s.endswith(">"):
+        out.append(chr(int(s[3:-1], 16)))
+    else:
+        out.append(s.replace("\u2581", " "))
+print("text: " + "".join(out))
+PYEOF
+  say '```'
+fi
+
+# 7. ref/gemma4.py against llama.cpp: the tiny random model, then the real one over the reference's tokens
 say ""
 say "### ref/gemma4.py against llama.cpp"
 say ""
@@ -118,7 +174,7 @@ t0=$(date +%s)
 say "(the real model: $(( $(date +%s) - t0 )) s)"
 say '```'
 
-# 7. which of unsloth's quants have experts the GPU kernels read (no Q5_1): their headers, by ranged requests
+# 8. which of unsloth's quants have experts the GPU kernels read (no Q5_1): their headers, by ranged requests
 say ""
 say "### unsloth's quants: the experts' types"
 say ""
