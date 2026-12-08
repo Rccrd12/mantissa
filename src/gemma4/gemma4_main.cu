@@ -425,6 +425,12 @@ struct Engine {
     // --overlap 1 (the default): a layer's missing experts are copied on the copy stream, all queued at once, while the
     // compute stream does the cached ones first (0: each copied on the compute stream just before it is used)
     bool overlap = true;
+    // --prefetch K: in a token's pass, layer L + 1's router applied to layer L's input guesses its experts; the K
+    // likeliest that are not cached are copied behind layer L's own copies, so they land during layer L's experts and
+    // layer L + 1's attention instead of after its router.  0: off.
+    int prefetch = 0;
+    long pf_copied = 0, pf_used = 0;
+    std::vector<int> pf_keys;           // the experts guessed for the next layer and copied
     cudaStream_t cs = nullptr;                 // the cache's admissions
     std::vector<cudaEvent_t> slot_ev;          // a slot's admission copy, done
     std::vector<char> slot_pending;
@@ -674,7 +680,7 @@ struct Engine {
         CK(cudaMalloc(&d_rows, (size_t) chunk * c.n_used * 4));
         CK(cudaMalloc(&d_wts, (size_t) chunk * c.n_used * 4));
         CK(cudaHostAlloc(&h_logits, (size_t) logit_rows * c.n_vocab * 4, 0));
-        CK(cudaHostAlloc(&h_rl, (size_t) chunk * c.n_expert * 4, 0));
+        CK(cudaHostAlloc(&h_rl, (size_t) (chunk + 1) * c.n_expert * 4, 0));   // (+1: --prefetch's guess)
         CK(cudaHostAlloc(&h_embd, (size_t) chunk * c.n_embd * 4, 0));
         CK(cudaHostAlloc(&h_rows, (size_t) chunk * c.n_used * 4, 0));
         CK(cudaHostAlloc(&h_wts, (size_t) chunk * c.n_used * 4, 0));
@@ -733,8 +739,30 @@ struct Engine {
                      host_bytes / 1073741824.0, all_pinned ? "pinned" : "pageable", now_s() - t0);
     }
 
+    // --policy lfu: the slot to give up is the one whose expert has the least use, counted with a decay (x0.98 a pass:
+    // a growing increment, renormalized before it overflows) - tools/gemma4/cache_sim.py's lfu.  An expert the
+    // current layer has touched is never the one (its weights are about to be read).  lru (the default): the least
+    // recently used.
+    bool lfu = false;
+    std::vector<double> score;          // [layer * n_expert + e]
+    std::vector<long> touched;          // the layer pass that last touched a key
+    double score_inc = 1.0;
+    long epoch = 0;
+    void count_use(int key) {
+        if (score.empty()) { score.assign((size_t) c.n_layers * c.n_expert, 0.0); touched.assign(score.size(), -1); }
+        score[key] += score_inc;
+    }
+    void next_pass() {
+        score_inc /= 0.98;
+        if (score_inc > 1e200) {
+            for (double& v : score) v /= score_inc;
+            score_inc = 1.0;
+        }
+    }
+
     // the cache slot holding expert key, touched as the most recent, or -1
     int lookup(int key) {
+        if (!touched.empty()) touched[key] = epoch;
         auto it = where.find(key);
         if (it == where.end()) return -1;
         lru.erase(it->second.second);
@@ -745,8 +773,21 @@ struct Engine {
     // a slot for key: a free one, else the least recently used one's
     int take_slot(int key) {
         int slot;
+        if (!touched.empty()) touched[key] = epoch;
         if ((int) where.size() < n_slots) {
             slot = (int) where.size();
+        } else if (lfu && !score.empty()) {
+            int best = -1;
+            for (int sl = 0; sl < n_slots; ++sl) {
+                const int k2 = slot_key[sl];
+                if (touched[k2] == epoch) continue;
+                if (best < 0 || score[k2] < score[slot_key[best]]) best = sl;
+            }
+            if (best < 0) best = where[lru.back()].first;   // (every slot this layer's: the oldest)
+            const int old = slot_key[best];
+            lru.erase(where[old].second);
+            where.erase(old);
+            slot = best;
         } else {
             const int old = lru.back();
             lru.pop_back();
@@ -863,6 +904,7 @@ struct Engine {
     // T tokens (at most `chunk`) at positions pos0 .. pos0 + T - 1, layer by layer.  The logits (softcapped) of the last
     // token - of every token when all_logits (T at most logit_rows) - left in h_logits.
     void forward(const int* toks, int T, int pos0, bool want_logits, bool all_logits = false) {
+        if (lfu) next_pass();
         if (T < 1 || T > chunk) die("a pass of " + std::to_string(T) + " tokens");
         if (pos0 + T > max_ctx) die("past --max-context");
         if (all_logits && T > logit_rows) die("all logits of more than logit_rows tokens");
@@ -921,6 +963,12 @@ struct Engine {
             // the router: softmax(rms(a) / sqrt(n_embd) * scale . Wr), its top n_used renormalized - on the host
             rms(a, l.router_scale, rt, E, T, 1.0f / std::sqrt((float) E));
             mv(l.router, rt, rl, T);
+            const bool guess = prefetch > 0 && T == 1 && n_slots > 0 && overlap && li + 1 < c.n_layers;
+            if (guess) {
+                rms(a, L[li + 1].router_scale, rt, E, 1, 1.0f / std::sqrt((float) E));
+                mv(L[li + 1].router, rt, rl + c.n_expert, 1);
+                CK(cudaMemcpyAsync(h_rl + c.n_expert, rl + c.n_expert, (size_t) c.n_expert * 4, cudaMemcpyDeviceToHost, s));
+            }
             rms(a, l.pre_ffw2, z, E, T);
             const bool lane = pool && n_slots > 0 && T <= cpu_max_t;
             CK(cudaMemcpyAsync(h_rl, rl, (size_t) T * c.n_expert * 4, cudaMemcpyDeviceToHost, s));
@@ -964,6 +1012,13 @@ struct Engine {
             // the order the GPU takes them in: with overlap, the cached ones first (touched now, so no copy below
             // takes their slot), and the copies of the others queued at once on the copy stream behind them
             std::vector<int> order;
+            ++epoch;
+            for (int k : pf_keys)
+                if (off[k % c.n_expert + 1] > off[k % c.n_expert]) ++pf_used;
+            pf_keys.clear();
+            if (lfu)
+                for (int e = 0; e < c.n_expert; ++e)
+                    if (off[e + 1] > off[e]) count_use(li * c.n_expert + e);
             if (overlap && n_slots > 0) {
                 std::vector<int> miss;
                 for (int e = 0; e < c.n_expert; ++e) {
@@ -982,6 +1037,23 @@ struct Engine {
                     }
                 }
                 order.insert(order.end(), miss.begin(), miss.end());
+                if (guess) {
+                    // the next layer's likeliest experts, behind this layer's copies
+                    const float* r = h_rl + c.n_expert;
+                    std::vector<int> ix(c.n_expert);
+                    for (int e = 0; e < c.n_expert; ++e) ix[e] = e;
+                    std::partial_sort(ix.begin(), ix.begin() + prefetch, ix.end(), [&](int i, int j) { return r[i] > r[j]; });
+                    bool rec = miss.empty();
+                    for (int j = 0; j < prefetch; ++j) {
+                        const int key = (li + 1) * c.n_expert + ix[j];
+                        if (where.count(key)) { if (!touched.empty()) touched[key] = epoch; continue; }
+                        if (rec) { CK(cudaEventRecord(ev_now, s)); rec = false; }
+                        admit(li + 1, ix[j], ev_now);
+                        --admitted;
+                        ++pf_copied;
+                        pf_keys.push_back(key);
+                    }
+                }
             } else {
                 for (int e = 0; e < c.n_expert; ++e) order.push_back(e);
             }
@@ -1079,6 +1151,8 @@ int main(int argc, char** argv) {
     std::string model, tokens, dump, trace;
     int gen = 0, max_ctx = 4096, chunk = 64, cpu_threads = -1, cpu_max_t = 4, admit_n = 2;
     bool overlap = true;
+    std::string policy = "lru";
+    int prefetch_n = 0;
     double cache_gb = -1;
     bool serve = false, profile = false;
     std::vector<int> eos;
@@ -1102,6 +1176,8 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-max-tokens") cpu_max_t = std::max(1, std::atoi(next().c_str()));
         else if (a == "--admit") admit_n = std::max(0, std::atoi(next().c_str()));
         else if (a == "--overlap") overlap = std::atoi(next().c_str()) != 0;
+        else if (a == "--prefetch") prefetch_n = std::max(0, std::min(32, std::atoi(next().c_str())));
+        else if (a == "--policy") { policy = next(); if (policy != "lru" && policy != "lfu") die("--policy lru|lfu"); }
         else if (a == "--eos") eos = parse_ids(next());
         else if (a == "--help" || a == "-h") {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
@@ -1119,6 +1195,8 @@ int main(int argc, char** argv) {
     e.cpu_max_t = cpu_max_t;
     e.admit_per_layer = admit_n;
     e.overlap = overlap;
+    e.prefetch = prefetch_n;
+    e.lfu = policy == "lfu";
     e.logit_rows = dump.empty() ? 1 : chunk;
     e.load(model, cache_gb);
     if (eos.empty()) {
@@ -1172,6 +1250,9 @@ int main(int argc, char** argv) {
                     toks.size(), t1 - t0, toks.size() / (t1 - t0), out.size(), t2 - t1,
                     out.empty() ? 0.0 : out.size() / (t2 - t1), e.hits, e.misses,
                     100.0 * e.hits / std::max(1L, e.hits + e.misses), e.copy_bytes / 1073741824.0, e.cpu_experts, e.admitted);
+        if (e.prefetch > 0)
+            std::printf("prefetch: %ld experts copied ahead, %ld of them used by their layer (%.1f%%)\n", e.pf_copied,
+                        e.pf_used, 100.0 * e.pf_used / std::max(1L, e.pf_copied));
         if (profile) {
             const double n = (double) (toks.size() + out.size());
             std::printf("profile, ms a token (synchronized):");
