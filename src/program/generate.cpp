@@ -6575,6 +6575,11 @@ int main(int argc, char** argv) {
         if (rounds > 0 && !drive.d.usage.empty())
             std::printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",
                         (long long) swaps_total, o.adapt_every, ms_adapt / rounds);
+        if (rounds > 0 && from_gguf)
+            std::printf("%-24s %.2f GiB of experts in RAM, %lld read from the file in all (%.1f a round), %lld evicted "
+                        "from VRAM back into RAM\n", "experts from the GGUF",
+                        (double) gguf_src.resident_bytes() / 1073741824.0, (long long) gguf_src.staged(),
+                        (double) gguf_src.staged() / (double) rounds, (long long) handover.done);
         if (rounds > 0 && drive.d.pcie_num > 0)
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
