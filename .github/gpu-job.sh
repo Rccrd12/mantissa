@@ -105,6 +105,7 @@ cp "$G/ref-cpu.tokens" "$G/ref-cpu.txt" "$OUT/" 2>/dev/null
 say "- CPU reference in $(( $(date +%s) - t0 )) s: $(tail -1 "$G/ref-cpu.txt" 2>/dev/null)"
 
 # 5. llama.cpp's speed on this card: the experts on the CPU (all, then the first 20 layers'), the rest on the GPU (once)
+grep -q 't/s' "$G/llama-bench.md" 2>/dev/null || rm -f "$G/llama-bench.md"
 [ -s "$G/llama-bench.md" ] && cp "$G/llama-bench.md" "$OUT/llama-bench.md"
 [ -s "$G/llama-bench.md" ] || for n in 30 20 16; do
   "$LB/llama-bench" -m "$G/$F" -ngl 99 -ncmoe $n -p 512 -n 128 -r 2 -t "$(nproc)" -o md >> "$OUT/llama-bench.md" 2>> "$OUT/llama-bench.err" || echo "ncmoe $n failed" >> "$OUT/llama-bench.md"
