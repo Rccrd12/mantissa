@@ -7,6 +7,16 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## 2.0.1 (not released yet)
+
+**The KV cache in NVFP4, the format Qwen4 was trained for (`--kv nvfp4`).** Qwen4-35B-A3B keeps its attention cache in
+NVFP4 in its 10 sparse-attention layers (vLLM's `--kv-cache-dtype nvfp4`): every value a 4-bit float (E2M1), every 16
+values an 8-bit float scale (E4M3). Mantissa now stores it that way too, as the model computed it, with no rotation:
+the same VRAM as `q4_0` (576 bytes a token and layer), the same KV streaming and MTP drafter. On the RTX 50 series the
+conversions run on the GPU's own FP4 instructions (the engine's Blackwell kernels are now built family-specific,
+sm_120f, with CUDA 13); the other cards compute the same bits in software. It is an option in the Models page's KV cache
+and in `--kv`; the setup keeps `q4_0` until the two are measured on the 8 GB laptop.
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and

@@ -96,6 +96,7 @@ class Settings(unittest.TestCase):
         self.assertEqual((new["gpu"], new["env"], new["sampling"], new["port"]),
                          ([1], {"A": "1"}, cfg["sampling"], 8080))
         self.assertNotIn("vision", new)                       # (Images off: the encoder's entry kept aside ...)
+        self.assertEqual(M.flag(M.apply(cfg, {"kv": "nvfp4"})["args"], "--kv"), "nvfp4")   # (NVFP4: kv_nvfp4.hpp)
         back = M.apply(new, {"images": True, "reserve_mib": None, "draft": "mtp", "env": {}, "ram_gb": 24})
         self.assertEqual(back["vision"], {"mmproj": "/v/mmproj.gguf"})   # (... and back when it is switched on)
         self.assertIn("--vision", back["args"])

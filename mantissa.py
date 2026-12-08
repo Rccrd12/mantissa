@@ -98,7 +98,8 @@ QWEN4_DEFAULT_CONTEXT = 65536
 QWEN4_KV_BYTES = 10 * (2 * 2 * 256 + 2 * 2 * 256 // 64 * 2 + 128)
 QWEN4_KV_VRAM = 0.03                               # (the share of the VRAM the resident KV cells may take)
 # KV bytes a context token in 4 bits (--kv q4_0: K and V rotated, a Q4_0 block of 18 bytes a 32 values; the indexer's
-# keys as before)
+# keys as before). --kv nvfp4 takes the same: an E4M3 scale byte a 16 values instead of an FP16 scale a 32
+QWEN4_KV_4BIT = ("q4_0", "nvfp4")
 QWEN4_KV_Q4_BYTES = 10 * (2 * 2 * 256 // 32 * 18 + 128)
 # (the share of the VRAM a 4-bit KV cache all in VRAM may take: 128K on 8 GB.  Measured there at 120K against INT8
 # streamed: decode the same (52.5/49.4 vs 52.0/49.4 tok/s), prompts 9-13% slower (fewer expert slots), the RAM left
@@ -2541,7 +2542,7 @@ def qwen_entry(quant: str = QWEN4) -> dict:
 
 def qwen_kv_gb(ctx: int, quant: str = QWEN4, kv: str = QWEN_KV) -> float:
     """GB of VRAM the context's KV cache takes, INT8 or 4-bit (the GatedDeltaNet layers' state is fixed: ~0.1 GB)."""
-    return ctx * (QWEN4_KV_Q4_BYTES if kv == "q4_0" else QWEN4_KV_BYTES) / 2**30
+    return ctx * (QWEN4_KV_Q4_BYTES if kv in QWEN4_KV_4BIT else QWEN4_KV_BYTES) / 2**30
 
 
 def qwen4_kv_resident(ctx: int, vram: float) -> int | None:
@@ -2944,7 +2945,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
                                         else tier["reserve_mib"])]
     if kv_resident:
         args += ["--kv-resident", str(kv_resident)]
-    elif kv == "q4_0":
+    elif kv in QWEN4_KV_4BIT:
         args += ["--kv-streaming", "off"]
     if profile.exists():
         args += ["--expert-profile", str(profile)]
@@ -3391,7 +3392,7 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
        (" (recommended for this PC's VRAM)" if ctx == rec else "") +
        (f"; its KV cache: {qwen_kv_gb(resident, quant):.1f} GB of VRAM for the latest {resident} tokens, the rest "
         f"{qwen_kv_gb(ctx - resident, quant):.1f} GB of RAM" if resident else
-        f"; its KV cache: {qwen_kv_gb(ctx, quant, kv):.1f} GB of VRAM" + (" (4-bit)" if kv == "q4_0" else "")))
+        f"; its KV cache: {qwen_kv_gb(ctx, quant, kv):.1f} GB of VRAM" + (" (4-bit)" if kv in QWEN4_KV_4BIT else "")))
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else N.own_models_dirs(ROOT)[0])
     if in_window() and not a.models_dir and not a.model_dir:

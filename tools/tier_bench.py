@@ -57,7 +57,7 @@ def tier_config(cfg: dict, card_gib: float, vram_gib: float) -> dict:
         for flag, value in (("--max-context", str(t["context"])), ("--vram-reserve-mib", str(t["reserve_mib"])),
                             ("--prefill", t["prefill"]), ("--kv", kv),
                             ("--kv-resident", str(resident) if resident else None),
-                            ("--kv-streaming", "off" if kv == "q4_0" else None)):
+                            ("--kv-streaming", "off" if kv in ("q4_0", "nvfp4") else None)):
             args = set_arg(args, flag, value)
         out["args"] = args
         env["MANTISSA_BALLAST_MIB"] = str(int((vram_gib - card_gib) * 1024))

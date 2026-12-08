@@ -433,6 +433,8 @@ class Qwen4(unittest.TestCase):
         self.assertEqual(mantissa.qwen4_kv(131072, 6.0), ("int8", 12288))
         self.assertEqual(mantissa.qwen4_kv(262144, 16.0), ("q4_0", None))
         self.assertAlmostEqual(mantissa.qwen_kv_gb(131072, kv="q4_0"), 0.86, places=2)
+        # NVFP4 (an E4M3 scale a 16 values instead of an FP16 one a 32): the same bytes a token
+        self.assertEqual(mantissa.qwen_kv_gb(131072, kv="nvfp4"), mantissa.qwen_kv_gb(131072, kv="q4_0"))
 
     def test_config(self):
         """Its measured settings: windows of 2 with the MTP drafter, prompts in the chunks the cache lends, the n-gram table read
@@ -479,6 +481,12 @@ class Qwen4(unittest.TestCase):
         args = json.loads(p.read_text())["args"]
         self.assertEqual((val("--kv"), val("--kv-streaming"), args.count("--kv")), ("q4_0", "off", 1))
         self.assertNotIn("--kv-resident", args)
+        # NVFP4, the other 4-bit format: all in VRAM too
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / Q4_SHARDS[0], 131072, self.d, d,
+                                       None, Q4, d / Q4_SHARDS[1], None, "nvfp4")
+        args = json.loads(p.read_text())["args"]
+        self.assertEqual((val("--kv"), val("--kv-streaming"), args.count("--kv")), ("nvfp4", "off", 1))
 
     def test_dflash2(self):
         """The DFlash 2 drafter: its pinned manifest (both files at one revision, sha256-checked), its folder in the
