@@ -148,6 +148,13 @@ QWEN4_TIERS = (   # (up to this many GiB of VRAM, the default context, --vram-re
 QWEN4_DFLASH2_DIR = "Qwen4-35B-A3B-Dflash2"
 QWEN4_DFLASH2_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_35b_dflash2.json"
 QWEN4_DFLASH2_SPEC = 8
+# The language correction (the engine's MANTISSA_LANGFIX, src/kernels/cuda/langfix.cu): yi-sudo's qwen4-langfix v4
+# tables (Apache-2.0, 30 MB, pinned and sha256-checked: tools/qwen/download_qwen4_langfix.json), in the models folder
+# beside the DFlash 2 drafter.  Qwen4-35B-A3B writes Chinese characters and English words into answers in other
+# languages (5-59% of them by language, in BF16 too: Qwen/Qwen4-35B-A3B #45, QwenLM/Qwen4 #15 and #22); the
+# correction lowers, from the head's own input, the scripts the language being written practically never uses
+# (Basalt: 109 of 210 answers with a leak, 21 with it).  On by default; --no-langfix leaves it out.
+QWEN4_LANGFIX_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_langfix.json"
 # The GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key, smallest first
 # (mantissa_quants.QWEN4_QUANTS): ISTA-DASLab's GSQ-RCO IQ3_XXS, then unsloth's UD-Q4_K_S (QWEN4, the setup's own
 # before the others) and its other Q3 and Q4 quants, each in tools/qwen/download_qwen4_35b_<key>.json
@@ -2922,11 +2929,12 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
 def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int, models: Path, d: Path,
                       vision: dict | None = None, quant: str = QWEN4, ple: Path | None = None,
                       kv_resident: int | None = None, kv: str = QWEN_KV, tier: dict | None = None,
-                      dflash2: Path | None = None) -> Path:
+                      dflash2: Path | None = None, langfix: Path | None = None) -> Path:
     """mantissa-qwen4-35b.json and its start script.  A setup again keeps what the config before says that this one does not ask: its engine settings,
     where the server listens and its key; the model's own sampling and thinking level every setup.  ple: the shard
     that holds the n-gram table (unsloth's shard 2), else the GGUF itself.  dflash2: the DFlash 2 drafter's folder -
-    it drafts in place of the MTP drafter, in windows of up to QWEN4_DFLASH2_SPEC tokens."""
+    it drafts in place of the MTP drafter, in windows of up to QWEN4_DFLASH2_SPEC tokens.  langfix: the language
+    correction's file (MANTISSA_LANGFIX in the config's env), None to run without it."""
     step(8, "the configuration" if in_window() else "the configuration and the start script")
     port = a.port or 8080
     cfg_path = ROOT / f"{Q.config_stem('qwen', quant)}.json"
@@ -2982,6 +2990,9 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # (a test's MANTISSA_BALLAST_MIB lasts only as long as the setup that set it: a setup again without it gives the
     #  card its VRAM back)
     env = {k: v for k, v in (old.get("env") or {}).items() if k != N.read_as("MANTISSA_BALLAST_MIB")}
+    env.pop("MANTISSA_LANGFIX", None)                  # (this setup's choice: the file it has, or none)
+    if langfix:
+        env["MANTISSA_LANGFIX"] = str(langfix)
     env = {**env, **parse_env(a.env)}
     if env:
         cfg["env"] = env
@@ -3273,6 +3284,44 @@ def qwen_dflash2_step(a, pc: dict, models: Path) -> Path | None:
     return dd
 
 
+def qwen_langfix_step(a, models: Path) -> Path | None:
+    """The language correction's file (<models folder>/<its name>: QWEN4_LANGFIX_MANIFEST), downloaded when it is not
+    there (30 MB, sha256-checked); None (said why) with --no-langfix, or when it cannot be had - the engine then runs
+    without it, as before.  Never stops the setup."""
+    if getattr(a, "no_langfix", False):
+        ok("language correction: off (--no-langfix)")
+        return None
+    man = read_json(QWEN4_LANGFIX_MANIFEST)
+    if not man.get("url") or not man.get("sha256") or not man.get("name"):
+        warn(f"{QWEN4_LANGFIX_MANIFEST} is missing: no language correction")
+        return None
+    f = models / man["name"]
+    if f.exists() and f.stat().st_size == man.get("bytes") and sha256_checked(f, man["sha256"]):
+        ok("language correction: ready" if in_window() else f"language correction: {f}")
+        return f
+    part = f.with_name(f.name + ".part")
+    try:
+        models.mkdir(parents=True, exist_ok=True)
+        say(f"  Downloading {man['about']} ({man['bytes'] / 1e6:.0f} MB, {man['license']}) from {man['source']} ...")
+        import urllib.request
+        req = urllib.request.Request(man["url"], headers={"User-Agent": "mantissa-setup"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as out:
+            shutil.copyfileobj(r, out, 1 << 20)
+        if part.stat().st_size != man.get("bytes") or not sha256_ok(part, man["sha256"]):
+            part.unlink(missing_ok=True)
+            warn("the language correction's file does not match the published one (removed): no language correction "
+                 f"({ME} --setup tries again)")
+            return None
+        os.replace(part, f)
+    except OSError as e:
+        part.unlink(missing_ok=True)
+        warn(f"the language correction could not be downloaded ({e}): no language correction ({ME} --setup tries again)")
+        return None
+    sha256_checked(f, man["sha256"])                   # (remembered: not read again)
+    ok("language correction: ready" if in_window() else f"language correction: {f} downloaded")
+    return f
+
+
 def qwen4_cache_gib(vram_gib: float) -> float:
     """GiB of experts a GPU with this VRAM caches (the VRAM less QWEN4_ENGINE_VRAM_GIB and the desktop's reserve)."""
     return max(0.0, vram_gib - QWEN4_ENGINE_VRAM_GIB - qwen4_tier(vram_gib)["reserve_mib"] / 1024)
@@ -3412,6 +3461,7 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
         return None
     pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if m.get("mtp") else None, quant)   # 6
     dflash2 = qwen_dflash2_step(a, pc, models)
+    langfix = qwen_langfix_step(a, models)
     vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant)                    # 7
     keep = next((c for c in configs() if config_family(read_json(c)) == "qwen"), None) \
         if getattr(a, "keep_config", False) else None
@@ -3420,7 +3470,7 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
            "switch to it on the Models page")                                       # the page's Switch points it there)
         return keep
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
-                                 d / m["ngram"], resident, kv, tier, dflash2)  # 8
+                                 d / m["ngram"], resident, kv, tier, dflash2, langfix)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
         how = drafting_choice(a, "the DFlash 2 drafter" if dflash2 else "the MTP drafter", "10-40")
         if how != "measure":
@@ -3514,6 +3564,9 @@ def main() -> int:
                                                              "its files)")
     ap.add_argument("--no-dflash2", action="store_true", help="Qwen4-35B-A3B: draft with the MTP drafter, not the "
                                                               "DFlash 2 block drafter (saves its 0.8 GB download)")
+    ap.add_argument("--no-langfix", action="store_true", help="Qwen4-35B-A3B: run without the language correction "
+                                                              "(fewer Chinese characters and English words in answers "
+                                                              "in other languages; a 30 MB file)")
     ap.add_argument("--models-dir", help="where downloaded models go, each in a folder named after it (default: "
                                          "Mantissa-data/models next to this folder); use a fast NVMe SSD")
     ap.add_argument("--gpu", type=int, help="run on this one GPU (nvidia-smi's numbering)")

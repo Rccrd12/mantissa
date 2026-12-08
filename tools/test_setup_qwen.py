@@ -249,6 +249,75 @@ QUANTS = {
 }
 
 
+class Langfix(unittest.TestCase):
+    """The language correction (the engine's MANTISSA_LANGFIX): its pinned file, fetched by the setup and checked,
+    named in the config's env; never a reason for the setup to stop."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.patches = [patch.object(mantissa, n, lambda *a, **k: None) for n in ("say", "ok", "warn", "step")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def a(self, **kw):
+        return type("A", (), dict(dict(no_langfix=False, port=None, env=[], host=None, api_key=None), **kw))()
+
+    def manifest(self, body: bytes, sha: str | None = None) -> Path:
+        import hashlib
+        src = self.d / "src" / "langfix.bin"
+        src.parent.mkdir(exist_ok=True)
+        src.write_bytes(body)
+        man = self.d / "langfix.json"
+        man.write_text(json.dumps({"name": "qwen4-langfix-v4.bin", "url": src.as_uri(), "bytes": len(body),
+                                   "sha256": sha or hashlib.sha256(body).hexdigest(), "license": "Apache License 2.0",
+                                   "source": "https://example.invalid", "about": "the language correction"}))
+        return man
+
+    def test_manifest_pinned(self):
+        man = json.loads(mantissa.QWEN4_LANGFIX_MANIFEST.read_text())
+        self.assertIn(man["revision"], man["url"])
+        self.assertEqual((man["bytes"], len(man["sha256"])), (30044808, 64))
+
+    def test_downloaded_checked_and_kept(self):
+        models = self.d / "models"
+        with patch.object(mantissa, "QWEN4_LANGFIX_MANIFEST", self.manifest(b"LFX1" * 100)):
+            f = mantissa.qwen_langfix_step(self.a(), models)
+            self.assertEqual((f, f.read_bytes()), (models / "qwen4-langfix-v4.bin", b"LFX1" * 100))
+            (self.d / "src" / "langfix.bin").unlink()      # (a second setup finds it and fetches nothing)
+            self.assertEqual(mantissa.qwen_langfix_step(self.a(), models), f)
+
+    def test_off_damaged_or_unreachable(self):
+        models = self.d / "models"
+        with patch.object(mantissa, "QWEN4_LANGFIX_MANIFEST", self.manifest(b"LFX1" * 100)):
+            self.assertIsNone(mantissa.qwen_langfix_step(self.a(no_langfix=True), models))
+            self.assertFalse(models.exists())
+        with patch.object(mantissa, "QWEN4_LANGFIX_MANIFEST", self.manifest(b"LFX1" * 100, "0" * 64)):
+            self.assertIsNone(mantissa.qwen_langfix_step(self.a(), models))
+            self.assertEqual(list(models.iterdir()), [])     # (neither the file nor its .part stays)
+        man = self.manifest(b"x")
+        (self.d / "src" / "langfix.bin").unlink()
+        with patch.object(mantissa, "QWEN4_LANGFIX_MANIFEST", man):
+            self.assertIsNone(mantissa.qwen_langfix_step(self.a(), models))   # (no network: the setup goes on)
+
+    def test_config_env(self):
+        pack = self.d / "pack"
+        (pack / "tokenizer").mkdir(parents=True)
+        lf = self.d / "qwen4-langfix-v4.bin"
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            old = self.d / (mantissa.Q.config_stem("qwen", Q4) + ".json")
+            old.write_text(json.dumps({"args": ["--pack", str(pack)], "env": {"MANTISSA_X": "1"}}))
+            for langfix, want in ((lf, str(lf)), (None, None)):
+                p = mantissa.write_config_qwen(self.a(), {"gpus": [{"index": 0}]}, {}, pack, self.d / "x.gguf", 65536,
+                                               self.d, self.d, None, Q4, self.d / "y.gguf", langfix=langfix)
+                env = json.loads(p.read_text()).get("env") or {}
+                self.assertEqual((env.get("MANTISSA_LANGFIX"), env.get("MANTISSA_X")), (want, "1"))
+
+
 class Qwen4Quants(unittest.TestCase):
     """unsloth's eight Q3 / Q4 GGUFs of Qwen4-35B-A3B: one pinned manifest each, smallest first, the n-gram shard one
     file under eight names (linked, not downloaded again), the ids, the quant the RAM recommends and the choice."""

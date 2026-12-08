@@ -1,0 +1,11 @@
+{
+ "_": "The language correction for Qwen4-35B-A3B (the engine's MANTISSA_LANGFIX): yi-sudo's qwen4-langfix v4 tables (a 30-language probe on the head's input and a per-token, per-language penalty table; Italian among them), as the Basalt port converted them to LFX1 (langfix.bin). Pinned to the commit below and sha256-checked; the same file for every quant.",
+ "name": "qwen4-langfix-v4.bin",
+ "url": "https://raw.githubusercontent.com/yi-sudo/qwen4-langfix-basalt/bb2d735a5d9b596cdf27711c9502deed9de9c26d/langfix.bin",
+ "source": "https://github.com/yi-sudo/qwen4-langfix-basalt",
+ "revision": "bb2d735a5d9b596cdf27711c9502deed9de9c26d",
+ "license": "Apache License 2.0",
+ "about": "the language correction for Qwen4-35B-A3B (fewer Chinese characters and English words in answers in other languages)",
+ "bytes": 30044808,
+ "sha256": "87c65fe8caab36934c939a85e4d3f2d84d1126cf25c59c4c52b75d2f2312095f"
+}
