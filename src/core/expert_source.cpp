@@ -1922,6 +1922,28 @@ void GgufExpertSource::parts(int64_t layer, int64_t expert, const uint8_t* src[3
     }
 }
 
+namespace {
+// Windows: the file pages an expert was copied from leave this process's working set (VirtualUnlock on pages that are
+// not locked does exactly that; they stay in the standby list, so a second read is still a soft fault).  Without it a
+// mapped view keeps every page it was read through: on the 8 GB laptop capped as a 16 GB PC the RAM tier's fill took
+// the working set from 1.8 to 12 GiB for 5 GiB of experts, and the misses read through the mapping filled the rest.
+// Elsewhere the page cache is not charged to the process.  MANTISSA_MAP_TRIM=0: off.
+void release_mapped(const uint8_t* p, uint64_t n) {
+#if defined(_WIN32)
+    static const bool on = [] {
+        const char* v = std::getenv("MANTISSA_MAP_TRIM");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    if (!on || p == nullptr || n == 0) return;
+    const uintptr_t a0 = (uintptr_t) p & ~(uintptr_t) 4095;
+    const uintptr_t a1 = ((uintptr_t) p + (uintptr_t) n + 4095) & ~(uintptr_t) 4095;
+    (void) VirtualUnlock((LPVOID) a0, (SIZE_T) (a1 - a0));   // (ERROR_NOT_LOCKED is the expected answer)
+#else
+    (void) p; (void) n;
+#endif
+}
+}  // namespace
+
 void GgufExpertSource::assemble(int64_t layer, int64_t expert, uint8_t* dst) const {
     const uint8_t* src[3];
     uint64_t bytes[3], off[3];
@@ -1930,6 +1952,7 @@ void GgufExpertSource::assemble(int64_t layer, int64_t expert, uint8_t* dst) con
     std::memcpy(dst, src[0], (size_t) bytes[0]);
     std::memcpy(dst + fm.up_off, src[1], (size_t) bytes[1]);
     std::memcpy(dst + fm.down_off, src[2], (size_t) bytes[2]);
+    for (int r = 0; r < 3; ++r) release_mapped(src[r], bytes[r]);
 }
 
 bool GgufExpertSource::read_part_direct(int64_t layer, int64_t expert, int part, uint8_t* dst) const {
@@ -2026,6 +2049,7 @@ void GgufExpertSource::assemble_part(int64_t layer, int64_t expert, int part, ui
     parts(layer, expert, src, bytes, off);
     const auto& fm = strata::kernels::cpu::expert_layout().fmt[(size_t) layer];
     std::memcpy(part == 0 ? dst : part == 1 ? dst + fm.up_off : dst + fm.down_off, src[part], (size_t) bytes[part]);
+    release_mapped(src[part], bytes[part]);
 }
 
 bool GgufExpertSource::make_resident(const std::vector<std::pair<int32_t, int32_t>>& order, uint64_t budget,
@@ -2131,7 +2155,8 @@ bool GgufExpertSource::make_resident(const std::vector<std::pair<int32_t, int32_
                 for (int64_t e = 0; e < n_expert_; ++e) {
                     const size_t i = (size_t) l * (size_t) n_expert_ + (size_t) e;
                     if (res_off_[i] == kNone) continue;
-                    assemble(l, e, (uint8_t*) res_base_ + res_off_[i]);
+                    // unbuffered where the misses are (no file page enters the working set or the page cache)
+                    read_blob(l, e, (uint8_t*) res_base_ + res_off_[i]);
 #if !defined(_WIN32)
                     // the file pages are not needed again: give them back to the page cache's other users
                     const uint8_t* src[3];
