@@ -149,6 +149,8 @@ if [ -n "$ENG" ]; then
   timeout 1800 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 > "$R/gen.txt" 2>&1
   say "generation: exit $?"
   grep -E '^prompt|^generated' "$R/gen.txt" | cut -c1-400 >> "$S"
+  timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 48 --max-context 1024 --profile > "$R/profile.txt" 2>&1
+  grep -E '^prompt|^profile' "$R/profile.txt" >> "$S"
   "$PY" - "$G/$F" "$R/gen.txt" >> "$S" 2>&1 <<'PYEOF'
 import sys
 import gguf

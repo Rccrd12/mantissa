@@ -360,6 +360,18 @@ struct Engine {
     double copy_bytes = 0;
 
     // dumps
+    // --profile: the GPU synchronized after each part of a layer, the wall time of each summed (slower, but says where
+    // a token's time goes)
+    bool profile = false;
+    double prof[6] = {};   // attention, dense MLP, router (to the host and back), experts, the rest, head
+    double prof_t = 0;
+    void mark(int part) {
+        if (!profile) return;
+        CK(cudaStreamSynchronize(s));
+        const double t = now_s();
+        prof[part] += t - prof_t;
+        prof_t = t;
+    }
     std::string dump_dir;
     std::vector<std::vector<float>> dump_out;   // per layer, [T][n_embd]
     std::vector<float> dump_logits;
@@ -650,6 +662,10 @@ struct Engine {
         if (pos >= max_ctx) die("past --max-context");
         if (token < 0 || token >= c.n_vocab) die("token " + std::to_string(token) + " out of the vocabulary");
         const int E = c.n_embd;
+        if (profile) {
+            CK(cudaStreamSynchronize(s));
+            prof_t = now_s();
+        }
         {
             const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
             CK(cudaStreamSynchronize(s));   // h_embd is reused
@@ -662,6 +678,7 @@ struct Engine {
         for (int li = 0; li < c.n_layers; ++li) {
             Layer& l = L[li];
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
+            if (li == 0) mark(4);
             // attention
             rms(h, l.attn_norm, x, E);
             mv(l.q, x, q);
@@ -683,6 +700,7 @@ struct Engine {
             k_attn<<<Hq, TB, (size_t) D * 4, s>>>(q, l.Kc, l.Vc, att, scores, Hk, D, n, Hq / Hk, std::max(max_ctx, c.window));
             mv(l.o, att, o);
             k_add_rms<<<1, TB, 0, s>>>(h, o, l.post_attn, a, E, c.eps, nullptr);
+            mark(0);
             // the dense MLP
             rms(a, l.ffn_norm, y, E);
             mv(l.gate, y, g1);
@@ -690,6 +708,7 @@ struct Engine {
             k_gelu_mul<<<nblk(l.gate.n_out), TB, 0, s>>>(g1, u1, m1, l.gate.n_out);
             mv(l.down, m1, mlp);
             rms(mlp, l.post_ffw1, mlp, E);
+            mark(1);
             // the router: softmax(rms(a) / sqrt(n_embd) * scale . Wr), its top n_used renormalized - on the host
             rms(a, l.router_scale, rt, E, 1, 1.0f / std::sqrt((float) E));
             mv(l.router, rt, rl);
@@ -702,6 +721,7 @@ struct Engine {
             std::vector<double> pr(c.n_used);
             for (int j = 0; j < c.n_used; ++j) sum += (pr[j] = std::exp((double) h_rl[idx[j]] - mx));
             // (softmax over all, then renormalized over the picks: the full softmax's denominator cancels)
+            mark(2);
             rms(a, l.pre_ffw2, z, E);
             CK(cudaMemsetAsync(moe, 0, (size_t) E * 4, s));
             std::vector<int> picks(idx.begin(), idx.begin() + c.n_used);
@@ -718,11 +738,13 @@ struct Engine {
                 mv_raw(dp, l.dn_type, ffe, E, act, eo);
                 k_axpy<<<nblk(E), TB, 0, s>>>(moe, eo, (float) (pr[jj] / sum * l.down_scale[e]), E);
             }
+            mark(3);
             rms(moe, l.post_ffw2, moe, E);
             k_add<<<nblk(E), TB, 0, s>>>(mlp, moe, f, E);
             k_add_rms<<<1, TB, 0, s>>>(a, f, l.post_ffw, h, E, c.eps, l.out_scale);
             if (!dump_dir.empty()) dump_vec(dump_out[li], h, E);
         }
+        mark(4);
         if (want_logits) {
             rms(h, out_norm, x, E);
             mv(head, x, logits);
@@ -731,6 +753,7 @@ struct Engine {
             CK(cudaStreamSynchronize(s));
             if (!dump_dir.empty()) dump_logits.insert(dump_logits.end(), h_logits, h_logits + c.n_vocab);
         }
+        mark(5);
         CK(cudaGetLastError());
     }
 
@@ -773,7 +796,7 @@ int main(int argc, char** argv) {
     std::string model, tokens, dump;
     int gen = 0, max_ctx = 4096;
     double cache_gb = -1;
-    bool serve = false;
+    bool serve = false, profile = false;
     std::vector<int> eos;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -788,6 +811,7 @@ int main(int argc, char** argv) {
         else if (a == "--cache-gb") cache_gb = std::atof(next().c_str());
         else if (a == "--max-context") max_ctx = std::atoi(next().c_str());
         else if (a == "--serve") serve = true;
+        else if (a == "--profile") profile = true;
         else if (a == "--eos") eos = parse_ids(next());
         else if (a == "--help" || a == "-h") {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
@@ -798,6 +822,7 @@ int main(int argc, char** argv) {
     if (model.empty()) die("--model is required");
     Engine e;
     e.max_ctx = max_ctx;
+    e.profile = profile;
     e.load(model, cache_gb);
     if (eos.empty()) {
         const strata::MetaValue* v = e.g->get("tokenizer.ggml.eos_token_id");
@@ -846,6 +871,13 @@ int main(int argc, char** argv) {
                     toks.size(), t1 - t0, toks.size() / (t1 - t0), out.size(), t2 - t1,
                     out.empty() ? 0.0 : out.size() / (t2 - t1), e.hits, e.misses,
                     100.0 * e.hits / std::max(1L, e.hits + e.misses), e.copy_bytes / 1073741824.0);
+        if (profile) {
+            const double n = (double) (toks.size() + out.size());
+            std::printf("profile, ms a token (synchronized):");
+            const char* names[] = {"attention", "dense MLP", "router", "experts", "rest", "head"};
+            for (int i = 0; i < 6; ++i) std::printf(" %s %.2f", names[i], e.prof[i] * 1e3 / n);
+            std::printf("\n");
+        }
         return 0;
     }
 
