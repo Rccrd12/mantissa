@@ -421,6 +421,7 @@ PYEOF
     say "serve: exit $?"
     grep -A1 '^greedy' "$QD/s.txt" | tail -1 | cut -c1-200 >> "$S"
     rm -rf "$QD/d"
+    [ "$q" != "$F" ] && rm -f "$G/$q" "$G/$q.ok"      # (the disk holds one more at a time)
   done
   say '```'
 fi
