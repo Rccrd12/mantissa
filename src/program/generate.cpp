@@ -677,11 +677,46 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
     }
 }
 
+/// Proposal 2's measurement (MANTISSA_DUMP_STATES=PATH): every verify window's layer as one record - the router's
+/// input rows, the routed ids and whether each was in VRAM - so tools/predict_bench.py can measure offline how many of
+/// layer l+1's experts a predictor run on layer l's rows would have guessed. Record: int32 magic 0x3154534d ("MST1"),
+/// layer, n_tok, k, n_embd; n_tok*k int32 ids; n_tok*k int8 resident; n_tok*n_embd float32 rows.
+/// MANTISSA_DUMP_STATES_MB caps the file (1024 by default); past it nothing more is written.
+void dump_states(const strata::core::ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
+                 int64_t n_embd, int64_t layer) {
+    static std::FILE* f = [] {
+        const char* p = std::getenv("MANTISSA_DUMP_STATES");
+        std::FILE* h = p != nullptr && *p ? std::fopen(p, "wb") : nullptr;
+        if (h != nullptr) std::fprintf(stderr, "mantissa generate: router inputs and routing dumped to %s\n", p);
+        return h;
+    }();
+    static const uint64_t cap = [] {
+        const char* v = std::getenv("MANTISSA_DUMP_STATES_MB");
+        return (uint64_t) (v != nullptr ? std::atof(v) : 1024.0) * 1048576ull;
+    }();
+    static uint64_t written = 0;
+    if (f == nullptr || written >= cap || n_tok <= 0 || k <= 0 || n_tok * k > 1024) return;
+    const int32_t head[5] = {0x3154534d, (int32_t) layer, (int32_t) n_tok, (int32_t) k, (int32_t) n_embd};
+    int8_t res[1024];
+    for (int64_t i = 0; i < n_tok * k; ++i) {
+        const int32_t e = ids[i];
+        res[i] = (int8_t) (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
+                           d.host_res[(size_t) layer * (size_t) d.n_expert + (size_t) e] >= 0);
+    }
+    std::fwrite(head, sizeof head, 1, f);
+    std::fwrite(ids, sizeof(int32_t), (size_t) (n_tok * k), f);
+    std::fwrite(res, 1, (size_t) (n_tok * k), f);
+    std::fwrite(x_f, sizeof(float), (size_t) (n_tok * n_embd), f);
+    written += sizeof head + (uint64_t) (n_tok * k) * 5 + (uint64_t) (n_tok * n_embd) * 4;
+    if (written >= cap) { std::fflush(f); std::fprintf(stderr, "mantissa generate: the state dump reached its cap\n"); }
+}
+
 /// Plan v0.3 P6: the pool for a verify window.
 void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
                       int64_t layer) {
     Drive* t = (Drive*) user;
     t->d.layers = layer;
+    dump_states(t->d, x_f, ids, n_tok, k, strata::kernels::cpu::expert_h(), layer);
     const Clock::time_point a = Clock::now();
     const unsigned long long f0 = fault_trace_on() ? fault_count() : 0;
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
