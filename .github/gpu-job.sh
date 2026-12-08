@@ -433,6 +433,29 @@ PYEOF
   say '```'
 fi
 
+# the MTP drafter (Gemma 4's "assistant"): its metadata and tensors, to see what drafting with it would take
+if want mtp; then
+  say ""
+  say "### the MTP drafter"
+  say ""
+  say '```'
+  M=mtp-gemma-4-26B-A4B-it.gguf
+  [ -f "$G/$M.ok" ] || { curl -sS -L --fail -C - -o "$G/$M" "https://huggingface.co/$HF/resolve/main/$M" && touch "$G/$M.ok"; }
+  "$PY" - "$G/$M" >> "$S" 2>&1 <<'PYEOF'
+import sys
+sys.path.insert(0, "tools")
+from gguf_reader import GGUFFile
+g = GGUFFile(sys.argv[1])
+for k, v in g.metadata.items():
+    if k.startswith("tokenizer."):
+        continue
+    print(f"{k}: {v if not isinstance(v, (list, tuple)) or len(v) < 40 else f'[{len(v)} items] {list(v[:8])}'}"[:220])
+for t in g.tensors:
+    print(f"  {t.name:40s} {t.type_name:8s} {t.shape}")
+PYEOF
+  say '```'
+fi
+
 # 7. ref/gemma4.py on the real model over the same tokens: every layer against the engine's, and both sets of logits
 #    against llama.cpp's (which of the three is off)
 if want ref3 && [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then
