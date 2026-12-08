@@ -312,12 +312,12 @@ if want app && [ -n "$ENG" ]; then
   [ -d "$A/.git" ] || git clone -q https://github.com/Rccrd12/mantissa "$A"
   git -C "$A" fetch -q origin "$APP_REF" && git -C "$A" checkout -q -f --detach FETCH_HEAD &&
     say "app at $APP_REF $(git -C "$A" rev-parse --short HEAD)"
-  mkdir -p "$A/build" "$OUT/app-models/gemma-4-26B-A4B-it"
+  mkdir -p "$A/build" "$G/app-models/gemma-4-26B-A4B-it"
   cp "$ENG" "$A/build/mantissa-gemma4"
-  ln -f "$G/$F" "$OUT/app-models/gemma-4-26B-A4B-it/$F" 2>/dev/null || ln -sf "$G/$F" "$OUT/app-models/gemma-4-26B-A4B-it/$F"
+  ln -f "$G/$F" "$G/app-models/gemma-4-26B-A4B-it/$F" 2>/dev/null || ln -sf "$G/$F" "$G/app-models/gemma-4-26B-A4B-it/$F"
   "$PY" -m pip -q install regex jinja2 > /dev/null 2>&1
   ( cd "$A" && timeout 900 "$PY" mantissa.py --setup --no-start --yes --plain --no-search --model gemma-4-26b-a4b \
-      --models-dir "$OUT/app-models" --context 8192 --port 8099 ) > "$OUT/app-setup.txt" 2>&1
+      --models-dir "$G/app-models" --context 8192 --port 8099 ) > "$OUT/app-setup.txt" 2>&1
   say "setup: exit $?"
   tail -15 "$OUT/app-setup.txt" | cut -c1-200 >> "$S"
   CFG=$A/mantissa-gemma-4-26b-a4b.json
