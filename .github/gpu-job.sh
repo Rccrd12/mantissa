@@ -8,6 +8,8 @@ REPO_DIR=$(pwd)
 G=$HOME/gemma4
 mkdir -p "$G" "$OUT"
 S=$OUT/summary.md
+# the whole summary into the log too, at the end (the log is what can be read back without the artifact)
+trap 'echo "===== summary.md ====="; cat "$S"' EXIT
 say() { echo "$@" | tee -a "$S"; }
 PY=$HOME/mantissa-ab/head/.venv/bin/python
 [ -x "$PY" ] || PY=python3
@@ -107,7 +109,8 @@ say "- CPU reference in $(( $(date +%s) - t0 )) s: $(tail -1 "$G/ref-cpu.txt" 2>
 [ -s "$G/llama-bench.md" ] || for n in 30 20 16; do
   "$LB/llama-bench" -m "$G/$F" -ngl 99 -ncmoe $n -p 512 -n 128 -r 2 -t "$(nproc)" -o md >> "$OUT/llama-bench.md" 2>> "$OUT/llama-bench.err" || echo "ncmoe $n failed" >> "$OUT/llama-bench.md"
 done
-cp "$OUT/llama-bench.md" "$G/llama-bench.md" 2>/dev/null
+grep -q 't/s' "$OUT/llama-bench.md" 2>/dev/null && cp "$OUT/llama-bench.md" "$G/llama-bench.md"   # (kept only when it ran)
+[ -s "$OUT/llama-bench.err" ] && tail -5 "$OUT/llama-bench.err" | sed 's/^/    /' >> "$S"
 say ""
 say "### llama.cpp on this card (experts of the first N layers on the CPU)"
 say ""
@@ -116,7 +119,7 @@ say ""
 say "### What the model is made of"
 say ""
 say '```'
-head -60 "$OUT/inspect.txt" >> "$S"
+head -80 "$OUT/inspect.txt" >> "$S"
 say '```'
 nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv >> "$S"
 
