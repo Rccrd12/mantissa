@@ -107,7 +107,9 @@ logits agree to a float rounding, not in bits, so a greedy answer can take anoth
 puts a newline after its opening bracket, then writes the same items). On the laptop the projections take 3.1 ms less a window and the head 1.7 ms less. On by
 default on compute capability 12.x (the RTX 50, where it was measured); `MANTISSA_DENSE_TC=1` takes it on 9.0 and
 newer, `=0` turns it off. `MANTISSA_DENSE_TC_MASK` picks the projections (1 GDN qkv, 2 GDN z, 4 GDN out, 8 QSA q, 16
-QSA out, 64 the output head; default 95, all).
+QSA out, 64 the output head, 128 the DFlash 2 drafter's Q8_0 projections, 256 the drafter's head; default 479, all).
+`MANTISSA_DFLASH2_TC_CHECK=1` runs the drafter's first 32 blocks on both paths and prints how far apart their logits
+and drafts are.
 
 **RTX 50: the kernels launched as programmatic dependents (off by default).** `MANTISSA_PDL=1` launches the decode
 window's kernels, about a thousand in a row, with programmatic dependent launch on a GPU of compute capability 9.0 or

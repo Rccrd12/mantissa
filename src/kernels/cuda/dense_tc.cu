@@ -959,7 +959,7 @@ int dense_tc_mask() {
         const int want = e == nullptr || *e == '\0' ? -1 : std::atoi(e) != 0 ? 1 : 0;
         if (want == 0) return 0;
         const char* m = std::getenv("MANTISSA_DENSE_TC_MASK");
-        const int bits = m != nullptr && *m != '\0' ? std::atoi(m) : 0x5f;
+        const int bits = m != nullptr && *m != '\0' ? std::atoi(m) : 0x1df;
         int dev = 0, major = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
             return 0;

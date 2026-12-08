@@ -3,6 +3,7 @@
 
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/dense_tc.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -26,6 +27,8 @@ namespace {
 
 constexpr int GGML_Q8_0 = 8;
 constexpr int kRows = 8;   // the engine's MMVQ takes 8 rows a call
+// MANTISSA_DENSE_TC_MASK's bits for the drafter (dense_tc.hpp): its Q8_0 projections, and its head over the draft vocabulary
+constexpr int kTcProj = 128, kTcHead = 256;
 
 // ---- a small JSON reader: enough for config.json and a safetensors header
 struct J {
@@ -510,6 +513,10 @@ bool Dflash2Drafter::load(const std::string& dir, const ModelGeometry& g, const 
                  c_.layers, c_.block, c_.window, tl.c_str(), c_.causal ? "causal" : "bidirectional",
                  (double) held_ / 1048576.0, bf16_ ? "BF16" : "Q8_0", (double) c_.vocab * c_.rank * 4 / 1048576.0);
     if (const char* v = std::getenv("MANTISSA_DFLASH2_GRAPH")) graph_off_ = std::atoi(v) == 0;
+    tc_ = strata::kernels::dense_tc_mask() & (bf16_ ? kTcHead : kTcProj | kTcHead);
+    if (tc_ != 0)
+        std::fprintf(stderr, "mantissa dflash2: %s on int8 tensor cores (MANTISSA_DENSE_TC_MASK bits 128, 256)\n",
+                     tc_ == (kTcProj | kTcHead) ? "projections and head" : tc_ == kTcProj ? "projections" : "head");
     loaded_ = true;
     return true;
 }
@@ -542,7 +549,7 @@ void Dflash2Drafter::note(const int32_t* ids, int64_t n, cudaStream_t s) {
     }
 }
 
-void Dflash2Drafter::gemm(const Mat& m, const float* x, float* y, int T, cudaStream_t s) const {
+void Dflash2Drafter::gemm(const Mat& m, const float* x, float* y, int T, cudaStream_t s, bool xq_ready) const {
     for (int r0 = 0; r0 < T; r0 += kRows) {
         const int n = std::min(kRows, T - r0);
         if (m.bf != nullptr) {
@@ -550,8 +557,12 @@ void Dflash2Drafter::gemm(const Mat& m, const float* x, float* y, int T, cudaStr
                                                        m.K, m.rows, n, s);
             continue;
         }
-        strata::kernels::native_quantize_q8_1(x + (size_t) r0 * m.K, xq_, (int) m.K, n, s);
-        strata::kernels::native_mmvq(GGML_Q8_0, m.w, xq_, y + (size_t) r0 * m.rows, (int) m.K, (int) m.rows, n, s);
+        // (xq_ready: the call before quantized these same rows, T <= kRows)
+        if (!xq_ready || T > kRows) strata::kernels::native_quantize_q8_1(x + (size_t) r0 * m.K, xq_, (int) m.K, n, s);
+        if ((tc_ & kTcProj) != 0 && strata::kernels::dense_tc_supported(GGML_Q8_0, (int) m.K, (int) m.rows, m.w))
+            strata::kernels::dense_tc(GGML_Q8_0, m.w, xq_, y + (size_t) r0 * m.rows, (int) m.K, (int) m.rows, n, s);
+        else
+            strata::kernels::native_mmvq(GGML_Q8_0, m.w, xq_, y + (size_t) r0 * m.rows, (int) m.K, (int) m.rows, n, s);
     }
 }
 
@@ -583,10 +594,10 @@ bool Dflash2Drafter::commit(int row0, int n, int64_t pos, const int32_t* toks, c
             const int m = std::min(kRows, n - r0);
             gemm(fc_, taps_ + (size_t) (row0 + r0) * K, ctx_, m, s);
             k::native_qsa_rms_norm_weighted(ctx_, hidden_norm_, ctxn_, (int) N, m, c_.eps, s);
-            for (int l = 0; l < c_.layers; ++l) {
+            for (int l = 0; l < c_.layers; ++l) {   // (every layer reads the same normed rows: quantized once)
                 const Layer& D = L_[(size_t) l];
-                gemm(D.k, ctxn_, kb_, m, s);
-                gemm(D.v, ctxn_, vb_, m, s);
+                gemm(D.k, ctxn_, kb_, m, s, l > 0);
+                gemm(D.v, ctxn_, vb_, m, s, true);
                 k::dflash2::qk_prepare(nullptr, kb_, vb_, nullptr, D.k_norm, c_.eps, c_.theta, pos + r0, m, c_.n_head,
                                        c_.n_kv, nullptr, ring_k_[(size_t) l], ring_v_[(size_t) l], cap_, s);
             }
@@ -616,8 +627,8 @@ void Dflash2Drafter::forward(cudaStream_t s) {
         k::dflash2::dyn_conv2(xn_, dyn_, 4 * groups, D.base_a, bh_, B, N, c_.conv_group, s);
         mark(1, s);
         gemm(D.q, bh_, q_, B, s);
-        gemm(D.k, bh_, kb_, B, s);
-        gemm(D.v, bh_, vb_, B, s);
+        gemm(D.k, bh_, kb_, B, s, true);   // (q, k and v read the same rows, quantized once)
+        gemm(D.v, bh_, vb_, B, s, true);
         mark(2, s);
         k::dflash2::qk_prepare(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, c_.theta, 0, B, c_.n_head, c_.n_kv, qo_,
                                ring_k_[(size_t) l], ring_v_[(size_t) l], cap_, s, pos_);
@@ -635,7 +646,7 @@ void Dflash2Drafter::forward(cudaStream_t s) {
         k::dflash2::dyn_conv2(xn_, dyn_, 4 * groups, D.base_f, bh_, B, N, c_.conv_group, s);
         mark(6, s);
         gemm(D.gate, bh_, g_, B, s);
-        gemm(D.up, bh_, u_, B, s);
+        gemm(D.up, bh_, u_, B, s, true);
         mark(7, s);
         k::dflash2::swiglu(g_, u_, h_, (int64_t) B * c_.ff, s);
         gemm(D.down, h_, tmp_, B, s);
@@ -647,10 +658,13 @@ void Dflash2Drafter::forward(cudaStream_t s) {
     // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
     k::native_qsa_rms_norm_weighted(x_ + N, norm_, xn_, (int) N, D1, c_.eps, s);
     k::native_quantize_q8_1(xn_, xq_, (int) N, D1, s);
-    if (dhead_ != nullptr)
-        k::native_mmvq(head_->type(), dhead_, xq_, logits_, (int) N, (int) n_cols_, D1, s);
-    else
-        k::native_mmvq(head_->type(), head_->weights(), xq_, logits_, (int) N, (int) n_cols_, D1, s);
+    {
+        const void* hw = dhead_ != nullptr ? (const void*) dhead_ : head_->weights();
+        if ((tc_ & kTcHead) != 0 && k::dense_tc_supported(head_->type(), (int) N, (int) n_cols_, hw))
+            k::dense_tc(head_->type(), hw, xq_, logits_, (int) N, (int) n_cols_, D1, s);
+        else
+            k::native_mmvq(head_->type(), hw, xq_, logits_, (int) N, (int) n_cols_, D1, s);
+    }
     mark(10, s);
     k::dflash2::topk_logprobs(logits_, D1, (int) n_cols_, dvocab_, c_.top_k, cand_ids_, cand_lp_, s, cols_dev_);
     mark(11, s);
@@ -699,6 +713,46 @@ void Dflash2Drafter::profile_stages(cudaStream_t s) {
     prof_stage_.clear();
 }
 
+void Dflash2Drafter::tc_check(cudaStream_t s) {
+    const int D1 = c_.block - 1;
+    const int64_t used = dhead_ != nullptr ? (int64_t) *h_cols_ : n_cols_;   // (the context rows not yet filled are 0)
+    const size_t nl = (size_t) D1 * (size_t) n_cols_;
+    std::vector<float> a(nl), b(nl);
+    std::vector<int32_t> ia((size_t) D1), ib((size_t) D1);
+    const int keep = tc_;
+    for (int pass = 0; pass < 2; ++pass) {   // MMVQ, then the mask's tensor-core paths
+        tc_ = pass == 0 ? 0 : keep;
+        forward(s);
+        std::vector<float>& out = pass == 0 ? a : b;
+        cudaMemcpyAsync(out.data(), logits_, nl * 4, cudaMemcpyDeviceToHost, s);
+        cudaStreamSynchronize(s);
+        std::copy(h_ids_, h_ids_ + D1, (pass == 0 ? ia : ib).begin());
+    }
+    tc_ = keep;
+    for (int r = 0; r < D1; ++r) {
+        const float* x = a.data() + (size_t) r * n_cols_;
+        const float* y = b.data() + (size_t) r * n_cols_;
+        double ss = 0, worst = 0;
+        int64_t ax = 0, ay = 0;
+        for (int64_t c = 0; c < used; ++c) {
+            ss += (double) x[c] * x[c];
+            worst = std::max(worst, (double) std::fabs(x[c] - y[c]));
+            if (x[c] > x[ax]) ax = c;
+            if (y[c] > y[ay]) ay = c;
+        }
+        const double rms = std::sqrt(ss / (double) std::max<int64_t>(1, used));
+        if (rms > 0) tc_worst_ = std::max(tc_worst_, worst / rms);
+        tc_rows_ += 1;
+        tc_top1_ += ax == ay ? 1 : 0;
+        tc_ids_n_ += 1;
+        tc_ids_ += ia[(size_t) r] == ib[(size_t) r] ? 1 : 0;
+    }
+    if (++tc_checked_ == kTcChecks)
+        std::fprintf(stderr, "mantissa dflash2: tensor cores against MMVQ over %d blocks: head logits within %.3g of their "
+                     "rms at worst, top-1 the same in %.0f of %.0f rows, drafts the same in %.0f of %.0f\n", kTcChecks,
+                     tc_worst_, tc_top1_, tc_rows_, tc_ids_, tc_ids_n_);
+}
+
 bool Dflash2Drafter::draft(int32_t anchor, int64_t pos, cudaStream_t s, std::string& err) {
     if (!loaded_) { err = "dflash2: not loaded"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
@@ -714,6 +768,10 @@ bool Dflash2Drafter::draft(int32_t anchor, int64_t pos, cudaStream_t s, std::str
         profiled_ = true;
         static const bool on = [] { const char* v = std::getenv("MANTISSA_DFLASH2_PROF"); return v != nullptr && std::atoi(v) >= 2; }();
         if (on) profile_stages(s);
+    }
+    if (tc_ != 0 && tc_checked_ < kTcChecks && pos >= 64) {
+        static const bool chk = [] { const char* v = std::getenv("MANTISSA_DFLASH2_TC_CHECK"); return v != nullptr && std::atoi(v) != 0; }();
+        if (chk) tc_check(s);
     }
     try {
         if (graph_ == nullptr && !graph_off_) {   // captured once: the block reads its anchor and position on the device

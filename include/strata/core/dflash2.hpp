@@ -11,8 +11,9 @@
 // target's head over the draft vocabulary (the MTP's draft_vocab.bin, else the whole head); the selector picks one path
 // through each row's best candidates, each draft with its chance (conf), for the cost-aware window.
 //
-// Differences from Basalt's: the projections are rounded to Q8_0 at load and run on the engine's MMVQ (a block is 8 rows
-// at most; prompt commits go 8 rows at a time), the selector's codebooks stay in mapped host memory (their rows are read
+// Differences from Basalt's: the projections are rounded to Q8_0 at load and run on the engine's MMVQ, or on int8
+// tensor cores (dense_tc.hpp, bits 128 and 256 of its mask: an RTX 50 by default) (a block is 8 rows at most; prompt
+// commits go 8 rows at a time), the selector's codebooks stay in mapped host memory (their rows are read
 // a few at a time), and one ring set (one conversation).  The target verifies every draft, so none of this changes what
 // is generated.
 #pragma once
@@ -107,8 +108,17 @@ private:
     std::vector<int> prof_stage_;
     bool profiled_ = false;
     void note_one(int32_t t, cudaStream_t s);
-    /// y[T][m.rows] = x[T][m.K] m^T, 8 rows at a time (a Q8_0 m: x quantized to q8_1 in xq_ first; a BF16 m: x as is).
-    void gemm(const Mat& m, const float* x, float* y, int T, cudaStream_t s) const;
+    /// y[T][m.rows] = x[T][m.K] m^T, 8 rows at a time (a Q8_0 m: x quantized to q8_1 in xq_ first, unless xq_ready says
+    /// the call before quantized the same rows; a BF16 m: x as is).  Q8_0 on int8 tensor cores where tc_ has bit 128.
+    void gemm(const Mat& m, const float* x, float* y, int T, cudaStream_t s, bool xq_ready = false) const;
+    /// MANTISSA_DENSE_TC_MASK's drafter bits in force (128 the projections, 256 the head; dense_tc.hpp).
+    int tc_ = 0;
+    /// MANTISSA_DFLASH2_TC_CHECK=1: the block run eagerly on MMVQ and then on tensor cores, for the first kTcChecks
+    /// drafts with a context, and the two compared (logits within a rounding, the same drafts); one line at the end.
+    void tc_check(cudaStream_t s);
+    static constexpr int kTcChecks = 32;
+    int tc_checked_ = 0;
+    double tc_worst_ = 0, tc_rows_ = 0, tc_top1_ = 0, tc_ids_ = 0, tc_ids_n_ = 0;
 
     Dflash2Config c_;
     int64_t n_embd_ = 0;
