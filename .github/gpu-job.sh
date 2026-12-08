@@ -13,18 +13,23 @@ trap 'echo "===== summary.md ====="; cat "$S"' EXIT
 say() { echo "$@" | tee -a "$S"; }
 PY=$HOME/mantissa-ab/head/.venv/bin/python
 [ -x "$PY" ] || PY=python3
+# PARTS (workflow_dispatch's input): the comma-separated parts to run - all (the default), or some of
+# kernels tok tiny real gen profile lane serve long ref3 speed
+PARTS=${PARTS:-all}
+want() { [[ ",$PARTS," == *",all,"* || ",$PARTS," == *",$1,"* ]]; }
+say "parts: $PARTS"
 
 say "## Kernels"
 say ""
 export PATH=/usr/local/cuda/bin:$PATH
 # Q4_1 / Q5_1 matvec (Gemma 4's experts' down projections), against a CPU sum over the GPU's own Q8_1 activations
-if nvcc -O3 -std=c++17 --use_fast_math -arch=sm_120 -Iinclude -Ithird_party/ggml tests/q41_q51_mmvq_test.cu \
+if want kernels && nvcc -O3 -std=c++17 --use_fast_math -arch=sm_120 -Iinclude -Ithird_party/ggml tests/q41_q51_mmvq_test.cu \
      src/kernels/cuda/native_mmvq.cu src/kernels/cuda/iq_kernels.cu src/kernels/cuda/pdl.cu \
      -o "$OUT/q41_q51_mmvq_test" > "$OUT/q41_q51-build.log" 2>&1; then
   "$OUT/q41_q51_mmvq_test" > "$OUT/q41_q51.txt" 2>&1
   say "- Q4_1/Q5_1 matvec: exit $? ($(tail -1 "$OUT/q41_q51.txt"))"
   grep -E '^FAIL' "$OUT/q41_q51.txt" | head -5 | sed 's/^/    /' | tee -a "$S"
-else
+elif want kernels; then
   say "- Q4_1/Q5_1 matvec: build FAILED"; tail -20 "$OUT/q41_q51-build.log" | sed 's/^/    /' | tee -a "$S"
 fi
 rm -f "$OUT/q41_q51_mmvq_test"
@@ -38,7 +43,7 @@ if nvcc $NF --use_fast_math -c src/kernels/cuda/native_mmvq.cu -o "$B/mmvq.o" > 
    g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude -c src/gemma4/gemma4_cpu.cpp -o "$B/g4cpu.o" >> "$OUT/engine-build.log" 2>&1 &&
    nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
   say "- mantissa-gemma4 built"
-  g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude tests/gemma4_cpu_test.cpp src/gemma4/gemma4_cpu.cpp -o "$B/g4cputest" -lpthread &&
+  want kernels && g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude tests/gemma4_cpu_test.cpp src/gemma4/gemma4_cpu.cpp -o "$B/g4cputest" -lpthread &&
     say "- the CPU lane's kernels: $("$B/g4cputest" | tail -1)"
   say "- CPU: $(nproc) threads, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
 else
@@ -78,8 +83,10 @@ if [ ! -x "$G/llama.cpp/build/bin/llama-bench" ] || [ "$(git -C "$G/llama.cpp" r
   say "- built llama.cpp $LC with CUDA in $(( $(date +%s) - t0 )) s"
 fi
 LB=$G/llama.cpp/build/bin
-g++ -O2 -std=c++17 tools/gemma4/llama_logits.cpp -I"$G/llama.cpp/include" -I"$G/llama.cpp/ggml/include" -L"$LB" -lllama \
-    -Wl,-rpath,"$LB" -o "$G/llama_logits" || { say "- llama_logits build FAILED"; exit 1; }
+for t in llama_logits llama_tokenize; do
+  g++ -O2 -std=c++17 tools/gemma4/$t.cpp -I"$G/llama.cpp/include" -I"$G/llama.cpp/ggml/include" -L"$LB" -lllama \
+      -Wl,-rpath,"$LB" -o "$G/$t" || { say "- $t build FAILED"; exit 1; }
+done
 
 # 3. the prompt, in the model's own chat format (its template, rendered by jinja2)
 "$PY" - "$G/$F" "$OUT/prompt.txt" <<'PYEOF'
@@ -113,6 +120,16 @@ for k in keys:
     else:
         print(f"- {k}: {v!r}"[:200])
 PYEOF
+
+# the server's tokenizer (tools/strata_tokenizer.py, scheme gemma4) against llama.cpp's over a corpus and the prompt
+if want tok; then
+  "$PY" -m pip -q install regex > /dev/null 2>&1
+  "$PY" tools/gemma4/tok_check.py corpus "$OUT/tok-corpus.bin" "$OUT/prompt.txt" > /dev/null
+  "$G/llama_tokenize" "$G/$F" "$OUT/tok-corpus.bin" "$OUT/tok-llama.txt" > "$OUT/tok-llama.log" 2>&1 || say "- llama_tokenize FAILED"
+  "$PY" tools/gemma4/tok_check.py check "$G/$F" "$OUT/tok-corpus.bin" "$OUT/tok-llama.txt" > "$OUT/tok-check.txt" 2>&1
+  say "- tokenizer check: exit $?"
+  tail -25 "$OUT/tok-check.txt" | sed 's/^/    /' | tee -a "$S"
+fi
 
 # 4. llama.cpp's CPU logits: the reference (once)
 t0=$(date +%s)
@@ -152,9 +169,9 @@ if [ -n "$ENG" ]; then
   say ""
   say '```'
   T=$OUT/tiny; mkdir -p "$T/dump"
-  "$PY" tests/gemma4_tiny.py "$T/tiny.gguf"
+  want tiny && "$PY" tests/gemma4_tiny.py "$T/tiny.gguf"
   # passes of 64, 4 (the sliding layers' ring wraps: window 5 + 4) and 1 token
-  for ch in 64 4 1; do
+  want tiny && for ch in 64 4 1; do
     mkdir -p "$T/dump$ch"
     "$ENG" --model "$T/tiny.gguf" --tokens "1 5 9 14 20 33 40 41 7 3 60 12" --gen 6 --chunk $ch --dump "$T/dump$ch" > "$T/run$ch.txt" 2>&1
     tail -2 "$T/run$ch.txt" >> "$S"
@@ -162,34 +179,40 @@ if [ -n "$ENG" ]; then
     say "tiny, passes of $ch: exit $?"
   done
   R=$OUT/real; mkdir -p "$R/dump"
+  head -1 "$G/ref-cpu.tokens" > "$R/prompt.ids"
+  if want real; then
   timeout 1800 "$ENG" --model "$G/$F" --tokens "@$G/ref-cpu.tokens" --dump "$R/dump" --chunk 16 --max-context 1024 > "$R/teacher.txt" 2>&1
   say "real, teacher-forced over llama.cpp's tokens: exit $?"
   grep -E '^gemma4:|^prompt' "$R/teacher.txt" | tail -6 >> "$S"
   "$PY" tools/gemma4_compare.py llama "$G/ref-cpu" "$R/dump" 2>&1 | tail -4 >> "$S"
   say "compare: exit $?"
-  head -1 "$G/ref-cpu.tokens" > "$R/prompt.ids"
+  fi
+  if want gen; then
   timeout 1800 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 > "$R/gen.txt" 2>&1
   say "generation: exit $?"
   grep -E '^prompt|^generated' "$R/gen.txt" | cut -c1-400 >> "$S"
-  timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 48 --max-context 1024 --profile > "$R/profile.txt" 2>&1
-  grep -E '^prompt|^profile|host to GPU|CPU lane' "$R/profile.txt" >> "$S"
+  fi
+  want profile && timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 48 --max-context 1024 --profile > "$R/profile.txt" 2>&1
+  want profile && grep -E '^prompt|^profile|host to GPU|CPU lane' "$R/profile.txt" >> "$S"
   # the CPU lane: off, then with 8, 16 and 32 threads (128 tokens each)
-  for th in 0 8 16 32; do
+  want lane && for th in 0 8 16 32; do
     timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 --cpu-threads $th > "$R/lane$th.txt" 2>&1
     say "CPU lane, $th threads: exit $? $(grep -E '^prompt' "$R/lane$th.txt")"
     grep '^generated' "$R/lane$th.txt" | cut -c1-120 >> "$S"
   done
   # --serve, as the server speaks to it
+  if want serve; then
   timeout 900 "$PY" tools/gemma4/serve_smoke.py "$ENG" "$G/$F" "$R/prompt.ids" > "$R/serve.txt" 2>&1
   say "serve: exit $?"
   grep -v '^INFO' "$R/serve.txt" | cut -c1-220 >> "$S"
+  fi
   # a long prompt (the question 27 times, ~1000 tokens): prefill in passes of 64 and 256
   "$PY" -c "import sys; t=open(sys.argv[1]).read().split(); print(' '.join(t[:1] + t[1:] * 27))" "$R/prompt.ids" > "$R/long.ids"
-  for ch in 64 256; do
+  want long && for ch in 64 256; do
     timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/long.ids" --gen 16 --chunk $ch --max-context 2048 > "$R/long$ch.txt" 2>&1
     say "long prompt, passes of $ch: exit $? $(grep -E '^prompt' "$R/long$ch.txt")"
   done
-  "$PY" - "$G/$F" "$R/gen.txt" >> "$S" 2>&1 <<'PYEOF'
+  [ -s "$R/gen.txt" ] && "$PY" - "$G/$F" "$R/gen.txt" >> "$S" 2>&1 <<'PYEOF'
 import sys
 import gguf
 r = gguf.GGUFReader(sys.argv[1])
@@ -211,7 +234,7 @@ fi
 
 # 7. ref/gemma4.py on the real model over the same tokens: every layer against the engine's, and both sets of logits
 #    against llama.cpp's (which of the three is off)
-if [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then
+if want ref3 && [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then
   say ""
   say "### the real model: ref/gemma4.py, the engine and llama.cpp"
   say ""

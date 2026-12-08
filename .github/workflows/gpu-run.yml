@@ -5,6 +5,10 @@ name: gpu-run
 
 on:
   workflow_dispatch:
+    inputs:
+      parts:
+        description: "the parts of .github/gpu-job.sh to run (comma-separated; all)"
+        default: all
   push:
     branches: ["claude/**"]
 
@@ -22,6 +26,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: The job
+        env:
+          PARTS: ${{ github.event.inputs.parts || 'all' }}
         run: |
           OUT="$HOME/gpu-out/${{ github.run_id }}"
           mkdir -p "$OUT"
