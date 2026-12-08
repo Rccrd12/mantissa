@@ -30,6 +30,15 @@ def compare_logits(other, mine):
             "top1": float((a.argmax(-1) == b.argmax(-1)).mean())}
 
 
+def nll(logits, toks, start):
+    """the mean -log p of the token that came next, over rows start .. (the text the model wrote: a measure of
+    how well each implementation predicts it, which near-ties between two tokens do not move)"""
+    n = min(logits.shape[0], len(toks) - 1)
+    lp = lsm(logits[:n].astype(np.float64))
+    idx = np.arange(start, n)
+    return float(-lp[idx, np.asarray(toks[1:n + 1])[idx]].mean()) if len(idx) else float("nan")
+
+
 def worst_rows(other, mine, k=6):
     """the rows where the two disagree most: (row, KL, the other's top token, mine)"""
     n = min(other.shape[0], mine.shape[0])
@@ -85,6 +94,15 @@ def main():
             ll = read_llama(a.llama)
             print("ref vs llama.cpp:", fmt(compare_logits(ll, other)))
             print("engine vs llama.cpp:", fmt(compare_logits(ll, mine)))
+    toks = [int(t) for t in (d / "tokens.txt").read_text().split()] if (d / "tokens.txt").exists() else []
+    if a.mode == "llama":
+        lines = pathlib.Path(a.src + ".tokens").read_text().strip().split("\n")
+        toks = [int(t) for line in lines for t in line.split()]
+    if toks:
+        n_prompt = len(pathlib.Path(a.src + ".tokens").read_text().split("\n")[0].split()) if a.mode == "llama" else \
+            (len(pathlib.Path(a.llama + ".tokens").read_text().split("\n")[0].split()) if a.llama else 0)
+        print(f"-log p of the next token over the written text (rows {n_prompt}..): theirs {nll(other, toks, n_prompt):.4f} "
+              f"mine {nll(mine, toks, n_prompt):.4f}" + (f" llama.cpp {nll(ll, toks, n_prompt):.4f}" if a.mode == "ref" and a.llama else ""))
     res = compare_logits(other, mine)
     print("worst rows (row, KL, theirs, mine):", " ".join(f"({r} {k:.3g} {x} {y})" for r, k, x, y in worst_rows(other, mine)))
     print("logits:", fmt(res))
