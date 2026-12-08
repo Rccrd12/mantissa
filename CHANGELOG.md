@@ -63,8 +63,11 @@ NVFP4 in its 10 sparse-attention layers (vLLM's `--kv-cache-dtype nvfp4`): every
 values an 8-bit float scale (E4M3). Mantissa now stores it that way too, as the model computed it, with no rotation:
 the same VRAM as `q4_0` (576 bytes a token and layer), the same KV streaming and MTP drafter. On the RTX 50 series the
 conversions run on the GPU's own FP4 instructions (the engine's Blackwell kernels are now built family-specific,
-sm_120f, with CUDA 13); the other cards compute the same bits in software. It is an option in the Models page's KV cache
-and in `--kv`; the setup keeps `q4_0` until the two are measured on the 8 GB laptop.
+sm_120f, with CUDA 13); the other cards compute the same bits in software. Where the setup chooses a 4-bit cache (past
+3% of the VRAM: 20K tokens on 8 GB) it now writes NVFP4 on the RTX 50 series, `q4_0` on the other cards. Measured on the
+8 GB laptop (RTX 5070 Laptop, GSQ-RCO IQ3_XXS) against `q4_0`: needle-in-a-haystack 9/9 both at 32K, 64K and 128K,
+the Italian test's errors 10.1 against 9.4 per 1,000 words (within the noise: INT8 10.6 in the same blind count),
+prompts 0-2% faster, decode the same. It is also in the Models page's KV cache and in `--kv`.
 
 ## 2.0.0 (2026-12-06)
 

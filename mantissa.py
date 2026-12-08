@@ -2571,16 +2571,25 @@ def qwen4_kv_resident(ctx: int, vram: float) -> int | None:
     return max(cells, 4096) if ctx > cells else None
 
 
-def qwen4_kv(ctx: int, vram: float) -> tuple[str, int | None]:
+def qwen4_kv(ctx: int, vram: float, fp4: bool = False) -> tuple[str, int | None]:
     """Qwen4-35B-A3B's KV cache (--kv, --kv-resident): INT8 all in VRAM when it fits QWEN4_KV_VRAM; past that 4-bit
     all in VRAM while that fits QWEN4_KV_Q4_VRAM (8 GB: up to 128K - no pinned RAM copy, so the 18 GiB of experts keep
-    their RAM); past that too INT8 with qwen4_kv_resident's cells in VRAM and the rest streamed from pinned RAM."""
+    their RAM); past that too INT8 with qwen4_kv_resident's cells in VRAM and the rest streamed from pinned RAM.
+    The 4 bits are NVFP4 on cards with FP4 instructions (fp4: qwen4_fp4), q4_0 on the others."""
     resident = qwen4_kv_resident(ctx, vram)
     if resident is None:
         return QWEN_KV, None
     if ctx * QWEN4_KV_Q4_BYTES <= QWEN4_KV_Q4_VRAM * vram * 2**30:
-        return "q4_0", None
+        return ("nvfp4" if fp4 else "q4_0"), None
     return QWEN_KV, resident
+
+
+def qwen4_fp4(gpus: list) -> bool:
+    """The 4-bit KV cache in NVFP4 (--kv nvfp4, the format Qwen4 was trained for) when every card is a Blackwell
+    (compute capability 10.x or 12.x: the RTX 50 series): their FP4 instructions convert it. Measured on the 8 GB laptop
+    (RTX 5070 Laptop, IQ3_XXS, 2026-12-08) against q4_0: needle-in-a-haystack 9/9 both at 32-128K, Italian errors
+    10.1 vs 9.4 per 1,000 words (within the noise), prompts 0-2% faster, decode the same."""
+    return bool(gpus) and all(100 <= int(g.get("arch") or 0) < 130 for g in gpus)
 
 
 def qwen_dir(a, models: Path, prev: dict, quant: str = QWEN4) -> Path:
@@ -3524,7 +3533,7 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     rec = tier["context"]
     card = min(g["vram_gb"] for g in pc["gpus"])
     ctx = choose_context(a, prev_ctx, QWEN4_CONTEXTS, rec, lambda c: qwen4_kv_text(c, card, quant))
-    kv, resident = qwen4_kv(ctx, card)
+    kv, resident = qwen4_kv(ctx, card, qwen4_fp4(pc["gpus"]))
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens" +
        (" (recommended for this PC's VRAM)" if ctx == rec else "") +
        (f"; its KV cache: {qwen_kv_gb(resident, quant):.1f} GB of VRAM for the latest {resident} tokens, the rest "
