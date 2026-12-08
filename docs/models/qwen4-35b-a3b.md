@@ -174,9 +174,9 @@ The first run takes 20–40 minutes plus the download:
 1. It checks the PC and asks which GPUs and how much context to use.
 2. It builds the engine for your GPU.
 3. It recommends a quant for your card and RAM (ISTA-DASLab's GSQ-RCO IQ3_XXS on 8 GB, 27.1 GB in two files), shows the files and downloads them only when you answer `y`, then checks each against its published sha256.
-4. It builds the pack, the engine's index of the files plus the MTP drafter.
+4. It builds the pack, the engine's index of the files plus the MTP drafter, from the MTP layer Qwen updated on 2026-12-07 (2.0 GB, the same file for every quant, shown and asked first; `--mtp-from-model` uses the one in the model's file).
 5. It offers the picture encoder.
-6. It offers the DFlash 2 drafter (0.8 GB, sha256-checked). `--no-dflash2` skips it, and the MTP drafter is used.
+6. It offers the DFlash 2 drafter (0.8 GB, sha256-checked), for structured output: the MTP drafter drafts by default, and Drafting on the Models page switches to DFlash 2. `--no-dflash2` skips it.
 7. It starts the dashboard on http://127.0.0.1:8080.
 
 Later runs just start it. Every step and option is in [SETUP.md](../SETUP.md).
@@ -198,7 +198,7 @@ Qwen4-35B-A3B has 40 layers of 256 experts, 8 of them per token. The experts are
 1. **The experts live in RAM, read straight from the GGUF.** Nothing is converted. On Windows at most 40% of the RAM is registered with CUDA, and the rest is locked, because Windows counts registered memory against the GPU.
 2. **A VRAM cache of the experts in use, which moves as the conversation goes.** Every round the adaptive tier swaps up to 24 experts towards the ones the text is using. With it off, decode falls from about 52 to 38 tok/s. Which experts start in VRAM comes from a profile written by the setup, or from your own routing traces (`tools/make_profile.py`).
 3. **The CPU computes the experts that miss.** It runs them from RAM with AVX2 / AVX-VNNI kernels, bit for bit ggml's. A share goes over PCIe instead, as the engine measures at start. The GPU's own layers run as CUDA graphs.
-4. **A drafter proposes tokens, and the model checks them all at once.** By default it is DFlash 2, RadixArk's drafter for this model (0.8 GB), which proposes up to 8 tokens per round, on one GPU. Without it (`--no-dflash2`, or a model split across GPUs), the model's own MTP block drafts windows of 2 tokens: the setup rebuilds it from the GGUF with its experts in 2 bits. Either drafter's output head reads only the 33,044 most useful rows of the vocabulary, and the check still scores all of it.
+4. **A drafter proposes tokens, and the model checks them all at once.** By default it is the model's MTP block, in windows of 3 tokens (2 drafts a round): the setup rebuilds it, with its experts in 2 bits, from the layer Qwen updated on 2026-12-07, whose second and third drafts hold far more often than before (68% and 54% instead of 49% and 16% on unsloth's bench), or in windows of 2 from the layer in the model's own GGUF (`--mtp-from-model`, where DFlash 2 stays the default). On the 8 GB laptop it wrote code at 88.8 tok/s and chat and prose at 73-79, 4-10% faster than DFlash 2, RadixArk's drafter for this model (0.8 GB), which proposes up to 8 tokens per round on one GPU and stays far ahead on structured output (171.9 against 107.0 tok/s on JSON): Drafting on the Models page switches to it. Either drafter's output head reads only the 33,044 most useful rows of the vocabulary, and the check still scores all of it.
 5. **The KV cache is INT8, and most of it can sit in RAM.** A window of recent tokens stays in VRAM (`--kv-resident`). The RAM copy of the rest only grows as the conversation reaches it, so 128K costs 0.2 GiB of RAM at start instead of 1.3.
 
 The model is computed as the GGUF holds it, with no pruning and no requantizing: only the drafter's experts are 2-bit. Every draft is checked by the model, so drafting doesn't change the answer. The one exception is a near tie between two tokens, where the different window shapes can round the other way.

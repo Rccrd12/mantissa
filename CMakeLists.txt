@@ -807,7 +807,8 @@ endif()
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests, exactly as P2.S3 specifies.
 # Plan v0.3 P6: speculation components that need no GPU.
-add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp)
+add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
+                               src/spec/draft_switch.cpp)
 target_include_directories(strata_spec PUBLIC include)
 if(STRATA_BUILD_TESTS)
   add_executable(suffix_drafter_test src/spec/suffix_drafter_test.cpp)
@@ -823,6 +824,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(draft_cost_test src/spec/draft_cost_test.cpp)
   target_link_libraries(draft_cost_test PRIVATE strata_spec)
   add_test(NAME draft_cost_test COMMAND draft_cost_test)
+  # the serve loop's choice between the MTP and DFlash 2 drafters (--draft-switch): simulated prose, code and JSON
+  add_executable(draft_switch_test src/spec/draft_switch_test.cpp)
+  target_link_libraries(draft_switch_test PRIVATE strata_spec)
+  add_test(NAME draft_switch_test COMMAND draft_switch_test)
   # the serve loop's conversation-cache retention policy (header-only, no library to link)
   add_executable(conv_cache_test src/program/conv_cache_test.cpp)
   target_include_directories(conv_cache_test PRIVATE include)

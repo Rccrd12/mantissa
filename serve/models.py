@@ -4,7 +4,7 @@ each one runs with, the engine settings the page changes in them, and a model de
 A config's settings, as the page shows them (None: the engine's own default, or "auto"):
   both:      context, images, gpus, env
   Qwen (the `mantissa` engine; its server always loads the MTP drafter - "none" is --mtp-max-t 1): reserve_mib,
-             draft ("mtp" | "none"), expert_cache, prefill, kv ("fp16" | "int8" | "k8v4" | "q4_0" | "nvfp4"), ram_gb (the
+             draft ("auto" | "dflash2" | "mtp" | "none"), expert_cache, prefill, kv ("fp16" | "int8" | "k8v4" | "q4_0" | "nvfp4"), ram_gb (the
              experts' RAM tier, MANTISSA_EXPERT_RAM_GB)
   Inkling (mantissa-ik2: it stops at a flag it does not know - only its own are written): parallel, cache_gb,
              prefill_chunk, cpu_threads
@@ -163,8 +163,11 @@ def context_range(trained: int | None, current: int, engine_kind: str = "") -> d
 
 # ------------------------------------------------------------------ what a config can be switched to
 # DFlash 2 (the engine's --dflash2 DIR: a block drafter that drafts in place of the MTP, its head scoring the MTP's
-# draft vocabulary): its flags, kept together; while Drafting is MTP or off they wait in the config's "dflash2_off"
+# draft vocabulary): its flags, kept together; while Drafting is MTP or off they wait in the config's "dflash2_off".
+# Drafting "auto" keeps both drafters loaded (--draft-switch): each round drafts with the one that is paying on the text
+# being written - the MTP on prose, chat and code, DFlash 2 on structured output (JSON, tables, lists).
 DFLASH2_FLAGS = ("--dflash2", "--dflash2-vocab", "--dflash2-t", "--dflash2-weights")
+DRAFT_SWITCH = "--draft-switch"
 
 
 def dflash2_args(args: list) -> list:
@@ -210,8 +213,9 @@ def choices(cfg: dict) -> dict:
 
 def _choices(cfg: dict) -> dict:
     if family(cfg) == "qwen":                          # (images: the setup's mantissa-vision entry, on or kept off)
-        return {"draft": (["dflash2"] if qwen_dflash2(cfg) is not None else []) +
-                         (["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"]),
+        df, mtp = qwen_dflash2(cfg) is not None, qwen_mtp(cfg) is not None
+        return {"draft": (["auto"] if df and mtp else []) + (["dflash2"] if df else []) +
+                         (["mtp", "none"] if mtp else ["none"]),
                 "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
     # Inkling: mantissa-ik2's --draft is Inkling-2-Mini's drafter, given by hand (not offered); images: the vision entry
     return {"draft": [], "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
@@ -226,8 +230,9 @@ def settings_of(cfg: dict) -> dict:
         ec, pf = flag(args, "--expert-cache", "auto"), flag(args, "--prefill", "auto")
         ram = mantissa_names.lookup(env, "MANTISSA_EXPERT_RAM_GB")
         out.update(images=bool(cfg.get("vision")), reserve_mib=_int(flag(args, "--vram-reserve-mib")),
-                   draft="none" if flag(args, "--mtp-max-t") == "1" else "dflash2" if flag(args, "--dflash2") else
-                   "mtp" if flag(args, "--mtp") else "none",
+                   draft="none" if flag(args, "--mtp-max-t") == "1" else
+                   "auto" if DRAFT_SWITCH in args and flag(args, "--dflash2") else
+                   "dflash2" if flag(args, "--dflash2") else "mtp" if flag(args, "--mtp") else "none",
                    expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                    kv=flag(args, "--kv", "fp16"), ram_gb=_int(ram))
         return out
@@ -319,16 +324,25 @@ def apply(cfg: dict, settings: dict) -> dict:
         if s.get("draft") not in can["draft"]:
             raise ValueError("Drafting: this pack has no MTP drafter (the setup builds it)" if s.get("draft") == "mtp"
                              else "Drafting: this config names no DFlash 2 drafter on this PC"
-                             if s.get("draft") == "dflash2" else "Drafting: DFlash 2, MTP or none")
+                             if s.get("draft") in ("dflash2", "auto") else "Drafting: Auto, DFlash 2, MTP or none")
         if qwen_mtp(cfg) is not None:   # (loaded either way - the server needs it; "none" keeps its drafts off)
             args = set_flag(args, "--mtp", qwen_mtp(cfg))
-        args = drop_flag(args, "--mtp-max-t") if s["draft"] in ("mtp", "dflash2") else set_flag(args, "--mtp-max-t", 1)
+        # the windows follow the drafter when Drafting goes to or from DFlash 2 (alone or switched): its block of 8, the
+        # MTP drafter's own (3 from Qwen's updated MTP layer, 2 from the one before) - DFlash 2's 8 left behind made
+        # the MTP draft 7 tokens a round.  Auto: DFlash 2's 8, the MTP's rounds capped at its own (--mtp-max-t)
+        block = ("dflash2", "auto")
+        mtp_spec = mantissa_quants.qwen4_mtp_spec(qwen_mtp(cfg)) if qwen_mtp(cfg) is not None else None
+        if (settings_of(cfg)["draft"] in block) != (s["draft"] in block) and flag(args, "--spec") is not None:
+            args = set_flag(args, "--spec", mantissa_quants.QWEN4_DFLASH2_SPEC if s["draft"] in block else mtp_spec)
+        args = drop_flag(args, "--mtp-max-t") if s["draft"] in ("mtp", "dflash2") else \
+            set_flag(args, "--mtp-max-t", mtp_spec if s["draft"] == "auto" else 1)
+        args = [a for a in args if a != DRAFT_SWITCH]
         df = dflash2_args(args) or list(out.get("dflash2_off") or [])
         for f in DFLASH2_FLAGS:
             args = drop_flag(args, f)
         out.pop("dflash2_off", None)
-        if s["draft"] == "dflash2":                     # (DFlash 2 drafts in place of the MTP, which stays loaded)
-            args += df
+        if s["draft"] in block:                         # (DFlash 2 drafts in place of the MTP, which stays loaded;
+            args += df + ([DRAFT_SWITCH] if s["draft"] == "auto" else [])   # Auto: the two take turns)
         elif df:
             out["dflash2_off"] = df                     # (kept, so DFlash 2 can be switched on again)
         # (images: the config's "vision" - mantissa-vision with the model's mmproj - and the engine's bare --vision flag)
@@ -582,7 +596,7 @@ def turbo_patch(cfg: dict) -> dict:
     if (cur.get("parallel") or 1) > 1:
         patch["parallel"] = 1
     want = TURBO_DRAFT.get(fam)
-    if want and want in can["draft"] and cur.get("draft") not in (want, "dflash2"):   # (DFlash 2: left as it is)
+    if want and want in can["draft"] and cur.get("draft") not in (want, "dflash2", "auto"):   # (DFlash 2: left as it is)
         patch["draft"] = want
     return patch
 
@@ -713,6 +727,10 @@ def runs_from(cfg: dict) -> list:
     found += [Path(v) for v in (flag(cfg.get("args") or [], "--draft"), flag(cfg.get("args") or [], "--mtp"),
                                 cfg.get("tokenizer")) if isinstance(v, str) and v]
     found += [Path(v) for v in dflash2_paths(cfg)]   # (DFlash 2's block drafter, also while it is switched off)
+    # (the file its MTP drafter was built from - Qwen's updated MTP layer: a setup again needs it, the engine does not)
+    mtp = qwen_mtp(cfg) if pack else None
+    src = mantissa_quants.mtp_source(mtp).get("path") if mtp else None
+    found += [Path(src)] if isinstance(src, str) and src else []
     found += vision_files(cfg)
     return [r for r in map(_res, found) if r is not None]
 

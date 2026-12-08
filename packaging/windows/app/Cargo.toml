@@ -1,7 +1,7 @@
 [package]
 name = "mantissa-app"
 description = "Mantissa for Windows: the app's window (the page of Mantissa's local server) and its start"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 license = "MIT"
 publish = false

@@ -1028,6 +1028,20 @@ class StrataEngine:
             self.info["version"] = None
         return self
 
+    def _pipe_lock(self) -> threading.Lock:
+        """The engine's input is written whole lines at a time under this lock: with --parallel each request's thread
+        writes its GEN, its STOP <rid> and its PAUSE to the one pipe while others write theirs (and the server's own STOP,
+        WRAP and QUIT come from other threads too), and a text stream is not safe to write from several threads at once."""
+        lock = self.__dict__.get("_stdin_lock")
+        return lock if lock is not None else self.__dict__.setdefault("_stdin_lock", threading.Lock())
+
+    def _send(self, *lines: str):
+        """Lines to the engine (each ends with a newline), then flushed - under _pipe_lock.  OSError: the pipe is gone."""
+        with self._pipe_lock():
+            for line in lines:
+                self.proc.stdin.write(line)
+            self.proc.stdin.flush()
+
     def set_context(self, n: int):
         """The next start's context: --max-context in the command (restart() runs it)."""
         exe, args, cwd, log, env = self.spawn
@@ -1037,22 +1051,6 @@ class StrataEngine:
         else:
             args += ["--max-context", str(int(n))]
         self.spawn = (exe, args, cwd, log, env)
-
-    def stop(self, timeout: float = 60.0):
-        """Ask the engine to end (QUIT: it frees its GPU memory itself), and end it if it does not in time - then wait
-        until the GPUs have that memory back."""
-        try:
-            self.proc.stdin.write("QUIT\n")
-            self.proc.stdin.flush()
-            self.proc.wait(timeout=timeout)
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            try:
-                self.proc.kill()
-                self.proc.wait(timeout=20)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        self.ended = True
-        wait_gpu_release(self.proc.pid)
 
     def _pump(self, proc=None, lines=None):
         # This start's process and line queue: a later start (restart) has its own.  An engine's output can close
@@ -1237,6 +1235,24 @@ class StrataEngine:
         self.info = {**info, **self.info}
 
     @property
+    def progress(self):
+        """(read, total, reuse, ms) of the prompt being read, from the PP lines.  With several conversations at once
+        (multi), a request's thread sees its own prompt's: one shared field gave a request's prompt_progress pings
+        another request's numbers (or none, a new request having blanked it).  Any other thread (the Monitor) sees the
+        latest of them."""
+        t = getattr(self, "_tls", None)
+        if self.multi and t is not None and getattr(t, "rid", None) is not None:
+            return getattr(t, "progress", None)
+        return self.__dict__.get("_progress")
+
+    @progress.setter
+    def progress(self, v):
+        t = getattr(self, "_tls", None)
+        if self.multi and t is not None and getattr(t, "rid", None) is not None:
+            t.progress = v
+        self.__dict__["_progress"] = v
+
+    @property
     def last(self) -> dict:
         """The last DONE's figures.  With several conversations at once (multi), the figures of the request this thread
         runs (#310): requests decoded together finish within a step of each other, and one shared field let a request
@@ -1416,12 +1432,13 @@ class StrataEngine:
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         try:
             turn_mark("gen_start")
-            if prompt_memo_on():
-                self.proc.stdin.write(f"{head} {join_ids_memo(self.__dict__.setdefault('_join_memo', {}), ids)}\n")
-            else:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-            turn_mark("gen_written")
-            self.proc.stdin.flush()
+            with self._pipe_lock():
+                if prompt_memo_on():
+                    self.proc.stdin.write(f"{head} {join_ids_memo(self.__dict__.setdefault('_join_memo', {}), ids)}\n")
+                else:
+                    self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+                turn_mark("gen_written")
+                self.proc.stdin.flush()
             turn_mark("gen_flushed")
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
@@ -1501,8 +1518,7 @@ class StrataEngine:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 if self.can_stop:
                     try:
-                        self.proc.stdin.write("STOP\n")
-                        self.proc.stdin.flush()
+                        self._send("STOP\n")
                     except OSError:
                         pass
                 # Not bounded like the multi one: one conversation shares one line queue, so going on before this
@@ -1577,8 +1593,7 @@ class StrataEngine:
         """One control line between requests (the engine's VLEND / VRECLAIM) -> its answer line; ValueError on
         the engine's ERR or no answer.  The caller holds the service's FIFO, so no request is reading the lines."""
         try:
-            self.proc.stdin.write(line + "\n")
-            self.proc.stdin.flush()
+            self._send(line + "\n")
         except OSError:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         end = time.time() + timeout
@@ -1598,8 +1613,7 @@ class StrataEngine:
         """The server is stopping: a request still thinking closes its reasoning at the next token and answers."""
         self._ask_end()
         try:
-            self.proc.stdin.write("WRAP\n")
-            self.proc.stdin.flush()
+            self._send("WRAP\n")
         except OSError:
             pass
 
@@ -1619,8 +1633,7 @@ class StrataEngine:
         done = False
         try:
             try:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-                self.proc.stdin.flush()
+                self._send(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             except OSError:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
             heard, stall = time.monotonic(), {}
@@ -1659,8 +1672,7 @@ class StrataEngine:
                               f"and giving its place in the queue back (MANTISSA_REQUEST_QUIET_S={REQUEST_QUIET_S:.0f})",
                               flush=True)
                         try:
-                            self.proc.stdin.write(f"STOP {rid}\n")
-                            self.proc.stdin.flush()
+                            self._send(f"STOP {rid}\n")
                         except OSError:
                             pass
                         done = True                        # nothing of its own to drain: later lines are dropped
@@ -1708,8 +1720,7 @@ class StrataEngine:
         finally:
             if not done:                                  # the consumer stopped early: stop this request, drain it
                 try:
-                    self.proc.stdin.write(f"STOP {rid}\n")
-                    self.proc.stdin.flush()
+                    self._send(f"STOP {rid}\n")
                 except OSError:
                     pass
                 # The drain is bounded: an engine that does not honour the STOP (or whose DONE for this rid was
@@ -1745,11 +1756,8 @@ class StrataEngine:
         if rid is None and self.multi:
             self._ask_end()
         try:
-            if rid is not None:
-                self.proc.stdin.write(f"PAUSE {rid}{' keep' if keep else ''}\n")
-            else:
-                self.proc.stdin.write("PAUSE keep\n" if keep else "PAUSE\n")
-            self.proc.stdin.flush()
+            self._send(f"PAUSE {rid}{' keep' if keep else ''}\n" if rid is not None else
+                       "PAUSE keep\n" if keep else "PAUSE\n")
         except OSError:
             pass
 
@@ -1758,8 +1766,7 @@ class StrataEngine:
         self._ask_end()
         if self.can_stop:
             try:
-                self.proc.stdin.write("STOP\n")
-                self.proc.stdin.flush()
+                self._send("STOP\n")
             except OSError:
                 pass
 
@@ -1769,10 +1776,8 @@ class StrataEngine:
         wait = float(os.environ.get("MANTISSA_ENGINE_QUIT_S", "50") or 50)
         self._ask_end()
         try:
-            if self.can_stop:                           # a request in flight ends at its next step first: QUIT
-                self.proc.stdin.write("STOP\n")         # alone lets it run to max_tokens before the engine ends
-            self.proc.stdin.write("QUIT\n")
-            self.proc.stdin.flush()
+            # a request in flight ends at its next step first: QUIT alone lets it run to max_tokens before the engine ends
+            self._send(*(["STOP\n"] if self.can_stop else []), "QUIT\n")
             end = time.monotonic() + wait
             src = getattr(self, "lines", None)          # after start-up the pump thread owns stdout: read its queue
             while self.proc.poll() is None and time.monotonic() < end:
@@ -2427,16 +2432,24 @@ class Detokenizer:
         return delta
 
 
-def speculation_modes(info: dict, lookup=None) -> list:
-    """The drafters an engine runs with, for the Monitor's Speculation: MTP (its INFO mtp=) and the prompt lookup (its
-    INFO lookup=).  Empty: drafting is off."""
+def speculation_modes(info: dict, lookup=None, args=None) -> list:
+    """The drafters an engine runs with, for the Monitor's Speculation and Settings' About: MTP (its INFO mtp=), DFlash 2
+    and the prompt lookup (its INFO lookup=).  Empty: drafting is off.  `args`, the engine's command: the Qwen engine
+    loads its MTP block whatever Drafting says (INFO mtp=1), so the command says which drafter drafts - DFlash 2 in its
+    place (--dflash2; with --draft-switch the two take turns), none at all with --mtp-max-t 1 (Drafting off)."""
     def on(v):
         try:
             return float(v) > 0
         except (TypeError, ValueError):
             return False
+    args = [str(a) for a in (args or [])]
+    flag = lambda k: args[args.index(k) + 1] if k in args[:-1] else None   # noqa: E731
     modes = []
-    if on(info.get("mtp")):
+    if flag("--dflash2"):
+        modes += ["MTP", "DFlash 2"] if "--draft-switch" in args and on(info.get("mtp")) else ["DFlash 2"]
+    elif flag("--mtp-max-t") == "1":
+        pass
+    elif on(info.get("mtp")):
         modes.append("MTP")
     lk = lookup if lookup is not None else info.get("lookup")
     if on(lk):
@@ -2914,7 +2927,12 @@ class Service:
 
     def _restart_with(self, n: int):
         if hasattr(self.engine, "set_context"):
-            self.engine.stop()
+            # QUIT (close): the engine frees its GPU memory and saves what it learned itself, then restart() starts it.
+            # (StrataEngine.stop is a request's STOP: an earlier stop() that sent QUIT was shadowed by it, so a reload
+            # sent STOP and restart() killed the engine.)
+            if not hasattr(self.engine, "alive") or self.engine.alive():
+                self.engine.close()
+            self.engine.ended = True
             self.engine.set_context(n)
             self.engine.restart()
             self.warm_up()                               # (the page waits for the reload; no request does)
@@ -3649,7 +3667,9 @@ class Service:
                   "trained_context": self.trained_context,
 }
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
-        engine["speculation"] = speculation_modes(engine, lookup=self.lookup)
+        spawn = getattr(self.engine, "spawn", None)
+        engine["speculation"] = speculation_modes(engine, lookup=self.lookup,
+                                                  args=spawn[1] if isinstance(spawn, tuple) and len(spawn) > 1 else None)
         with self.status_lock:
             reload = dict(self.reload) if self.reload else None
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}

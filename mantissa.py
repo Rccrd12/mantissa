@@ -74,7 +74,12 @@ PY_PACKAGES = list(S.PY_PACKAGES)                  # (pillow: pictures in format
 HF = "https://huggingface.co/{repo}/resolve/{revision}/{path}"
 
 
-QWEN_PACK_TOOLS = ("tools/iq_pack.py", "tools/strata_tokenizer.py", "tools/mtp_from_gguf.py")
+QWEN_PACK_TOOLS = ("tools/iq_pack.py", "tools/strata_tokenizer.py")
+QWEN_MTP_TOOLS = ("tools/mtp_from_gguf.py",)       # (the drafter's own: <pack>/mtp/source.json, Q.MTP_SOURCE)
+# Until 2.0.0 a pack recorded one fingerprint of the pack's tools and the drafter's together.  A 2.0.0 pack's stands
+# for the pack's own while those are still 2.0.0's (the same files and llama.cpp commit): the MTP layer of 2.0.1 then
+# builds the drafter again, not the whole pack (pack_tools_match)
+QWEN_PACK_TOOLS_200 = ("0f62914902281648", "39fcb7a02b757d74")   # (both tools then, the pack's alone then)
 # KV format: INT8 with an FP16 scale a 64 values (--kv int8: the model card's own llama.cpp line runs q8_0 K / V; the
 # attention's time the same as FP16's, half its VRAM left to experts)
 QWEN_KV = "int8"
@@ -148,7 +153,12 @@ QWEN4_TIERS = (   # (up to this many GiB of VRAM, the default context, --vram-re
 # temperature 1.0; on a short chat in prose (UD-Q4_K_S) about the same as the MTP drafter.  The windows go up to QWEN4_DFLASH2_SPEC tokens (its block; the engine cuts each one by cost).
 QWEN4_DFLASH2_DIR = "Qwen4-35B-A3B-Dflash2"
 QWEN4_DFLASH2_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_35b_dflash2.json"
-QWEN4_DFLASH2_SPEC = 8
+QWEN4_DFLASH2_SPEC = Q.QWEN4_DFLASH2_SPEC
+# Qwen's updated MTP layer (2026-12-07; tools/qwen/download_qwen4_mtp.json says what changed): one 2.0 GB file, the same
+# for every quant, in one folder of the models folder; the MTP drafter is built from it instead of from the layer in
+# the quant's shard 1, and drafts in windows of Q.QWEN4_MTP_SPEC (2 drafts) instead of 2
+QWEN4_MTP_DIR = "Qwen4-35B-A3B-MTP"
+QWEN4_MTP_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_mtp.json"
 # The GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key, smallest first
 # (mantissa_quants.QWEN4_QUANTS): ISTA-DASLab's GSQ-RCO IQ3_XXS, then unsloth's UD-Q4_K_S (QWEN4, the setup's own
 # before the others) and its other Q3 and Q4 quants, each in tools/qwen/download_qwen4_35b_<key>.json
@@ -1635,6 +1645,7 @@ def drafting_choice(a, drafter: str, minutes: str) -> str:
 
 
 DFLASH2_FLAGS = ("--dflash2", "--dflash2-vocab", "--dflash2-t", "--dflash2-weights")   # (serve/models.py's)
+DRAFT_SWITCH = "--draft-switch"                    # Drafting Auto: the MTP and DFlash 2 take turns (serve/models.py's)
 DFLASH2_MARGIN = 0.05                              # the MTP drafter replaces DFlash 2 only when this much faster
 
 
@@ -1649,13 +1660,17 @@ def dflash2_flags(args: list) -> list:
 
 
 def without_dflash2(args: list) -> list:
-    """args (in place) drafting with the MTP drafter instead of DFlash 2: none of its flags, windows of 2 (--spec 2)."""
+    """args (in place) drafting with the MTP drafter instead of DFlash 2: none of its flags, the MTP drafter's windows
+    (--spec: Q.qwen4_mtp_spec - 3 from Qwen's updated MTP layer, 2 from the one before)."""
     if "--dflash2" in args[:-1] and "--spec" in args[:-1]:
-        args[args.index("--spec") + 1] = "2"
+        mtp = args[args.index("--mtp") + 1] if "--mtp" in args[:-1] else None
+        args[args.index("--spec") + 1] = str(Q.qwen4_mtp_spec(mtp))
     for f in DFLASH2_FLAGS:
         if f in args[:-1]:
             i = args.index(f)
             del args[i:i + 2]
+    while DRAFT_SWITCH in args:                        # (Drafting Auto needs DFlash 2)
+        args.remove(DRAFT_SWITCH)
     return args
 
 
@@ -2274,6 +2289,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         before = str(inst.get("qwen_quant") or "").lower()
         where = Path(inst.get("models_dir") or N.own_models_dirs(ROOT)[0])
         dm = None if getattr(a, "no_dflash2", False) or len(pc["gpus"]) > 1 else qwen_dflash2_model()
+        mh = None if getattr(a, "mtp_from_model", False) else qwen_mtp_model()
         quants = []
         for key in QWEN_QUANTS:
             try:
@@ -2281,7 +2297,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
             except (SystemExit, OSError, KeyError, ValueError):
                 continue
             v = None if getattr(a, "no_vision", False) else qwen_vision_model(key)
-            extra = sum(x["download_gb"] for x in (v, dm) if x)
+            extra = sum(x["download_gb"] for x in (v, dm, mh) if x)
             gib = f"{m['experts_gib']:.1f} GiB of experts in RAM" if m.get("experts_gib") else ""
             about = str(read_json(QWEN_UNSLOTH[key][1]).get("about") or "")
             here = qwen_on_pc(where, key)
@@ -2339,7 +2355,9 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
     before = next(((c.get("installer") or {}).get("models_dir") for c in (prev, of("qwen"), of("ik2"))
                    if (c.get("installer") or {}).get("models_dir")), None)
     folder = Path(a.models_dir).expanduser().resolve() if a.models_dir else Path(before or N.own_models_dirs(ROOT)[0])
-    drafter = "the DFlash 2 drafter" if not tier["small"] and dm else "the MTP drafter"
+    # (the MTP drafter of Qwen's updated MTP layer drafts when the setup can download it: write_config_qwen)
+    drafter = "the DFlash 2 drafter" if not tier["small"] and dm and (getattr(a, "mtp_from_model", False) or
+                                                                       qwen_mtp_model() is None) else "the MTP drafter"
     got = S.UI.choices({
         "question": "How should Mantissa be set up?",
         "intro": ["All set to what fits this PC best. Change what you like, then Install."],
@@ -2879,22 +2897,88 @@ def qwen4_draft_vocab(pack: Path, gguf: Path, env: dict | None = None, force: bo
         say("  (the drafter's head subset could not be written: it drafts over the whole head)")
 
 
-def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None = None, quant: str = QWEN4) -> Path:
+def pack_tools_match(rec: dict, tools: str) -> bool:
+    """Whether a pack's record (PACK_SOURCES) says the pack's tools built it (QWEN_PACK_TOOLS' fingerprint `tools`): a
+    2.0.0 pack's fingerprint of its tools and the drafter's together counts while the pack's are still 2.0.0's
+    (QWEN_PACK_TOOLS_200)."""
+    got = rec.get("tools")
+    return got == tools or (got, tools) == QWEN_PACK_TOOLS_200
+
+
+def mtp_stale(pack: Path, src: Path, first: Path) -> str | None:
+    """Why <pack>/mtp's drafter is to be built again from `src` (Qwen's updated MTP layer, or `first`: the quant's
+    shard 1 with its own), or None.  Its record (Q.MTP_SOURCE) names the file it was built from and the drafter's
+    tools; a drafter from before the record (2.0.0 and older) was built from shard 1."""
+    mtp = pack / "mtp"
+    if not all((mtp / f).exists() for f in ("dense.txt", "experts.bin")):
+        return "not built yet"
+    rec = Q.mtp_source(mtp)
+    if not rec:
+        return None if src == first else "Qwen's updated MTP layer is here"
+    st = src.stat()
+    if src != first and rec.get("refused") == [src.name, st.st_size]:
+        src, st = first, first.stat()                  # (that file failed to build once: shard 1's drafter stays)
+    if rec.get("file") != src.name or rec.get("size") != st.st_size or rec.get("mtime_ns") != st.st_mtime_ns:
+        return "Qwen's updated MTP layer is here" if src != first else f"it was built from {rec.get('file')}"
+    if rec.get("tools") != S.source_hash(QWEN_MTP_TOOLS):
+        return "its tools changed"
+    return None
+
+
+def build_mtp(pack: Path, src: Path, first: Path, layer: str | None, env: dict) -> None:
+    """The MTP drafter in <pack>/mtp (tools/mtp_from_gguf.py) from `src` - Qwen's updated MTP layer (`layer`: its
+    date) or `first`, the quant's shard 1 with its own - and its record (Q.MTP_SOURCE).  When the updated layer's file
+    cannot be read as a drafter, it is built from shard 1 (said)."""
+    mtp = pack / "mtp"
+    (mtp / Q.MTP_SOURCE).unlink(missing_ok=True)       # (a build cut short leaves no record: built again next time)
+    say("  The MTP drafter from " + ("Qwen's updated MTP layer" if src != first else "the model's NextN block") +
+        " (its 256 experts requantized to 2 bits for the drafts; a few minutes) ...")
+    tool = [sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py")]
+    refused = None
+    if src != first and run(tool + ["--gguf", str(src), "--out", str(mtp)], env=env, check=False).returncode != 0:
+        warn(f"{src.name} could not be read as the MTP drafter: it is built from the model's own MTP layer (the one "
+             "before Qwen's update), in windows of 2")
+        refused = [src.name, src.stat().st_size]       # (not tried again for the same file: mtp_stale)
+        src, layer = first, None
+    if src == first:
+        run(tool + ["--gguf", str(first), "--out", str(mtp)], env=env)
+    st = src.stat()
+    rec = {"file": src.name, "path": str(src), "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+           "tools": S.source_hash(QWEN_MTP_TOOLS),
+           "layer": layer if src != first else None}
+    if refused:
+        rec["refused"] = refused
+    (mtp / Q.MTP_SOURCE).write_text(json.dumps(rec, indent=1), encoding="utf-8")
+
+
+def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None = None, quant: str = QWEN4,
+                   mtp_layer: str | None = None) -> Path:
     """tools/iq_pack.py's pack in <model>/pack (the index of every tensor, the small float weights, the tokenizer with
-    the GGUF's chat template), and the MTP drafter built from the GGUF's NextN block (<pack>/mtp, tools/mtp_from_gguf.py;
-    mtp_gguf: a separate MTP head) - built again when its tools or the model files changed."""
+    the GGUF's chat template), and the MTP drafter (<pack>/mtp, tools/mtp_from_gguf.py) built from Qwen's updated MTP
+    layer (mtp_gguf: download_qwen4_mtp.json's file, mtp_layer its date) or else from the GGUF's own NextN block - each
+    built again when its tools or its files changed: the drafter alone when only it is out of date."""
     step(6, "the pack (the engine's index of the model file) and the MTP drafter")
     pack = d / "pack"
     tools = S.source_hash(QWEN_PACK_TOOLS)
-    need = PACK_FILES + ("mtp/dense.txt", "mtp/experts.bin")
-    if not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools and \
-            all((pack / f).exists() for f in need) and pack_stale(pack, files) is None:
+    env = dict(os.environ, MANTISSA_GGUF_PY=str(llama / "gguf-py"))
+    src = mtp_gguf or files[0]
+    rec = read_json(pack / PACK_SOURCES)
+    if not a.repack and pack_tools_match(rec, tools) and all((pack / f).exists() for f in PACK_FILES) and \
+            pack_stale(pack, files) is None:
+        why = mtp_stale(pack, src, files[0])
+        if why is not None:
+            if not os.access(pack, os.W_OK):
+                fail(f"{pack} is not writable: the MTP drafter is written in the pack")
+            say(f"  The pack is ready; the MTP drafter is built again ({why}).")
+            build_mtp(pack, src, files[0], mtp_layer, env)
+        if rec.get("tools") != tools:                  # (a 2.0.0 pack: its record now holds the pack's own)
+            rec["tools"] = tools
+            (pack / PACK_SOURCES).write_text(json.dumps(rec, indent=1), encoding="utf-8")
         ok("pack: ready" if in_window() else f"pack already built: {pack}")
-        qwen4_draft_vocab(pack, files[0], env=dict(os.environ, MANTISSA_GGUF_PY=str(llama / "gguf-py")))
+        qwen4_draft_vocab(pack, files[0], env=env)
         return pack
     if not os.access(d, os.W_OK):
         fail(f"{d} is not writable: the pack is written next to the GGUF file")
-    env = dict(os.environ, MANTISSA_GGUF_PY=str(llama / "gguf-py"))
     say("  The pack: the index of every tensor, the small float weights (about 1.5 GB) and the tokenizer; the experts")
     say("  and the n-gram table stay in the GGUF file.")
     say("  Building the pack (a few minutes) ...")
@@ -2905,10 +2989,7 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
     missing = [f for f in PACK_FILES if not (pack / f).exists()]
     if missing:
         fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
-    say("  The MTP drafter from the model's NextN block (its 256 experts requantized to 2 "
-        "bits for the drafts; a few minutes) ...")
-    run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_gguf or files[0]),
-         "--out", str(pack / "mtp")], env=env)
+    build_mtp(pack, src, files[0], mtp_layer, env)
     qwen4_draft_vocab(pack, files[0], env=env, force=True)
     run([sys.executable, str(ROOT / "tools" / "make_profile.py"),       # every pair ranked, interleaved across the
          "--out", str(pack / "expert-profile.bin")])                    # layers (40 x 256: the decode windows need one)
@@ -2934,11 +3015,12 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     old = read_json(cfg_path)
     profile = pack / "expert-profile.bin"
     tier = tier or qwen4_tier(max(0.0, qwen4_vram_gib(pc["gpus"]) - ballast_gib(a)))
-    # the Qwen path: the pack, the model file for its native weights and its n-gram table, decode windows of 2 tokens
-    # (the MTP drafter where it measures faster - qwen_draft_calibration), prompts in the tier's chunks, the expert cache
+    # the Qwen path: the pack, the model file for its native weights and its n-gram table, the MTP drafter's decode
+    # windows (Q.qwen4_mtp_spec: 3 tokens from Qwen's updated MTP layer, 2 from the one before) or DFlash 2's, where it
+    # measures faster (qwen_draft_calibration, qwen_dflash2_calibration), prompts in the tier's chunks, the expert cache
     # sized from the free VRAM, the table read unbuffered, the experts all in RAM when they fit; the KV cache as
     # qwen4_kv chose it: --kv-resident, the KV cells past QWEN4_KV_VRAM of the VRAM in pinned RAM; 4-bit, all in VRAM
-    spec = str(QWEN4_DFLASH2_SPEC) if dflash2 else "2"
+    spec = str(QWEN4_DFLASH2_SPEC if dflash2 else Q.qwen4_mtp_spec(pack / "mtp"))
     args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(ple or gguf), "--spec", spec, "--prefill",
             tier["prefill"], "--expert-cache", "auto", "--max-context", str(ctx), "--kv", kv] + QWEN4_ARGS + \
            ["--vram-reserve-mib", str(getattr(a, "vram_reserve_mib", None) if getattr(a, "vram_reserve_mib", None) is not None
@@ -2952,6 +3034,10 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # (the engine's server needs the MTP drafter loaded - the setup always builds it; drafting off is --mtp-max-t 1)
     if (pack / "mtp" / "dense.txt").exists():
         args += ["--mtp", str(pack / "mtp")]
+        # (the updated layer's 2-draft windows keep their second draft only when it is likely: Q.QWEN4_MTP_MIN_P.  The
+        #  engine reads it for the MTP's windows alone: DFlash 2 sizes its own)
+        if Q.mtp_source(pack / "mtp").get("layer"):
+            args += ["--spec-min-p", str(Q.QWEN4_MTP_MIN_P)]
     if dflash2:                                        # (the engine then loads it instead of the MTP drafter)
         args += ["--dflash2", str(dflash2)]
     if vision:                                         # (pictures: GENI requests, each image's rows at its pad tokens)
@@ -2980,6 +3066,15 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
+    # (2.0.1: with the MTP drafter built from Qwen's updated MTP layer and DFlash 2 both on the PC, the two take turns
+    #  by the text - Drafting Auto, the engine's --draft-switch; the MTP's windows its own 3, the engine's default
+    #  there.  On the 8 GB laptop, GSQ-RCO IQ3_XXS, tok/s, new MTP (spec 3, min-p 0.3) / Auto / DFlash 2: code 79.3 /
+    #  81.1 / 68.4, chat 77.4 / 73.3 / 60.8, basalt-bench's conversation 78.6 / 75.5 / 81.0, prose 72.7 / 79.4 / 70.7,
+    #  structured output 103.3 / 147.8 / 158.2.  Drafting off (--mtp-max-t 1) is left as it is)
+    if "--dflash2" in args[:-1] and Q.mtp_source(pack / "mtp").get("layer") and \
+            not ("--mtp-max-t" in args[:-1] and args[args.index("--mtp-max-t") + 1] == "1"):
+        args.append(DRAFT_SWITCH)
+        cfg.pop("dflash2_off", None)                   # (DFlash 2 drafts: nothing waits switched off)
     # (a test's MANTISSA_BALLAST_MIB lasts only as long as the setup that set it: a setup again without it gives the
     #  card its VRAM back)
     env = {k: v for k, v in (old.get("env") or {}).items() if k != N.read_as("MANTISSA_BALLAST_MIB")}
@@ -3107,11 +3202,12 @@ def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
         cfg.pop("dflash2_off", None)
     cfg.setdefault("installer", {})["dflash2_calibration"] = {"dflash2": df, "mtp": mtp, "date": time.strftime("%Y-%m-%d")}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    name = "Auto (the MTP and DFlash 2 by the text)" if DRAFT_SWITCH in args else "DFlash 2"
     if in_window():
-        ok(f"Drafter: DFlash 2, {df:.0f} tok/s against {mtp:.0f} with the MTP drafter on this PC" if use else
-           f"Drafter: the MTP drafter, {mtp:.0f} tok/s against {df:.0f} with DFlash 2 on this PC")
+        ok(f"Drafter: {name}, {df:.0f} tok/s against {mtp:.0f} with the MTP drafter on this PC" if use else
+           f"Drafter: the MTP drafter, {mtp:.0f} tok/s against {df:.0f} with {name} on this PC")
     else:
-        ok(f"DFlash 2 drafter {'ON' if use else 'off (the MTP drafter drafts)'}: {df / mtp:.2f}x the MTP drafter's "
+        ok(f"{name} drafter {'ON' if use else 'off (the MTP drafter drafts)'}: {df / mtp:.2f}x the MTP drafter's "
            "decode on this PC")
     return use
 
@@ -3274,6 +3370,45 @@ def qwen_dflash2_step(a, pc: dict, models: Path) -> Path | None:
     return dd
 
 
+def qwen_mtp_model() -> dict | None:
+    """Qwen's updated MTP layer (QWEN4_MTP_MANIFEST) as offer_download's form, or None when it is not there."""
+    man = read_json(QWEN4_MTP_MANIFEST)
+    if not man.get("files") or not man.get("repo") or not man.get("revision"):
+        return None
+    return {"about": man.get("about") or "the MTP layer of Qwen4-35B-A3B",
+            "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
+            "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
+            "download_gb": sum(v[0] for v in man["files"].values()) / 1e9, "layer": man.get("layer") or "updated"}
+
+
+def qwen_mtp_step(a, models: Path) -> tuple:
+    """Qwen's updated MTP layer (<models folder>/QWEN4_MTP_DIR/mtp-Qwen4-35B-A3B-Q8_0.gguf, the same for every quant),
+    found on the PC as the model is (find_on_pc), else downloaded after a yes like the model: (the file, the layer's
+    date), or (None, None) - said why - when it is skipped (--mtp-from-model) or not downloaded: the MTP drafter is then
+    built from the MTP layer in the quant's own shard 1, the one before Qwen's update."""
+    if getattr(a, "mtp_from_model", False):
+        ok("MTP layer: the model's own (--mtp-from-model)")
+        return None, None
+    m = qwen_mtp_model()
+    if m is None:
+        warn(f"{QWEN4_MTP_MANIFEST} is missing: the MTP drafter is built from the model's own MTP layer")
+        return None, None
+    dd = models / QWEN4_MTP_DIR
+    files = [dd / n for n in m["files"]]
+    find_on_pc(a, [(f, m) for f in files])            # (another Mantissa's folder, Hugging Face's cache: used where it is)
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "Qwen's updated MTP layer", dd, files, m):
+        warn("Qwen's updated MTP layer was not downloaded: the MTP drafter is built from the model's own, the one "
+             f"before ({ME} --setup asks again)")
+        return None, None
+    for f in files:                                    # (offer_download checked the ones it fetched; these too)
+        if not sha256_checked(f, m["sha256"][f.name]):
+            f.unlink(missing_ok=True)
+            fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
+    ok("MTP layer: Qwen's update of " + m["layer"] if in_window() else
+       f"MTP layer: Qwen's update of {m['layer']}: {files[0]} ({m['download_gb']:.1f} GB)")
+    return files[0], m["layer"]
+
+
 def qwen4_cache_gib(vram_gib: float) -> float:
     """GiB of experts a GPU with this VRAM caches (the VRAM less QWEN4_ENGINE_VRAM_GIB and the desktop's reserve)."""
     return max(0.0, vram_gib - QWEN4_ENGINE_VRAM_GIB - qwen4_tier(vram_gib)["reserve_mib"] / 1024)
@@ -3349,13 +3484,15 @@ def ask_models_dir(models: Path, need_gb: float, sub: str) -> Path:
 
 
 def qwen_extras_gb(a, pc: dict, d: Path, models: Path, quant: str) -> float:
-    """GB the setup downloads after the model (the vision tower, the DFlash 2 drafter), not on this PC yet: Mantissa's
-    window asks once for all of it."""
+    """GB the setup downloads after the model (the vision tower, the DFlash 2 drafter, Qwen's updated MTP layer), not
+    on this PC yet: Mantissa's window asks once for all of it."""
     if not in_window():
         return 0.0
     v = None if getattr(a, "no_vision", False) else qwen_vision_model(quant)
     dm = None if getattr(a, "no_dflash2", False) or len(pc["gpus"]) > 1 else qwen_dflash2_model()
-    return sum(x["files"][f.name] / 1e9 for x, where in ((v, d / "vision"), (dm, models / QWEN4_DFLASH2_DIR)) if x
+    mh = None if getattr(a, "mtp_from_model", False) else qwen_mtp_model()
+    return sum(x["files"][f.name] / 1e9 for x, where in ((v, d / "vision"), (dm, models / QWEN4_DFLASH2_DIR),
+                                                         (mh, models / QWEN4_MTP_DIR)) if x
                for f in (where / n for n in x["files"]) if file_incomplete(x, f))
 
 
@@ -3411,7 +3548,10 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
         files = qwen_model_step(a, d, quant, models, qwen_extras_gb(a, pc, d, models, quant))
     if files is None:
         return None
-    pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if m.get("mtp") else None, quant)   # 6
+    mtp_gguf, mtp_layer = qwen_mtp_step(a, models)
+    if mtp_gguf is None and m.get("mtp"):              # (a quant whose manifest names a separate MTP head of its own)
+        mtp_gguf = d / m["mtp"]
+    pack = qwen_pack_step(a, d, files, llama, mtp_gguf, quant, mtp_layer)   # 6
     dflash2 = qwen_dflash2_step(a, pc, models)
     vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant)                    # 7
     keep = next((c for c in configs() if config_family(read_json(c)) == "qwen"), None) \
@@ -3423,6 +3563,7 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
                                  d / m["ngram"], resident, kv, tier, dflash2)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
+        dflash2 = "--dflash2" in (read_json(cfg_path).get("args") or [])[:-1]   # (the drafter the config drafts with)
         how = drafting_choice(a, "the DFlash 2 drafter" if dflash2 else "the MTP drafter", "10-40")
         if how != "measure":
             keep_drafting(cfg_path, how == "on")
@@ -3515,6 +3656,9 @@ def main() -> int:
                                                              "its files)")
     ap.add_argument("--no-dflash2", action="store_true", help="Qwen4-35B-A3B: draft with the MTP drafter, not the "
                                                               "DFlash 2 block drafter (saves its 0.8 GB download)")
+    ap.add_argument("--mtp-from-model", action="store_true",
+                    help="Qwen4-35B-A3B: build the MTP drafter from the MTP layer in the model's own file (the one before "
+                         "Qwen's 2026-12-07 update), without downloading the updated one (2.0 GB)")
     ap.add_argument("--models-dir", help="where downloaded models go, each in a folder named after it (default: "
                                          "Mantissa-data/models next to this folder); use a fast NVMe SSD")
     ap.add_argument("--gpu", type=int, help="run on this one GPU (nvidia-smi's numbering)")

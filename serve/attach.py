@@ -259,8 +259,9 @@ def _odf(z: _Zip) -> str:
         bits = [el.text or ""]
         for c in el:
             tag = _local(c.tag)
-            if tag == "s":
-                bits.append(" " * int(next((v for k, v in c.attrib.items() if _local(k) == "c"), "1") or 1))
+            if tag == "s":                               # a run of spaces: text:c of them (capped, as a cell's repeats:
+                n = next((v for k, v in c.attrib.items() if _local(k) == "c"), "1")   # a file's text:c="999999999"
+                bits.append(" " * min(int(n) if n.isdigit() else 1, 64))           # asked for a gigabyte of spaces)
             elif tag == "tab":
                 bits.append("\t")
             elif tag == "line-break":

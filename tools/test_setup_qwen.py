@@ -395,6 +395,50 @@ class Qwen4(unittest.TestCase):
         for name in ("qwen4-35b", "Qwen4-35B-A3B", "qwen4-35b-a3b-ud-q4_k_s", "qwen4"):
             self.assertEqual(Q.resolve(name), ("qwen", Q4), name)
 
+    def test_updated_mtp_layer_pinned(self):
+        """2.0.1: Qwen's updated MTP layer, one Q8_0 file for every quant at a pinned commit (not a quant: its manifest
+        is not named download_qwen4_35b*.json, which Lumo lists as quants); the drafter built from it drafts in windows
+        of 3, and with DFlash 2 on the PC the two take turns by the text (Drafting Auto)."""
+        m = mantissa.qwen_mtp_model()
+        self.assertEqual((m["repo"], m["revision"], m["folder"], m["layer"]),
+                         ("unsloth/Qwen4-35B-A3B-GGUF", "400b9113d44de8dfb8541a690aebbeaf8f597d3b", "MTP", "2026-12-07"))
+        self.assertEqual(m["files"], {"mtp-Qwen4-35B-A3B-Q8_0.gguf": 2006805984})
+        self.assertEqual(m["sha256"]["mtp-Qwen4-35B-A3B-Q8_0.gguf"],
+                         "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6")
+        self.assertEqual(mantissa.file_url(m, "mtp-Qwen4-35B-A3B-Q8_0.gguf"),
+                         "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/"
+                         "400b9113d44de8dfb8541a690aebbeaf8f597d3b/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
+        self.assertFalse(mantissa.QWEN4_MTP_MANIFEST.name.startswith("download_qwen4_35b"))
+        d = self.d / "Qwen4-35B-A3B-UD-IQ4_XS"
+        pack = d / "pack"
+        (pack / "tokenizer").mkdir(parents=True)
+        (pack / "mtp").mkdir()
+        (pack / "mtp" / "dense.txt").write_text("x")
+        (pack / "mtp" / Q.MTP_SOURCE).write_text(json.dumps({"file": "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+                                                             "layer": "2026-12-07"}))
+        a = type("A", (), dict(port=None, env=[], host=None, api_key=None))()
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536, self.d, d,
+                                           None, Q4, d / "g2.gguf", None, "int8")
+            args = json.loads(p.read_text())["args"]
+            self.assertEqual(args[args.index("--spec") + 1], "3")
+            self.assertEqual(args[args.index("--spec-min-p") + 1], "0.3")   # (its second draft only when likely)
+            p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536, self.d, d,
+                                           None, Q4, d / "g2.gguf", None, "int8", dflash2=self.d / "df")
+        cfg = json.loads(p.read_text())
+        args = cfg["args"]   # (Drafting Auto: the new MTP drafter and DFlash 2 take turns by the text)
+        self.assertEqual((args[args.index("--spec") + 1], "--dflash2" in args, mantissa.DRAFT_SWITCH in args),
+                         ("8", True, True))
+        self.assertNotIn("dflash2_off", cfg)
+        self.assertEqual(mantissa.without_dflash2(["--mtp", str(pack / "mtp"), "--spec", "8", "--dflash2", "x",
+                                                   mantissa.DRAFT_SWITCH]),
+                         ["--mtp", str(pack / "mtp"), "--spec", "3"])
+        (pack / "mtp" / Q.MTP_SOURCE).unlink()       # (the drafter of the model's own layer: windows of 2, no min-p)
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            args = json.loads(mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536,
+                                                         self.d, d, None, Q4, d / "g2.gguf", None, "int8").read_text())["args"]
+        self.assertEqual((args[args.index("--spec") + 1], "--spec-min-p" in args), ("2", False))
+
     def test_manifest_pinned(self):
         m = mantissa.qwen_entry(Q4)
         self.assertEqual((m["repo"], m["revision"], m["folder"]), ("unsloth/Qwen4-35B-A3B-GGUF", Q4_REV, "UD-Q4_K_S"))
