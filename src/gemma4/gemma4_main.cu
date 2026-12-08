@@ -40,6 +40,11 @@
 #include <string>
 #include <unordered_map>
 #include <thread>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <random>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -1131,46 +1136,179 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // --serve: Mantissa's engine protocol, one request at a time, a fresh context each (no prefix reuse yet)
-    std::printf("INFO engine=gemma4 engine_kind=gemma4 model=Gemma-4 ctx=%d experts_cached=%d\n", max_ctx, e.n_slots);
+    // --serve: Mantissa's engine protocol (serve/server.py's StrataEngine), one request at a time.  The context is kept
+    // between requests: a prompt that starts as the last one's tokens (the conversation so far) goes on from there.
+    // STOP during a request ends it (between passes and tokens).  Sampling: temperature, top_k, top_p, min_p, seed and
+    // the repetition / frequency / presence penalties (penalty_last_n, default 64); temperature 0 or none is greedy.
+    std::printf("INFO engine=gemma4 engine_kind=gemma4 model=Gemma-4 ctx=%d experts_cached=%d cpu_lane=%d\n", max_ctx,
+                e.n_slots, e.pool ? e.pool->size() : 0);
     std::printf("READY %d stop\n", max_ctx);
     std::fflush(stdout);
-    std::string line;
-    while (std::getline(std::cin, line)) {
+    std::mutex qm;
+    std::condition_variable qcv;
+    std::deque<std::string> lines;
+    bool eof = false;
+    std::atomic<bool> stop_flag{false};
+    std::thread reader([&] {
+        std::string l;
+        while (std::getline(std::cin, l)) {
+            if (!l.empty() && l.back() == '\r') l.pop_back();
+            if (l == "STOP" || l.rfind("STOP ", 0) == 0) { stop_flag = true; continue; }
+            std::lock_guard<std::mutex> g(qm);
+            lines.push_back(l);
+            qcv.notify_one();
+        }
+        std::lock_guard<std::mutex> g(qm);
+        eof = true;
+        qcv.notify_one();
+    });
+    reader.detach();
+    std::vector<int> ctx_ids;   // what the KV cache holds, position by position
+    std::mt19937_64 rng(12345);
+    for (;;) {
+        std::string line;
+        {
+            std::unique_lock<std::mutex> g(qm);
+            qcv.wait(g, [&] { return eof || !lines.empty(); });
+            if (lines.empty()) break;
+            line = lines.front();
+            lines.pop_front();
+        }
         std::stringstream ss(line);
         std::string cmd;
         ss >> cmd;
         if (cmd == "QUIT") break;
-        if (cmd != "GEN") continue;
+        if (cmd != "GEN") {
+            if (!cmd.empty()) { std::printf("ERR unknown command %s\n", cmd.c_str()); std::fflush(stdout); }
+            continue;
+        }
+        stop_flag = false;
         int max_new = 0;
         ss >> max_new;
-        std::string tok, ids_s;
         std::vector<std::string> rest;
-        while (ss >> tok) rest.push_back(tok);
+        for (std::string tok; ss >> tok;) rest.push_back(tok);
         if (rest.empty()) { std::printf("ERR no ids\n"); std::fflush(stdout); continue; }
-        ids_s = rest.back();   // key=value options before it: greedy only in this first engine
-        std::vector<int> ids = parse_ids(ids_s);
-        if (ids.empty() || (int) ids.size() + max_new > max_ctx) { std::printf("ERR context\n"); std::fflush(stdout); continue; }
+        float temp = 0.0f, top_p = 1.0f, min_p = 0.0f, pen_rep = 1.0f, pen_freq = 0.0f, pen_pres = 0.0f;
+        int top_k = 0, pen_n = 64;
+        for (size_t i = 0; i + 1 < rest.size(); ++i) {
+            const size_t eq = rest[i].find('=');
+            if (eq == std::string::npos) continue;
+            const std::string k = rest[i].substr(0, eq), v = rest[i].substr(eq + 1);
+            if (k == "temperature") temp = std::strtof(v.c_str(), nullptr);
+            else if (k == "top_p") top_p = std::strtof(v.c_str(), nullptr);
+            else if (k == "top_k") top_k = std::atoi(v.c_str());
+            else if (k == "min_p") min_p = std::strtof(v.c_str(), nullptr);
+            else if (k == "seed") rng.seed((uint64_t) std::strtoull(v.c_str(), nullptr, 10));
+            else if (k == "penalty_repeat") pen_rep = std::strtof(v.c_str(), nullptr);
+            else if (k == "penalty_freq") pen_freq = std::strtof(v.c_str(), nullptr);
+            else if (k == "penalty_present") pen_pres = std::strtof(v.c_str(), nullptr);
+            else if (k == "penalty_last_n") pen_n = std::atoi(v.c_str());
+        }
+        std::vector<int> ids = parse_ids(rest.back());
+        if (ids.empty() || (int) ids.size() + max_new > max_ctx) {
+            std::printf("ERR context: %zu + %d tokens, the engine holds %d\n", ids.size(), max_new, max_ctx);
+            std::fflush(stdout);
+            continue;
+        }
+        // the prompt's start the KV cache already has (the last token always run again: its logits are needed).  A
+        // sliding layer's ring keeps the last window + chunk positions: going back further than a pass recomputes
+        // the window before the common start.
+        size_t common = 0;
+        while (common < ctx_ids.size() && common < ids.size() && ctx_ids[common] == ids[common]) ++common;
+        if (common == ids.size()) --common;
+        size_t from = common;
+        if (ctx_ids.size() > common + (size_t) e.chunk) from = common > (size_t) e.c.window ? common - e.c.window : 0;
+        ctx_ids.resize(from);
         const double t0 = now_s();
-        for (size_t p0 = 0; p0 < ids.size(); p0 += (size_t) chunk) {
+        bool cancelled = false;
+        for (size_t p0 = from; p0 < ids.size(); p0 += (size_t) chunk) {
+            if (stop_flag) { cancelled = true; break; }
             const int n = (int) std::min(ids.size() - p0, (size_t) chunk);
             e.forward(ids.data() + p0, n, (int) p0, p0 + n == ids.size());
+            ctx_ids.insert(ctx_ids.end(), ids.begin() + p0, ids.begin() + p0 + n);
+            const double ms = (now_s() - t0) * 1e3;
+            std::printf("PP %zu %zu %.0f %.1f %zu\n", p0 + n, ids.size(), ms, (p0 + n - from) / (ms / 1e3), from);
+            std::fflush(stdout);
         }
         const double t1 = now_s();
-        std::printf("PP %zu %zu %.0f %.1f 0\n", ids.size(), ids.size(), (t1 - t0) * 1e3, ids.size() / (t1 - t0));
-        std::fflush(stdout);
+        if (cancelled) {
+            ctx_ids.clear();   // (a pass may have been cut: start over next time)
+            std::printf("DONE 0 %zu %.1f 0 cancel 0 0 0\n", ids.size(), (t1 - t0) * 1e3);
+            std::fflush(stdout);
+            continue;
+        }
         int n_out = 0;
         const char* reason = "length";
+        std::vector<int> recent(ids.end() - std::min<size_t>(ids.size(), (size_t) std::max(pen_n, 0)), ids.end());
+        std::vector<float> lg(e.c.n_vocab);
         for (; n_out < max_new; ++n_out) {
-            const int t = e.argmax();
+            if (stop_flag) { reason = "cancel"; break; }
+            const float* raw = e.h_logits + (size_t) e.last_row * e.c.n_vocab;
+            int t;
+            const bool pens = pen_n != 0 && (pen_rep != 1.0f || pen_freq != 0.0f || pen_pres != 0.0f);
+            if (temp <= 0.0f && !pens) {
+                t = e.argmax();
+            } else {
+                std::copy(raw, raw + e.c.n_vocab, lg.begin());
+                if (pens) {
+                    std::unordered_map<int, int> cnt;
+                    for (int r : recent) ++cnt[r];
+                    for (auto& [id, n] : cnt) {
+                        float& v = lg[id];
+                        v = v > 0 ? v / pen_rep : v * pen_rep;
+                        v -= pen_freq * n + pen_pres;
+                    }
+                }
+                if (temp <= 0.0f) {
+                    t = (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
+                } else {
+                    // the 64 best, then top_k, min_p and top_p over them, softmax at the temperature
+                    const int K = 64;
+                    std::vector<int> cand(e.c.n_vocab);
+                    for (int i = 0; i < e.c.n_vocab; ++i) cand[i] = i;
+                    std::partial_sort(cand.begin(), cand.begin() + K, cand.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+                    int k = (top_k > 0 && top_k < K) ? top_k : K;
+                    std::vector<double> pr(k);
+                    double z = 0;
+                    for (int i = 0; i < k; ++i) z += (pr[i] = std::exp(((double) lg[cand[i]] - lg[cand[0]]) / temp));
+                    int keep = k;
+                    if (min_p > 0) {
+                        for (int i = 0; i < k; ++i)
+                            if (pr[i] < min_p * pr[0]) { keep = std::max(1, i); break; }
+                    }
+                    if (top_p < 1.0f) {
+                        double c = 0;
+                        for (int i = 0; i < keep; ++i) {
+                            c += pr[i] / z;
+                            if (c >= top_p) { keep = i + 1; break; }
+                        }
+                    }
+                    double zk = 0;
+                    for (int i = 0; i < keep; ++i) zk += pr[i];
+                    double r = std::uniform_real_distribution<double>(0.0, zk)(rng);
+                    t = cand[keep - 1];
+                    for (int i = 0; i < keep; ++i) {
+                        if ((r -= pr[i]) <= 0) { t = cand[i]; break; }
+                    }
+                }
+            }
             std::printf("T %d\n", t);
             std::fflush(stdout);
+            if (pen_n != 0) {
+                recent.push_back(t);
+                if (pen_n > 0 && (int) recent.size() > pen_n) recent.erase(recent.begin());
+            }
             if (is_eos(t)) { reason = "stop"; ++n_out; break; }
-            if (n_out + 1 < max_new) e.forward(&t, 1, (int) (ids.size() + n_out), true);
+            if (n_out + 1 < max_new) {
+                if ((int) ctx_ids.size() >= max_ctx) { reason = "length"; ++n_out; break; }
+                e.forward(&t, 1, (int) ctx_ids.size(), true);
+                ctx_ids.push_back(t);
+            }
         }
         const double t2 = now_s();
         std::printf("DONE %d %zu %.1f %.1f %s 0 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (t2 - t1) * 1e3, reason);
         std::fflush(stdout);
     }
-    return 0;
+    std::fflush(stdout);
+    std::_Exit(0);   // (the reader thread may still be blocked on stdin)
 }

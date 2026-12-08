@@ -165,6 +165,10 @@ if [ -n "$ENG" ]; then
     say "CPU lane, $th threads: exit $? $(grep -E '^prompt' "$R/lane$th.txt")"
     grep '^generated' "$R/lane$th.txt" | cut -c1-120 >> "$S"
   done
+  # --serve, as the server speaks to it
+  timeout 900 "$PY" tools/gemma4/serve_smoke.py "$ENG" "$G/$F" "$R/prompt.ids" > "$R/serve.txt" 2>&1
+  say "serve: exit $?"
+  grep -v '^INFO' "$R/serve.txt" | cut -c1-220 >> "$S"
   # a long prompt (the question 27 times, ~1000 tokens): prefill in passes of 64 and 256
   "$PY" -c "import sys; t=open(sys.argv[1]).read().split(); print(' '.join(t[:1] + t[1:] * 27))" "$R/prompt.ids" > "$R/long.ids"
   for ch in 64 256; do
