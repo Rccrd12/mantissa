@@ -143,7 +143,7 @@ if [ -n "$ENG" ]; then
   timeout 1800 "$ENG" --model "$G/$F" --tokens "@$G/ref-cpu.tokens" --dump "$R/dump" --max-context 1024 > "$R/teacher.txt" 2>&1
   say "real, teacher-forced over llama.cpp's tokens: exit $?"
   grep -E '^gemma4:|^prompt' "$R/teacher.txt" | tail -6 >> "$S"
-  "$PY" tools/gemma4_compare.py llama "$G/ref-cpu" "$R/dump" 2>&1 | tail -3 >> "$S"
+  "$PY" tools/gemma4_compare.py llama "$G/ref-cpu" "$R/dump" 2>&1 | tail -4 >> "$S"
   say "compare: exit $?"
   head -1 "$G/ref-cpu.tokens" > "$R/prompt.ids"
   timeout 1800 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 > "$R/gen.txt" 2>&1
@@ -171,32 +171,16 @@ PYEOF
   say '```'
 fi
 
-# 7. ref/gemma4.py against llama.cpp: the tiny random model, then the real one over the reference's tokens
-say ""
-say "### ref/gemma4.py against llama.cpp"
-say ""
-say '```'
-"$PY" tests/gemma4_ref_test.py 2>&1 | tail -3 >> "$S"
-t0=$(date +%s)
-"$PY" tests/gemma4_ref_check.py "$G/ref-cpu" "$G/$F" 2>&1 | tail -3 >> "$S"
-say "(the real model: $(( $(date +%s) - t0 )) s)"
-say '```'
-
-# 8. which of unsloth's quants have experts the GPU kernels read (no Q5_1): their headers, by ranged requests
-say ""
-say "### unsloth's quants: the experts' types"
-say ""
-for q in $(grep -E '\.gguf$' "$OUT/hf-files.txt" | grep -v -i -E 'mmproj|mtp|bf16|f16|-0000[2-9]-' ); do
-  "$PY" tools/gguf_inspect.py --json "hf:$HF/$q" > "$OUT/inspect-$(basename "$q").json" 2>"$OUT/inspect-$(basename "$q").err"
-  "$PY" - "$OUT/inspect-$(basename "$q").json" "$q" >> "$S" <<'PYEOF'
-import json, sys
-try:
-    r = json.load(open(sys.argv[1]))
-except Exception as e:
-    print(f"- {sys.argv[2]}: unreadable ({e})"); sys.exit()
-gib = lambda b: f"{b / 2**30:.2f} GiB"
-print(f"- {sys.argv[2]}: experts {', '.join(f'{k} {v}' for k, v in r.get('types', {}).items())}; "
-      f"no GPU kernel: {', '.join(r.get('types_without_gpu_kernel') or []) or 'none'}; "
-      f"routed {gib(r.get('bytes', {}).get('experts', 0))}, {gib(r.get('routed_bytes_a_token', 0))} a token")
-PYEOF
-done
+# 7. ref/gemma4.py on the real model over the same tokens: every layer against the engine's, and both sets of logits
+#    against llama.cpp's (which of the three is off)
+if [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then
+  say ""
+  say "### the real model: ref/gemma4.py, the engine and llama.cpp"
+  say ""
+  say '```'
+  t0=$(date +%s)
+  timeout 3600 "$PY" tools/gemma4_compare.py ref "$G/$F" "$OUT/real/dump" --llama "$G/ref-cpu" > "$OUT/real/ref.txt" 2>&1
+  say "exit $? in $(( $(date +%s) - t0 )) s"
+  tail -40 "$OUT/real/ref.txt" >> "$S"
+  say '```'
+fi

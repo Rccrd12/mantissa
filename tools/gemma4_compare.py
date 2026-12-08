@@ -30,6 +30,23 @@ def compare_logits(other, mine):
             "top1": float((a.argmax(-1) == b.argmax(-1)).mean())}
 
 
+def worst_rows(other, mine, k=6):
+    """the rows where the two disagree most: (row, KL, the other's top token, mine)"""
+    n = min(other.shape[0], mine.shape[0])
+    a, b = lsm(other[:n].astype(np.float64)), lsm(mine[:n].astype(np.float64))
+    kl = (np.exp(a) * (a - b)).sum(-1)
+    return [(int(i), float(kl[i]), int(a[i].argmax()), int(b[i].argmax())) for i in np.argsort(-kl)[:k]]
+
+
+def read_llama(prefix):
+    other = np.fromfile(prefix + ".logits", dtype=np.float32)
+    lines = pathlib.Path(prefix + ".tokens").read_text().split("\n")
+    n_tok = sum(len(x.split()) for x in lines)
+    if other.size % n_tok:
+        sys.exit(f"{prefix}.logits: {other.size} floats are not a whole number of rows of {n_tok} tokens")
+    return other.reshape(n_tok, -1)
+
+
 def fmt(r):
     return " ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in r.items())
 
@@ -41,18 +58,13 @@ def main():
     ap.add_argument("dir")
     ap.add_argument("--top1", type=float, default=0.95)
     ap.add_argument("--kl", type=float, default=0.05)
+    ap.add_argument("--llama", default="", help="ref mode: llama_logits' PREFIX, its logits compared with both")
     a = ap.parse_args()
     d = pathlib.Path(a.dir)
     mine = np.fromfile(d / "logits.f32", dtype=np.float32)
     if a.mode == "llama":
-        other = np.fromfile(a.src + ".logits", dtype=np.float32)
-        lines = pathlib.Path(a.src + ".tokens").read_text().split("\n")
-        n_tok = sum(len(x.split()) for x in lines)
-        n_vocab = other.size // n_tok if other.size % n_tok == 0 else None
-        if n_vocab is None:
-            sys.exit(f"{a.src}.logits: {other.size} floats are not a whole number of rows of {n_tok} tokens")
-        other = other.reshape(-1, n_vocab)
-        mine = mine.reshape(-1, n_vocab)
+        other = read_llama(a.src)
+        mine = mine.reshape(-1, other.shape[1])
     else:
         from ref.gemma4 import Ref
         toks = [int(t) for t in (d / "tokens.txt").read_text().split()]
@@ -69,7 +81,12 @@ def main():
             ref = dump[f"blk.{L}.out"][: m.shape[0]].astype(np.float64)
             err = np.abs(m - ref).max() / (np.abs(ref).max() + 1e-30)
             print(f"blk.{L}.out: rel err {err:.3g}")
+        if a.llama:
+            ll = read_llama(a.llama)
+            print("ref vs llama.cpp:", fmt(compare_logits(ll, other)))
+            print("engine vs llama.cpp:", fmt(compare_logits(ll, mine)))
     res = compare_logits(other, mine)
+    print("worst rows (row, KL, theirs, mine):", " ".join(f"({r} {k:.3g} {x} {y})" for r, k, x, y in worst_rows(other, mine)))
     print("logits:", fmt(res))
     sys.exit(0 if res["top1"] >= a.top1 and res["max_kl"] < a.kl else 1)
 
