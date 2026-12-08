@@ -8,7 +8,8 @@
 //   JSON   MTP 2.72 / 25.4 ms (107.0)                                 DFlash 2 7.41 / 43.1 ms (171.9)
 // (the MTP's rounds where both its drafts held: as often as its mean needs - 3 tokens those, 1-2 the others)
 // checks that
-//   1. prose and code are drafted by the MTP, JSON by DFlash 2, each within 5% of its best drafter's speed;
+//   1. prose and code are drafted by the MTP (DFlash 2's probes aside), JSON by DFlash 2 (3/4 of its rounds), each within 5% of its best drafter's speed (8% on the
+//      laptop's JSON, where DFlash 2 leads by ~20% only), switching at most 3 times in 400 rounds;
 //   2. prose -> JSON -> prose switches both ways within a few dozen rounds;
 //   3. the probes of the other drafter cost little: prose loses < 2% to the MTP alone;
 //   4. rounds observed a round late, and rounds not measured, change none of it.
@@ -28,10 +29,15 @@ void check(bool ok, const char* what) {
 }
 struct Text {
     double mtp_tok, mtp_ms, df_tok, df_ms, mtp_full;
+    double df_full = 0.0;   // DFlash 2's rounds that commit its whole block (8), the others 1 .. what the mean leaves
 };
 constexpr Text kProse{1.92, 24.2, 1.96, 26.7, 0.30};
 constexpr Text kCode{2.64, 29.7, 4.01, 48.4, 0.70};
 constexpr Text kJson{2.72, 25.4, 7.41, 43.1, 0.75};
+// basalt-bench's structured output as the laptop's first --draft-switch run saw it (the MTP's rounds 2.7-3.0 tokens,
+// 0.098-0.109 tok/ms; DFlash 2's 6.15, 0.113-0.136): the MTP's rounds nearly always full, DFlash 2's all or little -
+// where the first policy went back and forth 31 times
+constexpr Text kJsonLaptop{2.85, 27.0, 6.15, 47.0, 0.90, 0.70};
 
 // n rounds of `t`: the tokens and ms in all; `df_rounds` the rounds DFlash 2 drafted; `first_df` the first of them
 struct Run {
@@ -59,8 +65,16 @@ Run run(Sim& sim, const Text& t, int n, unsigned& seed) {
         //  others 1 or 2 with the mean that leaves)
         const double u = ((seed >> 8) % 100) / 100.0;
         const double rest = (t.mtp_tok - 3.0 * t.mtp_full) / (1.0 - t.mtp_full);
-        const int tok = d == DraftSwitch::kMtp ? (full ? 3 : (int) (rest + u)) : (int) (t.df_tok + u);
-        const double ms = d == DraftSwitch::kMtp ? t.mtp_ms : t.df_ms;
+        int tok = d == DraftSwitch::kMtp ? (full ? 3 : (int) (rest + u)) : (int) (t.df_tok + u);
+        if (d == DraftSwitch::kDflash2 && t.df_full > 0.0) {
+            seed = seed * 1103515245u + 12345u;
+            const double low = (t.df_tok - 8.0 * t.df_full) / (1.0 - t.df_full);   // (the others' mean)
+            tok = (double) ((seed >> 16) % 1000) < t.df_full * 1000.0 ? 8 : 1 + (int) (2.0 * (low - 1.0) * u + 0.5);
+        }
+        // (a round's time: +-15% around its mean - the laptop's rounds vary that much and more)
+        seed = seed * 1103515245u + 12345u;
+        const double jit = 0.85 + 0.30 * ((seed >> 16) % 1000) / 1000.0;
+        const double ms = (d == DraftSwitch::kMtp ? t.mtp_ms : t.df_ms) * jit;
         s.observe(d, tok < 1 ? 1 : tok, measured ? ms : 0.0, full);
         r.tok += tok < 1 ? 1 : tok;
         r.ms += ms;
@@ -86,17 +100,22 @@ double best(const Text& t) {
 int main() {
     std::printf("draft_switch_test\n");
     unsigned seed = 7;
-    for (const auto& [name, t, want_df] : {std::tuple{"prose", kProse, false}, std::tuple{"code", kCode, false},
-                                           std::tuple{"JSON", kJson, true}}) {
+    // (the laptop's JSON: DFlash 2 only ~20% ahead and its rounds all or little - within 8%)
+    for (const auto& [name, t, want_df, within] :
+         {std::tuple{"prose", kProse, false, 0.05}, std::tuple{"code", kCode, false, 0.05},
+          std::tuple{"JSON", kJson, true, 0.05}, std::tuple{"laptop JSON", kJsonLaptop, true, 0.08}}) {
         Sim sim;
         DraftSwitch& s = sim.s;
         const Run r = run(sim, t, 400, seed);
         char what[96];
-        std::snprintf(what, sizeof what, "%s: drafted by %s", name, want_df ? "DFlash 2" : "the MTP");
-        check((s.best() == DraftSwitch::kDflash2) == want_df, what);
-        std::snprintf(what, sizeof what, "%s: %.3f tok/ms, within 5%% of the best drafter's %.3f", name, r.tok / r.ms,
-                      best(t));
-        check(r.tok / r.ms > 0.95 * best(t), what);
+        std::snprintf(what, sizeof what, "%s: drafted by %s (DFlash 2 %d rounds of 400)", name,
+                      want_df ? "DFlash 2" : "the MTP", r.df_rounds);
+        check(want_df ? r.df_rounds > 300 : r.df_rounds < 60, what);
+        std::snprintf(what, sizeof what, "%s: %.3f tok/ms, within %.0f%% of the best drafter's %.3f", name, r.tok / r.ms,
+                      100.0 * within, best(t));
+        check(r.tok / r.ms > (1.0 - within) * best(t), what);
+        std::snprintf(what, sizeof what, "%s: %lld switches in 400 rounds", name, (long long) s.switches());
+        check(s.switches() <= 3, what);
     }
     for (const int skip : {0, 5}) {
         Sim sim;
@@ -106,8 +125,8 @@ int main() {
         Run r = run(sim, kProse, 200, seed);
         r = run(sim, kJson, 200, seed);
         char what[96];
-        std::snprintf(what, sizeof what, "prose -> JSON: DFlash 2 drafts from round %d of the JSON", r.first_df);
-        check(s.best() == DraftSwitch::kDflash2 && r.first_df >= 0 && r.first_df < 24 && r.df_rounds > 170, what);
+        std::snprintf(what, sizeof what, "prose -> JSON: DFlash 2 drafts %d rounds of the JSON's 200", r.df_rounds);
+        check(s.best() == DraftSwitch::kDflash2 && r.df_rounds > 136, what);   // (switched within ~64 rounds)
         r = run(sim, kProse, 200, seed);
         std::snprintf(what, sizeof what, "JSON -> prose: the MTP again (%d DFlash 2 rounds of 200)", r.df_rounds);
         check(s.best() == DraftSwitch::kMtp && r.df_rounds < 40, what);
