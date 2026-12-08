@@ -12,6 +12,22 @@ say() { echo "$@" | tee -a "$S"; }
 PY=$HOME/mantissa-ab/head/.venv/bin/python
 [ -x "$PY" ] || PY=python3
 
+say "## Kernels"
+say ""
+export PATH=/usr/local/cuda/bin:$PATH
+# Q4_1 / Q5_1 matvec (Gemma 4's experts' down projections), against a CPU sum over the GPU's own Q8_1 activations
+if nvcc -O3 -std=c++17 --use_fast_math -arch=sm_120 -Iinclude -Ithird_party/ggml tests/q41_q51_mmvq_test.cu \
+     src/kernels/cuda/native_mmvq.cu src/kernels/cuda/iq_kernels.cu src/kernels/cuda/pdl.cu \
+     -o "$OUT/q41_q51_mmvq_test" > "$OUT/q41_q51-build.log" 2>&1; then
+  "$OUT/q41_q51_mmvq_test" > "$OUT/q41_q51.txt" 2>&1
+  say "- Q4_1/Q5_1 matvec: exit $? ($(tail -1 "$OUT/q41_q51.txt"))"
+  grep -E '^FAIL' "$OUT/q41_q51.txt" | head -5 | sed 's/^/    /' | tee -a "$S"
+else
+  say "- Q4_1/Q5_1 matvec: build FAILED"; tail -20 "$OUT/q41_q51-build.log" | sed 's/^/    /' | tee -a "$S"
+fi
+rm -f "$OUT/q41_q51_mmvq_test"
+say ""
+
 say "## Gemma 4 26B-A4B: the reference"
 say ""
 # 1. the model, from Hugging Face (downloaded once)

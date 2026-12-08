@@ -97,6 +97,16 @@ struct Q80Block {
     half d;
     int8_t qs[32];
 };
+// the affine 32-element formats (Gemma 4's experts' down projections: their 704 inputs take no 256-element K type)
+struct Q41Block {
+    half2 dm;
+    uint8_t qs[16];
+};
+struct Q51Block {
+    half2 dm;
+    uint8_t qh[4];
+    uint8_t qs[16];
+};
 struct IQ4NLBlock {
     half d;
     uint8_t qs[16];
@@ -120,6 +130,8 @@ static_assert(sizeof(Q40Block) == 18 && alignof(Q40Block) == 2 && offsetof(Q40Bl
 static_assert(sizeof(Q50Block) == 22 && alignof(Q50Block) == 2 &&
               offsetof(Q50Block, qh) == 2 && offsetof(Q50Block, qs) == 6);
 static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
+static_assert(sizeof(Q41Block) == 20 && offsetof(Q41Block, qs) == 4);
+static_assert(sizeof(Q51Block) == 24 && offsetof(Q51Block, qh) == 4 && offsetof(Q51Block, qs) == 8);
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
 
 __device__ __forceinline__ float warp_sum(float x) {
@@ -711,6 +723,47 @@ __device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
     const float2 ds = __half22float2(x->ds);
     const float d = w->d;
     return d * (sumi * ds.x - 8 * ds.y);
+}
+
+// Q4_1 / Q5_1: d * code + m, llama.cpp's vec_dot_q{4,5}_1_q8_1: the m term times the Q8_1 block's sum, halved because
+// two threads (VDR = 2 of the block's 4 ints a thread) each add it
+__device__ __forceinline__ float small_q8_dot(const Q41Block* __restrict__ w,
+                                             const Q81Block* __restrict__ x, int iqs) {
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int v = load_int_b2(w->qs, iqs + i);
+        sumi = __dp4a((v >> 0) & 0x0f0f0f0f, reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
+        sumi = __dp4a((v >> 4) & 0x0f0f0f0f, reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
+    }
+    const float2 dm = __half22float2(w->dm);
+    const float2 ds = __half22float2(x->ds);
+    return sumi * dm.x * ds.x + dm.y * ds.y * 0.5f;
+}
+
+__device__ __forceinline__ float small_q8_dot(const Q51Block* __restrict__ w,
+                                             const Q81Block* __restrict__ x, int iqs) {
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int vl = load_int_b2(w->qs, iqs + i);
+        const int vh = load_int_b2(w->qh, 0) >> (4 * (iqs + i));
+        int vi0 = (vl >> 0) & 0x0f0f0f0f;
+        vi0 |= (vh << 4) & 0x00000010;
+        vi0 |= (vh << 11) & 0x00001000;
+        vi0 |= (vh << 18) & 0x00100000;
+        vi0 |= (vh << 25) & 0x10000000;
+        sumi = __dp4a(vi0, reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
+        int vi1 = (vl >> 4) & 0x0f0f0f0f;
+        vi1 |= (vh >> 12) & 0x00000010;
+        vi1 |= (vh >> 5) & 0x00001000;
+        vi1 |= (vh << 2) & 0x00100000;
+        vi1 |= (vh << 9) & 0x10000000;
+        sumi = __dp4a(vi1, reinterpret_cast<const int*>(x->qs)[iqs + i + 4], sumi);
+    }
+    const float2 dm = __half22float2(w->dm);
+    const float2 ds = __half22float2(x->ds);
+    return sumi * dm.x * ds.x + dm.y * ds.y * 0.5f;
 }
 
 __device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
@@ -1427,6 +1480,26 @@ void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
     small_f32<Q50Block, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+void native_q4_1_mmvq(const void* weights, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int ncols, void* stream) {
+    small_mmvq<Q41Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+void native_q4_1_f32(const void* weights, const float* x, void* scratch_q8_1,
+                      float* y, int n_in, int n_out, int ncols, void* stream) {
+    small_f32<Q41Block, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+void native_q5_1_mmvq(const void* weights, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int ncols, void* stream) {
+    small_mmvq<Q51Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+void native_q5_1_f32(const void* weights, const float* x, void* scratch_q8_1,
+                      float* y, int n_in, int n_out, int ncols, void* stream) {
+    small_f32<Q51Block, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
+}
+
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -1448,7 +1521,7 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == 2 || ggml_type == 6 || ggml_type == 8 || ggml_type == 11 ||
+    return ggml_type == 2 || ggml_type == 3 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
            ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
@@ -1458,7 +1531,9 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     int block_elems, block_bytes;
     switch (ggml_type) {
     case 2: block_elems = 32; block_bytes = 18; break;
+    case 3: block_elems = 32; block_bytes = 20; break;
     case 6: block_elems = 32; block_bytes = 22; break;
+    case 7: block_elems = 32; block_bytes = 24; break;
     case 8: block_elems = 32; block_bytes = 34; break;
     case 20: block_elems = 32; block_bytes = 18; break;
     case 11: block_elems = 256; block_bytes = 110; break;
@@ -1484,7 +1559,9 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  int n_in, int n_out, int ncols, void* stream) {
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 3: native_q4_1_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 7: native_q5_1_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 8: native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 20: native_iq4_nl_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 11: native_q3_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
