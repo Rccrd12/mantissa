@@ -10,7 +10,9 @@ model.safetensors, ~0.8 GB) when DIR has no model.safetensors yet.
 
 Arms, each prompt (code, math, chat) in turn: base (--mtp --spec 2), df (--dflash2, the cost-aware window up to 8),
 df8 (--dflash2 --dflash2-t 8: every window 8 rows), mtp3, mtp4, mtp5 and mtp8 (base at --spec 3, 4, 5 and 8: 2, 3, 4
-and 7 drafts a round - with the MTP drafter built from Qwen's updated MTP layer, 2.0.1's default is --spec 3), dfbf (df with --dflash2-weights bf16), dfbf8 (df8 likewise).
+and 7 drafts a round - with the MTP drafter built from Qwen's updated MTP layer, 2.0.1's default is --spec 3), mtp3p
+(mtp3 with --spec-min-p 0.3, 2.0.1's setup), auto (Drafting Auto: --draft-switch, both drafters, DFlash 2's windows up
+to --spec and the MTP's at 3 with min-p 0.3), dfbf (df with --dflash2-weights bf16), dfbf8 (df8 likewise).
 Prints a table and writes results.json beside the logs.
 
 --prompts bconv,bstruct,bprose runs basalt-bench's three decode prompts (bench/basalt-fixtures: its token ids as they
@@ -132,6 +134,7 @@ def run(cmd, log: Path, env=None):
         import hashlib
         r["out_sha"] = hashlib.sha256(m.group(1).strip().encode()).hexdigest()[:12]
     for key, pat in (("windows", r"^window sizes\s+(.*)$"), ("dflash2", r"^dflash2\s+(.*)$"),
+                     ("switch", r"^draft switch\s+(.*)$"),
                      ("costs", r"^window costs \(ms\)\s+(.*)$"), ("verify", r"^verify window\s+(.*)$"),
                      ("accepted", r"^accepted per round\s+(.*)$"), ("pool", r"^pool multi\s+(.*)$"),
                      ("pcie", r"^pcie experts\s+(.*)$"), ("dispatch", r"^dispatch\s+(.*)$"),
@@ -216,6 +219,10 @@ def main():
     all_arms = {
         "base": ["--mtp", a.mtp, "--spec", "2"],
         "mtp3": ["--mtp", a.mtp, "--spec", "3"],
+        "mtp3p": ["--mtp", a.mtp, "--spec", "3", "--spec-min-p", "0.3"],
+        # (Drafting Auto: both drafters, each round drafted by the one paying on the text - the MTP's rounds as mtp3p's)
+        "auto": ["--mtp", a.mtp, "--dflash2", a.dflash2, "--spec", spec, "--mtp-max-t", "3", "--spec-min-p", "0.3",
+                 "--draft-switch"],
         "mtp4": ["--mtp", a.mtp, "--spec", "4"],
         "mtp5": ["--mtp", a.mtp, "--spec", "5"],
         "mtp8": ["--mtp", a.mtp, "--spec", "8"],
@@ -264,7 +271,7 @@ def main():
         print(f"{name:5} {n:6} {med(pick('tps')):>6} {med(pick('tok_round')):>9} {med(pick('ms_round')):>9} "
               f"{med(pick('accept')):>7}")
         last = rs[-1]
-        for k in ("dflash2", "dflash2_gpu", "costs", "windows", "accepted", "verify", "stages", "pool", "pcie", "dispatch",
+        for k in ("switch", "dflash2", "dflash2_gpu", "costs", "windows", "accepted", "verify", "stages", "pool", "pcie", "dispatch",
                   "probe", "cache_slots"):
             if k in last:
                 print(f"      {k}: {last[k]}")

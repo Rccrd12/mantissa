@@ -37,6 +37,13 @@ prose are back at 1 draft's speed or above.
 DFlash 2 still writes structured output much faster (7.4 tokens a round): it stays one switch away, under Drafting on
 the Models page. `--mtp-max-t 2` drafts 1 token a round again.
 
+**Drafting Auto: the MTP and DFlash 2 take turns by the text** (the engine's `--draft-switch`), offered on the Models
+page where both drafters are on the PC. Both stay loaded and follow every committed token; each round drafts with the
+one that has been committing more tokens a millisecond lately, the other tried for 3 rounds every 48 (and DFlash 2 at
+once after 4 rounds where every MTP draft held, the sign of predictable text). In a simulation at the laptop's measured
+speeds prose and code stay on the MTP, JSON goes to DFlash 2 within its first rounds, each within 5% of its faster
+drafter, and the trials cost 0.3% on prose. Not the default until it is measured on the laptop.
+
 **Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
 windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
 

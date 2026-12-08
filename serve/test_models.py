@@ -867,6 +867,37 @@ class Quants(Served):
         self.assertIn(head.resolve(), M.runs_from(off))
         self.assertNotIn(str(head.parent), [i["path"] for i in M.leftovers(self.d)["items"]])
 
+    def test_auto_drafting_keeps_both_drafters(self):
+        """Drafting Auto (both drafters loaded, the engine's --draft-switch): offered only with DFlash 2 and the MTP on
+        this PC; DFlash 2's 8 rows, the MTP's rounds at its own window; the other choices take the switch away."""
+        cfg = json.loads(self.cfg.read_text())
+        self.assertIn("auto", M.choices(cfg)["draft"])
+        mtp = Path(M.flag(cfg["args"], "--mtp"))
+        (mtp / "source.json").write_text(json.dumps({"file": "mtp.gguf", "layer": "2026-12-07"}))
+        auto = M.apply(M.apply(cfg, {"draft": "mtp"}), {"draft": "auto"})
+        a = auto["args"]
+        self.assertEqual(M.settings_of(auto)["draft"], "auto")
+        self.assertIn(M.DRAFT_SWITCH, a)
+        self.assertEqual((M.flag(a, "--spec"), M.flag(a, "--mtp-max-t")), ("8", "3"))
+        self.assertTrue(M.flag(a, "--dflash2") and M.flag(a, "--mtp"))
+        self.assertNotIn("dflash2_off", auto)
+        df = M.apply(auto, {"draft": "dflash2"})
+        self.assertNotIn(M.DRAFT_SWITCH, df["args"])
+        self.assertEqual((M.flag(df["args"], "--spec"), M.flag(df["args"], "--mtp-max-t")), ("8", None))
+        self.assertEqual(M.settings_of(df)["draft"], "dflash2")
+        back = M.apply(auto, {"draft": "mtp"})
+        self.assertNotIn(M.DRAFT_SWITCH, back["args"])
+        self.assertEqual((M.flag(back["args"], "--spec"), M.flag(back["args"], "--dflash2")), ("3", None))
+        self.assertTrue(back["dflash2_off"])
+        self.assertEqual(M.settings_of(M.apply(back, {"draft": "auto"}))["draft"], "auto")
+        self.assertEqual(M.flag(M.apply(auto, {"draft": "none"})["args"], "--mtp-max-t"), "1")
+        self.assertEqual(M.turbo_patch(auto), {})                 # (Turbo leaves Auto as it is)
+        cfg.pop("dflash2_off", None)
+        cfg["args"] = [x for x in M.drop_flag(M.drop_flag(cfg["args"], "--dflash2"), "--dflash2-vocab")]
+        self.assertNotIn("auto", M.choices(cfg)["draft"])
+        with self.assertRaisesRegex(ValueError, "DFlash 2"):
+            M.apply(cfg, {"draft": "auto"})
+
 
 if __name__ == "__main__":
     unittest.main()
