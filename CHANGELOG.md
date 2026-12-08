@@ -7,6 +7,19 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**Fewer Chinese characters and English words in Qwen4's Italian.** Qwen4-35B-A3B mixes other languages' words into
+its answers (in BF16 too, on every engine). The engine now applies yi-sudo's language correction (qwen4-langfix,
+Apache-2.0): it reads from the model's own state which language is being written and lowers the scripts that language
+practically never uses. The setup downloads its 30 MB file; `--no-langfix` leaves it out.
+
+**Tool calls: a `</parameter>` inside a value no longer cuts it.** Writing an XML file, or code that writes the tag,
+through a tool call lost everything after it (the same bug as Qwen's own parser, Qwen/Qwen4-35B-A3B #72).
+
+**The n-gram table in Q8_0, as an option.** `--setup --ngram-table q8_0` downloads unsloth's Q8_0 copy of the 20B
+n-gram table (21.8 GB on disk, much closer to the original than each quant's IQ4_NL one) and uses it.
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and
