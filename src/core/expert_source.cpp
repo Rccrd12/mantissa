@@ -1862,6 +1862,15 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
     // the stagers: a quarter of the hardware threads, 2 to 8 (MANTISSA_EXPERT_STAGERS sets it; 0: blob() assembles alone) -
     // or, where the misses are read unbuffered (Linux), the reads at once the drive serves fastest (measured once a drive)
     int stagers = std::clamp((int) std::thread::hardware_concurrency() / 4, 2, 8);
+#if defined(_WIN32)
+    // unbuffered, a stager waits on its read rather than computing: the NVMe wants many reads in flight (the 16 GB
+    // laptop runs: 16 stagers, Core Ultra 9 285H); the mapping's page-ins keep the count above
+    {
+        bool all_direct = !maps_.empty();
+        for (const Map& m : maps_) all_direct = all_direct && m.dfile != nullptr;
+        if (all_direct) stagers = 16;
+    }
+#endif
     std::string drive_said;
     if (const char* v = std::getenv("MANTISSA_EXPERT_STAGERS")) {
         stagers = std::clamp(std::atoi(v), 0, 64);

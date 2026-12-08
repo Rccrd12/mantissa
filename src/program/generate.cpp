@@ -2361,6 +2361,10 @@ int main(int argc, char** argv) {
           // (with the KV copy that grows still to come: it was pinned whole, before this choice, until it grew)
           !strata::core::arena_fits(strata::kernels::cpu::expert_layout().total + strata::core::qsa_kv_host_pending())));
     if (from_gguf) {
+        // the misses read unbuffered on Windows too (Linux always tries O_DIRECT): through the mapping they went into
+        // the page cache and the working set, which a 16 GB PC has no room for - the RAM tier is the cache; the 16 GB
+        // runs on the laptop were all measured so.  MANTISSA_EXPERT_DIRECT=0: through the mapping.
+        gguf_src.prefer_unbuffered(true);
         if (!gguf_src.open(o.native_preset, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::MAXT * K, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
