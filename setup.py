@@ -760,14 +760,14 @@ def calibrate_config(cfg_path: Path) -> bool:
     import calibrate as CAL
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     say()
-    say("  Tuning Mantissa for this PC: the output speed is measured with a few engine settings (the PCIe share, the")
-    say("  draft depth, the CPU threads). It takes about 5-10 minutes; the PC is busy meanwhile.")
+    say("  Tuning Mantissa for this PC: the output speed is measured with a few engine settings (the CPU threads, and")
+    say("  for some models the CPU lane, the PCIe share or the drafter). About 5 minutes; the PC is busy meanwhile.")
     try:
         res = CAL.run(cfg, say=say)
     except Exception as e:                             # never stops an install: the defaults stay
         warn(f"the tuning did not finish ({e}): the default settings stay")
         return False
-    cfg["args"] = CAL.apply(cfg["args"], res["settings"])
+    cfg["args"] = CAL.apply(cfg["args"], res["settings"], res.get("family", "qwen"))
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     st = load_settings()
     st.setdefault("calibration", {})[hardware_key(cfg)] = {"settings": res["settings"], "tok_s": res["report"].get("tok_s"),

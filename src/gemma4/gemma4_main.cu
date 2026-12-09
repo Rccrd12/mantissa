@@ -552,6 +552,7 @@ struct Engine {
     // the CPU from host memory while the GPU runs the cached ones; its copy goes to the cache on a stream of its own
     // (at most admit_per_layer a layer), so the cache keeps learning
     std::unique_ptr<g4cpu::Pool> pool;
+    bool lane_on = true;    // a request's cpu_lane=0 (tools/calibrate.py): this request's misses copied, not computed
     int cpu_max_t = 4, admit_per_layer = 2;
     // --overlap 1 (the default): a layer's missing experts are copied on the copy stream, all queued at once, while the
     // compute stream does the cached ones first (0: each copied on the compute stream just before it is used)
@@ -1365,7 +1366,7 @@ struct Engine {
                 CK(cudaMemcpyAsync(h_rl + c.n_expert, rl + c.n_expert, (size_t) c.n_expert * 4, cudaMemcpyDeviceToHost, s));
             }
             if (c.gemma) rms(a, l.pre_ffw2, z, E, T);
-            const bool lane = pool && n_slots > 0 && T <= cpu_max_t;
+            const bool lane = pool && lane_on && n_slots > 0 && T <= cpu_max_t;
             CK(cudaMemcpyAsync(h_rl, rl, (size_t) T * c.n_expert * 4, cudaMemcpyDeviceToHost, s));
             if (lane) CK(cudaMemcpyAsync(h_z, z, (size_t) T * E * 4, cudaMemcpyDeviceToHost, s));
             CK(cudaStreamSynchronize(s));
@@ -1956,8 +1957,9 @@ int main(int argc, char** argv) {
     if (vision && !e.c.gemma) die("--vision: this engine reads pictures for Gemma 4 only");
     std::string mname = e.c.gemma ? "Gemma-4" : e.spec.name.empty() ? e.spec.arch : e.spec.name;
     for (char& ch : mname) if (ch == ' ') ch = '-';
-    std::printf("INFO engine=gemma4 engine_kind=gemma4 model=%s ctx=%d experts_cached=%d cpu_lane=%d",
-                mname.c_str(), max_ctx, e.n_slots, e.pool ? e.pool->size() : 0);
+    std::printf("INFO engine=gemma4 engine_kind=gemma4 model=%s ctx=%d experts_cached=%d cpu_lane=%d mtp=%d "
+                "mtp_min_p=%.2f tune=cpu_lane,mtp_min_p",
+                mname.c_str(), max_ctx, e.n_slots, e.pool ? e.pool->size() : 0, mtp.empty() ? 0 : 1, e.m_min_p);
     if (vision) std::printf(" vision=on vision_lend=%llu", (unsigned long long) e.vision_lend_bytes(vis_need));
     std::printf("\n");
     std::printf("READY %d stop\n", max_ctx);
@@ -2025,6 +2027,8 @@ int main(int argc, char** argv) {
         // the thinking budget, as the server sends it (src/program/generate.cpp's): think_budget=N think_end=ID - after
         // N tokens of thinking the next one is ID (Gemma 4's <channel|>), whatever the model would have written
         long think_budget = 0, think_end = -1;
+        int req_lane = -1;
+        float req_min_p = -1.0f;
         for (size_t i = 0; i + 1 < rest.size(); ++i) {
             const size_t eq = rest[i].find('=');
             if (eq == std::string::npos) continue;
@@ -2040,7 +2044,12 @@ int main(int argc, char** argv) {
             else if (k == "penalty_last_n") pen_n = std::atoi(v.c_str());
             else if (k == "think_budget") think_budget = std::max(0L, std::atol(v.c_str()));
             else if (k == "think_end") think_end = std::atol(v.c_str());
+            // tools/calibrate.py's per-request settings (the server's strata_tune): this request only
+            else if (k == "cpu_lane") req_lane = std::atoi(v.c_str());
+            else if (k == "mtp_min_p") req_min_p = std::strtof(v.c_str(), nullptr);
         }
+        e.lane_on = req_lane != 0;
+        e.m_min_p = req_min_p >= 0.0f && req_min_p <= 1.0f ? req_min_p : mtp_min_p;
         long think_left = think_budget > 0 && think_end >= 0 ? think_budget : 0;
         bool force_end = false;
         std::vector<int> ids = parse_ids(rest.back());
