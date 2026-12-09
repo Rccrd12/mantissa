@@ -57,15 +57,15 @@ fi
 # 3. teacher-forced: the new kernel against the decode kernel, the model's logits
 if want parity; then
   say ""; say "## Parity: 4-bit KV prompt attention, tensor cores vs the decode kernel (every 8th position of 4,500 tokens)"; say ""
-  "$MPY" "$REPO_DIR/.github/attn_parity.py" "$MB" "$MCFG" "$OUT/parity" > "$OUT/parity.txt" 2>&1
+  PARITY_KV=${PARITY_KV:-nvfp4} "$MPY" "$REPO_DIR/.github/attn_parity.py" "$MB" "$MCFG" "$OUT/parity" > "$OUT/parity.txt" 2>&1
   say "exit $?"; cat "$OUT/parity.txt" >> "$S"
 fi
 # 4. prompt speed, A B A B: this branch against MANTISSA_PROMPT_ATTN_Q4=0 (the decode kernel, as before)
 if want speed; then
-  for KVF in nvfp4 q4_0 int8; do
-    L=${LENGTHS:-2200,5500,16384}; [ $KVF = q4_0 ] && L=16384
-    V="MANTISSA_PROMPT_ATTN_Q4=0"; [ $KVF = int8 ] && V="MANTISSA_PROMPT_ATTN_IMMA=0"
-    say ""; say "## Prompt speed, --kv $KVF (chunk 4096; the [...] arm = as before)"; say ""
+  for KVF in nvfp4 int8; do
+    L=${LENGTHS:-2200,5500,16384}; V="MANTISSA_PROMPT_ATTN_FP4=0|MANTISSA_PROMPT_ATTN_Q4=0"
+    [ $KVF = int8 ] && { L=16384; V=""; }
+    say ""; say "## Prompt speed, --kv $KVF (chunk 4096; [MANTISSA_PROMPT_ATTN_FP4=0] = gather to FP16, [..._Q4=0] = as before)"; say ""
     "$MPY" "$REPO_DIR/.github/vs_strata.py" --mantissa-config "mantissa=$MCFG" --repo "$MB" --out "$OUT/vs-$KVF" \
         --mantissa-variants "$V" --mantissa-extra "--kv $KVF" --chunk 4096 --lengths "$L" --cycles 2 > "$OUT/vs-$KVF.txt" 2>&1
     say "exit $?"
