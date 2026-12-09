@@ -147,11 +147,12 @@ static int block_of(int type, int& bytes) {
     return e;
 }
 
+// (the 4-row kernels' types without a dequantizer here - Q2_K, the i-quants - leave the lane off as before: on the
+// RTX 5060 runner's Xeon E5-2686 v4 the lane made those files slower, UD-Q2_K_XL 86 -> 50 tok/s and UD-Q3_K_XL 43 ->
+// 24 with MTP, their small experts cheaper to copy than to compute there; with the lane on for the other types,
+// those kernels still compute Q3_K)
 bool supported(int type) {
     int bytes = 0;
-#if defined(G4_HAVE_ROW4)
-    if (row4_kernel(type)) return true;
-#endif
     return block_of(type, bytes) != 0;
 }
 
