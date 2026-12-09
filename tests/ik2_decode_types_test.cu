@@ -32,7 +32,8 @@ const Ty TYPES[] = {
     {13, "Q5_K", 256, 176, {0, 2, -1}},    {14, "Q6_K", 256, 210, {208, -1, -1}}, {16, "IQ2_XXS", 256, 66, {0, -1, -1}},
     {17, "IQ2_XS", 256, 74, {0, -1, -1}},  {22, "IQ2_S", 256, 82, {0, -1, -1}},   {18, "IQ3_XXS", 256, 98, {0, -1, -1}},
     {21, "IQ3_S", 256, 110, {0, -1, -1}},  {19, "IQ1_S", 256, 50, {0, -1, -1}},   {29, "IQ1_M", 256, 56, {-1, -1, -1}},
-    {23, "IQ4_XS", 256, 136, {0, -1, -1}},
+    {23, "IQ4_XS", 256, 136, {0, -1, -1}}, {42, "Q2_0", 64, 18, {0, -1, -1}},   {30, "BF16", 1, 2, {-1, -1, -1}},
+    {1, "F16", 1, 2, {0, -1, -1}},
 };
 
 void random_block(const Ty& ty, std::mt19937& rng, uint8_t* b) {
@@ -41,6 +42,12 @@ void random_block(const Ty& ty, std::mt19937& rng, uint8_t* b) {
     for (int p : ty.dpos)
         if (p >= 0) { const uint16_t h = f2h(u(rng)); std::memcpy(b + p, &h, 2); }
     if (ty.t == 39) b[0] = (uint8_t) (118 + rng() % 12);
+    if (ty.t == 30) {   // a finite BF16
+        const float f = std::uniform_real_distribution<float>(-2.0f, 2.0f)(rng);
+        uint32_t u; std::memcpy(&u, &f, 4);
+        const uint16_t h = (uint16_t) (u >> 16);
+        std::memcpy(b, &h, 2);
+    }
     if (ty.t == 29) {   // IQ1_M: d in the top nibbles of the four scale words - a small positive FP16
         const uint16_t d = f2h(u(rng));
         for (int k = 0; k < 4; ++k) {
@@ -77,6 +84,13 @@ bool reference(int t, const uint8_t* b, int n_blocks, int be, int bb, float* y, 
             }
             break;
         }
+        case 42: {   // Q2_0: d * (code - 1), four 2-bit codes a byte from the low bits
+            const float d = h2f((uint16_t) (p[0] | p[1] << 8));
+            for (int i = 0; i < 64; ++i) o[i] = d * (float) (((p[2 + i / 4] >> ((i % 4) * 2)) & 3) - 1);
+            break;
+        }
+        case 30: { const uint32_t u = (uint32_t) (p[0] | p[1] << 8) << 16; std::memcpy(o, &u, 4); break; }
+        case 1: o[0] = h2f((uint16_t) (p[0] | p[1] << 8)); break;
         case 39: {
             static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
             const float d = std::ldexp(1.0f, (int) p[0] - 128);

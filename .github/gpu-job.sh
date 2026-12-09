@@ -40,11 +40,23 @@ if want kernels && nvcc -O3 -std=c++17 --use_fast_math -arch=sm_120 -Iinclude -I
   "$OUT/q2k_mmvq_test" > "$OUT/q2k.txt" 2>&1
   say "- Q2_K/IQ1_S/MXFP4 matvec: exit $? ($(tail -1 "$OUT/q2k.txt"))"
   grep -E '^FAIL' "$OUT/q2k.txt" | head -8 | sed 's/^/    /' | tee -a "$S"
-  grep -E 'ncols 8' "$OUT/q2k.txt" | head -12 | sed 's/^/    /' >> "$S"
+  grep -E 'ncols 8|dequant' "$OUT/q2k.txt" | head -20 | sed 's/^/    /' >> "$S"
 elif want kernels; then
   say "- Q2_K/IQ1_S/MXFP4 matvec: build FAILED"; tail -20 "$OUT/q2k-build.log" | sed 's/^/    /' | tee -a "$S"
 fi
 rm -f "$OUT/q2k_mmvq_test"
+# the grouped experts' dots and the dequantizers for the plain formats (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0), against native_mmvq's
+if want kernels && nvcc -O3 -std=c++17 --use_fast_math -arch=sm_120 -Iinclude -Ithird_party/ggml tests/plain_fmt_dot_test.cu \
+     src/kernels/cuda/native_mmvq.cu src/kernels/cuda/iq_kernels.cu src/kernels/cuda/pdl.cu \
+     -o "$HOME/plain_fmt_test" > "$OUT/plain-build.log" 2>&1; then
+  "$HOME/plain_fmt_test" > "$OUT/plain.txt" 2>&1
+  say "- plain formats (grouped dots, dequant): exit $? ($(tail -1 "$OUT/plain.txt"))"
+  grep -E '^FAIL' "$OUT/plain.txt" | head -8 | sed 's/^/    /' | tee -a "$S"
+  grep -E "largest|dequant|BF16" "$OUT/plain.txt" | sed 's/^/    /' >> "$S"
+elif want kernels; then
+  say "- plain formats: build FAILED"; tail -20 "$OUT/plain-build.log" | sed 's/^/    /' | tee -a "$S"
+fi
+rm -f "$HOME/plain_fmt_test"
 # ik2 (Inkling): every type unsloth's quants hold, decoded on the host and the GPU, against ggml's dequantizers
 if want kernels && nvcc -O3 -std=c++17 -arch=sm_120 -Iinclude -Ithird_party/ggml -Isrc/ik2 -Isrc tests/ik2_decode_types_test.cu \
      src/ik2/ik2_kernels.cu src/kernels/cuda/iq_kernels.cu src/kernels/cuda/pdl.cu \
@@ -658,6 +670,7 @@ if [[ ",$PARTS," == *",e2e,"* ]]; then
   EA=$HOME/mantissa-e2e
   EM=$HOME/mantissa-models
   mkdir -p "$EM"
+  du -sh "$HOME"/* "$EM"/* "$G"/* 2>/dev/null | sort -rh | head -25 >> "$S"
   [ -d "$EA/.git" ] || git clone -q "$(git -C "$REPO_DIR" remote get-url origin)" "$EA"
   git -C "$EA" fetch -q origin claude/project-thread-qh2o2e && git -C "$EA" checkout -q --force FETCH_HEAD &&
     git -C "$EA" fetch -q origin claude/project-thread-hp0fp7 &&

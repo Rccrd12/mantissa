@@ -167,9 +167,13 @@ __global__ void k_softcap(float* y, float cap, int n) {
 }
 
 // the index of the largest of n values, one block (the MTP drafter's greedy token: 262,144 logits, no copy to the host)
-__global__ void k_argmax(const float* __restrict__ x, int n, int* __restrict__ out) {
+// the largest of x[0, n) (the first on a tie) into out[0]; with pout, its probability under a softmax of the logits
+// soft-capped at cap (cap * tanh(x / cap); 0: none) into pout[0]
+__global__ void k_argmax(const float* __restrict__ x, int n, int* __restrict__ out, float* __restrict__ pout = nullptr,
+                         float cap = 0.0f) {
     __shared__ float sv[32];
     __shared__ int si[32];
+    __shared__ float best;
     float bv = -INFINITY;
     int bi = 0;
     for (int i = threadIdx.x; i < n; i += blockDim.x)
@@ -185,6 +189,21 @@ __global__ void k_argmax(const float* __restrict__ x, int n, int* __restrict__ o
         for (int w = 1; w < (int) (blockDim.x >> 5); ++w)
             if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) { bv = sv[w]; bi = si[w]; }
         out[0] = bi;
+        best = cap > 0.0f ? cap * tanhf(bv / cap) : bv;
+    }
+    if (!pout) return;
+    __syncthreads();
+    const float m = best;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) sum += __expf((cap > 0.0f ? cap * tanhf(x[i] / cap) : x[i]) - m);
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) sv[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.0f;
+        for (int w = 0; w < (int) (blockDim.x >> 5); ++w) t += sv[w];
+        pout[0] = 1.0f / t;
     }
 }
 
@@ -950,10 +969,27 @@ struct Engine {
         std::vector<float> gu((size_t) nj * 2 * ffe), act((size_t) nj * ffe), y((size_t) nj * E);
         constexpr int RC = 64;   // rows a work item
         const int c1 = (2 * ffe + RC - 1) / RC, c2 = (E + RC - 1) / RC;
-        pool->run(nj * c1, [&](int it) {
-            const int j = it / c1, r0 = (it % c1) * RC, r1 = std::min(2 * ffe, r0 + RC);
-            const uint8_t* W = l.host_gu + (size_t) jobs[j].e * l.gu_bytes;
-            g4cpu::rows(l.gu_type, W, gu_rb, r0, r1, zq[jobs[j].t], gu.data() + (size_t) j * 2 * ffe + r0);
+        // the jobs of one expert in one work item, one after another over the same rows: an expert two tokens of a
+        // pass picked (a verify pass of the MTP drafter's guesses) is read from host memory once, its rows still in
+        // the core's cache for the second (each job's own sums as before: the same numbers)
+        std::vector<int> grp_of, grp_start;
+        {
+            std::vector<int> ord(nj);
+            for (int j = 0; j < nj; ++j) ord[j] = j;
+            std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return jobs[a].e < jobs[b].e; });
+            grp_of = ord;
+            for (int i = 0; i < nj; ++i)
+                if (i == 0 || jobs[ord[i]].e != jobs[ord[i - 1]].e) grp_start.push_back(i);
+            grp_start.push_back(nj);
+        }
+        const int ng = (int) grp_start.size() - 1;
+        pool->run(ng * c1, [&](int it) {
+            const int gi = it / c1, r0 = (it % c1) * RC, r1 = std::min(2 * ffe, r0 + RC);
+            for (int q = grp_start[gi]; q < grp_start[gi + 1]; ++q) {
+                const int j = grp_of[q];
+                const uint8_t* W = l.host_gu + (size_t) jobs[j].e * l.gu_bytes;
+                g4cpu::rows(l.gu_type, W, gu_rb, r0, r1, zq[jobs[j].t], gu.data() + (size_t) j * 2 * ffe + r0);
+            }
         });
         std::vector<g4cpu::Q8> aq(nj);
         for (int j = 0; j < nj; ++j) {
@@ -965,10 +1001,13 @@ struct Engine {
             }
             g4cpu::quantize(a, ffe, aq[j]);
         }
-        pool->run(nj * c2, [&](int it) {
-            const int j = it / c2, r0 = (it % c2) * RC, r1 = std::min(E, r0 + RC);
-            const uint8_t* W = l.host_dn + (size_t) jobs[j].e * l.dn_bytes;
-            g4cpu::rows(l.dn_type, W, dn_rb, r0, r1, aq[j], y.data() + (size_t) j * E + r0);
+        pool->run(ng * c2, [&](int it) {
+            const int gi = it / c2, r0 = (it % c2) * RC, r1 = std::min(E, r0 + RC);
+            for (int q = grp_start[gi]; q < grp_start[gi + 1]; ++q) {
+                const int j = grp_of[q];
+                const uint8_t* W = l.host_dn + (size_t) jobs[j].e * l.dn_bytes;
+                g4cpu::rows(l.dn_type, W, dn_rb, r0, r1, aq[j], y.data() + (size_t) j * E + r0);
+            }
         });
         std::memset(h_moe, 0, (size_t) T * E * 4);
         for (int j = 0; j < nj; ++j) {
@@ -1226,6 +1265,8 @@ struct Engine {
     float* bb = nullptr;                 // the hidden state (n_embd of the target) the next guess starts from
     int* d_tok = nullptr;
     int* h_tok = nullptr;
+    float *d_p = nullptr, *h_p = nullptr;   // each guess's probability under the drafter
+    float m_min_p = 0.0f;                   // --mtp-min-p
     long m_rounds = 0, m_drafted = 0, m_accepted = 0;
     double m_time = 0;
 
@@ -1299,6 +1340,8 @@ struct Engine {
         }
         CK(cudaMalloc(&d_tok, 64 * 4));
         CK(cudaHostAlloc(&h_tok, 64 * 4, 0));
+        CK(cudaMalloc(&d_p, 64 * 4));
+        CK(cudaHostAlloc(&h_p, 64 * 4, 0));
         std::fprintf(stderr, "gemma4: MTP drafter %s, %d layers, %d wide (reads the KV of target layers", path.c_str(),
                      nl, mE);
         for (auto& l : ML) std::fprintf(stderr, " %d", l.src);
@@ -1350,15 +1393,19 @@ struct Engine {
             }
             rms(m_x, m_out_norm, m_y, mE);
             mv(m_head, m_y, m_logits);
-            k_argmax<<<1, 1024, 0, s>>>(m_logits, c.n_vocab, d_tok + i);
+            k_argmax<<<1, 1024, 0, s>>>(m_logits, c.n_vocab, d_tok + i, d_p + i, c.softcap);
             mv(m_post, m_next_post ? m_y : m_x, bb);
             CK(cudaMemcpyAsync(h_tok + i, d_tok + i, 4, cudaMemcpyDeviceToHost, s));
+            CK(cudaMemcpyAsync(h_p + i, d_p + i, 4, cudaMemcpyDeviceToHost, s));
             CK(cudaStreamSynchronize(s));
+            // --mtp-min-p: a guess the drafter gives less than this chance ends the round (the first is always kept:
+            // a pass verifies one token anyway) - the target's pass over fewer tokens reads fewer experts
+            if (i > 0 && h_p[i] < m_min_p) break;
             tok = h_tok[i];
             out.push_back(tok);
         }
         m_time += now_s() - t0;
-        m_drafted += n;
+        m_drafted += (long) out.size();
         return out;
     }
 
@@ -1419,6 +1466,7 @@ int main(int argc, char** argv) {
     double cache_gb = -1;
     std::string mtp;
     int mtp_k = 3;
+    float mtp_min_p = 0.0f;
     bool mtp_next_post = true, mtp_h_post = true;
     bool serve = false, profile = false;
     std::vector<int> eos;
@@ -1448,13 +1496,14 @@ int main(int argc, char** argv) {
         else if (a == "--eos") eos = parse_ids(next());
         else if (a == "--mtp") mtp = next();
         else if (a == "--mtp-k") mtp_k = std::max(1, std::min(16, std::atoi(next().c_str())));
+        else if (a == "--mtp-min-p") mtp_min_p = (float) std::atof(next().c_str());
         else if (a == "--mtp-h") { const std::string v = next(); if (v != "pre" && v != "post") die("--mtp-h pre|post"); mtp_h_post = v == "post"; }
         else if (a == "--mtp-next") { const std::string v = next(); if (v != "pre" && v != "post") die("--mtp-next pre|post"); mtp_next_post = v == "post"; }
         else if (a == "--help" || a == "-h") {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
                       "                [--cache-gb G] [--max-context N] [--chunk 256] [--eos a,b] [--profile]\n"
                       "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]\n"
-                      "                [--mtp ASSISTANT.gguf [--mtp-k 3]]");
+                      "                [--mtp ASSISTANT.gguf [--mtp-k 3] [--mtp-min-p P]]");
             return 0;
         } else die("unknown option " + a);
     }
@@ -1464,7 +1513,8 @@ int main(int argc, char** argv) {
     e.profile = profile;
     e.chunk = chunk;
     e.cpu_threads = cpu_threads;
-    e.cpu_max_t = cpu_max_t;
+    // (a verify pass of the drafter's k guesses: k + 1 tokens, on the CPU lane as a token's pass is)
+    e.cpu_max_t = mtp.empty() ? cpu_max_t : std::max(cpu_max_t, mtp_k + 1);
     e.admit_per_layer = admit_n;
     e.overlap = overlap;
     e.prefetch = prefetch_n;
@@ -1473,6 +1523,7 @@ int main(int argc, char** argv) {
     e.logit_rows = dump.empty() ? (mtp.empty() ? 1 : mtp_k + 1) : chunk;
     e.m_next_post = mtp_next_post;
     e.m_h_post = mtp_h_post;
+    e.m_min_p = mtp_min_p;
     e.load(model, cache_gb);
     if (!mtp.empty()) e.load_mtp(mtp);
     if (eos.empty()) {
@@ -1518,15 +1569,16 @@ int main(int argc, char** argv) {
                 const int k = std::min({mtp_k, gen - (int) out.size(), max_ctx - pos - 1});
                 if (k < 1) break;
                 std::vector<int> v = e.mtp_draft(t, pos, k);
+                const int kk = (int) v.size();   // (--mtp-min-p: maybe fewer)
                 v.insert(v.begin(), t);
-                e.forward(v.data(), k + 1, pos, true, true);
+                e.forward(v.data(), kk + 1, pos, true, true);
                 ++e.m_rounds;
                 int j = 0;
                 for (;; ++j) {
                     const int s2 = e.argmax_row(j);
                     out.push_back(s2);
                     t = s2;
-                    if (is_eos(s2) || (int) out.size() >= gen || j == k || s2 != v[j + 1]) break;
+                    if (is_eos(s2) || (int) out.size() >= gen || j == kk || s2 != v[j + 1]) break;
                     ++e.m_accepted;
                 }
                 e.keep_hidden(j);
@@ -1765,7 +1817,7 @@ int main(int argc, char** argv) {
                     drafts = e.mtp_draft(t, (int) ctx_ids.size(), k);
                     std::vector<int> v = drafts;
                     v.insert(v.begin(), t);
-                    e.forward(v.data(), k + 1, (int) ctx_ids.size(), true, true);
+                    e.forward(v.data(), (int) v.size(), (int) ctx_ids.size(), true, true);
                     ++e.m_rounds;
                     row = j = 0;
                 } else {

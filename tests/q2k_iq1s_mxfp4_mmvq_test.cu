@@ -5,6 +5,7 @@
 // ggml-common.h's grid; the dot with x in double is the reference.  The GPU quantizes x to Q8_1 first, so the
 // tolerance is that rounding's (1/254 of a block's largest |x|), well below what a wrong bit, scale or grid entry
 // moves.  Every ncols the engines use, and the dispatcher against itself (one column at a time).
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
@@ -120,6 +121,30 @@ int main() {
             std::vector<float> wf((size_t) s.n_out * s.n_in);
             for (int r = 0; r < s.n_out; ++r)
                 for (int b = 0; b < nb; ++b) dequant(t, w.data() + ((size_t) r * nb + b) * bb, wf.data() + (size_t) r * s.n_in + b * be);
+            if (s.n_in % 256 == 0 && (size_t) s.n_out * s.n_in % 256 == 0) {
+                // the FP32 / FP16 dequantizers (iq_dequant_f32 / _f16: the Qwen4 engine's prompt and embedding paths)
+                void* dw; float* dd; uint16_t* dh;
+                CK(cudaMalloc(&dw, wb)); CK(cudaMalloc(&dd, wf.size() * 4)); CK(cudaMalloc(&dh, wf.size() * 2));
+                CK(cudaMemcpy(dw, w.data(), wb, cudaMemcpyHostToDevice));
+                k::iq_dequant_f32(t, dw, (int64_t) wf.size(), dd, nullptr);
+                k::iq_dequant_f16(t, dw, (int64_t) wf.size(), dh, nullptr);
+                CK(cudaDeviceSynchronize());
+                std::vector<float> got(wf.size());
+                std::vector<uint16_t> goth(wf.size());
+                CK(cudaMemcpy(got.data(), dd, got.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(goth.data(), dh, goth.size() * 2, cudaMemcpyDeviceToHost));
+                double e32 = 0, e16 = 0;
+                for (size_t i = 0; i < wf.size(); ++i) {
+                    e32 = std::fmax(e32, std::fabs(got[i] - wf[i]) / (std::fabs(wf[i]) + 1e-6));
+                    e16 = std::fmax(e16, std::fabs(h2f(goth[i]) - wf[i]) / (std::fabs(wf[i]) + 1e-4));
+                }
+                const bool ok = e32 < 1e-5 && e16 < 2e-3;
+                ++checks;
+                if (!ok) ++fails;
+                std::printf("%s %-5s dequant %4d x %4d: FP32 rel err %.1e, FP16 %.1e\n", ok ? "ok  " : "FAIL", names[ti], s.n_out,
+                            s.n_in, e32, e16);
+                cudaFree(dw); cudaFree(dd); cudaFree(dh);
+            }
             for (int ncols : {1, 2, 5, 8}) {
                 std::vector<float> x((size_t) s.n_in * ncols);
                 for (auto& v : x) v = nd(rng) + 0.2f;

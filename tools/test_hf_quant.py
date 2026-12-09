@@ -124,12 +124,12 @@ class Hub(unittest.TestCase):
         self.assertEqual(c["fetched_bytes"], 2 << 20)
 
     def test_an_expert_type_without_a_kernel_is_said_before_the_download(self):
-        TYPE.setdefault("Q2_K", 10)
-        hub = FakeHub(shards("Q2_K"))
+        TYPE.setdefault("TQ2_0", 35)
+        hub = FakeHub(shards("TQ2_0"))
         m = H.manifest(REPO, "UD-Q6_K", opener=hub)
         self.assertFalse(m["check"]["ok"])
-        self.assertEqual(m["check"]["types_without_gpu_kernel"], ["Q2_K"])
-        self.assertIn("no GPU expert kernel for Q2_K", m["check"]["problems"])
+        self.assertEqual(m["check"]["types_without_gpu_kernel"], ["TQ2_0"])
+        self.assertIn("no GPU expert kernel for TQ2_0", m["check"]["problems"])
 
     def test_no_check_reads_no_header(self):
         hub = FakeHub({})
