@@ -118,6 +118,10 @@ WantedBy=multi-user.target
 | `--yes` | take the recommended answers (the model download still needs `--download-model`) |
 | `--no-start` | set up, but do not start the dashboard |
 | `--qwen-quant KEY` | which of unsloth's Q3 / Q4 GGUFs of Qwen4-35B-A3B, without asking: `qwen4-35b-iq3_xxs` (the least RAM) to `qwen4-35b-q4_k_xl`, `qwen4-35b` = UD-Q4_K_S ([MODELS.md](MODELS.md#qwen4-35b-a3b)) |
+| `--qwen-repo ORG/NAME` | Qwen4-35B-A3B's files from another Hugging Face repository than unsloth's: a fine-tune (an abliterated one, a Heretic) or someone's own quants; `--qwen-quant QUANT` picks one of its quants, else it is asked. The header is checked before the download ([MODELS.md](MODELS.md#files-of-anyone-elses)) |
+| `--qwen-gguf FILE` | a Qwen4-35B-A3B GGUF already on this PC (its first shard, when split), used where it is: the header checked, the sha256 read once, the pack written beside it |
+| `--gemma4-repo ORG/NAME` / `--inkling-repo ORG/NAME` | Gemma 4 26B-A4B's or Inkling 2 Mini's file from another Hugging Face repository than unsloth's; `--gemma4-quant` / `--inkling-quant` picks one of its quants, else it is asked. The header is checked before the download ([MODELS.md](MODELS.md#anyone-elses-inkling-2-mini-and-gemma-4-files)) |
+| `--gemma4-gguf FILE` / `--inkling-gguf FILE` | a Gemma 4 26B-A4B or Inkling 2 Mini GGUF already on this PC, used where it is: the header checked first |
 | `--model-dir DIR` | use the model's files you already have: their folder (it must be writable: the pack is written there) |
 | `--import-model PATH ...` | use files downloaded some other way, in these folders or these files: found by size and sha256 (Inkling 2 Mini by its name and header) and linked into the models folder, nothing moved (`--copy` copies the ones no link can be made to) |
 | `--no-search` | do not look for the model's files on this PC before downloading them |
@@ -164,7 +168,9 @@ requests. In the config, `mantissa-<model>.json`:
 waiting, the engine ends: its GPU memory and the RAM it holds are given back. The dashboard and `/health` say
 `unloaded`, and `/v1/models` still lists the model with the status `unloaded`. The next request loads the model again
 - about a minute before its first token - and the experts in VRAM warm up again over the next answers. `0` (the
-default): never. A new `--setup` writes the config again: add the line back after it.
+default): never. A new `--setup` keeps the line. For every model at once, without editing each config, set
+`MANTISSA_IDLE_UNLOAD_S=900` in the environment Mantissa starts in: a config's own `"idle_unload_s"` still wins.
+A request that arrives while the model loads waits for it (up to 10 minutes) instead of failing.
 
 ## If the build fails
 

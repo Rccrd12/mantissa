@@ -40,6 +40,7 @@ import queue
 import socket
 import re
 import subprocess
+import shutil
 import struct
 import sys
 import tempfile
@@ -62,7 +63,7 @@ from serve import access, attach  # noqa: E402  (access: Settings > Use on your 
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
 
 from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputParser,  # noqa: E402
-                            EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, config_effort,
+                            EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, check_messages, config_effort,
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
                             unmark_literals, LiteralMemo,
@@ -159,6 +160,8 @@ QUEUE_PING_S = 2.0
 QUEUE_TICK_S = 15.0
 QUEUE_WEDGED_S = 120.0
 QUEUE_WARN_S = 60.0
+# A request that arrives while the engine starts (a load, a context reload) waits this long for it, then gets the 503.
+START_WAIT_S = 600.0
 
 
 # ------------------------------------------------------------------------------------------------ engines
@@ -612,6 +615,22 @@ def logprob_entry(tok, t, n_top: int) -> dict | None:
     return e
 
 
+def idle_unload_setting(given, cfg: dict | None, env=None) -> float:
+    """Seconds without a request before the model unloads (0: never): --idle-unload, else the run config's
+    "idle_unload_s", else MANTISSA_IDLE_UNLOAD_S - one setting for every model, so a switch from the Models page to a
+    config that does not say it, or a model set up later, keeps unloading (Maya #1527)."""
+    if given is not None:
+        return max(0.0, float(given))
+    v = (cfg or {}).get("idle_unload_s")
+    if v is None:
+        v = mantissa_names.lookup(os.environ if env is None else env, "MANTISSA_IDLE_UNLOAD_S")
+    try:
+        return max(0.0, float(v or 0))
+    except (TypeError, ValueError):
+        print(f"[mantissa] MANTISSA_IDLE_UNLOAD_S={v!r} is not a number of seconds: no idle unload", flush=True)
+        return 0.0
+
+
 def model_management_setting(cfg: dict | None, env=None) -> bool:
     """llama.cpp's model management (/models/load, /models/unload, /models/sse: load the model, free its GPU memory,
     watch its state from an API client or a command): on unless the run config has "model_management": false or
@@ -751,6 +770,21 @@ def cjk_token_ids(tok) -> list[int]:
 
 CJK_NOTE = ("This chat cannot display Chinese, Japanese or Korean characters, so do not write any. If the user writes in "
             "one of those languages, answer in English.")
+
+
+def writes_cjk(messages: list) -> bool:
+    """Whether a user message holds a Chinese, Japanese or Korean character: CJK_NOTE goes only to those
+    conversations.  Told it in every chat, Qwen4 with its thinking off answered about half of the Italian questions
+    entirely in English ("I must respond in English per..."): 11-13 of 24 with block_cjk, 0 of 24 without."""
+    for m in messages:
+        if m.get("role") != "user":
+            continue
+        c = m.get("content")
+        parts = [c] if isinstance(c, str) else [p.get("text") for p in c if isinstance(p, dict)] \
+            if isinstance(c, list) else []
+        if any(isinstance(t, str) and cjk_bytes(t.encode("utf-8")) for t in parts):
+            return True
+    return False
 
 
 def with_cjk_note(messages: list) -> list:
@@ -1148,6 +1182,18 @@ class StrataEngine:
                     "failed - not a lack of RAM; a fresh engine starts with the next request. "
                     + (f"Its log line: {hit[:600]} - please" if hit else "The lines above in its log name it; please")
                     + " report it at github.com/Rccrd12/mantissa/issues.")
+        if rc == 1:   # (an engine that stops itself names why in its last line, "mantissa-ik2: ..." - Project Maya #1306)
+            hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+            if re.match(r"mantissa-[\w.-]+: \S", hit):
+                return ("The engine stopped itself with an error, not for a lack of RAM; a fresh engine starts with "
+                        f"the next request. Its log line: {hit[:600]} - please report it at "
+                        "github.com/Rccrd12/mantissa/issues.")
+        if rc in (-11, 3221225477, -1073741819):   # (SIGSEGV, Windows' 0xC0000005: a crash - Project Maya #1533)
+            kind = "a segmentation fault (SIGSEGV)" if rc == -11 else "an access violation (0xC0000005)"
+            hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+            return (f"The engine crashed with {kind} - a bug, not a lack of RAM; a fresh engine starts with the next "
+                    "request. " + (f"Its last log line: {hit[:600]} - please" if hit else "Please")
+                    + " report it at github.com/Rccrd12/mantissa/issues with its log, the model and the settings.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
@@ -1805,6 +1851,55 @@ class StrataEngine:
             self.proc.kill()
 
 
+PICTURE_DIR_PREFIXES = ("mantissa-vision-",)
+PICTURE_DIR_PID = ".mantissa-pid"   # (the server that owns the folder: a second server running at once keeps its own)
+
+
+def picture_dir(prefix: str = "mantissa-vision-") -> Path:
+    """A folder in the temp directory for the pictures a server reads (each picture and its rows, cached by hash while
+    it runs).  It goes when the server ends; before, these folders were never removed (Project Maya #1180)."""
+    d = Path(tempfile.mkdtemp(prefix=prefix))
+    with contextlib.suppress(OSError):
+        (d / PICTURE_DIR_PID).write_text(str(os.getpid()), encoding="ascii")
+    atexit.register(shutil.rmtree, str(d), True)
+    return d
+
+
+def clean_stale_picture_dirs(older_than: float = 86400.0, temp: str | None = None, now: float | None = None) -> int:
+    """At start: the picture folders of earlier runs that ended without removing theirs (a kill, a power cut) - only
+    ours (PICTURE_DIR_PREFIXES), only in the temp directory, only when older than a day and their server is gone.  The
+    number removed."""
+    root = Path(temp or tempfile.gettempdir())
+    now = time.time() if now is None else now
+    n = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for d in entries:
+        try:
+            if not d.name.startswith(PICTURE_DIR_PREFIXES) or d.is_symlink() or not d.is_dir():
+                continue
+            if now - d.stat().st_mtime < older_than:
+                continue
+            try:
+                pid = int((d / PICTURE_DIR_PID).read_text(encoding="ascii").strip())
+            except (OSError, ValueError):
+                pid = 0
+            if pid and pid != os.getpid():
+                try:
+                    import psutil
+                    if psutil.pid_exists(pid):
+                        continue                         # (its server still runs)
+                except ImportError:
+                    pass
+            shutil.rmtree(d, ignore_errors=True)
+            n += not d.exists()
+        except OSError:
+            continue
+    return n
+
+
 class Vision:
     """The resident image encoder: `mantissa-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     and `VID <video> <out>` lines and writes each picture's embeddings (a video: one record per frame); results
@@ -1821,7 +1916,7 @@ class Vision:
         self.args, self.log, self.env = self.command_line(cfg), log, env
         # (on demand: a picture the model cannot lend the GPU's memory for this time is read on the CPU instead)
         self.cpu_args = self.command_line(cpu_vision(dict(cfg, max_tokens=cfg.get("cpu_max_tokens"))))
-        self.dir = Path(tempfile.mkdtemp(prefix="mantissa-vision-"))
+        self.dir = picture_dir("mantissa-vision-")
         self.proc = None
         self.lend = self.reclaim = None   # on demand: callables (the engine's VLEND / VRECLAIM), wired by main()
         self.owed = False                 # the engine's memory is not back yet (a reclaim that kept failing)
@@ -2698,8 +2793,10 @@ class Service:
         turn_mark("render_start")
         if memo:
             if getattr(self, "_lit_memo", None) is None:
-                self._lit_memo = LiteralMemo(self.literals)
+                # _prompt_memo first: another request's thread takes a set _lit_memo to mean both are there - two
+                # requests at once right after a start got a 500 (AttributeError; Project Maya #1466)
                 self._prompt_memo = PromptMemo(self.tok, self.literals)
+                self._lit_memo = LiteralMemo(self.literals)
             marked, marked_tools, changed = self._lit_memo.mark_literals(messages, tools)
         else:
             marked, marked_tools, changed = mark_literals(messages, tools, self.literals)
@@ -2826,6 +2923,9 @@ class Service:
                           "(a minute or two) ...", flush=True)
                 self.engine.restart()
             self.unloaded = False
+            # the idle unload counts from this load: a model loaded from the Models page after a long idle was
+            # otherwise unloaded again at the loop's next turn, before any request came (Maya #1527)
+            self.last_request_at = time.time()
             # the first answer of this load at full speed: the warm-up is part of the load (a second or two of its
             # minute) rather than of the answer that is waiting for it
             self.warm_up()
@@ -2865,6 +2965,21 @@ class Service:
             return "unloaded"
         finally:
             self.fifo.release()
+
+    def _wait_for_start(self, cancel=None, limit_s: float = START_WAIT_S):
+        """A request that arrives while the engine starts (a load after an idle unload, the Models page's Load, a
+        context reload) waits for that start, up to limit_s, instead of a 503 at once: an agent's client or a proxy
+        such as LiteLLM gave the 503 to the user as a failed request (Maya #1527).  Returns at once when nothing is
+        starting, or when the request is cancelled."""
+        end = time.monotonic() + limit_s
+        while self.engine.max_context <= 0 and time.monotonic() < end:
+            if cancel is not None and cancel.is_set():
+                return
+            with self.status_lock:
+                reloading = bool(self.reload and self.reload.get("state") in ("waiting", "running"))
+            if not (self.loading() or reloading):
+                return
+            time.sleep(0.2)
 
     def loading(self) -> bool:
         """The model being loaded now (ensure_engine: the Models page's Load, or a request that found it unloaded)."""
@@ -2954,7 +3069,7 @@ class Service:
 
     def set_context(self, n: int) -> dict:
         """Reload the engine with an n-token context (the dashboard's Context size), on a thread: after the request in
-        flight; new requests get a 503 meanwhile.  A start that fails (the context does not fit) puts the old one back;
+        flight; new requests wait for it (up to START_WAIT_S, then a 503).  A start that fails (the context does not fit) puts the old one back;
         a good one is saved into the run config, so the next start keeps it."""
         lim = self.context_limits()
         if not lim["min"] <= n <= lim["max"]:
@@ -3886,8 +4001,8 @@ class Service:
         a note after that result (_tool_repeat); one it made again after TOOL_NUDGES such notes is blocked in this
         answer (kwargs["_blocked"] for run(), _block_suffixes); and in a conversation that repeats itself an answer
         may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix)."""
-        if cjk:                                     # (block_cjk: the model told, so the bans don't surprise it)
-            messages = with_cjk_note(messages)
+        if cjk and writes_cjk(messages):            # (block_cjk, asked in CJK: the model told, so the bans don't
+            messages = with_cjk_note(messages)      #  surprise it; elsewhere the note made it answer in English)
         on = self.loop_guard if guard is None else guard
         blocked = loop_guard.tool_blocked(messages) if on else {}
         looping = bool(blocked) or bool(on and loop_guard.echoes(messages))
@@ -3905,6 +4020,11 @@ class Service:
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
             kwargs = {**kwargs, **effort_kwargs(self.default_effort)}   # the run config's thinking level
         prefill = ""
+        if force == "" and tools and len(tools) == 1 and getattr(self.template, "inkling", False):
+            # "required" with one tool offered is that tool: Inkling's opening below names it, as for a named tool.
+            # (With several, the opening leaves the model free to write a text segment instead of a call - Maya #1171;
+            # holding it to a call needs a ban on that segment's token, which mantissa-ik2 has no logit bias for.)
+            force = str(((tools[0] or {}).get("function") or tools[0] or {}).get("name") or "")
         if force is not None and tools:
             # Qwen's form opens with <function=NAME>
             if getattr(self.template, "inkling", False):
@@ -4045,6 +4165,8 @@ class Service:
             with self._turn([False, False], cancel, units=None):         #  --max-context: the load says it)
                 self.ensure_engine()
         if self.engine.max_context <= 0:   # (a reload / /models/load: the start has not reported its context yet)
+            self._wait_for_start(cancel)
+        if self.engine.max_context <= 0:
             raise BadBody(503, "the model is starting; try again in a moment")
         room = self.context_room(len(ids))
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
@@ -4071,7 +4193,7 @@ class Service:
     def chat_prompt(self, req: dict):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
-        messages, tools, kw = openai_to_messages(req)
+        messages, tools, kw = openai_to_messages(req, inkling=getattr(self.template, "inkling", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -4336,10 +4458,12 @@ class Service:
 
     def _cjk_on(self, sampling) -> bool:
         """"block_cjk" for this request: its own when it sends one, else the Chat settings shared with apps - and only
-        where the engine applies it (cjk_supported)."""
+        where the engine applies it (cjk_supported).  With the model not loaded yet (--start-unloaded, Mantissa for
+        Windows) the engine has not said so: this request loads it, and its prompt is made before that - the note goes
+        with it, and the bans follow in run() once the engine has started and said it applies them."""
         own = (sampling or {}).get("block_cjk")
         on = own if isinstance(own, bool) else (self.shared or {}).get("block_cjk") is True
-        return bool(on) and self.cjk_supported()
+        return bool(on) and (self.cjk_supported() or self.standby is not None)
 
     def _loop_guard_on(self, sampling) -> bool:
         """The loop guard for this request: its own "loop_guard" when it sends one, else the server's."""
@@ -4772,6 +4896,11 @@ class Service:
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
                 in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too, #786)
                 budgeted = in_think and self.think_budget > 0   # (0 = no budget: the end token is still tracked)
+                # No budget (the default since 2.0.0) and a tiny output limit: the limit is the budget, lowered below
+                # so that a reserve is kept for the answer - else a title's or a JSON reply's few hundred tokens could
+                # all go to the thinking and the answer come back empty (Project Maya #1397)
+                tiny = in_think and not self.think_budget and bool(max_new) and int(max_new) <= THINK_TINY_LIMIT
+                budgeted = budgeted or tiny
                 # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
                 # left) lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a
                 # side request such as a title, which must still get an answer: a reserve is kept for it (a quarter,
@@ -4779,7 +4908,7 @@ class Service:
                 # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
                 # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
                 # reasoning. The forced </think> also consumes one token of max_new, so account for it.
-                think_budget = self.think_budget
+                think_budget = self.think_budget or (int(max_new) if tiny else 0)
                 soft = None                             # (the budget closed at a sentence's or line's end: _sliced)
                 if budgeted and max_new and int(max_new) <= THINK_TINY_LIMIT:
                     reserve_floor = max(0, int(os.environ.get("MANTISSA_THINK_RESERVE", "1024") or 1024))
@@ -6178,7 +6307,7 @@ def make_handler(svc: Service):
             oreq = svc.with_shared(oreq, "openai")
             oreq["_api"] = "openai"
             svc.check_request(oreq)
-            messages, tools, kw = openai_to_messages(oreq)
+            messages, tools, kw = openai_to_messages(oreq, inkling=getattr(svc.template, "inkling", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq),
                                                  cjk=svc._cjk_on(oreq))
@@ -7238,7 +7367,7 @@ def make_handler(svc: Service):
         def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
-            messages, tools, kw = openai_to_messages(sampling)
+            messages, tools, kw = openai_to_messages(sampling, inkling=getattr(svc.template, "inkling", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -7270,7 +7399,8 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
-            messages, tools, kw = openai_to_messages(req)
+            check_messages(req, nonempty=True)                 # (an empty list: a 400, not a closed connection)
+            messages, tools, kw = openai_to_messages(req, inkling=getattr(svc.template, "inkling", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -7387,7 +7517,8 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
             svc.check_request(req)                             # a bad sampling field: a 400, now
-            messages, tools, kw = anthropic_to_messages(req)
+            check_messages(req, nonempty=True)                 # (an empty list: a 400, not a closed connection)
+            messages, tools, kw = anthropic_to_messages(req, inkling=getattr(svc.template, "inkling", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
                                                  cjk=svc._cjk_on(req))
@@ -7863,6 +7994,14 @@ def stop_signals(stop: threading.Event) -> None:
             pass
 
 
+def _fileno(f) -> int | None:
+    """A stream's descriptor, or None (an in-memory stream, a closed one)."""
+    try:
+        return f.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
     """--parent-pipe: stdin is a pipe from the program that started the server (mantissa.py), which writes nothing and
     holds it open while it runs.  Its end - however that program ended: a crash, SIGKILL, Task Manager - closes it,
@@ -7888,8 +8027,17 @@ def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
     def eof():
         try:
             if not (os.name == "nt" and stdin is None and closed_polling()):
-                while src.read(1 << 12):
-                    pass
+                fd = _fileno(src) if os.name != "nt" else None
+                if fd is not None:
+                    # POSIX: the descriptor itself, not the buffered stdin - a thread blocked in the buffer's read()
+                    # holds its lock, and a server that ends while mantissa.py still runs (a SIGTERM to the server)
+                    # could not close stdin at its exit: "Fatal Python error: _enter_buffered_busy", an abort instead
+                    # of 0 (Project Maya 9d92ac17).  os.read holds no lock of Python's.
+                    while os.read(fd, 1 << 12):
+                        pass
+                else:
+                    while src.read(1 << 12):
+                        pass
         except (OSError, ValueError, AttributeError):
             pass
         stop("the program that started it ended")
@@ -8069,6 +8217,8 @@ def main() -> int:
     mantissa_names.alias_env(os.environ)   # (MANTISSA_* settings under the names the code and the engine read)
     cfg = mantissa_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
     apply_server_env(cfg)
+    with contextlib.suppress(Exception):                # (earlier runs' picture folders, a day old and their server gone)
+        clean_stale_picture_dirs()
     if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [mantissa] line, in the log too)
         sys.stdout = StampedStdout(sys.stdout)
     # the server's own lines go to the run's log as well (the engine writes its stderr there): a run whose terminal
@@ -8250,7 +8400,7 @@ def main() -> int:
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
                            mantissa_quants.default_thinking_budget(cfg) if a.engine == "mantissa" else
                            mantissa_quants.DEFAULT_THINK_BUDGET)         if svc.think_end_id is not None else 0
-    svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
+    svc.idle_unload_s = idle_unload_setting(a.idle_unload, cfg)
     if svc.think_budget:
         print(f"[mantissa] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
     svc.model_management = model_management_setting(cfg)   # ("model_management": true: llama.cpp's load/unload/sse)

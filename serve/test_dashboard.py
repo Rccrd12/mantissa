@@ -739,6 +739,33 @@ console.log(JSON.stringify(out));""")
         self.assertEqual((got["keyQwen"], got["keyInk"]), ("sampling_qwen4", "sampling"))
         self.assertEqual((got["qwen"], got["ink"]), (0.9, 0.4))
 
+    def test_block_cjk_once_the_model_has_loaded(self):
+        # Mantissa for Windows opens with no model loaded: the health the page read then had no "block_cjk" (the engine
+        # says it applies a bias when it starts), and Settings' switch stayed hidden after the model loaded.  The page
+        # reads the health again once it has loaded, and keeps the setting in requests and the shared defaults meanwhile
+        got = self.node("""
+const before = {model: "qwen4-35b-a3b", unloaded: true, block_cjk: false}, after = {model: "qwen4-35b-a3b", unloaded: false, block_cjk: true};
+const out = {
+  again: [["unloaded", false], ["reading", true], ["generating", false], ["idle", false], ["idle", true]].map(
+    ([state, loading]) => sv.healthBeforeLoad(before, {state, loading})),
+  loaded: sv.healthBeforeLoad(after, {state: "idle", loading: false}),
+  idleUnload: sv.healthBeforeLoad({unloaded: true, block_cjk: true}, {state: "unloaded", loading: false}),
+  none: [sv.healthBeforeLoad(null, {state: "idle"}), sv.healthBeforeLoad(before, null)],
+  counts: [sv.cjkCounts(before), sv.cjkCounts(after), sv.cjkCounts({unloaded: false, block_cjk: false}), sv.cjkCounts(null)],
+};
+st.S.health = before;
+out.shared = sv.sharedDefaults({thinking: "high", temperature: 1, top_p: 0.95, block_cjk: true}).block_cjk;
+st.S.health = {unloaded: false, block_cjk: false};
+out.sharedNot = sv.sharedDefaults({thinking: "high", temperature: 1, top_p: 0.95, block_cjk: true}).block_cjk;
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["again"], [False, False, True, True, False])
+        self.assertFalse(got["loaded"])
+        self.assertFalse(got["idleUnload"])
+        self.assertEqual(got["none"], [False, False])
+        self.assertEqual(got["counts"], [True, True, False, False])
+        self.assertIs(got["shared"], True)
+        self.assertIsNone(got.get("sharedNot"))
+
     def test_thinking_pill_covers_the_chosen_level_only(self):
         # the owner's phone: Low chosen, the fill spanned Off and Low.  Every model's levels, every level: the pill sits
         # on that level's segment alone

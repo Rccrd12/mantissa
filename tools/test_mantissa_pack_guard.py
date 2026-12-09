@@ -173,14 +173,31 @@ class MtpLayerTests(unittest.TestCase):
         rec["tools"] = mantissa.S.source_hash(mantissa.QWEN_PACK_TOOLS)
         (self.pack / mantissa.PACK_SOURCES).write_text(mantissa.json.dumps(rec))
         self.fail_head = True
-        self.step(self.head, "2026-12-07")
-        self.assertEqual([c[c.index("--gguf") + 1] for c in self.calls], [str(self.head), str(self.shards[0])])
+        with patch.object(mantissa, "has_nextn", return_value=True):
+            self.step(self.head, "2026-12-07")
+        # (the layer tried twice: a build that dies part way once reads the same file whole the next time)
+        self.assertEqual([c[c.index("--gguf") + 1] for c in self.calls],
+                         [str(self.head), str(self.head), str(self.shards[0])])
         rec = mantissa.Q.mtp_source(self.pack / "mtp")
         self.assertEqual((rec["file"], rec["layer"]), (self.shards[0].name, None))
         self.assertEqual(mantissa.Q.qwen4_mtp_spec(self.pack / "mtp"), mantissa.Q.QWEN4_MTP_SPEC_BEFORE)
         self.calls.clear()
         self.step(self.head, "2026-12-07")
         self.assertEqual(self.calls, [])                 # (the same file is not tried again)
+
+    def test_an_unreadable_layer_and_a_file_without_its_own(self):
+        """(a fine-tune's file without the MTP layer, as synthetic0x's Heretic: the setup stops saying why, to be run
+        again, instead of a bare error from the fallback)"""
+        rec = mantissa.read_json(self.pack / mantissa.PACK_SOURCES)
+        rec["tools"] = mantissa.S.source_hash(mantissa.QWEN_PACK_TOOLS)
+        (self.pack / mantissa.PACK_SOURCES).write_text(mantissa.json.dumps(rec))
+        self.fail_head = True
+        with patch.object(mantissa, "has_nextn", return_value=False), \
+                patch.object(mantissa, "fail", side_effect=SystemExit) as fail:
+            with self.assertRaises(SystemExit):
+                self.step(self.head, "2026-12-07")
+        self.assertIn("has no MTP layer of its own", fail.call_args[0][0])
+        self.assertEqual([c[c.index("--gguf") + 1] for c in self.calls], [str(self.head), str(self.head)])
 
 
 if __name__ == "__main__":

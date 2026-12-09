@@ -4703,7 +4703,9 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
             }
         }
         const int k0 = kt + gr, k1 = k0 + 8;
-        const bool near = qlast - (kt + 15) < extent;
+        // a step near the window's FIRST token: the earlier tokens are the nearer ones to a step's keys, so one out of
+        // the last token's extent can still be in theirs (the ea / eb checks below keep each token to its own)
+        const bool near = pos0 - (kt + 15) < extent;
         uint32_t pb0[NT], pb1[NT];
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
