@@ -98,7 +98,7 @@ if nvcc $NF --use_fast_math -c src/kernels/cuda/native_mmvq.cu -o "$B/mmvq.o" > 
    nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/spec.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
   say "- mantissa-gemma4 built"
   want kernels && g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude tests/gemma4_cpu_test.cpp src/gemma4/gemma4_cpu.cpp -o "$B/g4cputest" -lpthread &&
-    say "- the CPU lane's kernels: $("$B/g4cputest" | tail -1)"
+    { "$B/g4cputest" > "$OUT/g4cpu.txt" 2>&1; say "- the CPU lane's kernels: $(tail -1 "$OUT/g4cpu.txt")"; grep -v '^ok' "$OUT/g4cpu.txt" | head -6 | sed 's/^/    /' | tee -a "$S"; }
   say "- CPU: $(nproc) threads, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
 else
   say "- mantissa-gemma4 build FAILED"; tail -20 "$OUT/engine-build.log" | sed 's/^/    /' | tee -a "$S"; ENG=
@@ -715,12 +715,17 @@ if [[ ",$PARTS," == *",e2e,"* ]]; then
         "${flag[@]}" --models-dir "$EM" ) > "$OUT/e2e-setup-$fam-$q.txt" 2>&1
     say "setup: exit $? in $(( $(date +%s) - t0 )) s"
     grep -E '\[ok\]|\[!!\]|FAIL|rror|refus|would not' "$OUT/e2e-setup-$fam-$q.txt" | tail -12 | cut -c1-220 >> "$S"
+    echo "  -- the setup's last lines:" >> "$S"; grep -v '^\s*$' "$OUT/e2e-setup-$fam-$q.txt" | tail -6 | cut -c1-220 | sed 's/^/  /' >> "$S"
     CF=$(find "$EA" -maxdepth 1 -name 'mantissa-*.json' -newermt "@$t0" -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2)
     if [ -n "$CF" ]; then
       say "config: $(basename "$CF")"
       ( cd "$EA" && timeout 1800 ./mantissa.sh --bench --config "$CF" ) > "$OUT/e2e-bench-$fam-$q.txt" 2>&1
       say "bench: exit $?"
       grep -E 'decode|prefill|loaded' "$OUT/e2e-bench-$fam-$q.txt" | cut -c1-160 >> "$S"
+      grep -v '^\s*$' "$OUT/e2e-bench-$fam-$q.txt" | tail -8 | cut -c1-220 | sed 's/^/  bench| /' >> "$S"
+      for lg in $(find "$EA" -maxdepth 1 -name 'mantissa-*.log' -newermt "@$t0" 2>/dev/null); do
+        echo "  -- $(basename "$lg"), last lines:" >> "$S"; grep -v '^\s*$' "$lg" | tail -12 | cut -c1-220 | sed 's/^/  /' >> "$S"
+      done
       EPY=$EA/.venv/bin/python; [ -x "$EPY" ] || EPY=$PY
       ( cd "$EA" && timeout 2400 "$EPY" tools/e2e_chat.py "$CF" --log "$OUT/e2e-server-$fam-$q.log" ) > "$OUT/e2e-chat-$fam-$q.txt" 2>&1
       say "chat: exit $?"
