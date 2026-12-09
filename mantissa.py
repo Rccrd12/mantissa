@@ -3425,7 +3425,7 @@ def qwen4_cache_gib(vram_gib: float) -> float:
 
 def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB) -> str:
     """The largest quant whose experts, less those the GPU caches beyond an 8 GB one's, fit this RAM with
-    QWEN4_RAM_HEADROOM_GIB to spare (16 GB + 32 GB: UD-Q4_K_XL; when none fits, the smallest: GSQ-RCO IQ3_XXS) - and
+    QWEN4_RAM_HEADROOM_GIB to spare (16 GB + 32 GB: UD-Q4_K_XL; never one of Q.QWEN4_NOT_RECOMMENDED; when none fits, the smallest: GSQ-RCO IQ3_XXS) - and
     from QWEN4_IQ4_RAM_GIB (a 32 GB PC) never less than UD-IQ4_XS.  On a card under QWEN4_SMALL_VRAM_GIB, whatever the
     RAM: ISTA-DASLab's GSQ-RCO IQ3_XXS (QWEN4_SMALL; 2.0.0, Riccardo's choice: UD-IQ4_XS on 32 GB filled the RAM and
     Windows paged the engine out, see QWEN4_IQ4): measured on the 8 GB laptop with DFlash 2 against UD-IQ4_XS, the same decode (58.7 / 67.7 / 69.9 tok/s on 65 /
@@ -3434,6 +3434,8 @@ def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB)
     room = ram_gib - QWEN4_RAM_HEADROOM_GIB + qwen4_cache_gib(vram_gib) - QWEN4_REF_CACHE_GIB
     best = QWEN_QUANTS[0]
     for key in QWEN_QUANTS:
+        if key in Q.QWEN4_NOT_RECOMMENDED:
+            continue
         try:
             gib = qwen_entry(key).get("experts_gib")
         except (SystemExit, OSError, KeyError, ValueError):

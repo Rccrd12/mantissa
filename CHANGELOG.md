@@ -81,6 +81,17 @@ chat's own instructions). Without it the model wrote `lim(x→0) (e^x − 1)/x²
 now it is drawn as MathML, as Lumo draws it. Only the page sends it: the API's own clients (Lumo, agents, scripts) get
 nothing added. The left sides of `aligned` rows are now set right, so their `=` line up.
 
+**A model Mantissa does not run yet, read before it is downloaded.** `tools/gguf_inspect.py` reads a GGUF's header
+(a local file, or one on Hugging Face by ranged requests: a few MB) and lists the model's blocks layer by layer with
+where each is written in Mantissa, its MTP drafter if it has one, and the bytes of its experts and KV cache
+([MODELS.md](docs/MODELS.md#a-model-mantissa-does-not-run-yet)).
+
+**The Qwen4 engine reads which layers are full attention from the model file.** Before, every 4th layer was, by a
+rule written in the engine; now the file's own tensors say it layer by layer (`attn_q` on a full-attention layer,
+`attn_qkv` on a linear one, checked against `attention.recurrent_layers` when the file has it), so a qwen4exp model
+with its full-attention layers elsewhere runs them where they are. Qwen3.8 and Qwen4 have them every 4th layer, and
+run the same layers as before. `tests/core/layer_kinds_test.cpp` (no GPU) checks both.
+
 **Settings › Chat defaults shows "Block Chinese, Japanese and Korean characters" again in Mantissa for Windows.** The
 app opens with no model loaded, and the engine says it applies token bans only when it starts: the page read the
 server's health before that and kept it, so the switch stayed hidden after the model had loaded, and a chat's
@@ -136,6 +147,21 @@ Inkling without the question, an RTX 20 gets Qwen4. `--model inkling-2-mini` set
 **A new logo.** A 1, its decimal point and the digits after it, lower and fainter as they go: a number's mantissa.
 It is the app's icon (the taskbar, the Start menu, the installer, the splash) and the tab's and home screen's, and it
 heads the sidebar and the sign-in page. Its source is `assets/mantissa-logo.svg`.
+
+**A quieter, more finished look, the same layout and colours.** Buttons, titles and labels are a weight lighter (no
+more extra-bold), and the keycaps are flat. The open page in the sidebar and in Settings is a fill with a coral icon,
+without the coral notch at its left; the running model on the Models page is a fainter wash, without its notch. The
+message box no longer glows coral when you type in it: its edge lightens. The ideas of a new chat have grey icons that
+turn coral on hover, and New chat and Settings show their shortcuts on hover only (Search keeps Ctrl K). Your message
+is a plain rounded bubble. The answer being written ends in a thin blinking caret instead of a pulsing block, and
+Turbo's flame no longer flickers or glows. Menus, dialogs, toasts and switches open on a smoother curve, and rows and
+buttons fade their hover in.
+
+**The Models page opens one model at a time.** A click on a model's line opens it (its quants, and for the running one
+its live figures) and closes the one open before; a click on it again closes it. The page opens on the running model.
+Every model, not only the running one, has its actions when open (Engine settings, Details, Storage, Delete; Monitor and
+Unload for the running one). A model closed while one of its quants downloads shows the download's percentage on its
+line.
 
 **The thinking box keeps one height while the model thinks.** It grew and shrank with every step (from one line to
 seven and back), and the chat jumped up and down with it. Now it is as tall all along, and the reasoning scrolls
