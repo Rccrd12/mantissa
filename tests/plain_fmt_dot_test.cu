@@ -95,7 +95,9 @@ int main() {
                 cudaMalloc(&dy2, (size_t) ncols * s.n_out * 4);
                 cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
                 cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
-                k::native_quantize_q8_1(dx, dq, s.n_in, ncols, st);
+                for (int c0 = 0; c0 < ncols; c0 += 8)  // (it quantizes at most 8 columns a call too)
+                    k::native_quantize_q8_1(dx + (size_t) c0 * s.n_in, (uint8_t*) dq + (size_t) c0 * nb * 36, s.n_in,
+                                            std::min(8, ncols - c0), st);
                 for (int c0 = 0; c0 < ncols; c0 += 8)  // native_mmvq takes at most 8 columns: the reference in chunks
                     k::native_mmvq(t, dw, (const uint8_t*) dq + (size_t) c0 * nb * 36, dy1 + (size_t) c0 * s.n_out, s.n_in,
                                    s.n_out, std::min(8, ncols - c0), st);
