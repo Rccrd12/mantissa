@@ -969,10 +969,27 @@ struct Engine {
         std::vector<float> gu((size_t) nj * 2 * ffe), act((size_t) nj * ffe), y((size_t) nj * E);
         constexpr int RC = 64;   // rows a work item
         const int c1 = (2 * ffe + RC - 1) / RC, c2 = (E + RC - 1) / RC;
-        pool->run(nj * c1, [&](int it) {
-            const int j = it / c1, r0 = (it % c1) * RC, r1 = std::min(2 * ffe, r0 + RC);
-            const uint8_t* W = l.host_gu + (size_t) jobs[j].e * l.gu_bytes;
-            g4cpu::rows(l.gu_type, W, gu_rb, r0, r1, zq[jobs[j].t], gu.data() + (size_t) j * 2 * ffe + r0);
+        // the jobs of one expert in one work item, one after another over the same rows: an expert two tokens of a
+        // pass picked (a verify pass of the MTP drafter's guesses) is read from host memory once, its rows still in
+        // the core's cache for the second (each job's own sums as before: the same numbers)
+        std::vector<int> grp_of, grp_start;
+        {
+            std::vector<int> ord(nj);
+            for (int j = 0; j < nj; ++j) ord[j] = j;
+            std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return jobs[a].e < jobs[b].e; });
+            grp_of = ord;
+            for (int i = 0; i < nj; ++i)
+                if (i == 0 || jobs[ord[i]].e != jobs[ord[i - 1]].e) grp_start.push_back(i);
+            grp_start.push_back(nj);
+        }
+        const int ng = (int) grp_start.size() - 1;
+        pool->run(ng * c1, [&](int it) {
+            const int gi = it / c1, r0 = (it % c1) * RC, r1 = std::min(2 * ffe, r0 + RC);
+            for (int q = grp_start[gi]; q < grp_start[gi + 1]; ++q) {
+                const int j = grp_of[q];
+                const uint8_t* W = l.host_gu + (size_t) jobs[j].e * l.gu_bytes;
+                g4cpu::rows(l.gu_type, W, gu_rb, r0, r1, zq[jobs[j].t], gu.data() + (size_t) j * 2 * ffe + r0);
+            }
         });
         std::vector<g4cpu::Q8> aq(nj);
         for (int j = 0; j < nj; ++j) {
@@ -984,10 +1001,13 @@ struct Engine {
             }
             g4cpu::quantize(a, ffe, aq[j]);
         }
-        pool->run(nj * c2, [&](int it) {
-            const int j = it / c2, r0 = (it % c2) * RC, r1 = std::min(E, r0 + RC);
-            const uint8_t* W = l.host_dn + (size_t) jobs[j].e * l.dn_bytes;
-            g4cpu::rows(l.dn_type, W, dn_rb, r0, r1, aq[j], y.data() + (size_t) j * E + r0);
+        pool->run(ng * c2, [&](int it) {
+            const int gi = it / c2, r0 = (it % c2) * RC, r1 = std::min(E, r0 + RC);
+            for (int q = grp_start[gi]; q < grp_start[gi + 1]; ++q) {
+                const int j = grp_of[q];
+                const uint8_t* W = l.host_dn + (size_t) jobs[j].e * l.dn_bytes;
+                g4cpu::rows(l.dn_type, W, dn_rb, r0, r1, aq[j], y.data() + (size_t) j * E + r0);
+            }
         });
         std::memset(h_moe, 0, (size_t) T * E * 4);
         for (int j = 0; j < nj; ++j) {
@@ -1493,7 +1513,8 @@ int main(int argc, char** argv) {
     e.profile = profile;
     e.chunk = chunk;
     e.cpu_threads = cpu_threads;
-    e.cpu_max_t = cpu_max_t;
+    // (a verify pass of the drafter's k guesses: k + 1 tokens, on the CPU lane as a token's pass is)
+    e.cpu_max_t = mtp.empty() ? cpu_max_t : std::max(cpu_max_t, mtp_k + 1);
     e.admit_per_layer = admit_n;
     e.overlap = overlap;
     e.prefetch = prefetch_n;
