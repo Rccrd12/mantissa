@@ -264,6 +264,28 @@ Mantissa's own code first):
 - **Inkling 2: `tool_choice: "required"` with one tool offered calls it** (Maya #1171), as naming the tool does. With
   several tools Inkling can still answer in text: holding it to a call needs a logit bias, which its engine has not.
 
+**A language correction for Qwen4, off by default.** Qwen4-35B-A3B mixes other languages' words into its answers (in
+BF16 too, on every engine). The engine can apply yi-sudo's language correction (qwen4-langfix, Apache-2.0): it reads
+from the model's own state which language is being written and lowers the scripts that language practically never
+uses. `--setup --langfix` downloads its 30 MB file and turns it on. On the 8 GB laptop, with Chinese, Japanese and
+Korean characters already blocked, it did not lower the errors in Italian answers and cost 8% of the speed, so it is
+not on unless asked for.
+
+**Tool calls: a `</parameter>` inside a value no longer cuts it.** Writing an XML file, or code that writes the tag,
+through a tool call lost everything after it (the same bug as Qwen's own parser, Qwen/Qwen4-35B-A3B #72).
+
+**`--setup --yes` downloads Qwen's updated MTP layer and the DFlash 2 drafter.** Before, `--yes` took every other
+recommended answer but left these few GB out, as the model's own download (which still needs `--download-model`): the
+MTP drafter was then built from the layer of before.
+
+**A pack built again no longer changes another quant's pack that shares its files.** Where two packs held the same
+file as a hard link, the setup wrote the new one through the link into both; such a file is now removed first and
+written again for this pack alone.
+
+**The n-gram table in Q8_0, as an option.** `--setup --ngram-table q8_0` downloads unsloth's Q8_0 copy of the 20B
+n-gram table (21.8 GB on disk, much closer to the original than each quant's IQ4_NL one) and uses it. On the 8 GB
+laptop it decoded as fast and agreed with llama.cpp as closely as the IQ4_NL one, so that one stays the default.
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and

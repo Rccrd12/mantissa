@@ -154,6 +154,21 @@ QWEN4_TIERS = (   # (up to this many GiB of VRAM, the default context, --vram-re
 QWEN4_DFLASH2_DIR = "Qwen4-35B-A3B-Dflash2"
 QWEN4_DFLASH2_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_35b_dflash2.json"
 QWEN4_DFLASH2_SPEC = Q.QWEN4_DFLASH2_SPEC
+# The language correction (the engine's MANTISSA_LANGFIX, src/kernels/cuda/langfix.cu): yi-sudo's qwen4-langfix v4
+# tables (Apache-2.0, 30 MB, pinned and sha256-checked: tools/qwen/download_qwen4_langfix.json), in the models folder
+# beside the DFlash 2 drafter.  Qwen4-35B-A3B writes Chinese characters and English words into answers in other
+# languages (5-59% of them by language, in BF16 too: Qwen/Qwen4-35B-A3B #45, QwenLM/Qwen4 #15 and #22); the
+# correction lowers, from the head's own input, the scripts the language being written practically never uses
+# (Basalt: 109 of 210 answers with a leak, 21 with it).  Off by default: on the 8 GB laptop (GSQ-RCO IQ3_XXS, Chinese,
+# Japanese and Korean characters blocked, 213 Italian answers read blind) it did not lower the errors - 10.8 a thousand
+# words against 9.2 with thinking high - and cost 8% of the speed (61.5 against 67.2 tok/s).  --langfix turns it on,
+# and a setup again keeps it; --no-langfix turns it off.
+QWEN4_LANGFIX_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_langfix.json"
+# The n-gram table (--ple-gguf): "iq4_nl", the one each Q3 / Q4 quant ships as its shard 2 (11.5 GB), or "q8_0",
+# unsloth's engram/ copy in Q8_0 (21.8 GB: tools/qwen/download_qwen4_ngram_q8_0.json), relative RMSE against BF16
+# 0.0053 against 0.0758.  The engine reads it from the SSD row by row, so a larger table costs disk, not RAM.
+QWEN4_NGRAM_TABLES = ("iq4_nl", "q8_0")
+QWEN4_NGRAM_Q8_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_ngram_q8_0.json"
 # Qwen's updated MTP layer (2026-12-07; tools/qwen/download_qwen4_mtp.json says what changed): one 2.0 GB file, the same
 # for every quant, in one folder of the models folder; the MTP drafter is built from it instead of from the layer in
 # the quant's shard 1, and drafts in windows of Q.QWEN4_MTP_SPEC (2 drafts) instead of 2
@@ -1519,9 +1534,11 @@ def linked_downloads(m: dict, d: Path, missing: list) -> dict:
     return out
 
 
-def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None, extra_gb: float = 0) -> bool:
+def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None, extra_gb: float = 0,
+                   addon: bool = False) -> bool:
     """Shows what would be downloaded - the source, the size, the exact commands - and downloads only after a yes
-    (or --download-model).  False: nothing was downloaded.  In Mantissa's window the question says only what, how
+    (or --download-model; or --yes for an addon: a few GB the model already here drafts with, its yes the recommended
+    answer).  False: nothing was downloaded.  In Mantissa's window the question says only what, how
     much (extra_gb: what the setup downloads after it, counted in) and where - the rest goes to the log - and its yes
     is the yes of the setup's downloads after it too."""
     missing = [s for s in shards if file_incomplete(m, s)]
@@ -1588,7 +1605,7 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None, 
         fail(f"{m['repo']} is gated and no Hugging Face token was found",
              f"accept its terms at https://huggingface.co/{m['repo']}, then set HF_TOKEN (a read token from "
              f"https://huggingface.co/settings/tokens) or run `hf auth login`, and run {ME} again")
-    if not a.download_model and not (
+    if not a.download_model and not (addon and getattr(a, "yes", False)) and not (
             window_download(a, quant, remaining + extra_gb, d, free) if in_window() else
             ask(f"  Download about {remaining:.0f} GB now with these commands? (y/n)", ["y", "n"], "n", False) == "y"):
         say()
@@ -4057,6 +4074,7 @@ def build_mtp(pack: Path, src: Path, first: Path, layer: str | None, env: dict) 
     date) or `first`, the quant's shard 1 with its own - and its record (Q.MTP_SOURCE).  When the updated layer's file
     cannot be read as a drafter, it is built from shard 1 (said)."""
     mtp = pack / "mtp"
+    unshare_links(mtp)                                 # (another pack's drafter linked to this one stays as it is)
     (mtp / Q.MTP_SOURCE).unlink(missing_ok=True)       # (a build cut short leaves no record: built again next time)
     say("  The MTP drafter from " + ("Qwen's updated MTP layer" if src != first else "the model's NextN block") +
         " (its 256 experts requantized to 2 bits for the drafts; a few minutes) ...")
@@ -4083,6 +4101,22 @@ def build_mtp(pack: Path, src: Path, first: Path, layer: str | None, env: dict) 
     (mtp / Q.MTP_SOURCE).write_text(json.dumps(rec, indent=1), encoding="utf-8")
 
 
+def unshare_links(*paths: Path) -> int:
+    """Removes, before the setup writes them again, the files under `paths` (files, or folders walked) that are hard
+    links shared with another place (st_nlink above 1): written in place, the other copy - another quant's pack linked
+    to this one - would change with it.  The builders then write a file of this pack's own.  How many were removed."""
+    n = 0
+    for p in paths:
+        for f in ([p] if p.is_file() else sorted(p.rglob("*")) if p.is_dir() else []):
+            try:
+                if f.is_file() and not f.is_symlink() and f.stat().st_nlink > 1:
+                    f.unlink()
+                    n += 1
+            except OSError:
+                pass
+    return n
+
+
 def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None = None, quant: str = QWEN4,
                    mtp_layer: str | None = None) -> Path:
     """tools/iq_pack.py's pack in <model>/pack (the index of every tensor, the small float weights, the tokenizer with
@@ -4105,6 +4139,7 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
             build_mtp(pack, src, files[0], mtp_layer, env)
         if rec.get("tools") != tools:                  # (a 2.0.0 pack: its record now holds the pack's own)
             rec["tools"] = tools
+            unshare_links(pack / PACK_SOURCES)
             (pack / PACK_SOURCES).write_text(json.dumps(rec, indent=1), encoding="utf-8")
         ok("pack: ready" if in_window() else f"pack already built: {pack}")
         qwen4_draft_vocab(pack, files[0], env=env)
@@ -4114,6 +4149,7 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
     say("  The pack: the index of every tensor, the small float weights (about 1.5 GB) and the tokenizer; the experts")
     say("  and the n-gram table stay in the GGUF file.")
     say("  Building the pack (a few minutes) ...")
+    unshare_links(pack)                                # (a file linked with another quant's pack: not written through)
     # (--compat-bf16: the projections the engine reads as BF16 - the hyper-connections' mixes, the router - are
     #  quantized in this GGUF: they are dequantized and rounded to BF16, the experts and the n-gram table unchanged)
     run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(files[0]), "--out", str(pack),
@@ -4136,11 +4172,12 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
 def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int, models: Path, d: Path,
                       vision: dict | None = None, quant: str = QWEN4, ple: Path | None = None,
                       kv_resident: int | None = None, kv: str = QWEN_KV, tier: dict | None = None,
-                      dflash2: Path | None = None) -> Path:
+                      dflash2: Path | None = None, langfix: Path | None = None) -> Path:
     """mantissa-qwen4-35b.json and its start script.  A setup again keeps what the config before says that this one does not ask: its engine settings,
     where the server listens and its key; the model's own sampling and thinking level every setup.  ple: the shard
     that holds the n-gram table (unsloth's shard 2), else the GGUF itself.  dflash2: the DFlash 2 drafter's folder -
-    it drafts in place of the MTP drafter, in windows of up to QWEN4_DFLASH2_SPEC tokens."""
+    it drafts in place of the MTP drafter, in windows of up to QWEN4_DFLASH2_SPEC tokens.  langfix: the language
+    correction's file (MANTISSA_LANGFIX in the config's env), None to run without it."""
     step(8, "the configuration" if in_window() else "the configuration and the start script")
     port = a.port or 8080
     cfg_path = ROOT / f"{Q.config_stem('qwen', quant)}.json"
@@ -4212,6 +4249,9 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # (a test's MANTISSA_BALLAST_MIB lasts only as long as the setup that set it: a setup again without it gives the
     #  card its VRAM back)
     env = {k: v for k, v in (old.get("env") or {}).items() if k != N.read_as("MANTISSA_BALLAST_MIB")}
+    env.pop("MANTISSA_LANGFIX", None)                  # (this setup's choice: the file it has, or none)
+    if langfix:
+        env["MANTISSA_LANGFIX"] = str(langfix)
     env = {**env, **parse_env(a.env)}
     if env:
         cfg["env"] = env
@@ -4479,7 +4519,7 @@ def qwen_dflash2_model() -> dict | None:
 
 def qwen_dflash2_step(a, pc: dict, models: Path) -> Path | None:
     """The DFlash 2 drafter's folder (<models folder>/QWEN4_DFLASH2_DIR: config.json and model.safetensors, the same
-    for every quant), found on the PC as the model is (find_on_pc), else downloaded after a yes like the model; None (said why) when it is skipped, on a layer split (the
+    for every quant), found on the PC as the model is (find_on_pc), else downloaded after a yes (or --yes) like the model; None (said why) when it is skipped, on a layer split (the
     engine drafts with it on one GPU only) or not downloaded - the MTP drafter then drafts."""
     if getattr(a, "no_dflash2", False):
         ok("DFlash 2 drafter: skipped (--no-dflash2): the MTP drafter drafts")
@@ -4494,7 +4534,8 @@ def qwen_dflash2_step(a, pc: dict, models: Path) -> Path | None:
     dd = models / QWEN4_DFLASH2_DIR
     files = [dd / n for n in m["files"]]
     find_on_pc(a, [(f, m) for f in files])            # (another Mantissa's folder, Hugging Face's cache: used where it is)
-    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the DFlash 2 drafter", dd, files, m):
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the DFlash 2 drafter", dd, files, m,
+                                                                      addon=True):
         warn(f"the DFlash 2 drafter was not downloaded: the MTP drafter drafts ({ME} --setup asks again)")
         return None
     for f in files:                                    # (offer_download checked the ones it fetched; these too)
@@ -4519,7 +4560,7 @@ def qwen_mtp_model() -> dict | None:
 
 def qwen_mtp_step(a, models: Path) -> tuple:
     """Qwen's updated MTP layer (<models folder>/QWEN4_MTP_DIR/mtp-Qwen4-35B-A3B-Q8_0.gguf, the same for every quant),
-    found on the PC as the model is (find_on_pc), else downloaded after a yes like the model: (the file, the layer's
+    found on the PC as the model is (find_on_pc), else downloaded after a yes (or --yes) like the model: (the file, the layer's
     date), or (None, None) - said why - when it is skipped (--mtp-from-model) or not downloaded: the MTP drafter is then
     built from the MTP layer in the quant's own shard 1, the one before Qwen's update."""
     if getattr(a, "mtp_from_model", False):
@@ -4532,7 +4573,8 @@ def qwen_mtp_step(a, models: Path) -> tuple:
     dd = models / QWEN4_MTP_DIR
     files = [dd / n for n in m["files"]]
     find_on_pc(a, [(f, m) for f in files])            # (another Mantissa's folder, Hugging Face's cache: used where it is)
-    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "Qwen's updated MTP layer", dd, files, m):
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "Qwen's updated MTP layer", dd, files, m,
+                                                                      addon=True):
         warn("Qwen's updated MTP layer was not downloaded: the MTP drafter is built from the model's own, the one "
              f"before ({ME} --setup asks again)")
         return None, None
@@ -4543,6 +4585,93 @@ def qwen_mtp_step(a, models: Path) -> tuple:
     ok("MTP layer: Qwen's update of " + m["layer"] if in_window() else
        f"MTP layer: Qwen's update of {m['layer']}: {files[0]} ({m['download_gb']:.1f} GB)")
     return files[0], m["layer"]
+
+
+def qwen_langfix_step(a, models: Path, old: dict) -> Path | None:
+    """The language correction's file (<models folder>/<its name>: QWEN4_LANGFIX_MANIFEST) with --langfix, or when the
+    config before had it and --no-langfix is not given: downloaded when it is not there (30 MB, sha256-checked).  None
+    otherwise (off by default), or (said why) when it cannot be had - the engine then runs without it.  Never stops the
+    setup."""
+    want = getattr(a, "langfix", None)
+    if want is None:
+        want = bool((old.get("env") or {}).get("MANTISSA_LANGFIX"))
+    if not want:
+        return None
+    man = read_json(QWEN4_LANGFIX_MANIFEST)
+    if not man.get("url") or not man.get("sha256") or not man.get("name"):
+        warn(f"{QWEN4_LANGFIX_MANIFEST} is missing: no language correction")
+        return None
+    f = models / man["name"]
+    if f.exists() and f.stat().st_size == man.get("bytes") and sha256_checked(f, man["sha256"]):
+        ok("language correction: ready" if in_window() else f"language correction: {f}")
+        return f
+    part = f.with_name(f.name + ".part")
+    try:
+        models.mkdir(parents=True, exist_ok=True)
+        say(f"  Downloading {man['about']} ({man['bytes'] / 1e6:.0f} MB, {man['license']}) from {man['source']} ...")
+        import urllib.request
+        req = urllib.request.Request(man["url"], headers={"User-Agent": "mantissa-setup"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as out:
+            shutil.copyfileobj(r, out, 1 << 20)
+        if part.stat().st_size != man.get("bytes") or not sha256_ok(part, man["sha256"]):
+            part.unlink(missing_ok=True)
+            warn("the language correction's file does not match the published one (removed): no language correction "
+                 f"({ME} --setup tries again)")
+            return None
+        os.replace(part, f)
+    except OSError as e:
+        part.unlink(missing_ok=True)
+        warn(f"the language correction could not be downloaded ({e}): no language correction ({ME} --setup tries again)")
+        return None
+    sha256_checked(f, man["sha256"])                   # (remembered: not read again)
+    ok("language correction: ready" if in_window() else f"language correction: {f} downloaded")
+    return f
+
+
+def qwen_ngram_q8_model() -> dict | None:
+    """The Q8_0 n-gram table as offer_download's form (QWEN4_NGRAM_Q8_MANIFEST), or None when it is not there."""
+    man = read_json(QWEN4_NGRAM_Q8_MANIFEST)
+    if not man.get("files") or not man.get("repo") or not man.get("revision"):
+        return None
+    return {"about": man["about"], "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
+            "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
+            "hub_names": man.get("hub_names") or {}, "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
+
+
+def qwen_ngram_choice(a, old: dict) -> str:
+    """The n-gram table this setup uses (QWEN4_NGRAM_TABLES): --ngram-table's, else the config before's (its
+    --ple-gguf the Q8_0 file), else "iq4_nl"."""
+    if getattr(a, "ngram_table", None):
+        return a.ngram_table
+    args = list(old.get("args") or [])
+    m = qwen_ngram_q8_model()
+    if m and "--ple-gguf" in args[:-1] and Path(args[args.index("--ple-gguf") + 1]).name in m["files"]:
+        return "q8_0"
+    return "iq4_nl"
+
+
+def qwen_ngram_step(a, models: Path, shard2: Path, old: dict) -> Path:
+    """The n-gram table's file for --ple-gguf: the quant's own shard 2 (IQ4_NL), or with "q8_0" (qwen_ngram_choice)
+    unsloth's Q8_0 copy in <models folder>/ngram/, found on the PC or downloaded after a yes like the model.  Back to
+    shard 2 (said why) when the Q8_0 one is not had."""
+    if qwen_ngram_choice(a, old) != "q8_0":
+        return shard2
+    m = qwen_ngram_q8_model()
+    if m is None:
+        warn(f"{QWEN4_NGRAM_Q8_MANIFEST} is missing: the n-gram table stays IQ4_NL")
+        return shard2
+    dd = models / "ngram"
+    files = [dd / n for n in m["files"]]
+    find_on_pc(a, [(f, m) for f in files])
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the Q8_0 n-gram table", dd, files, m):
+        warn(f"the Q8_0 n-gram table was not downloaded: it stays IQ4_NL ({ME} --setup --ngram-table q8_0 asks again)")
+        return shard2
+    for f in files:
+        if not sha256_checked(f, m["sha256"][f.name]):
+            f.unlink(missing_ok=True)
+            fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
+    ok("n-gram table: Q8_0" if in_window() else f"n-gram table: {files[0]} (Q8_0, {m['download_gb']:.1f} GB)")
+    return files[0]
 
 
 def qwen4_cache_gib(vram_gib: float) -> float:
@@ -4940,6 +5069,9 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
         mtp_gguf = d / m["mtp"]
     pack = qwen_pack_step(a, d, files, llama, mtp_gguf, quant, mtp_layer)   # 6
     dflash2 = qwen_dflash2_step(a, pc, models)
+    old = read_json(ROOT / f"{Q.config_stem('qwen', quant)}.json")
+    langfix = qwen_langfix_step(a, models, old)
+    ngram = qwen_ngram_step(a, models, d / m["ngram"], old)
     vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant)                    # 7
     keep = next((c for c in configs() if config_family(read_json(c)) == "qwen"), None) \
         if getattr(a, "keep_config", False) else None
@@ -4948,7 +5080,7 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
            "switch to it on the Models page")                                       # the page's Switch points it there)
         return keep
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
-                                 d / m["ngram"], resident, kv, tier, dflash2)  # 8
+                                 ngram, resident, kv, tier, dflash2, langfix)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
         dflash2 = "--dflash2" in (read_json(cfg_path).get("args") or [])[:-1]   # (the drafter the config drafts with)
         how = drafting_choice(a, "the DFlash 2 drafter" if dflash2 else "the MTP drafter", "10-40")
@@ -5045,7 +5177,8 @@ def main() -> int:
                     help="Qwen4-35B-A3B: download and pack another quant, but leave the Qwen4 config as it is (the "
                          "Models page's download: its Switch points the config at the quant)")
     ap.add_argument("--yes", action="store_true",
-                    help="take the recommended answers (the model download still needs --download-model)")
+                    help="take the recommended answers: the drafters' few GB are downloaded, the model itself "
+                         "still needs --download-model")
     ap.add_argument("--plain", action="store_true",
                     help="the setup in plain text, the answers typed (not on the setup's own screen)")
     ap.add_argument("--import-model", metavar="PATH", nargs="+",
@@ -5112,6 +5245,16 @@ def main() -> int:
     ap.add_argument("--mtp-from-model", action="store_true",
                     help="Qwen4-35B-A3B: build the MTP drafter from the MTP layer in the model's own file (the one before "
                          "Qwen's 2026-12-07 update), without downloading the updated one (2.0 GB)")
+
+
+    ap.add_argument("--ngram-table", choices=QWEN4_NGRAM_TABLES, help="Qwen4-35B-A3B: the n-gram table, iq4_nl (each "
+                                                                      "quant's own, 11.5 GB) or q8_0 (unsloth's, 21.8 GB "
+                                                                      "more on disk, closer to the original); default: "
+                                                                      "the config before's, else iq4_nl")
+    ap.add_argument("--langfix", action=argparse.BooleanOptionalAction, default=None,
+                    help="Qwen4-35B-A3B: the language correction, meant to curb Chinese characters and English words "
+                         "in answers in other languages (a 30 MB file; off by default, as it measured no gain; "
+                         "default: the config before's)")
     ap.add_argument("--models-dir", help="where downloaded models go, each in a folder named after it (default: "
                                          "Mantissa-data/models next to this folder); use a fast NVMe SSD")
     ap.add_argument("--gpu", type=int, help="run on this one GPU (nvidia-smi's numbering)")

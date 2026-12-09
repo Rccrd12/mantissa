@@ -721,6 +721,31 @@ def _arg_value(value: str, declared) -> object:
         return value
 
 
+PARAM_END = "</parameter>"
+_PARAM_NEXT = ("<parameter=", "</function>")      # what may follow a </parameter> that closes a value
+
+
+def param_end(rest: str, final: bool = True) -> tuple[int, bool]:
+    """Where the `</parameter>` that closes a Qwen value starts in `rest` (the text after `<parameter=P>`): (index,
+    False); (index, True) when what follows the one at index has not arrived yet (streaming: wait there); (-1, False)
+    when there is none.  Qwen's format has no escaping, so a value may hold the tag itself (an XML file, code that
+    writes it): a `</parameter>` closes the value only when the next `<parameter=` or the `</function>` follows it
+    (whitespace between), or - `final`, the whole call body read - the body's end.  The reference parser closed at the
+    first one and cut such a value there (Qwen/Qwen4-35B-A3B discussion #72, the same fix).  Final, with no
+    `</parameter>` followed that way: the first one, as before (a call written some other way keeps its old reading)."""
+    first, at = rest.find(PARAM_END), rest.find(PARAM_END)
+    while at >= 0:
+        after = rest[at + len(PARAM_END):].lstrip()
+        if after.startswith(_PARAM_NEXT):
+            return at, False
+        if not after:
+            return at, not final
+        if not final and any(t.startswith(after) for t in _PARAM_NEXT):
+            return at, True                 # (a tag still arriving)
+        at = rest.find(PARAM_END, at + 1)
+    return (first, False) if final else (-1, False)
+
+
 def call_name(body: str) -> str:
     """The tool name of a call body (the text between <tool_call> and </tool_call>), in either form."""
     body = body.strip()
@@ -778,9 +803,9 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
             raise MalformedToolCall(body)
         pname = rest[:close]
         rest = rest[close + 1:]
-        end = rest.find("</parameter>")
+        end, _ = param_end(rest)
         value = rest[:end] if end >= 0 else rest
-        rest = rest[end + len("</parameter>"):] if end >= 0 else ""
+        rest = rest[end + len(PARAM_END):] if end >= 0 else ""
         if value.startswith("\n"):
             value = value[1:]
         if value.endswith("\n"):
@@ -1397,6 +1422,7 @@ class OutputParser:
         self.sdeclared = {}
         self.keyed = False           # the call is in the keyed form (NAME<arg_key>..), not Qwen's (<function=NAME>..)
         self.vend = "</parameter>"   # what ends the value being streamed
+        self.scan_final = False      # the scan sees the whole call body (its </tool_call> arrived): see param_end
 
     def _start_call(self, name: str, out: list, args) -> None:
         self.scall = ToolCall(name=name, arguments={})
@@ -1487,8 +1513,8 @@ class OutputParser:
                         self.sp += 1
                         rest = rest[1:]
                     self.sval_started = True
-                end = rest.find(self.vend)
-                if end >= 0:
+                end, wait = (rest.find(self.vend), False) if self.keyed else param_end(rest, self.scan_final)
+                if end >= 0 and not wait:
                     value = rest[:end]
                     if value.endswith("\n") and not self.keyed:
                         value = value[:-1]
@@ -1496,7 +1522,8 @@ class OutputParser:
                     self.sp += end + len(self.vend)
                     self.ss = "between"
                     continue
-                safe = len(rest) - self._hold(rest, (self.vend,))
+                # (a </parameter> whose next tag has not arrived: held from there - it may close the value, or be its text)
+                safe = end if wait else len(rest) - self._hold(rest, (self.vend,))
                 if safe > 0 and rest[safe - 1] == "\n" and not self.keyed:   # may be the newline before </parameter>
                     safe -= 1
                 if safe > 0:
@@ -1523,8 +1550,8 @@ class OutputParser:
                 self.sval_started = True
                 return out
             elif self.ss == "raw":
-                end = rest.find(self.vend)
-                if end < 0:
+                end, wait = (rest.find(self.vend), False) if self.keyed else param_end(rest, self.scan_final)
+                if end < 0 or wait:
                     return out
                 value = rest[:end]
                 if not self.keyed:
@@ -1669,6 +1696,7 @@ class OutputParser:
                 if self.stream_tools:
                     if i >= 0:
                         whole, self.buf = self.buf, self.buf[:i]     # scan only the body
+                        self.scan_final = True
                         out += self._scan()
                         if self.strict_tools and self.scall is not None:
                             if self.keyed:
@@ -1719,6 +1747,7 @@ class OutputParser:
         if self.finished:
             return out
         if self.state == "call" and self.stream_tools and self.scall is not None:
+            self.scan_final = True              # (nothing more arrives: the body is what there is)
             out += self._scan()                 # the output ended inside a call that was already announced
             if not self.strict_tools:
                 out += self._close_scan()

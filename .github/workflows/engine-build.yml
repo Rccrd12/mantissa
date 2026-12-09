@@ -1,7 +1,7 @@
 # The engine's CUDA build on a runner with no GPU (CUDA 13.5 from NVIDIA's pip wheels): the `mantissa` engine and the
-# NVFP4 KV parity test compile for Turing (sm_75) and the RTX 50 series (sm_120f), the NVFP4 codec's host test runs, and
-# the Blackwell build is checked to carry the FP4 instructions. The GPU tests still run on the maintainers' machines
-# before a merge (CONTRIBUTING.md).
+# NVFP4 KV and language correction parity tests compile for Turing (sm_75) and the RTX 50 series (sm_120f), the NVFP4
+# codec's and the language correction's host tests run, and the Blackwell build is checked to carry the FP4
+# instructions. The GPU tests still run on the maintainers' machines before a merge (CONTRIBUTING.md).
 name: engine build
 
 on:
@@ -38,6 +38,10 @@ jobs:
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude tests/kv_nvfp4_codec_test.cpp -o "$RUNNER_TEMP/kv_nvfp4_codec_test"
           "$RUNNER_TEMP/kv_nvfp4_codec_test"
+      - name: Language correction (host)
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude tests/langfix_test.cpp -o "$RUNNER_TEMP/langfix_test"
+          "$RUNNER_TEMP/langfix_test"
       - name: The FP4 instructions in the Blackwell build, the software path in the others
         run: |
           for a in sm_120f sm_120 sm_86; do
@@ -52,5 +56,5 @@ jobs:
             -DCMAKE_CUDA_COMPILER="$CU/bin/nvcc" -DCUDAToolkit_ROOT="$CU" "-DCMAKE_CUDA_ARCHITECTURES=75;120" \
             | tee "$RUNNER_TEMP/configure.log"
           grep -q "120f-real" "$RUNNER_TEMP/configure.log"
-      - name: Build the engine and the NVFP4 tests
-        run: cmake --build build --target mantissa kv_nvfp4_parity kv_nvfp4_codec_test -j "$(nproc)"
+      - name: Build the engine, the NVFP4 tests and the language correction's
+        run: cmake --build build --target mantissa kv_nvfp4_parity kv_nvfp4_codec_test langfix_parity -j "$(nproc)"

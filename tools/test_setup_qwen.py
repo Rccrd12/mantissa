@@ -252,6 +252,238 @@ QUANTS = {
 }
 
 
+class Langfix(unittest.TestCase):
+    """The language correction (the engine's MANTISSA_LANGFIX): off by default; with --langfix (or kept from the config
+    before) its pinned file, fetched by the setup and checked, named in the config's env; never a reason for the setup
+    to stop."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.patches = [patch.object(mantissa, n, lambda *a, **k: None) for n in ("say", "ok", "warn", "step")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def a(self, **kw):
+        return type("A", (), dict(dict(langfix=True, port=None, env=[], host=None, api_key=None), **kw))()
+
+    def manifest(self, body: bytes, sha: str | None = None) -> Path:
+        import hashlib
+        src = self.d / "src" / "langfix.bin"
+        src.parent.mkdir(exist_ok=True)
+        src.write_bytes(body)
+        man = self.d / "langfix.json"
+        man.write_text(json.dumps({"name": "qwen4-langfix-v4.bin", "url": src.as_uri(), "bytes": len(body),
+                                   "sha256": sha or hashlib.sha256(body).hexdigest(), "license": "Apache License 2.0",
+                                   "source": "https://example.invalid", "about": "the language correction"}))
+        return man
+
+    def test_manifest_pinned(self):
+        man = json.loads(mantissa.QWEN4_LANGFIX_MANIFEST.read_text())
+        self.assertIn(man["revision"], man["url"])
+        self.assertEqual((man["bytes"], len(man["sha256"])), (30044808, 64))
+
+    def test_downloaded_checked_and_kept(self):
+        models = self.d / "models"
+        with patch.object(mantissa, "QWEN4_LANGFIX_MANIFEST", self.manifest(b"LFX1" * 100)):
+            f = mantissa.qwen_langfix_step(self.a(), models, {})
+            self.assertEqual((f, f.read_bytes()), (models / "qwen4-langfix-v4.bin", b"LFX1" * 100))
+            (self.d / "src" / "langfix.bin").unlink()      # (a second setup finds it and fetches nothing)
+            self.assertEqual(mantissa.qwen_langfix_step(self.a(), models, {}), f)
+
+    def test_off_by_default_kept_from_the_config_before(self):
+        models = self.d / "models"
+        had = {"env": {"MANTISSA_LANGFIX": str(models / "qwen4-langfix-v4.bin")}}
+        with patch.object(mantissa, "QWEN4_LANGFIX_MANIFEST", self.manifest(b"LFX1" * 100)):
+            self.assertIsNone(mantissa.qwen_langfix_step(self.a(langfix=None), models, {}))
+            self.assertFalse(models.exists())                 # (nothing downloaded)
+            self.assertIsNone(mantissa.qwen_langfix_step(self.a(langfix=False), models, had))
+            self.assertEqual(mantissa.qwen_langfix_step(self.a(langfix=None), models, had),
+                             models / "qwen4-langfix-v4.bin")
+
+    def test_off_damaged_or_unreachable(self):
+        models = self.d / "models"
+        with patch.object(mantissa, "QWEN4_LANGFIX_MANIFEST", self.manifest(b"LFX1" * 100)):
+            self.assertIsNone(mantissa.qwen_langfix_step(self.a(langfix=False), models, {}))
+            self.assertFalse(models.exists())
+        with patch.object(mantissa, "QWEN4_LANGFIX_MANIFEST", self.manifest(b"LFX1" * 100, "0" * 64)):
+            self.assertIsNone(mantissa.qwen_langfix_step(self.a(), models, {}))
+            self.assertEqual(list(models.iterdir()), [])     # (neither the file nor its .part stays)
+        man = self.manifest(b"x")
+        (self.d / "src" / "langfix.bin").unlink()
+        with patch.object(mantissa, "QWEN4_LANGFIX_MANIFEST", man):
+            self.assertIsNone(mantissa.qwen_langfix_step(self.a(), models, {}))   # (no network: the setup goes on)
+
+    def test_config_env(self):
+        pack = self.d / "pack"
+        (pack / "tokenizer").mkdir(parents=True)
+        lf = self.d / "qwen4-langfix-v4.bin"
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            old = self.d / (mantissa.Q.config_stem("qwen", Q4) + ".json")
+            old.write_text(json.dumps({"args": ["--pack", str(pack)], "env": {"MANTISSA_X": "1"}}))
+            for langfix, want in ((lf, str(lf)), (None, None)):
+                p = mantissa.write_config_qwen(self.a(), {"gpus": [{"index": 0}]}, {}, pack, self.d / "x.gguf", 65536,
+                                               self.d, self.d, None, Q4, self.d / "y.gguf", langfix=langfix)
+                env = json.loads(p.read_text()).get("env") or {}
+                self.assertEqual((env.get("MANTISSA_LANGFIX"), env.get("MANTISSA_X")), (want, "1"))
+
+
+class AddonDownloads(unittest.TestCase):
+    """--yes takes the recommended answer for the few GB the model drafts with (Qwen's updated MTP layer, the DFlash 2
+    drafter): downloaded without a question; the model itself still waits for a yes or --download-model."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.patches = [patch.object(mantissa, n, lambda *a, **k: None) for n in ("say", "ok", "warn", "step")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def offer(self, yes: bool, addon: bool):
+        import hashlib
+        body = b"MTP" * 1000
+        m = {"about": "the MTP layer", "repo": "unsloth/x", "revision": "0" * 40, "folder": "MTP",
+             "files": {"mtp.gguf": len(body)}, "sha256": {"mtp.gguf": hashlib.sha256(body).hexdigest()},
+             "download_gb": len(body) / 1e9}
+        f = self.d / "mtp" / "mtp.gguf"
+        asked = []
+
+        def fetch(m, shards, missing, urls):
+            for s in missing:
+                s.write_bytes(body)
+
+        a = types.SimpleNamespace(yes=yes, download_model=False)
+        with patch.object(mantissa, "in_window", lambda: False), patch.object(mantissa, "rotational", lambda d: False), \
+                patch.object(mantissa, "fetch_files", fetch), patch.object(mantissa.shutil, "which", lambda n: "curl"), \
+                patch.object(mantissa, "ask", lambda q, c, default, yes: asked.append(q) or (default if yes else "n")):
+            got = mantissa.offer_download(a, "Qwen's updated MTP layer", f.parent, [f], m, addon=addon)
+        return got, f.exists(), asked
+
+    def test_yes_downloads_an_addon(self):
+        self.assertEqual(self.offer(yes=True, addon=True), (True, True, []))
+
+    def test_yes_alone_does_not_download_the_model(self):
+        got, there, asked = self.offer(yes=True, addon=False)
+        self.assertEqual((got, there, len(asked)), (False, False, 1))
+
+    def test_no_yes_asks_for_an_addon(self):
+        got, there, asked = self.offer(yes=False, addon=True)
+        self.assertEqual((got, there, len(asked)), (False, False, 1))
+
+    def test_drafters_are_addons(self):
+        src = (ROOT / "mantissa.py").read_text(encoding="utf-8")
+        for what in ('"the DFlash 2 drafter"', '"Qwen\'s updated MTP layer"'):
+            i = src.index(f"offer_download(a, {what}")
+            self.assertIn("addon=True", src[i:src.index(")", src.index("addon", i)) + 1])
+
+
+class SharedLinks(unittest.TestCase):
+    """A pack built again never writes through a hard link into another quant's pack."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def two_packs(self):
+        mine, other = self.d / "Q3" / "pack", self.d / "IQ4_XS" / "pack"
+        for p in (mine / "mtp", other / "mtp"):
+            p.mkdir(parents=True)
+        (other / "mtp" / "dense.bin").write_bytes(b"theirs")
+        (other / "extra.bin").write_bytes(b"theirs too")
+        try:
+            os.link(other / "mtp" / "dense.bin", mine / "mtp" / "dense.bin")
+            os.link(other / "extra.bin", mine / "extra.bin")
+        except OSError:
+            self.skipTest("no hard links here")
+        (mine / "index.tsv").write_text("mine")
+        return mine, other
+
+    def test_unshare_links(self):
+        mine, other = self.two_packs()
+        self.assertEqual(mantissa.unshare_links(mine), 2)
+        self.assertEqual(sorted(p.name for p in mine.rglob("*") if p.is_file()), ["index.tsv"])
+        self.assertEqual(((other / "mtp" / "dense.bin").read_bytes(), (other / "extra.bin").read_bytes()),
+                         (b"theirs", b"theirs too"))
+        self.assertEqual(mantissa.unshare_links(self.d / "none", mine / "index.tsv"), 0)
+
+    def test_build_mtp_leaves_the_other_pack(self):
+        mine, other = self.two_packs()
+
+        def run(cmd, env=None, check=True):
+            out = Path(cmd[cmd.index("--out") + 1])
+            with open(out / "dense.bin", "wb") as f:      # (written in place, as the tool does)
+                f.write(b"mine")
+            return types.SimpleNamespace(returncode=0)
+
+        with patch.object(mantissa, "run", run), patch.object(mantissa, "say", lambda *a, **k: None), \
+                patch.object(mantissa, "warn", lambda *a, **k: None), \
+                patch.object(mantissa.Q, "mtp_source", lambda *a, **k: {}, create=True):
+            try:
+                mantissa.build_mtp(mine, self.d / "x.gguf", self.d / "x.gguf", None, {})
+            except Exception:
+                pass                                       # (the record after it is not what this checks)
+        self.assertEqual(((mine / "mtp" / "dense.bin").read_bytes(), (other / "mtp" / "dense.bin").read_bytes()),
+                         (b"mine", b"theirs"))
+
+
+class NgramTable(unittest.TestCase):
+    """The n-gram table: each quant's own IQ4_NL shard 2, or unsloth's Q8_0 copy with --ngram-table q8_0 (kept by a
+    setup again)."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.patches = [patch.object(mantissa, n, lambda *a, **k: None) for n in ("say", "ok", "warn", "step")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def a(self, **kw):
+        return type("A", (), dict(dict(ngram_table=None), **kw))()
+
+    def test_manifest_pinned(self):
+        m = mantissa.qwen_ngram_q8_model()
+        self.assertEqual((m["repo"], m["revision"], m["folder"]), ("unsloth/Qwen4-35B-A3B-GGUF", Q4_REV, "engram"))
+        self.assertEqual(m["files"], {"Qwen4-35B-A3B-engram-Q8_0.gguf": 21760487616})
+        self.assertTrue(mantissa.file_url(m, "Qwen4-35B-A3B-engram-Q8_0.gguf").endswith(
+            f"/resolve/{Q4_REV}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"))
+
+    def test_choice(self):
+        q8 = str(self.d / "ngram" / "Qwen4-35B-A3B-engram-Q8_0.gguf")
+        self.assertEqual(mantissa.qwen_ngram_choice(self.a(), {}), "iq4_nl")
+        self.assertEqual(mantissa.qwen_ngram_choice(self.a(), {"args": ["--ple-gguf", q8]}), "q8_0")
+        self.assertEqual(mantissa.qwen_ngram_choice(self.a(ngram_table="iq4_nl"), {"args": ["--ple-gguf", q8]}),
+                         "iq4_nl")
+        self.assertEqual(mantissa.qwen_ngram_choice(self.a(), {"args": ["--ple-gguf", "/m/x-00002-of-00002.gguf"]}),
+                         "iq4_nl")
+
+    def test_step(self):
+        shard2 = self.d / "q" / "x-00002-of-00002.gguf"
+        models = self.d / "models"
+        self.assertEqual(mantissa.qwen_ngram_step(self.a(), models, shard2, {}), shard2)
+        with patch.object(mantissa, "find_on_pc", lambda *x: None), \
+                patch.object(mantissa, "offer_download", lambda *x, **k: False):   # (a no: the IQ4_NL one stays)
+            self.assertEqual(mantissa.qwen_ngram_step(self.a(ngram_table="q8_0"), models, shard2, {}), shard2)
+        f = models / "ngram" / "Qwen4-35B-A3B-engram-Q8_0.gguf"
+        with patch.object(mantissa, "find_on_pc", lambda *x: None), \
+                patch.object(mantissa, "file_incomplete", lambda *x: None), \
+                patch.object(mantissa, "sha256_checked", lambda *x: True):
+            self.assertEqual(mantissa.qwen_ngram_step(self.a(ngram_table="q8_0"), models, shard2, {}), f)
+
+
 class Qwen4Quants(unittest.TestCase):
     """unsloth's eight Q3 / Q4 GGUFs of Qwen4-35B-A3B: one pinned manifest each, smallest first, the n-gram shard one
     file under eight names (linked, not downloaded again), the ids, the quant the RAM recommends and the choice."""

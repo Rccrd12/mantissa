@@ -35,8 +35,21 @@ What the setup writes into the config's `"args"`, and why:
 | `--experts-from-gguf auto` | auto | the experts read straight from the GGUF into RAM (18 GiB, which a 32 GB PC holds whole) |
 | `MANTISSA_SPILL` (environment; the Models page's **Low memory**) | 0 | `1`: the experts in RAM give their pages back when the free RAM falls under `MANTISSA_SPILL_LOW_GB` (default max(4, 10% of the RAM)), also while the model is idle: the ones the GPU's cache holds first, then the least used, read from the model file if routed and read back in when the RAM is free again. With it on, a single GPU under Windows registers 20% of the RAM with CUDA instead of 40% (`MANTISSA_PIN_LIMIT_GB` still decides), since registered experts can't be given back. For a PC used for other things while the model is loaded: with every expert locked, a loaded model left the 32 GB laptop 3.3 GB free and Windows paged the user's programs out, so the PC stuttered |
 | `--ple-io direct --ple-inflight 256` | on | the per-layer n-gram table (the second GGUF shard) read row by row, unbuffered, 256 rows in flight |
+| `--ple-gguf F` | the quant's shard 2 (IQ4_NL, 11.5 GB) | the n-gram table's file. `./mantissa.sh --setup --ngram-table q8_0` downloads unsloth's Q8_0 copy (21.8 GB, relative RMSE against the BF16 original 0.0053 instead of 0.0758) and points here at it; read from the SSD row by row, it takes disk, not RAM. A setup again keeps the choice. On the 8 GB laptop it decoded as fast as IQ4_NL and its agreement with llama.cpp was the same within noise, so IQ4_NL stays the default |
 | `--cuda-loading lazy` | lazy | CUDA modules loaded on first use: eager loading also loads all of cuBLAS at the first prompt (+1.9 GB of RAM and ~240 MB of VRAM on the laptop) |
 | `--vision` | when the picture encoder is installed | the server takes images; the encoder borrows VRAM from the expert cache only while it runs |
+
+**The language correction** (`"env": {"MANTISSA_LANGFIX": "<file>"}`, off by default: `./mantissa.sh --setup --langfix`
+sets it, a setup again keeps it, `--no-langfix` takes it out). Qwen4-35B-A3B writes Chinese characters and English words into answers in other languages, in BF16 too
+([QwenLM/Qwen4 #22](https://github.com/QwenLM/Qwen4/issues/22) for Italian). The engine applies yi-sudo's
+[qwen4-langfix](https://github.com/yi-sudo/qwen4-langfix) (Apache-2.0, ported after its
+[Basalt port](https://github.com/yi-sudo/qwen4-langfix-basalt)): a linear probe on the head's input says which of 30
+languages is being written, and the logits of the scripts that language practically never uses are lowered before any
+sampling step, on every row the model checks. A translation asked for still works: the probe follows the text being
+written. With `--langfix` the setup downloads the 30 MB file (pinned, sha256-checked) beside the models. Measured on
+the 8 GB laptop (GSQ-RCO IQ3_XXS, Chinese, Japanese and Korean characters blocked, 213 Italian answers read blind) it
+did not lower the errors (10.8 a thousand words against 9.2 with thinking high) and cost 8% of the speed, so it is off
+unless asked for.
 
 **Drafting or not** (`./mantissa.sh --calibrate`, also offered at the end of the setup) measures on this PC whether the
 MTP drafter decodes faster than without it, and keeps the faster. `--drafting on|off` chooses without measuring.

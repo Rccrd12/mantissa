@@ -222,6 +222,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/env_switch_test.cpp")
   add_test(NAME env_switch_test COMMAND env_switch_test)
 endif()
 
+# the language correction's file reader and host reference (include/strata/kernels/langfix.hpp): host code only
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/langfix_test.cpp")
+  add_executable(langfix_test EXCLUDE_FROM_ALL tests/langfix_test.cpp)
+  target_include_directories(langfix_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_link_libraries(langfix_test PRIVATE strata_warnings)
+  add_test(NAME langfix_test COMMAND langfix_test)
+endif()
+
 # ---- model_spec_test -------------------------------------------------------
 # ModelSpec (src/core/model_spec.cpp) read from synthetic GGUF headers: Gemma 4, Qwen4, a Qwen3-MoE and a DeepSeek-V3
 add_executable(model_spec_test EXCLUDE_FROM_ALL tests/core/model_spec_test.cpp src/core/model_spec.cpp)
@@ -321,6 +329,7 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/quantize_act.cu
                           src/kernels/cuda/rope.cu
                           src/kernels/cuda/sampler.cu
+                          src/kernels/cuda/langfix.cu
                           src/kernels/cuda/s2_gemv_q8.cu
     src/kernels/cuda/s2_expert_grouped.cu
                           src/kernels/cuda/shared_expert.cu
@@ -720,6 +729,12 @@ if(STRATA_ENABLE_CUDA)
   target_include_directories(sampler_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(sampler_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME sampler_parity COMMAND sampler_parity --selftest)
+  # the language correction (MANTISSA_LANGFIX) against its host reference, on a synthetic file (77: no GPU, skipped)
+  add_executable(langfix_parity src/kernels/langfix_parity.cpp)
+  target_include_directories(langfix_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(langfix_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME langfix_parity COMMAND langfix_parity)
+  set_tests_properties(langfix_parity PROPERTIES SKIP_RETURN_CODE 77)
 
   add_executable(rope_parity src/kernels/rope_parity.cpp)
   target_include_directories(rope_parity PRIVATE ${_strata_gpu_include_directories})

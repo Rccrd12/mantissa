@@ -539,6 +539,19 @@ std::vector<std::string> model_shards(const std::string& first) {
     return out.empty() ? std::vector<std::string>{first} : out;
 }
 
+/// Whether `path` is a model's GGUF or one of its split shards (general.architecture, or split.count above 1, in its
+/// header), not a file of one table alone - unsloth's engram/ tables say split.count 1 and no architecture; false when
+/// it cannot be read (the PLE reader then says why).
+bool is_model_shard(const std::string& path) {
+    try {
+        strata::GgufFile f(path);
+        const auto* count = f.get("split.count");
+        return f.get("general.architecture") != nullptr || (count != nullptr && count->u > 1);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 /// The first of the model's shards (model_shards) that holds `tensor`, else `first`: a split whose shard 1 carries
 /// only the metadata (unsloth's Qwen3.8 GGUFs: the weights in shard 2, the n-gram table in shard 3) keeps
 /// token_embd / output.weight in a later shard.
@@ -1770,9 +1783,12 @@ int main(int argc, char** argv) {
         if (o.native_head_gguf.empty()) o.native_head_gguf = shard_with(o.native_preset, "output.weight");
         if (o.native_dense_gguf.empty()) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
-            // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1)
+            // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1).
+            // A --ple-gguf that is not a shard of a model (unsloth's engram/ tables: no architecture, no split
+            // metadata) holds the n-gram table alone, which only the PLE reader takes: NativeDense refuses it
             o.native_dense_gguf = model_shards(o.native_preset);
-            if (std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.ple_gguf) == o.native_dense_gguf.end())
+            if (std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.ple_gguf) == o.native_dense_gguf.end() &&
+                is_model_shard(o.ple_gguf))
                 o.native_dense_gguf.push_back(o.ple_gguf);
         }
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
