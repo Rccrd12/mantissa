@@ -153,7 +153,7 @@
 .mdl-step b { min-width: 30px; text-align: center; font-size: var(--st-fs-md); font-weight: 600; font-variant-numeric: tabular-nums; }
 .mdl-sub { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 6px 6px 6px 12px;
            border-radius: var(--st-r-row); background: var(--st-surface-2); font-size: var(--st-fs-sm); color: var(--st-ink-soft); }
-.mdl-sub .input { background: var(--st-bg); }
+.mdl-sub .mdl-num { background: var(--st-bg); }
 .mdl-warn { padding: 8px 12px; border-radius: var(--st-r-row); background: var(--st-warn-tint); color: var(--st-warn-text); font-size: var(--st-fs-sm); line-height: 1.45; }
 .mdl-warn--err { margin-top: 12px; background: var(--st-danger-tint); color: var(--st-danger-text); }
 .mdl-gpus { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
