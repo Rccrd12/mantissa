@@ -192,8 +192,15 @@ INKLING_CONFIG = "mantissa-inkling-2-mini"
 # on; any other of unsloth's (--inkling-quant, --model inkling-2-mini-<quant>, "Another file ...") is read from Hugging
 # Face, its header checked first (hf_another), and kept in INKLING_FOUND with its download form
 INKLING_QUANT = "UD-Q4_K_XL"                       # (the default: --inkling-quant, the installer record's quant)
-INKLING_QUANTS = {INKLING_QUANT: (INKLING_FILE, INKLING_GB, "the file Mantissa runs Inkling 2 Mini from: its experts "
-                                                            "NVFP4, IQ3_XXS / IQ4_XS and Q5_K / Q6_K")}
+# (all three run end to end on an RTX 5060 8 GB, 63 GB of RAM: setup, --bench, a chat - decode tok/s)
+INKLING_QUANTS = {
+    "UD-IQ1_S": ("Inkling-2-Mini-UD-IQ1_S.gguf", 7.76,
+                 "the smallest, for a PC short of RAM: its answers clearly worse (14 tok/s on an RTX 5060 8 GB)"),
+    "UD-IQ4_XS": ("Inkling-2-Mini-UD-IQ4_XS.gguf", 15.73,
+                  "a little smaller than UD-Q4_K_XL, its answers a little worse (13 tok/s on an RTX 5060 8 GB)"),
+    INKLING_QUANT: (INKLING_FILE, INKLING_GB, "the file Mantissa runs Inkling 2 Mini from: its experts NVFP4, "
+                                              "IQ3_XXS / IQ4_XS and Q5_K / Q6_K"),
+}
 INKLING_FOUND: dict = {}
 _inkling_forms: dict = {}
 # Gemma 4 26B-A4B (Google's mixture of experts, 4B active), set up the same way when its engine is there
@@ -211,9 +218,13 @@ GEMMA4_QUANTS = {
     "UD-IQ3_XXS": ("gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf", 11.42,
                    "the smallest and fastest, but its answers are clearly worse - for a PC short of RAM"),
     "UD-IQ4_XS": ("gemma-4-26B-A4B-it-UD-IQ4_XS.gguf", 13.60, "faster, its answers a little worse"),
+    "MXFP4_MOE": ("gemma-4-26B-A4B-it-MXFP4_MOE.gguf", 16.55,
+                  "MXFP4 experts, computed on the GPU only (no CPU lane): 18 tok/s on an RTX 5060 8 GB"),
     "UD-Q4_K_XL": ("gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf", 17.01, "the best balance of speed and quality"),
     "UD-Q5_K_XL": ("gemma-4-26B-A4B-it-UD-Q5_K_XL.gguf", 21.22,
                    "as good as UD-Q4_K_XL, slower on a card under 12 GB; for a GPU of 12 GB or more"),
+    "UD-Q6_K": ("gemma-4-26B-A4B-it-UD-Q6_K.gguf", 23.17,
+                "the closest to the full model and the slowest (10 tok/s on an 8 GB card): for a GPU of 16 GB or more"),
 }
 GEMMA4_QUANT = "UD-Q4_K_XL"                        # (the default: --gemma4-quant, the installer record's quant)
 GEMMA4_FILE = GEMMA4_QUANTS[GEMMA4_QUANT][0]

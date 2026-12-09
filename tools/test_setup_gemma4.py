@@ -110,7 +110,8 @@ class Choice(unittest.TestCase):
         self.assertEqual([m["id"] for m in spec["models"]], ["qwen", "ik2", "gemma4"])
         g = spec["models"][2]
         self.assertEqual((g["label"], g["note"], g["measure"]), ("Gemma 4 26B-A4B", None, False))
-        self.assertEqual([q["label"] for q in g["quants"]], ["UD-IQ3_XXS", "UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q5_K_XL"])
+        self.assertEqual([q["label"] for q in g["quants"]], ["UD-IQ3_XXS", "UD-IQ4_XS", "MXFP4_MOE", "UD-Q4_K_XL",
+                                                         "UD-Q5_K_XL", "UD-Q6_K"])
         self.assertEqual((g["quants"][g["quant"]]["id"], g["quants"][g["quant"]]["note"]), ("UD-Q4_K_XL", "recommended"))
         self.assertEqual([c["label"] for c in g["contexts"]], ["8K", "16K", "32K", "64K", "128K", "256K"])
         self.assertEqual(g["contexts"][g["context"]]["value"], 32768)
@@ -121,9 +122,9 @@ class Choice(unittest.TestCase):
         self.assertEqual(card(GPU(120, 8.0), {"exe": "x/mantissa-gemma4.exe"})[2]["model"], 2)   # (set up before)
         # the repo's other files after the listed ones, not tried; one set up before is the card's pick
         g = card(GPU(120, 8.0), {"exe": "x/mantissa-gemma4.exe", "installer": {"family": "gemma4", "quant": "Q8_0"}},
-                 others={"UD-Q6_K": 23.17, "Q8_0": 26.86})[2]["models"][2]
-        self.assertEqual([q["id"] for q in g["quants"]][4:], ["UD-Q6_K", "Q8_0"])
-        self.assertEqual((g["quants"][4]["note"], g["quants"][4]["need_gb"], g["quant"]), ("not tried", 24.2, 5))
+                 others={"UD-Q6_K_XL": 23.3, "Q8_0": 26.86})[2]["models"][2]
+        self.assertEqual([q["id"] for q in g["quants"]][6:], ["UD-Q6_K_XL", "Q8_0"])
+        self.assertEqual((g["quants"][6]["note"], g["quants"][6]["need_gb"], g["quant"]), ("not tried", 24.3, 7))
         # an RTX 20 with 4 GB: Gemma 4 alone, recommended
         _, _, spec = card(GPU(75, 4.0))
         self.assertEqual([(m["id"], m["note"]) for m in spec["models"]], [("gemma4", "recommended")])
@@ -227,13 +228,12 @@ class SetUp(unittest.TestCase):
                     patch.object(mantissa, "write_run_script", lambda p, port: self.d / "run.bat"), \
                     patch.object(mantissa, "gemma4_mtp_step", return_value=None), \
                     patch.object(mantissa, "engine_step"), \
-                patch.object(mantissa, "gemma4_mtp_step", return_value=None), \
-                    patch.object(mantissa, "engine_step"), \
                     patch.object(mantissa, "configs", return_value=[]), \
                     patch.object(mantissa, "step"), patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
                 cfg = json.loads(mantissa.set_up(a, {}).read_text())
-        self.assertEqual(picked, {"options": ["UD-IQ3_XXS  11.4 GB", "UD-IQ4_XS  13.6 GB", "UD-Q4_K_XL  17.0 GB",
-                                              "UD-Q5_K_XL  21.2 GB", "Another file ..."], "default": 2})
+        self.assertEqual(picked, {"options": ["UD-IQ3_XXS  11.4 GB", "UD-IQ4_XS  13.6 GB", "MXFP4_MOE  16.6 GB",
+                                              "UD-Q4_K_XL  17.0 GB", "UD-Q5_K_XL  21.2 GB", "UD-Q6_K  23.2 GB",
+                                              "Another file ..."], "default": 3})
         self.assertEqual(cfg["installer"]["quant"], "UD-IQ4_XS")
         self.assertTrue(cfg["args"][1].endswith("gemma-4-26B-A4B-it-UD-IQ4_XS.gguf"))
         self.assertEqual(mantissa.Q.config_label(cfg), "Gemma-4-26B-A4B · unsloth UD-IQ4_XS")
@@ -254,10 +254,10 @@ class SetUp(unittest.TestCase):
 def fake_hf(check_ok=True, split=False, calls=None):
     """tools/hf_quant.py as Hugging Face would answer it for the repo (no network)."""
     hf = types.ModuleType("hf_quant")
-    names = {q: f"gemma-4-26B-A4B-it-{q}.gguf" for q in ("UD-IQ3_XXS", "UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q6_K", "Q8_0",
+    names = {q: f"gemma-4-26B-A4B-it-{q}.gguf" for q in ("UD-IQ3_XXS", "UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q6_K_XL", "Q8_0",
                                                           "UD-Q5_K_XL")}
     sizes = {"UD-IQ3_XXS": 11416548832, "UD-IQ4_XS": 13597177568, "UD-Q4_K_XL": 17010980576,
-             "UD-Q5_K_XL": 21217769184, "UD-Q6_K": 23172478688, "Q8_0": 26859861728}
+             "UD-Q5_K_XL": 21217769184, "UD-Q6_K_XL": 23295391456, "Q8_0": 26859861728}
     hf.commit = lambda repo, revision="main", opener=None: "c0ffee"
     hf.tree = lambda repo, sha, opener=None: [{"path": n, "size": sizes[q], "sha256": "ab" * 32}
                                               for q, n in names.items()]
@@ -401,14 +401,14 @@ class Another(unittest.TestCase):
     def test_by_flag(self):
         calls = []
         with patch.dict(sys.modules, {"hf_quant": fake_hf(calls=calls)}), self.quiet():
-            self.assertEqual(mantissa.gemma4_quant(args(gemma4_quant="q6_k"), {}), "UD-Q6_K")
+            self.assertEqual(mantissa.gemma4_quant(args(gemma4_quant="q6_k_xl"), {}), "UD-Q6_K_XL")
             self.assertEqual(mantissa.gemma4_quant(args(gemma4_quant="ud-iq4_xs"), {}), "UD-IQ4_XS")   # (a listed one)
-            form = mantissa.gemma4_form("UD-Q6_K")
-        self.assertEqual(calls, [("UD-Q6_K", True)])                     # (its header looked at, once)
-        self.assertEqual(mantissa.gemma4_files("UD-Q6_K")[:2], ("gemma-4-26B-A4B-it-UD-Q6_K.gguf", 23.17))
+            form = mantissa.gemma4_form("UD-Q6_K_XL")
+        self.assertEqual(calls, [("UD-Q6_K_XL", True)])                     # (its header looked at, once)
+        self.assertEqual(mantissa.gemma4_files("UD-Q6_K_XL")[:2], ("gemma-4-26B-A4B-it-UD-Q6_K_XL.gguf", 23.3))
         self.assertEqual((form["revision"], form["files"], form["sha256"]),
-                         ("c0ffee", {"gemma-4-26B-A4B-it-UD-Q6_K.gguf": 23172478688},
-                          {"gemma-4-26B-A4B-it-UD-Q6_K.gguf": "cd" * 32}))
+                         ("c0ffee", {"gemma-4-26B-A4B-it-UD-Q6_K_XL.gguf": 23295391456},
+                          {"gemma-4-26B-A4B-it-UD-Q6_K_XL.gguf": "cd" * 32}))
 
     def test_by_model_id(self):
         a = args(model="gemma-4-26b-a4b-q8_0", gemma4_quant=None)
@@ -423,18 +423,18 @@ class Another(unittest.TestCase):
             with self.subTest(said=said), patch.dict(sys.modules, {"hf_quant": hf}), self.quiet(), \
                     patch.object(mantissa, "fail", side_effect=SystemExit) as fail:
                 with self.assertRaises(SystemExit):
-                    mantissa.gemma4_quant(args(gemma4_quant="UD-Q6_K" if said != "has no file" else "TQ1_0"), {})
+                    mantissa.gemma4_quant(args(gemma4_quant="UD-Q6_K_XL" if said != "has no file" else "TQ1_0"), {})
                 self.assertIn(said, fail.call_args[0][0])
         self.assertEqual(mantissa.GEMMA4_FOUND, {})
 
     def test_a_file_in_parts(self):
         """(BF16 on Hugging Face) every part downloaded into the model's folder, the engine given the first."""
         with patch.dict(sys.modules, {"hf_quant": fake_hf(split=True)}), self.quiet():
-            self.assertEqual(mantissa.gemma4_quant(args(gemma4_quant="UD-Q6_K"), {}), "UD-Q6_K")
-        parts = ["UD-Q6_K-00001-of-00002.gguf", "UD-Q6_K-00002-of-00002.gguf"]
-        self.assertEqual((mantissa.GEMMA4_PARTS["UD-Q6_K"], mantissa.gemma4_files("UD-Q6_K")[:2]), (parts, (parts[0], 3.0)))
-        form = mantissa.gemma4_form("UD-Q6_K")
-        self.assertEqual((form["folder"], form["files"]), ("UD-Q6_K", {parts[0]: 10**9, parts[1]: 2 * 10**9}))
+            self.assertEqual(mantissa.gemma4_quant(args(gemma4_quant="UD-Q6_K_XL"), {}), "UD-Q6_K_XL")
+        parts = ["UD-Q6_K_XL-00001-of-00002.gguf", "UD-Q6_K_XL-00002-of-00002.gguf"]
+        self.assertEqual((mantissa.GEMMA4_PARTS["UD-Q6_K_XL"], mantissa.gemma4_files("UD-Q6_K_XL")[:2]), (parts, (parts[0], 3.0)))
+        form = mantissa.gemma4_form("UD-Q6_K_XL")
+        self.assertEqual((form["folder"], form["files"]), ("UD-Q6_K_XL", {parts[0]: 10**9, parts[1]: 2 * 10**9}))
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
         got = []
@@ -447,8 +447,8 @@ class Another(unittest.TestCase):
         with patch.object(mantissa, "offer_download", offer), patch.object(mantissa, "step"), self.quiet(), \
                 patch.object(mantissa, "gemma4_whole", lambda p: p.is_file()), \
                 patch.object(mantissa.MI, "whole_gguf", lambda p, *x: None if p.is_file() else "missing"):
-            self.assertEqual(mantissa.gemma4_model_step(args(), d, "UD-Q6_K"), d / parts[0])
-        self.assertEqual(got, [("Gemma 4 26B-A4B UD-Q6_K (3 GB in 2 files)", [d / n for n in parts])])
+            self.assertEqual(mantissa.gemma4_model_step(args(), d, "UD-Q6_K_XL"), d / parts[0])
+        self.assertEqual(got, [("Gemma 4 26B-A4B UD-Q6_K_XL (3 GB in 2 files)", [d / n for n in parts])])
 
     def test_from_the_menu(self):
         asked = []
@@ -460,13 +460,13 @@ class Another(unittest.TestCase):
         with patch.dict(sys.modules, {"hf_quant": fake_hf()}), self.quiet(), patch.object(mantissa, "choose", choose):
             self.assertEqual(mantissa.gemma4_quant(args(), {}), "Q8_0")
         self.assertEqual(asked[0][1][-1], "Another file ...")
-        self.assertEqual(asked[1][:2], ("Which other file?", ["UD-Q6_K  23.2 GB", "Q8_0  26.9 GB"]))
+        self.assertEqual(asked[1][:2], ("Which other file?", ["UD-Q6_K_XL  23.3 GB", "Q8_0  26.9 GB"]))
         # a setup again of such a file: offered again, first
         asked.clear()
         with patch.dict(sys.modules, {"hf_quant": fake_hf()}), self.quiet(), \
                 patch.object(mantissa, "choose", lambda q, i, o, d, y, outro=(): asked.append(([x[0] for x in o], d)) or d):
-            self.assertEqual(mantissa.gemma4_quant(args(), {"installer": {"quant": "UD-Q6_K"}}), "UD-Q6_K")
-        self.assertEqual(asked[0][0][asked[0][1]], "UD-Q6_K")
+            self.assertEqual(mantissa.gemma4_quant(args(), {"installer": {"quant": "UD-Q6_K_XL"}}), "UD-Q6_K_XL")
+        self.assertEqual(asked[0][0][asked[0][1]], "UD-Q6_K_XL")
 
     def test_a_listed_file_checked_by_its_sha256(self):
         with patch.dict(sys.modules, {"hf_quant": fake_hf()}):

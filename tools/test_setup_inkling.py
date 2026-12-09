@@ -207,7 +207,8 @@ class SetUp(unittest.TestCase):
         cfg_path, seen = self.run_setup([GPU(120, 8.0, 0)])
         self.assertEqual(seen["questions"], ["Which model?", "Which file?", "Context?"])
         self.assertEqual(seen["engine"], "mantissa-ik2")
-        self.assertEqual(seen["files"], ["UD-Q4_K_XL  17.6 GB", "Another file ..."])
+        self.assertEqual(seen["files"], ["UD-IQ1_S  7.8 GB", "UD-IQ4_XS  15.7 GB", "UD-Q4_K_XL  17.6 GB",
+                                         "Another file ..."])
         self.assertEqual(seen["contexts"], ["16K tokens", "32K tokens", "64K tokens", "128K tokens", "256K tokens",
                                             "512K tokens", "1M tokens"])   # (8 GB too: the KV rows grow with the chat)
         self.assertEqual(cfg_path.name, "mantissa-inkling-2-mini.json")
@@ -242,13 +243,14 @@ class SetUp(unittest.TestCase):
 
         for vram, fits, limit in ((8.0, "128K", 131072), (24.0, "336K", 344064)):
             with patch.object(mantissa.S, "UI", UI()), patch.object(mantissa, "IK2_EXE", Path(__file__)), \
-                    patch.object(mantissa, "window_others", return_value={"UD-IQ1_S": 7.76}), \
+                    patch.object(mantissa, "window_others", return_value={"UD-Q2_K_XL": 9.14}), \
                     patch.object(mantissa, "ok"), patch.object(mantissa, "mem_gb", return_value=(32.0, 20.0)):
                 mantissa.window_choices(args(drafting=None), {}, {"gpus": [GPU(120, vram)]}, lambda fam: {})
             ik = next(m for m in seen["spec"]["models"] if m["id"] == "ik2")
             self.assertEqual([(q["id"], q["note"]) for q in ik["quants"]],
-                             [("UD-Q4_K_XL", "recommended"), ("UD-IQ1_S", "not tried")])
-            self.assertEqual(ik["quant"], 0)
+                             [("UD-IQ1_S", None), ("UD-IQ4_XS", None), ("UD-Q4_K_XL", "recommended"),
+                              ("UD-Q2_K_XL", "not tried")])
+            self.assertEqual(ik["quant"], 2)
             self.assertEqual([c["label"] for c in ik["contexts"]][-3:], ["256K", "512K", "1M"])
             for c in ik["contexts"]:
                 past = c["value"] > limit
@@ -329,7 +331,7 @@ class Banner(unittest.TestCase):
 def fake_hf(check_ok=True, split=False, calls=None, problem="no GPU expert kernel for Q4_K"):
     """tools/hf_quant.py as Hugging Face would answer it for unsloth's Inkling 2 Mini repo (no network)."""
     hf = types.ModuleType("hf_quant")
-    sizes = {"UD-IQ1_S": 7764293056, "UD-IQ3_XXS": 11663310784, "UD-IQ4_XS": 15733756512,
+    sizes = {"UD-IQ1_S": 7764293056, "UD-Q2_K_XL": 9138716608, "UD-IQ3_XXS": 11663310784, "UD-IQ4_XS": 15733756512,
              "UD-Q4_K_XL": 17629760736, "UD-Q8_K_XL": 22867452896}
     names = {q: f"Inkling-2-Mini-{q}.gguf" for q in sizes}
     hf.commit = lambda repo, revision="main", opener=None: "c0ffee"
@@ -363,14 +365,14 @@ class Another(unittest.TestCase):
     def test_by_flag(self):
         calls = []
         with patch.dict(sys.modules, {"hf_quant": fake_hf(calls=calls)}), self.quiet():
-            self.assertEqual(mantissa.inkling_quant(args(inkling_quant="iq4_xs"), {}), "UD-IQ4_XS")
-            self.assertEqual(mantissa.inkling_quant(args(inkling_quant="ud-q4_k_xl"), {}), "UD-Q4_K_XL")   # (listed)
-            form = mantissa.inkling_form("UD-IQ4_XS")
-        self.assertEqual(calls, [("unsloth/Inkling-2-Mini-GGUF", "UD-IQ4_XS", True)])
-        self.assertEqual(mantissa.inkling_files("UD-IQ4_XS")[:2], ("Inkling-2-Mini-UD-IQ4_XS.gguf", 15.73))
+            self.assertEqual(mantissa.inkling_quant(args(inkling_quant="q2_k_xl"), {}), "UD-Q2_K_XL")
+            self.assertEqual(mantissa.inkling_quant(args(inkling_quant="ud-iq4_xs"), {}), "UD-IQ4_XS")   # (listed)
+            form = mantissa.inkling_form("UD-Q2_K_XL")
+        self.assertEqual(calls, [("unsloth/Inkling-2-Mini-GGUF", "UD-Q2_K_XL", True)])
+        self.assertEqual(mantissa.inkling_files("UD-Q2_K_XL")[:2], ("Inkling-2-Mini-UD-Q2_K_XL.gguf", 9.14))
         self.assertEqual((form["revision"], form["files"], form["sha256"]),
-                         ("c0ffee", {"Inkling-2-Mini-UD-IQ4_XS.gguf": 15733756512},
-                          {"Inkling-2-Mini-UD-IQ4_XS.gguf": "cd" * 32}))
+                         ("c0ffee", {"Inkling-2-Mini-UD-Q2_K_XL.gguf": 9138716608},
+                          {"Inkling-2-Mini-UD-Q2_K_XL.gguf": "cd" * 32}))
 
     def test_by_model_id(self):
         a = args(model="inkling-2-mini-iq3_xxs")
@@ -398,15 +400,16 @@ class Another(unittest.TestCase):
             return len(options) - 1 if question == "Which file?" else 0     # Another file ..., then the smallest
 
         with patch.dict(sys.modules, {"hf_quant": fake_hf()}), self.quiet(), patch.object(mantissa, "choose", choose):
-            self.assertEqual(mantissa.inkling_quant(args(), {}), "UD-IQ1_S")
-        self.assertEqual(asked[0][1:], (["UD-Q4_K_XL  17.6 GB", "Another file ..."], 0))
-        self.assertEqual(asked[1][:2], ("Which other file?", ["UD-IQ1_S  7.8 GB", "UD-IQ3_XXS  11.7 GB",
-                                                              "UD-IQ4_XS  15.7 GB", "UD-Q8_K_XL  22.9 GB"]))
+            self.assertEqual(mantissa.inkling_quant(args(), {}), "UD-Q2_K_XL")
+        self.assertEqual(asked[0][1:], (["UD-IQ1_S  7.8 GB", "UD-IQ4_XS  15.7 GB", "UD-Q4_K_XL  17.6 GB",
+                                         "Another file ..."], 2))
+        self.assertEqual(asked[1][:2], ("Which other file?", ["UD-Q2_K_XL  9.1 GB", "UD-IQ3_XXS  11.7 GB",
+                                                              "UD-Q8_K_XL  22.9 GB"]))
         asked.clear()                                   # (a setup again of such a file: offered again, first)
         with patch.dict(sys.modules, {"hf_quant": fake_hf()}), self.quiet(), \
                 patch.object(mantissa, "choose", lambda q, i, o, d, y, outro=(): asked.append(([x[0] for x in o], d)) or d):
-            self.assertEqual(mantissa.inkling_quant(args(), {"installer": {"quant": "UD-IQ1_S"}}), "UD-IQ1_S")
-        self.assertEqual(asked[0][0][asked[0][1]], "UD-IQ1_S")
+            self.assertEqual(mantissa.inkling_quant(args(), {"installer": {"quant": "UD-Q2_K_XL"}}), "UD-Q2_K_XL")
+        self.assertEqual(asked[0][0][asked[0][1]], "UD-Q2_K_XL")
 
     def test_its_config_names_it(self):
         cfg = {}
