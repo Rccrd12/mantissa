@@ -1501,8 +1501,10 @@ int main(int argc, char** argv) {
     int prefetch_n = 0;
     double cache_gb = -1;
     std::string mtp;
-    int mtp_k = 3;
-    float mtp_min_p = 0.0f;
+    // (measured on the RTX 5060, 4 prompts x 2 rounds, 256 tokens: k 2 with min-p 0.6 +10.6% over no drafter, k 4 with
+    //  0.8 +9.2%, k 1 +7.5%, k 3 with 0.5 +4.1%; k 3 alone had been -4.6%)
+    int mtp_k = 2;
+    float mtp_min_p = 0.6f;
     bool mtp_next_post = true, mtp_h_post = true;
     bool serve = false, profile = false;
     std::vector<int> eos;
@@ -1540,7 +1542,7 @@ int main(int argc, char** argv) {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
                       "                [--cache-gb G] [--max-context N] [--chunk 256] [--eos a,b] [--profile]\n"
                       "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]\n"
-                      "                [--mtp ASSISTANT.gguf [--mtp-k 3] [--mtp-min-p P]]\n"
+                      "                [--mtp ASSISTANT.gguf [--mtp-k 2] [--mtp-min-p 0.6]]\n"
                       "                [--attn-blocks 1 (the attention through the shared GQA block, src/blocks)]");
             return 0;
         } else die("unknown option " + a);

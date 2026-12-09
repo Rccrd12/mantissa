@@ -691,6 +691,13 @@ class SamplingKeys(unittest.TestCase):
         self.assertEqual(StrataEngine.sampling_keys({"temperature": 0.7, "repetition_penalty": 1.1, "seed": 5}),
                          " temperature=0.7 penalty_repeat=1.1 penalty_last_n=64 seed=5")
 
+    def test_draft_start_key(self):
+        # Drafting Auto: an answer that is JSON from its first token (the run's _draft_start) starts on DFlash 2
+        self.assertIn("draft_start=1", self.keys(temperature=0, _draft_start="dflash2"))
+        self.assertIn("draft_start=1", self.keys(temperature=0.7, _draft_start="dflash2"))
+        self.assertFalse([k for k in self.keys(temperature=0.7, response_format={"type": "json_object"})
+                          if k.startswith("draft_start")])   # (set by run(), which knows whether it reasons first)
+
     def test_logit_bias_key(self):
         self.assertIn("logit_bias=7:-100,42:2.5", self.keys(temperature=0.7, logit_bias={42: 2.5, 7: -100.0}))
         self.assertIn("logit_bias=3:1", self.keys(temperature=0, logit_bias={3: 1.0}))     # greedy keeps it too
@@ -1893,6 +1900,18 @@ class WebApp(unittest.TestCase):
         self.assertIsNone(json.loads(self.get("/health")[2])["model_label"])   # (a hand-written config: the id)
         side = (ROOT / "serve/web/sidebar.js").read_text(encoding="utf-8")   # (the sidebar's model card)
         self.assertIn("S.health.model_label || modelName(S.health.model)", side)
+
+    def test_page_asks_for_math_in_latex(self):
+        """The chat page asks the model for TeX, as Lumo does (its math_note), so text.js draws formulas instead of the
+        model writing them as plain text; the note goes in the page's system message only, never added by the server
+        for the API's own clients."""
+        page = (ROOT / "serve/web/chats.js").read_text(encoding="utf-8")
+        self.assertIn("Write math as $…$ or $$…$$ with standard LaTeX commands only", page)
+        self.assertIn('[{role: "system", content: systemText(chat)}]', page)
+        server = (ROOT / "serve/server.py").read_text(encoding="utf-8") + (ROOT / "serve/frontend.py").read_text(encoding="utf-8")
+        self.assertNotIn("Write math as", server)
+        css = (ROOT / "serve/web/text.css").read_text(encoding="utf-8")
+        self.assertIn('math.mx mtd[style*="text-align: right"]', css)
 
     def test_text_file_limit_follows_the_context(self):
         """#635: /health tells the chat page how big a text file the context holds (about 4 bytes a token, 512 KB to
