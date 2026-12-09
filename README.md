@@ -3,7 +3,7 @@
 <p align="center"><b>Big mixture-of-experts models on small GPUs.</b><br>
 <b>Qwen4-35B-A3B at 78–87 tok/s writing code and Inkling 2 Mini at 35–40 tok/s, each on one 8 GB laptop GPU.<br>Measured side by side: about twice llama.cpp, and faster than Unsloth Studio and Strata.</b></p>
 
-<h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">⬇ Download for Windows</a></h3>
+<h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">Download for Windows</a></h3>
 
 <p align="center">One installer, nothing else to set up: an NVIDIA RTX 20 or newer with 6 GB of VRAM or more (8 GB recommended), 16 GB of RAM or more (32 GB recommended), about 40 GB of disk.<br>
 Double-click <code>Mantissa-Setup.exe</code>, start Mantissa from the Start menu, and the chat opens in a window of its own.</p>

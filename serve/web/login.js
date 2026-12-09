@@ -3,7 +3,7 @@
 const $ = (id) => document.getElementById(id);
 const WHAT = {pin: ["PIN", "Enter the PIN to use Mantissa on this device."],
               password: ["Password", "Enter the password to use Mantissa on this device."],
-              apikey: ["API key", "Enter Mantissa's API key (Settings › Use on your phone, on the PC) to use it on this device."]};
+              apikey: ["API key", "Enter Mantissa's API key. It's in Settings › Use on your phone, on the PC."]};
 let timer = null;
 
 function wait(s) {
@@ -27,7 +27,7 @@ async function start() {
     document.querySelector(".signin").classList.add("is-refused");
     $("lead").textContent = "Mantissa can't be used from here.";
     $("msg").textContent = st.message.charAt(0).toUpperCase() + st.message.slice(1) + ".";
-    $("foot").textContent = "At home, connect to the same Wi-Fi as the PC; away, use Tailscale.";
+    $("foot").textContent = "Use the same Wi-Fi as the PC, or Tailscale.";
     return;
   }
   const [label, lead] = WHAT[st.mode] || WHAT.password;

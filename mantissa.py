@@ -972,6 +972,43 @@ def vs_env(env=None) -> dict:
     return env
 
 
+def msvc_tools_dir(vcvars) -> str:
+    """The MSVC toolset folder vcvars64.bat sets up (<Visual Studio>/VC/Tools/MSVC/<its default version>), or the Visual
+    Studio folder when the default version cannot be read; with / and in lower case, to compare paths."""
+    vcvars = Path(vcvars)
+    vs = vcvars.parents[3] if len(vcvars.parents) > 3 else vcvars.parent
+    try:
+        ver = (vcvars.parent / "Microsoft.VCToolsVersion.default.txt").read_text(encoding="utf-8-sig").strip()
+    except OSError:
+        ver = ""
+    tools = vs / "VC" / "Tools" / "MSVC" / ver if ver else vs
+    return str(tools).replace("\\", "/").rstrip("/").lower()
+
+
+def forget_other_msvc(build_dir: Path, vcvars) -> bool:
+    """Clear build_dir's CMake cache when it was configured with another Visual Studio's (or another MSVC version's)
+    cl.exe than vcvars sets up now: the cache keeps the compiler it found first, so after a second Visual Studio was
+    installed the headers and libraries came from one toolset and cl.exe / link.exe from the other, and the link
+    failed with LNK1120 (__std_rotate, __std_min_element_*: Maya #1367).  True when it was cleared."""
+    cache = build_dir / "CMakeCache.txt"
+    try:
+        text = cache.read_text(errors="replace")
+    except OSError:
+        return False
+    m = re.search(r"^CMAKE_CXX_COMPILER:[A-Z]+=(.*)$", text, re.M)
+    cached = m.group(1).strip().replace("\\", "/").lower() if m else ""
+    if not cached.endswith("/cl.exe"):              # (none recorded yet, or not MSVC's: nothing to compare)
+        return False
+    want = msvc_tools_dir(vcvars)
+    if cached.startswith(want + "/"):
+        return False
+    say(f"  {build_dir.name}/ was configured with another Visual Studio's compiler ({m.group(1).strip()}); its CMake "
+        "cache is cleared so this build uses the one found now")
+    cache.unlink(missing_ok=True)
+    shutil.rmtree(build_dir / "CMakeFiles", ignore_errors=True)
+    return True
+
+
 def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None) -> str | None:
     """CMake's configure, then its build (once more when that stops: it continues where it stopped).  None when both
     worked, else what stopped.  On Windows both run in a .bat that first calls Visual Studio's vcvars64.bat - the
@@ -988,6 +1025,8 @@ def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None) -> str 
     vcvars = vcvars or S.find_vcvars(nvcc=nvcc)
     if vcvars is None:
         return "looking for Visual Studio's C++ compiler (the Build Tools with 'Desktop development with C++')"
+    if "-B" in conf[:-1]:
+        forget_other_msvc(Path(conf[conf.index("-B") + 1]), vcvars)
     bat = ROOT / bat_name
     bat.write_text(f'@echo off\r\ncall "{vcvars}" >nul\r\n{cmdline(conf)} || exit /b 3\r\n{cmdline(build)} && exit /b 0'
                    '\r\necho   (the build stopped - trying it once more: it continues where it stopped)\r\n'
@@ -1691,6 +1730,33 @@ def write_run_script(cfg_path: Path, port: int) -> Path:
                       encoding="utf-8")
     script.chmod(0o755)
     return script
+
+
+# The server's own settings in a config, set from the dashboard or by hand: a setup again keeps them from the config
+# before (Project Maya #1089: a setup again lost the port the page had moved to, the model management, the idle
+# unload, the loop guard, the output limit fitted to the context and the thinking budget) - a --port / --host /
+# --api-key given to this setup wins.
+SERVER_KEYS = ("host", "port", "api_key", "cors_origins", "mcp_servers", "model_management", "idle_unload_s",
+               "loop_guard", "fit_max_tokens")
+
+
+def keep_server_settings(cfg: dict, old: dict, a) -> list:
+    """SERVER_KEYS of the config before into `cfg`, and the thinking budget the dashboard's field set (with its mark in
+    `installer`, which a setup writes anew); a --port / --host / --api-key given now wins.  The keys kept."""
+    given = {"port": getattr(a, "port", None), "host": getattr(a, "host", None),
+             "api_key": getattr(a, "api_key", None)}
+    kept = []
+    for k in SERVER_KEYS:
+        if (old or {}).get(k) is None or given.get(k):
+            continue
+        if cfg.get(k) != old[k]:
+            kept.append(k)
+        cfg[k] = old[k]
+    if (old.get("installer") or {}).get("thinking_budget_set") and old.get("thinking_budget") is not None:
+        cfg["thinking_budget"] = old["thinking_budget"]
+        cfg.setdefault("installer", {})["thinking_budget_set"] = True
+        kept.append("thinking_budget")
+    return kept
 
 
 def keep_args(old: list, new: list, flags: tuple) -> list:
@@ -2798,9 +2864,9 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
     cfg = {"exe": str(IK2_EXE), "args": ["--model", str(gguf), "--max-context", str(ctx)], "cwd": str(ROOT),
            "tokenizer": str(tok), "model_name": INKLING_MODEL_NAME, "gpu": [g["index"]],
            "sampling": sampling, "reasoning_effort": effort, "lib_dirs": [str(BUILD)], "port": port}
-    for k in ("host", "api_key", "cors_origins", "mcp_servers"):
-        if old.get(k) is not None:
-            cfg[k] = old[k]
+    keep_args(list(old.get("args") or []), cfg["args"], ("--parallel",))   # (the Models page's Answers at once)
+    keep_server_settings(cfg, old, a)
+    port = cfg["port"]
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     if env:
         cfg["env"] = env
@@ -2809,7 +2875,9 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
     if a.api_key:
         cfg["api_key"] = a.api_key
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M"),
+                        **({"thinking_budget_set": True} if (cfg.get("installer") or {}).get("thinking_budget_set")
+                           else {})}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
@@ -4082,10 +4150,12 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
            **({"vision": vision} if vision else {})}
-    for k in ("host", "api_key", "cors_origins", "mcp_servers", "layer_split", "dflash2_off"):
+    for k in ("layer_split", "dflash2_off"):
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
+    kept += keep_server_settings(cfg, old, a)
+    port = cfg["port"]
     # (2.0.1: with the MTP drafter built from Qwen's updated MTP layer and DFlash 2 both on the PC, the two take turns
     #  by the text - Drafting Auto, the engine's --draft-switch; the MTP's windows its own 3, the engine's default
     #  there.  On the 8 GB laptop, GSQ-RCO IQ3_XXS, tok/s, new MTP (spec 3, min-p 0.3) / Auto / DFlash 2: code 79.3 /
@@ -4108,7 +4178,9 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     if kept and not in_window():
         ok("kept from the config before: " + ", ".join(kept))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M"),
+                        **({"thinking_budget_set": True} if (cfg.get("installer") or {}).get("thinking_budget_set")
+                           else {})}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)

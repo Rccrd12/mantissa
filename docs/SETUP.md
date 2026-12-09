@@ -168,7 +168,9 @@ requests. In the config, `mantissa-<model>.json`:
 waiting, the engine ends: its GPU memory and the RAM it holds are given back. The dashboard and `/health` say
 `unloaded`, and `/v1/models` still lists the model with the status `unloaded`. The next request loads the model again
 - about a minute before its first token - and the experts in VRAM warm up again over the next answers. `0` (the
-default): never. A new `--setup` writes the config again: add the line back after it.
+default): never. A new `--setup` keeps the line. For every model at once, without editing each config, set
+`MANTISSA_IDLE_UNLOAD_S=900` in the environment Mantissa starts in: a config's own `"idle_unload_s"` still wins.
+A request that arrives while the model loads waits for it (up to 10 minutes) instead of failing.
 
 ## If the build fails
 

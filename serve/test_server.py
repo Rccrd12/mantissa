@@ -130,7 +130,23 @@ class ThinkingBudget(unittest.TestCase):
                 self.assertEqual(self.call(api, 512)["_think_budget"], 64)
                 self.assertNotIn("_think_budget", self.call(api, 512, "none"))
                 self.svc.think_budget = 0
-                self.assertNotIn("_think_budget", self.call(api, 512))
+                self.assertNotIn("_think_budget", self.call(api, 2048))
+        finally:
+            self.svc.think_budget = old
+
+    def test_no_budget_still_keeps_a_reserve_under_a_tiny_limit(self):
+        # (no budget, the default since 2.0.0: a tiny limit is the budget less the reserve, as with one - else the
+        #  whole limit could go to the thinking and the answer come back empty; Project Maya #1397)
+        old = self.svc.think_budget
+        try:
+            self.svc.think_budget = 0
+            for api in ("openai", "anthropic", "responses"):
+                for limit in (64, 512, 1024):
+                    with self.subTest(api=api, limit=limit):
+                        budget = self.call(api, limit)["_think_budget"]
+                        self.assertGreaterEqual(budget, limit // 2 - 1)
+                        self.assertLessEqual(budget + 1, limit - limit // 4)
+                self.assertNotIn("_think_budget", self.call(api, 512, "none"))
         finally:
             self.svc.think_budget = old
 
@@ -2486,6 +2502,37 @@ class IdleUnload(unittest.TestCase):
         self.assertEqual(self.svc.unload(), "busy")
         self.assertEqual(self.engine.closes, 0)
 
+    def test_a_load_after_a_long_idle_is_not_unloaded_at_once(self):
+        # Maya #1527: the Models page's Load after hours idle; the idle loop's next turn found the last request old
+        self.assertEqual(self.svc.unload(), "unloaded")
+        self.svc.last_request_at = time.time() - 3600
+        self.svc.ensure_engine()
+        self.assertEqual(self.svc.unload(idle_for=600), "busy")
+        self.assertTrue(self.engine.running)
+
+    def test_a_request_during_a_start_waits_for_it(self):
+        # Maya #1527: a second request (or a proxy's retry) while the first one's load runs got a 503 at once
+        self.assertEqual(self.svc.unload(), "unloaded")
+        started = threading.Event()
+        slow = self.engine.restart
+
+        def restart():                                              # __init__ again: no context until READY
+            self.engine.max_context = 0
+            started.set()
+            time.sleep(0.5)
+            slow()
+            self.engine.max_context = CTX
+        self.engine.restart = restart
+        first = threading.Thread(target=self.svc.ensure_engine)
+        first.start()
+        self.assertTrue(started.wait(5))
+        body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}).encode()
+        req = urllib.request.Request(self.base + "/v1/chat/completions", body, {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            self.assertEqual(r.status, 200)
+        first.join()
+        self.assertEqual(self.engine.restarts, 1)
+
     def test_an_engine_without_a_lifecycle_is_left_alone(self):
         svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok,
                       ChatTemplate(ROOT / "serve/chat_template.jinja"))
@@ -2545,6 +2592,16 @@ class ModelManagement(unittest.TestCase):
                     return r.status, json.loads(line[5:])
         finally:
             conn.close()
+
+    def test_idle_unload_from_the_flag_the_config_or_the_environment(self):
+        # Maya #1527: one setting for every model, for a switch to a config that does not say it
+        from serve.server import idle_unload_setting
+        self.assertEqual(idle_unload_setting(None, {}, env={}), 0.0)
+        self.assertEqual(idle_unload_setting(None, {}, env={"MANTISSA_IDLE_UNLOAD_S": "900"}), 900.0)
+        self.assertEqual(idle_unload_setting(None, {"idle_unload_s": 60}, env={"MANTISSA_IDLE_UNLOAD_S": "900"}), 60.0)
+        self.assertEqual(idle_unload_setting(None, {"idle_unload_s": 0}, env={"MANTISSA_IDLE_UNLOAD_S": "900"}), 0.0)
+        self.assertEqual(idle_unload_setting(30, {"idle_unload_s": 60}, env={}), 30.0)
+        self.assertEqual(idle_unload_setting(None, {}, env={"MANTISSA_IDLE_UNLOAD_S": "soon"}), 0.0)
 
     def test_on_unless_the_config_turns_it_off(self):
         for method, path in (("POST", "/models/load"), ("POST", "/models/unload"), ("GET", "/models/sse")):
@@ -3051,6 +3108,25 @@ class EngineEndTests(unittest.TestCase):
         self.assertIn("The lines above in its log name it", n)
         self.assertIn("out of RAM", self.note("engine serve: prompt read: 38 tokens in 5.3 s\n", returncode=-9))
 
+    def test_an_engine_that_stops_itself_names_its_line_not_ram(self):
+        # (Project Maya #1306: the engine's own die() - exit 1, its reason in its last line)
+        line = "mantissa-ik2: not enough RAM for the K / V cache"
+        n = self.note("experts: 14.7 GiB\n" + line + "\n", returncode=1)
+        self.assertIn("stopped itself with an error", n)
+        self.assertIn(line, n)
+        self.assertNotIn("usual cause", n)
+        self.assertIn("usual cause", self.note("some other program's line\n", returncode=1))   # (not the engine's)
+
+    def test_a_crash_is_not_read_as_ram(self):
+        # (Project Maya #1533: Windows' access violation and Linux's SIGSEGV fell through to the RAM hint)
+        for rc, kind in ((3221225477, "access violation (0xC0000005)"), (-1073741819, "access violation"),
+                         (-11, "segmentation fault")):
+            with self.subTest(rc=rc):
+                n = self.note("engine serve: prompt read: 38 tokens in 5.3 s\n", returncode=rc)
+                self.assertIn(kind, n)
+                self.assertIn("Its last log line: engine serve: prompt read", n)
+                self.assertNotIn("usual cause", n)
+
     def test_end_ahead_of_done_marks_the_engine_ended_before_the_request_ends(self):
         import io
         import queue
@@ -3195,6 +3271,26 @@ class BlockCjk(unittest.TestCase):
         _, calls, _, svc = self.run_one("high", info={})
         self.assertFalse(svc.cjk_supported())
         self.assertNotIn("logit_bias", calls[0])
+
+    def test_before_the_first_load(self):
+        """Mantissa for Windows starts with no model loaded (--start-unloaded): the engine's INFO logit_bias=1 comes with
+        its start, so /health said no "block_cjk" until then - and the page, which read it once, hid the switch.  The
+        first request, which loads the model, still gets the note; the bans follow once the engine says it applies
+        them."""
+        tok = CjkTok()
+        engine = BudgetEngine(tok, "Hmm.", "Done.")
+        info, engine.info = engine.info, {}
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.standby = lambda: None                       # (not loaded yet)
+        self.assertFalse(svc.cjk_supported())
+        self.assertTrue(svc._cjk_on({"block_cjk": True}))
+        self.assertFalse(svc._cjk_on({"block_cjk": False}))
+        self.assertFalse(svc._cjk_on({}))
+        svc.standby, engine.info = None, info            # (loaded: the engine said it)
+        self.assertTrue(svc.cjk_supported())
+        self.assertTrue(svc._cjk_on({"block_cjk": True}))
+        engine.info = {}                                 # (an engine that does not apply a bias, once it runs)
+        self.assertFalse(svc._cjk_on({"block_cjk": True}))
 
     def test_the_model_is_told(self):
         """Asked in Chinese, its thinking off, at temperature 0, the model began with a stray fragment once its CJK

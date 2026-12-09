@@ -21,13 +21,20 @@
 //          DFlash 2 wins only where most of its block holds (structured output: ~6-7.4 tokens a round, against ~2
 //          on prose and ~4 on code, where the MTP is faster).  A far lead (kToBlockFar) overrides the lengths:
 //          DFlash 2 takes over whatever its rounds' length (on two probes pooled: a first probe against the MTP's
-//          first rounds is noise) and, when that put it there, keeps drafting under kBackTokens while its rate now (kAlphaNow) leads as far, its
-//          short-rounds probes then twice as far apart each time (up to kBackoffMax), and soon again once that rate
-//          falls by kToMtp
+//          first rounds is noise).  Where its rounds are short over its last ~60 (kAlphaLong, under kBlockTokens),
+//          it keeps drafting under kBackTokens while its rate over those rounds leads by kToBlock, and gives way on
+//          that rate (kToMtp) rather than on its last ~25 rounds' (all or little: they swing); its short-rounds
+//          probes then twice as far apart each time (up to kBackoffMax), and soon again once its rate now
+//          (kAlphaNow) falls by kToMtp; rounds as short as prose's (kProseTokens) give the MTP the text back at
+//          once.  Started on DFlash 2 (an answer that is JSON from its first token), the MTP
+//          is first tried after kProbeEvery of its rounds, not 3
 //
 // JSON asked for in words (no response_format; the laptop, 2026-12-08): the MTP's rounds 2.7 tokens at 0.072 tok/ms,
 // DFlash 2's probes 3.6 tokens at 0.118 - under kBlockTokens, so the MTP drafted the whole answer, 59.9 tok/s against
-// 91.3 on DFlash 2 (draft_switch_test: "JSON in words")
+// 91.3 on DFlash 2 (draft_switch_test: "JSON in words").  Then JSON with response_format (2026-12-09), started on
+// DFlash 2: its rounds 3.8-4.4 tokens at 0.110-0.120 tok/ms against the MTP's 0.082-0.089, and the first short-rounds
+// probe gave the answer back to the MTP for 137-253 of its rounds, 2-5 switches, 107-112 tok/s (draft_switch_test:
+// "JSON, started on DFlash 2")
 //
 // The first policy compared the drafting drafter's EMA with the other's last probe every round, and on the laptop's
 // JSON (the MTP's rounds nearly always full, 0.10-0.11 tok/ms; DFlash 2's all or little, 0.11-0.14) it switched 31
@@ -61,7 +68,11 @@ public:
     static constexpr int kFullStreakLong = 6;  // a full-streak one: the next after a streak this long
     static constexpr int kShortGap = 12;       // DFlash 2's rounds short: the MTP tried if not in the last 12 rounds
     static constexpr double kAlphaLen = 0.08;  // DFlash 2's round length (kBlockTokens, kBackTokens): a slower EMA
+    static constexpr double kProseTokens = 2.5; // DFlash 2's rounds this short (prose: ~2, as the MTP's): the MTP
+                                                // takes back whatever the rates (its rounds cost more)
     static constexpr double kAlphaNow = 0.15;  // DFlash 2's rate now, for a far lead kept (kToBlockFar): a fast EMA
+    static constexpr double kAlphaLong = 0.03; // ... and over its last ~60 rounds, to keep it on short ones (all or
+                                               // little: kAlpha's ~25 rounds swing 0.08-0.14 tok/ms at 0.115)
 
     explicit DraftSwitch(Drafter start = kMtp) : best_(start) {}
 
@@ -86,7 +97,6 @@ private:
     double prev_tok_ = 0.0, prev_ms_ = 0.0;   // the probe before (pooled with the next: kept until a switch)
     int prev_seen_ = 0;
     bool pooled_ = false;     // the rate settle() compares pools two probes
-    bool far_ = false;        // DFlash 2 drafts on a far lead with rounds under kBlockTokens (kept on short rounds)
     int64_t seen_[2] = {0, 0};     // rounds observed
     int64_t used_[2] = {0, 0};     // rounds chosen
     int64_t last_[2] = {0, 0};     // the round each was last chosen
@@ -104,6 +114,11 @@ private:
     double hold_rate_ = 0.0;        // DFlash 2's rate when it was last kept so: a fall of kToMtp tries the MTP again
     double now_tok_ = 0.0, now_ms_ = 0.0;   // DFlash 2's rate now (kAlphaNow): the slow EMA lags a turn of the text
     double rate_now() const { return now_ms_ > 0.0 ? now_tok_ / now_ms_ : 0.0; }
+    double long_tok_ = 0.0, long_ms_ = 0.0;  // DFlash 2's rate over its last ~60 rounds (kAlphaLong)
+    double rate_long() const { return long_ms_ > 0.0 ? long_tok_ / long_ms_ : 0.0; }
+    // DFlash 2's rounds short over its last ~60 (under kBlockTokens: not the 6-7.4 of repetitive JSON), with enough of
+    // them to tell: then short rounds alone do not give the MTP the text back, a rate behind DFlash 2's does
+    bool short_text() const { return seen_[kDflash2] >= 2 * kProbeRoundsDf && long_tok_ < kBlockTokens; }
     double df_len_ = 0.0;           // DFlash 2's tokens a round, every round of it (kAlphaLen)
     uint64_t pend_probe_ = 0;      // next()'s choices not observed yet, oldest in bit 0: 1 = a probe round
     int pend_n_ = 0;

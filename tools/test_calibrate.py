@@ -21,8 +21,10 @@ import calibrate as CAL  # noqa: E402
 class FakeEngine:
     """Speed = f(pcie_frac, spec_min_p, workers): the GEN line's tune keys arrive as `strata_tune`."""
 
-    def __init__(self, args, speed, info_workers=6, starts=None):
+    def __init__(self, args, speed, info_workers=6, starts=None, noise=None, prompt_speed=None):
         self.args = list(args)
+        self.noise = noise                  # a random.Random: each request's speed times 1 +- 12%
+        self.prompt_speed = prompt_speed    # prompt -> a factor (code drafts faster than prose)
         w = CAL.arg_value(args, "--pool-workers")
         self.workers = int(w) if w else info_workers
         self.info = {"pool_workers": info_workers, "pcie_frac": 0.55, "spec_min_p": float(CAL.arg_value(args, "--spec-min-p") or 0)}
@@ -35,6 +37,10 @@ class FakeEngine:
     def generate(self, ids, max_new, sampling, cancel):
         tune = sampling.get("strata_tune") or {}
         rate = self.speed(tune.get("pcie_frac", 0.55), tune.get("spec_min_p", self.info["spec_min_p"]), self.workers)
+        if self.prompt_speed:
+            rate *= self.prompt_speed(ids[0])
+        if self.noise:
+            rate *= 1.0 + self.noise.uniform(-0.12, 0.12)
         for _ in range(max_new):
             yield 1
         self.last = {"generated": max_new, "decode_ms": max_new / rate * 1000.0}
@@ -44,9 +50,10 @@ BASE = ["--pack", "p", "--spec", "4", "--spec-min-p", "0.5", "--max-context", "8
 
 
 class Calibrate(unittest.TestCase):
-    def run_with(self, speed, workers=6, base=BASE):
+    def run_with(self, speed, workers=6, base=BASE, noise=None, prompt_speed=None, **kw):
         starts = []
-        res = CAL.measure(base, [[1, 2, 3]] * 3, lambda a: FakeEngine(a, speed, workers, starts), say=lambda *_: None)
+        res = CAL.measure(base, [[1], [2], [3]], lambda a: FakeEngine(a, speed, workers, starts, noise, prompt_speed),
+                          say=lambda *_: None, **kw)
         return res, starts
 
     def test_defaults_kept_when_flat(self):
@@ -60,9 +67,9 @@ class Calibrate(unittest.TestCase):
 
     def test_finds_pcie_and_min_p(self):
         def speed(f, p, w):
-            return 50.0 + (10.0 if abs(f - 0.2) < 1e-6 else 0.0) + (5.0 if abs(p - 0.7) < 1e-6 else 0.0)
+            return 50.0 + (10.0 if abs(f - 0.35) < 1e-6 else 0.0) + (5.0 if abs(p - 0.7) < 1e-6 else 0.0)
         res, _ = self.run_with(speed)
-        self.assertEqual(res["settings"].get("--pcie-frac"), "0.20")
+        self.assertEqual(res["settings"].get("--pcie-frac"), "0.35")
         self.assertEqual(res["settings"].get("--spec-min-p"), "0.70")
         self.assertNotIn("--pool-workers", res["settings"])
 
@@ -70,8 +77,43 @@ class Calibrate(unittest.TestCase):
         # a hybrid CPU: half the workers is 20% faster
         res, starts = self.run_with(lambda f, p, w: 60.0 if w == 3 else 50.0, workers=6)
         self.assertEqual(res["settings"].get("--pool-workers"), "3")
-        self.assertEqual(len(starts), 1 + len(CAL.worker_candidates(6)))   # one start per worker count, plus the sweep
+        # one start per worker count and the default's second, plus the sweep
+        self.assertEqual(len(starts), 2 + len(CAL.worker_candidates(6)))
         self.assertEqual(CAL.arg_value(starts[0], "--spec-min-p"), "0.5")   # measured against the product default
+
+    def test_noise_alone_changes_nothing(self):
+        # every setting the same speed, each request +-12% at random and prose half as fast as code: a single
+        # measurement per value would crown one of them; the paired, confirmed one keeps the defaults
+        # (about 1 run in 20 changes something; the single measurements before changed something in 60% of the runs)
+        import random
+        changed = 0
+        for seed in range(100):
+            res, _ = self.run_with(lambda f, p, w: 50.0, noise=random.Random(seed),
+                                   prompt_speed=lambda first: 1.0 if first == 1 else 0.6)
+            changed += bool(res["settings"])
+        self.assertLessEqual(changed, 10)
+
+    def test_real_gain_through_noise(self):
+        # PCIe 0.35 really 20% faster, with the same noise: still found
+        import random
+        found = 0
+        for seed in range(20):
+            res, _ = self.run_with(lambda f, p, w: 60.0 if abs(f - 0.35) < 1e-6 else 50.0, noise=random.Random(seed),
+                                   prompt_speed=lambda first: 1.0 if first == 1 else 0.6)
+            found += res["settings"].get("--pcie-frac") == "0.35"
+        self.assertGreaterEqual(found, 18)
+
+    def test_out_of_time_keeps_defaults(self):
+        # a clock that jumps a minute per reading: the budget runs out in the sweep, nothing is kept, workers not run
+        t = [0.0]
+
+        def clock():
+            t[0] += 60.0
+            return t[0]
+        res, starts = self.run_with(lambda f, p, w: 60.0 if abs(f - 0.55) < 1e-6 else 50.0, clock=clock, budget_s=200)
+        self.assertEqual(res["settings"], {})
+        self.assertEqual(res["report"]["out_of_time"], "sweep")
+        self.assertEqual(len(starts), 1)
 
     def test_old_calibration_is_the_baseline_reset(self):
         # a config tuned earlier: the measurement starts from the product defaults, not from those values

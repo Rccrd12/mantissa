@@ -39,7 +39,9 @@ of the model's MTP (multi-token prediction) layer: on unsloth's bench (B200, UD-
 drafted tokens hold 68% and 54% of the time instead of 49% and 16%. The setup now downloads that layer alone (unsloth's
 `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, pinned and sha256-checked, shown and asked first) and builds the MTP drafter
 from it, for every quant: ISTA-DASLab's GSQ-RCO IQ3_XXS too, whose file still has the layer of before. The model files
-are not downloaded again. A pack set up with 2.0.0 is kept, and only its drafter is built again (a few minutes).
+are not downloaded again. A pack set up with 2.0.0 is built again once, with its drafter, at the first setup after
+the update (a few minutes, nothing downloaded): the pack records a fingerprint of the tools that wrote it, and the
+tokenizer's (`tools/strata_tokenizer.py`) changed for Gemma 4.
 `--mtp-from-model` keeps the layer in the model's own file.
 
 The new MTP drafter proposes 2 tokens a round instead of 1 (`--spec 3`) and drafts by default, in place of DFlash 2.
@@ -76,15 +78,58 @@ On the 8 GB laptop (GSQ-RCO IQ3_XXS, tok/s, 2 runs each, interleaved):
 | basalt-bench prose | 72.7 | **79.4** | 70.7 |
 | basalt-bench structured output (JSON) | 103.3 | 147.8 | **158.2** |
 
-On JSON it switches once and drafts 94% of its rounds with DFlash 2. An answer that is JSON from its first token
-(`response_format` json_object or json_schema, no reasoning first) starts on DFlash 2: 91.3 tok/s against 59.9 on the
-laptop for the same answer asked for in words. Where DFlash 2's rounds are short but its lead is far (JSON asked for in
-words: 3.6 tokens a round at 0.118 tok/ms against the MTP's 2.7 at 0.072) it now takes over too, on its second trial;
-before, the MTP drafted the whole answer. The two drafters read one copy of the draft head, and the 53 MiB of the
+On JSON it switches once and drafts 94% of its rounds with DFlash 2. Where DFlash 2's rounds are short but its lead is
+far it takes over too, on its second trial: JSON asked for in words (15 employees, invented names, emails and dates:
+DFlash 2 3.3-4.3 tokens a round at ~0.118 tok/ms, the MTP 2.7 at 0.072) went from 59.9 tok/s, the MTP drafting the
+whole answer, to 110-138 on the laptop. An answer that is JSON from its first token (`response_format` json_object or
+json_schema, no reasoning first) starts on DFlash 2, and stays there while its rate over its last ~60 rounds is not
+behind the MTP's, however short its rounds; it gave the answer back to the MTP at its first short rounds, 2-5 switches
+and 107-112 tok/s. The two drafters read one copy of the draft head, and the 53 MiB of the
 second copy go to the expert cache; together they take ~0.42 GB more VRAM than the MTP drafter alone: on 8 GB, ~2240
 experts in the GPU's cache instead of 2590. Measured alone (the MTP drafter, 3 runs each), that smaller cache costs
 nothing on chat and prose and ~6% on the basalt-bench conversation. The setup's measurement still compares Auto with the
 MTP drafter on this PC and keeps the MTP drafter if that is 5% faster.
+
+**Prompts read up to 29% faster: Strata's fused int8 kernels for the prompt's experts.** Reading a prompt, the
+experts of every layer now run in the kernels Strata uses for them (MIT, github.com/Niko1221/Strata, commit 3c18849,
+copied unchanged in `third_party/strata_fused/` with its license): the tokens grouped by expert on the GPU, their
+activations in int8, gate, up and down straight from the model's i-quant blocks with no FP16 copy of the weights. They
+cover experts of 2048 x 512 in IQ2_XXS ... IQ3_S, so every layer of ISTA-DASLab's GSQ-RCO IQ3_XXS but its one IQ1_M
+layer, which keeps the FP16 path; any other file keeps the path it had. A long prompt is also cut in chunks of equal
+size, as Strata does (5,500 tokens with chunks of 4096: two of 2,750, not 4,096 and 1,404). Measured on the 8 GB laptop
+(RTX 5070 Laptop, GSQ-RCO IQ3_XXS, KV int8, chunks of 4096), prompt tok/s, with them and without:
+
+| | 2,200 tokens | 5,500 | 16,384 |
+|---|---|---|---|
+| now | **1296** | **1700** | **2078** |
+| without the fused kernels | 1016 | 1319 | 1677 |
+| Strata (same file and settings) | 1549 | 1787 | 2477 |
+
+Decode is unchanged. The answers change slightly, as MMQ's did: teacher-forced over 564 positions of a 4,500-token
+prompt (RTX 5060), the KL to the FP16 path is 0.0134 with the fused kernels and 0.0152 with MMQ (the path of before), the
+top-1 token the FP16 path's in 95.7% and 96.3% of positions. `MANTISSA_PF_FUSED=0` keeps the path of before,
+`MANTISSA_PREFILL_EQUAL=0` the chunks of before.
+
+**Prompts with the NVFP4 KV cache up to 17% faster: its attention on tensor cores.** The NVFP4 cache (the setup's
+choice on RTX 50 cards past 20K tokens of context) read a prompt's attention with the decode kernel, one query at a
+time: 2.4 s of a 16K prompt on the RTX 5060, against 0.5 s with an int8 cache. A new kernel reads it as the int8 one
+does (each warp gathers its quarter of a row one chunk ahead), turns the 4-bit codes and their scales into FP16 in
+registers, exactly (every NVFP4 value is an FP16 value), and multiplies on tensor cores: 0.8 s. On the int8 cache the
+attention now runs Strata's v3 kernel (MIT, both products on INT8 tensor cores): 0.8 s to 0.5 s at 16K. The Q4_0
+cache's prompt attention also moves off the decode kernel (its values rounded to FP16 as they are gathered). Measured
+on the RTX 5060 (GSQ-RCO IQ3_XXS, chunks of 4096), prompt tok/s:
+
+| | 2,200 tokens | 5,500 | 16,384 |
+|---|---|---|---|
+| NVFP4 cache, now | **1161** | **1495** | **2369** |
+| NVFP4 cache, before | 1151 | 1474 | 2032 |
+| int8 cache, now | | | 2346 |
+| int8 cache, before | | | 2316 |
+
+Decode is unchanged. Against the kernels they replace, on synthetic caches, the new ones are as close to an FP64
+reference as the FP32 ones (`qsa_prompt_attn_parity`); in the model, an FP32-level change of summation order moves
+the teacher-forced logits by a KL of ~0.01-0.02 whichever kernel changes. `MANTISSA_PROMPT_ATTN_FP4=0`,
+`MANTISSA_PROMPT_ATTN_Q4=0` and `MANTISSA_PROMPT_ATTN_IMMA=0` keep the kernels of before.
 
 **Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
 windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
@@ -106,6 +151,17 @@ chat's own instructions). Without it the model wrote `lim(x→0) (e^x − 1)/x²
 now it is drawn as MathML, as Lumo draws it. Only the page sends it: the API's own clients (Lumo, agents, scripts) get
 nothing added. The left sides of `aligned` rows are now set right, so their `=` line up.
 
+**The hardware tuning (`tools/calibrate.py`) no longer mistakes noise for a better setting.** On an 8 GB laptop one
+measurement of the same setting moves by 10-15% (the GPU at its power limit moves its clock by hundreds of MHz, the
+expert cache keeps learning, greedy decoding does not always give the same text), and a code prompt decodes much faster
+than prose; each value was measured once, so on a PC where the defaults are already right it still "found" a better
+one (on the RTX 5070 Laptop: PCIe share 0.55 and draft floor 0.70, +4.7% in its check, then slower than the default
+measured again). Now every value is measured beside the default, prompt by prompt, twice; the best is measured against
+the default three times more and kept only when it wins every time and the gain is sure (Student's t); a worker count
+is measured between two runs of the default. With a stand-in engine whose speed varies by 12% and whose settings are
+all the same, about 1 run in 20 changes something, against 6 in 10 before. It still takes about 5 minutes, and it stops
+at 8 (`MAX_SECONDS`) with the defaults kept.
+
 **A model Mantissa does not run yet, read before it is downloaded.** `tools/gguf_inspect.py` reads a GGUF's header
 (a local file, or one on Hugging Face by ranged requests: a few MB) and lists the model's blocks layer by layer with
 where each is written in Mantissa, its MTP drafter if it has one, and the bytes of its experts and KV cache
@@ -116,6 +172,54 @@ rule written in the engine; now the file's own tensors say it layer by layer (`a
 `attn_qkv` on a linear one, checked against `attention.recurrent_layers` when the file has it), so a qwen4exp model
 with its full-attention layers elsewhere runs them where they are. Qwen3.8 and Qwen4 have them every 4th layer, and
 run the same layers as before. `tests/core/layer_kinds_test.cpp` (no GPU) checks both.
+
+**Shorter descriptions everywhere.** The app's descriptions (settings, page intros, notes, tooltips, toasts and
+warnings) are one plain sentence now: what a setting does, not how it works inside; the technical detail moved to the
+tooltips. Nothing else changed: the same settings, the same look. The rules for new text are in `CLAUDE.md`.
+
+**Settings › Chat defaults shows "Block Chinese, Japanese and Korean characters" again in Mantissa for Windows.** The
+app opens with no model loaded, and the engine says it applies token bans only when it starts: the page read the
+server's health before that and kept it, so the switch stayed hidden after the model had loaded, and a chat's
+requests and the settings shared with other apps left the setting out. The page now reads the health again once the
+model has loaded, and keeps the setting in requests meanwhile; the answer that loads the model gets the bans and the
+note that tells the model about them, as the others.
+
+**Fixes that Project Maya made after the separation, in code Mantissa still shares with it** (each checked in
+Mantissa's own code first):
+- **Inkling 2 with tools: a tool's result reaches the model with the tool's name again.** The OpenAI and Anthropic
+  adapters dropped a result's `tool_call_id` / `tool_use_id` and its name, so Inkling's template wrote the result as
+  `<|message_tool|>` with no tool; Project Maya saw the model then answer the next turn with nothing. Other models'
+  prompts are unchanged.
+- **Two requests at the same moment right after a start no longer fail with a 500** (Maya #1466): the second one read
+  the prompt memo while the first was still building it, as when several agent sessions resume together.
+- **A small `max_tokens` keeps room for the answer with no thinking budget set** (Maya #1397), the default since 2.0.0:
+  under 1,024 tokens the limit is the budget, less the reserve kept for the answer, as it already was with a budget.
+  Before, a title's or a JSON reply's few hundred tokens could all go to the thinking (Qwen4-35B-A3B; Inkling's engine
+  has no thinking budget yet).
+- **An engine that crashes, or stops itself with its own error, is no longer explained as a lack of RAM** (Maya #1306,
+  #1533): the note names the crash (`0xC0000005` on Windows, SIGSEGV) or the engine's own last line.
+- **`--parallel` with every Inkling expert in VRAM:** a card with no memory left for one more CUDA graph ran on without
+  graphs instead of ending the engine (Maya #1196).
+- **A setup again keeps the server's settings** (Maya #1089): the port the page moved to, the model management, the idle
+  unload, the loop guard, the output limit fitted to the context, the thinking budget set on the dashboard and
+  Inkling's Answers at once. A `--port`, `--host` or `--api-key` given to the setup still wins.
+- **A request with no messages, or a message with no role, gets a 400** in plain words instead of a closed connection
+  (Maya #1290).
+- **The picture folders in the temp directory (`mantissa-vision-*`) are removed** when the server ends, and the ones
+  earlier runs left behind are cleaned at start (Maya #1180).
+- **Linux: a SIGTERM to the server started by `mantissa.py` ends it with 0**, not an abort.
+- **A model loaded from the Models page after a long idle is no longer unloaded at once** (Maya #1527): the idle time
+  counts from the load. A request that arrives while the model loads or reloads waits for it (up to 10 minutes)
+  instead of a 503 that agents' clients and proxies such as LiteLLM gave up on. `MANTISSA_IDLE_UNLOAD_S` sets the idle
+  unload for every model, for a switch to a config that does not say it; a config's own `"idle_unload_s"` still wins.
+- **Inkling 2: the relative position bias at the edge of its reach in a verify window** (maya-inkling-mini #13): a
+  window's earlier tokens lost it for up to T - 1 keys at the far edge, every 16 positions; the drafts' check now
+  gives each token its own, as one token at a time does. The effect on answers was small.
+- **Windows: a build after a second Visual Studio was installed links again** (Maya #1367): the CMake cache kept the
+  first one's compiler while the headers and libraries came from the other (LNK1120: `__std_rotate`, ...). A cache
+  made with another Visual Studio or MSVC version is now cleared before configuring.
+- **Inkling 2: `tool_choice: "required"` with one tool offered calls it** (Maya #1171), as naming the tool does. With
+  several tools Inkling can still answer in text: holding it to a call needs a logit bias, which its engine has not.
 
 ## 2.0.0 (2026-12-06)
 

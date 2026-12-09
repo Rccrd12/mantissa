@@ -5,7 +5,7 @@
 // the engine's is in the run config (serve/models.py).
 import {html} from "./preact.js";
 import {api, esc, store} from "./lib.js";
-import {S, THINKING, P, confirmDialog, emit, familyOf, loadPrefs, prefsKey, toast} from "./state.js";
+import {S, THINKING, P, confirmDialog, emit, loadPrefs, prefsKey, toast} from "./state.js";
 import {loadTime} from "./server.js";
 import {turboEnter, turboLeave} from "./turbo-core.js";
 
@@ -68,7 +68,7 @@ async function followRestart(on) {
   }
   S.turbo = {...S.turbo, busy: false, restarting: false};
   emit();
-  toast("error", "Mantissa is not back yet", "The terminal it runs in shows why. This page reconnects when it is.", 30000);
+  toast("error", "Mantissa is not back yet", "Its terminal shows why. This page reconnects when it's back.", 30000);
 }
 
 export async function setTurbo(on) {
@@ -78,10 +78,10 @@ export async function setTurbo(on) {
   // the engine's part restarts it: say so first (the context and the experts are loaded again)
   if (on && t.engine && t.restarts && lines.length) {
     const ok = await confirmDialog("Switch Turbo on?",
-      `<p>Greedy decoding, no thinking and the fastest settings the engine has: <b>${esc(lines.join(", "))}</b>.</p>` +
-      `<p>Mantissa starts again with them, which takes ${esc(loadTime())}. Switching Turbo off puts everything back as it is now.</p>` +
-      "<ul><li>Your chats stay here; the next answer reads the chat again.</li>" +
-      "<li>Apps using the API get a “try again” until it is back.</li></ul>", "Switch Turbo on");
+      `<p>Greedy decoding, no thinking and the fastest engine settings: <b>${esc(lines.join(", "))}</b>.</p>` +
+      `<p>Mantissa restarts, ${esc(loadTime())}. Turning Turbo off brings everything back.</p>` +
+      "<ul><li>Your chats stay.</li>" +
+      "<li>Apps get a “try again” until it's back.</li></ul>", "Switch Turbo on");
     if (!ok) return;
   }
   S.turbo = {...t, busy: true};
@@ -94,7 +94,7 @@ export async function setTurbo(on) {
     emit();
     if (out.restarting_now) { followRestart(on); return; }
     toast("success", on ? "Turbo is on" : "Turbo is off",
-          out.changed ? "The engine settings apply from Mantissa's next start." : on ? "Greedy decoding and the fastest thinking." : "Your settings are back.", 4000);
+          out.changed ? "Engine settings apply from the next start." : on ? "Greedy decoding and the fastest thinking." : "Your settings are back.", 4000);
   } catch (e) {
     if (on) leavePrefs();                                      // (the engine said no: nothing stays half on)
     S.turbo = {...S.turbo, busy: false};
@@ -107,8 +107,8 @@ export async function setTurbo(on) {
 export function TurboButton() {
   const t = S.turbo;
   if (t.unavailable) return null;
-  const tip = t.on ? `Turbo ON: trades quality for maximum speed (greedy decoding, no thinking${familyOf() === "qwen4" ? ", MTP drafting" : ", one answer at a time"}). Click to put your settings back.`
-                   : "Turbo: trades quality for maximum speed, for benchmarks and playing with the engine. Your own settings come back when you switch it off.";
+  const tip = t.on ? `Turbo is on: top speed, lower quality. Click to bring your settings back.`
+                   : "Turbo: top speed, lower quality. Off brings your settings back.";
   return html`<button type="button" class=${`turbo${t.on ? " turbo--on" : ""}${t.busy ? " turbo--busy" : ""}`} aria-pressed=${t.on ? "true" : "false"}
       title=${tip} disabled=${t.busy} onClick=${() => setTurbo(!t.on)}>
     <svg class="turbo__flame" viewBox="0 0 24 24" aria-hidden="true">

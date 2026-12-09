@@ -385,7 +385,7 @@ function textWidth(t, el) {
 // screen); on a phone it spans the box.
 const LEVEL_LINE = {none: "No thinking first: the fastest.", low: "Enough for simple questions, and quick.",
                     medium: "A balance between speed and care.", high: "Careful, at a fair speed.",
-                    xhigh: "Checks its assumptions and alternatives: the most thorough, and the slowest."};
+                    xhigh: "The most thorough, and the slowest."};
 function ThinkPanel({open, close, anchor, box}) {
   const ref = useRef(null), track = useRef(null), dragging = useRef(false);
   const [place, setPlace] = useState(null);
@@ -521,7 +521,7 @@ function Composer({strip}) {
   };
   const level = thinkingOf(), lv = LEVELS.find((l) => l.id === level) || LEVELS[0];
   return html`<div class="composer-wrap">
-    ${S.editIndex != null ? html`<div class="edit-bar"><${Icon} name="edit" sm/><span>Editing a message: sending it replaces the answers after it.</span>
+    ${S.editIndex != null ? html`<div class="edit-bar"><${Icon} name="edit" sm/><span>Editing: sending replaces the answers after it.</span>
       <button type="button" class="btn btn--secondary btn--sm" onClick=${() => cancelEdit()}>Cancel</button></div>` : null}
     <form ref=${box} class=${`composer${tall ? " is-tall" : ""}${strip ? " has-strip" : ""}`} onSubmit=${(e) => { e.preventDefault(); send(); }}>
       ${strip ? html`<${ModelStrip}/>` : null}
@@ -551,8 +551,8 @@ function note() {
   if (S.hint) return S.hint;
   if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
   const mcp = S.health.mcp_tools && mcpOn();
-  if (remote) return mcp ? "Runs on your PC. MCP tools you turned on can reach the web." : "Runs on your PC.";
-  return mcp ? "Runs on this machine. Nothing leaves it, unless an MCP tool you turned on reaches the web." : "Runs on this machine. Nothing leaves it.";
+  if (remote) return mcp ? "Runs on your PC. MCP tools can reach the web." : "Runs on your PC.";
+  return mcp ? "Runs on this machine. Only MCP tools can reach the web." : "Runs on this machine. Nothing leaves it.";
 }
 
 // ------------------------------------------------------------------ a new chat: the model and the box, ideas
