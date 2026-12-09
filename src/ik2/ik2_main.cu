@@ -7281,7 +7281,10 @@ int main(int argc, char** argv) {
             const int nr = (int) pr.second.size();
             if (ti->elements() != (uint64_t) c.E * c.F * C * nr) die(n + ": shape");
             if (!k::block_values((int) ti->type)) die(n + ": type " + ti->type_name() + " not decoded here");
-            if (C % k::block_values((int) ti->type) || c.F % k::block_values((int) ti->type))
+            // (a row is the input's width: C for gate / up, F for down - unsloth's K- and i-quants keep 256-wide
+            // blocks on gate_up when F is not a multiple of 256, and a 32-wide type on down)
+            const int row_len = pr.first == "down" ? c.F : C;
+            if (row_len % k::block_values((int) ti->type))
                 die(n + ": a row is not whole " + ti->type_name() + " blocks");
             const size_t per = tensor_bytes(*ti) / c.E;
             std::vector<float> sc;
