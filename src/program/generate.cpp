@@ -539,12 +539,14 @@ std::vector<std::string> model_shards(const std::string& first) {
     return out.empty() ? std::vector<std::string>{first} : out;
 }
 
-/// Whether `path` is a model's GGUF or one of its split shards (general.architecture or split.count in its header), not
-/// a file of one table alone; false when it cannot be read (the PLE reader then says why).
+/// Whether `path` is a model's GGUF or one of its split shards (general.architecture, or split.count above 1, in its
+/// header), not a file of one table alone - unsloth's engram/ tables say split.count 1 and no architecture; false when
+/// it cannot be read (the PLE reader then says why).
 bool is_model_shard(const std::string& path) {
     try {
         strata::GgufFile f(path);
-        return f.get("general.architecture") != nullptr || f.get("split.count") != nullptr;
+        const auto* count = f.get("split.count");
+        return f.get("general.architecture") != nullptr || (count != nullptr && count->u > 1);
     } catch (const std::exception&) {
         return false;
     }
