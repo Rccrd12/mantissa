@@ -81,6 +81,10 @@ chat's own instructions). Without it the model wrote `lim(x→0) (e^x − 1)/x²
 now it is drawn as MathML, as Lumo draws it. Only the page sends it: the API's own clients (Lumo, agents, scripts) get
 nothing added. The left sides of `aligned` rows are now set right, so their `=` line up.
 
+**Shorter descriptions everywhere.** The app's descriptions (settings, page intros, notes, tooltips, toasts and
+warnings) are one plain sentence now: what a setting does, not how it works inside; the technical detail moved to the
+tooltips. Nothing else changed: the same settings, the same look. The rules for new text are in `CLAUDE.md`.
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and
