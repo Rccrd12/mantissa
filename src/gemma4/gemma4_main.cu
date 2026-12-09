@@ -223,9 +223,11 @@ __global__ void k_argmax(const float* __restrict__ x, int n, int* __restrict__ o
 
 // NEOX rope over the first n_rot dims of each of H heads of D, in place, token blockIdx.y at position pos0 + y: pairs
 // (i, i + n_rot/2), theta_i = pos * base^(-2i/n_rot) / factor_i (the angle in double: positions reach the thousands)
-__global__ void k_rope(float* x, int H, int D, int n_rot, int pos0, double base, const float* __restrict__ factors) {
+// (dpos: the pass's first position read on the device - a CUDA graph's - added to pos0)
+__global__ void k_rope(float* x, int H, int D, int n_rot, int pos0, double base, const float* __restrict__ factors,
+                       const int* dpos = nullptr) {
     float* xh = x + ((size_t) blockIdx.y * H + blockIdx.x) * D;
-    const int pos = pos0 + (int) blockIdx.y;
+    const int pos = (dpos ? *dpos : 0) + pos0 + (int) blockIdx.y;
     const int half = n_rot / 2;
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         double inv = pow(base, -2.0 * i / n_rot);
@@ -239,10 +241,11 @@ __global__ void k_rope(float* x, int H, int D, int n_rot, int pos0, double base,
 }
 
 // the KV cache's rows for the chunk's tokens (token y at position pos0 + y, slot pos % ring): n floats each, to F16
-__global__ void k_store(const float* __restrict__ x, __half* __restrict__ cache, int n, int pos0, int ring) {
+__global__ void k_store(const float* __restrict__ x, __half* __restrict__ cache, int n, int pos0, int ring,
+                        const int* dpos = nullptr) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int pos = pos0 + (int) blockIdx.y;
+    const int pos = (dpos ? *dpos : 0) + pos0 + (int) blockIdx.y;
     cache[(size_t) (pos % ring) * n + i] = __float2half(x[(size_t) blockIdx.y * n + i]);
 }
 
@@ -254,10 +257,10 @@ constexpr int ADPL = 16;
 __global__ void k_attn(const float* __restrict__ q, const __half* __restrict__ K, const __half* __restrict__ V,
                        float* __restrict__ out, int Hq, int Hk, int D, int rep, int pos0, int window, int ring,
                        int kv_last = 0x7fffffff, int span_lo = -1, int span_hi = -1, int nsplit = 1,
-                       float* __restrict__ part = nullptr) {
+                       float* __restrict__ part = nullptr, const int* dpos = nullptr) {
     __shared__ float sm[32], sl[32];
     extern __shared__ float sacc[];   // [warps][D]
-    const int h = blockIdx.x, t = blockIdx.y, kh = h / rep, pos = pos0 + t;
+    const int h = blockIdx.x, t = blockIdx.y, kh = h / rep, pos = (dpos ? *dpos : 0) + pos0 + t;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
     const int lo = window > 0 ? max(0, pos - window + 1) : 0;
     const float* qh = q + ((size_t) t * Hq + h) * D;
@@ -2025,6 +2028,10 @@ struct Engine {
             *d_log = nullptr, *h_log = nullptr, *m_pid = nullptr, *m_pid_d = nullptr;
     void *d_xscr = nullptr, *d_zq = nullptr;
     int dev_cap = 0, log_T = 0;
+    // the decode passes' CUDA graphs (forward), by tokens and logits; gmode while one is captured
+    bool use_graph = true, gmode = false;
+    int *d_pos = nullptr, *h_pos = nullptr;
+    std::unordered_map<int, cudaGraphExec_t> gexec;
     // a decode pass's attention in up to kAttnSplits blocks a (head, token) (MANTISSA_G4_ATTN_SPLIT=0: one, as before)
     static constexpr int kAttnSplits = 32;
     float* attn_part = nullptr;
@@ -2110,6 +2117,9 @@ struct Engine {
         CK(cudaMalloc(&d_eo, (size_t) dev_cap * E * 4));
         CK(cudaMalloc(&d_xscr, strata::kernels::native_expert_scratch_bytes(dev_cap, ffe_max)));
         CK(cudaMalloc(&d_zq, k::native_q8_1_bytes(E, cpu_max_t)));
+        if (const char* v = std::getenv("MANTISSA_G4_GRAPH")) use_graph = std::atoi(v) != 0;
+        CK(cudaMalloc(&d_pos, 4));
+        CK(cudaHostAlloc(&h_pos, 4, 0));
         bell_thr = std::thread([this] { bell_serve(); });
         dev_ok = true;
         std::fprintf(stderr, "gemma4: a decode pass's experts picked on the GPU, the ones not cached computed by the CPU "
@@ -2283,7 +2293,6 @@ struct Engine {
                 if (sc != 1.0f)
                     for (int i = 0; i < E; ++i) r[i] *= sc;
             }
-            CK(cudaMemcpyAsync(h, h_embd, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
         }
         // (a decode pass: its experts picked on the GPU, the ones not cached on the CPU while it runs - dev_learn)
         const bool dev_pass = dev_ok && T <= cpu_max_t && !big_pass && lane_on && !trace && prefetch == 0;
@@ -2292,7 +2301,15 @@ struct Engine {
             bell_wake();
             ++dev_passes;
         }
+        // A decode pass runs as a CUDA graph, captured once for its number of tokens and logits: its ~1,000 launches
+        // become one, and its position is read on the device (d_pos).  MANTISSA_G4_GRAPH=0: launched one by one.
+        const bool graph = dev_pass && use_graph && span_lo < 0 && row_over.empty() && !profile && dump_dir.empty() &&
+                           !check_on();
+        const int rows = all_logits ? T : 1;
         std::vector<std::vector<std::pair<int, float>>> users(c.n_expert);   // an expert's tokens and their weights
+        auto body = [&]() {
+        CK(cudaMemcpyAsync(h, h_embd, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
+        if (gmode) CK(cudaMemcpyAsync(d_pos, h_pos, 4, cudaMemcpyHostToDevice, s));
         for (int li = 0; li < c.n_layers; ++li) {
             Layer& l = L[li];
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
@@ -2327,8 +2344,10 @@ struct Engine {
                 const int n_rot = l.swa ? c.rot_swa : c.rot_full;
                 const double base = l.swa ? c.base_swa : c.base_full;
                 const float* fac = l.swa ? nullptr : rope_freqs;
-                k_rope<<<dim3(Hq, T), 128, 0, s>>>(q, Hq, D, n_rot, pos0, base, fac);
-                k_rope<<<dim3(Hk, T), 128, 0, s>>>(kk, Hk, D, n_rot, pos0, base, fac);
+                const int* dp = gmode ? d_pos : nullptr;   // (a graph's pass: its position on the device)
+                const int p0 = gmode ? 0 : pos0;
+                k_rope<<<dim3(Hq, T), 128, 0, s>>>(q, Hq, D, n_rot, p0, base, fac, dp);
+                k_rope<<<dim3(Hk, T), 128, 0, s>>>(kk, Hk, D, n_rot, p0, base, fac, dp);
                 // (a sliding layer's ring holds window + chunk positions: a bigger pass stores and attends chunk
                 // tokens at a time)
                 const int sub = l.swa && l.slots < max_ctx ? l.slots - c.window : T;
@@ -2336,8 +2355,8 @@ struct Engine {
                     const int n = std::min(sub, T - t0);
                     const float* qt = q + (size_t) t0 * Hq * D;
                     float* at = att + (size_t) t0 * Hq * D;
-                    k_store<<<dim3(nblk(Hk * D), n), TB, 0, s>>>(kk + (size_t) t0 * Hk * D, l.Kc, Hk * D, pos0 + t0, l.slots);
-                    k_store<<<dim3(nblk(Hk * D), n), TB, 0, s>>>(vv + (size_t) t0 * Hk * D, l.Vc, Hk * D, pos0 + t0, l.slots);
+                    k_store<<<dim3(nblk(Hk * D), n), TB, 0, s>>>(kk + (size_t) t0 * Hk * D, l.Kc, Hk * D, p0 + t0, l.slots, dp);
+                    k_store<<<dim3(nblk(Hk * D), n), TB, 0, s>>>(vv + (size_t) t0 * Hk * D, l.Vc, Hk * D, p0 + t0, l.slots, dp);
                     const bool tc = span_lo < 0 && attn_tc(qt, l, at, n, pos0 + t0);
                     if (tc && check_on() && (size_t) n * Hq * D * 2 <= chk_cap) {
                         // the old kernel on the same FP16-rounded queries: any difference past rounding is a bug
@@ -2356,12 +2375,14 @@ struct Engine {
                     if (!tc) {
                         // a decode pass: a (head, token)'s keys split over blocks of at least 256 keys, so a long
                         // context fills the GPU (one block a head kept 16 of its SMs busy)
-                        const int keys = l.swa ? std::min(c.window, pos0 + t0 + n) : pos0 + t0 + n;
+                        // (a graph's pass does not know its position: as many splits as the longest it may see)
+                        const int keys = gmode ? (l.swa ? c.window + n : max_ctx)
+                                               : (l.swa ? std::min(c.window, pos0 + t0 + n) : pos0 + t0 + n);
                         const int ns = attn_part && n <= cpu_max_t && span_lo < 0
                                            ? std::max(1, std::min(kAttnSplits, (keys + 255) / 256)) : 1;
                         k_attn<<<dim3(Hq, n, ns), TB, (size_t) (TB / 32) * D * 4, s>>>(
-                            qt, l.Kc, l.Vc, at, Hq, Hk, D, Hq / Hk, pos0 + t0, l.swa ? c.window : 0, l.slots, 0x7fffffff,
-                            span_lo, span_hi, ns, ns > 1 ? attn_part : nullptr);
+                            qt, l.Kc, l.Vc, at, Hq, Hk, D, Hq / Hk, p0 + t0, l.swa ? c.window : 0, l.slots, 0x7fffffff,
+                            span_lo, span_hi, ns, ns > 1 ? attn_part : nullptr, dp);
                         if (ns > 1) k_attn_merge<<<dim3(Hq, n), TB, 0, s>>>(attn_part, at, Hq, D, ns);
                     }
                 }
@@ -2593,21 +2614,42 @@ struct Engine {
             }
             if (!dump_dir.empty()) dump_vec(dump_out[li], h, T * E);
         }
-        if (dev_pass) {   // (the choices, for dev_learn before the next pass)
+        if (dev_pass)   // (the choices, for dev_learn before the next pass)
             CK(cudaMemcpyAsync(h_log, d_log, (size_t) c.n_layers * dev_cap * 4, cudaMemcpyDeviceToHost, s));
-            log_T = T;
-        }
         mark(4);
         chk_what = "head";
         chk_layer = -1;
         if (want_logits) {
-            const int rows = all_logits ? T : 1;
             const float* hin = h + (size_t) (T - rows) * E;
-            last_rows_off = T - rows;
             rms(hin, out_norm, x, E, rows);
             mv(head, x, logits, rows);
             if (c.softcap > 0) k_softcap<<<nblk(rows * c.n_vocab), TB, 0, s>>>(logits, c.softcap, rows * c.n_vocab);
             CK(cudaMemcpyAsync(h_logits, logits, (size_t) rows * c.n_vocab * 4, cudaMemcpyDeviceToHost, s));
+        }
+        };
+        if (graph) {
+            *h_pos = pos0;
+            const int gkey = T * 4 + (want_logits ? 2 : 0) + (all_logits ? 1 : 0);
+            auto it = gexec.find(gkey);
+            if (it == gexec.end()) {
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ex = nullptr;
+                CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+                gmode = true;
+                body();
+                gmode = false;
+                CK(cudaStreamEndCapture(s, &gr));
+                CK(cudaGraphInstantiate(&ex, gr, 0));
+                CK(cudaGraphDestroy(gr));
+                it = gexec.emplace(gkey, ex).first;
+            }
+            CK(cudaGraphLaunch(it->second, s));
+        } else {
+            body();
+        }
+        if (dev_pass) log_T = T;
+        if (want_logits) {
+            last_rows_off = T - rows;
             CK(cudaStreamSynchronize(s));
             if (!dump_dir.empty()) dump_logits.insert(dump_logits.end(), h_logits, h_logits + (size_t) rows * c.n_vocab);
             last_row = rows - 1;
