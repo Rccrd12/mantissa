@@ -288,6 +288,14 @@ if [ -n "$ENG" ]; then
     say "tokens differ:"; echo "$g0" | cut -c1-400 >> "$S"; echo "$g1" | cut -c1-400 >> "$S"
   fi
   fi
+  # where the blocks' time goes: --profile (the GPU synchronized after each part of a layer) with --attn-blocks 0 and 1,
+  # twice each, alternated (a difference that flips between rounds is noise, not the block)
+  want blocksprof && for v in 0 1 0 1; do
+    timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 --attn-blocks $v > "$R/bp$v.txt" 2>&1
+    say "--attn-blocks $v: exit $? $(grep -E '^prompt' "$R/bp$v.txt" | cut -c1-200)"
+    timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 --attn-blocks $v --profile > "$R/bpp$v.txt" 2>&1
+    say "  profiled: $(grep -E '^profile' "$R/bpp$v.txt")"
+  done
   want profile && timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 48 --max-context 1024 --profile > "$R/profile.txt" 2>&1
   want profile && grep -E '^prompt|^profile|host to GPU|CPU lane' "$R/profile.txt" >> "$S"
   # the CPU lane: off, then with 8, 16 and 32 threads (128 tokens each)
