@@ -772,6 +772,21 @@ CJK_NOTE = ("This chat cannot display Chinese, Japanese or Korean characters, so
             "one of those languages, answer in English.")
 
 
+def writes_cjk(messages: list) -> bool:
+    """Whether a user message holds a Chinese, Japanese or Korean character: CJK_NOTE goes only to those
+    conversations.  Told it in every chat, Qwen4 with its thinking off answered about half of the Italian questions
+    entirely in English ("I must respond in English per..."): 11-13 of 24 with block_cjk, 0 of 24 without."""
+    for m in messages:
+        if m.get("role") != "user":
+            continue
+        c = m.get("content")
+        parts = [c] if isinstance(c, str) else [p.get("text") for p in c if isinstance(p, dict)] \
+            if isinstance(c, list) else []
+        if any(isinstance(t, str) and cjk_bytes(t.encode("utf-8")) for t in parts):
+            return True
+    return False
+
+
 def with_cjk_note(messages: list) -> list:
     """The messages with CJK_NOTE in the system message (one at the start when there is none): without it a model asked
     in Chinese, its thinking off, starts the answer with whatever is likeliest once the CJK tokens are banned - a stray
@@ -3983,8 +3998,8 @@ class Service:
         a note after that result (_tool_repeat); one it made again after TOOL_NUDGES such notes is blocked in this
         answer (kwargs["_blocked"] for run(), _block_suffixes); and in a conversation that repeats itself an answer
         may not end the turn short (kwargs["_blocked"]["_keep"], _keep_suffix)."""
-        if cjk:                                     # (block_cjk: the model told, so the bans don't surprise it)
-            messages = with_cjk_note(messages)
+        if cjk and writes_cjk(messages):            # (block_cjk, asked in CJK: the model told, so the bans don't
+            messages = with_cjk_note(messages)      #  surprise it; elsewhere the note made it answer in English)
         on = self.loop_guard if guard is None else guard
         blocked = loop_guard.tool_blocked(messages) if on else {}
         looping = bool(blocked) or bool(on and loop_guard.echoes(messages))

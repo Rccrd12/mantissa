@@ -3295,11 +3295,22 @@ class BlockCjk(unittest.TestCase):
     def test_the_model_is_told(self):
         """Asked in Chinese, its thinking off, at temperature 0, the model began with a stray fragment once its CJK
         tokens were banned (" Les Givral's 2025 ...") and went on from it: the system message now says it."""
-        self.run_one("none")
+        zh = {"messages": [{"role": "user", "content": "你好"}]}
+        self.run_one("none", zh)
         self.assertIn(S.CJK_NOTE, self.prompt)
-        self.run_one("none", {"messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"}]})
+        self.run_one("none", {"messages": [{"role": "system", "content": "Be brief."},
+                                           {"role": "user", "content": [{"type": "text", "text": "こんにちは"}]}]})
         self.assertIn("Be brief.\n\n" + S.CJK_NOTE, self.prompt)
-        self.run_one("none", {"block_cjk": False})
+        self.run_one("none", {**zh, "block_cjk": False})
         self.assertNotIn(S.CJK_NOTE, self.prompt)
-        self.run_one("none", info={})                    # (an engine that cannot ban them: not said either)
+        self.run_one("none", zh, info={})                # (an engine that cannot ban them: not said either)
         self.assertNotIn(S.CJK_NOTE, self.prompt)
+
+    def test_not_told_in_other_languages(self):
+        """Told it in every chat, Qwen4 with its thinking off answered half of the Italian questions in English: the
+        note goes only to a conversation whose user wrote CJK (the bans themselves stay on)."""
+        for text in ("Hi", "Come si cucina la pasta al dente?", "Ça va? Ünïcödé — “quotes” …"):
+            self.run_one("none", {"messages": [{"role": "user", "content": text}]})
+            self.assertNotIn(S.CJK_NOTE, self.prompt, text)
+        self.assertFalse(S.writes_cjk([{"role": "assistant", "content": "你好"}, {"role": "user", "content": "ciao"}]))
+        self.assertTrue(S.writes_cjk([{"role": "user", "content": "ciao"}, {"role": "user", "content": "안녕"}]))

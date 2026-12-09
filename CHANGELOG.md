@@ -118,6 +118,13 @@ requests and the settings shared with other apps left the setting out. The page 
 model has loaded, and keeps the setting in requests meanwhile; the answer that loads the model gets the bans and the
 note that tells the model about them, as the others.
 
+**Italian (and every other language) no longer answered in English with the CJK block on.** With "Block Chinese,
+Japanese and Korean characters" on, the model was also told "if the user writes in one of those languages, answer in
+English" in every chat. With its thinking off Qwen4 applied it to other languages as well: on the 8 GB laptop, 8
+Italian questions x 3 seeds, 11-13 of 24 answers came entirely in English ("I must respond in English per..."), 0 of
+24 with the block off. The note now goes only to a conversation whose user wrote Chinese, Japanese or Korean; the
+bans themselves stay on everywhere.
+
 **Fixes that Project Maya made after the separation, in code Mantissa still shares with it** (each checked in
 Mantissa's own code first):
 - **Inkling 2 with tools: a tool's result reaches the model with the tool's name again.** The OpenAI and Anthropic
