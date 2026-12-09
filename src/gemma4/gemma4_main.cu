@@ -2159,7 +2159,7 @@ int main(int argc, char** argv) {
             int t;
             const bool pens = pen_n != 0 && (pen_rep != 1.0f || pen_freq != 0.0f || pen_pres != 0.0f);
             if (temp <= 0.0f && !pens) {
-                t = e.argmax();
+                t = e.argmax_row(row);   // (with the drafter the pass has a row per guess: the one this pick reads)
             } else {
                 std::copy(raw, raw + e.c.n_vocab, lg.begin());
                 if (pens) {
