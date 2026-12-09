@@ -14,7 +14,7 @@ mkdir -p "$OUT"
 S=$OUT/summary.md
 trap 'echo "===== summary.md ====="; cat "$S"' EXIT
 say() { echo "$@" | tee -a "$S"; }
-PARTS=${PARTS:-all}
+PARTS=${PARTS:-parity}   # (this commit: the bigger parity run only)
 want() { [[ ",$PARTS," == *",all,"* || ",$PARTS," == *",$1,"* ]]; }
 export PATH=/usr/local/cuda/bin:$PATH
 say "parts: $PARTS"
@@ -100,7 +100,7 @@ EOF
   SARGS="--pack $SM/pack --native $SM/trunk40.gguf --native-dense-gguf $SM/trunk40.gguf --ple-gguf $SHARD2 \
 --expert-profile $SM/profile.bin --expert-cache auto --vram-reserve-mib 512 --kv int8 --max-context 65536"
   if want parity; then
-    say ""; say "## Parity: fused / MMQ / FP16 prompt experts (teacher-forced, every 32nd position of 4,500 tokens)"; say ""
+    say ""; say "## Parity: fused / MMQ / FP16 prompt experts (teacher-forced, every 8th position of 4,500 tokens)"; say ""
     "$MPY" "$REPO_DIR/.github/fused_parity.py" "$MB" "$MCFG" "$OUT/parity" > "$OUT/parity.txt" 2>&1
     say "exit $?"; cat "$OUT/parity.txt" >> "$S"
     grep -h "experts by layer\|equal cut\|direct groups" "$OUT"/parity/*.log 2>/dev/null | sort -u | head -5 | cut -c1-400 | sed 's/^/    /' >> "$S"

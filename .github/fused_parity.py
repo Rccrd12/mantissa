@@ -1,4 +1,4 @@
-"""The fused prompt experts against MMQ and the FP16 path: teacher-forced logits every 32nd position of a 4,500-token
+"""The fused prompt experts against MMQ and the FP16 path: teacher-forced logits every 8th position (PARITY_STRIDE) of a 4,500-token
 prompt (chunk 4096 and the old cut, so the first chunk streams and its covered layers take the fused kernels), the KL
 of each to the FP16 path's distribution and how often their top-1 agrees.
 
@@ -28,7 +28,7 @@ def main():
             i = cmd.index(flag)
             del cmd[i:i + 2]
     cmd += ["--spec", "2", "--kv", "int8", "--prefill", "4096", "--tokens-file", str(f), "--max-new", "1", "--greedy",
-            "--logits-stride", "32"]
+            "--logits-stride", os.environ.get("PARITY_STRIDE", "8")]
     if "--mtp" in cmd:
         cmd += ["--mtp-max-t", "1"]
     arms = {"fp16": {"MANTISSA_PREFILL_MMQ": "0"}, "mmq": {"MANTISSA_PF_FUSED": "0"}, "fused": {}}
