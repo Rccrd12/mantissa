@@ -9,6 +9,17 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.1 (not released yet)
 
+**Gemma 4 26B-A4B, a third model beside Qwen4-35B-A3B and Inkling 2 Mini.** Its engine is `mantissa-gemma4`, which
+builds each layer from the model's blocks (the ModelSpec), and Mantissa for Windows ships it. The setup offers it as a
+third choice, in the terminal and on the window's card (`--model gemma-4-26b-a4b`), from the RTX 20 on: unsloth's
+`gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf`, found on the PC or downloaded after asking, used in place, its tokenizer written
+from it; contexts from 8K to 256K, 32K recommended. The server speaks its chat format: thinking on or off, tool calls
+streamed as they are written, the thinking budget. Pictures with `--gemma4-vision`: while one is encoded, the engine
+lends the encoder part of its expert cache's VRAM and takes it back after. Its experts in Q5_K, Q6_K, IQ4_NL, IQ4_XS
+and Q3_K are computed on the CPU by integer kernels instead of being turned into floats first (UD-Q5_K_XL and UD-Q6_K
+were its slowest quants). The Models page lists it with its own settings (`--cache-gb`, `--chunk`, `--cpu-threads`)
+and Google's sampling. Not measured yet on the 8 GB laptop.
+
 **Qwen4-35B-A3B from anyone's files.** Besides unsloth's and ISTA-DASLab's quants, the setup now takes a fine-tune's
 or anyone's own GGUF of Qwen4-35B-A3B: `--qwen-repo ORG/NAME` (any Hugging Face repository, `--qwen-quant` one of its
 quants) or `--qwen-gguf FILE` (a file on this PC), and "A file of anyone else's" in the terminal's menu. Its header is
@@ -131,6 +142,25 @@ reference as the FP32 ones (`qsa_prompt_attn_parity`); in the model, an FP32-lev
 the teacher-forced logits by a KL of ~0.01-0.02 whichever kernel changes. `MANTISSA_PROMPT_ATTN_FP4=0`,
 `MANTISSA_PROMPT_ATTN_Q4=0` and `MANTISSA_PROMPT_ATTN_IMMA=0` keep the kernels of before.
 
+**Qwen4-35B-A3B on a PC with 16 GB of RAM: 2-3 times faster.** With GSQ-RCO IQ3_XXS's 11.3 GiB of experts, only part
+of them fits in a 16 GB PC's RAM, and the rest was read from the SSD. The RAM tier is now a cache that follows the
+routing: an expert neither VRAM nor RAM holds is read into the slot of its layer's least recently routed RAM expert,
+and the RAM tier takes back what the VRAM tier evicts, so the two don't hold the same expert (`MANTISSA_RAM_LRU=0`,
+`MANTISSA_HANDOVER=0` turn them off). The PCIe share is on from the first window when the RAM tier is partial, instead
+of after about 128 windows (`MANTISSA_PCIE_START_ON=0`). On Windows those reads go around the page cache
+(FILE_FLAG_NO_BUFFERING, 16 stagers) and the mapping's pages are trimmed after a copy. Measured on the 8 GB laptop
+(RTX 5070 Laptop, GSQ-RCO IQ3_XXS, DFlash 2, the experts' RAM capped as on a 16 GB PC), decode tok/s:
+
+| Experts in RAM | conversation (greedy) | structured output |
+|---|---:|---:|
+| 4 GiB, before | 15-18 | 20 |
+| 4 GiB | 33-38 | 71 |
+| 6 GiB | 51-52 | 88-94 |
+| 8 GiB | 61 | 129 |
+
+Not measured on a real 16 GB PC yet. With 32 GB nothing changes: every expert is already in RAM.
+[qwen4-35b-a3b.md](docs/models/qwen4-35b-a3b.md).
+
 **Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
 windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
 
@@ -214,9 +244,29 @@ rule written in the engine; now the file's own tensors say it layer by layer (`a
 with its full-attention layers elsewhere runs them where they are. Qwen3.8 and Qwen4 have them every 4th layer, and
 run the same layers as before. `tests/core/layer_kinds_test.cpp` (no GPU) checks both.
 
+**A quieter, more finished look, the same layout and colours.** Buttons, titles and labels are a weight lighter (no
+more extra-bold), and the keycaps are flat. The open page in the sidebar and in Settings is a fill with a coral icon,
+without the coral notch at its left; the running model on the Models page is a fainter wash, without its notch. The
+message box no longer glows coral when you type in it: its edge lightens. The ideas of a new chat have grey icons that
+turn coral on hover, and New chat and Settings show their shortcuts on hover only (Search keeps Ctrl K). Your message
+is a plain rounded bubble. The answer being written ends in a thin blinking caret instead of a pulsing block, and
+Turbo's flame no longer flickers or glows. Menus, dialogs, toasts and switches open on a smoother curve, and rows and
+buttons fade their hover in.
+
+**The Models page opens one model at a time.** A click on a model's line opens it (its quants, and for the running one
+its live figures) and closes the one open before; a click on it again closes it. The page opens on the running model.
+Every model, not only the running one, has its actions when open (Engine settings, Details, Storage, Delete; Monitor and
+Unload for the running one). A model closed while one of its quants downloads shows the download's percentage on its
+line.
+
 **Shorter descriptions everywhere.** The app's descriptions (settings, page intros, notes, tooltips, toasts and
 warnings) are one plain sentence now: what a setting does, not how it works inside; the technical detail moved to the
 tooltips. Nothing else changed: the same settings, the same look. The rules for new text are in `CLAUDE.md`.
+
+**The automatic PCIe share is taken on the CPU's best period, not a slow one.** It was taken after any two periods
+in a row where the CPU's expert rows ran under 1.15x the link: on the laptop with UD-IQ4_XS and the RAM full, Windows
+paging the experts, the CPU read them at 13.6-29.7 GB/s instead of 45, the share went to 0.55 and never came back.
+Now it is taken only when the CPU's best period is under 1.15x the link; turning it off is unchanged.
 
 **Settings › Chat defaults shows "Block Chinese, Japanese and Korean characters" again in Mantissa for Windows.** The
 app opens with no model loaded, and the engine says it applies token bans only when it starts: the page read the
@@ -339,21 +389,6 @@ Inkling without the question, an RTX 20 gets Qwen4. `--model inkling-2-mini` set
 **A new logo.** A 1, its decimal point and the digits after it, lower and fainter as they go: a number's mantissa.
 It is the app's icon (the taskbar, the Start menu, the installer, the splash) and the tab's and home screen's, and it
 heads the sidebar and the sign-in page. Its source is `assets/mantissa-logo.svg`.
-
-**A quieter, more finished look, the same layout and colours.** Buttons, titles and labels are a weight lighter (no
-more extra-bold), and the keycaps are flat. The open page in the sidebar and in Settings is a fill with a coral icon,
-without the coral notch at its left; the running model on the Models page is a fainter wash, without its notch. The
-message box no longer glows coral when you type in it: its edge lightens. The ideas of a new chat have grey icons that
-turn coral on hover, and New chat and Settings show their shortcuts on hover only (Search keeps Ctrl K). Your message
-is a plain rounded bubble. The answer being written ends in a thin blinking caret instead of a pulsing block, and
-Turbo's flame no longer flickers or glows. Menus, dialogs, toasts and switches open on a smoother curve, and rows and
-buttons fade their hover in.
-
-**The Models page opens one model at a time.** A click on a model's line opens it (its quants, and for the running one
-its live figures) and closes the one open before; a click on it again closes it. The page opens on the running model.
-Every model, not only the running one, has its actions when open (Engine settings, Details, Storage, Delete; Monitor and
-Unload for the running one). A model closed while one of its quants downloads shows the download's percentage on its
-line.
 
 **The thinking box keeps one height while the model thinks.** It grew and shrank with every step (from one line to
 seven and back), and the chat jumped up and down with it. Now it is as tall all along, and the reasoning scrolls
