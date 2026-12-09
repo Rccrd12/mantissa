@@ -480,6 +480,26 @@ PYEOF
   say '```'
 fi
 
+# llama.cpp's sources at origin/master (LIST: paths in its tree; a path ending in / lists that folder, grep:PATTERN:PATH
+# greps it) - the reference for a part we write ourselves
+if want llsrc; then
+  git -C "$G/llama.cpp" fetch -q origin master 2>&1 | tail -2 >> "$S"
+  say ""
+  say "### llama.cpp at $(git -C "$G/llama.cpp" rev-parse --short origin/master)"
+  for p in ${LIST:-}; do
+    say ""
+    say "#### $p"
+    say '```'
+    case "$p" in
+      grep:*) pat=$(echo "$p" | cut -d: -f2); path=$(echo "$p" | cut -d: -f3-)
+              git -C "$G/llama.cpp" grep -n -E "$pat" origin/master -- "$path" | head -200 >> "$S" 2>&1 ;;
+      */) git -C "$G/llama.cpp" ls-tree --name-only origin/master "$p" >> "$S" 2>&1 ;;
+      *) git -C "$G/llama.cpp" show "origin/master:$p" >> "$S" 2>&1 ;;
+    esac
+    say '```'
+  done
+fi
+
 # tools/hf_quant.py on the real Hugging Face (LIST: owner/repo, or owner/repo:QUANT for its manifest and header check)
 if want hfquant; then
   say ""
