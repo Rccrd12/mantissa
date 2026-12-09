@@ -23,9 +23,14 @@
 #include "strata/core/model_spec.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <mma.h>
+#if defined(G4_MMQ)
+#include "strata/prefill/moe_mmq.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -340,6 +345,144 @@ __global__ void k_mv_plain(const T* __restrict__ w, const float* __restrict__ x,
     if (lane == 0) y[row] = s;
 }
 
+// MMQ's bounds for a product over r rows at b + 2r: {0, r}
+__global__ void k_bounds(int32_t* b, int n) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r < n) { b[2 * r] = 0; b[2 * r + 1] = r; }
+}
+// x (n floats) to FP16 / BF16 (a plain weight's columns for cuBLAS)
+__global__ void k_to_f16(const float* __restrict__ x, __half* __restrict__ y, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2half(x[i]);
+}
+__global__ void k_to_bf16(const float* __restrict__ x, __nv_bfloat16* __restrict__ y, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2bfloat16(x[i]);
+}
+
+// A prompt pass's attention on tensor cores (WMMA, FP16 in, FP32 sums): a block 16 tokens of one query head, its 4
+// warps a 16-key tile each of a 64-key step.  Two passes over the keys the tokens see: the rows' max and sum of
+// exp, then O = (exp(s - max) / sum) V - so O stays in the warps' accumulators with no rescaling.  The same causal
+// and sliding-window rule as k_attn (scale 1, GQA, position p in slot p % ring); the queries and keys rounded to
+// FP16 (the cache is FP16 already).  Shared memory: Q [16][D] and a K / V tile [64][D] in FP16, the scores [16][64].
+constexpr int AQ = 16, AK = 64;
+static size_t attn_tc_smem(int D) { return (size_t) (AQ + AK) * D * 2 + (size_t) AQ * AK * 4 + (size_t) AQ * AK * 2; }
+template <int D>
+__global__ void __launch_bounds__(128) k_attn_tc(const float* __restrict__ q, const __half* __restrict__ K,
+                                                 const __half* __restrict__ V, float* __restrict__ out, int T, int Hq,
+                                                 int Hk, int rep, int pos0, int window, int ring) {
+    namespace w = nvcuda::wmma;
+    static_assert(D % 64 == 0, "D a multiple of 64");
+    constexpr int NT = D / 64;   // a warp's 16-column tiles of O
+    extern __shared__ __align__(128) unsigned char smem[];
+    __half* Qs = (__half*) smem;
+    __half* KV = Qs + AQ * D;
+    float* S = (float*) (KV + AK * D);
+    __half* P = (__half*) (S + AQ * AK);
+    __shared__ float row_m[AQ], row_l[AQ];
+    const int h = blockIdx.y, kh = h / rep, t0 = blockIdx.x * AQ, tid = threadIdx.x, warp = tid >> 5;
+    const int nq = min(AQ, T - t0);
+    for (int i = tid; i < AQ * D; i += 128) {
+        const int r = i / D, d = i - r * D;
+        Qs[i] = __float2half(r < nq ? q[((size_t) (t0 + r) * Hq + h) * D + d] : 0.0f);
+    }
+    if (tid < AQ) { row_m[tid] = -INFINITY; row_l[tid] = 0.0f; }
+    const int hi = pos0 + t0 + nq - 1, lo = window > 0 ? max(0, pos0 + t0 - window + 1) : 0;
+    // a 64-key tile (positions kb .. kb + 63, none past hi) of K or V into KV
+    auto load_tile = [&](const __half* src, int kb) {
+        constexpr int C = D / 8;   // 16-byte pieces a row
+        for (int i = tid; i < AK * C; i += 128) {
+            const int r = i / C, c = i - r * C, p = kb + r;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (p <= hi) v = ((const uint4*) (src + ((size_t) (p % ring) * Hk + kh) * D))[c];
+            ((uint4*) KV)[i] = v;
+        }
+    };
+    w::fragment<w::accumulator, 16, 16, 16, float> o[NT];
+#pragma unroll
+    for (int j = 0; j < NT; ++j) w::fill_fragment(o[j], 0.0f);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int kb = lo; kb <= hi; kb += AK) {
+            __syncthreads();
+            load_tile(K, kb);
+            __syncthreads();
+            {   // this warp's scores: the 16 tokens x keys kb + 16 warp ..
+                w::fragment<w::accumulator, 16, 16, 16, float> sc;
+                w::fill_fragment(sc, 0.0f);
+#pragma unroll 4
+                for (int d0 = 0; d0 < D; d0 += 16) {
+                    w::fragment<w::matrix_a, 16, 16, 16, __half, w::row_major> a;
+                    w::fragment<w::matrix_b, 16, 16, 16, __half, w::col_major> b;
+                    w::load_matrix_sync(a, Qs + d0, D);
+                    w::load_matrix_sync(b, KV + (size_t) warp * 16 * D + d0, D);
+                    w::mma_sync(sc, a, b, sc);
+                }
+                w::store_matrix_sync(S + warp * 16, sc, AK, w::mem_row_major);
+            }
+            __syncthreads();
+            {   // 8 threads a row, 8 keys each (a row's threads in one warp)
+                const int r = tid >> 3, c0 = (tid & 7) * 8, qp = pos0 + t0 + r;
+                const int klo = window > 0 ? qp - window + 1 : 0;
+                float v[8], mx = -INFINITY;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int kp = kb + c0 + j;
+                    const bool ok = r < nq && kp <= qp && kp >= klo;
+                    v[j] = ok ? S[r * AK + c0 + j] : -INFINITY;
+                    mx = fmaxf(mx, v[j]);
+                }
+                if (pass == 0) {
+                    const float m_old = row_m[r];
+#pragma unroll
+                    for (int o2 = 1; o2 < 8; o2 <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o2));
+                    const float m_new = fmaxf(m_old, mx);
+                    float sum = 0.0f;
+                    if (m_new > -INFINITY)
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) sum += v[j] > -INFINITY ? expf(v[j] - m_new) : 0.0f;
+#pragma unroll
+                    for (int o2 = 1; o2 < 8; o2 <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o2);
+                    if ((tid & 7) == 0) {
+                        row_l[r] = (m_old > -INFINITY ? row_l[r] * expf(m_old - m_new) : 0.0f) + sum;
+                        row_m[r] = m_new;
+                    }
+                } else {
+                    const float m = row_m[r], inv = row_l[r] > 0.0f ? 1.0f / row_l[r] : 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        P[r * AK + c0 + j] = __float2half(v[j] > -INFINITY ? expf(v[j] - m) * inv : 0.0f);
+                }
+            }
+            if (pass == 1) {
+                __syncthreads();
+                load_tile(V, kb);
+                __syncthreads();
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    const int col = (warp * NT + j) * 16;
+#pragma unroll
+                    for (int k0 = 0; k0 < AK; k0 += 16) {
+                        w::fragment<w::matrix_a, 16, 16, 16, __half, w::row_major> a;
+                        w::fragment<w::matrix_b, 16, 16, 16, __half, w::row_major> b;
+                        w::load_matrix_sync(a, P + k0, AK);
+                        w::load_matrix_sync(b, KV + (size_t) k0 * D + col, D);
+                        w::mma_sync(o[j], a, b, o[j]);
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    float* Os = (float*) KV;   // [16][D] floats: half the tile's bytes
+#pragma unroll
+    for (int j = 0; j < NT; ++j) w::store_matrix_sync(Os + (warp * NT + j) * 16, o[j], D, w::mem_row_major);
+    __syncthreads();
+    for (int i = tid; i < nq * D; i += 128) {
+        const int r = i / D, d = i - r * D;
+        out[((size_t) (t0 + r) * Hq + h) * D + d] = Os[i];
+    }
+}
+
 static unsigned nblk(int n) { return (unsigned) ((n + TB - 1) / TB); }
 
 // ---- the model -------------------------------------------------------------------------------------------------
@@ -546,6 +689,7 @@ struct Engine {
     std::list<int> lru;                                       // keys, most recent first
     std::unordered_map<int, std::pair<int, std::list<int>::iterator>> where;   // key -> (slot, lru position)
     std::vector<int> slot_key;
+    std::vector<int> free_slots;                              // empty slots, the next one to take last
     long hits = 0, misses = 0, cpu_experts = 0, admitted = 0;
     double copy_bytes = 0;
     // the CPU lane (gemma4_cpu.hpp): in a pass of at most cpu_max_t tokens, an expert not in the cache is computed by
@@ -656,11 +800,144 @@ struct Engine {
         return w;
     }
 
-    // Y = W X over ncols columns (X [ncols][n_in], Y [ncols][n_out]): native_mmvq 8 columns at a time
+    // The prompt's products (a pass of at least mm_min tokens): a quantized weight through llama.cpp's MMQ kernels
+    // (int8 tensor cores; the activations rounded to q8_1 as native_mmvq rounds them), an F32 / F16 / BF16 one through
+    // cuBLAS - rather than native_mmvq 8 columns at a time, which reads the weight again for every 8 tokens.
+    // MANTISSA_G4_MMQ=0: native_mmvq for every pass, as before.
+    bool use_mmq = false, use_blas = false;
+    int mm_min = 16;
+    cublasHandle_t blas = nullptr;
+    void* mm_half = nullptr;        // a pass's columns in FP16 / BF16 (cuBLAS)
+#if defined(G4_MMQ)
+    std::unique_ptr<strata::prefill::mmq::Context> mmq_ctx;
+    void* mq_x = nullptr;           // a pass's columns as MMQ's q8_1 blocks
+    int32_t* mq_ids = nullptr;      // the identity row map (MMQ's MoE mode writes through it), + IDS_PAD
+    int32_t* mq_bnd = nullptr;      // pairs {0, r} at 2r: a product over r rows reads bounds mq_bnd + 2r
+#endif
+    static bool mmq_type(int type) {
+#if defined(G4_MMQ)
+        return strata::prefill::mmq::supported(type) || strata::prefill::mmq::supported_extra(type);
+#else
+        (void) type;
+        return false;
+#endif
+    }
+    void mm_init(int rows, int wide) {
+        const char* env = std::getenv("MANTISSA_G4_MMQ");
+        if (env && std::atoi(env) == 0) {
+            std::fprintf(stderr, "gemma4: MANTISSA_G4_MMQ=0 - every product on native_mmvq\n");
+            return;
+        }
+        if (const char* m = std::getenv("MANTISSA_G4_MM_MIN")) mm_min = std::max(2, std::atoi(m));
+        const size_t wide_p = (size_t) (wide + 511) / 512 * 512;
+#if defined(G4_MMQ)
+        namespace mq = strata::prefill::mmq;
+        mmq_ctx = std::make_unique<mq::Context>();
+        CK(cudaMalloc(&mq_x, mq::q8_bytes(rows, (int64_t) wide_p)));
+        const int64_t nid = (int64_t) rows + mq::IDS_PAD;
+        CK(cudaMalloc(&mq_ids, (size_t) nid * 4));
+        mq::iota(mq_ids, nid, s);
+        std::vector<int32_t> bnd((size_t) 2 * (rows + 1));
+        for (int r = 0; r <= rows; ++r) { bnd[2 * r] = 0; bnd[2 * r + 1] = r; }
+        CK(cudaMalloc(&mq_bnd, bnd.size() * 4));
+        CK(cudaMemcpy(mq_bnd, bnd.data(), bnd.size() * 4, cudaMemcpyHostToDevice));
+        vram_weights += mq::q8_bytes(rows, (int64_t) wide_p) + (size_t) nid * 4 + bnd.size() * 4;
+        use_mmq = true;
+#endif
+        if (cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS && cublasSetStream(blas, s) == CUBLAS_STATUS_SUCCESS) {
+            CK(cudaMalloc(&mm_half, (size_t) rows * wide_p * 2));
+            vram_weights += (size_t) rows * wide_p * 2;
+            use_blas = true;
+        }
+        std::fprintf(stderr, "gemma4: passes of %d tokens or more: %s, %s\n", mm_min,
+                     use_mmq ? "quantized weights on MMQ" : "quantized weights on native_mmvq (no MMQ in this build)",
+                     use_blas ? "F32 / F16 / BF16 on cuBLAS" : "F32 / F16 / BF16 a column at a time");
+    }
+    // Y [ncols][n_out] = W X for a plain (F32 / F16 / BF16) W, through cuBLAS: false when it cannot
+    bool mm_plain(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols) {
+        if (!use_blas || ncols < mm_min) return false;
+        const float one = 1.0f, zero = 0.0f;
+        cublasStatus_t st;
+        if (type == 0) {
+            st = cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, ncols, n_in, &one, (const float*) p, n_in, xin, n_in,
+                             &zero, yout, n_out);
+        } else {
+            const size_t n = (size_t) ncols * n_in;
+            const cudaDataType_t dt = type == 1 ? CUDA_R_16F : CUDA_R_16BF;
+            if (type == 1) k_to_f16<<<(unsigned) ((n + TB - 1) / TB), TB, 0, s>>>(xin, (__half*) mm_half, n);
+            else k_to_bf16<<<(unsigned) ((n + TB - 1) / TB), TB, 0, s>>>(xin, (__nv_bfloat16*) mm_half, n);
+            st = cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, ncols, n_in, &one, p, dt, n_in, mm_half, dt, n_in,
+                              &zero, yout, CUDA_R_32F, n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        }
+        if (st != CUBLAS_STATUS_SUCCESS) die("cuBLAS: a product failed (" + std::to_string((int) st) + ")");
+        return true;
+    }
+    // Y [ncols][n_out] = W X for a quantized W, through MMQ: false when it cannot
+    bool mm_q(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols) {
+#if defined(G4_MMQ)
+        if (!use_mmq || ncols < mm_min || !mmq_type(type)) return false;
+        namespace mq = strata::prefill::mmq;
+        mq::quantize(xin, nullptr, mq_x, type, n_in, n_in, ncols, s);
+        mq::Product pr;
+        pr.w = p; pr.type = type; pr.w_rows = n_out; pr.w_cols = n_in;
+        pr.expert_bytes = mq::matrix_bytes(type, n_out, n_in);
+        pr.n = 1; pr.xq = mq_x; pr.bounds = mq_bnd + 2 * ncols; pr.ids = mq_ids;
+        pr.total_rows = ncols; pr.max_rows = ncols; pr.dst = yout; pr.ld_dst = n_out;
+        mmq_ctx->run(pr, s);
+        return true;
+#else
+        (void) p; (void) type; (void) n_in; (void) n_out; (void) xin; (void) yout; (void) ncols;
+        return false;
+#endif
+    }
+
+    // A pass of mm_min tokens or more: its attention on tensor cores (k_attn_tc), for heads of 64, 128, 256 or 512
+    // when the GPU has the shared memory; false: k_attn's.  MANTISSA_G4_ATTN_TC=0: k_attn for every pass.
+    int attn_tc_on = -1;
+    template <int D>
+    bool attn_tc_d(const float* qq, const Layer& l, float* out, int T, int pos0) {
+        static int ok = -1;   // (per D: the shared memory asked for once)
+        const size_t sm = attn_tc_smem(D);
+        if (ok < 0) {
+            int dev = 0, optin = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+            ok = (size_t) optin >= sm + 2 * AQ * 4 &&
+                 cudaFuncSetAttribute(k_attn_tc<D>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) == cudaSuccess;
+            if (!ok) cudaGetLastError();
+        }
+        if (!ok) return false;
+        const int Hq = c.n_head;
+        k_attn_tc<D><<<dim3((T + AQ - 1) / AQ, Hq), 128, sm, s>>>(qq, l.Kc, l.Vc, out, T, Hq, l.Hk, Hq / l.Hk, pos0,
+                                                                  l.swa ? c.window : 0, l.slots);
+        return true;
+    }
+    bool attn_tc(const float* qq, const Layer& l, float* out, int T, int pos0) {
+        if (attn_tc_on < 0) {
+            const char* env = std::getenv("MANTISSA_G4_ATTN_TC");
+            attn_tc_on = !(env && std::atoi(env) == 0);
+        }
+        if (!attn_tc_on || T < mm_min) return false;
+        switch (l.D) {
+        case 64: return attn_tc_d<64>(qq, l, out, T, pos0);
+        case 128: return attn_tc_d<128>(qq, l, out, T, pos0);
+        case 256: return attn_tc_d<256>(qq, l, out, T, pos0);
+        case 512: return attn_tc_d<512>(qq, l, out, T, pos0);
+        default: return false;
+        }
+    }
+
+    // Y = W X over ncols columns (X [ncols][n_in], Y [ncols][n_out]): a pass of mm_min tokens or more on MMQ / cuBLAS,
+    // a shorter one on native_mmvq 8 columns at a time
     void mv(const DW& w, const float* xin, float* yout, int ncols = 1) {
         mv_raw(w.p, w.type, w.n_in, w.n_out, xin, yout, ncols);
     }
     void mv_raw(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols = 1) {
+        if (ncols >= mm_min) {
+            const bool plain = type == 0 || type == 1 || type == 30;
+            if (plain ? mm_plain(p, type, n_in, n_out, xin, yout, ncols) : mm_q(p, type, n_in, n_out, xin, yout, ncols))
+                return;
+        }
         for (int c0 = 0; c0 < ncols; c0 += 8) {
             const int nc = std::min(8, ncols - c0);
             const float* xc = xin + (size_t) c0 * n_in;
@@ -928,13 +1205,11 @@ struct Engine {
         for (const Layer& l : L) kvmax = std::max(kvmax, l.Hk * l.D);
         // each as wide as what it holds (a pass of chunk rows; rl one row more, --prefetch's guess): at passes of 256,
         // 64 MB rather than 184 at the widest for all - the rest goes to the expert cache
-        const std::pair<float**, int> bufs[] = {
-            {&h, c.n_embd}, {&x, c.n_embd}, {&q, qmax}, {&kk, kvmax}, {&vv, kvmax}, {&att, qmax}, {&o, c.n_embd},
-            {&a, c.n_embd}, {&y, c.n_embd}, {&g1, c.n_ff}, {&u1, c.n_ff}, {&m1, c.n_ff}, {&mlp, c.n_embd},
-            {&rt, c.n_embd}, {&z, c.n_embd}, {&gu, 2 * c.n_ff_exp}, {&act, c.n_ff_exp}, {&eo, c.n_embd},
-            {&moe, c.n_embd}, {&f, c.n_embd}, {&zg, c.n_embd}};
+        act_qmax = qmax;
+        act_kvmax = kvmax;
+        act_wide = wide;
         size_t act_bytes = 0;
-        for (auto& [b, w] : bufs) {
+        for (auto& [b, w] : act_bufs()) {
             CK(cudaMalloc(b, (size_t) chunk * w * 4));
             act_bytes += (size_t) chunk * w * 4;
         }
@@ -942,6 +1217,7 @@ struct Engine {
         act_bytes += (size_t) (chunk + 1) * c.n_expert * 4;
         CK(cudaMalloc(&logits, (size_t) logit_rows * c.n_vocab * 4));
         CK(cudaMalloc(&q8, k::native_q8_1_bytes(((wide + 255) / 256) * 256, 8)));
+        mm_init(chunk, wide);
         if (attn_blocks) {
             size_t sb = 0;
             for (int li = 0; li < c.n_layers; ++li)
@@ -953,10 +1229,12 @@ struct Engine {
         CK(cudaMalloc(&d_rows, (size_t) chunk * c.n_used * 4));
         CK(cudaMalloc(&d_wts, (size_t) chunk * c.n_used * 4));
         CK(cudaHostAlloc(&h_logits, (size_t) logit_rows * c.n_vocab * 4, 0));
-        CK(cudaHostAlloc(&h_rl, (size_t) (chunk + 1) * c.n_expert * 4, 0));   // (+1: --prefetch's guess)
-        CK(cudaHostAlloc(&h_embd, (size_t) chunk * c.n_embd * 4, 0));
-        CK(cudaHostAlloc(&h_rows, (size_t) chunk * c.n_used * 4, 0));
-        CK(cudaHostAlloc(&h_wts, (size_t) chunk * c.n_used * 4, 0));
+        // (the host's side of a pass: as many rows as the biggest prompt pass may take)
+        const int hrows = std::max(chunk, pchunk < 0 ? kBigMax : pchunk);
+        CK(cudaHostAlloc(&h_rl, (size_t) (hrows + 1) * c.n_expert * 4, 0));   // (+1: --prefetch's guess)
+        CK(cudaHostAlloc(&h_embd, (size_t) hrows * c.n_embd * 4, 0));
+        CK(cudaHostAlloc(&h_rows, (size_t) hrows * c.n_used * 4, 0));
+        CK(cudaHostAlloc(&h_wts, (size_t) hrows * c.n_used * 4, 0));
         vram_weights += act_bytes + (size_t) logit_rows * c.n_vocab * 4;
 
         // the expert cache: what VRAM is left, less a margin
@@ -972,6 +1250,7 @@ struct Engine {
         if (n_slots > 0) {
             CK(cudaMalloc(&cache, (size_t) n_slots * slot_bytes));
             slot_key.assign(n_slots, -1);
+            for (int sl = n_slots - 1; sl >= 0; --sl) free_slots.push_back(sl);
             slot_ev.resize(n_slots);
             for (auto& ev : slot_ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
             slot_pending.assign(n_slots, 0);
@@ -990,6 +1269,7 @@ struct Engine {
             CK(cudaHostAlloc(&h_moe, (size_t) cpu_max_t * c.n_embd * 4, 0));
             CK(cudaMalloc(&d_moe_cpu, (size_t) cpu_max_t * c.n_embd * 4));
         }
+        big_plan(hrows);
         std::fprintf(stderr, "gemma4: CPU lane %s\n", pool ? ("on, " + std::to_string(pool->size()) + " threads, passes of up to " +
                                                              std::to_string(cpu_max_t) + " tokens").c_str()
                                                        : "off");
@@ -1038,6 +1318,153 @@ struct Engine {
         }
     }
 
+    // ---- prompt passes bigger than `chunk` -----------------------------------------------------------------------
+    // A prompt is read in passes of up to pchunk tokens (--prompt-chunk), not `chunk`'s: a pass copies a layer's experts
+    // to the GPU once for all its tokens, and one of 256 tokens already uses nearly all of them - so a prompt read 256
+    // tokens at a time copied every expert of the model again for every 256 tokens.  The big pass's buffers live in the
+    // expert cache's last n_borrow slots, lent for the pass (its copies go through the cache and evict its experts
+    // anyway); a sliding layer's attention goes `chunk` tokens at a time (its KV ring holds window + chunk positions);
+    // while a layer's experts run, the next layer's are copied (big_prefetch).  The engine's own attention only
+    // (Gemma 4; --attn-blocks and MLA keep passes of `chunk`), not with --dump.
+    static constexpr int kBigMax = 4096;
+    int pchunk = -1;          // --prompt-chunk: -1 the largest that leaves the cache two layers of experts (at most
+                              // kBigMax); 0 off
+    int n_borrow = 0;         // the slots a big pass borrows
+    bool big = false;         // a big pass is running
+    bool big_prefetch = true; // MANTISSA_G4_BIG_PREFETCH=0: off
+    int act_qmax = 0, act_kvmax = 0, act_wide = 0;
+    std::vector<std::pair<float**, int>> act_bufs() {
+        // each as wide as what it holds (a pass of chunk rows; rl one row more, --prefetch's guess): at passes of 256,
+        // 64 MB rather than 184 at the widest for all - the rest goes to the expert cache
+        return {{&h, c.n_embd}, {&x, c.n_embd}, {&q, act_qmax}, {&kk, act_kvmax}, {&vv, act_kvmax}, {&att, act_qmax},
+                {&o, c.n_embd}, {&a, c.n_embd}, {&y, c.n_embd}, {&g1, c.n_ff}, {&u1, c.n_ff}, {&m1, c.n_ff},
+                {&mlp, c.n_embd}, {&rt, c.n_embd}, {&z, c.n_embd}, {&gu, 2 * c.n_ff_exp}, {&act, c.n_ff_exp},
+                {&eo, c.n_embd}, {&moe, c.n_embd}, {&f, c.n_embd}, {&zg, c.n_embd}};
+    }
+    // a pass's buffers for R rows carved from base (nullptr: only the bytes counted); -> the bytes
+    size_t big_layout(int R, uint8_t* base) {
+        size_t off = 0;
+        auto take = [&](size_t b) -> void* {
+            off = (off + 255) / 256 * 256;
+            void* p = base ? base + off : nullptr;
+            off += b;
+            return p;
+        };
+        for (auto& [b, w] : act_bufs()) {
+            void* p = take((size_t) R * w * 4);
+            if (base) *b = (float*) p;
+        }
+        void* p = take((size_t) (R + 1) * c.n_expert * 4);
+        if (base) rl = (float*) p;
+        p = take((size_t) R * c.n_used * 4);
+        if (base) d_rows = (int*) p;
+        p = take((size_t) R * c.n_used * 4);
+        if (base) d_wts = (float*) p;
+        const size_t wide_p = (size_t) (act_wide + 511) / 512 * 512;
+#if defined(G4_MMQ)
+        if (use_mmq) {
+            namespace mq = strata::prefill::mmq;
+            p = take(mq::q8_bytes(R, (int64_t) wide_p));
+            if (base) mq_x = p;
+            p = take((size_t) (R + mq::IDS_PAD) * 4);
+            if (base) mq_ids = (int32_t*) p;
+            p = take((size_t) 2 * (R + 1) * 4);
+            if (base) mq_bnd = (int32_t*) p;
+        }
+#endif
+        if (use_blas) {
+            p = take((size_t) R * wide_p * 2);
+            if (base) mm_half = p;
+        }
+        return off;
+    }
+    // the largest pass (of kBigMax, 3072, 2048 ... above chunk) whose buffers leave the cache 2 layers of experts and 16
+    void big_plan(int hrows) {
+        bool can = pchunk != 0 && n_slots > 0 && overlap && !attn_blocks && dump_dir.empty();
+        for (const Layer& l : L) can &= !l.mla;
+        if (const char* env = std::getenv("MANTISSA_G4_BIG_PREFETCH")) big_prefetch = std::atoi(env) != 0;
+        const int want = std::min(hrows, pchunk < 0 ? kBigMax : pchunk);
+        pchunk = 0;
+        if (can)
+            for (int R : {want, 3072, 2048, 1536, 1024, 768, 512}) {
+                if (R > want || R <= chunk) continue;
+                const int nb = (int) ((big_layout(R, nullptr) + slot_bytes - 1) / slot_bytes);
+                if (n_slots - nb >= 2 * c.n_expert + 16) {
+                    pchunk = R;
+                    n_borrow = nb;
+                    break;
+                }
+            }
+        if (pchunk > 0)
+            std::fprintf(stderr, "gemma4: prompt passes of up to %d tokens, their buffers in %d of the cache's slots while "
+                                 "they run%s\n", pchunk, n_borrow, big_prefetch ? "; the next layer's experts copied ahead" : "");
+        else
+            std::fprintf(stderr, "gemma4: prompt passes of %d tokens\n", chunk);
+    }
+    // the passes this engine reads a prompt in: pchunk tokens, or chunk's
+    int pass_tokens(bool all_logits) const { return pchunk > 0 && !all_logits && dump_dir.empty() ? pchunk : chunk; }
+    std::vector<void*> big_saved;
+    float *big_h_small = nullptr, *big_x_small = nullptr;
+    std::vector<void**> big_ptrs() {
+        std::vector<void**> v;
+        for (auto& [b, w] : act_bufs()) v.push_back((void**) b);
+        v.push_back((void**) &rl);
+        v.push_back((void**) &d_rows);
+        v.push_back((void**) &d_wts);
+#if defined(G4_MMQ)
+        v.push_back(&mq_x);
+        v.push_back((void**) &mq_ids);
+        v.push_back((void**) &mq_bnd);
+#endif
+        v.push_back(&mm_half);
+        return v;
+    }
+    void big_begin(int T) {
+        // the slots lent: their experts out of the cache, any copy into them landed
+        CK(cudaStreamSynchronize(cs));
+        const int first = n_slots - n_borrow;
+        for (int sl = first; sl < n_slots; ++sl) {
+            const int key = slot_key[sl];
+            if (key >= 0) {
+                auto it = where.find(key);
+                if (it != where.end() && it->second.first == sl) {
+                    lru.erase(it->second.second);
+                    where.erase(it);
+                }
+                slot_key[sl] = -1;
+            }
+            slot_pending[sl] = 0;
+        }
+        free_slots.erase(std::remove_if(free_slots.begin(), free_slots.end(), [&](int sl) { return sl >= first; }),
+                         free_slots.end());
+        big_saved.clear();
+        for (void** p : big_ptrs()) big_saved.push_back(*p);
+        big_h_small = h;
+        big_x_small = x;
+        big_layout(pchunk, cache + (size_t) first * slot_bytes);
+#if defined(G4_MMQ)
+        if (use_mmq) {
+            strata::prefill::mmq::iota(mq_ids, (int64_t) T + strata::prefill::mmq::IDS_PAD, s);
+            k_bounds<<<nblk(T + 1), TB, 0, s>>>(mq_bnd, T + 1);
+        }
+#endif
+        big = true;
+    }
+    // the pass's last row (its hidden state, after the final norm) back where keep_hidden reads it, the buffers back
+    void big_end(int T, bool logits_done) {
+        if (logits_done) {
+            CK(cudaMemcpyAsync(big_x_small, x, (size_t) c.n_embd * 4, cudaMemcpyDeviceToDevice, s));
+            CK(cudaMemcpyAsync(big_h_small, h + (size_t) (T - 1) * c.n_embd, (size_t) c.n_embd * 4,
+                               cudaMemcpyDeviceToDevice, s));
+            last_rows_off = 0;
+        }
+        const std::vector<void**> ps = big_ptrs();
+        for (size_t i = 0; i < ps.size(); ++i) *ps[i] = big_saved[i];
+        // (the slots back, empty: a copy into one waits for this pass's kernels, as any admission does)
+        for (int sl = n_slots - 1; sl >= n_slots - n_borrow; --sl) free_slots.push_back(sl);
+        big = false;
+    }
+
     // the cache slot holding expert key, touched as the most recent, or -1
     int lookup(int key) {
         if (!touched.empty()) touched[key] = epoch;
@@ -1052,13 +1479,14 @@ struct Engine {
     int take_slot(int key) {
         int slot;
         if (!touched.empty()) touched[key] = epoch;
-        if ((int) where.size() < n_slots) {
-            slot = (int) where.size();
+        if (!free_slots.empty()) {
+            slot = free_slots.back();
+            free_slots.pop_back();
         } else if (lfu && !score.empty()) {
             int best = -1;
             for (int sl = 0; sl < n_slots; ++sl) {
                 const int k2 = slot_key[sl];
-                if (touched[k2] == epoch) continue;
+                if (k2 < 0 || touched[k2] == epoch) continue;   // (k2 < 0: a slot a prompt pass has borrowed)
                 if (best < 0 || score[k2] < score[slot_key[best]]) best = sl;
             }
             if (best < 0) best = where[lru.back()].first;   // (every slot this layer's: the oldest)
@@ -1255,9 +1683,12 @@ struct Engine {
     // token - of every token when all_logits (T at most logit_rows) - left in h_logits.
     void forward(const int* toks, int T, int pos0, bool want_logits, bool all_logits = false) {
         if (lfu) next_pass();
-        if (T < 1 || T > chunk) die("a pass of " + std::to_string(T) + " tokens");
+        const bool big_pass = T > chunk;
+        if (T < 1 || T > (pchunk > 0 && !all_logits ? std::max(chunk, pchunk) : chunk))
+            die("a pass of " + std::to_string(T) + " tokens");
         if (pos0 + T > max_ctx) die("past --max-context");
         if (all_logits && T > logit_rows) die("all logits of more than logit_rows tokens");
+        if (big_pass) big_begin(T);
         const int E = c.n_embd;
         if (profile) {
             CK(cudaStreamSynchronize(s));
@@ -1316,11 +1747,20 @@ struct Engine {
                 const float* fac = l.swa ? nullptr : rope_freqs;
                 k_rope<<<dim3(Hq, T), 128, 0, s>>>(q, Hq, D, n_rot, pos0, base, fac);
                 k_rope<<<dim3(Hk, T), 128, 0, s>>>(kk, Hk, D, n_rot, pos0, base, fac);
-                k_store<<<dim3(nblk(Hk * D), T), TB, 0, s>>>(kk, l.Kc, Hk * D, pos0, l.slots);
-                k_store<<<dim3(nblk(Hk * D), T), TB, 0, s>>>(vv, l.Vc, Hk * D, pos0, l.slots);
-                k_attn<<<dim3(Hq, T), TB, (size_t) (TB / 32) * D * 4, s>>>(q, l.Kc, l.Vc, att, Hq, Hk, D, Hq / Hk, pos0,
-                                                                           l.swa ? c.window : 0, l.slots, 0x7fffffff,
-                                                                           span_lo, span_hi);
+                // (a sliding layer's ring holds window + chunk positions: a bigger pass stores and attends chunk
+                // tokens at a time)
+                const int sub = l.swa && l.slots < max_ctx ? l.slots - c.window : T;
+                for (int t0 = 0; t0 < T; t0 += sub) {
+                    const int n = std::min(sub, T - t0);
+                    const float* qt = q + (size_t) t0 * Hq * D;
+                    float* at = att + (size_t) t0 * Hq * D;
+                    k_store<<<dim3(nblk(Hk * D), n), TB, 0, s>>>(kk + (size_t) t0 * Hk * D, l.Kc, Hk * D, pos0 + t0, l.slots);
+                    k_store<<<dim3(nblk(Hk * D), n), TB, 0, s>>>(vv + (size_t) t0 * Hk * D, l.Vc, Hk * D, pos0 + t0, l.slots);
+                    if (!(span_lo < 0 && attn_tc(qt, l, at, n, pos0 + t0)))
+                        k_attn<<<dim3(Hq, n), TB, (size_t) (TB / 32) * D * 4, s>>>(qt, l.Kc, l.Vc, at, Hq, Hk, D, Hq / Hk,
+                                                                                   pos0 + t0, l.swa ? c.window : 0,
+                                                                                   l.slots, 0x7fffffff, span_lo, span_hi);
+                }
                 mv(l.o, att, o, T);
             }
             if (c.gemma) {
@@ -1382,7 +1822,9 @@ struct Engine {
                         sg[e] = 1.0 / (1.0 + std::exp(-(double) r[e]));
                         key[e] = sg[e] + (l.exp_bias.empty() ? 0.0 : (double) l.exp_bias[e]);
                     }
-                    std::stable_sort(idx.begin(), idx.end(), [&](int i, int j) { return key[i] > key[j]; });
+                    // (the top n_used as a stable sort would order them: ties by index)
+                    std::partial_sort(idx.begin(), idx.begin() + c.n_used, idx.end(),
+                                      [&](int i, int j) { return key[i] > key[j] || (key[i] == key[j] && i < j); });
                     double sum = 0;
                     for (int j = 0; j < c.n_used; ++j) sum += sg[idx[j]];
                     if (!c.norm_topk || sum <= 0) sum = 1.0;
@@ -1392,7 +1834,8 @@ struct Engine {
                         for (int j = 0; j < c.n_used; ++j) trace_buf[((size_t) li * T + t) * c.n_used + j] = (uint8_t) idx[j];
                     continue;
                 }
-                std::stable_sort(idx.begin(), idx.end(), [&](int i, int j) { return r[i] > r[j]; });
+                std::partial_sort(idx.begin(), idx.begin() + c.n_used, idx.end(),
+                                  [&](int i, int j) { return r[i] > r[j] || (r[i] == r[j] && i < j); });
                 // (softmax over all, renormalized over the picks: the full softmax's denominator cancels)
                 double sum = 0, pr[64];
                 for (int j = 0; j < c.n_used; ++j) sum += (pr[j] = std::exp((double) r[idx[j]] - (double) r[idx[0]]));
@@ -1453,6 +1896,18 @@ struct Engine {
                     }
                 }
                 order.insert(order.end(), miss.begin(), miss.end());
+                if (big && big_prefetch && li + 1 < c.n_layers && !L[li + 1].dense) {
+                    // a big pass uses nearly every expert of a layer: the next layer's, all of them, copied behind
+                    // this layer's (this layer's are touched now, so none of these copies takes their slots)
+                    CK(cudaEventRecord(ev_now, s));
+                    for (int e = 0; e < c.n_expert; ++e) {
+                        const int key = (li + 1) * c.n_expert + e;
+                        if (where.count(key)) { if (!touched.empty()) touched[key] = epoch; continue; }
+                        admit(li + 1, e, ev_now);
+                        --admitted;
+                        ++pf_copied;
+                    }
+                }
                 if (guess) {
                     // the next layer's likeliest experts, behind this layer's copies
                     const float* r = h_rl + c.n_expert;
@@ -1535,6 +1990,7 @@ struct Engine {
             last_row = rows - 1;
         }
         mark(5);
+        if (big_pass) big_end(T, want_logits);
         CK(cudaGetLastError());
     }
 
@@ -1761,7 +2217,7 @@ static std::vector<int> parse_ids(const std::string& s0) {
 
 int main(int argc, char** argv) {
     std::string model, tokens, dump, trace;
-    int gen = 0, max_ctx = 4096, chunk = 256, cpu_threads = -1, cpu_max_t = 4, admit_n = 2;
+    int gen = 0, max_ctx = 4096, chunk = 256, cpu_threads = -1, cpu_max_t = 4, admit_n = 2, prompt_chunk = -1;
     bool overlap = true, attn_blocks = false, any_arch = false;
     std::string policy = "lfu";
     double lfu_decay = 0.98;
@@ -1792,6 +2248,7 @@ int main(int argc, char** argv) {
         else if (a == "--vision") vision = true;
         else if (a == "--profile") profile = true;
         else if (a == "--chunk") chunk = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--prompt-chunk") prompt_chunk = std::max(-1, std::atoi(next().c_str()));
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
         else if (a == "--cpu-max-tokens") cpu_max_t = std::max(1, std::atoi(next().c_str()));
         else if (a == "--admit") admit_n = std::max(0, std::atoi(next().c_str()));
@@ -1810,6 +2267,7 @@ int main(int argc, char** argv) {
         else if (a == "--help" || a == "-h") {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
                       "                [--cache-gb G] [--max-context N] [--chunk 256] [--eos a,b] [--profile]\n"
+                      "                [--prompt-chunk N (a prompt's passes without pictures; -1 the largest that fits, 0 chunk's)]\n"
                       "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2] [--arch-untested]\n"
                       "                [--mtp ASSISTANT.gguf [--mtp-k 2] [--mtp-min-p 0.6]]\n"
                       "                [--attn-blocks 1 (the attention through the shared GQA block, src/blocks)]\n"
@@ -1822,6 +2280,7 @@ int main(int argc, char** argv) {
     e.max_ctx = max_ctx;
     e.profile = profile;
     e.chunk = chunk;
+    e.pchunk = prompt_chunk;
     e.cpu_threads = cpu_threads;
     // (a verify pass of the drafter's k guesses: k + 1 tokens, on the CPU lane as a token's pass is)
     e.cpu_max_t = mtp.empty() ? cpu_max_t : std::max(cpu_max_t, mtp_k + 1);
@@ -1867,8 +2326,9 @@ int main(int argc, char** argv) {
         }
         const double t0 = now_s();
         const bool all_logits = !dump.empty();
-        for (size_t p0 = 0; p0 < toks.size(); p0 += (size_t) chunk) {
-            const int n = (int) std::min(toks.size() - p0, (size_t) chunk);
+        const size_t pass = (size_t) e.pass_tokens(all_logits);
+        for (size_t p0 = 0; p0 < toks.size(); p0 += pass) {
+            const int n = (int) std::min(toks.size() - p0, pass);
             e.forward(toks.data() + p0, n, (int) p0, all_logits || p0 + n == toks.size(), all_logits);
         }
         const double t1 = now_s();
@@ -2135,7 +2595,8 @@ int main(int argc, char** argv) {
         bool cancelled = false;
         for (size_t p0 = from, n = 0; p0 < ids.size(); p0 += n) {
             if (stop_flag) { cancelled = true; break; }
-            n = std::min(ids.size() - p0, (size_t) chunk);
+            // (a prompt with pictures in passes of chunk: a picture's tokens all in one pass, as the server counts on)
+            n = std::min(ids.size() - p0, (size_t) (runs.empty() ? e.pass_tokens(false) : chunk));
             // a picture is a pass's last tokens, all of them in it (the text before it may share the pass)
             e.span_lo = e.span_hi = -1;
             for (const auto& [a, b] : runs) {
