@@ -57,6 +57,18 @@ elif want kernels; then
   say "- plain formats: build FAILED"; tail -20 "$OUT/plain-build.log" | sed 's/^/    /' | tee -a "$S"
 fi
 rm -f "$HOME/plain_fmt_test"
+# the attention building blocks (GQA, MLA; src/blocks) against their CPU reference on small synthetic layers
+if { want kernels || want blocks; } && nvcc -O3 -std=c++17 --use_fast_math -arch=sm_120 -Iinclude -Ithird_party/ggml \
+     tests/blocks/attn_blocks_test.cu src/blocks/attn_blocks.cu src/kernels/cuda/native_mmvq.cu \
+     src/kernels/cuda/iq_kernels.cu src/kernels/cuda/pdl.cu -o "$HOME/attn_blocks_test" > "$OUT/blocks-build.log" 2>&1; then
+  "$HOME/attn_blocks_test" > "$OUT/blocks.txt" 2>&1
+  say "- attention blocks GQA/MLA vs CPU: exit $? ($(tail -1 "$OUT/blocks.txt"))"
+  grep -E 'FAILED' "$OUT/blocks.txt" | head -12 | sed 's/^/    /' | tee -a "$S"
+  grep -E "pass 9|pass 5|^GQA|^MLA" "$OUT/blocks.txt" | sed 's/^/    /' >> "$S"
+elif want kernels || want blocks; then
+  say "- attention blocks: build FAILED"; tail -20 "$OUT/blocks-build.log" | sed 's/^/    /' | tee -a "$S"
+fi
+rm -f "$HOME/attn_blocks_test"
 # ModelSpec (host only): the synthetic headers' test, then each real model on the runner described
 if want kernels || want spec; then
   if g++ -O2 -std=c++17 -Iinclude tests/core/model_spec_test.cpp src/core/model_spec.cpp -o "$HOME/model_spec_test" > "$OUT/spec-build.log" 2>&1 &&

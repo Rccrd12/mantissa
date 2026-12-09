@@ -594,6 +594,19 @@ if(STRATA_ENABLE_CUDA)
     endif()
   endif()
 
+  # ---- the attention building blocks (GQA, MLA) an engine puts together from a ModelSpec ----
+  add_library(strata_blocks STATIC src/blocks/attn_blocks.cu)
+  target_include_directories(strata_blocks PUBLIC include)
+  target_link_libraries(strata_blocks PUBLIC strata_kernels)
+  set_source_files_properties(src/blocks/attn_blocks.cu PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")
+  if(STRATA_BUILD_TESTS)
+    # against a CPU reference written the plain way (MLA's with K and V decompressed per head), small synthetic layers
+    add_executable(attn_blocks_test tests/blocks/attn_blocks_test.cu)
+    target_link_libraries(attn_blocks_test PRIVATE strata_blocks ${_strata_gpu_runtime_target})
+    add_test(NAME attn_blocks_test COMMAND attn_blocks_test)
+    set_tests_properties(attn_blocks_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+  endif()
+
   add_executable(dequant_s2_parity src/kernels/dequant_s2_parity.cpp)
   # The tests are HOST C++ files that call cudaMalloc/cudaMemcpy themselves, so they need the toolkit headers
   # and cudart explicitly: enabling the CUDA language gives those to .cu sources automatically, but a .cpp
