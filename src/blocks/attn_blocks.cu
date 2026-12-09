@@ -20,7 +20,7 @@ namespace strata::blocks {
 namespace {
 
 constexpr int kMaxHead = 576;        // the widest key a block takes (MLA: 512 latent + 64 rope)
-constexpr int kAttnWarps = 4;
+constexpr int kAttnWarps = 8;      // (as the engines' own attention: with 4, Gemma 4's attention took 0.5 ms a token more)
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
