@@ -108,6 +108,8 @@ def main():
     ap.add_argument("--chunk", default="", help="--prefill for both engines (empty: each engine's own: the Mantissa config's, "
                     "the --prefill in --strata-args)")
     ap.add_argument("--mantissa-exe", default="", help="run this engine binary with the (first) Mantissa config's args")
+    ap.add_argument("--mantissa-variants", default="", help="|-separated env sets for extra arms of the first Mantissa config")
+    ap.add_argument("--mantissa-extra", default="", help="arguments added to every Mantissa run (replacing the same flags)")
     ap.add_argument("--decode-prompt", type=int, default=400)
     ap.add_argument("--decode-new", type=int, default=256)
     ap.add_argument("--cycles", type=int, default=2)
@@ -143,7 +145,20 @@ def main():
         cmd = [a.mantissa_exe or cfg["exe"]] + base_args(cfg["args"]) + ["--spec", "2"] + ([] if a.chunk else ["--prefill", own])
         if "--mtp" in cmd:
             cmd += ["--mtp-max-t", "1"]
-        arms.append((label, cmd, dict(os.environ, MANTISSA_PREFILL_TIMING="1")))
+        for x in shlex.split(a.mantissa_extra)[::2]:   # (flag value pairs: the config's own value of the flag goes)
+            if x in cmd:
+                i = cmd.index(x)
+                del cmd[i:i + 2]
+        cmd += shlex.split(a.mantissa_extra)
+        menv = dict(os.environ, MANTISSA_PREFILL_TIMING="1")
+        arms.append((label, cmd, menv))
+        if label == cfgs[0][0]:
+            for var in filter(None, a.mantissa_variants.split("|")):
+                e = dict(menv)
+                for kv in filter(None, var.split(",")):
+                    k, v = kv.split("=", 1)
+                    e[k] = v
+                arms.append((f"{label}[{var}]", cmd, e))
     if a.strata_exe:
         senv = dict(os.environ, STRATA_PREFILL_TIMING="1")
         for kv in filter(None, a.strata_env.split(",")):

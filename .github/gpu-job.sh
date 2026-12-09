@@ -5,7 +5,8 @@
 #
 # This branch: Mantissa against Strata's GGUF engine (MIT, github.com/Niko1221/Strata, the q4_lite build) on the same
 # GSQ-RCO IQ3_XXS file - prompt reading phase by phase and a plain decode - to see where Strata's speed comes from.
-# Parts (PARTS): strata (build Strata, prepare its view of the file, compare), all = strata.
+# Parts (PARTS): parity (the fused prompt experts against MMQ and FP16: teacher-forced KL), strata (the speed against
+# Strata: this branch, without the fused kernels, as before, and Strata), all = both.
 set -uo pipefail
 OUT=$1
 REPO_DIR=$(pwd)
@@ -29,7 +30,8 @@ SD=$HOME/strata-src
 SB=$HOME/strata-build-q4lite
 SM=$HOME/strata-models/gsq-iq3_xxs
 
-if want strata; then
+export REPO_DIR
+if want strata || want parity; then
   # 1. Mantissa: this branch, set up as a user's would be (the model is already in ~/mantissa-models)
   MB=$HOME/mantissa-vs
   [ -d "$MB/.git" ] || git clone -q "$(git -C "$REPO_DIR" remote get-url origin)" "$MB"
@@ -90,12 +92,21 @@ EOF
 
   SARGS="--pack $SM/pack --native $SM/trunk40.gguf --native-dense-gguf $SM/trunk40.gguf --ple-gguf $SHARD2 \
 --expert-profile $SM/profile.bin --expert-cache auto --vram-reserve-mib 512 --kv int8 --max-context 65536"
+  if want parity; then
+    say ""; say "## Parity: fused / MMQ / FP16 prompt experts (teacher-forced, every 32nd position of 4,500 tokens)"; say ""
+    "$MPY" "$REPO_DIR/.github/fused_parity.py" "$MB" "$MCFG" "$OUT/parity" > "$OUT/parity.txt" 2>&1
+    say "exit $?"; cat "$OUT/parity.txt" >> "$S"
+    grep -h "experts by layer\|equal cut\|direct groups" "$OUT"/parity/*.log 2>/dev/null | sort -u | head -5 | cut -c1-400 | sed 's/^/    /' >> "$S"
+  fi
+  if want strata; then
   say ""
-  say "## Mantissa against Strata (same file, CLI, A B A B)"
+  say "## Mantissa against Strata (same file, CLI, A B A B; chunk 4096, KV int8 for both)"
+  say "(arms: this branch; [MANTISSA_PF_FUSED=0] without the fused kernels; [..., MANTISSA_PREFILL_EQUAL=0] = as before)"
   say ""
   "$MPY" "$REPO_DIR/.github/vs_strata.py" --mantissa-config "mantissa=$MCFG" --strata-exe "$SB/strata" \
       --strata-args "$SARGS --spec 2" --strata-variants "${VARIANTS:-}" --repo "$MB" --out "$OUT/vs" \
-      --cycles 2 > "$OUT/vs.txt" 2>&1
+      --mantissa-variants "MANTISSA_PF_FUSED=0|MANTISSA_PF_FUSED=0,MANTISSA_PREFILL_EQUAL=0" --mantissa-extra "--kv int8" \
+      --chunk 4096 --lengths "${LENGTHS:-2200,5500,16384}" --cycles 2 > "$OUT/vs.txt" 2>&1
   say "exit $?"
   sed -n '/^| arm/,$p' "$OUT/vs.txt" >> "$S"
   grep -E "^  |^cycle" "$OUT/vs.txt" | head -40 | sed 's/^/    /' >> "$S"
@@ -106,4 +117,5 @@ EOF
     grep -iE "default|pcie|cache|prompt|prefill|fused|mmq|share|worker|hit|chunk|timeline|host:" "$f" | grep -v "^CMD" | cut -c1-260 | head -60 >> "$S"
     say '```'
   done
+  fi
 fi
