@@ -8,7 +8,7 @@
  "folder": "UD-Q5_K_M",
  "license": "Apache License 2.0 (Qwen/Qwen4-35B-A3B's card)",
  "about": "Q5_K experts (unsloth's dynamic mix), n-gram table IQ4_NL; 35B parameters, 8 of 256 experts a token",
- "memory_gb": 28,
+ "memory_gb": 27,
  "experts_gib": 22.3,
  "files": {
   "Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf": [

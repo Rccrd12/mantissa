@@ -417,7 +417,7 @@ class OtherQuantsTest(unittest.TestCase):
     def test_offered_from_v100_on(self):
         self.assertEqual([m["id"] for m in self.cat(ccs=(61,))], [])         # (Pascal: before the Qwen path's kernels)
         every = list(model_pull.Q.QWEN4_QUANTS)                              # (smallest first, UD-Q4_K_S among them)
-        self.assertEqual(len(every), 9)                                      # (ISTA-DASLab's GSQ-RCO, unsloth's 8)
+        self.assertEqual(len(every), 10)                                     # (ISTA-DASLab's GSQ-RCO, unsloth's 9)
         self.assertEqual(every[0], "qwen4-35b-gsq-iq3_xxs")
         self.assertEqual([by for _, _, _, by in model_pull.OTHER][:2], ["ISTA-DASLab", "unsloth"])
         self.assertIn("qwen4-35b", every)

@@ -24,8 +24,10 @@ prompts 9-15% faster and leaves 4 GB more RAM free (below). UD-IQ4_XS answers a 
 the decode fell to about 50 tok/s. On a larger GPU it recommends the largest whose experts
 leave about 13 GiB of the RAM free, less the experts the GPU caches beyond an 8 GB one's (its VRAM less ~3.3 GiB for
 the engine and the desktop's reserve), never less than UD-IQ4_XS from 32 GB of RAM, and the smallest when none fits
-(16 GB + 32 GB: UD-Q4_K_XL); `--qwen-quant` (or `--model`)
-names one without asking.
+(16 GB + 32 GB: UD-Q4_K_XL; never UD-Q5_K_M, offered for PCs with the RAM for it); `--qwen-quant` (or `--model`)
+names one without asking. Any other quant on Hugging Face: `python tools/hf_quant.py manifest REPO QUANT` writes its
+manifest (the commit, each file's bytes and sha256) and reads its header first, about a MB, to say whether an engine
+runs it (its architecture, the experts' types the GPU kernels take) before anything is downloaded.
 
 | `--qwen-quant` | Files | Download | Experts in RAM |
 | --- | --- | ---: | ---: |
@@ -38,6 +40,7 @@ names one without asking.
 | `qwen4-35b` | **UD-Q4_K_S** (measured below): IQ4_XS / Q4_K experts, Q5_K down | 34.2 GB | 18.0 GiB |
 | `qwen4-35b-q4_k_m` | UD-Q4_K_M: IQ4_XS / Q4_K / Q5_K experts, Q5_K / Q6_K down | 35.2 GB | 18.8 GiB |
 | `qwen4-35b-q4_k_xl` | UD-Q4_K_XL: Q4_K / Q5_K experts, Q5_K / Q6_K down | 36.2 GB | 19.9 GiB |
+| `qwen4-35b-q5_k_m` | UD-Q5_K_M (offered, never recommended: not measured on a PC yet): Q5_K experts, the n-gram table the Q4 quants share | 38.5 GB | ~22 GiB |
 
 **ISTA-DASLab's GSQ-RCO IQ3_XXS** (`qwen4-35b-gsq-iq3_xxs`). [Their GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) uses the
 same tensor types as unsloth's i-quants, chosen tensor by tensor: IQ1_M to IQ3_S experts, 11.3 GiB in RAM (UD-IQ4_XS:
