@@ -546,6 +546,7 @@ struct Layer {
     // experts: [n_expert] x (gate_up bytes, down bytes), in pinned host memory
     int gu_type = -1, dn_type = -1;
     size_t gu_bytes = 0, dn_bytes = 0;
+    size_t dn_off = 0;            // where down starts in a cache slot: past gate/up and its MMQ padding
     uint8_t* host_gu = nullptr;   // n_expert * gu_bytes
     uint8_t* host_dn = nullptr;
     bool pinned = false;
@@ -809,11 +810,12 @@ struct Engine {
             std::fprintf(stderr, "gemma4: %s (%s) as F16\n", name.c_str(), t->type_name());
             return w;
         }
-        const size_t bytes = strata::ggml_row_bytes(t->type, t->shape[0]) * t->shape[1];
+        const size_t bytes = strata::ggml_row_bytes(t->type, t->shape[0]) * t->shape[1], pad = mm_pad(w.type);
         void* d = nullptr;
-        CK(cudaMalloc(&d, bytes));
+        CK(cudaMalloc(&d, bytes + pad));
         CK(cudaMemcpy(d, g->tensor_data(*t), bytes, cudaMemcpyHostToDevice));
-        vram_weights += bytes;
+        if (pad) CK(cudaMemset((uint8_t*) d + bytes, 0, pad));   // (MMQ's reads past the last row: see dn_off)
+        vram_weights += bytes + pad;
         w.p = d;
         return w;
     }
@@ -833,6 +835,10 @@ struct Engine {
     int32_t* mq_ids = nullptr;      // the identity row map (MMQ's MoE mode writes through it), + IDS_PAD
     int32_t* mq_bnd = nullptr;      // pairs {0, r} at 2r: a product over r rows reads bounds mq_bnd + 2r
 #endif
+    // the zeros a quantized matrix MMQ reads is followed by (512 values of a row, as llama.cpp pads its tensors)
+    static size_t mm_pad(int type) {
+        return type == 0 || type == 1 || type == 30 ? 0 : strata::ggml_row_bytes(type, 512);
+    }
     static bool mmq_type(int type) {
 #if defined(G4_MMQ)
         return strata::prefill::mmq::supported(type) || strata::prefill::mmq::supported_extra(type);
@@ -973,10 +979,12 @@ struct Engine {
     long chk_n = 0, chk_bad = 0;
     const char* chk_what = "";
     int chk_layer = -1;
+    float chk_tol = 0.02f;          // MANTISSA_G4_CHECK_TOL
     bool check_on() {
         if (chk < 0) {
             const char* env = std::getenv("MANTISSA_G4_CHECK");
             chk = env && std::atoi(env) != 0;
+            if (const char* t = std::getenv("MANTISSA_G4_CHECK_TOL")) chk_tol = (float) std::atof(t);
             if (chk) {
                 chk_cap = (size_t) 64 << 20;   // floats
                 CK(cudaMalloc(&chk_buf, chk_cap * 4));
@@ -992,7 +1000,7 @@ struct Engine {
         CK(cudaMemcpyAsync(h3, chk_dev, 12, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
         ++chk_n;
-        const bool bad = h3[2] > 0 || h3[0] > 0.02f * h3[1];
+        const bool bad = h3[2] > 0 || h3[0] > chk_tol * h3[1];
         if (bad && chk_bad++ < 40)
             std::fprintf(stderr, "gemma4: check layer %d %s %s (%d %d %d %d): max |diff| %.4g of max %.4g, NaN %.0f\n",
                          chk_layer, kind, chk_what, a0, a1, a2, a3, h3[0], h3[1], h3[2]);
@@ -1248,7 +1256,10 @@ struct Engine {
                     l.host_dn = const_cast<uint8_t*>(g->tensor_data(*dn));
                 }
                 host_bytes += all;
-                slot_bytes = std::max(slot_bytes, l.gu_bytes + l.dn_bytes);
+                // (a slot: gate/up, zeros, down, zeros - MMQ reads a row 256 values at a time, so past a matrix whose
+                // rows are not whole 256s: the zeros make that read count nothing, as llama.cpp's padding does)
+                l.dn_off = (l.gu_bytes + mm_pad(l.gu_type) + 255) / 256 * 256;
+                slot_bytes = std::max(slot_bytes, (l.dn_off + l.dn_bytes + mm_pad(l.dn_type) + 255) / 256 * 256);
                 if (lsp.ffn.n_shared > 0) {   // (the shared experts: one SwiGLU, n_shared x n_ff_shexp wide)
                     l.shg = upload_w(p + "ffn_gate_shexp.weight");
                     l.shu = upload_w(p + "ffn_up_shexp.weight");
@@ -1315,6 +1326,7 @@ struct Engine {
         bool all_pinned = true;
         for (auto& l : L) all_pinned &= l.pinned;
         if (n_slots == 0 && !all_pinned) die("no room for an expert cache, and the experts are not in pinned memory");
+        if (n_slots == 0) mm_experts = false;   // (experts read in place over PCIe: no padding after them for MMQ)
         if (n_slots > 0) {
             CK(cudaMalloc(&cache, (size_t) n_slots * slot_bytes));
             slot_key.assign(n_slots, -1);
@@ -1352,6 +1364,11 @@ struct Engine {
                 CK(cudaMemcpyAsync(cache, L[0].host_gu, std::min(n, L[0].gu_bytes * c.n_expert), cudaMemcpyHostToDevice, s));
             CK(cudaStreamSynchronize(s));
             pcie_gbs = 4.0 * std::min(n, L[0].gu_bytes * c.n_expert) / (now_s() - t1) / 1e9;
+        }
+        // (zeros: every slot's MMQ padding, the probe's bytes gone)
+        if (n_slots > 0) {
+            CK(cudaMemsetAsync(cache, 0, (size_t) n_slots * slot_bytes, s));
+            CK(cudaStreamSynchronize(s));
         }
         std::fprintf(stderr, "gemma4: host to GPU %.1f GB/s\n", pcie_gbs);
         std::fprintf(stderr,
@@ -1530,7 +1547,9 @@ struct Engine {
         }
         const std::vector<void**> ps = big_ptrs();
         for (size_t i = 0; i < ps.size(); ++i) *ps[i] = big_saved[i];
-        // (the slots back, empty: a copy into one waits for this pass's kernels, as any admission does)
+        // (the slots back, empty and zeroed - their MMQ padding: a copy into one waits for this pass's kernels, as any
+        // admission does)
+        CK(cudaMemsetAsync(cache + (size_t) (n_slots - n_borrow) * slot_bytes, 0, (size_t) n_borrow * slot_bytes, s));
         for (int sl = n_slots - 1; sl >= n_slots - n_borrow; --sl) free_slots.push_back(sl);
         big = false;
     }
@@ -1604,11 +1623,11 @@ struct Engine {
             uint8_t* dst = cache + (size_t) slot * slot_bytes;
             // the same stream as the kernels: the slot's last reader has run before the copy lands
             CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, s));
-            CK(cudaMemcpyAsync(dst + l.gu_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
             copy_bytes += (double) (l.gu_bytes + l.dn_bytes);
         }
         gu_p = cache + (size_t) slot * slot_bytes;
-        dn_p = gu_p + l.gu_bytes;
+        dn_p = gu_p + l.dn_off;
     }
 
     // expert e of layer li into the cache on the admission stream, after everything the compute stream has been given
@@ -1618,7 +1637,7 @@ struct Engine {
         CK(cudaStreamWaitEvent(cs, after, 0));
         uint8_t* dst = cache + (size_t) slot * slot_bytes;
         CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, cs));
-        CK(cudaMemcpyAsync(dst + l.gu_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, cs));
+        CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, cs));
         CK(cudaEventRecord(slot_ev[slot], cs));
         slot_pending[slot] = 1;
         copy_bytes += (double) (l.gu_bytes + l.dn_bytes);
@@ -1663,6 +1682,7 @@ struct Engine {
         }
         if (e != cudaSuccess) { err = "the expert cache's memory is not back"; return false; }
         cache_lent = false;
+        CK(cudaMemsetAsync(cache, 0, (size_t) n_slots * slot_bytes, s));   // (the slots' MMQ padding)
         for (int sl = 0; sl < n_slots; ++sl) {
             const int key = slot_key[sl];
             if (key < 0 || !where.count(key) || where[key].first != sl) continue;
@@ -1670,7 +1690,7 @@ struct Engine {
             const int ex = key % c.n_expert;
             uint8_t* dst = cache + (size_t) sl * slot_bytes;
             CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) ex * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, s));
-            CK(cudaMemcpyAsync(dst + l.gu_bytes, l.host_dn + (size_t) ex * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) ex * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
         }
         CK(cudaStreamSynchronize(s));
         return true;
@@ -1837,7 +1857,11 @@ struct Engine {
                         k_attn<<<dim3(Hq, n), TB, (size_t) (TB / 32) * D * 4, s>>>(qr, l.Kc, l.Vc, chk_buf, Hq, Hk, D,
                                                                                    Hq / Hk, pos0 + t0,
                                                                                    l.swa ? c.window : 0, l.slots);
-                        check_cmp(at, chk_buf, nq, "attention", li, n, pos0 + t0, D);
+                        check_cmp(at, chk_buf, nq, "attention (queries in FP16 both)", li, n, pos0 + t0, D);
+                        k_attn<<<dim3(Hq, n), TB, (size_t) (TB / 32) * D * 4, s>>>(qt, l.Kc, l.Vc, chk_buf, Hq, Hk, D,
+                                                                                   Hq / Hk, pos0 + t0,
+                                                                                   l.swa ? c.window : 0, l.slots);
+                        check_cmp(at, chk_buf, nq, "attention (old kernel's FP32 queries)", li, n, pos0 + t0, D);
                     }
                     if (!tc)
                         k_attn<<<dim3(Hq, n), TB, (size_t) (TB / 32) * D * 4, s>>>(qt, l.Kc, l.Vc, at, Hq, Hk, D, Hq / Hk,
