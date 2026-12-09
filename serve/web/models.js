@@ -995,8 +995,6 @@ function RowMenu({m, why}) {
       aria-expanded=${String(open)} onClick=${() => setOpen(!open)}><${Icon} name="ellipsis" sm/></button>
     <${Menu} open=${open} onClose=${() => setOpen(false)} anchor=${btn} label=${titleOf(m)}>
       <${MenuItem} icon="sliders" label="Engine settings" disabled=${!m.ok} onClick=${run(() => openSheet(m, "engine"))}/>
-      ${m.running && MS.data && MS.data.restarts ? html`<${MenuItem} icon="sliders" label="Tune for this PC" disabled=${!!MS.restart}
-        onClick=${run(() => tuneModel(m))}/>` : null}
       <${MenuItem} icon="info" label="Details" onClick=${run(() => openSheet(m, "overview"))}/>
       <${MenuItem} icon="disk" label="Storage" onClick=${run(() => openSheet(m, "storage"))}/>
       <${MenuSep}/>
@@ -1204,6 +1202,8 @@ function ModelGroup({g, open}) {
       <div class="mdl-acts">
         ${m.running ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => showView("monitor")}><${Icon} name="activity" sm/>Monitor</button>` : null}
         ${tab("engine", "sliders", "Engine settings", !m.ok)}${tab("overview", "info", "Details")}${tab("storage", "disk", "Storage")}
+        ${m.running && MS.data.restarts ? html`<button type="button" class="btn btn--ghost btn--sm" aria-haspopup="dialog"
+          disabled=${!!r || !!busyWord()} title=${tunedLine()} onClick=${() => tuneModel(m)}><${Icon} name="gauge" sm/>Tune for this PC</button>` : null}
         ${m.running && MS.data.can_unload && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!busyWord()}
           onClick=${() => loadOrUnload(MS.data.loaded ? "unload" : "load")}><${Icon} name=${MS.data.loaded ? "stop" : "refresh"} sm/>${MS.data.loaded ? "Unload" : "Load"}</button>` : null}
         <button type="button" class="btn btn--ghost btn--sm mdl-card__del" aria-haspopup="dialog" aria-label=${`Delete ${titleOf(m)}`}
