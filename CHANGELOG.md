@@ -141,6 +141,21 @@ Inkling without the question, an RTX 20 gets Qwen4. `--model inkling-2-mini` set
 It is the app's icon (the taskbar, the Start menu, the installer, the splash) and the tab's and home screen's, and it
 heads the sidebar and the sign-in page. Its source is `assets/mantissa-logo.svg`.
 
+**A quieter, more finished look, the same layout and colours.** Buttons, titles and labels are a weight lighter (no
+more extra-bold), and the keycaps are flat. The open page in the sidebar and in Settings is a fill with a coral icon,
+without the coral notch at its left; the running model on the Models page is a fainter wash, without its notch. The
+message box no longer glows coral when you type in it: its edge lightens. The ideas of a new chat have grey icons that
+turn coral on hover, and New chat and Settings show their shortcuts on hover only (Search keeps Ctrl K). Your message
+is a plain rounded bubble. The answer being written ends in a thin blinking caret instead of a pulsing block, and
+Turbo's flame no longer flickers or glows. Menus, dialogs, toasts and switches open on a smoother curve, and rows and
+buttons fade their hover in.
+
+**The Models page opens one model at a time.** A click on a model's line opens it (its quants, and for the running one
+its live figures) and closes the one open before; a click on it again closes it. The page opens on the running model.
+Every model, not only the running one, has its actions when open (Engine settings, Details, Storage, Delete; Monitor and
+Unload for the running one). A model closed while one of its quants downloads shows the download's percentage on its
+line.
+
 **The thinking box keeps one height while the model thinks.** It grew and shrank with every step (from one line to
 seven and back), and the chat jumped up and down with it. Now it is as tall all along, and the reasoning scrolls
 inside it, following the last line; scroll up in it to read back, and it follows again once you are at the bottom.
