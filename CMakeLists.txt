@@ -837,6 +837,12 @@ if(STRATA_ENABLE_CUDA)
   target_link_libraries(ple_reader_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 
+  # The n-gram table's row types (Q4_0 / Q4_1 of llama.cpp's low quants, Q5_0, Q8_0) against ggml's formulas. CPU only.
+  add_executable(ple_types_test tests/ple_types_test.cpp)
+  target_include_directories(ple_types_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(ple_types_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME ple_types_test COMMAND ple_types_test)
+
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
   # which is correct: an engine that targets one GPU should not report a pass for having no GPU.

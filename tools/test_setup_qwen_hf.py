@@ -36,7 +36,7 @@ def fake_hf(check_ok=True, one_file=False, calls=None, problem="no GPU expert ke
     hf.commit = lambda repo, revision="main", opener=None: "c0ffee"
     hf.tree = lambda repo, sha, opener=None: [{"path": f"{q}/{n}", "size": v[0], "sha256": v[1]}
                                               for q in SIZES for n, v in files(q).items()]
-    hf.quants = lambda tree: {q: [f for f in tree if f["path"].startswith(q + "/")]
+    hf.quants = lambda tree, repo=None: {q: [f for f in tree if f["path"].startswith(q + "/")]
                               for q in sorted(SIZES, key=lambda q: sum(SIZES[q]))}
 
     def manifest(repo, quant, revision="main", opener=None, look=True):

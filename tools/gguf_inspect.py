@@ -124,7 +124,7 @@ QWEN4_EXPERT_TYPES = NATIVE_MMVQ_TYPES | {"BF16"}
 # than unsloth may store them otherwise): the n-gram table (src/kernels/ngram.cpp ple_row_bytes), the output head
 # (src/core/native_head.cpp: native_mmvq_supported) and the token embedding (src/kernels/cuda/iq_kernels.cu
 # embed_supported: the i-quants, Q3_K ... Q6_K and the plain ones)
-QWEN4_PLE_TYPES = {"IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "F16", "BF16", "F32"}
+QWEN4_PLE_TYPES = {"IQ4_NL", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "F16", "BF16", "F32"}
 QWEN4_HEAD_TYPES = NATIVE_MMVQ_TYPES
 QWEN4_EMBED_TYPES = {"IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ1_S", "IQ4_NL", "IQ3_S", "IQ2_S", "IQ4_XS", "IQ1_M", "Q2_0",
                      "Q3_K", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "MXFP4"}

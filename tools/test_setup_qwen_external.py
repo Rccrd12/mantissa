@@ -41,13 +41,13 @@ def qwen_file(ple="Q8_0", head="Q6_K", arch="qwen4exp"):
     return header(meta, t)
 
 
-def fake_hf(check: dict | None = None):
+def fake_hf(check: dict | None = None, gated=False, token=None):
     """tools/hf_quant.py as Hugging Face would answer for synthetic0x's repository: one file a quant."""
     hf = types.ModuleType("hf_quant")
     hf.commit = lambda repo, revision="main", opener=None: "beef"
     hf.tree = lambda repo, sha, opener=None: [{"path": f"Qwen4-35B-A3B-Heretic-{q}.gguf", "size": b, "sha256": q.lower() * 4}
                                               for q, b in FILES.items()]
-    hf.quants = lambda tree: {H.quant_of(f["path"]): [f] for f in tree}
+    hf.quants = lambda tree, repo=None: {H.quant_of(f["path"]): [f] for f in tree}
 
     def manifest(repo, quant, revision="main", opener=None, look=True):
         name = f"Qwen4-35B-A3B-Heretic-{quant}.gguf"
@@ -58,6 +58,8 @@ def fake_hf(check: dict | None = None):
                           **(check or {})}}
     hf.manifest = manifest
     hf.check_local = H.check_local
+    hf.gated = lambda repo, opener=None: gated
+    hf.token = lambda: token
     return hf
 
 
@@ -98,6 +100,33 @@ class Inspector(unittest.TestCase):
 
     def test_no_table(self):
         self.assertIsNone(self.report(ple=None)["ple_file"])
+
+    def test_llama_cpp_low_quants_table_reads(self):
+        # (Heretic's IQ1_M ... Q3_K_L keep the table in Q4_0: the reader decodes it since tests/ple_types_test.cpp)
+        for ple in ("Q4_0", "Q4_1"):
+            TYPE.setdefault("Q4_1", 3)
+            self.assertTrue(self.report(ple=ple)["ok"], ple)
+
+    def test_anyone_elses_names(self):
+        orca = "orcarouter/Qwen4-35B-A3B-abliterated-GGUF"
+        files = [{"path": p, "size": b, "sha256": "x"} for p, b in (
+            ("Qwen4-35B-A3B-abliterated-Mix-33G.gguf", 33), ("Qwen4-35B-A3B-abliterated-Mix-31G.gguf", 31),
+            ("imatrix-Qwen4-35B-A3B-abliterated.gguf", 1), ("mmproj-BF16.gguf", 1))]
+        self.assertEqual(list(H.quants(files, orca)), ["Mix-31G", "Mix-33G"])
+        self.assertEqual(list(H.quants(files)), [])                    # (unsloth's way: a quant's name only)
+        self.assertEqual(list(H.quants(files, Q.QWEN4_HF_REPO)), [])
+        self.assertEqual(H.loose_quant("my-model.gguf", "me/whatever"), "my-model")
+        self.assertEqual(H.loose_quant("Qwen4-35B-A3B-Heretic-IQ4_XS.gguf", HERETIC), "IQ4_XS")
+
+    def test_the_token_goes_to_hugging_face_only(self):
+        import urllib.request
+        with patch.dict("os.environ", {"HF_TOKEN": "hf_x"}), patch.object(urllib.request, "urlopen") as op:
+            for url in ("https://huggingface.co/api/models/a/b", "https://cdn-lfs.hf.co/x"):
+                req = urllib.request.Request(url)
+                H.urlopen(req)
+                self.assertEqual(req.unredirected_hdrs.get("Authorization"),
+                                 "Bearer hf_x" if "//huggingface.co/" in url else None)
+                self.assertNotIn("Authorization", req.headers)          # (never carried on to a redirect)
 
 
 class Names(unittest.TestCase):
@@ -194,6 +223,16 @@ class Setup(unittest.TestCase):
             self.assertIn(said, fail.call_args[0][0])
         self.assertEqual(self.warned, [])
         self.assertEqual([p.name for p in (self.d / "tools" / "qwen").glob("*_hf-*")], [])
+
+    def test_a_gated_repository(self):
+        with patch.dict(sys.modules, {"hf_quant": fake_hf(gated=True)}), \
+                patch.object(mantissa, "fail", side_effect=SystemExit) as fail, self.assertRaises(SystemExit):
+            mantissa.qwen_external(HERETIC, "IQ4_XS")
+        self.assertIn("is gated", fail.call_args[0][0])
+        self.assertIn("HF_TOKEN", fail.call_args[0][1])
+        with patch.dict(sys.modules, {"hf_quant": fake_hf(gated=True, token="hf_x")}):
+            key = mantissa.qwen_external(HERETIC, "IQ4_XS")
+        self.assertTrue(mantissa.qwen_entry(key)["gated"])                # (the download sends the token too)
 
     def test_a_gguf_on_this_pc(self):
         folder = self.d / "my models"

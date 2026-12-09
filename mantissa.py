@@ -2812,7 +2812,7 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
 def repo_quants(repo: str) -> dict:
     """{quant: GB} of every file `repo` has at its head, smallest first (Hugging Face's API)."""
     import hf_quant
-    files = hf_quant.quants(hf_quant.tree(repo, hf_quant.commit(repo)))
+    files = hf_quant.quants(hf_quant.tree(repo, hf_quant.commit(repo)), repo)
     return {q: round(sum(f["size"] for f in fs) / 1e9, 2) for q, fs in files.items()}
 
 
@@ -3299,7 +3299,7 @@ def qwen_entry(quant: str = QWEN4) -> dict:
             "memory_gb": float(man.get("memory_gb") or 47),
             "experts_gib": float(man.get("experts_gib") or 0) or None,
             "contexts": man.get("contexts"), "vision": man.get("vision"),
-            "external": bool(man.get("external")), "local": man.get("local"),
+            "external": bool(man.get("external")), "local": man.get("local"), "gated": bool(man.get("gated")),
             "publisher": man.get("publisher", "unsloth"), "license": man.get("license")}
 
 
@@ -4379,8 +4379,13 @@ def qwen_external(repo: str, quant: str) -> str:
     say(f"  Looking at {repo}'s {quant} on Hugging Face (its header only) ...")
     try:
         have = repo_quants(repo)
+        gated = hf_quant.gated(repo)
     except (OSError, ValueError, SystemExit) as e:
         fail(f"{repo} could not be read on Hugging Face ({e})", "check its name and the connection")
+    if gated and not hf_quant.token():
+        fail(f"{repo} is gated: its files are read with your Hugging Face account once you accept its terms",
+             f"accept them at https://huggingface.co/{repo}, then set HF_TOKEN (or run `hf auth login`) and run "
+             f"{ME} --setup again")
     hit = quant_named(have, quant)
     if hit is None:
         fail(f"{repo} has no file {quant}", "it has: " + (", ".join(have) or "no GGUF file Mantissa recognises"))
@@ -4405,7 +4410,7 @@ def qwen_external(repo: str, quant: str) -> str:
              "unsloth, not tried by Mantissa.  The n-gram table: the file that holds it.  The vision tower: unsloth's.",
         "key": key, "external": True, "publisher": org, "variant": variant,
         "name": f"Qwen4-35B-A3B-{org}-{variant}-{hit}", "model": "Qwen4-35B-A3B", "quant": hit, "repo": repo,
-        "revision": m["revision"], "folder": m.get("folder", ""),
+        "revision": m["revision"], "folder": m.get("folder", ""), **({"gated": True} if gated else {}),
         "about": f"{org}'s {variant} {hit}: experts in " + ", ".join(types) + " - not made by unsloth, not measured by "
                  "Mantissa", "memory_gb": m.get("memory_gb"), "experts_gib": m.get("experts_gib"),
         "files": m["files"], "ngram": c["ple_file"], "vision": base.get("vision"),
