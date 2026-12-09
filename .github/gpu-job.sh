@@ -675,6 +675,9 @@ if [[ ",$PARTS," == *",lanequants,"* ]] && [ -n "$ENG" ]; then
   M=mtp-gemma-4-26B-A4B-it.gguf
   [ -f "$G/$M.ok" ] || { curl -sS -L --fail -C - -o "$G/$M" "https://huggingface.co/$HF/resolve/main/$M" && touch "$G/$M.ok"; }
   LQ=$HOME/lanequant.gguf
+  # (a cancelled e2e leaves its model folder behind: the e2e deletes it after each quant anyway)
+  [ -d "$HOME/mantissa-models/gemma-4-26B-A4B-it" ] && rm -rf "$HOME/mantissa-models/gemma-4-26B-A4B-it" && say "deleted an e2e leftover"
+  df -h "$HOME" | tail -1 >> "$S"
   P=$OUT/lq-prompt.ids; head -1 "$G/ref-cpu.tokens" > "$P"
   for q in ${LIST:-}; do
     case $q in *[!A-Za-z0-9_-]*) say "$q: not a quant name"; continue ;; esac
