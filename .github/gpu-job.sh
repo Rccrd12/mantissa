@@ -658,6 +658,7 @@ if [[ ",$PARTS," == *",e2e,"* ]]; then
   EA=$HOME/mantissa-e2e
   EM=$HOME/mantissa-models
   mkdir -p "$EM"
+  du -sh "$HOME"/* "$EM"/* "$G"/* 2>/dev/null | sort -rh | head -25 >> "$S"
   [ -d "$EA/.git" ] || git clone -q "$(git -C "$REPO_DIR" remote get-url origin)" "$EA"
   git -C "$EA" fetch -q origin claude/project-thread-qh2o2e && git -C "$EA" checkout -q --force FETCH_HEAD &&
     git -C "$EA" fetch -q origin claude/project-thread-hp0fp7 &&
