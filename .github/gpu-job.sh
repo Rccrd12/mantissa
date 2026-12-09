@@ -57,6 +57,24 @@ elif want kernels; then
   say "- plain formats: build FAILED"; tail -20 "$OUT/plain-build.log" | sed 's/^/    /' | tee -a "$S"
 fi
 rm -f "$HOME/plain_fmt_test"
+# ModelSpec (host only): the synthetic headers' test, then each real model on the runner described
+if want kernels || want spec; then
+  if g++ -O2 -std=c++17 -Iinclude tests/core/model_spec_test.cpp src/core/model_spec.cpp -o "$HOME/model_spec_test" > "$OUT/spec-build.log" 2>&1 &&
+     g++ -O2 -std=c++17 -Iinclude src/core/model_spec_main.cpp src/core/model_spec.cpp -o "$HOME/mantissa-spec" >> "$OUT/spec-build.log" 2>&1; then
+    say "- ModelSpec: $("$HOME/model_spec_test" | tail -1)"
+    "$HOME/model_spec_test" | grep FAIL | sed 's/^/    /' | tee -a "$S"
+    if want spec; then
+      say '```'
+      for f in $(find "$HOME/gemma4" "$HOME/mantissa-models" -maxdepth 3 -name '*.gguf' ! -name '*-0000[2-9]-of-*' -size +100M 2>/dev/null | sort); do
+        say "== $f"
+        timeout 60 "$HOME/mantissa-spec" "$f" 2>&1 | head -14 | tee -a "$S" > /dev/null
+      done
+      say '```'
+    fi
+  else
+    say "- ModelSpec: build FAILED"; tail -10 "$OUT/spec-build.log" | sed 's/^/    /' | tee -a "$S"
+  fi
+fi
 # ik2 (Inkling): every type unsloth's quants hold, decoded on the host and the GPU, against ggml's dequantizers
 if want kernels && nvcc -O3 -std=c++17 -arch=sm_120 -Iinclude -Ithird_party/ggml -Isrc/ik2 -Isrc tests/ik2_decode_types_test.cu \
      src/ik2/ik2_kernels.cu src/kernels/cuda/iq_kernels.cu src/kernels/cuda/pdl.cu \
@@ -76,7 +94,8 @@ if nvcc $NF --use_fast_math -c src/kernels/cuda/native_mmvq.cu -o "$B/mmvq.o" > 
    nvcc $NF -c src/kernels/cuda/iq_kernels.cu -o "$B/iq.o" >> "$OUT/engine-build.log" 2>&1 &&
    nvcc $NF -c src/kernels/cuda/pdl.cu -o "$B/pdl.o" >> "$OUT/engine-build.log" 2>&1 &&
    g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude -c src/gemma4/gemma4_cpu.cpp -o "$B/g4cpu.o" >> "$OUT/engine-build.log" 2>&1 &&
-   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
+   g++ -O3 -std=c++17 -Iinclude -c src/core/model_spec.cpp -o "$B/spec.o" >> "$OUT/engine-build.log" 2>&1 &&
+   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/spec.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
   say "- mantissa-gemma4 built"
   want kernels && g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude tests/gemma4_cpu_test.cpp src/gemma4/gemma4_cpu.cpp -o "$B/g4cputest" -lpthread &&
     say "- the CPU lane's kernels: $("$B/g4cputest" | tail -1)"

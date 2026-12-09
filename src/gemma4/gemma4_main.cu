@@ -19,6 +19,7 @@
 #include "gemma4_cpu.hpp"
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/model_spec.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_bf16.h>
@@ -399,6 +400,12 @@ public:
     const strata::MetaValue* get(const std::string& key) const { return parts_[0]->get(key); }
     bool get_full(const std::string& key, strata::MetaValue& v) const { return parts_[0]->get_full(key, v); }
     size_t parts() const { return parts_.size(); }
+    const strata::GgufFile& first() const { return *parts_[0]; }
+    std::vector<const strata::GgufFile*> others() const {
+        std::vector<const strata::GgufFile*> v;
+        for (size_t i = 1; i < parts_.size(); ++i) v.push_back(parts_[i].get());
+        return v;
+    }
 
 private:
     std::vector<std::unique_ptr<strata::GgufFile>> parts_;
@@ -471,6 +478,7 @@ static int block_elems(int type) {
 
 struct Engine {
     std::unique_ptr<Gguf> g;
+    strata::core::ModelSpec spec;
     Cfg c;
     std::vector<Layer> L;
     const strata::TensorInfo* embd = nullptr;
@@ -646,35 +654,37 @@ struct Engine {
         const strata::MetaValue* arch = g->get("general.architecture");
         if (!arch || arch->s != "gemma4") die("architecture " + (arch ? arch->s : std::string("?")) + ": this engine is gemma4's");
         const std::string A = "gemma4.";
-        c.n_embd = meta_i(*g, A + "embedding_length");
-        c.n_layers = meta_i(*g, A + "block_count");
-        c.n_head = meta_i(*g, A + "attention.head_count");
-        c.window = meta_i(*g, A + "attention.sliding_window");
-        c.head_full = meta_i(*g, A + "attention.key_length");
-        c.head_swa = meta_i(*g, A + "attention.key_length_swa");
-        c.rot_full = meta_i(*g, A + "rope.dimension_count", c.head_full);
-        c.rot_swa = meta_i(*g, A + "rope.dimension_count_swa", c.head_swa);
-        c.base_full = meta_f(*g, A + "rope.freq_base");
-        c.base_swa = meta_f(*g, A + "rope.freq_base_swa");
-        c.eps = (float) meta_f(*g, A + "attention.layer_norm_rms_epsilon");
-        c.n_expert = meta_i(*g, A + "expert_count", 0);
-        c.n_used = meta_i(*g, A + "expert_used_count", 0);
-        c.softcap = (float) meta_f(*g, A + "final_logit_softcapping", 0.0);
+        // the layers as ModelSpec reads them (src/core/model_spec.cpp: the description the engines share), checked
+        // against what this engine runs: sliding and full GQA layers, each with a MoE and a dense block beside it
+        std::string err;
+        if (!strata::core::read_model_spec(g->first(), spec, err, g->others())) die(err);
+        c.n_embd = spec.n_embd;
+        c.n_layers = spec.n_layer;
+        c.eps = spec.eps;
+        c.softcap = spec.logit_softcap;
         if (meta_i(*g, A + "attention.shared_kv_layers", 0)) die("shared KV layers (Gemma 4 E2B / E4B): not in this engine yet");
         if (meta_i(*g, A + "embedding_length_per_layer_input", 0)) die("per-layer embeddings (Gemma 4 E2B / E4B): not in this engine yet");
-        if (c.n_used > 64) die("more than 64 experts a token");
-        if (c.n_expert == 0) die("a dense Gemma 4: not in this engine yet (it is made for the mixture-of-experts ones)");
-        {
-            strata::MetaValue v;
-            if (!g->get_full(A + "attention.head_count_kv", v)) die("missing head_count_kv");
-            if (v.type == strata::MetaType::ARRAY)
-                for (auto& it : v.items) c.n_head_kv.push_back((int) it.num());
-            else
-                c.n_head_kv.assign(c.n_layers, (int) v.num());
-            if (!g->get_full(A + "attention.sliding_window_pattern", v)) die("missing sliding_window_pattern");
-            for (auto& it : v.items) c.swa.push_back(it.num() != 0);
-            if ((int) c.n_head_kv.size() != c.n_layers || (int) c.swa.size() != c.n_layers) die("per-layer metadata of the wrong length");
+        for (int i = 0; i < c.n_layers; ++i) {
+            const strata::core::LayerSpec& ls = spec.layers[(size_t) i];
+            const strata::core::AttnSpec& at = ls.attn;
+            const bool sw = at.kind == strata::core::AttnKind::Sliding;
+            if (!sw && at.kind != strata::core::AttnKind::Full)
+                die("layer " + std::to_string(i) + ": " + strata::core::name(at.kind) + " attention, not this engine's");
+            if (ls.ffn.kind != strata::core::FfnKind::Moe)
+                die("a dense Gemma 4: not in this engine yet (it is made for the mixture-of-experts ones)");
+            if (i == 0 || c.n_head == 0) c.n_head = at.n_head;
+            if (at.n_head != c.n_head) die("layer " + std::to_string(i) + ": " + std::to_string(at.n_head) + " heads");
+            c.n_head_kv.push_back(at.n_head_kv);
+            c.swa.push_back(sw);
+            (sw ? c.head_swa : c.head_full) = at.head_k;
+            (sw ? c.rot_swa : c.rot_full) = at.rope.n_rot;
+            (sw ? c.base_swa : c.base_full) = at.rope.base;
+            if (sw) c.window = at.window;
+            c.n_expert = ls.ffn.n_expert;
+            c.n_used = ls.ffn.n_used;
         }
+        if (c.n_used > 64) die("more than 64 experts a token");
+        if (!c.head_full || !c.head_swa) die("a Gemma 4 with only sliding or only full layers: not in this engine yet");
         embd = T("token_embd.weight");
         c.n_vocab = (int) embd->shape[1];
 
@@ -1465,8 +1475,10 @@ int main(int argc, char** argv) {
     int prefetch_n = 0;
     double cache_gb = -1;
     std::string mtp;
-    int mtp_k = 3;
-    float mtp_min_p = 0.0f;
+    // (measured on the RTX 5060, 4 prompts x 2 rounds, 256 tokens: k 2 with min-p 0.6 +10.6% over no drafter, k 4 with
+    //  0.8 +9.2%, k 1 +7.5%, k 3 with 0.5 +4.1%; k 3 alone had been -4.6%)
+    int mtp_k = 2;
+    float mtp_min_p = 0.6f;
     bool mtp_next_post = true, mtp_h_post = true;
     bool serve = false, profile = false;
     std::vector<int> eos;
@@ -1503,7 +1515,7 @@ int main(int argc, char** argv) {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
                       "                [--cache-gb G] [--max-context N] [--chunk 256] [--eos a,b] [--profile]\n"
                       "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]\n"
-                      "                [--mtp ASSISTANT.gguf [--mtp-k 3] [--mtp-min-p P]]");
+                      "                [--mtp ASSISTANT.gguf [--mtp-k 2] [--mtp-min-p 0.6]]");
             return 0;
         } else die("unknown option " + a);
     }
