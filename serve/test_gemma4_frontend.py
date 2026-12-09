@@ -391,7 +391,7 @@ class Serving(unittest.TestCase):
         self.assertNotIn("--vision", server.engine_args(dict(cfg, exe="build/mantissa.exe")))
         # a picture fits in one prompt pass: the encoder's cap at most the engine's --chunk
         self.assertEqual(server.gemma4_vision_cap(cfg, {"max_tokens": 280})["max_tokens"], 256)
-        self.assertEqual(server.gemma4_vision_cap(dict(cfg, args=["--chunk", "512"]), {})["max_tokens"], 512)
+        self.assertEqual(server.gemma4_vision_cap(dict(cfg, args=["--chunk", "512"]), {})["max_tokens"], 280)
         self.assertEqual(server.gemma4_vision_cap(dict(cfg, args=["--chunk", "512"]), {"max_tokens": 280})["max_tokens"],
                          280)
 

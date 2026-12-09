@@ -221,6 +221,8 @@ GEMMA4_MODEL_NAME = "gemma-4-26b-a4b"
 GEMMA4_IDS = ("gemma-4-26b-a4b", "gemma-4-26b", "gemma-4", "gemma4", "gemma")      # (--model)
 GEMMA4_GB = GEMMA4_QUANTS[GEMMA4_QUANT][1]
 GEMMA4_MMPROJ, GEMMA4_MMPROJ_GB = "mmproj-F16.gguf", 1.19   # (its vision tower: --gemma4-vision, gemma4_vision_step)
+GEMMA4_IMAGE_TOKENS = 280                          # (Gemma 4's own image budget: a picture's tokens at most)
+GEMMA4_VISION_CHUNK = 512                          # (--chunk with pictures: one of them in one prompt pass)
 GEMMA4_MIN_CC = 75                                 # (the same kernels as the Qwen path: from the RTX 20 series on)
 GEMMA4_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]
 GEMMA4_DEFAULT_CONTEXT = 32768
@@ -3128,7 +3130,7 @@ def gemma4_vision_step(a, d: Path, gguf: Path) -> dict | None:
         if MI.whole_gguf(f) is not None:
             fail(f"{f} is not whole after the download", "run the setup again: it continues")
     ok(f"pictures: ON - the vision encoder {VEXE.name} with {f.name}; it starts only when a picture arrives")
-    return {"exe": str(VEXE), "mmproj": str(f), "model": str(gguf), "gpu": True}
+    return {"exe": str(VEXE), "mmproj": str(f), "model": str(gguf), "gpu": True, "max_tokens": GEMMA4_IMAGE_TOKENS}
 
 
 def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path,
@@ -3152,6 +3154,10 @@ def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pat
            "sampling": sampling, "reasoning_effort": effort, "lib_dirs": [str(BUILD)], "port": port}
     if vision:                                         # (the server adds --vision and caps a picture to the chunk)
         cfg["vision"] = vision
+        if "--chunk" in args[:-1] and int(args[args.index("--chunk") + 1]) < GEMMA4_IMAGE_TOKENS:
+            del args[args.index("--chunk"):args.index("--chunk") + 2]
+        if "--chunk" not in args:                      # (a picture in one prompt pass: ~130 MB of the expert cache)
+            args += ["--chunk", str(GEMMA4_VISION_CHUNK)]
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if old.get(k) is not None:
             cfg[k] = old[k]

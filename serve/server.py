@@ -132,6 +132,7 @@ REPORT_LINES = re.compile(r"ERR|error|failed|out of memory|WARNING", re.I)
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
 VISION_START = "<|vision_start|>"
+GEMMA4_IMAGE_TOKENS = 280    # Gemma 4's own image budget: a picture's tokens when the config's "vision" sets none
 GEMMA4_CHUNK = 256           # mantissa-gemma4's prompt pass (--chunk) when the config sets none: a picture fits in one
 CTX_SLACK = 8               # `strata --serve` rejects prompt + max_new + 8 > context: keep the same margin here
 TEXT_FILE_MIN, TEXT_FILE_MAX = 512 * 1024, 16 * 1024 * 1024
@@ -2141,7 +2142,7 @@ def gemma4_vision_cap(cfg: dict, vcfg: dict) -> dict:
     args = [str(x) for x in cfg.get("args") or []]
     chunk = int(args[args.index("--chunk") + 1]) if "--chunk" in args[:-1] and args[args.index("--chunk") + 1].isdigit() \
         else GEMMA4_CHUNK
-    return dict(vcfg, max_tokens=min(int(vcfg.get("max_tokens") or chunk), chunk))
+    return dict(vcfg, max_tokens=min(int(vcfg.get("max_tokens") or GEMMA4_IMAGE_TOKENS), chunk))
 
 
 def engine_args(cfg: dict) -> list[str]:

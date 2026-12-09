@@ -302,7 +302,8 @@ class Vision(unittest.TestCase):
     def test_asked(self):
         v, got = self.step(gemma4_vision=True)
         mm = self.d / "m" / "vision" / "mmproj-F16.gguf"
-        self.assertEqual(v, {"exe": str(self.vexe), "mmproj": str(mm), "model": str(self.d / "m" / "g.gguf"), "gpu": True})
+        self.assertEqual(v, {"exe": str(self.vexe), "mmproj": str(mm), "model": str(self.d / "m" / "g.gguf"), "gpu": True,
+                             "max_tokens": 280})
         (what, files, m), = got
         self.assertEqual((files, m["revision"], m["files"], m["sha256"]),
                          ([mm], "c0ffee", {"mmproj-F16.gguf": 1193058784}, {"mmproj-F16.gguf": "ee" * 32}))
@@ -317,10 +318,15 @@ class Vision(unittest.TestCase):
                 patch.object(mantissa, "write_run_script", lambda p, port: p):
             p = mantissa.write_config_gemma4(args(), {"index": 0}, Path("g.gguf"), Path("tok"), 32768, Path("models"),
                                              Path("models/x"), "UD-Q4_K_XL", {"mmproj": "p.gguf"})
-            self.assertEqual(json.loads(p.read_text())["vision"], {"mmproj": "p.gguf"})
+            cfg = json.loads(p.read_text())
+            self.assertEqual((cfg["vision"], cfg["args"][-2:]), ({"mmproj": "p.gguf"}, ["--chunk", "512"]))
+            p.write_text(json.dumps(dict(cfg, args=cfg["args"][:-2] + ["--chunk", "128"])))   # (one set by hand: too small)
+            p = mantissa.write_config_gemma4(args(), {"index": 0}, Path("g.gguf"), Path("tok"), 32768, Path("models"),
+                                             Path("models/x"), "UD-Q4_K_XL", {"mmproj": "p.gguf"})
+            self.assertEqual(json.loads(p.read_text())["args"][-2:], ["--chunk", "512"])
             p = mantissa.write_config_gemma4(args(), {"index": 0}, Path("g.gguf"), Path("tok"), 32768, Path("models"),
                                              Path("models/x"))
-            self.assertNotIn("vision", json.loads(p.read_text()))
+            self.assertNotIn("vision", json.loads(p.read_text()))   # (its --chunk kept, as the Models page's would be)
 
 
 class Another(unittest.TestCase):
