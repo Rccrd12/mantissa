@@ -307,12 +307,13 @@ __global__ void k_scatter_add(const float* __restrict__ src, const int* __restri
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[(size_t) rows[blockIdx.y] * n + i] += w[blockIdx.y] * src[(size_t) blockIdx.y * n + i];
 }
-// fused gate | up rows of 2f: y row = gelu(gate) * up (f wide)
-__global__ void k_gelu_mul_fused(const float* __restrict__ gu, float* __restrict__ y, int f) {
+// fused gate | up rows of 2f: y row = act(gate) * up (f wide); act GELU (tanh form) or, silu, SiLU
+__global__ void k_gelu_mul_fused(const float* __restrict__ gu, float* __restrict__ y, int f, int silu = 0) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= f) return;
     const float* r = gu + (size_t) blockIdx.y * 2 * f;
-    y[(size_t) blockIdx.y * f + i] = gelu_tanh(r[i]) * r[f + i];
+    const float g = r[i];
+    y[(size_t) blockIdx.y * f + i] = (silu ? g / (1.0f + expf(-g)) : gelu_tanh(g)) * r[f + i];
 }
 
 // y = W x for F32 / F16 / BF16 weights (rows of n_in), a warp a row
@@ -342,6 +343,11 @@ struct Cfg {
     int n_expert = 0, n_used = 0, n_ff = 0, n_ff_exp = 0, n_vocab = 0;
     double base_full = 0, base_swa = 0;
     float eps = 1e-6f, softcap = 0;
+    // Gemma 4 (its norms around every block, the dense MLP beside the experts, GELU, the scaled embedding) or a plain
+    // mixture-of-experts transformer (Qwen3-MoE: pre-norms only, SwiGLU experts, the attention through the shared GQA
+    // block - src/blocks)
+    bool gemma = true, silu = false, norm_topk = true;
+    float emb_scale = 1.0f;
     std::vector<int> n_head_kv;
     std::vector<bool> swa;
 };
@@ -360,6 +366,7 @@ struct Layer {
     std::vector<float> down_scale;          // per expert, on the host (the experts' weights are summed there)
     bool has_v = false, swa = false;
     int Hk = 0, D = 0;
+    std::vector<uint8_t> host_own;          // the experts as this engine lays them out, when not pinned and not the file's
     // experts: [n_expert] x (gate_up bytes, down bytes), in pinned host memory
     int gu_type = -1, dn_type = -1;
     size_t gu_bytes = 0, dn_bytes = 0;
@@ -666,8 +673,10 @@ struct Engine {
     void load(const std::string& path, double cache_gb) {
         g = std::make_unique<Gguf>(path);
         const strata::MetaValue* arch = g->get("general.architecture");
-        if (!arch || arch->s != "gemma4") die("architecture " + (arch ? arch->s : std::string("?")) + ": this engine is gemma4's");
-        const std::string A = "gemma4.";
+        if (!arch || (arch->s != "gemma4" && arch->s != "qwen3moe"))
+            die("architecture " + (arch ? arch->s : std::string("?")) + ": this engine runs gemma4 and qwen3moe");
+        const std::string A = arch->s + ".";
+        c.gemma = arch->s == "gemma4";
         // the layers as ModelSpec reads them (src/core/model_spec.cpp: the description the engines share), checked
         // against what this engine runs: sliding and full GQA layers, each with a MoE and a dense block beside it
         std::string err;
@@ -676,8 +685,10 @@ struct Engine {
         c.n_layers = spec.n_layer;
         c.eps = spec.eps;
         c.softcap = spec.logit_softcap;
-        if (meta_i(*g, A + "attention.shared_kv_layers", 0)) die("shared KV layers (Gemma 4 E2B / E4B): not in this engine yet");
-        if (meta_i(*g, A + "embedding_length_per_layer_input", 0)) die("per-layer embeddings (Gemma 4 E2B / E4B): not in this engine yet");
+        c.emb_scale = spec.embed_scaled ? std::sqrt((float) c.n_embd) : 1.0f;
+        if (!c.gemma) attn_blocks = true;   // (the engine's own attention kernels are Gemma 4's)
+        if (c.gemma && meta_i(*g, A + "attention.shared_kv_layers", 0)) die("shared KV layers (Gemma 4 E2B / E4B): not in this engine yet");
+        if (c.gemma && meta_i(*g, A + "embedding_length_per_layer_input", 0)) die("per-layer embeddings (Gemma 4 E2B / E4B): not in this engine yet");
         for (int i = 0; i < c.n_layers; ++i) {
             const strata::core::LayerSpec& ls = spec.layers[(size_t) i];
             const strata::core::AttnSpec& at = ls.attn;
@@ -685,7 +696,17 @@ struct Engine {
             if (!sw && at.kind != strata::core::AttnKind::Full)
                 die("layer " + std::to_string(i) + ": " + strata::core::name(at.kind) + " attention, not this engine's");
             if (ls.ffn.kind != strata::core::FfnKind::Moe)
-                die("a dense Gemma 4: not in this engine yet (it is made for the mixture-of-experts ones)");
+                die("layer " + std::to_string(i) + ": a dense layer, not in this engine yet (it is made for the mixture-of-experts ones)");
+            if (!c.gemma) {
+                if (ls.ffn.n_shared > 0) die("shared experts: not in this engine yet");
+                if (ls.ffn.gating != strata::core::Gating::Softmax || ls.ffn.expert_bias)
+                    die("a sigmoid router or an expert bias: not in this engine yet");
+                if (at.head_v != at.head_k || at.v_is_k || at.sinks || at.output_gate)
+                    die("layer " + std::to_string(i) + ": an attention form this engine does not take yet");
+                c.silu = ls.ffn.act == strata::core::Activation::SwiGlu;
+                if (!c.silu) die("an activation other than SwiGLU in a non-Gemma model");
+                c.norm_topk = ls.ffn.norm_topk;
+            }
             if (i == 0 || c.n_head == 0) c.n_head = at.n_head;
             if (at.n_head != c.n_head) die("layer " + std::to_string(i) + ": " + std::to_string(at.n_head) + " heads");
             c.n_head_kv.push_back(at.n_head_kv);
@@ -698,7 +719,7 @@ struct Engine {
             c.n_used = ls.ffn.n_used;
         }
         if (c.n_used > 64) die("more than 64 experts a token");
-        if (!c.head_full || !c.head_swa) die("a Gemma 4 with only sliding or only full layers: not in this engine yet");
+        if (c.gemma && (!c.head_full || !c.head_swa)) die("a Gemma 4 with only sliding or only full layers: not in this engine yet");
         embd = T("token_embd.weight");
         c.n_vocab = (int) embd->shape[1];
 
@@ -724,50 +745,74 @@ struct Engine {
             l.o = upload_w(p + "attn_output.weight");
             if (l.q.n_out != c.n_head * l.D || l.k.n_out != l.Hk * l.D) die(p + "attention widths do not match the metadata");
             l.attn_norm = upload_f32(p + "attn_norm.weight", c.n_embd);
-            l.q_norm = upload_f32(p + "attn_q_norm.weight", l.D);
-            l.k_norm = upload_f32(p + "attn_k_norm.weight", l.D);
-            l.post_attn = upload_f32(p + "post_attention_norm.weight", c.n_embd);
+            l.q_norm = upload_f32(p + "attn_q_norm.weight", l.D, c.gemma);
+            l.k_norm = upload_f32(p + "attn_k_norm.weight", l.D, c.gemma);
             l.ffn_norm = upload_f32(p + "ffn_norm.weight", c.n_embd);
-            l.post_ffw = upload_f32(p + "post_ffw_norm.weight", c.n_embd);
-            l.post_ffw1 = upload_f32(p + "post_ffw_norm_1.weight", c.n_embd);
-            l.post_ffw2 = upload_f32(p + "post_ffw_norm_2.weight", c.n_embd);
-            l.pre_ffw2 = upload_f32(p + "pre_ffw_norm_2.weight", c.n_embd);
-            l.gate = upload_w(p + "ffn_gate.weight");
-            l.up = upload_w(p + "ffn_up.weight");
-            l.down = upload_w(p + "ffn_down.weight");
-            c.n_ff = std::max(c.n_ff, l.gate.n_out);
+            if (c.gemma) {
+                l.post_attn = upload_f32(p + "post_attention_norm.weight", c.n_embd);
+                l.post_ffw = upload_f32(p + "post_ffw_norm.weight", c.n_embd);
+                l.post_ffw1 = upload_f32(p + "post_ffw_norm_1.weight", c.n_embd);
+                l.post_ffw2 = upload_f32(p + "post_ffw_norm_2.weight", c.n_embd);
+                l.pre_ffw2 = upload_f32(p + "pre_ffw_norm_2.weight", c.n_embd);
+                l.gate = upload_w(p + "ffn_gate.weight");
+                l.up = upload_w(p + "ffn_up.weight");
+                l.down = upload_w(p + "ffn_down.weight");
+                c.n_ff = std::max(c.n_ff, l.gate.n_out);
+                l.router_scale = upload_f32(p + "ffn_gate_inp.scale", c.n_embd);
+                l.out_scale = upload_f32(p + "layer_output_scale.weight", 1, false);
+            }
             l.router = upload_w(p + "ffn_gate_inp.weight");
             if (l.router.n_out != c.n_expert) die(p + "ffn_gate_inp: " + std::to_string(l.router.n_out) + " experts");
-            l.router_scale = upload_f32(p + "ffn_gate_inp.scale", c.n_embd);
-            l.out_scale = upload_f32(p + "layer_output_scale.weight", 1, false);
             if (g->find(p + "ffn_down_exps.scale")) l.down_scale = host_f32(p + "ffn_down_exps.scale");
             else l.down_scale.assign(c.n_expert, 1.0f);
-            const strata::TensorInfo* gu = T(p + "ffn_gate_up_exps.weight");
+            // the experts: gate and up in one tensor (Gemma 4's ffn_gate_up_exps) or two (each expert's gate rows then
+            // its up rows, laid out here as the one tensor would be: the same kernels then read either)
+            const strata::TensorInfo* gu = T(p + "ffn_gate_up_exps.weight", false);
+            const strata::TensorInfo* ge = gu ? nullptr : T(p + "ffn_gate_exps.weight");
+            const strata::TensorInfo* ue = gu ? nullptr : T(p + "ffn_up_exps.weight");
             const strata::TensorInfo* dn = T(p + "ffn_down_exps.weight");
-            if (gu->shape.size() != 3 || dn->shape.size() != 3 || (int) gu->shape[2] != c.n_expert || (int) dn->shape[2] != c.n_expert)
+            const strata::TensorInfo* g0 = gu ? gu : ge;
+            if (g0->shape.size() != 3 || dn->shape.size() != 3 || (int) g0->shape[2] != c.n_expert || (int) dn->shape[2] != c.n_expert)
                 die(p + "experts' tensors are not [*, *, n_expert]");
-            const int ffe = (int) gu->shape[1] / 2;
-            if ((int) gu->shape[0] != c.n_embd || (int) dn->shape[0] != ffe || (int) dn->shape[1] != c.n_embd)
+            if (ue && (ue->shape != ge->shape || ue->type != ge->type))
+                die(p + "the experts' gate in " + ge->type_name() + " and up in " + ue->type_name() +
+                    ": different types are not in this engine yet");
+            const int ffe = gu ? (int) gu->shape[1] / 2 : (int) ge->shape[1];
+            if ((int) g0->shape[0] != c.n_embd || (int) dn->shape[0] != ffe || (int) dn->shape[1] != c.n_embd)
                 die(p + "experts' shapes do not match");
             c.n_ff_exp = std::max(c.n_ff_exp, ffe);
-            l.gu_type = (int) gu->type;
+            l.gu_type = (int) g0->type;
             l.dn_type = (int) dn->type;
             for (int ty : {l.gu_type, l.dn_type})
                 if (!(ty == 0 || ty == 1 || ty == 30 || k::native_mmvq_supported(ty)))
                     die(p + "experts in " + strata::ggml_type_name(ty) + ": no GPU kernel for it yet");
-            l.gu_bytes = strata::ggml_row_bytes(gu->type, gu->shape[0]) * gu->shape[1];
+            const size_t half = gu ? 0 : strata::ggml_row_bytes(ge->type, ge->shape[0]) * ge->shape[1];   // gate or up
+            l.gu_bytes = gu ? strata::ggml_row_bytes(gu->type, gu->shape[0]) * gu->shape[1] : 2 * half;
             l.dn_bytes = strata::ggml_row_bytes(dn->type, dn->shape[0]) * dn->shape[1];
             const size_t all = (l.gu_bytes + l.dn_bytes) * c.n_expert;
+            auto fill_gu = [&](uint8_t* dst) {
+                if (gu) { std::memcpy(dst, g->tensor_data(*gu), l.gu_bytes * c.n_expert); return; }
+                for (int e = 0; e < c.n_expert; ++e) {
+                    std::memcpy(dst + (size_t) e * l.gu_bytes, g->tensor_data(*ge) + (size_t) e * half, half);
+                    std::memcpy(dst + (size_t) e * l.gu_bytes + half, g->tensor_data(*ue) + (size_t) e * half, half);
+                }
+            };
             void* hp = nullptr;
             if (cudaHostAlloc(&hp, all, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
                 l.pinned = true;
                 l.host_gu = (uint8_t*) hp;
                 l.host_dn = l.host_gu + l.gu_bytes * c.n_expert;
-                std::memcpy(l.host_gu, g->tensor_data(*gu), l.gu_bytes * c.n_expert);
+                fill_gu(l.host_gu);
                 std::memcpy(l.host_dn, g->tensor_data(*dn), l.dn_bytes * c.n_expert);
-            } else {
+            } else if (gu) {
                 cudaGetLastError();
                 l.host_gu = const_cast<uint8_t*>(g->tensor_data(*gu));   // (the file's mapping: slower copies)
+                l.host_dn = const_cast<uint8_t*>(g->tensor_data(*dn));
+            } else {
+                cudaGetLastError();
+                l.host_own.resize(l.gu_bytes * c.n_expert);   // (gate and up side by side: a copy of the file's)
+                fill_gu(l.host_own.data());
+                l.host_gu = l.host_own.data();
                 l.host_dn = const_cast<uint8_t*>(g->tensor_data(*dn));
             }
             host_bytes += all;
@@ -1079,7 +1124,8 @@ struct Engine {
             float* a = act.data() + (size_t) j * ffe;
             for (int i = 0; i < ffe; ++i) {
                 const float x = g[i];
-                a[i] = 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x))) * g[ffe + i];
+                a[i] = (c.silu ? x / (1.0f + std::exp(-x))
+                               : 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)))) * g[ffe + i];
             }
             g4cpu::quantize(a, ffe, aq[j]);
         }
@@ -1122,7 +1168,7 @@ struct Engine {
         {
             const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
             CK(cudaStreamSynchronize(s));   // h_embd is reused
-            const float sc = std::sqrt((float) E);
+            const float sc = c.emb_scale;
             for (int t = 0; t < T; ++t) {
                 if (toks[t] < 0 || toks[t] >= c.n_vocab) die("token " + std::to_string(toks[t]) + " out of the vocabulary");
                 float* r = h_embd + (size_t) t * E;
@@ -1132,7 +1178,8 @@ struct Engine {
                 }
                 if (!dequant_row((int) embd->type, g->tensor_data(*embd) + (size_t) toks[t] * rb, E, r))
                     die(std::string("token_embd in ") + embd->type_name() + ": no dequantizer");
-                for (int i = 0; i < E; ++i) r[i] *= sc;
+                if (sc != 1.0f)
+                    for (int i = 0; i < E; ++i) r[i] *= sc;
             }
             CK(cudaMemcpyAsync(h, h_embd, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
         }
@@ -1174,26 +1221,38 @@ struct Engine {
                                                                            span_lo, span_hi);
                 mv(l.o, att, o, T);
             }
-            k_add_rms<<<T, TB, 0, s>>>(h, o, l.post_attn, a, E, c.eps, nullptr);
+            if (c.gemma) {
+                k_add_rms<<<T, TB, 0, s>>>(h, o, l.post_attn, a, E, c.eps, nullptr);
+            } else {
+                k_add<<<nblk(T * E), TB, 0, s>>>(h, o, a, T * E);
+            }
             mark(0);
-            // the dense MLP
-            rms(a, l.ffn_norm, y, E, T);
-            mv(l.gate, y, g1, T);
-            mv(l.up, y, u1, T);
-            k_gelu_mul<<<nblk(T * l.gate.n_out), TB, 0, s>>>(g1, u1, m1, T * l.gate.n_out);
-            mv(l.down, m1, mlp, T);
-            rms(mlp, l.post_ffw1, mlp, E, T);
+            if (c.gemma) {
+                // the dense MLP
+                rms(a, l.ffn_norm, y, E, T);
+                mv(l.gate, y, g1, T);
+                mv(l.up, y, u1, T);
+                k_gelu_mul<<<nblk(T * l.gate.n_out), TB, 0, s>>>(g1, u1, m1, T * l.gate.n_out);
+                mv(l.down, m1, mlp, T);
+                rms(mlp, l.post_ffw1, mlp, E, T);
+            }
             mark(1);
-            // the router: softmax(rms(a) / sqrt(n_embd) * scale . Wr), its top n_used renormalized - on the host
-            rms(a, l.router_scale, rt, E, T, 1.0f / std::sqrt((float) E));
+            // the router: softmax over its logits, the top n_used renormalized (norm_topk) - on the host.  Gemma 4's
+            // reads rms(a) / sqrt(n_embd) * scale; a plain MoE's the FFN's normed input, which is the experts' too
+            auto router_in = [&](const Layer& rl_, float* dst, int rows) {
+                if (c.gemma) rms(a, rl_.router_scale, dst, E, rows, 1.0f / std::sqrt((float) E));
+                else rms(a, rl_.ffn_norm, dst, E, rows);
+            };
+            router_in(l, rt, T);
             mv(l.router, rt, rl, T);
+            if (!c.gemma) CK(cudaMemcpyAsync(z, rt, (size_t) T * E * 4, cudaMemcpyDeviceToDevice, s));   // (the experts')
             const bool guess = prefetch > 0 && T == 1 && n_slots > 0 && overlap && li + 1 < c.n_layers;
             if (guess) {
-                rms(a, L[li + 1].router_scale, rt, E, 1, 1.0f / std::sqrt((float) E));
+                router_in(L[li + 1], rt, 1);
                 mv(L[li + 1].router, rt, rl + c.n_expert, 1);
                 CK(cudaMemcpyAsync(h_rl + c.n_expert, rl + c.n_expert, (size_t) c.n_expert * 4, cudaMemcpyDeviceToHost, s));
             }
-            rms(a, l.pre_ffw2, z, E, T);
+            if (c.gemma) rms(a, l.pre_ffw2, z, E, T);
             const bool lane = pool && n_slots > 0 && T <= cpu_max_t;
             CK(cudaMemcpyAsync(h_rl, rl, (size_t) T * c.n_expert * 4, cudaMemcpyDeviceToHost, s));
             if (lane) CK(cudaMemcpyAsync(h_z, z, (size_t) T * E * 4, cudaMemcpyDeviceToHost, s));
@@ -1208,6 +1267,10 @@ struct Engine {
                 // (softmax over all, renormalized over the picks: the full softmax's denominator cancels)
                 double sum = 0, pr[64];
                 for (int j = 0; j < c.n_used; ++j) sum += (pr[j] = std::exp((double) r[idx[j]] - (double) r[idx[0]]));
+                if (!c.norm_topk) {   // (the full softmax's weights: its denominator over every expert)
+                    sum = 0;
+                    for (int e = 0; e < c.n_expert; ++e) sum += std::exp((double) r[e] - (double) r[idx[0]]);
+                }
                 for (int j = 0; j < c.n_used; ++j)
                     users[idx[j]].push_back({t, (float) (pr[j] / sum * l.down_scale[idx[j]])});
                 if (trace)
@@ -1297,7 +1360,7 @@ struct Engine {
                     zin = zg;
                 }
                 mv_raw(gp, l.gu_type, E, 2 * ffe, zin, gu, n);
-                k_gelu_mul_fused<<<dim3(nblk(ffe), n), TB, 0, s>>>(gu, act, ffe);
+                k_gelu_mul_fused<<<dim3(nblk(ffe), n), TB, 0, s>>>(gu, act, ffe, c.silu ? 1 : 0);
                 mv_raw(dp, l.dn_type, ffe, E, act, eo, n);
                 k_scatter_add<<<dim3(nblk(E), n), TB, 0, s>>>(eo, d_rows + off[e], d_wts + off[e], moe, E);
             }
@@ -1313,9 +1376,13 @@ struct Engine {
                 k_add<<<nblk(T * E), TB, 0, s>>>(moe, d_moe_cpu, moe, T * E);
             }
             mark(3);
-            rms(moe, l.post_ffw2, moe, E, T);
-            k_add<<<nblk(T * E), TB, 0, s>>>(mlp, moe, f, T * E);
-            k_add_rms<<<T, TB, 0, s>>>(a, f, l.post_ffw, h, E, c.eps, l.out_scale);
+            if (c.gemma) {
+                rms(moe, l.post_ffw2, moe, E, T);
+                k_add<<<nblk(T * E), TB, 0, s>>>(mlp, moe, f, T * E);
+                k_add_rms<<<T, TB, 0, s>>>(a, f, l.post_ffw, h, E, c.eps, l.out_scale);
+            } else {
+                k_add<<<nblk(T * E), TB, 0, s>>>(a, moe, h, T * E);
+            }
             if (!dump_dir.empty()) dump_vec(dump_out[li], h, T * E);
         }
         mark(4);
@@ -1639,7 +1706,9 @@ int main(int argc, char** argv) {
         if (e.g->get_full("tokenizer.ggml.tokens", toks))
             for (size_t i = 0; i < toks.items.size(); ++i) {
                 const std::string& t = toks.items[i].s;
-                if (t == "<end_of_turn>" || t == "<turn|>" || t == "<|turn_end|>" || t == "<eos>" || t == "<|tool_response>") eos.push_back((int) i);
+                if (t == "<end_of_turn>" || t == "<turn|>" || t == "<|turn_end|>" || t == "<eos>" || t == "<|tool_response>" ||
+                    t == "<|im_end|>" || t == "<|endoftext|>")
+                    eos.push_back((int) i);
             }
     }
     std::fprintf(stderr, "gemma4: stop tokens");
@@ -1745,8 +1814,9 @@ int main(int argc, char** argv) {
         if (img_pad < 0) die("--vision: the vocabulary has no <|image|> token");
         if (const char* mb = std::getenv("MANTISSA_VISION_LEND_MB")) vis_need = (uint64_t) std::atoll(mb) << 20;
     }
-    std::printf("INFO engine=gemma4 engine_kind=gemma4 model=Gemma-4 ctx=%d experts_cached=%d cpu_lane=%d", max_ctx,
-                e.n_slots, e.pool ? e.pool->size() : 0);
+    if (vision && !e.c.gemma) die("--vision: this engine reads pictures for Gemma 4 only");
+    std::printf("INFO engine=gemma4 engine_kind=gemma4 model=%s ctx=%d experts_cached=%d cpu_lane=%d",
+                e.c.gemma ? "Gemma-4" : "Qwen3-MoE", max_ctx, e.n_slots, e.pool ? e.pool->size() : 0);
     if (vision) std::printf(" vision=on vision_lend=%llu", (unsigned long long) e.vision_lend_bytes(vis_need));
     std::printf("\n");
     std::printf("READY %d stop\n", max_ctx);
