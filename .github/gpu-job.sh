@@ -480,6 +480,84 @@ PYEOF
   say '```'
 fi
 
+# the MTP drafter (--mtp): the same greedy tokens as without it (the drafts only decide how many the target checks
+# at once), how many of its guesses are kept, and the decode speed without it and with 1 to 3 guesses, interleaved
+if want mtpgen && [ -n "$ENG" ]; then
+  say ""
+  say "### MTP drafter"
+  say ""
+  say '```'
+  M=mtp-gemma-4-26B-A4B-it.gguf
+  [ -f "$G/$M.ok" ] || { curl -sS -L --fail -C - -o "$G/$M" "https://huggingface.co/$HF/resolve/main/$M" && touch "$G/$M.ok"; }
+  MP=$OUT/mtp; mkdir -p "$MP"
+  "$PY" -m pip -q install regex > /dev/null 2>&1
+  n=0
+  while IFS= read -r msg; do
+    n=$((n + 1)); th=; [ $n -eq 4 ] && th=--think
+    "$PY" tools/gemma4/prompt_ids.py "$G/$F" "$MP/p$n.ids" "$msg" $th > /dev/null || say "prompt $n FAILED"
+  done <<'MSGS'
+Write a Python function that checks whether a string is a palindrome, ignoring case and punctuation, and explain it briefly.
+Scrivi un racconto breve, di circa quattrocento parole, su un guardiano del faro in Liguria che trova una lettera in una bottiglia.
+Explain step by step how a transformer language model turns a prompt into the next token, for an experienced programmer who has never studied machine learning.
+A farmer has 17 sheep, all but 9 run away, then he buys twice as many as he has left and sells a third of them. How many sheep does he have? Check your reasoning.
+MSGS
+  uptime >> "$S"
+  MV=${VARIANTS:-"base|--mtp-k=1|--mtp-k=2|--mtp-k=3"}
+  IFS='|' read -ra VS <<< "$MV"
+  for round in $(seq 1 "${ROUNDS:-2}"); do
+  for n in 1 2 3 4; do
+    for v in "${VS[@]}"; do
+      flags=${v//=/ }; [ "$v" = base ] && flags= || flags="--mtp $G/$M $flags"
+      tag=$(echo "$v" | tr -c 'a-z0-9\n' _)
+      timeout 600 "$ENG" --model "$G/$F" --tokens "@$MP/p$n.ids" --gen 192 --max-context 4096 --cpu-threads 0 $flags > "$MP/$tag-$n.txt" 2>&1
+      r=$(grep -o '[0-9.]* tok/s); expert' "$MP/$tag-$n.txt" | grep -o '^[0-9.]*')
+      same=; [ "$v" != base ] && { cmp -s <(grep '^generated:' "$MP/base-$n.txt") <(grep '^generated:' "$MP/$tag-$n.txt") && same=" same tokens" || same=" DIFFERENT tokens"; }
+      say "$v p$n: ${r:-FAILED} tok/s$same  $(grep -o 'mtp: .*kept ([0-9.]*%), [0-9.]* tokens a pass' "$MP/$tag-$n.txt")"
+      [ -z "$r" ] && tail -5 "$MP/$tag-$n.txt" >> "$S"
+      echo "$v|${r:-0}" >> "$MP/rates"
+    done
+  done
+  done
+  awk -F'|' '{ s[$1] += $2; c[$1]++; if (!($1 in o)) { o[$1] = ++k; name[k] = $1 } }
+    END { for (i = 1; i <= k; i++) { m = s[name[i]] / c[name[i]]; if (i == 1) b = m;
+          printf "mean %-40s %6.2f tok/s  %+5.1f%%\n", name[i], m, (m / b - 1) * 100 } }' "$MP/rates" >> "$S"
+  grep -h "MTP drafter\|^gemma4: on the GPU\|cache of" "$MP"/*mtp_k_1*-1.txt 2>/dev/null | head -3 >> "$S"
+  for n in 1 4; do
+    say "p$n base:  $(grep '^generated:' "$MP/base-$n.txt" | cut -c1-200)"
+    say "p$n k=3:   $(grep '^generated:' "$MP/__mtp_k_3-$n.txt" 2>/dev/null | cut -c1-200)"
+  done
+  say '```'
+fi
+
+# room on the runner's disk: LIST folders under ~/mantissa-models to delete (a name each, no path)
+if want rmmodels; then
+  for d in ${LIST:-}; do
+    case "$d" in */*|.*|"") say "- rmmodels: $d skipped (a folder's name only)"; continue ;; esac
+    [ -d "$HOME/mantissa-models/$d" ] && rm -rf "$HOME/mantissa-models/$d" && say "- deleted ~/mantissa-models/$d"
+  done
+  df -h "$HOME" | tail -1 >> "$S"
+fi
+
+# llama.cpp's sources at origin/master (LIST: paths in its tree; a path ending in / lists that folder, grep:PATTERN:PATH
+# greps it) - the reference for a part we write ourselves
+if want llsrc; then
+  git -C "$G/llama.cpp" fetch -q origin master 2>&1 | tail -2 >> "$S"
+  say ""
+  say "### llama.cpp at $(git -C "$G/llama.cpp" rev-parse --short origin/master)"
+  for p in ${LIST:-}; do
+    say ""
+    say "#### $p"
+    say '```'
+    case "$p" in
+      grep:*) pat=$(echo "$p" | cut -d: -f2); path=$(echo "$p" | cut -d: -f3-)
+              git -C "$G/llama.cpp" grep -n -E "$pat" origin/master -- "$path" | head -200 >> "$S" 2>&1 ;;
+      */) git -C "$G/llama.cpp" ls-tree --name-only origin/master "$p" >> "$S" 2>&1 ;;
+      *) git -C "$G/llama.cpp" show "origin/master:$p" >> "$S" 2>&1 ;;
+    esac
+    say '```'
+  done
+fi
+
 # tools/hf_quant.py on the real Hugging Face (LIST: owner/repo, or owner/repo:QUANT for its manifest and header check)
 if want hfquant; then
   say ""
