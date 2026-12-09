@@ -145,6 +145,95 @@ class Calibrate(unittest.TestCase):
         self.assertEqual(CAL.pick({}, "a"), "a")
 
 
+class FakeGemma:
+    """mantissa-gemma4: speed = f(lane on, MTP floor, lane threads); the lane and the floor per request."""
+
+    def __init__(self, args, speed, threads=8, mtp=True, starts=None):
+        t = CAL.arg_value(args, "--cpu-threads")
+        self.threads = int(t) if t else threads
+        self.info = {"engine_kind": "gemma4", "cpu_lane": self.threads, "mtp": int(mtp), "mtp_min_p": "0.60",
+                     "tune": "cpu_lane,mtp_min_p"}
+        self.speed, self.last, self.proc = speed, {}, None
+        if starts is not None:
+            starts.append(list(args))
+
+    def generate(self, ids, max_new, sampling, cancel):
+        tune = sampling.get("strata_tune") or {}
+        lane = tune.get("cpu_lane", 1) != 0 and self.threads > 0
+        rate = self.speed(lane, tune.get("mtp_min_p", 0.6), self.threads)
+        for _ in range(max_new):
+            yield 1
+        self.last = {"generated": max_new, "decode_ms": max_new / rate * 1000.0}
+
+
+class FakeInkling(FakeEngine):
+    def __init__(self, args, speed, starts):
+        t = CAL.arg_value(args, "--threads")
+        self.threads = int(t) if t else 12
+        self.info = {"engine_kind": "ik2", "threads": self.threads}
+        self.speed, self.last, self.proc = speed, {}, None
+        self.noise = self.prompt_speed = None
+        starts.append(list(args))
+
+    def generate(self, ids, max_new, sampling, cancel):
+        rate = self.speed(self.threads)
+        for _ in range(max_new):
+            yield 1
+        self.last = {"generated": max_new, "decode_ms": max_new / rate * 1000.0}
+
+
+G4_BASE = ["--model", "m.gguf", "--max-context", "8192", "--mtp", "mtp.gguf"]
+
+
+class CalibrateGemma(unittest.TestCase):
+    def run_with(self, speed, mtp=True, base=G4_BASE):
+        starts = []
+        res = CAL.measure(base, [[1], [2], [3]], lambda a: FakeGemma(a, speed, 8, mtp, starts), say=lambda *_: None,
+                          family="gemma4")
+        return res, starts
+
+    def test_lane_off_when_it_loses(self):
+        # UD-Q2_K_XL on the laptop: 85 tok/s with the lane off, 50 with it on - off, and no thread count measured
+        res, starts = self.run_with(lambda lane, p, t: 50.0 if lane else 85.0)
+        self.assertEqual(res["settings"], {"--cpu-threads": "0"})
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(CAL.apply(G4_BASE, res["settings"], "gemma4")[-2:], ["--cpu-threads", "0"])
+
+    def test_lane_kept_threads_tuned(self):
+        # the lane a gain, and 4 threads 20% faster than 8 (a hybrid CPU's efficiency cores)
+        res, starts = self.run_with(lambda lane, p, t: (60.0 if t == 4 else 50.0) if lane else 40.0)
+        self.assertEqual(res["settings"], {"--cpu-threads": "4"})
+        self.assertEqual(len(starts), 1 + len(CAL.worker_candidates(8)) + 1)
+
+    def test_mtp_floor(self):
+        res, _ = self.run_with(lambda lane, p, t: 60.0 if abs(p - 0.8) < 1e-6 else 50.0)
+        self.assertEqual(res["settings"], {"--mtp-min-p": "0.80"})
+
+    def test_no_mtp_no_floor(self):
+        seen = []
+        res, _ = self.run_with(lambda lane, p, t: seen.append(p) or 50.0, mtp=False)
+        self.assertEqual(res["settings"], {})
+        self.assertEqual(set(seen), {0.6})
+        self.assertNotIn("mtp_min_p", res["report"]["default"])
+
+    def test_old_settings_reset(self):
+        base = G4_BASE + ["--cpu-threads", "0", "--mtp-min-p", "0.4"]
+        _, starts = self.run_with(lambda lane, p, t: 50.0, base=base)
+        self.assertIsNone(CAL.arg_value(starts[0], "--cpu-threads"))
+        self.assertIsNone(CAL.arg_value(starts[0], "--mtp-min-p"))
+
+
+class CalibrateInkling(unittest.TestCase):
+    def test_threads(self):
+        starts = []
+        res = CAL.measure(["--model", "m.gguf", "--threads", "6"], [[1], [2], [3]],
+                          lambda a: FakeInkling(a, lambda t: 40.0 if t == 8 else 35.0, starts), say=lambda *_: None,
+                          family="ik2")
+        self.assertEqual(res["settings"], {"--threads": "8"})
+        self.assertIsNone(CAL.arg_value(starts[0], "--threads"))      # measured from the engine's own count (12)
+        self.assertEqual(len(starts), 1 + len(CAL.worker_candidates(12)) + 1)
+
+
 class SetupIntegration(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -193,6 +282,48 @@ class SetupIntegration(unittest.TestCase):
         self.assertFalse(self.S.calibrate_config(cfg_path))
         self.assertEqual(json.loads(cfg_path.read_text())["args"], BASE)
         self.assertIsNone(self.S.saved_calibration({"args": BASE, "model_name": "m"}))
+
+
+class SetupStep(unittest.TestCase):
+    """mantissa.py's pc_tuning: the setup's last, optional step."""
+
+    def setUp(self):
+        SetupIntegration.setUp(self)
+        import argparse
+        import mantissa as M
+        self.M = M
+        self.calls = []
+        self.saved_cc = self.S.calibrate_config
+        self.S.calibrate_config = lambda p: self.calls.append(p) or True
+        self.cfg_path = Path(self.tmp.name) / "qwen4-35b.json"
+        self.cfg_path.write_text(json.dumps({"exe": "x", "args": list(BASE), "model_name": "qwen4-35b-a3b"}))
+        self.a = lambda **k: argparse.Namespace(**{"yes": True, "keep_config": False, "tune_pc": False,
+                                                  "no_tune_pc": False, **k})
+
+    def tearDown(self):
+        self.S.calibrate_config = self.saved_cc
+        SetupIntegration.tearDown(self)
+
+    def test_not_now_by_default(self):
+        self.assertEqual(self.M.pc_tuning(self.a(), self.cfg_path), self.cfg_path)
+        self.assertEqual(self.calls, [])
+
+    def test_asked_for(self):
+        self.M.pc_tuning(self.a(tune_pc=True), self.cfg_path)
+        self.assertEqual(self.calls, [self.cfg_path])
+
+    def test_models_page_download_skips(self):
+        self.M.pc_tuning(self.a(tune_pc=True, keep_config=True), self.cfg_path)
+        self.assertEqual(self.calls, [])
+
+    def test_earlier_tuning_applied_again(self):
+        cfg = json.loads(self.cfg_path.read_text())
+        st = self.S.load_settings()
+        st.setdefault("calibration", {})[self.S.hardware_key(cfg)] = {"settings": {"--pcie-frac": "0.35"}, "date": "x"}
+        self.S.save_settings(st)
+        self.M.pc_tuning(self.a(), self.cfg_path)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(CAL.arg_value(json.loads(self.cfg_path.read_text())["args"], "--pcie-frac"), "0.35")
 
 
 if __name__ == "__main__":

@@ -1,22 +1,31 @@
-"""Tune the engine's hardware-dependent settings on this PC (run by hand, with a config).
+"""Tune the engine's hardware-dependent settings on this PC (run by hand or at the end of the setup, with a config).
 
-Three settings depend on the machine more than on the model, and the defaults are right for the PC they were
-measured on (a Ryzen 5 7600 + RTX 5070 on PCIe 5):
-  --pcie-frac     the share of the experts missing from VRAM that are copied over PCIe and run on the GPU instead of
-                  on the CPU.  A fast PCIe link and a slow CPU want more; a laptop's x8 link or a fast CPU want less.
-  --spec-min-p    how sure the draft layer must be to extend a verify window by another guess.  A slower CPU pays more
-                  per extra window row (more experts per window), so it wants a higher floor.
-  --pool-workers  the CPU threads that compute experts.  Every physical core is not always best: on hybrid CPUs the
-                  efficiency cores can make the whole window wait for them.
-The first two are measured through one engine (per-request `strata_tune` keys); the worker count needs a restart
-per value.  Decode speed only: the prompt path streams every expert whatever these settings say.
+Some settings depend on the machine more than on the model; the defaults are right for the 8 GB laptop Mantissa is
+measured on (RTX 5070 Laptop, Core Ultra 9 285H, 32 GB), not always for another PC.  Per engine:
+  Qwen4 (mantissa)
+    --pcie-frac     the share of the experts missing from VRAM that are copied over PCIe and run on the GPU instead of
+                    on the CPU.  A fast PCIe link and a slow CPU want more; a laptop's x8 link or a fast CPU want less.
+    --spec-min-p    how sure the draft layer must be to extend a verify window by another guess.  A slower CPU pays
+                    more per extra window row (more experts per window), so it wants a higher floor.
+    --pool-workers  the CPU threads that compute experts.  Every physical core is not always best: on hybrid CPUs the
+                    efficiency cores can make the whole window wait for them.
+  Gemma 4 (mantissa-gemma4)
+    the CPU lane    on, or off (--cpu-threads 0): whether an expert missing from VRAM is computed by the CPU or copied
+                    to the GPU.  It depends on the quant's types and on the CPU: a gain on UD-Q6_K, a loss on UD-Q2_K_XL
+                    on the laptop.
+    --mtp-min-p     how sure the MTP drafter must be to add another guess.
+    --cpu-threads   the lane's threads, while it stays on.
+  Inkling (mantissa-ik2)
+    --threads       its CPU threads.
+The per-request ones are measured through one engine (`strata_tune` keys); the thread counts need a restart per value.
+Decode speed only: the prompt path streams every expert whatever these settings say.
 
 Single measurements are noisy by 10-15% on a laptop (measured on an RTX 5070 Laptop: the GPU at its power limit moves
 its clock by hundreds of MHz, the adaptive expert tier keeps learning, greedy decoding does not always give the same
 text, so the drafts accepted change), and a code prompt decodes much faster than prose.  So every value is measured
 right beside the default, prompt by prompt, and the best one is kept only when it beats the default in each of
-CONFIRM_ROUNDS more pairs and by more than MIN_GAIN overall.  The whole run stops at MAX_SECONDS: what it had not
-confirmed by then stays default.
+CONFIRM_ROUNDS more pairs and by more than MIN_GAIN overall, for sure.  The whole run stops at MAX_SECONDS: what it had
+not confirmed by then stays default.
 
     python tools/calibrate.py <config>.json           # measure and print
 """
@@ -35,8 +44,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 
 MIN_GAIN = 0.03                    # a setting must beat the default by this much to be kept
-PCIE_FRACS = (0.0, 0.35, 0.55, 0.75)
+PCIE_FRACS = (0.0, 0.35, 0.55, 0.75)             # Qwen4
 SPEC_MIN_PS = (0.3, 0.5, 0.7)
+GEMMA_MTP_MIN_PS = (0.4, 0.6, 0.8)                # Gemma 4's MTP drafter
 SWEEP_PAIRS = 2                    # each value against the default, twice (once each going first)
 CONFIRM_ROUNDS = 3                 # the best value against the default again: it must win every round
 MAX_SECONDS = 480                  # past this the measuring stops and the defaults stay (about 4-5 minutes on a laptop)
@@ -46,11 +56,6 @@ PROMPTS = (
     "Explain in two paragraphs how a refrigerator moves heat from inside to outside.",
     "List twelve European capitals with one sentence about each.",
 )
-
-
-def chat_ids(tok, text: str) -> list[int]:
-    return tok.encode(f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
-                      parse_special=True)
 
 
 def arg_value(args: list[str], flag: str) -> str | None:
@@ -162,36 +167,97 @@ class OutOfTime(Exception):
     pass
 
 
+class Knob:
+    """A setting measured in one running engine, a request at a time (`strata_tune` key `key`)."""
+
+    def __init__(self, key: str, label: str, default: float, values, flags):
+        self.key, self.label, self.default = key, label, round(float(default), 2)
+        self.values = [round(float(v), 2) for v in values if round(float(v), 2) != self.default]
+        self.flags = flags              # value -> {flag: value} for the run config
+
+
+class Plan:
+    """What is measured for an engine: its per-request knobs (in order: each one at the best of those before it) and
+    the setting that needs a restart per value (the CPU threads)."""
+
+    def __init__(self, family: str, knobs: list[Knob], restart_flag: str | None = None, restart_default: int | None = None,
+                 restart_label: str = "CPU threads", restart_if=None):
+        self.family, self.knobs = family, knobs
+        self.restart_flag, self.restart_default, self.restart_label = restart_flag, restart_default, restart_label
+        self.restart_if = restart_if or (lambda chosen: True)
+
+
+def _num(info: dict, key: str, default: float) -> float:
+    try:
+        return float(info.get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def plan_for(family: str, info: dict) -> Plan:
+    """Qwen4 (mantissa): the PCIe share and the draft floor per request, the expert pool's workers by restart.
+    Gemma 4 (mantissa-gemma4): the CPU lane on or off and the MTP drafter's floor per request, the lane's threads by
+    restart (only while the lane stays on).  Inkling (mantissa-ik2): its CPU threads by restart."""
+    tune = set(str(info.get("tune") or "").split(","))
+    if family == "gemma4":
+        knobs = []
+        lane = int(_num(info, "cpu_lane", 0))
+        if lane > 0 and "cpu_lane" in tune:
+            knobs.append(Knob("cpu_lane", "CPU lane", 1, (0,), lambda v: {"--cpu-threads": "0"} if v == 0 else {}))
+        if int(_num(info, "mtp", 0)) and "mtp_min_p" in tune:
+            knobs.append(Knob("mtp_min_p", "MTP floor", _num(info, "mtp_min_p", 0.6), GEMMA_MTP_MIN_PS,
+                              lambda v: {"--mtp-min-p": f"{v:.2f}"}))
+        return Plan(family, knobs, "--cpu-threads" if lane > 0 else None, lane or None, "CPU lane threads",
+                    restart_if=lambda chosen: chosen.get("cpu_lane", 1) != 0)
+    if family == "ik2":
+        return Plan(family, [], "--threads", int(_num(info, "threads", 0)) or None)
+    return Plan("qwen", [
+        Knob("pcie_frac", "PCIe share", _num(info, "pcie_frac", 0.55), PCIE_FRACS, lambda v: {"--pcie-frac": f"{v:.2f}"}),
+        Knob("spec_min_p", "draft floor", _num(info, "spec_min_p", 0.5), SPEC_MIN_PS,
+             lambda v: {"--spec-min-p": f"{v:.2f}"}),
+    ], "--pool-workers", int(_num(info, "pool_workers", 0)) or None, "CPU workers")
+
+
+def prompt_ids(tpath: Path, texts=PROMPTS) -> list[list[int]]:
+    """The prompts as the server sends them: the model's own chat template, thinking off."""
+    import strata_tokenizer as ST
+    from serve.frontend import ChatTemplate
+    from serve.server import chat_template_path
+    tok = ST.Tokenizer.from_dir(tpath)
+    tpl = ChatTemplate(chat_template_path(tpath))
+    out = []
+    for t in texts:
+        p = tpl.render([{"role": "user", "content": t}], enable_thinking=False)
+        if p.endswith("<think>"):                       # (a template that opens it whatever it is told: closed empty)
+            p += "\n\n</think>\n\n"
+        out.append(tok.encode(p, parse_special=True))
+    return out
+
+
 def run(cfg: dict, say=print, start_engine=None) -> dict:
-    """Measure on the engine `cfg` describes; returns {"settings": {flag: value}, "report": {...}}.
+    """Measure on the engine `cfg` describes; returns {"settings": {flag: value}, "report": {...}, "family": ...}.
     `start_engine(args)` returns a started engine (serve.server.StrataEngine or a stand-in in tests)."""
     if start_engine is None:
         from serve.server import StrataEngine, child_env
 
         def start_engine(args):
             return StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=child_env(cfg))
-    import strata_tokenizer as ST
-    tpath = Path(cfg["tokenizer"])
-    vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
-    toks = [None] * len(vocab)
-    for t, i in vocab.items():
-        toks[i] = t
-    tok = ST.Tokenizer(toks, (tpath / "merges.txt").read_text(encoding="utf-8").split("\n"),
-                       json.loads((tpath / "token_type.json").read_text()))
-    ids_list = [chat_ids(tok, p) for p in PROMPTS]
+    from serve import models
+    family = models.family(cfg)
+    ids_list = prompt_ids(Path(cfg["tokenizer"]))
     args = list(cfg["args"])
-    if isinstance(cfg.get("gpu"), list) and "--layer-split" not in args:   # several cards: measured as it runs
-        args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
-    return measure(args, ids_list, start_engine, say)
+    if family == "qwen" and isinstance(cfg.get("gpu"), list) and "--layer-split" not in args:
+        args += ["--layer-split", str(cfg.get("layer_split") or "auto")]   # several cards: measured as it runs
+    return measure(args, ids_list, start_engine, say, family=family)
 
 
 def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: float = MAX_SECONDS,
-            clock=time.monotonic) -> dict:
+            clock=time.monotonic, family: str = "qwen") -> dict:
     """Every value is measured against the default right beside it, prompt by prompt; the best is confirmed in
     CONFIRM_ROUNDS more pairs (alternating which goes first) and kept only when it wins every one of them and its
-    median gain is over MIN_GAIN.  Past `budget_s` the measuring stops and what was not confirmed stays default."""
+    gain is sure (sure_gain).  Past `budget_s` the measuring stops and what was not confirmed stays default."""
     t0 = clock()
-    report: dict = {}
+    report: dict = {"family": family}
     settings: dict = {}
 
     def check():
@@ -199,113 +265,108 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
             raise OutOfTime()
 
     say("  Loading the model for the measurements ...")
-    base_args = apply(base_args, {})                   # the product defaults: what the measurements must beat
+    base_args = apply(base_args, {}, family)           # the product defaults: what the measurements must beat
     eng = start_engine(base_args)
-    d_workers = None
     base_rate = None
-    chosen = None
+    plan = plan_for(family, dict(getattr(eng, "info", {}) or {}))
+    dflt = {k.key: k.default for k in plan.knobs}
+    chosen = dict(dflt)
+    name = lambda t: "/".join(f"{t[k]:g}" for k in t) or "-"   # noqa: E731
     try:
-        info = dict(getattr(eng, "info", {}) or {})
-        d_pcie = round(float(info.get("pcie_frac", 0.55)), 2)
-        d_minp = round(float(info.get("spec_min_p", 0.5)), 2)
-        d_workers = int(info.get("pool_workers", 0)) or None
-        dflt = (d_pcie, d_minp)
-        chosen = dflt
-        tune = lambda k: {"pcie_frac": k[0], "spec_min_p": k[1]}   # noqa: E731
-        s = Session(eng, ids_list)
-        s.warm_up()
-        report["default"] = {"pcie_frac": d_pcie, "spec_min_p": d_minp, "pool_workers": d_workers}
-        try:
-            # 1. the PCIe share, at the default draft floor; 2. the draft floor, at the best share
-            sweep = {}
-            for f in [x for x in PCIE_FRACS if round(x, 2) != d_pcie]:
-                check()
-                k = (round(f, 2), d_minp)
-                r = []
-                for i in range(SWEEP_PAIRS):
-                    r += paired(s, tune(dflt), tune(k), flip=bool(i % 2))[2]
-                sweep[k] = gain(r)
-                say(f"    PCIe share {f:.2f}: {100 * (sweep[k] - 1):+.1f}% against {d_pcie:.2f}")
-            best = max(sweep, key=sweep.get) if sweep else dflt
-            best_pcie = best[0] if sweep.get(best, 0) > 1.0 else d_pcie
-            for p in [x for x in SPEC_MIN_PS if round(x, 2) != d_minp]:
-                check()
-                k = (best_pcie, round(p, 2))
-                r = []
-                for i in range(SWEEP_PAIRS):
-                    r += paired(s, tune(dflt), tune(k), flip=bool(i % 2))[2]
-                sweep[k] = gain(r)
-                say(f"    draft floor {p:.2f} (PCIe {best_pcie:.2f}): {100 * (sweep[k] - 1):+.1f}% against the default")
-            report["sweep"] = {f"{k[0]}/{k[1]}": round(v, 3) for k, v in sweep.items()}
-            cand = max(sweep, key=sweep.get) if sweep else dflt
-            # 3. the best against the default again, CONFIRM_ROUNDS pairs: it must win each one
-            if cand != dflt and sweep[cand] > 1.0 + MIN_GAIN:
-                rounds, all_r, rate_d, rate_c = [], [], [], []
-                for i in range(CONFIRM_ROUNDS):
-                    check()
-                    d, c, r = paired(s, tune(dflt), tune(cand), flip=bool(i % 2))
-                    rounds.append(round(gain(r), 3))
-                    all_r += r
-                    rate_d += d
-                    rate_c += c
-                won = all(g > 1.0 for g in rounds) and sure_gain(all_r)
-                report["confirm"] = {"candidate": f"{cand[0]}/{cand[1]}", "rounds": rounds,
-                                     "gain": round(gain(all_r), 3), "kept": won}
-                say(f"    {cand[0]:.2f}/{cand[1]:.2f} again: {', '.join(f'{100 * (g - 1):+.1f}%' for g in rounds)}"
-                    f" -> {'kept' if won else 'not kept (the default stays)'}")
-                if won:
-                    chosen = cand
-                base_rate = statistics.median([x for x in (rate_c if won else rate_d) if x > 0] or [0.0]) or None
-        except OutOfTime:
-            report["out_of_time"] = "sweep"
-            say("    out of time: the default settings stay")
+        report["default"] = {**dflt, **({plan.restart_flag: plan.restart_default} if plan.restart_flag else {})}
+        if plan.knobs:
+            s = Session(eng, ids_list)
+            s.warm_up()
+            try:
+                # 1. each knob's values, the knobs before it at their best so far
+                sweep: list[tuple[dict, float]] = []
+                best = dict(dflt)
+                for knob in plan.knobs:
+                    mine = []
+                    for v in knob.values:
+                        check()
+                        cand = dict(best, **{knob.key: v})
+                        r = []
+                        for i in range(SWEEP_PAIRS):
+                            r += paired(s, dflt, cand, flip=bool(i % 2))[2]
+                        mine.append((cand, gain(r)))
+                        say(f"    {knob.label} {v:g}: {100 * (gain(r) - 1):+.1f}% against the default")
+                    sweep += mine
+                    top = max(mine, key=lambda x: x[1]) if mine else None
+                    if top and top[1] > 1.0:
+                        best = top[0]
+                report["sweep"] = {name(t): round(g, 3) for t, g in sweep}
+                cand, g = max(sweep, key=lambda x: x[1]) if sweep else (dflt, 1.0)
+                # 2. the best against the default again, CONFIRM_ROUNDS pairs: it must win each one
+                if cand != dflt and g > 1.0 + MIN_GAIN:
+                    rounds, all_r, rate_d, rate_c = [], [], [], []
+                    for i in range(CONFIRM_ROUNDS):
+                        check()
+                        d, c, r = paired(s, dflt, cand, flip=bool(i % 2))
+                        rounds.append(round(gain(r), 3))
+                        all_r += r
+                        rate_d += d
+                        rate_c += c
+                    won = all(x > 1.0 for x in rounds) and sure_gain(all_r)
+                    report["confirm"] = {"candidate": name(cand), "rounds": rounds, "gain": round(gain(all_r), 3),
+                                         "kept": won}
+                    say(f"    {name(cand)} again: {', '.join(f'{100 * (x - 1):+.1f}%' for x in rounds)}"
+                        f" -> {'kept' if won else 'not kept (the default stays)'}")
+                    if won:
+                        chosen = cand
+                    base_rate = statistics.median([x for x in (rate_c if won else rate_d) if x > 0] or [0.0]) or None
+            except OutOfTime:
+                report["out_of_time"] = "sweep"
+                say("    out of time: the default settings stay")
     finally:
         close(eng)
-    if chosen != dflt:
-        settings["--pcie-frac"] = f"{chosen[0]:.2f}"
-        settings["--spec-min-p"] = f"{chosen[1]:.2f}"
-    # 4. fewer CPU workers (a restart each), with the chosen settings; the default is measured first and last, and a
+    for knob in plan.knobs:
+        if chosen[knob.key] != knob.default:
+            settings.update(knob.flags(chosen[knob.key]))
+    # 3. fewer CPU threads (a restart each), with the chosen settings; the default is measured first and last, and a
     # count is kept only when it beats both by more than MIN_GAIN, for sure (a restart's cache and clocks are never the
     # same)
-    if d_workers and len(worker_candidates(d_workers)) > 1 and "out_of_time" not in report:
-        tuned = with_arg(with_arg(base_args, "--pcie-frac", f"{chosen[0]:.2f}"), "--spec-min-p", f"{chosen[1]:.2f}")
-        cands = worker_candidates(d_workers)
+    d_w = plan.restart_default
+    if plan.restart_flag and d_w and len(worker_candidates(d_w)) > 1 and "out_of_time" not in report and \
+            plan.restart_if(chosen):
+        tuned = list(base_args)
+        for f, v in settings.items():
+            tuned = with_arg(tuned, f, v)
         by_workers: dict = {}
         try:
-            for w in cands + [d_workers]:
+            for w in worker_candidates(d_w) + [d_w]:
                 check()
-                say(f"  Measuring with {w} CPU workers (restarts the engine) ...")
-                e = start_engine(with_arg(tuned, "--pool-workers", None if w == d_workers else str(w)))
+                say(f"  Measuring with {w} {plan.restart_label} (restarts the engine) ...")
+                e = start_engine(with_arg(tuned, plan.restart_flag, None if w == d_w else str(w)))
                 try:
                     sw = Session(e, ids_list)
                     sw.warm_up(1)
                     by_workers.setdefault(w, []).append(sw.rates() + sw.rates())
-                    say(f"    {w} workers: {statistics.median([x for x in by_workers[w][-1] if x > 0] or [0.0]):.1f} tok/s")
+                    say(f"    {w}: {statistics.median([x for x in by_workers[w][-1] if x > 0] or [0.0]):.1f} tok/s")
                 finally:
                     close(e)
         except OutOfTime:
-            report["out_of_time"] = "workers"
-            say("    out of time: the worker count stays")
-        dw = by_workers.get(d_workers, [])
-        best_w, best_g = d_workers, 1.0 + MIN_GAIN
+            report["out_of_time"] = "threads"
+            say("    out of time: the thread count stays")
+        dw = by_workers.get(d_w, [])
+        best_w, best_g = d_w, 1.0 + MIN_GAIN
         for w, runs in by_workers.items():
-            if w == d_workers or len(dw) < 2:
+            if w == d_w or len(dw) < 2:
                 continue
-            each = [ratios(d, runs[0]) for d in dw]
-            g = min(gain(r) for r in each)
+            g = min(gain(ratios(d, runs[0])) for d in dw)
             both = [math.sqrt(a * b) if a > 0 and b > 0 else 0.0 for a, b in zip(dw[0], dw[1])]  # the default's two
             if g > best_g and sure_gain(ratios(both, runs[0])):
                 best_w, best_g = w, g
-        report["workers"] = {str(k): [round(statistics.median([x for x in r if x > 0] or [0.0]), 1) for r in v]
+        report["threads"] = {str(k): [round(statistics.median([x for x in r if x > 0] or [0.0]), 1) for r in v]
                              for k, v in by_workers.items()}
-        if best_w != d_workers:
-            settings["--pool-workers"] = str(best_w)
+        if best_w != d_w:
+            settings[plan.restart_flag] = str(best_w)
             base_rate = statistics.median([x for x in by_workers[best_w][0] if x > 0] or [0.0])
         elif dw:
             base_rate = statistics.median([x for r in dw for x in r if x > 0] or [0.0])
     report["seconds"] = round(clock() - t0)
     report["tok_s"] = round(base_rate, 1) if base_rate else None
-    return {"settings": settings, "report": report}
+    return {"settings": settings, "report": report, "family": family}
 
 
 def close(eng):
@@ -321,15 +382,20 @@ def close(eng):
         proc.kill()
 
 
-DEFAULTS = {"--pcie-frac": None, "--spec-min-p": "0.5", "--pool-workers": None}   # None: the engine's own choice
+# what a calibration may set, per engine, and the product default each goes back to (None: the engine's own choice)
+DEFAULTS = {
+    "qwen": {"--pcie-frac": None, "--spec-min-p": "0.5", "--pool-workers": None},
+    "gemma4": {"--cpu-threads": None, "--mtp-min-p": None},
+    "ik2": {"--threads": None},
+}
 
 
-def apply(args: list[str], settings: dict) -> list[str]:
+def apply(args: list[str], settings: dict, family: str = "qwen") -> list[str]:
     """`args` with the calibrated settings; a setting the calibration did not change goes back to the product
-    default (setup's --spec-min-p 0.5, the engine's own PCIe share and worker count), so an older calibration's
-    values never linger."""
+    default (Qwen4: setup's --spec-min-p 0.5, the engine's own PCIe share and worker count; Gemma 4 and Inkling: the
+    engine's own), so an older calibration's values never linger."""
     out = list(args)
-    for flag, default in DEFAULTS.items():
+    for flag, default in DEFAULTS.get(family, DEFAULTS["qwen"]).items():
         out = with_arg(out, flag, settings.get(flag, default))
     return out
 

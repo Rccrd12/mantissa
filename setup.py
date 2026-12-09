@@ -445,6 +445,12 @@ def gpus():
             unified = integrated[key] if key in integrated else (key in umem and not reported)
             if not reported:
                 vram = ram_gb() if unified else 0.0
+            cap = os.environ.get("MANTISSA_TEST_VRAM_GB", "")   # (.github/gpu-job.sh's part pctune: a 16 GB card set
+            if cap and not unified:                             #  up as an 8 GB one, the rest held by a ballast)
+                try:
+                    vram = min(vram, float(cap))
+                except ValueError:
+                    pass
             found.append({"index": int(idx), "name": name, "vram_gb": vram, "arch": cc.replace(".", ""),
                           "driver": drv, "pci": bus, "unified_memory": unified})
         except ValueError:
@@ -760,14 +766,14 @@ def calibrate_config(cfg_path: Path) -> bool:
     import calibrate as CAL
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     say()
-    say("  Tuning Mantissa for this PC: the output speed is measured with a few engine settings (the PCIe share, the")
-    say("  draft depth, the CPU threads). It takes about 5-10 minutes; the PC is busy meanwhile.")
+    say("  Tuning Mantissa for this PC: the output speed is measured with a few engine settings (the CPU threads, and")
+    say("  for some models the CPU lane, the PCIe share or the drafter). About 5 minutes; the PC is busy meanwhile.")
     try:
         res = CAL.run(cfg, say=say)
     except Exception as e:                             # never stops an install: the defaults stay
         warn(f"the tuning did not finish ({e}): the default settings stay")
         return False
-    cfg["args"] = CAL.apply(cfg["args"], res["settings"])
+    cfg["args"] = CAL.apply(cfg["args"], res["settings"], res.get("family", "qwen"))
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     st = load_settings()
     st.setdefault("calibration", {})[hardware_key(cfg)] = {"settings": res["settings"], "tok_s": res["report"].get("tok_s"),

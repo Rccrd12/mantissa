@@ -50,6 +50,10 @@ WEB = ROOT / "serve" / "web"
 # mantissa.py's steps (setup.step), as the terminal's screen names them
 STEPS = {1: "This PC", 2: "Choices", 3: "Download", 4: "Download", 5: "Download", 6: "Preparing", 7: "Preparing",
          8: "Preparing", 9: "Speed test"}     # (the page lists the steps of one name as one)
+TUNE_LABEL = "Tune Mantissa for this PC at the end"      # the choices card's box (mantissa.py's pc_tuning)
+TUNE_ABOUT = ("About 5 minutes, with the PC busy: Mantissa measures a few engine settings on this PC (the CPU "
+              "threads, and for some models the CPU lane or the PCIe share) and keeps one only when it is faster. "
+              "Without it, the settings measured on the PC Mantissa is made on.")
 RETRY_EXIT = 77                     # the setup failed and Try again was pressed: Mantissa.exe starts it again
 OUT_KEEP = 2000                     # a step's output lines the page can show (the log keeps all of them)
 POLL_S = 20.0                       # GET /api/state's longest wait for a change
@@ -334,11 +338,12 @@ class Board:
         """The choices' card: spec = {"question", "intro", "models": [{"id", "label", "note", "about", "measure",
         "quants": [{"id", "label", "size_gb", "need_gb", "sub", "note", "about", "memory": [a text per context]}],
         "quant", "contexts": [{"value", "label", "note"}], "context"}], "model", "path", "measure_label",
-        "measure_about"} - the page keeps what is chosen; answer() checks it."""
+        "measure_about", "tune_label", "tune_about"} - the page keeps what is chosen; answer() checks it.  tune_label:
+        a box (off at first) for the tuning for this PC at the end, whatever the model."""
         self.ask_page("choices", fut, spec.get("question") or "Your choices", list(spec.get("intro") or []), [], [], 0,
                       [], [])
-        self.question.update({k: spec[k] for k in ("models", "model", "path", "measure_label", "measure_about")
-                              if k in spec})
+        self.question.update({k: spec[k] for k in ("models", "model", "path", "measure_label", "measure_about",
+                                                   "tune_label", "tune_about") if k in spec})
         self.question["can_pick"] = os.name == "nt"
 
     def ev_locate(self, question: str, intro: list, download: str, fut: Future) -> None:
@@ -360,7 +365,8 @@ class Board:
         if info["error"]:
             return None
         return {"model": m["id"], "quant": qu["id"], "context": int(ctx["value"]), "folder": info["path"],
-                "measure": bool(m.get("measure")) and bool(value.get("measure"))}
+                "measure": bool(m.get("measure")) and bool(value.get("measure")),
+                "tune": bool(q.get("tune_label")) and bool(value.get("tune"))}
 
     def ev_folder(self, question: str, intro: list, default: str, need_gb: float, sub: str, fut: Future) -> None:
         """Where the models go: a path, typed or picked (Browse... : Windows' own folder dialog)."""
@@ -898,6 +904,7 @@ def demo_body(fast: float = 1.0):
                     "quant": 0, "contexts": ctx(["16K", "32K", "64K", "128K"], "64K"), "context": 2}],
         "model": 0, "path": str(Path.home() / "Mantissa-data" / "models"),
         "measure_label": "Measure the speed at the end",
+        "tune_label": TUNE_LABEL, "tune_about": TUNE_ABOUT,
         "measure_about": "10-40 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
                          "it uses DFlash 2."})
     if got is None:

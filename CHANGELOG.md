@@ -151,6 +151,23 @@ chat's own instructions). Without it the model wrote `lim(x→0) (e^x − 1)/x²
 now it is drawn as MathML, as Lumo draws it. Only the page sends it: the API's own clients (Lumo, agents, scripts) get
 nothing added. The left sides of `aligned` rows are now set right, so their `=` line up.
 
+**Tuning for this PC: every model, and an optional last step of the setup.** `tools/calibrate.py` measured Qwen4's
+settings only. Now:
+- **Gemma 4:** the CPU lane, on or off, is measured on this PC with this quant. On the RTX 5070 Laptop it is a gain on
+  UD-Q6_K (10.4 → 14.6 tok/s) and a loss on UD-Q2_K_XL (85 → 50). The MTP drafter's floor (`--mtp-min-p` 0.4 / 0.6 /
+  0.8) is measured too, and so are the lane's threads while the lane stays on. `mantissa-gemma4` takes `cpu_lane=0` and
+  `mtp_min_p=` for one request (`strata_tune`), so these are measured without a restart; its INFO line says what it
+  takes (`mtp=`, `mtp_min_p=`, `tune=`).
+- **Inkling:** its CPU threads (`--threads`); `mantissa-ik2`'s INFO line now says how many it runs (`threads=`).
+- **On another card:** `.github/gpu-job.sh`'s part `pctune` sets the card up as an 8 GB one: the setup is told
+  so (`MANTISSA_TEST_VRAM_GB`), and a ballast holds the rest of the card. A 16 GB RTX 4060 Ti stands in for an 8 GB
+  RTX 4060. For each model it benches the defaults, runs the tuning, and benches what the tuning kept. Beside that it
+  measures what the hardware allows (`tools/hw_bandwidth.cu`: the GPU's memory, PCIe and the RAM).
+- **The setup:** in the app's window, the choices card has a "Tuning" box, "Tune Mantissa for this PC at the end", off
+  at first, for every model (about 5 minutes, with the PC busy). In a terminal the setup asks at its end, "no" by
+  default. `--tune-pc` measures without asking, `--no-tune-pc` skips it. A setup run again on the same PC and model
+  applies the earlier tuning without measuring again.
+
 **The hardware tuning (`tools/calibrate.py`) no longer mistakes noise for a better setting.** On an 8 GB laptop one
 measurement of the same setting moves by 10-15% (the GPU at its power limit moves its clock by hundreds of MHz, the
 expert cache keeps learning, greedy decoding does not always give the same text), and a code prompt decodes much faster

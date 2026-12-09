@@ -280,8 +280,8 @@ function folderField(q) {
 }
 
 // ------------------------------------------------------------------------------------------------ the choices
-/** Every choice on one card (the model, its quant, the context, the folder, the drafter measured or not), set to
-    what fits this PC; Install sends them all.  Nothing is asked after it. */
+/** Every choice on one card (the model, its quant, the context, the folder, the drafter measured or not, the tuning
+    for this PC or not), set to what fits this PC; Install sends them all.  Nothing is asked after it. */
 let form = {};
 
 const chosenModel = (q) => q.models[form.model];
@@ -289,7 +289,7 @@ const chosenQuant = (q) => chosenModel(q).quants[form.quant];
 
 function choicesForm(q) {
   const m = q.models[q.model];
-  form = { model: q.model, quant: m.quant, context: m.context, folder: q.path, measure: true };
+  form = { model: q.model, quant: m.quant, context: m.context, folder: q.path, measure: true, tune: false };
   bad.folder = bad.have = false;
   const row = (label, id, ...kids) => h("div", { class: "row", id }, h("div", { class: "row__label" }, label),
                                         h("div", { class: "row__ctl" }, ...kids));
@@ -305,7 +305,12 @@ function choicesForm(q) {
           h("input", { type: "checkbox", id: "measure", checked: true,
                         onchange: (e) => { form.measure = e.target.checked; } }),
           h("span", {}, q.measure_label)),
-        h("p", { class: "row__about" }, q.measure_about)))];
+        h("p", { class: "row__about" }, q.measure_about)),
+    q.tune_label ? row("Tuning", "row-tune", h("label", { class: "tick" },
+          h("input", { type: "checkbox", id: "tune", checked: false,
+                        onchange: (e) => { form.tune = e.target.checked; } }),
+          h("span", {}, q.tune_label)),
+        h("p", { class: "row__about" }, q.tune_about)) : null)];
 }
 
 /** The card after a change: what the model chosen offers (its quants, contexts), what it downloads. */

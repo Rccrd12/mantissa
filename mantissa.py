@@ -2406,11 +2406,44 @@ def set_up(a, prev: dict) -> Path | None:
         family = window_choices(a, prev, pc, of) if in_window() and not a.context and not a.model_dir else None
         family, choosing = family or choose_family(a, prev, pc), True
     if family == "ik2":
-        return set_up_inkling(a, of("ik2"), pc, prev)
+        return pc_tuning(a, set_up_inkling(a, of("ik2"), pc, prev))
     if family == "gemma4":
-        return set_up_gemma4(a, of("gemma4"), pc, prev)
+        return pc_tuning(a, set_up_gemma4(a, of("gemma4"), pc, prev))
     S.model_named(QWEN_SHOWN)
-    return set_up_qwen(a, of("qwen"), pc, choosing)
+    return pc_tuning(a, set_up_qwen(a, of("qwen"), pc, choosing))
+
+
+def pc_tuning(a, cfg_path: Path | None) -> Path | None:
+    """The setup's last, optional step: the engine's settings that depend on the PC (tools/calibrate.py - the CPU
+    threads, the CPU lane, the PCIe share, the drafter's floor) measured here, about 5 minutes with the PC busy.  An
+    earlier tuning of this PC and model is applied again without asking; else asked, "not now" the default (--yes:
+    not now, --tune-pc: measured).  The Models page's downloads (--keep-config) skip it."""
+    if cfg_path is None or getattr(a, "keep_config", False) or getattr(a, "no_tune_pc", False) or \
+            not Path(cfg_path).is_file():
+        return cfg_path
+    cfg = read_json(Path(cfg_path))
+    saved = S.saved_calibration(cfg)
+    if saved is not None and not getattr(a, "tune_pc", False):
+        sys.path.insert(0, str(HERE / "tools"))
+        import calibrate as CAL
+        cfg["args"] = CAL.apply(cfg["args"], saved.get("settings") or {}, config_family(cfg))
+        Path(cfg_path).write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        ok("tuned for this PC on " + str(saved.get("date") or "an earlier setup") + ": " +
+           (", ".join(f"{k} {v}" for k, v in (saved.get("settings") or {}).items()) or "the default settings"))
+        return cfg_path
+    if not getattr(a, "tune_pc", False):
+        if in_window():                                # (the window asks on its choices card: nothing after it)
+            return cfg_path
+        else:
+            say()
+            say("  Optional: Mantissa can measure a few engine settings on this PC (the CPU threads, and for some models")
+            say("  the CPU lane, the PCIe share or the drafter): about 5 minutes, with the PC busy.")
+            if ask("  Tune it now? (y/n)", ["y", "n"], "n", a.yes) != "y":
+                return cfg_path
+    if S.UI is not None:
+        S.UI.step(10, "tuning for this PC")
+    S.calibrate_config(Path(cfg_path))
+    return cfg_path
 
 
 def inkling_gpu(pc: dict) -> dict | None:
@@ -2609,13 +2642,15 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
     # (the MTP drafter of Qwen's updated MTP layer drafts when the setup can download it: write_config_qwen)
     drafter = "the DFlash 2 drafter" if not tier["small"] and dm and (getattr(a, "mtp_from_model", False) or
                                                                        qwen_mtp_model() is None) else "the MTP drafter"
+    import setup_web                                   # (the card's texts)
     got = S.UI.choices({
         "question": "How should Mantissa be set up?",
         "intro": ["All set to what fits this PC best. Change what you like, then Install."],
         "models": models, "model": first, "path": str(folder),
         "measure_label": "Measure the speed at the end",
         "measure_about": "10-40 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
-                         f"it uses {'DFlash 2' if drafter.startswith('the DFlash') else 'the MTP drafter'}."})
+                         f"it uses {'DFlash 2' if drafter.startswith('the DFlash') else 'the MTP drafter'}.",
+        "tune_label": setup_web.TUNE_LABEL, "tune_about": setup_web.TUNE_ABOUT})
     if not got:
         return None
     if got["model"] == "gemma4" and got.get("quant"):
@@ -2627,6 +2662,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         a.drafting = "measure" if got["measure"] else "on"
         if not got["measure"]:
             S.UI.plan(QWEN_STEPS_NO_9)
+    a.tune_pc = bool(got.get("tune")) or getattr(a, "tune_pc", False)
     a.context = got["context"]
     a.models_dir = got["folder"]
     a.download_model = True
@@ -5097,6 +5133,11 @@ def main() -> int:
     ap.add_argument("--bench", action="store_true", help="a standard speed test of the installed model (a few "
                                                          "minutes, with the server stopped): decode on three questions "
                                                          "and prefill at 2k / 8k tokens; writes mantissa-bench.txt")
+    ap.add_argument("--tune-pc", dest="tune_pc", action="store_true",
+                    help="at the end of the setup, measure the engine settings that depend on this PC "
+                         "(tools/calibrate.py, about 5 minutes) without asking")
+    ap.add_argument("--no-tune-pc", dest="no_tune_pc", action="store_true",
+                    help="skip the setup's optional tuning for this PC (an earlier one is not applied again either)")
     ap.add_argument("--calibrate", "--speed-calibration", dest="calibrate", action="store_true",
                     help="measure on this PC whether the MTP drafter decodes faster than without it and keep the "
                          "faster, then start the model (with --no-start: only measure)")

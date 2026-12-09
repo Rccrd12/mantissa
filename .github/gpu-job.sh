@@ -18,6 +18,12 @@ PY=$HOME/mantissa-ab/head/.venv/bin/python
 PARTS=${PARTS:-all}
 want() { [[ ",$PARTS," == *",all,"* || ",$PARTS," == *",$1,"* ]]; }
 say "parts: $PARTS"
+# pctune alone: its own script (.github/gpu-pctune.sh), without the Gemma 4 reference below (a fresh card would spend
+# half an hour building it and llama.cpp for sm_120)
+if [ "$PARTS" = pctune ]; then
+  OUT=$OUT S=$S PY=$PY REPO_DIR=$REPO_DIR bash .github/gpu-pctune.sh
+  exit $?
+fi
 
 say "## Kernels"
 say ""
@@ -989,8 +995,14 @@ if [[ ",$PARTS," == *",e2e,"* ]]; then
   say '```'
 fi
 
+
 # manifest (only when named): LIST entries REPO:QUANT, each quant's pinned download manifest from Hugging Face
 # (tools/hf_quant.py: the files' sizes and sha256 at one revision, the header looked at), printed whole in the summary
+# pctune with other parts: after them (.github/gpu-pctune.sh)
+if [[ ",$PARTS," == *",pctune,"* ]]; then
+  OUT=$OUT S=$S PY=$PY REPO_DIR=$REPO_DIR bash .github/gpu-pctune.sh
+fi
+
 if [[ ",$PARTS," == *",manifest,"* ]]; then
   say ""
   say "## download manifests"

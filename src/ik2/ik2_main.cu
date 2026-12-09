@@ -8238,8 +8238,8 @@ int main(int argc, char** argv) {
             return true;
         };
 
-        std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d parallel=%d\n",
-                    g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0, g_parallel);
+        std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d parallel=%d "
+                    "threads=%d\n", g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0, g_parallel, threads);
         for (int s = 0; s < g_parallel; ++s) reset_slot(s);
         CU(cudaStreamSynchronize(g_s));
         std::printf("READY %d stop multi=%d\n", ctx, g_parallel);
@@ -9209,8 +9209,9 @@ int main(int argc, char** argv) {
         }
         vram_follow(false);   // (the room the first request's own buffers need, before they are made)
         if (serve_mantissa) {
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d vision_lend=%lld\n",
-                        g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0, (long long) vision_lend_bytes());
+            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d vision_lend=%lld "
+                        "threads=%d\n", g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0, (long long) vision_lend_bytes(),
+                        threads);
             std::printf("READY %d stop\n", ctx);
         } else {
             std::printf("@READY ctx %d\n", ctx);
