@@ -52,7 +52,7 @@ if want kernels && nvcc -O3 -std=c++17 --use_fast_math -arch=sm_120 -Iinclude -I
   "$HOME/plain_fmt_test" > "$OUT/plain.txt" 2>&1
   say "- plain formats (grouped dots, dequant): exit $? ($(tail -1 "$OUT/plain.txt"))"
   grep -E '^FAIL' "$OUT/plain.txt" | head -8 | sed 's/^/    /' | tee -a "$S"
-  grep -E 'largest|dequant' "$OUT/plain.txt" | sed 's/^/    /' >> "$S"
+  grep -E "largest|dequant|BF16" "$OUT/plain.txt" | sed 's/^/    /' >> "$S"
 elif want kernels; then
   say "- plain formats: build FAILED"; tail -20 "$OUT/plain-build.log" | sed 's/^/    /' | tee -a "$S"
 fi

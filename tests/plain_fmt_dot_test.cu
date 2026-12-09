@@ -146,6 +146,49 @@ int main() {
         std::printf("%s %-5s dequant: FP32 rel err %.1e, FP16 %.1e\n", ok ? "ok  " : "FAIL", names[ti], e32, e16);
         cudaFree(dw); cudaFree(dd); cudaFree(dh);
     }
+    // BF16 weights (Fmt<30>) against a CPU sum over the unquantized x: the Q8_1 rounding's tolerance
+    {
+        const int n_in = 2048, n_out = 512;
+        std::vector<uint16_t> w((size_t) n_in * n_out);
+        std::vector<float> wf(w.size());
+        std::normal_distribution<float> nd(0.0f, 0.05f);
+        for (size_t i = 0; i < w.size(); ++i) {
+            const float f = nd(rng);
+            uint32_t u; std::memcpy(&u, &f, 4);
+            w[i] = (uint16_t) (u >> 16);
+            const uint32_t b = (uint32_t) w[i] << 16; std::memcpy(&wf[i], &b, 4);
+        }
+        for (int ncols : {1, 3, 8}) {
+            std::vector<float> x((size_t) ncols * n_in);
+            std::normal_distribution<float> xd(0.0f, 1.0f);
+            for (float& v : x) v = xd(rng) + 0.2f;
+            uint16_t* dw; float *dx, *dy; void* dq;
+            cudaMalloc(&dw, w.size() * 2); cudaMalloc(&dx, x.size() * 4);
+            cudaMalloc(&dq, (size_t) ncols * (n_in / 32) * 36); cudaMalloc(&dy, (size_t) ncols * n_out * 4);
+            cudaMemcpy(dw, w.data(), w.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+            k::native_quantize_q8_1(dx, dq, n_in, ncols, st);
+            k::iq_mmvq(30, dw, dq, dy, n_in, n_out, ncols, st);
+            cudaStreamSynchronize(st);
+            std::vector<float> y((size_t) ncols * n_out);
+            cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+            double worst = 0;
+            for (int c = 0; c < ncols; ++c)
+                for (int r = 0; r < n_out; ++r) {
+                    double ref = 0, mag = 0;
+                    for (int i = 0; i < n_in; ++i) {
+                        const double p = (double) wf[(size_t) r * n_in + i] * x[(size_t) c * n_in + i];
+                        ref += p; mag += std::fabs(p);
+                    }
+                    worst = std::fmax(worst, std::fabs(y[(size_t) c * n_out + r] - ref) / (mag + 1e-30));
+                }
+            ++runs;
+            const bool ok = worst < 2e-2;
+            if (!ok) ++fails;
+            std::printf("%s BF16  grouped dot ncols %d: rel err %.2e (vs the CPU over unquantized x)\n", ok ? "ok  " : "FAIL", ncols, worst);
+            cudaFree(dw); cudaFree(dx); cudaFree(dq); cudaFree(dy);
+        }
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::printf("CUDA error %s\n", cudaGetErrorString(e)); ++fails; }
     std::printf("%d runs, %d failed\n", runs, fails);

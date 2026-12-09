@@ -388,6 +388,22 @@ __device__ __forceinline__ float vec_dot_q8_0_q8_1(const void* __restrict__ vbq,
     return __half2float(b->d) * __low2float(bq8_1->ds) * sumi;
 }
 
+// BF16 weights (unsloth's Qwen4 UD-Q8_K_XL keeps one layer's experts unquantized) against the Q8_1 activations: a
+// call covers 8 of a 32-value run (iqs 0, 2, 4, 6: the activation's ints iqs and iqs + 1), FP32 sums
+__device__ __forceinline__ float vec_dot_bf16_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const uint16_t* w = (const uint16_t*) vbq + (size_t) kbx * 32 + 4 * iqs;
+    float sum = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int q = get_int_b4(bq8_1->qs, iqs + h);
+#pragma unroll
+        for (int b = 0; b < 4; ++b)
+            sum += __uint_as_float((uint32_t) w[4 * h + b] << 16) * (float) (int8_t) (q >> (8 * b));
+    }
+    return sum * __low2float(bq8_1->ds);
+}
+
 // Q5_0 (vecdotq.cuh's vec_dot_q5_0_q8_1 + _impl<VDR 2>, unchanged): unsloth's Qwen3.8 UD-IQ2_XS keeps one layer's
 // routed down experts (blk.4) in this format.  One call covers half a 32-value block (iqs 0 or 2).
 __device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
@@ -514,6 +530,8 @@ template<> struct Fmt<7> { static constexpr int qk = 32, ipb = 2, step = 2;    /
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_1_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<8> { static constexpr int qk = 32, ipb = 4, step = 2;    // Q8_0: QI8_0 8 / VDR 2
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q8_0_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<30> { static constexpr int qk = 32, ipb = 4, step = 2;   // BF16, a 32-value run as a "block"
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_bf16_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<6> { static constexpr int qk = 32, ipb = 2, step = 2;    // Q5_0: QI5_0 4 / VDR 2
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_0_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<21> { static constexpr int qk = 256, ipb = 8, step = 2;
@@ -865,7 +883,7 @@ bool launch_gu_half(int ty, dim3 grid, cudaStream_t s, const unsigned long long*
         MANTISSA_GU_HALF(16) MANTISSA_GU_HALF(17) MANTISSA_GU_HALF(18) MANTISSA_GU_HALF(19) MANTISSA_GU_HALF(20)
         MANTISSA_GU_HALF(21) MANTISSA_GU_HALF(22) MANTISSA_GU_HALF(23) MANTISSA_GU_HALF(29)
         MANTISSA_GU_HALF(2) MANTISSA_GU_HALF(3) MANTISSA_GU_HALF(6) MANTISSA_GU_HALF(7) MANTISSA_GU_HALF(8)
-        MANTISSA_GU_HALF(39)
+        MANTISSA_GU_HALF(39) MANTISSA_GU_HALF(30)
         default: return false;
     }
 #undef MANTISSA_GU_HALF
@@ -1535,7 +1553,7 @@ bool is_iq(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 |
 bool iq_supported(int t) noexcept { return is_iq(t); }
 // iq_dequant_f16 / dq_dispatch's other formats (the plain ones, Q2_K, MXFP4): not i-quants, so iq_supported() and the
 // paths keyed on it stay as they were; dequant_f16 routes these here
-bool iq_dequant_plain(int t) noexcept { return t == 2 || t == 3 || t == 7 || t == 8 || t == 10 || t == 39; }
+bool iq_dequant_plain(int t) noexcept { return t == 2 || t == 3 || t == 7 || t == 8 || t == 10 || t == 39 || t == 30; }
 bool embed_supported(int t) noexcept { return is_iq(t) || t == 8 || t == 12 || t == 13 || t == 14 || t == 30 || iq_dequant_plain(t); }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
@@ -1600,6 +1618,7 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
         case 6: launch_mmvq<6>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
         case 7: launch_mmvq<7>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
         case 8: launch_mmvq<8>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
+        case 30: launch_mmvq<30>(W, rb, X, y, n_in, n_out, ncols, grid, block, s); break;
         default: std::fprintf(stderr, "iq_mmvq: type %d is not supported\n", t); std::exit(1);
     }
     check("iq_mmvq");
@@ -1701,7 +1720,7 @@ static bool expert_fuse() {
 static int down_calls(int t, int64_t n_ff) {
     switch (t) {
         case 2: case 3: case 6: case 7: case 20: case 39: return (int) (n_ff / 32) * 2;
-        case 8: return (int) (n_ff / 32) * 4;
+        case 8: case 30: return (int) (n_ff / 32) * 4;
         case 42: return (int) (n_ff / 64) * 2;
         case 10: case 11: case 12: case 13: return (int) (n_ff / 256) * 16;
         case 14: return (int) (n_ff / 256) * 32;
@@ -1736,7 +1755,7 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // (Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q8_0 / MXFP4: the plain formats of unsloth's larger quants, since 2026-12-09)
     const auto has_kernel = [](int t) {
         return (t >= 10 && t <= 14) || (t >= 16 && t <= 23) || t == 29 || t == 42 || t == 2 || t == 3 || t == 6 ||
-               t == 7 || t == 8 || t == 39;
+               t == 7 || t == 8 || t == 39 || t == 30;
     };
     if (!has_kernel(L.gu_type) || !has_kernel(L.d_type)) {
         std::fprintf(stderr, "native_expert_grouped: no kernel for gate/up type %d, down type %d\n", L.gu_type, L.d_type);
@@ -1788,6 +1807,7 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         case 7: strata::kernels::pdl::launch(native_gu_kernel<7>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
         case 8: strata::kernels::pdl::launch(native_gu_kernel<8>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
         case 39: strata::kernels::pdl::launch(native_gu_kernel<39>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
+        case 30: strata::kernels::pdl::launch(native_gu_kernel<30>, ggu, 256, 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, wide); break;
         default: std::fprintf(stderr, "native_expert_grouped: gate/up type %d\n", L.gu_type); return false;
     }
     check("native_expert_grouped/gu");
@@ -1808,6 +1828,7 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         case 7: strata::kernels::pdl::launch(native_down_kernel<7>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
         case 8: strata::kernels::pdl::launch(native_down_kernel<8>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
         case 39: strata::kernels::pdl::launch(native_down_kernel<39>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 30: strata::kernels::pdl::launch(native_down_kernel<30>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
         case 18: strata::kernels::pdl::launch(native_down_kernel<18>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
         case 20: strata::kernels::pdl::launch(native_down_kernel<20>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
         case 23: strata::kernels::pdl::launch(native_down_kernel<23>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
