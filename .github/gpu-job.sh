@@ -738,3 +738,21 @@ if [[ ",$PARTS," == *",e2e,"* ]]; then
   df -h "$HOME" | tail -1 >> "$S"
   say '```'
 fi
+
+# manifest (only when named): LIST entries REPO:QUANT, each quant's pinned download manifest from Hugging Face
+# (tools/hf_quant.py: the files' sizes and sha256 at one revision, the header looked at), printed whole in the summary
+if [[ ",$PARTS," == *",manifest,"* ]]; then
+  say ""
+  say "## download manifests"
+  for e in ${LIST:-}; do
+    repo=${e%%:*}; q=${e#*:}
+    say ""
+    say "=== $repo $q"
+    say '```json'
+    timeout 600 "$PY" tools/hf_quant.py manifest "$repo" "$q" --out "$OUT/manifest-$q.json" > "$OUT/manifest-$q.txt" 2>&1
+    rc=$?
+    if [ -s "$OUT/manifest-$q.json" ]; then cat "$OUT/manifest-$q.json" >> "$S"; else tail -8 "$OUT/manifest-$q.txt" >> "$S"; fi
+    say '```'
+    say "exit $rc"
+  done
+fi

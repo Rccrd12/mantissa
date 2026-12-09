@@ -1553,7 +1553,7 @@ bool is_iq(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 |
 bool iq_supported(int t) noexcept { return is_iq(t); }
 // iq_dequant_f16 / dq_dispatch's other formats (the plain ones, Q2_K, MXFP4): not i-quants, so iq_supported() and the
 // paths keyed on it stay as they were; dequant_f16 routes these here
-bool iq_dequant_plain(int t) noexcept { return t == 2 || t == 3 || t == 7 || t == 8 || t == 10 || t == 39 || t == 30; }
+bool iq_dequant_plain(int t) noexcept { return t == 2 || t == 3 || t == 6 || t == 7 || t == 8 || t == 10 || t == 39 || t == 30; }
 bool embed_supported(int t) noexcept { return is_iq(t) || t == 8 || t == 12 || t == 13 || t == 14 || t == 30 || iq_dequant_plain(t); }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
