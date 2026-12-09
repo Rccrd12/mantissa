@@ -128,6 +128,29 @@ with the speeds measured on 8 to 24 GB: [INKLING2-MINI.md](INKLING2-MINI.md).
 
 - **Thinking levels:** none, low, medium, high and xhigh.
 
+### Anyone else's Inkling 2 Mini and Gemma 4 files
+
+As for Qwen4-35B-A3B ([above](#files-of-anyone-elses)), the setup takes a fine-tune of Inkling 2 Mini or of Gemma 4
+26B-A4B, or a quant someone made of it, from any Hugging Face repository or from this PC:
+
+```
+./mantissa.sh --setup --inkling-repo ORG/NAME --inkling-quant Q4_K_M
+./mantissa.sh --setup --inkling-gguf /path/to/my-inkling.gguf
+./mantissa.sh --setup --gemma4-repo ORG/NAME --gemma4-quant Q4_K_M
+./mantissa.sh --setup --gemma4-gguf /path/to/my-gemma.gguf
+```
+
+(In the terminal's menu: "A file of anyone else's", the last entry of "Which file?".) The setup reads the header first
+and stops, saying why, when the engine would not run the file: another architecture (`inkling2` or `inkling2_loop` for
+`mantissa-ik2`, `gemma4` for `mantissa-gemma4`), experts or other weights of a type it has no kernel for, Gemma 4's
+per-layer embeddings (E2B, E4B), an Inkling file split in parts (`mantissa-ik2` reads one file). A downloaded file goes
+in a folder of its own in the model's (`<models>/gemma-4-26B-A4B-it/<org>--<repo>/`), with its own tokenizer written
+from it; a file on this PC is used where it is. Gemma 4's vision tower and MTP drafter stay unsloth's. The config keeps
+where the file came from, and a setup again checks it again. Gated repositories, files of any name: as for Qwen.
+
+**These files are not measured by Mantissa** either: they may run slower or answer worse than unsloth's, and on Gemma
+4 the MTP drafter, trained on Gemma's own weights, may guess fewer of a fine-tune's tokens.
+
 ## Inkling-2-Small (by hand, for now)
 
 **[Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small)** (thinkingmachines; 594 B, ~17 B active,

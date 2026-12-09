@@ -161,8 +161,32 @@ def repo_model(repo: str) -> str:
     name itself when it says nothing more."""
     name = repo.split("/", 1)[-1]
     name = re.sub(r"[-_.]?gguf$", "", name, flags=re.IGNORECASE)
-    rest = re.sub(r"^qwen[-_.]?4[-_.]?35b[-_.]?a3b[-_.]?", "", name, flags=re.IGNORECASE)
+    rest = re.sub(r"^(qwen[-_.]?4[-_.]?35b[-_.]?a3b|gemma[-_.]?4[-_.]?26b[-_.]?a4b([-_.]?it)?|inkling[-_.]?2[-_.]?mini)"
+                  r"[-_.]?", "", name, flags=re.IGNORECASE)
     return rest or name
+
+
+def source_of(key: str | None) -> tuple:
+    """Where a Gemma 4 or Inkling 2 Mini file comes from, as the setup keeps it (the config's installer.quant): ("local",
+    its path) for a GGUF on this PC, ("repo", ORG/NAME, quant) for anyone else's repository ("ORG/NAME:QUANT"), else
+    ("unsloth", quant) - unsloth's own files, by their quant's name."""
+    k = str(key or "").strip()
+    if k.lower().endswith(".gguf"):
+        return ("local", k)
+    head, sep, tail = k.rpartition(":")
+    if sep and tail and re.fullmatch(r"[A-Za-z0-9][\w.-]*/[\w.-]+", head):
+        return ("repo", head, tail)
+    return ("unsloth", k)
+
+
+def source_label(key: str | None) -> str | None:
+    """A file of anyone else's as users see it: "synthetic0x Heretic IQ4_XS", "local MyMix.gguf"; None for unsloth's."""
+    src = source_of(key)
+    if src[0] == "local":
+        return "local " + re.split(r"[\\/]", src[1])[-1]
+    if src[0] == "repo":
+        return f"{src[1].split('/', 1)[0]} {repo_model(src[1])} {src[2]}"
+    return None
 
 
 def repo_slug(repo: str) -> str:
@@ -304,7 +328,8 @@ def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
     """The files as users see them, the model's name first: "Qwen4-35B-A3B · unsloth UD-Q4_K_S", with gb "... (21
     GB)"; no key: the model."""
     name = SHOWN.get(family, family)
-    what = tier(family, key) or OTHERS.get((family, key)) or (f"unsloth {key}" if family == "gemma4" and key else key)
+    what = (tier(family, key) or OTHERS.get((family, key)) or source_label(key) or
+            (f"unsloth {key}" if family == "gemma4" and key else key))
     return (name + SEP + what if what else name) + (f" ({gb:.0f} GB)" if gb else "")
 
 
@@ -361,6 +386,6 @@ def config_label(cfg: dict) -> str | None:
         return None
     fam, key = family_of(cfg), config_key(cfg)
     if fam == "ik2" and "mini" in str(cfg.get("model_name") or "").lower():   # (Inkling 2 Mini, not Inkling 2)
-        what = tier(fam, key) or OTHERS.get((fam, key)) or key
+        what = tier(fam, key) or OTHERS.get((fam, key)) or source_label(key) or key
         return "Inkling-2-Mini" + (SEP + what if what else "")
     return shown(fam, key)
