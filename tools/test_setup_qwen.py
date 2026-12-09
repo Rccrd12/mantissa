@@ -253,8 +253,9 @@ QUANTS = {
 
 
 class Langfix(unittest.TestCase):
-    """The language correction (the engine's MANTISSA_LANGFIX): its pinned file, fetched by the setup and checked,
-    named in the config's env; never a reason for the setup to stop."""
+    """The language correction (the engine's MANTISSA_LANGFIX): off by default; with --langfix (or kept from the config
+    before) its pinned file, fetched by the setup and checked, named in the config's env; never a reason for the setup
+    to stop."""
 
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())
@@ -268,7 +269,7 @@ class Langfix(unittest.TestCase):
         shutil.rmtree(self.d, ignore_errors=True)
 
     def a(self, **kw):
-        return type("A", (), dict(dict(no_langfix=False, port=None, env=[], host=None, api_key=None), **kw))()
+        return type("A", (), dict(dict(langfix=True, port=None, env=[], host=None, api_key=None), **kw))()
 
     def manifest(self, body: bytes, sha: str | None = None) -> Path:
         import hashlib
@@ -289,23 +290,33 @@ class Langfix(unittest.TestCase):
     def test_downloaded_checked_and_kept(self):
         models = self.d / "models"
         with patch.object(mantissa, "QWEN4_LANGFIX_MANIFEST", self.manifest(b"LFX1" * 100)):
-            f = mantissa.qwen_langfix_step(self.a(), models)
+            f = mantissa.qwen_langfix_step(self.a(), models, {})
             self.assertEqual((f, f.read_bytes()), (models / "qwen4-langfix-v4.bin", b"LFX1" * 100))
             (self.d / "src" / "langfix.bin").unlink()      # (a second setup finds it and fetches nothing)
-            self.assertEqual(mantissa.qwen_langfix_step(self.a(), models), f)
+            self.assertEqual(mantissa.qwen_langfix_step(self.a(), models, {}), f)
+
+    def test_off_by_default_kept_from_the_config_before(self):
+        models = self.d / "models"
+        had = {"env": {"MANTISSA_LANGFIX": str(models / "qwen4-langfix-v4.bin")}}
+        with patch.object(mantissa, "QWEN4_LANGFIX_MANIFEST", self.manifest(b"LFX1" * 100)):
+            self.assertIsNone(mantissa.qwen_langfix_step(self.a(langfix=None), models, {}))
+            self.assertFalse(models.exists())                 # (nothing downloaded)
+            self.assertIsNone(mantissa.qwen_langfix_step(self.a(langfix=False), models, had))
+            self.assertEqual(mantissa.qwen_langfix_step(self.a(langfix=None), models, had),
+                             models / "qwen4-langfix-v4.bin")
 
     def test_off_damaged_or_unreachable(self):
         models = self.d / "models"
         with patch.object(mantissa, "QWEN4_LANGFIX_MANIFEST", self.manifest(b"LFX1" * 100)):
-            self.assertIsNone(mantissa.qwen_langfix_step(self.a(no_langfix=True), models))
+            self.assertIsNone(mantissa.qwen_langfix_step(self.a(langfix=False), models, {}))
             self.assertFalse(models.exists())
         with patch.object(mantissa, "QWEN4_LANGFIX_MANIFEST", self.manifest(b"LFX1" * 100, "0" * 64)):
-            self.assertIsNone(mantissa.qwen_langfix_step(self.a(), models))
+            self.assertIsNone(mantissa.qwen_langfix_step(self.a(), models, {}))
             self.assertEqual(list(models.iterdir()), [])     # (neither the file nor its .part stays)
         man = self.manifest(b"x")
         (self.d / "src" / "langfix.bin").unlink()
         with patch.object(mantissa, "QWEN4_LANGFIX_MANIFEST", man):
-            self.assertIsNone(mantissa.qwen_langfix_step(self.a(), models))   # (no network: the setup goes on)
+            self.assertIsNone(mantissa.qwen_langfix_step(self.a(), models, {}))   # (no network: the setup goes on)
 
     def test_config_env(self):
         pack = self.d / "pack"

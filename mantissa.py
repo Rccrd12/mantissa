@@ -159,7 +159,10 @@ QWEN4_DFLASH2_SPEC = Q.QWEN4_DFLASH2_SPEC
 # beside the DFlash 2 drafter.  Qwen4-35B-A3B writes Chinese characters and English words into answers in other
 # languages (5-59% of them by language, in BF16 too: Qwen/Qwen4-35B-A3B #45, QwenLM/Qwen4 #15 and #22); the
 # correction lowers, from the head's own input, the scripts the language being written practically never uses
-# (Basalt: 109 of 210 answers with a leak, 21 with it).  On by default; --no-langfix leaves it out.
+# (Basalt: 109 of 210 answers with a leak, 21 with it).  Off by default: on the 8 GB laptop (GSQ-RCO IQ3_XXS, Chinese,
+# Japanese and Korean characters blocked, 213 Italian answers read blind) it did not lower the errors - 10.8 a thousand
+# words against 9.2 with thinking high - and cost 8% of the speed (61.5 against 67.2 tok/s).  --langfix turns it on,
+# and a setup again keeps it; --no-langfix turns it off.
 QWEN4_LANGFIX_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_langfix.json"
 # The n-gram table (--ple-gguf): "iq4_nl", the one each Q3 / Q4 quant ships as its shard 2 (11.5 GB), or "q8_0",
 # unsloth's engram/ copy in Q8_0 (21.8 GB: tools/qwen/download_qwen4_ngram_q8_0.json), relative RMSE against BF16
@@ -4249,12 +4252,15 @@ def qwen_mtp_step(a, models: Path) -> tuple:
     return files[0], m["layer"]
 
 
-def qwen_langfix_step(a, models: Path) -> Path | None:
-    """The language correction's file (<models folder>/<its name>: QWEN4_LANGFIX_MANIFEST), downloaded when it is not
-    there (30 MB, sha256-checked); None (said why) with --no-langfix, or when it cannot be had - the engine then runs
-    without it, as before.  Never stops the setup."""
-    if getattr(a, "no_langfix", False):
-        ok("language correction: off (--no-langfix)")
+def qwen_langfix_step(a, models: Path, old: dict) -> Path | None:
+    """The language correction's file (<models folder>/<its name>: QWEN4_LANGFIX_MANIFEST) with --langfix, or when the
+    config before had it and --no-langfix is not given: downloaded when it is not there (30 MB, sha256-checked).  None
+    otherwise (off by default), or (said why) when it cannot be had - the engine then runs without it.  Never stops the
+    setup."""
+    want = getattr(a, "langfix", None)
+    if want is None:
+        want = bool((old.get("env") or {}).get("MANTISSA_LANGFIX"))
+    if not want:
         return None
     man = read_json(QWEN4_LANGFIX_MANIFEST)
     if not man.get("url") or not man.get("sha256") or not man.get("name"):
@@ -4539,8 +4545,9 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
         mtp_gguf = d / m["mtp"]
     pack = qwen_pack_step(a, d, files, llama, mtp_gguf, quant, mtp_layer)   # 6
     dflash2 = qwen_dflash2_step(a, pc, models)
-    langfix = qwen_langfix_step(a, models)
-    ngram = qwen_ngram_step(a, models, d / m["ngram"], read_json(ROOT / f"{Q.config_stem('qwen', quant)}.json"))
+    old = read_json(ROOT / f"{Q.config_stem('qwen', quant)}.json")
+    langfix = qwen_langfix_step(a, models, old)
+    ngram = qwen_ngram_step(a, models, d / m["ngram"], old)
     vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant)                    # 7
     keep = next((c for c in configs() if config_family(read_json(c)) == "qwen"), None) \
         if getattr(a, "keep_config", False) else None
@@ -4698,9 +4705,10 @@ def main() -> int:
                                                                       "quant's own, 11.5 GB) or q8_0 (unsloth's, 21.8 GB "
                                                                       "more on disk, closer to the original); default: "
                                                                       "the config before's, else iq4_nl")
-    ap.add_argument("--no-langfix", action="store_true", help="Qwen4-35B-A3B: run without the language correction "
-                                                              "(fewer Chinese characters and English words in answers "
-                                                              "in other languages; a 30 MB file)")
+    ap.add_argument("--langfix", action=argparse.BooleanOptionalAction, default=None,
+                    help="Qwen4-35B-A3B: the language correction, meant to curb Chinese characters and English words "
+                         "in answers in other languages (a 30 MB file; off by default, as it measured no gain; "
+                         "default: the config before's)")
     ap.add_argument("--models-dir", help="where downloaded models go, each in a folder named after it (default: "
                                          "Mantissa-data/models next to this folder); use a fast NVMe SSD")
     ap.add_argument("--gpu", type=int, help="run on this one GPU (nvidia-smi's numbering)")
