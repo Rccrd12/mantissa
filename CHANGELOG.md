@@ -158,6 +158,11 @@ before. The window also stops reading the GPU through NVML once a second for num
 page and Settings show: the chat page and a hidden window leave it alone (the measurement found no system hitch from
 those readings, but they were work for nothing).
 
+**A crash says where it happened (Windows).** An engine that ends on an exception nobody handles prints the exception,
+the stack of the thread it happened in (read against the PDB beside the exe) and, for an access violation, where the
+address lies among the experts in RAM, then writes `mantissa-crash-<pid>.dmp` beside it. Before, the server only saw
+the engine end and started it again.
+
 **Formulas are drawn, not written as plain text.** The chat page asks the model to write math as `$…$` or `$$…$$` in
 standard LaTeX, with the same sentence Lumo sends every model, at the end of each chat's system message (after the
 chat's own instructions). Without it the model wrote `lim(x→0) (e^x − 1)/x²`, which the page has nothing to draw from;

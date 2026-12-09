@@ -489,6 +489,9 @@ public:
     bool stable(int64_t layer, int64_t expert) const override;
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     void begin_layer(int64_t layer, const int32_t* ids, int64_t k) override;
+    /// Where `p` lies, for a crash's report: the layer, expert and spill state of the arena's byte it names.  Writes
+    /// into `out` only (no allocation: it runs in an exception filter).
+    void describe(const void* p, char* out, size_t n) const;
     /// The GPU's residency table (per pair: its VRAM slot, or < 0): an expert given back that the GPU computes is
     /// not read from the file when routed.
     void set_gpu_residency(const int32_t* host_res);
@@ -506,6 +509,7 @@ private:
     uint64_t spill_low_ = 0;
     uint64_t last_avail_ = 0;
     int64_t spilled_n_ = 0, spill_events_ = 0, restored_n_ = 0;
+    int64_t restored_said_ = 0;     ///< restored_n_ at the last line about the read-back
     uint64_t spilled_bytes_ = 0;
     std::chrono::steady_clock::time_point last_look_{}, last_spill_{}, last_decay_{};
     std::mutex spill_mu_;
@@ -554,6 +558,8 @@ bool arena_spill_wanted();
 /// The arena's registration cap: host_pin_limit(requested), except that with the spill on (a single GPU under Windows,
 /// requested 0) it registers 20% of the RAM, so that the rest can be given back.
 uint64_t arena_pin_request(uint64_t requested);
+/// The arena that gives RAM back (Low memory), asked where `p` lies: an empty string when no arena gives RAM back.
+void arena_address_note(const void* p, char* out, size_t n);
 
 //
 // For a PC whose RAM cannot hold every expert the
