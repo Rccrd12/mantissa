@@ -1625,6 +1625,14 @@ struct Engine {
     }
     bool cached(int li, int e) const { return n_slots > 0 && where.count(li * c.n_expert + e); }
 
+    // the zeros after a slot's gate/up and down that MMQ reads (the slot may have held a bigger expert of another
+    // layer: its bytes would be read as this one's)
+    void slot_pads(uint8_t* dst, const Layer& l, cudaStream_t st) {
+        if (!use_mmq || !mm_experts) return;
+        CK(cudaMemsetAsync(dst + l.gu_bytes, 0, l.dn_off - l.gu_bytes, st));
+        CK(cudaMemsetAsync(dst + l.dn_off + l.dn_bytes, 0, mm_pad(l.dn_type), st));
+    }
+
     // the device pointer of expert e of layer li's weights, copied into the cache if it is not there
     void expert_ptrs(int li, int e, const uint8_t*& gu_p, const uint8_t*& dn_p) {
         Layer& l = L[li];
@@ -1646,6 +1654,7 @@ struct Engine {
             // the same stream as the kernels: the slot's last reader has run before the copy lands
             CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, s));
             CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
+            slot_pads(dst, l, s);
             copy_bytes += (double) (l.gu_bytes + l.dn_bytes);
         }
         gu_p = cache + (size_t) slot * slot_bytes;
@@ -1660,6 +1669,7 @@ struct Engine {
         uint8_t* dst = cache + (size_t) slot * slot_bytes;
         CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, cs));
         CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, cs));
+        slot_pads(dst, l, cs);
         CK(cudaEventRecord(slot_ev[slot], cs));
         slot_pending[slot] = 1;
         copy_bytes += (double) (l.gu_bytes + l.dn_bytes);
