@@ -14,7 +14,9 @@ of the model's MTP (multi-token prediction) layer: on unsloth's bench (B200, UD-
 drafted tokens hold 68% and 54% of the time instead of 49% and 16%. The setup now downloads that layer alone (unsloth's
 `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, pinned and sha256-checked, shown and asked first) and builds the MTP drafter
 from it, for every quant: ISTA-DASLab's GSQ-RCO IQ3_XXS too, whose file still has the layer of before. The model files
-are not downloaded again. A pack set up with 2.0.0 is kept, and only its drafter is built again (a few minutes).
+are not downloaded again. A pack set up with 2.0.0 is built again once, with its drafter, at the first setup after
+the update (a few minutes, nothing downloaded): the pack records a fingerprint of the tools that wrote it, and the
+tokenizer's (`tools/strata_tokenizer.py`) changed for Gemma 4.
 `--mtp-from-model` keeps the layer in the model's own file.
 
 The new MTP drafter proposes 2 tokens a round instead of 1 (`--spec 3`) and drafts by default, in place of DFlash 2.
