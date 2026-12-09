@@ -500,8 +500,39 @@ def _json_format_note(req: dict, messages: list[dict]) -> list[dict]:
     return with_system_note(messages, json_instruction(schema if isinstance(schema, dict) else None))
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
-    """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
+_JSON_KINDS = {str: "a string", int: "a number", float: "a number", bool: "true or false", list: "a list",
+               type(None): "null"}
+
+
+def check_messages(req: dict, nonempty: bool = False) -> None:
+    """A request's `messages` has the right shape: a list of objects, and with `nonempty` at least one, each with a
+    role.  Else a ValueError in plain words (the server's 400).  Without it an empty list reached the chat template,
+    whose error no handler covered, so the connection closed with no answer (Project Maya #1290); a list of strings
+    stopped at an AttributeError.  `nonempty` is for the routes that always answer with a completion (Chat Completions,
+    Anthropic's messages); the model API's /api/chat takes an empty list as a preload."""
+    msgs = req.get("messages")
+    if msgs is None:
+        if nonempty:
+            raise ValueError("`messages` must be a nonempty array of messages")
+        return
+    if not isinstance(msgs, list):
+        raise ValueError(f"`messages` must be a list of messages, not {_JSON_KINDS.get(type(msgs), 'an object')}")
+    if nonempty and not msgs:
+        raise ValueError("`messages` must be a nonempty array of messages")
+    for i, m in enumerate(msgs):
+        if not isinstance(m, dict):
+            raise ValueError(f"`messages[{i}]` must be an object (a message with its role and content), not "
+                             f"{_JSON_KINDS.get(type(m), 'that')}")
+        if nonempty and not isinstance(m.get("role"), str):
+            raise ValueError(f"`messages[{i}]` has no role")
+
+
+def openai_to_messages(req: dict, inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  inkling (ChatTemplate.inkling):
+    a tool call's id, a tool result's tool_call_id and a tool message's name go to the template too - Inkling 2's
+    names a result's header <|message_tool|>NAME by them (without, the result reached the model with no tool's name;
+    Project Maya's e2bae9e3).  Every other template's messages are unchanged."""
+    check_messages(req)
     messages = []
     for m in req.get("messages", []):
         role = m.get("role")
@@ -510,6 +541,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         out = {"role": role, "content": _parts_of(m.get("content")) if role in ("user", "tool", "assistant") else _text_of(m.get("content"))}
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
+        if inkling and role == "tool" and m.get("tool_call_id"):   # (Inkling 2 names a result by its call's id...)
+            out["tool_call_id"] = m["tool_call_id"]
+        if inkling and role == "tool" and m.get("name"):           # (... or by the tool's name the message gives)
+            out["name"] = m["name"]
         if m.get("tool_calls"):
             calls = []
             for c in m["tool_calls"]:
@@ -518,6 +553,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
                 calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
+                if inkling and c.get("id"):
+                    calls[-1]["id"] = c["id"]
             out["tool_calls"] = calls
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
             continue   # an empty turn is not rendered: a history of them teaches the model to answer with nothing
@@ -545,8 +582,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     return _late_system_to_user(_json_format_note(req, messages)), tools, kwargs
 
 
-def anthropic_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
-    """Anthropic Messages -> (template messages, template tools, template kwargs)."""
+def anthropic_to_messages(req: dict, inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """Anthropic Messages -> (template messages, template tools, template kwargs).  inkling: as openai_to_messages
+    (a tool_use's id and a tool_result's tool_use_id, as tool_call_id)."""
+    check_messages(req)
     messages = []
     system = req.get("system")
     if system:
@@ -570,9 +609,14 @@ def anthropic_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dic
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
                 call = {"function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
+                if inkling and block.get("id"):
+                    call["id"] = block["id"]
                 calls.append(call)
             elif kind == "tool_result":
-                messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
+                result = {"role": "tool", "content": _parts_of(block.get("content"))}
+                if inkling and block.get("tool_use_id"):
+                    result["tool_call_id"] = block["tool_use_id"]
+                messages.append(result)
         if text or calls or reasoning:
             out = {"role": m["role"], "content": "".join(text)}
             if reasoning:

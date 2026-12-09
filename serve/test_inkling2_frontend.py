@@ -19,8 +19,8 @@ import unittest
 from pathlib import Path
 
 from serve import server
-from serve.frontend import ChatTemplate, InklingRewriter, OutputParser, effort_kwargs, inkling_messages, \
-    openai_to_messages
+from serve.frontend import ChatTemplate, InklingRewriter, OutputParser, anthropic_to_messages, effort_kwargs, \
+    inkling_messages, openai_to_messages
 from serve.server import ByteTokenizer, Service
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -141,6 +141,32 @@ class Template(unittest.TestCase):
         self.assertIn(MODEL + THINK + "Look it up." + END + call("get_weather", {"city": "Paris", "days": 2}) + EOS,
                       out)
         self.assertIn(TOOL + "get_weather" + TEXT + '{"temp": 21}' + END, out)
+
+    def test_tool_results_keep_their_name_through_the_apis(self):
+        # a tool result's header names its tool: by the call's id (OpenAI's tool_call_id, Anthropic's tool_use_id) or
+        # by the message's own name - the adapters used to drop both, and the result went in as <|message_tool|> alone
+        t = public()
+        call_ = {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+        for result in ({"role": "tool", "tool_call_id": "c1", "content": '{"temp": 21}'},
+                       {"role": "tool", "name": "get_weather", "content": '{"temp": 21}'}):
+            with self.subTest(result=result):
+                msgs, tools, kw = openai_to_messages(
+                    {"messages": ASK + [{"role": "assistant", "content": None, "tool_calls": [call_]}, result],
+                     "tools": TOOLS}, inkling=True)
+                self.assertIn(TOOL + "get_weather" + TEXT + '{"temp": 21}' + END, t.render(msgs, tools, **kw))
+        msgs, tools, kw = anthropic_to_messages({"messages": ASK + [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "get_weather",
+                                               "input": {"city": "Paris"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": '{"temp": 21}'}]}],
+            "tools": [{"name": "get_weather", "description": "The weather of a city.",
+                       "input_schema": TOOLS[0]["function"]["parameters"]}]}, inkling=True)
+        self.assertIn(TOOL + "get_weather" + TEXT + '{"temp": 21}' + END, t.render(msgs, tools, **kw))
+        # another model's messages are as before: no ids, no names
+        msgs, _, _ = openai_to_messages({"messages": ASK + [{"role": "assistant", "content": None,
+                                                              "tool_calls": [call_]},
+                                                             {"role": "tool", "tool_call_id": "c1", "content": "x"}]})
+        self.assertNotIn("id", msgs[1]["tool_calls"][0])
+        self.assertNotIn("tool_call_id", msgs[2])
 
     def test_messages(self):
         got = inkling_messages([{"role": "developer", "content": "x"},

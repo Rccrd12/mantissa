@@ -242,6 +242,37 @@ class SameIds(_MemoEnv, unittest.TestCase):
         os.environ["MANTISSA_PROMPT_MEMO"] = "0"
         self.assertFalse(prompt_memo_on())
 
+    def test_a_second_request_while_the_first_builds_the_memos(self):
+        # (Project Maya #1466: _lit_memo was set before _prompt_memo, and a request that rendered while the first one
+        #  built its PromptMemo read a _prompt_memo that was not there yet - an AttributeError, a 500)
+        import threading
+        from serve import server as S
+        svc = service("qwen")
+        os.environ["MANTISSA_PROMPT_MEMO"] = "1"
+        req = {"messages": [{"role": "user", "content": "hi"}]}
+        errors, real, spawned = [], S.PromptMemo, []
+
+        def other():
+            try:
+                svc.render_ids(*openai_to_messages(copy.deepcopy(req)))
+            except Exception as e:   # noqa: BLE001 - the failure under test
+                errors.append(e)
+
+        class Slow(real):
+            def __init__(self, *a, **k):
+                if not spawned:                          # (the other request renders while this memo is being built)
+                    spawned.append(threading.Thread(target=other))
+                    spawned[0].start()
+                    spawned[0].join(10)
+                super().__init__(*a, **k)
+
+        S.PromptMemo = Slow
+        try:
+            svc.render_ids(*openai_to_messages(copy.deepcopy(req)))
+        finally:
+            S.PromptMemo = real
+        self.assertEqual(errors, [])
+
     def test_a_suffix_takes_the_whole_way(self):
         svc = service("qwen")
         os.environ["MANTISSA_PROMPT_MEMO"] = "1"

@@ -1595,6 +1595,33 @@ def write_run_script(cfg_path: Path, port: int) -> Path:
     return script
 
 
+# The server's own settings in a config, set from the dashboard or by hand: a setup again keeps them from the config
+# before (Project Maya #1089: a setup again lost the port the page had moved to, the model management, the idle
+# unload, the loop guard, the output limit fitted to the context and the thinking budget) - a --port / --host /
+# --api-key given to this setup wins.
+SERVER_KEYS = ("host", "port", "api_key", "cors_origins", "mcp_servers", "model_management", "idle_unload_s",
+               "loop_guard", "fit_max_tokens")
+
+
+def keep_server_settings(cfg: dict, old: dict, a) -> list:
+    """SERVER_KEYS of the config before into `cfg`, and the thinking budget the dashboard's field set (with its mark in
+    `installer`, which a setup writes anew); a --port / --host / --api-key given now wins.  The keys kept."""
+    given = {"port": getattr(a, "port", None), "host": getattr(a, "host", None),
+             "api_key": getattr(a, "api_key", None)}
+    kept = []
+    for k in SERVER_KEYS:
+        if (old or {}).get(k) is None or given.get(k):
+            continue
+        if cfg.get(k) != old[k]:
+            kept.append(k)
+        cfg[k] = old[k]
+    if (old.get("installer") or {}).get("thinking_budget_set") and old.get("thinking_budget") is not None:
+        cfg["thinking_budget"] = old["thinking_budget"]
+        cfg.setdefault("installer", {})["thinking_budget_set"] = True
+        kept.append("thinking_budget")
+    return kept
+
+
 def keep_args(old: list, new: list, flags: tuple) -> list:
     """The engine arguments `flags` as the old config had them (edited by hand, or written by an earlier setup):
     their values replace the new ones, or are added.  `new` is changed in place; what was kept is returned."""
@@ -2512,9 +2539,9 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
     cfg = {"exe": str(IK2_EXE), "args": ["--model", str(gguf), "--max-context", str(ctx)], "cwd": str(ROOT),
            "tokenizer": str(tok), "model_name": INKLING_MODEL_NAME, "gpu": [g["index"]],
            "sampling": sampling, "reasoning_effort": effort, "lib_dirs": [str(BUILD)], "port": port}
-    for k in ("host", "api_key", "cors_origins", "mcp_servers"):
-        if old.get(k) is not None:
-            cfg[k] = old[k]
+    keep_args(list(old.get("args") or []), cfg["args"], ("--parallel",))   # (the Models page's Answers at once)
+    keep_server_settings(cfg, old, a)
+    port = cfg["port"]
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     if env:
         cfg["env"] = env
@@ -2523,7 +2550,9 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
     if a.api_key:
         cfg["api_key"] = a.api_key
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M"),
+                        **({"thinking_budget_set": True} if (cfg.get("installer") or {}).get("thinking_budget_set")
+                           else {})}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
@@ -3071,10 +3100,12 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
            **({"vision": vision} if vision else {})}
-    for k in ("host", "api_key", "cors_origins", "mcp_servers", "layer_split", "dflash2_off"):
+    for k in ("layer_split", "dflash2_off"):
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
+    kept += keep_server_settings(cfg, old, a)
+    port = cfg["port"]
     # (2.0.1: with the MTP drafter built from Qwen's updated MTP layer and DFlash 2 both on the PC, the two take turns
     #  by the text - Drafting Auto, the engine's --draft-switch; the MTP's windows its own 3, the engine's default
     #  there.  On the 8 GB laptop, GSQ-RCO IQ3_XXS, tok/s, new MTP (spec 3, min-p 0.3) / Auto / DFlash 2: code 79.3 /
@@ -3097,7 +3128,9 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     if kept and not in_window():
         ok("kept from the config before: " + ", ".join(kept))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M"),
+                        **({"thinking_budget_set": True} if (cfg.get("installer") or {}).get("thinking_budget_set")
+                           else {})}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)

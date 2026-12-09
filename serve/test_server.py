@@ -130,7 +130,23 @@ class ThinkingBudget(unittest.TestCase):
                 self.assertEqual(self.call(api, 512)["_think_budget"], 64)
                 self.assertNotIn("_think_budget", self.call(api, 512, "none"))
                 self.svc.think_budget = 0
-                self.assertNotIn("_think_budget", self.call(api, 512))
+                self.assertNotIn("_think_budget", self.call(api, 2048))
+        finally:
+            self.svc.think_budget = old
+
+    def test_no_budget_still_keeps_a_reserve_under_a_tiny_limit(self):
+        # (no budget, the default since 2.0.0: a tiny limit is the budget less the reserve, as with one - else the
+        #  whole limit could go to the thinking and the answer come back empty; Project Maya #1397)
+        old = self.svc.think_budget
+        try:
+            self.svc.think_budget = 0
+            for api in ("openai", "anthropic", "responses"):
+                for limit in (64, 512, 1024):
+                    with self.subTest(api=api, limit=limit):
+                        budget = self.call(api, limit)["_think_budget"]
+                        self.assertGreaterEqual(budget, limit // 2 - 1)
+                        self.assertLessEqual(budget + 1, limit - limit // 4)
+                self.assertNotIn("_think_budget", self.call(api, 512, "none"))
         finally:
             self.svc.think_budget = old
 
@@ -3050,6 +3066,25 @@ class EngineEndTests(unittest.TestCase):
         self.assertIn("aborted (SIGABRT)", n)
         self.assertIn("The lines above in its log name it", n)
         self.assertIn("out of RAM", self.note("engine serve: prompt read: 38 tokens in 5.3 s\n", returncode=-9))
+
+    def test_an_engine_that_stops_itself_names_its_line_not_ram(self):
+        # (Project Maya #1306: the engine's own die() - exit 1, its reason in its last line)
+        line = "mantissa-ik2: not enough RAM for the K / V cache"
+        n = self.note("experts: 14.7 GiB\n" + line + "\n", returncode=1)
+        self.assertIn("stopped itself with an error", n)
+        self.assertIn(line, n)
+        self.assertNotIn("usual cause", n)
+        self.assertIn("usual cause", self.note("some other program's line\n", returncode=1))   # (not the engine's)
+
+    def test_a_crash_is_not_read_as_ram(self):
+        # (Project Maya #1533: Windows' access violation and Linux's SIGSEGV fell through to the RAM hint)
+        for rc, kind in ((3221225477, "access violation (0xC0000005)"), (-1073741819, "access violation"),
+                         (-11, "segmentation fault")):
+            with self.subTest(rc=rc):
+                n = self.note("engine serve: prompt read: 38 tokens in 5.3 s\n", returncode=rc)
+                self.assertIn(kind, n)
+                self.assertIn("Its last log line: engine serve: prompt read", n)
+                self.assertNotIn("usual cause", n)
 
     def test_end_ahead_of_done_marks_the_engine_ended_before_the_request_ends(self):
         import io
