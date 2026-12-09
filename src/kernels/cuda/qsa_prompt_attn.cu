@@ -2,6 +2,8 @@
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_nvfp4.hpp"
+#include "nvfp4.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -60,11 +62,15 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
 // KV_MODE 1: int8 codes + fp16 scale per 64 values. KV_MODE 0: fp16 values (scales 1).
 // KV_MODE 3 (hybrid K8V4): K as mode 1, V as mode 0 - the row's q4_0 blocks are dequantized to fp16 at
 // gather, so everything downstream of the load is the mode-0 V path; the caller un-rotates the output.
+// KV_MODE 4 (Q4_0 K and V) and 5 (NVFP4 K and V, kv_nvfp4.hpp): both rows dequantized to fp16 at gather, then the
+// mode-0 path (NVFP4 exactly: every NVFP4 value is an FP16 value; q4_0's code x scale rounded to FP16, ~2^-11 of it,
+// far below the 4-bit step). The caller rotates q and un-rotates the output where the pools are rotated.
 template <int KV_MODE>
 struct Smem {
-    using KElem = typename std::conditional<KV_MODE == 0, __half, int8_t>::type;
+    static constexpr bool KF16 = KV_MODE == 0 || KV_MODE == 4 || KV_MODE == 5;
+    using KElem = typename std::conditional<KF16, __half, int8_t>::type;
     using VElem = typename std::conditional<KV_MODE == 1, int8_t, __half>::type;
-    static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
+    static constexpr int KROW = KF16 ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
     static constexpr int VROW = KV_MODE == 1 ? HD + 16 : HD + 8;
     __half qh[16][QS];
     __half ql[16][QS];
@@ -79,6 +85,60 @@ struct Smem {
     float mrow[16];
     long long row[CH];
 };
+
+// Modes 3 / 4 / 5: the chunk's rows of a 4-bit pool dequantized into fp16 rows of shared memory (zeros for a
+// missing row). NV: NVFP4 rows (16 blocks of 16: 8 code bytes, then the 16 E4M3 scales at byte 128), else q4_0
+// (8 block_q4_0 of 32). One work item a (cell, block); 144 bytes a row either way.
+template <bool NV, int ROW>
+__device__ __forceinline__ void gather_q4_rows(const uint8_t* __restrict__ pool, const long long* rows, __half (*dst)[ROW],
+                                               int t) {
+    if constexpr (NV) {
+        constexpr int BLKS = HD / NVFP4_BLOCK;
+        constexpr int RB = HD / 2 + HD / NVFP4_BLOCK;
+        for (int i = t; i < CH * BLKS; i += THREADS) {
+            const int c = i / BLKS, b = i % BLKS;
+            const long long r = rows[c];
+            float v[16];
+            if (r >= 0) {
+                const uint8_t* row = pool + r * RB;
+                const uint2 w = __ldg(reinterpret_cast<const uint2*>(row) + b);
+                const float sd = nvfp4::scale_value(__ldg(row + HD / 2 + b));
+                nvfp4::decode8(w.x, sd, v);
+                nvfp4::decode8(w.y, sd, v + 8);
+            } else {
+#pragma unroll
+                for (int k = 0; k < 16; ++k) v[k] = 0.0f;
+            }
+            uint4 o[2];
+            __half2* h = reinterpret_cast<__half2*>(o);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) h[k] = __floats2half2_rn(v[2 * k], v[2 * k + 1]);
+            *reinterpret_cast<uint4*>(&dst[c][b * NVFP4_BLOCK]) = o[0];
+            *reinterpret_cast<uint4*>(&dst[c][b * NVFP4_BLOCK + 8]) = o[1];
+        }
+    } else {
+        constexpr int BLKS = HD / QK4_0;
+        constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
+        for (int i = t; i < CH * BLKS; i += THREADS) {
+            const int c = i / BLKS, b = i % BLKS;
+            const long long r = rows[c];
+            uint4 o[4] = {};
+            if (r >= 0) {
+                const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(pool + r * BYTES) + b;
+                const float d = __half2float(__ushort_as_half(blk->d));
+                __half* h = reinterpret_cast<__half*>(o);
+#pragma unroll
+                for (int j = 0; j < QK4_0 / 2; ++j) {
+                    const int x = blk->qs[j];
+                    h[j] = __float2half_rn((float) ((x & 0x0F) - 8) * d);
+                    h[j + QK4_0 / 2] = __float2half_rn((float) ((x >> 4) - 8) * d);
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) *reinterpret_cast<uint4*>(&dst[c][b * QK4_0 + 8 * k]) = o[k];
+        }
+    }
+}
 
 template <int G, int KV_MODE>
 __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
@@ -138,6 +198,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         // and their scales
         {
             constexpr int KPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::KElem) / 16;   // per K row
+            if constexpr (KV_MODE == 4 || KV_MODE == 5)
+                gather_q4_rows<KV_MODE == 5, Smem<KV_MODE>::KROW>(p.k_q4, S.row, S.k, t);
+            else
             for (int i = t; i < CH * KPIECES; i += THREADS) {
                 const int c = i / KPIECES, pc = i % KPIECES;
                 const long long r = S.row[c];
@@ -150,7 +213,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 }
                 *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.k[c][0]) + pc * 16) = kx;
             }
-            if constexpr (KV_MODE == 3) {   // V: dequantize the row's q4_0 blocks straight into the fp16 V row
+            if constexpr (KV_MODE == 4 || KV_MODE == 5) {
+                gather_q4_rows<KV_MODE == 5, Smem<KV_MODE>::VROW>(p.v_q4, S.row, S.v, t);
+            } else if constexpr (KV_MODE == 3) {   // V: dequantize the row's q4_0 blocks straight into the fp16 V row
                 constexpr int BLKS = HD / QK4_0;
                 constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
                 for (int i = t; i < CH * BLKS; i += THREADS) {
@@ -224,7 +289,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     al[1] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig]);
                     al[2] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig + 8]);
                     al[3] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig + 8]);
-                    if constexpr (KV_MODE != 0) {   // modes 1 and 3: the K side is INT8 codes
+                    if constexpr (!Smem<KV_MODE>::KF16) {   // modes 1 and 3: the K side is INT8 codes
                         b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.k[cb + gid][k0 + 2 * tig]));
                         b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.k[cb + gid][k0 + 2 * tig + 8]));
                     } else {
@@ -676,6 +741,15 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
 template <int G>
 bool dispatch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+    if (pools.k_q4 != nullptr) {   // Q4_0 or NVFP4 K and V (modes 4 / 5). MANTISSA_PROMPT_ATTN_Q4=0: the decode kernel
+        static const bool q4_off = [] {
+            const char* v = std::getenv("MANTISSA_PROMPT_ATTN_Q4");
+            return v != nullptr && v[0] == '0';
+        }();
+        if (q4_off || pools.v_q4 == nullptr || pools.k_q != nullptr) return false;
+        return pools.q4_nvfp4 ? launch<G, 5>(q, pools, ids, steps, cap, s, attn, n_q, st)
+                              : launch<G, 4>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    }
     if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V
         if (!pools.k_scale) return false;
         return launch<G, 3>(q, pools, ids, steps, cap, s, attn, n_q, st);
@@ -711,7 +785,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         }
         if (cc_major[dev] < 8) return false;
     }
-    if (pools.k_q4 != nullptr || s.head_dim != HD || s.n_head_kv <= 0 || s.n_head % s.n_head_kv != 0 || cap <= 0 ||
+    if (s.head_dim != HD || s.n_head_kv <= 0 || s.n_head % s.n_head_kv != 0 || cap <= 0 ||
         !ids || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
