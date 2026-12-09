@@ -378,41 +378,51 @@ __global__ void k_to_bf16(const float* __restrict__ x, __nv_bfloat16* __restrict
     if (i < n) y[i] = __float2bfloat16(x[i]);
 }
 
-// A prompt pass's attention on tensor cores (WMMA, FP16 in, FP32 sums): a block 16 tokens of one query head, its 4
-// warps a 16-key tile each of a 64-key step.  Two passes over the keys the tokens see: the rows' max and sum of
+// A prompt pass's attention on tensor cores (WMMA, FP16 products, FP32 sums): a block 16 tokens of one query head, its
+// 4 warps a 16-key tile each of a 64-key step.  Two passes over the keys the tokens see: the rows' max and sum of
 // exp, then O = (exp(s - max) / sum) V - so O stays in the warps' accumulators with no rescaling.  The same causal
-// and sliding-window rule as k_attn (scale 1, GQA, position p in slot p % ring); the queries and keys rounded to
-// FP16 (the cache is FP16 already).  Shared memory: Q [16][D] and a K / V tile [64][D] in FP16, the scores [16][64].
+// and sliding-window rule as k_attn (scale 1, GQA, position p in slot p % ring).  The keys and values are the FP16
+// cache's; a query is split into two FP16 halves, q = hi + lo, and both multiplied (Gemma 4's scores, at scale 1,
+// reach the hundreds: one FP16 query moves them by tenths).  Heads of D in steps of up to 256 columns.  Shared memory:
+// Q hi and lo [16][D], a K / V tile [64][256], the scores [16][64] and the weights [16][64].
 constexpr int AQ = 16, AK = 64;
-static size_t attn_tc_smem(int D) { return (size_t) (AQ + AK) * D * 2 + (size_t) AQ * AK * 4 + (size_t) AQ * AK * 2; }
+static size_t attn_tc_smem(int D) {
+    const int dc = D < 256 ? D : 256;
+    return (size_t) 2 * AQ * D * 2 + (size_t) AK * dc * 2 + (size_t) AQ * AK * 4 + (size_t) AQ * AK * 2;
+}
 template <int D>
 __global__ void __launch_bounds__(128) k_attn_tc(const float* __restrict__ q, const __half* __restrict__ K,
                                                  const __half* __restrict__ V, float* __restrict__ out, int T, int Hq,
                                                  int Hk, int rep, int pos0, int window, int ring) {
     namespace w = nvcuda::wmma;
     static_assert(D % 64 == 0, "D a multiple of 64");
-    constexpr int NT = D / 64;   // a warp's 16-column tiles of O
+    constexpr int DC = D < 256 ? D : 256, NCH = D / DC;   // the columns a K / V tile holds, the tiles a step
+    constexpr int NT = D / 64;                            // a warp's 16-column tiles of O: tile j*4 + warp
     extern __shared__ __align__(128) unsigned char smem[];
-    __half* Qs = (__half*) smem;
-    __half* KV = Qs + AQ * D;
-    float* S = (float*) (KV + AK * D);
+    __half* Qh = (__half*) smem;
+    __half* Ql = Qh + AQ * D;
+    __half* KV = Ql + AQ * D;
+    float* S = (float*) (KV + AK * DC);
     __half* P = (__half*) (S + AQ * AK);
     __shared__ float row_m[AQ], row_l[AQ];
     const int h = blockIdx.y, kh = h / rep, t0 = blockIdx.x * AQ, tid = threadIdx.x, warp = tid >> 5;
     const int nq = min(AQ, T - t0);
     for (int i = tid; i < AQ * D; i += 128) {
         const int r = i / D, d = i - r * D;
-        Qs[i] = __float2half(r < nq ? q[((size_t) (t0 + r) * Hq + h) * D + d] : 0.0f);
+        const float v = r < nq ? q[((size_t) (t0 + r) * Hq + h) * D + d] : 0.0f;
+        const __half hi = __float2half(v);
+        Qh[i] = hi;
+        Ql[i] = __float2half(v - __half2float(hi));
     }
     if (tid < AQ) { row_m[tid] = -INFINITY; row_l[tid] = 0.0f; }
     const int hi = pos0 + t0 + nq - 1, lo = window > 0 ? max(0, pos0 + t0 - window + 1) : 0;
-    // a 64-key tile (positions kb .. kb + 63, none past hi) of K or V into KV
-    auto load_tile = [&](const __half* src, int kb) {
-        constexpr int C = D / 8;   // 16-byte pieces a row
+    // columns [c DC, c DC + DC) of a 64-key tile (positions kb .. kb + 63, none past hi) of K or V into KV
+    auto load_tile = [&](const __half* src, int kb, int ch) {
+        constexpr int C = DC / 8;   // 16-byte pieces a row
         for (int i = tid; i < AK * C; i += 128) {
-            const int r = i / C, c = i - r * C, p = kb + r;
+            const int r = i / C, cc = i - r * C, p = kb + r;
             uint4 v = make_uint4(0, 0, 0, 0);
-            if (p <= hi) v = ((const uint4*) (src + ((size_t) (p % ring) * Hk + kh) * D))[c];
+            if (p <= hi) v = ((const uint4*) (src + ((size_t) (p % ring) * Hk + kh) * D + ch * DC))[cc];
             ((uint4*) KV)[i] = v;
         }
     };
@@ -421,19 +431,23 @@ __global__ void __launch_bounds__(128) k_attn_tc(const float* __restrict__ q, co
     for (int j = 0; j < NT; ++j) w::fill_fragment(o[j], 0.0f);
     for (int pass = 0; pass < 2; ++pass) {
         for (int kb = lo; kb <= hi; kb += AK) {
-            __syncthreads();
-            load_tile(K, kb);
-            __syncthreads();
             {   // this warp's scores: the 16 tokens x keys kb + 16 warp ..
                 w::fragment<w::accumulator, 16, 16, 16, float> sc;
                 w::fill_fragment(sc, 0.0f);
+                for (int ch = 0; ch < NCH; ++ch) {
+                    __syncthreads();
+                    load_tile(K, kb, ch);
+                    __syncthreads();
 #pragma unroll 4
-                for (int d0 = 0; d0 < D; d0 += 16) {
-                    w::fragment<w::matrix_a, 16, 16, 16, __half, w::row_major> a;
-                    w::fragment<w::matrix_b, 16, 16, 16, __half, w::col_major> b;
-                    w::load_matrix_sync(a, Qs + d0, D);
-                    w::load_matrix_sync(b, KV + (size_t) warp * 16 * D + d0, D);
-                    w::mma_sync(sc, a, b, sc);
+                    for (int d0 = 0; d0 < DC; d0 += 16) {
+                        w::fragment<w::matrix_a, 16, 16, 16, __half, w::row_major> ah, al;
+                        w::fragment<w::matrix_b, 16, 16, 16, __half, w::col_major> b;
+                        w::load_matrix_sync(ah, Qh + ch * DC + d0, D);
+                        w::load_matrix_sync(al, Ql + ch * DC + d0, D);
+                        w::load_matrix_sync(b, KV + (size_t) warp * 16 * DC + d0, DC);
+                        w::mma_sync(sc, ah, b, sc);
+                        w::mma_sync(sc, al, b, sc);
+                    }
                 }
                 w::store_matrix_sync(S + warp * 16, sc, AK, w::mem_row_major);
             }
@@ -472,28 +486,36 @@ __global__ void __launch_bounds__(128) k_attn_tc(const float* __restrict__ q, co
                 }
             }
             if (pass == 1) {
-                __syncthreads();
-                load_tile(V, kb);
-                __syncthreads();
 #pragma unroll
-                for (int j = 0; j < NT; ++j) {
-                    const int col = (warp * NT + j) * 16;
+                for (int ch = 0; ch < NCH; ++ch) {
+                    __syncthreads();
+                    load_tile(V, kb, ch);
+                    __syncthreads();
 #pragma unroll
-                    for (int k0 = 0; k0 < AK; k0 += 16) {
-                        w::fragment<w::matrix_a, 16, 16, 16, __half, w::row_major> a;
-                        w::fragment<w::matrix_b, 16, 16, 16, __half, w::row_major> b;
-                        w::load_matrix_sync(a, P + k0, AK);
-                        w::load_matrix_sync(b, KV + (size_t) k0 * D + col, D);
-                        w::mma_sync(o[j], a, b, o[j]);
+                    for (int jj = 0; jj < DC / 64; ++jj) {
+                        const int j = ch * (DC / 64) + jj, col = (jj * 4 + warp) * 16;   // (col within the tile)
+#pragma unroll
+                        for (int k0 = 0; k0 < AK; k0 += 16) {
+                            w::fragment<w::matrix_a, 16, 16, 16, __half, w::row_major> a;
+                            w::fragment<w::matrix_b, 16, 16, 16, __half, w::row_major> b;
+                            w::load_matrix_sync(a, P + k0, AK);
+                            w::load_matrix_sync(b, KV + (size_t) k0 * DC + col, DC);
+                            w::mma_sync(o[j], a, b, o[j]);
+                        }
                     }
                 }
             }
+            __syncthreads();
         }
     }
+    float* Os = (float*) KV;   // [16][D] floats: the K / V tile's bytes, or Q's when D is 512
+    if (AQ * D * 4 > AK * DC * 2) Os = (float*) Qh;
     __syncthreads();
-    float* Os = (float*) KV;   // [16][D] floats: half the tile's bytes
 #pragma unroll
-    for (int j = 0; j < NT; ++j) w::store_matrix_sync(Os + (warp * NT + j) * 16, o[j], D, w::mem_row_major);
+    for (int j = 0; j < NT; ++j) {
+        const int ch = j / (DC / 64), jj = j % (DC / 64);
+        w::store_matrix_sync(Os + ch * DC + (jj * 4 + warp) * 16, o[j], D, w::mem_row_major);
+    }
     __syncthreads();
     for (int i = tid; i < nq * D; i += 128) {
         const int r = i / D, d = i - r * D;
