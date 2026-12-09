@@ -27,8 +27,10 @@ def main():
         if flag in cmd:
             i = cmd.index(flag)
             del cmd[i:i + 2]
-    cmd += ["--kv", "int8", "--prefill", "4096", "--tokens-file", str(f), "--max-new", "1", "--greedy",
+    cmd += ["--spec", "2", "--kv", "int8", "--prefill", "4096", "--tokens-file", str(f), "--max-new", "1", "--greedy",
             "--logits-stride", "32"]
+    if "--mtp" in cmd:
+        cmd += ["--mtp-max-t", "1"]
     arms = {"fp16": {"MANTISSA_PREFILL_MMQ": "0"}, "mmq": {"MANTISSA_PF_FUSED": "0"}, "fused": {}}
     for name, env in arms.items():
         e = dict(os.environ, MANTISSA_PREFILL_EQUAL="0", MANTISSA_PREFILL_TIMING="1", **env)

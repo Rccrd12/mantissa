@@ -48,7 +48,8 @@ if want strata || want parity; then
   SHARD2=$("$MPY" -c 'import json,sys; a=json.load(open(sys.argv[1]))["args"]; print(a[a.index("--ple-gguf")+1])' "$MCFG")
   say "- shards: $SHARD1 / $SHARD2"
 
-  # 2. Strata at a pinned commit, the q4_lite engine (as tools/packaging/build_cuda_linux.sh with SHAPE=q4_lite), sm_120 only
+  # 2. (-j 6: at -j 24 nvcc 13.2 died with a segmentation fault on the 24 GB runner)
+  # Strata at a pinned commit, the q4_lite engine (as tools/packaging/build_cuda_linux.sh with SHAPE=q4_lite), sm_120 only
   [ -d "$SD/.git" ] || git clone -q https://github.com/Niko1221/Strata "$SD"
   git -C "$SD" fetch -q origin "$STRATA_REV" 2>/dev/null; git -C "$SD" checkout -q --force "$STRATA_REV"
   if [ ! -x "$SB/strata" ] || [ "$(cat "$SB/.rev" 2>/dev/null)" != "$STRATA_REV" ]; then
@@ -57,7 +58,7 @@ if want strata || want parity; then
     cmake "${G[@]}" -S "$SD/engine" -B "$SB" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
         -DSTRATA_EXPERIMENTAL_SM60=OFF -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON \
         -DSTRATA_GEOMETRY=q4_lite "-DCMAKE_CUDA_ARCHITECTURES=120-real" > "$OUT/strata-cmake.log" 2>&1 &&
-      cmake --build "$SB" --target strata -j "$(nproc)" > "$OUT/strata-build.log" 2>&1 && echo "$STRATA_REV" > "$SB/.rev"
+      cmake --build "$SB" --target strata -j 6 > "$OUT/strata-build.log" 2>&1 && echo "$STRATA_REV" > "$SB/.rev"
     say "- Strata ${STRATA_REV:0:10} q4_lite build: exit $? in $(( $(date +%s) - t0 )) s"
     if [ "$(cat "$SB/.rev" 2>/dev/null)" != "$STRATA_REV" ]; then
       # (the job goes on without Strata: parity and Mantissa's own arms)

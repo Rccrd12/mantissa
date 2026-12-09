@@ -9,8 +9,8 @@
 //   - one launch reads a batch of experts where they already are (a cache slot or a ring slot: no gather), decodes
 //     the i-quant blocks to int8 in shared memory and multiplies on the int8 tensor cores (mma.sync), SwiGLU and H's
 //     int8 rounding in the gate/up epilogue, then down into the per-row outputs moe_combine reads.
-// Compiled for one expert shape, n_embd 2048 and n_ff 512 (Qwen4-35B-A3B and Qwen3.6-35B-A3B; Strata's
-// moe_fused_iq_q36.cu copy); any other shape keeps MMQ.  CUDA, compute capability 8.0 or newer.
+// Compiled for one expert shape, n_embd 2048 and n_ff 512 (Qwen4-35B-A3B; Strata's q4_lite build, whose i-quant
+// downs - IQ2_XXS..IQ3_S at n_ff 512 - this needs); any other shape keeps MMQ.  CUDA, compute capability 8.0 or newer.
 // MANTISSA_PF_FUSED=0 keeps MMQ for every layer (the A/B).
 #pragma once
 
