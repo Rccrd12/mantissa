@@ -60,7 +60,7 @@ private:
     std::condition_variable cv_;
     const std::function<void(int)>* f_ = nullptr;
     int n_ = 0;
-    std::atomic<uint64_t> next_{0};   // (batch << 32) | the next item
+    std::atomic<uint64_t> next_{0};   // the batch (24 bits) | its item count (20) | the next item (20)
     std::atomic<int> done_{0};
     std::atomic<unsigned> gen_{0};
     std::atomic<int> sleeping_{0};

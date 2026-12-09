@@ -307,13 +307,22 @@ bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8
 }
 
 // ---- the pool
+// next_ is one word: the batch's number (24 bits), its item count (20 bits) and the next item (20 bits), so a worker
+// that read the batch number before a newer batch started can neither take from the newer one nor read its count (a
+// count read apart from the word let a late worker take item n of a finished batch: the newer batch's item n, twice)
+namespace {
+constexpr int kIdxBits = 20;
+constexpr uint64_t kIdxMask = (1ull << kIdxBits) - 1;
+uint64_t batch_word(unsigned g, int n) { return ((uint64_t) (g & 0xffffffu) << 40) | ((uint64_t) n << kIdxBits); }
+}  // namespace
 // the next item of batch g, or -1 (that batch is over: all its items taken, or a newer one started) - a compare and
 // swap, so a worker late from an older batch never takes, and loses, an item of this one
-int Pool::take(unsigned g, int n) {
+int Pool::take(unsigned g, int) {
     uint64_t v = next_.load(std::memory_order_acquire);
     for (;;) {
-        if ((unsigned) (v >> 32) != g || (int) (uint32_t) v >= n) return -1;
-        if (next_.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) return (int) (uint32_t) v;
+        const int n = (int) ((v >> kIdxBits) & kIdxMask), i = (int) (v & kIdxMask);
+        if ((unsigned) (v >> 40) != (g & 0xffffffu) || i >= n) return -1;
+        if (next_.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) return i;
     }
 }
 Pool::Pool(int threads) {
@@ -324,7 +333,7 @@ Pool::~Pool() {
         std::lock_guard<std::mutex> l(m_);
         stop_ = true;
         gen_.fetch_add(1);
-        next_.store((uint64_t) gen_.load() << 32);
+        next_.store(batch_word(gen_.load(), 0));
     }
     cv_.notify_all();
     for (auto& t : th_) t.join();
@@ -359,6 +368,13 @@ void Pool::work() {
 }
 void Pool::run(int n, const std::function<void(int)>& f) {
     if (n <= 0) return;
+    if (n > (int) kIdxMask) {   // (more items than a word counts: in slices)
+        for (int a = 0; a < n; a += (int) kIdxMask) {
+            const int b = std::min(n, a + (int) kIdxMask);
+            run(b - a, [&](int i) { f(a + i); });
+        }
+        return;
+    }
     unsigned g;
     {
         std::lock_guard<std::mutex> l(m_);
@@ -366,7 +382,7 @@ void Pool::run(int n, const std::function<void(int)>& f) {
         n_ = n;
         done_.store(0);
         g = gen_.load() + 1;
-        next_.store((uint64_t) g << 32);
+        next_.store(batch_word(g, n));
         gen_.store(g, std::memory_order_release);
     }
     if (sleeping_.load()) cv_.notify_all();
