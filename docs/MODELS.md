@@ -98,9 +98,15 @@ Hugging Face repository or from this PC:
 (In the terminal's menu it is the last entry, "A file of anyone else's".) Before anything is downloaded the setup reads
 the file's header (`tools/hf_quant.py`, a few MB) and stops, saying why, when the engine would not run it: another
 architecture than `qwen4exp`, experts of a type without a GPU kernel, the geometry the engine is built for changed, an
-n-gram table (`per_layer_token_embd`) in a type its reader does not decode (it reads IQ4_NL, Q5_0, Q5_1, Q8_0, F16,
-BF16 and F32), or an output head or token embedding the engine cannot read. The table may be in the model's own file
-or in a shard of its own. The picture encoder is unsloth's `mmproj-F16.gguf`.
+n-gram table (`per_layer_token_embd`) in a type its reader does not decode (it reads IQ4_NL, Q4_0, Q4_1, Q5_0,
+Q5_1, Q8_0, F16, BF16 and F32), or an output head or token embedding the engine cannot read. The table may be in the model's own file
+or in a shard of its own. The picture encoder is unsloth's `mmproj-F16.gguf`. A file whose name is not a quant's
+(orcarouter's `...-abliterated-Mix-33G.gguf`) is listed by what its name says past the repository's (`Mix-33G`). A
+gated repository (one that asks you to accept its terms) is read with your Hugging Face token: accept the terms on
+its page, then set `HF_TOKEN` or run `hf auth login`.
+
+synthetic0x's Heretic, read on 2026-12-09: IQ1_M to Q3_K_L keep the n-gram table in Q4_0, which the engine reads
+since this version; IQ4_XS and up (SMX3_XL, SMX4_L too) in Q5_0 or Q8_0; BF16 is refused (its output head is BF16).
 
 **These files are not measured by Mantissa.** They may run slower or answer worse than the quants listed above, and
 the drafters (Qwen's MTP layer, DFlash 2) are trained on Qwen's own weights: on a fine-tune they guess fewer tokens, so

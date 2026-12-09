@@ -12,8 +12,9 @@ repository's git history and on Project Maya's releases page.
 **Qwen4-35B-A3B from anyone's files.** Besides unsloth's and ISTA-DASLab's quants, the setup now takes a fine-tune's
 or anyone's own GGUF of Qwen4-35B-A3B: `--qwen-repo ORG/NAME` (any Hugging Face repository, `--qwen-quant` one of its
 quants) or `--qwen-gguf FILE` (a file on this PC), and "A file of anyone else's" in the terminal's menu. Its header is
-checked before the download, now with the n-gram table's, the head's and the token embedding's types too, and a quant
-in one file runs (the n-gram table read from it). They are not measured by Mantissa: the setup says they may be slower
+checked before the download, now with the n-gram table's, the head's and the token embedding's types too; a quant
+in one file runs (the n-gram table read from it), the table may be Q4_0 or Q4_1 (llama.cpp's Q3 and lower quants), a
+file may have any name, and a gated repository is read with your Hugging Face token. They are not measured by Mantissa: the setup says they may be slower
 or answer worse, and that the drafters, trained on Qwen's weights, may guess fewer of their tokens.
 [MODELS.md](docs/MODELS.md#files-of-anyone-elses).
 
