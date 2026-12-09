@@ -18,7 +18,7 @@ import mantissa  # noqa: E402
 import mantissa_quants as Q  # noqa: E402
 
 TABLE_SHA = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"   # (the listed quants' n-gram table)
-SIZES = {"UD-IQ2_XXS": (11876524128, 11520258240), "UD-Q6_K": (29186981984, 21760487616),
+SIZES = {"UD-Q3_K_M": (11876524128, 11520258240), "UD-Q6_K": (29186981984, 21760487616),
          "UD-Q4_K_S": (22655508576, 11520258240)}
 
 
@@ -93,9 +93,9 @@ class AnotherQwen(unittest.TestCase):
 
     def test_the_listed_table_found_by_its_sha256(self):
         with patch.dict(sys.modules, {"hf_quant": fake_hf()}):
-            key = mantissa.qwen_quant_key("IQ2_XXS")
+            key = mantissa.qwen_quant_key("Q3_K_M")
         self.assertEqual(json.loads(mantissa.QWEN_UNSLOTH[key][1].read_text())["ngram"],
-                         "Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf")
+                         "Qwen4-35B-A3B-UD-Q3_K_M-00002-of-00002.gguf")
 
     def test_a_listed_one_by_its_name(self):
         calls = []
@@ -126,7 +126,7 @@ class AnotherQwen(unittest.TestCase):
             key = mantissa.choose_qwen_quant(types.SimpleNamespace(qwen_quant=None, yes=False), {}, 32.0, 8.0)
         self.assertEqual(key, "qwen4-35b-hf-ud-q6_k")
         self.assertEqual(asked[0][1][-1], "Another file ...")
-        self.assertEqual(asked[1], ("Which other file?", ["UD-IQ2_XXS  23.4 GB", "UD-Q6_K  51.0 GB"]))   # (not the listed)
+        self.assertEqual(asked[1], ("Which other file?", ["UD-Q3_K_M  23.4 GB", "UD-Q6_K  51.0 GB"]))   # (not the listed)
 
     def test_by_model_id(self):
         a = types.SimpleNamespace(model="qwen4-35b-a3b-ud-q6_k", qwen_quant=None, family=None)
