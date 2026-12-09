@@ -32,7 +32,7 @@
 .mdl-row__main { display: flex; align-items: center; gap: 14px; min-width: 0; }
 .mdl-row__main .model-logo { flex: none; border-radius: var(--mt-r-ctl, 8px); background: var(--st-surface-2); }
 .mdl-row__name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.mdl-row__name b { font-size: var(--st-fs-base); font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mdl-row__name b { font-size: var(--st-fs-base); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mdl-row__name code, .mdl-row__name > span { font-size: var(--st-fs-xs); font-weight: 500; color: var(--st-ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mdl-c { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .mdl-c .mn__u { font-size: var(--st-fs-xs); }
@@ -42,9 +42,9 @@
 .mdl-switch { flex: none; }
 .mdl-more { flex: none; width: 32px; height: 32px; margin-right: -6px; color: var(--st-ink-muted); }
 .mdl-row__warn { margin: -4px 20px 12px 74px; }
-/* the running model: an accent wash and a notch at its left edge (no outline), its row opened */
-.mdl-row.is-running { background: color-mix(in srgb, var(--st-accent) 6%, transparent); box-shadow: inset 3px 0 0 var(--st-accent); }
-.mdl-row.is-loading { box-shadow: inset 3px 0 0 var(--st-info); }
+/* the running model: a faint accent wash (no outline, no notch: its Running badge says it), its row opened */
+.mdl-row.is-running { background: color-mix(in srgb, var(--st-accent) 3.5%, transparent); }
+.mdl-row.is-loading { background: color-mix(in srgb, var(--st-info) 4%, transparent); }
 .mdl-open { display: flex; flex-direction: column; gap: 12px; padding: 0 20px 14px 74px; }
 .mdl-live { display: flex; flex-wrap: wrap; gap: 8px 36px; }
 .mdl-live > span { display: flex; flex-direction: column; gap: 2px; }
