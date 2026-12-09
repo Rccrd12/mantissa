@@ -59,13 +59,19 @@ if want strata || want parity; then
         -DSTRATA_GEOMETRY=q4_lite "-DCMAKE_CUDA_ARCHITECTURES=120-real" > "$OUT/strata-cmake.log" 2>&1 &&
       cmake --build "$SB" --target strata -j "$(nproc)" > "$OUT/strata-build.log" 2>&1 && echo "$STRATA_REV" > "$SB/.rev"
     say "- Strata ${STRATA_REV:0:10} q4_lite build: exit $? in $(( $(date +%s) - t0 )) s"
-    [ -x "$SB/strata" ] || { tail -30 "$OUT/strata-build.log" "$OUT/strata-cmake.log" | sed 's/^/    /' >> "$S"; exit 1; }
+    if [ "$(cat "$SB/.rev" 2>/dev/null)" != "$STRATA_REV" ]; then
+      # (the job goes on without Strata: parity and Mantissa's own arms)
+      { echo "cmake:"; tail -40 "$OUT/strata-cmake.log"; echo "build:"; grep -iE "error|fatal" "$OUT/strata-build.log" | head -30;
+        tail -30 "$OUT/strata-build.log"; } 2>&1 | cut -c1-300 | sed 's/^/    /' | tee -a "$S"
+      rm -f "$SB/strata"
+    fi
   fi
-  say "- $("$SB/strata" --version 2>&1 | head -1) / geometry: $("$SB/strata" --geometry 2>&1 | head -1)"
+  STRATA_OK=0; [ -x "$SB/strata" ] && STRATA_OK=1
+  [ $STRATA_OK = 1 ] && say "- $("$SB/strata" --version 2>&1 | head -1) / geometry: $("$SB/strata" --geometry 2>&1 | head -1)"
 
   # 3. Strata's view of the file, as its setup makes it: the 40-block trunk, the iq_pack, a uniform 40 x 256 profile
   mkdir -p "$SM"
-  if [ ! -f "$SM/.ok" ]; then
+  if [ $STRATA_OK = 1 ] && [ ! -f "$SM/.ok" ]; then
     t0=$(date +%s)
     "$MPY" "$SD/terminal/tools/qwen4_split_gguf.py" --gguf "$SHARD1" --out "$SM/trunk40.gguf" > "$OUT/strata-split.txt" 2>&1 &&
     "$MPY" "$SD/terminal/tools/iq_pack.py" --gguf "$SM/trunk40.gguf" --out "$SM/pack" --compat-bf16 > "$OUT/strata-pack.txt" 2>&1 &&
@@ -84,7 +90,7 @@ with open(sys.argv[1], "wb") as f:
         f.write(struct.pack("<%di" % n_expert, *table[l]))
 EOF
     say "- Strata's trunk view and pack: $([ -f "$SM/.ok" ] && echo ok || echo FAILED) in $(( $(date +%s) - t0 )) s ($(du -sh "$SM" | cut -f1))"
-    [ -f "$SM/.ok" ] || { tail -15 "$OUT/strata-split.txt" "$OUT/strata-pack.txt" | sed 's/^/    /' >> "$S"; exit 1; }
+    [ -f "$SM/.ok" ] || { tail -15 "$OUT/strata-split.txt" "$OUT/strata-pack.txt" | sed 's/^/    /' | tee -a "$S"; STRATA_OK=0; }
   fi
   head -45 "$SM/pack/native_experts.txt" > "$OUT/native_experts.txt" 2>/dev/null
   say '- the experts per layer (layer gu_type d_type ...):'
@@ -103,7 +109,8 @@ EOF
   say "## Mantissa against Strata (same file, CLI, A B A B; chunk 4096, KV int8 for both)"
   say "(arms: this branch; [MANTISSA_PF_FUSED=0] without the fused kernels; [..., MANTISSA_PREFILL_EQUAL=0] = as before)"
   say ""
-  "$MPY" "$REPO_DIR/.github/vs_strata.py" --mantissa-config "mantissa=$MCFG" --strata-exe "$SB/strata" \
+  SEXE=""; [ $STRATA_OK = 1 ] && SEXE="$SB/strata"
+  "$MPY" "$REPO_DIR/.github/vs_strata.py" --mantissa-config "mantissa=$MCFG" --strata-exe "$SEXE" \
       --strata-args "$SARGS --spec 2" --strata-variants "${VARIANTS:-}" --repo "$MB" --out "$OUT/vs" \
       --mantissa-variants "MANTISSA_PF_FUSED=0|MANTISSA_PF_FUSED=0,MANTISSA_PREFILL_EQUAL=0" --mantissa-extra "--kv int8" \
       --chunk 4096 --lengths "${LENGTHS:-2200,5500,16384}" --cycles 2 > "$OUT/vs.txt" 2>&1
