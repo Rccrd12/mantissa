@@ -3355,8 +3355,48 @@ class Service:
                    # (none while a download runs: its folder looks unused until the setup writes its config)
                    leftovers=models.leftovers(self.models_root()) if not self.pull_slot().busy() else
                    {"folders": [], "items": [], "bytes": 0},
-                   quants=self._quants_here())                       # (Qwen4's other quants, downloaded here)
+                   quants=self._quants_here(),                       # (Qwen4's other quants, downloaded here)
+                   tuned=self._tuned())                              # (the running model's tuning for this PC)
         return out
+
+    def _tuned(self):
+        """What the tuning for this PC found for the running model (setup.saved_calibration: {settings, tok_s, date}),
+        or None - read again when its config changes (the key asks nvidia-smi)."""
+        if not self.config_path:
+            return None
+        p = Path(self.config_path)
+        try:
+            stamp = p.stat().st_mtime
+        except OSError:
+            return None
+        hit = getattr(self, "_tuned_hit", None)
+        if hit and hit[0] == (str(p), stamp):
+            return hit[1]
+        try:
+            import setup as SU                              # (the project's setup.py: the settings file)
+            found = SU.saved_calibration(models.read(p) or {})
+        except Exception:                                   # (never stops the page)
+            found = None
+        self._tuned_hit = ((str(p), stamp), found)
+        return found
+
+    def tune_model(self, name) -> dict:
+        """The Models page's Tune for this PC: Mantissa ends after the request in flight, and mantissa.py measures the
+        running model's engine settings on this PC (setup.calibrate_config: tools/calibrate.py, about 5 minutes, the
+        result written into its config and remembered for this PC), then starts it again with them."""
+        p = self._model_path(name)
+        if not self._is_running(p):
+            raise ValueError(f"{p.name} is not the model running now: switch to it, then tune it")
+        if not os.environ.get("MANTISSA_RESTART_ON_UPDATE"):
+            raise ValueError("this server can't restart by itself: run the setup again with Tuning ticked")
+        cfg = models.read(p)
+        if not cfg or models.family(cfg) not in ("qwen", "gemma4", "ik2"):
+            raise ValueError(f"{p.name}: its engine has no settings to tune")
+        self._restart_busy()
+        self._restart_into(p, "tune")
+        print(f"[mantissa] {p.name}: tuning it for this PC - Mantissa closes the model, measures, and starts again",
+              flush=True)
+        return {"to": p.name, "restarts": True}
 
     def _quants_here(self) -> list:
         """models.downloaded_quants, without the one the download running sets up: its files are whole before the setup
@@ -3611,6 +3651,7 @@ class Service:
             print(f"[mantissa] starting again with {name} ..." if why == "switch" else
                   "[mantissa] closing the model: the setup starts in Mantissa's window ..." if why == "setup" else
                   "[mantissa] starting again on the new address ..." if why == "access" else
+                  f"[mantissa] closing {name}: it is tuned for this PC, then starts again ..." if why == "tune" else
                   f"[mantissa] starting again with {name}'s new engine settings ...", flush=True)
             self.close_for_restart()
             os._exit(RESTART_EXIT)
@@ -7029,7 +7070,8 @@ def make_handler(svc: Service):
                 if path == "/api/turbo":
                     self._turbo()
                     return
-                if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers"):
+                if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
+                            "/api/models/tune"):
                     self._models(path.rsplit("/", 1)[1])
                     return
                 if path == "/api/savings/reset":
@@ -7205,6 +7247,8 @@ def make_handler(svc: Service):
                                            req.get("then"))
                 elif what == "leftovers":
                     out = svc.delete_leftover(req.get("path"))
+                elif what == "tune":
+                    out = svc.tune_model(req.get("file"))
                 else:
                     out = svc.model_settings(req.get("file"), req.get("settings") or {}, bool(req.get("dry_run")))
             except (TypeError, ValueError, OSError) as e:

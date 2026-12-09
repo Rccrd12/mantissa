@@ -167,6 +167,12 @@ settings only. Now:
   at first, for every model (about 5 minutes, with the PC busy). In a terminal the setup asks at its end, "no" by
   default. `--tune-pc` measures without asking, `--no-tune-pc` skips it. A setup run again on the same PC and model
   applies the earlier tuning without measuring again.
+- **After the setup:** the Models page has Tune for this PC on the running model, in its Engine settings and its
+  menu. Mantissa closes the model, measures for about 5 minutes and starts again with what it kept; the Engine settings
+  say when it was last tuned and whether anything changed. Where Mantissa can't restart by itself, the setup's box does it.
+- **On an RTX 4060 Ti set up as an 8 GB card** (Ryzen 7 3700X, RAM at 20 GB/s), Qwen4 GSQ-RCO IQ3_XXS decodes at
+  57-60 tok/s and reads prompts at 1,500-1,900 tok/s with the defaults; the tuning tried every value in 5.5 minutes and
+  kept none (all within 1%, a PCIe share of 0.75 2.5% slower): the defaults are already right on an RTX 40.
 
 **The hardware tuning (`tools/calibrate.py`) no longer mistakes noise for a better setting.** On an 8 GB laptop one
 measurement of the same setting moves by 10-15% (the GPU at its power limit moves its clock by hundreds of MHz, the

@@ -2066,11 +2066,19 @@ def after_server(rc: int, a) -> int:
     if note.get("config") and Path(note["config"]).is_file() and fresh:
         config, why = Path(note["config"]), note.get("why")
         port = note.get("port") or port
+    if why == "tune":
+        # the Models page's Tune for this PC: the server has ended and given the card back - measured now, here
+        # (setup.calibrate_config writes what it keeps into the config), then the model starts with it
+        say()
+        say(f"  Tuning {config.name} for this PC from the dashboard ...")
+        if S.UI is not None:
+            S.UI.step(10, "tuning for this PC")
+        S.calibrate_config(config)
     # Mantissa for Windows starts with no model loaded (--start-unloaded): one not loaded yet stays so when its settings
     # or the address changed; a switch loads the model chosen
     if os.environ.get("MANTISSA_START_UNLOADED") == "1" and not note.get("unloaded"):
         os.environ["MANTISSA_START_UNLOADED"] = "0"
-    elif note.get("unloaded") and why in ("settings", "access"):   # (unloaded by the page, then a restart: it stays so)
+    elif note.get("unloaded") and why in ("settings", "access", "tune"):   # (unloaded by the page, then a restart: it stays so)
         os.environ["MANTISSA_START_UNLOADED"] = "1"
     for flag, v in (("--port", port), ("--host", a.host), ("--api-key", a.api_key),
                     ("--gpu", a.gpu), ("--gpus", a.gpus), ("--config", config)):
@@ -2080,7 +2088,7 @@ def after_server(rc: int, a) -> int:
     say("  Updated from the dashboard: starting the new version ..." if rc != RESTART_EXIT else
         f"  Switching to {config.name} from the dashboard ..." if why == "switch" else
         f"  {config.name}'s engine settings changed from the dashboard: starting Mantissa again with them ..."
-        if why == "settings" else "  Phone access changed from the dashboard: starting Mantissa again on the new address ..."
+        if why in ("settings", "tune") else "  Phone access changed from the dashboard: starting Mantissa again on the new address ..."
         if why == "access" else "  The port changed from the dashboard: starting Mantissa again on it ...")
     sys.stdout.flush()
     if WIN:

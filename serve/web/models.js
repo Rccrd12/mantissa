@@ -107,7 +107,8 @@ async function watchRestart(r) {
     } catch (e) { h = null; }
     if (!h) { down = true; continue; }
     if (down && h.status === "ok") {                   // back: the page starts over with the model that runs now
-      toast("success", r.why === "switch" ? `${r.name} is running` : "Mantissa is back", "Reloading the page…", 3000);
+      toast("success", r.why === "switch" ? `${r.name} is running` : r.why === "tune" ? `${r.name} is tuned for this PC`
+        : "Mantissa is back", "Reloading the page…", 3000);
       setTimeout(() => location.reload(), 900);
       return;
     }
@@ -254,6 +255,33 @@ function setDraft(patch) {
     }
     emit();
   }, 300);
+}
+
+// Tune for this PC (POST /api/models/tune): the running model's engine settings measured on this PC by mantissa.py,
+// which Mantissa restarts into - about 5 minutes, the chat waiting
+async function tuneModel(m) {
+  if (MS.restart) return;
+  const ok = await confirmDialog(`Tune ${titleOf(m)} for this PC?`,
+    "<p>Mantissa closes the model, tries a few engine settings for about 5 minutes and starts again with the fastest.</p>" +
+    "<ul><li>Your chats stay.</li>" +
+    "<li>The PC is busy and apps get a “try again” until it's back.</li>" +
+    (S.busy ? "<li>The current answer finishes first.</li>" : "") + "</ul>", "Tune and restart");
+  if (!ok) return;
+  try {
+    await api("api/models/tune", {method: "POST", body: {file: m.file}});
+    closeSheet();
+    watchRestart({why: "tune", file: m.file, name: titleOf(m)});
+  } catch (e) {
+    toast("error", "Not tuned", e.message, 8000);
+  }
+}
+// what the last tuning found, under Tune for this PC
+function tunedLine() {
+  const t = MS.data && MS.data.tuned;
+  if (!t) return "Finds the fastest engine settings for this PC.";
+  const n = Object.keys(t.settings || {}).length;
+  return n ? `Tuned on ${t.date}: ${n} setting${n === 1 ? "" : "s"} changed for this PC.`
+    : `Tuned on ${t.date}: the default settings were already the fastest.`;
 }
 
 async function saveSettings(m) {
@@ -543,6 +571,9 @@ function Editor({m}) {
           <${Command} c=${MS.preview} saved=${m.command}/></div>`
       : tabs[tab].rows}
     </div>
+    ${restarts ? html`<${Row} label="Tune for this PC" hint=${tunedLine()}>
+        <button type="button" class="btn btn--secondary btn--sm" disabled=${!!MS.restart || MS.saving || changed.length > 0}
+          title=${changed.length ? "Save or cancel the changes first" : ""} onClick=${() => tuneModel(m)}>Tune now</button><//>` : null}
     ${MS.check ? html`<div class="mdl-warn mdl-warn--err" role="alert">${MS.check}</div>` : null}
     ${changed.length ? html`<p class="mdl-note">${ctxOnly
       ? `The model reloads with a ${ctxfmt(sent.context)} context, a few minutes.`
@@ -774,9 +805,9 @@ function Sheet() {
     sheetTab(m, on[(i + (e.key === "ArrowRight" ? 1 : -1) + on.length) % on.length].id);
     setTimeout(() => { const b = box.current && box.current.querySelector('.mdl-sheet__tabs [aria-selected="true"]'); if (b) b.focus(); }, 0);
   };
-  const r = MS.restart, stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
+  const r = MS.restart, stopping = m.running && r && r.why === "switch", restarting = m.running && r && (r.why === "settings" || r.why === "tune");
   const pill = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || busyWord() ? "info" : MS.data.loaded ? "accent" : "warn"}`}>
-      <i class="status__dot"></i>${stopping ? "Stopping…" : restarting ? "Restarting…" : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Not loaded"}</span>`
+      <i class="status__dot"></i>${stopping ? "Stopping…" : restarting ? (r.why === "tune" ? "Tuning…" : "Restarting…") : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Not loaded"}</span>`
     : !m.ok ? html`<span class="pill pill--warn">${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>` : null;
   return html`<div class="dialog-scrim mdl-sheet-scrim" onPointerDown=${(e) => { if (e.target === e.currentTarget) closeSheet(); }}>
     <div ref=${box} class="dialog mdl-sheet" role="dialog" aria-modal="true" aria-labelledby="mdl-sheet-title" onKeyDown=${keys}>
@@ -964,6 +995,8 @@ function RowMenu({m, why}) {
       aria-expanded=${String(open)} onClick=${() => setOpen(!open)}><${Icon} name="ellipsis" sm/></button>
     <${Menu} open=${open} onClose=${() => setOpen(false)} anchor=${btn} label=${titleOf(m)}>
       <${MenuItem} icon="sliders" label="Engine settings" disabled=${!m.ok} onClick=${run(() => openSheet(m, "engine"))}/>
+      ${m.running && MS.data && MS.data.restarts ? html`<${MenuItem} icon="sliders" label="Tune for this PC" disabled=${!!MS.restart}
+        onClick=${run(() => tuneModel(m))}/>` : null}
       <${MenuItem} icon="info" label="Details" onClick=${run(() => openSheet(m, "overview"))}/>
       <${MenuItem} icon="disk" label="Storage" onClick=${run(() => openSheet(m, "storage"))}/>
       <${MenuSep}/>
@@ -1143,14 +1176,14 @@ function ModelGroup({g, open}) {
       <${Quants} g=${g}/></${Fold}>`;
   }
   const s = m.settings, sheet = MS.sheet && MS.sheet.file === m.file ? MS.sheet.tab : null;
-  const stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
+  const stopping = m.running && r && r.why === "switch", restarting = m.running && r && (r.why === "settings" || r.why === "tune");
   const loading = r && r.why === "switch" && g.cfgs.some((x) => x.file === r.file);
   const why = deleteBlock(m), gpu = gpuCell(s);
   const n = g.cfgs.length + g.quants.length;
   const cells = [["Size", gb(m.size)], ["Context", ctxfmt(s.context)], ["Draft", shownDraft(s)], ["GPU", gpu.shown],
                  ["Images", s.images ? "on" : m.choices.text_only ? "text only" : "off"]];
   const state = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || busyWord() ? "info" : MS.data.loaded ? "accent" : "warn"}`} role="status">
-        <i class=${`status__dot${stopping || restarting || busyWord() ? " is-pulse" : ""}`}></i>${stopping ? "Stopping…" : restarting ? "Restarting…"
+        <i class=${`status__dot${stopping || restarting || busyWord() ? " is-pulse" : ""}`}></i>${stopping ? "Stopping…" : restarting ? (r.why === "tune" ? "Tuning…" : "Restarting…")
           : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Not loaded"}</span>`
     : loading ? html`<span class="pill pill--info" role="status"><i class="status__dot is-pulse"></i>Loading…</span>`
     : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span><${RowMenu} m=${m} why=${why}/>`
