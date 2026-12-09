@@ -1,0 +1,86 @@
+// tests/gemma4_cpu_test.cpp - mantissa-gemma4's CPU lane (src/gemma4/gemma4_cpu.cpp): each integer row kernel against
+// the type's dequantizer times the unquantized x, and the pool (many small batches, every item once).
+#include "../src/gemma4/gemma4_cpu.hpp"
+
+#include <immintrin.h>
+
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+static void put_h(uint8_t* p, float f) {
+    const uint16_t u = (uint16_t) _mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(f), 0), 0);
+    std::memcpy(p, &u, 2);
+}
+
+int main() {
+    if (!g4cpu::available()) { std::printf("no AVX2: skipped\n"); return 77; }
+    std::mt19937 rng(3);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    int fails = 0, checks = 0;
+    struct T { int type, be, bb; const char* name; };
+    const T types[] = {{2, 32, 18, "Q4_0"}, {3, 32, 20, "Q4_1"}, {6, 32, 22, "Q5_0"}, {7, 32, 24, "Q5_1"},
+                       {8, 32, 34, "Q8_0"}, {12, 256, 144, "Q4_K"}, {14, 256, 210, "Q6_K (dequant path)"}};
+    for (const T& t : types) {
+        for (int n : {704, 2816}) {
+            if (n % t.be) continue;
+            const int rowsn = 37;
+            const size_t rb = (size_t) n / t.be * t.bb;
+            std::vector<uint8_t> W(rb * rowsn);
+            for (auto& b : W) b = (uint8_t) byte(rng);
+            for (int r = 0; r < rowsn; ++r)
+                for (int b = 0; b < n / t.be; ++b) {
+                    uint8_t* p = W.data() + r * rb + (size_t) b * t.bb;
+                    if (t.type == 14) put_h(p + 208, 0.001f * (1 + nd(rng) * 0.1f));
+                    else {
+                        put_h(p, 0.01f * nd(rng));
+                        if (t.type == 3 || t.type == 7 || t.type == 12) put_h(p + 2, 0.02f * nd(rng));
+                    }
+                }
+            std::vector<float> x(n);
+            for (auto& v : x) v = nd(rng) + 0.3f;
+            g4cpu::Q8 q;
+            g4cpu::quantize(x.data(), n, q);
+            std::vector<float> a(rowsn), b(rowsn);
+            g4cpu::rows(t.type, W.data(), rb, 0, rowsn, q, a.data());
+            g4cpu::rows_scalar(t.type, W.data(), rb, 0, rowsn, q, b.data());
+            // against the scale of a row's sum, |w| . |x|: int8 activations are off by ~1/254 of each |x|
+            double worst = 0;
+            std::vector<float> wr(n);
+            for (int r = 0; r < rowsn; ++r) {
+                g4cpu::dequant_row(t.type, W.data() + r * rb, n, wr.data());
+                double mag = 0;
+                for (int i = 0; i < n; ++i) mag += std::fabs((double) wr[i] * x[i]);
+                worst = std::fmax(worst, std::fabs(a[r] - b[r]) / (mag + 1e-30));
+            }
+            ++checks;
+            const bool ok = worst < 0.01;
+            if (!ok) ++fails;
+            std::printf("%s %-20s n %4d: worst relative error %.2e%s\n", ok ? "ok  " : "FAIL", t.name, n, worst,
+                        g4cpu::fast(t.type) ? "" : " (not a fast type)");
+        }
+    }
+    // the pool: batches of 1..40 items, each item counted once (4 threads and 16: a worker late from one batch must
+    // take nothing from the next, nor read its count)
+    for (int threads : {4, 16}) {
+        g4cpu::Pool pool(threads);
+        std::vector<std::atomic<int>> hits(64);
+        bool ok = true;
+        for (int it = 0; it < 20000 && ok; ++it) {
+            const int n = 1 + it % 40;
+            for (auto& h : hits) h.store(0);
+            pool.run(n, [&](int i) { hits[i].fetch_add(1); });
+            for (int i = 0; i < 64; ++i)
+                if (hits[i].load() != (i < n ? 1 : 0)) ok = false;
+        }
+        ++checks;
+        if (!ok) ++fails;
+        std::printf("%s pool of %d: 20000 batches, every item exactly once\n", ok ? "ok  " : "FAIL", threads);
+    }
+    std::printf("%d of %d checks passed\n", checks - fails, checks);
+    return fails ? 1 : 0;
+}

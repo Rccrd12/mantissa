@@ -81,6 +81,17 @@ chat's own instructions). Without it the model wrote `lim(x→0) (e^x − 1)/x²
 now it is drawn as MathML, as Lumo draws it. Only the page sends it: the API's own clients (Lumo, agents, scripts) get
 nothing added. The left sides of `aligned` rows are now set right, so their `=` line up.
 
+**A model Mantissa does not run yet, read before it is downloaded.** `tools/gguf_inspect.py` reads a GGUF's header
+(a local file, or one on Hugging Face by ranged requests: a few MB) and lists the model's blocks layer by layer with
+where each is written in Mantissa, its MTP drafter if it has one, and the bytes of its experts and KV cache
+([MODELS.md](docs/MODELS.md#a-model-mantissa-does-not-run-yet)).
+
+**The Qwen4 engine reads which layers are full attention from the model file.** Before, every 4th layer was, by a
+rule written in the engine; now the file's own tensors say it layer by layer (`attn_q` on a full-attention layer,
+`attn_qkv` on a linear one, checked against `attention.recurrent_layers` when the file has it), so a qwen4exp model
+with its full-attention layers elsewhere runs them where they are. Qwen3.8 and Qwen4 have them every 4th layer, and
+run the same layers as before. `tests/core/layer_kinds_test.cpp` (no GPU) checks both.
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and

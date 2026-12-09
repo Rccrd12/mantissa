@@ -1,0 +1,46 @@
+{
+ "_": "Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B, architecture qwen4exp) in unsloth's UD-Q5_K_M GGUF, on the `mantissa` engine's Qwen path like UD-Q4_K_S (download_qwen4_35b.json, which says how). For PCs with the RAM for it (about 22 GiB of experts): a little closer to the full model than the Q4 quants, and slower, since every token copies more bytes. Shard 1 (the weights with the MTP block at blk.40) is unsloth's at the revision below - the commit with Qwen's MTP update of 2026-12-07. Shard 2 is NOT unsloth's Q5 one (its n-gram table in Q5_K, 15.4 GB): it is the IQ4_NL table every Q3/Q4 quant shares (the same tensor, 11.5 GB, sha256 419b9385...), hard-linked from a quant already here or downloaded from unsloth's UD-IQ4_XS folder under its own name (hub_names), as the GSQ-RCO quant does - 4 GB less to download and to hold, the table the engine is measured with. memory_gb and experts_gib are estimated from the file sizes against UD-Q4_K_XL's, not yet read from the header. Each sha256 is from the Hugging Face API.",
+ "name": "Qwen4-35B-A3B-UD-Q5_K_M",
+ "model": "Qwen4-35B-A3B",
+ "quant": "UD-Q5_K_M",
+ "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+ "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+ "folder": "UD-Q5_K_M",
+ "license": "Apache License 2.0 (Qwen/Qwen4-35B-A3B's card)",
+ "about": "Q5_K experts (unsloth's dynamic mix), n-gram table IQ4_NL; 35B parameters, 8 of 256 experts a token",
+ "memory_gb": 27,
+ "experts_gib": 22.3,
+ "files": {
+  "Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf": [
+   27017822816,
+   "c771c1adb2327a9948a272853e727b2e416a2e8f05b1f2dd4dfc73a9cb05db5d"
+  ],
+  "Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ]
+ },
+ "sources": {
+  "Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+   "folder": "UD-IQ4_XS"
+  }
+ },
+ "hub_names": {
+  "Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf": "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+ },
+ "ngram": "Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf",
+ "vision": {
+  "_": "Pictures: the model's own vision tower (27 blocks, 1152 wide, Qwen3-VL's merger into 2048) as llama.cpp's mmproj, at the root of unsloth's repo, the same revision. mantissa-vision reads it (the vocabulary from shard 1, opened vocab-only); it is on the GPU only while a picture is encoded, in VRAM the engine lends it from its expert cache.",
+  "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+  "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+  "folder": "",
+  "files": {
+   "mmproj-F16.gguf": [
+    899283200,
+    "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+   ]
+  }
+ }
+}

@@ -7,6 +7,7 @@ what is special about it. Back to the [README](../README.md). The full guide of 
 - [Qwen4-35B-A3B](#qwen4-35b-a3b)
 - [Inkling 2 Mini](#inkling-2-mini)
 - [Inkling-2-Small (by hand, for now)](#inkling-2-small-by-hand-for-now)
+- [A model Mantissa does not run yet](#a-model-mantissa-does-not-run-yet)
 
 ## Qwen4-35B-A3B
 
@@ -23,8 +24,10 @@ prompts 9-15% faster and leaves 4 GB more RAM free (below). UD-IQ4_XS answers a 
 the decode fell to about 50 tok/s. On a larger GPU it recommends the largest whose experts
 leave about 13 GiB of the RAM free, less the experts the GPU caches beyond an 8 GB one's (its VRAM less ~3.3 GiB for
 the engine and the desktop's reserve), never less than UD-IQ4_XS from 32 GB of RAM, and the smallest when none fits
-(16 GB + 32 GB: UD-Q4_K_XL); `--qwen-quant` (or `--model`)
-names one without asking.
+(16 GB + 32 GB: UD-Q4_K_XL; never UD-Q5_K_M, offered for PCs with the RAM for it); `--qwen-quant` (or `--model`)
+names one without asking. Any other quant on Hugging Face: `python tools/hf_quant.py manifest REPO QUANT` writes its
+manifest (the commit, each file's bytes and sha256) and reads its header first, about a MB, to say whether an engine
+runs it (its architecture, the experts' types the GPU kernels take) before anything is downloaded.
 
 | `--qwen-quant` | Files | Download | Experts in RAM |
 | --- | --- | ---: | ---: |
@@ -37,6 +40,7 @@ names one without asking.
 | `qwen4-35b` | **UD-Q4_K_S** (measured below): IQ4_XS / Q4_K experts, Q5_K down | 34.2 GB | 18.0 GiB |
 | `qwen4-35b-q4_k_m` | UD-Q4_K_M: IQ4_XS / Q4_K / Q5_K experts, Q5_K / Q6_K down | 35.2 GB | 18.8 GiB |
 | `qwen4-35b-q4_k_xl` | UD-Q4_K_XL: Q4_K / Q5_K experts, Q5_K / Q6_K down | 36.2 GB | 19.9 GiB |
+| `qwen4-35b-q5_k_m` | UD-Q5_K_M (offered, never recommended; on the RTX 5060 8 GB runner with 63 GB of RAM and DFlash 2: decode 21.0 tok/s, prefill 301 / 576 tok/s at 2K / 8K): Q5_K experts, the n-gram table the Q4 quants share | 38.5 GB | ~22 GiB |
 
 **ISTA-DASLab's GSQ-RCO IQ3_XXS** (`qwen4-35b-gsq-iq3_xxs`). [Their GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) uses the
 same tensor types as unsloth's i-quants, chosen tensor by tensor: IQ1_M to IQ3_S experts, 11.3 GiB in RAM (UD-IQ4_XS:
@@ -107,3 +111,13 @@ tokenizer folder and a run config by hand, then `serve/server.py` ([INKLING2.md]
 | unsloth's UD-Q3_K_XL (IQ3_XXS / IQ4_XS experts) | 266 GiB; ~260 GiB of pinned RAM | the same; H200: 44.6 tok/s |
 
 Text only, one request at a time. Its engine settings: [SETTINGS.md](SETTINGS.md#inkling-2-small).
+
+## A model Mantissa does not run yet
+
+`python tools/gguf_inspect.py MODEL.gguf` (or `hf:ORG/REPO/PATH.gguf` for a file on Hugging Face) reads a GGUF's
+header only, a few MB and never the weights, and says how much of the model Mantissa already knows: the engine that
+runs it today if any, each layer's blocks and where each one is written (the Qwen4 engine, the Inkling engine, an
+engine removed on 2026-12-04 and still in git history at `dc2c5177^`, or nowhere yet), whether the file carries an MTP
+drafter, and the bytes of its experts, dense weights and KV cache with an estimate of the experts a 6 to 24 GB card
+keeps in VRAM. For a qwen4exp file it also says what the engine refuses at load and which fused kernels have an
+instance for its sizes. `--json` gives the same as JSON.

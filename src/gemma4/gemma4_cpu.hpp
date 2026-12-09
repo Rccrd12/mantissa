@@ -1,0 +1,70 @@
+// src/gemma4/gemma4_cpu.hpp - mantissa-gemma4's CPU lane: a routed expert that is not in the VRAM cache computed by the
+// CPU from host memory (RAM reads at 50+ GB/s where PCIe 4.0 x8 moves ~13), while the GPU runs the cached ones.
+//
+// The activations are quantized to int8 in blocks of 32 (a float scale and the block's float sum each), the weights
+// read as the GGUF stores them: AVX2 integer dots for Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q4_K (Gemma 4's experts in
+// unsloth's quants), any other type through its dequantizer (slower).
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace g4cpu {
+
+/// Whether this CPU runs the AVX2 kernels (AVX2, FMA, F16C); without them the lane is off.
+bool available();
+
+/// x quantized in blocks of 32: q[i], d[b] (x ~ d q), sum[b] (the block's sum of x, unquantized)
+struct Q8 {
+    std::vector<int8_t> q;
+    std::vector<float> d, sum;
+    std::vector<int8_t> qk;     // (n a multiple of 256) the same with a scale a 256: dk[b], and each 32's int sum
+    std::vector<float> dk;
+    std::vector<int> bsum;
+    const float* x = nullptr;   // the floats themselves, for the types read through their dequantizer
+    int n = 0;
+};
+void quantize(const float* x, int n, Q8& out);
+
+/// Whether rows of `type` are read by an integer kernel (the others go through dequant: still right, slower).
+bool fast(int type);
+// a type rows() computes at all (its AVX2 kernels or the dequantizer path): the CPU lane is off for the others
+bool supported(int type);
+/// out[r - r0] = W[r] . x, rows r0 .. r1 - 1 of W (rows of n values, row_bytes each, GGML type `type`).
+/// False for a type with neither a kernel nor a dequantizer.
+bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out);
+/// A row as floats (the types rows() reads), for the test.
+bool dequant_row(int type, const uint8_t* row, int n, float* out);
+/// The scalar version, for the test.
+bool rows_scalar(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out);
+
+/// A parallel for over [0, n): the workers and the caller take items from one counter; returns when all are done.
+class Pool {
+public:
+    explicit Pool(int threads);
+    ~Pool();
+    int size() const { return (int) th_.size() + 1; }
+    void run(int n, const std::function<void(int)>& f);
+
+private:
+    void work();
+    int take(unsigned g, int n);
+    std::vector<std::thread> th_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    const std::function<void(int)>* f_ = nullptr;
+    int n_ = 0;
+    std::atomic<uint64_t> next_{0};   // the batch (24 bits) | its item count (20) | the next item (20)
+    std::atomic<int> done_{0};
+    std::atomic<unsigned> gen_{0};
+    std::atomic<int> sleeping_{0};
+    bool stop_ = false;
+};
+
+}  // namespace g4cpu
