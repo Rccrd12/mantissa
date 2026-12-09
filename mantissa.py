@@ -103,7 +103,8 @@ QWEN4_DEFAULT_CONTEXT = 65536
 QWEN4_KV_BYTES = 10 * (2 * 2 * 256 + 2 * 2 * 256 // 64 * 2 + 128)
 QWEN4_KV_VRAM = 0.03                               # (the share of the VRAM the resident KV cells may take)
 # KV bytes a context token in 4 bits (--kv q4_0: K and V rotated, a Q4_0 block of 18 bytes a 32 values; the indexer's
-# keys as before)
+# keys as before). --kv nvfp4 takes the same: an E4M3 scale byte a 16 values instead of an FP16 scale a 32
+QWEN4_KV_4BIT = ("q4_0", "nvfp4")
 QWEN4_KV_Q4_BYTES = 10 * (2 * 2 * 256 // 32 * 18 + 128)
 # (the share of the VRAM a 4-bit KV cache all in VRAM may take: 128K on 8 GB.  Measured there at 120K against INT8
 # streamed: decode the same (52.5/49.4 vs 52.0/49.4 tok/s), prompts 9-13% slower (fewer expert slots), the RAM left
@@ -2559,7 +2560,7 @@ def qwen_entry(quant: str = QWEN4) -> dict:
 
 def qwen_kv_gb(ctx: int, quant: str = QWEN4, kv: str = QWEN_KV) -> float:
     """GB of VRAM the context's KV cache takes, INT8 or 4-bit (the GatedDeltaNet layers' state is fixed: ~0.1 GB)."""
-    return ctx * (QWEN4_KV_Q4_BYTES if kv == "q4_0" else QWEN4_KV_BYTES) / 2**30
+    return ctx * (QWEN4_KV_Q4_BYTES if kv in QWEN4_KV_4BIT else QWEN4_KV_BYTES) / 2**30
 
 
 def qwen4_kv_resident(ctx: int, vram: float) -> int | None:
@@ -2570,16 +2571,25 @@ def qwen4_kv_resident(ctx: int, vram: float) -> int | None:
     return max(cells, 4096) if ctx > cells else None
 
 
-def qwen4_kv(ctx: int, vram: float) -> tuple[str, int | None]:
+def qwen4_kv(ctx: int, vram: float, fp4: bool = False) -> tuple[str, int | None]:
     """Qwen4-35B-A3B's KV cache (--kv, --kv-resident): INT8 all in VRAM when it fits QWEN4_KV_VRAM; past that 4-bit
     all in VRAM while that fits QWEN4_KV_Q4_VRAM (8 GB: up to 128K - no pinned RAM copy, so the 18 GiB of experts keep
-    their RAM); past that too INT8 with qwen4_kv_resident's cells in VRAM and the rest streamed from pinned RAM."""
+    their RAM); past that too INT8 with qwen4_kv_resident's cells in VRAM and the rest streamed from pinned RAM.
+    The 4 bits are NVFP4 on cards with FP4 instructions (fp4: qwen4_fp4), q4_0 on the others."""
     resident = qwen4_kv_resident(ctx, vram)
     if resident is None:
         return QWEN_KV, None
     if ctx * QWEN4_KV_Q4_BYTES <= QWEN4_KV_Q4_VRAM * vram * 2**30:
-        return "q4_0", None
+        return ("nvfp4" if fp4 else "q4_0"), None
     return QWEN_KV, resident
+
+
+def qwen4_fp4(gpus: list) -> bool:
+    """The 4-bit KV cache in NVFP4 (--kv nvfp4, the format Qwen4 was trained for) when every card is a Blackwell
+    (compute capability 10.x or 12.x: the RTX 50 series): their FP4 instructions convert it. Measured on the 8 GB laptop
+    (RTX 5070 Laptop, IQ3_XXS, 2026-12-08) against q4_0: needle-in-a-haystack 9/9 both at 32-128K, Italian errors
+    10.1 vs 9.4 per 1,000 words (within the noise), prompts 0-2% faster, decode the same."""
+    return bool(gpus) and all(100 <= int(g.get("arch") or 0) < 130 for g in gpus)
 
 
 def qwen_dir(a, models: Path, prev: dict, quant: str = QWEN4) -> Path:
@@ -3026,7 +3036,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
                                         else tier["reserve_mib"])]
     if kv_resident:
         args += ["--kv-resident", str(kv_resident)]
-    elif kv == "q4_0":
+    elif kv in QWEN4_KV_4BIT:
         args += ["--kv-streaming", "off"]
     if profile.exists():
         args += ["--expert-profile", str(profile)]
@@ -3525,12 +3535,12 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     rec = tier["context"]
     card = min(g["vram_gb"] for g in pc["gpus"])
     ctx = choose_context(a, prev_ctx, QWEN4_CONTEXTS, rec, lambda c: qwen4_kv_text(c, card, quant))
-    kv, resident = qwen4_kv(ctx, card)
+    kv, resident = qwen4_kv(ctx, card, qwen4_fp4(pc["gpus"]))
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens" +
        (" (recommended for this PC's VRAM)" if ctx == rec else "") +
        (f"; its KV cache: {qwen_kv_gb(resident, quant):.1f} GB of VRAM for the latest {resident} tokens, the rest "
         f"{qwen_kv_gb(ctx - resident, quant):.1f} GB of RAM" if resident else
-        f"; its KV cache: {qwen_kv_gb(ctx, quant, kv):.1f} GB of VRAM" + (" (4-bit)" if kv == "q4_0" else "")))
+        f"; its KV cache: {qwen_kv_gb(ctx, quant, kv):.1f} GB of VRAM" + (" (4-bit)" if kv in QWEN4_KV_4BIT else "")))
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else N.own_models_dirs(ROOT)[0])
     if in_window() and not a.models_dir and not a.model_dir:

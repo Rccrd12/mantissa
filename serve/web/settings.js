@@ -750,7 +750,7 @@ function facts() {
   const m = S.metrics || {}, eng = m.engine || {}, hw = m.hardware || {}, st = m.hardware_static || {}, storage = m.storage;
   const ver = eng.mantissa_version || S.health.version;
   const kvPerTok = eng.kv_gb && eng.kv_ctx ? (eng.kv_gb * 1073741824) / eng.kv_ctx : null;
-  const k = {int8: "8-bit (INT8)", k8v4: "8-bit keys, 4-bit values", q4_0: "4-bit", fp16: "16-bit", bf16: "16-bit",
+  const k = {int8: "8-bit (INT8)", k8v4: "8-bit keys, 4-bit values", q4_0: "4-bit", nvfp4: "4-bit (NVFP4)", fp16: "16-bit", bf16: "16-bit",
              fp8: "8-bit (FP8)"}[eng.kv] || eng.kv;
   const win = +eng.kv_resident > 0 && +eng.kv_resident < (eng.max_context || Infinity) ? +eng.kv_resident : 0;
   const kv = k ? `${k}${win ? `, ${fmt(win)} positions in VRAM, the rest in pinned RAM` : ", all in VRAM"}` +

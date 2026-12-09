@@ -19,7 +19,15 @@
 //          more a round and its rate is kToBlock above the MTP's; the MTP takes back when DFlash 2's rounds are
 //          under kBackTokens, or the MTP's rate is kToMtp above DFlash 2's.  The token lengths decide most of it:
 //          DFlash 2 wins only where most of its block holds (structured output: ~6-7.4 tokens a round, against ~2
-//          on prose and ~4 on code, where the MTP is faster)
+//          on prose and ~4 on code, where the MTP is faster).  A far lead (kToBlockFar) overrides the lengths:
+//          DFlash 2 takes over whatever its rounds' length (on two probes pooled: a first probe against the MTP's
+//          first rounds is noise) and, when that put it there, keeps drafting under kBackTokens while its rate now (kAlphaNow) leads as far, its
+//          short-rounds probes then twice as far apart each time (up to kBackoffMax), and soon again once that rate
+//          falls by kToMtp
+//
+// JSON asked for in words (no response_format; the laptop, 2026-12-08): the MTP's rounds 2.7 tokens at 0.072 tok/ms,
+// DFlash 2's probes 3.6 tokens at 0.118 - under kBlockTokens, so the MTP drafted the whole answer, 59.9 tok/s against
+// 91.3 on DFlash 2 (draft_switch_test: "JSON in words")
 //
 // The first policy compared the drafting drafter's EMA with the other's last probe every round, and on the laptop's
 // JSON (the MTP's rounds nearly always full, 0.10-0.11 tok/ms; DFlash 2's all or little, 0.11-0.14) it switched 31
@@ -42,6 +50,8 @@ public:
     static constexpr double kBlockTokens = 4.5; // ... and its probe committed this many tokens a round,
     static constexpr double kBackTokens = 3.5;  // the MTP again when DFlash 2's rounds commit fewer than this,
     static constexpr double kToMtp = 0.15;     // or the MTP's rate is this much above DFlash 2's (its EMA is noisy)
+    static constexpr double kToBlockFar = 0.30; // a lead this large: DFlash 2 drafts whatever its rounds' length,
+                                                // and keeps drafting when they are short
     static constexpr int kProbeEvery = 48;
     static constexpr int kProbeRounds = 3;     // the MTP's probes
     static constexpr int kProbeRoundsDf = 5;   // DFlash 2's
@@ -51,6 +61,7 @@ public:
     static constexpr int kFullStreakLong = 6;  // a full-streak one: the next after a streak this long
     static constexpr int kShortGap = 12;       // DFlash 2's rounds short: the MTP tried if not in the last 12 rounds
     static constexpr double kAlphaLen = 0.08;  // DFlash 2's round length (kBlockTokens, kBackTokens): a slower EMA
+    static constexpr double kAlphaNow = 0.15;  // DFlash 2's rate now, for a far lead kept (kToBlockFar): a fast EMA
 
     explicit DraftSwitch(Drafter start = kMtp) : best_(start) {}
 
@@ -74,6 +85,8 @@ private:
     int probe_seen_ = 0;
     double prev_tok_ = 0.0, prev_ms_ = 0.0;   // the probe before (pooled with the next: kept until a switch)
     int prev_seen_ = 0;
+    bool pooled_ = false;     // the rate settle() compares pools two probes
+    bool far_ = false;        // DFlash 2 drafts on a far lead with rounds under kBlockTokens (kept on short rounds)
     int64_t seen_[2] = {0, 0};     // rounds observed
     int64_t used_[2] = {0, 0};     // rounds chosen
     int64_t last_[2] = {0, 0};     // the round each was last chosen
@@ -86,6 +99,11 @@ private:
     int every_x_ = 1;               // the timer's backoff
     bool full_long_ = false;        // the full-streak trigger's: kFullStreakLong
     bool probe_full_ = false;       // the probe going on was the full-streak trigger's
+    bool probe_short_ = false;      // ... the short-rounds trigger's
+    int short_x_ = 1;               // the short-rounds trigger's backoff (DFlash 2 kept by a far lead)
+    double hold_rate_ = 0.0;        // DFlash 2's rate when it was last kept so: a fall of kToMtp tries the MTP again
+    double now_tok_ = 0.0, now_ms_ = 0.0;   // DFlash 2's rate now (kAlphaNow): the slow EMA lags a turn of the text
+    double rate_now() const { return now_ms_ > 0.0 ? now_tok_ / now_ms_ : 0.0; }
     double df_len_ = 0.0;           // DFlash 2's tokens a round, every round of it (kAlphaLen)
     uint64_t pend_probe_ = 0;      // next()'s choices not observed yet, oldest in bit 0: 1 = a probe round
     int pend_n_ = 0;

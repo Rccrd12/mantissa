@@ -944,7 +944,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0) ++nmiss;
             }
         }
-        const bool pcie_ok = d.pcie_num > 0 && d.src->device_alias(d.layers, 0) != nullptr;
+        const bool pcie_ok = d.pcie_num > 0 && d.src->device_aliases(d.layers);
         // as Basalt's batch windows: only a layer with pcie_min_miss() or more misses sends a share over PCIe (a
         // layer with fewer leaves the CPU little to save, and the card waits for the copies all the same)
         const int m = pcie_ok && nmiss >= pcie_min_miss() ? (nmiss * d.pcie_num) >> 8 : 0;
@@ -1636,7 +1636,9 @@ bool arena_fits(uint64_t bytes, uint64_t* avail_out, uint64_t* margin_out) {
 GgufExpertSource::~GgufExpertSource() { close(); }
 
 struct GgufExpertSource::Stage {
-    struct Task { int64_t slot, layer, expert; int part; };   ///< part: 0..2 one slice, -1 the whole expert
+    /// part: 0..2 one slice, -1 the whole expert.  `dst` / `done`: a RAM tier slot the expert is installed into and
+    /// its pair's counter (lru_); null: the ring slot `slot` and its counter
+    struct Task { int64_t slot, layer, expert; int part; uint8_t* dst = nullptr; std::atomic<int>* done = nullptr; };
     std::mutex mu;
     std::condition_variable cv;
     std::deque<Task> queue;
@@ -1655,10 +1657,10 @@ void GgufExpertSource::stage_worker() {
             t = st_->queue.front();
             st_->queue.pop_front();
         }
-        uint8_t* dst = ring_.data() + (size_t) t.slot * ring_stride_;
+        uint8_t* dst = t.dst != nullptr ? t.dst : ring_.data() + (size_t) t.slot * ring_stride_;
         if (t.part >= 0) assemble_part(t.layer, t.expert, t.part, dst);
         else assemble(t.layer, t.expert, dst);
-        st_->busy[(size_t) t.slot].fetch_sub(1, std::memory_order_release);
+        (t.done != nullptr ? *t.done : st_->busy[(size_t) t.slot]).fetch_sub(1, std::memory_order_release);
     }
 }
 
@@ -1691,6 +1693,14 @@ void GgufExpertSource::close() {
     arena_ = nullptr;
     res_base_ = nullptr;
     res_off_.clear();
+    lru_ = false;
+    inst_off_.clear();
+    inst_busy_.reset();
+    installing_.clear();
+    last_use_.clear();
+    held_.clear();
+    held_list_.clear();
+    installed_ = sync_reads_ = no_victim_ = 0;
     res_layer_start_.clear();
     dev_slice_.clear();
     registered_bytes_ = 0;
@@ -1852,6 +1862,15 @@ bool GgufExpertSource::open(const std::string& shard1, int64_t n_layers, int64_t
     // the stagers: a quarter of the hardware threads, 2 to 8 (MANTISSA_EXPERT_STAGERS sets it; 0: blob() assembles alone) -
     // or, where the misses are read unbuffered (Linux), the reads at once the drive serves fastest (measured once a drive)
     int stagers = std::clamp((int) std::thread::hardware_concurrency() / 4, 2, 8);
+#if defined(_WIN32)
+    // unbuffered, a stager waits on its read rather than computing: the NVMe wants many reads in flight (the 16 GB
+    // laptop runs: 16 stagers, Core Ultra 9 285H); the mapping's page-ins keep the count above
+    {
+        bool all_direct = !maps_.empty();
+        for (const Map& m : maps_) all_direct = all_direct && m.dfile != nullptr;
+        if (all_direct) stagers = 16;
+    }
+#endif
     std::string drive_said;
     if (const char* v = std::getenv("MANTISSA_EXPERT_STAGERS")) {
         stagers = std::clamp(std::atoi(v), 0, 64);
@@ -1922,6 +1941,28 @@ void GgufExpertSource::parts(int64_t layer, int64_t expert, const uint8_t* src[3
     }
 }
 
+namespace {
+// Windows: the file pages an expert was copied from leave this process's working set (VirtualUnlock on pages that are
+// not locked does exactly that; they stay in the standby list, so a second read is still a soft fault).  Without it a
+// mapped view keeps every page it was read through: on the 8 GB laptop capped as a 16 GB PC the RAM tier's fill took
+// the working set from 1.8 to 12 GiB for 5 GiB of experts, and the misses read through the mapping filled the rest.
+// Elsewhere the page cache is not charged to the process.  MANTISSA_MAP_TRIM=0: off.
+void release_mapped(const uint8_t* p, uint64_t n) {
+#if defined(_WIN32)
+    static const bool on = [] {
+        const char* v = std::getenv("MANTISSA_MAP_TRIM");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    if (!on || p == nullptr || n == 0) return;
+    const uintptr_t a0 = (uintptr_t) p & ~(uintptr_t) 4095;
+    const uintptr_t a1 = ((uintptr_t) p + (uintptr_t) n + 4095) & ~(uintptr_t) 4095;
+    (void) VirtualUnlock((LPVOID) a0, (SIZE_T) (a1 - a0));   // (ERROR_NOT_LOCKED is the expected answer)
+#else
+    (void) p; (void) n;
+#endif
+}
+}  // namespace
+
 void GgufExpertSource::assemble(int64_t layer, int64_t expert, uint8_t* dst) const {
     const uint8_t* src[3];
     uint64_t bytes[3], off[3];
@@ -1930,6 +1971,7 @@ void GgufExpertSource::assemble(int64_t layer, int64_t expert, uint8_t* dst) con
     std::memcpy(dst, src[0], (size_t) bytes[0]);
     std::memcpy(dst + fm.up_off, src[1], (size_t) bytes[1]);
     std::memcpy(dst + fm.down_off, src[2], (size_t) bytes[2]);
+    for (int r = 0; r < 3; ++r) release_mapped(src[r], bytes[r]);
 }
 
 bool GgufExpertSource::read_part_direct(int64_t layer, int64_t expert, int part, uint8_t* dst) const {
@@ -2026,6 +2068,7 @@ void GgufExpertSource::assemble_part(int64_t layer, int64_t expert, int part, ui
     parts(layer, expert, src, bytes, off);
     const auto& fm = strata::kernels::cpu::expert_layout().fmt[(size_t) layer];
     std::memcpy(part == 0 ? dst : part == 1 ? dst + fm.up_off : dst + fm.down_off, src[part], (size_t) bytes[part]);
+    release_mapped(src[part], bytes[part]);
 }
 
 bool GgufExpertSource::make_resident(const std::vector<std::pair<int32_t, int32_t>>& order, uint64_t budget,
@@ -2131,7 +2174,8 @@ bool GgufExpertSource::make_resident(const std::vector<std::pair<int32_t, int32_
                 for (int64_t e = 0; e < n_expert_; ++e) {
                     const size_t i = (size_t) l * (size_t) n_expert_ + (size_t) e;
                     if (res_off_[i] == kNone) continue;
-                    assemble(l, e, (uint8_t*) res_base_ + res_off_[i]);
+                    // unbuffered where the misses are (no file page enters the working set or the page cache)
+                    read_blob(l, e, (uint8_t*) res_base_ + res_off_[i]);
 #if !defined(_WIN32)
                     // the file pages are not needed again: give them back to the page cache's other users
                     const uint8_t* src[3];
@@ -2161,6 +2205,32 @@ bool GgufExpertSource::make_resident(const std::vector<std::pair<int32_t, int32_
     (void) drop;
 #endif
     load_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    // ---- the RAM tier as a cache: when it holds only part of the experts (and stagers read the misses), a routed
+    // expert it lacks takes the slot of its layer's least recently routed one - the tier follows the conversation as
+    // the VRAM tier does, and the SSD reads only what neither holds (the offline replay of the 16 GB runs: 4-5 GiB of
+    // tier then reads almost nothing from the SSD, where the fixed profile read 120-130 experts a round).
+    // MANTISSA_RAM_LRU=0: the fixed tier, as before.  Its first victims are the profile's coldest.
+    {
+        const char* v = std::getenv("MANTISSA_RAM_LRU");
+        const size_t N = (size_t) (n_layers_ * n_expert_);
+        lru_ = at > 0 && st_ != nullptr && n < n_layers_ * n_expert_ && !(v != nullptr && v[0] == '0');
+        if (lru_) {
+            inst_off_.assign(N, kNone);
+            inst_busy_ = std::make_unique<std::atomic<int>[]>(N);
+            for (size_t i = 0; i < N; ++i) inst_busy_[i].store(0, std::memory_order_relaxed);
+            last_use_.assign(N, INT64_MIN / 2);
+            int64_t rank = 0;
+            for (const auto& [l, e] : order)
+                if (valid(l, e)) {
+                    const size_t i = (size_t) l * (size_t) n_expert_ + (size_t) e;
+                    if (last_use_[i] == INT64_MIN / 2) last_use_[i] = -1 - rank++;   // (hottest -1, colder older)
+                }
+            held_.assign(N, 0);
+            held_list_.clear();
+            installing_.clear();
+            installed_ = 0;
+        }
+    }
     resident_blobs_ = n;
     resident_bytes_ = at;
     pinned_bytes_ = std::min(registered_bytes_, at);
@@ -2175,6 +2245,7 @@ bool GgufExpertSource::make_resident(const std::vector<std::pair<int32_t, int32_
                   (double) pinned_bytes_ / 1073741824.0, (double) avail / 1073741824.0,
                   (double) headroom / 1073741824.0, arena_ ? ((PinnedArena*) arena_)->note.c_str() : "no arena");
     note_ = buf;
+    if (lru_) note_ += "; the RAM tier follows the routing (a miss takes its layer's least recently routed slot)";
     if (!refused.empty()) note_ += "; the OS refused larger RAM tiers (" + refused + ")";
     return true;
 }
@@ -2184,6 +2255,10 @@ const uint8_t* GgufExpertSource::blob(int64_t layer, int64_t expert) {
     ++reads_;
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (res_off_[i] != kNone) return res_base_ + res_off_[i];
+    if (!inst_off_.empty() && inst_off_[i] != kNone) {   // being read into the RAM tier (begin_layer): wait for it
+        while (inst_busy_[i].load(std::memory_order_acquire) != 0) std::this_thread::yield();
+        return res_base_ + inst_off_[i];
+    }
     // a ring slot still holding it (or a stager filling it, begin_layer's) - reused only while it cannot be refilled
     // before this layer is done
     const int32_t s0 = ring_of_[i];
@@ -2193,9 +2268,41 @@ const uint8_t* GgufExpertSource::blob(int64_t layer, int64_t expert) {
         return ring_.data() + (size_t) s0 * ring_stride_;
     }
     uint8_t* dst = ring_.data() + (size_t) take_slot(i) * ring_stride_;
+    ++sync_reads_;
     if (direct_) for (int r = 0; r < 3; ++r) assemble_part(layer, expert, r, dst);
     else assemble(layer, expert, dst);
     return dst;
+}
+
+uint8_t* GgufExpertSource::resident_blob(int64_t layer, int64_t expert) {
+    if (!valid(layer, expert) || res_base_ == nullptr) return nullptr;
+    const uint64_t off = res_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+    return off == kNone ? nullptr : const_cast<uint8_t*>(res_base_) + off;   // (the arena is ours: PinnedArena)
+}
+
+bool GgufExpertSource::hand_over(int64_t layer, int64_t from, int64_t to) {
+    if (!valid(layer, from) || !valid(layer, to) || from == to) return false;
+    const size_t f = (size_t) layer * (size_t) n_expert_ + (size_t) from;
+    const size_t t = (size_t) layer * (size_t) n_expert_ + (size_t) to;
+    if (res_off_[f] == kNone || res_off_[t] != kNone) return false;
+    if (!inst_off_.empty() && inst_off_[t] != kNone) return false;   // (the cache is reading it into a slot already)
+    res_off_[t] = res_off_[f];
+    res_off_[f] = kNone;
+    if (!last_use_.empty()) last_use_[t] = pf_epoch_;
+    // a ring slot still naming `to` holds the bytes the file has: right, but the RAM tier's are the ones read now
+    if (const int32_t s0 = ring_of_[t]; s0 >= 0 && ring_owner_[(size_t) s0] == (int64_t) t) ring_of_[t] = -1;
+    return true;
+}
+
+void GgufExpertSource::hold(int64_t layer, int64_t expert) {
+    if (!valid(layer, expert) || held_.empty()) return;
+    const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (!held_[i]) { held_[i] = 1; held_list_.push_back(i); }
+}
+
+void GgufExpertSource::release_held() {
+    for (const size_t i : held_list_) held_[i] = 0;
+    held_list_.clear();
 }
 
 bool GgufExpertSource::stable(int64_t layer, int64_t expert) const {
@@ -2207,19 +2314,20 @@ bool GgufExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (res_off_[i] != kNone) std::memcpy(dst, res_base_ + res_off_[i], (size_t) lay.bytes[(size_t) layer]);
-    else assemble(layer, expert, dst);
+    else read_blob(layer, expert, dst);   // (unbuffered where the misses are: the prompt's copies kept the mapping's
+                                          //  pages in the working set, ~3.5 GiB on a 37-token prompt with 16 GB)
     return true;
 }
 
 bool GgufExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (!valid(layer, expert) || registered_bytes_ == 0) return false;
-    const uint64_t off = res_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+    const uint64_t off = off_of((size_t) layer * (size_t) n_expert_ + (size_t) expert);
     return off != kNone && off + strata::kernels::cpu::expert_layout().bytes[(size_t) layer] <= registered_bytes_;
 }
 
 const uint8_t* GgufExpertSource::device_alias(int64_t layer, int64_t expert) const {
     if (dev_slice_.empty() || !pinned(layer, expert)) return nullptr;
-    const uint64_t off = res_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+    const uint64_t off = off_of((size_t) layer * (size_t) n_expert_ + (size_t) expert);
     if (!sliced_) return dev_slice_[0] + off;
     // one registration slice per layer group, in layer order: the slice whose start is the layer's group start
     const auto& starts = ((const PinnedArena*) arena_)->slice_starts;
@@ -2230,11 +2338,32 @@ const uint8_t* GgufExpertSource::device_alias(int64_t layer, int64_t expert) con
     return k < dev_slice_.size() ? dev_slice_[k] + (off - ls) : nullptr;
 }
 
+bool GgufExpertSource::device_aliases(int64_t layer) const {
+    // (one layer's resident experts share its registration slice: any of them answers for all; the cache moves them,
+    // so expert 0 - the default probe - may be anywhere)
+    if (dev_slice_.empty() || !valid(layer, 0)) return false;
+    for (int64_t e = 0; e < n_expert_; ++e)
+        if (res_off_[(size_t) layer * (size_t) n_expert_ + (size_t) e] != kNone) return device_alias(layer, e) != nullptr;
+    return false;
+}
+
 void GgufExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
     if (maps_.empty() || !valid(layer, 0) || ids == nullptr || k <= 0) return;
     // the routed experts no RAM tier holds: their three slices are queued for reading now, while the pool
     // quantizes the activation (best-effort, as FileExpertSource's)
     const int64_t epoch = ++pf_epoch_;
+    // ---- the RAM tier as a cache (lru_): the installs of the layers before are done (their dispatch waited for
+    // them in blob()), so they join the tier now; then this layer's routed experts are marked used
+    if (lru_) {
+        for (const size_t i : installing_) {
+            while (inst_busy_[i].load(std::memory_order_acquire) != 0) std::this_thread::yield();
+            res_off_[i] = inst_off_[i];
+            inst_off_[i] = kNone;
+        }
+        installing_.clear();
+        for (int64_t j = 0; j < k; ++j)
+            if (ids[j] >= 0 && ids[j] < n_expert_) last_use_[(size_t) layer * (size_t) n_expert_ + (size_t) ids[j]] = epoch;
+    }
 #if defined(_WIN32)
     struct RangeEntry { void* address; size_t bytes; };
     using PrefetchFn = BOOL (WINAPI*)(HANDLE, ULONG_PTR, RangeEntry*, ULONG);
@@ -2250,7 +2379,7 @@ void GgufExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
         const int64_t e = ids[j];
         if (e < 0 || e >= n_expert_) continue;
         const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) e;
-        if (pf_stamp_[i] == epoch || res_off_[i] != kNone) continue;
+        if (pf_stamp_[i] == epoch || res_off_[i] != kNone || (lru_ && inst_off_[i] != kNone)) continue;
         pf_stamp_[i] = epoch;
         if (gpu_res_ != nullptr && gpu_res_[i] >= 0) continue;   // (the GPU computes it)
         const int32_t s0 = ring_of_[i];
@@ -2272,6 +2401,35 @@ void GgufExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
 #else
         (void) src; (void) bytes; (void) off;
 #endif
+        // the RAM tier as a cache: read it straight into the slot of this layer's least recently routed RAM expert
+        // (not routed in this dispatch, no VRAM copy queued from it: nothing reads that slot now)
+        if (lru_ && st_ != nullptr) {
+            int64_t victim = -1, oldest = INT64_MAX;
+            for (int64_t v = 0; v < n_expert_; ++v) {
+                const size_t vi = (size_t) layer * (size_t) n_expert_ + (size_t) v;
+                if (res_off_[vi] == kNone || last_use_[vi] >= epoch || held_[vi]) continue;
+                // (a pair the VRAM tier holds as well is a copy nothing reads: it goes first)
+                const int64_t age = gpu_res_ != nullptr && gpu_res_[vi] >= 0 ? INT64_MIN : last_use_[vi];
+                if (age < oldest) { oldest = age; victim = (int64_t) vi; }
+            }
+            if (victim >= 0) {
+                inst_off_[i] = res_off_[(size_t) victim];
+                res_off_[(size_t) victim] = kNone;
+                if (const int32_t sv = ring_of_[(size_t) victim]; sv >= 0) ring_of_[(size_t) victim] = -1;
+                uint8_t* dst = const_cast<uint8_t*>(res_base_) + inst_off_[i];
+                installing_.push_back(i);
+                ++installed_;
+                if (direct_) {
+                    inst_busy_[i].store(3, std::memory_order_release);
+                    for (int r = 0; r < 3; ++r) tasks.push_back({-1, layer, e, r, dst, &inst_busy_[i]});
+                } else {
+                    inst_busy_[i].store(1, std::memory_order_release);
+                    tasks.push_back({-1, layer, e, -1, dst, &inst_busy_[i]});
+                }
+                continue;
+            }
+            ++no_victim_;
+        }
         if (st_ != nullptr) {   // its slot now; a stager assembles it while the pool quantizes the activation
             const int64_t s = take_slot(i);
             if (direct_) {   // a task a slice: the SSD sees three reads for it, spread over the stagers
