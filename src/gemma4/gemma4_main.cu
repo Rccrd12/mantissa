@@ -218,7 +218,8 @@ __global__ void k_store(const float* __restrict__ x, __half* __restrict__ cache,
 // p % ring.  D at most 32 * ADPL.
 constexpr int ADPL = 16;
 __global__ void k_attn(const float* __restrict__ q, const __half* __restrict__ K, const __half* __restrict__ V,
-                       float* __restrict__ out, int Hq, int Hk, int D, int rep, int pos0, int window, int ring) {
+                       float* __restrict__ out, int Hq, int Hk, int D, int rep, int pos0, int window, int ring,
+                       int kv_last = 0x7fffffff) {
     __shared__ float sm[32], sl[32];
     extern __shared__ float sacc[];   // [warps][D]
     const int h = blockIdx.x, t = blockIdx.y, kh = h / rep, pos = pos0 + t;
@@ -233,7 +234,8 @@ __global__ void k_attn(const float* __restrict__ q, const __half* __restrict__ K
         acc[i] = 0.0f;
     }
     float m = -INFINITY, l = 0.0f;
-    for (int p = lo + warp; p <= pos; p += nw) {
+    const int hi = min(pos, kv_last);   // (the MTP drafter: queries past the target's last position, keys up to it)
+    for (int p = lo + warp; p <= hi; p += nw) {
         const size_t row = ((size_t) (p % ring) * Hk + kh) * D;
         float sc = 0.0f;
 #pragma unroll
@@ -1136,6 +1138,7 @@ struct Engine {
         if (want_logits) {
             const int rows = all_logits ? T : 1;
             const float* hin = h + (size_t) (T - rows) * E;
+            last_rows_off = T - rows;
             rms(hin, out_norm, x, E, rows);
             mv(head, x, logits, rows);
             if (c.softcap > 0) k_softcap<<<nblk(rows * c.n_vocab), TB, 0, s>>>(logits, c.softcap, rows * c.n_vocab);
@@ -1170,6 +1173,9 @@ struct Engine {
     double m_base_full = 0, m_base_swa = 0;
     // --mtp-next pre|post: post_projection reads the layers' output before (pre) or after (post, default) the final norm
     bool m_next_post = true;
+    // --mtp-h pre|post: the target's hidden state the drafter starts from, before or after (default) its final norm
+    bool m_h_post = true;
+    int last_rows_off = 0;               // the last pass's logits rows: rows T - rows .. T - 1 of h
     float *m_in = nullptr, *m_x = nullptr, *m_y = nullptr, *m_q = nullptr, *m_att = nullptr, *m_o = nullptr,
           *m_a = nullptr, *m_g = nullptr, *m_u = nullptr, *m_m = nullptr, *m_f = nullptr, *m_logits = nullptr;
     float* bb = nullptr;                 // the hidden state (n_embd of the target) the next guess starts from
@@ -1283,11 +1289,11 @@ struct Engine {
                 rms(m_q, l.q_norm, m_q, l.D, Hq);
                 k_rope<<<dim3(Hq, 1), 128, 0, s>>>(m_q, Hq, l.D, l.swa ? m_rot_swa : m_rot_full, pos + i,
                                                    l.swa ? m_base_swa : m_base_full, l.swa ? nullptr : m_rope_freqs);
-                // (the query at pos + i sees the target's positions up to pos - 1, the last `window` of them on a
-                // sliding layer: k_attn's window counts back from the position it is given)
+                // (the query at pos + i sees the target's positions up to pos - 1 - on a sliding layer the window
+                // back from pos + i - as llama.cpp's gemma4-assistant does with the target's KV cells)
                 k_attn<<<dim3(Hq, 1), TB, (size_t) (TB / 32) * l.D * 4, s>>>(m_q, tl.Kc, tl.Vc, m_att, Hq, l.Hk, l.D,
-                                                                            Hq / l.Hk, pos - 1, l.swa ? m_window : 0,
-                                                                            tl.slots);
+                                                                            Hq / l.Hk, pos + i, l.swa ? m_window : 0,
+                                                                            tl.slots, pos - 1);
                 mv(l.o, m_att, m_o);
                 k_add_rms<<<1, TB, 0, s>>>(m_x, m_o, l.post_attn, m_a, mE, c.eps, nullptr);
                 rms(m_a, l.ffn_norm, m_y, mE);
@@ -1313,7 +1319,8 @@ struct Engine {
 
     // bb = the target's final hidden state (after its final norm) of a row of the last pass's logits
     void keep_hidden(int row) {
-        if (bb) CK(cudaMemcpyAsync(bb, x + (size_t) row * c.n_embd, (size_t) c.n_embd * 4, cudaMemcpyDeviceToDevice, s));
+        const float* src = m_h_post ? x + (size_t) row * c.n_embd : h + (size_t) (last_rows_off + row) * c.n_embd;
+        if (bb) CK(cudaMemcpyAsync(bb, src, (size_t) c.n_embd * 4, cudaMemcpyDeviceToDevice, s));
     }
     int argmax_row(int row) const {
         const float* r = h_logits + (size_t) row * c.n_vocab;
@@ -1367,7 +1374,7 @@ int main(int argc, char** argv) {
     double cache_gb = -1;
     std::string mtp;
     int mtp_k = 3;
-    bool mtp_next_post = true;
+    bool mtp_next_post = true, mtp_h_post = true;
     bool serve = false, profile = false;
     std::vector<int> eos;
     for (int i = 1; i < argc; ++i) {
@@ -1396,6 +1403,7 @@ int main(int argc, char** argv) {
         else if (a == "--eos") eos = parse_ids(next());
         else if (a == "--mtp") mtp = next();
         else if (a == "--mtp-k") mtp_k = std::max(1, std::min(16, std::atoi(next().c_str())));
+        else if (a == "--mtp-h") { const std::string v = next(); if (v != "pre" && v != "post") die("--mtp-h pre|post"); mtp_h_post = v == "post"; }
         else if (a == "--mtp-next") { const std::string v = next(); if (v != "pre" && v != "post") die("--mtp-next pre|post"); mtp_next_post = v == "post"; }
         else if (a == "--help" || a == "-h") {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
@@ -1419,6 +1427,7 @@ int main(int argc, char** argv) {
     e.lfu_decay = lfu_decay;
     e.logit_rows = dump.empty() ? (mtp.empty() ? 1 : mtp_k + 1) : chunk;
     e.m_next_post = mtp_next_post;
+    e.m_h_post = mtp_h_post;
     e.load(model, cache_gb);
     if (!mtp.empty()) e.load_mtp(mtp);
     if (eos.empty()) {
