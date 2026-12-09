@@ -17,7 +17,7 @@ say() { echo "$@" | tee -a "$S"; }
 HA=$HOME/mantissa-heretic
 QM=$HOME/mantissa-models
 mkdir -p "$QM"
-say "## Drafters on a fine-tune: Heretic IQ4_XS against unsloth's UD-IQ4_XS ($(git log --oneline -1 | cut -c1-60))"
+say "## Drafters on a fine-tune: Heretic IQ4_XS again, with the engine's errors (unsloth's measured in run 48310971440) ($(git log --oneline -1 | cut -c1-60))"
 df -h "$HOME" | tail -1 >> "$S"; free -g | head -2 >> "$S"; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader >> "$S"
 [ -d "$HA/.git" ] || git clone -q "$(git -C "$REPO_DIR" remote get-url origin)" "$HA"
 git -C "$HA" fetch -q origin "${GITHUB_REF_NAME:-claude/project-thread-ql3mrs}" && git -C "$HA" checkout -q --force FETCH_HEAD
@@ -36,7 +36,6 @@ setup() {   # name, then the setup's flags for the model
 say ""
 say '```'
 setup heretic --qwen-repo synthetic0x/Qwen4-35B-A3B-Heretic-GGUF --qwen-quant IQ4_XS
-setup unsloth --qwen-quant qwen4-35b-iq4_xs
 say '```'
 
 # synthetic0x's own MTP layer for Heretic, built into a drafter the way the setup builds Qwen's
@@ -50,7 +49,7 @@ GPY=$(ls -d "$HA"/third_party/llama.cpp/gguf-py 2>/dev/null | head -1)
 ( cd "$HA" && MANTISSA_GGUF_PY=$GPY timeout 1800 "$HPY" tools/mtp_from_gguf.py --gguf "$HM/$MTPF" --out "$HM/mtp" ) \
   >> "$OUT/heretic-mtp.txt" 2>&1
 say "Heretic's own MTP drafter: exit $? ($(ls "$HM/mtp" 2>/dev/null | tr '\n' ' '))"
-tail -3 "$OUT/heretic-mtp.txt" | cut -c1-200 >> "$S"
+tail -15 "$OUT/heretic-mtp.txt" | cut -c1-240 >> "$S"
 
 bench() {   # name, config, out, arms, [mtp dir]
   local name=$1 cfg=$2 out=$3 arms=$4 mtp=${5:-}
@@ -88,13 +87,19 @@ PYEOF
   say "exit $?"
   sed -n '/^arm   prompt/,$p' "$OUT/bench-$name.txt" | cut -c1-220 >> "$S"
   grep -E "accepted|FAIL" "$OUT/bench-$name.txt" | head -20 | cut -c1-220 >> "$S"
+  local bad=$(grep -l "^STDERR" "$out"/*.log 2>/dev/null | head -1)
+  if grep -q "FAIL" "$OUT/bench-$name.txt" && [ -n "$bad" ]; then
+    say "--- $(basename "$bad"): the command and the end of its stderr"
+    head -c 1500 "$bad" | head -3 | cut -c1-1500 >> "$S"
+    sed -n '/^STDERR/,$p' "$bad" | tail -25 | cut -c1-240 >> "$S"
+    sed -n '/^STDOUT/,/^STDERR/p' "$bad" | tail -8 | cut -c1-240 >> "$S"
+  fi
+  tail -5 "$OUT/bench-$name.txt" | cut -c1-240 >> "$S"
   say '```'
 }
 bench heretic "$OUT/cfg-heretic.json" "$OUT/b-heretic" base,mtp3p,df
-bench unsloth "$OUT/cfg-unsloth.json" "$OUT/b-unsloth" base,mtp3p,df
 [ -s "$HM/mtp/dense.txt" ] && bench heretic-own-mtp "$OUT/cfg-heretic.json" "$OUT/b-heretic-own" base,mtp3p "$HM/mtp"
 
-for d in $(ls "$QM"); do
-  grep -qxF "$d" <<< "$before" || { rm -rf "${QM:?}/$d"; say "deleted $d"; }
-done
+say "kept for the next run (deleted with the instance): $(ls "$QM" | tr '\n' ' ')"
+cp "$OUT/cfg-heretic.json" "$OUT/cfg-heretic-args.txt" 2>/dev/null && "$HPY" -c "import json,sys; print(' '.join(json.load(open(sys.argv[1]))['args']))" "$OUT/cfg-heretic.json" | cut -c1-1500 >> "$S"
 df -h "$HOME" | tail -1 >> "$S"
