@@ -125,6 +125,42 @@ QWEN4_NOT_RECOMMENDED = frozenset({"qwen4-35b-q5_k_m"})
 QWEN4_MAKERS = {QWEN4_GSQ: "ISTA-DASLab"}
 # the other files the setup offers, as shown after the model's name
 OTHERS = {("qwen", key): f"{QWEN4_MAKERS.get(key, 'unsloth')} {quant}" for key, quant in QWEN4_QUANTS.items()}
+# Any other of unsloth's Qwen4-35B-A3B files, once a setup read it from Hugging Face (mantissa.py qwen_another: its
+# header checked, its bytes and sha256 from the API): its manifest written beside the others, as
+# tools/qwen/download_qwen4_35b_hf-<quant>.json, and its key qwen4-35b-hf-<quant> (lower case, "UD-" kept: never one of
+# the keys above).  Listed after them, never recommended: not measured by Mantissa.
+QWEN4_HF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+QWEN4_HF_PREFIX = "qwen4-35b-hf-"
+QWEN4_MANIFESTS = Path(__file__).resolve().parent / "qwen"
+
+
+def qwen4_hf_key(quant: str) -> str:
+    """The setup's key for another of unsloth's files, read from Hugging Face: qwen4-35b-hf-ud-q6_k."""
+    return QWEN4_HF_PREFIX + quant.strip().lower()
+
+
+def qwen4_hf_register(folder=None) -> list:
+    """The manifests of other files a setup read from Hugging Face (download_qwen4_35b_hf-*.json in tools/qwen) added
+    to QWEN4_QUANTS, OTHERS and QWEN4_NOT_RECOMMENDED, the smallest first: their keys."""
+    global QWEN4_NOT_RECOMMENDED
+    found = []
+    for p in sorted(Path(folder or QWEN4_MANIFESTS).glob("download_qwen4_35b_hf-*.json")):
+        try:
+            m = json.loads(p.read_text(encoding="utf-8"))
+            quant, gb = str(m["quant"]), sum(v[0] for v in m["files"].values())
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            continue
+        key = QWEN4_HF_PREFIX + p.stem[len("download_qwen4_35b_hf-"):]
+        if key == qwen4_hf_key(quant):
+            found.append((gb, key, quant))
+    for _, key, quant in sorted(found):
+        QWEN4_QUANTS[key] = quant
+        OTHERS[("qwen", key)] = f"unsloth {quant}"
+    QWEN4_NOT_RECOMMENDED = QWEN4_NOT_RECOMMENDED | {k for _, k, _ in found}
+    return [k for _, k, _ in sorted(found)]
+
+
+qwen4_hf_register()
 
 
 # The windows the Qwen4 drafters' tokens are verified in (the engine's --spec: 1 + the drafts a round).  DFlash 2 drafts a
@@ -180,6 +216,10 @@ def qwen4_ids(key: str) -> tuple:
     if key == QWEN4:
         return QWEN4_IDS
     q = QWEN4_QUANTS[key].lower()                       # "ud-iq3_xxs", "gsq-rco-iq3_xxs"
+    if key.startswith(QWEN4_HF_PREFIX):                 # (read from Hugging Face: its name, UD- or not)
+        bare = q.removeprefix("ud-")
+        return tuple(dict.fromkeys((key, f"qwen4-35b-a3b-{q}", f"qwen4-35b-{q}", f"qwen4-35b-a3b-{bare}",
+                                    f"qwen4-35b-{bare}")))
     return key, f"qwen4-35b-a3b-{q}", f"qwen4-35b-{q}"
 
 

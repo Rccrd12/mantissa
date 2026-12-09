@@ -2388,6 +2388,14 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                                                           "set up now" if key == before else "") if x) or None,
                            "about": "; ".join(x for x in (gib, about) if x) + ".",
                            "memory": [qwen4_kv_text(c, card, key) for c in QWEN4_CONTEXTS]})
+        if quants:                                     # (the repo's other files, not tried: read once picked)
+            m0 = qwen_entry(QWEN4)
+            v = None if getattr(a, "no_vision", False) else m0.get("vision") and qwen_vision_model(QWEN4)
+            extra = sum(x["download_gb"] for x in (v, dm, mh) if x)
+            quants += [dict(x, size_gb=round(x["size_gb"] + extra, 1), need_gb=round(x["size_gb"] + extra + 3, 1),
+                            memory=[qwen4_kv_text(c, card, QWEN4) for c in QWEN4_CONTEXTS])
+                       for x in window_other_quants(Q.QWEN4_HF_REPO, [Q.QWEN4_QUANTS[k] for k in QWEN_QUANTS],
+                                                    "Qwen4-35B-A3B-{}")]
         keys = [x["id"] for x in quants]
         have = [x["id"] for x in quants if x["on_pc"]]
         rec = before if before in keys else rec if rec in have or not have else have[0]   # (one on this PC first)
@@ -2802,8 +2810,9 @@ def ask_another(repo: str, shown: str, listed) -> str:
 
 
 def window_other_quants(repo: str, listed, sub: str, memory=None) -> list:
-    """The model card's entries for the repo's files the setup does not list (window_others), after the listed ones."""
-    return [{"id": k, "label": k, "size_gb": gb, "need_gb": round(gb + 1, 1), "sub": sub, "note": "not tried",
+    """The model card's entries for the repo's files the setup does not list (window_others), after the listed ones;
+    sub their folder in the models folder ("{}": the quant's name)."""
+    return [{"id": k, "label": k, "size_gb": gb, "need_gb": round(gb + 1, 1), "sub": sub.format(k), "note": "not tried",
              "about": "Not tried by Mantissa: its header is checked on Hugging Face before the download, and the "
                       "setup stops if the engine cannot read it.", "memory": memory, "on_pc": False}
             for k, gb in window_others(repo, listed).items()]
@@ -4015,7 +4024,7 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: flo
     default; --yes: the recommended one on a first setup, else the same as before."""
     given = getattr(a, "qwen_quant", None)
     if given:
-        return given
+        return qwen_quant_key(given)
     before = str((prev.get("installer") or {}).get("qwen_quant") or "").lower()
     if ram_gib is None:
         return before if before in QWEN_UNSLOTH else QWEN4
@@ -4034,10 +4043,70 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: flo
     if not keys:
         return QWEN4
     default = keys.index(before) if before in keys else keys.index(rec) if rec in keys else 0
+    options.append(("Another file ...", None, "Another of unsloth's files for this model, read from Hugging Face: not "
+                                              "tried by Mantissa, its header checked before the download."))
     pick = choose("Which quant?", ["The smaller, the faster on a small GPU; the larger, the closer to the full model.",
                                    f"This PC: {ram_gib:.0f} GB of RAM, {vram_gib:.0f} GB of VRAM."],
                   options, default, a.yes)
-    return keys[pick]
+    if pick < len(keys):
+        return keys[pick]
+    return qwen_another(ask_another(Q.QWEN4_HF_REPO, QWEN_SHOWN, [Q.QWEN4_QUANTS[k] for k in keys]))
+
+
+def qwen_sync() -> None:
+    """QWEN_UNSLOTH, QWEN_QUANTS and QWEN_KEYS with every quant mantissa_quants knows (the files read from Hugging Face
+    by a setup here too: Q.qwen4_hf_register)."""
+    global QWEN_QUANTS, QWEN_KEYS
+    for key, quant in Q.QWEN4_QUANTS.items():
+        if key not in QWEN_UNSLOTH:
+            QWEN_UNSLOTH[key] = (f"Qwen4-35B-A3B-{quant}", ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key),
+                                 QWEN4_MODEL_NAME)
+    QWEN_QUANTS = QWEN_KEYS = tuple(QWEN_UNSLOTH)
+
+
+def qwen_quant_key(quant: str) -> str:
+    """--qwen-quant (or the window's pick) as given -> the setup's key: a key, a listed file by its name (UD-IQ4_XS,
+    iq4_xs), else another of unsloth's files (qwen_another: read from Hugging Face, its header checked)."""
+    q = str(quant).strip()
+    if q.lower() in QWEN_UNSLOTH:
+        return q.lower()
+    hit = next((k for k, v in Q.QWEN4_QUANTS.items() if quant_named([v], q)), None)
+    return hit or qwen_another(q)
+
+
+def qwen_another(quant: str) -> str:
+    """Another of unsloth's Qwen4-35B-A3B files, `quant` as typed: looked up on Hugging Face, its header checked (it
+    fails with what is wrong: an expert type the engine has no kernel for, a geometry it refuses), its manifest written
+    beside the listed ones (tools/qwen/download_qwen4_35b_hf-<quant>.json: the commit, each file's bytes and sha256,
+    the shard that holds the n-gram table, the vision tower of the listed quants) and added to the setup's quants.  Its
+    key (qwen4-35b-hf-<quant>)."""
+    listed = {v: k for k, v in Q.QWEN4_QUANTS.items()}
+    m = hf_another(Q.QWEN4_HF_REPO, QWEN_SHOWN, quant, listed, "mantissa", one_file=False)
+    if isinstance(m, str):
+        return listed[m]
+    hit, names = m["quant"], sorted(m["files"])
+    if len(names) < 2:
+        fail(f"{QWEN_SHOWN} {hit} is one file: the engine reads the n-gram table from a shard of its own",
+             "choose another file")
+    base = read_json(QWEN_UNSLOTH[QWEN4][1])
+    table_sha = ((base.get("files") or {}).get(base.get("ngram")) or [0, None])[1]
+    ngram = next((n for n in names if m["files"][n][1] == table_sha), names[-1])   # (else the last shard: unsloth's)
+    hf = m["manifest"]
+    man = {"_": f"Qwen4-35B-A3B in unsloth's {hit} GGUF, read by the setup from the Hugging Face API ({hf['repo']} at "
+                f"{m['revision']}; each sha256 the file's LFS oid) and its header checked by tools/hf_quant.py: not "
+                "tried by Mantissa.  The n-gram table: its last shard, unless one is the listed quants' table.",
+           "name": f"Qwen4-35B-A3B-{hit}", "model": "Qwen4-35B-A3B", "quant": hit, "repo": hf["repo"],
+           "revision": m["revision"], "folder": m["folder"], "license": base.get("license", "Apache License 2.0"),
+           "about": m["about"], "memory_gb": hf.get("memory_gb"), "experts_gib": m.get("experts_gib"),
+           "files": m["files"], "ngram": ngram, "vision": base.get("vision"),
+           "hf_quant": {"types": m["types"], "checked": time.strftime("%Y-%m-%d")}}
+    key = Q.qwen4_hf_key(hit)
+    path = ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(man, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    Q.qwen4_hf_register(path.parent)
+    qwen_sync()
+    return key
 
 
 def ask_models_dir(models: Path, need_gb: float, sub: str) -> Path:
@@ -4183,6 +4252,10 @@ def model_option(a) -> str | None:
         a.family = "gemma4"
         return None
     hit = Q.resolve(a.model)
+    low = a.model.strip().lower()
+    if hit is None and low.startswith("qwen4-35b-") and len(low) > len("qwen4-35b-a3b-"):
+        rest = low.removeprefix("qwen4-35b-").removeprefix("a3b-")   # (another of unsloth's files: on Hugging Face)
+        hit = ("qwen", next((k for k, v in Q.QWEN4_QUANTS.items() if quant_named([v], rest)), None) or rest.upper())
     if hit is None:
         return f"--model {a.model}: not a model this setup knows - " + ", ".join(QWEN_KEYS)
     _family, key = hit
@@ -4231,7 +4304,7 @@ def main() -> int:
                     help=f"which model (default: {QWEN4}): " + ", ".join(Q.QWEN4_IDS[:2]) +
                          f", {INKLING_IDS[0]} (Inkling 2 Mini, where its engine is there: Mantissa for Windows) or "
                          f"{GEMMA4_IDS[0]} (Gemma 4 26B-A4B, where its engine is there)")
-    ap.add_argument("--qwen-quant", choices=list(QWEN_KEYS),
+    ap.add_argument("--qwen-quant", metavar="QUANT",
                     help=f"Qwen's files: one of the GGUFs of Qwen4-35B-A3B - qwen4-35b-gsq-iq3_xxs = ISTA-DASLab's "
                          "GSQ-RCO IQ3_XXS (~27 GB with unsloth's n-gram table, the least RAM; the one for a GPU under "
                          "10 GB with less than 32 GB of RAM), qwen4-35b-iq4_xs = UD-IQ4_XS (~32 GB; the one for a GPU "
