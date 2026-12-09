@@ -108,6 +108,11 @@ static int block_of(int type, int& bytes) {
     return e;
 }
 
+bool supported(int type) {
+    int bytes = 0;
+    return block_of(type, bytes) != 0;
+}
+
 static bool dequant_block(int type, const uint8_t* p, float* out, int e) {
     using namespace strata;
     switch (type) {

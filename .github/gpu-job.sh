@@ -33,6 +33,29 @@ elif want kernels; then
   say "- Q4_1/Q5_1 matvec: build FAILED"; tail -20 "$OUT/q41_q51-build.log" | sed 's/^/    /' | tee -a "$S"
 fi
 rm -f "$OUT/q41_q51_mmvq_test"
+# Q2_K / IQ1_S / MXFP4 matvec (unsloth's UD-Q2_K_XL, UD-IQ1_S and MXFP4_MOE experts), against a CPU dequant and sum
+if want kernels && nvcc -O3 -std=c++17 --use_fast_math -arch=sm_120 -Iinclude -Ithird_party/ggml tests/q2k_iq1s_mxfp4_mmvq_test.cu \
+     src/kernels/cuda/native_mmvq.cu src/kernels/cuda/iq_kernels.cu src/kernels/cuda/pdl.cu \
+     -o "$OUT/q2k_mmvq_test" > "$OUT/q2k-build.log" 2>&1; then
+  "$OUT/q2k_mmvq_test" > "$OUT/q2k.txt" 2>&1
+  say "- Q2_K/IQ1_S/MXFP4 matvec: exit $? ($(tail -1 "$OUT/q2k.txt"))"
+  grep -E '^FAIL' "$OUT/q2k.txt" | head -8 | sed 's/^/    /' | tee -a "$S"
+  grep -E 'ncols 8' "$OUT/q2k.txt" | head -12 | sed 's/^/    /' >> "$S"
+elif want kernels; then
+  say "- Q2_K/IQ1_S/MXFP4 matvec: build FAILED"; tail -20 "$OUT/q2k-build.log" | sed 's/^/    /' | tee -a "$S"
+fi
+rm -f "$OUT/q2k_mmvq_test"
+# ik2 (Inkling): every type unsloth's quants hold, decoded on the host and the GPU, against ggml's dequantizers
+if want kernels && nvcc -O3 -std=c++17 -arch=sm_120 -Iinclude -Ithird_party/ggml -Isrc/ik2 -Isrc tests/ik2_decode_types_test.cu \
+     src/ik2/ik2_kernels.cu src/kernels/cuda/iq_kernels.cu src/kernels/cuda/pdl.cu \
+     -o "$HOME/ik2_decode_test" > "$OUT/ik2dt-build.log" 2>&1; then
+  "$HOME/ik2_decode_test" > "$OUT/ik2dt.txt" 2>&1
+  say "- ik2 decoders: exit $? ($(tail -1 "$OUT/ik2dt.txt"))"
+  grep -E '^FAIL' "$OUT/ik2dt.txt" | head -8 | sed 's/^/    /' | tee -a "$S"
+elif want kernels; then
+  say "- ik2 decoders: build FAILED"; tail -20 "$OUT/ik2dt-build.log" | sed 's/^/    /' | tee -a "$S"
+fi
+rm -f "$HOME/ik2_decode_test"
 # mantissa-gemma4: its own sources at -O3, the kernels' with --use_fast_math as the CMake build has them
 B=$HOME/gemma4-build; mkdir -p "$B"
 NF="-O3 -std=c++17 -arch=sm_120 -Iinclude -Ithird_party/ggml"
@@ -620,5 +643,61 @@ if want ref3 && [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then
   timeout 3600 "$PY" tools/gemma4_compare.py ref "$G/$F" "$OUT/real/dump" --llama "$G/ref-cpu" > "$OUT/real/ref.txt" 2>&1
   say "exit $? in $(( $(date +%s) - t0 )) s"
   tail -40 "$OUT/real/ref.txt" >> "$S"
+  say '```'
+fi
+
+# e2e (only when named): a user's setup of each LIST entry, family:QUANT (qwen:UD-IQ1_S gemma4:UD-Q6_K
+# inkling:UD-IQ4_XS), any of unsloth's files read from Hugging Face ("Another file ..." / --<family>-quant), in a checkout
+# of the setup's branch (claude/project-thread-qh2o2e) with this branch merged in; then --bench and a chat through the
+# real server (tools/e2e_chat.py).  One at a time; each quant's new model folders deleted after (the disk holds one).
+if [[ ",$PARTS," == *",e2e,"* ]]; then
+  say ""
+  say "## end to end: setup, bench, chat"
+  say ""
+  say '```'
+  EA=$HOME/mantissa-e2e
+  EM=$HOME/mantissa-models
+  mkdir -p "$EM"
+  [ -d "$EA/.git" ] || git clone -q "$(git -C "$REPO_DIR" remote get-url origin)" "$EA"
+  git -C "$EA" fetch -q origin claude/project-thread-qh2o2e && git -C "$EA" checkout -q --force FETCH_HEAD &&
+    git -C "$EA" fetch -q origin claude/project-thread-hp0fp7 &&
+    if git -C "$EA" -c user.name=e2e -c user.email=e2e@localhost merge -q --no-edit FETCH_HEAD > "$OUT/e2e-merge.txt" 2>&1; then
+      say "checkout: the setup's branch $(git -C "$EA" rev-parse --short HEAD^1) + this one $(git -C "$EA" rev-parse --short HEAD^2 2>/dev/null)"
+    else
+      git -C "$EA" merge --abort 2>/dev/null; git -C "$EA" checkout -q --force FETCH_HEAD
+      say "checkout: the merge conflicts - this branch alone $(git -C "$EA" rev-parse --short HEAD)"; head -5 "$OUT/e2e-merge.txt" >> "$S"
+    fi
+  for e in ${LIST:-}; do
+    fam=${e%%:*}; q=${e#*:}
+    case $fam in
+      qwen) flag=(--qwen-quant "$q") ;;
+      gemma4|gemma) flag=(--gemma4-quant "$q") ;;
+      inkling|ik2) flag=(--inkling-quant "$q") ;;
+      *) say "$e: family qwen, gemma4 or inkling"; continue ;;
+    esac
+    say ""
+    say "=== $e   ($(df -h "$HOME" | tail -1 | awk '{print $4}') free)"
+    before=$(ls "$EM")
+    t0=$(date +%s)
+    ( cd "$EA" && timeout 7200 ./mantissa.sh --setup --yes --plain --download-model --no-start --no-vision \
+        "${flag[@]}" --models-dir "$EM" ) > "$OUT/e2e-setup-$fam-$q.txt" 2>&1
+    say "setup: exit $? in $(( $(date +%s) - t0 )) s"
+    grep -E '\[ok\]|\[!!\]|FAIL|rror|refus|would not' "$OUT/e2e-setup-$fam-$q.txt" | tail -12 | cut -c1-220 >> "$S"
+    CF=$(find "$EA" -maxdepth 1 -name 'mantissa-*.json' -newermt "@$t0" -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2)
+    if [ -n "$CF" ]; then
+      say "config: $(basename "$CF")"
+      ( cd "$EA" && timeout 1800 ./mantissa.sh --bench --config "$CF" ) > "$OUT/e2e-bench-$fam-$q.txt" 2>&1
+      say "bench: exit $?"
+      grep -E 'decode|prefill|loaded' "$OUT/e2e-bench-$fam-$q.txt" | cut -c1-160 >> "$S"
+      EPY=$EA/.venv/bin/python; [ -x "$EPY" ] || EPY=$PY
+      ( cd "$EA" && timeout 2400 "$EPY" tools/e2e_chat.py "$CF" --log "$OUT/e2e-server-$fam-$q.log" ) > "$OUT/e2e-chat-$fam-$q.txt" 2>&1
+      say "chat: exit $?"
+      cut -c1-300 "$OUT/e2e-chat-$fam-$q.txt" | head -30 >> "$S"
+    fi
+    for d in $(ls "$EM"); do
+      grep -qxF "$d" <<< "$before" || { rm -rf "${EM:?}/$d"; say "deleted $d"; }
+    done
+  done
+  df -h "$HOME" | tail -1 >> "$S"
   say '```'
 fi

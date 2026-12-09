@@ -110,6 +110,9 @@ MTP_GROUPED = ((2048, 512),)                          # s2_expert_grouped.cu: (n
 # the expert types the GPU's expert kernels take (native_mmvq_supported in src/kernels/cuda/native_mmvq.cu)
 GPU_EXPERT_TYPES = {"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS", "Q2_0", "IQ2_XXS",
                     "IQ2_XS", "IQ3_XXS", "IQ3_S", "IQ2_S", "IQ1_M"}
+# native_mmvq's types since 2026-12-09 (Q2_K, IQ1_S, MXFP4: unsloth's UD-Q2_K_XL, UD-IQ1_S, MXFP4_MOE experts) - in the
+# Gemma 4 engine, which calls it for every expert; the Qwen4 engine's grouped kernels keep the list above until tried
+NATIVE_MMVQ_TYPES = GPU_EXPERT_TYPES | {"Q2_K", "IQ1_S", "MXFP4"}
 
 # each engine's types: (the experts', the other weights') - a type outside them stops the engine at load
 #   Gemma 4 (src/gemma4/gemma4_main.cu): experts on native_mmvq or plain F32/F16/BF16; another weight on native_mmvq, or
@@ -117,10 +120,13 @@ GPU_EXPERT_TYPES = {"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q3_K", "Q4_K", "Q5_
 #   Inkling (src/ik2): ik2_kernels.cu block_values for every weight, F32 / BF16 read on the host (host_f32)
 GEMMA4_DEQUANT = {"F32", "F16", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "IQ4_NL", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
                   "IQ4_XS"}
-IK2_TYPES = {"Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS", "NVFP4"}
+IK2_TYPES = {"Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS", "NVFP4",
+             # decode_value since 2026-12-09: every other type of unsloth's quants (tests/ik2_decode_types_test.cu)
+             "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K", "Q4_K", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_S", "IQ1_S",
+             "IQ1_M", "IQ4_NL", "MXFP4"}
 ENGINE_TYPES = {
     "qwen4exp": (GPU_EXPERT_TYPES, None),
-    "gemma4": (GPU_EXPERT_TYPES | {"F32", "F16", "BF16"}, GPU_EXPERT_TYPES | GEMMA4_DEQUANT),
+    "gemma4": (NATIVE_MMVQ_TYPES | {"F32", "F16", "BF16"}, NATIVE_MMVQ_TYPES | GEMMA4_DEQUANT),
     "inkling2": (IK2_TYPES, IK2_TYPES | {"F32", "BF16"}),
     "inkling2_loop": (IK2_TYPES, IK2_TYPES | {"F32", "BF16"}),
 }

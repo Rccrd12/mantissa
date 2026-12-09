@@ -34,6 +34,8 @@ void quantize(const float* x, int n, Q8& out);
 
 /// Whether rows of `type` are read by an integer kernel (the others go through dequant: still right, slower).
 bool fast(int type);
+// a type rows() computes at all (its AVX2 kernels or the dequantizer path): the CPU lane is off for the others
+bool supported(int type);
 /// out[r - r0] = W[r] . x, rows r0 .. r1 - 1 of W (rows of n values, row_bytes each, GGML type `type`).
 /// False for a type with neither a kernel nor a dequantizer.
 bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out);
