@@ -3004,6 +3004,25 @@ struct FastGraph {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
 };
+// The card had no device memory for one more graph's executable: no new ones are recorded, and the steps that would
+// have used one launch their kernels one by one (the same kernels, the same answers).  --parallel records a graph per
+// set of conversations running together, while the K / V rows fill the card: an instantiate out of memory ended the
+// engine (CU), and every request after it failed (Project Maya #1196).
+bool g_graph_full = false;
+// G's capture has ended: its executable made.  False where the card has no memory for it - G is left empty and the
+// caller launches the kernels it captured itself.  Any other error ends the engine, as before.
+bool graph_exec(FastGraph& G) {
+    const cudaError_t e = cudaGraphInstantiate(&G.exec, G.graph, 0);
+    if (e == cudaSuccess) return true;
+    if (e != cudaErrorMemoryAllocation) CU(e);
+    (void) cudaGetLastError();
+    CU(cudaGraphDestroy(G.graph));
+    G.graph = nullptr, G.exec = nullptr;
+    if (!g_graph_full)
+        std::fprintf(stderr, "mantissa-ik2: no device memory left for more CUDA graphs: the other steps run one by one\n");
+    g_graph_full = true;
+    return false;
+}
 bool tier_active = false;
 bool stage_cold = false;
 FastGraph g_fgraph[2][4]; // by tier, OutMode (single active slot, evicted on slot switch)
@@ -3575,13 +3594,14 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
         FastGraph& G = g_fgraph
                                [(tier_active && (stage_cold || !host_plan.active.empty())) || host_plan.forced]
                                [(int) out_mode];
-        if (!G.exec) {   // the first token of this kind: its launches recorded
+        if (!G.exec && !g_graph_full) {   // the first token of this kind: its launches recorded
             CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeGlobal));
             fast_token_launches(M, W, out_mode, slot);
             CU(cudaStreamEndCapture(g_s, &G.graph));
-            CU(cudaGraphInstantiate(&G.exec, G.graph, 0));
+            graph_exec(G);
         }
-        CU(cudaGraphLaunch(G.exec, g_s));
+        if (G.exec) CU(cudaGraphLaunch(G.exec, g_s));
+        else fast_token_launches(M, W, out_mode, slot);
     }
     CU(cudaStreamSynchronize(g_s));
     if (out_mode == OutMode::kArgmax) {
@@ -4716,13 +4736,14 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
             g_bgraph_slot = slot;
         }
         FastGraph& G = g_bgraph[T][(int) out_mode];
-        if (!G.exec) {
+        if (!G.exec && !g_graph_full) {
             CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeGlobal));
             fast_block_launches(M, W, T, out_mode, slot);
             CU(cudaStreamEndCapture(g_s, &G.graph));
-            CU(cudaGraphInstantiate(&G.exec, G.graph, 0));
+            graph_exec(G);
         }
-        CU(cudaGraphLaunch(G.exec, g_s));
+        if (G.exec) CU(cudaGraphLaunch(G.exec, g_s));
+        else fast_block_launches(M, W, T, out_mode, slot);
     }
     CU(cudaStreamSynchronize(g_s));
     if (out_mode == OutMode::kArgmax) {
@@ -4975,13 +4996,14 @@ void fast_slots(Model& M, const int* tok, const int* pos, const int* slot_ids, i
         fast_slots_launches(M, W, B, tier, out_mode);
     } else {
         FastGraph& G = g_mgraph[B][tier][(int) out_mode];
-        if (!G.exec) {
+        if (!G.exec && !g_graph_full) {
             CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeGlobal));
             fast_slots_launches(M, W, B, tier, out_mode);
             CU(cudaStreamEndCapture(g_s, &G.graph));
-            CU(cudaGraphInstantiate(&G.exec, G.graph, 0));
+            graph_exec(G);
         }
-        CU(cudaGraphLaunch(G.exec, g_s));
+        if (G.exec) CU(cudaGraphLaunch(G.exec, g_s));
+        else fast_slots_launches(M, W, B, tier, out_mode);
     }
     CU(cudaStreamSynchronize(g_s));
     if (out_mode == OutMode::kArgmax && argmax_out) {
@@ -7281,7 +7303,10 @@ int main(int argc, char** argv) {
             const int nr = (int) pr.second.size();
             if (ti->elements() != (uint64_t) c.E * c.F * C * nr) die(n + ": shape");
             if (!k::block_values((int) ti->type)) die(n + ": type " + ti->type_name() + " not decoded here");
-            if (C % k::block_values((int) ti->type) || c.F % k::block_values((int) ti->type))
+            // (a row is the input's width: C for gate / up, F for down - unsloth's K- and i-quants keep 256-wide
+            // blocks on gate_up when F is not a multiple of 256, and a 32-wide type on down)
+            const int row_len = pr.first == "down" ? c.F : C;
+            if (row_len % k::block_values((int) ti->type))
                 die(n + ": a row is not whole " + ti->type_name() + " blocks");
             const size_t per = tensor_bytes(*ti) / c.E;
             std::vector<float> sc;

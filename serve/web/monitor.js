@@ -3,7 +3,7 @@
 import {html, useRef, useState} from "./preact.js";
 import {GIB, ago, ctxfmt, fmt, gb, here, isPhone, kfmt, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
-import {fetchReport, reqAll, speculationView, tierShares} from "./server.js";
+import {fetchReport, gpuDrafter, reqAll, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
 import {setSide, status} from "./sidebar.js";
 import {Icon} from "./ui.js";
@@ -40,9 +40,9 @@ function Banners({m}) {
   const out = [];
   const rl = m.reload;
   if (rl && (rl.state === "waiting" || rl.state === "running")) {
-    out.push(["info", `Reloading the model with a ${ctxfmt(rl.to)} context${rl.state === "waiting" ? ", after the answer being written" : ""}. Requests wait until it is back.`]);
+    out.push(["info", `Reloading with a ${ctxfmt(rl.to)} context${rl.state === "waiting" ? " after the current answer" : ""}. Requests wait.`]);
   } else if (rl && rl.state === "failed" && rl.ended && Date.now() / 1000 - rl.ended < 600) {
-    out.push(["danger", `The context change did not work: ${rl.error || "the engine did not start"}. It runs with ${ctxfmt(rl.context)} again.`]);
+    out.push(["danger", `The context change failed: ${rl.error || "the engine did not start"}. Back to ${ctxfmt(rl.context)}.`]);
   }
   const eng = m.engine || {};
   if (eng.gpu_commit_capped_gb > 0) {   // (Windows: the page file kept experts off the GPU)
@@ -128,21 +128,21 @@ function Readout({m}) {
       <${Mn} v=${speed} d=${1} unit="tok/s" cls="rd__n"/>
       ${/* the best since Mantissa started under the live Decode (beside it on a phone), small: a reference, not a second
             headline - and named so, "Peak" under "last request" read as that request's own */ ""}
-      <span class="rd__f rd__peak" title=${peak ? `The highest decode speed since Mantissa started: ${fmt(peak.tok_s, 1)} tok/s at ${at}, ${fmt(peak.tokens)} tokens into the answer. Live speeds and finished answers count, from 32 tokens on.`
-          : "The highest decode speed since Mantissa started. Live speeds and finished answers count, from 32 tokens on."}>Best since start <b>${peak ? fmt(peak.tok_s, 1) : "–"}</b>${peak ? html` tok/s<span class="rd__at"> · ${at}</span>` : null}</span>
+      <span class="rd__f rd__peak" title=${peak ? `Fastest since start: ${fmt(peak.tok_s, 1)} tok/s at ${at}.`
+          : "Fastest decode since start."}>Best since start <b>${peak ? fmt(peak.tok_s, 1) : "–"}</b>${peak ? html` tok/s<span class="rd__at"> · ${at}</span>` : null}</span>
       ${/* (a phone has no chart: the minute's decode under the hero instead) */ ""}
       <${Spark} values=${(h.tok_s || []).slice(-SPAN)} cls="rd__spark"/>
     </div>
     <div class="rd__more">
-      <div class="rd__cell" title="Prompt tokens read per second (the prefill), counting only the tokens read - not the ones reused from the conversation cache. While a prompt is read and after: the highest rate of that reading. Under 64 new tokens there is no rate: their time is the engine's fixed cost of a step, not its speed.">
+      <div class="rd__cell" title="Prompt tokens read per second, reused ones not counted. No rate under 64 new tokens.">
         <span class="rd__lab"><i class="key key--prefill"></i>Prefill<em>· ${pwhat}</em></span>
         <${Mn} v=${prefill == null ? null : Math.round(prefill)} unit="tok/s" cls="rd__n"/><span class="rd__f">${pfoot}</span></div>
       <div class="rd__cell"><span class="rd__lab">Time per token</span>
         <${Mn} v=${ms} d=${1} unit="ms" cls="rd__n"/><span class="rd__f">${ms == null ? "" : gen ? "live, this answer" : "last answer"}</span></div>
-      <div class="rd__cell" title="While an answer is written: the share of the routed experts that were already in VRAM"><span class="rd__lab">VRAM hit</span>
+      <div class="rd__cell" title="Share of experts already in VRAM"><span class="rd__lab">VRAM hit</span>
         <${Mn} v=${hit} d=${1} unit="%" cls="rd__n"/><span class="rd__f">${hit == null ? "" : "of the experts in VRAM"}</span></div>
-      <div class="rd__cell" title=${spec.state === "off" ? "No drafter is running for this answer: every token comes from a full model step"
-          : `Drafting: a small drafter proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's. A dash: nothing drafted yet.${spec.detail ? ` (${spec.detail})` : ""}`}>
+      <div class="rd__cell" title=${spec.state === "off" ? "No drafter for this answer"
+          : `Share of drafted tokens the model kept.${spec.detail ? ` ${spec.detail}` : ""}`}>
         <span class="rd__lab">Speculation</span>
         ${/* the share kept is the figure; the drafter (MTP or the draft model - the prompt lookup beside it is not named) the note */ ""}
         <${Mn} v=${spec.state === "kept" ? Math.round(spec.pct) : spec.state === "off" ? "off" : null} unit=${spec.state === "kept" ? "%" : ""} cls="rd__n"/>
@@ -278,7 +278,7 @@ function RightNow({m}) {
     : last ? `last request #${fmt(t.requests || 0)}` : live.state === "unloaded" ? "the model is unloaded" : "waiting for a request";
   return html`<section class="card now" aria-label="Right now">
     <div class="card__head"><span class="card__title">Right now</span>
-      <span class="card__sub num" title="Requests are numbered from the server's start: the last one's number is how many it has served">${sub}</span></div>
+      <span class="card__sub num" title="Requests served since start">${sub}</span></div>
     ${S.reload ? html`<div class="now__reload"><${Badge} tone="info">Reloading<//><span class="num">a ${ctxfmt(S.reload.to)} context: requests wait until it is back</span></div>`
       : html`<ol class="steps">${[read, write, done].map((s) => html`<${Step} ...${s}/>`)}</ol>`}
     <dl class="now__foot">
@@ -310,12 +310,12 @@ function ContextCard({m}) {
   const win = +eng.kv_resident || 0, showWin = win > 0 && win < max;
   // (the VRAM window is KV streaming's --kv-resident: Models > Engine settings > Prompts and cache)
   const W = ctxfmt(win), where = showWin
-    ? "The window is a setting: Models › Engine settings › Prompts and cache › Positions each layer keeps in VRAM."
-    : "The size is a setting: Settings › Chat defaults › Context size.";
-  const note = !running && !last ? "No conversation yet: the context fills as a chat goes on, with every message, file and tool result in it."
-    : showWin ? (used > win ? `This chat is past the ${W} VRAM window: its cache is kept in RAM (about ${fmt((used * 12288) / 1e9, 1)} GB), ${W} tokens of it in GPU memory and the rest copied in when needed.`
-                            : `VRAM window: a chat up to ${W} tokens keeps its whole cache in GPU memory. A longer one keeps it in RAM, ${W} tokens of it in GPU memory and the rest copied in when needed.`)
-    : "What the model holds at once: the chat, its files and tool results. A chat longer than this is refused: start a new one, or give the model a bigger context.";
+    ? "The window is set in Models › Engine settings."
+    : "Its size is set in Settings › Chat defaults.";
+  const note = !running && !last ? "No conversation yet."
+    : showWin ? (used > win ? `Past the ${W} VRAM window: the rest of its cache is in RAM, about ${fmt((used * 12288) / 1e9, 1)} GB.`
+                            : `Up to ${W} tokens, a chat's cache stays in VRAM. Beyond that it goes to RAM.`)
+    : "What the model can hold at once. Longer chats are refused.";
   const aria = `${fmt(used)} of ${fmt(max)} tokens in use` + segs.map((s) => `, ${s.label.toLowerCase()} ${fmt(s.n)}`).join("");
   return html`<section class="card ctx" aria-label="Context">
     <div class="ctx__l">
@@ -354,9 +354,9 @@ export const tierSet = () => TIER_SETS.qwen;
 export function tierTip(n, eng, {stale = false, disk = 0} = {}) {
   if (stale) return "";
   if (n.disk != null && n.disk >= 3 && disk > 0)
-    return "Many experts are read from the SSD for every token: more RAM, a smaller model or a shorter context makes answers faster.";
+    return "Experts are read from the SSD. More RAM would speed this up.";
   // (the CPU computes the experts VRAM does not hold)
-  return n.vram_hit != null && n.vram_hit < 0.5 ? "Most experts run on the CPU: more VRAM (or a second GPU) keeps more of them on the card." : "";
+  return n.vram_hit != null && n.vram_hit < 0.5 ? "Most experts run on the CPU. More VRAM would speed this up." : "";
 }
 function Tiers({t, eng}) {
   if (!t || !t.now) return null;
@@ -416,7 +416,7 @@ function gpuLayers(g) {
 // the KV cache streams from RAM only beyond its VRAM window
 const kvWindow = (eng, ctx) => (+eng.kv_resident > 0 && +eng.kv_resident < ctx ? +eng.kv_resident : 0);
 function gpuSegs(g, eng) {
-  const p = g.parts || {}, draft = +eng.mtp ? "MTP" : "";
+  const p = g.parts || {}, draft = gpuDrafter(eng);
   return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || d.key === "pool" || d.key === "kv")
     .map((d) => ({key: d.key, bytes: p[d.key] || 0, label: d.key === "drafter" && draft ? `Drafter (${draft})` : d.label}))
     .concat([{key: "free", label: "Free", bytes: g.free || 0}]);
@@ -467,10 +467,10 @@ export function freeAdvice(frees, map, eng, where, pools, more) {
   const grow = frees.filter((g) => room(g) >= 2 * GIB), idle = frees.filter((g) => g.free - room(g) >= 2 * GIB);
   const seen = new Set(), out = [];
   const n = grow.reduce((a, g) => { const k = g.tp_group ?? gpuKey(g); if (seen.has(k)) return a; seen.add(k); return a + more(g, room(g) - GIB); }, 0);
-  if (grow.length) out.push(`${gb(grow.reduce((a, g) => a + room(g), 0))} GB of ${where(grow)} are free: a restart gives ${pools(grow)} about ${fmt(n)} more experts.`);
+  if (grow.length) out.push(`${gb(grow.reduce((a, g) => a + room(g), 0))} GB of ${where(grow)} are free. Restart for about ${fmt(n)} more experts.`);
   if (idle.length) {
     out.push(`${gb(idle.reduce((a, g) => a + g.free - room(g), 0))} GB of ${where(idle)} sit idle: ` +
-      `the members of a tensor-parallel group hold the same expert slots and ${idle.length > 1 ? "their partners are" : "its partner is"} full, so a restart gives no more experts there.`);
+      `${idle.length > 1 ? "their partners are" : "its partner is"} full, so a restart adds no experts there.`);
   }
   return out.join(" ");
 }
@@ -501,8 +501,8 @@ function GpuMap({m}) {
   // what is happening now: a prompt borrows the pools' tails, the vision encoder GPU 0's
   const vis = map.find((g) => g.vision_lent);
   const lentNow = reading ? sum((g) => !g.vision_lent && g.borrow > 0 && (g.parts || {}).pool > 0 ? Math.min(g.borrow, g.parts.pool) : 0) : 0;
-  const now = vis ? `The vision encoder has ${gb(vis.parts.vision || vis.lendable)} GB of ${one ? "the" : `${gpuLabel(vis)}'s`} expert pool while it encodes.`
-            : lentNow ? `Reading a prompt: the expert pool${one ? " lends" : "s lend"} it up to ${gb(lentNow)} GB (hatched).` : "";
+  const now = vis ? `The vision encoder borrows ${gb(vis.parts.vision || vis.lendable)} GB of ${one ? "the" : `${gpuLabel(vis)}'s`} expert pool.`
+            : lentNow ? `Reading a prompt: it borrows up to ${gb(lentNow)} GB, hatched.` : "";
   // advice: memory the expert pool could have at the next start
   const complete = eng.expert_slots && eng.experts && eng.expert_slots >= eng.experts;
   const more = (g, b) => (g.slots && g.parts.pool ? Math.max(0, Math.floor(b / (g.parts.pool / g.slots))) : 0);
@@ -515,7 +515,7 @@ function GpuMap({m}) {
   let advice = "";
   if (others.length) {
     const b = others.reduce((a, g) => a + g.parts.other, 0), n = others.reduce((a, g) => a + more(g, g.parts.other), 0);
-    advice = `Other programs hold ${gb(b)} GB on ${where(others)}: with them closed, a restart gives ${pools(others)} about ${fmt(n)} more experts.`;
+    advice = `Other programs hold ${gb(b)} GB on ${where(others)}. Close them and restart for about ${fmt(n)} more experts.`;
   } else if (frees.length) {
     advice = freeAdvice(frees, map, eng, where, pools, more);
   }
@@ -568,16 +568,16 @@ function GpuMap({m}) {
 // else its last minute - and the figure.  No NVIDIA card: its five rows are left out.
 const METRICS = [
   {key: "gpu", label: "GPU active", icon: "gpu", series: "gpu_util", gpu: true,
-   tip: "NVIDIA's counter: the share of time any GPU kernel is running. While Mantissa answers it reads 100% - between bursts of work the GPU waits (inside a kernel) for experts from RAM and the CPU. Power shows how hard it really works."},
+   tip: "Time the GPU is busy. 100% while answering is normal: Power shows the real load."},
   {key: "vram", label: "VRAM", icon: "memory", series: "gpu_mem_used", gpu: true},
   {key: "power", label: "Power", icon: "bolt", series: "gpu_power", gpu: true},
   {key: "temp", label: "GPU temp", icon: "thermometer", series: "gpu_temp", gpu: true},
   {key: "pcie", label: "PCIe", icon: "link", series: "gpu_pcie_rx_mb", gpu: true, tone: "info"},
   {key: "cpu", label: "CPU", icon: "cpu", series: "cpu"},
   {key: "ram", label: "System RAM", icon: "layers", series: "ram_used",
-   tip: "The memory programs use. The file cache is not counted: model files the system keeps in RAM after a read (the n-gram table among them) are given back whenever a program needs the memory."},
+   tip: "Memory programs use. The file cache is not counted."},
   {key: "disk", label: "Disk read", icon: "disk", series: "disk_read_mb", tone: "info",
-   tip: "What the drives read this second. A file the system already holds in RAM (its file cache) needs no read, so a model or n-gram table read before shows 0."},
+   tip: "What the drives read this second. Files already in RAM show 0."},
 ];
 // where a card slows itself to cool off: its own limit as its driver gives it (NVML), else 87 °C, where most do; warm
 // from 7 °C before
@@ -673,9 +673,9 @@ function Requests({m}) {
       ${kept > 12 ? html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => { reqAll.on = !reqAll.on; emit(); }}>
         ${reqAll.on ? "Show fewer" : `Show all ${kept}`}</button>` : null}</div>
     <div class=${`table-wrap${reqAll.on ? " is-all" : ""}`}><table class="table num">
-      <thead><tr><th class="l">Time</th><th class="l">Status</th><th>Prompt</th><th title="Prompt tokens the conversation cache already held">Reused</th>
-        <th title="Prompt tokens read per second (the reused ones not counted)">Prefill</th><th>Output</th>
-        <th title="Answer tokens written per second">Decode</th><th title="While writing the answer: the share of the routed experts that were already in VRAM">VRAM hit</th><th>Took</th></tr></thead>
+      <thead><tr><th class="l">Time</th><th class="l">Status</th><th>Prompt</th><th title="Prompt tokens already in the cache">Reused</th>
+        <th title="Prompt tokens read per second">Prefill</th><th>Output</th>
+        <th title="Answer tokens written per second">Decode</th><th title="Share of experts already in VRAM">VRAM hit</th><th>Took</th></tr></thead>
       <tbody>${rows.length ? rows.map((r) => {
         const [tone, text] = FINISH[r.finish] || ["muted", r.finish || "–"];
         const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
@@ -689,7 +689,7 @@ function Requests({m}) {
           <td class="strong"><${Mn} v=${r.decode_tok_s} d=${1}/></td><td>${r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%`}</td>
           <td>${fmt(r.duration_s, 1)} s</td></tr>`;
       }) : html`<tr><td colspan="9" class="l muted">${m.live && (m.live.state === "reading" || m.live.state === "generating")
-        ? "None finished yet: the answer being written is listed when it ends" : "No requests yet"}</td></tr>`}</tbody>
+        ? "None finished yet" : "No requests yet"}</td></tr>`}</tbody>
     </table></div>
     ${m.totals && m.totals.requests ? html`<p class="card__note">${totalsLine(m.totals, m.loop_guard || {})}</p>` : null}
   </section>`;
@@ -731,8 +731,8 @@ export function MonitorPage() {
         <${Machine} m=${m} gpuEach=${gpuEach}/>
         <div class="mon__two"><${Tiers} t=${m.tiers} eng=${m.engine || {}}/><${GpuMap} m=${m}/></div>
         <${Requests} m=${m}/>`
-      : html`<div class="card mon__wait">${S.conn === "down" ? "The server is not reachable. It may be starting, or stopped."
-                                        : S.conn === "key" ? "This server needs its API key: add it in Settings › Connect your tools."
+      : html`<div class="card mon__wait">${S.conn === "down" ? "Can't reach the server. It may be starting or stopped."
+                                        : S.conn === "key" ? "This server needs an API key. Add it in Settings › Connect your tools."
                                         : "Waiting for the first reading…"}</div>`}
     </div></div>
   </main>`;

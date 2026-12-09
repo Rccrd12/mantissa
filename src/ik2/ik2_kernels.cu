@@ -1,6 +1,7 @@
 // src/ik2/ik2_kernels.cu - mantissa-ik2's kernels (the interface and the conventions: ik2_kernels.cuh).
 #include "ik2_kernels.cuh"
 #include "ik2_iq_tables.h"
+#include "ik2_iq_tables2.h"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -1994,6 +1995,22 @@ __device__ const uint32_t d_iq3xxs_grid[256] = {IK2_IQ3XXS_GRID};
 static const uint32_t h_iq3xxs_grid[256] = {IK2_IQ3XXS_GRID};
 __device__ const int8_t d_iq4nl[16] = {IK2_IQ4NL_VALUES};
 static const int8_t h_iq4nl[16] = {IK2_IQ4NL_VALUES};
+// the IQ2 / IQ3_S / IQ1 grids (ik2_iq_tables2.h), the same two copies
+__device__ const uint64_t d_iq2xxs_grid[256] = {IK2_IQ2XXS_GRID};
+static const uint64_t h_iq2xxs_grid[256] = {IK2_IQ2XXS_GRID};
+__device__ const uint64_t d_iq2xs_grid[512] = {IK2_IQ2XS_GRID};
+static const uint64_t h_iq2xs_grid[512] = {IK2_IQ2XS_GRID};
+__device__ const uint64_t d_iq2s_grid[1024] = {IK2_IQ2S_GRID};
+static const uint64_t h_iq2s_grid[1024] = {IK2_IQ2S_GRID};
+__device__ const uint32_t d_iq3s_grid[512] = {IK2_IQ3S_GRID};
+static const uint32_t h_iq3s_grid[512] = {IK2_IQ3S_GRID};
+__device__ const uint64_t d_iq1s_grid[2048] = {IK2_IQ1S_GRID};
+static const uint64_t h_iq1s_grid[2048] = {IK2_IQ1S_GRID};
+#ifdef __CUDA_ARCH__
+#define IK2_GRID(name, i) __ldg(d_##name + (i))
+#else
+#define IK2_GRID(name, i) h_##name[i]
+#endif
 __host__ __device__ __forceinline__ uint32_t iq3xxs_grid_at(int i) {
 #ifdef __CUDA_ARCH__
     return __ldg(d_iq3xxs_grid + i);
@@ -2065,6 +2082,139 @@ __host__ __device__ inline float decode_value(int type, const uint8_t* blocks, s
         const int ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 0xF) | (int) (((sh >> (2 * ib)) & 3u) << 4);
         const uint8_t q = b[8 + 16 * ib + (j & 15)];
         return d * (float) (ls - 32) * (float) iq4nl_at(j < 16 ? (q & 0xF) : (q >> 4));
+    }
+    auto rd16 = [](const uint8_t* p) { return (uint16_t) (p[0] | (p[1] << 8)); };
+    auto hf = [&](const uint8_t* p) { return half_bits_to_float(rd16(p)); };
+    if (type == kBF16) {
+        const uint32_t bits = (uint32_t) rd16(blocks + v * 2) << 16;
+        float f;
+        memcpy(&f, &bits, 4);
+        return f;
+    }
+    if (type == kF16) return hf(blocks + v * 2);
+    if (type == kQ2_0) {   // d, qs [16]: 2-bit codes, four a byte from the low bits
+        const uint8_t* b = blocks + (v / 64) * 18;
+        const int i = (int) (v % 64);
+        return hf(b) * (float) (((b[2 + i / 4] >> ((i % 4) * 2)) & 3) - 1);
+    }
+    // ---- the 32-value types (ggml-quants.c's dequantize_row_*)
+    if (type == kQ4_0 || type == kQ4_1 || type == kQ5_0 || type == kQ5_1 || type == kIQ4_NL || type == kMXFP4) {
+        const int bb = type == kQ4_0 || type == kIQ4_NL ? 18 : type == kQ4_1 ? 20 : type == kQ5_0 ? 22 : type == kQ5_1 ? 24 : 17;
+        const uint8_t* b = blocks + (v / 32) * bb;
+        const int i = (int) (v % 32), j = i & 15, hi = i >> 4;
+        if (type == kMXFP4) {   // e (E8M0), qs [16]: E2M1 values (the table's are doubled: the scale is halved)
+            const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+            const uint8_t q = b[1 + j];
+            return (float) kv[hi ? (q >> 4) : (q & 0xF)] * ldexpf(1.0f, (int) b[0] - 128);
+        }
+        const int qoff = type == kQ4_0 || type == kIQ4_NL ? 2 : type == kQ4_1 || type == kQ5_0 ? 4 + (type == kQ5_0 ? 2 : 0) : 8;
+        const uint8_t q = b[qoff + j];
+        int c = hi ? (q >> 4) : (q & 0xF);
+        if (type == kIQ4_NL) return hf(b) * (float) iq4nl_at(c);
+        if (type == kQ5_0 || type == kQ5_1) {
+            const uint32_t qh = (uint32_t) b[qoff - 4] | ((uint32_t) b[qoff - 3] << 8) | ((uint32_t) b[qoff - 2] << 16) |
+                                ((uint32_t) b[qoff - 1] << 24);
+            c |= (int) ((qh >> (j + 16 * hi)) & 1u) << 4;
+        }
+        if (type == kQ4_0) return hf(b) * (float) (c - 8);
+        if (type == kQ5_0) return hf(b) * (float) (c - 16);
+        return hf(b) * (float) c + hf(b + 2);   // Q4_1 / Q5_1: d * code + m
+    }
+    // ---- the K-quants
+    if (type == kQ2_K) {   // scales [16] (scale | min << 4), qs [64], d, dmin
+        const uint8_t* b = blocks + (v / 256) * 84;
+        const int i = (int) (v % 256), n = i / 128, j = (i % 128) / 32, h = (i % 32) / 16, l = i % 16;
+        const uint8_t sc = b[8 * n + 2 * j + h];
+        const int q = (b[16 + 32 * n + 16 * h + l] >> (2 * j)) & 3;
+        return hf(b + 80) * (float) (sc & 0xF) * (float) q - hf(b + 82) * (float) (sc >> 4);
+    }
+    if (type == kQ3_K) {   // hmask [32], qs [64], scales [12] (6 bits each, packed), d
+        const uint8_t* b = blocks + (v / 256) * 110;
+        const int i = (int) (v % 256), n = i / 128, j = (i % 128) / 32, h = (i % 32) / 16, l = i % 16;
+        const int is = 8 * n + 2 * j + h, g = is / 4, k = is % 4;
+        const uint8_t* sc = b + 96;
+        const int lo = g < 2 ? (sc[is & 7] & 0xF) : (sc[is & 7] >> 4);
+        const int s6 = lo | (((sc[8 + k] >> (2 * g)) & 3) << 4);
+        const int q = (b[32 + 32 * n + 16 * h + l] >> (2 * j)) & 3;
+        const int hbit = (b[16 * h + l] >> (4 * n + j)) & 1;
+        return hf(b + 108) * (float) (s6 - 32) * (float) (q - (hbit ? 0 : 4));
+    }
+    if (type == kQ4_K) {   // d, dmin, scales [12], qs [128]
+        const uint8_t* b = blocks + (v / 256) * 144;
+        const int i = (int) (v % 256), j64 = i / 64, half = (i % 64) / 32, l = i % 32;
+        const uint8_t* q = b + 4;
+        const int is = 2 * j64 + half;
+        int sc, m;
+        if (is < 4) {
+            sc = q[is] & 63, m = q[is + 4] & 63;
+        } else {
+            sc = (q[is + 4] & 0xF) | ((q[is - 4] >> 6) << 4), m = (q[is + 4] >> 4) | ((q[is] >> 6) << 4);
+        }
+        const uint8_t byte = b[16 + 32 * j64 + l];
+        return hf(b) * (float) sc * (float) (half ? (byte >> 4) : (byte & 0xF)) - hf(b + 2) * (float) m;
+    }
+    // ---- the i-quants on grids (ggml's dequantize_row_iq*)
+    if (type == kIQ2_XXS) {   // d, then 8 x (4 grid indices, u32 signs (4 x 7 bits) + scale (top 4 bits))
+        const uint8_t* b = blocks + (v / 256) * 66;
+        const int i = (int) (v % 256), ib = i / 32, l = (i % 32) / 8, j = i % 8;
+        const uint8_t* g8 = b + 2 + 8 * ib;
+        const uint32_t aux = (uint32_t) g8[4] | ((uint32_t) g8[5] << 8) | ((uint32_t) g8[6] << 16) | ((uint32_t) g8[7] << 24);
+        const float db = hf(b) * (0.5f + (float) (aux >> 28)) * 0.25f;
+        const uint32_t signs = iq_signs8((aux >> (7 * l)) & 127u);
+        const float w = (float) ((IK2_GRID(iq2xxs_grid, g8[l]) >> (8 * j)) & 0xFFu);
+        return db * w * ((signs >> j) & 1u ? -1.0f : 1.0f);
+    }
+    if (type == kIQ2_XS) {    // d, qs [32] u16 (9-bit index | 7 sign bits), scales [8]
+        const uint8_t* b = blocks + (v / 256) * 74;
+        const int i = (int) (v % 256), ib = i / 32, l = (i % 32) / 8, j = i % 8;
+        const uint16_t q = rd16(b + 2 + 2 * (4 * ib + l));
+        const uint8_t s = b[66 + ib];
+        const float db = hf(b) * (0.5f + (float) ((l < 2 ? s : s >> 4) & 0xF)) * 0.25f;
+        const uint32_t signs = iq_signs8(q >> 9);
+        const float w = (float) ((IK2_GRID(iq2xs_grid, q & 511) >> (8 * j)) & 0xFFu);
+        return db * w * ((signs >> j) & 1u ? -1.0f : 1.0f);
+    }
+    if (type == kIQ2_S) {     // d, qs [32] grid low bytes, signs [32], qh [8], scales [8]
+        const uint8_t* b = blocks + (v / 256) * 82;
+        const int i = (int) (v % 256), ib = i / 32, l = (i % 32) / 8, j = i % 8;
+        const uint8_t s = b[74 + ib];
+        const float db = hf(b) * (0.5f + (float) ((l < 2 ? s : s >> 4) & 0xF)) * 0.25f;
+        const int idx = b[2 + 4 * ib + l] | ((b[66 + ib] << (8 - 2 * l)) & 0x300);
+        const uint8_t signs = b[34 + 4 * ib + l];
+        const float w = (float) ((IK2_GRID(iq2s_grid, idx) >> (8 * j)) & 0xFFu);
+        return db * w * ((signs >> j) & 1u ? -1.0f : 1.0f);
+    }
+    if (type == kIQ3_S) {     // d, qs [64], qh [8], signs [32], scales [4]
+        const uint8_t* b = blocks + (v / 256) * 110;
+        const int i = (int) (v % 256), ib = i / 32, l = (i % 32) / 8, j8 = i % 8, second = j8 >> 2;
+        const float db = hf(b) * (float) (1 + 2 * ((b[106 + ib / 2] >> (4 * (ib & 1))) & 0xF));
+        const int idx = b[2 + 8 * ib + 2 * l + second] | ((b[66 + ib] << (8 - 2 * l - second)) & 256);
+        const uint8_t signs = b[74 + 4 * ib + l];
+        const float w = (float) ((IK2_GRID(iq3s_grid, idx) >> (8 * (j8 & 3))) & 0xFFu);
+        return db * w * ((signs >> j8) & 1u ? -1.0f : 1.0f);
+    }
+    if (type == kIQ1_S) {     // d, qs [32], qh [8] u16 (3 index bits x 4, the scale, the delta's sign)
+        const uint8_t* b = blocks + (v / 256) * 50;
+        const int i = (int) (v % 256), ib = i / 32, l = (i % 32) / 8, j = i % 8;
+        const uint16_t qh = rd16(b + 34 + 2 * ib);
+        const float dl = hf(b) * (float) (2 * ((qh >> 12) & 7) + 1);
+        const float delta = qh & 0x8000 ? -0.125f : 0.125f;
+        const uint64_t g = IK2_GRID(iq1s_grid, b[2 + 4 * ib + l] | (((qh >> (3 * l)) & 7) << 8));
+        return dl * ((float) (int8_t) ((g >> (8 * j)) & 0xFFu) + delta);
+    }
+    if (type == kIQ1_M) {     // qs [32], qh [16], scales [8] (3-bit scales; d in the four top nibbles)
+        const uint8_t* b = blocks + (v / 256) * 56;
+        const int i = (int) (v % 256), ib = i / 32, l = (i % 32) / 8, j = i % 8;
+        const uint16_t s0 = rd16(b + 48), s1 = rd16(b + 50), s2 = rd16(b + 52), s3 = rd16(b + 54);
+        const uint16_t dbits = (uint16_t) ((s0 >> 12) | ((s1 >> 8) & 0x00F0) | ((s2 >> 4) & 0x0F00) | (s3 & 0xF000));
+        const float d = half_bits_to_float(dbits);
+        const uint16_t sc = rd16(b + 48 + 2 * (ib / 2));
+        const float dl = d * (float) (2 * ((sc >> (6 * (ib % 2) + 3 * (l / 2))) & 7) + 1);
+        const uint8_t qhb = b[32 + 2 * ib + l / 2];
+        const int idx = b[4 * ib + l] | ((qhb << ((l & 1) ? 4 : 8)) & 0x700);
+        const float delta = qhb & ((l & 1) ? 0x80 : 0x08) ? -0.125f : 0.125f;
+        const uint64_t g = IK2_GRID(iq1s_grid, idx);
+        return dl * ((float) (int8_t) ((g >> (8 * j)) & 0xFFu) + delta);
     }
     if (type == kQ5_K) {   // d, dmin, scales [12], qh [32], qs [128]
         const uint8_t* b = blocks + (v / 256) * 176;
@@ -4553,7 +4703,9 @@ attn_block_mma_kernel(const uint16_t* __restrict__ q16, const KVT* __restrict__ 
             }
         }
         const int k0 = kt + gr, k1 = k0 + 8;
-        const bool near = qlast - (kt + 15) < extent;
+        // a step near the window's FIRST token: the earlier tokens are the nearer ones to a step's keys, so one out of
+        // the last token's extent can still be in theirs (the ea / eb checks below keep each token to its own)
+        const bool near = pos0 - (kt + 15) < extent;
         uint32_t pb0[NT], pb1[NT];
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
@@ -5914,12 +6066,41 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 }
 
 int block_values(int type) {
-    return type == kNVFP4 ? 64 : type == kQ8_0 ? 32
-         : type == kQ5_K || type == kQ6_K || type == kIQ3_XXS || type == kIQ4_XS ? 256 : 0;
+    switch (type) {
+    case kNVFP4: case kQ2_0: return 64;
+    case kF16: case kBF16: return 1;
+    case kQ8_0: case kQ4_0: case kQ4_1: case kQ5_0: case kQ5_1: case kIQ4_NL: case kMXFP4: return 32;
+    case kQ5_K: case kQ6_K: case kIQ3_XXS: case kIQ4_XS: case kQ2_K: case kQ3_K: case kQ4_K: case kIQ2_XXS:
+    case kIQ2_XS: case kIQ2_S: case kIQ3_S: case kIQ1_S: case kIQ1_M: return 256;
+    default: return 0;
+    }
 }
 size_t block_bytes(int type) {
-    return type == kNVFP4 ? 36 : type == kQ8_0 ? 34 : type == kQ5_K ? 176 : type == kQ6_K ? 210
-         : type == kIQ3_XXS ? 98 : type == kIQ4_XS ? 136 : 0;
+    switch (type) {
+    case kNVFP4: return 36;
+    case kQ2_0: return 18;
+    case kF16: case kBF16: return 2;
+    case kQ8_0: return 34;
+    case kQ4_0: case kIQ4_NL: return 18;
+    case kQ4_1: return 20;
+    case kQ5_0: return 22;
+    case kQ5_1: return 24;
+    case kMXFP4: return 17;
+    case kQ5_K: return 176;
+    case kQ6_K: return 210;
+    case kIQ3_XXS: return 98;
+    case kIQ4_XS: return 136;
+    case kQ2_K: return 84;
+    case kQ3_K: return 110;
+    case kQ4_K: return 144;
+    case kIQ2_XXS: return 66;
+    case kIQ2_XS: return 74;
+    case kIQ2_S: return 82;
+    case kIQ3_S: return 110;
+    case kIQ1_S: return 50;
+    case kIQ1_M: return 56;
+    default: return 0;
+    }
 }
 
 template <int WARPS, int ROWS>

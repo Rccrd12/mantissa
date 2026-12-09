@@ -93,16 +93,40 @@ class Bars(unittest.TestCase):
             self.assertEqual(dest.read_bytes(), src.read_bytes())
         self.assertEqual(seen, [64 << 20, 5])
 
-    def test_the_drive_search_by_the_longest_it_may_take(self):
+    def test_the_drive_search_by_the_folders_read(self):
+        """The share of the drives' folders read: it grows as the search goes, and is 100% once every folder was read
+        (Riccardo saw 10% - the time's share of the 5 minutes at most - then "not found")."""
+        seen = []
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for a in "abcd":
+                for b in range(5):
+                    (d / a / str(b) / "x").mkdir(parents=True)
+            (d / "b" / "3" / "x" / "m.gguf").write_bytes(b"z")
+            ticks = iter(range(0, 10_000, 2))          # (2 s a folder: a progress call at each)
+            with patch("time.monotonic", lambda: float(next(ticks))):
+                hits = MI.scan([d], lambda name, size: name == "m.gguf", budget=10_000,
+                               progress=lambda folders, where, done: seen.append(done))
+        self.assertEqual([p.name for p, _ in hits], ["m.gguf"])
+        self.assertEqual(seen, sorted(seen))              # (it only grows)
+        self.assertEqual(seen[-1], 1.0)
+        self.assertGreater(len({round(x, 2) for x in seen}), 8)
+        self.assertTrue(all(x < 1.0 for x in seen[:-1]))
         rec = Progress()
-        with patch.object(mantissa.S, "progress", rec), patch.object(MI, "SCAN_BUDGET", 300.0), \
-                patch.object(mantissa.time, "monotonic", side_effect=[100.0, 250.0, 900.0]):
-            looking = mantissa.drive_search()
-            looking(1200, Path("C:/Users"))
-            looking(9000, Path("D:/"))
-        (m1, f1), (_, f2) = rec.calls
-        self.assertEqual((f1, f2), (0.5, 0.99))           # (never 100% while it looks: it may end sooner)
-        self.assertIn("1,200 folders, 5 min at most", m1)
+        with patch.object(mantissa.S, "progress", rec):
+            mantissa.drive_search()(1200, Path("C:/Users"), 0.4)
+        self.assertEqual(rec.calls, [("looking on the drives: 1,200 folders (C:/Users)", 0.4)])
+
+    def test_a_search_cut_by_its_time_says_the_time_gone(self):
+        seen = []
+        with tempfile.TemporaryDirectory() as d:
+            for a in range(30):
+                (Path(d) / str(a)).mkdir()
+            ticks = iter(range(0, 10_000, 3))
+            with patch("time.monotonic", lambda: float(next(ticks))):
+                MI.scan([Path(d)], lambda name, size: False, budget=30, progress=lambda f, w, done: seen.append(done))
+        self.assertLess(seen[-1], 1.0)                    # (not every folder read: never 100%)
+        self.assertGreaterEqual(seen[-1], 0.9)
 
 
 class Measuring(unittest.TestCase):

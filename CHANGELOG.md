@@ -7,6 +7,152 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## 2.0.1 (not released yet)
+
+**Qwen's updated MTP layer for Qwen4-35B-A3B, and it drafts by default.** On 2026-12-07 Qwen updated only the weights
+of the model's MTP (multi-token prediction) layer: on unsloth's bench (B200, UD-Q4_K_XL, 3 drafts) the second and third
+drafted tokens hold 68% and 54% of the time instead of 49% and 16%. The setup now downloads that layer alone (unsloth's
+`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, pinned and sha256-checked, shown and asked first) and builds the MTP drafter
+from it, for every quant: ISTA-DASLab's GSQ-RCO IQ3_XXS too, whose file still has the layer of before. The model files
+are not downloaded again. A pack set up with 2.0.0 is built again once, with its drafter, at the first setup after
+the update (a few minutes, nothing downloaded): the pack records a fingerprint of the tools that wrote it, and the
+tokenizer's (`tools/strata_tokenizer.py`) changed for Gemma 4.
+`--mtp-from-model` keeps the layer in the model's own file.
+
+The new MTP drafter proposes 2 tokens a round instead of 1 (`--spec 3`) and drafts by default, in place of DFlash 2.
+Measured on the 8 GB laptop (RTX 5070 Laptop, GSQ-RCO IQ3_XXS, the drafters interleaved in one process), in tokens a
+second:
+
+| | new MTP, 2 drafts | new MTP, 1 draft | DFlash 2 |
+|---|---|---|---|
+| code | **88.8** | 76.7 | 82.9 |
+| chat | 73.3 | **73.8** | 67.1 |
+| basalt-bench conversation | **78.0** | 77.2 | 74.8 |
+| basalt-bench prose | 79.3 | **80.5** | 73.3 |
+| basalt-bench structured output (JSON) | 107.0 | 92.8 | **171.9** |
+
+Its second draft is verified only when the drafter gives it a 30% chance or more (`--spec-min-p 0.3`, a new setup
+writes it with the new layer's drafter). Measured the same way against windows of 3 always: code 90.2 against 87.1,
+chat 79.2 against 75.1, prose 79.8 against 79.3, structured output 98.9 both: code keeps the 2 drafts' gain, chat and
+prose are back at 1 draft's speed or above.
+
+DFlash 2 still writes structured output much faster (7.4 tokens a round). `--mtp-max-t 2` drafts 1 token a round
+again.
+
+**Drafting Auto: the MTP and DFlash 2 take turns by the text, by default where both are on the PC** (the engine's
+`--draft-switch`; Drafting on the Models page offers Auto, DFlash 2, MTP and off). Both drafters stay loaded and follow
+every committed token. The other drafter is tried for a few rounds now and then, and DFlash 2 at once when the MTP's
+drafts all hold several rounds running (predictable text); the drafter changes only when a trial shows a clear lead.
+On the 8 GB laptop (GSQ-RCO IQ3_XXS, tok/s, 2 runs each, interleaved):
+
+| | new MTP | Auto | DFlash 2 |
+|---|---|---|---|
+| code | 79.3 | **81.1** | 68.4 |
+| chat | **77.4** | 73.3 | 60.8 |
+| basalt-bench conversation | 78.6 | 75.5 | **81.0** |
+| basalt-bench prose | 72.7 | **79.4** | 70.7 |
+| basalt-bench structured output (JSON) | 103.3 | 147.8 | **158.2** |
+
+On JSON it switches once and drafts 94% of its rounds with DFlash 2. An answer that is JSON from its first token
+(`response_format` json_object or json_schema, no reasoning first) starts on DFlash 2: 91.3 tok/s against 59.9 on the
+laptop for the same answer asked for in words. Where DFlash 2's rounds are short but its lead is far (JSON asked for in
+words: 3.6 tokens a round at 0.118 tok/ms against the MTP's 2.7 at 0.072) it now takes over too, on its second trial;
+before, the MTP drafted the whole answer. The two drafters read one copy of the draft head, and the 53 MiB of the
+second copy go to the expert cache; together they take ~0.42 GB more VRAM than the MTP drafter alone: on 8 GB, ~2240
+experts in the GPU's cache instead of 2590. Measured alone (the MTP drafter, 3 runs each), that smaller cache costs
+nothing on chat and prose and ~6% on the basalt-bench conversation. The setup's measurement still compares Auto with the
+MTP drafter on this PC and keeps the MTP drafter if that is 5% faster.
+
+**Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
+windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
+
+**The KV cache in NVFP4, the format Qwen4 was trained for (`--kv nvfp4`).** Qwen4-35B-A3B keeps its attention cache in
+NVFP4 in its 10 sparse-attention layers (vLLM's `--kv-cache-dtype nvfp4`): every value a 4-bit float (E2M1), every 16
+values an 8-bit float scale (E4M3). Mantissa now stores it that way too, as the model computed it, with no rotation:
+the same VRAM as `q4_0` (576 bytes a token and layer), the same KV streaming and MTP drafter. On the RTX 50 series the
+conversions run on the GPU's own FP4 instructions (the engine's Blackwell kernels are now built family-specific,
+sm_120f, with CUDA 13); the other cards compute the same bits in software. Where the setup chooses a 4-bit cache (past
+3% of the VRAM: 20K tokens on 8 GB) it now writes NVFP4 on the RTX 50 series, `q4_0` on the other cards. Measured on the
+8 GB laptop (RTX 5070 Laptop, GSQ-RCO IQ3_XXS) against `q4_0`: needle-in-a-haystack 9/9 both at 32K, 64K and 128K,
+the Italian test's errors 10.1 against 9.4 per 1,000 words (within the noise: INT8 10.6 in the same blind count),
+prompts 0-2% faster, decode the same. It is also in the Models page's KV cache and in `--kv`.
+
+**Formulas are drawn, not written as plain text.** The chat page asks the model to write math as `$…$` or `$$…$$` in
+standard LaTeX, with the same sentence Lumo sends every model, at the end of each chat's system message (after the
+chat's own instructions). Without it the model wrote `lim(x→0) (e^x − 1)/x²`, which the page has nothing to draw from;
+now it is drawn as MathML, as Lumo draws it. Only the page sends it: the API's own clients (Lumo, agents, scripts) get
+nothing added. The left sides of `aligned` rows are now set right, so their `=` line up.
+
+**The hardware tuning (`tools/calibrate.py`) no longer mistakes noise for a better setting.** On an 8 GB laptop one
+measurement of the same setting moves by 10-15% (the GPU at its power limit moves its clock by hundreds of MHz, the
+expert cache keeps learning, greedy decoding does not always give the same text), and a code prompt decodes much faster
+than prose; each value was measured once, so on a PC where the defaults are already right it still "found" a better
+one (on the RTX 5070 Laptop: PCIe share 0.55 and draft floor 0.70, +4.7% in its check, then slower than the default
+measured again). Now every value is measured beside the default, prompt by prompt, twice; the best is measured against
+the default three times more and kept only when it wins every time and the gain is sure (Student's t); a worker count
+is measured between two runs of the default. With a stand-in engine whose speed varies by 12% and whose settings are
+all the same, about 1 run in 20 changes something, against 6 in 10 before. It still takes about 5 minutes, and it stops
+at 8 (`MAX_SECONDS`) with the defaults kept.
+
+**A model Mantissa does not run yet, read before it is downloaded.** `tools/gguf_inspect.py` reads a GGUF's header
+(a local file, or one on Hugging Face by ranged requests: a few MB) and lists the model's blocks layer by layer with
+where each is written in Mantissa, its MTP drafter if it has one, and the bytes of its experts and KV cache
+([MODELS.md](docs/MODELS.md#a-model-mantissa-does-not-run-yet)).
+
+**The Qwen4 engine reads which layers are full attention from the model file.** Before, every 4th layer was, by a
+rule written in the engine; now the file's own tensors say it layer by layer (`attn_q` on a full-attention layer,
+`attn_qkv` on a linear one, checked against `attention.recurrent_layers` when the file has it), so a qwen4exp model
+with its full-attention layers elsewhere runs them where they are. Qwen3.8 and Qwen4 have them every 4th layer, and
+run the same layers as before. `tests/core/layer_kinds_test.cpp` (no GPU) checks both.
+
+**Shorter descriptions everywhere.** The app's descriptions (settings, page intros, notes, tooltips, toasts and
+warnings) are one plain sentence now: what a setting does, not how it works inside; the technical detail moved to the
+tooltips. Nothing else changed: the same settings, the same look. The rules for new text are in `CLAUDE.md`.
+
+**Settings › Chat defaults shows "Block Chinese, Japanese and Korean characters" again in Mantissa for Windows.** The
+app opens with no model loaded, and the engine says it applies token bans only when it starts: the page read the
+server's health before that and kept it, so the switch stayed hidden after the model had loaded, and a chat's
+requests and the settings shared with other apps left the setting out. The page now reads the health again once the
+model has loaded, and keeps the setting in requests meanwhile; the answer that loads the model gets the bans and the
+note that tells the model about them, as the others.
+
+**Fixes that Project Maya made after the separation, in code Mantissa still shares with it** (each checked in
+Mantissa's own code first):
+- **Inkling 2 with tools: a tool's result reaches the model with the tool's name again.** The OpenAI and Anthropic
+  adapters dropped a result's `tool_call_id` / `tool_use_id` and its name, so Inkling's template wrote the result as
+  `<|message_tool|>` with no tool; Project Maya saw the model then answer the next turn with nothing. Other models'
+  prompts are unchanged.
+- **Two requests at the same moment right after a start no longer fail with a 500** (Maya #1466): the second one read
+  the prompt memo while the first was still building it, as when several agent sessions resume together.
+- **A small `max_tokens` keeps room for the answer with no thinking budget set** (Maya #1397), the default since 2.0.0:
+  under 1,024 tokens the limit is the budget, less the reserve kept for the answer, as it already was with a budget.
+  Before, a title's or a JSON reply's few hundred tokens could all go to the thinking (Qwen4-35B-A3B; Inkling's engine
+  has no thinking budget yet).
+- **An engine that crashes, or stops itself with its own error, is no longer explained as a lack of RAM** (Maya #1306,
+  #1533): the note names the crash (`0xC0000005` on Windows, SIGSEGV) or the engine's own last line.
+- **`--parallel` with every Inkling expert in VRAM:** a card with no memory left for one more CUDA graph ran on without
+  graphs instead of ending the engine (Maya #1196).
+- **A setup again keeps the server's settings** (Maya #1089): the port the page moved to, the model management, the idle
+  unload, the loop guard, the output limit fitted to the context, the thinking budget set on the dashboard and
+  Inkling's Answers at once. A `--port`, `--host` or `--api-key` given to the setup still wins.
+- **A request with no messages, or a message with no role, gets a 400** in plain words instead of a closed connection
+  (Maya #1290).
+- **The picture folders in the temp directory (`mantissa-vision-*`) are removed** when the server ends, and the ones
+  earlier runs left behind are cleaned at start (Maya #1180).
+- **Linux: a SIGTERM to the server started by `mantissa.py` ends it with 0**, not an abort.
+- **A model loaded from the Models page after a long idle is no longer unloaded at once** (Maya #1527): the idle time
+  counts from the load. A request that arrives while the model loads or reloads waits for it (up to 10 minutes)
+  instead of a 503 that agents' clients and proxies such as LiteLLM gave up on. `MANTISSA_IDLE_UNLOAD_S` sets the idle
+  unload for every model, for a switch to a config that does not say it; a config's own `"idle_unload_s"` still wins.
+- **Inkling 2: the relative position bias at the edge of its reach in a verify window** (maya-inkling-mini #13): a
+  window's earlier tokens lost it for up to T - 1 keys at the far edge, every 16 positions; the drafts' check now
+  gives each token its own, as one token at a time does. The effect on answers was small.
+- **Windows: a build after a second Visual Studio was installed links again** (Maya #1367): the CMake cache kept the
+  first one's compiler while the headers and libraries came from the other (LNK1120: `__std_rotate`, ...). A cache
+  made with another Visual Studio or MSVC version is now cleared before configuring.
+- **Inkling 2: `tool_choice: "required"` with one tool offered calls it** (Maya #1171), as naming the tool does. With
+  several tools Inkling can still answer in text: holding it to a call needs a logit bias, which its engine has not.
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and
@@ -17,10 +163,11 @@ Mantissa, its engine and everything they start run with no window, their output 
 They end with the window, even when Mantissa.exe is ended from Task Manager; a Mantissa left running another way
 (a console, an older version) makes the window say so, with Close the other Mantissa.
 
-**UD-IQ4_XS is the setup's choice on a PC with 32 GB of RAM.** On a GPU under 10 GB the setup recommends unsloth's
-UD-IQ4_XS from 32 GB of RAM: on the 8 GB laptop (RTX 5070 Laptop, 32 GB) with DFlash 2 it decodes as fast as GSQ-RCO
-IQ3_XXS and answers better, for 20.5 GB to download against 15.5 and 16 GB of RAM against 11. Under 32 GB GSQ-RCO
-IQ3_XXS stays the choice. On a larger GPU the recommendation is never less than UD-IQ4_XS from 32 GB of RAM. A quant
+**GSQ-RCO IQ3_XXS is the setup's choice on a GPU under 10 GB, with 32 GB of RAM too.** On the 8 GB laptop (RTX 5070
+Laptop, 32 GB) unsloth's UD-IQ4_XS, with its 16 GiB of experts, left 0.5 GB of RAM free with the app open: Windows
+paged about 10 GB of the engine out, the CPU's expert rows fell to 8-37 GB/s and the decode to about 50 tok/s.
+GSQ-RCO IQ3_XXS decodes as fast writing code and about 7% faster on structured output, with about 4 GB more RAM free
+and 5 GB less to download. On a larger GPU the recommendation is never less than UD-IQ4_XS from 32 GB of RAM. A quant
 already on the PC, or set up before, still comes first.
 
 **Faster on the RTX 50 series, closer to Basalt.** On an RTX 5070 Laptop 8 GB (Qwen4 35B GSQ-RCO IQ3_XXS, DFlash 2,
@@ -40,7 +187,7 @@ Settings › Apps; the speed test and the PC check alone stay as `START-MANTISSA
 
 **The setup shows how far each part has come.** Every long part of the setup has its bar with a percentage, in
 the window and in the terminal: the download, the model found on the PC being checked (by its bytes), the search on
-the drives (against the 5 minutes it may take at most), a copy from another drive, the pack's tensors, the MTP
+the drives (the share of their folders read, 100% once all are), a copy from another drive, the pack's tensors, the MTP
 drafter's experts, the sha256 check after a download, and the drafter's measuring (the model loading, the warm-up and
 each answer, with each drafter).
 
@@ -54,6 +201,21 @@ Inkling without the question, an RTX 20 gets Qwen4. `--model inkling-2-mini` set
 **A new logo.** A 1, its decimal point and the digits after it, lower and fainter as they go: a number's mantissa.
 It is the app's icon (the taskbar, the Start menu, the installer, the splash) and the tab's and home screen's, and it
 heads the sidebar and the sign-in page. Its source is `assets/mantissa-logo.svg`.
+
+**A quieter, more finished look, the same layout and colours.** Buttons, titles and labels are a weight lighter (no
+more extra-bold), and the keycaps are flat. The open page in the sidebar and in Settings is a fill with a coral icon,
+without the coral notch at its left; the running model on the Models page is a fainter wash, without its notch. The
+message box no longer glows coral when you type in it: its edge lightens. The ideas of a new chat have grey icons that
+turn coral on hover, and New chat and Settings show their shortcuts on hover only (Search keeps Ctrl K). Your message
+is a plain rounded bubble. The answer being written ends in a thin blinking caret instead of a pulsing block, and
+Turbo's flame no longer flickers or glows. Menus, dialogs, toasts and switches open on a smoother curve, and rows and
+buttons fade their hover in.
+
+**The Models page opens one model at a time.** A click on a model's line opens it (its quants, and for the running one
+its live figures) and closes the one open before; a click on it again closes it. The page opens on the running model.
+Every model, not only the running one, has its actions when open (Engine settings, Details, Storage, Delete; Monitor and
+Unload for the running one). A model closed while one of its quants downloads shows the download's percentage on its
+line.
 
 **The thinking box keeps one height while the model thinks.** It grew and shrank with every step (from one line to
 seven and back), and the chat jumped up and down with it. Now it is as tall all along, and the reasoning scrolls
@@ -101,7 +263,7 @@ keeps the MTP drafter, DFlash 2 stays one of Drafting's choices on the Models pa
 GB). The dashboard's Context size goes up to 1M too.
 
 **The first setup runs in the app's window, and asks everything on one card.** After the PC check, the model
-(Qwen4-35B-A3B or Inkling 2 Mini), its quant (under 10 GB of VRAM, UD-IQ4_XS recommended from 32 GB of RAM, GSQ-RCO IQ3_XXS under it), the context,
+(Qwen4-35B-A3B or Inkling 2 Mini), its quant (under 10 GB of VRAM, GSQ-RCO IQ3_XXS recommended), the context,
 the folder the model goes to (typed or picked with Browse, the free space checked) and the speed test are on one card,
 set to what fits the PC; Install starts the rest, which asks nothing more. A quant already on the PC (the models folder,
 Hugging Face's or LM Studio's) says "On this PC" and comes chosen. After Install the setup looks for every quant on the

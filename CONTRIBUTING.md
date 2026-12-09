@@ -35,6 +35,8 @@ of its log (the `.log` next to your config).
   changes (it can: which expert runs on the CPU or the GPU changes the last bits), say so.
 - **New settings** are off or at today's behaviour by default unless measured better, with a row in
   [docs/SETTINGS.md](docs/SETTINGS.md).
+- **Text in the app** (a setting's description, a tooltip, a toast) is short and plain: the rules are in
+  [CLAUDE.md](CLAUDE.md), under Writing the app's text.
 - **NVIDIA (CUDA) only.** The engines target NVIDIA GPUs: Qwen4 from Volta, Inkling from Ampere.
 - **Every push and pull request runs the checks** (GitHub Actions, `.github/workflows/tests.yml`), with no GPU needed:
   the server tests, and the installer and tools tests. A pull request is merged only when they pass.

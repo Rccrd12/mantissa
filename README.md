@@ -1,11 +1,11 @@
-<h1 align="center">Mantissa</h1>
+<h1 align="center"><img src="assets/mantissa-logo.svg" width="40" align="top" alt=""> Mantissa</h1>
 
 <p align="center"><b>Big mixture-of-experts models on small GPUs.</b><br>
 <b>Qwen4-35B-A3B at 78–87 tok/s writing code and Inkling 2 Mini at 35–40 tok/s, each on one 8 GB laptop GPU.<br>Measured side by side: about twice llama.cpp, and faster than Unsloth Studio and Strata.</b></p>
 
-<h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">⬇ Download for Windows</a></h3>
+<h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">Download for Windows</a></h3>
 
-<p align="center">One installer, nothing else to set up: an NVIDIA RTX 20 or newer with 6 GB of VRAM or more (8 GB recommended), 32 GB of RAM, about 40 GB of disk.<br>
+<p align="center">One installer, nothing else to set up: an NVIDIA RTX 20 or newer with 6 GB of VRAM or more (8 GB recommended), 16 GB of RAM or more (32 GB recommended), about 40 GB of disk.<br>
 Double-click <code>Mantissa-Setup.exe</code>, start Mantissa from the Start menu, and the chat opens in a window of its own.</p>
 
 <p align="center">
@@ -14,6 +14,9 @@ Double-click <code>Mantissa-Setup.exe</code>, start Mantissa from the Start menu
 <a href="#quick-start"><b>Quick start</b></a> ·
 <a href="https://github.com/Rccrd12/mantissa/releases"><b>Releases</b></a>
 </p>
+
+<p align="center"><img src="docs/media/mantissa-demo.gif" width="960" alt="Mantissa writing a Python script with Qwen4-35B-A3B (IQ3_XXS) at about 85 tok/s on an 8 GB laptop GPU, then its Monitor"><br>
+<sub>Real time, not sped up: Qwen4-35B-A3B IQ3_XXS on an RTX 5070 Laptop (8 GB) with 32 GB of RAM.</sub></p>
 
 Mantissa runs models that don't fit on your GPU from the GGUF files as Unsloth publishes them, computed as they are: no pruning, no requantizing. The experts that don't fit on the card stay in RAM, the ones the conversation is using are kept in VRAM, and the CPU computes the rest at the same time. Each model gets an engine built around its own shape, and each is plug and play: give it the model and a context size, and it picks the rest.
 
@@ -31,7 +34,9 @@ On an RTX 5070 Laptop 8 GB with UD-IQ4_XS and the DFlash 2 drafter, through the 
 
 Prompts are read at 1,000–1,500 tok/s up to a few thousand tokens, at about 1,850–1,900 tok/s at 16–32K, and still at about 1,200 tok/s at 120K tokens, where it decodes at 50–54 tok/s. Code is where the drafter guesses best: on prose fewer drafts are accepted, and the decode is slower.
 
-On 8 GB with 32 GB of RAM the setup recommends unsloth's [UD-IQ4_XS](docs/MODELS.md#qwen4-35b-a3b): as fast as ISTA-DASLab's GSQ-RCO IQ3_XXS with DFlash 2 writing code, with better answers (on structured output IQ3_XXS is now about 7% faster). With less RAM it recommends GSQ-RCO IQ3_XXS: the same decode (87.6 tok/s writing code, against 84.4 for UD-IQ4_XS in the same runs), prompts read 9–15% faster, 4 GB more RAM free and a smaller download.
+On a GPU under 10 GB the setup recommends ISTA-DASLab's [GSQ-RCO IQ3_XXS](docs/MODELS.md#qwen4-35b-a3b), with 32 GB of RAM too: against unsloth's UD-IQ4_XS the same decode writing code (87.6 tok/s against 84.4 in the same runs), about 7% faster on structured output, prompts read 9–15% faster, 4 GB more RAM free and a smaller download. UD-IQ4_XS answers a little better, but on 32 GB its 16 GiB of experts leave the PC almost no RAM, and Windows starts moving the engine out of it.
+
+**With 16 GB of RAM.** GSQ-RCO IQ3_XXS's experts don't all fit, so the RAM keeps a cache of the ones the conversation uses and reads the others from the SSD. On the same laptop with the experts' RAM cut to what a 16 GB PC leaves them, Mantissa decodes 33–38 tok/s in a conversation and 71 on structured output with 4 GiB of experts in RAM, 51–52 and 88–94 with 6 GiB (32 GB: 71 and 122). Long contexts work too: with 4 GiB, a 256K prompt reads at about 800 tok/s and then decodes at 28 tok/s; 1M fits, but reading a 1M-token prompt takes over an hour. [The numbers →](docs/models/qwen4-35b-a3b.md#when-the-ram-is-short)
 
 Against other engines on the same laptop, a 64K context, three prompts of 65, 2,200 and 5,500 tokens, 256 greedy tokens each:
 
@@ -47,6 +52,8 @@ Unsloth Studio and llama.cpp ran Unsloth's UD-Q4_K_S, a day earlier. Mantissa on
 Against [Strata](https://github.com/Niko1221/Strata) and its own smaller Qwen4 pack, in turns: 23–27 tok/s, and 242 tok/s on the long prompt (Mantissa in the same session, with the MTP drafter: 49–56 and 1,178). [All the numbers →](docs/models/qwen4-35b-a3b.md#benchmarks)
 
 Against [Basalt](https://github.com/jesdga95/basalt) 0.7.1 on the same laptop, on basalt-bench's JSON prompt (greedy): Mantissa decodes at 172–175 tok/s with GSQ-RCO IQ3_XXS and about 154 with UD-IQ4_XS, Basalt at 191 with its NVFP4 experts.
+
+**On bigger GPUs.** On one RTX PRO 6000 cut down to 8–32 GB, against llama.cpp on the same UD-IQ4_XS: from 8 to 16 GB Mantissa decodes 1.4–1.7× faster than llama.cpp's best and reads prompts 1.1–1.9× faster. From 24 GB, where the whole model fits in VRAM, llama.cpp with its MTP drafting is faster (Mantissa 0.8× on mixed prompts, 0.5–0.6× reading prompts), and Mantissa stays ahead only on code. Strata 0.2.28 on the same file and cards decodes as fast as Mantissa on 8–12 GB, faster from 16 GB (up to 1.2×), and reads prompts 1.6–2× faster from 8 GB; Mantissa is ahead of it on code (1.2–1.4×) and on 6 GB (1.36×), and on the 8 GB laptop with the same file and 16–19 GB of RAM free, where Strata reads part of its experts from the SSD, it decodes 3.3–6.4× faster than Strata. [Why, and what is missing →](docs/models/qwen4-35b-a3b.md#on-gpus-with-16-gb-or-more)
 
 * **Drafts up to 8 tokens at a time** with the DFlash 2 drafter (0.8 GB, asked before it downloads), or two with the model's own MTP block. The model checks every draft.
 * **Learns the conversation.** The experts the text keeps using move into VRAM as you chat.
@@ -81,10 +88,10 @@ Against [Basalt](https://github.com/jesdga95/basalt) 0.7.1 on the same laptop, o
 
 ### Windows: the app
 
-You need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 6 GB of VRAM or more (8 GB recommended), the NVIDIA driver 580 or newer, 32 GB of RAM and about 40 GB free on an SSD.
+You need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 6 GB of VRAM or more (8 GB recommended), the NVIDIA driver 580 or newer, 16 GB of RAM or more (32 GB recommended) and about 40 GB free on an SSD.
 
 1. Download **[Mantissa-Setup.exe](https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe)** and double-click it. It installs for your user only, with no admin rights, and brings everything it needs: no CUDA toolkit, Visual Studio or Python. The installer isn't signed yet, so Windows may say it protected your PC: click **More info**, then **Run anyway**.
-2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long your conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it (32.0 GB on a GPU under 10 GB with 32 GB of RAM, unsloth's UD-IQ4_XS; 27.1 GB with less RAM, ISTA-DASLab's GSQ-RCO IQ3_XXS; after showing you the size and asking), offers the DFlash 2 drafter (0.8 GB), and builds its index.
+2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long your conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it (27.1 GB on a GPU under 10 GB, ISTA-DASLab's GSQ-RCO IQ3_XXS; after showing you the size and asking), offers the DFlash 2 drafter (0.8 GB), and builds its index.
 3. The chat, the monitor and the models open in Mantissa's own window, with no model loaded until you pick one on its Models page (the same page works in a browser at http://127.0.0.1:8080, and on your phone from Settings › Use on your phone). Other programs can use the same model at `http://127.0.0.1:8080/v1` (OpenAI) or `/v1/messages` (Anthropic).
 
 Closing Mantissa's window stops it.
@@ -93,14 +100,14 @@ Updates happen in the app: when a new version is out, a note in the corner of th
 
 ### Linux, or from the source
 
-**Qwen4-35B-A3B** (NVIDIA from Volta on, 6 GB of VRAM or more with 8 GB recommended, 32 GB of RAM):
+**Qwen4-35B-A3B** (NVIDIA from Volta on, 6 GB of VRAM or more with 8 GB recommended, 16 GB of RAM or more, 32 GB recommended):
 
 ```bash
 git clone https://github.com/Rccrd12/mantissa && cd mantissa
 ./mantissa.sh          # Windows: START-MANTISSA.bat
 ```
 
-The first run checks the PC, builds the engine, asks before downloading the model (32.0 GB on a GPU under 10 GB with 32 GB of RAM) and the drafter (0.8 GB) and opens the dashboard on http://127.0.0.1:8080. More in [the Qwen4 guide](docs/models/qwen4-35b-a3b.md#quick-start).
+The first run checks the PC, builds the engine, asks before downloading the model (27.1 GB on a GPU under 10 GB) and the drafter (0.8 GB) and opens the dashboard on http://127.0.0.1:8080. More in [the Qwen4 guide](docs/models/qwen4-35b-a3b.md#quick-start).
 
 **Inkling 2 Mini** (NVIDIA RTX 30 or newer, 4 GB of VRAM or more, 24 GB of RAM): built from the source on Linux and Windows: [the Inkling guide](docs/models/inkling-2-mini.md#build-from-source-linux-and-windows).
 

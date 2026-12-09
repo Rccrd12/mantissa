@@ -222,6 +222,33 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/env_switch_test.cpp")
   add_test(NAME env_switch_test COMMAND env_switch_test)
 endif()
 
+# ---- model_spec_test -------------------------------------------------------
+# ModelSpec (src/core/model_spec.cpp) read from synthetic GGUF headers: Gemma 4, Qwen4, a Qwen3-MoE and a DeepSeek-V3
+add_executable(model_spec_test EXCLUDE_FROM_ALL tests/core/model_spec_test.cpp src/core/model_spec.cpp)
+target_link_libraries(model_spec_test PRIVATE strata_artifact)
+add_test(NAME model_spec_test COMMAND model_spec_test)
+add_executable(mantissa-spec src/core/model_spec_main.cpp src/core/model_spec.cpp)
+target_link_libraries(mantissa-spec PRIVATE strata_artifact)
+
+# ---- layer_kinds_test ------------------------------------------------------
+# Which layers are full attention, read from the model file (ModelGeometry::full_attention, the ModelSpec's first
+# step): synthetic qwen4exp GGUFs through geometry_from_gguf, host code only (layout.cpp, no CUDA runtime).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/layer_kinds_test.cpp")
+  add_executable(layer_kinds_test EXCLUDE_FROM_ALL tests/core/layer_kinds_test.cpp src/core/layout.cpp)
+  target_link_libraries(layer_kinds_test PRIVATE strata_artifact)
+  add_test(NAME layer_kinds_test COMMAND layer_kinds_test)
+endif()
+
+# ---- kv_nvfp4_codec_test --------------------------------------------------
+# The NVFP4 KV codec's host reference (strata/kernels/kv_nvfp4.hpp) against a brute-force oracle: host code only,
+# so it builds and runs without CUDA too (the GitHub workflow runs it).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/kv_nvfp4_codec_test.cpp")
+  add_executable(kv_nvfp4_codec_test EXCLUDE_FROM_ALL tests/kv_nvfp4_codec_test.cpp)
+  target_include_directories(kv_nvfp4_codec_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_link_libraries(kv_nvfp4_codec_test PRIVATE strata_warnings)
+  add_test(NAME kv_nvfp4_codec_test COMMAND kv_nvfp4_codec_test)
+endif()
+
 # ---- idle_gate_test --------------------------------------------------------
 # The gate an idle engine's service threads sleep on, and a request's line wakes (strata/platform/idle_gate.hpp):
 # host code only, like env_switch_test above.
@@ -321,6 +348,7 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/kv_q8.cu
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
+                          src/kernels/cuda/kv_nvfp4.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
@@ -336,6 +364,35 @@ if(STRATA_ENABLE_CUDA)
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  # NVFP4 KV (`--kv nvfp4`, kv_nvfp4.hpp): Blackwell's FP4 conversions (cvt ... e2m1x2) exist only in a
+  # family-specific build, so with CUDA 13 the kernels' Blackwell entries are compiled that way - 120 becomes
+  # 120f-real (a cubin every GPU of the family loads: RTX 50 and sm_121) plus 120-virtual (the same PTX as before for
+  # newer GPUs). The other kernels' code is the same, they only gain access to the family's instructions. CUDA 12, or
+  # -DSTRATA_CUDA_FAMILY=OFF: the plain build, whose software path stores the same bits.
+  option(STRATA_CUDA_FAMILY "Blackwell kernels built family-specific (sm_120f...) for their FP4 instructions" ON)
+  if(STRATA_CUDA_FAMILY AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+    set(_fam_archs)
+    set(_fam_changed OFF)
+    foreach(_a IN LISTS _strata_archs)
+      if(_a MATCHES "^(100|103|110|120|121)(-real|-virtual)?$" AND NOT CMAKE_MATCH_2 STREQUAL "-virtual")
+        set(_fam_base "${CMAKE_MATCH_1}")
+        list(APPEND _fam_archs "${_fam_base}f-real")
+        if(NOT CMAKE_MATCH_2)
+          list(APPEND _fam_archs "${_fam_base}-virtual")
+        endif()
+        set(_fam_changed ON)
+      elseif(_a MATCHES "^(native|all|all-major)$")
+        set(_fam_changed OFF)   # (as CMake gives them: left alone)
+        break()
+      else()
+        list(APPEND _fam_archs "${_a}")
+      endif()
+    endforeach()
+    if(_fam_changed)
+      set_property(TARGET strata_kernels PROPERTY CUDA_ARCHITECTURES ${_fam_archs})
+      message(STATUS "Mantissa: kernels for ${_fam_archs} (Blackwell family-specific: NVFP4 KV on the FP4 instructions)")
+    endif()
+  endif()
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
   endif()
   # __dp4a as the kernels see it (sm_60: kernels/dp4a.hpp's vmad fallback) against the byte-wise form (GPU, no model)
@@ -546,6 +603,65 @@ if(STRATA_ENABLE_CUDA)
     endif()
   endif()
 
+  # mantissa-gemma4: Gemma 4's mixture-of-experts models (src/gemma4/gemma4_main.cu), on native_mmvq's kernels
+  if(STRATA_ENABLE_CUDA)
+    # (the CPU lane's kernels, gemma4_cpu.cpp, with AVX2 on that file only: main checks the CPU before using them)
+    add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu src/gemma4/gemma4_cpu.cpp src/core/model_spec.cpp)
+    target_include_directories(mantissa-gemma4 PRIVATE include src/gemma4 ${_strata_gpu_include_directories})
+    target_link_libraries(mantissa-gemma4 PRIVATE strata_blocks strata_kernels ${_strata_gpu_runtime_target} Threads::Threads)
+    if(MSVC)
+      set_source_files_properties(src/gemma4/gemma4_cpu.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+      set_source_files_properties(src/gemma4/gemma4_cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    endif()
+    # the CPU expert lane's 4-row kernels (Q2_K, Q3_K, the i-quants: src/kernels/cpu/lane_row4_avx2.cpp) in the lane
+    # too, on x86-64 (the option is declared again further down, for the Qwen4 lane; the second declaration is a no-op)
+    option(STRATA_LANE_ROW4_KERNELS
+           "CPU decode: build the x86-64 AVX2 4-row GEMV (OFF: its hooks always decline, as on other CPUs)" ON)
+    if(STRATA_CPU_X86 AND STRATA_LANE_ROW4_KERNELS)
+      add_library(gemma4_row4 OBJECT src/kernels/cpu/lane_row4_avx2.cpp)
+      target_include_directories(gemma4_row4 PRIVATE include third_party/ggml src/kernels/cpu)
+      target_compile_definitions(gemma4_row4 PRIVATE STRATA_LANE_ROW4_KERNELS=1)
+      target_compile_options(gemma4_row4 PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2;/fp:precise,-mavx2;-mfma;-mf16c;-ffp-contract=off>")
+      target_sources(mantissa-gemma4 PRIVATE $<TARGET_OBJECTS:gemma4_row4>)
+      set_property(SOURCE src/gemma4/gemma4_cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS G4_ROW4=1)
+    endif()
+    if(STRATA_BUILD_TESTS)
+      add_executable(gemma4_cpu_test tests/gemma4_cpu_test.cpp src/gemma4/gemma4_cpu.cpp)
+      if(TARGET gemma4_row4)
+        target_sources(gemma4_cpu_test PRIVATE $<TARGET_OBJECTS:gemma4_row4>)
+      endif()
+      target_include_directories(gemma4_cpu_test PRIVATE include)
+      target_link_libraries(gemma4_cpu_test PRIVATE Threads::Threads)
+      set_property(TARGET gemma4_cpu_test APPEND PROPERTY COMPILE_OPTIONS $<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2;-mfma;-mf16c>)
+      add_test(NAME gemma4_cpu_test COMMAND gemma4_cpu_test)
+      set_tests_properties(gemma4_cpu_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    endif()
+    if(MSVC)
+      target_compile_options(mantissa-gemma4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+    endif()
+    if(STRATA_BUILD_TESTS)
+      add_executable(q41_q51_mmvq_test tests/q41_q51_mmvq_test.cu)
+      target_include_directories(q41_q51_mmvq_test PRIVATE include ${_strata_gpu_include_directories})
+      target_link_libraries(q41_q51_mmvq_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+      add_test(NAME q41_q51_mmvq_test COMMAND q41_q51_mmvq_test)
+      set_tests_properties(q41_q51_mmvq_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    endif()
+  endif()
+
+  # ---- the attention building blocks (GQA, MLA) an engine puts together from a ModelSpec ----
+  add_library(strata_blocks STATIC src/blocks/attn_blocks.cu)
+  target_include_directories(strata_blocks PUBLIC include)
+  target_link_libraries(strata_blocks PUBLIC strata_kernels)
+  set_source_files_properties(src/blocks/attn_blocks.cu PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")
+  if(STRATA_BUILD_TESTS)
+    # against a CPU reference written the plain way (MLA's with K and V decompressed per head), small synthetic layers
+    add_executable(attn_blocks_test tests/blocks/attn_blocks_test.cu)
+    target_link_libraries(attn_blocks_test PRIVATE strata_blocks ${_strata_gpu_runtime_target})
+    add_test(NAME attn_blocks_test COMMAND attn_blocks_test)
+    set_tests_properties(attn_blocks_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+  endif()
+
   add_executable(dequant_s2_parity src/kernels/dequant_s2_parity.cpp)
   # The tests are HOST C++ files that call cudaMalloc/cudaMemcpy themselves, so they need the toolkit headers
   # and cudart explicitly: enabling the CUDA language gives those to .cu sources automatically, but a .cpp
@@ -692,6 +808,11 @@ if(STRATA_ENABLE_CUDA)
   target_include_directories(kv_q4_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_q4_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_q4_parity COMMAND kv_q4_parity)
+  # NVFP4 KV (kv_nvfp4.hpp): append, gather and the decode attention bitwise vs the host reference (GPU, no model)
+  add_executable(kv_nvfp4_parity src/kernels/kv_nvfp4_parity.cpp)
+  target_include_directories(kv_nvfp4_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(kv_nvfp4_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME kv_nvfp4_parity COMMAND kv_nvfp4_parity)
   add_executable(cvec_parity src/kernels/cvec_parity.cpp)
   target_include_directories(cvec_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(cvec_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -762,7 +883,8 @@ endif()
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests, exactly as P2.S3 specifies.
 # Plan v0.3 P6: speculation components that need no GPU.
-add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp)
+add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
+                               src/spec/draft_switch.cpp)
 target_include_directories(strata_spec PUBLIC include)
 if(STRATA_BUILD_TESTS)
   add_executable(suffix_drafter_test src/spec/suffix_drafter_test.cpp)
@@ -778,6 +900,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(draft_cost_test src/spec/draft_cost_test.cpp)
   target_link_libraries(draft_cost_test PRIVATE strata_spec)
   add_test(NAME draft_cost_test COMMAND draft_cost_test)
+  # the serve loop's choice between the MTP and DFlash 2 drafters (--draft-switch): simulated prose, code and JSON
+  add_executable(draft_switch_test src/spec/draft_switch_test.cpp)
+  target_link_libraries(draft_switch_test PRIVATE strata_spec)
+  add_test(NAME draft_switch_test COMMAND draft_switch_test)
   # the serve loop's conversation-cache retention policy (header-only, no library to link)
   add_executable(conv_cache_test src/program/conv_cache_test.cpp)
   target_include_directories(conv_cache_test PRIVATE include)

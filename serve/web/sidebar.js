@@ -147,8 +147,8 @@ function useSavings() {
 // what the popover (a wide screen) and the bottom sheet (a phone) show: the total, this start, each model, the prices
 function SavedBody({r, setR, close, sheet}) {
   const reset = async () => {
-    if (!await confirmDialog("Start over from $0?", "<p>Every model's count of tokens and what they would have cost goes back to zero. This cannot be undone.</p>", "Start over", true)) return;
-    try { setR(await api("api/savings/reset", {method: "POST", body: {}})); toast("success", "Started over", "Mantissa counts from $0 again."); }
+    if (!await confirmDialog("Start over from $0?", "<p>Every count goes back to zero. This can't be undone.</p>", "Start over", true)) return;
+    try { setR(await api("api/savings/reset", {method: "POST", body: {}})); toast("success", "Started over", ""); }
     catch (e) { toast("error", "Not reset", e.message, 6000); }
   };
   if (!r) return html`<p class="saved-pop__note">Counting…</p>`;
@@ -160,7 +160,7 @@ function SavedBody({r, setR, close, sheet}) {
   const since = r.since ? new Date(r.since * 1000).toLocaleDateString([], {month: "short", day: "numeric"}) : null;
   const prices = r.prices && r.prices.length ? html`
     ${r.prices.map((p) => html`<div class="saved-pop__price"><span>${modelName(p.model)} (${p.custom ? "your prices" : p.api})</span><span>${dollars(p.input)} · ${dollars(p.cached)} · ${dollars(p.output)}</span></div>`)}
-    <span>The prompt Mantissa reads again from its own cache counts at the cached price. Electricity is not counted.</span>` : null;
+    <span>Cached prompts count at the cached price. Electricity isn't counted.</span>` : null;
   const change = () => { close(); openSettings("savings"); };
   return html`
     <div class="saved-pop__head">${sheet ? null : html`<span>Saved, compared with the API</span>`}<b>${usd(r.usd)}</b>
@@ -262,7 +262,7 @@ function SavedLine() {
   };
   return html`<div class="saved">
     <button type="button" ref=${btn} class="saved__line" aria-haspopup="dialog" aria-expanded=${String(phone ? !!S.savedSheet : open)}
-      title="What the model's own API would have charged for the same tokens" onClick=${toggle}>
+      title="What the same tokens would cost on the model's API" onClick=${toggle}>
       <span class="saved__icon"><${Icon} name="dollar"/></span><span class="saved__text">Saved <b>${usd(sv.usd)}</b></span>
       <span class="saved__vs">vs the API</span><${Icon} name="chevron-right" sm/></button>
     ${open && !phone ? html`<${SavedPop} anchor=${btn} close=${() => setOpen(false)}/>` : null}

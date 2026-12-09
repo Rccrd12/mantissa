@@ -15,6 +15,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mcp_fake_server as fake  # noqa: E402
@@ -192,6 +193,21 @@ class HttpClient(unittest.TestCase):
         self.hub.routes()
         self.assertEqual(self.hub.call("web__echo", {"text": "over http"})["text"], "over http")   # event stream
         self.assertEqual(self.hub.call("web__fail", {})["text"], "error: it failed on purpose")
+
+    def test_an_answer_past_the_size_cap_is_an_error(self):
+        # an HTTP server's answer is read whole into memory: past MAX_ANSWER_BYTES it is refused, as a JSON body and as
+        # an event stream's event, instead of reading without end
+        from serve import mcp
+        self.hub.routes()
+        with mock.patch.object(mcp, "MAX_ANSWER_BYTES", 400):
+            r = self.hub.call("web__echo", {"text": "x" * 2000})                   # (tools/call: an event stream)
+            self.assertIn("larger than", r["text"])
+        with mock.patch.object(mcp, "MAX_ANSWER_BYTES", 40):                       # (initialize: a JSON body)
+            t = mcp.HttpTransport("cap", {"url": self.hub.servers["web"].transport.url})
+            with self.assertRaisesRegex(mcp.McpError, "larger than"):
+                t.request("initialize", {"protocolVersion": mcp.PROTOCOL, "capabilities": {},
+                                         "clientInfo": {"name": "test", "version": "1"}}, timeout=5)
+        self.assertEqual(self.hub.call("web__echo", {"text": "small"})["text"], "small")
 
     def test_timeout_and_unreachable(self):
         self.hub.routes()

@@ -1,8 +1,9 @@
 """tools/mtp_from_gguf.py - the MTP draft layer's runtime files straight from a qwen4exp
-GGUF that ships its NextN block (nextn_predict_layers 1: Qwen4-35B-A3B's blk.40), so drafting needs no second
-download.
+GGUF that ships its NextN block (nextn_predict_layers 1: Qwen4-35B-A3B's blk.40): the model's own shard 1, or a
+standalone MTP GGUF (llama.cpp's convert_hf_to_gguf.py --mtp: the block under its own number, with a token embedding and
+head this does not read - unsloth's MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf, Qwen's 2026-12-07 update of the layer).
 
-    python tools/mtp_from_gguf.py --gguf <model>.gguf --out <pack>/mtp
+    python tools/mtp_from_gguf.py --gguf <model or MTP>.gguf --out <pack>/mtp
 
 The block's tensors are dequantized (gguf-py) and written as the drafter reads them (src/core/mtp.cpp):
   experts.bin   the 256 routed experts as Q2_0 blobs (gate/up rows interleaved, then down; codes, then scales) - the
@@ -18,6 +19,7 @@ gammas).  eh_proj is [embedding | hidden] along its input (--eh-order hidden-fir
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
 from pathlib import Path
@@ -106,12 +108,25 @@ def main() -> int:
     arch = str(bytes(r.fields["general.architecture"].parts[-1]), "utf-8")
     kv = lambda k: int(r.fields[f"{arch}.{k}"].parts[-1][0]) if f"{arch}.{k}" in r.fields else None  # noqa: E731
     nextn, blocks = kv("nextn_predict_layers"), kv("block_count")
-    if arch != "qwen4exp" or not nextn or not blocks:
+    tens = {t.name: t for t in r.tensors}
+    # the NextN block: blk.<block_count - nextn_predict_layers> - found by its eh_proj, which only the NextN block has
+    # (a standalone MTP GGUF may say other counts, or none)
+    found = sorted(int(n.split(".")[1]) for n in tens if re.fullmatch(r"blk\.\d+\.nextn\.eh_proj\.weight", n))
+    if arch != "qwen4exp" or not found:
         print(f"{a.gguf}: not a qwen4exp GGUF with a NextN block (architecture {arch}, nextn_predict_layers {nextn})")
         return 2
-    b = blocks - nextn
-    tens = {t.name: t for t in r.tensors}
-    h_, ff_, ne_ = kv("embedding_length"), kv("expert_feed_forward_length"), kv("expert_count")
+    b = found[0]
+    if blocks and nextn and blocks - nextn != b:
+        print(f"note: the NextN block is blk.{b}, not blk.{blocks - nextn} as block_count {blocks} and "
+              f"nextn_predict_layers {nextn} say")
+
+    def ne(name: str, i: int) -> int | None:            # (a tensor's size along ggml's dimension i, when it is there)
+        t = tens.get(f"blk.{b}.{name}")
+        return int(t.shape[i]) if t is not None and len(t.shape) > i else None
+    # (the sizes from the metadata, else from the block's own tensors: eh_proj [2H -> H], the experts [H, FF, experts])
+    h_ = kv("embedding_length") or ne("nextn.eh_proj.weight", 1)
+    ff_ = kv("expert_feed_forward_length") or ne("ffn_gate_exps.weight", 1)
+    ne_ = kv("expert_count") or ne("ffn_gate_exps.weight", 2)
     hc_ = kv("hyper_connection.count") or HC
     if not (h_ and ff_ and ne_) or h_ % 64 or ff_ % 64:
         print(f"{a.gguf}: sizes embedding {h_}, expert ff {ff_}, experts {ne_} - not a drafter the engine can run")

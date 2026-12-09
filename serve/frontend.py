@@ -81,6 +81,15 @@ class ChatTemplate:
         # "args"}<|end_message|> - which InklingRewriter turns into what OutputParser reads; reasoning_effort by name
         # (none .. max, its effort_map) or a number; tool call arguments must be objects
         self.inkling = "<|content_invoke_tool_json|>" in self.source and "effort_map" in self.source
+        # Gemma 4 (Google's template, tools/gemma4/chat_template.jinja: llama.cpp's google-gemma-4-31B-it.jinja, the same
+        # as the GGUF's): turns <|turn>ROLE ... <turn|>, its thinking a channel - <|channel>thought\n...<channel|> -
+        # turned on by <|think|> in the system turn (enable_thinking), a tool call
+        # <|tool_call>call:NAME{key:<|"|>text<|"|>,n:3}<tool_call|>, after which the model writes <|tool_response>
+        # and the result goes in its own turn.  No levels: on or off.  Gemma4Rewriter turns the output into what
+        # OutputParser reads.
+        self.gemma4 = "<|tool_call>call:" in self.source and "<|channel>thought" in self.source
+        # the text that ends a tool call in this template's own form (the loop guard's block, _block_suffixes)
+        self.call_end = G4_CALL_END if self.gemma4 else CALL_END
 
     def opens_thinking(self, prompt: str) -> bool:
         """Whether a rendered prompt ends in an open thinking block."""
@@ -105,6 +114,18 @@ class ChatTemplate:
                 kwargs["reasoning_effort"] = level
             return self.template.render(messages=inkling_messages(messages), tools=tools,
                                         add_generation_prompt=add_generation_prompt, **kwargs)
+        if self.gemma4:
+            # on or off: any level is on, "none" (enable_thinking=false) off.  Its default when told nothing is off, so
+            # the template is always told (the parser reads a turn as reasoning unless it is off); and always told the
+            # same on every render, the history's too - its system turn's <|think|> depends on it
+            off = kwargs.pop("enable_thinking", None) is False
+            level = kwargs.pop("reasoning_effort", None)
+            kwargs.pop("thinking_mode", None)
+            off = off or level in ("none", "off", "no_think")
+            kwargs.setdefault("bos_token", G4_BOS)
+            tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
+            return self.template.render(messages=gemma4_messages(messages), tools=tools,
+                                        add_generation_prompt=add_generation_prompt, enable_thinking=not off, **kwargs)
         if self.qwen4_effort:
             # the server's levels in Qwen4's words (low / high / max -> low / high / xhigh; auto or none named: its
             # default, high); thinking off as enable_thinking=false alone, which its template writes as off
@@ -500,8 +521,39 @@ def _json_format_note(req: dict, messages: list[dict]) -> list[dict]:
     return with_system_note(messages, json_instruction(schema if isinstance(schema, dict) else None))
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
-    """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
+_JSON_KINDS = {str: "a string", int: "a number", float: "a number", bool: "true or false", list: "a list",
+               type(None): "null"}
+
+
+def check_messages(req: dict, nonempty: bool = False) -> None:
+    """A request's `messages` has the right shape: a list of objects, and with `nonempty` at least one, each with a
+    role.  Else a ValueError in plain words (the server's 400).  Without it an empty list reached the chat template,
+    whose error no handler covered, so the connection closed with no answer (Project Maya #1290); a list of strings
+    stopped at an AttributeError.  `nonempty` is for the routes that always answer with a completion (Chat Completions,
+    Anthropic's messages); the model API's /api/chat takes an empty list as a preload."""
+    msgs = req.get("messages")
+    if msgs is None:
+        if nonempty:
+            raise ValueError("`messages` must be a nonempty array of messages")
+        return
+    if not isinstance(msgs, list):
+        raise ValueError(f"`messages` must be a list of messages, not {_JSON_KINDS.get(type(msgs), 'an object')}")
+    if nonempty and not msgs:
+        raise ValueError("`messages` must be a nonempty array of messages")
+    for i, m in enumerate(msgs):
+        if not isinstance(m, dict):
+            raise ValueError(f"`messages[{i}]` must be an object (a message with its role and content), not "
+                             f"{_JSON_KINDS.get(type(m), 'that')}")
+        if nonempty and not isinstance(m.get("role"), str):
+            raise ValueError(f"`messages[{i}]` has no role")
+
+
+def openai_to_messages(req: dict, inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  inkling (ChatTemplate.inkling):
+    a tool call's id, a tool result's tool_call_id and a tool message's name go to the template too - Inkling 2's
+    names a result's header <|message_tool|>NAME by them (without, the result reached the model with no tool's name;
+    Project Maya's e2bae9e3).  Every other template's messages are unchanged."""
+    check_messages(req)
     messages = []
     for m in req.get("messages", []):
         role = m.get("role")
@@ -510,6 +562,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         out = {"role": role, "content": _parts_of(m.get("content")) if role in ("user", "tool", "assistant") else _text_of(m.get("content"))}
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
+        if inkling and role == "tool" and m.get("tool_call_id"):   # (Inkling 2 names a result by its call's id...)
+            out["tool_call_id"] = m["tool_call_id"]
+        if inkling and role == "tool" and m.get("name"):           # (... or by the tool's name the message gives)
+            out["name"] = m["name"]
         if m.get("tool_calls"):
             calls = []
             for c in m["tool_calls"]:
@@ -518,6 +574,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
                 calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
+                if inkling and c.get("id"):
+                    calls[-1]["id"] = c["id"]
             out["tool_calls"] = calls
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
             continue   # an empty turn is not rendered: a history of them teaches the model to answer with nothing
@@ -545,8 +603,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     return _late_system_to_user(_json_format_note(req, messages)), tools, kwargs
 
 
-def anthropic_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
-    """Anthropic Messages -> (template messages, template tools, template kwargs)."""
+def anthropic_to_messages(req: dict, inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """Anthropic Messages -> (template messages, template tools, template kwargs).  inkling: as openai_to_messages
+    (a tool_use's id and a tool_result's tool_use_id, as tool_call_id)."""
+    check_messages(req)
     messages = []
     system = req.get("system")
     if system:
@@ -570,9 +630,14 @@ def anthropic_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dic
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
                 call = {"function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
+                if inkling and block.get("id"):
+                    call["id"] = block["id"]
                 calls.append(call)
             elif kind == "tool_result":
-                messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
+                result = {"role": "tool", "content": _parts_of(block.get("content"))}
+                if inkling and block.get("tool_use_id"):
+                    result["tool_call_id"] = block["tool_use_id"]
+                messages.append(result)
         if text or calls or reasoning:
             out = {"role": m["role"], "content": "".join(text)}
             if reasoning:
@@ -1008,13 +1073,254 @@ class InklingRewriter:
                 "".join(ARG_KEY + k + ARG_KEY_END + ARG_VAL + val(v) + ARG_VAL_END for k, v in args.items()) + CALL_END)
 
 
+# ------------------------------------------------------------------------------------------------ Gemma 4
+G4_BOS = "<bos>"
+G4_CHANNEL, G4_CHANNEL_END = "<|channel>", "<channel|>"      # the thinking: <|channel>thought\n...<channel|>
+G4_CALL, G4_CALL_END = "<|tool_call>", "<tool_call|>"        # a call: <|tool_call>call:NAME{k:v,...}<tool_call|>
+G4_QUOTE = '<|"|>'                                            # a string's quotes inside a call: <|"|>text<|"|>
+G4_RESPONSE, G4_TURN_END, G4_EOS = "<|tool_response>", "<turn|>", "<eos>"   # where its turn (or its part) ends
+
+
+def gemma4_messages(messages: list[dict]) -> list[dict]:
+    """The messages as Gemma 4's template takes them: a tool call's arguments an object (it writes a string as it is,
+    between the call's braces - OpenAI's JSON string would come out as {{"city": ...}}), no None content."""
+    out = []
+    for m in messages:
+        m = dict(m)
+        if m.get("content") is None:
+            m["content"] = ""
+        if m.get("tool_calls"):
+            calls = []
+            for tc in m["tool_calls"]:
+                tc = copy.deepcopy(tc)
+                fn = tc.setdefault("function", {})
+                args = fn.get("arguments")
+                if isinstance(args, str):
+                    try:
+                        fn["arguments"] = json.loads(args) if args.strip() else {}
+                    except ValueError:
+                        fn["arguments"] = {"_raw": args}
+                    if not isinstance(fn["arguments"], dict):
+                        fn["arguments"] = {"value": fn["arguments"]}
+                elif args is None:
+                    fn["arguments"] = {}
+                calls.append(tc)
+            m["tool_calls"] = calls
+        out.append(m)
+    return out
+
+
+class Gemma4Rewriter(InklingRewriter):
+    """Gemma 4's output rewritten, as it streams, into what OutputParser reads - InklingRewriter's work with Gemma's
+    marks.  <|channel> opens the reasoning (its channel's name, "thought", up to the line's end, dropped), <channel|>
+    closes it, and a call <|tool_call>call:NAME{key:<|"|>text<|"|>,n:3,o:{k:[1,2]}}<tool_call|> - Gemma's own notation:
+    keys bare, strings between <|"|> marks, the rest as JSON writes it - is turned into JSON as it comes
+    ({"name": NAME, "args": {...}}, read by InklingRewriter: whole at its end, or piece by piece once it is long).  A
+    call the notation does not read goes out as the text the model wrote.  Text after a call (no mark before it) is
+    answer text."""
+
+    MARKS = (G4_CHANNEL, G4_CHANNEL_END, G4_CALL, G4_CALL_END, G4_QUOTE)
+
+    def __init__(self, thinking: bool = True):
+        super().__init__(thinking)
+        self._g4_reset()
+
+    def _g4_reset(self):
+        self.ghead = ""          # the call's text before its arguments' "{" (call:NAME)
+        self.gstack = None       # None: before the arguments; then the open containers, [kind "o"|"a", state]; [] done
+        self.gtok = ""           # a bare key or value being read, or a quoted key
+        self.gquote = None       # inside <|"|>...<|"|>: "key" or "val"
+        self.gbad = False        # the notation went wrong: the call is its text (graw)
+        self.graw = ""           # the call's text as written
+        self.chan = None         # (mode "chan") the channel's name being read
+
+    # -------------------------------------------------------------------------------------------- the stream
+    def _text(self, s: str) -> str:
+        if self.mode == "chan":
+            self.chan += s
+            if "\n" not in self.chan:
+                return ""
+            self.mode = "think"
+            s, self.chan = self.chan.split("\n", 1)[1], None
+            return s
+        if self.mode == "call":
+            self.graw += s
+            return super()._text(self._g4(s))
+        if self.mode == "between" and s.strip():      # (text after a call, with no mark: the answer's)
+            self.mode = "text"
+            return self._close() + s
+        return super()._text(s)
+
+    def _mark(self, m: str) -> str:
+        if m == G4_QUOTE:
+            if self.mode != "call":
+                return self._text(m)                   # (the mark's text outside a call: as written)
+            self.graw += m
+            return super()._text(self._g4_quote())
+        out = ""
+        if self.mode == "call" and m != G4_CALL_END:   # (another mark inside a call: the call ends there)
+            out = self._end_call()
+            self.mode = "between"
+        if m == G4_CHANNEL:
+            self.mode, self.chan = "chan", ""
+            if self.open:
+                return out
+            self.open = True
+            return out + THINK_AGAIN
+        if m == G4_CHANNEL_END:
+            self.mode = "text"
+            return out + self._close()
+        if m == G4_CALL:
+            self.mode, self.name, self.body = "call", "", ""
+            self._stream_reset()
+            self._g4_reset()
+            return out
+        if self.mode == "call":                        # <tool_call|>
+            out = self._end_call()
+        self.mode = "between"
+        return out
+
+    def finish(self) -> str:
+        if self.mode == "chan":                        # (the answer ended inside the channel's name)
+            self.mode, self.chan = "think", None
+        return super().finish()
+
+    def _call(self) -> str:
+        try:
+            j = json.loads(self.body) if not self.gbad and self.gstack == [] else None
+        except ValueError:
+            j = None
+        if not isinstance(j, dict) or not j.get("name") or not isinstance(j.get("args"), dict):
+            return self._close() + self.graw           # (not a call the parser can read: its text)
+        return super()._call()
+
+    # -------------------------------------------------------------------------------------------- the notation
+    def _g4(self, s: str) -> str:
+        """Gemma's call text (quotes aside: _g4_quote) -> the JSON it stands for, as far as it goes."""
+        if self.gbad:
+            return ""
+        if self.gquote == "val":
+            return json.dumps(s, ensure_ascii=False)[1:-1]
+        if self.gquote == "key":
+            self.gtok += s
+            return ""
+        out = []
+        for ch in s:
+            if self.gbad:
+                break
+            out.append(self._g4_char(ch))
+        return "".join(out)
+
+    def _g4_char(self, ch: str) -> str:
+        if self.gstack is None:                        # call:NAME up to the arguments' "{"
+            if ch != "{":
+                self.ghead += ch
+                return ""
+            name = self.ghead.strip()
+            name = name[len("call:"):] if name.startswith("call:") else name
+            if not name:
+                self.gbad = True
+                return ""
+            self.name, self.gstack = name, [["o", "key"]]
+            return '{"name": ' + json.dumps(name, ensure_ascii=False) + ', "args": {'
+        if not self.gstack:                            # (after the arguments: nothing more is read)
+            if not ch.isspace():
+                self.gbad = True
+            return ""
+        top = self.gstack[-1]
+        st = top[1]
+        if st == "kname":                              # a bare key, up to its ":"
+            if ch != ":":
+                self.gtok += ch
+                return ""
+            top[1] = "value"
+            return json.dumps(self.gtok.strip(), ensure_ascii=False) + ":"
+        if st == "kcolon":                             # after a quoted key
+            if ch.isspace():
+                return ""
+            if ch != ":":
+                self.gbad = True
+                return ""
+            top[1] = "value"
+            return json.dumps(self.gtok, ensure_ascii=False) + ":"
+        if st == "bare":                               # a number, true, false, null - up to what ends it
+            if ch not in ",}]":
+                self.gtok += ch
+                return ""
+            top[1] = "after"
+            return self._g4_bare(self.gtok) + self._g4_char(ch)
+        if ch.isspace():
+            return ""
+        if st == "key":
+            if ch == "}":
+                return self._g4_close(top)
+            self.gtok, top[1] = ch, "kname"
+            return ""
+        if st == "value":
+            if ch == "]" and top[0] == "a":
+                return self._g4_close(top)
+            top[1] = "after"
+            if ch == "{":
+                self.gstack.append(["o", "key"])
+                return "{"
+            if ch == "[":
+                self.gstack.append(["a", "value"])
+                return "["
+            self.gtok, top[1] = ch, "bare"
+            return ""
+        # "after": a value read - a comma, or its container's end
+        if ch == ",":
+            top[1] = "key" if top[0] == "o" else "value"
+            return ","
+        if ch == ("}" if top[0] == "o" else "]"):
+            return self._g4_close(top)
+        self.gbad = True
+        return ""
+
+    def _g4_close(self, top) -> str:
+        self.gstack.pop()
+        out = "}" if top[0] == "o" else "]"
+        return out + ("}" if not self.gstack else "")   # (the arguments' end closes the call's JSON too)
+
+    def _g4_quote(self) -> str:
+        if self.gbad:
+            return ""
+        if self.gquote == "val":
+            self.gquote = None
+            return '"'
+        if self.gquote == "key":
+            self.gquote = None
+            self.gstack[-1][1] = "kcolon"
+            return ""
+        top = self.gstack[-1] if self.gstack else None
+        if top is not None and top[1] == "key":
+            self.gquote, self.gtok = "key", ""
+            return ""
+        if top is not None and top[1] == "value":
+            self.gquote, top[1] = "val", "after"
+            return '"'
+        self.gbad = True
+        return ""
+
+    @staticmethod
+    def _g4_bare(tok: str) -> str:
+        t = tok.strip()
+        if t == "None":                                # (the template writes a null as Python's word)
+            return "null"
+        try:
+            v = json.loads(t)
+        except ValueError:
+            return json.dumps(t, ensure_ascii=False)   # (a word the notation leaves bare: a string)
+        return t if not isinstance(v, str) else json.dumps(t, ensure_ascii=False)
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  strict_tools: bool = False, single_tool: bool = False, token_only_end: bool = False,
-                 inkling: bool = False):
+                 inkling: bool = False, gemma4: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token, so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -1024,11 +1330,12 @@ class OutputParser:
         self.token_only_end = token_only_end
         # Inkling 2's typed segments, rewritten into the keyed call form (InklingRewriter): it sends JSON values, so
         # the parser takes them without the tools' schemas
-        self.rewriter = InklingRewriter(thinking) if inkling else None
+        # (Gemma 4's thinking channel and its own call notation the same way: Gemma4Rewriter)
+        self.rewriter = Gemma4Rewriter(thinking) if gemma4 else InklingRewriter(thinking) if inkling else None
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False
-        self.schemas = {} if inkling else {t.get("name"): t for t in tools or []}
+        self.schemas = {} if inkling or gemma4 else {t.get("name"): t for t in tools or []}
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -114,7 +115,12 @@ class Store(unittest.TestCase):
             a = access.Access(Path(d) / access.FILE, clock=lambda: t[0])
             a.set_mode("pin", "4821")
             raw = (Path(d) / access.FILE).read_text()
-            self.assertNotIn("4821", raw)
+            # (not stored as it is: no value holds it but the salt's and the hash's hex digits, which can by chance -
+            #  one run in a few hundred had "...e4821ed..." in its hash)
+            def leaves(x):
+                return [v for y in x.values() for v in leaves(y)] if isinstance(x, dict) else [str(x)]
+            plain = [v for v in leaves(json.loads(raw)) if not re.fullmatch(r"[0-9a-f]{16,}", v)]
+            self.assertFalse([v for v in plain if "4821" in v], plain)
             self.assertIn("scrypt", raw)
             for i in range(4):
                 self.assertEqual(a.login("ip", "0000"), ("wrong", 4 - i))

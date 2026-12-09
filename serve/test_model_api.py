@@ -417,7 +417,7 @@ class OtherQuantsTest(unittest.TestCase):
     def test_offered_from_v100_on(self):
         self.assertEqual([m["id"] for m in self.cat(ccs=(61,))], [])         # (Pascal: before the Qwen path's kernels)
         every = list(model_pull.Q.QWEN4_QUANTS)                              # (smallest first, UD-Q4_K_S among them)
-        self.assertEqual(len(every), 9)                                      # (ISTA-DASLab's GSQ-RCO, unsloth's 8)
+        self.assertEqual(len(every), 17)                                     # (ISTA-DASLab's GSQ-RCO, unsloth's 16)
         self.assertEqual(every[0], "qwen4-35b-gsq-iq3_xxs")
         self.assertEqual([by for _, _, _, by in model_pull.OTHER][:2], ["ISTA-DASLab", "unsloth"])
         self.assertIn("qwen4-35b", every)
@@ -456,6 +456,40 @@ class OtherQuantsTest(unittest.TestCase):
         a = argparse.Namespace(model=cmd[cmd.index("--model") + 1], qwen_quant=None)
         self.assertIsNone(mantissa.model_option(a))
         self.assertEqual(a.family, "ik2")
+
+    def test_gemma4_where_its_engine_and_gpu_are(self):
+        """Gemma 4 26B-A4B: a model of its own, offered with its engine and an RTX 20 on."""
+        exe = self.root / "mantissa-gemma4"
+        with mock.patch.object(model_pull, "GEMMA4_EXE", exe):
+            self.assertNotIn("gemma-4-26b-a4b", [m["id"] for m in self.cat(ccs=(120,))])   # (no engine)
+            exe.write_bytes(b"x")
+            gem = [m for m in self.cat(ccs=(75,)) if m["id"] == "gemma-4-26b-a4b"]
+            self.assertEqual([(m["family"], m["group"], m["name"], m["installed"]) for m in gem],
+                             [("gemma4", "model", "Gemma 4 26B-A4B", False)])
+            self.assertNotIn("gemma-4-26b-a4b", [m["id"] for m in self.cat(ccs=(61,))])
+            self.assertNotIn("gemma-4-26b-a4b", [m["id"] for m in self.cat(ccs=())])
+            (self.root / "mantissa-gemma-4-26b-a4b.json").write_text(json.dumps(
+                {"exe": "mantissa-gemma4", "installer": {"family": "gemma4", "quant": "UD-Q4_K_XL"}}))
+            with mock.patch.object(model_pull.models, "config_paths",
+                                   return_value=[self.root / "mantissa-gemma-4-26b-a4b.json"]):
+                gem = [m for m in self.cat(ccs=(86,)) if m["id"] == "gemma-4-26b-a4b"]
+            self.assertTrue(gem[0]["installed"])
+
+    def test_gemma4_as_the_setup_has_it(self):
+        sys.path.insert(0, str(model_pull.ROOT))
+        import mantissa
+        ident, fam, key, _ = model_pull.GEMMA4
+        self.assertIn(ident, mantissa.GEMMA4_IDS)
+        self.assertEqual((model_pull.GEMMA4_MIN_CC, model_pull.GEMMA4_GB), (mantissa.GEMMA4_MIN_CC, mantissa.GEMMA4_GB))
+        self.assertEqual(model_pull.GEMMA4_EXE, mantissa.GEMMA4_EXE)
+        cmd = model_pull.setup_command(ident, None)
+        a = argparse.Namespace(model=cmd[cmd.index("--model") + 1], qwen_quant=None)
+        self.assertIsNone(mantissa.model_option(a))
+        self.assertEqual(a.family, "gemma4")
+        # its other files: the setup's own, by the same ids and sizes
+        self.assertEqual({mantissa.gemma4_id(q): (q, gb) for q, (_, gb, _) in mantissa.GEMMA4_QUANTS.items()
+                          if q != mantissa.GEMMA4_QUANT}, model_pull.GEMMA4_OTHER)
+        self.assertEqual(mantissa.GEMMA4_QUANT, key)
 
     def test_another_qwen_quant_leaves_the_qwen_config_as_it_is(self):
         """The page's download of another Qwen4 quant rewrote the Qwen4 config (maybe the one running): its settings

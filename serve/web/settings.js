@@ -9,12 +9,12 @@
 // title fixed above it; a value the user changed from the model's own carries a coral dot, the default and a way back.
 // On a phone the dialog fills the screen and opens on the list of pages; a page has a way back to it.
 import {html, useEffect, useRef, useState} from "./preact.js";
-import {MOD, api, ctxfmt, fmt, gb, here, isPhone, modelName, store} from "./lib.js";
+import {MOD, api, ctxfmt, decimalText, fmt, gb, here, isPhone, modelName, store} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, emit, presetOf, presetPatch,
         resetPrefs, savePrefs, setTheme, themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
 import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
-        reloadWhenBack,
+        reloadWhenBack, speculationText,
         budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared} from "./server.js";
 import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
@@ -88,15 +88,15 @@ function navState(id) {
 
 // a page's line under its title (fixed above the page, with its actions)
 const INTRO = {
-  general: () => "How Mantissa looks on this computer. Changes apply at once.",
-  chat: () => `How ${modelName(S.health.model)} writes new answers. Each model keeps its own.`,
-  instr: () => "Every new chat starts with these: the model reads them before your first message. A chat can change its own from its ⋯ menu.",
-  connect: () => "Any OpenAI- or Anthropic-compatible app or coding agent works with these.",
-  phone: () => "Open Mantissa on your phone: at home on the same Wi-Fi, away over Tailscale. Nothing goes through a cloud.",
-  tools: () => "Local tool servers the model may call in this page's chat.",
-  savings: () => "What each model's own API would have charged for the same tokens: the sidebar's Saved line.",
-  data: () => `Chats, images and attached files are kept in this browser only (${fmt(S.chats.length)} chat${S.chats.length === 1 ? "" : "s"} now). The server keeps none of them. Model files are managed on Models.`,
-  about: () => `The version running, ${here("this PC", "your PC")}, and a report to share when something goes wrong.`,
+  general: () => "How Mantissa looks on this computer.",
+  chat: () => `How ${modelName(S.health.model)} answers. Each model has its own.`,
+  instr: () => "Every new chat starts with these. Change one chat's from its ⋯ menu.",
+  connect: () => "Use Mantissa from any OpenAI- or Anthropic-compatible app.",
+  phone: () => "Open Mantissa on your phone, at home or away. No cloud in between.",
+  tools: () => "Tools the model can use in this page's chat.",
+  savings: () => "What the same tokens would cost on each model's API.",
+  data: () => "Your chats and files stay in this browser. The server keeps none.",
+  about: () => "Version, hardware and a report for when something breaks.",
 };
 
 // an inset group of rows: a caption above it (and what the section says on its right), a note under it
@@ -173,7 +173,7 @@ function General() {
         item=${(o) => html`<${Thumb} k=${o.id}/><span class="themes__cap"><span class="themes__radio"></span>
           <span><b>${o.label}</b><span>${o.sub}</span></span></span>`}/><//>
     <${Group}>
-    <${Row} icon="thinking" label="Show thinking as it's written" sub="It folds away into “Thought for …” once the answer starts.">
+    <${Row} icon="thinking" label="Show thinking as it's written" sub="Folds away when the answer starts.">
       <${Switch} label="Show thinking as it's written" on=${P.show} onChange=${(v) => savePrefs({show: v})}/><//>
     <${ThinkPreview} on=${P.show}/><//>
     ${isPhone() ? null   /* (a phone: Enter is a new line and there are no shortcuts to list) */
@@ -183,7 +183,7 @@ function General() {
 }
 
 // ------------------------------------------------------------------ the running model and its context size (Chat defaults)
-const CTX_SUB = "How much text the model holds at once: the chat, files and tool output.";
+const CTX_SUB = "How much text the model can hold at once.";
 function ModelCtx() {
   const c = S.ctxInfo, stops = ctxStops(), h = S.health, eng = (S.metrics && S.metrics.engine) || {};
   const [ctx, setCtx] = useState(null);
@@ -197,10 +197,10 @@ function ModelCtx() {
   if (c && changed) {
     const tested = c.tested || 262144;   // (the largest context run end to end on this engine)
     if (v > tested) warns.push(`Beyond ${ctxfmt(tested)} is untested on this engine.`);
-    if (e && e.vram && e.gb > e.vram * 0.6) warns.push("That leaves little GPU memory for experts: answers get much slower, and it may not start (the current size then comes back).");
+    if (e && e.vram && e.gb > e.vram * 0.6) warns.push("Leaves little GPU memory: answers slow down and it may not start.");
     // (8 GB kept for the system: the pinned cache comes out of the RAM the experts not in VRAM use)
-    if (e && e.ram && e.free != null && e.delta > e.free - 8) warns.push("That takes more RAM than is free now: fewer experts stay in RAM (answers slower), and it may not start (the current size then comes back).");
-    warns.push(`Reloading takes ${loadTime()}; your chats stay, and other apps are asked to try again meanwhile.`);
+    if (e && e.ram && e.free != null && e.delta > e.free - 8) warns.push("Needs more RAM than is free: answers slow down and it may not start.");
+    warns.push(`Reloading takes ${loadTime()}. Your chats stay.`);
   }
   const engine = ENGINES[eng.engine_kind] || eng.engine_kind;
   const reload = async () => {
@@ -212,14 +212,14 @@ function ModelCtx() {
       <span class="set-model__text"><b>${modelName(h.model)}</b>
         <span class="set-model__id">${[h.model, engine, h.version ? `Mantissa v${h.version}` : ""].filter(Boolean).join(" · ")}</span></span>
       ${c ? html`<button type="button" class="btn btn--ghost btn--sm set-model__eng"
-        title="The context size is on the Models page too, with this model's other engine settings: one setting, the same value."
+        title="More engine settings on the Models page."
         onClick=${() => { S.settings = null; openModelSheet("engine"); }}>Engine settings<${Icon} name="chevron-right" sm/></button>` : null}</div>
     ${c ? html`<div class="set-block">
       <${CtxSlider} id="set-ctx" value=${v} now=${c.context} stops=${stops} disabled=${!!S.reload}
         sub=${measured ? CTX_SUB : est} hint=${measured ? est : null} onChange=${(n) => setCtx(stops.indexOf(n))}/>
       ${changed ? html`<div class="callout callout--warn"><span>${warns.join(" ")}</span>
         <button type="button" class="btn btn--primary btn--sm" onClick=${reload}>Reload with ${ctxfmt(v)}</button></div>` : null}
-    </div>` : html`<p class="set-note">This server does not say its context range, so it can't be changed from here.</p>`}
+    </div>` : html`<p class="set-note">This server can't change its context from here.</p>`}
     <${Port}/><//>`;
 }
 
@@ -230,12 +230,12 @@ function Port() {
   const pi = S.portInfo, pv = /^\d+$/.test(port.trim()) ? +port.trim() : null;
   const portChanged = pi && pv != null && pv !== pi.port;
   return html`${pi && pi.port && pi.saved ? html`
-      <${Row} icon="link" label="Port" htmlFor="set-port" sub="Where this page and the API listen. A new port starts Mantissa again there, and this page follows.">
+      <${Row} icon="link" label="Port" htmlFor="set-port" sub="Where this page and the API listen. Changing it restarts Mantissa.">
         <input id="set-port" class="input input--num set-num" inputmode="numeric" value=${port} onInput=${(ev) => setPort(ev.target.value)}/><//>
       ${portChanged ? html`<div class="callout callout--warn">
         <span>${pv < 1024 || pv > 65535 ? "Use a number from 1024 to 65535."
-          : pi.restarts ? `Mantissa starts again on port ${pv} (${loadTime()}). Apps that use the API need the new address too.`
-                        : `Saved for the next start: this server was not started by Mantissa's start script, so it stays on ${pi.port} until then.`}</span>
+          : pi.restarts ? `Mantissa restarts on port ${pv}, ${loadTime()}. Update your apps' address too.`
+                        : `Saved for the next start. Until then it stays on ${pi.port}.`}</span>
         ${pv >= 1024 && pv <= 65535 ? html`<button type="button" class="btn btn--primary btn--sm" onClick=${() => confirmPort(pv)}>Move to ${pv}</button>` : null}
       </div>` : null}` : null}`;
 }
@@ -248,7 +248,7 @@ function ThinkBudget() {
   const bad = budgetError(text), changed = text.trim() !== String(tb.budget);
   return html`<div class="set-block">
     <label class="field"><span class="field__label">Thinking budget</span>
-      <span class="set-row__sub">Tokens, 0 = no limit. Thinking stops at this many tokens and the answer starts.${(tb.max_level ? ` A Max you pick yourself (in a chat, or as Thinking above) may think longer, up to ${fmt(tb.max_level)}, while this is the default; a number saved here applies at every level.` : "") + (tb.saved ? "" : " Not saved: this server runs without a config.")}</span>
+      <span class="set-row__sub">Max thinking tokens before the answer starts. 0 = no limit.${tb.saved ? "" : " Not saved: this server has no config."}</span>
       <span class="set-row__ctl"><input id="set-think-budget" class="input input--num set-num" inputmode="numeric" value=${text}
         aria-invalid=${changed && bad ? "true" : "false"} aria-label="Thinking budget in tokens"
         onInput=${(e) => setText(e.target.value.replace(/\D/g, ""))}
@@ -273,12 +273,12 @@ const Saved = ({on}) => html`<span class=${`set-saved${on ? " is-on" : ""}`}>
 // the presets' cards (PRESETS, state.js: each model's own, by its developer): what each is for, then its values
 const PRESET_CARD = {
   thinking: {sub: "1.0 · top-p 0.95 · top-k 20",
-             title: "Qwen's settings with thinking on, the model's default: temperature 1.0, top-p 0.95, top-k 20"},
+             title: "Qwen's own settings with thinking on, the default"},
   instant: {sub: "0.7 · top-p 0.8 · presence 1.5",
-            title: "Qwen's settings with thinking off: Thinking Off, temperature 0.7, top-p 0.8, top-k 20, presence penalty 1.5"},
+            title: "Qwen's own settings with thinking off"},
   recommended: {sub: "1.0 · top-p 1.0",
-                title: "The model's default: temperature 1.0, top-p 1.0, no top-k or min-p (Unsloth's guide; Thinking Machines names none)"},
-  exact: {sub: "temp 0 · same answer", title: "Temperature 0: the same question gives the same answer (no developer's preset)"}};
+                title: "The model's default settings"},
+  exact: {sub: "temp 0 · same answer", title: "The same question always gets the same answer"}};
 const presetCards = () => Object.keys(PRESETS).map((id) => ({id, label: PRESET_NAMES[id], ...PRESET_CARD[id]}));
 // the thinking level as bars that rise with it (the longer it thinks, the taller), lit up to the level picked
 function Thinking({set, reset}) {
@@ -286,7 +286,7 @@ function Thinking({set, reset}) {
   const own = LEVELS.find((l) => l.id === DEFAULTS.thinking), ch = differs("thinking");
   return html`<div class="set-think">
     <div class="set-think__head"><span class="set-row__text"><span class="set-row__label">${ch ? html`<${Dot}/>` : null}Thinking</span>
-      <span class="set-row__sub">${ch && own ? `The model's default: ${own.name}. ` : ""}The level a new chat starts with. A chat changes its own with the speedometer in the message box.</span></span>
+      <span class="set-row__sub">${ch && own ? `The model's default: ${own.name}. ` : ""}The level new chats start at. Change it per chat in the message box.</span></span>
       <span class="set-think__now"><${Gauge} level=${cur.id}/><b>${cur.name}</b><span>${cur.desc}</span>
         <${Undo} on=${ch} label="Thinking" onClick=${() => reset(["thinking"])}/></span></div>
     <${Choices} cls="set-meter" label="Thinking" value=${P.thinking} options=${LEVELS.map((l) => ({id: l.id, label: l.name, title: titles[l.id]}))}
@@ -326,15 +326,15 @@ function ChatDefaults({flash}) {
     try {
       await saveShared(on);
       toast("success", on ? "Shared with other apps" : "Not shared any more",
-            on ? "API clients use these settings from their next request." : "Other apps use their own settings again.");
+            on ? "From their next request." : "");
     } catch (e) { toast("error", "Not saved for other apps", e.message, 6000); }
   };
   const names = {reasoning_effort: "thinking", temperature: "temperature", top_p: "top-p", top_k: "top-k", min_p: "min-p", seed: "seed", max_tokens: "max tokens",
                  repetition_penalty: "repetition penalty", frequency_penalty: "frequency penalty", presence_penalty: "presence penalty",
                  block_cjk: "CJK characters blocked"};
   const sharedNow = S.shared.on && S.shared.now && Object.keys(S.shared.now).length
-    ? "API clients get now: " + Object.entries(S.shared.now).map(([k, v]) => `${names[k] || k} ${v}`).join(", ")
-    : "API clients get them for anything they don't set themselves.";
+    ? "Apps get now: " + Object.entries(S.shared.now).map(([k, v]) => `${names[k] || k} ${v}`).join(", ")
+    : "Apps get these unless they send their own.";
   const lbl = (k, label) => html`<span class="field__label">${differs(k) ? html`<${Dot}/>` : null}${label}</span>`;
   return html`<${ModelCtx}/>
     <${Group} cap="Sampling" extra=${html`<${Custom} keys=${SAMPLING} onReset=${() => reset(SAMPLING)}/>`}>
@@ -358,17 +358,17 @@ function ChatDefaults({flash}) {
           onInput=${(e) => set({seed: e.target.value.replace(/\D/g, "")})}/></label>
     </div>
     <${ThinkBudget}/>
-    <div class="set-block set-block--pens"><span class="set-row__sub">Penalties: none by default (no model has any as a standard). Set one to discourage repeats.</span>
+    <div class="set-block set-block--pens"><span class="set-row__sub">Penalties are off by default. Raise one to curb repetition.</span>
     <div class="set-pair set-pair--3">
-      ${[["repetition_penalty", "Repetition", "1.0 off, e.g. 1.1"], ["frequency_penalty", "Frequency", "0 off, e.g. 0.3"],
-         ["presence_penalty", "Presence", "0 off, e.g. 0.3"]].map(([k, label, ph]) => html`<label class="field">${lbl(k, label)}
+      ${[["repetition_penalty", "Repetition", "Off (1.0)"], ["frequency_penalty", "Frequency", "Off (0)"],
+         ["presence_penalty", "Presence", "Off (0)"]].map(([k, label, ph]) => html`<label class="field">${lbl(k, label)}
         <input class="input" inputmode="decimal" placeholder=${ph} value=${P[k]} aria-label=${`${label} penalty`}
-          onInput=${(e) => set({[k]: e.target.value.replace(/[^\d.]/g, "")})}/></label>`)}
+          onInput=${(e) => set({[k]: decimalText(e.target.value)})}/></label>`)}
     </div></div><//>
     ${S.health && S.health.block_cjk ? html`<${Group} cap="Answers">
-    <${Row} icon="chat" label="Block Chinese, Japanese and Korean characters" sub="Only in the answer: the thinking stays as the model writes it.">
+    <${Row} icon="chat" label="Block Chinese, Japanese and Korean characters" sub="Applies to answers, not to thinking.">
       <${Switch} label="Block Chinese, Japanese and Korean characters" on=${!!P.block_cjk} onChange=${(v) => set({block_cjk: v})}/><//><//>` : null}
-    <${Group} cap="Other apps" note="The OpenAI and Anthropic APIs both take them: a request's own settings still win.">
+    <${Group} cap="Other apps">
     <${Row} icon="swap" label="Use these for other apps too" sub=${sharedNow}>
       <${Switch} label="Use these for other apps too" on=${S.shared.on} onChange=${share}/><//><//>`;
 }
@@ -377,7 +377,7 @@ function ChatDefaults({flash}) {
 function Instructions() {
   const c = S.current;
   return html`<section class="set-sec"><label for="set-instr" class="set-cap">For new chats</label>
-    <textarea id="set-instr" class="input input--area" rows="8" placeholder="e.g. Answer briefly. Write code in TypeScript."
+    <textarea id="set-instr" class="input input--area" rows="8" placeholder="Answer briefly. Write code in TypeScript."
       value=${P.sys_default ? P.system : ""} onInput=${(e) => {
         savePrefs({system: e.target.value, sys_default: true});
         if (S.current && !S.current.messages.length) { S.current.system = e.target.value; updateCtxMeter(); }   // (the new chat on screen)
@@ -394,7 +394,7 @@ function Tools() {
   const servers = S.mcp.servers || [];
   const ready = servers.filter((s) => s.status === "ready" || s.status === "stopped");
   return html`<${Group}>
-    <${Row} icon="tool" label="Let the model use MCP tools" sub=${`They run on ${here("this machine", "your PC")} with your rights, when the model decides to call them. Only this page's chat uses them.`}>
+    <${Row} icon="tool" label="Let the model use MCP tools" sub=${`They run on ${here("this machine", "your PC")} with your rights, when the model calls them.`}>
       <${Switch} label="Let the model use MCP tools" on=${P.mcp !== false} onChange=${(v) => savePrefs({mcp: v})}/><//><//>
     ${servers.length ? html`<${Group} cap=${`Servers in the run config · ${fmt(S.mcp.tools)} tools · ${ready.length} of ${servers.length} connected`}>
       ${servers.map((s) => {
@@ -407,8 +407,7 @@ function Tools() {
           ${s.tools.length ? html`<div class="mcp__tools">${s.tools.map((t) => html`<span class="tag" title=${t.description || ""}>${t.tool}</span>`)}</div>` : null}
         </div>`;
       })}<//>`
-    : html`<p class="set-note">No MCP servers are set up. Add them to the run config (“mcpServers”, as Claude Desktop writes them)
-        or start Mantissa with --mcp-config, and their tools appear here.</p>`}`;
+    : html`<p class="set-note">No MCP servers yet. Add them to the run config as “mcpServers”, or start Mantissa with --mcp-config.</p>`}`;
 }
 
 // ------------------------------------------------------------------ Connect your tools (as in v1.1.52: both APIs' base URLs,
@@ -427,7 +426,7 @@ function Connect() {
   return html`<${Group} cls="set-group--connect">
     ${addrs.map(([k, v]) => html`<div class="addr"><span>${k}</span><code>${v}</code>
       <button type="button" class="icon-btn icon-btn--sm" aria-label=${`Copy the ${k}`} title="Copy" onClick=${() => copyText(v)}><${Icon} name="copy" sm/></button></div>`)}
-    <${Row} label="API key" htmlFor="set-key" sub=${key ? "This server needs one. It is kept in this browser only." : "Only if the server was started with one. Kept in this browser only."}>
+    <${Row} label="API key" htmlFor="set-key" sub=${key ? "This server needs one. Kept in this browser only." : "Only if the server asks for one. Kept in this browser only."}>
       <input id="set-key" class="input input--key" type="password" autocomplete="off" placeholder="Not needed" value=${apikey}
         onInput=${(e) => { setKey(e.target.value); store.set("apikey", e.target.value.trim()); }}
         onChange=${() => toast("success", "API key saved", "Kept in this browser only.")}/><//><//>
@@ -447,10 +446,10 @@ function Connect() {
 const MODES = [{id: "none", label: "None"}, {id: "pin", label: "PIN"}, {id: "password", label: "Password"}, {id: "apikey", label: "API key"}];
 const MODE_SAY = {none: "No protection", pin: "PIN", password: "Password", apikey: "API key"};
 const MODE_SUB = {
-  none: "Anyone on your Wi-Fi or your tailnet can open Mantissa. Never from the internet.",
-  pin: "4 to 8 digits, typed once on each phone. At home and over Tailscale only.",
-  password: "At least 8 characters. Also works from the internet (Tailscale Funnel, a forwarded port).",
-  apikey: "Each phone signs in once with the key; apps send it as before. Also works from the internet.",
+  none: "Anyone on your Wi-Fi or Tailscale can open it.",
+  pin: "4 to 8 digits, once per phone. Not from the internet.",
+  password: "At least 8 characters. Works from the internet too.",
+  apikey: "Phones sign in once with the key. Works from the internet too.",
 };
 // the page's state on the list: Off, Home (the LAN), Tailscale (its https address alone), Anywhere (both; "Home +
 // Tailscale" left the page's name no room)
@@ -496,22 +495,20 @@ function Phone() {
     setBusy(false); loadAccess();
   };
   const listen = (on, restart = false) => run(() => api("api/access/listen", {method: "POST", body: {on, restart}}), (out) => {
-    if (out.applied === "restarting") { toast("info", "Starting again", "Mantissa starts again on the new address; this page reloads when it's back.", 8000); reloadWhenBack(); }
-    else if (out.applied === "now" && on) toast("success", "Your phone can reach Mantissa", a.os === "windows" ? "If Windows asks whether Python may use your networks, allow Private networks." : "Scan a code below.", 7000);
-    else if (out.applied === "now") toast("success", "This PC only", "Other devices can't reach Mantissa now.");
+    if (out.applied === "restarting") { toast("info", "Starting again", "This page reloads when it's back.", 8000); reloadWhenBack(); }
+    else if (out.applied === "now" && on) toast("success", "Your phone can reach Mantissa", a.os === "windows" ? "If Windows asks about Python, allow Private networks." : "Scan a code below.", 7000);
+    else if (out.applied === "now") toast("success", "This PC only", "");
   });
   const setMode = async (m) => {
-    if (m === "none" && !(await confirmDialog("Use no protection?", "<p>Anyone on your Wi-Fi or your tailnet can then open Mantissa and use the model, without a PIN. " +
-        "Requests from the internet stay refused.</p>", "Use no protection", true))) return;
+    if (m === "none" && !(await confirmDialog("Use no protection?", "<p>Anyone on your Wi-Fi or Tailscale can then use Mantissa. The internet stays refused.</p>", "Use no protection", true))) return;
     run(() => api("api/access", {method: "POST", body: m === "pin" || m === "password" ? {mode: m, secret} : {mode: m}}), (out) => {
       if (out.key) store.set("apikey", out.key);          // (the key guards this PC's page too: this browser keeps it)
       setPick(null); setSecret("");
-      toast("success", m === "none" ? "No protection" : `${MODE_SAY[m]} saved`, m === "none" ? "" : "Every other device signs in again.");
+      toast("success", m === "none" ? "No protection" : `${MODE_SAY[m]} saved`, m === "none" ? "" : "Other devices sign in again.");
     });
   };
   const newKey = async () => {
-    if (!(await confirmDialog("Make a new API key?", "<p>Apps and phones that use the old key stop working until they get the new one. " +
-        "This browser keeps the new key.</p>", "Make a new key", true))) return;
+    if (!(await confirmDialog("Make a new API key?", "<p>Apps and phones with the old key stop working until they get the new one.</p>", "Make a new key", true))) return;
     run(() => api("api/access/key", {method: "POST", body: {}}), (out) => { store.set("apikey", out.key); setShow(true); toast("success", "New API key", "Copy it into your apps."); });
   };
   const signOut = () => run(() => api("api/access/signout", {method: "POST", body: {}}), (out) =>
@@ -523,20 +520,20 @@ function Phone() {
   const cmd = `tailscale serve --bg ${port}`;
   const winTs = a.os === "windows";
   return html`
-    ${local ? null : html`<div class="callout callout--info"><${Icon} name="info" sm/><span>You're on another device. The protection and the address change on the PC Mantissa runs on.</span></div>`}
-    <${Group} cap="Connection" note=${a.os === "windows" && local ? "The first time, Windows asks whether Python may use your networks: tick Private networks and choose Allow. Your Wi-Fi must be a Private network in Windows' settings." : null}>
+    ${local ? null : html`<div class="callout callout--info"><${Icon} name="info" sm/><span>You're on another device. Change these on the PC Mantissa runs on.</span></div>`}
+    <${Group} cap="Connection" note=${a.os === "windows" && local ? "If Windows asks about Python, allow Private networks." : null}>
       <${Row} icon="wifi" label="Let your phone reach Mantissa"
-        sub=${a.listen.fixed ? `Started with --host ${a.listen.host}: it listens there until it starts without it.`
-          : a.listen.all ? html`Your home network and Tailscale reach it at port <span class="num">${port}</span>, not only ${here("this PC", "your PC")}.`
-          : `Off: only ${here("this PC", "your PC")} opens it. On: your home network and Tailscale too, with the protection below.`}>
+        sub=${a.listen.fixed ? `Fixed by --host ${a.listen.host} at start.`
+          : a.listen.all ? html`Your Wi-Fi and Tailscale reach it on port <span class="num">${port}</span>.`
+          : "Lets your Wi-Fi and Tailscale open it too."}>
         <${Switch} on=${a.listen.all} label="Let your phone reach Mantissa" disabled=${!local || busy || !!a.listen.fixed}
           onChange=${(on) => listen(on)}/><//>
       ${pending ? html`<div class="set-block"><div class="callout callout--warn"><${Icon} name="warning" sm/>
-        <span>${a.listen.want ? "Saved: other devices can reach Mantissa" : `Saved: ${here("this PC", "your PC")} only`} once it starts again. ${a.listen.restarts ? `The model loads again, ${loadTime()}.` : "Start Mantissa again to apply it."}</span>
+        <span>${a.listen.want ? "Other devices can reach it" : `${here("This PC", "Your PC")} only`} after a restart. ${a.listen.restarts ? `Restarting takes ${loadTime()}.` : "Start Mantissa again to apply it."}</span>
         ${a.listen.restarts && local ? html`<button type="button" class="btn btn--primary btn--sm" disabled=${busy} onClick=${() => listen(a.listen.want, true)}>Start again now</button>` : null}</div></div>` : null}<//>
 
     <${Group} cap="Protection" extra=${html`<span class="set-cap-note">${MODE_SAY[a.mode]}${a.mode === "pin" || a.mode === "password" ? (a.secret[a.mode] ? " · set" : " · not set") : ""}</span>`}
-      note=${html`From the internet only a password or the API key work: a PIN or no protection is refused there. Apps on other devices use the API key on <code>/v1/*</code> (<code>Authorization: Bearer</code> or <code>x-api-key</code>); with a PIN or a password and no key, only signed-in browsers use the API. This PC never signs in.`}>
+      note=${html`From the internet, only a password or the API key works.`}>
       <div class="set-block">
         <${Seg} options=${MODES.map((o) => ({...o, title: MODE_SUB[o.id]}))} value=${mode} label="Protection" cls="seg--fill"
           onChange=${(m) => { if (local) { setPick(m === a.mode ? null : m); setSecret(""); } }}/>
@@ -553,61 +550,61 @@ function Phone() {
           </div>` : mode !== a.mode ? html`<div class="phone-secret">
             <button type="button" class=${`btn ${mode === "none" ? "btn--danger" : "btn--primary"} btn--sm`} disabled=${busy} onClick=${() => setMode(mode)}>
               ${mode === "none" ? "Use no protection" : key.set ? "Use the API key" : "Make a key and use it"}</button></div>` : null}
-        ${a.mode === "none" && !pick && a.listen.all ? html`<div class="callout callout--warn"><${Icon} name="warning" sm/><span>No protection: anyone on your network can use Mantissa. Choose a PIN or a password.</span></div>` : null}
+        ${a.mode === "none" && !pick && a.listen.all ? html`<div class="callout callout--warn"><${Icon} name="warning" sm/><span>Anyone on your network can use Mantissa. Choose a PIN or a password.</span></div>` : null}
       </div>
       ${key.set && local ? html`<${Row} icon="key" label="API key" cls="set-row--key"
-          sub=${key.from === "command line" ? "Given with --api-key or MANTISSA_API_KEY: change it there." : "For apps on /v1/*, this PC's too. This browser keeps it."}>
+          sub=${key.from === "command line" ? "Set by --api-key or MANTISSA_API_KEY: change it there." : "For apps, this PC's too. Kept in this browser."}>
           <code class="phone-key num">${keyText}</code>
           <button type="button" class="icon-btn icon-btn--sm" aria-label=${show ? "Hide the key" : "Show the key"} title=${show ? "Hide" : "Show"} onClick=${() => setShow(!show)}><${Icon} name=${show ? "eye-off" : "eye"} sm/></button>
           <button type="button" class="icon-btn icon-btn--sm" aria-label="Copy the API key" title="Copy" onClick=${() => copyText(key.key)}><${Icon} name="copy" sm/></button>
           ${key.from === "command line" ? null : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${busy} onClick=${newKey}>New key</button>`}<//>` : null}
       <${Row} icon="phone" label="Signed-in devices"
-        sub=${a.sessions ? `${fmt(a.sessions)} device${a.sessions === 1 ? " stays" : "s stay"} signed in until the PIN, the password or the key changes.` : "None yet. A device signs in once and stays signed in."}>
+        sub=${a.sessions ? `${fmt(a.sessions)} device${a.sessions === 1 ? "" : "s"}, until the PIN, password or key changes.` : "None yet. Each device signs in once."}>
         <button type="button" class="btn btn--secondary btn--sm" disabled=${busy || !(a.sessions - (a.signed_in ? 1 : 0))} onClick=${signOut}>
           <${Icon} name="logout" sm/>Sign out ${a.signed_in ? "other devices" : "every device"}</button><//><//>
 
     <${Group} cap="Open it on your phone" cls=${cards.length ? "set-group--qr" : ""}
-      note=${cards.length ? "Point the phone's camera at a code and tap the link it shows. The phone must be on the same Wi-Fi, or on Tailscale." : null}>
+      note=${cards.length ? "Scan a code with the phone's camera. It must be on the same Wi-Fi or Tailscale." : null}>
       ${cards.length ? cards.map((c) => html`<${QrCard} key=${c.key} c=${c}/>`) : html`<div class="phone-empty">
         <${Icon} name="phone"/><span><b>No address for your phone yet</b>
-        <span>${a.listen.all ? "This PC shows no home network. Connect it to your Wi-Fi or router, or set up Tailscale below." : "Turn on “Let your phone reach Mantissa” above, or give it an HTTPS address with Tailscale below."}</span></span></div>`}<//>
+        <span>${a.listen.all ? "No home network found. Connect this PC to your Wi-Fi, or set up Tailscale below." : "Turn on the switch above, or set up Tailscale below."}</span></span></div>`}<//>
 
     <${Group} cap="Anywhere, with Tailscale" extra=${html`<span class=${`badge ${ts.running ? "badge--ok" : ts.installed ? "badge--warn" : "badge--muted"}`}><i class="badge__dot"></i>
         ${ts.running ? (ts.name ? ts.name.split(".")[0] : "On") : ts.installed ? "Not connected" : `Not found on ${here("this PC", "your PC")}`}</span>`}
-      note="Tailscale links your devices privately, wherever they are: no port to open on the router, nothing on the public internet.">
+      note="Tailscale connects your devices privately, from anywhere.">
       <div class="set-block">
         <${Steps} items=${[
           html`Install Tailscale on ${here("this PC", "your PC")} and sign in: <${Ext} href=${TS_LINKS.download}>tailscale.com/download</${Ext}>.`,
-          html`Install Tailscale on your phone (App Store or Google Play) and sign in with the <b>same account</b>.`,
-          ts.serve ? html`Scan the Tailscale code above: it opens over HTTPS.`
-            : html`Turn on the switch above and scan the Tailscale code - or better, give Mantissa an HTTPS address:`]}/>
+          html`Install it on your phone and sign in with the <b>same account</b>.`,
+          ts.serve ? html`Scan the Tailscale code above.`
+            : html`Turn on the switch above and scan the code. Better: an HTTPS address.`]}/>
         <div class="phone-https">
           <b>HTTPS with <code>tailscale serve</code></b>
-          <span class="set-row__sub">A real https address: the phone can install Mantissa as an app, and the switch above can stay off (Tailscale brings the phone to ${here("this PC", "your PC")} itself).</span>
+          <span class="set-row__sub">Lets the phone install Mantissa as an app. The switch above can stay off.</span>
           <${Steps} items=${[
             html`In the <${Ext} href=${TS_LINKS.dns}>Tailscale admin console</${Ext}>, under DNS, turn on <b>MagicDNS</b> and <b>HTTPS Certificates</b>.`,
             html`Run this once on ${here("this PC", "your PC")}${winTs ? " (in PowerShell or Terminal)" : ""}:`]}/>
           <div onClick=${onCodeClick} dangerouslySetInnerHTML=${{__html: codeBlock(winTs ? "powershell" : "bash", cmd)}}></div>
           ${ts.serve ? html`<div class=${`callout ${ts.serve.funnel ? "callout--warn" : "callout--ok"}`}><${Icon} name=${ts.serve.funnel ? "warning" : "check"} sm/>
-              <span>${ts.serve.funnel ? html`Funnel is on: <code>${ts.serve.url}</code> is open to the whole internet. Only a password or the API key work there.`
-                : html`Served at <code>${ts.serve.url}</code>: its code is first above.`}</span></div>`
-            : html`<span class="set-row__sub">${ts.running ? "Not served yet: this page shows its code once it is." : "Once Tailscale runs, this page shows the address."} To stop serving: <code>tailscale serve --https=443 off</code></span>`}
+              <span>${ts.serve.funnel ? html`Funnel is on: <code>${ts.serve.url}</code> is open to the internet. Only a password or the API key work there.`
+                : html`Served at <code>${ts.serve.url}</code>.`}</span></div>`
+            : html`<span class="set-row__sub">${ts.running ? "Not served yet." : "The address appears here once Tailscale runs."}</span>`}
         </div>
       </div><//>
 
-    <${Group} cap="Add it to your Home screen" note="It then opens full screen, like an app. On iPhone the Home-screen app signs in once more: it keeps its own sign-in.">
+    <${Group} cap="Add it to your Home screen" note="It opens full screen, like an app.">
       <div class="phone-home">
         <div><b><${Icon} name="phone" sm/>iPhone and iPad</b>
-          <${Steps} items=${[html`Open the address in <b>Safari</b>.`, html`Tap <b>Share</b> (the square with the arrow).`, html`Tap <b>Add to Home Screen</b>, then <b>Add</b>.`]}/></div>
+          <${Steps} items=${[html`Open the address in <b>Safari</b>.`, html`Tap <b>Share</b>.`, html`Tap <b>Add to Home Screen</b>, then <b>Add</b>.`]}/></div>
         <div><b><${Icon} name="phone" sm/>Android</b>
-          <${Steps} items=${[html`Open the address in <b>Chrome</b>.`, html`Tap the <b>⋮</b> menu.`, html`Tap <b>Add to Home screen</b> (<b>Install app</b> over https), then <b>Add</b>.`]}/></div>
+          <${Steps} items=${[html`Open the address in <b>Chrome</b>.`, html`Tap the <b>⋮</b> menu.`, html`Tap <b>Add to Home screen</b>, then <b>Add</b>.`]}/></div>
       </div><//>`;
 }
 
 // ------------------------------------------------------------------ Data
 function Data() {
   return html`<${Group}>
-    <${Row} icon="trash" label="Clear chats and settings" sub="Every chat and folder, these settings and the API key in this browser. The model, its files and the server's own settings are not touched.">
+    <${Row} icon="trash" label="Clear chats and settings" sub="Deletes everything saved in this browser. Models stay.">
       <button type="button" class="btn btn--danger btn--sm" onClick=${clearBrowser}>Clear</button><//><//>`;
 }
 
@@ -617,7 +614,7 @@ function Data() {
 const PRICE_FIELDS = [["input", "Input"], ["cached", "Cached input"], ["output", "Output"]];
 const priceShow = (k, v) => (v == null ? "" : Number.isInteger(Math.round(v * 1e6) / 1e4) ? v.toFixed(2) : String(v));   // ($0.50)
 const priceText = (x) => Object.fromEntries(["input", "cached", "output"].map((k) => [k, priceShow(k, x[k])]));
-const priceNum = (v) => (/^\s*(\d+\.?\d*|\.\d+)\s*$/.test(v) ? Number(v) : NaN);
+const priceNum = (v) => { v = String(v).replace(",", "."); return /^\s*(\d+\.?\d*|\.\d+)\s*$/.test(v) ? Number(v) : NaN; };
 function PriceCard({p, onSaved}) {
   const [d, setD] = useState(priceText(p));
   useEffect(() => setD(priceText(p)), [JSON.stringify(p)]);
@@ -629,7 +626,7 @@ function PriceCard({p, onSaved}) {
   const save = async (price) => {
     try {
       onSaved(await api("api/savings/prices", {method: "POST", body: {model: p.model, price}}));
-      toast("success", "Prices saved", `${modelName(p.model)}: every total is counted again with them.`);
+      toast("success", "Prices saved", "Every total is counted again.");
     } catch (e) { toast("error", "Not saved", e.message, 6000); }
   };
   const id = `price-${p.model.replace(/[^a-z0-9]/gi, "-")}`;
@@ -645,7 +642,7 @@ function PriceCard({p, onSaved}) {
           onKeyDown=${(e) => { if (e.key === "Enter" && dirty && !bad.length) save(Object.fromEntries(keys.map((x) => [x, priceNum(d[x])]))); }}/>
           <span class="price__unit" aria-hidden="true">/ 1M</span></span></label>`)}
     </div>
-    ${none ? html`<p class="price__none"><${Icon} name="info" sm/>No API price yet: give it one to count what it saves.</p>` : null}
+    ${none ? html`<p class="price__none"><${Icon} name="info" sm/>No API price yet. Add one to count savings.</p>` : null}
     ${dirty || (p.custom && def) ? html`<div class="price__foot">
       ${p.custom && def ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => save(null)}>Use the built-in prices</button>` : null}
       ${dirty ? html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => setD(now)}>Cancel</button>
@@ -667,14 +664,14 @@ function Savings() {
   const [r, setR] = useState(null), [err, setErr] = useState("");
   useEffect(() => { api("api/savings").then(setR).catch((e) => setErr(e.message)); }, []);
   const reset = async () => {
-    if (!await confirmDialog("Start over from $0?", "<p>Every model's count of tokens and what they would have cost goes back to zero. The prices stay. This cannot be undone.</p>", "Start over", true)) return;
-    try { setR(await api("api/savings/reset", {method: "POST", body: {}})); toast("success", "Started over", "Mantissa counts from $0 again."); }
+    if (!await confirmDialog("Start over from $0?", "<p>Every count goes back to zero. Prices stay. This can't be undone.</p>", "Start over", true)) return;
+    try { setR(await api("api/savings/reset", {method: "POST", body: {}})); toast("success", "Started over", ""); }
     catch (e) { toast("error", "Not reset", e.message, 6000); }
   };
   const since = r && r.since ? new Date(r.since * 1000).toLocaleDateString([], {month: "short", day: "numeric"}) : "";
   const models = (r && r.models) || [];
   return html`${err ? html`<p class="set-note">${err}</p>` : !r ? html`<p class="set-note">Reading the prices…</p>`
-      : !(r.price_list || []).length ? html`<p class="set-note">Nothing to count: this server runs no model. Mantissa counts the tokens, and what they would have cost, once it runs one.</p>`
+      : !(r.price_list || []).length ? html`<p class="set-note">Nothing to count: no model is running.</p>`
       : html`<section class="set-sec"><div class=${`set-group hero${models.length ? "" : " hero--one"}`}>
           <div class="hero__total"><span class="hero__k">Saved, compared with the API</span><b class="num">${usd(r.usd)}</b>
             <span class="hero__s">${since ? `since ${since}, ` : ""}at each model's API prices</span></div>
@@ -683,9 +680,9 @@ function Savings() {
             <b class=${`num${m.usd == null ? " is-dim" : ""}`}>${m.usd == null ? "no API price" : usd(m.usd)}</b></div>`)}</div>` : null}
         </div></section>
         <section class="set-sec"><div class="set-cap-row"><span class="set-cap">Prices</span>
-          <span class="set-cap-note">Dollars per 1M tokens. A change counts every total again.</span></div>
+          <span class="set-cap-note">Dollars per 1M tokens.</span></div>
           <div class="prices">${r.price_list.map((p) => html`<${PriceCard} key=${p.model} p=${p} onSaved=${setR}/>`)}</div></section>
-        <${Group}><${Row} icon="refresh" label="Start over from $0" sub="Every model's count of tokens goes back to zero. The prices stay.">
+        <${Group}><${Row} icon="refresh" label="Start over from $0" sub="Resets the count. Prices stay.">
           <button type="button" class="btn btn--danger btn--sm" onClick=${reset}>Start over</button><//><//>`}`;
 }
 
@@ -702,8 +699,8 @@ function UpdateCard() {
     const to = w ? w.to : state.to;
     tone = "accent"; icon = "download";
     title = `Updating to v${to}…`;
-    text = w && w.down ? "Mantissa is starting again: it compiles what changed in the engine and loads the model (a few minutes; the terminal shows the progress). This page reloads when it is back."
-                       : "Mantissa finishes the answer it is writing, then downloads the update.";
+    text = w && w.down ? "Restarting, a few minutes. This page reloads when it's back."
+                       : "Starts after the current answer.";
   } else if (state && state.state === "failed") {
     tone = "danger"; icon = "error";
     title = "The update did not happen";
@@ -713,7 +710,7 @@ function UpdateCard() {
     tone = "accent"; icon = "download";
     title = `Mantissa v${latest.version} is out`;
     text = latest.summary || "";
-    if (!u.can_update) how = `Update by hand: ${u.by_hand}. This page can't, because ${u.blocker}.`;
+    if (!u.can_update) how = `Update by hand: ${u.by_hand}. Not from here: ${u.blocker}.`;
     acts = html`${notes}${u.can_update ? html`<button type="button" class="btn btn--primary btn--sm" onClick=${startUpdate}>Update to v${latest.version}</button>` : null}`;
   } else if (u.error) {
     icon = "warning";
@@ -722,12 +719,12 @@ function UpdateCard() {
     acts = again("Try again");
   } else if (u.none_published) {
     title = `Mantissa v${u.current || "?"} is running`;
-    text = `${u.none_published} has no release published on GitHub yet, so there is nothing newer to get. Checked${when ? ` at ${when}` : ""}.`;
+    text = `No release of ${u.none_published} on GitHub yet.`;
     acts = again("Check again");
   } else if (u.latest) {
     tone = "ok"; icon = "check";
     title = "Up to date";
-    text = `v${u.current} is the latest release. Checked on GitHub${when ? ` at ${when}` : ""}.`;
+    text = `v${u.current} is the latest.${when ? ` Checked at ${when}.` : ""}`;
     acts = again("Check again");
   } else {
     title = "Checking for updates…";
@@ -750,7 +747,7 @@ function facts() {
   const m = S.metrics || {}, eng = m.engine || {}, hw = m.hardware || {}, st = m.hardware_static || {}, storage = m.storage;
   const ver = eng.mantissa_version || S.health.version;
   const kvPerTok = eng.kv_gb && eng.kv_ctx ? (eng.kv_gb * 1073741824) / eng.kv_ctx : null;
-  const k = {int8: "8-bit (INT8)", k8v4: "8-bit keys, 4-bit values", q4_0: "4-bit", fp16: "16-bit", bf16: "16-bit",
+  const k = {int8: "8-bit (INT8)", k8v4: "8-bit keys, 4-bit values", q4_0: "4-bit", nvfp4: "4-bit (NVFP4)", fp16: "16-bit", bf16: "16-bit",
              fp8: "8-bit (FP8)"}[eng.kv] || eng.kv;
   const win = +eng.kv_resident > 0 && +eng.kv_resident < (eng.max_context || Infinity) ? +eng.kv_resident : 0;
   const kv = k ? `${k}${win ? `, ${fmt(win)} positions in VRAM, the rest in pinned RAM` : ", all in VRAM"}` +
@@ -770,8 +767,7 @@ function facts() {
     ["Experts", eng.experts ? `${fmt(eng.experts)} routed; room for ${fmt(eng.expert_slots || 0)} in VRAM` +
                  `${eng.ram_slots ? ` and ${fmt(eng.ram_slots)} in RAM` : ""}` +
                  `${+eng.expert_slots + (+eng.ram_slots || 0) >= +eng.experts ? "" : ", the rest read from the SSD"}` : null],
-    ["Speculation", eng.mtp == null ? null : +eng.mtp ? "MTP: the model's draft block proposes the next token, the full model checks it"
-                  : "off (one GPU, or no draft block in this model file)"],
+    ["Speculation", speculationText(eng)],
     ["Images", eng.images != null ? (eng.images ? "On" : "Off") : (S.health.images ? "On" : "Off")],
     ["GPU", st.gpu_name ? `${gpuNames(st.gpu_name, gpus.length)}${hw.gpu_mem_total ? ` · ${gb(hw.gpu_mem_total, 0)} GB` : ""}` : "not readable (NVML)"],
     ["PCIe", pcie],
@@ -787,16 +783,13 @@ function ThisPC() {
   if (!a || !a.window || !(a.setup || a.folder)) return null;
   const setup = async () => {
     const ok = await confirmDialog("Set Mantissa up again?",
-      "<p>The model closes and the setup opens in this window, as the first time:</p><ul>" +
-      "<li>it checks this PC again: the GPU, its driver, the RAM and the disk;</li>" +
-      "<li>you choose the model and its context again (a model already on this PC is used; nothing downloads without asking);</li>" +
-      "<li>then the model you chose starts.</li></ul>" + (S.busy ? "<p>The answer being written stops.</p>" : ""), "Set up again");
+      "<p>The model closes and the first-start setup opens here. Nothing downloads without asking.</p>" + (S.busy ? "<p>The current answer stops.</p>" : ""), "Set up again");
     if (!ok) return;
     try { await api("api/app/setup", {method: "POST", body: {}}); }
     catch (e) { toast("error", "The setup did not start", e.message, 6000); return; }
     S.hint = "The setup is starting…";
     emit();
-    toast("info", "Setting Mantissa up again", "The model closes; the setup opens here in a few seconds.", 10000);
+    toast("info", "Setting Mantissa up again", "It opens here in a few seconds.", 10000);
   };
   const folder = async () => {
     try { await api("api/app/folder", {method: "POST", body: {}}); }
@@ -804,7 +797,7 @@ function ThisPC() {
   };
   return html`<${Group} cap="This PC">
     ${a.setup ? html`<${Row} icon="refresh" label="Set up again" cls="set-row--wrap"
-      sub="Check this PC again, choose another model or context: the setup of the first start, in this window.">
+      sub="Run the first-start setup again.">
       <button type="button" class="btn btn--secondary btn--sm" onClick=${setup}>Set up again</button><//>` : null}
     ${a.folder ? html`<${Row} icon="folder" label="Mantissa's folder" cls="set-row--wrap" sub=${a.path}>
       <button type="button" class="btn btn--secondary btn--sm" onClick=${folder}>Open folder</button><//>` : null}<//>`;
@@ -812,7 +805,7 @@ function ThisPC() {
 function About() {
   const [log, setLog] = useState(null);
   const copy = async () => {
-    try { await copyText(await fetchReport(), true); toast("success", "Report copied", "Paste it into a GitHub issue - read it first."); }
+    try { await copyText(await fetchReport(), true); toast("success", "Report copied", "Read it, then paste it into a GitHub issue."); }
     catch (e) { toast("error", "No report", e.message, 5000); }
   };
   const show = async () => {
@@ -824,7 +817,7 @@ function About() {
     <${Group} cap="This server"><dl class="facts">${facts().map(([k, v]) => html`<div class="facts__row"><dt>${k}</dt><dd>${v}</dd></div>`)}</dl><//>
     <${Group}>
     <${Row} icon="report" label="Troubleshooting" cls="set-row--wrap"
-      sub=${`A report for a GitHub issue: the versions, ${here("this PC", "your PC")}, the engine's settings and the telling lines of its log, never the API key. Read it before you share it.`}>
+      sub="Versions, hardware and log lines for a GitHub issue. Never the API key.">
       <button type="button" class="btn btn--secondary btn--sm" onClick=${show}>${log != null ? "Hide" : "Show engine log"}</button>
       <button type="button" class="btn btn--primary btn--sm" onClick=${copy}><${Icon} name="report" sm/>Copy report</button><//>
     ${log != null ? html`<pre class="report">${log}</pre>` : null}<//>`;

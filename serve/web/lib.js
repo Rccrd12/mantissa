@@ -20,6 +20,12 @@ export async function inlineSprite(url = "web/sprite.svg") {
 export const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 export const fmt = (n, d = 0) => (n == null || Number.isNaN(n) ? "–"
   : Number(n).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d}));
+// a decimal number as it is typed: a comma is its point (an Italian or German keyboard's decimal key), anything else
+// but the digits and one point is dropped - "1,1" is 1.1, not 11
+export const decimalText = (v) => {
+  const t = String(v).replace(/,/g, ".").replace(/[^\d.]/g, ""), i = t.indexOf(".");
+  return i < 0 ? t : t.slice(0, i + 1) + t.slice(i + 1).replace(/\./g, "");
+};
 export const kfmt = (n) => (n == null ? "–" : n >= 1000 ? `${fmt(n / 1000, n >= 10000 ? 0 : 1)}k` : fmt(n));
 // a context size: 32768 -> "32K", 1048576 -> "1M" (powers of two), else like kfmt
 export const ctxfmt = (n) => (n && n % 1048576 === 0 ? `${fmt(n / 1048576)}M` : n && n % 1024 === 0 ? `${fmt(n / 1024)}K` : kfmt(n));
@@ -134,7 +140,7 @@ export async function api(path, {method = "GET", body, signal} = {}) {
     await signInAgain(r);
     let msg = `HTTP ${r.status}`;
     try { const e = (await r.json()).error; msg = (e && e.message) || (typeof e === "string" && e) || msg; } catch (e) { /* not json */ }
-    if (r.status === 401) msg = "This server needs its API key: add it in Settings › Connect your tools.";
+    if (r.status === 401) msg = "This server needs an API key. Add it in Settings › Connect your tools.";
     const err = new Error(msg);
     err.status = r.status;
     throw err;

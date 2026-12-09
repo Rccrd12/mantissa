@@ -149,6 +149,17 @@ class Documents(unittest.TestCase):
         self.assertIn("Heading\nHello  world\tx", r["text"])
         self.assertIn("## T1\na\tb\tb", r["text"])
 
+    def test_opendocument_space_runs_are_capped(self):
+        # text:c is the count of a run of spaces: a file's huge (or not numeric) count must not ask for gigabytes of
+        # them, nor fail the read
+        doc = _zip({"mimetype": "application/vnd.oasis.opendocument.text",
+                    "content.xml": f'<office:document-content {ODF_NS}><office:body><office:text>'
+                                   '<text:p>a<text:s text:c="999999999999"/>b<text:s text:c="x"/>c</text:p>'
+                                   '</office:text></office:body></office:document-content>'},
+                   stored_first="mimetype")
+        r = ex("big.odt", doc)
+        self.assertEqual(r["text"], "a" + " " * 64 + "b c")
+
     def test_epub_in_spine_order(self):
         r = ex("book.epub", epub())
         self.assertEqual(r["format"], "EPUB book")

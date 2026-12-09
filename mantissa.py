@@ -74,7 +74,12 @@ PY_PACKAGES = list(S.PY_PACKAGES)                  # (pillow: pictures in format
 HF = "https://huggingface.co/{repo}/resolve/{revision}/{path}"
 
 
-QWEN_PACK_TOOLS = ("tools/iq_pack.py", "tools/strata_tokenizer.py", "tools/mtp_from_gguf.py")
+QWEN_PACK_TOOLS = ("tools/iq_pack.py", "tools/strata_tokenizer.py")
+QWEN_MTP_TOOLS = ("tools/mtp_from_gguf.py",)       # (the drafter's own: <pack>/mtp/source.json, Q.MTP_SOURCE)
+# Until 2.0.0 a pack recorded one fingerprint of the pack's tools and the drafter's together.  A 2.0.0 pack's stands
+# for the pack's own while those are still 2.0.0's (the same files and llama.cpp commit): the MTP layer of 2.0.1 then
+# builds the drafter again, not the whole pack (pack_tools_match)
+QWEN_PACK_TOOLS_200 = ("0f62914902281648", "39fcb7a02b757d74")   # (both tools then, the pack's alone then)
 # KV format: INT8 with an FP16 scale a 64 values (--kv int8: the model card's own llama.cpp line runs q8_0 K / V; the
 # attention's time the same as FP16's, half its VRAM left to experts)
 QWEN_KV = "int8"
@@ -98,7 +103,8 @@ QWEN4_DEFAULT_CONTEXT = 65536
 QWEN4_KV_BYTES = 10 * (2 * 2 * 256 + 2 * 2 * 256 // 64 * 2 + 128)
 QWEN4_KV_VRAM = 0.03                               # (the share of the VRAM the resident KV cells may take)
 # KV bytes a context token in 4 bits (--kv q4_0: K and V rotated, a Q4_0 block of 18 bytes a 32 values; the indexer's
-# keys as before)
+# keys as before). --kv nvfp4 takes the same: an E4M3 scale byte a 16 values instead of an FP16 scale a 32
+QWEN4_KV_4BIT = ("q4_0", "nvfp4")
 QWEN4_KV_Q4_BYTES = 10 * (2 * 2 * 256 // 32 * 18 + 128)
 # (the share of the VRAM a 4-bit KV cache all in VRAM may take: 128K on 8 GB.  Measured there at 120K against INT8
 # streamed: decode the same (52.5/49.4 vs 52.0/49.4 tok/s), prompts 9-13% slower (fewer expert slots), the RAM left
@@ -147,7 +153,12 @@ QWEN4_TIERS = (   # (up to this many GiB of VRAM, the default context, --vram-re
 # temperature 1.0; on a short chat in prose (UD-Q4_K_S) about the same as the MTP drafter.  The windows go up to QWEN4_DFLASH2_SPEC tokens (its block; the engine cuts each one by cost).
 QWEN4_DFLASH2_DIR = "Qwen4-35B-A3B-Dflash2"
 QWEN4_DFLASH2_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_35b_dflash2.json"
-QWEN4_DFLASH2_SPEC = 8
+QWEN4_DFLASH2_SPEC = Q.QWEN4_DFLASH2_SPEC
+# Qwen's updated MTP layer (2026-12-07; tools/qwen/download_qwen4_mtp.json says what changed): one 2.0 GB file, the same
+# for every quant, in one folder of the models folder; the MTP drafter is built from it instead of from the layer in
+# the quant's shard 1, and drafts in windows of Q.QWEN4_MTP_SPEC (2 drafts) instead of 2
+QWEN4_MTP_DIR = "Qwen4-35B-A3B-MTP"
+QWEN4_MTP_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_mtp.json"
 # The GGUFs listed (each with its own manifest, folder and served name), by --qwen-quant key, smallest first
 # (mantissa_quants.QWEN4_QUANTS): ISTA-DASLab's GSQ-RCO IQ3_XXS, then unsloth's UD-Q4_K_S (QWEN4, the setup's own
 # before the others) and its other Q3 and Q4 quants, each in tools/qwen/download_qwen4_35b_<key>.json
@@ -177,6 +188,85 @@ INKLING_BIG_VRAM_GB = 22                           # (a card that holds every ex
 # rows only as far as the chat reaches (IK2_KV_GROW, Windows' default), and stops when a chat needs more than the GPU has
 INKLING_FITS, INKLING_FITS_BIG = 131072, 344064
 INKLING_CONFIG = "mantissa-inkling-2-mini"
+# the GGUFs the setup lists: quant -> (its file, its size in GB, what the menu says of it) - the one mantissa-ik2 was run
+# on; any other of unsloth's (--inkling-quant, --model inkling-2-mini-<quant>, "Another file ...") is read from Hugging
+# Face, its header checked first (hf_another), and kept in INKLING_FOUND with its download form
+INKLING_QUANT = "UD-Q4_K_XL"                       # (the default: --inkling-quant, the installer record's quant)
+# (all three run end to end on an RTX 5060 8 GB, 63 GB of RAM: setup, --bench, a chat - decode tok/s)
+INKLING_QUANTS = {
+    "UD-IQ1_S": ("Inkling-2-Mini-UD-IQ1_S.gguf", 7.76,
+                 "the smallest, for a PC short of RAM: its answers clearly worse (14 tok/s on an RTX 5060 8 GB)"),
+    "UD-IQ1_M": ("Inkling-2-Mini-UD-IQ1_M.gguf", 8.02,
+                 "very small, its answers clearly worse (14 tok/s on an RTX 5060 8 GB)"),
+    "UD-IQ2_XXS": ("Inkling-2-Mini-UD-IQ2_XXS.gguf", 8.49, "very small, its answers worse (15 tok/s on an RTX 5060 8 GB)"),
+    "UD-Q2_K_XL": ("Inkling-2-Mini-UD-Q2_K_XL.gguf", 9.14, "small, its answers worse (14 tok/s on an RTX 5060 8 GB)"),
+    "UD-IQ3_XXS": ("Inkling-2-Mini-UD-IQ3_XXS.gguf", 11.66,
+                   "fast on an 8 GB card (21 tok/s on an RTX 5060), its answers a little worse"),
+    "UD-Q3_K_XL": ("Inkling-2-Mini-UD-Q3_K_XL.gguf", 13.63,
+                   "the fastest on an 8 GB card (21 tok/s on an RTX 5060), its answers a little worse"),
+    "UD-IQ4_XS": ("Inkling-2-Mini-UD-IQ4_XS.gguf", 15.73,
+                  "a little smaller than UD-Q4_K_XL, its answers a little worse (13 tok/s on an RTX 5060 8 GB)"),
+    "UD-Q4_K_M": ("Inkling-2-Mini-UD-Q4_K_M.gguf", 16.61, "a little smaller than UD-Q4_K_XL (19 tok/s on an RTX 5060 "
+                                                          "8 GB)"),
+    INKLING_QUANT: (INKLING_FILE, INKLING_GB, "the file Mantissa runs Inkling 2 Mini from: its experts NVFP4, "
+                                              "IQ3_XXS / IQ4_XS and Q5_K / Q6_K"),
+}
+INKLING_FOUND: dict = {}
+_inkling_forms: dict = {}
+# Gemma 4 26B-A4B (Google's mixture of experts, 4B active), set up the same way when its engine is there
+# (build/mantissa-gemma4: src/gemma4/gemma4_main.cu): unsloth's UD-Q4_K_XL GGUF used in place, its tokenizer written
+# from it with Google's chat template (tools/gemma4/chat_template.jinja), text only.  Its experts the VRAM does not
+# hold are computed by the CPU from RAM (the engine's CPU lane).  Trained for 256K of context.
+GEMMA4_EXE = BUILD / ("mantissa-gemma4.exe" if WIN else "mantissa-gemma4")
+GEMMA4_REPO = "unsloth/gemma-4-26B-A4B-it-GGUF"
+GEMMA4_DIR = "gemma-4-26B-A4B-it"
+# the GGUFs the setup offers, smallest first: quant -> (its file, its size in GB, what the menu says of it).  Only files
+# mantissa-gemma4 was run on are listed: on an RTX 5060 8 GB (eb417d2; -log p of a test text, llama.cpp's on UD-Q4_K_XL
+# 0.0731; tokens/s on one prompt, a shared machine) - UD-IQ3_XXS 0.207, 36 tok/s; UD-IQ4_XS 0.110, 28; UD-Q4_K_XL
+# 0.0740, 22-33; UD-Q5_K_XL 0.0737, 16.8 (no better than Q4_K_XL there, slower: its experts fill less of the VRAM)
+GEMMA4_QUANTS = {
+    "UD-IQ2_M": ("gemma-4-26B-A4B-it-UD-IQ2_M.gguf", 10.01,
+                 "the smallest and fastest (84 tok/s on an RTX 5060 8 GB), its answers clearly worse - for a PC short "
+                 "of RAM"),
+    "UD-Q2_K_XL": ("gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf", 10.55,
+                   "very small and fast (69 tok/s on an RTX 5060 8 GB), its answers clearly worse"),
+    "UD-IQ3_XXS": ("gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf", 11.42,
+                   "small and fast (41 tok/s on an RTX 5060 8 GB), its answers worse"),
+    "UD-Q3_K_XL": ("gemma-4-26B-A4B-it-UD-Q3_K_XL.gguf", 12.91,
+                   "fast (32 tok/s on an RTX 5060 8 GB), its answers a little worse"),
+    "UD-IQ4_XS": ("gemma-4-26B-A4B-it-UD-IQ4_XS.gguf", 13.60, "faster, its answers a little worse"),
+    "UD-IQ4_NL": ("gemma-4-26B-A4B-it-UD-IQ4_NL.gguf", 13.61,
+                  "as UD-IQ4_XS, a little slower (29 tok/s on an RTX 5060 8 GB)"),
+    "MXFP4_MOE": ("gemma-4-26B-A4B-it-MXFP4_MOE.gguf", 16.55,
+                  "MXFP4 experts, computed on the GPU only (no CPU lane): 18 tok/s on an RTX 5060 8 GB"),
+    "UD-Q4_K_M": ("gemma-4-26B-A4B-it-UD-Q4_K_M.gguf", 16.95,
+                  "a little smaller than UD-Q4_K_XL, slower on an 8 GB card (20 tok/s on an RTX 5060)"),
+    "UD-Q4_K_XL": ("gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf", 17.01, "the best balance of speed and quality"),
+    "UD-Q5_K_XL": ("gemma-4-26B-A4B-it-UD-Q5_K_XL.gguf", 21.22,
+                   "as good as UD-Q4_K_XL, slower on a card under 12 GB; for a GPU of 12 GB or more"),
+    "UD-Q6_K": ("gemma-4-26B-A4B-it-UD-Q6_K.gguf", 23.17,
+                "the closest to the full model and the slowest (10 tok/s on an 8 GB card): for a GPU of 16 GB or more"),
+}
+GEMMA4_QUANT = "UD-Q4_K_XL"                        # (the default: --gemma4-quant, the installer record's quant)
+GEMMA4_FILE = GEMMA4_QUANTS[GEMMA4_QUANT][0]
+GEMMA4_SHOWN = "Gemma 4 26B-A4B"
+GEMMA4_MODEL_NAME = "gemma-4-26b-a4b"
+GEMMA4_IDS = ("gemma-4-26b-a4b", "gemma-4-26b", "gemma-4", "gemma4", "gemma")      # (--model)
+GEMMA4_GB = GEMMA4_QUANTS[GEMMA4_QUANT][1]
+GEMMA4_MMPROJ, GEMMA4_MMPROJ_GB = "mmproj-F16.gguf", 1.19   # (its vision tower: gemma4_vision_step)
+GEMMA4_MTP, GEMMA4_MTP_GB = "mtp-gemma-4-26B-A4B-it.gguf", 0.46   # (its MTP drafter, unsloth's Q8_0: on unless
+                                                               # --drafting off; +7.5-10.6% tok/s on an RTX 5060)
+GEMMA4_IMAGE_TOKENS = 280                          # (Gemma 4's own image budget: a picture's tokens at most)
+GEMMA4_VISION_CHUNK = 512                          # (--chunk with pictures: one of them in one prompt pass)
+GEMMA4_MIN_CC = 75                                 # (the same kernels as the Qwen path: from the RTX 20 series on)
+GEMMA4_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]
+GEMMA4_DEFAULT_CONTEXT = 32768
+GEMMA4_CONFIG = "mantissa-gemma-4-26b-a4b"
+# its context's VRAM: the 5 full-attention layers keep K and V in F16 for every position (20,480 bytes a token), the 25
+# sliding ones a fixed ring and the activations (~0.31 GiB, with its 256-token passes) - taken from the experts' cache,
+# which has the VRAM that is left (8 GB at 32K: ~140 of ~860 slots, ~15% more experts computed by the CPU)
+GEMMA4_KV_BYTES, GEMMA4_RING_GIB = 20480, 0.31
+GEMMA4_KEPT_FLAGS = ("--cache-gb", "--chunk", "--cpu-threads")   # (set on the Models page: a setup again keeps them)
 INKLING_STEPS = {1: "This PC", 2: "Choices", 4: "Download", 5: "Download", 6: "Preparing", 8: "Preparing"}
 QWEN_STEPS_NO_9 = {1: "This PC", 2: "Choices", 3: "Download", 4: "Download", 5: "Download", 6: "Preparing",
                    7: "Preparing", 8: "Preparing"}   # (the window's steps when the speed test is left out)
@@ -190,22 +280,27 @@ QWEN4_RAM_HEADROOM_GIB = 13.0
 QWEN4_ENGINE_VRAM_GIB = 3.3
 QWEN4_REF_VRAM_GIB = 8.0
 QWEN4_REF_CACHE_GIB = QWEN4_REF_VRAM_GIB - QWEN4_ENGINE_VRAM_GIB - 1200 / 1024
-# (the quant recommended on a card under QWEN4_SMALL_VRAM_GIB with less RAM than QWEN4_IQ4_RAM_GIB:
-#  recommended_qwen_quant)
+# (the quant recommended on a card under QWEN4_SMALL_VRAM_GIB, whatever the RAM: recommended_qwen_quant)
 QWEN4_SMALL = Q.QWEN4_GSQ
 QWEN4_SMALL_VRAM_GIB = 10.0
 # from 32 GB of RAM (Windows reads a 32 GB PC as 31-32 GiB, less with graphics sharing it), unsloth's UD-IQ4_XS is the
-# least recommended, on any card: measured on the 8 GB laptop (RTX 5070 Laptop, 32 GB) as fast as GSQ-RCO IQ3_XXS with
-# DFlash 2 and better answers, for 5 GB more to download and about 5 GB more RAM (16 GB against 11)
+# least recommended on a card from QWEN4_SMALL_VRAM_GIB.  Under it GSQ-RCO IQ3_XXS even with 32 GB: on the 8 GB laptop
+# (RTX 5070 Laptop, 32 GB) UD-IQ4_XS's 16.25 GiB of experts left 0.5 GB of RAM free with the app open, Windows paged
+# about 10 GB of the engine out, the CPU's expert rows fell to 8-37 GB/s and the decode to ~50 tok/s, while IQ3_XXS
+# decodes about 7% faster on structured output with about 4 GB more RAM free
 QWEN4_IQ4 = "qwen4-35b-iq4_xs"
 QWEN4_IQ4_RAM_GIB = 29.0
 QWEN_SHOWN = Q.SHOWN["qwen"]
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 
+ENGINE_TARGETS = ("mantissa", "mantissa-ik2", "mantissa-gemma4")   # (CMakeLists.txt: Qwen's, Inkling's, Gemma 4's)
+
+
 def exe_for_target(target: str) -> Path:
-    """The engine binary for a build target name ("mantissa")."""
-    return EXE
+    """The engine binary for a build target name ("mantissa", "mantissa-ik2", "mantissa-gemma4")."""
+    return {"mantissa": EXE, "mantissa-ik2": IK2_EXE, "mantissa-gemma4": GEMMA4_EXE}.get(
+        target, BUILD / (target + (".exe" if WIN else "")))
 
 
 PACK_FILES = ("index.txt", "native_experts.txt", "dense.bin", "tokenizer/vocab.json", "tokenizer/merges.txt",
@@ -876,6 +971,43 @@ def vs_env(env=None) -> dict:
     return env
 
 
+def msvc_tools_dir(vcvars) -> str:
+    """The MSVC toolset folder vcvars64.bat sets up (<Visual Studio>/VC/Tools/MSVC/<its default version>), or the Visual
+    Studio folder when the default version cannot be read; with / and in lower case, to compare paths."""
+    vcvars = Path(vcvars)
+    vs = vcvars.parents[3] if len(vcvars.parents) > 3 else vcvars.parent
+    try:
+        ver = (vcvars.parent / "Microsoft.VCToolsVersion.default.txt").read_text(encoding="utf-8-sig").strip()
+    except OSError:
+        ver = ""
+    tools = vs / "VC" / "Tools" / "MSVC" / ver if ver else vs
+    return str(tools).replace("\\", "/").rstrip("/").lower()
+
+
+def forget_other_msvc(build_dir: Path, vcvars) -> bool:
+    """Clear build_dir's CMake cache when it was configured with another Visual Studio's (or another MSVC version's)
+    cl.exe than vcvars sets up now: the cache keeps the compiler it found first, so after a second Visual Studio was
+    installed the headers and libraries came from one toolset and cl.exe / link.exe from the other, and the link
+    failed with LNK1120 (__std_rotate, __std_min_element_*: Maya #1367).  True when it was cleared."""
+    cache = build_dir / "CMakeCache.txt"
+    try:
+        text = cache.read_text(errors="replace")
+    except OSError:
+        return False
+    m = re.search(r"^CMAKE_CXX_COMPILER:[A-Z]+=(.*)$", text, re.M)
+    cached = m.group(1).strip().replace("\\", "/").lower() if m else ""
+    if not cached.endswith("/cl.exe"):              # (none recorded yet, or not MSVC's: nothing to compare)
+        return False
+    want = msvc_tools_dir(vcvars)
+    if cached.startswith(want + "/"):
+        return False
+    say(f"  {build_dir.name}/ was configured with another Visual Studio's compiler ({m.group(1).strip()}); its CMake "
+        "cache is cleared so this build uses the one found now")
+    cache.unlink(missing_ok=True)
+    shutil.rmtree(build_dir / "CMakeFiles", ignore_errors=True)
+    return True
+
+
 def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None) -> str | None:
     """CMake's configure, then its build (once more when that stops: it continues where it stopped).  None when both
     worked, else what stopped.  On Windows both run in a .bat that first calls Visual Studio's vcvars64.bat - the
@@ -892,6 +1024,8 @@ def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None) -> str 
     vcvars = vcvars or S.find_vcvars(nvcc=nvcc)
     if vcvars is None:
         return "looking for Visual Studio's C++ compiler (the Build Tools with 'Desktop development with C++')"
+    if "-B" in conf[:-1]:
+        forget_other_msvc(Path(conf[conf.index("-B") + 1]), vcvars)
     bat = ROOT / bat_name
     bat.write_text(f'@echo off\r\ncall "{vcvars}" >nul\r\n{cmdline(conf)} || exit /b 3\r\n{cmdline(build)} && exit /b 0'
                    '\r\necho   (the build stopped - trying it once more: it continues where it stopped)\r\n'
@@ -960,9 +1094,12 @@ def toolchain_for(archs, nvcc_given: str | None, hc_given: str | None) -> tuple:
 def build_step(a, pc, llama: Path, target: str = "mantissa") -> dict:
     step(4, "the engine")
     pre = prebuilt()
-    if pre and target == "mantissa":                   # (Mantissa for Windows: check_pc saw it runs on these GPUs)
+    if pre:                                            # (Mantissa for Windows: check_pc saw it runs on these GPUs)
+        exe = exe_for_target(target)
+        if not exe.exists():
+            fail(f"this Mantissa came without the engine {exe.name}", "install Mantissa again")
         ok("engine: ready for this GPU, nothing to compile" if in_window() else
-           f"engine: prebuilt for " + ", ".join(f"sm_{x}" for x in pre.get("archs") or []) + f": {EXE}")
+           f"engine: prebuilt for " + ", ".join(f"sm_{x}" for x in pre.get("archs") or []) + f": {exe}")
         return pre
     src = S.source_hash(S.ENGINE_SOURCES)              # src/, include/, third_party/ggml, CMakeLists.txt
     meta = read_json(STAMP)
@@ -978,14 +1115,25 @@ def build_step(a, pc, llama: Path, target: str = "mantissa") -> dict:
     return compile_engine(pc["archs"], [g["index"] for g in pc["gpus"]], pc["nvcc"], hc, llama, src, target=target)
 
 
+def engine_step(a, pc: dict, target: str, g: dict) -> Path:
+    """Inkling's and Gemma 4's step 4: their engine - the one Mantissa for Windows came with (prebuilt), else compiled
+    here as Qwen's is (step 3's llama.cpp source and Python packages first, then build_step's CMake target, kept in
+    build/MANTISSA-BUILD.json's "targets").  Returns llama.cpp's source (the vision encoder's build needs it)."""
+    llama = ROOT / "third_party" / "llama.cpp" if prebuilt() else tools_step(a)
+    build_step(a, pc, llama, target)
+    ok(f"engine: {exe_for_target(target).name}, for {g['name']}")
+    return llama
+
+
 def refresh_engine(cfg: dict) -> None:
     """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed."""
     meta = read_json(STAMP)
     exe = Path(cfg["exe"]).resolve()
-    if not meta or exe != EXE.resolve() or meta.get("prebuilt"):   # (prebuilt: a new release installs a new one)
+    target = next((t for t in ENGINE_TARGETS if exe_for_target(t).resolve() == exe), None)
+    if not meta or target is None or meta.get("prebuilt"):   # (prebuilt: a new release installs a new one)
         return
     src = S.source_hash(S.ENGINE_SOURCES)
-    if meta.get("src") == src and "mantissa" in (meta.get("targets") or ["mantissa"]):
+    if meta.get("src") == src and target in (meta.get("targets") or ["mantissa"]):
         return
     say("  The engine's source changed since it was compiled (an update): compiling what changed ...")
     nvcc, llama = meta.get("nvcc"), Path(meta.get("llama") or ROOT / "third_party" / "llama.cpp")
@@ -996,7 +1144,7 @@ def refresh_engine(cfg: dict) -> None:
              "not started",
              f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
     gpu_ids = meta.get("gpu_ids") or (cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [0])
-    compile_engine(meta["archs"], gpu_ids, nvcc, meta.get("host_compiler"), llama, src, soft=True, target="mantissa")
+    compile_engine(meta["archs"], gpu_ids, nvcc, meta.get("host_compiler"), llama, src, soft=True, target=target)
 
 
 # ------------------------------------------------------------------------------------------------ 5. the model
@@ -1069,13 +1217,11 @@ def bytes_bar(shown: str, size: int):
 
 
 def drive_search():
-    """looking(folders, where) for MI.search: the folders read so far, with the share of the longest the search may
-    take (MI.SCAN_BUDGET: it ends sooner once it finds the files) as its bar."""
-    t0 = time.monotonic()
-
-    def looking(folders: int, where: Path) -> None:
-        S.progress(f"looking on the drives: {folders:,} folders, {MI.SCAN_BUDGET / 60:.0f} min at most "
-                   f"({str(where)[:60]})", min(0.99, (time.monotonic() - t0) / MI.SCAN_BUDGET))
+    """looking(folders, where, done) for MI.search: the folders read so far, and as its bar the share of the drives'
+    folders read (MI.scan's `done`: 1 once every folder was read; never behind the share of the longest the search may
+    take, MI.SCAN_BUDGET)."""
+    def looking(folders: int, where: Path, done: float) -> None:
+        S.progress(f"looking on the drives: {folders:,} folders ({str(where)[:60]})", done)
     return looking
 
 
@@ -1585,6 +1731,33 @@ def write_run_script(cfg_path: Path, port: int) -> Path:
     return script
 
 
+# The server's own settings in a config, set from the dashboard or by hand: a setup again keeps them from the config
+# before (Project Maya #1089: a setup again lost the port the page had moved to, the model management, the idle
+# unload, the loop guard, the output limit fitted to the context and the thinking budget) - a --port / --host /
+# --api-key given to this setup wins.
+SERVER_KEYS = ("host", "port", "api_key", "cors_origins", "mcp_servers", "model_management", "idle_unload_s",
+               "loop_guard", "fit_max_tokens")
+
+
+def keep_server_settings(cfg: dict, old: dict, a) -> list:
+    """SERVER_KEYS of the config before into `cfg`, and the thinking budget the dashboard's field set (with its mark in
+    `installer`, which a setup writes anew); a --port / --host / --api-key given now wins.  The keys kept."""
+    given = {"port": getattr(a, "port", None), "host": getattr(a, "host", None),
+             "api_key": getattr(a, "api_key", None)}
+    kept = []
+    for k in SERVER_KEYS:
+        if (old or {}).get(k) is None or given.get(k):
+            continue
+        if cfg.get(k) != old[k]:
+            kept.append(k)
+        cfg[k] = old[k]
+    if (old.get("installer") or {}).get("thinking_budget_set") and old.get("thinking_budget") is not None:
+        cfg["thinking_budget"] = old["thinking_budget"]
+        cfg.setdefault("installer", {})["thinking_budget_set"] = True
+        kept.append("thinking_budget")
+    return kept
+
+
 def keep_args(old: list, new: list, flags: tuple) -> list:
     """The engine arguments `flags` as the old config had them (edited by hand, or written by an earlier setup):
     their values replace the new ones, or are added.  `new` is changed in place; what was kept is returned."""
@@ -1635,6 +1808,7 @@ def drafting_choice(a, drafter: str, minutes: str) -> str:
 
 
 DFLASH2_FLAGS = ("--dflash2", "--dflash2-vocab", "--dflash2-t", "--dflash2-weights")   # (serve/models.py's)
+DRAFT_SWITCH = "--draft-switch"                    # Drafting Auto: the MTP and DFlash 2 take turns (serve/models.py's)
 DFLASH2_MARGIN = 0.05                              # the MTP drafter replaces DFlash 2 only when this much faster
 
 
@@ -1649,13 +1823,17 @@ def dflash2_flags(args: list) -> list:
 
 
 def without_dflash2(args: list) -> list:
-    """args (in place) drafting with the MTP drafter instead of DFlash 2: none of its flags, windows of 2 (--spec 2)."""
+    """args (in place) drafting with the MTP drafter instead of DFlash 2: none of its flags, the MTP drafter's windows
+    (--spec: Q.qwen4_mtp_spec - 3 from Qwen's updated MTP layer, 2 from the one before)."""
     if "--dflash2" in args[:-1] and "--spec" in args[:-1]:
-        args[args.index("--spec") + 1] = "2"
+        mtp = args[args.index("--mtp") + 1] if "--mtp" in args[:-1] else None
+        args[args.index("--spec") + 1] = str(Q.qwen4_mtp_spec(mtp))
     for f in DFLASH2_FLAGS:
         if f in args[:-1]:
             i = args.index(f)
             del args[i:i + 2]
+    while DRAFT_SWITCH in args:                        # (Drafting Auto needs DFlash 2)
+        args.remove(DRAFT_SWITCH)
     return args
 
 
@@ -2023,8 +2201,18 @@ BENCH_MIN_ANSWER = 64   # an answer shorter than this (the model stopped early) 
 
 
 def bench_chat(family: str, tokenizer_dir: Path):
-    """--bench's prompt for a question in Qwen's chat format, the think block closed: the answer itself."""
-    return "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".format
+    """--bench's prompt for a question in the model's own chat format, thinking off where the model has a switch for it:
+    Qwen's, the think block closed; another family's, its chat template (the server's: serve/frontend.py) rendered with
+    enable_thinking false."""
+    if family == "qwen":
+        return "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".format
+    sys.path.insert(0, str(ROOT))
+    from serve.frontend import ChatTemplate
+    from serve.server import chat_template_path
+    mark = "\ue000QUESTION\ue000"
+    text = ChatTemplate(chat_template_path(tokenizer_dir)).render([{"role": "user", "content": mark}],
+                                                                  enable_thinking=False)
+    return lambda q: text.replace(mark, q)
 
 
 def bench_gen_line(n_new: int, ids, multi: bool) -> str:
@@ -2204,7 +2392,9 @@ def set_up(a, prev: dict) -> Path | None:
     """Steps 1-8, then the drafter measured: the config written, or None when the model was not downloaded.  `prev`:
     the config of the setup before (its answers are the defaults).  Where Inkling 2 Mini's engine is there too (Mantissa
     for Windows), the model is asked first: Qwen4-35B-A3B or Inkling 2 Mini."""
-    family = getattr(a, "family", None) or ("qwen" if getattr(a, "qwen_quant", None) or not IK2_EXE.exists() else None)
+    family = getattr(a, "family", None) or ("gemma4" if getattr(a, "gemma4_quant", None) else None) or \
+        ("ik2" if getattr(a, "inkling_quant", None) else None) or \
+        ("qwen" if getattr(a, "qwen_quant", None) or not (IK2_EXE.exists() or GEMMA4_EXE.exists()) else None)
     pc, choosing = None, False
     of = lambda fam: (prev if prev and config_family(prev) == fam else   # noqa: E731
                       next((c for c in map(read_json, configs()) if config_family(c) == fam), {}))
@@ -2216,6 +2406,8 @@ def set_up(a, prev: dict) -> Path | None:
         family, choosing = family or choose_family(a, prev, pc), True
     if family == "ik2":
         return set_up_inkling(a, of("ik2"), pc, prev)
+    if family == "gemma4":
+        return set_up_gemma4(a, of("gemma4"), pc, prev)
     S.model_named(QWEN_SHOWN)
     return set_up_qwen(a, of("qwen"), pc, choosing)
 
@@ -2229,7 +2421,11 @@ def inkling_gpu(pc: dict) -> dict | None:
 
 def choose_family(a, prev: dict, pc: dict) -> str:
     """Which model: Qwen4-35B-A3B (recommended) or Inkling 2 Mini.  Not asked on a card too small for Qwen4 (Inkling
-    there) nor on a GPU older than Inkling's engine takes, an RTX 20 (Qwen4 there).  A setup again: the one before."""
+    there) nor on a GPU older than Inkling's engine takes, an RTX 20 (Qwen4 there).  A setup again: the one before.
+    Where Gemma 4's engine is there too (build/mantissa-gemma4), Gemma 4 26B-A4B is a third choice."""
+    gem = gemma4_gpu(pc) if GEMMA4_EXE.exists() else None
+    if gem is not None:
+        return choose_family3(a, prev, pc)
     g = inkling_gpu(pc)
     if g is None:
         ok("Model: Qwen4-35B-A3B, since Inkling 2 Mini needs an RTX 30 or newer")
@@ -2251,6 +2447,34 @@ def choose_family(a, prev: dict, pc: dict) -> str:
     return ("qwen", "ik2")[pick]
 
 
+GEMMA4_ABOUT = ("Google's model: 26B parameters, 4B of them at work for each token, text only here. Its experts sit in "
+                "VRAM as far as they fit, the others are computed by the CPU.")
+
+
+def choose_family3(a, prev: dict, pc: dict) -> str:
+    """Which model, where Gemma 4's engine is there: Qwen4-35B-A3B (recommended, where the card holds it), Inkling 2
+    Mini (where its engine is there and the card is an RTX 30 or newer) and Gemma 4 26B-A4B.  One left: that one, not
+    asked.  A setup again: the one before first."""
+    fams = []
+    if not qwen4_tier(qwen4_vram_gib(pc["gpus"]))["small"]:
+        fams.append(("qwen", f"Qwen4-35B-A3B  27-36 GB", "The larger model: 35B parameters, reads pictures, contexts up "
+                     "to 1M. Its experts sit in RAM and the most used in VRAM."))
+    if IK2_EXE.exists() and inkling_gpu(pc) is not None:
+        fams.append(("ik2", f"Inkling 2 Mini  {INKLING_GB:.1f} GB", "A smaller download, text only here. On a 24 GB "
+                     "card all of it fits in VRAM and it is very fast; on a smaller one its experts sit in RAM."))
+    fams.append(("gemma4", f"{GEMMA4_SHOWN}  {GEMMA4_GB:.0f} GB", GEMMA4_ABOUT))
+    if len(fams) == 1:
+        ok(f"Model: {GEMMA4_SHOWN}, the one that runs on this GPU")
+        return "gemma4"
+    ids = [f[0] for f in fams]
+    before = ids.index(config_family(prev)) if prev and config_family(prev) in ids else 0
+    later = "Set up again in Mantissa's Settings > About" if WIN else f"{ME} --setup"
+    pick = choose("Which model?", [f"They all run on this PC's GPU. You can set up another one later with {later}."],
+                  [(label, "recommended" if i == 0 else None, about) for i, (_, label, about) in enumerate(fams)],
+                  before, getattr(a, "yes", False))
+    return ids[pick]
+
+
 def window_choices(a, prev: dict, pc: dict, of) -> str | None:
     """(Mantissa for Windows' window) every choice on one card: the model (Qwen4-35B-A3B where the card holds it,
     Inkling 2 Mini where its engine runs), its quant, the context, the models folder, the speed test - set to what fits
@@ -2258,11 +2482,12 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
     --context, --models-dir, --download-model and --drafting).  The model chosen, or None (neither fits: the questions
     one by one, which say why)."""
     g = inkling_gpu(pc) if IK2_EXE.exists() else None
+    gem = gemma4_gpu(pc) if GEMMA4_EXE.exists() else None
     card_gib = qwen4_vram_gib(pc["gpus"])
     if card_gib > 0 and ballast_gib(a) > 0:
         card_gib = max(0.5, card_gib - ballast_gib(a))
     tier = qwen4_tier(card_gib)
-    if tier["small"] and g is None:
+    if tier["small"] and g is None and gem is None:
         return None
     total, _ = mem_gb()
     models = []
@@ -2274,6 +2499,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         before = str(inst.get("qwen_quant") or "").lower()
         where = Path(inst.get("models_dir") or N.own_models_dirs(ROOT)[0])
         dm = None if getattr(a, "no_dflash2", False) or len(pc["gpus"]) > 1 else qwen_dflash2_model()
+        mh = None if getattr(a, "mtp_from_model", False) else qwen_mtp_model()
         quants = []
         for key in QWEN_QUANTS:
             try:
@@ -2281,7 +2507,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
             except (SystemExit, OSError, KeyError, ValueError):
                 continue
             v = None if getattr(a, "no_vision", False) else qwen_vision_model(key)
-            extra = sum(x["download_gb"] for x in (v, dm) if x)
+            extra = sum(x["download_gb"] for x in (v, dm, mh) if x)
             gib = f"{m['experts_gib']:.1f} GiB of experts in RAM" if m.get("experts_gib") else ""
             about = str(read_json(QWEN_UNSLOTH[key][1]).get("about") or "")
             here = qwen_on_pc(where, key)
@@ -2294,6 +2520,14 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                                                           "set up now" if key == before else "") if x) or None,
                            "about": "; ".join(x for x in (gib, about) if x) + ".",
                            "memory": [qwen4_kv_text(c, card, key) for c in QWEN4_CONTEXTS]})
+        if quants:                                     # (the repo's other files, not tried: read once picked)
+            m0 = qwen_entry(QWEN4)
+            v = None if getattr(a, "no_vision", False) else m0.get("vision") and qwen_vision_model(QWEN4)
+            extra = sum(x["download_gb"] for x in (v, dm, mh) if x)
+            quants += [dict(x, size_gb=round(x["size_gb"] + extra, 1), need_gb=round(x["size_gb"] + extra + 3, 1),
+                            memory=[qwen4_kv_text(c, card, QWEN4) for c in QWEN4_CONTEXTS])
+                       for x in window_other_quants(Q.QWEN4_HF_REPO, [Q.QWEN4_QUANTS[k] for k in QWEN_QUANTS],
+                                                    "Qwen4-35B-A3B-{}")]
         keys = [x["id"] for x in quants]
         have = [x["id"] for x in quants if x["on_pc"]]
         rec = before if before in keys else rec if rec in have or not have else have[0]   # (one on this PC first)
@@ -2309,7 +2543,8 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                                          if c == tier["context"] else None} for c in QWEN4_CONTEXTS],
                            "context": QWEN4_CONTEXTS.index(ctx)})
     else:
-        ok(f"Model: {INKLING_SHOWN}, since {QWEN_SHOWN} needs more than this GPU's {card_gib:.0f} GB")
+        ok(f"Model: {INKLING_SHOWN if g is not None else GEMMA4_SHOWN}, since {QWEN_SHOWN} needs more than this GPU's "
+           f"{card_gib:.0f} GB")
     if g is not None:
         p = of("ik2")
         args = p.get("args") or []
@@ -2317,29 +2552,60 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         fits = INKLING_FITS_BIG if g["vram_gb"] >= INKLING_BIG_VRAM_GB else INKLING_FITS
         prev_ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else None
         ctx = prev_ctx if prev_ctx in contexts else INKLING_DEFAULT_CONTEXT
-        here = inkling_on_pc(Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0]))
+        where = Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0])
+        here = inkling_on_pc(where)
+        before_q = str((p.get("installer") or {}).get("quant") or "")
+        iq = [{"id": k, "label": k, "size_gb": gb, "need_gb": round(gb + 1, 1), "sub": INKLING_DIR,
+               "note": " · ".join(x for x in ("on this PC" if inkling_on_pc(where, k) else "",
+                                              "recommended" if k == INKLING_QUANT else "") if x) or None,
+               "about": about[:1].upper() + about[1:] + ".", "memory": None, "on_pc": inkling_on_pc(where, k)}
+              for k, (_, gb, about) in INKLING_QUANTS.items()] + window_other_quants(INKLING_REPO, INKLING_QUANTS,
+                                                                                    INKLING_DIR)
         models.append({"id": "ik2", "label": INKLING_SHOWN, "note": None if models else "recommended",
                        "measure": False, "on_pc": here,
                        "about": "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits "
                                 "in VRAM and it is very fast; on a smaller one its experts sit in RAM.",
-                       "quants": [{"id": "", "label": "UD-Q4_K_XL", "size_gb": INKLING_GB, "need_gb": INKLING_GB + 1,
-                                   "sub": INKLING_DIR, "note": "on this PC" if here else None, "about": "",
-                                   "memory": None, "on_pc": here}],
-                       "quant": 0,
+                       "quants": iq, "quant": next((i for i, x in enumerate(iq) if x["id"] == before_q),
+                                                   list(INKLING_QUANTS).index(INKLING_QUANT)),
                        "contexts": [{"value": c, "label": context_label(c), "note": "recommended for this PC"
                                      if c == INKLING_DEFAULT_CONTEXT else None,
                                      "about": f"this GPU holds about {context_label(fits)}: a chat longer than that "
                                               "stops the model" if c > fits else None} for c in contexts],
                        "context": contexts.index(ctx)})
-    elif models:
+    elif models and IK2_EXE.exists():
         ok(f"Model: {QWEN_SHOWN}, since {INKLING_SHOWN} needs an RTX 30 or newer")
-    first = (1 if config_family(prev) == "ik2" else 0) if prev else \
+    if gem is not None:
+        p = of("gemma4")
+        args = p.get("args") or []
+        prev_ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else None
+        ctx = prev_ctx if prev_ctx in GEMMA4_CONTEXTS else GEMMA4_DEFAULT_CONTEXT
+        where = Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0])
+        before_q = str((p.get("installer") or {}).get("quant") or "")
+        gq = [{"id": k, "label": k, "size_gb": gb, "need_gb": round(gb + 1, 1), "sub": GEMMA4_DIR,
+               "note": " · ".join(x for x in ("on this PC" if gemma4_on_pc(where, k) else "",
+                                              "recommended" if k == GEMMA4_QUANT else
+                                              "set up now" if k == before_q else "") if x) or None,
+               "about": about[:1].upper() + about[1:] + ".", "memory": [gemma4_kv_text(c) for c in GEMMA4_CONTEXTS],
+               "on_pc": gemma4_on_pc(where, k)} for k, (_, gb, about) in GEMMA4_QUANTS.items()]
+        gq += window_other_quants(GEMMA4_REPO, GEMMA4_QUANTS, GEMMA4_DIR,
+                                  [gemma4_kv_text(c) for c in GEMMA4_CONTEXTS])
+        here = any(x["on_pc"] for x in gq)
+        pick = before_q if before_q in GEMMA4_QUANTS else GEMMA4_QUANT
+        models.append({"id": "gemma4", "label": GEMMA4_SHOWN, "note": None if models else "recommended",
+                       "measure": False, "on_pc": here, "about": GEMMA4_ABOUT,
+                       "quants": gq, "quant": [x["id"] for x in gq].index(before_q if before_q in [x["id"] for x in gq] else pick),
+                       "contexts": [{"value": c, "label": context_label(c), "note": "recommended for this PC"
+                                     if c == GEMMA4_DEFAULT_CONTEXT else None} for c in GEMMA4_CONTEXTS],
+                       "context": GEMMA4_CONTEXTS.index(ctx)})
+    first = next((i for i, m in enumerate(models) if m["id"] == config_family(prev)), 0) if prev else \
         next((i for i, m in enumerate(models) if m["on_pc"]), 0)    # (the setup's before, else one on this PC)
     first = min(first, len(models) - 1)
-    before = next(((c.get("installer") or {}).get("models_dir") for c in (prev, of("qwen"), of("ik2"))
+    before = next(((c.get("installer") or {}).get("models_dir") for c in (prev, of("qwen"), of("ik2"), of("gemma4"))
                    if (c.get("installer") or {}).get("models_dir")), None)
     folder = Path(a.models_dir).expanduser().resolve() if a.models_dir else Path(before or N.own_models_dirs(ROOT)[0])
-    drafter = "the DFlash 2 drafter" if not tier["small"] and dm else "the MTP drafter"
+    # (the MTP drafter of Qwen's updated MTP layer drafts when the setup can download it: write_config_qwen)
+    drafter = "the DFlash 2 drafter" if not tier["small"] and dm and (getattr(a, "mtp_from_model", False) or
+                                                                       qwen_mtp_model() is None) else "the MTP drafter"
     got = S.UI.choices({
         "question": "How should Mantissa be set up?",
         "intro": ["All set to what fits this PC best. Change what you like, then Install."],
@@ -2349,6 +2615,10 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                          f"it uses {'DFlash 2' if drafter.startswith('the DFlash') else 'the MTP drafter'}."})
     if not got:
         return None
+    if got["model"] == "gemma4" and got.get("quant"):
+        a.gemma4_quant = got["quant"]
+    if got["model"] == "ik2" and got.get("quant"):
+        a.inkling_quant = got["quant"]
     if got["model"] == "qwen":
         a.qwen_quant = got["quant"]
         a.drafting = "measure" if got["measure"] else "on"
@@ -2378,6 +2648,10 @@ def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    quant = inkling_quant(a, prev)
+    gb = inkling_files(quant)[1]
+    if quant != INKLING_QUANT or len(INKLING_QUANTS) > 1:
+        ok(f"file: unsloth's {quant} ({gb:.1f} GB)")
     contexts = INKLING_CONTEXTS
     ctx = choose_context(a, prev_ctx, contexts, INKLING_DEFAULT_CONTEXT)
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
@@ -2385,29 +2659,107 @@ def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst.get("models_dir") or other.get("models_dir") or N.own_models_dirs(ROOT)[0]))
     if in_window() and not a.models_dir:
-        models = ask_models_dir(models, INKLING_GB + 1, INKLING_DIR)
+        models = ask_models_dir(models, gb + 1, INKLING_DIR)
     d = models / INKLING_DIR
     ok(f"model folder: {d}")
-    step(4, "the engine")                              # 4
-    if not IK2_EXE.exists():
-        fail(f"Inkling 2 Mini's engine is missing ({IK2_EXE})", "install Mantissa again")
-    ok(f"engine: {IK2_EXE.name}, for {g['name']}")
-    gguf = inkling_model_step(a, d)                    # 5
+    engine_step(a, pc, "mantissa-ik2", g)              # (3), 4
+    gguf = inkling_model_step(a, d, quant)             # 5
     if gguf is None:
         return None
     tok = inkling_tokenizer_step(d, gguf)              # 6
-    return write_config_inkling(a, g, gguf, tok, ctx, models, d)   # 8
+    return write_config_inkling(a, g, gguf, tok, ctx, models, d, quant)   # 8
 
 
-def inkling_form() -> dict:
-    """Inkling 2 Mini's GGUF as offer_download's form: unsloth's file at the repo's head, checked by its own header (no
-    revision pinned, as Lumo and the Inkling zip download it)."""
-    return {"about": "Inkling 2 Mini in unsloth's UD-Q4_K_XL GGUF", "repo": INKLING_REPO, "revision": "main",
-            "folder": "", "file": INKLING_FILE, "shards": 1, "sha256": {}, "download_gb": INKLING_GB}
+def inkling_id(quant: str) -> str:
+    """A quant's --model id: inkling-2-mini for the default, else inkling-2-mini-<quant without UD->, lower case."""
+    return INKLING_IDS[0] if quant == INKLING_QUANT else INKLING_IDS[0] + "-" + quant.lower().removeprefix("ud-")
+
+
+def inkling_quant_of(name: str | None) -> str | None:
+    """The quant a --model id names (inkling-2-mini-<any quant>: looked up on Hugging Face by inkling_quant), or None."""
+    n = str(name or "").strip().lower()
+    hit = next((q for q in INKLING_QUANTS if q != INKLING_QUANT and inkling_id(q) == n), None)
+    if hit is None and n.startswith(INKLING_IDS[0] + "-") and len(n) > len(INKLING_IDS[0]) + 1:
+        hit = n[len(INKLING_IDS[0]) + 1:].upper()
+    return hit
+
+
+def inkling_files(quant: str) -> tuple:
+    """(file, GB, about) of a listed quant or of one found on Hugging Face."""
+    return INKLING_QUANTS.get(quant) or INKLING_FOUND[quant]
+
+
+def inkling_another(quant: str) -> str:
+    """Another of unsloth's Inkling 2 Mini files, `quant` as typed: looked up, its header checked (it fails with what
+    is wrong: mantissa-ik2 has no kernel for its experts' type...), kept in INKLING_FOUND.  Its name in the repo."""
+    m = hf_another(INKLING_REPO, INKLING_SHOWN, quant, INKLING_QUANTS, "mantissa-ik2")
+    if isinstance(m, str):
+        return m
+    hit, ((name, (size, sha)),) = m["quant"], m["files"].items()
+    INKLING_FOUND[hit] = (name, m["gb"], m["about"])
+    _inkling_forms[hit] = {"about": f"Inkling 2 Mini in unsloth's {hit} GGUF", "repo": INKLING_REPO,
+                           "revision": m["revision"], "folder": "", "files": {name: size}, "sha256": {name: sha},
+                           "download_gb": size / 1e9}
+    return hit
+
+
+def inkling_quant(a, prev: dict) -> str:
+    """The file: --inkling-quant (or --model's), else asked - the one listed (recommended), the one set up before when
+    it is another, and "Another file ..." (the repo's others, from Hugging Face); --yes: the one set up before, else
+    the default."""
+    q = getattr(a, "inkling_quant", None)
+    if q:
+        return quant_named(INKLING_QUANTS, q) or inkling_another(q)
+    before = str((prev.get("installer") or {}).get("quant") or "")
+    keys = list(INKLING_QUANTS)
+    mine = [before] if before and before not in keys else []
+    default = keys.index(before) if before in keys else len(keys) if mine else keys.index(INKLING_QUANT)
+    pick = choose("Which file?", [f"{INKLING_SHOWN} in unsloth's GGUFs: a smaller one leaves more VRAM for the experts, "
+                                  "a larger one answers a little better."],
+                  [(f"{k}  {gb:.1f} GB", "recommended" if k == INKLING_QUANT else None, about)
+                   for k, (_, gb, about) in INKLING_QUANTS.items()] +
+                  [(f"{k}", "set up now", "Not tried by Mantissa: its header is checked again on Hugging Face.")
+                   for k in mine] +
+                  [("Another file ...", None, "Another of unsloth's files for this model, read from Hugging Face: "
+                                              "not tried by Mantissa, its header checked before the download.")],
+                  default, getattr(a, "yes", False))
+    if pick < len(keys):
+        return keys[pick]
+    if pick < len(keys) + len(mine):
+        return inkling_another(mine[0])
+    return inkling_another(ask_another(INKLING_REPO, INKLING_SHOWN, INKLING_QUANTS))
+
+
+def inkling_hf_form(quant: str) -> dict | None:
+    """A listed file's download form from Hugging Face's API (no header read): the commit pinned, the file's bytes and
+    sha256.  None when the API cannot be read, or it names another file than the list."""
+    try:
+        import hf_quant
+        m = hf_quant.manifest(INKLING_REPO, quant, look=False)
+    except Exception:  # noqa: BLE001 - (no network, an API change: the form by the file's own header)
+        return None
+    name = inkling_files(quant)[0]
+    if list(m.get("files") or {}) != [name] or m.get("folder"):
+        return None
+    size, sha = m["files"][name]
+    return {"about": f"Inkling 2 Mini in unsloth's {quant} GGUF", "repo": INKLING_REPO, "revision": m["revision"],
+            "folder": "", "files": {name: size}, "sha256": {name: sha}, "download_gb": size / 1e9}
+
+
+def inkling_form(quant: str = INKLING_QUANT) -> dict:
+    """Inkling 2 Mini's GGUF as offer_download's form: its bytes and sha256 from Hugging Face (inkling_hf_form; a file
+    found there by inkling_another has its own), else unsloth's file at the repo's head, checked by its own header."""
+    form = _inkling_forms.get(quant) or inkling_hf_form(quant)
+    if form is not None:
+        _inkling_forms[quant] = form
+        return form
+    name, gb, _ = inkling_files(quant)
+    return {"about": f"Inkling 2 Mini in unsloth's {quant} GGUF", "repo": INKLING_REPO, "revision": "main",
+            "folder": "", "file": name, "shards": 1, "sha256": {}, "download_gb": gb}
 
 
 def inkling_whole(p: Path) -> bool:
-    return p.is_file() and MI.whole_gguf(p, "inkling2", 10 * 10**9) is None
+    return p.is_file() and MI.whole_gguf(p, "inkling2", 5 * 10**9) is None   # (unsloth's smallest: 7.8 GB)
 
 
 def inkling_in(folder: Path) -> Path | None:
@@ -2423,44 +2775,45 @@ def inkling_place(a, src: Path | None, gguf: Path) -> bool:
     if src != gguf:
         size = src.stat().st_size
         done = MI.link_or_copy(src, gguf, size, False)
-        if done is None and ask(f"  {INKLING_FILE} is in {src.parent}, on another drive: copy it "
+        if done is None and ask(f"  {gguf.name} is in {src.parent}, on another drive: copy it "
                                 f"({size / 1e9:.1f} GB, faster than the download; the original stays)? (y/n)",
                                 ["y", "n"], "y", a.yes) == "y":
-            tick = bytes_bar(f"copying {INKLING_FILE}", size)
+            tick = bytes_bar(f"copying {gguf.name}", size)
             try:
                 done = MI.link_or_copy(src, gguf, size, True, tick)
             finally:
                 tick(None)
         if done is not None:
-            ok(f"{INKLING_FILE}: found in {src.parent} - {done}, not downloaded")
+            ok(f"{gguf.name}: found in {src.parent} - {done}, not downloaded")
     return inkling_whole(gguf)
 
 
-def inkling_model_step(a, d: Path) -> Path | None:
-    """Step 5: <d>/Inkling-2-Mini-UD-Q4_K_XL.gguf - already there, found on this PC (Hugging Face's and LM Studio's
+def inkling_model_step(a, d: Path, quant: str = INKLING_QUANT) -> Path | None:
+    """Step 5: <d>/<the quant's file> (Inkling-2-Mini-UD-Q4_K_XL.gguf) - already there, found on this PC (Hugging Face's and LM Studio's
     folders, then every drive by its name: linked into place, or copied after a yes), else downloaded after a yes."""
     step(5, f"the model ({INKLING_SHOWN})")
-    gguf = d / INKLING_FILE
+    name, gb, _ = inkling_files(quant)
+    gguf = d / name
     if not inkling_whole(gguf) and not getattr(a, "no_search", False):
-        src = next((p for p in MI.elsewhere(INKLING_FILE, INKLING_REPO) if inkling_whole(p)), None)
+        src = next((p for p in MI.elsewhere(name, INKLING_REPO) if inkling_whole(p)), None)
         if src is None:
             say("  Looking for the model on this PC ...")
 
-            found, _other = MI.search([{"key": INKLING_FILE, "names": [INKLING_FILE], "size": None}],
+            found, _other = MI.search([{"key": name, "names": [name], "size": None}],
                                       lambda _, path: None if inkling_whole(path) else "not whole, or not Inkling 2 Mini",
                                       progress=drive_search(), exclude=[gguf])
 
             S.progress(None)
-            src = found.get(INKLING_FILE)
+            src = found.get(name)
         if src is not None and Path(src) != gguf:
             inkling_place(a, Path(src), gguf)
         elif src is None:
             say("  Not found on this PC.")
     if not inkling_whole(gguf) and in_window() and getattr(S.UI, "locate", None):
-        window_not_found(INKLING_SHOWN, INKLING_GB,
+        window_not_found(INKLING_SHOWN, gb,
                          lambda root: {"ik2"} if inkling_place(a, inkling_in(root), gguf) else set())
     if not inkling_whole(gguf):
-        if not offer_download(a, f"{INKLING_SHOWN} ({INKLING_GB:.0f} GB)", d, [gguf], inkling_form()):
+        if not offer_download(a, f"{INKLING_SHOWN} {quant} ({gb:.0f} GB)", d, [gguf], inkling_form(quant)):
             return None
         if not inkling_whole(gguf):
             fail(f"{gguf} is not a whole Inkling 2 Mini GGUF after the download", "run the setup again: it continues")
@@ -2481,7 +2834,8 @@ def inkling_tokenizer_step(d: Path, gguf: Path) -> Path:
     return tok / "tokenizer"
 
 
-def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path) -> Path:
+def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path,
+                         quant: str = INKLING_QUANT) -> Path:
     """mantissa-inkling-2-mini.json (and its start script): the engine with its own settings for the card, the context,
     the GPU; what the config before says that this setup does not ask (the server's address and key, engine
     settings set by hand) kept."""
@@ -2489,11 +2843,479 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
     port = a.port or 8080
     cfg_path = ROOT / f"{INKLING_CONFIG}.json"
     old = read_json(cfg_path)
-    inst = {"family": "ik2", "quant": "UD-Q4_K_XL"}
+    inst = {"family": "ik2", "quant": quant}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(IK2_EXE), "args": ["--model", str(gguf), "--max-context", str(ctx)], "cwd": str(ROOT),
            "tokenizer": str(tok), "model_name": INKLING_MODEL_NAME, "gpu": [g["index"]],
            "sampling": sampling, "reasoning_effort": effort, "lib_dirs": [str(BUILD)], "port": port}
+    keep_args(list(old.get("args") or []), cfg["args"], ("--parallel",))   # (the Models page's Answers at once)
+    keep_server_settings(cfg, old, a)
+    port = cfg["port"]
+    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    if env:
+        cfg["env"] = env
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    cfg["log"] = str(cfg_path.with_suffix(".log"))
+    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M"),
+                        **({"thinking_budget_set": True} if (cfg.get("installer") or {}).get("thinking_budget_set")
+                           else {})}
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    ok("Ready" if in_window() else f"config: {cfg_path}")
+    script = write_run_script(cfg_path, port)
+    if not in_window():
+        ok(f"start script: {script}")
+    return cfg_path
+
+
+# ------------------------------------------------------------------------------------- any of unsloth's files
+# Besides the files the setup lists for a model (the ones Mantissa was run on), any other of its unsloth repository's
+# (--gemma4-quant, --inkling-quant, --qwen-quant, "Another file ..." in the menus): read from Hugging Face
+# (tools/hf_quant.py) - the commit pinned, each file's bytes and sha256 from the API, its header looked at in ranges
+# before the download, and refused when the engine would not load it (an architecture it does not run, experts of a
+# type it has no kernel for: gguf_inspect.ENGINE_EXPERT_TYPES).
+def repo_quants(repo: str) -> dict:
+    """{quant: GB} of every file `repo` has at its head, smallest first (Hugging Face's API)."""
+    import hf_quant
+    files = hf_quant.quants(hf_quant.tree(repo, hf_quant.commit(repo)))
+    return {q: round(sum(f["size"] for f in fs) / 1e9, 2) for q, fs in files.items()}
+
+
+def quant_named(have, quant: str) -> str | None:
+    """The quant of `have` that `quant` names, UD- or not, any case; or None."""
+    want = str(quant or "").strip().lower()
+    return next((q for q in have if q.lower() in (want, "ud-" + want)), None)
+
+
+def hf_another(repo: str, shown: str, quant: str, listed, engine: str, one_file: bool = True):
+    """Another of `repo`'s files than `listed`, `quant` as typed: looked up on Hugging Face and its header checked - it
+    fails saying what is wrong.  A listed one: its name (str).  Else {"quant", "revision", "folder", "files": {name:
+    [bytes, sha256]}, "gb", "types", "about", "experts_gib", "manifest" (hf_quant's)}."""
+    import hf_quant
+    others = ", ".join(listed)
+    say(f"  Looking at {repo}'s {quant} on Hugging Face (its header only) ...")
+    try:
+        have = repo_quants(repo)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"Hugging Face could not be read for {shown}'s files ({e})", f"check the connection, or choose one of {others}")
+    hit = quant_named(have, quant)
+    if hit is None:
+        fail(f"{repo} has no file {quant}", "it has: " + ", ".join(have))
+    named = quant_named(listed, hit)
+    if named is not None:
+        return named
+    try:
+        m = hf_quant.manifest(repo, hit)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"{repo}'s {hit} could not be looked at ({e})", "try again, or choose another file")
+    c = m.get("check") or {}
+    if not c.get("ok"):
+        fail(f"{shown} {hit} would not run here: " + "; ".join(c.get("problems") or ["its header was not read"]),
+             f"choose another file: {others}")
+    if one_file and (len(m["files"]) != 1 or m.get("folder")):
+        fail(f"{shown} {hit} is split in {len(m['files'])} files, and {engine} reads one", f"choose another file: {others}")
+    size = sum(v[0] for v in m["files"].values())
+    types = sorted(c.get("types") or {})
+    ok(f"{hit}: {size / 1e9:.1f} GB, its header checked - not tried by Mantissa yet")
+    return {"quant": hit, "revision": m["revision"], "folder": m.get("folder", ""), "files": m["files"],
+            "gb": round(size / 1e9, 2), "types": types, "experts_gib": m.get("experts_gib"), "manifest": m,
+            "about": "not tried by Mantissa: its header checked, its experts' types (" + ", ".join(types)
+                     + f") are read by {engine}"}
+
+
+def ask_another(repo: str, shown: str, listed) -> str:
+    """("Another file ..." in a menu) the repo's other files listed from Hugging Face, one asked: its quant."""
+    try:
+        have = {k: gb for k, gb in repo_quants(repo).items() if quant_named(listed, k) is None}
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"Hugging Face could not be read for {shown}'s files ({e})", f"check the connection, or choose one of "
+                                                                          f"{', '.join(listed)}")
+    if not have:
+        fail(f"{repo} has no other file", f"choose one of {', '.join(listed)}")
+    others = list(have)
+    pick = choose("Which other file?", ["Not tried by Mantissa: its header is checked before anything is downloaded."],
+                  [(f"{k}  {gb:.1f} GB", None, None) for k, gb in have.items()], 0, False)
+    return others[pick]
+
+
+def window_other_quants(repo: str, listed, sub: str, memory=None) -> list:
+    """The model card's entries for the repo's files the setup does not list (window_others), after the listed ones;
+    sub their folder in the models folder ("{}": the quant's name)."""
+    return [{"id": k, "label": k, "size_gb": gb, "need_gb": round(gb + 1, 1), "sub": sub.format(k), "note": "not tried",
+             "about": "Not tried by Mantissa: its header is checked on Hugging Face before the download, and the "
+                      "setup stops if the engine cannot read it.", "memory": memory, "on_pc": False}
+            for k, gb in window_others(repo, listed).items()]
+
+
+def window_others(repo: str, listed) -> dict:
+    """(The setup window's model card, a few seconds) {quant: GB} of the repo's files the setup does not list, or {}
+    when Hugging Face cannot be read: offered after the listed ones, their header checked once picked."""
+    try:
+        return {k: gb for k, gb in repo_quants(repo).items() if quant_named(listed, k) is None}
+    except Exception:  # noqa: BLE001 - (no network: the listed files alone)
+        return {}
+
+
+# ------------------------------------------------------------------------------------------------ Gemma 4 26B-A4B
+def gemma4_id(quant: str) -> str:
+    """A quant's --model id (the Models page's catalog id): gemma-4-26b-a4b for the default, else
+    gemma-4-26b-a4b-<quant without UD->, lower case."""
+    return GEMMA4_IDS[0] if quant == GEMMA4_QUANT else GEMMA4_IDS[0] + "-" + quant.lower().removeprefix("ud-")
+
+
+def gemma4_quant_of(name: str | None) -> str | None:
+    """The quant a --model id names (gemma4_id: a listed one by its id; gemma-4-26b-a4b-<any quant> another of the
+    repo's, looked up there by gemma4_quant), or None."""
+    n = str(name or "").strip().lower()
+    hit = next((q for q in GEMMA4_QUANTS if q != GEMMA4_QUANT and gemma4_id(q) == n), None)
+    if hit is None and n.startswith(GEMMA4_IDS[0] + "-") and len(n) > len(GEMMA4_IDS[0]) + 1:
+        hit = n[len(GEMMA4_IDS[0]) + 1:].upper()
+    return hit
+
+
+# another of unsloth's files than GEMMA4_QUANTS lists (--gemma4-quant, "Another file" in the menu): read from Hugging
+# Face (tools/hf_quant.py) - its bytes and sha256 from the API, its header looked at in ranges before the download, and
+# refused when no GPU kernel of mantissa-gemma4 takes its experts.  {quant: (file, GB, about)} once found, and its
+# download form (offer_download's) by quant
+GEMMA4_FOUND: dict = {}
+_gemma4_forms: dict = {}
+GEMMA4_PARTS: dict = {}       # (a file split in parts on Hugging Face, BF16: {quant: its parts}; the engine opens the
+                              # first and the others beside it)
+
+
+def gemma4_files(quant: str) -> tuple:
+    """(file, GB, about) of a listed quant or of one found on Hugging Face."""
+    return GEMMA4_QUANTS.get(quant) or GEMMA4_FOUND[quant]
+
+
+def gemma4_repo_quants() -> dict:
+    """{quant: GB} of every file the repo has at its head, smallest first (Hugging Face's API)."""
+    return repo_quants(GEMMA4_REPO)
+
+
+def gemma4_another(quant: str) -> str:
+    """Another of the repo's files, `quant` as typed (UD- or not, any case): looked up, its header checked (it fails
+    with what is wrong), kept in GEMMA4_FOUND.  Its name in the repo."""
+    m = hf_another(GEMMA4_REPO, GEMMA4_SHOWN, quant, GEMMA4_QUANTS, "mantissa-gemma4", one_file=False)
+    if isinstance(m, str):
+        return m
+    hit, names = m["quant"], sorted(m["files"])
+    GEMMA4_FOUND[hit] = (names[0], m["gb"], m["about"])
+    if len(names) > 1:
+        GEMMA4_PARTS[hit] = names
+    _gemma4_forms[hit] = {"about": f"{GEMMA4_SHOWN} in unsloth's {hit} GGUF; Gemma terms of use", "repo": GEMMA4_REPO,
+                          "revision": m["revision"], "folder": m["folder"],
+                          "files": {n: v[0] for n, v in m["files"].items()},
+                          "sha256": {n: v[1] for n, v in m["files"].items()}, "download_gb": m["gb"]}
+    return hit
+
+
+def gemma4_quant(a, prev: dict) -> str:
+    """The file: --gemma4-quant (or --model's: a listed one, or another of the repo's - gemma4_another), else asked
+    where there are more than one (the one set up before, else the default, first; "Another file" lists the repo's
+    others), else the default."""
+    q = getattr(a, "gemma4_quant", None)
+    if q:
+        return quant_named(GEMMA4_QUANTS, q) or gemma4_another(q)
+    before = str((prev.get("installer") or {}).get("quant") or "")
+    keys = list(GEMMA4_QUANTS)
+    mine = [before] if before and before not in keys else []     # (another file, set up before: offered again)
+    default = keys.index(before) if before in keys else len(keys) if mine else keys.index(GEMMA4_QUANT)
+    pick = choose("Which file?", [f"{GEMMA4_SHOWN} in unsloth's GGUFs: a smaller one leaves more VRAM for the experts, "
+                                  "a larger one answers a little better."],
+                  [(f"{k}  {gb:.1f} GB", "recommended" if k == GEMMA4_QUANT else None, about)
+                   for k, (_, gb, about) in GEMMA4_QUANTS.items()] +
+                  [(f"{k}", "set up now", "Not tried by Mantissa: its header is checked again on Hugging Face.")
+                   for k in mine] +
+                  [("Another file ...", None, "Another of unsloth's files for this model, read from Hugging Face: "
+                                              "not tried by Mantissa, its header checked before the download.")],
+                  default, getattr(a, "yes", False))
+    if pick < len(keys):
+        return keys[pick]
+    if pick < len(keys) + len(mine):
+        return gemma4_another(mine[0])
+    return gemma4_another(ask_another(GEMMA4_REPO, GEMMA4_SHOWN, GEMMA4_QUANTS))
+
+
+def gemma4_gpu(pc: dict) -> dict | None:
+    """The GPU Gemma 4 runs on (mantissa-gemma4 takes one): the one with the most VRAM it was compiled for, or None."""
+    fit = [g for g in pc["gpus"] if int(g.get("arch") or 0) >= GEMMA4_MIN_CC and not g.get("unified_memory")]
+    return max(fit, key=lambda g: g["vram_gb"]) if fit else None
+
+
+def set_up_gemma4(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
+    """Gemma 4 26B-A4B's steps, as Inkling's: the PC (an NVIDIA GPU), the context and the folder, its engine
+    (build/mantissa-gemma4), the GGUF (found on the PC or downloaded after asking: unsloth's UD-Q4_K_XL, used in place),
+    its tokenizer, the config."""
+    S.model_named(GEMMA4_SHOWN)
+    if in_window():
+        S.UI.plan(INKLING_STEPS if getattr(a, "no_vision", False) else {**INKLING_STEPS, 7: "Download"})
+    chose = pc is not None
+    pc = pc or check_pc(a)                             # 1
+    g = gemma4_gpu(pc)
+    if g is None:
+        fail(f"{GEMMA4_SHOWN}'s engine needs an NVIDIA GPU from the RTX 20 series on (compute capability 7.5)",
+             "set up Qwen4-35B-A3B instead")
+    if not chose:
+        step(2, "your choices")                        # 2
+    inst = prev.get("installer") or {}
+    prev_args = prev.get("args") or []
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    quant = gemma4_quant(a, prev)
+    gb = gemma4_files(quant)[1]
+    ok(f"file: unsloth's {quant} ({gb:.1f} GB)")
+    ctx = choose_context(a, prev_ctx, GEMMA4_CONTEXTS, GEMMA4_DEFAULT_CONTEXT, gemma4_kv_text)
+    ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
+    other = (before or {}).get("installer") or {}
+    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
+              Path(inst.get("models_dir") or other.get("models_dir") or N.own_models_dirs(ROOT)[0]))
+    if in_window() and not a.models_dir:
+        models = ask_models_dir(models, gb + 1, GEMMA4_DIR)
+    d = models / GEMMA4_DIR
+    ok(f"model folder: {d}")
+    llama = engine_step(a, pc, "mantissa-gemma4", g)   # (3), 4
+    gguf = gemma4_model_step(a, d, quant)              # 5
+    if gguf is None:
+        return None
+    mtp = gemma4_mtp_step(a, d)                        # 5 (its drafter)
+    tok = gemma4_tokenizer_step(d, gguf)               # 6
+    vision = gemma4_vision_step(a, d, gguf, pc, llama)   # 7
+    return write_config_gemma4(a, g, gguf, tok, ctx, models, d, quant, vision, mtp)   # 8
+
+
+def gemma4_kv_text(ctx: int) -> str:
+    """What a context takes on the GPU, as the context's menu says it."""
+    return f"{ctx * GEMMA4_KV_BYTES / 2**30 + GEMMA4_RING_GIB:.1f} GB of VRAM for its memory, taken from the experts' cache"
+
+
+def gemma4_hf_form(quant: str) -> dict | None:
+    """A listed file's download form from Hugging Face's API (tools/hf_quant.py, no header read): the repo's commit
+    pinned, the file's bytes and sha256 - the download checked against them.  None when the API cannot be read, or it
+    names another file than the list."""
+    try:
+        import hf_quant
+        m = hf_quant.manifest(GEMMA4_REPO, quant, look=False)
+    except Exception:  # noqa: BLE001 - (no network, an API change: the form by the file's own header)
+        return None
+    name = gemma4_files(quant)[0]
+    if list(m.get("files") or {}) != [name] or m.get("folder"):
+        return None
+    size, sha = m["files"][name]
+    return {"about": f"{GEMMA4_SHOWN} in unsloth's {quant} GGUF; Gemma terms of use", "repo": GEMMA4_REPO,
+            "revision": m["revision"], "folder": "", "files": {name: size}, "sha256": {name: sha},
+            "download_gb": size / 1e9}
+
+
+def gemma4_form(quant: str = GEMMA4_QUANT) -> dict:
+    """Gemma 4's GGUF as offer_download's form: with its bytes and sha256 from Hugging Face (gemma4_hf_form; a file
+    found there by gemma4_another has its own), else unsloth's file at the repo's head, checked by its own header."""
+    form = _gemma4_forms.get(quant) or gemma4_hf_form(quant)
+    if form is not None:
+        _gemma4_forms[quant] = form
+        return form
+    name, gb, _ = gemma4_files(quant)
+    return {"about": f"{GEMMA4_SHOWN} in unsloth's {quant} GGUF; Gemma terms of use", "repo": GEMMA4_REPO,
+            "revision": "main", "folder": "", "file": name, "shards": 1, "sha256": {}, "download_gb": gb}
+
+
+def gemma4_whole(p: Path) -> bool:
+    return p.is_file() and MI.whole_gguf(p, "gemma4", 10 * 10**9) is None
+
+
+def gemma4_in(folder: Path) -> Path | None:
+    """Gemma 4's GGUF in a folder the user showed (any name, a minute at most), or None."""
+    hits = MI.scan([folder], lambda name, size: name.lower().endswith(".gguf"), budget=60, away=())
+    return next((p for p, _ in sorted(hits, key=lambda x: -x[1]) if gemma4_whole(p)), None)
+
+
+def gemma4_place(a, src: Path | None, gguf: Path) -> bool:
+    """Gemma 4's GGUF found at src put in place (linked, or copied after a yes): whether it is there now."""
+    if src is None:
+        return False
+    if src != gguf:
+        size = src.stat().st_size
+        done = MI.link_or_copy(src, gguf, size, False)
+        if done is None and ask(f"  {gguf.name} is in {src.parent}, on another drive: copy it "
+                                f"({size / 1e9:.1f} GB, faster than the download; the original stays)? (y/n)",
+                                ["y", "n"], "y", a.yes) == "y":
+            tick = bytes_bar(f"copying {gguf.name}", size)
+            try:
+                done = MI.link_or_copy(src, gguf, size, True, tick)
+            finally:
+                tick(None)
+        if done is not None:
+            ok(f"{gguf.name}: found in {src.parent} - {done}, not downloaded")
+    return gemma4_whole(gguf)
+
+
+def gemma4_model_step(a, d: Path, quant: str = GEMMA4_QUANT) -> Path | None:
+    """Step 5: <d>/<the quant's file> (gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf) - already there, found on this PC (Hugging
+    Face's and LM Studio's folders, then every drive by its name: linked into place, or copied after a yes), else
+    downloaded after a yes."""
+    step(5, f"the model ({GEMMA4_SHOWN})")
+    name, gb, _ = gemma4_files(quant)
+    gguf = d / name
+    if GEMMA4_PARTS.get(quant):                        # (in parts: all of them downloaded into d, the first given)
+        parts = [d / n for n in GEMMA4_PARTS[quant]]
+        whole = lambda: gemma4_whole(parts[0]) and all(MI.whole_gguf(p) is None for p in parts[1:])   # noqa: E731
+        if not whole():
+            if not offer_download(a, f"{GEMMA4_SHOWN} {quant} ({gb:.0f} GB in {len(parts)} files)", d, parts,
+                                  gemma4_form(quant)):
+                return None
+            if not whole():
+                fail(f"{d}: {GEMMA4_SHOWN} {quant}'s {len(parts)} files are not whole after the download",
+                     "run the setup again: it continues")
+        ok(f"{GEMMA4_SHOWN}: {sum(p.stat().st_size for p in parts) / 1e9:.1f} GB in {len(parts)} files"
+           + ("" if in_window() else f" in {d}"))
+        return gguf
+    if not gemma4_whole(gguf) and not getattr(a, "no_search", False):
+        src = next((p for p in MI.elsewhere(name, GEMMA4_REPO) if gemma4_whole(p)), None)
+        if src is None:
+            say("  Looking for the model on this PC ...")
+            found, _other = MI.search([{"key": name, "names": [name], "size": None}],
+                                      lambda _, path: None if gemma4_whole(path) else f"not whole, or not {GEMMA4_SHOWN}",
+                                      progress=drive_search(), exclude=[gguf])
+            S.progress(None)
+            src = found.get(name)
+        if src is not None and Path(src) != gguf:
+            gemma4_place(a, Path(src), gguf)
+        elif src is None:
+            say("  Not found on this PC.")
+    if not gemma4_whole(gguf) and in_window() and getattr(S.UI, "locate", None):
+        window_not_found(GEMMA4_SHOWN, gb,
+                         lambda root: {"gemma4"} if gemma4_place(a, gemma4_in(root), gguf) else set())
+    if not gemma4_whole(gguf):
+        if not offer_download(a, f"{GEMMA4_SHOWN} {quant} ({gb:.0f} GB)", d, [gguf], gemma4_form(quant)):
+            return None
+        if not gemma4_whole(gguf):
+            fail(f"{gguf} is not a whole {GEMMA4_SHOWN} GGUF after the download", "run the setup again: it continues")
+    ok(f"{GEMMA4_SHOWN}: {gguf.stat().st_size / 1e9:.1f} GB" + ("" if in_window() else f" in {d}"))
+    return gguf
+
+
+def gemma4_tokenizer_step(d: Path, gguf: Path) -> Path:
+    """Step 6: the tokenizer the server reads, written from the GGUF once (<d>/gemma4/tokenizer), with the chat
+    template Mantissa keeps for Gemma 4 (tools/gemma4/chat_template.jinja: the GGUF's own, llama.cpp's copy)."""
+    step(6, "the tokenizer")
+    tok = d / "gemma4"
+    if not (tok / "tokenizer" / "vocab.json").exists():
+        say("  Writing the tokenizer from the model file ...")
+        import strata_tokenizer
+        strata_tokenizer.extract(str(gguf), str(tok), str(ROOT / "tools" / "gemma4" / "chat_template.jinja"))
+    ok("tokenizer: written from the model file")
+    return tok / "tokenizer"
+
+
+def gemma4_root_form(name: str, about: str, gb: float) -> dict:
+    """A file at the root of Gemma 4's repo (its MTP drafter, its vision tower) as offer_download's form: its bytes and
+    sha256 from Hugging Face's API at the repo's commit, else the file at the repo's head, checked by its own header."""
+    try:
+        import hf_quant
+        sha = hf_quant.commit(GEMMA4_REPO)
+        f = next(x for x in hf_quant.tree(GEMMA4_REPO, sha) if x["path"] == name and x.get("sha256"))
+        return {"about": about, "repo": GEMMA4_REPO, "revision": sha, "folder": "", "files": {name: f["size"]},
+                "sha256": {name: f["sha256"]}, "download_gb": f["size"] / 1e9}
+    except Exception:  # noqa: BLE001 - (no network, an API change: the file by its own header)
+        return {"about": about, "repo": GEMMA4_REPO, "revision": "main", "folder": "", "file": name, "shards": 1,
+                "sha256": {}, "download_gb": gb}
+
+
+def gemma4_mtp_step(a, d: Path) -> Path | None:
+    """(Step 5, after the model) Gemma 4's MTP drafter - unsloth's mtp-gemma-4-26B-A4B-it.gguf (Q8_0, 0.46 GB) in the
+    model's folder, the engine's --mtp: it drafts tokens the model checks, the same answers faster (+7.5-10.6% on an
+    RTX 5060 8 GB, its layers taken from the expert cache) - or None: --drafting off, or not downloaded."""
+    if getattr(a, "drafting", None) == "off":
+        ok("drafter: off (--drafting off)")
+        return None
+    f = d / GEMMA4_MTP
+    if MI.whole_gguf(f) is not None:
+        m = gemma4_root_form(GEMMA4_MTP, f"{GEMMA4_SHOWN}'s MTP drafter (unsloth's Q8_0)", GEMMA4_MTP_GB)
+        if not offer_download(a, f"its MTP drafter ({GEMMA4_MTP_GB:.1f} GB)", d, [f], m):
+            warn("the MTP drafter was not downloaded: the model answers without it (the setup asks again)")
+            return None
+        if MI.whole_gguf(f) is not None:
+            fail(f"{f} is not whole after the download", "run the setup again: it continues")
+    ok(f"drafter: {f.name}, on (the Models page turns it off)")
+    return f
+
+
+def gemma4_vision_form() -> dict:
+    """Gemma 4's vision tower (unsloth's mmproj-F16.gguf at the repo's root) as offer_download's form."""
+    return dict(gemma4_root_form(GEMMA4_MMPROJ, f"{GEMMA4_SHOWN}'s vision tower (it lets the model read pictures): "
+                                                "llama.cpp's mmproj of it", GEMMA4_MMPROJ_GB), format="mmproj")
+
+
+def engine_takes_vision(exe: Path) -> bool:
+    """Whether this mantissa-gemma4 takes --vision (its --help lists it): an engine from before it refuses the flag."""
+    try:
+        r = subprocess.run([str(exe), "--help"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--vision" in (r.stdout or "") + (r.stderr or "")
+
+
+def gemma4_vision_step(a, d: Path, gguf: Path, pc: dict | None = None, llama: Path | None = None) -> dict | None:
+    """Step 7 (on by default since a chat with a picture ran end to end on an RTX 5060; --no-vision: text only): the
+    config's "vision" entry - mantissa-vision with unsloth's mmproj-F16.gguf (in <model folder>/vision) and the GGUF -
+    or None (text only, said why).  The server starts the encoder when a request carries a picture, mantissa-gemma4
+    (--vision) places its rows at the picture's <|image|> tokens.  An engine without --vision: text only."""
+    if getattr(a, "no_vision", False):
+        return None
+    step(7, "images (the vision encoder)")
+    if not engine_takes_vision(GEMMA4_EXE):
+        ok(f"pictures: not with this engine ({GEMMA4_EXE.name} reads text only; {ME} --setup after an update asks "
+           "again)")
+        return None
+    if pc is None or llama is None:
+        if not VEXE.exists():
+            warn(f"this Mantissa came without the vision encoder ({VEXE}): the model reads text only")
+            return None
+    elif not vision_encoder_ready(a, pc, read_json(STAMP), llama):
+        return None
+    vd = d / "vision"
+    f = vd / GEMMA4_MMPROJ
+    if MI.whole_gguf(f) is not None:
+        m = gemma4_vision_form()
+        if not offer_download(a, f"the vision tower ({GEMMA4_MMPROJ_GB:.1f} GB)", vd, [f], m):
+            warn(f"the vision tower was not downloaded: the model reads text only ({ME} --setup asks again)")
+            return None
+        if MI.whole_gguf(f) is not None:
+            fail(f"{f} is not whole after the download", "run the setup again: it continues")
+    ok(f"pictures: ON - the vision encoder {VEXE.name} with {f.name}; it starts only when a picture arrives")
+    return {"exe": str(VEXE), "mmproj": str(f), "model": str(gguf), "gpu": True, "max_tokens": GEMMA4_IMAGE_TOKENS}
+
+
+def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path,
+                        quant: str = GEMMA4_QUANT, vision: dict | None = None, mtp: Path | None = None) -> Path:
+    """mantissa-gemma-4-26b-a4b.json (and its start script): mantissa-gemma4 on the GGUF with the context, on the GPU
+    (its expert cache, chunk and CPU lane its own: the Models page sets them); what the config before says that this
+    setup does not ask (the server's address and key, engine settings set by hand) kept."""
+    step(8, "the configuration" if in_window() else "the configuration and the start script")
+    port = a.port or 8080
+    cfg_path = ROOT / f"{GEMMA4_CONFIG}.json"
+    old = read_json(cfg_path)
+    inst = {"family": "gemma4", "quant": quant}
+    sampling, effort = Q.model_defaults({"installer": inst})
+    args = ["--model", str(gguf), "--max-context", str(ctx)]
+    old_args = [str(x) for x in old.get("args") or []]
+    for f in GEMMA4_KEPT_FLAGS:                        # (the Models page's engine settings, kept)
+        if f in old_args[:-1]:
+            args += [f, old_args[old_args.index(f) + 1]]
+    cfg = {"exe": str(GEMMA4_EXE), "args": args, "cwd": str(ROOT),
+           "tokenizer": str(tok), "model_name": GEMMA4_MODEL_NAME, "gpu": [g["index"]],
+           "sampling": sampling, "reasoning_effort": effort, "lib_dirs": [str(BUILD)], "port": port}
+    if mtp is not None and old.get("mtp_off") and "--mtp" not in old_args:
+        cfg["mtp_off"] = str(mtp)                      # (switched off on the Models page: kept off)
+    elif mtp is not None:
+        args += ["--mtp", str(mtp)]
+    if vision:                                         # (the server adds --vision and caps a picture to the chunk)
+        cfg["vision"] = vision
+        if "--chunk" in args[:-1] and int(args[args.index("--chunk") + 1]) < GEMMA4_IMAGE_TOKENS:
+            del args[args.index("--chunk"):args.index("--chunk") + 2]
+        if "--chunk" not in args:                      # (a picture in one prompt pass: ~130 MB of the expert cache)
+            args += ["--chunk", str(GEMMA4_VISION_CHUNK)]
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if old.get(k) is not None:
             cfg[k] = old[k]
@@ -2512,6 +3334,12 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
     if not in_window():
         ok(f"start script: {script}")
     return cfg_path
+
+
+def gemma4_on_pc(models: Path, quant: str = GEMMA4_QUANT) -> bool:
+    """A Gemma 4 GGUF is on this PC: in the models folder, or where Hugging Face or LM Studio keep it."""
+    name = gemma4_files(quant)[0]
+    return any(gemma4_whole(p) for p in [models / GEMMA4_DIR / name] + MI.elsewhere(name, GEMMA4_REPO))
 
 
 # ------------------------------------------------------------------------------------------------ Qwen4-35B-A3B
@@ -2542,7 +3370,7 @@ def qwen_entry(quant: str = QWEN4) -> dict:
 
 def qwen_kv_gb(ctx: int, quant: str = QWEN4, kv: str = QWEN_KV) -> float:
     """GB of VRAM the context's KV cache takes, INT8 or 4-bit (the GatedDeltaNet layers' state is fixed: ~0.1 GB)."""
-    return ctx * (QWEN4_KV_Q4_BYTES if kv == "q4_0" else QWEN4_KV_BYTES) / 2**30
+    return ctx * (QWEN4_KV_Q4_BYTES if kv in QWEN4_KV_4BIT else QWEN4_KV_BYTES) / 2**30
 
 
 def qwen4_kv_resident(ctx: int, vram: float) -> int | None:
@@ -2553,16 +3381,25 @@ def qwen4_kv_resident(ctx: int, vram: float) -> int | None:
     return max(cells, 4096) if ctx > cells else None
 
 
-def qwen4_kv(ctx: int, vram: float) -> tuple[str, int | None]:
+def qwen4_kv(ctx: int, vram: float, fp4: bool = False) -> tuple[str, int | None]:
     """Qwen4-35B-A3B's KV cache (--kv, --kv-resident): INT8 all in VRAM when it fits QWEN4_KV_VRAM; past that 4-bit
     all in VRAM while that fits QWEN4_KV_Q4_VRAM (8 GB: up to 128K - no pinned RAM copy, so the 18 GiB of experts keep
-    their RAM); past that too INT8 with qwen4_kv_resident's cells in VRAM and the rest streamed from pinned RAM."""
+    their RAM); past that too INT8 with qwen4_kv_resident's cells in VRAM and the rest streamed from pinned RAM.
+    The 4 bits are NVFP4 on cards with FP4 instructions (fp4: qwen4_fp4), q4_0 on the others."""
     resident = qwen4_kv_resident(ctx, vram)
     if resident is None:
         return QWEN_KV, None
     if ctx * QWEN4_KV_Q4_BYTES <= QWEN4_KV_Q4_VRAM * vram * 2**30:
-        return "q4_0", None
+        return ("nvfp4" if fp4 else "q4_0"), None
     return QWEN_KV, resident
+
+
+def qwen4_fp4(gpus: list) -> bool:
+    """The 4-bit KV cache in NVFP4 (--kv nvfp4, the format Qwen4 was trained for) when every card is a Blackwell
+    (compute capability 10.x or 12.x: the RTX 50 series): their FP4 instructions convert it. Measured on the 8 GB laptop
+    (RTX 5070 Laptop, IQ3_XXS, 2026-12-08) against q4_0: needle-in-a-haystack 9/9 both at 32-128K, Italian errors
+    10.1 vs 9.4 per 1,000 words (within the noise), prompts 0-2% faster, decode the same."""
+    return bool(gpus) and all(100 <= int(g.get("arch") or 0) < 130 for g in gpus)
 
 
 def qwen_dir(a, models: Path, prev: dict, quant: str = QWEN4) -> Path:
@@ -2645,9 +3482,10 @@ def qwen_on_pc(models: Path, key: str) -> bool:
     return True
 
 
-def inkling_on_pc(models: Path) -> bool:
+def inkling_on_pc(models: Path, quant: str = INKLING_QUANT) -> bool:
     """(The choices' card) whether Inkling 2 Mini's GGUF is in the models folder, Hugging Face's or LM Studio's."""
-    return any(inkling_whole(p) for p in [models / INKLING_DIR / INKLING_FILE] + MI.elsewhere(INKLING_FILE, INKLING_REPO))
+    name = INKLING_QUANTS[quant][0] if quant in INKLING_QUANTS else f"Inkling-2-Mini-{quant}.gguf"
+    return any(inkling_whole(p) for p in [models / INKLING_DIR / name] + MI.elsewhere(name, INKLING_REPO))
 
 
 def models_on_pc(a, models: Path, keys: list, inkling: bool, roots: list | None = None) -> tuple:
@@ -2879,22 +3717,88 @@ def qwen4_draft_vocab(pack: Path, gguf: Path, env: dict | None = None, force: bo
         say("  (the drafter's head subset could not be written: it drafts over the whole head)")
 
 
-def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None = None, quant: str = QWEN4) -> Path:
+def pack_tools_match(rec: dict, tools: str) -> bool:
+    """Whether a pack's record (PACK_SOURCES) says the pack's tools built it (QWEN_PACK_TOOLS' fingerprint `tools`): a
+    2.0.0 pack's fingerprint of its tools and the drafter's together counts while the pack's are still 2.0.0's
+    (QWEN_PACK_TOOLS_200)."""
+    got = rec.get("tools")
+    return got == tools or (got, tools) == QWEN_PACK_TOOLS_200
+
+
+def mtp_stale(pack: Path, src: Path, first: Path) -> str | None:
+    """Why <pack>/mtp's drafter is to be built again from `src` (Qwen's updated MTP layer, or `first`: the quant's
+    shard 1 with its own), or None.  Its record (Q.MTP_SOURCE) names the file it was built from and the drafter's
+    tools; a drafter from before the record (2.0.0 and older) was built from shard 1."""
+    mtp = pack / "mtp"
+    if not all((mtp / f).exists() for f in ("dense.txt", "experts.bin")):
+        return "not built yet"
+    rec = Q.mtp_source(mtp)
+    if not rec:
+        return None if src == first else "Qwen's updated MTP layer is here"
+    st = src.stat()
+    if src != first and rec.get("refused") == [src.name, st.st_size]:
+        src, st = first, first.stat()                  # (that file failed to build once: shard 1's drafter stays)
+    if rec.get("file") != src.name or rec.get("size") != st.st_size or rec.get("mtime_ns") != st.st_mtime_ns:
+        return "Qwen's updated MTP layer is here" if src != first else f"it was built from {rec.get('file')}"
+    if rec.get("tools") != S.source_hash(QWEN_MTP_TOOLS):
+        return "its tools changed"
+    return None
+
+
+def build_mtp(pack: Path, src: Path, first: Path, layer: str | None, env: dict) -> None:
+    """The MTP drafter in <pack>/mtp (tools/mtp_from_gguf.py) from `src` - Qwen's updated MTP layer (`layer`: its
+    date) or `first`, the quant's shard 1 with its own - and its record (Q.MTP_SOURCE).  When the updated layer's file
+    cannot be read as a drafter, it is built from shard 1 (said)."""
+    mtp = pack / "mtp"
+    (mtp / Q.MTP_SOURCE).unlink(missing_ok=True)       # (a build cut short leaves no record: built again next time)
+    say("  The MTP drafter from " + ("Qwen's updated MTP layer" if src != first else "the model's NextN block") +
+        " (its 256 experts requantized to 2 bits for the drafts; a few minutes) ...")
+    tool = [sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py")]
+    refused = None
+    if src != first and run(tool + ["--gguf", str(src), "--out", str(mtp)], env=env, check=False).returncode != 0:
+        warn(f"{src.name} could not be read as the MTP drafter: it is built from the model's own MTP layer (the one "
+             "before Qwen's update), in windows of 2")
+        refused = [src.name, src.stat().st_size]       # (not tried again for the same file: mtp_stale)
+        src, layer = first, None
+    if src == first:
+        run(tool + ["--gguf", str(first), "--out", str(mtp)], env=env)
+    st = src.stat()
+    rec = {"file": src.name, "path": str(src), "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+           "tools": S.source_hash(QWEN_MTP_TOOLS),
+           "layer": layer if src != first else None}
+    if refused:
+        rec["refused"] = refused
+    (mtp / Q.MTP_SOURCE).write_text(json.dumps(rec, indent=1), encoding="utf-8")
+
+
+def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None = None, quant: str = QWEN4,
+                   mtp_layer: str | None = None) -> Path:
     """tools/iq_pack.py's pack in <model>/pack (the index of every tensor, the small float weights, the tokenizer with
-    the GGUF's chat template), and the MTP drafter built from the GGUF's NextN block (<pack>/mtp, tools/mtp_from_gguf.py;
-    mtp_gguf: a separate MTP head) - built again when its tools or the model files changed."""
+    the GGUF's chat template), and the MTP drafter (<pack>/mtp, tools/mtp_from_gguf.py) built from Qwen's updated MTP
+    layer (mtp_gguf: download_qwen4_mtp.json's file, mtp_layer its date) or else from the GGUF's own NextN block - each
+    built again when its tools or its files changed: the drafter alone when only it is out of date."""
     step(6, "the pack (the engine's index of the model file) and the MTP drafter")
     pack = d / "pack"
     tools = S.source_hash(QWEN_PACK_TOOLS)
-    need = PACK_FILES + ("mtp/dense.txt", "mtp/experts.bin")
-    if not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools and \
-            all((pack / f).exists() for f in need) and pack_stale(pack, files) is None:
+    env = dict(os.environ, MANTISSA_GGUF_PY=str(llama / "gguf-py"))
+    src = mtp_gguf or files[0]
+    rec = read_json(pack / PACK_SOURCES)
+    if not a.repack and pack_tools_match(rec, tools) and all((pack / f).exists() for f in PACK_FILES) and \
+            pack_stale(pack, files) is None:
+        why = mtp_stale(pack, src, files[0])
+        if why is not None:
+            if not os.access(pack, os.W_OK):
+                fail(f"{pack} is not writable: the MTP drafter is written in the pack")
+            say(f"  The pack is ready; the MTP drafter is built again ({why}).")
+            build_mtp(pack, src, files[0], mtp_layer, env)
+        if rec.get("tools") != tools:                  # (a 2.0.0 pack: its record now holds the pack's own)
+            rec["tools"] = tools
+            (pack / PACK_SOURCES).write_text(json.dumps(rec, indent=1), encoding="utf-8")
         ok("pack: ready" if in_window() else f"pack already built: {pack}")
-        qwen4_draft_vocab(pack, files[0], env=dict(os.environ, MANTISSA_GGUF_PY=str(llama / "gguf-py")))
+        qwen4_draft_vocab(pack, files[0], env=env)
         return pack
     if not os.access(d, os.W_OK):
         fail(f"{d} is not writable: the pack is written next to the GGUF file")
-    env = dict(os.environ, MANTISSA_GGUF_PY=str(llama / "gguf-py"))
     say("  The pack: the index of every tensor, the small float weights (about 1.5 GB) and the tokenizer; the experts")
     say("  and the n-gram table stay in the GGUF file.")
     say("  Building the pack (a few minutes) ...")
@@ -2905,10 +3809,7 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
     missing = [f for f in PACK_FILES if not (pack / f).exists()]
     if missing:
         fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
-    say("  The MTP drafter from the model's NextN block (its 256 experts requantized to 2 "
-        "bits for the drafts; a few minutes) ...")
-    run([sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py"), "--gguf", str(mtp_gguf or files[0]),
-         "--out", str(pack / "mtp")], env=env)
+    build_mtp(pack, src, files[0], mtp_layer, env)
     qwen4_draft_vocab(pack, files[0], env=env, force=True)
     run([sys.executable, str(ROOT / "tools" / "make_profile.py"),       # every pair ranked, interleaved across the
          "--out", str(pack / "expert-profile.bin")])                    # layers (40 x 256: the decode windows need one)
@@ -2934,24 +3835,29 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     old = read_json(cfg_path)
     profile = pack / "expert-profile.bin"
     tier = tier or qwen4_tier(max(0.0, qwen4_vram_gib(pc["gpus"]) - ballast_gib(a)))
-    # the Qwen path: the pack, the model file for its native weights and its n-gram table, decode windows of 2 tokens
-    # (the MTP drafter where it measures faster - qwen_draft_calibration), prompts in the tier's chunks, the expert cache
+    # the Qwen path: the pack, the model file for its native weights and its n-gram table, the MTP drafter's decode
+    # windows (Q.qwen4_mtp_spec: 3 tokens from Qwen's updated MTP layer, 2 from the one before) or DFlash 2's, where it
+    # measures faster (qwen_draft_calibration, qwen_dflash2_calibration), prompts in the tier's chunks, the expert cache
     # sized from the free VRAM, the table read unbuffered, the experts all in RAM when they fit; the KV cache as
     # qwen4_kv chose it: --kv-resident, the KV cells past QWEN4_KV_VRAM of the VRAM in pinned RAM; 4-bit, all in VRAM
-    spec = str(QWEN4_DFLASH2_SPEC) if dflash2 else "2"
+    spec = str(QWEN4_DFLASH2_SPEC if dflash2 else Q.qwen4_mtp_spec(pack / "mtp"))
     args = ["--pack", str(pack), "--native", str(gguf), "--ple-gguf", str(ple or gguf), "--spec", spec, "--prefill",
             tier["prefill"], "--expert-cache", "auto", "--max-context", str(ctx), "--kv", kv] + QWEN4_ARGS + \
            ["--vram-reserve-mib", str(getattr(a, "vram_reserve_mib", None) if getattr(a, "vram_reserve_mib", None) is not None
                                         else tier["reserve_mib"])]
     if kv_resident:
         args += ["--kv-resident", str(kv_resident)]
-    elif kv == "q4_0":
+    elif kv in QWEN4_KV_4BIT:
         args += ["--kv-streaming", "off"]
     if profile.exists():
         args += ["--expert-profile", str(profile)]
     # (the engine's server needs the MTP drafter loaded - the setup always builds it; drafting off is --mtp-max-t 1)
     if (pack / "mtp" / "dense.txt").exists():
         args += ["--mtp", str(pack / "mtp")]
+        # (the updated layer's 2-draft windows keep their second draft only when it is likely: Q.QWEN4_MTP_MIN_P.  The
+        #  engine reads it for the MTP's windows alone: DFlash 2 sizes its own)
+        if Q.mtp_source(pack / "mtp").get("layer"):
+            args += ["--spec-min-p", str(Q.QWEN4_MTP_MIN_P)]
     if dflash2:                                        # (the engine then loads it instead of the MTP drafter)
         args += ["--dflash2", str(dflash2)]
     if vision:                                         # (pictures: GENI requests, each image's rows at its pad tokens)
@@ -2976,10 +3882,21 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
            **({"vision": vision} if vision else {})}
-    for k in ("host", "api_key", "cors_origins", "mcp_servers", "layer_split", "dflash2_off"):
+    for k in ("layer_split", "dflash2_off"):
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
+    kept += keep_server_settings(cfg, old, a)
+    port = cfg["port"]
+    # (2.0.1: with the MTP drafter built from Qwen's updated MTP layer and DFlash 2 both on the PC, the two take turns
+    #  by the text - Drafting Auto, the engine's --draft-switch; the MTP's windows its own 3, the engine's default
+    #  there.  On the 8 GB laptop, GSQ-RCO IQ3_XXS, tok/s, new MTP (spec 3, min-p 0.3) / Auto / DFlash 2: code 79.3 /
+    #  81.1 / 68.4, chat 77.4 / 73.3 / 60.8, basalt-bench's conversation 78.6 / 75.5 / 81.0, prose 72.7 / 79.4 / 70.7,
+    #  structured output 103.3 / 147.8 / 158.2.  Drafting off (--mtp-max-t 1) is left as it is)
+    if "--dflash2" in args[:-1] and Q.mtp_source(pack / "mtp").get("layer") and \
+            not ("--mtp-max-t" in args[:-1] and args[args.index("--mtp-max-t") + 1] == "1"):
+        args.append(DRAFT_SWITCH)
+        cfg.pop("dflash2_off", None)                   # (DFlash 2 drafts: nothing waits switched off)
     # (a test's MANTISSA_BALLAST_MIB lasts only as long as the setup that set it: a setup again without it gives the
     #  card its VRAM back)
     env = {k: v for k, v in (old.get("env") or {}).items() if k != N.read_as("MANTISSA_BALLAST_MIB")}
@@ -2993,7 +3910,9 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     if kept and not in_window():
         ok("kept from the config before: " + ", ".join(kept))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M"),
+                        **({"thinking_budget_set": True} if (cfg.get("installer") or {}).get("thinking_budget_set")
+                           else {})}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
@@ -3107,11 +4026,12 @@ def qwen_dflash2_calibration(cfg_path: Path) -> bool | None:
         cfg.pop("dflash2_off", None)
     cfg.setdefault("installer", {})["dflash2_calibration"] = {"dflash2": df, "mtp": mtp, "date": time.strftime("%Y-%m-%d")}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    name = "Auto (the MTP and DFlash 2 by the text)" if DRAFT_SWITCH in args else "DFlash 2"
     if in_window():
-        ok(f"Drafter: DFlash 2, {df:.0f} tok/s against {mtp:.0f} with the MTP drafter on this PC" if use else
-           f"Drafter: the MTP drafter, {mtp:.0f} tok/s against {df:.0f} with DFlash 2 on this PC")
+        ok(f"Drafter: {name}, {df:.0f} tok/s against {mtp:.0f} with the MTP drafter on this PC" if use else
+           f"Drafter: the MTP drafter, {mtp:.0f} tok/s against {df:.0f} with {name} on this PC")
     else:
-        ok(f"DFlash 2 drafter {'ON' if use else 'off (the MTP drafter drafts)'}: {df / mtp:.2f}x the MTP drafter's "
+        ok(f"{name} drafter {'ON' if use else 'off (the MTP drafter drafts)'}: {df / mtp:.2f}x the MTP drafter's "
            "decode on this PC")
     return use
 
@@ -3274,6 +4194,45 @@ def qwen_dflash2_step(a, pc: dict, models: Path) -> Path | None:
     return dd
 
 
+def qwen_mtp_model() -> dict | None:
+    """Qwen's updated MTP layer (QWEN4_MTP_MANIFEST) as offer_download's form, or None when it is not there."""
+    man = read_json(QWEN4_MTP_MANIFEST)
+    if not man.get("files") or not man.get("repo") or not man.get("revision"):
+        return None
+    return {"about": man.get("about") or "the MTP layer of Qwen4-35B-A3B",
+            "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
+            "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
+            "download_gb": sum(v[0] for v in man["files"].values()) / 1e9, "layer": man.get("layer") or "updated"}
+
+
+def qwen_mtp_step(a, models: Path) -> tuple:
+    """Qwen's updated MTP layer (<models folder>/QWEN4_MTP_DIR/mtp-Qwen4-35B-A3B-Q8_0.gguf, the same for every quant),
+    found on the PC as the model is (find_on_pc), else downloaded after a yes like the model: (the file, the layer's
+    date), or (None, None) - said why - when it is skipped (--mtp-from-model) or not downloaded: the MTP drafter is then
+    built from the MTP layer in the quant's own shard 1, the one before Qwen's update."""
+    if getattr(a, "mtp_from_model", False):
+        ok("MTP layer: the model's own (--mtp-from-model)")
+        return None, None
+    m = qwen_mtp_model()
+    if m is None:
+        warn(f"{QWEN4_MTP_MANIFEST} is missing: the MTP drafter is built from the model's own MTP layer")
+        return None, None
+    dd = models / QWEN4_MTP_DIR
+    files = [dd / n for n in m["files"]]
+    find_on_pc(a, [(f, m) for f in files])            # (another Mantissa's folder, Hugging Face's cache: used where it is)
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "Qwen's updated MTP layer", dd, files, m):
+        warn("Qwen's updated MTP layer was not downloaded: the MTP drafter is built from the model's own, the one "
+             f"before ({ME} --setup asks again)")
+        return None, None
+    for f in files:                                    # (offer_download checked the ones it fetched; these too)
+        if not sha256_checked(f, m["sha256"][f.name]):
+            f.unlink(missing_ok=True)
+            fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
+    ok("MTP layer: Qwen's update of " + m["layer"] if in_window() else
+       f"MTP layer: Qwen's update of {m['layer']}: {files[0]} ({m['download_gb']:.1f} GB)")
+    return files[0], m["layer"]
+
+
 def qwen4_cache_gib(vram_gib: float) -> float:
     """GiB of experts a GPU with this VRAM caches (the VRAM less QWEN4_ENGINE_VRAM_GIB and the desktop's reserve)."""
     return max(0.0, vram_gib - QWEN4_ENGINE_VRAM_GIB - qwen4_tier(vram_gib)["reserve_mib"] / 1024)
@@ -3281,16 +4240,17 @@ def qwen4_cache_gib(vram_gib: float) -> float:
 
 def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB) -> str:
     """The largest quant whose experts, less those the GPU caches beyond an 8 GB one's, fit this RAM with
-    QWEN4_RAM_HEADROOM_GIB to spare (16 GB + 32 GB: UD-Q4_K_XL; when none fits, the smallest: GSQ-RCO IQ3_XXS) - and
-    from QWEN4_IQ4_RAM_GIB (a 32 GB PC) never less than UD-IQ4_XS.  On a card under QWEN4_SMALL_VRAM_GIB: UD-IQ4_XS
-    from 32 GB of RAM (2.0.0, Riccardo's choice: the same speed on the 8 GB laptop with DFlash 2, better answers, for
-    20.5 GB to download against 15.5 and 16 GB of RAM against 11), else ISTA-DASLab's GSQ-RCO IQ3_XXS (QWEN4_SMALL):
-    measured on the 8 GB laptop with DFlash 2 against UD-IQ4_XS, the same decode (58.7 / 67.7 / 69.9 tok/s on 65 /
+    QWEN4_RAM_HEADROOM_GIB to spare (16 GB + 32 GB: UD-Q4_K_XL; never one of Q.QWEN4_NOT_RECOMMENDED; when none fits, the smallest: GSQ-RCO IQ3_XXS) - and
+    from QWEN4_IQ4_RAM_GIB (a 32 GB PC) never less than UD-IQ4_XS.  On a card under QWEN4_SMALL_VRAM_GIB, whatever the
+    RAM: ISTA-DASLab's GSQ-RCO IQ3_XXS (QWEN4_SMALL; 2.0.0, Riccardo's choice: UD-IQ4_XS on 32 GB filled the RAM and
+    Windows paged the engine out, see QWEN4_IQ4): measured on the 8 GB laptop with DFlash 2 against UD-IQ4_XS, the same decode (58.7 / 67.7 / 69.9 tok/s on 65 /
     2.2K / 5.5K-token prompts against 56.3 / 68.4 / 68.1; 87.6 on code against 84.4), prompts read 9-15% faster, 3,053
     experts in the cache against 1,780 and about 4 GB more RAM free."""
     room = ram_gib - QWEN4_RAM_HEADROOM_GIB + qwen4_cache_gib(vram_gib) - QWEN4_REF_CACHE_GIB
     best = QWEN_QUANTS[0]
     for key in QWEN_QUANTS:
+        if key in Q.QWEN4_NOT_RECOMMENDED:
+            continue
         try:
             gib = qwen_entry(key).get("experts_gib")
         except (SystemExit, OSError, KeyError, ValueError):
@@ -3299,10 +4259,10 @@ def recommended_qwen_quant(ram_gib: float, vram_gib: float = QWEN4_REF_VRAM_GIB)
             best = key
     iq4 = ram_gib >= QWEN4_IQ4_RAM_GIB and QWEN4_IQ4 in QWEN_UNSLOTH
     if 0 < vram_gib < QWEN4_SMALL_VRAM_GIB:
-        if iq4:
-            return QWEN4_IQ4
         if QWEN4_SMALL in QWEN_UNSLOTH:
             return QWEN4_SMALL
+        if iq4:
+            return QWEN4_IQ4
     if iq4 and QWEN_QUANTS.index(best) < QWEN_QUANTS.index(QWEN4_IQ4):
         return QWEN4_IQ4
     return best
@@ -3314,7 +4274,7 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: flo
     default; --yes: the recommended one on a first setup, else the same as before."""
     given = getattr(a, "qwen_quant", None)
     if given:
-        return given
+        return qwen_quant_key(given)
     before = str((prev.get("installer") or {}).get("qwen_quant") or "").lower()
     if ram_gib is None:
         return before if before in QWEN_UNSLOTH else QWEN4
@@ -3333,10 +4293,70 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: flo
     if not keys:
         return QWEN4
     default = keys.index(before) if before in keys else keys.index(rec) if rec in keys else 0
+    options.append(("Another file ...", None, "Another of unsloth's files for this model, read from Hugging Face: not "
+                                              "tried by Mantissa, its header checked before the download."))
     pick = choose("Which quant?", ["The smaller, the faster on a small GPU; the larger, the closer to the full model.",
                                    f"This PC: {ram_gib:.0f} GB of RAM, {vram_gib:.0f} GB of VRAM."],
                   options, default, a.yes)
-    return keys[pick]
+    if pick < len(keys):
+        return keys[pick]
+    return qwen_another(ask_another(Q.QWEN4_HF_REPO, QWEN_SHOWN, [Q.QWEN4_QUANTS[k] for k in keys]))
+
+
+def qwen_sync() -> None:
+    """QWEN_UNSLOTH, QWEN_QUANTS and QWEN_KEYS with every quant mantissa_quants knows (the files read from Hugging Face
+    by a setup here too: Q.qwen4_hf_register)."""
+    global QWEN_QUANTS, QWEN_KEYS
+    for key, quant in Q.QWEN4_QUANTS.items():
+        if key not in QWEN_UNSLOTH:
+            QWEN_UNSLOTH[key] = (f"Qwen4-35B-A3B-{quant}", ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key),
+                                 QWEN4_MODEL_NAME)
+    QWEN_QUANTS = QWEN_KEYS = tuple(QWEN_UNSLOTH)
+
+
+def qwen_quant_key(quant: str) -> str:
+    """--qwen-quant (or the window's pick) as given -> the setup's key: a key, a listed file by its name (UD-IQ4_XS,
+    iq4_xs), else another of unsloth's files (qwen_another: read from Hugging Face, its header checked)."""
+    q = str(quant).strip()
+    if q.lower() in QWEN_UNSLOTH:
+        return q.lower()
+    hit = next((k for k, v in Q.QWEN4_QUANTS.items() if quant_named([v], q)), None)
+    return hit or qwen_another(q)
+
+
+def qwen_another(quant: str) -> str:
+    """Another of unsloth's Qwen4-35B-A3B files, `quant` as typed: looked up on Hugging Face, its header checked (it
+    fails with what is wrong: an expert type the engine has no kernel for, a geometry it refuses), its manifest written
+    beside the listed ones (tools/qwen/download_qwen4_35b_hf-<quant>.json: the commit, each file's bytes and sha256,
+    the shard that holds the n-gram table, the vision tower of the listed quants) and added to the setup's quants.  Its
+    key (qwen4-35b-hf-<quant>)."""
+    listed = {v: k for k, v in Q.QWEN4_QUANTS.items()}
+    m = hf_another(Q.QWEN4_HF_REPO, QWEN_SHOWN, quant, listed, "mantissa", one_file=False)
+    if isinstance(m, str):
+        return listed[m]
+    hit, names = m["quant"], sorted(m["files"])
+    if len(names) < 2:
+        fail(f"{QWEN_SHOWN} {hit} is one file: the engine reads the n-gram table from a shard of its own",
+             "choose another file")
+    base = read_json(QWEN_UNSLOTH[QWEN4][1])
+    table_sha = ((base.get("files") or {}).get(base.get("ngram")) or [0, None])[1]
+    ngram = next((n for n in names if m["files"][n][1] == table_sha), names[-1])   # (else the last shard: unsloth's)
+    hf = m["manifest"]
+    man = {"_": f"Qwen4-35B-A3B in unsloth's {hit} GGUF, read by the setup from the Hugging Face API ({hf['repo']} at "
+                f"{m['revision']}; each sha256 the file's LFS oid) and its header checked by tools/hf_quant.py: not "
+                "tried by Mantissa.  The n-gram table: its last shard, unless one is the listed quants' table.",
+           "name": f"Qwen4-35B-A3B-{hit}", "model": "Qwen4-35B-A3B", "quant": hit, "repo": hf["repo"],
+           "revision": m["revision"], "folder": m["folder"], "license": base.get("license", "Apache License 2.0"),
+           "about": m["about"], "memory_gb": hf.get("memory_gb"), "experts_gib": m.get("experts_gib"),
+           "files": m["files"], "ngram": ngram, "vision": base.get("vision"),
+           "hf_quant": {"types": m["types"], "checked": time.strftime("%Y-%m-%d")}}
+    key = Q.qwen4_hf_key(hit)
+    path = ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(man, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    Q.qwen4_hf_register(path.parent)
+    qwen_sync()
+    return key
 
 
 def ask_models_dir(models: Path, need_gb: float, sub: str) -> Path:
@@ -3350,13 +4370,15 @@ def ask_models_dir(models: Path, need_gb: float, sub: str) -> Path:
 
 
 def qwen_extras_gb(a, pc: dict, d: Path, models: Path, quant: str) -> float:
-    """GB the setup downloads after the model (the vision tower, the DFlash 2 drafter), not on this PC yet: Mantissa's
-    window asks once for all of it."""
+    """GB the setup downloads after the model (the vision tower, the DFlash 2 drafter, Qwen's updated MTP layer), not
+    on this PC yet: Mantissa's window asks once for all of it."""
     if not in_window():
         return 0.0
     v = None if getattr(a, "no_vision", False) else qwen_vision_model(quant)
     dm = None if getattr(a, "no_dflash2", False) or len(pc["gpus"]) > 1 else qwen_dflash2_model()
-    return sum(x["files"][f.name] / 1e9 for x, where in ((v, d / "vision"), (dm, models / QWEN4_DFLASH2_DIR)) if x
+    mh = None if getattr(a, "mtp_from_model", False) else qwen_mtp_model()
+    return sum(x["files"][f.name] / 1e9 for x, where in ((v, d / "vision"), (dm, models / QWEN4_DFLASH2_DIR),
+                                                         (mh, models / QWEN4_MTP_DIR)) if x
                for f in (where / n for n in x["files"]) if file_incomplete(x, f))
 
 
@@ -3388,12 +4410,12 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     rec = tier["context"]
     card = min(g["vram_gb"] for g in pc["gpus"])
     ctx = choose_context(a, prev_ctx, QWEN4_CONTEXTS, rec, lambda c: qwen4_kv_text(c, card, quant))
-    kv, resident = qwen4_kv(ctx, card)
+    kv, resident = qwen4_kv(ctx, card, qwen4_fp4(pc["gpus"]))
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens" +
        (" (recommended for this PC's VRAM)" if ctx == rec else "") +
        (f"; its KV cache: {qwen_kv_gb(resident, quant):.1f} GB of VRAM for the latest {resident} tokens, the rest "
         f"{qwen_kv_gb(ctx - resident, quant):.1f} GB of RAM" if resident else
-        f"; its KV cache: {qwen_kv_gb(ctx, quant, kv):.1f} GB of VRAM" + (" (4-bit)" if kv == "q4_0" else "")))
+        f"; its KV cache: {qwen_kv_gb(ctx, quant, kv):.1f} GB of VRAM" + (" (4-bit)" if kv in QWEN4_KV_4BIT else "")))
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else N.own_models_dirs(ROOT)[0])
     if in_window() and not a.models_dir and not a.model_dir:
@@ -3412,7 +4434,10 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
         files = qwen_model_step(a, d, quant, models, qwen_extras_gb(a, pc, d, models, quant))
     if files is None:
         return None
-    pack = qwen_pack_step(a, d, files, llama, d / m["mtp"] if m.get("mtp") else None, quant)   # 6
+    mtp_gguf, mtp_layer = qwen_mtp_step(a, models)
+    if mtp_gguf is None and m.get("mtp"):              # (a quant whose manifest names a separate MTP head of its own)
+        mtp_gguf = d / m["mtp"]
+    pack = qwen_pack_step(a, d, files, llama, mtp_gguf, quant, mtp_layer)   # 6
     dflash2 = qwen_dflash2_step(a, pc, models)
     vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant)                    # 7
     keep = next((c for c in configs() if config_family(read_json(c)) == "qwen"), None) \
@@ -3424,6 +4449,7 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     cfg_path = write_config_qwen(a, pc, meta, pack, files[0], ctx, models, d, vision, quant,
                                  d / m["ngram"], resident, kv, tier, dflash2)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
+        dflash2 = "--dflash2" in (read_json(cfg_path).get("args") or [])[:-1]   # (the drafter the config drafts with)
         how = drafting_choice(a, "the DFlash 2 drafter" if dflash2 else "the MTP drafter", "10-40")
         if how != "measure":
             keep_drafting(cfg_path, how == "on")
@@ -3450,17 +4476,52 @@ def mantissa_version() -> str:
     return (HERE / "VERSION").read_text(encoding="utf-8").strip() if (HERE / "VERSION").exists() else "?"
 
 
+def banner_model(a) -> str:
+    """The model the first line names: the config's (--bench, --report, a start: --config, else the most recently
+    used), or the one a setup was asked for (--model, --qwen-quant / --inkling-quant / --gemma4-quant); Qwen4-35B-A3B
+    where it is the only one this Mantissa runs; else "your model"."""
+    family = getattr(a, "family", None) or ("gemma4" if getattr(a, "gemma4_quant", None) else
+                                            "ik2" if getattr(a, "inkling_quant", None) else
+                                            "qwen" if getattr(a, "qwen_quant", None) else None)
+    if family is None and not (getattr(a, "setup", False) or getattr(a, "model", None)):
+        cfgs = [a.config] if getattr(a, "config", None) is not None else configs()
+        cfg = read_json(cfgs[0]) if cfgs else {}
+        family = config_family(cfg) if cfg else None
+    if family is None:
+        return QWEN_SHOWN if not (IK2_EXE.exists() or GEMMA4_EXE.exists()) else "your model"
+    return {"qwen": QWEN_SHOWN, "ik2": INKLING_SHOWN, "gemma4": GEMMA4_SHOWN}.get(family, "your model")
+
+
 def model_option(a) -> str | None:
     """--model as typed -> what the setup reads (in place): a.qwen_quant the files it names.  The error for a name it
     does not know, or for files --qwen-quant names otherwise; else None."""
     if not a.model:
         return None
-    if a.model.strip().lower() in INKLING_IDS:
+    if a.model.strip().lower() in INKLING_IDS or inkling_quant_of(a.model):
         if getattr(a, "qwen_quant", None):
             return f"--model {a.model} is Inkling 2 Mini, but --qwen-quant names Qwen4-35B-A3B's files: give one of them"
+        q, given = inkling_quant_of(a.model), getattr(a, "inkling_quant", None)
+        if q and given and quant_named([q], given) is None:
+            return f"--model {a.model} is {INKLING_SHOWN} {q}, but --inkling-quant says {given}: give one of them"
+        if q:
+            a.inkling_quant = q
         a.family = "ik2"
         return None
+    if a.model.strip().lower() in GEMMA4_IDS or gemma4_quant_of(a.model):
+        if getattr(a, "qwen_quant", None):
+            return f"--model {a.model} is {GEMMA4_SHOWN}, but --qwen-quant names Qwen4-35B-A3B's files: give one of them"
+        q, given = gemma4_quant_of(a.model), getattr(a, "gemma4_quant", None)
+        if q and given and given != q:
+            return f"--model {a.model} is {GEMMA4_SHOWN} {q}, but --gemma4-quant says {given}: give one of them"
+        if q:
+            a.gemma4_quant = q
+        a.family = "gemma4"
+        return None
     hit = Q.resolve(a.model)
+    low = a.model.strip().lower()
+    if hit is None and low.startswith("qwen4-35b-") and len(low) > len("qwen4-35b-a3b-"):
+        rest = low.removeprefix("qwen4-35b-").removeprefix("a3b-")   # (another of unsloth's files: on Hugging Face)
+        hit = ("qwen", next((k for k, v in Q.QWEN4_QUANTS.items() if quant_named([v], rest)), None) or rest.upper())
     if hit is None:
         return f"--model {a.model}: not a model this setup knows - " + ", ".join(QWEN_KEYS)
     _family, key = hit
@@ -3497,12 +4558,22 @@ def main() -> int:
     ap.add_argument("--no-search", action="store_true",
                     help="the setup does not look on this PC for the model's files before downloading them (it looks "
                          "where Lumo does: Hugging Face's and LM Studio's folders, then every drive, by name and size)")
+    ap.add_argument("--gemma4-quant", default=None, metavar="QUANT",
+                    help=f"Gemma 4 26B-A4B's file: {', '.join(GEMMA4_QUANTS)} (default {GEMMA4_QUANT}), or any other of "
+                         f"{GEMMA4_REPO}'s, its header checked on Hugging Face first; implies --model {GEMMA4_IDS[0]}")
+    ap.add_argument("--gemma4-vision", action="store_true",
+                    help="Gemma 4: set up its vision tower (unsloth's mmproj-F16.gguf, 1.2 GB) so that it reads "
+                         "pictures - the default now (--no-vision: text only)")
+    ap.add_argument("--inkling-quant", default=None, metavar="QUANT",
+                    help=f"Inkling 2 Mini's file: {INKLING_QUANT} (the default, the one Mantissa was run on) or any other "
+                         f"of {INKLING_REPO}'s, its header checked on Hugging Face first; implies --model {INKLING_IDS[0]}")
     ap.add_argument("--download-model", action="store_true",
                     help="download the model without asking (the commands and the size are still printed)")
     ap.add_argument("--model", metavar="MODEL",
                     help=f"which model (default: {QWEN4}): " + ", ".join(Q.QWEN4_IDS[:2]) +
-                         f", or {INKLING_IDS[0]} (Inkling 2 Mini, where its engine is there: Mantissa for Windows)")
-    ap.add_argument("--qwen-quant", choices=list(QWEN_KEYS),
+                         f", {INKLING_IDS[0]} (Inkling 2 Mini, where its engine is there: Mantissa for Windows) or "
+                         f"{GEMMA4_IDS[0]} (Gemma 4 26B-A4B, where its engine is there)")
+    ap.add_argument("--qwen-quant", metavar="QUANT",
                     help=f"Qwen's files: one of the GGUFs of Qwen4-35B-A3B - qwen4-35b-gsq-iq3_xxs = ISTA-DASLab's "
                          "GSQ-RCO IQ3_XXS (~27 GB with unsloth's n-gram table, the least RAM; the one for a GPU under "
                          "10 GB with less than 32 GB of RAM), qwen4-35b-iq4_xs = UD-IQ4_XS (~32 GB; the one for a GPU "
@@ -3516,6 +4587,9 @@ def main() -> int:
                                                              "its files)")
     ap.add_argument("--no-dflash2", action="store_true", help="Qwen4-35B-A3B: draft with the MTP drafter, not the "
                                                               "DFlash 2 block drafter (saves its 0.8 GB download)")
+    ap.add_argument("--mtp-from-model", action="store_true",
+                    help="Qwen4-35B-A3B: build the MTP drafter from the MTP layer in the model's own file (the one before "
+                         "Qwen's 2026-12-07 update), without downloading the updated one (2.0 GB)")
     ap.add_argument("--models-dir", help="where downloaded models go, each in a folder named after it (default: "
                                          "Mantissa-data/models next to this folder); use a fast NVMe SSD")
     ap.add_argument("--gpu", type=int, help="run on this one GPU (nvidia-smi's numbering)")
@@ -3551,7 +4625,7 @@ def main() -> int:
     ap.add_argument("--drafting", choices=("measure", "on", "off"),
                     help="the MTP drafter: measure = the speed calibration keeps it only if it is faster on this PC "
                          "(the default with --yes; asked otherwise), on = draft with it, off = without it - both skip "
-                         "the measuring")
+                         "the measuring.  Gemma 4: its MTP drafter is downloaded and on unless off")
     ap.add_argument("--no-speed-calibration", action="store_true",
                     help="the same as --drafting on: draft with the drafter without measuring it")
     ap.add_argument("--config", type=Path, help="the installed JSON config to start (its run-mantissa-<model>.sh does), or "
@@ -3575,7 +4649,7 @@ def main() -> int:
         sys.stdout.flush()
         os.execve("/bin/sh", ["/bin/sh", str(HERE / "mantissa.sh"), *sys.argv[1:]], dict(os.environ, MANTISSA_SH="1"))
     version = mantissa_version()
-    say(f"v{version} - {QWEN_SHOWN} on your own GPU(s).")
+    say(f"v{version} - {banner_model(a)} on your own GPU(s).")
     if a.report:
         return report(version, a.config)
     if a.import_model:

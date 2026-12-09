@@ -1,0 +1,311 @@
+// tests/core/model_spec_test.cpp - ModelSpec read from synthetic GGUF headers (no weights, no GPU): the four kinds of
+// model it is the common description of, written with their own metadata names and tensor names.
+//
+//   1. Gemma 4 26B-A4B: 25 sliding layers (window 1024, 8 KV heads of 256) and 5 full ones (2 KV heads of 512, no
+//      attn_v: V = K, rope_freqs), a MoE of 8 of 128 experts with a dense block beside it, post-norms, the output scale,
+//      soft-capped logits, the head tied to the embedding;
+//   2. Qwen4-35B-A3B: Gated DeltaNet and QSA (an indexer) layers where their tensors are, a shared expert, the MTP
+//      layer after them counted apart;
+//   3. a Qwen3-MoE-shaped model: plain GQA on every layer, q/k norms, 8 of 128 experts and no shared one;
+//   4. a DeepSeek-V3-shaped model: MLA (q and kv ranks), three dense layers first, then sigmoid-gated experts with a
+//      bias and a shared expert;
+//   5. a file with no layer this reader knows is refused, saying so.
+#include "strata/core/model_spec.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace strata::core;
+
+namespace {
+int g_fail = 0;
+void check(bool ok, const std::string& what) {
+    std::printf("  %-90s %s\n", what.c_str(), ok ? "ok" : "FAIL");
+    if (!ok) ++g_fail;
+}
+
+template <class T> void put(std::vector<uint8_t>& b, T v) {
+    const auto n = b.size();
+    b.resize(n + sizeof(T));
+    std::memcpy(b.data() + n, &v, sizeof(T));
+}
+void put_str(std::vector<uint8_t>& b, const std::string& s) {
+    put<uint64_t>(b, s.size());
+    b.insert(b.end(), s.begin(), s.end());
+}
+
+// metadata values: a U32, an F32, a string, or an array of U32 / BOOL
+struct Kv {
+    std::string key;
+    int kind;                    // 0 u32, 1 f32, 2 string, 3 u32 array, 4 bool array
+    double num = 0;
+    std::string s;
+    std::vector<uint32_t> arr;
+};
+Kv U(const std::string& k, double v) { return {k, 0, v, {}, {}}; }
+Kv F(const std::string& k, double v) { return {k, 1, v, {}, {}}; }
+Kv S(const std::string& k, const std::string& v) { return {k, 2, 0, v, {}}; }
+Kv A(const std::string& k, std::vector<uint32_t> v) { return {k, 3, 0, {}, std::move(v)}; }
+Kv B(const std::string& k, std::vector<uint32_t> v) { return {k, 4, 0, {}, std::move(v)}; }
+
+struct T { std::string name; std::vector<uint64_t> shape; };
+
+ModelSpec read(const std::vector<Kv>& kv, const std::vector<T>& ts, const char* file, bool& ok, std::string& err) {
+    std::vector<uint8_t> b;
+    put<uint32_t>(b, 0x46554747u);
+    put<uint32_t>(b, 3);
+    put<uint64_t>(b, ts.size());
+    put<uint64_t>(b, kv.size());
+    for (const Kv& k : kv) {
+        put_str(b, k.key);
+        switch (k.kind) {
+        case 0: put<uint32_t>(b, 4); put<uint32_t>(b, (uint32_t) k.num); break;
+        case 1: put<uint32_t>(b, 6); put<float>(b, (float) k.num); break;
+        case 2: put<uint32_t>(b, 8); put_str(b, k.s); break;
+        default:
+            put<uint32_t>(b, 9);
+            put<uint32_t>(b, k.kind == 3 ? 4 : 7);
+            put<uint64_t>(b, k.arr.size());
+            for (uint32_t x : k.arr) {
+                if (k.kind == 3) put<uint32_t>(b, x);
+                else put<uint8_t>(b, (uint8_t) x);
+            }
+        }
+    }
+    for (size_t i = 0; i < ts.size(); ++i) {
+        put_str(b, ts[i].name);
+        put<uint32_t>(b, (uint32_t) ts[i].shape.size());
+        for (uint64_t d : ts[i].shape) put<uint64_t>(b, d);
+        put<uint32_t>(b, 0);            // F32 (no data is read)
+        put<uint64_t>(b, 32 * i);
+    }
+    b.resize((b.size() + 31) / 32 * 32 + 32 * ts.size(), 0);
+    const auto path = std::filesystem::temp_directory_path() / file;
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize) b.size());
+    ModelSpec spec;
+    {
+        strata::GgufFile g(path.string());
+        ok = read_model_spec(g, spec, err);
+    }
+    std::filesystem::remove(path);
+    return spec;
+}
+
+void blk(std::vector<T>& ts, int l, const std::string& n, std::vector<uint64_t> shape) {
+    ts.push_back({"blk." + std::to_string(l) + "." + n + ".weight", std::move(shape)});
+}
+}  // namespace
+
+int main() {
+    std::printf("model_spec_test\n");
+    {   // 1. Gemma 4 26B-A4B
+        const int L = 30, E = 2816;
+        std::vector<uint32_t> pat, kvh;
+        for (int l = 0; l < L; ++l) { pat.push_back(l % 6 != 5); kvh.push_back(l % 6 == 5 ? 2 : 8); }
+        std::vector<Kv> kv = {S("general.architecture", "gemma4"), S("general.name", "Gemma-4-26B-A4B-It"),
+                              U("gemma4.block_count", L), U("gemma4.embedding_length", E),
+                              U("gemma4.attention.head_count", 16), A("gemma4.attention.head_count_kv", kvh),
+                              U("gemma4.attention.key_length", 512), U("gemma4.attention.value_length", 512),
+                              U("gemma4.attention.key_length_swa", 256), U("gemma4.attention.value_length_swa", 256),
+                              U("gemma4.attention.sliding_window", 1024), B("gemma4.attention.sliding_window_pattern", pat),
+                              U("gemma4.rope.dimension_count", 512), U("gemma4.rope.dimension_count_swa", 256),
+                              F("gemma4.rope.freq_base", 1e6), F("gemma4.rope.freq_base_swa", 1e4),
+                              F("gemma4.attention.layer_norm_rms_epsilon", 1e-6), U("gemma4.expert_count", 128),
+                              U("gemma4.expert_used_count", 8), U("gemma4.expert_feed_forward_length", 704),
+                              U("gemma4.feed_forward_length", 2112), F("gemma4.final_logit_softcapping", 30)};
+        std::vector<T> ts = {{"token_embd.weight", {E, 262144}}, {"rope_freqs.weight", {256}}};
+        for (int l = 0; l < L; ++l) {
+            const bool full = l % 6 == 5;
+            const uint64_t D = full ? 512 : 256, kvn = full ? 2 : 8;
+            blk(ts, l, "attn_q", {E, 16 * D});
+            blk(ts, l, "attn_k", {E, kvn * D});
+            if (!full) blk(ts, l, "attn_v", {E, kvn * D});
+            blk(ts, l, "attn_output", {16 * D, E});
+            blk(ts, l, "attn_q_norm", {D});
+            blk(ts, l, "attn_k_norm", {D});
+            blk(ts, l, "post_attention_norm", {E});
+            blk(ts, l, "ffn_gate", {E, 2112});
+            blk(ts, l, "ffn_up", {E, 2112});
+            blk(ts, l, "ffn_down", {2112, E});
+            blk(ts, l, "ffn_gate_inp", {E, 128});
+            blk(ts, l, "ffn_gate_up_exps", {E, 1408, 128});
+            blk(ts, l, "ffn_down_exps", {704, E, 128});
+            blk(ts, l, "post_ffw_norm", {E});
+            blk(ts, l, "layer_output_scale", {1});
+        }
+        bool ok; std::string err;
+        const ModelSpec s = read(kv, ts, "strata_spec_gemma4.gguf", ok, err);
+        check(ok, "Gemma 4 26B-A4B is read" + (ok ? std::string() : ": " + err));
+        if (ok) {
+            check(s.n_layer == 30 && s.n_embd == E && s.n_vocab == 262144, "30 layers, 2816 wide, vocab 262144");
+            check(s.count(AttnKind::Sliding) == 25 && s.count(AttnKind::Full) == 5, "25 sliding and 5 full layers");
+            const AttnSpec& a0 = s.layers[0].attn;
+            const AttnSpec& a5 = s.layers[5].attn;
+            check(a0.window == 1024 && a0.n_head == 16 && a0.n_head_kv == 8 && a0.head_k == 256 && !a0.v_is_k &&
+                  a0.rope.n_rot == 256 && a0.rope.base == 1e4 && !a0.rope.freq_factors,
+                  "a sliding layer: window 1024, 16 / 8 heads of 256, rope 256 base 1e4");
+            check(a5.window == 0 && a5.n_head_kv == 2 && a5.head_k == 512 && a5.v_is_k && a5.rope.n_rot == 512 &&
+                  a5.rope.base == 1e6 && a5.rope.freq_factors,
+                  "a full layer: 2 KV heads of 512, V = K, rope 512 base 1e6 with its factors");
+            check(a0.q_norm && a0.k_norm && a0.scale == 1.0f && a0.v_norm && a5.v_norm, "q / k norms, V normed, logits unscaled");
+            const FfnSpec& f = s.layers[0].ffn;
+            check(f.kind == FfnKind::Moe && f.n_expert == 128 && f.n_used == 8 && f.n_ff_exp == 704 && f.n_ff == 2112 &&
+                  f.gate_up_fused && f.act == Activation::GeluTanh && f.gating == Gating::Softmax,
+                  "8 of 128 experts 704 wide (gate+up fused), a dense GELU block 2112 beside them");
+            check(s.layers[0].post_attn_norm && s.layers[0].post_ffn_norm && s.layers[0].out_scale,
+                  "post-attention / post-FFN norms and the layer's output scale");
+            check(s.logit_softcap == 30 && s.tied_head && s.embed_scaled, "logits capped at 30, head tied, embedding scaled");
+        }
+        std::printf("%s", describe(s).c_str());
+    }
+    {   // 2. Qwen4-35B-A3B: GDN / QSA by tensors, the MTP layer apart
+        const int L = 40, E = 2048;
+        std::vector<Kv> kv = {S("general.architecture", "qwen4exp"), U("qwen4exp.block_count", L + 1),
+                              U("qwen4exp.nextn_predict_layers", 1), U("qwen4exp.embedding_length", E),
+                              U("qwen4exp.attention.head_count", 16), U("qwen4exp.attention.head_count_kv", 2),
+                              U("qwen4exp.attention.key_length", 256), U("qwen4exp.attention.value_length", 256),
+                              U("qwen4exp.rope.dimension_count", 64), F("qwen4exp.rope.freq_base", 1e7),
+                              U("qwen4exp.expert_count", 256), U("qwen4exp.expert_used_count", 8),
+                              U("qwen4exp.expert_feed_forward_length", 512),
+                              U("qwen4exp.expert_shared_feed_forward_length", 512)};
+        std::vector<T> ts = {{"token_embd.weight", {E, 248320}}, {"output.weight", {E, 248320}}};
+        for (int l = 0; l <= L; ++l) {
+            if (l % 4 == 3 || l == L) {
+                blk(ts, l, "attn_q", {E, 16 * 256 * 2});   // (Q and its gate)
+                blk(ts, l, "attn_k", {E, 512});
+                blk(ts, l, "attn_v", {E, 512});
+                blk(ts, l, "attn_q_norm", {256});
+                blk(ts, l, "attn_k_norm", {256});
+                if (l < L) { blk(ts, l, "indexer.q_proj", {E, 512}); blk(ts, l, "indexer.k_proj", {E, 128}); }
+            } else {
+                blk(ts, l, "attn_qkv", {E, 8192});
+                blk(ts, l, "attn_gate", {E, 4096});
+                blk(ts, l, "ssm_conv1d", {4, 8192});
+                blk(ts, l, "ssm_beta", {E, 32});
+                blk(ts, l, "ssm_a", {32});
+            }
+            blk(ts, l, "ffn_gate_inp", {E, 256});
+            blk(ts, l, "ffn_gate_exps", {E, 512, 256});
+            blk(ts, l, "ffn_up_exps", {E, 512, 256});
+            blk(ts, l, "ffn_down_exps", {512, E, 256});
+            blk(ts, l, "ffn_gate_shexp", {E, 512});
+            blk(ts, l, "ffn_up_shexp", {E, 512});
+            blk(ts, l, "ffn_down_shexp", {512, E});
+        }
+        bool ok; std::string err;
+        const ModelSpec s = read(kv, ts, "strata_spec_qwen4.gguf", ok, err);
+        check(ok, "Qwen4-35B-A3B is read" + (ok ? std::string() : ": " + err));
+        if (ok) {
+            check(s.n_layer == 40 && s.n_nextn == 1, "40 layers and the MTP layer apart");
+            check(s.count(AttnKind::GatedDeltaNet) == 30 && s.count(AttnKind::Qsa) == 10 && s.layers[3].attn.kind == AttnKind::Qsa,
+                  "30 Gated DeltaNet layers, 10 QSA (layer 3 the first)");
+            check(s.layers[3].attn.n_head == 16 && s.layers[3].attn.n_head_kv == 2 && s.layers[3].attn.head_k == 256 &&
+                  s.layers[3].attn.rope.n_rot == 64 && s.layers[3].attn.rope.base == 1e7,
+                  "QSA: 16 / 2 heads of 256 (Q's gate not counted as heads), rope 64 base 1e7");
+            const FfnSpec& f = s.layers[0].ffn;
+            check(f.kind == FfnKind::Moe && f.n_used == 8 && f.n_expert == 256 && f.n_shared == 1 && f.n_ff_shexp == 512 &&
+                  f.n_ff == 0 && !f.gate_up_fused, "8 of 256 experts and a shared one 512 wide");
+            check(!s.tied_head && s.layers[0].attn.output_gate == false, "its own head; a GDN layer's gate is GDN's");
+        }
+        std::printf("%s", describe(s).c_str());
+    }
+    {   // 3. Qwen3-MoE-shaped
+        const int L = 4, E = 2048;
+        std::vector<Kv> kv = {S("general.architecture", "qwen3moe"), U("qwen3moe.block_count", L),
+                              U("qwen3moe.embedding_length", E), U("qwen3moe.attention.head_count", 32),
+                              U("qwen3moe.attention.head_count_kv", 4), U("qwen3moe.attention.key_length", 128),
+                              U("qwen3moe.attention.value_length", 128), F("qwen3moe.rope.freq_base", 1e6),
+                              U("qwen3moe.expert_count", 128), U("qwen3moe.expert_used_count", 8),
+                              U("qwen3moe.expert_feed_forward_length", 768)};
+        std::vector<T> ts = {{"token_embd.weight", {E, 151936}}, {"output.weight", {E, 151936}}};
+        for (int l = 0; l < L; ++l) {
+            blk(ts, l, "attn_q", {E, 4096});
+            blk(ts, l, "attn_k", {E, 512});
+            blk(ts, l, "attn_v", {E, 512});
+            blk(ts, l, "attn_q_norm", {128});
+            blk(ts, l, "attn_k_norm", {128});
+            blk(ts, l, "ffn_gate_inp", {E, 128});
+            blk(ts, l, "ffn_gate_exps", {E, 768, 128});
+            blk(ts, l, "ffn_up_exps", {E, 768, 128});
+            blk(ts, l, "ffn_down_exps", {768, E, 128});
+        }
+        bool ok; std::string err;
+        const ModelSpec s = read(kv, ts, "strata_spec_qwen3moe.gguf", ok, err);
+        check(ok && s.count(AttnKind::Full) == 4, "Qwen3-MoE: 4 full GQA layers");
+        if (ok) {
+            const AttnSpec& a = s.layers[0].attn;
+            check(a.n_head == 32 && a.n_head_kv == 4 && a.head_k == 128 && a.rope.n_rot == 128 && a.q_norm && a.scale == 0,
+                  "32 / 4 heads of 128, rope on all 128 dims, q / k norms, 1/sqrt(d)");
+            check(s.layers[0].ffn.n_shared == 0 && s.layers[0].ffn.act == Activation::SwiGlu && !s.embed_scaled,
+                  "SwiGLU experts, no shared one, the embedding unscaled");
+        }
+        std::printf("%s", describe(s).c_str());
+    }
+    {   // 4. DeepSeek-V3-shaped (MLA)
+        const int L = 5, E = 7168;
+        std::vector<Kv> kv = {S("general.architecture", "deepseek2"), U("deepseek2.block_count", L),
+                              U("deepseek2.embedding_length", E), U("deepseek2.attention.head_count", 128),
+                              U("deepseek2.attention.head_count_kv", 128), U("deepseek2.attention.key_length", 192),
+                              U("deepseek2.attention.value_length", 128), U("deepseek2.attention.q_lora_rank", 1536),
+                              U("deepseek2.attention.kv_lora_rank", 512), U("deepseek2.rope.dimension_count", 64),
+                              U("deepseek2.leading_dense_block_count", 3), U("deepseek2.expert_count", 256),
+                              U("deepseek2.expert_used_count", 8), U("deepseek2.expert_feed_forward_length", 2048),
+                              U("deepseek2.expert_shared_count", 1), U("deepseek2.expert_gating_func", 2),
+                              F("deepseek2.expert_weights_scale", 2.5), U("deepseek2.feed_forward_length", 18432)};
+        std::vector<T> ts = {{"token_embd.weight", {E, 129280}}, {"output.weight", {E, 129280}}};
+        for (int l = 0; l < L; ++l) {
+            blk(ts, l, "attn_q_a", {E, 1536});
+            blk(ts, l, "attn_q_a_norm", {1536});
+            blk(ts, l, "attn_q_b", {1536, 128 * 192});
+            blk(ts, l, "attn_kv_a_mqa", {E, 576});
+            blk(ts, l, "attn_kv_a_norm", {512});
+            blk(ts, l, "attn_k_b", {128, 512, 128});
+            blk(ts, l, "attn_v_b", {512, 128, 128});
+            blk(ts, l, "attn_output", {128 * 128, E});
+            if (l < 3) {
+                blk(ts, l, "ffn_gate", {E, 18432});
+                blk(ts, l, "ffn_up", {E, 18432});
+                blk(ts, l, "ffn_down", {18432, E});
+            } else {
+                blk(ts, l, "ffn_gate_inp", {E, 256});
+                blk(ts, l, "exp_probs_b", {256});
+                blk(ts, l, "ffn_gate_exps", {E, 2048, 256});
+                blk(ts, l, "ffn_up_exps", {E, 2048, 256});
+                blk(ts, l, "ffn_down_exps", {2048, E, 256});
+                blk(ts, l, "ffn_gate_shexp", {E, 2048});
+                blk(ts, l, "ffn_up_shexp", {E, 2048});
+                blk(ts, l, "ffn_down_shexp", {2048, E});
+            }
+        }
+        bool ok; std::string err;
+        const ModelSpec s = read(kv, ts, "strata_spec_deepseek.gguf", ok, err);
+        check(ok && s.count(AttnKind::Mla) == 5, "DeepSeek-V3: 5 MLA layers");
+        if (ok) {
+            const AttnSpec& a = s.layers[0].attn;
+            check(!a.rope.neox && a.q_lora_rank == 1536 && a.kv_lora_rank == 512 && a.head_rope == 64 && a.head_k == 192 && a.head_v == 128,
+                  "q rank 1536, latent 512, rope 64, heads 192 / 128");
+            check(s.count(FfnKind::Dense) == 3 && s.layers[0].ffn.n_ff == 18432, "three dense layers 18432 wide first");
+            const FfnSpec& f = s.layers[4].ffn;
+            check(f.kind == FfnKind::Moe && f.gating == Gating::Sigmoid && f.expert_bias && f.n_shared == 1 &&
+                  f.n_ff_shexp == 2048 && f.weights_scale == 2.5f,
+                  "then sigmoid-gated experts with a bias, one shared expert, weights scaled 2.5");
+        }
+        std::printf("%s", describe(s).c_str());
+    }
+    {   // 5. nothing this reader knows
+        std::vector<Kv> kv = {S("general.architecture", "mystery"), U("mystery.block_count", 2),
+                              U("mystery.embedding_length", 64)};
+        std::vector<T> ts = {{"blk.0.foo.weight", {64}}, {"blk.1.foo.weight", {64}}};
+        bool ok; std::string err;
+        read(kv, ts, "strata_spec_mystery.gguf", ok, err);
+        check(!ok && err.find("no layer has attention") != std::string::npos, "an unknown file is refused: " + err);
+    }
+    std::printf("model_spec_test: %s\n", g_fail ? "FAILED" : "all passed");
+    return g_fail ? 1 : 0;
+}

@@ -237,6 +237,9 @@ NGRAM_SHA = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
 # unsloth's Q3 / Q4 GGUFs of Qwen4-35B-A3B: key -> (quant, shard 1's size, its sha256, experts GiB), from the files'
 # headers and the Hugging Face API at Q4_REV (bench/qwen4-quants.md)
 GSQ = "qwen4-35b-gsq-iq3_xxs"   # ISTA-DASLab's GSQ-RCO IQ3_XXS: tested on its own (test_gsq_rco)
+Q5 = "qwen4-35b-q5_k_m"          # unsloth's UD-Q5_K_M: at another revision, tested on its own (test_q5_k_m)
+SMALL = ("qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs", "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s",
+         "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl")                    # unsloth's smallest, tested on the GPU
 QUANTS = {
     "qwen4-35b-iq3_xxs": ("UD-IQ3_XXS", 17214963808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb", 13.2),
     "qwen4-35b-iq3_s": ("UD-IQ3_S", 18288935008, "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74", 14.5),
@@ -265,7 +268,7 @@ class Qwen4Quants(unittest.TestCase):
         shutil.rmtree(self.d, ignore_errors=True)
 
     def test_manifests(self):
-        self.assertEqual(mantissa.QWEN_QUANTS, (GSQ, *QUANTS))   # (smallest first: the setup's menu order)
+        self.assertEqual(mantissa.QWEN_QUANTS, (GSQ, *SMALL, *QUANTS, Q5))   # (smallest first: the setup's menu order)
         for key, (quant, size, sha, gib) in QUANTS.items():
             m = mantissa.qwen_entry(key)
             s1, s2 = (f"Qwen4-35B-A3B-{quant}-0000{i}-of-00002.gguf" for i in (1, 2))
@@ -294,8 +297,10 @@ class Qwen4Quants(unittest.TestCase):
         """The n-gram shard of any quant is found, by its sha256, under another quant's name in that quant's folder."""
         names = mantissa.qwen_same_file(NGRAM_SHA, "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf")
         self.assertEqual(names[0], "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf")
-        # unsloth's eight, and ISTA-DASLab's GSQ-RCO IQ3_XXS, whose shard 2 is unsloth's table under its own name
-        self.assertEqual(len(names), len(QUANTS) + 1)
+        # unsloth's eight, its four smallest, and ISTA-DASLab's GSQ-RCO IQ3_XXS and unsloth's UD-Q5_K_M, whose
+        # shard 2 is the table under their own names
+        self.assertEqual(len(names), len(QUANTS) + len(SMALL) + 2)
+        self.assertIn("Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf", names)
         self.assertIn("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", names)
         self.assertEqual(mantissa.qwen_same_file(QUANTS[Q4][2], "x.gguf"), ["x.gguf", Q4_SHARDS[0]])
 
@@ -317,6 +322,25 @@ class Qwen4Quants(unittest.TestCase):
             "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"))
         self.assertEqual(mantissa.QWEN_UNSLOTH[GSQ][0], "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS")
         self.assertEqual(mantissa.qwen_vision_model(GSQ)["sha256"], mantissa.qwen_vision_model(Q4)["sha256"])
+
+    def test_q5_k_m(self):
+        """unsloth's UD-Q5_K_M: last in the menu (the largest), shard 1 at the revision with Qwen's MTP update, shard 2
+        the IQ4_NL n-gram table every quant shares (not unsloth's Q5 one), fetched from UD-IQ4_XS under unsloth's name."""
+        self.assertEqual(mantissa.QWEN_QUANTS[-1], Q5)
+        self.assertEqual(Q.resolve("qwen4-35b-a3b-ud-q5_k_m"), ("qwen", Q5))
+        self.assertEqual(Q.shown("qwen", Q5), "Qwen4-35B-A3B · unsloth UD-Q5_K_M")
+        m = mantissa.qwen_entry(Q5)
+        s1, s2 = (f"Qwen4-35B-A3B-UD-Q5_K_M-0000{i}-of-00002.gguf" for i in (1, 2))
+        self.assertEqual(list(m["files"]), [s1, s2])
+        self.assertEqual((m["revision"], m["files"][s1], m["sha256"][s1]),
+                         ("252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c", 27017822816,
+                          "c771c1adb2327a9948a272853e727b2e416a2e8f05b1f2dd4dfc73a9cb05db5d"))
+        self.assertEqual((m["files"][s2], m["sha256"][s2], m["ngram"]), (11520258240, NGRAM_SHA, s2))
+        self.assertEqual(m["memory_gb"], round(27017822816 / 1e9))
+        self.assertTrue(mantissa.file_url(m, s2).endswith(
+            "/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/"
+            "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"))
+        self.assertEqual(mantissa.qwen_vision_model(Q5)["sha256"], mantissa.qwen_vision_model(Q4)["sha256"])
 
     def test_ngram_shard_linked(self):
         """A second quant's set-up links the n-gram shard from the first one's folder (same size and sha256, another
@@ -343,31 +367,32 @@ class Qwen4Quants(unittest.TestCase):
         self.assertEqual(asked, [[s1]])
 
     def test_recommended(self):
-        """On a card under 10 GiB, unsloth's UD-IQ4_XS from 32 GB of RAM, ISTA-DASLab's GSQ-RCO IQ3_XXS under it; on a
+        """On a card under 10 GiB ISTA-DASLab's GSQ-RCO IQ3_XXS, whatever the RAM; on a
         larger one the largest quant whose experts, less the VRAM cache beyond an 8 GB GPU's, leave
         QWEN4_RAM_HEADROOM_GIB of the RAM (never less than UD-IQ4_XS from 32 GB), else the smallest."""
         rec = mantissa.recommended_qwen_quant
-        for ram, vram in ((23.6, 8.0), (15.6, 8.0), (28.0, 8.0), (23.6, 6.0), (28.9, 7.96)):
+        for ram, vram in ((23.6, 8.0), (15.6, 8.0), (28.0, 8.0), (23.6, 6.0), (28.9, 7.96),
+                          (31.6, 8.0), (31.6, 7.96), (29.5, 8.0), (63.0, 8.0), (31.6, 6.0), (31.6, 4.0)):
             self.assertEqual(rec(ram, vram), GSQ, (ram, vram))
-        for ram, vram in ((31.6, 8.0), (31.6, 7.96), (29.5, 8.0), (63.0, 8.0), (31.6, 6.0), (31.6, 4.0)):
-            self.assertEqual(rec(ram, vram), "qwen4-35b-iq4_xs", (ram, vram))
         self.assertEqual(rec(31.6, 10.0), "qwen4-35b-q4_k_xl")   # (a larger card: the largest that fits, IQ4_XS or more)
         self.assertEqual(rec(63.0, 16.0), "qwen4-35b-q4_k_xl")
         self.assertEqual(rec(31.6, 16.0), "qwen4-35b-q4_k_xl")
         self.assertEqual(rec(15.6, 16.0), GSQ)
         self.assertEqual(rec(23.6, 16.0), Q4)
+        for ram, vram in ((63.0, 16.0), (127.0, 24.0), (127.0, 32.0)):   # (UD-Q5_K_M: offered, never recommended)
+            self.assertNotEqual(rec(ram, vram), Q5, (ram, vram))
         self.assertEqual(mantissa.qwen4_cache_gib(3.0), 0.0)
 
     def test_choice(self):
         """--qwen-quant wins; --yes takes the recommended one on a first setup and the one set up before otherwise;
-        no RAM reading (an older caller): the one before, else UD-Q4_K_S; 8 GB + 32 GB recommends UD-IQ4_XS, 8 GB +
-        24 GB GSQ-RCO IQ3_XXS."""
+        no RAM reading (an older caller): the one before, else UD-Q4_K_S; 8 GB with 32 or 24 GB recommends GSQ-RCO
+        IQ3_XXS."""
         pick = mantissa.choose_qwen_quant
         yes = lambda q=None: type("A", (), {"qwen_quant": q, "yes": True})()   # noqa: E731
         before = {"installer": {"qwen_quant": "qwen4-35b-iq4_xs"}}
         self.assertEqual(pick(yes("qwen4-35b-q4_k_m"), before, 31.6), "qwen4-35b-q4_k_m")
         with patch.object(mantissa, "ask", lambda q, opts, default, y: default):
-            self.assertEqual(pick(yes(), {}, 31.6), "qwen4-35b-iq4_xs")
+            self.assertEqual(pick(yes(), {}, 31.6), GSQ)
             self.assertEqual(pick(yes(), {}, 23.6), GSQ)
             self.assertEqual(pick(yes(), {}, 31.6, 16.0), "qwen4-35b-q4_k_xl")
             self.assertEqual(pick(yes(), before, 31.6), "qwen4-35b-iq4_xs")
@@ -395,6 +420,50 @@ class Qwen4(unittest.TestCase):
         self.assertEqual(Q.config_stem("qwen", Q4), "mantissa-qwen4-35b")
         for name in ("qwen4-35b", "Qwen4-35B-A3B", "qwen4-35b-a3b-ud-q4_k_s", "qwen4"):
             self.assertEqual(Q.resolve(name), ("qwen", Q4), name)
+
+    def test_updated_mtp_layer_pinned(self):
+        """2.0.1: Qwen's updated MTP layer, one Q8_0 file for every quant at a pinned commit (not a quant: its manifest
+        is not named download_qwen4_35b*.json, which Lumo lists as quants); the drafter built from it drafts in windows
+        of 3, and with DFlash 2 on the PC the two take turns by the text (Drafting Auto)."""
+        m = mantissa.qwen_mtp_model()
+        self.assertEqual((m["repo"], m["revision"], m["folder"], m["layer"]),
+                         ("unsloth/Qwen4-35B-A3B-GGUF", "400b9113d44de8dfb8541a690aebbeaf8f597d3b", "MTP", "2026-12-07"))
+        self.assertEqual(m["files"], {"mtp-Qwen4-35B-A3B-Q8_0.gguf": 2006805984})
+        self.assertEqual(m["sha256"]["mtp-Qwen4-35B-A3B-Q8_0.gguf"],
+                         "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6")
+        self.assertEqual(mantissa.file_url(m, "mtp-Qwen4-35B-A3B-Q8_0.gguf"),
+                         "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/"
+                         "400b9113d44de8dfb8541a690aebbeaf8f597d3b/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
+        self.assertFalse(mantissa.QWEN4_MTP_MANIFEST.name.startswith("download_qwen4_35b"))
+        d = self.d / "Qwen4-35B-A3B-UD-IQ4_XS"
+        pack = d / "pack"
+        (pack / "tokenizer").mkdir(parents=True)
+        (pack / "mtp").mkdir()
+        (pack / "mtp" / "dense.txt").write_text("x")
+        (pack / "mtp" / Q.MTP_SOURCE).write_text(json.dumps({"file": "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+                                                             "layer": "2026-12-07"}))
+        a = type("A", (), dict(port=None, env=[], host=None, api_key=None))()
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536, self.d, d,
+                                           None, Q4, d / "g2.gguf", None, "int8")
+            args = json.loads(p.read_text())["args"]
+            self.assertEqual(args[args.index("--spec") + 1], "3")
+            self.assertEqual(args[args.index("--spec-min-p") + 1], "0.3")   # (its second draft only when likely)
+            p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536, self.d, d,
+                                           None, Q4, d / "g2.gguf", None, "int8", dflash2=self.d / "df")
+        cfg = json.loads(p.read_text())
+        args = cfg["args"]   # (Drafting Auto: the new MTP drafter and DFlash 2 take turns by the text)
+        self.assertEqual((args[args.index("--spec") + 1], "--dflash2" in args, mantissa.DRAFT_SWITCH in args),
+                         ("8", True, True))
+        self.assertNotIn("dflash2_off", cfg)
+        self.assertEqual(mantissa.without_dflash2(["--mtp", str(pack / "mtp"), "--spec", "8", "--dflash2", "x",
+                                                   mantissa.DRAFT_SWITCH]),
+                         ["--mtp", str(pack / "mtp"), "--spec", "3"])
+        (pack / "mtp" / Q.MTP_SOURCE).unlink()       # (the drafter of the model's own layer: windows of 2, no min-p)
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            args = json.loads(mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536,
+                                                         self.d, d, None, Q4, d / "g2.gguf", None, "int8").read_text())["args"]
+        self.assertEqual((args[args.index("--spec") + 1], "--spec-min-p" in args), ("2", False))
 
     def test_manifest_pinned(self):
         m = mantissa.qwen_entry(Q4)
@@ -433,7 +502,18 @@ class Qwen4(unittest.TestCase):
         self.assertEqual(mantissa.qwen4_kv(262144, vram), ("int8", 20480))
         self.assertEqual(mantissa.qwen4_kv(131072, 6.0), ("int8", 12288))
         self.assertEqual(mantissa.qwen4_kv(262144, 16.0), ("q4_0", None))
+        # NVFP4 in place of q4_0 on the RTX 50 series (Blackwell's FP4 instructions); INT8 where INT8 was
+        self.assertEqual(mantissa.qwen4_kv(131072, vram, fp4=True), ("nvfp4", None))
+        self.assertEqual(mantissa.qwen4_kv(16384, vram, fp4=True), ("int8", None))
+        self.assertEqual(mantissa.qwen4_kv(262144, vram, fp4=True), ("int8", 20480))
+        self.assertTrue(mantissa.qwen4_fp4([{"arch": "120"}]))
+        self.assertTrue(mantissa.qwen4_fp4([{"arch": 120}, {"arch": 121}]))
+        self.assertFalse(mantissa.qwen4_fp4([{"arch": 120}, {"arch": 89}]))   # (one card without FP4: q4_0)
+        self.assertFalse(mantissa.qwen4_fp4([{"arch": 86}]))
+        self.assertFalse(mantissa.qwen4_fp4([]))
         self.assertAlmostEqual(mantissa.qwen_kv_gb(131072, kv="q4_0"), 0.86, places=2)
+        # NVFP4 (an E4M3 scale a 16 values instead of an FP16 one a 32): the same bytes a token
+        self.assertEqual(mantissa.qwen_kv_gb(131072, kv="nvfp4"), mantissa.qwen_kv_gb(131072, kv="q4_0"))
 
     def test_config(self):
         """Its measured settings: windows of 2 with the MTP drafter, prompts in the chunks the cache lends, the n-gram table read
@@ -480,6 +560,12 @@ class Qwen4(unittest.TestCase):
         args = json.loads(p.read_text())["args"]
         self.assertEqual((val("--kv"), val("--kv-streaming"), args.count("--kv")), ("q4_0", "off", 1))
         self.assertNotIn("--kv-resident", args)
+        # NVFP4, the other 4-bit format: all in VRAM too
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / Q4_SHARDS[0], 131072, self.d, d,
+                                       None, Q4, d / Q4_SHARDS[1], None, "nvfp4")
+        args = json.loads(p.read_text())["args"]
+        self.assertEqual((val("--kv"), val("--kv-streaming"), args.count("--kv")), ("nvfp4", "off", 1))
 
     def test_dflash2(self):
         """The DFlash 2 drafter: its pinned manifest (both files at one revision, sha256-checked), its folder in the
