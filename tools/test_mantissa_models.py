@@ -147,6 +147,19 @@ class RestartAfterUpdate(unittest.TestCase):
         self.assertEqual(got, {"--config": str(target), "--port": "8123"})
         self.assertFalse(left)                          # (read once: a later port change is not a switch)
 
+    def test_a_tune_measures_the_config_then_starts_it_again(self):   # (the Models page's Tune for this PC)
+        with patch.object(mantissa.S, "calibrate_config") as cal:
+            got, target, left = self.after({"why": "tune", "port": 8123})
+        cal.assert_called_once_with(target)
+        self.assertEqual(got, {"--config": str(target), "--port": "8123"})
+        self.assertFalse(left)
+
+    def test_no_tuning_on_a_switch_or_a_settings_restart(self):
+        with patch.object(mantissa.S, "calibrate_config") as cal:
+            self.after({"why": "switch", "port": 8123})
+            self.after({"why": "settings", "port": 8123})
+        cal.assert_not_called()
+
     def test_an_old_note_is_not_followed(self):
         config = Path("/x/mantissa-m.json")
         got, _, left = self.after({"why": "switch", "port": 8123, "time": 0}, config=config)

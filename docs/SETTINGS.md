@@ -42,7 +42,8 @@ What the setup writes into the config's `"args"`, and why:
 MTP drafter decodes faster than without it, and keeps the faster. `--drafting on|off` chooses without measuring.
 
 **Tuning for your PC** (the setup's "Tuning" box on its choices card, off by default, or its question at the end in a
-terminal; `--tune-pc` without asking,
+terminal; after the setup, the Models page's Tune for this PC on the running model, in its Engine settings or its menu:
+Mantissa closes the model, measures and starts again with it; `--tune-pc` without asking,
 `--no-tune-pc` never; or by hand: `python tools/calibrate.py <config>.json`, with the server stopped, because it needs the
 GPU) measures the decode speed with a few values of the settings that depend on the PC:
 - **Qwen4:** `--pcie-frac` (the share of the experts missing from VRAM that go over PCIe instead of to the CPU),

@@ -353,6 +353,35 @@ class Page(Served):
         s, b = self.req("POST", "/api/models/switch", {"file": self.other.name})
         self.assertEqual(s, 400)                                              # (already starting again)
 
+    def test_tune_restarts_into_the_tuning(self):
+        """Tune for this PC: only the running model, only where Mantissa starts again by itself; then the server ends
+        with RESTART_EXIT and leaves mantissa.py the note "tune" (it measures, then starts the same config)."""
+        s, b = self.req("POST", "/api/models/tune", {"file": self.cfg.name})
+        self.assertEqual(s, 400)                                              # (this server can't restart by itself)
+        self.assertIn("setup", b["error"]["message"])
+        os.environ["MANTISSA_RESTART_ON_UPDATE"] = "1"
+        s, b = self.req("POST", "/api/models/tune", {"file": self.other.name})
+        self.assertEqual(s, 400)                                              # (not the model running)
+        with mock.patch.object(SV.os, "_exit") as ex, mock.patch.object(self.svc, "close_for_restart"):
+            s, b = self.req("POST", "/api/models/tune", {"file": self.cfg.name})
+            for _ in range(50):
+                if ex.called:
+                    break
+                time.sleep(0.05)
+        self.assertEqual((s, b["restarts"]), (202, True))
+        ex.assert_called_once_with(SV.RESTART_EXIT)
+        note = json.loads((self.d / M.SWITCH_FILE).read_text())
+        self.assertEqual((note["why"], Path(note["config"]).name), ("tune", self.cfg.name))
+        s, b = self.req("POST", "/api/models/tune", {"file": self.cfg.name})
+        self.assertEqual(s, 400)                                              # (already starting again)
+
+    def test_the_last_tuning_is_listed(self):
+        import setup as SU
+        with mock.patch.object(SU, "saved_calibration", return_value={"settings": {"--pool-workers": "5"},
+                                                                      "tok_s": 62.0, "date": "2026-12-09"}):
+            s, b = self.req("GET", "/api/models")
+        self.assertEqual((s, b["tuned"]["date"]), (200, "2026-12-09"))
+
     def test_switch_writes_the_models_own_defaults(self):
         """A switch to a config without its model's sampling and level (an older setup's), or with another model's,
         writes the model's own into it (the setup's MODEL_DEFAULTS), the config before kept beside it."""
