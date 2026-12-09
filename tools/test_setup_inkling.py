@@ -11,7 +11,7 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
@@ -33,7 +33,7 @@ GPU = lambda arch, gb, i=0: {"index": i, "name": f"RTX {arch}", "vram_gb": gb, "
 
 def args(**kw):
     base = dict(model=None, qwen_quant=None, family=None, yes=False, context=None, models_dir=None, model_dir=None,
-                no_search=True, download_model=False, port=None, host=None, api_key=None, env=[])
+                no_search=True, download_model=False, port=None, host=None, api_key=None, env=[], inkling_quant=None)
     return types.SimpleNamespace(**{**base, **kw})
 
 
@@ -91,6 +91,7 @@ class Choice(unittest.TestCase):
             seen.clear()
             a = args(drafting=None)
             with tempfile.TemporaryDirectory() as tmp, patch.object(mantissa.S, "UI", UI(answer)), \
+                    patch.object(mantissa, "window_others", return_value={}), \
                     patch.object(mantissa, "IK2_EXE", Path(__file__)), patch.object(mantissa, "ok"), \
                     patch.object(mantissa, "mem_gb", return_value=(32.0, 20.0)):
                 got = mantissa.window_choices(a, {}, {"gpus": [gpu]}, lambda fam: {})
@@ -173,6 +174,9 @@ class SetUp(unittest.TestCase):
             if question == "Context?":
                 seen["contexts"] = [o[0] for o in options]
                 return ask_ctx if ask_ctx is not None else default
+            if question == "Which file?":
+                seen["files"] = [o[0] for o in options]
+                return default
             return 1                                    # (Which model?: Inkling)
 
         def extract(gguf, out, template):
@@ -199,7 +203,8 @@ class SetUp(unittest.TestCase):
 
     def test_a_setup(self):
         cfg_path, seen = self.run_setup([GPU(120, 8.0, 0)])
-        self.assertEqual(seen["questions"], ["Which model?", "Context?"])
+        self.assertEqual(seen["questions"], ["Which model?", "Which file?", "Context?"])
+        self.assertEqual(seen["files"], ["UD-Q4_K_XL  17.6 GB", "Another file ..."])
         self.assertEqual(seen["contexts"], ["16K tokens", "32K tokens", "64K tokens", "128K tokens", "256K tokens",
                                             "512K tokens", "1M tokens"])   # (8 GB too: the KV rows grow with the chat)
         self.assertEqual(cfg_path.name, "mantissa-inkling-2-mini.json")
@@ -234,9 +239,13 @@ class SetUp(unittest.TestCase):
 
         for vram, fits, limit in ((8.0, "128K", 131072), (24.0, "336K", 344064)):
             with patch.object(mantissa.S, "UI", UI()), patch.object(mantissa, "IK2_EXE", Path(__file__)), \
+                    patch.object(mantissa, "window_others", return_value={"UD-IQ1_S": 7.76}), \
                     patch.object(mantissa, "ok"), patch.object(mantissa, "mem_gb", return_value=(32.0, 20.0)):
                 mantissa.window_choices(args(drafting=None), {}, {"gpus": [GPU(120, vram)]}, lambda fam: {})
             ik = next(m for m in seen["spec"]["models"] if m["id"] == "ik2")
+            self.assertEqual([(q["id"], q["note"]) for q in ik["quants"]],
+                             [("UD-Q4_K_XL", "recommended"), ("UD-IQ1_S", "not tried")])
+            self.assertEqual(ik["quant"], 0)
             self.assertEqual([c["label"] for c in ik["contexts"]][-3:], ["256K", "512K", "1M"])
             for c in ik["contexts"]:
                 past = c["value"] > limit
@@ -246,14 +255,110 @@ class SetUp(unittest.TestCase):
                     self.assertIsNone(c["note"])
 
     def test_not_downloaded(self):
-        with patch.object(mantissa, "offer_download", return_value=False) as offer:
+        offline = types.ModuleType("hf_quant")
+        offline.manifest = Mock(side_effect=OSError("no network"))
+        mantissa._inkling_forms.clear()
+        with patch.object(mantissa, "offer_download", return_value=False) as offer, \
+                patch.dict(sys.modules, {"hf_quant": offline}):
             cfg_path, _ = self.run_setup([GPU(120, 8.0)], have_model=False)
         self.assertIsNone(cfg_path)
         what, d, files, m = offer.call_args[0][1:5]
-        self.assertEqual((what, files[0].name, m["repo"], m["file"]), ("Inkling 2 Mini (18 GB)", mantissa.INKLING_FILE,
+        self.assertEqual((what, files[0].name, m["repo"], m["file"]), ("Inkling 2 Mini UD-Q4_K_XL (18 GB)", mantissa.INKLING_FILE,
                                                                        "unsloth/Inkling-2-Mini-GGUF", mantissa.INKLING_FILE))
         self.assertEqual(mantissa.file_url(m, mantissa.INKLING_FILE),
                          "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-Q4_K_XL.gguf")
+
+
+def fake_hf(check_ok=True, split=False, calls=None, problem="no GPU expert kernel for Q4_K"):
+    """tools/hf_quant.py as Hugging Face would answer it for unsloth's Inkling 2 Mini repo (no network)."""
+    hf = types.ModuleType("hf_quant")
+    sizes = {"UD-IQ1_S": 7764293056, "UD-IQ3_XXS": 11663310784, "UD-IQ4_XS": 15733756512,
+             "UD-Q4_K_XL": 17629760736, "UD-Q8_K_XL": 22867452896}
+    names = {q: f"Inkling-2-Mini-{q}.gguf" for q in sizes}
+    hf.commit = lambda repo, revision="main", opener=None: "c0ffee"
+    hf.tree = lambda repo, sha, opener=None: [{"path": n, "size": sizes[q], "sha256": "ab" * 32} for q, n in names.items()]
+    hf.quants = lambda files: {f["path"][len("Inkling-2-Mini-"):-5]: [f] for f in sorted(files, key=lambda f: f["size"])}
+
+    def manifest(repo, quant, revision="main", opener=None, look=True):
+        (calls if calls is not None else []).append((repo, quant, look))
+        files = {names[quant]: [sizes[quant], "cd" * 32]}
+        if split:
+            files = {f"{quant}-0000{i}-of-00002.gguf": [1, "ef" * 32] for i in (1, 2)}
+        m = {"repo": repo, "revision": "c0ffee", "folder": "", "files": files}
+        if look:
+            m["check"] = {"ok": check_ok, "problems": [] if check_ok else [problem], "types": {"IQ4_XS": 1, "Q6_K": 1}}
+        return m
+    hf.manifest = manifest
+    return hf
+
+
+class Another(unittest.TestCase):
+    """Any other of unsloth's Inkling 2 Mini files: read from Hugging Face, its header checked first."""
+
+    def setUp(self):
+        for d in (mantissa.INKLING_FOUND, mantissa._inkling_forms):
+            d.clear()
+            self.addCleanup(d.clear)
+
+    def quiet(self):
+        return patch.multiple(mantissa, say=lambda *a, **k: None, ok=lambda *a, **k: None)
+
+    def test_by_flag(self):
+        calls = []
+        with patch.dict(sys.modules, {"hf_quant": fake_hf(calls=calls)}), self.quiet():
+            self.assertEqual(mantissa.inkling_quant(args(inkling_quant="iq4_xs"), {}), "UD-IQ4_XS")
+            self.assertEqual(mantissa.inkling_quant(args(inkling_quant="ud-q4_k_xl"), {}), "UD-Q4_K_XL")   # (listed)
+            form = mantissa.inkling_form("UD-IQ4_XS")
+        self.assertEqual(calls, [("unsloth/Inkling-2-Mini-GGUF", "UD-IQ4_XS", True)])
+        self.assertEqual(mantissa.inkling_files("UD-IQ4_XS")[:2], ("Inkling-2-Mini-UD-IQ4_XS.gguf", 15.73))
+        self.assertEqual((form["revision"], form["files"], form["sha256"]),
+                         ("c0ffee", {"Inkling-2-Mini-UD-IQ4_XS.gguf": 15733756512},
+                          {"Inkling-2-Mini-UD-IQ4_XS.gguf": "cd" * 32}))
+
+    def test_by_model_id(self):
+        a = args(model="inkling-2-mini-iq3_xxs")
+        self.assertIsNone(mantissa.model_option(a))
+        self.assertEqual((a.family, a.inkling_quant), ("ik2", "IQ3_XXS"))
+        with patch.dict(sys.modules, {"hf_quant": fake_hf()}), self.quiet():
+            self.assertEqual(mantissa.inkling_quant(a, {}), "UD-IQ3_XXS")
+        self.assertIn("give one of them", mantissa.model_option(args(model="inkling-2-mini-iq3_xxs", inkling_quant="Q8_0")))
+
+    def test_refused(self):
+        for hf, said in ((fake_hf(check_ok=False), "no GPU expert kernel for Q4_K"), (fake_hf(split=True), "split in 2"),
+                         (fake_hf(), "has no file")):
+            with self.subTest(said=said), patch.dict(sys.modules, {"hf_quant": hf}), self.quiet(), \
+                    patch.object(mantissa, "fail", side_effect=SystemExit) as fail:
+                with self.assertRaises(SystemExit):
+                    mantissa.inkling_quant(args(inkling_quant="UD-Q8_K_XL" if said != "has no file" else "TQ1_0"), {})
+                self.assertIn(said, fail.call_args[0][0])
+        self.assertEqual(mantissa.INKLING_FOUND, {})
+
+    def test_from_the_menu(self):
+        asked = []
+
+        def choose(question, intro, options, default, yes, outro=()):
+            asked.append((question, [o[0] for o in options], default))
+            return len(options) - 1 if question == "Which file?" else 0     # Another file ..., then the smallest
+
+        with patch.dict(sys.modules, {"hf_quant": fake_hf()}), self.quiet(), patch.object(mantissa, "choose", choose):
+            self.assertEqual(mantissa.inkling_quant(args(), {}), "UD-IQ1_S")
+        self.assertEqual(asked[0][1:], (["UD-Q4_K_XL  17.6 GB", "Another file ..."], 0))
+        self.assertEqual(asked[1][:2], ("Which other file?", ["UD-IQ1_S  7.8 GB", "UD-IQ3_XXS  11.7 GB",
+                                                              "UD-IQ4_XS  15.7 GB", "UD-Q8_K_XL  22.9 GB"]))
+        asked.clear()                                   # (a setup again of such a file: offered again, first)
+        with patch.dict(sys.modules, {"hf_quant": fake_hf()}), self.quiet(), \
+                patch.object(mantissa, "choose", lambda q, i, o, d, y, outro=(): asked.append(([x[0] for x in o], d)) or d):
+            self.assertEqual(mantissa.inkling_quant(args(), {"installer": {"quant": "UD-IQ1_S"}}), "UD-IQ1_S")
+        self.assertEqual(asked[0][0][asked[0][1]], "UD-IQ1_S")
+
+    def test_its_config_names_it(self):
+        cfg = {}
+        with patch.object(mantissa, "ROOT", Path(tempfile.mkdtemp())), patch.object(mantissa, "ok"), \
+                patch.object(mantissa, "step"), patch.object(mantissa, "write_run_script", lambda p, port: p):
+            p = mantissa.write_config_inkling(args(), {"index": 0}, Path("m.gguf"), Path("tok"), 65536, Path("models"),
+                                              Path("models/Inkling-2-Mini"), "UD-IQ4_XS")
+            cfg = json.loads(p.read_text())
+        self.assertEqual(cfg["installer"]["quant"], "UD-IQ4_XS")
 
 
 if __name__ == "__main__":

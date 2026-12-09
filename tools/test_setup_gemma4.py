@@ -95,13 +95,15 @@ class Choice(unittest.TestCase):
             def plan(self, steps):
                 pass
 
-        def card(gpu, prev=None, ik2=True):
+        def card(gpu, prev=None, ik2=True, others=None):
             with tempfile.TemporaryDirectory() as tmp, patch.object(mantissa.S, "UI", UI()), \
+                    patch.object(mantissa, "window_others", return_value=others or {}), \
                     patch.object(mantissa, "IK2_EXE", Path(__file__) if ik2 else Path(tmp) / "none.exe"), \
                     patch.object(mantissa, "GEMMA4_EXE", Path(__file__)), patch.object(mantissa, "ok"), \
                     patch.object(mantissa, "mem_gb", return_value=(32.0, 20.0)):
                 a = args(drafting=None)
-                got = mantissa.window_choices(a, prev or {}, {"gpus": [gpu]}, lambda fam: {})
+                got = mantissa.window_choices(a, prev or {}, {"gpus": [gpu]},
+                                              lambda fam: (prev or {}) if fam == "gemma4" else {})
             return got, a, seen["spec"]
 
         got, a, spec = card(GPU(120, 8.0))
@@ -117,6 +119,11 @@ class Choice(unittest.TestCase):
                          ("gemma4", 65536, "D:/models", True, None, "UD-IQ4_XS"))
         self.assertEqual(spec["model"], 0)
         self.assertEqual(card(GPU(120, 8.0), {"exe": "x/mantissa-gemma4.exe"})[2]["model"], 2)   # (set up before)
+        # the repo's other files after the listed ones, not tried; one set up before is the card's pick
+        g = card(GPU(120, 8.0), {"exe": "x/mantissa-gemma4.exe", "installer": {"family": "gemma4", "quant": "Q8_0"}},
+                 others={"UD-Q6_K": 23.17, "Q8_0": 26.86})[2]["models"][2]
+        self.assertEqual([q["id"] for q in g["quants"]][4:], ["UD-Q6_K", "Q8_0"])
+        self.assertEqual((g["quants"][4]["note"], g["quants"][4]["need_gb"], g["quant"]), ("not tried", 24.2, 5))
         # an RTX 20 with 4 GB: Gemma 4 alone, recommended
         _, _, spec = card(GPU(75, 4.0))
         self.assertEqual([(m["id"], m["note"]) for m in spec["models"]], [("gemma4", "recommended")])

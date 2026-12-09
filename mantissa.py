@@ -187,6 +187,14 @@ INKLING_BIG_VRAM_GB = 22                           # (a card that holds every ex
 # rows only as far as the chat reaches (IK2_KV_GROW, Windows' default), and stops when a chat needs more than the GPU has
 INKLING_FITS, INKLING_FITS_BIG = 131072, 344064
 INKLING_CONFIG = "mantissa-inkling-2-mini"
+# the GGUFs the setup lists: quant -> (its file, its size in GB, what the menu says of it) - the one mantissa-ik2 was run
+# on; any other of unsloth's (--inkling-quant, --model inkling-2-mini-<quant>, "Another file ...") is read from Hugging
+# Face, its header checked first (hf_another), and kept in INKLING_FOUND with its download form
+INKLING_QUANT = "UD-Q4_K_XL"                       # (the default: --inkling-quant, the installer record's quant)
+INKLING_QUANTS = {INKLING_QUANT: (INKLING_FILE, INKLING_GB, "the file Mantissa runs Inkling 2 Mini from: its experts "
+                                                            "NVFP4, IQ3_XXS / IQ4_XS and Q5_K / Q6_K")}
+INKLING_FOUND: dict = {}
+_inkling_forms: dict = {}
 # Gemma 4 26B-A4B (Google's mixture of experts, 4B active), set up the same way when its engine is there
 # (build/mantissa-gemma4: src/gemma4/gemma4_main.cu): unsloth's UD-Q4_K_XL GGUF used in place, its tokenizer written
 # from it with Google's chat template (tools/gemma4/chat_template.jinja), text only.  Its experts the VRAM does not
@@ -2253,6 +2261,7 @@ def set_up(a, prev: dict) -> Path | None:
     the config of the setup before (its answers are the defaults).  Where Inkling 2 Mini's engine is there too (Mantissa
     for Windows), the model is asked first: Qwen4-35B-A3B or Inkling 2 Mini."""
     family = getattr(a, "family", None) or ("gemma4" if getattr(a, "gemma4_quant", None) else None) or \
+        ("ik2" if getattr(a, "inkling_quant", None) else None) or \
         ("qwen" if getattr(a, "qwen_quant", None) or not (IK2_EXE.exists() or GEMMA4_EXE.exists()) else None)
     pc, choosing = None, False
     of = lambda fam: (prev if prev and config_family(prev) == fam else   # noqa: E731
@@ -2403,15 +2412,21 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         fits = INKLING_FITS_BIG if g["vram_gb"] >= INKLING_BIG_VRAM_GB else INKLING_FITS
         prev_ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else None
         ctx = prev_ctx if prev_ctx in contexts else INKLING_DEFAULT_CONTEXT
-        here = inkling_on_pc(Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0]))
+        where = Path((p.get("installer") or {}).get("models_dir") or N.own_models_dirs(ROOT)[0])
+        here = inkling_on_pc(where)
+        before_q = str((p.get("installer") or {}).get("quant") or "")
+        iq = [{"id": k, "label": k, "size_gb": gb, "need_gb": round(gb + 1, 1), "sub": INKLING_DIR,
+               "note": " · ".join(x for x in ("on this PC" if inkling_on_pc(where, k) else "",
+                                              "recommended" if k == INKLING_QUANT else "") if x) or None,
+               "about": about[:1].upper() + about[1:] + ".", "memory": None, "on_pc": inkling_on_pc(where, k)}
+              for k, (_, gb, about) in INKLING_QUANTS.items()] + window_other_quants(INKLING_REPO, INKLING_QUANTS,
+                                                                                    INKLING_DIR)
         models.append({"id": "ik2", "label": INKLING_SHOWN, "note": None if models else "recommended",
                        "measure": False, "on_pc": here,
                        "about": "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits "
                                 "in VRAM and it is very fast; on a smaller one its experts sit in RAM.",
-                       "quants": [{"id": "", "label": "UD-Q4_K_XL", "size_gb": INKLING_GB, "need_gb": INKLING_GB + 1,
-                                   "sub": INKLING_DIR, "note": "on this PC" if here else None, "about": "",
-                                   "memory": None, "on_pc": here}],
-                       "quant": 0,
+                       "quants": iq, "quant": next((i for i, x in enumerate(iq) if x["id"] == before_q),
+                                                   list(INKLING_QUANTS).index(INKLING_QUANT)),
                        "contexts": [{"value": c, "label": context_label(c), "note": "recommended for this PC"
                                      if c == INKLING_DEFAULT_CONTEXT else None,
                                      "about": f"this GPU holds about {context_label(fits)}: a chat longer than that "
@@ -2432,11 +2447,13 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                                               "set up now" if k == before_q else "") if x) or None,
                "about": about[:1].upper() + about[1:] + ".", "memory": [gemma4_kv_text(c) for c in GEMMA4_CONTEXTS],
                "on_pc": gemma4_on_pc(where, k)} for k, (_, gb, about) in GEMMA4_QUANTS.items()]
+        gq += window_other_quants(GEMMA4_REPO, GEMMA4_QUANTS, GEMMA4_DIR,
+                                  [gemma4_kv_text(c) for c in GEMMA4_CONTEXTS])
         here = any(x["on_pc"] for x in gq)
         pick = before_q if before_q in GEMMA4_QUANTS else GEMMA4_QUANT
         models.append({"id": "gemma4", "label": GEMMA4_SHOWN, "note": None if models else "recommended",
                        "measure": False, "on_pc": here, "about": GEMMA4_ABOUT,
-                       "quants": gq, "quant": list(GEMMA4_QUANTS).index(pick),
+                       "quants": gq, "quant": [x["id"] for x in gq].index(before_q if before_q in [x["id"] for x in gq] else pick),
                        "contexts": [{"value": c, "label": context_label(c), "note": "recommended for this PC"
                                      if c == GEMMA4_DEFAULT_CONTEXT else None} for c in GEMMA4_CONTEXTS],
                        "context": GEMMA4_CONTEXTS.index(ctx)})
@@ -2458,8 +2475,10 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                          f"it uses {'DFlash 2' if drafter.startswith('the DFlash') else 'the MTP drafter'}."})
     if not got:
         return None
-    if got["model"] == "gemma4" and got.get("quant") in GEMMA4_QUANTS:
+    if got["model"] == "gemma4" and got.get("quant"):
         a.gemma4_quant = got["quant"]
+    if got["model"] == "ik2" and got.get("quant"):
+        a.inkling_quant = got["quant"]
     if got["model"] == "qwen":
         a.qwen_quant = got["quant"]
         a.drafting = "measure" if got["measure"] else "on"
@@ -2489,6 +2508,10 @@ def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    quant = inkling_quant(a, prev)
+    gb = inkling_files(quant)[1]
+    if quant != INKLING_QUANT or len(INKLING_QUANTS) > 1:
+        ok(f"file: unsloth's {quant} ({gb:.1f} GB)")
     contexts = INKLING_CONTEXTS
     ctx = choose_context(a, prev_ctx, contexts, INKLING_DEFAULT_CONTEXT)
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
@@ -2496,29 +2519,110 @@ def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst.get("models_dir") or other.get("models_dir") or N.own_models_dirs(ROOT)[0]))
     if in_window() and not a.models_dir:
-        models = ask_models_dir(models, INKLING_GB + 1, INKLING_DIR)
+        models = ask_models_dir(models, gb + 1, INKLING_DIR)
     d = models / INKLING_DIR
     ok(f"model folder: {d}")
     step(4, "the engine")                              # 4
     if not IK2_EXE.exists():
         fail(f"Inkling 2 Mini's engine is missing ({IK2_EXE})", "install Mantissa again")
     ok(f"engine: {IK2_EXE.name}, for {g['name']}")
-    gguf = inkling_model_step(a, d)                    # 5
+    gguf = inkling_model_step(a, d, quant)             # 5
     if gguf is None:
         return None
     tok = inkling_tokenizer_step(d, gguf)              # 6
-    return write_config_inkling(a, g, gguf, tok, ctx, models, d)   # 8
+    return write_config_inkling(a, g, gguf, tok, ctx, models, d, quant)   # 8
 
 
-def inkling_form() -> dict:
-    """Inkling 2 Mini's GGUF as offer_download's form: unsloth's file at the repo's head, checked by its own header (no
-    revision pinned, as Lumo and the Inkling zip download it)."""
-    return {"about": "Inkling 2 Mini in unsloth's UD-Q4_K_XL GGUF", "repo": INKLING_REPO, "revision": "main",
-            "folder": "", "file": INKLING_FILE, "shards": 1, "sha256": {}, "download_gb": INKLING_GB}
+def inkling_id(quant: str) -> str:
+    """A quant's --model id: inkling-2-mini for the default, else inkling-2-mini-<quant without UD->, lower case."""
+    return INKLING_IDS[0] if quant == INKLING_QUANT else INKLING_IDS[0] + "-" + quant.lower().removeprefix("ud-")
+
+
+def inkling_quant_of(name: str | None) -> str | None:
+    """The quant a --model id names (inkling-2-mini-<any quant>: looked up on Hugging Face by inkling_quant), or None."""
+    n = str(name or "").strip().lower()
+    hit = next((q for q in INKLING_QUANTS if q != INKLING_QUANT and inkling_id(q) == n), None)
+    if hit is None and n.startswith(INKLING_IDS[0] + "-") and len(n) > len(INKLING_IDS[0]) + 1:
+        hit = n[len(INKLING_IDS[0]) + 1:].upper()
+    return hit
+
+
+def inkling_files(quant: str) -> tuple:
+    """(file, GB, about) of a listed quant or of one found on Hugging Face."""
+    return INKLING_QUANTS.get(quant) or INKLING_FOUND[quant]
+
+
+def inkling_another(quant: str) -> str:
+    """Another of unsloth's Inkling 2 Mini files, `quant` as typed: looked up, its header checked (it fails with what
+    is wrong: mantissa-ik2 has no kernel for its experts' type...), kept in INKLING_FOUND.  Its name in the repo."""
+    m = hf_another(INKLING_REPO, INKLING_SHOWN, quant, INKLING_QUANTS, "mantissa-ik2")
+    if isinstance(m, str):
+        return m
+    hit, ((name, (size, sha)),) = m["quant"], m["files"].items()
+    INKLING_FOUND[hit] = (name, m["gb"], m["about"])
+    _inkling_forms[hit] = {"about": f"Inkling 2 Mini in unsloth's {hit} GGUF", "repo": INKLING_REPO,
+                           "revision": m["revision"], "folder": "", "files": {name: size}, "sha256": {name: sha},
+                           "download_gb": size / 1e9}
+    return hit
+
+
+def inkling_quant(a, prev: dict) -> str:
+    """The file: --inkling-quant (or --model's), else asked - the one listed (recommended), the one set up before when
+    it is another, and "Another file ..." (the repo's others, from Hugging Face); --yes: the one set up before, else
+    the default."""
+    q = getattr(a, "inkling_quant", None)
+    if q:
+        return quant_named(INKLING_QUANTS, q) or inkling_another(q)
+    before = str((prev.get("installer") or {}).get("quant") or "")
+    keys = list(INKLING_QUANTS)
+    mine = [before] if before and before not in keys else []
+    default = keys.index(before) if before in keys else len(keys) if mine else keys.index(INKLING_QUANT)
+    pick = choose("Which file?", [f"{INKLING_SHOWN} in unsloth's GGUFs: a smaller one leaves more VRAM for the experts, "
+                                  "a larger one answers a little better."],
+                  [(f"{k}  {gb:.1f} GB", "recommended" if k == INKLING_QUANT else None, about)
+                   for k, (_, gb, about) in INKLING_QUANTS.items()] +
+                  [(f"{k}", "set up now", "Not tried by Mantissa: its header is checked again on Hugging Face.")
+                   for k in mine] +
+                  [("Another file ...", None, "Another of unsloth's files for this model, read from Hugging Face: "
+                                              "not tried by Mantissa, its header checked before the download.")],
+                  default, getattr(a, "yes", False))
+    if pick < len(keys):
+        return keys[pick]
+    if pick < len(keys) + len(mine):
+        return inkling_another(mine[0])
+    return inkling_another(ask_another(INKLING_REPO, INKLING_SHOWN, INKLING_QUANTS))
+
+
+def inkling_hf_form(quant: str) -> dict | None:
+    """A listed file's download form from Hugging Face's API (no header read): the commit pinned, the file's bytes and
+    sha256.  None when the API cannot be read, or it names another file than the list."""
+    try:
+        import hf_quant
+        m = hf_quant.manifest(INKLING_REPO, quant, look=False)
+    except Exception:  # noqa: BLE001 - (no network, an API change: the form by the file's own header)
+        return None
+    name = inkling_files(quant)[0]
+    if list(m.get("files") or {}) != [name] or m.get("folder"):
+        return None
+    size, sha = m["files"][name]
+    return {"about": f"Inkling 2 Mini in unsloth's {quant} GGUF", "repo": INKLING_REPO, "revision": m["revision"],
+            "folder": "", "files": {name: size}, "sha256": {name: sha}, "download_gb": size / 1e9}
+
+
+def inkling_form(quant: str = INKLING_QUANT) -> dict:
+    """Inkling 2 Mini's GGUF as offer_download's form: its bytes and sha256 from Hugging Face (inkling_hf_form; a file
+    found there by inkling_another has its own), else unsloth's file at the repo's head, checked by its own header."""
+    form = _inkling_forms.get(quant) or inkling_hf_form(quant)
+    if form is not None:
+        _inkling_forms[quant] = form
+        return form
+    name, gb, _ = inkling_files(quant)
+    return {"about": f"Inkling 2 Mini in unsloth's {quant} GGUF", "repo": INKLING_REPO, "revision": "main",
+            "folder": "", "file": name, "shards": 1, "sha256": {}, "download_gb": gb}
 
 
 def inkling_whole(p: Path) -> bool:
-    return p.is_file() and MI.whole_gguf(p, "inkling2", 10 * 10**9) is None
+    return p.is_file() and MI.whole_gguf(p, "inkling2", 5 * 10**9) is None   # (unsloth's smallest: 7.8 GB)
 
 
 def inkling_in(folder: Path) -> Path | None:
@@ -2534,44 +2638,45 @@ def inkling_place(a, src: Path | None, gguf: Path) -> bool:
     if src != gguf:
         size = src.stat().st_size
         done = MI.link_or_copy(src, gguf, size, False)
-        if done is None and ask(f"  {INKLING_FILE} is in {src.parent}, on another drive: copy it "
+        if done is None and ask(f"  {gguf.name} is in {src.parent}, on another drive: copy it "
                                 f"({size / 1e9:.1f} GB, faster than the download; the original stays)? (y/n)",
                                 ["y", "n"], "y", a.yes) == "y":
-            tick = bytes_bar(f"copying {INKLING_FILE}", size)
+            tick = bytes_bar(f"copying {gguf.name}", size)
             try:
                 done = MI.link_or_copy(src, gguf, size, True, tick)
             finally:
                 tick(None)
         if done is not None:
-            ok(f"{INKLING_FILE}: found in {src.parent} - {done}, not downloaded")
+            ok(f"{gguf.name}: found in {src.parent} - {done}, not downloaded")
     return inkling_whole(gguf)
 
 
-def inkling_model_step(a, d: Path) -> Path | None:
-    """Step 5: <d>/Inkling-2-Mini-UD-Q4_K_XL.gguf - already there, found on this PC (Hugging Face's and LM Studio's
+def inkling_model_step(a, d: Path, quant: str = INKLING_QUANT) -> Path | None:
+    """Step 5: <d>/<the quant's file> (Inkling-2-Mini-UD-Q4_K_XL.gguf) - already there, found on this PC (Hugging Face's and LM Studio's
     folders, then every drive by its name: linked into place, or copied after a yes), else downloaded after a yes."""
     step(5, f"the model ({INKLING_SHOWN})")
-    gguf = d / INKLING_FILE
+    name, gb, _ = inkling_files(quant)
+    gguf = d / name
     if not inkling_whole(gguf) and not getattr(a, "no_search", False):
-        src = next((p for p in MI.elsewhere(INKLING_FILE, INKLING_REPO) if inkling_whole(p)), None)
+        src = next((p for p in MI.elsewhere(name, INKLING_REPO) if inkling_whole(p)), None)
         if src is None:
             say("  Looking for the model on this PC ...")
 
-            found, _other = MI.search([{"key": INKLING_FILE, "names": [INKLING_FILE], "size": None}],
+            found, _other = MI.search([{"key": name, "names": [name], "size": None}],
                                       lambda _, path: None if inkling_whole(path) else "not whole, or not Inkling 2 Mini",
                                       progress=drive_search(), exclude=[gguf])
 
             S.progress(None)
-            src = found.get(INKLING_FILE)
+            src = found.get(name)
         if src is not None and Path(src) != gguf:
             inkling_place(a, Path(src), gguf)
         elif src is None:
             say("  Not found on this PC.")
     if not inkling_whole(gguf) and in_window() and getattr(S.UI, "locate", None):
-        window_not_found(INKLING_SHOWN, INKLING_GB,
+        window_not_found(INKLING_SHOWN, gb,
                          lambda root: {"ik2"} if inkling_place(a, inkling_in(root), gguf) else set())
     if not inkling_whole(gguf):
-        if not offer_download(a, f"{INKLING_SHOWN} ({INKLING_GB:.0f} GB)", d, [gguf], inkling_form()):
+        if not offer_download(a, f"{INKLING_SHOWN} {quant} ({gb:.0f} GB)", d, [gguf], inkling_form(quant)):
             return None
         if not inkling_whole(gguf):
             fail(f"{gguf} is not a whole Inkling 2 Mini GGUF after the download", "run the setup again: it continues")
@@ -2592,7 +2697,8 @@ def inkling_tokenizer_step(d: Path, gguf: Path) -> Path:
     return tok / "tokenizer"
 
 
-def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path) -> Path:
+def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path,
+                         quant: str = INKLING_QUANT) -> Path:
     """mantissa-inkling-2-mini.json (and its start script): the engine with its own settings for the card, the context,
     the GPU; what the config before says that this setup does not ask (the server's address and key, engine
     settings set by hand) kept."""
@@ -2600,7 +2706,7 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
     port = a.port or 8080
     cfg_path = ROOT / f"{INKLING_CONFIG}.json"
     old = read_json(cfg_path)
-    inst = {"family": "ik2", "quant": "UD-Q4_K_XL"}
+    inst = {"family": "ik2", "quant": quant}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(IK2_EXE), "args": ["--model", str(gguf), "--max-context", str(ctx)], "cwd": str(ROOT),
            "tokenizer": str(tok), "model_name": INKLING_MODEL_NAME, "gpu": [g["index"]],
@@ -2623,6 +2729,93 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
     if not in_window():
         ok(f"start script: {script}")
     return cfg_path
+
+
+# ------------------------------------------------------------------------------------- any of unsloth's files
+# Besides the files the setup lists for a model (the ones Mantissa was run on), any other of its unsloth repository's
+# (--gemma4-quant, --inkling-quant, --qwen-quant, "Another file ..." in the menus): read from Hugging Face
+# (tools/hf_quant.py) - the commit pinned, each file's bytes and sha256 from the API, its header looked at in ranges
+# before the download, and refused when the engine would not load it (an architecture it does not run, experts of a
+# type it has no kernel for: gguf_inspect.ENGINE_EXPERT_TYPES).
+def repo_quants(repo: str) -> dict:
+    """{quant: GB} of every file `repo` has at its head, smallest first (Hugging Face's API)."""
+    import hf_quant
+    files = hf_quant.quants(hf_quant.tree(repo, hf_quant.commit(repo)))
+    return {q: round(sum(f["size"] for f in fs) / 1e9, 2) for q, fs in files.items()}
+
+
+def quant_named(have, quant: str) -> str | None:
+    """The quant of `have` that `quant` names, UD- or not, any case; or None."""
+    want = str(quant or "").strip().lower()
+    return next((q for q in have if q.lower() in (want, "ud-" + want)), None)
+
+
+def hf_another(repo: str, shown: str, quant: str, listed, engine: str, one_file: bool = True):
+    """Another of `repo`'s files than `listed`, `quant` as typed: looked up on Hugging Face and its header checked - it
+    fails saying what is wrong.  A listed one: its name (str).  Else {"quant", "revision", "folder", "files": {name:
+    [bytes, sha256]}, "gb", "types", "about", "experts_gib", "manifest" (hf_quant's)}."""
+    import hf_quant
+    others = ", ".join(listed)
+    say(f"  Looking at {repo}'s {quant} on Hugging Face (its header only) ...")
+    try:
+        have = repo_quants(repo)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"Hugging Face could not be read for {shown}'s files ({e})", f"check the connection, or choose one of {others}")
+    hit = quant_named(have, quant)
+    if hit is None:
+        fail(f"{repo} has no file {quant}", "it has: " + ", ".join(have))
+    named = quant_named(listed, hit)
+    if named is not None:
+        return named
+    try:
+        m = hf_quant.manifest(repo, hit)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"{repo}'s {hit} could not be looked at ({e})", "try again, or choose another file")
+    c = m.get("check") or {}
+    if not c.get("ok"):
+        fail(f"{shown} {hit} would not run here: " + "; ".join(c.get("problems") or ["its header was not read"]),
+             f"choose another file: {others}")
+    if one_file and (len(m["files"]) != 1 or m.get("folder")):
+        fail(f"{shown} {hit} is split in {len(m['files'])} files, and {engine} reads one", f"choose another file: {others}")
+    size = sum(v[0] for v in m["files"].values())
+    types = sorted(c.get("types") or {})
+    ok(f"{hit}: {size / 1e9:.1f} GB, its header checked - not tried by Mantissa yet")
+    return {"quant": hit, "revision": m["revision"], "folder": m.get("folder", ""), "files": m["files"],
+            "gb": round(size / 1e9, 2), "types": types, "experts_gib": m.get("experts_gib"), "manifest": m,
+            "about": "not tried by Mantissa: its header checked, its experts' types (" + ", ".join(types)
+                     + f") are read by {engine}"}
+
+
+def ask_another(repo: str, shown: str, listed) -> str:
+    """("Another file ..." in a menu) the repo's other files listed from Hugging Face, one asked: its quant."""
+    try:
+        have = {k: gb for k, gb in repo_quants(repo).items() if quant_named(listed, k) is None}
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"Hugging Face could not be read for {shown}'s files ({e})", f"check the connection, or choose one of "
+                                                                          f"{', '.join(listed)}")
+    if not have:
+        fail(f"{repo} has no other file", f"choose one of {', '.join(listed)}")
+    others = list(have)
+    pick = choose("Which other file?", ["Not tried by Mantissa: its header is checked before anything is downloaded."],
+                  [(f"{k}  {gb:.1f} GB", None, None) for k, gb in have.items()], 0, False)
+    return others[pick]
+
+
+def window_other_quants(repo: str, listed, sub: str, memory=None) -> list:
+    """The model card's entries for the repo's files the setup does not list (window_others), after the listed ones."""
+    return [{"id": k, "label": k, "size_gb": gb, "need_gb": round(gb + 1, 1), "sub": sub, "note": "not tried",
+             "about": "Not tried by Mantissa: its header is checked on Hugging Face before the download, and the "
+                      "setup stops if the engine cannot read it.", "memory": memory, "on_pc": False}
+            for k, gb in window_others(repo, listed).items()]
+
+
+def window_others(repo: str, listed) -> dict:
+    """(The setup window's model card, a few seconds) {quant: GB} of the repo's files the setup does not list, or {}
+    when Hugging Face cannot be read: offered after the listed ones, their header checked once picked."""
+    try:
+        return {k: gb for k, gb in repo_quants(repo).items() if quant_named(listed, k) is None}
+    except Exception:  # noqa: BLE001 - (no network: the listed files alone)
+        return {}
 
 
 # ------------------------------------------------------------------------------------------------ Gemma 4 26B-A4B
@@ -2657,45 +2850,20 @@ def gemma4_files(quant: str) -> tuple:
 
 def gemma4_repo_quants() -> dict:
     """{quant: GB} of every file the repo has at its head, smallest first (Hugging Face's API)."""
-    import hf_quant
-    files = hf_quant.quants(hf_quant.tree(GEMMA4_REPO, hf_quant.commit(GEMMA4_REPO)))
-    return {q: round(sum(f["size"] for f in fs) / 1e9, 2) for q, fs in files.items()}
+    return repo_quants(GEMMA4_REPO)
 
 
 def gemma4_another(quant: str) -> str:
     """Another of the repo's files, `quant` as typed (UD- or not, any case): looked up, its header checked (it fails
     with what is wrong), kept in GEMMA4_FOUND.  Its name in the repo."""
-    import hf_quant
-    say(f"  Looking at {GEMMA4_REPO}'s {quant} on Hugging Face (its header only) ...")
-    try:
-        have = gemma4_repo_quants()
-    except (OSError, ValueError, SystemExit) as e:
-        fail(f"Hugging Face could not be read for {GEMMA4_SHOWN}'s files ({e})",
-             f"check the connection, or choose one of {', '.join(GEMMA4_QUANTS)}")
-    want = quant.strip().lower()
-    hit = next((q for q in have if q.lower() in (want, "ud-" + want)), None)
-    if hit is None:
-        fail(f"{GEMMA4_REPO} has no file {quant}", "it has: " + ", ".join(have))
-    if hit in GEMMA4_QUANTS:
-        return hit
-    try:
-        m = hf_quant.manifest(GEMMA4_REPO, hit)
-    except (OSError, ValueError, SystemExit) as e:
-        fail(f"{GEMMA4_REPO}'s {hit} could not be looked at ({e})", "try again, or choose another file")
-    c = m.get("check") or {}
-    if not c.get("ok"):
-        fail(f"{GEMMA4_SHOWN} {hit} would not run here: " + "; ".join(c.get("problems") or ["its header was not read"]),
-             f"choose another file: {', '.join(GEMMA4_QUANTS)}")
-    if len(m["files"]) != 1 or m.get("folder"):
-        fail(f"{GEMMA4_SHOWN} {hit} is split in {len(m['files'])} files, and mantissa-gemma4 reads one",
-             f"choose another file: {', '.join(GEMMA4_QUANTS)}")
-    (name, (size, sha)), = m["files"].items()
-    GEMMA4_FOUND[hit] = (name, round(size / 1e9, 2), "not tried by Mantissa: its header checked, its experts' types "
-                         "(" + ", ".join(sorted(c.get("types") or {})) + ") have GPU kernels")
+    m = hf_another(GEMMA4_REPO, GEMMA4_SHOWN, quant, GEMMA4_QUANTS, "mantissa-gemma4")
+    if isinstance(m, str):
+        return m
+    hit, ((name, (size, sha)),) = m["quant"], m["files"].items()
+    GEMMA4_FOUND[hit] = (name, m["gb"], m["about"])
     _gemma4_forms[hit] = {"about": f"{GEMMA4_SHOWN} in unsloth's {hit} GGUF; Gemma terms of use", "repo": GEMMA4_REPO,
                           "revision": m["revision"], "folder": "", "files": {name: size}, "sha256": {name: sha},
                           "download_gb": size / 1e9}
-    ok(f"{hit}: {size / 1e9:.1f} GB, its header checked - not tried by Mantissa yet")
     return hit
 
 
@@ -2705,8 +2873,7 @@ def gemma4_quant(a, prev: dict) -> str:
     others), else the default."""
     q = getattr(a, "gemma4_quant", None)
     if q:
-        hit = next((k for k in GEMMA4_QUANTS if k.lower() in (q.lower(), "ud-" + q.lower())), None)
-        return hit or gemma4_another(q)
+        return quant_named(GEMMA4_QUANTS, q) or gemma4_another(q)
     before = str((prev.get("installer") or {}).get("quant") or "")
     keys = list(GEMMA4_QUANTS)
     mine = [before] if before and before not in keys else []     # (another file, set up before: offered again)
@@ -2724,17 +2891,7 @@ def gemma4_quant(a, prev: dict) -> str:
         return keys[pick]
     if pick < len(keys) + len(mine):
         return gemma4_another(mine[0])
-    try:
-        have = {k: gb for k, gb in gemma4_repo_quants().items() if k not in GEMMA4_QUANTS}
-    except (OSError, ValueError, SystemExit) as e:
-        fail(f"Hugging Face could not be read for {GEMMA4_SHOWN}'s files ({e})",
-             f"check the connection, or choose one of {', '.join(GEMMA4_QUANTS)}")
-    if not have:
-        fail(f"{GEMMA4_REPO} has no other file", f"choose one of {', '.join(GEMMA4_QUANTS)}")
-    others = list(have)
-    pick = choose("Which other file?", ["Not tried by Mantissa: its header is checked before anything is downloaded."],
-                  [(f"{k}  {gb:.1f} GB", None, None) for k, gb in have.items()], 0, False)
-    return gemma4_another(others[pick])
+    return gemma4_another(ask_another(GEMMA4_REPO, GEMMA4_SHOWN, GEMMA4_QUANTS))
 
 
 def gemma4_gpu(pc: dict) -> dict | None:
@@ -3070,9 +3227,10 @@ def qwen_on_pc(models: Path, key: str) -> bool:
     return True
 
 
-def inkling_on_pc(models: Path) -> bool:
+def inkling_on_pc(models: Path, quant: str = INKLING_QUANT) -> bool:
     """(The choices' card) whether Inkling 2 Mini's GGUF is in the models folder, Hugging Face's or LM Studio's."""
-    return any(inkling_whole(p) for p in [models / INKLING_DIR / INKLING_FILE] + MI.elsewhere(INKLING_FILE, INKLING_REPO))
+    name = INKLING_QUANTS[quant][0] if quant in INKLING_QUANTS else f"Inkling-2-Mini-{quant}.gguf"
+    return any(inkling_whole(p) for p in [models / INKLING_DIR / name] + MI.elsewhere(name, INKLING_REPO))
 
 
 def models_on_pc(a, models: Path, keys: list, inkling: bool, roots: list | None = None) -> tuple:
@@ -4004,9 +4162,14 @@ def model_option(a) -> str | None:
     does not know, or for files --qwen-quant names otherwise; else None."""
     if not a.model:
         return None
-    if a.model.strip().lower() in INKLING_IDS:
+    if a.model.strip().lower() in INKLING_IDS or inkling_quant_of(a.model):
         if getattr(a, "qwen_quant", None):
             return f"--model {a.model} is Inkling 2 Mini, but --qwen-quant names Qwen4-35B-A3B's files: give one of them"
+        q, given = inkling_quant_of(a.model), getattr(a, "inkling_quant", None)
+        if q and given and quant_named([q], given) is None:
+            return f"--model {a.model} is {INKLING_SHOWN} {q}, but --inkling-quant says {given}: give one of them"
+        if q:
+            a.inkling_quant = q
         a.family = "ik2"
         return None
     if a.model.strip().lower() in GEMMA4_IDS or gemma4_quant_of(a.model):
@@ -4059,6 +4222,9 @@ def main() -> int:
     ap.add_argument("--gemma4-quant", default=None, metavar="QUANT",
                     help=f"Gemma 4 26B-A4B's file: {', '.join(GEMMA4_QUANTS)} (default {GEMMA4_QUANT}), or any other of "
                          f"{GEMMA4_REPO}'s, its header checked on Hugging Face first; implies --model {GEMMA4_IDS[0]}")
+    ap.add_argument("--inkling-quant", default=None, metavar="QUANT",
+                    help=f"Inkling 2 Mini's file: {INKLING_QUANT} (the default, the one Mantissa was run on) or any other "
+                         f"of {INKLING_REPO}'s, its header checked on Hugging Face first; implies --model {INKLING_IDS[0]}")
     ap.add_argument("--download-model", action="store_true",
                     help="download the model without asking (the commands and the size are still printed)")
     ap.add_argument("--model", metavar="MODEL",
