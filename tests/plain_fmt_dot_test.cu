@@ -46,8 +46,9 @@ void dequant(int t, const uint8_t* b, float* y) {
     if (t == 6) {   // Q5_0
         uint32_t qh; std::memcpy(&qh, b + 2, 4);
         for (int j = 0; j < 16; ++j) {
-            y[j] = d * (((b[6 + j] & 0xF) | (((qh >> j) << 4) & 0x10)) - 16);
-            y[j + 16] = d * (((b[6 + j] >> 4) | ((qh >> (j + 12)) & 0x10)) - 16);
+            // (int: qh is unsigned, and x - 16 below 16 would wrap)
+            y[j] = d * ((int) ((b[6 + j] & 0xF) | (((qh >> j) << 4) & 0x10)) - 16);
+            y[j + 16] = d * ((int) ((b[6 + j] >> 4) | ((qh >> (j + 12)) & 0x10)) - 16);
         }
         return;
     }
