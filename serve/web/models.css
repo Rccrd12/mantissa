@@ -134,9 +134,16 @@
 .mdl-field__ctl { flex: none; display: flex; align-items: center; gap: 8px; }
 .mdl-field .seg { flex-wrap: nowrap; }
 .mdl-field .seg button { padding: 0 12px; }
-.mdl-num { display: inline-flex; align-items: center; gap: 8px; }
-.mdl-num .input--num { width: 96px; height: 34px; text-align: right; }
-.mdl-num > span { min-width: 44px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+/* a number and its unit in one box, so that its right edge is the row's, as a switch's or a segmented control's is */
+.mdl-num { display: inline-flex; align-items: center; height: 34px; border-radius: var(--mt-r-ctl, 8px);
+           border: 1px solid var(--mt-ctl-bd); background: var(--st-inset);
+           transition: border-color var(--st-dur), box-shadow var(--st-dur); }
+.mdl-num:hover:not(:focus-within) { border-color: var(--mt-ctl-bd-hover); }
+.mdl-num:focus-within { border-color: var(--st-accent); box-shadow: 0 0 0 3px var(--st-accent-tint); }
+.mdl-num:has(.is-bad) { border-color: var(--st-danger); box-shadow: 0 0 0 3px var(--st-danger-tint); }
+.mdl-num .input--num, .mdl-num .input--num:focus, .mdl-num .input--num.is-bad {
+  width: 96px; height: 32px; border: 0; background: transparent; box-shadow: none; text-align: right; }
+.mdl-num > span { min-width: 44px; padding-right: 10px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
 .mdl-step { display: inline-flex; align-items: center; height: 34px; border: 1px solid transparent; background: var(--st-fill); border-radius: var(--st-r-row); }
 .mdl-step button { display: grid; place-items: center; width: 34px; height: 32px; padding: 0; border: 0; background: transparent; color: var(--st-ink); }
 .mdl-step button:first-child { border-radius: 9px 0 0 9px; }
