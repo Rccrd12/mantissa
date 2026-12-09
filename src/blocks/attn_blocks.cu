@@ -245,8 +245,9 @@ bool gqa_forward(const core::AttnSpec& a, int n_embd, float eps, float attn_soft
     if (H <= 0 || Hk <= 0 || H % Hk || D <= 0 || D > kMaxHead || Dv > kMaxHead || a.rope.n_rot > D || a.rope.n_rot % 2)
         return fail("gqa_forward: heads or widths out of range");
     const int window = a.kind == core::AttnKind::Sliding ? a.window : 0;
-    // every position a query of this pass sees must still be in the ring when it runs (the pass writes its T first)
-    if (window > 0 ? c.slots < window + T - 1 : c.slots < pos0 + T) return fail("gqa_forward: the cache is too short");
+    // every position a query of this pass sees must still be in the ring when it runs (the pass writes its T first):
+    // a ring that never wraps (pos0 + T slots: a context no longer than the window) or one window + T - 1 long
+    if (c.slots < pos0 + T && (window <= 0 || c.slots < window + T - 1)) return fail("gqa_forward: the cache is too short");
     uint8_t* p = (uint8_t*) scratch;
     auto take = [&](size_t bytes) { uint8_t* r = p; p += align(bytes); return r; };
     float* h = (float*) take((size_t) T * n_embd * 4);
