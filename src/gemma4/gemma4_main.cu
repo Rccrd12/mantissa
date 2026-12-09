@@ -746,7 +746,10 @@ struct Engine {
         }
         // the CPU lane
         if (cpu_threads < 0) cpu_threads = std::max(1, (int) std::thread::hardware_concurrency() / 2);
-        if (cpu_threads > 0 && n_slots > 0 && all_pinned && g4cpu::available()) {
+        bool cpu_types = true;   // (an expert type the CPU lane does not compute - Q2_K, the IQ1 / IQ2 / IQ3_S kinds, MXFP4)
+        for (auto& l : L) cpu_types &= g4cpu::supported(l.gu_type) && g4cpu::supported(l.dn_type);
+        if (!cpu_types && cpu_threads > 0) std::fprintf(stderr, "gemma4: the CPU lane is off - the experts' types are GPU-only\n");
+        if (cpu_threads > 0 && n_slots > 0 && all_pinned && cpu_types && g4cpu::available()) {
             pool = std::make_unique<g4cpu::Pool>(cpu_threads);
             CK(cudaHostAlloc(&h_z, (size_t) cpu_max_t * c.n_embd * 4, 0));
             CK(cudaHostAlloc(&h_moe, (size_t) cpu_max_t * c.n_embd * 4, 0));

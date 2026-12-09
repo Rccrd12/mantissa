@@ -33,6 +33,18 @@ elif want kernels; then
   say "- Q4_1/Q5_1 matvec: build FAILED"; tail -20 "$OUT/q41_q51-build.log" | sed 's/^/    /' | tee -a "$S"
 fi
 rm -f "$OUT/q41_q51_mmvq_test"
+# Q2_K / IQ1_S / MXFP4 matvec (unsloth's UD-Q2_K_XL, UD-IQ1_S and MXFP4_MOE experts), against a CPU dequant and sum
+if want kernels && nvcc -O3 -std=c++17 --use_fast_math -arch=sm_120 -Iinclude -Ithird_party/ggml tests/q2k_iq1s_mxfp4_mmvq_test.cu \
+     src/kernels/cuda/native_mmvq.cu src/kernels/cuda/iq_kernels.cu src/kernels/cuda/pdl.cu \
+     -o "$OUT/q2k_mmvq_test" > "$OUT/q2k-build.log" 2>&1; then
+  "$OUT/q2k_mmvq_test" > "$OUT/q2k.txt" 2>&1
+  say "- Q2_K/IQ1_S/MXFP4 matvec: exit $? ($(tail -1 "$OUT/q2k.txt"))"
+  grep -E '^FAIL' "$OUT/q2k.txt" | head -8 | sed 's/^/    /' | tee -a "$S"
+  grep -E 'ncols 8' "$OUT/q2k.txt" | head -12 | sed 's/^/    /' >> "$S"
+elif want kernels; then
+  say "- Q2_K/IQ1_S/MXFP4 matvec: build FAILED"; tail -20 "$OUT/q2k-build.log" | sed 's/^/    /' | tee -a "$S"
+fi
+rm -f "$OUT/q2k_mmvq_test"
 # mantissa-gemma4: its own sources at -O3, the kernels' with --use_fast_math as the CMake build has them
 B=$HOME/gemma4-build; mkdir -p "$B"
 NF="-O3 -std=c++17 -arch=sm_120 -Iinclude -Ithird_party/ggml"
