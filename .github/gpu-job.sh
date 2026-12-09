@@ -105,12 +105,13 @@ ENG=$B/mantissa-gemma4
 if nvcc $NF --use_fast_math -c src/kernels/cuda/native_mmvq.cu -o "$B/mmvq.o" > "$OUT/engine-build.log" 2>&1 &&
    nvcc $NF -c src/kernels/cuda/iq_kernels.cu -o "$B/iq.o" >> "$OUT/engine-build.log" 2>&1 &&
    nvcc $NF -c src/kernels/cuda/pdl.cu -o "$B/pdl.o" >> "$OUT/engine-build.log" 2>&1 &&
-   g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude -c src/gemma4/gemma4_cpu.cpp -o "$B/g4cpu.o" >> "$OUT/engine-build.log" 2>&1 &&
+   g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -ffp-contract=off -DSTRATA_LANE_ROW4_KERNELS=1 -Iinclude -Ithird_party/ggml -c src/kernels/cpu/lane_row4_avx2.cpp -o "$B/row4.o" >> "$OUT/engine-build.log" 2>&1 &&
+   g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -DG4_ROW4=1 -Iinclude -c src/gemma4/gemma4_cpu.cpp -o "$B/g4cpu.o" >> "$OUT/engine-build.log" 2>&1 &&
    g++ -O3 -std=c++17 -Iinclude -c src/core/model_spec.cpp -o "$B/spec.o" >> "$OUT/engine-build.log" 2>&1 &&
    nvcc $NF --use_fast_math -c src/blocks/attn_blocks.cu -o "$B/blocks.o" >> "$OUT/engine-build.log" 2>&1 &&
-   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/spec.o" "$B/blocks.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
+   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/row4.o" "$B/spec.o" "$B/blocks.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
   say "- mantissa-gemma4 built"
-  want kernels && g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude tests/gemma4_cpu_test.cpp src/gemma4/gemma4_cpu.cpp -o "$B/g4cputest" -lpthread &&
+  want kernels && g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -ffp-contract=off -DG4_ROW4=1 -DSTRATA_LANE_ROW4_KERNELS=1 -Iinclude -Ithird_party/ggml tests/gemma4_cpu_test.cpp src/gemma4/gemma4_cpu.cpp src/kernels/cpu/lane_row4_avx2.cpp -o "$B/g4cputest" -lpthread &&
     { "$B/g4cputest" > "$OUT/g4cpu.txt" 2>&1; say "- the CPU lane's kernels: $(tail -1 "$OUT/g4cpu.txt")"; grep -v '^ok' "$OUT/g4cpu.txt" | head -6 | sed 's/^/    /' | tee -a "$S"; }
   say "- CPU: $(nproc) threads, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
 else
@@ -753,6 +754,37 @@ if want qwen; then
   say '```'
 fi
 
+# lanequants (only when named): LIST = Gemma quants (UD-Q2_K_XL ...), each downloaded alone and run with the CPU lane
+# off (--cpu-threads 0) and on (the default), alternated twice, with the MTP drafter as the app runs it: is the lane a
+# gain for that file on this machine
+if [[ ",$PARTS," == *",lanequants,"* ]] && [ -n "$ENG" ]; then
+  say ""
+  say "### the CPU lane, off and on, per quant"
+  say ""
+  say '```'
+  M=mtp-gemma-4-26B-A4B-it.gguf
+  [ -f "$G/$M.ok" ] || { curl -sS -L --fail -C - -o "$G/$M" "https://huggingface.co/$HF/resolve/main/$M" && touch "$G/$M.ok"; }
+  LQ=$HOME/lanequant.gguf
+  # (a cancelled e2e leaves its model folder behind: the e2e deletes it after each quant anyway)
+  [ -d "$HOME/mantissa-models/gemma-4-26B-A4B-it" ] && rm -rf "$HOME/mantissa-models/gemma-4-26B-A4B-it" && say "deleted an e2e leftover"
+  df -h "$HOME" | tail -1 >> "$S"
+  P=$OUT/lq-prompt.ids; head -1 "$G/ref-cpu.tokens" > "$P"
+  for q in ${LIST:-}; do
+    case $q in *[!A-Za-z0-9_-]*) say "$q: not a quant name"; continue ;; esac
+    rm -f "$LQ"
+    curl -sS -L --fail -o "$LQ" "https://huggingface.co/$HF/resolve/main/gemma-4-26B-A4B-it-$q.gguf" || { say "$q: download failed"; continue; }
+    say "=== $q ($(du -h "$LQ" | cut -f1))"
+    for th in 0 -1 0 -1; do
+      a=(--cpu-threads "$th"); [ "$th" = -1 ] && a=()
+      timeout 900 "$ENG" --model "$LQ" --tokens "@$P" --gen 128 --max-context 1024 --mtp "$G/$M" "${a[@]}" > "$OUT/lq.txt" 2>&1
+      say "lane $([ "$th" = 0 ] && echo off || echo on ): exit $? $(grep -E '^prompt' "$OUT/lq.txt" | sed 's/.*generated in/generated in/' | cut -c1-170)"
+      grep -E '^mtp:' "$OUT/lq.txt" | head -1 >> "$S"
+    done
+    rm -f "$LQ"
+  done
+  say '```'
+fi
+
 # 7. ref/gemma4.py on the real model over the same tokens: every layer against the engine's, and both sets of logits
 #    against llama.cpp's (which of the three is off)
 if want ref3 && [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then
@@ -782,7 +814,7 @@ if [[ ",$PARTS," == *",e2e,"* ]]; then
   du -sh "$HOME"/* "$EM"/* "$G"/* 2>/dev/null | sort -rh | head -25 >> "$S"
   [ -d "$EA/.git" ] || git clone -q "$(git -C "$REPO_DIR" remote get-url origin)" "$EA"
   git -C "$EA" fetch -q origin claude/project-thread-qh2o2e && git -C "$EA" checkout -q --force FETCH_HEAD &&
-    git -C "$EA" fetch -q origin claude/project-thread-hp0fp7 &&
+    git -C "$EA" fetch -q origin "${GITHUB_REF_NAME:-claude/project-thread-hp0fp7}" &&   # (the branch the run was started on)
     if git -C "$EA" -c user.name=e2e -c user.email=e2e@localhost merge -q --no-edit FETCH_HEAD > "$OUT/e2e-merge.txt" 2>&1; then
       say "checkout: the setup's branch $(git -C "$EA" rev-parse --short HEAD^1) + this one $(git -C "$EA" rev-parse --short HEAD^2 2>/dev/null)"
     else

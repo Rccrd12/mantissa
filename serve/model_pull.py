@@ -40,6 +40,19 @@ INKLING = ("inkling-2-mini", "ik2", "UD-Q4_K_XL", "unsloth")
 INKLING_MIN_CC = 80
 INKLING_GB = 17.6                                    # (mantissa.INKLING_GB)
 IK2_EXE = ROOT / "build" / ("mantissa-ik2.exe" if os.name == "nt" else "mantissa-ik2")
+# Gemma 4 26B-A4B (unsloth's GGUFs): the same, where mantissa-gemma4 is (build/) and a GPU it runs on
+# (mantissa.GEMMA4_MIN_CC: sm_75 on).  Its default file a model of its own, the others under it (mantissa.GEMMA4_QUANTS:
+# catalog id = --model id, mantissa.gemma4_id -> GB)
+GEMMA4 = ("gemma-4-26b-a4b", "gemma4", "UD-Q4_K_XL", "unsloth")
+GEMMA4_MIN_CC = 75
+GEMMA4_GB = 17.01                                    # (mantissa.GEMMA4_GB)
+GEMMA4_OTHER = {"gemma-4-26b-a4b-iq2_m": ("UD-IQ2_M", 10.01), "gemma-4-26b-a4b-q2_k_xl": ("UD-Q2_K_XL", 10.55),
+                "gemma-4-26b-a4b-iq3_xxs": ("UD-IQ3_XXS", 11.42), "gemma-4-26b-a4b-q3_k_xl": ("UD-Q3_K_XL", 12.91),
+                "gemma-4-26b-a4b-iq4_xs": ("UD-IQ4_XS", 13.60), "gemma-4-26b-a4b-iq4_nl": ("UD-IQ4_NL", 13.61),
+                "gemma-4-26b-a4b-mxfp4_moe": ("MXFP4_MOE", 16.55), "gemma-4-26b-a4b-q4_k_m": ("UD-Q4_K_M", 16.95),
+                "gemma-4-26b-a4b-q5_k_xl": ("UD-Q5_K_XL", 21.22),
+                "gemma-4-26b-a4b-q6_k": ("UD-Q6_K", 23.17)}   # {catalog id: (quant, GB)}
+GEMMA4_EXE = ROOT / "build" / ("mantissa-gemma4.exe" if os.name == "nt" else "mantissa-gemma4")
 
 
 def _offered(fam: str, key: str, ccs: list) -> bool:
@@ -89,7 +102,20 @@ def catalog(root: Path, cfg: dict | None = None, ccs: list | None = None, other_
         ident, fam, key, by = INKLING
         out.append({"id": ident, "family": fam, "model": ident, "name": "Inkling 2 Mini", "quant": f"{by} {key}",
                     "group": "model", "by": by, "note": "", "installed": (fam, key) in have, "size_gb": INKLING_GB})
+    if gemma4_offered(ccs):
+        ident, fam, key, by = GEMMA4
+        out.append({"id": ident, "family": fam, "model": ident, "name": "Gemma 4 26B-A4B", "quant": f"{by} {key}",
+                    "group": "model", "by": by, "note": "", "installed": (fam, key) in have, "size_gb": GEMMA4_GB})
+        for oid, (q, gb) in GEMMA4_OTHER.items():
+            out.append({"id": oid, "family": fam, "name": "Gemma 4 26B-A4B", "quant": f"{by} {q}", "group": "other",
+                        "by": by, "note": "", "installed": (fam, q) in have, "size_gb": gb})
     return out
+
+
+def gemma4_offered(ccs: list) -> bool:
+    """Whether the setup can set Gemma 4 26B-A4B up here: its engine is there and a GPU it runs on (mantissa.py's
+    gemma4_gpu: sm_75 on; no GPU readable: not offered)."""
+    return GEMMA4_EXE.is_file() and bool(ccs) and max(ccs) >= GEMMA4_MIN_CC
 
 
 def inkling_offered(ccs: list) -> bool:
@@ -309,6 +335,10 @@ class Puller:
             expected = _other_bytes.get(ident, 0) if _other_sizes() else 0
             if not expected and ident == INKLING[0]:
                 expected = int(INKLING_GB * 1e9)
+            if not expected and ident == GEMMA4[0]:
+                expected = int(GEMMA4_GB * 1e9)
+            if not expected and ident in GEMMA4_OTHER:
+                expected = int(GEMMA4_OTHER[ident][1] * 1e9)
             self.current = Pull(ident, cmd, on_success=keep_order, expected=expected)
             return self.current
 
