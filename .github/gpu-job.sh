@@ -480,6 +480,25 @@ PYEOF
   say '```'
 fi
 
+# tools/hf_quant.py on the real Hugging Face (LIST: owner/repo, or owner/repo:QUANT for its manifest and header check)
+if want hfquant; then
+  say ""
+  say "### tools/hf_quant.py"
+  say ""
+  say '```'
+  for spec in ${LIST:-}; do
+    repo=${spec%%:*}; q=$(echo "$spec" | cut -s -d: -f2)
+    if [ -z "$q" ]; then
+      timeout 300 "$PY" tools/hf_quant.py list "$repo" >> "$S" 2>&1 || say "list $repo: exit $?"
+    else
+      timeout 300 "$PY" tools/hf_quant.py manifest "$repo" "$q" --out "$OUT/manifest-${q}.json" >> "$S" 2>&1
+      say "manifest $repo $q: exit $?"
+      "$PY" -c 'import json,sys; m=json.load(open(sys.argv[1])); c=m.get("check",{}); print(m["revision"], m["folder"], m["memory_gb"], "GB;", {k: c.get(k) for k in ("architecture","engine","experts_gib","types","problems","fetched_bytes")}); [print(" ", n, v) for n, v in m["files"].items()]' "$OUT/manifest-${q}.json" >> "$S" 2>&1
+    fi
+  done
+  say '```'
+fi
+
 # another Qwen4-35B-A3B quant (QWEN_QUANT, a --qwen-quant key) set up the way a user's is, in the A/B workflow's head
 # checkout moved to this commit, then the standard bench (./mantissa.sh --bench): does the engine take its tensor types
 if want qwen; then
