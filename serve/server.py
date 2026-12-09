@@ -1337,6 +1337,9 @@ class StrataEngine:
                 v = tune.get(k)
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0:
                     tune_keys += f" {k}={float(v)!r}"
+        # Drafting Auto (--draft-switch): an answer that is JSON from its first token drafts with DFlash 2 from there
+        if sampling.get("_draft_start") == "dflash2":
+            tune_keys += " draft_start=1"
         bias = sampling.get("logit_bias")      # {id: bias}, checked by the handler (logit_bias_of)
         bias_key = (" logit_bias=" + ",".join(f"{int(i)}:{float(b):g}" for i, b in sorted(bias.items()))
                     if isinstance(bias, dict) and bias else "")
@@ -4725,6 +4728,11 @@ class Service:
                         sampling["_think_soft"] = soft
                 if (sampling or {}).get("block_cjk") is True and self.cjk_supported():
                     sampling = self.with_cjk_block(sampling, in_think)
+                # response_format json_object / json_schema with no reasoning first: the answer is JSON from its first
+                # token, where DFlash 2 drafts best (the engine reads it with Drafting Auto only)
+                rf = (sampling or {}).get("response_format")
+                if not in_think and isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema"):
+                    sampling = {**(sampling or {}), "_draft_start": "dflash2"}
 
                 def attempts(prompt, left):
                     """The engine's tokens.  When its numbers went non-finite (a NaN or an infinity in a route: the
