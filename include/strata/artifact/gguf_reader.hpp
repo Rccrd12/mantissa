@@ -257,6 +257,7 @@ inline uint64_t ggml_row_bytes(uint32_t type, uint64_t ne0) {
     case 22: be = 256; bb = 82; break;  // IQ2_S
     case 23: be = 256; bb = 136; break; // IQ4_XS
     case 29: be = 256; bb = 56; break;  // IQ1_M
+    case 39: be = 32; bb = 17; break;   // MXFP4
     case 42: be = 64; bb = 18; break;   // Q2_0
     default: return 0;
     }
