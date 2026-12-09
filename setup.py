@@ -445,6 +445,12 @@ def gpus():
             unified = integrated[key] if key in integrated else (key in umem and not reported)
             if not reported:
                 vram = ram_gb() if unified else 0.0
+            cap = os.environ.get("MANTISSA_TEST_VRAM_GB", "")   # (.github/gpu-job.sh's part pctune: a 16 GB card set
+            if cap and not unified:                             #  up as an 8 GB one, the rest held by a ballast)
+                try:
+                    vram = min(vram, float(cap))
+                except ValueError:
+                    pass
             found.append({"index": int(idx), "name": name, "vram_gb": vram, "arch": cc.replace(".", ""),
                           "driver": drv, "pci": bus, "unified_memory": unified})
         except ValueError:

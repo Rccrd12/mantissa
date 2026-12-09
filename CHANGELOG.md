@@ -89,6 +89,10 @@ settings only. Now:
   `mtp_min_p=` for one request (`strata_tune`), so these are measured without a restart; its INFO line says what it
   takes (`mtp=`, `mtp_min_p=`, `tune=`).
 - **Inkling:** its CPU threads (`--threads`); `mantissa-ik2`'s INFO line now says how many it runs (`threads=`).
+- **On another card:** `.github/gpu-job.sh`'s part `pctune` sets the card up as an 8 GB one: the setup is told
+  so (`MANTISSA_TEST_VRAM_GB`), and a ballast holds the rest of the card. A 16 GB RTX 4060 Ti stands in for an 8 GB
+  RTX 4060. For each model it benches the defaults, runs the tuning, and benches what the tuning kept. Beside that it
+  measures what the hardware allows (`tools/hw_bandwidth.cu`: the GPU's memory, PCIe and the RAM).
 - **The setup:** in the app's window, the choices card has a "Tuning" box, "Tune Mantissa for this PC at the end", off
   at first, for every model (about 5 minutes, with the PC busy). In a terminal the setup asks at its end, "no" by
   default. `--tune-pc` measures without asking, `--no-tune-pc` skips it. A setup run again on the same PC and model
