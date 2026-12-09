@@ -196,8 +196,13 @@ INKLING_QUANT = "UD-Q4_K_XL"                       # (the default: --inkling-qua
 INKLING_QUANTS = {
     "UD-IQ1_S": ("Inkling-2-Mini-UD-IQ1_S.gguf", 7.76,
                  "the smallest, for a PC short of RAM: its answers clearly worse (14 tok/s on an RTX 5060 8 GB)"),
+    "UD-Q2_K_XL": ("Inkling-2-Mini-UD-Q2_K_XL.gguf", 9.14, "small, its answers worse (14 tok/s on an RTX 5060 8 GB)"),
+    "UD-Q3_K_XL": ("Inkling-2-Mini-UD-Q3_K_XL.gguf", 13.63,
+                   "the fastest on an 8 GB card (21 tok/s on an RTX 5060), its answers a little worse"),
     "UD-IQ4_XS": ("Inkling-2-Mini-UD-IQ4_XS.gguf", 15.73,
                   "a little smaller than UD-Q4_K_XL, its answers a little worse (13 tok/s on an RTX 5060 8 GB)"),
+    "UD-Q4_K_M": ("Inkling-2-Mini-UD-Q4_K_M.gguf", 16.61, "a little smaller than UD-Q4_K_XL (19 tok/s on an RTX 5060 "
+                                                          "8 GB)"),
     INKLING_QUANT: (INKLING_FILE, INKLING_GB, "the file Mantissa runs Inkling 2 Mini from: its experts NVFP4, "
                                               "IQ3_XXS / IQ4_XS and Q5_K / Q6_K"),
 }
