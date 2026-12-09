@@ -581,14 +581,18 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
 // stretch reads slow (UD-IQ4_XS, chat: 16 GB/s once against 35-45), so a change takes two periods in a row that agree,
 // and at most 4 changes (each captures the windows again).  The share also pays a little past the break-even (the GPU
 // and the CPU then split the misses): it is taken under 1.15x the link.
+// With the experts from the GGUF and a RAM tier that holds only part of them (16 GB PCs), decoding starts WITH the
+// share: the policy needs ~128 windows to take it and a short answer ends before (the 16 GB laptop runs, struct: 50.9
+// tok/s at 0 for all 79 rounds, 59-62 with 0.75-0.9; the pool 121 -> 71 ms a round).  MANTISSA_PCIE_START_ON=0: at 0.
 struct PcieAuto {
     bool active = false, on = false;
     double frac = 0.0, link = 0.0, ms0 = 0.0;
     int64_t b0 = 0;
     int windows = 0, agree = 0, changes = 0;
-    void start(bool use, double f, double gbps, const strata::kernels::cpu::ExpertPool& pool) {
+    /// `start_on`: the share from the first window (the policy still measures, and drops it if the CPU is the faster).
+    void start(bool use, double f, double gbps, const strata::kernels::cpu::ExpertPool& pool, bool start_on = false) {
         active = use;
-        on = false;
+        on = use && start_on;
         frac = f;
         link = gbps;
         agree = changes = 0;
@@ -622,6 +626,13 @@ struct PcieAuto {
         return on ? 1 : -1;
     }
 };
+
+/// Whether decoding starts with the PCIe share on (PcieAuto::start's start_on): the RAM tier holds part of the experts.
+bool pcie_start_on(bool from_gguf, int64_t resident, int64_t all) {
+    if (!from_gguf || resident >= all) return false;
+    const char* v = std::getenv("MANTISSA_PCIE_START_ON");
+    return v == nullptr || v[0] != '0';
+}
 
 bool window_trace() {
     static const bool on = std::getenv("MANTISSA_WINDOW_TRACE") != nullptr;
@@ -949,6 +960,58 @@ void mem_regions_report() {
     for (const auto& [base, g] : now) last[base] = g.commit;
 #endif
 }
+
+// ---- the RAM tier takes back what the VRAM tier evicts (with the experts read from the GGUF: GgufExpertSource).
+// The RAM tier holds the experts no GPU holds; a swap that brings a RAM expert into VRAM and evicts a VRAM-only one
+// used to leave the arriving expert in RAM twice and the evicted one nowhere but the SSD - ~10,000 swaps in 1,200
+// tokens wore the tiers down to a copy and a gap.  Now the evicted expert's bytes are copied off the card into a
+// staging row before the arriving one overwrites its slot (the same stream, so in order), and once the copies have
+// landed they go into the arriving expert's RAM slot (one layer, one size).  MANTISSA_HANDOVER=0: off.
+struct HandOver {
+    struct Row { int32_t layer, from, to; };
+    std::vector<Row> rows;
+    uint8_t* stage = nullptr;   ///< pinned (portable), `cap` rows of `row` bytes
+    size_t row = 0, cap = 0;
+    int64_t done = 0;
+    bool open(bool from_gguf, int swaps, uint64_t max_blob) {
+        const char* v = std::getenv("MANTISSA_HANDOVER");
+        if (!from_gguf || swaps <= 0 || max_blob == 0 || (v != nullptr && v[0] == '0')) return false;
+        row = (size_t) ((max_blob + 4095) & ~uint64_t{4095});
+        cap = (size_t) swaps;
+        if (cudaHostAlloc((void**) &stage, row * cap, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            stage = nullptr;
+            std::fprintf(stderr, "mantissa generate: no staging for the RAM tier's hand-over (%.0f MiB): evicted experts "
+                                 "go back to the SSD\n", (double) (row * cap) / 1048576.0);
+            return false;
+        }
+        return true;
+    }
+    ~HandOver() { if (stage != nullptr) cudaFreeHost(stage); }
+    /// Before the arriving expert's copy into `dev_slot` is queued on `stream`: the evicted one's bytes off the card.
+    void take(strata::core::GgufExpertSource& src, int32_t layer, int32_t from, int32_t to, const void* dev_slot,
+              size_t bytes, cudaStream_t stream) {
+        if (stage == nullptr || rows.size() >= cap || bytes > row || !src.stable(layer, from) || src.stable(layer, to))
+            return;
+        if (cudaMemcpyAsync(stage + rows.size() * row, dev_slot, bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        rows.push_back({layer, from, to});
+    }
+    /// Once the stream's copies have landed (between windows: nothing reads the arriving expert's RAM slot then).
+    void land(strata::core::GgufExpertSource& src) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const Row& h = rows[r];
+            uint8_t* dst = src.resident_blob(h.layer, h.from);
+            if (dst == nullptr) continue;
+            std::memcpy(dst, stage + r * row, (size_t) lay.blob_bytes(h.layer));
+            if (src.hand_over(h.layer, h.from, h.to)) ++done;
+        }
+        rows.clear();
+    }
+};
 
 void mem_mark(const char* where) {
     static const bool on = std::getenv("MANTISSA_TRACE") != nullptr || fault_trace_on();
@@ -2316,6 +2379,10 @@ int main(int argc, char** argv) {
           // (with the KV copy that grows still to come: it was pinned whole, before this choice, until it grew)
           !strata::core::arena_fits(strata::kernels::cpu::expert_layout().total + strata::core::qsa_kv_host_pending())));
     if (from_gguf) {
+        // the misses read unbuffered on Windows too (Linux always tries O_DIRECT): through the mapping they went into
+        // the page cache and the working set, which a 16 GB PC has no room for - the RAM tier is the cache; the 16 GB
+        // runs on the laptop were all measured so.  MANTISSA_EXPERT_DIRECT=0: through the mapping.
+        gguf_src.prefer_unbuffered(true);
         if (!gguf_src.open(o.native_preset, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::MAXT * K, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
@@ -4075,10 +4142,17 @@ int main(int argc, char** argv) {
             }
         }
         drive.d.plan = ver.plan_sink();
+        const bool pcie_on0 = o.pcie_auto && split_drive.n <= 1 &&
+                              pcie_start_on(from_gguf, from_gguf ? gguf_src.resident_blobs() : 0, g.n_layers * g.n_expert);
+        if (pcie_on0) {
+            o.pcie_frac = o.pcie_auto_frac;
+            std::fprintf(stderr, "mantissa generate: pcie_frac %.2f from the first window (the RAM tier holds part of the "
+                                 "experts; the CPU's row speed may still drop it)\n", o.pcie_frac);
+        }
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         ver.set_no_pcie(split_drive.n <= 1 && drive.d.pcie_num == 0);   // (a layer split's stages keep the path)
         PcieAuto pcie_auto;   // (across the server's requests: the ones after a change start with it)
-        pcie_auto.start(o.pcie_auto && split_drive.n <= 1, o.pcie_auto_frac, o.pcie_link_gbps, pool);
+        pcie_auto.start(o.pcie_auto && split_drive.n <= 1, o.pcie_auto_frac, o.pcie_link_gbps, pool, pcie_on0);
         // (no residency table - no expert cache, a card that holds only the fixed weights: nothing to adapt, and
         //  adapt() would read host_res, which is empty)
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !host_res.empty())
@@ -4092,6 +4166,9 @@ int main(int argc, char** argv) {
         std::vector<std::pair<int32_t, int32_t>> pending;
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
+        HandOver handover;
+        if (handover.open(from_gguf, o.adapt_swaps, strata::kernels::cpu::expert_layout().max_blob))
+            std::fprintf(stderr, "mantissa serve: the RAM tier takes back the experts the VRAM tier evicts\n");
         // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
         auto res_upload = [&]() {
             if (d_res != nullptr)
@@ -4111,6 +4188,8 @@ int main(int argc, char** argv) {
                     else if (cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
                 }
             for (auto& st : stages) st->adapt_live = false;
+            handover.land(gguf_src);
+            if (from_gguf) gguf_src.release_held();   // (the copies from the RAM tier's slots have landed)
             for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
             pending.clear();
             res_upload();
@@ -4159,10 +4238,16 @@ int main(int argc, char** argv) {
                     std::string ferr;
                     if (!(gs ? gs->cache.fill_slot_blocking(slot, b, ferr, nbytes)
                              : xcache.fill_slot_blocking(slot, b, ferr, nbytes))) return false;
-                } else if (cudaMemcpyAsync(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b,
-                                           (size_t) nbytes, cudaMemcpyHostToDevice,
-                                           gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) {
-                    return false;
+                } else {
+                    if (gs == nullptr)   // (the main card: a layer split's stages keep the old way)
+                        handover.take(gguf_src, s.layer, s.in, s.out, xcache.device_slot(slot), (size_t) nbytes,
+                                      adapt_stream);
+                    if (cudaMemcpyAsync(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b,
+                                        (size_t) nbytes, cudaMemcpyHostToDevice,
+                                        gs ? gs->adapt_stream : adapt_stream) != cudaSuccess)
+                        return false;
+                    // (the RAM tier's cache leaves this slot alone until the copy has landed: apply_pending)
+                    if (from_gguf) gguf_src.hold(s.layer, s.in);
                 }
                 if (gs) gs->adapt_live = true;
                 else main_live = true;
@@ -5178,7 +5263,7 @@ int main(int argc, char** argv) {
             int64_t dec_windows = 0, dec_T = 0;
             const int64_t decode_hits0 = drive.d.cache_hits;
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
-            const int64_t staged0 = from_gguf ? gguf_src.staged() : arena_src.file_reads();
+            const int64_t staged0 = from_gguf ? gguf_src.staged() + gguf_src.installed() : arena_src.file_reads();
             const int64_t spill_ev0 = arena_src.spill_events();
             const Clock::time_point stat_t0 = Clock::now();
             int64_t stat_next = 8;
@@ -5371,7 +5456,7 @@ int main(int argc, char** argv) {
                     const double nt = (double) produced_n;
                     const int64_t h = drive.d.cache_hits - decode_hits0;
                     const int64_t look = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused - decode_look0;
-                    const int64_t staged = (from_gguf ? gguf_src.staged() : arena_src.file_reads()) - staged0;
+                    const int64_t staged = (from_gguf ? gguf_src.staged() + gguf_src.installed() : arena_src.file_reads()) - staged0;
                     std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=0 "
                                 "vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f "
                                 "disk_gb=%.1f draft_acc=%lld draft_off=%lld\n",
@@ -6145,12 +6230,19 @@ int main(int argc, char** argv) {
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         drive.d.plan = ver.plan_sink();
+        const bool pcie_on0 = o.pcie_auto &&
+                              pcie_start_on(from_gguf, from_gguf ? gguf_src.resident_blobs() : 0, g.n_layers * g.n_expert);
+        if (pcie_on0) {
+            o.pcie_frac = o.pcie_auto_frac;
+            std::fprintf(stderr, "mantissa generate: pcie_frac %.2f from the first window (the RAM tier holds part of the "
+                                 "experts; the CPU's row speed may still drop it)\n", o.pcie_frac);
+        }
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
         ver.set_no_pcie(drive.d.pcie_num == 0);
         PcieAuto pcie_auto;
-        pcie_auto.start(o.pcie_auto, o.pcie_auto_frac, o.pcie_link_gbps, pool);
+        pcie_auto.start(o.pcie_auto, o.pcie_auto_frac, o.pcie_link_gbps, pool, pcie_on0);
         const int64_t pcie0 = drive.d.pcie_experts;
         // (no residency table - no expert cache, a card that holds only the fixed weights: nothing to adapt, and
         //  adapt() would read host_res, which is empty)
@@ -6167,10 +6259,15 @@ int main(int argc, char** argv) {
         std::vector<std::pair<int32_t, int32_t>> pending;
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
+        HandOver handover;
+        if (handover.open(from_gguf, o.adapt_swaps, strata::kernels::cpu::expert_layout().max_blob))
+            std::fprintf(stderr, "mantissa generate: the RAM tier takes back the experts the VRAM tier evicts\n");
         auto apply_pending = [&](bool wait) {
             if (pending.empty()) return;
             if (wait) cudaEventSynchronize(adapt_ev);
             else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
+            handover.land(gguf_src);
+            if (from_gguf) gguf_src.release_held();   // (the copies from the RAM tier's slots have landed)
             for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
             pending.clear();
             if (d_res != nullptr)
@@ -6210,12 +6307,29 @@ int main(int argc, char** argv) {
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
                 const uint8_t* b = srcp->blob(s.layer, s.in);
-                // asynchronous: the copies run while the MTP drafts; the next window waits for them
-                if (slot < 0 || b == nullptr ||
-                    cudaMemcpyAsync(xcache.device_slot(slot), b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer),
-                                    cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
+                const size_t nbytes = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
+                if (slot < 0 || b == nullptr) {
                     std::fprintf(stderr, "mantissa generate: an adaptive refill failed\n");
                     return false;
+                }
+                if (!srcp->stable(s.layer, s.in)) {
+                    // an expert staged from the model file: its ring slot is reused before a queued copy may read it
+                    // (as the server's loop) - copied and waited for
+                    std::string ferr;
+                    if (!xcache.fill_slot_blocking(slot, b, ferr, (int64_t) nbytes)) {
+                        std::fprintf(stderr, "mantissa generate: an adaptive refill failed (%s)\n", ferr.c_str());
+                        return false;
+                    }
+                } else {
+                    handover.take(gguf_src, s.layer, s.in, s.out, xcache.device_slot(slot), nbytes, adapt_stream);
+                    // asynchronous: the copies run while the MTP drafts; the next window waits for them
+                    if (cudaMemcpyAsync(xcache.device_slot(slot), b, nbytes, cudaMemcpyHostToDevice, adapt_stream) !=
+                        cudaSuccess) {
+                        std::fprintf(stderr, "mantissa generate: an adaptive refill failed\n");
+                        return false;
+                    }
+                    // (the RAM tier's cache leaves this slot alone until the copy has landed: apply_pending)
+                    if (from_gguf) gguf_src.hold(s.layer, s.in);
                 }
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
@@ -6576,6 +6690,15 @@ int main(int argc, char** argv) {
         if (rounds > 0 && !drive.d.usage.empty())
             std::printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",
                         (long long) swaps_total, o.adapt_every, ms_adapt / rounds);
+        if (rounds > 0 && from_gguf)
+            std::printf("%-24s %.2f GiB of experts in RAM, %lld read from the file in all (%.1f a round; %lld of them "
+                        "into the RAM tier's cache, %lld read outside the stagers, %lld with no RAM slot free), %lld "
+                        "evicted from VRAM back into RAM\n", "experts from the GGUF",
+                        (double) gguf_src.resident_bytes() / 1073741824.0,
+                        (long long) (gguf_src.staged() + gguf_src.installed()),
+                        (double) (gguf_src.staged() + gguf_src.installed()) / (double) rounds,
+                        (long long) gguf_src.installed(), (long long) gguf_src.sync_reads(),
+                        (long long) gguf_src.no_victim(), (long long) handover.done);
         if (rounds > 0 && drive.d.pcie_num > 0)
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),

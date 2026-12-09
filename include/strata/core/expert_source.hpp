@@ -114,6 +114,9 @@ public:
     virtual void begin_layer(int64_t layer, const int32_t* ids, int64_t k) { (void) layer; (void) ids; (void) k; }
     /// Plan v0.3 P6: the DEVICE address of a pinned, mapped blob (the GPU can read it over PCIe), or null.
     virtual const uint8_t* device_alias(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
+    /// Whether the layer's pinned blobs have device aliases at all (the dispatch's probe before it plans a PCIe share).
+    /// The default asks expert 0; a source whose resident set moves (GgufExpertSource's cache) answers for the layer.
+    virtual bool device_aliases(int64_t layer) const { return device_alias(layer, 0) != nullptr; }
 
     /// Whether `blob(layer, expert)` points at memory that stays put (a resident arena or a mapped file).  A source
     /// that assembles some experts on demand into a staging ring (`GgufExpertSource`) answers false for those: their
@@ -577,6 +580,7 @@ public:
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
+    bool device_aliases(int64_t layer) const override;
     void begin_layer(int64_t layer, const int32_t* ids, int64_t k) override;
     bool stable(int64_t layer, int64_t expert) const override;
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
@@ -600,6 +604,26 @@ public:
     bool unbuffered() const { return direct_; }
     /// The expert's blob into `dst`, read unbuffered when the source can (else through the mapping).  Thread-safe.
     void read_blob(int64_t layer, int64_t expert, uint8_t* dst) const;
+    /// The RAM tier's own bytes of (layer, expert) - writable, for hand_over - or nullptr when the tier holds none.
+    uint8_t* resident_blob(int64_t layer, int64_t expert);
+    /// The RAM tier's slot of (layer, `from`) now holds (layer, `to`): the caller has written `to`'s bytes there.
+    /// One layer's experts all have its size, so the slot (and its registration slice) fits.  The VRAM tier calls it
+    /// when it swaps in `from` and evicts `to`: the expert leaving the GPU takes the RAM slot of the one arriving,
+    /// so VRAM and RAM never hold the same expert and none is lost to the SSD.  False (nothing changed) unless `from`
+    /// is resident and `to` is not.
+    bool hand_over(int64_t layer, int64_t from, int64_t to);
+    /// The RAM tier as a cache (on unless MANTISSA_RAM_LRU=0, with stagers): a routed expert it lacks is read into
+    /// the slot of the same layer's least recently routed one, so the tier follows the routing.  `hold` keeps a pair
+    /// from being chosen (a copy from its slot to the GPU is queued) until `release_held`.
+    void hold(int64_t layer, int64_t expert);
+    void release_held();
+    /// Experts read into the RAM tier by the cache since open.
+    int64_t installed() const { return installed_; }
+    /// Of staged(): the misses blob() read itself, on the caller's thread (no stager had them: not named by
+    /// begin_layer, or their slot was refilled since), and the ones begin_layer found no RAM slot to take for.
+    int64_t sync_reads() const { return sync_reads_; }
+    int64_t no_victim() const { return no_victim_; }
+    bool lru() const { return lru_; }
 
 private:
     struct Map {
@@ -635,6 +659,21 @@ private:
     void* arena_ = nullptr;                ///< PinnedArena, owned
     const uint8_t* res_base_ = nullptr;
     std::vector<uint64_t> res_off_;
+    // the RAM tier as a cache (lru_): a pair being read into a slot taken from another has its offset in inst_off_
+    // (res_off_ still kNone) until the next begin_layer, when its reads are done; inst_busy_ counts its slices left
+    bool lru_ = false;
+    std::vector<uint64_t> inst_off_;
+    std::unique_ptr<std::atomic<int>[]> inst_busy_;
+    std::vector<size_t> installing_;
+    std::vector<int64_t> last_use_;        ///< per pair: the begin_layer epoch it was last routed in
+    std::vector<uint8_t> held_;
+    std::vector<size_t> held_list_;
+    int64_t installed_ = 0, sync_reads_ = 0, no_victim_ = 0;
+    uint64_t off_of(size_t i) const {
+        if (i < res_off_.size() && res_off_[i] != kNone) return res_off_[i];
+        if (i < inst_off_.size()) return inst_off_[i];
+        return kNone;
+    }
     std::vector<uint64_t> res_layer_start_;   ///< per layer: where its group starts (registration slice)
     std::vector<const uint8_t*> dev_slice_;
     uint64_t registered_bytes_ = 0;
