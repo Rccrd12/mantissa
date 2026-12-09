@@ -328,7 +328,7 @@ class Drafter(unittest.TestCase):
 
 
 class Vision(unittest.TestCase):
-    """--gemma4-vision: the vision tower (unsloth's mmproj-F16.gguf) in <model folder>/vision and the config's "vision"
+    """By default: the vision tower (unsloth's mmproj-F16.gguf) in <model folder>/vision and the config's "vision"
     entry; without it, text only."""
 
     def setUp(self):
@@ -336,6 +336,7 @@ class Vision(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.d, True)
         self.vexe = self.d / "mantissa-vision.exe"
         self.vexe.write_bytes(b"x")
+        self.takes = True                                              # (the engine's --help lists --vision)
 
     def step(self, **kw):
         got = []
@@ -349,24 +350,38 @@ class Vision(unittest.TestCase):
         hf.commit = lambda repo, revision="main", opener=None: "c0ffee"
         hf.tree = lambda repo, sha, opener=None: [{"path": "mmproj-F16.gguf", "size": 1193058784, "sha256": "ee" * 32}]
         with patch.object(mantissa, "VEXE", self.vexe), patch.object(mantissa, "offer_download", offer), \
+                patch.object(mantissa, "engine_takes_vision", lambda exe: self.takes), \
                 patch.object(mantissa.MI, "whole_gguf", lambda p, *x: None if p.is_file() else "missing"), \
                 patch.dict(sys.modules, {"hf_quant": hf}), patch.object(mantissa, "step"), patch.object(mantissa, "ok"):
             v = mantissa.gemma4_vision_step(args(**kw), self.d / "m", self.d / "m" / "g.gguf")
         return v, got
 
     def test_asked(self):
-        v, got = self.step(gemma4_vision=True)
+        v, got = self.step()
         mm = self.d / "m" / "vision" / "mmproj-F16.gguf"
         self.assertEqual(v, {"exe": str(self.vexe), "mmproj": str(mm), "model": str(self.d / "m" / "g.gguf"), "gpu": True,
                              "max_tokens": 280})
         (what, files, m), = got
         self.assertEqual((files, m["revision"], m["files"], m["sha256"]),
                          ([mm], "c0ffee", {"mmproj-F16.gguf": 1193058784}, {"mmproj-F16.gguf": "ee" * 32}))
-        self.assertEqual(self.step(gemma4_vision=True)[1], [])                 # (there already: not again)
+        self.assertEqual(self.step()[1], [])                                   # (there already: not again)
 
     def test_not_asked(self):
-        self.assertEqual(self.step(), (None, []))
+        self.assertEqual(self.step(no_vision=True), (None, []))
         self.assertEqual(self.step(gemma4_vision=True, no_vision=True), (None, []))
+
+    def test_engine_without_vision(self):
+        """An engine from before --vision would refuse the flag: text only, nothing downloaded."""
+        self.takes = False
+        self.assertEqual(self.step(), (None, []))
+
+    def test_engine_takes_vision(self):
+        exe = self.d / "engine.py"
+        for text, want in (("[--mtp A.gguf]\\n[--vision (--serve takes pictures)]", True), ("[--mtp A.gguf]", False)):
+            exe.write_text(f"#!{sys.executable}\nprint('{text}')\n")
+            exe.chmod(0o755)
+            self.assertEqual(mantissa.engine_takes_vision(exe), want)
+        self.assertFalse(mantissa.engine_takes_vision(self.d / "missing"))
 
     def test_in_the_config(self):
         with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "ok"), patch.object(mantissa, "step"), \

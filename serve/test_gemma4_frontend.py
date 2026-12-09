@@ -14,9 +14,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import sys
+import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from serve import loop_guard, models, server
 from serve.frontend import ChatTemplate, Gemma4Rewriter, OutputParser, effort_kwargs, gemma4_messages, \
@@ -384,11 +389,28 @@ class Serving(unittest.TestCase):
                 svc.prepare(msgs, tools, kw, 100)
             self.assertIn("reads pictures, not videos", str(e.exception))
 
+    def test_engine_takes_vision(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        exe = d / "mantissa-gemma4"
+        exe.write_text(f"#!{sys.executable}\nprint('[--mtp A.gguf]\\n[--vision (--serve takes pictures)]')\n")
+        exe.chmod(0o755)
+        self.assertTrue(server.engine_takes_vision(str(exe)))
+        time.sleep(0.01)
+        exe.write_text(f"#!{sys.executable}\nprint('[--mtp A.gguf] [--attn-blocks 1]')\n")   # (another binary: asked again)
+        self.assertFalse(server.engine_takes_vision(str(exe)))
+        self.assertFalse(server.engine_takes_vision(str(d / "missing")))
+
     def test_the_engine_reads_pictures_when_asked(self):
         cfg = {"exe": "build/mantissa-gemma4.exe", "args": ["--model", "m.gguf"], "vision": {"mmproj": "p.gguf"}}
-        self.assertEqual(server.engine_args(cfg), ["--model", "m.gguf", "--vision"])
-        self.assertEqual(server.engine_args(dict(cfg, vision=None)), ["--model", "m.gguf"])
-        self.assertNotIn("--vision", server.engine_args(dict(cfg, exe="build/mantissa.exe")))
+        with patch.object(server, "engine_takes_vision", return_value=True):
+            self.assertEqual(server.engine_args(cfg), ["--model", "m.gguf", "--vision"])
+            self.assertEqual(server.engine_args(dict(cfg, vision=None)), ["--model", "m.gguf"])
+            self.assertNotIn("--vision", server.engine_args(dict(cfg, exe="build/mantissa.exe")))
+        # an engine from before --vision would refuse it and not start: text only
+        with patch.object(server, "engine_takes_vision", return_value=False):
+            self.assertEqual(server.engine_args(cfg), ["--model", "m.gguf"])
+            self.assertFalse(server.gemma4_vision_ok(cfg))
         # a picture fits in one prompt pass: the encoder's cap at most the engine's --chunk
         self.assertEqual(server.gemma4_vision_cap(cfg, {"max_tokens": 280})["max_tokens"], 256)
         self.assertEqual(server.gemma4_vision_cap(dict(cfg, args=["--chunk", "512"]), {})["max_tokens"], 280)

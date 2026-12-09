@@ -2139,6 +2139,32 @@ def is_gemma4_engine(cfg: dict) -> bool:
     return Path(str(cfg.get("exe") or "")).name.startswith("mantissa-gemma4")
 
 
+_TAKES_VISION: dict = {}
+
+
+def engine_takes_vision(exe: str) -> bool:
+    """Whether this mantissa-gemma4 takes --vision (its --help lists it; asked once a binary): one from before the
+    pictures (#108) refuses the flag and would not start, so it runs text only."""
+    p = Path(exe)
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    key = (str(p.resolve()), st.st_mtime_ns, st.st_size)
+    if key not in _TAKES_VISION:
+        try:
+            r = subprocess.run([str(p), "--help"], capture_output=True, text=True, timeout=60)
+            _TAKES_VISION[key] = "--vision" in (r.stdout or "") + (r.stderr or "")
+        except (OSError, subprocess.SubprocessError):
+            _TAKES_VISION[key] = False
+    return _TAKES_VISION[key]
+
+
+def gemma4_vision_ok(cfg: dict) -> bool:
+    """The config's "vision" entry can be used: it has one, and its engine is not a mantissa-gemma4 without --vision."""
+    return bool(cfg.get("vision")) and (not is_gemma4_engine(cfg) or engine_takes_vision(str(cfg["exe"])))
+
+
 def gemma4_vision_cap(cfg: dict, vcfg: dict) -> dict:
     """The vision encoder's config for mantissa-gemma4: a picture's image tokens must fit in one of the engine's
     prompt passes (its --chunk, 256 by default), so its max_tokens is at most that."""
@@ -2152,7 +2178,7 @@ def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
-    if cfg.get("vision") and is_gemma4_engine(cfg) and "--vision" not in args:
+    if is_gemma4_engine(cfg) and "--vision" not in args and gemma4_vision_ok(cfg):
         args.append("--vision")                         # (mantissa-gemma4 takes picture embeddings only when asked)
     if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
@@ -8099,6 +8125,10 @@ def main() -> int:
             print(f"[mantissa] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
                   flush=True)
         vcfg = cfg.get("vision") or None
+        if vcfg and not gemma4_vision_ok(cfg):
+            print(f"[mantissa] images: off - this engine ({Path(cfg['exe']).name}) reads text only (an update "
+                  "brings the pictures; the config's \"vision\" is kept)", flush=True)
+            vcfg = None
         if vcfg and is_gemma4_engine(cfg):
             vcfg = gemma4_vision_cap(cfg, vcfg)
         vcap = (vcfg or {}).get("max_tokens")           # (the config's own cap - the GPU's measured one aside)
@@ -8196,7 +8226,7 @@ def main() -> int:
                                   else cfg.get("fit_max_tokens") is not False))
     if first_load is not None:
         svc.standby, svc.unloaded = first_load, True
-        svc.standby_images = bool(cfg.get("vision"))
+        svc.standby_images = bool(vcfg)
         print("[mantissa] the model is not loaded: it loads when the Models page's Load, or a request, asks for it",
               flush=True)
     if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO

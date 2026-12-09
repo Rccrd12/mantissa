@@ -239,7 +239,7 @@ GEMMA4_SHOWN = "Gemma 4 26B-A4B"
 GEMMA4_MODEL_NAME = "gemma-4-26b-a4b"
 GEMMA4_IDS = ("gemma-4-26b-a4b", "gemma-4-26b", "gemma-4", "gemma4", "gemma")      # (--model)
 GEMMA4_GB = GEMMA4_QUANTS[GEMMA4_QUANT][1]
-GEMMA4_MMPROJ, GEMMA4_MMPROJ_GB = "mmproj-F16.gguf", 1.19   # (its vision tower: --gemma4-vision, gemma4_vision_step)
+GEMMA4_MMPROJ, GEMMA4_MMPROJ_GB = "mmproj-F16.gguf", 1.19   # (its vision tower: gemma4_vision_step)
 GEMMA4_MTP, GEMMA4_MTP_GB = "mtp-gemma-4-26B-A4B-it.gguf", 0.46   # (its MTP drafter, unsloth's Q8_0: on unless
                                                                # --drafting off; +7.5-10.6% tok/s on an RTX 5060)
 GEMMA4_IMAGE_TOKENS = 280                          # (Gemma 4's own image budget: a picture's tokens at most)
@@ -1062,12 +1062,14 @@ def build_step(a, pc, llama: Path, target: str = "mantissa") -> dict:
     return compile_engine(pc["archs"], [g["index"] for g in pc["gpus"]], pc["nvcc"], hc, llama, src, target=target)
 
 
-def engine_step(a, pc: dict, target: str, g: dict) -> None:
+def engine_step(a, pc: dict, target: str, g: dict) -> Path:
     """Inkling's and Gemma 4's step 4: their engine - the one Mantissa for Windows came with (prebuilt), else compiled
     here as Qwen's is (step 3's llama.cpp source and Python packages first, then build_step's CMake target, kept in
-    build/MANTISSA-BUILD.json's "targets")."""
-    build_step(a, pc, ROOT / "third_party" / "llama.cpp" if prebuilt() else tools_step(a), target)
+    build/MANTISSA-BUILD.json's "targets").  Returns llama.cpp's source (the vision encoder's build needs it)."""
+    llama = ROOT / "third_party" / "llama.cpp" if prebuilt() else tools_step(a)
+    build_step(a, pc, llama, target)
     ok(f"engine: {exe_for_target(target).name}, for {g['name']}")
+    return llama
 
 
 def refresh_engine(cfg: dict) -> None:
@@ -2967,7 +2969,7 @@ def set_up_gemma4(a, prev: dict, pc: dict | None, before: dict | None = None) ->
     its tokenizer, the config."""
     S.model_named(GEMMA4_SHOWN)
     if in_window():
-        S.UI.plan({**INKLING_STEPS, 7: "Download"} if getattr(a, "gemma4_vision", False) else INKLING_STEPS)
+        S.UI.plan(INKLING_STEPS if getattr(a, "no_vision", False) else {**INKLING_STEPS, 7: "Download"})
     chose = pc is not None
     pc = pc or check_pc(a)                             # 1
     g = gemma4_gpu(pc)
@@ -2991,13 +2993,13 @@ def set_up_gemma4(a, prev: dict, pc: dict | None, before: dict | None = None) ->
         models = ask_models_dir(models, gb + 1, GEMMA4_DIR)
     d = models / GEMMA4_DIR
     ok(f"model folder: {d}")
-    engine_step(a, pc, "mantissa-gemma4", g)           # (3), 4
+    llama = engine_step(a, pc, "mantissa-gemma4", g)   # (3), 4
     gguf = gemma4_model_step(a, d, quant)              # 5
     if gguf is None:
         return None
     mtp = gemma4_mtp_step(a, d)                        # 5 (its drafter)
     tok = gemma4_tokenizer_step(d, gguf)               # 6
-    vision = gemma4_vision_step(a, d, gguf)            # 7
+    vision = gemma4_vision_step(a, d, gguf, pc, llama)   # 7
     return write_config_gemma4(a, g, gguf, tok, ctx, models, d, quant, vision, mtp)   # 8
 
 
@@ -3163,24 +3165,39 @@ def gemma4_vision_form() -> dict:
                                                 "llama.cpp's mmproj of it", GEMMA4_MMPROJ_GB), format="mmproj")
 
 
-def gemma4_vision_step(a, d: Path, gguf: Path) -> dict | None:
-    """Step 7, with --gemma4-vision (off by default until a chat with a picture has run end to end): the config's
-    "vision" entry - mantissa-vision with unsloth's mmproj-F16.gguf (in <model folder>/vision) and the GGUF - or None
-    (text only).  The server starts the encoder when a request carries a picture, mantissa-gemma4 (--vision) places
-    its rows at the picture's <|image|> tokens."""
-    if not getattr(a, "gemma4_vision", False) or getattr(a, "no_vision", False):
+def engine_takes_vision(exe: Path) -> bool:
+    """Whether this mantissa-gemma4 takes --vision (its --help lists it): an engine from before it refuses the flag."""
+    try:
+        r = subprocess.run([str(exe), "--help"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--vision" in (r.stdout or "") + (r.stderr or "")
+
+
+def gemma4_vision_step(a, d: Path, gguf: Path, pc: dict | None = None, llama: Path | None = None) -> dict | None:
+    """Step 7 (on by default since a chat with a picture ran end to end on an RTX 5060; --no-vision: text only): the
+    config's "vision" entry - mantissa-vision with unsloth's mmproj-F16.gguf (in <model folder>/vision) and the GGUF -
+    or None (text only, said why).  The server starts the encoder when a request carries a picture, mantissa-gemma4
+    (--vision) places its rows at the picture's <|image|> tokens.  An engine without --vision: text only."""
+    if getattr(a, "no_vision", False):
         return None
     step(7, "images (the vision encoder)")
-    if not VEXE.exists():
-        warn(f"this Mantissa came without the vision encoder ({VEXE}): the model reads text only")
+    if not engine_takes_vision(GEMMA4_EXE):
+        ok(f"pictures: not with this engine ({GEMMA4_EXE.name} reads text only; {ME} --setup after an update asks "
+           "again)")
+        return None
+    if pc is None or llama is None:
+        if not VEXE.exists():
+            warn(f"this Mantissa came without the vision encoder ({VEXE}): the model reads text only")
+            return None
+    elif not vision_encoder_ready(a, pc, read_json(STAMP), llama):
         return None
     vd = d / "vision"
     f = vd / GEMMA4_MMPROJ
     if MI.whole_gguf(f) is not None:
         m = gemma4_vision_form()
         if not offer_download(a, f"the vision tower ({GEMMA4_MMPROJ_GB:.1f} GB)", vd, [f], m):
-            warn(f"the vision tower was not downloaded: the model reads text only ({ME} --setup --gemma4-vision "
-                 "asks again)")
+            warn(f"the vision tower was not downloaded: the model reads text only ({ME} --setup asks again)")
             return None
         if MI.whole_gguf(f) is not None:
             fail(f"{f} is not whole after the download", "run the setup again: it continues")
@@ -4459,8 +4476,8 @@ def main() -> int:
                     help=f"Gemma 4 26B-A4B's file: {', '.join(GEMMA4_QUANTS)} (default {GEMMA4_QUANT}), or any other of "
                          f"{GEMMA4_REPO}'s, its header checked on Hugging Face first; implies --model {GEMMA4_IDS[0]}")
     ap.add_argument("--gemma4-vision", action="store_true",
-                    help="Gemma 4: set up its vision tower too (unsloth's mmproj-F16.gguf, 1.2 GB), so that it reads "
-                         "pictures - not tried end to end yet")
+                    help="Gemma 4: set up its vision tower (unsloth's mmproj-F16.gguf, 1.2 GB) so that it reads "
+                         "pictures - the default now (--no-vision: text only)")
     ap.add_argument("--inkling-quant", default=None, metavar="QUANT",
                     help=f"Inkling 2 Mini's file: {INKLING_QUANT} (the default, the one Mantissa was run on) or any other "
                          f"of {INKLING_REPO}'s, its header checked on Hugging Face first; implies --model {INKLING_IDS[0]}")

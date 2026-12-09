@@ -329,7 +329,8 @@ def apply(cfg: dict, settings: dict) -> dict:
     if fam == "gemma4" and len(set(gpus)) > 1:
         raise ValueError("GPUs: Gemma 4's engine runs on one GPU - pick one")
     if fam == "gemma4" and s.get("images") and not (out.get("vision") or out.get("vision_off")):
-        raise ValueError("Images: Gemma 4 was set up without its image encoder (the setup's --gemma4-vision adds it)")
+        raise ValueError("Images: Gemma 4 was set up without its image encoder (run the setup again, without "
+                         "--no-vision, with an engine that reads pictures)")
     if s.get("images") and not out.get("vision"):
         if not out.get("vision_off"):
             raise ValueError("Images: this model was set up without its image encoder (the setup adds it)")
