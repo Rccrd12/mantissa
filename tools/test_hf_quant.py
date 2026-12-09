@@ -9,6 +9,7 @@ import io
 import json
 import sys
 import unittest
+import urllib.error
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -66,6 +67,8 @@ class FakeHub:
             if url == f"https://huggingface.co/{REPO}/resolve/{SHA}/{path}":
                 lo, hi = map(int, req.get_header("Range")[6:].split("-"))
                 return Resp(blob[lo:hi + 1], status=206)
+        if "/resolve/" in url:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
         raise AssertionError("not served: " + url)
 
 
@@ -90,6 +93,8 @@ class Names(unittest.TestCase):
         self.assertIsNone(H.quant_of("mmproj-BF16.gguf"))
         self.assertIsNone(H.quant_of("mtp-gemma-4-26B-A4B-it.gguf"))
         self.assertIsNone(H.quant_of("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"))
+        self.assertIsNone(H.quant_of("dspark-Inkling-2-Mini-Q8_0.gguf"))
+        self.assertIsNone(H.quant_of("dspark/dspark-Inkling-2-Mini-Q8_0_Old.gguf"))
         self.assertIsNone(H.quant_of("model.gguf"))
 
 
@@ -132,6 +137,17 @@ class Hub(unittest.TestCase):
         self.assertEqual((m["folder"], list(m["files"])), ("", ["Qwen4-35B-A3B-Q8_0.gguf"]))
         self.assertNotIn("check", m)
         self.assertFalse([u for u, _ in hub.asked if "/resolve/" in u])
+
+    def test_survey_checks_every_quant_and_says_what_failed(self):
+        hub = FakeHub(shards())
+        rows = H.survey(REPO, opener=hub)
+        self.assertEqual([r["quant"] for r in rows], ["UD-Q4_K_XL", "Q8_0", "UD-Q6_K"])
+        by = {r["quant"]: r for r in rows}
+        self.assertTrue(by["UD-Q6_K"]["check"]["ok"])
+        self.assertFalse(by["Q8_0"]["check"]["ok"])            # (no header served for it here)
+        text = H.survey_text(REPO, rows)
+        self.assertIn("| UD-Q6_K | 50.9 | 2 | Q6_K:15 | BF16:20 Q4_K:15 Q8_0:10 F32:8 Q6_K:1 |", text)
+        self.assertIn("| Q8_0 | 37.0 | 1 |  |  |  | header: HTTP Error 404", text)
 
     def test_an_unknown_quant_names_the_ones_there(self):
         with self.assertRaises(SystemExit) as e:

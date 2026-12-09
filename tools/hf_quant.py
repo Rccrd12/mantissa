@@ -8,6 +8,7 @@ tools/gguf_inspect.py, to say before tens of GB come down whether an engine runs
 types the GPU kernels take (native_mmvq_supported), the GiB of experts the RAM holds.
 
     python tools/hf_quant.py list unsloth/Qwen4-35B-A3B-GGUF [--revision REV]          # its quants and their GB
+    python tools/hf_quant.py survey unsloth/Qwen4-35B-A3B-GGUF [--json ROWS.json]      # every quant's header checked
     python tools/hf_quant.py manifest unsloth/Qwen4-35B-A3B-GGUF UD-Q6_K [--revision REV] [--out FILE] [--no-check]
 
 `manifest` prints the manifest as JSON (or writes it to --out) with a "check" entry: {"ok", "problems", "architecture",
@@ -20,6 +21,7 @@ import argparse
 import json
 import re
 import sys
+from struct import error as struct_error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -72,9 +74,9 @@ def tree(repo: str, sha: str, opener=None) -> list[dict]:
 def quant_of(path: str) -> str | None:
     """A file's quant: its folder for a file in one (unsloth's shards: UD-Q4_K_XL/...-00001-of-00002.gguf), else the
     end of its stem (gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf -> UD-Q4_K_XL); None for a projector (mmproj), a drafter (mtp*, the
-    MTP/ folder) or no match."""
+    MTP/ folder, Inkling's DSpark: dspark*, dspark/) or no match."""
     name = path.rsplit("/", 1)[-1]
-    if name.lower().startswith(("mmproj", "mtp")) or path.lower().startswith("mtp/"):
+    if name.lower().startswith(("mmproj", "mtp", "dspark")) or path.lower().startswith(("mtp/", "dspark/")):
         return None                                   # (a projector, a drafter: not a quant of the model)
     if "/" in path:
         return path.rsplit("/", 1)[0].rsplit("/", 1)[-1]
@@ -107,13 +109,17 @@ def check(repo: str, sha: str, first: str, opener=None) -> dict:
         problems.append(f"no Mantissa engine runs the architecture {rep['architecture']}")
     if rep["types_without_gpu_kernel"]:
         problems.append("no GPU expert kernel for " + ", ".join(rep["types_without_gpu_kernel"]))
+    if rep.get("dense_types_unread"):
+        problems.append("the engine does not read weights in " + ", ".join(rep["dense_types_unread"]))
     if rep["unknown_types"]:
         problems.append("types the reader cannot size: " + ", ".join(sorted(rep["unknown_types"])))
     q = rep.get("qwen4exp") or {}
     problems += [f"the Qwen4 engine refuses it: {r}" for r in q.get("refused", [])]
     return {"ok": not problems, "problems": problems, "architecture": rep["architecture"], "name": rep["name"],
             "engine": rep["engine"], "experts_gib": round(rep["bytes"].get("experts", 0) / GIB, 1),
-            "types": rep["types"], "types_without_gpu_kernel": rep["types_without_gpu_kernel"],
+            "types": rep["types"], "types_dense": rep.get("types_dense", {}),
+            "types_without_gpu_kernel": rep["types_without_gpu_kernel"],
+            "dense_types_unread": rep.get("dense_types_unread", []),
             "unknown_types": rep["unknown_types"], "fetched_bytes": fetched}
 
 
@@ -145,12 +151,46 @@ def manifest(repo: str, quant: str, revision: str = "main", opener=None, look: b
     return m
 
 
+def survey(repo: str, revision: str = "main", opener=None, look: bool = True) -> list[dict]:
+    """Every quant of `repo`: [{"quant", "gb", "files": [(name, bytes, sha256)], "check" (check(); {"error"} when the
+    header could not be read)}], smallest first."""
+    sha = commit(repo, revision, opener)
+    out = []
+    for q, fs in quants(tree(repo, sha, opener)).items():
+        row = {"quant": q, "revision": sha, "gb": round(sum(f["size"] for f in fs) / 1e9, 1),
+               "files": [(f["path"], f["size"], f["sha256"]) for f in fs]}
+        if look:
+            try:
+                row["check"] = check(repo, sha, fs[0]["path"], opener)
+            except (OSError, ValueError, SystemExit, struct_error) as e:
+                row["check"] = {"ok": False, "problems": [f"header: {e}"], "error": str(e)}
+        out.append(row)
+    return out
+
+
+def survey_text(repo: str, rows: list[dict]) -> str:
+    """A table of survey()'s rows: quant, GB, files, the experts' types, the other weights' types, the problems."""
+    def types(d):
+        return " ".join(f"{k}:{v}" for k, v in sorted((d or {}).items(), key=lambda kv: -kv[1]))
+    lines = [f"{repo} at {rows[0]['revision'] if rows else '?'}",
+             "| quant | GB | files | experts | other weights | experts GiB | problems |", "| --- | ---: | ---: | --- | --- | ---: | --- |"]
+    for r in rows:
+        c = r.get("check") or {}
+        lines.append(f"| {r['quant']} | {r['gb']} | {len(r['files'])} | {types(c.get('types'))} | {types(c.get('types_dense'))} | "
+                     f"{c.get('experts_gib', '')} | {'; '.join(c.get('problems') or []) or 'none'} |")
+    return "\n".join(lines)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     pl = sub.add_parser("list", help="a repository's quants and their GB")
     pl.add_argument("repo")
     pl.add_argument("--revision", default="main")
+    ps = sub.add_parser("survey", help="every quant of a repository, each header checked: a table (--json: the rows)")
+    ps.add_argument("repo")
+    ps.add_argument("--revision", default="main")
+    ps.add_argument("--json", type=Path, help="also write the rows here")
     pm = sub.add_parser("manifest", help="one quant's manifest, its header checked")
     pm.add_argument("repo")
     pm.add_argument("quant")
@@ -163,6 +203,12 @@ def main(argv=None) -> int:
         print(f"{a.repo} at {sha}")
         for q, fs in quants(tree(a.repo, sha)).items():
             print(f"  {q:<16} {sum(f['size'] for f in fs) / 1e9:7.1f} GB  {len(fs)} file{'s' * (len(fs) > 1)}")
+        return 0
+    if a.cmd == "survey":
+        rows = survey(a.repo, a.revision)
+        print(survey_text(a.repo, rows))
+        if a.json:
+            a.json.write_text(json.dumps(rows, indent=1) + "\n", encoding="utf-8")
         return 0
     m = manifest(a.repo, a.quant, a.revision, look=not a.no_check)
     text = json.dumps(m, indent=1, ensure_ascii=False) + "\n"
