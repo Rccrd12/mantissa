@@ -81,6 +81,17 @@ chat's own instructions). Without it the model wrote `lim(x→0) (e^x − 1)/x²
 now it is drawn as MathML, as Lumo draws it. Only the page sends it: the API's own clients (Lumo, agents, scripts) get
 nothing added. The left sides of `aligned` rows are now set right, so their `=` line up.
 
+**The hardware tuning (`tools/calibrate.py`) no longer mistakes noise for a better setting.** On an 8 GB laptop one
+measurement of the same setting moves by 10-15% (the GPU at its power limit moves its clock by hundreds of MHz, the
+expert cache keeps learning, greedy decoding does not always give the same text), and a code prompt decodes much faster
+than prose; each value was measured once, so on a PC where the defaults are already right it still "found" a better
+one (on the RTX 5070 Laptop: PCIe share 0.55 and draft floor 0.70, +4.7% in its check, then slower than the default
+measured again). Now every value is measured beside the default, prompt by prompt, twice; the best is measured against
+the default three times more and kept only when it wins every time and the gain is sure (Student's t); a worker count
+is measured between two runs of the default. With a stand-in engine whose speed varies by 12% and whose settings are
+all the same, about 1 run in 20 changes something, against 6 in 10 before. It still takes about 5 minutes, and it stops
+at 8 (`MAX_SECONDS`) with the defaults kept.
+
 **A model Mantissa does not run yet, read before it is downloaded.** `tools/gguf_inspect.py` reads a GGUF's header
 (a local file, or one on Hugging Face by ranged requests: a few MB) and lists the model's blocks layer by layer with
 where each is written in Mantissa, its MTP drafter if it has one, and the bytes of its experts and KV cache
