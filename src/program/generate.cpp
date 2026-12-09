@@ -40,6 +40,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_nvfp4.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
@@ -385,6 +386,9 @@ void usage() {
                  "                       VRAM; default fp16 until gate G-C accepts int8\n"
                  "  --kv q4_0            4-bit K/V after a Hadamard rotation (PR #21): half of int8's memory,\n"
                  "                       slightly lower precision\n"
+                 "  --kv nvfp4           4-bit K/V in NVFP4 (E2M1, an E4M3 scale every 16 values), the format Qwen4\n"
+                 "                       was trained for: q4_0's memory, no rotation; the GPU's FP4 instructions on\n"
+                 "                       RTX 50 / Blackwell, the same bits in software on the other cards\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); not with --kv-resident\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
@@ -1643,12 +1647,14 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "mantissa generate: --kv must be fp16, int8, q4_0 or k8v4\n");
+    if (o.kv == "fp4") o.kv = "nvfp4";
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "nvfp4" && o.kv != "k8v4") {
+        std::fprintf(stderr, "mantissa generate: --kv must be fp16, int8, q4_0, nvfp4 or k8v4\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
-    strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    strata::core::qsa_set_kv_q4(o.kv == "q4_0" || o.kv == "nvfp4");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    strata::core::qsa_set_kv_nvfp4(o.kv == "nvfp4");   // the q4 pools in NVFP4 (kv_nvfp4.hpp), unrotated
     strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     if (o.kv_resident < 0) {
         std::fprintf(stderr, "mantissa generate: --kv-resident must be >= 0\n");
@@ -4393,6 +4399,12 @@ int main(int argc, char** argv) {
                              xcache.lendable() ? "" : ": this cache cannot give memory back");
             }
         }
+        if (o.kv == "nvfp4")
+            std::fprintf(stderr, "mantissa: KV cache in NVFP4 (%s), %s\n",
+                         strata::kernels::kv_nvfp4_rotate_env() ? "rotated: MANTISSA_KV_NVFP4_ROTATE" : "unrotated",
+                         strata::kernels::kv_nvfp4_native() ? "the GPU's FP4 instructions"
+                                                            : "FP4 conversions in software (this GPU or this build "
+                                                              "has no FP4 instructions)");
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
         {
             size_t free_b = 0, total_b = 0;

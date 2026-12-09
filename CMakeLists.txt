@@ -230,6 +230,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/langfix_test.cpp")
   add_test(NAME langfix_test COMMAND langfix_test)
 endif()
 
+# ---- kv_nvfp4_codec_test --------------------------------------------------
+# The NVFP4 KV codec's host reference (strata/kernels/kv_nvfp4.hpp) against a brute-force oracle: host code only,
+# so it builds and runs without CUDA too (the GitHub workflow runs it).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/kv_nvfp4_codec_test.cpp")
+  add_executable(kv_nvfp4_codec_test EXCLUDE_FROM_ALL tests/kv_nvfp4_codec_test.cpp)
+  target_include_directories(kv_nvfp4_codec_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_link_libraries(kv_nvfp4_codec_test PRIVATE strata_warnings)
+  add_test(NAME kv_nvfp4_codec_test COMMAND kv_nvfp4_codec_test)
+endif()
+
 # ---- idle_gate_test --------------------------------------------------------
 # The gate an idle engine's service threads sleep on, and a request's line wakes (strata/platform/idle_gate.hpp):
 # host code only, like env_switch_test above.
@@ -330,6 +340,7 @@ if(STRATA_ENABLE_CUDA)
                           src/kernels/cuda/kv_q8.cu
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
+                          src/kernels/cuda/kv_nvfp4.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
@@ -345,6 +356,35 @@ if(STRATA_ENABLE_CUDA)
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  # NVFP4 KV (`--kv nvfp4`, kv_nvfp4.hpp): Blackwell's FP4 conversions (cvt ... e2m1x2) exist only in a
+  # family-specific build, so with CUDA 13 the kernels' Blackwell entries are compiled that way - 120 becomes
+  # 120f-real (a cubin every GPU of the family loads: RTX 50 and sm_121) plus 120-virtual (the same PTX as before for
+  # newer GPUs). The other kernels' code is the same, they only gain access to the family's instructions. CUDA 12, or
+  # -DSTRATA_CUDA_FAMILY=OFF: the plain build, whose software path stores the same bits.
+  option(STRATA_CUDA_FAMILY "Blackwell kernels built family-specific (sm_120f...) for their FP4 instructions" ON)
+  if(STRATA_CUDA_FAMILY AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+    set(_fam_archs)
+    set(_fam_changed OFF)
+    foreach(_a IN LISTS _strata_archs)
+      if(_a MATCHES "^(100|103|110|120|121)(-real|-virtual)?$" AND NOT CMAKE_MATCH_2 STREQUAL "-virtual")
+        set(_fam_base "${CMAKE_MATCH_1}")
+        list(APPEND _fam_archs "${_fam_base}f-real")
+        if(NOT CMAKE_MATCH_2)
+          list(APPEND _fam_archs "${_fam_base}-virtual")
+        endif()
+        set(_fam_changed ON)
+      elseif(_a MATCHES "^(native|all|all-major)$")
+        set(_fam_changed OFF)   # (as CMake gives them: left alone)
+        break()
+      else()
+        list(APPEND _fam_archs "${_a}")
+      endif()
+    endforeach()
+    if(_fam_changed)
+      set_property(TARGET strata_kernels PROPERTY CUDA_ARCHITECTURES ${_fam_archs})
+      message(STATUS "Mantissa: kernels for ${_fam_archs} (Blackwell family-specific: NVFP4 KV on the FP4 instructions)")
+    endif()
+  endif()
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
   endif()
   # __dp4a as the kernels see it (sm_60: kernels/dp4a.hpp's vmad fallback) against the byte-wise form (GPU, no model)
@@ -707,6 +747,11 @@ if(STRATA_ENABLE_CUDA)
   target_include_directories(kv_q4_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_q4_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_q4_parity COMMAND kv_q4_parity)
+  # NVFP4 KV (kv_nvfp4.hpp): append, gather and the decode attention bitwise vs the host reference (GPU, no model)
+  add_executable(kv_nvfp4_parity src/kernels/kv_nvfp4_parity.cpp)
+  target_include_directories(kv_nvfp4_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(kv_nvfp4_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME kv_nvfp4_parity COMMAND kv_nvfp4_parity)
   add_executable(cvec_parity src/kernels/cvec_parity.cpp)
   target_include_directories(cvec_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(cvec_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})

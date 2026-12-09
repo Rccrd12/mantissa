@@ -394,7 +394,8 @@ function ik2Fields(m, d, s, ch, gpus) {
 // context token, by format: 10 sparse-attention layers' K and V plus the indexer's pooled keys (mantissa.py's QWEN4_KV_BYTES
 // for INT8)
 const QWEN_KV = [{id: "fp16", label: "FP16", bytes: 21760}, {id: "int8", label: "INT8", bytes: 11840},
-                 {id: "k8v4", label: "K8 V4", bytes: 9440}, {id: "q4_0", label: "Q4_0", bytes: 7040}];
+                 {id: "k8v4", label: "K8 V4", bytes: 9440}, {id: "q4_0", label: "Q4_0", bytes: 7040},
+                 {id: "nvfp4", label: "NVFP4", bytes: 7040}];
 function qwenFields(m, d, s, ch, gpus) {
   const mtp = m.choices.draft.includes("mtp"), df = m.choices.draft.includes("dflash2"),
     auto = m.choices.draft.includes("auto");
@@ -434,7 +435,7 @@ function qwenFields(m, d, s, ch, gpus) {
         hint="Auto takes the largest chunk the expert pool can lend."
         below=${pf.below} warn=${whole(d.prefill) ? null : "A whole number, or Auto."}>${pf.ctl}<//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint="The attention cache's format: INT8 the setup's (the model card's own), FP16 exact, K8 V4 and Q4_0 smaller - more VRAM for experts at long contexts.">
+        hint="The attention cache's format: INT8 the setup's (the model card's own), FP16 exact, K8 V4, Q4_0 and NVFP4 smaller - more VRAM for experts at long contexts. NVFP4 is the 4-bit format Qwen4 was trained for, on the FP4 instructions of an RTX 50.">
         <${Seg} label="KV cache" value=${kv.id} options=${QWEN_KV.map((f) => ({id: f.id, label: f.label}))}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
   ];
