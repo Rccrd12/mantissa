@@ -1388,7 +1388,7 @@ struct Engine {
         if (can)
             for (int R : {want, 3072, 2048, 1536, 1024, 768, 512}) {
                 if (R > want || R <= chunk) continue;
-                const int nb = (int) ((big_layout(R, nullptr) + slot_bytes - 1) / slot_bytes);
+                const int nb = (int) ((big_layout(R, nullptr) + 256 + slot_bytes - 1) / slot_bytes);
                 if (n_slots - nb >= 2 * c.n_expert + 16) {
                     pchunk = R;
                     n_borrow = nb;
@@ -1441,7 +1441,9 @@ struct Engine {
         for (void** p : big_ptrs()) big_saved.push_back(*p);
         big_h_small = h;
         big_x_small = x;
-        big_layout(pchunk, cache + (size_t) first * slot_bytes);
+        uintptr_t base = (uintptr_t) (cache + (size_t) first * slot_bytes);
+        base = (base + 255) / 256 * 256;   // (a slot's size is whole blocks of the experts' types, not 256 B)
+        big_layout(pchunk, (uint8_t*) base);
 #if defined(G4_MMQ)
         if (use_mmq) {
             strata::prefill::mmq::iota(mq_ids, (int64_t) T + strata::prefill::mmq::IDS_PAD, s);
