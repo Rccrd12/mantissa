@@ -110,8 +110,8 @@ class Choice(unittest.TestCase):
         self.assertEqual([m["id"] for m in spec["models"]], ["qwen", "ik2", "gemma4"])
         g = spec["models"][2]
         self.assertEqual((g["label"], g["note"], g["measure"]), ("Gemma 4 26B-A4B", None, False))
-        self.assertEqual([q["label"] for q in g["quants"]], ["UD-IQ3_XXS", "UD-IQ4_XS", "MXFP4_MOE", "UD-Q4_K_XL",
-                                                         "UD-Q5_K_XL", "UD-Q6_K"])
+        self.assertEqual([q["label"] for q in g["quants"]], ["UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS", "MXFP4_MOE",
+                                                         "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K"])
         self.assertEqual((g["quants"][g["quant"]]["id"], g["quants"][g["quant"]]["note"]), ("UD-Q4_K_XL", "recommended"))
         self.assertEqual([c["label"] for c in g["contexts"]], ["8K", "16K", "32K", "64K", "128K", "256K"])
         self.assertEqual(g["contexts"][g["context"]]["value"], 32768)
@@ -123,8 +123,8 @@ class Choice(unittest.TestCase):
         # the repo's other files after the listed ones, not tried; one set up before is the card's pick
         g = card(GPU(120, 8.0), {"exe": "x/mantissa-gemma4.exe", "installer": {"family": "gemma4", "quant": "Q8_0"}},
                  others={"UD-Q6_K_XL": 23.3, "Q8_0": 26.86})[2]["models"][2]
-        self.assertEqual([q["id"] for q in g["quants"]][6:], ["UD-Q6_K_XL", "Q8_0"])
-        self.assertEqual((g["quants"][6]["note"], g["quants"][6]["need_gb"], g["quant"]), ("not tried", 24.3, 7))
+        self.assertEqual([q["id"] for q in g["quants"]][7:], ["UD-Q6_K_XL", "Q8_0"])
+        self.assertEqual((g["quants"][7]["note"], g["quants"][7]["need_gb"], g["quant"]), ("not tried", 24.3, 8))
         # an RTX 20 with 4 GB: Gemma 4 alone, recommended
         _, _, spec = card(GPU(75, 4.0))
         self.assertEqual([(m["id"], m["note"]) for m in spec["models"]], [("gemma4", "recommended")])
@@ -215,7 +215,7 @@ class SetUp(unittest.TestCase):
         def choose(question, intro, options, default, yes, outro=()):
             if question == "Which file?":
                 picked["options"], picked["default"] = [o[0] for o in options], default
-                return 1
+                return 2                                # (UD-IQ4_XS)
             return default
 
         with patch.object(mantissa, "GEMMA4_QUANTS", two), patch.object(mantissa, "choose", choose):
@@ -231,9 +231,9 @@ class SetUp(unittest.TestCase):
                     patch.object(mantissa, "configs", return_value=[]), \
                     patch.object(mantissa, "step"), patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
                 cfg = json.loads(mantissa.set_up(a, {}).read_text())
-        self.assertEqual(picked, {"options": ["UD-IQ3_XXS  11.4 GB", "UD-IQ4_XS  13.6 GB", "MXFP4_MOE  16.6 GB",
-                                              "UD-Q4_K_XL  17.0 GB", "UD-Q5_K_XL  21.2 GB", "UD-Q6_K  23.2 GB",
-                                              "Another file ..."], "default": 3})
+        self.assertEqual(picked, {"options": ["UD-IQ3_XXS  11.4 GB", "UD-Q3_K_XL  12.9 GB", "UD-IQ4_XS  13.6 GB",
+                                              "MXFP4_MOE  16.6 GB", "UD-Q4_K_XL  17.0 GB", "UD-Q5_K_XL  21.2 GB",
+                                              "UD-Q6_K  23.2 GB", "Another file ..."], "default": 4})
         self.assertEqual(cfg["installer"]["quant"], "UD-IQ4_XS")
         self.assertTrue(cfg["args"][1].endswith("gemma-4-26B-A4B-it-UD-IQ4_XS.gguf"))
         self.assertEqual(mantissa.Q.config_label(cfg), "Gemma-4-26B-A4B · unsloth UD-IQ4_XS")

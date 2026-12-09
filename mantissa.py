@@ -217,6 +217,8 @@ GEMMA4_DIR = "gemma-4-26B-A4B-it"
 GEMMA4_QUANTS = {
     "UD-IQ3_XXS": ("gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf", 11.42,
                    "the smallest and fastest, but its answers are clearly worse - for a PC short of RAM"),
+    "UD-Q3_K_XL": ("gemma-4-26B-A4B-it-UD-Q3_K_XL.gguf", 12.91,
+                   "fast (32 tok/s on an RTX 5060 8 GB), its answers a little worse"),
     "UD-IQ4_XS": ("gemma-4-26B-A4B-it-UD-IQ4_XS.gguf", 13.60, "faster, its answers a little worse"),
     "MXFP4_MOE": ("gemma-4-26B-A4B-it-MXFP4_MOE.gguf", 16.55,
                   "MXFP4 experts, computed on the GPU only (no CPU lane): 18 tok/s on an RTX 5060 8 GB"),
