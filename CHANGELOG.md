@@ -61,6 +61,26 @@ experts in the GPU's cache instead of 2590. Measured alone (the MTP drafter, 3 r
 nothing on chat and prose and ~6% on the basalt-bench conversation. The setup's measurement still compares Auto with the
 MTP drafter on this PC and keeps the MTP drafter if that is 5% faster.
 
+**Prompts read up to 29% faster: Strata's fused int8 kernels for the prompt's experts.** Reading a prompt, the
+experts of every layer now run in the kernels Strata uses for them (MIT, github.com/Niko1221/Strata, commit 3c18849,
+copied unchanged in `third_party/strata_fused/` with its license): the tokens grouped by expert on the GPU, their
+activations in int8, gate, up and down straight from the model's i-quant blocks with no FP16 copy of the weights. They
+cover experts of 2048 x 512 in IQ2_XXS ... IQ3_S, so every layer of ISTA-DASLab's GSQ-RCO IQ3_XXS but its one IQ1_M
+layer, which keeps the FP16 path; any other file keeps the path it had. A long prompt is also cut in chunks of equal
+size, as Strata does (5,500 tokens with chunks of 4096: two of 2,750, not 4,096 and 1,404). Measured on the 8 GB laptop
+(RTX 5070 Laptop, GSQ-RCO IQ3_XXS, KV int8, chunks of 4096), prompt tok/s, with them and without:
+
+| | 2,200 tokens | 5,500 | 16,384 |
+|---|---|---|---|
+| now | **1296** | **1700** | **2078** |
+| without the fused kernels | 1016 | 1319 | 1677 |
+| Strata (same file and settings) | 1549 | 1787 | 2477 |
+
+Decode is unchanged. The answers change slightly, as MMQ's did: teacher-forced over 564 positions of a 4,500-token
+prompt (RTX 5060), the KL to the FP16 path is 0.0134 with the fused kernels and 0.0152 with MMQ (the path of before), the
+top-1 token the FP16 path's in 95.7% and 96.3% of positions. `MANTISSA_PF_FUSED=0` keeps the path of before,
+`MANTISSA_PREFILL_EQUAL=0` the chunks of before.
+
 **Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
 windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
 
@@ -80,6 +100,17 @@ standard LaTeX, with the same sentence Lumo sends every model, at the end of eac
 chat's own instructions). Without it the model wrote `lim(x→0) (e^x − 1)/x²`, which the page has nothing to draw from;
 now it is drawn as MathML, as Lumo draws it. Only the page sends it: the API's own clients (Lumo, agents, scripts) get
 nothing added. The left sides of `aligned` rows are now set right, so their `=` line up.
+
+**The hardware tuning (`tools/calibrate.py`) no longer mistakes noise for a better setting.** On an 8 GB laptop one
+measurement of the same setting moves by 10-15% (the GPU at its power limit moves its clock by hundreds of MHz, the
+expert cache keeps learning, greedy decoding does not always give the same text), and a code prompt decodes much faster
+than prose; each value was measured once, so on a PC where the defaults are already right it still "found" a better
+one (on the RTX 5070 Laptop: PCIe share 0.55 and draft floor 0.70, +4.7% in its check, then slower than the default
+measured again). Now every value is measured beside the default, prompt by prompt, twice; the best is measured against
+the default three times more and kept only when it wins every time and the gain is sure (Student's t); a worker count
+is measured between two runs of the default. With a stand-in engine whose speed varies by 12% and whose settings are
+all the same, about 1 run in 20 changes something, against 6 in 10 before. It still takes about 5 minutes, and it stops
+at 8 (`MAX_SECONDS`) with the defaults kept.
 
 **A model Mantissa does not run yet, read before it is downloaded.** `tools/gguf_inspect.py` reads a GGUF's header
 (a local file, or one on Hugging Face by ranged requests: a few MB) and lists the model's blocks layer by layer with
