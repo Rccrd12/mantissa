@@ -692,7 +692,7 @@ if [[ ",$PARTS," == *",e2e,"* ]]; then
   du -sh "$HOME"/* "$EM"/* "$G"/* 2>/dev/null | sort -rh | head -25 >> "$S"
   [ -d "$EA/.git" ] || git clone -q "$(git -C "$REPO_DIR" remote get-url origin)" "$EA"
   git -C "$EA" fetch -q origin claude/project-thread-qh2o2e && git -C "$EA" checkout -q --force FETCH_HEAD &&
-    git -C "$EA" fetch -q origin claude/project-thread-hp0fp7 &&
+    git -C "$EA" fetch -q origin "${GITHUB_REF_NAME:-claude/project-thread-hp0fp7}" &&   # (the branch the run was started on)
     if git -C "$EA" -c user.name=e2e -c user.email=e2e@localhost merge -q --no-edit FETCH_HEAD > "$OUT/e2e-merge.txt" 2>&1; then
       say "checkout: the setup's branch $(git -C "$EA" rev-parse --short HEAD^1) + this one $(git -C "$EA" rev-parse --short HEAD^2 2>/dev/null)"
     else

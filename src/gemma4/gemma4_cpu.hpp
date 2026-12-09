@@ -2,8 +2,8 @@
 // CPU from host memory (RAM reads at 50+ GB/s where PCIe 4.0 x8 moves ~13), while the GPU runs the cached ones.
 //
 // The activations are quantized to int8 in blocks of 32 (a float scale and the block's float sum each), the weights
-// read as the GGUF stores them: AVX2 integer dots for Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q4_K (Gemma 4's experts in
-// unsloth's quants), any other type through its dequantizer (slower).
+// read as the GGUF stores them: AVX2 integer dots for Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS
+// (Gemma 4's experts in unsloth's quants), any other type through its dequantizer (slower).
 #pragma once
 
 #include <atomic>
