@@ -196,7 +196,12 @@ INKLING_QUANT = "UD-Q4_K_XL"                       # (the default: --inkling-qua
 INKLING_QUANTS = {
     "UD-IQ1_S": ("Inkling-2-Mini-UD-IQ1_S.gguf", 7.76,
                  "the smallest, for a PC short of RAM: its answers clearly worse (14 tok/s on an RTX 5060 8 GB)"),
+    "UD-IQ1_M": ("Inkling-2-Mini-UD-IQ1_M.gguf", 8.02,
+                 "very small, its answers clearly worse (14 tok/s on an RTX 5060 8 GB)"),
+    "UD-IQ2_XXS": ("Inkling-2-Mini-UD-IQ2_XXS.gguf", 8.49, "very small, its answers worse (15 tok/s on an RTX 5060 8 GB)"),
     "UD-Q2_K_XL": ("Inkling-2-Mini-UD-Q2_K_XL.gguf", 9.14, "small, its answers worse (14 tok/s on an RTX 5060 8 GB)"),
+    "UD-IQ3_XXS": ("Inkling-2-Mini-UD-IQ3_XXS.gguf", 11.66,
+                   "fast on an 8 GB card (21 tok/s on an RTX 5060), its answers a little worse"),
     "UD-Q3_K_XL": ("Inkling-2-Mini-UD-Q3_K_XL.gguf", 13.63,
                    "the fastest on an 8 GB card (21 tok/s on an RTX 5060), its answers a little worse"),
     "UD-IQ4_XS": ("Inkling-2-Mini-UD-IQ4_XS.gguf", 15.73,
@@ -220,13 +225,22 @@ GEMMA4_DIR = "gemma-4-26B-A4B-it"
 # 0.0731; tokens/s on one prompt, a shared machine) - UD-IQ3_XXS 0.207, 36 tok/s; UD-IQ4_XS 0.110, 28; UD-Q4_K_XL
 # 0.0740, 22-33; UD-Q5_K_XL 0.0737, 16.8 (no better than Q4_K_XL there, slower: its experts fill less of the VRAM)
 GEMMA4_QUANTS = {
+    "UD-IQ2_M": ("gemma-4-26B-A4B-it-UD-IQ2_M.gguf", 10.01,
+                 "the smallest and fastest (84 tok/s on an RTX 5060 8 GB), its answers clearly worse - for a PC short "
+                 "of RAM"),
+    "UD-Q2_K_XL": ("gemma-4-26B-A4B-it-UD-Q2_K_XL.gguf", 10.55,
+                   "very small and fast (69 tok/s on an RTX 5060 8 GB), its answers clearly worse"),
     "UD-IQ3_XXS": ("gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf", 11.42,
-                   "the smallest and fastest, but its answers are clearly worse - for a PC short of RAM"),
+                   "small and fast (41 tok/s on an RTX 5060 8 GB), its answers worse"),
     "UD-Q3_K_XL": ("gemma-4-26B-A4B-it-UD-Q3_K_XL.gguf", 12.91,
                    "fast (32 tok/s on an RTX 5060 8 GB), its answers a little worse"),
     "UD-IQ4_XS": ("gemma-4-26B-A4B-it-UD-IQ4_XS.gguf", 13.60, "faster, its answers a little worse"),
+    "UD-IQ4_NL": ("gemma-4-26B-A4B-it-UD-IQ4_NL.gguf", 13.61,
+                  "as UD-IQ4_XS, a little slower (29 tok/s on an RTX 5060 8 GB)"),
     "MXFP4_MOE": ("gemma-4-26B-A4B-it-MXFP4_MOE.gguf", 16.55,
                   "MXFP4 experts, computed on the GPU only (no CPU lane): 18 tok/s on an RTX 5060 8 GB"),
+    "UD-Q4_K_M": ("gemma-4-26B-A4B-it-UD-Q4_K_M.gguf", 16.95,
+                  "a little smaller than UD-Q4_K_XL, slower on an 8 GB card (20 tok/s on an RTX 5060)"),
     "UD-Q4_K_XL": ("gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf", 17.01, "the best balance of speed and quality"),
     "UD-Q5_K_XL": ("gemma-4-26B-A4B-it-UD-Q5_K_XL.gguf", 21.22,
                    "as good as UD-Q4_K_XL, slower on a card under 12 GB; for a GPU of 12 GB or more"),

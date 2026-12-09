@@ -46,9 +46,11 @@ IK2_EXE = ROOT / "build" / ("mantissa-ik2.exe" if os.name == "nt" else "mantissa
 GEMMA4 = ("gemma-4-26b-a4b", "gemma4", "UD-Q4_K_XL", "unsloth")
 GEMMA4_MIN_CC = 75
 GEMMA4_GB = 17.01                                    # (mantissa.GEMMA4_GB)
-GEMMA4_OTHER = {"gemma-4-26b-a4b-iq3_xxs": ("UD-IQ3_XXS", 11.42), "gemma-4-26b-a4b-q3_k_xl": ("UD-Q3_K_XL", 12.91),
-                "gemma-4-26b-a4b-iq4_xs": ("UD-IQ4_XS", 13.60),
-                "gemma-4-26b-a4b-mxfp4_moe": ("MXFP4_MOE", 16.55), "gemma-4-26b-a4b-q5_k_xl": ("UD-Q5_K_XL", 21.22),
+GEMMA4_OTHER = {"gemma-4-26b-a4b-iq2_m": ("UD-IQ2_M", 10.01), "gemma-4-26b-a4b-q2_k_xl": ("UD-Q2_K_XL", 10.55),
+                "gemma-4-26b-a4b-iq3_xxs": ("UD-IQ3_XXS", 11.42), "gemma-4-26b-a4b-q3_k_xl": ("UD-Q3_K_XL", 12.91),
+                "gemma-4-26b-a4b-iq4_xs": ("UD-IQ4_XS", 13.60), "gemma-4-26b-a4b-iq4_nl": ("UD-IQ4_NL", 13.61),
+                "gemma-4-26b-a4b-mxfp4_moe": ("MXFP4_MOE", 16.55), "gemma-4-26b-a4b-q4_k_m": ("UD-Q4_K_M", 16.95),
+                "gemma-4-26b-a4b-q5_k_xl": ("UD-Q5_K_XL", 21.22),
                 "gemma-4-26b-a4b-q6_k": ("UD-Q6_K", 23.17)}   # {catalog id: (quant, GB)}
 GEMMA4_EXE = ROOT / "build" / ("mantissa-gemma4.exe" if os.name == "nt" else "mantissa-gemma4")
 
