@@ -114,7 +114,7 @@ async function watchRestart(r) {
   }
   MS.restart = null;
   emit();
-  toast("error", "Mantissa is not back yet", "It may still be loading the model. This page reconnects when it is back.", 30000);
+  toast("error", "Mantissa is not back yet", "It may still be loading. This page reconnects when it's back.", 30000);
 }
 
 async function switchTo(m) {
@@ -124,18 +124,16 @@ async function switchTo(m) {
     (restarts
       ? `<p>Mantissa stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads <b>${esc(titleOf(m))}</b> from ` +
         `<code>${esc(m.file)}</code>. That takes a few minutes.</p><ul>` +
-        `<li>Your chats stay here. The chat settings start at ${esc(titleOf(m))}'s own standard parameters and thinking ` +
-        "level: a model's are not another's.</li>" +
-        `<li>Apps using the API get a “try again” until it is back, then the model name <code>${esc(m.model)}</code>.</li>` +
-        (busy ? "<li>The answer being written stops.</li>" : "") + "</ul>"
-      : `<p><b>${esc(titleOf(m))}</b> becomes the model Mantissa starts next. This server was not started by mantissa.sh or ` +
-        "START-MANTISSA.bat, so it cannot start again by itself: stop it and start Mantissa again.</p>"),
+        `<li>Your chats stay. Chat settings switch to ${esc(titleOf(m))}'s own.</li>` +
+        `<li>Apps get a “try again” until it's back, then the model <code>${esc(m.model)}</code>.</li>` +
+        (busy ? "<li>The current answer stops.</li>" : "") + "</ul>"
+      : `<p><b>${esc(titleOf(m))}</b> starts next time. This server can't restart by itself: stop it and start Mantissa again.</p>`),
     restarts ? "Switch model" : "Start it next");
   if (!ok) return;
   try {
     const out = await api("api/models/switch", {method: "POST", body: {file: m.file}});
     if (!out.restarts) {
-      toast("success", "Saved as the next model", `${titleOf(m)} starts the next time Mantissa starts (./mantissa.sh or START-MANTISSA.bat).`, 8000);
+      toast("success", "Saved as the next model", `${titleOf(m)} starts the next time Mantissa starts.`, 8000);
       loadModels();
       return;
     }
@@ -263,10 +261,10 @@ async function saveSettings(m) {
   // the running model's, where Mantissa starts again by itself: the reload is said and confirmed first, as a switch is
   if (m.running && MS.data.restarts) {
     const ok = await confirmDialog(`Restart ${titleOf(m)} with these engine settings?`,
-      `<p>Mantissa saves them into <code>${esc(m.file)}</code> and loads the model again with them. That takes a few minutes.</p>` +
-      "<ul><li>Your chats stay here; the next answer reads the chat again.</li>" +
-      "<li>Apps using the API get a “try again” until it is back.</li>" +
-      (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>", "Save and restart");
+      `<p>Mantissa saves them into <code>${esc(m.file)}</code> and reloads the model, a few minutes.</p>` +
+      "<ul><li>Your chats stay.</li>" +
+      "<li>Apps get a “try again” until it's back.</li>" +
+      (S.busy ? "<li>The current answer finishes first.</li>" : "") + "</ul>", "Save and restart");
     if (!ok) return;
   }
   MS.saving = true;
@@ -277,8 +275,8 @@ async function saveSettings(m) {
     closeSheet();
     if (out.restarts) { watchRestart({why: "settings", file: m.file, name: titleOf(m)}); return; }
     toast("success", "Engine settings saved", m.running
-      ? `Saved into ${m.file}. They apply from Mantissa's next start (./mantissa.sh or START-MANTISSA.bat starts it again by itself).`
-      : `Saved into ${m.file}. ${titleOf(m)} starts with them when you switch to it.`, 8000);
+      ? `Saved into ${m.file}. They apply from the next start.`
+      : `Saved into ${m.file}. They apply when you switch to it.`, 8000);
     loadModels();
   } catch (e) {
     MS.check = e.message;
@@ -342,14 +340,14 @@ function contextRow(m, d, ch, cost, keys = [], extra = null, note = null) {
   const n = Number(d.context), now = Number(s.context), stops = ctxStopsIn(r, now, n);
   const warn = [n !== now && n > r.tested ? `Beyond ${ctxfmt(r.tested)} is untested on this engine.` : null, extra].filter(Boolean).join(" ");
   return html`<${Row} label="Context size" flag="--max-context" changed=${ch("context")} warn=${warn || null}
-    hint=${[m.running ? "The same setting as Settings › Chat defaults › Context size: changed alone, the model reloads with it in place." : null, note].filter(Boolean).join(" ") || null}
+    hint=${[m.running ? "Same as Settings › Chat defaults › Context size." : null, note].filter(Boolean).join(" ") || null}
     below=${html`<${CtxSlider} id=${`mdl-ctx-${m.file}`} label="" value=${n} now=${now} stops=${stops}
       hint=${ctxHint(n, {live: m.running && !ch(...keys), now, ...cost})} onChange=${(v) => setDraft({context: v})}/>`}/>`;
 }
 
 function fieldsOf(m, d) {
   const s = m.settings, ch = (...ks) => ks.some((k) => !same(d[k], s[k]));
-  const gpus = html`<${Row} label="GPUs" flag="gpu" changed=${ch("gpus")} hint="The engine splits the model across the GPUs picked. At least one."
+  const gpus = html`<${Row} label="GPUs" flag="gpu" changed=${ch("gpus")} hint="The model is split across the GPUs picked."
     below=${html`<div class="mdl-gpus">${(MS.data.gpus || []).map((g) => {
       const on = d.gpus.includes(g.index);
       return html`<button type="button" role="checkbox" aria-checked=${String(on)} class="mdl-gpu"
@@ -357,7 +355,35 @@ function fieldsOf(m, d) {
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" · ") || "on this PC"}</span></span></button>`;
     })}</div>`}/>`;
-  return m.family === "qwen" ? qwenFields(m, d, s, ch, gpus) : ik2Fields(m, d, s, ch, gpus);
+  return m.family === "qwen" ? qwenFields(m, d, s, ch, gpus) : m.family === "gemma4" ? gemma4Fields(m, d, s, ch, gpus)
+    : ik2Fields(m, d, s, ch, gpus);
+}
+
+// Gemma 4's (mantissa-gemma4: one GPU, one answer at a time, text only; it stops at a flag it does not know, so only its own
+// are offered)
+function gemma4Fields(m, d, s, ch, gpus) {
+  return [
+    {label: "Model", rows: [contextRow(m, d, ch, {})]},
+    {label: "GPUs and memory", rows: [gpus,
+      html`<${Row} label="Expert cache" flag="--cache-gb" changed=${ch("cache_gb")}
+        hint="The VRAM the experts are cached in. Empty: the free VRAM, less 700 MB."
+        warn=${[decimal(d.cache_gb) ? null : "A number of GB, or empty for the default.",
+                d.gpus.length > 1 ? "Gemma 4's engine runs on one GPU: pick one." : null].filter(Boolean).join(" ") || null}>
+        <${Dec} label="Expert cache" value=${d.cache_gb} ph="auto" unit="GB" on=${(v) => setDraft({cache_gb: v})}/><//>`]},
+    {label: "Speed", rows: [
+      ...(m.choices.draft.includes("mtp") ? [html`<${Row} label="Drafting" flag="--mtp" changed=${ch("draft")}
+        hint="Gemma 4's MTP drafter drafts a few tokens for the model to check: the same answer, about 10% faster. Its layers take a little of the expert cache.">
+        <${Seg} label="Drafting" value=${d.draft} options=${[{id: "mtp", label: "MTP"}, {id: "none", label: "Off"}]}
+          onChange=${(v) => setDraft({draft: v})}/><//>`] : []),
+      html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
+        hint="The prompt tokens one pass reads at most. Empty: the engine's own."
+        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
+        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
+      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
+        hint="The threads that compute the experts not in VRAM on the CPU. 0: none, they wait for the GPU. Empty: half the CPU's."
+        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
+  ];
 }
 
 // Inkling 2's (mantissa-ik2: it stops at a flag it does not know, so only its own are offered; pictures through its "vision"
@@ -367,21 +393,21 @@ function ik2Fields(m, d, s, ch, gpus) {
     {label: "Model", rows: [
       contextRow(m, d, ch, {}, ["parallel"]),
       html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
-        hint="Up to 8, on one GPU. Each extra conversation keeps its own context's cache in VRAM, which the expert cache gives up."
+        hint="Up to 8. Each one takes VRAM from the experts."
         warn=${d.parallel > 1 && d.gpus.length > 1 ? "More than one answer at once needs a single GPU picked." : null}>
         <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
       html`<${Row} label="Images" flag="vision" changed=${ch("images")}
-        hint=${m.choices.images ? "Reads images in chats through the image encoder. Off reads text only."
+        hint=${m.choices.images ? "Lets the model read images."
           : "This model was set up without its image encoder (a \"vision\" entry in its config)."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="Expert cache" flag="--cache-gb" changed=${ch("cache_gb")}
-        hint="The VRAM the experts are cached in. Empty: the engine sizes it from the free memory."
+        hint="VRAM for experts. Empty: sized from free memory."
         warn=${decimal(d.cache_gb) ? null : "A number of GB, or empty for the default."}>
         <${Dec} label="Expert cache" value=${d.cache_gb} ph="auto" unit="GB" on=${(v) => setDraft({cache_gb: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
-        hint="The prompt tokens one pass reads at most. Empty: the engine picks from the free memory."
+        hint="Most prompt tokens read in one pass. Empty: sized from free memory."
         warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
         <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
       html`<${Row} label="CPU threads" flag="--threads" changed=${ch("cpu_threads")} hint="Empty: the engine picks."
@@ -393,9 +419,10 @@ function ik2Fields(m, d, s, ch, gpus) {
 // Qwen4's (the `mantissa` engine's Qwen path; pictures through mantissa-vision and the model's mmproj).  Its KV cache's VRAM a
 // context token, by format: 10 sparse-attention layers' K and V plus the indexer's pooled keys (mantissa.py's QWEN4_KV_BYTES
 // for INT8)
-const QWEN_KV = [{id: "fp16", label: "FP16", bytes: 21760}, {id: "int8", label: "INT8", bytes: 11840},
-                 {id: "k8v4", label: "K8 V4", bytes: 9440}, {id: "q4_0", label: "Q4_0", bytes: 7040},
-                 {id: "nvfp4", label: "NVFP4", bytes: 7040}];
+const QWEN_KV = [{id: "fp16", label: "FP16", bytes: 21760, title: "Exact, the largest"},
+                 {id: "int8", label: "INT8", bytes: 11840, title: "The setup's default"},
+                 {id: "k8v4", label: "K8 V4", bytes: 9440, title: "Smaller"}, {id: "q4_0", label: "Q4_0", bytes: 7040, title: "4-bit, the smallest"},
+                 {id: "nvfp4", label: "NVFP4", bytes: 7040, title: "The 4-bit format Qwen4 was trained for, fastest on an RTX 50"}];
 function qwenFields(m, d, s, ch, gpus) {
   const mtp = m.choices.draft.includes("mtp"), df = m.choices.draft.includes("dflash2"),
     auto = m.choices.draft.includes("auto");
@@ -406,14 +433,14 @@ function qwenFields(m, d, s, ch, gpus) {
     {label: "Model", rows: [
       contextRow(m, d, ch, {vram: kv.bytes}, ["kv"]),
       html`<${Row} label="Images" flag="vision" changed=${ch("images")}
-        hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
-          : "This model was set up without its image encoder: the setup adds it."}>
+        hint=${m.choices.images ? "Lets the model read images. Uses no VRAM until a picture arrives."
+          : "Set up without images. Run the setup again to add them."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
       html`<${Row} label="Drafting" changed=${ch("draft")}
-        hint=${(auto ? "Auto keeps both drafters and drafts each stretch with the faster one on that text: the MTP on prose, chat and code, DFlash 2 on structured output like JSON. " : "") +
-          (df ? "DFlash 2, the block drafter this config names, drafts in place of the MTP block. " : "") +
-          (mtp ? "The model's own MTP block drafts a few tokens for the model to check: the same answer. Off keeps it loaded with its drafts off. The setup measures which is faster on this PC."
-          : "This pack has no MTP drafter: the setup builds it from the model file.")}>
+        hint=${(auto ? "Auto picks the faster drafter for each stretch of text. " : "") +
+          (df ? "DFlash 2 drafts instead of MTP. " : "") +
+          (mtp ? "Drafts tokens ahead for speed. Answers stay the same."
+          : "No MTP drafter yet. The setup builds it.")}>
         <${Seg} label="Drafting" value=${d.draft} options=${[...(auto ? [{id: "auto", label: "Auto"}] : []),
           ...(df ? [{id: "dflash2", label: "DFlash 2"}] : []),
           ...(mtp ? [{id: "mtp", label: "MTP"}] : []), {id: "none", label: "Off"}]}
@@ -424,19 +451,19 @@ function qwenFields(m, d, s, ch, gpus) {
         warn=${whole(d.reserve_mib) ? null : "A whole number of MiB, or empty for the default."}>
         <${Num} label="VRAM kept free" value=${d.reserve_mib} ph="700" unit="MiB" on=${(v) => setDraft({reserve_mib: v})}/><//>`,
       html`<${Row} label="Expert cache" flag="--expert-cache" changed=${ch("expert_cache")}
-        hint="Auto takes the VRAM left free, less the reserve. A number caps the GPU's pool at that many experts."
+        hint="Auto uses the free VRAM. A number caps how many experts."
         below=${ec.below} warn=${whole(d.expert_cache) ? null : "A whole number, or Auto."}>${ec.ctl}<//>`,
       html`<${Row} label="Experts in RAM" flag="MANTISSA_EXPERT_RAM_GB" changed=${ch("ram_gb")}
-        hint="The experts the GPU does not hold stay in RAM, the most-used first, as far as the free RAM goes; the rest are read from the SSD. A number caps that RAM."
-        warn=${whole(d.ram_gb) ? null : "A whole number of GB, or empty for all the engine can take."}>
+        hint="RAM for experts that don't fit on the GPU. Empty: all that is free."
+        warn=${whole(d.ram_gb) ? null : "A whole number of GB, or empty."}>
         <${Num} label="Experts in RAM" value=${d.ram_gb} ph="auto" unit="GB" on=${(v) => setDraft({ram_gb: v})}/><//>`]},
     {label: "Prompts and cache", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill" changed=${ch("prefill")}
         hint="Auto takes the largest chunk the expert pool can lend."
         below=${pf.below} warn=${whole(d.prefill) ? null : "A whole number, or Auto."}>${pf.ctl}<//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint="The attention cache's format: INT8 the setup's (the model card's own), FP16 exact, K8 V4, Q4_0 and NVFP4 smaller - more VRAM for experts at long contexts. NVFP4 is the 4-bit format Qwen4 was trained for, on the FP4 instructions of an RTX 50.">
-        <${Seg} label="KV cache" value=${kv.id} options=${QWEN_KV.map((f) => ({id: f.id, label: f.label}))}
+        hint="Smaller formats leave more VRAM for experts. INT8 is the default.">
+        <${Seg} label="KV cache" value=${kv.id} options=${QWEN_KV.map((f) => ({id: f.id, label: f.label, title: f.title}))}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
   ];
 }
@@ -501,7 +528,7 @@ function Editor({m}) {
     </div>
     <div class="mdl-panel" role="tabpanel" id=${`${id}-p`} aria-labelledby=${`${id}-t${tab}`}>
       ${tabs[tab].adv ? html`
-        <${Row} label="Environment" flag="env" changed=${envChanged} hint=${html`Variables the engine starts with, as the setup's <code>--env KEY=VALUE</code> writes them.`}
+        <${Row} label="Environment" flag="env" changed=${envChanged} hint=${html`Variables the engine starts with, as <code>--env KEY=VALUE</code>.`}
           below=${html`<div class="mdl-env">${rows.map(([k, v], i) => html`<div class="mdl-env__row" key=${i}>
               <input class="input mdl-mono" aria-label="Variable name" placeholder="NAME" value=${k}
                 onInput=${(e) => setEnv(rows.map((r, j) => (j === i ? [e.target.value.trim(), r[1]] : r)))}/>
@@ -512,17 +539,17 @@ function Editor({m}) {
                 onClick=${() => setEnv(rows.filter((_, j) => j !== i))}><${Icon} name="close" sm/></button></div>`)}
             <button type="button" class="btn btn--ghost btn--sm mdl-link" onClick=${() => setEnv([...rows, ["", ""]])}><${Icon} name="plus" sm/>Add a variable</button></div>`}/>
         <div class="mdl-field mdl-field--last"><span class="mdl-field__text"><span class="mdl-field__name"><span>The engine's command</span></span>
-          <span class="mdl-field__hint">What Mantissa runs from this config, changes in purple. A setup run again keeps these settings.</span></span>
+          <span class="mdl-field__hint">What Mantissa runs, changes in purple. A new setup keeps them.</span></span>
           <${Command} c=${MS.preview} saved=${m.command}/></div>`
       : tabs[tab].rows}
     </div>
     ${MS.check ? html`<div class="mdl-warn mdl-warn--err" role="alert">${MS.check}</div>` : null}
     ${changed.length ? html`<p class="mdl-note">${ctxOnly
-      ? `The model reloads with a ${ctxfmt(sent.context)} context in place (a few minutes), as Settings › Chat defaults does; ${m.file} keeps it for the next start too.`
+      ? `The model reloads with a ${ctxfmt(sent.context)} context, a few minutes.`
       : restarts
-      ? `Mantissa starts again with these settings after the answer being written; the model loads again (a few minutes). The settings before stay in ${m.file}.prev.`
-      : m.running ? `Saved into ${m.file}; they apply from Mantissa's next start (this server was not started by mantissa.sh or START-MANTISSA.bat).`
-      : `Saved into ${m.file}; ${titleOf(m)} starts with them when you switch to it.`}</p>` : null}
+      ? `Mantissa restarts with these after the current answer, a few minutes. The old ones stay in ${m.file}.prev.`
+      : m.running ? `Saved into ${m.file}. They apply from the next start.`
+      : `Saved into ${m.file}. They apply when you switch to it.`}</p>` : null}
     <div class="mdl-edit__foot">
       <span class=${`mdl-count${changed.length ? " is-on" : ""}`}>${changed.length ? `${changed.length} change${changed.length === 1 ? "" : "s"}` : "No changes"}</span>
       <button type="button" class="btn btn--ghost btn--sm mdl-link" onClick=${() => { MS.draft = JSON.parse(JSON.stringify(m.setup)); setDraft({}); }}
@@ -552,8 +579,8 @@ const startable = () => (MS.data ? MS.data.models.filter((x) => !x.running && x.
 function deleteBlock(m) {
   if (MS.restart) return "Mantissa is starting again: delete when it is back.";
   if (!m.running) return null;
-  if (!MS.data.restarts) return "It is the model running now. This server cannot switch by itself: start Mantissa with another model, then delete this one.";
-  if (!startable().length) return "It is the model running now, and no other model here can start instead: set up another one first.";
+  if (!MS.data.restarts) return "It's running, and this server can't switch by itself. Start another model first.";
+  if (!startable().length) return "It's running and no other model can replace it. Set up another one first.";
   return null;
 }
 
@@ -662,9 +689,9 @@ function DeleteDialog() {
       <div class="dialog__head"><h2 id="mdl-del-title">Delete ${titleOf(m)}?</h2>
         <button type="button" class="icon-btn dialog__close" aria-label="Close" onClick=${closeDelete}><${Icon} name="close"/></button></div>
       <div class="dialog__body">
-        <p>Mantissa takes it off this list: its config <code>${m.file}</code>${m.script ? html` and its start script <code>${m.script}</code>` : null}. Your chats stay.</p>
+        <p>Removes its config <code>${m.file}</code>${m.script ? html` and start script <code>${m.script}</code>` : null}. Your chats stay.</p>
         ${m.running ? html`<div class="mdl-del__to" role="radiogroup" aria-labelledby="mdl-del-to">
-          <p id="mdl-del-to">It is running now, so it is not deleted while it is loaded: Mantissa switches to another model first (a few minutes), then deletes it:</p>
+          <p id="mdl-del-to">It's running: Mantissa switches first, a few minutes, then deletes it. Switch to:</p>
           ${to.map((x) => html`<button type="button" role="radio" aria-checked=${String(d.then === x.file)} key=${x.file} disabled=${d.busy}
             class=${`mdl-del__box mdl-del__box--radio${d.then === x.file ? " is-on" : ""}`} onClick=${() => { d.then = x.file; emit(); }}>
             <span class="mdl-del__check" aria-hidden="true"></span>
@@ -712,10 +739,10 @@ function Storage({m}) {
   };
   return html`<div class="mdl-sheet__sec">
     ${!p || p.loading ? html`<p class="mdl-del__note" role="status">Looking at its files…</p>`
-      : !p.ok ? html`<p class="mdl-del__note">Deleting it takes it off the list only. Its files stay: ${p.why}.</p>`
+      : !p.ok ? html`<p class="mdl-del__note">Only removed from the list. Its files stay: ${p.why}.</p>`
       : html`<p class="mdl-sheet__lead">${p.items.length > 1 ? html`Deleting it with its files frees <b>${bytes(p.bytes)}</b> on the disk:`
           : p.items.length ? "Deleting it with its files frees this on the disk:"
-          : "Its files are not on this PC any more: deleting it takes it off the list."}</p>
+          : "Its files are gone. Deleting removes it from the list."}</p>
         <${PlanList} p=${p}/>`}
     <div class="mdl-sheet__del">
       <button type="button" class="btn btn--danger" aria-haspopup="dialog" disabled=${!!why} aria-describedby=${why ? "mdl-del-why" : undefined}
@@ -824,7 +851,7 @@ async function startPull(c) {
 }
 
 async function cancelPull() {
-  if (!(await confirmDialog("Cancel the download?", "<p>What is downloaded stays; the next download continues from it.</p>", "Cancel the download"))) return;
+  if (!(await confirmDialog("Cancel the download?", "<p>The next download picks up where this one stopped.</p>", "Cancel the download"))) return;
   try { await api("api/pull/cancel", {method: "POST", body: {}}); } catch (e) { toast("error", "Not cancelled", e.message, 6000); }
   loadCatalog();
 }
@@ -857,9 +884,9 @@ function Download() {
     ${MS.catErr ? html`<div class="mdl-warn mdl-warn--err mdl-grid__pad" role="alert">${MS.catErr}</div>`
       : !C ? html`<span class="mdl-grid__note" role="status">Reading the catalog…</span>`
       : html`${C.models.filter((c) => c.group !== "other").map(row)}
-        ${others.length ? html`<div class="mdl-sub-head"><b>Other quants</b><span>Files by other makers that the setup also downloads and runs: the same download, checks and pack.</span></div>
+        ${others.length ? html`<div class="mdl-sub-head"><b>Other quants</b><span>Files by other makers. The setup runs them the same way.</span></div>
           ${others.map(row)}` : null}`}
-    <p class="mdl-grid__note">The setup's own download: it resumes where it stopped, checks every file's sha256, then builds the pack and writes the model's config, which appears in the list.</p>
+    <p class="mdl-grid__note">Resumes if stopped and checks every file. The model then appears in the list.</p>
   </section>`;
 }
 
@@ -868,8 +895,8 @@ async function deleteLeftover(x) {
   const what = [x.pack ? "a pack Mantissa built" : null, x.hub ? "a download from Hugging Face" : null].filter(Boolean);
   const ok = await confirmDialog(`Delete ${x.name}?`,
     `<p>Mantissa deletes ${x.folder ? "this folder and everything in it" : "this file"}: <b>${esc(bytes(x.bytes))}</b> at ` +
-    `<code>${esc(x.path)}</code>.</p><p>${what.length ? `It holds ${esc(and(what))}. ` : "Mantissa's setup may not have made it. "}` +
-    "No model on this list runs from it. This cannot be undone.</p>", `Delete ${bytes(x.bytes)}`, true);
+    `<code>${esc(x.path)}</code>.</p><p>${what.length ? `It holds ${esc(and(what))}. ` : "Mantissa may not have made it. "}` +
+    "No model here uses it. This can't be undone.</p>", `Delete ${bytes(x.bytes)}`, true);
   if (!ok) return;
   try {
     const out = await api("api/models/leftovers", {method: "POST", body: {path: x.path}});
@@ -888,8 +915,7 @@ function Leftovers({L}) {
       <${Icon} name="folder" sm/><span class="mdl-left__t"><b id="mdl-left-title">Files no model uses</b>
       <span class="mdl-left__sum num">${bytes(L.bytes)} in ${L.items.length} ${L.items.length === 1 ? "place" : "places"}</span></span>
       <span class="mdl-left__go">${open ? "Hide" : "Review"}<${Icon} name="chevron-right" sm cls=${open ? "is-open" : ""}/></span></button>
-    ${open ? html`<span class="mdl-left__sub">In ${and(L.folders)}, and no model on this list runs from them: a model deleted by hand, or set up
-      again somewhere else. Mantissa may not have downloaded all of them, so look before you delete.</span>
+    ${open ? html`<span class="mdl-left__sub">In ${and(L.folders)}. No model here uses them. Mantissa may not have made them all: check before you delete.</span>
     <ul class="mdl-left__list">${L.items.map((x) => html`<li key=${x.path}>
       <span class="mdl-left__text"><span class="mdl-left__name"><${Icon} name=${x.folder ? "folder" : "disk"} sm/><b>${x.name}</b>
         ${x.pack ? html`<span class="mdl-badge">Mantissa pack</span>` : null}${x.hub ? html`<span class="mdl-badge">Hugging Face</span>` : null}
@@ -907,11 +933,10 @@ async function switchQuant(q) {
   const run = (MS.data.models || []).find((x) => x.running), restarts = MS.data.restarts;
   const name = `Qwen4 35B A3B ${q.quant}`, busy = restarts && await answering();
   const ok = await confirmDialog(`Switch to ${name}?`,
-    `<p>The Qwen4 config runs <b>${esc(q.quant)}</b> from <code>${esc(q.folder)}</code>, with the same engine settings; ` +
-    "the quant it ran stays in its folder and on this list. " +
-    (restarts ? `Mantissa stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads it: a few minutes.` +
-      (busy ? " The answer being written stops." : "") + "</p>"
-      : "This server was not started by mantissa.sh or START-MANTISSA.bat: it applies from Mantissa's next start.</p>"),
+    `<p>Runs <b>${esc(q.quant)}</b> with the same engine settings. The current quant stays. ` +
+    (restarts ? `Mantissa stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads it, a few minutes.` +
+      (busy ? " The current answer stops." : "") + "</p>"
+      : "It applies from the next start.</p>"),
     restarts ? "Switch model" : "Start it next");
   if (!ok) return;
   try {
@@ -1186,7 +1211,7 @@ export function ModelsPage() {
       </div>
       ${r ? html`<div class="callout callout--info" role="status"><${Icon} name="info" sm/><span>
           <b>${r.why === "switch" ? `Switching to ${r.name}.` : `Restarting ${r.name} with the new engine settings.`}</b>
-          ${" "}${r.why === "switch" ? "Mantissa loads it now (a few minutes)." : "Mantissa finishes the answer it is writing, then loads the model again (a few minutes)."}
+          ${" "}${r.why === "switch" ? "A few minutes." : "After the current answer, a few minutes."}
           ${" "}This page reloads when it is back.</span></div>` : null}
       ${MS.gone ? html`<div class="callout callout--ok" role="status"><${Icon} name="check" sm/><span>
           <b>${MS.gone.name} is deleted.</b>${" "}${MS.gone.files ? `${bytes(MS.gone.freed)} freed on the disk.`
@@ -1196,20 +1221,20 @@ export function ModelsPage() {
       ${MS.err && !D ? html`<div class="card mon__wait">${MS.err}</div>`
         : !D ? html`<div class="card mon__wait">Reading the models…</div>`
         : !D.models.length ? html`<section class="card mdl-add mdl-empty" aria-label="No model yet">
-            <p>No model is set up in this folder yet. The setup downloads one and writes its config, which appears here:</p><${Cmds}/></section>`
+            <p>No model yet. Run the setup to download one:</p><${Cmds}/></section>`
         : html`<section class="card mdl-grid" aria-label=${here("On this machine", "On your PC")}>
             <div class="mdl-head" aria-hidden="true"><span>${here("On this machine", "On your PC")}</span><span>Size</span><span>Context</span><span>Draft</span><span>GPU</span><span>Images</span></div>
             ${gs.map((g) => html`<${ModelGroup} g=${g} key=${keyOf(g)} open=${keyOf(g) === on}/>`)}</section>`}
       ${MS.add || pulling(D && D.pull) ? html`<${Download}/>` : null}
       ${MS.add ? html`<section class="card mdl-add" aria-label="Run the setup yourself">
         <b>Or run the setup yourself</b>
-        <span>It asks which model and quant, shows the download's size first, then builds the model's pack and writes its config, which appears here.</span>
+        <span>It asks for the model and quant, and shows the size before downloading.</span>
         <${Cmds}/>
       </section>` : null}
       ${D ? html`<${Leftovers} L=${D.leftovers}/>` : null}
       ${D && D.models.length ? html`<p class="mdl-foot"><${Icon} name="info" sm/><span>${D.restarts
-        ? "Switching models, or saving the running model's engine settings, restarts Mantissa. Each model keeps its own chat settings."
-        : "This server was not started by mantissa.sh or START-MANTISSA.bat, so it cannot start again by itself: a switch or new settings apply from Mantissa's next start."}</span></p>` : null}
+        ? "Switching models or changing engine settings restarts Mantissa. Each model has its own chat settings."
+        : "This server can't restart by itself: switches and new settings apply from the next start."}</span></p>` : null}
     </div></div>
     ${MS.sheet ? html`<${Sheet} key=${MS.sheet.file}/>` : null}
     ${MS.del ? html`<${DeleteDialog} key=${MS.del.m.file}/>` : null}

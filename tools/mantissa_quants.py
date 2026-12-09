@@ -4,16 +4,17 @@
     setup ids       --model qwen4-35b                               resolve(name)
     configs         mantissa-qwen4-35b.json                             config_stem(family, key)
 
-Two families: "qwen" (Qwen4-35B-A3B on the `mantissa` engine's Qwen path) and "ik2" (Inkling 2 on mantissa-ik2, run by hand).
+Three families: "qwen" (Qwen4-35B-A3B on the `mantissa` engine's Qwen path), "ik2" (Inkling 2 on mantissa-ik2) and
+"gemma4" (Gemma 4 26B-A4B on mantissa-gemma4).
 """
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-FAMILIES = ("qwen", "ik2")
-MODEL = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2"}
-SHOWN = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2"}   # the model's name on screen; its ids stay
+FAMILIES = ("qwen", "ik2", "gemma4")
+MODEL = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2", "gemma4": "Gemma-4-26B-A4B"}
+SHOWN = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2", "gemma4": "Gemma-4-26B-A4B"}   # the model's name on screen; its ids stay
 SEP = " · "
 
 # Each model's own defaults - what its config gets (the setup, the dashboard's switch to it) and what a config without
@@ -26,6 +27,9 @@ MODEL_DEFAULTS = {
     # Inkling-2 (mantissa-ik2, docs/INKLING2.md): thinkingmachines' card and files name no sampling (no
     # generation_config.json), so plain sampling - temperature 1.0, top_p 1.0; "auto" its template's own effort (0.9)
     "ik2": ({"temperature": 1.0, "top_p": 1.0}, "auto"),
+    # Gemma-4-26B-A4B (mantissa-gemma4): Google's card - temperature 1.0, top_p 0.95, top_k 64; its thinking on (its
+    # template has no levels: any level is on, "none" off)
+    "gemma4": ({"temperature": 1.0, "top_p": 0.95, "top_k": 64}, "high"),
 }
 # A quant with its own sampling or thinking level, keyed by (family, tier): none today
 QUANT_SAMPLING: dict = {}
@@ -111,16 +115,60 @@ QWEN4 = "qwen4-35b"
 # tools/qwen/download_qwen4_35b_<the key past "qwen4-35b-">.json (qwen4_manifest_name; Lumo reads them by that name).
 QWEN4_GSQ = "qwen4-35b-gsq-iq3_xxs"
 QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
+                "qwen4-35b-iq1_s": "UD-IQ1_S", "qwen4-35b-iq1_m": "UD-IQ1_M",
+                "qwen4-35b-iq2_xxs": "UD-IQ2_XXS", "qwen4-35b-iq2_xs": "UD-IQ2_XS", "qwen4-35b-iq2_s": "UD-IQ2_S",
+                "qwen4-35b-iq2_m": "UD-IQ2_M",
+                "qwen4-35b-q2_k_xl": "UD-Q2_K_XL",
                 "qwen4-35b-iq3_xxs": "UD-IQ3_XXS", "qwen4-35b-iq3_s": "UD-IQ3_S", "qwen4-35b-q3_k_xl": "UD-Q3_K_XL",
                 "qwen4-35b-iq4_xs": "UD-IQ4_XS", "qwen4-35b-iq4_nl": "UD-IQ4_NL", QWEN4: "UD-Q4_K_S",
                 "qwen4-35b-q4_k_m": "UD-Q4_K_M", "qwen4-35b-q4_k_xl": "UD-Q4_K_XL", "qwen4-35b-q5_k_m": "UD-Q5_K_M"}
 # offered in the menu (and by --qwen-quant) but never recommended: not measured on a PC yet (UD-Q5_K_M, 2.x: the engine
 # runs it on the GPU runner; its speed and RAM on a 16/32 GB PC unmeasured)
-QWEN4_NOT_RECOMMENDED = frozenset({"qwen4-35b-q5_k_m"})
+# UD-IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ2_M / Q2_K_XL, 2026-12-09: run end to end on the GPU runner's RTX 5060
+# 8 GB, 63 GB of RAM (setup, --bench, a chat: 104 / 93 / 80 / 70 / 62 / 55 / 51 tok/s), placed after GSQ-RCO so that it stays the smallest one recommended; their
+# answers on a 16/32 GB PC not measured)
+QWEN4_NOT_RECOMMENDED = frozenset({"qwen4-35b-q5_k_m", "qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs",
+                                   "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s", "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl"})
 # who made each quant's files (unsloth unless named here)
 QWEN4_MAKERS = {QWEN4_GSQ: "ISTA-DASLab"}
 # the other files the setup offers, as shown after the model's name
 OTHERS = {("qwen", key): f"{QWEN4_MAKERS.get(key, 'unsloth')} {quant}" for key, quant in QWEN4_QUANTS.items()}
+# Any other of unsloth's Qwen4-35B-A3B files, once a setup read it from Hugging Face (mantissa.py qwen_another: its
+# header checked, its bytes and sha256 from the API): its manifest written beside the others, as
+# tools/qwen/download_qwen4_35b_hf-<quant>.json, and its key qwen4-35b-hf-<quant> (lower case, "UD-" kept: never one of
+# the keys above).  Listed after them, never recommended: not measured by Mantissa.
+QWEN4_HF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+QWEN4_HF_PREFIX = "qwen4-35b-hf-"
+QWEN4_MANIFESTS = Path(__file__).resolve().parent / "qwen"
+
+
+def qwen4_hf_key(quant: str) -> str:
+    """The setup's key for another of unsloth's files, read from Hugging Face: qwen4-35b-hf-ud-q6_k."""
+    return QWEN4_HF_PREFIX + quant.strip().lower()
+
+
+def qwen4_hf_register(folder=None) -> list:
+    """The manifests of other files a setup read from Hugging Face (download_qwen4_35b_hf-*.json in tools/qwen) added
+    to QWEN4_QUANTS, OTHERS and QWEN4_NOT_RECOMMENDED, the smallest first: their keys."""
+    global QWEN4_NOT_RECOMMENDED
+    found = []
+    for p in sorted(Path(folder or QWEN4_MANIFESTS).glob("download_qwen4_35b_hf-*.json")):
+        try:
+            m = json.loads(p.read_text(encoding="utf-8"))
+            quant, gb = str(m["quant"]), sum(v[0] for v in m["files"].values())
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            continue
+        key = QWEN4_HF_PREFIX + p.stem[len("download_qwen4_35b_hf-"):]
+        if key == qwen4_hf_key(quant):
+            found.append((gb, key, quant))
+    for _, key, quant in sorted(found):
+        QWEN4_QUANTS[key] = quant
+        OTHERS[("qwen", key)] = f"unsloth {quant}"
+    QWEN4_NOT_RECOMMENDED = QWEN4_NOT_RECOMMENDED | {k for _, k, _ in found}
+    return [k for _, k, _ in sorted(found)]
+
+
+qwen4_hf_register()
 
 
 # The windows the Qwen4 drafters' tokens are verified in (the engine's --spec: 1 + the drafts a round).  DFlash 2 drafts a
@@ -176,6 +224,10 @@ def qwen4_ids(key: str) -> tuple:
     if key == QWEN4:
         return QWEN4_IDS
     q = QWEN4_QUANTS[key].lower()                       # "ud-iq3_xxs", "gsq-rco-iq3_xxs"
+    if key.startswith(QWEN4_HF_PREFIX):                 # (read from Hugging Face: its name, UD- or not)
+        bare = q.removeprefix("ud-")
+        return tuple(dict.fromkeys((key, f"qwen4-35b-a3b-{q}", f"qwen4-35b-{q}", f"qwen4-35b-a3b-{bare}",
+                                    f"qwen4-35b-{bare}")))
     return key, f"qwen4-35b-a3b-{q}", f"qwen4-35b-{q}"
 
 
@@ -199,7 +251,7 @@ def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
     """The files as users see them, the model's name first: "Qwen4-35B-A3B · unsloth UD-Q4_K_S", with gb "... (21
     GB)"; no key: the model."""
     name = SHOWN.get(family, family)
-    what = tier(family, key) or OTHERS.get((family, key)) or key
+    what = tier(family, key) or OTHERS.get((family, key)) or (f"unsloth {key}" if family == "gemma4" and key else key)
     return (name + SEP + what if what else name) + (f" ({gb:.0f} GB)" if gb else "")
 
 
@@ -228,9 +280,12 @@ def resolve(name: str, downloads=()) -> tuple | None:
 
 
 def family_of(cfg: dict) -> str:
-    """"ik2" for an Inkling 2 config (mantissa-ik2), else "qwen" (the `mantissa` engine's Qwen path)."""
+    """"ik2" for an Inkling 2 config (mantissa-ik2), "gemma4" for a Gemma 4 one (mantissa-gemma4), else "qwen" (the
+    `mantissa` engine's Qwen path)."""
     inst = cfg.get("installer") or {}
     exe = Path(str(cfg.get("exe", ""))).name
+    if inst.get("family") == "gemma4" or exe.startswith("mantissa-gemma4"):
+        return "gemma4"
     if inst.get("family") == "ik2" or exe.startswith("mantissa-ik2"):   # (Inkling 2: run by hand so far, no setup)
         return "ik2"
     return "qwen"

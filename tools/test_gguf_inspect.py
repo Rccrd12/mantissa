@@ -167,15 +167,16 @@ class Inspect(unittest.TestCase):
         self.assertIn("rms_epsilon", q["refused"][0])
         self.assertFalse(any(q["fused_instances"].values()))
 
-    def test_deepseek_shaped_model_has_no_engine_and_its_blocks_are_in_removed_engines(self):
+    def test_deepseek_shaped_model_of_another_name_goes_to_the_moe_engine_untested(self):
         rep = self.run_on(*deepseek_like())
-        self.assertIsNone(rep["engine"])
+        self.assertIn("MoE engine", rep["engine"])
+        self.assertIn("--arch-untested", rep["engine"])
         self.assertEqual([(g["layers"], g["mixer"], g["ffn"]) for g in rep["groups"]],
                          [("0", "mla", "dense_ffn"), ("1-3", "mla", "moe")])
         st = {b["block"]: b["status"] for b in rep["blocks"]}
-        self.assertEqual(st["mla"], "removed")
+        self.assertEqual(st["mla"], "moe")
         self.assertEqual(st["moe"], "mantissa")
-        self.assertEqual(st["router_sigmoid"], "ik2")
+        self.assertEqual(st["router_sigmoid"], "moe")
         self.assertEqual(rep["types_without_gpu_kernel"], [])
         self.assertEqual(rep["kv_bytes_a_token"], 4 * (512 + 64) * 2)
         self.assertEqual(rep["drafter"]["layers"], 1)
@@ -183,7 +184,7 @@ class Inspect(unittest.TestCase):
     def test_mixtral_shaped_model_uses_plain_attention_and_no_drafter(self):
         rep = self.run_on(*mixtral_like(), context=1000)
         self.assertEqual({g["mixer"] for g in rep["groups"]}, {"gqa"})
-        self.assertEqual({b["block"]: b["status"] for b in rep["blocks"]}["gqa"], "partial")
+        self.assertEqual({b["block"]: b["status"] for b in rep["blocks"]}["gqa"], "moe")
         self.assertIsNone(rep["drafter"])
         self.assertEqual(rep["kv_bytes_a_token"], 3 * int(2 * (128 + 128) * 1.06))
         self.assertEqual(rep["kv_bytes_at_context"], rep["kv_bytes_a_token"] * 1000)
@@ -212,7 +213,7 @@ class Inspect(unittest.TestCase):
         self.assertEqual([(g["layers"], g["mixer"]) for g in rep["groups"]], [("0-1,3-4", "swa"), ("2,5", "gqa")])
         self.assertIn("dense_beside_moe", rep["groups"][0]["extras"])
         st = {b["block"]: b["status"] for b in rep["blocks"]}
-        self.assertEqual((st["dense_beside_moe"], st["softcap"], st["moe_gate_up"]), ("new", "new", "ik2"))
+        self.assertEqual((st["dense_beside_moe"], st["softcap"], st["moe_gate_up"]), ("moe", "moe", "moe"))
         swa_row, glob_row = int(8 * 512 * 1.06), int(2 * 512 * 1.06)       # the global layers: keys only
         self.assertEqual(rep["kv_bytes_a_token"], 4 * swa_row + 2 * glob_row)
         self.assertEqual(rep["kv_bytes_at_context"], 4 * swa_row * 1024 + 2 * glob_row * 4096)
@@ -229,7 +230,7 @@ class Inspect(unittest.TestCase):
         self.assertIn("mantissa-ik2", rep["engine"])
         st = {b["block"]: b["status"] for b in rep["blocks"]}
         self.assertEqual(st["inkling_attn"], "ik2")
-        self.assertEqual(st["moe_gate_up"], "ik2")
+        self.assertEqual(st["moe_gate_up"], "moe")
         self.assertEqual(st["loop"], "ik2")
 
     def test_shards_are_read_together_from_any_one(self):
@@ -274,8 +275,21 @@ class Inspect(unittest.TestCase):
         out = GI.text(rep)
         for b in rep["blocks"]:
             self.assertIn(b["block"], out)
-        self.assertIn("no Mantissa engine", out)
-        self.assertIn(GI.REMOVED, out)
+        self.assertIn("MoE engine", out)
+
+    def test_a_dense_model_has_no_engine(self):
+        meta = {"general.architecture": "llama", "llama.block_count": 2, "llama.embedding_length": 64,
+                "llama.attention.head_count": 4, "llama.attention.head_count_kv": 2}
+        t = []
+        for il in range(2):
+            p = f"blk.{il}."
+            t += [(p + "attn_q.weight", [64, 64], "F16"), (p + "attn_k.weight", [64, 32], "F16"),
+                  (p + "attn_v.weight", [64, 32], "F16"), (p + "attn_output.weight", [64, 64], "F16"),
+                  (p + "ffn_gate.weight", [64, 128], "F16"), (p + "ffn_up.weight", [64, 128], "F16"),
+                  (p + "ffn_down.weight", [128, 64], "F16")]
+        rep = self.run_on(meta, t)
+        self.assertIsNone(rep["engine"])
+        self.assertIn("no Mantissa engine", GI.text(rep))
 
 
 if __name__ == "__main__":
