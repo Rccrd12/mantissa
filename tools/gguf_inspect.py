@@ -111,6 +111,20 @@ MTP_GROUPED = ((2048, 512),)                          # s2_expert_grouped.cu: (n
 GPU_EXPERT_TYPES = {"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS", "Q2_0", "IQ2_XXS",
                     "IQ2_XS", "IQ3_XXS", "IQ3_S", "IQ2_S", "IQ1_M"}
 
+# each engine's types: (the experts', the other weights') - a type outside them stops the engine at load
+#   Gemma 4 (src/gemma4/gemma4_main.cu): experts on native_mmvq or plain F32/F16/BF16; another weight on native_mmvq, or
+#     turned into F16 at load by dequant_row (its list), the token embedding always by dequant_row (it is read on the host)
+#   Inkling (src/ik2): ik2_kernels.cu block_values for every weight, F32 / BF16 read on the host (host_f32)
+GEMMA4_DEQUANT = {"F32", "F16", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "IQ4_NL", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
+                  "IQ4_XS"}
+IK2_TYPES = {"Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS", "NVFP4"}
+ENGINE_TYPES = {
+    "qwen4exp": (GPU_EXPERT_TYPES, None),
+    "gemma4": (GPU_EXPERT_TYPES | {"F32", "F16", "BF16"}, GPU_EXPERT_TYPES | GEMMA4_DEQUANT),
+    "inkling2": (IK2_TYPES, IK2_TYPES | {"F32", "BF16"}),
+    "inkling2_loop": (IK2_TYPES, IK2_TYPES | {"F32", "BF16"}),
+}
+
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 LAYER_RE = re.compile(r"^blk\.(\d+)\.(.+?)(\.weight|\.bias)?$")
 # what a card keeps for itself besides the dense weights and the KV cache: CUDA's context, graphs, workspaces and
@@ -420,8 +434,16 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
         "kv_bytes_a_token": kv_tok, "context": context, "kv_bytes_at_context": kv_ctx, "cards": cards,
         "unknown_types": dict(unknown_types),
         "types": dict(Counter(t.type_name for t in tensors if "_exps.weight" in t.name)),
+        "types_dense": dict(Counter(t.type_name for t in tensors
+                                    if "_exps" not in t.name and len(t.shape) >= 2 and t.name.endswith(".weight"))),
     }
-    report["types_without_gpu_kernel"] = sorted(set(report["types"]) - GPU_EXPERT_TYPES)
+    exp_ok, dense_ok = ENGINE_TYPES.get(arch, (GPU_EXPERT_TYPES, None))
+    report["types_without_gpu_kernel"] = sorted(set(report["types"]) - exp_ok)
+    report["dense_types_unread"] = sorted(set(report["types_dense"]) - dense_ok) if dense_ok else []
+    if arch == "gemma4":
+        te = next((t.type_name for t in tensors if t.name == "token_embd.weight"), None)
+        if te and te not in GEMMA4_DEQUANT and te not in report["dense_types_unread"]:
+            report["dense_types_unread"].append(te)
     if arch == "gemma4" and not n_expert:
         report["engine"] = None                       # (mantissa-gemma4 runs the mixture-of-experts ones only)
     if arch == "qwen4exp":

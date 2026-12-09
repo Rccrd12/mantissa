@@ -558,7 +558,8 @@ if want llsrc; then
   done
 fi
 
-# tools/hf_quant.py on the real Hugging Face (LIST: owner/repo, or owner/repo:QUANT for its manifest and header check)
+# tools/hf_quant.py on the real Hugging Face (LIST: owner/repo, owner/repo:QUANT for its manifest and header check,
+# owner/repo:all for every quant's header checked, a table)
 if want hfquant; then
   say ""
   say "### tools/hf_quant.py"
@@ -568,6 +569,9 @@ if want hfquant; then
     repo=${spec%%:*}; q=$(echo "$spec" | cut -s -d: -f2)
     if [ -z "$q" ]; then
       timeout 300 "$PY" tools/hf_quant.py list "$repo" >> "$S" 2>&1 || say "list $repo: exit $?"
+    elif [ "$q" = all ]; then
+      timeout 1800 "$PY" tools/hf_quant.py survey "$repo" --json "$OUT/survey-$(echo "$repo" | tr / _).json" >> "$S" 2>&1 ||
+        say "survey $repo: exit $?"
     else
       timeout 300 "$PY" tools/hf_quant.py manifest "$repo" "$q" --out "$OUT/manifest-${q}.json" >> "$S" 2>&1
       say "manifest $repo $q: exit $?"
