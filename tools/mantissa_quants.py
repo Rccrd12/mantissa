@@ -116,18 +116,19 @@ QWEN4 = "qwen4-35b"
 QWEN4_GSQ = "qwen4-35b-gsq-iq3_xxs"
 QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
                 "qwen4-35b-iq1_s": "UD-IQ1_S", "qwen4-35b-iq1_m": "UD-IQ1_M",
-                "qwen4-35b-iq2_xxs": "UD-IQ2_XXS", "qwen4-35b-iq2_m": "UD-IQ2_M",
+                "qwen4-35b-iq2_xxs": "UD-IQ2_XXS", "qwen4-35b-iq2_xs": "UD-IQ2_XS", "qwen4-35b-iq2_s": "UD-IQ2_S",
+                "qwen4-35b-iq2_m": "UD-IQ2_M",
                 "qwen4-35b-q2_k_xl": "UD-Q2_K_XL",
                 "qwen4-35b-iq3_xxs": "UD-IQ3_XXS", "qwen4-35b-iq3_s": "UD-IQ3_S", "qwen4-35b-q3_k_xl": "UD-Q3_K_XL",
                 "qwen4-35b-iq4_xs": "UD-IQ4_XS", "qwen4-35b-iq4_nl": "UD-IQ4_NL", QWEN4: "UD-Q4_K_S",
                 "qwen4-35b-q4_k_m": "UD-Q4_K_M", "qwen4-35b-q4_k_xl": "UD-Q4_K_XL", "qwen4-35b-q5_k_m": "UD-Q5_K_M"}
 # offered in the menu (and by --qwen-quant) but never recommended: not measured on a PC yet (UD-Q5_K_M, 2.x: the engine
 # runs it on the GPU runner; its speed and RAM on a 16/32 GB PC unmeasured)
-# UD-IQ1_S / IQ1_M / IQ2_XXS / IQ2_M / Q2_K_XL, 2026-12-09: run end to end on the GPU runner's RTX 5060 8 GB, 63 GB of
-# RAM (setup, --bench, a chat: 104 / 93 / 80 / 55 / 51 tok/s), placed after GSQ-RCO so that it stays the smallest one recommended; their
+# UD-IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ2_M / Q2_K_XL, 2026-12-09: run end to end on the GPU runner's RTX 5060
+# 8 GB, 63 GB of RAM (setup, --bench, a chat: 104 / 93 / 80 / 70 / 62 / 55 / 51 tok/s), placed after GSQ-RCO so that it stays the smallest one recommended; their
 # answers on a 16/32 GB PC not measured)
 QWEN4_NOT_RECOMMENDED = frozenset({"qwen4-35b-q5_k_m", "qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs",
-                                   "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl"})
+                                   "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s", "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl"})
 # who made each quant's files (unsloth unless named here)
 QWEN4_MAKERS = {QWEN4_GSQ: "ISTA-DASLab"}
 # the other files the setup offers, as shown after the model's name
