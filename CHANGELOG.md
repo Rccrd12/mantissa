@@ -105,6 +105,10 @@ rule written in the engine; now the file's own tensors say it layer by layer (`a
 with its full-attention layers elsewhere runs them where they are. Qwen3.8 and Qwen4 have them every 4th layer, and
 run the same layers as before. `tests/core/layer_kinds_test.cpp` (no GPU) checks both.
 
+**Shorter descriptions everywhere.** The app's descriptions (settings, page intros, notes, tooltips, toasts and
+warnings) are one plain sentence now: what a setting does, not how it works inside; the technical detail moved to the
+tooltips. Nothing else changed: the same settings, the same look. The rules for new text are in `CLAUDE.md`.
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and
