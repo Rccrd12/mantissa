@@ -264,7 +264,7 @@ def fake_hf(check_ok=True, split=False, calls=None):
     hf.commit = lambda repo, revision="main", opener=None: "c0ffee"
     hf.tree = lambda repo, sha, opener=None: [{"path": n, "size": sizes[q], "sha256": "ab" * 32}
                                               for q, n in names.items()]
-    hf.quants = lambda files: {f["path"][len("gemma-4-26B-A4B-it-"):-5]: [f]
+    hf.quants = lambda files, repo=None: {f["path"][len("gemma-4-26B-A4B-it-"):-5]: [f]
                                for f in sorted(files, key=lambda f: f["size"])}
 
     def manifest(repo, quant, revision="main", opener=None, look=True):

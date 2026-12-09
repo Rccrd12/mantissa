@@ -9,6 +9,31 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.1 (not released yet)
 
+**Qwen4-35B-A3B from anyone's files.** Besides unsloth's and ISTA-DASLab's quants, the setup now takes a fine-tune's
+or anyone's own GGUF of Qwen4-35B-A3B: `--qwen-repo ORG/NAME` (any Hugging Face repository, `--qwen-quant` one of its
+quants) or `--qwen-gguf FILE` (a file on this PC), and "A file of anyone else's" in the terminal's menu. Its header is
+checked before the download, now with the n-gram table's, the head's and the token embedding's types too; a quant
+in one file runs (the n-gram table read from it), the table may be Q4_0 or Q4_1 (llama.cpp's Q3 and lower quants), a
+file may have any name, and a gated repository is read with your Hugging Face token. They are not measured by Mantissa: the setup says they may be slower
+or answer worse, and that the drafters, trained on Qwen's weights, may guess fewer of their tokens.
+[MODELS.md](docs/MODELS.md#files-of-anyone-elses).
+
+**llama.cpp's own IQ4_XS and IQ3_XXS quants of Qwen4-35B-A3B start.** The pack turned every PLE key but a Q2_0 one
+into BF16, while the engine reads an IQ3_XXS or IQ4_XS key from the GGUF itself: on such a file (synthetic0x's Heretic
+IQ4_XS) the setup finished and the engine stopped at load ("native dense: incompatible matrix
+blk.1.ple_key.weight"). The pack now leaves those keys to the engine. The MTP drafter's build from Qwen's layer is
+tried twice (it died part way once on a vast.ai runner), and a model file without its own MTP layer to fall back to
+stops the setup saying so. Measured on Heretic IQ4_XS: the drafters guess as many tokens as on unsloth's UD-IQ4_XS
+([MODELS.md](docs/MODELS.md#files-of-anyone-elses)).
+
+**Inkling 2 Mini and Gemma 4 from anyone's files too.** The same for the other two models: `--inkling-repo` /
+`--gemma4-repo ORG/NAME` (with `--inkling-quant` / `--gemma4-quant`), `--inkling-gguf` / `--gemma4-gguf FILE`, and "A
+file of anyone else's" in the terminal's menu. The header is checked first (the architecture, the experts' and the
+other weights' types; Gemma 4's E2B and E4B, which its engine does not run, are refused before the download now), the
+file kept in a folder of its own with its own tokenizer, and the config remembers where it came from: a setup again
+checks it again, and the setup window offers it again. Not measured by Mantissa, and said so.
+[MODELS.md](docs/MODELS.md#anyone-elses-inkling-2-mini-and-gemma-4-files).
+
 **Qwen's updated MTP layer for Qwen4-35B-A3B, and it drafts by default.** On 2026-12-07 Qwen updated only the weights
 of the model's MTP (multi-token prediction) layer: on unsloth's bench (B200, UD-Q4_K_XL, 3 drafts) the second and third
 drafted tokens hold 68% and 54% of the time instead of 49% and 16%. The setup now downloads that layer alone (unsloth's

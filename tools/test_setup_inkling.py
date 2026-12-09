@@ -357,7 +357,7 @@ def fake_hf(check_ok=True, split=False, calls=None, problem="no GPU expert kerne
     names = {q: f"Inkling-2-Mini-{q}.gguf" for q in sizes}
     hf.commit = lambda repo, revision="main", opener=None: "c0ffee"
     hf.tree = lambda repo, sha, opener=None: [{"path": n, "size": sizes[q], "sha256": "ab" * 32} for q, n in names.items()]
-    hf.quants = lambda files: {f["path"][len("Inkling-2-Mini-"):-5]: [f] for f in sorted(files, key=lambda f: f["size"])}
+    hf.quants = lambda files, repo=None: {f["path"][len("Inkling-2-Mini-"):-5]: [f] for f in sorted(files, key=lambda f: f["size"])}
 
     def manifest(repo, quant, revision="main", opener=None, look=True):
         (calls if calls is not None else []).append((repo, quant, look))

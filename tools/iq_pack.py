@@ -57,6 +57,7 @@ BF16_PROJECTIONS = (
     "ple_value.weight", *ROUTERS,
 )
 BF16_OUTPUT = {"output_hc_down.weight", "output_hc_up.weight"}
+NATIVE_PLE_KEY = ("Q2_0", "IQ3_XXS", "IQ4_XS")       # (the engine's native PLE key: native_dense.cpp, ple.cu)
 
 ARCHITECTURES = ("qwen4exp",)
 
@@ -78,8 +79,10 @@ def needs_bf16(name: str, type_name: str, arch: str = "qwen4exp") -> bool:
         return True
     if not name.startswith("blk."):
         return False
-    # The existing native PLE key supports Q2_0 only. Other key encodings use the BF16 path.
-    return name.endswith(BF16_PROJECTIONS) or (name == "blk.1.ple_key.weight" and type_name != "Q2_0")
+    # The PLE key the engine reads natively from the GGUF (src/core/native_dense.cpp eligible: Q2_0, IQ3_XXS, IQ4_XS)
+    # stays there; any other encoding uses the BF16 path.  (A pack that held an IQ4_XS key as BF16 made the engine stop
+    # with "native dense: incompatible matrix blk.1.ple_key.weight": llama.cpp's own IQ4_XS quants, Heretic's.)
+    return name.endswith(BF16_PROJECTIONS) or (name == "blk.1.ple_key.weight" and type_name not in NATIVE_PLE_KEY)
 
 
 def index_shape(shape) -> tuple[int, int]:
