@@ -93,9 +93,10 @@ ENG=$B/mantissa-gemma4
 if nvcc $NF --use_fast_math -c src/kernels/cuda/native_mmvq.cu -o "$B/mmvq.o" > "$OUT/engine-build.log" 2>&1 &&
    nvcc $NF -c src/kernels/cuda/iq_kernels.cu -o "$B/iq.o" >> "$OUT/engine-build.log" 2>&1 &&
    nvcc $NF -c src/kernels/cuda/pdl.cu -o "$B/pdl.o" >> "$OUT/engine-build.log" 2>&1 &&
-   g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude -c src/gemma4/gemma4_cpu.cpp -o "$B/g4cpu.o" >> "$OUT/engine-build.log" 2>&1 &&
+   g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -ffp-contract=off -DSTRATA_LANE_ROW4_KERNELS=1 -Iinclude -Ithird_party/ggml -c src/kernels/cpu/lane_row4_avx2.cpp -o "$B/row4.o" >> "$OUT/engine-build.log" 2>&1 &&
+   g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -DG4_ROW4=1 -Iinclude -c src/gemma4/gemma4_cpu.cpp -o "$B/g4cpu.o" >> "$OUT/engine-build.log" 2>&1 &&
    g++ -O3 -std=c++17 -Iinclude -c src/core/model_spec.cpp -o "$B/spec.o" >> "$OUT/engine-build.log" 2>&1 &&
-   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/spec.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
+   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/row4.o" "$B/spec.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
   say "- mantissa-gemma4 built"
   want kernels && g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -ffp-contract=off -DG4_ROW4=1 -DSTRATA_LANE_ROW4_KERNELS=1 -Iinclude -Ithird_party/ggml tests/gemma4_cpu_test.cpp src/gemma4/gemma4_cpu.cpp src/kernels/cpu/lane_row4_avx2.cpp -o "$B/g4cputest" -lpthread &&
     { "$B/g4cputest" > "$OUT/g4cpu.txt" 2>&1; say "- the CPU lane's kernels: $(tail -1 "$OUT/g4cpu.txt")"; grep -v '^ok' "$OUT/g4cpu.txt" | head -6 | sed 's/^/    /' | tee -a "$S"; }
