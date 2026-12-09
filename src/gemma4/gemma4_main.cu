@@ -253,7 +253,8 @@ __global__ void k_store(const float* __restrict__ x, __half* __restrict__ cache,
 constexpr int ADPL = 16;
 __global__ void k_attn(const float* __restrict__ q, const __half* __restrict__ K, const __half* __restrict__ V,
                        float* __restrict__ out, int Hq, int Hk, int D, int rep, int pos0, int window, int ring,
-                       int kv_last = 0x7fffffff, int span_lo = -1, int span_hi = -1) {
+                       int kv_last = 0x7fffffff, int span_lo = -1, int span_hi = -1, int nsplit = 1,
+                       float* __restrict__ part = nullptr) {
     __shared__ float sm[32], sl[32];
     extern __shared__ float sacc[];   // [warps][D]
     const int h = blockIdx.x, t = blockIdx.y, kh = h / rep, pos = pos0 + t;
@@ -272,7 +273,13 @@ __global__ void k_attn(const float* __restrict__ q, const __half* __restrict__ K
     // an image's tokens see each other both ways on the sliding layers (llama.cpp's LLAMA_NON_CAUSAL_TYPE_SWA_ONLY,
     // HF's use_bidirectional_attention "vision"); the full layers stay causal
     if (window > 0 && pos >= span_lo && pos <= span_hi) hi = span_hi;
-    for (int p = lo + warp; p <= hi; p += nw) {
+    int p0 = lo;
+    if (nsplit > 1) {   // (split z of the keys: its partial sums to part, k_attn_merge adds the splits up)
+        const int len = hi - lo + 1, per = (len + nsplit - 1) / nsplit;
+        p0 = lo + (int) blockIdx.z * per;
+        hi = min(hi, p0 + per - 1);
+    }
+    for (int p = p0 + warp; p <= hi; p += nw) {
         const size_t row = ((size_t) (p % ring) * Hk + kh) * D;
         float sc = 0.0f;
 #pragma unroll
@@ -301,10 +308,42 @@ __global__ void k_attn(const float* __restrict__ q, const __half* __restrict__ K
     for (int w = 0; w < nw; ++w) M = fmaxf(M, sm[w]);
     float Lsum = 0.0f;
     for (int w = 0; w < nw; ++w) if (sl[w] > 0.0f) Lsum += sl[w] * expf(sm[w] - M);
+    if (part) {
+        float* pp = part + (((size_t) t * Hq + h) * nsplit + blockIdx.z) * (D + 2);
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float o = 0.0f;
+            for (int w = 0; w < nw; ++w) if (sl[w] > 0.0f) o += sacc[w * D + d] * expf(sm[w] - M);
+            pp[d] = o;
+        }
+        if (threadIdx.x == 0) { pp[D] = M; pp[D + 1] = Lsum; }
+        return;
+    }
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float o = 0.0f;
         for (int w = 0; w < nw; ++w) if (sl[w] > 0.0f) o += sacc[w * D + d] * expf(sm[w] - M);
         out[((size_t) t * Hq + h) * D + d] = o / Lsum;
+    }
+}
+
+// k_attn's splits of a (head, token) summed: the outputs and sums scaled to the largest maximum
+__global__ void k_attn_merge(const float* __restrict__ part, float* __restrict__ out, int Hq, int D, int nsplit) {
+    const int h = blockIdx.x, t = blockIdx.y;
+    const float* pp = part + ((size_t) t * Hq + h) * nsplit * (D + 2);
+    float M = -INFINITY;
+    for (int z = 0; z < nsplit; ++z)
+        if (pp[(size_t) z * (D + 2) + D + 1] > 0.0f) M = fmaxf(M, pp[(size_t) z * (D + 2) + D]);
+    float L = 0.0f;
+    for (int z = 0; z < nsplit; ++z) {
+        const float* q = pp + (size_t) z * (D + 2);
+        if (q[D + 1] > 0.0f) L += q[D + 1] * expf(q[D] - M);
+    }
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float o = 0.0f;
+        for (int z = 0; z < nsplit; ++z) {
+            const float* q = pp + (size_t) z * (D + 2);
+            if (q[D + 1] > 0.0f) o += q[d] * expf(q[D] - M);
+        }
+        out[((size_t) t * Hq + h) * D + d] = o / L;
     }
 }
 
@@ -1532,6 +1571,9 @@ struct Engine {
         }
         big_plan(hrows);
         dev_init();
+        if (const char* v = std::getenv("MANTISSA_G4_ATTN_SPLIT"); !v || std::atoi(v) != 0)
+            CK(cudaMalloc(&attn_part, (size_t) cpu_max_t * c.n_head * kAttnSplits *
+                                          (std::max(c.head_full, c.head_swa) + 2) * 4));
         std::fprintf(stderr, "gemma4: CPU lane %s\n", pool ? ("on, " + std::to_string(pool->size()) + " threads, passes of up to " +
                                                              std::to_string(cpu_max_t) + " tokens").c_str()
                                                        : "off");
@@ -1983,6 +2025,9 @@ struct Engine {
             *d_log = nullptr, *h_log = nullptr, *m_pid = nullptr, *m_pid_d = nullptr;
     void *d_xscr = nullptr, *d_zq = nullptr;
     int dev_cap = 0, log_T = 0;
+    // a decode pass's attention in up to kAttnSplits blocks a (head, token) (MANTISSA_G4_ATTN_SPLIT=0: one, as before)
+    static constexpr int kAttnSplits = 32;
+    float* attn_part = nullptr;
     // A copy into the cache costs the link and host memory's bandwidth that the CPU lane reads with: one admitted at
     // the decode's every miss (2 a layer, 60 a token) churns a cache that holds a seventh of the experts.  So an
     // expert comes in only when its use (--policy lfu's score) is dev_gain times the one it would push out (always into
@@ -2308,10 +2353,17 @@ struct Engine {
                                                                                    l.swa ? c.window : 0, l.slots);
                         check_cmp(at, chk_buf, nq, "attention (old kernel's FP32 queries)", li, n, pos0 + t0, D);
                     }
-                    if (!tc)
-                        k_attn<<<dim3(Hq, n), TB, (size_t) (TB / 32) * D * 4, s>>>(qt, l.Kc, l.Vc, at, Hq, Hk, D, Hq / Hk,
-                                                                                   pos0 + t0, l.swa ? c.window : 0,
-                                                                                   l.slots, 0x7fffffff, span_lo, span_hi);
+                    if (!tc) {
+                        // a decode pass: a (head, token)'s keys split over blocks of at least 256 keys, so a long
+                        // context fills the GPU (one block a head kept 16 of its SMs busy)
+                        const int keys = l.swa ? std::min(c.window, pos0 + t0 + n) : pos0 + t0 + n;
+                        const int ns = attn_part && n <= cpu_max_t && span_lo < 0
+                                           ? std::max(1, std::min(kAttnSplits, (keys + 255) / 256)) : 1;
+                        k_attn<<<dim3(Hq, n, ns), TB, (size_t) (TB / 32) * D * 4, s>>>(
+                            qt, l.Kc, l.Vc, at, Hq, Hk, D, Hq / Hk, pos0 + t0, l.swa ? c.window : 0, l.slots, 0x7fffffff,
+                            span_lo, span_hi, ns, ns > 1 ? attn_part : nullptr);
+                        if (ns > 1) k_attn_merge<<<dim3(Hq, n), TB, 0, s>>>(attn_part, at, Hq, D, ns);
+                    }
                 }
                 mv(l.o, att, o, T);
             }
