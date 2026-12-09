@@ -25,7 +25,7 @@ int main() {
     struct T { int type, be, bb; const char* name; };
     const T types[] = {{2, 32, 18, "Q4_0"}, {3, 32, 20, "Q4_1"}, {6, 32, 22, "Q5_0"}, {7, 32, 24, "Q5_1"},
                        {8, 32, 34, "Q8_0"}, {12, 256, 144, "Q4_K"}, {13, 256, 176, "Q5_K"}, {14, 256, 210, "Q6_K"},
-                       {20, 32, 18, "IQ4_NL"}, {23, 256, 136, "IQ4_XS"}, {11, 256, 110, "Q3_K (dequant path)"}};
+                       {20, 32, 18, "IQ4_NL"}, {23, 256, 136, "IQ4_XS"}, {11, 256, 110, "Q3_K"}};
     for (const T& t : types) {
         for (int n : {704, 2816}) {
             if (n % t.be) continue;
@@ -64,6 +64,13 @@ int main() {
             if (!ok) ++fails;
             std::printf("%s %-20s n %4d: worst relative error %.2e%s\n", ok ? "ok  " : "FAIL", t.name, n, worst,
                         g4cpu::fast(t.type) ? "" : " (not a fast type)");
+            // a slice of the rows (an odd start, a count not a multiple of 4): the same values as the whole
+            std::vector<float> c(rowsn);
+            g4cpu::rows(t.type, W.data(), rb, 5, 16, q, c.data());
+            bool same = true;
+            for (int r = 5; r < 16; ++r) same &= c[r - 5] == a[r];
+            ++checks;
+            if (!same) { ++fails; std::printf("FAIL %-20s n %4d: rows 5..15 alone differ from the whole\n", t.name, n); }
         }
     }
     // the pool: batches of 1..40 items, each item counted once (4 threads and 16: a worker late from one batch must

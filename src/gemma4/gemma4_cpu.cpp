@@ -11,6 +11,14 @@
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
+// the CPU expert lane's 4-row kernels (src/kernels/cpu/lane_row4_avx2.cpp, the Qwen4 engine's, bit for bit ggml's
+// AVX2 vec_dot against Q8_K): the types this file has no kernel of its own for - Q2_K, Q3_K and the i-quants IQ1_S,
+// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS.  CMake compiles that file into mantissa-gemma4 and sets G4_ROW4 on x86-64.
+#if defined(G4_ROW4) && defined(__AVX2__)
+#include "../kernels/cpu/lane_row4_x86.hpp"
+#define G4_HAVE_ROW4 1
+namespace row4 = strata::kernels::cpu::row4x86;
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -75,12 +83,42 @@ void quantize(const float* x, int n, Q8& o) {
         }
         o.dk[b] = d;
     }
+#if defined(G4_HAVE_ROW4)
+    // ggml's block_q8_K for the 4-row kernels: float d, int8 qs[256], int16 bsums[16] (each 16's sum)
+    o.q8k.resize((size_t) nk * row4::kQ8K);
+    for (int b = 0; b < nk; ++b) {
+        uint8_t* blk = o.q8k.data() + (size_t) b * row4::kQ8K;
+        std::memcpy(blk, &o.dk[b], 4);
+        std::memcpy(blk + 4, o.qk.data() + (size_t) b * 256, 256);
+        for (int j = 0; j < 16; ++j) {
+            int16_t s16 = 0;
+            for (int i = 0; i < 16; ++i) s16 = (int16_t) (s16 + o.qk[(size_t) b * 256 + j * 16 + i]);
+            std::memcpy(blk + 260 + 2 * j, &s16, 2);
+        }
+    }
+#endif
 }
+
+// a type the 4-row kernels take (nullptr: none, or not built in)
+#if defined(G4_HAVE_ROW4)
+static row4::Kernel row4_kernel(int type) {
+    switch (type) {
+    case 10: case 11: case 16: case 17: case 18: case 19: case 22: return row4::kernel(type, true);
+    default: return nullptr;
+    }
+}
+#endif
 
 bool fast(int type) {
 #if defined(__AVX2__)
-    return type == 2 || type == 3 || type == 6 || type == 7 || type == 8 || type == 12 || type == 13 || type == 14 ||
-           type == 20 || type == 23;
+    if (type == 2 || type == 3 || type == 6 || type == 7 || type == 8 || type == 12 || type == 13 || type == 14 ||
+        type == 20 || type == 23)
+        return true;
+#if defined(G4_HAVE_ROW4)
+    return row4_kernel(type) != nullptr;
+#else
+    return false;
+#endif
 #else
     (void) type;
     return false;
@@ -111,6 +149,9 @@ static int block_of(int type, int& bytes) {
 
 bool supported(int type) {
     int bytes = 0;
+#if defined(G4_HAVE_ROW4)
+    if (row4_kernel(type)) return true;
+#endif
     return block_of(type, bytes) != 0;
 }
 
@@ -417,6 +458,19 @@ bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8
     }
     if (f) {
         for (int r = r0; r < r1; ++r) out[r - r0] = f(W + (size_t) r * row_bytes, x);
+        return true;
+    }
+#endif
+#if defined(G4_HAVE_ROW4)
+    if (const row4::Kernel k = row4_kernel(type); k && x.n % 256 == 0 && !x.q8k.empty()) {
+        // four rows at a time (a last group of fewer repeats its last row and keeps only what it needs)
+        for (int r = r0; r < r1; r += 4) {
+            const uint8_t* w[4];
+            for (int j = 0; j < 4; ++j) w[j] = W + (size_t) std::min(r + j, r1 - 1) * row_bytes;
+            float o4[4];
+            k(x.n / 256, w, x.q8k.data(), o4);
+            for (int j = 0; j < 4 && r + j < r1; ++j) out[r + j - r0] = o4[j];
+        }
         return true;
     }
 #endif
