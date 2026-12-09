@@ -237,6 +237,9 @@ NGRAM_SHA = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
 # unsloth's Q3 / Q4 GGUFs of Qwen4-35B-A3B: key -> (quant, shard 1's size, its sha256, experts GiB), from the files'
 # headers and the Hugging Face API at Q4_REV (bench/qwen4-quants.md)
 GSQ = "qwen4-35b-gsq-iq3_xxs"   # ISTA-DASLab's GSQ-RCO IQ3_XXS: tested on its own (test_gsq_rco)
+Q5 = "qwen4-35b-q5_k_m"          # unsloth's UD-Q5_K_M: at another revision, tested on its own (test_q5_k_m)
+SMALL = ("qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs", "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s",
+         "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl")                    # unsloth's smallest, tested on the GPU
 QUANTS = {
     "qwen4-35b-iq3_xxs": ("UD-IQ3_XXS", 17214963808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb", 13.2),
     "qwen4-35b-iq3_s": ("UD-IQ3_S", 18288935008, "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74", 14.5),
@@ -265,7 +268,7 @@ class Qwen4Quants(unittest.TestCase):
         shutil.rmtree(self.d, ignore_errors=True)
 
     def test_manifests(self):
-        self.assertEqual(mantissa.QWEN_QUANTS, (GSQ, *QUANTS))   # (smallest first: the setup's menu order)
+        self.assertEqual(mantissa.QWEN_QUANTS, (GSQ, *SMALL, *QUANTS, Q5))   # (smallest first: the setup's menu order)
         for key, (quant, size, sha, gib) in QUANTS.items():
             m = mantissa.qwen_entry(key)
             s1, s2 = (f"Qwen4-35B-A3B-{quant}-0000{i}-of-00002.gguf" for i in (1, 2))
@@ -294,8 +297,10 @@ class Qwen4Quants(unittest.TestCase):
         """The n-gram shard of any quant is found, by its sha256, under another quant's name in that quant's folder."""
         names = mantissa.qwen_same_file(NGRAM_SHA, "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf")
         self.assertEqual(names[0], "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf")
-        # unsloth's eight, and ISTA-DASLab's GSQ-RCO IQ3_XXS, whose shard 2 is unsloth's table under its own name
-        self.assertEqual(len(names), len(QUANTS) + 1)
+        # unsloth's eight, its four smallest, and ISTA-DASLab's GSQ-RCO IQ3_XXS and unsloth's UD-Q5_K_M, whose
+        # shard 2 is the table under their own names
+        self.assertEqual(len(names), len(QUANTS) + len(SMALL) + 2)
+        self.assertIn("Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf", names)
         self.assertIn("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", names)
         self.assertEqual(mantissa.qwen_same_file(QUANTS[Q4][2], "x.gguf"), ["x.gguf", Q4_SHARDS[0]])
 
@@ -317,6 +322,25 @@ class Qwen4Quants(unittest.TestCase):
             "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"))
         self.assertEqual(mantissa.QWEN_UNSLOTH[GSQ][0], "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS")
         self.assertEqual(mantissa.qwen_vision_model(GSQ)["sha256"], mantissa.qwen_vision_model(Q4)["sha256"])
+
+    def test_q5_k_m(self):
+        """unsloth's UD-Q5_K_M: last in the menu (the largest), shard 1 at the revision with Qwen's MTP update, shard 2
+        the IQ4_NL n-gram table every quant shares (not unsloth's Q5 one), fetched from UD-IQ4_XS under unsloth's name."""
+        self.assertEqual(mantissa.QWEN_QUANTS[-1], Q5)
+        self.assertEqual(Q.resolve("qwen4-35b-a3b-ud-q5_k_m"), ("qwen", Q5))
+        self.assertEqual(Q.shown("qwen", Q5), "Qwen4-35B-A3B · unsloth UD-Q5_K_M")
+        m = mantissa.qwen_entry(Q5)
+        s1, s2 = (f"Qwen4-35B-A3B-UD-Q5_K_M-0000{i}-of-00002.gguf" for i in (1, 2))
+        self.assertEqual(list(m["files"]), [s1, s2])
+        self.assertEqual((m["revision"], m["files"][s1], m["sha256"][s1]),
+                         ("252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c", 27017822816,
+                          "c771c1adb2327a9948a272853e727b2e416a2e8f05b1f2dd4dfc73a9cb05db5d"))
+        self.assertEqual((m["files"][s2], m["sha256"][s2], m["ngram"]), (11520258240, NGRAM_SHA, s2))
+        self.assertEqual(m["memory_gb"], round(27017822816 / 1e9))
+        self.assertTrue(mantissa.file_url(m, s2).endswith(
+            "/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_XS/"
+            "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"))
+        self.assertEqual(mantissa.qwen_vision_model(Q5)["sha256"], mantissa.qwen_vision_model(Q4)["sha256"])
 
     def test_ngram_shard_linked(self):
         """A second quant's set-up links the n-gram shard from the first one's folder (same size and sha256, another
@@ -355,6 +379,8 @@ class Qwen4Quants(unittest.TestCase):
         self.assertEqual(rec(31.6, 16.0), "qwen4-35b-q4_k_xl")
         self.assertEqual(rec(15.6, 16.0), GSQ)
         self.assertEqual(rec(23.6, 16.0), Q4)
+        for ram, vram in ((63.0, 16.0), (127.0, 24.0), (127.0, 32.0)):   # (UD-Q5_K_M: offered, never recommended)
+            self.assertNotEqual(rec(ram, vram), Q5, (ram, vram))
         self.assertEqual(mantissa.qwen4_cache_gib(3.0), 0.0)
 
     def test_choice(self):

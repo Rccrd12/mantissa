@@ -177,11 +177,11 @@ const NAMES = {thinking: "Thinking", instant: "No thinking", recommended: "Recom
 const LEVEL = {none: ["Off", "Answers right away"], low: ["Low", "A short think"], medium: ["Medium", "A moderate think"],
                high: ["High", "Thinks it through"], xhigh: ["XHigh", "Thinks hard"]};
 export const THINK_TITLES = {
-  qwen4: {none: "No thinking: it answers right away (Qwen4's effort off)", low: "Reasoning effort low: a short think",
-          high: "Reasoning effort high (its default): thinks it through",
-          xhigh: "Reasoning effort xhigh: checks its assumptions and alternatives - the most thorough"},
-  inkling: {none: "No thinking: it answers right away (effort 0)", low: "Effort 0.2: a short think",
-            medium: "Effort 0.7: thinks it through", high: "Effort 0.9 (its default): thinks it through carefully",
+  qwen4: {none: "No thinking: answers right away", low: "Reasoning effort low: a short think",
+          high: "Reasoning effort high, the default: thinks it through",
+          xhigh: "Reasoning effort xhigh: the most thorough"},
+  inkling: {none: "No thinking: answers right away", low: "Effort 0.2: a short think",
+            medium: "Effort 0.7: thinks it through", high: "Effort 0.9, the default: thinks it through carefully",
             xhigh: "Effort 0.99: the most thorough, and the longest"},
 };
 // the running model's family, its thinking levels (THINKING, LEVELS: live bindings) and their titles

@@ -14,7 +14,9 @@ of the model's MTP (multi-token prediction) layer: on unsloth's bench (B200, UD-
 drafted tokens hold 68% and 54% of the time instead of 49% and 16%. The setup now downloads that layer alone (unsloth's
 `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, pinned and sha256-checked, shown and asked first) and builds the MTP drafter
 from it, for every quant: ISTA-DASLab's GSQ-RCO IQ3_XXS too, whose file still has the layer of before. The model files
-are not downloaded again. A pack set up with 2.0.0 is kept, and only its drafter is built again (a few minutes).
+are not downloaded again. A pack set up with 2.0.0 is built again once, with its drafter, at the first setup after
+the update (a few minutes, nothing downloaded): the pack records a fingerprint of the tools that wrote it, and the
+tokenizer's (`tools/strata_tokenizer.py`) changed for Gemma 4.
 `--mtp-from-model` keeps the layer in the model's own file.
 
 The new MTP drafter proposes 2 tokens a round instead of 1 (`--spec 3`) and drafts by default, in place of DFlash 2.
@@ -94,6 +96,32 @@ chat's own instructions). Without it the model wrote `lim(x→0) (e^x − 1)/x²
 now it is drawn as MathML, as Lumo draws it. Only the page sends it: the API's own clients (Lumo, agents, scripts) get
 nothing added. The left sides of `aligned` rows are now set right, so their `=` line up.
 
+**The hardware tuning (`tools/calibrate.py`) no longer mistakes noise for a better setting.** On an 8 GB laptop one
+measurement of the same setting moves by 10-15% (the GPU at its power limit moves its clock by hundreds of MHz, the
+expert cache keeps learning, greedy decoding does not always give the same text), and a code prompt decodes much faster
+than prose; each value was measured once, so on a PC where the defaults are already right it still "found" a better
+one (on the RTX 5070 Laptop: PCIe share 0.55 and draft floor 0.70, +4.7% in its check, then slower than the default
+measured again). Now every value is measured beside the default, prompt by prompt, twice; the best is measured against
+the default three times more and kept only when it wins every time and the gain is sure (Student's t); a worker count
+is measured between two runs of the default. With a stand-in engine whose speed varies by 12% and whose settings are
+all the same, about 1 run in 20 changes something, against 6 in 10 before. It still takes about 5 minutes, and it stops
+at 8 (`MAX_SECONDS`) with the defaults kept.
+
+**A model Mantissa does not run yet, read before it is downloaded.** `tools/gguf_inspect.py` reads a GGUF's header
+(a local file, or one on Hugging Face by ranged requests: a few MB) and lists the model's blocks layer by layer with
+where each is written in Mantissa, its MTP drafter if it has one, and the bytes of its experts and KV cache
+([MODELS.md](docs/MODELS.md#a-model-mantissa-does-not-run-yet)).
+
+**The Qwen4 engine reads which layers are full attention from the model file.** Before, every 4th layer was, by a
+rule written in the engine; now the file's own tensors say it layer by layer (`attn_q` on a full-attention layer,
+`attn_qkv` on a linear one, checked against `attention.recurrent_layers` when the file has it), so a qwen4exp model
+with its full-attention layers elsewhere runs them where they are. Qwen3.8 and Qwen4 have them every 4th layer, and
+run the same layers as before. `tests/core/layer_kinds_test.cpp` (no GPU) checks both.
+
+**Shorter descriptions everywhere.** The app's descriptions (settings, page intros, notes, tooltips, toasts and
+warnings) are one plain sentence now: what a setting does, not how it works inside; the technical detail moved to the
+tooltips. Nothing else changed: the same settings, the same look. The rules for new text are in `CLAUDE.md`.
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and
@@ -142,6 +170,21 @@ Inkling without the question, an RTX 20 gets Qwen4. `--model inkling-2-mini` set
 **A new logo.** A 1, its decimal point and the digits after it, lower and fainter as they go: a number's mantissa.
 It is the app's icon (the taskbar, the Start menu, the installer, the splash) and the tab's and home screen's, and it
 heads the sidebar and the sign-in page. Its source is `assets/mantissa-logo.svg`.
+
+**A quieter, more finished look, the same layout and colours.** Buttons, titles and labels are a weight lighter (no
+more extra-bold), and the keycaps are flat. The open page in the sidebar and in Settings is a fill with a coral icon,
+without the coral notch at its left; the running model on the Models page is a fainter wash, without its notch. The
+message box no longer glows coral when you type in it: its edge lightens. The ideas of a new chat have grey icons that
+turn coral on hover, and New chat and Settings show their shortcuts on hover only (Search keeps Ctrl K). Your message
+is a plain rounded bubble. The answer being written ends in a thin blinking caret instead of a pulsing block, and
+Turbo's flame no longer flickers or glows. Menus, dialogs, toasts and switches open on a smoother curve, and rows and
+buttons fade their hover in.
+
+**The Models page opens one model at a time.** A click on a model's line opens it (its quants, and for the running one
+its live figures) and closes the one open before; a click on it again closes it. The page opens on the running model.
+Every model, not only the running one, has its actions when open (Engine settings, Details, Storage, Delete; Monitor and
+Unload for the running one). A model closed while one of its quants downloads shows the download's percentage on its
+line.
 
 **The thinking box keeps one height while the model thinks.** It grew and shrank with every step (from one line to
 seven and back), and the chat jumped up and down with it. Now it is as tall all along, and the reasoning scrolls

@@ -29,10 +29,13 @@
 .mdl-row { position: relative; border-top: 1px solid var(--st-hair); }
 .mdl-head + .mdl-row { border-top: 0; }
 .mdl-row__line { min-height: 68px; padding-top: 10px; padding-bottom: 10px; font-size: var(--st-fs-md); font-weight: 600; color: var(--st-ink); }
-.mdl-row__main { display: flex; align-items: center; gap: 14px; min-width: 0; }
+/* (the name: the button that opens the model; the whole line answers a click too) */
+.mdl-row__main { display: flex; align-items: center; gap: 14px; min-width: 0; padding: 0; border: 0; border-radius: var(--mt-r-ctl, 8px);
+                 background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.mdl-row__main:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 4px; }
 .mdl-row__main .model-logo { flex: none; border-radius: var(--mt-r-ctl, 8px); background: var(--st-surface-2); }
 .mdl-row__name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.mdl-row__name b { font-size: var(--st-fs-base); font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mdl-row__name b { font-size: var(--st-fs-base); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mdl-row__name code, .mdl-row__name > span { font-size: var(--st-fs-xs); font-weight: 500; color: var(--st-ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mdl-c { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .mdl-c .mn__u { font-size: var(--st-fs-xs); }
@@ -42,9 +45,19 @@
 .mdl-switch { flex: none; }
 .mdl-more { flex: none; width: 32px; height: 32px; margin-right: -6px; color: var(--st-ink-muted); }
 .mdl-row__warn { margin: -4px 20px 12px 74px; }
-/* the running model: an accent wash and a notch at its left edge (no outline), its row opened */
-.mdl-row.is-running { background: color-mix(in srgb, var(--st-accent) 6%, transparent); box-shadow: inset 3px 0 0 var(--st-accent); }
-.mdl-row.is-loading { box-shadow: inset 3px 0 0 var(--st-info); }
+/* the running model: a faint accent wash (no outline, no notch: its Running badge says it) */
+.mdl-row.is-running { background: color-mix(in srgb, var(--st-accent) 3.5%, transparent); }
+.mdl-row.is-loading { background: color-mix(in srgb, var(--st-info) 4%, transparent); }
+/* one model open at a time: its line a control (a quiet hover while closed, a chevron at its end), its body sliding open */
+.mdl-model > .mdl-row__line { cursor: pointer; transition: background 140ms var(--st-ease), padding 240ms var(--mt-ease-out, var(--st-ease)); }
+.mdl-model:not(.is-open) > .mdl-row__line:hover { background: var(--mt-quiet-hover); }
+.mdl-chev { flex: none; margin-left: 2px; color: var(--st-ink-muted); transition: transform 240ms var(--mt-ease-out, var(--st-ease)), color 140ms; }
+.mdl-row__line:hover .mdl-chev { color: var(--st-ink); }
+.mdl-body { display: grid; grid-template-rows: 0fr; opacity: 0;
+            transition: grid-template-rows 280ms var(--mt-ease-out, var(--st-ease)), opacity 200ms var(--st-ease); }
+.mdl-body.is-open { grid-template-rows: 1fr; opacity: 1; }
+.mdl-body__in { min-height: 0; overflow: hidden; }
+/* opened: its live figures (the running one), then its actions and its config's name */
 .mdl-open { display: flex; flex-direction: column; gap: 12px; padding: 0 20px 14px 74px; }
 .mdl-live { display: flex; flex-wrap: wrap; gap: 8px 36px; }
 .mdl-live > span { display: flex; flex-direction: column; gap: 2px; }
@@ -87,7 +100,7 @@
 .mdl-qs__more:hover { color: var(--st-ink); }
 .mdl-qs__more .st-icon { transition: transform var(--st-dur); }
 .mdl-qs__more .st-icon.is-open { transform: rotate(90deg); }
-.mdl-model > .mdl-row__line { padding-bottom: 6px; }
+.mdl-model.is-open > .mdl-row__line { padding-bottom: 6px; }
 /* a download: its row in the same columns, the progress across the middle ones */
 .mdl-row__ic { display: grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: var(--mt-r-ctl, 8px); background: var(--st-surface-2); color: var(--st-ink-muted); }
 .mdl-prog { grid-column: span 4; display: flex; flex-direction: column; gap: 6px; min-width: 0; }

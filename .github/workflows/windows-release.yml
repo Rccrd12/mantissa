@@ -146,7 +146,8 @@ jobs:
           path: |
             build/mantissa.exe
             build/mantissa-ik2.exe
-          key: app-engines-${{ env.CUDA_VERSION }}-${{ env.APP_ARCHS }}-${{ env.LLAMA_CPP_COMMIT }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'include/**', 'third_party/ggml/**') }}
+            build/mantissa-gemma4.exe
+          key: app-engines-gemma4-${{ env.CUDA_VERSION }}-${{ env.APP_ARCHS }}-${{ env.LLAMA_CPP_COMMIT }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**', 'include/**', 'third_party/ggml/**') }}
       - uses: actions/checkout@v4
         if: steps.cache.outputs.cache-hit != 'true'
         with:
@@ -179,14 +180,14 @@ jobs:
             "-DCMAKE_CUDA_COMPILER=$nvcc" "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_ARCHITECTURES=$env:APP_ARCHS" `
             -DSTRATA_NATIVE_EXPERTS=ON "-DSTRATA_GGML_DIR=$PWD\third_party\llama.cpp" -DSTRATA_BUILD_TESTS=OFF
       # (mantissa-ik2: Inkling 2 Mini's engine, the same portable build - its kernels for the archs from sm_80 on,
-      #  CMakeLists.txt picks them out of APP_ARCHS)
-      - name: Build mantissa.exe and mantissa-ik2.exe
+      #  CMakeLists.txt picks them out of APP_ARCHS; mantissa-gemma4: Gemma 4 26B-A4B's, for all of APP_ARCHS)
+      - name: Build mantissa.exe, mantissa-ik2.exe and mantissa-gemma4.exe
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           $cuda = "$env:RUNNER_TEMP\cuda"
           $env:CUDA_PATH = $cuda
           $env:PATH = "$cuda\bin;$cuda\bin\x64;$env:PATH"
-          cmake --build build -j 4 --target mantissa mantissa-ik2
+          cmake --build build -j 4 --target mantissa mantissa-ik2 mantissa-gemma4
           if ($LASTEXITCODE -ne 0) { throw "the build failed" }
       - uses: actions/upload-artifact@v4
         with:
@@ -194,6 +195,7 @@ jobs:
           path: |
             build/mantissa.exe
             build/mantissa-ik2.exe
+            build/mantissa-gemma4.exe
           retention-days: 3
 
   # the image encoder: llama.cpp's mtmd with ggml-cuda (tools/vision), as mantissa.py compiles it, for the same GPUs
@@ -305,6 +307,7 @@ jobs:
         run: |
           python packaging/windows/package_app.py --app packaging/windows/app/target/release/Mantissa.exe `
             --engine compiled/app-engine/mantissa.exe --ik2 compiled/app-engine/mantissa-ik2.exe `
+            --gemma4 compiled/app-engine/mantissa-gemma4.exe `
             --vision compiled/app-vision/mantissa-vision.exe --cuda "$env:RUNNER_TEMP\cuda" --llama third_party/llama.cpp `
             --archs "$env:APP_ARCH_LIST" --ptx "$env:APP_PTX" --version "${{ steps.name.outputs.version }}" --out dist
           if ($LASTEXITCODE -ne 0) { throw "package_app.py failed" }
@@ -316,6 +319,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "mantissa.exe did not start (exit $($LASTEXITCODE): a missing DLL?) $out" }
           $out = & "$d\build\mantissa-ik2.exe" --help 2>&1 | Out-String
           if ($out -notmatch "unknown argument") { throw "mantissa-ik2.exe did not start (a missing DLL?) $out" }
+          $out = & "$d\build\mantissa-gemma4.exe" --help 2>&1 | Out-String
+          if ($out -notmatch "mantissa-gemma4 --model") { throw "mantissa-gemma4.exe did not start (a missing DLL?) $out" }
           $out = & "$d\build-vision\bin\mantissa-vision.exe" 2>&1 | Out-String
           if ($out -notmatch "usage: mantissa-vision") { throw "mantissa-vision.exe did not start (exit $($LASTEXITCODE): a missing DLL?) $out" }
           & "$d\python\python.exe" "$d\mantissa.py" --help | Out-Null
