@@ -518,6 +518,8 @@ struct Engine {
     // instead of this engine's own kernels - the same cache, the same numbers to rounding: the A/B that checks the
     // block on a real model
     bool attn_blocks = false;
+    // --arch-untested: an architecture not in load()'s checked list, composed from its ModelSpec all the same
+    bool any_arch = false;
     void* blk_scratch = nullptr;
     // pictures (--serve --vision): a pass's rows that come from the vision encoder (unscaled, in place of the token's
     // embedding; nullptr: the token's), and the image's positions in the pass (its tokens attend both ways on the
@@ -688,8 +690,16 @@ struct Engine {
     void load(const std::string& path, double cache_gb) {
         g = std::make_unique<Gguf>(path);
         const strata::MetaValue* arch = g->get("general.architecture");
-        if (!arch || (arch->s != "gemma4" && arch->s != "qwen3moe" && arch->s != "deepseek2"))
-            die("architecture " + (arch ? arch->s : std::string("?")) + ": this engine runs gemma4, qwen3moe and deepseek2");
+        // The engine composes each layer from its ModelSpec (src/core/model_spec.cpp): GQA, sliding GQA or MLA attention
+        // (src/blocks), a dense, routed or routed + shared-expert feed-forward, a softmax or sigmoid router; Gemma 4 has
+        // its own path besides (its norms, its dense MLP beside the experts, GELU).  The architectures below are the
+        // ones checked against llama.cpp (gpu-job's moe part: the same tokens); another whose layers are all of these
+        // kinds is tried with --arch-untested, and the layer checks below still stop it at a block it does not take.
+        static const char* const kChecked[] = {"gemma4", "qwen3moe", "deepseek2"};
+        const std::string an = arch ? arch->s : std::string("?");
+        if (std::find(std::begin(kChecked), std::end(kChecked), an) == std::end(kChecked) && !any_arch)
+            die("architecture " + an + ": not checked in this engine yet (it runs gemma4, qwen3moe and deepseek2; "
+                "--arch-untested tries it when its layers are of the kinds the engine composes - tools/gguf_inspect.py)");
         const std::string A = arch->s + ".";
         c.gemma = arch->s == "gemma4";
         // the layers as ModelSpec reads them (src/core/model_spec.cpp: the description the engines share), checked
@@ -1751,7 +1761,7 @@ static std::vector<int> parse_ids(const std::string& s0) {
 int main(int argc, char** argv) {
     std::string model, tokens, dump, trace;
     int gen = 0, max_ctx = 4096, chunk = 256, cpu_threads = -1, cpu_max_t = 4, admit_n = 2;
-    bool overlap = true, attn_blocks = false;
+    bool overlap = true, attn_blocks = false, any_arch = false;
     std::string policy = "lfu";
     double lfu_decay = 0.98;
     int prefetch_n = 0;
@@ -1791,6 +1801,7 @@ int main(int argc, char** argv) {
         else if (a == "--policy") { policy = next(); if (policy != "lru" && policy != "lfu") die("--policy lru|lfu"); }
         else if (a == "--eos") eos = parse_ids(next());
         else if (a == "--mtp") mtp = next();
+        else if (a == "--arch-untested") any_arch = true;
         else if (a == "--mtp-k") mtp_k = std::max(1, std::min(16, std::atoi(next().c_str())));
         else if (a == "--mtp-min-p") mtp_min_p = (float) std::atof(next().c_str());
         else if (a == "--mtp-h") { const std::string v = next(); if (v != "pre" && v != "post") die("--mtp-h pre|post"); mtp_h_post = v == "post"; }
@@ -1798,7 +1809,7 @@ int main(int argc, char** argv) {
         else if (a == "--help" || a == "-h") {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
                       "                [--cache-gb G] [--max-context N] [--chunk 256] [--eos a,b] [--profile]\n"
-                      "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]\n"
+                      "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2] [--arch-untested]\n"
                       "                [--mtp ASSISTANT.gguf [--mtp-k 2] [--mtp-min-p 0.6]]\n"
                       "                [--attn-blocks 1 (the attention through the shared GQA block, src/blocks)]\n"
                       "                [--vision (--serve takes pictures: GENI requests, embeddings from mantissa-vision)]");
@@ -1823,6 +1834,7 @@ int main(int argc, char** argv) {
     e.m_next_post = mtp_next_post;
     e.m_h_post = mtp_h_post;
     e.m_min_p = mtp_min_p;
+    e.any_arch = any_arch;
     e.load(model, cache_gb);
     if (!mtp.empty()) e.load_mtp(mtp);
     if (eos.empty()) {

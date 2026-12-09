@@ -838,6 +838,49 @@ if want qwen; then
   say '```'
 fi
 
+# gemmaab (only when named): this branch's mantissa-gemma4 against another ref's (LIST: the ref, default
+# claude/gemma4-vision) on Gemma 4 UD-Q4_K_XL, alternated A B A B: greedy without the drafter (the tokens must be the
+# same) and with it, the decode speed of each
+if [[ ",$PARTS," == *",gemmaab,"* ]] && [ -n "$ENG" ]; then
+  say ""
+  say "### mantissa-gemma4 A/B"
+  say ""
+  say '```'
+  BREF=$(echo "${LIST:-claude/gemma4-vision}" | awk '{print $1}')
+  case $BREF in *[!A-Za-z0-9/._-]*) say "base ref $BREF: not a ref name"; BREF= ;; esac
+  BD=$HOME/g4-ab-base; BB=$HOME/g4-ab-build; mkdir -p "$BB"
+  [ -d "$BD/.git" ] || git clone -q "$(git -C "$REPO_DIR" remote get-url origin)" "$BD"
+  if [ -n "$BREF" ] && git -C "$BD" fetch -q origin "$BREF" && git -C "$BD" checkout -q --force FETCH_HEAD &&
+     ( cd "$BD" &&
+       nvcc $NF --use_fast_math -c src/kernels/cuda/native_mmvq.cu -o "$BB/mmvq.o" &&
+       nvcc $NF -c src/kernels/cuda/iq_kernels.cu -o "$BB/iq.o" &&
+       nvcc $NF -c src/kernels/cuda/pdl.cu -o "$BB/pdl.o" &&
+       g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude -c src/gemma4/gemma4_cpu.cpp -o "$BB/g4cpu.o" &&
+       g++ -O3 -std=c++17 -Iinclude -c src/core/model_spec.cpp -o "$BB/spec.o" &&
+       nvcc $NF --use_fast_math -c src/blocks/attn_blocks.cu -o "$BB/blocks.o" &&
+       nvcc $NF src/gemma4/gemma4_main.cu "$BB/g4cpu.o" "$BB/spec.o" "$BB/blocks.o" "$BB/mmvq.o" "$BB/iq.o" "$BB/pdl.o" \
+            -o "$BB/mantissa-gemma4" -lpthread ) > "$OUT/gemmaab-build.log" 2>&1; then
+    say "A: $BREF $(git -C "$BD" rev-parse --short HEAD)   B: this branch $(git -C "$REPO_DIR" rev-parse --short HEAD)"
+    M=mtp-gemma-4-26B-A4B-it.gguf
+    [ -f "$G/$M.ok" ] || { curl -sS -L --fail -C - -o "$G/$M" "https://huggingface.co/$HF/resolve/main/$M" && touch "$G/$M.ok"; }
+    P=$OUT/ab-prompt.ids; head -1 "$G/ref-cpu.tokens" > "$P"
+    for mode in greedy mtp; do
+      extra=(); [ "$mode" = mtp ] && extra=(--mtp "$G/$M")
+      for side in A B A B; do
+        E=$ENG; [ "$side" = A ] && E=$BB/mantissa-gemma4
+        timeout 900 "$E" --model "$G/$F" --tokens "@$P" --gen 128 --max-context 1024 "${extra[@]}" > "$OUT/ab-$mode-$side.txt" 2>&1
+        say "$mode $side: exit $? $(grep -E '^prompt' "$OUT/ab-$mode-$side.txt" | sed 's/.*generated in/generated in/' | cut -c1-60)"
+        grep -E '^generated' "$OUT/ab-$mode-$side.txt" > "$OUT/ab-$mode-$side.tok"
+      done
+      if cmp -s "$OUT/ab-$mode-A.tok" "$OUT/ab-$mode-B.tok"; then say "$mode: A and B the same tokens"; else
+        say "$mode: A and B DIFFER"; cut -c1-300 "$OUT/ab-$mode-A.tok" "$OUT/ab-$mode-B.tok" >> "$S"; fi
+    done
+  else
+    say "the base engine ($BREF) did not build"; tail -15 "$OUT/gemmaab-build.log" >> "$S"
+  fi
+  say '```'
+fi
+
 # 7. ref/gemma4.py on the real model over the same tokens: every layer against the engine's, and both sets of logits
 #    against llama.cpp's (which of the three is off)
 if want ref3 && [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then
