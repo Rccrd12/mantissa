@@ -889,11 +889,20 @@ bool launch_gu_half(int ty, dim3 grid, cudaStream_t s, const unsigned long long*
 #undef MANTISSA_GU_HALF
 }
 
+// ggml_gelu's tanh form, as mantissa-gemma4's experts take it: 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))
+__device__ __forceinline__ float gelu_tanh_f(float x) {
+    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+}
+
 __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
-                                      float limit, long long n) {
+                                      float limit, long long n, int gelu) {
     STRATA_PDL_ENTRY();
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
+    if (gelu) {   // (Gemma 4's experts: gelu(gate) * up, no limit)
+        h[i] = gelu_tanh_f(gate[i]) * up[i];
+        return;
+    }
     // limit = +inf is the plain unclamped path (qwen4exp, __expf); a finite limit is a clamped
     // swiglu, which needs the precise expf - its parity tolerance is tighter than the
     // intrinsic's argument-scaled error at the |g| ~ 30 the model's gates reach
@@ -1043,12 +1052,14 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __
 // cap_entries the launch covers): the same h, in a register instead of a round trip, so the same q8_1 bits.
 __global__ void swiglu_q8_1_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                                            block_q8_1* __restrict__ y, float limit, const int32_t* __restrict__ grp_start,
-                                           const int32_t* __restrict__ n_groups, int n_ff, long long cap) {
+                                           const int32_t* __restrict__ n_groups, int n_ff, long long cap, int gelu) {
     STRATA_PDL_ENTRY();
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= cap || i >= (long long) grp_start[*n_groups] * n_ff) return;   // (n_ff % 32 == 0: whole warps leave)
     float xi;
-    if (limit == INFINITY) {
+    if (gelu) {
+        xi = gelu_tanh_f(gate[i]) * up[i];
+    } else if (limit == INFINITY) {
         const float g = gate[i];
         xi = (g / (1.0f + __expf(-g))) * up[i];
     } else {
@@ -1749,7 +1760,7 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           float swiglu_limit) {
+                           float swiglu_limit, bool gelu) {
     // a type with no kernel below (the two switches' cases) is refused before any launch and reported by
     // the caller; it stopped the process (std::exit) when the K-quants were missing
     // (Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q8_0 / MXFP4: the plain formats of unsloth's larger quants, since 2026-12-09)
@@ -1814,9 +1825,9 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const long long nh = (long long) cap_entries * L.n_ff;
     if (expert_fuse() && L.n_ff % 32 == 0) {
         strata::kernels::pdl::launch(swiglu_q8_1_entries_kernel, (unsigned) ((nh + 255) / 256), 256, 0, s, gate, up, hq,
-                                     swiglu_limit, grp_start, n_groups, (int) L.n_ff, nh);
+                                     swiglu_limit, grp_start, n_groups, (int) L.n_ff, nh, gelu ? 1 : 0);
     } else {
-        strata::kernels::pdl::launch(swiglu_entries_kernel, (unsigned) ((nh + 255) / 256), 256, 0, s, gate, up, h, swiglu_limit, nh);
+        strata::kernels::pdl::launch(swiglu_entries_kernel, (unsigned) ((nh + 255) / 256), 256, 0, s, gate, up, h, swiglu_limit, nh, gelu ? 1 : 0);
         strata::kernels::pdl::launch(quantize_q8_1_kernel, (unsigned) ((nh + 255) / 256), 256, 0, s, h, hq, nh);
     }
     const int h16 = down_h16(L) ? 1 : 0;

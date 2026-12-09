@@ -22,6 +22,7 @@
 #include "strata/blocks/attn_blocks.hpp"
 #include "strata/core/model_spec.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -54,6 +55,12 @@
 #include <mutex>
 #include <random>
 #include <vector>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#define G4_PAUSE() _mm_pause()
+#else
+#define G4_PAUSE() std::this_thread::yield()
+#endif
 
 namespace k = strata::kernels;
 
@@ -684,6 +691,155 @@ static bool dequant_row(int type, const uint8_t* p, int n, float* out) {
 static int block_elems(int type) {
     int e = 0, b = 0;
     return strata::block_geometry((uint32_t) type, e, b) ? e : 0;
+}
+
+// ---- the decode's experts with no stop on the host (Engine::dev_pass) ---------------------------------------------
+// A pass of up to cpu_max_t tokens picks its experts on the GPU (k_route_dev), computes the ones in the cache in one
+// grouped launch (native_expert_grouped) and hands the others to the CPU lane through mapped host memory: the bell
+// below, which a host thread (Engine::bell_serve) waits on while the GPU goes on.  k_moe_mix then waits for the
+// CPU's rows - only when the pass had any - and sums each token's experts.  No layer waits for the host, so the CPU
+// computes a layer's missing experts while the GPU runs the cached ones, and nothing is launched from the host
+// between a layer's router and its experts.  (Basalt's hand-off, jesdga95/basalt src/models/gemma4/experts.cpp, MIT.)
+struct Bell {
+    alignas(64) uint32_t ring;    // 1 once a layer's choices and inputs are out, for the host
+    uint32_t ticket, T, layer;
+    alignas(64) uint32_t done;    // the ticket, once the host's rows are in
+    uint32_t abort;               // non-zero: every wait gives up
+};
+constexpr int kRouteMaxE = 256;
+
+__device__ __forceinline__ uint32_t vload(const uint32_t* p) { return *(const volatile uint32_t*) p; }
+__device__ __forceinline__ void vstore(uint32_t* p, uint32_t v) { *(volatile uint32_t*) p = v; }
+
+// One block of 256 threads.  For each token: the top K of the router's NE logits (ties: the lower index, as the
+// host's stable order), softmax over them (over all with !norm_topk) times the expert's down scale and wsc.  Then
+// the pairs (token t, rank j) = p = t K + j: the ones whose expert is in the cache (tab != 0) grouped by expert in
+// expert order, each group's entries in pair order (ent_tok = t, ent_dst = p); toff[t] = whether token t has a pair
+// off the card; when any token has, the choices, the weights and the experts' inputs z go out to the host and the
+// bell rings.  log gets the choices (the cache learns from them after the pass).
+__global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl, int T, int NE, int K, int norm_topk,
+                                                   const float* __restrict__ dscale, float wsc,
+                                                   const unsigned long long* __restrict__ tab,
+                                                   const float* __restrict__ z, int E, int layer,
+                                                   int32_t* __restrict__ pid, float* __restrict__ pw,
+                                                   int32_t* __restrict__ toff, unsigned long long* __restrict__ gptr,
+                                                   int32_t* __restrict__ gst, int32_t* __restrict__ ng,
+                                                   int32_t* __restrict__ etok, int32_t* __restrict__ edst,
+                                                   int32_t* m_pid, float* m_pw, float* m_z, Bell* bell, uint32_t* seq,
+                                                   int32_t* __restrict__ log) {
+    __shared__ int cnt[kRouteMaxE], start[kRouteMaxE + 1];
+    __shared__ int any_off;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    for (int e = threadIdx.x; e < NE; e += blockDim.x) cnt[e] = 0;
+    if (threadIdx.x == 0) any_off = 0;
+    __syncthreads();
+    for (int t = warp; t < T; t += nw) {
+        const float* r = rl + (size_t) t * NE;
+        float top0 = 0.0f, sum = 0.0f, mine = 0.0f;
+        uint32_t taken = 0;   // (bit i: the lane's expert lane + 32 i, picked)
+        for (int j = 0; j < K; ++j) {
+            float bv = -INFINITY;
+            int bi = 0x7fffffff;
+            for (int i = 0, e = lane; e < NE; ++i, e += 32) {
+                const bool tk = (taken >> i) & 1u;
+                const float v = r[e];
+                if (!tk && (v > bv || (v == bv && e < bi))) { bv = v; bi = e; }
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
+            if (j == 0) top0 = bv;
+            const float pr = expf(bv - top0);
+            sum += pr;
+            if (lane == j) { mine = pr; pid[t * K + j] = bi; }
+            if (lane == 0) log[t * K + j] = bi;
+        }
+        if (!norm_topk) {
+            float all = 0.0f;
+            for (int e = lane; e < NE; e += 32) all += expf(r[e] - top0);
+            for (int o = 16; o > 0; o >>= 1) all += __shfl_xor_sync(0xffffffffu, all, o);
+            sum = all;
+        }
+        __syncwarp();
+        if (lane < K) {
+            const int e = pid[t * K + lane];
+            pw[t * K + lane] = mine / sum * dscale[e] * wsc;
+            if (tab[e]) atomicAdd(&cnt[e], 1);
+            else any_off = 1;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int n = 0, g = 0;
+        for (int e = 0; e < NE; ++e) {
+            start[e] = n;
+            if (cnt[e]) { gptr[g] = tab[e]; gst[g] = n; ++g; }
+            n += cnt[e];
+        }
+        gst[g] = n;
+        *ng = g;
+        for (int p = 0; p < T * K; ++p) {   // the entries, in pair order within a group
+            const int e = pid[p];
+            if (!tab[e]) continue;
+            const int at = start[e]++;
+            etok[at] = p / K;
+            edst[at] = p;
+        }
+    }
+    for (int t = threadIdx.x; t < T; t += blockDim.x) {
+        bool off = false;
+        for (int j = 0; j < K; ++j) off |= tab[pid[t * K + j]] == 0;
+        toff[t] = off ? 1 : 0;
+    }
+    __syncthreads();
+    if (!any_off) return;
+    __shared__ uint32_t ticket;
+    if (threadIdx.x == 0) {
+        ticket = *seq + 1;
+        if (!ticket) ticket = 1;
+        *seq = ticket;
+    }
+    for (int p = threadIdx.x; p < T * K; p += blockDim.x) { m_pid[p] = pid[p]; m_pw[p] = pw[p]; }
+    for (int i = threadIdx.x; i < T * E; i += blockDim.x) m_z[i] = z[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        bell->ticket = ticket;
+        bell->T = (uint32_t) T;
+        bell->layer = (uint32_t) layer;
+        __threadfence_system();
+        vstore(&bell->ring, 1u);
+        __threadfence_system();
+    }
+}
+
+// Block t: token t's experts, sum_j w * out of its pairs in the cache, plus the host's rows (their sum, already
+// weighted) once the bell says they are in - only for a token with a pair off the card.
+__global__ void __launch_bounds__(256) k_moe_mix(const int32_t* __restrict__ pid, const float* __restrict__ pw,
+                                                 const unsigned long long* __restrict__ tab, const float* __restrict__ eo,
+                                                 const int32_t* __restrict__ toff, const float* m_moe, Bell* bell,
+                                                 const uint32_t* seq, float* __restrict__ moe, int K, int E) {
+    const int t = blockIdx.x;
+    const bool off = toff[t] != 0;
+    if (off) {
+        if (threadIdx.x == 0) {
+            const uint32_t want = *seq;
+            while (vload(&bell->done) != want && vload(&bell->abort) == 0) __nanosleep(200);
+            __threadfence_system();
+        }
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < E; i += blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < K; ++j) {
+            const int p = t * K + j;
+            if (tab[pid[p]]) acc += pw[p] * eo[(size_t) p * E + i];
+        }
+        if (off) acc += *(const volatile float*) (m_moe + (size_t) t * E + i);
+        moe[(size_t) t * E + i] = acc;
+    }
 }
 
 struct Engine {
@@ -1369,11 +1525,13 @@ struct Engine {
         if (!cpu_types && cpu_threads > 0) std::fprintf(stderr, "gemma4: the CPU lane is off - the experts' types are GPU-only\n");
         if (cpu_threads > 0 && n_slots > 0 && all_pinned && cpu_types && g4cpu::available()) {
             pool = std::make_unique<g4cpu::Pool>(cpu_threads);
-            CK(cudaHostAlloc(&h_z, (size_t) cpu_max_t * c.n_embd * 4, 0));
-            CK(cudaHostAlloc(&h_moe, (size_t) cpu_max_t * c.n_embd * 4, 0));
+            // (mapped: dev_pass's kernels write the experts' inputs and read the CPU's rows in place)
+            CK(cudaHostAlloc(&h_z, (size_t) cpu_max_t * c.n_embd * 4, cudaHostAllocMapped));
+            CK(cudaHostAlloc(&h_moe, (size_t) cpu_max_t * c.n_embd * 4, cudaHostAllocMapped));
             CK(cudaMalloc(&d_moe_cpu, (size_t) cpu_max_t * c.n_embd * 4));
         }
         big_plan(hrows);
+        dev_init();
         std::fprintf(stderr, "gemma4: CPU lane %s\n", pool ? ("on, " + std::to_string(pool->size()) + " threads, passes of up to " +
                                                              std::to_string(cpu_max_t) + " tokens").c_str()
                                                        : "off");
@@ -1796,6 +1954,227 @@ struct Engine {
         cpu_experts += nj;
     }
 
+    // ---- dev_pass: a decode pass's experts with no stop on the host (the kernels above k_route_dev) -----------------
+    // MANTISSA_G4_DEV_ROUTE=0: the host picks them, as before (a stop on the host and a launch an expert, a layer).
+    // The cache learns between passes: the choices a pass logged are counted (--policy), and up to admit_per_layer of
+    // each layer's experts it computed on the CPU are copied into the cache on the copy stream; a slot whose copy has
+    // not landed is left out of the next pass's table (its expert computed on the CPU once more), so no pass waits
+    // for a copy.
+    bool dev_route = true;
+    bool dev_ok = false;
+    long dev_passes = 0;
+    Bell *bell = nullptr, *bell_d = nullptr;
+    uint32_t* d_seq = nullptr;
+    unsigned long long *d_tab = nullptr, *h_tab = nullptr, *d_gptr = nullptr;
+    std::vector<unsigned long long> tab_now, tab_dev;   // the table of this pass; what the device holds
+    float *d_dscale = nullptr, *d_pw = nullptr, *d_eo = nullptr, *m_pw = nullptr, *m_pw_d = nullptr, *h_z_d = nullptr,
+          *h_moe_d = nullptr;
+    int32_t *d_pid = nullptr, *d_toff = nullptr, *d_gst = nullptr, *d_ng = nullptr, *d_etok = nullptr, *d_edst = nullptr,
+            *d_log = nullptr, *h_log = nullptr, *m_pid = nullptr, *m_pid_d = nullptr;
+    void *d_xscr = nullptr, *d_zq = nullptr;
+    int dev_cap = 0, log_T = 0;
+    std::vector<strata::kernels::NativeExpertLayout> nel;
+    std::thread bell_thr;
+    std::atomic<bool> bell_stop{false}, bell_nap{false};
+    std::atomic<uint32_t> bell_wakes{0};
+    std::mutex bell_mu;
+    std::condition_variable bell_cv;
+
+    static bool grouped_type(int t) {   // (native_expert_grouped's kernels)
+        return (t >= 10 && t <= 14) || (t >= 16 && t <= 23) || t == 29 || t == 42 || t == 2 || t == 3 || t == 6 ||
+               t == 7 || t == 8 || t == 39 || t == 30;
+    }
+    void dev_init() {
+        if (const char* v = std::getenv("MANTISSA_G4_DEV_ROUTE")) dev_route = std::atoi(v) != 0;
+        if (!dev_route || !pool || n_slots == 0 || c.sigmoid || c.n_expert > kRouteMaxE || c.n_used > 32) return;
+        const int E = c.n_embd;
+        int ffe_max = 0;
+        nel.assign(c.n_layers, {});
+        for (int li = 0; li < c.n_layers; ++li) {
+            const Layer& l = L[li];
+            if (l.dense) continue;
+            if (!grouped_type(l.gu_type) || !grouped_type(l.dn_type)) return;
+            const size_t gu_rb = strata::ggml_row_bytes(l.gu_type, E);
+            const int ffe = (int) (l.gu_bytes / gu_rb / 2);
+            if (E % 256 || ffe % 32) return;
+            strata::kernels::NativeExpertLayout& n = nel[li];
+            n.gu_type = n.u_type = l.gu_type;
+            n.d_type = l.dn_type;
+            n.n_embd = E;
+            n.n_ff = ffe;
+            n.gu_row = n.u_row = gu_rb;
+            n.d_row = strata::ggml_row_bytes(l.dn_type, ffe);
+            n.up_off = (size_t) ffe * gu_rb;
+            n.down_off = l.dn_off;
+            n.bytes = l.dn_off + l.dn_bytes;
+            ffe_max = std::max(ffe_max, ffe);
+        }
+        const int K = c.n_used, NL = c.n_layers, NE = c.n_expert;
+        dev_cap = cpu_max_t * K;
+        CK(cudaHostAlloc(&bell, sizeof(Bell), cudaHostAllocMapped));
+        std::memset(bell, 0, sizeof(Bell));
+        CK(cudaHostGetDevicePointer((void**) &bell_d, bell, 0));
+        CK(cudaHostAlloc(&m_pid, (size_t) dev_cap * 4, cudaHostAllocMapped));
+        CK(cudaHostGetDevicePointer((void**) &m_pid_d, m_pid, 0));
+        CK(cudaHostAlloc(&m_pw, (size_t) dev_cap * 4, cudaHostAllocMapped));
+        CK(cudaHostGetDevicePointer((void**) &m_pw_d, m_pw, 0));
+        CK(cudaHostGetDevicePointer((void**) &h_z_d, h_z, 0));
+        CK(cudaHostGetDevicePointer((void**) &h_moe_d, h_moe, 0));
+        CK(cudaMalloc(&d_seq, 4));
+        CK(cudaMemset(d_seq, 0, 4));
+        CK(cudaMalloc(&d_tab, (size_t) NL * NE * 8));
+        CK(cudaMemset(d_tab, 0, (size_t) NL * NE * 8));
+        CK(cudaHostAlloc(&h_tab, (size_t) NL * NE * 8, 0));
+        tab_now.assign((size_t) NL * NE, 0);
+        tab_dev.assign((size_t) NL * NE, 0);
+        std::vector<float> ds((size_t) NL * NE, 1.0f);
+        for (int li = 0; li < NL; ++li)
+            if (!L[li].dense && (int) L[li].down_scale.size() == NE)
+                std::copy(L[li].down_scale.begin(), L[li].down_scale.end(), ds.begin() + (size_t) li * NE);
+        CK(cudaMalloc(&d_dscale, ds.size() * 4));
+        CK(cudaMemcpy(d_dscale, ds.data(), ds.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&d_pid, (size_t) dev_cap * 4));
+        CK(cudaMalloc(&d_pw, (size_t) dev_cap * 4));
+        CK(cudaMalloc(&d_toff, (size_t) cpu_max_t * 4));
+        CK(cudaMalloc(&d_gptr, (size_t) dev_cap * 8));
+        CK(cudaMalloc(&d_gst, (size_t) (dev_cap + 1) * 4));
+        CK(cudaMalloc(&d_ng, 4));
+        CK(cudaMalloc(&d_etok, (size_t) dev_cap * 4));
+        CK(cudaMalloc(&d_edst, (size_t) dev_cap * 4));
+        CK(cudaMalloc(&d_log, (size_t) NL * dev_cap * 4));
+        CK(cudaHostAlloc(&h_log, (size_t) NL * dev_cap * 4, 0));
+        CK(cudaMalloc(&d_eo, (size_t) dev_cap * E * 4));
+        CK(cudaMalloc(&d_xscr, strata::kernels::native_expert_scratch_bytes(dev_cap, ffe_max)));
+        CK(cudaMalloc(&d_zq, k::native_q8_1_bytes(E, cpu_max_t)));
+        bell_thr = std::thread([this] { bell_serve(); });
+        dev_ok = true;
+        std::fprintf(stderr, "gemma4: a decode pass's experts picked on the GPU, the ones not cached computed by the CPU "
+                             "while it runs\n");
+    }
+    void dev_stop() {
+        if (!bell_thr.joinable()) return;
+        { std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release); }
+        bell_stop.store(true);
+        {
+            std::lock_guard<std::mutex> lk(bell_mu);
+            bell_cv.notify_all();
+        }
+        bell_thr.join();
+    }
+    ~Engine() { dev_stop(); }
+    void bell_wake() {
+        bell_wakes.fetch_add(1);
+        if (bell_nap.load()) {
+            std::lock_guard<std::mutex> lk(bell_mu);
+            bell_cv.notify_one();
+        }
+    }
+    // The host's side of the bell: a layer's pairs off the card on the CPU lane, their weighted sum into h_moe.  It
+    // spins while passes come (20 ms after the last), then naps a millisecond at a time.
+    void bell_serve() {
+        using clk = std::chrono::steady_clock;
+        std::atomic_ref<uint32_t> ring(bell->ring), done(bell->done);
+        auto busy = clk::now();
+        uint32_t seen = bell_wakes.load();
+        std::vector<CpuJob> jobs;
+        for (unsigned spins = 0;;) {
+            if (ring.load(std::memory_order_acquire)) {
+                ring.store(0, std::memory_order_relaxed);
+                const int li = (int) bell->layer, T = (int) bell->T, K = c.n_used;
+                const uint32_t ticket = bell->ticket;
+                jobs.clear();
+                const unsigned long long* tb = tab_now.data() + (size_t) li * c.n_expert;
+                for (int p = 0; p < T * K; ++p)
+                    if (!tb[m_pid[p]]) jobs.push_back({m_pid[p], p / K, m_pw[p]});
+                cpu_experts_run(li, jobs, T);
+                done.store(ticket, std::memory_order_release);
+                busy = clk::now();
+                continue;
+            }
+            if (bell_stop.load(std::memory_order_relaxed)) return;
+            G4_PAUSE();
+            if ((++spins & 63u) != 0) continue;
+            const auto now = clk::now();
+            if (const uint32_t wk = bell_wakes.load(); wk != seen) { seen = wk; busy = now; }
+            if (now - busy < std::chrono::milliseconds(20)) continue;
+            std::unique_lock<std::mutex> lk(bell_mu);
+            bell_nap.store(true);
+            bell_cv.wait_for(lk, std::chrono::milliseconds(1), [&] {
+                return bell_wakes.load() != seen || bell_stop.load() || ring.load(std::memory_order_acquire) != 0;
+            });
+            bell_nap.store(false);
+        }
+    }
+    // Before a pass (the stream idle): the last dev pass's choices counted and its CPU experts admitted, then this
+    // pass's table - the slots whose copies have landed - to the device when it changed.
+    void dev_learn() {
+        if (log_T > 0) {
+            const int K = c.n_used, n = log_T * K;
+            bool rec = true;
+            for (int li = 0; li < c.n_layers; ++li) {
+                if (L[li].dense) continue;
+                ++epoch;
+                const int32_t* ids = h_log + (size_t) li * dev_cap;
+                int uniq[kRouteMaxE];
+                int nu = 0;
+                for (int i = 0; i < n; ++i) {
+                    bool seen = false;
+                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == ids[i];
+                    if (!seen) uniq[nu++] = ids[i];
+                }
+                std::sort(uniq, uniq + nu);
+                if (lfu)
+                    for (int j = 0; j < nu; ++j) count_use(li * c.n_expert + uniq[j]);
+                int adm = 0;
+                for (int j = 0; j < nu; ++j) {
+                    const int key = li * c.n_expert + uniq[j];
+                    const bool was = tab_now[key] != 0;
+                    if (lookup(key) >= 0) { if (was) ++hits; continue; }
+                    if (adm >= admit_per_layer) continue;
+                    if (rec) { CK(cudaEventRecord(ev_now, s)); rec = false; }
+                    admit(li, uniq[j], ev_now);
+                    ++adm;
+                }
+            }
+            log_T = 0;
+        }
+        std::fill(tab_now.begin(), tab_now.end(), 0ull);
+        for (int sl = 0; sl < n_slots; ++sl) {
+            const int key = slot_key[sl];
+            if (key < 0) continue;
+            const auto it = where.find(key);
+            if (it == where.end() || it->second.first != sl) continue;
+            if (slot_pending[sl]) {
+                const cudaError_t q = cudaEventQuery(slot_ev[sl]);
+                if (q == cudaErrorNotReady) continue;
+                CK(q);
+                slot_pending[sl] = 0;
+            }
+            tab_now[key] = (unsigned long long) (cache + (size_t) sl * slot_bytes);
+        }
+        if (tab_now != tab_dev) {
+            std::memcpy(h_tab, tab_now.data(), tab_now.size() * 8);
+            CK(cudaMemcpyAsync(d_tab, h_tab, tab_now.size() * 8, cudaMemcpyHostToDevice, s));
+            tab_dev = tab_now;
+        }
+    }
+    // A layer's experts in a dev pass: from moe's input z (rt the router's logits in rl), the sum into moe.
+    void dev_experts(int li, int T, float* moe_out) {
+        const Layer& l = L[li];
+        const int E = c.n_embd, K = c.n_used, NE = c.n_expert;
+        const unsigned long long* tb = d_tab + (size_t) li * NE;
+        k_route_dev<<<1, 256, 0, s>>>(rl, T, NE, K, c.norm_topk ? 1 : 0, d_dscale + (size_t) li * NE, c.w_scale, tb, z,
+                                      E, li, d_pid, d_pw, d_toff, d_gptr, d_gst, d_ng, d_etok, d_edst, m_pid_d, m_pw_d,
+                                      h_z_d, bell_d, d_seq, d_log + (size_t) li * dev_cap);
+        mark(2);
+        k::native_quantize_q8_1(z, d_zq, E, T, s);
+        if (!strata::kernels::native_expert_grouped(nel[li], d_gptr, d_gst, d_ng, d_edst, d_etok, T * K, T * K, d_zq,
+                                                    d_xscr, d_eo, s, std::numeric_limits<float>::infinity(), !c.silu))
+            die("layer " + std::to_string(li) + ": no grouped kernel for its experts");
+        k_moe_mix<<<T, 256, 0, s>>>(d_pid, d_pw, tb, d_eo, d_toff, h_moe_d, bell_d, d_seq, moe_out, K, E);
+        (void) l;
+    }
+
     void dump_vec(std::vector<float>& to, const float* dev, int n) {
         const size_t o = to.size();
         to.resize(o + n);
@@ -1835,6 +2214,13 @@ struct Engine {
                     for (int i = 0; i < E; ++i) r[i] *= sc;
             }
             CK(cudaMemcpyAsync(h, h_embd, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
+        }
+        // (a decode pass: its experts picked on the GPU, the ones not cached on the CPU while it runs - dev_learn)
+        const bool dev_pass = dev_ok && T <= cpu_max_t && !big_pass && lane_on && !trace && prefetch == 0;
+        if (dev_ok) dev_learn();
+        if (dev_pass) {
+            bell_wake();
+            ++dev_passes;
         }
         std::vector<std::vector<std::pair<int, float>>> users(c.n_expert);   // an expert's tokens and their weights
         for (int li = 0; li < c.n_layers; ++li) {
@@ -1950,164 +2336,168 @@ struct Engine {
                 CK(cudaMemcpyAsync(h_rl + c.n_expert, rl + c.n_expert, (size_t) c.n_expert * 4, cudaMemcpyDeviceToHost, s));
             }
             if (c.gemma) rms(a, l.pre_ffw2, z, E, T);
-            const bool lane = pool && lane_on && n_slots > 0 && T <= cpu_max_t;
-            CK(cudaMemcpyAsync(h_rl, rl, (size_t) T * c.n_expert * 4, cudaMemcpyDeviceToHost, s));
-            if (lane) CK(cudaMemcpyAsync(h_z, z, (size_t) T * E * 4, cudaMemcpyDeviceToHost, s));
-            CK(cudaStreamSynchronize(s));
-            if (trace && li == 0) trace_buf.assign((size_t) c.n_layers * T * c.n_used, 0);
-            for (auto& u : users) u.clear();
-            std::vector<int> idx(c.n_expert);
-            for (int t = 0; t < T; ++t) {
-                const float* r = h_rl + (size_t) t * c.n_expert;
-                for (int e = 0; e < c.n_expert; ++e) idx[e] = e;
-                if (c.sigmoid) {   // DeepSeek V3 / GLM: sigmoid scores, picked with the bias, weighted without it
-                    std::vector<double> sg(c.n_expert), key(c.n_expert);
-                    for (int e = 0; e < c.n_expert; ++e) {
-                        sg[e] = 1.0 / (1.0 + std::exp(-(double) r[e]));
-                        key[e] = sg[e] + (l.exp_bias.empty() ? 0.0 : (double) l.exp_bias[e]);
+            if (dev_pass) {
+                dev_experts(li, T, moe);
+            } else {
+                const bool lane = pool && lane_on && n_slots > 0 && T <= cpu_max_t;
+                CK(cudaMemcpyAsync(h_rl, rl, (size_t) T * c.n_expert * 4, cudaMemcpyDeviceToHost, s));
+                if (lane) CK(cudaMemcpyAsync(h_z, z, (size_t) T * E * 4, cudaMemcpyDeviceToHost, s));
+                CK(cudaStreamSynchronize(s));
+                if (trace && li == 0) trace_buf.assign((size_t) c.n_layers * T * c.n_used, 0);
+                for (auto& u : users) u.clear();
+                std::vector<int> idx(c.n_expert);
+                for (int t = 0; t < T; ++t) {
+                    const float* r = h_rl + (size_t) t * c.n_expert;
+                    for (int e = 0; e < c.n_expert; ++e) idx[e] = e;
+                    if (c.sigmoid) {   // DeepSeek V3 / GLM: sigmoid scores, picked with the bias, weighted without it
+                        std::vector<double> sg(c.n_expert), key(c.n_expert);
+                        for (int e = 0; e < c.n_expert; ++e) {
+                            sg[e] = 1.0 / (1.0 + std::exp(-(double) r[e]));
+                            key[e] = sg[e] + (l.exp_bias.empty() ? 0.0 : (double) l.exp_bias[e]);
+                        }
+                        // (the top n_used as a stable sort would order them: ties by index)
+                        std::partial_sort(idx.begin(), idx.begin() + c.n_used, idx.end(),
+                                          [&](int i, int j) { return key[i] > key[j] || (key[i] == key[j] && i < j); });
+                        double sum = 0;
+                        for (int j = 0; j < c.n_used; ++j) sum += sg[idx[j]];
+                        if (!c.norm_topk || sum <= 0) sum = 1.0;
+                        for (int j = 0; j < c.n_used; ++j)
+                            users[idx[j]].push_back({t, (float) (sg[idx[j]] / sum * c.w_scale)});
+                        if (trace)
+                            for (int j = 0; j < c.n_used; ++j) trace_buf[((size_t) li * T + t) * c.n_used + j] = (uint8_t) idx[j];
+                        continue;
                     }
-                    // (the top n_used as a stable sort would order them: ties by index)
                     std::partial_sort(idx.begin(), idx.begin() + c.n_used, idx.end(),
-                                      [&](int i, int j) { return key[i] > key[j] || (key[i] == key[j] && i < j); });
-                    double sum = 0;
-                    for (int j = 0; j < c.n_used; ++j) sum += sg[idx[j]];
-                    if (!c.norm_topk || sum <= 0) sum = 1.0;
+                                      [&](int i, int j) { return r[i] > r[j] || (r[i] == r[j] && i < j); });
+                    // (softmax over all, renormalized over the picks: the full softmax's denominator cancels)
+                    double sum = 0, pr[64];
+                    for (int j = 0; j < c.n_used; ++j) sum += (pr[j] = std::exp((double) r[idx[j]] - (double) r[idx[0]]));
+                    if (!c.norm_topk) {   // (the full softmax's weights: its denominator over every expert)
+                        sum = 0;
+                        for (int e = 0; e < c.n_expert; ++e) sum += std::exp((double) r[e] - (double) r[idx[0]]);
+                    }
                     for (int j = 0; j < c.n_used; ++j)
-                        users[idx[j]].push_back({t, (float) (sg[idx[j]] / sum * c.w_scale)});
+                        users[idx[j]].push_back({t, (float) (pr[j] / sum * l.down_scale[idx[j]] * c.w_scale)});
                     if (trace)
                         for (int j = 0; j < c.n_used; ++j) trace_buf[((size_t) li * T + t) * c.n_used + j] = (uint8_t) idx[j];
-                    continue;
                 }
-                std::partial_sort(idx.begin(), idx.begin() + c.n_used, idx.end(),
-                                  [&](int i, int j) { return r[i] > r[j] || (r[i] == r[j] && i < j); });
-                // (softmax over all, renormalized over the picks: the full softmax's denominator cancels)
-                double sum = 0, pr[64];
-                for (int j = 0; j < c.n_used; ++j) sum += (pr[j] = std::exp((double) r[idx[j]] - (double) r[idx[0]]));
-                if (!c.norm_topk) {   // (the full softmax's weights: its denominator over every expert)
-                    sum = 0;
-                    for (int e = 0; e < c.n_expert; ++e) sum += std::exp((double) r[e] - (double) r[idx[0]]);
+                if (trace && li == c.n_layers - 1) {
+                    const int32_t hdr[2] = {pos0, T};
+                    std::fwrite(hdr, 4, 2, trace);
+                    std::fwrite(trace_buf.data(), 1, trace_buf.size(), trace);
+                    std::fflush(trace);
                 }
-                for (int j = 0; j < c.n_used; ++j)
-                    users[idx[j]].push_back({t, (float) (pr[j] / sum * l.down_scale[idx[j]] * c.w_scale)});
-                if (trace)
-                    for (int j = 0; j < c.n_used; ++j) trace_buf[((size_t) li * T + t) * c.n_used + j] = (uint8_t) idx[j];
-            }
-            if (trace && li == c.n_layers - 1) {
-                const int32_t hdr[2] = {pos0, T};
-                std::fwrite(hdr, 4, 2, trace);
-                std::fwrite(trace_buf.data(), 1, trace_buf.size(), trace);
-                std::fflush(trace);
-            }
-            // the experts' token lists, in expert order (ref/gemma4.py sums the experts in that order), to the device
-            std::vector<int> off(c.n_expert + 1, 0);
-            for (int e = 0, n = 0; e < c.n_expert; ++e) {
-                off[e] = n;
-                for (auto& [t, w] : users[e]) { h_rows[n] = t; h_wts[n] = w; ++n; }
-                off[e + 1] = n;
-            }
-            CK(cudaMemcpyAsync(d_rows, h_rows, (size_t) off[c.n_expert] * 4, cudaMemcpyHostToDevice, s));
-            CK(cudaMemcpyAsync(d_wts, h_wts, (size_t) off[c.n_expert] * 4, cudaMemcpyHostToDevice, s));
-            mark(2);
-            CK(cudaMemsetAsync(moe, 0, (size_t) T * E * 4, s));
-            std::vector<CpuJob> cpu_jobs;
-            std::vector<int> to_admit;
-            const int ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
-            // the order the GPU takes them in: with overlap, the cached ones first (touched now, so no copy below
-            // takes their slot), and the copies of the others queued at once on the copy stream behind them
-            std::vector<int> order;
-            ++epoch;
-            for (int k : pf_keys)
-                if (off[k % c.n_expert + 1] > off[k % c.n_expert]) ++pf_used;
-            pf_keys.clear();
-            if (lfu)
-                for (int e = 0; e < c.n_expert; ++e)
-                    if (off[e + 1] > off[e]) count_use(li * c.n_expert + e);
-            if (overlap && n_slots > 0) {
-                std::vector<int> miss;
-                for (int e = 0; e < c.n_expert; ++e) {
-                    if (off[e + 1] == off[e]) continue;
-                    if (lookup(li * c.n_expert + e) >= 0) order.push_back(e);
-                    else if (!lane) miss.push_back(e);
-                    else order.push_back(e);          // (the lane's: sorted out below)
+                // the experts' token lists, in expert order (ref/gemma4.py sums the experts in that order), to the device
+                std::vector<int> off(c.n_expert + 1, 0);
+                for (int e = 0, n = 0; e < c.n_expert; ++e) {
+                    off[e] = n;
+                    for (auto& [t, w] : users[e]) { h_rows[n] = t; h_wts[n] = w; ++n; }
+                    off[e + 1] = n;
                 }
-                if (!miss.empty()) {
-                    CK(cudaEventRecord(ev_now, s));
-                    for (int e : miss) {
-                        admit(li, e, ev_now);
-                        --admitted;                   // (a miss, not the lane's admission)
-                        ++misses;
-                        --hits;                       // (expert_ptrs counts it as a hit below)
-                    }
-                }
-                order.insert(order.end(), miss.begin(), miss.end());
-                if (big && big_prefetch && li + 1 < c.n_layers && !L[li + 1].dense) {
-                    // a big pass uses nearly every expert of a layer: the next layer's, all of them, copied behind
-                    // this layer's (this layer's are touched now, so none of these copies takes their slots)
-                    CK(cudaEventRecord(ev_now, s));
+                CK(cudaMemcpyAsync(d_rows, h_rows, (size_t) off[c.n_expert] * 4, cudaMemcpyHostToDevice, s));
+                CK(cudaMemcpyAsync(d_wts, h_wts, (size_t) off[c.n_expert] * 4, cudaMemcpyHostToDevice, s));
+                mark(2);
+                CK(cudaMemsetAsync(moe, 0, (size_t) T * E * 4, s));
+                std::vector<CpuJob> cpu_jobs;
+                std::vector<int> to_admit;
+                const int ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
+                // the order the GPU takes them in: with overlap, the cached ones first (touched now, so no copy below
+                // takes their slot), and the copies of the others queued at once on the copy stream behind them
+                std::vector<int> order;
+                ++epoch;
+                for (int k : pf_keys)
+                    if (off[k % c.n_expert + 1] > off[k % c.n_expert]) ++pf_used;
+                pf_keys.clear();
+                if (lfu)
+                    for (int e = 0; e < c.n_expert; ++e)
+                        if (off[e + 1] > off[e]) count_use(li * c.n_expert + e);
+                if (overlap && n_slots > 0) {
+                    std::vector<int> miss;
                     for (int e = 0; e < c.n_expert; ++e) {
-                        const int key = (li + 1) * c.n_expert + e;
-                        if (where.count(key)) { if (!touched.empty()) touched[key] = epoch; continue; }
-                        admit(li + 1, e, ev_now);
-                        --admitted;
-                        ++pf_copied;
+                        if (off[e + 1] == off[e]) continue;
+                        if (lookup(li * c.n_expert + e) >= 0) order.push_back(e);
+                        else if (!lane) miss.push_back(e);
+                        else order.push_back(e);          // (the lane's: sorted out below)
                     }
-                }
-                if (guess) {
-                    // the next layer's likeliest experts, behind this layer's copies
-                    const float* r = h_rl + c.n_expert;
-                    std::vector<int> ix(c.n_expert);
-                    for (int e = 0; e < c.n_expert; ++e) ix[e] = e;
-                    std::partial_sort(ix.begin(), ix.begin() + prefetch, ix.end(), [&](int i, int j) { return r[i] > r[j]; });
-                    bool rec = miss.empty();
-                    for (int j = 0; j < prefetch; ++j) {
-                        const int key = (li + 1) * c.n_expert + ix[j];
-                        if (where.count(key)) { if (!touched.empty()) touched[key] = epoch; continue; }
-                        if (rec) { CK(cudaEventRecord(ev_now, s)); rec = false; }
-                        admit(li + 1, ix[j], ev_now);
-                        --admitted;
-                        ++pf_copied;
-                        pf_keys.push_back(key);
+                    if (!miss.empty()) {
+                        CK(cudaEventRecord(ev_now, s));
+                        for (int e : miss) {
+                            admit(li, e, ev_now);
+                            --admitted;                   // (a miss, not the lane's admission)
+                            ++misses;
+                            --hits;                       // (expert_ptrs counts it as a hit below)
+                        }
                     }
-                }
-            } else {
-                for (int e = 0; e < c.n_expert; ++e) order.push_back(e);
-            }
-            for (int e : order) {
-                const int n = off[e + 1] - off[e];
-                if (n == 0) continue;
-                if (lane && !cached(li, e)) {   // the CPU's
-                    for (auto& [t, w] : users[e]) cpu_jobs.push_back({e, t, w});
-                    if ((int) to_admit.size() < admit_per_layer) to_admit.push_back(e);
-                    continue;
-                }
-                const uint8_t *gp, *dp;
-                expert_ptrs(li, e, gp, dp);
-                const float* zin = z;
-                if (T > 1) {
-                    k_gather<<<dim3(nblk(E), n), TB, 0, s>>>(z, d_rows + off[e], zg, E);
-                    zin = zg;
-                }
-                if (mm_experts) {
-                    mv_raw(gp, l.gu_type, E, 2 * ffe, zin, gu, n);
-                    k_gelu_mul_fused<<<dim3(nblk(ffe), n), TB, 0, s>>>(gu, act, ffe, c.silu ? 1 : 0);
-                    mv_raw(dp, l.dn_type, ffe, E, act, eo, n);
+                    order.insert(order.end(), miss.begin(), miss.end());
+                    if (big && big_prefetch && li + 1 < c.n_layers && !L[li + 1].dense) {
+                        // a big pass uses nearly every expert of a layer: the next layer's, all of them, copied behind
+                        // this layer's (this layer's are touched now, so none of these copies takes their slots)
+                        CK(cudaEventRecord(ev_now, s));
+                        for (int e = 0; e < c.n_expert; ++e) {
+                            const int key = (li + 1) * c.n_expert + e;
+                            if (where.count(key)) { if (!touched.empty()) touched[key] = epoch; continue; }
+                            admit(li + 1, e, ev_now);
+                            --admitted;
+                            ++pf_copied;
+                        }
+                    }
+                    if (guess) {
+                        // the next layer's likeliest experts, behind this layer's copies
+                        const float* r = h_rl + c.n_expert;
+                        std::vector<int> ix(c.n_expert);
+                        for (int e = 0; e < c.n_expert; ++e) ix[e] = e;
+                        std::partial_sort(ix.begin(), ix.begin() + prefetch, ix.end(), [&](int i, int j) { return r[i] > r[j]; });
+                        bool rec = miss.empty();
+                        for (int j = 0; j < prefetch; ++j) {
+                            const int key = (li + 1) * c.n_expert + ix[j];
+                            if (where.count(key)) { if (!touched.empty()) touched[key] = epoch; continue; }
+                            if (rec) { CK(cudaEventRecord(ev_now, s)); rec = false; }
+                            admit(li + 1, ix[j], ev_now);
+                            --admitted;
+                            ++pf_copied;
+                            pf_keys.push_back(key);
+                        }
+                    }
                 } else {
-                    mv_vec(gp, l.gu_type, E, 2 * ffe, zin, gu, n);
-                    k_gelu_mul_fused<<<dim3(nblk(ffe), n), TB, 0, s>>>(gu, act, ffe, c.silu ? 1 : 0);
-                    mv_vec(dp, l.dn_type, ffe, E, act, eo, n);
+                    for (int e = 0; e < c.n_expert; ++e) order.push_back(e);
                 }
-                k_scatter_add<<<dim3(nblk(E), n), TB, 0, s>>>(eo, d_rows + off[e], d_wts + off[e], moe, E);
-            }
-            if (!cpu_jobs.empty()) {
-                // the GPU has the cached experts; the copies of a few of the others start after them
-                if (!to_admit.empty()) {
-                    CK(cudaEventRecord(ev_now, s));
-                    for (int e : to_admit) admit(li, e, ev_now);
+                for (int e : order) {
+                    const int n = off[e + 1] - off[e];
+                    if (n == 0) continue;
+                    if (lane && !cached(li, e)) {   // the CPU's
+                        for (auto& [t, w] : users[e]) cpu_jobs.push_back({e, t, w});
+                        if ((int) to_admit.size() < admit_per_layer) to_admit.push_back(e);
+                        continue;
+                    }
+                    const uint8_t *gp, *dp;
+                    expert_ptrs(li, e, gp, dp);
+                    const float* zin = z;
+                    if (T > 1) {
+                        k_gather<<<dim3(nblk(E), n), TB, 0, s>>>(z, d_rows + off[e], zg, E);
+                        zin = zg;
+                    }
+                    if (mm_experts) {
+                        mv_raw(gp, l.gu_type, E, 2 * ffe, zin, gu, n);
+                        k_gelu_mul_fused<<<dim3(nblk(ffe), n), TB, 0, s>>>(gu, act, ffe, c.silu ? 1 : 0);
+                        mv_raw(dp, l.dn_type, ffe, E, act, eo, n);
+                    } else {
+                        mv_vec(gp, l.gu_type, E, 2 * ffe, zin, gu, n);
+                        k_gelu_mul_fused<<<dim3(nblk(ffe), n), TB, 0, s>>>(gu, act, ffe, c.silu ? 1 : 0);
+                        mv_vec(dp, l.dn_type, ffe, E, act, eo, n);
+                    }
+                    k_scatter_add<<<dim3(nblk(E), n), TB, 0, s>>>(eo, d_rows + off[e], d_wts + off[e], moe, E);
                 }
-                // (h_moe is free: the router's readback above waited for everything before it, the last upload too)
-                cpu_experts_run(li, cpu_jobs, T);
-                CK(cudaMemcpyAsync(d_moe_cpu, h_moe, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
-                k_add<<<nblk(T * E), TB, 0, s>>>(moe, d_moe_cpu, moe, T * E);
+                if (!cpu_jobs.empty()) {
+                    // the GPU has the cached experts; the copies of a few of the others start after them
+                    if (!to_admit.empty()) {
+                        CK(cudaEventRecord(ev_now, s));
+                        for (int e : to_admit) admit(li, e, ev_now);
+                    }
+                    // (h_moe is free: the router's readback above waited for everything before it, the last upload too)
+                    cpu_experts_run(li, cpu_jobs, T);
+                    CK(cudaMemcpyAsync(d_moe_cpu, h_moe, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
+                    k_add<<<nblk(T * E), TB, 0, s>>>(moe, d_moe_cpu, moe, T * E);
+                }
             }
             mark(3);
             if (c.gemma) {
@@ -2125,6 +2515,10 @@ struct Engine {
                 k_add<<<nblk(T * E), TB, 0, s>>>(a, moe, h, T * E);
             }
             if (!dump_dir.empty()) dump_vec(dump_out[li], h, T * E);
+        }
+        if (dev_pass) {   // (the choices, for dev_learn before the next pass)
+            CK(cudaMemcpyAsync(h_log, d_log, (size_t) c.n_layers * dev_cap * 4, cudaMemcpyDeviceToHost, s));
+            log_T = T;
         }
         mark(4);
         chk_what = "head";
