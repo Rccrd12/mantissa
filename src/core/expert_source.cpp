@@ -1410,7 +1410,14 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     return true;
 }
 
+namespace {
+// the arena that gives RAM back, for a crash's report (arena_address_note)
+std::atomic<const ArenaExpertSource*> g_spilling{nullptr};
+}  // namespace
+
 void ArenaExpertSource::close() {
+    const ArenaExpertSource* me = this;
+    (void) g_spilling.compare_exchange_strong(me, nullptr);
     if (restorer_.joinable()) {
         {
             std::lock_guard<std::mutex> lk(spill_mu_);
@@ -2482,8 +2489,46 @@ namespace strata::core {
 namespace {
 constexpr uint64_t kGiB = 1ull << 30;
 // the restore starts this far above the floor (and 20 s after the last spill), and stops this far above it
-constexpr uint64_t kRestoreStart = 3 * kGiB, kRestoreKeep = 2 * kGiB;
+// (measured on the 32 GB laptop: with the model loaded and the pressure gone the RAM sat at 7.0 GB, under the 7.0 GiB
+//  a 3 GiB start asked for, so nothing came back; each expert read back takes its own size from the free RAM, and the
+//  restorer stops at the keep, so the two only need to be apart enough not to spill again at once)
+constexpr uint64_t kRestoreStart = 3 * kGiB / 2, kRestoreKeep = 1 * kGiB;
 }  // namespace
+
+void arena_address_note(const void* p, char* out, size_t n) {
+    if (out == nullptr || n == 0) return;
+    out[0] = '\0';
+    if (const ArenaExpertSource* a = g_spilling.load(std::memory_order_acquire)) a->describe(p, out, n);
+}
+
+void ArenaExpertSource::describe(const void* p, char* out, size_t n) const {
+    if (out == nullptr || n == 0) return;
+    out[0] = '\0';
+    if (base_ == nullptr || n_expert_ <= 0) return;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    const uint8_t* q = (const uint8_t*) p;
+    if (q < base_ || q >= base_ + lay.total) {
+        std::snprintf(out, n, "not in the expert arena");
+        return;
+    }
+    const uint64_t off = (uint64_t) (q - base_);
+    for (int64_t l = 0; l < blobs_ / n_expert_; ++l) {
+        const uint64_t l0 = lay.blob_offset(l, 0), lb = lay.blob_bytes(l);
+        if (lb == 0 || off < l0 || off >= l0 + lb * (uint64_t) n_expert_) continue;
+        const int64_t e = (int64_t) ((off - l0) / lb), idx = l * n_expert_ + e;
+        uint64_t a0 = 0, a1 = 0;
+        (void) interior(idx, a0, a1);
+        std::snprintf(out, n, "in the expert arena: layer %lld expert %lld, byte %llu of %llu; its state %d (0 in RAM, 1 given "
+                      "back, 2 being read back, 3 read back), pages %llu-%llu of the arena %s; %s",
+                      (long long) l, (long long) e, (unsigned long long) (off - lay.blob_offset(l, e)),
+                      (unsigned long long) lb, state_ ? (int) state_[(size_t) idx].load() : -1,
+                      (unsigned long long) a0, (unsigned long long) a1,
+                      state_ && state_[(size_t) idx].load() == 1 ? "given back" : "its own",
+                      pinned(l, e) ? "registered with CUDA" : "not registered");
+        return;
+    }
+    std::snprintf(out, n, "in the expert arena, past its experts (byte %llu)", (unsigned long long) off);
+}
 
 bool ArenaExpertSource::interior(int64_t idx, uint64_t& a0, uint64_t& a1) const {
     // the whole pages inside the expert's blob (the arena starts on a page): its edge pages, shared with the
@@ -2493,6 +2538,9 @@ bool ArenaExpertSource::interior(int64_t idx, uint64_t& a0, uint64_t& a1) const 
     const uint64_t off = lay.blob_offset(l, e), n = lay.blob_bytes(l);
     const uint64_t pg = strata::platform::kPageBytes;
     a0 = (off + pg - 1) & ~(pg - 1);
+    // (a blob that starts on a page keeps that page too: a CPU kernel that reads a little past the end of the expert
+    //  before it would fault on it)
+    if (a0 == off) a0 += pg;
     a1 = (off + n) & ~(pg - 1);
     return a1 > a0;
 }
@@ -2537,6 +2585,7 @@ bool ArenaExpertSource::enable_spill(int64_t per_layer, std::string& why) {
     restore_quit_ = false;
     restore_go_ = false;
     restorer_ = std::thread([this] { restore_worker(); });
+    g_spilling.store(this, std::memory_order_release);
     char buf[300];
     std::snprintf(buf, sizeof buf, "the SSD only when the RAM runs out: under %.1f GiB free the least used experts "
                   "(of %.1f GiB not registered with CUDA) give their RAM back and are read from the model file; read "

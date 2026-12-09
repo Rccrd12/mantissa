@@ -66,6 +66,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include <psapi.h>
+#include <dbghelp.h>
 #include <io.h>
 #else
 #include <unistd.h>
@@ -932,6 +933,118 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
 #endif
 }
 
+#if defined(_WIN32)
+// A crash (an access violation, any exception nobody handles) reports where it happened before the process ends: the
+// exception, the faulting thread's stack read against this build's PDB, where the address lies in the expert arena when
+// Low memory gives RAM back, and a minidump beside the engine's working directory.  Only the unhandled ones: the
+// first-chance exceptions the CUDA runtime or the CRT handle themselves never reach it.  Without it the 32 GB laptop's
+// crashes with Low memory on left no dump and no event, only the server's restart.
+LONG WINAPI crash_report(EXCEPTION_POINTERS* ep) {
+    static std::atomic<int> once{0};
+    if (once.exchange(1) != 0) return EXCEPTION_CONTINUE_SEARCH;
+    const EXCEPTION_RECORD* er = ep != nullptr ? ep->ExceptionRecord : nullptr;
+    if (er == nullptr) return EXCEPTION_CONTINUE_SEARCH;
+    std::fprintf(stderr, "mantissa: crash (engine %s): exception 0x%08lx at %p in thread %lu", STRATA_VERSION,
+                 (unsigned long) er->ExceptionCode, er->ExceptionAddress, (unsigned long) GetCurrentThreadId());
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
+        const ULONG_PTR how = er->ExceptionInformation[0];
+        const void* at = (const void*) er->ExceptionInformation[1];
+        std::fprintf(stderr, ", %s of %p", how == 0 ? "a read" : how == 1 ? "a write" : "an execution", at);
+        char note[400];
+        strata::core::arena_address_note(at, note, sizeof note);
+        if (note[0] != '\0') std::fprintf(stderr, " (%s)", note);
+    }
+    std::fprintf(stderr, "\n");
+    std::fflush(stderr);
+    HMODULE dbg = LoadLibraryA("dbghelp.dll");
+    if (dbg != nullptr && ep->ContextRecord != nullptr) {
+        using SymInitializeFn = BOOL(WINAPI*)(HANDLE, PCSTR, BOOL);
+        using SymSetOptionsFn = DWORD(WINAPI*)(DWORD);
+        using StackWalk64Fn = BOOL(WINAPI*)(DWORD, HANDLE, HANDLE, LPSTACKFRAME64, PVOID, PREAD_PROCESS_MEMORY_ROUTINE64,
+                                            PFUNCTION_TABLE_ACCESS_ROUTINE64, PGET_MODULE_BASE_ROUTINE64,
+                                            PTRANSLATE_ADDRESS_ROUTINE64);
+        using SymFromAddrFn = BOOL(WINAPI*)(HANDLE, DWORD64, PDWORD64, PSYMBOL_INFO);
+        using SymGetLineFn = BOOL(WINAPI*)(HANDLE, DWORD64, PDWORD, PIMAGEHLP_LINE64);
+        auto sym_init = (SymInitializeFn) (void*) GetProcAddress(dbg, "SymInitialize");
+        auto sym_opts = (SymSetOptionsFn) (void*) GetProcAddress(dbg, "SymSetOptions");
+        auto walk = (StackWalk64Fn) (void*) GetProcAddress(dbg, "StackWalk64");
+        auto table = (PFUNCTION_TABLE_ACCESS_ROUTINE64) (void*) GetProcAddress(dbg, "SymFunctionTableAccess64");
+        auto module_base = (PGET_MODULE_BASE_ROUTINE64) (void*) GetProcAddress(dbg, "SymGetModuleBase64");
+        auto from_addr = (SymFromAddrFn) (void*) GetProcAddress(dbg, "SymFromAddr");
+        auto line_of = (SymGetLineFn) (void*) GetProcAddress(dbg, "SymGetLineFromAddr64");
+        const HANDLE proc = GetCurrentProcess();
+        if (sym_init && sym_opts && walk && table && module_base) {
+            sym_opts(SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_DEFERRED_LOADS);
+            (void) sym_init(proc, nullptr, TRUE);   // (the PDB beside the exe: its directory is on the search path)
+#if defined(_M_X64) || defined(__x86_64__)
+            CONTEXT ctx = *ep->ContextRecord;   // (StackWalk64 changes the context it walks)
+            STACKFRAME64 f = {};
+            f.AddrPC.Offset = ctx.Rip;
+            f.AddrPC.Mode = AddrModeFlat;
+            f.AddrFrame.Offset = ctx.Rbp;
+            f.AddrFrame.Mode = AddrModeFlat;
+            f.AddrStack.Offset = ctx.Rsp;
+            f.AddrStack.Mode = AddrModeFlat;
+            alignas(SYMBOL_INFO) char sbuf[sizeof(SYMBOL_INFO) + 256];
+            for (int i = 0; i < 32; ++i) {
+                if (!walk(IMAGE_FILE_MACHINE_AMD64, proc, GetCurrentThread(), &f, &ctx, nullptr, table, module_base,
+                          nullptr) || f.AddrPC.Offset == 0)
+                    break;
+                const DWORD64 pc = f.AddrPC.Offset;
+                char mod[MAX_PATH] = "?";
+                HMODULE hm = nullptr;
+                if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       (LPCSTR) pc, &hm) && hm != nullptr) {
+                    char full[MAX_PATH];
+                    if (GetModuleFileNameA(hm, full, MAX_PATH) > 0) {
+                        const char* b = std::strrchr(full, '\\');
+                        std::snprintf(mod, sizeof mod, "%s", b != nullptr ? b + 1 : full);
+                    }
+                }
+                std::memset(sbuf, 0, sizeof sbuf);
+                SYMBOL_INFO* si = (SYMBOL_INFO*) sbuf;
+                si->SizeOfStruct = sizeof(SYMBOL_INFO);
+                si->MaxNameLen = 255;
+                DWORD64 disp = 0;
+                const bool named = from_addr != nullptr && from_addr(proc, pc, &disp, si);
+                IMAGEHLP_LINE64 ln = {};
+                ln.SizeOfStruct = sizeof ln;
+                DWORD ldisp = 0;
+                const bool lined = line_of != nullptr && line_of(proc, pc, &ldisp, &ln);
+                std::fprintf(stderr, "  #%d %s!%s+0x%llx", i, mod, named ? si->Name : "?", (unsigned long long) disp);
+                if (lined) std::fprintf(stderr, " (%s:%lu)", ln.FileName, (unsigned long) ln.LineNumber);
+                std::fprintf(stderr, "\n");
+            }
+            std::fflush(stderr);
+#endif
+        }
+        using DumpFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, PMINIDUMP_EXCEPTION_INFORMATION,
+                                     PMINIDUMP_USER_STREAM_INFORMATION, PMINIDUMP_CALLBACK_INFORMATION);
+        if (auto dump = (DumpFn) (void*) GetProcAddress(dbg, "MiniDumpWriteDump")) {
+            char path[64];
+            std::snprintf(path, sizeof path, "mantissa-crash-%lu.dmp", (unsigned long) GetCurrentProcessId());
+            HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                MINIDUMP_EXCEPTION_INFORMATION mei = {};
+                mei.ThreadId = GetCurrentThreadId();
+                mei.ExceptionPointers = ep;
+                mei.ClientPointers = FALSE;
+                const BOOL ok = dump(proc, GetCurrentProcessId(), h, (MINIDUMP_TYPE) (MiniDumpWithThreadInfo |
+                                     MiniDumpWithIndirectlyReferencedMemory), &mei, nullptr, nullptr);
+                CloseHandle(h);
+                char full[MAX_PATH];
+                if (!GetFullPathNameA(path, MAX_PATH, full, nullptr)) std::snprintf(full, sizeof full, "%s", path);
+                std::fprintf(stderr, "  %s the crash's minidump to %s\n", ok ? "wrote" : "could not write", full);
+                std::fflush(stderr);
+            }
+        }
+    }
+    // (ended here: Windows Error Reporting can hold a process with tens of GB of pinned experts open for minutes)
+    TerminateProcess(GetCurrentProcess(), (UINT) er->ExceptionCode);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
+
 // issue #29: a request whose heartbeat (tokens, prompt chunks or layers, verify windows) stops for MANTISSA_WATCHDOG_S
 // seconds (default_s when unset; 0 = off) is stuck on a flag nobody will raise - end the engine with where it was, so
 // the server starts it again instead of the GPU spinning forever.  Issue #31: before it does, it reports what every
@@ -1354,6 +1467,9 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(_WIN32)
+    SetUnhandledExceptionFilter(crash_report);   // (a crash says where it was: see crash_report)
+#endif
     // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM.  With the
     // default lazy loading, a kernel first used mid-prompt (MMQ for IQ3_XXS at 64K+ on a 12 GB card) found no VRAM
     // left for its code and the engine ended ("out of memory: cudaFuncSetAttribute").  Costs ~30 MB of VRAM.
