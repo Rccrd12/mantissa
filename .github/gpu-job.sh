@@ -675,6 +675,91 @@ if want vision && [ -n "$ENG" ]; then
   say '```'
 fi
 
+# Plain mixture-of-experts models in the MoE engine (mantissa-gemma4's non-Gemma path): each LIST entry REPO:QUANT
+# (part moe; part qwen3moe: unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q4_K_XL) - llama.cpp's CPU logits over a
+# chat prompt (the reference), the engine teacher-forced over the same tokens, 128 tokens generated, the decode
+# speed beside llama.cpp's with the experts of N layers on the CPU.  A file is deleted after when the disk has less
+# than 25 GB free.
+MOE_LIST=""
+[[ ",$PARTS," == *",qwen3moe,"* ]] && MOE_LIST="unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:${QWEN_QUANT:-UD-Q4_K_XL}"
+[[ ",$PARTS," == *",moe,"* ]] && MOE_LIST="$MOE_LIST ${LIST:-}"
+if [ -n "$MOE_LIST" ] && [ -n "$ENG" ]; then
+  for entry in $MOE_LIST; do
+  QH=${entry%%:*}; Q3Q=${entry##*:}
+  say ""
+  say "### $QH $Q3Q in the MoE engine"
+  say ""
+  say '```'
+  QD=$HOME/moe-models/$(basename "$QH"); mkdir -p "$QD"
+  curl -s "https://huggingface.co/api/models/$QH" | "$PY" -c 'import json,sys; print("\n".join(s["rfilename"] for s in json.load(sys.stdin)["siblings"]))' > "$OUT/moe-files.txt"
+  QF=$(grep -E "$Q3Q\.gguf$" "$OUT/moe-files.txt" | grep -v / | head -1)
+  if [ -z "$QF" ]; then say "- no $Q3Q file in $QH"; say '```'; continue; fi
+  if [ ! -f "$QD/$QF.ok" ]; then
+    t0=$(date +%s)
+    curl -sS -L --fail -C - -o "$QD/$QF" "https://huggingface.co/$QH/resolve/main/$QF" && touch "$QD/$QF.ok"
+    say "- downloaded $QF ($(du -h "$QD/$QF" | cut -f1)) in $(( $(date +%s) - t0 )) s"
+  fi
+  [ -x "$HOME/mantissa-spec" ] || g++ -O2 -std=c++17 -Iinclude src/core/model_spec_main.cpp src/core/model_spec.cpp -o "$HOME/mantissa-spec"
+  timeout 60 "$HOME/mantissa-spec" "$QD/$QF" 2>&1 | head -14 >> "$S"
+  "$PY" - "$QD/$QF" "$QD/prompt.txt" <<'PYEOF'
+import sys
+sys.path.insert(0, "tools")
+from gguf_reader import GGUFFile
+import jinja2
+g = GGUFFile(sys.argv[1])
+msgs = [{"role": "user", "content": "Write a Python function that checks whether a string is a palindrome, ignoring case and punctuation, and explain it briefly."}]
+env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+env.globals["raise_exception"] = lambda m: (_ for _ in ()).throw(Exception(m))
+env.globals["strftime_now"] = lambda f: "2026-12-09"
+md = g.metadata
+bos = ""
+try:
+    bos = md["tokenizer.ggml.tokens"][int(md["tokenizer.ggml.bos_token_id"])] if md.get("tokenizer.ggml.add_bos_token") else ""
+except Exception:
+    pass
+open(sys.argv[2], "w").write(env.from_string(md["tokenizer.chat_template"]).render(messages=msgs, add_generation_prompt=True, bos_token=bos, enable_thinking=False))
+PYEOF
+  say "- prompt: \`$(head -c 200 "$QD/prompt.txt" | tr '\n' '|')\`"
+  t0=$(date +%s)
+  if [ ! -s "$QD/ref-$QF.logits" ]; then
+    "$G/llama_logits" -m "$QD/$QF" -f "$QD/prompt.txt" -n 32 -o "$QD/ref-tmp" -ngl 0 -t "$(nproc)" > "$OUT/moe-ref.log" 2>&1 &&
+      for x in tokens txt logits; do mv "$QD/ref-tmp.$x" "$QD/ref-$QF.$x"; done || { say "- llama.cpp CPU reference FAILED"; tail -5 "$OUT/moe-ref.log" >> "$S"; }
+  fi
+  say "- llama.cpp CPU reference ($(( $(date +%s) - t0 )) s): $(tail -1 "$QD/ref-$QF.txt" 2>/dev/null | cut -c1-200)"
+  head -1 "$QD/ref-$QF.tokens" > "$QD/prompt.ids"
+  mkdir -p "$QD/dump"
+  timeout 1800 "$ENG" --model "$QD/$QF" --tokens "@$QD/ref-$QF.tokens" --dump "$QD/dump" --chunk 16 --max-context 1024 > "$QD/teacher.txt" 2>&1
+  say "teacher-forced over llama.cpp's tokens: exit $?"
+  grep -E '^gemma4|^prompt|rror|die' "$QD/teacher.txt" | tail -8 | cut -c1-300 >> "$S"
+  "$PY" tools/gemma4_compare.py llama "$QD/ref-$QF" "$QD/dump" 2>&1 | tail -4 >> "$S"
+  say "compare: exit $?"
+  rm -rf "$QD/dump"
+  timeout 1800 "$ENG" --model "$QD/$QF" --tokens "@$QD/prompt.ids" --gen 128 --max-context 2048 > "$QD/gen.txt" 2>&1
+  say "generation: exit $?"
+  grep -E '^prompt|^generated' "$QD/gen.txt" | cut -c1-400 >> "$S"
+  "$PY" - "$QD/$QF" "$QD/gen.txt" >> "$S" 2>&1 <<'PYEOF'
+import sys
+sys.path.insert(0, "tools")
+import strata_tokenizer as ST
+ids = [int(t) for l in open(sys.argv[2]) if l.startswith("generated:") for t in l.split()[1:]]
+try:
+    text = ST.Tokenizer.from_gguf(sys.argv[1]).decode(ids)
+except ValueError:   # (a pre-tokenizer the encoder does not transcribe: decoding needs only the byte alphabet)
+    from gguf_reader import GGUFFile
+    toks = GGUFFile(sys.argv[1]).metadata["tokenizer.ggml.tokens"]
+    text = b"".join(bytes(ST.UNICODE_TO_BYTE.get(c, 63) for c in toks[i]) for i in ids).decode("utf-8", "replace")
+print("text: " + text.replace("\n", " / ")[:600])
+PYEOF
+  head -2 "$QD/ref-$QF.tokens" | tail -1 | cut -c1-300 | sed 's/^/llama.cpp generated: /' >> "$S"
+  NL=$("$PY" -c "import sys; sys.path.insert(0,'tools'); from gguf_reader import GGUFFile; m=GGUFFile(sys.argv[1]).metadata; print(next(v for k,v in m.items() if k.endswith('.block_count')))" "$QD/$QF" 2>/dev/null)
+  for nc in "${NL:-48}" $(( ${NL:-48} * 4 / 5 )); do
+    "$LB/llama-bench" -m "$QD/$QF" -ngl 99 -ncmoe $nc -t "$(nproc)" -p 512 -n 128 2>/dev/null | grep -E 'pp512|tg128' >> "$S" || say "llama-bench ncmoe $nc failed"
+  done
+  [ "$(df --output=avail -BG "$QD" | tail -1 | tr -dc 0-9)" -lt 25 ] && { rm -f "$QD/$QF" "$QD/$QF.ok"; say "- deleted $QF (disk)"; }
+  say '```'
+  done
+fi
+
 if want rmmodels; then
   for d in ${LIST:-}; do
     case "$d" in */*|.*|"") say "- rmmodels: $d skipped (a folder's name only)"; continue ;; esac
@@ -751,6 +836,49 @@ if want qwen; then
     tail -30 "$OUT/qwen-bench.txt" | cut -c1-200 >> "$S"
   fi
   df -h "$HOME" | tail -1 >> "$S"
+  say '```'
+fi
+
+# gemmaab (only when named): this branch's mantissa-gemma4 against another ref's (LIST: the ref, default
+# claude/gemma4-vision) on Gemma 4 UD-Q4_K_XL, alternated A B A B: greedy without the drafter (the tokens must be the
+# same) and with it, the decode speed of each
+if [[ ",$PARTS," == *",gemmaab,"* ]] && [ -n "$ENG" ]; then
+  say ""
+  say "### mantissa-gemma4 A/B"
+  say ""
+  say '```'
+  BREF=$(echo "${LIST:-claude/gemma4-vision}" | awk '{print $1}')
+  case $BREF in *[!A-Za-z0-9/._-]*) say "base ref $BREF: not a ref name"; BREF= ;; esac
+  BD=$HOME/g4-ab-base; BB=$HOME/g4-ab-build; mkdir -p "$BB"
+  [ -d "$BD/.git" ] || git clone -q "$(git -C "$REPO_DIR" remote get-url origin)" "$BD"
+  if [ -n "$BREF" ] && git -C "$BD" fetch -q origin "$BREF" && git -C "$BD" checkout -q --force FETCH_HEAD &&
+     ( cd "$BD" &&
+       nvcc $NF --use_fast_math -c src/kernels/cuda/native_mmvq.cu -o "$BB/mmvq.o" &&
+       nvcc $NF -c src/kernels/cuda/iq_kernels.cu -o "$BB/iq.o" &&
+       nvcc $NF -c src/kernels/cuda/pdl.cu -o "$BB/pdl.o" &&
+       g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude -c src/gemma4/gemma4_cpu.cpp -o "$BB/g4cpu.o" &&
+       g++ -O3 -std=c++17 -Iinclude -c src/core/model_spec.cpp -o "$BB/spec.o" &&
+       nvcc $NF --use_fast_math -c src/blocks/attn_blocks.cu -o "$BB/blocks.o" &&
+       nvcc $NF src/gemma4/gemma4_main.cu "$BB/g4cpu.o" "$BB/spec.o" "$BB/blocks.o" "$BB/mmvq.o" "$BB/iq.o" "$BB/pdl.o" \
+            -o "$BB/mantissa-gemma4" -lpthread ) > "$OUT/gemmaab-build.log" 2>&1; then
+    say "A: $BREF $(git -C "$BD" rev-parse --short HEAD)   B: this branch $(git -C "$REPO_DIR" rev-parse --short HEAD)"
+    M=mtp-gemma-4-26B-A4B-it.gguf
+    [ -f "$G/$M.ok" ] || { curl -sS -L --fail -C - -o "$G/$M" "https://huggingface.co/$HF/resolve/main/$M" && touch "$G/$M.ok"; }
+    P=$OUT/ab-prompt.ids; head -1 "$G/ref-cpu.tokens" > "$P"
+    for mode in greedy mtp; do
+      extra=(); [ "$mode" = mtp ] && extra=(--mtp "$G/$M")
+      for side in A B A B; do
+        E=$ENG; [ "$side" = A ] && E=$BB/mantissa-gemma4
+        timeout 900 "$E" --model "$G/$F" --tokens "@$P" --gen 128 --max-context 1024 "${extra[@]}" > "$OUT/ab-$mode-$side.txt" 2>&1
+        say "$mode $side: exit $? $(grep -E '^prompt' "$OUT/ab-$mode-$side.txt" | sed 's/.*generated in/generated in/' | cut -c1-60)"
+        grep -E '^generated' "$OUT/ab-$mode-$side.txt" > "$OUT/ab-$mode-$side.tok"
+      done
+      if cmp -s "$OUT/ab-$mode-A.tok" "$OUT/ab-$mode-B.tok"; then say "$mode: A and B the same tokens"; else
+        say "$mode: A and B DIFFER"; cut -c1-300 "$OUT/ab-$mode-A.tok" "$OUT/ab-$mode-B.tok" >> "$S"; fi
+    done
+  else
+    say "the base engine ($BREF) did not build"; tail -15 "$OUT/gemmaab-build.log" >> "$S"
+  fi
   say '```'
 fi
 
