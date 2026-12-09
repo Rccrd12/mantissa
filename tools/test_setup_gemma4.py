@@ -169,6 +169,7 @@ class SetUp(unittest.TestCase):
                 patch.object(mantissa, "gemma4_whole", lambda p: p.is_file()), \
                 patch.object(mantissa, "gemma4_hf_form", return_value=None), \
                 patch.object(mantissa, "write_run_script", lambda p, port: self.d / "run.bat"), \
+                patch.object(mantissa, "gemma4_mtp_step", return_value=None), \
                 patch.object(mantissa, "configs", return_value=[]), \
                 patch.dict(sys.modules, {"strata_tokenizer": st}), \
                 patch.object(mantissa, "step"), patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
@@ -223,6 +224,8 @@ class SetUp(unittest.TestCase):
                     patch.object(mantissa, "gemma4_whole", lambda p: p.is_file()), \
                     patch.object(mantissa, "gemma4_tokenizer_step", lambda d, g: d / "gemma4" / "tokenizer"), \
                     patch.object(mantissa, "write_run_script", lambda p, port: self.d / "run.bat"), \
+                    patch.object(mantissa, "gemma4_mtp_step", return_value=None), \
+                patch.object(mantissa, "gemma4_mtp_step", return_value=None), \
                     patch.object(mantissa, "configs", return_value=[]), \
                     patch.object(mantissa, "step"), patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
                 cfg = json.loads(mantissa.set_up(a, {}).read_text())
@@ -270,6 +273,55 @@ def fake_hf(check_ok=True, split=False, calls=None):
         return m
     hf.manifest = manifest
     return hf
+
+
+class Drafter(unittest.TestCase):
+    """Gemma 4's MTP drafter: downloaded into the model's folder and --mtp in the config, unless --drafting off; one
+    switched off on the Models page stays off."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def step(self, **kw):
+        got = []
+
+        def offer(a, what, folder, files, m):
+            got.append((what, files, m))
+            files[0].parent.mkdir(parents=True, exist_ok=True)
+            files[0].write_bytes(b"g")
+            return True
+        hf = types.ModuleType("hf_quant")
+        hf.commit = lambda repo, revision="main", opener=None: "c0ffee"
+        hf.tree = lambda repo, sha, opener=None: [{"path": "mtp-gemma-4-26B-A4B-it.gguf", "size": 461766816,
+                                                   "sha256": "dd" * 32}]
+        with patch.object(mantissa, "offer_download", offer), patch.dict(sys.modules, {"hf_quant": hf}), \
+                patch.object(mantissa.MI, "whole_gguf", lambda p, *x: None if p.is_file() else "missing"), \
+                patch.object(mantissa, "ok"):
+            return mantissa.gemma4_mtp_step(args(**kw), self.d), got
+
+    def test_downloaded(self):
+        f, got = self.step()
+        self.assertEqual(f, self.d / "mtp-gemma-4-26B-A4B-it.gguf")
+        (what, files, m), = got
+        self.assertEqual((files, m["revision"], m["sha256"]), ([f], "c0ffee", {f.name: "dd" * 32}))
+        self.assertEqual(self.step(), (f, []))                      # (there already)
+        self.assertEqual(self.step(drafting="off"), (None, []))
+
+    def test_in_the_config(self):
+        def write(mtp):
+            with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "ok"), patch.object(mantissa, "step"), \
+                    patch.object(mantissa, "write_run_script", lambda p, port: p):
+                return mantissa.write_config_gemma4(args(), {"index": 0}, Path("g.gguf"), Path("tok"), 32768,
+                                                    Path("models"), Path("models/x"), "UD-Q4_K_XL", None, mtp)
+        p = write(Path("models/x/mtp.gguf"))
+        cfg = json.loads(p.read_text())
+        self.assertEqual(cfg["args"][-2:], ["--mtp", str(Path("models/x/mtp.gguf"))])
+        cfg["args"] = cfg["args"][:-2]
+        cfg["mtp_off"] = str(Path("models/x/mtp.gguf"))                # (the Models page's Drafting: off)
+        p.write_text(json.dumps(cfg))
+        cfg = json.loads(write(Path("models/x/mtp.gguf")).read_text())
+        self.assertEqual(("--mtp" in cfg["args"], cfg.get("mtp_off")), (False, str(Path("models/x/mtp.gguf"))))
 
 
 class Vision(unittest.TestCase):

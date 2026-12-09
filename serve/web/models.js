@@ -373,6 +373,10 @@ function gemma4Fields(m, d, s, ch, gpus) {
                 d.gpus.length > 1 ? "Gemma 4's engine runs on one GPU: pick one." : null].filter(Boolean).join(" ") || null}>
         <${Dec} label="Expert cache" value=${d.cache_gb} ph="auto" unit="GB" on=${(v) => setDraft({cache_gb: v})}/><//>`]},
     {label: "Speed", rows: [
+      ...(m.choices.draft.includes("mtp") ? [html`<${Row} label="Drafting" flag="--mtp" changed=${ch("draft")}
+        hint="Gemma 4's MTP drafter drafts a few tokens for the model to check: the same answer, about 10% faster. Its layers take a little of the expert cache.">
+        <${Seg} label="Drafting" value=${d.draft} options=${[{id: "mtp", label: "MTP"}, {id: "none", label: "Off"}]}
+          onChange=${(v) => setDraft({draft: v})}/><//>`] : []),
       html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most. Empty: the engine's own."
         warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>

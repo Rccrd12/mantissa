@@ -431,6 +431,22 @@ class Defaults(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 models.apply(self.CFG, {"gpus": [0], **bad})
 
+    def test_its_drafter_switched_off_and_on(self):
+        on = dict(self.CFG, args=self.CFG["args"] + ["--mtp", "/models/mtp.gguf"])
+        self.assertEqual((models.settings_of(on)["draft"], models.choices(on)["draft"]), ("mtp", ["mtp", "none"]))
+        off = models.apply(on, {"draft": "none", "gpus": [0]})
+        self.assertNotIn("--mtp", off["args"])
+        self.assertEqual((off["mtp_off"], models.settings_of(off)["draft"], models.choices(off)["draft"]),
+                         ("/models/mtp.gguf", "none", ["mtp", "none"]))
+        again = models.apply(off, {"draft": "mtp", "gpus": [0]})
+        self.assertEqual((again["args"][-2:], "mtp_off" in again), (["--mtp", "/models/mtp.gguf"], False))
+        self.assertEqual(models.apply(on, {"cache_gb": 6, "gpus": [0]})["args"][-4:-2], ["--mtp", "/models/mtp.gguf"])   # (kept)
+
+    def test_its_pictures_kept_on_a_save(self):
+        cfg = dict(self.CFG, vision={"mmproj": "/models/vision/mmproj-F16.gguf"})
+        self.assertTrue(models.settings_of(cfg)["images"])
+        self.assertEqual(models.apply(cfg, {"cache_gb": 6, "gpus": [0]})["vision"], cfg["vision"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -222,6 +222,8 @@ GEMMA4_MODEL_NAME = "gemma-4-26b-a4b"
 GEMMA4_IDS = ("gemma-4-26b-a4b", "gemma-4-26b", "gemma-4", "gemma4", "gemma")      # (--model)
 GEMMA4_GB = GEMMA4_QUANTS[GEMMA4_QUANT][1]
 GEMMA4_MMPROJ, GEMMA4_MMPROJ_GB = "mmproj-F16.gguf", 1.19   # (its vision tower: --gemma4-vision, gemma4_vision_step)
+GEMMA4_MTP, GEMMA4_MTP_GB = "mtp-gemma-4-26B-A4B-it.gguf", 0.46   # (its MTP drafter, unsloth's Q8_0: on unless
+                                                               # --drafting off; +7.5-10.6% tok/s on an RTX 5060)
 GEMMA4_IMAGE_TOKENS = 280                          # (Gemma 4's own image budget: a picture's tokens at most)
 GEMMA4_VISION_CHUNK = 512                          # (--chunk with pictures: one of them in one prompt pass)
 GEMMA4_MIN_CC = 75                                 # (the same kernels as the Qwen path: from the RTX 20 series on)
@@ -2965,9 +2967,10 @@ def set_up_gemma4(a, prev: dict, pc: dict | None, before: dict | None = None) ->
     gguf = gemma4_model_step(a, d, quant)              # 5
     if gguf is None:
         return None
+    mtp = gemma4_mtp_step(a, d)                        # 5 (its drafter)
     tok = gemma4_tokenizer_step(d, gguf)               # 6
     vision = gemma4_vision_step(a, d, gguf)            # 7
-    return write_config_gemma4(a, g, gguf, tok, ctx, models, d, quant, vision)   # 8
+    return write_config_gemma4(a, g, gguf, tok, ctx, models, d, quant, vision, mtp)   # 8
 
 
 def gemma4_kv_text(ctx: int) -> str:
@@ -3093,20 +3096,43 @@ def gemma4_tokenizer_step(d: Path, gguf: Path) -> Path:
     return tok / "tokenizer"
 
 
-def gemma4_vision_form() -> dict:
-    """Gemma 4's vision tower (unsloth's mmproj-F16.gguf at the repo's root) as offer_download's form: its bytes and
+def gemma4_root_form(name: str, about: str, gb: float) -> dict:
+    """A file at the root of Gemma 4's repo (its MTP drafter, its vision tower) as offer_download's form: its bytes and
     sha256 from Hugging Face's API at the repo's commit, else the file at the repo's head, checked by its own header."""
     try:
         import hf_quant
         sha = hf_quant.commit(GEMMA4_REPO)
-        f = next(x for x in hf_quant.tree(GEMMA4_REPO, sha) if x["path"] == GEMMA4_MMPROJ and x.get("sha256"))
-        return {"about": f"{GEMMA4_SHOWN}'s vision tower (it lets the model read pictures): llama.cpp's mmproj of it",
-                "format": "mmproj", "repo": GEMMA4_REPO, "revision": sha, "folder": "",
-                "files": {GEMMA4_MMPROJ: f["size"]}, "sha256": {GEMMA4_MMPROJ: f["sha256"]}, "download_gb": f["size"] / 1e9}
+        f = next(x for x in hf_quant.tree(GEMMA4_REPO, sha) if x["path"] == name and x.get("sha256"))
+        return {"about": about, "repo": GEMMA4_REPO, "revision": sha, "folder": "", "files": {name: f["size"]},
+                "sha256": {name: f["sha256"]}, "download_gb": f["size"] / 1e9}
     except Exception:  # noqa: BLE001 - (no network, an API change: the file by its own header)
-        return {"about": f"{GEMMA4_SHOWN}'s vision tower: llama.cpp's mmproj of it", "repo": GEMMA4_REPO,
-                "revision": "main", "folder": "", "file": GEMMA4_MMPROJ, "shards": 1, "sha256": {},
-                "download_gb": GEMMA4_MMPROJ_GB}
+        return {"about": about, "repo": GEMMA4_REPO, "revision": "main", "folder": "", "file": name, "shards": 1,
+                "sha256": {}, "download_gb": gb}
+
+
+def gemma4_mtp_step(a, d: Path) -> Path | None:
+    """(Step 5, after the model) Gemma 4's MTP drafter - unsloth's mtp-gemma-4-26B-A4B-it.gguf (Q8_0, 0.46 GB) in the
+    model's folder, the engine's --mtp: it drafts tokens the model checks, the same answers faster (+7.5-10.6% on an
+    RTX 5060 8 GB, its layers taken from the expert cache) - or None: --drafting off, or not downloaded."""
+    if getattr(a, "drafting", None) == "off":
+        ok("drafter: off (--drafting off)")
+        return None
+    f = d / GEMMA4_MTP
+    if MI.whole_gguf(f) is not None:
+        m = gemma4_root_form(GEMMA4_MTP, f"{GEMMA4_SHOWN}'s MTP drafter (unsloth's Q8_0)", GEMMA4_MTP_GB)
+        if not offer_download(a, f"its MTP drafter ({GEMMA4_MTP_GB:.1f} GB)", d, [f], m):
+            warn("the MTP drafter was not downloaded: the model answers without it (the setup asks again)")
+            return None
+        if MI.whole_gguf(f) is not None:
+            fail(f"{f} is not whole after the download", "run the setup again: it continues")
+    ok(f"drafter: {f.name}, on (the Models page turns it off)")
+    return f
+
+
+def gemma4_vision_form() -> dict:
+    """Gemma 4's vision tower (unsloth's mmproj-F16.gguf at the repo's root) as offer_download's form."""
+    return dict(gemma4_root_form(GEMMA4_MMPROJ, f"{GEMMA4_SHOWN}'s vision tower (it lets the model read pictures): "
+                                                "llama.cpp's mmproj of it", GEMMA4_MMPROJ_GB), format="mmproj")
 
 
 def gemma4_vision_step(a, d: Path, gguf: Path) -> dict | None:
@@ -3135,7 +3161,7 @@ def gemma4_vision_step(a, d: Path, gguf: Path) -> dict | None:
 
 
 def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path,
-                        quant: str = GEMMA4_QUANT, vision: dict | None = None) -> Path:
+                        quant: str = GEMMA4_QUANT, vision: dict | None = None, mtp: Path | None = None) -> Path:
     """mantissa-gemma-4-26b-a4b.json (and its start script): mantissa-gemma4 on the GGUF with the context, on the GPU
     (its expert cache, chunk and CPU lane its own: the Models page sets them); what the config before says that this
     setup does not ask (the server's address and key, engine settings set by hand) kept."""
@@ -3153,6 +3179,10 @@ def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pat
     cfg = {"exe": str(GEMMA4_EXE), "args": args, "cwd": str(ROOT),
            "tokenizer": str(tok), "model_name": GEMMA4_MODEL_NAME, "gpu": [g["index"]],
            "sampling": sampling, "reasoning_effort": effort, "lib_dirs": [str(BUILD)], "port": port}
+    if mtp is not None and old.get("mtp_off") and "--mtp" not in old_args:
+        cfg["mtp_off"] = str(mtp)                      # (switched off on the Models page: kept off)
+    elif mtp is not None:
+        args += ["--mtp", str(mtp)]
     if vision:                                         # (the server adds --vision and caps a picture to the chunk)
         cfg["vision"] = vision
         if "--chunk" in args[:-1] and int(args[args.index("--chunk") + 1]) < GEMMA4_IMAGE_TOKENS:
@@ -4448,7 +4478,7 @@ def main() -> int:
     ap.add_argument("--drafting", choices=("measure", "on", "off"),
                     help="the MTP drafter: measure = the speed calibration keeps it only if it is faster on this PC "
                          "(the default with --yes; asked otherwise), on = draft with it, off = without it - both skip "
-                         "the measuring")
+                         "the measuring.  Gemma 4: its MTP drafter is downloaded and on unless off")
     ap.add_argument("--no-speed-calibration", action="store_true",
                     help="the same as --drafting on: draft with the drafter without measuring it")
     ap.add_argument("--config", type=Path, help="the installed JSON config to start (its run-mantissa-<model>.sh does), or "
