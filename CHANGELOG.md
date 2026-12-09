@@ -116,6 +116,43 @@ requests and the settings shared with other apps left the setting out. The page 
 model has loaded, and keeps the setting in requests meanwhile; the answer that loads the model gets the bans and the
 note that tells the model about them, as the others.
 
+**Fixes that Project Maya made after the separation, in code Mantissa still shares with it** (each checked in
+Mantissa's own code first):
+- **Inkling 2 with tools: a tool's result reaches the model with the tool's name again.** The OpenAI and Anthropic
+  adapters dropped a result's `tool_call_id` / `tool_use_id` and its name, so Inkling's template wrote the result as
+  `<|message_tool|>` with no tool; Project Maya saw the model then answer the next turn with nothing. Other models'
+  prompts are unchanged.
+- **Two requests at the same moment right after a start no longer fail with a 500** (Maya #1466): the second one read
+  the prompt memo while the first was still building it, as when several agent sessions resume together.
+- **A small `max_tokens` keeps room for the answer with no thinking budget set** (Maya #1397), the default since 2.0.0:
+  under 1,024 tokens the limit is the budget, less the reserve kept for the answer, as it already was with a budget.
+  Before, a title's or a JSON reply's few hundred tokens could all go to the thinking (Qwen4-35B-A3B; Inkling's engine
+  has no thinking budget yet).
+- **An engine that crashes, or stops itself with its own error, is no longer explained as a lack of RAM** (Maya #1306,
+  #1533): the note names the crash (`0xC0000005` on Windows, SIGSEGV) or the engine's own last line.
+- **`--parallel` with every Inkling expert in VRAM:** a card with no memory left for one more CUDA graph ran on without
+  graphs instead of ending the engine (Maya #1196).
+- **A setup again keeps the server's settings** (Maya #1089): the port the page moved to, the model management, the idle
+  unload, the loop guard, the output limit fitted to the context, the thinking budget set on the dashboard and
+  Inkling's Answers at once. A `--port`, `--host` or `--api-key` given to the setup still wins.
+- **A request with no messages, or a message with no role, gets a 400** in plain words instead of a closed connection
+  (Maya #1290).
+- **The picture folders in the temp directory (`mantissa-vision-*`) are removed** when the server ends, and the ones
+  earlier runs left behind are cleaned at start (Maya #1180).
+- **Linux: a SIGTERM to the server started by `mantissa.py` ends it with 0**, not an abort.
+- **A model loaded from the Models page after a long idle is no longer unloaded at once** (Maya #1527): the idle time
+  counts from the load. A request that arrives while the model loads or reloads waits for it (up to 10 minutes)
+  instead of a 503 that agents' clients and proxies such as LiteLLM gave up on. `MANTISSA_IDLE_UNLOAD_S` sets the idle
+  unload for every model, for a switch to a config that does not say it; a config's own `"idle_unload_s"` still wins.
+- **Inkling 2: the relative position bias at the edge of its reach in a verify window** (maya-inkling-mini #13): a
+  window's earlier tokens lost it for up to T - 1 keys at the far edge, every 16 positions; the drafts' check now
+  gives each token its own, as one token at a time does. The effect on answers was small.
+- **Windows: a build after a second Visual Studio was installed links again** (Maya #1367): the CMake cache kept the
+  first one's compiler while the headers and libraries came from the other (LNK1120: `__std_rotate`, ...). A cache
+  made with another Visual Studio or MSVC version is now cleared before configuring.
+- **Inkling 2: `tool_choice: "required"` with one tool offered calls it** (Maya #1171), as naming the tool does. With
+  several tools Inkling can still answer in text: holding it to a call needs a logit bias, which its engine has not.
+
 **Fewer Chinese characters and English words in Qwen4's Italian.** Qwen4-35B-A3B mixes other languages' words into
 its answers (in BF16 too, on every engine). The engine now applies yi-sudo's language correction (qwen4-langfix,
 Apache-2.0): it reads from the model's own state which language is being written and lowers the scripts that language
