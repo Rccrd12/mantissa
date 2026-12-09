@@ -1776,6 +1776,16 @@ struct Engine {
         slot_key[slot] = key;
         return slot;
     }
+    // the slot take_slot would give up under lfu (none: -1), without giving it up
+    int lfu_victim() const {
+        int best = -1;
+        for (int sl = 0; sl < n_slots; ++sl) {
+            const int k2 = slot_key[sl];
+            if (k2 < 0 || touched[k2] == epoch) continue;
+            if (best < 0 || score[k2] < score[slot_key[best]]) best = sl;
+        }
+        return best;
+    }
     // the compute stream goes on once the slot's admission copy (if one is on its way) has landed
     void slot_ready(int slot) {
         if (slot_pending[slot]) {
@@ -1973,6 +1983,13 @@ struct Engine {
             *d_log = nullptr, *h_log = nullptr, *m_pid = nullptr, *m_pid_d = nullptr;
     void *d_xscr = nullptr, *d_zq = nullptr;
     int dev_cap = 0, log_T = 0;
+    // A copy into the cache costs the link and host memory's bandwidth that the CPU lane reads with: one admitted at
+    // the decode's every miss (2 a layer, 60 a token) churns a cache that holds a seventh of the experts.  So an
+    // expert comes in only when its use (--policy lfu's score) is dev_gain times the one it would push out (always into
+    // a free slot), and at most dev_admit_max a pass.  MANTISSA_G4_ADMIT_GAIN, MANTISSA_G4_ADMIT_MAX.
+    double dev_gain = 1.5;
+    int dev_admit_max = 8;
+    long dev_skipped = 0;
     std::vector<strata::kernels::NativeExpertLayout> nel;
     std::thread bell_thr;
     std::atomic<bool> bell_stop{false}, bell_nap{false};
@@ -1986,6 +2003,8 @@ struct Engine {
     }
     void dev_init() {
         if (const char* v = std::getenv("MANTISSA_G4_DEV_ROUTE")) dev_route = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_ADMIT_GAIN")) dev_gain = std::max(0.0, std::atof(v));
+        if (const char* v = std::getenv("MANTISSA_G4_ADMIT_MAX")) dev_admit_max = std::max(0, std::atoi(v));
         if (!dev_route || !pool || n_slots == 0 || c.sigmoid || c.n_expert > kRouteMaxE || c.n_used > 32) return;
         const int E = c.n_embd;
         int ffe_max = 0;
@@ -2111,6 +2130,7 @@ struct Engine {
         if (log_T > 0) {
             const int K = c.n_used, n = log_T * K;
             bool rec = true;
+            int adm_all = 0;
             for (int li = 0; li < c.n_layers; ++li) {
                 if (L[li].dense) continue;
                 ++epoch;
@@ -2130,10 +2150,15 @@ struct Engine {
                     const int key = li * c.n_expert + uniq[j];
                     const bool was = tab_now[key] != 0;
                     if (lookup(key) >= 0) { if (was) ++hits; continue; }
-                    if (adm >= admit_per_layer) continue;
+                    if (adm >= admit_per_layer || adm_all >= dev_admit_max) { ++dev_skipped; continue; }
+                    if (lfu && free_slots.empty()) {
+                        const int v = lfu_victim();
+                        if (v < 0 || score[key] < dev_gain * score[slot_key[v]]) { ++dev_skipped; continue; }
+                    }
                     if (rec) { CK(cudaEventRecord(ev_now, s)); rec = false; }
                     admit(li, uniq[j], ev_now);
                     ++adm;
+                    ++adm_all;
                 }
             }
             log_T = 0;
