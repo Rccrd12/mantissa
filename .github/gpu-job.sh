@@ -529,6 +529,15 @@ MSGS
   say '```'
 fi
 
+# room on the runner's disk: LIST folders under ~/mantissa-models to delete (a name each, no path)
+if want rmmodels; then
+  for d in ${LIST:-}; do
+    case "$d" in */*|.*|"") say "- rmmodels: $d skipped (a folder's name only)"; continue ;; esac
+    [ -d "$HOME/mantissa-models/$d" ] && rm -rf "$HOME/mantissa-models/$d" && say "- deleted ~/mantissa-models/$d"
+  done
+  df -h "$HOME" | tail -1 >> "$S"
+fi
+
 # llama.cpp's sources at origin/master (LIST: paths in its tree; a path ending in / lists that folder, grep:PATTERN:PATH
 # greps it) - the reference for a part we write ourselves
 if want llsrc; then
