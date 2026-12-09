@@ -93,6 +93,8 @@ class Names(unittest.TestCase):
         self.assertIsNone(H.quant_of("mmproj-BF16.gguf"))
         self.assertIsNone(H.quant_of("mtp-gemma-4-26B-A4B-it.gguf"))
         self.assertIsNone(H.quant_of("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"))
+        self.assertIsNone(H.quant_of("dspark-Inkling-2-Mini-Q8_0.gguf"))
+        self.assertIsNone(H.quant_of("dspark/dspark-Inkling-2-Mini-Q8_0_Old.gguf"))
         self.assertIsNone(H.quant_of("model.gguf"))
 
 
