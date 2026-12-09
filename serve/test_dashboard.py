@@ -122,6 +122,17 @@ class Dashboard(unittest.TestCase):
         self.engine.info.update(mtp=1)
         self.assertEqual(json.loads(self.req("GET", "/metrics")[2])["engine"]["speculation"], ["MTP"])
 
+    def test_a_page_that_shows_no_hardware_is_no_look(self):
+        """`?hw=0` (the chat page's poll): the readings come, but the sampler is not woken to read the GPU again."""
+        from types import SimpleNamespace
+        looks = []
+        self.svc.telemetry = SimpleNamespace(snapshot=lambda look=True: looks.append(look) or
+                                             {"now": {"gpu_util": 3}, "history": {}, "static": {}})
+        for path in ("/metrics", "/metrics?hw=0", "/metrics?requests=all&hw=0", "/metrics?requests=all"):
+            s, _, b = self.req("GET", path)
+            self.assertEqual((s, json.loads(b)["hardware"]["gpu_util"]), (200, 3))
+        self.assertEqual(looks, [True, False, False, True])
+
     def test_stat_lines_carry_the_draft_counts_and_the_ssd_bytes(self):
         # the engine's STAT lines: live draft_acc / draft_off and disk_gb reach the
         # Monitor's tiers.now as numbers
@@ -527,7 +538,7 @@ class GpuMap(unittest.TestCase):
         eng.vram, eng.proc = [self.r], SimpleNamespace(pid=100)
         svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         card = self.card(24 * GB, {100: 23 * GB})
-        svc.telemetry = SimpleNamespace(snapshot=lambda: {"now": {"gpu_mem_used": 24 * GB, "vram": [card]},
+        svc.telemetry = SimpleNamespace(snapshot=lambda look=True: {"now": {"gpu_mem_used": 24 * GB, "vram": [card]},
                                                           "history": {}, "static": {}})
         m = svc.metrics()
         self.assertNotIn("vram", m["hardware"])                  # (the processes stay in the server)
@@ -666,6 +677,20 @@ class PageLogic(unittest.TestCase):
                                encoding="utf-8", timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_the_poll_asks_the_hardware_only_where_it_is_shown(self):
+        got = self.node("""
+const out = {};
+out.chat = sv.looksAtHardware({view: "chat", settings: null}, false);
+out.monitor = sv.looksAtHardware({view: "monitor", settings: null}, false);
+out.models = sv.looksAtHardware({view: "models", settings: null}, false);
+out.settings = sv.looksAtHardware({view: "chat", settings: "about"}, false);
+out.hidden = sv.looksAtHardware({view: "monitor", settings: null}, true);
+out.urls = [sv.metricsUrl(false, true), sv.metricsUrl(false, false), sv.metricsUrl(true, false), sv.metricsUrl(true, true)];
+console.log(JSON.stringify(out));""")
+        self.assertEqual({k: got[k] for k in ("chat", "monitor", "models", "settings", "hidden")},
+                         {"chat": False, "monitor": True, "models": True, "settings": True, "hidden": False})
+        self.assertEqual(got["urls"], ["metrics", "metrics?hw=0", "metrics?requests=all&hw=0", "metrics?requests=all"])
 
     def test_presets_are_each_models_published_sampling(self):
         # Qwen4: its card's two sets (thinking on, off) and Exact; Inkling: its own (Unsloth's) and Exact; the built-in

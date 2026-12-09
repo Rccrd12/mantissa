@@ -145,6 +145,19 @@ sm_120f, with CUDA 13); the other cards compute the same bits in software. Where
 the Italian test's errors 10.1 against 9.4 per 1,000 words (within the noise: INT8 10.6 in the same blind count),
 prompts 0-2% faster, decode the same. It is also in the Models page's KV cache and in `--kv`.
 
+**Low memory, for a PC you use while the model is loaded.** On the 32 GB laptop, with the model only loaded, the PC
+stuttered, typing most of all: the experts' RAM tier (11.3 GiB for GSQ-RCO IQ3_XXS) is locked and all registered with
+CUDA, so 14.7 GB free before the load became 3.3 GB after, and Windows wrote the user's programs out to the SSD (up to
+61,000 pages a second) and read them back, three to four times as often as without the model, whenever they were used
+again. The Models page's engine settings now have **Low memory** (off by default, `MANTISSA_SPILL=1`): when the free
+RAM falls under 4 GB (10% of the RAM on a larger PC) the experts the GPU already holds, then the least used, give
+their pages back and are read from the model file if they are needed; when the RAM is free again they come back. It
+is watched between requests too, every 250 ms, not only while an answer is written, and so that part of the tier can
+go, CUDA registers 20% of the RAM instead of 40% (the CPU reads the rest as fast). Off, every expert stays in RAM as
+before. The window also stops reading the GPU through NVML once a second for numbers only the Monitor, the Models
+page and Settings show: the chat page and a hidden window leave it alone (the measurement found no system hitch from
+those readings, but they were work for nothing).
+
 **Formulas are drawn, not written as plain text.** The chat page asks the model to write math as `$…$` or `$$…$$` in
 standard LaTeX, with the same sentence Lumo sends every model, at the end of each chat's system message (after the
 chat's own instructions). Without it the model wrote `lim(x→0) (e^x − 1)/x²`, which the page has nothing to draw from;

@@ -456,7 +456,10 @@ function qwenFields(m, d, s, ch, gpus) {
       html`<${Row} label="Experts in RAM" flag="MANTISSA_EXPERT_RAM_GB" changed=${ch("ram_gb")}
         hint="RAM for experts that don't fit on the GPU. Empty: all that is free."
         warn=${whole(d.ram_gb) ? null : "A whole number of GB, or empty."}>
-        <${Num} label="Experts in RAM" value=${d.ram_gb} ph="auto" unit="GB" on=${(v) => setDraft({ram_gb: v})}/><//>`]},
+        <${Num} label="Experts in RAM" value=${d.ram_gb} ph="auto" unit="GB" on=${(v) => setDraft({ram_gb: v})}/><//>`,
+      html`<${Row} label="Low memory" flag="MANTISSA_SPILL" changed=${ch("low_memory")}
+        hint="Frees RAM for other apps when it runs low. Answers may slow then.">
+        <${Switch} label="Low memory" on=${!!d.low_memory} onChange=${(v) => setDraft({low_memory: v})}/><//>`]},
     {label: "Prompts and cache", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill" changed=${ch("prefill")}
         hint="Auto takes the largest chunk the expert pool can lend."
