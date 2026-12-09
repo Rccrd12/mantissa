@@ -65,6 +65,47 @@ experts in the GPU's cache instead of 2590. Measured alone (the MTP drafter, 3 r
 nothing on chat and prose and ~6% on the basalt-bench conversation. The setup's measurement still compares Auto with the
 MTP drafter on this PC and keeps the MTP drafter if that is 5% faster.
 
+**Prompts read up to 29% faster: Strata's fused int8 kernels for the prompt's experts.** Reading a prompt, the
+experts of every layer now run in the kernels Strata uses for them (MIT, github.com/Niko1221/Strata, commit 3c18849,
+copied unchanged in `third_party/strata_fused/` with its license): the tokens grouped by expert on the GPU, their
+activations in int8, gate, up and down straight from the model's i-quant blocks with no FP16 copy of the weights. They
+cover experts of 2048 x 512 in IQ2_XXS ... IQ3_S, so every layer of ISTA-DASLab's GSQ-RCO IQ3_XXS but its one IQ1_M
+layer, which keeps the FP16 path; any other file keeps the path it had. A long prompt is also cut in chunks of equal
+size, as Strata does (5,500 tokens with chunks of 4096: two of 2,750, not 4,096 and 1,404). Measured on the 8 GB laptop
+(RTX 5070 Laptop, GSQ-RCO IQ3_XXS, KV int8, chunks of 4096), prompt tok/s, with them and without:
+
+| | 2,200 tokens | 5,500 | 16,384 |
+|---|---|---|---|
+| now | **1296** | **1700** | **2078** |
+| without the fused kernels | 1016 | 1319 | 1677 |
+| Strata (same file and settings) | 1549 | 1787 | 2477 |
+
+Decode is unchanged. The answers change slightly, as MMQ's did: teacher-forced over 564 positions of a 4,500-token
+prompt (RTX 5060), the KL to the FP16 path is 0.0134 with the fused kernels and 0.0152 with MMQ (the path of before), the
+top-1 token the FP16 path's in 95.7% and 96.3% of positions. `MANTISSA_PF_FUSED=0` keeps the path of before,
+`MANTISSA_PREFILL_EQUAL=0` the chunks of before.
+
+**Prompts with the NVFP4 KV cache up to 17% faster: its attention on tensor cores.** The NVFP4 cache (the setup's
+choice on RTX 50 cards past 20K tokens of context) read a prompt's attention with the decode kernel, one query at a
+time: 2.4 s of a 16K prompt on the RTX 5060, against 0.5 s with an int8 cache. A new kernel reads it as the int8 one
+does (each warp gathers its quarter of a row one chunk ahead), turns the 4-bit codes and their scales into FP16 in
+registers, exactly (every NVFP4 value is an FP16 value), and multiplies on tensor cores: 0.8 s. On the int8 cache the
+attention now runs Strata's v3 kernel (MIT, both products on INT8 tensor cores): 0.8 s to 0.5 s at 16K. The Q4_0
+cache's prompt attention also moves off the decode kernel (its values rounded to FP16 as they are gathered). Measured
+on the RTX 5060 (GSQ-RCO IQ3_XXS, chunks of 4096), prompt tok/s:
+
+| | 2,200 tokens | 5,500 | 16,384 |
+|---|---|---|---|
+| NVFP4 cache, now | **1161** | **1495** | **2369** |
+| NVFP4 cache, before | 1151 | 1474 | 2032 |
+| int8 cache, now | | | 2346 |
+| int8 cache, before | | | 2316 |
+
+Decode is unchanged. Against the kernels they replace, on synthetic caches, the new ones are as close to an FP64
+reference as the FP32 ones (`qsa_prompt_attn_parity`); in the model, an FP32-level change of summation order moves
+the teacher-forced logits by a KL of ~0.01-0.02 whichever kernel changes. `MANTISSA_PROMPT_ATTN_FP4=0`,
+`MANTISSA_PROMPT_ATTN_Q4=0` and `MANTISSA_PROMPT_ATTN_IMMA=0` keep the kernels of before.
+
 **Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
 windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
 
