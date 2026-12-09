@@ -323,7 +323,8 @@ bool dequant_bf16_supported(int ggml_type) noexcept {
 
 namespace {
 // plan v0.3 P6: the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
-bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29; }
+// (+ IQ1_S, Q4_1, Q5_1, Q2_K, MXFP4: unsloth's UD-IQ1_S, UD-Q2_K_XL and MXFP4_MOE quants, iq_kernels.cu's dq_dispatch)
+bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29 || t == 19 || t == 3 || t == 7 || t == 10 || t == 39; }
 }  // namespace
 
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
