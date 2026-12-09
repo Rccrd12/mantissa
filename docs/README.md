@@ -12,6 +12,7 @@ Every page in this folder, by what you want to do. Back to the [README](../READM
 - [SETUP.md](SETUP.md): what the first run does, starting again and updating, the setup's options, and the fix for each build failure.
 - [MODELS.md](MODELS.md): the models (Qwen4-35B-A3B and Inkling), their files, what they need and what is special about each.
 - [WINDOWS.md](WINDOWS.md): installing and running on Windows 10/11.
+- [TROUBLESHOOTING.md](TROUBLESHOOTING.md): didn't work as expected? Slow answers, a short context, crashes, a model that won't load, and how to tell us.
 
 ## Use it
 

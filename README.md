@@ -12,7 +12,8 @@ Double-click <code>Mantissa-Setup.exe</code>, start Mantissa from the Start menu
 <a href="docs/models/qwen4-35b-a3b.md"><b>Qwen4-35B-A3B: the full guide</b></a> ·
 <a href="docs/models/inkling-2-mini.md"><b>Inkling 2 Mini: the full guide</b></a> ·
 <a href="#quick-start"><b>Quick start</b></a> ·
-<a href="https://github.com/Rccrd12/mantissa/releases"><b>Releases</b></a>
+<a href="https://github.com/Rccrd12/mantissa/releases"><b>Releases</b></a> ·
+<a href="docs/TROUBLESHOOTING.md"><b>Didn't work as expected?</b></a>
 </p>
 
 <p align="center"><img src="docs/media/mantissa-demo.gif" width="960" alt="Mantissa writing a Python script with Qwen4-35B-A3B (IQ3_XXS) at about 85 tok/s on an 8 GB laptop GPU, then its Monitor"><br>
@@ -114,6 +115,16 @@ The first run checks the PC, builds the engine, asks before downloading the mode
 To work on the app's look with no model and no GPU, `START-UI-DEV.bat` (`./ui-dev.sh` on Linux) opens it with a mock engine that writes sample answers.
 
 Both answer as an OpenAI- and Anthropic-compatible server. Numbers from your own card are welcome as a [Speed report](https://github.com/Rccrd12/mantissa/issues/new?template=speed_report.yml). The rest of the docs: [models](docs/MODELS.md), [setup](docs/SETUP.md), [settings](docs/SETTINGS.md), [Windows](docs/WINDOWS.md), [use it on your phone](docs/PHONE.md) (at home or over Tailscale, with a PIN or a password).
+
+## Contributing
+
+Help is welcome, most of all numbers from cards we have not measured.
+
+* **A speed report:** `./mantissa.sh --bench`, then `--report` (Windows: `START-MANTISSA.bat`), in a [speed report](https://github.com/Rccrd12/mantissa/issues/new?template=speed_report.yml). Name the quant beside every tok/s: two speeds on different quants don't compare.
+* **A bug:** check [Didn't work as expected?](docs/TROUBLESHOOTING.md) first, then run `--report` right after the problem and attach `mantissa-report.txt` to a [bug report](https://github.com/Rccrd12/mantissa/issues/new?template=bug_report.yml).
+* **A pull request:** one topic, based on `main`, with numbers before and after on your hardware.
+
+How to measure, what a pull request needs and where help is most welcome: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Credits
 
