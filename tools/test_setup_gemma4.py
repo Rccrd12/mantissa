@@ -160,6 +160,7 @@ class SetUp(unittest.TestCase):
                 patch.object(mantissa, "GEMMA4_EXE", self.exe), patch.object(mantissa, "choose", choose), \
                 patch.object(mantissa, "check_pc", return_value={"gpus": gpus}), \
                 patch.object(mantissa, "gemma4_whole", lambda p: p.is_file()), \
+                patch.object(mantissa, "gemma4_hf_form", return_value=None), \
                 patch.object(mantissa, "write_run_script", lambda p, port: self.d / "run.bat"), \
                 patch.object(mantissa, "configs", return_value=[]), \
                 patch.dict(sys.modules, {"strata_tokenizer": st}), \
@@ -219,7 +220,7 @@ class SetUp(unittest.TestCase):
                     patch.object(mantissa, "step"), patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
                 cfg = json.loads(mantissa.set_up(a, {}).read_text())
         self.assertEqual(picked, {"options": ["UD-IQ3_XXS  11.4 GB", "UD-IQ4_XS  13.6 GB", "UD-Q4_K_XL  17.0 GB",
-                                              "UD-Q5_K_XL  21.2 GB"], "default": 2})
+                                              "UD-Q5_K_XL  21.2 GB", "Another file ..."], "default": 2})
         self.assertEqual(cfg["installer"]["quant"], "UD-IQ4_XS")
         self.assertTrue(cfg["args"][1].endswith("gemma-4-26B-A4B-it-UD-IQ4_XS.gguf"))
         self.assertEqual(mantissa.Q.config_label(cfg), "Gemma-4-26B-A4B · unsloth UD-IQ4_XS")
@@ -234,6 +235,104 @@ class SetUp(unittest.TestCase):
         self.assertIsNone(cfg_path)
         self.assertEqual(offer.call_args[0][4]["repo"], "unsloth/gemma-4-26B-A4B-it-GGUF")
         self.assertEqual(offer.call_args[0][4]["file"], "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf")
+
+
+
+def fake_hf(check_ok=True, split=False, calls=None):
+    """tools/hf_quant.py as Hugging Face would answer it for the repo (no network)."""
+    hf = types.ModuleType("hf_quant")
+    names = {q: f"gemma-4-26B-A4B-it-{q}.gguf" for q in ("UD-IQ3_XXS", "UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q6_K", "Q8_0",
+                                                          "UD-Q5_K_XL")}
+    sizes = {"UD-IQ3_XXS": 11416548832, "UD-IQ4_XS": 13597177568, "UD-Q4_K_XL": 17010980576,
+             "UD-Q5_K_XL": 21217769184, "UD-Q6_K": 23172478688, "Q8_0": 26859861728}
+    hf.commit = lambda repo, revision="main", opener=None: "c0ffee"
+    hf.tree = lambda repo, sha, opener=None: [{"path": n, "size": sizes[q], "sha256": "ab" * 32}
+                                              for q, n in names.items()]
+    hf.quants = lambda files: {f["path"][len("gemma-4-26B-A4B-it-"):-5]: [f]
+                               for f in sorted(files, key=lambda f: f["size"])}
+
+    def manifest(repo, quant, revision="main", opener=None, look=True):
+        (calls if calls is not None else []).append((quant, look))
+        files = {names[quant]: [sizes[quant], "cd" * 32]}
+        if split:
+            files = {f"{quant}-0000{i}-of-00002.gguf": [1, "ef" * 32] for i in (1, 2)}
+        m = {"repo": repo, "revision": "c0ffee", "folder": "", "files": files}
+        if look:
+            m["check"] = {"ok": check_ok, "problems": [] if check_ok else ["no GPU expert kernel for TQ1_0"],
+                          "types": {"Q6_K": 1}}
+        return m
+    hf.manifest = manifest
+    return hf
+
+
+class Another(unittest.TestCase):
+    """Another of unsloth's files than the four tried: read from Hugging Face, its header checked first."""
+
+    def setUp(self):
+        mantissa.GEMMA4_FOUND.clear()
+        mantissa._gemma4_forms.clear()
+        self.addCleanup(mantissa.GEMMA4_FOUND.clear)
+        self.addCleanup(mantissa._gemma4_forms.clear)
+
+    def quiet(self):
+        return patch.multiple(mantissa, say=lambda *a, **k: None, ok=lambda *a, **k: None)
+
+    def test_by_flag(self):
+        calls = []
+        with patch.dict(sys.modules, {"hf_quant": fake_hf(calls=calls)}), self.quiet():
+            self.assertEqual(mantissa.gemma4_quant(args(gemma4_quant="q6_k"), {}), "UD-Q6_K")
+            self.assertEqual(mantissa.gemma4_quant(args(gemma4_quant="ud-iq4_xs"), {}), "UD-IQ4_XS")   # (a listed one)
+            form = mantissa.gemma4_form("UD-Q6_K")
+        self.assertEqual(calls, [("UD-Q6_K", True)])                     # (its header looked at, once)
+        self.assertEqual(mantissa.gemma4_files("UD-Q6_K")[:2], ("gemma-4-26B-A4B-it-UD-Q6_K.gguf", 23.17))
+        self.assertEqual((form["revision"], form["files"], form["sha256"]),
+                         ("c0ffee", {"gemma-4-26B-A4B-it-UD-Q6_K.gguf": 23172478688},
+                          {"gemma-4-26B-A4B-it-UD-Q6_K.gguf": "cd" * 32}))
+
+    def test_by_model_id(self):
+        a = args(model="gemma-4-26b-a4b-q8_0", gemma4_quant=None)
+        self.assertIsNone(mantissa.model_option(a))
+        self.assertEqual((a.family, a.gemma4_quant), ("gemma4", "Q8_0"))
+        with patch.dict(sys.modules, {"hf_quant": fake_hf()}), self.quiet():
+            self.assertEqual(mantissa.gemma4_quant(a, {}), "Q8_0")
+
+    def test_refused(self):
+        for hf, said in ((fake_hf(check_ok=False), "no GPU expert kernel for TQ1_0"), (fake_hf(split=True), "split in 2"),
+                         (fake_hf(), "has no file")):
+            with self.subTest(said=said), patch.dict(sys.modules, {"hf_quant": hf}), self.quiet(), \
+                    patch.object(mantissa, "fail", side_effect=SystemExit) as fail:
+                with self.assertRaises(SystemExit):
+                    mantissa.gemma4_quant(args(gemma4_quant="UD-Q6_K" if said != "has no file" else "TQ1_0"), {})
+                self.assertIn(said, fail.call_args[0][0])
+        self.assertEqual(mantissa.GEMMA4_FOUND, {})
+
+    def test_from_the_menu(self):
+        asked = []
+
+        def choose(question, intro, options, default, yes, outro=()):
+            asked.append((question, [o[0] for o in options], default))
+            return len(options) - 1 if question == "Which file?" else 1     # Another file ..., then the second one
+
+        with patch.dict(sys.modules, {"hf_quant": fake_hf()}), self.quiet(), patch.object(mantissa, "choose", choose):
+            self.assertEqual(mantissa.gemma4_quant(args(), {}), "Q8_0")
+        self.assertEqual(asked[0][1][-1], "Another file ...")
+        self.assertEqual(asked[1][:2], ("Which other file?", ["UD-Q6_K  23.2 GB", "Q8_0  26.9 GB"]))
+        # a setup again of such a file: offered again, first
+        asked.clear()
+        with patch.dict(sys.modules, {"hf_quant": fake_hf()}), self.quiet(), \
+                patch.object(mantissa, "choose", lambda q, i, o, d, y, outro=(): asked.append(([x[0] for x in o], d)) or d):
+            self.assertEqual(mantissa.gemma4_quant(args(), {"installer": {"quant": "UD-Q6_K"}}), "UD-Q6_K")
+        self.assertEqual(asked[0][0][asked[0][1]], "UD-Q6_K")
+
+    def test_a_listed_file_checked_by_its_sha256(self):
+        with patch.dict(sys.modules, {"hf_quant": fake_hf()}):
+            form = mantissa.gemma4_form("UD-IQ4_XS")
+        self.assertEqual((form["revision"], form["sha256"]), ("c0ffee", {"gemma-4-26B-A4B-it-UD-IQ4_XS.gguf": "cd" * 32}))
+        mantissa._gemma4_forms.clear()
+        broken = types.ModuleType("hf_quant")                              # (no network: by its header, as before)
+        with patch.dict(sys.modules, {"hf_quant": broken}):
+            form = mantissa.gemma4_form("UD-IQ4_XS")
+        self.assertEqual((form["revision"], form["sha256"], form["file"]), ("main", {}, "gemma-4-26B-A4B-it-UD-IQ4_XS.gguf"))
 
 
 if __name__ == "__main__":

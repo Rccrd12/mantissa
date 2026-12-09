@@ -2633,29 +2633,108 @@ def gemma4_id(quant: str) -> str:
 
 
 def gemma4_quant_of(name: str | None) -> str | None:
-    """The quant a --model id names (gemma4_id), or None."""
+    """The quant a --model id names (gemma4_id: a listed one by its id; gemma-4-26b-a4b-<any quant> another of the
+    repo's, looked up there by gemma4_quant), or None."""
     n = str(name or "").strip().lower()
-    return next((q for q in GEMMA4_QUANTS if q != GEMMA4_QUANT and gemma4_id(q) == n), None)
+    hit = next((q for q in GEMMA4_QUANTS if q != GEMMA4_QUANT and gemma4_id(q) == n), None)
+    if hit is None and n.startswith(GEMMA4_IDS[0] + "-") and len(n) > len(GEMMA4_IDS[0]) + 1:
+        hit = n[len(GEMMA4_IDS[0]) + 1:].upper()
+    return hit
+
+
+# another of unsloth's files than GEMMA4_QUANTS lists (--gemma4-quant, "Another file" in the menu): read from Hugging
+# Face (tools/hf_quant.py) - its bytes and sha256 from the API, its header looked at in ranges before the download, and
+# refused when no GPU kernel of mantissa-gemma4 takes its experts.  {quant: (file, GB, about)} once found, and its
+# download form (offer_download's) by quant
+GEMMA4_FOUND: dict = {}
+_gemma4_forms: dict = {}
+
+
+def gemma4_files(quant: str) -> tuple:
+    """(file, GB, about) of a listed quant or of one found on Hugging Face."""
+    return GEMMA4_QUANTS.get(quant) or GEMMA4_FOUND[quant]
+
+
+def gemma4_repo_quants() -> dict:
+    """{quant: GB} of every file the repo has at its head, smallest first (Hugging Face's API)."""
+    import hf_quant
+    files = hf_quant.quants(hf_quant.tree(GEMMA4_REPO, hf_quant.commit(GEMMA4_REPO)))
+    return {q: round(sum(f["size"] for f in fs) / 1e9, 2) for q, fs in files.items()}
+
+
+def gemma4_another(quant: str) -> str:
+    """Another of the repo's files, `quant` as typed (UD- or not, any case): looked up, its header checked (it fails
+    with what is wrong), kept in GEMMA4_FOUND.  Its name in the repo."""
+    import hf_quant
+    say(f"  Looking at {GEMMA4_REPO}'s {quant} on Hugging Face (its header only) ...")
+    try:
+        have = gemma4_repo_quants()
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"Hugging Face could not be read for {GEMMA4_SHOWN}'s files ({e})",
+             f"check the connection, or choose one of {', '.join(GEMMA4_QUANTS)}")
+    want = quant.strip().lower()
+    hit = next((q for q in have if q.lower() in (want, "ud-" + want)), None)
+    if hit is None:
+        fail(f"{GEMMA4_REPO} has no file {quant}", "it has: " + ", ".join(have))
+    if hit in GEMMA4_QUANTS:
+        return hit
+    try:
+        m = hf_quant.manifest(GEMMA4_REPO, hit)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"{GEMMA4_REPO}'s {hit} could not be looked at ({e})", "try again, or choose another file")
+    c = m.get("check") or {}
+    if not c.get("ok"):
+        fail(f"{GEMMA4_SHOWN} {hit} would not run here: " + "; ".join(c.get("problems") or ["its header was not read"]),
+             f"choose another file: {', '.join(GEMMA4_QUANTS)}")
+    if len(m["files"]) != 1 or m.get("folder"):
+        fail(f"{GEMMA4_SHOWN} {hit} is split in {len(m['files'])} files, and mantissa-gemma4 reads one",
+             f"choose another file: {', '.join(GEMMA4_QUANTS)}")
+    (name, (size, sha)), = m["files"].items()
+    GEMMA4_FOUND[hit] = (name, round(size / 1e9, 2), "not tried by Mantissa: its header checked, its experts' types "
+                         "(" + ", ".join(sorted(c.get("types") or {})) + ") have GPU kernels")
+    _gemma4_forms[hit] = {"about": f"{GEMMA4_SHOWN} in unsloth's {hit} GGUF; Gemma terms of use", "repo": GEMMA4_REPO,
+                          "revision": m["revision"], "folder": "", "files": {name: size}, "sha256": {name: sha},
+                          "download_gb": size / 1e9}
+    ok(f"{hit}: {size / 1e9:.1f} GB, its header checked - not tried by Mantissa yet")
+    return hit
 
 
 def gemma4_quant(a, prev: dict) -> str:
-    """The file: --gemma4-quant (or --model's), else the one set up before, else asked where there are more than one
-    (the default first), else the default."""
+    """The file: --gemma4-quant (or --model's: a listed one, or another of the repo's - gemma4_another), else asked
+    where there are more than one (the one set up before, else the default, first; "Another file" lists the repo's
+    others), else the default."""
     q = getattr(a, "gemma4_quant", None)
     if q:
-        if q not in GEMMA4_QUANTS:
-            fail(f"--gemma4-quant {q}: not one of {', '.join(GEMMA4_QUANTS)}")
-        return q
+        hit = next((k for k in GEMMA4_QUANTS if k.lower() in (q.lower(), "ud-" + q.lower())), None)
+        return hit or gemma4_another(q)
     before = str((prev.get("installer") or {}).get("quant") or "")
-    if len(GEMMA4_QUANTS) == 1:
-        return GEMMA4_QUANT
     keys = list(GEMMA4_QUANTS)
-    default = keys.index(before) if before in keys else keys.index(GEMMA4_QUANT)
+    mine = [before] if before and before not in keys else []     # (another file, set up before: offered again)
+    default = keys.index(before) if before in keys else len(keys) if mine else keys.index(GEMMA4_QUANT)
     pick = choose("Which file?", [f"{GEMMA4_SHOWN} in unsloth's GGUFs: a smaller one leaves more VRAM for the experts, "
                                   "a larger one answers a little better."],
                   [(f"{k}  {gb:.1f} GB", "recommended" if k == GEMMA4_QUANT else None, about)
-                   for k, (_, gb, about) in GEMMA4_QUANTS.items()], default, getattr(a, "yes", False))
-    return keys[pick]
+                   for k, (_, gb, about) in GEMMA4_QUANTS.items()] +
+                  [(f"{k}", "set up now", "Not tried by Mantissa: its header is checked again on Hugging Face.")
+                   for k in mine] +
+                  [("Another file ...", None, "Another of unsloth's files for this model, read from Hugging Face: "
+                                              "not tried by Mantissa, its header checked before the download.")],
+                  default, getattr(a, "yes", False))
+    if pick < len(keys):
+        return keys[pick]
+    if pick < len(keys) + len(mine):
+        return gemma4_another(mine[0])
+    try:
+        have = {k: gb for k, gb in gemma4_repo_quants().items() if k not in GEMMA4_QUANTS}
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"Hugging Face could not be read for {GEMMA4_SHOWN}'s files ({e})",
+             f"check the connection, or choose one of {', '.join(GEMMA4_QUANTS)}")
+    if not have:
+        fail(f"{GEMMA4_REPO} has no other file", f"choose one of {', '.join(GEMMA4_QUANTS)}")
+    others = list(have)
+    pick = choose("Which other file?", ["Not tried by Mantissa: its header is checked before anything is downloaded."],
+                  [(f"{k}  {gb:.1f} GB", None, None) for k, gb in have.items()], 0, False)
+    return gemma4_another(others[pick])
 
 
 def gemma4_gpu(pc: dict) -> dict | None:
@@ -2683,7 +2762,7 @@ def set_up_gemma4(a, prev: dict, pc: dict | None, before: dict | None = None) ->
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     quant = gemma4_quant(a, prev)
-    gb = GEMMA4_QUANTS[quant][1]
+    gb = gemma4_files(quant)[1]
     ok(f"file: unsloth's {quant} ({gb:.1f} GB)")
     ctx = choose_context(a, prev_ctx, GEMMA4_CONTEXTS, GEMMA4_DEFAULT_CONTEXT, gemma4_kv_text)
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
@@ -2710,9 +2789,32 @@ def gemma4_kv_text(ctx: int) -> str:
     return f"{ctx * GEMMA4_KV_BYTES / 2**30 + GEMMA4_RING_GIB:.1f} GB of VRAM for its memory, taken from the experts' cache"
 
 
+def gemma4_hf_form(quant: str) -> dict | None:
+    """A listed file's download form from Hugging Face's API (tools/hf_quant.py, no header read): the repo's commit
+    pinned, the file's bytes and sha256 - the download checked against them.  None when the API cannot be read, or it
+    names another file than the list."""
+    try:
+        import hf_quant
+        m = hf_quant.manifest(GEMMA4_REPO, quant, look=False)
+    except Exception:  # noqa: BLE001 - (no network, an API change: the form by the file's own header)
+        return None
+    name = gemma4_files(quant)[0]
+    if list(m.get("files") or {}) != [name] or m.get("folder"):
+        return None
+    size, sha = m["files"][name]
+    return {"about": f"{GEMMA4_SHOWN} in unsloth's {quant} GGUF; Gemma terms of use", "repo": GEMMA4_REPO,
+            "revision": m["revision"], "folder": "", "files": {name: size}, "sha256": {name: sha},
+            "download_gb": size / 1e9}
+
+
 def gemma4_form(quant: str = GEMMA4_QUANT) -> dict:
-    """Gemma 4's GGUF as offer_download's form: unsloth's file at the repo's head, checked by its own header."""
-    name, gb, _ = GEMMA4_QUANTS[quant]
+    """Gemma 4's GGUF as offer_download's form: with its bytes and sha256 from Hugging Face (gemma4_hf_form; a file
+    found there by gemma4_another has its own), else unsloth's file at the repo's head, checked by its own header."""
+    form = _gemma4_forms.get(quant) or gemma4_hf_form(quant)
+    if form is not None:
+        _gemma4_forms[quant] = form
+        return form
+    name, gb, _ = gemma4_files(quant)
     return {"about": f"{GEMMA4_SHOWN} in unsloth's {quant} GGUF; Gemma terms of use", "repo": GEMMA4_REPO,
             "revision": "main", "folder": "", "file": name, "shards": 1, "sha256": {}, "download_gb": gb}
 
@@ -2752,7 +2854,7 @@ def gemma4_model_step(a, d: Path, quant: str = GEMMA4_QUANT) -> Path | None:
     Face's and LM Studio's folders, then every drive by its name: linked into place, or copied after a yes), else
     downloaded after a yes."""
     step(5, f"the model ({GEMMA4_SHOWN})")
-    name, gb, _ = GEMMA4_QUANTS[quant]
+    name, gb, _ = gemma4_files(quant)
     gguf = d / name
     if not gemma4_whole(gguf) and not getattr(a, "no_search", False):
         src = next((p for p in MI.elsewhere(name, GEMMA4_REPO) if gemma4_whole(p)), None)
@@ -2833,7 +2935,7 @@ def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pat
 
 def gemma4_on_pc(models: Path, quant: str = GEMMA4_QUANT) -> bool:
     """A Gemma 4 GGUF is on this PC: in the models folder, or where Hugging Face or LM Studio keep it."""
-    name = GEMMA4_QUANTS[quant][0]
+    name = gemma4_files(quant)[0]
     return any(gemma4_whole(p) for p in [models / GEMMA4_DIR / name] + MI.elsewhere(name, GEMMA4_REPO))
 
 
@@ -3954,8 +4056,9 @@ def main() -> int:
     ap.add_argument("--no-search", action="store_true",
                     help="the setup does not look on this PC for the model's files before downloading them (it looks "
                          "where Lumo does: Hugging Face's and LM Studio's folders, then every drive, by name and size)")
-    ap.add_argument("--gemma4-quant", choices=list(GEMMA4_QUANTS), default=None,
-                    help=f"Gemma 4 26B-A4B's file (default {GEMMA4_QUANT}; implies --model {GEMMA4_IDS[0]})")
+    ap.add_argument("--gemma4-quant", default=None, metavar="QUANT",
+                    help=f"Gemma 4 26B-A4B's file: {', '.join(GEMMA4_QUANTS)} (default {GEMMA4_QUANT}), or any other of "
+                         f"{GEMMA4_REPO}'s, its header checked on Hugging Face first; implies --model {GEMMA4_IDS[0]}")
     ap.add_argument("--download-model", action="store_true",
                     help="download the model without asking (the commands and the size are still printed)")
     ap.add_argument("--model", metavar="MODEL",
