@@ -3272,6 +3272,26 @@ class BlockCjk(unittest.TestCase):
         self.assertFalse(svc.cjk_supported())
         self.assertNotIn("logit_bias", calls[0])
 
+    def test_before_the_first_load(self):
+        """Mantissa for Windows starts with no model loaded (--start-unloaded): the engine's INFO logit_bias=1 comes with
+        its start, so /health said no "block_cjk" until then - and the page, which read it once, hid the switch.  The
+        first request, which loads the model, still gets the note; the bans follow once the engine says it applies
+        them."""
+        tok = CjkTok()
+        engine = BudgetEngine(tok, "Hmm.", "Done.")
+        info, engine.info = engine.info, {}
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.standby = lambda: None                       # (not loaded yet)
+        self.assertFalse(svc.cjk_supported())
+        self.assertTrue(svc._cjk_on({"block_cjk": True}))
+        self.assertFalse(svc._cjk_on({"block_cjk": False}))
+        self.assertFalse(svc._cjk_on({}))
+        svc.standby, engine.info = None, info            # (loaded: the engine said it)
+        self.assertTrue(svc.cjk_supported())
+        self.assertTrue(svc._cjk_on({"block_cjk": True}))
+        engine.info = {}                                 # (an engine that does not apply a bias, once it runs)
+        self.assertFalse(svc._cjk_on({"block_cjk": True}))
+
     def test_the_model_is_told(self):
         """Asked in Chinese, its thinking off, at temperature 0, the model began with a stray fragment once its CJK
         tokens were banned (" Les Givral's 2025 ...") and went on from it: the system message now says it."""

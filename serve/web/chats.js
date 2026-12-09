@@ -3,7 +3,7 @@
 // attachments, the context meter and the Markdown export.
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
-import {mcpOn} from "./server.js";
+import {cjkCounts, mcpOn} from "./server.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -449,7 +449,7 @@ export async function answer(resumeJob = null) {
     }
     // the penalties the user set (blank: none sent - no model has any as a standard)
     for (const k of PENALTIES) if (P[k] !== "" && P[k] != null && Number.isFinite(+P[k])) body[k] = +P[k];
-    if (S.health && S.health.block_cjk) body.block_cjk = !!P.block_cjk;   // (Chat settings: out of the answer only)
+    if (cjkCounts(S.health)) body.block_cjk = !!P.block_cjk;   // (Chat settings: out of the answer only)
     if (P.seed) body.seed = +P.seed;
     if (P.max) body.max_tokens = +P.max;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it

@@ -109,6 +109,13 @@ run the same layers as before. `tests/core/layer_kinds_test.cpp` (no GPU) checks
 warnings) are one plain sentence now: what a setting does, not how it works inside; the technical detail moved to the
 tooltips. Nothing else changed: the same settings, the same look. The rules for new text are in `CLAUDE.md`.
 
+**Settings › Chat defaults shows "Block Chinese, Japanese and Korean characters" again in Mantissa for Windows.** The
+app opens with no model loaded, and the engine says it applies token bans only when it starts: the page read the
+server's health before that and kept it, so the switch stayed hidden after the model had loaded, and a chat's
+requests and the settings shared with other apps left the setting out. The page now reads the health again once the
+model has loaded, and keeps the setting in requests meanwhile; the answer that loads the model gets the bans and the
+note that tells the model about them, as the others.
+
 **Fixes that Project Maya made after the separation, in code Mantissa still shares with it** (each checked in
 Mantissa's own code first):
 - **Inkling 2 with tools: a tool's result reaches the model with the tool's name again.** The OpenAI and Anthropic

@@ -4440,10 +4440,12 @@ class Service:
 
     def _cjk_on(self, sampling) -> bool:
         """"block_cjk" for this request: its own when it sends one, else the Chat settings shared with apps - and only
-        where the engine applies it (cjk_supported)."""
+        where the engine applies it (cjk_supported).  With the model not loaded yet (--start-unloaded, Mantissa for
+        Windows) the engine has not said so: this request loads it, and its prompt is made before that - the note goes
+        with it, and the bans follow in run() once the engine has started and said it applies them."""
         own = (sampling or {}).get("block_cjk")
         on = own if isinstance(own, bool) else (self.shared or {}).get("block_cjk") is True
-        return bool(on) and self.cjk_supported()
+        return bool(on) and (self.cjk_supported() or self.standby is not None)
 
     def _loop_guard_on(self, sampling) -> bool:
         """The loop guard for this request: its own "loop_guard" when it sends one, else the server's."""
