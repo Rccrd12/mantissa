@@ -1134,7 +1134,7 @@ function ModelGroup({g, open}) {
         <${RowMenu} m=${m} why=${why}/>`;
   const title = {Draft: !s.draft ? "Drafting is not a setting of this engine here" : undefined, GPU: gpu.title,
                  Size: `${m.quant}, the quant it ${m.running ? "runs" : "starts with"}`};
-  const tab = (id, icon, label, off) => html`<button type="button" class=${`btn btn--secondary btn--sm${sheet === id ? " is-on" : ""}`}
+  const tab = (id, icon, label, off) => html`<button type="button" class=${`btn btn--ghost btn--sm${sheet === id ? " is-on" : ""}`}
       aria-haspopup="dialog" disabled=${!!off} onClick=${() => openSheet(m, id)}><${Icon} name=${icon} sm/>${label}</button>`;
   return html`<${Fold} g=${g} open=${open} cls=${`${m.running ? " is-running" : ""}${loading ? " is-loading" : ""}`} state=${state}
       sub=${`${n} ${n === 1 ? "quant" : "quants"} on ${here("this PC", "your PC")}${s.parallel > 1 ? ` · ${s.parallel} answers at once` : ""}`}
@@ -1144,14 +1144,13 @@ function ModelGroup({g, open}) {
     <div class="mdl-open">
       ${m.running ? html`<${LiveFigures}/>` : null}
       <div class="mdl-acts">
-        <div class="mdl-acts__set" role="group" aria-label=${`${g.name}: its sheet`}>
-          ${tab("engine", "sliders", "Engine settings", !m.ok)}${tab("overview", "info", "Details")}${tab("storage", "disk", "Storage")}</div>
-        ${m.running ? html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => showView("monitor")}><${Icon} name="activity" sm/>Monitor</button>` : null}
-        <code class="mdl-acts__file" title=${[setUpOn(m.written), m.file].filter(Boolean).join(" · ")}>${m.file}</code>
-        ${m.running && MS.data.can_unload && !r ? html`<button type="button" class="btn btn--secondary btn--sm" disabled=${!!busyWord()}
+        ${m.running ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => showView("monitor")}><${Icon} name="activity" sm/>Monitor</button>` : null}
+        ${tab("engine", "sliders", "Engine settings", !m.ok)}${tab("overview", "info", "Details")}${tab("storage", "disk", "Storage")}
+        ${m.running && MS.data.can_unload && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!busyWord()}
           onClick=${() => loadOrUnload(MS.data.loaded ? "unload" : "load")}><${Icon} name=${MS.data.loaded ? "stop" : "refresh"} sm/>${MS.data.loaded ? "Unload" : "Load"}</button>` : null}
         <button type="button" class="btn btn--ghost btn--sm mdl-card__del" aria-haspopup="dialog" aria-label=${`Delete ${titleOf(m)}`}
           disabled=${!!why} title=${why || `Delete ${titleOf(m)} and free its disk space`} onClick=${() => askDelete(m)}><${Icon} name="trash" sm/>Delete</button>
+        <code class="mdl-acts__file" title=${[setUpOn(m.written), m.file].filter(Boolean).join(" · ")}>${m.file}</code>
       </div></div>
   </${Fold}>`;
 }

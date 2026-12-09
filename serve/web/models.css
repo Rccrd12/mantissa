@@ -57,29 +57,18 @@
             transition: grid-template-rows 280ms var(--mt-ease-out, var(--st-ease)), opacity 200ms var(--st-ease); }
 .mdl-body.is-open { grid-template-rows: 1fr; opacity: 1; }
 .mdl-body__in { min-height: 0; overflow: hidden; }
-/* opened: its figures as tiles, then its actions - the sheet's three as one set of keys, Monitor, the config's name, and
-   Unload and Delete at the end */
-.mdl-open { display: flex; flex-direction: column; gap: 14px; padding: 4px 20px 18px 74px; }
-.mdl-live { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
-.mdl-live > span { display: flex; flex-direction: column; gap: 3px; padding: 10px 14px 11px; border-radius: var(--mt-r-ctl, 8px);
-                   background: var(--st-inset); box-shadow: inset 0 0 0 1px var(--st-hair); }
+/* opened: its live figures (the running one), then its actions and its config's name */
+.mdl-open { display: flex; flex-direction: column; gap: 12px; padding: 0 20px 14px 74px; }
+.mdl-live { display: flex; flex-wrap: wrap; gap: 8px 36px; }
+.mdl-live > span { display: flex; flex-direction: column; gap: 2px; }
 .mdl-live small { font-size: var(--st-fs-xs); font-weight: 600; color: var(--st-ink-muted); }
-.mdl-live .mn { font-size: 20px; font-weight: 700; letter-spacing: -.02em; line-height: 1.15; }
+.mdl-live .mn { font-size: 22px; font-weight: 700; letter-spacing: -.02em; line-height: 1.15; }
 .mdl-live .mn__u { font-size: var(--st-fs-xs); }
-.mdl-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.mdl-acts .btn { height: 32px; padding: 0 11px; font-size: var(--st-fs-sm); }
-/* (Engine settings, Details, Storage: joined, one edge round them and a hairline between) */
-.mdl-acts__set { display: inline-flex; border-radius: var(--mt-r-ctl, 8px); box-shadow: var(--mt-ctl-lift, none); }
-.mdl-acts__set > .btn { border-radius: 0; box-shadow: var(--mt-ctl-hi, none); }
-.mdl-acts__set > .btn + .btn { margin-left: -1px; }
-.mdl-acts__set > .btn:first-child { border-radius: var(--mt-r-ctl, 8px) 0 0 var(--mt-r-ctl, 8px); }
-.mdl-acts__set > .btn:last-child { border-radius: 0 var(--mt-r-ctl, 8px) var(--mt-r-ctl, 8px) 0; }
-.mdl-acts__set > .btn:hover, .mdl-acts__set > .btn.is-on { position: relative; z-index: 1; }
-.mdl-acts .btn.is-on { background: var(--mt-ctl-bg-hover); border-color: var(--mt-ctl-bd-hover); color: var(--st-ink); }
-.mdl-acts__file { flex: 1 1 140px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right;
-                  font-size: var(--st-fs-xs); color: var(--mt-ink-faint, var(--st-ink-muted)); }
-.mdl-acts .mdl-card__del { color: var(--st-ink-muted); }
-.mdl-acts .mdl-card__del:not(:disabled):hover { background: var(--st-danger-tint); color: var(--st-danger-text); }
+.mdl-acts { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; margin-left: -10px; }
+.mdl-acts .btn { height: 32px; padding: 0 10px; font-size: var(--st-fs-sm); }
+.mdl-acts__file { flex: 1 1 160px; min-width: 0; margin-left: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right;
+                  font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
+.mdl-card__del:not(:disabled):hover { color: var(--st-danger-text); }
 /* a model's quants, under its line: one a line in the grid's columns (its name under the model's, its size under Size),
    the one the model runs ticked; the quants the setup can download folded under them */
 .mdl-qs { display: flex; flex-direction: column; padding: 0 0 12px; }
@@ -312,7 +301,7 @@
   .mdl-qs__more { margin-left: 8px; }
   .mdl-live { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; }
   .mdl-live .mn { font-size: 19px; }
-  .mdl-acts__file { flex-basis: 100%; order: 9; text-align: left; }
+  .mdl-acts__file { flex-basis: 100%; margin-left: 10px; text-align: left; }
 }
 /* (a phone: Switch to this and its ⋯ under the settings - beside the name, its column squeezed the button over the name) */
 @container mdl (max-width: 480px) {

@@ -141,9 +141,9 @@ buttons fade their hover in.
 
 **The Models page opens one model at a time.** A click on a model's line opens it (its quants, and for the running one
 its live figures) and closes the one open before; a click on it again closes it. The page opens on the running model.
-Every model, not only the running one, has its actions when open: Engine settings, Details and Storage as one set of
-keys, Monitor for the running one, then its config's name, Unload and Delete. The live figures are tiles. A model
-closed while one of its quants downloads shows the download's percentage on its line.
+Every model, not only the running one, has its actions when open (Engine settings, Details, Storage, Delete; Monitor and
+Unload for the running one). A model closed while one of its quants downloads shows the download's percentage on its
+line.
 
 **The thinking box keeps one height while the model thinks.** It grew and shrank with every step (from one line to
 seven and back), and the chat jumped up and down with it. Now it is as tall all along, and the reasoning scrolls
