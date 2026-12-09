@@ -458,7 +458,7 @@ function qwenFields(m, d, s, ch, gpus) {
         warn=${whole(d.ram_gb) ? null : "A whole number of GB, or empty."}>
         <${Num} label="Experts in RAM" value=${d.ram_gb} ph="auto" unit="GB" on=${(v) => setDraft({ram_gb: v})}/><//>`,
       html`<${Row} label="Low memory" flag="MANTISSA_SPILL" changed=${ch("low_memory")}
-        hint="Under 4 GB of free RAM, experts give RAM back to other programs. Answers can be slower then.">
+        hint="Frees RAM for other apps when it runs low. Answers may slow then.">
         <${Switch} label="Low memory" on=${!!d.low_memory} onChange=${(v) => setDraft({low_memory: v})}/><//>`]},
     {label: "Prompts and cache", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill" changed=${ch("prefill")}
