@@ -109,9 +109,22 @@ synthetic0x's Heretic, read on 2026-12-09: IQ1_M to Q3_K_L keep the n-gram table
 since this version; IQ4_XS and up (SMX3_XL, SMX4_L too) in Q5_0 or Q8_0; BF16 is refused (its output head is BF16).
 
 **These files are not measured by Mantissa.** They may run slower or answer worse than the quants listed above, and
-the drafters (Qwen's MTP layer, DFlash 2) are trained on Qwen's own weights: on a fine-tune they guess fewer tokens, so
-the speed they add is smaller. The setup says so, and the Models page names who made the file
+the drafters (Qwen's MTP layer, DFlash 2) are trained on Qwen's own weights: on a fine-tune they may guess fewer tokens,
+so the speed they add may be smaller. The setup says so, and the Models page names who made the file
 (`synthetic0x Heretic IQ4_XS`).
+
+On Heretic IQ4_XS they guess as many as on unsloth's UD-IQ4_XS (RTX 5060 8 GB, 2026-12-09, greedy, 256 tokens a
+prompt; tokens a round, the drafter's tokens plus the model's own):
+
+| Prompt | no drafter | MTP: Heretic / unsloth | DFlash 2: Heretic / unsloth | Heretic's own MTP layer |
+| --- | --- | --- | --- | --- |
+| code | 1.88 | 2.47 / 2.69 | 3.94 / 3.77 | 2.32 |
+| math | 1.89 | 2.66 / 2.64 | 4.44 / 4.59 | 2.39 |
+| chat | 1.57 | 1.80 / 1.83 | 1.90 / 1.77 | 1.66 |
+| async code | 1.86 | 2.53 / 2.49 | 3.58 / 3.67 | 2.34 |
+
+The MTP layer synthetic0x publishes beside its quants (`mtp-Qwen4-35B-A3B-Heretic-Q8_0.gguf`) guesses fewer than Qwen's
+updated layer, which the setup uses for every quant.
 
 ## Inkling 2 Mini
 

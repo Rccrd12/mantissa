@@ -18,6 +18,14 @@ file may have any name, and a gated repository is read with your Hugging Face to
 or answer worse, and that the drafters, trained on Qwen's weights, may guess fewer of their tokens.
 [MODELS.md](docs/MODELS.md#files-of-anyone-elses).
 
+**llama.cpp's own IQ4_XS and IQ3_XXS quants of Qwen4-35B-A3B start.** The pack turned every PLE key but a Q2_0 one
+into BF16, while the engine reads an IQ3_XXS or IQ4_XS key from the GGUF itself: on such a file (synthetic0x's Heretic
+IQ4_XS) the setup finished and the engine stopped at load ("native dense: incompatible matrix
+blk.1.ple_key.weight"). The pack now leaves those keys to the engine. The MTP drafter's build from Qwen's layer is
+tried twice (it died part way once on a vast.ai runner), and a model file without its own MTP layer to fall back to
+stops the setup saying so. Measured on Heretic IQ4_XS: the drafters guess as many tokens as on unsloth's UD-IQ4_XS
+([MODELS.md](docs/MODELS.md#files-of-anyone-elses)).
+
 **Inkling 2 Mini and Gemma 4 from anyone's files too.** The same for the other two models: `--inkling-repo` /
 `--gemma4-repo ORG/NAME` (with `--inkling-quant` / `--gemma4-quant`), `--inkling-gguf` / `--gemma4-gguf FILE`, and "A
 file of anyone else's" in the terminal's menu. The header is checked first (the architecture, the experts' and the
