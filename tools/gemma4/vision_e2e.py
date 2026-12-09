@@ -180,9 +180,12 @@ def main():
     print("answer 2: " + ans2.strip().replace("\n", " / ")[:400])
     start = int(pp2[0].split()[-1]) if pp2 else 0
     print(f"  went on from position {start} of {len(ids2)} (the first request's prompt: {len(ids1)})")
-    if start < len(ids1) - 1:
+    # (the template writes the answer back without what the model wrote around it, so the shared start ends inside
+    # the first prompt's last turn: reuse means the engine went on past the picture, not past the whole prompt)
+    pic_end = max(i for i, t in enumerate(ids1) if t == eoi[0]) + 1
+    if start < pic_end:
         ok = False
-        print("  the context (with its picture) was not reused")
+        print(f"  the context (with its picture, positions up to {pic_end}) was not reused")
     if "triangle" not in ans2.lower() or "green" not in ans2.lower():
         ok = False
         print("  the second answer does not say a green triangle")
