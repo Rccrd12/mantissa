@@ -625,6 +625,47 @@ MSGS
 fi
 
 # room on the runner's disk: LIST folders under ~/mantissa-models to delete (a name each, no path)
+# Gemma 4's pictures end to end (tools/gemma4/vision_e2e.py): unsloth's mmproj-F16.gguf (downloaded once),
+# mantissa-vision built from llama.cpp at setup's pinned commit (a worktree of the runner's llama.cpp, built once and
+# kept), then the engine with --serve --vision: VLEND, the encoder on the GPU, VRECLAIM, GENI, a follow-up question
+if want vision && [ -n "$ENG" ]; then
+  say ""
+  say "### Gemma 4 vision"
+  say ""
+  say '```'
+  MMP="$G/mmproj-F16.gguf"
+  if [ ! -f "$MMP.ok" ]; then
+    curl -sS -L --fail -C - -o "$MMP" "https://huggingface.co/$HF/resolve/main/mmproj-F16.gguf" && touch "$MMP.ok"
+    say "- downloaded mmproj-F16.gguf ($(du -h "$MMP" | cut -f1))"
+  fi
+  PIN=$(grep -m1 '^LLAMA_CPP_COMMIT' setup.py | cut -d'"' -f2)
+  LP=$HOME/llama-pin
+  if [ ! -d "$LP" ]; then
+    git -C "$G/llama.cpp" fetch -q origin "$PIN" 2>&1 | tail -2 >> "$S"
+    git -C "$G/llama.cpp" worktree add -f --detach "$LP" "$PIN" > /dev/null 2>&1 || say "- llama.cpp $PIN: no worktree"
+  fi
+  VB=$HOME/vision-build
+  VEXE=$VB/bin/mantissa-vision
+  t0=$(date +%s)
+  if "$PY" tools/vision/mtmd_patch.py "$LP" > "$OUT/vision-build.log" 2>&1 &&
+     cmake -S tools/vision -B "$VB" -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR="$LP" -DSTRATA_VISION_CUDA=ON \
+       -DCMAKE_CUDA_ARCHITECTURES=120 >> "$OUT/vision-build.log" 2>&1 &&
+     cmake --build "$VB" --target mantissa-vision -j 36 >> "$OUT/vision-build.log" 2>&1 && [ -x "$VEXE" ]; then
+    say "- mantissa-vision built ($(( $(date +%s) - t0 )) s, llama.cpp ${PIN:0:9})"
+    timeout 1800 "$PY" tools/gemma4/vision_e2e.py "$ENG" "$G/$F" "$MMP" "$VEXE" > "$OUT/vision.txt" 2>&1
+    say "- vision e2e: exit $?"
+    grep -vE '^T |^\s*$' "$OUT/vision.txt" | grep -vE '^gemma4: (layer|expert)' | tail -40 | cut -c1-400 >> "$S"
+    if want blocksab; then
+      timeout 1800 "$PY" tools/gemma4/vision_e2e.py "$ENG" "$G/$F" "$MMP" "$VEXE" --attn-blocks > "$OUT/vision-b.txt" 2>&1
+      say "- vision e2e with --attn-blocks 1: exit $?"
+      grep -E '^answer|went on|e2e' "$OUT/vision-b.txt" | cut -c1-300 >> "$S"
+    fi
+  else
+    say "- mantissa-vision build FAILED"; tail -25 "$OUT/vision-build.log" | sed 's/^/    /' | tee -a "$S"
+  fi
+  say '```'
+fi
+
 if want rmmodels; then
   for d in ${LIST:-}; do
     case "$d" in */*|.*|"") say "- rmmodels: $d skipped (a folder's name only)"; continue ;; esac

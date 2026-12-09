@@ -241,7 +241,7 @@ __global__ void k_store(const float* __restrict__ x, __half* __restrict__ cache,
 constexpr int ADPL = 16;
 __global__ void k_attn(const float* __restrict__ q, const __half* __restrict__ K, const __half* __restrict__ V,
                        float* __restrict__ out, int Hq, int Hk, int D, int rep, int pos0, int window, int ring,
-                       int kv_last = 0x7fffffff) {
+                       int kv_last = 0x7fffffff, int span_lo = -1, int span_hi = -1) {
     __shared__ float sm[32], sl[32];
     extern __shared__ float sacc[];   // [warps][D]
     const int h = blockIdx.x, t = blockIdx.y, kh = h / rep, pos = pos0 + t;
@@ -256,7 +256,10 @@ __global__ void k_attn(const float* __restrict__ q, const __half* __restrict__ K
         acc[i] = 0.0f;
     }
     float m = -INFINITY, l = 0.0f;
-    const int hi = min(pos, kv_last);   // (the MTP drafter: queries past the target's last position, keys up to it)
+    int hi = min(pos, kv_last);   // (the MTP drafter: queries past the target's last position, keys up to it)
+    // an image's tokens see each other both ways on the sliding layers (llama.cpp's LLAMA_NON_CAUSAL_TYPE_SWA_ONLY,
+    // HF's use_bidirectional_attention "vision"); the full layers stay causal
+    if (window > 0 && pos >= span_lo && pos <= span_hi) hi = span_hi;
     for (int p = lo + warp; p <= hi; p += nw) {
         const size_t row = ((size_t) (p % ring) * Hk + kh) * D;
         float sc = 0.0f;
@@ -494,6 +497,11 @@ struct Engine {
     // block on a real model
     bool attn_blocks = false;
     void* blk_scratch = nullptr;
+    // pictures (--serve --vision): a pass's rows that come from the vision encoder (unscaled, in place of the token's
+    // embedding; nullptr: the token's), and the image's positions in the pass (its tokens attend both ways on the
+    // sliding layers)
+    std::vector<const float*> row_over;
+    int span_lo = -1, span_hi = -1;
 
     // activations
     // a pass of up to `chunk` tokens goes through the model layer by layer: activations [chunk][width]
@@ -976,6 +984,57 @@ struct Engine {
         ++admitted;
     }
 
+    // The on-demand vision encoder (--serve --vision; the server's VLEND / VRECLAIM between requests) runs on this GPU
+    // in the VRAM that is free, plus - when that is short - the expert cache's, given back to the driver while the
+    // picture is read and allocated again after, every expert copied back into the slot it had (the next request
+    // finds the same experts in the same places).  Nothing runs on the GPU meanwhile.
+    bool cache_lent = false;
+    uint64_t vision_lend_bytes(uint64_t need) const {   // what the INFO line offers: need, when it can be found
+        if (need == 0) return 0;
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        const uint64_t margin = (uint64_t) 128 << 20, have = free_b > margin ? free_b - margin : 0;
+        const uint64_t tail = n_slots > 0 ? (uint64_t) n_slots * slot_bytes : 0;
+        return have + tail >= need ? need : 0;
+    }
+    uint64_t lend_cache(uint64_t need) {   // -> bytes given (0: the free VRAM holds the encoder)
+        if (cache_lent || n_slots == 0) return 0;
+        size_t free_b = 0, total_b = 0;
+        CK(cudaMemGetInfo(&free_b, &total_b));
+        if ((uint64_t) free_b >= need + ((uint64_t) 128 << 20)) return 0;
+        CK(cudaStreamSynchronize(s));
+        if (cs) CK(cudaStreamSynchronize(cs));
+        CK(cudaFree(cache));
+        cache = nullptr;
+        cache_lent = true;
+        std::fill(slot_pending.begin(), slot_pending.end(), 0);
+        return (uint64_t) n_slots * slot_bytes;
+    }
+    bool reclaim_cache(std::string& err) {
+        if (!cache_lent) return true;
+        cudaError_t e = cudaErrorMemoryAllocation;
+        for (int tries = 0; tries < 50 && e != cudaSuccess; ++tries) {   // (the encoder's process may still be ending)
+            e = cudaMalloc(&cache, (size_t) n_slots * slot_bytes);
+            if (e != cudaSuccess) {
+                cudaGetLastError();
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        }
+        if (e != cudaSuccess) { err = "the expert cache's memory is not back"; return false; }
+        cache_lent = false;
+        for (int sl = 0; sl < n_slots; ++sl) {
+            const int key = slot_key[sl];
+            if (key < 0 || !where.count(key) || where[key].first != sl) continue;
+            const Layer& l = L[key / c.n_expert];
+            const int ex = key % c.n_expert;
+            uint8_t* dst = cache + (size_t) sl * slot_bytes;
+            CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) ex * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(dst + l.gu_bytes, l.host_dn + (size_t) ex * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
+        }
+        CK(cudaStreamSynchronize(s));
+        return true;
+    }
+
     // the CPU lane's part of a layer: jobs (expert, token, weight) from host memory; h_moe [T][E] gets their sum
     struct CpuJob { int e, t; float w; };
     void cpu_experts_run(int li, const std::vector<CpuJob>& jobs, int T) {
@@ -1067,6 +1126,10 @@ struct Engine {
             for (int t = 0; t < T; ++t) {
                 if (toks[t] < 0 || toks[t] >= c.n_vocab) die("token " + std::to_string(toks[t]) + " out of the vocabulary");
                 float* r = h_embd + (size_t) t * E;
+                if (t < (int) row_over.size() && row_over[t]) {   // an image's row, as the projector wrote it
+                    std::memcpy(r, row_over[t], (size_t) E * 4);
+                    continue;
+                }
                 if (!dequant_row((int) embd->type, g->tensor_data(*embd) + (size_t) toks[t] * rb, E, r))
                     die(std::string("token_embd in ") + embd->type_name() + ": no dequantizer");
                 for (int i = 0; i < E; ++i) r[i] *= sc;
@@ -1079,7 +1142,7 @@ struct Engine {
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
             if (li == 0) mark(4);
             // attention
-            if (attn_blocks) {
+            if (attn_blocks && span_lo < 0) {   // (an image's pass: the engine's own kernels, which take its span)
                 namespace sb = strata::blocks;
                 auto lin = [](const DW& w) { return sb::Linear{w.p, w.type, w.n_in, w.n_out}; };
                 sb::GqaWeights bw;
@@ -1107,7 +1170,8 @@ struct Engine {
                 k_store<<<dim3(nblk(Hk * D), T), TB, 0, s>>>(kk, l.Kc, Hk * D, pos0, l.slots);
                 k_store<<<dim3(nblk(Hk * D), T), TB, 0, s>>>(vv, l.Vc, Hk * D, pos0, l.slots);
                 k_attn<<<dim3(Hq, T), TB, (size_t) (TB / 32) * D * 4, s>>>(q, l.Kc, l.Vc, att, Hq, Hk, D, Hq / Hk, pos0,
-                                                                           l.swa ? c.window : 0, l.slots);
+                                                                           l.swa ? c.window : 0, l.slots, 0x7fffffff,
+                                                                           span_lo, span_hi);
                 mv(l.o, att, o, T);
             }
             k_add_rms<<<T, TB, 0, s>>>(h, o, l.post_attn, a, E, c.eps, nullptr);
@@ -1504,7 +1568,7 @@ int main(int argc, char** argv) {
     int mtp_k = 3;
     float mtp_min_p = 0.0f;
     bool mtp_next_post = true, mtp_h_post = true;
-    bool serve = false, profile = false;
+    bool serve = false, profile = false, vision = false;
     std::vector<int> eos;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1520,6 +1584,7 @@ int main(int argc, char** argv) {
         else if (a == "--cache-gb") cache_gb = std::atof(next().c_str());
         else if (a == "--max-context") max_ctx = std::atoi(next().c_str());
         else if (a == "--serve") serve = true;
+        else if (a == "--vision") vision = true;
         else if (a == "--profile") profile = true;
         else if (a == "--chunk") chunk = std::max(1, std::atoi(next().c_str()));
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
@@ -1541,7 +1606,8 @@ int main(int argc, char** argv) {
                       "                [--cache-gb G] [--max-context N] [--chunk 256] [--eos a,b] [--profile]\n"
                       "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]\n"
                       "                [--mtp ASSISTANT.gguf [--mtp-k 3] [--mtp-min-p P]]\n"
-                      "                [--attn-blocks 1 (the attention through the shared GQA block, src/blocks)]");
+                      "                [--attn-blocks 1 (the attention through the shared GQA block, src/blocks)]\n"
+                      "                [--vision (--serve takes pictures: GENI requests, embeddings from mantissa-vision)]");
             return 0;
         } else die("unknown option " + a);
     }
@@ -1664,8 +1730,25 @@ int main(int argc, char** argv) {
     // between requests: a prompt that starts as the last one's tokens (the conversation so far) goes on from there.
     // STOP during a request ends it (between passes and tokens).  Sampling: temperature, top_k, top_p, min_p, seed and
     // the repetition / frequency / presence penalties (penalty_last_n, default 64); temperature 0 or none is greedy.
-    std::printf("INFO engine=gemma4 engine_kind=gemma4 model=Gemma-4 ctx=%d experts_cached=%d cpu_lane=%d\n", max_ctx,
+    // --vision: pictures come as GENI <max_new> [keys] <embeddings file> <ids>, the file one or more mantissa-vision
+    // records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order, each image's rows going to
+    // its run of <|image|> tokens (the server writes <|image> <|image|> x n <image|>, as Gemma 4's processor does).
+    // The encoder runs on this GPU when the free VRAM, plus the expert cache's lent (VLEND / VRECLAIM), holds what the
+    // server measured it needs (MANTISSA_VISION_LEND_MB): INFO's vision_lend, 0 when it cannot (the CPU encodes then).
+    int img_pad = -1;
+    uint64_t vis_need = 0;
+    if (vision) {
+        strata::MetaValue toks;
+        if (e.g->get_full("tokenizer.ggml.tokens", toks))
+            for (size_t i = 0; i < toks.items.size(); ++i)
+                if (toks.items[i].s == "<|image|>") img_pad = (int) i;
+        if (img_pad < 0) die("--vision: the vocabulary has no <|image|> token");
+        if (const char* mb = std::getenv("MANTISSA_VISION_LEND_MB")) vis_need = (uint64_t) std::atoll(mb) << 20;
+    }
+    std::printf("INFO engine=gemma4 engine_kind=gemma4 model=Gemma-4 ctx=%d experts_cached=%d cpu_lane=%d", max_ctx,
                 e.n_slots, e.pool ? e.pool->size() : 0);
+    if (vision) std::printf(" vision=on vision_lend=%llu", (unsigned long long) e.vision_lend_bytes(vis_need));
+    std::printf("\n");
     std::printf("READY %d stop\n", max_ctx);
     std::fflush(stdout);
     std::mutex qm;
@@ -1688,6 +1771,7 @@ int main(int argc, char** argv) {
     });
     reader.detach();
     std::vector<int> ctx_ids;   // what the KV cache holds, position by position
+    std::vector<uint64_t> ctx_img;   // and each position's image tag (0: text; past its end: text)
     std::mt19937_64 rng(12345);
     for (;;) {
         std::string line;
@@ -1702,7 +1786,20 @@ int main(int argc, char** argv) {
         std::string cmd;
         ss >> cmd;
         if (cmd == "QUIT") break;
-        if (cmd != "GEN") {
+        if (cmd == "VLEND") {
+            std::printf("VLENT %llu\n", (unsigned long long) e.lend_cache(vis_need));
+            std::fflush(stdout);
+            continue;
+        }
+        if (cmd == "VRECLAIM") {
+            std::string err;
+            if (e.reclaim_cache(err)) std::printf("VRECLAIMED\n");
+            else std::printf("ERR %s\n", err.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        const bool geni = cmd == "GENI" && vision;
+        if (cmd != "GEN" && !geni) {
             if (!cmd.empty()) { std::printf("ERR unknown command %s\n", cmd.c_str()); std::fflush(stdout); }
             continue;
         }
@@ -1741,22 +1838,101 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             continue;
         }
+        {   // (a request after VLEND without VRECLAIM: the cache comes back first)
+            std::string err;
+            if (!e.reclaim_cache(err)) { std::printf("ERR %s\n", err.c_str()); std::fflush(stdout); continue; }
+        }
+        // the pictures: each record's rows to its run of <|image|> tokens; a position's image tag (a hash of its
+        // picture and its index in it, 0 for text) tells the context's pictures apart from another request's
+        std::vector<float> img_rows;
+        std::vector<const float*> tok_row(ids.size(), nullptr);
+        std::vector<uint64_t> tok_img(ids.size(), 0);
+        std::vector<std::pair<size_t, size_t>> runs;   // [first, last] positions of each image
+        if (geni) {
+            std::string err;
+            if (rest.size() < 2) err = "GENI without an embeddings file";
+            std::vector<std::pair<size_t, int>> recs;   // (offset in img_rows, rows)
+            if (err.empty()) {
+                std::ifstream f(rest[rest.size() - 2], std::ios::binary);
+                if (!f) err = "cannot read " + rest[rest.size() - 2];
+                int32_t hdr[5];
+                while (err.empty() && f.read((char*) hdr, sizeof hdr)) {
+                    if (hdr[0] != 0x31455653 || hdr[1] <= 0 || hdr[4] != e.c.n_embd) {
+                        err = "not a picture's embeddings for this model (width " + std::to_string(hdr[4]) + ")";
+                        break;
+                    }
+                    const size_t off = img_rows.size();
+                    img_rows.resize(off + (size_t) hdr[1] * e.c.n_embd);
+                    if (!f.read((char*) (img_rows.data() + off), (std::streamsize) ((size_t) hdr[1] * e.c.n_embd * 4)))
+                        err = "a short embeddings file";
+                    recs.push_back({off, hdr[1]});
+                }
+            }
+            for (size_t i = 0; err.empty() && i < ids.size(); ++i) {
+                if (ids[i] != img_pad || (i > 0 && ids[i - 1] == img_pad)) continue;
+                size_t j = i;
+                while (j + 1 < ids.size() && ids[j + 1] == img_pad) ++j;
+                const size_t k = runs.size();
+                if (k >= recs.size()) { err = "more pictures in the prompt than in the embeddings file"; break; }
+                if ((int) (j - i + 1) != recs[k].second) {
+                    err = "picture " + std::to_string(k + 1) + ": " + std::to_string(j - i + 1) + " <|image|> tokens for " +
+                          std::to_string(recs[k].second) + " rows";
+                    break;
+                }
+                if ((int) (j - i + 1) > e.chunk) {
+                    err = "picture " + std::to_string(k + 1) + " has " + std::to_string(j - i + 1) +
+                          " tokens, more than a pass (--chunk " + std::to_string(e.chunk) + ")";
+                    break;
+                }
+                uint64_t hsh = 1469598103934665603ull;   // FNV-1a over the picture's rows
+                const uint8_t* b = (const uint8_t*) (img_rows.data() + recs[k].first);
+                for (size_t x = 0; x < (size_t) recs[k].second * e.c.n_embd * 4; ++x) hsh = (hsh ^ b[x]) * 1099511628211ull;
+                for (size_t x = i; x <= j; ++x) {
+                    tok_row[x] = img_rows.data() + recs[k].first + (x - i) * e.c.n_embd;
+                    tok_img[x] = (hsh ^ (x - i + 1) * 0x9e3779b97f4a7c15ull) | 1;
+                }
+                runs.push_back({i, j});
+            }
+            if (err.empty() && runs.size() != recs.size()) err = "fewer pictures in the prompt than in the embeddings file";
+            if (!err.empty()) { std::printf("ERR %s\n", err.c_str()); std::fflush(stdout); continue; }
+        }
         // the prompt's start the KV cache already has (the last token always run again: its logits are needed).  A
         // sliding layer's ring keeps the last window + chunk positions: going back further than a pass recomputes
         // the window before the common start.
         size_t common = 0;
-        while (common < ctx_ids.size() && common < ids.size() && ctx_ids[common] == ids[common]) ++common;
+        auto img_at = [&](size_t p) -> uint64_t { return p < ctx_img.size() ? ctx_img[p] : 0; };
+        while (common < ctx_ids.size() && common < ids.size() && ctx_ids[common] == ids[common] &&
+               img_at(common) == tok_img[common])
+            ++common;
         if (common == ids.size()) --common;
         size_t from = common;
         if (ctx_ids.size() > common + (size_t) e.chunk) from = common > (size_t) e.c.window ? common - e.c.window : 0;
+        for (const auto& [a, b] : runs)   // (a pass never starts inside a picture: its tokens see each other)
+            if (from > a && from <= b) from = a;
         ctx_ids.resize(from);
+        ctx_img.resize(std::min(ctx_img.size(), from));
         const double t0 = now_s();
         bool cancelled = false;
-        for (size_t p0 = from; p0 < ids.size(); p0 += (size_t) chunk) {
+        for (size_t p0 = from, n = 0; p0 < ids.size(); p0 += n) {
             if (stop_flag) { cancelled = true; break; }
-            const int n = (int) std::min(ids.size() - p0, (size_t) chunk);
-            e.forward(ids.data() + p0, n, (int) p0, p0 + n == ids.size());
+            n = std::min(ids.size() - p0, (size_t) chunk);
+            // a picture is a pass's last tokens, all of them in it (the text before it may share the pass)
+            e.span_lo = e.span_hi = -1;
+            for (const auto& [a, b] : runs) {
+                if (b < p0 || a >= p0 + n) continue;
+                if (a > p0 && b >= p0 + n) { n = a - p0; break; }   // (cut: this pass ends before the picture)
+                n = b - p0 + 1;
+                e.span_lo = (int) a;
+                e.span_hi = (int) b;
+                break;
+            }
+            e.row_over.assign(tok_row.begin() + p0, tok_row.begin() + p0 + n);
+            e.forward(ids.data() + p0, (int) n, (int) p0, p0 + n == ids.size());
+            e.row_over.clear();
+            e.span_lo = e.span_hi = -1;
             ctx_ids.insert(ctx_ids.end(), ids.begin() + p0, ids.begin() + p0 + n);
+            ctx_img.resize(p0);
+            ctx_img.insert(ctx_img.end(), tok_img.begin() + p0, tok_img.begin() + p0 + n);
             const double ms = (now_s() - t0) * 1e3;
             std::printf("PP %zu %zu %.0f %.1f %zu\n", p0 + n, ids.size(), ms, (p0 + n - from) / (ms / 1e3), from);
             std::fflush(stdout);
@@ -1764,6 +1940,7 @@ int main(int argc, char** argv) {
         const double t1 = now_s();
         if (cancelled) {
             ctx_ids.clear();   // (a pass may have been cut: start over next time)
+            ctx_img.clear();
             std::printf("DONE 0 %zu %.1f 0 cancel 0 0 0\n", ids.size(), (t1 - t0) * 1e3);
             std::fflush(stdout);
             continue;
