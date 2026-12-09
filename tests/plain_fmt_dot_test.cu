@@ -4,6 +4,7 @@
 // so the two must agree to float rounding (the order of a row's sums differs); a wrong bit, scale or offset is far off.
 // Every ncols the engines use.
 #include "strata/kernels/iq_kernels.hpp"
+#include <algorithm>
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
@@ -95,7 +96,9 @@ int main() {
                 cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
                 cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
                 k::native_quantize_q8_1(dx, dq, s.n_in, ncols, st);
-                k::native_mmvq(t, dw, dq, dy1, s.n_in, s.n_out, ncols, st);
+                for (int c0 = 0; c0 < ncols; c0 += 8)  // native_mmvq takes at most 8 columns: the reference in chunks
+                    k::native_mmvq(t, dw, (const uint8_t*) dq + (size_t) c0 * nb * 36, dy1 + (size_t) c0 * s.n_out, s.n_in,
+                                   s.n_out, std::min(8, ncols - c0), st);
                 k::iq_mmvq(t, dw, dq, dy2, s.n_in, s.n_out, ncols, st);
                 cudaStreamSynchronize(st);
                 std::vector<float> y1((size_t) ncols * s.n_out), y2(y1.size());
