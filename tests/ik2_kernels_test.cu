@@ -2906,6 +2906,57 @@ void test_attn_slots() {
         cudaFree(dsw);
 }
 
+// attn_block_f16 (a verify window of T tokens) against attn_decode_mma_f16 a token at a time, at the window starts
+// near the relative bias's extent (alesha-pro/maya-inkling-mini#13): a 16-key step out of the LAST token's extent can
+// still be in the earlier tokens', and the block kernel skipped the bias for it (errors up to 0.6 on random data)
+void test_attn_block_extent() {
+    const int H = 24, KV = 8, D = 128, d_rel = 16, extent = 1024, n_pos = 2200, n_split = 4;
+    std::vector<uint16_t> k16((size_t) n_pos * KV * D), v16((size_t) n_pos * KV * D);
+    for (size_t i = 0; i < k16.size(); ++i) k16[i] = f2h_host(frand(1.0f)), v16[i] = f2h_host(frand(1.0f));
+    auto proj = fvec((size_t) extent * d_rel, 1.0f);
+    uint16_t *dk = dev(k16), *dv = dev(v16);
+    float* dp = dev(proj);
+    const float scale = 1.0f / std::sqrt((float) D);
+    for (const int T : {2, 4, 8}) {
+        auto qf = fvec((size_t) T * H * D, 4.0f);
+        std::vector<uint16_t> q16(qf.size());
+        for (size_t i = 0; i < qf.size(); ++i) q16[i] = f2h_host(qf[i]);
+        auto r = fvec((size_t) T * H * d_rel, 2.0f), sink = fvec((size_t) T * H, 3.0f);
+        uint16_t* dq = dev(q16);
+        float *dr = dev(r), *ds = dev(sink), *dout = dev_n<float>((size_t) T * H * D), *dref = dev_n<float>((size_t) H * D);
+        float* dscr = dev_n<float>(k::attn_block_scratch(H, T, n_split));
+        float* dscr1 = dev_n<float>(k::attn_decode_mma_scratch(H, n_split));
+        std::vector<float> got_all, want_f;
+        for (const int base : {extent, 2 * extent})
+            for (int pos0 = base - 2; pos0 < base + 18; ++pos0) {
+                std::vector<int> pos_h(T);
+                for (int t = 0; t < T; ++t) pos_h[t] = pos0 + t;
+                int* dpos = dev(pos_h);
+                k::attn_block_f16(dq, dr, H * d_rel, ds, dk, dv, 0, H, KV, dpos, T, n_split, scale, dp, d_rel, extent,
+                                  1 << 30, dscr, dout, nullptr, 0, nullptr, 0);
+                CU(cudaDeviceSynchronize());
+                const auto got = host(dout, (size_t) T * H * D);
+                got_all.insert(got_all.end(), got.begin(), got.end());
+                for (int t = 0; t < T; ++t) {
+                    k::attn_decode_mma_f16(dq + (size_t) t * H * D, dr + (size_t) t * H * d_rel, ds + (size_t) t * H, dk,
+                                           dv, 0, H, KV, nullptr, pos0 + t, n_split, scale, dp, d_rel, extent, 1 << 30,
+                                           dscr1, dref, nullptr, nullptr, 0);
+                    CU(cudaDeviceSynchronize());
+                    const auto ref = host(dref, (size_t) H * D);
+                    want_f.insert(want_f.end(), ref.begin(), ref.end());
+                }
+                cudaFree(dpos);
+            }
+        std::vector<double> want(want_f.begin(), want_f.end());
+        char name[64];
+        std::snprintf(name, sizeof name, "attn_block_f16 T=%d at the extent's edge", T);
+        expect(name, got_all, want, 2e-3, 2e-3);
+        for (float* p : {dr, ds, dout, dref, dscr, dscr1}) cudaFree(p);
+        cudaFree(dq);
+    }
+    cudaFree(dk), cudaFree(dv), cudaFree(dp);
+}
+
 int main() {
     int dev_count = 0;
     CU(cudaGetDeviceCount(&dev_count));
@@ -2940,6 +2991,7 @@ int main() {
     test_q8_verify_tile();
     test_conv_slots();
     test_attn_slots();
+    test_attn_block_extent();
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

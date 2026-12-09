@@ -120,6 +120,14 @@ GPU_EXPERT_TYPES = {"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q3_K", "Q4_K", "Q5_
 NATIVE_MMVQ_TYPES = GPU_EXPERT_TYPES | {"Q2_K", "IQ1_S", "MXFP4"}
 # the Qwen4 engine's grouped experts also take BF16 (Fmt<30>: unsloth's UD-Q8_K_XL keeps one layer's experts in it)
 QWEN4_EXPERT_TYPES = NATIVE_MMVQ_TYPES | {"BF16"}
+# the Qwen4 engine's other weights it cannot do without, by the types it reads them in (a file of another publisher
+# than unsloth may store them otherwise): the n-gram table (src/kernels/ngram.cpp ple_row_bytes), the output head
+# (src/core/native_head.cpp: native_mmvq_supported) and the token embedding (src/kernels/cuda/iq_kernels.cu
+# embed_supported: the i-quants, Q3_K ... Q6_K and the plain ones)
+QWEN4_PLE_TYPES = {"IQ4_NL", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "F16", "BF16", "F32"}
+QWEN4_HEAD_TYPES = NATIVE_MMVQ_TYPES
+QWEN4_EMBED_TYPES = {"IQ2_XXS", "IQ2_XS", "IQ3_XXS", "IQ1_S", "IQ4_NL", "IQ3_S", "IQ2_S", "IQ4_XS", "IQ1_M", "Q2_0",
+                     "Q3_K", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "MXFP4"}
 
 # each engine's types: (the experts', the other weights') - a type outside them stops the engine at load
 #   Gemma 4 (src/gemma4/gemma4_main.cu): experts on native_mmvq or plain F32/F16/BF16; another weight on native_mmvq, or
@@ -459,6 +467,8 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
             report["dense_types_unread"].append(te)
     if arch == "gemma4" and not n_expert:
         report["engine"] = None                       # (mantissa-gemma4 runs the mixture-of-experts ones only)
+    if arch == "gemma4" and first_num(am.get("embedding_length_per_layer_input")):
+        report["engine"] = None                       # (per-layer embeddings, E2B / E4B: gemma4_main.cu refuses them)
     if report["engine"] is None and n_expert and arch not in ENGINES and {b["block"] for b in blocks} <= MOE_ENGINE_BLOCKS:
         report["engine"] = ("mantissa-gemma4 --arch-untested (the MoE engine: every block is one it composes; " + str(arch) +
                             " not checked against llama.cpp yet)")
@@ -467,6 +477,11 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
         exp_ok, dense_ok = ENGINE_TYPES["gemma4"]
         report["types_without_gpu_kernel"] = sorted(set(report["types"]) - exp_ok)
         report["dense_types_unread"] = sorted(set(report["types_dense"]) - dense_ok)
+    report["named_types"] = {t.name: t.type_name for t in tensors
+                             if t.name in ("per_layer_token_embd.weight", "output.weight", "token_embd.weight")}
+    # the shard that holds the n-gram table (the engine's --ple-gguf): unsloth's second, the only file of a one-file quant
+    report["ple_file"] = next((f.path.name for f in files
+                               if any(t.name == "per_layer_token_embd.weight" for t in f.tensors)), None)
     if arch == "qwen4exp":
         report["qwen4exp"] = qwen4exp_checks(md, am, per_layer, report)
     return report
@@ -495,6 +510,12 @@ def qwen4exp_checks(md: dict, am: dict, per_layer: dict, rep: dict) -> dict:
         refuse.append("attention.compress_ratios holds a value other than 0 and 4")
     if any("ffn_gate_up_exps" in s for s in per_layer.get(0, set())):
         refuse.append("the experts' gate and up are one tensor (ffn_gate_up_exps)")
+    for tensor, label, ok_types in (("per_layer_token_embd.weight", "the n-gram table", QWEN4_PLE_TYPES),
+                                    ("output.weight", "the output head", QWEN4_HEAD_TYPES),
+                                    ("token_embd.weight", "the token embedding", QWEN4_EMBED_TYPES)):
+        t = (rep.get("named_types") or {}).get(tensor)
+        if t is not None and t not in ok_types:
+            refuse.append(f"{label} ({tensor}) is {t}: the engine reads it in " + ", ".join(sorted(ok_types)))
     shexp = first_num(am.get("expert_shared_feed_forward_length"))
     if shexp and rep["expert_width"] and shexp != rep["expert_width"]:
         refuse.append(f"the shared expert is {shexp} wide and the routed ones {rep['expert_width']}")

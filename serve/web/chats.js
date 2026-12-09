@@ -3,7 +3,7 @@
 // attachments, the context meter and the Markdown export.
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
-import {mcpOn} from "./server.js";
+import {cjkCounts, mcpOn} from "./server.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -164,8 +164,8 @@ export async function renameChat(c) {
 }
 export async function chatInstructions(c) {
   const v = await promptDialog({title: "Instructions for this chat", label: "The model reads them before the chat",
-    value: c.system || "", placeholder: "e.g. Answer briefly. Write code in TypeScript.", multiline: true,
-    note: "Settings › Global instructions has the ones new chats start with."});
+    value: c.system || "", placeholder: "Answer briefly. Write code in TypeScript.", multiline: true,
+    note: "New chats start with Settings › Global instructions."});
   if (v == null) return;
   c.system = v;
   persist(c);
@@ -449,7 +449,7 @@ export async function answer(resumeJob = null) {
     }
     // the penalties the user set (blank: none sent - no model has any as a standard)
     for (const k of PENALTIES) if (P[k] !== "" && P[k] != null && Number.isFinite(+P[k])) body[k] = +P[k];
-    if (S.health && S.health.block_cjk) body.block_cjk = !!P.block_cjk;   // (Chat settings: out of the answer only)
+    if (cjkCounts(S.health)) body.block_cjk = !!P.block_cjk;   // (Chat settings: out of the answer only)
     if (P.seed) body.seed = +P.seed;
     if (P.max) body.max_tokens = +P.max;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
@@ -540,7 +540,7 @@ export async function answer(resumeJob = null) {
   // coming back to it (or a reload) takes the answer up again
   const follow = async (gone) => {
     let t0 = Date.now();
-    setHint(resumeJob ? "Taking the answer back up…" : "Connection lost - reconnecting to the answer…");
+    setHint(resumeJob ? "Taking the answer back up…" : "Connection lost. Reconnecting…");
     for (;;) {
       if (controller.signal.aborted) throw new DOMException("stopped", "AbortError");
       try {
@@ -568,12 +568,12 @@ export async function answer(resumeJob = null) {
   const failed = async (r) => {
     let msg = `HTTP ${r.status}`;
     try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
-    if (r.status === 401) msg = "This server needs an API key: add it in Settings › Connect your tools.";
+    if (r.status === 401) msg = "This server needs an API key. Add it in Settings › Connect your tools.";
     return new Error(msg);
   };
   try {
     if (resumeJob) {
-      await follow(new Error("Mantissa no longer has the rest of this answer (it keeps them for a day, and not across a restart)."));
+      await follow(new Error("The rest of this answer is gone."));
     } else {
       const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
                                                      signal: controller.signal});
@@ -589,12 +589,11 @@ export async function answer(resumeJob = null) {
   } catch (e) {
     if (e.name === "AbortError") m.stopped = true;
     else if (keep) {
-      m.error = `The connection to the answer was lost (${e.message || e}). Come back to this page or reload it to take ` +
-                "the answer up again - it runs to its end on the server, which keeps it for a day.";
+      m.error = `Connection lost: ${e.message || e}. Reload the page to get the answer back. The server keeps it for a day.`;
       if (chat !== S.current) toast("error", "Connection lost", m.error, 6000);
     } else {
       // (fetch's own words - "Failed to fetch", "Load failed", "NetworkError…" - say nothing to a person)
-      m.error = e instanceof TypeError ? "No connection to Mantissa. Check that it is running, then try again." : e.message || String(e);
+      m.error = e instanceof TypeError ? "Can't reach Mantissa. Is it running?" : e.message || String(e);
       if (chat !== S.current) toast("error", "The request failed", m.error, 6000);
     }
     // (a toast only for a chat not on screen: the open one shows the error under its answer, with Try again)
@@ -633,7 +632,7 @@ if (typeof globalThis.addEventListener === "function")              // the netwo
 
 export async function send() {
   const text = S.draft.trim();
-  if (S.reload) { toast("info", "The model is reloading", "Send it once the new context size is loaded."); return; }
+  if (S.reload) { toast("info", "The model is reloading", "Send it once it's back."); return; }
   if ((!text && !S.attachments.length) || S.busy) return;
   const c = S.current;
   if (S.editIndex != null) c.messages.splice(S.editIndex);       // the edited message and every answer after it
@@ -705,7 +704,7 @@ function asDataUrl(f, kind) {
 export function addFiles(files) {
   for (const f of files) {
     if (f.type.startsWith("image/")) {
-      if (!S.health.images) { toast("warn", "Images are off", "This model runs without images: Models › Engine settings turns them on when it can."); continue; }
+      if (!S.health.images) { toast("warn", "Images are off", "Turn them on in Models › Engine settings."); continue; }
       if (f.size > 20e6) { toast("warn", "Picture too large", `${f.name} is over 20 MB.`); continue; }
       asDataUrl(f, "image");
       continue;
@@ -752,9 +751,8 @@ async function attachIfFits(f, text) {
   }
   const used = S.ctx && S.ctx.tokens != null ? S.ctx.tokens : 0, room = max - used - answerRoom(max);
   if (tokens > room) {
-    toast("warn", "File too large", `${f.name} is ${fmt(tokens)} tokens: ${used ? `with this chat's ${fmt(used)} ` : ""}` +
-      `it does not fit in this model's ${ctxfmt(max)}-token context, with room for the answer (${fmt(Math.max(0, room))} tokens free). ` +
-      "A larger context size in Settings, or a part of the file.", 10000);
+    toast("warn", "File too large", `${f.name} is ${fmt(tokens)} tokens, only ${fmt(Math.max(0, room))} are free. ` +
+      "Use a larger context or part of the file.", 10000);
     return;
   }
   attached({kind: "file", name: f.name, text});
@@ -805,8 +803,7 @@ export function exportChat(c = S.current) {
 // ------------------------------------------------------------------ clear this browser
 export async function clearBrowser() {
   const ok = await confirmDialog("Clear this browser's chats and settings?",
-    "<p>Every chat, its folders, the chat settings, the instructions and the API key kept in this browser are removed. " +
-    "The model, its files and the server's own settings are not touched.</p>", "Clear everything", true);
+    "<p>Deletes every chat, folder, setting and the API key in this browser. Models stay.</p>", "Clear everything", true);
   if (!ok) return;
   try { await db.clear(); } catch (e) { /* nothing stored there */ }
   try {

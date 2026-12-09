@@ -180,13 +180,13 @@ class SetUp(unittest.TestCase):
             return 1                                    # (Which model?: Inkling)
 
         def extract(gguf, out, template):
-            (Path(out) / "tokenizer").mkdir(parents=True)
+            (Path(out) / "tokenizer").mkdir(parents=True, exist_ok=True)
             (Path(out) / "tokenizer" / "vocab.json").write_text("{}")
 
         models = self.d / "models"
         gguf = models / mantissa.INKLING_DIR / mantissa.INKLING_FILE
         if have_model:
-            gguf.parent.mkdir(parents=True)
+            gguf.parent.mkdir(parents=True, exist_ok=True)
             gguf.write_bytes(b"g")
         st = types.ModuleType("strata_tokenizer")
         st.extract = extract
@@ -221,6 +221,24 @@ class SetUp(unittest.TestCase):
         self.assertEqual(cfg["tokenizer"], str(gguf.parent / "ik2" / "tokenizer"))
         self.assertEqual((cfg["model_name"], cfg["gpu"], cfg["installer"]["family"]), ("inkling-2-mini", [0], "ik2"))
         self.assertEqual(mantissa.config_family(cfg), "ik2")
+
+    def test_a_setup_again_keeps_the_server_settings(self):
+        # (Project Maya #1089: the port the page moved to, the model management, the idle unload, the loop guard, the
+        #  thinking budget the dashboard's field set and the Models page's Answers at once were lost)
+        cfg_path, _ = self.run_setup([GPU(120, 8.0, 0)])
+        cfg = json.loads(cfg_path.read_text())
+        cfg.update(port=8091, model_management=False, idle_unload_s=600, loop_guard=False, fit_max_tokens=False,
+                   thinking_budget=4096, api_key="k")
+        cfg["installer"]["thinking_budget_set"] = True
+        cfg["args"] += ["--parallel", "3"]
+        cfg_path.write_text(json.dumps(cfg))
+        cfg_path, _ = self.run_setup([GPU(120, 8.0, 0)])
+        new = json.loads(cfg_path.read_text())
+        for k in ("port", "model_management", "idle_unload_s", "loop_guard", "fit_max_tokens", "thinking_budget",
+                  "api_key"):
+            self.assertEqual(new[k], cfg[k], k)
+        self.assertTrue(new["installer"]["thinking_budget_set"])
+        self.assertEqual(new["args"][-2:], ["--parallel", "3"])
 
     def test_a_big_card_and_its_longer_contexts(self):
         cfg_path, seen = self.run_setup([GPU(89, 24.0, 2)], ask_ctx=4)
@@ -339,7 +357,7 @@ def fake_hf(check_ok=True, split=False, calls=None, problem="no GPU expert kerne
     names = {q: f"Inkling-2-Mini-{q}.gguf" for q in sizes}
     hf.commit = lambda repo, revision="main", opener=None: "c0ffee"
     hf.tree = lambda repo, sha, opener=None: [{"path": n, "size": sizes[q], "sha256": "ab" * 32} for q, n in names.items()]
-    hf.quants = lambda files: {f["path"][len("Inkling-2-Mini-"):-5]: [f] for f in sorted(files, key=lambda f: f["size"])}
+    hf.quants = lambda files, repo=None: {f["path"][len("Inkling-2-Mini-"):-5]: [f] for f in sorted(files, key=lambda f: f["size"])}
 
     def manifest(repo, quant, revision="main", opener=None, look=True):
         (calls if calls is not None else []).append((repo, quant, look))

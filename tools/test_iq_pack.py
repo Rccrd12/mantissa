@@ -131,7 +131,10 @@ class CompatibilityTests(unittest.TestCase):
             self.assertEqual((root / "dense.bin").read_bytes(), b"previous pack")
 
     def test_q2_ple_and_large_tensors_stay_native(self):
-        self.assertFalse(iq_pack.needs_bf16("blk.1.ple_key.weight", "Q2_0"))
+        for t in ("Q2_0", "IQ3_XXS", "IQ4_XS"):                    # (the engine's native PLE key types)
+            self.assertFalse(iq_pack.needs_bf16("blk.1.ple_key.weight", t), t)
+        for t in ("Q8_0", "Q4_K", "IQ2_XS"):                        # (the others: BF16 in the pack)
+            self.assertTrue(iq_pack.needs_bf16("blk.1.ple_key.weight", t), t)
         for name in ["blk.0.ffn_gate_exps.weight", "token_embd.weight", "output.weight",
                      "per_layer_token_embd.weight", "blk.0.attn_qkv.weight"]:
             self.assertFalse(iq_pack.needs_bf16(name, "IQ3_XXS"))

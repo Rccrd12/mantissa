@@ -33,16 +33,49 @@ API = "https://huggingface.co/api/models"
 UA = "mantissa-hf-quant"
 TIMEOUT = 30          # seconds a Hugging Face request may take (the setup's window waits on these)
 GIB = 1024 ** 3
-# a quant's name at the end of a file's stem: unsloth's UD- dynamic quants, llama.cpp's types, the float ones
-QUANT_RE = re.compile(r"(?:^|[-_.])((?:UD-)?(?:I?Q\d[A-Z0-9_]*|BF16|F16|F32|MXFP4[A-Z0-9_]*|NVFP4[A-Z0-9_]*))$",
-                      re.IGNORECASE)
+# a quant's name at the end of a file's stem: unsloth's UD- dynamic quants, llama.cpp's types, the float ones, and a
+# publisher's own mix named the same way - letters, a digit, then "_" and more (synthetic0x's SMX4_L, SMX3_XL)
+QUANT_RE = re.compile(r"(?:^|[-_.])((?:UD-)?(?:I?Q\d[A-Z0-9_]*|BF16|F16|F32|MXFP4[A-Z0-9_]*|NVFP4[A-Z0-9_]*|"
+                      r"[A-Z]{2,5}\d_[A-Z0-9_]+))$", re.IGNORECASE)
 SHARD_RE = GI.SHARD_RE
+# not a model's quant, whatever its name: a projector, a drafter, an importance matrix
+NOT_A_QUANT = ("mmproj", "mtp", "dspark", "imatrix")
+
+
+def token() -> str | None:
+    """The user's Hugging Face token, for a gated repository (one whose terms its owner asks to accept): HF_TOKEN (or
+    HUGGING_FACE_HUB_TOKEN), else the one `hf auth login` saved; None without one."""
+    import os
+    for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        if os.environ.get(k, "").strip():
+            return os.environ[k].strip()
+    try:
+        t = (Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "token").read_text(
+            encoding="utf-8").strip()
+    except OSError:
+        return None
+    return t or None
+
+
+def urlopen(req):
+    """urllib's urlopen with TIMEOUT, the user's token sent to huggingface.co itself only: never on to the CDN a file
+    redirects to (an unredirected header)."""
+    t = token()
+    if t and urllib.parse.urlsplit(req.full_url).hostname == "huggingface.co":
+        req.add_unredirected_header("Authorization", f"Bearer {t}")
+    return urllib.request.urlopen(req, timeout=TIMEOUT)
+
+
+def gated(repo: str, opener=None) -> bool:
+    """Whether `repo` asks for its terms to be accepted before its files are read (its card's "gated")."""
+    body, _ = get_json(f"{API}/{repo}", opener)
+    return bool(isinstance(body, dict) and body.get("gated"))
 
 
 def get_json(url: str, opener=None):
     """(the parsed body, the next page's URL from a Link header or None)."""
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
-    with (opener(req) if opener else urllib.request.urlopen(req, timeout=TIMEOUT)) as r:
+    with (opener or urlopen)(req) as r:
         body = json.loads(r.read().decode("utf-8"))
         link = (getattr(r, "headers", None) or {}).get("Link") or ""
     m = re.search(r'<([^>]+)>;\s*rel="next"', link)
@@ -77,7 +110,7 @@ def quant_of(path: str) -> str | None:
     end of its stem (gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf -> UD-Q4_K_XL); None for a projector (mmproj), a drafter (mtp*, the
     MTP/ folder, Inkling's DSpark: dspark*, dspark/) or no match."""
     name = path.rsplit("/", 1)[-1]
-    if name.lower().startswith(("mmproj", "mtp", "dspark")) or path.lower().startswith(("mtp/", "dspark/")):
+    if name.lower().startswith(NOT_A_QUANT) or path.lower().startswith(("mtp/", "dspark/")):
         return None                                   # (a projector, a drafter: not a quant of the model)
     if "/" in path:
         return path.rsplit("/", 1)[0].rsplit("/", 1)[-1]
@@ -87,11 +120,33 @@ def quant_of(path: str) -> str | None:
     return m.group(1) if m else None
 
 
-def quants(files: list[dict]) -> dict[str, list[dict]]:
-    """{quant: its files, first shard first}, in the order of their total bytes."""
+def loose(repo: str | None) -> bool:
+    """Whether a repository's files are named by quant_of alone (unsloth's: always a quant's name), or else also by
+    what their name says past the repository's (anyone else's: orcarouter's ...-abliterated-Mix-33G.gguf)."""
+    return bool(repo) and not repo.lower().startswith("unsloth/")
+
+
+def loose_quant(path: str, repo: str) -> str | None:
+    """A file of anyone else's repository that quant_of does not name: its name past the repository's own
+    (Qwen4-35B-A3B-abliterated-Mix-33G.gguf in orcarouter/Qwen4-35B-A3B-abliterated-GGUF: Mix-33G), else its whole
+    name; None for a projector, a drafter, an importance matrix, or a file in a folder."""
+    name = path.rsplit("/", 1)[-1]
+    if "/" in path or name.lower().startswith(NOT_A_QUANT):
+        return None
+    stem = SHARD_RE.sub("", name)
+    stem = stem[:-5] if stem.lower().endswith(".gguf") else stem
+    model = re.sub(r"[-_.]?gguf$", "", repo.rsplit("/", 1)[-1], flags=re.IGNORECASE)
+    if stem.lower().startswith(model.lower()) and len(stem) > len(model) + 1:
+        stem = stem[len(model) + 1:]
+    return stem or None
+
+
+def quants(files: list[dict], repo: str | None = None) -> dict[str, list[dict]]:
+    """{quant: its files, first shard first}, in the order of their total bytes.  repo: anyone else's repository's
+    (loose) files are named by loose_quant where quant_of finds no quant's name."""
     by: dict[str, list[dict]] = {}
     for f in files:
-        q = quant_of(f["path"])
+        q = quant_of(f["path"]) or (loose_quant(f["path"], repo) if loose(repo) else None)
         if q:
             by.setdefault(q, []).append(f)
     for fs in by.values():
@@ -101,11 +156,21 @@ def quants(files: list[dict]) -> dict[str, list[dict]]:
 
 def check(repo: str, sha: str, first: str, opener=None) -> dict:
     """The first shard's header (and the other shards', for their tensors) read in ranges: whether an engine runs
-    it.  {"ok", "problems", "architecture", "name", "engine", "experts_gib", "types", "types_without_gpu_kernel",
-    "unknown_types", "fetched_bytes"}."""
-    f0, files, fetched = GI.open_model(f"hf:{repo}/{first}", sha,
-                                       opener=opener or (lambda req: urllib.request.urlopen(req, timeout=TIMEOUT)))
-    rep = GI.inspect(f0, files)
+    it.  {"ok", "problems", "architecture", "name", "ple_file" (the shard with the n-gram table, or None),
+    "named_types" (the n-gram table's, the head's and the token embedding's types), "engine", "experts_gib", "types",
+    "types_without_gpu_kernel", "unknown_types", "fetched_bytes"}."""
+    f0, files, fetched = GI.open_model(f"hf:{repo}/{first}", sha, opener=opener or urlopen)
+    return verdict(GI.inspect(f0, files), fetched)
+
+
+def check_local(path) -> dict:
+    """check() for a GGUF on this PC (its first shard or its only file): the headers read from the disk."""
+    f0, files, _ = GI.open_model(str(path))
+    return verdict(GI.inspect(f0, files), 0)
+
+
+def verdict(rep: dict, fetched: int) -> dict:
+    """check()'s answer from gguf_inspect's report."""
     problems = []
     if not rep["engine"]:
         problems.append(f"no Mantissa engine runs the architecture {rep['architecture']}")
@@ -118,6 +183,7 @@ def check(repo: str, sha: str, first: str, opener=None) -> dict:
     q = rep.get("qwen4exp") or {}
     problems += [f"the Qwen4 engine refuses it: {r}" for r in q.get("refused", [])]
     return {"ok": not problems, "problems": problems, "architecture": rep["architecture"], "name": rep["name"],
+            "ple_file": rep.get("ple_file"), "named_types": rep.get("named_types", {}),
             "engine": rep["engine"], "experts_gib": round(rep["bytes"].get("experts", 0) / GIB, 1),
             "types": rep["types"], "types_dense": rep.get("types_dense", {}),
             "types_without_gpu_kernel": rep["types_without_gpu_kernel"],
@@ -129,7 +195,7 @@ def manifest(repo: str, quant: str, revision: str = "main", opener=None, look: b
     """The download manifest of `quant` in `repo` (the tools/qwen/download_*.json shape: repo, revision - the commit -,
     folder, files {name: [bytes, sha256]}, memory_gb), with "check" (check()) unless look is False."""
     sha = commit(repo, revision, opener)
-    by = quants(tree(repo, sha, opener))
+    by = quants(tree(repo, sha, opener), repo)
     hit = next((k for k in by if k.lower() == quant.lower()), None)
     if hit is None:
         raise SystemExit(f"{repo}@{sha[:8]}: no quant {quant} (there are: {', '.join(by) or 'none'})")
@@ -158,7 +224,7 @@ def survey(repo: str, revision: str = "main", opener=None, look: bool = True) ->
     header could not be read)}], smallest first."""
     sha = commit(repo, revision, opener)
     out = []
-    for q, fs in quants(tree(repo, sha, opener)).items():
+    for q, fs in quants(tree(repo, sha, opener), repo).items():
         row = {"quant": q, "revision": sha, "gb": round(sum(f["size"] for f in fs) / 1e9, 1),
                "files": [(f["path"], f["size"], f["sha256"]) for f in fs]}
         if look:
@@ -203,7 +269,7 @@ def main(argv=None) -> int:
     if a.cmd == "list":
         sha = commit(a.repo, a.revision)
         print(f"{a.repo} at {sha}")
-        for q, fs in quants(tree(a.repo, sha)).items():
+        for q, fs in quants(tree(a.repo, sha), a.repo).items():
             print(f"  {q:<16} {sum(f['size'] for f in fs) / 1e9:7.1f} GB  {len(fs)} file{'s' * (len(fs) > 1)}")
         return 0
     if a.cmd == "survey":

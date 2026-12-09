@@ -164,7 +164,8 @@ QWEN4_MTP_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_mtp.json"
 # before the others) and its other Q3 and Q4 quants, each in tools/qwen/download_qwen4_35b_<key>.json
 # (Q.qwen4_manifest_name).  All are served under the same name; their second shard, the n-gram table, is the same file
 # in all of them (one sha256: linked, not downloaded again).
-QWEN_UNSLOTH = {key: (f"Qwen4-35B-A3B-{quant}", ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key), QWEN4_MODEL_NAME)
+QWEN_UNSLOTH = {key: (Q.QWEN4_FOLDERS.get(key, f"Qwen4-35B-A3B-{quant}"), ROOT / "tools" / "qwen" /
+                      Q.qwen4_manifest_name(key), QWEN4_MODEL_NAME)
                 for key, quant in Q.QWEN4_QUANTS.items()}
 QWEN_QUANTS = tuple(QWEN_UNSLOTH)      # (the setup's menu, smallest first, and what --qwen-quant takes)
 QWEN_KEYS = QWEN_QUANTS
@@ -971,6 +972,43 @@ def vs_env(env=None) -> dict:
     return env
 
 
+def msvc_tools_dir(vcvars) -> str:
+    """The MSVC toolset folder vcvars64.bat sets up (<Visual Studio>/VC/Tools/MSVC/<its default version>), or the Visual
+    Studio folder when the default version cannot be read; with / and in lower case, to compare paths."""
+    vcvars = Path(vcvars)
+    vs = vcvars.parents[3] if len(vcvars.parents) > 3 else vcvars.parent
+    try:
+        ver = (vcvars.parent / "Microsoft.VCToolsVersion.default.txt").read_text(encoding="utf-8-sig").strip()
+    except OSError:
+        ver = ""
+    tools = vs / "VC" / "Tools" / "MSVC" / ver if ver else vs
+    return str(tools).replace("\\", "/").rstrip("/").lower()
+
+
+def forget_other_msvc(build_dir: Path, vcvars) -> bool:
+    """Clear build_dir's CMake cache when it was configured with another Visual Studio's (or another MSVC version's)
+    cl.exe than vcvars sets up now: the cache keeps the compiler it found first, so after a second Visual Studio was
+    installed the headers and libraries came from one toolset and cl.exe / link.exe from the other, and the link
+    failed with LNK1120 (__std_rotate, __std_min_element_*: Maya #1367).  True when it was cleared."""
+    cache = build_dir / "CMakeCache.txt"
+    try:
+        text = cache.read_text(errors="replace")
+    except OSError:
+        return False
+    m = re.search(r"^CMAKE_CXX_COMPILER:[A-Z]+=(.*)$", text, re.M)
+    cached = m.group(1).strip().replace("\\", "/").lower() if m else ""
+    if not cached.endswith("/cl.exe"):              # (none recorded yet, or not MSVC's: nothing to compare)
+        return False
+    want = msvc_tools_dir(vcvars)
+    if cached.startswith(want + "/"):
+        return False
+    say(f"  {build_dir.name}/ was configured with another Visual Studio's compiler ({m.group(1).strip()}); its CMake "
+        "cache is cleared so this build uses the one found now")
+    cache.unlink(missing_ok=True)
+    shutil.rmtree(build_dir / "CMakeFiles", ignore_errors=True)
+    return True
+
+
 def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None) -> str | None:
     """CMake's configure, then its build (once more when that stops: it continues where it stopped).  None when both
     worked, else what stopped.  On Windows both run in a .bat that first calls Visual Studio's vcvars64.bat - the
@@ -987,6 +1025,8 @@ def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None) -> str 
     vcvars = vcvars or S.find_vcvars(nvcc=nvcc)
     if vcvars is None:
         return "looking for Visual Studio's C++ compiler (the Build Tools with 'Desktop development with C++')"
+    if "-B" in conf[:-1]:
+        forget_other_msvc(Path(conf[conf.index("-B") + 1]), vcvars)
     bat = ROOT / bat_name
     bat.write_text(f'@echo off\r\ncall "{vcvars}" >nul\r\n{cmdline(conf)} || exit /b 3\r\n{cmdline(build)} && exit /b 0'
                    '\r\necho   (the build stopped - trying it once more: it continues where it stopped)\r\n'
@@ -1690,6 +1730,33 @@ def write_run_script(cfg_path: Path, port: int) -> Path:
                       encoding="utf-8")
     script.chmod(0o755)
     return script
+
+
+# The server's own settings in a config, set from the dashboard or by hand: a setup again keeps them from the config
+# before (Project Maya #1089: a setup again lost the port the page had moved to, the model management, the idle
+# unload, the loop guard, the output limit fitted to the context and the thinking budget) - a --port / --host /
+# --api-key given to this setup wins.
+SERVER_KEYS = ("host", "port", "api_key", "cors_origins", "mcp_servers", "model_management", "idle_unload_s",
+               "loop_guard", "fit_max_tokens")
+
+
+def keep_server_settings(cfg: dict, old: dict, a) -> list:
+    """SERVER_KEYS of the config before into `cfg`, and the thinking budget the dashboard's field set (with its mark in
+    `installer`, which a setup writes anew); a --port / --host / --api-key given now wins.  The keys kept."""
+    given = {"port": getattr(a, "port", None), "host": getattr(a, "host", None),
+             "api_key": getattr(a, "api_key", None)}
+    kept = []
+    for k in SERVER_KEYS:
+        if (old or {}).get(k) is None or given.get(k):
+            continue
+        if cfg.get(k) != old[k]:
+            kept.append(k)
+        cfg[k] = old[k]
+    if (old.get("installer") or {}).get("thinking_budget_set") and old.get("thinking_budget") is not None:
+        cfg["thinking_budget"] = old["thinking_budget"]
+        cfg.setdefault("installer", {})["thinking_budget_set"] = True
+        kept.append("thinking_budget")
+    return kept
 
 
 def keep_args(old: list, new: list, flags: tuple) -> list:
@@ -2527,7 +2594,8 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                                               "recommended" if k == INKLING_QUANT else "") if x) or None,
                "about": about[:1].upper() + about[1:] + ".", "memory": None, "on_pc": inkling_on_pc(where, k)}
               for k, (_, gb, about) in INKLING_QUANTS.items()] + window_other_quants(INKLING_REPO, INKLING_QUANTS,
-                                                                                    INKLING_DIR)
+                                                                                    INKLING_DIR) + \
+            window_anyones(before_q, INKLING_DIR)
         models.append({"id": "ik2", "label": INKLING_SHOWN, "note": None if models else "recommended",
                        "measure": False, "on_pc": here,
                        "about": "The smaller one: a smaller download, text only here. On a 24 GB card all of it fits "
@@ -2556,6 +2624,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
                "on_pc": gemma4_on_pc(where, k)} for k, (_, gb, about) in GEMMA4_QUANTS.items()]
         gq += window_other_quants(GEMMA4_REPO, GEMMA4_QUANTS, GEMMA4_DIR,
                                   [gemma4_kv_text(c) for c in GEMMA4_CONTEXTS])
+        gq += window_anyones(before_q, GEMMA4_DIR, [gemma4_kv_text(c) for c in GEMMA4_CONTEXTS])
         here = any(x["on_pc"] for x in gq)
         pick = before_q if before_q in GEMMA4_QUANTS else GEMMA4_QUANT
         models.append({"id": "gemma4", "label": GEMMA4_SHOWN, "note": None if models else "recommended",
@@ -2621,7 +2690,7 @@ def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -
     quant = inkling_quant(a, prev)
     gb = inkling_files(quant)[1]
     if quant != INKLING_QUANT or len(INKLING_QUANTS) > 1:
-        ok(f"file: unsloth's {quant} ({gb:.1f} GB)")
+        ok(f"file: {file_label('ik2', quant)} ({gb:.1f} GB)")
     contexts = INKLING_CONTEXTS
     ctx = choose_context(a, prev_ctx, contexts, INKLING_DEFAULT_CONTEXT)
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
@@ -2636,7 +2705,7 @@ def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -
     gguf = inkling_model_step(a, d, quant)             # 5
     if gguf is None:
         return None
-    tok = inkling_tokenizer_step(d, gguf)              # 6
+    tok = inkling_tokenizer_step(any_dir(d, quant), gguf)   # 6
     return write_config_inkling(a, g, gguf, tok, ctx, models, d, quant)   # 8
 
 
@@ -2679,7 +2748,10 @@ def inkling_quant(a, prev: dict) -> str:
     the default."""
     q = getattr(a, "inkling_quant", None)
     if q:
-        return quant_named(INKLING_QUANTS, q) or inkling_another(q)
+        return any_pick("ik2", q)
+    if getattr(a, "inkling_ask_repo", None):          # (--inkling-repo without --inkling-quant: its files listed)
+        repo = hf_repo_of(a.inkling_ask_repo)
+        return any_repo("ik2", repo, ask_another(repo, INKLING_SHOWN, [] if repo != INKLING_REPO else INKLING_QUANTS))
     before = str((prev.get("installer") or {}).get("quant") or "")
     keys = list(INKLING_QUANTS)
     mine = [before] if before and before not in keys else []
@@ -2688,16 +2760,19 @@ def inkling_quant(a, prev: dict) -> str:
                                   "a larger one answers a little better."],
                   [(f"{k}  {gb:.1f} GB", "recommended" if k == INKLING_QUANT else None, about)
                    for k, (_, gb, about) in INKLING_QUANTS.items()] +
-                  [(f"{k}", "set up now", "Not tried by Mantissa: its header is checked again on Hugging Face.")
+                  [(Q.source_label(k) or k, "set up now", "Not tried by Mantissa: its header is checked again.")
                    for k in mine] +
                   [("Another file ...", None, "Another of unsloth's files for this model, read from Hugging Face: "
-                                              "not tried by Mantissa, its header checked before the download.")],
+                                              "not tried by Mantissa, its header checked before the download.")] +
+                  any_option("ik2"),
                   default, getattr(a, "yes", False))
     if pick < len(keys):
         return keys[pick]
     if pick < len(keys) + len(mine):
-        return inkling_another(mine[0])
-    return inkling_another(ask_another(INKLING_REPO, INKLING_SHOWN, INKLING_QUANTS))
+        return any_pick("ik2", mine[0])
+    if pick == len(keys) + len(mine):
+        return inkling_another(ask_another(INKLING_REPO, INKLING_SHOWN, INKLING_QUANTS))
+    return any_ask("ik2")
 
 
 def inkling_hf_form(quant: str) -> dict | None:
@@ -2763,9 +2838,16 @@ def inkling_model_step(a, d: Path, quant: str = INKLING_QUANT) -> Path | None:
     folders, then every drive by its name: linked into place, or copied after a yes), else downloaded after a yes."""
     step(5, f"the model ({INKLING_SHOWN})")
     name, gb, _ = inkling_files(quant)
+    mine = ANY_SOURCES.get(quant) or {}
+    if mine.get("local"):                              # (a GGUF on this PC: used where it is)
+        if not inkling_whole(mine["local"]):
+            fail(f"{mine['local']} is not a whole {INKLING_SHOWN} GGUF", "give the whole file")
+        ok(f"{INKLING_SHOWN}: {mine['local'].stat().st_size / 1e9:.1f} GB, used where it is: {mine['local']}")
+        return mine["local"]
+    d, repo = any_dir(d, quant), mine.get("repo") or INKLING_REPO
     gguf = d / name
     if not inkling_whole(gguf) and not getattr(a, "no_search", False):
-        src = next((p for p in MI.elsewhere(name, INKLING_REPO) if inkling_whole(p)), None)
+        src = next((p for p in MI.elsewhere(name, repo) if inkling_whole(p)), None)
         if src is None:
             say("  Looking for the model on this PC ...")
 
@@ -2813,14 +2895,14 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
     port = a.port or 8080
     cfg_path = ROOT / f"{INKLING_CONFIG}.json"
     old = read_json(cfg_path)
-    inst = {"family": "ik2", "quant": quant}
+    inst = {"family": "ik2", "quant": quant, **({"external": True} if quant in ANY_SOURCES else {})}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(IK2_EXE), "args": ["--model", str(gguf), "--max-context", str(ctx)], "cwd": str(ROOT),
            "tokenizer": str(tok), "model_name": INKLING_MODEL_NAME, "gpu": [g["index"]],
            "sampling": sampling, "reasoning_effort": effort, "lib_dirs": [str(BUILD)], "port": port}
-    for k in ("host", "api_key", "cors_origins", "mcp_servers"):
-        if old.get(k) is not None:
-            cfg[k] = old[k]
+    keep_args(list(old.get("args") or []), cfg["args"], ("--parallel",))   # (the Models page's Answers at once)
+    keep_server_settings(cfg, old, a)
+    port = cfg["port"]
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     if env:
         cfg["env"] = env
@@ -2829,7 +2911,9 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
     if a.api_key:
         cfg["api_key"] = a.api_key
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M"),
+                        **({"thinking_budget_set": True} if (cfg.get("installer") or {}).get("thinking_budget_set")
+                           else {})}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
@@ -2847,7 +2931,7 @@ def write_config_inkling(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pa
 def repo_quants(repo: str) -> dict:
     """{quant: GB} of every file `repo` has at its head, smallest first (Hugging Face's API)."""
     import hf_quant
-    files = hf_quant.quants(hf_quant.tree(repo, hf_quant.commit(repo)))
+    files = hf_quant.quants(hf_quant.tree(repo, hf_quant.commit(repo)), repo)
     return {q: round(sum(f["size"] for f in fs) / 1e9, 2) for q, fs in files.items()}
 
 
@@ -2915,6 +2999,25 @@ def window_other_quants(repo: str, listed, sub: str, memory=None) -> list:
              "about": "Not tried by Mantissa: its header is checked on Hugging Face before the download, and the "
                       "setup stops if the engine cannot read it.", "memory": memory, "on_pc": False}
             for k, gb in window_others(repo, listed).items()]
+
+
+def window_anyones(before: str, sub: str, memory=None) -> list:
+    """The model card's entry for a file of anyone else's set up before (Q.source_of: a repository's, or a GGUF on this
+    PC): offered again, its header checked again once picked; none for unsloth's."""
+    label, src = Q.source_label(before), Q.source_of(before)
+    try:
+        if src[0] == "local":
+            import gguf_inspect as GI
+            gb = sum(Path(n).stat().st_size for n in GI.shard_names(src[1])) / 1e9
+        elif src[0] == "repo":
+            gb = next(v for k, v in repo_quants(src[1]).items() if k == src[2])
+        else:
+            return []
+    except Exception:  # noqa: BLE001 - (the file gone, no network: not offered)
+        return []
+    return [{"id": before, "label": label, "size_gb": gb, "need_gb": round(1 if src[0] == "local" else gb + 1, 1),
+             "sub": sub, "note": "set up now", "memory": memory, "on_pc": src[0] == "local",
+             "about": "Not one of the files Mantissa lists, and not measured by Mantissa: its header is checked again."}]
 
 
 def window_others(repo: str, listed) -> dict:
@@ -2986,7 +3089,10 @@ def gemma4_quant(a, prev: dict) -> str:
     others), else the default."""
     q = getattr(a, "gemma4_quant", None)
     if q:
-        return quant_named(GEMMA4_QUANTS, q) or gemma4_another(q)
+        return any_pick("gemma4", q)
+    if getattr(a, "gemma4_ask_repo", None):           # (--gemma4-repo without --gemma4-quant: its files listed)
+        repo = hf_repo_of(a.gemma4_ask_repo)
+        return any_repo("gemma4", repo, ask_another(repo, GEMMA4_SHOWN, [] if repo != GEMMA4_REPO else GEMMA4_QUANTS))
     before = str((prev.get("installer") or {}).get("quant") or "")
     keys = list(GEMMA4_QUANTS)
     mine = [before] if before and before not in keys else []     # (another file, set up before: offered again)
@@ -2995,16 +3101,19 @@ def gemma4_quant(a, prev: dict) -> str:
                                   "a larger one answers a little better."],
                   [(f"{k}  {gb:.1f} GB", "recommended" if k == GEMMA4_QUANT else None, about)
                    for k, (_, gb, about) in GEMMA4_QUANTS.items()] +
-                  [(f"{k}", "set up now", "Not tried by Mantissa: its header is checked again on Hugging Face.")
+                  [(Q.source_label(k) or k, "set up now", "Not tried by Mantissa: its header is checked again.")
                    for k in mine] +
                   [("Another file ...", None, "Another of unsloth's files for this model, read from Hugging Face: "
-                                              "not tried by Mantissa, its header checked before the download.")],
+                                              "not tried by Mantissa, its header checked before the download.")] +
+                  any_option("gemma4"),
                   default, getattr(a, "yes", False))
     if pick < len(keys):
         return keys[pick]
     if pick < len(keys) + len(mine):
-        return gemma4_another(mine[0])
-    return gemma4_another(ask_another(GEMMA4_REPO, GEMMA4_SHOWN, GEMMA4_QUANTS))
+        return any_pick("gemma4", mine[0])
+    if pick == len(keys) + len(mine):
+        return gemma4_another(ask_another(GEMMA4_REPO, GEMMA4_SHOWN, GEMMA4_QUANTS))
+    return any_ask("gemma4")
 
 
 def gemma4_gpu(pc: dict) -> dict | None:
@@ -3033,7 +3142,7 @@ def set_up_gemma4(a, prev: dict, pc: dict | None, before: dict | None = None) ->
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     quant = gemma4_quant(a, prev)
     gb = gemma4_files(quant)[1]
-    ok(f"file: unsloth's {quant} ({gb:.1f} GB)")
+    ok(f"file: {file_label('gemma4', quant)} ({gb:.1f} GB)")
     ctx = choose_context(a, prev_ctx, GEMMA4_CONTEXTS, GEMMA4_DEFAULT_CONTEXT, gemma4_kv_text)
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
     other = (before or {}).get("installer") or {}
@@ -3048,7 +3157,7 @@ def set_up_gemma4(a, prev: dict, pc: dict | None, before: dict | None = None) ->
     if gguf is None:
         return None
     mtp = gemma4_mtp_step(a, d)                        # 5 (its drafter)
-    tok = gemma4_tokenizer_step(d, gguf)               # 6
+    tok = gemma4_tokenizer_step(any_dir(d, quant), gguf)   # 6
     vision = gemma4_vision_step(a, d, gguf, pc, llama)   # 7
     return write_config_gemma4(a, g, gguf, tok, ctx, models, d, quant, vision, mtp)   # 8
 
@@ -3089,7 +3198,7 @@ def gemma4_form(quant: str = GEMMA4_QUANT) -> dict:
 
 
 def gemma4_whole(p: Path) -> bool:
-    return p.is_file() and MI.whole_gguf(p, "gemma4", 10 * 10**9) is None
+    return p.is_file() and MI.whole_gguf(p, "gemma4", 5 * 10**9) is None   # (anyone's IQ1: from ~7 GB)
 
 
 def gemma4_in(folder: Path) -> Path | None:
@@ -3124,6 +3233,13 @@ def gemma4_model_step(a, d: Path, quant: str = GEMMA4_QUANT) -> Path | None:
     downloaded after a yes."""
     step(5, f"the model ({GEMMA4_SHOWN})")
     name, gb, _ = gemma4_files(quant)
+    mine = ANY_SOURCES.get(quant) or {}
+    if mine.get("local"):                              # (a GGUF on this PC: used where it is, its shards beside it)
+        if not gemma4_whole(mine["local"]):
+            fail(f"{mine['local']} is not a whole {GEMMA4_SHOWN} GGUF", "give the whole file")
+        ok(f"{GEMMA4_SHOWN}: used where it is: {mine['local']}")
+        return mine["local"]
+    d, repo = any_dir(d, quant), mine.get("repo") or GEMMA4_REPO
     gguf = d / name
     if GEMMA4_PARTS.get(quant):                        # (in parts: all of them downloaded into d, the first given)
         parts = [d / n for n in GEMMA4_PARTS[quant]]
@@ -3139,7 +3255,7 @@ def gemma4_model_step(a, d: Path, quant: str = GEMMA4_QUANT) -> Path | None:
            + ("" if in_window() else f" in {d}"))
         return gguf
     if not gemma4_whole(gguf) and not getattr(a, "no_search", False):
-        src = next((p for p in MI.elsewhere(name, GEMMA4_REPO) if gemma4_whole(p)), None)
+        src = next((p for p in MI.elsewhere(name, repo) if gemma4_whole(p)), None)
         if src is None:
             say("  Looking for the model on this PC ...")
             found, _other = MI.search([{"key": name, "names": [name], "size": None}],
@@ -3264,7 +3380,7 @@ def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pat
     port = a.port or 8080
     cfg_path = ROOT / f"{GEMMA4_CONFIG}.json"
     old = read_json(cfg_path)
-    inst = {"family": "gemma4", "quant": quant}
+    inst = {"family": "gemma4", "quant": quant, **({"external": True} if quant in ANY_SOURCES else {})}
     sampling, effort = Q.model_defaults({"installer": inst})
     args = ["--model", str(gguf), "--max-context", str(ctx)]
     old_args = [str(x) for x in old.get("args") or []]
@@ -3310,6 +3426,201 @@ def gemma4_on_pc(models: Path, quant: str = GEMMA4_QUANT) -> bool:
     return any(gemma4_whole(p) for p in [models / GEMMA4_DIR / name] + MI.elsewhere(name, GEMMA4_REPO))
 
 
+# ------------------------------------------------------------------------- Gemma 4 and Inkling 2 Mini: anyone's files
+# Besides unsloth's files, a Gemma 4 26B-A4B or an Inkling 2 Mini GGUF from anyone else's Hugging Face repository (a
+# fine-tune, someone's own quants: --gemma4-repo / --inkling-repo, "A file of anyone else's" in the terminal's menu) or
+# a GGUF on this PC (--gemma4-gguf / --inkling-gguf): the engine runs what its header says it can (tools/hf_quant.py:
+# the architecture, the experts' types, the other weights'), the rest is refused before the download.  The config
+# keeps where it came from in installer.quant (Q.source_of: ORG/NAME:QUANT, or the file's path); the files go in a
+# folder of their own in the model's, the tokenizer written from them there; the vision tower and the MTP drafter stay
+# unsloth's (a fine-tune of the text model leaves the tower, and its drafter guesses from the same vocabulary).
+ANY = {"gemma4": {"shown": GEMMA4_SHOWN, "repo": GEMMA4_REPO, "engine": "mantissa-gemma4", "archs": ("gemma4",),
+                  "flag": "--gemma4", "one_file": False,
+                  "e.g.": "someone/gemma-4-26B-A4B-it-abliterated-GGUF"},
+       "ik2": {"shown": INKLING_SHOWN, "repo": INKLING_REPO, "engine": "mantissa-ik2",
+               "archs": ("inkling2", "inkling2_loop"), "flag": "--inkling", "one_file": True,
+               "e.g.": "someone/Inkling-2-Mini-abliterated-GGUF"}}
+ANY_SOURCES: dict = {}        # {key: {"family", "repo" (None: on this PC), "local" (its path), "dir" (its folder)}}
+
+
+def any_note(family: str) -> str:
+    """What a file of anyone else's may cost, said before it is set up."""
+    return ("Not one of the files Mantissa lists, and not measured by Mantissa: the engine runs it because its header "
+            "says it can, but it may be slower or answer worse than the listed quants" +
+            (", and the MTP drafter, trained on Gemma's own weights, may guess fewer of a fine-tune's tokens."
+             if family == "gemma4" else "."))
+
+
+def any_tables(family: str) -> tuple:
+    """(FOUND, forms, PARTS) of a family: where its files of anyone else's are kept like the others it finds."""
+    return (GEMMA4_FOUND, _gemma4_forms, GEMMA4_PARTS) if family == "gemma4" else (INKLING_FOUND, _inkling_forms, {})
+
+
+def any_problems(family: str, c: dict) -> list:
+    """What stops the family's engine on a file of anyone else's (hf_quant's check: its own problems, then the model's)."""
+    f = ANY[family]
+    out = list(c.get("problems") or [])
+    if c.get("architecture") not in f["archs"]:
+        out.append(f"it is not {f['shown']} (its architecture: {c.get('architecture')}); {f['engine']} runs "
+                   + ", ".join(f["archs"]))
+    return out
+
+
+def any_repo(family: str, repo: str, quant: str) -> str:
+    """A file of `family` in anyone else's Hugging Face repository, `quant` as typed: looked up, its header checked (it
+    fails saying what the engine would not run), the note said, kept like the files found in unsloth's.  Its key
+    (ORG/NAME:QUANT); unsloth's own repository: the quant, as gemma4_another / inkling_another find it."""
+    import hf_quant
+    f = ANY[family]
+    repo = hf_repo_of(repo)
+    if repo.lower() == f["repo"].lower():
+        return gemma4_another(quant) if family == "gemma4" else inkling_another(quant)
+    say(f"  Looking at {repo}'s {quant} on Hugging Face (its header only) ...")
+    try:
+        have = repo_quants(repo)
+        gated = hf_quant.gated(repo)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"{repo} could not be read on Hugging Face ({e})", "check its name and the connection")
+    if gated and not hf_quant.token():
+        fail(f"{repo} is gated: its files are read with your Hugging Face account once you accept its terms",
+             f"accept them at https://huggingface.co/{repo}, then set HF_TOKEN (or run `hf auth login`) and run "
+             f"{ME} --setup again")
+    hit = quant_named(have, quant)
+    if hit is None:
+        fail(f"{repo} has no file {quant}", "it has: " + (", ".join(have) or "no GGUF file Mantissa recognises"))
+    try:
+        m = hf_quant.manifest(repo, hit)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"{repo}'s {hit} could not be looked at ({e})", "try again, or choose another file")
+    c = m.get("check") or {}
+    problems = any_problems(family, c)
+    if f["one_file"] and (len(m["files"]) != 1 or m.get("folder")):
+        problems.append(f"it is split in {len(m['files'])} files, and {f['engine']} reads one")
+    if problems:
+        fail(f"{repo}'s {hit} would not run here: " + "; ".join(problems), "choose another file")
+    key = f"{repo}:{hit}"
+    names, size = sorted(m["files"]), sum(v[0] for v in m["files"].values())
+    org = repo.split("/", 1)[0]
+    about = (f"{org}'s {Q.repo_model(repo)} {hit}: experts in " + ", ".join(sorted(c.get("types") or {})) +
+             " - not made by unsloth, not measured by Mantissa")
+    found, forms, parts = any_tables(family)
+    found[key] = (names[0], round(size / 1e9, 2), about)
+    if len(names) > 1:
+        parts[key] = names
+    forms[key] = {"about": f"{f['shown']} as {org} publishes it ({repo}, {hit}): not made by unsloth, not measured by "
+                           "Mantissa", "repo": repo, "revision": m["revision"], "folder": m.get("folder", ""),
+                  "files": {n: v[0] for n, v in m["files"].items()}, "sha256": {n: v[1] for n, v in m["files"].items()},
+                  "download_gb": size / 1e9, **({"gated": True} if gated else {})}
+    ANY_SOURCES[key] = {"family": family, "repo": repo, "local": None, "dir": f"{org}--{repo.split('/', 1)[1]}"}
+    ok(f"{repo} {hit}: {size / 1e9:.1f} GB, its header checked - not tried by Mantissa yet")
+    warn(any_note(family))
+    return key
+
+
+def any_local(family: str, gguf: str) -> str:
+    """A GGUF of `family` on this PC (its only file, or its first shard): its header checked (it fails saying what the
+    engine would not run), the note said, used where it is.  Its key (the file's path)."""
+    import hf_quant
+    import gguf_inspect as GI
+    f = ANY[family]
+    p = Path(gguf).expanduser()
+    if not p.is_file():
+        fail(f"{p}: no such file", "give the GGUF file itself (its first shard, when it is split)")
+    first = Path(GI.shard_names(str(p.resolve()))[0])
+    say(f"  Looking at {first.name} (its header only) ...")
+    try:
+        c = hf_quant.check_local(first)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"{first.name} could not be read as a GGUF ({e})", f"give a GGUF file of {f['shown']}")
+    shards = [Path(n) for n in GI.shard_names(str(first))]
+    problems = any_problems(family, c)
+    if f["one_file"] and len(shards) > 1:
+        problems.append(f"it is split in {len(shards)} files, and {f['engine']} reads one")
+    if problems:
+        fail(f"{first.name} would not run here: " + "; ".join(problems), "choose another file")
+    key = str(first)
+    size = sum(s.stat().st_size for s in shards)
+    found, _forms, parts = any_tables(family)
+    found[key] = (first.name, round(size / 1e9, 2), "a GGUF on this PC: experts in " +
+                  ", ".join(sorted(c.get("types") or {})) + " - not measured by Mantissa")
+    stem = re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", first.name, flags=re.IGNORECASE)
+    ANY_SOURCES[key] = {"family": family, "repo": None, "local": first, "dir": f"local--{stem}"}
+    ok(f"{first.name}: {size / 1e9:.1f} GB, its header checked - not tried by Mantissa")
+    warn(any_note(family))
+    return key
+
+
+def any_pick(family: str, q: str) -> str:
+    """The file a key or a quant names (--gemma4-quant / --inkling-quant, the config's before): a GGUF on this PC, one
+    of anyone else's repository (ORG/NAME:QUANT), else one of unsloth's.  Its key."""
+    src = Q.source_of(q)
+    if src[0] == "local":
+        return any_local(family, src[1])
+    if src[0] == "repo":
+        return any_repo(family, src[1], src[2])
+    if family == "gemma4":
+        return quant_named(GEMMA4_QUANTS, q) or gemma4_another(q)
+    return quant_named(INKLING_QUANTS, q) or inkling_another(q)
+
+
+def any_ask(family: str) -> str:
+    """("A file of anyone else's ..." in the terminal's menu) a repository or a GGUF on this PC, typed: its key."""
+    f = ANY[family]
+    where = typed_answer(f"A Hugging Face repository (ORG/NAME, e.g. {f['e.g.']}) or a GGUF file on this PC",
+                         f"{f['flag']}-repo ORG/NAME or {f['flag']}-gguf <file>")
+    if Path(where).expanduser().suffix.lower() == ".gguf" or Path(where).expanduser().is_file():
+        return any_local(family, where)
+    repo = hf_repo_of(where)
+    return any_repo(family, repo, ask_another(repo, f["shown"], []))
+
+
+def any_option(family: str) -> list:
+    """The terminal's menu entry for anyone else's file (a name typed), or none in the setup window."""
+    if in_window() or sys.stdin is None or not sys.stdin.isatty():
+        return []
+    return [("A file of anyone else's ...", None, f"A fine-tune or a quant of {ANY[family]['shown']} from another "
+             "Hugging Face repository, or a GGUF on this PC: its header checked first; not measured by Mantissa, it "
+             "may run slower or answer worse.")]
+
+
+def any_dir(d: Path, key: str) -> Path:
+    """The folder of a file of anyone else's in the model's (its files, its tokenizer), else the model's own."""
+    src = ANY_SOURCES.get(key)
+    return d / src["dir"] if src else d
+
+
+def file_label(family: str, key: str) -> str:
+    """The file as the setup's lines name it: "unsloth's UD-Q4_K_XL", "synthetic0x Heretic IQ4_XS", "local x.gguf"."""
+    return Q.source_label(key) or f"unsloth's {key}"
+
+
+def any_option_args(a, ap) -> None:
+    """--gemma4-repo / --gemma4-gguf, --inkling-repo / --inkling-gguf: checked, and kept as the quant's key the setup
+    reads (--gemma4-quant / --inkling-quant: ORG/NAME:QUANT, or the file's path; a repository without a quant: asked)."""
+    for family, name in (("gemma4", "gemma4"), ("ik2", "inkling")):
+        repo, gguf, quant = (getattr(a, f"{name}_repo", None), getattr(a, f"{name}_gguf", None),
+                             getattr(a, f"{name}_quant", None))
+        if not (repo or gguf):
+            continue
+        flag = ANY[family]["flag"]
+        if repo and gguf:
+            ap.error(f"{flag}-repo downloads from Hugging Face, {flag}-gguf takes a file on this PC: give one of them")
+        if gguf and quant:
+            ap.error(f"{flag}-gguf is the file itself: {flag}-quant names a quant of a repository")
+        if getattr(a, "family", None) not in (None, family) or getattr(a, "qwen_quant", None) or \
+                getattr(a, "qwen_repo", None) or getattr(a, "qwen_gguf", None):
+            ap.error(f"{flag}-repo and {flag}-gguf are {ANY[family]['shown']}'s files")
+        if repo and not quant and not (sys.stdin is not None and sys.stdin.isatty()):
+            ap.error(f"{flag}-repo needs {flag}-quant (the quant of that repository) when nothing can be asked")
+        if repo:
+            r = repo.strip()
+            setattr(a, f"{name}_quant", f"{hf_repo_of(r)}:{quant}" if quant else None)
+            setattr(a, f"{name}_ask_repo", r)
+        else:
+            setattr(a, f"{name}_quant", str(Path(gguf).expanduser().resolve()))
+        a.family, a.setup = family, True
+
+
 # ------------------------------------------------------------------------------------------------ Qwen4-35B-A3B
 def qwen_entry(quant: str = QWEN4) -> dict:
     """Qwen4-35B-A3B's download (unsloth's GGUF: tools/qwen/download_qwen4_35b.json) as offer_download's form."""
@@ -3333,7 +3644,9 @@ def qwen_entry(quant: str = QWEN4) -> dict:
             "ngram_gb": man["files"][man["ngram"]][0] / 1e9,
             "memory_gb": float(man.get("memory_gb") or 47),
             "experts_gib": float(man.get("experts_gib") or 0) or None,
-            "contexts": man.get("contexts"), "vision": man.get("vision")}
+            "contexts": man.get("contexts"), "vision": man.get("vision"),
+            "external": bool(man.get("external")), "local": man.get("local"), "gated": bool(man.get("gated")),
+            "publisher": man.get("publisher", "unsloth"), "license": man.get("license")}
 
 
 def qwen_kv_gb(ctx: int, quant: str = QWEN4, kv: str = QWEN_KV) -> float:
@@ -3375,6 +3688,9 @@ def qwen_dir(a, models: Path, prev: dict, quant: str = QWEN4) -> Path:
     <models folder>/Qwen4-35B-A3B-UD-Q4_K_S."""
     if a.model_dir:
         return Path(a.model_dir).expanduser().resolve()
+    local = qwen_entry(quant).get("local")
+    if local:                                          # (a GGUF on this PC: used where it is, the pack beside it)
+        return Path(local)
     args = prev.get("args") or []
     if "--native" in args[:-1] and ((prev.get("installer") or {}).get("qwen_quant") or QWEN4) == quant:
         d = Path(args[args.index("--native") + 1]).parent
@@ -3651,6 +3967,11 @@ def qwen_model_step(a, d: Path, quant: str = QWEN4, models: Path | None = None, 
         other = window_find_quants(a, models, quant, float(m["download_gb"]) + extra_gb)
         if other != quant:
             return other                               # (another quant on this PC: set_up_qwen goes on with it)
+    if m.get("local"):                                 # (a GGUF on this PC: nowhere to download it from)
+        gone = [f for f in files if file_incomplete(m, f)]
+        if gone:
+            fail(f"{gone[0]}: {file_incomplete(m, gone[0])} - it was set up from this file on this PC",
+                 f"put it back, or set it up again: {ME} --setup --qwen-gguf <the file>")
     find_on_pc(a, wanted)
     missing = [f for f in files if file_incomplete(m, f)]
     if missing and not offer_download(a, Q.shown("qwen", quant, m["download_gb"]), d, files, m, extra_gb):
@@ -3713,6 +4034,16 @@ def mtp_stale(pack: Path, src: Path, first: Path) -> str | None:
     return None
 
 
+def has_nextn(gguf: Path) -> bool:
+    """Whether a Qwen4-35B-A3B GGUF carries its own MTP layer (nextn_predict_layers: unsloth's shard 1 does, a fine-tune's
+    file often not - synthetic0x's Heretic publishes it apart).  True when the header cannot be read (tried as before)."""
+    try:
+        from gguf_reader import GGUFFile
+        return bool(GGUFFile(gguf).metadata.get("qwen4exp.nextn_predict_layers"))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def build_mtp(pack: Path, src: Path, first: Path, layer: str | None, env: dict) -> None:
     """The MTP drafter in <pack>/mtp (tools/mtp_from_gguf.py) from `src` - Qwen's updated MTP layer (`layer`: its
     date) or `first`, the quant's shard 1 with its own - and its record (Q.MTP_SOURCE).  When the updated layer's file
@@ -3723,7 +4054,12 @@ def build_mtp(pack: Path, src: Path, first: Path, layer: str | None, env: dict) 
         " (its 256 experts requantized to 2 bits for the drafts; a few minutes) ...")
     tool = [sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py")]
     refused = None
-    if src != first and run(tool + ["--gguf", str(src), "--out", str(mtp)], env=env, check=False).returncode != 0:
+    # (twice: on a vast.ai runner the build died once part way through and read the same file whole the next time)
+    if src != first and all(run(tool + ["--gguf", str(src), "--out", str(mtp)], env=env, check=False).returncode != 0
+                            for _ in range(2)):
+        if not has_nextn(first):                       # (a fine-tune's file without the block: nothing to fall back to)
+            fail(f"the MTP drafter could not be built from {src.name} (the messages above say why), and "
+                 f"{first.name} has no MTP layer of its own", f"run {ME} --setup again: it continues")
         warn(f"{src.name} could not be read as the MTP drafter: it is built from the model's own MTP layer (the one "
              "before Qwen's update), in windows of 2")
         refused = [src.name, src.stat().st_size]       # (not tried again for the same file: mtp_stale)
@@ -3850,10 +4186,12 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
            **({"vision": vision} if vision else {})}
-    for k in ("host", "api_key", "cors_origins", "mcp_servers", "layer_split", "dflash2_off"):
+    for k in ("layer_split", "dflash2_off"):
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
+    kept += keep_server_settings(cfg, old, a)
+    port = cfg["port"]
     # (2.0.1: with the MTP drafter built from Qwen's updated MTP layer and DFlash 2 both on the PC, the two take turns
     #  by the text - Drafting Auto, the engine's --draft-switch; the MTP's windows its own 3, the engine's default
     #  there.  On the 8 GB laptop, GSQ-RCO IQ3_XXS, tok/s, new MTP (spec 3, min-p 0.3) / Auto / DFlash 2: code 79.3 /
@@ -3876,7 +4214,9 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     if kept and not in_window():
         ok("kept from the config before: " + ", ".join(kept))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M"),
+                        **({"thinking_budget_set": True} if (cfg.get("installer") or {}).get("thinking_budget_set")
+                           else {})}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok("Ready" if in_window() else f"config: {cfg_path}")
     script = write_run_script(cfg_path, port)
@@ -4237,6 +4577,11 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: flo
     Qwen4-35B-A3B, the one this PC's RAM and VRAM fit best recommended (recommended_qwen_quant), the setup's before the
     default; --yes: the recommended one on a first setup, else the same as before."""
     given = getattr(a, "qwen_quant", None)
+    if getattr(a, "qwen_gguf", None):
+        return qwen_local(a.qwen_gguf)
+    repo = getattr(a, "qwen_repo", None)
+    if repo and repo.strip().lower() != Q.QWEN4_HF_REPO.lower():
+        return qwen_external(repo, given or ask_another(repo.strip(), QWEN_SHOWN, []))
     if given:
         return qwen_quant_key(given)
     before = str((prev.get("installer") or {}).get("qwen_quant") or "").lower()
@@ -4259,12 +4604,24 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: flo
     default = keys.index(before) if before in keys else keys.index(rec) if rec in keys else 0
     options.append(("Another file ...", None, "Another of unsloth's files for this model, read from Hugging Face: not "
                                               "tried by Mantissa, its header checked before the download."))
+    typed = not in_window() and sys.stdin is not None and sys.stdin.isatty()   # (a name typed: the terminal's setup)
+    if typed:
+        options.append(("A file of anyone else's ...", None, "A fine-tune or a quant of Qwen4-35B-A3B from another "
+                        "Hugging Face repository, or a GGUF on this PC: its header checked first; not measured by "
+                        "Mantissa, it may run slower or answer worse."))
     pick = choose("Which quant?", ["The smaller, the faster on a small GPU; the larger, the closer to the full model.",
                                    f"This PC: {ram_gib:.0f} GB of RAM, {vram_gib:.0f} GB of VRAM."],
                   options, default, a.yes)
     if pick < len(keys):
         return keys[pick]
-    return qwen_another(ask_another(Q.QWEN4_HF_REPO, QWEN_SHOWN, [Q.QWEN4_QUANTS[k] for k in keys]))
+    if pick == len(keys):
+        return qwen_another(ask_another(Q.QWEN4_HF_REPO, QWEN_SHOWN, [Q.QWEN4_QUANTS[k] for k in keys]))
+    where = typed_answer("A Hugging Face repository (ORG/NAME, e.g. synthetic0x/Qwen4-35B-A3B-Heretic-GGUF) or a GGUF "
+                         "file on this PC")
+    if Path(where).expanduser().suffix.lower() == ".gguf" or Path(where).expanduser().is_file():
+        return qwen_local(where)
+    repo = hf_repo_of(where)
+    return qwen_external(repo, ask_another(repo, QWEN_SHOWN, []))
 
 
 def qwen_sync() -> None:
@@ -4273,8 +4630,8 @@ def qwen_sync() -> None:
     global QWEN_QUANTS, QWEN_KEYS
     for key, quant in Q.QWEN4_QUANTS.items():
         if key not in QWEN_UNSLOTH:
-            QWEN_UNSLOTH[key] = (f"Qwen4-35B-A3B-{quant}", ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key),
-                                 QWEN4_MODEL_NAME)
+            QWEN_UNSLOTH[key] = (Q.QWEN4_FOLDERS.get(key, f"Qwen4-35B-A3B-{quant}"),
+                                 ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key), QWEN4_MODEL_NAME)
     QWEN_QUANTS = QWEN_KEYS = tuple(QWEN_UNSLOTH)
 
 
@@ -4323,6 +4680,172 @@ def qwen_another(quant: str) -> str:
     return key
 
 
+# ------------------------------------------------------------------ anyone else's Qwen4-35B-A3B files
+# A fine-tune's GGUF (an abliterated one, synthetic0x's Heretic...) or a quant of one's own: from another Hugging Face
+# repository (--qwen-repo, "A file of anyone else's" in the menu) or a GGUF on this PC (--qwen-gguf).  The engine runs
+# what its header says it can (tools/hf_quant.py: the architecture, the experts' types, the n-gram table's, the head's
+# and the token embedding's, the geometry the Qwen4 engine is built for), the rest is refused before the download.  The
+# n-gram table is read from whichever file holds it (one file, or a shard of its own as unsloth's); the vision tower is
+# unsloth's (the same tower: a fine-tune of the text model leaves it); the drafters are Qwen's own (MTP) and RadixArk's
+# (DFlash 2), trained on Qwen's weights.
+EXTERNAL_NOTE = ("Not one of the files Mantissa lists, and not measured by Mantissa: the engine runs it because its "
+                 "header says it can, but it may be slower or answer worse than the listed quants, and the drafters "
+                 "(MTP, DFlash 2), trained on Qwen's own weights, may guess fewer of a fine-tune's tokens.")
+
+
+def typed_answer(question: str, flags: str = "--qwen-repo ORG/NAME or --qwen-gguf <file>") -> str:
+    """(The terminal's setup) a line typed in answer, or the setup stops (flags: what to run it with instead)."""
+    try:
+        got = input(f"{question}: ").strip().strip('"')
+    except EOFError:
+        got = ""
+    if not got:
+        fail("nothing was given", f"run {ME} --setup again with {flags}")
+    return got
+
+
+def hf_repo_of(text: str) -> str:
+    """ORG/NAME from what was typed: the repository itself, or its page's address (https://huggingface.co/ORG/NAME...)."""
+    t = text.strip().removeprefix("hf:")
+    m = re.match(r"^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/([^/\s]+)/([^/\s?#]+)", t)
+    repo = f"{m.group(1)}/{m.group(2)}" if m else t.strip("/")
+    if not re.fullmatch(r"[A-Za-z0-9][\w.-]*/[\w.-]+", repo):
+        fail(f"{text}: not a Hugging Face repository", "give it as ORG/NAME, e.g. synthetic0x/Qwen4-35B-A3B-Heretic-GGUF")
+    return repo
+
+
+def external_problems(c: dict) -> list:
+    """What stops the Qwen4 engine on a file of anyone else's (hf_quant's check: its own problems, then the model's)."""
+    out = list(c.get("problems") or [])
+    if c.get("architecture") != "qwen4exp":
+        out.append(f"it is not Qwen4-35B-A3B (its architecture: {c.get('architecture')}); the Qwen4 engine runs qwen4exp")
+    elif not c.get("ple_file"):
+        out.append("its n-gram table (per_layer_token_embd.weight) is in none of its files")
+    return out
+
+
+def write_external(key: str, man: dict) -> str:
+    """A file of anyone else's: its manifest written beside the listed ones (tools/qwen, Q.qwen4_manifest_name) and
+    added to the setup's quants.  Its key."""
+    path = ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(man, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    Q.qwen4_hf_register(path.parent)
+    qwen_sync()
+    return key
+
+
+def qwen_external(repo: str, quant: str) -> str:
+    """A quant of Qwen4-35B-A3B in another Hugging Face repository than unsloth's, `quant` as typed: looked up, its
+    header checked (it fails saying what the engine would not run), the note said (EXTERNAL_NOTE), its manifest written
+    (key qwen4-35b-hf-<repo>-<quant>).  Its key."""
+    import hf_quant
+    repo = hf_repo_of(repo)
+    say(f"  Looking at {repo}'s {quant} on Hugging Face (its header only) ...")
+    try:
+        have = repo_quants(repo)
+        gated = hf_quant.gated(repo)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"{repo} could not be read on Hugging Face ({e})", "check its name and the connection")
+    if gated and not hf_quant.token():
+        fail(f"{repo} is gated: its files are read with your Hugging Face account once you accept its terms",
+             f"accept them at https://huggingface.co/{repo}, then set HF_TOKEN (or run `hf auth login`) and run "
+             f"{ME} --setup again")
+    hit = quant_named(have, quant)
+    if hit is None:
+        fail(f"{repo} has no file {quant}", "it has: " + (", ".join(have) or "no GGUF file Mantissa recognises"))
+    try:
+        m = hf_quant.manifest(repo, hit)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"{repo}'s {hit} could not be looked at ({e})", "try again, or choose another file")
+    c = m.get("check") or {}
+    problems = external_problems(c)
+    if problems:
+        fail(f"{repo}'s {hit} would not run here: " + "; ".join(problems), "choose another file")
+    org, variant = repo.split("/", 1)[0], Q.repo_model(repo)
+    key = Q.qwen4_hf_key(hit, repo)
+    size = sum(v[0] for v in m["files"].values())
+    types = sorted(c.get("types") or {})
+    ok(f"{repo} {hit}: {size / 1e9:.1f} GB, its header checked - not tried by Mantissa yet")
+    warn(EXTERNAL_NOTE)
+    base = read_json(QWEN_UNSLOTH[QWEN4][1])
+    return write_external(key, {
+        "_": f"Qwen4-35B-A3B as {org} publishes it ({repo}, {hit}), read by the setup from the Hugging Face API (at "
+             f"{m['revision']}; each sha256 the file's LFS oid) and its header checked by tools/hf_quant.py: not made by "
+             "unsloth, not tried by Mantissa.  The n-gram table: the file that holds it.  The vision tower: unsloth's.",
+        "key": key, "external": True, "publisher": org, "variant": variant,
+        "name": f"Qwen4-35B-A3B-{org}-{variant}-{hit}", "model": "Qwen4-35B-A3B", "quant": hit, "repo": repo,
+        "revision": m["revision"], "folder": m.get("folder", ""), **({"gated": True} if gated else {}),
+        "about": f"{org}'s {variant} {hit}: experts in " + ", ".join(types) + " - not made by unsloth, not measured by "
+                 "Mantissa", "memory_gb": m.get("memory_gb"), "experts_gib": m.get("experts_gib"),
+        "files": m["files"], "ngram": c["ple_file"], "vision": base.get("vision"),
+        "hf_quant": {"types": c.get("types"), "named_types": c.get("named_types"), "checked": time.strftime("%Y-%m-%d")}})
+
+
+def file_sha256(path: Path) -> str:
+    """A file's sha256, read once with the setup's bar, and remembered as checked (VERIFIED) for the steps after."""
+    import hashlib
+    h, st = hashlib.sha256(), path.stat()
+    say(f"  reading {path.name}'s sha256 (once) ...")
+    tick = bytes_bar(f"reading {path.name}", st.st_size)
+    try:
+        with open(path, "rb") as f:
+            for b in iter(lambda: f.read(64 << 20), b""):
+                h.update(b)
+                tick(len(b))
+    finally:
+        tick(None)
+    book = read_json(path.parent / VERIFIED)
+    book[path.name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    try:
+        (path.parent / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
+    except OSError:
+        pass                                           # (read again next time)
+    return h.hexdigest()
+
+
+def qwen_local(gguf: str) -> str:
+    """A Qwen4-35B-A3B GGUF on this PC (its only file, or any of its shards): its header checked (it fails saying what
+    the engine would not run), the note said, its files' sha256 read once, its manifest written (key
+    qwen4-35b-local-<its name>; "local": its folder, where the pack is written too).  Its key."""
+    import hf_quant
+    import gguf_inspect as GI
+    p = Path(gguf).expanduser()
+    if not p.is_file():
+        fail(f"{p}: no such file", "give the GGUF file itself (its first shard, when it is split)")
+    p = p.resolve()
+    first = Path(GI.shard_names(str(p))[0])
+    say(f"  Looking at {first.name} (its header only) ...")
+    try:
+        c = hf_quant.check_local(first)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"{first.name} could not be read as a GGUF ({e})", "give a GGUF file of Qwen4-35B-A3B")
+    problems = external_problems(c)
+    if problems:
+        fail(f"{first.name} would not run here: " + "; ".join(problems), "choose another file")
+    if not os.access(first.parent, os.W_OK):
+        fail(f"{first.parent} is not writable: the pack is written next to the GGUF file",
+             "move the file to a folder of its own that can be written")
+    stem = re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", first.name, flags=re.IGNORECASE)
+    quant = Q.repo_model(stem)                         # (its name past the model's: MyMix-Q4_K_M)
+    key = Q.qwen4_local_key(first.name)
+    shards = [Path(n) for n in GI.shard_names(str(first))]
+    ok(f"{first.name}: {sum(f.stat().st_size for f in shards) / 1e9:.1f} GB, its header checked - not tried by Mantissa")
+    warn(EXTERNAL_NOTE)
+    base = read_json(QWEN_UNSLOTH[QWEN4][1])
+    types = sorted(c.get("types") or {})
+    return write_external(key, {
+        "_": f"Qwen4-35B-A3B in a GGUF on this PC ({first}), its header checked by tools/hf_quant.py and its sha256 read "
+             "by the setup: not made by unsloth, not tried by Mantissa.  The vision tower: unsloth's.",
+        "key": key, "external": True, "publisher": "local", "variant": "", "local": str(first.parent),
+        "name": f"local-{stem}", "model": "Qwen4-35B-A3B", "quant": quant, "repo": None, "revision": "local",
+        "folder": "", "about": f"a GGUF on this PC: experts in {', '.join(types)} - not measured by Mantissa",
+        "memory_gb": round(sum(f.stat().st_size for f in shards) / 1e9), "experts_gib": c.get("experts_gib"),
+        "files": {f.name: [f.stat().st_size, file_sha256(f)] for f in shards}, "ngram": c["ple_file"],
+        "vision": base.get("vision"),
+        "hf_quant": {"types": c.get("types"), "named_types": c.get("named_types"), "checked": time.strftime("%Y-%m-%d")}})
+
+
 def ask_models_dir(models: Path, need_gb: float, sub: str) -> Path:
     """(The setup in Mantissa for Windows' window: tools/setup_web.py) where the models go - the page's folder card,
     typed or picked with Windows' folder dialog, checked for room (need_gb, less what is in <folder>/sub) - instead of
@@ -4369,8 +4892,14 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     if vram + total < m["memory_gb"]:
         warn(f"{vram:.0f} GB of VRAM and {total:.0f} GB of RAM: below the ~{m['memory_gb']:.0f} GB that hold all of its "
              "experts - the engine reads the others from the SSD when they are routed (slower)")
-    ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - unsloth's GGUF of Qwen4-35B-A3B "
-       "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)")
+    if m.get("external"):
+        ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - "
+           + (f"{m['publisher']}'s GGUF of Qwen4-35B-A3B" if not m.get("local") else "a GGUF on this PC")
+           + (f" ({m['license']})" if m.get("license") else ""))
+        warn(EXTERNAL_NOTE)
+    else:
+        ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - unsloth's GGUF of Qwen4-35B-A3B "
+           "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)")
     rec = tier["context"]
     card = min(g["vram_gb"] for g in pc["gpus"])
     ctx = choose_context(a, prev_ctx, QWEN4_CONTEXTS, rec, lambda c: qwen4_kv_text(c, card, quant))
@@ -4528,9 +5057,23 @@ def main() -> int:
     ap.add_argument("--gemma4-vision", action="store_true",
                     help="Gemma 4: set up its vision tower (unsloth's mmproj-F16.gguf, 1.2 GB) so that it reads "
                          "pictures - the default now (--no-vision: text only)")
+    ap.add_argument("--gemma4-repo", metavar="ORG/NAME",
+                    help="Gemma 4 26B-A4B's file from another Hugging Face repository than unsloth's (a fine-tune, "
+                         "someone's own quants), --gemma4-quant one of its quants (else asked): its header checked "
+                         "first. Not measured by Mantissa: it may be slower or answer worse than the listed quants")
+    ap.add_argument("--gemma4-gguf", metavar="FILE",
+                    help="a Gemma 4 26B-A4B GGUF on this PC (its first shard, when split), used where it is: its header "
+                         "checked first. Not measured by Mantissa")
     ap.add_argument("--inkling-quant", default=None, metavar="QUANT",
                     help=f"Inkling 2 Mini's file: {INKLING_QUANT} (the default, the one Mantissa was run on) or any other "
                          f"of {INKLING_REPO}'s, its header checked on Hugging Face first; implies --model {INKLING_IDS[0]}")
+    ap.add_argument("--inkling-repo", metavar="ORG/NAME",
+                    help="Inkling 2 Mini's file from another Hugging Face repository than unsloth's (a fine-tune, "
+                         "someone's own quants), --inkling-quant one of its quants (else asked): its header checked "
+                         "first. Not measured by Mantissa: it may be slower or answer worse than the listed quants")
+    ap.add_argument("--inkling-gguf", metavar="FILE",
+                    help="an Inkling 2 Mini GGUF on this PC, used where it is: its header checked first. Not measured "
+                         "by Mantissa")
     ap.add_argument("--download-model", action="store_true",
                     help="download the model without asking (the commands and the size are still printed)")
     ap.add_argument("--model", metavar="MODEL",
@@ -4545,6 +5088,13 @@ def main() -> int:
                          "UD-IQ3_XXS (~29 GB) ... "
                          "qwen4-35b-q4_k_xl = UD-Q4_K_XL (~36 GB); the same as --model <key>.  Not given: asked, the "
                          "one this PC's GPU and RAM fit recommended")
+    ap.add_argument("--qwen-repo", metavar="ORG/NAME",
+                    help="Qwen4-35B-A3B's files from another Hugging Face repository than unsloth's (a fine-tune, "
+                         "someone's own quants), --qwen-quant one of its quants (else asked): its header checked first. "
+                         "Not measured by Mantissa: it may be slower or answer worse than the listed quants")
+    ap.add_argument("--qwen-gguf", metavar="FILE",
+                    help="a Qwen4-35B-A3B GGUF on this PC (its first shard, when split), used where it is: its header "
+                         "checked first, the pack written beside it. Not measured by Mantissa")
     ap.add_argument("--model-dir", help="use the model's files you already have: their folder; it must be writable - "
                                         "the pack is written inside it")
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "
@@ -4607,6 +5157,15 @@ def main() -> int:
     why = model_option(a)
     if why:
         ap.error(why)
+    if a.qwen_repo or a.qwen_gguf:                     # (anyone else's Qwen4-35B-A3B files: a setup of the Qwen4 engine)
+        if a.qwen_repo and a.qwen_gguf:
+            ap.error("--qwen-repo downloads from Hugging Face, --qwen-gguf takes a file on this PC: give one of them")
+        if a.qwen_gguf and a.qwen_quant:
+            ap.error("--qwen-gguf is the file itself: --qwen-quant names a quant of a repository")
+        if getattr(a, "family", None) not in (None, "qwen") or a.inkling_quant or a.gemma4_quant:
+            ap.error("--qwen-repo and --qwen-gguf are Qwen4-35B-A3B's files")
+        a.family, a.setup = "qwen", True
+    any_option_args(a, ap)                             # (anyone else's Gemma 4 / Inkling 2 Mini files)
     if a.vram_reserve_mib is not None and a.vram_reserve_mib < 0:
         ap.error("--vram-reserve-mib takes a number of MiB, 0 or more, e.g. --vram-reserve-mib 2048")
     if a.config is not None and not a.config.is_file():

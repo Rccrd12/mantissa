@@ -837,6 +837,12 @@ if(STRATA_ENABLE_CUDA)
   target_link_libraries(ple_reader_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 
+  # The n-gram table's row types (Q4_0 / Q4_1 of llama.cpp's low quants, Q5_0, Q8_0) against ggml's formulas. CPU only.
+  add_executable(ple_types_test tests/ple_types_test.cpp)
+  target_include_directories(ple_types_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(ple_types_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME ple_types_test COMMAND ple_types_test)
+
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
   # which is correct: an engine that targets one GPU should not report a pass for having no GPU.
@@ -1167,6 +1173,26 @@ if(STRATA_NATIVE_EXPERTS)
     target_link_libraries(strata_prefill PUBLIC strata_mmq)
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_MMQ=1)
     target_link_libraries(strata_engine PUBLIC strata_mmq ${_strata_gpu_blas_target})
+    # Strata's fused int8 prompt-expert kernels (third_party/strata_fused: moe_fused.cu and moe_fused_iq.cu of Strata
+    # 3c18849, MIT, Niko1221 and the Strata contributors), compiled for n_embd 2048 / n_ff 512, behind
+    # include/strata/prefill/fused_experts.hpp.  `strata=strata_v`: Strata's names in their own namespace, so its
+    # headers never meet Mantissa's of the same name (its include directory goes first for these files only).
+    set(_strata_sf ${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata_fused)
+    # (geometry/: the shape, Strata's q4_lite, as its -DSTRATA_GEOMETRY=q4_lite build selects it)
+    add_library(strata_fused STATIC src/prefill/fused_experts.cu ${_strata_sf}/src/prefill/moe_fused.cu
+                ${_strata_sf}/src/prefill/moe_fused_iq.cu)
+    target_include_directories(strata_fused BEFORE PRIVATE ${_strata_sf}/geometry ${_strata_sf}/include
+                               ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
+    target_include_directories(strata_fused PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_definitions(strata_fused PRIVATE strata=strata_v)
+    target_compile_options(strata_fused PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+    if(MSVC)
+      target_compile_options(strata_fused PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
+      target_compile_options(strata_fused PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+    endif()
+    target_link_libraries(strata_fused PUBLIC ${_strata_gpu_runtime_target})
+    target_link_libraries(strata_prefill PUBLIC strata_fused)
+    target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_FUSED=1)
   endif()
   if(STRATA_ENABLE_CUDA)
     add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)

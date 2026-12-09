@@ -212,7 +212,8 @@ void iq4nl_dequant_row(const uint8_t* row, float* out160) { iq4nl_dequant(row, P
 
 // ggml type ids (ggml.h): the table types a qwen4exp GGUF ships its n-gram table in
 namespace {
-constexpr uint32_t T_F32 = 0, T_F16 = 1, T_Q5_0 = 6, T_Q5_1 = 7, T_Q8_0 = 8, T_IQ4_NL = 20, T_BF16 = 30;
+constexpr uint32_t T_F32 = 0, T_F16 = 1, T_Q4_0 = 2, T_Q4_1 = 3, T_Q5_0 = 6, T_Q5_1 = 7, T_Q8_0 = 8, T_IQ4_NL = 20,
+                   T_BF16 = 30;
 }
 
 uint32_t ple_row_bytes(uint32_t t, int head_dim) {
@@ -220,6 +221,8 @@ uint32_t ple_row_bytes(uint32_t t, int head_dim) {
     const uint32_t blocks = (uint32_t) head_dim / 32;
     switch (t) {
         case T_IQ4_NL: return blocks * 18;
+        case T_Q4_0: return blocks * 18;
+        case T_Q4_1: return blocks * 20;
         case T_Q5_0: return blocks * 22;
         case T_Q5_1: return blocks * 24;
         case T_Q8_0: return blocks * 34;
@@ -233,6 +236,29 @@ void ple_dequant_row(uint32_t t, const uint8_t* row, int head_dim, float scale, 
     switch (t) {
         case T_IQ4_NL:
             iq4nl_dequant(row, head_dim, out);
+            break;
+        case T_Q4_0:
+        case T_Q4_1:
+            // dequantize_row_q4_0 / q4_1 (ggml-quants.c): qs[j] holds element j (low nibble) and j+16 (high); Q4_0
+            // centres the nibble on 8, Q4_1 adds its block minimum m (llama.cpp's own quants of Qwen4's table at Q3 and
+            // below: synthetic0x's Heretic IQ1_M ... Q3_K_L store it in Q4_0)
+            for (int b = 0; b < head_dim / 32; ++b) {
+                const uint8_t* blk = row + (size_t) b * (t == T_Q4_0 ? 18 : 20);
+                uint16_t dbits, mbits = 0;
+                std::memcpy(&dbits, blk, 2);
+                if (t == T_Q4_1) std::memcpy(&mbits, blk + 2, 2);
+                const float d = f32_from_f16(dbits), m = t == T_Q4_1 ? f32_from_f16(mbits) : 0.0f;
+                const uint8_t* qs = blk + (t == T_Q4_0 ? 2 : 4);
+                for (int j = 0; j < 16; ++j) {
+                    if (t == T_Q4_0) {
+                        out[b * 32 + j] = (float) ((int) (qs[j] & 0x0F) - 8) * d;
+                        out[b * 32 + j + 16] = (float) ((int) (qs[j] >> 4) - 8) * d;
+                    } else {
+                        out[b * 32 + j] = (float) (qs[j] & 0x0F) * d + m;
+                        out[b * 32 + j + 16] = (float) (qs[j] >> 4) * d + m;
+                    }
+                }
+            }
             break;
         case T_Q5_0:
         case T_Q5_1:
@@ -352,7 +378,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     impl_->row_bytes = ple_row_bytes(t->type, impl_->head_dim);
     if (impl_->row_bytes == 0) {
         err = std::string("per_layer_token_embd.weight is ") + t->type_name() +
-              ": the reader decodes IQ4_NL, Q5_0, Q5_1, Q8_0, F16, BF16 and F32";
+              ": the reader decodes IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, F16, BF16 and F32";
         close();
         return false;
     }

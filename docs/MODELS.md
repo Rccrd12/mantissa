@@ -84,6 +84,48 @@ take the VRAM; the setup stops there and points to Inkling 2 Mini, which runs on
 
 Set it up with `./mantissa.sh --setup` (`START-MANTISSA.bat --setup` on Windows). Its settings: [SETTINGS.md](SETTINGS.md#qwen4-35b-a3b).
 
+### Files of anyone else's
+
+A fine-tune of Qwen4-35B-A3B (an abliterated one such as synthetic0x's Heretic, a model tuned for a language) or a
+quant someone made of it runs on the same engine when its file is laid out as Qwen's. The setup takes it from any
+Hugging Face repository or from this PC:
+
+```
+./mantissa.sh --setup --qwen-repo synthetic0x/Qwen4-35B-A3B-Heretic-GGUF --qwen-quant IQ4_XS
+./mantissa.sh --setup --qwen-gguf /path/to/Qwen4-35B-A3B-MyMix-Q4_K_M.gguf
+```
+
+(In the terminal's menu it is the last entry, "A file of anyone else's".) Before anything is downloaded the setup reads
+the file's header (`tools/hf_quant.py`, a few MB) and stops, saying why, when the engine would not run it: another
+architecture than `qwen4exp`, experts of a type without a GPU kernel, the geometry the engine is built for changed, an
+n-gram table (`per_layer_token_embd`) in a type its reader does not decode (it reads IQ4_NL, Q4_0, Q4_1, Q5_0,
+Q5_1, Q8_0, F16, BF16 and F32), or an output head or token embedding the engine cannot read. The table may be in the model's own file
+or in a shard of its own. The picture encoder is unsloth's `mmproj-F16.gguf`. A file whose name is not a quant's
+(orcarouter's `...-abliterated-Mix-33G.gguf`) is listed by what its name says past the repository's (`Mix-33G`). A
+gated repository (one that asks you to accept its terms) is read with your Hugging Face token: accept the terms on
+its page, then set `HF_TOKEN` or run `hf auth login`.
+
+synthetic0x's Heretic, read on 2026-12-09: IQ1_M to Q3_K_L keep the n-gram table in Q4_0, which the engine reads
+since this version; IQ4_XS and up (SMX3_XL, SMX4_L too) in Q5_0 or Q8_0; BF16 is refused (its output head is BF16).
+
+**These files are not measured by Mantissa.** They may run slower or answer worse than the quants listed above, and
+the drafters (Qwen's MTP layer, DFlash 2) are trained on Qwen's own weights: on a fine-tune they may guess fewer tokens,
+so the speed they add may be smaller. The setup says so, and the Models page names who made the file
+(`synthetic0x Heretic IQ4_XS`).
+
+On Heretic IQ4_XS they guess as many as on unsloth's UD-IQ4_XS (RTX 5060 8 GB, 2026-12-09, greedy, 256 tokens a
+prompt; tokens a round, the drafter's tokens plus the model's own):
+
+| Prompt | no drafter | MTP: Heretic / unsloth | DFlash 2: Heretic / unsloth | Heretic's own MTP layer |
+| --- | --- | --- | --- | --- |
+| code | 1.88 | 2.47 / 2.69 | 3.94 / 3.77 | 2.32 |
+| math | 1.89 | 2.66 / 2.64 | 4.44 / 4.59 | 2.39 |
+| chat | 1.57 | 1.80 / 1.83 | 1.90 / 1.77 | 1.66 |
+| async code | 1.86 | 2.53 / 2.49 | 3.58 / 3.67 | 2.34 |
+
+The MTP layer synthetic0x publishes beside its quants (`mtp-Qwen4-35B-A3B-Heretic-Q8_0.gguf`) guesses fewer than Qwen's
+updated layer, which the setup uses for every quant.
+
 ## Inkling 2 Mini
 
 **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (thinkingmachines; a 26B looped MoE,
@@ -98,6 +140,29 @@ The engine picks its settings at load (`IK2_AUTO`), so a model file and a contex
 with the speeds measured on 8 to 24 GB: [INKLING2-MINI.md](INKLING2-MINI.md).
 
 - **Thinking levels:** none, low, medium, high and xhigh.
+
+### Anyone else's Inkling 2 Mini and Gemma 4 files
+
+As for Qwen4-35B-A3B ([above](#files-of-anyone-elses)), the setup takes a fine-tune of Inkling 2 Mini or of Gemma 4
+26B-A4B, or a quant someone made of it, from any Hugging Face repository or from this PC:
+
+```
+./mantissa.sh --setup --inkling-repo ORG/NAME --inkling-quant Q4_K_M
+./mantissa.sh --setup --inkling-gguf /path/to/my-inkling.gguf
+./mantissa.sh --setup --gemma4-repo ORG/NAME --gemma4-quant Q4_K_M
+./mantissa.sh --setup --gemma4-gguf /path/to/my-gemma.gguf
+```
+
+(In the terminal's menu: "A file of anyone else's", the last entry of "Which file?".) The setup reads the header first
+and stops, saying why, when the engine would not run the file: another architecture (`inkling2` or `inkling2_loop` for
+`mantissa-ik2`, `gemma4` for `mantissa-gemma4`), experts or other weights of a type it has no kernel for, Gemma 4's
+per-layer embeddings (E2B, E4B), an Inkling file split in parts (`mantissa-ik2` reads one file). A downloaded file goes
+in a folder of its own in the model's (`<models>/gemma-4-26B-A4B-it/<org>--<repo>/`), with its own tokenizer written
+from it; a file on this PC is used where it is. Gemma 4's vision tower and MTP drafter stay unsloth's. The config keeps
+where the file came from, and a setup again checks it again. Gated repositories, files of any name: as for Qwen.
+
+**These files are not measured by Mantissa** either: they may run slower or answer worse than unsloth's, and on Gemma
+4 the MTP drafter, trained on Gemma's own weights, may guess fewer of a fine-tune's tokens.
 
 ## Inkling-2-Small (by hand, for now)
 
