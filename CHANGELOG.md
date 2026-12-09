@@ -9,6 +9,16 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.1 (not released yet)
 
+**Gemma 4 reads prompts 5.5 times faster.** On an RTX 5070 Laptop 8 GB with UD-Q4_K_XL, 2,600 tokens at 1,024 tok/s
+instead of 185 and 6,900 at 946 instead of 173: as fast as llama.cpp on the shorter prompt, twice Unsloth Studio's. The
+MoE engine read a prompt 256 tokens at a time, copying nearly every expert to the GPU again for each pass, multiplied
+it with the decode's kernels 8 tokens at a time and ran its attention in FP32. Now a prompt goes in passes of up to
+4,096 tokens whose buffers the expert cache lends while they run, the next layer's experts copied while a layer runs;
+its products run on llama.cpp's MMQ kernels and cuBLAS, its attention on tensor cores. The same engine runs Qwen3-MoE
+and GLM-4.7-Flash, whose products get the MMQ kernels too. A prompt's answer can change in its last bits, within this
+model's noise floor (SETTINGS.md).
+[SETTINGS.md](docs/SETTINGS.md#gemma-4-the-moe-engine).
+
 **Qwen4-35B-A3B from anyone's files.** Besides unsloth's and ISTA-DASLab's quants, the setup now takes a fine-tune's
 or anyone's own GGUF of Qwen4-35B-A3B: `--qwen-repo ORG/NAME` (any Hugging Face repository, `--qwen-quant` one of its
 quants) or `--qwen-gguf FILE` (a file on this PC), and "A file of anyone else's" in the terminal's menu. Its header is
