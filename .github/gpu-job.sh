@@ -645,3 +645,59 @@ if want ref3 && [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then
   tail -40 "$OUT/real/ref.txt" >> "$S"
   say '```'
 fi
+
+# e2e (only when named): a user's setup of each LIST entry, family:QUANT (qwen:UD-IQ1_S gemma4:UD-Q6_K
+# inkling:UD-IQ4_XS), any of unsloth's files read from Hugging Face ("Another file ..." / --<family>-quant), in a checkout
+# of the setup's branch (claude/project-thread-qh2o2e) with this branch merged in; then --bench and a chat through the
+# real server (tools/e2e_chat.py).  One at a time; each quant's new model folders deleted after (the disk holds one).
+if [[ ",$PARTS," == *",e2e,"* ]]; then
+  say ""
+  say "## end to end: setup, bench, chat"
+  say ""
+  say '```'
+  EA=$HOME/mantissa-e2e
+  EM=$HOME/mantissa-models
+  mkdir -p "$EM"
+  [ -d "$EA/.git" ] || git clone -q "$(git -C "$REPO_DIR" remote get-url origin)" "$EA"
+  git -C "$EA" fetch -q origin claude/project-thread-qh2o2e && git -C "$EA" checkout -q --force FETCH_HEAD &&
+    git -C "$EA" fetch -q origin claude/project-thread-hp0fp7 &&
+    if git -C "$EA" -c user.name=e2e -c user.email=e2e@localhost merge -q --no-edit FETCH_HEAD > "$OUT/e2e-merge.txt" 2>&1; then
+      say "checkout: the setup's branch $(git -C "$EA" rev-parse --short HEAD^1) + this one $(git -C "$EA" rev-parse --short HEAD^2 2>/dev/null)"
+    else
+      git -C "$EA" merge --abort 2>/dev/null; git -C "$EA" checkout -q --force FETCH_HEAD
+      say "checkout: the merge conflicts - this branch alone $(git -C "$EA" rev-parse --short HEAD)"; head -5 "$OUT/e2e-merge.txt" >> "$S"
+    fi
+  for e in ${LIST:-}; do
+    fam=${e%%:*}; q=${e#*:}
+    case $fam in
+      qwen) flag=(--qwen-quant "$q") ;;
+      gemma4|gemma) flag=(--gemma4-quant "$q") ;;
+      inkling|ik2) flag=(--inkling-quant "$q") ;;
+      *) say "$e: family qwen, gemma4 or inkling"; continue ;;
+    esac
+    say ""
+    say "=== $e   ($(df -h "$HOME" | tail -1 | awk '{print $4}') free)"
+    before=$(ls "$EM")
+    t0=$(date +%s)
+    ( cd "$EA" && timeout 7200 ./mantissa.sh --setup --yes --plain --download-model --no-start --no-vision \
+        "${flag[@]}" --models-dir "$EM" ) > "$OUT/e2e-setup-$fam-$q.txt" 2>&1
+    say "setup: exit $? in $(( $(date +%s) - t0 )) s"
+    grep -E '\[ok\]|\[!!\]|FAIL|rror|refus|would not' "$OUT/e2e-setup-$fam-$q.txt" | tail -12 | cut -c1-220 >> "$S"
+    CF=$(find "$EA" -maxdepth 1 -name 'mantissa-*.json' -newermt "@$t0" -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2)
+    if [ -n "$CF" ]; then
+      say "config: $(basename "$CF")"
+      ( cd "$EA" && timeout 1800 ./mantissa.sh --bench --config "$CF" ) > "$OUT/e2e-bench-$fam-$q.txt" 2>&1
+      say "bench: exit $?"
+      grep -E 'decode|prefill|loaded' "$OUT/e2e-bench-$fam-$q.txt" | cut -c1-160 >> "$S"
+      EPY=$EA/.venv/bin/python; [ -x "$EPY" ] || EPY=$PY
+      ( cd "$EA" && timeout 2400 "$EPY" tools/e2e_chat.py "$CF" --log "$OUT/e2e-server-$fam-$q.log" ) > "$OUT/e2e-chat-$fam-$q.txt" 2>&1
+      say "chat: exit $?"
+      cut -c1-300 "$OUT/e2e-chat-$fam-$q.txt" | head -30 >> "$S"
+    fi
+    for d in $(ls "$EM"); do
+      grep -qxF "$d" <<< "$before" || { rm -rf "${EM:?}/$d"; say "deleted $d"; }
+    done
+  done
+  df -h "$HOME" | tail -1 >> "$S"
+  say '```'
+fi

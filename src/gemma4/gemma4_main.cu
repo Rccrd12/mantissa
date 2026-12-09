@@ -38,6 +38,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <regex>
 #include <unordered_map>
 #include <thread>
 #include <atomic>
@@ -345,7 +346,48 @@ struct Layer {
     int slots = 0;
 };
 
-static int meta_i(const strata::GgufFile& g, const std::string& key, long dflt = -1) {
+// A model in one GGUF file or split in several (unsloth's "-00001-of-00002.gguf"): the metadata of the first, every
+// part's tensors by name, each tensor's bytes in its own part's mapping.
+class Gguf {
+public:
+    explicit Gguf(const std::string& path) {
+        parts_.push_back(std::make_unique<strata::GgufFile>(path));
+        const strata::MetaValue* n = parts_[0]->get("split.count");
+        const int count = n && n->is_num() ? (int) n->num() : 1;
+        static const std::regex shard(R"(^(.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
+        std::smatch m;
+        if (count > 1) {
+            if (!std::regex_match(path, m, shard) || std::stoi(m[2].str()) != 1 || std::stoi(m[4].str()) != count)
+                die(path + ": the first part of " + std::to_string(count) + " (a name ending -00001-of-" + std::to_string(count) +
+                    ".gguf) opens the model");
+            for (int i = 2; i <= count; ++i) {
+                char num[8];
+                std::snprintf(num, sizeof num, "%05d", i);
+                parts_.push_back(std::make_unique<strata::GgufFile>(m[1].str() + num + m[3].str() + m[4].str() + m[5].str()));
+            }
+        }
+        for (size_t i = 0; i < parts_.size(); ++i)
+            for (const auto& t : parts_[i]->tensors()) {
+                if (!by_name_.emplace(t.name, &t).second) die(path + ": tensor " + t.name + " in two parts");
+                part_of_[&t] = (int) i;
+            }
+    }
+    const strata::TensorInfo* find(const std::string& name) const {
+        auto it = by_name_.find(name);
+        return it == by_name_.end() ? nullptr : it->second;
+    }
+    const uint8_t* tensor_data(const strata::TensorInfo& t) const { return parts_[part_of_.at(&t)]->tensor_data(t); }
+    const strata::MetaValue* get(const std::string& key) const { return parts_[0]->get(key); }
+    bool get_full(const std::string& key, strata::MetaValue& v) const { return parts_[0]->get_full(key, v); }
+    size_t parts() const { return parts_.size(); }
+
+private:
+    std::vector<std::unique_ptr<strata::GgufFile>> parts_;
+    std::unordered_map<std::string, const strata::TensorInfo*> by_name_;
+    std::unordered_map<const strata::TensorInfo*, int> part_of_;
+};
+
+static int meta_i(const Gguf& g, const std::string& key, long dflt = -1) {
     const strata::MetaValue* v = g.get(key);
     if (!v || !v->is_num()) {
         if (dflt < 0) die("missing metadata " + key);
@@ -353,7 +395,7 @@ static int meta_i(const strata::GgufFile& g, const std::string& key, long dflt =
     }
     return (int) v->num();
 }
-static double meta_f(const strata::GgufFile& g, const std::string& key, double dflt = NAN) {
+static double meta_f(const Gguf& g, const std::string& key, double dflt = NAN) {
     const strata::MetaValue* v = g.get(key);
     if (!v || !v->is_num()) {
         if (std::isnan(dflt)) die("missing metadata " + key);
@@ -409,7 +451,7 @@ static int block_elems(int type) {
 }
 
 struct Engine {
-    std::unique_ptr<strata::GgufFile> g;
+    std::unique_ptr<Gguf> g;
     Cfg c;
     std::vector<Layer> L;
     const strata::TensorInfo* embd = nullptr;
@@ -581,7 +623,7 @@ struct Engine {
     }
 
     void load(const std::string& path, double cache_gb) {
-        g = std::make_unique<strata::GgufFile>(path);
+        g = std::make_unique<Gguf>(path);
         const strata::MetaValue* arch = g->get("general.architecture");
         if (!arch || arch->s != "gemma4") die("architecture " + (arch ? arch->s : std::string("?")) + ": this engine is gemma4's");
         const std::string A = "gemma4.";
@@ -1168,7 +1210,7 @@ struct Engine {
         bool swa = false;
         int D = 0, Hk = 0, src = -1;      // src: the target layer whose KV cache it reads
     };
-    std::unique_ptr<strata::GgufFile> mg;
+    std::unique_ptr<Gguf> mg;
     std::vector<MtpLayer> ML;
     DW m_pre, m_post, m_head;
     const float *m_out_norm = nullptr, *m_rope_freqs = nullptr;
@@ -1188,7 +1230,7 @@ struct Engine {
     double m_time = 0;
 
     void load_mtp(const std::string& path) {
-        mg = std::make_unique<strata::GgufFile>(path);
+        mg = std::make_unique<Gguf>(path);
         const strata::MetaValue* arch = mg->get("general.architecture");
         if (!arch || arch->s != "gemma4-assistant") die(path + ": not a Gemma 4 MTP assistant (gemma4-assistant)");
         const std::string A = "gemma4-assistant.";
