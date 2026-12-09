@@ -2,125 +2,99 @@
 # The job .github/workflows/gpu-run.yml runs on the GPU runner: whatever the work in progress needs measured on a real
 # card.  It changes with that work; the run's summary and its files (the artifact) are what it reports.
 # $1: the folder for the files to keep.  Writes $1/summary.md.
-# This branch (anyone else's Qwen4-35B-A3B files): the n-gram table's Q4_0 rows of a real Heretic file decoded by the
-# engine's reader against llama.cpp's gguf-py (rows read in ranges, nothing downloaded), the row types' test, and the
-# headers of orcarouter's quants (named Mix-33G / Mix-31G, gated) and Heretic's again.
+# This branch: how many tokens the drafters guess on a fine-tune.  synthetic0x's Heretic IQ4_XS (--qwen-repo) and
+# unsloth's UD-IQ4_XS, each set up as a user's is, then tools/dflash2_bench.py on both, the same prompts greedy: the
+# MTP drafter from Qwen's updated layer (mtp3p: 2.0.1's setup), DFlash 2 (df), and on Heretic also the MTP layer
+# synthetic0x publishes for it (mtp-...-Q8_0.gguf).  Tokens per round and acceptance are the point: this runner's
+# 24 GB of RAM do not hold all the experts, so its tok/s are not the laptop's.  The model folders are deleted after.
 set -uo pipefail
 OUT=$1
+REPO_DIR=$(pwd)
 mkdir -p "$OUT"
 S=$OUT/summary.md
 trap 'echo "===== summary.md ====="; cat "$S"' EXIT
 say() { echo "$@" | tee -a "$S"; }
-PY=$HOME/mantissa-ab/head/.venv/bin/python
-[ -x "$PY" ] || PY=python3
-# numpy and llama.cpp's gguf-py (PyPI's gguf) for the reference dequantization, in a venv of this job's own
-HV=$HOME/hfq-venv
-[ -x "$HV/bin/python" ] || python3 -m venv "$HV" > /dev/null 2>&1
-"$HV/bin/python" -m pip install -q numpy gguf > "$OUT/pip.txt" 2>&1 || { echo "pip failed"; tail -5 "$OUT/pip.txt"; }
-say "## Anyone else's Qwen4-35B-A3B files ($(git log --oneline -1 | cut -c1-60))"
-say "HF token on the runner: $([ -n "${HF_TOKEN:-}" ] || [ -s "$HOME/.cache/huggingface/token" ] && echo yes || echo no)"
+HA=$HOME/mantissa-heretic
+QM=$HOME/mantissa-models
+mkdir -p "$QM"
+say "## Drafters on a fine-tune: Heretic IQ4_XS against unsloth's UD-IQ4_XS ($(git log --oneline -1 | cut -c1-60))"
+df -h "$HOME" | tail -1 >> "$S"; free -g | head -2 >> "$S"; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader >> "$S"
+[ -d "$HA/.git" ] || git clone -q "$(git -C "$REPO_DIR" remote get-url origin)" "$HA"
+git -C "$HA" fetch -q origin "${GITHUB_REF_NAME:-claude/project-thread-ql3mrs}" && git -C "$HA" checkout -q --force FETCH_HEAD
+say "checkout: $(git -C "$HA" log --oneline -1 | cut -c1-70)"
+before=$(ls "$QM")
 
-say ""
-say "### the n-gram table's row types (tests/ple_types_test.cpp)"
-g++ -std=c++20 -O2 -Iinclude tests/ple_types_test.cpp src/kernels/ngram.cpp src/ngram/ple_reader.cpp \
-    src/platform/direct_file.cpp src/platform/memory.cpp -o "$OUT/ple_types_test" -lpthread > "$OUT/ple-build.txt" 2>&1 &&
-  "$OUT/ple_types_test" >> "$S" 2>&1 || { say "build or test FAILED"; tail -20 "$OUT/ple-build.txt" >> "$S"; }
-
-say ""
-say "### real rows: the engine's reader against gguf-py"
-cat > "$OUT/ple_rows.cpp" <<'CPP'
-// argv: type head_dim rows raw.bin ref.bin -> the largest difference between ple_dequant_row and gguf-py's floats
-#include "strata/kernels/ngram.hpp"
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <vector>
-int main(int argc, char** argv) {
-    const unsigned t = std::atoi(argv[1]); const int dim = std::atoi(argv[2]); const int rows = std::atoi(argv[3]);
-    const unsigned rb = strata::kernels::ple_row_bytes(t, dim);
-    if (!rb) { std::printf("type %u: not a table type\n", t); return 1; }
-    std::vector<unsigned char> raw((size_t) rb * rows); std::vector<float> ref((size_t) dim * rows), out(dim);
-    FILE* f = std::fopen(argv[4], "rb"); if (std::fread(raw.data(), 1, raw.size(), f) != raw.size()) return 2; std::fclose(f);
-    f = std::fopen(argv[5], "rb"); if (std::fread(ref.data(), 4, ref.size(), f) != ref.size()) return 3; std::fclose(f);
-    double worst = 0, mag = 0;
-    for (int r = 0; r < rows; ++r) {
-        strata::kernels::ple_dequant_row(t, raw.data() + (size_t) r * rb, dim, 1.0f, out.data());
-        for (int j = 0; j < dim; ++j) { worst = std::fmax(worst, std::fabs(out[j] - ref[(size_t) r * dim + j]));
-                                        mag = std::fmax(mag, std::fabs(ref[(size_t) r * dim + j])); }
-    }
-    std::printf("type %u, %d rows of %d: largest difference %.3g (values up to %.3g) -> %s\n", t, rows, dim, worst, mag,
-                worst == 0 ? "identical" : "DIFFERENT");
-    return worst == 0 ? 0 : 4;
+setup() {   # name, then the setup's flags for the model
+  local name=$1; shift
+  local t0=$(date +%s)
+  ( cd "$HA" && timeout 9000 ./mantissa.sh --setup --yes --plain --download-model --no-start --no-vision --drafting on \
+      --models-dir "$QM" "$@" ) > "$OUT/setup-$name.txt" 2>&1
+  say "setup $name: exit $? in $(( $(date +%s) - t0 )) s"
+  grep -E '\[ok\]|\[!\]|\[X\]|FAIL|rror' "$OUT/setup-$name.txt" | tail -14 | cut -c1-200 >> "$S"
+  [ -f "$HA/mantissa-qwen4-35b.json" ] && cp "$HA/mantissa-qwen4-35b.json" "$OUT/cfg-$name.json"
 }
-CPP
-g++ -std=c++20 -O2 -Iinclude "$OUT/ple_rows.cpp" src/kernels/ngram.cpp src/ngram/ple_reader.cpp src/platform/direct_file.cpp \
-    src/platform/memory.cpp -o "$OUT/ple_rows" -lpthread > "$OUT/ple-rows-build.txt" 2>&1 ||
-  { say "ple_rows: build FAILED"; grep -m8 -E "error|Error" "$OUT/ple-rows-build.txt" | cut -c1-200 >> "$S"; }
-GGUF_PY=""
-for d in "$HOME/mantissa-ab/head/third_party/llama.cpp/gguf-py" "$HOME/gemma4/llama.cpp/gguf-py" "$HOME/llama-pin/gguf-py"; do
-  [ -d "$d" ] && GGUF_PY=$d && break
-done
-GV=$("$HV/bin/python" -c 'import importlib.metadata as m; print(m.version("gguf"))' 2>&1)
-say "gguf-py: ${GGUF_PY:-the gguf package $GV}"
-for q in IQ3_XXS Q2_K IQ4_XS; do
-  timeout 600 "$HV/bin/python" - "$q" "$OUT" "$GGUF_PY" >> "$S" 2>&1 <<'PYEOF'
-import sys, struct, urllib.request
-sys.path.insert(0, "tools")
-q, out, gguf_py = sys.argv[1], sys.argv[2], sys.argv[3]
-if gguf_py:
-    sys.path.insert(0, gguf_py)
-import numpy as np
-import hf_quant as H, gguf_inspect as GI
-from gguf import GGMLQuantizationType as T, quants
-repo = "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF"
-sha = H.commit(repo)
-name = f"Qwen4-35B-A3B-Heretic-{q}.gguf"
-f0, files, _ = GI.open_model(f"hf:{repo}/{name}", sha, opener=H.urlopen)
-t = next(t for t in f0.tensors if t.name == "per_layer_token_embd.weight")
-dim, nrows = t.shape[0], t.shape[1]
-blk = {"Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q8_0": (32, 34), "IQ4_NL": (32, 18)}[t.type_name]
-rb = dim // blk[0] * blk[1]
-picks = [0, 1, 2, 3, 1000, 151643, nrows // 2, nrows - 1]
-raw = b""
-url = f"https://huggingface.co/{repo}/resolve/{sha}/{name}"
-for r in picks:
-    at = f0.data_start + t.offset + r * rb
-    req = urllib.request.Request(url, headers={"Range": f"bytes={at}-{at + rb - 1}", "User-Agent": H.UA})
-    with H.urlopen(req) as resp:
-        raw += resp.read()
-open(f"{out}/{q}.raw", "wb").write(raw)
-ref = quants.dequantize(np.frombuffer(raw, dtype=np.uint8).reshape(len(picks), rb), T[t.type_name]).astype(np.float32)
-ref.tofile(f"{out}/{q}.ref")
-print(f"- {q}: table {t.type_name} [{dim} x {nrows}], rows {picks}")
-import subprocess
-r = subprocess.run([f"{out}/ple_rows", str(t.type_id), str(dim), str(len(picks)), f"{out}/{q}.raw", f"{out}/{q}.ref"],
-                   capture_output=True, text=True)
-print("  " + (r.stdout.strip() or r.stderr.strip()) + f" (exit {r.returncode})")
-PYEOF
-done
-
-for repo in orcarouter/Qwen4-35B-A3B-abliterated-GGUF; do
-  say ""
-  say "### $repo"
-  timeout 900 "$PY" tools/hf_quant.py survey "$repo" --json "$OUT/survey-$(echo "$repo" | tr / _).json" >> "$S" 2>&1 ||
-    say "survey: exit $?"
-  "$PY" -c "import sys; sys.path.insert(0, 'tools'); import hf_quant as H; print('gated:', H.gated('$repo'))" >> "$S" 2>&1
-done
 say ""
-say "### the setup's check, a Q4_0 table now read (mantissa.py qwen_external, nothing downloaded)"
 say '```'
-for q in IQ3_XXS Q2_K; do
-  timeout 600 "$PY" - "$q" >> "$S" 2>&1 <<'PYEOF'
-import sys
-sys.path.insert(0, ".")
-sys.path.insert(0, "tools")
-import mantissa
-q = sys.argv[1]
-try:
-    key = mantissa.qwen_external("synthetic0x/Qwen4-35B-A3B-Heretic-GGUF", q)
-    print(q, "->", key, "| ngram", mantissa.qwen_entry(key)["ngram"])
-except SystemExit as x:
-    print(q, "-> refused:", x)
+setup heretic --qwen-repo synthetic0x/Qwen4-35B-A3B-Heretic-GGUF --qwen-quant IQ4_XS
+setup unsloth --qwen-quant qwen4-35b-iq4_xs
+say '```'
+
+# synthetic0x's own MTP layer for Heretic, built into a drafter the way the setup builds Qwen's
+HM=$QM/heretic-mtp
+mkdir -p "$HM"
+MTPF=mtp-Qwen4-35B-A3B-Heretic-Q8_0.gguf
+[ -s "$HM/$MTPF" ] || curl -sSfL -o "$HM/$MTPF" \
+  "https://huggingface.co/synthetic0x/Qwen4-35B-A3B-Heretic-GGUF/resolve/main/$MTPF" 2>> "$OUT/heretic-mtp.txt"
+HPY=$HA/.venv/bin/python; [ -x "$HPY" ] || HPY=python3
+GPY=$(ls -d "$HA"/third_party/llama.cpp/gguf-py 2>/dev/null | head -1)
+( cd "$HA" && MANTISSA_GGUF_PY=$GPY timeout 1800 "$HPY" tools/mtp_from_gguf.py --gguf "$HM/$MTPF" --out "$HM/mtp" ) \
+  >> "$OUT/heretic-mtp.txt" 2>&1
+say "Heretic's own MTP drafter: exit $? ($(ls "$HM/mtp" 2>/dev/null | tr '\n' ' '))"
+tail -3 "$OUT/heretic-mtp.txt" | cut -c1-200 >> "$S"
+
+bench() {   # name, config, out, arms, [mtp dir]
+  local name=$1 cfg=$2 out=$3 arms=$4 mtp=${5:-}
+  [ -f "$cfg" ] || { say "$name: no config"; return; }
+  "$HPY" - "$cfg" "$OUT/cmd-$name.txt" > "$OUT/args-$name.txt" <<'PYEOF'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+args, keep, drop = cfg["args"], [], {"--spec": 1, "--mtp": 1, "--dflash2": 1, "--spec-min-p": 1, "--draft-switch": 0}
+i, got = 0, {}
+while i < len(args):
+    a = args[i]
+    if a in drop:
+        got[a] = args[i + 1] if drop[a] else True
+        i += 1 + drop[a]
+        continue
+    keep.append(a)
+    i += 1
+open(sys.argv[2], "w").write("\n".join(keep) + "\n")
+print(cfg["exe"])
+print(got.get("--mtp", ""))
+print(got.get("--dflash2", ""))
+print(":".join(cfg.get("lib_dirs") or []))
 PYEOF
+  local exe=$(sed -n 1p "$OUT/args-$name.txt") cmtp=$(sed -n 2p "$OUT/args-$name.txt") df=$(sed -n 3p "$OUT/args-$name.txt")
+  local libs=$(sed -n 4p "$OUT/args-$name.txt")
+  [ -n "$mtp" ] || mtp=$cmtp
+  [ -f "$mtp/draft_vocab.bin" ] || cp "$cmtp/draft_vocab.bin" "$mtp/" 2>/dev/null   # (the drafter's head subset: the same ids)
+  [ -n "$df" ] || df=$QM/Qwen4-35B-A3B-Dflash2
+  say ""
+  say "### $name ($arms; mtp $(basename "$(dirname "$mtp")")/$(basename "$mtp"))"
+  say '```'
+  ( cd "$HA" && timeout 5400 "$HPY" tools/dflash2_bench.py --exe "$exe" --cmd-file "$OUT/cmd-$name.txt" --mtp "$mtp" \
+      --dflash2 "$df" --config "$cfg" --arms "$arms" --prompts code,math,chat,async --max-new 256 --out "$out" \
+      --env "LD_LIBRARY_PATH=$libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ) > "$OUT/bench-$name.txt" 2>&1
+  say "exit $?"
+  sed -n '/^arm   prompt/,$p' "$OUT/bench-$name.txt" | cut -c1-220 >> "$S"
+  grep -E "accepted|FAIL" "$OUT/bench-$name.txt" | head -20 | cut -c1-220 >> "$S"
+  say '```'
+}
+bench heretic "$OUT/cfg-heretic.json" "$OUT/b-heretic" base,mtp3p,df
+bench unsloth "$OUT/cfg-unsloth.json" "$OUT/b-unsloth" base,mtp3p,df
+[ -s "$HM/mtp/dense.txt" ] && bench heretic-own-mtp "$OUT/cfg-heretic.json" "$OUT/b-heretic-own" base,mtp3p "$HM/mtp"
+
+for d in $(ls "$QM"); do
+  grep -qxF "$d" <<< "$before" || { rm -rf "${QM:?}/$d"; say "deleted $d"; }
 done
-say '```'
+df -h "$HOME" | tail -1 >> "$S"
