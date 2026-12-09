@@ -2598,6 +2598,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "mantissa generate: the logits buffer failed\n");
         return 1;
     }
+    // --draft-switch: the MTP drafter will read DFlash 2's draft-head rows (share_head) instead of a copy of its own
+    // allocated after the cache, out of the reserve - so the reserve need not hold that copy, and the cache gets it
+    if (!o.mtp.empty() && dflash2.on() && o.dflash2_vocab == o.mtp + "/draft_vocab.bin" && native_head.loaded()) {
+        const int head_mib = (int) (((int64_t) dflash2.base_rows() * (int64_t) native_head.row_bytes()) >> 20);
+        o.vram_reserve_mib = std::max(o.vram_reserve_mib - head_mib, 0);
+    }
     const bool auto_cache = o.expert_cache < 0;
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
@@ -3905,6 +3911,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa serve: layer split: layers %s, one hand-off per window\n", plan_s.c_str());
         }
         const bool s_mtp = !o.mtp.empty(), s_df = dflash2.on();
+        if (s_mtp && s_df && o.dflash2_vocab == o.mtp + "/draft_vocab.bin")   // (--draft-switch: one copy of the head)
+            mtp.share_head(dflash2.base_head(), dflash2.base_ids(), dflash2.base_rows());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err) ||
             (s_mtp && !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head, ver.final_R_all(), err))) {
             std::fprintf(stderr, "mantissa serve: %s\n", err.c_str());
@@ -4575,6 +4583,7 @@ int main(int argc, char** argv) {
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
+            int req_draft_start = 0;   // --draft-switch: 1 = DFlash 2 drafts first (an answer that is JSON from its start)
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -4599,6 +4608,7 @@ int main(int argc, char** argv) {
                     else if (key == "seed") req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
                     else if (key == "pcie_frac") req_pcie_frac = std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "spec_min_p") req_spec_min_p = std::clamp((double) fv, 0.0, 1.0);
+                    else if (key == "draft_start") req_draft_start = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "think_budget") req_think_budget = std::max(0LL, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "think_end") req_think_end = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "bias_after") req_bias_after = std::atoll(tok.c_str() + eq + 1);
@@ -5142,7 +5152,10 @@ int main(int argc, char** argv) {
             // --draft-switch: both drafters follow every committed token, and the one that has been committing more
             // tokens a millisecond on this request's text drafts the next round (df_now: DFlash 2 drafted this one)
             const bool s_both = s_mtp && s_df;
-            strata::spec::DraftSwitch dswitch;
+            // (draft_start=1: the server knows the answer is JSON from its first token - response_format, no
+            //  thinking - so DFlash 2 drafts from the start, the MTP tried as usual)
+            strata::spec::DraftSwitch dswitch(req_draft_start == 1 ? strata::spec::DraftSwitch::kDflash2
+                                                                   : strata::spec::DraftSwitch::kMtp);
             bool df_now = s_df && !s_both;
             std::vector<int32_t> sbuf((size_t) S, 0);
             if (o.suffix_draft > 0) {
@@ -5778,6 +5791,9 @@ int main(int argc, char** argv) {
             };
         }
         if (!o.mtp.empty()) {
+            // (--draft-switch: one copy of the head - before this first bind, which allocates the MTP's own otherwise)
+            if (dflash2.on() && o.dflash2_vocab == o.mtp + "/draft_vocab.bin")
+                mtp.share_head(dflash2.base_head(), dflash2.base_ids(), dflash2.base_rows());
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
                 std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
                 return 1;
@@ -6126,6 +6142,8 @@ int main(int argc, char** argv) {
             for (size_t i = n0; i < o.tokens.size(); ++i) recent.push_back((int32_t) o.tokens[i]);
             dflash2.note(recent.data(), (int64_t) recent.size(), ver.stream());
         }
+        if (use_mtp && use_df && o.dflash2_vocab == o.mtp + "/draft_vocab.bin")   // (--draft-switch: one copy of the head)
+            mtp.share_head(dflash2.base_head(), dflash2.base_ids(), dflash2.base_rows());
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;

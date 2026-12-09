@@ -6,16 +6,19 @@
 //   prose  MTP 1.92 / 24.2 ms (79.3 tok/s)    DFlash 2 1.96 / 26.7 ms (73.3)
 //   code   MTP 2.64 / 29.7 ms (88.8)          DFlash 2 4.01 / 48.4 ms (82.9)
 //   JSON   MTP 2.72 / 25.4 ms (107.0)                                 DFlash 2 7.41 / 43.1 ms (171.9)
+//   JSON asked in words  MTP 2.70 / 37.5 ms (72.0)                     DFlash 2 3.60 / 30.5 ms (118.0)
 // (the MTP's rounds where both its drafts held: as often as its mean needs - 3 tokens those, 1-2 the others)
 // checks that
 //   1. prose and code are drafted by the MTP (DFlash 2's probes aside), JSON by DFlash 2 (3/4 of its rounds), each within 5% of its best drafter's speed (8% on the
-//      laptop's JSON, where DFlash 2 leads by ~20% only), switching at most 3 times in 400 rounds;
+//      laptop's JSON, where DFlash 2 leads by ~20% only; 10% on JSON asked in words, where DFlash 2 takes over only
+//      on its second probe, ~50 rounds in), switching at most 3 times in 400 rounds;
 //   2. prose -> JSON -> prose switches both ways within a few dozen rounds;
 //   3. the probes of the other drafter cost little: prose loses < 2% to the MTP alone;
 //   4. rounds observed a round late, and rounds not measured, change none of it.
 #include "strata/spec/draft_switch.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <initializer_list>
 #include <tuple>
 
@@ -38,6 +41,9 @@ constexpr Text kJson{2.72, 25.4, 7.41, 43.1, 0.75};
 // 0.098-0.109 tok/ms; DFlash 2's 6.15, 0.113-0.136): the MTP's rounds nearly always full, DFlash 2's all or little -
 // where the first policy went back and forth 31 times
 constexpr Text kJsonLaptop{2.85, 27.0, 6.15, 47.0, 0.90, 0.70};
+// JSON asked for in words, through the server (no response_format; the laptop, 2026-12-08): the MTP's rounds 2.7
+// tokens at 0.072 tok/ms, DFlash 2's probes 3.6 tokens at 0.118 - its lead far, its rounds short
+constexpr Text kJsonWords{2.70, 37.5, 3.60, 30.5, 0.75};
 
 // n rounds of `t`: the tokens and ms in all; `df_rounds` the rounds DFlash 2 drafted; `first_df` the first of them
 struct Run {
@@ -99,7 +105,7 @@ double best(const Text& t) {
 
 int main() {
     std::printf("draft_switch_test\n");
-    unsigned seed = 7;
+    unsigned seed = std::getenv("DS_SEED") ? (unsigned) std::atoi(std::getenv("DS_SEED")) : 7u;
     // (the laptop's JSON: DFlash 2 only ~20% ahead and its rounds all or little - within 8%)
     for (const auto& [name, t, want_df, within] :
          {std::tuple{"prose", kProse, false, 0.05}, std::tuple{"code", kCode, false, 0.05},
@@ -140,6 +146,18 @@ int main() {
         std::snprintf(what, sizeof what, "prose: the probes (%d rounds of 1000) cost %.1f%% against the MTP alone",
                       r.df_rounds, 100.0 * (1.0 - r.tok / r.ms / alone));
         check(r.tok / r.ms > 0.98 * alone, what);
+    }
+    {   // (last: the checks above see the rounds they saw before this case was added)
+        Sim sim;
+        const Run r = run(sim, kJsonWords, 400, seed);
+        char what[96];
+        std::snprintf(what, sizeof what, "JSON in words: drafted by DFlash 2 (DFlash 2 %d rounds of 400)", r.df_rounds);
+        check(r.df_rounds > 300, what);
+        std::snprintf(what, sizeof what, "JSON in words: %.3f tok/ms, within 10%% of the best drafter's %.3f", r.tok / r.ms,
+                      best(kJsonWords));
+        check(r.tok / r.ms > 0.90 * best(kJsonWords), what);
+        std::snprintf(what, sizeof what, "JSON in words: %lld switches in 400 rounds", (long long) sim.s.switches());
+        check(sim.s.switches() <= 3, what);
     }
     std::printf(g_fail ? "draft_switch_test: %d FAILED\n" : "draft_switch_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;

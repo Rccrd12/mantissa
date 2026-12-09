@@ -113,8 +113,8 @@ MtpDrafter::~MtpDrafter() {
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
-    if (dhead_) cudaFree(dhead_);
-    if (dvocab_) cudaFree(dvocab_);
+    if (dhead_ && dhead_owned_) cudaFree(dhead_);
+    if (dvocab_ && dhead_owned_) cudaFree(dvocab_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
 }
@@ -364,6 +364,14 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         if (read_file(rt_dir_ + "/draft_vocab.bin", raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
             n_dvocab_ = (int64_t) (raw.size() / 4);
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
+            if (sh_head_ != nullptr && sh_ids_ != nullptr && sh_n_ == n_dvocab_) {   // (the same rows another holds)
+                dhead_ = const_cast<uint8_t*>(sh_head_);
+                dvocab_ = const_cast<int32_t*>(sh_ids_);
+                dhead_owned_ = false;
+                std::fprintf(stderr, "mantissa mtp: draft head over %lld tokens shared with DFlash 2 (%.1f MiB saved)\n",
+                             (long long) n_dvocab_, (double) (n_dvocab_ * row_bytes) / 1048576.0);
+                return true;
+            }
             if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess ||
                 cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * row_bytes)) != cudaSuccess) {
                 err = "mtp: the draft head does not fit";
