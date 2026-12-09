@@ -53,11 +53,13 @@ On the 8 GB laptop (GSQ-RCO IQ3_XXS, tok/s, 2 runs each, interleaved):
 | basalt-bench prose | 72.7 | **79.4** | 70.7 |
 | basalt-bench structured output (JSON) | 103.3 | 147.8 | **158.2** |
 
-On JSON it switches once and drafts 94% of its rounds with DFlash 2. An answer that is JSON from its first token
-(`response_format` json_object or json_schema, no reasoning first) starts on DFlash 2: 91.3 tok/s against 59.9 on the
-laptop for the same answer asked for in words. Where DFlash 2's rounds are short but its lead is far (JSON asked for in
-words: 3.6 tokens a round at 0.118 tok/ms against the MTP's 2.7 at 0.072) it now takes over too, on its second trial;
-before, the MTP drafted the whole answer. The two drafters read one copy of the draft head, and the 53 MiB of the
+On JSON it switches once and drafts 94% of its rounds with DFlash 2. Where DFlash 2's rounds are short but its lead is
+far it takes over too, on its second trial: JSON asked for in words (15 employees, invented names, emails and dates:
+DFlash 2 3.3-4.3 tokens a round at ~0.118 tok/ms, the MTP 2.7 at 0.072) went from 59.9 tok/s, the MTP drafting the
+whole answer, to 110-138 on the laptop. An answer that is JSON from its first token (`response_format` json_object or
+json_schema, no reasoning first) starts on DFlash 2, and stays there while its rate over its last ~60 rounds is not
+behind the MTP's, however short its rounds; it gave the answer back to the MTP at its first short rounds, 2-5 switches
+and 107-112 tok/s. The two drafters read one copy of the draft head, and the 53 MiB of the
 second copy go to the expert cache; together they take ~0.42 GB more VRAM than the MTP drafter alone: on 8 GB, ~2240
 experts in the GPU's cache instead of 2590. Measured alone (the MTP drafter, 3 runs each), that smaller cache costs
 nothing on chat and prose and ~6% on the basalt-bench conversation. The setup's measurement still compares Auto with the

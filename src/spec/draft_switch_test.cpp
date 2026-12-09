@@ -14,7 +14,9 @@
 //      on its second probe, ~50 rounds in), switching at most 3 times in 400 rounds;
 //   2. prose -> JSON -> prose switches both ways within a few dozen rounds;
 //   3. the probes of the other drafter cost little: prose loses < 2% to the MTP alone;
-//   4. rounds observed a round late, and rounds not measured, change none of it.
+//   4. rounds observed a round late, and rounds not measured, change none of it;
+//   5. JSON asked for in words goes to DFlash 2 on its far lead, and JSON started on DFlash 2 stays there, though
+//      their rounds are short (and the text turning to prose after it goes back to the MTP).
 #include "strata/spec/draft_switch.hpp"
 
 #include <cstdio>
@@ -44,6 +46,9 @@ constexpr Text kJsonLaptop{2.85, 27.0, 6.15, 47.0, 0.90, 0.70};
 // JSON asked for in words, through the server (no response_format; the laptop, 2026-12-08): the MTP's rounds 2.7
 // tokens at 0.072 tok/ms, DFlash 2's probes 3.6 tokens at 0.118 - its lead far, its rounds short
 constexpr Text kJsonWords{2.70, 37.5, 3.60, 30.5, 0.75};
+// JSON with response_format, invented names, emails and dates (the laptop, 2026-12-09): the engine starts on DFlash 2
+// (draft_start=1); its rounds 3.8-4.4 tokens at 0.110-0.120 tok/ms, all or little, the MTP's 2.7 at 0.082-0.089
+constexpr Text kJsonStart{2.70, 31.5, 4.10, 35.5, 0.75, 0.30};
 
 // n rounds of `t`: the tokens and ms in all; `df_rounds` the rounds DFlash 2 drafted; `first_df` the first of them
 struct Run {
@@ -56,7 +61,7 @@ struct Sim {
     DraftSwitch s;
     DraftSwitch::Drafter cur;
     int round = 0, skip = 0;
-    Sim() : cur(s.next()) {}
+    explicit Sim(DraftSwitch::Drafter start = DraftSwitch::kMtp) : s(start), cur(s.next()) {}
 };
 Run run(Sim& sim, const Text& t, int n, unsigned& seed) {
     Run r;
@@ -158,6 +163,23 @@ int main() {
         check(r.tok / r.ms > 0.90 * best(kJsonWords), what);
         std::snprintf(what, sizeof what, "JSON in words: %lld switches in 400 rounds", (long long) sim.s.switches());
         check(sim.s.switches() <= 3, what);
+    }
+    {   // (an answer that is JSON from its first token: started on DFlash 2, its rounds short, its lead ~35%)
+        Sim sim(DraftSwitch::kDflash2);
+        const Run r = run(sim, kJsonStart, 400, seed);
+        char what[96];
+        std::snprintf(what, sizeof what, "JSON, started on DFlash 2: kept (MTP %d rounds of 400)", 400 - r.df_rounds);
+        check(r.df_rounds > 340, what);
+        // (all or little: 400 of its rounds commit +-5% around their mean)
+        std::snprintf(what, sizeof what, "JSON, started on DFlash 2: %.3f tok/ms, within 8%% of %.3f", r.tok / r.ms,
+                      best(kJsonStart));
+        check(r.tok / r.ms > 0.92 * best(kJsonStart), what);
+        std::snprintf(what, sizeof what, "JSON, started on DFlash 2: %lld switches", (long long) sim.s.switches());
+        check(sim.s.switches() <= 2, what);
+        // and the text turning to prose after it: the MTP again
+        const Run p = run(sim, kProse, 200, seed);
+        std::snprintf(what, sizeof what, "  ... then prose: the MTP again (%d DFlash 2 rounds of 200)", p.df_rounds);
+        check(sim.s.best() == DraftSwitch::kMtp && p.df_rounds < 60, what);
     }
     std::printf(g_fail ? "draft_switch_test: %d FAILED\n" : "draft_switch_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
