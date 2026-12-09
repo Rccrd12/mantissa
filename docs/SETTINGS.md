@@ -159,14 +159,14 @@ the window's sums together, and both steps are built once a window size so a chu
 laptop (IQ3_XXS, JSON) down + up went from 5.4 to 4.5 ms a round, the same bits. `MANTISSA_HC_UP_REG=0` brings back
 the up step of shared-memory reads, `MANTISSA_HC_STATIC_T=0` the window size read at run time.
 
-## Gemma 4 (the MoE engine)
+## The MoE engine
 
-`mantissa-gemma4` runs Gemma 4 26B-A4B and the other mixture-of-experts models its ModelSpec composes. Its engine
-flags and switches for reading a prompt:
+`mantissa-gemma4` runs the mixture-of-experts models its ModelSpec composes. Its flags and switches for reading a
+prompt:
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `--prompt-chunk N` | `-1`: the largest that fits, at most 4096 | a prompt without pictures is read in passes of up to N tokens. Each pass copies every expert a layer needs to the GPU once, so fewer passes copy less: on an RTX 5070 Laptop 8 GB, Gemma 4 UD-Q4_K_XL read 6,900 tokens at 946 tok/s in passes of 4096 (29 GiB copied), 823 in passes of 2048 (54 GiB). The pass's buffers are lent by the expert cache's last slots while it runs (235 of 547 there), so the cache keeps its size for the decode; `-1` takes the largest of 4096, 3072, 2048 ... that leaves two layers of experts in the cache. Not with `--attn-blocks`, MLA models or `--dump`. `0`: passes of `--chunk` |
+| `--prompt-chunk N` | `-1`: the largest that fits, at most 4096 | a prompt without pictures is read in passes of up to N tokens. Each pass copies every expert a layer needs to the GPU once, so fewer passes copy less: on an RTX 5070 Laptop 8 GB, a 26B-A4B model in UD-Q4_K_XL read 6,900 tokens at 946 tok/s in passes of 4096 (29 GiB copied), 823 in passes of 2048 (54 GiB). The pass's buffers are lent by the expert cache's last slots while it runs (235 of 547 there), so the cache keeps its size for the decode; `-1` takes the largest of 4096, 3072, 2048 ... that leaves two layers of experts in the cache. Not with `--attn-blocks`, MLA models or `--dump`. `0`: passes of `--chunk` |
 | `--chunk N` | 256 | the passes of a prompt with pictures (a picture's tokens all in one pass) and of `--dump`; with `--prompt-chunk 0`, every prompt's |
 | `MANTISSA_G4_MMQ` | on | a pass of 16 tokens or more multiplies its quantized weights with llama.cpp's MMQ kernels (int8 tensor cores) and its F32 / F16 / BF16 ones (the router) with cuBLAS, instead of the decode's kernels 8 tokens at a time. `0`: the decode's kernels for every pass, as before 2.0.1 |
 | `MANTISSA_G4_ATTN_TC` | on | a pass of 16 tokens or more computes its attention on tensor cores (heads of 64 to 512); each query is multiplied as two FP16 halves, so the scores stay within 3e-4 of the FP32 kernel's. `0`: the FP32 kernel |
@@ -174,7 +174,7 @@ flags and switches for reading a prompt:
 | `MANTISSA_G4_CHECK` | off | a debugging aid, slow: every product and attention of a pass of 16 tokens or more is done again the old way and compared; the ones that differ by more than `MANTISSA_G4_CHECK_TOL` (0.02) of their largest value, or hold a NaN, are printed |
 
 The new kernels change the last bits of a prompt's sums, so a prompt's answer can change; that is the noise floor of
-this model, not a loss: changing only the router's order of summation (1e-7 at layer 0) moves Gemma 4's logits over 512
+these models, not a loss: changing only the router's order of summation (1e-7 at layer 0) moves a 26B-A4B's logits over 512
 tokens by a mean KL of 0.17, the new path by 0.20, and against llama.cpp the new path's KL is 0.16, the old one's 0.16.
 
 ## Inkling 2 Mini
