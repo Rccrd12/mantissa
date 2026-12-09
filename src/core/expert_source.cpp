@@ -1433,7 +1433,7 @@ void ArenaExpertSource::close() {
     spill_on_ = spill_any_ = false;
     state_.reset();
     uses_.reset();
-    spilled_n_ = spill_events_ = restored_n_ = 0;
+    spilled_n_ = spill_events_ = restored_n_ = restored_said_ = 0;
     spilled_bytes_ = 0;
     to_install_ = 0;
     gpu_res_ = nullptr;
@@ -2492,7 +2492,7 @@ constexpr uint64_t kGiB = 1ull << 30;
 // (measured on the 32 GB laptop: with the model loaded and the pressure gone the RAM sat at 7.0 GB, under the 7.0 GiB
 //  a 3 GiB start asked for, so nothing came back; each expert read back takes its own size from the free RAM, and the
 //  restorer stops at the keep, so the two only need to be apart enough not to spill again at once)
-constexpr uint64_t kRestoreStart = 3 * kGiB / 2, kRestoreKeep = 1 * kGiB;
+constexpr uint64_t kRestoreStart = 5 * kGiB / 4, kRestoreKeep = 1 * kGiB;
 }  // namespace
 
 void arena_address_note(const void* p, char* out, size_t n) {
@@ -2650,9 +2650,20 @@ void ArenaExpertSource::maintain() {
             ++restored_n_;
             to_install_.fetch_sub(1, std::memory_order_acq_rel);
         }
-        if (spilled_n_ == 0 && restored_n_ > 0)
+        if (spilled_n_ == 0 && restored_n_ > 0) {
             std::fprintf(stderr, "mantissa: the RAM is free again: every expert is back in RAM (%lld read back)\n",
                          (long long) restored_n_);
+            restored_said_ = restored_n_;
+        }
+    }
+    // a read-back that stopped short (the free RAM came down to the floor plus the keep): one line for it, so the log
+    // says what came back and what is still read from the SSD
+    if (spilled_n_ > 0 && restored_n_ != restored_said_ && !restore_go_.load() &&
+        to_install_.load(std::memory_order_acquire) == 0) {
+        std::fprintf(stderr, "mantissa: %lld experts read back into RAM; %lld (%.2f GiB) still read from the SSD until "
+                             "%.1f GiB are free\n", (long long) (restored_n_ - restored_said_), (long long) spilled_n_,
+                     (double) spilled_bytes_ / (double) kGiB, (double) (spill_low_ + kRestoreStart) / (double) kGiB);
+        restored_said_ = restored_n_;
     }
     const auto now = std::chrono::steady_clock::now();
     if (now - last_look_ < std::chrono::milliseconds(250)) return;

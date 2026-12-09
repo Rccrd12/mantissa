@@ -509,6 +509,7 @@ private:
     uint64_t spill_low_ = 0;
     uint64_t last_avail_ = 0;
     int64_t spilled_n_ = 0, spill_events_ = 0, restored_n_ = 0;
+    int64_t restored_said_ = 0;     ///< restored_n_ at the last line about the read-back
     uint64_t spilled_bytes_ = 0;
     std::chrono::steady_clock::time_point last_look_{}, last_spill_{}, last_decay_{};
     std::mutex spill_mu_;
