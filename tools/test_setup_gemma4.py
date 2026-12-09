@@ -262,8 +262,8 @@ def fake_hf(check_ok=True, split=False, calls=None):
         (calls if calls is not None else []).append((quant, look))
         files = {names[quant]: [sizes[quant], "cd" * 32]}
         if split:
-            files = {f"{quant}-0000{i}-of-00002.gguf": [1, "ef" * 32] for i in (1, 2)}
-        m = {"repo": repo, "revision": "c0ffee", "folder": "", "files": files}
+            files = {f"{quant}-0000{i}-of-00002.gguf": [10**9 * i, "ef" * 32] for i in (1, 2)}
+        m = {"repo": repo, "revision": "c0ffee", "folder": quant if split else "", "files": files}
         if look:
             m["check"] = {"ok": check_ok, "problems": [] if check_ok else ["no GPU expert kernel for TQ1_0"],
                           "types": {"Q6_K": 1}}
@@ -277,6 +277,8 @@ class Another(unittest.TestCase):
 
     def setUp(self):
         mantissa.GEMMA4_FOUND.clear()
+        mantissa.GEMMA4_PARTS.clear()
+        self.addCleanup(mantissa.GEMMA4_PARTS.clear)
         mantissa._gemma4_forms.clear()
         self.addCleanup(mantissa.GEMMA4_FOUND.clear)
         self.addCleanup(mantissa._gemma4_forms.clear)
@@ -304,7 +306,7 @@ class Another(unittest.TestCase):
             self.assertEqual(mantissa.gemma4_quant(a, {}), "Q8_0")
 
     def test_refused(self):
-        for hf, said in ((fake_hf(check_ok=False), "no GPU expert kernel for TQ1_0"), (fake_hf(split=True), "split in 2"),
+        for hf, said in ((fake_hf(check_ok=False), "no GPU expert kernel for TQ1_0"),
                          (fake_hf(), "has no file")):
             with self.subTest(said=said), patch.dict(sys.modules, {"hf_quant": hf}), self.quiet(), \
                     patch.object(mantissa, "fail", side_effect=SystemExit) as fail:
@@ -312,6 +314,29 @@ class Another(unittest.TestCase):
                     mantissa.gemma4_quant(args(gemma4_quant="UD-Q6_K" if said != "has no file" else "TQ1_0"), {})
                 self.assertIn(said, fail.call_args[0][0])
         self.assertEqual(mantissa.GEMMA4_FOUND, {})
+
+    def test_a_file_in_parts(self):
+        """(BF16 on Hugging Face) every part downloaded into the model's folder, the engine given the first."""
+        with patch.dict(sys.modules, {"hf_quant": fake_hf(split=True)}), self.quiet():
+            self.assertEqual(mantissa.gemma4_quant(args(gemma4_quant="UD-Q6_K"), {}), "UD-Q6_K")
+        parts = ["UD-Q6_K-00001-of-00002.gguf", "UD-Q6_K-00002-of-00002.gguf"]
+        self.assertEqual((mantissa.GEMMA4_PARTS["UD-Q6_K"], mantissa.gemma4_files("UD-Q6_K")[:2]), (parts, (parts[0], 3.0)))
+        form = mantissa.gemma4_form("UD-Q6_K")
+        self.assertEqual((form["folder"], form["files"]), ("UD-Q6_K", {parts[0]: 10**9, parts[1]: 2 * 10**9}))
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        got = []
+
+        def offer(a, what, folder, files, m):
+            got.append((what, files))
+            for f in files:
+                f.write_bytes(b"g")
+            return True
+        with patch.object(mantissa, "offer_download", offer), patch.object(mantissa, "step"), self.quiet(), \
+                patch.object(mantissa, "gemma4_whole", lambda p: p.is_file()), \
+                patch.object(mantissa.MI, "whole_gguf", lambda p, *x: None if p.is_file() else "missing"):
+            self.assertEqual(mantissa.gemma4_model_step(args(), d, "UD-Q6_K"), d / parts[0])
+        self.assertEqual(got, [("Gemma 4 26B-A4B UD-Q6_K (3 GB in 2 files)", [d / n for n in parts])])
 
     def test_from_the_menu(self):
         asked = []

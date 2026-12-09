@@ -2079,8 +2079,18 @@ BENCH_MIN_ANSWER = 64   # an answer shorter than this (the model stopped early) 
 
 
 def bench_chat(family: str, tokenizer_dir: Path):
-    """--bench's prompt for a question in Qwen's chat format, the think block closed: the answer itself."""
-    return "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".format
+    """--bench's prompt for a question in the model's own chat format, thinking off where the model has a switch for it:
+    Qwen's, the think block closed; another family's, its chat template (the server's: serve/frontend.py) rendered with
+    enable_thinking false."""
+    if family == "qwen":
+        return "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".format
+    sys.path.insert(0, str(ROOT))
+    from serve.frontend import ChatTemplate
+    from serve.server import chat_template_path
+    mark = "\ue000QUESTION\ue000"
+    text = ChatTemplate(chat_template_path(tokenizer_dir)).render([{"role": "user", "content": mark}],
+                                                                  enable_thinking=False)
+    return lambda q: text.replace(mark, q)
 
 
 def bench_gen_line(n_new: int, ids, multi: bool) -> str:
@@ -2850,6 +2860,8 @@ def gemma4_quant_of(name: str | None) -> str | None:
 # download form (offer_download's) by quant
 GEMMA4_FOUND: dict = {}
 _gemma4_forms: dict = {}
+GEMMA4_PARTS: dict = {}       # (a file split in parts on Hugging Face, BF16: {quant: its parts}; the engine opens the
+                              # first and the others beside it)
 
 
 def gemma4_files(quant: str) -> tuple:
@@ -2865,14 +2877,17 @@ def gemma4_repo_quants() -> dict:
 def gemma4_another(quant: str) -> str:
     """Another of the repo's files, `quant` as typed (UD- or not, any case): looked up, its header checked (it fails
     with what is wrong), kept in GEMMA4_FOUND.  Its name in the repo."""
-    m = hf_another(GEMMA4_REPO, GEMMA4_SHOWN, quant, GEMMA4_QUANTS, "mantissa-gemma4")
+    m = hf_another(GEMMA4_REPO, GEMMA4_SHOWN, quant, GEMMA4_QUANTS, "mantissa-gemma4", one_file=False)
     if isinstance(m, str):
         return m
-    hit, ((name, (size, sha)),) = m["quant"], m["files"].items()
-    GEMMA4_FOUND[hit] = (name, m["gb"], m["about"])
+    hit, names = m["quant"], sorted(m["files"])
+    GEMMA4_FOUND[hit] = (names[0], m["gb"], m["about"])
+    if len(names) > 1:
+        GEMMA4_PARTS[hit] = names
     _gemma4_forms[hit] = {"about": f"{GEMMA4_SHOWN} in unsloth's {hit} GGUF; Gemma terms of use", "repo": GEMMA4_REPO,
-                          "revision": m["revision"], "folder": "", "files": {name: size}, "sha256": {name: sha},
-                          "download_gb": size / 1e9}
+                          "revision": m["revision"], "folder": m["folder"],
+                          "files": {n: v[0] for n, v in m["files"].items()},
+                          "sha256": {n: v[1] for n, v in m["files"].items()}, "download_gb": m["gb"]}
     return hit
 
 
@@ -3022,6 +3037,19 @@ def gemma4_model_step(a, d: Path, quant: str = GEMMA4_QUANT) -> Path | None:
     step(5, f"the model ({GEMMA4_SHOWN})")
     name, gb, _ = gemma4_files(quant)
     gguf = d / name
+    if GEMMA4_PARTS.get(quant):                        # (in parts: all of them downloaded into d, the first given)
+        parts = [d / n for n in GEMMA4_PARTS[quant]]
+        whole = lambda: gemma4_whole(parts[0]) and all(MI.whole_gguf(p) is None for p in parts[1:])   # noqa: E731
+        if not whole():
+            if not offer_download(a, f"{GEMMA4_SHOWN} {quant} ({gb:.0f} GB in {len(parts)} files)", d, parts,
+                                  gemma4_form(quant)):
+                return None
+            if not whole():
+                fail(f"{d}: {GEMMA4_SHOWN} {quant}'s {len(parts)} files are not whole after the download",
+                     "run the setup again: it continues")
+        ok(f"{GEMMA4_SHOWN}: {sum(p.stat().st_size for p in parts) / 1e9:.1f} GB in {len(parts)} files"
+           + ("" if in_window() else f" in {d}"))
+        return gguf
     if not gemma4_whole(gguf) and not getattr(a, "no_search", False):
         src = next((p for p in MI.elsewhere(name, GEMMA4_REPO) if gemma4_whole(p)), None)
         if src is None:
