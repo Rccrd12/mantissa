@@ -89,9 +89,10 @@ settings only. Now:
   `mtp_min_p=` for one request (`strata_tune`), so these are measured without a restart; its INFO line says what it
   takes (`mtp=`, `mtp_min_p=`, `tune=`).
 - **Inkling:** its CPU threads (`--threads`); `mantissa-ik2`'s INFO line now says how many it runs (`threads=`).
-- **The setup:** at its end it asks "Tune Mantissa for this PC?", with "Not now" as the default (about 5 minutes,
-  with the PC busy). `--tune-pc` measures without asking, `--no-tune-pc` skips it. A setup run again on the same PC
-  and model applies the earlier tuning without measuring again.
+- **The setup:** in the app's window, the choices card has a "Tuning" box, "Tune Mantissa for this PC at the end", off
+  at first, for every model (about 5 minutes, with the PC busy). In a terminal the setup asks at its end, "no" by
+  default. `--tune-pc` measures without asking, `--no-tune-pc` skips it. A setup run again on the same PC and model
+  applies the earlier tuning without measuring again.
 
 **The hardware tuning (`tools/calibrate.py`) no longer mistakes noise for a better setting.** On an 8 GB laptop one
 measurement of the same setting moves by 10-15% (the GPU at its power limit moves its clock by hundreds of MHz, the

@@ -292,7 +292,8 @@ class TestPage(unittest.TestCase):
             r.end()
             self.assertIsNone(r.error)
             self.assertEqual(r.result, {"model": "ik2", "quant": "", "context": 16384, "folder": tmp,
-                                        "measure": False})        # (Inkling has no speed test)
+                                        "measure": False,         # (Inkling has no speed test)
+                                        "tune": False})           # (a card without the tuning's box)
 
     def test_not_found_the_user_shows_where_it_is(self):
         """The model not found: a place on this PC where the user has it (checked as it is typed), or "" for the

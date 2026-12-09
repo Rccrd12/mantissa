@@ -2365,15 +2365,8 @@ def pc_tuning(a, cfg_path: Path | None) -> Path | None:
            (", ".join(f"{k} {v}" for k, v in (saved.get("settings") or {}).items()) or "the default settings"))
         return cfg_path
     if not getattr(a, "tune_pc", False):
-        if in_window():
-            pick = choose("Tune Mantissa for this PC?",
-                          ["Some engine settings (the CPU threads, and for some models the CPU lane, the PCIe share "
-                           "or the drafter) can be faster on this PC than the defaults. Mantissa can measure them: "
-                           "about 5 minutes, with the PC busy. You can also do it later from a terminal: "
-                           "python tools/calibrate.py " + Path(cfg_path).name],
-                          [("Not now", "recommended", None), ("Tune it (about 5 minutes)", None, None)], 0, a.yes)
-            if pick != 1:
-                return cfg_path
+        if in_window():                                # (the window asks on its choices card: nothing after it)
+            return cfg_path
         else:
             say()
             say("  Optional: Mantissa can measure a few engine settings on this PC (the CPU threads, and for some models")
@@ -2381,7 +2374,7 @@ def pc_tuning(a, cfg_path: Path | None) -> Path | None:
             if ask("  Tune it now? (y/n)", ["y", "n"], "n", a.yes) != "y":
                 return cfg_path
     if S.UI is not None:
-        S.UI.step(9, "tuning for this PC")
+        S.UI.step(10, "tuning for this PC")
     S.calibrate_config(Path(cfg_path))
     return cfg_path
 
@@ -2580,13 +2573,15 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
     # (the MTP drafter of Qwen's updated MTP layer drafts when the setup can download it: write_config_qwen)
     drafter = "the DFlash 2 drafter" if not tier["small"] and dm and (getattr(a, "mtp_from_model", False) or
                                                                        qwen_mtp_model() is None) else "the MTP drafter"
+    import setup_web                                   # (the card's texts)
     got = S.UI.choices({
         "question": "How should Mantissa be set up?",
         "intro": ["All set to what fits this PC best. Change what you like, then Install."],
         "models": models, "model": first, "path": str(folder),
         "measure_label": "Measure the speed at the end",
         "measure_about": "10-40 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
-                         f"it uses {'DFlash 2' if drafter.startswith('the DFlash') else 'the MTP drafter'}."})
+                         f"it uses {'DFlash 2' if drafter.startswith('the DFlash') else 'the MTP drafter'}.",
+        "tune_label": setup_web.TUNE_LABEL, "tune_about": setup_web.TUNE_ABOUT})
     if not got:
         return None
     if got["model"] == "gemma4" and got.get("quant"):
@@ -2598,6 +2593,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         a.drafting = "measure" if got["measure"] else "on"
         if not got["measure"]:
             S.UI.plan(QWEN_STEPS_NO_9)
+    a.tune_pc = bool(got.get("tune")) or getattr(a, "tune_pc", False)
     a.context = got["context"]
     a.models_dir = got["folder"]
     a.download_model = True
