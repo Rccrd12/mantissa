@@ -1901,6 +1901,18 @@ class WebApp(unittest.TestCase):
         side = (ROOT / "serve/web/sidebar.js").read_text(encoding="utf-8")   # (the sidebar's model card)
         self.assertIn("S.health.model_label || modelName(S.health.model)", side)
 
+    def test_page_asks_for_math_in_latex(self):
+        """The chat page asks the model for TeX, as Lumo does (its math_note), so text.js draws formulas instead of the
+        model writing them as plain text; the note goes in the page's system message only, never added by the server
+        for the API's own clients."""
+        page = (ROOT / "serve/web/chats.js").read_text(encoding="utf-8")
+        self.assertIn("Write math as $…$ or $$…$$ with standard LaTeX commands only", page)
+        self.assertIn('[{role: "system", content: systemText(chat)}]', page)
+        server = (ROOT / "serve/server.py").read_text(encoding="utf-8") + (ROOT / "serve/frontend.py").read_text(encoding="utf-8")
+        self.assertNotIn("Write math as", server)
+        css = (ROOT / "serve/web/text.css").read_text(encoding="utf-8")
+        self.assertIn('math.mx mtd[style*="text-align: right"]', css)
+
     def test_text_file_limit_follows_the_context(self):
         """#635: /health tells the chat page how big a text file the context holds (about 4 bytes a token, 512 KB to
         16 MB); the page reads it instead of a fixed 512 KB."""

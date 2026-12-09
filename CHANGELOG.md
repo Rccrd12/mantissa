@@ -64,6 +64,12 @@ MTP drafter on this PC and keeps the MTP drafter if that is 5% faster.
 **Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
 windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
 
+**Formulas are drawn, not written as plain text.** The chat page asks the model to write math as `$…$` or `$$…$$` in
+standard LaTeX, with the same sentence Lumo sends every model, at the end of each chat's system message (after the
+chat's own instructions). Without it the model wrote `lim(x→0) (e^x − 1)/x²`, which the page has nothing to draw from;
+now it is drawn as MathML, as Lumo draws it. Only the page sends it: the API's own clients (Lumo, agents, scripts) get
+nothing added. The left sides of `aligned` rows are now set right, so their `=` line up.
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and
