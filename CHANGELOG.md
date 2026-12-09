@@ -81,6 +81,17 @@ chat's own instructions). Without it the model wrote `lim(x→0) (e^x − 1)/x²
 now it is drawn as MathML, as Lumo draws it. Only the page sends it: the API's own clients (Lumo, agents, scripts) get
 nothing added. The left sides of `aligned` rows are now set right, so their `=` line up.
 
+**A model Mantissa does not run yet, read before it is downloaded.** `tools/gguf_inspect.py` reads a GGUF's header
+(a local file, or one on Hugging Face by ranged requests: a few MB) and lists the model's blocks layer by layer with
+where each is written in Mantissa, its MTP drafter if it has one, and the bytes of its experts and KV cache
+([MODELS.md](docs/MODELS.md#a-model-mantissa-does-not-run-yet)).
+
+**The Qwen4 engine reads which layers are full attention from the model file.** Before, every 4th layer was, by a
+rule written in the engine; now the file's own tensors say it layer by layer (`attn_q` on a full-attention layer,
+`attn_qkv` on a linear one, checked against `attention.recurrent_layers` when the file has it), so a qwen4exp model
+with its full-attention layers elsewhere runs them where they are. Qwen3.8 and Qwen4 have them every 4th layer, and
+run the same layers as before. `tests/core/layer_kinds_test.cpp` (no GPU) checks both.
+
 **Fixes that Project Maya made after the separation, in code Mantissa still shares with it** (each checked in
 Mantissa's own code first):
 - **Inkling 2 with tools: a tool's result reaches the model with the tool's name again.** The OpenAI and Anthropic
@@ -163,6 +174,12 @@ turn coral on hover, and New chat and Settings show their shortcuts on hover onl
 is a plain rounded bubble. The answer being written ends in a thin blinking caret instead of a pulsing block, and
 Turbo's flame no longer flickers or glows. Menus, dialogs, toasts and switches open on a smoother curve, and rows and
 buttons fade their hover in.
+
+**The Models page opens one model at a time.** A click on a model's line opens it (its quants, and for the running one
+its live figures) and closes the one open before; a click on it again closes it. The page opens on the running model.
+Every model, not only the running one, has its actions when open (Engine settings, Details, Storage, Delete; Monitor and
+Unload for the running one). A model closed while one of its quants downloads shows the download's percentage on its
+line.
 
 **The thinking box keeps one height while the model thinks.** It grew and shrank with every step (from one line to
 seven and back), and the chat jumped up and down with it. Now it is as tall all along, and the reasoning scrolls

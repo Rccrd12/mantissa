@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace strata::core {
 
@@ -27,7 +28,11 @@ namespace strata::core {
 struct ModelGeometry {
     int64_t n_embd = 2560;
     int64_t n_layers = 48;
-    int64_t qsa_interval = 4;      ///< every 4th layer is full attention: layers 3, 7, ... 47
+    int64_t qsa_interval = 4;      ///< every 4th layer is full attention: layers 3, 7, ... 47 (when `full_attention` is empty)
+    /// Which layers are full attention, one entry per layer (1 = QSA, 0 = GDN).  `geometry_from_gguf` fills it from
+    /// the file's own tensors, so the engine runs the layers a model has wherever they are, and not only every
+    /// `qsa_interval`-th.  Empty means the interval: the defaults, and a geometry no file was read into.
+    std::vector<uint8_t> full_attention;
 
     // GDN (36 layers)
     int64_t ssm_state_size = 128;
@@ -59,8 +64,14 @@ struct ModelGeometry {
     int64_t n_vocab = 248320;
 
     int64_t hc_dim() const { return hc * n_embd; }
-    /// `layer % qsa_interval == qsa_interval - 1` is full attention.  Derived, not a second list.
-    int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
+    /// The full-attention layers, counted from `full_attention` (or the interval when it is empty).  Derived, not a
+    /// second number to keep in step.
+    int64_t n_qsa_layers() const {
+        if (full_attention.empty()) return n_layers / qsa_interval;
+        int64_t n = 0;
+        for (uint8_t q : full_attention) n += q != 0;
+        return n;
+    }
     int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
 
@@ -76,9 +87,11 @@ inline bool geometry_is_canonical(const ModelGeometry& g) {
            g.n_ff == 640;
 }
 
-/// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
-/// = 4` and an explicit `attention.compress_ratios` array - and this is the first of the two.
+/// True for the full-attention layers: the per-layer list read from the model file, and the interval for a
+/// geometry without one (`docs/semantics.md`: `full_attention_interval = 4` on Qwen3.8 and Qwen4, which is the
+/// same list).
 inline bool is_qsa_layer(const ModelGeometry& g, int64_t layer) {
+    if (layer >= 0 && (size_t) layer < g.full_attention.size()) return g.full_attention[(size_t) layer] != 0;
     return layer % g.qsa_interval == g.qsa_interval - 1;
 }
 
@@ -108,8 +121,8 @@ private:
 /// its own call site happens to touch.
 bool check_layer(const WeightTable& table, const ModelGeometry& g, int64_t layer, std::string& err);
 
-/// `check_layer` over every layer, plus the cross-layer properties: exactly 12 QSA layers at the right
-/// indices, every GDN layer having the GDN set and no QSA tensor, and vice versa.  Returns the first failure.
+/// `check_layer` over every layer, plus the cross-layer properties: as many QSA layers as the geometry says, at
+/// its indices, every GDN layer having the GDN set and no QSA tensor, and vice versa.  Returns the first failure.
 bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& err);
 
 }  // namespace strata::core

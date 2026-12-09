@@ -161,8 +161,8 @@ bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& er
             ++n_gdn;
         }
     }
-    // The split is derived twice over in `docs/semantics.md` - the interval and an explicit ratio array -
-    // and both give 36 GDN and 12 QSA.  Counting them here is the check that the LAYER TYPE PREDICATE and
+    // The split comes from the model file's per-layer list (`full_attention`; Qwen3.8: 36 GDN and 12 QSA, the
+    // interval's).  Counting them here is the check that the LAYER TYPE PREDICATE and
     // the pack agree, which no per-tensor shape check can see.
     if (n_qsa != g.n_qsa_layers() || n_gdn != g.n_gdn_layers()) {
         char buf[256];
@@ -279,16 +279,34 @@ bool geometry_from_gguf(const std::string& path, ModelGeometry& g, std::string& 
                 if ((int64_t) x < 1) return refuse("full_attention_interval is " + std::to_string((int64_t) x));
                 r.qsa_interval = (int64_t) x;
             }
-            // an explicit per-layer pattern must be the interval's (linear layers, every qsa_interval-th full)
-            if (const strata::MetaValue* v = f.get("qwen4exp.attention.recurrent_layers");
-                v != nullptr && v->type == strata::MetaType::ARRAY) {
-                for (size_t il = 0; il < v->items.size() && (int64_t) il < r.n_layers; ++il) {
-                    const bool recurrent = v->items[il].num() != 0;
-                    if (recurrent != ((int64_t) il % r.qsa_interval != r.qsa_interval - 1))
-                        return refuse("attention.recurrent_layers is not every " + std::to_string(r.qsa_interval) +
-                                      "th layer full attention (layer " + std::to_string(il) + ")");
+        }
+        // which layers are full attention, one by one (the ModelSpec): the file's own tensors say it - attn_q on a
+        // full-attention layer, attn_qkv on a linear one - and `attention.recurrent_layers`, when the file has it, must
+        // agree.  A layer with neither tensor (a header-only file) takes the recurrent_layers entry, then the interval.
+        {
+            const strata::MetaValue* rec = f.get("qwen4exp.attention.recurrent_layers");
+            if (rec != nullptr && rec->type != strata::MetaType::ARRAY) rec = nullptr;
+            std::vector<uint8_t> fa((size_t) std::max<int64_t>(r.n_layers, 0), 0);
+            for (int64_t il = 0; il < r.n_layers; ++il) {
+                const std::string b = "blk." + std::to_string(il) + ".";
+                const bool q = f.find(b + "attn_q.weight") != nullptr, lin = f.find(b + "attn_qkv.weight") != nullptr;
+                const bool listed = rec != nullptr && (size_t) il < rec->items.size();
+                if (q && lin) {
+                    err = path + ": layer " + std::to_string(il) + " has both attn_q (full attention) and attn_qkv "
+                          "(linear attention)";
+                    return false;
                 }
+                bool full = il % r.qsa_interval == r.qsa_interval - 1;
+                if (q || lin) full = q;
+                else if (listed) full = rec->items[(size_t) il].num() == 0;
+                if (listed && (rec->items[(size_t) il].num() == 0) != full) {
+                    err = path + ": qwen4exp.attention.recurrent_layers says layer " + std::to_string(il) + " is " +
+                          (full ? "linear" : "full") + " attention and its tensors say " + (full ? "full" : "linear");
+                    return false;
+                }
+                fa[(size_t) il] = full ? 1 : 0;
             }
+            r.full_attention = std::move(fa);
         }
         // the shared expert is sized by n_ff in the decode and verify paths (verify.cpp's shared_expert calls): only
         // a model whose shared expert is as wide as its routed ones (Qwen3.8 640/640, Qwen4 512/512) runs right
@@ -299,7 +317,10 @@ bool geometry_from_gguf(const std::string& path, ModelGeometry& g, std::string& 
         }
         r.ssm_value_dim = r.ssm_state_size * r.ssm_v_heads;
         r.ssm_conv_channels = 2 * r.ssm_state_size * r.ssm_k_heads + r.ssm_value_dim;
-        if (r.n_layers <= 0 || r.n_layers % r.qsa_interval != 0 || r.n_head_kv <= 0 || r.n_head % r.n_head_kv != 0) {
+        // the session lays out at least one layer of each kind (the GDN states are split per layer, the first QSA
+        // state carries the RoPE table the others borrow)
+        if (r.n_layers <= 0 || r.n_qsa_layers() == 0 || r.n_gdn_layers() == 0 || r.n_head_kv <= 0 ||
+            r.n_head % r.n_head_kv != 0) {
             err = path + ": qwen4exp sizes the engine cannot lay out (" + std::to_string(r.n_layers) + " layers, " +
                   std::to_string(r.n_head) + "/" + std::to_string(r.n_head_kv) + " heads)";
             return false;
