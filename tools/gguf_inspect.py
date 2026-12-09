@@ -45,21 +45,19 @@ BLOCKS: dict[str, dict] = {
             "where": "src/core/layer.cpp, src/kernels/cuda/gdn.cu, fused_gdn.cu"},
     "qsa": {"label": "full attention + block indexer (QSA, qwen4exp)", "status": "mantissa",
             "where": "src/kernels/cuda/qsa*.cu"},
-    "gqa": {"label": "plain GQA / MHA attention", "status": "partial",
-            "where": "the QSA kernels without the indexer, but with qwen4exp's constants compiled in (rope on 64 dims, "
-                     "base 1e7, rms eps 1e-6); the Inkling engine's attention is its own"},
+    "gqa": {"label": "plain GQA / MHA attention", "status": "moe",
+            "where": "src/blocks/attn_blocks.cu gqa_forward (and Gemma 4's own kernels in src/gemma4)"},
     "gqa+indexer": {"label": "GQA + block-sparse indexer (not qwen4exp's)", "status": "removed",
                     "where": "minimax-m3: src/mm3 (EXL3 weights only)"},
-    "mla": {"label": "MLA (latent KV: kv_a_mqa, kv_b / k_b, v_b)", "status": "removed",
-            "where": "glm-dsa: src/core/glm_dsa_*.cu; hy_v4_flash: src/hy4"},
+    "mla": {"label": "MLA (latent KV: kv_a_mqa, kv_b / k_b, v_b)", "status": "moe",
+            "where": "src/blocks/attn_blocks.cu mla_forward (checked on deepseek2: GLM-4.7-Flash)"},
     "mla+indexer": {"label": "MLA + DSA indexer", "status": "removed",
                     "where": "glm-dsa: src/core/glm_dsa_*; hy_v4_flash: src/hy4; DeepSeek-V4.1-Flash: src/ds4 "
                              "(from its own pack)"},
     "kda": {"label": "Kimi Delta Attention (GDN with a per-channel decay)", "status": "removed",
             "where": "glm5-next: include/strata/kernels/glm_kda.hpp, src/core/glm_*"},
-    "swa": {"label": "sliding-window GQA attention", "status": "partial",
-            "where": "the Inkling engine's attention has a sliding window, but its own (relative bias, sinks); the "
-                     "Qwen4 engine has none"},
+    "swa": {"label": "sliding-window GQA attention", "status": "moe",
+            "where": "src/blocks/attn_blocks.cu gqa_forward with a window (and Gemma 4's own kernels)"},
     "inkling_attn": {"label": "Inkling attention (relative bias, sinks, sliding window, convs)", "status": "ik2",
                      "where": "src/ik2"},
     "ssm": {"label": "a state-space mixer of another kind (Mamba-like)", "status": "new", "where": ""},
@@ -68,22 +66,22 @@ BLOCKS: dict[str, dict] = {
     "moe": {"label": "routed experts, gate / up / down tensors", "status": "mantissa",
             "where": "the generic runtime: expert cache and adaptive tier, CPU pool, PCIe share (src/core/expert_*.cpp, "
                      "src/kernels/cpu, native_mmvq.cu)"},
-    "moe_gate_up": {"label": "routed experts, gate and up in one tensor", "status": "ik2",
-                    "where": "src/ik2 (the Qwen4 engine refuses it: src/core/layout.cpp)"},
+    "moe_gate_up": {"label": "routed experts, gate and up in one tensor", "status": "moe",
+                    "where": "src/gemma4 and src/ik2 (the Qwen4 engine refuses it: src/core/layout.cpp)"},
     "moe_latent": {"label": "routed experts in a latent space (ffn_routed_up / down)", "status": "removed",
                    "where": "hy_v4_flash: src/hy4"},
-    "dense_ffn": {"label": "dense SwiGLU feed-forward", "status": "removed",
-                  "where": "glm-dsa, hy_v4_flash, minimax-m3 (their first layers); the Qwen4 engine has none"},
+    "dense_ffn": {"label": "dense SwiGLU feed-forward", "status": "moe",
+                  "where": "src/gemma4 (DeepSeek's first layers); the Qwen4 engine has none"},
     "ffn?": {"label": "a feed-forward not recognised", "status": "new", "where": ""},
     # the rest
-    "dense_beside_moe": {"label": "a dense feed-forward beside the experts, every layer", "status": "new",
-                         "where": "the shared expert is the nearest (one more expert a token, but wider here)"},
-    "softcap": {"label": "logit soft-capping (tanh)", "status": "new", "where": "a few lines in the head or attention"},
+    "dense_beside_moe": {"label": "a dense feed-forward beside the experts, every layer", "status": "moe",
+                         "where": "src/gemma4 (Gemma 4's path)"},
+    "softcap": {"label": "logit soft-capping (tanh)", "status": "moe", "where": "src/gemma4 (the head)"},
     "shexp": {"label": "shared expert", "status": "mantissa",
               "where": "src/kernels/cuda/shared_expert.cu (as wide as the routed experts)"},
     "router_softmax": {"label": "softmax top-k router", "status": "mantissa", "where": "native_router.cu"},
-    "router_sigmoid": {"label": "sigmoid router with a bias (exp_probs_b)", "status": "ik2",
-                       "where": "src/ik2; glm, hy4, ds4 at " + REMOVED},
+    "router_sigmoid": {"label": "sigmoid router with a bias (exp_probs_b)", "status": "moe",
+                       "where": "src/gemma4 and src/ik2"},
     "hc": {"label": "hyper-connections, qwen4exp's low-rank form", "status": "mantissa",
            "where": "src/kernels/cuda/fused_gr.cu, gr.cu"},
     "mhc": {"label": "mHC hyper-connections (hc_*_fn / base / scale)", "status": "removed",
@@ -92,12 +90,18 @@ BLOCKS: dict[str, dict] = {
     "engram": {"label": "Engram n-gram memory", "status": "removed", "where": "hy_v4_flash, DeepSeek-V4.1-Flash"},
     "loop": {"label": "looped layers", "status": "ik2", "where": "src/ik2"},
 }
-STATUS_TEXT = {"mantissa": "in the Qwen4 engine", "ik2": "in the Inkling engine",
+STATUS_TEXT = {"mantissa": "in the Qwen4 engine", "ik2": "in the Inkling engine", "moe": "in the MoE engine",
                "removed": "in a removed engine (git " + REMOVED + ")", "partial": "partly", "new": "nowhere yet"}
 
 ENGINES = {"qwen4exp": "mantissa (src/program, the Qwen4 engine)",
            "inkling2": "mantissa-ik2 (src/ik2)", "inkling2_loop": "mantissa-ik2 (src/ik2)",
-           "gemma4": "mantissa-gemma4 (src/gemma4, Gemma 4's mixture-of-experts models)"}
+           "gemma4": "mantissa-gemma4 (src/gemma4, the MoE engine: Gemma 4's mixture-of-experts models)",
+           "qwen3moe": "mantissa-gemma4 (src/gemma4, the MoE engine: checked on Qwen3-30B-A3B)",
+           "deepseek2": "mantissa-gemma4 (src/gemma4, the MoE engine: checked on GLM-4.7-Flash)"}
+# the blocks the MoE engine (src/gemma4/gemma4_main.cu) composes a layer from, read from the ModelSpec: a mixture-of-
+# experts model of another architecture made only of these runs there with --arch-untested
+MOE_ENGINE_BLOCKS = {"gqa", "swa", "mla", "moe", "moe_gate_up", "shexp", "dense_ffn", "dense_beside_moe", "softcap",
+                     "router_softmax", "router_sigmoid"}
 
 # qwen4exp: the values the Qwen4 engine's kernels compile in (src/core/layout.cpp geometry_from_gguf refuses others)
 QWEN4EXP_FIXED = (("attention.layer_norm_rms_epsilon", 1e-6, 1e-9), ("rope.freq_base", 1e7, 0.5),
@@ -463,6 +467,14 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
             report["dense_types_unread"].append(te)
     if arch == "gemma4" and not n_expert:
         report["engine"] = None                       # (mantissa-gemma4 runs the mixture-of-experts ones only)
+    if report["engine"] is None and n_expert and arch not in ENGINES and {b["block"] for b in blocks} <= MOE_ENGINE_BLOCKS:
+        report["engine"] = ("mantissa-gemma4 --arch-untested (the MoE engine: every block is one it composes; " + str(arch) +
+                            " not checked against llama.cpp yet)")
+    if arch not in ENGINE_TYPES and report["engine"] and "MoE engine" in report["engine"]:
+        # (the MoE engine reads every type Gemma 4's path reads)
+        exp_ok, dense_ok = ENGINE_TYPES["gemma4"]
+        report["types_without_gpu_kernel"] = sorted(set(report["types"]) - exp_ok)
+        report["dense_types_unread"] = sorted(set(report["types_dense"]) - dense_ok)
     report["named_types"] = {t.name: t.type_name for t in tensors
                              if t.name in ("per_layer_token_embd.weight", "output.weight", "token_embd.weight")}
     # the shard that holds the n-gram table (the engine's --ple-gguf): unsloth's second, the only file of a one-file quant
