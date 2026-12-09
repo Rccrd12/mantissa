@@ -666,28 +666,32 @@ if want vision && [ -n "$ENG" ]; then
   say '```'
 fi
 
-# Qwen3-MoE (Qwen3-30B-A3B-Instruct-2507, unsloth's quant qwen_quant, default UD-Q4_K_XL) in mantissa-gemma4's plain-MoE
-# path: llama.cpp's CPU logits over a chat prompt (the reference), the engine teacher-forced over the same tokens,
-# 128 tokens generated, the decode speed beside llama.cpp's with the experts of N layers on the CPU.  The file is
-# deleted after when the disk has less than 25 GB free.
-if want qwen3moe && [ -n "$ENG" ]; then
+# Plain mixture-of-experts models in the MoE engine (mantissa-gemma4's non-Gemma path): each LIST entry REPO:QUANT
+# (part moe; part qwen3moe: unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q4_K_XL) - llama.cpp's CPU logits over a
+# chat prompt (the reference), the engine teacher-forced over the same tokens, 128 tokens generated, the decode
+# speed beside llama.cpp's with the experts of N layers on the CPU.  A file is deleted after when the disk has less
+# than 25 GB free.
+MOE_LIST=""
+[[ ",$PARTS," == *",qwen3moe,"* ]] && MOE_LIST="unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:${QWEN_QUANT:-UD-Q4_K_XL}"
+[[ ",$PARTS," == *",moe,"* ]] && MOE_LIST="$MOE_LIST ${LIST:-}"
+if [ -n "$MOE_LIST" ] && [ -n "$ENG" ]; then
+  for entry in $MOE_LIST; do
+  QH=${entry%%:*}; Q3Q=${entry##*:}
   say ""
-  say "### Qwen3-MoE in the MoE engine"
+  say "### $QH $Q3Q in the MoE engine"
   say ""
   say '```'
-  QH=unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF
-  QD=$HOME/qwen3moe; mkdir -p "$QD"
-  curl -s "https://huggingface.co/api/models/$QH" | "$PY" -c 'import json,sys; print("\n".join(s["rfilename"] for s in json.load(sys.stdin)["siblings"]))' > "$OUT/qwen3-files.txt"
-  Q3Q=${QWEN_QUANT:-UD-Q4_K_XL}
-  QF=$(grep -E "$Q3Q\.gguf$" "$OUT/qwen3-files.txt" | grep -v / | head -1)
-  if [ -z "$QF" ]; then say "- no $Q3Q file in $QH"; else
+  QD=$HOME/moe-models/$(basename "$QH"); mkdir -p "$QD"
+  curl -s "https://huggingface.co/api/models/$QH" | "$PY" -c 'import json,sys; print("\n".join(s["rfilename"] for s in json.load(sys.stdin)["siblings"]))' > "$OUT/moe-files.txt"
+  QF=$(grep -E "$Q3Q\.gguf$" "$OUT/moe-files.txt" | grep -v / | head -1)
+  if [ -z "$QF" ]; then say "- no $Q3Q file in $QH"; say '```'; continue; fi
   if [ ! -f "$QD/$QF.ok" ]; then
     t0=$(date +%s)
     curl -sS -L --fail -C - -o "$QD/$QF" "https://huggingface.co/$QH/resolve/main/$QF" && touch "$QD/$QF.ok"
     say "- downloaded $QF ($(du -h "$QD/$QF" | cut -f1)) in $(( $(date +%s) - t0 )) s"
   fi
   [ -x "$HOME/mantissa-spec" ] || g++ -O2 -std=c++17 -Iinclude src/core/model_spec_main.cpp src/core/model_spec.cpp -o "$HOME/mantissa-spec"
-  timeout 60 "$HOME/mantissa-spec" "$QD/$QF" 2>&1 | head -12 >> "$S"
+  timeout 60 "$HOME/mantissa-spec" "$QD/$QF" 2>&1 | head -14 >> "$S"
   "$PY" - "$QD/$QF" "$QD/prompt.txt" <<'PYEOF'
 import sys
 sys.path.insert(0, "tools")
@@ -697,19 +701,27 @@ g = GGUFFile(sys.argv[1])
 msgs = [{"role": "user", "content": "Write a Python function that checks whether a string is a palindrome, ignoring case and punctuation, and explain it briefly."}]
 env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
 env.globals["raise_exception"] = lambda m: (_ for _ in ()).throw(Exception(m))
-open(sys.argv[2], "w").write(env.from_string(g.metadata["tokenizer.chat_template"]).render(messages=msgs, add_generation_prompt=True))
+env.globals["strftime_now"] = lambda f: "2026-12-09"
+md = g.metadata
+bos = ""
+try:
+    bos = md["tokenizer.ggml.tokens"][int(md["tokenizer.ggml.bos_token_id"])] if md.get("tokenizer.ggml.add_bos_token") else ""
+except Exception:
+    pass
+open(sys.argv[2], "w").write(env.from_string(md["tokenizer.chat_template"]).render(messages=msgs, add_generation_prompt=True, bos_token=bos, enable_thinking=False))
 PYEOF
+  say "- prompt: \`$(head -c 200 "$QD/prompt.txt" | tr '\n' '|')\`"
   t0=$(date +%s)
   if [ ! -s "$QD/ref-$QF.logits" ]; then
-    "$G/llama_logits" -m "$QD/$QF" -f "$QD/prompt.txt" -n 32 -o "$QD/ref-tmp" -ngl 0 -t "$(nproc)" > "$OUT/qwen3-ref.log" 2>&1 &&
-      for x in tokens txt logits; do mv "$QD/ref-tmp.$x" "$QD/ref-$QF.$x"; done || say "- llama.cpp CPU reference FAILED"
+    "$G/llama_logits" -m "$QD/$QF" -f "$QD/prompt.txt" -n 32 -o "$QD/ref-tmp" -ngl 0 -t "$(nproc)" > "$OUT/moe-ref.log" 2>&1 &&
+      for x in tokens txt logits; do mv "$QD/ref-tmp.$x" "$QD/ref-$QF.$x"; done || { say "- llama.cpp CPU reference FAILED"; tail -5 "$OUT/moe-ref.log" >> "$S"; }
   fi
   say "- llama.cpp CPU reference ($(( $(date +%s) - t0 )) s): $(tail -1 "$QD/ref-$QF.txt" 2>/dev/null | cut -c1-200)"
   head -1 "$QD/ref-$QF.tokens" > "$QD/prompt.ids"
   mkdir -p "$QD/dump"
   timeout 1800 "$ENG" --model "$QD/$QF" --tokens "@$QD/ref-$QF.tokens" --dump "$QD/dump" --chunk 16 --max-context 1024 > "$QD/teacher.txt" 2>&1
   say "teacher-forced over llama.cpp's tokens: exit $?"
-  grep -E '^gemma4:|^prompt|rror|die' "$QD/teacher.txt" | tail -8 | cut -c1-300 >> "$S"
+  grep -E '^gemma4|^prompt|rror|die' "$QD/teacher.txt" | tail -8 | cut -c1-300 >> "$S"
   "$PY" tools/gemma4_compare.py llama "$QD/ref-$QF" "$QD/dump" 2>&1 | tail -4 >> "$S"
   say "compare: exit $?"
   rm -rf "$QD/dump"
@@ -724,12 +736,13 @@ ids = [int(t) for l in open(sys.argv[2]) if l.startswith("generated:") for t in 
 print("text: " + ST.Tokenizer.from_gguf(sys.argv[1]).decode(ids).replace("\n", " / ")[:600])
 PYEOF
   head -2 "$QD/ref-$QF.tokens" | tail -1 | cut -c1-300 | sed 's/^/llama.cpp generated: /' >> "$S"
-  for nc in 48 40; do
+  NL=$("$PY" -c "import sys; sys.path.insert(0,'tools'); from gguf_reader import GGUFFile; m=GGUFFile(sys.argv[1]).metadata; print(next(v for k,v in m.items() if k.endswith('.block_count')))" "$QD/$QF" 2>/dev/null)
+  for nc in "${NL:-48}" $(( ${NL:-48} * 4 / 5 )); do
     "$LB/llama-bench" -m "$QD/$QF" -ngl 99 -ncmoe $nc -t "$(nproc)" -p 512 -n 128 2>/dev/null | grep -E 'pp512|tg128' >> "$S" || say "llama-bench ncmoe $nc failed"
   done
   [ "$(df --output=avail -BG "$QD" | tail -1 | tr -dc 0-9)" -lt 25 ] && { rm -f "$QD/$QF" "$QD/$QF.ok"; say "- deleted $QF (disk)"; }
-  fi
   say '```'
+  done
 fi
 
 if want rmmodels; then
