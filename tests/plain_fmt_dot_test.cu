@@ -149,6 +149,15 @@ int main() {
         const bool ok = e32 < 1e-5 && e16 < 2e-3;
         if (!ok) ++fails;
         std::printf("%s %-5s dequant: FP32 rel err %.1e, FP16 %.1e\n", ok ? "ok  " : "FAIL", names[ti], e32, e16);
+        if (!ok) {   // where: the first values that differ (block, place in it, the GPU's, ggml's)
+            int shown = 0;
+            for (int i = 0; i < n && shown < 6; ++i)
+                if (std::fabs(got[i] - ref[i]) > 1e-5 * (std::fabs(ref[i]) + 1e-6)) {
+                    std::printf("FAIL   %s value %d (block %d, %d): gpu %.6g fp16 %.6g ggml %.6g\n", names[ti], i, i / 32,
+                                i % 32, got[i], h2f(goth[i]), ref[i]);
+                    ++shown;
+                }
+        }
         cudaFree(dw); cudaFree(dd); cudaFree(dh);
     }
     // BF16 weights (Fmt<30>) against a CPU sum over the unquantized x: the Q8_1 rounding's tolerance
