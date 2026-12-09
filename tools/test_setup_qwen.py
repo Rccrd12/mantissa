@@ -332,6 +332,110 @@ class Langfix(unittest.TestCase):
                 self.assertEqual((env.get("MANTISSA_LANGFIX"), env.get("MANTISSA_X")), (want, "1"))
 
 
+class AddonDownloads(unittest.TestCase):
+    """--yes takes the recommended answer for the few GB the model drafts with (Qwen's updated MTP layer, the DFlash 2
+    drafter): downloaded without a question; the model itself still waits for a yes or --download-model."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.patches = [patch.object(mantissa, n, lambda *a, **k: None) for n in ("say", "ok", "warn", "step")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def offer(self, yes: bool, addon: bool):
+        import hashlib
+        body = b"MTP" * 1000
+        m = {"about": "the MTP layer", "repo": "unsloth/x", "revision": "0" * 40, "folder": "MTP",
+             "files": {"mtp.gguf": len(body)}, "sha256": {"mtp.gguf": hashlib.sha256(body).hexdigest()},
+             "download_gb": len(body) / 1e9}
+        f = self.d / "mtp" / "mtp.gguf"
+        asked = []
+
+        def fetch(m, shards, missing, urls):
+            for s in missing:
+                s.write_bytes(body)
+
+        a = types.SimpleNamespace(yes=yes, download_model=False)
+        with patch.object(mantissa, "in_window", lambda: False), patch.object(mantissa, "rotational", lambda d: False), \
+                patch.object(mantissa, "fetch_files", fetch), patch.object(mantissa.shutil, "which", lambda n: "curl"), \
+                patch.object(mantissa, "ask", lambda q, c, default, yes: asked.append(q) or (default if yes else "n")):
+            got = mantissa.offer_download(a, "Qwen's updated MTP layer", f.parent, [f], m, addon=addon)
+        return got, f.exists(), asked
+
+    def test_yes_downloads_an_addon(self):
+        self.assertEqual(self.offer(yes=True, addon=True), (True, True, []))
+
+    def test_yes_alone_does_not_download_the_model(self):
+        got, there, asked = self.offer(yes=True, addon=False)
+        self.assertEqual((got, there, len(asked)), (False, False, 1))
+
+    def test_no_yes_asks_for_an_addon(self):
+        got, there, asked = self.offer(yes=False, addon=True)
+        self.assertEqual((got, there, len(asked)), (False, False, 1))
+
+    def test_drafters_are_addons(self):
+        src = (ROOT / "mantissa.py").read_text(encoding="utf-8")
+        for what in ('"the DFlash 2 drafter"', '"Qwen\'s updated MTP layer"'):
+            i = src.index(f"offer_download(a, {what}")
+            self.assertIn("addon=True", src[i:src.index(")", src.index("addon", i)) + 1])
+
+
+class SharedLinks(unittest.TestCase):
+    """A pack built again never writes through a hard link into another quant's pack."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def two_packs(self):
+        mine, other = self.d / "Q3" / "pack", self.d / "IQ4_XS" / "pack"
+        for p in (mine / "mtp", other / "mtp"):
+            p.mkdir(parents=True)
+        (other / "mtp" / "dense.bin").write_bytes(b"theirs")
+        (other / "extra.bin").write_bytes(b"theirs too")
+        try:
+            os.link(other / "mtp" / "dense.bin", mine / "mtp" / "dense.bin")
+            os.link(other / "extra.bin", mine / "extra.bin")
+        except OSError:
+            self.skipTest("no hard links here")
+        (mine / "index.tsv").write_text("mine")
+        return mine, other
+
+    def test_unshare_links(self):
+        mine, other = self.two_packs()
+        self.assertEqual(mantissa.unshare_links(mine), 2)
+        self.assertEqual(sorted(p.name for p in mine.rglob("*") if p.is_file()), ["index.tsv"])
+        self.assertEqual(((other / "mtp" / "dense.bin").read_bytes(), (other / "extra.bin").read_bytes()),
+                         (b"theirs", b"theirs too"))
+        self.assertEqual(mantissa.unshare_links(self.d / "none", mine / "index.tsv"), 0)
+
+    def test_build_mtp_leaves_the_other_pack(self):
+        mine, other = self.two_packs()
+
+        def run(cmd, env=None, check=True):
+            out = Path(cmd[cmd.index("--out") + 1])
+            with open(out / "dense.bin", "wb") as f:      # (written in place, as the tool does)
+                f.write(b"mine")
+            return types.SimpleNamespace(returncode=0)
+
+        with patch.object(mantissa, "run", run), patch.object(mantissa, "say", lambda *a, **k: None), \
+                patch.object(mantissa, "warn", lambda *a, **k: None), \
+                patch.object(mantissa.Q, "mtp_source", lambda *a, **k: {}, create=True):
+            try:
+                mantissa.build_mtp(mine, self.d / "x.gguf", self.d / "x.gguf", None, {})
+            except Exception:
+                pass                                       # (the record after it is not what this checks)
+        self.assertEqual(((mine / "mtp" / "dense.bin").read_bytes(), (other / "mtp" / "dense.bin").read_bytes()),
+                         (b"mine", b"theirs"))
+
+
 class NgramTable(unittest.TestCase):
     """The n-gram table: each quant's own IQ4_NL shard 2, or unsloth's Q8_0 copy with --ngram-table q8_0 (kept by a
     setup again)."""

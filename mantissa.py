@@ -1533,9 +1533,11 @@ def linked_downloads(m: dict, d: Path, missing: list) -> dict:
     return out
 
 
-def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None, extra_gb: float = 0) -> bool:
+def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None, extra_gb: float = 0,
+                   addon: bool = False) -> bool:
     """Shows what would be downloaded - the source, the size, the exact commands - and downloads only after a yes
-    (or --download-model).  False: nothing was downloaded.  In Mantissa's window the question says only what, how
+    (or --download-model; or --yes for an addon: a few GB the model already here drafts with, its yes the recommended
+    answer).  False: nothing was downloaded.  In Mantissa's window the question says only what, how
     much (extra_gb: what the setup downloads after it, counted in) and where - the rest goes to the log - and its yes
     is the yes of the setup's downloads after it too."""
     missing = [s for s in shards if file_incomplete(m, s)]
@@ -1602,7 +1604,7 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None, 
         fail(f"{m['repo']} is gated and no Hugging Face token was found",
              f"accept its terms at https://huggingface.co/{m['repo']}, then set HF_TOKEN (a read token from "
              f"https://huggingface.co/settings/tokens) or run `hf auth login`, and run {ME} again")
-    if not a.download_model and not (
+    if not a.download_model and not (addon and getattr(a, "yes", False)) and not (
             window_download(a, quant, remaining + extra_gb, d, free) if in_window() else
             ask(f"  Download about {remaining:.0f} GB now with these commands? (y/n)", ["y", "n"], "n", False) == "y"):
         say()
@@ -3765,6 +3767,7 @@ def build_mtp(pack: Path, src: Path, first: Path, layer: str | None, env: dict) 
     date) or `first`, the quant's shard 1 with its own - and its record (Q.MTP_SOURCE).  When the updated layer's file
     cannot be read as a drafter, it is built from shard 1 (said)."""
     mtp = pack / "mtp"
+    unshare_links(mtp)                                 # (another pack's drafter linked to this one stays as it is)
     (mtp / Q.MTP_SOURCE).unlink(missing_ok=True)       # (a build cut short leaves no record: built again next time)
     say("  The MTP drafter from " + ("Qwen's updated MTP layer" if src != first else "the model's NextN block") +
         " (its 256 experts requantized to 2 bits for the drafts; a few minutes) ...")
@@ -3784,6 +3787,22 @@ def build_mtp(pack: Path, src: Path, first: Path, layer: str | None, env: dict) 
     if refused:
         rec["refused"] = refused
     (mtp / Q.MTP_SOURCE).write_text(json.dumps(rec, indent=1), encoding="utf-8")
+
+
+def unshare_links(*paths: Path) -> int:
+    """Removes, before the setup writes them again, the files under `paths` (files, or folders walked) that are hard
+    links shared with another place (st_nlink above 1): written in place, the other copy - another quant's pack linked
+    to this one - would change with it.  The builders then write a file of this pack's own.  How many were removed."""
+    n = 0
+    for p in paths:
+        for f in ([p] if p.is_file() else sorted(p.rglob("*")) if p.is_dir() else []):
+            try:
+                if f.is_file() and not f.is_symlink() and f.stat().st_nlink > 1:
+                    f.unlink()
+                    n += 1
+            except OSError:
+                pass
+    return n
 
 
 def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None = None, quant: str = QWEN4,
@@ -3808,6 +3827,7 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
             build_mtp(pack, src, files[0], mtp_layer, env)
         if rec.get("tools") != tools:                  # (a 2.0.0 pack: its record now holds the pack's own)
             rec["tools"] = tools
+            unshare_links(pack / PACK_SOURCES)
             (pack / PACK_SOURCES).write_text(json.dumps(rec, indent=1), encoding="utf-8")
         ok("pack: ready" if in_window() else f"pack already built: {pack}")
         qwen4_draft_vocab(pack, files[0], env=env)
@@ -3817,6 +3837,7 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
     say("  The pack: the index of every tensor, the small float weights (about 1.5 GB) and the tokenizer; the experts")
     say("  and the n-gram table stay in the GGUF file.")
     say("  Building the pack (a few minutes) ...")
+    unshare_links(pack)                                # (a file linked with another quant's pack: not written through)
     # (--compat-bf16: the projections the engine reads as BF16 - the hyper-connections' mixes, the router - are
     #  quantized in this GGUF: they are dequantized and rounded to BF16, the experts and the n-gram table unchanged)
     run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(files[0]), "--out", str(pack),
@@ -4186,7 +4207,7 @@ def qwen_dflash2_model() -> dict | None:
 
 def qwen_dflash2_step(a, pc: dict, models: Path) -> Path | None:
     """The DFlash 2 drafter's folder (<models folder>/QWEN4_DFLASH2_DIR: config.json and model.safetensors, the same
-    for every quant), found on the PC as the model is (find_on_pc), else downloaded after a yes like the model; None (said why) when it is skipped, on a layer split (the
+    for every quant), found on the PC as the model is (find_on_pc), else downloaded after a yes (or --yes) like the model; None (said why) when it is skipped, on a layer split (the
     engine drafts with it on one GPU only) or not downloaded - the MTP drafter then drafts."""
     if getattr(a, "no_dflash2", False):
         ok("DFlash 2 drafter: skipped (--no-dflash2): the MTP drafter drafts")
@@ -4201,7 +4222,8 @@ def qwen_dflash2_step(a, pc: dict, models: Path) -> Path | None:
     dd = models / QWEN4_DFLASH2_DIR
     files = [dd / n for n in m["files"]]
     find_on_pc(a, [(f, m) for f in files])            # (another Mantissa's folder, Hugging Face's cache: used where it is)
-    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the DFlash 2 drafter", dd, files, m):
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "the DFlash 2 drafter", dd, files, m,
+                                                                      addon=True):
         warn(f"the DFlash 2 drafter was not downloaded: the MTP drafter drafts ({ME} --setup asks again)")
         return None
     for f in files:                                    # (offer_download checked the ones it fetched; these too)
@@ -4226,7 +4248,7 @@ def qwen_mtp_model() -> dict | None:
 
 def qwen_mtp_step(a, models: Path) -> tuple:
     """Qwen's updated MTP layer (<models folder>/QWEN4_MTP_DIR/mtp-Qwen4-35B-A3B-Q8_0.gguf, the same for every quant),
-    found on the PC as the model is (find_on_pc), else downloaded after a yes like the model: (the file, the layer's
+    found on the PC as the model is (find_on_pc), else downloaded after a yes (or --yes) like the model: (the file, the layer's
     date), or (None, None) - said why - when it is skipped (--mtp-from-model) or not downloaded: the MTP drafter is then
     built from the MTP layer in the quant's own shard 1, the one before Qwen's update."""
     if getattr(a, "mtp_from_model", False):
@@ -4239,7 +4261,8 @@ def qwen_mtp_step(a, models: Path) -> tuple:
     dd = models / QWEN4_MTP_DIR
     files = [dd / n for n in m["files"]]
     find_on_pc(a, [(f, m) for f in files])            # (another Mantissa's folder, Hugging Face's cache: used where it is)
-    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "Qwen's updated MTP layer", dd, files, m):
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, "Qwen's updated MTP layer", dd, files, m,
+                                                                      addon=True):
         warn("Qwen's updated MTP layer was not downloaded: the MTP drafter is built from the model's own, the one "
              f"before ({ME} --setup asks again)")
         return None, None
@@ -4653,7 +4676,8 @@ def main() -> int:
                     help="Qwen4-35B-A3B: download and pack another quant, but leave the Qwen4 config as it is (the "
                          "Models page's download: its Switch points the config at the quant)")
     ap.add_argument("--yes", action="store_true",
-                    help="take the recommended answers (the model download still needs --download-model)")
+                    help="take the recommended answers: the drafters' few GB are downloaded, the model itself "
+                         "still needs --download-model")
     ap.add_argument("--plain", action="store_true",
                     help="the setup in plain text, the answers typed (not on the setup's own screen)")
     ap.add_argument("--import-model", metavar="PATH", nargs="+",

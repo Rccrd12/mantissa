@@ -163,6 +163,14 @@ not on unless asked for.
 **Tool calls: a `</parameter>` inside a value no longer cuts it.** Writing an XML file, or code that writes the tag,
 through a tool call lost everything after it (the same bug as Qwen's own parser, Qwen/Qwen4-35B-A3B #72).
 
+**`--setup --yes` downloads Qwen's updated MTP layer and the DFlash 2 drafter.** Before, `--yes` took every other
+recommended answer but left these few GB out, as the model's own download (which still needs `--download-model`): the
+MTP drafter was then built from the layer of before.
+
+**A pack built again no longer changes another quant's pack that shares its files.** Where two packs held the same
+file as a hard link, the setup wrote the new one through the link into both; such a file is now removed first and
+written again for this pack alone.
+
 **The n-gram table in Q8_0, as an option.** `--setup --ngram-table q8_0` downloads unsloth's Q8_0 copy of the 20B
 n-gram table (21.8 GB on disk, much closer to the original than each quant's IQ4_NL one) and uses it. On the 8 GB
 laptop it decoded as fast and agreed with llama.cpp as closely as the IQ4_NL one, so that one stays the default.
