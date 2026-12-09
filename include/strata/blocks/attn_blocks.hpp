@@ -29,7 +29,8 @@ namespace strata::blocks {
 
 using Stream = CUstream_st*;
 
-/// A linear layer's weight on the GPU: n_out rows of n_in values (GGUF's layout), F32 (0), F16 (1) or quantized.
+/// A linear layer's weight on the GPU: n_out rows of n_in values (GGUF's layout), F32 (0), F16 (1), BF16 (30) or
+/// quantized.
 struct Linear {
     const void* w = nullptr;
     int type = 0;

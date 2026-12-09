@@ -19,6 +19,7 @@
 #include "gemma4_cpu.hpp"
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/blocks/attn_blocks.hpp"
 #include "strata/core/model_spec.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -381,7 +382,7 @@ public:
                 die(path + ": the first part of " + std::to_string(count) + " (a name ending -00001-of-" + std::to_string(count) +
                     ".gguf) opens the model");
             for (int i = 2; i <= count; ++i) {
-                char num[8];
+                char num[16];
                 std::snprintf(num, sizeof num, "%05d", i);
                 parts_.push_back(std::make_unique<strata::GgufFile>(m[1].str() + num + m[3].str() + m[4].str() + m[5].str()));
             }
@@ -488,6 +489,11 @@ struct Engine {
     cudaStream_t s = nullptr;
     int max_ctx = 4096;
     size_t vram_weights = 0;
+    // --attn-blocks 1: the attention through the shared GQA block (src/blocks/attn_blocks.cu, the ModelSpec's layer)
+    // instead of this engine's own kernels - the same cache, the same numbers to rounding: the A/B that checks the
+    // block on a real model
+    bool attn_blocks = false;
+    void* blk_scratch = nullptr;
 
     // activations
     // a pass of up to `chunk` tokens goes through the model layer by layer: activations [chunk][width]
@@ -786,6 +792,13 @@ struct Engine {
         act_bytes += (size_t) (chunk + 1) * c.n_expert * 4;
         CK(cudaMalloc(&logits, (size_t) logit_rows * c.n_vocab * 4));
         CK(cudaMalloc(&q8, k::native_q8_1_bytes(((wide + 255) / 256) * 256, 8)));
+        if (attn_blocks) {
+            size_t sb = 0;
+            for (int li = 0; li < c.n_layers; ++li)
+                sb = std::max(sb, strata::blocks::gqa_scratch_bytes(spec.layers[li].attn, c.n_embd, chunk));
+            CK(cudaMalloc(&blk_scratch, sb));
+            act_bytes += sb;
+        }
         CK(cudaMalloc(&d_rows, (size_t) chunk * c.n_used * 4));
         CK(cudaMalloc(&d_wts, (size_t) chunk * c.n_used * 4));
         CK(cudaHostAlloc(&h_logits, (size_t) logit_rows * c.n_vocab * 4, 0));
@@ -1066,24 +1079,37 @@ struct Engine {
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
             if (li == 0) mark(4);
             // attention
-            rms(h, l.attn_norm, x, E, T);
-            mv(l.q, x, q, T);
-            mv(l.k, x, kk, T);
-            if (l.has_v) mv(l.v, x, vv, T);
-            else CK(cudaMemcpyAsync(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice, s));
-            rms(q, l.q_norm, q, D, T * Hq);
-            rms(kk, l.k_norm, kk, D, T * Hk);
-            rms(vv, nullptr, vv, D, T * Hk);
-            const int n_rot = l.swa ? c.rot_swa : c.rot_full;
-            const double base = l.swa ? c.base_swa : c.base_full;
-            const float* fac = l.swa ? nullptr : rope_freqs;
-            k_rope<<<dim3(Hq, T), 128, 0, s>>>(q, Hq, D, n_rot, pos0, base, fac);
-            k_rope<<<dim3(Hk, T), 128, 0, s>>>(kk, Hk, D, n_rot, pos0, base, fac);
-            k_store<<<dim3(nblk(Hk * D), T), TB, 0, s>>>(kk, l.Kc, Hk * D, pos0, l.slots);
-            k_store<<<dim3(nblk(Hk * D), T), TB, 0, s>>>(vv, l.Vc, Hk * D, pos0, l.slots);
-            k_attn<<<dim3(Hq, T), TB, (size_t) (TB / 32) * D * 4, s>>>(q, l.Kc, l.Vc, att, Hq, Hk, D, Hq / Hk, pos0,
-                                                                       l.swa ? c.window : 0, l.slots);
-            mv(l.o, att, o, T);
+            if (attn_blocks) {
+                namespace sb = strata::blocks;
+                auto lin = [](const DW& w) { return sb::Linear{w.p, w.type, w.n_in, w.n_out}; };
+                sb::GqaWeights bw;
+                bw.q = lin(l.q); bw.k = lin(l.k); bw.o = lin(l.o);
+                if (l.has_v) bw.v = lin(l.v);
+                bw.attn_norm = l.attn_norm; bw.q_norm = l.q_norm; bw.k_norm = l.k_norm;
+                bw.rope_freqs = l.swa ? nullptr : rope_freqs;
+                sb::GqaCache bc{l.Kc, l.Vc, l.slots};
+                if (!sb::gqa_forward(spec.layers[li].attn, E, c.eps, 0.0f, bw, bc, h, o, T, pos0, blk_scratch, s))
+                    die("layer " + std::to_string(li) + ": the GQA block refused it");
+            } else {
+                rms(h, l.attn_norm, x, E, T);
+                mv(l.q, x, q, T);
+                mv(l.k, x, kk, T);
+                if (l.has_v) mv(l.v, x, vv, T);
+                else CK(cudaMemcpyAsync(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice, s));
+                rms(q, l.q_norm, q, D, T * Hq);
+                rms(kk, l.k_norm, kk, D, T * Hk);
+                rms(vv, nullptr, vv, D, T * Hk);
+                const int n_rot = l.swa ? c.rot_swa : c.rot_full;
+                const double base = l.swa ? c.base_swa : c.base_full;
+                const float* fac = l.swa ? nullptr : rope_freqs;
+                k_rope<<<dim3(Hq, T), 128, 0, s>>>(q, Hq, D, n_rot, pos0, base, fac);
+                k_rope<<<dim3(Hk, T), 128, 0, s>>>(kk, Hk, D, n_rot, pos0, base, fac);
+                k_store<<<dim3(nblk(Hk * D), T), TB, 0, s>>>(kk, l.Kc, Hk * D, pos0, l.slots);
+                k_store<<<dim3(nblk(Hk * D), T), TB, 0, s>>>(vv, l.Vc, Hk * D, pos0, l.slots);
+                k_attn<<<dim3(Hq, T), TB, (size_t) (TB / 32) * D * 4, s>>>(q, l.Kc, l.Vc, att, Hq, Hk, D, Hq / Hk, pos0,
+                                                                           l.swa ? c.window : 0, l.slots);
+                mv(l.o, att, o, T);
+            }
             k_add_rms<<<T, TB, 0, s>>>(h, o, l.post_attn, a, E, c.eps, nullptr);
             mark(0);
             // the dense MLP
@@ -1469,7 +1495,7 @@ static std::vector<int> parse_ids(const std::string& s0) {
 int main(int argc, char** argv) {
     std::string model, tokens, dump, trace;
     int gen = 0, max_ctx = 4096, chunk = 256, cpu_threads = -1, cpu_max_t = 4, admit_n = 2;
-    bool overlap = true;
+    bool overlap = true, attn_blocks = false;
     std::string policy = "lfu";
     double lfu_decay = 0.98;
     int prefetch_n = 0;
@@ -1500,6 +1526,7 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-max-tokens") cpu_max_t = std::max(1, std::atoi(next().c_str()));
         else if (a == "--admit") admit_n = std::max(0, std::atoi(next().c_str()));
         else if (a == "--overlap") overlap = std::atoi(next().c_str()) != 0;
+        else if (a == "--attn-blocks") attn_blocks = std::atoi(next().c_str()) != 0;
         else if (a == "--prefetch") prefetch_n = std::max(0, std::min(32, std::atoi(next().c_str())));
         else if (a == "--lfu-decay") lfu_decay = std::min(0.9999, std::max(0.5, std::atof(next().c_str())));
         else if (a == "--policy") { policy = next(); if (policy != "lru" && policy != "lfu") die("--policy lru|lfu"); }
@@ -1513,7 +1540,8 @@ int main(int argc, char** argv) {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
                       "                [--cache-gb G] [--max-context N] [--chunk 256] [--eos a,b] [--profile]\n"
                       "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]\n"
-                      "                [--mtp ASSISTANT.gguf [--mtp-k 3] [--mtp-min-p P]]");
+                      "                [--mtp ASSISTANT.gguf [--mtp-k 3] [--mtp-min-p P]]\n"
+                      "                [--attn-blocks 1 (the attention through the shared GQA block, src/blocks)]");
             return 0;
         } else die("unknown option " + a);
     }
@@ -1527,6 +1555,7 @@ int main(int argc, char** argv) {
     e.cpu_max_t = mtp.empty() ? cpu_max_t : std::max(cpu_max_t, mtp_k + 1);
     e.admit_per_layer = admit_n;
     e.overlap = overlap;
+    e.attn_blocks = attn_blocks;
     e.prefetch = prefetch_n;
     e.lfu = policy == "lfu";
     e.lfu_decay = lfu_decay;

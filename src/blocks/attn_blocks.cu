@@ -7,6 +7,7 @@
 #include "strata/blocks/attn_blocks.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -28,7 +29,9 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 __device__ __forceinline__ float load_w(const void* w, int type, size_t i) {
-    return type == 1 ? __half2float(((const __half*) w)[i]) : ((const float*) w)[i];
+    return type == 1    ? __half2float(((const __half*) w)[i])
+           : type == 30 ? __bfloat162float(((const __nv_bfloat16*) w)[i])
+                        : ((const float*) w)[i];
 }
 
 // y = x * rsqrt(mean(x^2) + eps) * w (w nullptr: 1), a row a block; in place allowed
@@ -213,7 +216,7 @@ void attn_launch(const float* q, size_t q_stride, int H, int Hk, int dk, const _
 
 bool linear(const Linear& l, const float* x, float* y, int T, void* q8, Stream s) {
     if (!l.w || l.n_in <= 0 || l.n_out <= 0) return fail("a linear layer without weights");
-    if (l.type == 0 || l.type == 1) {
+    if (l.type == 0 || l.type == 1 || l.type == 30) {
         k_linear<<<dim3((l.n_out + 7) / 8, T), 256, 0, s>>>(l.w, l.type, x, y, l.n_in, l.n_out);
         return launched("linear");
     }

@@ -107,7 +107,8 @@ if nvcc $NF --use_fast_math -c src/kernels/cuda/native_mmvq.cu -o "$B/mmvq.o" > 
    nvcc $NF -c src/kernels/cuda/pdl.cu -o "$B/pdl.o" >> "$OUT/engine-build.log" 2>&1 &&
    g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude -c src/gemma4/gemma4_cpu.cpp -o "$B/g4cpu.o" >> "$OUT/engine-build.log" 2>&1 &&
    g++ -O3 -std=c++17 -Iinclude -c src/core/model_spec.cpp -o "$B/spec.o" >> "$OUT/engine-build.log" 2>&1 &&
-   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/spec.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
+   nvcc $NF --use_fast_math -c src/blocks/attn_blocks.cu -o "$B/blocks.o" >> "$OUT/engine-build.log" 2>&1 &&
+   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/spec.o" "$B/blocks.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
   say "- mantissa-gemma4 built"
   want kernels && g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude tests/gemma4_cpu_test.cpp src/gemma4/gemma4_cpu.cpp -o "$B/g4cputest" -lpthread &&
     say "- the CPU lane's kernels: $("$B/g4cputest" | tail -1)"
@@ -258,6 +259,34 @@ if [ -n "$ENG" ]; then
   timeout 1800 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 > "$R/gen.txt" 2>&1
   say "generation: exit $?"
   grep -E '^prompt|^generated' "$R/gen.txt" | cut -c1-400 >> "$S"
+  fi
+  # the attention through the shared GQA block (src/blocks, --attn-blocks 1) against the engine's own: the tiny model
+  # against ref/gemma4.py (passes of 64, 4 - the ring wraps - and 1), the real one teacher-forced against llama.cpp's
+  # logits, and 128 generated tokens beside the engine's own
+  if want blocksab; then
+  say "attention blocks (--attn-blocks 1):"
+  for ch in 64 4 1; do
+    mkdir -p "$T/bdump$ch"
+    [ -f "$T/tiny.gguf" ] || "$PY" tests/gemma4_tiny.py "$T/tiny.gguf"
+    "$ENG" --model "$T/tiny.gguf" --tokens "1 5 9 14 20 33 40 41 7 3 60 12" --gen 6 --chunk $ch --dump "$T/bdump$ch" --attn-blocks 1 > "$T/brun$ch.txt" 2>&1
+    tail -2 "$T/brun$ch.txt" >> "$S"
+    "$PY" tools/gemma4_compare.py ref "$T/tiny.gguf" "$T/bdump$ch" 2>&1 | tail -9 >> "$S"
+    say "tiny with the blocks, passes of $ch: exit $?"
+  done
+  mkdir -p "$R/bdump"
+  timeout 1800 "$ENG" --model "$G/$F" --tokens "@$G/ref-cpu.tokens" --dump "$R/bdump" --chunk 16 --max-context 1024 --attn-blocks 1 > "$R/bteacher.txt" 2>&1
+  say "real with the blocks, teacher-forced over llama.cpp's tokens: exit $?"
+  grep -E '^gemma4:|^prompt' "$R/bteacher.txt" | tail -6 >> "$S"
+  "$PY" tools/gemma4_compare.py llama "$G/ref-cpu" "$R/bdump" 2>&1 | tail -4 >> "$S"
+  rm -rf "$R/bdump"
+  for v in 0 1; do
+    timeout 1800 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 --attn-blocks $v > "$R/bgen$v.txt" 2>&1
+    say "generation, --attn-blocks $v: exit $? $(grep -o '[0-9.]* tok/s); expert' "$R/bgen$v.txt" | head -1)"
+  done
+  g0=$(grep -E '^generated' "$R/bgen0.txt"); g1=$(grep -E '^generated' "$R/bgen1.txt")
+  if [ -n "$g0" ] && [ "$g0" = "$g1" ]; then say "the same 128 tokens"; else
+    say "tokens differ:"; echo "$g0" | cut -c1-400 >> "$S"; echo "$g1" | cut -c1-400 >> "$S"
+  fi
   fi
   want profile && timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 48 --max-context 1024 --profile > "$R/profile.txt" 2>&1
   want profile && grep -E '^prompt|^profile|host to GPU|CPU lane' "$R/profile.txt" >> "$S"
