@@ -31,6 +31,7 @@ import gguf_inspect as GI  # noqa: E402
 
 API = "https://huggingface.co/api/models"
 UA = "mantissa-hf-quant"
+TIMEOUT = 30          # seconds a Hugging Face request may take (the setup's window waits on these)
 GIB = 1024 ** 3
 # a quant's name at the end of a file's stem: unsloth's UD- dynamic quants, llama.cpp's types, the float ones
 QUANT_RE = re.compile(r"(?:^|[-_.])((?:UD-)?(?:I?Q\d[A-Z0-9_]*|BF16|F16|F32|MXFP4[A-Z0-9_]*|NVFP4[A-Z0-9_]*))$",
@@ -41,7 +42,7 @@ SHARD_RE = GI.SHARD_RE
 def get_json(url: str, opener=None):
     """(the parsed body, the next page's URL from a Link header or None)."""
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
-    with (opener or urllib.request.urlopen)(req) as r:
+    with (opener(req) if opener else urllib.request.urlopen(req, timeout=TIMEOUT)) as r:
         body = json.loads(r.read().decode("utf-8"))
         link = (getattr(r, "headers", None) or {}).get("Link") or ""
     m = re.search(r'<([^>]+)>;\s*rel="next"', link)
@@ -102,7 +103,8 @@ def check(repo: str, sha: str, first: str, opener=None) -> dict:
     """The first shard's header (and the other shards', for their tensors) read in ranges: whether an engine runs
     it.  {"ok", "problems", "architecture", "name", "engine", "experts_gib", "types", "types_without_gpu_kernel",
     "unknown_types", "fetched_bytes"}."""
-    f0, files, fetched = GI.open_model(f"hf:{repo}/{first}", sha, opener=opener)
+    f0, files, fetched = GI.open_model(f"hf:{repo}/{first}", sha,
+                                       opener=opener or (lambda req: urllib.request.urlopen(req, timeout=TIMEOUT)))
     rep = GI.inspect(f0, files)
     problems = []
     if not rep["engine"]:
