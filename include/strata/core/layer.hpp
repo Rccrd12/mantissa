@@ -213,6 +213,13 @@ struct QsaState {
     bool kv_q4 = false;
     uint8_t* k_q4 = nullptr;
     uint8_t* v_q4 = nullptr;
+    /// `--kv nvfp4` (kv_nvfp4.hpp): a q4 state (kv_q4 set, the same pools, streaming and ring) whose 144 B rows
+    /// are NVFP4 - E2M1 codes with an E4M3 scale every 16 values, the format Qwen4 was trained for.
+    bool kv_nvfp4 = false;
+    /// K and V are stored after kv_q4.hpp's Hadamard rotation (so q is rotated before the attention and the
+    /// output back after it): q4_0 always, NVFP4 only with MANTISSA_KV_NVFP4_ROTATE=1. (K8V4 rotates V only:
+    /// kv_hybrid.)
+    bool kv_rotate = false;
     /// Hybrid K8V4: K in INT8 (unrotated - the scores stay exact), V in rotated Q4_0 (kv_q4.hpp): 816 B per cell.
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
@@ -285,6 +292,10 @@ bool qsa_kv_int8();
 /// PR #21: store K/V as Q4_0 after a Hadamard rotation (`--kv q4_0`): 576 B per cell, vs 1,056 in INT8.
 void qsa_set_kv_q4(bool enabled);
 bool qsa_kv_q4();
+/// `--kv nvfp4` (kv_nvfp4.hpp): with qsa_set_kv_q4(true), the q4 pools hold NVFP4 rows instead of q4_0 blocks
+/// (the same 576 B per cell for Qwen4's two KV heads).
+void qsa_set_kv_nvfp4(bool enabled);
+bool qsa_kv_nvfp4();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell. Not with --kv-resident.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();

@@ -56,6 +56,12 @@ public:
               std::string& err);
     bool on() const { return loaded_; }
     const Dflash2Config& config() const { return c_; }
+    /// The head's rows for the draft vocabulary's listed tokens (its first base_rows() rows: never rewritten - the
+    /// context rows follow them) and their ids, on the device; null without a draft vocabulary.  --draft-switch: the
+    /// MTP drafter scores the same list with the same head, and reads these instead of a copy (MtpDrafter::share_head).
+    const uint8_t* base_head() const { return dhead_; }
+    const int32_t* base_ids() const { return dvocab_; }
+    int64_t base_rows() const { return n_base_; }
     int drafts() const { return c_.block - 1; }
 
     /// The taps: [kTapRows][targets][n_embd] fp32 on the device; row r's tap of target slot k at taps() + r * tap_ld()

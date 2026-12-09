@@ -10,7 +10,7 @@
 //                                           acc = p . V  ->  partials
 //     grid (n_head):                        merge the chunks with the usual log-sum-exp rescale
 //
-// FP16 pools or INT8 pools (codes + fp16 scale per 64 values, `kv_q8.hpp`).  The grid is sized by the capacity;
+// FP16 pools, INT8 pools (codes + fp16 scale per 64 values, `kv_q8.hpp`), q4_0 or NVFP4 (`kv_q4.hpp`, `kv_nvfp4.hpp`).  The grid is sized by the capacity;
 // the real count comes from `step[kStepWidth]` as for every other capturable QSA kernel.
 #pragma once
 
@@ -29,6 +29,9 @@ struct QsaAttnPools {
     const uint16_t* v_scale = nullptr;
     const uint8_t* k_q4 = nullptr;      ///< q4_0 block_q4_0 [page][kv_head][page_size][head_dim / 32 * 18]
     const uint8_t* v_q4 = nullptr;
+    /// The q4 pools hold NVFP4 rows (kv_nvfp4.hpp: 128 B of E2M1 codes + 16 E4M3 scales, unrotated) instead of
+    /// q4_0 blocks - the same 144 B per cell and head
+    bool q4_nvfp4 = false;
     const int32_t* page_table = nullptr;
 };
 

@@ -67,6 +67,10 @@ public:
     /// KV streaming: refill the ring of the drafter's window from its host copy for a sequence that continues at
     /// `upto` (a conversation-cache resume). No-op unless the drafter's K/V is a ring.
     void kv_restore(int64_t upto);
+    /// Before bind(): the draft head's rows and ids another drafter already holds for the same list (DFlash 2's
+    /// base_head(), --draft-switch).  bind() reads them in place of its own copy when the list in rt/draft_vocab.bin
+    /// has `n` tokens; they must outlive this drafter.
+    void share_head(const uint8_t* rows, const int32_t* ids, int64_t n) { sh_head_ = rows; sh_ids_ = ids; sh_n_ = n; }
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err);
 
@@ -161,6 +165,10 @@ private:
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
+    bool dhead_owned_ = true;    // false: share_head()'s rows, not freed here
+    const uint8_t* sh_head_ = nullptr;
+    const int32_t* sh_ids_ = nullptr;
+    int64_t sh_n_ = 0;
     std::string rt_dir_;
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
     int64_t prompt_len_ = 0;
