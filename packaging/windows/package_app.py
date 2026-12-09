@@ -117,6 +117,8 @@ def main() -> int:
     ap.add_argument("--engine", required=True, help="the built mantissa.exe (STRATA_PORTABLE=ON)")
     ap.add_argument("--ik2", help="the built mantissa-ik2.exe (STRATA_PORTABLE=ON): Inkling 2 Mini's engine (without "
                                   "it the setup offers Qwen4-35B-A3B alone)")
+    ap.add_argument("--gemma4", help="the built mantissa-gemma4.exe (STRATA_PORTABLE=ON): Gemma 4 26B-A4B's engine "
+                                     "(without it the setup does not offer Gemma 4)")
     ap.add_argument("--vision", help="the built mantissa-vision.exe (without it the model reads text only)")
     ap.add_argument("--cuda", required=True, help="the CUDA toolkit it was built with (its DLLs are taken from it)")
     ap.add_argument("--llama", required=True, help="the llama.cpp checkout at the pinned commit (its gguf-py)")
@@ -149,6 +151,8 @@ def main() -> int:
     shutil.copy2(a.engine, build / "mantissa.exe")
     if a.ik2:
         shutil.copy2(a.ik2, build / "mantissa-ik2.exe")
+    if a.gemma4:
+        shutil.copy2(a.gemma4, build / "mantissa-gemma4.exe")
     for pat in CUDA_DLLS:
         hits = sorted(p for p in cuda.rglob(pat) if p.is_file())
         if not hits:
@@ -158,7 +162,7 @@ def main() -> int:
         print(f"build: {hits[0].name} ({hits[0].stat().st_size / 2**20:.0f} MiB)", flush=True)
         shutil.copy2(hits[0], build / hits[0].name)
     stamp = {"prebuilt": a.version, "commit": commit, "archs": archs, "ptx": a.ptx, "cuda": cuda_ver,
-             "driver_min": DRIVER_MIN, "targets": ["mantissa"] + (["mantissa-ik2"] if a.ik2 else []), "date": time.strftime("%Y-%m-%d %H:%M")}
+             "driver_min": DRIVER_MIN, "targets": ["mantissa"] + (["mantissa-ik2"] if a.ik2 else []) + (["mantissa-gemma4"] if a.gemma4 else []), "date": time.strftime("%Y-%m-%d %H:%M")}
     (build / "MANTISSA-BUILD.json").write_text(json.dumps(stamp, indent=1), encoding="utf-8")
     if a.vision:
         vbin = dist / "build-vision" / "bin"
