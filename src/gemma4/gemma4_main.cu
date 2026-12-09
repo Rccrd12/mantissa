@@ -345,6 +345,24 @@ __global__ void k_mv_plain(const T* __restrict__ w, const float* __restrict__ x,
     if (lane == 0) y[row] = s;
 }
 
+// out[0] = max |a - b|, out[1] = max |b|, out[2] += NaNs in a (MANTISSA_G4_CHECK; out zeroed first)
+__global__ void k_cmp(const float* __restrict__ a, const float* __restrict__ b, size_t n, float* out) {
+    float d = 0.0f, m = 0.0f, nan = 0.0f;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+        const float x = a[i], y = b[i];
+        if (x != x) { nan += 1.0f; continue; }
+        d = fmaxf(d, fabsf(x - y));
+        m = fmaxf(m, fabsf(y));
+    }
+    atomicMax((int*) &out[0], __float_as_int(d));   // (non-negative floats order as their bits)
+    atomicMax((int*) &out[1], __float_as_int(m));
+    if (nan > 0.0f) atomicAdd(&out[2], nan);
+}
+// y = x rounded to FP16 and back (the attention check's queries, as k_attn_tc reads them)
+__global__ void k_round_f16(const float* __restrict__ x, float* __restrict__ y, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __half2float(__float2half(x[i]));
+}
 // MMQ's bounds for a product over r rows at b + 2r: {0, r}
 __global__ void k_bounds(int32_t* b, int n) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
@@ -805,6 +823,7 @@ struct Engine {
     // cuBLAS - rather than native_mmvq 8 columns at a time, which reads the weight again for every 8 tokens.
     // MANTISSA_G4_MMQ=0: native_mmvq for every pass, as before.
     bool use_mmq = false, use_blas = false;
+    bool mm_experts = true;         // MANTISSA_G4_MMQ_EXPERTS=0: the experts' products on native_mmvq (a debugging aid)
     int mm_min = 16;
     cublasHandle_t blas = nullptr;
     void* mm_half = nullptr;        // a pass's columns in FP16 / BF16 (cuBLAS)
@@ -829,6 +848,7 @@ struct Engine {
             return;
         }
         if (const char* m = std::getenv("MANTISSA_G4_MM_MIN")) mm_min = std::max(2, std::atoi(m));
+        if (const char* m = std::getenv("MANTISSA_G4_MMQ_EXPERTS")) mm_experts = std::atoi(m) != 0;
         const size_t wide_p = (size_t) (wide + 511) / 512 * 512;
 #if defined(G4_MMQ)
         namespace mq = strata::prefill::mmq;
@@ -935,9 +955,57 @@ struct Engine {
     void mv_raw(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols = 1) {
         if (ncols >= mm_min) {
             const bool plain = type == 0 || type == 1 || type == 30;
-            if (plain ? mm_plain(p, type, n_in, n_out, xin, yout, ncols) : mm_q(p, type, n_in, n_out, xin, yout, ncols))
+            if (plain ? mm_plain(p, type, n_in, n_out, xin, yout, ncols) : mm_q(p, type, n_in, n_out, xin, yout, ncols)) {
+                if (check_on()) check_mm(p, type, n_in, n_out, xin, yout, ncols);
                 return;
+            }
         }
+        mv_vec(p, type, n_in, n_out, xin, yout, ncols);
+    }
+
+    // MANTISSA_G4_CHECK=1 (a debugging aid, slow): every product and attention of a pass of mm_min tokens or more done
+    // again the old way and compared; the ones that differ by more than 2% of their largest value, or hold a NaN, are
+    // printed (the first 40), and a count at the end.
+    int chk = -1;
+    float* chk_buf = nullptr;
+    size_t chk_cap = 0;
+    float* chk_dev = nullptr;   // max |a - b|, max |b|, NaNs in a
+    long chk_n = 0, chk_bad = 0;
+    const char* chk_what = "";
+    int chk_layer = -1;
+    bool check_on() {
+        if (chk < 0) {
+            const char* env = std::getenv("MANTISSA_G4_CHECK");
+            chk = env && std::atoi(env) != 0;
+            if (chk) {
+                chk_cap = (size_t) 64 << 20;   // floats
+                CK(cudaMalloc(&chk_buf, chk_cap * 4));
+                CK(cudaMalloc(&chk_dev, 16));
+            }
+        }
+        return chk == 1;
+    }
+    void check_cmp(const float* got, const float* ref, size_t n, const char* kind, int a0, int a1, int a2, int a3) {
+        CK(cudaMemsetAsync(chk_dev, 0, 16, s));
+        k_cmp<<<(unsigned) std::min<size_t>((n + TB - 1) / TB, 4096), TB, 0, s>>>(got, ref, n, chk_dev);
+        float h3[3];
+        CK(cudaMemcpyAsync(h3, chk_dev, 12, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        ++chk_n;
+        const bool bad = h3[2] > 0 || h3[0] > 0.02f * h3[1];
+        if (bad && chk_bad++ < 40)
+            std::fprintf(stderr, "gemma4: check layer %d %s %s (%d %d %d %d): max |diff| %.4g of max %.4g, NaN %.0f\n",
+                         chk_layer, kind, chk_what, a0, a1, a2, a3, h3[0], h3[1], h3[2]);
+    }
+    void check_mm(const void* p, int type, int n_in, int n_out, const float* xin, const float* y, int ncols) {
+        const size_t n = (size_t) ncols * n_out;
+        if (n > chk_cap) return;
+        mv_vec(p, type, n_in, n_out, xin, chk_buf, ncols);
+        check_cmp(y, chk_buf, n, "product", type, n_in, n_out, ncols);
+    }
+
+    // Y = W X the decode's way: native_mmvq 8 columns at a time (F32 / F16 / BF16: a column at a time)
+    void mv_vec(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols) {
         for (int c0 = 0; c0 < ncols; c0 += 8) {
             const int nc = std::min(8, ncols - c0);
             const float* xc = xin + (size_t) c0 * n_in;
@@ -1719,6 +1787,8 @@ struct Engine {
             Layer& l = L[li];
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
             if (li == 0) mark(4);
+            chk_layer = li;
+            chk_what = "attention";
             // attention
             if (l.mla) {
                 strata::blocks::MlaCache& mc = l.mc;
@@ -1758,7 +1828,18 @@ struct Engine {
                     float* at = att + (size_t) t0 * Hq * D;
                     k_store<<<dim3(nblk(Hk * D), n), TB, 0, s>>>(kk + (size_t) t0 * Hk * D, l.Kc, Hk * D, pos0 + t0, l.slots);
                     k_store<<<dim3(nblk(Hk * D), n), TB, 0, s>>>(vv + (size_t) t0 * Hk * D, l.Vc, Hk * D, pos0 + t0, l.slots);
-                    if (!(span_lo < 0 && attn_tc(qt, l, at, n, pos0 + t0)))
+                    const bool tc = span_lo < 0 && attn_tc(qt, l, at, n, pos0 + t0);
+                    if (tc && check_on() && (size_t) n * Hq * D * 2 <= chk_cap) {
+                        // the old kernel on the same FP16-rounded queries: any difference past rounding is a bug
+                        float* qr = chk_buf + (size_t) n * Hq * D;
+                        const size_t nq = (size_t) n * Hq * D;
+                        k_round_f16<<<(unsigned) ((nq + TB - 1) / TB), TB, 0, s>>>(qt, qr, nq);
+                        k_attn<<<dim3(Hq, n), TB, (size_t) (TB / 32) * D * 4, s>>>(qr, l.Kc, l.Vc, chk_buf, Hq, Hk, D,
+                                                                                   Hq / Hk, pos0 + t0,
+                                                                                   l.swa ? c.window : 0, l.slots);
+                        check_cmp(at, chk_buf, nq, "attention", li, n, pos0 + t0, D);
+                    }
+                    if (!tc)
                         k_attn<<<dim3(Hq, n), TB, (size_t) (TB / 32) * D * 4, s>>>(qt, l.Kc, l.Vc, at, Hq, Hk, D, Hq / Hk,
                                                                                    pos0 + t0, l.swa ? c.window : 0,
                                                                                    l.slots, 0x7fffffff, span_lo, span_hi);
@@ -1771,6 +1852,7 @@ struct Engine {
                 k_add<<<nblk(T * E), TB, 0, s>>>(h, o, a, T * E);
             }
             mark(0);
+            chk_what = "dense MLP";
             if (c.gemma) {
                 // the dense MLP
                 rms(a, l.ffn_norm, y, E, T);
@@ -1798,8 +1880,10 @@ struct Engine {
                 if (c.gemma) rms(a, rl_.router_scale, dst, E, rows, 1.0f / std::sqrt((float) E));
                 else rms(a, rl_.ffn_norm, dst, E, rows);
             };
+            chk_what = "router";
             router_in(l, rt, T);
             mv(l.router, rt, rl, T);
+            chk_what = "experts";
             if (!c.gemma) CK(cudaMemcpyAsync(z, rt, (size_t) T * E * 4, cudaMemcpyDeviceToDevice, s));   // (the experts')
             const bool guess = prefetch > 0 && T == 1 && n_slots > 0 && overlap && li + 1 < c.n_layers && !L[li + 1].dense;
             if (guess) {
@@ -1945,9 +2029,15 @@ struct Engine {
                     k_gather<<<dim3(nblk(E), n), TB, 0, s>>>(z, d_rows + off[e], zg, E);
                     zin = zg;
                 }
-                mv_raw(gp, l.gu_type, E, 2 * ffe, zin, gu, n);
-                k_gelu_mul_fused<<<dim3(nblk(ffe), n), TB, 0, s>>>(gu, act, ffe, c.silu ? 1 : 0);
-                mv_raw(dp, l.dn_type, ffe, E, act, eo, n);
+                if (mm_experts) {
+                    mv_raw(gp, l.gu_type, E, 2 * ffe, zin, gu, n);
+                    k_gelu_mul_fused<<<dim3(nblk(ffe), n), TB, 0, s>>>(gu, act, ffe, c.silu ? 1 : 0);
+                    mv_raw(dp, l.dn_type, ffe, E, act, eo, n);
+                } else {
+                    mv_vec(gp, l.gu_type, E, 2 * ffe, zin, gu, n);
+                    k_gelu_mul_fused<<<dim3(nblk(ffe), n), TB, 0, s>>>(gu, act, ffe, c.silu ? 1 : 0);
+                    mv_vec(dp, l.dn_type, ffe, E, act, eo, n);
+                }
                 k_scatter_add<<<dim3(nblk(E), n), TB, 0, s>>>(eo, d_rows + off[e], d_wts + off[e], moe, E);
             }
             if (!cpu_jobs.empty()) {
@@ -1979,6 +2069,8 @@ struct Engine {
             if (!dump_dir.empty()) dump_vec(dump_out[li], h, T * E);
         }
         mark(4);
+        chk_what = "head";
+        chk_layer = -1;
         if (want_logits) {
             const int rows = all_logits ? T : 1;
             const float* hin = h + (size_t) (T - rows) * E;
@@ -2387,6 +2479,7 @@ int main(int argc, char** argv) {
         if (e.prefetch > 0)
             std::printf("prefetch: %ld experts copied ahead, %ld of them used by their layer (%.1f%%)\n", e.pf_copied,
                         e.pf_used, 100.0 * e.pf_used / std::max(1L, e.pf_copied));
+        if (e.chk == 1) std::printf("check: %ld compared, %ld differ\n", e.chk_n, e.chk_bad);
         if (profile) {
             const double n = (double) (toks.size() + out.size());
             std::printf("profile, ms a token (synchronized):");
