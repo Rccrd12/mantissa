@@ -109,6 +109,13 @@ run the same layers as before. `tests/core/layer_kinds_test.cpp` (no GPU) checks
 warnings) are one plain sentence now: what a setting does, not how it works inside; the technical detail moved to the
 tooltips. Nothing else changed: the same settings, the same look. The rules for new text are in `CLAUDE.md`.
 
+**Settings › Chat defaults shows "Block Chinese, Japanese and Korean characters" again in Mantissa for Windows.** The
+app opens with no model loaded, and the engine says it applies token bans only when it starts: the page read the
+server's health before that and kept it, so the switch stayed hidden after the model had loaded, and a chat's
+requests and the settings shared with other apps left the setting out. The page now reads the health again once the
+model has loaded, and keeps the setting in requests meanwhile; the answer that loads the model gets the bans and the
+note that tells the model about them, as the others.
+
 ## 2.0.0 (2026-12-06)
 
 **Mantissa for Windows is an app: it opens in a window of its own, with no model loaded.** The chat, the monitor and

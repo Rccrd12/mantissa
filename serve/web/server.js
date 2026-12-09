@@ -40,8 +40,20 @@ export async function loadHealth() {
   }
 }
 
+// What the server says about the engine is only known once it runs: a health read while the model was not loaded yet
+// (Mantissa for Windows opens so, --start-unloaded) has no "block_cjk" - the engine's INFO logit_bias=1 comes with its
+// start.  The page reads the health again once the model is loaded (poll), so Settings' "Block Chinese, Japanese and
+// Korean characters" shows up then and not only after a reload of the page.
+export function healthBeforeLoad(h, live) {
+  return !!(h && h.unloaded && live && live.state && live.state !== "unloaded" && !live.loading);
+}
+// The Chat settings' block_cjk counts where the engine applies it - and, with the health read before the model's load, as
+// long as that is not known: the switch was set while the model ran, and the server applies it only where it can
+// (Service._cjk_on), so the first answer that loads the model keeps it.
+export const cjkCounts = (h) => !!(h && (h.block_cjk || h.unloaded));
+
 // ------------------------------------------------------------------ the live metrics (the Monitor, the status, the meter)
-let fails = 0, keyWarned = false, mcpTick = 0;
+let fails = 0, keyWarned = false, mcpTick = 0, healthAgain = false;
 export const reqAll = {on: false};       // the request table: the last 12, or every one the server keeps
 export async function poll() {
   try {
@@ -54,6 +66,10 @@ export async function poll() {
       S.metrics = await r.json();
       S.conn = "ok";
       fails = 0;
+      if (!healthAgain && healthBeforeLoad(S.health, S.metrics.live)) {   // (the model has loaded since: what it supports)
+        healthAgain = true;
+        loadHealth().finally(() => { healthAgain = false; });
+      }
       const rl = S.metrics.reload;
       if (rl && (rl.state === "waiting" || rl.state === "running")) watchReload();
     } else {
@@ -358,7 +374,7 @@ export function sharedDefaults(s) {
   for (const k of PENALTIES) if (s[k] !== "" && s[k] != null && Number.isFinite(+s[k])) d[k] = +s[k];   // (only those set)
   if (s.seed) d.seed = +s.seed;
   if (s.max) d.max_tokens = +s.max;
-  if (s.block_cjk && S.health && S.health.block_cjk) d.block_cjk = true;
+  if (s.block_cjk && cjkCounts(S.health)) d.block_cjk = true;
   return d;
 }
 export async function saveShared(on) {
