@@ -11,6 +11,14 @@
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
+// the CPU expert lane's 4-row kernels (src/kernels/cpu/lane_row4_avx2.cpp, the Qwen4 engine's, bit for bit ggml's
+// AVX2 vec_dot against Q8_K): the types this file has no kernel of its own for - Q2_K, Q3_K and the i-quants IQ1_S,
+// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS.  CMake compiles that file into mantissa-gemma4 and sets G4_ROW4 on x86-64.
+#if defined(G4_ROW4) && defined(__AVX2__)
+#include "../kernels/cpu/lane_row4_x86.hpp"
+#define G4_HAVE_ROW4 1
+namespace row4 = strata::kernels::cpu::row4x86;
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -75,11 +83,42 @@ void quantize(const float* x, int n, Q8& o) {
         }
         o.dk[b] = d;
     }
+#if defined(G4_HAVE_ROW4)
+    // ggml's block_q8_K for the 4-row kernels: float d, int8 qs[256], int16 bsums[16] (each 16's sum)
+    o.q8k.resize((size_t) nk * row4::kQ8K);
+    for (int b = 0; b < nk; ++b) {
+        uint8_t* blk = o.q8k.data() + (size_t) b * row4::kQ8K;
+        std::memcpy(blk, &o.dk[b], 4);
+        std::memcpy(blk + 4, o.qk.data() + (size_t) b * 256, 256);
+        for (int j = 0; j < 16; ++j) {
+            int16_t s16 = 0;
+            for (int i = 0; i < 16; ++i) s16 = (int16_t) (s16 + o.qk[(size_t) b * 256 + j * 16 + i]);
+            std::memcpy(blk + 260 + 2 * j, &s16, 2);
+        }
+    }
+#endif
 }
+
+// a type the 4-row kernels take (nullptr: none, or not built in)
+#if defined(G4_HAVE_ROW4)
+static row4::Kernel row4_kernel(int type) {
+    switch (type) {
+    case 10: case 11: case 16: case 17: case 18: case 19: case 22: return row4::kernel(type, true);
+    default: return nullptr;
+    }
+}
+#endif
 
 bool fast(int type) {
 #if defined(__AVX2__)
-    return type == 2 || type == 3 || type == 6 || type == 7 || type == 8 || type == 12;
+    if (type == 2 || type == 3 || type == 6 || type == 7 || type == 8 || type == 12 || type == 13 || type == 14 ||
+        type == 20 || type == 23)
+        return true;
+#if defined(G4_HAVE_ROW4)
+    return row4_kernel(type) != nullptr;
+#else
+    return false;
+#endif
 #else
     (void) type;
     return false;
@@ -108,6 +147,10 @@ static int block_of(int type, int& bytes) {
     return e;
 }
 
+// (the 4-row kernels' types without a dequantizer here - Q2_K, the i-quants - leave the lane off as before: on the
+// RTX 5060 runner's Xeon E5-2686 v4 the lane made those files slower, UD-Q2_K_XL 86 -> 50 tok/s and UD-Q3_K_XL 43 ->
+// 24 with MTP, their small experts cheaper to copy than to compute there; with the lane on for the other types,
+// those kernels still compute Q3_K)
 bool supported(int type) {
     int bytes = 0;
     return block_of(type, bytes) != 0;
@@ -284,6 +327,118 @@ static float row_q4k(const uint8_t* row, const Q8& x) {
     }
     return hsum(acc) + off;
 }
+// Q5_K: Q4_K's layout with a fifth bit a code (qh[32]: element l of the 64-element chunk c takes bit 2c, element
+// 32 + l bit 2c + 1), codes 0..31
+static float row_q5k(const uint8_t* row, const Q8& x) {
+    const int nsb = x.n / 256;
+    __m256 acc = _mm256_setzero_ps();
+    float off = 0.0f;
+    const __m256i m4 = _mm256_set1_epi8(0x0F), b5 = _mm256_set1_epi8(0x10);
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = row + (size_t) sb * 176;
+        const float d = h2f(p), dmin = h2f(p + 2);
+        const uint8_t* scales = p + 4;
+        const __m256i qh = _mm256_loadu_si256((const __m256i*) (p + 16));
+        const uint8_t* qs = p + 48;
+        const int8_t* q8 = x.qk.data() + (size_t) sb * 256;
+        uint8_t sc[8], mn[8];
+        for (int j = 0; j < 8; ++j) strata::get_scale_min_k4(j, scales, sc[j], mn[j]);
+        __m256i ai = _mm256_setzero_si256();
+        for (int c = 0; c < 4; ++c) {
+            const __m256i v = _mm256_loadu_si256((const __m256i*) (qs + 32 * c));
+            const __m256i bl = _mm256_set1_epi8((char) (1 << (2 * c))), bh = _mm256_set1_epi8((char) (2 << (2 * c)));
+            const __m256i hl = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, bl), bl), b5);
+            const __m256i hh = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, bh), bh), b5);
+            const __m256i lo = _mm256_or_si256(_mm256_and_si256(v, m4), hl);
+            const __m256i hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v, 4), m4), hh);
+            const __m256i pl = _mm256_maddubs_epi16(lo, _mm256_loadu_si256((const __m256i*) (q8 + 64 * c)));
+            const __m256i ph = _mm256_maddubs_epi16(hi, _mm256_loadu_si256((const __m256i*) (q8 + 64 * c + 32)));
+            ai = _mm256_add_epi32(ai, _mm256_madd_epi16(pl, _mm256_set1_epi16(sc[2 * c])));
+            ai = _mm256_add_epi32(ai, _mm256_madd_epi16(ph, _mm256_set1_epi16(sc[2 * c + 1])));
+        }
+        const float dk = x.dk[sb];
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d * dk), _mm256_cvtepi32_ps(ai), acc);
+        int ms = 0;
+        for (int j = 0; j < 8; ++j) ms += mn[j] * x.bsum[(size_t) sb * 8 + j];
+        off -= dmin * dk * (float) ms;
+    }
+    return hsum(acc) + off;
+}
+
+// Q6_K: 210-byte super-blocks, ql[128] qh[64] scales[16] (int8, one a 16) d; each 128-element half four 32-element
+// parts: low nibbles of ql[0..31] / ql[32..63], then their high nibbles, the two top bits from qh[0..31] at shifts
+// 0, 2, 4, 6; codes 0..63 less 32 (the 32 taken off as 32 * the int8 values, through the same scale)
+static float row_q6k(const uint8_t* row, const Q8& x) {
+    const int nsb = x.n / 256;
+    __m256 acc = _mm256_setzero_ps();
+    const __m256i m4 = _mm256_set1_epi8(0x0F), m3 = _mm256_set1_epi8(0x03), m30 = _mm256_set1_epi8(0x30),
+                  m0c = _mm256_set1_epi8(0x0C), k32 = _mm256_set1_epi8(32);
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = row + (size_t) sb * 210;
+        const int8_t* sc = (const int8_t*) (p + 192);
+        const float d = h2f(p + 208);
+        const int8_t* q8 = x.qk.data() + (size_t) sb * 256;
+        __m256i ai = _mm256_setzero_si256();
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t* ql = p + 64 * h;
+            const __m256i qh = _mm256_loadu_si256((const __m256i*) (p + 128 + 32 * h));
+            const __m256i l0 = _mm256_loadu_si256((const __m256i*) ql), l1 = _mm256_loadu_si256((const __m256i*) (ql + 32));
+            __m256i c[4];
+            c[0] = _mm256_or_si256(_mm256_and_si256(l0, m4), _mm256_slli_epi16(_mm256_and_si256(qh, m3), 4));
+            c[1] = _mm256_or_si256(_mm256_and_si256(l1, m4), _mm256_slli_epi16(_mm256_and_si256(qh, m0c), 2));
+            c[2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l0, 4), m4), _mm256_and_si256(qh, m30));
+            c[3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l1, 4), m4),
+                                   _mm256_and_si256(_mm256_srli_epi16(qh, 2), m30));
+            for (int k = 0; k < 4; ++k) {
+                const __m256i q = _mm256_loadu_si256((const __m256i*) (q8 + 128 * h + 32 * k));
+                const __m256i pr = _mm256_sub_epi16(_mm256_maddubs_epi16(c[k], q), _mm256_maddubs_epi16(k32, q));
+                const __m256i s = _mm256_set_m128i(_mm_set1_epi16(sc[8 * h + 2 * k + 1]), _mm_set1_epi16(sc[8 * h + 2 * k]));
+                ai = _mm256_add_epi32(ai, _mm256_madd_epi16(pr, s));
+            }
+        }
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d * x.dk[sb]), _mm256_cvtepi32_ps(ai), acc);
+    }
+    return hsum(acc);
+}
+
+// IQ4_NL (18-byte blocks of 32: d, then nibbles as Q4_0's) and IQ4_XS (136-byte super-blocks of 256: d, scales_h,
+// scales_l[4], 8 x 16 bytes of nibbles, each 32's scale 6 bits less 32): the nibbles index the IQ4_NL codebook
+static inline __m256i iq4_vals(const uint8_t* p) {
+    const __m256i tab = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) strata::kvalues_iq4nl));
+    return _mm256_shuffle_epi8(tab, nibbles32(p));
+}
+static inline __m256i dot_s8s8(__m256i w, __m256i q) {
+    return dot_u8s8(_mm256_sign_epi8(w, w), _mm256_sign_epi8(q, w));
+}
+static float row_iq4nl(const uint8_t* row, const Q8& x) {
+    const int nb = x.n / 32;
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = row + (size_t) b * 18;
+        const __m256i q8 = _mm256_loadu_si256((const __m256i*) (x.q.data() + (size_t) b * 32));
+        const __m256i dot = dot_s8s8(iq4_vals(p + 2), q8);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(h2f(p) * x.d[b]), _mm256_cvtepi32_ps(dot), acc);
+    }
+    return hsum(acc);
+}
+static float row_iq4xs(const uint8_t* row, const Q8& x) {
+    const int nsb = x.n / 256;
+    __m256 acc = _mm256_setzero_ps();
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = row + (size_t) sb * 136;
+        const float d = h2f(p);
+        uint16_t sh;
+        std::memcpy(&sh, p + 2, 2);
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ls = ((p[4 + ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((sh >> (2 * ib)) & 3) << 4);
+            const int b = sb * 8 + ib;
+            const __m256i q8 = _mm256_loadu_si256((const __m256i*) (x.q.data() + (size_t) b * 32));
+            const __m256i dot = dot_s8s8(iq4_vals(p + 8 + 16 * ib), q8);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(d * (float) (ls - 32) * x.d[b]), _mm256_cvtepi32_ps(dot), acc);
+        }
+    }
+    return hsum(acc);
+}
 #endif
 
 bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out) {
@@ -296,10 +451,27 @@ bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8
     case 7: f = row32<7>; break;
     case 8: f = row32<8>; break;
     case 12: f = row_q4k; break;
+    case 13: f = row_q5k; break;
+    case 14: f = row_q6k; break;
+    case 20: f = row_iq4nl; break;
+    case 23: f = row_iq4xs; break;
     default: break;
     }
     if (f) {
         for (int r = r0; r < r1; ++r) out[r - r0] = f(W + (size_t) r * row_bytes, x);
+        return true;
+    }
+#endif
+#if defined(G4_HAVE_ROW4)
+    if (const row4::Kernel k = row4_kernel(type); k && x.n % 256 == 0 && !x.q8k.empty()) {
+        // four rows at a time (a last group of fewer repeats its last row and keeps only what it needs)
+        for (int r = r0; r < r1; r += 4) {
+            const uint8_t* w[4];
+            for (int j = 0; j < 4; ++j) w[j] = W + (size_t) std::min(r + j, r1 - 1) * row_bytes;
+            float o4[4];
+            k(x.n / 256, w, x.q8k.data(), o4);
+            for (int j = 0; j < 4 && r + j < r1; ++j) out[r + j - r0] = o4[j];
+        }
         return true;
     }
 #endif

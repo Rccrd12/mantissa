@@ -153,7 +153,7 @@ int main() {
             check(a5.window == 0 && a5.n_head_kv == 2 && a5.head_k == 512 && a5.v_is_k && a5.rope.n_rot == 512 &&
                   a5.rope.base == 1e6 && a5.rope.freq_factors,
                   "a full layer: 2 KV heads of 512, V = K, rope 512 base 1e6 with its factors");
-            check(a0.q_norm && a0.k_norm && a0.scale == 1.0f, "q / k norms, logits unscaled");
+            check(a0.q_norm && a0.k_norm && a0.scale == 1.0f && a0.v_norm && a5.v_norm, "q / k norms, V normed, logits unscaled");
             const FfnSpec& f = s.layers[0].ffn;
             check(f.kind == FfnKind::Moe && f.n_expert == 128 && f.n_used == 8 && f.n_ff_exp == 704 && f.n_ff == 2112 &&
                   f.gate_up_fused && f.act == Activation::GeluTanh && f.gating == Gating::Softmax,
@@ -288,7 +288,7 @@ int main() {
         check(ok && s.count(AttnKind::Mla) == 5, "DeepSeek-V3: 5 MLA layers");
         if (ok) {
             const AttnSpec& a = s.layers[0].attn;
-            check(a.q_lora_rank == 1536 && a.kv_lora_rank == 512 && a.head_rope == 64 && a.head_k == 192 && a.head_v == 128,
+            check(!a.rope.neox && a.q_lora_rank == 1536 && a.kv_lora_rank == 512 && a.head_rope == 64 && a.head_k == 192 && a.head_v == 128,
                   "q rank 1536, latent 512, rope 64, heads 192 / 128");
             check(s.count(FfnKind::Dense) == 3 && s.layers[0].ffn.n_ff == 18432, "three dense layers 18432 wide first");
             const FfnSpec& f = s.layers[4].ffn;

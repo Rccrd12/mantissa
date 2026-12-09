@@ -4,6 +4,8 @@
 """
 from pathlib import Path
 import sys
+import shutil
+import tempfile
 import unittest
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
@@ -17,6 +19,14 @@ class BenchRequests(unittest.TestCase):
     def test_chat_format(self):
         self.assertEqual(mantissa.bench_chat("qwen", Path("/none"))("hi"),
                          "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+    def test_chat_format_of_gemma4(self):
+        """Another family: its own template (Gemma 4's, thinking off: the empty thought channel)."""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        shutil.copy(Path(mantissa.ROOT) / "tools" / "gemma4" / "chat_template.jinja", d / "chat_template.jinja")
+        self.assertEqual(mantissa.bench_chat("gemma4", d)("hi"),
+                         "<bos><|turn>user\nhi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
 
     def test_gen_line(self):
         self.assertEqual(mantissa.bench_gen_line(256, [1, 2], False), "GEN 256 temperature=0 1,2\n")

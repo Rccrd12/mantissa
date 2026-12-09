@@ -57,6 +57,18 @@ elif want kernels; then
   say "- plain formats: build FAILED"; tail -20 "$OUT/plain-build.log" | sed 's/^/    /' | tee -a "$S"
 fi
 rm -f "$HOME/plain_fmt_test"
+# the attention building blocks (GQA, MLA; src/blocks) against their CPU reference on small synthetic layers
+if { want kernels || want blocks; } && nvcc -O3 -std=c++17 --use_fast_math -arch=sm_120 -Iinclude -Ithird_party/ggml \
+     tests/blocks/attn_blocks_test.cu src/blocks/attn_blocks.cu src/kernels/cuda/native_mmvq.cu \
+     src/kernels/cuda/iq_kernels.cu src/kernels/cuda/pdl.cu -o "$HOME/attn_blocks_test" > "$OUT/blocks-build.log" 2>&1; then
+  "$HOME/attn_blocks_test" > "$OUT/blocks.txt" 2>&1
+  say "- attention blocks GQA/MLA vs CPU: exit $? ($(tail -1 "$OUT/blocks.txt"))"
+  grep -E 'FAILED' "$OUT/blocks.txt" | head -12 | sed 's/^/    /' | tee -a "$S"
+  grep -E "pass 9|pass 5|^GQA|^MLA" "$OUT/blocks.txt" | sed 's/^/    /' >> "$S"
+elif want kernels || want blocks; then
+  say "- attention blocks: build FAILED"; tail -20 "$OUT/blocks-build.log" | sed 's/^/    /' | tee -a "$S"
+fi
+rm -f "$HOME/attn_blocks_test"
 # ModelSpec (host only): the synthetic headers' test, then each real model on the runner described
 if want kernels || want spec; then
   if g++ -O2 -std=c++17 -Iinclude tests/core/model_spec_test.cpp src/core/model_spec.cpp -o "$HOME/model_spec_test" > "$OUT/spec-build.log" 2>&1 &&
@@ -93,11 +105,13 @@ ENG=$B/mantissa-gemma4
 if nvcc $NF --use_fast_math -c src/kernels/cuda/native_mmvq.cu -o "$B/mmvq.o" > "$OUT/engine-build.log" 2>&1 &&
    nvcc $NF -c src/kernels/cuda/iq_kernels.cu -o "$B/iq.o" >> "$OUT/engine-build.log" 2>&1 &&
    nvcc $NF -c src/kernels/cuda/pdl.cu -o "$B/pdl.o" >> "$OUT/engine-build.log" 2>&1 &&
-   g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude -c src/gemma4/gemma4_cpu.cpp -o "$B/g4cpu.o" >> "$OUT/engine-build.log" 2>&1 &&
+   g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -ffp-contract=off -DSTRATA_LANE_ROW4_KERNELS=1 -Iinclude -Ithird_party/ggml -c src/kernels/cpu/lane_row4_avx2.cpp -o "$B/row4.o" >> "$OUT/engine-build.log" 2>&1 &&
+   g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -DG4_ROW4=1 -Iinclude -c src/gemma4/gemma4_cpu.cpp -o "$B/g4cpu.o" >> "$OUT/engine-build.log" 2>&1 &&
    g++ -O3 -std=c++17 -Iinclude -c src/core/model_spec.cpp -o "$B/spec.o" >> "$OUT/engine-build.log" 2>&1 &&
-   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/spec.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
+   nvcc $NF --use_fast_math -c src/blocks/attn_blocks.cu -o "$B/blocks.o" >> "$OUT/engine-build.log" 2>&1 &&
+   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/row4.o" "$B/spec.o" "$B/blocks.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
   say "- mantissa-gemma4 built"
-  want kernels && g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude tests/gemma4_cpu_test.cpp src/gemma4/gemma4_cpu.cpp -o "$B/g4cputest" -lpthread &&
+  want kernels && g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -ffp-contract=off -DG4_ROW4=1 -DSTRATA_LANE_ROW4_KERNELS=1 -Iinclude -Ithird_party/ggml tests/gemma4_cpu_test.cpp src/gemma4/gemma4_cpu.cpp src/kernels/cpu/lane_row4_avx2.cpp -o "$B/g4cputest" -lpthread &&
     { "$B/g4cputest" > "$OUT/g4cpu.txt" 2>&1; say "- the CPU lane's kernels: $(tail -1 "$OUT/g4cpu.txt")"; grep -v '^ok' "$OUT/g4cpu.txt" | head -6 | sed 's/^/    /' | tee -a "$S"; }
   say "- CPU: $(nproc) threads, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
 else
@@ -247,6 +261,42 @@ if [ -n "$ENG" ]; then
   say "generation: exit $?"
   grep -E '^prompt|^generated' "$R/gen.txt" | cut -c1-400 >> "$S"
   fi
+  # the attention through the shared GQA block (src/blocks, --attn-blocks 1) against the engine's own: the tiny model
+  # against ref/gemma4.py (passes of 64, 4 - the ring wraps - and 1), the real one teacher-forced against llama.cpp's
+  # logits, and 128 generated tokens beside the engine's own
+  if want blocksab; then
+  say "attention blocks (--attn-blocks 1):"
+  for ch in 64 4 1; do
+    mkdir -p "$T/bdump$ch"
+    [ -f "$T/tiny.gguf" ] || "$PY" tests/gemma4_tiny.py "$T/tiny.gguf"
+    "$ENG" --model "$T/tiny.gguf" --tokens "1 5 9 14 20 33 40 41 7 3 60 12" --gen 6 --chunk $ch --dump "$T/bdump$ch" --attn-blocks 1 > "$T/brun$ch.txt" 2>&1
+    tail -2 "$T/brun$ch.txt" >> "$S"
+    "$PY" tools/gemma4_compare.py ref "$T/tiny.gguf" "$T/bdump$ch" 2>&1 | tail -9 >> "$S"
+    say "tiny with the blocks, passes of $ch: exit $?"
+  done
+  mkdir -p "$R/bdump"
+  timeout 1800 "$ENG" --model "$G/$F" --tokens "@$G/ref-cpu.tokens" --dump "$R/bdump" --chunk 16 --max-context 1024 --attn-blocks 1 > "$R/bteacher.txt" 2>&1
+  say "real with the blocks, teacher-forced over llama.cpp's tokens: exit $?"
+  grep -E '^gemma4:|^prompt' "$R/bteacher.txt" | tail -6 >> "$S"
+  "$PY" tools/gemma4_compare.py llama "$G/ref-cpu" "$R/bdump" 2>&1 | tail -4 >> "$S"
+  rm -rf "$R/bdump"
+  for v in 0 1; do
+    timeout 1800 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 --attn-blocks $v > "$R/bgen$v.txt" 2>&1
+    say "generation, --attn-blocks $v: exit $? $(grep -o '[0-9.]* tok/s); expert' "$R/bgen$v.txt" | head -1)"
+  done
+  g0=$(grep -E '^generated' "$R/bgen0.txt"); g1=$(grep -E '^generated' "$R/bgen1.txt")
+  if [ -n "$g0" ] && [ "$g0" = "$g1" ]; then say "the same 128 tokens"; else
+    say "tokens differ:"; echo "$g0" | cut -c1-400 >> "$S"; echo "$g1" | cut -c1-400 >> "$S"
+  fi
+  fi
+  # where the blocks' time goes: --profile (the GPU synchronized after each part of a layer) with --attn-blocks 0 and 1,
+  # twice each, alternated (a difference that flips between rounds is noise, not the block)
+  want blocksprof && for v in 0 1 0 1; do
+    timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 --attn-blocks $v > "$R/bp$v.txt" 2>&1
+    say "--attn-blocks $v: exit $? $(grep -E '^prompt' "$R/bp$v.txt" | cut -c1-200)"
+    timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 --attn-blocks $v --profile > "$R/bpp$v.txt" 2>&1
+    say "  profiled: $(grep -E '^profile' "$R/bpp$v.txt")"
+  done
   want profile && timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 48 --max-context 1024 --profile > "$R/profile.txt" 2>&1
   want profile && grep -E '^prompt|^profile|host to GPU|CPU lane' "$R/profile.txt" >> "$S"
   # the CPU lane: off, then with 8, 16 and 32 threads (128 tokens each)
@@ -584,6 +634,132 @@ MSGS
 fi
 
 # room on the runner's disk: LIST folders under ~/mantissa-models to delete (a name each, no path)
+# Gemma 4's pictures end to end (tools/gemma4/vision_e2e.py): unsloth's mmproj-F16.gguf (downloaded once),
+# mantissa-vision built from llama.cpp at setup's pinned commit (a worktree of the runner's llama.cpp, built once and
+# kept), then the engine with --serve --vision: VLEND, the encoder on the GPU, VRECLAIM, GENI, a follow-up question
+if want vision && [ -n "$ENG" ]; then
+  say ""
+  say "### Gemma 4 vision"
+  say ""
+  say '```'
+  MMP="$G/mmproj-F16.gguf"
+  if [ ! -f "$MMP.ok" ]; then
+    curl -sS -L --fail -C - -o "$MMP" "https://huggingface.co/$HF/resolve/main/mmproj-F16.gguf" && touch "$MMP.ok"
+    say "- downloaded mmproj-F16.gguf ($(du -h "$MMP" | cut -f1))"
+  fi
+  PIN=$(grep -m1 '^LLAMA_CPP_COMMIT' setup.py | cut -d'"' -f2)
+  LP=$HOME/llama-pin
+  if [ ! -d "$LP" ]; then
+    git -C "$G/llama.cpp" fetch -q origin "$PIN" 2>&1 | tail -2 >> "$S"
+    git -C "$G/llama.cpp" worktree add -f --detach "$LP" "$PIN" > /dev/null 2>&1 || say "- llama.cpp $PIN: no worktree"
+  fi
+  VB=$HOME/vision-build
+  VEXE=$VB/bin/mantissa-vision
+  t0=$(date +%s)
+  if "$PY" tools/vision/mtmd_patch.py "$LP" > "$OUT/vision-build.log" 2>&1 &&
+     cmake -S tools/vision -B "$VB" -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR="$LP" -DSTRATA_VISION_CUDA=ON \
+       -DCMAKE_CUDA_ARCHITECTURES=120 >> "$OUT/vision-build.log" 2>&1 &&
+     cmake --build "$VB" --target mantissa-vision -j 36 >> "$OUT/vision-build.log" 2>&1 && [ -x "$VEXE" ]; then
+    say "- mantissa-vision built ($(( $(date +%s) - t0 )) s, llama.cpp ${PIN:0:9})"
+    timeout 1800 "$PY" tools/gemma4/vision_e2e.py "$ENG" "$G/$F" "$MMP" "$VEXE" > "$OUT/vision.txt" 2>&1
+    say "- vision e2e: exit $?"
+    grep -vE '^T |^\s*$' "$OUT/vision.txt" | grep -vE '^gemma4: (layer|expert)' | tail -40 | cut -c1-400 >> "$S"
+    if want blocksab; then
+      timeout 1800 "$PY" tools/gemma4/vision_e2e.py "$ENG" "$G/$F" "$MMP" "$VEXE" --attn-blocks > "$OUT/vision-b.txt" 2>&1
+      say "- vision e2e with --attn-blocks 1: exit $?"
+      grep -E '^answer|went on|e2e' "$OUT/vision-b.txt" | cut -c1-300 >> "$S"
+    fi
+  else
+    say "- mantissa-vision build FAILED"; tail -25 "$OUT/vision-build.log" | sed 's/^/    /' | tee -a "$S"
+  fi
+  say '```'
+fi
+
+# Plain mixture-of-experts models in the MoE engine (mantissa-gemma4's non-Gemma path): each LIST entry REPO:QUANT
+# (part moe; part qwen3moe: unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:UD-Q4_K_XL) - llama.cpp's CPU logits over a
+# chat prompt (the reference), the engine teacher-forced over the same tokens, 128 tokens generated, the decode
+# speed beside llama.cpp's with the experts of N layers on the CPU.  A file is deleted after when the disk has less
+# than 25 GB free.
+MOE_LIST=""
+[[ ",$PARTS," == *",qwen3moe,"* ]] && MOE_LIST="unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:${QWEN_QUANT:-UD-Q4_K_XL}"
+[[ ",$PARTS," == *",moe,"* ]] && MOE_LIST="$MOE_LIST ${LIST:-}"
+if [ -n "$MOE_LIST" ] && [ -n "$ENG" ]; then
+  for entry in $MOE_LIST; do
+  QH=${entry%%:*}; Q3Q=${entry##*:}
+  say ""
+  say "### $QH $Q3Q in the MoE engine"
+  say ""
+  say '```'
+  QD=$HOME/moe-models/$(basename "$QH"); mkdir -p "$QD"
+  curl -s "https://huggingface.co/api/models/$QH" | "$PY" -c 'import json,sys; print("\n".join(s["rfilename"] for s in json.load(sys.stdin)["siblings"]))' > "$OUT/moe-files.txt"
+  QF=$(grep -E "$Q3Q\.gguf$" "$OUT/moe-files.txt" | grep -v / | head -1)
+  if [ -z "$QF" ]; then say "- no $Q3Q file in $QH"; say '```'; continue; fi
+  if [ ! -f "$QD/$QF.ok" ]; then
+    t0=$(date +%s)
+    curl -sS -L --fail -C - -o "$QD/$QF" "https://huggingface.co/$QH/resolve/main/$QF" && touch "$QD/$QF.ok"
+    say "- downloaded $QF ($(du -h "$QD/$QF" | cut -f1)) in $(( $(date +%s) - t0 )) s"
+  fi
+  [ -x "$HOME/mantissa-spec" ] || g++ -O2 -std=c++17 -Iinclude src/core/model_spec_main.cpp src/core/model_spec.cpp -o "$HOME/mantissa-spec"
+  timeout 60 "$HOME/mantissa-spec" "$QD/$QF" 2>&1 | head -14 >> "$S"
+  "$PY" - "$QD/$QF" "$QD/prompt.txt" <<'PYEOF'
+import sys
+sys.path.insert(0, "tools")
+from gguf_reader import GGUFFile
+import jinja2
+g = GGUFFile(sys.argv[1])
+msgs = [{"role": "user", "content": "Write a Python function that checks whether a string is a palindrome, ignoring case and punctuation, and explain it briefly."}]
+env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+env.globals["raise_exception"] = lambda m: (_ for _ in ()).throw(Exception(m))
+env.globals["strftime_now"] = lambda f: "2026-12-09"
+md = g.metadata
+bos = ""
+try:
+    bos = md["tokenizer.ggml.tokens"][int(md["tokenizer.ggml.bos_token_id"])] if md.get("tokenizer.ggml.add_bos_token") else ""
+except Exception:
+    pass
+open(sys.argv[2], "w").write(env.from_string(md["tokenizer.chat_template"]).render(messages=msgs, add_generation_prompt=True, bos_token=bos, enable_thinking=False))
+PYEOF
+  say "- prompt: \`$(head -c 200 "$QD/prompt.txt" | tr '\n' '|')\`"
+  t0=$(date +%s)
+  if [ ! -s "$QD/ref-$QF.logits" ]; then
+    "$G/llama_logits" -m "$QD/$QF" -f "$QD/prompt.txt" -n 32 -o "$QD/ref-tmp" -ngl 0 -t "$(nproc)" > "$OUT/moe-ref.log" 2>&1 &&
+      for x in tokens txt logits; do mv "$QD/ref-tmp.$x" "$QD/ref-$QF.$x"; done || { say "- llama.cpp CPU reference FAILED"; tail -5 "$OUT/moe-ref.log" >> "$S"; }
+  fi
+  say "- llama.cpp CPU reference ($(( $(date +%s) - t0 )) s): $(tail -1 "$QD/ref-$QF.txt" 2>/dev/null | cut -c1-200)"
+  head -1 "$QD/ref-$QF.tokens" > "$QD/prompt.ids"
+  mkdir -p "$QD/dump"
+  timeout 1800 "$ENG" --model "$QD/$QF" --tokens "@$QD/ref-$QF.tokens" --dump "$QD/dump" --chunk 16 --max-context 1024 > "$QD/teacher.txt" 2>&1
+  say "teacher-forced over llama.cpp's tokens: exit $?"
+  grep -E '^gemma4|^prompt|rror|die' "$QD/teacher.txt" | tail -8 | cut -c1-300 >> "$S"
+  "$PY" tools/gemma4_compare.py llama "$QD/ref-$QF" "$QD/dump" 2>&1 | tail -4 >> "$S"
+  say "compare: exit $?"
+  rm -rf "$QD/dump"
+  timeout 1800 "$ENG" --model "$QD/$QF" --tokens "@$QD/prompt.ids" --gen 128 --max-context 2048 > "$QD/gen.txt" 2>&1
+  say "generation: exit $?"
+  grep -E '^prompt|^generated' "$QD/gen.txt" | cut -c1-400 >> "$S"
+  "$PY" - "$QD/$QF" "$QD/gen.txt" >> "$S" 2>&1 <<'PYEOF'
+import sys
+sys.path.insert(0, "tools")
+import strata_tokenizer as ST
+ids = [int(t) for l in open(sys.argv[2]) if l.startswith("generated:") for t in l.split()[1:]]
+try:
+    text = ST.Tokenizer.from_gguf(sys.argv[1]).decode(ids)
+except ValueError:   # (a pre-tokenizer the encoder does not transcribe: decoding needs only the byte alphabet)
+    from gguf_reader import GGUFFile
+    toks = GGUFFile(sys.argv[1]).metadata["tokenizer.ggml.tokens"]
+    text = b"".join(bytes(ST.UNICODE_TO_BYTE.get(c, 63) for c in toks[i]) for i in ids).decode("utf-8", "replace")
+print("text: " + text.replace("\n", " / ")[:600])
+PYEOF
+  head -2 "$QD/ref-$QF.tokens" | tail -1 | cut -c1-300 | sed 's/^/llama.cpp generated: /' >> "$S"
+  NL=$("$PY" -c "import sys; sys.path.insert(0,'tools'); from gguf_reader import GGUFFile; m=GGUFFile(sys.argv[1]).metadata; print(next(v for k,v in m.items() if k.endswith('.block_count')))" "$QD/$QF" 2>/dev/null)
+  for nc in "${NL:-48}" $(( ${NL:-48} * 4 / 5 )); do
+    "$LB/llama-bench" -m "$QD/$QF" -ngl 99 -ncmoe $nc -t "$(nproc)" -p 512 -n 128 2>/dev/null | grep -E 'pp512|tg128' >> "$S" || say "llama-bench ncmoe $nc failed"
+  done
+  [ "$(df --output=avail -BG "$QD" | tail -1 | tr -dc 0-9)" -lt 25 ] && { rm -f "$QD/$QF" "$QD/$QF.ok"; say "- deleted $QF (disk)"; }
+  say '```'
+  done
+fi
+
 if want rmmodels; then
   for d in ${LIST:-}; do
     case "$d" in */*|.*|"") say "- rmmodels: $d skipped (a folder's name only)"; continue ;; esac
@@ -663,6 +839,80 @@ if want qwen; then
   say '```'
 fi
 
+# gemmaab (only when named): this branch's mantissa-gemma4 against another ref's (LIST: the ref, default
+# claude/gemma4-vision) on Gemma 4 UD-Q4_K_XL, alternated A B A B: greedy without the drafter (the tokens must be the
+# same) and with it, the decode speed of each
+if [[ ",$PARTS," == *",gemmaab,"* ]] && [ -n "$ENG" ]; then
+  say ""
+  say "### mantissa-gemma4 A/B"
+  say ""
+  say '```'
+  BREF=$(echo "${LIST:-claude/gemma4-vision}" | awk '{print $1}')
+  case $BREF in *[!A-Za-z0-9/._-]*) say "base ref $BREF: not a ref name"; BREF= ;; esac
+  BD=$HOME/g4-ab-base; BB=$HOME/g4-ab-build; mkdir -p "$BB"
+  [ -d "$BD/.git" ] || git clone -q "$(git -C "$REPO_DIR" remote get-url origin)" "$BD"
+  if [ -n "$BREF" ] && git -C "$BD" fetch -q origin "$BREF" && git -C "$BD" checkout -q --force FETCH_HEAD &&
+     ( cd "$BD" &&
+       nvcc $NF --use_fast_math -c src/kernels/cuda/native_mmvq.cu -o "$BB/mmvq.o" &&
+       nvcc $NF -c src/kernels/cuda/iq_kernels.cu -o "$BB/iq.o" &&
+       nvcc $NF -c src/kernels/cuda/pdl.cu -o "$BB/pdl.o" &&
+       g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -Iinclude -c src/gemma4/gemma4_cpu.cpp -o "$BB/g4cpu.o" &&
+       g++ -O3 -std=c++17 -Iinclude -c src/core/model_spec.cpp -o "$BB/spec.o" &&
+       nvcc $NF --use_fast_math -c src/blocks/attn_blocks.cu -o "$BB/blocks.o" &&
+       nvcc $NF src/gemma4/gemma4_main.cu "$BB/g4cpu.o" "$BB/spec.o" "$BB/blocks.o" "$BB/mmvq.o" "$BB/iq.o" "$BB/pdl.o" \
+            -o "$BB/mantissa-gemma4" -lpthread ) > "$OUT/gemmaab-build.log" 2>&1; then
+    say "A: $BREF $(git -C "$BD" rev-parse --short HEAD)   B: this branch $(git -C "$REPO_DIR" rev-parse --short HEAD)"
+    M=mtp-gemma-4-26B-A4B-it.gguf
+    [ -f "$G/$M.ok" ] || { curl -sS -L --fail -C - -o "$G/$M" "https://huggingface.co/$HF/resolve/main/$M" && touch "$G/$M.ok"; }
+    P=$OUT/ab-prompt.ids; head -1 "$G/ref-cpu.tokens" > "$P"
+    for mode in greedy mtp; do
+      extra=(); [ "$mode" = mtp ] && extra=(--mtp "$G/$M")
+      for side in A B A B; do
+        E=$ENG; [ "$side" = A ] && E=$BB/mantissa-gemma4
+        timeout 900 "$E" --model "$G/$F" --tokens "@$P" --gen 128 --max-context 1024 "${extra[@]}" > "$OUT/ab-$mode-$side.txt" 2>&1
+        say "$mode $side: exit $? $(grep -E '^prompt' "$OUT/ab-$mode-$side.txt" | sed 's/.*generated in/generated in/' | cut -c1-60)"
+        grep -E '^generated' "$OUT/ab-$mode-$side.txt" > "$OUT/ab-$mode-$side.tok"
+      done
+      if cmp -s "$OUT/ab-$mode-A.tok" "$OUT/ab-$mode-B.tok"; then say "$mode: A and B the same tokens"; else
+        say "$mode: A and B DIFFER"; cut -c1-300 "$OUT/ab-$mode-A.tok" "$OUT/ab-$mode-B.tok" >> "$S"; fi
+    done
+  else
+    say "the base engine ($BREF) did not build"; tail -15 "$OUT/gemmaab-build.log" >> "$S"
+  fi
+  say '```'
+fi
+
+# lanequants (only when named): LIST = Gemma quants (UD-Q2_K_XL ...), each downloaded alone and run with the CPU lane
+# off (--cpu-threads 0) and on (the default), alternated twice, with the MTP drafter as the app runs it: is the lane a
+# gain for that file on this machine
+if [[ ",$PARTS," == *",lanequants,"* ]] && [ -n "$ENG" ]; then
+  say ""
+  say "### the CPU lane, off and on, per quant"
+  say ""
+  say '```'
+  M=mtp-gemma-4-26B-A4B-it.gguf
+  [ -f "$G/$M.ok" ] || { curl -sS -L --fail -C - -o "$G/$M" "https://huggingface.co/$HF/resolve/main/$M" && touch "$G/$M.ok"; }
+  LQ=$HOME/lanequant.gguf
+  # (a cancelled e2e leaves its model folder behind: the e2e deletes it after each quant anyway)
+  [ -d "$HOME/mantissa-models/gemma-4-26B-A4B-it" ] && rm -rf "$HOME/mantissa-models/gemma-4-26B-A4B-it" && say "deleted an e2e leftover"
+  df -h "$HOME" | tail -1 >> "$S"
+  P=$OUT/lq-prompt.ids; head -1 "$G/ref-cpu.tokens" > "$P"
+  for q in ${LIST:-}; do
+    case $q in *[!A-Za-z0-9_-]*) say "$q: not a quant name"; continue ;; esac
+    rm -f "$LQ"
+    curl -sS -L --fail -o "$LQ" "https://huggingface.co/$HF/resolve/main/gemma-4-26B-A4B-it-$q.gguf" || { say "$q: download failed"; continue; }
+    say "=== $q ($(du -h "$LQ" | cut -f1))"
+    for th in 0 -1 0 -1; do
+      a=(--cpu-threads "$th"); [ "$th" = -1 ] && a=()
+      timeout 900 "$ENG" --model "$LQ" --tokens "@$P" --gen 128 --max-context 1024 --mtp "$G/$M" "${a[@]}" > "$OUT/lq.txt" 2>&1
+      say "lane $([ "$th" = 0 ] && echo off || echo on ): exit $? $(grep -E '^prompt' "$OUT/lq.txt" | sed 's/.*generated in/generated in/' | cut -c1-170)"
+      grep -E '^mtp:' "$OUT/lq.txt" | head -1 >> "$S"
+    done
+    rm -f "$LQ"
+  done
+  say '```'
+fi
+
 # 7. ref/gemma4.py on the real model over the same tokens: every layer against the engine's, and both sets of logits
 #    against llama.cpp's (which of the three is off)
 if want ref3 && [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then
@@ -692,7 +942,7 @@ if [[ ",$PARTS," == *",e2e,"* ]]; then
   du -sh "$HOME"/* "$EM"/* "$G"/* 2>/dev/null | sort -rh | head -25 >> "$S"
   [ -d "$EA/.git" ] || git clone -q "$(git -C "$REPO_DIR" remote get-url origin)" "$EA"
   git -C "$EA" fetch -q origin claude/project-thread-qh2o2e && git -C "$EA" checkout -q --force FETCH_HEAD &&
-    git -C "$EA" fetch -q origin claude/project-thread-hp0fp7 &&
+    git -C "$EA" fetch -q origin "${GITHUB_REF_NAME:-claude/project-thread-hp0fp7}" &&   # (the branch the run was started on)
     if git -C "$EA" -c user.name=e2e -c user.email=e2e@localhost merge -q --no-edit FETCH_HEAD > "$OUT/e2e-merge.txt" 2>&1; then
       say "checkout: the setup's branch $(git -C "$EA" rev-parse --short HEAD^1) + this one $(git -C "$EA" rev-parse --short HEAD^2 2>/dev/null)"
     else

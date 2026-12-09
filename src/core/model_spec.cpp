@@ -168,6 +168,9 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
     const int q_lora = (int) m.num("attention.q_lora_rank"), kv_lora = (int) m.num("attention.kv_lora_rank");
     const bool global_rope_freqs = first.find("rope_freqs.weight") != nullptr;
     const bool gemma = starts(out.arch, "gemma");
+    // (llama.cpp's rope types: NORM for these, NEOX for the others this reader meets)
+    const bool rope_norm = out.arch == "llama" || out.arch == "deepseek2" || out.arch == "deepseek" ||
+                           out.arch == "mistral3" || out.arch == "granitemoe" || out.arch == "glm4moe_norm";
 
     out.layers.resize((size_t) out.n_layer);
     for (int l = 0; l < out.n_layer; ++l) {
@@ -218,12 +221,15 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
             at.rope.n_rot = n_rot;
             at.rope.base = base;
         }
+        at.rope.neox = !rope_norm;
         at.q_norm = has(t, "attn_q_norm");
         at.k_norm = has(t, "attn_k_norm");
         at.sinks = has(t, "attn_sinks");
         at.output_gate = has(t, "attn_gate") && at.kind != AttnKind::GatedDeltaNet;
         if (gemma && (at.kind == AttnKind::Full || at.kind == AttnKind::Sliding) && at.q_norm)
             at.scale = 1.0f;   // (Gemma 3n / 4: the Q / K norms take the place of 1 / sqrt(d))
+        at.v_norm = gemma && at.q_norm && (at.kind == AttnKind::Full || at.kind == AttnKind::Sliding) &&
+                    (out.arch == "gemma4" || out.arch == "gemma3n");   // (V through an RMS norm without weights)
         // ---- the feed-forward
         FfnSpec& f = L.ffn;
         const bool exps = has(t, "ffn_gate_up_exps") || (has(t, "ffn_up_exps") && has(t, "ffn_down_exps"));
@@ -277,7 +283,7 @@ std::string describe(const ModelSpec& s) {
             k << " " << a.n_head << "/" << a.n_head_kv << " heads of " << a.head_k
               << (a.head_v != a.head_k ? "/" + std::to_string(a.head_v) : "") << (a.window ? ", window " + std::to_string(a.window) : "")
               << ", rope " << a.rope.n_rot << " base " << a.rope.base << (a.rope.freq_factors ? " (factors)" : "")
-              << (a.q_norm ? ", q/k norm" : "") << (a.v_is_k ? ", V = K" : "") << (a.sinks ? ", sinks" : "")
+              << (a.q_norm ? ", q/k norm" : "") << (a.v_is_k ? ", V = K" : "") << (a.v_norm ? ", V normed" : "") << (a.sinks ? ", sinks" : "")
               << (a.output_gate ? ", output gate" : "");
         const FfnSpec& f = l.ffn;
         k << " | " << name(f.kind);
