@@ -4355,6 +4355,22 @@ def mantissa_version() -> str:
     return (HERE / "VERSION").read_text(encoding="utf-8").strip() if (HERE / "VERSION").exists() else "?"
 
 
+def banner_model(a) -> str:
+    """The model the first line names: the config's (--bench, --report, a start: --config, else the most recently
+    used), or the one a setup was asked for (--model, --qwen-quant / --inkling-quant / --gemma4-quant); Qwen4-35B-A3B
+    where it is the only one this Mantissa runs; else "your model"."""
+    family = getattr(a, "family", None) or ("gemma4" if getattr(a, "gemma4_quant", None) else
+                                            "ik2" if getattr(a, "inkling_quant", None) else
+                                            "qwen" if getattr(a, "qwen_quant", None) else None)
+    if family is None and not (getattr(a, "setup", False) or getattr(a, "model", None)):
+        cfgs = [a.config] if getattr(a, "config", None) is not None else configs()
+        cfg = read_json(cfgs[0]) if cfgs else {}
+        family = config_family(cfg) if cfg else None
+    if family is None:
+        return QWEN_SHOWN if not (IK2_EXE.exists() or GEMMA4_EXE.exists()) else "your model"
+    return {"qwen": QWEN_SHOWN, "ik2": INKLING_SHOWN, "gemma4": GEMMA4_SHOWN}.get(family, "your model")
+
+
 def model_option(a) -> str | None:
     """--model as typed -> what the setup reads (in place): a.qwen_quant the files it names.  The error for a name it
     does not know, or for files --qwen-quant names otherwise; else None."""
@@ -4512,7 +4528,7 @@ def main() -> int:
         sys.stdout.flush()
         os.execve("/bin/sh", ["/bin/sh", str(HERE / "mantissa.sh"), *sys.argv[1:]], dict(os.environ, MANTISSA_SH="1"))
     version = mantissa_version()
-    say(f"v{version} - {QWEN_SHOWN} on your own GPU(s).")
+    say(f"v{version} - {banner_model(a)} on your own GPU(s).")
     if a.report:
         return report(version, a.config)
     if a.import_model:

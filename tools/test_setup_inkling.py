@@ -308,6 +308,24 @@ class Engine(unittest.TestCase):
         self.assertEqual(got, ["mantissa-ik2"])
 
 
+class Banner(unittest.TestCase):
+    """The first line names the model it is about: the config's for --bench, the one asked for by a setup."""
+
+    def test_named(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        cfg = d / "mantissa-gemma-4-26b-a4b.json"
+        cfg.write_text(json.dumps({"exe": "build/mantissa-gemma4", "installer": {"family": "gemma4"}}))
+        with patch.object(mantissa, "IK2_EXE", Path(__file__)):
+            self.assertEqual(mantissa.banner_model(args(config=cfg, setup=False)), "Gemma 4 26B-A4B")
+            self.assertEqual(mantissa.banner_model(args(config=None, setup=False, inkling_quant="UD-IQ1_S")),
+                             "Inkling 2 Mini")
+            self.assertEqual(mantissa.banner_model(args(config=None, setup=True, qwen_quant="qwen4-35b")),
+                             "Qwen4-35B-A3B")
+            with patch.object(mantissa, "configs", return_value=[]):
+                self.assertEqual(mantissa.banner_model(args(config=None, setup=True)), "your model")
+
+
 def fake_hf(check_ok=True, split=False, calls=None, problem="no GPU expert kernel for Q4_K"):
     """tools/hf_quant.py as Hugging Face would answer it for unsloth's Inkling 2 Mini repo (no network)."""
     hf = types.ModuleType("hf_quant")
