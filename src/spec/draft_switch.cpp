@@ -21,9 +21,11 @@ DraftSwitch::Drafter DraftSwitch::next() {
         //  only where DFlash 2 pays)
         const bool full = best_ == kMtp && full_streak_ >= (full_long_ ? kFullStreakLong : kFullStreak) &&
                           since >= kFullGap;
-        // DFlash 2's rounds falling to prose-like lengths: the MTP is tried soon
+        // DFlash 2's rounds falling to prose-like lengths: the MTP is tried soon (later after probes that kept DFlash 2
+        // on a far lead, until its rate falls)
+        if (short_x_ > 1 && rate_now() < hold_rate_ * (1.0 - kToMtp)) short_x_ = 1;
         const bool short_df = best_ == kDflash2 && seen_[kDflash2] >= kProbeRounds && df_len_ < kBackTokens &&
-                              since >= kShortGap;
+                              since >= (int64_t) kShortGap * short_x_;
         // (the first probe once the drafting drafter has a rate of its own to compare with)
         const bool first = seen_[other] == 0 && seen_[best_] >= kProbeRounds;
         if (first || (seen_[other] > 0 && (timer || full || short_df))) {
@@ -33,6 +35,7 @@ DraftSwitch::Drafter DraftSwitch::next() {
             probe_tok_ = probe_ms_ = 0.0;
             probe_seen_ = 0;
             probe_full_ = full && !timer && seen_[other] > 0;
+            probe_short_ = short_df && !timer && seen_[other] > 0;
             full_streak_ = 0;
         }
     }
@@ -62,6 +65,11 @@ void DraftSwitch::observe(Drafter d, int tokens, double ms, bool all_held) {
             const double w = seen_[d] == 1 ? 1.0 : kAlpha;
             tok_[d] += w * ((double) tokens - tok_[d]);
             ms_[d] += w * (ms - ms_[d]);
+            if (d == kDflash2) {
+                const double wn = now_ms_ == 0.0 ? 1.0 : kAlphaNow;
+                now_tok_ += wn * ((double) tokens - now_tok_);
+                now_ms_ += wn * (ms - now_ms_);
+            }
         } else {
             probe_tok_ += tokens;
             probe_ms_ += ms;
@@ -73,6 +81,7 @@ void DraftSwitch::observe(Drafter d, int tokens, double ms, bool all_held) {
     // (with the probe before it, when nothing switched since: a few rounds of DFlash 2 on structured text are all or
     //  little, and its lead there may be only ~20%)
     if (probe && probe_left_ == 0 && probe_out_ == 0 && probe_seen_ > 0) {
+        pooled_ = prev_seen_ > 0;
         tok_[d] = (probe_tok_ + prev_tok_) / (probe_seen_ + prev_seen_);
         ms_[d] = (probe_ms_ + prev_ms_) / (probe_seen_ + prev_seen_);
         prev_tok_ = probe_tok_;
@@ -90,15 +99,25 @@ void DraftSwitch::settle() {
     // both ways only on a clear lead (kToBlock, kToMtp): on text where the two are close the MTP stays, and DFlash 2
     // keeps the predictable stretches where the MTP's full rounds come near its rate; DFlash 2 gives way at once to
     // rounds as short as the MTP's
-    const bool go = best_ == kMtp ? tok_[kDflash2] >= kBlockTokens && theirs > mine * (1.0 + kToBlock)
-                                  : df_len_ < kBackTokens || theirs > mine * (1.0 + kToMtp);
+    // (a far lead overrides the lengths: DFlash 2 on two probes pooled whatever its rounds' length, and, when that
+    //  was what put it there, kept on short rounds while its rate now leads as far)
+    const bool far_in = pooled_ && theirs > mine * (1.0 + kToBlockFar);
+    const bool go = best_ == kMtp
+        ? theirs > mine * (1.0 + kToBlock) && (tok_[kDflash2] >= kBlockTokens || far_in)
+        : (df_len_ < kBackTokens && !(far_ && rate_now() >= theirs * (1.0 + kToBlockFar))) ||
+              theirs > mine * (1.0 + kToMtp);
     if (go) {
+        far_ = best_ == kMtp && tok_[kDflash2] < kBlockTokens;   // (DFlash 2 on the far lead alone)
         best_ = other;
         ++switches_;
         prev_tok_ = prev_ms_ = 0.0;   // (the other drafter is now the one drafting: its probes start again)
         prev_seen_ = 0;
         every_x_ = 1;
+        short_x_ = 1;
         full_long_ = false;
+    } else if (probe_short_) {
+        short_x_ = std::min(short_x_ * 2, kBackoffMax);
+        hold_rate_ = mine;
     } else if (probe_full_) {
         full_long_ = true;
     } else {
