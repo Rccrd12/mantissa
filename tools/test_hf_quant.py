@@ -88,6 +88,8 @@ class Names(unittest.TestCase):
         self.assertEqual(H.quant_of("gemma-4-26B-A4B-it-BF16-00001-of-00002.gguf"), "BF16")
         self.assertEqual(H.quant_of("gemma-4-26B-A4B-it-MXFP4_MOE.gguf"), "MXFP4_MOE")
         self.assertIsNone(H.quant_of("mmproj-BF16.gguf"))
+        self.assertIsNone(H.quant_of("mtp-gemma-4-26B-A4B-it.gguf"))
+        self.assertIsNone(H.quant_of("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"))
         self.assertIsNone(H.quant_of("model.gguf"))
 
 

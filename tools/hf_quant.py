@@ -71,10 +71,11 @@ def tree(repo: str, sha: str, opener=None) -> list[dict]:
 
 def quant_of(path: str) -> str | None:
     """A file's quant: its folder for a file in one (unsloth's shards: UD-Q4_K_XL/...-00001-of-00002.gguf), else the
-    end of its stem (gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf -> UD-Q4_K_XL); None for a projector (mmproj) or no match."""
+    end of its stem (gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf -> UD-Q4_K_XL); None for a projector (mmproj), a drafter (mtp*, the
+    MTP/ folder) or no match."""
     name = path.rsplit("/", 1)[-1]
-    if name.lower().startswith("mmproj"):
-        return None
+    if name.lower().startswith(("mmproj", "mtp")) or path.lower().startswith("mtp/"):
+        return None                                   # (a projector, a drafter: not a quant of the model)
     if "/" in path:
         return path.rsplit("/", 1)[0].rsplit("/", 1)[-1]
     stem = SHARD_RE.sub("", name)
