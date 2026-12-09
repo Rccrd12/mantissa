@@ -16,8 +16,8 @@ Double-click <code>Mantissa-Setup.exe</code>, start Mantissa from the Start menu
 <a href="docs/TROUBLESHOOTING.md"><b>Didn't work as expected?</b></a>
 </p>
 
-<p align="center"><img src="docs/media/mantissa-demo.gif" width="960" alt="Mantissa writing a Python script with Qwen4-35B-A3B (IQ3_XXS) at about 85 tok/s on an 8 GB laptop GPU, then its Monitor"><br>
-<sub>Real time, not sped up: Qwen4-35B-A3B IQ3_XXS on an RTX 5070 Laptop (8 GB) with 32 GB of RAM.</sub></p>
+<p align="center"><img src="docs/media/mantissa-demo.gif" width="960" alt="Mantissa writing a Python script with Qwen4-35B-A3B (IQ3_XXS) at about 110 tok/s on an 8 GB laptop GPU, then its Monitor"><br>
+<sub>Real time, not sped up: Qwen4-35B-A3B IQ3_XXS on an RTX 5070 Laptop (8 GB) with 32 GB of RAM, temperature 1.0, drafting Auto.</sub></p>
 
 Mantissa runs models that don't fit on your GPU from the GGUF files as Unsloth publishes them, computed as they are: no pruning, no requantizing. The experts that don't fit on the card stay in RAM, the ones the conversation is using are kept in VRAM, and the CPU computes the rest at the same time. Each model gets an engine built around its own shape, and each is plug and play: give it the model and a context size, and it picks the rest.
 
