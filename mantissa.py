@@ -262,9 +262,13 @@ QWEN_SHOWN = Q.SHOWN["qwen"]
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 
+ENGINE_TARGETS = ("mantissa", "mantissa-ik2", "mantissa-gemma4")   # (CMakeLists.txt: Qwen's, Inkling's, Gemma 4's)
+
+
 def exe_for_target(target: str) -> Path:
-    """The engine binary for a build target name ("mantissa")."""
-    return EXE
+    """The engine binary for a build target name ("mantissa", "mantissa-ik2", "mantissa-gemma4")."""
+    return {"mantissa": EXE, "mantissa-ik2": IK2_EXE, "mantissa-gemma4": GEMMA4_EXE}.get(
+        target, BUILD / (target + (".exe" if WIN else "")))
 
 
 PACK_FILES = ("index.txt", "native_experts.txt", "dense.bin", "tokenizer/vocab.json", "tokenizer/merges.txt",
@@ -1019,9 +1023,12 @@ def toolchain_for(archs, nvcc_given: str | None, hc_given: str | None) -> tuple:
 def build_step(a, pc, llama: Path, target: str = "mantissa") -> dict:
     step(4, "the engine")
     pre = prebuilt()
-    if pre and target == "mantissa":                   # (Mantissa for Windows: check_pc saw it runs on these GPUs)
+    if pre:                                            # (Mantissa for Windows: check_pc saw it runs on these GPUs)
+        exe = exe_for_target(target)
+        if not exe.exists():
+            fail(f"this Mantissa came without the engine {exe.name}", "install Mantissa again")
         ok("engine: ready for this GPU, nothing to compile" if in_window() else
-           f"engine: prebuilt for " + ", ".join(f"sm_{x}" for x in pre.get("archs") or []) + f": {EXE}")
+           f"engine: prebuilt for " + ", ".join(f"sm_{x}" for x in pre.get("archs") or []) + f": {exe}")
         return pre
     src = S.source_hash(S.ENGINE_SOURCES)              # src/, include/, third_party/ggml, CMakeLists.txt
     meta = read_json(STAMP)
@@ -1037,14 +1044,23 @@ def build_step(a, pc, llama: Path, target: str = "mantissa") -> dict:
     return compile_engine(pc["archs"], [g["index"] for g in pc["gpus"]], pc["nvcc"], hc, llama, src, target=target)
 
 
+def engine_step(a, pc: dict, target: str, g: dict) -> None:
+    """Inkling's and Gemma 4's step 4: their engine - the one Mantissa for Windows came with (prebuilt), else compiled
+    here as Qwen's is (step 3's llama.cpp source and Python packages first, then build_step's CMake target, kept in
+    build/MANTISSA-BUILD.json's "targets")."""
+    build_step(a, pc, ROOT / "third_party" / "llama.cpp" if prebuilt() else tools_step(a), target)
+    ok(f"engine: {exe_for_target(target).name}, for {g['name']}")
+
+
 def refresh_engine(cfg: dict) -> None:
     """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed."""
     meta = read_json(STAMP)
     exe = Path(cfg["exe"]).resolve()
-    if not meta or exe != EXE.resolve() or meta.get("prebuilt"):   # (prebuilt: a new release installs a new one)
+    target = next((t for t in ENGINE_TARGETS if exe_for_target(t).resolve() == exe), None)
+    if not meta or target is None or meta.get("prebuilt"):   # (prebuilt: a new release installs a new one)
         return
     src = S.source_hash(S.ENGINE_SOURCES)
-    if meta.get("src") == src and "mantissa" in (meta.get("targets") or ["mantissa"]):
+    if meta.get("src") == src and target in (meta.get("targets") or ["mantissa"]):
         return
     say("  The engine's source changed since it was compiled (an update): compiling what changed ...")
     nvcc, llama = meta.get("nvcc"), Path(meta.get("llama") or ROOT / "third_party" / "llama.cpp")
@@ -1055,7 +1071,7 @@ def refresh_engine(cfg: dict) -> None:
              "not started",
              f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
     gpu_ids = meta.get("gpu_ids") or (cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [0])
-    compile_engine(meta["archs"], gpu_ids, nvcc, meta.get("host_compiler"), llama, src, soft=True, target="mantissa")
+    compile_engine(meta["archs"], gpu_ids, nvcc, meta.get("host_compiler"), llama, src, soft=True, target=target)
 
 
 # ------------------------------------------------------------------------------------------------ 5. the model
@@ -2546,10 +2562,7 @@ def set_up_inkling(a, prev: dict, pc: dict | None, before: dict | None = None) -
         models = ask_models_dir(models, gb + 1, INKLING_DIR)
     d = models / INKLING_DIR
     ok(f"model folder: {d}")
-    step(4, "the engine")                              # 4
-    if not IK2_EXE.exists():
-        fail(f"Inkling 2 Mini's engine is missing ({IK2_EXE})", "install Mantissa again")
-    ok(f"engine: {IK2_EXE.name}, for {g['name']}")
+    engine_step(a, pc, "mantissa-ik2", g)              # (3), 4
     gguf = inkling_model_step(a, d, quant)             # 5
     if gguf is None:
         return None
@@ -2960,10 +2973,7 @@ def set_up_gemma4(a, prev: dict, pc: dict | None, before: dict | None = None) ->
         models = ask_models_dir(models, gb + 1, GEMMA4_DIR)
     d = models / GEMMA4_DIR
     ok(f"model folder: {d}")
-    step(4, "the engine")                              # 4
-    if not GEMMA4_EXE.exists():
-        fail(f"{GEMMA4_SHOWN}'s engine is missing ({GEMMA4_EXE})", "install Mantissa again")
-    ok(f"engine: {GEMMA4_EXE.name}, for {g['name']}")
+    engine_step(a, pc, "mantissa-gemma4", g)           # (3), 4
     gguf = gemma4_model_step(a, d, quant)              # 5
     if gguf is None:
         return None

@@ -195,15 +195,18 @@ class SetUp(unittest.TestCase):
                 patch.object(mantissa, "check_pc", return_value={"gpus": gpus}), \
                 patch.object(mantissa, "inkling_whole", lambda p: p.is_file()), \
                 patch.object(mantissa, "write_run_script", lambda p, port: self.d / "run.bat"), \
+                patch.object(mantissa, "engine_step") as engine, \
                 patch.object(mantissa, "configs", return_value=[]), \
                 patch.dict(sys.modules, {"strata_tokenizer": st}), \
                 patch.object(mantissa, "step"), patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
             cfg = mantissa.set_up(args(models_dir=str(models)), {})
+        seen["engine"] = engine.call_args[0][2]
         return cfg, seen
 
     def test_a_setup(self):
         cfg_path, seen = self.run_setup([GPU(120, 8.0, 0)])
         self.assertEqual(seen["questions"], ["Which model?", "Which file?", "Context?"])
+        self.assertEqual(seen["engine"], "mantissa-ik2")
         self.assertEqual(seen["files"], ["UD-Q4_K_XL  17.6 GB", "Another file ..."])
         self.assertEqual(seen["contexts"], ["16K tokens", "32K tokens", "64K tokens", "128K tokens", "256K tokens",
                                             "512K tokens", "1M tokens"])   # (8 GB too: the KV rows grow with the chat)
@@ -267,6 +270,42 @@ class SetUp(unittest.TestCase):
                                                                        "unsloth/Inkling-2-Mini-GGUF", mantissa.INKLING_FILE))
         self.assertEqual(mantissa.file_url(m, mantissa.INKLING_FILE),
                          "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-Q4_K_XL.gguf")
+
+
+class Engine(unittest.TestCase):
+    """Inkling's and Gemma 4's engines: the prebuilt ones (Mantissa for Windows), else compiled as Qwen's is - their
+    CMake target, recorded in the stamp's targets; an update compiles the one a config runs."""
+
+    def test_compiled_where_none_came_with_mantissa(self):
+        calls = []
+        with patch.object(mantissa, "prebuilt", return_value={}), \
+                patch.object(mantissa, "tools_step", return_value=Path("llama")), \
+                patch.object(mantissa, "build_step", lambda a, pc, llama, target: calls.append((llama, target))), \
+                patch.object(mantissa, "ok"):
+            mantissa.engine_step(args(), {"gpus": []}, "mantissa-ik2", {"name": "RTX"})
+            mantissa.engine_step(args(), {"gpus": []}, "mantissa-gemma4", {"name": "RTX"})
+        self.assertEqual(calls, [(Path("llama"), "mantissa-ik2"), (Path("llama"), "mantissa-gemma4")])
+        self.assertEqual((mantissa.exe_for_target("mantissa-ik2"), mantissa.exe_for_target("mantissa-gemma4")),
+                         (mantissa.IK2_EXE, mantissa.GEMMA4_EXE))
+
+    def test_prebuilt_without_it(self):
+        with patch.object(mantissa, "prebuilt", return_value={"prebuilt": True, "archs": [86]}), \
+                patch.object(mantissa, "IK2_EXE", Path("/nowhere/mantissa-ik2")), patch.object(mantissa, "step"), \
+                patch.object(mantissa, "fail", side_effect=SystemExit) as fail:
+            with self.assertRaises(SystemExit):
+                mantissa.build_step(args(), {"archs": [86]}, Path("llama"), "mantissa-ik2")
+        self.assertIn("without the engine mantissa-ik2", fail.call_args[0][0])
+
+    def test_an_update_compiles_the_configs_engine(self):
+        got = []
+        with patch.object(mantissa, "read_json", return_value={"src": "old", "archs": [86], "nvcc": __file__,
+                                                               "llama": str(Path(__file__).parent),
+                                                               "targets": ["mantissa", "mantissa-ik2"]}), \
+                patch.object(mantissa.S, "source_hash", return_value="new"), \
+                patch.object(mantissa, "compile_engine", lambda *x, **k: got.append(k["target"])), \
+                patch.object(mantissa, "say"), patch.object(Path, "exists", lambda p: True):
+            mantissa.refresh_engine({"exe": str(mantissa.IK2_EXE), "gpu": [0]})
+        self.assertEqual(got, ["mantissa-ik2"])
 
 
 def fake_hf(check_ok=True, split=False, calls=None, problem="no GPU expert kernel for Q4_K"):

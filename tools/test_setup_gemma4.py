@@ -170,6 +170,7 @@ class SetUp(unittest.TestCase):
                 patch.object(mantissa, "gemma4_hf_form", return_value=None), \
                 patch.object(mantissa, "write_run_script", lambda p, port: self.d / "run.bat"), \
                 patch.object(mantissa, "gemma4_mtp_step", return_value=None), \
+                    patch.object(mantissa, "engine_step"), \
                 patch.object(mantissa, "configs", return_value=[]), \
                 patch.dict(sys.modules, {"strata_tokenizer": st}), \
                 patch.object(mantissa, "step"), patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
@@ -225,7 +226,9 @@ class SetUp(unittest.TestCase):
                     patch.object(mantissa, "gemma4_tokenizer_step", lambda d, g: d / "gemma4" / "tokenizer"), \
                     patch.object(mantissa, "write_run_script", lambda p, port: self.d / "run.bat"), \
                     patch.object(mantissa, "gemma4_mtp_step", return_value=None), \
+                    patch.object(mantissa, "engine_step"), \
                 patch.object(mantissa, "gemma4_mtp_step", return_value=None), \
+                    patch.object(mantissa, "engine_step"), \
                     patch.object(mantissa, "configs", return_value=[]), \
                     patch.object(mantissa, "step"), patch.object(mantissa, "ok"), patch.object(mantissa, "say"):
                 cfg = json.loads(mantissa.set_up(a, {}).read_text())
