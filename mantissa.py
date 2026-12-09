@@ -164,7 +164,8 @@ QWEN4_MTP_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_mtp.json"
 # before the others) and its other Q3 and Q4 quants, each in tools/qwen/download_qwen4_35b_<key>.json
 # (Q.qwen4_manifest_name).  All are served under the same name; their second shard, the n-gram table, is the same file
 # in all of them (one sha256: linked, not downloaded again).
-QWEN_UNSLOTH = {key: (f"Qwen4-35B-A3B-{quant}", ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key), QWEN4_MODEL_NAME)
+QWEN_UNSLOTH = {key: (Q.QWEN4_FOLDERS.get(key, f"Qwen4-35B-A3B-{quant}"), ROOT / "tools" / "qwen" /
+                      Q.qwen4_manifest_name(key), QWEN4_MODEL_NAME)
                 for key, quant in Q.QWEN4_QUANTS.items()}
 QWEN_QUANTS = tuple(QWEN_UNSLOTH)      # (the setup's menu, smallest first, and what --qwen-quant takes)
 QWEN_KEYS = QWEN_QUANTS
@@ -3297,7 +3298,9 @@ def qwen_entry(quant: str = QWEN4) -> dict:
             "ngram_gb": man["files"][man["ngram"]][0] / 1e9,
             "memory_gb": float(man.get("memory_gb") or 47),
             "experts_gib": float(man.get("experts_gib") or 0) or None,
-            "contexts": man.get("contexts"), "vision": man.get("vision")}
+            "contexts": man.get("contexts"), "vision": man.get("vision"),
+            "external": bool(man.get("external")), "local": man.get("local"),
+            "publisher": man.get("publisher", "unsloth"), "license": man.get("license")}
 
 
 def qwen_kv_gb(ctx: int, quant: str = QWEN4, kv: str = QWEN_KV) -> float:
@@ -3339,6 +3342,9 @@ def qwen_dir(a, models: Path, prev: dict, quant: str = QWEN4) -> Path:
     <models folder>/Qwen4-35B-A3B-UD-Q4_K_S."""
     if a.model_dir:
         return Path(a.model_dir).expanduser().resolve()
+    local = qwen_entry(quant).get("local")
+    if local:                                          # (a GGUF on this PC: used where it is, the pack beside it)
+        return Path(local)
     args = prev.get("args") or []
     if "--native" in args[:-1] and ((prev.get("installer") or {}).get("qwen_quant") or QWEN4) == quant:
         d = Path(args[args.index("--native") + 1]).parent
@@ -3615,6 +3621,11 @@ def qwen_model_step(a, d: Path, quant: str = QWEN4, models: Path | None = None, 
         other = window_find_quants(a, models, quant, float(m["download_gb"]) + extra_gb)
         if other != quant:
             return other                               # (another quant on this PC: set_up_qwen goes on with it)
+    if m.get("local"):                                 # (a GGUF on this PC: nowhere to download it from)
+        gone = [f for f in files if file_incomplete(m, f)]
+        if gone:
+            fail(f"{gone[0]}: {file_incomplete(m, gone[0])} - it was set up from this file on this PC",
+                 f"put it back, or set it up again: {ME} --setup --qwen-gguf <the file>")
     find_on_pc(a, wanted)
     missing = [f for f in files if file_incomplete(m, f)]
     if missing and not offer_download(a, Q.shown("qwen", quant, m["download_gb"]), d, files, m, extra_gb):
@@ -4201,6 +4212,11 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: flo
     Qwen4-35B-A3B, the one this PC's RAM and VRAM fit best recommended (recommended_qwen_quant), the setup's before the
     default; --yes: the recommended one on a first setup, else the same as before."""
     given = getattr(a, "qwen_quant", None)
+    if getattr(a, "qwen_gguf", None):
+        return qwen_local(a.qwen_gguf)
+    repo = getattr(a, "qwen_repo", None)
+    if repo and repo.strip().lower() != Q.QWEN4_HF_REPO.lower():
+        return qwen_external(repo, given or ask_another(repo.strip(), QWEN_SHOWN, []))
     if given:
         return qwen_quant_key(given)
     before = str((prev.get("installer") or {}).get("qwen_quant") or "").lower()
@@ -4223,12 +4239,24 @@ def choose_qwen_quant(a, prev: dict, ram_gib: float | None = None, vram_gib: flo
     default = keys.index(before) if before in keys else keys.index(rec) if rec in keys else 0
     options.append(("Another file ...", None, "Another of unsloth's files for this model, read from Hugging Face: not "
                                               "tried by Mantissa, its header checked before the download."))
+    typed = not in_window() and sys.stdin is not None and sys.stdin.isatty()   # (a name typed: the terminal's setup)
+    if typed:
+        options.append(("A file of anyone else's ...", None, "A fine-tune or a quant of Qwen4-35B-A3B from another "
+                        "Hugging Face repository, or a GGUF on this PC: its header checked first; not measured by "
+                        "Mantissa, it may run slower or answer worse."))
     pick = choose("Which quant?", ["The smaller, the faster on a small GPU; the larger, the closer to the full model.",
                                    f"This PC: {ram_gib:.0f} GB of RAM, {vram_gib:.0f} GB of VRAM."],
                   options, default, a.yes)
     if pick < len(keys):
         return keys[pick]
-    return qwen_another(ask_another(Q.QWEN4_HF_REPO, QWEN_SHOWN, [Q.QWEN4_QUANTS[k] for k in keys]))
+    if pick == len(keys):
+        return qwen_another(ask_another(Q.QWEN4_HF_REPO, QWEN_SHOWN, [Q.QWEN4_QUANTS[k] for k in keys]))
+    where = typed_answer("A Hugging Face repository (ORG/NAME, e.g. synthetic0x/Qwen4-35B-A3B-Heretic-GGUF) or a GGUF "
+                         "file on this PC")
+    if Path(where).expanduser().suffix.lower() == ".gguf" or Path(where).expanduser().is_file():
+        return qwen_local(where)
+    repo = hf_repo_of(where)
+    return qwen_external(repo, ask_another(repo, QWEN_SHOWN, []))
 
 
 def qwen_sync() -> None:
@@ -4237,8 +4265,8 @@ def qwen_sync() -> None:
     global QWEN_QUANTS, QWEN_KEYS
     for key, quant in Q.QWEN4_QUANTS.items():
         if key not in QWEN_UNSLOTH:
-            QWEN_UNSLOTH[key] = (f"Qwen4-35B-A3B-{quant}", ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key),
-                                 QWEN4_MODEL_NAME)
+            QWEN_UNSLOTH[key] = (Q.QWEN4_FOLDERS.get(key, f"Qwen4-35B-A3B-{quant}"),
+                                 ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key), QWEN4_MODEL_NAME)
     QWEN_QUANTS = QWEN_KEYS = tuple(QWEN_UNSLOTH)
 
 
@@ -4287,6 +4315,167 @@ def qwen_another(quant: str) -> str:
     return key
 
 
+# ------------------------------------------------------------------ anyone else's Qwen4-35B-A3B files
+# A fine-tune's GGUF (an abliterated one, synthetic0x's Heretic...) or a quant of one's own: from another Hugging Face
+# repository (--qwen-repo, "A file of anyone else's" in the menu) or a GGUF on this PC (--qwen-gguf).  The engine runs
+# what its header says it can (tools/hf_quant.py: the architecture, the experts' types, the n-gram table's, the head's
+# and the token embedding's, the geometry the Qwen4 engine is built for), the rest is refused before the download.  The
+# n-gram table is read from whichever file holds it (one file, or a shard of its own as unsloth's); the vision tower is
+# unsloth's (the same tower: a fine-tune of the text model leaves it); the drafters are Qwen's own (MTP) and RadixArk's
+# (DFlash 2), trained on Qwen's weights.
+EXTERNAL_NOTE = ("Not one of the files Mantissa lists, and not measured by Mantissa: the engine runs it because its "
+                 "header says it can, but it may be slower or answer worse than the listed quants, and the drafters "
+                 "(MTP, DFlash 2), trained on Qwen's own weights, may guess fewer of a fine-tune's tokens.")
+
+
+def typed_answer(question: str) -> str:
+    """(The terminal's setup) a line typed in answer, or the setup stops."""
+    try:
+        got = input(f"{question}: ").strip().strip('"')
+    except EOFError:
+        got = ""
+    if not got:
+        fail("nothing was given", f"run {ME} --setup again with --qwen-repo ORG/NAME or --qwen-gguf <file>")
+    return got
+
+
+def hf_repo_of(text: str) -> str:
+    """ORG/NAME from what was typed: the repository itself, or its page's address (https://huggingface.co/ORG/NAME...)."""
+    t = text.strip().removeprefix("hf:")
+    m = re.match(r"^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/([^/\s]+)/([^/\s?#]+)", t)
+    repo = f"{m.group(1)}/{m.group(2)}" if m else t.strip("/")
+    if not re.fullmatch(r"[A-Za-z0-9][\w.-]*/[\w.-]+", repo):
+        fail(f"{text}: not a Hugging Face repository", "give it as ORG/NAME, e.g. synthetic0x/Qwen4-35B-A3B-Heretic-GGUF")
+    return repo
+
+
+def external_problems(c: dict) -> list:
+    """What stops the Qwen4 engine on a file of anyone else's (hf_quant's check: its own problems, then the model's)."""
+    out = list(c.get("problems") or [])
+    if c.get("architecture") != "qwen4exp":
+        out.append(f"it is not Qwen4-35B-A3B (its architecture: {c.get('architecture')}); the Qwen4 engine runs qwen4exp")
+    elif not c.get("ple_file"):
+        out.append("its n-gram table (per_layer_token_embd.weight) is in none of its files")
+    return out
+
+
+def write_external(key: str, man: dict) -> str:
+    """A file of anyone else's: its manifest written beside the listed ones (tools/qwen, Q.qwen4_manifest_name) and
+    added to the setup's quants.  Its key."""
+    path = ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(man, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    Q.qwen4_hf_register(path.parent)
+    qwen_sync()
+    return key
+
+
+def qwen_external(repo: str, quant: str) -> str:
+    """A quant of Qwen4-35B-A3B in another Hugging Face repository than unsloth's, `quant` as typed: looked up, its
+    header checked (it fails saying what the engine would not run), the note said (EXTERNAL_NOTE), its manifest written
+    (key qwen4-35b-hf-<repo>-<quant>).  Its key."""
+    import hf_quant
+    repo = hf_repo_of(repo)
+    say(f"  Looking at {repo}'s {quant} on Hugging Face (its header only) ...")
+    try:
+        have = repo_quants(repo)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"{repo} could not be read on Hugging Face ({e})", "check its name and the connection")
+    hit = quant_named(have, quant)
+    if hit is None:
+        fail(f"{repo} has no file {quant}", "it has: " + (", ".join(have) or "no GGUF file Mantissa recognises"))
+    try:
+        m = hf_quant.manifest(repo, hit)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"{repo}'s {hit} could not be looked at ({e})", "try again, or choose another file")
+    c = m.get("check") or {}
+    problems = external_problems(c)
+    if problems:
+        fail(f"{repo}'s {hit} would not run here: " + "; ".join(problems), "choose another file")
+    org, variant = repo.split("/", 1)[0], Q.repo_model(repo)
+    key = Q.qwen4_hf_key(hit, repo)
+    size = sum(v[0] for v in m["files"].values())
+    types = sorted(c.get("types") or {})
+    ok(f"{repo} {hit}: {size / 1e9:.1f} GB, its header checked - not tried by Mantissa yet")
+    warn(EXTERNAL_NOTE)
+    base = read_json(QWEN_UNSLOTH[QWEN4][1])
+    return write_external(key, {
+        "_": f"Qwen4-35B-A3B as {org} publishes it ({repo}, {hit}), read by the setup from the Hugging Face API (at "
+             f"{m['revision']}; each sha256 the file's LFS oid) and its header checked by tools/hf_quant.py: not made by "
+             "unsloth, not tried by Mantissa.  The n-gram table: the file that holds it.  The vision tower: unsloth's.",
+        "key": key, "external": True, "publisher": org, "variant": variant,
+        "name": f"Qwen4-35B-A3B-{org}-{variant}-{hit}", "model": "Qwen4-35B-A3B", "quant": hit, "repo": repo,
+        "revision": m["revision"], "folder": m.get("folder", ""),
+        "about": f"{org}'s {variant} {hit}: experts in " + ", ".join(types) + " - not made by unsloth, not measured by "
+                 "Mantissa", "memory_gb": m.get("memory_gb"), "experts_gib": m.get("experts_gib"),
+        "files": m["files"], "ngram": c["ple_file"], "vision": base.get("vision"),
+        "hf_quant": {"types": c.get("types"), "named_types": c.get("named_types"), "checked": time.strftime("%Y-%m-%d")}})
+
+
+def file_sha256(path: Path) -> str:
+    """A file's sha256, read once with the setup's bar, and remembered as checked (VERIFIED) for the steps after."""
+    import hashlib
+    h, st = hashlib.sha256(), path.stat()
+    say(f"  reading {path.name}'s sha256 (once) ...")
+    tick = bytes_bar(f"reading {path.name}", st.st_size)
+    try:
+        with open(path, "rb") as f:
+            for b in iter(lambda: f.read(64 << 20), b""):
+                h.update(b)
+                tick(len(b))
+    finally:
+        tick(None)
+    book = read_json(path.parent / VERIFIED)
+    book[path.name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    try:
+        (path.parent / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
+    except OSError:
+        pass                                           # (read again next time)
+    return h.hexdigest()
+
+
+def qwen_local(gguf: str) -> str:
+    """A Qwen4-35B-A3B GGUF on this PC (its only file, or any of its shards): its header checked (it fails saying what
+    the engine would not run), the note said, its files' sha256 read once, its manifest written (key
+    qwen4-35b-local-<its name>; "local": its folder, where the pack is written too).  Its key."""
+    import hf_quant
+    import gguf_inspect as GI
+    p = Path(gguf).expanduser()
+    if not p.is_file():
+        fail(f"{p}: no such file", "give the GGUF file itself (its first shard, when it is split)")
+    p = p.resolve()
+    first = Path(GI.shard_names(str(p))[0])
+    say(f"  Looking at {first.name} (its header only) ...")
+    try:
+        c = hf_quant.check_local(first)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"{first.name} could not be read as a GGUF ({e})", "give a GGUF file of Qwen4-35B-A3B")
+    problems = external_problems(c)
+    if problems:
+        fail(f"{first.name} would not run here: " + "; ".join(problems), "choose another file")
+    if not os.access(first.parent, os.W_OK):
+        fail(f"{first.parent} is not writable: the pack is written next to the GGUF file",
+             "move the file to a folder of its own that can be written")
+    stem = re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", first.name, flags=re.IGNORECASE)
+    quant = Q.repo_model(stem)                         # (its name past the model's: MyMix-Q4_K_M)
+    key = Q.qwen4_local_key(first.name)
+    shards = [Path(n) for n in GI.shard_names(str(first))]
+    ok(f"{first.name}: {sum(f.stat().st_size for f in shards) / 1e9:.1f} GB, its header checked - not tried by Mantissa")
+    warn(EXTERNAL_NOTE)
+    base = read_json(QWEN_UNSLOTH[QWEN4][1])
+    types = sorted(c.get("types") or {})
+    return write_external(key, {
+        "_": f"Qwen4-35B-A3B in a GGUF on this PC ({first}), its header checked by tools/hf_quant.py and its sha256 read "
+             "by the setup: not made by unsloth, not tried by Mantissa.  The vision tower: unsloth's.",
+        "key": key, "external": True, "publisher": "local", "variant": "", "local": str(first.parent),
+        "name": f"local-{stem}", "model": "Qwen4-35B-A3B", "quant": quant, "repo": None, "revision": "local",
+        "folder": "", "about": f"a GGUF on this PC: experts in {', '.join(types)} - not measured by Mantissa",
+        "memory_gb": round(sum(f.stat().st_size for f in shards) / 1e9), "experts_gib": c.get("experts_gib"),
+        "files": {f.name: [f.stat().st_size, file_sha256(f)] for f in shards}, "ngram": c["ple_file"],
+        "vision": base.get("vision"),
+        "hf_quant": {"types": c.get("types"), "named_types": c.get("named_types"), "checked": time.strftime("%Y-%m-%d")}})
+
+
 def ask_models_dir(models: Path, need_gb: float, sub: str) -> Path:
     """(The setup in Mantissa for Windows' window: tools/setup_web.py) where the models go - the page's folder card,
     typed or picked with Windows' folder dialog, checked for room (need_gb, less what is in <folder>/sub) - instead of
@@ -4333,8 +4522,14 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
     if vram + total < m["memory_gb"]:
         warn(f"{vram:.0f} GB of VRAM and {total:.0f} GB of RAM: below the ~{m['memory_gb']:.0f} GB that hold all of its "
              "experts - the engine reads the others from the SSD when they are routed (slower)")
-    ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - unsloth's GGUF of Qwen4-35B-A3B "
-       "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)")
+    if m.get("external"):
+        ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - "
+           + (f"{m['publisher']}'s GGUF of Qwen4-35B-A3B" if not m.get("local") else "a GGUF on this PC")
+           + (f" ({m['license']})" if m.get("license") else ""))
+        warn(EXTERNAL_NOTE)
+    else:
+        ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - unsloth's GGUF of Qwen4-35B-A3B "
+           "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)")
     rec = tier["context"]
     card = min(g["vram_gb"] for g in pc["gpus"])
     ctx = choose_context(a, prev_ctx, QWEN4_CONTEXTS, rec, lambda c: qwen4_kv_text(c, card, quant))
@@ -4509,6 +4704,13 @@ def main() -> int:
                          "UD-IQ3_XXS (~29 GB) ... "
                          "qwen4-35b-q4_k_xl = UD-Q4_K_XL (~36 GB); the same as --model <key>.  Not given: asked, the "
                          "one this PC's GPU and RAM fit recommended")
+    ap.add_argument("--qwen-repo", metavar="ORG/NAME",
+                    help="Qwen4-35B-A3B's files from another Hugging Face repository than unsloth's (a fine-tune, "
+                         "someone's own quants), --qwen-quant one of its quants (else asked): its header checked first. "
+                         "Not measured by Mantissa: it may be slower or answer worse than the listed quants")
+    ap.add_argument("--qwen-gguf", metavar="FILE",
+                    help="a Qwen4-35B-A3B GGUF on this PC (its first shard, when split), used where it is: its header "
+                         "checked first, the pack written beside it. Not measured by Mantissa")
     ap.add_argument("--model-dir", help="use the model's files you already have: their folder; it must be writable - "
                                         "the pack is written inside it")
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "
@@ -4566,6 +4768,14 @@ def main() -> int:
     why = model_option(a)
     if why:
         ap.error(why)
+    if a.qwen_repo or a.qwen_gguf:                     # (anyone else's Qwen4-35B-A3B files: a setup of the Qwen4 engine)
+        if a.qwen_repo and a.qwen_gguf:
+            ap.error("--qwen-repo downloads from Hugging Face, --qwen-gguf takes a file on this PC: give one of them")
+        if a.qwen_gguf and a.qwen_quant:
+            ap.error("--qwen-gguf is the file itself: --qwen-quant names a quant of a repository")
+        if getattr(a, "family", None) not in (None, "qwen") or a.inkling_quant or a.gemma4_quant:
+            ap.error("--qwen-repo and --qwen-gguf are Qwen4-35B-A3B's files")
+        a.family, a.setup = "qwen", True
     if a.vram_reserve_mib is not None and a.vram_reserve_mib < 0:
         ap.error("--vram-reserve-mib takes a number of MiB, 0 or more, e.g. --vram-reserve-mib 2048")
     if a.config is not None and not a.config.is_file():

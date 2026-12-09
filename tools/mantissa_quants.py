@@ -10,6 +10,7 @@ Three families: "qwen" (Qwen4-35B-A3B on the `mantissa` engine's Qwen path), "ik
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 FAMILIES = ("qwen", "ik2", "gemma4")
@@ -140,32 +141,82 @@ OTHERS = {("qwen", key): f"{QWEN4_MAKERS.get(key, 'unsloth')} {quant}" for key, 
 QWEN4_HF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 QWEN4_HF_PREFIX = "qwen4-35b-hf-"
 QWEN4_MANIFESTS = Path(__file__).resolve().parent / "qwen"
+# A Qwen4-35B-A3B file of anyone else's (a fine-tune's, a quant of one's own): from another Hugging Face repository
+# (--qwen-repo; its key qwen4-35b-hf-<repo_slug>-<quant>) or a GGUF on this PC (--qwen-gguf; its key
+# qwen4-35b-local-<its name>), its header checked as unsloth's others are, its manifest written beside them the same
+# way.  Not made by unsloth nor measured by Mantissa: the setup says so (mantissa.py EXTERNAL_NOTE), the Models page
+# names who made it.  {key: what users see after the model's name}, and their folders' names
+QWEN4_LOCAL_PREFIX = "qwen4-35b-local-"
+QWEN4_EXTERNAL: set = set()
+QWEN4_FOLDERS: dict = {}
 
 
-def qwen4_hf_key(quant: str) -> str:
-    """The setup's key for another of unsloth's files, read from Hugging Face: qwen4-35b-hf-ud-q6_k."""
+def slug(text: str) -> str:
+    """`text` as a piece of a key: lower case, every run of other characters than a-z 0-9 _ . one "-"."""
+    return re.sub(r"[^a-z0-9_.]+", "-", str(text).lower()).strip("-.") or "x"
+
+
+def repo_model(repo: str) -> str:
+    """What a repository's name says past the model's own: "Heretic" for synthetic0x/Qwen4-35B-A3B-Heretic-GGUF, the
+    name itself when it says nothing more."""
+    name = repo.split("/", 1)[-1]
+    name = re.sub(r"[-_.]?gguf$", "", name, flags=re.IGNORECASE)
+    rest = re.sub(r"^qwen[-_.]?4[-_.]?35b[-_.]?a3b[-_.]?", "", name, flags=re.IGNORECASE)
+    return rest or name
+
+
+def repo_slug(repo: str) -> str:
+    """A repository in a key: synthetic0x/Qwen4-35B-A3B-Heretic-GGUF -> synthetic0x-heretic."""
+    org = repo.split("/", 1)[0] if "/" in repo else ""
+    return slug(f"{org}-{repo_model(repo)}" if org else repo_model(repo))
+
+
+def qwen4_hf_key(quant: str, repo: str | None = None) -> str:
+    """The setup's key for a file read from Hugging Face: another of unsloth's, qwen4-35b-hf-ud-q6_k; another
+    repository's, qwen4-35b-hf-synthetic0x-heretic-iq4_xs."""
+    if repo and repo.lower() != QWEN4_HF_REPO.lower():
+        return f"{QWEN4_HF_PREFIX}{repo_slug(repo)}-{slug(quant)}"
     return QWEN4_HF_PREFIX + quant.strip().lower()
 
 
+def qwen4_local_key(name: str) -> str:
+    """The setup's key for a GGUF on this PC, by its file's name (the first shard's, without -00001-of-0000N):
+    Qwen4-35B-A3B-MyMix-Q4_K_M.gguf -> qwen4-35b-local-mymix-q4_k_m."""
+    stem = re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", name, flags=re.IGNORECASE)
+    return QWEN4_LOCAL_PREFIX + slug(repo_model(stem))
+
+
 def qwen4_hf_register(folder=None) -> list:
-    """The manifests of other files a setup read from Hugging Face (download_qwen4_35b_hf-*.json in tools/qwen) added
-    to QWEN4_QUANTS, OTHERS and QWEN4_NOT_RECOMMENDED, the smallest first: their keys."""
+    """The manifests of other files a setup read from Hugging Face or this PC (download_qwen4_35b_hf-*.json,
+    download_qwen4_35b_local-*.json in tools/qwen) added to QWEN4_QUANTS, OTHERS and QWEN4_NOT_RECOMMENDED - anyone
+    else's to QWEN4_EXTERNAL and QWEN4_MAKERS too -, the smallest first: their keys."""
     global QWEN4_NOT_RECOMMENDED
     found = []
-    for p in sorted(Path(folder or QWEN4_MANIFESTS).glob("download_qwen4_35b_hf-*.json")):
+    folder = Path(folder or QWEN4_MANIFESTS)
+    for p in sorted([*folder.glob("download_qwen4_35b_hf-*.json"), *folder.glob("download_qwen4_35b_local-*.json")]):
         try:
             m = json.loads(p.read_text(encoding="utf-8"))
             quant, gb = str(m["quant"]), sum(v[0] for v in m["files"].values())
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             continue
-        key = QWEN4_HF_PREFIX + p.stem[len("download_qwen4_35b_hf-"):]
-        if key == qwen4_hf_key(quant):
-            found.append((gb, key, quant))
-    for _, key, quant in sorted(found):
+        key = "qwen4-35b-" + p.stem[len("download_qwen4_35b_"):]
+        if m.get("external") and key == m.get("key"):        # (anyone else's: the key it was written for)
+            found.append((gb, key, quant, m))
+        elif not m.get("external") and key == qwen4_hf_key(quant):
+            found.append((gb, key, quant, m))
+    for _, key, quant, m in sorted(found, key=lambda f: (f[0], f[1])):
         QWEN4_QUANTS[key] = quant
-        OTHERS[("qwen", key)] = f"unsloth {quant}"
-    QWEN4_NOT_RECOMMENDED = QWEN4_NOT_RECOMMENDED | {k for _, k, _ in found}
-    return [k for _, k, _ in sorted(found)]
+        if m.get("external"):
+            maker = str(m.get("publisher") or "this PC")
+            QWEN4_EXTERNAL.add(key)
+            QWEN4_MAKERS[key] = maker
+            OTHERS[("qwen", key)] = f"{maker} {m.get('variant') or ''} {quant}".replace("  ", " ")
+            if m.get("name"):
+                QWEN4_FOLDERS[key] = str(m["name"])
+        else:
+            OTHERS[("qwen", key)] = f"unsloth {quant}"
+    QWEN4_NOT_RECOMMENDED = QWEN4_NOT_RECOMMENDED | {f[1] for f in found}
+    return [f[1] for f in sorted(found, key=lambda f: (f[0], f[1]))]
 
 
 qwen4_hf_register()
@@ -223,6 +274,8 @@ def qwen4_ids(key: str) -> tuple:
     "qwen4-35b-a3b-ud-iq3_xxs", "qwen4-35b-ud-iq3_xxs"); UD-Q4_K_S's are QWEN4_IDS."""
     if key == QWEN4:
         return QWEN4_IDS
+    if key in QWEN4_EXTERNAL:                           # (anyone else's: its key alone - "iq4_xs" is unsloth's)
+        return (key,)
     q = QWEN4_QUANTS[key].lower()                       # "ud-iq3_xxs", "gsq-rco-iq3_xxs"
     if key.startswith(QWEN4_HF_PREFIX):                 # (read from Hugging Face: its name, UD- or not)
         bare = q.removeprefix("ud-")

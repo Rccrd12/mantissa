@@ -33,9 +33,10 @@ API = "https://huggingface.co/api/models"
 UA = "mantissa-hf-quant"
 TIMEOUT = 30          # seconds a Hugging Face request may take (the setup's window waits on these)
 GIB = 1024 ** 3
-# a quant's name at the end of a file's stem: unsloth's UD- dynamic quants, llama.cpp's types, the float ones
-QUANT_RE = re.compile(r"(?:^|[-_.])((?:UD-)?(?:I?Q\d[A-Z0-9_]*|BF16|F16|F32|MXFP4[A-Z0-9_]*|NVFP4[A-Z0-9_]*))$",
-                      re.IGNORECASE)
+# a quant's name at the end of a file's stem: unsloth's UD- dynamic quants, llama.cpp's types, the float ones, and a
+# publisher's own mix named the same way - letters, a digit, then "_" and more (synthetic0x's SMX4_L, SMX3_XL)
+QUANT_RE = re.compile(r"(?:^|[-_.])((?:UD-)?(?:I?Q\d[A-Z0-9_]*|BF16|F16|F32|MXFP4[A-Z0-9_]*|NVFP4[A-Z0-9_]*|"
+                      r"[A-Z]{2,5}\d_[A-Z0-9_]+))$", re.IGNORECASE)
 SHARD_RE = GI.SHARD_RE
 
 
@@ -101,11 +102,22 @@ def quants(files: list[dict]) -> dict[str, list[dict]]:
 
 def check(repo: str, sha: str, first: str, opener=None) -> dict:
     """The first shard's header (and the other shards', for their tensors) read in ranges: whether an engine runs
-    it.  {"ok", "problems", "architecture", "name", "engine", "experts_gib", "types", "types_without_gpu_kernel",
-    "unknown_types", "fetched_bytes"}."""
+    it.  {"ok", "problems", "architecture", "name", "ple_file" (the shard with the n-gram table, or None),
+    "named_types" (the n-gram table's, the head's and the token embedding's types), "engine", "experts_gib", "types",
+    "types_without_gpu_kernel", "unknown_types", "fetched_bytes"}."""
     f0, files, fetched = GI.open_model(f"hf:{repo}/{first}", sha,
                                        opener=opener or (lambda req: urllib.request.urlopen(req, timeout=TIMEOUT)))
-    rep = GI.inspect(f0, files)
+    return verdict(GI.inspect(f0, files), fetched)
+
+
+def check_local(path) -> dict:
+    """check() for a GGUF on this PC (its first shard or its only file): the headers read from the disk."""
+    f0, files, _ = GI.open_model(str(path))
+    return verdict(GI.inspect(f0, files), 0)
+
+
+def verdict(rep: dict, fetched: int) -> dict:
+    """check()'s answer from gguf_inspect's report."""
     problems = []
     if not rep["engine"]:
         problems.append(f"no Mantissa engine runs the architecture {rep['architecture']}")
@@ -118,6 +130,7 @@ def check(repo: str, sha: str, first: str, opener=None) -> dict:
     q = rep.get("qwen4exp") or {}
     problems += [f"the Qwen4 engine refuses it: {r}" for r in q.get("refused", [])]
     return {"ok": not problems, "problems": problems, "architecture": rep["architecture"], "name": rep["name"],
+            "ple_file": rep.get("ple_file"), "named_types": rep.get("named_types", {}),
             "engine": rep["engine"], "experts_gib": round(rep["bytes"].get("experts", 0) / GIB, 1),
             "types": rep["types"], "types_dense": rep.get("types_dense", {}),
             "types_without_gpu_kernel": rep["types_without_gpu_kernel"],
