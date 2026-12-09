@@ -1,5 +1,5 @@
 """The prompt attention on 4-bit KV (Q4_0, NVFP4) on tensor cores against the decode kernel it replaces
-(MANTISSA_PROMPT_ATTN_Q4=0): teacher-forced logits every 8th position (PARITY_STRIDE) of a 4,500-token prompt (chunk
+(MANTISSA_PROMPT_ATTN_Q4=0), and on int8 KV Strata's v3 kernel against v2 (MANTISSA_PROMPT_ATTN_IMMA=0): teacher-forced logits every 8th position (PARITY_STRIDE) of a 4,500-token prompt (chunk
 4096: the second chunk's queries read a sparse selection), the KL of the new path's distribution to the old one's and
 how often their top-1 agrees, for each KV format.
 
@@ -43,8 +43,9 @@ def main():
         return x - np.log(np.exp(x).sum(1, keepdims=True))
 
     rows = []
-    for kv in os.environ.get("PARITY_KV", "nvfp4,q4_0").split(","):
-        for arm, env in (("old", {"MANTISSA_PROMPT_ATTN_Q4": "0"}), ("new", {})):
+    for kv in os.environ.get("PARITY_KV", "nvfp4,q4_0,int8").split(","):
+        old = {"MANTISSA_PROMPT_ATTN_IMMA": "0"} if kv == "int8" else {"MANTISSA_PROMPT_ATTN_Q4": "0"}
+        for arm, env in (("old", old), ("new", {})):
             name = f"{kv}-{arm}"
             e = dict(os.environ, MANTISSA_PREFILL_EQUAL="0", MANTISSA_PREFILL_TIMING="1", **env)
             r = subprocess.run(base + ["--kv", kv, "--dump-logits", str(out / f"{name}.bin")], env=e, capture_output=True,

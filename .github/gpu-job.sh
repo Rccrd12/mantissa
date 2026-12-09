@@ -63,9 +63,9 @@ fi
 # 4. prompt speed, A B A B: this branch against MANTISSA_PROMPT_ATTN_Q4=0 (the decode kernel, as before)
 if want speed; then
   for KVF in nvfp4 q4_0 int8; do
-    L=${LENGTHS:-2200,5500,16384}; [ $KVF != nvfp4 ] && L=16384
-    V="MANTISSA_PROMPT_ATTN_Q4=0"; [ $KVF = int8 ] && V=""
-    say ""; say "## Prompt speed, --kv $KVF (chunk 4096; [MANTISSA_PROMPT_ATTN_Q4=0] = as before)"; say ""
+    L=${LENGTHS:-2200,5500,16384}; [ $KVF = q4_0 ] && L=16384
+    V="MANTISSA_PROMPT_ATTN_Q4=0"; [ $KVF = int8 ] && V="MANTISSA_PROMPT_ATTN_IMMA=0"
+    say ""; say "## Prompt speed, --kv $KVF (chunk 4096; the [...] arm = as before)"; say ""
     "$MPY" "$REPO_DIR/.github/vs_strata.py" --mantissa-config "mantissa=$MCFG" --repo "$MB" --out "$OUT/vs-$KVF" \
         --mantissa-variants "$V" --mantissa-extra "--kv $KVF" --chunk 4096 --lengths "$L" --cycles 2 > "$OUT/vs-$KVF.txt" 2>&1
     say "exit $?"
