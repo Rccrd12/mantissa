@@ -4,7 +4,7 @@ each one runs with, the engine settings the page changes in them, and a model de
 A config's settings, as the page shows them (None: the engine's own default, or "auto"):
   both:      context, images, gpus, env
   Qwen (the `mantissa` engine; its server always loads the MTP drafter - "none" is --mtp-max-t 1): reserve_mib,
-             draft ("auto" | "dflash2" | "mtp" | "none"), expert_cache, prefill, kv ("fp16" | "int8" | "k8v4" | "q4_0"), ram_gb (the
+             draft ("auto" | "dflash2" | "mtp" | "none"), expert_cache, prefill, kv ("fp16" | "int8" | "k8v4" | "q4_0" | "nvfp4"), ram_gb (the
              experts' RAM tier, MANTISSA_EXPERT_RAM_GB), low_memory (True: the experts give RAM back to the PC when it
              runs short, MANTISSA_SPILL=1)
   Inkling (mantissa-ik2: it stops at a flag it does not know - only its own are written): parallel, cache_gb,
@@ -36,7 +36,7 @@ CONTEXT_MIN = 4096          # the dashboard's Context size: the smallest it offe
 CONTEXT_FALLBACK_MAX = 262144   # ... and the largest when the model file does not say what it was trained for
 CONTEXT_TESTED = {}      # the largest context offered without an "untested" warning, by engine (others: the default)
 CONTEXT_TESTED_DEFAULT = 262144
-QWEN_KV = ("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
+QWEN_KV = ("fp16", "int8", "k8v4", "q4_0", "nvfp4")               # the Qwen path's --kv
 OTHER_QUANTS = {}   # files the setup's quant list (tools/mantissa_quants.py) does not name, by their config's installer key
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # variables that change which code the engine's process loads or runs (a library preloaded, the program search path):

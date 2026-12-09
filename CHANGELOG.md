@@ -64,6 +64,17 @@ MTP drafter on this PC and keeps the MTP drafter if that is 5% faster.
 **Drafting switched from DFlash 2 to MTP on the Models page drafts in the MTP's own windows.** Before, DFlash 2's
 windows of 8 stayed, and the MTP drafter proposed 7 tokens a round.
 
+**The KV cache in NVFP4, the format Qwen4 was trained for (`--kv nvfp4`).** Qwen4-35B-A3B keeps its attention cache in
+NVFP4 in its 10 sparse-attention layers (vLLM's `--kv-cache-dtype nvfp4`): every value a 4-bit float (E2M1), every 16
+values an 8-bit float scale (E4M3). Mantissa now stores it that way too, as the model computed it, with no rotation:
+the same VRAM as `q4_0` (576 bytes a token and layer), the same KV streaming and MTP drafter. On the RTX 50 series the
+conversions run on the GPU's own FP4 instructions (the engine's Blackwell kernels are now built family-specific,
+sm_120f, with CUDA 13); the other cards compute the same bits in software. Where the setup chooses a 4-bit cache (past
+3% of the VRAM: 20K tokens on 8 GB) it now writes NVFP4 on the RTX 50 series, `q4_0` on the other cards. Measured on the
+8 GB laptop (RTX 5070 Laptop, GSQ-RCO IQ3_XXS) against `q4_0`: needle-in-a-haystack 9/9 both at 32K, 64K and 128K,
+the Italian test's errors 10.1 against 9.4 per 1,000 words (within the noise: INT8 10.6 in the same blind count),
+prompts 0-2% faster, decode the same. It is also in the Models page's KV cache and in `--kv`.
+
 **Low memory, for a PC you use while the model is loaded.** On the 32 GB laptop, with the model only loaded, the PC
 stuttered, typing most of all: the experts' RAM tier (11.3 GiB for GSQ-RCO IQ3_XXS) is locked and all registered with
 CUDA, so 14.7 GB free before the load became 3.3 GB after, and Windows wrote the user's programs out to the SSD (up to
