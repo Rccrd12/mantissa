@@ -9,6 +9,14 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.1 (not released yet)
 
+**Qwen4-35B-A3B from anyone's files.** Besides unsloth's and ISTA-DASLab's quants, the setup now takes a fine-tune's
+or anyone's own GGUF of Qwen4-35B-A3B: `--qwen-repo ORG/NAME` (any Hugging Face repository, `--qwen-quant` one of its
+quants) or `--qwen-gguf FILE` (a file on this PC), and "A file of anyone else's" in the terminal's menu. Its header is
+checked before the download, now with the n-gram table's, the head's and the token embedding's types too, and a quant
+in one file runs (the n-gram table read from it). They are not measured by Mantissa: the setup says they may be slower
+or answer worse, and that the drafters, trained on Qwen's weights, may guess fewer of their tokens.
+[MODELS.md](docs/MODELS.md#files-of-anyone-elses).
+
 **Qwen's updated MTP layer for Qwen4-35B-A3B, and it drafts by default.** On 2026-12-07 Qwen updated only the weights
 of the model's MTP (multi-token prediction) layer: on unsloth's bench (B200, UD-Q4_K_XL, 3 drafts) the second and third
 drafted tokens hold 68% and 54% of the time instead of 49% and 16%. The setup now downloads that layer alone (unsloth's

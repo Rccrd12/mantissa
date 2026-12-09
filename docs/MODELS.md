@@ -84,6 +84,29 @@ take the VRAM; the setup stops there and points to Inkling 2 Mini, which runs on
 
 Set it up with `./mantissa.sh --setup` (`START-MANTISSA.bat --setup` on Windows). Its settings: [SETTINGS.md](SETTINGS.md#qwen4-35b-a3b).
 
+### Files of anyone else's
+
+A fine-tune of Qwen4-35B-A3B (an abliterated one such as synthetic0x's Heretic, a model tuned for a language) or a
+quant someone made of it runs on the same engine when its file is laid out as Qwen's. The setup takes it from any
+Hugging Face repository or from this PC:
+
+```
+./mantissa.sh --setup --qwen-repo synthetic0x/Qwen4-35B-A3B-Heretic-GGUF --qwen-quant IQ4_XS
+./mantissa.sh --setup --qwen-gguf /path/to/Qwen4-35B-A3B-MyMix-Q4_K_M.gguf
+```
+
+(In the terminal's menu it is the last entry, "A file of anyone else's".) Before anything is downloaded the setup reads
+the file's header (`tools/hf_quant.py`, a few MB) and stops, saying why, when the engine would not run it: another
+architecture than `qwen4exp`, experts of a type without a GPU kernel, the geometry the engine is built for changed, an
+n-gram table (`per_layer_token_embd`) in a type its reader does not decode (it reads IQ4_NL, Q5_0, Q5_1, Q8_0, F16,
+BF16 and F32), or an output head or token embedding the engine cannot read. The table may be in the model's own file
+or in a shard of its own. The picture encoder is unsloth's `mmproj-F16.gguf`.
+
+**These files are not measured by Mantissa.** They may run slower or answer worse than the quants listed above, and
+the drafters (Qwen's MTP layer, DFlash 2) are trained on Qwen's own weights: on a fine-tune they guess fewer tokens, so
+the speed they add is smaller. The setup says so, and the Models page names who made the file
+(`synthetic0x Heretic IQ4_XS`).
+
 ## Inkling 2 Mini
 
 **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (thinkingmachines; a 26B looped MoE,
