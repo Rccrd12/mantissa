@@ -847,6 +847,7 @@ struct Engine {
     // cuBLAS - rather than native_mmvq 8 columns at a time, which reads the weight again for every 8 tokens.
     // MANTISSA_G4_MMQ=0: native_mmvq for every pass, as before.
     bool use_mmq = false, use_blas = false;
+    bool mm_quant = true;           // MANTISSA_G4_MMQ_Q=0: no product on MMQ, cuBLAS's kept (a debugging aid)
     bool mm_experts = true;         // MANTISSA_G4_MMQ_EXPERTS=0: the experts' products on native_mmvq (a debugging aid)
     int mm_min = 16;
     cublasHandle_t blas = nullptr;
@@ -877,6 +878,7 @@ struct Engine {
         }
         if (const char* m = std::getenv("MANTISSA_G4_MM_MIN")) mm_min = std::max(2, std::atoi(m));
         if (const char* m = std::getenv("MANTISSA_G4_MMQ_EXPERTS")) mm_experts = std::atoi(m) != 0;
+        if (const char* m = std::getenv("MANTISSA_G4_MMQ_Q")) mm_quant = std::atoi(m) != 0;
         const size_t wide_p = (size_t) (wide + 511) / 512 * 512;
 #if defined(G4_MMQ)
         namespace mq = strata::prefill::mmq;
@@ -923,7 +925,7 @@ struct Engine {
     // Y [ncols][n_out] = W X for a quantized W, through MMQ: false when it cannot
     bool mm_q(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols) {
 #if defined(G4_MMQ)
-        if (!use_mmq || ncols < mm_min || !mmq_type(type)) return false;
+        if (!use_mmq || !mm_quant || ncols < mm_min || !mmq_type(type)) return false;
         namespace mq = strata::prefill::mmq;
         mq::quantize(xin, nullptr, mq_x, type, n_in, n_in, ncols, s);
         mq::Product pr;
