@@ -663,6 +663,34 @@ if want qwen; then
   say '```'
 fi
 
+# lanequants (only when named): LIST = Gemma quants (UD-Q2_K_XL ...), each downloaded alone and run with the CPU lane
+# off (--cpu-threads 0) and on (the default), alternated twice, with the MTP drafter as the app runs it: is the lane a
+# gain for that file on this machine
+if [[ ",$PARTS," == *",lanequants,"* ]] && [ -n "$ENG" ]; then
+  say ""
+  say "### the CPU lane, off and on, per quant"
+  say ""
+  say '```'
+  M=mtp-gemma-4-26B-A4B-it.gguf
+  [ -f "$G/$M.ok" ] || { curl -sS -L --fail -C - -o "$G/$M" "https://huggingface.co/$HF/resolve/main/$M" && touch "$G/$M.ok"; }
+  LQ=$HOME/lanequant.gguf
+  P=$OUT/lq-prompt.ids; head -1 "$G/ref-cpu.tokens" > "$P"
+  for q in ${LIST:-}; do
+    case $q in *[!A-Za-z0-9_-]*) say "$q: not a quant name"; continue ;; esac
+    rm -f "$LQ"
+    curl -sS -L --fail -o "$LQ" "https://huggingface.co/$HF/resolve/main/gemma-4-26B-A4B-it-$q.gguf" || { say "$q: download failed"; continue; }
+    say "=== $q ($(du -h "$LQ" | cut -f1))"
+    for th in 0 -1 0 -1; do
+      a=(--cpu-threads "$th"); [ "$th" = -1 ] && a=()
+      timeout 900 "$ENG" --model "$LQ" --tokens "@$P" --gen 128 --max-context 1024 --mtp "$G/$M" "${a[@]}" > "$OUT/lq.txt" 2>&1
+      say "lane $([ "$th" = 0 ] && echo off || echo on ): exit $? $(grep -E '^prompt' "$OUT/lq.txt" | sed 's/.*generated in/generated in/' | cut -c1-170)"
+      grep -E '^mtp:' "$OUT/lq.txt" | head -1 >> "$S"
+    done
+    rm -f "$LQ"
+  done
+  say '```'
+fi
+
 # 7. ref/gemma4.py on the real model over the same tokens: every layer against the engine's, and both sets of logits
 #    against llama.cpp's (which of the three is off)
 if want ref3 && [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then
