@@ -230,6 +230,23 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/langfix_test.cpp")
   add_test(NAME langfix_test COMMAND langfix_test)
 endif()
 
+# ---- model_spec_test -------------------------------------------------------
+# ModelSpec (src/core/model_spec.cpp) read from synthetic GGUF headers: Gemma 4, Qwen4, a Qwen3-MoE and a DeepSeek-V3
+add_executable(model_spec_test EXCLUDE_FROM_ALL tests/core/model_spec_test.cpp src/core/model_spec.cpp)
+target_link_libraries(model_spec_test PRIVATE strata_artifact)
+add_test(NAME model_spec_test COMMAND model_spec_test)
+add_executable(mantissa-spec src/core/model_spec_main.cpp src/core/model_spec.cpp)
+target_link_libraries(mantissa-spec PRIVATE strata_artifact)
+
+# ---- layer_kinds_test ------------------------------------------------------
+# Which layers are full attention, read from the model file (ModelGeometry::full_attention, the ModelSpec's first
+# step): synthetic qwen4exp GGUFs through geometry_from_gguf, host code only (layout.cpp, no CUDA runtime).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/layer_kinds_test.cpp")
+  add_executable(layer_kinds_test EXCLUDE_FROM_ALL tests/core/layer_kinds_test.cpp src/core/layout.cpp)
+  target_link_libraries(layer_kinds_test PRIVATE strata_artifact)
+  add_test(NAME layer_kinds_test COMMAND layer_kinds_test)
+endif()
+
 # ---- kv_nvfp4_codec_test --------------------------------------------------
 # The NVFP4 KV codec's host reference (strata/kernels/kv_nvfp4.hpp) against a brute-force oracle: host code only,
 # so it builds and runs without CUDA too (the GitHub workflow runs it).
@@ -592,6 +609,37 @@ if(STRATA_ENABLE_CUDA)
     endif()
     if(_ik2_filter)
       set_property(TARGET ${_ik2_targets} PROPERTY CUDA_ARCHITECTURES ${_ik2_archs})
+    endif()
+  endif()
+
+  # mantissa-gemma4: Gemma 4's mixture-of-experts models (src/gemma4/gemma4_main.cu), on native_mmvq's kernels
+  if(STRATA_ENABLE_CUDA)
+    # (the CPU lane's kernels, gemma4_cpu.cpp, with AVX2 on that file only: main checks the CPU before using them)
+    add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu src/gemma4/gemma4_cpu.cpp src/core/model_spec.cpp)
+    target_include_directories(mantissa-gemma4 PRIVATE include src/gemma4 ${_strata_gpu_include_directories})
+    target_link_libraries(mantissa-gemma4 PRIVATE strata_kernels ${_strata_gpu_runtime_target} Threads::Threads)
+    if(MSVC)
+      set_source_files_properties(src/gemma4/gemma4_cpu.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+      set_source_files_properties(src/gemma4/gemma4_cpu.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    endif()
+    if(STRATA_BUILD_TESTS)
+      add_executable(gemma4_cpu_test tests/gemma4_cpu_test.cpp src/gemma4/gemma4_cpu.cpp)
+      target_include_directories(gemma4_cpu_test PRIVATE include)
+      target_link_libraries(gemma4_cpu_test PRIVATE Threads::Threads)
+      set_property(TARGET gemma4_cpu_test APPEND PROPERTY COMPILE_OPTIONS $<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2;-mfma;-mf16c>)
+      add_test(NAME gemma4_cpu_test COMMAND gemma4_cpu_test)
+      set_tests_properties(gemma4_cpu_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    endif()
+    if(MSVC)
+      target_compile_options(mantissa-gemma4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+    endif()
+    if(STRATA_BUILD_TESTS)
+      add_executable(q41_q51_mmvq_test tests/q41_q51_mmvq_test.cu)
+      target_include_directories(q41_q51_mmvq_test PRIVATE include ${_strata_gpu_include_directories})
+      target_link_libraries(q41_q51_mmvq_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+      add_test(NAME q41_q51_mmvq_test COMMAND q41_q51_mmvq_test)
+      set_tests_properties(q41_q51_mmvq_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     endif()
   endif()
 

@@ -1,0 +1,36 @@
+{
+ "_": "Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B, architecture qwen4exp) in unsloth's UD-Q2_K_XL GGUF, on the `mantissa` engine's Qwen path like UD-Q4_K_S (download_qwen4_35b.json, which says how). Shard 1 is the weights with the MTP block at blk.40; shard 2 is the IQ4_NL n-gram table every quant shares (sha256 419b9385..., the same file as UD-Q4_K_S's, hard-linked when one is already here). The routed experts' tensors by type: IQ3_XXS 80 / IQ3_S 24 / IQ4_XS 16 / Q4_K 3 (12.4 GiB). Built by tools/hf_quant.py from the Hugging Face API at the revision below, each sha256 the file's LFS oid; the header was read there (no type without a GPU kernel). Run end to end on the GPU runner (RTX 5060 8 GB, 63 GB RAM, setup, --bench and a chat through the server): 51.1 tok/s decode, 903 / 1831 tok/s prefill. Not yet measured on a 16 / 32 GB PC. Pictures: \"vision\" below.",
+ "name": "Qwen4-35B-A3B-UD-Q2_K_XL",
+ "model": "Qwen4-35B-A3B",
+ "quant": "UD-Q2_K_XL",
+ "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+ "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+ "folder": "UD-Q2_K_XL",
+ "license": "Apache License 2.0 (Qwen/Qwen4-35B-A3B's card)",
+ "about": "UD-Q2_K_XL experts (IQ3_XXS / IQ3_S / IQ4_XS), n-gram table IQ4_NL; 35B parameters, 8 of 256 experts a token",
+ "memory_gb": 28,
+ "experts_gib": 12.4,
+ "files": {
+  "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf": [
+   16161538144,
+   "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"
+  ],
+  "Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ]
+ },
+ "ngram": "Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf",
+ "vision": {
+  "_": "Pictures: the model's own vision tower (27 blocks, 1152 wide, Qwen3-VL's merger into 2048) as llama.cpp's mmproj, at the root of unsloth's repo, the same revision. mantissa-vision reads it (the vocabulary from shard 1, opened vocab-only); it is on the GPU only while a picture is encoded, in VRAM the engine lends it from its expert cache.",
+  "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+  "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+  "folder": "",
+  "files": {
+   "mmproj-F16.gguf": [
+    899283200,
+    "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+   ]
+  }
+ }
+}
