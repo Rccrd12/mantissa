@@ -64,12 +64,13 @@ int main() {
                         g4cpu::fast(t.type) ? "" : " (not a fast type)");
         }
     }
-    // the pool: 2000 batches of 1..40 items, each item counted once
-    {
-        g4cpu::Pool pool(4);
+    // the pool: batches of 1..40 items, each item counted once (4 threads and 16: a worker late from one batch must
+    // take nothing from the next, nor read its count)
+    for (int threads : {4, 16}) {
+        g4cpu::Pool pool(threads);
         std::vector<std::atomic<int>> hits(64);
         bool ok = true;
-        for (int it = 0; it < 2000 && ok; ++it) {
+        for (int it = 0; it < 20000 && ok; ++it) {
             const int n = 1 + it % 40;
             for (auto& h : hits) h.store(0);
             pool.run(n, [&](int i) { hits[i].fetch_add(1); });
@@ -78,7 +79,7 @@ int main() {
         }
         ++checks;
         if (!ok) ++fails;
-        std::printf("%s pool: 2000 batches, every item exactly once\n", ok ? "ok  " : "FAIL");
+        std::printf("%s pool of %d: 20000 batches, every item exactly once\n", ok ? "ok  " : "FAIL", threads);
     }
     std::printf("%d of %d checks passed\n", checks - fails, checks);
     return fails ? 1 : 0;
