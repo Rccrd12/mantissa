@@ -45,6 +45,17 @@ elif want kernels; then
   say "- Q2_K/IQ1_S/MXFP4 matvec: build FAILED"; tail -20 "$OUT/q2k-build.log" | sed 's/^/    /' | tee -a "$S"
 fi
 rm -f "$OUT/q2k_mmvq_test"
+# ik2 (Inkling): every type unsloth's quants hold, decoded on the host and the GPU, against ggml's dequantizers
+if want kernels && nvcc -O3 -std=c++17 -arch=sm_120 -Iinclude -Ithird_party/ggml -Isrc/ik2 -Isrc tests/ik2_decode_types_test.cu \
+     src/ik2/ik2_kernels.cu src/kernels/cuda/iq_kernels.cu src/kernels/cuda/pdl.cu \
+     -o "$HOME/ik2_decode_test" > "$OUT/ik2dt-build.log" 2>&1; then
+  "$HOME/ik2_decode_test" > "$OUT/ik2dt.txt" 2>&1
+  say "- ik2 decoders: exit $? ($(tail -1 "$OUT/ik2dt.txt"))"
+  grep -E '^FAIL' "$OUT/ik2dt.txt" | head -8 | sed 's/^/    /' | tee -a "$S"
+elif want kernels; then
+  say "- ik2 decoders: build FAILED"; tail -20 "$OUT/ik2dt-build.log" | sed 's/^/    /' | tee -a "$S"
+fi
+rm -f "$HOME/ik2_decode_test"
 # mantissa-gemma4: its own sources at -O3, the kernels' with --use_fast_math as the CMake build has them
 B=$HOME/gemma4-build; mkdir -p "$B"
 NF="-O3 -std=c++17 -arch=sm_120 -Iinclude -Ithird_party/ggml"
