@@ -40,7 +40,7 @@ runs it (its architecture, the experts' types the GPU kernels take) before anyth
 | `qwen4-35b` | **UD-Q4_K_S** (measured below): IQ4_XS / Q4_K experts, Q5_K down | 34.2 GB | 18.0 GiB |
 | `qwen4-35b-q4_k_m` | UD-Q4_K_M: IQ4_XS / Q4_K / Q5_K experts, Q5_K / Q6_K down | 35.2 GB | 18.8 GiB |
 | `qwen4-35b-q4_k_xl` | UD-Q4_K_XL: Q4_K / Q5_K experts, Q5_K / Q6_K down | 36.2 GB | 19.9 GiB |
-| `qwen4-35b-q5_k_m` | UD-Q5_K_M (offered, never recommended: not measured on a PC yet): Q5_K experts, the n-gram table the Q4 quants share | 38.5 GB | ~22 GiB |
+| `qwen4-35b-q5_k_m` | UD-Q5_K_M (offered, never recommended; on the RTX 5060 8 GB runner with 63 GB of RAM and DFlash 2: decode 21.0 tok/s, prefill 301 / 576 tok/s at 2K / 8K): Q5_K experts, the n-gram table the Q4 quants share | 38.5 GB | ~22 GiB |
 
 **ISTA-DASLab's GSQ-RCO IQ3_XXS** (`qwen4-35b-gsq-iq3_xxs`). [Their GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) uses the
 same tensor types as unsloth's i-quants, chosen tensor by tensor: IQ1_M to IQ3_S experts, 11.3 GiB in RAM (UD-IQ4_XS:
