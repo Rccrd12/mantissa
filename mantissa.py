@@ -3930,6 +3930,16 @@ def mtp_stale(pack: Path, src: Path, first: Path) -> str | None:
     return None
 
 
+def has_nextn(gguf: Path) -> bool:
+    """Whether a Qwen4-35B-A3B GGUF carries its own MTP layer (nextn_predict_layers: unsloth's shard 1 does, a fine-tune's
+    file often not - synthetic0x's Heretic publishes it apart).  True when the header cannot be read (tried as before)."""
+    try:
+        from gguf_reader import GGUFFile
+        return bool(GGUFFile(gguf).metadata.get("qwen4exp.nextn_predict_layers"))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def build_mtp(pack: Path, src: Path, first: Path, layer: str | None, env: dict) -> None:
     """The MTP drafter in <pack>/mtp (tools/mtp_from_gguf.py) from `src` - Qwen's updated MTP layer (`layer`: its
     date) or `first`, the quant's shard 1 with its own - and its record (Q.MTP_SOURCE).  When the updated layer's file
@@ -3940,7 +3950,12 @@ def build_mtp(pack: Path, src: Path, first: Path, layer: str | None, env: dict) 
         " (its 256 experts requantized to 2 bits for the drafts; a few minutes) ...")
     tool = [sys.executable, str(ROOT / "tools" / "mtp_from_gguf.py")]
     refused = None
-    if src != first and run(tool + ["--gguf", str(src), "--out", str(mtp)], env=env, check=False).returncode != 0:
+    # (twice: on a vast.ai runner the build died once part way through and read the same file whole the next time)
+    if src != first and all(run(tool + ["--gguf", str(src), "--out", str(mtp)], env=env, check=False).returncode != 0
+                            for _ in range(2)):
+        if not has_nextn(first):                       # (a fine-tune's file without the block: nothing to fall back to)
+            fail(f"the MTP drafter could not be built from {src.name} (the messages above say why), and "
+                 f"{first.name} has no MTP layer of its own", f"run {ME} --setup again: it continues")
         warn(f"{src.name} could not be read as the MTP drafter: it is built from the model's own MTP layer (the one "
              "before Qwen's update), in windows of 2")
         refused = [src.name, src.stat().st_size]       # (not tried again for the same file: mtp_stale)
