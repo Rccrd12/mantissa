@@ -608,6 +608,7 @@ double pcie_frac_for_gbps(double gbps, double base) {
 struct PcieAuto {
     bool active = false, on = false;
     double frac = 0.0, link = 0.0, ms0 = 0.0;
+    double best = 0.0;   ///< the CPU's fastest period without the share: what it can do when nothing else holds it back
     int64_t b0 = 0;
     int windows = 0, agree = 0, changes = 0, updates = 0;
     /// `start_on`: the share from the first window (the policy still measures, and drops it if the CPU is the faster).
@@ -616,6 +617,7 @@ struct PcieAuto {
         on = use && start_on;
         frac = f;
         link = gbps;
+        best = 0.0;
         agree = changes = updates = 0;
         mark(pool);
     }
@@ -664,12 +666,18 @@ struct PcieAuto {
         mark(pool);
         // (the reading moves with the share: IQ3_XXS 23.2-23.4 GB/s at 0, 17-22 at 0.55, as the CPU's lighter load reads
         //  slower - so the share is taken under 1.15x the link and kept under 1.3x; UD-IQ4_XS reads 35-50 at 0)
+        // The share is taken only when the CPU's BEST period without it is under the link: a period the CPU spent
+        // slowed by something else (Windows paging the experts out with the RAM full, other programs, heat: a
+        // UD-IQ4_XS pack read at 8-24 GB/s on a 32 GB laptop at 99% RAM, against 45 normally) is not what the pack
+        // costs on this PC, and it turned the share on where it does not belong.  Once on, it is dropped as before
+        // when a period reads 1.3x the link.
         const double cpu = (double) b / 1e6 / ms;
-        const bool want = cpu < (on ? 1.3 : 1.15) * link;
+        if (!on && cpu > best) best = cpu;
+        const bool want = on ? cpu < 1.3 * link : best < 1.15 * link;
         agree = want != on ? agree + 1 : 0;
         const bool change = agree >= 2;
-        std::fprintf(stderr, "mantissa generate: the CPU's expert rows %.1f GB/s, the link %.1f GB/s: pcie_frac %.2f%s\n",
-                     cpu, link, change ? (want ? frac : 0.0) : (on ? frac : 0.0),
+        std::fprintf(stderr, "mantissa generate: the CPU's expert rows %.1f GB/s (best %.1f), the link %.1f GB/s: pcie_frac %.2f%s\n",
+                     cpu, best, link, change ? (want ? frac : 0.0) : (on ? frac : 0.0),
                      change ? "" : want != on ? " (once more to change)" : "");
         if (!change) return 0;
         on = want;

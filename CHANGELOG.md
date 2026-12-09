@@ -14,7 +14,9 @@ of the model's MTP (multi-token prediction) layer: on unsloth's bench (B200, UD-
 drafted tokens hold 68% and 54% of the time instead of 49% and 16%. The setup now downloads that layer alone (unsloth's
 `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, pinned and sha256-checked, shown and asked first) and builds the MTP drafter
 from it, for every quant: ISTA-DASLab's GSQ-RCO IQ3_XXS too, whose file still has the layer of before. The model files
-are not downloaded again. A pack set up with 2.0.0 is kept, and only its drafter is built again (a few minutes).
+are not downloaded again. A pack set up with 2.0.0 is built again once, with its drafter, at the first setup after
+the update (a few minutes, nothing downloaded): the pack records a fingerprint of the tools that wrote it, and the
+tokenizer's (`tools/strata_tokenizer.py`) changed for Gemma 4.
 `--mtp-from-model` keeps the layer in the model's own file.
 
 The new MTP drafter proposes 2 tokens a round instead of 1 (`--spec 3`) and drafts by default, in place of DFlash 2.
@@ -51,11 +53,13 @@ On the 8 GB laptop (GSQ-RCO IQ3_XXS, tok/s, 2 runs each, interleaved):
 | basalt-bench prose | 72.7 | **79.4** | 70.7 |
 | basalt-bench structured output (JSON) | 103.3 | 147.8 | **158.2** |
 
-On JSON it switches once and drafts 94% of its rounds with DFlash 2. An answer that is JSON from its first token
-(`response_format` json_object or json_schema, no reasoning first) starts on DFlash 2: 91.3 tok/s against 59.9 on the
-laptop for the same answer asked for in words. Where DFlash 2's rounds are short but its lead is far (JSON asked for in
-words: 3.6 tokens a round at 0.118 tok/ms against the MTP's 2.7 at 0.072) it now takes over too, on its second trial;
-before, the MTP drafted the whole answer. The two drafters read one copy of the draft head, and the 53 MiB of the
+On JSON it switches once and drafts 94% of its rounds with DFlash 2. Where DFlash 2's rounds are short but its lead is
+far it takes over too, on its second trial: JSON asked for in words (15 employees, invented names, emails and dates:
+DFlash 2 3.3-4.3 tokens a round at ~0.118 tok/ms, the MTP 2.7 at 0.072) went from 59.9 tok/s, the MTP drafting the
+whole answer, to 110-138 on the laptop. An answer that is JSON from its first token (`response_format` json_object or
+json_schema, no reasoning first) starts on DFlash 2, and stays there while its rate over its last ~60 rounds is not
+behind the MTP's, however short its rounds; it gave the answer back to the MTP at its first short rounds, 2-5 switches
+and 107-112 tok/s. The two drafters read one copy of the draft head, and the 53 MiB of the
 second copy go to the expert cache; together they take ~0.42 GB more VRAM than the MTP drafter alone: on 8 GB, ~2240
 experts in the GPU's cache instead of 2590. Measured alone (the MTP drafter, 3 runs each), that smaller cache costs
 nothing on chat and prose and ~6% on the basalt-bench conversation. The setup's measurement still compares Auto with the
@@ -143,6 +147,54 @@ rule written in the engine; now the file's own tensors say it layer by layer (`a
 `attn_qkv` on a linear one, checked against `attention.recurrent_layers` when the file has it), so a qwen4exp model
 with its full-attention layers elsewhere runs them where they are. Qwen3.8 and Qwen4 have them every 4th layer, and
 run the same layers as before. `tests/core/layer_kinds_test.cpp` (no GPU) checks both.
+
+**Shorter descriptions everywhere.** The app's descriptions (settings, page intros, notes, tooltips, toasts and
+warnings) are one plain sentence now: what a setting does, not how it works inside; the technical detail moved to the
+tooltips. Nothing else changed: the same settings, the same look. The rules for new text are in `CLAUDE.md`.
+
+**Settings › Chat defaults shows "Block Chinese, Japanese and Korean characters" again in Mantissa for Windows.** The
+app opens with no model loaded, and the engine says it applies token bans only when it starts: the page read the
+server's health before that and kept it, so the switch stayed hidden after the model had loaded, and a chat's
+requests and the settings shared with other apps left the setting out. The page now reads the health again once the
+model has loaded, and keeps the setting in requests meanwhile; the answer that loads the model gets the bans and the
+note that tells the model about them, as the others.
+
+**Fixes that Project Maya made after the separation, in code Mantissa still shares with it** (each checked in
+Mantissa's own code first):
+- **Inkling 2 with tools: a tool's result reaches the model with the tool's name again.** The OpenAI and Anthropic
+  adapters dropped a result's `tool_call_id` / `tool_use_id` and its name, so Inkling's template wrote the result as
+  `<|message_tool|>` with no tool; Project Maya saw the model then answer the next turn with nothing. Other models'
+  prompts are unchanged.
+- **Two requests at the same moment right after a start no longer fail with a 500** (Maya #1466): the second one read
+  the prompt memo while the first was still building it, as when several agent sessions resume together.
+- **A small `max_tokens` keeps room for the answer with no thinking budget set** (Maya #1397), the default since 2.0.0:
+  under 1,024 tokens the limit is the budget, less the reserve kept for the answer, as it already was with a budget.
+  Before, a title's or a JSON reply's few hundred tokens could all go to the thinking (Qwen4-35B-A3B; Inkling's engine
+  has no thinking budget yet).
+- **An engine that crashes, or stops itself with its own error, is no longer explained as a lack of RAM** (Maya #1306,
+  #1533): the note names the crash (`0xC0000005` on Windows, SIGSEGV) or the engine's own last line.
+- **`--parallel` with every Inkling expert in VRAM:** a card with no memory left for one more CUDA graph ran on without
+  graphs instead of ending the engine (Maya #1196).
+- **A setup again keeps the server's settings** (Maya #1089): the port the page moved to, the model management, the idle
+  unload, the loop guard, the output limit fitted to the context, the thinking budget set on the dashboard and
+  Inkling's Answers at once. A `--port`, `--host` or `--api-key` given to the setup still wins.
+- **A request with no messages, or a message with no role, gets a 400** in plain words instead of a closed connection
+  (Maya #1290).
+- **The picture folders in the temp directory (`mantissa-vision-*`) are removed** when the server ends, and the ones
+  earlier runs left behind are cleaned at start (Maya #1180).
+- **Linux: a SIGTERM to the server started by `mantissa.py` ends it with 0**, not an abort.
+- **A model loaded from the Models page after a long idle is no longer unloaded at once** (Maya #1527): the idle time
+  counts from the load. A request that arrives while the model loads or reloads waits for it (up to 10 minutes)
+  instead of a 503 that agents' clients and proxies such as LiteLLM gave up on. `MANTISSA_IDLE_UNLOAD_S` sets the idle
+  unload for every model, for a switch to a config that does not say it; a config's own `"idle_unload_s"` still wins.
+- **Inkling 2: the relative position bias at the edge of its reach in a verify window** (maya-inkling-mini #13): a
+  window's earlier tokens lost it for up to T - 1 keys at the far edge, every 16 positions; the drafts' check now
+  gives each token its own, as one token at a time does. The effect on answers was small.
+- **Windows: a build after a second Visual Studio was installed links again** (Maya #1367): the CMake cache kept the
+  first one's compiler while the headers and libraries came from the other (LNK1120: `__std_rotate`, ...). A cache
+  made with another Visual Studio or MSVC version is now cleared before configuring.
+- **Inkling 2: `tool_choice: "required"` with one tool offered calls it** (Maya #1171), as naming the tool does. With
+  several tools Inkling can still answer in text: holding it to a call needs a logit bias, which its engine has not.
 
 ## 2.0.0 (2026-12-06)
 

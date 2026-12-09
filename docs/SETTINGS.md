@@ -85,8 +85,9 @@ tensor cores (below) leave the GPU waiting for the CPU's experts, and a share of
 down on a link under 20 GB/s) pays where the CPU computes a missed expert slower than the link carries it: decoding
 starts at 0, and every 48 windows (and 1 GB of rows) the CPU's speed over its expert rows (the `pool multi` line's
 GB/s) is set against the link's probe; a light stretch reads slow (UD-IQ4_XS, chat: 16 GB/s once against 35-45), so
-the share changes only when two such periods in a row agree, at most 4 times. It is taken under 1.15x the link's
-speed and kept under 1.3x (the reading falls with the CPU's load: IQ3_XXS reads 23 GB/s at 0, 17-22 with the share). On the laptop the IQ3_XXS pack's rows run at 18-21 GB/s against 21-25 (the share: JSON 142 -> 170
+the share changes only when two such periods in a row agree, at most 4 times. It is taken when the CPU's best period without it
+is under 1.15x the link's speed (a period slowed by something else, such as Windows paging the experts out with the
+RAM full, does not turn it on: UD-IQ4_XS read 8-24 GB/s on a laptop at 99% RAM) and kept under 1.3x (the reading falls with the CPU's load: IQ3_XXS reads 23 GB/s at 0, 17-22 with the share). On the laptop the IQ3_XXS pack's rows run at 18-21 GB/s against 21-25 (the share: JSON 142 -> 170
 tok/s, prose and chat even), the UD-IQ4_XS pack's at 43-46 (the share: JSON 150 -> 131), so the first takes it and
 the second does not (`MANTISSA_PCIE_AUTO=0`: the share at once). The copy kernel runs on a stream of its own beside
 the layer's VRAM experts, with 1 block a multiprocessor (`MANTISSA_PCIE_SIDE_BLOCKS=n`), so the link and VRAM work

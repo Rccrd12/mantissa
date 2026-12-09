@@ -40,8 +40,20 @@ export async function loadHealth() {
   }
 }
 
+// What the server says about the engine is only known once it runs: a health read while the model was not loaded yet
+// (Mantissa for Windows opens so, --start-unloaded) has no "block_cjk" - the engine's INFO logit_bias=1 comes with its
+// start.  The page reads the health again once the model is loaded (poll), so Settings' "Block Chinese, Japanese and
+// Korean characters" shows up then and not only after a reload of the page.
+export function healthBeforeLoad(h, live) {
+  return !!(h && h.unloaded && live && live.state && live.state !== "unloaded" && !live.loading);
+}
+// The Chat settings' block_cjk counts where the engine applies it - and, with the health read before the model's load, as
+// long as that is not known: the switch was set while the model ran, and the server applies it only where it can
+// (Service._cjk_on), so the first answer that loads the model keeps it.
+export const cjkCounts = (h) => !!(h && (h.block_cjk || h.unloaded));
+
 // ------------------------------------------------------------------ the live metrics (the Monitor, the status, the meter)
-let fails = 0, keyWarned = false, mcpTick = 0;
+let fails = 0, keyWarned = false, mcpTick = 0, healthAgain = false;
 export const reqAll = {on: false};       // the request table: the last 12, or every one the server keeps
 export async function poll() {
   try {
@@ -49,11 +61,15 @@ export async function poll() {
     if (await signInAgain(r)) return;
     if (r.status === 401) {
       S.conn = "key";
-      if (!keyWarned) { keyWarned = true; toast("warn", "API key needed", "This server needs a key: add it in Settings › Connect your tools.", 6000); }
+      if (!keyWarned) { keyWarned = true; toast("warn", "API key needed", "Add it in Settings › Connect your tools.", 6000); }
     } else if (r.ok) {
       S.metrics = await r.json();
       S.conn = "ok";
       fails = 0;
+      if (!healthAgain && healthBeforeLoad(S.health, S.metrics.live)) {   // (the model has loaded since: what it supports)
+        healthAgain = true;
+        loadHealth().finally(() => { healthAgain = false; });
+      }
       const rl = S.metrics.reload;
       if (rl && (rl.state === "waiting" || rl.state === "running")) watchReload();
     } else {
@@ -195,7 +211,7 @@ export function ctxHint(n, {live = false, now = null, vram = 0} = {}) {
     ? ` · about ${fmt(Math.abs(e.experts))} ${e.experts > 0 ? "fewer" : "more"} experts held in VRAM than now${e.experts > 0 ? " (answers a little slower)" : ""}.` : ".");
   const gb = (bytes, k) => (bytes * k) / 2 ** 30;
   if (vram) return `≈ ${fmt(gb(vram, n), 1)} GB of GPU memory for the context, taken from the experts` + more(gb(vram, n - (now || 0)));
-  return "How much text the model holds at once: the chat, files and tool output. More context takes GPU memory from the experts, so answers get a little slower.";
+  return "How much text the model can hold at once. More takes GPU memory, so answers slow down a little.";
 }
 // how long loading the model takes here: as long as its last load (GET /api/context's load_s), else the usual 1-3 minutes
 export function loadTime() {
@@ -208,14 +224,14 @@ export async function confirmContext(n, chatTokens) {
   const c = S.ctxInfo, e = ctxEstimate(n);
   const parts = [`<p>The engine restarts with a <b>${esc(ctxfmt(n))}</b>-token context (now ${esc(ctxfmt(c.context))}). ` +
                  `That takes ${esc(loadTime())}.</p>`,
-                 "<ul><li>Your chats stay here; the next answer reads the chat again.</li>" +
-                 "<li>Requests from other apps get a “try again” until the model is back.</li>" +
-                 "<li>If the new size does not fit, the current one comes back by itself.</li>" +
-                 (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>"];
-  if (e && e.ram) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e.gb, 1))} GB of RAM, kept pinned for the context.</p>`);
-  else if (e) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e.gb, 1))} GB of GPU memory` +
+                 "<ul><li>Your chats stay.</li>" +
+                 "<li>Other apps get a “try again” until it's back.</li>" +
+                 "<li>If the new size doesn't fit, the current one comes back.</li>" +
+                 (S.busy ? "<li>The current answer finishes first.</li>" : "") + "</ul>"];
+  if (e && e.ram) parts.push(`<p class="muted">It uses about ${esc(fmt(e.gb, 1))} GB of RAM.</p>`);
+  else if (e) parts.push(`<p class="muted">It uses about ${esc(fmt(e.gb, 1))} GB of GPU memory` +
                     (e.experts ? `, ${esc(fmt(Math.abs(e.experts)))} ${e.experts > 0 ? "fewer" : "more"} experts in VRAM than now.` : ".") + "</p>");
-  if (chatTokens > n) parts.push(`<p class="warn-text">The open chat holds about ${esc(fmt(chatTokens))} tokens: more than the new size, so it will not fit. Start a new chat after the reload, or keep a larger context.</p>`);
+  if (chatTokens > n) parts.push(`<p class="warn-text">The open chat is about ${esc(fmt(chatTokens))} tokens and won't fit. Start a new chat after the reload, or keep a larger context.</p>`);
   const ok = await confirmDialog(`Reload the model with a ${ctxfmt(n)} context?`, parts.join(""), `Reload with ${ctxfmt(n)}`);
   if (!ok) return false;
   try {
@@ -270,7 +286,7 @@ export async function saveThinkBudget(text) {
   try {
     S.thinkBudget = await api("api/thinking-budget", {method: "POST", body: {budget: +String(text).trim()}});
     emit();
-    toast("success", "Thinking budget saved", +text ? `Thinking stops at ${fmt(+text)} tokens, from the next answer.` : "Thinking has no limit, from the next answer.", 5000);
+    toast("success", "Thinking budget saved", "From the next answer.", 5000);
     return true;
   } catch (e) {
     toast("error", "The thinking budget did not change", e.message, 6000);
@@ -314,21 +330,21 @@ export async function confirmPort(n) {
   if (n < 1024 || n > 65535) { toast("error", "The port did not change", "Use a number from 1024 to 65535.", 6000); return false; }
   const ok = await confirmDialog(`Move Mantissa to port ${n}?`,
     `<p>Mantissa listens on port <b>${esc(String(now))}</b> now. ` + (S.portInfo.restarts
-      ? `Saving starts it again on the new port: the model loads again, ${esc(loadTime())}.</p>` +
-        "<ul><li>This page moves to <b>" + esc(url) + "</b> when Mantissa is back.</li>" +
-        "<li>Apps that use the API need the new port.</li>" + (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>"
-      : "The new port is saved and applies from the next start.</p>"), `Use port ${n}`);
+      ? `It restarts on the new port, ${esc(loadTime())}.</p>` +
+        "<ul><li>This page moves to <b>" + esc(url) + "</b>.</li>" +
+        "<li>Your apps need the new port.</li>" + (S.busy ? "<li>The current answer finishes first.</li>" : "") + "</ul>"
+      : "The new port applies from the next start.</p>"), `Use port ${n}`);
   if (!ok) return false;
   try {
     const out = await api("api/port", {method: "POST", body: {port: n}});
-    if (!out.restarts) { toast("success", "Port saved", `Mantissa uses port ${n} from its next start.`, 6000); loadPortInfo(); return true; }
+    if (!out.restarts) { toast("success", "Port saved", "It applies from the next start.", 6000); loadPortInfo(); return true; }
   } catch (err) {
     toast("error", "The port did not change", err.message, 6000);
     return false;
   }
   S.hint = `Moving Mantissa to port ${n}…`;
   emit();
-  toast("info", "Starting again", `Mantissa moves to port ${n}; this page follows when it is back.`, 8000);
+  toast("info", "Starting again", "This page follows when it's back.", 8000);
   // the new address answers once Mantissa is back (no-cors: another port is another origin; an answer at all is enough)
   for (let i = 0; i < 300; i++) {
     await new Promise((res) => setTimeout(res, 2000));
@@ -358,7 +374,7 @@ export function sharedDefaults(s) {
   for (const k of PENALTIES) if (s[k] !== "" && s[k] != null && Number.isFinite(+s[k])) d[k] = +s[k];   // (only those set)
   if (s.seed) d.seed = +s.seed;
   if (s.max) d.max_tokens = +s.max;
-  if (s.block_cjk && S.health && S.health.block_cjk) d.block_cjk = true;
+  if (s.block_cjk && cjkCounts(S.health)) d.block_cjk = true;
   return d;
 }
 export async function saveShared(on) {
@@ -395,8 +411,8 @@ export function announceUpdate(u = S.update) {
   announced = true;
   const v = u.latest.version, url = u.latest.url;
   const text = !u.can_update ? (u.latest.summary || "See what's new on GitHub.") :
-    u.app ? "Mantissa downloads it and installs it by itself. Your models, settings and chats stay." :
-    "Mantissa updates itself from here. The model is not downloaded again.";
+    u.app ? "Installs by itself. Your models, settings and chats stay." :
+    "Updates from here. The model isn't downloaded again.";
   const action = u.can_update ? {label: "Update", run: startUpdate} :
     url ? {label: "What's new", run: () => window.open(url, "_blank", "noopener")} : null;
   toast("info", `Mantissa v${v} is available`, text, 0, action);
@@ -405,14 +421,10 @@ export async function startUpdate() {
   const v = S.update && S.update.latest && S.update.latest.version;
   if (!v) return;
   const ok = await confirmDialog(`Update Mantissa to v${v}?`, S.update.app ?
-    "<p>Mantissa downloads the new version while you keep chatting, then closes, installs it and opens again by itself " +
-    "(a minute or two, nothing to click). <b>The model is not downloaded again</b>, and your settings and the chats in " +
-    "this browser stay.</p><p>This page reloads when Mantissa is back. Apps using the API are asked to try again " +
-    "meanwhile.</p>" :
-    "<p>Only Mantissa's code is updated: <b>the model is not downloaded again</b>, and its files, your settings and the " +
-    "chats in this browser stay.</p><p>Mantissa finishes the answer it is writing, downloads the new code (git), compiles " +
-    "only the engine files that changed (usually a few minutes; the terminal shows the progress) and loads the model " +
-    "again. Apps using the API are asked to try again meanwhile.</p>", `Update to v${v}`);
+    "<p>It downloads while you chat, then restarts by itself in a minute or two. <b>The model isn't downloaded again.</b> " +
+    "Your settings and chats stay.</p>" :
+    "<p>Only the code is updated: <b>the model isn't downloaded again.</b> Your settings and chats stay.</p>" +
+    "<p>After the current answer it rebuilds and restarts, usually a few minutes.</p>", `Update to v${v}`);
   if (!ok) return;
   try {
     await api("api/update", {method: "POST", body: {}});
@@ -440,7 +452,7 @@ export async function watchUpdate(to) {
     } catch (e) { h = null; }
     if (!h) {                                      // stopped: compiling, or loading the model
       if (!S.updateWatch.down) { S.updateWatch.down = true; emit(); }
-      if (note) changeToast(note, {text: "Installing. Mantissa opens again by itself, and this page reloads."});
+      if (note) changeToast(note, {text: "Installing. This page reloads when it's done."});
       continue;
     }
     if (note && h.version !== to && h.status === "updating") {
@@ -458,17 +470,17 @@ export async function watchUpdate(to) {
     S.updateWatch = null;
     await loadUpdate();
     if (!restarted) toast("error", "The update did not happen", (S.update && S.update.state && S.update.state.error) || "", 9000);
-    else toast("warn", "Mantissa started again on the same version", "The update's files did not arrive; the terminal shows why.", 9000);
+    else toast("warn", "Mantissa started again on the same version", "The update didn't arrive. The terminal shows why.", 9000);
     return;
   }
 }
 
 function appProgress(st) {
-  if (!st || st.phase === "installing") return "Downloaded. Mantissa closes, installs it and opens again by itself.";
+  if (!st || st.phase === "installing") return "Downloaded. Installing and restarting.";
   if (st.phase !== "downloading") return "Starting the download…";
   const mb = (n) => `${Math.round(n / 1048576)} MB`;
-  return st.total ? `Downloading: ${Math.floor(100 * st.got / st.total)}% (${mb(st.got)} of ${mb(st.total)}). You can keep chatting.`
-                  : `Downloading: ${mb(st.got)}. You can keep chatting.`;
+  return st.total ? `Downloading: ${Math.floor(100 * st.got / st.total)}%, ${mb(st.got)} of ${mb(st.total)}. Keep chatting.`
+                  : `Downloading: ${mb(st.got)}. Keep chatting.`;
 }
 
 // ------------------------------------------------------------------ the troubleshooting report (GET /api/report)
