@@ -733,7 +733,13 @@ import sys
 sys.path.insert(0, "tools")
 import strata_tokenizer as ST
 ids = [int(t) for l in open(sys.argv[2]) if l.startswith("generated:") for t in l.split()[1:]]
-print("text: " + ST.Tokenizer.from_gguf(sys.argv[1]).decode(ids).replace("\n", " / ")[:600])
+try:
+    text = ST.Tokenizer.from_gguf(sys.argv[1]).decode(ids)
+except ValueError:   # (a pre-tokenizer the encoder does not transcribe: decoding needs only the byte alphabet)
+    from gguf_reader import GGUFFile
+    toks = GGUFFile(sys.argv[1]).metadata["tokenizer.ggml.tokens"]
+    text = b"".join(bytes(ST.UNICODE_TO_BYTE.get(c, 63) for c in toks[i]) for i in ids).decode("utf-8", "replace")
+print("text: " + text.replace("\n", " / ")[:600])
 PYEOF
   head -2 "$QD/ref-$QF.tokens" | tail -1 | cut -c1-300 | sed 's/^/llama.cpp generated: /' >> "$S"
   NL=$("$PY" -c "import sys; sys.path.insert(0,'tools'); from gguf_reader import GGUFFile; m=GGUFFile(sys.argv[1]).metadata; print(next(v for k,v in m.items() if k.endswith('.block_count')))" "$QD/$QF" 2>/dev/null)
