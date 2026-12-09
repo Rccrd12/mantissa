@@ -19,7 +19,7 @@ import {Mn} from "./monitor.js";
 // (the delete's dry run); want: the sheet to open on the running model once the list is read (Settings' link)
 export const MS = {data: null, err: null, add: false, edit: null, draft: null, tab: 0, preview: null, sheet: null, plans: {},
                    moreQ: {}, want: null, check: "", saving: false, restart: null, del: null, gone: null, cat: null, catErr: null, loadBusy: null,
-                   left: false};
+                   left: false, open: undefined};   // (open: the model open in the list - keyOf, below)
 
 let loadingTimer = null;
 export async function loadModels() {
@@ -1080,16 +1080,42 @@ function Quants({g}) {
   </div>`;
 }
 
-function ModelGroup({g}) {
-  const m = g.head, r = MS.restart;
+// one model open at a time, as an accordion: a click on a model's line opens it (its quants, its figures, its actions)
+// and closes the one open before.  MS.open: the open model's key; undefined (the page as it opens) - the running one's,
+// else the first's; null - none (the open one closed again)
+const keyOf = (g) => `${g.family}:${g.model}`;
+const openKey = (gs) => MS.open !== undefined ? MS.open : (gs.length ? keyOf(gs.find((g) => g.head && g.head.running) || gs[0]) : null);
+const fold = (key, open) => { MS.open = open ? null : key; emit(); };
+
+// a model's row: its line - the name a button that opens or closes it, and a click anywhere on the line off its other
+// buttons does the same - and under it the body, which slides open (inert while closed)
+function Fold({g, cls = "", open, state, cells, sub, children}) {
+  const key = keyOf(g), id = `mdl-body-${key.replace(/[^\w-]/g, "-")}`;
+  const toggle = () => fold(key, open);
+  const onLine = (e) => { if (!e.target.closest("button, a, input, select, [role='menu']")) toggle(); };
+  return html`<div class=${`mdl-row mdl-model${open ? " is-open" : ""}${cls}`} role="group" aria-label=${g.name}>
+    <div class="mdl-row__line" onClick=${onLine}>
+      <button type="button" class="mdl-row__main" aria-expanded=${String(open)} aria-controls=${id} onClick=${toggle}>
+        <${ModelLogo} model=${g.head ? g.head.model : g.model} size=${40}/>
+        <span class="mdl-row__name"><b>${g.name}</b><span>${sub}</span></span></button>
+      ${cells}
+      <span class="mdl-row__state">${state}<${Icon} name="chevron" sm cls=${`chev mdl-chev${open ? "" : " is-closed"}`}/></span>
+    </div>
+    <div class=${`mdl-body${open ? " is-open" : ""}`} id=${id} inert=${!open}><div class="mdl-body__in">${children}</div></div>
+  </div>`;
+}
+
+function ModelGroup({g, open}) {
+  const m = g.head, r = MS.restart, P = MS.cat && MS.cat.pull;
+  // (closed, a download of one of its quants still shows, on its line)
+  const dl = !open && pulling(P) && g.cat.some((c) => c.id === P.model) ? html`<span class="pill pill--info" role="status">
+      <i class="status__dot is-pulse"></i>Downloading${pullPct(P) != null ? ` ${Math.round(pullPct(P))}%` : "…"}</span>` : null;
   if (!m) {                                            // (Qwen4 quants downloaded, no Qwen4 config here: not set up;
                                                        //  a model the setup offers, not here: to download)
-    return html`<div class="mdl-row mdl-model" role="group" aria-label=${g.name}>
-      <div class="mdl-row__line"><span class="mdl-row__main"><${ModelLogo} model=${g.model} size=${40}/>
-        <span class="mdl-row__name"><b>${g.name}</b><span>${g.avail ? `not on ${here("this machine", "your PC")} yet` : "not set up"}</span></span></span>
-        ${["Size", "Context", "Draft", "GPU", "Images"].map((k) => html`<span class="mdl-c"><i class="mdl-k">${k} </i>–</span>`)}
-        <span class="mdl-row__state"></span></div>
-      <${Quants} g=${g}/></div>`;
+    return html`<${Fold} g=${g} open=${open} state=${dl}
+      sub=${g.avail ? `not on ${here("this machine", "your PC")} yet` : "not set up"}
+      cells=${["Size", "Context", "Draft", "GPU", "Images"].map((k) => html`<span class="mdl-c"><i class="mdl-k">${k} </i>–</span>`)}>
+      <${Quants} g=${g}/></${Fold}>`;
   }
   const s = m.settings, sheet = MS.sheet && MS.sheet.file === m.file ? MS.sheet.tab : null;
   const stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
@@ -1103,43 +1129,37 @@ function ModelGroup({g}) {
           : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Not loaded"}</span>`
     : loading ? html`<span class="pill pill--info" role="status"><i class="status__dot is-pulse"></i>Loading…</span>`
     : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span><${RowMenu} m=${m} why=${why}/>`
-    : html`${m.used ? html`<span class="mdl-used">used ${relTime(m.used * 1000)}</span>` : null}
+    : html`${dl || (m.used ? html`<span class="mdl-used">used ${relTime(m.used * 1000)}</span>` : null)}
         <button type="button" class="btn btn--secondary btn--sm mdl-switch" disabled=${!!r || !!MS.loadBusy || pulling(MS.cat && MS.cat.pull)} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>
         <${RowMenu} m=${m} why=${why}/>`;
   const title = {Draft: !s.draft ? "Drafting is not a setting of this engine here" : undefined, GPU: gpu.title,
                  Size: `${m.quant}, the quant it ${m.running ? "runs" : "starts with"}`};
-  return html`<div class=${`mdl-row mdl-model${m.running ? " is-running" : ""}${loading ? " is-loading" : ""}`} role="group" aria-label=${g.name}>
-    <div class="mdl-row__line">
-      <span class="mdl-row__main"><${ModelLogo} model=${m.model} size=${40}/>
-        <span class="mdl-row__name" title=${[setUpOn(m.written), m.file].filter(Boolean).join(" · ")}><b>${g.name}</b>
-          <span>${n} ${n === 1 ? "quant" : "quants"} on ${here("this PC", "your PC")}${s.parallel > 1 ? ` · ${s.parallel} answers at once` : ""}</span></span></span>
-      ${cells.map(([k, v]) => html`<span class=${`mdl-c mdl-c--${k.toLowerCase()}`} title=${title[k]}><i class="mdl-k">${k} </i>${v}</span>`)}
-      <span class="mdl-row__state">${state}</span>
-    </div>
+  const tab = (id, icon, label, off) => html`<button type="button" class=${`btn btn--secondary btn--sm${sheet === id ? " is-on" : ""}`}
+      aria-haspopup="dialog" disabled=${!!off} onClick=${() => openSheet(m, id)}><${Icon} name=${icon} sm/>${label}</button>`;
+  return html`<${Fold} g=${g} open=${open} cls=${`${m.running ? " is-running" : ""}${loading ? " is-loading" : ""}`} state=${state}
+      sub=${`${n} ${n === 1 ? "quant" : "quants"} on ${here("this PC", "your PC")}${s.parallel > 1 ? ` · ${s.parallel} answers at once` : ""}`}
+      cells=${cells.map(([k, v]) => html`<span class=${`mdl-c mdl-c--${k.toLowerCase()}`} title=${title[k]}><i class="mdl-k">${k} </i>${v}</span>`)}>
     ${m.missing && !m.running ? html`<div class="mdl-warn mdl-row__warn">It can't start: ${m.missing}. Run the setup again to repair it (<code>./mantissa.sh --setup</code>).</div>` : null}
     <${Quants} g=${g}/>
-    ${m.running ? html`<div class="mdl-open">
-      <${LiveFigures}/>
+    <div class="mdl-open">
+      ${m.running ? html`<${LiveFigures}/>` : null}
       <div class="mdl-acts">
-        <button type="button" class="btn btn--ghost btn--sm" onClick=${() => showView("monitor")}><${Icon} name="activity" sm/>Monitor</button>
-        <button type="button" class=${`btn btn--ghost btn--sm${sheet === "engine" ? " is-on" : ""}`} aria-haspopup="dialog" disabled=${!m.ok}
-          onClick=${() => openSheet(m, "engine")}><${Icon} name="sliders" sm/>Engine settings</button>
-        <button type="button" class=${`btn btn--ghost btn--sm${sheet === "overview" ? " is-on" : ""}`} aria-haspopup="dialog"
-          onClick=${() => openSheet(m, "overview")}><${Icon} name="info" sm/>Details</button>
-        <button type="button" class=${`btn btn--ghost btn--sm${sheet === "storage" ? " is-on" : ""}`} aria-haspopup="dialog"
-          onClick=${() => openSheet(m, "storage")}><${Icon} name="disk" sm/>Storage</button>
-        ${MS.data.can_unload && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!busyWord()}
+        <div class="mdl-acts__set" role="group" aria-label=${`${g.name}: its sheet`}>
+          ${tab("engine", "sliders", "Engine settings", !m.ok)}${tab("overview", "info", "Details")}${tab("storage", "disk", "Storage")}</div>
+        ${m.running ? html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => showView("monitor")}><${Icon} name="activity" sm/>Monitor</button>` : null}
+        <code class="mdl-acts__file" title=${[setUpOn(m.written), m.file].filter(Boolean).join(" · ")}>${m.file}</code>
+        ${m.running && MS.data.can_unload && !r ? html`<button type="button" class="btn btn--secondary btn--sm" disabled=${!!busyWord()}
           onClick=${() => loadOrUnload(MS.data.loaded ? "unload" : "load")}><${Icon} name=${MS.data.loaded ? "stop" : "refresh"} sm/>${MS.data.loaded ? "Unload" : "Load"}</button>` : null}
         <button type="button" class="btn btn--ghost btn--sm mdl-card__del" aria-haspopup="dialog" aria-label=${`Delete ${titleOf(m)}`}
           disabled=${!!why} title=${why || `Delete ${titleOf(m)} and free its disk space`} onClick=${() => askDelete(m)}><${Icon} name="trash" sm/>Delete</button>
-        <code class="mdl-acts__file" title=${m.file}>${m.file}</code>
-      </div></div>` : null}
-  </div>`;
+      </div></div>
+  </${Fold}>`;
 }
 
 // ------------------------------------------------------------------ the page
 export function ModelsPage() {
   useEffect(() => {
+    MS.open = undefined;                          // (each visit opens on the running model)
     loadModels();
     if (!MS.cat) loadCatalog();                   // (each model's quants to download, under it)
     const again = () => loadModels();             // (a context size reloaded from Settings: the configs say it now)
@@ -1147,6 +1167,7 @@ export function ModelsPage() {
     return () => window.removeEventListener("mantissa:context", again);
   }, []);
   const phone = isPhone(), D = MS.data, r = MS.restart;
+  const gs = D && D.models.length ? groupsOf(D) : [], on = openKey(gs);
   const cmds = [["Linux", "./mantissa.sh --setup"], ["Windows", "START-MANTISSA.bat --setup"]];
   const Cmds = () => cmds.map(([os, c]) => html`<div class="mdl-add__cmd"><span class="mdl-add__os">${os}</span><code>${c}</code>
     <button type="button" class="icon-btn icon-btn--sm" aria-label=${`Copy ${c}`} onClick=${() => copyText(c)}><${Icon} name="copy" sm/></button></div>`);
@@ -1179,7 +1200,7 @@ export function ModelsPage() {
             <p>No model is set up in this folder yet. The setup downloads one and writes its config, which appears here:</p><${Cmds}/></section>`
         : html`<section class="card mdl-grid" aria-label=${here("On this machine", "On your PC")}>
             <div class="mdl-head" aria-hidden="true"><span>${here("On this machine", "On your PC")}</span><span>Size</span><span>Context</span><span>Draft</span><span>GPU</span><span>Images</span></div>
-            ${groupsOf(D).map((g) => html`<${ModelGroup} g=${g} key=${`${g.family}:${g.model}`}/>`)}</section>`}
+            ${gs.map((g) => html`<${ModelGroup} g=${g} key=${keyOf(g)} open=${keyOf(g) === on}/>`)}</section>`}
       ${MS.add || pulling(D && D.pull) ? html`<${Download}/>` : null}
       ${MS.add ? html`<section class="card mdl-add" aria-label="Run the setup yourself">
         <b>Or run the setup yourself</b>
