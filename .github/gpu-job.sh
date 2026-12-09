@@ -57,6 +57,18 @@ elif want kernels; then
   say "- plain formats: build FAILED"; tail -20 "$OUT/plain-build.log" | sed 's/^/    /' | tee -a "$S"
 fi
 rm -f "$HOME/plain_fmt_test"
+# the attention building blocks (GQA, MLA; src/blocks) against their CPU reference on small synthetic layers
+if { want kernels || want blocks; } && nvcc -O3 -std=c++17 --use_fast_math -arch=sm_120 -Iinclude -Ithird_party/ggml \
+     tests/blocks/attn_blocks_test.cu src/blocks/attn_blocks.cu src/kernels/cuda/native_mmvq.cu \
+     src/kernels/cuda/iq_kernels.cu src/kernels/cuda/pdl.cu -o "$HOME/attn_blocks_test" > "$OUT/blocks-build.log" 2>&1; then
+  "$HOME/attn_blocks_test" > "$OUT/blocks.txt" 2>&1
+  say "- attention blocks GQA/MLA vs CPU: exit $? ($(tail -1 "$OUT/blocks.txt"))"
+  grep -E 'FAILED' "$OUT/blocks.txt" | head -12 | sed 's/^/    /' | tee -a "$S"
+  grep -E "pass 9|pass 5|^GQA|^MLA" "$OUT/blocks.txt" | sed 's/^/    /' >> "$S"
+elif want kernels || want blocks; then
+  say "- attention blocks: build FAILED"; tail -20 "$OUT/blocks-build.log" | sed 's/^/    /' | tee -a "$S"
+fi
+rm -f "$HOME/attn_blocks_test"
 # ModelSpec (host only): the synthetic headers' test, then each real model on the runner described
 if want kernels || want spec; then
   if g++ -O2 -std=c++17 -Iinclude tests/core/model_spec_test.cpp src/core/model_spec.cpp -o "$HOME/model_spec_test" > "$OUT/spec-build.log" 2>&1 &&
@@ -96,7 +108,8 @@ if nvcc $NF --use_fast_math -c src/kernels/cuda/native_mmvq.cu -o "$B/mmvq.o" > 
    g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -ffp-contract=off -DSTRATA_LANE_ROW4_KERNELS=1 -Iinclude -Ithird_party/ggml -c src/kernels/cpu/lane_row4_avx2.cpp -o "$B/row4.o" >> "$OUT/engine-build.log" 2>&1 &&
    g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -DG4_ROW4=1 -Iinclude -c src/gemma4/gemma4_cpu.cpp -o "$B/g4cpu.o" >> "$OUT/engine-build.log" 2>&1 &&
    g++ -O3 -std=c++17 -Iinclude -c src/core/model_spec.cpp -o "$B/spec.o" >> "$OUT/engine-build.log" 2>&1 &&
-   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/row4.o" "$B/spec.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
+   nvcc $NF --use_fast_math -c src/blocks/attn_blocks.cu -o "$B/blocks.o" >> "$OUT/engine-build.log" 2>&1 &&
+   nvcc $NF src/gemma4/gemma4_main.cu "$B/g4cpu.o" "$B/row4.o" "$B/spec.o" "$B/blocks.o" "$B/mmvq.o" "$B/iq.o" "$B/pdl.o" -o "$ENG" -lpthread >> "$OUT/engine-build.log" 2>&1; then
   say "- mantissa-gemma4 built"
   want kernels && g++ -O3 -std=c++17 -mavx2 -mfma -mf16c -ffp-contract=off -DG4_ROW4=1 -DSTRATA_LANE_ROW4_KERNELS=1 -Iinclude -Ithird_party/ggml tests/gemma4_cpu_test.cpp src/gemma4/gemma4_cpu.cpp src/kernels/cpu/lane_row4_avx2.cpp -o "$B/g4cputest" -lpthread &&
     { "$B/g4cputest" > "$OUT/g4cpu.txt" 2>&1; say "- the CPU lane's kernels: $(tail -1 "$OUT/g4cpu.txt")"; grep -v '^ok' "$OUT/g4cpu.txt" | head -6 | sed 's/^/    /' | tee -a "$S"; }
@@ -248,6 +261,42 @@ if [ -n "$ENG" ]; then
   say "generation: exit $?"
   grep -E '^prompt|^generated' "$R/gen.txt" | cut -c1-400 >> "$S"
   fi
+  # the attention through the shared GQA block (src/blocks, --attn-blocks 1) against the engine's own: the tiny model
+  # against ref/gemma4.py (passes of 64, 4 - the ring wraps - and 1), the real one teacher-forced against llama.cpp's
+  # logits, and 128 generated tokens beside the engine's own
+  if want blocksab; then
+  say "attention blocks (--attn-blocks 1):"
+  for ch in 64 4 1; do
+    mkdir -p "$T/bdump$ch"
+    [ -f "$T/tiny.gguf" ] || "$PY" tests/gemma4_tiny.py "$T/tiny.gguf"
+    "$ENG" --model "$T/tiny.gguf" --tokens "1 5 9 14 20 33 40 41 7 3 60 12" --gen 6 --chunk $ch --dump "$T/bdump$ch" --attn-blocks 1 > "$T/brun$ch.txt" 2>&1
+    tail -2 "$T/brun$ch.txt" >> "$S"
+    "$PY" tools/gemma4_compare.py ref "$T/tiny.gguf" "$T/bdump$ch" 2>&1 | tail -9 >> "$S"
+    say "tiny with the blocks, passes of $ch: exit $?"
+  done
+  mkdir -p "$R/bdump"
+  timeout 1800 "$ENG" --model "$G/$F" --tokens "@$G/ref-cpu.tokens" --dump "$R/bdump" --chunk 16 --max-context 1024 --attn-blocks 1 > "$R/bteacher.txt" 2>&1
+  say "real with the blocks, teacher-forced over llama.cpp's tokens: exit $?"
+  grep -E '^gemma4:|^prompt' "$R/bteacher.txt" | tail -6 >> "$S"
+  "$PY" tools/gemma4_compare.py llama "$G/ref-cpu" "$R/bdump" 2>&1 | tail -4 >> "$S"
+  rm -rf "$R/bdump"
+  for v in 0 1; do
+    timeout 1800 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 --attn-blocks $v > "$R/bgen$v.txt" 2>&1
+    say "generation, --attn-blocks $v: exit $? $(grep -o '[0-9.]* tok/s); expert' "$R/bgen$v.txt" | head -1)"
+  done
+  g0=$(grep -E '^generated' "$R/bgen0.txt"); g1=$(grep -E '^generated' "$R/bgen1.txt")
+  if [ -n "$g0" ] && [ "$g0" = "$g1" ]; then say "the same 128 tokens"; else
+    say "tokens differ:"; echo "$g0" | cut -c1-400 >> "$S"; echo "$g1" | cut -c1-400 >> "$S"
+  fi
+  fi
+  # where the blocks' time goes: --profile (the GPU synchronized after each part of a layer) with --attn-blocks 0 and 1,
+  # twice each, alternated (a difference that flips between rounds is noise, not the block)
+  want blocksprof && for v in 0 1 0 1; do
+    timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 --attn-blocks $v > "$R/bp$v.txt" 2>&1
+    say "--attn-blocks $v: exit $? $(grep -E '^prompt' "$R/bp$v.txt" | cut -c1-200)"
+    timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 128 --max-context 1024 --attn-blocks $v --profile > "$R/bpp$v.txt" 2>&1
+    say "  profiled: $(grep -E '^profile' "$R/bpp$v.txt")"
+  done
   want profile && timeout 900 "$ENG" --model "$G/$F" --tokens "@$R/prompt.ids" --gen 48 --max-context 1024 --profile > "$R/profile.txt" 2>&1
   want profile && grep -E '^prompt|^profile|host to GPU|CPU lane' "$R/profile.txt" >> "$S"
   # the CPU lane: off, then with 8, 16 and 32 threads (128 tokens each)
