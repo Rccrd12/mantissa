@@ -13,6 +13,10 @@ trap 'echo "===== summary.md ====="; cat "$S"' EXIT
 say() { echo "$@" | tee -a "$S"; }
 PY=$HOME/mantissa-ab/head/.venv/bin/python
 [ -x "$PY" ] || PY=python3
+# numpy and llama.cpp's gguf-py (PyPI's gguf) for the reference dequantization, in a venv of this job's own
+HV=$HOME/hfq-venv
+[ -x "$HV/bin/python" ] || python3 -m venv "$HV" > /dev/null 2>&1
+"$HV/bin/python" -m pip install -q numpy gguf > "$OUT/pip.txt" 2>&1 || { echo "pip failed"; tail -5 "$OUT/pip.txt"; }
 say "## Anyone else's Qwen4-35B-A3B files ($(git log --oneline -1 | cut -c1-60))"
 say "HF token on the runner: $([ -n "${HF_TOKEN:-}" ] || [ -s "$HOME/.cache/huggingface/token" ] && echo yes || echo no)"
 
@@ -50,18 +54,21 @@ int main(int argc, char** argv) {
 }
 CPP
 g++ -std=c++20 -O2 -Iinclude "$OUT/ple_rows.cpp" src/kernels/ngram.cpp src/ngram/ple_reader.cpp src/platform/direct_file.cpp \
-    src/platform/memory.cpp -o "$OUT/ple_rows" -lpthread >> "$OUT/ple-build.txt" 2>&1 || say "ple_rows: build FAILED"
+    src/platform/memory.cpp -o "$OUT/ple_rows" -lpthread > "$OUT/ple-rows-build.txt" 2>&1 ||
+  { say "ple_rows: build FAILED"; grep -m8 -E "error|Error" "$OUT/ple-rows-build.txt" | cut -c1-200 >> "$S"; }
 GGUF_PY=""
 for d in "$HOME/mantissa-ab/head/third_party/llama.cpp/gguf-py" "$HOME/gemma4/llama.cpp/gguf-py" "$HOME/llama-pin/gguf-py"; do
   [ -d "$d" ] && GGUF_PY=$d && break
 done
-say "gguf-py: ${GGUF_PY:-not found}"
+GV=$("$HV/bin/python" -c 'import importlib.metadata as m; print(m.version("gguf"))' 2>&1)
+say "gguf-py: ${GGUF_PY:-the gguf package $GV}"
 for q in IQ3_XXS Q2_K IQ4_XS; do
-  timeout 600 "$PY" - "$q" "$OUT" "$GGUF_PY" >> "$S" 2>&1 <<'PYEOF'
+  timeout 600 "$HV/bin/python" - "$q" "$OUT" "$GGUF_PY" >> "$S" 2>&1 <<'PYEOF'
 import sys, struct, urllib.request
 sys.path.insert(0, "tools")
 q, out, gguf_py = sys.argv[1], sys.argv[2], sys.argv[3]
-sys.path.insert(0, gguf_py)
+if gguf_py:
+    sys.path.insert(0, gguf_py)
 import numpy as np
 import hf_quant as H, gguf_inspect as GI
 from gguf import GGMLQuantizationType as T, quants
