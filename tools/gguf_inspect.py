@@ -96,7 +96,8 @@ STATUS_TEXT = {"mantissa": "in the Qwen4 engine", "ik2": "in the Inkling engine"
                "removed": "in a removed engine (git " + REMOVED + ")", "partial": "partly", "new": "nowhere yet"}
 
 ENGINES = {"qwen4exp": "mantissa (src/program, the Qwen4 engine)",
-           "inkling2": "mantissa-ik2 (src/ik2)", "inkling2_loop": "mantissa-ik2 (src/ik2)"}
+           "inkling2": "mantissa-ik2 (src/ik2)", "inkling2_loop": "mantissa-ik2 (src/ik2)",
+           "gemma4": "mantissa-gemma4 (src/gemma4, Gemma 4's mixture-of-experts models)"}
 
 # qwen4exp: the values the Qwen4 engine's kernels compile in (src/core/layout.cpp geometry_from_gguf refuses others)
 QWEN4EXP_FIXED = (("attention.layer_norm_rms_epsilon", 1e-6, 1e-9), ("rope.freq_base", 1e7, 0.5),
@@ -107,7 +108,7 @@ ROUTER = ((512, 10), (256, 8))                        # native_router.cu: (exper
 MTP_GROUPED = ((2048, 512),)                          # s2_expert_grouped.cu: (n_embd, n_ff), the MTP drafter
 
 # the expert types the GPU's expert kernels take (native_mmvq_supported in src/kernels/cuda/native_mmvq.cu)
-GPU_EXPERT_TYPES = {"Q4_0", "Q5_0", "Q8_0", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS", "Q2_0", "IQ2_XXS",
+GPU_EXPERT_TYPES = {"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS", "Q2_0", "IQ2_XXS",
                     "IQ2_XS", "IQ3_XXS", "IQ3_S", "IQ2_S", "IQ1_M"}
 
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
@@ -421,6 +422,8 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
         "types": dict(Counter(t.type_name for t in tensors if "_exps.weight" in t.name)),
     }
     report["types_without_gpu_kernel"] = sorted(set(report["types"]) - GPU_EXPERT_TYPES)
+    if arch == "gemma4" and not n_expert:
+        report["engine"] = None                       # (mantissa-gemma4 runs the mixture-of-experts ones only)
     if arch == "qwen4exp":
         report["qwen4exp"] = qwen4exp_checks(md, am, per_layer, report)
     return report

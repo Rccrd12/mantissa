@@ -117,7 +117,10 @@ QWEN4_GSQ = "qwen4-35b-gsq-iq3_xxs"
 QWEN4_QUANTS = {QWEN4_GSQ: "GSQ-RCO-IQ3_XXS",
                 "qwen4-35b-iq3_xxs": "UD-IQ3_XXS", "qwen4-35b-iq3_s": "UD-IQ3_S", "qwen4-35b-q3_k_xl": "UD-Q3_K_XL",
                 "qwen4-35b-iq4_xs": "UD-IQ4_XS", "qwen4-35b-iq4_nl": "UD-IQ4_NL", QWEN4: "UD-Q4_K_S",
-                "qwen4-35b-q4_k_m": "UD-Q4_K_M", "qwen4-35b-q4_k_xl": "UD-Q4_K_XL"}
+                "qwen4-35b-q4_k_m": "UD-Q4_K_M", "qwen4-35b-q4_k_xl": "UD-Q4_K_XL", "qwen4-35b-q5_k_m": "UD-Q5_K_M"}
+# offered in the menu (and by --qwen-quant) but never recommended: not measured on a PC yet (UD-Q5_K_M, 2.x: the engine
+# runs it on the GPU runner; its speed and RAM on a 16/32 GB PC unmeasured)
+QWEN4_NOT_RECOMMENDED = frozenset({"qwen4-35b-q5_k_m"})
 # who made each quant's files (unsloth unless named here)
 QWEN4_MAKERS = {QWEN4_GSQ: "ISTA-DASLab"}
 # the other files the setup offers, as shown after the model's name

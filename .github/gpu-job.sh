@@ -280,18 +280,29 @@ Scrivi un racconto breve, di circa quattrocento parole, su un guardiano del faro
 Explain step by step how a transformer language model turns a prompt into the next token, for an experienced programmer who has never studied machine learning.
 A farmer has 17 sheep, all but 9 run away, then he buys twice as many as he has left and sells a third of them. How many sheep does he have? Check your reasoning.
 MSGS
+  # (what else the machine is doing: a slower run than the last one is often the host, not the change)
+  uptime >> "$S"
+  ps -eo pcpu,pmem,etime,comm --sort=-pcpu | head -6 >> "$S"
+  nvidia-smi --query-gpu=utilization.gpu,memory.used,clocks.sm,clocks.mem,temperature.gpu,power.draw,pcie.link.gen.current,pcie.link.width.current --format=csv >> "$S"
   VARIANTS=${VARIANTS:-"--overlap=0|--overlap=1"}
   IFS='|' read -ra VS <<< "$VARIANTS"
-  for v in "${VS[@]}"; do
-    flags=${v//=/ }; [ "$v" = base ] && flags=
-    tot=0
-    for n in 1 2 3 4; do
+  # (interleaved - each prompt under every variant in turn, ROUNDS times - so the host's own drift, a shared machine's
+  #  load, falls on all of them alike)
+  for round in $(seq 1 "${ROUNDS:-2}"); do
+  for n in 1 2 3 4; do
+    for v in "${VS[@]}"; do
+      flags=${v//=/ }; [ "$v" = base ] && flags=
       timeout 600 "$ENG" --model "$G/$F" --tokens "@$SP/p$n.ids" --gen 256 --max-context 4096 --cpu-threads 0 $flags > "$SP/v-$n.txt" 2>&1
       r=$(grep -o '[0-9.]* tok/s); expert' "$SP/v-$n.txt" | grep -o '^[0-9.]*')
       say "$v p$n: ${r:-FAILED} tok/s  $(grep -o 'expert cache .*copied' "$SP/v-$n.txt")"
-      grep '^generated' "$SP/v-$n.txt" | cut -c1-90 >> "$S"
+      echo "$v|${r:-0}" >> "$SP/rates"
     done
   done
+  done
+  # each variant's mean over its runs, and its ratio to the first variant's
+  awk -F'|' '{ s[$1] += $2; c[$1]++; if (!($1 in o)) { o[$1] = ++k; name[k] = $1 } }
+    END { for (i = 1; i <= k; i++) { m = s[name[i]] / c[name[i]]; if (i == 1) b = m;
+          printf "mean %-40s %6.2f tok/s  %+5.1f%%\n", name[i], m, (m / b - 1) * 100 } }' "$SP/rates" >> "$S"
   "$PY" -c "import sys; t=open(sys.argv[1]).read().split(); print(' '.join(t[:1] + t[1:] * 25))" "$SP/p1.ids" > "$SP/long.ids"
   for v in "${VS[@]}"; do
     timeout 600 "$ENG" --model "$G/$F" --tokens "@$SP/long.ids" --gen 16 --chunk 256 --max-context 2048 $([ "$v" = base ] || echo "${v//=/ }") > "$SP/long.txt" 2>&1
@@ -312,12 +323,12 @@ if want app && [ -n "$ENG" ]; then
   [ -d "$A/.git" ] || git clone -q https://github.com/Rccrd12/mantissa "$A"
   git -C "$A" fetch -q origin "$APP_REF" && git -C "$A" checkout -q -f --detach FETCH_HEAD &&
     say "app at $APP_REF $(git -C "$A" rev-parse --short HEAD)"
-  mkdir -p "$A/build" "$OUT/app-models/gemma-4-26B-A4B-it"
+  mkdir -p "$A/build" "$G/app-models/gemma-4-26B-A4B-it"
   cp "$ENG" "$A/build/mantissa-gemma4"
-  ln -f "$G/$F" "$OUT/app-models/gemma-4-26B-A4B-it/$F" 2>/dev/null || ln -sf "$G/$F" "$OUT/app-models/gemma-4-26B-A4B-it/$F"
+  ln -f "$G/$F" "$G/app-models/gemma-4-26B-A4B-it/$F" 2>/dev/null || ln -sf "$G/$F" "$G/app-models/gemma-4-26B-A4B-it/$F"
   "$PY" -m pip -q install regex jinja2 > /dev/null 2>&1
   ( cd "$A" && timeout 900 "$PY" mantissa.py --setup --no-start --yes --plain --no-search --model gemma-4-26b-a4b \
-      --models-dir "$OUT/app-models" --context 8192 --port 8099 ) > "$OUT/app-setup.txt" 2>&1
+      --models-dir "$G/app-models" --context 8192 --port 8099 ) > "$OUT/app-setup.txt" 2>&1
   say "setup: exit $?"
   tail -15 "$OUT/app-setup.txt" | cut -c1-200 >> "$S"
   CFG=$A/mantissa-gemma-4-26b-a4b.json
@@ -392,11 +403,14 @@ if want quants && [ -n "$ENG" ]; then
   say "### the repository's files and other quantizations"
   say ""
   say '```'
-  curl -s "https://huggingface.co/api/models/$HF/tree/main?recursive=true" | "$PY" -c '
+  curl -s "https://huggingface.co/api/models/$HF/tree/main?recursive=true" > "$OUT/hf-tree.json"
+  "$PY" - "$OUT/hf-tree.json" >> "$S" 2>&1 <<'PYEOF'
 import json, sys
-for f in json.load(sys.stdin):
+for f in json.load(open(sys.argv[1])):
     if f.get("type") == "file":
-        print(f"{f[\"path\"]:70s} {(f.get(\"lfs\") or {}).get(\"size\", f.get(\"size\", 0)):>14,d}")' >> "$S"
+        size = (f.get("lfs") or {}).get("size", f.get("size", 0))
+        print("%-72s %16s" % (f["path"], format(size, ",")))
+PYEOF
   df -h "$G" | tail -1 >> "$S"
   QD=$OUT/quants; mkdir -p "$QD"
   for q in ${FILES:-}; do
@@ -414,7 +428,102 @@ for f in json.load(sys.stdin):
     say "serve: exit $?"
     grep -A1 '^greedy' "$QD/s.txt" | tail -1 | cut -c1-200 >> "$S"
     rm -rf "$QD/d"
+    [ "$q" != "$F" ] && rm -f "$G/$q" "$G/$q.ok"      # (the disk holds one more at a time)
   done
+  say '```'
+fi
+
+# the MTP drafter (Gemma 4's "assistant"): its metadata and tensors, to see what drafting with it would take
+if want mtp; then
+  say ""
+  say "### the MTP drafter"
+  say ""
+  say '```'
+  M=mtp-gemma-4-26B-A4B-it.gguf
+  [ -f "$G/$M.ok" ] || { curl -sS -L --fail -C - -o "$G/$M" "https://huggingface.co/$HF/resolve/main/$M" && touch "$G/$M.ok"; }
+  "$PY" - "$G/$M" >> "$S" 2>&1 <<'PYEOF'
+import sys
+sys.path.insert(0, "tools")
+from gguf_reader import GGUFFile
+g = GGUFFile(sys.argv[1])
+for k, v in g.metadata.items():
+    if k.startswith("tokenizer."):
+        continue
+    print(f"{k}: {v if not isinstance(v, (list, tuple)) or len(v) < 40 else f'[{len(v)} items] {list(v[:8])}'}"[:220])
+for t in g.tensors:
+    print(f"  {t.name:40s} {t.type_name:8s} {t.shape}")
+PYEOF
+  say '```'
+fi
+
+# a Hugging Face repository's files with their bytes and sha256 (LIST: "owner/repo" or "owner/repo/folder", space-separated;
+# huggingface.co is reachable from here, not from where the work is written), and the revision they are at
+if want hflist; then
+  say ""
+  say "### Hugging Face files"
+  say ""
+  say '```'
+  for spec in ${LIST:-}; do
+    repo=$(echo "$spec" | cut -d/ -f1-2); sub=$(echo "$spec" | cut -s -d/ -f3-)
+    rev=$(curl -s "https://huggingface.co/api/models/$repo" | "$PY" -c 'import json,sys; print(json.load(sys.stdin).get("sha"))')
+    say "$repo @ $rev ${sub:+($sub)}"
+    curl -s "https://huggingface.co/api/models/$repo/tree/$rev/$sub" > "$OUT/tree.json"
+    "$PY" - "$OUT/tree.json" >> "$S" 2>&1 <<'PYEOF'
+import json, sys
+for f in json.load(open(sys.argv[1])):
+    lfs = f.get("lfs") or {}
+    print("%-64s %-6s %16s %s" % (f["path"], f.get("type"), format(lfs.get("size", f.get("size", 0)), ","), lfs.get("oid", "")))
+PYEOF
+  done
+  ls -la "$HOME/mantissa-models" 2>/dev/null | head -20 >> "$S"
+  df -h "$HOME" | tail -1 >> "$S"
+  say '```'
+fi
+
+# tools/hf_quant.py on the real Hugging Face (LIST: owner/repo, or owner/repo:QUANT for its manifest and header check)
+if want hfquant; then
+  say ""
+  say "### tools/hf_quant.py"
+  say ""
+  say '```'
+  for spec in ${LIST:-}; do
+    repo=${spec%%:*}; q=$(echo "$spec" | cut -s -d: -f2)
+    if [ -z "$q" ]; then
+      timeout 300 "$PY" tools/hf_quant.py list "$repo" >> "$S" 2>&1 || say "list $repo: exit $?"
+    else
+      timeout 300 "$PY" tools/hf_quant.py manifest "$repo" "$q" --out "$OUT/manifest-${q}.json" >> "$S" 2>&1
+      say "manifest $repo $q: exit $?"
+      "$PY" -c 'import json,sys; m=json.load(open(sys.argv[1])); c=m.get("check",{}); print(m["revision"], m["folder"], m["memory_gb"], "GB;", {k: c.get(k) for k in ("architecture","engine","experts_gib","types","problems","fetched_bytes")}); [print(" ", n, v) for n, v in m["files"].items()]' "$OUT/manifest-${q}.json" >> "$S" 2>&1
+    fi
+  done
+  say '```'
+fi
+
+# another Qwen4-35B-A3B quant (QWEN_QUANT, a --qwen-quant key) set up the way a user's is, in the A/B workflow's head
+# checkout moved to this commit, then the standard bench (./mantissa.sh --bench): does the engine take its tensor types
+if want qwen; then
+  say ""
+  say "### Qwen4-35B-A3B $QWEN_QUANT"
+  say ""
+  say '```'
+  QA=$HOME/mantissa-ab/head
+  QM=$HOME/mantissa-models
+  find "$HOME/gpu-out" -mindepth 1 -maxdepth 1 -type d ! -name "$(basename "$OUT")" -exec sh -c 'rm -rf "$1"/real/dump "$1"/tiny "$1"/quants "$1"/trace' _ {} \; 2>/dev/null
+  df -h "$HOME" | tail -1 >> "$S"
+  git -C "$QA" fetch -q origin claude/project-thread-hp0fp7 && git -C "$QA" checkout -q --force FETCH_HEAD && say "checkout $(git -C "$QA" log --oneline -1 | cut -c1-80)"
+  t0=$(date +%s)
+  ( cd "$QA" && timeout 7200 ./mantissa.sh --setup --yes --plain --download-model --no-start --no-vision --drafting on \
+      --qwen-quant "$QWEN_QUANT" --models-dir "$QM" ) > "$OUT/qwen-setup.txt" 2>&1
+  say "setup: exit $? in $(( $(date +%s) - t0 )) s"
+  grep -E '\[ok\]|\[!!\]|FAIL|rror|GiB|GB' "$OUT/qwen-setup.txt" | tail -25 | cut -c1-200 >> "$S"
+  CF=$(ls -t "$QA"/mantissa-qwen4-35b*.json 2>/dev/null | head -1)
+  if [ -n "$CF" ]; then
+    say "config: $CF"
+    ( cd "$QA" && timeout 1800 ./mantissa.sh --bench --config "$CF" ) > "$OUT/qwen-bench.txt" 2>&1
+    say "bench: exit $?"
+    tail -30 "$OUT/qwen-bench.txt" | cut -c1-200 >> "$S"
+  fi
+  df -h "$HOME" | tail -1 >> "$S"
   say '```'
 fi
 

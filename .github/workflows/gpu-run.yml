@@ -12,6 +12,12 @@ on:
       files:
         description: "quants part: other GGUF files of the repository to try, space-separated"
         default: ""
+      list:
+        description: "hflist part: Hugging Face repos (owner/repo or owner/repo/folder), space-separated"
+        default: ""
+      qwen_quant:
+        description: "qwen part: the --qwen-quant key to set up and bench"
+        default: ""
       variants:
         description: "speed part: the engine flag sets to compare, |-separated (--flag=value)"
         default: ""
@@ -36,6 +42,8 @@ jobs:
           PARTS: ${{ github.event.inputs.parts || 'all' }}
           VARIANTS: ${{ github.event.inputs.variants }}
           FILES: ${{ github.event.inputs.files }}
+          LIST: ${{ github.event.inputs.list }}
+          QWEN_QUANT: ${{ github.event.inputs.qwen_quant }}
         run: |
           OUT="$HOME/gpu-out/${{ github.run_id }}"
           mkdir -p "$OUT"
