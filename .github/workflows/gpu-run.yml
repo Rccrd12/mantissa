@@ -1,0 +1,60 @@
+# A job on the GPU runner (a self-hosted runner labelled gpu, such as a rented card): .github/gpu-job.sh from the pushed
+# commit, whatever the work in progress needs measured on a real card.  Only on a push to a claude/ branch whose commit
+# message holds [gpu-run], or by hand; never on a pull request.  The summary is the job's own; its files are the artifact.
+name: gpu-run
+
+on:
+  workflow_dispatch:
+    inputs:
+      parts:
+        description: "the parts of .github/gpu-job.sh to run (comma-separated; all)"
+        default: all
+      files:
+        description: "quants part: other GGUF files of the repository to try, space-separated"
+        default: ""
+      list:
+        description: "hflist part: Hugging Face repos (owner/repo or owner/repo/folder), space-separated"
+        default: ""
+      qwen_quant:
+        description: "qwen part: the --qwen-quant key to set up and bench"
+        default: ""
+      variants:
+        description: "speed part: the engine flag sets to compare, |-separated (--flag=value)"
+        default: ""
+  push:
+    branches: ["claude/**"]
+
+permissions:
+  contents: read
+
+# (no concurrency group: the one runner takes one job at a time, and a group would cancel a pending run when
+#  another is queued)
+
+jobs:
+  run:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[gpu-run]')
+    runs-on: [self-hosted, linux, gpu]
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: The job
+        env:
+          PARTS: ${{ github.event.inputs.parts || 'all' }}
+          VARIANTS: ${{ github.event.inputs.variants }}
+          FILES: ${{ github.event.inputs.files }}
+          LIST: ${{ github.event.inputs.list }}
+          QWEN_QUANT: ${{ github.event.inputs.qwen_quant }}
+        run: |
+          OUT="$HOME/gpu-out/${{ github.run_id }}"
+          mkdir -p "$OUT"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          bash .github/gpu-job.sh "$OUT"; rc=$?
+          cat "$OUT/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+          exit $rc
+      - name: Keep the files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-run-${{ github.run_id }}
+          path: ${{ env.OUT }}
+          if-no-files-found: ignore

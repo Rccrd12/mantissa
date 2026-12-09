@@ -202,6 +202,14 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 56;
         return true;
+    case 19:   // IQ1_S (unsloth's UD-IQ1_S experts): d, qs[32], qh[8]
+        elems = 256;
+        bytes = 50;
+        return true;
+    case 39:   // MXFP4 (MXFP4_MOE experts): an E8M0 scale and 16 bytes of 4-bit values
+        elems = 32;
+        bytes = 17;
+        return true;
     case 42:
         elems = 64;
         bytes = 18;
@@ -249,6 +257,7 @@ inline uint64_t ggml_row_bytes(uint32_t type, uint64_t ne0) {
     case 22: be = 256; bb = 82; break;  // IQ2_S
     case 23: be = 256; bb = 136; break; // IQ4_XS
     case 29: be = 256; bb = 56; break;  // IQ1_M
+    case 39: be = 32; bb = 17; break;   // MXFP4
     case 42: be = 64; bb = 18; break;   // Q2_0
     default: return 0;
     }

@@ -14,6 +14,7 @@ namespace strata::kernels {
 
 /// ggml type ids handled here.
 bool iq_supported(int ggml_type) noexcept;
+bool iq_dequant_plain(int ggml_type) noexcept;   // iq_dequant_f16 also takes these (Q4_0/1, Q5_1, Q8_0, Q2_K, MXFP4)
 /// iq_supported() plus Q8_0, Q4_K, Q5_K, Q6_K and BF16: the types iq_dequant_f32 and iq_embed_rows read (a token
 /// embedding in a K-quant, as unsloth's Qwen4 UD-IQ3_S / UD-IQ4_XS / UD-Q4_K_M store it, or in BF16, as ISTA-DASLab's
 /// GSQ-RCO GGUFs do).  No MMVQ or FP16 path takes these.
