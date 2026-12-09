@@ -124,7 +124,7 @@ GEMMA4_DEQUANT = {"F32", "F16", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", 
 IK2_TYPES = {"Q8_0", "Q5_K", "Q6_K", "IQ3_XXS", "IQ4_XS", "NVFP4",
              # decode_value since 2026-12-09: every other type of unsloth's quants (tests/ik2_decode_types_test.cu)
              "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K", "Q4_K", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_S", "IQ1_S",
-             "IQ1_M", "IQ4_NL", "MXFP4"}
+             "IQ1_M", "IQ4_NL", "MXFP4", "Q2_0", "F16", "BF16"}
 ENGINE_TYPES = {
     "qwen4exp": (NATIVE_MMVQ_TYPES, None),
     "gemma4": (NATIVE_MMVQ_TYPES | {"F32", "F16", "BF16"}, NATIVE_MMVQ_TYPES | GEMMA4_DEQUANT),

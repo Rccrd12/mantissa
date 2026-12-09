@@ -417,7 +417,9 @@ constexpr int kQ8_0 = 8, kQ5_K = 13, kQ6_K = 14, kIQ3_XXS = 18, kIQ4_XS = 23, kN
 // the other types unsloth's quants hold (decode_value's generic path: correct everywhere, the fast kernels are the
 // six above)
 constexpr int kQ4_0 = 2, kQ4_1 = 3, kQ5_0 = 6, kQ5_1 = 7, kQ2_K = 10, kQ3_K = 11, kQ4_K = 12, kIQ2_XXS = 16,
-              kIQ2_XS = 17, kIQ1_S = 19, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ1_M = 29, kMXFP4 = 39;
+              kIQ2_XS = 17, kIQ1_S = 19, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ1_M = 29, kMXFP4 = 39,
+              kQ2_0 = 42,               // 64 values: d, 2-bit codes, value d * (code - 1) (unsloth's Inkling UD-IQ1/IQ2)
+              kF16 = 1, kBF16 = 30;     // unquantized experts (unsloth's Inkling UD-Q8_K_XL keeps a few in BF16)
 /// values a block / bytes a block (0: not one of the above).
 int block_values(int type);
 size_t block_bytes(int type);

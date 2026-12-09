@@ -2085,6 +2085,18 @@ __host__ __device__ inline float decode_value(int type, const uint8_t* blocks, s
     }
     auto rd16 = [](const uint8_t* p) { return (uint16_t) (p[0] | (p[1] << 8)); };
     auto hf = [&](const uint8_t* p) { return half_bits_to_float(rd16(p)); };
+    if (type == kBF16) {
+        const uint32_t bits = (uint32_t) rd16(blocks + v * 2) << 16;
+        float f;
+        memcpy(&f, &bits, 4);
+        return f;
+    }
+    if (type == kF16) return hf(blocks + v * 2);
+    if (type == kQ2_0) {   // d, qs [16]: 2-bit codes, four a byte from the low bits
+        const uint8_t* b = blocks + (v / 64) * 18;
+        const int i = (int) (v % 64);
+        return hf(b) * (float) (((b[2 + i / 4] >> ((i % 4) * 2)) & 3) - 1);
+    }
     // ---- the 32-value types (ggml-quants.c's dequantize_row_*)
     if (type == kQ4_0 || type == kQ4_1 || type == kQ5_0 || type == kQ5_1 || type == kIQ4_NL || type == kMXFP4) {
         const int bb = type == kQ4_0 || type == kIQ4_NL ? 18 : type == kQ4_1 ? 20 : type == kQ5_0 ? 22 : type == kQ5_1 ? 24 : 17;
@@ -6053,7 +6065,8 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 
 int block_values(int type) {
     switch (type) {
-    case kNVFP4: return 64;
+    case kNVFP4: case kQ2_0: return 64;
+    case kF16: case kBF16: return 1;
     case kQ8_0: case kQ4_0: case kQ4_1: case kQ5_0: case kQ5_1: case kIQ4_NL: case kMXFP4: return 32;
     case kQ5_K: case kQ6_K: case kIQ3_XXS: case kIQ4_XS: case kQ2_K: case kQ3_K: case kQ4_K: case kIQ2_XXS:
     case kIQ2_XS: case kIQ2_S: case kIQ3_S: case kIQ1_S: case kIQ1_M: return 256;
@@ -6063,6 +6076,8 @@ int block_values(int type) {
 size_t block_bytes(int type) {
     switch (type) {
     case kNVFP4: return 36;
+    case kQ2_0: return 18;
+    case kF16: case kBF16: return 2;
     case kQ8_0: return 34;
     case kQ4_0: case kIQ4_NL: return 18;
     case kQ4_1: return 20;
