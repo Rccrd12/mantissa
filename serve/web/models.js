@@ -383,12 +383,12 @@ function fieldsOf(m, d) {
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" · ") || "on this PC"}</span></span></button>`;
     })}</div>`}/>`;
-  return m.family === "qwen" ? qwenFields(m, d, s, ch, gpus) : m.family === "gemma4" ? gemma4Fields(m, d, s, ch, gpus)
+  return m.family === "qwen" ? qwenFields(m, d, s, ch, gpus) : m.family === "gemma4" || m.family === "moe" ? gemma4Fields(m, d, s, ch, gpus)
     : ik2Fields(m, d, s, ch, gpus);
 }
 
 // Gemma 4's (mantissa-gemma4: one GPU, one answer at a time, text only; it stops at a flag it does not know, so only its own
-// are offered)
+// are offered) - and any other mixture-of-experts model added on the same engine (family "moe")
 function gemma4Fields(m, d, s, ch, gpus) {
   return [
     {label: "Model", rows: [contextRow(m, d, ch, {})]},
@@ -396,7 +396,7 @@ function gemma4Fields(m, d, s, ch, gpus) {
       html`<${Row} label="Expert cache" flag="--cache-gb" changed=${ch("cache_gb")}
         hint="The VRAM the experts are cached in. Empty: the free VRAM, less 700 MB."
         warn=${[decimal(d.cache_gb) ? null : "A number of GB, or empty for the default.",
-                d.gpus.length > 1 ? "Gemma 4's engine runs on one GPU: pick one." : null].filter(Boolean).join(" ") || null}>
+                d.gpus.length > 1 ? `${m.family === "moe" ? "This engine" : "Gemma 4's engine"} runs on one GPU: pick one.` : null].filter(Boolean).join(" ") || null}>
         <${Dec} label="Expert cache" value=${d.cache_gb} ph="auto" unit="GB" on=${(v) => setDraft({cache_gb: v})}/><//>`]},
     {label: "Speed", rows: [
       ...(m.choices.draft.includes("mtp") ? [html`<${Row} label="Drafting" flag="--mtp" changed=${ch("draft")}
@@ -847,7 +847,8 @@ function watchPull() {
       const was = MS.cat.pull, out = await api("api/pull/status");
       MS.cat.pull = out.pull;
       if (was && out.pull && was.state !== out.pull.state && out.pull.state === "success") {
-        toast("success", "Download finished", `${out.pull.model} is on ${here("this PC", "your PC")} and in the list.`, 8000);
+        const added = MS.from && MS.from.v && MS.from.v.source === out.pull.model ? MS.from.v.name : out.pull.model;
+        toast("success", "Download finished", `${added} is on ${here("this PC", "your PC")} and in the list.`, 8000);
         await loadModels();
         loadCatalog();
         return;
@@ -921,6 +922,90 @@ function Download() {
         ${others.length ? html`<div class="mdl-sub-head"><b>Other quants</b><span>Files by other makers. The setup runs them the same way.</span></div>
           ${others.map(row)}` : null}`}
     <p class="mdl-grid__note">Resumes if stopped and checks every file. The model then appears in the list.</p>
+  </section>`;
+}
+
+// ------------------------------------------------------------------ any model by its address (POST /api/models/inspect, /add)
+// MS.from: {text (what is typed), busy, err, repo (a repository's files to pick from), v (one file's verdict: what it is,
+// the engine that runs it, its warnings - or what is missing)}.  Nothing is downloaded until Download and set up: the
+// header is read first (tools/model_add.py), then the setup runs as for a model of the catalog.
+const FROM_PH = "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF";
+const fromState = () => (MS.from = MS.from || {text: "", busy: false, err: null, repo: null, v: null});
+
+async function inspectFrom(source, quant) {
+  const F = fromState();
+  if (!String(source || "").trim()) return;
+  Object.assign(F, {busy: true, err: null, v: null, ...(quant ? {} : {repo: null})});
+  emit();
+  try {
+    const out = await api("api/models/inspect", {method: "POST", body: {source, ...(quant ? {quant} : {})}});
+    if (out.kind === "repo") Object.assign(F, {repo: out, v: null});
+    else F.v = out;
+  } catch (e) { F.err = e.message; }
+  F.busy = false;
+  emit();
+}
+
+async function addFrom(v) {
+  try {
+    const out = await api("api/models/add", {method: "POST", body: {source: v.source}});
+    MS.cat = MS.cat || {models: []};
+    MS.cat.pull = out.pull;
+  } catch (e) {
+    toast("error", "The download did not start", e.message, 8000);
+  }
+  emit();
+  watchPull();
+}
+
+function FromVerdict({v}) {
+  const C = MS.cat, p = C && C.pull, busy = pulling(p), mine = p && p.model === v.source && (busy || p.state === "error");
+  const what = [v.quant || (v.path ? "a file on this PC" : null), v.size_gb ? `${fmt(v.size_gb, 1)} GB` : null,
+    v.files > 1 ? `${v.files} files` : null].filter(Boolean).join(" · ");
+  if (!v.ok) {
+    return html`<div class="mdl-from__v is-no" role="alert"><div class="mdl-from__name"><${Icon} name="error" sm/>
+        <b>Mantissa can't run ${v.file_name}</b></div>
+      <ul class="mdl-from__list">${(v.problems || []).map((x) => html`<li>${x[0].toUpperCase()}${x.slice(1)}.</li>`)}</ul></div>`;
+  }
+  const pct = mine ? pullPct(p) : null;
+  return html`<div class="mdl-from__v" role="status">
+    <div class="mdl-from__name"><${ModelLogo} model=${v.name} size=${28}/><span><b>${v.name}</b>
+      <span>${what}</span></span></div>
+    ${(v.notes || []).map((n) => html`<span class="mdl-from__note">${n}</span>`)}
+    ${(v.warnings || []).map((w) => html`<div class="mdl-warn">${w}</div>`)}
+    ${v.need_token ? html`<div class="mdl-warn">The repository is gated. Accept its terms on Hugging Face and set HF_TOKEN on ${here("this PC", "the PC")}.</div>` : null}
+    ${mine ? html`<span class="mdl-prog"><span class=${`mdl-prog__bar${p.state === "error" ? " is-error" : ""}`} role=${busy ? "progressbar" : "alert"}
+          aria-valuemin="0" aria-valuemax="100" aria-valuenow=${pct == null ? undefined : pct} aria-label=${`Setting up ${v.name}`}><i style=${`width:${pct == null ? 4 : pct}%`}></i></span>
+        <span class="mdl-prog__txt num">${p.state === "error" ? `It stopped: ${p.error}` : pullText(p)}</span></span>` : null}
+    <div class="mdl-from__acts">${mine && busy
+      ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${cancelPull}>Cancel</button>`
+      : html`<button type="button" class="btn btn--primary btn--sm" disabled=${busy || v.need_token} onClick=${() => addFrom(v)}>
+          <${Icon} name="download" sm/>${v.path ? "Set up" : "Download and set up"}</button>
+        ${busy ? html`<span class="mdl-q__note">waits for the download running</span>` : null}`}</div>
+  </div>`;
+}
+
+function AddFrom() {
+  const F = fromState();
+  const submit = (e) => { e.preventDefault(); inspectFrom(F.text); };
+  const R = F.repo;
+  return html`<section class="card mdl-add mdl-from" aria-label="Add from Hugging Face or a file">
+    <b>From Hugging Face or a file</b>
+    <span>A model's GGUF by its repository, or a file on ${here("this PC", "the PC")}.</span>
+    <form class="mdl-from__row" onSubmit=${submit}>
+      <input class="input mdl-mono" aria-label="Repository or file" placeholder=${FROM_PH} value=${F.text} spellcheck="false"
+        autocomplete="off" onInput=${(e) => { F.text = e.target.value; emit(); }}/>
+      <button type="submit" class="btn btn--secondary btn--sm" disabled=${F.busy || !F.text.trim()}>${F.busy && !R ? "Checking…" : "Check"}</button>
+    </form>
+    ${F.err ? html`<div class="mdl-warn mdl-warn--err" role="alert">${F.err}</div>` : null}
+    ${R ? html`<div class="mdl-from__quants" role="group" aria-label=${`${R.repo}'s files`}>
+        <span class="mdl-from__cap">Pick a file</span>
+        ${R.quants.map((q) => html`<button type="button" key=${q.quant} disabled=${F.busy}
+            class=${`mdl-from__q${F.v && F.v.quant === q.quant ? " is-on" : ""}`} onClick=${() => inspectFrom(R.repo, q.quant)}>
+          <code>${q.quant}</code><span class="num">${fmt(q.size_gb, 1)} GB</span></button>`)}
+      </div>` : null}
+    ${F.busy && R ? html`<span class="mdl-grid__note" role="status">Reading its header…</span>` : null}
+    ${F.v ? html`<${FromVerdict} v=${F.v}/>` : null}
   </section>`;
 }
 
@@ -1261,6 +1346,7 @@ export function ModelsPage() {
         : html`<section class="card mdl-grid" aria-label=${here("On this machine", "On your PC")}>
             <div class="mdl-head" aria-hidden="true"><span>${here("On this machine", "On your PC")}</span><span>Size</span><span>Context</span><span>Draft</span><span>GPU</span><span>Images</span></div>
             ${gs.map((g) => html`<${ModelGroup} g=${g} key=${keyOf(g)} open=${keyOf(g) === on}/>`)}</section>`}
+      ${MS.add ? html`<${AddFrom}/>` : null}
       ${MS.add || pulling(D && D.pull) ? html`<${Download}/>` : null}
       ${MS.add ? html`<section class="card mdl-add" aria-label="Run the setup yourself">
         <b>Or run the setup yourself</b>

@@ -2434,6 +2434,8 @@ def set_up(a, prev: dict) -> Path | None:
         return pc_tuning(a, set_up_inkling(a, of("ik2"), pc, prev))
     if family == "gemma4":
         return pc_tuning(a, set_up_gemma4(a, of("gemma4"), pc, prev))
+    if family == "moe":                                # (--add-model: another MoE model - no PC tuning of its own yet)
+        return set_up_moe(a, {}, pc, prev)
     S.model_named(QWEN_SHOWN)
     return pc_tuning(a, set_up_qwen(a, of("qwen"), pc, choosing))
 
@@ -2675,9 +2677,21 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         "measure_label": "Measure the speed at the end",
         "measure_about": "10-40 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
                          f"it uses {'DFlash 2' if drafter.startswith('the DFlash') else 'the MTP drafter'}.",
-        "tune_label": setup_web.TUNE_LABEL, "tune_about": setup_web.TUNE_ABOUT})
+        "tune_label": setup_web.TUNE_LABEL, "tune_about": setup_web.TUNE_ABOUT,
+        # (another model, typed on the card: tools/model_add.py - the contexts of a MoE model, and the engines here)
+        "add_contexts": [{"value": c, "label": context_label(c), "note": None} for c in MOE_CONTEXTS],
+        "add_context": MOE_DEFAULT_CONTEXT,
+        "add_families": (["qwen"] if not tier["small"] else []) + (["ik2"] if g is not None else []) +
+                        (["gemma4", "moe"] if gem is not None else [])})
     if not got:
         return None
+    if got["model"] == "add":                          # (another model: as --add-model, its header read on the card)
+        v = got.get("verdict") or add_model_look(got["quant"])
+        add_model_said(v)
+        add_model_route(a, v)
+        a.tune_pc = bool(got.get("tune")) or getattr(a, "tune_pc", False)
+        a.context, a.models_dir, a.download_model = got["context"], got["folder"], True
+        return a.family
     if got["model"] == "gemma4" and got.get("quant"):
         a.gemma4_quant = got["quant"]
     if got["model"] == "ik2" and got.get("quant"):
@@ -3644,6 +3658,233 @@ def any_option_args(a, ap) -> None:
         else:
             setattr(a, f"{name}_quant", str(Path(gguf).expanduser().resolve()))
         a.family, a.setup = family, True
+
+
+# ------------------------------------------------------------------------- Add a model: any of them, by its address
+# --add-model ORG/NAME:QUANT | ORG/NAME | FILE.gguf (the Models page's "Add a model" and the setup window run the setup
+# with it): the file's header looked at first (tools/model_add.py: hf_quant's ranged read, gguf_inspect's engine), then
+#   * Qwen4-35B-A3B, Gemma 4 26B-A4B, Inkling 2 Mini: their own setup, as --qwen-repo / --gemma4-repo / --inkling-repo
+#     (or -gguf, or unsloth's own quant) would run it;
+#   * another mixture-of-experts model the MoE engine composes (mantissa-gemma4: qwen3moe and deepseek2 checked against
+#     llama.cpp, any other of its blocks with --arch-untested): set_up_moe below - downloaded pinned to the repository's
+#     commit and checked by sha256 (or used where it is), its tokenizer and chat template written from it, a config of its
+#     own, mantissa-<model>-<quant>.json; text only and without a drafter, not measured by Mantissa;
+#   * anything else: the setup stops, saying what is missing.
+MOE_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]
+MOE_DEFAULT_CONTEXT = 32768
+MOE_SOURCE: dict = {}          # the model --add-model looked at: tools/model_add.py's verdict
+# the sampling a GGUF may carry (llama.cpp's general.sampling.*), as the config's sampling names it
+GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p": "top_p",
+                 "general.sampling.top_k": "top_k", "general.sampling.min_p": "min_p"}
+
+
+def add_model_look(source: str) -> dict:
+    """--add-model's model looked at (its header only): tools/model_add.py's verdict.  A repository without a quant: its
+    files listed and asked in a terminal, else the setup stops naming them.  What will not run stops the setup, saying
+    what is missing."""
+    import model_add as MA
+    say(f"  Looking at {source} (its header only) ...")
+    try:
+        v = MA.look(source)
+    except ValueError as e:
+        fail(str(e).rstrip("."), "check the name, or give ORG/NAME:QUANT or the path of a .gguf file")
+    except OSError as e:
+        fail(f"Hugging Face could not be read ({e})", "check the connection, and try again")
+    if v["kind"] == "repo":
+        if v.get("need_token"):
+            fail(f"{v['repo']} is gated: its files are read with your Hugging Face account once you accept its terms",
+                 f"accept them at https://huggingface.co/{v['repo']}, then set HF_TOKEN (or run `hf auth login`)")
+        names = [q["quant"] for q in v["quants"]]
+        if in_window() or sys.stdin is None or not sys.stdin.isatty():
+            fail(f"{v['repo']}: which file? It has " + ", ".join(names), f"give it as {v['repo']}:QUANT")
+        pick = choose("Which file?", [f"{v['repo']}'s GGUF files: a smaller one leaves more VRAM for the experts."],
+                      [(f"{q['quant']}  {q['size_gb']:.1f} GB", None, None) for q in v["quants"]], 0, False)
+        return add_model_look(f"{v['repo']}:{names[pick]}")
+    if not v["ok"]:
+        fail(f"{v['file_name']} would not run here: " + "; ".join(v["problems"]), "choose another model or file")
+    return add_model_said(v)
+
+
+def add_model_said(v: dict) -> dict:
+    """The model added, as the setup's output says it: what it is, its warnings."""
+    ok(f"{v['file_name']}" + (f" {v['quant']}" if v.get("quant") else "") + f": {v['architecture']}, "
+       + (f"{v['size_gb']:.1f} GB, " if v.get("size_gb") else "") + f"its header checked - the {v['engine']} runs it")
+    for w in v["warnings"]:
+        warn(w)
+    for n in v.get("notes") or []:
+        say(f"  {n}")
+    return v
+
+
+def add_model_route(a, v: dict) -> None:
+    """The family's own options from --add-model's verdict, as if they were given: --qwen-repo / --qwen-gguf, the Gemma 4
+    and Inkling quant keys (anyone's: ORG/NAME:QUANT or the path; unsloth's own: the quant), or the MoE setup."""
+    fam = v["family"]
+    a.setup = True
+    if fam == "qwen":
+        if v.get("path"):
+            a.qwen_gguf = v["path"]
+        else:
+            a.qwen_repo, a.qwen_quant = v["repo"], v["quant"]
+        a.family = "qwen"
+    elif fam in ("gemma4", "ik2"):
+        unsloth = GEMMA4_REPO if fam == "gemma4" else INKLING_REPO
+        key = v["path"] or (v["quant"] if v["repo"].lower() == unsloth.lower() else f"{v['repo']}:{v['quant']}")
+        setattr(a, "gemma4_quant" if fam == "gemma4" else "inkling_quant", key)
+        a.family = fam
+    else:
+        MOE_SOURCE.clear()
+        MOE_SOURCE.update(v)
+        a.family = "moe"
+
+
+def add_model_args(a, ap) -> None:
+    """--add-model: nothing else may name the model; the model looked at and routed (add_model_route)."""
+    if not getattr(a, "add_model", None):
+        return
+    clash = [f"--{k.replace('_', '-')}" for k in ("qwen_repo", "qwen_gguf", "qwen_quant", "gemma4_repo", "gemma4_gguf",
+                                                  "gemma4_quant", "inkling_repo", "inkling_gguf", "inkling_quant",
+                                                  "model", "model_dir") if getattr(a, k, None)]
+    if clash:
+        ap.error("--add-model names the model itself: leave out " + ", ".join(clash))
+    add_model_route(a, add_model_look(a.add_model))
+
+
+def moe_slug(v: dict) -> str:
+    """The model's id, its config's name and its folder's: the repository's model and quant, or the file's stem."""
+    return Q.slug(f"{v['file_name']}-{v['quant']}" if v.get("quant") else v["file_name"])
+
+
+def moe_form(v: dict) -> dict:
+    """A repository's file as offer_download's form: the commit pinned, each file's bytes and sha256 from the Hugging Face
+    API (tools/hf_quant.py), checked after the download."""
+    import hf_quant
+    try:
+        m = hf_quant.manifest(v["repo"], v["quant"], look=False)
+    except (OSError, ValueError, SystemExit) as e:
+        fail(f"{v['repo']}'s {v['quant']} could not be read on Hugging Face ({e})", "try again")
+    org = v["repo"].split("/", 1)[0]
+    return {"about": f"{v['file_name']} as {org} publishes it ({v['repo']}, {v['quant']}): not measured by Mantissa",
+            "repo": v["repo"], "revision": m["revision"], "folder": m.get("folder", ""),
+            "files": {n: x[0] for n, x in m["files"].items()}, "sha256": {n: x[1] for n, x in m["files"].items()},
+            "download_gb": sum(x[0] for x in m["files"].values()) / 1e9, **({"gated": True} if v.get("gated") else {})}
+
+
+def moe_sampling(gguf: Path) -> dict:
+    """The sampling the model's file names (general.sampling.*), else the MoE family's default."""
+    try:
+        from gguf_reader import GGUFFile
+        md = GGUFFile(gguf).metadata
+    except Exception:  # noqa: BLE001 - a header it can't read: the default
+        md = {}
+    own = {}
+    for k, name in GGUF_SAMPLING.items():
+        x = md.get(k)
+        if isinstance(x, (int, float)) and not isinstance(x, bool):
+            own[name] = int(x) if name == "top_k" else round(float(x), 4)
+    return own or dict(Q.MODEL_DEFAULTS["moe"][0])
+
+
+def set_up_moe(a, prev: dict, pc: dict | None, before: dict | None = None) -> Path | None:
+    """Another mixture-of-experts model (--add-model, MOE_SOURCE): the PC (an NVIDIA GPU from the RTX 20 series, as Gemma
+    4's engine), the context (up to what it was trained for) and the folder, the engine (build/mantissa-gemma4), the
+    files (downloaded and checked, or the GGUF on this PC used where it is), the tokenizer and chat template written from
+    them, the config."""
+    v = MOE_SOURCE
+    if not v:
+        fail("no model to add", f"run {ME} --setup --add-model ORG/NAME:QUANT")
+    name = v["file_name"]
+    S.model_named(name)
+    if in_window():
+        S.UI.plan(INKLING_STEPS)
+    chose = pc is not None
+    pc = pc or check_pc(a)                             # 1
+    g = gemma4_gpu(pc)
+    if g is None:
+        fail(f"{name} runs on Mantissa's MoE engine, which needs an NVIDIA GPU from the RTX 20 series on (compute "
+             "capability 7.5)", "set up Qwen4-35B-A3B instead")
+    if not chose:
+        step(2, "your choices")                        # 2
+    slug = moe_slug(v)
+    cfg_path = ROOT / f"mantissa-{slug}.json"
+    old = read_json(cfg_path)                          # (this model set up before: its answers the defaults)
+    inst = old.get("installer") or {}
+    old_args = [str(x) for x in old.get("args") or []]
+    prev_ctx = int(old_args[old_args.index("--max-context") + 1]) if "--max-context" in old_args[:-1] else None
+    trained = int(v.get("context_trained") or 0)
+    contexts = [c for c in MOE_CONTEXTS if not trained or c <= trained] or [min(MOE_CONTEXTS)]
+    ctx = choose_context(a, prev_ctx, contexts, min(MOE_DEFAULT_CONTEXT, contexts[-1]))
+    ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens")
+    other = (before or {}).get("installer") or {}
+    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
+              Path(inst.get("models_dir") or other.get("models_dir") or N.own_models_dirs(ROOT)[0]))
+    local = Path(v["path"]) if v.get("path") else None
+    folder = (f"local--{slug}" if local else f"{v['repo'].split('/', 1)[0]}--{v['repo'].split('/', 1)[1]}")
+    if in_window() and not a.models_dir and local is None:
+        models = ask_models_dir(models, float(v.get("size_gb") or 0) + 1, folder)
+    d = models / folder
+    ok(f"model folder: {d}")
+    engine_step(a, pc, "mantissa-gemma4", g)           # (3), 4
+    step(5, f"the model ({name})")                     # 5
+    if local is not None:
+        import gguf_inspect as GI
+        shards = [Path(n) for n in GI.shard_names(str(local))]
+        bad = next((s for s in shards if MI.whole_gguf(s) is not None), None)
+        if bad is not None:
+            fail(f"{bad}: {MI.whole_gguf(bad)}", "give the whole file, every shard beside the first")
+        gguf = shards[0]
+        ok(f"{name}: used where it is: {gguf}")
+    else:
+        form = moe_form(v)
+        files = sorted(form["files"])
+        shards = [d / n for n in files]
+        if any(file_incomplete(form, s) for s in shards):
+            if not offer_download(a, f"{name} {v['quant']} ({form['download_gb']:.0f} GB)", d, shards, form):
+                return None
+        gguf = shards[0]
+        ok(f"{name}: {sum(s.stat().st_size for s in shards) / 1e9:.1f} GB" + ("" if in_window() else f" in {d}"))
+    step(6, "the tokenizer")                           # 6
+    tok = d / "tokenizer"
+    if not (tok / "vocab.json").exists() or (local is not None and pack_stale(d, shards)):
+        say("  Writing the tokenizer and the chat template from the model file ...")
+        import strata_tokenizer
+        try:
+            strata_tokenizer.extract(str(gguf), str(d))
+        except (ValueError, KeyError) as e:
+            fail(f"{name}'s tokenizer could not be read ({e})", "choose another model or file")
+        if local is not None:
+            stamp_pack(d, shards)
+    ok("tokenizer: written from the model file")
+    step(8, "the configuration" if in_window() else "the configuration and the start script")   # 8
+    port = a.port or old.get("port") or 8080
+    args = ["--model", str(gguf), "--max-context", str(ctx)] + (["--arch-untested"] if v.get("untested") else [])
+    for f in GEMMA4_KEPT_FLAGS:                        # (the Models page's engine settings, kept)
+        if f in old_args[:-1]:
+            args += [f, old_args[old_args.index(f) + 1]]
+    sampling = moe_sampling(gguf)
+    inst = {"family": "moe", "quant": v["source"], "external": True, "shown": name,
+            "architecture": v["architecture"], "untested": bool(v.get("untested")), "model_sampling": sampling}
+    cfg = {"exe": str(GEMMA4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(tok), "model_name": Q.slug(name),
+           "gpu": [g["index"]], "sampling": sampling, "reasoning_effort": Q.MODEL_DEFAULTS["moe"][1],
+           "lib_dirs": [str(BUILD)], "port": port}
+    for k in ("host", "api_key", "cors_origins", "mcp_servers"):
+        if (old.get(k) if old.get(k) is not None else (before or {}).get(k)) is not None:
+            cfg[k] = old.get(k) if old.get(k) is not None else before[k]
+    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    if env:
+        cfg["env"] = env
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    cfg["log"] = str(cfg_path.with_suffix(".log"))
+    cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    ok("Ready" if in_window() else f"config: {cfg_path}")
+    script = write_run_script(cfg_path, port)
+    if not in_window():
+        ok(f"start script: {script}")
+    return cfg_path
 
 
 # ------------------------------------------------------------------------------------------------ Qwen4-35B-A3B
@@ -5122,7 +5363,8 @@ def banner_model(a) -> str:
         family = config_family(cfg) if cfg else None
     if family is None:
         return QWEN_SHOWN if not (IK2_EXE.exists() or GEMMA4_EXE.exists()) else "your model"
-    return {"qwen": QWEN_SHOWN, "ik2": INKLING_SHOWN, "gemma4": GEMMA4_SHOWN}.get(family, "your model")
+    return {"qwen": QWEN_SHOWN, "ik2": INKLING_SHOWN, "gemma4": GEMMA4_SHOWN}.get(family) or \
+        MOE_SOURCE.get("file_name") or "your model"
 
 
 def model_option(a) -> str | None:
@@ -5215,6 +5457,12 @@ def main() -> int:
     ap.add_argument("--inkling-gguf", metavar="FILE",
                     help="an Inkling 2 Mini GGUF on this PC, used where it is: its header checked first. Not measured "
                          "by Mantissa")
+    ap.add_argument("--add-model", metavar="SOURCE",
+                    help="add a model by its address: a Hugging Face repository's file (ORG/NAME:QUANT, or ORG/NAME to "
+                         "list them) or a GGUF on this PC. Its header is checked first (tools/model_add.py): "
+                         "Qwen4-35B-A3B, Gemma 4 and Inkling 2 Mini go through their own setup, another "
+                         "mixture-of-experts model the MoE engine composes gets a config of its own (text only, not "
+                         "measured by Mantissa), anything else is refused saying what is missing")
     ap.add_argument("--download-model", action="store_true",
                     help="download the model without asking (the commands and the size are still printed)")
     ap.add_argument("--model", metavar="MODEL",
@@ -5308,6 +5556,7 @@ def main() -> int:
     why = model_option(a)
     if why:
         ap.error(why)
+    add_model_args(a, ap)                              # (--add-model: the family's own options, or the MoE setup)
     if a.qwen_repo or a.qwen_gguf:                     # (anyone else's Qwen4-35B-A3B files: a setup of the Qwen4 engine)
         if a.qwen_repo and a.qwen_gguf:
             ap.error("--qwen-repo downloads from Hugging Face, --qwen-gguf takes a file on this PC: give one of them")

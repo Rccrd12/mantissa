@@ -1,0 +1,210 @@
+"""tools/model_add.py: what was typed, and the verdict on header-only GGUFs written here (test_gguf_inspect's) - a
+Qwen3-MoE-shaped file goes to the MoE engine, a DeepSeek-shaped one of another name too but untested, a dense model is
+refused, a tokenizer the server does not read is said; a repository read through a fake Hugging Face.  No network.
+
+    python -m unittest tools.test_model_add
+"""
+from __future__ import annotations
+
+import io
+import json
+import sys
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import model_add as MA  # noqa: E402
+import strata_tokenizer as ST  # noqa: E402
+from test_gguf_inspect import deepseek_like, header, mixtral_like, qwen4exp  # noqa: E402
+
+
+def with_tokenizer(meta: dict, model="gpt2", pre="qwen2", template=True) -> dict:
+    out = dict(meta, **{"tokenizer.ggml.model": model, "tokenizer.ggml.pre": pre})
+    if template:
+        out["tokenizer.chat_template"] = "{% for m in messages %}{{ m.content }}{% endfor %}"
+    return out
+
+
+def qwen3moe(n_layers=3, n_embd=1024, ne=16, k=4):
+    meta, t = mixtral_like(n_layers, n_embd, ne, k)
+    meta = {k_.replace("llama.", "qwen3moe."): v for k_, v in meta.items()}
+    meta["general.architecture"] = "qwen3moe"
+    meta["general.name"] = "Qwen3 30B A3B Instruct 2507"
+    return with_tokenizer(meta), t
+
+
+def dense(n_layers=2, n_embd=512):
+    a = "llama."
+    meta = with_tokenizer({"general.architecture": "llama", a + "block_count": n_layers, a + "embedding_length": n_embd,
+                           a + "attention.head_count": 8}, pre="llama-bpe")
+    t = [("token_embd.weight", [n_embd, 1000], "Q4_K")]
+    for il in range(n_layers):
+        p = f"blk.{il}."
+        t += [(p + "attn_q.weight", [n_embd, n_embd], "Q4_K"), (p + "attn_k.weight", [n_embd, 128], "Q4_K"),
+              (p + "attn_v.weight", [n_embd, 128], "Q4_K"), (p + "attn_output.weight", [n_embd, n_embd], "Q4_K"),
+              (p + "ffn_gate.weight", [n_embd, 2048], "Q4_K"), (p + "ffn_up.weight", [n_embd, 2048], "Q4_K"),
+              (p + "ffn_down.weight", [2048, n_embd], "Q4_K")]
+    return meta, t
+
+
+class Parse(unittest.TestCase):
+    def test_repositories_in_every_form(self):
+        self.assertEqual(MA.parse("unsloth/Qwen3-30B-A3B-GGUF"),
+                         {"kind": "repo", "repo": "unsloth/Qwen3-30B-A3B-GGUF", "quant": None, "file": None})
+        self.assertEqual(MA.parse("  unsloth/Qwen3-30B-A3B-GGUF:UD-Q4_K_XL ")["quant"], "UD-Q4_K_XL")
+        self.assertEqual(MA.parse("hf:org/name")["repo"], "org/name")
+        self.assertEqual(MA.parse("https://huggingface.co/org/Some-Model-GGUF")["repo"], "org/Some-Model-GGUF")
+        got = MA.parse("https://huggingface.co/org/M-GGUF/blob/main/M-Q4_K_M.gguf")
+        self.assertEqual((got["repo"], got["quant"], got["file"]), ("org/M-GGUF", "Q4_K_M", "M-Q4_K_M.gguf"))
+        self.assertEqual(MA.parse("https://huggingface.co/unsloth/X-GGUF/tree/main/UD-Q4_K_XL")["quant"], "UD-Q4_K_XL")
+
+    def test_a_file_on_this_pc(self):
+        self.assertEqual(MA.parse("/models/x.gguf")["kind"], "file")
+        self.assertEqual(MA.parse(r"C:\models\x.gguf")["kind"], "file")
+        self.assertEqual(MA.parse("~/x.gguf")["kind"], "file")
+
+    def test_anything_else_is_refused(self):
+        for bad in ("", "   ", "just words", "a/b/c/d"):
+            with self.assertRaises(ValueError):
+                MA.parse(bad)
+
+
+class Verdict(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def file(self, meta, tensors, name="m.gguf") -> str:
+        p = self.dir / name
+        p.write_bytes(header(meta, tensors))
+        return str(p)
+
+    def test_qwen3moe_goes_to_the_moe_engine_checked(self):
+        v = MA.look(self.file(*qwen3moe()))
+        self.assertTrue(v["ok"], v["problems"])
+        self.assertEqual((v["family"], v["untested"], v["engine"]), ("moe", False, "MoE engine"))
+        self.assertEqual(v["name"], "Qwen3 30B A3B Instruct 2507")
+        self.assertIn(MA.NOT_MEASURED, v["warnings"])
+        self.assertNotIn(MA.UNTESTED, v["warnings"])
+        self.assertEqual(v["notes"], [MA.MOE_LIMITS])
+        self.assertEqual(v["source"], str(self.dir / "m.gguf"))
+
+    def test_another_architecture_of_the_moe_engines_blocks_is_untested(self):
+        meta, t = deepseek_like()
+        v = MA.look(self.file(with_tokenizer(meta, pre="deepseek-v3"), t))
+        self.assertTrue(v["ok"], v["problems"])
+        self.assertEqual((v["family"], v["untested"]), ("moe", True))
+        self.assertIn(MA.UNTESTED, v["warnings"])
+
+    def test_a_tokenizer_the_server_does_not_read_is_what_is_missing(self):
+        meta, t = qwen3moe()
+        v = MA.look(self.file(dict(meta, **{"tokenizer.ggml.pre": "llama-bpe"}), t))
+        self.assertFalse(v["ok"])
+        self.assertTrue(any("llama-bpe" in p for p in v["problems"]), v["problems"])
+        self.assertEqual(v["warnings"], [])
+        meta, t = qwen3moe()
+        v = MA.look(self.file(dict(meta, **{"tokenizer.ggml.model": "llama"}), t))
+        self.assertTrue(any("kind Mantissa does not read" in p for p in v["problems"]), v["problems"])
+
+    def test_no_chat_template_is_refused(self):
+        meta, t = qwen3moe()
+        meta.pop("tokenizer.chat_template")
+        v = MA.look(self.file(meta, t))
+        self.assertIn("it has no chat template", v["problems"])
+
+    def test_a_dense_model_is_refused_saying_why(self):
+        v = MA.look(self.file(*dense()))
+        self.assertFalse(v["ok"])
+        self.assertIsNone(v["family"])
+        self.assertTrue(any("no Mantissa engine runs the architecture llama" in p for p in v["problems"]), v["problems"])
+        self.assertTrue(any("dense model" in p for p in v["problems"]), v["problems"])
+
+    def test_qwen4exp_goes_to_its_own_setup(self):
+        meta, t = qwen4exp()
+        v = MA.look(self.file(with_tokenizer(meta, pre="qwen4"), t))
+        self.assertEqual((v["family"], v["name"], v["engine"]), ("qwen", "Qwen4-35B-A3B", "Qwen4 engine"))
+
+    def test_every_pre_the_route_takes_is_one_the_tokenizer_reads(self):
+        for pre in ("qwen2", "glm4", "deepseek-v3", "qwen35"):
+            self.assertIsNone(MA.tokenizer_problem({"tokenizer": {"model": "gpt2", "pre": pre}}))
+            self.assertIn(pre, ST.KNOWN_PRE)
+
+
+class FakeHF:
+    """huggingface.co's API for one repository: its commit, its file tree, its card; the files' headers by range."""
+
+    def __init__(self, repo: str, files: dict, gated=False):
+        self.repo, self.files, self.gated = repo, files, gated
+
+    def __call__(self, req):
+        url = req.full_url
+        if url.endswith(f"/api/models/{self.repo}"):
+            return self._json({"id": self.repo, "gated": self.gated})
+        if "/revision/" in url:
+            return self._json({"sha": "abc123"})
+        if "/tree/" in url:
+            return self._json([{"type": "file", "path": n, "size": len(b) * 1000,
+                                "lfs": {"oid": "0" * 64, "size": len(b) * 1000}} for n, b in self.files.items()])
+        name = url.rsplit("/", 1)[-1]
+        if name in self.files:
+            lo, hi = map(int, req.headers["Range"].split("=")[1].split("-"))
+            return _Resp(self.files[name][lo:hi + 1], 206)
+        raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+
+    @staticmethod
+    def _json(v):
+        return _Resp(json.dumps(v).encode(), 200)
+
+
+class _Resp(io.BytesIO):
+    def __init__(self, body, status):
+        super().__init__(body)
+        self.status = status
+        self.headers = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class Repository(unittest.TestCase):
+    def setUp(self):
+        meta, t = qwen3moe()
+        self.hf = FakeHF("someone/Qwen3-30B-A3B-Instruct-2507-GGUF", {
+            "Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf": header(meta, t),
+            "Qwen3-30B-A3B-Instruct-2507-Q8_0.gguf": header(meta, t) + b"\0" * 400,
+            "mmproj-F16.gguf": b"x"})
+
+    def test_a_repository_lists_its_quants_smallest_first(self):
+        v = MA.look("someone/Qwen3-30B-A3B-Instruct-2507-GGUF", opener=self.hf)
+        self.assertEqual(v["kind"], "repo")
+        self.assertEqual([q["quant"] for q in v["quants"]], ["Q4_K_M", "Q8_0"])
+
+    def test_one_quant_is_looked_at(self):
+        v = MA.look("someone/Qwen3-30B-A3B-Instruct-2507-GGUF:q4_k_m", opener=self.hf)
+        self.assertTrue(v["ok"], v["problems"])
+        self.assertEqual((v["family"], v["quant"], v["source"]),
+                         ("moe", "Q4_K_M", "someone/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M"))
+        self.assertEqual(v["name"], "Qwen3-30B-A3B-Instruct-2507")
+
+    def test_a_quant_it_does_not_have(self):
+        with self.assertRaises(ValueError) as e:
+            MA.look("someone/Qwen3-30B-A3B-Instruct-2507-GGUF:IQ1_S", opener=self.hf)
+        self.assertIn("Q4_K_M", str(e.exception))
+
+    def test_a_repository_not_there(self):
+        with self.assertRaises(ValueError) as e:
+            MA.look("nobody/nothing", opener=FakeHF("x/y", {}))
+        self.assertIn("not found", str(e.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

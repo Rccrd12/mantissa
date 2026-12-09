@@ -398,6 +398,72 @@ class Pull(Api):
         self.assertNotIn("--backend", cmd)
 
 
+class AddModel(Pull):
+    """Add a model by its address (the Models page; /api/pull with hf.co/ORG/NAME:QUANT): its header looked at
+    (tools/model_add.py, faked here), then the setup run with --add-model - or refused, saying what is missing."""
+    V = {"kind": "file", "ok": True, "family": "moe", "untested": False, "engine": "MoE engine",
+         "name": "Qwen3-30B-A3B-Instruct-2507", "file_name": "Qwen3-30B-A3B-Instruct-2507", "architecture": "qwen3moe",
+         "repo": "someone/Qwen3-30B-A3B-Instruct-2507-GGUF", "quant": "Q4_K_M", "path": None,
+         "source": "someone/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M", "size_gb": 3.0, "files": 1,
+         "problems": [], "warnings": ["Not measured by Mantissa: it may run slower or answer worse than the listed files."]}
+
+    def look(self, v=None):
+        import model_add
+        got = []
+
+        def look(source, quant=None, opener=None):
+            got.append((source, quant))
+            return dict(v or self.V)
+        p = mock.patch.object(model_add, "look", look)
+        p.start()
+        self.addCleanup(p.stop)
+        return got
+
+    def test_inspect_then_add(self):
+        asked = self.look()
+        s, b = self.req("POST", "/api/models/inspect", {"source": " someone/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M "})
+        self.assertEqual((s, b["family"], b["ok"]), (200, "moe", True))
+        self.hook()
+        s, b = self.req("POST", "/api/models/add", {"source": self.V["source"]})
+        self.assertEqual((s, b["pull"]["model"]), (202, self.V["source"]))
+        self.assertEqual(len(asked), 1)                           # (the verdict kept: not looked at again)
+        p = self.svc.pull_slot().current
+        p.proc.wait(10)
+        for _ in range(100):
+            if p.snapshot()["state"] == "success":
+                break
+            time.sleep(0.05)
+        self.assertEqual(p.snapshot()["state"], "success")
+        self.assertEqual(p.expected, 3 * 10 ** 9)
+
+    def test_what_will_not_run_is_refused_saying_why(self):
+        self.look(dict(self.V, ok=False, family=None, problems=["no Mantissa engine runs the architecture llama"]))
+        s, b = self.req("POST", "/api/models/add", {"source": "x/y:Q"})
+        self.assertEqual(s, 400)
+        self.assertIn("architecture llama", b["error"]["message"])
+        self.assertIsNone(self.svc.pull_slot().current)
+        s, b = self.req("POST", "/api/models/inspect", {"source": ""})
+        self.assertEqual(s, 400)
+
+    def test_only_from_the_apps_own_page(self):
+        self.look()
+        s, _, _ = self.raw("POST", "/api/models/inspect", {"source": "x/y"}, {"Origin": "http://evil.example"})
+        self.assertEqual(s, 403)
+
+    def test_ollamas_hf_co_address_adds_it(self):
+        asked = self.look()
+        self.hook()
+        s, body, _ = self.raw("POST", "/api/pull", {"model": "hf.co/someone/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M"})
+        self.assertEqual(json.loads(body.splitlines()[-1]), {"status": "success"})
+        self.assertEqual(asked, [("someone/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M", None)])
+
+    def test_the_setup_command(self):
+        cmd = model_pull.add_command("o/n:Q4_K_M", {"installer": {"models_dir": "/m"}})
+        self.assertEqual(cmd[2:], ["--setup", "--add-model", "o/n:Q4_K_M", "--download-model", "--yes", "--plain",
+                                   "--no-start", "--models-dir", "/m"])
+        self.assertIn("--keep-config", model_pull.add_command("o/n:Q", None, keep_config=True))
+
+
 class OtherQuantsTest(unittest.TestCase):
     """The Models page's "Other quants": the files the setup offers, each through the setup's own flags."""
 

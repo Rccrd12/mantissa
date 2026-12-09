@@ -188,7 +188,10 @@ def verdict(rep: dict, fetched: int) -> dict:
             "types": rep["types"], "types_dense": rep.get("types_dense", {}),
             "types_without_gpu_kernel": rep["types_without_gpu_kernel"],
             "dense_types_unread": rep.get("dense_types_unread", []),
-            "unknown_types": rep["unknown_types"], "fetched_bytes": fetched}
+            "unknown_types": rep["unknown_types"], "fetched_bytes": fetched,
+            "tokenizer": rep.get("tokenizer") or {}, "context_trained": rep.get("context_trained"),
+            "experts": rep.get("experts"), "layers": rep.get("layers"),
+            "blocks_new": [b["block"] for b in rep.get("blocks") or [] if b.get("status") in ("new", "removed", "partial")]}
 
 
 def manifest(repo: str, quant: str, revision: str = "main", opener=None, look: bool = True) -> dict:

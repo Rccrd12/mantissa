@@ -161,6 +161,18 @@ def setup_command(model_id: str, cfg: dict | None, keep_config: bool = False) ->
     return cmd
 
 
+def add_command(source: str, cfg: dict | None, keep_config: bool = False) -> list:
+    """The setup run that adds a model by its address (Add a model: mantissa.py --add-model, tools/model_add.py) - a
+    repository's file, ORG/NAME:QUANT, or a GGUF on this PC - the way this install was set up (its models folder).
+    keep_config: Qwen4-35B-A3B's files where a Qwen4 config is set up already (setup_command's)."""
+    inst = (cfg or {}).get("installer") or {}
+    cmd = [sys.executable, str(ROOT / "mantissa.py"), "--setup", "--add-model", source, "--download-model", "--yes",
+           "--plain", "--no-start"] + (["--keep-config"] if keep_config else [])
+    if inst.get("models_dir"):
+        cmd += ["--models-dir", str(inst["models_dir"])]
+    return cmd
+
+
 def end_tree(proc) -> None:
     """End a process and everything it started (the setup's downloads: terminate() alone left its curls writing)."""
     try:
@@ -303,11 +315,35 @@ class Pull:
 class Puller:
     """The server's one download slot."""
 
-    def __init__(self, root: Path, command=None):
+    def __init__(self, root: Path, command=None, add=None):
         self.root = Path(root)
         self.command = command                         # tests: a function (model_id, cfg) -> argv
+        self.add = add                                 # ... and (source, cfg, keep_config) -> argv, for start_add
         self.current: Pull | None = None
         self._lock = threading.Lock()
+
+    def _keep_order(self):
+        """What keeps the model used last the one a start picks (the setup's new config would be the newest file)."""
+        newest = max(models.config_paths(self.root), key=lambda p: p.stat().st_mtime, default=None)
+        stamp = newest.stat().st_mtime if newest is not None else None
+
+        def keep_order():
+            if newest is not None and newest.is_file():
+                os.utime(newest, (time.time(), max(time.time(), stamp)))
+        return keep_order
+
+    def start_add(self, source: str, family: str, cfg: dict | None, size_gb=None) -> Pull:
+        """Add a model by its address (tools/model_add.py's verdict: its source and family): the setup run as
+        add_command, one download at a time.  Its id in the snapshot is the source."""
+        with self._lock:
+            if self.current is not None and self.current.active():
+                raise ValueError(f"{self.current.id} is downloading; wait for it or cancel it")
+            keep = family == "qwen" and any(models.family(models.read(p)) == "qwen"
+                                            for p in models.config_paths(self.root))
+            cmd = (self.add or add_command)(source, cfg, keep)
+            self.current = Pull(source, cmd, on_success=self._keep_order(),
+                                expected=int(float(size_gb or 0) * 1e9))
+            return self.current
 
     def start(self, ident: str, cfg: dict | None) -> Pull:
         known = {c["id"] for c in catalog(self.root, cfg, other_sizes={})}

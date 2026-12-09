@@ -9,6 +9,16 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.1 (not released yet)
 
+**Another model, from the app.** On the Models page, Add a model › From Hugging Face or a file takes a repository
+(`ORG/NAME`, `ORG/NAME:QUANT`, a huggingface.co or hf.co link) or a `.gguf` on this PC, reads its header alone and says
+before any download whether Mantissa runs it, on which engine, and what is missing when it doesn't; Download and set
+up does the rest. The setup window's card has the same field (Other model), and the terminal `--add-model SOURCE`.
+Qwen4, Gemma 4 and Inkling files go through their own setup; other mixture-of-experts models the MoE engine composes
+(`qwen3moe` and `deepseek2` checked, others with a warning) get a config of their own, their tokenizer and chat
+template written from the GGUF (new pre-tokenizers: Qwen2, GLM-4/5, DeepSeek-V3), text only and without a drafter, not
+measured by Mantissa. A dense model is refused. `ollama pull hf.co/ORG/NAME:QUANT` against Mantissa does the same.
+[MODELS.md](docs/MODELS.md#another-model).
+
 **Qwen4-35B-A3B from anyone's files.** Besides unsloth's and ISTA-DASLab's quants, the setup now takes a fine-tune's
 or anyone's own GGUF of Qwen4-35B-A3B: `--qwen-repo ORG/NAME` (any Hugging Face repository, `--qwen-quant` one of its
 quants) or `--qwen-gguf FILE` (a file on this PC), and "A file of anyone else's" in the terminal's menu. Its header is
