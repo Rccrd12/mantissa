@@ -69,7 +69,7 @@ def main():
         print(f"the encoder needs {need_mb} MB on this GPU")
 
     env = dict(os.environ, MANTISSA_VISION_LEND_MB=str(need_mb)) if need_mb else dict(os.environ)
-    p = subprocess.Popen([eng, "--model", model, "--serve", "--vision", "--max-context", "4096", *extra],
+    p = subprocess.Popen([eng, "--model", model, "--serve", "--vision", "--max-context", "4096", "--chunk", "512", *extra],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1, env=env)
     info = ""
     while True:
