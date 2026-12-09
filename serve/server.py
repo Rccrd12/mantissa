@@ -156,6 +156,8 @@ QUEUE_PING_S = 2.0
 QUEUE_TICK_S = 15.0
 QUEUE_WEDGED_S = 120.0
 QUEUE_WARN_S = 60.0
+# A request that arrives while the engine starts (a load, a context reload) waits this long for it, then gets the 503.
+START_WAIT_S = 600.0
 
 
 # ------------------------------------------------------------------------------------------------ engines
@@ -607,6 +609,22 @@ def logprob_entry(tok, t, n_top: int) -> dict | None:
     e = piece(int(t), lp[0])
     e["top_logprobs"] = [piece(i, v) for i, v in lp[1][:n_top]]
     return e
+
+
+def idle_unload_setting(given, cfg: dict | None, env=None) -> float:
+    """Seconds without a request before the model unloads (0: never): --idle-unload, else the run config's
+    "idle_unload_s", else MANTISSA_IDLE_UNLOAD_S - one setting for every model, so a switch from the Models page to a
+    config that does not say it, or a model set up later, keeps unloading (Maya #1527)."""
+    if given is not None:
+        return max(0.0, float(given))
+    v = (cfg or {}).get("idle_unload_s")
+    if v is None:
+        v = mantissa_names.lookup(os.environ if env is None else env, "MANTISSA_IDLE_UNLOAD_S")
+    try:
+        return max(0.0, float(v or 0))
+    except (TypeError, ValueError):
+        print(f"[mantissa] MANTISSA_IDLE_UNLOAD_S={v!r} is not a number of seconds: no idle unload", flush=True)
+        return 0.0
 
 
 def model_management_setting(cfg: dict | None, env=None) -> bool:
@@ -2841,6 +2859,9 @@ class Service:
                           "(a minute or two) ...", flush=True)
                 self.engine.restart()
             self.unloaded = False
+            # the idle unload counts from this load: a model loaded from the Models page after a long idle was
+            # otherwise unloaded again at the loop's next turn, before any request came (Maya #1527)
+            self.last_request_at = time.time()
             # the first answer of this load at full speed: the warm-up is part of the load (a second or two of its
             # minute) rather than of the answer that is waiting for it
             self.warm_up()
@@ -2880,6 +2901,21 @@ class Service:
             return "unloaded"
         finally:
             self.fifo.release()
+
+    def _wait_for_start(self, cancel=None, limit_s: float = START_WAIT_S):
+        """A request that arrives while the engine starts (a load after an idle unload, the Models page's Load, a
+        context reload) waits for that start, up to limit_s, instead of a 503 at once: an agent's client or a proxy
+        such as LiteLLM gave the 503 to the user as a failed request (Maya #1527).  Returns at once when nothing is
+        starting, or when the request is cancelled."""
+        end = time.monotonic() + limit_s
+        while self.engine.max_context <= 0 and time.monotonic() < end:
+            if cancel is not None and cancel.is_set():
+                return
+            with self.status_lock:
+                reloading = bool(self.reload and self.reload.get("state") in ("waiting", "running"))
+            if not (self.loading() or reloading):
+                return
+            time.sleep(0.2)
 
     def loading(self) -> bool:
         """The model being loaded now (ensure_engine: the Models page's Load, or a request that found it unloaded)."""
@@ -2969,7 +3005,7 @@ class Service:
 
     def set_context(self, n: int) -> dict:
         """Reload the engine with an n-token context (the dashboard's Context size), on a thread: after the request in
-        flight; new requests get a 503 meanwhile.  A start that fails (the context does not fit) puts the old one back;
+        flight; new requests wait for it (up to START_WAIT_S, then a 503).  A start that fails (the context does not fit) puts the old one back;
         a good one is saved into the run config, so the next start keeps it."""
         lim = self.context_limits()
         if not lim["min"] <= n <= lim["max"]:
@@ -3917,6 +3953,11 @@ class Service:
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
             kwargs = {**kwargs, **effort_kwargs(self.default_effort)}   # the run config's thinking level
         prefill = ""
+        if force == "" and tools and len(tools) == 1 and getattr(self.template, "inkling", False):
+            # "required" with one tool offered is that tool: Inkling's opening below names it, as for a named tool.
+            # (With several, the opening leaves the model free to write a text segment instead of a call - Maya #1171;
+            # holding it to a call needs a ban on that segment's token, which mantissa-ik2 has no logit bias for.)
+            force = str(((tools[0] or {}).get("function") or tools[0] or {}).get("name") or "")
         if force is not None and tools:
             # Qwen's form opens with <function=NAME>
             if getattr(self.template, "inkling", False):
@@ -4037,6 +4078,8 @@ class Service:
             with self._turn([False, False], cancel, units=None):         #  --max-context: the load says it)
                 self.ensure_engine()
         if self.engine.max_context <= 0:   # (a reload / /models/load: the start has not reported its context yet)
+            self._wait_for_start(cancel)
+        if self.engine.max_context <= 0:
             raise BadBody(503, "the model is starting; try again in a moment")
         room = self.context_room(len(ids))
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
@@ -8246,7 +8289,7 @@ def main() -> int:
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
                            mantissa_quants.default_thinking_budget(cfg) if a.engine == "mantissa" else
                            mantissa_quants.DEFAULT_THINK_BUDGET)         if svc.think_end_id is not None else 0
-    svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
+    svc.idle_unload_s = idle_unload_setting(a.idle_unload, cfg)
     if svc.think_budget:
         print(f"[mantissa] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
     svc.model_management = model_management_setting(cfg)   # ("model_management": true: llama.cpp's load/unload/sse)

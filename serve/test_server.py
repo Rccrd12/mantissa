@@ -2502,6 +2502,37 @@ class IdleUnload(unittest.TestCase):
         self.assertEqual(self.svc.unload(), "busy")
         self.assertEqual(self.engine.closes, 0)
 
+    def test_a_load_after_a_long_idle_is_not_unloaded_at_once(self):
+        # Maya #1527: the Models page's Load after hours idle; the idle loop's next turn found the last request old
+        self.assertEqual(self.svc.unload(), "unloaded")
+        self.svc.last_request_at = time.time() - 3600
+        self.svc.ensure_engine()
+        self.assertEqual(self.svc.unload(idle_for=600), "busy")
+        self.assertTrue(self.engine.running)
+
+    def test_a_request_during_a_start_waits_for_it(self):
+        # Maya #1527: a second request (or a proxy's retry) while the first one's load runs got a 503 at once
+        self.assertEqual(self.svc.unload(), "unloaded")
+        started = threading.Event()
+        slow = self.engine.restart
+
+        def restart():                                              # __init__ again: no context until READY
+            self.engine.max_context = 0
+            started.set()
+            time.sleep(0.5)
+            slow()
+            self.engine.max_context = CTX
+        self.engine.restart = restart
+        first = threading.Thread(target=self.svc.ensure_engine)
+        first.start()
+        self.assertTrue(started.wait(5))
+        body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}).encode()
+        req = urllib.request.Request(self.base + "/v1/chat/completions", body, {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            self.assertEqual(r.status, 200)
+        first.join()
+        self.assertEqual(self.engine.restarts, 1)
+
     def test_an_engine_without_a_lifecycle_is_left_alone(self):
         svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok,
                       ChatTemplate(ROOT / "serve/chat_template.jinja"))
@@ -2561,6 +2592,16 @@ class ModelManagement(unittest.TestCase):
                     return r.status, json.loads(line[5:])
         finally:
             conn.close()
+
+    def test_idle_unload_from_the_flag_the_config_or_the_environment(self):
+        # Maya #1527: one setting for every model, for a switch to a config that does not say it
+        from serve.server import idle_unload_setting
+        self.assertEqual(idle_unload_setting(None, {}, env={}), 0.0)
+        self.assertEqual(idle_unload_setting(None, {}, env={"MANTISSA_IDLE_UNLOAD_S": "900"}), 900.0)
+        self.assertEqual(idle_unload_setting(None, {"idle_unload_s": 60}, env={"MANTISSA_IDLE_UNLOAD_S": "900"}), 60.0)
+        self.assertEqual(idle_unload_setting(None, {"idle_unload_s": 0}, env={"MANTISSA_IDLE_UNLOAD_S": "900"}), 0.0)
+        self.assertEqual(idle_unload_setting(30, {"idle_unload_s": 60}, env={}), 30.0)
+        self.assertEqual(idle_unload_setting(None, {}, env={"MANTISSA_IDLE_UNLOAD_S": "soon"}), 0.0)
 
     def test_on_unless_the_config_turns_it_off(self):
         for method, path in (("POST", "/models/load"), ("POST", "/models/unload"), ("GET", "/models/sse")):

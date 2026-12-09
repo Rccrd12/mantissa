@@ -888,6 +888,43 @@ def vs_env(env=None) -> dict:
     return env
 
 
+def msvc_tools_dir(vcvars) -> str:
+    """The MSVC toolset folder vcvars64.bat sets up (<Visual Studio>/VC/Tools/MSVC/<its default version>), or the Visual
+    Studio folder when the default version cannot be read; with / and in lower case, to compare paths."""
+    vcvars = Path(vcvars)
+    vs = vcvars.parents[3] if len(vcvars.parents) > 3 else vcvars.parent
+    try:
+        ver = (vcvars.parent / "Microsoft.VCToolsVersion.default.txt").read_text(encoding="utf-8-sig").strip()
+    except OSError:
+        ver = ""
+    tools = vs / "VC" / "Tools" / "MSVC" / ver if ver else vs
+    return str(tools).replace("\\", "/").rstrip("/").lower()
+
+
+def forget_other_msvc(build_dir: Path, vcvars) -> bool:
+    """Clear build_dir's CMake cache when it was configured with another Visual Studio's (or another MSVC version's)
+    cl.exe than vcvars sets up now: the cache keeps the compiler it found first, so after a second Visual Studio was
+    installed the headers and libraries came from one toolset and cl.exe / link.exe from the other, and the link
+    failed with LNK1120 (__std_rotate, __std_min_element_*: Maya #1367).  True when it was cleared."""
+    cache = build_dir / "CMakeCache.txt"
+    try:
+        text = cache.read_text(errors="replace")
+    except OSError:
+        return False
+    m = re.search(r"^CMAKE_CXX_COMPILER:[A-Z]+=(.*)$", text, re.M)
+    cached = m.group(1).strip().replace("\\", "/").lower() if m else ""
+    if not cached.endswith("/cl.exe"):              # (none recorded yet, or not MSVC's: nothing to compare)
+        return False
+    want = msvc_tools_dir(vcvars)
+    if cached.startswith(want + "/"):
+        return False
+    say(f"  {build_dir.name}/ was configured with another Visual Studio's compiler ({m.group(1).strip()}); its CMake "
+        "cache is cleared so this build uses the one found now")
+    cache.unlink(missing_ok=True)
+    shutil.rmtree(build_dir / "CMakeFiles", ignore_errors=True)
+    return True
+
+
 def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None) -> str | None:
     """CMake's configure, then its build (once more when that stops: it continues where it stopped).  None when both
     worked, else what stopped.  On Windows both run in a .bat that first calls Visual Studio's vcvars64.bat - the
@@ -904,6 +941,8 @@ def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None) -> str 
     vcvars = vcvars or S.find_vcvars(nvcc=nvcc)
     if vcvars is None:
         return "looking for Visual Studio's C++ compiler (the Build Tools with 'Desktop development with C++')"
+    if "-B" in conf[:-1]:
+        forget_other_msvc(Path(conf[conf.index("-B") + 1]), vcvars)
     bat = ROOT / bat_name
     bat.write_text(f'@echo off\r\ncall "{vcvars}" >nul\r\n{cmdline(conf)} || exit /b 3\r\n{cmdline(build)} && exit /b 0'
                    '\r\necho   (the build stopped - trying it once more: it continues where it stopped)\r\n'

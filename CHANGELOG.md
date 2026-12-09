@@ -116,6 +116,18 @@ Mantissa's own code first):
 - **The picture folders in the temp directory (`mantissa-vision-*`) are removed** when the server ends, and the ones
   earlier runs left behind are cleaned at start (Maya #1180).
 - **Linux: a SIGTERM to the server started by `mantissa.py` ends it with 0**, not an abort.
+- **A model loaded from the Models page after a long idle is no longer unloaded at once** (Maya #1527): the idle time
+  counts from the load. A request that arrives while the model loads or reloads waits for it (up to 10 minutes)
+  instead of a 503 that agents' clients and proxies such as LiteLLM gave up on. `MANTISSA_IDLE_UNLOAD_S` sets the idle
+  unload for every model, for a switch to a config that does not say it; a config's own `"idle_unload_s"` still wins.
+- **Inkling 2: the relative position bias at the edge of its reach in a verify window** (maya-inkling-mini #13): a
+  window's earlier tokens lost it for up to T - 1 keys at the far edge, every 16 positions; the drafts' check now
+  gives each token its own, as one token at a time does. The effect on answers was small.
+- **Windows: a build after a second Visual Studio was installed links again** (Maya #1367): the CMake cache kept the
+  first one's compiler while the headers and libraries came from the other (LNK1120: `__std_rotate`, ...). A cache
+  made with another Visual Studio or MSVC version is now cleared before configuring.
+- **Inkling 2: `tool_choice: "required"` with one tool offered calls it** (Maya #1171), as naming the tool does. With
+  several tools Inkling can still answer in text: holding it to a call needs a logit bias, which its engine has not.
 
 ## 2.0.0 (2026-12-06)
 

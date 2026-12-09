@@ -308,6 +308,14 @@ class Serving(unittest.TestCase):
         self.assertIn(EFFORT + "0" + END, tok.decode(eng.prompts[0]))   # (thinking off for a required call)
         self.assertEqual(got["calls"], [("get_weather", {"city": "Rome"})])
 
+    def test_required_with_one_tool_names_it(self):
+        # Maya #1171: "required" opened only the model message, and the model could answer in text instead
+        svc, eng, tok = service('{"name":"get_weather","args":{"city":"Rome"}}' + END)
+        got = answer(svc, {"messages": ASK, "tools": TOOLS[:1], "tool_choice": "required"})
+        want = tok.encode(MODEL + "get_weather" + CALL, parse_special=True)
+        self.assertEqual(eng.prompts[0][-len(want):], want)
+        self.assertEqual(got["calls"], [("get_weather", {"city": "Rome"})])
+
     def test_pictures_are_refused_in_plain_words(self):
         svc, eng, _ = service("x")
         msgs, tools, kw = openai_to_messages({"messages": [PICTURE]})
