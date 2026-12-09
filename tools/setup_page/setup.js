@@ -297,7 +297,7 @@ function choicesForm(q) {
     row("Model", "row-model", h("div", { class: "seg seg--wide", id: "models", role: "radiogroup", "aria-label": "Model" }),
         h("p", { class: "row__about", id: "model-about" }), h("ul", { class: "warns", id: "model-warn" })),
     q.add_contexts ? row("Other model", "row-add", addField(q), h("div", { class: "pick", id: "add-quants", hidden: true }),
-        h("p", { class: "row__about", id: "add-about" })) : null,
+        h("p", { class: "row__about", id: "add-about" }, ADD_HINT)) : null,
     row("Quant", "row-quant", h("div", { class: "pick", id: "quant" }),
         h("p", { class: "row__about", id: "quant-about" })),
     row("Context", "row-context", h("div", { class: "seg", id: "contexts", role: "radiogroup", "aria-label": "Context" }),
@@ -347,7 +347,7 @@ function drawChoices(q) {
 function addField(q) {
   const input = h("input", { class: "field", id: "add", type: "text", spellcheck: "false", autocomplete: "off",
                              placeholder: "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF or a .gguf file",
-                             "aria-label": "Another model" });
+                             title: ADD_TIP, "aria-label": "Another model" });
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); lookAdd(q, input.value); }
   });
@@ -355,11 +355,14 @@ function addField(q) {
            h("button", { class: "btn", id: "add-go", onclick: () => lookAdd(q, input.value) }, "Check"));
 }
 
+const ADD_HINT = "A mixture-of-experts GGUF from Hugging Face or this PC.";
+const ADD_TIP = "A repository, its link or a file's path. Only the header is read before the download.";
+
 async function lookAdd(q, source, quant) {
   source = String(source || "").trim();
   if (!source) return;
   const about = $("add-about"), files = $("add-quants"), go = $("add-go");
-  const say = (text, isBad) => { about.textContent = text; about.classList.toggle("is-bad", !!isBad); };
+  const say = (text, isBad) => { about.textContent = text || ADD_HINT; about.classList.toggle("is-bad", !!isBad); };
   say("Reading its header…");
   if (!quant) files.hidden = true;
   go.disabled = true;

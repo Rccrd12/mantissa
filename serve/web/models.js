@@ -930,6 +930,7 @@ function Download() {
 // the engine that runs it, its warnings - or what is missing)}.  Nothing is downloaded until Download and set up: the
 // header is read first (tools/model_add.py), then the setup runs as for a model of the catalog.
 const FROM_PH = "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF";
+const FROM_TIP = "A repository, its link or a file's path. Only the header is read before the download.";
 const fromState = () => (MS.from = MS.from || {text: "", busy: false, err: null, repo: null, v: null});
 
 async function inspectFrom(source, quant) {
@@ -991,9 +992,9 @@ function AddFrom() {
   const R = F.repo;
   return html`<section class="card mdl-add mdl-from" aria-label="Add from Hugging Face or a file">
     <b>From Hugging Face or a file</b>
-    <span>A model's GGUF by its repository, or a file on ${here("this PC", "the PC")}.</span>
+    <span>A mixture-of-experts GGUF from Hugging Face or ${here("this PC", "the PC")}.</span>
     <form class="mdl-from__row" onSubmit=${submit}>
-      <input class="input mdl-mono" aria-label="Repository or file" placeholder=${FROM_PH} value=${F.text} spellcheck="false"
+      <input class="input mdl-mono" aria-label="Repository or file" placeholder=${FROM_PH} title=${FROM_TIP} value=${F.text} spellcheck="false"
         autocomplete="off" onInput=${(e) => { F.text = e.target.value; emit(); }}/>
       <button type="submit" class="btn btn--secondary btn--sm" disabled=${F.busy || !F.text.trim()}>${F.busy && !R ? "Checking…" : "Check"}</button>
     </form>
