@@ -238,6 +238,8 @@ NGRAM_SHA = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
 # headers and the Hugging Face API at Q4_REV (bench/qwen4-quants.md)
 GSQ = "qwen4-35b-gsq-iq3_xxs"   # ISTA-DASLab's GSQ-RCO IQ3_XXS: tested on its own (test_gsq_rco)
 Q5 = "qwen4-35b-q5_k_m"          # unsloth's UD-Q5_K_M: at another revision, tested on its own (test_q5_k_m)
+SMALL = ("qwen4-35b-iq1_s", "qwen4-35b-iq1_m", "qwen4-35b-iq2_xxs", "qwen4-35b-iq2_xs", "qwen4-35b-iq2_s",
+         "qwen4-35b-iq2_m", "qwen4-35b-q2_k_xl")                    # unsloth's smallest, tested on the GPU
 QUANTS = {
     "qwen4-35b-iq3_xxs": ("UD-IQ3_XXS", 17214963808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb", 13.2),
     "qwen4-35b-iq3_s": ("UD-IQ3_S", 18288935008, "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74", 14.5),
@@ -266,7 +268,7 @@ class Qwen4Quants(unittest.TestCase):
         shutil.rmtree(self.d, ignore_errors=True)
 
     def test_manifests(self):
-        self.assertEqual(mantissa.QWEN_QUANTS, (GSQ, *QUANTS, Q5))   # (smallest first: the setup's menu order)
+        self.assertEqual(mantissa.QWEN_QUANTS, (GSQ, *SMALL, *QUANTS, Q5))   # (smallest first: the setup's menu order)
         for key, (quant, size, sha, gib) in QUANTS.items():
             m = mantissa.qwen_entry(key)
             s1, s2 = (f"Qwen4-35B-A3B-{quant}-0000{i}-of-00002.gguf" for i in (1, 2))
@@ -295,9 +297,9 @@ class Qwen4Quants(unittest.TestCase):
         """The n-gram shard of any quant is found, by its sha256, under another quant's name in that quant's folder."""
         names = mantissa.qwen_same_file(NGRAM_SHA, "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf")
         self.assertEqual(names[0], "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf")
-        # unsloth's eight, and ISTA-DASLab's GSQ-RCO IQ3_XXS and unsloth's UD-Q5_K_M, whose shard 2 is the table
-        # under their own names
-        self.assertEqual(len(names), len(QUANTS) + 2)
+        # unsloth's eight, its four smallest, and ISTA-DASLab's GSQ-RCO IQ3_XXS and unsloth's UD-Q5_K_M, whose
+        # shard 2 is the table under their own names
+        self.assertEqual(len(names), len(QUANTS) + len(SMALL) + 2)
         self.assertIn("Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf", names)
         self.assertIn("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", names)
         self.assertEqual(mantissa.qwen_same_file(QUANTS[Q4][2], "x.gguf"), ["x.gguf", Q4_SHARDS[0]])

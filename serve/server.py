@@ -67,7 +67,9 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
                             unmark_literals, LiteralMemo,
-                            INK_CALL, INK_END, INK_EOS, INK_MODEL, INK_OTHER_TEXT, INK_TEXT, INK_THINK, InklingRewriter)
+                            INK_CALL, INK_END, INK_EOS, INK_MODEL, INK_OTHER_TEXT, INK_TEXT, INK_THINK, InklingRewriter,
+                            G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
+                            Gemma4Rewriter)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
@@ -131,6 +133,8 @@ REPORT_LINES = re.compile(r"ERR|error|failed|out of memory|WARNING", re.I)
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
 VISION_START = "<|vision_start|>"
+GEMMA4_IMAGE_TOKENS = 280    # Gemma 4's own image budget: a picture's tokens when the config's "vision" sets none
+GEMMA4_CHUNK = 256           # mantissa-gemma4's prompt pass (--chunk) when the config sets none: a picture fits in one
 CTX_SLACK = 8               # `strata --serve` rejects prompt + max_new + 8 > context: keep the same margin here
 TEXT_FILE_MIN, TEXT_FILE_MAX = 512 * 1024, 16 * 1024 * 1024
 
@@ -2210,10 +2214,52 @@ def gpu_list(cfg: dict) -> list[int]:
     return [int(str(x).strip()) for x in items if str(x).strip() != ""]
 
 
+def is_gemma4_engine(cfg: dict) -> bool:
+    """Whether the config runs mantissa-gemma4 (Gemma 4's engine)."""
+    return Path(str(cfg.get("exe") or "")).name.startswith("mantissa-gemma4")
+
+
+_TAKES_VISION: dict = {}
+
+
+def engine_takes_vision(exe: str) -> bool:
+    """Whether this mantissa-gemma4 takes --vision (its --help lists it; asked once a binary): one from before the
+    pictures (#108) refuses the flag and would not start, so it runs text only."""
+    p = Path(exe)
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    key = (str(p.resolve()), st.st_mtime_ns, st.st_size)
+    if key not in _TAKES_VISION:
+        try:
+            r = subprocess.run([str(p), "--help"], capture_output=True, text=True, timeout=60)
+            _TAKES_VISION[key] = "--vision" in (r.stdout or "") + (r.stderr or "")
+        except (OSError, subprocess.SubprocessError):
+            _TAKES_VISION[key] = False
+    return _TAKES_VISION[key]
+
+
+def gemma4_vision_ok(cfg: dict) -> bool:
+    """The config's "vision" entry can be used: it has one, and its engine is not a mantissa-gemma4 without --vision."""
+    return bool(cfg.get("vision")) and (not is_gemma4_engine(cfg) or engine_takes_vision(str(cfg["exe"])))
+
+
+def gemma4_vision_cap(cfg: dict, vcfg: dict) -> dict:
+    """The vision encoder's config for mantissa-gemma4: a picture's image tokens must fit in one of the engine's
+    prompt passes (its --chunk, 256 by default), so its max_tokens is at most that."""
+    args = [str(x) for x in cfg.get("args") or []]
+    chunk = int(args[args.index("--chunk") + 1]) if "--chunk" in args[:-1] and args[args.index("--chunk") + 1].isdigit() \
+        else GEMMA4_CHUNK
+    return dict(vcfg, max_tokens=min(int(vcfg.get("max_tokens") or GEMMA4_IMAGE_TOKENS), chunk))
+
+
 def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
+    if is_gemma4_engine(cfg) and "--vision" not in args and gemma4_vision_ok(cfg):
+        args.append("--vision")                         # (mantissa-gemma4 takes picture embeddings only when asked)
     if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
@@ -2652,14 +2698,17 @@ class Service:
         self.stop_ids = set(_special_ids(IM_END) + _special_ids("<|endoftext|>") + _special_ids("<|user|>") +
                             _special_ids("<|observation|>") +
                             # Inkling 2 with <|content_model_end_sampling|>
-                            _special_ids("<|content_model_end_sampling|>"))
+                            _special_ids("<|content_model_end_sampling|>") +
+                            # Gemma 4: its turn's end, its end of text, and <|tool_response> - written after its calls,
+                            # where the results go in
+                            _special_ids(G4_TURN_END) + _special_ids(G4_EOS) + _special_ids(G4_RESPONSE))
         # a model that spells a role marker out of ordinary pieces ('<|', 'user', '|>') has ended its turn just the
         # same: the text stops there.  Only markers that are special tokens in this vocabulary count.
         self.stop_texts = [s for s in ("<|user|>", "<|observation|>", "<|endoftext|>") if _special_ids(s)]
         # the thinking budget (run config `thinking_budget`, tokens; 0 = none): a reasoning block that reaches it is
         # closed with the template's </think> and the answer follows
         self.think_budget = 0
-        end = _special_ids("</think>")
+        end = _special_ids("</think>") or _special_ids(G4_CHANNEL_END)   # (Gemma 4's thinking ends at <channel|>)
         self.think_end_id = end[0] if end else None
         # the tokens the engine itself ends a request at, whatever the server does (see THINK_RESTARTS): a tokenizer
         # that names its "eos" ends there only; otherwise the engine ends at every turn-end token of its vocabulary,
@@ -3964,6 +4013,10 @@ class Service:
                 # Inkling 2: a call is a model message of its own, <|message_model|>NAME<|content_invoke_tool_json|>
                 # {"name": .., "args": ..}: the prompt opens it; the parser reads it through InklingRewriter
                 prefill = "<|message_model|>" + (force + "<|content_invoke_tool_json|>" if force else "")
+            elif getattr(self.template, "gemma4", False):
+                # Gemma 4: <|tool_call>call:NAME{...}, after the empty thinking channel its template writes with the
+                # thinking off; the parser reads it through Gemma4Rewriter
+                prefill = G4_CALL + "call:" + (force + "{" if force else "")
             else:
                 prefill = CALL_START + "\n" + (f"<function={force}>\n" if force else "")
         if not prefill and not tools and getattr(self.template, "inkling", False) and \
@@ -3995,7 +4048,13 @@ class Service:
                                  "entry in its config: mantissa-vision and the model's mmproj file), so it cannot read "
                                  "images or videos: send the request without them (describe the picture in text "
                                  "instead)")
-            if inkling and any(kind == "video" for kind, _ in media):
+            gemma4 = getattr(self.template, "gemma4", False)
+            if self.vision is None and gemma4:
+                raise ValueError(f"{self.model} on mantissa-gemma4 reads text only without the image encoder (a "
+                                 "\"vision\" entry in its config: mantissa-vision and the model's mmproj file), so it "
+                                 "cannot read images or videos: send the request without them (describe the picture in "
+                                 "text instead)")
+            if (inkling or gemma4) and any(kind == "video" for kind, _ in media):
                 raise ValueError(f"{self.model} reads pictures, not videos")
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
@@ -4008,10 +4067,14 @@ class Service:
                 # Inkling 2 writes <|content_image|><|unused_200054|><|end_message|>: the one placeholder becomes the
                 # picture's image tokens (each takes one of the encoder's rows); pictures only
                 image_pad, image_start = "<|unused_200054|>", "<|content_image|>"
+            if gemma4:
+                # Gemma 4 writes one <|image|> per picture: it becomes <|image> + one <|image|> per image token +
+                # <image|>, as Gemma's own processor (and llama.cpp's mtmd) write it; pictures only
+                image_pad = image_start = "<|image|>"
             pad = self.tok.encode(image_pad, parse_special=True)[0]
             start = self.tok.encode(image_start, parse_special=True)[0]
             vp = vstart = iend = None
-            if not inkling:
+            if not inkling and not gemma4:
                 vp = self.tok.encode(video_pad, parse_special=True)[0]
                 vstart = self.tok.encode(video_start, parse_special=True)[0]
                 # every frame is an independent image: the image's own begin / end markers around its pads
@@ -4040,8 +4103,14 @@ class Service:
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
             out, k = [], 0
+            if gemma4:   # (every <|image|> in the prompt is the template's: a message's own text is encoded as text)
+                boi = self.tok.encode("<|image>", parse_special=True)[0]
+                eoi = self.tok.encode("<image|>", parse_special=True)[0]
             for j, t in enumerate(ids):
-                if t == pad and j > 0 and ids[j - 1] == start and k < len(encoded):
+                if gemma4 and t == pad and k < len(encoded):
+                    out += [boi] + [pad] * encoded[k][1] + [eoi]
+                    k += 1
+                elif t == pad and j > 0 and ids[j - 1] == start and k < len(encoded):
                     out += [pad] * encoded[k][1]
                     k += 1
                 elif t == pad:
@@ -4393,7 +4462,7 @@ class Service:
         result loop_guard.block_result, a user message loop_guard.block_note and the next assistant turn's opening
         (`thinks`: that opening is an open thinking block, which run() starts with loop_guard.block_steer).  None for
         a template with no supported call boundary or one that does not render a turn as a prefix of the next."""
-        call_end = CALL_END
+        call_end = getattr(self.template, "call_end", CALL_END)   # (Gemma 4's: <tool_call|>)
         out = {}
         for key, rep in blocked.items():
             call = {"id": "call_loop_guard", "type": "function",
@@ -4708,6 +4777,7 @@ class Service:
             # is the answer's, not the reasoning's)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
                                 stream_tools=True, inkling=getattr(self.template, "inkling", False),
+                                gemma4=getattr(self.template, "gemma4", False),
                                 strict_tools=responses, single_tool=single_tool)
         parser = new_parser()
         # calls the loop guard blocks in this answer (prepare, _block_suffixes): {(name, args): (ToolRepeat, ids)}.
@@ -8038,6 +8108,17 @@ def transcript_section(parser, text: str) -> str | None:
     the model is in - its thinking, its text, a tool call - which the parser's own state does not tell apart (a call
     straight after the thinking leaves it in "reasoning").  None: the section it is in (a mark between segments)."""
     rw = getattr(parser, "rewriter", None)
+    if isinstance(rw, Gemma4Rewriter):                  # (Gemma 4: its channel, its text, its calls)
+        mark = text.strip()
+        if mark == G4_CHANNEL:
+            return "thinking"
+        if mark == G4_CHANNEL_END:
+            return "answer"
+        if mark == G4_CALL:
+            return "tool call"
+        if mark == G4_CALL_END:
+            return None
+        return {"chan": "thinking", "think": "thinking", "text": "answer", "call": "tool call"}.get(rw.mode)
     if isinstance(rw, InklingRewriter):
         mark = text.strip()
         if mark == INK_THINK:
@@ -8177,6 +8258,13 @@ def main() -> int:
             print(f"[mantissa] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
                   flush=True)
         vcfg = cfg.get("vision") or None
+        if vcfg and not gemma4_vision_ok(cfg):
+            print(f"[mantissa] images: off - this engine ({Path(cfg['exe']).name}) reads text only (an update "
+                  "brings the pictures; the config's \"vision\" is kept)", flush=True)
+            vcfg = None
+        if vcfg and is_gemma4_engine(cfg):
+            vcfg = gemma4_vision_cap(cfg, vcfg)
+        vcap = (vcfg or {}).get("max_tokens")           # (the config's own cap - the GPU's measured one aside)
         vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg else None
         venv = dict(env)
         if vcfg and vcfg.get("gpu") and gpu_list(cfg):
@@ -8223,7 +8311,7 @@ def main() -> int:
                 return
             lent = int(engine.info.get("vision_lend") or 0)
             if lent > 0:
-                vision = Vision(dict(vcfg, cpu_max_tokens=(cfg.get("vision") or {}).get("max_tokens")), log=vlog,
+                vision = Vision(dict(vcfg, cpu_max_tokens=vcap), log=vlog,
                                 env=venv, start=False)
                 vision.lend = lambda: engine.command("VLEND", "VLENT")
                 vision.reclaim = lambda: engine.command("VRECLAIM", "VRECLAIMED")
@@ -8231,7 +8319,7 @@ def main() -> int:
                       "the model lends it", flush=True)
             else:   # the model's GPU memory is too small to lend that much (or an engine without lending)
                 # (the cap measured for the GPU is not the CPU's: the config's own, else CPU_VISION_MAX_TOKENS)
-                vcfg = cpu_vision(dict(vcfg, max_tokens=(cfg.get("vision") or {}).get("max_tokens")))
+                vcfg = cpu_vision(dict(vcfg, max_tokens=vcap))
                 cap = vcfg.get("max_tokens") or "the projector's"
                 print("[mantissa] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
                       f"runs on the CPU (up to {cap} image tokens a picture; \"resident\": true in the config's "
@@ -8271,7 +8359,7 @@ def main() -> int:
                                   else cfg.get("fit_max_tokens") is not False))
     if first_load is not None:
         svc.standby, svc.unloaded = first_load, True
-        svc.standby_images = bool(cfg.get("vision"))
+        svc.standby_images = bool(vcfg)
         print("[mantissa] the model is not loaded: it loads when the Models page's Load, or a request, asks for it",
               flush=True)
     if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO

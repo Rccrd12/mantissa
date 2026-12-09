@@ -73,3 +73,6 @@ build-vision.bat
 
 # tools/tier_bench.py: the rows measured on this PC
 /tier-bench/
+
+# a setup's manifests of other Qwen4 files, read from Hugging Face (mantissa.py qwen_another)
+tools/qwen/download_qwen4_35b_hf-*.json
