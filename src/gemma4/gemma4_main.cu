@@ -165,6 +165,28 @@ __global__ void k_softcap(float* y, float cap, int n) {
     if (i < n) y[i] = tanhf(y[i] / cap) * cap;
 }
 
+// the index of the largest of n values, one block (the MTP drafter's greedy token: 262,144 logits, no copy to the host)
+__global__ void k_argmax(const float* __restrict__ x, int n, int* __restrict__ out) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    float bv = -INFINITY;
+    int bi = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        if (x[i] > bv) { bv = x[i]; bi = i; }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float v2 = __shfl_down_sync(0xffffffffu, bv, o);
+        const int i2 = __shfl_down_sync(0xffffffffu, bi, o);
+        if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; }
+    }
+    if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < (int) (blockDim.x >> 5); ++w)
+            if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) { bv = sv[w]; bi = si[w]; }
+        out[0] = bi;
+    }
+}
+
 // NEOX rope over the first n_rot dims of each of H heads of D, in place, token blockIdx.y at position pos0 + y: pairs
 // (i, i + n_rot/2), theta_i = pos * base^(-2i/n_rot) / factor_i (the angle in double: positions reach the thousands)
 __global__ void k_rope(float* x, int H, int D, int n_rot, int pos0, double base, const float* __restrict__ factors) {
@@ -1126,6 +1148,178 @@ struct Engine {
         CK(cudaGetLastError());
     }
 
+    // ---- the MTP drafter (--mtp FILE: Gemma 4's "assistant", gemma4-assistant) -------------------------------------
+    // Four small layers (n_embd 1024) that guess the next tokens from the last token and the target's last hidden state
+    // (after its final norm): the input is [the target's embedding of the token * sqrt(n_embd), that hidden state]
+    // through pre_projection; each layer's attention has queries only and reads the target's KV cache - a sliding
+    // layer the target's last sliding layer's, the full one the target's last full layer's - up to the last position
+    // the target has run; post_projection gives the hidden state the next guess starts from; the head is its own
+    // token_embd (tied, n_embd 1024).  Greedy guesses; the target checks them all in one pass (verify below).
+    struct MtpLayer {
+        DW q, o, gate, up, down;
+        const float *attn_norm = nullptr, *q_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr,
+                    *post_ffw = nullptr, *out_scale = nullptr;
+        bool swa = false;
+        int D = 0, Hk = 0, src = -1;      // src: the target layer whose KV cache it reads
+    };
+    std::unique_ptr<strata::GgufFile> mg;
+    std::vector<MtpLayer> ML;
+    DW m_pre, m_post, m_head;
+    const float *m_out_norm = nullptr, *m_rope_freqs = nullptr;
+    int mE = 0, m_rot_full = 0, m_rot_swa = 0, m_window = 0;
+    double m_base_full = 0, m_base_swa = 0;
+    // --mtp-next pre|post: post_projection reads the layers' output before (pre) or after (post, default) the final norm
+    bool m_next_post = true;
+    float *m_in = nullptr, *m_x = nullptr, *m_y = nullptr, *m_q = nullptr, *m_att = nullptr, *m_o = nullptr,
+          *m_a = nullptr, *m_g = nullptr, *m_u = nullptr, *m_m = nullptr, *m_f = nullptr, *m_logits = nullptr;
+    float* bb = nullptr;                 // the hidden state (n_embd of the target) the next guess starts from
+    int* d_tok = nullptr;
+    int* h_tok = nullptr;
+    long m_rounds = 0, m_drafted = 0, m_accepted = 0;
+    double m_time = 0;
+
+    void load_mtp(const std::string& path) {
+        mg = std::make_unique<strata::GgufFile>(path);
+        const strata::MetaValue* arch = mg->get("general.architecture");
+        if (!arch || arch->s != "gemma4-assistant") die(path + ": not a Gemma 4 MTP assistant (gemma4-assistant)");
+        const std::string A = "gemma4-assistant.";
+        mE = meta_i(*mg, A + "embedding_length");
+        if (meta_i(*mg, A + "embedding_length_out") != c.n_embd) die(path + ": made for a target " +
+                                                                     std::to_string(meta_i(*mg, A + "embedding_length_out")) + " wide");
+        const int nl = meta_i(*mg, A + "block_count");
+        m_window = meta_i(*mg, A + "attention.sliding_window");
+        m_rot_full = meta_i(*mg, A + "rope.dimension_count");
+        m_rot_swa = meta_i(*mg, A + "rope.dimension_count_swa");
+        m_base_full = meta_f(*mg, A + "rope.freq_base");
+        m_base_swa = meta_f(*mg, A + "rope.freq_base_swa");
+        const int hfull = meta_i(*mg, A + "attention.key_length"), hswa = meta_i(*mg, A + "attention.key_length_swa");
+        std::vector<bool> pat;
+        {
+            strata::MetaValue v;
+            if (!mg->get_full(A + "attention.sliding_window_pattern", v)) die(path + ": no sliding_window_pattern");
+            for (auto& it : v.items) pat.push_back(it.num() != 0);
+            if ((int) pat.size() != nl) die(path + ": sliding_window_pattern of the wrong length");
+        }
+        int last_swa = -1, last_full = -1;
+        for (int i = 0; i < c.n_layers; ++i) (c.swa[i] ? last_swa : last_full) = i;
+        std::swap(g, mg);                  // (upload_w / upload_f32 read `g`)
+        const strata::TensorInfo* rf = g->find("rope_freqs.weight");
+        if (rf) m_rope_freqs = upload_f32("rope_freqs.weight");
+        m_pre = upload_w("nextn.pre_projection.weight");
+        m_post = upload_w("nextn.post_projection.weight");
+        m_head = upload_w("token_embd.weight");
+        m_out_norm = upload_f32("output_norm.weight", mE);
+        if (m_pre.n_in != 2 * c.n_embd || m_pre.n_out != mE || m_post.n_in != mE || m_post.n_out != c.n_embd ||
+            m_head.n_in != mE || m_head.n_out != c.n_vocab)
+            die(path + ": projections or head of the wrong shape for this target");
+        ML.resize(nl);
+        int ffmax = 0, qmax = 0;
+        for (int i = 0; i < nl; ++i) {
+            MtpLayer& l = ML[i];
+            const std::string p = "blk." + std::to_string(i) + ".";
+            l.swa = pat[i];
+            l.D = l.swa ? hswa : hfull;
+            l.src = l.swa ? last_swa : last_full;
+            if (l.src < 0) die(path + ": the target has no layer of that kind");
+            l.Hk = L[l.src].Hk;
+            if (L[l.src].D != l.D) die(path + ": head size differs from the target layer it reads");
+            l.q = upload_w(p + "attn_q.weight");
+            l.o = upload_w(p + "attn_output.weight");
+            l.gate = upload_w(p + "ffn_gate.weight");
+            l.up = upload_w(p + "ffn_up.weight");
+            l.down = upload_w(p + "ffn_down.weight");
+            l.attn_norm = upload_f32(p + "attn_norm.weight", mE);
+            l.q_norm = upload_f32(p + "attn_q_norm.weight", l.D);
+            l.post_attn = upload_f32(p + "post_attention_norm.weight", mE);
+            l.ffn_norm = upload_f32(p + "ffn_norm.weight", mE);
+            l.post_ffw = upload_f32(p + "post_ffw_norm.weight", mE);
+            l.out_scale = upload_f32(p + "layer_output_scale.weight", 1, false);
+            if (l.q.n_out % l.D || (l.q.n_out / l.D) % l.Hk) die(p + ": query heads do not fit the target's KV heads");
+            ffmax = std::max(ffmax, l.gate.n_out);
+            qmax = std::max(qmax, l.q.n_out);
+        }
+        std::swap(g, mg);
+        const std::pair<float**, int> bufs[] = {{&m_in, 2 * c.n_embd}, {&m_x, mE}, {&m_y, mE}, {&m_q, qmax},
+                                                {&m_att, qmax}, {&m_o, mE}, {&m_a, mE}, {&m_g, ffmax}, {&m_u, ffmax},
+                                                {&m_m, ffmax}, {&m_f, mE}, {&m_logits, c.n_vocab}, {&bb, c.n_embd}};
+        for (auto& [b, w] : bufs) {
+            CK(cudaMalloc(b, (size_t) w * 4));
+            vram_weights += (size_t) w * 4;
+        }
+        CK(cudaMalloc(&d_tok, 64 * 4));
+        CK(cudaHostAlloc(&h_tok, 64 * 4, 0));
+        std::fprintf(stderr, "gemma4: MTP drafter %s, %d layers, %d wide (reads the KV of target layers", path.c_str(),
+                     nl, mE);
+        for (auto& l : ML) std::fprintf(stderr, " %d", l.src);
+        std::fprintf(stderr, ")\n");
+    }
+
+    // the target's embedding of `tok` (* sqrt(n_embd)) into m_in[0, E), on the stream
+    void embed_into(int tok, float* dst) {
+        const int E = c.n_embd;
+        const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
+        CK(cudaStreamSynchronize(s));   // (h_embd is reused)
+        if (!dequant_row((int) embd->type, g->tensor_data(*embd) + (size_t) tok * rb, E, h_embd)) die("token_embd: no dequantizer");
+        const float sc = std::sqrt((float) E);
+        for (int i = 0; i < E; ++i) h_embd[i] *= sc;
+        CK(cudaMemcpyAsync(dst, h_embd, (size_t) E * 4, cudaMemcpyHostToDevice, s));
+    }
+
+    // n greedy guesses after `tok`, the token at position `pos` (the target's KV cache holds positions up to pos - 1,
+    // bb the target's final hidden state at pos - 1).  bb is left as the last guess's next state (verify sets it again).
+    std::vector<int> mtp_draft(int tok, int pos, int n) {
+        const double t0 = now_s();
+        std::vector<int> out;
+        const int E = c.n_embd;
+        for (int i = 0; i < n; ++i) {
+            embed_into(tok, m_in);
+            CK(cudaMemcpyAsync(m_in + E, bb, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
+            mv(m_pre, m_in, m_x);
+            for (MtpLayer& l : ML) {
+                const Layer& tl = L[l.src];
+                const int Hq = l.q.n_out / l.D;
+                rms(m_x, l.attn_norm, m_y, mE);
+                mv(l.q, m_y, m_q);
+                rms(m_q, l.q_norm, m_q, l.D, Hq);
+                k_rope<<<dim3(Hq, 1), 128, 0, s>>>(m_q, Hq, l.D, l.swa ? m_rot_swa : m_rot_full, pos + i,
+                                                   l.swa ? m_base_swa : m_base_full, l.swa ? nullptr : m_rope_freqs);
+                // (the query at pos + i sees the target's positions up to pos - 1, the last `window` of them on a
+                // sliding layer: k_attn's window counts back from the position it is given)
+                k_attn<<<dim3(Hq, 1), TB, (size_t) (TB / 32) * l.D * 4, s>>>(m_q, tl.Kc, tl.Vc, m_att, Hq, l.Hk, l.D,
+                                                                            Hq / l.Hk, pos - 1, l.swa ? m_window : 0,
+                                                                            tl.slots);
+                mv(l.o, m_att, m_o);
+                k_add_rms<<<1, TB, 0, s>>>(m_x, m_o, l.post_attn, m_a, mE, c.eps, nullptr);
+                rms(m_a, l.ffn_norm, m_y, mE);
+                mv(l.gate, m_y, m_g);
+                mv(l.up, m_y, m_u);
+                k_gelu_mul<<<nblk(l.gate.n_out), TB, 0, s>>>(m_g, m_u, m_m, l.gate.n_out);
+                mv(l.down, m_m, m_f);
+                k_add_rms<<<1, TB, 0, s>>>(m_a, m_f, l.post_ffw, m_x, mE, c.eps, l.out_scale);
+            }
+            rms(m_x, m_out_norm, m_y, mE);
+            mv(m_head, m_y, m_logits);
+            k_argmax<<<1, 1024, 0, s>>>(m_logits, c.n_vocab, d_tok + i);
+            mv(m_post, m_next_post ? m_y : m_x, bb);
+            CK(cudaMemcpyAsync(h_tok + i, d_tok + i, 4, cudaMemcpyDeviceToHost, s));
+            CK(cudaStreamSynchronize(s));
+            tok = h_tok[i];
+            out.push_back(tok);
+        }
+        m_time += now_s() - t0;
+        m_drafted += n;
+        return out;
+    }
+
+    // bb = the target's final hidden state (after its final norm) of a row of the last pass's logits
+    void keep_hidden(int row) {
+        if (bb) CK(cudaMemcpyAsync(bb, x + (size_t) row * c.n_embd, (size_t) c.n_embd * 4, cudaMemcpyDeviceToDevice, s));
+    }
+    int argmax_row(int row) const {
+        const float* r = h_logits + (size_t) row * c.n_vocab;
+        return (int) (std::max_element(r, r + c.n_vocab) - r);
+    }
+
     int last_row = 0;
     int argmax() const {
         const float* r = h_logits + (size_t) last_row * c.n_vocab;
@@ -1171,6 +1365,9 @@ int main(int argc, char** argv) {
     double lfu_decay = 0.98;
     int prefetch_n = 0;
     double cache_gb = -1;
+    std::string mtp;
+    int mtp_k = 3;
+    bool mtp_next_post = true;
     bool serve = false, profile = false;
     std::vector<int> eos;
     for (int i = 1; i < argc; ++i) {
@@ -1197,10 +1394,14 @@ int main(int argc, char** argv) {
         else if (a == "--lfu-decay") lfu_decay = std::min(0.9999, std::max(0.5, std::atof(next().c_str())));
         else if (a == "--policy") { policy = next(); if (policy != "lru" && policy != "lfu") die("--policy lru|lfu"); }
         else if (a == "--eos") eos = parse_ids(next());
+        else if (a == "--mtp") mtp = next();
+        else if (a == "--mtp-k") mtp_k = std::max(1, std::min(16, std::atoi(next().c_str())));
+        else if (a == "--mtp-next") { const std::string v = next(); if (v != "pre" && v != "post") die("--mtp-next pre|post"); mtp_next_post = v == "post"; }
         else if (a == "--help" || a == "-h") {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
                       "                [--cache-gb G] [--max-context N] [--chunk 256] [--eos a,b] [--profile]\n"
-                      "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]");
+                      "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]\n"
+                      "                [--mtp ASSISTANT.gguf [--mtp-k 3]]");
             return 0;
         } else die("unknown option " + a);
     }
@@ -1216,8 +1417,10 @@ int main(int argc, char** argv) {
     e.prefetch = prefetch_n;
     e.lfu = policy == "lfu";
     e.lfu_decay = lfu_decay;
-    e.logit_rows = dump.empty() ? 1 : chunk;
+    e.logit_rows = dump.empty() ? (mtp.empty() ? 1 : mtp_k + 1) : chunk;
+    e.m_next_post = mtp_next_post;
     e.load(model, cache_gb);
+    if (!mtp.empty()) e.load_mtp(mtp);
     if (eos.empty()) {
         const strata::MetaValue* v = e.g->get("tokenizer.ggml.eos_token_id");
         if (v && v->is_num()) eos.push_back((int) v->num());
@@ -1251,11 +1454,37 @@ int main(int argc, char** argv) {
         }
         const double t1 = now_s();
         std::vector<int> out;
-        for (int n = 0; n < gen; ++n) {
-            const int t = e.argmax();
+        if (e.mg && gen > 0) {
+            // with the drafter: the last token and k guesses in one pass, greedy; the guesses kept up to the first
+            // one the target would not have picked, and the target's own token after them
+            e.keep_hidden(e.last_row);
+            int t = e.argmax(), pos = (int) toks.size();
             out.push_back(t);
-            if (is_eos(t)) break;
-            e.forward(&t, 1, (int) (toks.size() + out.size() - 1), true, all_logits);
+            while ((int) out.size() < gen && !is_eos(t)) {
+                const int k = std::min({mtp_k, gen - (int) out.size(), max_ctx - pos - 1});
+                if (k < 1) break;
+                std::vector<int> v = e.mtp_draft(t, pos, k);
+                v.insert(v.begin(), t);
+                e.forward(v.data(), k + 1, pos, true, true);
+                ++e.m_rounds;
+                int j = 0;
+                for (;; ++j) {
+                    const int s2 = e.argmax_row(j);
+                    out.push_back(s2);
+                    t = s2;
+                    if (is_eos(s2) || (int) out.size() >= gen || j == k || s2 != v[j + 1]) break;
+                    ++e.m_accepted;
+                }
+                e.keep_hidden(j);
+                pos += j + 1;
+            }
+        } else {
+            for (int n = 0; n < gen; ++n) {
+                const int t = e.argmax();
+                out.push_back(t);
+                if (is_eos(t)) break;
+                e.forward(&t, 1, (int) (toks.size() + out.size() - 1), true, all_logits);
+            }
         }
         const double t2 = now_s();
         std::vector<int> all = toks;
@@ -1269,6 +1498,10 @@ int main(int argc, char** argv) {
                     toks.size(), t1 - t0, toks.size() / (t1 - t0), out.size(), t2 - t1,
                     out.empty() ? 0.0 : out.size() / (t2 - t1), e.hits, e.misses,
                     100.0 * e.hits / std::max(1L, e.hits + e.misses), e.copy_bytes / 1073741824.0, e.cpu_experts, e.admitted);
+        if (e.mg)
+            std::printf("mtp: %ld passes, %ld guesses, %ld kept (%.1f%%), %.2f tokens a pass; drafting %.2f s\n",
+                        e.m_rounds, e.m_drafted, e.m_accepted, 100.0 * e.m_accepted / std::max(1L, e.m_drafted),
+                        (double) (out.size() - 1) / std::max(1L, e.m_rounds), e.m_time);
         if (e.prefetch > 0)
             std::printf("prefetch: %ld experts copied ahead, %ld of them used by their layer (%.1f%%)\n", e.pf_copied,
                         e.pf_used, 100.0 * e.pf_used / std::max(1L, e.pf_copied));
@@ -1394,9 +1627,14 @@ int main(int argc, char** argv) {
         const char* reason = "length";
         std::vector<int> recent(ids.end() - std::min<size_t>(ids.size(), (size_t) std::max(pen_n, 0)), ids.end());
         std::vector<float> lg(e.c.n_vocab);
+        // with the drafter: the last pass checked `drafts` after the token before them; row is the logits' row the
+        // next token is picked from, j how many of the drafts the picks have kept so far
+        std::vector<int> drafts;
+        int row = e.last_row, j = 0;
+        const long acc0 = e.m_accepted, dr0 = e.m_drafted;
         for (; n_out < max_new; ++n_out) {
             if (stop_flag) { reason = "cancel"; break; }
-            const float* raw = e.h_logits + (size_t) e.last_row * e.c.n_vocab;
+            const float* raw = e.h_logits + (size_t) row * e.c.n_vocab;
             int t;
             const bool pens = pen_n != 0 && (pen_rep != 1.0f || pen_freq != 0.0f || pen_pres != 0.0f);
             if (temp <= 0.0f && !pens) {
@@ -1461,11 +1699,32 @@ int main(int argc, char** argv) {
             if (is_eos(t)) { reason = "stop"; ++n_out; break; }
             if (n_out + 1 < max_new) {
                 if ((int) ctx_ids.size() >= max_ctx) { reason = "length"; ++n_out; break; }
-                e.forward(&t, 1, (int) ctx_ids.size(), true);
+                if (j < (int) drafts.size() && t == drafts[j]) {   // (the guess the last pass ran: its KV is there)
+                    ctx_ids.push_back(t);
+                    row = ++j;
+                    ++e.m_accepted;
+                    continue;
+                }
+                const int k = e.mg ? std::min({mtp_k, max_new - n_out - 2, max_ctx - (int) ctx_ids.size() - 1}) : 0;
+                if (k >= 1) {
+                    e.keep_hidden(row);
+                    drafts = e.mtp_draft(t, (int) ctx_ids.size(), k);
+                    std::vector<int> v = drafts;
+                    v.insert(v.begin(), t);
+                    e.forward(v.data(), k + 1, (int) ctx_ids.size(), true, true);
+                    ++e.m_rounds;
+                    row = j = 0;
+                } else {
+                    drafts.clear();
+                    e.forward(&t, 1, (int) ctx_ids.size(), true);
+                    row = e.last_row;
+                }
                 ctx_ids.push_back(t);
             }
         }
         const double t2 = now_s();
+        if (e.mg)
+            std::fprintf(stderr, "gemma4: mtp %ld of %ld guesses kept\n", e.m_accepted - acc0, e.m_drafted - dr0);
         std::printf("DONE %d %zu %.1f %.1f %s 0 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (t2 - t1) * 1e3, reason);
         std::fflush(stdout);
     }
