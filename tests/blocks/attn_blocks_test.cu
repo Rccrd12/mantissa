@@ -199,7 +199,8 @@ void run_gqa(const GqaCase& g, const std::vector<int>& passes, cudaStream_t st) 
     int total = 0, maxT = 0;
     for (int t : passes) { total += t; maxT = std::max(maxT, t); }
     sb::GqaCache c;
-    c.slots = g.window > 0 ? g.window + maxT - 1 : total;
+    // a ring of window + T - 1, or (a window longer than the context, the engine's --max-context under it) no ring
+    c.slots = g.window > 0 && g.window + maxT - 1 < total ? g.window + maxT - 1 : total;
     c.k = dev(nullptr, (size_t) c.slots * Hk * D * 2);
     c.v = dev(nullptr, (size_t) c.slots * Hk * Dv * 2);
     void* scratch = dev(nullptr, sb::gqa_scratch_bytes(a, E, maxT));
@@ -422,6 +423,7 @@ int main() {
     run_gqa({"Gemma 4 full (V = K, factors), F32",    128, 4, 1, 128, 128, 128, 0, true, true, true, true, true, false, true, 1.0f, 0.0f, 0, 2e-3}, passes, st);
     run_gqa({"Qwen3 / Llama (partial, interleaved)",  256, 8, 2,  32, 32, 16, 0, false, true, true, false, false, false, false, 0.0f, 0.0f, 0, 2e-3}, passes, st);
     run_gqa({"gpt-oss-like (sinks, sliding), F16",    128, 4, 4,  64, 64, 64, 8, true, false, false, false, false, true, false, 0.0f, 0.0f, 1, 2e-3}, passes, st);
+    run_gqa({"sliding, window 64 over 42 (no ring)", 128, 4, 2,  64, 64, 64, 64, true, true, true, true, false, false, false, 1.0f, 0.0f, 1, 2e-3}, passes, st);
     run_gqa({"MHA with a soft-cap of 5",              128, 2, 2,  64, 64, 64, 0, true, false, false, false, false, false, false, 0.0f, 5.0f, 0, 2e-3}, passes, st);
     run_gqa({"GQA, Q8_0 weights (Q8_1 inputs)",       256, 8, 2,  64, 64, 64, 8, true, true, true, false, false, false, false, 0.0f, 0.0f, 8, 4e-2}, passes, st);
     std::printf("MLA:\n");
