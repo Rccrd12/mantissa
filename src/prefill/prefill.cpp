@@ -37,6 +37,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -603,6 +604,25 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         return false;
     }
     cudaGetDevice(&m.device);
+    // once: which path the prompt's routed experts take, by the layers' (gate/up, down) types - a layer MMQ cannot read
+    // (IQ1_M, or gate and up of two types) takes the FP16 path, and one such layer turns the direct groups off for all
+    if (static bool said = false; !said) {
+        said = true;
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        const MmqPlan& mp = mmq_plan();
+        std::map<std::string, int> pairs;
+        for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) {
+            const auto& f = lay.fmt[l];
+            char b[64];
+            std::snprintf(b, sizeof b, "%s%d/%d%s", l < mp.layer.size() && mp.layer[l] ? "mmq " : "fp16 ", f.gu_type,
+                          f.d_type, f.mixed() ? " mixed" : "");
+            ++pairs[b];
+        }
+        std::string line;
+        for (const auto& [k, n] : pairs) line += " " + std::to_string(n) + "x " + k + ";";
+        std::fprintf(stderr, "mantissa prefill: prompt experts by layer (path gate-up/down ggml types):%s direct groups %s\n",
+                     line.c_str(), dg_wanted() ? "on" : "off");
+    }
     if (stage_le_ < 0) stage_le_ = g.n_layers;
     if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
         err = "prefill: the stage's layer range is wrong";

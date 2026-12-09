@@ -105,7 +105,9 @@ def main():
     ap.add_argument("--repo", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--lengths", default="4096,16384")
-    ap.add_argument("--chunk", default="4096")
+    ap.add_argument("--chunk", default="", help="--prefill for both engines (empty: each engine's own: the Mantissa config's, "
+                    "the --prefill in --strata-args)")
+    ap.add_argument("--mantissa-exe", default="", help="run this engine binary with the (first) Mantissa config's args")
     ap.add_argument("--decode-prompt", type=int, default=400)
     ap.add_argument("--decode-new", type=int, default=256)
     ap.add_argument("--cycles", type=int, default=2)
@@ -137,7 +139,8 @@ def main():
 
     arms = []   # (label, cmd_base, env)
     for label, cfg in cfgs:
-        cmd = [cfg["exe"]] + base_args(cfg["args"]) + ["--spec", "2"]
+        own = cfg["args"][cfg["args"].index("--prefill") + 1] if "--prefill" in cfg["args"] else "4096"
+        cmd = [a.mantissa_exe or cfg["exe"]] + base_args(cfg["args"]) + ["--spec", "2"] + ([] if a.chunk else ["--prefill", own])
         if "--mtp" in cmd:
             cmd += ["--mtp-max-t", "1"]
         arms.append((label, cmd, dict(os.environ, MANTISSA_PREFILL_TIMING="1")))
@@ -160,11 +163,11 @@ def main():
         for label, cmd, env in arms:
             for n in lengths:
                 name = f"{label} prefill {n}"
-                r = run(name, cmd + ["--tokens-file", str(files[n]), "--prefill", a.chunk, "--max-new", "2", "--greedy"], env,
+                r = run(name, cmd + ["--tokens-file", str(files[n])] + (["--prefill", a.chunk] if a.chunk else []) + ["--max-new", "2", "--greedy"], env,
                         out / f"{re.sub(r'[^A-Za-z0-9]+', '_', name)}-{cyc}.log")
                 res.setdefault(name, []).append(r)
             name = f"{label} decode"
-            r = run(name, cmd + ["--tokens-file", str(fdec), "--prefill", a.chunk, "--max-new", str(a.decode_new), "--greedy"],
+            r = run(name, cmd + ["--tokens-file", str(fdec)] + (["--prefill", a.chunk] if a.chunk else []) + ["--max-new", str(a.decode_new), "--greedy"],
                     env, out / f"{re.sub(r'[^A-Za-z0-9]+', '_', name)}-{cyc}.log")
             res.setdefault(name, []).append(r)
             (out / "results.json").write_text(json.dumps(res, indent=1), encoding="utf-8")

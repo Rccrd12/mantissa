@@ -574,6 +574,23 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
     return true;
 }
 
+// The PCIe share of the missed experts for a link measured at `gbps` (Strata #485, MIT): `base` (the share measured on
+// x16 links) from 20 GB/s up, and below that in proportion to the bandwidth.  Continuous: before, 19.9 GB/s gave 0.42
+// and 20.0 the full 0.55, so a reading near the edge moved the share by a quarter of its range; under 4 GB/s (an x1
+// link) none of the misses go over it.
+// MANTISSA_PCIE_RULE=balance (opt-in until measured on the laptop): Strata's continuous share here, and PcieAuto's
+// balance rule (link / (link + k x the CPU pool's rate), for every drafter's windows) in place of the on/off one.
+// Unset: the rules of 2.0.1 (base x bw / 26 under 20 GB/s; on/off at the probe's share), with the better probe.
+bool pcie_rule_onoff() {
+    static const bool v = [] { const char* e = std::getenv("MANTISSA_PCIE_RULE"); return !(e != nullptr && std::strcmp(e, "balance") == 0); }();
+    return v;
+}
+double pcie_frac_for_gbps(double gbps, double base) {
+    if (gbps <= 0.0) return base;
+    if (pcie_rule_onoff()) return gbps >= 20.0 ? base : gbps < 4.0 ? 0.0 : std::min(base, std::max(0.05, base * (gbps / 26.0)));
+    return gbps < 4.0 ? 0.0 : base * std::min(1.0, gbps / 20.0);
+}
+
 // MANTISSA_FAULT_TRACE=1: the process's page faults (Windows: soft and hard; Linux: major) split by decode phase, to find
 // which memory the OS keeps taking away under pressure (~125k faults/s at 30 GB of 32 on the 8 GB laptop, Qwen4 35B).
 // One GetProcessMemoryInfo per phase boundary: a few us a round, off by default.
@@ -592,14 +609,14 @@ struct PcieAuto {
     bool active = false, on = false;
     double frac = 0.0, link = 0.0, ms0 = 0.0;
     int64_t b0 = 0;
-    int windows = 0, agree = 0, changes = 0;
+    int windows = 0, agree = 0, changes = 0, updates = 0;
     /// `start_on`: the share from the first window (the policy still measures, and drops it if the CPU is the faster).
     void start(bool use, double f, double gbps, const strata::kernels::cpu::ExpertPool& pool, bool start_on = false) {
         active = use;
         on = use && start_on;
         frac = f;
         link = gbps;
-        agree = changes = 0;
+        agree = changes = updates = 0;
         mark(pool);
     }
     void mark(const strata::kernels::cpu::ExpertPool& pool) {
@@ -607,9 +624,40 @@ struct PcieAuto {
         b0 = pool.multi_bytes;
         windows = 0;
     }
-    /// After a timed window: +1 take the share now, -1 drop it, 0 keep things as they are.
+    /// The balance share (Strata 0.1.42 / 0.2.10.1, MIT; strata/core/pcie_share_rule.hpp there): the link takes
+    /// link / (link + k R) of a layer's misses, R the CPU pool's rate in GB/s of expert bytes, k 1.85 from R = 30 GB/s
+    /// (a strong pool, whose reads compete with the uploads for the RAM) falling to 0.8 at R = 12 (a compute-bound pool),
+    /// rounded to 0.05 and kept within 0.10 .. 0.95.  On the 8 GB laptop Strata's share moved between 0.25 and 0.75
+    /// where the on/off rule below held 0.35 or 0.
+    static double balance(double link_gbps, double r) {
+        const double k = r >= 30.0 ? 1.85 : r <= 12.0 ? 0.8 : 0.8 + (r - 12.0) / 18.0 * (1.85 - 0.8);
+        const double raw = link_gbps / (link_gbps + k * r);
+        return std::min(0.95, std::max(0.10, std::round(raw * 20.0) / 20.0));
+    }
+    /// After a timed window: +1 take the share now (at `frac`), -1 drop it, 0 keep things as they are.
     int step(const strata::kernels::cpu::ExpertPool& pool) {
-        if (!active || ++windows < 48) return 0;
+        if (!active) return 0;
+        if (!pcie_rule_onoff()) {
+            // three readings at most, the first early (16 windows, 256 MiB of the CPU's rows), the next two over 48
+            // windows and 1 GiB each, so a noisy stretch cannot keep moving the share
+            ++windows;
+            if (windows < (updates == 0 ? 16 : 48)) return 0;
+            const double ms = pool.ms_multi_gu + pool.ms_multi_down - ms0;
+            const int64_t b = pool.multi_bytes - b0;
+            if (b < (updates == 0 ? (int64_t) 256 << 20 : (int64_t) 1 << 30) || !(ms > 0.0)) return 0;
+            mark(pool);
+            const double cpu = (double) b / 1e6 / ms;
+            const double f = balance(link, cpu);
+            if (++updates >= 3) active = false;
+            const bool change = !on || std::fabs(f - frac) >= 0.025;
+            std::fprintf(stderr, "mantissa generate: the CPU's expert rows %.1f GB/s, the link %.1f GB/s: pcie_frac %.2f%s\n",
+                         cpu, link, change ? f : frac, active ? "" : " (the last reading)");
+            if (!change) return 0;
+            frac = f;
+            on = true;
+            return 1;
+        }
+        if (++windows < 48) return 0;
         const double ms = pool.ms_multi_gu + pool.ms_multi_down - ms0;
         const int64_t b = pool.multi_bytes - b0;
         if (b < (int64_t) 1 << 30 || !(ms > 0.0)) return 0;
@@ -633,9 +681,10 @@ struct PcieAuto {
 
 /// Whether decoding starts with the PCIe share on (PcieAuto::start's start_on): the RAM tier holds part of the experts.
 bool pcie_start_on(bool from_gguf, int64_t resident, int64_t all) {
-    if (!from_gguf || resident >= all) return false;
     const char* v = std::getenv("MANTISSA_PCIE_START_ON");
-    return v == nullptr || v[0] != '0';
+    if (v != nullptr && v[0] == '0') return false;
+    if (!pcie_rule_onoff()) return true;   // the balance rule starts with the probe's share, as Strata does
+    return from_gguf && resident < all;
 }
 
 bool window_trace() {
@@ -1198,30 +1247,54 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
 // The effective host->device bandwidth of the PCIe link: copies from pinned host memory, as the expert arena's
 // reads are.  The native default share (0.55) was measured on x16 links (~26-28 GB/s); a x8 card in a x8 slot
 // carries about half of that.  Returns < 0 when the probe cannot run (then the caller keeps the default).
-double probe_pcie_h2d_gbps() {
+//
+// From Strata (#485, MIT): one timed 1 GiB copy reads a link still in a low-power state, or busy with other DMA, too
+// slow - the RTX 5070 Laptop's Gen5 x8 link read 16.6 GB/s here where Strata's probe of the same link read 22.9 and
+// gpu_limits.cu 24.7, and the low reading set the share (0.35 instead of 0.55).  A disturbance only ever slows a copy,
+// so the same 1 GiB is copied as four bursts of 256 MiB, timed one by one, and the fastest is the link's figure.
+// `samples`, when given, gets every burst's reading for the log.  MANTISSA_PCIE_PROBE=mean: the one 1 GiB reading.
+double probe_pcie_h2d_gbps(std::string* samples = nullptr) {
     constexpr size_t kBytes = 256ull << 20;
-    constexpr int kIters = 4;
+    constexpr int kBursts = 4;
     void* h = nullptr;
     void* d = nullptr;
-    cudaEvent_t ev0, ev1;
     if (cudaMallocHost(&h, kBytes) != cudaSuccess) return -1.0;
-    if (cudaMalloc(&d, kBytes) != cudaSuccess || cudaEventCreate(&ev0) != cudaSuccess ||
-        cudaEventCreate(&ev1) != cudaSuccess) {
-        if (d != nullptr) cudaFree(d);
+    if (cudaMalloc(&d, kBytes) != cudaSuccess) {
         cudaFreeHost(h);
         return -1.0;
     }
     std::memset(h, 0, kBytes);   // fault the pages in before timing
     cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);   // warmup: context up, copy engine primed
-    cudaEventRecord(ev0);
-    for (int i = 0; i < kIters; ++i) cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);
-    cudaEventRecord(ev1);
-    const bool ok = cudaEventSynchronize(ev1) == cudaSuccess;
-    float ms = 0.f;
-    const bool timed = ok && cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms > 0.01f;
-    const double bw = timed ? ((double) kIters * (double) kBytes / (ms * 1e-3)) / 1e9 : -1.0;
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
+    float ms[kBursts] = {};
+    cudaEvent_t ev[kBursts + 1];
+    int n_ev = 0;
+    while (n_ev <= kBursts && cudaEventCreate(&ev[n_ev]) == cudaSuccess) ++n_ev;
+    bool ok = n_ev == kBursts + 1;
+    if (ok) {   // the bursts back to back on the stream, an event between each two
+        cudaEventRecord(ev[0]);
+        for (int b = 0; b < kBursts; ++b) {
+            cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice);
+            cudaEventRecord(ev[b + 1]);
+        }
+        ok = cudaEventSynchronize(ev[kBursts]) == cudaSuccess;
+        for (int b = 0; b < kBursts && ok; ++b) ok = cudaEventElapsedTime(&ms[b], ev[b], ev[b + 1]) == cudaSuccess;
+    }
+    for (int i = 0; i < n_ev; ++i) cudaEventDestroy(ev[i]);
+    static const bool mean = [] { const char* v = std::getenv("MANTISSA_PCIE_PROBE"); return v && std::strcmp(v, "mean") == 0; }();
+    double bw = -1.0, total_ms = 0.0;
+    if (samples != nullptr) samples->clear();
+    for (int b = 0; b < kBursts && ok; ++b) {
+        const double sb = ms[b] > 0.01f ? (double) kBytes / (ms[b] * 1e-3) / 1e9 : -1.0;
+        bw = std::max(bw, sb);
+        total_ms += ms[b];
+        if (samples != nullptr) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%s%.1f", b == 0 ? "" : " ", sb);
+            *samples += buf;
+        }
+    }
+    if (ok && mean && total_ms > 0.01) bw = (double) kBursts * (double) kBytes / (total_ms * 1e-3) / 1e9;
+    if (!ok) (void) cudaGetLastError();
     cudaFree(d);
     cudaFreeHost(h);
     return bw;
@@ -1834,7 +1907,9 @@ int main(int argc, char** argv) {
     // CPU's experts, and a share of them over PCIe pays: the laptop (RTX 5070 Laptop, JSON, IQ3_XXS, --dflash2) 154 ->
     // 163 tok/s at 0.55 with the copy kernel, the CPU wait 10.5 -> 1.5 ms a window; prose and chat even.  The share
     // and the link probe below as for MANTISSA_PCIE_FRAC_NATIVE=0.55; --pcie-frac sets it.
-    const bool tc_room = native_pack && !o.dflash2.empty() && strata::kernels::dense_tc_mask() != 0 &&
+    // 2.0.2: with the balance rule (PcieAuto, below) the share follows the CPU pool's measured speed whatever drafts the
+    // windows, as Strata's does: the MTP's and the plain windows take it too, not DFlash 2's only.
+    const bool tc_room = native_pack && (!o.dflash2.empty() || !pcie_rule_onoff()) && strata::kernels::dense_tc_mask() != 0 &&
                          std::getenv("MANTISSA_PCIE_FRAC_NATIVE") == nullptr;
     if (o.pcie_frac < 0.0 && !o.dflash2.empty() && !tc_room) {
         // --dflash2's windows run 5-8 rows: on Riccardo's RTX 5070 Laptop (round 5, the async prompt) reading a share
@@ -1858,15 +1933,16 @@ int main(int argc, char** argv) {
     }
     if (o.pcie_frac < 0.0) {
         const double base = native_pack ? native_base : 0.2;
-        const double bw = native_pack ? probe_pcie_h2d_gbps() : -1.0;
+        std::string bursts;
+        const double bw = native_pack ? probe_pcie_h2d_gbps(&bursts) : -1.0;
         if (!native_pack) {
             o.pcie_frac = base;
         } else if (bw > 0.0) {
             // below ~4 GB/s (an x1 link: ~0.9 GB/s) a missed expert's 1.4 MB takes longer to cross than the CPU
             // pool takes to compute it, so none of them go over the link
-            o.pcie_frac = bw >= 20.0 ? base : bw < 4.0 ? 0.0 : std::min(base, std::max(0.05, base * (bw / 26.0)));
-            std::fprintf(stderr, "mantissa generate: PCIe probe: %.1f GB/s host->device -> pcie_frac %.2f (default %.2f)\n",
-                         bw, o.pcie_frac, base);
+            o.pcie_frac = pcie_frac_for_gbps(bw, base);
+            std::fprintf(stderr, "mantissa generate: PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
+                                 "(default %.2f)\n", bw, bursts.c_str(), o.pcie_frac, base);
             // whether the share pays depends on how fast the CPU computes this pack's experts: on the laptop the
             // IQ3_XXS pack's rows run at 18-21 GB/s against a 21-25 GB/s link (0.55: JSON 142 -> 170 tok/s), the
             // UD-IQ4_XS pack's at 43-46 GB/s (0.55: 150 -> 131).  So decoding starts at 0 and the CPU's row speed,
@@ -1875,9 +1951,15 @@ int main(int argc, char** argv) {
                 o.pcie_auto = true;
                 o.pcie_auto_frac = o.pcie_frac;
                 o.pcie_link_gbps = bw;
-                o.pcie_frac = 0.0;
-                std::fprintf(stderr, "mantissa generate: pcie_frac 0 until the CPU's row speed is measured (%.2f if it is "
-                                     "under the link's %.1f GB/s)\n", o.pcie_auto_frac, bw);
+                if (pcie_rule_onoff()) {
+                    o.pcie_frac = 0.0;
+                    std::fprintf(stderr, "mantissa generate: pcie_frac 0 until the CPU's row speed is measured (%.2f if it is "
+                                         "under the link's %.1f GB/s)\n", o.pcie_auto_frac, bw);
+                } else {
+                    std::fprintf(stderr, "mantissa generate: pcie_frac %.2f from the first window, then link / (link + k x the "
+                                         "CPU pool's rate) as measured (MANTISSA_PCIE_RULE=balance)\n",
+                                 o.pcie_frac);
+                }
             }
         } else {
             o.pcie_frac = base;
@@ -2283,7 +2365,7 @@ int main(int argc, char** argv) {
         st.pcie_frac = o.pcie_frac;
         if (!pcie_given && native_pack) {
             const double bw = probe_pcie_h2d_gbps();
-            if (bw > 0.0) st.pcie_frac = bw >= 20.0 ? 0.55 : bw < 4.0 ? 0.0 : std::min(0.55, std::max(0.05, 0.55 * (bw / 26.0)));
+            if (bw > 0.0) st.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
             std::fprintf(stderr, "mantissa generate: layer split: CUDA%d PCIe probe %.1f GB/s -> pcie_frac %.2f\n", st.dev,
                          bw, st.pcie_frac);
         }
