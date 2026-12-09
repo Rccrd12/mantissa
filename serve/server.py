@@ -132,6 +132,7 @@ REPORT_LINES = re.compile(r"ERR|error|failed|out of memory|WARNING", re.I)
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
 VISION_START = "<|vision_start|>"
+GEMMA4_CHUNK = 256           # mantissa-gemma4's prompt pass (--chunk) when the config sets none: a picture fits in one
 CTX_SLACK = 8               # `strata --serve` rejects prompt + max_new + 8 > context: keep the same margin here
 TEXT_FILE_MIN, TEXT_FILE_MAX = 512 * 1024, 16 * 1024 * 1024
 
@@ -2129,10 +2130,26 @@ def gpu_list(cfg: dict) -> list[int]:
     return [int(str(x).strip()) for x in items if str(x).strip() != ""]
 
 
+def is_gemma4_engine(cfg: dict) -> bool:
+    """Whether the config runs mantissa-gemma4 (Gemma 4's engine)."""
+    return Path(str(cfg.get("exe") or "")).name.startswith("mantissa-gemma4")
+
+
+def gemma4_vision_cap(cfg: dict, vcfg: dict) -> dict:
+    """The vision encoder's config for mantissa-gemma4: a picture's image tokens must fit in one of the engine's
+    prompt passes (its --chunk, 256 by default), so its max_tokens is at most that."""
+    args = [str(x) for x in cfg.get("args") or []]
+    chunk = int(args[args.index("--chunk") + 1]) if "--chunk" in args[:-1] and args[args.index("--chunk") + 1].isdigit() \
+        else GEMMA4_CHUNK
+    return dict(vcfg, max_tokens=min(int(vcfg.get("max_tokens") or chunk), chunk))
+
+
 def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
     args = list(cfg["args"])
+    if cfg.get("vision") and is_gemma4_engine(cfg) and "--vision" not in args:
+        args.append("--vision")                         # (mantissa-gemma4 takes picture embeddings only when asked)
     if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
@@ -3896,10 +3913,13 @@ class Service:
                                  "entry in its config: mantissa-vision and the model's mmproj file), so it cannot read "
                                  "images or videos: send the request without them (describe the picture in text "
                                  "instead)")
-            if self.vision is None and getattr(self.template, "gemma4", False):
-                raise ValueError(f"{self.model} on mantissa-gemma4 reads text only for now, so it cannot read images or "
-                                 "videos: send the request without them (describe the picture in text instead)")
-            if inkling and any(kind == "video" for kind, _ in media):
+            gemma4 = getattr(self.template, "gemma4", False)
+            if self.vision is None and gemma4:
+                raise ValueError(f"{self.model} on mantissa-gemma4 reads text only without the image encoder (a "
+                                 "\"vision\" entry in its config: mantissa-vision and the model's mmproj file), so it "
+                                 "cannot read images or videos: send the request without them (describe the picture in "
+                                 "text instead)")
+            if (inkling or gemma4) and any(kind == "video" for kind, _ in media):
                 raise ValueError(f"{self.model} reads pictures, not videos")
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
@@ -3912,10 +3932,14 @@ class Service:
                 # Inkling 2 writes <|content_image|><|unused_200054|><|end_message|>: the one placeholder becomes the
                 # picture's image tokens (each takes one of the encoder's rows); pictures only
                 image_pad, image_start = "<|unused_200054|>", "<|content_image|>"
+            if gemma4:
+                # Gemma 4 writes one <|image|> per picture: it becomes <|image> + one <|image|> per image token +
+                # <image|>, as Gemma's own processor (and llama.cpp's mtmd) write it; pictures only
+                image_pad = image_start = "<|image|>"
             pad = self.tok.encode(image_pad, parse_special=True)[0]
             start = self.tok.encode(image_start, parse_special=True)[0]
             vp = vstart = iend = None
-            if not inkling:
+            if not inkling and not gemma4:
                 vp = self.tok.encode(video_pad, parse_special=True)[0]
                 vstart = self.tok.encode(video_start, parse_special=True)[0]
                 # every frame is an independent image: the image's own begin / end markers around its pads
@@ -3944,8 +3968,14 @@ class Service:
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
             out, k = [], 0
+            if gemma4:   # (every <|image|> in the prompt is the template's: a message's own text is encoded as text)
+                boi = self.tok.encode("<|image>", parse_special=True)[0]
+                eoi = self.tok.encode("<image|>", parse_special=True)[0]
             for j, t in enumerate(ids):
-                if t == pad and j > 0 and ids[j - 1] == start and k < len(encoded):
+                if gemma4 and t == pad and k < len(encoded):
+                    out += [boi] + [pad] * encoded[k][1] + [eoi]
+                    k += 1
+                elif t == pad and j > 0 and ids[j - 1] == start and k < len(encoded):
                     out += [pad] * encoded[k][1]
                     k += 1
                 elif t == pad:
@@ -8060,6 +8090,9 @@ def main() -> int:
             print(f"[mantissa] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
                   flush=True)
         vcfg = cfg.get("vision") or None
+        if vcfg and is_gemma4_engine(cfg):
+            vcfg = gemma4_vision_cap(cfg, vcfg)
+        vcap = (vcfg or {}).get("max_tokens")           # (the config's own cap - the GPU's measured one aside)
         vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg else None
         venv = dict(env)
         if vcfg and vcfg.get("gpu") and gpu_list(cfg):
@@ -8106,7 +8139,7 @@ def main() -> int:
                 return
             lent = int(engine.info.get("vision_lend") or 0)
             if lent > 0:
-                vision = Vision(dict(vcfg, cpu_max_tokens=(cfg.get("vision") or {}).get("max_tokens")), log=vlog,
+                vision = Vision(dict(vcfg, cpu_max_tokens=vcap), log=vlog,
                                 env=venv, start=False)
                 vision.lend = lambda: engine.command("VLEND", "VLENT")
                 vision.reclaim = lambda: engine.command("VRECLAIM", "VRECLAIMED")
@@ -8114,7 +8147,7 @@ def main() -> int:
                       "the model lends it", flush=True)
             else:   # the model's GPU memory is too small to lend that much (or an engine without lending)
                 # (the cap measured for the GPU is not the CPU's: the config's own, else CPU_VISION_MAX_TOKENS)
-                vcfg = cpu_vision(dict(vcfg, max_tokens=(cfg.get("vision") or {}).get("max_tokens")))
+                vcfg = cpu_vision(dict(vcfg, max_tokens=vcap))
                 cap = vcfg.get("max_tokens") or "the projector's"
                 print("[mantissa] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
                       f"runs on the CPU (up to {cap} image tokens a picture; \"resident\": true in the config's "

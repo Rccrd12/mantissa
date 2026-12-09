@@ -68,7 +68,7 @@ class G4Tok(ByteTokenizer):
     """ByteTokenizer with the template's marks as one token each; no "eos" named (the GGUF's ids are under their long
     keys), so every stop token is one the engine ends at, as mantissa-gemma4 does."""
     SPECIALS = ByteTokenizer.SPECIALS + [BOS, TURN, TURN_END, THINK, CHAN, CHAN_END, CALL, CALL_END, Q, RESP, RESP_END,
-                                         EOS, "<|tool>", "<tool|>"]
+                                         EOS, "<|tool>", "<tool|>", "<|image|>", "<|image>", "<image|>", "<|video|>"]
     special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
     special_ids = {}
 
@@ -339,8 +339,61 @@ class Serving(unittest.TestCase):
         msgs, tools, kw = openai_to_messages({"messages": [PICTURE]})
         with self.assertRaises(ValueError) as e:
             svc.prepare(msgs, tools, kw, 100)
-        self.assertIn("on mantissa-gemma4 reads text only", str(e.exception))
+        self.assertIn("on mantissa-gemma4 reads text only without the image encoder", str(e.exception))
         self.assertEqual(eng.prompts, [])
+
+    def test_pictures_with_the_encoder(self):
+        """With the image encoder: the template's one <|image|> a picture becomes <|image> + one <|image|> per image
+        token + <image|> (Gemma's processor's form, what mantissa-gemma4 --vision matches to the GENI records); the
+        same text in a message stays text; videos are refused."""
+        import contextlib
+        import tempfile
+
+        class FakeVision:
+            def __init__(self, d):
+                self.dir = Path(d)
+                self.rows = self.dir / "img.sve"
+                self.rows.write_bytes(b"rows")
+            owed = False
+
+            def encode(self, source):
+                return self.rows, 3
+
+            def active(self):
+                return contextlib.nullcontext(self)
+
+        tok = G4Tok()
+        with tempfile.TemporaryDirectory() as d:
+            svc = Service(Scripted(tok, "x"), tok, public(), vision=FakeVision(d))
+            two = {"role": "user", "content": [{"type": "text", "text": "Compare <|image|> and"},
+                                               {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                                               {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}}]}
+            msgs, tools, kw = openai_to_messages({"messages": [two]})
+            ids, _, _ = svc.prepare(msgs, tools, kw, 100)
+            pad, boi, eoi = (tok.special_tokens[x] for x in ("<|image|>", "<|image>", "<image|>"))
+            self.assertEqual(ids.count(pad), 6)                  # (two pictures of three rows, not the text's)
+            run = [boi, pad, pad, pad, eoi]
+            at = [i for i in range(len(ids)) if ids[i:i + 5] == run]
+            self.assertEqual(len(at), 2)
+            self.assertIn("Compare <|image|> and", tok.decode(ids))
+            self.assertEqual(svc.embeddings.path.read_bytes(), b"rowsrows")
+            svc.embeddings.path.unlink(missing_ok=True)
+            video = {"role": "user", "content": [{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA"}}]}
+            msgs, tools, kw = openai_to_messages({"messages": [video]})
+            with self.assertRaises(ValueError) as e:
+                svc.prepare(msgs, tools, kw, 100)
+            self.assertIn("reads pictures, not videos", str(e.exception))
+
+    def test_the_engine_reads_pictures_when_asked(self):
+        cfg = {"exe": "build/mantissa-gemma4.exe", "args": ["--model", "m.gguf"], "vision": {"mmproj": "p.gguf"}}
+        self.assertEqual(server.engine_args(cfg), ["--model", "m.gguf", "--vision"])
+        self.assertEqual(server.engine_args(dict(cfg, vision=None)), ["--model", "m.gguf"])
+        self.assertNotIn("--vision", server.engine_args(dict(cfg, exe="build/mantissa.exe")))
+        # a picture fits in one prompt pass: the encoder's cap at most the engine's --chunk
+        self.assertEqual(server.gemma4_vision_cap(cfg, {"max_tokens": 280})["max_tokens"], 256)
+        self.assertEqual(server.gemma4_vision_cap(dict(cfg, args=["--chunk", "512"]), {})["max_tokens"], 512)
+        self.assertEqual(server.gemma4_vision_cap(dict(cfg, args=["--chunk", "512"]), {"max_tokens": 280})["max_tokens"],
+                         280)
 
     def test_logprobs_and_bias_are_refused(self):   # (an engine whose INFO names neither)
         svc, _, _ = service("x")

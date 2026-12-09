@@ -220,6 +220,7 @@ GEMMA4_SHOWN = "Gemma 4 26B-A4B"
 GEMMA4_MODEL_NAME = "gemma-4-26b-a4b"
 GEMMA4_IDS = ("gemma-4-26b-a4b", "gemma-4-26b", "gemma-4", "gemma4", "gemma")      # (--model)
 GEMMA4_GB = GEMMA4_QUANTS[GEMMA4_QUANT][1]
+GEMMA4_MMPROJ, GEMMA4_MMPROJ_GB = "mmproj-F16.gguf", 1.19   # (its vision tower: --gemma4-vision, gemma4_vision_step)
 GEMMA4_MIN_CC = 75                                 # (the same kernels as the Qwen path: from the RTX 20 series on)
 GEMMA4_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]
 GEMMA4_DEFAULT_CONTEXT = 32768
@@ -2930,7 +2931,7 @@ def set_up_gemma4(a, prev: dict, pc: dict | None, before: dict | None = None) ->
     its tokenizer, the config."""
     S.model_named(GEMMA4_SHOWN)
     if in_window():
-        S.UI.plan(INKLING_STEPS)
+        S.UI.plan({**INKLING_STEPS, 7: "Download"} if getattr(a, "gemma4_vision", False) else INKLING_STEPS)
     chose = pc is not None
     pc = pc or check_pc(a)                             # 1
     g = gemma4_gpu(pc)
@@ -2962,7 +2963,8 @@ def set_up_gemma4(a, prev: dict, pc: dict | None, before: dict | None = None) ->
     if gguf is None:
         return None
     tok = gemma4_tokenizer_step(d, gguf)               # 6
-    return write_config_gemma4(a, g, gguf, tok, ctx, models, d, quant)   # 8
+    vision = gemma4_vision_step(a, d, gguf)            # 7
+    return write_config_gemma4(a, g, gguf, tok, ctx, models, d, quant, vision)   # 8
 
 
 def gemma4_kv_text(ctx: int) -> str:
@@ -3088,8 +3090,49 @@ def gemma4_tokenizer_step(d: Path, gguf: Path) -> Path:
     return tok / "tokenizer"
 
 
+def gemma4_vision_form() -> dict:
+    """Gemma 4's vision tower (unsloth's mmproj-F16.gguf at the repo's root) as offer_download's form: its bytes and
+    sha256 from Hugging Face's API at the repo's commit, else the file at the repo's head, checked by its own header."""
+    try:
+        import hf_quant
+        sha = hf_quant.commit(GEMMA4_REPO)
+        f = next(x for x in hf_quant.tree(GEMMA4_REPO, sha) if x["path"] == GEMMA4_MMPROJ and x.get("sha256"))
+        return {"about": f"{GEMMA4_SHOWN}'s vision tower (it lets the model read pictures): llama.cpp's mmproj of it",
+                "format": "mmproj", "repo": GEMMA4_REPO, "revision": sha, "folder": "",
+                "files": {GEMMA4_MMPROJ: f["size"]}, "sha256": {GEMMA4_MMPROJ: f["sha256"]}, "download_gb": f["size"] / 1e9}
+    except Exception:  # noqa: BLE001 - (no network, an API change: the file by its own header)
+        return {"about": f"{GEMMA4_SHOWN}'s vision tower: llama.cpp's mmproj of it", "repo": GEMMA4_REPO,
+                "revision": "main", "folder": "", "file": GEMMA4_MMPROJ, "shards": 1, "sha256": {},
+                "download_gb": GEMMA4_MMPROJ_GB}
+
+
+def gemma4_vision_step(a, d: Path, gguf: Path) -> dict | None:
+    """Step 7, with --gemma4-vision (off by default until a chat with a picture has run end to end): the config's
+    "vision" entry - mantissa-vision with unsloth's mmproj-F16.gguf (in <model folder>/vision) and the GGUF - or None
+    (text only).  The server starts the encoder when a request carries a picture, mantissa-gemma4 (--vision) places
+    its rows at the picture's <|image|> tokens."""
+    if not getattr(a, "gemma4_vision", False) or getattr(a, "no_vision", False):
+        return None
+    step(7, "images (the vision encoder)")
+    if not VEXE.exists():
+        warn(f"this Mantissa came without the vision encoder ({VEXE}): the model reads text only")
+        return None
+    vd = d / "vision"
+    f = vd / GEMMA4_MMPROJ
+    if MI.whole_gguf(f) is not None:
+        m = gemma4_vision_form()
+        if not offer_download(a, f"the vision tower ({GEMMA4_MMPROJ_GB:.1f} GB)", vd, [f], m):
+            warn(f"the vision tower was not downloaded: the model reads text only ({ME} --setup --gemma4-vision "
+                 "asks again)")
+            return None
+        if MI.whole_gguf(f) is not None:
+            fail(f"{f} is not whole after the download", "run the setup again: it continues")
+    ok(f"pictures: ON - the vision encoder {VEXE.name} with {f.name}; it starts only when a picture arrives")
+    return {"exe": str(VEXE), "mmproj": str(f), "model": str(gguf), "gpu": True}
+
+
 def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path,
-                        quant: str = GEMMA4_QUANT) -> Path:
+                        quant: str = GEMMA4_QUANT, vision: dict | None = None) -> Path:
     """mantissa-gemma-4-26b-a4b.json (and its start script): mantissa-gemma4 on the GGUF with the context, on the GPU
     (its expert cache, chunk and CPU lane its own: the Models page sets them); what the config before says that this
     setup does not ask (the server's address and key, engine settings set by hand) kept."""
@@ -3107,6 +3150,8 @@ def write_config_gemma4(a, g: dict, gguf: Path, tok: Path, ctx: int, models: Pat
     cfg = {"exe": str(GEMMA4_EXE), "args": args, "cwd": str(ROOT),
            "tokenizer": str(tok), "model_name": GEMMA4_MODEL_NAME, "gpu": [g["index"]],
            "sampling": sampling, "reasoning_effort": effort, "lib_dirs": [str(BUILD)], "port": port}
+    if vision:                                         # (the server adds --vision and caps a picture to the chunk)
+        cfg["vision"] = vision
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if old.get(k) is not None:
             cfg[k] = old[k]
@@ -4323,6 +4368,9 @@ def main() -> int:
     ap.add_argument("--gemma4-quant", default=None, metavar="QUANT",
                     help=f"Gemma 4 26B-A4B's file: {', '.join(GEMMA4_QUANTS)} (default {GEMMA4_QUANT}), or any other of "
                          f"{GEMMA4_REPO}'s, its header checked on Hugging Face first; implies --model {GEMMA4_IDS[0]}")
+    ap.add_argument("--gemma4-vision", action="store_true",
+                    help="Gemma 4: set up its vision tower too (unsloth's mmproj-F16.gguf, 1.2 GB), so that it reads "
+                         "pictures - not tried end to end yet")
     ap.add_argument("--inkling-quant", default=None, metavar="QUANT",
                     help=f"Inkling 2 Mini's file: {INKLING_QUANT} (the default, the one Mantissa was run on) or any other "
                          f"of {INKLING_REPO}'s, its header checked on Hugging Face first; implies --model {INKLING_IDS[0]}")

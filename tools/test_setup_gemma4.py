@@ -272,6 +272,57 @@ def fake_hf(check_ok=True, split=False, calls=None):
     return hf
 
 
+class Vision(unittest.TestCase):
+    """--gemma4-vision: the vision tower (unsloth's mmproj-F16.gguf) in <model folder>/vision and the config's "vision"
+    entry; without it, text only."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.vexe = self.d / "mantissa-vision.exe"
+        self.vexe.write_bytes(b"x")
+
+    def step(self, **kw):
+        got = []
+
+        def offer(a, what, folder, files, m):
+            got.append((what, files, m))
+            files[0].parent.mkdir(parents=True, exist_ok=True)
+            files[0].write_bytes(b"g")
+            return True
+        hf = types.ModuleType("hf_quant")
+        hf.commit = lambda repo, revision="main", opener=None: "c0ffee"
+        hf.tree = lambda repo, sha, opener=None: [{"path": "mmproj-F16.gguf", "size": 1193058784, "sha256": "ee" * 32}]
+        with patch.object(mantissa, "VEXE", self.vexe), patch.object(mantissa, "offer_download", offer), \
+                patch.object(mantissa.MI, "whole_gguf", lambda p, *x: None if p.is_file() else "missing"), \
+                patch.dict(sys.modules, {"hf_quant": hf}), patch.object(mantissa, "step"), patch.object(mantissa, "ok"):
+            v = mantissa.gemma4_vision_step(args(**kw), self.d / "m", self.d / "m" / "g.gguf")
+        return v, got
+
+    def test_asked(self):
+        v, got = self.step(gemma4_vision=True)
+        mm = self.d / "m" / "vision" / "mmproj-F16.gguf"
+        self.assertEqual(v, {"exe": str(self.vexe), "mmproj": str(mm), "model": str(self.d / "m" / "g.gguf"), "gpu": True})
+        (what, files, m), = got
+        self.assertEqual((files, m["revision"], m["files"], m["sha256"]),
+                         ([mm], "c0ffee", {"mmproj-F16.gguf": 1193058784}, {"mmproj-F16.gguf": "ee" * 32}))
+        self.assertEqual(self.step(gemma4_vision=True)[1], [])                 # (there already: not again)
+
+    def test_not_asked(self):
+        self.assertEqual(self.step(), (None, []))
+        self.assertEqual(self.step(gemma4_vision=True, no_vision=True), (None, []))
+
+    def test_in_the_config(self):
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "ok"), patch.object(mantissa, "step"), \
+                patch.object(mantissa, "write_run_script", lambda p, port: p):
+            p = mantissa.write_config_gemma4(args(), {"index": 0}, Path("g.gguf"), Path("tok"), 32768, Path("models"),
+                                             Path("models/x"), "UD-Q4_K_XL", {"mmproj": "p.gguf"})
+            self.assertEqual(json.loads(p.read_text())["vision"], {"mmproj": "p.gguf"})
+            p = mantissa.write_config_gemma4(args(), {"index": 0}, Path("g.gguf"), Path("tok"), 32768, Path("models"),
+                                             Path("models/x"))
+            self.assertNotIn("vision", json.loads(p.read_text()))
+
+
 class Another(unittest.TestCase):
     """Another of unsloth's files than the four tried: read from Hugging Face, its header checked first."""
 
