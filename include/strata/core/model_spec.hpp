@@ -39,6 +39,7 @@ struct RopeSpec {
     int n_rot = 0;                 ///< dims rotated (0: no rope on this layer)
     double base = 0;
     bool freq_factors = false;     ///< a rope_freqs tensor scales the frequencies (Gemma 4's full layers, Llama 3's)
+    bool neox = true;              ///< pairs (i, i + n_rot/2) - Qwen, Gemma, gpt-oss; false: (2i, 2i + 1) - Llama, DeepSeek
 };
 
 struct AttnSpec {
@@ -49,6 +50,7 @@ struct AttnSpec {
     RopeSpec rope;
     bool q_norm = false, k_norm = false;   ///< RMS norms per head on Q / K
     bool v_is_k = false;           ///< no attn_v: V is K (Gemma 4's full layers)
+    bool v_norm = false;           ///< V through an RMS norm without weights, per head (Gemma 3n / 4)
     bool output_gate = false;      ///< a sigmoid gate on the attention's output (Qwen3-Next's attn_gate)
     bool sinks = false;            ///< a learned sink logit per head (gpt-oss)
     float scale = 0;               ///< the logits' scale (0: 1 / sqrt(head_k))
