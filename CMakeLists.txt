@@ -222,6 +222,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/env_switch_test.cpp")
   add_test(NAME env_switch_test COMMAND env_switch_test)
 endif()
 
+# ---- model_spec_test -------------------------------------------------------
+# ModelSpec (src/core/model_spec.cpp) read from synthetic GGUF headers: Gemma 4, Qwen4, a Qwen3-MoE and a DeepSeek-V3
+add_executable(model_spec_test EXCLUDE_FROM_ALL tests/core/model_spec_test.cpp src/core/model_spec.cpp)
+target_link_libraries(model_spec_test PRIVATE strata_artifact)
+add_test(NAME model_spec_test COMMAND model_spec_test)
+add_executable(mantissa-spec src/core/model_spec_main.cpp src/core/model_spec.cpp)
+target_link_libraries(mantissa-spec PRIVATE strata_artifact)
+
 # ---- layer_kinds_test ------------------------------------------------------
 # Which layers are full attention, read from the model file (ModelGeometry::full_attention, the ModelSpec's first
 # step): synthetic qwen4exp GGUFs through geometry_from_gguf, host code only (layout.cpp, no CUDA runtime).
@@ -558,7 +566,7 @@ if(STRATA_ENABLE_CUDA)
   # mantissa-gemma4: Gemma 4's mixture-of-experts models (src/gemma4/gemma4_main.cu), on native_mmvq's kernels
   if(STRATA_ENABLE_CUDA)
     # (the CPU lane's kernels, gemma4_cpu.cpp, with AVX2 on that file only: main checks the CPU before using them)
-    add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu src/gemma4/gemma4_cpu.cpp)
+    add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu src/gemma4/gemma4_cpu.cpp src/core/model_spec.cpp)
     target_include_directories(mantissa-gemma4 PRIVATE include src/gemma4 ${_strata_gpu_include_directories})
     target_link_libraries(mantissa-gemma4 PRIVATE strata_kernels ${_strata_gpu_runtime_target} Threads::Threads)
     if(MSVC)

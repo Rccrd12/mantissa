@@ -83,7 +83,7 @@ jobs:
       - name: Host tests (no GPU)
         run: |
           cmake -S "$AB/head" -B "$AB/host-tests" -DSTRATA_BUILD_TESTS=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_BUILD_TYPE=Release > /dev/null
-          for t in layer_kinds_test gguf_reader_test; do
+          for t in layer_kinds_test gguf_reader_test model_spec_test; do
             if grep -q "add_executable($t" "$AB/head/CMakeLists.txt"; then
               cmake --build "$AB/host-tests" --target $t -j "$(nproc)" > /dev/null && "$AB/host-tests/$t"
             fi
