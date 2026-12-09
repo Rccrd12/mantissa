@@ -3832,7 +3832,7 @@ class Service:
             reading = self.status.get("busy") and self.latest_request not in self.current_requests
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
 
-    def metrics(self, all_requests=False) -> dict:
+    def metrics(self, all_requests=False, look=True) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
         rate = self._tok_s()                            # (first: a live rate above the peak is the peak in `totals`)
@@ -3880,7 +3880,10 @@ class Service:
                                                   args=spawn[1] if isinstance(spawn, tuple) and len(spawn) > 1 else None)
         with self.status_lock:
             reload = dict(self.reload) if self.reload else None
-        tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
+        # `look` False (`?hw=0`): a page that shows no hardware numbers - the readings are the last ones taken, and the
+        # sampler is left at its idle pace, with the GPU not read (Telemetry.quiet)
+        tel = (self.telemetry.snapshot(look=look) if getattr(self, "telemetry", None)
+               else {"now": {}, "history": {}, "static": {}})
         # the engine's expert tiers (STAT lines): the latest reading and the recent series for the sparklines
         tiers = None
         stat = getattr(self.engine, "stat", None)
@@ -6833,8 +6836,11 @@ def make_handler(svc: Service):
                 return
             if path == "/metrics":
                 if self._authorized():
-                    # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
-                    self._json(200, svc.metrics(all_requests="requests=all" in self.path))
+                    # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35);
+                    # `?hw=0`: the asker shows no hardware numbers, so the GPU is not read for it (Telemetry.quiet)
+                    q = parse_qs(urlsplit(self.path).query)
+                    self._json(200, svc.metrics(all_requests="requests=all" in self.path,
+                                                look=q.get("hw", [""])[-1] != "0"))
                 return
             if path == "/metrics/prometheus":
                 if self._authorized():

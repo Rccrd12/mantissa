@@ -55,9 +55,15 @@ export const cjkCounts = (h) => !!(h && (h.block_cjk || h.unloaded));
 // ------------------------------------------------------------------ the live metrics (the Monitor, the status, the meter)
 let fails = 0, keyWarned = false, mcpTick = 0, healthAgain = false;
 export const reqAll = {on: false};       // the request table: the last 12, or every one the server keeps
+// `hw=0` while the page shows no hardware numbers (the chat, or the window hidden): the server then leaves the GPU alone
+// when nothing runs (serve/telemetry.py, Telemetry.quiet) - its readings, once a second, made the desktop stutter
+export const looksAtHardware = (s = S, hidden = document.hidden) =>
+  !hidden && (s.view === "monitor" || s.view === "models" || !!s.settings);
+export const metricsUrl = (all, look) => "metrics" + ((q) => (q ? `?${q}` : ""))(
+  [all && "requests=all", !look && "hw=0"].filter(Boolean).join("&"));
 export async function poll() {
   try {
-    const r = await fetch(reqAll.on ? "metrics?requests=all" : "metrics", {headers: headers()});
+    const r = await fetch(metricsUrl(reqAll.on, looksAtHardware()), {headers: headers()});
     if (await signInAgain(r)) return;
     if (r.status === 401) {
       S.conn = "key";

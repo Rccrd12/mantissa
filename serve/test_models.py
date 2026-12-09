@@ -81,7 +81,25 @@ class Settings(unittest.TestCase):
         s = M.settings_of(M.read(qwen_cfg(self.d)))
         self.assertEqual(s, {"context": 65536, "gpus": [0, 1], "env": {"MANTISSA_EXPERT_RAM_GB": "20"}, "images": True,
                              "reserve_mib": 1200, "draft": "mtp", "expert_cache": None, "prefill": 2048, "kv": "int8",
-                             "ram_gb": 20})
+                             "ram_gb": 20, "low_memory": False})
+
+    def test_qwen_low_memory_is_the_spill(self):
+        """Low memory: MANTISSA_SPILL=1 in the config's env (under any of its names when read), dropped when off; a page
+        that does not send it leaves the config as it is."""
+        cfg = M.read(qwen_cfg(self.d))
+        on = M.apply(cfg, {"low_memory": True})
+        self.assertEqual(on["env"], {"MANTISSA_EXPERT_RAM_GB": "20", "MANTISSA_SPILL": "1"})
+        self.assertTrue(M.settings_of(on)["low_memory"])
+        self.assertEqual(M.apply(on, {"ram_gb": 20})["env"], on["env"])         # (not sent: kept)
+        off = M.apply(on, {"low_memory": False, "ram_gb": 20})
+        self.assertEqual(off["env"], {"MANTISSA_EXPERT_RAM_GB": "20"})
+        self.assertFalse(M.settings_of(off)["low_memory"])
+        old = dict(cfg, env={"STRATA_SPILL": "1"})
+        self.assertTrue(M.settings_of(old)["low_memory"])                       # (an old name counts)
+        self.assertEqual(M.apply(old, {"low_memory": False})["env"] if "env" in M.apply(old, {"low_memory": False})
+                         else {}, {})
+        with self.assertRaises(ValueError):
+            M.apply(cfg, {"low_memory": "yes"})
 
     def test_qwen_written_back_with_the_rest_kept(self):
         cfg = M.read(qwen_cfg(self.d))

@@ -5,7 +5,8 @@ A config's settings, as the page shows them (None: the engine's own default, or 
   both:      context, images, gpus, env
   Qwen (the `mantissa` engine; its server always loads the MTP drafter - "none" is --mtp-max-t 1): reserve_mib,
              draft ("auto" | "dflash2" | "mtp" | "none"), expert_cache, prefill, kv ("fp16" | "int8" | "k8v4" | "q4_0" | "nvfp4"), ram_gb (the
-             experts' RAM tier, MANTISSA_EXPERT_RAM_GB)
+             experts' RAM tier, MANTISSA_EXPERT_RAM_GB), low_memory (True: the experts give RAM back to the PC when it
+             runs short, MANTISSA_SPILL=1)
   Inkling (mantissa-ik2: it stops at a flag it does not know - only its own are written): parallel, cache_gb,
              prefill_chunk, cpu_threads
   Gemma 4 (mantissa-gemma4, the same: only its own): cache_gb, prefill_chunk, cpu_threads
@@ -44,7 +45,7 @@ ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SECRET = re.compile(r"key|token|secret|password", re.I)   # (the server's report: the same names left out)
 MASK = "***"
 ENV_LOADER = re.compile(r"^(?:LD_\w*|DYLD_\w*|PYTHON\w*|PATH|PATHEXT|BASH_ENV|ENV|IFS|COMSPEC|SYSTEMROOT)$", re.I)
-QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "expert_cache", "prefill", "kv", "ram_gb")
+QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "expert_cache", "prefill", "kv", "ram_gb", "low_memory")
 IK2_KEYS = ("context", "images", "gpus", "env", "parallel", "cache_gb", "prefill_chunk", "cpu_threads")
 # Gemma 4 (mantissa-gemma4: one GPU, one answer at a time, text only; it stops at a flag it does not know): its expert
 # cache (--cache-gb), prompt chunk (--chunk) and CPU lane's threads (--cpu-threads: 0 none, empty the engine's own)
@@ -241,7 +242,8 @@ def settings_of(cfg: dict) -> dict:
                    "auto" if DRAFT_SWITCH in args and flag(args, "--dflash2") else
                    "dflash2" if flag(args, "--dflash2") else "mtp" if flag(args, "--mtp") else "none",
                    expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
-                   kv=flag(args, "--kv", "fp16"), ram_gb=_int(ram))
+                   kv=flag(args, "--kv", "fp16"), ram_gb=_int(ram),
+                   low_memory=str(mantissa_names.lookup(env, "MANTISSA_SPILL") or "0").strip() not in ("", "0"))
         return out
     if family(cfg) == "gemma4":                         # (mantissa-gemma4's own defaults where the config names none)
         out.update(images=bool(cfg.get("vision")), cache_gb=_float(flag(args, "--cache-gb")),
@@ -385,6 +387,13 @@ def apply(cfg: dict, settings: dict) -> dict:
             for name in mantissa_names.all_names("MANTISSA_EXPERT_RAM_GB"):
                 env2.pop(name, None)
             env2["MANTISSA_EXPERT_RAM_GB"] = str(ram)
+        if "low_memory" in s:   # (a page of before sends none: settings_of keeps what the config has)
+            for name in mantissa_names.all_names("MANTISSA_SPILL"):
+                env2.pop(name, None)
+            if s["low_memory"] is True:
+                env2["MANTISSA_SPILL"] = "1"
+            elif s["low_memory"] not in (False, None):
+                raise ValueError("Low memory: on or off")
         if env2:
             out["env"] = env2
         else:
