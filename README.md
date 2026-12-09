@@ -5,7 +5,7 @@
 
 <h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">⬇ Download for Windows</a></h3>
 
-<p align="center">One installer, nothing else to set up: an NVIDIA RTX 20 or newer with 6 GB of VRAM or more (8 GB recommended), 32 GB of RAM, about 40 GB of disk.<br>
+<p align="center">One installer, nothing else to set up: an NVIDIA RTX 20 or newer with 6 GB of VRAM or more (8 GB recommended), 16 GB of RAM or more (32 GB recommended), about 40 GB of disk.<br>
 Double-click <code>Mantissa-Setup.exe</code>, start Mantissa from the Start menu, and the chat opens in a window of its own.</p>
 
 <p align="center">
@@ -35,6 +35,8 @@ On an RTX 5070 Laptop 8 GB with UD-IQ4_XS and the DFlash 2 drafter, through the 
 Prompts are read at 1,000–1,500 tok/s up to a few thousand tokens, at about 1,850–1,900 tok/s at 16–32K, and still at about 1,200 tok/s at 120K tokens, where it decodes at 50–54 tok/s. Code is where the drafter guesses best: on prose fewer drafts are accepted, and the decode is slower.
 
 On a GPU under 10 GB the setup recommends ISTA-DASLab's [GSQ-RCO IQ3_XXS](docs/MODELS.md#qwen4-35b-a3b), with 32 GB of RAM too: against unsloth's UD-IQ4_XS the same decode writing code (87.6 tok/s against 84.4 in the same runs), about 7% faster on structured output, prompts read 9–15% faster, 4 GB more RAM free and a smaller download. UD-IQ4_XS answers a little better, but on 32 GB its 16 GiB of experts leave the PC almost no RAM, and Windows starts moving the engine out of it.
+
+**With 16 GB of RAM.** GSQ-RCO IQ3_XXS's experts don't all fit, so the RAM keeps a cache of the ones the conversation uses and reads the others from the SSD. On the same laptop with the experts' RAM cut to what a 16 GB PC leaves them, Mantissa decodes 33–38 tok/s in a conversation and 71 on structured output with 4 GiB of experts in RAM, 51–52 and 88–94 with 6 GiB (32 GB: 71 and 122). Long contexts work too: with 4 GiB, a 256K prompt reads at about 800 tok/s and then decodes at 28 tok/s; 1M fits, but reading a 1M-token prompt takes over an hour. [The numbers →](docs/models/qwen4-35b-a3b.md#when-the-ram-is-short)
 
 Against other engines on the same laptop, a 64K context, three prompts of 65, 2,200 and 5,500 tokens, 256 greedy tokens each:
 
@@ -86,7 +88,7 @@ Against [Basalt](https://github.com/jesdga95/basalt) 0.7.1 on the same laptop, o
 
 ### Windows: the app
 
-You need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 6 GB of VRAM or more (8 GB recommended), the NVIDIA driver 580 or newer, 32 GB of RAM and about 40 GB free on an SSD.
+You need an NVIDIA RTX 20, 30, 40 or 50 series GPU with 6 GB of VRAM or more (8 GB recommended), the NVIDIA driver 580 or newer, 16 GB of RAM or more (32 GB recommended) and about 40 GB free on an SSD.
 
 1. Download **[Mantissa-Setup.exe](https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe)** and double-click it. It installs for your user only, with no admin rights, and brings everything it needs: no CUDA toolkit, Visual Studio or Python. The installer isn't signed yet, so Windows may say it protected your PC: click **More info**, then **Run anyway**.
 2. Start **Mantissa** from the Start menu. The first time it checks the PC, asks how long your conversations may be, finds Qwen4-35B-A3B if it's already on the PC or downloads it (27.1 GB on a GPU under 10 GB, ISTA-DASLab's GSQ-RCO IQ3_XXS; after showing you the size and asking), offers the DFlash 2 drafter (0.8 GB), and builds its index.
@@ -98,7 +100,7 @@ Updates happen in the app: when a new version is out, a note in the corner of th
 
 ### Linux, or from the source
 
-**Qwen4-35B-A3B** (NVIDIA from Volta on, 6 GB of VRAM or more with 8 GB recommended, 32 GB of RAM):
+**Qwen4-35B-A3B** (NVIDIA from Volta on, 6 GB of VRAM or more with 8 GB recommended, 16 GB of RAM or more, 32 GB recommended):
 
 ```bash
 git clone https://github.com/Rccrd12/mantissa && cd mantissa

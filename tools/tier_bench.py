@@ -6,6 +6,7 @@ other cards.  With --ram-gib the RAM is limited too (tools/ram_hog.py holds the 
 
     python tools/tier_bench.py                          # the 8 and 6 GB rows on this GPU
     python tools/tier_bench.py --cards 6 --ram-gib 16   # a 6 GB card in a 16 GB PC
+    python tools/tier_bench.py --cards 8 --avail-gib 9  # an 8 GB card with 9 GiB of RAM available at the start
     python tools/tier_bench.py --list                   # only print the settings each row would run with
     python tools/tier_bench.py --env MANTISSA_HC_NATIVE=1 --tag hc  # an arm: each row with that setting too
     python tools/tier_bench.py --prefill auto --tag auto            # an arm: each row with that prompt chunk
@@ -85,6 +86,8 @@ def main() -> int:
     ap.add_argument("--cards", default="8,6", help="the cards to act as, in GB (default 8,6; a 4 GB one does not start)")
     ap.add_argument("--ram-gib", type=float, help="limit the RAM to this many GiB in all (tools/ram_hog.py holds the "
                                                  "rest while the rows run), e.g. 16")
+    ap.add_argument("--avail-gib", type=float, help="instead of --ram-gib: hold what leaves this many GiB available "
+                                                   "now (a fresh 16 GB PC with Windows up has about 9-10)")
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                     help="an engine setting added to every row (an arm of a test; repeat for more)")
     ap.add_argument("--prefill", help="every row's prompt chunk instead of its tier's (auto, 2048, 4096...)")
@@ -109,7 +112,11 @@ def main() -> int:
     OUT.mkdir(exist_ok=True)
     rows = []
     hog = None
-    if a.ram_gib:
+    if a.avail_gib:
+        hog = subprocess.Popen([sys.executable, str(ROOT / "tools" / "ram_hog.py"), "--leave", f"{a.avail_gib:.1f}"])
+        print(f"tools/ram_hog.py leaves {a.avail_gib:.1f} GiB available")
+        time.sleep(20)
+    elif a.ram_gib:
         total, _ = M.mem_gb()
         take = total - a.ram_gib
         if take > 0.5:
@@ -126,7 +133,9 @@ def main() -> int:
                 tcfg["args"] = set_arg(tcfg["args"], "--prefill", a.prefill)
             args = tcfg["args"]
             val = lambda k: args[args.index(k) + 1] if k in args[:-1] else "-"   # noqa: E731
-            name = f"{card:.0f}gb" + (f"-{a.ram_gib:.0f}gb" if a.ram_gib else "") + (f"-{a.tag}" if a.tag else "")
+            name = (f"{card:.0f}gb" + (f"-{a.ram_gib:.0f}gb" if a.ram_gib else "")
+                    + (f"-avail{a.avail_gib:g}gb" if a.avail_gib else ""))
+            name += f"-{a.tag}" if a.tag else ""
             what = (f"{card:.0f} GB: context {val('--max-context')}, reserve {val('--vram-reserve-mib')} MiB, prompt "
                     f"chunk {val('--prefill')}, KV {val('--kv')}, ballast "
                     f"{tcfg['env'].get('MANTISSA_BALLAST_MIB', '0')} MiB" + "".join(f", {x}" for x in a.env))
