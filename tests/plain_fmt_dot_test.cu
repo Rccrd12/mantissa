@@ -46,8 +46,9 @@ void dequant(int t, const uint8_t* b, float* y) {
     if (t == 6) {   // Q5_0
         uint32_t qh; std::memcpy(&qh, b + 2, 4);
         for (int j = 0; j < 16; ++j) {
-            y[j] = d * (((b[6 + j] & 0xF) | (((qh >> j) << 4) & 0x10)) - 16);
-            y[j + 16] = d * (((b[6 + j] >> 4) | ((qh >> (j + 12)) & 0x10)) - 16);
+            // (int: qh is unsigned, and x - 16 below 16 would wrap)
+            y[j] = d * ((int) ((b[6 + j] & 0xF) | (((qh >> j) << 4) & 0x10)) - 16);
+            y[j + 16] = d * ((int) ((b[6 + j] >> 4) | ((qh >> (j + 12)) & 0x10)) - 16);
         }
         return;
     }
@@ -149,6 +150,15 @@ int main() {
         const bool ok = e32 < 1e-5 && e16 < 2e-3;
         if (!ok) ++fails;
         std::printf("%s %-5s dequant: FP32 rel err %.1e, FP16 %.1e\n", ok ? "ok  " : "FAIL", names[ti], e32, e16);
+        if (!ok) {   // where: the first values that differ (block, place in it, the GPU's, ggml's)
+            int shown = 0;
+            for (int i = 0; i < n && shown < 6; ++i)
+                if (std::fabs(got[i] - ref[i]) > 1e-5 * (std::fabs(ref[i]) + 1e-6)) {
+                    std::printf("FAIL   %s value %d (block %d, %d): gpu %.6g fp16 %.6g ggml %.6g\n", names[ti], i, i / 32,
+                                i % 32, got[i], h2f(goth[i]), ref[i]);
+                    ++shown;
+                }
+        }
         cudaFree(dw); cudaFree(dd); cudaFree(dh);
     }
     // BF16 weights (Fmt<30>) against a CPU sum over the unquantized x: the Q8_1 rounding's tolerance
