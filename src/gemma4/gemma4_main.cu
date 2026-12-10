@@ -884,7 +884,7 @@ struct DW {
 struct Layer {
     DW q, k, v, o, gate, up, down, router;
     const float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr,
-                *post_ffw = nullptr, *post_ffw1 = nullptr, *post_ffw2 = nullptr, *pre_ffw2 = nullptr,
+                *post_ffw = nullptr, *post_ffw1 = nullptr, *post_ffw2 = nullptr, *pre_ffw2 = nullptr, *sinks = nullptr,
                 *router_scale = nullptr, *out_scale = nullptr;
     std::vector<float> down_scale;          // per expert, on the host (the experts' weights are summed there)
     bool has_v = false, swa = false;
@@ -1849,7 +1849,7 @@ struct Engine {
             if (ls.ffn.kind != strata::core::FfnKind::Moe && !dense)
                 die("layer " + std::to_string(i) + ": a dense layer, not in this engine yet (it is made for the mixture-of-experts ones)");
             if (!c.gemma) {
-                if (!mla && (at.head_v != at.head_k || at.v_is_k || at.sinks || at.output_gate))
+                if (!mla && (at.head_v != at.head_k || at.v_is_k || at.output_gate))   // (sinks: the shared block's)
                     die("layer " + std::to_string(i) + ": an attention form this engine does not take yet");
                 c.silu = ls.ffn.act == strata::core::Activation::SwiGlu;
                 if (!c.silu) die("an activation other than SwiGLU in a non-Gemma model");
@@ -1981,6 +1981,7 @@ struct Engine {
                 if (l.q.n_out != c.n_head * l.D || l.k.n_out != l.Hk * l.D) die(p + "attention widths do not match the metadata");
                 l.q_norm = upload_f32(p + "attn_q_norm.weight", l.D, c.gemma);
                 l.k_norm = upload_f32(p + "attn_k_norm.weight", l.D, c.gemma);
+                if (lsp.attn.sinks) l.sinks = upload_f32(p + "attn_sinks.weight", c.n_head);   // (Flint, gpt-oss)
                 const strata::core::AttnSpec& at = lsp.attn;
                 l.rot = at.rope.n_rot;
                 if (!c.gemma) {   // (Gemma 4: all three normed, NEOX, scale 1 - the defaults)
@@ -3616,7 +3617,7 @@ struct Engine {
                 sb::GqaWeights bw;
                 bw.q = lin(l.q); bw.k = lin(l.k); bw.o = lin(l.o);
                 if (l.has_v) bw.v = lin(l.v);
-                bw.attn_norm = l.attn_norm; bw.q_norm = l.q_norm; bw.k_norm = l.k_norm;
+                bw.attn_norm = l.attn_norm; bw.q_norm = l.q_norm; bw.k_norm = l.k_norm; bw.sinks = l.sinks;
                 bw.rope_freqs = l.swa ? nullptr : rope_freqs;
                 sb::GqaCache bc{l.Kc, l.Vc, l.slots};
                 if (!sb::gqa_forward(spec.layers[li].attn, E, c.eps, 0.0f, bw, bc, h, o, T, pos0, blk_scratch, s,

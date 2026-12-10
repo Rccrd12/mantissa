@@ -258,6 +258,31 @@ int main() {
         }
         std::printf("%s", describe(s).c_str());
     }
+    {   // Flint-shaped: sliding and full layers, the full ones without rope (attention.rope_pattern), sinks
+        const int L = 4, E = 512;
+        std::vector<uint32_t> swa = {1, 1, 1, 0}, rp = {1, 1, 1, 0};
+        std::vector<Kv> kv = {S("general.architecture", "flint"), U("flint.block_count", L), U("flint.embedding_length", E),
+                              U("flint.attention.head_count", 8), U("flint.attention.head_count_kv", 2),
+                              U("flint.attention.key_length", 64), U("flint.attention.value_length", 64),
+                              U("flint.rope.dimension_count", 64), F("flint.rope.freq_base", 1e6),
+                              U("flint.attention.sliding_window", 128), B("flint.attention.sliding_window_pattern", swa),
+                              B("flint.attention.rope_pattern", rp), U("flint.expert_count", 16), U("flint.expert_used_count", 2)};
+        std::vector<T> ts = {{"token_embd.weight", {E, 1000}}, {"output.weight", {E, 1000}}};
+        for (int l = 0; l < L; ++l) {
+            blk(ts, l, "attn_q", {E, 512});
+            blk(ts, l, "attn_k", {E, 128});
+            blk(ts, l, "attn_v", {E, 128});
+            blk(ts, l, "attn_sinks", {8});
+            blk(ts, l, "ffn_gate_inp", {E, 16});
+            blk(ts, l, "ffn_gate_exps", {E, 64, 16});
+            blk(ts, l, "ffn_up_exps", {E, 64, 16});
+            blk(ts, l, "ffn_down_exps", {64, E, 16});
+        }
+        bool ok; std::string err;
+        const ModelSpec s = read(kv, ts, "strata_spec_flint.gguf", ok, err);
+        check(ok && s.layers[0].attn.rope.n_rot == 64 && s.layers[3].attn.rope.n_rot == 0 && s.layers[3].attn.sinks,
+              "Flint: rope on the sliding layers, none on the full one (rope_pattern), sinks");
+    }
     {   // 4. DeepSeek-V3-shaped (MLA)
         const int L = 5, E = 7168;
         std::vector<Kv> kv = {S("general.architecture", "deepseek2"), U("deepseek2.block_count", L),

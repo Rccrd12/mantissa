@@ -168,6 +168,9 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
     const int n_group = (int) m.num("expert_group_count"), n_group_used = (int) m.num("expert_group_used_count");
     const int q_lora = (int) m.num("attention.q_lora_rank"), kv_lora = (int) m.num("attention.kv_lora_rank");
     const bool global_rope_freqs = first.find("rope_freqs.weight") != nullptr;
+    // attention.rope_pattern: a layer whose entry is 0 has no rope (NoPE - Flint's full layers, as llama.cpp's
+    // llama_hparams::rope_pattern says)
+    const std::vector<double> rope_pattern = m.arr("attention.rope_pattern");
     const bool gemma = starts(out.arch, "gemma");
     // (llama.cpp's rope types: NORM for these, NEOX for the others this reader meets)
     const bool rope_norm = out.arch == "llama" || out.arch == "deepseek2" || out.arch == "deepseek" ||
@@ -209,6 +212,7 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
             // full layers' 512)
             at.rope.n_rot = swa && n_rot_swa ? n_rot_swa : (n_rot && n_rot <= at.head_k ? n_rot : at.head_k);
             at.rope.base = swa && base_swa > 0 ? base_swa : base;
+            if ((size_t) l < rope_pattern.size() && rope_pattern[(size_t) l] == 0) at.rope.n_rot = 0;
             at.rope.freq_factors = global_rope_freqs && !swa;
             at.v_is_k = has(t, "attn_k") && !has(t, "attn_v") && !has(t, "attn_qkv");
         } else if (at.kind == AttnKind::Mla) {
