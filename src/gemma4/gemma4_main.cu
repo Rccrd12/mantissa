@@ -2350,7 +2350,55 @@ struct Engine {
                                  pool->size());
             }
         }
-        for (int spin : {0, 3000})
+        // one thread, one expert's matrices again and again (in the caches: the kernels' own speed), then each time
+        // another expert's (from RAM); then a layer's 128 experts' gate/up rows over the whole pool
+        {
+            const Layer& l = L[moe_l[0]];
+            const int E = c.n_embd, ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
+            const size_t gu_rb = strata::ggml_row_bytes(l.gu_type, E), dn_rb = strata::ggml_row_bytes(l.dn_type, ffe);
+            std::vector<float> a(ffe), out(2 * ffe);
+            for (auto& v : a) v = (float) ((int) (rng() % 2001) - 1000) / 1000.0f;
+            g4cpu::Q8 zq, aq;
+            g4cpu::quantize(h_z, E, zq);
+            g4cpu::quantize(a.data(), ffe, aq);
+            const g4cpu::Q8* xz[1] = {&zq};
+            const g4cpu::Q8* xa[1] = {&aq};
+            float* os[1] = {out.data()};
+            for (int pass = 0; pass < 2; ++pass) {
+                const bool hot = pass == 0;
+                const int reps = 40;
+                double tg = 0, td = 0;
+                for (int r = 0; r < reps + 2; ++r) {
+                    const int e = hot ? 0 : (int) (rng() % c.n_expert);
+                    const double t0 = now_s();
+                    g4cpu::rows_multi(l.gu_type, l.host_gu + (size_t) e * l.gu_bytes, gu_rb, 0, 2 * ffe, xz, 1, os);
+                    const double t1 = now_s();
+                    g4cpu::rows_multi(l.dn_type, l.host_dn + (size_t) e * l.dn_bytes, dn_rb, 0, E, xa, 1, os);
+                    const double t2 = now_s();
+                    if (r >= 2) { tg += t1 - t0; td += t2 - t1; }
+                }
+                std::fprintf(stderr, "lane bench: 1 thread, %s: gate/up (type %d) %.3f ms, %.1f GB/s; down (type %d) %.3f ms, "
+                             "%.1f GB/s\n", hot ? "the same expert (cached)" : "a random expert (RAM)", l.gu_type,
+                             tg / reps * 1e3, l.gu_bytes * reps / tg / 1e9, l.dn_type, td / reps * 1e3,
+                             l.dn_bytes * reps / td / 1e9);
+            }
+            constexpr int RC = 64;
+            const int c1 = (2 * ffe + RC - 1) / RC;
+            std::vector<float> big((size_t) c.n_expert * 2 * ffe);
+            for (int rep = 0; rep < 3; ++rep) {
+                const double t0 = now_s();
+                pool->run(c.n_expert * c1, [&](int it) {
+                    const int e = it / c1, r0 = (it % c1) * RC, r1 = std::min(2 * ffe, r0 + RC);
+                    float* o1[1] = {big.data() + (size_t) e * 2 * ffe + r0};
+                    g4cpu::rows_multi(l.gu_type, l.host_gu + (size_t) e * l.gu_bytes, gu_rb, r0, r1, xz, 1, o1);
+                });
+                const double dt = now_s() - t0;
+                if (rep == 2)
+                    std::fprintf(stderr, "lane bench: %d threads, a layer's 128 experts' gate/up: %.2f ms, %.1f GB/s\n",
+                                 pool->size(), dt * 1e3, l.gu_bytes * c.n_expert / dt / 1e9);
+            }
+        }
+        for (int spin : {0, 50, 3000})
             for (int gap_us : {0, 500})
                 for (int ne : {3, 6}) {
                     pool->set_spin_us(spin);
@@ -2385,7 +2433,8 @@ struct Engine {
                                  lane_ph[0] / iters * 1e3, lane_ph[1] / iters * 1e3, lane_ph[2] / iters * 1e3,
                                  lane_ph[3] / iters * 1e3, lane_ph[4] / iters * 1e3);
                 }
-        pool->set_spin_us(3000);
+        pool->set_spin_us(50);
+        if (const char* v = std::getenv("MANTISSA_G4_POOL_SPIN_US")) pool->set_spin_us(std::max(0, std::atoi(v)));
     }
 
     // ---- dev_pass: a decode pass's experts with no stop on the host (the kernels above k_route_dev) -----------------
