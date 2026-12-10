@@ -263,9 +263,9 @@ static int block_of(int type, int& bytes) {
 // RTX 5060 runner's Xeon E5-2686 v4 the lane made those files slower, UD-Q2_K_XL 86 -> 50 tok/s and UD-Q3_K_XL 43 ->
 // 24 with MTP, their small experts cheaper to copy than to compute there; with the lane on for the other types,
 // those kernels still compute Q3_K)
-bool supported(int type) {
+bool supported(int type) {   // (a dequantizer here, or a fast kernel: Q2_K and the i-quants have only the latter)
     int bytes = 0;
-    return block_of(type, bytes) != 0;
+    return block_of(type, bytes) != 0 || fast(type);
 }
 
 static bool dequant_block(int type, const uint8_t* p, float* out, int e) {
