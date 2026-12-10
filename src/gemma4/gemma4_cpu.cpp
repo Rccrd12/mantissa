@@ -23,6 +23,9 @@ namespace row4 = strata::kernels::cpu::row4x86;
 #endif
 #if defined(_MSC_VER)
 #include <intrin.h>
+#elif defined(__x86_64__)
+#include <cpuid.h>
+#include <x86intrin.h>
 #endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -54,6 +57,47 @@ bool available() {
 #endif
 #endif
 }
+
+#if defined(_M_X64) || defined(__x86_64__)
+#if defined(_MSC_VER)
+#define G4_WAITPKG
+#else
+#define G4_WAITPKG __attribute__((target("waitpkg")))
+#endif
+static bool waitpkg_cpu() {
+#ifdef _MSC_VER
+    int r[4];
+    __cpuidex(r, 7, 0);
+    return (r[2] >> 5) & 1;
+#else
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return false;
+    return (c >> 5) & 1;
+#endif
+}
+bool has_umwait() {
+    static const bool h = waitpkg_cpu();
+    return h;
+}
+G4_WAITPKG static void umwait_once(const volatile uint32_t* addr, uint32_t seen, unsigned long long ticks) {
+    _umonitor((void*) addr);
+    if (*addr != seen) return;
+    _umwait(1, __rdtsc() + ticks);   // (1: C0.1, the lighter sleep, the faster wake)
+}
+bool umwait_while(const volatile uint32_t* addr, uint32_t seen, int us) {
+    if (!has_umwait()) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto lim = std::chrono::microseconds(us);
+    while (*addr == seen) {
+        umwait_once(addr, seen, 50000);   // (~10-20 us at a time: the OS may cap a wait anyway)
+        if (std::chrono::steady_clock::now() - t0 >= lim) break;
+    }
+    return true;
+}
+#else
+bool has_umwait() { return false; }
+bool umwait_while(const volatile uint32_t*, uint32_t, int) { return false; }
+#endif
 
 void quantize_blocks(const float* x, int b0, int b1, Q8& o) {
     for (int b = b0; b < b1; ++b) {
@@ -750,8 +794,11 @@ Pool::~Pool() {
 void Pool::work() {
     unsigned seen = 0;
     for (;;) {
-        // spin for the next batch for spin_us_ (a decode's come a layer apart), then sleep
-        {
+        // spin for the next batch for spin_us_ (a decode's come a layer apart), then sleep; with wait_us_ and
+        // WAITPKG, wait that long in umwait's light sleep instead
+        if (const int wu = wait_us_.load(std::memory_order_relaxed);
+            wu > 0 && umwait_while((const volatile uint32_t*) &gen_, seen, wu)) {
+        } else {
             const auto t0 = std::chrono::steady_clock::now();
             const auto lim = std::chrono::microseconds(spin_us_.load(std::memory_order_relaxed));
             unsigned spins = 0;

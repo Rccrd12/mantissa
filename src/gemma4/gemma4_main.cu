@@ -1979,6 +1979,12 @@ struct Engine {
         if (const char* v = std::getenv("MANTISSA_G4_LANE_FUSE")) lane_fuse = std::atoi(v) != 0;
         if (pool)
             if (const char* v = std::getenv("MANTISSA_G4_POOL_SPIN_US")) pool->set_spin_us(std::max(0, std::atoi(v)));
+        // MANTISSA_G4_UMWAIT_US=N (off by default; a CPU with WAITPKG): the lane's workers wait N us for the next
+        // batch, and the bell's thread for the GPU's ring, in umwait's light sleep instead of a spin
+        if (const char* v = std::getenv("MANTISSA_G4_UMWAIT_US"); v && std::atoi(v) > 0 && pool && g4cpu::has_umwait()) {
+            pool->set_wait_us(std::atoi(v));
+            bell_umwait = true;
+        }
         if (const char* v = std::getenv("MANTISSA_G4_CPU_PREFETCH")) g4cpu::set_prefetch(std::atoi(v));
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_SPLIT"); !v || std::atoi(v) != 0)
             CK(cudaMalloc(&attn_part, (size_t) cpu_max_t * c.n_head * kAttnSplits *
@@ -2703,6 +2709,7 @@ struct Engine {
     }
     bool lane_prof = false;
     double lane_ph[5] = {};
+    bool bell_umwait = false;
     bool lane_fuse = true;   // MANTISSA_G4_LANE_FUSE=0: gate/up, then GELU and quantizing, in two waits
     // MANTISSA_G4_LANE_BENCH=1: the CPU lane alone, at load - a layer's n random experts for one token, called back to
     // back and a GPU layer's ~0.5 ms apart, with the workers' spin before they sleep at 0 and its default; and host
@@ -3018,7 +3025,7 @@ struct Engine {
                 continue;
             }
             if (bell_stop.load(std::memory_order_relaxed)) return;
-            G4_PAUSE();
+            if (!bell_umwait || !g4cpu::umwait_while((const volatile uint32_t*) &bell->ring, 0, 20)) G4_PAUSE();
             if ((++spins & 63u) != 0) continue;
             const auto now = clk::now();
             if (const uint32_t wk = bell_wakes.load(); wk != seen) { seen = wk; busy = now; }

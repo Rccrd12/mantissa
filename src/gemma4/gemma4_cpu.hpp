@@ -57,6 +57,13 @@ bool dequant_row(int type, const uint8_t* row, int n, float* out);
 /// The scalar version, for the test.
 bool rows_scalar(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out);
 
+/// Whether this CPU has WAITPKG (umonitor / umwait: a core waits for a write to a cache line in a light sleep and wakes
+/// within a microsecond or so, where a spin keeps it at full power)
+bool has_umwait();
+/// Waits in umwait's light sleep while *addr is `seen`, at most about `us` microseconds (false: no WAITPKG, nothing
+/// waited).  A write by another core or by the GPU over PCIe to the line ends the wait.
+bool umwait_while(const volatile uint32_t* addr, uint32_t seen, int us);
+
 /// A parallel for over [0, n): the workers and the caller take items from one counter; returns when all are done.
 class Pool {
 public:
@@ -72,6 +79,9 @@ public:
     /// for the next layer (~0.5 ms later) - on a laptop the spinning cores took the power the others ran on (3 ms:
     /// 31 -> 29 tok/s on a Core Ultra 9 285H)
     void set_spin_us(int us) { spin_us_.store(us); }
+    /// with WAITPKG: an idle worker waits this long for the next batch in umwait's light sleep instead of the spin
+    /// (0: the spin, as before), so the workers can wait out a layer's gap without the spin's power
+    void set_wait_us(int us) { wait_us_.store(us); }
     const std::vector<int>& cores() const { return cores_; }
 
 private:
@@ -89,6 +99,7 @@ private:
     std::atomic<unsigned> gen_{0};
     std::atomic<int> sleeping_{0};
     std::atomic<int> spin_us_{50};
+    std::atomic<int> wait_us_{0};
     bool stop_ = false;
 };
 
