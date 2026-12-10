@@ -1363,6 +1363,7 @@ struct Engine {
         return v;
     }
 
+    std::map<std::string, std::pair<int, size_t>> dense_kinds;   // (MANTISSA_G4_VRAM_INFO: the GPU's weights by type)
     DW upload_w(const std::string& name, bool required = true) {
         DW w;
         const strata::TensorInfo* t = T(name, required);
@@ -1387,6 +1388,9 @@ struct Engine {
             CK(cudaMalloc(&d, hv.size() * 2));
             CK(cudaMemcpy(d, hv.data(), hv.size() * 2, cudaMemcpyHostToDevice));
             vram_weights += hv.size() * 2;
+            auto& dk = dense_kinds[std::string(t->type_name()) + " as F16"];
+            ++dk.first;
+            dk.second += hv.size() * 2;
             w.p = d;
             w.type = 1;
             std::fprintf(stderr, "gemma4: %s (%s) as F16\n", name.c_str(), t->type_name());
@@ -1398,6 +1402,9 @@ struct Engine {
         CK(cudaMemcpy(d, g->tensor_data(*t), bytes, cudaMemcpyHostToDevice));
         if (pad) CK(cudaMemset((uint8_t*) d + bytes, 0, pad));   // (MMQ's reads past the last row: see dn_off)
         vram_weights += bytes + pad;
+        auto& dk = dense_kinds[t->type_name()];
+        ++dk.first;
+        dk.second += bytes + pad;
         w.p = d;
         return w;
     }
@@ -2014,6 +2021,8 @@ struct Engine {
             for (size_t k = 0; k < cls_size.size(); ++k)
                 std::fprintf(stderr, "gemma4 vram: %d slots of %zu bytes\n", cls_first[k + 1] - cls_first[k], cls_size[k]);
             for (auto& [k, n] : kinds) std::fprintf(stderr, "gemma4 vram: %d layers' experts: %s\n", n, k.c_str());
+            for (auto& [k, v] : dense_kinds)
+                std::fprintf(stderr, "gemma4 vram: %d weights in %s, %.0f MiB\n", v.first, k.c_str(), v.second / 1048576.0);
         }
         std::fprintf(stderr,
                      "gemma4: %d layers, %d wide, %d experts (%d a token), vocab %d; on the GPU %.2f GiB of weights + KV, "
@@ -2549,6 +2558,10 @@ struct Engine {
 
     // the CPU lane's part of a layer: jobs (expert, token, weight) from host memory; h_moe [T][E] gets their sum
     struct CpuJob { int e, t; float w; };
+    std::vector<g4cpu::Q8> ln_zq, ln_aq;
+    std::vector<char> ln_need;
+    std::vector<float> ln_gu, ln_act, ln_y;
+    std::vector<int> ln_grp_of, ln_grp_start, ln_ord;
     void cpu_experts_run(int li, const std::vector<CpuJob>& jobs, int T) {
         Layer& l = L[li];
         const int E = c.n_embd;
@@ -2556,22 +2569,30 @@ struct Engine {
         const size_t gu_rb = strata::ggml_row_bytes(l.gu_type, E), dn_rb = strata::ggml_row_bytes(l.dn_type, ffe);
         double tp = lane_prof ? now_s() : 0;
         auto ph = [&](int k) { if (lane_prof) { const double t = now_s(); lane_ph[k] += t - tp; tp = t; } };
-        std::vector<g4cpu::Q8> zq(T);
-        std::vector<char> need(T, 0);
+        // (the buffers kept from layer to layer: a layer's allocations cost the lane as much as a small expert)
+        if ((int) ln_zq.size() < T) ln_zq.resize(T);
+        std::vector<g4cpu::Q8>& zq = ln_zq;
+        std::vector<char>& need = ln_need;
+        need.assign(T, 0);
         for (auto& j : jobs) need[j.t] = 1;
         for (int t = 0; t < T; ++t)
             if (need[t]) g4cpu::quantize(h_z + (size_t) t * E, E, zq[t]);
         ph(0);
         const int nj = (int) jobs.size();
-        std::vector<float> gu((size_t) nj * 2 * ffe), act((size_t) nj * ffe), y((size_t) nj * E);
+        std::vector<float>&gu = ln_gu, &act = ln_act, &y = ln_y;
+        gu.resize((size_t) nj * 2 * ffe);
+        act.resize((size_t) nj * ffe);
+        y.resize((size_t) nj * E);
         constexpr int RC = 64;   // rows a work item
         const int c1 = (2 * ffe + RC - 1) / RC, c2 = (E + RC - 1) / RC;
         // the jobs of one expert in one work item, one after another over the same rows: an expert two tokens of a
         // pass picked (a verify pass of the MTP drafter's guesses) is read from host memory once, its rows still in
         // the core's cache for the second (each job's own sums as before: the same numbers)
-        std::vector<int> grp_of, grp_start;
+        std::vector<int>&grp_of = ln_grp_of, &grp_start = ln_grp_start;
+        grp_start.clear();
         {
-            std::vector<int> ord(nj);
+            std::vector<int>& ord = ln_ord;
+            ord.resize(nj);
             for (int j = 0; j < nj; ++j) ord[j] = j;
             std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return jobs[a].e < jobs[b].e; });
             grp_of = ord;
@@ -2580,7 +2601,8 @@ struct Engine {
             grp_start.push_back(nj);
         }
         const int ng = (int) grp_start.size() - 1;
-        std::vector<g4cpu::Q8> aq(nj);
+        if ((int) ln_aq.size() < nj) ln_aq.resize(nj);
+        std::vector<g4cpu::Q8>& aq = ln_aq;
         auto gelu = [&](float x, float u) {
             return (c.silu ? x / (1.0f + std::exp(-x))
                            : 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)))) * u;
