@@ -6,7 +6,7 @@ Three requests against a running server, greedy, thinking off, the model's end t
   B1  system prompt B (nothing in common with A) + a question: the engine sets A aside, or overwrites it;
   A2  A1, its answer, and a second question: the engine brings A back, or reads it all again.
 Run it twice on a server started the same way, once with MANTISSA_PARK_GB=0 and once without, a fresh server each
-time, then `compare`: A2's answer must be the same token for token, and with parking on A2 reads only its new text
+time, then `compare`: A2's answer must be the same token for token (the verdict is A2's), and with parking on A2 reads only its new text
 (`cached` close to its prompt).  For answers that repeat run to run, start the engine with `--adapt-swaps 0
 --mtp-max-t 1` (the adaptive tier and the drafts' window otherwise change the last bits of the numbers).
 
@@ -81,7 +81,8 @@ def compare(paths: list) -> int:
     for k in ("A1", "B1", "A2"):
         shas = [r[k]["sha"] for r in runs]
         ok = len(set(shas)) == 1
-        same = same and ok
+        if k == "A2":       # the verdict: A1 and B1 are read from token 0 either way, and B1 can differ run to run
+            same = ok       # even with parking off (measured on the 8 GB laptop), so they are shown, not judged
         print(f"{k}: {'same' if ok else 'DIFFERENT'} answers; reused " +
               ", ".join(f"{r[k]['cached']}/{r[k]['prompt_tokens']}" for r in runs))
     return 0 if same else 1

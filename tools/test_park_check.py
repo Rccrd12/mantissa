@@ -79,8 +79,13 @@ class ParkCheckTest(unittest.TestCase):
         one, two = self.run_once("1.json"), self.run_once("2.json")
         Fake.salt = "!"
         three = self.run_once("3.json")
+        b1_only = json.loads(Path(two).read_text())
+        b1_only["requests"]["B1"]["sha"] = "other"           # B1 can differ with parking off too: not judged
+        four = str(Path(self.dir.name) / "4.json")
+        Path(four).write_text(json.dumps(b1_only))
         with contextlib.redirect_stdout(io.StringIO()) as s:
             self.assertEqual(pc.main(["compare", one, two]), 0)
+            self.assertEqual(pc.main(["compare", one, four]), 0)
             self.assertEqual(pc.main(["compare", one, three]), 1)
         self.assertIn("DIFFERENT", s.getvalue())
 
