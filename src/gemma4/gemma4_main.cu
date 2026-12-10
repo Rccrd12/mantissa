@@ -22,6 +22,7 @@
 #include "strata/blocks/attn_blocks.hpp"
 #include "strata/core/model_spec.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
 #include <cublas_v2.h>
@@ -3969,6 +3970,7 @@ struct Engine {
     bool m_attn_split = true;               // MANTISSA_G4_MTP_SPLIT=0: a guess's attention one block a head
     bool m_dev_embed = true;                // MANTISSA_G4_MTP_DEV=0: a stop on the host for every guess, as before
     long m_rounds = 0, m_drafted = 0, m_accepted = 0;
+    long s_rounds = 0, s_drafted = 0, s_accepted = 0;   // (the suffix drafter's: passes with guesses, guesses, kept)
     double m_time = 0;
     // MANTISSA_G4_MTP_PROF=1: a guess's GPU time, and its head's (the last norm, the head and the argmax), summed
     bool m_prof = false;
@@ -4313,6 +4315,11 @@ int main(int argc, char** argv) {
     // (measured on the RTX 5060, 4 prompts x 2 rounds, 256 tokens: k 2 with min-p 0.6 +10.6% over no drafter, k 4 with
     //  0.8 +9.2%, k 1 +7.5%, k 3 with 0.5 +4.1%; k 3 alone had been -4.6%)
     int mtp_k = 2;   // (the most guesses a round; DraftPolicy picks 0 .. mtp_k each round)
+    // the suffix drafter (src/spec/suffix_drafter.cpp, the Qwen4 engine's prompt lookup): any model's guesses, the
+    // tokens that followed the longest earlier occurrence of the context's end - --suffix N: matches of N tokens or
+    // more (0: off), --suffix-k K: at most K guesses a round (K + 1 tokens: a pass the CPU lane still takes).  On by
+    // default without --mtp; with it, the MTP guesses.
+    int suffix_min = 3, suffix_k = 3;
     float mtp_min_p = 0.6f;
     bool mtp_next_post = true, mtp_h_post = true;
     bool serve = false, profile = false, vision = false;
@@ -4347,6 +4354,8 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") mtp = next();
         else if (a == "--arch-untested") any_arch = true;
         else if (a == "--mtp-k") mtp_k = std::max(1, std::min(16, std::atoi(next().c_str())));
+        else if (a == "--suffix") suffix_min = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--suffix-k") suffix_k = std::max(1, std::min(8, std::atoi(next().c_str())));
         else if (a == "--mtp-min-p") mtp_min_p = (float) std::atof(next().c_str());
         else if (a == "--mtp-h") { const std::string v = next(); if (v != "pre" && v != "post") die("--mtp-h pre|post"); mtp_h_post = v == "post"; }
         else if (a == "--mtp-next") { const std::string v = next(); if (v != "pre" && v != "post") die("--mtp-next pre|post"); mtp_next_post = v == "post"; }
@@ -4355,7 +4364,7 @@ int main(int argc, char** argv) {
                       "                [--cache-gb G] [--max-context N] [--chunk 256] [--eos a,b] [--profile]\n"
                       "                [--prompt-chunk N (a prompt's passes without pictures; -1 the largest that fits, 0 chunk's)]\n"
                       "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2] [--arch-untested]\n"
-                      "                [--mtp ASSISTANT.gguf [--mtp-k 2] [--mtp-min-p 0.6]]\n"
+                      "                [--mtp ASSISTANT.gguf [--mtp-k 2] [--mtp-min-p 0.6]] [--suffix 3 (0: off)] [--suffix-k 3]\n"
                       "                [--attn-blocks 1 (the attention through the shared GQA block, src/blocks)]\n"
                       "                [--vision (--serve takes pictures: GENI requests, embeddings from mantissa-vision)]");
             return 0;
@@ -4369,14 +4378,17 @@ int main(int argc, char** argv) {
     e.pchunk = prompt_chunk;
     e.cpu_threads = cpu_threads;
     // (a verify pass of the drafter's k guesses: k + 1 tokens, on the CPU lane as a token's pass is)
-    e.cpu_max_t = mtp.empty() ? cpu_max_t : std::max(cpu_max_t, mtp_k + 1);
+    if (!mtp.empty()) suffix_min = 0;
+    if (suffix_min == 0) suffix_k = 0;
+    e.cpu_max_t = std::max(cpu_max_t, (mtp.empty() ? 0 : mtp_k) + 1);
+    e.cpu_max_t = std::max(e.cpu_max_t, suffix_k + 1);
     e.admit_per_layer = admit_n;
     e.overlap = overlap;
     e.attn_blocks = attn_blocks;
     e.prefetch = prefetch_n;
     e.lfu = policy == "lfu";
     e.lfu_decay = lfu_decay;
-    e.logit_rows = dump.empty() ? (mtp.empty() ? 1 : mtp_k + 1) : chunk;
+    e.logit_rows = dump.empty() ? (mtp.empty() ? suffix_k + 1 : mtp_k + 1) : chunk;
     e.m_next_post = mtp_next_post;
     e.m_h_post = mtp_h_post;
     e.m_min_p = mtp_min_p;
@@ -4465,6 +4477,41 @@ int main(int argc, char** argv) {
             }
             drafts_pol.print(stdout);
             e.mtp_prof_print(stdout);
+        } else if (suffix_k > 0 && !all_logits && gen > 0) {
+            // the suffix drafter's guesses, greedy: checked as the MTP's are, in one pass with the token before them
+            strata::spec::SuffixDrafter sfx(suffix_min, 64, (size_t) max_ctx + 4096);
+            sfx.append(toks.data(), toks.size());
+            int t = e.argmax(), pos = (int) toks.size();
+            out.push_back(t);
+            std::vector<int32_t> g((size_t) suffix_k);
+            while ((int) out.size() < gen && !is_eos(t)) {
+                sfx.append(t);
+                const int kmax = std::min({suffix_k, gen - (int) out.size(), max_ctx - pos - 1});
+                const int kk = kmax >= 1 ? sfx.propose(kmax, g.data()) : 0;
+                if (kk == 0) {
+                    if (max_ctx - pos - 1 < 0) break;
+                    e.forward(&t, 1, pos, true);
+                    t = e.argmax();
+                    out.push_back(t);
+                    pos += 1;
+                    continue;
+                }
+                std::vector<int> v(g.begin(), g.begin() + kk);
+                v.insert(v.begin(), t);
+                e.forward(v.data(), kk + 1, pos, true, true);
+                ++e.s_rounds;
+                e.s_drafted += kk;
+                int j = 0;
+                for (;; ++j) {
+                    const int s2 = e.argmax_row(j);
+                    out.push_back(s2);
+                    if (j < kk && s2 == v[j + 1]) ++e.s_accepted;
+                    if (is_eos(s2) || (int) out.size() >= gen || j == kk || s2 != v[j + 1]) break;
+                    sfx.append(s2);
+                }
+                t = out.back();
+                pos += j + 1;
+            }
         } else {
             for (int n = 0; n < gen; ++n) {
                 const int t = e.argmax();
@@ -4492,6 +4539,9 @@ int main(int argc, char** argv) {
         if (!e.kv_ptr.empty())
             std::printf("KV cache's lent slots: %d, %ld given back, %ld lent again\n", (int) e.kv_ptr.size(), e.kv_back,
                         e.kv_again);
+        if (e.s_rounds)
+            std::printf("suffix: %ld passes with guesses, %ld guesses, %ld kept (%.1f%%)\n", e.s_rounds, e.s_drafted,
+                        e.s_accepted, 100.0 * e.s_accepted / std::max(1L, e.s_drafted));
         if (e.mg)
             std::printf("mtp: %ld passes, %ld guesses, %ld kept (%.1f%%), %.2f tokens a pass; drafting %.2f s\n",
                         e.m_rounds, e.m_drafted, e.m_accepted, 100.0 * e.m_accepted / std::max(1L, e.m_drafted),
@@ -4535,12 +4585,15 @@ int main(int argc, char** argv) {
     std::string mname = e.c.gemma ? "Gemma-4" : e.spec.name.empty() ? e.spec.arch : e.spec.name;
     for (char& ch : mname) if (ch == ' ') ch = '-';
     std::printf("INFO engine=gemma4 engine_kind=gemma4 model=%s ctx=%d experts_cached=%d cpu_lane=%d mtp=%d "
-                "mtp_min_p=%.2f tune=cpu_lane,mtp_min_p",
-                mname.c_str(), max_ctx, e.n_slots, e.pool ? e.pool->size() : 0, mtp.empty() ? 0 : 1, e.m_min_p);
+                "mtp_min_p=%.2f lookup=%d tune=cpu_lane,mtp_min_p",
+                mname.c_str(), max_ctx, e.n_slots, e.pool ? e.pool->size() : 0, mtp.empty() ? 0 : 1, e.m_min_p,
+                suffix_k > 0 ? suffix_min : 0);
     if (vision) std::printf(" vision=on vision_lend=%llu", (unsigned long long) e.vision_lend_bytes(vis_need));
     std::printf("\n");
     std::printf("READY %d stop\n", max_ctx);
     std::fflush(stdout);
+    strata::spec::SuffixDrafter sfx(std::max(1, suffix_min), 64, (size_t) max_ctx + 4096);
+    std::vector<int32_t> sfx_buf((size_t) std::max(1, suffix_k));
     std::mutex qm;
     std::condition_variable qcv;
     std::deque<std::string> lines;
@@ -4606,6 +4659,7 @@ int main(int argc, char** argv) {
         long think_budget = 0, think_end = -1;
         int req_lane = -1;
         float req_min_p = -1.0f;
+        int req_suffix = -1;   // suffix=0: no suffix drafter's guesses for this request
         for (size_t i = 0; i + 1 < rest.size(); ++i) {
             const size_t eq = rest[i].find('=');
             if (eq == std::string::npos) continue;
@@ -4624,6 +4678,8 @@ int main(int argc, char** argv) {
             // tools/calibrate.py's per-request settings (the server's strata_tune): this request only
             else if (k == "cpu_lane") req_lane = std::atoi(v.c_str());
             else if (k == "mtp_min_p") req_min_p = std::strtof(v.c_str(), nullptr);
+            else if (k == "suffix") req_suffix = std::atoi(v.c_str());
+            else if (k == "spec" && std::atoi(v.c_str()) <= 1) req_suffix = 0;   // (the Qwen4 engine's "no drafting")
         }
         e.lane_on = req_lane != 0;
         // (greedy with no penalties: only each row's best token comes back from the GPU)
@@ -4748,6 +4804,14 @@ int main(int argc, char** argv) {
         }
         int n_out = 0;
         const char* reason = "length";
+        // the suffix drafter's history: the context (the prompt here), then each token the context takes
+        const bool sfx_on = suffix_k > 0 && req_suffix != 0;
+        if (sfx_on) {
+            sfx.reset();
+            sfx.append(ctx_ids.data(), ctx_ids.size());
+        }
+        bool sfx_round = false;   // (the drafts the last pass checked are the suffix drafter's)
+        const long sacc0 = e.s_accepted, sdr0 = e.s_drafted;
         std::vector<int> recent(ids.end() - std::min<size_t>(ids.size(), (size_t) std::max(pen_n, 0)), ids.end());
         std::vector<float> lg(e.c.n_vocab);
         // with the drafter: the last pass checked `drafts` after the token before them; row is the logits' row the
@@ -4836,7 +4900,7 @@ int main(int argc, char** argv) {
                 if (j < (int) drafts.size() && t == drafts[j]) {   // (the guess the last pass ran: its KV is there)
                     ctx_ids.push_back(t);
                     row = ++j;
-                    ++e.m_accepted;
+                    ++(sfx_round ? e.s_accepted : e.m_accepted);
                     continue;
                 }
                 const double rn = now_s();
@@ -4846,7 +4910,24 @@ int main(int argc, char** argv) {
                 pk = k == kp ? kp : -1;   // (a round cut short by the budget is not measured)
                 pr0 = rn;
                 pn0 = n_out;
-                if (k >= 1) {
+                // the suffix drafter (no MTP): the context's tokens it has not seen, then t, and its guesses after t
+                int ks = 0;
+                if (sfx_on) {
+                    for (size_t q = sfx.size(); q < ctx_ids.size(); ++q) sfx.append((int32_t) ctx_ids[q]);
+                    sfx.append((int32_t) t);   // (t joins ctx_ids below: the two stay one apart until then)
+                    const int kmax = std::min({suffix_k, max_new - n_out - 2, max_ctx - (int) ctx_ids.size() - 1});
+                    if (kmax >= 1) ks = sfx.propose(kmax, sfx_buf.data());
+                }
+                sfx_round = ks > 0;
+                if (ks > 0) {
+                    drafts.assign(sfx_buf.begin(), sfx_buf.begin() + ks);
+                    std::vector<int> v = drafts;
+                    v.insert(v.begin(), t);
+                    e.forward(v.data(), (int) v.size(), (int) ctx_ids.size(), true, true);
+                    ++e.s_rounds;
+                    e.s_drafted += ks;
+                    row = j = 0;
+                } else if (k >= 1) {
                     e.keep_hidden(row);
                     drafts = e.mtp_draft(t, (int) ctx_ids.size(), k);
                     std::vector<int> v = drafts;
@@ -4863,6 +4944,8 @@ int main(int argc, char** argv) {
             }
         }
         const double t2 = now_s();
+        if (sfx_on && e.s_drafted > sdr0)
+            std::fprintf(stderr, "gemma4: suffix %ld of %ld guesses kept\n", e.s_accepted - sacc0, e.s_drafted - sdr0);
         if (e.mg) {
             std::fprintf(stderr, "gemma4: mtp %ld of %ld guesses kept; ", e.m_accepted - acc0, e.m_drafted - dr0);
             drafts_pol.print(stderr);
