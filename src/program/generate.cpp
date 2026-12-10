@@ -4348,6 +4348,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa serve: %s\n", err.c_str());
             return 1;
         }
+        // every expert in VRAM (a card that holds the model): the windows plan on the device and never ring the host
+        // (the verifier reads the table before each window; one GPU, the whole model only)
+        if (!host_res.empty()) ver.set_residency(host_res.data());
         if (s_df) {   // the windows and the prompt chunks write the block drafter's taps
             ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets);
             sp.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), strata::core::Dflash2Drafter::kTapRows,
@@ -6265,9 +6268,10 @@ int main(int argc, char** argv) {
                 for (int st = 0; st < n_stages; ++st) {
                     const strata::core::Verifier& v = stage_ver(st);
                     const double w = v.windows > 0 ? (double) v.windows : 1.0;
-                    std::fprintf(stderr, "mantissa serve: stage %d: %lld windows; per window: wait for the GPU %.3f ms, "
-                                         "pool + plan %.3f ms, host staging %.3f ms, commit %.3f ms\n", st,
-                                 (long long) v.windows, v.ms_wait / w, v.ms_pool / w, v.ms_host / w, v.ms_commit / w);
+                    std::fprintf(stderr, "mantissa serve: stage %d: %lld windows (%lld all-resident); per window: wait for "
+                                         "the GPU %.3f ms, pool + plan %.3f ms, host staging %.3f ms, commit %.3f ms\n", st,
+                                 (long long) v.windows, (long long) v.windows_ar, v.ms_wait / w, v.ms_pool / w,
+                                 v.ms_host / w, v.ms_commit / w);
                 }
             if (g.n_qsa_layers() > 0 && ss.qsa_states[0].kv_mode == 1) {
                 // KV streaming, cumulative over the process: blocks the selections named vs blocks read from RAM
@@ -6730,6 +6734,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
         }
+        if (!host_res.empty()) ver.set_residency(host_res.data());   // (the all-resident window, as the server's)
         const bool use_mtp = !o.mtp.empty();
         const bool use_df = dflash2.on();
         // --draft-switch: both drafters follow every committed token; df_now: DFlash 2 drafted this round's window
@@ -7194,10 +7199,10 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < accepted_hist.size(); ++i) std::printf(" %zu:%lld", i, (long long) accepted_hist[i]);
         std::printf("\n");
         if (rounds > 0)
-            std::printf("%-24s wait for rings %.3f  pool %.3f  host %.3f  commit %.3f ms/round; CPU experts %.2f "
-                        "distinct / %.2f routed per layer\n",
+            std::printf("%-24s wait for rings %.3f  pool %.3f  host %.3f  commit %.3f ms/round; %lld of %lld windows "
+                        "all-resident; CPU experts %.2f distinct / %.2f routed per layer\n",
                         "verify window", ver.ms_wait / rounds, ver.ms_pool / rounds, ver.ms_host / rounds,
-                        ver.ms_commit / rounds,
+                        ver.ms_commit / rounds, (long long) ver.windows_ar, (long long) ver.windows,
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
         if (rounds > 0) {   // MANTISSA_VERIFY_PROFILE=1: the window's GPU stages, as the server's decode timing gives them

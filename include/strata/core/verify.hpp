@@ -156,6 +156,15 @@ public:
     /// drops the captured windows, which are captured again at their next use (a request's own pcie_frac).
     /// MANTISSA_PCIE_GROUP_ALWAYS=1 keeps the path in every window, as before.
     void set_no_pcie(bool on);
+    /// The host's residency table (n_layers x n_expert: a VRAM slot, or < 0), which the engine keeps current.  A window
+    /// that starts with every expert in it resident runs the all-resident graph: the plan built on the device, no
+    /// doorbell, no host work between the layers (Strata's and Basalt's zero-doorbell window).  The same experts on
+    /// the GPU as the doorbell window, so the same tokens.  A table with a hole (a smaller card, slots lent to the
+    /// prompt or the picture encoder, a swap in flight) keeps the doorbell window.  One GPU, the whole model only
+    /// (a layer split keeps the doorbell window).  MANTISSA_VERIFY_ALL_RESIDENT=0: never.  Null (the default): never.
+    void set_residency(const int32_t* host_res) { host_res_ = host_res; }
+    /// Windows run by the all-resident graph so far (the rest of `windows` rang the host).
+    int64_t windows_ar = 0;
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     int64_t windows = 0;
@@ -164,7 +173,8 @@ public:
     std::string profile_report();
 
 private:
-    bool capture(int T, std::string& err);
+    bool capture(int T, bool ar, std::string& err);
+    bool all_resident_now();   ///< set_residency's table has every expert of the window's layers in VRAM
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
         s.greedy = true;
@@ -190,7 +200,7 @@ private:
     void* next_user_ = nullptr;
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     bool capture_commit(std::string& err);
-    bool record_window(int T, cudaStream_t cs, std::string& err);
+    bool record_window(int T, cudaStream_t cs, bool ar, std::string& err);
     static constexpr int kProfPer = 32;              // stamps per layer
     bool prof_on_ = false;
     unsigned long long* prof_ = nullptr;              // device: n_layers * kProfPer + 4 stamps
@@ -211,6 +221,11 @@ private:
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
     cudaGraphExec_t exec_[9] = {};
+    cudaGraphExec_t exec_ar_[9] = {};    ///< the all-resident windows (set_residency)
+    const int32_t* host_res_ = nullptr;  ///< set_residency
+    bool ar_said_ = false;               ///< the first all-resident window's line is printed
+    bool ar_broken_ = false;             ///< a window found the device table behind the host's: doorbell from then on
+    uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   ///< resident_plan's flag (mapped)
     cudaGraphExec_t commit_exec_ = nullptr;
     cudaEvent_t commit_ev_ = nullptr;   ///< recorded after a deferred commit
     /// The copy kernel's PCIe share on a stream of its own, beside the layer's VRAM groups (MANTISSA_PCIE_SIDE=0: after

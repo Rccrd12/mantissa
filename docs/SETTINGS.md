@@ -277,6 +277,19 @@ at once: on the laptop (JSON, IQ3_XXS) 38.9 -> 36.3 ms a window; more blocks tak
 (`MANTISSA_PCIE_SIDE=0`: the copy after the VRAM experts, as before); the same bits. Elsewhere it stays off (without the tensor cores, at
 0.55: JSON +4.8%, conversation -6%); `MANTISSA_PCIE_FRAC_NATIVE=x` sets the default share.
 
+**A card that holds every expert: the window without the host.** In a decode window each of the 40 layers stops at
+its router, hands the routed experts to the host, and waits for the host's plan of where each one runs (VRAM, PCIe or
+the CPU), even on a card where all of them are in VRAM and the CPU has nothing to compute. When the residency table
+has every expert in VRAM as a window starts, the window now runs a graph of its own, as Strata's and Basalt's
+zero-doorbell window (MIT): each layer's plan is built on the GPU from the device's copy of the table, the VRAM
+experts write their rows straight into the combine's input, and nothing waits for the host between the embedding and
+the head. The same experts run on the GPU as in the window that asks the host, so the tokens are the same. The table
+is read before every window, so a card that lends slots to a long prompt or to the picture encoder, or swaps an expert
+in, takes the window of before until the table is whole again; a layer split keeps it always. The engine prints
+`every expert in VRAM: the windows run without the host between layers` the first time, and the decode timing line
+counts the windows that did. `MANTISSA_VERIFY_ALL_RESIDENT=0` turns it off (an A/B arm). The plan built on the GPU
+(this window's, and `MANTISSA_VERIFY_DEVICE_PLAN=1`'s) takes a thread an entry instead of one thread for the layer.
+
 **The CPU's i-quant rows on AVX-VNNI.** On a CPU with AVX-VNNI (Intel Core 12th gen and Core Ultra, AMD Zen 5) the
 IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S and IQ4_XS expert rows add each token's products with one `vpdpwssd`, as the K-quant
 rows already did; the same bits. An IQ3_XXS expert routed by one token of the window (on JSON most of the CPU's) takes
