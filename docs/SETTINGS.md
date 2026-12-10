@@ -316,6 +316,32 @@ prompt:
 | `MANTISSA_G4_BIG_PREFETCH` | on | in a pass bigger than `--chunk`, the next layer's experts are copied while this layer's run (6,900 tokens: 946 tok/s, 922 without). `0`: off |
 | `MANTISSA_G4_CHECK` | off | a debugging aid, slow: every product and attention of a pass of 16 tokens or more is done again the old way and compared; the ones that differ by more than `MANTISSA_G4_CHECK_TOL` (0.02) of their largest value, or hold a NaN, are printed |
 
+Its switches for generating, all on by default unless the table says otherwise; each turns a part off to compare:
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `MANTISSA_G4_DEV_ROUTE` | on | a decode pass picks its experts on the GPU, runs the cached ones in one launch and hands the others to the CPU lane through mapped memory, with no stop on the host. `0`: the host picks them, as before |
+| `MANTISSA_G4_GRAPH` | on | each decode pass is a CUDA graph. `0`: its kernels launched one by one |
+| `MANTISSA_G4_ADMIT_MAX` | 16 | the CPU's most used experts copied into the cache after a pass, ranked over all layers. `0`: the cache stops learning, so a greedy run is repeatable |
+| `MANTISSA_G4_ADMIT_GAIN` | 1.5 | an expert replaces a cached one only when it has been used this many times as much |
+| `MANTISSA_G4_ADMIT_LAYER` | 2 | at most this many admissions a layer after a pass |
+| `MANTISSA_G4_ADMIT_FLOOR` | off | each layer keeps at least this share of an equal split of the slots |
+| `MANTISSA_G4_SLOT_CLASSES` | on | the cache's slots come in the sizes of the layers' experts, so one layer's bigger experts do not size every slot. `0`: one size |
+| `MANTISSA_G4_KV_LEND` | on | the KV cache's positions a conversation has not reached hold expert slots until it reaches them: at 32K of context and a few thousand tokens, about 150 more slots on a 26B-A4B. `0`: off |
+| `MANTISSA_G4_VRAM_MARGIN_MB` | 700 | the VRAM the cache leaves free |
+| `MANTISSA_G4_PIN` | on | on Windows, the lane's threads tied to the fastest cores. `0`: where the OS puts them |
+| `MANTISSA_G4_POOL_SPIN_US` | 50 | how long an idle lane thread spins for the next batch before it sleeps |
+| `MANTISSA_G4_UMWAIT_US` | off | on a CPU with WAITPKG, the lane's threads wait this many microseconds in umwait's light sleep instead of the spin |
+| `MANTISSA_G4_CPU_PREFETCH` | 2048 | how far ahead the lane asks for an expert's rows, in bytes. `0`: off |
+| `MANTISSA_G4_LANE_FUSE` | on | gate, up, GELU and the quantizing in one phase of the lane |
+| `MANTISSA_G4_MLP_AFTER` | on | the dense MLP runs while the CPU lane computes the layer's experts |
+| `MANTISSA_G4_FUSE_NORMS`, `MANTISSA_G4_FUSE_QKV` | on | the norms around the feed-forward, and the q/k/v norms with rope and the KV store, each in fewer launches |
+| `MANTISSA_G4_ATTN_DEC`, `MANTISSA_G4_ATTN_SPLIT` | on | the decode attention kernel, its keys split over blocks |
+| `MANTISSA_G4_LITE_LOGITS` | on | greedy picks its token on the GPU and sampling gets its 64 best logits from it, instead of every logit on the host |
+| `MANTISSA_G4_PCIE_SHARE` | off | the share of a layer's missing experts the GPU reads over PCIe while the CPU computes the rest; slower on the laptops measured |
+| `MANTISSA_G4_LANE_BENCH`, `MANTISSA_G4_VRAM_INFO`, `MANTISSA_G4_TOPK_CHECK` | off | diagnostics: the CPU lane's speed at load, where VRAM goes, the GPU's 64 best logits against the host's |
+| `MANTISSA_G4_LANE_SKIP` | off | a timing test only, with wrong text: the CPU lane returns zeros |
+
 The new kernels change the last bits of a prompt's sums, so a prompt's answer can change; that is the noise floor of
 these models, not a loss: changing only the router's order of summation (1e-7 at layer 0) moves a 26B-A4B's logits over 512
 tokens by a mean KL of 0.17, the new path by 0.20, and against llama.cpp the new path's KL is 0.16, the old one's 0.16.
