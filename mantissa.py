@@ -2675,7 +2675,7 @@ def window_choices(a, prev: dict, pc: dict, of) -> str | None:
         "intro": ["All set to what fits this PC best. Change what you like, then Install."],
         "models": models, "model": first, "path": str(folder),
         "measure_label": "Measure the speed at the end",
-        "measure_about": "10-40 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
+        "measure_about": "1-2 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
                          f"it uses {'DFlash 2' if drafter.startswith('the DFlash') else 'the MTP drafter'}.",
         "tune_label": setup_web.TUNE_LABEL, "tune_about": setup_web.TUNE_ABOUT,
         # (another model, typed on the card: tools/model_add.py - the contexts of a MoE model, and the engines here)
@@ -5324,7 +5324,7 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
                                  ngram, resident, kv, tier, dflash2, langfix)  # 8
     if "mtp_calibration" not in (read_json(cfg_path).get("installer") or {}) or a.calibrate:
         dflash2 = "--dflash2" in (read_json(cfg_path).get("args") or [])[:-1]   # (the drafter the config drafts with)
-        how = drafting_choice(a, "the DFlash 2 drafter" if dflash2 else "the MTP drafter", "10-40")
+        how = drafting_choice(a, "the DFlash 2 drafter" if dflash2 else "the MTP drafter", "1-2")
         if how != "measure":
             keep_drafting(cfg_path, how == "on")
         else:
