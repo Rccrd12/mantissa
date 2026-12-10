@@ -2596,6 +2596,7 @@ struct Engine {
                 q.q.resize((size_t) ffe);
                 q.d.resize(ffe / 32);
                 q.sum.resize(ffe / 32);
+                q.qsum.resize(ffe / 32);
             }
             const int ch = ffe / RC;
             pool->run(ng * ch, [&](int it) {

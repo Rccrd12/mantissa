@@ -64,7 +64,13 @@ void quantize_blocks(const float* x, int b0, int b1, Q8& o) {
             s += v[i];
         }
         const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
-        for (int i = 0; i < 32; ++i) o.q[(size_t) b * 32 + i] = (int8_t) std::lrintf(v[i] * id);
+        int qs = 0;
+        for (int i = 0; i < 32; ++i) {
+            const int q = (int) std::lrintf(v[i] * id);
+            o.q[(size_t) b * 32 + i] = (int8_t) q;
+            qs += q;
+        }
+        o.qsum[b] = qs;
         o.d[b] = d;
         o.sum[b] = s;
     }
@@ -76,6 +82,7 @@ void quantize(const float* x, int n, Q8& o) {
     o.q.resize((size_t) n);
     o.d.resize(nb);
     o.sum.resize(nb);
+    o.qsum.resize(nb);
     quantize_blocks(x, 0, nb, o);
     // the K types' view: one scale a 256 (llama.cpp's Q8_K), and each 32's sum of the int8 values
     const int nk = n / 256;
@@ -298,9 +305,7 @@ static float row32(const uint8_t* row, const Q8& x) {
             // the codes' offset: Q4_0 -8, Q5_0 -16 (times the quantized block's sum, as the integer part sees it); Q4_1 /
             // Q5_1 + m times the block's sum
             if (TYPE == 2 || TYPE == 6) {
-                int qs = 0;
-                for (int i = 0; i < 32; ++i) qs += x.q[(size_t) b * 32 + i];
-                off -= (TYPE == 2 ? 8.0f : 16.0f) * d * d8 * (float) qs;
+                off -= (TYPE == 2 ? 8.0f : 16.0f) * d * d8 * (float) x.qsum[b];
             } else {
                 off += h2f(p + 2) * x.sum[b];
             }
@@ -454,9 +459,7 @@ static void row32m(const uint8_t* row, const Q8* const* xs, float* o) {
             const float d8 = x.d[b];
             const __m256i dot = TYPE == 8 ? dot_u8s8(c, _mm256_sign_epi8(q8, w)) : dot_u8s8(c, q8);
             if (TYPE == 2 || TYPE == 6) {
-                int qs = 0;
-                for (int i = 0; i < 32; ++i) qs += x.q[(size_t) b * 32 + i];
-                off[t] -= (TYPE == 2 ? 8.0f : 16.0f) * d * d8 * (float) qs;
+                off[t] -= (TYPE == 2 ? 8.0f : 16.0f) * d * d8 * (float) x.qsum[b];
             } else if (TYPE == 3 || TYPE == 7) {
                 off[t] += m * x.sum[b];
             }
@@ -512,6 +515,50 @@ static void row_q4km(const uint8_t* row, const Q8* const* xs, float* o) {
     }
     for (int t = 0; t < NX; ++t) o[t] = hsum(acc[t]) - hsum(accm[t]);
 }
+// IQ4_NL and IQ4_XS for several activations: row_iq4nl's and row_iq4xs's operations for each, the codebook's values
+// looked up once a block
+template <int NX>
+static void row_iq4nlm(const uint8_t* row, const Q8* const* xs, float* o) {
+    const int nb = xs[0]->n / 32;
+    __m256 acc[NX];
+    for (int t = 0; t < NX; ++t) acc[t] = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = row + (size_t) b * 18;
+        const __m256i w = iq4_vals(p + 2), aw = _mm256_sign_epi8(w, w);
+        const float d = h2f(p);
+        for (int t = 0; t < NX; ++t) {
+            const Q8& x = *xs[t];
+            const __m256i q8 = _mm256_loadu_si256((const __m256i*) (x.q.data() + (size_t) b * 32));
+            const __m256i dot = dot_u8s8(aw, _mm256_sign_epi8(q8, w));
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * x.d[b]), _mm256_cvtepi32_ps(dot), acc[t]);
+        }
+    }
+    for (int t = 0; t < NX; ++t) o[t] = hsum(acc[t]);
+}
+template <int NX>
+static void row_iq4xsm(const uint8_t* row, const Q8* const* xs, float* o) {
+    const int nsb = xs[0]->n / 256;
+    __m256 acc[NX];
+    for (int t = 0; t < NX; ++t) acc[t] = _mm256_setzero_ps();
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = row + (size_t) sb * 136;
+        const float d = h2f(p);
+        uint16_t sh;
+        std::memcpy(&sh, p + 2, 2);
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ls = ((p[4 + ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((sh >> (2 * ib)) & 3) << 4);
+            const int b = sb * 8 + ib;
+            const __m256i w = iq4_vals(p + 8 + 16 * ib), aw = _mm256_sign_epi8(w, w);
+            for (int t = 0; t < NX; ++t) {
+                const Q8& x = *xs[t];
+                const __m256i q8 = _mm256_loadu_si256((const __m256i*) (x.q.data() + (size_t) b * 32));
+                const __m256i dot = dot_u8s8(aw, _mm256_sign_epi8(q8, w));
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * (float) (ls - 32) * x.d[b]), _mm256_cvtepi32_ps(dot), acc[t]);
+            }
+        }
+    }
+    for (int t = 0; t < NX; ++t) o[t] = hsum(acc[t]);
+}
 template <int NX>
 static bool rows_m(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8* const* xs, float* const* outs) {
     void (*f)(const uint8_t*, const Q8* const*, float*) = nullptr;
@@ -522,6 +569,8 @@ static bool rows_m(int type, const uint8_t* W, size_t row_bytes, int r0, int r1,
     case 7: f = row32m<7, NX>; break;
     case 8: f = row32m<8, NX>; break;
     case 12: f = row_q4km<NX>; break;
+    case 20: f = row_iq4nlm<NX>; break;
+    case 23: f = row_iq4xsm<NX>; break;
     default: return false;
     }
     float o[NX];

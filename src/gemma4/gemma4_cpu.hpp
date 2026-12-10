@@ -25,6 +25,7 @@ bool available();
 struct Q8 {
     std::vector<int8_t> q;
     std::vector<float> d, sum;
+    std::vector<int> qsum;      // each 32-block's sum of q (Q4_0 / Q5_0's offset: once, not once a row)
     std::vector<int8_t> qk;     // (n a multiple of 256) the same with a scale a 256: dk[b], and each 32's int sum
     std::vector<float> dk;
     std::vector<int> bsum;

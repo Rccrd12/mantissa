@@ -71,6 +71,27 @@ int main() {
             for (int r = 5; r < 16; ++r) same &= c[r - 5] == a[r];
             ++checks;
             if (!same) { ++fails; std::printf("FAIL %-20s n %4d: rows 5..15 alone differ from the whole\n", t.name, n); }
+            // rows_multi, 1 to 5 activations against the same rows (the lane's call): each the bits rows() gives it
+            for (int nx = 1; nx <= 5; ++nx) {
+                std::vector<std::vector<float>> xv(nx, std::vector<float>(n));
+                std::vector<g4cpu::Q8> qv(nx);
+                std::vector<std::vector<float>> ov(nx, std::vector<float>(rowsn)), rv(nx, std::vector<float>(rowsn));
+                std::vector<const g4cpu::Q8*> xp(nx);
+                std::vector<float*> op(nx);
+                for (int k = 0; k < nx; ++k) {
+                    for (auto& v : xv[k]) v = nd(rng) + 0.3f;
+                    g4cpu::quantize(xv[k].data(), n, qv[k]);
+                    xp[k] = &qv[k];
+                    op[k] = ov[k].data();
+                    g4cpu::rows(t.type, W.data(), rb, 0, rowsn, qv[k], rv[k].data());
+                }
+                g4cpu::rows_multi(t.type, W.data(), rb, 0, rowsn, xp.data(), nx, op.data());
+                bool eq = true;
+                for (int k = 0; k < nx; ++k)
+                    for (int r = 0; r < rowsn; ++r) eq &= std::memcmp(&ov[k][r], &rv[k][r], 4) == 0;
+                ++checks;
+                if (!eq) { ++fails; std::printf("FAIL %-20s n %4d: rows_multi of %d differs from rows\n", t.name, n, nx); }
+            }
         }
     }
     // the pool: batches of 1..40 items, each item counted once (4 threads and 16: a worker late from one batch must
