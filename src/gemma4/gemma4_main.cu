@@ -916,7 +916,7 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
         }
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
+    if (threadIdx.x == 0 && pcie_frac > 0.0f && pcie_max > 0) {
         // the PCIe share: the experts off the card with the most tokens first (ties: the lower index)
         int offl[kRouteMaxE], noff = 0;
         for (int e = 0; e < NE; ++e)
@@ -929,29 +929,57 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
             const int tmp = offl[a]; offl[a] = offl[best]; offl[best] = tmp;
             pc[offl[a]] = 1;
         }
-        int n = 0, g = 0;
-        for (int e = 0; e < NE; ++e) {
-            start[e] = n;
-            const int ne = tab[e] ? cnt[e] : (pc[e] ? coff[e] : 0);
-            if (ne) {
-                gptr[g] = tab[e] ? tab[e] : (unsigned long long) (hgu + (size_t) e * gub);
-                gdptr[g] = tab[e] ? tab[e] + dn_off : (unsigned long long) (hdn + (size_t) e * dnb);
-                gst[g] = n;
-                ++g;
-            }
-            n += ne;
+    }
+    __syncthreads();
+    // each expert's entries (start: their first, by an exclusive scan in expert order) and its group (gi: a scan of
+    // the experts that have any) - in parallel, one thread an expert (a serial loop on one thread took ~27 us a layer)
+    __shared__ unsigned long long tb[kRouteMaxE];
+    __shared__ int gi[kRouteMaxE];
+    for (int e = threadIdx.x; e < kRouteMaxE; e += blockDim.x) {
+        const unsigned long long te = e < NE ? tab[e] : 0ull;
+        tb[e] = te;
+        const int ne = e < NE ? (te ? cnt[e] : (pc[e] ? coff[e] : 0)) : 0;
+        start[e] = ne;
+        gi[e] = ne ? 1 : 0;
+    }
+    __syncthreads();
+    for (int d = 1; d < kRouteMaxE; d <<= 1) {   // (inclusive scans of both)
+        int vs = 0, vg = 0;
+        const int e = threadIdx.x;
+        if (e < kRouteMaxE && e >= d) { vs = start[e - d]; vg = gi[e - d]; }
+        __syncthreads();
+        if (e < kRouteMaxE && e >= d) { start[e] += vs; gi[e] += vg; }
+        __syncthreads();
+    }
+    for (int e = threadIdx.x; e < NE; e += blockDim.x) {
+        const int ne = tb[e] ? cnt[e] : (pc[e] ? coff[e] : 0);
+        const int st = start[e] - ne, g = gi[e] - 1;
+        if (ne) {
+            gptr[g] = tb[e] ? tb[e] : (unsigned long long) (hgu + (size_t) e * gub);
+            gdptr[g] = tb[e] ? tb[e] + dn_off : (unsigned long long) (hdn + (size_t) e * dnb);
+            gst[g] = st;
         }
-        gst[g] = n;
-        *ng = g;
-        for (int p = 0; p < T * K; ++p) {   // the entries, in pair order within a group
-            const int e = pid[p];
-            const bool gpu = tab[e] != 0 || pc[e];
-            pgpu[p] = gpu ? 1 : 0;
-            if (!gpu) continue;
-            const int at = start[e]++;
-            etok[at] = p / K;
-            edst[at] = p;
+        if (e == NE - 1) {
+            gst[gi[e]] = start[e];
+            *ng = gi[e];
         }
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < NE; e += blockDim.x) {   // (start back to each expert's first entry)
+        const int ne = tb[e] ? cnt[e] : (pc[e] ? coff[e] : 0);
+        start[e] -= ne;
+    }
+    __syncthreads();
+    for (int p = threadIdx.x; p < T * K; p += blockDim.x) {   // the entries, in pair order within a group
+        const int e = pid[p];
+        const bool gpu = tb[e] != 0 || pc[e];
+        pgpu[p] = gpu ? 1 : 0;
+        if (!gpu) continue;
+        int before = 0;   // (the pairs before p with the same expert)
+        for (int q = 0; q < p; ++q) before += pid[q] == e;
+        const int at = start[e] + before;
+        etok[at] = p / K;
+        edst[at] = p;
     }
     __syncthreads();
     for (int t = threadIdx.x; t < T; t += blockDim.x) {
@@ -983,6 +1011,8 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
 
 // Block t: token t's experts, sum_j w * out of its pairs on the GPU, plus the host's rows (their sum, already
 // weighted) once the bell says they are in - only for a token with a pair off the card.
+// (blockIdx.y: a slice of the row - the host's rows are read over PCIe, each read a round trip, so more blocks keep
+// more of them in flight; E a multiple of 4: 16 bytes a read)
 __global__ void __launch_bounds__(256) k_moe_mix(const int32_t* __restrict__ pgpu, const float* __restrict__ pw,
                                                  const float* __restrict__ eo,
                                                  const int32_t* __restrict__ toff, const float* m_moe, Bell* bell,
@@ -997,15 +1027,31 @@ __global__ void __launch_bounds__(256) k_moe_mix(const int32_t* __restrict__ pgp
         }
         __syncthreads();
     }
-    for (int i = threadIdx.x; i < E; i += blockDim.x) {
-        float acc = 0.0f;
+    const int n4 = E / 4, per = (n4 + gridDim.y - 1) / gridDim.y, i0 = blockIdx.y * per, i1 = min(n4, i0 + per);
+    for (int i = i0 + threadIdx.x; i < i1; i += blockDim.x) {
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int j = 0; j < K; ++j) {
             const int p = t * K + j;
-            if (pgpu[p]) acc += pw[p] * eo[(size_t) p * E + i];
+            if (pgpu[p]) {
+                const float4 v = ((const float4*) (eo + (size_t) p * E))[i];
+                const float w = pw[p];
+                acc.x += w * v.x; acc.y += w * v.y; acc.z += w * v.z; acc.w += w * v.w;
+            }
         }
-        if (off) acc += *(const volatile float*) (m_moe + (size_t) t * E + i);
-        moe[(size_t) t * E + i] = acc;
+        if (off) {
+            const float4 h = __ldcv((const float4*) (m_moe + (size_t) t * E) + i);
+            acc.x += h.x; acc.y += h.y; acc.z += h.z; acc.w += h.w;
+        }
+        ((float4*) (moe + (size_t) t * E))[i] = acc;
     }
+}
+
+// A small host-to-device copy done by a kernel reading mapped host memory: a decode pass's few inputs (its embedding,
+// its position, the cache's table) do not queue on the copy engine behind the cache's admissions (tens of MB a token,
+// which held each token's first copy ~4 ms on an RTX 5070 Laptop).
+__global__ void k_copy_mapped(uint32_t* __restrict__ dst, const uint32_t* src, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        dst[i] = __ldcv(src + i);
 }
 
 struct Engine {
@@ -1042,6 +1088,17 @@ struct Engine {
     float* d_wts;            //   and their weights
     void* q8;                // Q8_1 scratch
     float *h_logits = nullptr, *h_rl = nullptr, *h_embd = nullptr;   // pinned host
+    float* h_embd_d = nullptr;   // (h_embd is mapped: its device address)
+    // bytes (a multiple of 4) from mapped host memory to the device on s: by a kernel when small, else a copy
+    void h2d_small(void* dst, const void* host, const void* host_d, size_t bytes) {
+        if (bytes <= ((size_t) 256 << 10) && host_d) {
+            const size_t n = bytes / 4;
+            k_copy_mapped<<<(unsigned) std::min<size_t>((n + 255) / 256, 64), 256, 0, s>>>((uint32_t*) dst,
+                                                                                         (const uint32_t*) host_d, n);
+        } else {
+            CK(cudaMemcpyAsync(dst, host, bytes, cudaMemcpyHostToDevice, s));
+        }
+    }
     int* h_rows = nullptr;
     float* h_wts = nullptr;
 
@@ -1679,7 +1736,8 @@ struct Engine {
         // (the host's side of a pass: as many rows as the biggest prompt pass may take)
         const int hrows = std::max(chunk, pchunk < 0 ? kBigMax : pchunk);
         CK(cudaHostAlloc(&h_rl, (size_t) (hrows + 1) * c.n_expert * 4, 0));   // (+1: --prefetch's guess)
-        CK(cudaHostAlloc(&h_embd, (size_t) hrows * c.n_embd * 4, 0));
+        CK(cudaHostAlloc(&h_embd, (size_t) hrows * c.n_embd * 4, cudaHostAllocMapped));
+        CK(cudaHostGetDevicePointer((void**) &h_embd_d, h_embd, 0));
         CK(cudaHostAlloc(&h_rows, (size_t) hrows * c.n_used * 4, 0));
         CK(cudaHostAlloc(&h_wts, (size_t) hrows * c.n_used * 4, 0));
         vram_weights += act_bytes + (size_t) logit_rows * c.n_vocab * 4;
@@ -2511,7 +2569,7 @@ struct Engine {
     long dev_passes = 0;
     Bell *bell = nullptr, *bell_d = nullptr;
     uint32_t* d_seq = nullptr;
-    unsigned long long *d_tab = nullptr, *h_tab = nullptr, *d_gptr = nullptr, *d_gdptr = nullptr;
+    unsigned long long *d_tab = nullptr, *h_tab = nullptr, *h_tab_d = nullptr, *d_gptr = nullptr, *d_gdptr = nullptr;
     // the share of a layer's experts off the card that the GPU reads in place over PCIe while the CPU computes the
     // rest (MANTISSA_G4_PCIE_SHARE; MANTISSA_G4_PCIE_MAX, at most that many a layer).  Off by default: on the RTX 5070
     // Laptop a kernel's reads of mapped memory ran at ~8 GB/s, a third of a copy's, so 0.3 took decode from 30 to 19.5
@@ -2527,7 +2585,7 @@ struct Engine {
     int dev_cap = 0, log_T = 0;
     // the decode passes' CUDA graphs (forward), by tokens and logits; gmode while one is captured
     bool use_graph = true, gmode = false;
-    int *d_pos = nullptr, *h_pos = nullptr;
+    int *d_pos = nullptr, *h_pos = nullptr, *h_pos_d = nullptr;
     std::unordered_map<int, cudaGraphExec_t> gexec;
     // a decode pass's attention in up to kAttnSplits blocks a (head, token) (MANTISSA_G4_ATTN_SPLIT=0: one, as before)
     static constexpr int kAttnSplits = 32;
@@ -2605,7 +2663,8 @@ struct Engine {
         CK(cudaMemset(d_seq, 0, 4));
         CK(cudaMalloc(&d_tab, (size_t) NL * NE * 8));
         CK(cudaMemset(d_tab, 0, (size_t) NL * NE * 8));
-        CK(cudaHostAlloc(&h_tab, (size_t) NL * NE * 8, 0));
+        CK(cudaHostAlloc(&h_tab, (size_t) NL * NE * 8, cudaHostAllocMapped));
+        CK(cudaHostGetDevicePointer((void**) &h_tab_d, h_tab, 0));
         tab_now.assign((size_t) NL * NE, 0);
         tab_dev.assign((size_t) NL * NE, 0);
         std::vector<float> ds((size_t) NL * NE, 1.0f);
@@ -2633,7 +2692,8 @@ struct Engine {
         CK(cudaMalloc(&d_zq, k::native_q8_1_bytes(E, cpu_max_t)));
         if (const char* v = std::getenv("MANTISSA_G4_GRAPH")) use_graph = std::atoi(v) != 0;
         CK(cudaMalloc(&d_pos, 4));
-        CK(cudaHostAlloc(&h_pos, 4, 0));
+        CK(cudaHostAlloc(&h_pos, 4, cudaHostAllocMapped));
+        CK(cudaHostGetDevicePointer((void**) &h_pos_d, h_pos, 0));
         bell_thr = std::thread([this] { bell_serve(); });
         dev_ok = true;
         std::fprintf(stderr, "gemma4: a decode pass's experts picked on the GPU, the ones not cached computed by the CPU "
@@ -2771,7 +2831,7 @@ struct Engine {
         }
         if (tab_now != tab_dev) {
             std::memcpy(h_tab, tab_now.data(), tab_now.size() * 8);
-            CK(cudaMemcpyAsync(d_tab, h_tab, tab_now.size() * 8, cudaMemcpyHostToDevice, s));
+            h2d_small(d_tab, h_tab, h_tab_d, tab_now.size() * 8);
             tab_dev = tab_now;
         }
     }
@@ -2791,7 +2851,7 @@ struct Engine {
                                                     d_xscr, d_eo, s, std::numeric_limits<float>::infinity(), !c.silu,
                                                     d_gdptr))
             die("layer " + std::to_string(li) + ": no grouped kernel for its experts");
-        k_moe_mix<<<T, 256, 0, s>>>(d_pgpu, d_pw, d_eo, d_toff, h_moe_d, bell_d, d_seq, moe_out, K, E);
+        k_moe_mix<<<dim3(T, 4), 256, 0, s>>>(d_pgpu, d_pw, d_eo, d_toff, h_moe_d, bell_d, d_seq, moe_out, K, E);
     }
 
     void dump_vec(std::vector<float>& to, const float* dev, int n) {
@@ -2847,8 +2907,8 @@ struct Engine {
         const int rows = all_logits ? T : 1;
         std::vector<std::vector<std::pair<int, float>>> users(c.n_expert);   // an expert's tokens and their weights
         auto body = [&]() {
-        CK(cudaMemcpyAsync(h, h_embd, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
-        if (gmode) CK(cudaMemcpyAsync(d_pos, h_pos, 4, cudaMemcpyHostToDevice, s));
+        h2d_small(h, h_embd, T <= cpu_max_t ? h_embd_d : nullptr, (size_t) T * E * 4);
+        if (gmode) h2d_small(d_pos, h_pos, h_pos_d, 4);
         for (int li = 0; li < c.n_layers; ++li) {
             Layer& l = L[li];
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
@@ -3335,7 +3395,7 @@ struct Engine {
         if (!dequant_row((int) embd->type, g->tensor_data(*embd) + (size_t) tok * rb, E, h_embd)) die("token_embd: no dequantizer");
         const float sc = std::sqrt((float) E);
         for (int i = 0; i < E; ++i) h_embd[i] *= sc;
-        CK(cudaMemcpyAsync(dst, h_embd, (size_t) E * 4, cudaMemcpyHostToDevice, s));
+        h2d_small(dst, h_embd, h_embd_d, (size_t) E * 4);
     }
 
     // n greedy guesses after `tok`, the token at position `pos` (the target's KV cache holds positions up to pos - 1,
