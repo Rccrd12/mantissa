@@ -54,29 +54,39 @@ from BF16):
 
 ## Speed
 
-`tools/dflash2_bench.py` with the protocol of [bench/drafting-modes.md](drafting-modes.md), Drafting Auto, each arm
-against `off` in ABBA order:
+Every speed is measured warm, as the app runs: the server's warm-up answer first, and the VRAM starting from the
+experts the app learned (`<config>.experts-learned.bin`). `tools/ab_engine.py` starts the engine as the server does
+(`--serve`, the server's arguments and environment) and answers the warm-up before its five greedy prompts. One copy of
+the setup's config per arm, the arm's variable in its `"env"`, and before every run a fresh copy of the app's
+`experts-learned.bin` beside that config, so each run starts from the same learned state (the engine writes its own
+copy after the answers, never the app's):
 
 ```
-python tools\dflash2_bench.py --exe build\mantissa.exe --config <the setup's mantissa-qwen4-35b.json> ^
-    --mtp <pack>\mtp --dflash2 <models>\<the DFlash 2 folder> --arms auto ^
-    --prompts code,chat,math,bconv,bprose,bstruct --cycles 3 --ab MANTISSA_FAST_ROUTING=tail --out fast-tail
+python tools\ab_engine.py --config fast\off.json  --exe build\mantissa.exe --out fast\off1.json
+python tools\ab_engine.py --config fast\tail.json --exe build\mantissa.exe --out fast\tail1.json
+... off, tail, off, tail (then the same with mass.json)
+python tools\ab_engine.py --compare fast\off1.json fast\tail1.json fast\off2.json fast\tail2.json fast\off3.json fast\tail3.json
 ```
 
-and again with `--ab MANTISSA_FAST_ROUTING=mass` (and `tail/renorm=0` only if its KLD is clearly lower than `tail`'s).
-36 runs, about 25 minutes each. Each run's log has the `fast routing` line: how many experts a layer window left out
-next to the ones the CPU still served. The decode speed of `name-b` against `name` is the gain; greedy prompts
-writing other tokens is expected.
+The decode speed of each arm against `off` is the gain; the engine's log has `Fast routing left out` per answer: how
+many experts a layer window left out next to the ones the CPU still served. Greedy answers writing other tokens is
+expected. (`tools/dflash2_bench.py --ab MANTISSA_FAST_ROUTING=tail` measures the same thing cold, a new process per
+prompt with no warm-up: not the numbers to publish.)
+
+The KLD runs warm too: `MANTISSA_EXPERT_PROFILE_LEARNED` in the config copy's `"env"`, pointing at a copy of the app's
+`experts-learned.bin`, so the VRAM tier (and so which experts are missing and can be left out) starts as in the app.
 
 ## Lossless, in the same session
 
 Three measurements that decide the lossless work after Fast routing, on the same laptop and file:
 
-1. **Is a pinned staging ring worth building?** `--ab MANTISSA_PIN_LIMIT_GB=6`: CUDA registers 6 GB of the experts as
+Warm as above, each a config copy with the variable in its `"env"`:
+
+1. **Is a pinned staging ring worth building?** `MANTISSA_PIN_LIMIT_GB=6`: CUDA registers 6 GB of the experts as
    with Low memory, without giving any back. If decode is the same, the experts outside the registration lose nothing
    and the ring is not needed. Also on UD-IQ4_XS (16.2 GiB of experts, more than the 40% Windows lets CUDA register).
 2. **Where the misses are, and the VRAM tier across layers.** One run with `MANTISSA_LAYER_STATS=1` (each layer's
-   share of experts from VRAM, the CPU and PCIe), then `--ab MANTISSA_ADAPT_CROSS=1`: the adaptive tier moving slots
+   share of experts from VRAM, the CPU and PCIe), then `MANTISSA_ADAPT_CROSS=1` against off: the adaptive tier moving slots
    between layers.
 3. **The CPU's experts: compute or memory?** The `pool multi` line's GB/s against the RAM's read speed
    (`tools/hw_bandwidth.cu`). SETTINGS.md already gives 18-21 GB/s for IQ3_XXS's rows against 43-46 for UD-IQ4_XS's
