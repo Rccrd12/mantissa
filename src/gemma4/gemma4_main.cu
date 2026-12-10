@@ -1713,6 +1713,8 @@ struct Engine {
         big_plan(hrows);
         dev_init();
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_MLP_AFTER")) mlp_after = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_LANE_SKIP")) lane_skip = std::atoi(v) != 0;
         if (pool)
             if (const char* v = std::getenv("MANTISSA_G4_POOL_SPIN_US")) pool->set_spin_us(std::max(0, std::atoi(v)));
         if (const char* v = std::getenv("MANTISSA_G4_CPU_PREFETCH")) g4cpu::set_prefetch(std::atoi(v));
@@ -2476,6 +2478,10 @@ struct Engine {
     static constexpr int kAttnSplits = 32;
     float* attn_part = nullptr;
     bool attn_dec = true;   // k_attn_dec for a decode pass (MANTISSA_G4_ATTN_DEC=0: k_attn)
+    bool mlp_after = true;  // a dev pass's dense MLP after the CPU lane is rung
+    // MANTISSA_G4_LANE_SKIP=1, for timing only: the CPU lane's experts skipped (their sum zero, the text wrong) - what
+    // a token costs the GPU alone
+    bool lane_skip = false;
     // A copy into the cache costs the link and host memory's bandwidth that the CPU lane reads with: one admitted at
     // the decode's every miss (2 a layer, 60 a token) churns a cache that holds a seventh of the experts.  So an
     // expert comes in only when its use (--policy lfu's score) is dev_gain times the one it would push out (always into
@@ -2614,7 +2620,8 @@ struct Engine {
                 for (int p = 0; p < T * K; ++p)   // (-1: the GPU's)
                     if (m_pid[p] >= 0) jobs.push_back({m_pid[p], p / K, m_pw[p]});
                 const double t0 = now_s();
-                cpu_experts_run(li, jobs, T);
+                if (lane_skip) std::memset(h_moe, 0, (size_t) T * c.n_embd * 4);   // (a timing test: wrong text)
+                else cpu_experts_run(li, jobs, T);
                 done.store(ticket, std::memory_order_release);
                 bell_cpu_s += now_s() - t0;
                 busy = clk::now();
@@ -2714,7 +2721,7 @@ struct Engine {
         }
     }
     // A layer's experts in a dev pass: from moe's input z (rt the router's logits in rl), the sum into moe.
-    void dev_experts(int li, int T, float* moe_out) {
+    void dev_experts(int li, int T, float* moe_out, const std::function<void()>& while_cpu) {
         const Layer& l = L[li];
         const int E = c.n_embd, K = c.n_used, NE = c.n_expert;
         const unsigned long long* tb = d_tab + (size_t) li * NE;
@@ -2723,6 +2730,7 @@ struct Engine {
                                       li, d_pid, d_pw, d_pgpu, d_toff, d_gptr, d_gdptr, d_gst, d_ng, d_etok, d_edst,
                                       m_pid_d, m_pw_d, h_z_d, bell_d, d_seq, d_log + (size_t) li * dev_cap);
         mark(2);
+        if (while_cpu) while_cpu();   // (the GPU's other work of the layer while the CPU computes its experts)
         k::native_quantize_q8_1(z, d_zq, E, T, s);
         if (!strata::kernels::native_expert_grouped(nel[li], d_gptr, d_gst, d_ng, d_edst, d_etok, T * K, T * K, d_zq,
                                                     d_xscr, d_eo, s, std::numeric_limits<float>::infinity(), !c.silu,
@@ -2885,15 +2893,17 @@ struct Engine {
             }
             mark(0);
             chk_what = "dense MLP";
-            if (c.gemma) {
-                // the dense MLP
+            auto dense_mlp = [&] {   // Gemma 4's dense MLP, beside the experts on the same input
                 rms(a, l.ffn_norm, y, E, T);
                 mv(l.gate, y, g1, T);
                 mv(l.up, y, u1, T);
                 k_gelu_mul<<<nblk(T * l.gate.n_out), TB, 0, s>>>(g1, u1, m1, T * l.gate.n_out);
                 mv(l.down, m1, mlp, T);
                 rms(mlp, l.post_ffw1, mlp, E, T);
-            }
+            };
+            // a dev pass rings the CPU lane first and runs the dense MLP while it works (MANTISSA_G4_MLP_AFTER=0: before)
+            const bool mlp_late = c.gemma && dev_pass && !l.dense && mlp_after;
+            if (c.gemma && !mlp_late) dense_mlp();
             mark(1);
             if (l.dense) {   // a dense SwiGLU layer: h = a + down(silu(gate y) * up y), y = rms(a) * ffn_norm
                 rms(a, l.ffn_norm, y, E, T);
@@ -2925,7 +2935,7 @@ struct Engine {
             }
             if (c.gemma) rms(a, l.pre_ffw2, z, E, T);
             if (dev_pass) {
-                dev_experts(li, T, moe);
+                dev_experts(li, T, moe, mlp_late ? std::function<void()>(dense_mlp) : std::function<void()>());
             } else {
                 const bool lane = pool && lane_on && n_slots > 0 && T <= cpu_max_t;
                 CK(cudaMemcpyAsync(h_rl, rl, (size_t) T * c.n_expert * 4, cudaMemcpyDeviceToHost, s));
