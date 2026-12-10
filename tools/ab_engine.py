@@ -131,8 +131,11 @@ def run(cfg_path: Path, out: Path, exe: str | None, max_new: int, extra: list[st
                 if f[0] == "DONE" and len(f) > 8 and float(f[3]) > 0:
                     a["prompt_tps"] = (int(f[2]) - int(f[8])) / float(f[3]) * 1000.0
                     a["reused"] = int(f[8])
+                if f[0] == "DONE" and len(f) > 4 and float(f[4]) > 0:
+                    a["decode_tps"] = int(f[1]) / float(f[4]) * 1000.0
                 res["long"].append(a)
-                print(f"  {a.get('prompt_tps', 0):7.1f} tok/s reading {n} tokens", flush=True)
+                print(f"  {a.get('prompt_tps', 0):7.1f} tok/s reading {n} tokens, then {a.get('decode_tps', 0):.1f} tok/s",
+                      flush=True)
         p.stdin.write("QUIT\n")
         p.stdin.flush()
         try:
@@ -207,6 +210,11 @@ def compare(paths: list[Path]) -> int:
             print(f"prompt {A[0]['long'][i]['length']} tokens: A {stat(pa)}, B {stat(pb)}, B vs A "
                   f"{100.0 * (statistics.mean(pb) / max(statistics.mean(pa), 1e-9) - 1.0):+.1f}%"
                   + ("" if d < 0 else f" (answers differ at token {d})"))
+            da = [r["long"][i]["decode_tps"] for r in A if "decode_tps" in r["long"][i]]
+            db = [r["long"][i]["decode_tps"] for r in B if "decode_tps" in r["long"][i]]
+            if da and db:
+                print(f"  decode after it: A {stat(da)}, B {stat(db)}, B vs A "
+                      f"{100.0 * (statistics.mean(db) / max(statistics.mean(da), 1e-9) - 1.0):+.1f}%")
         a_same, ab_same = a_same and la_same, ab_same and lab_same
     return 1 if (a_same and not ab_same) else 0
 
