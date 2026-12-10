@@ -1423,6 +1423,51 @@ struct Engine {
         return w;
     }
 
+    // A weight as Q4_0, whatever the file's type (rows of whole 32s): each row's values in 32-value blocks, the scale
+    // the block's largest magnitude over -8, as ggml's quantize_row_q4_0.  For the MTP drafter's head, whose guesses
+    // the target checks anyway: half a Q8_0 head's bytes read a guess.
+    DW upload_q4_0(const std::string& name) {
+        const strata::TensorInfo* t = T(name, true);
+        if (t->shape.size() != 2 || t->shape[0] % 32 != 0) return upload_w(name);
+        DW w;
+        w.n_in = (int) t->shape[0];
+        w.n_out = (int) t->shape[1];
+        w.type = 2;
+        const size_t rb_in = strata::ggml_row_bytes(t->type, t->shape[0]), rb = (size_t) w.n_in / 32 * 18;
+        std::vector<uint8_t> q(rb * w.n_out);
+        std::vector<float> row(w.n_in);
+        for (int r = 0; r < w.n_out; ++r) {
+            if (!dequant_row((int) t->type, g->tensor_data(*t) + (size_t) r * rb_in, w.n_in, row.data()))
+                return upload_w(name);
+            uint8_t* o = q.data() + (size_t) r * rb;
+            for (int b0 = 0; b0 < w.n_in; b0 += 32, o += 18) {
+                float amax = 0, mx = 0;
+                for (int i = 0; i < 32; ++i)
+                    if (std::fabs(row[b0 + i]) > amax) { amax = std::fabs(row[b0 + i]); mx = row[b0 + i]; }
+                const float d = mx / -8.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+                const __half hd = __float2half(d);
+                std::memcpy(o, &hd, 2);
+                for (int i = 0; i < 16; ++i) {
+                    const int lo = std::min(15, (int) (row[b0 + i] * id + 8.5f));
+                    const int hi = std::min(15, (int) (row[b0 + 16 + i] * id + 8.5f));
+                    o[2 + i] = (uint8_t) (lo | (hi << 4));
+                }
+            }
+        }
+        const size_t pad = mm_pad(w.type);
+        void* d = nullptr;
+        CK(cudaMalloc(&d, q.size() + pad));
+        CK(cudaMemcpy(d, q.data(), q.size(), cudaMemcpyHostToDevice));
+        if (pad) CK(cudaMemset((uint8_t*) d + q.size(), 0, pad));
+        vram_weights += q.size() + pad;
+        auto& dk = dense_kinds[std::string(t->type_name()) + " as Q4_0"];
+        ++dk.first;
+        dk.second += q.size() + pad;
+        w.p = d;
+        std::fprintf(stderr, "gemma4: %s (%s) as Q4_0\n", name.c_str(), t->type_name());
+        return w;
+    }
+
     // The prompt's products (a pass of at least mm_min tokens): a quantized weight through llama.cpp's MMQ kernels
     // (int8 tensor cores; the activations rounded to q8_1 as native_mmvq rounds them), an F32 / F16 / BF16 one through
     // cuBLAS - rather than native_mmvq 8 columns at a time, which reads the weight again for every 8 tokens.
@@ -3706,6 +3751,11 @@ struct Engine {
     bool m_dev_embed = true;                // MANTISSA_G4_MTP_DEV=0: a stop on the host for every guess, as before
     long m_rounds = 0, m_drafted = 0, m_accepted = 0;
     double m_time = 0;
+    // MANTISSA_G4_MTP_PROF=1: a guess's GPU time, and its head's (the last norm, the head and the argmax), summed
+    bool m_prof = false;
+    cudaEvent_t m_pev[3 * 16] = {};
+    double m_prof_all = 0, m_prof_head = 0;
+    long m_prof_n = 0;
 
     void load_mtp(const std::string& path) {
         mg = std::make_unique<Gguf>(path);
@@ -3736,7 +3786,14 @@ struct Engine {
         if (rf) m_rope_freqs = upload_f32("rope_freqs.weight");
         m_pre = upload_w("nextn.pre_projection.weight");
         m_post = upload_w("nextn.post_projection.weight");
-        m_head = upload_w("token_embd.weight");
+        // MANTISSA_G4_MTP_HEAD_Q4=1: the drafter's head as Q4_0 (its guesses only; the answer is the same)
+        {
+            const char* v = std::getenv("MANTISSA_G4_MTP_HEAD_Q4");
+            m_head = v && std::atoi(v) != 0 ? upload_q4_0("token_embd.weight") : upload_w("token_embd.weight");
+        }
+        if (const char* v = std::getenv("MANTISSA_G4_MTP_PROF")) m_prof = std::atoi(v) != 0;
+        if (m_prof)
+            for (auto& ev : m_pev) CK(cudaEventCreate(&ev));
         m_out_norm = upload_f32("output_norm.weight", mE);
         if (m_pre.n_in != 2 * c.n_embd || m_pre.n_out != mE || m_post.n_in != mE || m_post.n_out != c.n_embd ||
             m_head.n_in != mE || m_head.n_out != c.n_vocab)
@@ -3798,6 +3855,11 @@ struct Engine {
 
     // n greedy guesses after `tok`, the token at position `pos` (the target's KV cache holds positions up to pos - 1,
     // bb the target's final hidden state at pos - 1).  bb is left as the last guess's next state (verify sets it again).
+    void mtp_prof_print(FILE* f) const {
+        if (m_prof && m_prof_n)
+            std::fprintf(f, "mtp guesses on the GPU: %.3f ms a guess, its head %.3f ms (%ld guesses)\n",
+                         m_prof_all / m_prof_n, m_prof_head / m_prof_n, m_prof_n);
+    }
     std::vector<int> mtp_draft(int tok, int pos, int n) {
         const double t0 = now_s();
         std::vector<int> out;
@@ -3811,7 +3873,10 @@ struct Engine {
             std::memcpy(h_embd, &tok, 4);
             h2d_small(chain, h_embd, h_embd_d, 4);
         }
+        const bool prof = m_prof && n <= 16;
+        int ran = 0;
         for (int i = 0; i < n; ++i) {
+            if (prof) CK(cudaEventRecord(m_pev[3 * i], s));
             if (on_dev)
                 k_embed_q8_0<<<(E + 255) / 256, 256, 0, s>>>((const uint8_t*) head.p, (size_t) E / 32 * 34, chain + i, E,
                                                           std::sqrt((float) E), m_in);
@@ -3841,9 +3906,11 @@ struct Engine {
                 mv(l.down, m_m, m_f);
                 k_add_rms<<<1, TB, 0, s>>>(m_a, m_f, l.post_ffw, m_x, mE, c.eps, l.out_scale);
             }
+            if (prof) CK(cudaEventRecord(m_pev[3 * i + 1], s));
             rms(m_x, m_out_norm, m_y, mE);
             mv(m_head, m_y, m_logits);
             k_argmax<<<1, 1024, 0, s>>>(m_logits, c.n_vocab, on_dev ? chain + i + 1 : d_tok + i, d_p + i, c.softcap);
+            if (prof) { CK(cudaEventRecord(m_pev[3 * i + 2], s)); ran = i + 1; }
             mv(m_post, m_next_post ? m_y : m_x, bb);
             if (on_dev) continue;
             CK(cudaMemcpyAsync(h_tok + i, d_tok + i, 4, cudaMemcpyDeviceToHost, s));
@@ -3862,6 +3929,17 @@ struct Engine {
             for (int i = 0; i < n; ++i) {
                 if (i > 0 && h_p[i] < m_min_p) break;
                 out.push_back(h_tok[i]);
+            }
+        }
+        if (prof) {
+            CK(cudaStreamSynchronize(s));
+            for (int i = 0; i < ran; ++i) {   // (a round cut by --mtp-min-p ran fewer)
+                float a = 0, h = 0;
+                CK(cudaEventElapsedTime(&a, m_pev[3 * i], m_pev[3 * i + 2]));
+                CK(cudaEventElapsedTime(&h, m_pev[3 * i + 1], m_pev[3 * i + 2]));
+                m_prof_all += a;
+                m_prof_head += h;
+                ++m_prof_n;
             }
         }
         m_time += now_s() - t0;
@@ -4143,6 +4221,7 @@ int main(int argc, char** argv) {
                 if (k == kp) drafts_pol.add(k, (now_s() - r0) * 1e3, (int) (out.size() - o0));
             }
             drafts_pol.print(stdout);
+            e.mtp_prof_print(stdout);
         } else {
             for (int n = 0; n < gen; ++n) {
                 const int t = e.argmax();
@@ -4543,6 +4622,7 @@ int main(int argc, char** argv) {
         if (e.mg) {
             std::fprintf(stderr, "gemma4: mtp %ld of %ld guesses kept; ", e.m_accepted - acc0, e.m_drafted - dr0);
             drafts_pol.print(stderr);
+            e.mtp_prof_print(stderr);
         }
         std::printf("DONE %d %zu %.1f %.1f %s 0 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (t2 - t1) * 1e3, reason);
         std::fflush(stdout);
