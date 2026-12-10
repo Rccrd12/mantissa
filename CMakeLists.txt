@@ -722,6 +722,10 @@ if(STRATA_ENABLE_CUDA)
   add_test(NAME fused_gr_q8_parity COMMAND fused_gr_q8_parity)
   set_tests_properties(fused_gr_q8_parity PROPERTIES SKIP_RETURN_CODE 77)
 
+  add_executable(fused_gr_bench src/kernels/fused_gr_bench.cpp)
+  target_include_directories(fused_gr_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(fused_gr_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+
   add_executable(gdn_parity src/kernels/gdn_parity.cpp)
   target_include_directories(gdn_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gdn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})

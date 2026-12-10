@@ -330,6 +330,12 @@ activations sit in shared memory without bank conflicts, the up step keeps its a
 the window's sums together, and both steps are built once a window size so a chunk's dots run side by side: on the
 laptop (IQ3_XXS, JSON) down + up went from 5.4 to 4.5 ms a round, the same bits. `MANTISSA_HC_UP_REG=0` brings back
 the up step of shared-memory reads, `MANTISSA_HC_STATIC_T=0` the window size read at run time.
+Three more kernels for the same read issue a block's loads together instead of a row at a time, and write the same
+bits: `MANTISSA_HC_DOWN_QS` splits each down row's chunks over a block's warps (1, 2 or 4 rows a block, 0 the tiles
+above), `MANTISSA_HC_UP_PF` loads 4, 8 or 16 rows of the up step ahead of their sums (0 the up step above), and
+`MANTISSA_HC_NORM_REG=1` keeps the norm's products in registers. The first two take one value, or eight separated by
+commas, one a window size. They are off until measured; `fused_gr_bench` (a test target) times every choice on the
+card, checks the bits, and prints the fastest as these variables.
 
 ## Inkling-2-Small
 
