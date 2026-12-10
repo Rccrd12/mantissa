@@ -2195,6 +2195,7 @@ struct Engine {
     double dev_gain = 1.5;
     int dev_admit_max = 8;
     long dev_skipped = 0;
+    std::vector<int> learn_cand, learn_adm;   // dev_learn's
     std::vector<strata::kernels::NativeExpertLayout> nel;
     std::thread bell_thr;
     std::atomic<bool> bell_stop{false}, bell_nap{false};
@@ -2343,8 +2344,7 @@ struct Engine {
     void dev_learn() {
         if (log_T > 0) {
             const int K = c.n_used, n = log_T * K;
-            bool rec = true;
-            int adm_all = 0;
+            learn_cand.clear();
             for (int li = 0; li < c.n_layers; ++li) {
                 if (L[li].dense) continue;
                 ++epoch;
@@ -2359,21 +2359,33 @@ struct Engine {
                 std::sort(uniq, uniq + nu);
                 if (lfu)
                     for (int j = 0; j < nu; ++j) count_use(li * c.n_expert + uniq[j]);
-                int adm = 0;
                 for (int j = 0; j < nu; ++j) {
                     const int key = li * c.n_expert + uniq[j];
                     const bool was = tab_now[key] != 0;
                     if (lookup(key) >= 0) { if (was) ++hits; continue; }
-                    if (adm >= admit_per_layer || adm_all >= dev_admit_max) { ++dev_skipped; continue; }
-                    if (lfu && free_slots.empty()) {
-                        const int v = lfu_victim();
-                        if (v < 0 || score[key] < dev_gain * score[slot_key[v]]) { ++dev_skipped; continue; }
-                    }
-                    if (rec) { CK(cudaEventRecord(ev_now, s)); rec = false; }
-                    admit(li, uniq[j], ev_now);
-                    ++adm;
-                    ++adm_all;
+                    learn_cand.push_back(key);
                 }
+            }
+            // the CPU's experts most used first over all layers: in the layers' order, dev_admit_max went to the
+            // first few layers and the last ones never learned (tools/gemma4/cache_sim.py --lane: 37 -> 48% hits)
+            if (lfu)
+                std::stable_sort(learn_cand.begin(), learn_cand.end(),
+                                 [&](int a, int b) { return score[a] > score[b]; });
+            ++epoch;   // (a victim may be any slot but one admitted here)
+            learn_adm.assign(c.n_layers, 0);
+            bool rec = true;
+            int adm_all = 0;
+            for (const int key : learn_cand) {
+                const int li = key / c.n_expert;
+                if (learn_adm[li] >= admit_per_layer || adm_all >= dev_admit_max) { ++dev_skipped; continue; }
+                if (lfu && free_slots.empty()) {
+                    const int v = lfu_victim();
+                    if (v < 0 || score[key] < dev_gain * score[slot_key[v]]) { ++dev_skipped; continue; }
+                }
+                if (rec) { CK(cudaEventRecord(ev_now, s)); rec = false; }
+                admit(li, key % c.n_expert, ev_now);
+                ++learn_adm[li];
+                ++adm_all;
             }
             log_T = 0;
         }
