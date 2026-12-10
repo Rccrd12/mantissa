@@ -1,7 +1,7 @@
 <h1 align="center"><img src="assets/mantissa-logo.svg" width="40" align="top" alt=""> Mantissa</h1>
 
 <p align="center"><b>Big mixture-of-experts models on small GPUs.</b><br>
-<b>Qwen4-35B-A3B GSQ-RCO IQ3_XXS at 95 tok/s writing code and Inkling 2 Mini UD-Q4_K_XL at 34–40 tok/s, each on one 8 GB laptop GPU.</b></p>
+<b>Qwen4-35B-A3B GSQ-RCO IQ3_XXS at 93 tok/s writing code and Inkling 2 Mini UD-Q4_K_XL at 34–40 tok/s, each on one 8 GB laptop GPU.</b></p>
 
 <h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">Download for Windows</a></h3>
 
@@ -27,19 +27,19 @@
 
 ## Speed at a glance
 
-Qwen4-35B-A3B **GSQ-RCO IQ3_XXS**, the same file for every engine, on an RTX 5070 Laptop 8 GB with 32 GB of RAM, a 64K context, 256 greedy tokens, medians of 3, in tok/s:
+Qwen4-35B-A3B **GSQ-RCO IQ3_XXS**, the same file for every engine, on an RTX 5070 Laptop 8 GB with 32 GB of RAM, a 64K context, 256 greedy tokens, medians, in tok/s:
 
 | GSQ-RCO IQ3_XXS | Chat, after 65 / 2.5K / 6.7K tokens | Code | Reading 6.7K tokens |
 |---|---:|---:|---:|
-| **Mantissa 2.0.1**, Drafting Auto | **75 / 87 / 82** | **95** | 2,009 |
-| Strata 0.2.29, DFlash 2 | 66 / 84 / 77 | 84 | **2,320**¹ |
+| **Mantissa 2.0.2 dev**, Drafting Auto | **69** / 82 / **84** | **93** | 2,064 |
+| Strata 0.2.29, DFlash 2 | 66 / **84** / 77 | 84 | **2,320**¹ |
 | Strata 0.2.29, MTP drafter | 64 / 68 / 64 | 69 | **2,320**¹ |
 | Unsloth Studio, automatic | 31 / 30 / 30 | 30 | 536 |
 | llama.cpp b13029, tuned | 27 / 28 / 28 | 28 | 1,303 |
 
-Strata 0.2.29 was measured on 2026-12-10 with its drafting set in its config, interleaved with Mantissa, which measured the same as above within noise (75 / 88 / 85, 96). ¹ Its engine, 0.1.77, is the one 0.2.28 ran: this is that run's reading, with its experts in RAM.
+Mantissa as the app runs it, every start warm, on 2026-12-10: commit `21de05a`, with the setup's config and its NVFP4 KV cache. Strata 0.2.29 was measured earlier that day with its drafting set in its config, the others on 2026-12-09. ¹ Strata's engine, 0.1.77, is the one 0.2.28 ran: this is that run's reading, with its experts in RAM.
 
-<p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-other-engines"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, every engine on the same file: after a 6,700-token prompt Mantissa 2.0.1 decodes at 81.5 tok/s, Strata 0.2.29 at 76.7 with DFlash 2 and 64.0 with its MTP drafter, Unsloth Studio at 30.3 and llama.cpp b13029 at 27.8; they read that prompt at 2,009, 2,320 (Strata's engine 0.1.77), 536 and 1,303 tok/s"></a></p>
+<p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-other-engines"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, every engine on the same file: after a 6,700-token prompt Mantissa 2.0.2 dev decodes at 83.7 tok/s, Strata 0.2.29 at 76.7 with DFlash 2 and 64.0 with its MTP drafter, Unsloth Studio at 30.3 and llama.cpp b13029 at 27.8; they read that prompt at 2,064, 2,320 (Strata's engine 0.1.77), 536 and 1,303 tok/s"></a></p>
 
 Inkling 2 Mini UD-Q4_K_XL on the same laptop at 128K: 34–40 tok/s, about twice llama.cpp's best.
 
@@ -83,7 +83,7 @@ The first run checks the PC, builds the engines, asks before every download and 
 
 ### Qwen4-35B-A3B
 
-[Qwen's](https://huggingface.co/Qwen/Qwen4-35B-A3B) 35B mixture of experts, 3B active, with pictures. The setup's choice on 8 GB is ISTA-DASLab's GSQ-RCO IQ3_XXS: 95 tok/s writing code and 75–87 on chat on the laptop, with Drafting Auto. Up to 1M tokens of context, 16 GB of RAM at the least. **[The full guide →](docs/models/qwen4-35b-a3b.md)**
+[Qwen's](https://huggingface.co/Qwen/Qwen4-35B-A3B) 35B mixture of experts, 3B active, with pictures. The setup's choice on 8 GB is ISTA-DASLab's GSQ-RCO IQ3_XXS: 93 tok/s writing code and 69–84 on chat on the laptop, with Drafting Auto. Up to 1M tokens of context, 16 GB of RAM at the least. **[The full guide →](docs/models/qwen4-35b-a3b.md)**
 
 ### Inkling 2 Mini
 
