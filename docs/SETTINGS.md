@@ -334,8 +334,10 @@ Three more kernels for the same read issue a block's loads together instead of a
 bits: `MANTISSA_HC_DOWN_QS` splits each down row's chunks over a block's warps (1, 2 or 4 rows a block, 0 the tiles
 above), `MANTISSA_HC_UP_PF` loads 4, 8 or 16 rows of the up step ahead of their sums (0 the up step above), and
 `MANTISSA_HC_NORM_REG=1` keeps the norm's products in registers. The first two take one value, or eight separated by
-commas, one a window size. They are off until measured; `fused_gr_bench` (a test target) times every choice on the
-card, checks the bits, and prints the fastest as these variables.
+commas, one a window size. All three are on for Qwen4 35B-A3B (2 rows a block up to 2 tokens, then 4; 8 rows ahead;
+the norm in registers); `MANTISSA_HC_DOWN_QS=0 MANTISSA_HC_UP_PF=0 MANTISSA_HC_NORM_REG=0` brings back the kernels of
+before. `fused_gr_bench` (a test target) times every choice on the card, checks the bits, and prints the fastest as
+these variables.
 
 ## Inkling-2-Small
 

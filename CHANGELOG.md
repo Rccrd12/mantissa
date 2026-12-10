@@ -32,6 +32,13 @@ window runs as before. The same tokens. On a cloud A100 acting as a 24 GB card (
 (22.5 GB, GSQ-RCO IQ3_XXS), a slower GPU, 99 instead of 95 and 142 instead of 128. `MANTISSA_VERIFY_ALL_RESIDENT=0`:
 off. [SETTINGS.md](docs/SETTINGS.md).
 
+**Qwen4-35B-A3B: the hyper-connection read 1.6-1.7 times faster, the same bits.** Its kernels waited on VRAM one row
+at a time; now a block's loads go out together, and every sum keeps its order, so every token comes out the same. The
+read alone on an A100: 22.6 us instead of 37.3 at one token a window, 38.1 instead of 65.7 at eight. On the A100 as a
+24 GB card (UD-IQ4_XS, the same client): 129 tok/s on mixed prompts instead of 111 and 193 on code instead of 163,
+with Drafting on; 97 instead of 88 without a drafter. `MANTISSA_HC_DOWN_QS=0 MANTISSA_HC_UP_PF=0
+MANTISSA_HC_NORM_REG=0`: the kernels of before. [SETTINGS.md](docs/SETTINGS.md).
+
 ## 2.0.1 (2026-12-10)
 
 **Qwen4-35B-A3B from anyone's files.** Besides unsloth's and ISTA-DASLab's quants, the setup now takes a fine-tune's

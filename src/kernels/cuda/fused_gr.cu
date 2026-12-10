@@ -914,9 +914,10 @@ __global__ void __launch_bounds__(THREADS) gr_norm_reg_kernel(GrMulti m) {
 }
 
 // ---- which kernels a window size gets (see FusedGrChoice)
-// The kernels of before until fused_gr_bench has measured the new ones on a card; the environment variables ask for
-// the new ones meanwhile.
-FusedGrChoice g_choice = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}, 0};
+// fused_gr_bench on an A100 (Q8_0, 2048 / 256), us a read before / after: T=1 37.3 / 22.6, T=4 48.7 / 29.6,
+// T=8 65.7 / 38.1 (406 / 243 for the 8 sizes together); 1 and 2 rows a block within the noise of each other at T <= 2,
+// 4 rows ahead from T = 3, and 4, 8 or 16 rows of the up step within 1% of each other (8: no spill at any T).
+FusedGrChoice g_choice = {{2, 2, 4, 4, 4, 4, 4, 4}, {8, 8, 8, 8, 8, 8, 8, 8}, 1};
 bool g_choice_read = false;
 bool g_choice_explicit = false;   // set by an environment variable or fused_gr_set_choice
 
