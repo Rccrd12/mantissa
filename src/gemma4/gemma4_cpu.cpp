@@ -21,6 +21,14 @@
 #define G4_HAVE_ROW4 1
 namespace row4 = strata::kernels::cpu::row4x86;
 #endif
+// the Qwen4 engine's multi-token rows (src/kernels/cpu/iq_avx2.cpp: a 256-value block decoded once for every token of a
+// pass, AVX-VNNI where the CPU has it, each token's sum ggml's AVX2 dot to the bit) for the i-quants and Q5_K, which
+// this file reads one token at a time or not at all (IQ3_S, IQ1_M).  CMake compiles that file into mantissa-gemma4 and
+// sets G4_IQ256 on x86-64.
+#if defined(G4_IQ256) && defined(__AVX2__)
+#include "strata/kernels/cpu/iq_avx2.hpp"
+#define G4_HAVE_IQ256 1
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
 #elif defined(__x86_64__)
@@ -175,7 +183,45 @@ static row4::Kernel row4_kernel(int type) {
 }
 #endif
 
+// a type the multi-token rows take: Q5_K and the i-quants of 256-value blocks (Q4_K and IQ4_XS keep this file's own,
+// measured on the laptop; MANTISSA_G4_LANE_IQ256=1 sends them there too, =0 none)
+static int iq256_mode() {
+    static const int m = [] { const char* v = std::getenv("MANTISSA_G4_LANE_IQ256"); return v ? std::atoi(v) : -1; }();
+    return m;
+}
+static bool iq256_take(int type) {
+#if defined(G4_HAVE_IQ256)
+    if (iq256_mode() == 0) return false;
+    switch (type) {
+    case 13: case 16: case 17: case 18: case 21: case 22: case 29: return true;
+    case 12: case 23: return iq256_mode() == 1;
+    default: return false;
+    }
+#else
+    (void) type;
+    return false;
+#endif
+}
+#if defined(G4_HAVE_IQ256)
+static bool iq256_rows_q8(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8* const* xs, int nx,
+                          float* const* outs) {
+    if (!iq256_take(type) || nx <= 0 || nx > 16) return false;
+    const void* act[16];
+    float* o[16];
+    for (int t = 0; t < nx; ++t) {
+        if (xs[t]->n % 256 != 0 || xs[t]->q8k.empty()) return false;
+        act[t] = xs[t]->q8k.data();
+        o[t] = outs[t] - r0;   // (iq256_rows writes out[t][r], r from r0)
+    }
+    strata::kernels::cpu::iq256_rows(type, W, row_bytes, xs[0]->n, act, nx, o, r0, r1);
+    return true;
+}
+#endif
+
 bool fast(int type) {
+#if defined(G4_HAVE_IQ256)
+    if (iq256_take(type)) return true;
+#endif
 #if defined(__AVX2__)
     if (type == 2 || type == 3 || type == 6 || type == 7 || type == 8 || type == 12 || type == 13 || type == 14 ||
         type == 20 || type == 23)
@@ -640,6 +686,9 @@ void set_prefetch(int bytes) { g_prefetch.store(std::max(0, bytes)); }
 int get_prefetch() { return g_prefetch.load(); }
 bool rows_multi(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8* const* xs, int nx,
                 float* const* outs) {
+#if defined(G4_HAVE_IQ256)
+    if (iq256_rows_q8(type, W, row_bytes, r0, r1, xs, nx, outs)) return true;
+#endif
     while (nx > 0) {
         const int k = std::min(nx, 4);
         bool done = false;
@@ -662,6 +711,13 @@ bool rows_multi(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, co
 }
 
 bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out) {
+#if defined(G4_HAVE_IQ256)
+    {
+        const Q8* xs[1] = {&x};
+        float* os[1] = {out};
+        if (iq256_rows_q8(type, W, row_bytes, r0, r1, xs, 1, os)) return true;
+    }
+#endif
 #if defined(__AVX2__)
     float (*f)(const uint8_t*, const Q8&) = nullptr;
     switch (type) {
