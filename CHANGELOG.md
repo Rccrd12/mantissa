@@ -16,6 +16,12 @@ kernels), the 2.1K and 5.3K-token prompts: 16 GB 5,639 / 6,787 tok/s against 4,7
 against 4,890 / 5,852, 96 GB 6,148 / 8,121 against 5,384 / 6,755; decode the same. A config set up before keeps its
 chunk until the setup runs again, or until Prompt chunk is set to Auto in the Models page's engine settings.
 
+**Qwen4-35B-A3B: agents that take turns no longer read their conversations again.** The engine's KV cache holds one
+conversation, so a coding agent and its subagents, each answered in turn, read their whole conversation again at
+every turn: in a simulation of `tools/agent_bench.py`'s workload with 3 agents on the 8 GB laptop, about 90% of every
+prompt. The conversation a request would overwrite is now set aside in RAM and copied back when it returns, up to
+`MANTISSA_PARK_GB` (2 GB by default, `0` off). [SETTINGS.md](docs/SETTINGS.md#several-conversations-at-once).
+
 ## 2.0.1 (2026-12-10)
 
 **Qwen4-35B-A3B from anyone's files.** Besides unsloth's and ISTA-DASLab's quants, the setup now takes a fine-tune's

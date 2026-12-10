@@ -16,7 +16,7 @@ Most settings are a click away, and each one says what it does on screen:
 ## Contents
 
 - [The config file](#the-config-file)
-- [Qwen4-35B-A3B](#qwen4-35b-a3b): its flags, the language correction, drafting, tuning for your PC
+- [Qwen4-35B-A3B](#qwen4-35b-a3b): its flags, the language correction, drafting, tuning for your PC, several conversations at once
 - [Inkling 2 Mini](#inkling-2-mini)
 - [The thinking level and the thinking budget](#the-thinking-level-and-the-thinking-budget)
 - [The loop guard](#the-loop-guard)
@@ -92,6 +92,23 @@ GPU) measures the decode speed with a few values of the settings that depend on 
 Each value is measured beside the default, prompt by prompt. A value is kept only when it beats the default in every
 check, by more than 3%, and the gain is not noise. It takes about 5 minutes and stops at 8. The setup writes what it
 keeps into the config, and applies it again when the setup runs again on the same PC and model.
+
+### Several conversations at once
+
+The engine answers one request at a time and the server queues the others. Its KV cache holds one conversation, so
+when agents (a coding agent and its subagents, or two apps) took turns, each read its whole conversation again at every
+turn, past the system prompt they share and all of it when they don't. Now the conversation a request would overwrite
+is set aside in RAM first: its KV cells, its running state and its latest two checkpoints. When it comes back it is
+copied into the KV cache again and only its new text is read; the engine's log says how large it was and how long the
+copy took.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `MANTISSA_PARK_GB` (environment) or `--park-gb X` | 2 | the RAM the conversations set aside may take; when it is full the least recently used one leaves, and is read again if it returns. `0`: off, as before |
+| `--park-min N` | 1024 | a conversation is set aside only when a request would overwrite N or more of its tokens |
+
+Not with a layer split across two GPUs. `tools/park_check.py` checks that a conversation comes back as it left: the same
+answer with it on and off, and only the new text read.
 
 ## Inkling 2 Mini
 

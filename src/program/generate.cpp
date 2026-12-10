@@ -40,6 +40,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_nvfp4.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
@@ -339,6 +340,14 @@ struct Options {
     /// (re-tokenized, trimmed) continue from INSIDE the answer, where the session cannot be rewound - without these
     /// they read the whole conversation again (a 32K-token thinking closed by its budget: 88 s on a V100)
     int64_t decode_cache_every = 1024;
+    /// --serve: RAM for conversations set aside (MANTISSA_PARK_GB; 0 = off).  The KV cache holds one conversation:
+    /// when a request of another one would overwrite it, its KV cells, its running state and its latest checkpoints
+    /// go to host RAM, and they come back when it returns instead of being read again (several agents taking turns
+    /// read only their new text).  The least recently used conversation leaves when the budget is full.
+    double park_gb = 2.0;
+    bool park_gb_set = false;   ///< --park-gb given (else MANTISSA_PARK_GB, else the default)
+    /// --serve: a conversation is set aside only when the request would overwrite at least N of its tokens
+    int64_t park_min = 1024;
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
@@ -442,6 +451,10 @@ void usage() {
                  "  --decode-cache-every N  --serve: also checkpoint every N written tokens, the last 2 kept (default\n"
                  "                       1024, 0 = off): a prompt that goes on from inside the answer reads from there\n"
                  "  --turn-token ID      --serve: the token that opens a chat turn (default 248045, <|im_start|>)\n"
+                 "  --park-gb X          --serve: RAM for conversations set aside while another one runs (default 2,\n"
+                 "                       MANTISSA_PARK_GB; 0 = off): they come back without reading them again\n"
+                 "  --park-min N         --serve: set a conversation aside only when a request would overwrite N or\n"
+                 "                       more of its tokens (default 1024)\n"
                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
                  "                       of the batched prompt path (default 64, 0 = off)\n"
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
@@ -1304,6 +1317,131 @@ bool checkpoint_restore(const ConvCheckpoint& c, strata::core::SessionState& ss,
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 
+// ---- Conversations set aside in host RAM (--park-gb).  The session's KV is one arena of positional cells, so the
+// conversation cache above only ever holds one branch of history: two agents taking turns each read their whole
+// conversation again at every turn (past the system prompt they share, all of it when they don't).  A parked
+// conversation is what it takes to put one back: its KV cells and the indexer's pooled keys of every QSA layer
+// (the authoritative copy: the host one under KV streaming), the MTP drafter's cells, its running state at the end
+// of what the session held, and its checkpoints inside that.  Putting it back copies the cells past what the arena
+// already shares with it, restores that state, and the conversation cache goes on from there as if it had never left.
+
+/// One QSA state's K/V arrays, where its cells live (VRAM, or the host copy when it streams or is a ring), and the
+/// bytes of one block (page) of each: [block][kv_head][page_size][row] in every format.
+std::vector<std::pair<uint8_t*, uint64_t>> park_kv_arrays(const strata::core::QsaState& st,
+                                                          const strata::kernels::QsaShapes& qs) {
+    const bool h = st.kv_mode != 0;
+    const uint64_t rows = (uint64_t) qs.n_head_kv * (uint64_t) qs.page_size;
+    const uint64_t q4b = strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
+    const uint64_t q8b = (uint64_t) qs.head_dim, scb = (uint64_t) (qs.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+    std::vector<std::pair<uint8_t*, uint64_t>> a;
+    if (st.kv_q4) {
+        a = {{(uint8_t*) (h ? st.host.k_q4 : st.k_q4), q4b}, {(uint8_t*) (h ? st.host.v_q4 : st.v_q4), q4b}};
+    } else if (st.kv_hybrid) {
+        a = {{(uint8_t*) (h ? st.host.k_q : st.k_q), q8b}, {(uint8_t*) (h ? st.host.v_q4 : st.v_q4), q4b},
+             {(uint8_t*) (h ? st.host.k_scale : st.k_scale), scb}};
+    } else if (st.kv_int8) {
+        a = {{(uint8_t*) (h ? st.host.k_q : st.k_q), q8b}, {(uint8_t*) (h ? st.host.v_q : st.v_q), q8b},
+             {(uint8_t*) (h ? st.host.k_scale : st.k_scale), scb}, {(uint8_t*) (h ? st.host.v_scale : st.v_scale), scb}};
+    } else {
+        a = {{(uint8_t*) (h ? st.host.k_pool : st.k_pool), q8b * 2}, {(uint8_t*) (h ? st.host.v_pool : st.v_pool), q8b * 2}};
+    }
+    for (auto& [ptr, b] : a) b *= rows;
+    a.erase(std::remove_if(a.begin(), a.end(), [](const auto& x) { return x.first == nullptr; }), a.end());
+    return a;
+}
+
+/// A QSA state's part of a parked conversation: its K/V blocks [0, nb) array by array, then (with the indexer) its
+/// pooled keys' rows [0, rows).
+struct ParkedLayer {
+    std::vector<std::vector<uint8_t>> kv;
+    std::vector<uint8_t> pooled, dead;   ///< (dead: the spare's key, from the conversation's cell 0)
+    int64_t blocks = 0, rows = 0;
+};
+
+struct ParkedConv {
+    ConvCheckpoint state;                  ///< the running state after `state.ids`, the tokens the session held
+    std::vector<ConvCheckpoint> checks;    ///< its checkpoints inside them (the latest ones)
+    std::vector<ParkedLayer> layers;       ///< one per QSA layer
+    ParkedLayer mtp;                       ///< the MTP drafter's cells (none without it)
+    uint64_t used = 0;
+    uint64_t bytes() const {
+        auto ck = [](const ConvCheckpoint& c) { return (uint64_t) (c.gdn.size() + c.ple.size() + c.tails.size() + 4 * c.ids.size()); };
+        auto ly = [](const ParkedLayer& l) {
+            uint64_t b = l.pooled.size() + l.dead.size();
+            for (const auto& v : l.kv) b += v.size();
+            return b;
+        };
+        uint64_t b = ck(state) + ly(mtp);
+        for (const ConvCheckpoint& c : checks) b += ck(c);
+        for (const ParkedLayer& l : layers) b += ly(l);
+        return b;
+    }
+};
+
+/// The cells [0, cells) of one QSA state into `out` (whole blocks).  The caller has synchronized the device.
+bool park_save_layer(const strata::core::QsaState& st, const strata::kernels::QsaShapes& qs, int64_t cells,
+                     bool pooled, ParkedLayer& out) {
+    cells = std::min<int64_t>(cells, st.max_cells);
+    out.blocks = (cells + qs.page_size - 1) / qs.page_size;
+    out.kv.clear();
+    for (const auto& [ptr, bb] : park_kv_arrays(st, qs)) {
+        out.kv.emplace_back((size_t) (out.blocks * bb));
+        if (out.blocks > 0 && cudaMemcpy(out.kv.back().data(), ptr, out.kv.back().size(), cudaMemcpyDefault) != cudaSuccess)
+            return false;
+    }
+    out.rows = 0;
+    out.pooled.clear();
+    if (pooled && st.idx_pooled != nullptr) {
+        // row b is block b's pooled key, the row after the last complete block the spare's (written with it)
+        out.rows = std::min<int64_t>(st.idx_pooled_rows, cells / qs.idx_block + 2);
+        out.pooled.resize((size_t) (out.rows * qs.idx_dim) * sizeof(float));
+        if (out.rows > 0 && cudaMemcpy(out.pooled.data(), st.idx_pooled, out.pooled.size(), cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+        out.dead.assign(st.idx_dead != nullptr ? (size_t) qs.idx_dim * sizeof(float) : 0, 0);
+        if (!out.dead.empty() && cudaMemcpy(out.dead.data(), st.idx_dead, out.dead.size(), cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+    }
+    return true;
+}
+
+/// Puts the cells [from, saved end) of one QSA state back (from the block holding `from`: the cells below it are the
+/// arena's and the same).  A streamed layer's VRAM slots are dropped after (they may hold another conversation's
+/// blocks); a ring is refilled by the request path (MtpDrafter::kv_restore).
+bool park_load_layer(const strata::core::QsaState& st, const strata::kernels::QsaShapes& qs, int64_t from,
+                     const ParkedLayer& in, void* stream, std::string& err) {
+    const auto arrays = park_kv_arrays(st, qs);
+    if (arrays.size() != in.kv.size()) { err = "a parked conversation's KV arrays differ from the session's"; return false; }
+    if (st.kv_mode != 0 && !strata::core::qsa_kv_host_reserve(st, in.blocks * qs.page_size, err)) return false;
+    const int64_t b0 = std::min<int64_t>(std::max<int64_t>(0, from) / qs.page_size, in.blocks);
+    for (size_t a = 0; a < arrays.size(); ++a) {
+        const uint64_t bb = arrays[a].second;
+        if (in.kv[a].size() != (size_t) (in.blocks * bb)) { err = "a parked conversation's KV block size differs"; return false; }
+        if (in.blocks > b0 && cudaMemcpy(arrays[a].first + b0 * bb, in.kv[a].data() + b0 * bb, (size_t) ((in.blocks - b0) * bb),
+                                         cudaMemcpyDefault) != cudaSuccess) {
+            err = "copying a parked conversation's KV back failed";
+            return false;
+        }
+    }
+    if (in.rows > 0) {
+        const int64_t r0 = std::min<int64_t>(std::max<int64_t>(0, from) / qs.idx_block, in.rows);
+        const size_t rb = (size_t) qs.idx_dim * sizeof(float);
+        if (in.rows > r0 && cudaMemcpy((uint8_t*) st.idx_pooled + r0 * rb, in.pooled.data() + r0 * rb,
+                                       (size_t) (in.rows - r0) * rb, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "copying a parked conversation's indexer keys back failed";
+            return false;
+        }
+    }
+    if (!in.dead.empty() && cudaMemcpy(st.idx_dead, in.dead.data(), in.dead.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "copying a parked conversation's indexer keys back failed";
+        return false;
+    }
+    if (st.kv_mode == 1) {
+        strata::kernels::kv_stream_reset(st.map, stream);
+        if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) { err = "dropping the streamed KV slots failed"; return false; }
+    }
+    return true;
+}
+
 // --control-vector-scaled: llama.cpp's `common_control_vector_load` (every file's `direction.<l>` times its scale,
 // summed; layer 0 has none) and `llama_adapter_cvec::apply` with the projection-mode patch (project: the unit
 // direction and its norm as the scale), into the tables `cvec_upload` takes.  `summary` is what INFO reports.
@@ -1651,6 +1789,8 @@ int main(int argc, char** argv) {
         else if (a == "--decode-cache-every") o.decode_cache_every = std::max(0LL, std::atoll(next("--decode-cache-every")));
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
+        else if (a == "--park-gb") { o.park_gb = std::max(0.0, std::atof(next("--park-gb"))); o.park_gb_set = true; }
+        else if (a == "--park-min") o.park_min = std::max(0LL, std::atoll(next("--park-min")));
         else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(next("--short-read")));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
         else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
@@ -4243,6 +4383,25 @@ int main(int argc, char** argv) {
         bool live_ok = false;
         std::vector<ConvCheckpoint> checks;
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
+        // ---- conversations set aside in host RAM (ParkedConv, --park-gb): off with a layer split (each stage would
+        // need its own) and without the conversation cache
+        std::vector<ParkedConv> parked;
+        uint64_t park_clock = 0;
+        const uint64_t park_cap = [&]() -> uint64_t {
+            double gb = o.park_gb;
+            if (const char* e = std::getenv("MANTISSA_PARK_GB"); e != nullptr && *e != 0 && !o.park_gb_set)
+                gb = std::max(0.0, std::atof(e));
+            if (!stages.empty() || o.prompt_cache <= 0) return 0;
+            return (uint64_t) (gb * 1073741824.0);
+        }();
+        const strata::kernels::QsaShapes park_qs = [&] {
+            strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();
+            s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_dim = g.idx_key_dim;
+            return s;
+        }();
+        if (park_cap > 0)
+            std::fprintf(stderr, "mantissa serve: up to %.1f GiB of RAM for conversations set aside while another one runs\n",
+                         (double) park_cap / 1073741824.0);
         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
         Clock::time_point pp_t0 = Clock::now();
@@ -5087,9 +5246,135 @@ int main(int argc, char** argv) {
                 if (want != cvec_cached) {
                     live_ok = false;
                     checks.clear();
+                    parked.clear();
                     cvec_cached = want;
                 }
                 strata::kernels::cvec_set_enabled(want);
+            }
+            // ---- conversations set aside (ParkedConv).  Before this request picks where it starts reading: when it
+            // goes on from a parked conversation further than from what the session holds, that one comes back; and
+            // when it would overwrite --park-min or more tokens of the conversation the session holds, that one is
+            // set aside first.  Afterwards the session is exactly as if the conversation had never left.
+            if (park_cap > 0) {
+                // how far this prompt goes on from a chain: a session's tokens and its checkpoints
+                auto reach = [&](const std::vector<int32_t>& lv, const std::vector<ImgKey>& li, bool lv_ok,
+                                 const std::vector<ConvCheckpoint>& ch) -> int64_t {
+                    int64_t b = lv_ok && starts_with(lv, li) ? (int64_t) lv.size() : 0;
+                    for (const ConvCheckpoint& c : ch)
+                        if ((int64_t) c.ids.size() > b && starts_with(c.ids, c.imgs)) b = (int64_t) c.ids.size();
+                    return b;
+                };
+                auto common = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) -> int64_t {
+                    const size_t m = std::min(a.size(), b.size());
+                    size_t k = 0;
+                    while (k < m && a[k] == b[k]) ++k;
+                    return (int64_t) k;
+                };
+                constexpr int64_t kParkGain = 512;   // tokens a return must save over what the session holds
+                const int64_t here = reach(live, live_imgs, live_ok, checks);
+                int best = -1;
+                int64_t best_at = here + kParkGain - 1;
+                for (size_t i = 0; i < parked.size(); ++i) {
+                    const int64_t b = reach(parked[i].state.ids, parked[i].state.imgs, true, parked[i].checks);
+                    if (b > best_at) { best = (int) i; best_at = b; }
+                }
+                // the tokens whose cells the arena holds for sure: the session's, or (after a cancelled request) its
+                // longest checkpoint's - every checkpoint is a prefix of them
+                std::vector<int32_t> arena = live_ok ? live : std::vector<int32_t>{};
+                if (!live_ok)
+                    for (const ConvCheckpoint& c : checks) if (c.ids.size() > arena.size()) arena = c.ids;
+                ParkedConv back;
+                if (best >= 0) {
+                    back = std::move(parked[(size_t) best]);
+                    parked.erase(parked.begin() + best);
+                }
+                // the cells that stay as they are: a return copies from here on, this request reads from here on
+                const int64_t keep_at = best >= 0 ? common(arena, back.state.ids) : here;
+                if (live_ok && (int64_t) live.size() - keep_at >= std::max<int64_t>(1, o.park_min)) {
+                    const Clock::time_point pt0 = Clock::now();
+                    const int64_t L = (int64_t) live.size();
+                    ParkedConv pc;
+                    pc.state.ids = live;
+                    pc.state.imgs = live_imgs;
+                    bool ok = cudaDeviceSynchronize() == cudaSuccess && checkpoint_save(pc.state, ss, g);
+                    pc.layers.resize((size_t) g.n_qsa_layers());
+                    for (int64_t i = 0; ok && i < g.n_qsa_layers(); ++i)
+                        ok = park_save_layer(ss.qsa_states[i], park_qs, L, true, pc.layers[(size_t) i]);
+                    if (ok && s_mtp) ok = park_save_layer(mtp.kv_state(), park_qs, L, false, pc.mtp);
+                    // its checkpoints past `keep_at`, which this request drops anyway: the latest two go with it
+                    for (auto it = checks.begin(); it != checks.end();) {
+                        if ((int64_t) it->ids.size() > keep_at) {
+                            pc.checks.push_back(std::move(*it));
+                            it = checks.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                    std::sort(pc.checks.begin(), pc.checks.end(),
+                              [](const ConvCheckpoint& a, const ConvCheckpoint& b) { return a.ids.size() > b.ids.size(); });
+                    if (pc.checks.size() > 2) pc.checks.resize(2);
+                    std::reverse(pc.checks.begin(), pc.checks.end());
+                    pc.used = ++park_clock;
+                    const uint64_t need = pc.bytes();
+                    if (!ok) {
+                        cudaGetLastError();
+                        std::fprintf(stderr, "mantissa serve: setting a conversation of %lld tokens aside failed; it will be "
+                                             "read again when it returns\n", (long long) L);
+                    } else if (need > park_cap) {
+                        std::fprintf(stderr, "mantissa serve: a conversation of %lld tokens (%.0f MiB) is larger than the RAM "
+                                             "for conversations set aside (--park-gb)\n", (long long) L, need / 1048576.0);
+                    } else {
+                        uint64_t total = need;
+                        for (const ParkedConv& q : parked) total += q.bytes();
+                        while (total > park_cap && !parked.empty()) {   // the least recently used leaves
+                            auto old = std::min_element(parked.begin(), parked.end(),
+                                                        [](const ParkedConv& a, const ParkedConv& b) { return a.used < b.used; });
+                            total -= old->bytes();
+                            parked.erase(old);
+                        }
+                        parked.push_back(std::move(pc));
+                        std::fprintf(stderr, "mantissa serve: a conversation of %lld tokens set aside in RAM (%.0f MiB in "
+                                             "%.0f ms; %zu set aside, %.0f MiB)\n", (long long) L, need / 1048576.0,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - pt0).count(), parked.size(),
+                                     total / 1048576.0);
+                    }
+                }
+                if (best >= 0) {
+                    const Clock::time_point pt0 = Clock::now();
+                    std::string perr;
+                    bool ok = true;
+                    for (int64_t i = 0; ok && i < g.n_qsa_layers(); ++i)
+                        ok = park_load_layer(ss.qsa_states[i], park_qs, keep_at, back.layers[(size_t) i], main_cs, perr);
+                    if (ok && s_mtp) ok = park_load_layer(mtp.kv_state(), park_qs, keep_at, back.mtp, main_cs, perr);
+                    if (ok && !checkpoint_restore(back.state, ss, g)) { ok = false; perr = "restoring its running state failed"; }
+                    if (!ok) {
+                        // the arena is in between: this request reads its prompt from the start
+                        cudaGetLastError();
+                        std::fprintf(stderr, "mantissa serve: bringing a conversation back from RAM failed (%s); reading it "
+                                             "again\n", perr.c_str());
+                        live_ok = false;
+                        checks.clear();
+                    } else {
+                        // the arena's checkpoints inside the cells kept hold for it too (the shared system prompt's)
+                        std::vector<ConvCheckpoint> chain = std::move(back.checks);
+                        for (ConvCheckpoint& c : checks)
+                            if ((int64_t) c.ids.size() <= keep_at && common(c.ids, back.state.ids) == (int64_t) c.ids.size() &&
+                                std::none_of(chain.begin(), chain.end(),
+                                             [&](const ConvCheckpoint& k) { return k.ids.size() == c.ids.size(); }))
+                                chain.push_back(std::move(c));
+                        std::sort(chain.begin(), chain.end(),
+                                  [](const ConvCheckpoint& a, const ConvCheckpoint& b) { return a.ids.size() < b.ids.size(); });
+                        for (ConvCheckpoint& c : chain) c.used = ++check_clock;
+                        checks = std::move(chain);
+                        live = std::move(back.state.ids);
+                        live_imgs = std::move(back.state.imgs);
+                        live_ok = true;
+                        std::fprintf(stderr, "mantissa serve: a conversation of %zu tokens back from RAM in %.0f ms (cells "
+                                             "from %lld copied; %zu set aside)\n", live.size(),
+                                     std::chrono::duration<double, std::milli>(Clock::now() - pt0).count(),
+                                     (long long) keep_at, parked.size());
+                    }
+                }
             }
             int64_t resume = 0;
             bool from_live = false;
