@@ -1920,6 +1920,15 @@ struct Engine {
 
         L.resize(c.n_layers);
         size_t host_bytes = 0;
+        // the experts in pinned memory up to a cap, the rest pageable (the CPU lane computes those): under Windows
+        // pinned memory past ~40% of the RAM starved the driver, so Flint 1.1's 20 GB of experts on the 31 GB laptop
+        // ended in a CUDA out of memory at load. MANTISSA_PIN_LIMIT_GB sets the cap (0: none pinned), as for Qwen4
+        size_t pin_cap = SIZE_MAX, pinned_bytes = 0;
+#if defined(_WIN32)
+        if (const uint64_t ram = g4cpu::ram_bytes(); ram > 0) pin_cap = (size_t) (ram / 100 * 40);
+#endif
+        if (const char* v = std::getenv("MANTISSA_PIN_LIMIT_GB"); v && *v && std::atof(v) >= 0)
+            pin_cap = (size_t) (std::atof(v) * 1073741824.0);
         for (int i = 0; i < c.n_layers; ++i) {
             Layer& l = L[i];
             const std::string p = "blk." + std::to_string(i) + ".";
@@ -2047,7 +2056,9 @@ struct Engine {
                     }
                 };
                 void* hp = nullptr;
-                if (cudaHostAlloc(&hp, all, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+                if (pinned_bytes + all <= pin_cap &&
+                    cudaHostAlloc(&hp, all, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+                    pinned_bytes += all;
                     l.pinned = true;
                     l.host_gu = (uint8_t*) hp;
                     l.host_dn = l.host_gu + l.gu_bytes * c.n_expert;
@@ -2227,23 +2238,28 @@ struct Engine {
                                                              std::to_string(cpu_max_t) + " tokens").c_str()
                                                        : "off");
         // the link's speed, host to device, from pinned memory (what a missed expert costs)
+        // (from the first layer whose experts are pinned: with a cap, or the first layers dense, it need not be 0)
         double pcie_gbs = 0;
-        if (n_slots > 0 && L[0].pinned) {
+        const Layer* pl = nullptr;
+        for (const Layer& l : L)
+            if (!l.dense && l.pinned) { pl = &l; break; }
+        if (n_slots > 0 && pl) {
             const size_t n = std::min<size_t>(slot_bytes * 16, cache_bytes);
-            CK(cudaMemcpyAsync(cache, L[0].host_gu, std::min(n, L[0].gu_bytes * c.n_expert), cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(cache, pl->host_gu, std::min(n, pl->gu_bytes * c.n_expert), cudaMemcpyHostToDevice, s));
             CK(cudaStreamSynchronize(s));
             const double t1 = now_s();
             for (int r = 0; r < 4; ++r)
-                CK(cudaMemcpyAsync(cache, L[0].host_gu, std::min(n, L[0].gu_bytes * c.n_expert), cudaMemcpyHostToDevice, s));
+                CK(cudaMemcpyAsync(cache, pl->host_gu, std::min(n, pl->gu_bytes * c.n_expert), cudaMemcpyHostToDevice, s));
             CK(cudaStreamSynchronize(s));
-            pcie_gbs = 4.0 * std::min(n, L[0].gu_bytes * c.n_expert) / (now_s() - t1) / 1e9;
+            pcie_gbs = 4.0 * std::min(n, pl->gu_bytes * c.n_expert) / (now_s() - t1) / 1e9;
         }
         // (zeros: every slot's MMQ padding, the probe's bytes gone)
         if (n_slots > 0) {
             CK(cudaMemsetAsync(cache, 0, cache_bytes, s));
             CK(cudaStreamSynchronize(s));
         }
-        std::fprintf(stderr, "gemma4: host to GPU %.1f GB/s\n", pcie_gbs);
+        if (pl) std::fprintf(stderr, "gemma4: host to GPU %.1f GB/s\n", pcie_gbs);
+        else std::fprintf(stderr, "gemma4: host to GPU not measured, no experts in pinned memory\n");
         // the experts the last runs used most, after the zeros: before them (as up to 60f52cee) the cache's map said
         // they were there while their slots held zeros - and the probe's bytes - so a warm start answered wrong
         if (const char* v = std::getenv("MANTISSA_G4_WARM"); v && *v) warm_path = v;
@@ -2272,11 +2288,11 @@ struct Engine {
         }
         std::fprintf(stderr,
                      "gemma4: %d layers, %d wide, %d experts (%d a token), vocab %d; on the GPU %.2f GiB of weights + KV, "
-                     "an expert cache of %d slots (%.2f GiB, %.1f%% of the experts); experts in host memory %.2f GiB (%s); "
+                     "an expert cache of %d slots (%.2f GiB, %.1f%% of the experts); experts in host memory %.2f GiB (%.2f pinned); "
                      "loaded in %.1f s\n",
                      c.n_layers, c.n_embd, c.n_expert, c.n_used, c.n_vocab, vram_weights / 1073741824.0, n_slots,
                      cache_bytes / 1073741824.0, 100.0 * n_slots / (c.n_layers * c.n_expert),
-                     host_bytes / 1073741824.0, all_pinned ? "pinned" : "pageable", now_s() - t0);
+                     host_bytes / 1073741824.0, pinned_bytes / 1073741824.0, now_s() - t0);
         if (std::getenv("MANTISSA_G4_LANE_BENCH")) lane_bench();
     }
 
@@ -4249,7 +4265,8 @@ struct Engine {
         CK(cudaMalloc(&nx_keep, (size_t) nx_keep_cap * E * 4));
         CK(cudaMalloc(&bb, (size_t) E * 4));
         vram_weights += (size_t) (nx_keep_cap + 1) * E * 4;
-        std::fprintf(stderr, "gemma4: MTP from the GGUF's own block (layer %d)\n", n_trunk);
+        if (nextn_file.empty()) std::fprintf(stderr, "gemma4: MTP from the GGUF's own block (layer %d)\n", n_trunk);
+        else std::fprintf(stderr, "gemma4: MTP from %s (layer %d)\n", nextn_file.c_str(), n_trunk);
     }
 
     // the block's input for T rows: eh_proj([enorm(emb), hnorm(hrows)]) into h (x, o and emb's buffer are used)
