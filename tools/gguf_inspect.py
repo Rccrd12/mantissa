@@ -471,7 +471,7 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
         report["engine"] = None                       # (per-layer embeddings, E2B / E4B: gemma4_main.cu refuses them)
     if report["engine"] is None and n_expert and arch not in ENGINES and {b["block"] for b in blocks} <= MOE_ENGINE_BLOCKS:
         report["engine"] = ("mantissa-gemma4 --arch-untested (the MoE engine: every block is one it composes; " + str(arch) +
-                            " not checked against llama.cpp yet)")
+                            " not checked against llama.cpp yet: the server checks it at its first load, serve/arch_check.py)")
     if arch not in ENGINE_TYPES and report["engine"] and "MoE engine" in report["engine"]:
         # (the MoE engine reads every type Gemma 4's path reads)
         exp_ok, dense_ok = ENGINE_TYPES["gemma4"]

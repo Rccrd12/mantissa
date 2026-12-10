@@ -1300,6 +1300,8 @@ struct Engine {
     bool attn_blocks = false;
     // --arch-untested: an architecture not in load()'s checked list, composed from its ModelSpec all the same
     bool any_arch = false;
+    bool arch_checked = true;   // (false: its architecture is not in kChecked - the server checks it, PPL)
+    std::string arch_name;
     void* blk_scratch = nullptr;
     // pictures (--serve --vision): a pass's rows that come from the vision encoder (unscaled, in place of the token's
     // embedding; nullptr: the token's), and the image's positions in the pass (its tokens attend both ways on the
@@ -1770,6 +1772,8 @@ struct Engine {
         if (std::find(std::begin(kChecked), std::end(kChecked), an) == std::end(kChecked) && !any_arch)
             die("architecture " + an + ": not checked in this engine yet (it runs gemma4, qwen3moe and deepseek2; "
                 "--arch-untested tries it when its layers are of the kinds the engine composes - tools/gguf_inspect.py)");
+        arch_checked = std::find(std::begin(kChecked), std::end(kChecked), an) != std::end(kChecked);
+        arch_name = an;
         const std::string A = arch->s + ".";
         c.gemma = arch->s == "gemma4";
         // the layers as ModelSpec reads them (src/core/model_spec.cpp: the description the engines share), checked
@@ -4363,7 +4367,8 @@ int main(int argc, char** argv) {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
                       "                [--cache-gb G] [--max-context N] [--chunk 256] [--eos a,b] [--profile]\n"
                       "                [--prompt-chunk N (a prompt's passes without pictures; -1 the largest that fits, 0 chunk's)]\n"
-                      "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2] [--arch-untested]\n"
+                      "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]\n"
+                      "                [--arch-untested (INFO arch_checked=0: --serve's PPL SKIP IDS lets the server check it)]\n"
                       "                [--mtp ASSISTANT.gguf [--mtp-k 2] [--mtp-min-p 0.6]] [--suffix 3 (0: off)] [--suffix-k 3]\n"
                       "                [--attn-blocks 1 (the attention through the shared GQA block, src/blocks)]\n"
                       "                [--vision (--serve takes pictures: GENI requests, embeddings from mantissa-vision)]");
@@ -4585,9 +4590,9 @@ int main(int argc, char** argv) {
     std::string mname = e.c.gemma ? "Gemma-4" : e.spec.name.empty() ? e.spec.arch : e.spec.name;
     for (char& ch : mname) if (ch == ' ') ch = '-';
     std::printf("INFO engine=gemma4 engine_kind=gemma4 model=%s ctx=%d experts_cached=%d cpu_lane=%d mtp=%d "
-                "mtp_min_p=%.2f lookup=%d tune=cpu_lane,mtp_min_p",
+                "mtp_min_p=%.2f lookup=%d tune=cpu_lane,mtp_min_p arch=%s arch_checked=%d",
                 mname.c_str(), max_ctx, e.n_slots, e.pool ? e.pool->size() : 0, mtp.empty() ? 0 : 1, e.m_min_p,
-                suffix_k > 0 ? suffix_min : 0);
+                suffix_k > 0 ? suffix_min : 0, e.arch_name.c_str(), e.arch_checked ? 1 : 0);
     if (vision) std::printf(" vision=on vision_lend=%llu", (unsigned long long) e.vision_lend_bytes(vis_need));
     std::printf("\n");
     std::printf("READY %d stop\n", max_ctx);
@@ -4638,6 +4643,52 @@ int main(int argc, char** argv) {
             std::string err;
             if (e.reclaim_cache(err)) std::printf("VRECLAIMED\n");
             else std::printf("ERR %s\n", err.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        // PPL SKIP IDS: how well the model predicts a text, for the server's check of an architecture not checked here
+        // (INFO arch_checked=0) at its first load - each token after the first SKIP scored against the logits of the
+        // tokens before it: PPL <mean negative log-likelihood> <best-guess hits> <tokens scored>.  The KV cache is
+        // written over, so the next GEN reads its prompt from the start.
+        if (cmd == "PPL") {
+            long skip = 0;
+            std::string ids_s;
+            ss >> skip >> ids_s;
+            const std::vector<int> ids = parse_ids(ids_s);
+            if (ids.size() < 2 || (int) ids.size() > max_ctx || skip < 0 || skip >= (long) ids.size() - 1) {
+                std::printf("ERR PPL needs SKIP and at least SKIP + 2 ids, the engine holding %d\n", max_ctx);
+                std::fflush(stdout);
+                continue;
+            }
+            std::string err;
+            if (!e.reclaim_cache(err)) { std::printf("ERR %s\n", err.c_str()); std::fflush(stdout); continue; }
+            ctx_ids.clear();
+            ctx_img.clear();
+            e.lane_on = true;
+            e.lite = 0;   // (every row's logits back to the host)
+            const size_t N = ids.size(), pass = (size_t) e.pass_tokens(false), R = (size_t) std::max(1, e.logit_rows);
+            size_t p = 0;
+            for (size_t n = 0; p < (size_t) skip; p += n) {
+                n = std::min((size_t) skip - p, pass);
+                e.forward(ids.data() + p, (int) n, (int) p, false);
+            }
+            double nll = 0;
+            long hits = 0, scored = 0;
+            for (size_t n = 0; p + 1 < N; p += n) {
+                n = std::min(N - 1 - p, R);
+                e.forward(ids.data() + p, (int) n, (int) p, true, true);
+                for (size_t r = 0; r < n; ++r) {
+                    const float* lr = e.h_logits + r * (size_t) e.c.n_vocab;
+                    const int want = ids[p + r + 1];
+                    const float mx = *std::max_element(lr, lr + e.c.n_vocab);
+                    double z = 0;
+                    for (int v = 0; v < e.c.n_vocab; ++v) z += std::exp((double) lr[v] - mx);
+                    nll += std::log(z) - ((double) lr[want] - mx);
+                    hits += (int) (std::max_element(lr, lr + e.c.n_vocab) - lr) == want;
+                    ++scored;
+                }
+            }
+            std::printf("PPL %.6f %ld %ld\n", nll / (double) std::max(1L, scored), hits, scored);
             std::fflush(stdout);
             continue;
         }
