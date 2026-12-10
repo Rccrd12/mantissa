@@ -18,9 +18,9 @@ chunk until the setup runs again, or until Prompt chunk is set to Auto in the Mo
 
 **Qwen4-35B-A3B: agents that take turns no longer read their conversations again.** The engine's KV cache holds one
 conversation, so a coding agent and its subagents, each answered in turn, read their whole conversation again at
-every turn: in a simulation of `tools/agent_bench.py`'s workload with 3 agents on the 8 GB laptop, about 90% of every
-prompt. The conversation a request would overwrite is now set aside in RAM and copied back when it returns, up to
-`MANTISSA_PARK_GB` (2 GB by default, `0` off). [SETTINGS.md](docs/SETTINGS.md#several-conversations-at-once).
+every turn. The conversation a request would overwrite is now set aside in RAM and copied back when it returns, in
+about 50 ms, up to `MANTISSA_PARK_GB` (2 GB by default, `0` off). On the 8 GB laptop with 3 agents
+(`tools/agent_bench.py`): 37.1 tok/s written instead of 17.5, a turn's median 10.0 s instead of 40.5, the same answers. [SETTINGS.md](docs/SETTINGS.md#several-conversations-at-once).
 
 ## 2.0.1 (2026-12-10)
 
