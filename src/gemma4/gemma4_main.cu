@@ -152,6 +152,56 @@ __global__ void k_add_rms(const float* __restrict__ base, const float* __restric
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = (base[i] + x[i] * r * w[i]) * s;
 }
 
+// Gemma 4's norms around a decode pass's feed-forward, fused (one launch each where there were four; each value the
+// same expression, the same block sums, so the same bits):
+// mid: a = base + rms(x) * w_pa (k_add_rms), then y = rms(a) * w_ffn, rt = rms(a) * w_rt * rt_scale, z = rms(a) * w_pre
+__global__ void k_g4_mid(const float* __restrict__ base, const float* __restrict__ x, const float* __restrict__ w_pa,
+                         float* __restrict__ a, const float* __restrict__ w_ffn, float* __restrict__ y,
+                         const float* __restrict__ w_rt, float rt_scale, float* __restrict__ rt,
+                         const float* __restrict__ w_pre, float* __restrict__ z, int n, float eps) {
+    const size_t o = (size_t) blockIdx.x * n;
+    base += o; x += o; a += o; y += o; rt += o; z += o;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += x[i] * x[i];
+    ss = block_sum(ss);
+    const float r = rsqrtf(ss / n + eps);
+    const float s1 = 1.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) a[i] = (base[i] + x[i] * r * w_pa[i]) * s1;
+    float s2 = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s2 += a[i] * a[i];
+    s2 = block_sum(s2);
+    const float r2 = rsqrtf(s2 / n + eps), r2s = rsqrtf(s2 / n + eps) * rt_scale;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        y[i] = a[i] * r2 * w_ffn[i];
+        rt[i] = a[i] * r2s * w_rt[i];
+        z[i] = a[i] * r2 * w_pre[i];
+    }
+}
+// end: f = rms(mlp) * w1 + rms(moe) * w2, h = (a + rms(f) * w3) * out_scale
+__global__ void k_g4_end(const float* __restrict__ mlp, const float* __restrict__ moe, const float* __restrict__ a,
+                         const float* __restrict__ w1, const float* __restrict__ w2, const float* __restrict__ w3,
+                         float* __restrict__ f, float* __restrict__ h, int n, float eps,
+                         const float* __restrict__ out_scale) {
+    const size_t o = (size_t) blockIdx.x * n;
+    mlp += o; moe += o; a += o; f += o; h += o;
+    float s1 = 0.0f, s2 = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s1 += mlp[i] * mlp[i];
+    s1 = block_sum(s1);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s2 += moe[i] * moe[i];
+    s2 = block_sum(s2);
+    const float r1 = rsqrtf(s1 / n + eps) * 1.0f, r2 = rsqrtf(s2 / n + eps) * 1.0f;
+    float s3 = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float m1 = mlp[i] * r1 * w1[i], m2 = moe[i] * r2 * w2[i];
+        f[i] = m1 + m2;
+        s3 += f[i] * f[i];
+    }
+    s3 = block_sum(s3);
+    const float r3 = rsqrtf(s3 / n + eps);
+    const float sc = out_scale ? out_scale[0] : 1.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) h[i] = (a[i] + f[i] * r3 * w3[i]) * sc;
+}
+
 __global__ void k_add(const float* a, const float* b, float* y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = a[i] + b[i];
@@ -1783,6 +1833,7 @@ struct Engine {
         dev_init();
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_MLP_AFTER")) mlp_after = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_FUSE_NORMS")) norms_fused = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_LANE_SKIP")) lane_skip = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_LANE_FUSE")) lane_fuse = std::atoi(v) != 0;
         if (pool)
@@ -2592,6 +2643,7 @@ struct Engine {
     float* attn_part = nullptr;
     bool attn_dec = true;   // k_attn_dec for a decode pass (MANTISSA_G4_ATTN_DEC=0: k_attn)
     bool mlp_after = true;  // a dev pass's dense MLP after the CPU lane is rung
+    bool norms_fused = true;
     // MANTISSA_G4_LANE_SKIP=1, for timing only: the CPU lane's experts skipped (their sum zero, the text wrong) - what
     // a token costs the GPU alone
     bool lane_skip = false;
@@ -2914,6 +2966,9 @@ struct Engine {
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
             if (li == 0) mark(4);
             chk_layer = li;
+            // a dev pass's norms around the feed-forward in two kernels (k_g4_mid, k_g4_end; MANTISSA_G4_FUSE_NORMS=0:
+            // one by one)
+            const bool fuse_norms = c.gemma && dev_pass && !l.dense && !l.mla && !attn_blocks && norms_fused;
             chk_what = "attention";
             // attention
             if (l.mla) {
@@ -3002,19 +3057,23 @@ struct Engine {
                 mv(l.o, att, o, T);
             }
             if (c.gemma) {
-                k_add_rms<<<T, TB, 0, s>>>(h, o, l.post_attn, a, E, c.eps, nullptr);
+                if (fuse_norms)
+                    k_g4_mid<<<T, TB, 0, s>>>(h, o, l.post_attn, a, l.ffn_norm, y, l.router_scale,
+                                               1.0f / std::sqrt((float) E), rt, l.pre_ffw2, z, E, c.eps);
+                else
+                    k_add_rms<<<T, TB, 0, s>>>(h, o, l.post_attn, a, E, c.eps, nullptr);
             } else {
                 k_add<<<nblk(T * E), TB, 0, s>>>(h, o, a, T * E);
             }
             mark(0);
             chk_what = "dense MLP";
             auto dense_mlp = [&] {   // Gemma 4's dense MLP, beside the experts on the same input
-                rms(a, l.ffn_norm, y, E, T);
+                if (!fuse_norms) rms(a, l.ffn_norm, y, E, T);
                 mv(l.gate, y, g1, T);
                 mv(l.up, y, u1, T, true);
                 k_gelu_mul<<<nblk(T * l.gate.n_out), TB, 0, s>>>(g1, u1, m1, T * l.gate.n_out);
                 mv(l.down, m1, mlp, T);
-                rms(mlp, l.post_ffw1, mlp, E, T);
+                if (!fuse_norms) rms(mlp, l.post_ffw1, mlp, E, T);
             };
             // a dev pass rings the CPU lane first and runs the dense MLP while it works (MANTISSA_G4_MLP_AFTER=0: before)
             const bool mlp_late = c.gemma && dev_pass && !l.dense && mlp_after;
@@ -3038,7 +3097,7 @@ struct Engine {
                 else rms(a, rl_.ffn_norm, dst, E, rows);
             };
             chk_what = "router";
-            router_in(l, rt, T);
+            if (!fuse_norms) router_in(l, rt, T);
             mv(l.router, rt, rl, T);
             chk_what = "experts";
             if (!c.gemma) CK(cudaMemcpyAsync(z, rt, (size_t) T * E * 4, cudaMemcpyDeviceToDevice, s));   // (the experts')
@@ -3048,7 +3107,7 @@ struct Engine {
                 mv(L[li + 1].router, rt, rl + c.n_expert, 1);
                 CK(cudaMemcpyAsync(h_rl + c.n_expert, rl + c.n_expert, (size_t) c.n_expert * 4, cudaMemcpyDeviceToHost, s));
             }
-            if (c.gemma) rms(a, l.pre_ffw2, z, E, T);
+            if (c.gemma && !fuse_norms) rms(a, l.pre_ffw2, z, E, T);
             if (dev_pass) {
                 dev_experts(li, T, moe, mlp_late ? std::function<void()>(dense_mlp) : std::function<void()>());
             } else {
@@ -3213,7 +3272,9 @@ struct Engine {
                 }
             }
             mark(3);
-            if (c.gemma) {
+            if (c.gemma && fuse_norms) {
+                k_g4_end<<<T, TB, 0, s>>>(mlp, moe, a, l.post_ffw1, l.post_ffw2, l.post_ffw, f, h, E, c.eps, l.out_scale);
+            } else if (c.gemma) {
                 rms(moe, l.post_ffw2, moe, E, T);
                 k_add<<<nblk(T * E), TB, 0, s>>>(mlp, moe, f, T * E);
                 k_add_rms<<<T, TB, 0, s>>>(a, f, l.post_ffw, h, E, c.eps, l.out_scale);
