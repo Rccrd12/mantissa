@@ -25,7 +25,9 @@ int main() {
     struct T { int type, be, bb; const char* name; };
     const T types[] = {{2, 32, 18, "Q4_0"}, {3, 32, 20, "Q4_1"}, {6, 32, 22, "Q5_0"}, {7, 32, 24, "Q5_1"},
                        {8, 32, 34, "Q8_0"}, {12, 256, 144, "Q4_K"}, {13, 256, 176, "Q5_K"}, {14, 256, 210, "Q6_K"},
-                       {20, 32, 18, "IQ4_NL"}, {23, 256, 136, "IQ4_XS"}, {11, 256, 110, "Q3_K"}};
+                       {20, 32, 18, "IQ4_NL"}, {23, 256, 136, "IQ4_XS"}, {11, 256, 110, "Q3_K"},
+                       {10, 256, 84, "Q2_K"}, {16, 256, 66, "IQ2_XXS"}, {17, 256, 74, "IQ2_XS"},
+                       {18, 256, 98, "IQ3_XXS"}, {21, 256, 110, "IQ3_S"}, {22, 256, 82, "IQ2_S"}};
     for (const T& t : types) {
         for (int n : {704, 2816}) {
             if (n % t.be) continue;
@@ -38,6 +40,7 @@ int main() {
                     uint8_t* p = W.data() + r * rb + (size_t) b * t.bb;
                     if (t.type == 14) put_h(p + 208, 0.001f * (1 + nd(rng) * 0.1f));
                     else if (t.type == 11) put_h(p + 108, 0.002f * (1 + nd(rng) * 0.1f));
+                    else if (t.type == 10) { put_h(p + 80, 0.002f * (1 + nd(rng) * 0.1f)); put_h(p + 82, 0.002f * nd(rng)); }
                     else {
                         put_h(p, 0.01f * nd(rng));
                         if (t.type == 3 || t.type == 7 || t.type == 12 || t.type == 13) put_h(p + 2, 0.02f * nd(rng));
@@ -49,21 +52,33 @@ int main() {
             g4cpu::quantize(x.data(), n, q);
             std::vector<float> a(rowsn), b(rowsn);
             g4cpu::rows(t.type, W.data(), rb, 0, rowsn, q, a.data());
-            g4cpu::rows_scalar(t.type, W.data(), rb, 0, rowsn, q, b.data());
-            // against the scale of a row's sum, |w| . |x|: int8 activations are off by ~1/254 of each |x|
-            double worst = 0;
-            std::vector<float> wr(n);
-            for (int r = 0; r < rowsn; ++r) {
-                g4cpu::dequant_row(t.type, W.data() + r * rb, n, wr.data());
-                double mag = 0;
-                for (int i = 0; i < n; ++i) mag += std::fabs((double) wr[i] * x[i]);
-                worst = std::fmax(worst, std::fabs(a[r] - b[r]) / (mag + 1e-30));
+            const bool has_ref = g4cpu::rows_scalar(t.type, W.data(), rb, 0, rowsn, q, b.data());
+            if (!has_ref) {
+                // (no dequantizer here for Q2_K and the i-quants: their kernels are ggml's AVX2 dots to the bit,
+                // the Qwen4 engine's tests check them against ggml-cpu; here each sum must be finite and rows_multi
+                // must give rows()'s bits, below)
+                bool fin = true;
+                for (float v : a) fin &= std::isfinite(v);
+                ++checks;
+                if (!fin) ++fails;
+                std::printf("%s %-20s n %4d: finite sums%s\n", fin ? "ok  " : "FAIL", t.name, n,
+                            g4cpu::fast(t.type) ? "" : " (not a fast type)");
+            } else {
+                // against the scale of a row's sum, |w| . |x|: int8 activations are off by ~1/254 of each |x|
+                double worst = 0;
+                std::vector<float> wr(n);
+                for (int r = 0; r < rowsn; ++r) {
+                    g4cpu::dequant_row(t.type, W.data() + r * rb, n, wr.data());
+                    double mag = 0;
+                    for (int i = 0; i < n; ++i) mag += std::fabs((double) wr[i] * x[i]);
+                    worst = std::fmax(worst, std::fabs(a[r] - b[r]) / (mag + 1e-30));
             }
             ++checks;
             const bool ok = worst < 0.01;
             if (!ok) ++fails;
             std::printf("%s %-20s n %4d: worst relative error %.2e%s\n", ok ? "ok  " : "FAIL", t.name, n, worst,
                         g4cpu::fast(t.type) ? "" : " (not a fast type)");
+            }
             // a slice of the rows (an odd start, a count not a multiple of 4): the same values as the whole
             std::vector<float> c(rowsn);
             g4cpu::rows(t.type, W.data(), rb, 5, 16, q, c.data());
@@ -71,6 +86,27 @@ int main() {
             for (int r = 5; r < 16; ++r) same &= c[r - 5] == a[r];
             ++checks;
             if (!same) { ++fails; std::printf("FAIL %-20s n %4d: rows 5..15 alone differ from the whole\n", t.name, n); }
+            // rows_multi, 1 to 5 activations against the same rows (the lane's call): each the bits rows() gives it
+            for (int nx = 1; nx <= 5; ++nx) {
+                std::vector<std::vector<float>> xv(nx, std::vector<float>(n));
+                std::vector<g4cpu::Q8> qv(nx);
+                std::vector<std::vector<float>> ov(nx, std::vector<float>(rowsn)), rv(nx, std::vector<float>(rowsn));
+                std::vector<const g4cpu::Q8*> xp(nx);
+                std::vector<float*> op(nx);
+                for (int k = 0; k < nx; ++k) {
+                    for (auto& v : xv[k]) v = nd(rng) + 0.3f;
+                    g4cpu::quantize(xv[k].data(), n, qv[k]);
+                    xp[k] = &qv[k];
+                    op[k] = ov[k].data();
+                    g4cpu::rows(t.type, W.data(), rb, 0, rowsn, qv[k], rv[k].data());
+                }
+                g4cpu::rows_multi(t.type, W.data(), rb, 0, rowsn, xp.data(), nx, op.data());
+                bool eq = true;
+                for (int k = 0; k < nx; ++k)
+                    for (int r = 0; r < rowsn; ++r) eq &= std::memcmp(&ov[k][r], &rv[k][r], 4) == 0;
+                ++checks;
+                if (!eq) { ++fails; std::printf("FAIL %-20s n %4d: rows_multi of %d differs from rows\n", t.name, n, nx); }
+            }
         }
     }
     // the pool: batches of 1..40 items, each item counted once (4 threads and 16: a worker late from one batch must

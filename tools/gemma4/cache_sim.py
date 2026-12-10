@@ -92,6 +92,73 @@ def sim_lfu(passes, slots, decode, decay=0.98):
     return miss
 
 
+def sim_lane(passes, slots, decode, decay=0.98, gain=1.5, cap=8, per_layer_cap=2, floor=0.0, layers=30,
+             recent=False, best=True):
+    """The engine's decode path (MANTISSA_G4_DEV_ROUTE): a decode pass computes its cached experts on the GPU and
+    the rest on the CPU, and admits none of them during the pass; between passes up to per_layer_cap a layer and cap
+    in all of the CPU's are copied in (landed by the next pass), each only when its decayed use is gain times the
+    victim's (always into a free slot).  floor: each layer keeps at least floor * slots / layers slots - the victim is
+    one of a layer holding more, or of the layer itself once it holds its floor (1: each layer its equal share).
+    recent: the score is the last pass that used it (LRU) instead of the decayed count.  best: the CPU's experts are
+    taken most used first over all layers (else in the layers' order, as the engine did before: with a cap the first
+    layers took every copy).  The passes before the first decode one fill the cache as sim_lfu does.
+    -> (CPU experts, copies) over the decode passes."""
+    score = defaultdict(float)
+    cache = set()
+    by_layer = defaultdict(set)
+    fl = int(floor * slots / layers)
+    scale = 1.0
+    cpu = adm = 0
+    for pi, (_, _, need) in enumerate(passes):
+        scale /= decay
+        if not decode[pi]:
+            for li, keys in enumerate(need):
+                for k in keys:
+                    score[k] = pi if recent else score[k] + scale
+                    if k in cache:
+                        continue
+                    if len(cache) >= slots:
+                        cur = set(keys)
+                        victim = min((x for x in cache if x not in cur), key=score.__getitem__)
+                        cache.discard(victim)
+                        by_layer[victim // 256].discard(victim)
+                    cache.add(k)
+                    by_layer[li].add(k)
+            continue
+        missed = []
+        for li, keys in enumerate(need):
+            for k in keys:
+                score[k] = pi if recent else score[k] + scale
+                if k not in cache:
+                    cpu += 1
+                    missed.append((li, k))
+        n_all = 0
+        n_layer = defaultdict(int)
+        fresh = set()
+        if best:
+            missed.sort(key=lambda m: -score[m[1]])
+        for li, k in missed:
+            if n_all >= cap or n_layer[li] >= per_layer_cap:
+                continue
+            if len(cache) >= slots:
+                pool = [x for l2, ks in by_layer.items() if len(ks) > fl or (l2 == li and len(ks) >= fl)
+                        for x in ks if x not in fresh]
+                if not pool:
+                    continue
+                victim = min(pool, key=score.__getitem__)
+                if not recent and score[k] < gain * score[victim]:
+                    continue
+                cache.discard(victim)
+                by_layer[victim // 256].discard(victim)
+            cache.add(k)
+            by_layer[li].add(k)
+            fresh.add(k)
+            n_all += 1
+            n_layer[li] += 1
+            adm += 1
+    return cpu, adm
+
+
 def sim_opt(passes, slots, decode):
     stream = list(requests(passes))
     nxt = [0] * len(stream)
@@ -132,6 +199,7 @@ def main():
     ap.add_argument("--used", type=int, default=8)
     ap.add_argument("--mb", type=float, default=4.6, help="MB an expert copies (Gemma 4 26B-A4B UD-Q4_K_XL: ~4.6)")
     ap.add_argument("--gbps", type=float, default=6.7, help="host to GPU GB/s")
+    ap.add_argument("--lane", action="store_true", help="also the decode path's lane: CPU experts and copies a token")
     a = ap.parse_args()
     sizes = sorted({a.slots // 2, a.slots, int(a.slots * 1.5), a.slots * 2})
     for path in a.traces:
@@ -151,6 +219,33 @@ def main():
                 m = f() / max(n_dec, 1)
                 row.append(f"{name} {m:5.1f} ({m * a.mb / a.gbps:4.1f} ms)")
             print(f"  {slots:5d} slots, misses a token: " + "  ".join(row))
+
+        if a.lane:
+            print("  the decode path's lane: CPU experts a token / copies a token / hits, at --slots")
+            configs = [("layer order g1.5 cap8 2/l", dict(best=False)),
+                       ("now: best g1.5 cap8 2/l", dict()),
+                       ("best g1.5 cap16 2/l", dict(cap=16)),
+                       ("best g1.2 cap16 4/l", dict(gain=1.2, cap=16, per_layer_cap=4)),
+                       ("best .99 g1.5 cap16 4/l", dict(decay=0.99, cap=16, per_layer_cap=4)),
+                       ("best .995 g1.5 cap16 4/l", dict(decay=0.995, cap=16, per_layer_cap=4)),
+                       ("best .96 g1.5 cap16 4/l", dict(decay=0.96, cap=16, per_layer_cap=4)),
+                       ("floor .5 g1.2 cap16 4/l", dict(floor=0.5, gain=1.2, cap=16, per_layer_cap=4)),
+                       ("floor .8 g1.2 cap16 4/l", dict(floor=0.8, gain=1.2, cap=16, per_layer_cap=4)),
+                       ("floor 1 g1.2 cap16 4/l", dict(floor=1.0, gain=1.2, cap=16, per_layer_cap=4)),
+                       ("floor 1 g1.5 cap8 2/l", dict(floor=1.0)),
+                       ("floor 1 g1.5 cap16 4/l", dict(floor=1.0, cap=16, per_layer_cap=4)),
+                       ("floor 1 g1.2 cap32 8/l", dict(floor=1.0, gain=1.2, cap=32, per_layer_cap=8)),
+                       ("floor 1 .99 g1.2 cap16 4/l", dict(floor=1.0, decay=0.99, gain=1.2, cap=16, per_layer_cap=4)),
+                       ("floor .8 .99 g1.2 cap16 4/l", dict(floor=0.8, decay=0.99, gain=1.2, cap=16, per_layer_cap=4)),
+                       ("lru all misses", dict(recent=True, cap=1 << 30, per_layer_cap=1 << 30)),
+                       ("lru floor 1 cap32 8/l", dict(recent=True, floor=1.0, cap=32, per_layer_cap=8))]
+            req_tok = req / max(n_dec, 1)
+            for slots in (a.slots, int(a.slots * 1.2), int(a.slots * 1.4)):
+                for name, kw in configs:
+                    cpu, adm = sim_lane(passes, slots, decode, layers=a.layers, **kw)
+                    c, d = cpu / max(n_dec, 1), adm / max(n_dec, 1)
+                    print(f"  {slots:5d} {name:26s} cpu {c:6.1f}  copies {d:5.1f}  hits {100 * (1 - c / req_tok):4.1f}%"
+                          f"  cpu+copies {c + d:6.1f}")
     return 0
 
 

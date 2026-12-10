@@ -133,11 +133,12 @@ class SignalGroup(unittest.TestCase):
 class LearnedExperts(unittest.TestCase):
     QWEN = {"exe": "build/mantissa", "args": ["--pack", "p", "--expert-profile", "p/expert-profile.bin"]}
     IK2 = {"exe": "build/mantissa-ik2", "args": ["--model", "m.gguf"]}
+    MOE = {"exe": "build/mantissa-gemma4", "args": ["--model", "m.gguf"]}
 
     def env(self, cfg, config="/x/configs/qwen4-iq4.json", **extra):
         with unittest.mock.patch.dict(os.environ, {}, clear=False):
             for k in ("MANTISSA_LEARNED_EXPERTS", "STRATA_LEARNED_EXPERTS", "MAYA_LEARNED_EXPERTS", "IK2_WARM",
-                      "IK2_WARM_SAVE", "MANTISSA_EXPERT_PROFILE_LEARNED"):
+                      "IK2_WARM_SAVE", "MANTISSA_EXPERT_PROFILE_LEARNED", "MANTISSA_G4_WARM"):
                 os.environ.pop(k, None)
             os.environ.update(extra)
             return learned_experts_env(cfg, config)
@@ -165,6 +166,12 @@ class LearnedExperts(unittest.TestCase):
     def test_inkling_profile_of_ones_own(self):
         self.assertEqual(self.env(dict(self.IK2, env={"IK2_WARM": "picks.bin"}), "/x/inkling.json"), {})
         self.assertEqual(self.env(self.IK2, "/x/inkling.json", IK2_WARM="picks.bin"), {})
+
+    def test_moe_engine(self):
+        p = str(Path("/x/configs/moe.experts-learned.bin"))
+        self.assertEqual(self.env(self.MOE, "/x/configs/moe.json"), {"MANTISSA_G4_WARM": p})
+        self.assertEqual(self.env(dict(self.MOE, env={"MANTISSA_G4_WARM": "mine.bin"}), "/x/moe.json"), {})
+        self.assertEqual(self.env(self.MOE, "/x/moe.json", MANTISSA_LEARNED_EXPERTS="0"), {})
 
     def test_off(self):
         self.assertEqual(self.env(self.QWEN, MANTISSA_LEARNED_EXPERTS="0"), {})
