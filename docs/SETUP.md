@@ -20,7 +20,7 @@ takes 20-40 minutes plus the download:
    finds is checked against its published sha256 and used where it is: hard-linked into the model folder (the same
    drive: one copy on the disk), linked to (another drive), or copied after a yes when Windows allows no link (that
    needs Developer Mode). A file of the same name that is another version (unsloth uploaded it again) is named and not
-   used. What it does not find, it shows - the source, the size (28.7 to 36.2 GB in two files, by quant) and the exact `curl` commands -
+   used. What it does not find, it shows - the source, the size (27.1 to 38.5 GB in two files, by quant) and the exact `curl` commands -
    and downloads only when you answer `y` (or with `--download-model`); every file is checked against its published
    sha256. You can run the commands yourself instead, or use files you already have: `--model-dir DIR`, or
    `--import-model PATH` for files downloaded some other way (found by size and sha256, whatever their names);
@@ -38,7 +38,7 @@ takes 20-40 minutes plus the download:
    on structured output such as JSON, chosen by the text as it is written. Drafting on the Models page also offers
    either one alone;
 9. writes `mantissa-<model>.json` and `run-mantissa-<model>.sh`, offers to measure whether the drafter makes answers faster
-   on this PC (10-40 minutes; `--drafting on|off` chooses without measuring), and starts the dashboard.
+   on this PC (1-2 minutes, 54 s on an RTX 5070 Laptop; `--drafting on|off` chooses without measuring), and starts the dashboard.
 
 > **The start takes a minute or two**: the engine reads the experts into RAM and warms its caches.
 
@@ -117,7 +117,7 @@ WantedBy=multi-user.target
 | `--check` | only check this PC and exit |
 | `--yes` | take the recommended answers (the model download still needs `--download-model`) |
 | `--no-start` | set up, but do not start the dashboard |
-| `--qwen-quant KEY` | which of unsloth's Q3 / Q4 GGUFs of Qwen4-35B-A3B, without asking: `qwen4-35b-iq3_xxs` (the least RAM) to `qwen4-35b-q4_k_xl`, `qwen4-35b` = UD-Q4_K_S ([MODELS.md](MODELS.md#qwen4-35b-a3b)) |
+| `--qwen-quant KEY` | which GGUF of Qwen4-35B-A3B, without asking: `qwen4-35b-gsq-iq3_xxs` (ISTA-DASLab's GSQ-RCO IQ3_XXS, the least RAM and the choice under 10 GB of VRAM), or one of unsloth's from `qwen4-35b-iq3_xxs` to `qwen4-35b-q5_k_m`, `qwen4-35b` = UD-Q4_K_S ([MODELS.md](MODELS.md#qwen4-35b-a3b)) |
 | `--qwen-repo ORG/NAME` | Qwen4-35B-A3B's files from another Hugging Face repository than unsloth's: a fine-tune (an abliterated one, a Heretic) or someone's own quants; `--qwen-quant QUANT` picks one of its quants, else it is asked. The header is checked before the download ([MODELS.md](MODELS.md#files-of-anyone-elses)) |
 | `--qwen-gguf FILE` | a Qwen4-35B-A3B GGUF already on this PC (its first shard, when split), used where it is: the header checked, the sha256 read once, the pack written beside it |
 | `--gemma4-repo ORG/NAME` / `--inkling-repo ORG/NAME` | Gemma 4 26B-A4B's or Inkling 2 Mini's file from another Hugging Face repository than unsloth's; `--gemma4-quant` / `--inkling-quant` picks one of its quants, else it is asked. The header is checked before the download ([MODELS.md](MODELS.md#anyone-elses-inkling-2-mini-and-gemma-4-files)) |

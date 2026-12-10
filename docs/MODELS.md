@@ -47,7 +47,8 @@ same tensor types as unsloth's i-quants, chosen tensor by tensor: IQ1_M to IQ3_S
 16.2), a BF16 token embedding, BF16 `attn_k` / `attn_v` (uploaded as the Q8_0 blocks llama.cpp makes from them). Its
 first file is 15.5 GB; the second is unsloth's n-gram table, linked from a quant already here or downloaded from unsloth.
 ISTA-DASLab measure 99.6% of the full model on AIME25, GPQA-Diamond and LiveCodeBench v6. On the 8 GB laptop, against
-UD-IQ4_XS with the same engine and settings (DFlash 2, 64K, the setup's 700 MiB reserve; 3 alternated cycles, medians):
+UD-IQ4_XS with the same engine and settings (DFlash 2, 64K, the setup's 700 MiB reserve; 3 alternated cycles, medians).
+This comparison ran with DFlash 2 alone; today's speeds, with Drafting Auto, are in [the full guide](models/qwen4-35b-a3b.md#benchmarks):
 
 | | GSQ-RCO IQ3_XXS | UD-IQ4_XS |
 | --- | ---: | ---: |
@@ -69,17 +70,19 @@ take the VRAM; the setup stops there and points to Inkling 2 Mini, which runs on
 
 - **Experts:** 40 layers of 256, 8 a token. They sit in RAM (18 GiB in UD-Q4_K_S); the ones a conversation uses most stay in VRAM,
   and the rest are computed on the CPU or copied over PCIe, as the engine measures at start.
-- **Drafting:** the model's own MTP block, built by the setup from the GGUF (`tools/mtp_from_gguf.py`, its experts
-  requantized to 2 bits). Every draft is checked by the model, so the answer is the same with or without it.
-- **Context:** 16K to 256K; by default 32K up to 6 GB of VRAM, 64K for 8-12 GB, 128K from 16 GB. The KV cache is INT8, and past a few percent of the VRAM it streams from
-  pinned RAM.
+- **Drafting:** Auto by default: two drafters take turns by the text, the MTP drafter the setup builds (from the layer
+  Qwen updated on 2026-12-07, or from the GGUF's own MTP block: `tools/mtp_from_gguf.py`, its experts requantized to 2
+  bits) and RadixArk's DFlash 2 (0.8 GB, asked before the download). Without DFlash 2 the MTP drafter works alone.
+  Every draft is checked by the model, so the answer is the same with or without it.
+- **Context:** 16K to 256K; by default 32K up to 6 GB of VRAM, 64K for 8-12 GB, 128K from 16 GB. The KV cache is INT8 while it fits in VRAM (about 20K tokens on 8 GB), then 4-bit and
+  all in VRAM up to 128K on 8 GB (NVFP4 on the RTX 50 series, q4_0 on the others), then INT8 streamed from pinned RAM.
 - **Pictures:** the model's vision tower (`mmproj-F16.gguf`, 0.9 GB), read by `mantissa-vision` on the GPU only while a
   picture is encoded.
 - **Thinking levels:** none, low, high and xhigh.
-- **Measured** on an RTX 5070 Laptop 8 GB with a Core Ultra 9 285H and 32 GB of RAM: with GSQ-RCO IQ3_XXS and the
-  DFlash 2 drafter, 87.6 tok/s writing code and 58.7-69.9 on mixed prompts (the table above); with UD-IQ4_XS and the DFlash 2
-  drafter, 78-87 tok/s writing code and 57-67 tok/s on mixed prompts; with UD-Q4_K_S and the MTP drafter, 54-62 tok/s;
-  prompts read at about 900-1,300 tok/s with either. Against other engines in
+- **Measured** on an RTX 5070 Laptop 8 GB with a Core Ultra 9 285H and 32 GB of RAM, Mantissa 2.0.1 on 2026-12-09:
+  with GSQ-RCO IQ3_XXS and Drafting Auto, 95 tok/s writing code and 75-87 on chat, prompts of 2.5K to 21K tokens read at
+  1,705-2,302 tok/s. Before 2.0.1, with a single drafter: UD-IQ4_XS and DFlash 2, 78-87 tok/s writing code and 57-67 on
+  mixed prompts; UD-Q4_K_S and the MTP drafter, 54-62 tok/s. Against other engines in
   [the Qwen4 guide](models/qwen4-35b-a3b.md#against-other-engines). The other quants are not measured on 8 GB yet.
 
 Set it up with `./mantissa.sh --setup` (`START-MANTISSA.bat --setup` on Windows). Its settings: [SETTINGS.md](SETTINGS.md#qwen4-35b-a3b).
@@ -134,10 +137,10 @@ as they are. Both the original `inkling2` layout and the `inkling2_loop` layout 
 
 | Files | Size | Runs on |
 | --- | --- | --- |
-| unsloth's UD-Q4_K_XL | 17.6 GB | NVIDIA from Ampere (`sm_80`) on, Linux and Windows; 24 GB of VRAM for every expert, or 8 GB and up with the experts in RAM |
+| unsloth's UD-Q4_K_XL | 17.6 GB | NVIDIA from Ampere (`sm_80`) on, Linux and Windows; 24 GB of VRAM for every expert, or 4 GB and up with the experts in RAM |
 
-The engine picks its settings at load (`IK2_AUTO`), so a model file and a context size are all it needs. The guide,
-with the speeds measured on 8 to 24 GB: [INKLING2-MINI.md](INKLING2-MINI.md).
+The engine picks its settings at load (`IK2_AUTO`), so a model file and a context size are all it needs. The full guide, with the speeds measured from 4 to 24 GB: [models/inkling-2-mini.md](models/inkling-2-mini.md); on a 24 GB card:
+[INKLING2-MINI.md](INKLING2-MINI.md).
 
 - **Thinking levels:** none, low, medium, high and xhigh.
 

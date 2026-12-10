@@ -11,7 +11,7 @@ Open an issue with:
 - **A build from source without the installer** is fine too. Send the same things by hand:
   - the exact engine command and environment;
   - GPUs (model, VRAM, PCIe generation and width as `nvidia-smi` shows them), CPU, RAM, disk;
-  - model and context length;
+  - model, its quant (the exact file, e.g. GSQ-RCO IQ3_XXS) and context length;
   - the engine log's start lines (what it chose for the expert cache, the CPU lane and the KV cache).
 
   Measure the way `--bench` does: three questions of 256 tokens, greedy, thinking off, one short warm-up first;
@@ -22,6 +22,10 @@ Open an issue with:
   workload, the same requests every run, with per-request decode, read speeds and latencies.
 
 Name your version (`VERSION`, or the commit). Say what you measured and what you didn't.
+
+Every tok/s figure names its quant beside it: in the sentence, the table's header or row, the chart's title or row
+("Qwen4-35B-A3B GSQ-RCO IQ3_XXS: 70 tok/s"). Two speeds on different quants are not comparable, and a speed without its
+quant says nothing.
 
 ## A bug
 
