@@ -258,26 +258,6 @@ size's graph does not count: a round's time has a long tail that does not depend
 a size probed a few times kept its quiet rounds; 8 rows' capture (283 ms) and a cold round (305) kept 5 and 6 rows for
 37 rounds (`MANTISSA_WINDOW_ROBUST=0`: the running mean, the capture counted, as before). `MANTISSA_WINDOW_TRACE=1` writes each window's choice to stderr (`WT` lines).
 
-**Fast routing (`--fast-routing SPEC` or `MANTISSA_FAST_ROUTING=SPEC`; off by default, and NOT lossless).** The
-router picks 8 experts a token and weighs them; when a light one of the tail is missing from VRAM, Fast routing leaves
-it out instead of having the CPU or the PCIe share compute it. The answers are then not the model's own: an
-experiment to measure, not a setting the setup writes. `tail` leaves out the 7th and 8th experts of a token under 4% of
-its weight, `mass` (a dynamic top-k) the ones from the 5th on once the experts above hold 90% of it; or by hand,
-`w=0.04,keep=6` (under that weight, past the top `keep`), `p=0.9,keep=4` (past that share of the weight), and
-`renorm=0` to leave the kept experts' weights as the router gave them (by default they are scaled back to a sum of 1,
-over the experts that ran). An expert stays when another token of the window needs it anyway, and an expert in VRAM
-always runs. Only the decode path's verify windows use it, not the prompt's batched chunks. The engine says how much it
-left out (`fast routing` in the CLI's statistics, `Fast routing left out` per request in the server's log).
-[bench/fast-routing.md](../bench/fast-routing.md) is the measurement: speed and KLD against the model's own answers.
-
-**The VRAM tier across layers (`MANTISSA_ADAPT_CROSS=1`, off by default until measured).** The adaptive tier swaps a
-missing expert routed often for a resident one routed less in the same layer, so each layer keeps the slots its start
-gave it (the profile ranks every layer's experts together, so the layers it routes most to already have more). With
-this switch a missing expert can take the slot of the least used resident expert of any layer, so the slots follow the
-layers the conversation misses most. Only with the experts in RAM from the arena on one card (with the GGUF tier the
-RAM tier takes back what VRAM evicts, layer by layer). `MANTISSA_LAYER_STATS=1` prints per layer the share of the
-routed experts VRAM, the CPU and the PCIe share served (after each request in the server's log, at the end of a CLI run).
-
 **The PCIe share (with `--pcie-frac N`).** Of a layer's experts missing from VRAM, a share goes over PCIe only on a
 layer with 4 or more of them (as Basalt does; `MANTISSA_PCIE_MIN_MISS=n` sets the 4), the ones with the most rows first
 (`MANTISSA_PCIE_BY_ROWS=0`: in routing order). `MANTISSA_PCIE_MODE=dma` moves them with the copy engine (the layer's

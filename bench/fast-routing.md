@@ -1,17 +1,22 @@
-# Fast routing: how much faster, and how far from the model's own answers
+# Fast routing: measured, and left out
 
-Fast routing (`--fast-routing`, `MANTISSA_FAST_ROUTING`; [docs/SETTINGS.md](../docs/SETTINGS.md#for-developers-the-qwen4-engines-internals))
-leaves out the light experts of a token's tail when they are missing from VRAM, so the CPU and the PCIe share compute
-fewer. It is the first option of the Qwen4 engine that changes the answers on purpose, so it is measured on both
-sides before it reaches the app:
+Fast routing left out the light experts of a token's tail when they were missing from VRAM, so the CPU and the PCIe
+share computed fewer. It was the first option of the Qwen4 engine to change the answers on purpose, so it was measured
+on both sides before reaching the app, with these outcomes in mind:
 
-* **as the default** if the answers barely move (the thresholds below);
-* **as an option in Settings, with a warning on quality**, if they move more but the speed is worth it;
-* **not at all** if they move visibly.
+* **as the default** if the answers barely moved (the thresholds below);
+* **as an option in Settings, with a warning on quality**, if they moved more but the speed was worth it;
+* **not at all** if they moved visibly.
 
-Not measured yet: this page is the protocol. The results go in the last section.
+**The result: not at all.** Warm, it gave no measurable speed (tail -2.4%, mass +2.4%, both inside the ±5% noise)
+and it moved the answers (0.015-0.053 nats from Mantissa's own). The engine code was removed again; this page keeps
+the protocol and every number. The cross-layer VRAM tier measured in the same session was removed too (slower).
+Measured on 2026-12-10 on the RTX 5070 Laptop 8 GB, 32 GB RAM, the setup's GSQ-RCO IQ3_XXS, the build of commit
+fb84c76 (main e071577 plus the option).
 
 ## The arms
+
+The option was `--fast-routing` / `MANTISSA_FAST_ROUTING`:
 
 | Arm | `MANTISSA_FAST_ROUTING` | What it leaves out |
 |---|---|---|
@@ -95,4 +100,46 @@ Warm as above, each a config copy with the variable in its `"env"`:
 
 ## Results
 
-(to be filled in)
+Every run warm: the warm-up answer, and the app's `experts-learned.bin` copied beside the config before each run.
+
+**Parity with Fast routing off.** With the VRAM tier frozen (`--adapt-swaps 0`, no drafting) main and the build wrote
+the same tokens on 5 answers of 5, and main agreed with itself; 35.4 against 36.1 tok/s. Without a frozen tier main
+already wrote different text from one start to the next (the adaptive tier swaps by timing).
+
+**Quality: KLD against Mantissa off, decode path** (the prompt path was 0 for every arm; a control arm, Mantissa
+started a second time, measured 0.00000):
+
+| Warm | wiki | Italian | code |
+|---|---:|---:|---:|
+| tail | 0.016 | 0.015 | 0.016 |
+| tailraw | 0.015 | 0.015 | 0.016 |
+| mass | 0.024 | 0.053 | 0.023 |
+
+* Same top-1: 94-96% for tail, 91-94% for mass. 99th percentile: tail 0.13-0.19, mass 0.19-0.69. Perplexity -2.5% to +1%.
+* Cold the numbers were close, but tail on the Italian text rose to 0.034.
+* Against llama.cpp F16, tail was no further than Mantissa itself (warm 0.018 / 0.049 / 0.025 against 0.019 / 0.055
+  / 0.024); mass was (0.027 against 0.019 on wiki).
+* By the thresholds above: tail an option with a warning, mass dropped (Italian over 0.03).
+
+**Speed, warm** (`tools/ab_engine.py`, five answers of 256 tokens, the app's config):
+
+| Arm | tok/s | Runs | Left out per layer window |
+|---|---:|---:|---|
+| off | 90.0 | 8 (one outlier at 61.8 left out) | |
+| tail | 87.8 (-2.4%) | 6 | 0.01-0.03 experts of the 3-14 the CPU computes |
+| mass | 90.4 against 88.2 for off in the same series (+2.4%) | 3 | 0.9-1.8 |
+
+Both inside the ±5% the runs move by themselves. tail leaves out almost nothing; mass leaves out more, and the
+speed does not follow: the window waits for its slowest expert, not for the number of them.
+
+**Lossless measurements, same session:**
+
+1. Pinned staging ring: `MANTISSA_PIN_LIMIT_GB=6` against off, 82.9 against 80.5 tok/s (+3%, noise). Registering all
+   the RAM buys nothing on IQ3_XXS, so the ring is not needed there. UD-IQ4_XS was not measured.
+2. VRAM tier across layers (`MANTISSA_ADAPT_CROSS=1`): 62.1 against 77.4 tok/s (-20%), noisy and the laptop slower
+   toward the end, but not a gain. Removed.
+   Per layer, the share of experts found in VRAM went from 51% to 80%: weakest L0, L14, L18, L39 (51-53%) and L2,
+   L22, L26, L35 (56-58%), best L19, L20, L24 (79-80%); PCIe 6-19%. The weak layers are not only the middle ones.
+3. The CPU's experts: computed at 15-20 GB/s (18.2 on average) while the RAM reads 76 GB/s (`tools/hw_bandwidth.cu`,
+   16 threads); PCIe 24.9 GB/s, GPU 261 GB/s. The CPU uses about a quarter of the RAM's bandwidth: it is limited by
+   its arithmetic, so a faster IQ3_XXS kernel or a layout repacked for the CPU is where decode can still gain.

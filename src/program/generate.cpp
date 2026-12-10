@@ -14,7 +14,6 @@
 // AND IT IS PHASE 2, so hit rate is `h = 0` and the number it prints is slow on purpose
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
-#include "strata/core/adapt_rank.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/platform/env_alias.hpp"
 #include "strata/platform/idle_gate.hpp"
@@ -304,9 +303,6 @@ struct Options {
     /// pinned arena while the CPU computes the rest (verify windows).
     double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0 for native packs: field-tested, see below)
     std::string pcie_mode = "auto";   ///< auto | dma | kernel | direct
-    /// --fast-routing SPEC (or MANTISSA_FAST_ROUTING): leave out light missed experts of a token's tail in verify
-    /// windows (core/fast_routing.hpp: off, tail, mass, or w= p= keep= renorm=).  NOT lossless; off by default.
-    std::string fast_routing;
     /// The RTX 50's default share (dense_tc's room, DFlash 2): decoding starts at 0 and takes `pcie_auto_frac` once
     /// the CPU's measured row speed falls below the link's (PcieAuto).
     bool pcie_auto = false;
@@ -787,13 +783,13 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
 }
 
 /// Plan v0.3 P6: the pool for a verify window.
-void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, float* weights, int64_t n_tok, int64_t k,
-                      float* out, int64_t layer) {
+void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
+                      int64_t layer) {
     Drive* t = (Drive*) user;
     t->d.layers = layer;
     const Clock::time_point a = Clock::now();
     const unsigned long long f0 = fault_trace_on() ? fault_count() : 0;
-    strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, weights, n_tok, k, out);
+    strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
     if (fault_trace_on()) t->pool_faults += fault_count() - f0;
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
     ++t->calls;
@@ -824,8 +820,8 @@ struct SplitDrive {
     const uint64_t* cache_slot_off[kMax] = {};
     int pcie_num[kMax] = {};
 };
-void drive_pool_split(void* user, const float* x_f, const int32_t* ids, float* weights, int64_t n_tok, int64_t k,
-                      float* out, int64_t layer) {
+void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
+                      int64_t layer) {
     SplitDrive* s = (SplitDrive*) user;
     int st = 0;
     while (st + 1 < s->n && layer >= s->end[st]) ++st;
@@ -834,7 +830,7 @@ void drive_pool_split(void* user, const float* x_f, const int32_t* ids, float* w
     d.d.cache_base = s->cache_base[st];
     d.d.cache_slot_off = s->cache_slot_off[st];
     d.d.pcie_num = s->pcie_num[st];
-    drive_pool_multi(s->base, x_f, ids, weights, n_tok, k, out, layer);
+    drive_pool_multi(s->base, x_f, ids, n_tok, k, out, layer);
 }
 
 /// Layer split across GPUs: a later stage on its own device, with its own copy of the dense weights, a session, an
@@ -1216,20 +1212,6 @@ struct HandOver {
         rows.clear();
     }
 };
-
-/// MANTISSA_LAYER_STATS=1: per layer, the share of the verify windows' routed entries the VRAM tier, the CPU and the
-/// PCIe share served (since the start), on one line.
-void print_layer_stats(const strata::core::ExpertDispatch& d, std::FILE* f) {
-    if (d.layer_hit.empty()) return;
-    std::fprintf(f, "mantissa layer stats (VRAM/CPU/PCIe %% of routed entries):");
-    for (size_t l = 0; l < d.layer_hit.size(); ++l) {
-        const double n = (double) (d.layer_hit[l] + d.layer_cpu[l] + d.layer_pcie[l]);
-        if (n <= 0) { std::fprintf(f, " L%zu -", l); continue; }
-        std::fprintf(f, " L%zu %.0f/%.0f/%.0f", l, 100.0 * d.layer_hit[l] / n, 100.0 * d.layer_cpu[l] / n,
-                     100.0 * d.layer_pcie[l] / n);
-    }
-    std::fprintf(f, "\n");
-}
 
 void mem_mark(const char* where) {
     static const bool on = std::getenv("MANTISSA_TRACE") != nullptr || fault_trace_on();
@@ -1800,7 +1782,6 @@ int main(int argc, char** argv) {
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
         else if (a == "--split-device") o.split_device = next("--split-device");
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
-        else if (a == "--fast-routing") o.fast_routing = next("--fast-routing");
         else if (a == "--serve") o.serve = true;
         else if (a == "--vision") o.vision = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
@@ -2196,21 +2177,6 @@ int main(int argc, char** argv) {
     if (const char* v = std::getenv("MANTISSA_PCIE_MODE"); v != nullptr && *v != '\0' && o.pcie_mode == "auto") {
         o.pcie_mode = v;
         std::fprintf(stderr, "mantissa generate: MANTISSA_PCIE_MODE: --pcie-mode %s\n", v);
-    }
-    // MANTISSA_FAST_ROUTING=SPEC: --fast-routing SPEC where the command line gives none (A/B runs; dflash2_bench.py --ab)
-    if (const char* v = std::getenv("MANTISSA_FAST_ROUTING"); v != nullptr && *v != '\0' && o.fast_routing.empty())
-        o.fast_routing = v;
-    strata::core::FastRouting fast_routing;
-    {
-        std::string ferr;
-        if (!strata::core::parse_fast_routing(o.fast_routing, fast_routing, ferr)) {
-            std::fprintf(stderr, "mantissa generate: %s\n", ferr.c_str());
-            return 2;
-        }
-        if (fast_routing.on())
-            std::fprintf(stderr, "mantissa generate: Fast routing ON (w %.3f, p %.2f, keep %d, renorm %d): light missed "
-                                 "experts of a token's tail are left out, so answers are not the model's own\n",
-                         fast_routing.min_weight, fast_routing.mass, fast_routing.keep, fast_routing.renorm ? 1 : 0);
     }
     // MANTISSA_PCIE_FRAC=f: --pcie-frac f where the command line gives none (A/B runs of the share; tools/dflash2_bench.py --ab)
     if (const char* v = std::getenv("MANTISSA_PCIE_FRAC"); v != nullptr && *v != '\0' && o.pcie_frac < 0.0) {
@@ -4573,15 +4539,6 @@ int main(int argc, char** argv) {
         }
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         ver.set_no_pcie(split_drive.n <= 1 && drive.d.pcie_num == 0);   // (a layer split's stages keep the path)
-        drive.d.fast = fast_routing;
-        ver.set_fast_renorm(fast_routing.on() && fast_routing.renorm);
-        if (strata::platform::env_switch("MANTISSA_LAYER_STATS")) {
-            drive.d.layer_hit.assign((size_t) g.n_layers, 0);
-            drive.d.layer_cpu.assign((size_t) g.n_layers, 0);
-            drive.d.layer_pcie.assign((size_t) g.n_layers, 0);
-        }
-        for (int st = 1; st < split_drive.n; ++st)
-            stage_ver(st).set_fast_renorm(fast_routing.on() && fast_routing.renorm);
         PcieAuto pcie_auto;   // (across the server's requests: the ones after a change start with it)
         pcie_auto.start(o.pcie_auto && split_drive.n <= 1, o.pcie_auto_frac, o.pcie_link_gbps, pool, pcie_on0);
         // (no residency table - no expert cache, a card that holds only the fixed weights: nothing to adapt, and
@@ -4626,23 +4583,35 @@ int main(int argc, char** argv) {
             res_upload();
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
-        // MANTISSA_ADAPT_CROSS=1: the tier's swaps across layers (adapt_rank.hpp), off by default until measured; only
-        // with the experts in the arena (the GGUF tier's hand-over keeps a swap in its layer)
-        const bool adapt_cross = !from_gguf && strata::platform::env_switch("MANTISSA_ADAPT_CROSS");
-        if (adapt_cross) std::fprintf(stderr, "mantissa generate: MANTISSA_ADAPT_CROSS: the VRAM tier swaps across layers\n");
         auto adapt = [&]() -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
-            // (adapt_rank.hpp: within each layer, or across layers with MANTISSA_ADAPT_CROSS=1 where a slot holds any
-            //  layer's expert: one card, the experts from the arena)
-            const std::vector<strata::core::AdaptSwap> swaps = strata::core::adapt_rank(
-                drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_swaps, adapt_cross && !multi_gpu,
-                [&](int32_t layer, int32_t slot) {
-                    return xcache.slot_capacity(slot) >=
-                           (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
-                });
+            struct Swap { float gain; int32_t layer, in, out; };
+            std::vector<Swap> swaps;
+            std::vector<std::pair<float, int32_t>> cand, vict;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                cand.clear();
+                vict.clear();
+                const float* u = drive.d.usage.data() + l * g.n_expert;
+                const int32_t* r = host_res.data() + l * g.n_expert;
+                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                    if (r[e] < 0) { if (u[e] >= 2.0f) cand.emplace_back(u[e], e); }
+                    else vict.emplace_back(u[e], e);
+                }
+                if (cand.empty() || vict.empty()) continue;
+                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+                const size_t nc = std::min(cand.size(), vict.size());
+                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
+                                  [](auto& a, auto& b) { return a.first < b.first; });
+                for (size_t i = 0; i < nc; ++i) {
+                    if (cand[i].first < vict[i].first + 1.5f) break;
+                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                }
+            }
+            std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
             bool main_live = false;
-            for (const strata::core::AdaptSwap& s : swaps) {
-                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.out_layer * g.n_expert + s.out;
+            for (const Swap& s : swaps) {
+                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
                 const uint8_t* b = srcp->blob(s.layer, s.in);
                 const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
@@ -4658,7 +4627,7 @@ int main(int argc, char** argv) {
                     if (!(gs ? gs->cache.fill_slot_blocking(slot, b, ferr, nbytes)
                              : xcache.fill_slot_blocking(slot, b, ferr, nbytes))) return false;
                 } else {
-                    if (gs == nullptr && s.out_layer == s.layer)   // (the main card: a layer split's stages keep the old way)
+                    if (gs == nullptr)   // (the main card: a layer split's stages keep the old way)
                         handover.take(gguf_src, s.layer, s.in, s.out, xcache.device_slot(slot), (size_t) nbytes,
                                       adapt_stream);
                     if (cudaMemcpyAsync(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b,
@@ -5819,7 +5788,6 @@ int main(int argc, char** argv) {
                                drive.d.pcie_experts};
             };
             const DecSnap ds0 = dec_snap();
-            const int64_t fast_req0 = drive.d.fast_skipped;
             double dt_run = 0, dt_commit = 0, dt_draft = 0, dt_join = 0, dt_adapt = 0;
             int64_t dec_windows = 0, dec_T = 0;
             const int64_t decode_hits0 = drive.d.cache_hits;
@@ -6176,14 +6144,6 @@ int main(int argc, char** argv) {
                                  (long long) (arena_src.spill_events() - spill_ev0), (long long) arena_src.restored());
                 const std::string pr = ver.profile_report();
                 if (!pr.empty()) std::fprintf(stderr, "mantissa decode GPU stages (ms/window):%s\n", pr.c_str());
-            }
-            print_layer_stats(drive.d, stderr);
-            if (drive.d.fast.on() && dec_windows > 0) {   // (Fast routing: what it left out in this request's decode)
-                const DecSnap d1 = dec_snap();
-                const double wl = (double) dec_windows * (double) g.n_layers;
-                std::fprintf(stderr, "mantissa decode: Fast routing left out %.2f routed experts per layer window, the CPU "
-                                     "served %.2f\n", (double) (drive.d.fast_skipped - fast_req0) / wl,
-                             (double) (d1.entries - ds0.entries) / wl);
             }
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
@@ -6810,13 +6770,6 @@ int main(int argc, char** argv) {
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
         ver.set_no_pcie(drive.d.pcie_num == 0);
-        drive.d.fast = fast_routing;
-        ver.set_fast_renorm(fast_routing.on() && fast_routing.renorm);
-        if (strata::platform::env_switch("MANTISSA_LAYER_STATS")) {
-            drive.d.layer_hit.assign((size_t) g.n_layers, 0);
-            drive.d.layer_cpu.assign((size_t) g.n_layers, 0);
-            drive.d.layer_pcie.assign((size_t) g.n_layers, 0);
-        }
         PcieAuto pcie_auto;
         pcie_auto.start(o.pcie_auto, o.pcie_auto_frac, o.pcie_link_gbps, pool, pcie_on0);
         const int64_t pcie0 = drive.d.pcie_experts;
@@ -6852,23 +6805,35 @@ int main(int argc, char** argv) {
         // Plan v0.3 P6: the VRAM tier follows the conversation.  Candidates are missing experts routed at least
         // twice (decayed); each is paired with its layer's least-routed resident expert and swapped when it was
         // routed clearly more often.  Copies run between rounds, when the GPU is idle.
-        // MANTISSA_ADAPT_CROSS=1: the tier's swaps across layers (adapt_rank.hpp), off by default until measured; only
-        // with the experts in the arena (the GGUF tier's hand-over keeps a swap in its layer)
-        const bool adapt_cross = !from_gguf && strata::platform::env_switch("MANTISSA_ADAPT_CROSS");
-        if (adapt_cross) std::fprintf(stderr, "mantissa generate: MANTISSA_ADAPT_CROSS: the VRAM tier swaps across layers\n");
         auto adapt = [&]() -> bool {
             const Clock::time_point ta = Clock::now();
             if (!pending.empty()) return true;   // the previous swaps are still in flight
-            // (adapt_rank.hpp: within each layer, or across layers with MANTISSA_ADAPT_CROSS=1 where a slot holds any
-            //  layer's expert: one card, the experts from the arena)
-            const std::vector<strata::core::AdaptSwap> swaps = strata::core::adapt_rank(
-                drive.d.usage.data(), host_res.data(), g.n_layers, g.n_expert, o.adapt_swaps, adapt_cross,
-                [&](int32_t layer, int32_t slot) {
-                    return xcache.slot_capacity(slot) >=
-                           (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer);
-                });
-            for (const strata::core::AdaptSwap& s : swaps) {
-                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.out_layer * g.n_expert + s.out;
+            struct Swap { float gain; int32_t layer, in, out; };
+            std::vector<Swap> swaps;
+            std::vector<std::pair<float, int32_t>> cand, vict;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                cand.clear();
+                vict.clear();
+                const float* u = drive.d.usage.data() + l * g.n_expert;
+                const int32_t* r = host_res.data() + l * g.n_expert;
+                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                    if (r[e] < 0) { if (u[e] >= 2.0f) cand.emplace_back(u[e], e); }
+                    else vict.emplace_back(u[e], e);
+                }
+                if (cand.empty() || vict.empty()) continue;
+                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
+                const size_t nc = std::min(cand.size(), vict.size());
+                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
+                                  [](auto& a, auto& b) { return a.first < b.first; });
+                for (size_t i = 0; i < nc; ++i) {
+                    if (cand[i].first < vict[i].first + 1.5f) break;
+                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                }
+            }
+            std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            for (const Swap& s : swaps) {
+                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
                 const uint8_t* b = srcp->blob(s.layer, s.in);
                 const size_t nbytes = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
@@ -6885,8 +6850,7 @@ int main(int argc, char** argv) {
                         return false;
                     }
                 } else {
-                    if (s.out_layer == s.layer)
-                        handover.take(gguf_src, s.layer, s.in, s.out, xcache.device_slot(slot), nbytes, adapt_stream);
+                    handover.take(gguf_src, s.layer, s.in, s.out, xcache.device_slot(slot), nbytes, adapt_stream);
                     // asynchronous: the copies run while the MTP drafts; the next window waits for them
                     if (cudaMemcpyAsync(xcache.device_slot(slot), b, nbytes, cudaMemcpyHostToDevice, adapt_stream) !=
                         cudaSuccess) {
@@ -6980,7 +6944,6 @@ int main(int argc, char** argv) {
         }
         const double pool_ms0 = drive.cpu_ms;
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
-        const int64_t fast0 = drive.d.fast_skipped, fastw0 = drive.d.fast_windows;
         unsigned long long faults_window = 0, faults_commit = 0, faults_draft = 0, faults_other = 0, fr_prev = 0;
         const unsigned long long pool_faults0 = drive.pool_faults;
         // --dflash2: the last block's drafts and their chances
@@ -7237,13 +7200,6 @@ int main(int argc, char** argv) {
                         ver.ms_commit / rounds,
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
-        print_layer_stats(drive.d, stdout);
-        if (rounds > 0 && drive.d.fast.on())
-            std::printf("%-24s %lld routed entries left out, %.2f per layer window (the CPU served %.2f), in %lld layer "
-                        "windows\n", "fast routing", (long long) (drive.d.fast_skipped - fast0),
-                        (double) (drive.d.fast_skipped - fast0) / (double) (rounds * g.n_layers),
-                        (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers),
-                        (long long) (drive.d.fast_windows - fastw0));
         if (rounds > 0) {   // MANTISSA_VERIFY_PROFILE=1: the window's GPU stages, as the server's decode timing gives them
             const std::string pr = ver.profile_report();
             if (!pr.empty()) std::printf("%-24s%s\n", "verify stages", pr.c_str());

@@ -42,12 +42,6 @@ jobs:
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude tests/langfix_test.cpp -o "$RUNNER_TEMP/langfix_test"
           "$RUNNER_TEMP/langfix_test"
-      - name: Fast routing and the adaptive tier's swaps (host)
-        run: |
-          for t in fast_routing_test adapt_rank_test; do
-            g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude tests/$t.cpp -o "$RUNNER_TEMP/$t"
-            "$RUNNER_TEMP/$t"
-          done
       - name: The FP4 instructions in the Blackwell build, the software path in the others
         run: |
           for a in sm_120f sm_120 sm_86; do

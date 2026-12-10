@@ -157,8 +157,7 @@ def run(cmd, log: Path, env=None):
                      ("costs", r"^window costs \(ms\)\s+(.*)$"), ("verify", r"^verify window\s+(.*)$"),
                      ("accepted", r"^accepted per round\s+(.*)$"), ("pool", r"^pool multi\s+(.*)$"),
                      ("pcie", r"^pcie experts\s+(.*)$"), ("dispatch", r"^dispatch\s+(.*)$"),
-                     ("stages", r"^verify stages\s+(.*)$"), ("dflash2_gpu", r"^dflash2 gpu\s+(.*)$"),
-                     ("fast", r"^fast routing\s+(.*)$")):
+                     ("stages", r"^verify stages\s+(.*)$"), ("dflash2_gpu", r"^dflash2 gpu\s+(.*)$")):
         v = grab(pat, out)
         if v:
             r[key] = v.strip()
@@ -299,7 +298,7 @@ def main():
               f"{med(pick('accept')):>7}")
         last = rs[-1]
         for k in ("switch", "dflash2", "dflash2_gpu", "costs", "windows", "accepted", "verify", "stages", "pool", "pcie", "dispatch",
-                  "fast", "probe", "cache_slots"):
+                  "probe", "cache_slots"):
             if k in last:
                 print(f"      {k}: {last[k]}")
 

@@ -39,10 +39,8 @@ namespace strata::core {
 class NativeHead;
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
-/// `weights` (n_tok, k): the router's weights, mapped; the pool may rewrite them (Fast routing's renorm, which
-/// set_fast_renorm copies back to the GPU before the combine).
-using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, float* weights, int64_t n_tok, int64_t k,
-                             float* out, int64_t layer);
+using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
+                             int64_t layer);
 
 struct VerifyHits {
     const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1
@@ -158,10 +156,6 @@ public:
     /// drops the captured windows, which are captured again at their next use (a request's own pcie_frac).
     /// MANTISSA_PCIE_GROUP_ALWAYS=1 keeps the path in every window, as before.
     void set_no_pcie(bool on);
-    /// Fast routing with its renorm (fast_routing.hpp): after the CPU's share, the window copies the router weights
-    /// back from the mapped buffer the pool rewrote, so the combine weighs the kept experts by them.  Off by default
-    /// (nothing copied, the windows as before); a change drops the captured windows.
-    void set_fast_renorm(bool on);
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     int64_t windows = 0;
@@ -182,7 +176,6 @@ private:
     bool head_sampling_ = true;          ///< set_head_sampling
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     bool no_pcie_ = false;                ///< set_no_pcie: the windows are captured without the PCIe share's path
-    bool fast_renorm_ = false;            ///< set_fast_renorm: the router weights copied back after the CPU's share
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (MANTISSA_VERIFY_DEVICE_PLAN)
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
     unsigned long long* slot_off_d_ = nullptr;   ///< E-6: the slot offsets on the device
