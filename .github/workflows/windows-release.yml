@@ -38,6 +38,10 @@ permissions:
 
 env:
   CUDA_VERSION: ${{ github.event.inputs.cuda || '13.5.0' }}
+  # Gemma 4 26B-A4B in Mantissa for Windows: "true" puts mantissa-gemma4.exe in the folder, and with it the setup and the
+  # Models page offer Gemma 4 (mantissa.py, serve/model_pull.py: only where its engine is).  Off for 2.0.1: Gemma 4 is
+  # not ready to be offered yet.  Its engine is still built, so the build stays checked.
+  SHIP_GEMMA4: "false"
   # the release's tag: a pushed tag v*, or "Run workflow" with release_tag (the tag is made when the draft is published)
   RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.release_tag || '' }}
   CUDA_ARCHS: "80-real;86-real;89-real;120"
@@ -305,9 +309,10 @@ jobs:
           Write-Host "Mantissa.exe: $([math]::Round((Get-Item $exe).Length / 1MB, 1)) MiB"
       - name: Package Mantissa for Windows
         run: |
+          $gemma4 = @()
+          if ("$env:SHIP_GEMMA4" -eq "true") { $gemma4 = @("--gemma4", "compiled/app-engine/mantissa-gemma4.exe") }
           python packaging/windows/package_app.py --app packaging/windows/app/target/release/Mantissa.exe `
-            --engine compiled/app-engine/mantissa.exe --ik2 compiled/app-engine/mantissa-ik2.exe `
-            --gemma4 compiled/app-engine/mantissa-gemma4.exe `
+            --engine compiled/app-engine/mantissa.exe --ik2 compiled/app-engine/mantissa-ik2.exe @gemma4 `
             --vision compiled/app-vision/mantissa-vision.exe --cuda "$env:RUNNER_TEMP\cuda" --llama third_party/llama.cpp `
             --archs "$env:APP_ARCH_LIST" --ptx "$env:APP_PTX" --version "${{ steps.name.outputs.version }}" --out dist
           if ($LASTEXITCODE -ne 0) { throw "package_app.py failed" }
@@ -319,8 +324,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "mantissa.exe did not start (exit $($LASTEXITCODE): a missing DLL?) $out" }
           $out = & "$d\build\mantissa-ik2.exe" --help 2>&1 | Out-String
           if ($out -notmatch "unknown argument") { throw "mantissa-ik2.exe did not start (a missing DLL?) $out" }
-          $out = & "$d\build\mantissa-gemma4.exe" --help 2>&1 | Out-String
-          if ($out -notmatch "mantissa-gemma4 --model") { throw "mantissa-gemma4.exe did not start (a missing DLL?) $out" }
+          if ("$env:SHIP_GEMMA4" -eq "true") {
+            $out = & "$d\build\mantissa-gemma4.exe" --help 2>&1 | Out-String
+            if ($out -notmatch "mantissa-gemma4 --model") { throw "mantissa-gemma4.exe did not start (a missing DLL?) $out" }
+          } elseif (Test-Path "$d\build\mantissa-gemma4.exe") { throw "mantissa-gemma4.exe is in the folder with SHIP_GEMMA4 off" }
           $out = & "$d\build-vision\bin\mantissa-vision.exe" 2>&1 | Out-String
           if ($out -notmatch "usage: mantissa-vision") { throw "mantissa-vision.exe did not start (exit $($LASTEXITCODE): a missing DLL?) $out" }
           & "$d\python\python.exe" "$d\mantissa.py" --help | Out-Null
