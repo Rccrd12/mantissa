@@ -1311,10 +1311,15 @@ struct Engine {
 
     // Y = W X over ncols columns (X [ncols][n_in], Y [ncols][n_out]): a pass of mm_min tokens or more on MMQ / cuBLAS,
     // a shorter one on native_mmvq 8 columns at a time
-    void mv(const DW& w, const float* xin, float* yout, int ncols = 1) {
-        mv_raw(w.p, w.type, w.n_in, w.n_out, xin, yout, ncols);
+    // same_x: xin is what the last product read, unchanged since (q, k and v of one input; the gate and up): its
+    // int8 copy is used again when that product left it (one quantizing kernel, not three)
+    void mv(const DW& w, const float* xin, float* yout, int ncols = 1, bool same_x = false) {
+        mv_raw(w.p, w.type, w.n_in, w.n_out, xin, yout, ncols, same_x);
     }
-    void mv_raw(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols = 1) {
+    const float* q8_from = nullptr;   // what q8 holds: mv_vec's input, its width and columns
+    int q8_nin = 0, q8_cols = 0;
+    void mv_raw(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols = 1,
+                bool same_x = false) {
         if (ncols >= mm_min) {
             const bool plain = type == 0 || type == 1 || type == 30;
             if (plain ? mm_plain(p, type, n_in, n_out, xin, yout, ncols) : mm_q(p, type, n_in, n_out, xin, yout, ncols)) {
@@ -1322,7 +1327,7 @@ struct Engine {
                 return;
             }
         }
-        mv_vec(p, type, n_in, n_out, xin, yout, ncols);
+        mv_vec(p, type, n_in, n_out, xin, yout, ncols, same_x);
     }
 
     // MANTISSA_G4_CHECK=1 (a debugging aid, slow): every product and attention of a pass of mm_min tokens or more done
@@ -1369,7 +1374,8 @@ struct Engine {
     }
 
     // Y = W X the decode's way: native_mmvq 8 columns at a time (F32 / F16 / BF16: a column at a time)
-    void mv_vec(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols) {
+    void mv_vec(const void* p, int type, int n_in, int n_out, const float* xin, float* yout, int ncols,
+                bool same_x = false) {
         for (int c0 = 0; c0 < ncols; c0 += 8) {
             const int nc = std::min(8, ncols - c0);
             const float* xc = xin + (size_t) c0 * n_in;
@@ -1387,7 +1393,12 @@ struct Engine {
                 }
                 break;
             default:
-                k::native_quantize_q8_1(xc, q8, n_in, nc, s);
+                if (!(same_x && ncols <= 8 && q8_from == xc && q8_nin == n_in && q8_cols == nc)) {
+                    k::native_quantize_q8_1(xc, q8, n_in, nc, s);
+                    q8_from = xc;
+                    q8_nin = n_in;
+                    q8_cols = nc;
+                }
                 k::native_mmvq(type, p, q8, yc, n_in, n_out, nc, s);
             }
         }
@@ -2863,8 +2874,8 @@ struct Engine {
             } else {
                 rms(h, l.attn_norm, x, E, T);
                 mv(l.q, x, q, T);
-                mv(l.k, x, kk, T);
-                if (l.has_v) mv(l.v, x, vv, T);
+                mv(l.k, x, kk, T, true);
+                if (l.has_v) mv(l.v, x, vv, T, true);
                 else CK(cudaMemcpyAsync(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice, s));
                 rms(q, l.q_norm, q, D, T * Hq);
                 rms(kk, l.k_norm, kk, D, T * Hk);
@@ -2940,7 +2951,7 @@ struct Engine {
             auto dense_mlp = [&] {   // Gemma 4's dense MLP, beside the experts on the same input
                 rms(a, l.ffn_norm, y, E, T);
                 mv(l.gate, y, g1, T);
-                mv(l.up, y, u1, T);
+                mv(l.up, y, u1, T, true);
                 k_gelu_mul<<<nblk(T * l.gate.n_out), TB, 0, s>>>(g1, u1, m1, T * l.gate.n_out);
                 mv(l.down, m1, mlp, T);
                 rms(mlp, l.post_ffw1, mlp, E, T);
