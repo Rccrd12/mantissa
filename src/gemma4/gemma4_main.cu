@@ -712,6 +712,7 @@ struct Layer {
     // experts: [n_expert] x (gate_up bytes, down bytes), in pinned host memory
     int gu_type = -1, dn_type = -1;
     size_t gu_bytes = 0, dn_bytes = 0;
+    size_t slot_need = 0;   // a cache slot's bytes for one of its experts (MMQ's padding included)
     size_t dn_off = 0;            // where down starts in a cache slot: past gate/up and its MMQ padding
     uint8_t* host_gu = nullptr;   // n_expert * gu_bytes
     uint8_t* host_dn = nullptr;
@@ -1044,10 +1045,17 @@ struct Engine {
     int* h_rows = nullptr;
     float* h_wts = nullptr;
 
-    // the expert cache: slots of slot_bytes in VRAM, least recently used out
+    // the expert cache: slots in VRAM, least recently used out.  Slots come in classes by size (cls_size, largest
+    // first, laid out in that order): a layer's experts go into slots of its class or a larger one, so a model whose
+    // one layer has bigger experts (Gemma 4 26B's UD-Q4_K_XL: 1 layer of 4.8 MB, 29 of 3.7) does not make every slot
+    // that big.  slot_bytes: the largest.
     uint8_t* cache = nullptr;
-    size_t slot_bytes = 0;
+    size_t slot_bytes = 0, cache_bytes = 0;
     int n_slots = 0;
+    std::vector<size_t> cls_size, slot_off;
+    std::vector<int> slot_cls, layer_cls, cls_first;   // cls_first: a class's first slot, [n_cls] = n_slots
+    uint8_t* slot_ptr(int sl) const { return cache + slot_off[sl]; }
+    bool fits(int sl, int key) const { return slot_cls[sl] <= layer_cls[key / c.n_expert]; }
     std::list<int> lru;                                       // keys, most recent first
     std::unordered_map<int, std::pair<int, std::list<int>::iterator>> where;   // key -> (slot, lru position)
     std::vector<int> slot_key;
@@ -1607,7 +1615,8 @@ struct Engine {
                 // (a slot: gate/up, zeros, down, zeros - MMQ reads a row 256 values at a time, so past a matrix whose
                 // rows are not whole 256s: the zeros make that read count nothing, as llama.cpp's padding does)
                 l.dn_off = (l.gu_bytes + mm_pad(l.gu_type) + 255) / 256 * 256;
-                slot_bytes = std::max(slot_bytes, (l.dn_off + l.dn_bytes + mm_pad(l.dn_type) + 255) / 256 * 256);
+                l.slot_need = (l.dn_off + l.dn_bytes + mm_pad(l.dn_type) + 255) / 256 * 256;
+                slot_bytes = std::max(slot_bytes, l.slot_need);
                 if (lsp.ffn.n_shared > 0) {   // (the shared experts: one SwiGLU, n_shared x n_ff_shexp wide)
                     l.shg = upload_w(p + "ffn_gate_shexp.weight");
                     l.shu = upload_w(p + "ffn_up_shexp.weight");
@@ -1670,13 +1679,13 @@ struct Engine {
         size_t want = cache_gb < 0 ? (free_b > (size_t) 700 << 20 ? free_b - ((size_t) 700 << 20) : 0)
                                    : (size_t) (cache_gb * (1u << 30));
         want = std::min(want, free_b > ((size_t) 300 << 20) ? free_b - ((size_t) 300 << 20) : 0);
-        n_slots = (int) std::min<size_t>(want / slot_bytes, (size_t) c.n_layers * c.n_expert);
+        plan_slots(want);
         bool all_pinned = true;
         for (auto& l : L) all_pinned &= l.pinned;
         if (n_slots == 0 && !all_pinned) die("no room for an expert cache, and the experts are not in pinned memory");
         if (n_slots == 0) mm_experts = false;   // (experts read in place over PCIe: no padding after them for MMQ)
         if (n_slots > 0) {
-            CK(cudaMalloc(&cache, (size_t) n_slots * slot_bytes));
+            CK(cudaMalloc(&cache, cache_bytes));
             slot_key.assign(n_slots, -1);
             for (int sl = n_slots - 1; sl >= 0; --sl) free_slots.push_back(sl);
             slot_ev.resize(n_slots);
@@ -1713,7 +1722,7 @@ struct Engine {
         // the link's speed, host to device, from pinned memory (what a missed expert costs)
         double pcie_gbs = 0;
         if (n_slots > 0 && L[0].pinned) {
-            const size_t n = std::min<size_t>(slot_bytes * 16, (size_t) n_slots * slot_bytes);
+            const size_t n = std::min<size_t>(slot_bytes * 16, cache_bytes);
             CK(cudaMemcpyAsync(cache, L[0].host_gu, std::min(n, L[0].gu_bytes * c.n_expert), cudaMemcpyHostToDevice, s));
             CK(cudaStreamSynchronize(s));
             const double t1 = now_s();
@@ -1724,7 +1733,7 @@ struct Engine {
         }
         // (zeros: every slot's MMQ padding, the probe's bytes gone)
         if (n_slots > 0) {
-            CK(cudaMemsetAsync(cache, 0, (size_t) n_slots * slot_bytes, s));
+            CK(cudaMemsetAsync(cache, 0, cache_bytes, s));
             CK(cudaStreamSynchronize(s));
         }
         std::fprintf(stderr, "gemma4: host to GPU %.1f GB/s\n", pcie_gbs);
@@ -1742,6 +1751,8 @@ struct Engine {
             cudaMemGetInfo(&fb, &tb);
             std::fprintf(stderr, "gemma4 vram: KV %.0f MiB, activations %.0f MiB, a slot %zu bytes, free now %.0f MiB of %.0f\n",
                          kv / 1048576.0, act_bytes / 1048576.0, slot_bytes, fb / 1048576.0, tb / 1048576.0);
+            for (size_t k = 0; k < cls_size.size(); ++k)
+                std::fprintf(stderr, "gemma4 vram: %d slots of %zu bytes\n", cls_first[k + 1] - cls_first[k], cls_size[k]);
             for (auto& [k, n] : kinds) std::fprintf(stderr, "gemma4 vram: %d layers' experts: %s\n", n, k.c_str());
         }
         std::fprintf(stderr,
@@ -1749,7 +1760,7 @@ struct Engine {
                      "an expert cache of %d slots (%.2f GiB, %.1f%% of the experts); experts in host memory %.2f GiB (%s); "
                      "loaded in %.1f s\n",
                      c.n_layers, c.n_embd, c.n_expert, c.n_used, c.n_vocab, vram_weights / 1073741824.0, n_slots,
-                     (double) n_slots * slot_bytes / 1073741824.0, 100.0 * n_slots / (c.n_layers * c.n_expert),
+                     cache_bytes / 1073741824.0, 100.0 * n_slots / (c.n_layers * c.n_expert),
                      host_bytes / 1073741824.0, all_pinned ? "pinned" : "pageable", now_s() - t0);
     }
 
@@ -1836,6 +1847,77 @@ struct Engine {
         }
         return off;
     }
+    // The cache's slots in want bytes: as many of each class as each of its layers gets in an equal share, the largest
+    // classes at least a layer of experts and 16 more (a prompt pass holds a whole layer's), the smallest the rest.
+    // One class, of the largest size, when the classes would not hold more slots (MANTISSA_G4_SLOT_CLASSES=0: always).
+    void plan_slots(size_t want) {
+        const int cap_all = c.n_layers * c.n_expert;
+        std::vector<size_t> sizes;
+        for (const Layer& l : L)
+            if (!l.dense && l.slot_need > 0) sizes.push_back(l.slot_need);
+        std::sort(sizes.begin(), sizes.end(), std::greater<size_t>());
+        sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+        auto one_class = [&] {
+            cls_size = {slot_bytes};
+            const int n = slot_bytes ? (int) std::min<size_t>(want / slot_bytes, cap_all) : 0;
+            cls_first = {0, n};
+        };
+        const char* env = std::getenv("MANTISSA_G4_SLOT_CLASSES");
+        if (sizes.size() <= 1 || (env && std::atoi(env) == 0)) {
+            one_class();
+        } else {
+            const int K = (int) sizes.size();
+            std::vector<int> nl(K, 0);
+            size_t per_set = 0;   // the bytes of one slot for each MoE layer
+            for (const Layer& l : L) {
+                if (l.dense || l.slot_need == 0) continue;
+                const int k = (int) (std::find(sizes.begin(), sizes.end(), l.slot_need) - sizes.begin());
+                ++nl[k];
+                per_set += l.slot_need;
+            }
+            const int each = (int) (want / per_set);
+            std::vector<int> n(K);
+            for (int k = 0; k < K; ++k) n[k] = each * nl[k];
+            const int floor_n = c.n_expert + 16;
+            int above = 0;   // the slots of the classes before k (all of them hold k's experts too)
+            for (int k = 0; k + 1 < K; ++k) {
+                n[k] = std::max(n[k], floor_n - above);
+                above += n[k];
+            }
+            size_t used = 0;
+            for (int k = 0; k + 1 < K; ++k) used += (size_t) n[k] * sizes[k];
+            n[K - 1] = used >= want ? 0 : (int) ((want - used) / sizes[K - 1]);
+            int total = 0;
+            for (int k = 0; k < K; ++k) total += n[k];
+            const int single = (int) std::min<size_t>(want / slot_bytes, cap_all);
+            if (n[K - 1] < 2 * c.n_expert + 16 || total <= single) {
+                one_class();
+            } else {
+                if (total > cap_all) n[K - 1] -= total - cap_all;
+                cls_size = sizes;
+                cls_first.assign(K + 1, 0);
+                for (int k = 0; k < K; ++k) cls_first[k + 1] = cls_first[k] + n[k];
+            }
+        }
+        n_slots = cls_first.back();
+        layer_cls.assign(c.n_layers, 0);
+        for (int li = 0; li < c.n_layers; ++li) {
+            const size_t need = L[li].slot_need;
+            int k = 0;   // the smallest class that holds it
+            for (int j = 0; j < (int) cls_size.size(); ++j)
+                if (cls_size[j] >= need) k = j;
+            layer_cls[li] = k;
+        }
+        slot_off.assign(n_slots, 0);
+        slot_cls.assign(n_slots, 0);
+        cache_bytes = 0;
+        for (int k = 0; k < (int) cls_size.size(); ++k)
+            for (int sl = cls_first[k]; sl < cls_first[k + 1]; ++sl) {
+                slot_off[sl] = cache_bytes;
+                slot_cls[sl] = k;
+                cache_bytes += cls_size[k];
+            }
+    }
     // the largest pass (of kBigMax, 3072, 2048 ... above chunk) whose buffers leave the cache 2 layers of experts and 16
     void big_plan(int hrows) {
         bool can = pchunk != 0 && n_slots > 0 && overlap && !attn_blocks && dump_dir.empty();
@@ -1846,8 +1928,16 @@ struct Engine {
         if (can)
             for (int R : {want, 3072, 2048, 1536, 1024, 768, 512}) {
                 if (R > want || R <= chunk) continue;
-                const int nb = (int) ((big_layout(R, nullptr) + 256 + slot_bytes - 1) / slot_bytes);
-                if (n_slots - nb >= 2 * c.n_expert + 16) {
+                // (lent from the last class's slots, the smallest)
+                const size_t last = cls_size.back();
+                const int nb = (int) ((big_layout(R, nullptr) + 256 + last - 1) / last);
+                // (with classes: while a layer of the last class runs, the next one's copies may spill into the
+                // larger slots; the slots above a layer's worth there must hold that spill, or a larger class's
+                // layer after it would find its slots taken)
+                const int above = cls_first[cls_size.size() - 1], n_last = n_slots - above;
+                const bool ok = cls_size.size() == 1 ? n_slots - nb >= 2 * c.n_expert + 16
+                                                     : n_last - nb + (above - c.n_expert) >= 2 * c.n_expert + 16;
+                if (ok) {
                     pchunk = R;
                     n_borrow = nb;
                     break;
@@ -1899,7 +1989,7 @@ struct Engine {
         for (void** p : big_ptrs()) big_saved.push_back(*p);
         big_h_small = h;
         big_x_small = x;
-        uintptr_t base = (uintptr_t) (cache + (size_t) first * slot_bytes);
+        uintptr_t base = (uintptr_t) slot_ptr(first);
         base = (base + 255) / 256 * 256;   // (a slot's size is whole blocks of the experts' types, not 256 B)
         big_layout(pchunk, (uint8_t*) base);
 #if defined(G4_MMQ)
@@ -1922,7 +2012,7 @@ struct Engine {
         for (size_t i = 0; i < ps.size(); ++i) *ps[i] = big_saved[i];
         // (the slots back, empty and zeroed - their MMQ padding: a copy into one waits for this pass's kernels, as any
         // admission does)
-        CK(cudaMemsetAsync(cache + (size_t) (n_slots - n_borrow) * slot_bytes, 0, (size_t) n_borrow * slot_bytes, s));
+        CK(cudaMemsetAsync(slot_ptr(n_slots - n_borrow), 0, cache_bytes - slot_off[n_slots - n_borrow], s));
         for (int sl = n_slots - 1; sl >= n_slots - n_borrow; --sl) free_slots.push_back(sl);
         big = false;
     }
@@ -1937,33 +2027,56 @@ struct Engine {
         it->second.second = lru.begin();
         return it->second.first;
     }
-    // a slot for key: a free one, else the least recently used one's
+    // a free slot that holds key's expert (its own class's first, then the larger ones), or -1
+    int free_for(int key, bool take) {
+        const int kc = layer_cls[key / c.n_expert];
+        int pick = -1;
+        for (int i = (int) free_slots.size() - 1; i >= 0; --i) {
+            const int sc = slot_cls[free_slots[i]];
+            if (sc > kc) continue;
+            if (pick < 0 || sc > slot_cls[free_slots[pick]]) pick = i;
+            if (sc == kc) break;
+        }
+        if (pick < 0) return -1;
+        const int sl = free_slots[pick];
+        if (take) free_slots.erase(free_slots.begin() + pick);
+        return sl;
+    }
+    // a slot for key: a free one, else the least used (lfu) or least recently used one's - of key's class if it has
+    // one not touched by this layer, else of a larger class
     int take_slot(int key, int force = -1) {
         int slot;
         if (!touched.empty()) touched[key] = epoch;
+        const int kc = layer_cls[key / c.n_expert];
         if (force >= 0 && slot_key[force] >= 0) {   // (dev_learn's victim)
             const int old = slot_key[force];
             lru.erase(where[old].second);
             where.erase(old);
             slot = force;
-        } else if (!free_slots.empty()) {
-            slot = free_slots.back();
-            free_slots.pop_back();
+        } else if ((slot = free_for(key, true)) >= 0) {
         } else if (lfu && !score.empty()) {
-            int best = -1;
+            int own = -1, up = -1;   // the least used of key's class, of the larger ones
             for (int sl = 0; sl < n_slots; ++sl) {
                 const int k2 = slot_key[sl];
-                if (k2 < 0 || touched[k2] == epoch) continue;   // (k2 < 0: a slot a prompt pass has borrowed)
-                if (best < 0 || score[k2] < score[slot_key[best]]) best = sl;
+                if (k2 < 0 || touched[k2] == epoch || slot_cls[sl] > kc) continue;   // (k2 < 0: borrowed by a prompt pass)
+                int& b = slot_cls[sl] == kc ? own : up;
+                if (b < 0 || score[k2] < score[slot_key[b]]) b = sl;
             }
-            if (best < 0) best = where[lru.back()].first;   // (every slot this layer's: the oldest)
+            int best = own >= 0 ? own : up;
+            if (best < 0)   // (every slot that fits this layer's: the oldest of them)
+                for (auto it = lru.rbegin(); it != lru.rend() && best < 0; ++it)
+                    if (slot_cls[where[*it].first] <= kc) best = where[*it].first;
+            if (best < 0) die("the expert cache has no slot for layer " + std::to_string(key / c.n_expert));
             const int old = slot_key[best];
             lru.erase(where[old].second);
             where.erase(old);
             slot = best;
         } else {
-            const int old = lru.back();
-            lru.pop_back();
+            auto it = lru.rbegin();
+            while (it != lru.rend() && slot_cls[where[*it].first] > kc) ++it;
+            if (it == lru.rend()) die("the expert cache has no slot for layer " + std::to_string(key / c.n_expert));
+            const int old = *it;
+            lru.erase(std::next(it).base());
             slot = where[old].first;
             where.erase(old);
         }
@@ -1979,19 +2092,19 @@ struct Engine {
         int best = -1;
         for (int sl = 0; sl < n_slots; ++sl) {
             const int k2 = slot_key[sl];
-            if (k2 < 0 || touched[k2] == epoch) continue;
+            if (k2 < 0 || touched[k2] == epoch || slot_cls[sl] > layer_cls[li]) continue;
             const int l2 = k2 / c.n_expert;
             if (!(layer_slots[l2] > fl || (l2 == li && layer_slots[l2] >= fl))) continue;
             if (best < 0 || score[k2] < score[slot_key[best]]) best = sl;
         }
         return best;
     }
-    // the slot take_slot would give up under lfu (none: -1), without giving it up
-    int lfu_victim() const {
+    // dev_learn's victim for an expert of layer li under lfu: the least used slot that holds it (none: -1)
+    int lfu_victim(int li) const {
         int best = -1;
         for (int sl = 0; sl < n_slots; ++sl) {
             const int k2 = slot_key[sl];
-            if (k2 < 0 || touched[k2] == epoch) continue;
+            if (k2 < 0 || touched[k2] == epoch || slot_cls[sl] > layer_cls[li]) continue;
             if (best < 0 || score[k2] < score[slot_key[best]]) best = sl;
         }
         return best;
@@ -2030,14 +2143,14 @@ struct Engine {
             ++misses;
             slot = take_slot(key);
             slot_ready(slot);
-            uint8_t* dst = cache + (size_t) slot * slot_bytes;
+            uint8_t* dst = slot_ptr(slot);
             // the same stream as the kernels: the slot's last reader has run before the copy lands
             CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, s));
             CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
             slot_pads(dst, l, s);
             copy_bytes += (double) (l.gu_bytes + l.dn_bytes);
         }
-        gu_p = cache + (size_t) slot * slot_bytes;
+        gu_p = slot_ptr(slot);
         dn_p = gu_p + l.dn_off;
     }
 
@@ -2046,7 +2159,7 @@ struct Engine {
         Layer& l = L[li];
         const int slot = take_slot(li * c.n_expert + e, force);
         CK(cudaStreamWaitEvent(cs, after, 0));
-        uint8_t* dst = cache + (size_t) slot * slot_bytes;
+        uint8_t* dst = slot_ptr(slot);
         CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, cs));
         CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, cs));
         slot_pads(dst, l, cs);
@@ -2066,7 +2179,7 @@ struct Engine {
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         const uint64_t margin = (uint64_t) 128 << 20, have = free_b > margin ? free_b - margin : 0;
-        const uint64_t tail = n_slots > 0 ? (uint64_t) n_slots * slot_bytes : 0;
+        const uint64_t tail = n_slots > 0 ? (uint64_t) cache_bytes : 0;
         return have + tail >= need ? need : 0;
     }
     uint64_t lend_cache(uint64_t need) {   // -> bytes given (0: the free VRAM holds the encoder)
@@ -2080,13 +2193,13 @@ struct Engine {
         cache = nullptr;
         cache_lent = true;
         std::fill(slot_pending.begin(), slot_pending.end(), 0);
-        return (uint64_t) n_slots * slot_bytes;
+        return (uint64_t) cache_bytes;
     }
     bool reclaim_cache(std::string& err) {
         if (!cache_lent) return true;
         cudaError_t e = cudaErrorMemoryAllocation;
         for (int tries = 0; tries < 50 && e != cudaSuccess; ++tries) {   // (the encoder's process may still be ending)
-            e = cudaMalloc(&cache, (size_t) n_slots * slot_bytes);
+            e = cudaMalloc(&cache, cache_bytes);
             if (e != cudaSuccess) {
                 cudaGetLastError();
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -2094,13 +2207,13 @@ struct Engine {
         }
         if (e != cudaSuccess) { err = "the expert cache's memory is not back"; return false; }
         cache_lent = false;
-        CK(cudaMemsetAsync(cache, 0, (size_t) n_slots * slot_bytes, s));   // (the slots' MMQ padding)
+        CK(cudaMemsetAsync(cache, 0, cache_bytes, s));   // (the slots' MMQ padding)
         for (int sl = 0; sl < n_slots; ++sl) {
             const int key = slot_key[sl];
             if (key < 0 || !where.count(key) || where[key].first != sl) continue;
             const Layer& l = L[key / c.n_expert];
             const int ex = key % c.n_expert;
-            uint8_t* dst = cache + (size_t) sl * slot_bytes;
+            uint8_t* dst = slot_ptr(sl);
             CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) ex * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, s));
             CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) ex * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
         }
@@ -2428,13 +2541,13 @@ struct Engine {
                 const int li = key / c.n_expert;
                 if (learn_adm[li] >= admit_per_layer || adm_all >= dev_admit_max) { ++dev_skipped; continue; }
                 int v = -1;
-                if (lfu && free_slots.empty()) {
-                    v = dev_floor > 0 ? floor_victim(li) : lfu_victim();
+                if (lfu && free_for(key, false) < 0) {
+                    v = dev_floor > 0 ? floor_victim(li) : lfu_victim(li);
                     if (v < 0 || score[key] < dev_gain * score[slot_key[v]]) { ++dev_skipped; continue; }
                 }
                 if (rec) { CK(cudaEventRecord(ev_now, s)); rec = false; }
                 if (dev_floor > 0 && v >= 0) --layer_slots[slot_key[v] / c.n_expert];
-                admit(li, key % c.n_expert, ev_now, dev_floor > 0 ? v : -1);
+                admit(li, key % c.n_expert, ev_now, v);
                 if (dev_floor > 0) ++layer_slots[li];
                 ++learn_adm[li];
                 ++adm_all;
@@ -2453,7 +2566,7 @@ struct Engine {
                 CK(q);
                 slot_pending[sl] = 0;
             }
-            tab_now[key] = (unsigned long long) (cache + (size_t) sl * slot_bytes);
+            tab_now[key] = (unsigned long long) slot_ptr(sl);
         }
         if (tab_now != tab_dev) {
             std::memcpy(h_tab, tab_now.data(), tab_now.size() * 8);
