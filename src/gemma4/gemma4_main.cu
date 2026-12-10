@@ -1270,7 +1270,19 @@ struct Engine {
     int n_slots = 0;
     std::vector<size_t> cls_size, slot_off;
     std::vector<int> slot_cls, layer_cls, cls_first;   // cls_first: a class's first slot, [n_cls] = n_slots
-    uint8_t* slot_ptr(int sl) const { return cache + slot_off[sl]; }
+    uint8_t* slot_ptr(int sl) const { return sl < n_main ? cache + slot_off[sl] : kv_ptr[sl - n_main]; }
+    // The full-attention layers' K and V hold every position of --max-context (32K in the app: 640 MB on Gemma 4
+    // 26B), filled from the start: the positions a conversation has not reached hold expert slots of the smallest
+    // class (n_main on: kv_ptr, the address; kv_pos, the slot's first position) until it reaches them.  Before a pass
+    // of positions pos0 .. pos0 + T - 1, a slot from before pos0 + T + kv_head goes back to the KV cache (its expert
+    // out of the cache); one from past pos0 + T + 2 kv_head is lent again (after a new conversation's shorter start:
+    // the positions past pos0 hold nothing that is read again).  MANTISSA_G4_KV_LEND=0: off.
+    int n_main = 0;   // the slots in `cache`
+    std::vector<uint8_t*> kv_ptr;
+    std::vector<int> kv_pos;
+    std::vector<char> kv_live;
+    int kv_head = 512;
+    long kv_back = 0, kv_again = 0;
     bool fits(int sl, int key) const { return slot_cls[sl] <= layer_cls[key / c.n_expert]; }
     std::list<int> lru;                                       // keys, most recent first
     std::unordered_map<int, std::pair<int, std::list<int>::iterator>> where;   // key -> (slot, lru position)
@@ -1948,6 +1960,7 @@ struct Engine {
             CK(cudaMalloc(&d_moe_cpu, (size_t) cpu_max_t * c.n_embd * 4));
         }
         big_plan(hrows);
+        kv_lend_setup();
         dev_init();
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_MLP_AFTER")) mlp_after = std::atoi(v) != 0;
@@ -2147,7 +2160,7 @@ struct Engine {
                 for (int k = 0; k < K; ++k) cls_first[k + 1] = cls_first[k] + n[k];
             }
         }
-        n_slots = cls_first.back();
+        n_slots = n_main = cls_first.back();
         layer_cls.assign(c.n_layers, 0);
         for (int li = 0; li < c.n_layers; ++li) {
             const size_t need = L[li].slot_need;
@@ -2218,8 +2231,8 @@ struct Engine {
     void big_begin(int T) {
         // the slots lent: their experts out of the cache, any copy into them landed
         CK(cudaStreamSynchronize(cs));
-        const int first = n_slots - n_borrow;
-        for (int sl = first; sl < n_slots; ++sl) {
+        const int first = n_main - n_borrow;
+        for (int sl = first; sl < n_main; ++sl) {
             const int key = slot_key[sl];
             if (key >= 0) {
                 auto it = where.find(key);
@@ -2231,7 +2244,7 @@ struct Engine {
             }
             slot_pending[sl] = 0;
         }
-        free_slots.erase(std::remove_if(free_slots.begin(), free_slots.end(), [&](int sl) { return sl >= first; }),
+        free_slots.erase(std::remove_if(free_slots.begin(), free_slots.end(), [&](int sl) { return sl >= first && sl < n_main; }),
                          free_slots.end());
         big_saved.clear();
         for (void** p : big_ptrs()) big_saved.push_back(*p);
@@ -2260,9 +2273,74 @@ struct Engine {
         for (size_t i = 0; i < ps.size(); ++i) *ps[i] = big_saved[i];
         // (the slots back, empty and zeroed - their MMQ padding: a copy into one waits for this pass's kernels, as any
         // admission does)
-        CK(cudaMemsetAsync(slot_ptr(n_slots - n_borrow), 0, cache_bytes - slot_off[n_slots - n_borrow], s));
-        for (int sl = n_slots - 1; sl >= n_slots - n_borrow; --sl) free_slots.push_back(sl);
+        CK(cudaMemsetAsync(slot_ptr(n_main - n_borrow), 0, cache_bytes - slot_off[n_main - n_borrow], s));
+        for (int sl = n_main - 1; sl >= n_main - n_borrow; --sl) free_slots.push_back(sl);
         big = false;
+    }
+
+    // the KV cache's unused positions as slots (n_main on), all lent at first
+    void kv_lend_setup() {
+        n_main = n_slots;
+        if (n_slots == 0 || attn_blocks) return;
+        if (const char* v = std::getenv("MANTISSA_G4_KV_LEND"); v && std::atoi(v) == 0) return;
+        const int kc = (int) cls_size.size() - 1;
+        const size_t sz = cls_size[kc];
+        const int cap = c.n_layers * c.n_expert - n_main;
+        for (Layer& l : L) {
+            if (l.mla || l.swa || !l.Kc || !l.Vc || l.slots < max_ctx) continue;
+            const size_t row = (size_t) l.Hk * l.D * 2, end = (size_t) l.slots * row;
+            for (__half* buf : {l.Kc, l.Vc})
+                for (size_t off = ((size_t) 2 * kv_head * row + 255) / 256 * 256;
+                     off + sz <= end && (int) kv_ptr.size() < cap; off = (off + sz + 255) / 256 * 256) {
+                    kv_ptr.push_back((uint8_t*) buf + off);
+                    kv_pos.push_back((int) (off / row));
+                }
+        }
+        const int n = (int) kv_ptr.size();
+        if (n == 0) return;
+        n_slots += n;
+        slot_key.resize(n_slots, -1);
+        slot_cls.resize(n_slots, kc);
+        slot_off.resize(n_slots, 0);
+        slot_pending.resize(n_slots, 0);
+        slot_ev.resize(n_slots);
+        for (int sl = n_main; sl < n_slots; ++sl) CK(cudaEventCreateWithFlags(&slot_ev[sl], cudaEventDisableTiming));
+        kv_live.assign(n, 1);
+        // (taken after the cache's own: free_for takes from the back)
+        std::vector<int> fr;
+        for (int sl = n_slots - 1; sl >= n_main; --sl) fr.push_back(sl);
+        free_slots.insert(free_slots.begin(), fr.begin(), fr.end());
+        std::fprintf(stderr, "gemma4: %d more slots in the KV cache's positions past %d, until a conversation reaches them\n",
+                     n, *std::min_element(kv_pos.begin(), kv_pos.end()));
+    }
+    // before a pass whose last position is end - 1: the lent slots it may reach back to the KV cache, the ones far
+    // past it lent again
+    void kv_fit(int end) {
+        for (int i = 0; i < (int) kv_ptr.size(); ++i) {
+            const int sl = n_main + i;
+            if (kv_live[i] && kv_pos[i] < end + kv_head) {
+                if (slot_pending[sl]) {   // (an admission into it: landed before the pass writes its positions)
+                    CK(cudaStreamWaitEvent(s, slot_ev[sl], 0));
+                    slot_pending[sl] = 0;
+                }
+                if (const int key = slot_key[sl]; key >= 0) {
+                    auto it = where.find(key);
+                    if (it != where.end() && it->second.first == sl) {
+                        lru.erase(it->second.second);
+                        where.erase(it);
+                    }
+                    slot_key[sl] = -1;
+                }
+                free_slots.erase(std::remove(free_slots.begin(), free_slots.end(), sl), free_slots.end());
+                CK(cudaMemsetAsync(kv_ptr[i], 0, cls_size[slot_cls[sl]], s));   // (no expert's bytes read as keys)
+                kv_live[i] = 0;
+                ++kv_back;
+            } else if (!kv_live[i] && kv_pos[i] >= end + 2 * kv_head) {
+                kv_live[i] = 1;
+                free_slots.insert(free_slots.begin(), sl);
+                ++kv_again;
+            }
+        }
     }
 
     // the cache slot holding expert key, touched as the most recent, or -1
@@ -3044,6 +3122,7 @@ struct Engine {
             die("a pass of " + std::to_string(T) + " tokens");
         if (pos0 + T > max_ctx) die("past --max-context");
         if (all_logits && T > logit_rows) die("all logits of more than logit_rows tokens");
+        kv_fit(pos0 + T);
         if (big_pass) big_begin(T);
         const int E = c.n_embd;
         if (profile) {
@@ -3920,6 +3999,9 @@ int main(int argc, char** argv) {
         if (e.dev_gpu + e.dev_cpu > 0)
             std::printf("decode passes' experts: %ld from the cache, %ld on the CPU (%.1f%% from the cache)\n", e.dev_gpu,
                         e.dev_cpu, 100.0 * e.dev_gpu / (e.dev_gpu + e.dev_cpu));
+        if (!e.kv_ptr.empty())
+            std::printf("KV cache's lent slots: %d, %ld given back, %ld lent again\n", (int) e.kv_ptr.size(), e.kv_back,
+                        e.kv_again);
         if (e.mg)
             std::printf("mtp: %ld passes, %ld guesses, %ld kept (%.1f%%), %.2f tokens a pass; drafting %.2f s\n",
                         e.m_rounds, e.m_drafted, e.m_accepted, 100.0 * e.m_accepted / std::max(1L, e.m_drafted),
