@@ -1921,11 +1921,15 @@ struct Engine {
         L.resize(c.n_layers);
         size_t host_bytes = 0;
         // the experts in pinned memory up to a cap, the rest pageable (the CPU lane computes those): under Windows
-        // pinned memory past ~40% of the RAM starved the driver, so Flint 1.1's 20 GB of experts on the 31 GB laptop
-        // ended in a CUDA out of memory at load. MANTISSA_PIN_LIMIT_GB sets the cap (0: none pinned), as for Qwen4
+        // pinned memory comes out of the GPU's shared memory, half the RAM, and past it the driver had no VRAM left -
+        // Flint 1.1's 20 GB of experts on the 31 GB laptop ended in a CUDA out of memory at load, while Qwen3-30B's
+        // 15.5 GiB all pinned ran. So the cap is half the RAM less 0.5 GiB, and a layer whose pinning takes VRAM away
+        // is pinned no more (the rest pageable). Pinned layers pay: on that laptop with none pinned GLM-4.7-Flash's
+        // prefill fell 2-3x and its decode 10%, and Qwen3's code decode lost 13% with 12.5 of its 15.5 GiB pinned.
+        // MANTISSA_PIN_LIMIT_GB sets the cap (0: none pinned)
         size_t pin_cap = SIZE_MAX, pinned_bytes = 0;
 #if defined(_WIN32)
-        if (const uint64_t ram = g4cpu::ram_bytes(); ram > 0) pin_cap = (size_t) (ram / 100 * 40);
+        if (const uint64_t ram = g4cpu::ram_bytes(); ram > (2ull << 30)) pin_cap = (size_t) (ram / 2 - (512ull << 20));
 #endif
         if (const char* v = std::getenv("MANTISSA_PIN_LIMIT_GB"); v && *v && std::atof(v) >= 0)
             pin_cap = (size_t) (std::atof(v) * 1073741824.0);
@@ -2056,8 +2060,22 @@ struct Engine {
                     }
                 };
                 void* hp = nullptr;
-                if (pinned_bytes + all <= pin_cap &&
-                    cudaHostAlloc(&hp, all, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+                size_t vfree0 = 0, vfree1 = 0, vtot = 0;
+                if (pinned_bytes + all <= pin_cap) {
+                    cudaMemGetInfo(&vfree0, &vtot);
+                    if (cudaHostAlloc(&hp, all, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                        cudaGetLastError();
+                        hp = nullptr;
+                    } else if (cudaMemGetInfo(&vfree1, &vtot) == cudaSuccess && vfree1 + (256ull << 20) < vfree0) {
+                        // (the pin took VRAM: the shared memory is spent - give it back, the rest pageable)
+                        std::fprintf(stderr, "gemma4: pinned memory took VRAM at layer %d (%.0f -> %.0f MiB free): "
+                                     "the experts from here on are pageable\n", i, vfree0 / 1048576.0, vfree1 / 1048576.0);
+                        cudaFreeHost(hp);
+                        hp = nullptr;
+                        pin_cap = pinned_bytes;
+                    }
+                }
+                if (hp) {
                     pinned_bytes += all;
                     l.pinned = true;
                     l.host_gu = (uint8_t*) hp;
