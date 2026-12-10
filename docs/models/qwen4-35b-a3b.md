@@ -257,4 +257,4 @@ The model is computed as the GGUF holds it, with no pruning and no requantizing:
 * **Drafting measured on one laptop.** Auto, the MTP drafter and DFlash 2 are compared on the 8 GB laptop only; on other cards the setup measures Auto against the MTP drafter and keeps the faster.
 * **The DFlash 2 drafter declares no license** on its model card. The setup shows where it comes from and asks before downloading it; `--no-dflash2` uses only the model's own MTP block.
 * **NVIDIA only.** CUDA from Volta (V100) on; there is no AMD or Apple path.
-* **One request at a time.** Concurrent requests queue.
+* **One request at a time.** Concurrent requests queue. Agents that take turns don't read their conversations again: each comes back from RAM ([SETTINGS.md](../SETTINGS.md#several-conversations-at-once)).
