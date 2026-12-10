@@ -848,25 +848,32 @@ __device__ __forceinline__ uint32_t vload(const uint32_t* p) { return *(const vo
 __device__ __forceinline__ void vstore(uint32_t* p, uint32_t v) { *(volatile uint32_t*) p = v; }
 
 // One block of 256 threads.  For each token: the top K of the router's NE logits (ties: the lower index, as the
-// host's stable order), softmax over them (over all with !norm_topk) times the expert's down scale and wsc.  Then
-// the pairs (token t, rank j) = p = t K + j: the ones whose expert is in the cache (tab != 0) grouped by expert in
-// expert order, each group's entries in pair order (ent_tok = t, ent_dst = p); toff[t] = whether token t has a pair
-// off the card; when any token has, the choices, the weights and the experts' inputs z go out to the host and the
-// bell rings.  log gets the choices (the cache learns from them after the pass).
+// host's stable order), softmax over them (over all with !norm_topk) times the expert's down scale and wsc.  Then the
+// pairs (token t, rank j) = p = t K + j go to the GPU (pgpu[p] = 1) when their expert is in the cache (tab != 0) or is
+// one of the pcie_frac share of the layer's experts off the card - the ones with the most tokens first, at most
+// pcie_max - that the GPU reads in place from mapped host memory over PCIe while the CPU computes the others.  The
+// GPU's grouped by expert in expert order (gptr / gdptr its gate-up and down rows), each group's entries in pair order
+// (ent_tok = t, ent_dst = p); toff[t] = whether token t has a pair on the CPU.  When any has, the choices (-1 where
+// the GPU's), the weights and the experts' inputs z go out to the host and the bell rings.  log gets the choices
+// (the cache learns from them after the pass).
 __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl, int T, int NE, int K, int norm_topk,
                                                    const float* __restrict__ dscale, float wsc,
                                                    const unsigned long long* __restrict__ tab,
+                                                   const uint8_t* hgu, size_t gub, const uint8_t* hdn, size_t dnb,
+                                                   size_t dn_off, float pcie_frac, int pcie_max,
                                                    const float* __restrict__ z, int E, int layer,
                                                    int32_t* __restrict__ pid, float* __restrict__ pw,
-                                                   int32_t* __restrict__ toff, unsigned long long* __restrict__ gptr,
-                                                   int32_t* __restrict__ gst, int32_t* __restrict__ ng,
-                                                   int32_t* __restrict__ etok, int32_t* __restrict__ edst,
-                                                   int32_t* m_pid, float* m_pw, float* m_z, Bell* bell, uint32_t* seq,
-                                                   int32_t* __restrict__ log) {
-    __shared__ int cnt[kRouteMaxE], start[kRouteMaxE + 1];
+                                                   int32_t* __restrict__ pgpu, int32_t* __restrict__ toff,
+                                                   unsigned long long* __restrict__ gptr,
+                                                   unsigned long long* __restrict__ gdptr, int32_t* __restrict__ gst,
+                                                   int32_t* __restrict__ ng, int32_t* __restrict__ etok,
+                                                   int32_t* __restrict__ edst, int32_t* m_pid, float* m_pw, float* m_z,
+                                                   Bell* bell, uint32_t* seq, int32_t* __restrict__ log) {
+    __shared__ int cnt[kRouteMaxE], coff[kRouteMaxE], start[kRouteMaxE];
+    __shared__ unsigned char pc[kRouteMaxE];
     __shared__ int any_off;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
-    for (int e = threadIdx.x; e < NE; e += blockDim.x) cnt[e] = 0;
+    for (int e = threadIdx.x; e < NE; e += blockDim.x) { cnt[e] = 0; coff[e] = 0; pc[e] = 0; }
     if (threadIdx.x == 0) any_off = 0;
     __syncthreads();
     for (int t = warp; t < T; t += nw) {
@@ -903,32 +910,53 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
         if (lane < K) {
             const int e = pid[t * K + lane];
             pw[t * K + lane] = mine / sum * dscale[e] * wsc;
-            if (tab[e]) atomicAdd(&cnt[e], 1);
-            else any_off = 1;
+            atomicAdd(tab[e] ? &cnt[e] : &coff[e], 1);
         }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
+        // the PCIe share: the experts off the card with the most tokens first (ties: the lower index)
+        int offl[kRouteMaxE], noff = 0;
+        for (int e = 0; e < NE; ++e)
+            if (coff[e]) offl[noff++] = e;
+        const int np = min(pcie_max, (int) (noff * pcie_frac + 0.5f));
+        for (int a = 0; a < np; ++a) {
+            int best = a;
+            for (int b = a + 1; b < noff; ++b)
+                if (coff[offl[b]] > coff[offl[best]]) best = b;
+            const int tmp = offl[a]; offl[a] = offl[best]; offl[best] = tmp;
+            pc[offl[a]] = 1;
+        }
         int n = 0, g = 0;
         for (int e = 0; e < NE; ++e) {
             start[e] = n;
-            if (cnt[e]) { gptr[g] = tab[e]; gst[g] = n; ++g; }
-            n += cnt[e];
+            const int ne = tab[e] ? cnt[e] : (pc[e] ? coff[e] : 0);
+            if (ne) {
+                gptr[g] = tab[e] ? tab[e] : (unsigned long long) (hgu + (size_t) e * gub);
+                gdptr[g] = tab[e] ? tab[e] + dn_off : (unsigned long long) (hdn + (size_t) e * dnb);
+                gst[g] = n;
+                ++g;
+            }
+            n += ne;
         }
         gst[g] = n;
         *ng = g;
         for (int p = 0; p < T * K; ++p) {   // the entries, in pair order within a group
             const int e = pid[p];
-            if (!tab[e]) continue;
+            const bool gpu = tab[e] != 0 || pc[e];
+            pgpu[p] = gpu ? 1 : 0;
+            if (!gpu) continue;
             const int at = start[e]++;
             etok[at] = p / K;
             edst[at] = p;
         }
     }
+    __syncthreads();
     for (int t = threadIdx.x; t < T; t += blockDim.x) {
         bool off = false;
-        for (int j = 0; j < K; ++j) off |= tab[pid[t * K + j]] == 0;
+        for (int j = 0; j < K; ++j) off |= pgpu[t * K + j] == 0;
         toff[t] = off ? 1 : 0;
+        if (off) any_off = 1;
     }
     __syncthreads();
     if (!any_off) return;
@@ -938,7 +966,7 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
         if (!ticket) ticket = 1;
         *seq = ticket;
     }
-    for (int p = threadIdx.x; p < T * K; p += blockDim.x) { m_pid[p] = pid[p]; m_pw[p] = pw[p]; }
+    for (int p = threadIdx.x; p < T * K; p += blockDim.x) { m_pid[p] = pgpu[p] ? -1 : pid[p]; m_pw[p] = pw[p]; }
     for (int i = threadIdx.x; i < T * E; i += blockDim.x) m_z[i] = z[i];
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -951,10 +979,10 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
     }
 }
 
-// Block t: token t's experts, sum_j w * out of its pairs in the cache, plus the host's rows (their sum, already
+// Block t: token t's experts, sum_j w * out of its pairs on the GPU, plus the host's rows (their sum, already
 // weighted) once the bell says they are in - only for a token with a pair off the card.
-__global__ void __launch_bounds__(256) k_moe_mix(const int32_t* __restrict__ pid, const float* __restrict__ pw,
-                                                 const unsigned long long* __restrict__ tab, const float* __restrict__ eo,
+__global__ void __launch_bounds__(256) k_moe_mix(const int32_t* __restrict__ pgpu, const float* __restrict__ pw,
+                                                 const float* __restrict__ eo,
                                                  const int32_t* __restrict__ toff, const float* m_moe, Bell* bell,
                                                  const uint32_t* seq, float* __restrict__ moe, int K, int E) {
     const int t = blockIdx.x;
@@ -971,7 +999,7 @@ __global__ void __launch_bounds__(256) k_moe_mix(const int32_t* __restrict__ pid
         float acc = 0.0f;
         for (int j = 0; j < K; ++j) {
             const int p = t * K + j;
-            if (tab[pid[p]]) acc += pw[p] * eo[(size_t) p * E + i];
+            if (pgpu[p]) acc += pw[p] * eo[(size_t) p * E + i];
         }
         if (off) acc += *(const volatile float*) (m_moe + (size_t) t * E + i);
         moe[(size_t) t * E + i] = acc;
@@ -2118,11 +2146,15 @@ struct Engine {
     long dev_passes = 0;
     Bell *bell = nullptr, *bell_d = nullptr;
     uint32_t* d_seq = nullptr;
-    unsigned long long *d_tab = nullptr, *h_tab = nullptr, *d_gptr = nullptr;
+    unsigned long long *d_tab = nullptr, *h_tab = nullptr, *d_gptr = nullptr, *d_gdptr = nullptr;
+    // the share of a layer's experts off the card that the GPU reads in place over PCIe while the CPU computes the
+    // rest (MANTISSA_G4_PCIE_SHARE, 0: the CPU all of them; MANTISSA_G4_PCIE_MAX, at most that many a layer)
+    float pcie_frac = 0.3f;
+    int pcie_max = 8;
     std::vector<unsigned long long> tab_now, tab_dev;   // the table of this pass; what the device holds
     float *d_dscale = nullptr, *d_pw = nullptr, *d_eo = nullptr, *m_pw = nullptr, *m_pw_d = nullptr, *h_z_d = nullptr,
           *h_moe_d = nullptr;
-    int32_t *d_pid = nullptr, *d_toff = nullptr, *d_gst = nullptr, *d_ng = nullptr, *d_etok = nullptr, *d_edst = nullptr,
+    int32_t *d_pgpu = nullptr, *d_pid = nullptr, *d_toff = nullptr, *d_gst = nullptr, *d_ng = nullptr, *d_etok = nullptr, *d_edst = nullptr,
             *d_log = nullptr, *h_log = nullptr, *m_pid = nullptr, *m_pid_d = nullptr;
     void *d_xscr = nullptr, *d_zq = nullptr;
     int dev_cap = 0, log_T = 0;
@@ -2207,6 +2239,10 @@ struct Engine {
         CK(cudaMalloc(&d_pw, (size_t) dev_cap * 4));
         CK(cudaMalloc(&d_toff, (size_t) cpu_max_t * 4));
         CK(cudaMalloc(&d_gptr, (size_t) dev_cap * 8));
+        CK(cudaMalloc(&d_gdptr, (size_t) dev_cap * 8));
+        CK(cudaMalloc(&d_pgpu, (size_t) dev_cap * 4));
+        if (const char* v = std::getenv("MANTISSA_G4_PCIE_SHARE")) pcie_frac = (float) std::max(0.0, std::min(1.0, std::atof(v)));
+        if (const char* v = std::getenv("MANTISSA_G4_PCIE_MAX")) pcie_max = std::max(0, std::atoi(v));
         CK(cudaMalloc(&d_gst, (size_t) (dev_cap + 1) * 4));
         CK(cudaMalloc(&d_ng, 4));
         CK(cudaMalloc(&d_etok, (size_t) dev_cap * 4));
@@ -2256,9 +2292,8 @@ struct Engine {
                 const int li = (int) bell->layer, T = (int) bell->T, K = c.n_used;
                 const uint32_t ticket = bell->ticket;
                 jobs.clear();
-                const unsigned long long* tb = tab_now.data() + (size_t) li * c.n_expert;
-                for (int p = 0; p < T * K; ++p)
-                    if (!tb[m_pid[p]]) jobs.push_back({m_pid[p], p / K, m_pw[p]});
+                for (int p = 0; p < T * K; ++p)   // (-1: the GPU's)
+                    if (m_pid[p] >= 0) jobs.push_back({m_pid[p], p / K, m_pw[p]});
                 const double t0 = now_s();
                 cpu_experts_run(li, jobs, T);
                 done.store(ticket, std::memory_order_release);
@@ -2344,16 +2379,17 @@ struct Engine {
         const Layer& l = L[li];
         const int E = c.n_embd, K = c.n_used, NE = c.n_expert;
         const unsigned long long* tb = d_tab + (size_t) li * NE;
-        k_route_dev<<<1, 256, 0, s>>>(rl, T, NE, K, c.norm_topk ? 1 : 0, d_dscale + (size_t) li * NE, c.w_scale, tb, z,
-                                      E, li, d_pid, d_pw, d_toff, d_gptr, d_gst, d_ng, d_etok, d_edst, m_pid_d, m_pw_d,
-                                      h_z_d, bell_d, d_seq, d_log + (size_t) li * dev_cap);
+        k_route_dev<<<1, 256, 0, s>>>(rl, T, NE, K, c.norm_topk ? 1 : 0, d_dscale + (size_t) li * NE, c.w_scale, tb,
+                                      l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, l.dn_off, pcie_frac, pcie_max, z, E,
+                                      li, d_pid, d_pw, d_pgpu, d_toff, d_gptr, d_gdptr, d_gst, d_ng, d_etok, d_edst,
+                                      m_pid_d, m_pw_d, h_z_d, bell_d, d_seq, d_log + (size_t) li * dev_cap);
         mark(2);
         k::native_quantize_q8_1(z, d_zq, E, T, s);
         if (!strata::kernels::native_expert_grouped(nel[li], d_gptr, d_gst, d_ng, d_edst, d_etok, T * K, T * K, d_zq,
-                                                    d_xscr, d_eo, s, std::numeric_limits<float>::infinity(), !c.silu))
+                                                    d_xscr, d_eo, s, std::numeric_limits<float>::infinity(), !c.silu,
+                                                    d_gdptr))
             die("layer " + std::to_string(li) + ": no grouped kernel for its experts");
-        k_moe_mix<<<T, 256, 0, s>>>(d_pid, d_pw, tb, d_eo, d_toff, h_moe_d, bell_d, d_seq, moe_out, K, E);
-        (void) l;
+        k_moe_mix<<<T, 256, 0, s>>>(d_pgpu, d_pw, d_eo, d_toff, h_moe_d, bell_d, d_seq, moe_out, K, E);
     }
 
     void dump_vec(std::vector<float>& to, const float* dev, int n) {

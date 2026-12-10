@@ -91,10 +91,13 @@ size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff);
 /// = +infinity (default) keeps the plain unclamped silu*up; a finite limit is a clamped swiglu.
 /// False (a line on stderr, nothing launched) when L.gu_type or L.d_type has no kernel - the i-quants,
 /// Q2_0 and the K-quants Q2_K .. Q6_K have one in both roles; the caller reports it.  gelu: gelu(gate) * up in
-/// ggml_gelu's tanh form instead of the swiglu (Gemma 4's experts; swiglu_limit is then not read).
+/// ggml_gelu's tanh form instead of the swiglu (Gemma 4's experts; swiglu_limit is then not read).  grp_dptr: group
+/// g's down rows at grp_dptr[g] instead of grp_ptr[g] + L.down_off (an expert read in place from mapped host memory,
+/// whose gate/up and down are apart).
 bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           float swiglu_limit = std::numeric_limits<float>::infinity(), bool gelu = false);
+                           float swiglu_limit = std::numeric_limits<float>::infinity(), bool gelu = false,
+                           const unsigned long long* grp_dptr = nullptr);
 
 }  // namespace strata::kernels
