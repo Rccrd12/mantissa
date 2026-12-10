@@ -889,11 +889,20 @@ bool launch_gu_half(int ty, dim3 grid, cudaStream_t s, const unsigned long long*
 #undef MANTISSA_GU_HALF
 }
 
+// ggml_gelu's tanh form, as mantissa-gemma4's experts take it: 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))
+__device__ __forceinline__ float gelu_tanh_f(float x) {
+    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+}
+
 __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
-                                      float limit, long long n) {
+                                      float limit, long long n, int gelu) {
     STRATA_PDL_ENTRY();
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
+    if (gelu) {   // (Gemma 4's experts: gelu(gate) * up, no limit)
+        h[i] = gelu_tanh_f(gate[i]) * up[i];
+        return;
+    }
     // limit = +inf is the plain unclamped path (qwen4exp, __expf); a finite limit is a clamped
     // swiglu, which needs the precise expf - its parity tolerance is tighter than the
     // intrinsic's argument-scaled error at the |g| ~ 30 the model's gates reach
@@ -969,6 +978,7 @@ __device__ __forceinline__ int down_rows_h16(const uint8_t* wr, const block_q8_1
 
 template<int TD>
 __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                          const unsigned long long* __restrict__ grp_dptr,
                                                           const int32_t* __restrict__ grp_start,
                                                           const int32_t* __restrict__ n_groups,
                                                           const int32_t* __restrict__ ent_dst,
@@ -988,7 +998,7 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
         const size_t w_off = L.down_off + (size_t) rr * L.d_row;
         const int hb = (int) (L.n_ff / 32);
         for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-            const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+            const uint8_t* wr = grp_dptr ? (const uint8_t*) grp_dptr[g] + (w_off - L.down_off) : (const uint8_t*) grp_ptr[g] + w_off;
             const int e1 = grp_start[g + 1];
             int e = grp_start[g];
             if (wide) {
@@ -1005,7 +1015,7 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
     const size_t w_off = L.down_off + (size_t) r * L.d_row;
     const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        const uint8_t* wr = grp_dptr ? (const uint8_t*) grp_dptr[g] + (w_off - L.down_off) : (const uint8_t*) grp_ptr[g] + w_off;
         const int e1 = grp_start[g + 1];
         int e = grp_start[g];
         if (wide) {   // 4, a last 3, then 2 at a time
@@ -1043,12 +1053,14 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __
 // cap_entries the launch covers): the same h, in a register instead of a round trip, so the same q8_1 bits.
 __global__ void swiglu_q8_1_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                                            block_q8_1* __restrict__ y, float limit, const int32_t* __restrict__ grp_start,
-                                           const int32_t* __restrict__ n_groups, int n_ff, long long cap) {
+                                           const int32_t* __restrict__ n_groups, int n_ff, long long cap, int gelu) {
     STRATA_PDL_ENTRY();
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= cap || i >= (long long) grp_start[*n_groups] * n_ff) return;   // (n_ff % 32 == 0: whole warps leave)
     float xi;
-    if (limit == INFINITY) {
+    if (gelu) {
+        xi = gelu_tanh_f(gate[i]) * up[i];
+    } else if (limit == INFINITY) {
         const float g = gate[i];
         xi = (g / (1.0f + __expf(-g))) * up[i];
     } else {
@@ -1749,7 +1761,7 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           float swiglu_limit) {
+                           float swiglu_limit, bool gelu, const unsigned long long* grp_dptr) {
     // a type with no kernel below (the two switches' cases) is refused before any launch and reported by
     // the caller; it stopped the process (std::exit) when the K-quants were missing
     // (Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q8_0 / MXFP4: the plain formats of unsloth's larger quants, since 2026-12-09)
@@ -1814,36 +1826,36 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const long long nh = (long long) cap_entries * L.n_ff;
     if (expert_fuse() && L.n_ff % 32 == 0) {
         strata::kernels::pdl::launch(swiglu_q8_1_entries_kernel, (unsigned) ((nh + 255) / 256), 256, 0, s, gate, up, hq,
-                                     swiglu_limit, grp_start, n_groups, (int) L.n_ff, nh);
+                                     swiglu_limit, grp_start, n_groups, (int) L.n_ff, nh, gelu ? 1 : 0);
     } else {
-        strata::kernels::pdl::launch(swiglu_entries_kernel, (unsigned) ((nh + 255) / 256), 256, 0, s, gate, up, h, swiglu_limit, nh);
+        strata::kernels::pdl::launch(swiglu_entries_kernel, (unsigned) ((nh + 255) / 256), 256, 0, s, gate, up, h, swiglu_limit, nh, gelu ? 1 : 0);
         strata::kernels::pdl::launch(quantize_q8_1_kernel, (unsigned) ((nh + 255) / 256), 256, 0, s, h, hq, nh);
     }
     const int h16 = down_h16(L) ? 1 : 0;
     const dim3 gd((unsigned) (h16 ? (L.n_embd + 15) / 16 : (L.n_embd + 7) / 8), (unsigned) gy);
     switch (L.d_type) {
-        case 6: strata::kernels::pdl::launch(native_down_kernel<6>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 2: strata::kernels::pdl::launch(native_down_kernel<2>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 3: strata::kernels::pdl::launch(native_down_kernel<3>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 7: strata::kernels::pdl::launch(native_down_kernel<7>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 8: strata::kernels::pdl::launch(native_down_kernel<8>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 39: strata::kernels::pdl::launch(native_down_kernel<39>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 30: strata::kernels::pdl::launch(native_down_kernel<30>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 18: strata::kernels::pdl::launch(native_down_kernel<18>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 20: strata::kernels::pdl::launch(native_down_kernel<20>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 23: strata::kernels::pdl::launch(native_down_kernel<23>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 42: strata::kernels::pdl::launch(native_down_kernel<42>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 10: strata::kernels::pdl::launch(native_down_kernel<10>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 11: strata::kernels::pdl::launch(native_down_kernel<11>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 12: strata::kernels::pdl::launch(native_down_kernel<12>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 13: strata::kernels::pdl::launch(native_down_kernel<13>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 14: strata::kernels::pdl::launch(native_down_kernel<14>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 16: strata::kernels::pdl::launch(native_down_kernel<16>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 17: strata::kernels::pdl::launch(native_down_kernel<17>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 19: strata::kernels::pdl::launch(native_down_kernel<19>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 21: strata::kernels::pdl::launch(native_down_kernel<21>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 22: strata::kernels::pdl::launch(native_down_kernel<22>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
-        case 29: strata::kernels::pdl::launch(native_down_kernel<29>, gd, 256, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 6: strata::kernels::pdl::launch(native_down_kernel<6>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 2: strata::kernels::pdl::launch(native_down_kernel<2>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 3: strata::kernels::pdl::launch(native_down_kernel<3>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 7: strata::kernels::pdl::launch(native_down_kernel<7>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 8: strata::kernels::pdl::launch(native_down_kernel<8>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 39: strata::kernels::pdl::launch(native_down_kernel<39>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 30: strata::kernels::pdl::launch(native_down_kernel<30>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 18: strata::kernels::pdl::launch(native_down_kernel<18>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 20: strata::kernels::pdl::launch(native_down_kernel<20>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 23: strata::kernels::pdl::launch(native_down_kernel<23>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 42: strata::kernels::pdl::launch(native_down_kernel<42>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 10: strata::kernels::pdl::launch(native_down_kernel<10>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 11: strata::kernels::pdl::launch(native_down_kernel<11>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 12: strata::kernels::pdl::launch(native_down_kernel<12>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 13: strata::kernels::pdl::launch(native_down_kernel<13>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 14: strata::kernels::pdl::launch(native_down_kernel<14>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 16: strata::kernels::pdl::launch(native_down_kernel<16>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 17: strata::kernels::pdl::launch(native_down_kernel<17>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 19: strata::kernels::pdl::launch(native_down_kernel<19>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 21: strata::kernels::pdl::launch(native_down_kernel<21>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 22: strata::kernels::pdl::launch(native_down_kernel<22>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
+        case 29: strata::kernels::pdl::launch(native_down_kernel<29>, gd, 256, 0, s, grp_ptr, grp_dptr, grp_start, n_groups, ent_dst, hq, L, out, wide, h16); break;
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); return false;
     }
     check("native_expert_grouped/down");
