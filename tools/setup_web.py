@@ -905,7 +905,7 @@ def demo_body(fast: float = 1.0):
         "model": 0, "path": str(Path.home() / "Mantissa-data" / "models"),
         "measure_label": "Measure the speed at the end",
         "tune_label": TUNE_LABEL, "tune_about": TUNE_ABOUT,
-        "measure_about": "10-40 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
+        "measure_about": "1-2 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
                          "it uses DFlash 2."})
     if got is None:
         return None

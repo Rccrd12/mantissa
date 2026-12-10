@@ -14,6 +14,15 @@
 //   --ctx N             context size (default n_tokens + 8)
 //   --fa on|off|auto    flash attention (default auto)
 //   --split-mode layer|none   (default layer)    --ts a,b,c  tensor split    --main-gpu N
+//   --ctk TYPE / --ctv TYPE   KV cache types, as llama.cpp's -ctk/-ctv (f16 by default; q8_0, q4_0, ...).  A quantized
+//                       cache is rotated (Hadamard) as llama.cpp does by default; LLAMA_ATTN_ROT_DISABLE=1 turns that off
+//   --keep-every N      write only the rows of positions 0, N, 2N, ... and the last one (as the engine's --logits-stride;
+//                       the other positions are still read, their logits not computed)
+//   --header            start the file with int32 n_vocab, int32 n_rows (the engine's --dump-logits header)
+//   --quiet             no line per position on stdout
+//
+// Tokenizing (no logits): llm_logits_dump --tokenize <text.txt> <model.gguf> <ids.txt> writes the text's token ids
+// (llama.cpp's tokenizer, no BOS/EOS added, special tokens not parsed) to ids.txt, whitespace-separated.
 // LLM_CB_DIR=<dir> dumps every named graph node (the seams) of the LAST decode call; LLM_CB_APPEND=1
 // appends each call's data instead, so a per-token run (--ubatch 1) keeps every position.
 // LLM_CB_ONLY=<list> keeps only these seams: comma-separated names ("top_k") or exact node names ("top_k-26"); an
@@ -21,9 +30,10 @@
 // LLM_CB_PAD=<n> (with LLM_CB_APPEND) pads every int32 row (top_k: min(n_kv, 2048) cells per token) with -1 to n
 // cells, so the rows of calls with a smaller KV view stay aligned (one row per position).
 //
-// Built out-of-tree against a llama.cpp build:
+// Built together with llama.cpp by tools/kld/CMakeLists.txt (bench/kld.md), or out-of-tree against a llama.cpp build:
 //   g++ -O2 -std=c++17 -I <llama.cpp>/include -I <llama.cpp>/ggml/include llm_logits_dump.cpp -o llm_logits_dump \
 //       -L <build>/bin -L <build>/src -llama -L <build>/ggml/src -lggml -lggml-base -lggml-cpu -lm -pthread
+#include "ggml.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -31,6 +41,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <list>
 #include <map>
 #include <string>
@@ -122,8 +133,67 @@ static bool eval_cb(struct ggml_tensor* t, bool ask, void*) {
 static void usage(const char* a0) {
     std::fprintf(stderr,
                  "usage: %s [--ngl N] [--ot PATTERN=BUFT[,...]] [--ubatch N] [--threads N] [--ctx N] [--fa on|off|auto]\n"
-                 "          [--split-mode layer|none] [--ts a,b,c] [--main-gpu N] <model.gguf> <out.bin> <token>... | @tokens.txt\n",
-                 a0);
+                 "          [--split-mode layer|none] [--ts a,b,c] [--main-gpu N] [--ctk TYPE] [--ctv TYPE]\n"
+                 "          [--keep-every N] [--header] [--quiet] <model.gguf> <out.bin> <token>... | @tokens.txt\n"
+                 "       %s --tokenize <text.txt> <model.gguf> <ids.txt>\n",
+                 a0, a0);
+}
+
+// --ctk / --ctv: a ggml type by its name (f16, bf16, q8_0, q4_0, ...)
+static bool kv_type(const char* name, ggml_type& out) {
+    for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+        const char* n = ggml_type_name((ggml_type) t);
+        if (n && std::strcmp(n, name) == 0) {
+            out = (ggml_type) t;
+            return true;
+        }
+    }
+    std::fprintf(stderr, "llm_logits_dump: unknown KV cache type %s (f16, bf16, q8_0, q4_0, ...)\n", name);
+    return false;
+}
+
+// the engine's logits_selection: multiples of the stride, then the last position once
+static bool kept(int64_t pos, int64_t total, int64_t every) {
+    return pos % every == 0 || pos == total - 1;
+}
+
+// --tokenize: the text's ids, as llama.cpp's tokenizer gives them (vocab only: no weights loaded)
+static int tokenize_file(const char* text_path, const char* model_path, const char* ids_path) {
+    std::ifstream tf(text_path, std::ios::binary);
+    if (!tf) {
+        std::fprintf(stderr, "llm_logits_dump: cannot read %s\n", text_path);
+        return 1;
+    }
+    const std::string text((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+    llama_backend_init();
+    llama_model_params mp = llama_model_default_params();
+    mp.vocab_only = true;
+    llama_model* model = llama_model_load_from_file(model_path, mp);
+    if (!model) {
+        std::fprintf(stderr, "llm_logits_dump: model load failed\n");
+        return 1;
+    }
+    const llama_vocab* vocab = llama_model_get_vocab(model);
+    std::vector<llama_token> ids(text.size() + 16);
+    int n = llama_tokenize(vocab, text.data(), (int32_t) text.size(), ids.data(), (int32_t) ids.size(), false, false);
+    if (n < 0) {
+        ids.resize((size_t) -n);
+        n = llama_tokenize(vocab, text.data(), (int32_t) text.size(), ids.data(), (int32_t) ids.size(), false, false);
+    }
+    if (n < 0) {
+        std::fprintf(stderr, "llm_logits_dump: tokenizing failed\n");
+        return 1;
+    }
+    std::FILE* out = std::fopen(ids_path, "wb");
+    if (!out) {
+        std::fprintf(stderr, "llm_logits_dump: cannot write %s\n", ids_path);
+        return 1;
+    }
+    for (int k = 0; k < n; ++k) std::fprintf(out, k + 1 < n ? "%d " : "%d\n", ids[(size_t) k]);
+    std::fclose(out);
+    std::fprintf(stderr, "llm_logits_dump: %d tokens (n_vocab %d) to %s\n", n, llama_vocab_n_tokens(vocab), ids_path);
+    llama_model_free(model);
+    return 0;
 }
 
 // -ot PATTERN=BUFT[,PATTERN=BUFT...] against the loaded backends' buffer types (as common/arg.cpp does)
@@ -159,13 +229,21 @@ static bool add_overrides(const std::string& value, std::vector<llama_model_tens
 }
 
 int main(int argc, char** argv) {
+    if (argc == 5 && std::strcmp(argv[1], "--tokenize") == 0) return tokenize_file(argv[2], argv[3], argv[4]);
     int ngl = 0, ubatch = 1, threads = 0, n_ctx = 0, main_gpu = 0;
+    int64_t keep_every = 1;
+    bool header = false, quiet = false;
+    ggml_type type_k = GGML_TYPE_F16, type_v = GGML_TYPE_F16;
     std::string fa = "auto", split = "layer";
     std::vector<std::string> ot_args;
     std::vector<float> ts;
     int i = 1;
     for (; i < argc && argv[i][0] == '-' && argv[i][1] == '-'; ++i) {
         const std::string a = argv[i];
+        if (a == "--header" || a == "--quiet") {   // (the two switches without a value)
+            (a == "--header" ? header : quiet) = true;
+            continue;
+        }
         if (i + 1 >= argc) {
             usage(argv[0]);
             return 2;
@@ -179,6 +257,9 @@ int main(int argc, char** argv) {
         else if (a == "--fa") fa = v;
         else if (a == "--split-mode") split = v;
         else if (a == "--main-gpu") main_gpu = std::atoi(v);
+        else if (a == "--ctk") { if (!kv_type(v, type_k)) return 2; }
+        else if (a == "--ctv") { if (!kv_type(v, type_v)) return 2; }
+        else if (a == "--keep-every") keep_every = std::max<int64_t>(1, std::atoll(v));
         else if (a == "--ts") {
             for (const char* p = v; *p;) {
                 ts.push_back((float) std::atof(p));
@@ -249,6 +330,8 @@ int main(int argc, char** argv) {
     cp.n_batch  = (uint32_t) ubatch;
     cp.n_ubatch = (uint32_t) ubatch;           // every position's logits: one output per token of the ubatch
     cp.no_perf  = true;
+    cp.type_k   = type_k;
+    cp.type_v   = type_v;
     if (threads > 0) {
         cp.n_threads = threads;
         cp.n_threads_batch = threads;
@@ -274,6 +357,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "llm_logits_dump: cannot write %s\n", out_path);
         return 1;
     }
+    const int64_t total = (int64_t) n_tok;
+    int64_t n_rows = 0;
+    for (int64_t p = 0; p < total; ++p) n_rows += kept(p, total, keep_every);
+    if (header) {
+        const int32_t hdr[2] = {(int32_t) n_vocab, (int32_t) n_rows};
+        std::fwrite(hdr, sizeof hdr, 1, out);
+    }
     llama_batch batch = llama_batch_init(ubatch, 0, 1);
     for (size_t t0 = 0; t0 < n_tok; t0 += (size_t) ubatch) {
         const int n = (int) std::min<size_t>((size_t) ubatch, n_tok - t0);
@@ -283,7 +373,7 @@ int main(int argc, char** argv) {
             batch.pos[j] = (llama_pos) (t0 + j);
             batch.n_seq_id[j] = 1;
             batch.seq_id[j][0] = 0;
-            batch.logits[j] = 1;
+            batch.logits[j] = kept((int64_t) (t0 + j), total, keep_every);   // (a row not kept is not computed)
         }
         if (llama_decode(ctx, batch) != 0) {
             std::fprintf(stderr, "llm_logits_dump: decode failed at positions %zu..%zu\n", t0, t0 + n - 1);
@@ -291,18 +381,25 @@ int main(int argc, char** argv) {
             return 1;
         }
         for (int j = 0; j < n; ++j) {
+            if (!batch.logits[j]) continue;
             const float* lg = llama_get_logits_ith(ctx, j);
-            std::fwrite(lg, sizeof(float), (size_t) n_vocab, out);
+            if (std::fwrite(lg, sizeof(float), (size_t) n_vocab, out) != (size_t) n_vocab) {
+                std::fprintf(stderr, "llm_logits_dump: cannot write %s (disk full?)\n", out_path);
+                return 1;
+            }
+            if (quiet) continue;
             int am = 0;
             for (int v = 1; v < n_vocab; ++v)
                 if (lg[v] > lg[am]) am = v;
             std::printf("pos %zu tok %d argmax %d (%.6f)\n", t0 + j, toks[t0 + j], am, lg[am]);
         }
+        if (quiet && (t0 / (size_t) ubatch) % 16 == 15)
+            std::fprintf(stderr, "llm_logits_dump: %zu / %zu tokens\n", t0 + (size_t) n, n_tok);
     }
     llama_batch_free(batch);
     std::fclose(out);
     llama_free(ctx);
     llama_model_free(model);
-    std::fprintf(stderr, "llm_logits_dump: wrote %zu x %d floats to %s\n", n_tok, n_vocab, out_path);
+    std::fprintf(stderr, "llm_logits_dump: wrote %lld x %d floats to %s\n", (long long) n_rows, n_vocab, out_path);
     return 0;
 }

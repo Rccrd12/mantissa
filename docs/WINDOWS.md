@@ -5,9 +5,9 @@ Back to the [README](../README.md).
 ## The app: Mantissa-Setup.exe
 
 The quickest way: **[Mantissa-Setup.exe](https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe)** from the latest release. It installs Mantissa for your user (into
-`%LOCALAPPDATA%\Programs\Mantissa`, no admin) with Qwen4-35B-A3B's engine and the image encoder already compiled for
+`%LOCALAPPDATA%\Programs\Mantissa`, no admin) with the engines and the image encoder already compiled for
 the RTX 20, 30, 40 and 50 series, and a Python of its own: no CUDA toolkit, Visual Studio, Python or Git to install.
-It needs the NVIDIA driver 580 or newer, 6 GB of VRAM or more (8 GB recommended) and 32 GB of RAM.
+It needs the NVIDIA driver 580 or newer, 4 GB of VRAM or more (6 GB for Qwen4-35B-A3B, 8 GB recommended) and 16 GB of RAM or more (32 GB recommended).
 
 * **Mantissa** in the Start menu runs the same setup and dashboard as `START-MANTISSA.bat` from the source, minus the
   build: the first start checks the PC, asks for the context length, finds the model on the PC or downloads it after
@@ -67,7 +67,7 @@ Inkling 2 Mini are run every day on Windows 11 with an 8 GB RTX 5070 Laptop. Tel
 
    `--check` reports the GPUs, toolkit, compiler, RAM and page file without downloading the model or building the
    engine. Mantissa finds Visual Studio's compiler environment itself; a Developer Command Prompt is not needed.
-3. Start the setup, putting the model on an NVMe SSD with enough [free space](MODELS.md#qwen4-35b-a3b) for the model (34.2 GB).
+3. Start the setup, putting the model on an NVMe SSD with enough [free space](MODELS.md#qwen4-35b-a3b) for the model (27.1 GB on a GPU under 10 GB, up to 38.5 GB for the largest quant).
    Change the drive and folder to suit your PC:
 
    ```powershell

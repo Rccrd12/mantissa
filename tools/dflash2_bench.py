@@ -3,6 +3,7 @@
     python tools/dflash2_bench.py --exe build\\mantissa.exe --cmd-file base_cmd.txt --mtp <pack>\\mtp \\
         --dflash2 <dir> --config <setup config .json> --out dflash2_round
 
+Or --config <setup config .json> without --cmd-file: the config's own args, its drafting flags left out.
 base_cmd.txt: the CLI args one per line (the setup's own: weights, expert cache, prefill chunk, KV...), WITHOUT the
 exe, --spec, --mtp, --dflash2, --tokens/--tokens-file, --max-new.  Lines are read as they are, so a path with spaces
 stays one argument.  --dflash2 DIR is downloaded from Hugging Face (RadixArk/Qwen4-35B-A3B-Dflash2: config.json and
@@ -11,9 +12,10 @@ model.safetensors, ~0.8 GB) when DIR has no model.safetensors yet.
 Arms, each prompt (code, math, chat) in turn: base (--mtp --spec 2), df (--dflash2, the cost-aware window up to 8),
 df8 (--dflash2 --dflash2-t 8: every window 8 rows), mtp3, mtp4, mtp5 and mtp8 (base at --spec 3, 4, 5 and 8: 2, 3, 4
 and 7 drafts a round - with the MTP drafter built from Qwen's updated MTP layer, 2.0.1's default is --spec 3), mtp3p
-(mtp3 with --spec-min-p 0.3, 2.0.1's setup), auto (Drafting Auto: --draft-switch, both drafters, DFlash 2's windows up
+(mtp3 with --spec-min-p 0.3, 2.0.1's setup), off (the app's Drafting: Off: mtp3p with --mtp-max-t 1), auto (Drafting Auto: --draft-switch, both drafters, DFlash 2's windows up
 to --spec and the MTP's at 3 with min-p 0.3), dfbf (df with --dflash2-weights bf16), dfbf8 (df8 likewise).
-Prints a table and writes results.json beside the logs.
+Prints a table and writes results.json beside the logs.  The app's four Drafting modes, for the README's chart
+(tools/draft_modes_chart.py): --arms auto,df,mtp3p,off.
 
 --prompts bconv,bstruct,bprose runs basalt-bench's three decode prompts (bench/basalt-fixtures: its token ids as they
 are, its lengths - 1,200 / up to 8,192 / 1,200 tokens - and its sampling: temperature 0.6, top-p 0.95, top-k 20 for
@@ -112,6 +114,23 @@ def grab(pat, text, conv=str):
 
 
 ENV = dict(os.environ)
+# the setup config's flags this bench sets itself (each arm's drafting) or the CLI does not take, with their value count
+NOT_FROM_CONFIG = {"--spec": 1, "--mtp": 1, "--dflash2": 1, "--dflash2-vocab": 1, "--dflash2-t": 1, "--dflash2-weights": 1,
+                   "--draft-switch": 0, "--spec-min-p": 1, "--mtp-max-t": 1, "--vision": 0, "--prompt-cache": 1,
+                   "--prompt-cache-every": 1, "--decode-cache-every": 1, "--short-read": 1, "--parallel": 1,
+                   "--tokens": 1, "--tokens-file": 1, "--max-new": 1, "--turn-token": 1}
+
+
+def config_args(args: list) -> list:
+    """A setup config's engine args without the ones each arm sets (its drafting) and the server's own."""
+    out, i = [], 0
+    while i < len(args):
+        if args[i] in NOT_FROM_CONFIG:
+            i += 1 + NOT_FROM_CONFIG[args[i]]
+            continue
+        out.append(str(args[i]))
+        i += 1
+    return out
 
 
 def run(cmd, log: Path, env=None):
@@ -159,7 +178,7 @@ def run(cmd, log: Path, env=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", required=True)
-    ap.add_argument("--cmd-file", required=True)
+    ap.add_argument("--cmd-file", help="the CLI args one per line; without it, the --config's own (its drafting flags left out)")
     ap.add_argument("--mtp", required=True)
     ap.add_argument("--dflash2", required=True)
     ap.add_argument("--config", help="the setup's config .json (for 'tokenizer')")
@@ -192,7 +211,12 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     fetch(Path(a.dflash2))
-    base = [a.exe] + [l.strip() for l in Path(a.cmd_file).read_text(encoding="utf-8").splitlines() if l.strip()]
+    if a.cmd_file:
+        base = [a.exe] + [l.strip() for l in Path(a.cmd_file).read_text(encoding="utf-8").splitlines() if l.strip()]
+    elif a.config:
+        base = [a.exe] + config_args(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))["args"])
+    else:
+        ap.error("--cmd-file or --config")
     names = [n for n in a.prompts.split(",") if n]
     unknown = [n for n in names if n not in PROMPTS and n not in BASALT]
     if unknown:
@@ -220,6 +244,8 @@ def main():
         "base": ["--mtp", a.mtp, "--spec", "2"],
         "mtp3": ["--mtp", a.mtp, "--spec", "3"],
         "mtp3p": ["--mtp", a.mtp, "--spec", "3", "--spec-min-p", "0.3"],
+        # (drafting off, as the app's Drafting: Off writes it - the MTP loaded, its windows capped at 1 token)
+        "off": ["--mtp", a.mtp, "--spec", "3", "--spec-min-p", "0.3", "--mtp-max-t", "1"],
         # (Drafting Auto: both drafters, each round drafted by the one paying on the text - the MTP's rounds as mtp3p's)
         "auto": ["--mtp", a.mtp, "--dflash2", a.dflash2, "--spec", spec, "--mtp-max-t", "3", "--spec-min-p", "0.3",
                  "--draft-switch"],
