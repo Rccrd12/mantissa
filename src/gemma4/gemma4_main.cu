@@ -43,6 +43,7 @@
 #include <fstream>
 #include <iostream>
 #include <list>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -1727,6 +1728,22 @@ struct Engine {
             CK(cudaStreamSynchronize(s));
         }
         std::fprintf(stderr, "gemma4: host to GPU %.1f GB/s\n", pcie_gbs);
+        if (std::getenv("MANTISSA_G4_VRAM_INFO")) {   // where VRAM goes, and the experts' sizes against a slot's
+            size_t kv = 0;
+            std::map<std::string, int> kinds;
+            for (const Layer& l : L) {
+                if (!l.mla) kv += (size_t) l.slots * l.Hk * l.D * 4;
+                if (l.dense || l.gu_bytes == 0) continue;
+                const std::string k = "gu type " + std::to_string(l.gu_type) + " dn type " + std::to_string(l.dn_type) +
+                                      ", " + std::to_string(l.dn_off + l.dn_bytes) + " bytes";
+                ++kinds[k];
+            }
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            std::fprintf(stderr, "gemma4 vram: KV %.0f MiB, activations %.0f MiB, a slot %zu bytes, free now %.0f MiB of %.0f\n",
+                         kv / 1048576.0, act_bytes / 1048576.0, slot_bytes, fb / 1048576.0, tb / 1048576.0);
+            for (auto& [k, n] : kinds) std::fprintf(stderr, "gemma4 vram: %d layers' experts: %s\n", n, k.c_str());
+        }
         std::fprintf(stderr,
                      "gemma4: %d layers, %d wide, %d experts (%d a token), vocab %d; on the GPU %.2f GiB of weights + KV, "
                      "an expert cache of %d slots (%.2f GiB, %.1f%% of the experts); experts in host memory %.2f GiB (%s); "
