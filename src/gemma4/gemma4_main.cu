@@ -1979,6 +1979,7 @@ struct Engine {
         CK(cudaHostAlloc(&h_topi, (size_t) logit_rows * kTopK * 4, 0));
         if (const char* v = std::getenv("MANTISSA_G4_LITE_LOGITS")) lite_ok = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_MTP_DEV")) m_dev_embed = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_MTP_SPLIT")) m_attn_split = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_TOPK_CHECK")) topk_check = std::atoi(v) != 0;
         // (the host's side of a pass: as many rows as the biggest prompt pass may take)
         const int hrows = std::max(chunk, pchunk < 0 ? kBigMax : pchunk);
@@ -3824,6 +3825,7 @@ struct Engine {
     int* h_tok = nullptr;
     float *d_p = nullptr, *h_p = nullptr;   // each guess's probability under the drafter
     float m_min_p = 0.0f;                   // --mtp-min-p
+    bool m_attn_split = true;               // MANTISSA_G4_MTP_SPLIT=0: a guess's attention one block a head
     bool m_dev_embed = true;                // MANTISSA_G4_MTP_DEV=0: a stop on the host for every guess, as before
     long m_rounds = 0, m_drafted = 0, m_accepted = 0;
     double m_time = 0;
@@ -3862,10 +3864,11 @@ struct Engine {
         if (rf) m_rope_freqs = upload_f32("rope_freqs.weight");
         m_pre = upload_w("nextn.pre_projection.weight");
         m_post = upload_w("nextn.post_projection.weight");
-        // MANTISSA_G4_MTP_HEAD_Q4=1: the drafter's head as Q4_0 (its guesses only; the answer is the same)
+        // the drafter's head as Q4_0 (its guesses only; the answer is the same): on the RTX 5070 Laptop 0.65 ms a guess
+        // instead of 1.03, the same 108 of 155 guesses kept.  MANTISSA_G4_MTP_HEAD_Q4=0: the file's type
         {
             const char* v = std::getenv("MANTISSA_G4_MTP_HEAD_Q4");
-            m_head = v && std::atoi(v) != 0 ? upload_q4_0("token_embd.weight") : upload_w("token_embd.weight");
+            m_head = !v || std::atoi(v) != 0 ? upload_q4_0("token_embd.weight") : upload_w("token_embd.weight");
         }
         if (const char* v = std::getenv("MANTISSA_G4_MTP_PROF")) m_prof = std::atoi(v) != 0;
         if (m_prof)
@@ -3970,9 +3973,17 @@ struct Engine {
                                                    l.swa ? m_base_swa : m_base_full, l.swa ? nullptr : m_rope_freqs);
                 // (the query at pos + i sees the target's positions up to pos - 1 - on a sliding layer the window
                 // back from pos + i - as llama.cpp's gemma4-assistant does with the target's KV cells)
-                k_attn<<<dim3(Hq, 1), TB, (size_t) (TB / 32) * l.D * 4, s>>>(m_q, tl.Kc, tl.Vc, m_att, Hq, l.Hk, l.D,
-                                                                            Hq / l.Hk, pos + i, l.swa ? m_window : 0,
-                                                                            tl.slots, pos - 1);
+                // (the keys split over blocks of at least 256, as the target's decode: one block a head left most
+                // of the GPU idle, a guess's attention growing with the context; MANTISSA_G4_MTP_SPLIT=0: one)
+                const int keys = l.swa ? std::min(m_window, pos) : pos;
+                int ns = m_attn_split && attn_part ? std::max(1, std::min(kAttnSplits, (keys + 255) / 256)) : 1;
+                if ((size_t) Hq * ns * (l.D + 2) >
+                    (size_t) cpu_max_t * c.n_head * kAttnSplits * (std::max(c.head_full, c.head_swa) + 2))
+                    ns = 1;
+                k_attn<<<dim3(Hq, 1, ns), TB, (size_t) (TB / 32) * l.D * 4, s>>>(
+                    m_q, tl.Kc, tl.Vc, m_att, Hq, l.Hk, l.D, Hq / l.Hk, pos + i, l.swa ? m_window : 0, tl.slots, pos - 1,
+                    -1, -1, ns, ns > 1 ? attn_part : nullptr);
+                if (ns > 1) k_attn_merge<<<dim3(Hq, 1), TB, 0, s>>>(attn_part, m_att, Hq, l.D, ns);
                 mv(l.o, m_att, m_o);
                 k_add_rms<<<1, TB, 0, s>>>(m_x, m_o, l.post_attn, m_a, mE, c.eps, nullptr);
                 rms(m_a, l.ffn_norm, m_y, mE);
@@ -4093,18 +4104,29 @@ static std::vector<int> parse_ids(const std::string& s0) {
 }
 
 // How many guesses the next MTP round drafts (0: a plain pass of one token), from what each count has cost: a round's
-// time (drafting and the target's pass) and the tokens it committed, averaged per count; the count with the most
-// tokens a second is taken, and each other count is tried again once it has gone kStale rounds unmeasured (what a
-// round costs moves with the text: the experts a pass of several tokens reads).  As the Qwen4 engine's cost-aware
-// window, simpler.  The guesses never change the answer, only its speed.  MANTISSA_G4_MTP_ADAPT=0: always kmax.
+// time (drafting and the target's pass) and the tokens it committed.  Each count's figure is its last 8 rounds' tokens
+// over the lower median of their times, as the Qwen4 engine's window (MANTISSA_WINDOW_ROBUST): a round's time has a
+// long tail that does not depend on the count, and a running mean carried a stall into the count chosen most.  A count's
+// first round does not count (it captures the pass's graph: on the RTX 5070 Laptop k 2 and 3 priced at 75 and 130 ms a
+// round by it, against 40 when measured on their own).  The count with the most tokens a millisecond is taken, and each
+// other is tried again once it has gone kStale rounds unmeasured.  The guesses never change the answer, only its
+// speed.  MANTISSA_G4_MTP_ADAPT=0: always kmax.
 struct DraftPolicy {
-    static constexpr int kStale = 48, kFirst = 3;
+    static constexpr int kStale = 32, kFirst = 3, kWin = 8, kMax = 16;
     int kmax = 2;
     bool on = true;
-    double ms[17] = {}, tok[17] = {};
-    int n[17] = {};
-    long last[17] = {};
+    double ms[kMax + 1][kWin] = {}, tok[kMax + 1][kWin] = {};
+    int n[kMax + 1] = {}, seen[kMax + 1] = {};
+    long last[kMax + 1] = {};
     long round = 0;
+    double rate(int k) const {   // tokens a millisecond, from the last min(n, kWin) rounds
+        const int m = std::min(n[k], kWin);
+        double t[kWin], tk = 0;
+        for (int i = 0; i < m; ++i) { t[i] = ms[k][i]; tk += tok[k][i]; }
+        std::sort(t, t + m);
+        const double med = t[(m - 1) / 2];
+        return med > 0 ? tk / m / med : 0;
+    }
     int pick() {
         ++round;
         if (!on) return kmax;
@@ -4112,24 +4134,23 @@ struct DraftPolicy {
             if (n[k] < kFirst) return k;
         int best = kmax;
         for (int k = 0; k <= kmax; ++k)
-            if (tok[k] / ms[k] > tok[best] / ms[best]) best = k;
+            if (rate(k) > rate(best)) best = k;
         for (int k = 0; k <= kmax; ++k)
             if (k != best && round - last[k] > kStale) return k;
         return best;
     }
     void add(int k, double round_ms, int tokens) {
         if (k < 0 || k > kmax || round_ms <= 0) return;
-        const double a = n[k] < kFirst ? 1.0 / (n[k] + 1) : 0.15;
-        ms[k] += a * (round_ms - ms[k]);
-        tok[k] += a * ((double) tokens - tok[k]);
-        ++n[k];
         last[k] = round;
+        if (seen[k]++ == 0) return;   // (its first round: the graph's capture)
+        ms[k][n[k] % kWin] = round_ms;
+        tok[k][n[k] % kWin] = tokens;
+        ++n[k];
     }
     void print(FILE* f) const {
         std::fprintf(f, "mtp rounds by guesses:");
         for (int k = 0; k <= kmax; ++k)
-            if (n[k]) std::fprintf(f, " %d: %d rounds, %.2f tokens in %.1f ms (%.1f tok/s);", k, n[k], tok[k], ms[k],
-                                   1000.0 * tok[k] / ms[k]);
+            if (n[k]) std::fprintf(f, " %d: %d rounds, %.1f tok/s;", k, seen[k], 1000.0 * rate(k));
         std::fprintf(f, "\n");
     }
 };
@@ -4145,7 +4166,7 @@ int main(int argc, char** argv) {
     std::string mtp;
     // (measured on the RTX 5060, 4 prompts x 2 rounds, 256 tokens: k 2 with min-p 0.6 +10.6% over no drafter, k 4 with
     //  0.8 +9.2%, k 1 +7.5%, k 3 with 0.5 +4.1%; k 3 alone had been -4.6%)
-    int mtp_k = 3;   // (the most guesses a round; DraftPolicy picks 0 .. mtp_k each round)
+    int mtp_k = 2;   // (the most guesses a round; DraftPolicy picks 0 .. mtp_k each round)
     float mtp_min_p = 0.6f;
     bool mtp_next_post = true, mtp_h_post = true;
     bool serve = false, profile = false, vision = false;
