@@ -33,6 +33,8 @@ struct Q8 {
     int n = 0;
 };
 void quantize(const float* x, int n, Q8& out);
+/// quantize()'s 32-blocks b0 .. b1 - 1 of x into out, sized by the caller (its q, d and sum): the same bits
+void quantize_blocks(const float* x, int b0, int b1, Q8& out);
 
 /// Whether rows of `type` are read by an integer kernel (the others go through dequant: still right, slower).
 bool fast(int type);

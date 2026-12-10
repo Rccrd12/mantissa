@@ -55,14 +55,8 @@ bool available() {
 #endif
 }
 
-void quantize(const float* x, int n, Q8& o) {
-    const int nb = n / 32;
-    o.n = n;
-    o.x = x;
-    o.q.resize((size_t) n);
-    o.d.resize(nb);
-    o.sum.resize(nb);
-    for (int b = 0; b < nb; ++b) {
+void quantize_blocks(const float* x, int b0, int b1, Q8& o) {
+    for (int b = b0; b < b1; ++b) {
         const float* v = x + b * 32;
         float amax = 0.0f, s = 0.0f;
         for (int i = 0; i < 32; ++i) {
@@ -74,6 +68,15 @@ void quantize(const float* x, int n, Q8& o) {
         o.d[b] = d;
         o.sum[b] = s;
     }
+}
+void quantize(const float* x, int n, Q8& o) {
+    const int nb = n / 32;
+    o.n = n;
+    o.x = x;
+    o.q.resize((size_t) n);
+    o.d.resize(nb);
+    o.sum.resize(nb);
+    quantize_blocks(x, 0, nb, o);
     // the K types' view: one scale a 256 (llama.cpp's Q8_K), and each 32's sum of the int8 values
     const int nk = n / 256;
     o.qk.resize(nk ? (size_t) n : 0);

@@ -1715,6 +1715,7 @@ struct Engine {
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_MLP_AFTER")) mlp_after = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_LANE_SKIP")) lane_skip = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_LANE_FUSE")) lane_fuse = std::atoi(v) != 0;
         if (pool)
             if (const char* v = std::getenv("MANTISSA_G4_POOL_SPIN_US")) pool->set_spin_us(std::max(0, std::atoi(v)));
         if (const char* v = std::getenv("MANTISSA_G4_CPU_PREFETCH")) g4cpu::set_prefetch(std::atoi(v));
@@ -2260,35 +2261,77 @@ struct Engine {
             grp_start.push_back(nj);
         }
         const int ng = (int) grp_start.size() - 1;
-        // (a group's jobs through rows_multi: the expert's rows unpacked once for all its tokens, the same sums)
-        pool->run(ng * c1, [&](int it) {
-            const int gi = it / c1, r0 = (it % c1) * RC, r1 = std::min(2 * ffe, r0 + RC);
-            const int q0 = grp_start[gi], nq = grp_start[gi + 1] - q0;
-            const g4cpu::Q8* xs[16];
-            float* os[16];
-            for (int k0 = 0; k0 < nq; k0 += 16) {
-                const int nk = std::min(16, nq - k0);
-                for (int k = 0; k < nk; ++k) {
-                    const int j = grp_of[q0 + k0 + k];
-                    xs[k] = &zq[jobs[j].t];
-                    os[k] = gu.data() + (size_t) j * 2 * ffe + r0;
-                }
-                const uint8_t* W = l.host_gu + (size_t) jobs[grp_of[q0]].e * l.gu_bytes;
-                g4cpu::rows_multi(l.gu_type, W, gu_rb, r0, r1, xs, nk, os);
-            }
-        });
-        ph(1);
         std::vector<g4cpu::Q8> aq(nj);
-        pool->run(nj, [&](int j) {   // (each job's GELU and quantizing, in parallel)
-            const float* g = gu.data() + (size_t) j * 2 * ffe;
-            float* a = act.data() + (size_t) j * ffe;
-            for (int i = 0; i < ffe; ++i) {
-                const float x = g[i];
-                a[i] = (c.silu ? x / (1.0f + std::exp(-x))
-                               : 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)))) * g[ffe + i];
+        auto gelu = [&](float x, float u) {
+            return (c.silu ? x / (1.0f + std::exp(-x))
+                           : 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)))) * u;
+        };
+        if (ffe % 256 != 0 && ffe % RC == 0 && lane_fuse) {
+            // one phase for gate, up, GELU and the quantizing: an item takes RC rows of the gate and the same of the
+            // up, so their activations and those 32-blocks' int8 are its own (the down's input has no 256-blocks to
+            // wait for: ffe is not a multiple of 256) - a wait of the pool less a layer, the same numbers
+            for (int j = 0; j < nj; ++j) {
+                g4cpu::Q8& q = aq[j];
+                q.n = ffe;
+                q.x = act.data() + (size_t) j * ffe;
+                q.q.resize((size_t) ffe);
+                q.d.resize(ffe / 32);
+                q.sum.resize(ffe / 32);
             }
-            g4cpu::quantize(a, ffe, aq[j]);
-        });
+            const int ch = ffe / RC;
+            pool->run(ng * ch, [&](int it) {
+                const int gi = it / ch, r0 = (it % ch) * RC;
+                const int q0 = grp_start[gi], nq = grp_start[gi + 1] - q0;
+                const g4cpu::Q8* xs[16];
+                float* og[16];
+                float* ou[16];
+                for (int k0 = 0; k0 < nq; k0 += 16) {
+                    const int nk = std::min(16, nq - k0);
+                    for (int k = 0; k < nk; ++k) {
+                        const int j = grp_of[q0 + k0 + k];
+                        xs[k] = &zq[jobs[j].t];
+                        og[k] = gu.data() + (size_t) j * 2 * ffe + r0;
+                        ou[k] = gu.data() + (size_t) j * 2 * ffe + ffe + r0;
+                    }
+                    const uint8_t* W = l.host_gu + (size_t) jobs[grp_of[q0]].e * l.gu_bytes;
+                    g4cpu::rows_multi(l.gu_type, W, gu_rb, r0, r0 + RC, xs, nk, og);
+                    g4cpu::rows_multi(l.gu_type, W, gu_rb, ffe + r0, ffe + r0 + RC, xs, nk, ou);
+                }
+                for (int k = 0; k < nq; ++k) {
+                    const int j = grp_of[q0 + k];
+                    const float* g = gu.data() + (size_t) j * 2 * ffe;
+                    float* a = act.data() + (size_t) j * ffe;
+                    for (int i = r0; i < r0 + RC; ++i) a[i] = gelu(g[i], g[ffe + i]);
+                    g4cpu::quantize_blocks(a, r0 / 32, (r0 + RC) / 32, aq[j]);
+                }
+            });
+            ph(1);
+        } else {
+            // (a group's jobs through rows_multi: the expert's rows unpacked once for all its tokens, the same sums)
+            pool->run(ng * c1, [&](int it) {
+                const int gi = it / c1, r0 = (it % c1) * RC, r1 = std::min(2 * ffe, r0 + RC);
+                const int q0 = grp_start[gi], nq = grp_start[gi + 1] - q0;
+                const g4cpu::Q8* xs[16];
+                float* os[16];
+                for (int k0 = 0; k0 < nq; k0 += 16) {
+                    const int nk = std::min(16, nq - k0);
+                    for (int k = 0; k < nk; ++k) {
+                        const int j = grp_of[q0 + k0 + k];
+                        xs[k] = &zq[jobs[j].t];
+                        os[k] = gu.data() + (size_t) j * 2 * ffe + r0;
+                    }
+                    const uint8_t* W = l.host_gu + (size_t) jobs[grp_of[q0]].e * l.gu_bytes;
+                    g4cpu::rows_multi(l.gu_type, W, gu_rb, r0, r1, xs, nk, os);
+                }
+            });
+            ph(1);
+            pool->run(nj, [&](int j) {   // (each job's GELU and quantizing, in parallel)
+                const float* g = gu.data() + (size_t) j * 2 * ffe;
+                float* a = act.data() + (size_t) j * ffe;
+                for (int i = 0; i < ffe; ++i) a[i] = gelu(g[i], g[ffe + i]);
+                g4cpu::quantize(a, ffe, aq[j]);
+            });
+        }
         ph(2);
         pool->run(ng * c2, [&](int it) {
             const int gi = it / c2, r0 = (it % c2) * RC, r1 = std::min(E, r0 + RC);
@@ -2318,6 +2361,7 @@ struct Engine {
     }
     bool lane_prof = false;
     double lane_ph[5] = {};
+    bool lane_fuse = true;   // MANTISSA_G4_LANE_FUSE=0: gate/up, then GELU and quantizing, in two waits
     // MANTISSA_G4_LANE_BENCH=1: the CPU lane alone, at load - a layer's n random experts for one token, called back to
     // back and a GPU layer's ~0.5 ms apart, with the workers' spin before they sleep at 0 and its default; and host
     // memory's read speed with the lane's threads.  What a decode's CPU part costs, without the GPU.
