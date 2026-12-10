@@ -291,6 +291,19 @@ __global__ void __launch_bounds__(1024) k_topk(const float* __restrict__ xs, int
 // the index of the largest of n values, one block (the MTP drafter's greedy token: 262,144 logits, no copy to the host)
 // the largest of x[0, n) (the first on a tie) into out[0]; with pout, its probability under a softmax of the logits
 // soft-capped at cap (cap * tanh(x / cap); 0: none) into pout[0]
+// the MTP drafter's input: row *tok of a Q8_0 token table (34-byte blocks: an F16 scale, 32 int8) times sc, as
+// dequant_row and embed_into compute it on the host - the token stays on the device, so a round's guesses need no
+// stop on the host between them
+__global__ void k_embed_q8_0(const uint8_t* __restrict__ W, size_t row_bytes, const int* __restrict__ tok, int n,
+                             float sc, float* __restrict__ out) {
+    const uint8_t* row = W + (size_t) *tok * row_bytes;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const uint8_t* b = row + (size_t) (i / 32) * 34;
+        const float d = __half2float(*(const __half*) b);
+        const float v = d * (float) (int8_t) b[2 + i % 32];
+        out[i] = v * sc;
+    }
+}
 __global__ void k_argmax(const float* __restrict__ x, int n, int* __restrict__ out, float* __restrict__ pout = nullptr,
                          float cap = 0.0f) {
     __shared__ float sv[32];
@@ -1220,6 +1233,7 @@ struct Engine {
     std::vector<Layer> L;
     const strata::TensorInfo* embd = nullptr;
     DW head;
+    bool head_tied = false;   // (head is token_embd: the MTP drafter's inputs can be read from it on the GPU)
     const float* out_norm = nullptr;
     const float* rope_freqs = nullptr;
     cudaStream_t s = nullptr;
@@ -1714,7 +1728,8 @@ struct Engine {
 
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
         const double t0 = now_s();
-        head = upload_w(g->find("output.weight") ? "output.weight" : "token_embd.weight");
+        head_tied = !g->find("output.weight");
+        head = upload_w(head_tied ? "token_embd.weight" : "output.weight");
         out_norm = upload_f32("output_norm.weight", c.n_embd);
         const strata::TensorInfo* rf = g->find("rope_freqs.weight");
         if (rf) rope_freqs = upload_f32("rope_freqs.weight");
@@ -1918,6 +1933,7 @@ struct Engine {
         CK(cudaHostAlloc(&h_topv, (size_t) logit_rows * kTopK * 4, 0));
         CK(cudaHostAlloc(&h_topi, (size_t) logit_rows * kTopK * 4, 0));
         if (const char* v = std::getenv("MANTISSA_G4_LITE_LOGITS")) lite_ok = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_MTP_DEV")) m_dev_embed = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_TOPK_CHECK")) topk_check = std::atoi(v) != 0;
         // (the host's side of a pass: as many rows as the biggest prompt pass may take)
         const int hrows = std::max(chunk, pchunk < 0 ? kBigMax : pchunk);
@@ -1931,7 +1947,8 @@ struct Engine {
         // the expert cache: what VRAM is left, less a margin
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
-        size_t margin = (size_t) 700 << 20;   // (MANTISSA_G4_VRAM_MARGIN_MB: what the cache leaves free by default)
+        size_t margin = (size_t) 450 << 20;   // (MANTISSA_G4_VRAM_MARGIN_MB: what the cache leaves free by default; at 350
+        // the RTX 5070 Laptop 8 GB peaked at 7,268 of 8,151 MiB with MTP)
         if (const char* v = std::getenv("MANTISSA_G4_VRAM_MARGIN_MB")) margin = (size_t) std::max(0, std::atoi(v)) << 20;
         size_t want = cache_gb < 0 ? (free_b > margin ? free_b - margin : 0) : (size_t) (cache_gb * (1u << 30));
         want = std::min(want, free_b > ((size_t) 300 << 20) ? free_b - ((size_t) 300 << 20) : 0);
@@ -3686,6 +3703,7 @@ struct Engine {
     int* h_tok = nullptr;
     float *d_p = nullptr, *h_p = nullptr;   // each guess's probability under the drafter
     float m_min_p = 0.0f;                   // --mtp-min-p
+    bool m_dev_embed = true;                // MANTISSA_G4_MTP_DEV=0: a stop on the host for every guess, as before
     long m_rounds = 0, m_drafted = 0, m_accepted = 0;
     double m_time = 0;
 
@@ -3784,8 +3802,21 @@ struct Engine {
         const double t0 = now_s();
         std::vector<int> out;
         const int E = c.n_embd;
+        // (the target's token table on the GPU in Q8_0 - its tied head: each guess's input taken from it on the
+        // device, and the round's guesses read back once at its end, not one stop on the host a guess)
+        const bool on_dev = m_dev_embed && head_tied && head.type == 8 && head.n_in == E && embd && (int) embd->type == 8 && n <= 16;
+        int* chain = d_tok + 32;   // chain[i]: guess i's input token; chain[i + 1] its output
+        if (on_dev) {
+            CK(cudaStreamSynchronize(s));   // (h_embd is reused)
+            std::memcpy(h_embd, &tok, 4);
+            h2d_small(chain, h_embd, h_embd_d, 4);
+        }
         for (int i = 0; i < n; ++i) {
-            embed_into(tok, m_in);
+            if (on_dev)
+                k_embed_q8_0<<<(E + 255) / 256, 256, 0, s>>>((const uint8_t*) head.p, (size_t) E / 32 * 34, chain + i, E,
+                                                          std::sqrt((float) E), m_in);
+            else
+                embed_into(tok, m_in);
             CK(cudaMemcpyAsync(m_in + E, bb, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
             mv(m_pre, m_in, m_x);
             for (MtpLayer& l : ML) {
@@ -3812,8 +3843,9 @@ struct Engine {
             }
             rms(m_x, m_out_norm, m_y, mE);
             mv(m_head, m_y, m_logits);
-            k_argmax<<<1, 1024, 0, s>>>(m_logits, c.n_vocab, d_tok + i, d_p + i, c.softcap);
+            k_argmax<<<1, 1024, 0, s>>>(m_logits, c.n_vocab, on_dev ? chain + i + 1 : d_tok + i, d_p + i, c.softcap);
             mv(m_post, m_next_post ? m_y : m_x, bb);
+            if (on_dev) continue;
             CK(cudaMemcpyAsync(h_tok + i, d_tok + i, 4, cudaMemcpyDeviceToHost, s));
             CK(cudaMemcpyAsync(h_p + i, d_p + i, 4, cudaMemcpyDeviceToHost, s));
             CK(cudaStreamSynchronize(s));
@@ -3822,6 +3854,15 @@ struct Engine {
             if (i > 0 && h_p[i] < m_min_p) break;
             tok = h_tok[i];
             out.push_back(tok);
+        }
+        if (on_dev) {   // (every guess computed; the same ones kept as one at a time would: up to the first unlikely)
+            CK(cudaMemcpyAsync(h_tok, chain + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, s));
+            CK(cudaMemcpyAsync(h_p, d_p, (size_t) n * 4, cudaMemcpyDeviceToHost, s));
+            CK(cudaStreamSynchronize(s));
+            for (int i = 0; i < n; ++i) {
+                if (i > 0 && h_p[i] < m_min_p) break;
+                out.push_back(h_tok[i]);
+            }
         }
         m_time += now_s() - t0;
         m_drafted += (long) out.size();
