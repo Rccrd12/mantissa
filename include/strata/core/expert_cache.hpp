@@ -173,6 +173,11 @@ public:
     /// The device address of one slot.
     uint8_t* device_slot(int32_t slot);
     const uint8_t* device_slot(int32_t slot) const;
+    /// The bytes slot `slot` can hold (its share of the arena: slots may differ in size), 0 outside the arena.
+    int64_t slot_capacity(int32_t slot) const {
+        if (slot < 0 || slot >= slots_) return 0;
+        return off_.empty() ? blob_ : (int64_t) (off_[(size_t) slot + 1] - off_[(size_t) slot]);
+    }
 
     /// Copies `(layer, expert)`'s blob from `host_blob` into `slot` on `stream`.  Asynchronous: the caller
     /// orders it.  Returns false if the indices are out of range rather than reading past the arena.

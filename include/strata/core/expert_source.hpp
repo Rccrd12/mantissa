@@ -22,6 +22,7 @@
 #pragma once
 
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/fast_routing.hpp"
 #include "strata/core/hit_hook.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
@@ -282,6 +283,13 @@ struct ExpertDispatch {
     std::vector<float> usage;
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows
     int64_t multi_entries = 0;     ///< routed (token, expert) entries the CPU served in verify windows
+    /// Fast routing (opt-in, not lossless: fast_routing.hpp): which missed tail experts a verify window leaves out.
+    FastRouting fast;
+    int64_t fast_skipped = 0;      ///< routed (token, expert) entries left out by it
+    int64_t fast_windows = 0;      ///< layer windows where it left out at least one
+    /// MANTISSA_LAYER_STATS=1 (sized by the driver; empty = off): per layer, the routed entries of verify windows the
+    /// VRAM tier served, the CPU served, and the PCIe share took - where the misses are, for the tier's allocation.
+    std::vector<int64_t> layer_hit, layer_cpu, layer_pcie;
     /// Set when `dispatch` could not produce an answer.  The loop itself has no error channel, so this is
     /// where a source failure surfaces: the driver checks it after `session_loop` returns rather than the
     /// engine computing from a half-filled `parts`.
@@ -303,8 +311,10 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 /// Plan v0.3 P6: the pool for a verify window of `n_tok` tokens.  `x_f` is (n_tok, n_embd), `ids` (n_tok, k) and
 /// `out` (n_tok * k, n_embd).  Each distinct missed expert is computed once for all the tokens routed to it;
 /// resident experts' rows are zeroed (the GPU adds them).  Requires `host_res` (the token-graph residency).
-void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
-                                float* out);
+/// `weights` (n_tok, k): the router's weights in mapped memory, or null.  Only Fast routing reads them, and with its
+/// renorm it writes the kept ones back (the verifier copies them to the GPU before the combine).
+void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, float* weights, int64_t n_tok,
+                                int64_t k, float* out);
 
 /// **THE HITS, LAUNCHED AFTER THE MISSES ARE STAGED AND BEFORE `post[l]`.**  Same shape as `PoolFn` and for the
 /// same reason: `session_loop` owns the ORDER and this owns the work, so the loop needs to know nothing about

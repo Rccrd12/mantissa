@@ -896,8 +896,8 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     d.experts += k;
 }
 
-void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
-                                float* out) {
+void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, float* weights, int64_t n_tok,
+                                int64_t k, float* out) {
     using namespace strata::kernels::cpu;
     // the model's expert width, the row stride of x_f and out (cpu::H is Qwen3.8-Flash-Next's 2560; the canonical
     // Q2_0 pack exists only at that width, so this is H for it and the model's n_embd for a native pack)
@@ -927,10 +927,25 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+    // Fast routing (opt-in, NOT lossless: fast_routing.hpp): the missed tail experts this window leaves out.  Decided
+    // before the GPU's share, so a left-out expert goes neither to the CPU nor over PCIe; the routing counts above
+    // still see it, so the VRAM tier can still bring it in.  Its rows are zeros (kind -3 below).
+    uint8_t fskip[1024];
+    int nfskip = 0;
+    if (d.fast.on() && weights != nullptr && n_tok * k <= 1024) {
+        const int32_t* res = d.host_res != nullptr ? d.host_res + (size_t) d.layers * (size_t) d.n_expert : nullptr;
+        nfskip = fast_routing_decide(d.fast, ids, weights, (int) n_tok, (int) k, (int) d.n_expert,
+                                     [res](int e) { return res != nullptr && res[e] >= 0; }, fskip);
+        if (nfskip > 0) {
+            d.fast_skipped += nfskip;
+            ++d.fast_windows;
+        }
+    }
+    auto left_out = [&](int64_t i) { return nfskip > 0 && fskip[i] != 0; };
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
-    int32_t kind[128];                     // per entry: -1 CPU, 0 VRAM, 1 PCIe
+    int32_t kind[128];                     // per entry: -1 CPU, 0 VRAM, 1 PCIe, 2 a remote card, -3 left out (Fast routing)
     auto cp = std::chrono::steady_clock::now();   // (the plan's publish starts here; set again below when there is one)
     if (d.plan != nullptr && n <= 128 && n <= d.plan->cap) {
         int64_t distinct[128], first_of[128];
@@ -942,7 +957,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (first_of[i] == i) {
                 distinct[nd++] = i;
                 const int32_t e = ids[i];
-                if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0) ++nmiss;
+                if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                    !left_out(i))
+                    ++nmiss;
             }
         }
         const bool pcie_ok = d.pcie_num > 0 && d.src->device_aliases(d.layers);
@@ -960,6 +977,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int64_t i0 = distinct[q];
                 const int32_t e = ids[i0];
                 if (e < 0 || e >= d.n_expert || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
+                if (left_out(i0)) continue;
                 if (d.src->blob(d.layers, e) == nullptr || !d.src->pinned(d.layers, e)) continue;
                 int c = 0;
                 for (int64_t i = i0; i < n; ++i) c += first_of[i] == i0;
@@ -986,6 +1004,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
+                } else if (left_out(i0)) {
+                    kd = -3;                   // Fast routing: left out, a row of zeros
                 } else {
                     if ((rows_first ? by_rows[q] != 0 : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->blob(d.layers, e);
@@ -1040,7 +1060,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     } else {
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
-            kind[i] = (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
+            kind[i] = left_out(i) ? -3
+                    : (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
                        d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0 : -1;
         }
     }
@@ -1074,6 +1095,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.fail_layer = d.layers;
                 d.fail_expert = e;
                 return;
+            }
+            if (kind[i] == -3) {            // Fast routing left it out: nothing computes it, its row adds nothing
+                std::memset(row, 0, (size_t) H * sizeof(float));
+                continue;
+            }
+            if (!d.layer_hit.empty() && d.layers >= 0 && d.layers < (int64_t) d.layer_hit.size()) {
+                if (kind[i] == 0) ++d.layer_hit[(size_t) d.layers];
+                else if (kind[i] == 1) ++d.layer_pcie[(size_t) d.layers];
+                else if (kind[i] == -1) ++d.layer_cpu[(size_t) d.layers];
             }
             if (kind[i] >= 0) {             // CUDA0, PCIe, or a remote result staged into this row below
                 if (kind[i] == 0) ++d.cache_hits;

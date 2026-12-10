@@ -230,6 +230,17 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/langfix_test.cpp")
   add_test(NAME langfix_test COMMAND langfix_test)
 endif()
 
+# Fast routing's rule (include/strata/core/fast_routing.hpp) and the adaptive tier's choice of swaps
+# (include/strata/core/adapt_rank.hpp): host code only, like the two above (the GitHub workflow runs them)
+foreach(t fast_routing_test adapt_rank_test)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp")
+    add_executable(${t} EXCLUDE_FROM_ALL tests/${t}.cpp)
+    target_include_directories(${t} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(${t} PRIVATE strata_warnings)
+    add_test(NAME ${t} COMMAND ${t})
+  endif()
+endforeach()
+
 # ---- model_spec_test -------------------------------------------------------
 # ModelSpec (src/core/model_spec.cpp) read from synthetic GGUF headers: Gemma 4, Qwen4, a Qwen3-MoE and a DeepSeek-V3
 add_executable(model_spec_test EXCLUDE_FROM_ALL tests/core/model_spec_test.cpp src/core/model_spec.cpp)

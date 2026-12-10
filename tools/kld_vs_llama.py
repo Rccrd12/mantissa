@@ -33,6 +33,9 @@ scored (--keep-dumps keeps them).
 mantissa-qwen4-35b.json (default: the one beside this repository, else %LOCALAPPDATA%\\Programs\\Mantissa\\).
 --hq-gguf <file>: also score every run against a higher-precision GGUF of the same model (BF16 or Q8_0), read by
 llama.cpp with an F16 cache - it needs RAM for the whole file.
+--arm NAME:VAR=VALUE[,VAR=VALUE...] (repeatable): one more Mantissa run with those environment variables, scored against
+`ref` and against `mantissa` - an engine option that changes the answers, measured on the same texts (Fast routing:
+--arm tail:MANTISSA_FAST_ROUTING=tail; bench/fast-routing.md).  --no-llama-q4 leaves out the llama.cpp q4_0 run.
 """
 from __future__ import annotations
 
@@ -219,6 +222,26 @@ def mantissa_cmd(cfg: dict, ids_file: Path, dump: Path, n: int, every: int, unti
     return [str(cfg["exe"])] + args
 
 
+def parse_arm(spec: str) -> tuple[str, dict]:
+    """--arm NAME:VAR=VALUE[,VAR=VALUE...] -> (NAME, {VAR: VALUE})."""
+    name, sep, rest = spec.partition(":")
+    if not sep or not name.replace("_", "").replace("-", "").isalnum() or name in RUNS or name == "hq":
+        raise ValueError(f"--arm {spec!r}: NAME:VAR=VALUE[,VAR=VALUE...], NAME a word other than {', '.join(RUNS)}, hq")
+    env, last = {}, None
+    for kv in rest.split(","):
+        k, eq, v = kv.partition("=")
+        if eq and k and k.upper() == k and k.replace("_", "").isalnum() and not k[0].isdigit():
+            env[k] = v
+            last = k
+        elif last is not None:      # a comma inside a value (MANTISSA_FAST_ROUTING=tail,w=0.03)
+            env[last] += "," + kv
+        else:
+            raise ValueError(f"--arm {spec!r}: {kv!r} is not VAR=VALUE")
+    if not env:
+        raise ValueError(f"--arm {spec!r}: no VAR=VALUE")
+    return name, env
+
+
 def mantissa_env(cfg: dict) -> dict:
     """As serve/server.py's child_env: the config's GPU and settings, the CUDA libraries the setup installed."""
     env = dict(os.environ)
@@ -313,6 +336,7 @@ def summarize(s: dict, mask=None) -> dict:
 
 
 # ------------------------------------------------------------------ the report
+ARMS: dict[str, dict] = {}   # --arm: more Mantissa runs, by name, with their environment
 LABEL = {"ref": "llama.cpp F16 KV", "llama": "llama.cpp q4_0 KV", "mantissa": "Mantissa q4_0 KV",
          "hq": "llama.cpp, the high-precision GGUF"}
 
@@ -352,7 +376,7 @@ def report(out: Path, meta: dict, pairs: list[tuple[str, str]]):
             summary[f"all.{a}-{b}"] = m
             lines.append(fmt_row("**all**", m))
         lines.append("")
-        if b == "mantissa" or a == "mantissa":
+        if b == "mantissa" or a == "mantissa" or b in ARMS:
             lines += ["Mantissa's two paths (the same positions for the other engine):", "", head]
             for seg, _t, _f, _n, _e, until in SEGMENTS:
                 f = out / "stats" / f"{seg}.{a}-{b}.npz"
@@ -396,7 +420,18 @@ def main(argv=None) -> int:
     ap.add_argument("--keep-dumps", action="store_true")
     ap.add_argument("--report-only", action="store_true")
     ap.add_argument("--force", action="store_true", help="run even with another program on the GPU")
+    ap.add_argument("--arm", action="append", default=[], metavar="NAME:VAR=VALUE[,...]",
+                    help="one more Mantissa run with these environment variables, scored against ref and mantissa")
+    ap.add_argument("--no-llama-q4", action="store_true", help="leave out llama.cpp with a q4_0 cache")
     a = ap.parse_args(argv)
+    ARMS.clear()
+    for spec in a.arm:
+        try:
+            name, env = parse_arm(spec)
+        except ValueError as e:
+            ap.error(str(e))
+        ARMS[name] = env
+        LABEL[name] = "Mantissa q4_0 KV, " + name + " (" + ",".join(f"{k}={v}" for k, v in env.items()) + ")"
 
     want = a.segments.split(",")
     SEGMENTS = [s for s in SEGMENTS if s[0] in want]
@@ -409,8 +444,11 @@ def main(argv=None) -> int:
     meta = {"gguf": gguf.name, "config": str(cfg_path), "llama_cpp": a.llama_desc or "(not given: --llama-desc)",
             "mantissa": (ver.read_text().strip() if ver.is_file() else "?") + f", {Path(cfg['exe']).name}",
             "segments": SEGMENTS}
-    runs = list(RUNS) + (["hq"] if a.hq_gguf else [])
-    pairs = list(PAIRS) + ([("hq", r) for r in RUNS] if a.hq_gguf else [])
+    base_runs = [r for r in RUNS if not (a.no_llama_q4 and r == "llama")]
+    runs = base_runs + list(ARMS) + (["hq"] if a.hq_gguf else [])
+    pairs = [p for p in PAIRS if all(x in base_runs for x in p)] + [(x, arm) for arm in ARMS for x in ("ref", "mantissa")]
+    pairs += [("hq", r) for r in base_runs + list(ARMS)] if a.hq_gguf else []
+    meta["arms"] = ARMS
     if a.report_only:
         report(out, meta, pairs)
         return 0
@@ -439,15 +477,17 @@ def main(argv=None) -> int:
                     dumps[r].unlink()        # (cut short by a stop: again)
             check_gpu_free(a.force)
             check_disk(out, len(positions) * 248_320 * 4 + (1 << 30))
-            if r == "mantissa":
+            if r == "mantissa" or r in ARMS:
                 cmd, env = mantissa_cmd(cfg, ids_file, dumps[r], n, every, until), mantissa_env(cfg)
+                env.update(ARMS.get(r, {}))
             else:
                 g = Path(a.hq_gguf).resolve() if r == "hq" else gguf
                 cmd = llama_cmd(dump_exe, g, ids_file, dumps[r], n, every, "q4_0" if r == "llama" else "f16",
                                 gpu=not a.llama_cpu and r != "hq")
                 env = None
             say(f"{seg}: {LABEL[r]}, {n} tokens, {len(positions)} rows ...")
-            dt = run(cmd, out / "logs" / f"{seg}.{r}.log", env=env, cwd=cfg.get("cwd") if r == "mantissa" else None)
+            dt = run(cmd, out / "logs" / f"{seg}.{r}.log", env=env,
+                     cwd=cfg.get("cwd") if r == "mantissa" or r in ARMS else None)
             timings[f"{seg}.{r}"] = round(dt, 1)
             (out / "timings.json").write_text(json.dumps(timings, indent=1))
             nv, rows = read_dump(dumps[r])

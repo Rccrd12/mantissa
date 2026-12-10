@@ -836,6 +836,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 copy_from_mapped(parts_ + (size_t) tb * K * N, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
         }
         moe_hit_add(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, cap, N, cs);
+        // Fast routing's renorm: the weights the pool rewrote (the kept experts scaled back to a sum of 1, the left-out
+        // ones 0). Read after flag M, so the pool is done with them; where the device planned the group (every expert
+        // resident) the pool left nothing out and the buffer holds the doorbell's own copy of w_.
+        if (fast_renorm_) copy_from_mapped(w_ + tb * K, m_w_ + tb * K, (int64_t) n * K, cs);
         if (dec_batch && n > 1 && native_moe_combine_enabled()) {   // one launch for the window's rows
             try {
                 native_moe_combine_multi(parts_ + (size_t) tb * K * N, w_ + tb * K, shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
@@ -950,6 +954,18 @@ void Verifier::set_no_pcie(bool on) {
     // the windows captured with the other choice are captured again at their next use
     if (device_ >= 0) cudaSetDevice(device_);
     if (cs_) cudaStreamSynchronize(cs_);   // (between requests: a deferred commit may still run)
+    for (cudaGraphExec_t& e : exec_)
+        if (e != nullptr) {
+            cudaGraphExecDestroy(e);
+            e = nullptr;
+        }
+}
+
+void Verifier::set_fast_renorm(bool on) {
+    if (on == fast_renorm_) return;
+    fast_renorm_ = on;
+    if (device_ >= 0) cudaSetDevice(device_);
+    if (cs_) cudaStreamSynchronize(cs_);
     for (cudaGraphExec_t& e : exec_)
         if (e != nullptr) {
             cudaGraphExecDestroy(e);
@@ -1181,7 +1197,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
         if (pool != nullptr)
-            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
+            pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, h_w_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         VDBG("layer %lld served\n", (long long) l);
         progress_tick();
