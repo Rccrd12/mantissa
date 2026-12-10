@@ -22,6 +22,15 @@ namespace row4 = strata::kernels::cpu::row4x86;
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace g4cpu {
 
@@ -439,7 +448,132 @@ static float row_iq4xs(const uint8_t* row, const Q8& x) {
     }
     return hsum(acc);
 }
+// ---- several activations against the same rows (the tokens of a pass that picked one expert, or each its own
+// activations for the down rows): a row's codes and scales unpacked once, then each activation's dot with exactly the
+// single-activation kernels' operations in their order, so each output has the same bits as rows() would give it
+template <int TYPE, int NX>
+static void row32m(const uint8_t* row, const Q8* const* xs, float* o) {
+    constexpr int BB = TYPE == 2 ? 18 : TYPE == 3 ? 20 : TYPE == 6 ? 22 : TYPE == 7 ? 24 : 34;
+    const int nb = xs[0]->n / 32;
+    __m256 acc[NX];
+    float off[NX];
+    for (int t = 0; t < NX; ++t) { acc[t] = _mm256_setzero_ps(); off[t] = 0.0f; }
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = row + (size_t) b * BB;
+        const float d = h2f(p);
+        __m256i c, w = _mm256_setzero_si256();
+        if (TYPE == 8) {
+            w = _mm256_loadu_si256((const __m256i*) (p + 2));
+            c = _mm256_sign_epi8(w, w);
+        } else if (TYPE == 2 || TYPE == 3) {
+            c = nibbles32(p + (TYPE == 2 ? 2 : 4));
+        } else {
+            c = nibbles32(p + (TYPE == 6 ? 6 : 8));
+            c = _mm256_or_si256(c, _mm256_and_si256(bits32(p + (TYPE == 6 ? 2 : 4)), _mm256_set1_epi8(0x10)));
+        }
+        const float m = (TYPE == 3 || TYPE == 7) ? h2f(p + 2) : 0.0f;
+#pragma unroll
+        for (int t = 0; t < NX; ++t) {
+            const Q8& x = *xs[t];
+            const __m256i q8 = _mm256_loadu_si256((const __m256i*) (x.q.data() + (size_t) b * 32));
+            const float d8 = x.d[b];
+            const __m256i dot = TYPE == 8 ? dot_u8s8(c, _mm256_sign_epi8(q8, w)) : dot_u8s8(c, q8);
+            if (TYPE == 2 || TYPE == 6) {
+                int qs = 0;
+                for (int i = 0; i < 32; ++i) qs += x.q[(size_t) b * 32 + i];
+                off[t] -= (TYPE == 2 ? 8.0f : 16.0f) * d * d8 * (float) qs;
+            } else if (TYPE == 3 || TYPE == 7) {
+                off[t] += m * x.sum[b];
+            }
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * d8), _mm256_cvtepi32_ps(dot), acc[t]);
+        }
+    }
+    for (int t = 0; t < NX; ++t) o[t] = hsum(acc[t]) + off[t];
+}
+template <int NX>
+static void row_q4km(const uint8_t* row, const Q8* const* xs, float* o) {
+    const int nsb = xs[0]->n / 256;
+    __m256 acc[NX];
+    float off[NX];
+    for (int t = 0; t < NX; ++t) { acc[t] = _mm256_setzero_ps(); off[t] = 0.0f; }
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* p = row + (size_t) sb * 144;
+        const float d = h2f(p), dmin = h2f(p + 2);
+        const uint8_t* scales = p + 4;
+        const uint8_t* qs = p + 16;
+        uint8_t sc[8], mn[8];
+        for (int j = 0; j < 8; ++j) strata::get_scale_min_k4(j, scales, sc[j], mn[j]);
+        __m256i ai[NX];
+        for (int t = 0; t < NX; ++t) ai[t] = _mm256_setzero_si256();
+        for (int c = 0; c < 4; ++c) {
+            const __m256i v = _mm256_loadu_si256((const __m256i*) (qs + 32 * c));
+            const __m256i lo = _mm256_and_si256(v, m4), hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m4);
+            const __m256i sl = _mm256_set1_epi16(sc[2 * c]), sh = _mm256_set1_epi16(sc[2 * c + 1]);
+#pragma unroll
+            for (int t = 0; t < NX; ++t) {
+                const int8_t* q8 = xs[t]->qk.data() + (size_t) sb * 256;
+                const __m256i pl = _mm256_maddubs_epi16(lo, _mm256_loadu_si256((const __m256i*) (q8 + 64 * c)));
+                const __m256i ph = _mm256_maddubs_epi16(hi, _mm256_loadu_si256((const __m256i*) (q8 + 64 * c + 32)));
+                ai[t] = _mm256_add_epi32(ai[t], _mm256_madd_epi16(pl, sl));
+                ai[t] = _mm256_add_epi32(ai[t], _mm256_madd_epi16(ph, sh));
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < NX; ++t) {
+            const Q8& x = *xs[t];
+            const float dk = x.dk[sb];
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * dk), _mm256_cvtepi32_ps(ai[t]), acc[t]);
+            int ms = 0;
+            for (int j = 0; j < 8; ++j) ms += mn[j] * x.bsum[(size_t) sb * 8 + j];
+            off[t] -= dmin * dk * (float) ms;
+        }
+    }
+    for (int t = 0; t < NX; ++t) o[t] = hsum(acc[t]) + off[t];
+}
+template <int NX>
+static bool rows_m(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8* const* xs, float* const* outs) {
+    void (*f)(const uint8_t*, const Q8* const*, float*) = nullptr;
+    switch (type) {
+    case 2: f = row32m<2, NX>; break;
+    case 3: f = row32m<3, NX>; break;
+    case 6: f = row32m<6, NX>; break;
+    case 7: f = row32m<7, NX>; break;
+    case 8: f = row32m<8, NX>; break;
+    case 12: f = row_q4km<NX>; break;
+    default: return false;
+    }
+    float o[NX];
+    for (int r = r0; r < r1; ++r) {
+        f(W + (size_t) r * row_bytes, xs, o);
+        for (int t = 0; t < NX; ++t) outs[t][r - r0] = o[t];
+    }
+    return true;
+}
 #endif
+
+bool rows_multi(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8* const* xs, int nx,
+                float* const* outs) {
+    while (nx > 0) {
+        const int k = std::min(nx, 4);
+        bool done = false;
+#if defined(__AVX2__)
+        switch (k) {
+        case 1: done = rows_m<1>(type, W, row_bytes, r0, r1, xs, outs); break;
+        case 2: done = rows_m<2>(type, W, row_bytes, r0, r1, xs, outs); break;
+        case 3: done = rows_m<3>(type, W, row_bytes, r0, r1, xs, outs); break;
+        default: done = rows_m<4>(type, W, row_bytes, r0, r1, xs, outs); break;
+        }
+#endif
+        if (!done)
+            for (int t = 0; t < k; ++t)
+                if (!rows(type, W, row_bytes, r0, r1, *xs[t], outs[t])) return false;
+        xs += k;
+        outs += k;
+        nx -= k;
+    }
+    return true;
+}
 
 bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out) {
 #if defined(__AVX2__)
@@ -497,8 +631,65 @@ int Pool::take(unsigned g, int) {
         if (next_.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) return i;
     }
 }
-Pool::Pool(int threads) {
-    for (int i = 1; i < threads; ++i) th_.emplace_back([this] { work(); });
+// the logical processors of the machine's cores, one a core, fastest first (see Pool); empty where not known
+static std::vector<int> fast_cores() {
+    std::vector<int> out;
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len == 0) return out;
+    std::vector<char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
+        return out;
+    struct C { int cpu, eff; bool l3; };
+    std::vector<C> found;
+    for (const char* p = buf.data(); p < buf.data() + len;) {
+        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
+        if (e->Relationship == RelationProcessorCore) {
+            const GROUP_AFFINITY& g = e->Processor.GroupMask[0];
+            for (int bit = 0; bit < 64; ++bit)
+                if (g.Group == 0 && (g.Mask & (1ull << bit))) {
+                    found.push_back({bit, (int) e->Processor.EfficiencyClass, false});
+                    break;
+                }
+        }
+        p += e->Size;
+    }
+    DWORD clen = 0;
+    GetLogicalProcessorInformationEx(RelationCache, nullptr, &clen);
+    std::vector<char> cbuf(clen);
+    bool any_l3 = false;
+    if (clen > 0 && GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) cbuf.data(), &clen))
+        for (const char* q = cbuf.data(); q < cbuf.data() + clen;) {
+            const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) q;
+            if (e->Relationship == RelationCache && e->Cache.Level == 3 && e->Cache.GroupMask.Group == 0) {
+                any_l3 = true;
+                for (C& c : found)
+                    if ((e->Cache.GroupMask.Mask >> c.cpu) & 1) c.l3 = true;
+            }
+            q += e->Size;
+        }
+    if (!any_l3)
+        for (C& c : found) c.l3 = true;
+    std::stable_sort(found.begin(), found.end(), [](const C& a, const C& b) {
+        if (a.l3 != b.l3) return a.l3;
+        if (a.eff != b.eff) return a.eff > b.eff;
+        return a.cpu < b.cpu;
+    });
+    for (const C& c : found) out.push_back(c.cpu);
+#endif
+    return out;
+}
+void Pool::pin_to(int k) {
+#if defined(_WIN32)
+    if (k < (int) cores_.size()) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cores_[k]);
+#else
+    (void) k;
+#endif
+}
+Pool::Pool(int threads, bool pin) {
+    if (pin) cores_ = fast_cores();
+    for (int i = 1; i < threads; ++i) th_.emplace_back([this, i] { pin_to(i); work(); });
 }
 Pool::~Pool() {
     {

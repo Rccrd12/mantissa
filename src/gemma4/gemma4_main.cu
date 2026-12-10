@@ -1691,7 +1691,10 @@ struct Engine {
         for (auto& l : L) cpu_types &= g4cpu::supported(l.gu_type) && g4cpu::supported(l.dn_type);
         if (!cpu_types && cpu_threads > 0) std::fprintf(stderr, "gemma4: the CPU lane is off - the experts' types are GPU-only\n");
         if (cpu_threads > 0 && n_slots > 0 && all_pinned && cpu_types && g4cpu::available()) {
-            pool = std::make_unique<g4cpu::Pool>(cpu_threads);
+            // (MANTISSA_G4_PIN=0: the lane's threads where the OS puts them; on Windows they are tied to the fastest
+            // cores by default, the bell's thread to the first)
+            const char* pv = std::getenv("MANTISSA_G4_PIN");
+            pool = std::make_unique<g4cpu::Pool>(cpu_threads, !pv || std::atoi(pv) != 0);
             // (mapped: dev_pass's kernels write the experts' inputs and read the CPU's rows in place)
             CK(cudaHostAlloc(&h_z, (size_t) cpu_max_t * c.n_embd * 4, cudaHostAllocMapped));
             CK(cudaHostAlloc(&h_moe, (size_t) cpu_max_t * c.n_embd * 4, cudaHostAllocMapped));
@@ -2099,16 +2102,25 @@ struct Engine {
             grp_start.push_back(nj);
         }
         const int ng = (int) grp_start.size() - 1;
+        // (a group's jobs through rows_multi: the expert's rows unpacked once for all its tokens, the same sums)
         pool->run(ng * c1, [&](int it) {
             const int gi = it / c1, r0 = (it % c1) * RC, r1 = std::min(2 * ffe, r0 + RC);
-            for (int q = grp_start[gi]; q < grp_start[gi + 1]; ++q) {
-                const int j = grp_of[q];
-                const uint8_t* W = l.host_gu + (size_t) jobs[j].e * l.gu_bytes;
-                g4cpu::rows(l.gu_type, W, gu_rb, r0, r1, zq[jobs[j].t], gu.data() + (size_t) j * 2 * ffe + r0);
+            const int q0 = grp_start[gi], nq = grp_start[gi + 1] - q0;
+            const g4cpu::Q8* xs[16];
+            float* os[16];
+            for (int k0 = 0; k0 < nq; k0 += 16) {
+                const int nk = std::min(16, nq - k0);
+                for (int k = 0; k < nk; ++k) {
+                    const int j = grp_of[q0 + k0 + k];
+                    xs[k] = &zq[jobs[j].t];
+                    os[k] = gu.data() + (size_t) j * 2 * ffe + r0;
+                }
+                const uint8_t* W = l.host_gu + (size_t) jobs[grp_of[q0]].e * l.gu_bytes;
+                g4cpu::rows_multi(l.gu_type, W, gu_rb, r0, r1, xs, nk, os);
             }
         });
         std::vector<g4cpu::Q8> aq(nj);
-        for (int j = 0; j < nj; ++j) {
+        pool->run(nj, [&](int j) {   // (each job's GELU and quantizing, in parallel)
             const float* g = gu.data() + (size_t) j * 2 * ffe;
             float* a = act.data() + (size_t) j * ffe;
             for (int i = 0; i < ffe; ++i) {
@@ -2117,13 +2129,21 @@ struct Engine {
                                : 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)))) * g[ffe + i];
             }
             g4cpu::quantize(a, ffe, aq[j]);
-        }
+        });
         pool->run(ng * c2, [&](int it) {
             const int gi = it / c2, r0 = (it % c2) * RC, r1 = std::min(E, r0 + RC);
-            for (int q = grp_start[gi]; q < grp_start[gi + 1]; ++q) {
-                const int j = grp_of[q];
-                const uint8_t* W = l.host_dn + (size_t) jobs[j].e * l.dn_bytes;
-                g4cpu::rows(l.dn_type, W, dn_rb, r0, r1, aq[j], y.data() + (size_t) j * E + r0);
+            const int q0 = grp_start[gi], nq = grp_start[gi + 1] - q0;
+            const g4cpu::Q8* xs[16];
+            float* os[16];
+            for (int k0 = 0; k0 < nq; k0 += 16) {
+                const int nk = std::min(16, nq - k0);
+                for (int k = 0; k < nk; ++k) {
+                    const int j = grp_of[q0 + k0 + k];
+                    xs[k] = &aq[j];
+                    os[k] = y.data() + (size_t) j * E + r0;
+                }
+                const uint8_t* W = l.host_dn + (size_t) jobs[grp_of[q0]].e * l.dn_bytes;
+                g4cpu::rows_multi(l.dn_type, W, dn_rb, r0, r1, xs, nk, os);
             }
         });
         std::memset(h_moe, 0, (size_t) T * E * 4);
@@ -2288,6 +2308,7 @@ struct Engine {
         auto busy = clk::now();
         uint32_t seen = bell_wakes.load();
         std::vector<CpuJob> jobs;
+        pool->pin_caller();
         for (unsigned spins = 0;;) {
             if (ring.load(std::memory_order_acquire)) {
                 ring.store(0, std::memory_order_relaxed);
