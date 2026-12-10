@@ -16,7 +16,7 @@ Most settings are a click away, and each one says what it does on screen:
 ## Contents
 
 - [The config file](#the-config-file)
-- [Qwen4-35B-A3B](#qwen4-35b-a3b): its flags, the language correction, drafting, tuning for your PC
+- [Qwen4-35B-A3B](#qwen4-35b-a3b): its flags, the language correction, drafting, tuning for your PC, several conversations at once
 - [Inkling 2 Mini](#inkling-2-mini)
 - [The thinking level and the thinking budget](#the-thinking-level-and-the-thinking-budget)
 - [The loop guard](#the-loop-guard)
@@ -56,7 +56,7 @@ What the setup writes into the config's `"args"`, and why:
 | `--spec 3`, `--mtp DIR` | on | the model's MTP block drafts tokens in windows of 3 (2 drafts a round) when it was built from the layer Qwen updated on 2026-12-07, of 2 when it was built from the one in the model's own file (its 256 experts in 2-bit Q2_0); every draft is checked by the model, so the answer is the same with or without it. `--mtp-max-t 2` drafts 1 a round again |
 | `--spec-min-p 0.3` | with the updated layer's drafter | a window's second draft only when the drafter gives it a 30% chance or more: on the 8 GB laptop code 90.2 tok/s against 87.1 with windows of 3 always, chat 79.2 against 75.1, prose 79.8 against 79.3. A request's `spec_min_p` sets its own |
 | `--draft-switch` (with `--dflash2 DIR`, `--spec 8`) | with the updated layer's drafter and DFlash 2 (Drafting Auto on the Models page) | both drafters loaded, and each round drafted by the one that has been committing more tokens a millisecond on the text being written: the MTP on prose, chat and code, DFlash 2 where most of its block of 8 holds (structured output: JSON, tables). The other drafter is tried for a few rounds now and then (less often after trials that change nothing), and DFlash 2 at once after 4 rounds where every MTP draft held; the drafter changes only when a trial shows a clear lead. Both follow every committed token, so a switch costs nothing to catch up. The MTP's windows are 3 rows unless `--mtp-max-t` says. The answer is the same. Both drafters take ~0.47 GB more VRAM than one (on 8 GB, 2190 experts in the GPU's cache instead of 2590) |
-| `--prefill auto` | `auto` up to 12 GB; 2048 from 16 GB | `auto`: prompts read in the largest chunk the expert cache can lend its buffers (8192 down to 256; 4096 on 8 GB), so a small card's first prompt does not run out of memory; on 8 GB an 8192-token prompt read 27-31% faster than in chunks of 2048, the same decode. A number: chunks of that many tokens |
+| `--prefill auto` | `auto` | `auto`: prompts read in the largest chunk the expert cache can lend its buffers (8192 down to 256; 4096 on 8 GB), so a small card's first prompt does not run out of memory; on 8 GB an 8192-token prompt read 27-31% faster than in chunks of 2048, and from 16 GB prompts read 15-20% faster, the same decode. A number: chunks of that many tokens |
 | `--experts-from-gguf auto` | auto | the experts read straight from the GGUF into RAM (18 GiB, which a 32 GB PC holds whole) |
 | `MANTISSA_SPILL` (environment; the Models page's **Low memory**) | 0 | `1`: the experts in RAM give their pages back when the free RAM falls under `MANTISSA_SPILL_LOW_GB` (default max(4, 10% of the RAM)), also while the model is idle: the ones the GPU's cache holds first, then the least used, read from the model file if routed and read back in, the most used first, once the free RAM is 1.25 GiB over that floor (until it is 1 GiB over it). With it on, a single GPU under Windows registers 20% of the RAM with CUDA instead of 40% (`MANTISSA_PIN_LIMIT_GB` still decides), since registered experts can't be given back. For a PC used for other things while the model is loaded: with every expert locked, a loaded model left the 32 GB laptop 3.3 GB free and Windows paged the user's programs out, so the PC stuttered |
 | `--ple-io direct --ple-inflight 256` | on | the per-layer n-gram table (the second GGUF shard) read row by row, unbuffered, 256 rows in flight |
@@ -93,6 +93,23 @@ GPU) measures the decode speed with a few values of the settings that depend on 
 Each value is measured beside the default, prompt by prompt. A value is kept only when it beats the default in every
 check, by more than 3%, and the gain is not noise. It takes about 5 minutes and stops at 8. The setup writes what it
 keeps into the config, and applies it again when the setup runs again on the same PC and model.
+
+### Several conversations at once
+
+The engine answers one request at a time and the server queues the others. Its KV cache holds one conversation, so
+when agents (a coding agent and its subagents, or two apps) took turns, each read its whole conversation again at every
+turn, past the system prompt they share and all of it when they don't. Now the conversation a request would overwrite
+is set aside in RAM first: its KV cells, its running state and its latest two checkpoints. When it comes back it is
+copied into the KV cache again and only its new text is read; the engine's log says how large it was and how long the
+copy took.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `MANTISSA_PARK_GB` (environment) or `--park-gb X` | 2 | the RAM the conversations set aside may take; when it is full the least recently used one leaves, and is read again if it returns. `0`: off, as before |
+| `--park-min N` | 1024 | a conversation is set aside only when a request would overwrite N or more of its tokens |
+
+Not with a layer split across two GPUs. `tools/park_check.py` checks that a conversation comes back as it left: the same
+answer with it on and off, and only the new text read.
 
 ## Inkling 2 Mini
 
