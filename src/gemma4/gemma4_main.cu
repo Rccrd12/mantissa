@@ -889,6 +889,8 @@ struct Layer {
     uint8_t* host_gu = nullptr;   // n_expert * gu_bytes
     uint8_t* host_dn = nullptr;
     bool pinned = false;
+    bool cpu_ok = true;   // the CPU lane computes this layer's experts (its types have a CPU kernel); else the GPU
+                          // reads the ones off the card in place over PCIe
     __half *Kc = nullptr, *Vc = nullptr;
     int slots = 0;
 };
@@ -1094,6 +1096,9 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
         for (int e = 0; e < NE; ++e)
             if (coff[e]) offl[noff++] = e;
         const int np = min(pcie_max, (int) (noff * pcie_frac + 0.5f));
+        if (np >= noff) {   // (all of them: a layer the CPU lane does not compute)
+            for (int a = 0; a < noff; ++a) pc[offl[a]] = 1;
+        } else
         for (int a = 0; a < np; ++a) {
             int best = a;
             for (int b = a + 1; b < noff; ++b)
@@ -2016,8 +2021,21 @@ struct Engine {
         }
         // the CPU lane
         if (cpu_threads < 0) cpu_threads = std::max(1, (int) std::thread::hardware_concurrency() / 2);
-        bool cpu_types = true;   // (an expert type the CPU lane does not compute - Q2_K, the IQ1 / IQ2 / IQ3_S kinds, MXFP4)
-        for (auto& l : L) cpu_types &= g4cpu::supported(l.gu_type) && g4cpu::supported(l.dn_type);
+        // a layer whose experts' types the CPU lane does not compute (MXFP4; any without a kernel): its experts off
+        // the card read in place over PCIe by the GPU, the others' on the CPU - before, one such layer turned the
+        // lane off for the whole model
+        bool cpu_types = false;
+        std::string gpu_only;
+        for (size_t li = 0; li < L.size(); ++li) {
+            Layer& l = L[li];
+            if (l.dense) continue;
+            l.cpu_ok = g4cpu::supported(l.gu_type) && g4cpu::supported(l.dn_type);
+            cpu_types |= l.cpu_ok;
+            if (!l.cpu_ok) gpu_only += (gpu_only.empty() ? "" : ",") + std::to_string(li);
+        }
+        if (!gpu_only.empty() && cpu_threads > 0)
+            std::fprintf(stderr, "gemma4: layers %s: experts of a type the CPU lane does not compute, read over PCIe\n",
+                         gpu_only.c_str());
         if (!cpu_types && cpu_threads > 0) std::fprintf(stderr, "gemma4: the CPU lane is off - the experts' types are GPU-only\n");
         if (cpu_threads > 0 && n_slots > 0 && all_pinned && cpu_types && g4cpu::available()) {
             // (MANTISSA_G4_PIN=0: the lane's threads where the OS puts them; on Windows they are tied to the fastest
@@ -3300,7 +3318,8 @@ struct Engine {
         const int E = c.n_embd, K = c.n_used, NE = c.n_expert;
         const unsigned long long* tb = d_tab + (size_t) li * NE;
         k_route_dev<<<1, 256, 0, s>>>(rl, T, NE, K, c.norm_topk ? 1 : 0, d_dscale + (size_t) li * NE, c.w_scale, tb,
-                                      l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, l.dn_off, pcie_frac, pcie_max, z, E,
+                                      l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, l.dn_off,
+                                      l.cpu_ok ? pcie_frac : 1.0f, l.cpu_ok ? pcie_max : kRouteMaxE, z, E,
                                       li, d_pid, d_pw, d_pgpu, d_toff, d_gptr, d_gdptr, d_gst, d_ng, d_etok, d_edst,
                                       m_pid_d, m_pw_d, h_z_d, bell_d, d_seq, d_log + (size_t) li * dev_cap);
         mark(2);
@@ -3541,7 +3560,7 @@ struct Engine {
             if (dev_pass) {
                 dev_experts(li, T, moe, mlp_late ? std::function<void()>(dense_mlp) : std::function<void()>());
             } else {
-                const bool lane = pool && lane_on && n_slots > 0 && T <= cpu_max_t;
+                const bool lane = pool && lane_on && n_slots > 0 && T <= cpu_max_t && l.cpu_ok;
                 CK(cudaMemcpyAsync(h_rl, rl, (size_t) T * c.n_expert * 4, cudaMemcpyDeviceToHost, s));
                 if (lane) CK(cudaMemcpyAsync(h_z, z, (size_t) T * E * 4, cudaMemcpyDeviceToHost, s));
                 CK(cudaStreamSynchronize(s));
