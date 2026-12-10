@@ -137,13 +137,14 @@ QWEN4_ARGS = ["--ple-io", "direct", "--ple-inflight", "256", "--experts-from-ggu
 #     from RAM, so the VRAM does not grow with the prompt): no longer reserve for a longer context;
 #   - 15 GB and more: 128K (4-bit, ~0.9 GiB: under 6% of the card) - the cache keeps most of the experts anyway.
 # --prefill auto (the largest chunk the cache can lend: 4096 on 8 GB) read an 8192-token prompt 27-31% faster than
-# chunks of 2048 on 8 GB, the same decode; above 14.5 GiB it is not measured, so 2048 stays there.
+# chunks of 2048 on 8 GB, the same decode; on a cloud RTX PRO 6000 acting as 16, 24 and 96 GB cards (2026-12-06) it read
+# the 2.1K and 5.3K-token prompts 15-20% faster than 2048 on every one, the same decode, so every tier takes it.
 QWEN4_MIN_VRAM_GIB = 5.5
 QWEN4_RESERVE_MIB = 1200                           # (what every setup before the tiers wrote: kept only when hand-set)
 QWEN4_TIERS = (   # (up to this many GiB of VRAM, the default context, --vram-reserve-mib, --prefill)
     (7.0, 32768, 900, "auto"),
     (14.5, 65536, 700, "auto"),
-    (float("inf"), 131072, 1200, "2048"),
+    (float("inf"), 131072, 1200, "auto"),
 )
 # DFlash 2 (RadixArk/Qwen4-35B-A3B-Dflash2: a 5-layer block drafter that reads the target's hidden states at layers
 # 19/23/27/31/35 and drafts 8 tokens at once; the engine's --dflash2, in place of the MTP drafter, one GPU only).  Its
