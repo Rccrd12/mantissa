@@ -7,6 +7,15 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## 2.0.2 (not released yet)
+
+**Qwen4-35B-A3B on cards from 16 GB: prompts read 15-20% faster.** The setup now gives every card `--prefill auto`,
+the largest prompt chunk the expert cache can lend, as it already did up to 12 GB; from 16 GB it wrote chunks of 2048.
+Measured on a cloud RTX PRO 6000 acting as 16, 24 and 96 GB cards (UD-IQ4_XS, DFlash 2, before 2.0.1's fused prompt
+kernels), the 2.1K and 5.3K-token prompts: 16 GB 5,639 / 6,787 tok/s against 4,760 / 5,746, 24 GB 5,623 / 6,845
+against 4,890 / 5,852, 96 GB 6,148 / 8,121 against 5,384 / 6,755; decode the same. A config set up before keeps its
+chunk until the setup runs again, or until Prompt chunk is set to Auto in the Models page's engine settings.
+
 ## 2.0.1 (2026-12-10)
 
 **Qwen4-35B-A3B from anyone's files.** Besides unsloth's and ISTA-DASLab's quants, the setup now takes a fine-tune's
