@@ -305,37 +305,7 @@ static float row32(const uint8_t* row, const Q8& x) {
 }
 
 // Q4_K: 256-element super-blocks of 8 sub-blocks of 32, each d * sc_j * code - dmin * m_j; x in Q8_K (one scale a
-// super-block), so a super-block's 8 sub-block dots, times their 6-bit scales, add up as integers
-static float row_q4k(const uint8_t* row, const Q8& x) {
-    const int nsb = x.n / 256;
-    __m256 acc = _mm256_setzero_ps();
-    float off = 0.0f;
-    const __m256i m4 = _mm256_set1_epi8(0x0F);
-    for (int sb = 0; sb < nsb; ++sb) {
-        const uint8_t* p = row + (size_t) sb * 144;
-        const float d = h2f(p), dmin = h2f(p + 2);
-        const uint8_t* scales = p + 4;
-        const uint8_t* qs = p + 16;
-        const int8_t* q8 = x.qk.data() + (size_t) sb * 256;
-        uint8_t sc[8], mn[8];
-        for (int j = 0; j < 8; ++j) strata::get_scale_min_k4(j, scales, sc[j], mn[j]);
-        __m256i ai = _mm256_setzero_si256();
-        for (int c = 0; c < 4; ++c) {   // 64 elements: sub-blocks 2c (low nibbles) and 2c + 1 (high)
-            const __m256i v = _mm256_loadu_si256((const __m256i*) (qs + 32 * c));
-            const __m256i lo = _mm256_and_si256(v, m4), hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m4);
-            const __m256i pl = _mm256_maddubs_epi16(lo, _mm256_loadu_si256((const __m256i*) (q8 + 64 * c)));
-            const __m256i ph = _mm256_maddubs_epi16(hi, _mm256_loadu_si256((const __m256i*) (q8 + 64 * c + 32)));
-            ai = _mm256_add_epi32(ai, _mm256_madd_epi16(pl, _mm256_set1_epi16(sc[2 * c])));
-            ai = _mm256_add_epi32(ai, _mm256_madd_epi16(ph, _mm256_set1_epi16(sc[2 * c + 1])));
-        }
-        const float dk = x.dk[sb];
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(d * dk), _mm256_cvtepi32_ps(ai), acc);
-        int ms = 0;
-        for (int j = 0; j < 8; ++j) ms += mn[j] * x.bsum[(size_t) sb * 8 + j];
-        off -= dmin * dk * (float) ms;
-    }
-    return hsum(acc) + off;
-}
+// super-block), so a super-block's 8 sub-block dots, times their 6-bit scales, add up as integers: row_q4km below
 // Q5_K: Q4_K's layout with a fifth bit a code (qh[32]: element l of the 64-element chunk c takes bit 2c, element
 // 32 + l bit 2c + 1), codes 0..31
 static float row_q5k(const uint8_t* row, const Q8& x) {
@@ -472,7 +442,6 @@ static void row32m(const uint8_t* row, const Q8* const* xs, float* o) {
             c = _mm256_or_si256(c, _mm256_and_si256(bits32(p + (TYPE == 6 ? 2 : 4)), _mm256_set1_epi8(0x10)));
         }
         const float m = (TYPE == 3 || TYPE == 7) ? h2f(p + 2) : 0.0f;
-#pragma unroll
         for (int t = 0; t < NX; ++t) {
             const Q8& x = *xs[t];
             const __m256i q8 = _mm256_loadu_si256((const __m256i*) (x.q.data() + (size_t) b * 32));
@@ -490,27 +459,35 @@ static void row32m(const uint8_t* row, const Q8* const* xs, float* o) {
     }
     for (int t = 0; t < NX; ++t) o[t] = hsum(acc[t]) + off[t];
 }
+// (Q4_K's 6-bit scales and mins of a super-block, as get_scale_min_k4 gives them, unpacked a word at a time as
+// ggml's AVX2 kernel does: sc[0..7] in utmp[0..1], mn[0..7] in utmp[2..3]; the mins' sum with the activations'
+// 32-sums as 8 int32 lanes, so a super-block takes no scalar loop)
 template <int NX>
 static void row_q4km(const uint8_t* row, const Q8* const* xs, float* o) {
     const int nsb = xs[0]->n / 256;
-    __m256 acc[NX];
-    float off[NX];
-    for (int t = 0; t < NX; ++t) { acc[t] = _mm256_setzero_ps(); off[t] = 0.0f; }
+    __m256 acc[NX], accm[NX];
+    for (int t = 0; t < NX; ++t) { acc[t] = _mm256_setzero_ps(); accm[t] = _mm256_setzero_ps(); }
     const __m256i m4 = _mm256_set1_epi8(0x0F);
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* p = row + (size_t) sb * 144;
         const float d = h2f(p), dmin = h2f(p + 2);
-        const uint8_t* scales = p + 4;
         const uint8_t* qs = p + 16;
-        uint8_t sc[8], mn[8];
-        for (int j = 0; j < 8; ++j) strata::get_scale_min_k4(j, scales, sc[j], mn[j]);
+        uint32_t utmp[4];
+        std::memcpy(utmp, p + 4, 12);
+        constexpr uint32_t km1 = 0x3f3f3f3f, km2 = 0x0f0f0f0f, km3 = 0x03030303;
+        utmp[3] = ((utmp[2] >> 4) & km2) | (((utmp[1] >> 6) & km3) << 4);
+        const uint32_t uaux = utmp[1] & km1;
+        utmp[1] = (utmp[2] & km2) | (((utmp[0] >> 6) & km3) << 4);
+        utmp[2] = uaux;
+        utmp[0] &= km1;
+        const uint8_t* sc = (const uint8_t*) utmp;
+        const __m256i mn32 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (utmp + 2)));
         __m256i ai[NX];
         for (int t = 0; t < NX; ++t) ai[t] = _mm256_setzero_si256();
         for (int c = 0; c < 4; ++c) {
             const __m256i v = _mm256_loadu_si256((const __m256i*) (qs + 32 * c));
             const __m256i lo = _mm256_and_si256(v, m4), hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m4);
             const __m256i sl = _mm256_set1_epi16(sc[2 * c]), sh = _mm256_set1_epi16(sc[2 * c + 1]);
-#pragma unroll
             for (int t = 0; t < NX; ++t) {
                 const int8_t* q8 = xs[t]->qk.data() + (size_t) sb * 256;
                 const __m256i pl = _mm256_maddubs_epi16(lo, _mm256_loadu_si256((const __m256i*) (q8 + 64 * c)));
@@ -519,17 +496,15 @@ static void row_q4km(const uint8_t* row, const Q8* const* xs, float* o) {
                 ai[t] = _mm256_add_epi32(ai[t], _mm256_madd_epi16(ph, sh));
             }
         }
-#pragma unroll
         for (int t = 0; t < NX; ++t) {
             const Q8& x = *xs[t];
             const float dk = x.dk[sb];
             acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * dk), _mm256_cvtepi32_ps(ai[t]), acc[t]);
-            int ms = 0;
-            for (int j = 0; j < 8; ++j) ms += mn[j] * x.bsum[(size_t) sb * 8 + j];
-            off[t] -= dmin * dk * (float) ms;
+            const __m256i ms = _mm256_mullo_epi32(mn32, _mm256_loadu_si256((const __m256i*) (x.bsum.data() + (size_t) sb * 8)));
+            accm[t] = _mm256_fmadd_ps(_mm256_set1_ps(dmin * dk), _mm256_cvtepi32_ps(ms), accm[t]);
         }
     }
-    for (int t = 0; t < NX; ++t) o[t] = hsum(acc[t]) + off[t];
+    for (int t = 0; t < NX; ++t) o[t] = hsum(acc[t]) - hsum(accm[t]);
 }
 template <int NX>
 static bool rows_m(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8* const* xs, float* const* outs) {
@@ -584,7 +559,11 @@ bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8
     case 6: f = row32<6>; break;
     case 7: f = row32<7>; break;
     case 8: f = row32<8>; break;
-    case 12: f = row_q4k; break;
+    case 12: {   // (row_q4km's: the same bits as rows_multi)
+        const Q8* xs[1] = {&x};
+        for (int r = r0; r < r1; ++r) row_q4km<1>(W + (size_t) r * row_bytes, xs, out + (r - r0));
+        return true;
+    }
     case 13: f = row_q5k; break;
     case 14: f = row_q6k; break;
     case 20: f = row_iq4nl; break;
