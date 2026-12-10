@@ -291,6 +291,58 @@ __global__ void k_rope(float* x, int H, int D, int n_rot, int pos0, double base,
     }
 }
 
+// k_rope's angles for a pass's T tokens, once for all its layers of a kind: tab[t * half + i] = (cos, sin), the same
+// doubles k_rope computes
+__global__ void k_rope_table(double2* __restrict__ tab, int T, int n_rot, int pos0, double base,
+                             const float* __restrict__ factors, const int* dpos) {
+    const int half = n_rot / 2, t = blockIdx.x;
+    const int pos = (dpos ? *dpos : 0) + pos0 + t;
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        double inv = pow(base, -2.0 * i / n_rot);
+        if (factors) inv /= (double) factors[i];
+        double sn, cs;
+        sincos((double) pos * inv, &sn, &cs);
+        tab[(size_t) t * half + i] = make_double2(cs, sn);
+    }
+}
+// A decode pass's heads after q, k and v, in one launch (grid: Hq + 2 Hk heads x T tokens; blockDim as k_rms's):
+// each head's norm (q_norm, k_norm, none for v) as k_rms, the rope of q and k from tab as k_rope, then k and v into
+// the KV cache as k_store - the same expressions, so the same bits.
+__global__ void k_qkv_post(float* __restrict__ q, float* __restrict__ k, float* __restrict__ v,
+                           const float* __restrict__ wq, const float* __restrict__ wk, int Hq, int Hk, int D, float eps,
+                           const double2* __restrict__ tab, int n_rot, __half* __restrict__ Kc, __half* __restrict__ Vc,
+                           int pos0, int ring, const int* dpos) {
+    const int hh = blockIdx.x, t = blockIdx.y;
+    float* x;
+    const float* w;
+    int kind;   // 0 q, 1 k, 2 v
+    if (hh < Hq) { x = q + ((size_t) t * Hq + hh) * D; w = wq; kind = 0; }
+    else if (hh < Hq + Hk) { x = k + ((size_t) t * Hk + hh - Hq) * D; w = wk; kind = 1; }
+    else { x = v + ((size_t) t * Hk + hh - Hq - Hk) * D; w = nullptr; kind = 2; }
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += x[i] * x[i];
+    ss = block_sum(ss);
+    const float r = rsqrtf(ss / D + eps) * 1.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) x[i] = x[i] * r * (w ? w[i] : 1.0f);
+    __syncthreads();
+    if (kind < 2) {
+        const int half = n_rot / 2;
+        for (int i = threadIdx.x; i < half; i += blockDim.x) {
+            const double2 cs = tab[(size_t) t * half + i];
+            const float a = x[i], b = x[i + half];
+            x[i] = (float) (a * cs.x - b * cs.y);
+            x[i + half] = (float) (b * cs.x + a * cs.y);
+        }
+        __syncthreads();
+    }
+    if (kind > 0) {
+        const int pos = (dpos ? *dpos : 0) + pos0 + t, n = Hk * D, kh = hh - Hq - (kind == 2 ? Hk : 0);
+        __half* cache = kind == 1 ? Kc : Vc;
+        for (int i = threadIdx.x; i < D; i += blockDim.x)
+            cache[(size_t) (pos % ring) * n + (size_t) kh * D + i] = __float2half(x[i]);
+    }
+}
+
 // the KV cache's rows for the chunk's tokens (token y at position pos0 + y, slot pos % ring): n floats each, to F16
 __global__ void k_store(const float* __restrict__ x, __half* __restrict__ cache, int n, int pos0, int ring,
                         const int* dpos = nullptr) {
@@ -1834,6 +1886,9 @@ struct Engine {
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_MLP_AFTER")) mlp_after = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_FUSE_NORMS")) norms_fused = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_FUSE_QKV"); (!v || std::atoi(v) != 0) && c.gemma && !attn_blocks &&
+                                                                c.rot_swa / 2 <= 256 && c.rot_full / 2 <= 256)
+            CK(cudaMalloc(&rope_tab, (size_t) 2 * cpu_max_t * 256 * sizeof(double2)));
         if (const char* v = std::getenv("MANTISSA_G4_LANE_SKIP")) lane_skip = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_LANE_FUSE")) lane_fuse = std::atoi(v) != 0;
         if (pool)
@@ -2644,6 +2699,7 @@ struct Engine {
     bool attn_dec = true;   // k_attn_dec for a decode pass (MANTISSA_G4_ATTN_DEC=0: k_attn)
     bool mlp_after = true;  // a dev pass's dense MLP after the CPU lane is rung
     bool norms_fused = true;
+    double2* rope_tab = nullptr;   // [2][cpu_max_t][256]: a dev pass's rope angles, sliding then full layers
     // MANTISSA_G4_LANE_SKIP=1, for timing only: the CPU lane's experts skipped (their sum zero, the text wrong) - what
     // a token costs the GPU alone
     bool lane_skip = false;
@@ -2961,6 +3017,15 @@ struct Engine {
         auto body = [&]() {
         h2d_small(h, h_embd, T <= cpu_max_t ? h_embd_d : nullptr, (size_t) T * E * 4);
         if (gmode) h2d_small(d_pos, h_pos, h_pos_d, 4);
+        if (rope_tab && dev_pass) {   // (the pass's rope angles, a table for each kind of layer: k_qkv_post's)
+            const int* dp = gmode ? d_pos : nullptr;
+            const int p0 = gmode ? 0 : pos0;
+            if (c.rot_swa > 0)
+                k_rope_table<<<T, 128, 0, s>>>(rope_tab, T, c.rot_swa, p0, c.base_swa, nullptr, dp);
+            if (c.rot_full > 0)
+                k_rope_table<<<T, 128, 0, s>>>(rope_tab + (size_t) cpu_max_t * 256, T, c.rot_full, p0, c.base_full,
+                                               rope_freqs, dp);
+        }
         for (int li = 0; li < c.n_layers; ++li) {
             Layer& l = L[li];
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
@@ -2992,26 +3057,35 @@ struct Engine {
                 mv(l.k, x, kk, T, true);
                 if (l.has_v) mv(l.v, x, vv, T, true);
                 else CK(cudaMemcpyAsync(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice, s));
-                rms(q, l.q_norm, q, D, T * Hq);
-                rms(kk, l.k_norm, kk, D, T * Hk);
-                rms(vv, nullptr, vv, D, T * Hk);
                 const int n_rot = l.swa ? c.rot_swa : c.rot_full;
                 const double base = l.swa ? c.base_swa : c.base_full;
                 const float* fac = l.swa ? nullptr : rope_freqs;
                 const int* dp = gmode ? d_pos : nullptr;   // (a graph's pass: its position on the device)
                 const int p0 = gmode ? 0 : pos0;
-                k_rope<<<dim3(Hq, T), 128, 0, s>>>(q, Hq, D, n_rot, p0, base, fac, dp);
-                k_rope<<<dim3(Hk, T), 128, 0, s>>>(kk, Hk, D, n_rot, p0, base, fac, dp);
+                const int sub = l.swa && l.slots < max_ctx ? l.slots - c.window : T;
+                const bool qkv_fused = rope_tab && dev_pass && T <= sub && (n_rot / 2) <= 256;
+                if (qkv_fused) {   // (norms, rope and the KV cache's rows in one launch)
+                    k_qkv_post<<<dim3(Hq + 2 * Hk, T), TB, 0, s>>>(q, kk, vv, l.q_norm, l.k_norm, Hq, Hk, D, c.eps,
+                                                                    rope_tab + (l.swa ? 0 : (size_t) cpu_max_t * 256),
+                                                                    n_rot, l.Kc, l.Vc, p0, l.slots, dp);
+                } else {
+                    rms(q, l.q_norm, q, D, T * Hq);
+                    rms(kk, l.k_norm, kk, D, T * Hk);
+                    rms(vv, nullptr, vv, D, T * Hk);
+                    k_rope<<<dim3(Hq, T), 128, 0, s>>>(q, Hq, D, n_rot, p0, base, fac, dp);
+                    k_rope<<<dim3(Hk, T), 128, 0, s>>>(kk, Hk, D, n_rot, p0, base, fac, dp);
+                }
                 mark(6);
                 // (a sliding layer's ring holds window + chunk positions: a bigger pass stores and attends chunk
                 // tokens at a time)
-                const int sub = l.swa && l.slots < max_ctx ? l.slots - c.window : T;
                 for (int t0 = 0; t0 < T; t0 += sub) {
                     const int n = std::min(sub, T - t0);
                     const float* qt = q + (size_t) t0 * Hq * D;
                     float* at = att + (size_t) t0 * Hq * D;
-                    k_store<<<dim3(nblk(Hk * D), n), TB, 0, s>>>(kk + (size_t) t0 * Hk * D, l.Kc, Hk * D, p0 + t0, l.slots, dp);
-                    k_store<<<dim3(nblk(Hk * D), n), TB, 0, s>>>(vv + (size_t) t0 * Hk * D, l.Vc, Hk * D, p0 + t0, l.slots, dp);
+                    if (!qkv_fused) {
+                        k_store<<<dim3(nblk(Hk * D), n), TB, 0, s>>>(kk + (size_t) t0 * Hk * D, l.Kc, Hk * D, p0 + t0, l.slots, dp);
+                        k_store<<<dim3(nblk(Hk * D), n), TB, 0, s>>>(vv + (size_t) t0 * Hk * D, l.Vc, Hk * D, p0 + t0, l.slots, dp);
+                    }
                     const bool tc = span_lo < 0 && attn_tc(qt, l, at, n, pos0 + t0);
                     if (tc && check_on() && (size_t) n * Hq * D * 2 <= chk_cap) {
                         // the old kernel on the same FP16-rounded queries: any difference past rounding is a bug
