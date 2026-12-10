@@ -20,7 +20,10 @@ import json
 import pathlib
 import sys
 
-import regex
+try:
+    import regex
+except ImportError:          # (--add-model's first look runs before the setup installs the Python packages: what it
+    regex = None             #  needs here, KNOWN_PRE and pre_patterns, needs none; a Tokenizer imports it then)
 
 # ------------------------------------------------------------------ byte <-> unicode (GPT-2 byte-level BPE)
 def bytes_to_unicode() -> dict[int, str]:
@@ -220,6 +223,9 @@ class Tokenizer:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
         pats = pre_patterns(pre)
+        global regex
+        if regex is None:
+            import regex
         self._re = regex.compile(pats[0])
         # (deepseek-v3: the regexes after the first, each cutting the pieces the one before made)
         self._then = [regex.compile(p) for p in pats[1:]]
