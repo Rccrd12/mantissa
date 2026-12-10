@@ -334,6 +334,7 @@ Its switches for generating, all on by default unless the table says otherwise; 
 | `MANTISSA_G4_UMWAIT_US` | off | on a CPU with WAITPKG, the lane's threads wait this many microseconds in umwait's light sleep instead of the spin |
 | `MANTISSA_G4_CPU_PREFETCH` | 2048 | how far ahead the lane asks for an expert's rows, in bytes. `0`: off |
 | `MANTISSA_G4_LANE_FUSE` | on | gate, up, GELU and the quantizing in one phase of the lane |
+| `MANTISSA_G4_LANE_ONE` | on | a layer's gate/up and down rows in one batch of the lane: a down item whose expert is not ready reads its rows into the cache while it waits. `0`: two batches |
 | `MANTISSA_G4_MLP_AFTER` | on | the dense MLP runs while the CPU lane computes the layer's experts |
 | `MANTISSA_G4_FUSE_NORMS`, `MANTISSA_G4_FUSE_QKV` | on | the norms around the feed-forward, and the q/k/v norms with rope and the KV store, each in fewer launches |
 | `MANTISSA_G4_ATTN_DEC`, `MANTISSA_G4_ATTN_SPLIT` | on | the decode attention kernel, its keys split over blocks |

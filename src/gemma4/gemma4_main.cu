@@ -1977,6 +1977,7 @@ struct Engine {
             CK(cudaMalloc(&rope_tab, (size_t) 2 * cpu_max_t * 256 * sizeof(double2)));
         if (const char* v = std::getenv("MANTISSA_G4_LANE_SKIP")) lane_skip = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_LANE_FUSE")) lane_fuse = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_LANE_ONE")) lane_one = std::atoi(v) != 0;
         if (pool)
             if (const char* v = std::getenv("MANTISSA_G4_POOL_SPIN_US")) pool->set_spin_us(std::max(0, std::atoi(v)));
         // MANTISSA_G4_UMWAIT_US=N (off by default; a CPU with WAITPKG): the lane's workers wait N us for the next
@@ -2568,6 +2569,10 @@ struct Engine {
     std::vector<char> ln_need;
     std::vector<float> ln_gu, ln_act, ln_y;
     std::vector<int> ln_grp_of, ln_grp_start, ln_ord;
+    static constexpr int kLaneGroups = 512;   // (a layer's distinct CPU experts in one pass: at most cpu_max_t K)
+    std::unique_ptr<std::atomic<int>[]> ln_left{new std::atomic<int>[kLaneGroups]};
+    std::atomic<uint64_t> ln_sink{0};
+    bool lane_one = true;   // MANTISSA_G4_LANE_ONE=0: the gate / up items, then the down items, in two batches
     void cpu_experts_run(int li, const std::vector<CpuJob>& jobs, int T) {
         Layer& l = L[li];
         const int E = c.n_embd;
@@ -2613,6 +2618,23 @@ struct Engine {
             return (c.silu ? x / (1.0f + std::exp(-x))
                            : 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)))) * u;
         };
+        auto down_item = [&](int it) {
+            const int gi = it / c2, r0 = (it % c2) * RC, r1 = std::min(E, r0 + RC);
+            const int q0 = grp_start[gi], nq = grp_start[gi + 1] - q0;
+            const g4cpu::Q8* xs[16];
+            float* os[16];
+            for (int k0 = 0; k0 < nq; k0 += 16) {
+                const int nk = std::min(16, nq - k0);
+                for (int k = 0; k < nk; ++k) {
+                    const int j = grp_of[q0 + k0 + k];
+                    xs[k] = &aq[j];
+                    os[k] = y.data() + (size_t) j * E + r0;
+                }
+                const uint8_t* W = l.host_dn + (size_t) jobs[grp_of[q0]].e * l.dn_bytes;
+                g4cpu::rows_multi(l.dn_type, W, dn_rb, r0, r1, xs, nk, os);
+            }
+        };
+        bool one = false;   // (the down rows in the same batch as the gate / up rows)
         if (ffe % 256 != 0 && ffe % RC == 0 && lane_fuse) {
             // one phase for gate, up, GELU and the quantizing: an item takes RC rows of the gate and the same of the
             // up, so their activations and those 32-blocks' int8 are its own (the down's input has no 256-blocks to
@@ -2627,7 +2649,7 @@ struct Engine {
                 q.qsum.resize(ffe / 32);
             }
             const int ch = ffe / RC;
-            pool->run(ng * ch, [&](int it) {
+            auto gu_item = [&](int it) {
                 const int gi = it / ch, r0 = (it % ch) * RC;
                 const int q0 = grp_start[gi], nq = grp_start[gi + 1] - q0;
                 const g4cpu::Q8* xs[16];
@@ -2652,7 +2674,38 @@ struct Engine {
                     for (int i = r0; i < r0 + RC; ++i) a[i] = gelu(g[i], g[ffe + i]);
                     g4cpu::quantize_blocks(a, r0 / 32, (r0 + RC) / 32, aq[j]);
                 }
-            });
+            };
+            if (lane_one && ng <= kLaneGroups) {
+                // one batch for the layer (Basalt's, as the Qwen4 engine's pool): every gate / up item is taken
+                // before any down item, and a down item whose expert's activations are not all in yet reads its own
+                // rows into the cache while it waits - no wait for the slowest gate / up item with the bus idle, and
+                // no second wake of the workers
+                one = true;
+                for (int gi = 0; gi < ng; ++gi) ln_left[gi].store(ch, std::memory_order_relaxed);
+                const int ngu = ng * ch;
+                pool->run(ngu + ng * c2, [&](int it) {
+                    if (it < ngu) {
+                        gu_item(it);
+                        ln_left[it / ch].fetch_sub(1, std::memory_order_acq_rel);
+                        return;
+                    }
+                    const int k = it - ngu, gi = k / c2;
+                    if (ln_left[gi].load(std::memory_order_acquire) != 0) {
+                        const int r0 = (k % c2) * RC, r1 = std::min(E, r0 + RC);
+                        const uint8_t* W = l.host_dn + (size_t) jobs[grp_of[grp_start[gi]]].e * l.dn_bytes;
+                        uint64_t acc = 0;
+                        for (size_t o = (size_t) r0 * dn_rb; o < (size_t) r1 * dn_rb; o += 64) {
+                            acc += *(const volatile uint64_t*) (W + o);
+                            if ((o & 4095) == 4032 && ln_left[gi].load(std::memory_order_relaxed) == 0) break;
+                        }
+                        ln_sink.fetch_add(acc, std::memory_order_relaxed);
+                        while (ln_left[gi].load(std::memory_order_acquire) != 0) G4_PAUSE();
+                    }
+                    down_item(k);
+                });
+            } else {
+                pool->run(ng * ch, gu_item);
+            }
             ph(1);
         } else {
             // (a group's jobs through rows_multi: the expert's rows unpacked once for all its tokens, the same sums)
@@ -2681,22 +2734,7 @@ struct Engine {
             });
         }
         ph(2);
-        pool->run(ng * c2, [&](int it) {
-            const int gi = it / c2, r0 = (it % c2) * RC, r1 = std::min(E, r0 + RC);
-            const int q0 = grp_start[gi], nq = grp_start[gi + 1] - q0;
-            const g4cpu::Q8* xs[16];
-            float* os[16];
-            for (int k0 = 0; k0 < nq; k0 += 16) {
-                const int nk = std::min(16, nq - k0);
-                for (int k = 0; k < nk; ++k) {
-                    const int j = grp_of[q0 + k0 + k];
-                    xs[k] = &aq[j];
-                    os[k] = y.data() + (size_t) j * E + r0;
-                }
-                const uint8_t* W = l.host_dn + (size_t) jobs[grp_of[q0]].e * l.dn_bytes;
-                g4cpu::rows_multi(l.dn_type, W, dn_rb, r0, r1, xs, nk, os);
-            }
-        });
+        if (!one) pool->run(ng * c2, down_item);
         ph(3);
         std::memset(h_moe, 0, (size_t) T * E * 4);
         for (int j = 0; j < nj; ++j) {
