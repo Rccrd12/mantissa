@@ -193,7 +193,7 @@ __global__ void k_g4_end(const float* __restrict__ mlp, const float* __restrict_
     float s3 = 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float m1 = mlp[i] * r1 * w1[i], m2 = moe[i] * r2 * w2[i];
-        f[i] = m1 + m2;
+        f[i] = __fadd_rn(m1, m2);   // (no FMA: k_add added the two rounded products)
         s3 += f[i] * f[i];
     }
     s3 = block_sum(s3);
