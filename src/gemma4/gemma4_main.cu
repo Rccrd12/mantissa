@@ -4110,11 +4110,13 @@ static std::vector<int> parse_ids(const std::string& s0) {
 // first round does not count (it captures the pass's graph: on the RTX 5070 Laptop k 2 and 3 priced at 75 and 130 ms a
 // round by it, against 40 when measured on their own).  The count with the most tokens a millisecond is taken, and each
 // other is tried again once it has gone kStale rounds unmeasured.  The guesses never change the answer, only its
-// speed.  MANTISSA_G4_MTP_ADAPT=0: always kmax.
+// speed.  Off by default (MANTISSA_G4_MTP_ADAPT=1: on): on the RTX 5070 Laptop always 2 guesses decoded 48.6 tok/s,
+// the policy of before its clear lead and its fresh trials 45.4 - it kept 0 guesses after a few slow rounds of 2.
 struct DraftPolicy {
     static constexpr int kStale = 32, kFirst = 3, kWin = 8, kMax = 16;
+    static constexpr double kLead = 1.1;
     int kmax = 2;
-    bool on = true;
+    bool on = false;
     double ms[kMax + 1][kWin] = {}, tok[kMax + 1][kWin] = {};
     int n[kMax + 1] = {}, seen[kMax + 1] = {};
     long last[kMax + 1] = {};
@@ -4132,11 +4134,14 @@ struct DraftPolicy {
         if (!on) return kmax;
         for (int k = kmax; k >= 0; --k)
             if (n[k] < kFirst) return k;
-        int best = kmax;
+        int best = kmax;   // (another count only with a clear lead: a round's tokens vary a lot)
+        for (int k = 0; k < kmax; ++k)
+            if (rate(k) > kLead * rate(kmax) && rate(k) > rate(best)) best = k;
         for (int k = 0; k <= kmax; ++k)
-            if (rate(k) > rate(best)) best = k;
-        for (int k = 0; k <= kmax; ++k)
-            if (k != best && round - last[k] > kStale) return k;
+            if (k != best && round - last[k] > kStale) {   // (tried again: kFirst new rounds replace its figure)
+                n[k] = 0;
+                return k;
+            }
         return best;
     }
     void add(int k, double round_ms, int tokens) {

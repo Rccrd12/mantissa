@@ -339,10 +339,10 @@ Its switches for generating, all on by default unless the table says otherwise; 
 | `MANTISSA_G4_MLP_AFTER` | on | the dense MLP runs while the CPU lane computes the layer's experts |
 | `MANTISSA_G4_FUSE_NORMS`, `MANTISSA_G4_FUSE_QKV` | on | the norms around the feed-forward, and the q/k/v norms with rope and the KV store, each in fewer launches |
 | `MANTISSA_G4_ATTN_DEC`, `MANTISSA_G4_ATTN_SPLIT` | on | the decode attention kernel, its keys split over blocks |
-| `--mtp-k N`, `MANTISSA_G4_MTP_ADAPT` | 2, on | each round drafts 0 to N guesses, the count that has been committing the most tokens a second on this text; each other count is tried again after 32 rounds. `MANTISSA_G4_MTP_ADAPT=0`: always N |
+| `--mtp-k N`, `MANTISSA_G4_MTP_ADAPT` | 2, off | the most guesses a round. `MANTISSA_G4_MTP_ADAPT=1`: each round drafts 0 to N, the count that commits the most tokens a second on this text; slower than always N on the laptop measured |
 | `MANTISSA_G4_MTP_DEV` | on | the MTP drafter's guesses of a round chain on the GPU, read back once at its end, with no stop on the host between them. `0`: a stop a guess |
 | `MANTISSA_G4_MTP_HEAD_Q4` | on | the MTP drafter's head in 4 bits instead of the file's 8: 0.65 ms a guess instead of 1.03, the same guesses kept. `0`: the file's |
-| `MANTISSA_G4_MTP_SPLIT` | on | a drafter guess's attention spread over the GPU, so it does not slow down as the conversation grows. `0`: one block a head |
+| `MANTISSA_G4_MTP_SPLIT` | on | a drafter guess's attention spread over the GPU: 1.95 ms a guess instead of 3.4 at 2,600 tokens, and it no longer slows down as the conversation grows. `0`: one block a head |
 | `MANTISSA_G4_LITE_LOGITS` | on | greedy picks its token on the GPU and sampling gets its 64 best logits from it, instead of every logit on the host |
 | `MANTISSA_G4_PCIE_SHARE` | off | the share of a layer's missing experts the GPU reads over PCIe while the CPU computes the rest; slower on the laptops measured, 0.3 with the drafter 28 tok/s against 42 |
 | `MANTISSA_G4_LANE_BENCH`, `MANTISSA_G4_VRAM_INFO`, `MANTISSA_G4_TOPK_CHECK`, `MANTISSA_G4_MTP_PROF` | off | diagnostics: the CPU lane's speed at load, where VRAM goes, the GPU's 64 best logits against the host's, a drafter guess's GPU time and its head's share |
