@@ -32,12 +32,14 @@ void host_plan(const std::vector<int32_t>& ids, int k, const std::vector<int32_t
     int32_t* tok = dst + capx;
     auto* ptr = (unsigned long long*) (pl.data() + ptr_off_of(capx));
     int32_t* start2 = pl.data() + ptr_off_of(capx) + 4 * capx;
-    std::vector<int> first(n);
-    int groups = 0, entries = 0;
+    std::vector<int> first(n);   // each entry's first occurrence, all of them before the groups are counted
     for (int i = 0; i < n; ++i) {
         first[i] = i;
         for (int j = 0; j < i; ++j)
             if (ids[j] == ids[i]) { first[i] = first[j]; break; }
+    }
+    int groups = 0, entries = 0;
+    for (int i = 0; i < n; ++i) {
         if (first[i] != i) continue;
         const int32_t slot = res[ids[i]];
         ptr[groups] = base + (off ? (*off)[slot] : (unsigned long long) slot * blob);
