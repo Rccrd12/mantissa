@@ -2327,7 +2327,8 @@ def learned_experts_env(cfg: dict, config_path: str | os.PathLike | None, env: d
       the model (else the pack's expert-profile.bin), and writes what its adaptive VRAM tier learned there after
       requests and at QUIT;
     - Inkling (`mantissa-ik2`): IK2_WARM and IK2_WARM_SAVE on the same file - the cache filled at load with the experts
-      the prompts picked most (it starts empty otherwise), their counts written there after requests and at QUIT.
+      the prompts picked most (it starts empty otherwise), their counts written there after requests and at QUIT;
+    - the MoE engine (`mantissa-gemma4`): MANTISSA_G4_WARM - the same, its LFU's counts.
     Engines without the feature ignore the variables.  MANTISSA_LEARNED_EXPERTS=0 (environment or config "env"): off,
     every start from the pack's profile (Qwen4) or an empty cache (Inkling)."""
     if not config_path:
@@ -2340,6 +2341,8 @@ def learned_experts_env(cfg: dict, config_path: str | os.PathLike | None, env: d
         if have.get("IK2_WARM") or have.get("IK2_WARM_SAVE"):   # (a profile of one's own, or saving set by hand)
             return {}
         return {"IK2_WARM": path, "IK2_WARM_SAVE": path}
+    if models.family(cfg) == "gemma4":
+        return {} if have.get("MANTISSA_G4_WARM") else {"MANTISSA_G4_WARM": path}
     args = [str(x) for x in cfg.get("args") or []]
     if "--expert-profile" not in args or "--expert-profile-learned" in args or \
             mantissa_names.lookup(have, "MANTISSA_EXPERT_PROFILE_LEARNED"):

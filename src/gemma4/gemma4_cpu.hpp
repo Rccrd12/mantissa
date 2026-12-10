@@ -25,6 +25,7 @@ bool available();
 struct Q8 {
     std::vector<int8_t> q;
     std::vector<float> d, sum;
+    std::vector<int> qsum;      // each 32-block's sum of q (Q4_0 / Q5_0's offset: once, not once a row)
     std::vector<int8_t> qk;     // (n a multiple of 256) the same with a scale a 256: dk[b], and each 32's int sum
     std::vector<float> dk;
     std::vector<int> bsum;
@@ -33,6 +34,8 @@ struct Q8 {
     int n = 0;
 };
 void quantize(const float* x, int n, Q8& out);
+/// quantize()'s 32-blocks b0 .. b1 - 1 of x into out, sized by the caller (its q, d and sum): the same bits
+void quantize_blocks(const float* x, int b0, int b1, Q8& out);
 
 /// Whether rows of `type` are read by an integer kernel (the others go through dequant: still right, slower).
 bool fast(int type);
@@ -41,21 +44,50 @@ bool supported(int type);
 /// out[r - r0] = W[r] . x, rows r0 .. r1 - 1 of W (rows of n values, row_bytes each, GGML type `type`).
 /// False for a type with neither a kernel nor a dequantizer.
 bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out);
+/// rows() for nx activations against the same rows: outs[t][r - r0] = W[r] . *xs[t], each the bits rows() gives it;
+/// the codes and scales of a row unpacked once for all of them (Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q4_K; the other
+/// types one activation after another).
+bool rows_multi(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8* const* xs, int nx,
+                float* const* outs);
+/// rows_multi's software prefetch: each row's bytes this far ahead asked for before the row is read (0: off)
+void set_prefetch(int bytes);
+int get_prefetch();
 /// A row as floats (the types rows() reads), for the test.
 bool dequant_row(int type, const uint8_t* row, int n, float* out);
 /// The scalar version, for the test.
 bool rows_scalar(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8& x, float* out);
 
+/// Whether this CPU has WAITPKG (umonitor / umwait: a core waits for a write to a cache line in a light sleep and wakes
+/// within a microsecond or so, where a spin keeps it at full power)
+bool has_umwait();
+/// Waits in umwait's light sleep while *addr is `seen`, at most about `us` microseconds (false: no WAITPKG, nothing
+/// waited).  A write by another core or by the GPU over PCIe to the line ends the wait.
+bool umwait_while(const volatile uint32_t* addr, uint32_t seen, int us);
+
 /// A parallel for over [0, n): the workers and the caller take items from one counter; returns when all are done.
 class Pool {
 public:
-    explicit Pool(int threads);
+    /// pin (Windows): each worker tied to one core, the fastest first - the cores with an L3, then the higher
+    /// EfficiencyClass (a Core Ultra's P-cores, then its E-cores; its low-power E-cores, outside the L3, last) - so
+    /// a phase does not wait on a worker the OS put on a slow core; pin_caller() ties the calling thread to the first.
+    explicit Pool(int threads, bool pin = false);
     ~Pool();
     int size() const { return (int) th_.size() + 1; }
     void run(int n, const std::function<void(int)>& f);
+    void pin_caller() { pin_to(0); }
+    /// how long an idle worker spins for the next batch before it sleeps: long enough for a layer's next phase, not
+    /// for the next layer (~0.5 ms later) - on a laptop the spinning cores took the power the others ran on (3 ms:
+    /// 31 -> 29 tok/s on a Core Ultra 9 285H)
+    void set_spin_us(int us) { spin_us_.store(us); }
+    /// with WAITPKG: an idle worker waits this long for the next batch in umwait's light sleep instead of the spin
+    /// (0: the spin, as before), so the workers can wait out a layer's gap without the spin's power
+    void set_wait_us(int us) { wait_us_.store(us); }
+    const std::vector<int>& cores() const { return cores_; }
 
 private:
     void work();
+    void pin_to(int k);
+    std::vector<int> cores_;
     int take(unsigned g, int n);
     std::vector<std::thread> th_;
     std::mutex m_;
@@ -66,6 +98,8 @@ private:
     std::atomic<int> done_{0};
     std::atomic<unsigned> gen_{0};
     std::atomic<int> sleeping_{0};
+    std::atomic<int> spin_us_{50};
+    std::atomic<int> wait_us_{0};
     bool stop_ = false;
 };
 
