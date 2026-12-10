@@ -2179,7 +2179,16 @@ struct Engine {
             std::fprintf(stderr, "gemma4: layers %s: experts of a type the CPU lane does not compute, read over PCIe\n",
                          gpu_only.c_str());
         if (!cpu_types && cpu_threads > 0) std::fprintf(stderr, "gemma4: the CPU lane is off - the experts' types are GPU-only\n");
-        if (cpu_threads > 0 && n_slots > 0 && all_pinned && cpu_types && g4cpu::available()) {
+        // experts in pageable memory (pinned memory refused; the file's mapping): the lane still computes them, the
+        // GPU only never reads them in place - a layer of them the lane does not compute keeps it off
+        bool lane_reach = true;
+        for (const Layer& l : L)
+            if (!l.dense && !l.pinned && !l.cpu_ok) lane_reach = false;
+        if (cpu_threads > 0 && n_slots > 0 && !all_pinned && cpu_types)
+            std::fprintf(stderr, "gemma4: experts in pageable memory: %s\n",
+                         lane_reach ? "the CPU lane computes the missing ones, none read over PCIe"
+                                    : "the CPU lane is off - a layer of them has a type it does not compute");
+        if (cpu_threads > 0 && n_slots > 0 && lane_reach && cpu_types && g4cpu::available()) {
             // (MANTISSA_G4_PIN=0: the lane's threads where the OS puts them; on Windows they are tied to the fastest
             // cores by default, the bell's thread to the first)
             const char* pv = std::getenv("MANTISSA_G4_PIN");
@@ -2192,8 +2201,6 @@ struct Engine {
         big_plan(hrows);
         kv_lend_setup();
         dev_init();
-        if (const char* v = std::getenv("MANTISSA_G4_WARM"); v && *v) warm_path = v;
-        warm_load();
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_MLP_AFTER")) mlp_after = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_FUSE_NORMS")) norms_fused = std::atoi(v) != 0;
@@ -2236,6 +2243,10 @@ struct Engine {
             CK(cudaStreamSynchronize(s));
         }
         std::fprintf(stderr, "gemma4: host to GPU %.1f GB/s\n", pcie_gbs);
+        // the experts the last runs used most, after the zeros: before them (as up to 60f52cee) the cache's map said
+        // they were there while their slots held zeros - and the probe's bytes - so a warm start answered wrong
+        if (const char* v = std::getenv("MANTISSA_G4_WARM"); v && *v) warm_path = v;
+        warm_load();
         if (std::getenv("MANTISSA_G4_VRAM_INFO")) {   // where VRAM goes, and the experts' sizes against a slot's
             size_t kv = 0;
             std::map<std::string, int> kinds;
@@ -3473,7 +3484,8 @@ struct Engine {
                                       d_ebias ? d_ebias + (size_t) li * NE : nullptr, c.n_group, c.n_group_used,
                                       d_dscale + (size_t) li * NE, c.w_scale, tb,
                                       l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, l.dn_off,
-                                      l.cpu_ok ? pcie_frac : 1.0f, l.cpu_ok ? pcie_max : kRouteMaxE, z, E,
+                                      !l.pinned ? 0.0f : l.cpu_ok ? pcie_frac : 1.0f,
+                                      !l.pinned ? 0 : l.cpu_ok ? pcie_max : kRouteMaxE, z, E,
                                       li, d_pid, d_pw, d_pgpu, d_toff, d_gptr, d_gdptr, d_gst, d_ng, d_etok, d_edst,
                                       m_pid_d, m_pw_d, h_z_d, bell_d, d_seq, d_log + (size_t) li * dev_cap);
         mark(2);
