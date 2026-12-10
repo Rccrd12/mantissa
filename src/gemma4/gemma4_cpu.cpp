@@ -2,6 +2,8 @@
 // main checks available() before using the lane).
 #include "gemma4_cpu.hpp"
 
+#include <chrono>
+
 #include "strata/artifact/dequant.hpp"
 
 #include <algorithm>
@@ -683,13 +685,17 @@ Pool::~Pool() {
 void Pool::work() {
     unsigned seen = 0;
     for (;;) {
-        // spin a little for the next batch (they come every few tens of microseconds while decoding), then sleep
-        int spins = 0;
-        while (gen_.load(std::memory_order_acquire) == seen && spins < 20000) {
+        // spin for the next batch for spin_us_ (a decode's come a layer apart), then sleep
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto lim = std::chrono::microseconds(spin_us_.load(std::memory_order_relaxed));
+            unsigned spins = 0;
+            while (gen_.load(std::memory_order_acquire) == seen) {
 #if defined(__AVX2__)
-            _mm_pause();
+                _mm_pause();
 #endif
-            ++spins;
+                if ((++spins & 255u) == 0 && std::chrono::steady_clock::now() - t0 >= lim) break;
+            }
         }
         if (gen_.load(std::memory_order_acquire) == seen) {
             std::unique_lock<std::mutex> l(m_);

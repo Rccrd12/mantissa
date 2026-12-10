@@ -1713,6 +1713,8 @@ struct Engine {
         big_plan(hrows);
         dev_init();
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v) != 0;
+        if (pool)
+            if (const char* v = std::getenv("MANTISSA_G4_POOL_SPIN_US")) pool->set_spin_us(std::max(0, std::atoi(v)));
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_SPLIT"); !v || std::atoi(v) != 0)
             CK(cudaMalloc(&attn_part, (size_t) cpu_max_t * c.n_head * kAttnSplits *
                                           (std::max(c.head_full, c.head_swa) + 2) * 4));
@@ -1762,6 +1764,7 @@ struct Engine {
                      c.n_layers, c.n_embd, c.n_expert, c.n_used, c.n_vocab, vram_weights / 1073741824.0, n_slots,
                      cache_bytes / 1073741824.0, 100.0 * n_slots / (c.n_layers * c.n_expert),
                      host_bytes / 1073741824.0, all_pinned ? "pinned" : "pageable", now_s() - t0);
+        if (std::getenv("MANTISSA_G4_LANE_BENCH")) lane_bench();
     }
 
     // --policy lfu (the default; measured on an RTX 5060 at 6.7 GB/s: decode +1.5 to +14% over lru on four kinds of
@@ -2228,11 +2231,14 @@ struct Engine {
         const int E = c.n_embd;
         const int ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
         const size_t gu_rb = strata::ggml_row_bytes(l.gu_type, E), dn_rb = strata::ggml_row_bytes(l.dn_type, ffe);
+        double tp = lane_prof ? now_s() : 0;
+        auto ph = [&](int k) { if (lane_prof) { const double t = now_s(); lane_ph[k] += t - tp; tp = t; } };
         std::vector<g4cpu::Q8> zq(T);
         std::vector<char> need(T, 0);
         for (auto& j : jobs) need[j.t] = 1;
         for (int t = 0; t < T; ++t)
             if (need[t]) g4cpu::quantize(h_z + (size_t) t * E, E, zq[t]);
+        ph(0);
         const int nj = (int) jobs.size();
         std::vector<float> gu((size_t) nj * 2 * ffe), act((size_t) nj * ffe), y((size_t) nj * E);
         constexpr int RC = 64;   // rows a work item
@@ -2268,6 +2274,7 @@ struct Engine {
                 g4cpu::rows_multi(l.gu_type, W, gu_rb, r0, r1, xs, nk, os);
             }
         });
+        ph(1);
         std::vector<g4cpu::Q8> aq(nj);
         pool->run(nj, [&](int j) {   // (each job's GELU and quantizing, in parallel)
             const float* g = gu.data() + (size_t) j * 2 * ffe;
@@ -2279,6 +2286,7 @@ struct Engine {
             }
             g4cpu::quantize(a, ffe, aq[j]);
         });
+        ph(2);
         pool->run(ng * c2, [&](int it) {
             const int gi = it / c2, r0 = (it % c2) * RC, r1 = std::min(E, r0 + RC);
             const int q0 = grp_start[gi], nq = grp_start[gi + 1] - q0;
@@ -2295,13 +2303,89 @@ struct Engine {
                 g4cpu::rows_multi(l.dn_type, W, dn_rb, r0, r1, xs, nk, os);
             }
         });
+        ph(3);
         std::memset(h_moe, 0, (size_t) T * E * 4);
         for (int j = 0; j < nj; ++j) {
             float* m = h_moe + (size_t) jobs[j].t * E;
             const float* yj = y.data() + (size_t) j * E;
             for (int i = 0; i < E; ++i) m[i] += jobs[j].w * yj[i];
         }
+        ph(4);
         cpu_experts += nj;
+    }
+    bool lane_prof = false;
+    double lane_ph[5] = {};
+    // MANTISSA_G4_LANE_BENCH=1: the CPU lane alone, at load - a layer's n random experts for one token, called back to
+    // back and a GPU layer's ~0.5 ms apart, with the workers' spin before they sleep at 0 and its default; and host
+    // memory's read speed with the lane's threads.  What a decode's CPU part costs, without the GPU.
+    void lane_bench() {
+        if (!pool) { std::fprintf(stderr, "lane bench: no CPU lane\n"); return; }
+        std::vector<int> moe_l;
+        for (int li = 0; li < c.n_layers; ++li)
+            if (!L[li].dense && L[li].gu_bytes) moe_l.push_back(li);
+        std::mt19937 rng(7);
+        for (int i = 0; i < c.n_embd; ++i) h_z[i] = (float) ((int) (rng() % 2001) - 1000) / 1000.0f;
+        // host memory's read speed: 1 GiB of experts summed in 256 KiB pieces by the pool
+        {
+            const Layer& l0 = L[moe_l[0]];
+            const size_t span = std::min<size_t>((size_t) 1 << 30, l0.gu_bytes * c.n_expert), piece = 256 << 10;
+            const int n = (int) (span / piece);
+            std::vector<double> part(n);
+            for (int rep = 0; rep < 2; ++rep) {
+                const double t0 = now_s();
+                pool->run(n, [&](int i) {
+                    const uint64_t* p = (const uint64_t*) (l0.host_gu + (size_t) i * piece);
+                    uint64_t a = 0, b = 0, c2 = 0, d = 0;
+                    for (size_t k = 0; k < piece / 8; k += 4) {
+                        a += p[k];
+                        b += p[k + 1];
+                        c2 += p[k + 2];
+                        d += p[k + 3];
+                    }
+                    part[i] = (double) (a + b + c2 + d);
+                });
+                const double dt = now_s() - t0;
+                if (rep == 1)
+                    std::fprintf(stderr, "lane bench: host memory read %.1f GB/s with %d threads\n", span / dt / 1e9,
+                                 pool->size());
+            }
+        }
+        for (int spin : {0, 3000})
+            for (int gap_us : {0, 500})
+                for (int ne : {3, 6}) {
+                    pool->set_spin_us(spin);
+                    std::fill(lane_ph, lane_ph + 5, 0.0);
+                    lane_prof = true;
+                    double tot = 0, bytes = 0;
+                    const int iters = 150;
+                    for (int it = 0; it < iters + 10; ++it) {
+                        const int li = moe_l[rng() % moe_l.size()];
+                        std::vector<CpuJob> jobs;
+                        std::vector<int> es;
+                        while ((int) es.size() < ne) {
+                            const int e = (int) (rng() % c.n_expert);
+                            if (std::find(es.begin(), es.end(), e) == es.end()) es.push_back(e);
+                        }
+                        for (int e : es) jobs.push_back({e, 0, 1.0f / ne});
+                        if (gap_us > 0) {
+                            const double t = now_s();
+                            while (now_s() - t < gap_us * 1e-6) std::this_thread::yield();
+                        }
+                        if (it == 10) { std::fill(lane_ph, lane_ph + 5, 0.0); tot = 0; bytes = 0; }
+                        const double t0 = now_s();
+                        cpu_experts_run(li, jobs, 1);
+                        tot += now_s() - t0;
+                        bytes += (double) ne * (L[li].gu_bytes + L[li].dn_bytes);
+                    }
+                    lane_prof = false;
+                    std::fprintf(stderr,
+                                 "lane bench: spin %d us, gap %d us, %d experts: %.3f ms a call, %.3f an expert, %.1f GB/s"
+                                 " (quantize %.3f, gate/up %.3f, gelu %.3f, down %.3f, sum %.3f ms)\n",
+                                 spin, gap_us, ne, tot / iters * 1e3, tot / iters / ne * 1e3, bytes / tot / 1e9,
+                                 lane_ph[0] / iters * 1e3, lane_ph[1] / iters * 1e3, lane_ph[2] / iters * 1e3,
+                                 lane_ph[3] / iters * 1e3, lane_ph[4] / iters * 1e3);
+                }
+        pool->set_spin_us(3000);
     }
 
     // ---- dev_pass: a decode pass's experts with no stop on the host (the kernels above k_route_dev) -----------------

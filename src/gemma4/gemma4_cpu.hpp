@@ -62,6 +62,9 @@ public:
     int size() const { return (int) th_.size() + 1; }
     void run(int n, const std::function<void(int)>& f);
     void pin_caller() { pin_to(0); }
+    /// how long an idle worker spins for the next batch before it sleeps (a sleeping one takes tens of microseconds
+    /// or more to wake: a decode's batches come a layer apart, ~0.5 ms)
+    void set_spin_us(int us) { spin_us_.store(us); }
     const std::vector<int>& cores() const { return cores_; }
 
 private:
@@ -78,6 +81,7 @@ private:
     std::atomic<int> done_{0};
     std::atomic<unsigned> gen_{0};
     std::atomic<int> sleeping_{0};
+    std::atomic<int> spin_us_{3000};
     bool stop_ = false;
 };
 
