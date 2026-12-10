@@ -10,9 +10,9 @@ full the GPU is. Most of what follows starts from what it shows.
 ## Answers are slow
 
 What to expect: on an 8 GB RTX 5070 Laptop with 32 GB of RAM, Qwen4-35B-A3B GSQ-RCO IQ3_XXS writes code at about
-85-89 tok/s and chats at 70-80 tok/s. Code is always the fastest, because the drafter guesses more of it right.
+95 tok/s and chats at 75-87 tok/s. Code is always the fastest, because the drafter guesses more of it right.
 `./mantissa.sh --bench` (Windows: `START-MANTISSA.bat --bench`) runs a standard test you can compare with the
-[README's numbers](../README.md#qwen4-35b-a3b) and with other people's [speed reports](https://github.com/Rccrd12/mantissa/issues?q=label%3Aspeed-report).
+[README's numbers](../README.md#speed-at-a-glance) and with other people's [speed reports](https://github.com/Rccrd12/mantissa/issues?q=label%3Aspeed-report).
 
 | Likely cause | What to do |
 | --- | --- |
