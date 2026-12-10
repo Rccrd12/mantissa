@@ -2247,6 +2247,8 @@ struct Engine {
         // they were there while their slots held zeros - and the probe's bytes - so a warm start answered wrong
         if (const char* v = std::getenv("MANTISSA_G4_WARM"); v && *v) warm_path = v;
         warm_load();
+        if (const char* v = std::getenv("MANTISSA_G4_CACHE_CHECK")) cache_check_on = std::atoi(v) != 0;
+        cache_check("after the load");
         if (std::getenv("MANTISSA_G4_VRAM_INFO")) {   // where VRAM goes, and the experts' sizes against a slot's
             size_t kv = 0;
             std::map<std::string, int> kinds;
@@ -2820,6 +2822,42 @@ struct Engine {
         if (!ok) { std::remove(tmp.c_str()); return; }
         std::remove(warm_path.c_str());   // (Windows' rename does not replace)
         std::rename(tmp.c_str(), warm_path.c_str());
+    }
+
+    // MANTISSA_G4_CACHE_CHECK=1 (a debugging aid): every expert the cache holds compared byte for byte with its copy
+    // in host memory, and its slot's MMQ padding with zeros - after the warm start's experts are in, after each
+    // answer and at the end; the count of the ones that differ on stderr
+    bool cache_check_on = false;
+    void cache_check(const char* when) {
+        if (!cache_check_on || n_slots == 0 || cache_lent) return;
+        CK(cudaStreamSynchronize(s));
+        if (cs) CK(cudaStreamSynchronize(cs));
+        std::vector<uint8_t> buf;
+        int n = 0, bad = 0, bad_pad = 0;
+        for (int sl = 0; sl < n_slots; ++sl) {
+            const int key = slot_key[sl];
+            if (key < 0) continue;
+            const auto it = where.find(key);
+            if (it == where.end() || it->second.first != sl) continue;
+            const Layer& l = L[key / c.n_expert];
+            const int e = key % c.n_expert;
+            const bool pads = use_mmq && mm_experts;
+            const size_t len = pads ? l.dn_off + l.dn_bytes + mm_pad(l.dn_type) : l.dn_off + l.dn_bytes;
+            buf.resize(len);
+            CK(cudaMemcpy(buf.data(), slot_ptr(sl), len, cudaMemcpyDeviceToHost));
+            ++n;
+            if (std::memcmp(buf.data(), l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes) != 0 ||
+                std::memcmp(buf.data() + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes) != 0) {
+                if (bad < 4) std::fprintf(stderr, "gemma4: cache check: slot %d, layer %d expert %d differs from host\n", sl,
+                                          key / c.n_expert, e);
+                ++bad;
+            } else if (pads && (std::any_of(buf.begin() + l.gu_bytes, buf.begin() + l.dn_off, [](uint8_t b) { return b; }) ||
+                                std::any_of(buf.begin() + l.dn_off + l.dn_bytes, buf.end(), [](uint8_t b) { return b; }))) {
+                ++bad_pad;
+            }
+        }
+        std::fprintf(stderr, "gemma4: cache check %s: %d experts, %d differ from host, %d with padding not zero\n", when, n,
+                     bad, bad_pad);
     }
 
     // The on-demand vision encoder (--serve --vision; the server's VLEND / VRECLAIM between requests) runs on this GPU
@@ -4786,6 +4824,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 8; ++i) std::printf(" %s %.2f", names[i], e.prof[i] * 1e3 / n);
             std::printf("; CPU lane %.2f\n", e.bell_cpu_s * 1e3 / n);
         }
+        e.cache_check("at the end");
         e.warm_save(true);
         return 0;
     }
@@ -5230,6 +5269,7 @@ int main(int argc, char** argv) {
         }
         std::printf("DONE %d %zu %.1f %.1f %s 0 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (t2 - t1) * 1e3, reason);
         std::fflush(stdout);
+        e.cache_check("after the answer");
         e.warm_save(false);
     }
     std::fflush(stdout);

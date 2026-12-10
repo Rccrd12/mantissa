@@ -376,7 +376,7 @@ Its switches for generating, all on by default unless the table says otherwise; 
 | `MANTISSA_G4_MTP_SPLIT` | on | a drafter guess's attention spread over the GPU: 1.95 ms a guess instead of 3.4 at 2,600 tokens, and it no longer slows down as the conversation grows. `0`: one block a head |
 | `MANTISSA_G4_LITE_LOGITS` | on | greedy picks its token on the GPU and sampling gets its 64 best logits from it, instead of every logit on the host |
 | `MANTISSA_G4_PCIE_SHARE` | off | the share of a layer's missing experts the GPU reads over PCIe while the CPU computes the rest; slower on the laptops measured, 0.3 with the drafter 28 tok/s against 42 |
-| `MANTISSA_G4_LANE_BENCH`, `MANTISSA_G4_VRAM_INFO`, `MANTISSA_G4_TOPK_CHECK`, `MANTISSA_G4_MTP_PROF` | off | diagnostics: the CPU lane's speed at load, where VRAM goes, the GPU's 64 best logits against the host's, a drafter guess's GPU time and its head's share |
+| `MANTISSA_G4_LANE_BENCH`, `MANTISSA_G4_VRAM_INFO`, `MANTISSA_G4_TOPK_CHECK`, `MANTISSA_G4_MTP_PROF`, `MANTISSA_G4_CACHE_CHECK` | off | diagnostics: the CPU lane's speed at load, where VRAM goes, the GPU's 64 best logits against the host's, a drafter guess's GPU time and its head's share, every cached expert compared with its host copy after the load and each answer |
 | `MANTISSA_G4_LANE_SKIP` | off | a timing test only, with wrong text: the CPU lane returns zeros |
 
 The new kernels change the last bits of a prompt's sums, so a prompt's answer can change; that is the noise floor of
