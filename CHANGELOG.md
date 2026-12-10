@@ -7,7 +7,7 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## 2.0.1 (not released yet)
+## 2.0.1 (2026-12-10)
 
 **Gemma 4 26B-A4B, a third model beside Qwen4-35B-A3B and Inkling 2 Mini.** Its engine is `mantissa-gemma4`, which
 builds each layer from the model's blocks (the ModelSpec), and Mantissa for Windows ships it. The setup offers it as a
