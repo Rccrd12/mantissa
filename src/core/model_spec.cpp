@@ -266,7 +266,10 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
     }
     out.nextn_layers.assign(out.layers.begin() + out.n_layer, out.layers.end());
     out.layers.resize((size_t) out.n_layer);
-    if (out.count(AttnKind::None) == out.n_layer) { err = out.arch + ": no layer has attention tensors"; return false; }
+    // (an MTP-only file - the nextn block apart from its model - has attention in that block alone)
+    const bool nextn_attn = std::any_of(out.nextn_layers.begin(), out.nextn_layers.end(),
+                                        [](const LayerSpec& l) { return l.attn.kind != AttnKind::None; });
+    if (out.count(AttnKind::None) == out.n_layer && !nextn_attn) { err = out.arch + ": no layer has attention tensors"; return false; }
     return true;
 }
 

@@ -216,6 +216,14 @@ int main() {
                   f.n_ff == 0 && !f.gate_up_fused, "8 of 256 experts and a shared one 512 wide");
             check(!s.tied_head && s.layers[0].attn.output_gate == false, "its own head; a GDN layer's gate is GDN's");
         }
+        // an MTP-only file: the same metadata, the tensors of the MTP layer alone
+        std::vector<T> mt;
+        for (const T& t : ts)
+            if (t.name.rfind("blk." + std::to_string(L) + ".", 0) == 0) mt.push_back(t);
+        const ModelSpec m = read(kv, mt, "strata_spec_qwen4_mtp.gguf", ok, err);
+        check(ok && m.nextn_layers.size() == 1 && m.nextn_layers[0].attn.kind == AttnKind::Full &&
+                  m.count(AttnKind::None) == L,
+              "an MTP-only file is read: its layer apart, the model's empty" + (ok ? std::string() : ": " + err));
         std::printf("%s", describe(s).c_str());
     }
     {   // 3. Qwen3-MoE-shaped

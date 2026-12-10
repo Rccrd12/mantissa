@@ -941,6 +941,15 @@ public:
                 part_of_[&t] = (int) i;
             }
     }
+    // another file's tensors beside the model's (an MTP-only GGUF: the nextn block apart from a trunk quantized without
+    // it); a name the model already has stays the model's.  Its metadata is read through the file returned.
+    const strata::GgufFile& add_part(const std::string& path) {
+        parts_.push_back(std::make_unique<strata::GgufFile>(path));
+        const int i = (int) parts_.size() - 1;
+        for (const auto& t : parts_[i]->tensors())
+            if (by_name_.emplace(t.name, &t).second) part_of_[&t] = i;
+        return *parts_[i];
+    }
     const strata::TensorInfo* find(const std::string& name) const {
         auto it = by_name_.find(name);
         return it == by_name_.end() ? nullptr : it->second;
@@ -1308,6 +1317,7 @@ struct Engine {
     // drafter.  The block is one more layer of the model's kinds, run by the same code as the others (its experts in
     // the same cache, the CPU lane beside it), after the model's own: layer n_trunk.  nextn_want asks, nx says it runs.
     bool nextn_want = false, nx = false;
+    std::string nextn_file;   // --mtp-nextn FILE: the block from an MTP-only GGUF (the model's own file has none)
     int n_trunk = 0;
     bool arch_checked = true;   // (false: its architecture is not in kChecked - the server checks it, PPL)
     std::string arch_name;
@@ -1791,6 +1801,20 @@ struct Engine {
         if (!strata::core::read_model_spec(g->first(), spec, err, g->others())) die(err);
         c.n_embd = spec.n_embd;
         n_trunk = spec.n_layer;
+        if (nextn_want && !c.gemma && !nextn_file.empty()) {   // (the block's layer as that file describes it)
+            strata::core::ModelSpec ms;
+            std::string merr;
+            const strata::GgufFile& mf = g->add_part(nextn_file);
+            if (!strata::core::read_model_spec(mf, ms, merr)) die(nextn_file + ": " + merr);
+            // (its layer after the model's: counted as an MTP layer, or as one more layer by a file that does not say)
+            std::vector<strata::core::LayerSpec> all = ms.layers;
+            all.insert(all.end(), ms.nextn_layers.begin(), ms.nextn_layers.end());
+            if (ms.arch != spec.arch || ms.n_embd != spec.n_embd || (int) all.size() <= spec.n_layer ||
+                all[(size_t) spec.n_layer].attn.kind == strata::core::AttnKind::None)
+                die(nextn_file + ": not an MTP block for this model (" + ms.arch + ", no layer " +
+                    std::to_string(spec.n_layer) + " with attention)");
+            spec.nextn_layers.assign(all.begin() + spec.n_layer, all.end());
+        }
         if (nextn_want && !c.gemma && !spec.nextn_layers.empty()) {
             const std::string np = "blk." + std::to_string(spec.n_layer) + ".nextn.";
             if (g->find(np + "eh_proj.weight") && g->find(np + "enorm.weight") && g->find(np + "hnorm.weight")) {
@@ -4475,6 +4499,7 @@ int main(int argc, char** argv) {
     // --mtp-nextn: the GGUF's own MTP block as the drafter, when it has one - with --serve unless 0; a --tokens run only
     // with 1 (its tokens then come from passes of several, which may round a near tie the other way)
     int mtp_nextn = -1;
+    std::string nextn_file;
     // the suffix drafter (src/spec/suffix_drafter.cpp, the Qwen4 engine's prompt lookup): any model's guesses, the
     // tokens that followed the longest earlier occurrence of the context's end - --suffix N: matches of N tokens or
     // more (0: off), --suffix-k K: at most K guesses a round (K + 1 tokens: a pass the CPU lane still takes).  On by
@@ -4516,7 +4541,11 @@ int main(int argc, char** argv) {
         else if (a == "--arch-untested") any_arch = true;
         else if (a == "--mtp-k") mtp_k = std::max(1, std::min(16, std::atoi(next().c_str())));
         else if (a == "--suffix") suffix_min = std::max(0, std::atoi(next().c_str()));
-        else if (a == "--mtp-nextn") mtp_nextn = std::atoi(next().c_str()) != 0 ? 1 : 0;
+        else if (a == "--mtp-nextn") {   // 0, 1 or an MTP-only GGUF
+            const std::string v = next();
+            if (v == "0" || v == "1") mtp_nextn = v == "1";
+            else { mtp_nextn = 1; nextn_file = v; }
+        }
         else if (a == "--suffix-k") suffix_k = std::max(1, std::min(8, std::atoi(next().c_str())));
         else if (a == "--mtp-min-p") mtp_min_p = (float) std::atof(next().c_str());
         else if (a == "--mtp-h") { const std::string v = next(); if (v != "pre" && v != "post") die("--mtp-h pre|post"); mtp_h_post = v == "post"; }
@@ -4528,7 +4557,7 @@ int main(int argc, char** argv) {
                       "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]\n"
                       "                [--arch-untested (INFO arch_checked=0: --serve's PPL SKIP IDS lets the server check it)]\n"
                       "                [--mtp ASSISTANT.gguf [--mtp-k 2] [--mtp-min-p 0.6]] [--suffix 3 (0: off)] [--suffix-k 3]\n"
-                      "                [--mtp-nextn 0|1 (the GGUF's own MTP block as the drafter, when it has one; --serve's default 1)]\n"
+                      "                [--mtp-nextn 0|1|MTP.gguf (the GGUF's own MTP block as the drafter, or an MTP-only GGUF's; --serve's default 1)]\n"
                       "                [--attn-blocks 1 (the attention through the shared GQA block, src/blocks)]\n"
                       "                [--vision (--serve takes pictures: GENI requests, embeddings from mantissa-vision)]");
             return 0;
@@ -4549,6 +4578,7 @@ int main(int argc, char** argv) {
     e.cpu_max_t = std::max(e.cpu_max_t, suffix_k + 1);
     e.nextn_want = (mtp_nextn < 0 ? serve : mtp_nextn == 1) && mtp.empty() && dump.empty();
     if (e.nextn_want) e.cpu_max_t = std::max(e.cpu_max_t, mtp_k + 1);
+    e.nextn_file = nextn_file;
     e.admit_per_layer = admit_n;
     e.overlap = overlap;
     e.attn_blocks = attn_blocks;
