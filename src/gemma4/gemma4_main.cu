@@ -231,6 +231,63 @@ __global__ void k_softcap(float* y, float cap, int n) {
     if (i < n) y[i] = tanhf(y[i] / cap) * cap;
 }
 
+// The K largest of a row of n values (a block a row; K at most 1024): a radix select of the K-th largest's bits, 8 at
+// a time, then the values above it and as many equal to it as are needed - unordered (the host sorts K).  A sampled
+// token needs only the best 64 logits (the server's sampling looks no further), not 262,144 of them on the host.
+__device__ __forceinline__ uint32_t f_key(float f) {   // (increasing with f)
+    const uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__global__ void __launch_bounds__(1024) k_topk(const float* __restrict__ xs, int n, int K, float* __restrict__ outv,
+                                               int* __restrict__ outi) {
+    const float* x = xs + (size_t) blockIdx.x * n;
+    outv += (size_t) blockIdx.x * K;
+    outi += (size_t) blockIdx.x * K;
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t prefix, mask;
+    __shared__ int need, n_gt, n_eq;
+    if (threadIdx.x == 0) { prefix = 0; mask = 0; need = K; n_gt = 0; n_eq = 0; }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int b = threadIdx.x; b < 256; b += blockDim.x) hist[b] = 0;
+        __syncthreads();
+        const uint32_t pf = prefix, mk = mask;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const uint32_t k = f_key(x[i]);
+            const bool in = (k & mk) == pf;
+            const uint32_t b = in ? (k >> shift) & 255u : 256u + (threadIdx.x & 31);   // (out: a lane of its own)
+            const uint32_t same = __match_any_sync(__activemask(), b);
+            if (in && (__ffs(same) - 1) == (int) (threadIdx.x & 31)) atomicAdd(&hist[b], (uint32_t) __popc(same));
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int cum = 0;
+            for (int b = 255; b >= 0; --b) {
+                if (cum + (int) hist[b] >= need) {
+                    prefix |= (uint32_t) b << shift;
+                    mask |= 255u << shift;
+                    need -= cum;
+                    break;
+                }
+                cum += (int) hist[b];
+            }
+        }
+        __syncthreads();
+    }
+    const uint32_t th = prefix;
+    const int ne = need, ng = K - need;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const uint32_t k = f_key(x[i]);
+        if (k > th) {
+            const int at = atomicAdd(&n_gt, 1);
+            outv[at] = x[i];
+            outi[at] = i;
+        } else if (k == th) {
+            const int at = atomicAdd(&n_eq, 1);
+            if (at < ne) { outv[ng + at] = x[i]; outi[ng + at] = i; }
+        }
+    }
+}
+
 // the index of the largest of n values, one block (the MTP drafter's greedy token: 262,144 logits, no copy to the host)
 // the largest of x[0, n) (the first on a tie) into out[0]; with pout, its probability under a softmax of the logits
 // soft-capped at cap (cap * tanh(x / cap); 0: none) into pout[0]
@@ -1837,7 +1894,12 @@ struct Engine {
         CK(cudaHostAlloc(&h_logits, (size_t) logit_rows * c.n_vocab * 4, 0));
         CK(cudaMalloc(&d_amax, (size_t) logit_rows * 4));
         CK(cudaHostAlloc(&h_amax, (size_t) logit_rows * 4, 0));
+        CK(cudaMalloc(&d_topv, (size_t) logit_rows * kTopK * 4));
+        CK(cudaMalloc(&d_topi, (size_t) logit_rows * kTopK * 4));
+        CK(cudaHostAlloc(&h_topv, (size_t) logit_rows * kTopK * 4, 0));
+        CK(cudaHostAlloc(&h_topi, (size_t) logit_rows * kTopK * 4, 0));
         if (const char* v = std::getenv("MANTISSA_G4_LITE_LOGITS")) lite_ok = std::atoi(v) != 0;
+        if (const char* v = std::getenv("MANTISSA_G4_TOPK_CHECK")) topk_check = std::atoi(v) != 0;
         // (the host's side of a pass: as many rows as the biggest prompt pass may take)
         const int hrows = std::max(chunk, pchunk < 0 ? kBigMax : pchunk);
         CK(cudaHostAlloc(&h_rl, (size_t) (hrows + 1) * c.n_expert * 4, 0));   // (+1: --prefetch's guess)
@@ -3017,7 +3079,7 @@ struct Engine {
         const bool graph = dev_pass && use_graph && span_lo < 0 && row_over.empty() && !profile && dump_dir.empty() &&
                            !check_on();
         const int rows = all_logits ? T : 1;
-        const bool lite_now = lite && lite_ok && want_logits && dump_dir.empty() && rows <= logit_rows && d_amax;
+        const bool lite_now = lite > 0 && lite_ok && want_logits && dump_dir.empty() && rows <= logit_rows && d_amax;
         std::vector<std::vector<std::pair<int, float>>> users(c.n_expert);   // an expert's tokens and their weights
         auto body = [&]() {
         h2d_small(h, h_embd, T <= cpu_max_t ? h_embd_d : nullptr, (size_t) T * E * 4);
@@ -3379,17 +3441,26 @@ struct Engine {
             rms(hin, out_norm, x, E, rows);
             mv(head, x, logits, rows);
             if (c.softcap > 0) k_softcap<<<nblk(rows * c.n_vocab), TB, 0, s>>>(logits, c.softcap, rows * c.n_vocab);
-            if (lite_now) {   // (greedy: each row's best on the GPU, its index the only copy back)
+            if (lite_now && lite == 1) {   // (greedy: each row's best on the GPU, its index the only copy back)
                 for (int r = 0; r < rows; ++r) k_argmax<<<1, 1024, 0, s>>>(logits + (size_t) r * c.n_vocab, c.n_vocab, d_amax + r);
                 CK(cudaMemcpyAsync(h_amax, d_amax, (size_t) rows * 4, cudaMemcpyDeviceToHost, s));
+            } else if (lite_now) {   // (sampled: each row's best kTopK, unordered)
+                k_topk<<<rows, 1024, 0, s>>>(logits, c.n_vocab, kTopK, d_topv, d_topi);
+                CK(cudaMemcpyAsync(h_topv, d_topv, (size_t) rows * kTopK * 4, cudaMemcpyDeviceToHost, s));
+                CK(cudaMemcpyAsync(h_topi, d_topi, (size_t) rows * kTopK * 4, cudaMemcpyDeviceToHost, s));
             } else {
                 CK(cudaMemcpyAsync(h_logits, logits, (size_t) rows * c.n_vocab * 4, cudaMemcpyDeviceToHost, s));
+                if (topk_check && rows <= logit_rows) {   // (MANTISSA_G4_TOPK_CHECK: k_topk beside, compared below)
+                    k_topk<<<rows, 1024, 0, s>>>(logits, c.n_vocab, kTopK, d_topv, d_topi);
+                    CK(cudaMemcpyAsync(h_topv, d_topv, (size_t) rows * kTopK * 4, cudaMemcpyDeviceToHost, s));
+                    CK(cudaMemcpyAsync(h_topi, d_topi, (size_t) rows * kTopK * 4, cudaMemcpyDeviceToHost, s));
+                }
             }
         }
         };
         if (graph) {
             *h_pos = pos0;
-            const int gkey = T * 8 + (lite_now ? 4 : 0) + (want_logits ? 2 : 0) + (all_logits ? 1 : 0);
+            const int gkey = T * 16 + (lite_now ? 4 * lite : 0) + (want_logits ? 2 : 0) + (all_logits ? 1 : 0);
             auto it = gexec.find(gkey);
             if (it == gexec.end()) {
                 cudaGraph_t gr = nullptr;
@@ -3410,8 +3481,24 @@ struct Engine {
         if (dev_pass) log_T = T;
         if (want_logits) {
             last_rows_off = T - rows;
-            last_lite = lite_now;
+            last_lite = lite_now ? lite : 0;
             CK(cudaStreamSynchronize(s));
+            if (topk_check && !lite_now && rows <= logit_rows)
+                for (int r = 0; r < rows; ++r) {   // the GPU's 64 against the host's: the same values (ties aside)
+                    const float* lr = h_logits + (size_t) r * c.n_vocab;
+                    std::vector<float> hv(lr, lr + c.n_vocab);
+                    std::partial_sort(hv.begin(), hv.begin() + kTopK, hv.end(), std::greater<float>());
+                    std::vector<float> gv(kTopK);
+                    bool ids_ok = true;
+                    for (int i = 0; i < kTopK; ++i) {
+                        gv[i] = h_topv[(size_t) r * kTopK + i];
+                        const int id = h_topi[(size_t) r * kTopK + i];
+                        ids_ok &= id >= 0 && id < c.n_vocab && lr[id] == gv[i];
+                    }
+                    std::sort(gv.begin(), gv.end(), std::greater<float>());
+                    ++topk_n;
+                    if (!ids_ok || gv != std::vector<float>(hv.begin(), hv.begin() + kTopK)) ++topk_bad;
+                }
             if (!dump_dir.empty()) dump_logits.insert(dump_logits.end(), h_logits, h_logits + (size_t) rows * c.n_vocab);
             last_row = rows - 1;
         }
@@ -3600,17 +3687,37 @@ struct Engine {
         if (bb) CK(cudaMemcpyAsync(bb, src, (size_t) c.n_embd * 4, cudaMemcpyDeviceToDevice, s));
     }
     int argmax_row(int row) const {
-        if (last_lite) return h_amax[row];
+        if (last_lite == 1) return h_amax[row];
+        if (last_lite == 2) {   // (the best of the row's kTopK)
+            int b = 0;
+            for (int i = 1; i < kTopK; ++i) {
+                const float v = h_topv[(size_t) row * kTopK + i], bv = h_topv[(size_t) row * kTopK + b];
+                if (v > bv || (v == bv && h_topi[(size_t) row * kTopK + i] < h_topi[(size_t) row * kTopK + b])) b = i;
+            }
+            return h_topi[(size_t) row * kTopK + b];
+        }
         const float* r = h_logits + (size_t) row * c.n_vocab;
         return (int) (std::max_element(r, r + c.n_vocab) - r);
     }
 
     int last_row = 0;
     int argmax() const { return argmax_row(last_row); }
-    // lite: the next passes only need each row's best token (greedy): it is found on the GPU and h_logits is not
-    // filled (MANTISSA_G4_LITE_LOGITS=0: never)
-    bool lite = false, last_lite = false, lite_ok = true;
-    int *d_amax = nullptr, *h_amax = nullptr;
+    // lite: the next passes need only each row's best token (1: greedy) or its best kTopK (2: sampled), found on the
+    // GPU, and h_logits is not filled (MANTISSA_G4_LITE_LOGITS=0: never)
+    static constexpr int kTopK = 64;
+    bool topk_check = false;
+    long topk_n = 0, topk_bad = 0;
+    int lite = 0, last_lite = 0;
+    bool lite_ok = true;
+    int *d_amax = nullptr, *h_amax = nullptr, *d_topi = nullptr, *h_topi = nullptr;
+    float *d_topv = nullptr, *h_topv = nullptr;
+    // a row's kTopK as (logit, token), best first (ties: the lower token)
+    std::vector<std::pair<float, int>> top_row(int row) const {
+        std::vector<std::pair<float, int>> v(kTopK);
+        for (int i = 0; i < kTopK; ++i) v[i] = {h_topv[(size_t) row * kTopK + i], h_topi[(size_t) row * kTopK + i]};
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        return v;
+    }
 
     void write_dumps(const std::vector<int>& toks) {
         if (dump_dir.empty()) return;
@@ -3754,7 +3861,9 @@ int main(int argc, char** argv) {
         }
         const double t0 = now_s();
         const bool all_logits = !dump.empty();
-        e.lite = dump.empty();   // (greedy: only each row's best comes back)
+        e.lite = dump.empty() ? 1 : 0;   // (greedy: only each row's best comes back)
+        if (const char* v = std::getenv("MANTISSA_G4_LITE_MODE")) e.lite = std::atoi(v);   // (2: the 64 best, a test)
+        if (e.topk_check) e.lite = 0;
         const size_t pass = (size_t) e.pass_tokens(all_logits);
         for (size_t p0 = 0; p0 < toks.size(); p0 += pass) {
             const int n = (int) std::min(toks.size() - p0, pass);
@@ -3807,6 +3916,7 @@ int main(int argc, char** argv) {
                     toks.size(), t1 - t0, toks.size() / (t1 - t0), out.size(), t2 - t1,
                     out.empty() ? 0.0 : out.size() / (t2 - t1), e.hits, e.misses,
                     100.0 * e.hits / std::max(1L, e.hits + e.misses), e.copy_bytes / 1073741824.0, e.cpu_experts, e.admitted);
+        if (e.topk_n > 0) std::printf("topk check: %ld rows, %ld differ\n", e.topk_n, e.topk_bad);
         if (e.dev_gpu + e.dev_cpu > 0)
             std::printf("decode passes' experts: %ld from the cache, %ld on the CPU (%.1f%% from the cache)\n", e.dev_gpu,
                         e.dev_cpu, 100.0 * e.dev_gpu / (e.dev_gpu + e.dev_cpu));
@@ -3944,7 +4054,8 @@ int main(int argc, char** argv) {
         }
         e.lane_on = req_lane != 0;
         // (greedy with no penalties: only each row's best token comes back from the GPU)
-        e.lite = temp <= 0.0f && !(pen_n != 0 && (pen_rep != 1.0f || pen_freq != 0.0f || pen_pres != 0.0f));
+        // (no penalties: greedy needs only each row's best token from the GPU, sampling its best 64)
+        e.lite = pen_n != 0 && (pen_rep != 1.0f || pen_freq != 0.0f || pen_pres != 0.0f) ? 0 : temp <= 0.0f ? 1 : 2;
         e.m_min_p = req_min_p >= 0.0f && req_min_p <= 1.0f ? req_min_p : mtp_min_p;
         long think_left = think_budget > 0 && think_end >= 0 ? think_budget : 0;
         bool force_end = false;
@@ -4079,7 +4190,7 @@ int main(int argc, char** argv) {
             if (temp <= 0.0f && !pens) {
                 t = e.argmax_row(row);   // (with the drafter the pass has a row per guess: the one this pick reads)
             } else {
-                std::copy(raw, raw + e.c.n_vocab, lg.begin());
+                if (e.last_lite != 2) std::copy(raw, raw + e.c.n_vocab, lg.begin());
                 if (pens) {
                     std::unordered_map<int, int> cnt;
                     for (int r : recent) ++cnt[r];
@@ -4093,14 +4204,22 @@ int main(int argc, char** argv) {
                     t = (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
                 } else {
                     // the 64 best, then top_k, min_p and top_p over them, softmax at the temperature
-                    const int K = 64;
-                    std::vector<int> cand(e.c.n_vocab);
-                    for (int i = 0; i < e.c.n_vocab; ++i) cand[i] = i;
-                    std::partial_sort(cand.begin(), cand.begin() + K, cand.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+                    const int K = 64;   // (= Engine::kTopK, what the GPU sends back when the pass was lite)
+                    std::vector<int> cand(K);
+                    std::vector<float> cv(K);
+                    if (e.last_lite == 2) {
+                        const auto top = e.top_row(row);
+                        for (int i = 0; i < K; ++i) { cv[i] = top[i].first; cand[i] = top[i].second; }
+                    } else {
+                        std::vector<int> all(e.c.n_vocab);
+                        for (int i = 0; i < e.c.n_vocab; ++i) all[i] = i;
+                        std::partial_sort(all.begin(), all.begin() + K, all.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+                        for (int i = 0; i < K; ++i) { cand[i] = all[i]; cv[i] = lg[all[i]]; }
+                    }
                     int k = (top_k > 0 && top_k < K) ? top_k : K;
                     std::vector<double> pr(k);
                     double z = 0;
-                    for (int i = 0; i < k; ++i) z += (pr[i] = std::exp(((double) lg[cand[i]] - lg[cand[0]]) / temp));
+                    for (int i = 0; i < k; ++i) z += (pr[i] = std::exp(((double) cv[i] - cv[0]) / temp));
                     int keep = k;
                     if (min_p > 0) {
                         for (int i = 0; i < k; ++i)
