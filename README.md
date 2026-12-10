@@ -32,11 +32,14 @@ Qwen4-35B-A3B **GSQ-RCO IQ3_XXS**, the same file for every engine, on an RTX 507
 | GSQ-RCO IQ3_XXS | Chat, after 65 / 2.5K / 6.7K tokens | Code | Reading 6.7K tokens |
 |---|---:|---:|---:|
 | **Mantissa 2.0.1**, Drafting Auto | **75 / 87 / 82** | **95** | 2,009 |
-| Strata 0.2.28, engine 0.1.77 | 58 / 58 / 59 | 56 | **2,320** |
+| Strata 0.2.29, DFlash 2 | 66 / 84 / 77 | 84 | **2,320**¹ |
+| Strata 0.2.29, MTP drafter | 64 / 68 / 64 | 69 | **2,320**¹ |
 | Unsloth Studio, automatic | 31 / 30 / 30 | 30 | 536 |
 | llama.cpp b13029, tuned | 27 / 28 / 28 | 28 | 1,303 |
 
-<p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-other-engines"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, every engine on the same file: after a 6,700-token prompt Mantissa 2.0.1 decodes at 81.5 tok/s, Strata 0.2.28 at 59.4, Unsloth Studio at 30.3 and llama.cpp b13029 at 27.8; they read that prompt at 2,009, 2,320, 536 and 1,303 tok/s"></a></p>
+Strata 0.2.29 was measured on 2026-12-10 with its drafting set in its config, interleaved with Mantissa, which measured the same as above within noise (75 / 88 / 85, 96). ¹ Its engine, 0.1.77, is the one 0.2.28 ran: this is that run's reading, with its experts in RAM.
+
+<p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-other-engines"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, every engine on the same file: after a 6,700-token prompt Mantissa 2.0.1 decodes at 81.5 tok/s, Strata 0.2.29 at 76.7 with DFlash 2 and 64.0 with its MTP drafter, Unsloth Studio at 30.3 and llama.cpp b13029 at 27.8; they read that prompt at 2,009, 2,320 (Strata's engine 0.1.77), 536 and 1,303 tok/s"></a></p>
 
 Inkling 2 Mini UD-Q4_K_XL on the same laptop at 128K: 34–40 tok/s, about twice llama.cpp's best.
 
