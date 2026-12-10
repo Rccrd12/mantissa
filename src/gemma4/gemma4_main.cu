@@ -1715,6 +1715,7 @@ struct Engine {
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v) != 0;
         if (pool)
             if (const char* v = std::getenv("MANTISSA_G4_POOL_SPIN_US")) pool->set_spin_us(std::max(0, std::atoi(v)));
+        if (const char* v = std::getenv("MANTISSA_G4_CPU_PREFETCH")) g4cpu::set_prefetch(std::atoi(v));
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_SPLIT"); !v || std::atoi(v) != 0)
             CK(cudaMalloc(&attn_part, (size_t) cpu_max_t * c.n_head * kAttnSplits *
                                           (std::max(c.head_full, c.head_swa) + 2) * 4));
@@ -2356,7 +2357,7 @@ struct Engine {
             const Layer& l = L[moe_l[0]];
             const int E = c.n_embd, ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
             const size_t gu_rb = strata::ggml_row_bytes(l.gu_type, E), dn_rb = strata::ggml_row_bytes(l.dn_type, ffe);
-            std::vector<float> a(ffe), out(2 * ffe);
+            std::vector<float> a(ffe), out(std::max(2 * ffe, E));
             for (auto& v : a) v = (float) ((int) (rng() % 2001) - 1000) / 1000.0f;
             g4cpu::Q8 zq, aq;
             g4cpu::quantize(h_z, E, zq);
@@ -2364,8 +2365,11 @@ struct Engine {
             const g4cpu::Q8* xz[1] = {&zq};
             const g4cpu::Q8* xa[1] = {&aq};
             float* os[1] = {out.data()};
-            for (int pass = 0; pass < 2; ++pass) {
+            const int pf_now = g4cpu::get_prefetch();
+            for (int pass = 0; pass < 6; ++pass) {
                 const bool hot = pass == 0;
+                static const int pfs[6] = {-1, -1, 0, 1024, 2048, 4096};
+                g4cpu::set_prefetch(pfs[pass] < 0 ? pf_now : pfs[pass]);
                 const int reps = 40;
                 double tg = 0, td = 0;
                 for (int r = 0; r < reps + 2; ++r) {
@@ -2377,11 +2381,13 @@ struct Engine {
                     const double t2 = now_s();
                     if (r >= 2) { tg += t1 - t0; td += t2 - t1; }
                 }
-                std::fprintf(stderr, "lane bench: 1 thread, %s: gate/up (type %d) %.3f ms, %.1f GB/s; down (type %d) %.3f ms, "
-                             "%.1f GB/s\n", hot ? "the same expert (cached)" : "a random expert (RAM)", l.gu_type,
+                std::fprintf(stderr, "lane bench: 1 thread, prefetch %d, %s: gate/up (type %d) %.3f ms, %.1f GB/s; down (type %d) "
+                             "%.3f ms, %.1f GB/s\n", g4cpu::get_prefetch(),
+                             hot ? "the same expert (cached)" : "a random expert (RAM)", l.gu_type,
                              tg / reps * 1e3, l.gu_bytes * reps / tg / 1e9, l.dn_type, td / reps * 1e3,
                              l.dn_bytes * reps / td / 1e9);
             }
+            g4cpu::set_prefetch(pf_now);
             constexpr int RC = 64;
             const int c1 = (2 * ffe + RC - 1) / RC;
             std::vector<float> big((size_t) c.n_expert * 2 * ffe);

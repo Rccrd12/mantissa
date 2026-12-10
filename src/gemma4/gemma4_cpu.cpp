@@ -35,6 +35,7 @@ namespace row4 = strata::kernels::cpu::row4x86;
 #endif
 
 namespace g4cpu {
+extern std::atomic<int> g_prefetch;
 
 bool available() {
 #if !defined(__AVX2__)
@@ -521,7 +522,16 @@ static bool rows_m(int type, const uint8_t* W, size_t row_bytes, int r0, int r1,
     default: return false;
     }
     float o[NX];
+    const size_t pf = (size_t) g_prefetch.load(std::memory_order_relaxed);
+    const uint8_t* end = W + (size_t) r1 * row_bytes;
+    if (pf)   // (the first pf bytes, which no row asks for)
+        for (const uint8_t* a = W + (size_t) r0 * row_bytes; a < end && a < W + (size_t) r0 * row_bytes + pf; a += 64)
+            _mm_prefetch((const char*) a, _MM_HINT_T0);
     for (int r = r0; r < r1; ++r) {
+        if (pf) {   // (the rows pf bytes ahead on their way from RAM: the hardware's prefetch alone left short rows waiting)
+            const uint8_t* a = W + (size_t) r * row_bytes + pf;
+            for (size_t k = 0; k < row_bytes && a + k < end; k += 64) _mm_prefetch((const char*) (a + k), _MM_HINT_T0);
+        }
         f(W + (size_t) r * row_bytes, xs, o);
         for (int t = 0; t < NX; ++t) outs[t][r - r0] = o[t];
     }
@@ -529,6 +539,9 @@ static bool rows_m(int type, const uint8_t* W, size_t row_bytes, int r0, int r1,
 }
 #endif
 
+std::atomic<int> g_prefetch{2048};
+void set_prefetch(int bytes) { g_prefetch.store(std::max(0, bytes)); }
+int get_prefetch() { return g_prefetch.load(); }
 bool rows_multi(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8* const* xs, int nx,
                 float* const* outs) {
     while (nx > 0) {

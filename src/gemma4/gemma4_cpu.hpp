@@ -46,6 +46,9 @@ bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8
 /// types one activation after another).
 bool rows_multi(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8* const* xs, int nx,
                 float* const* outs);
+/// rows_multi's software prefetch: each row's bytes this far ahead asked for before the row is read (0: off)
+void set_prefetch(int bytes);
+int get_prefetch();
 /// A row as floats (the types rows() reads), for the test.
 bool dequant_row(int type, const uint8_t* row, int n, float* out);
 /// The scalar version, for the test.
