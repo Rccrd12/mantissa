@@ -1921,10 +1921,15 @@ struct Engine {
         return it->second.first;
     }
     // a slot for key: a free one, else the least recently used one's
-    int take_slot(int key) {
+    int take_slot(int key, int force = -1) {
         int slot;
         if (!touched.empty()) touched[key] = epoch;
-        if (!free_slots.empty()) {
+        if (force >= 0 && slot_key[force] >= 0) {   // (dev_learn's victim)
+            const int old = slot_key[force];
+            lru.erase(where[old].second);
+            where.erase(old);
+            slot = force;
+        } else if (!free_slots.empty()) {
             slot = free_slots.back();
             free_slots.pop_back();
         } else if (lfu && !score.empty()) {
@@ -1949,6 +1954,20 @@ struct Engine {
         where[key] = {slot, lru.begin()};
         slot_key[slot] = key;
         return slot;
+    }
+    // dev_learn's victim for an expert of layer li: the least used slot of a layer holding more than its floor
+    // (dev_floor * slots / layers), or of li itself once it holds its floor; never one admitted in this learn (-1: none)
+    int floor_victim(int li) const {
+        const int fl = (int) (dev_floor * n_slots / std::max(1, n_moe_layers));
+        int best = -1;
+        for (int sl = 0; sl < n_slots; ++sl) {
+            const int k2 = slot_key[sl];
+            if (k2 < 0 || touched[k2] == epoch) continue;
+            const int l2 = k2 / c.n_expert;
+            if (!(layer_slots[l2] > fl || (l2 == li && layer_slots[l2] >= fl))) continue;
+            if (best < 0 || score[k2] < score[slot_key[best]]) best = sl;
+        }
+        return best;
     }
     // the slot take_slot would give up under lfu (none: -1), without giving it up
     int lfu_victim() const {
@@ -2006,9 +2025,9 @@ struct Engine {
     }
 
     // expert e of layer li into the cache on the admission stream, after everything the compute stream has been given
-    void admit(int li, int e, cudaEvent_t after) {
+    void admit(int li, int e, cudaEvent_t after, int force = -1) {
         Layer& l = L[li];
-        const int slot = take_slot(li * c.n_expert + e);
+        const int slot = take_slot(li * c.n_expert + e, force);
         CK(cudaStreamWaitEvent(cs, after, 0));
         uint8_t* dst = cache + (size_t) slot * slot_bytes;
         CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, cs));
@@ -2194,8 +2213,11 @@ struct Engine {
     // a free slot), and at most dev_admit_max a pass.  MANTISSA_G4_ADMIT_GAIN, MANTISSA_G4_ADMIT_MAX.
     double dev_gain = 1.5;
     int dev_admit_max = 8;
-    long dev_skipped = 0;
-    std::vector<int> learn_cand, learn_adm;   // dev_learn's
+    long dev_skipped = 0, dev_gpu = 0, dev_cpu = 0;   // (an expert a layer a pass: in the table, not)
+    std::vector<int> learn_cand, learn_adm, layer_slots;   // dev_learn's
+    // MANTISSA_G4_ADMIT_FLOOR: each MoE layer keeps at least that share of slots / layers (0: off, 1: an equal share)
+    double dev_floor = 0.0;
+    int n_moe_layers = 0;
     std::vector<strata::kernels::NativeExpertLayout> nel;
     std::thread bell_thr;
     std::atomic<bool> bell_stop{false}, bell_nap{false};
@@ -2211,6 +2233,10 @@ struct Engine {
         if (const char* v = std::getenv("MANTISSA_G4_DEV_ROUTE")) dev_route = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_ADMIT_GAIN")) dev_gain = std::max(0.0, std::atof(v));
         if (const char* v = std::getenv("MANTISSA_G4_ADMIT_MAX")) dev_admit_max = std::max(0, std::atoi(v));
+        if (const char* v = std::getenv("MANTISSA_G4_ADMIT_FLOOR")) dev_floor = std::min(1.0, std::max(0.0, std::atof(v)));
+        if (const char* v = std::getenv("MANTISSA_G4_ADMIT_LAYER")) admit_per_layer = std::max(0, std::atoi(v));
+        n_moe_layers = 0;
+        for (int li = 0; li < c.n_layers; ++li) n_moe_layers += L[li].dense ? 0 : 1;
         if (!dev_route || !pool || n_slots == 0 || c.sigmoid || c.n_expert > kRouteMaxE || c.n_used > 32) return;
         const int E = c.n_embd;
         int ffe_max = 0;
@@ -2362,6 +2388,7 @@ struct Engine {
                 for (int j = 0; j < nu; ++j) {
                     const int key = li * c.n_expert + uniq[j];
                     const bool was = tab_now[key] != 0;
+                    ++(was ? dev_gpu : dev_cpu);
                     if (lookup(key) >= 0) { if (was) ++hits; continue; }
                     learn_cand.push_back(key);
                 }
@@ -2373,17 +2400,25 @@ struct Engine {
                                  [&](int a, int b) { return score[a] > score[b]; });
             ++epoch;   // (a victim may be any slot but one admitted here)
             learn_adm.assign(c.n_layers, 0);
+            if (dev_floor > 0) {
+                layer_slots.assign(c.n_layers, 0);
+                for (int sl = 0; sl < n_slots; ++sl)
+                    if (slot_key[sl] >= 0) ++layer_slots[slot_key[sl] / c.n_expert];
+            }
             bool rec = true;
             int adm_all = 0;
             for (const int key : learn_cand) {
                 const int li = key / c.n_expert;
                 if (learn_adm[li] >= admit_per_layer || adm_all >= dev_admit_max) { ++dev_skipped; continue; }
+                int v = -1;
                 if (lfu && free_slots.empty()) {
-                    const int v = lfu_victim();
+                    v = dev_floor > 0 ? floor_victim(li) : lfu_victim();
                     if (v < 0 || score[key] < dev_gain * score[slot_key[v]]) { ++dev_skipped; continue; }
                 }
                 if (rec) { CK(cudaEventRecord(ev_now, s)); rec = false; }
-                admit(li, key % c.n_expert, ev_now);
+                if (dev_floor > 0 && v >= 0) --layer_slots[slot_key[v] / c.n_expert];
+                admit(li, key % c.n_expert, ev_now, dev_floor > 0 ? v : -1);
+                if (dev_floor > 0) ++layer_slots[li];
                 ++learn_adm[li];
                 ++adm_all;
             }
@@ -3229,6 +3264,9 @@ int main(int argc, char** argv) {
                     toks.size(), t1 - t0, toks.size() / (t1 - t0), out.size(), t2 - t1,
                     out.empty() ? 0.0 : out.size() / (t2 - t1), e.hits, e.misses,
                     100.0 * e.hits / std::max(1L, e.hits + e.misses), e.copy_bytes / 1073741824.0, e.cpu_experts, e.admitted);
+        if (e.dev_gpu + e.dev_cpu > 0)
+            std::printf("decode passes' experts: %ld from the cache, %ld on the CPU (%.1f%% from the cache)\n", e.dev_gpu,
+                        e.dev_cpu, 100.0 * e.dev_gpu / (e.dev_gpu + e.dev_cpu));
         if (e.mg)
             std::printf("mtp: %ld passes, %ld guesses, %ld kept (%.1f%%), %.2f tokens a pass; drafting %.2f s\n",
                         e.m_rounds, e.m_drafted, e.m_accepted, 100.0 * e.m_accepted / std::max(1L, e.m_drafted),
