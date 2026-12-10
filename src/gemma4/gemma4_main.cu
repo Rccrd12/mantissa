@@ -343,10 +343,11 @@ __global__ void k_argmax(const float* __restrict__ x, int n, int* __restrict__ o
 }
 
 // NEOX rope over the first n_rot dims of each of H heads of D, in place, token blockIdx.y at position pos0 + y: pairs
-// (i, i + n_rot/2), theta_i = pos * base^(-2i/n_rot) / factor_i (the angle in double: positions reach the thousands)
+// (i, i + n_rot/2), theta_i = pos * base^(-2i/n_rot) / factor_i (the angle in double: positions reach the thousands);
+// neox 0: llama.cpp's NORM rope, pairs (2i, 2i + 1) (Llama, Mixtral, ERNIE)
 // (dpos: the pass's first position read on the device - a CUDA graph's - added to pos0)
 __global__ void k_rope(float* x, int H, int D, int n_rot, int pos0, double base, const float* __restrict__ factors,
-                       const int* dpos = nullptr) {
+                       const int* dpos = nullptr, int neox = 1) {
     float* xh = x + ((size_t) blockIdx.y * H + blockIdx.x) * D;
     const int pos = (dpos ? *dpos : 0) + pos0 + (int) blockIdx.y;
     const int half = n_rot / 2;
@@ -355,9 +356,10 @@ __global__ void k_rope(float* x, int H, int D, int n_rot, int pos0, double base,
         if (factors) inv /= (double) factors[i];
         double s, c;
         sincos((double) pos * inv, &s, &c);
-        const float a = xh[i], b = xh[i + half];
-        xh[i] = (float) (a * c - b * s);
-        xh[i + half] = (float) (b * c + a * s);
+        const int ia = neox ? i : 2 * i, ib = neox ? i + half : 2 * i + 1;
+        const float a = xh[ia], b = xh[ib];
+        xh[ia] = (float) (a * c - b * s);
+        xh[ib] = (float) (b * c + a * s);
     }
 }
 
@@ -377,11 +379,13 @@ __global__ void k_rope_table(double2* __restrict__ tab, int T, int n_rot, int po
 }
 // A decode pass's heads after q, k and v, in one launch (grid: Hq + 2 Hk heads x T tokens; blockDim as k_rms's):
 // each head's norm (q_norm, k_norm, none for v) as k_rms, the rope of q and k from tab as k_rope, then k and v into
-// the KV cache as k_store - the same expressions, so the same bits.
+// the KV cache as k_store - the same expressions, so the same bits.  norms: bit 0 q's, 1 k's, 2 v's (Gemma 4 all
+// three; a model without Q / K norms none); neox as k_rope's; qscale: the attention's scale, folded into q (1: none,
+// Gemma 4's).
 __global__ void k_qkv_post(float* __restrict__ q, float* __restrict__ k, float* __restrict__ v,
                            const float* __restrict__ wq, const float* __restrict__ wk, int Hq, int Hk, int D, float eps,
                            const double2* __restrict__ tab, int n_rot, __half* __restrict__ Kc, __half* __restrict__ Vc,
-                           int pos0, int ring, const int* dpos) {
+                           int pos0, int ring, const int* dpos, int norms = 7, int neox = 1, float qscale = 1.0f) {
     const int hh = blockIdx.x, t = blockIdx.y;
     float* x;
     const float* w;
@@ -389,21 +393,28 @@ __global__ void k_qkv_post(float* __restrict__ q, float* __restrict__ k, float* 
     if (hh < Hq) { x = q + ((size_t) t * Hq + hh) * D; w = wq; kind = 0; }
     else if (hh < Hq + Hk) { x = k + ((size_t) t * Hk + hh - Hq) * D; w = wk; kind = 1; }
     else { x = v + ((size_t) t * Hk + hh - Hq - Hk) * D; w = nullptr; kind = 2; }
-    float ss = 0.0f;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += x[i] * x[i];
-    ss = block_sum(ss);
-    const float r = rsqrtf(ss / D + eps) * 1.0f;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) x[i] = x[i] * r * (w ? w[i] : 1.0f);
-    __syncthreads();
+    if ((norms >> kind) & 1) {   // (a block-uniform branch: block_sum's barriers are met by every thread)
+        float ss = 0.0f;
+        for (int i = threadIdx.x; i < D; i += blockDim.x) ss += x[i] * x[i];
+        ss = block_sum(ss);
+        const float r = rsqrtf(ss / D + eps) * 1.0f;
+        for (int i = threadIdx.x; i < D; i += blockDim.x) x[i] = x[i] * r * (w ? w[i] : 1.0f);
+        __syncthreads();
+    }
     if (kind < 2) {
         const int half = n_rot / 2;
         for (int i = threadIdx.x; i < half; i += blockDim.x) {
             const double2 cs = tab[(size_t) t * half + i];
-            const float a = x[i], b = x[i + half];
-            x[i] = (float) (a * cs.x - b * cs.y);
-            x[i + half] = (float) (b * cs.x + a * cs.y);
+            const int ia = neox ? i : 2 * i, ib = neox ? i + half : 2 * i + 1;
+            const float a = x[ia], b = x[ib];
+            x[ia] = (float) (a * cs.x - b * cs.y);
+            x[ib] = (float) (b * cs.x + a * cs.y);
         }
         __syncthreads();
+        if (kind == 0 && qscale != 1.0f) {
+            for (int i = threadIdx.x; i < D; i += blockDim.x) x[i] *= qscale;
+            __syncthreads();
+        }
     }
     if (kind > 0) {
         const int pos = (dpos ? *dpos : 0) + pos0 + t, n = Hk * D, kh = hh - Hq - (kind == 2 ? Hk : 0);
@@ -873,6 +884,11 @@ struct Layer {
     std::vector<float> down_scale;          // per expert, on the host (the experts' weights are summed there)
     bool has_v = false, swa = false;
     int Hk = 0, D = 0;
+    // the engine's own attention for a model other than Gemma 4 (ModelSpec's AttnSpec): which of q, k, v are normed
+    // (k_qkv_post's bits; Gemma 4 all three), the rope's style and rotated dims (0: none on this layer), the scale
+    // folded into q (Gemma 4's 1)
+    int norms = 7, neox = 1, rot = 0;
+    float qscale = 1.0f;
     std::vector<uint8_t> host_own;          // the experts as this engine lays them out, when not pinned and not the file's
     // a plain MoE model's other layers: a dense FFN (DeepSeek's first layers; gate / up / down above), shared experts
     // beside the routed ones (one dense SwiGLU, n_shared x n_ff_shexp wide), a router bias that only picks (exp_probs_b),
@@ -1764,7 +1780,6 @@ struct Engine {
         c.eps = spec.eps;
         c.softcap = spec.logit_softcap;
         c.emb_scale = spec.embed_scaled ? std::sqrt((float) c.n_embd) : 1.0f;
-        if (!c.gemma) attn_blocks = true;   // (the engine's own attention kernels are Gemma 4's)
         if (const strata::MetaValue* rs = g->get(A + "rope.scaling.type"))
             if (rs->s == "yarn" && meta_f(*g, A + "rope.scaling.factor", 1.0f) > 1.0f)
                 die("YaRN rope scaling (" + A + "rope.scaling.factor): not in this engine yet");
@@ -1797,9 +1812,11 @@ struct Engine {
             if (at.n_head != c.n_head) die("layer " + std::to_string(i) + ": " + std::to_string(at.n_head) + " heads");
             c.n_head_kv.push_back(at.n_head_kv);
             c.swa.push_back(sw);
-            (sw ? c.head_swa : c.head_full) = at.head_k;
-            (sw ? c.rot_swa : c.rot_full) = at.rope.n_rot;
-            (sw ? c.base_swa : c.base_full) = at.rope.base;
+            if (!mla) {   // (a kind's rope: its layers', a NoPE layer's 0 aside - Flint's full layers)
+                (sw ? c.head_swa : c.head_full) = at.head_k;
+                if (at.rope.n_rot) (sw ? c.rot_swa : c.rot_full) = at.rope.n_rot;
+                (sw ? c.base_swa : c.base_full) = at.rope.base;
+            }
             if (sw) c.window = at.window;
             if (ls.ffn.kind == strata::core::FfnKind::Moe) {
                 c.n_expert = ls.ffn.n_expert;
@@ -1812,6 +1829,31 @@ struct Engine {
             die("group-limited routing of " + std::to_string(c.n_expert) + " experts in " + std::to_string(c.n_group) +
                 " groups" + (c.sigmoid ? "" : " with a softmax router") + ": not in this engine yet");
         if (c.gemma && (!c.head_full || !c.head_swa)) die("a Gemma 4 with only sliding or only full layers: not in this engine yet");
+        // The engine's own attention (its fused QKV kernel, tensor cores, the big prompt passes, the KV cache lent to
+        // the experts) for the other models too, when every GQA layer is of the forms its kernels take: Q / K norms
+        // or none, NEOX or NORM rope or none, V as wide as K, no sinks or output gate, one head width and one rope
+        // width a kind of layer.  Else the shared GQA block (src/blocks), as with --attn-blocks 1.
+        if (!c.gemma && !attn_blocks) {
+            std::string why;
+            for (int i = 0; i < c.n_layers && why.empty(); ++i) {
+                const strata::core::AttnSpec& at = spec.layers[(size_t) i].attn;
+                if (at.kind == strata::core::AttnKind::Mla) continue;
+                const bool sw = at.kind == strata::core::AttnKind::Sliding;
+                const int head = sw ? c.head_swa : c.head_full, rot = sw ? c.rot_swa : c.rot_full;
+                if (at.head_v != at.head_k || at.v_is_k || at.sinks || at.output_gate)
+                    why = "layer " + std::to_string(i) + "'s attention form";
+                else if (at.head_k != head || at.head_k > 32 * ADPL || at.head_k % 32)
+                    why = "layer " + std::to_string(i) + "'s head width " + std::to_string(at.head_k);
+                else if (at.rope.n_rot && (at.rope.n_rot != rot || at.rope.n_rot % 2 || at.rope.n_rot / 2 > 256))
+                    why = "layer " + std::to_string(i) + "'s rope over " + std::to_string(at.rope.n_rot) + " dims";
+                else if (at.rope.base != (sw ? c.base_swa : c.base_full))
+                    why = "layer " + std::to_string(i) + "'s rope base";
+            }
+            if (!why.empty()) {
+                attn_blocks = true;
+                std::fprintf(stderr, "gemma4: the attention through the shared GQA block (%s)\n", why.c_str());
+            }
+        }
         embd = T("token_embd.weight");
         c.n_vocab = (int) embd->shape[1];
 
@@ -1886,6 +1928,13 @@ struct Engine {
                 if (l.q.n_out != c.n_head * l.D || l.k.n_out != l.Hk * l.D) die(p + "attention widths do not match the metadata");
                 l.q_norm = upload_f32(p + "attn_q_norm.weight", l.D, c.gemma);
                 l.k_norm = upload_f32(p + "attn_k_norm.weight", l.D, c.gemma);
+                const strata::core::AttnSpec& at = lsp.attn;
+                l.rot = at.rope.n_rot;
+                if (!c.gemma) {   // (Gemma 4: all three normed, NEOX, scale 1 - the defaults)
+                    l.norms = (l.q_norm ? 1 : 0) | (l.k_norm ? 2 : 0) | (at.v_norm ? 4 : 0);
+                    l.neox = at.rope.neox ? 1 : 0;
+                    l.qscale = at.scale > 0 ? at.scale : 1.0f / std::sqrt((float) l.D);
+                }
             }
             l.ffn_norm = upload_f32(p + "ffn_norm.weight", c.n_embd);
             if (c.gemma) {
@@ -2004,7 +2053,7 @@ struct Engine {
         CK(cudaMalloc(&logits, (size_t) logit_rows * c.n_vocab * 4));
         CK(cudaMalloc(&q8, k::native_q8_1_bytes(((wide + 255) / 256) * 256, 8)));
         mm_init(chunk, wide);
-        if (attn_blocks) {
+        if (attn_blocks || std::any_of(L.begin(), L.end(), [](const Layer& l) { return l.mla; })) {   // (MLA: the block's)
             size_t sb = 0;
             for (int li = 0; li < c.n_layers; ++li)
                 sb = std::max(sb, L[li].mla ? strata::blocks::mla_scratch_bytes(spec.layers[li].attn, c.n_embd, chunk)
@@ -2081,7 +2130,7 @@ struct Engine {
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_MLP_AFTER")) mlp_after = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_FUSE_NORMS")) norms_fused = std::atoi(v) != 0;
-        if (const char* v = std::getenv("MANTISSA_G4_FUSE_QKV"); (!v || std::atoi(v) != 0) && c.gemma && !attn_blocks &&
+        if (const char* v = std::getenv("MANTISSA_G4_FUSE_QKV"); (!v || std::atoi(v) != 0) && !attn_blocks &&
                                                                 c.rot_swa / 2 <= 256 && c.rot_full / 2 <= 256)
             CK(cudaMalloc(&rope_tab, (size_t) 2 * cpu_max_t * 256 * sizeof(double2)));
         if (const char* v = std::getenv("MANTISSA_G4_LANE_SKIP")) lane_skip = std::atoi(v) != 0;
@@ -2180,7 +2229,8 @@ struct Engine {
     // expert cache's last n_borrow slots, lent for the pass (its copies go through the cache and evict its experts
     // anyway); a sliding layer's attention goes `chunk` tokens at a time (its KV ring holds window + chunk positions);
     // while a layer's experts run, the next layer's are copied (big_prefetch).  The engine's own attention only
-    // (Gemma 4; --attn-blocks and MLA keep passes of `chunk`), not with --dump.
+    // (Gemma 4 and the models whose layers it takes; the shared GQA block and MLA keep passes of `chunk`), not with
+    // --dump.
     static constexpr int kBigMax = 4096;
     int pchunk = -1;          // --prompt-chunk: -1 the largest that leaves the cache two layers of experts (at most
                               // kBigMax); 0 off
@@ -3468,7 +3518,7 @@ struct Engine {
                 mv(l.k, x, kk, T, true);
                 if (l.has_v) mv(l.v, x, vv, T, true);
                 else CK(cudaMemcpyAsync(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice, s));
-                const int n_rot = l.swa ? c.rot_swa : c.rot_full;
+                const int n_rot = l.rot ? (l.swa ? c.rot_swa : c.rot_full) : 0;   // (0: a NoPE layer)
                 const double base = l.swa ? c.base_swa : c.base_full;
                 const float* fac = l.swa ? nullptr : rope_freqs;
                 const int* dp = gmode ? d_pos : nullptr;   // (a graph's pass: its position on the device)
@@ -3478,13 +3528,18 @@ struct Engine {
                 if (qkv_fused) {   // (norms, rope and the KV cache's rows in one launch)
                     k_qkv_post<<<dim3(Hq + 2 * Hk, T), TB, 0, s>>>(q, kk, vv, l.q_norm, l.k_norm, Hq, Hk, D, c.eps,
                                                                     rope_tab + (l.swa ? 0 : (size_t) cpu_max_t * 256),
-                                                                    n_rot, l.Kc, l.Vc, p0, l.slots, dp);
+                                                                    n_rot, l.Kc, l.Vc, p0, l.slots, dp, l.norms,
+                                                                    l.neox, l.qscale);
                 } else {
-                    rms(q, l.q_norm, q, D, T * Hq);
-                    rms(kk, l.k_norm, kk, D, T * Hk);
-                    rms(vv, nullptr, vv, D, T * Hk);
-                    k_rope<<<dim3(Hq, T), 128, 0, s>>>(q, Hq, D, n_rot, p0, base, fac, dp);
-                    k_rope<<<dim3(Hk, T), 128, 0, s>>>(kk, Hk, D, n_rot, p0, base, fac, dp);
+                    if (l.norms & 1) rms(q, l.q_norm, q, D, T * Hq);
+                    if (l.norms & 2) rms(kk, l.k_norm, kk, D, T * Hk);
+                    if (l.norms & 4) rms(vv, nullptr, vv, D, T * Hk);
+                    if (n_rot) {
+                        k_rope<<<dim3(Hq, T), 128, 0, s>>>(q, Hq, D, n_rot, p0, base, fac, dp, l.neox);
+                        k_rope<<<dim3(Hk, T), 128, 0, s>>>(kk, Hk, D, n_rot, p0, base, fac, dp, l.neox);
+                    }
+                    // (the attention's kernels take scale 1, Gemma 4's: another model's scale goes into q)
+                    if (l.qscale != 1.0f) k_scale<<<nblk(T * Hq * D), TB, 0, s>>>(q, l.qscale, T * Hq * D);
                 }
                 mark(6);
                 // (a sliding layer's ring holds window + chunk positions: a bigger pass stores and attends chunk
