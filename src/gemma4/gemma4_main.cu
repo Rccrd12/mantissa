@@ -328,6 +328,100 @@ __global__ void k_attn(const float* __restrict__ q, const __half* __restrict__ K
     }
 }
 
+// A decode pass's attention (k_attn's results, its sums in another order): a warp takes 32 keys at a time, a key a lane,
+// so a score is one lane's dot product (the key row read 16 bytes at a time, the query from shared memory) instead of
+// a warp's sum a key, then the 32 weights go over the values a lane owning D / 32 of them.  4 warps a block; with
+// nsplit > 1 the block's split of the keys, its partial sums to part as k_attn's.
+template <int D>
+__global__ void __launch_bounds__(128) k_attn_dec(const float* __restrict__ q, const __half* __restrict__ K,
+                                                  const __half* __restrict__ V, float* __restrict__ out, int Hq, int Hk,
+                                                  int rep, int pos0, int window, int ring, int nsplit,
+                                                  float* __restrict__ part, const int* dpos) {
+    constexpr int DPL = D / 32, NW = 4;
+    __shared__ float qs[D];
+    __shared__ float sm[NW], sl[NW];
+    __shared__ float sacc[NW][D];
+    const int h = blockIdx.x, t = blockIdx.y, kh = h / rep;
+    const int pos = (dpos ? *dpos : 0) + pos0 + t;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float* qh = q + ((size_t) t * Hq + h) * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) qs[d] = qh[d];
+    __syncthreads();
+    int lo = window > 0 ? max(0, pos - window + 1) : 0, hi = pos;
+    if (nsplit > 1) {
+        const int len = hi - lo + 1, per = (len + nsplit - 1) / nsplit;
+        lo = lo + (int) blockIdx.z * per;
+        hi = min(hi, lo + per - 1);
+    }
+    const size_t rs = (size_t) Hk * D;
+    float m = -INFINITY, l = 0.0f, acc[DPL];
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) acc[i] = 0.0f;
+    for (int b = lo + warp * 32; b <= hi; b += NW * 32) {
+        const int p = b + lane;
+        float sc = -INFINITY;
+        if (p <= hi) {
+            const __half* kr = K + (size_t) (p % ring) * rs + (size_t) kh * D;
+            float a = 0.0f;
+#pragma unroll 4
+            for (int d = 0; d < D; d += 8) {
+                const uint4 u = __ldg((const uint4*) (kr + d));
+                const __half2* h2 = (const __half2*) &u;
+#pragma unroll
+                for (int k2 = 0; k2 < 4; ++k2) {
+                    const float2 f = __half22float2(h2[k2]);
+                    a = fmaf(qs[d + 2 * k2], f.x, a);
+                    a = fmaf(qs[d + 2 * k2 + 1], f.y, a);
+                }
+            }
+            sc = a;
+        }
+        float mx = sc;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        const float mn = fmaxf(m, mx), corr = expf(m - mn);
+        const float e = p <= hi ? expf(sc - mn) : 0.0f;
+        float es = e;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) es += __shfl_xor_sync(0xffffffffu, es, o);
+        l = l * corr + es;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) acc[i] *= corr;
+        const int nk = min(32, hi - b + 1);
+        for (int j = 0; j < nk; ++j) {
+            const float w = __shfl_sync(0xffffffffu, e, j);
+            const __half* vr = V + (size_t) ((b + j) % ring) * rs + (size_t) kh * D + lane * DPL;
+#pragma unroll
+            for (int c8 = 0; c8 < DPL; c8 += 8) {
+                const uint4 u = __ldg((const uint4*) (vr + c8));
+                const __half2* h2 = (const __half2*) &u;
+#pragma unroll
+                for (int k2 = 0; k2 < 4; ++k2) {
+                    const float2 f = __half22float2(h2[k2]);
+                    acc[c8 + 2 * k2] = fmaf(w, f.x, acc[c8 + 2 * k2]);
+                    acc[c8 + 2 * k2 + 1] = fmaf(w, f.y, acc[c8 + 2 * k2 + 1]);
+                }
+            }
+        }
+        m = mn;
+    }
+    if (lane == 0) { sm[warp] = m; sl[warp] = l; }
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) sacc[warp][lane * DPL + i] = acc[i];
+    __syncthreads();
+    float M = -INFINITY;
+    for (int w = 0; w < NW; ++w) if (sl[w] > 0.0f) M = fmaxf(M, sm[w]);
+    float Lsum = 0.0f;
+    for (int w = 0; w < NW; ++w) if (sl[w] > 0.0f) Lsum += sl[w] * expf(sm[w] - M);
+    float* dst = part ? part + (((size_t) t * Hq + h) * nsplit + blockIdx.z) * (D + 2) : out + ((size_t) t * Hq + h) * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float o = 0.0f;
+        for (int w = 0; w < NW; ++w) if (sl[w] > 0.0f) o += sacc[w][d] * expf(sm[w] - M);
+        dst[d] = part ? o : o / Lsum;
+    }
+    if (part && threadIdx.x == 0) { dst[D] = M; dst[D + 1] = Lsum; }
+}
+
 // k_attn's splits of a (head, token) summed: the outputs and sums scaled to the largest maximum
 __global__ void k_attn_merge(const float* __restrict__ part, float* __restrict__ out, int Hq, int D, int nsplit) {
     const int h = blockIdx.x, t = blockIdx.y;
@@ -957,7 +1051,10 @@ struct Engine {
     // --profile: the GPU synchronized after each part of a layer, the wall time of each summed (slower, but says where
     // a token's time goes)
     bool profile = false;
-    double prof[6] = {};   // attention, dense MLP, router (to the host and back), experts, the rest, head
+    // attention (its output projection), dense MLP, router (to the host and back), experts, the rest, head, attention's
+    // q / k / v projections with their norms and rotary, attention's kernel (the KV store and the scores)
+    double prof[8] = {};
+    double bell_cpu_s = 0;   // the CPU lane's time in dev passes (the bell's thread)
     double prof_t = 0;
     void mark(int part) {
         if (!profile) return;
@@ -1574,6 +1671,7 @@ struct Engine {
         }
         big_plan(hrows);
         dev_init();
+        if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_SPLIT"); !v || std::atoi(v) != 0)
             CK(cudaMalloc(&attn_part, (size_t) cpu_max_t * c.n_head * kAttnSplits *
                                           (std::max(c.head_full, c.head_swa) + 2) * 4));
@@ -2035,6 +2133,7 @@ struct Engine {
     // a decode pass's attention in up to kAttnSplits blocks a (head, token) (MANTISSA_G4_ATTN_SPLIT=0: one, as before)
     static constexpr int kAttnSplits = 32;
     float* attn_part = nullptr;
+    bool attn_dec = true;   // k_attn_dec for a decode pass (MANTISSA_G4_ATTN_DEC=0: k_attn)
     // A copy into the cache costs the link and host memory's bandwidth that the CPU lane reads with: one admitted at
     // the decode's every miss (2 a layer, 60 a token) churns a cache that holds a seventh of the experts.  So an
     // expert comes in only when its use (--policy lfu's score) is dev_gain times the one it would push out (always into
@@ -2160,8 +2259,10 @@ struct Engine {
                 const unsigned long long* tb = tab_now.data() + (size_t) li * c.n_expert;
                 for (int p = 0; p < T * K; ++p)
                     if (!tb[m_pid[p]]) jobs.push_back({m_pid[p], p / K, m_pw[p]});
+                const double t0 = now_s();
                 cpu_experts_run(li, jobs, T);
                 done.store(ticket, std::memory_order_release);
+                bell_cpu_s += now_s() - t0;
                 busy = clk::now();
                 continue;
             }
@@ -2348,6 +2449,7 @@ struct Engine {
                 const int p0 = gmode ? 0 : pos0;
                 k_rope<<<dim3(Hq, T), 128, 0, s>>>(q, Hq, D, n_rot, p0, base, fac, dp);
                 k_rope<<<dim3(Hk, T), 128, 0, s>>>(kk, Hk, D, n_rot, p0, base, fac, dp);
+                mark(6);
                 // (a sliding layer's ring holds window + chunk positions: a bigger pass stores and attends chunk
                 // tokens at a time)
                 const int sub = l.swa && l.slots < max_ctx ? l.slots - c.window : T;
@@ -2380,12 +2482,25 @@ struct Engine {
                                                : (l.swa ? std::min(c.window, pos0 + t0 + n) : pos0 + t0 + n);
                         const int ns = attn_part && n <= cpu_max_t && span_lo < 0
                                            ? std::max(1, std::min(kAttnSplits, (keys + 255) / 256)) : 1;
-                        k_attn<<<dim3(Hq, n, ns), TB, (size_t) (TB / 32) * D * 4, s>>>(
-                            qt, l.Kc, l.Vc, at, Hq, Hk, D, Hq / Hk, p0 + t0, l.swa ? c.window : 0, l.slots, 0x7fffffff,
-                            span_lo, span_hi, ns, ns > 1 ? attn_part : nullptr, dp);
+                        float* pt = ns > 1 ? attn_part : nullptr;
+                        if (attn_dec && n <= cpu_max_t && span_lo < 0 && (D == 256 || D == 512)) {
+                            if (D == 256)
+                                k_attn_dec<256><<<dim3(Hq, n, ns), 128, 0, s>>>(qt, l.Kc, l.Vc, at, Hq, Hk, Hq / Hk,
+                                                                               p0 + t0, l.swa ? c.window : 0, l.slots,
+                                                                               ns, pt, dp);
+                            else
+                                k_attn_dec<512><<<dim3(Hq, n, ns), 128, 0, s>>>(qt, l.Kc, l.Vc, at, Hq, Hk, Hq / Hk,
+                                                                               p0 + t0, l.swa ? c.window : 0, l.slots,
+                                                                               ns, pt, dp);
+                        } else {
+                            k_attn<<<dim3(Hq, n, ns), TB, (size_t) (TB / 32) * D * 4, s>>>(
+                                qt, l.Kc, l.Vc, at, Hq, Hk, D, Hq / Hk, p0 + t0, l.swa ? c.window : 0, l.slots,
+                                0x7fffffff, span_lo, span_hi, ns, pt, dp);
+                        }
                         if (ns > 1) k_attn_merge<<<dim3(Hq, n), TB, 0, s>>>(attn_part, at, Hq, D, ns);
                     }
                 }
+                mark(7);
                 mv(l.o, att, o, T);
             }
             if (c.gemma) {
@@ -3054,9 +3169,10 @@ int main(int argc, char** argv) {
         if (profile) {
             const double n = (double) (toks.size() + out.size());
             std::printf("profile, ms a token (synchronized):");
-            const char* names[] = {"attention", "dense MLP", "router", "experts", "rest", "head"};
-            for (int i = 0; i < 6; ++i) std::printf(" %s %.2f", names[i], e.prof[i] * 1e3 / n);
-            std::printf("\n");
+            const char* names[] = {"attention out", "dense MLP", "router", "experts", "rest", "head", "attention qkv",
+                                   "attention kernel"};
+            for (int i = 0; i < 8; ++i) std::printf(" %s %.2f", names[i], e.prof[i] * 1e3 / n);
+            std::printf("; CPU lane %.2f\n", e.bell_cpu_s * 1e3 / n);
         }
         return 0;
     }
