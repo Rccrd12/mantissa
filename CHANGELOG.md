@@ -22,6 +22,15 @@ every turn. The conversation a request would overwrite is now set aside in RAM a
 about 50 ms, up to `MANTISSA_PARK_GB` (2 GB by default, `0` off). On the 8 GB laptop with 3 agents
 (`tools/agent_bench.py`): 37.1 tok/s written instead of 17.5, a turn's median 10.0 s instead of 40.5, the same answers. [SETTINGS.md](docs/SETTINGS.md#several-conversations-at-once).
 
+**Qwen4-35B-A3B on a card that holds every expert: no stop at the host between layers.** With every expert in VRAM,
+the engine still asked the host at each layer of a verify window where each routed expert was, and waited for the
+answer. Now such a window builds that plan on the GPU and runs from the first layer to the head without the host, as
+Strata's and Basalt's engines do (ported from Strata, MIT); any expert missing from VRAM, or a layer split, and the
+window runs as before. The same tokens. On a cloud L4 (22.5 GB, GSQ-RCO IQ3_XXS, Drafting on, the client of
+[docs/models](docs/models/qwen4-35b-a3b.md)): 99 tok/s on mixed prompts instead of 95 and 142 on code instead of
+128, the GPU's share of a window 13.2 ms instead of 14.0; a faster GPU, whose window is shorter, should gain more
+(not measured yet). `MANTISSA_VERIFY_ALL_RESIDENT=0`: off. [SETTINGS.md](docs/SETTINGS.md).
+
 ## 2.0.1 (2026-12-10)
 
 **Qwen4-35B-A3B from anyone's files.** Besides unsloth's and ISTA-DASLab's quants, the setup now takes a fine-tune's
