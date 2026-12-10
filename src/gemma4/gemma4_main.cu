@@ -3362,8 +3362,11 @@ struct Engine {
         }
         // A decode pass runs as a CUDA graph, captured once for its number of tokens and logits: its ~1,000 launches
         // become one, and its position is read on the device (d_pos).  MANTISSA_G4_GRAPH=0: launched one by one.
+        // (not with the blocks' attention, the models other than Gemma 4: gqa_forward / mla_forward take the position
+        // from the host, so a captured graph would write the KV cache at the capture's position every pass)
         const bool graph = dev_pass && use_graph && span_lo < 0 && row_over.empty() && !profile && dump_dir.empty() &&
-                           !check_on();
+                           !check_on() && !attn_blocks &&
+                           std::none_of(L.begin(), L.end(), [](const Layer& l) { return l.mla; });
         const int rows = all_logits ? T : 1;
         const bool lite_now = lite > 0 && lite_ok && want_logits && dump_dir.empty() && rows <= logit_rows && d_amax;
         std::vector<std::vector<std::pair<int, float>>> users(c.n_expert);   // an expert's tokens and their weights
