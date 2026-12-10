@@ -1,7 +1,31 @@
-# Tuning and settings
+# Settings
 
-Everything on this page is optional: the setup writes a config for your PC and each engine sizes itself at start.
-Back to the [README](../README.md).
+You don't need this page to use Mantissa: the setup writes a config for your PC, and each engine sizes itself at
+start. It is here for when you want to change something. Back to the [README](../README.md).
+
+## In the app
+
+Most settings are a click away, and each one says what it does on screen:
+
+| Where | What you can change |
+| --- | --- |
+| **Models** page, a model's **Engine settings** | the context size, the KV cache, Drafting (Auto, MTP, DFlash 2 or Off), the expert cache and the VRAM kept free, the prompt chunk, the CPU threads, and **Low memory** for a PC you use while the model is loaded |
+| **Models** page, **Tune for this PC** | about 5 minutes of measurements on your hardware; it keeps only what is surely faster ([more](#qwen4-35b-a3b)) |
+| **Settings** › Chat defaults | the thinking level and the thinking budget, and the sampling |
+
+## Contents
+
+- [The config file](#the-config-file)
+- [Qwen4-35B-A3B](#qwen4-35b-a3b): its flags, the language correction, drafting, tuning for your PC
+- [Inkling 2 Mini](#inkling-2-mini)
+- [The thinking level and the thinking budget](#the-thinking-level-and-the-thinking-budget)
+- [The loop guard](#the-loop-guard)
+- [A warm start](#a-warm-start)
+- [The Responses API](#the-responses-api)
+- [For developers: the Qwen4 engine's internals](#for-developers-the-qwen4-engines-internals)
+- [Inkling-2-Small (by hand)](#inkling-2-small)
+
+## The config file
 
 A model's config (the JSON file the setup writes next to the engine) has three parts you can edit:
 
@@ -24,7 +48,7 @@ What the setup writes into the config's `"args"`, and why:
 | `--kv q4_0` | past 20K on 8 GB | the KV cache in 4 bits after a Hadamard rotation, all in VRAM. Measured on the 8 GB laptop at 120K against INT8 streamed: the same decode speed, prompts 9-13% slower (fewer expert slots), over 1 GB of RAM left free instead of under 100 MB, and the same needle-in-a-haystack score (12/12, needles at 5-95% of the context) |
 | `--kv nvfp4` | the 4 bits on RTX 50 | the KV cache in NVFP4, the 4-bit format Qwen4 was trained for (vLLM serves it with `--kv-cache-dtype nvfp4`): every value an E2M1 code, an E4M3 scale every 16 values, no rotation; the same VRAM as `q4_0` and the same streaming. The GPU's FP4 instructions on the RTX 50 series (an engine built with CUDA 13), the same bits in software on the other cards. Where the setup goes 4-bit it writes `nvfp4` on the RTX 50 series, `q4_0` on the others. Measured on the 8 GB laptop at 32-128K against `q4_0`: needle-in-a-haystack 9/9 both, Italian errors 10.1 vs 9.4 per 1,000 words (within the noise), prompts 0-2% faster, decode the same. `MANTISSA_KV_NVFP4_ROTATE=1` adds `q4_0`'s rotation |
 | `--expert-cache auto` | auto | the experts kept in VRAM: the free VRAM less the reserve. The rest are computed on the CPU from RAM (on the 8 GB laptop that decoded 69-70 tok/s against 65 when a share went over PCIe; `--pcie-frac N` sends one) |
-| `--vram-reserve-mib N` | 900 up to 6 GB, else 1200 | the VRAM left free beside the expert cache. On an 8 GB laptop 1200 decodes like 700, and a 128K prompt once ran the card out of memory with 700. On a 6 GB card 900 leaves ~160 more experts in VRAM (not measured yet). A new setup keeps a value set by hand, not the 1200 earlier setups wrote |
+| `--vram-reserve-mib N` | the setup writes 900 up to 7 GiB of VRAM, 700 up to 14.5 GiB, 1200 above (the engine alone: 700) | the VRAM left free beside the expert cache. On an 8 GB laptop 1200 decodes like 700, and a 128K prompt once ran the card out of memory with 700. On a 6 GB card 900 leaves ~160 more experts in VRAM (not measured yet). A new setup keeps a value set by hand, not the 1200 earlier setups wrote |
 | `--expert-profile P` | the pack's `expert-profile.bin` | which experts start in VRAM; `tools/make_profile.py` writes one from your own routing traces (`--dump-routing`) |
 | `--expert-profile-learned P` | the server sets it (`MANTISSA_EXPERT_PROFILE_LEARNED`): `<config>.experts-learned.bin` beside the run's config | the VRAM tier starts from P instead of `--expert-profile` when P is there and fits the model, and the engine writes what its adaptive tier learned there (the experts in VRAM first, then by the routing it counted) after requests, at most every 30 s, and when it ends: a start begins with the experts this PC's conversations use, not the pack's general profile. `MANTISSA_LEARNED_EXPERTS=0`: off |
 | `--adapt-every 1 --adapt-swaps 24` | on | the adaptive tier moves the experts a conversation uses most into VRAM, a few at a time every round |
@@ -68,6 +92,124 @@ GPU) measures the decode speed with a few values of the settings that depend on 
 Each value is measured beside the default, prompt by prompt. A value is kept only when it beats the default in every
 check, by more than 3%, and the gain is not noise. It takes about 5 minutes and stops at 8. The setup writes what it
 keeps into the config, and applies it again when the setup runs again on the same PC and model.
+
+## Inkling 2 Mini
+
+The Inkling engine picks its own settings at load (`IK2_AUTO`): it measures the free VRAM, the PCIe link and the CPU,
+then sets the expert cache, the CPU lane, FP8 KV when the context needs it, Q8 dense weights, the chunk size and the
+thread count, and prints one line saying what it chose. Anything you set by hand wins, and `IK2_AUTO=0` turns it all
+off. The settings and the ready-made configs are in [INKLING2-MINI.md](INKLING2-MINI.md).
+
+## The thinking level and the thinking budget
+
+Two config settings shape the thinking, and only one of them counts tokens:
+
+| Setting | What it is |
+|---|---|
+| `"thinking_budget"` | the cap on the thinking, in tokens (0 by default: no limit). Past it the server closes the thinking at the next sentence or line end and the answer starts. Settings > Chat defaults > Thinking budget changes it without a restart |
+| `"reasoning_effort"` | the thinking level a request gets when it names none: a word. Qwen4 takes `none`, `low`, `high` and `xhigh`; Inkling takes `none`, `low`, `medium`, `high` and `xhigh` |
+
+A `reasoning_effort` the model does not take stops the start before the model loads, with a message that points to
+`thinking_budget`.
+
+## The loop guard
+
+A quantized model, greedy above all, can fall into a loop: the same sentence, number sequence or block of code again
+and again until `max_tokens`. The server watches every answer for one, in the thinking and in the answer, on both
+models.
+
+- **What counts as a loop:** the end of what was written is one block of 8-2048 tokens repeated exactly, back to back
+  (4 times for a block under 32 tokens, 3 times for a longer one), over 96 tokens at least. In the thinking it takes
+  more: 5 and 4 times, over 192 tokens at least (reasoning that drafts a plan again is not a loop). A table's rows,
+  an array, a name used over and over or code lines alike are not exact copies of one block back to back, so they go
+  on untouched. The check costs a few microseconds a token.
+- **The first loop** (the first and second in the thinking): the repeats not sent yet are dropped and the model goes
+  on from there with a mild repetition penalty (1.15 over the last 2 x the block's length, at least 128 tokens) for
+  the next 2 x the block's length + 128 tokens; then the request's own sampling again.
+- **A third loop in the thinking:** the thinking is closed (the model's own end-of-thinking token) and it answers,
+  with the same short penalty at first. The thinking is never ended any other way: the answer always follows.
+- **A second loop in the answer, or a fourth in all:** the answer ends there (`finish_reason` "stop"). When no answer
+  text was written yet (a model without an end-of-thinking token, looping while it reasons), the answer says so in
+  one line instead of ending empty.
+- **Streaming:** the stream is at most 64 tokens behind the model. Tokens that repeat what came before them are held
+  back only for that short tail; a block the model copies from earlier in its output (a draft written again, a
+  restated plan) streams on as it is written. What was sent stays; a loop's repeats past the tail are cut from what
+  follows.
+- **Nothing changes without a loop:** the same engine calls with the same sampling, the same tokens.
+- **Across turns (agents):** an agent can loop with every answer short and fine - the same tool call, the same result,
+  the same call again. When a request ends with tool results and its last call (name, arguments and result all the
+  same) is the 3rd of its kind among the last 12 calls since the user's last message, a short message follows that
+  result, marked as the server's: the call gave nothing new, so use what is there, try a different approach or answer.
+  Only that prompt changes; the model goes on. A command run again after an edit gives another result, so it does not
+  count. The note is worded differently at the 3rd, 4th and 5th run; the last one says a block comes next. A call
+  made again after those three notes is **blocked**: it never reaches the client, the server answers it in the prompt
+  ("not run") with a firmer note and the model goes on in the same answer, its thinking started for it a step away from
+  the call (worded differently each time). It is never stopped: if it writes the blocked call again, the same happens,
+  a little hotter (temperature +0.15 a time from the 2nd, at most 1.5), until it does something else. A user's bare
+  "continue" / "proceed" / "ok" does not start the count over, and the model is told at once which calls stay blocked.
+  Within a row of the same call, a result that differs only in numbers or garbled bytes counts as the same (not for a
+  wait with `sleep`). Blocks count in `/metrics`
+  `loop_guard.tool_blocked` and `mantissa:loop_guard_tool_blocked_total`.
+- **A conversation that repeats itself:** once one piece of the model's own text turns up in 3 of its messages (or
+  one call with the same result has run 3 times), the prompt leaves out what the model already wrote: a sentence of
+  its reasoning or a paragraph of its answer text that it wrote before, and a tool round whose calls and results all
+  repeat earlier ones with nothing new said. The model then reads what it found once, not dozens of copies of the
+  same thoughts to go on from (one long prompt held a sentence 543 times). Only the prompt changes, and each
+  message depends only on the ones before it, so the next request's prompt starts the same and the cache holds.
+  Counted in `loop_guard.collapsed` and `mantissa:loop_guard_collapsed_total`.
+- **An answer that ends the turn with nothing new:** in a conversation that repeats itself a model can end its turn
+  with its own words about the loop ("OK - the loop guard is right. Break out: use what I have") or with what it
+  already said - and the agent stops there while the work is not done. Such an answer goes on: a short user message,
+  marked as the server's, follows it ("do not stop here, the task is not done: take the next concrete step") and the
+  model continues in the same answer. An answer with anything new in it - a finding, an answer to the user, one line
+  of it - ends the turn as always, however short it is, and so does any answer after 3 such notes in one answer. An
+  answer to the user is never kept going: when the request ends with a user message, not a tool result, the model is
+  answering the user, and a sentence said again across user turns is the user asking the same kind of thing again,
+  not a loop (#921). The reasoning is not re-opened: it was closed before the answer went out, so the model goes on
+  in the answer's own channel (a client sees the answer continue, not its thinking rewritten, with a paragraph break
+  before the continuation). Counted in `loop_guard.kept_going` and `mantissa:loop_guard_kept_going_total`.
+- **A turn-end marker inside the thinking:** a model that quotes these markers, or writes about them, wrote them in its
+  thinking - and there the server ended the turn (or the engine itself, at its EOS token): the thinking was cut off
+  and the answer never came. Inside the thinking such a marker is the model's text, not the turn's end: the server
+  skips the marker's token and the thinking goes on; at the engine's own end-of-sequence token it goes on from the
+  quote with a short note as the server's (at most twice), and the thinking continues in its own channel. In the
+  answer a marker other than the engine's own EOS token, written as text - quoted in inline code or a code fence, or
+  inside a tool call's arguments - is text too; a marker spelled out of ordinary pieces in the answer's prose still
+  ends it, and so does the engine's EOS token there (a call cut off by it is incomplete, not failed).
+
+The server window gets a line for each loop broken (`[mantissa] loop guard: a 19-token block 5 times in the answer at
+token 1,763: repeats dropped, a short repetition penalty`); the dashboard's Monitor marks that request (Loop guard,
+on hover what it did) and counts the loops since the start, as do `/metrics` (`loop_guard`) and
+`/metrics/prometheus` (`mantissa:loop_guard_*_total`; the notes across turns: `[mantissa] loop guard: `bash` 3 times with the
+same arguments and result: a note after it`, `mantissa:loop_guard_tool_repeats_total`).
+
+Off for the server: `MANTISSA_LOOP_GUARD=0`, or `"loop_guard": false` in the run config. A request can choose for itself
+with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completions, Anthropic Messages).
+
+## A warm start
+
+The first answer after the model loads used to be slower than the next ones: on Qwen4 the CUDA kernels load on first
+use (`--cuda-loading lazy`) and each decode window's CUDA graph is captured the first time its size comes up (a
+256-token story measured 50-53 tok/s on the first request, 54-55 once warm), and Inkling's expert cache started empty.
+Two things now happen at load:
+
+- **A warm-up answer.** Each time the model loads (the server's start, the Windows app's first load, a load after an
+  idle unload or a context change) the server has the engine answer "Say hello in five languages." (48 tokens, thinking
+  off, the run's sampling) and throws the answer away: it counts nowhere. `MANTISSA_WARMUP=0`: off.
+- **The experts the last runs used.** Beside the run's config, `<config>.experts-learned.bin` keeps what the expert
+  cache learned (Qwen4: `--expert-profile-learned`; Inkling: `IK2_WARM` and `IK2_WARM_SAVE`), written after requests
+  and when the engine ends; the next start fills the VRAM with them. Delete the file to start again from the pack's
+  profile (Qwen4) or an empty cache (Inkling). `MANTISSA_LEARNED_EXPERTS=0`: off.
+
+## The Responses API
+
+The `/v1/responses` cache, background queue and limits are server settings with their own page:
+[RESPONSES.md](RESPONSES.md#settings-and-metrics).
+
+## For developers: the Qwen4 engine's internals
+
+How the engine computes each step, and the switches that turn a path off to compare it with the one it replaced. The
+defaults are what measured fastest; you don't need these to use Mantissa.
 
 **The CPU's experts, one batch a layer.** The experts of a layer missing from VRAM are computed by the CPU pool in one
 batch: each expert's gate/up rows in parts, then, as soon as its own parts are done and its intermediate quantized (by
@@ -159,13 +301,6 @@ the window's sums together, and both steps are built once a window size so a chu
 laptop (IQ3_XXS, JSON) down + up went from 5.4 to 4.5 ms a round, the same bits. `MANTISSA_HC_UP_REG=0` brings back
 the up step of shared-memory reads, `MANTISSA_HC_STATIC_T=0` the window size read at run time.
 
-## Inkling 2 Mini
-
-The Inkling engine picks its own settings at load (`IK2_AUTO`): it measures the free VRAM, the PCIe link and the CPU,
-then sets the expert cache, the CPU lane, FP8 KV when the context needs it, Q8 dense weights, the chunk size and the
-thread count, and prints one line saying what it chose. Anything you set by hand wins, and `IK2_AUTO=0` turns it all
-off. The settings and the ready-made configs are in [INKLING2-MINI.md](INKLING2-MINI.md).
-
 ## Inkling-2-Small
 
 thinkingmachines' [Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) (594B, ~17B active) on
@@ -237,109 +372,3 @@ Engine flags: `--max-context N` (262144), `--parallel N` (1: up to 8 concurrent 
 | `IK2_DENSE` | FP16; `q8` when every expert stays in VRAM | `q8`: the dense weights kept as the GGUF's Q8_0 blocks (half an FP16 copy's bytes), a token's products straight over them, planar (`mv_q8p`); a prompt chunk decodes a matrix to FP16 for its GEMM. `f16`: the FP16 copy |
 | `IK2_PROF`, `IK2_STATS` | off | each request's time by phase; where its experts came from (cached, prefetched, copied on a miss, the CPU) |
 | `IK2_TRACE`, `IK2_POP_OUT`, `IK2_FORCE`, `IK2_LOGITS_OUT`, `IK2_MARGIN`, `IK2_VERIFY_CHECK`, `IK2_UP_MS`, `IK2_ALLOC_THREADS` | off | measurement: every layer's picks to a file; the pick counts (for `IK2_WARM`); fixed tokens fed (`--tokens` runs: two builds compared on the same text, and how often each one's pick agrees); every generated token's logits to a file (with `IK2_FORCE`: two builds' logits over the same tokens); the drafter's checks (`--draft`); the CPU lane's estimate of an expert's copy time; threads allocating host memory |
-
-## A warm start
-
-The first answer after the model loads used to be slower than the next ones: on Qwen4 the CUDA kernels load on first
-use (`--cuda-loading lazy`) and each decode window's CUDA graph is captured the first time its size comes up (a
-256-token story measured 50-53 tok/s on the first request, 54-55 once warm), and Inkling's expert cache started empty.
-Two things now happen at load:
-
-- **A warm-up answer.** Each time the model loads (the server's start, the Windows app's first load, a load after an
-  idle unload or a context change) the server has the engine answer "Say hello in five languages." (48 tokens, thinking
-  off, the run's sampling) and throws the answer away: it counts nowhere. `MANTISSA_WARMUP=0`: off.
-- **The experts the last runs used.** Beside the run's config, `<config>.experts-learned.bin` keeps what the expert
-  cache learned (Qwen4: `--expert-profile-learned`; Inkling: `IK2_WARM` and `IK2_WARM_SAVE`), written after requests
-  and when the engine ends; the next start fills the VRAM with them. Delete the file to start again from the pack's
-  profile (Qwen4) or an empty cache (Inkling). `MANTISSA_LEARNED_EXPERTS=0`: off.
-
-## The thinking level and the thinking budget
-
-Two config settings shape the thinking, and only one of them counts tokens:
-
-| Setting | What it is |
-|---|---|
-| `"thinking_budget"` | the cap on the thinking, in tokens (0 by default: no limit). Past it the server closes the thinking at the next sentence or line end and the answer starts. Settings > Chat defaults > Thinking budget changes it without a restart |
-| `"reasoning_effort"` | the thinking level a request gets when it names none: a word. Qwen4 takes `none`, `low`, `high` and `xhigh`; Inkling takes `none`, `low`, `medium`, `high` and `xhigh` |
-
-A `reasoning_effort` the model does not take stops the start before the model loads, with a message that points to
-`thinking_budget`.
-
-## The loop guard
-
-A quantized model, greedy above all, can fall into a loop: the same sentence, number sequence or block of code again
-and again until `max_tokens`. The server watches every answer for one, in the thinking and in the answer, on both
-models.
-
-- **What counts as a loop:** the end of what was written is one block of 8-2048 tokens repeated exactly, back to back
-  (4 times for a block under 32 tokens, 3 times for a longer one), over 96 tokens at least. In the thinking it takes
-  more: 5 and 4 times, over 192 tokens at least (reasoning that drafts a plan again is not a loop). A table's rows,
-  an array, a name used over and over or code lines alike are not exact copies of one block back to back, so they go
-  on untouched. The check costs a few microseconds a token.
-- **The first loop** (the first and second in the thinking): the repeats not sent yet are dropped and the model goes
-  on from there with a mild repetition penalty (1.15 over the last 2 x the block's length, at least 128 tokens) for
-  the next 2 x the block's length + 128 tokens; then the request's own sampling again.
-- **A third loop in the thinking:** the thinking is closed (the model's own end-of-thinking token) and it answers,
-  with the same short penalty at first. The thinking is never ended any other way: the answer always follows.
-- **A second loop in the answer, or a fourth in all:** the answer ends there (`finish_reason` "stop"). When no answer
-  text was written yet (a model without an end-of-thinking token, looping while it reasons), the answer says so in
-  one line instead of ending empty.
-- **Streaming:** the stream is at most 64 tokens behind the model. Tokens that repeat what came before them are held
-  back only for that short tail; a block the model copies from earlier in its output (a draft written again, a
-  restated plan) streams on as it is written. What was sent stays; a loop's repeats past the tail are cut from what
-  follows.
-- **Nothing changes without a loop:** the same engine calls with the same sampling, the same tokens.
-- **Across turns (agents):** an agent can loop with every answer short and fine - the same tool call, the same result,
-  the same call again. When a request ends with tool results and its last call (name, arguments and result all the
-  same) is the 3rd of its kind among the last 12 calls since the user's last message, a short message follows that
-  result, marked as the server's: the call gave nothing new, so use what is there, try a different approach or answer.
-  Only that prompt changes; the model goes on. A command run again after an edit gives another result, so it does not
-  count. The note is worded differently at the 3rd, 4th and 5th run; the last one says a block comes next. A call
-  made again after those three notes is **blocked**: it never reaches the client, the server answers it in the prompt
-  ("not run") with a firmer note and the model goes on in the same answer, its thinking started for it a step away from
-  the call (worded differently each time). It is never stopped: if it writes the blocked call again, the same happens,
-  a little hotter (temperature +0.15 a time from the 2nd, at most 1.5), until it does something else. A user's bare
-  "continue" / "proceed" / "ok" does not start the count over, and the model is told at once which calls stay blocked.
-  Within a row of the same call, a result that differs only in numbers or garbled bytes counts as the same (not for a
-  wait with `sleep`). Blocks count in `/metrics`
-  `loop_guard.tool_blocked` and `mantissa:loop_guard_tool_blocked_total`.
-- **A conversation that repeats itself:** once one piece of the model's own text turns up in 3 of its messages (or
-  one call with the same result has run 3 times), the prompt leaves out what the model already wrote: a sentence of
-  its reasoning or a paragraph of its answer text that it wrote before, and a tool round whose calls and results all
-  repeat earlier ones with nothing new said. The model then reads what it found once, not dozens of copies of the
-  same thoughts to go on from (one long prompt held a sentence 543 times). Only the prompt changes, and each
-  message depends only on the ones before it, so the next request's prompt starts the same and the cache holds.
-  Counted in `loop_guard.collapsed` and `mantissa:loop_guard_collapsed_total`.
-- **An answer that ends the turn with nothing new:** in a conversation that repeats itself a model can end its turn
-  with its own words about the loop ("OK - the loop guard is right. Break out: use what I have") or with what it
-  already said - and the agent stops there while the work is not done. Such an answer goes on: a short user message,
-  marked as the server's, follows it ("do not stop here, the task is not done: take the next concrete step") and the
-  model continues in the same answer. An answer with anything new in it - a finding, an answer to the user, one line
-  of it - ends the turn as always, however short it is, and so does any answer after 3 such notes in one answer. An
-  answer to the user is never kept going: when the request ends with a user message, not a tool result, the model is
-  answering the user, and a sentence said again across user turns is the user asking the same kind of thing again,
-  not a loop (#921). The reasoning is not re-opened: it was closed before the answer went out, so the model goes on
-  in the answer's own channel (a client sees the answer continue, not its thinking rewritten, with a paragraph break
-  before the continuation). Counted in `loop_guard.kept_going` and `mantissa:loop_guard_kept_going_total`.
-- **A turn-end marker inside the thinking:** a model that quotes these markers, or writes about them, wrote them in its
-  thinking - and there the server ended the turn (or the engine itself, at its EOS token): the thinking was cut off
-  and the answer never came. Inside the thinking such a marker is the model's text, not the turn's end: the server
-  skips the marker's token and the thinking goes on; at the engine's own end-of-sequence token it goes on from the
-  quote with a short note as the server's (at most twice), and the thinking continues in its own channel. In the
-  answer a marker other than the engine's own EOS token, written as text - quoted in inline code or a code fence, or
-  inside a tool call's arguments - is text too; a marker spelled out of ordinary pieces in the answer's prose still
-  ends it, and so does the engine's EOS token there (a call cut off by it is incomplete, not failed).
-
-The server window gets a line for each loop broken (`[mantissa] loop guard: a 19-token block 5 times in the answer at
-token 1,763: repeats dropped, a short repetition penalty`); the dashboard's Monitor marks that request (Loop guard,
-on hover what it did) and counts the loops since the start, as do `/metrics` (`loop_guard`) and
-`/metrics/prometheus` (`mantissa:loop_guard_*_total`; the notes across turns: `[mantissa] loop guard: `bash` 3 times with the
-same arguments and result: a note after it`, `mantissa:loop_guard_tool_repeats_total`).
-
-Off for the server: `MANTISSA_LOOP_GUARD=0`, or `"loop_guard": false` in the run config. A request can choose for itself
-with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completions, Anthropic Messages).
-
-## The Responses API
-
-The `/v1/responses` cache, background queue and limits are server settings with their own page:
-[RESPONSES.md](RESPONSES.md#settings-and-metrics).
