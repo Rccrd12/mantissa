@@ -2229,7 +2229,7 @@ struct Engine {
     // expert comes in only when its use (--policy lfu's score) is dev_gain times the one it would push out (always into
     // a free slot), and at most dev_admit_max a pass.  MANTISSA_G4_ADMIT_GAIN, MANTISSA_G4_ADMIT_MAX.
     double dev_gain = 1.5;
-    int dev_admit_max = 8;
+    int dev_admit_max = 16;   // (8 to 16: 54 -> 57% from the cache; with MTP 32 -> 33.4 tok/s on the RTX 5070 Laptop)
     long dev_skipped = 0, dev_gpu = 0, dev_cpu = 0;   // (an expert a layer a pass: in the table, not)
     std::vector<int> learn_cand, learn_adm, layer_slots;   // dev_learn's
     // MANTISSA_G4_ADMIT_FLOOR: each MoE layer keeps at least that share of slots / layers (0: off, 1: an equal share)
