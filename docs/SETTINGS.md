@@ -327,6 +327,7 @@ Its switches for generating, all on by default unless the table says otherwise; 
 | `MANTISSA_G4_ADMIT_LAYER` | 2 | at most this many admissions a layer after a pass |
 | `MANTISSA_G4_ADMIT_FLOOR` | off | each layer keeps at least this share of an equal split of the slots |
 | `MANTISSA_G4_SLOT_CLASSES` | on | the cache's slots come in the sizes of the layers' experts, so one layer's bigger experts do not size every slot. `0`: one size |
+| `MANTISSA_G4_WARM` | the server sets it to `<config>.experts-learned.bin` | how much each expert has been used, written after requests and at the end: the next start's cache begins with the experts this PC uses most instead of empty. `MANTISSA_LEARNED_EXPERTS=0`: off |
 | `MANTISSA_G4_KV_LEND` | on | the KV cache's positions a conversation has not reached hold expert slots until it reaches them: at 32K of context and a few thousand tokens, about 150 more slots on a 26B-A4B. `0`: off |
 | `MANTISSA_G4_VRAM_MARGIN_MB` | 450 | the VRAM the cache leaves free |
 | `MANTISSA_G4_PIN` | on | on Windows, the lane's threads tied to the fastest cores. `0`: where the OS puts them |

@@ -2031,6 +2031,8 @@ struct Engine {
         big_plan(hrows);
         kv_lend_setup();
         dev_init();
+        if (const char* v = std::getenv("MANTISSA_G4_WARM"); v && *v) warm_path = v;
+        warm_load();
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_MLP_AFTER")) mlp_after = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_FUSE_NORMS")) norms_fused = std::atoi(v) != 0;
@@ -2571,6 +2573,80 @@ struct Engine {
         slot_pending[slot] = 1;
         copy_bytes += (double) (l.gu_bytes + l.dn_bytes);
         ++admitted;
+    }
+
+    // MANTISSA_G4_WARM=FILE (the server sets it beside the run's config): how much each expert has been used, written
+    // after requests (at most every 30 s) and at the end, read at the next start - the cache then starts with the
+    // experts this PC's conversations use most, in the counts' order, instead of empty, and the LFU's counts go on
+    // from there.  As the Qwen4 engine's learned profile and the Inkling engine's IK2_WARM.  A file for another model
+    // (its layers or experts) is left alone and written over at the next save.
+    std::string warm_path;
+    double warm_saved = 0;
+    void warm_load() {
+        if (warm_path.empty() || n_slots == 0) return;
+        FILE* f = std::fopen(warm_path.c_str(), "rb");
+        if (!f) return;
+        char magic[4] = {};
+        int32_t nl = 0, ne = 0;
+        std::vector<float> v;
+        bool ok = std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "G4W1", 4) == 0 && std::fread(&nl, 4, 1, f) == 1 &&
+                  std::fread(&ne, 4, 1, f) == 1 && nl == c.n_layers && ne == c.n_expert;
+        if (ok) {
+            v.resize((size_t) nl * ne);
+            ok = std::fread(v.data(), 4, v.size(), f) == v.size();
+        }
+        std::fclose(f);
+        if (!ok) {
+            std::fprintf(stderr, "gemma4: %s is not this model's expert counts: the cache starts empty\n", warm_path.c_str());
+            return;
+        }
+        if (score.empty()) { score.assign(v.size(), 0.0); touched.assign(v.size(), -1); }
+        std::vector<int> keys;
+        for (size_t k = 0; k < v.size(); ++k) {
+            if (!(v[k] > 0.0f) || !std::isfinite(v[k])) continue;
+            score[k] = v[k];
+            keys.push_back((int) k);
+        }
+        std::stable_sort(keys.begin(), keys.end(), [&](int a, int b) { return v[a] > v[b]; });
+        int put = 0;
+        double bytes = 0;
+        for (const int key : keys) {
+            if (free_slots.empty()) break;
+            const int sl = free_for(key, true);
+            if (sl < 0) continue;
+            const Layer& l = L[key / c.n_expert];
+            const int e = key % c.n_expert;
+            uint8_t* dst = slot_ptr(sl);
+            CK(cudaMemcpyAsync(dst, l.host_gu + (size_t) e * l.gu_bytes, l.gu_bytes, cudaMemcpyHostToDevice, cs));
+            CK(cudaMemcpyAsync(dst + l.dn_off, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, cs));
+            slot_pads(dst, l, cs);
+            lru.push_back(key);   // (the least counted the first to go, as lfu would have it)
+            where[key] = {sl, std::prev(lru.end())};
+            slot_key[sl] = key;
+            ++put;
+            bytes += (double) (l.gu_bytes + l.dn_bytes);
+        }
+        CK(cudaStreamSynchronize(cs));
+        std::fprintf(stderr, "gemma4: the expert cache starts with the %d experts the last runs used most (%.2f GiB, %s)\n",
+                     put, bytes / (1u << 30), warm_path.c_str());
+    }
+    void warm_save(bool now) {
+        if (warm_path.empty() || score.empty()) return;
+        const double t = now_s();
+        if (!now && t - warm_saved < 30.0) return;
+        warm_saved = t;
+        const std::string tmp = warm_path + ".tmp";
+        FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) return;
+        const int32_t nl = c.n_layers, ne = c.n_expert;
+        std::vector<float> v(score.size());
+        for (size_t k = 0; k < v.size(); ++k) v[k] = (float) (score[k] / score_inc);
+        bool ok = std::fwrite("G4W1", 1, 4, f) == 4 && std::fwrite(&nl, 4, 1, f) == 1 && std::fwrite(&ne, 4, 1, f) == 1 &&
+                  std::fwrite(v.data(), 4, v.size(), f) == v.size();
+        ok = std::fclose(f) == 0 && ok;
+        if (!ok) { std::remove(tmp.c_str()); return; }
+        std::remove(warm_path.c_str());   // (Windows' rename does not replace)
+        std::rename(tmp.c_str(), warm_path.c_str());
     }
 
     // The on-demand vision encoder (--serve --vision; the server's VLEND / VRECLAIM between requests) runs on this GPU
@@ -4265,6 +4341,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 8; ++i) std::printf(" %s %.2f", names[i], e.prof[i] * 1e3 / n);
             std::printf("; CPU lane %.2f\n", e.bell_cpu_s * 1e3 / n);
         }
+        e.warm_save(true);
         return 0;
     }
 
@@ -4626,7 +4703,9 @@ int main(int argc, char** argv) {
         }
         std::printf("DONE %d %zu %.1f %.1f %s 0 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (t2 - t1) * 1e3, reason);
         std::fflush(stdout);
+        e.warm_save(false);
     }
     std::fflush(stdout);
+    e.warm_save(true);
     std::_Exit(0);   // (the reader thread may still be blocked on stdin)
 }
