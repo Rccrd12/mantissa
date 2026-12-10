@@ -8,7 +8,7 @@
 //      layer after them counted apart;
 //   3. a Qwen3-MoE-shaped model: plain GQA on every layer, q/k norms, 8 of 128 experts and no shared one;
 //   4. a DeepSeek-V3-shaped model: MLA (q and kv ranks), three dense layers first, then sigmoid-gated experts with a
-//      bias and a shared expert;
+//      bias, picked in 4 of 8 groups, and a shared expert;
 //   5. a file with no layer this reader knows is refused, saying so.
 #include "strata/core/model_spec.hpp"
 
@@ -257,7 +257,8 @@ int main() {
                               U("deepseek2.leading_dense_block_count", 3), U("deepseek2.expert_count", 256),
                               U("deepseek2.expert_used_count", 8), U("deepseek2.expert_feed_forward_length", 2048),
                               U("deepseek2.expert_shared_count", 1), U("deepseek2.expert_gating_func", 2),
-                              F("deepseek2.expert_weights_scale", 2.5), U("deepseek2.feed_forward_length", 18432)};
+                              F("deepseek2.expert_weights_scale", 2.5), U("deepseek2.feed_forward_length", 18432),
+                              U("deepseek2.expert_group_count", 8), U("deepseek2.expert_group_used_count", 4)};
         std::vector<T> ts = {{"token_embd.weight", {E, 129280}}, {"output.weight", {E, 129280}}};
         for (int l = 0; l < L; ++l) {
             blk(ts, l, "attn_q_a", {E, 1536});
@@ -295,6 +296,8 @@ int main() {
             check(f.kind == FfnKind::Moe && f.gating == Gating::Sigmoid && f.expert_bias && f.n_shared == 1 &&
                   f.n_ff_shexp == 2048 && f.weights_scale == 2.5f,
                   "then sigmoid-gated experts with a bias, one shared expert, weights scaled 2.5");
+            check(f.n_group == 8 && f.n_group_used == 4 && s.layers[0].ffn.n_group == 0,
+                  "picked in 4 of 8 groups (expert_group_count / _used_count), the dense layers without");
         }
         std::printf("%s", describe(s).c_str());
     }

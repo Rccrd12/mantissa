@@ -69,6 +69,9 @@ struct FfnSpec {
     bool expert_bias = false;      ///< a per-expert bias on the router's scores (DeepSeek V3's exp_probs_b)
     bool gate_up_fused = false;    ///< gate and up in one tensor (ffn_gate_up_exps)
     float weights_scale = 1.0f;    ///< the routed experts' sum scaled (expert_weights_scale)
+    /// group-limited routing (expert_group_count / expert_group_used_count; DeepSeek V3, Ling 2): the experts in
+    /// n_group groups, only those of the n_group_used groups whose two best scores sum highest picked (0: none)
+    int n_group = 0, n_group_used = 0;
 };
 
 struct LayerSpec {

@@ -853,6 +853,7 @@ struct Cfg {
     // block - src/blocks)
     bool gemma = true, silu = false, norm_topk = true, sigmoid = false;
     float w_scale = 1.0f;   // the routed experts' sum scaled (expert_weights_scale)
+    int n_group = 0, n_group_used = 0;   // a sigmoid router's groups (ModelSpec's FfnSpec::n_group)
     float emb_scale = 1.0f;
     std::vector<int> n_head_kv;
     std::vector<bool> swa;
@@ -1022,7 +1023,11 @@ __device__ __forceinline__ uint32_t vload(const uint32_t* p) { return *(const vo
 __device__ __forceinline__ void vstore(uint32_t* p, uint32_t v) { *(volatile uint32_t*) p = v; }
 
 // One block of 256 threads.  For each token: the top K of the router's NE logits (ties: the lower index, as the
-// host's stable order), softmax over them (over all with !norm_topk) times the expert's down scale and wsc.  Then the
+// host's stable order), softmax over them (over all with !norm_topk) times the expert's down scale and wsc.  A sigmoid
+// router (sigmoid: DeepSeek V3, GLM, Flint, Ling) picks by sigmoid(logit) + ebias[e] (ebias: exp_probs_b, or null),
+// only among the n_group_used groups of NE / n_group experts whose two best such scores sum highest (n_group > 1:
+// DeepSeek V3's group-limited routing, as llama.cpp's build_moe_ffn), and weighs a pick by its sigmoid without the
+// bias, over the picks' sum (norm_topk; at least 2^-14, llama.cpp's clamp).  Then the
 // pairs (token t, rank j) = p = t K + j go to the GPU (pgpu[p] = 1) when their expert is in the cache (tab != 0) or is
 // one of the pcie_frac share of the layer's experts off the card - the ones with the most tokens first, at most
 // pcie_max - that the GPU reads in place from mapped host memory over PCIe while the CPU computes the others.  The
@@ -1030,7 +1035,11 @@ __device__ __forceinline__ void vstore(uint32_t* p, uint32_t v) { *(volatile uin
 // (ent_tok = t, ent_dst = p); toff[t] = whether token t has a pair on the CPU.  When any has, the choices (-1 where
 // the GPU's), the weights and the experts' inputs z go out to the host and the bell rings.  log gets the choices
 // (the cache learns from them after the pass).
+__device__ __forceinline__ float route_sig(float x) { return 1.0f / (1.0f + expf(-x)); }
+
 __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl, int T, int NE, int K, int norm_topk,
+                                                   int sigmoid, const float* __restrict__ ebias, int n_group,
+                                                   int n_group_used,
                                                    const float* __restrict__ dscale, float wsc,
                                                    const unsigned long long* __restrict__ tab,
                                                    const uint8_t* hgu, size_t gub, const uint8_t* hdn, size_t dnb,
@@ -1050,16 +1059,43 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
     for (int e = threadIdx.x; e < NE; e += blockDim.x) { cnt[e] = 0; coff[e] = 0; pc[e] = 0; }
     if (threadIdx.x == 0) any_off = 0;
     __syncthreads();
+    const int gsz = sigmoid && n_group > 1 ? NE / n_group : 0;
     for (int t = warp; t < T; t += nw) {
         const float* r = rl + (size_t) t * NE;
         float top0 = 0.0f, sum = 0.0f, mine = 0.0f;
         uint32_t taken = 0;   // (bit i: the lane's expert lane + 32 i, picked)
+        // a sigmoid router's selection score
+        auto key = [&](int e) { return route_sig(r[e]) + (ebias ? ebias[e] : 0.0f); };
+        uint32_t groups = 0xffffffffu;   // (bit g: group g's experts may be picked)
+        if (gsz) {   // the n_group_used groups whose two best scores sum highest (ties: the lower group), lane g's g
+            float gs = -INFINITY;
+            if (lane < n_group) {
+                float b0 = -INFINITY, b1 = -INFINITY;
+                for (int q = 0; q < gsz; ++q) {
+                    const float v = key(lane * gsz + q);
+                    if (v > b0) { b1 = b0; b0 = v; } else if (v > b1) { b1 = v; }
+                }
+                gs = b0 + b1;
+            }
+            groups = 0;
+            for (int u = 0; u < n_group_used; ++u) {
+                float bv = gs;
+                int bl = lane < n_group && !((groups >> lane) & 1u) ? lane : 0x7fffffff;
+                if (bl == 0x7fffffff) bv = -INFINITY;
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                    const int ol = __shfl_xor_sync(0xffffffffu, bl, o);
+                    if (ov > bv || (ov == bv && ol < bl)) { bv = ov; bl = ol; }
+                }
+                if (bl < 32) groups |= 1u << bl;
+            }
+        }
         for (int j = 0; j < K; ++j) {
             float bv = -INFINITY;
             int bi = 0x7fffffff;
             for (int i = 0, e = lane; e < NE; ++i, e += 32) {
                 const bool tk = (taken >> i) & 1u;
-                const float v = r[e];
+                const float v = !sigmoid ? r[e] : gsz && !((groups >> (e / gsz)) & 1u) ? -INFINITY : key(e);
                 if (!tk && (v > bv || (v == bv && e < bi))) { bv = v; bi = e; }
             }
             for (int o = 16; o > 0; o >>= 1) {
@@ -1069,12 +1105,14 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
             }
             if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
             if (j == 0) top0 = bv;
-            const float pr = expf(bv - top0);
+            const float pr = sigmoid ? route_sig(r[bi]) : expf(bv - top0);
             sum += pr;
             if (lane == j) { mine = pr; pid[t * K + j] = bi; }
             if (lane == 0) log[t * K + j] = bi;
         }
-        if (!norm_topk) {
+        if (sigmoid) {
+            sum = norm_topk ? fmaxf(sum, 6.103515625e-5f) : 1.0f;
+        } else if (!norm_topk) {
             float all = 0.0f;
             for (int e = lane; e < NE; e += 32) all += expf(r[e] - top0);
             for (int o = 16; o > 0; o >>= 1) all += __shfl_xor_sync(0xffffffffu, all, o);
@@ -1751,6 +1789,8 @@ struct Engine {
                     c.norm_topk = ls.ffn.norm_topk;
                     c.sigmoid = ls.ffn.gating == strata::core::Gating::Sigmoid;
                     c.w_scale = ls.ffn.weights_scale;
+                    c.n_group = ls.ffn.n_group;
+                    c.n_group_used = ls.ffn.n_group_used;
                 }
             }
             if (i == 0 || c.n_head == 0) c.n_head = at.n_head;
@@ -1767,6 +1807,10 @@ struct Engine {
             }
         }
         if (c.n_used > 64) die("more than 64 experts a token");
+        if (c.n_group > 1 && (!c.sigmoid || c.n_group > 32 || c.n_expert % c.n_group || c.n_expert / c.n_group < 2 ||
+                              c.n_group_used * (c.n_expert / c.n_group) < c.n_used))
+            die("group-limited routing of " + std::to_string(c.n_expert) + " experts in " + std::to_string(c.n_group) +
+                " groups" + (c.sigmoid ? "" : " with a softmax router") + ": not in this engine yet");
         if (c.gemma && (!c.head_full || !c.head_swa)) die("a Gemma 4 with only sliding or only full layers: not in this engine yet");
         embd = T("token_embd.weight");
         c.n_vocab = (int) embd->shape[1];
@@ -3034,7 +3078,7 @@ struct Engine {
     float pcie_frac = 0.0f;
     int pcie_max = 8;
     std::vector<unsigned long long> tab_now, tab_dev;   // the table of this pass; what the device holds
-    float *d_dscale = nullptr, *d_pw = nullptr, *d_eo = nullptr, *m_pw = nullptr, *m_pw_d = nullptr, *h_z_d = nullptr,
+    float *d_dscale = nullptr, *d_ebias = nullptr, *d_pw = nullptr, *d_eo = nullptr, *m_pw = nullptr, *m_pw_d = nullptr, *h_z_d = nullptr,
           *h_moe_d = nullptr;
     int32_t *d_pgpu = nullptr, *d_pid = nullptr, *d_toff = nullptr, *d_gst = nullptr, *d_ng = nullptr, *d_etok = nullptr, *d_edst = nullptr,
             *d_log = nullptr, *h_log = nullptr, *m_pid = nullptr, *m_pid_d = nullptr;
@@ -3084,7 +3128,7 @@ struct Engine {
         if (const char* v = std::getenv("MANTISSA_G4_ADMIT_LAYER")) admit_per_layer = std::max(0, std::atoi(v));
         n_moe_layers = 0;
         for (int li = 0; li < c.n_layers; ++li) n_moe_layers += L[li].dense ? 0 : 1;
-        if (!dev_route || !pool || n_slots == 0 || c.sigmoid || c.n_expert > kRouteMaxE || c.n_used > 32) return;
+        if (!dev_route || !pool || n_slots == 0 || c.n_expert > kRouteMaxE || c.n_used > 32) return;
         const int E = c.n_embd;
         int ffe_max = 0;
         nel.assign(c.n_layers, {});
@@ -3132,6 +3176,15 @@ struct Engine {
                 std::copy(L[li].down_scale.begin(), L[li].down_scale.end(), ds.begin() + (size_t) li * NE);
         CK(cudaMalloc(&d_dscale, ds.size() * 4));
         CK(cudaMemcpy(d_dscale, ds.data(), ds.size() * 4, cudaMemcpyHostToDevice));
+        // a sigmoid router's selection bias (exp_probs_b), every layer's (0 where a layer has none)
+        if (c.sigmoid && std::any_of(L.begin(), L.end(), [](const Layer& l) { return !l.exp_bias.empty(); })) {
+            std::vector<float> eb((size_t) NL * NE, 0.0f);
+            for (int li = 0; li < NL; ++li)
+                if ((int) L[li].exp_bias.size() == NE)
+                    std::copy(L[li].exp_bias.begin(), L[li].exp_bias.end(), eb.begin() + (size_t) li * NE);
+            CK(cudaMalloc(&d_ebias, eb.size() * 4));
+            CK(cudaMemcpy(d_ebias, eb.data(), eb.size() * 4, cudaMemcpyHostToDevice));
+        }
         CK(cudaMalloc(&d_pid, (size_t) dev_cap * 4));
         CK(cudaMalloc(&d_pw, (size_t) dev_cap * 4));
         CK(cudaMalloc(&d_toff, (size_t) cpu_max_t * 4));
@@ -3299,7 +3352,9 @@ struct Engine {
         const Layer& l = L[li];
         const int E = c.n_embd, K = c.n_used, NE = c.n_expert;
         const unsigned long long* tb = d_tab + (size_t) li * NE;
-        k_route_dev<<<1, 256, 0, s>>>(rl, T, NE, K, c.norm_topk ? 1 : 0, d_dscale + (size_t) li * NE, c.w_scale, tb,
+        k_route_dev<<<1, 256, 0, s>>>(rl, T, NE, K, c.norm_topk ? 1 : 0, c.sigmoid ? 1 : 0,
+                                      d_ebias ? d_ebias + (size_t) li * NE : nullptr, c.n_group, c.n_group_used,
+                                      d_dscale + (size_t) li * NE, c.w_scale, tb,
                                       l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, l.dn_off, pcie_frac, pcie_max, z, E,
                                       li, d_pid, d_pw, d_pgpu, d_toff, d_gptr, d_gdptr, d_gst, d_ng, d_etok, d_edst,
                                       m_pid_d, m_pw_d, h_z_d, bell_d, d_seq, d_log + (size_t) li * dev_cap);
@@ -3362,11 +3417,9 @@ struct Engine {
         }
         // A decode pass runs as a CUDA graph, captured once for its number of tokens and logits: its ~1,000 launches
         // become one, and its position is read on the device (d_pos).  MANTISSA_G4_GRAPH=0: launched one by one.
-        // (not with the blocks' attention, the models other than Gemma 4: gqa_forward / mla_forward take the position
-        // from the host, so a captured graph would write the KV cache at the capture's position every pass)
+        // (the blocks' attention, the models other than Gemma 4, reads it there too: gqa_forward / mla_forward's d_pos)
         const bool graph = dev_pass && use_graph && span_lo < 0 && row_over.empty() && !profile && dump_dir.empty() &&
-                           !check_on() && !attn_blocks &&
-                           std::none_of(L.begin(), L.end(), [](const Layer& l) { return l.mla; });
+                           !check_on();
         const int rows = all_logits ? T : 1;
         const bool lite_now = lite > 0 && lite_ok && want_logits && dump_dir.empty() && rows <= logit_rows && d_amax;
         std::vector<std::vector<std::pair<int, float>>> users(c.n_expert);   // an expert's tokens and their weights
@@ -3394,7 +3447,8 @@ struct Engine {
             // attention
             if (l.mla) {
                 strata::blocks::MlaCache& mc = l.mc;
-                if (!strata::blocks::mla_forward(spec.layers[li].attn, E, c.eps, l.mw, mc, h, o, T, pos0, blk_scratch, s))
+                if (!strata::blocks::mla_forward(spec.layers[li].attn, E, c.eps, l.mw, mc, h, o, T, pos0, blk_scratch, s,
+                                                 gmode ? d_pos : nullptr))
                     die("layer " + std::to_string(li) + ": the MLA block refused it");
             } else if (attn_blocks && span_lo < 0) {   // (an image's pass: the engine's own kernels, which take its span)
                 namespace sb = strata::blocks;
@@ -3405,7 +3459,8 @@ struct Engine {
                 bw.attn_norm = l.attn_norm; bw.q_norm = l.q_norm; bw.k_norm = l.k_norm;
                 bw.rope_freqs = l.swa ? nullptr : rope_freqs;
                 sb::GqaCache bc{l.Kc, l.Vc, l.slots};
-                if (!sb::gqa_forward(spec.layers[li].attn, E, c.eps, 0.0f, bw, bc, h, o, T, pos0, blk_scratch, s))
+                if (!sb::gqa_forward(spec.layers[li].attn, E, c.eps, 0.0f, bw, bc, h, o, T, pos0, blk_scratch, s,
+                                     gmode ? d_pos : nullptr))
                     die("layer " + std::to_string(li) + ": the GQA block refused it");
             } else {
                 rms(h, l.attn_norm, x, E, T);
@@ -3538,8 +3593,18 @@ struct Engine {
                 CK(cudaMemcpyAsync(h_rl + c.n_expert, rl + c.n_expert, (size_t) c.n_expert * 4, cudaMemcpyDeviceToHost, s));
             }
             if (c.gemma && !fuse_norms) rms(a, l.pre_ffw2, z, E, T);
+            // the shared experts (a plain MoE's), on the experts' input: in a dev pass while the CPU computes its experts
+            auto shared_experts = [&] {
+                mv(l.shg, z, g1, T);
+                mv(l.shu, z, u1, T);
+                k_silu_mul<<<nblk(T * l.shg.n_out), TB, 0, s>>>(g1, u1, m1, T * l.shg.n_out);
+                mv(l.shd, m1, mlp, T);
+            };
+            const bool shared_early = !c.gemma && dev_pass && l.shg.p;
             if (dev_pass) {
-                dev_experts(li, T, moe, mlp_late ? std::function<void()>(dense_mlp) : std::function<void()>());
+                dev_experts(li, T, moe, mlp_late       ? std::function<void()>(dense_mlp)
+                                        : shared_early ? std::function<void()>(shared_experts)
+                                                       : std::function<void()>());
             } else {
                 const bool lane = pool && lane_on && n_slots > 0 && T <= cpu_max_t;
                 CK(cudaMemcpyAsync(h_rl, rl, (size_t) T * c.n_expert * 4, cudaMemcpyDeviceToHost, s));
@@ -3557,12 +3622,33 @@ struct Engine {
                             sg[e] = 1.0 / (1.0 + std::exp(-(double) r[e]));
                             key[e] = sg[e] + (l.exp_bias.empty() ? 0.0 : (double) l.exp_bias[e]);
                         }
+                        if (c.n_group > 1) {   // only the n_group_used groups whose two best keys sum highest
+                            const int gsz = c.n_expert / c.n_group;
+                            std::vector<double> gs(c.n_group);
+                            std::vector<int> gi(c.n_group);
+                            for (int gq = 0; gq < c.n_group; ++gq) {
+                                double b0 = -INFINITY, b1 = -INFINITY;
+                                for (int q = 0; q < gsz; ++q) {
+                                    const double v = key[(size_t) gq * gsz + q];
+                                    if (v > b0) { b1 = b0; b0 = v; } else if (v > b1) { b1 = v; }
+                                }
+                                gs[gq] = b0 + b1;
+                                gi[gq] = gq;
+                            }
+                            std::partial_sort(gi.begin(), gi.begin() + c.n_group_used, gi.end(), [&](int i, int j) {
+                                return gs[i] > gs[j] || (gs[i] == gs[j] && i < j);
+                            });
+                            std::vector<char> keep(c.n_group, 0);
+                            for (int u = 0; u < c.n_group_used; ++u) keep[gi[u]] = 1;
+                            for (int e = 0; e < c.n_expert; ++e)
+                                if (!keep[e / gsz]) key[e] = -INFINITY;
+                        }
                         // (the top n_used as a stable sort would order them: ties by index)
                         std::partial_sort(idx.begin(), idx.begin() + c.n_used, idx.end(),
                                           [&](int i, int j) { return key[i] > key[j] || (key[i] == key[j] && i < j); });
                         double sum = 0;
                         for (int j = 0; j < c.n_used; ++j) sum += sg[idx[j]];
-                        if (!c.norm_topk || sum <= 0) sum = 1.0;
+                        sum = c.norm_topk ? std::max(sum, 6.103515625e-5) : 1.0;   // (llama.cpp's clamp)
                         for (int j = 0; j < c.n_used; ++j)
                             users[idx[j]].push_back({t, (float) (sg[idx[j]] / sum * c.w_scale)});
                         if (trace)
@@ -3710,10 +3796,7 @@ struct Engine {
                 k_add_rms<<<T, TB, 0, s>>>(a, f, l.post_ffw, h, E, c.eps, l.out_scale);
             } else {
                 if (l.shg.p) {   // the shared experts, on the experts' input
-                    mv(l.shg, z, g1, T);
-                    mv(l.shu, z, u1, T);
-                    k_silu_mul<<<nblk(T * l.shg.n_out), TB, 0, s>>>(g1, u1, m1, T * l.shg.n_out);
-                    mv(l.shd, m1, mlp, T);
+                    if (!shared_early) shared_experts();
                     k_add<<<nblk(T * E), TB, 0, s>>>(moe, mlp, moe, T * E);
                 }
                 k_add<<<nblk(T * E), TB, 0, s>>>(a, moe, h, T * E);

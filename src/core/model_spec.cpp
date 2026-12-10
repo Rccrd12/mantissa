@@ -165,6 +165,7 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
     const int gating = (int) m.num("expert_gating_func");
     const bool norm_topk = m.has("expert_weights_norm") ? m.num("expert_weights_norm") != 0 : true;
     const float w_scale = (float) m.num("expert_weights_scale", 1.0);
+    const int n_group = (int) m.num("expert_group_count"), n_group_used = (int) m.num("expert_group_used_count");
     const int q_lora = (int) m.num("attention.q_lora_rank"), kv_lora = (int) m.num("attention.kv_lora_rank");
     const bool global_rope_freqs = first.find("rope_freqs.weight") != nullptr;
     const bool gemma = starts(out.arch, "gemma");
@@ -249,6 +250,10 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
             f.expert_bias = has(t, "exp_probs_b");
             f.norm_topk = norm_topk;
             f.weights_scale = w_scale;
+            if (n_group > 1 && n_group_used > 0 && n_group_used < n_group) {
+                f.n_group = n_group;
+                f.n_group_used = n_group_used;
+            }
         } else if (dense) {
             f.kind = FfnKind::Dense;
             f.n_ff = dim(t, "ffn_up", 1) ? dim(t, "ffn_up", 1) : (int) m.num("feed_forward_length", 0, l);
@@ -292,6 +297,7 @@ std::string describe(const ModelSpec& s) {
             if (f.n_shared) k << " + " << f.n_shared << " shared " << f.n_ff_shexp;
             if (f.n_ff) k << " + dense " << f.n_ff;
             k << (f.gating == Gating::Sigmoid ? ", sigmoid" : ", softmax") << (f.expert_bias ? " + bias" : "");
+            if (f.n_group) k << ", " << f.n_group_used << " of " << f.n_group << " groups";
         } else if (f.kind == FfnKind::Dense) {
             k << " " << f.n_ff;
         }
