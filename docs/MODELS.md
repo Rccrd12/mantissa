@@ -205,7 +205,7 @@ which engine runs it:
 
 The files are downloaded pinned to the repository's commit and checked by sha256 (a file on this PC is used where it
 is); the tokenizer and the chat template are written from the GGUF (byte-level BPE with the pre-tokenizers of Qwen,
-Qwen2, GLM-4/5, DeepSeek-V3, o200k and Gemma's SentencePiece); the sampling is the one the GGUF names, else
+Qwen2, GLM-4/5, DeepSeek-V3, Flint, o200k and Gemma's SentencePiece); the sampling is the one the GGUF names, else
 temperature 0.7, top-p 0.95. Such a model runs text only and without a drafter, and is not measured by Mantissa: the
 setup, the card and the Models page say so. Its engine settings are the MoE engine's
 ([SETTINGS.md](SETTINGS.md)); the PC tuning does not cover it yet.

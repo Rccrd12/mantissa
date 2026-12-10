@@ -131,9 +131,30 @@ class Verdict(unittest.TestCase):
         self.assertEqual((v["family"], v["name"], v["engine"]), ("qwen", "Qwen4-35B-A3B", "Qwen4 engine"))
 
     def test_every_pre_the_route_takes_is_one_the_tokenizer_reads(self):
-        for pre in ("qwen2", "glm4", "deepseek-v3", "qwen35"):
+        for pre in ("qwen2", "glm4", "deepseek-v3", "flint", "qwen35"):
             self.assertIsNone(MA.tokenizer_problem({"tokenizer": {"model": "gpt2", "pre": pre}}))
             self.assertIn(pre, ST.KNOWN_PRE)
+
+
+class PreTokenizers(unittest.TestCase):
+    """The byte-level pre-tokenizers added for other models, as llama.cpp's src/llama-vocab.cpp writes them: the splits
+    below were checked against Hugging Face tokenizers' Sequence of Splits (isolated) over the same regexes."""
+
+    def split(self, pre, text):
+        b2u = ST.bytes_to_unicode()
+        return ST.Tokenizer([b2u[i] for i in range(256)], [], [1] * 256, pre=pre)._split(text)
+
+    def test_flint_cuts_words_at_case_changes_and_numbers_in_threes(self):
+        self.assertEqual(self.split("flint", "camelCaseWords and HTTPServer"),
+                         ["camel", "Case", "Words", " and", " HTTPServer"])
+        self.assertEqual(self.split("flint", "Hello, World! It's 12345 apples."),
+                         ["Hello", ",", " World", "!", " It's", " ", "123", "45", " apples", "."])
+        self.assertEqual(self.split("flint", "你好世界 カタカナ"), ["你好世界", " ", "カタカナ"])
+        self.assertEqual(len(ST.pre_patterns("flint")), 3)
+
+    def test_glm4_and_deepseek3(self):
+        self.assertEqual(self.split("glm4", "abc 12345"), ["abc", " ", "123", "45"])
+        self.assertEqual(self.split("deepseek-v3", "x=12345;你好"), ["x", "=", "123", "45", ";", "你好"])
 
 
 class FakeHF:

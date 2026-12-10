@@ -124,9 +124,26 @@ DEEPSEEK3_PATTERNS = (
     r"|\s+(?!\S)"
     r"|\s+",
 )
+# flint (Flint 1.1) - LLAMA_VOCAB_PRE_TYPE_FLINT: like deepseek-v3, three regexes in turn (numbers of 3, CJK runs, then
+#   words split at case changes, punctuation runs, newlines and spaces); no ignore_merges, clean_spaces off (the decode
+#   is the bytes as they are, which is what decode() does).  <|user|> and <|observation|> end its turns: the server's
+#   stop_ids hold them already
+FLINT_PATTERNS = (
+    r"\p{N}{1,3}",
+    "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?"
+    r"| ?[\p{P}\p{S}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+",
+)
 QWEN2 = ("qwen2", "deepseek-r1-qwen")
 GLM4 = ("glm4", "glm5")
 DEEPSEEK3 = ("deepseek-v3",)
+FLINT = ("flint",)
 
 # Inkling 2's pre-tokenizer under the names its GGUFs carry: "gpt-4o" (the conversion as unsloth's UD-Q4_K_XL was
 # made), "inkling" (as their UD-Q3_K_XL was, later) and "inkling2" (llama.cpp master's: Inkling-2-Mini's files) - the
@@ -143,7 +160,7 @@ SPACE = "\u2581"
 SPM = ("gemma4",)
 
 
-KNOWN_PRE = ("qwen35", "qwen4") + O200K + SPM + QWEN2 + GLM4 + DEEPSEEK3
+KNOWN_PRE = ("qwen35", "qwen4") + O200K + SPM + QWEN2 + GLM4 + DEEPSEEK3 + FLINT
 
 
 def pre_patterns(pre: str) -> tuple:
@@ -158,6 +175,8 @@ def pre_patterns(pre: str) -> tuple:
         return (GLM4_PATTERN,)
     if pre in DEEPSEEK3:
         return DEEPSEEK3_PATTERNS
+    if pre in FLINT:
+        return FLINT_PATTERNS
     return (QWEN35_PATTERN,)
 
 
@@ -559,6 +578,8 @@ def extract(gguf_path, out_dir, chat_template=None) -> dict:
                                if tk.pre in GLM4 else
                                ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM, its regexes in "
                                "turn)" if tk.pre in DEEPSEEK3 else
+                               ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_FLINT, its regexes in turn)"
+                               if tk.pre in FLINT else
                                ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GEMMA4)" if tk.spm else
                                ".ref/llama.cpp src/llama-vocab.cpp (qwen4: LLAMA_VOCAB_PRE_TYPE_QWEN35 with "
                                "ignore_merges)" if tk.pre == "qwen4" else
