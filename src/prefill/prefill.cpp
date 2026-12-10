@@ -1370,6 +1370,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             stats_.ms_ple += ms_since(tp);
             return true;
         };
+        // MANTISSA_PLE_BESIDE=0: the rows land before layer 0, as before (the A/B)
+        static const bool ple_beside = [] { const char* v = std::getenv("MANTISSA_PLE_BESIDE"); return v == nullptr || v[0] != '0'; }();
+        if (!ple_beside && !ple_land()) return false;
         for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
         // ---- the QSA step records of every position in the chunk
         for (int64_t t = 0; t < T; ++t) strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
