@@ -173,8 +173,8 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
     const bool rope_norm = out.arch == "llama" || out.arch == "deepseek2" || out.arch == "deepseek" ||
                            out.arch == "mistral3" || out.arch == "granitemoe" || out.arch == "glm4moe_norm";
 
-    out.layers.resize((size_t) out.n_layer);
-    for (int l = 0; l < out.n_layer; ++l) {
+    out.layers.resize((size_t) n_block);
+    for (int l = 0; l < n_block; ++l) {
         const Tensors& t = per[(size_t) l];
         LayerSpec& L = out.layers[(size_t) l];
         AttnSpec& at = L.attn;
@@ -264,6 +264,8 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
         L.post_ffn_norm = has(t, "post_ffw_norm") || has(t, "post_ffw_norm_1");
         L.out_scale = has(t, "layer_output_scale");
     }
+    out.nextn_layers.assign(out.layers.begin() + out.n_layer, out.layers.end());
+    out.layers.resize((size_t) out.n_layer);
     if (out.count(AttnKind::None) == out.n_layer) { err = out.arch + ": no layer has attention tensors"; return false; }
     return true;
 }

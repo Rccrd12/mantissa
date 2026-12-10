@@ -203,6 +203,9 @@ int main() {
         check(ok, "Qwen4-35B-A3B is read" + (ok ? std::string() : ": " + err));
         if (ok) {
             check(s.n_layer == 40 && s.n_nextn == 1, "40 layers and the MTP layer apart");
+            check(s.nextn_layers.size() == 1 && s.nextn_layers[0].attn.kind == AttnKind::Full &&
+                      s.nextn_layers[0].ffn.kind == FfnKind::Moe && s.nextn_layers[0].ffn.n_expert == 256,
+                  "the MTP layer read as a layer: full attention (no indexer), 256 experts");
             check(s.count(AttnKind::GatedDeltaNet) == 30 && s.count(AttnKind::Qsa) == 10 && s.layers[3].attn.kind == AttnKind::Qsa,
                   "30 Gated DeltaNet layers, 10 QSA (layer 3 the first)");
             check(s.layers[3].attn.n_head == 16 && s.layers[3].attn.n_head_kv == 2 && s.layers[3].attn.head_k == 256 &&

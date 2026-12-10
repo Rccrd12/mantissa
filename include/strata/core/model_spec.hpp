@@ -91,6 +91,9 @@ struct ModelSpec {
     bool embed_scaled = false;     ///< the token embedding times sqrt(n_embd) (Gemma)
     bool tied_head = false;        ///< no output.weight: the head is the token embedding
     std::vector<LayerSpec> layers;
+    /// the MTP / NextN layers after the model's own, read as any layer is (the block's attention and feed-forward; its
+    /// own nextn.* tensors - eh_proj, enorm, hnorm, shared_head_* - are the engine's to find)
+    std::vector<LayerSpec> nextn_layers;
 
     int count(AttnKind k) const;
     int count(FfnKind k) const;
