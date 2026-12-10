@@ -71,13 +71,17 @@ namespace k = strata::kernels;
         cudaError_t e_ = (x);                                                                              \
         if (e_ != cudaSuccess) {                                                                           \
             std::fprintf(stderr, "gemma4: CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); \
-            std::exit(2);                                                                                  \
+            std::fflush(nullptr);                                                                          \
+            std::_Exit(2);                                                                                 \
         }                                                                                                  \
     } while (0)
 
+// (std::_Exit, not std::exit: on Windows exit's teardown - the CUDA runtime's, the stdin reader thread - could hang the
+// process after an error, and the server then waited for an engine that would never end)
 static void die(const std::string& m) {
     std::fprintf(stderr, "gemma4: %s\n", m.c_str());
-    std::exit(1);
+    std::fflush(nullptr);
+    std::_Exit(1);
 }
 
 static double now_s() {
@@ -4475,7 +4479,8 @@ int main(int argc, char** argv) {
     // tokens that followed the longest earlier occurrence of the context's end - --suffix N: matches of N tokens or
     // more (0: off), --suffix-k K: at most K guesses a round (K + 1 tokens: a pass the CPU lane still takes).  On by
     // default without --mtp; with it, the MTP guesses.
-    int suffix_min = 3, suffix_k = 3;
+    // --suffix: on with --serve (3) unless 0; a --tokens run drafts only when asked, so its tokens are one pass each
+    int suffix_min = -1, suffix_k = 3;
     float mtp_min_p = 0.6f;
     bool mtp_next_post = true, mtp_h_post = true;
     bool serve = false, profile = false, vision = false;
@@ -4537,6 +4542,7 @@ int main(int argc, char** argv) {
     e.pchunk = prompt_chunk;
     e.cpu_threads = cpu_threads;
     // (a verify pass of the drafter's k guesses: k + 1 tokens, on the CPU lane as a token's pass is)
+    if (suffix_min < 0) suffix_min = serve ? 3 : 0;
     if (!mtp.empty()) suffix_min = 0;
     if (suffix_min == 0) suffix_k = 0;
     e.cpu_max_t = std::max(cpu_max_t, (mtp.empty() ? 0 : mtp_k) + 1);
