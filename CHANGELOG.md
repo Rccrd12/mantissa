@@ -19,18 +19,14 @@ template written from the GGUF (new pre-tokenizers: Qwen2, GLM-4/5, DeepSeek-V3)
 measured by Mantissa. A dense model is refused. `ollama pull hf.co/ORG/NAME:QUANT` against Mantissa does the same.
 [MODELS.md](docs/MODELS.md#another-model).
 
-## 2.0.1 (2026-12-10)
+**Qwen4-35B-A3B on cards from 16 GB: prompts read 15-20% faster.** The setup now gives every card `--prefill auto`,
+the largest prompt chunk the expert cache can lend, as it already did up to 12 GB; from 16 GB it wrote chunks of 2048.
+Measured on a cloud RTX PRO 6000 acting as 16, 24 and 96 GB cards (UD-IQ4_XS, DFlash 2, before 2.0.1's fused prompt
+kernels), the 2.1K and 5.3K-token prompts: 16 GB 5,639 / 6,787 tok/s against 4,760 / 5,746, 24 GB 5,623 / 6,845
+against 4,890 / 5,852, 96 GB 6,148 / 8,121 against 5,384 / 6,755; decode the same. A config set up before keeps its
+chunk until the setup runs again, or until Prompt chunk is set to Auto in the Models page's engine settings.
 
-**Gemma 4 26B-A4B, a third model beside Qwen4-35B-A3B and Inkling 2 Mini.** Its engine is `mantissa-gemma4`, which
-builds each layer from the model's blocks (the ModelSpec), and Mantissa for Windows ships it. The setup offers it as a
-third choice, in the terminal and on the window's card (`--model gemma-4-26b-a4b`), from the RTX 20 on: unsloth's
-`gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf`, found on the PC or downloaded after asking, used in place, its tokenizer written
-from it; contexts from 8K to 256K, 32K recommended. The server speaks its chat format: thinking on or off, tool calls
-streamed as they are written, the thinking budget. Pictures with `--gemma4-vision`: while one is encoded, the engine
-lends the encoder part of its expert cache's VRAM and takes it back after. Its experts in Q5_K, Q6_K, IQ4_NL, IQ4_XS
-and Q3_K are computed on the CPU by integer kernels instead of being turned into floats first (UD-Q5_K_XL and UD-Q6_K
-were its slowest quants). The Models page lists it with its own settings (`--cache-gb`, `--chunk`, `--cpu-threads`)
-and Google's sampling. Not measured yet on the 8 GB laptop.
+## 2.0.1 (2026-12-10)
 
 **Qwen4-35B-A3B from anyone's files.** Besides unsloth's and ISTA-DASLab's quants, the setup now takes a fine-tune's
 or anyone's own GGUF of Qwen4-35B-A3B: `--qwen-repo ORG/NAME` (any Hugging Face repository, `--qwen-quant` one of its
@@ -49,13 +45,11 @@ tried twice (it died part way once on a vast.ai runner), and a model file withou
 stops the setup saying so. Measured on Heretic IQ4_XS: the drafters guess as many tokens as on unsloth's UD-IQ4_XS
 ([MODELS.md](docs/MODELS.md#files-of-anyone-elses)).
 
-**Inkling 2 Mini and Gemma 4 from anyone's files too.** The same for the other two models: `--inkling-repo` /
-`--gemma4-repo ORG/NAME` (with `--inkling-quant` / `--gemma4-quant`), `--inkling-gguf` / `--gemma4-gguf FILE`, and "A
-file of anyone else's" in the terminal's menu. The header is checked first (the architecture, the experts' and the
-other weights' types; Gemma 4's E2B and E4B, which its engine does not run, are refused before the download now), the
-file kept in a folder of its own with its own tokenizer, and the config remembers where it came from: a setup again
-checks it again, and the setup window offers it again. Not measured by Mantissa, and said so.
-[MODELS.md](docs/MODELS.md#anyone-elses-inkling-2-mini-and-gemma-4-files).
+**Inkling 2 Mini from anyone's files too.** The same for Inkling 2 Mini: `--inkling-repo ORG/NAME` (with
+`--inkling-quant`), `--inkling-gguf FILE`, and "A file of anyone else's" in the terminal's menu. The header is checked
+first (the architecture, the experts' and the other weights' types), the file kept in a folder of its own with its own
+tokenizer, and the config remembers where it came from: a setup again checks it again, and the setup window offers it
+again. Not measured by Mantissa, and said so.
 
 **Qwen's updated MTP layer for Qwen4-35B-A3B, and it drafts by default.** On 2026-12-07 Qwen updated only the weights
 of the model's MTP (multi-token prediction) layer: on unsloth's bench (B200, UD-Q4_K_XL, 3 drafts) the second and third
@@ -64,7 +58,7 @@ drafted tokens hold 68% and 54% of the time instead of 49% and 16%. The setup no
 from it, for every quant: ISTA-DASLab's GSQ-RCO IQ3_XXS too, whose file still has the layer of before. The model files
 are not downloaded again. A pack set up with 2.0.0 is built again once, with its drafter, at the first setup after
 the update (a few minutes, nothing downloaded): the pack records a fingerprint of the tools that wrote it, and the
-tokenizer's (`tools/strata_tokenizer.py`) changed for Gemma 4.
+tokenizer's (`tools/strata_tokenizer.py`) changed.
 `--mtp-from-model` keeps the layer in the model's own file.
 
 The new MTP drafter proposes 2 tokens a round instead of 1 (`--spec 3`) and drafts by default, in place of DFlash 2.
@@ -213,11 +207,6 @@ nothing added. The left sides of `aligned` rows are now set right, so their `=` 
 
 **Tuning for this PC: every model, and an optional last step of the setup.** `tools/calibrate.py` measured Qwen4's
 settings only. Now:
-- **Gemma 4:** the CPU lane, on or off, is measured on this PC with this quant. On the RTX 5070 Laptop it is a gain on
-  UD-Q6_K (10.4 → 14.6 tok/s) and a loss on UD-Q2_K_XL (85 → 50). The MTP drafter's floor (`--mtp-min-p` 0.4 / 0.6 /
-  0.8) is measured too, and so are the lane's threads while the lane stays on. `mantissa-gemma4` takes `cpu_lane=0` and
-  `mtp_min_p=` for one request (`strata_tune`), so these are measured without a restart; its INFO line says what it
-  takes (`mtp=`, `mtp_min_p=`, `tune=`).
 - **Inkling:** its CPU threads (`--threads`); `mantissa-ik2`'s INFO line now says how many it runs (`threads=`).
 - **On another card:** `.github/gpu-job.sh`'s part `pctune` sets the card up as an 8 GB one: the setup is told
   so (`MANTISSA_TEST_VRAM_GB`), and a ballast holds the rest of the card. A 16 GB RTX 4060 Ti stands in for an 8 GB

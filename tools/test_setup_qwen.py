@@ -847,8 +847,8 @@ class Qwen4(unittest.TestCase):
 
 class Tiers(unittest.TestCase):
     """The settings by the card's VRAM (qwen4_tier): 6 GB a 32K context, 900 MiB of reserve and the prompt chunk
-    the cache can lend; 8-12 GB 64K, also with that chunk (measured on the 8 GB laptop); 16 GB and more 128K in chunks
-    of 2048; under 5.5 GiB the setup stops."""
+    the cache can lend; 8-12 GB 64K, also with that chunk (measured on the 8 GB laptop); 16 GB and more 128K, with that
+    chunk too (measured on 16-96 GB cloud cards); under 5.5 GiB the setup stops."""
 
     def test_rows(self):
         row = lambda v: (lambda t: (t["context"], t["reserve_mib"], t["prefill"], t["small"]))(mantissa.qwen4_tier(v))  # noqa: E731
@@ -856,8 +856,8 @@ class Tiers(unittest.TestCase):
         self.assertEqual(row(6.0), (32768, 900, "auto", False))
         self.assertEqual(row(8151 / 1024), (65536, 700, "auto", False))
         self.assertEqual(row(12.0), (65536, 700, "auto", False))
-        self.assertEqual(row(16.0), (131072, 1200, "2048", False))
-        self.assertEqual(row(24.0), (131072, 1200, "2048", False))
+        self.assertEqual(row(16.0), (131072, 1200, "auto", False))
+        self.assertEqual(row(24.0), (131072, 1200, "auto", False))
         self.assertEqual(row(0.0), (65536, 700, "auto", False))       # (not known: the measured row)
 
     def test_vram(self):

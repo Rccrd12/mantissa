@@ -407,7 +407,7 @@ class AddModel(Pull):
          "source": "someone/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M", "size_gb": 3.0, "files": 1,
          "problems": [], "warnings": ["Not measured by Mantissa: it may run slower or answer worse than the listed files."]}
 
-    def look(self, v=None):
+    def look(self, v=None, engine=True):
         import model_add
         got = []
 
@@ -417,6 +417,10 @@ class AddModel(Pull):
         p = mock.patch.object(model_add, "look", look)
         p.start()
         self.addCleanup(p.stop)
+        if engine:
+            e = mock.patch.object(model_pull, "engine_missing", lambda family, ccs=None: None)   # (its engine here)
+            e.start()
+            self.addCleanup(e.stop)
         return got
 
     def test_inspect_then_add(self):
@@ -444,6 +448,20 @@ class AddModel(Pull):
         self.assertIsNone(self.svc.pull_slot().current)
         s, b = self.req("POST", "/api/models/inspect", {"source": ""})
         self.assertEqual(s, 400)
+
+    def test_without_its_engine_it_is_refused(self):
+        self.look(engine=False)
+        with mock.patch.object(model_pull, "GEMMA4_EXE", Path(tempfile.gettempdir()) / "none.exe"):
+            s, b = self.req("POST", "/api/models/inspect", {"source": self.V["source"]})
+            self.assertEqual((s, b["ok"], b["problems"]), (200, False, ["this Mantissa doesn't include its engine yet"]))
+            s, b = self.req("POST", "/api/models/add", {"source": self.V["source"]})
+            self.assertEqual(s, 400)
+        self.assertIsNone(self.svc.pull_slot().current)
+        with mock.patch.object(model_pull, "GEMMA4_EXE", Path(__file__)):
+            self.assertEqual(model_pull.engine_missing("moe", [61]), "this PC's GPU can't run its engine")
+            self.assertIsNone(model_pull.engine_missing("moe", [89]))
+            self.assertIsNone(model_pull.engine_missing("moe", []))      # (no GPU readable: the setup's check says)
+        self.assertIsNone(model_pull.engine_missing("qwen", [61]))
 
     def test_only_from_the_apps_own_page(self):
         self.look()

@@ -118,6 +118,19 @@ def gemma4_offered(ccs: list) -> bool:
     return GEMMA4_EXE.is_file() and bool(ccs) and max(ccs) >= GEMMA4_MIN_CC
 
 
+def engine_missing(family: str, ccs: list | None = None) -> str | None:
+    """Why another model of this family (tools/model_add.py's verdict) can't be set up here, or None when it can: the
+    engine isn't in this Mantissa (a release without it), or this PC's GPU can't run it."""
+    exe, low = {"ik2": (IK2_EXE, INKLING_MIN_CC), "gemma4": (GEMMA4_EXE, GEMMA4_MIN_CC),
+                "moe": (GEMMA4_EXE, GEMMA4_MIN_CC)}.get(family, (None, 0))
+    if exe is None:
+        return None
+    if not exe.is_file():
+        return "this Mantissa doesn't include its engine yet"
+    ccs = _nvidia_ccs() if ccs is None else ccs
+    return None if not ccs or max(ccs) >= low else "this PC's GPU can't run its engine"
+
+
 def inkling_offered(ccs: list) -> bool:
     """Whether the setup can set Inkling 2 Mini up here: its engine is there and a GPU it runs on (mantissa.py's
     inkling_gpu: sm_80 on; no GPU readable: not offered, its setup would stop at the PC check)."""

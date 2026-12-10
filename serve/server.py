@@ -3623,6 +3623,9 @@ class Service:
         except OSError as e:
             raise ValueError(f"Hugging Face could not be read: {e}") from None
         if out.get("kind") == "file":
+            why = model_pull.engine_missing(out.get("family")) if out.get("ok") else None
+            if why:                                      # (a release without its engine, a GPU it doesn't run on)
+                out = dict(out, ok=False, problems=[why])
             self.looked[out["source"]] = out
             while len(self.looked) > 32:
                 self.looked.pop(next(iter(self.looked)))
