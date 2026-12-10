@@ -2148,8 +2148,10 @@ struct Engine {
     uint32_t* d_seq = nullptr;
     unsigned long long *d_tab = nullptr, *h_tab = nullptr, *d_gptr = nullptr, *d_gdptr = nullptr;
     // the share of a layer's experts off the card that the GPU reads in place over PCIe while the CPU computes the
-    // rest (MANTISSA_G4_PCIE_SHARE, 0: the CPU all of them; MANTISSA_G4_PCIE_MAX, at most that many a layer)
-    float pcie_frac = 0.3f;
+    // rest (MANTISSA_G4_PCIE_SHARE; MANTISSA_G4_PCIE_MAX, at most that many a layer).  Off by default: on the RTX 5070
+    // Laptop a kernel's reads of mapped memory ran at ~8 GB/s, a third of a copy's, so 0.3 took decode from 30 to 19.5
+    // tok/s - the CPU computes an expert faster than the GPU reads it that way.
+    float pcie_frac = 0.0f;
     int pcie_max = 8;
     std::vector<unsigned long long> tab_now, tab_dev;   // the table of this pass; what the device holds
     float *d_dscale = nullptr, *d_pw = nullptr, *d_eo = nullptr, *m_pw = nullptr, *m_pw_d = nullptr, *h_z_d = nullptr,
