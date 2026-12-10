@@ -1847,8 +1847,9 @@ struct Engine {
         // the expert cache: what VRAM is left, less a margin
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
-        size_t want = cache_gb < 0 ? (free_b > (size_t) 700 << 20 ? free_b - ((size_t) 700 << 20) : 0)
-                                   : (size_t) (cache_gb * (1u << 30));
+        size_t margin = (size_t) 700 << 20;   // (MANTISSA_G4_VRAM_MARGIN_MB: what the cache leaves free by default)
+        if (const char* v = std::getenv("MANTISSA_G4_VRAM_MARGIN_MB")) margin = (size_t) std::max(0, std::atoi(v)) << 20;
+        size_t want = cache_gb < 0 ? (free_b > margin ? free_b - margin : 0) : (size_t) (cache_gb * (1u << 30));
         want = std::min(want, free_b > ((size_t) 300 << 20) ? free_b - ((size_t) 300 << 20) : 0);
         plan_slots(want);
         bool all_pinned = true;
