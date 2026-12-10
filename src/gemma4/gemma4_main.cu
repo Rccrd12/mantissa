@@ -3938,6 +3938,48 @@ static std::vector<int> parse_ids(const std::string& s0) {
     return v;
 }
 
+// How many guesses the next MTP round drafts (0: a plain pass of one token), from what each count has cost: a round's
+// time (drafting and the target's pass) and the tokens it committed, averaged per count; the count with the most
+// tokens a second is taken, and each other count is tried again once it has gone kStale rounds unmeasured (what a
+// round costs moves with the text: the experts a pass of several tokens reads).  As the Qwen4 engine's cost-aware
+// window, simpler.  The guesses never change the answer, only its speed.  MANTISSA_G4_MTP_ADAPT=0: always kmax.
+struct DraftPolicy {
+    static constexpr int kStale = 48, kFirst = 3;
+    int kmax = 2;
+    bool on = true;
+    double ms[17] = {}, tok[17] = {};
+    int n[17] = {};
+    long last[17] = {};
+    long round = 0;
+    int pick() {
+        ++round;
+        if (!on) return kmax;
+        for (int k = kmax; k >= 0; --k)
+            if (n[k] < kFirst) return k;
+        int best = kmax;
+        for (int k = 0; k <= kmax; ++k)
+            if (tok[k] / ms[k] > tok[best] / ms[best]) best = k;
+        for (int k = 0; k <= kmax; ++k)
+            if (k != best && round - last[k] > kStale) return k;
+        return best;
+    }
+    void add(int k, double round_ms, int tokens) {
+        if (k < 0 || k > kmax || round_ms <= 0) return;
+        const double a = n[k] < kFirst ? 1.0 / (n[k] + 1) : 0.15;
+        ms[k] += a * (round_ms - ms[k]);
+        tok[k] += a * ((double) tokens - tok[k]);
+        ++n[k];
+        last[k] = round;
+    }
+    void print(FILE* f) const {
+        std::fprintf(f, "mtp rounds by guesses:");
+        for (int k = 0; k <= kmax; ++k)
+            if (n[k]) std::fprintf(f, " %d: %d rounds, %.2f tokens in %.1f ms (%.1f tok/s);", k, n[k], tok[k], ms[k],
+                                   1000.0 * tok[k] / ms[k]);
+        std::fprintf(f, "\n");
+    }
+};
+
 int main(int argc, char** argv) {
     std::string model, tokens, dump, trace;
     int gen = 0, max_ctx = 4096, chunk = 256, cpu_threads = -1, cpu_max_t = 4, admit_n = 2, prompt_chunk = -1;
@@ -3949,7 +3991,7 @@ int main(int argc, char** argv) {
     std::string mtp;
     // (measured on the RTX 5060, 4 prompts x 2 rounds, 256 tokens: k 2 with min-p 0.6 +10.6% over no drafter, k 4 with
     //  0.8 +9.2%, k 1 +7.5%, k 3 with 0.5 +4.1%; k 3 alone had been -4.6%)
-    int mtp_k = 2;
+    int mtp_k = 3;   // (the most guesses a round; DraftPolicy picks 0 .. mtp_k each round)
     float mtp_min_p = 0.6f;
     bool mtp_next_post = true, mtp_h_post = true;
     bool serve = false, profile = false, vision = false;
@@ -4017,6 +4059,9 @@ int main(int argc, char** argv) {
     e.m_next_post = mtp_next_post;
     e.m_h_post = mtp_h_post;
     e.m_min_p = mtp_min_p;
+    DraftPolicy drafts_pol;
+    drafts_pol.kmax = mtp_k;
+    if (const char* v = std::getenv("MANTISSA_G4_MTP_ADAPT")) drafts_pol.on = std::atoi(v) != 0;
     e.any_arch = any_arch;
     e.load(model, cache_gb);
     if (!mtp.empty()) e.load_mtp(mtp);
@@ -4066,7 +4111,19 @@ int main(int argc, char** argv) {
             int t = e.argmax(), pos = (int) toks.size();
             out.push_back(t);
             while ((int) out.size() < gen && !is_eos(t)) {
-                const int k = std::min({mtp_k, gen - (int) out.size(), max_ctx - pos - 1});
+                const double r0 = now_s();
+                const size_t o0 = out.size();
+                const int kp = drafts_pol.pick();
+                const int k = std::min({kp, gen - (int) out.size(), max_ctx - pos - 1});
+                if (kp == 0 && max_ctx - pos - 1 >= 1) {   // (a plain pass: the token after t, as without the drafter)
+                    e.forward(&t, 1, pos, true);
+                    t = e.argmax();
+                    out.push_back(t);
+                    e.keep_hidden(e.last_row);
+                    pos += 1;
+                    drafts_pol.add(0, (now_s() - r0) * 1e3, 1);
+                    continue;
+                }
                 if (k < 1) break;
                 std::vector<int> v = e.mtp_draft(t, pos, k);
                 const int kk = (int) v.size();   // (--mtp-min-p: maybe fewer)
@@ -4083,7 +4140,9 @@ int main(int argc, char** argv) {
                 }
                 e.keep_hidden(j);
                 pos += j + 1;
+                if (k == kp) drafts_pol.add(k, (now_s() - r0) * 1e3, (int) (out.size() - o0));
             }
+            drafts_pol.print(stdout);
         } else {
             for (int n = 0; n < gen; ++n) {
                 const int t = e.argmax();
@@ -4373,6 +4432,9 @@ int main(int argc, char** argv) {
         std::vector<int> drafts;
         int row = e.last_row, j = 0;
         const long acc0 = e.m_accepted, dr0 = e.m_drafted;
+        // a round runs from one pass decision to the next: its time and the tokens it committed go to the policy
+        int pk = -1, pn0 = 0;
+        double pr0 = 0;
         for (; n_out < max_new; ++n_out) {
             if (stop_flag) { reason = "cancel"; break; }
             const float* raw = e.h_logits + (size_t) row * e.c.n_vocab;
@@ -4454,7 +4516,13 @@ int main(int argc, char** argv) {
                     ++e.m_accepted;
                     continue;
                 }
-                const int k = e.mg ? std::min({mtp_k, max_new - n_out - 2, max_ctx - (int) ctx_ids.size() - 1}) : 0;
+                const double rn = now_s();
+                if (pk >= 0) drafts_pol.add(pk, (rn - pr0) * 1e3, n_out - pn0);
+                const int kp = e.mg ? drafts_pol.pick() : 0;
+                const int k = e.mg ? std::min({kp, max_new - n_out - 2, max_ctx - (int) ctx_ids.size() - 1}) : 0;
+                pk = k == kp ? kp : -1;   // (a round cut short by the budget is not measured)
+                pr0 = rn;
+                pn0 = n_out;
                 if (k >= 1) {
                     e.keep_hidden(row);
                     drafts = e.mtp_draft(t, (int) ctx_ids.size(), k);
@@ -4472,8 +4540,10 @@ int main(int argc, char** argv) {
             }
         }
         const double t2 = now_s();
-        if (e.mg)
-            std::fprintf(stderr, "gemma4: mtp %ld of %ld guesses kept\n", e.m_accepted - acc0, e.m_drafted - dr0);
+        if (e.mg) {
+            std::fprintf(stderr, "gemma4: mtp %ld of %ld guesses kept; ", e.m_accepted - acc0, e.m_drafted - dr0);
+            drafts_pol.print(stderr);
+        }
         std::printf("DONE %d %zu %.1f %.1f %s 0 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (t2 - t1) * 1e3, reason);
         std::fflush(stdout);
     }

@@ -338,6 +338,7 @@ Its switches for generating, all on by default unless the table says otherwise; 
 | `MANTISSA_G4_MLP_AFTER` | on | the dense MLP runs while the CPU lane computes the layer's experts |
 | `MANTISSA_G4_FUSE_NORMS`, `MANTISSA_G4_FUSE_QKV` | on | the norms around the feed-forward, and the q/k/v norms with rope and the KV store, each in fewer launches |
 | `MANTISSA_G4_ATTN_DEC`, `MANTISSA_G4_ATTN_SPLIT` | on | the decode attention kernel, its keys split over blocks |
+| `--mtp-k N`, `MANTISSA_G4_MTP_ADAPT` | 3, on | each round drafts 0 to N guesses, the count that has been committing the most tokens a second on this text; each other count is tried again after 48 rounds. `MANTISSA_G4_MTP_ADAPT=0`: always N |
 | `MANTISSA_G4_MTP_DEV` | on | the MTP drafter's guesses of a round chain on the GPU, read back once at its end, with no stop on the host between them. `0`: a stop a guess |
 | `MANTISSA_G4_LITE_LOGITS` | on | greedy picks its token on the GPU and sampling gets its 64 best logits from it, instead of every logit on the host |
 | `MANTISSA_G4_PCIE_SHARE` | off | the share of a layer's missing experts the GPU reads over PCIe while the CPU computes the rest; slower on the laptops measured |
