@@ -1835,6 +1835,9 @@ struct Engine {
         CK(cudaMalloc(&d_rows, (size_t) chunk * c.n_used * 4));
         CK(cudaMalloc(&d_wts, (size_t) chunk * c.n_used * 4));
         CK(cudaHostAlloc(&h_logits, (size_t) logit_rows * c.n_vocab * 4, 0));
+        CK(cudaMalloc(&d_amax, (size_t) logit_rows * 4));
+        CK(cudaHostAlloc(&h_amax, (size_t) logit_rows * 4, 0));
+        if (const char* v = std::getenv("MANTISSA_G4_LITE_LOGITS")) lite_ok = std::atoi(v) != 0;
         // (the host's side of a pass: as many rows as the biggest prompt pass may take)
         const int hrows = std::max(chunk, pchunk < 0 ? kBigMax : pchunk);
         CK(cudaHostAlloc(&h_rl, (size_t) (hrows + 1) * c.n_expert * 4, 0));   // (+1: --prefetch's guess)
@@ -3014,6 +3017,7 @@ struct Engine {
         const bool graph = dev_pass && use_graph && span_lo < 0 && row_over.empty() && !profile && dump_dir.empty() &&
                            !check_on();
         const int rows = all_logits ? T : 1;
+        const bool lite_now = lite && lite_ok && want_logits && dump_dir.empty() && rows <= logit_rows && d_amax;
         std::vector<std::vector<std::pair<int, float>>> users(c.n_expert);   // an expert's tokens and their weights
         auto body = [&]() {
         h2d_small(h, h_embd, T <= cpu_max_t ? h_embd_d : nullptr, (size_t) T * E * 4);
@@ -3375,12 +3379,17 @@ struct Engine {
             rms(hin, out_norm, x, E, rows);
             mv(head, x, logits, rows);
             if (c.softcap > 0) k_softcap<<<nblk(rows * c.n_vocab), TB, 0, s>>>(logits, c.softcap, rows * c.n_vocab);
-            CK(cudaMemcpyAsync(h_logits, logits, (size_t) rows * c.n_vocab * 4, cudaMemcpyDeviceToHost, s));
+            if (lite_now) {   // (greedy: each row's best on the GPU, its index the only copy back)
+                for (int r = 0; r < rows; ++r) k_argmax<<<1, 1024, 0, s>>>(logits + (size_t) r * c.n_vocab, c.n_vocab, d_amax + r);
+                CK(cudaMemcpyAsync(h_amax, d_amax, (size_t) rows * 4, cudaMemcpyDeviceToHost, s));
+            } else {
+                CK(cudaMemcpyAsync(h_logits, logits, (size_t) rows * c.n_vocab * 4, cudaMemcpyDeviceToHost, s));
+            }
         }
         };
         if (graph) {
             *h_pos = pos0;
-            const int gkey = T * 4 + (want_logits ? 2 : 0) + (all_logits ? 1 : 0);
+            const int gkey = T * 8 + (lite_now ? 4 : 0) + (want_logits ? 2 : 0) + (all_logits ? 1 : 0);
             auto it = gexec.find(gkey);
             if (it == gexec.end()) {
                 cudaGraph_t gr = nullptr;
@@ -3401,6 +3410,7 @@ struct Engine {
         if (dev_pass) log_T = T;
         if (want_logits) {
             last_rows_off = T - rows;
+            last_lite = lite_now;
             CK(cudaStreamSynchronize(s));
             if (!dump_dir.empty()) dump_logits.insert(dump_logits.end(), h_logits, h_logits + (size_t) rows * c.n_vocab);
             last_row = rows - 1;
@@ -3590,15 +3600,17 @@ struct Engine {
         if (bb) CK(cudaMemcpyAsync(bb, src, (size_t) c.n_embd * 4, cudaMemcpyDeviceToDevice, s));
     }
     int argmax_row(int row) const {
+        if (last_lite) return h_amax[row];
         const float* r = h_logits + (size_t) row * c.n_vocab;
         return (int) (std::max_element(r, r + c.n_vocab) - r);
     }
 
     int last_row = 0;
-    int argmax() const {
-        const float* r = h_logits + (size_t) last_row * c.n_vocab;
-        return (int) (std::max_element(r, r + c.n_vocab) - r);
-    }
+    int argmax() const { return argmax_row(last_row); }
+    // lite: the next passes only need each row's best token (greedy): it is found on the GPU and h_logits is not
+    // filled (MANTISSA_G4_LITE_LOGITS=0: never)
+    bool lite = false, last_lite = false, lite_ok = true;
+    int *d_amax = nullptr, *h_amax = nullptr;
 
     void write_dumps(const std::vector<int>& toks) {
         if (dump_dir.empty()) return;
@@ -3742,6 +3754,7 @@ int main(int argc, char** argv) {
         }
         const double t0 = now_s();
         const bool all_logits = !dump.empty();
+        e.lite = dump.empty();   // (greedy: only each row's best comes back)
         const size_t pass = (size_t) e.pass_tokens(all_logits);
         for (size_t p0 = 0; p0 < toks.size(); p0 += pass) {
             const int n = (int) std::min(toks.size() - p0, pass);
@@ -3930,6 +3943,8 @@ int main(int argc, char** argv) {
             else if (k == "mtp_min_p") req_min_p = std::strtof(v.c_str(), nullptr);
         }
         e.lane_on = req_lane != 0;
+        // (greedy with no penalties: only each row's best token comes back from the GPU)
+        e.lite = temp <= 0.0f && !(pen_n != 0 && (pen_rep != 1.0f || pen_freq != 0.0f || pen_pres != 0.0f));
         e.m_min_p = req_min_p >= 0.0f && req_min_p <= 1.0f ? req_min_p : mtp_min_p;
         long think_left = think_budget > 0 && think_end >= 0 ? think_budget : 0;
         bool force_end = false;
