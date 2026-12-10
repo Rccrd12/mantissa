@@ -26,10 +26,11 @@ about 50 ms, up to `MANTISSA_PARK_GB` (2 GB by default, `0` off). On the 8 GB la
 the engine still asked the host at each layer of a verify window where each routed expert was, and waited for the
 answer. Now such a window builds that plan on the GPU and runs from the first layer to the head without the host, as
 Strata's and Basalt's engines do (ported from Strata, MIT); any expert missing from VRAM, or a layer split, and the
-window runs as before. The same tokens. On a cloud L4 (22.5 GB, GSQ-RCO IQ3_XXS, Drafting on, the client of
-[docs/models](docs/models/qwen4-35b-a3b.md)): 99 tok/s on mixed prompts instead of 95 and 142 on code instead of
-128, the GPU's share of a window 13.2 ms instead of 14.0; a faster GPU, whose window is shorter, should gain more
-(not measured yet). `MANTISSA_VERIFY_ALL_RESIDENT=0`: off. [SETTINGS.md](docs/SETTINGS.md).
+window runs as before. The same tokens. On a cloud A100 acting as a 24 GB card (UD-IQ4_XS, Drafting on, the client of
+[docs/models](docs/models/qwen4-35b-a3b.md)): 132 tok/s on mixed prompts instead of 112 and 185 on code instead of
+163 (`--bench`: 187 instead of 174), where Strata 0.2.29 decodes 158 and 183 and llama.cpp 88 and 100; on an L4
+(22.5 GB, GSQ-RCO IQ3_XXS), a slower GPU, 99 instead of 95 and 142 instead of 128. `MANTISSA_VERIFY_ALL_RESIDENT=0`:
+off. [SETTINGS.md](docs/SETTINGS.md).
 
 ## 2.0.1 (2026-12-10)
 
