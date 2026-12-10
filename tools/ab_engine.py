@@ -15,9 +15,15 @@ verify windows round differently from run to run, so even one engine's two runs 
 --extra adds engine arguments: '--mtp-max-t 1' turns drafting off, which makes a run deterministic (with drafting the
 verify windows round differently from run to run, so even one engine's two runs differ).
 
+--long-text FILE --lengths 2535,6668,21052 adds, after the five answers, one prompt of each length cut from FILE
+(any long text: wikitext, a book), each opening with a line of its own so no prompt is read from a cache, and a
+short greedy answer (--long-new tokens): the prompt reading speed warm, as the app reads a long paste.  Measured by
+the engine itself (the DONE line's prompt tokens and milliseconds).
+
 --compare takes runs in pairs (A then B, as interleaved on the GPU): whether every answer has the same tokens in
 every run, the first token where two differ, and the decode speed of each side (mean over the answers, then the
-mean and spread over the runs).  It exits 1 when the tokens differ between A and B while the A runs agree.
+mean and spread over the runs); with long prompts, also their answers' tokens and the prompt reading speed of each
+length.  It exits 1 when the tokens differ between A and B while the A runs agree.
 """
 from __future__ import annotations
 
@@ -45,7 +51,22 @@ def chat(q: str) -> str:
     return f"<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
 
-def run(cfg_path: Path, out: Path, exe: str | None, max_new: int, extra: list[str] | None = None) -> int:
+def long_prompts(tok, text: str, lengths: list[int], tag: str) -> list[tuple[int, list[int]]]:
+    """One prompt of each length (in tokens, the chat format's included): a line of its own, then the start of `text`."""
+    body = tok.encode(text, parse_special=False)
+    out = []
+    for i, n in enumerate(lengths):
+        head = tok.encode(f"<|im_start|>user\n[{tag} {i + 1}] Summarize the text below in two sentences.\n\n", parse_special=True)
+        tail = tok.encode("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", parse_special=True)
+        k = max(0, n - len(head) - len(tail))
+        if k > len(body):
+            raise SystemExit(f"--long-text has {len(body)} tokens, a {n}-token prompt needs {k}")
+        out.append((n, head + body[:k] + tail))
+    return out
+
+
+def run(cfg_path: Path, out: Path, exe: str | None, max_new: int, extra: list[str] | None = None,
+        long_text: Path | None = None, lengths: list[int] | None = None, long_new: int = 32) -> int:
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "tools"))
     import serve.server as SV                      # the server's own engine command and environment
@@ -100,6 +121,18 @@ def run(cfg_path: Path, out: Path, exe: str | None, max_new: int, extra: list[st
                 a["decode_tps"] = int(f[1]) / float(f[4]) * 1000.0
             res["answers"].append(a)
             print(f"  {a.get('decode_tps', 0):6.1f} tok/s  {len(toks):4d} tokens  {q[:60]}", flush=True)
+        if long_text is not None and lengths:
+            res["long"] = []
+            tag = f"{out.stem} {time.time_ns()}"
+            for n, ids in long_prompts(tok, long_text.read_text(encoding="utf-8", errors="replace"), lengths, tag):
+                toks, f = gen(ids, long_new)
+                a = {"length": n, "tokens": toks, "done": f}
+                # DONE <generated> <prompt> <prompt ms> <decode ms> <finish> <accepted> <offered> <reused> ...
+                if f[0] == "DONE" and len(f) > 8 and float(f[3]) > 0:
+                    a["prompt_tps"] = (int(f[2]) - int(f[8])) / float(f[3]) * 1000.0
+                    a["reused"] = int(f[8])
+                res["long"].append(a)
+                print(f"  {a.get('prompt_tps', 0):7.1f} tok/s reading {n} tokens", flush=True)
         p.stdin.write("QUIT\n")
         p.stdin.flush()
         try:
@@ -161,6 +194,20 @@ def compare(paths: list[Path]) -> int:
     print(f"decode B: {stat(tb)}")
     if ta and statistics.mean(ta) > 0:
         print(f"B vs A: {100.0 * (statistics.mean(tb) / statistics.mean(ta) - 1.0):+.1f}%")
+    if all(r.get("long") for r in runs):
+        n_long = min(len(r["long"]) for r in runs)
+        la_same = all(first_diff(A[0]["long"][i]["tokens"], r["long"][i]["tokens"]) < 0 for r in A[1:] for i in range(n_long))
+        lab_same = all(first_diff(A[0]["long"][i]["tokens"], B[0]["long"][i]["tokens"]) < 0 for i in range(n_long))
+        print(f"long prompts' answers: A and B {'identical' if lab_same else 'DIFFERENT'}"
+              + ("" if len(A) < 2 else f"; A's own runs {'agree' if la_same else 'DISAGREE'}"))
+        for i in range(n_long):
+            d = first_diff(A[0]["long"][i]["tokens"], B[0]["long"][i]["tokens"])
+            pa = [r["long"][i].get("prompt_tps", 0.0) for r in A]
+            pb = [r["long"][i].get("prompt_tps", 0.0) for r in B]
+            print(f"prompt {A[0]['long'][i]['length']} tokens: A {stat(pa)}, B {stat(pb)}, B vs A "
+                  f"{100.0 * (statistics.mean(pb) / max(statistics.mean(pa), 1e-9) - 1.0):+.1f}%"
+                  + ("" if d < 0 else f" (answers differ at token {d})"))
+        a_same, ab_same = a_same and la_same, ab_same and lab_same
     return 1 if (a_same and not ab_same) else 0
 
 
@@ -173,12 +220,16 @@ def main() -> int:
     ap.add_argument("--extra", default="", help="more engine arguments, e.g. '--mtp-max-t 1' (no drafting: a "
                                                 "deterministic run, the one a token-for-token comparison needs)")
     ap.add_argument("--compare", type=Path, nargs="+")
+    ap.add_argument("--long-text", type=Path, help="a long text the long prompts are cut from")
+    ap.add_argument("--lengths", default="2535,6668,21052", help="the long prompts' lengths in tokens")
+    ap.add_argument("--long-new", type=int, default=32, help="tokens answered to each long prompt")
     a = ap.parse_args()
     if a.compare:
         return compare(a.compare)
     if not a.config or not a.out:
         ap.error("--config and --out (or --compare)")
-    return run(a.config, a.out, a.exe, a.max_new, a.extra.split())
+    lengths = [int(x) for x in a.lengths.split(",") if x.strip()] if a.long_text else None
+    return run(a.config, a.out, a.exe, a.max_new, a.extra.split(), a.long_text, lengths, a.long_new)
 
 
 if __name__ == "__main__":

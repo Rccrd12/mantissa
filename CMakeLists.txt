@@ -538,6 +538,15 @@ if(STRATA_ENABLE_CUDA)
   target_include_directories(strata_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_prefill PUBLIC strata_engine ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
 
+  # The prompt path's kernels taken from Strata (the GDN recurrences, the fused hyper-connection read) against the ones
+  # they replace, on the card (GPU, synthetic, no model): the same bits, or the difference.  `--bench` times them too.
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    add_executable(pf_hc_gdn_parity src/prefill/pf_hc_gdn_parity.cu)
+    target_link_libraries(pf_hc_gdn_parity PRIVATE strata_prefill ${_strata_gpu_runtime_target})
+    add_test(NAME pf_hc_gdn_parity COMMAND pf_hc_gdn_parity)
+    set_tests_properties(pf_hc_gdn_parity PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+  endif()
+
   add_executable(mantissa src/program/generate.cpp)
   target_include_directories(mantissa PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(mantissa PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
