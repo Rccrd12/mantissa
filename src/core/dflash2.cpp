@@ -25,6 +25,7 @@ namespace strata::core {
 namespace {
 
 constexpr int GGML_Q8_0 = 8;
+constexpr int GGML_Q4_0 = 2;
 constexpr int kRows = 8;   // the engine's MMVQ takes 8 rows a call
 
 // ---- a small JSON reader: enough for config.json and a safetensors header
@@ -160,6 +161,27 @@ void quantize_q8_0(const uint16_t* bf, int64_t n, uint8_t* out) {
         const uint16_t dh = strata::kernels::f16_from_f32(d);
         std::memcpy(blk, &dh, 2);
         for (int i = 0; i < 32; ++i) blk[2 + i] = (uint8_t) (int8_t) std::lround(v[i] * id);
+    }
+}
+
+// ggml's Q4_0 (quantize_row_q4_0_ref): per 32 values an fp16 scale d = max / -8, max the value of largest magnitude
+// with its sign, and 16 bytes of 4-bit codes x / d + 8, value j in the low nibble of byte j and value j + 16 in the high
+void quantize_q4_0(const uint16_t* bf, int64_t n, uint8_t* out) {
+    for (int64_t b = 0; b < n / 32; ++b) {
+        float v[32], amax = 0.0f, mx = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            v[i] = bf16_to_f32(bf[b * 32 + i]);
+            if (std::fabs(v[i]) > amax) { amax = std::fabs(v[i]); mx = v[i]; }
+        }
+        const float d = mx / -8.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        uint8_t* blk = out + b * 18;
+        const uint16_t dh = strata::kernels::f16_from_f32(d);
+        std::memcpy(blk, &dh, 2);
+        for (int j = 0; j < 16; ++j) {
+            const int q0 = std::min(15, (int) (v[j] * id + 8.5f));
+            const int q1 = std::min(15, (int) (v[j + 16] * id + 8.5f));
+            blk[2 + j] = (uint8_t) (q0 | (q1 << 4));
+        }
     }
 }
 
@@ -321,8 +343,10 @@ bool Dflash2Drafter::load(const std::string& dir, const ModelGeometry& g, const 
             return m;
         }
         if (K % 32 != 0) { err = "dflash2: " + name + " is not a whole number of Q8_0 blocks"; return m; }
-        q8.resize((size_t) (rows * K / 32 * 34));
-        quantize_q8_0(buf.data(), rows * K, q8.data());
+        q8.resize((size_t) (rows * K / 32 * (q4_ ? 18 : 34)));
+        if (q4_) quantize_q4_0(buf.data(), rows * K, q8.data());
+        else quantize_q8_0(buf.data(), rows * K, q8.data());
+        m.q4 = q4_;
         void* d = dev(q8.size(), ok);
         if (!ok || cudaMemcpy(d, q8.data(), q8.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dflash2: the weights do not fit on the device";
@@ -508,7 +532,7 @@ bool Dflash2Drafter::load(const std::string& dir, const ModelGeometry& g, const 
                  "mantissa dflash2: %d layers, block %d, window %d, target layers %s, %s attention, %.1f MiB on the "
                  "device (%s), selector codebooks %.0f MiB in pinned RAM\n",
                  c_.layers, c_.block, c_.window, tl.c_str(), c_.causal ? "causal" : "bidirectional",
-                 (double) held_ / 1048576.0, bf16_ ? "BF16" : "Q8_0", (double) c_.vocab * c_.rank * 4 / 1048576.0);
+                 (double) held_ / 1048576.0, bf16_ ? "BF16" : q4_ ? "Q4_0" : "Q8_0", (double) c_.vocab * c_.rank * 4 / 1048576.0);
     if (const char* v = std::getenv("MANTISSA_DFLASH2_GRAPH")) graph_off_ = std::atoi(v) == 0;
     loaded_ = true;
     return true;
@@ -551,7 +575,7 @@ void Dflash2Drafter::gemm(const Mat& m, const float* x, float* y, int T, cudaStr
             continue;
         }
         strata::kernels::native_quantize_q8_1(x + (size_t) r0 * m.K, xq_, (int) m.K, n, s);
-        strata::kernels::native_mmvq(GGML_Q8_0, m.w, xq_, y + (size_t) r0 * m.rows, (int) m.K, (int) m.rows, n, s);
+        strata::kernels::native_mmvq(m.q4 ? GGML_Q4_0 : GGML_Q8_0, m.w, xq_, y + (size_t) r0 * m.rows, (int) m.K, (int) m.rows, n, s);
     }
 }
 

@@ -49,6 +49,9 @@ public:
     /// activations (true: about twice the memory, no rounding of weights or activations).  Set before load.  The
     /// selector's projection is BF16 either way.
     void set_bf16(bool on) { bf16_ = on; }
+    /// The projections rounded to Q4_0 instead (about half of Q8_0's memory: on an 8 GB card the difference is expert
+    /// cache slots, as Strata ships its Qwen3.8 drafter).  Set before load; ignored with set_bf16.
+    void set_q4(bool on) { q4_ = on; }
 
     /// Reads DIR's config.json and model.safetensors to the current device and binds the target's head
     /// (`draft_vocab`: a file of int32 token ids the head scores, empty or missing for the whole head).
@@ -93,10 +96,11 @@ public:
     int64_t rounds = 0;
 
 private:
-    struct Mat {   // [rows][K]: Q8_0 blocks in w, or BF16 in bf
+    struct Mat {   // [rows][K]: Q8_0 (or, q4, Q4_0) blocks in w, or BF16 in bf
         const uint8_t* w = nullptr;
         const uint16_t* bf = nullptr;
         int64_t rows = 0, K = 0;
+        bool q4 = false;
     };
     struct Layer {
         Mat q, k, v, o, gate, up, down, conv_a, conv_f;
@@ -120,6 +124,7 @@ private:
     int64_t n_embd_ = 0;
     bool loaded_ = false;
     bool bf16_ = false;
+    bool q4_ = false;
     std::vector<void*> allocs_;
     uint64_t held_ = 0;
     void* host_codebooks_ = nullptr;   // mapped: pred then succ, bf16 [vocab][rank] each

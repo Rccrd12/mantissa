@@ -299,6 +299,7 @@ struct Options {
     /// sets it - on a small card every draft that fails fans out to experts the cache lacks: 0.8 under 3000 slots, 0.7
     /// under 7500, 0.5 under 12000, then 0.35.
     double draft_conf = 0.0;
+    bool dflash2_q4 = false;     ///< --dflash2-weights q4: rounded to Q4_0 (about half of Q8_0's VRAM)
     bool dflash2_bf16 = false;   ///< --dflash2-weights bf16: the drafter's projections in the checkpoint's BF16
     /// --draft-switch (--serve): both --mtp and --dflash2 loaded, and each round drafted by the one that has been
     /// committing more tokens a millisecond on this text (strata/spec/draft_switch.hpp)
@@ -474,8 +475,8 @@ void usage() {
                  "                       with the one that pays on this text (the MTP's windows: --mtp-max-t, default 3)\n"
                  "  --draft-log FILE     one line per decode window: W pos T accepted lookup | drafts | target tokens |\n"
                  "                       the drafter's chances (the CLI's decode)\n"
-                 "  --dflash2-weights q8|bf16  the drafter's projections rounded to Q8_0 (default) or in the checkpoint's\n"
-                 "                       BF16 with unrounded activations (about twice the VRAM)\n"
+                 "  --dflash2-weights q8|q4|bf16  the drafter's projections rounded to Q8_0 (default), to Q4_0 (about half\n"
+                 "                       the VRAM) or in the checkpoint's BF16 with unrounded activations (about twice)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
@@ -1790,11 +1791,12 @@ int main(int argc, char** argv) {
         else if (a == "--draft-log") o.draft_log = next("--draft-log");
         else if (a == "--dflash2-weights") {
             const std::string v = next("--dflash2-weights");
-            if (v != "q8" && v != "bf16") {
-                std::fprintf(stderr, "--dflash2-weights takes q8 or bf16\n");
+            if (v != "q8" && v != "q4" && v != "bf16") {
+                std::fprintf(stderr, "--dflash2-weights takes q8, q4 or bf16\n");
                 return 2;
             }
             o.dflash2_bf16 = v == "bf16";
+            o.dflash2_q4 = v == "q4";
         }
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
@@ -3068,6 +3070,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         dflash2.set_bf16(o.dflash2_bf16);
+        dflash2.set_q4(o.dflash2_q4);
         if (!dflash2.load(o.dflash2, g, &native_head, o.dflash2_vocab, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
