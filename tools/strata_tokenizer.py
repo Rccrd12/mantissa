@@ -20,7 +20,10 @@ import json
 import pathlib
 import sys
 
-import regex
+try:
+    import regex
+except ImportError:          # (--add-model's first look runs before the setup installs the Python packages: what it
+    regex = None             #  needs here, KNOWN_PRE and pre_patterns, needs none; a Tokenizer imports it then)
 
 # ------------------------------------------------------------------ byte <-> unicode (GPT-2 byte-level BPE)
 def bytes_to_unicode() -> dict[int, str]:
@@ -87,6 +90,64 @@ O200K_PATTERN = (
     r"|\s+"
 )
 
+# The other byte-level BPE splits of the mixture-of-experts models the MoE engine runs (src/gemma4: qwen3moe, deepseek2
+# and others it composes), each transcribed from llama.cpp's src/llama-vocab.cpp for the `pre` its GGUFs carry, and
+# each the model's own tokenizer.json regex (an HF Split, "Isolated"):
+#   qwen2 (Qwen3's MoE models, and the names llama.cpp reads the same: deepseek-r1-qwen) - LLAMA_VOCAB_PRE_TYPE_QWEN2:
+#     QWEN35_PATTERN's shape without \p{M}, as Qwen2/Qwen3's tokenizer.json writes it
+#   glm4, glm5 (GLM-4.5-Air, GLM-4.7-Flash) - LLAMA_VOCAB_PRE_TYPE_CHATGLM4 with ignore_merges: numbers in runs of 3
+#   deepseek-v3 (DeepSeek-V3/R1 and their distillations into deepseek2) - LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM: three
+#     regexes in turn, each cutting the pieces the one before left (numbers of 3, then CJK runs, then words), as
+#     llama.cpp's unicode_regex_split and the tokenizer.json's Sequence of Splits do
+QWEN2_PATTERN = (
+    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
+    r"|[^\r\n\p{L}\p{N}]?\p{L}+"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+GLM4_PATTERN = (
+    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
+    r"|[^\r\n\p{L}\p{N}]?\p{L}+"
+    r"|\p{N}{1,3}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+DEEPSEEK3_PATTERNS = (
+    r"\p{N}{1,3}",
+    "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+    r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+"
+    r"|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+"
+    r"| ?[\p{P}\p{S}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+",
+)
+# flint (Flint 1.1) - LLAMA_VOCAB_PRE_TYPE_FLINT: like deepseek-v3, three regexes in turn (numbers of 3, CJK runs, then
+#   words split at case changes, punctuation runs, newlines and spaces); no ignore_merges, clean_spaces off (the decode
+#   is the bytes as they are, which is what decode() does).  <|user|> and <|observation|> end its turns: the server's
+#   stop_ids hold them already
+FLINT_PATTERNS = (
+    r"\p{N}{1,3}",
+    "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?"
+    r"| ?[\p{P}\p{S}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+",
+)
+QWEN2 = ("qwen2", "deepseek-r1-qwen")
+GLM4 = ("glm4", "glm5")
+DEEPSEEK3 = ("deepseek-v3",)
+FLINT = ("flint",)
+
 # Inkling 2's pre-tokenizer under the names its GGUFs carry: "gpt-4o" (the conversion as unsloth's UD-Q4_K_XL was
 # made), "inkling" (as their UD-Q3_K_XL was, later) and "inkling2" (llama.cpp master's: Inkling-2-Mini's files) - the
 # same split, the same vocabulary and merges
@@ -102,6 +163,26 @@ SPACE = "\u2581"
 SPM = ("gemma4",)
 
 
+KNOWN_PRE = ("qwen35", "qwen4") + O200K + SPM + QWEN2 + GLM4 + DEEPSEEK3 + FLINT
+
+
+def pre_patterns(pre: str) -> tuple:
+    """The regexes a `pre` splits text with, in the order they run."""
+    if pre in O200K:
+        return (O200K_PATTERN,)
+    if pre in SPM:
+        return (GEMMA4_PATTERN,)
+    if pre in QWEN2:
+        return (QWEN2_PATTERN,)
+    if pre in GLM4:
+        return (GLM4_PATTERN,)
+    if pre in DEEPSEEK3:
+        return DEEPSEEK3_PATTERNS
+    if pre in FLINT:
+        return FLINT_PATTERNS
+    return (QWEN35_PATTERN,)
+
+
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
                  pre: str = "qwen35", special_ids: dict[str, int] | None = None):
@@ -109,16 +190,15 @@ class Tokenizer:
         self.pre = pre
         # Each supported scheme names a transcription of the vendored llama.cpp reference; an
         # unknown scheme is REFUSED rather than silently tokenized with the wrong splits.
-        if pre not in ("qwen35", "qwen4") + O200K + SPM:
-            raise ValueError("the %r pre-tokenizer is not transcribed; known: qwen35, qwen4, gpt-4o, inkling, inkling2, "
-                             "gemma4" % pre)
+        if pre not in KNOWN_PRE:
+            raise ValueError("the %r pre-tokenizer is not transcribed; known: %s" % (pre, ", ".join(KNOWN_PRE)))
         self.spm = pre in SPM
         # ignore_merges: an exact vocab hit emits the whole pre-token piece (no merges applied); only the leftovers go
         # through BPE.  `qwen4` (Qwen4 35B-A3B): llama.cpp's LLAMA_VOCAB_PRE_TYPE_QWEN35 splits WITH ignore_merges
         # (src/llama-vocab.cpp, tokenizer_pre == "qwen4").  `gpt-4o` (Inkling 2's: its tokenizer.json's one Split with
         # GPT-4o's o200k regex - O200K_PATTERN - and no normalizer, its BPE with ignore_merges; also named "inkling":
         # O200K) the same
-        self.ignore_merges = pre in ("qwen4",) + O200K
+        self.ignore_merges = pre in ("qwen4",) + O200K + GLM4
         self.token_types = token_types
         self.special_ids = special_ids or {}
         self.ids = {t: i for i, t in enumerate(tokens)}
@@ -142,7 +222,13 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        self._re = regex.compile(O200K_PATTERN if pre in O200K else GEMMA4_PATTERN if self.spm else QWEN35_PATTERN)
+        pats = pre_patterns(pre)
+        global regex
+        if regex is None:
+            import regex
+        self._re = regex.compile(pats[0])
+        # (deepseek-v3: the regexes after the first, each cutting the pieces the one before made)
+        self._then = [regex.compile(p) for p in pats[1:]]
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
@@ -302,6 +388,28 @@ class Tokenizer:
                 got.append(i)
         return tuple(got)
 
+    def _split(self, text: str) -> list[str]:
+        """The pre-tokenizer's pieces: one regex's matches (every split but deepseek-v3's matches every character), or
+        several in turn - each regex's matches and the text between them both pieces, as llama.cpp's
+        unicode_regex_split keeps them."""
+        if not self._then:
+            return self._re.findall(text)
+        pieces = [text]
+        for rx in [self._re] + self._then:
+            out = []
+            for p in pieces:
+                pos = 0
+                for m in rx.finditer(p):
+                    if m.start() > pos:
+                        out.append(p[pos:m.start()])
+                    if m.end() > m.start():
+                        out.append(m.group(0))
+                    pos = m.end()
+                if pos < len(p):
+                    out.append(p[pos:])
+            pieces = out
+        return pieces
+
     def _encode_plain(self, text: str) -> list[int]:
         # a piece always encodes to the same ids, so they are remembered (a prompt repeats most of its words, and an
         # agent re-sends the whole conversation every turn); the memo is dropped whole when it grows past ~300K pieces
@@ -309,7 +417,7 @@ class Tokenizer:
         if len(memo) > 300_000:
             memo.clear()
         out: list[int] = []
-        for piece in self._re.findall(text):
+        for piece in self._split(text):
             hit = memo.get(piece)
             if hit is not None:
                 out.extend(hit)
@@ -469,8 +577,15 @@ def extract(gguf_path, out_dir, chat_template=None) -> dict:
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
         "ignore_merges": tk.ignore_merges,
-        "pre_pattern": O200K_PATTERN if tk.pre in O200K else GEMMA4_PATTERN if tk.spm else QWEN35_PATTERN,
+        "pre_pattern": pre_patterns(tk.pre)[0] if len(pre_patterns(tk.pre)) == 1 else list(pre_patterns(tk.pre)),
         "pre_pattern_source": ("GPT-4o's o200k Split, as the model's tokenizer.json gives it" if tk.pre in O200K else
+                               ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN2)" if tk.pre in QWEN2 else
+                               ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_CHATGLM4 with ignore_merges)"
+                               if tk.pre in GLM4 else
+                               ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM, its regexes in "
+                               "turn)" if tk.pre in DEEPSEEK3 else
+                               ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_FLINT, its regexes in turn)"
+                               if tk.pre in FLINT else
                                ".ref/llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GEMMA4)" if tk.spm else
                                ".ref/llama.cpp src/llama-vocab.cpp (qwen4: LLAMA_VOCAB_PRE_TYPE_QWEN35 with "
                                "ignore_merges)" if tk.pre == "qwen4" else

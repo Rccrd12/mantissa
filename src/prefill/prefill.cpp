@@ -11,6 +11,7 @@
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -134,6 +135,19 @@ constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + do
 // F-1: MANTISSA_GR_UNFUSED=1 keeps the FP32 copy of the normalized rows (gr_norm + gr_mix), the A/B arm
 inline bool gr_unfused() {
     static const bool v = [] { const char* e = std::getenv("MANTISSA_GR_UNFUSED"); return e && e[0] == '1'; }();
+    return v;
+}
+
+// The hyper-connection read's up projection and its mix as one kernel (gr_upmix, Strata's STRATA_HC_UPMIX, on by default
+// on NVIDIA there): the T x 4 n_embd FP32 `gated` is neither written nor read back.  On chunks of
+// MANTISSA_HC_UPMIX_MIN_T (33) tokens or more: below that cuBLAS's up GEMM takes another kernel, rounding-level apart.
+// MANTISSA_HC_UPMIX=0: the GEMM and gr_mix_r as before (the A/B; pf_hc_gdn_parity compares the two on the card).
+inline bool hc_upmix() {
+    static const bool v = [] { const char* e = std::getenv("MANTISSA_HC_UPMIX"); return e == nullptr || e[0] != '0'; }();
+    return v;
+}
+inline int64_t hc_upmix_min_t() {
+    static const int64_t v = [] { const char* e = std::getenv("MANTISSA_HC_UPMIX_MIN_T"); return e ? (int64_t) std::atoll(e) : (int64_t) 33; }();
     return v;
 }
 
@@ -1110,13 +1124,16 @@ namespace {
 // the time between two consecutive marks is charged to the phase of the first, so a gap where the GPU waits (for the
 // host's expert grouping, or for an expert's copy) lands on the phase that was waiting.  Events are reused: the marks
 // are folded at every MoE layer's host sync, after which all of them have completed.
+// The hyper-connection read's parts and its write have lines of their own, with Strata's names (the write used to be
+// charged to the phase before it), and the end of a chunk (the drafter's layer, the progress) is apart from its start.
 enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
                kPfWaitCopy, kPfDequant, kPfGemmGU, kPfGemmD, kPfCombine, kPfPle, kPfKvStage, kPfGdnConv, kPfGdnRec, kPfGdnOut,
-               kPfCount };
+               kPfHcWrite, kPfHcDown, kPfHcUp, kPfHcInj, kPfHcMix, kPfChunkEnd, kPfCount };
 const char* const kPfNames[kPfCount] = {"embed+steps", "hc read", "gdn", "qsa proj", "qsa indexer", "qsa select",
                                         "qsa attn", "router+shared", "host grouping", "gather", "wait copy", "dequant",
                                         "gemm gate/up", "gemm down", "combine", "ple", "kv stage", "gdn conv+gates",
-                                        "gdn recurrence", "gdn out proj"};
+                                        "gdn recurrence", "gdn out proj", "hc write", "hc read: down+silu",
+                                        "hc read: up", "hc read: inject", "hc read: mix", "chunk end"};
 struct PfTimer {
     bool on = std::getenv("MANTISSA_PREFILL_TIMING") != nullptr;
     std::vector<cudaEvent_t> ev;
@@ -1125,6 +1142,10 @@ struct PfTimer {
     double ms[kPfCount] = {};
     void mark(int phase, cudaStream_t s) {
         if (!on) return;
+        // (as Strata's timer) a mark in the phase already running changes no total - the gap is charged to the earlier
+        // mark's phase either way - but under WDDM every event record is a submission of its own (~80 us): the
+        // per-expert "dequant" marks charged their own launch gaps to the prompt.  The same totals, fewer records.
+        if (used > 0 && ph[used - 1] == phase) return;
         if (used == ev.size()) {
             cudaEvent_t e = nullptr;
             cudaEventCreate(&e);
@@ -1319,12 +1340,21 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             }
         }
         if (hand_in_ == nullptr) gr_broadcast(m.emb, m.R, T, m.cs);
-        // ---- the PLE rows of the whole chunk, one batched SSD request (read ahead on a thread, see ple_gather)
-        if (ple_on) {
+        // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
+        // were read ahead during the chunk before; the first chunk's are read beside layer 0 - they are needed from
+        // layer 1 on, and reading them here first left the GPU idle for the whole read (as Strata does since its
+        // measurement: ~0.4 s of a 32K prompt).  The same rows, uploaded in the same order on the compute stream.
+        if (ple_on && !ple_next.valid())
+            ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
+                return ple_gather(c0, b, ple_next_err);
+            });
+        bool ple_pending = ple_on;
+        // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's read started
+        auto ple_land = [&]() -> bool {
+            if (!ple_pending) return true;
+            ple_pending = false;
             const auto tp = Clock::now();
-            if (!ple_next.valid()) {
-                if (!ple_gather(c0, ple_buf, err)) return false;
-            } else if (!ple_next.get()) {
+            if (!ple_next.get()) {
                 err = ple_next_err;
                 return false;
             }
@@ -1338,7 +1368,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             }
             ple_buf ^= 1;
             stats_.ms_ple += ms_since(tp);
-        }
+            return true;
+        };
+        // MANTISSA_PLE_BESIDE=0: the rows land before layer 0, as before (the A/B)
+        static const bool ple_beside = [] { const char* v = std::getenv("MANTISSA_PLE_BESIDE"); return v == nullptr || v[0] != '0'; }();
+        if (!ple_beside && !ple_land()) return false;
         for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
         // ---- the QSA step records of every position in the chunk
         for (int64_t t = 0; t < T; ++t) strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
@@ -1535,6 +1569,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             const core::LayerView v(*m.wt, l);
             // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
+            if (l == 1 && ple_on && !ple_land()) return false;
             if (l == 1 && ple_on && ple_batch) {
                 // the whole chunk at once, in sub-batches carved from the idle scratch region: the key and value
                 // projections as GEMMs (a token at a time they re-read ~52 MB of BF16 key per token on the IQ
@@ -1598,13 +1633,40 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs);
                 else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
                 normed = false;
+                pt.mark(kPfHcDown, cs);
                 if (!hc_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
                 gr_silu(m.lo, m.lo16, T, m.cs);
-                if (!hc_proj(m.gemm, wu, m.lo16, m.gated, T, su, err)) return false;
+                pt.mark(kPfHcUp, cs);
+                // the FP32 `mixed` has readers only in the MoE half (its activations) and at a --dflash2 tap
+                bool tap_here = false;
+                if (half == 0 && df_taps_ != nullptr)
+                    for (size_t k = 0; k < df_targets_.size(); ++k) tap_here = tap_here || (int64_t) df_targets_[k] + 1 == l;
+                bool upmixed = false;
+                if (hc_upmix() && !gr_unfused() && T >= hc_upmix_min_t() && wu->ne0 == LR && wu->ne1 == D) {
+                    // the up weight in BF16: the pack's copy, or (MANTISSA_HC_NATIVE) the GGUF's Q8_0 blocks dequantized
+                    // into the GEMM scratch as hc_proj does, the same values
+                    const uint16_t* wu16 = nullptr;
+                    if (!core::hc_q8(wu)) {
+                        if (wu->kind == core::WeightKind::Bf16InF32 && wu->data) wu16 = (const uint16_t*) wu->data;
+                    } else if (D * LR <= m.gemm.scratch_elems()) {
+                        strata::kernels::dequant_bf16(wu->native_type, wu->native_data, 0, D, LR, m.gemm.scratch(), m.cs);
+                        wu16 = m.gemm.scratch();
+                    }
+                    if (wu16 != nullptr)
+                        upmixed = gr_upmix(m.lo16, wu16, m.R, m.grs, (const float*) wn->data,
+                                           half == 1 || tap_here ? m.mixed : nullptr, m.mixed_bf, m.mixed_h, T, m.cs);
+                }
+                if (!upmixed && !hc_proj(m.gemm, wu, m.lo16, m.gated, T, su, err)) return false;
+                pt.mark(kPfHcInj, cs);
                 if (!hc_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
-                if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
-                else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
-                if (half == 0 && df_taps_ != nullptr)   // --dflash2: the chunk's last rows of a target layer's tap
+                pt.mark(kPfHcMix, cs);
+                if (upmixed) {
+                } else if (gr_unfused()) {
+                    gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
+                } else {
+                    gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
+                }
+                if (tap_here)   // --dflash2: the chunk's last rows of a target layer's tap
                     for (size_t k = 0; k < df_targets_.size(); ++k)
                         if ((int64_t) df_targets_[k] + 1 == l) {
                             const int64_t nt = std::min<int64_t>(T, df_rows_);
@@ -2258,6 +2320,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else
                 // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
                 // control vector)
+                pt.mark(kPfHcWrite, cs);
                 const int64_t nl = half == 0 ? l : l + 1;
                 const bool fuse = !gr_unfused() && nl < LE && !(half == 1 && nl == 1 && ple_on) &&
                                   !(half == 1 && strata::kernels::cvec().covers(l));
@@ -2284,7 +2347,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             stats_.experts_dma += iss_dma;
         }
         stats_.tokens += T;
-        pt.mark(kPfStart, cs);
+        pt.mark(kPfChunkEnd, cs);
         if (next_ != nullptr) {
             // the rows to the host buffer the next stage read two chunks ago (it has finished: waited below)
             float* h = m.hand[hand_buf];

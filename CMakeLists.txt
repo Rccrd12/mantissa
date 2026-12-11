@@ -437,6 +437,13 @@ if(STRATA_ENABLE_CUDA)
     target_link_libraries(hit_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME hit_multi_parity COMMAND hit_multi_parity)
     set_tests_properties(hit_multi_parity PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    # the device plan of a verify window's layer (E-6 and the all-resident window) against the host pool's, word for
+    # word (GPU, synthetic); skips with 77 without a GPU
+    add_executable(resident_plan_parity src/kernels/resident_plan_parity.cpp)
+    target_include_directories(resident_plan_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(resident_plan_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME resident_plan_parity COMMAND resident_plan_parity)
+    set_tests_properties(resident_plan_parity PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     add_executable(dense_tc_parity src/kernels/dense_tc_parity.cpp)
     target_include_directories(dense_tc_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(dense_tc_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -537,6 +544,15 @@ if(STRATA_ENABLE_CUDA)
   add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
   target_include_directories(strata_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_prefill PUBLIC strata_engine ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+
+  # The prompt path's kernels taken from Strata (the GDN recurrences, the fused hyper-connection read) against the ones
+  # they replace, on the card (GPU, synthetic, no model): the same bits, or the difference.  `--bench` times them too.
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    add_executable(pf_hc_gdn_parity src/prefill/pf_hc_gdn_parity.cu)
+    target_link_libraries(pf_hc_gdn_parity PRIVATE strata_prefill ${_strata_gpu_runtime_target})
+    add_test(NAME pf_hc_gdn_parity COMMAND pf_hc_gdn_parity)
+    set_tests_properties(pf_hc_gdn_parity PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+  endif()
 
   add_executable(mantissa src/program/generate.cpp)
   target_include_directories(mantissa PRIVATE ${_strata_gpu_include_directories})
@@ -722,6 +738,10 @@ if(STRATA_ENABLE_CUDA)
   target_link_libraries(fused_gr_q8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME fused_gr_q8_parity COMMAND fused_gr_q8_parity)
   set_tests_properties(fused_gr_q8_parity PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(fused_gr_bench src/kernels/fused_gr_bench.cpp)
+  target_include_directories(fused_gr_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(fused_gr_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
   add_executable(gdn_parity src/kernels/gdn_parity.cpp)
   target_include_directories(gdn_parity PRIVATE ${_strata_gpu_include_directories})

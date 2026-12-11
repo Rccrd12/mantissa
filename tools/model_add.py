@@ -1,0 +1,229 @@
+"""tools/model_add.py - "Add a model": a Hugging Face repository or a GGUF file on this PC, looked at before anything is
+downloaded, and the engine that runs it.
+
+The Models page (serve/server.py POST /api/models/inspect), the setup window (tools/setup_web.py GET /api/look) and the
+setup itself (mantissa.py --add-model) ask the same thing: what is this, and can Mantissa run it?  The answer comes
+from the file's header only - tools/hf_quant.py reads it in ranged requests (1-8 MB, never the weights) or from the disk,
+tools/gguf_inspect.py says which engine runs its architecture - and is one of:
+
+  * qwen, gemma4, ik2: Qwen4-35B-A3B, Gemma 4 26B-A4B, Inkling 2 Mini - their own setup, as --qwen-repo / --gemma4-repo /
+    --inkling-repo (or -gguf) would run it: unsloth's files and anyone else's alike;
+  * moe: another mixture-of-experts model the MoE engine (mantissa-gemma4, src/gemma4/gemma4_main.cu) composes from its
+    blocks - checked against llama.cpp for qwen3moe and deepseek2 (MOE_CHECKED), any other only with --arch-untested
+    ("untested": it may not start, or answer wrong) - prepared by mantissa.py's set_up_moe;
+  * refused: what is missing said (an architecture no engine runs, a block none composes, an expert type without a GPU
+    kernel, a tokenizer the server does not transcribe).
+
+    python tools/model_add.py ORG/NAME              # a repository: its files, by quant
+    python tools/model_add.py ORG/NAME:QUANT        # one of them: the verdict
+    python tools/model_add.py MODEL.gguf            # a file on this PC (its first shard)
+
+Nothing is written or downloaded.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hf_quant  # noqa: E402
+
+# the architectures with a setup of their own, by the family that sets them up
+FAMILY_OF_ARCH = {"qwen4exp": "qwen", "gemma4": "gemma4", "inkling2": "ik2", "inkling2_loop": "ik2"}
+FAMILY_SHOWN = {"qwen": "Qwen4-35B-A3B", "gemma4": "Gemma 4 26B-A4B", "ik2": "Inkling 2 Mini"}
+# the architectures besides Gemma 4 the MoE engine was checked on against llama.cpp (gemma4_main.cu's kChecked)
+MOE_CHECKED = ("qwen3moe", "deepseek2")
+# the engine each family runs on, as users see it
+ENGINE_SHOWN = {"qwen": "Qwen4 engine", "gemma4": "MoE engine", "ik2": "Inkling engine", "moe": "MoE engine"}
+REPO_RE = re.compile(r"[A-Za-z0-9][\w.-]*/[\w.-]+")
+HF_URL = re.compile(r"^(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)/([^/\s]+)/([^/\s?#]+)(?:/(?:blob|resolve|tree)/"
+                    r"([^/\s?#]+)(?:/([^\s?#]+))?)?")
+
+# what the app says (CLAUDE.md, Writing the app's text: the consequence first, short)
+NOT_MEASURED = "Not measured by Mantissa: it may run slower or answer worse than the listed files."
+UNTESTED = "Mantissa never ran this architecture: it may not start, or answer wrong."
+MOE_LIMITS = "Runs on the MoE engine, text only and without a drafter."
+
+
+def parse(text: str) -> dict:
+    """What was typed: {"kind": "repo", "repo", "quant" (or None), "file" (a path in it, or None)} for a Hugging Face
+    repository - ORG/NAME, ORG/NAME:QUANT, hf:ORG/NAME, its page's address or a file's -, {"kind": "file", "path"} for
+    a GGUF on this PC.  ValueError when it is neither."""
+    t = str(text or "").strip().strip('"').strip("'")
+    if not t:
+        raise ValueError("Type a Hugging Face repository or the path of a GGUF file.")
+    p = Path(t).expanduser()
+    if t.lower().endswith(".gguf") and not HF_URL.match(t) and not t.startswith("hf:") and (
+            p.is_absolute() or "\\" in t or t.startswith((".", "~")) or p.exists()):
+        return {"kind": "file", "path": str(p)}
+    m = HF_URL.match(t)
+    if m:
+        repo, path = f"{m.group(1)}/{m.group(2)}", m.group(4)
+        quant = None
+        if path and path.lower().endswith(".gguf"):
+            quant = hf_quant.quant_of(path) or hf_quant.loose_quant(path, repo)
+        elif path and "/" not in path.strip("/"):        # (unsloth's quant folder: .../tree/main/UD-Q4_K_XL)
+            quant = path.strip("/")
+        return {"kind": "repo", "repo": repo, "quant": quant, "file": path if path and path.endswith(".gguf") else None}
+    t = t.removeprefix("hf:").strip("/")
+    head, sep, tail = t.rpartition(":")
+    if sep and REPO_RE.fullmatch(head) and tail:
+        return {"kind": "repo", "repo": head, "quant": tail, "file": None}
+    if REPO_RE.fullmatch(t):
+        return {"kind": "repo", "repo": t, "quant": None, "file": None}
+    if t.lower().endswith(".gguf"):
+        return {"kind": "file", "path": str(p)}
+    raise ValueError("Not a Hugging Face repository or a GGUF file. Write ORG/NAME, or the path of a .gguf file.")
+
+
+def model_name(c: dict, repo: str | None = None, path: str | None = None) -> str:
+    """The model's name as users see it: the repository's past its "-GGUF", else the file's header's (general.name),
+    else the file's stem."""
+    if repo:
+        return re.sub(r"[-_.]?gguf$", "", repo.split("/", 1)[1], flags=re.IGNORECASE) or repo
+    if c.get("name"):
+        return str(c["name"])
+    stem = Path(path or "model.gguf").name
+    return re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", stem, flags=re.IGNORECASE)
+
+
+def tokenizer_problem(c: dict) -> str | None:
+    """Why the server could not read the model's tokenizer (strata_tokenizer transcribes a few splits), or None."""
+    tk = c.get("tokenizer") or {}
+    model, pre = tk.get("model"), tk.get("pre")
+    if model == "gemma4":
+        return None
+    if model != "gpt2":
+        return f"its tokenizer is of a kind Mantissa does not read ({model or 'none'})"
+    import strata_tokenizer as ST
+    if (pre or "qwen35") not in ST.KNOWN_PRE:
+        return f"its tokenizer splits text the {pre} way, which Mantissa does not transcribe yet"
+    return None
+
+
+def route(c: dict, shards: int = 1) -> dict:
+    """hf_quant's check of a file -> {"family" (qwen, gemma4, ik2, moe or None), "untested", "ok", "problems",
+    "warnings", "notes"}: which setup runs it, and what stops it."""
+    arch = c.get("architecture")
+    problems = list(c.get("problems") or [])
+    warnings: list = []
+    notes: list = []
+    family = FAMILY_OF_ARCH.get(arch)
+    untested = False
+    if family is None and c.get("engine") and "MoE engine" in str(c["engine"]):
+        family = "moe"
+        untested = arch not in MOE_CHECKED
+    if family is None and not any("no Mantissa engine" in p for p in problems):
+        problems.insert(0, f"no Mantissa engine runs the architecture {arch}")
+    if family is None and c.get("experts") == 0:
+        problems.append("it is a dense model, and Mantissa's engines run mixture-of-experts models")
+    if family is None and c.get("blocks_new"):
+        problems.append("blocks no engine has: " + ", ".join(c["blocks_new"]))
+    if family == "ik2" and shards > 1:
+        problems.append(f"it is split in {shards} files, and the Inkling engine reads one")
+    if family == "moe":
+        why = tokenizer_problem(c)
+        if why:
+            problems.append(why)
+        if not (c.get("tokenizer") or {}).get("chat_template"):
+            problems.append("it has no chat template")
+        if untested:
+            warnings.append(UNTESTED)
+        notes.append(MOE_LIMITS)
+    return {"family": family, "untested": untested, "ok": family is not None and not problems,
+            "problems": problems, "warnings": warnings, "notes": notes}
+
+
+def verdict(c: dict, *, repo: str | None = None, quant: str | None = None, path: str | None = None,
+            files: dict | None = None, gated: bool = False, unsloth_listed: bool = False) -> dict:
+    """The answer for one file: what it is, its size, the family that sets it up and the key the setup takes
+    (--add-model's: ORG/NAME:QUANT, or the file's path), the problems and warnings."""
+    r = route(c, len(files or {}) or 1)
+    gb = round(sum(v[0] for v in (files or {}).values()) / 1e9, 1) if files else None
+    w = list(r["warnings"])
+    if not unsloth_listed:
+        w.insert(0, NOT_MEASURED)
+    fam = r["family"]
+    return {"kind": "file", "ok": r["ok"], "family": fam, "untested": r["untested"],
+            "engine": ENGINE_SHOWN.get(fam), "name": FAMILY_SHOWN.get(fam) or model_name(c, repo, path),
+            "file_name": model_name(c, repo, path), "architecture": c.get("architecture"),
+            "repo": repo, "quant": quant, "path": path, "source": f"{repo}:{quant}" if repo else path,
+            "size_gb": gb, "files": len(files or {}) or 1, "experts_gib": c.get("experts_gib"),
+            "context_trained": c.get("context_trained"), "types": sorted(c.get("types") or {}),
+            "gated": gated, "need_token": bool(gated and not hf_quant.token()),
+            "problems": r["problems"], "warnings": w if r["ok"] else [], "notes": r["notes"] if r["ok"] else []}
+
+
+def look(text: str, quant: str | None = None, opener=None) -> dict:
+    """The answer for what was typed: a repository without a quant -> {"kind": "repo", "repo", "gated", "quants":
+    [{"quant", "size_gb", "files"}] smallest first}; one file -> verdict().  ValueError for what is not a model's
+    address or a GGUF; OSError when Hugging Face or the disk cannot be read."""
+    src = parse(text)
+    if src["kind"] == "file":
+        p = Path(src["path"])
+        if not p.is_file():
+            raise ValueError(f"No such file: {p}")
+        import gguf_inspect as GI
+        first = Path(GI.shard_names(str(p.resolve()))[0])
+        try:
+            c = hf_quant.check_local(first)
+        except SystemExit as e:                           # (a shard missing beside it)
+            raise ValueError(str(e)) from None
+        except Exception as e:  # noqa: BLE001 - not a GGUF: its header breaks the reader anywhere
+            raise ValueError(f"{first.name} is not a GGUF file Mantissa can read ({e})") from None
+        shards = [Path(n) for n in GI.shard_names(str(first))]
+        files = {s.name: [s.stat().st_size, None] for s in shards if s.exists()}
+        return verdict(c, path=str(first), files=files, unsloth_listed=False)
+    repo, quant = src["repo"], quant or src["quant"]
+    try:
+        sha = hf_quant.commit(repo, "main", opener)
+        gated = hf_quant.gated(repo, opener)
+        by = hf_quant.quants(hf_quant.tree(repo, sha, opener), repo)
+    except SystemExit as e:
+        raise ValueError(str(e)) from None
+    except OSError as e:
+        code = getattr(e, "code", None)
+        if code in (401, 403):
+            raise ValueError(f"{repo} is gated or private: accept its terms on Hugging Face and set HF_TOKEN.") from None
+        if code == 404:
+            raise ValueError(f"{repo} was not found on Hugging Face.") from None
+        raise
+    if not by:
+        raise ValueError(f"{repo} has no GGUF file.")
+    if not quant:
+        return {"kind": "repo", "repo": repo, "gated": gated, "need_token": bool(gated and not hf_quant.token()),
+                "quants": [{"quant": q, "size_gb": round(sum(f["size"] for f in fs) / 1e9, 1), "files": len(fs)}
+                           for q, fs in by.items()]}
+    hit = next((k for k in by if k.lower() == quant.lower()), None)
+    if hit is None:
+        raise ValueError(f"{repo} has no file {quant}. It has: {', '.join(by)}.")
+    fs = by[hit]
+    try:
+        c = hf_quant.check(repo, sha, fs[0]["path"], opener)
+    except SystemExit as e:
+        raise ValueError(str(e)) from None
+    files = {f["path"].rsplit("/", 1)[-1]: [f["size"], f["sha256"]] for f in fs}
+    return verdict(c, repo=repo, quant=hit, files=files, gated=gated,
+                   unsloth_listed=repo.lower().startswith("unsloth/") and FAMILY_OF_ARCH.get(c.get("architecture"))
+                   is not None)
+
+
+def main(argv=None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("source", help="ORG/NAME, ORG/NAME:QUANT, a Hugging Face address, or a .gguf file")
+    ap.add_argument("--quant", help="the repository's quant (else listed)")
+    a = ap.parse_args(argv)
+    try:
+        out = look(a.source, a.quant)
+    except (ValueError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=1))
+    return 0 if out.get("ok", True) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

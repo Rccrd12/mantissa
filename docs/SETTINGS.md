@@ -60,6 +60,10 @@ What the setup writes into the config's `"args"`, and why:
 | `--experts-from-gguf auto` | auto | the experts read straight from the GGUF into RAM (18 GiB, which a 32 GB PC holds whole) |
 | `MANTISSA_SPILL` (environment; the Models page's **Low memory**) | 0 | `1`: the experts in RAM give their pages back when the free RAM falls under `MANTISSA_SPILL_LOW_GB` (default max(4, 10% of the RAM)), also while the model is idle: the ones the GPU's cache holds first, then the least used, read from the model file if routed and read back in, the most used first, once the free RAM is 1.25 GiB over that floor (until it is 1 GiB over it). With it on, a single GPU under Windows registers 20% of the RAM with CUDA instead of 40% (`MANTISSA_PIN_LIMIT_GB` still decides), since registered experts can't be given back. For a PC used for other things while the model is loaded: with every expert locked, a loaded model left the 32 GB laptop 3.3 GB free and Windows paged the user's programs out, so the PC stuttered |
 | `--ple-io direct --ple-inflight 256` | on | the per-layer n-gram table (the second GGUF shard) read row by row, unbuffered, 256 rows in flight |
+| `MANTISSA_PLE_RAM` (environment) | auto | the n-gram table read into RAM, when the RAM left after the experts holds it with 6 GB to spare, on a thread of its own while the rows keep coming from the drive: each verify window then stops waiting for the drive (on a cloud A100 with a slow disk 1-6 ms a window). `0` never, `1` whenever the RAM can be allocated; Low memory (`MANTISSA_SPILL=1`) keeps it on the drive |
+| `MANTISSA_PLE_OVERLAP` (environment) | 1 | a verify window starts while its n-gram rows are still being read, and waits for them only at layer 1, which uses them: the embedding and layer 0 hide the read; the same rows. On the A100 with the table on the drive, 16 GB: 129.0 / 150.0 tok/s instead of 121.9 / 139.0, 24 GB: 164.7 / 211.3 instead of 156.7 / 203.4. `0`: read before the window, as before |
+| `MANTISSA_LOOKUP_ALONE` (environment) | 1 | with drafting off, prompt lookup drafts on its own, windows up to 8 tokens, without running the MTP drafter for a first guess each round; the same tokens, +3% on the A100 at 24 GB. `0`: as before |
+| `MANTISSA_LOOKUP_MAX_T` (environment) | 2 more than the MTP's windows, 8 with drafting off | prompt-lookup windows up to this many tokens, at most 8; the draft policy takes a long one only where it pays, and the verifier keeps the same tokens |
 | `--ple-gguf F` | the quant's shard 2 (IQ4_NL, 11.5 GB) | the n-gram table's file. `./mantissa.sh --setup --ngram-table q8_0` downloads unsloth's Q8_0 copy (21.8 GB, relative RMSE against the BF16 original 0.0053 instead of 0.0758) and points here at it; read from the SSD row by row, it takes disk, not RAM. A setup again keeps the choice. On the 8 GB laptop it decoded as fast as IQ4_NL and its agreement with llama.cpp was the same within noise, so IQ4_NL stays the default |
 | `--cuda-loading lazy` | lazy | CUDA modules loaded on first use: eager loading also loads all of cuBLAS at the first prompt (+1.9 GB of RAM and ~240 MB of VRAM on the laptop) |
 | `--vision` | when the picture encoder is installed | the server takes images; the encoder borrows VRAM from the expert cache only while it runs |
@@ -278,6 +282,19 @@ at once: on the laptop (JSON, IQ3_XXS) 38.9 -> 36.3 ms a window; more blocks tak
 (`MANTISSA_PCIE_SIDE=0`: the copy after the VRAM experts, as before); the same bits. Elsewhere it stays off (without the tensor cores, at
 0.55: JSON +4.8%, conversation -6%); `MANTISSA_PCIE_FRAC_NATIVE=x` sets the default share.
 
+**A card that holds every expert: the window without the host.** In a decode window each of the 40 layers stops at
+its router, hands the routed experts to the host, and waits for the host's plan of where each one runs (VRAM, PCIe or
+the CPU), even on a card where all of them are in VRAM and the CPU has nothing to compute. When the residency table
+has every expert in VRAM as a window starts, the window now runs a graph of its own, as Strata's and Basalt's
+zero-doorbell window (MIT): each layer's plan is built on the GPU from the device's copy of the table, the VRAM
+experts write their rows straight into the combine's input, and nothing waits for the host between the embedding and
+the head. The same experts run on the GPU as in the window that asks the host, so the tokens are the same. The table
+is read before every window, so a card that lends slots to a long prompt or to the picture encoder, or swaps an expert
+in, takes the window of before until the table is whole again; a layer split keeps it always. The engine prints
+`every expert in VRAM: the windows run without the host between layers` the first time, and the decode timing line
+counts the windows that did. `MANTISSA_VERIFY_ALL_RESIDENT=0` turns it off (an A/B arm). The plan built on the GPU
+(this window's, and `MANTISSA_VERIFY_DEVICE_PLAN=1`'s) takes a thread an entry instead of one thread for the layer.
+
 **The CPU's i-quant rows on AVX-VNNI.** On a CPU with AVX-VNNI (Intel Core 12th gen and Core Ultra, AMD Zen 5) the
 IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S and IQ4_XS expert rows add each token's products with one `vpdpwssd`, as the K-quant
 rows already did; the same bits. An IQ3_XXS expert routed by one token of the window (on JSON most of the CPU's) takes
@@ -318,6 +335,29 @@ activations sit in shared memory without bank conflicts, the up step keeps its a
 the window's sums together, and both steps are built once a window size so a chunk's dots run side by side: on the
 laptop (IQ3_XXS, JSON) down + up went from 5.4 to 4.5 ms a round, the same bits. `MANTISSA_HC_UP_REG=0` brings back
 the up step of shared-memory reads, `MANTISSA_HC_STATIC_T=0` the window size read at run time.
+Three more kernels for the same read issue a block's loads together instead of a row at a time, and write the same
+bits: `MANTISSA_HC_DOWN_QS` splits each down row's chunks over a block's warps (1, 2 or 4 rows a block, 0 the tiles
+above), `MANTISSA_HC_UP_PF` loads 4, 8 or 16 rows of the up step ahead of their sums (0 the up step above), and
+`MANTISSA_HC_NORM_REG=1` keeps the norm's products in registers. The first two take one value, or eight separated by
+commas, one a window size. All three are on for Qwen4 35B-A3B (2 rows a block up to 2 tokens, then 4; 8 rows ahead;
+the norm in registers); `MANTISSA_HC_DOWN_QS=0 MANTISSA_HC_UP_PF=0 MANTISSA_HC_NORM_REG=0` brings back the kernels of
+before. `fused_gr_bench` (a test target) times every choice on the card, checks the bits, and prints the fastest as
+these variables.
+
+**Reading a prompt: three parts from Strata** ([Strata](https://github.com/Niko1221/Strata), MIT), each against the path
+it replaced on the card by `pf_hc_gdn_parity`:
+
+* The hyper-connection read's up projection and its mix are one kernel, so the 4 x n_embd floats per token the
+  projection wrote and the mix read back are never stored. `MANTISSA_HC_UPMIX=0` keeps the cuBLAS projection and the
+  mix; `MANTISSA_HC_UPMIX_MIN_T` (33) is the shortest chunk that takes it.
+* The GDN recurrence takes the value heads of a key head in one thread, its inputs copied in blocks of 8 tokens while
+  the block before computes, and its norm a warp per head: the same bits. `MANTISSA_GDN_KEYHEAD=0` keeps the
+  pipelined kernel, `MANTISSA_GDN_PIPELINE=0` the columns kernel of before, `MANTISSA_GDN_NORM_WARP=0` the block norm.
+* The first chunk's PLE rows are read from the SSD while layer 0 runs, not before it: the same rows.
+  `MANTISSA_PLE_BESIDE=0` reads them first, as before.
+
+`MANTISSA_PREFILL_TIMING=1` prints the GPU time of each phase per prompt, with Strata's names (`STRATA_PREFILL_TIMING`),
+the hyper-connection read in its parts and its write on a line of their own.
 
 ## The MoE engine
 

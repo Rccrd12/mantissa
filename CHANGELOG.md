@@ -9,6 +9,16 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.2 (not released yet)
 
+**Another model, from the app.** On the Models page, Add a model › From Hugging Face or a file takes a repository
+(`ORG/NAME`, `ORG/NAME:QUANT`, a huggingface.co or hf.co link) or a `.gguf` on this PC, reads its header alone and says
+before any download whether Mantissa runs it, on which engine, and what is missing when it doesn't; Download and set
+up does the rest. The setup window's card has the same field (Other model), and the terminal `--add-model SOURCE`.
+Qwen4, Gemma 4 and Inkling files go through their own setup; other mixture-of-experts models the MoE engine composes
+(`qwen3moe` and `deepseek2` checked, others with a warning) get a config of their own, their tokenizer and chat
+template written from the GGUF (new pre-tokenizers: Qwen2, GLM-4/5, DeepSeek-V3, Flint), text only and without a drafter, not
+measured by Mantissa. A dense model is refused. `ollama pull hf.co/ORG/NAME:QUANT` against Mantissa does the same.
+[MODELS.md](docs/MODELS.md#another-model).
+
 **Qwen4-35B-A3B on cards from 16 GB: prompts read 15-20% faster.** The setup now gives every card `--prefill auto`,
 the largest prompt chunk the expert cache can lend, as it already did up to 12 GB; from 16 GB it wrote chunks of 2048.
 Measured on a cloud RTX PRO 6000 acting as 16, 24 and 96 GB cards (UD-IQ4_XS, DFlash 2, before 2.0.1's fused prompt
@@ -21,6 +31,59 @@ conversation, so a coding agent and its subagents, each answered in turn, read t
 every turn. The conversation a request would overwrite is now set aside in RAM and copied back when it returns, in
 about 50 ms, up to `MANTISSA_PARK_GB` (2 GB by default, `0` off). On the 8 GB laptop with 3 agents
 (`tools/agent_bench.py`): 37.1 tok/s written instead of 17.5, a turn's median 10.0 s instead of 40.5, the same answers. [SETTINGS.md](docs/SETTINGS.md#several-conversations-at-once).
+
+**Qwen4-35B-A3B: long prompts read 9-10% faster, the same answers.** Three parts of Strata's prompt path (MIT): the
+GDN recurrence takes the value heads of a key head in one thread, the hyper-connection read computes its up projection
+and its mix in one kernel without storing the intermediate, and the first chunk's PLE rows are read from the SSD while
+layer 0 runs. On the 8 GB laptop (RTX 5070 Laptop, GSQ-RCO IQ3_XXS, the app's config), warm, three interleaved pairs,
+prompt tok/s:
+
+| | 2,535 tokens | 6,668 | 21,052 |
+|---|---:|---:|---:|
+| now | **1288** | **1891** | **2050** |
+| before | 1186 | 1720 | 1883 |
+
+Decode is unchanged (83.7 against 82.8 tok/s). The new kernels give the old ones' bits on the laptop
+(`pf_hc_gdn_parity`: the GDN state and output, and the mix, at every chunk size), and with the expert tier frozen the
+answers were the same. `MANTISSA_HC_UPMIX=0`, `MANTISSA_GDN_KEYHEAD=0` and `MANTISSA_PLE_BESIDE=0` keep each part of
+before. [SETTINGS.md](docs/SETTINGS.md#for-developers-the-qwen4-engines-internals).
+
+**Qwen4-35B-A3B on a card that holds every expert: no stop at the host between layers.** With every expert in VRAM,
+the engine still asked the host at each layer of a verify window where each routed expert was, and waited for the
+answer. Now such a window builds that plan on the GPU and runs from the first layer to the head without the host, as
+Strata's and Basalt's engines do (ported from Strata, MIT); any expert missing from VRAM, or a layer split, and the
+window runs as before. The same tokens. On a cloud A100 acting as a 24 GB card (UD-IQ4_XS, Drafting on, the client of
+[docs/models](docs/models/qwen4-35b-a3b.md)): 132 tok/s on mixed prompts instead of 112 and 185 on code instead of
+163 (`--bench`: 187 instead of 174), where Strata 0.2.29 decodes 158 and 183 and llama.cpp 88 and 100; on an L4
+(22.5 GB, GSQ-RCO IQ3_XXS), a slower GPU, 99 instead of 95 and 142 instead of 128. `MANTISSA_VERIFY_ALL_RESIDENT=0`:
+off. [SETTINGS.md](docs/SETTINGS.md).
+
+**Qwen4-35B-A3B: the n-gram table in RAM when it fits.** Each verify window read its rows of the 11.5 GB n-gram table
+from the drive and waited for them: on a slow disk 1-6 ms a window, the whole gap to Strata on mixed prompts. When the
+RAM left after the experts holds the table with 6 GB to spare, the engine now reads it into RAM at the start, in the
+background while the rows keep coming from the drive. The same rows, so the same tokens. On the cloud A100 as a 24 GB
+card (UD-IQ4_XS, Drafting on): a window's host time 0.045 ms instead of 0.31, 167.9 tok/s on mixed prompts instead of
+164.9 and 212.2 on code instead of 210.4, with that runtime's disk fast; Strata 0.2.29 decodes 158 and 183 there.
+`MANTISSA_PLE_RAM=0` keeps it on the drive, `1` reads it whenever the RAM can be allocated; Low memory keeps it on
+the drive. [SETTINGS.md](docs/SETTINGS.md).
+
+**Qwen4-35B-A3B: the n-gram rows read while the window runs.** When the table stays on the drive, a verify window no
+longer waits for its rows before it starts: the first layer runs while they are read, and the window waits for them
+only where they are used. The same rows, so the same tokens. On the A100 as a 24 GB card (UD-IQ4_XS): 164.7 tok/s on
+mixed prompts instead of 156.7 and 211.3 on code instead of 203.4, the answers identical; as a 16 GB card 129.0 and
+150.0 instead of 121.9 and 139.0. `MANTISSA_PLE_OVERLAP=0` turns it off. [SETTINGS.md](docs/SETTINGS.md).
+
+**Qwen4-35B-A3B: prompt lookup with drafting off.** With Drafting off, a window can still take the tokens that repeat
+from the prompt, in windows of up to 8 tokens, verified as always, so the answer is the same. On the A100 as a 24 GB card: 112.2 tok/s on mixed
+prompts instead of 108.8 and 117.9 on code instead of 114.2, the answers identical; Strata 0.2.29 with drafting off
+decodes 106.2 and 127.7 there. `MANTISSA_LOOKUP_ALONE=0` turns it off. [SETTINGS.md](docs/SETTINGS.md).
+
+**Qwen4-35B-A3B: the hyper-connection read 1.6-1.7 times faster, the same bits.** Its kernels waited on VRAM one row
+at a time; now a block's loads go out together, and every sum keeps its order, so every token comes out the same. The
+read alone on an A100: 22.6 us instead of 37.3 at one token a window, 38.1 instead of 65.7 at eight. On the A100 as a
+24 GB card (UD-IQ4_XS, the same client): 129 tok/s on mixed prompts instead of 111 and 193 on code instead of 163,
+with Drafting on; 97 instead of 88 without a drafter. `MANTISSA_HC_DOWN_QS=0 MANTISSA_HC_UP_PF=0
+MANTISSA_HC_NORM_REG=0`: the kernels of before. [SETTINGS.md](docs/SETTINGS.md).
 
 ## 2.0.1 (2026-12-10)
 

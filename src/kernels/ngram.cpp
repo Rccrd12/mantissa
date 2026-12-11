@@ -8,6 +8,12 @@
 
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <new>
+#include <thread>
 #include <vector>
 #include <stdexcept>
 #include <string>
@@ -17,6 +23,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <fcntl.h>
 #endif
 
 namespace strata::kernels {
@@ -343,6 +351,20 @@ struct PleTable::Impl {
     uint32_t row_bytes = PLE_ROW_BYTES;
     float scale = 1.0f;
     uint8_t raw[PLE_N_HEADS * PLE_HEAD_DIM * 4] = {};   // the widest row (F32, 160) times 16
+    // where the table is in its file, for `load_ram`; and the table read into RAM, once it is (`data` points here)
+    std::string path;
+    uint64_t table_offset = 0;
+    std::unique_ptr<uint8_t[]> ram;
+    // `load_ram`'s reader thread fills `ram_next`; the gathering thread takes it over between tokens (`adopt_ram`)
+    std::unique_ptr<uint8_t[]> ram_next;
+    std::thread loader;
+    std::atomic<bool> ram_stop{false};
+    std::atomic<int> ram_state{0};   // 0 not asked, 1 reading, 2 read, 3 failed
+    // `issue_batch`/`collect_batch`: a window's rows in flight (`pending` with `batch`), their raw bytes and indices
+    bool batch = false;
+    size_t batch_n = 0;
+    std::vector<uint8_t> batch_raw;
+    std::vector<uint32_t> batch_rows;
 };
 
 PleTable::PleTable() : impl_(new Impl) {}
@@ -419,6 +441,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
+    impl_->path = gguf_path;
+    impl_->table_offset = impl_->file->data_start() + t->offset;
     if (io.mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
         // the table can enter this process's working set or the file cache through it.
@@ -439,14 +463,92 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
 }
 
 void PleTable::close() {
+    if (impl_->loader.joinable()) {
+        impl_->ram_stop.store(true);
+        impl_->loader.join();
+    }
+    impl_->ram_state.store(0);
+    impl_->ram_next.reset();
+    impl_->ram.reset();
     impl_->reader.close();
     impl_->pending = false;
+    impl_->batch = false;
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
     impl_->data = nullptr;
     impl_->n_rows = 0;
 }
+
+bool PleTable::load_ram(std::string& err) {
+    if (impl_->loader.joinable() || impl_->ram) return true;
+    if (impl_->n_rows == 0 || impl_->path.empty()) { err = "the n-gram table is not open"; return false; }
+    const uint64_t need = impl_->n_rows * (uint64_t) impl_->row_bytes;
+    std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t) need]);
+    if (!buf) { err = "no " + std::to_string(need >> 20) + " MiB of RAM for the n-gram table"; return false; }
+    impl_->ram_next = std::move(buf);
+    impl_->ram_stop.store(false);
+    impl_->ram_state.store(1);
+    Impl* im = impl_;
+    impl_->loader = std::thread([im, need] {
+        const auto t0 = std::chrono::steady_clock::now();
+#if defined(_WIN32)
+        // the path is UTF-8 (as DirectFile reads it); "S": a sequential read, the cache lets its pages go sooner
+        std::wstring wpath((size_t) std::max(MultiByteToWideChar(CP_UTF8, 0, im->path.c_str(), -1, nullptr, 0), 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, im->path.c_str(), -1, wpath.data(), (int) wpath.size());
+        std::FILE* f = _wfopen(wpath.c_str(), L"rbS");
+#else
+        std::FILE* f = std::fopen(im->path.c_str(), "rb");
+#endif
+        bool ok = f != nullptr;
+#if defined(_WIN32)
+        ok = ok && _fseeki64(f, (long long) im->table_offset, SEEK_SET) == 0;
+#else
+        ok = ok && fseeko(f, (off_t) im->table_offset, SEEK_SET) == 0;
+        if (ok) (void) posix_fadvise(fileno(f), (off_t) im->table_offset, (off_t) need, POSIX_FADV_SEQUENTIAL);
+#endif
+        uint64_t got = 0;
+        constexpr uint64_t kChunk = 64ull << 20;   // sequential reads of 64 MiB: the drive's full speed
+        while (ok && got < need && !im->ram_stop.load(std::memory_order_relaxed)) {
+            const size_t n = std::fread(im->ram_next.get() + got, 1, (size_t) std::min<uint64_t>(kChunk, need - got), f);
+            if (n == 0) break;
+#if !defined(_WIN32)
+            // the copy is ours now: the file's pages leave the cache instead of holding the table twice
+            (void) posix_fadvise(fileno(f), (off_t) (im->table_offset + got), (off_t) n, POSIX_FADV_DONTNEED);
+#endif
+            got += n;
+        }
+        if (f != nullptr) std::fclose(f);
+        if (im->ram_stop.load()) return;
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (got != need) {
+            std::fprintf(stderr, "mantissa: the n-gram table stays on the drive: read %llu of %llu bytes of %s\n",
+                         (unsigned long long) got, (unsigned long long) need, im->path.c_str());
+            im->ram_state.store(3, std::memory_order_release);
+            return;
+        }
+        std::fprintf(stderr, "mantissa: the n-gram table is in RAM: %.2f GiB read in %.1f s (%.2f GiB/s)\n",
+                     (double) need / (1024.0 * 1024 * 1024), s, s > 0 ? (double) need / (1024.0 * 1024 * 1024) / s : 0.0);
+        im->ram_state.store(2, std::memory_order_release);
+    });
+    return true;
+}
+
+void PleTable::adopt_ram() const {
+    // between tokens only (no row read pending), on the thread that gathers: from here every row is a copy out of RAM
+    if (impl_->pending || impl_->ram || impl_->ram_state.load(std::memory_order_acquire) != 2) return;
+    impl_->loader.join();
+    impl_->reader.close();
+    delete impl_->file;
+    impl_->file = nullptr;
+    impl_->ram = std::move(impl_->ram_next);
+    impl_->data = impl_->ram.get();
+    impl_->mode = PleIo::Mmap;
+}
+
+uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->row_bytes; }
+bool PleTable::in_ram() const { return (bool) impl_->ram; }
+int PleTable::ram_state() const { return impl_->ram ? 2 : impl_->ram_state.load(std::memory_order_acquire); }
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
 PleIo PleTable::mode() const { return impl_->mode; }
@@ -478,6 +580,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
 }
 
 bool PleTable::issue(const uint32_t* rows16) {
+    adopt_ram();
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
     if (impl_->mode == PleIo::Direct) {
         if (impl_->pending) return false;              // one token in flight per table
@@ -503,7 +606,7 @@ bool PleTable::issue(const uint32_t* rows16) {
 }
 
 bool PleTable::collect(float* out2560, std::string& err) {
-    if (!impl_->pending) { err = "PleTable::collect without issue"; return false; }
+    if (!impl_->pending || impl_->batch) { err = "PleTable::collect without issue"; return false; }
     impl_->pending = false;
     if (impl_->mode == PleIo::Direct) {
         if (!impl_->reader.collect(impl_->ticket, err)) return false;
@@ -519,6 +622,7 @@ bool PleTable::collect(float* out2560, std::string& err) {
 
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
+    adopt_ram();
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
         std::vector<uint8_t> raw(n * impl_->row_bytes);
@@ -531,6 +635,39 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         return true;
     }
     for (size_t i = 0; i < n; ++i) read_row(rows[i], out + i * impl_->head_dim);
+    return true;
+}
+
+bool PleTable::issue_batch(const uint32_t* rows, size_t n_tokens, std::string& err) {
+    if (impl_->pending) { err = "PleTable::issue_batch while rows are in flight"; return false; }
+    adopt_ram();
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    impl_->batch_n = n;
+    if (impl_->mode == PleIo::Direct) {
+        impl_->batch_raw.resize(n * impl_->row_bytes);
+        impl_->ticket = impl_->reader.issue(rows, n, impl_->batch_raw.data());
+    } else {
+        impl_->batch_rows.assign(rows, rows + n);
+    }
+    impl_->pending = true;
+    impl_->batch = true;
+    return true;
+}
+
+bool PleTable::collect_batch(float* out, std::string& err) {
+    if (!impl_->pending || !impl_->batch) { err = "PleTable::collect_batch without issue_batch"; return false; }
+    impl_->pending = false;
+    impl_->batch = false;
+    const size_t n = impl_->batch_n;
+    if (impl_->mode == PleIo::Direct) {
+        if (!impl_->reader.collect(impl_->ticket, err)) return false;
+        for (size_t i = 0; i < n; ++i)
+            ple_dequant_row(impl_->type, impl_->batch_raw.data() + i * impl_->row_bytes, impl_->head_dim, impl_->scale,
+                            out + i * impl_->head_dim);
+        impl_->bytes_read += (uint64_t) n * impl_->row_bytes;
+        return true;
+    }
+    for (size_t i = 0; i < n; ++i) read_row(impl_->batch_rows[i], out + i * impl_->head_dim);
     return true;
 }
 
@@ -551,6 +688,7 @@ std::string PleTable::io_report() const {
 }
 
 void PleTable::gather(const uint32_t* rows16, float* out2560) const {
+    adopt_ram();
     if (impl_->mode == PleIo::Direct) {
         // `gather` stays const for its existing callers; the reader's state is the table's I/O state.
         PleTable* self = const_cast<PleTable*>(this);

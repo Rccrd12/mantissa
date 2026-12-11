@@ -454,6 +454,10 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
         "expert_avg_bytes": int(expert_avg), "routed_bytes_a_token": int(expert_avg * k_used * len(moe_layers)),
         "kv_bytes_a_token": kv_tok, "context": context, "kv_bytes_at_context": kv_ctx, "cards": cards,
         "unknown_types": dict(unknown_types),
+        # the tokenizer the server would read (strata_tokenizer: its model and pre-tokenizer) and whether the file
+        # carries a chat template
+        "tokenizer": {"model": md.get("tokenizer.ggml.model"), "pre": md.get("tokenizer.ggml.pre"),
+                      "chat_template": bool(md.get("tokenizer.chat_template"))},
         "types": dict(Counter(t.type_name for t in tensors if "_exps.weight" in t.name)),
         "types_dense": dict(Counter(t.type_name for t in tensors
                                     if "_exps" not in t.name and len(t.shape) >= 2 and t.name.endswith(".weight"))),
