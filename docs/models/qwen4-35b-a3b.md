@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on Mantissa: the full guide
 
-[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen; 35B parameters, 3B active, Apache 2.0) runs on Mantissa's `mantissa` engine from a GGUF as it is: [unsloth's](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), ISTA-DASLab's GSQ-RCO, or a fine-tune. It is made for one 8 GB GPU with 16–32 GB of RAM. With the setup's choice on 8 GB, **GSQ-RCO IQ3_XXS** and Drafting Auto, Mantissa writes code at 93 tok/s on an 8 GB laptop GPU and decodes chat at 69–84 tok/s. On the same file Strata 0.2.29 with DFlash 2 decodes 66–84, Unsloth Studio 30–31 and llama.cpp 28.
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen; 35B parameters, 3B active, Apache 2.0) runs on Mantissa's `mantissa` engine from a GGUF as it is: [unsloth's](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), ISTA-DASLab's GSQ-RCO, or a fine-tune. It is made for one 8 GB GPU with 16–32 GB of RAM. With the setup's choice on 8 GB, **GSQ-RCO IQ3_XXS**, measured with Drafting Auto, Mantissa writes code at 93 tok/s on an 8 GB laptop GPU and decodes chat at 69–84 tok/s. On the same file Strata 0.2.29 with DFlash 2 decodes 66–84, Unsloth Studio 30–31 and llama.cpp 28.
 
 Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkling-2-mini.md) · every flag: [SETTINGS.md](../SETTINGS.md#qwen4-35b-a3b) · the setup in detail: [SETUP.md](../SETUP.md)
 
@@ -32,7 +32,7 @@ Qwen4-35B-A3B is a 35B mixture of experts: 40 layers of 256 experts, 8 per token
 
 Mantissa is built for that card:
 
-* **Drafting Auto.** Two drafters, the MTP drafter from Qwen's updated layer and DFlash 2, take turns by the text, and the model checks every drafted token.
+* **Two drafters.** DFlash 2 drafts by default. The MTP drafter from Qwen's updated layer stays installed, so Drafting Auto on the Models page can take turns between them by the text. The model checks every drafted token.
 * **The expert cache follows the conversation.** The experts the text uses most move into VRAM as it goes, and the CPU computes the ones that miss.
 * **Prompts in Strata's fused int8 kernels,** in chunks of equal size: up to 29% faster than before 2.0.1.
 * **Long contexts on a small card.** The KV cache is 4-bit and all in VRAM up to 128K on 8 GB, and streams from RAM beyond, up to 1M.
@@ -222,7 +222,7 @@ Only this way compiles anything: the first run takes 20–40 minutes, most of it
 3. It recommends a quant for your card and RAM (ISTA-DASLab's GSQ-RCO IQ3_XXS on 8 GB, 27.1 GB in two files), shows the files and downloads them only when you answer `y`, then checks each against its published sha256.
 4. It builds the pack, the engine's index of the files plus the MTP drafter, from the MTP layer Qwen updated on 2026-12-07 (2.0 GB, the same file for every quant, shown and asked first; `--mtp-from-model` uses the one in the model's file).
 5. It offers the picture encoder.
-6. It offers the DFlash 2 drafter (0.8 GB, sha256-checked). With both drafters on the PC, Drafting Auto picks one by the text; `--no-dflash2` skips it, and the MTP drafter drafts alone.
+6. It offers the DFlash 2 drafter (0.8 GB, sha256-checked). With both drafters on the PC, DFlash 2 drafts and Drafting Auto stays on the Models page; `--no-dflash2` skips it, and the MTP drafter drafts alone.
 7. It offers to measure whether the drafter makes answers faster on this PC, 1–2 minutes with the model loaded twice (`--drafting on` drafts without measuring).
 8. It offers to tune Mantissa for this PC, about 5 minutes with the PC busy, no by default (`--tune-pc` measures without asking).
 9. It starts the dashboard on http://127.0.0.1:8080.
@@ -255,7 +255,7 @@ Qwen4-35B-A3B has 40 layers of 256 experts, 8 of them per token. The experts are
 1. **The experts live in RAM, read straight from the GGUF.** Nothing is converted. On Windows at most 40% of the RAM is registered with CUDA, and the rest is locked, because Windows counts registered memory against the GPU.
 2. **A VRAM cache of the experts in use, which moves as the conversation goes.** Every round the adaptive tier swaps up to 24 experts towards the ones the text is using. With it off, decode is about a quarter slower. Which experts start in VRAM comes from a profile written by the setup, or from your own routing traces (`tools/make_profile.py`).
 3. **The CPU computes the experts that miss.** It runs them from RAM with AVX2 / AVX-VNNI kernels, bit for bit ggml's. A share goes over PCIe instead, as the engine measures at start. The GPU's own layers run as CUDA graphs.
-4. **A drafter proposes tokens, and the model checks them all at once.** There are two. The MTP drafter is built by the setup, with its experts in 2 bits, from the layer Qwen updated on 2026-12-07, and proposes 2 tokens a round (`--mtp-from-model` builds it from the layer in the model's own file). DFlash 2, RadixArk's drafter for this model (0.8 GB), proposes up to 8 a round and leads on predictable text such as JSON. With both on the PC, Drafting Auto takes turns between them by the text; Drafting on the Models page also offers either one alone, or off. Either drafter's output head reads only the 33,044 most useful rows of the vocabulary, and the check still scores all of it.
+4. **A drafter proposes tokens, and the model checks them all at once.** There are two. The MTP drafter is built by the setup, with its experts in 2 bits, from the layer Qwen updated on 2026-12-07, and proposes 2 tokens a round (`--mtp-from-model` builds it from the layer in the model's own file). DFlash 2, RadixArk's drafter for this model (0.8 GB), proposes up to 8 a round and leads on predictable text such as JSON. With both on the PC, DFlash 2 drafts; Drafting on the Models page also offers Auto, which takes turns between them by the text, the MTP drafter alone, or off. Either drafter's output head reads only the 33,044 most useful rows of the vocabulary, and the check still scores all of it.
 5. **The KV cache takes as little memory as the context allows.** It is INT8 while it fits a small share of the VRAM, about 20K tokens on 8 GB. Past that it is 4-bit and all in VRAM, up to 128K on 8 GB: NVFP4 on the RTX 50 series, the format Qwen4 was trained for, and q4_0 on other cards. Past that too it is INT8 again, with a window of recent tokens in VRAM (`--kv-resident`) and the rest in RAM, whose copy only grows as the conversation reaches it.
 
 The model is computed as the GGUF holds it, with no pruning and no requantizing: only the drafter's experts are 2-bit. Every draft is checked by the model, so drafting doesn't change the answer. The one exception is a near tie between two tokens, where the different window shapes can round the other way.
