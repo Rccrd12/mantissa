@@ -785,6 +785,7 @@ def paging_table(path: Path, res: dict) -> None:
         return
     print("\npaging during each answer: pages read from disk (total, most in a second), least MB available; "
           "* = more than 25% off its arm's median")
+    per_arm: dict = {}
     for key, rs in res.items():
         v = [r["tps"] for r in rs if r.get("tps")]
         med = statistics.median(v) if v else None
@@ -798,6 +799,13 @@ def paging_table(path: Path, res: dict) -> None:
             off = "*" if med and r.get("tps") and abs(r["tps"] / med - 1) > 0.25 else " "
             print(f"  {key:16} c{r['cycle']} {r.get('tps') or 0:7.1f} tok/s{off} {pages:9.0f} pages {peak:7.0f}/s max "
                   f"{avail:7.0f} MB min")
+            arm = key.split("|")[0]
+            if not key.split("|")[1].startswith("_"):   # (the measured answers only)
+                tot = per_arm.setdefault(arm, [0.0, float("inf"), 0])
+                tot[0], tot[1], tot[2] = tot[0] + pages, min(tot[1], avail if w else tot[1]), tot[2] + 1
+    print("per arm, measured answers: pages read from disk in all, the least MB available in any")
+    for arm, (pages, avail, n) in per_arm.items():
+        print(f"  {arm:12} {pages:10.0f} pages over {n} answers, {avail:7.0f} MB min")
 
 
 def worst_stretch(path: Path, span: int = 128) -> float | None:
