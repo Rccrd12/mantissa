@@ -4238,14 +4238,18 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
             kept.append(k)
     kept += keep_server_settings(cfg, old, a)
     port = cfg["port"]
-    # (2.0.1: with the MTP drafter built from Qwen's updated MTP layer and DFlash 2 both on the PC, the two take turns
-    #  by the text - Drafting Auto, the engine's --draft-switch; the MTP's windows its own 3, the engine's default
+    # (2.0.1 until 2026-12-11: with the MTP drafter built from Qwen's updated MTP layer and DFlash 2 both on the PC,
+    #  the two took turns by the text - Drafting Auto, the engine's --draft-switch; the MTP's windows its own 3, the engine's default
     #  there.  On the 8 GB laptop, GSQ-RCO IQ3_XXS, tok/s, new MTP (spec 3, min-p 0.3) / Auto / DFlash 2: code 79.3 /
     #  81.1 / 68.4, chat 77.4 / 73.3 / 60.8, basalt-bench's conversation 78.6 / 75.5 / 81.0, prose 72.7 / 79.4 / 70.7,
     #  structured output 103.3 / 147.8 / 158.2.  Drafting off (--mtp-max-t 1) is left as it is)
+    # (2026-12-11: DFlash 2 alone, not Auto, where both drafters are on the PC.  Warm through the server on the 8 GB
+    #  laptop, tok/s, Auto / DFlash 2 / MTP: chat 72.8 / 66.8 / 74.5, prose 79.1 / 74.1 / 81.6, conversation 82.5 /
+    #  86.2 / 80.9, code 95.3 / 106.0 / 97.6, math 123.4 / 129.6 / 97.3, structured output 179.0 / 180.5 / 114.0,
+    #  means 105.4 / 107.2 / 91.0: each switch of drafter costs about a round.  The MTP stays loaded, so the Models
+    #  page still offers Auto)
     if "--dflash2" in args[:-1] and Q.mtp_source(pack / "mtp").get("layer") and \
             not ("--mtp-max-t" in args[:-1] and args[args.index("--mtp-max-t") + 1] == "1"):
-        args.append(DRAFT_SWITCH)
         cfg.pop("dflash2_off", None)                   # (DFlash 2 drafts: nothing waits switched off)
     # (a test's MANTISSA_BALLAST_MIB lasts only as long as the setup that set it: a setup again without it gives the
     #  card its VRAM back)
