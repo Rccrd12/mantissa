@@ -114,8 +114,17 @@ HELD = {   # (longctx ~20K tokens: the app's context is 32K or more)
              "output the tool call as JSON: {\"tool\": \"run_tests\", \"args\": {\"path\": \"tests/test_parser.py\"}}.",
     "think": "How many positive integers below 1000 are divisible by 3 or 5 but not by 15? Explain briefly.",
     "longctx": None,   # (built at run time: ~20K tokens of the repository's docs, then a question about them)
+    # (pre-registered 2026-12-11 before hot64-2's result: a long answer that changes kind six times, each part ~300
+    # tokens, so switching within the answer can pay off; the same paired 5% criterion as every held-out prompt)
+    "mixed2k": "Write a short guide to a rate limiter for a web API, in six parts with these exact headings. "
+               "1. Prose: about 220 words on what a token bucket is and why an API needs one. "
+               "2. Code: a Python class TokenBucket with allow(cost: int) -> bool, thread safe, with type hints and "
+               "docstrings. 3. JSON: a config object for five endpoints, each with path, method, capacity, "
+               "refill_per_second and burst. 4. Prose: about 220 words on choosing limits for free and paid users. "
+               "5. Code: pytest tests for TokenBucket covering refill, burst and concurrency. 6. JSON: an array of six "
+               "example log events, each with timestamp, client_id, endpoint, allowed and tokens_left.",
 }
-HELD_MAX = {"prose2": 768, "json2": 1024, "agent": 768, "think": 1536, "longctx": 512}
+HELD_MAX = {"prose2": 768, "json2": 1024, "agent": 768, "think": 1536, "longctx": 512, "mixed2k": 2048}
 HELD_THINK = ("think",)
 LONG_QUESTION = ("\n\nAbove are several documents of a project. Summarize in about 200 words what the project does, "
                  "then give a JSON object listing up to 8 settings it mentions, each with a one line description.")
