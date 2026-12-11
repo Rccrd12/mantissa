@@ -3100,6 +3100,21 @@ int main(int argc, char** argv) {
                     if (k_for(c) + keep <= sl) return true;
                 return false;
             };
+            // What a serve allocates after the cache whatever the prompt path does - the drafter's head (~140 MiB of
+            // Qwen3.8's DFlash 2 or MTP vocabulary) and ~192 MiB of cuBLAS and staging state - on top of the reserve, as
+            // Strata prices them: Qwen3.8 + DFlash 2 on the 8 GB laptop kept 331 MiB free and its third prompt, the first
+            // to use another expert type, failed out of memory in the prompt path.
+            {
+                const bool drafter = dflash2.on() || !o.mtp.empty();
+                const int64_t after_mib = 192 + (drafter ? 160 : 0);
+                const int64_t less = (after_mib << 20) / blob;
+                if (less > 0 && slots > less + 8) {
+                    std::fprintf(stderr, "mantissa generate: %lld MiB for what loads after the cache (%sbuffers): %lld -> %lld "
+                                         "slots\n", (long long) after_mib, drafter ? "the draft head, " : "",
+                                 (long long) slots, (long long) (slots - less));
+                    slots -= less;
+                }
+            }
             if (!can_lend(slots)) {
                 const int64_t own_mib = (int64_t) (strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_auto ? 1024 : o.prefill_chunk) >> 20);
                 // (measured on an 8 GB card at --prefill 512 --spec 4: the prompt path took its bytes_needed + ~180 MiB of
