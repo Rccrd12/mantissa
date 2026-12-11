@@ -557,6 +557,10 @@ void Dflash2Drafter::gemm(const Mat& m, const float* x, float* y, int T, cudaStr
 
 void Dflash2Drafter::restart(int64_t keep, const int32_t* toks) {
     if (!loaded_) return;
+    // rows still waiting (the last request's catch-up failed) belong to a turn the ring no longer follows, and a
+    // prompt's chunk rows may land over them: dropped, as drafts only ever lose context by it
+    pend_n_ = 0;
+    pend_tok_.clear();
     int64_t q = keep;
     while (q > 0 && keep - q < c_.window) {
         const size_t c = (size_t) ((q - 1) % cap_);
@@ -566,6 +570,37 @@ void Dflash2Drafter::restart(int64_t keep, const int32_t* toks) {
     h_pos_[1] = (int32_t) q;
     for (int64_t c = 0; c < cap_; ++c)   // (cells past `keep` belong to a turn that is not this one's)
         if (cell_pos_[(size_t) c] >= keep) cell_pos_[(size_t) c] = -1;
+}
+
+bool Dflash2Drafter::defer(int n, int64_t pos, const int32_t* toks, cudaStream_t s, std::string& err) {
+    if (n <= 0) return true;
+    if (!loaded_ || n > kPendRow) { err = "dflash2: a deferred commit outside the drafter's rows"; return false; }
+    // (not following on from the waiting rows, or no room left: those go in first)
+    if (pend_n_ > 0 && (pend_pos_ + pend_n_ != pos || kPendRow + pend_n_ + n > kTapRows) && !catch_up(s, err))
+        return false;
+    if (pend_n_ == 0) {
+        pend_pos_ = pos;
+        pend_tok_.clear();
+    }
+    const int64_t K = tap_ld();
+    if (cudaMemcpyAsync(taps_ + (size_t) (kPendRow + pend_n_) * K, taps_, (size_t) n * K * sizeof(float),
+                        cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+        err = "dflash2: a deferred commit's copy failed";
+        return false;
+    }
+    for (int i = 0; i < n; ++i) pend_tok_.push_back(toks != nullptr ? toks[i] : -1);
+    pend_n_ += n;
+    return true;
+}
+
+bool Dflash2Drafter::catch_up(cudaStream_t s, std::string& err, int* done) {
+    if (done) *done = 0;
+    if (pend_n_ == 0) return true;
+    // (rows past the window: a draft attends the last `window` positions only)
+    const int skip = std::max(0, pend_n_ - c_.window), n = pend_n_ - skip;
+    pend_n_ = 0;
+    if (done) *done = n;
+    return commit(kPendRow + skip, n, pend_pos_ + skip, pend_tok_.data() + skip, s, err);
 }
 
 bool Dflash2Drafter::commit(int row0, int n, int64_t pos, const int32_t* toks, cudaStream_t s, std::string& err) {

@@ -59,6 +59,7 @@ public:
 
     double lookup_rate(int match) const;   // current q for a match length
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens (this band's)
+    static int band_of(long long pos);     // the context band of position `pos` (set_context's)
 
     // ---- the cost-aware window (above)
     /// The next rounds' context length (the longest of a step's conversations): its band's costs from here. A band
