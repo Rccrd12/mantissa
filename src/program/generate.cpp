@@ -856,6 +856,20 @@ struct GpuStage {
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
 };
 
+/// MANTISSA_LOOKUP_ALONE (on by default): with drafting off, prompt lookup drafts on its own (see where `o.spec` is
+/// widened for it).  0: the lookup only where the MTP's first guess agrees, as before.
+bool lookup_alone_wanted() {
+    static const bool on = [] { const char* v = std::getenv("MANTISSA_LOOKUP_ALONE"); return v == nullptr || std::atoi(v) != 0; }();
+    return on;
+}
+
+/// MANTISSA_LOOKUP_MAX_T (unset: 2 more than the MTP's windows): prompt-lookup windows up to this many tokens, at most
+/// 8 (kVerifyMaxT), never fewer than the MTP's.  The draft policy still takes a long window only where it pays.
+int lookup_max_t_wanted(int mtp_t) {
+    static const int v = [] { const char* e = std::getenv("MANTISSA_LOOKUP_MAX_T"); return e ? std::atoi(e) : 0; }();
+    return std::min(v > 0 ? std::max(v, mtp_t) : mtp_t + 2, 8);   // kVerifyMaxT
+}
+
 // ---- issue #31: what the watchdog prints before it stops a stalled engine
 struct MemSample {
     unsigned long long faults = 0, rss_mib = 0, avail_mib = 0, commit_mib = 0;   // faults: hard (Linux) / all (Windows)
@@ -2023,8 +2037,16 @@ int main(int argc, char** argv) {
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
+        o.spec = lookup_max_t_wanted(o.spec);   // (MANTISSA_LOOKUP_MAX_T: longer lookup windows)
     }
+    // Drafting off (--mtp-max-t 1, no DFlash 2): prompt lookup is the only drafter, as in Strata with its drafting off -
+    // the MTP no longer runs a round for a first guess that only gated the lookup, a lookup is taken without it when
+    // the policy finds it pays, and its windows go up to 8 tokens (MANTISSA_LOOKUP_MAX_T says otherwise).  The verifier
+    // checks every draft, so the same tokens: on the A100 as a 24 GB card, windows up to 8, 112.2 / 117.9 tok/s (mixed /
+    // code) instead of 108.8 / 114.2, the same answers.  (The app's Drafting off runs --spec 3, which gave 5.)
+    // MANTISSA_LOOKUP_ALONE=0: as before.
+    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 1 && o.dflash2.empty() && lookup_alone_wanted())
+        o.spec = std::getenv("MANTISSA_LOOKUP_MAX_T") ? lookup_max_t_wanted(o.spec) : 8;   // kVerifyMaxT
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
         if (o.no_ple || o.ple_gguf.empty()) {
@@ -3620,6 +3642,30 @@ int main(int argc, char** argv) {
     }
 
     mem_mark("the expert cache and the graphs");
+    // The n-gram table into RAM when it fits next to everything above (the experts' RAM, the VRAM tier's copies,
+    // the graphs) with room to spare: each verify window then copies its rows out of RAM instead of waiting for the
+    // drive (on Colab's disk 1-6 ms a window, the whole gap to Strata on mixed prompts).  Read on a thread of its own
+    // while the rows keep coming from the drive.  MANTISSA_PLE_RAM=0 never, =1 whenever the RAM can be allocated.
+    if (!o.ple_gguf.empty() && ple_table.is_open()) {
+        const char* pr = std::getenv("MANTISSA_PLE_RAM");
+        // (Low memory, MANTISSA_SPILL=1, keeps the RAM for the PC's other programs: the table stays on the drive)
+        const char* sp = std::getenv("MANTISSA_SPILL");
+        const bool low_memory = sp != nullptr && *sp != 0 && std::atoi(sp) != 0;
+        const int want = pr != nullptr && *pr != 0 ? std::atoi(pr) != 0 : low_memory ? 0 : -1;
+        const unsigned long long table_mib = ple_table.table_bytes() >> 20;
+        const unsigned long long spare_mib = 6144 + (strata::core::qsa_kv_host_pending() >> 20);
+        const unsigned long long avail_mib = mem_sample().avail_mib;
+        if (want == 1 || (want == -1 && avail_mib >= table_mib + spare_mib)) {
+            if (ple_table.load_ram(err))
+                std::fprintf(stderr, "mantissa generate: n-gram table: reading its %.2f GiB into RAM (%.2f GiB available)\n",
+                             table_mib / 1024.0, avail_mib / 1024.0);
+            else
+                std::fprintf(stderr, "mantissa generate: n-gram table stays on the drive: %s\n", err.c_str());
+        } else if (want == -1) {
+            std::fprintf(stderr, "mantissa generate: n-gram table stays on the drive: %.2f GiB available, %.2f GiB needed "
+                                 "to hold it in RAM\n", avail_mib / 1024.0, (table_mib + spare_mib) / 1024.0);
+        }
+    }
     std::fprintf(stderr, "mantissa generate: session is up (engine %s)\n", STRATA_VERSION);
     auto run_head = [&](void* stream) -> bool {
         if (!native_head.loaded())
@@ -4348,6 +4394,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa serve: %s\n", err.c_str());
             return 1;
         }
+        // every expert in VRAM (a card that holds the model): the windows plan on the device and never ring the host
+        // (the verifier reads the table before each window; one GPU, the whole model only)
+        if (!host_res.empty()) ver.set_residency(host_res.data());
         if (s_df) {   // the windows and the prompt chunks write the block drafter's taps
             ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets);
             sp.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), strata::core::Dflash2Drafter::kTapRows,
@@ -4832,6 +4881,11 @@ int main(int argc, char** argv) {
         const int S = o.spec;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
         if (S_mtp < S && s_mtp) mtp.set_max_drafts(S_mtp - 1);
+        // drafting off with MANTISSA_LOOKUP_ALONE=1: no MTP round, the lookup alone (o.spec widened for it above)
+        const bool lookup_alone = s_mtp && !s_df && S_mtp == 1 && o.suffix_draft > 0 && lookup_alone_wanted();
+        if (lookup_alone)
+            std::fprintf(stderr, "mantissa serve: drafting off: prompt lookup drafts alone, windows up to %d tokens "
+                                 "(MANTISSA_LOOKUP_ALONE)\n", S);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
@@ -5829,7 +5883,7 @@ int main(int argc, char** argv) {
                 if (o.suffix_draft > 0 && !first_window && !force_end) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
-                    if (k > 0 && sbuf[0] == drafts[0]) {
+                    if (k > 0 && (lookup_alone || sbuf[0] == drafts[0])) {
                         const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                         if (pk.lookup) { T = pk.t; from_sfx = true; }
                     }
@@ -5941,7 +5995,7 @@ int main(int argc, char** argv) {
                 // chosen for; the MTP the others)
                 bool df_launched = false;
                 const bool df_next = s_both ? will_draft && dswitch.next() == strata::spec::DraftSwitch::kDflash2 : s_df;
-                const bool mtp_next = s_mtp && !df_next;
+                const bool mtp_next = s_mtp && !df_next && !lookup_alone;
                 if (s_df) {
                     if (df_now && !from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
                     bool ok = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
@@ -6012,6 +6066,9 @@ int main(int argc, char** argv) {
                 // round reads them back as context), on its stream while the block runs on the verifier's
                 if (s_both && df_next && drafted && !eos && produced_n < max_new)
                     drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err);
+                // (the lookup alone: no draft waited for the commit, so it is waited for here, after the host's printing,
+                //  before anything below reads the session)
+                if (lookup_alone && defer && drafted && !ver.finish_commit(err)) drafted = false;
                 if (s_df) {
                     df_n = df_launched ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(S - 1, 31)) : 0;
                     // the deferred commit is done before anything below reads the session (a checkpoint, the next
@@ -6265,9 +6322,11 @@ int main(int argc, char** argv) {
                 for (int st = 0; st < n_stages; ++st) {
                     const strata::core::Verifier& v = stage_ver(st);
                     const double w = v.windows > 0 ? (double) v.windows : 1.0;
-                    std::fprintf(stderr, "mantissa serve: stage %d: %lld windows; per window: wait for the GPU %.3f ms, "
-                                         "pool + plan %.3f ms, host staging %.3f ms, commit %.3f ms\n", st,
-                                 (long long) v.windows, v.ms_wait / w, v.ms_pool / w, v.ms_host / w, v.ms_commit / w);
+                    std::fprintf(stderr, "mantissa serve: stage %d: %lld windows (%lld all-resident); per window: wait for "
+                                         "the GPU %.3f ms, pool + plan %.3f ms, host staging %.3f ms, n-gram rows after the launch %.3f ms, "
+                                         "commit %.3f ms\n", st,
+                                 (long long) v.windows, (long long) v.windows_ar, v.ms_wait / w, v.ms_pool / w,
+                                 v.ms_host / w, v.ms_ple / w, v.ms_commit / w);
                 }
             if (g.n_qsa_layers() > 0 && ss.qsa_states[0].kv_mode == 1) {
                 // KV streaming, cumulative over the process: blocks the selections named vs blocks read from RAM
@@ -6730,6 +6789,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
         }
+        if (!host_res.empty()) ver.set_residency(host_res.data());   // (the all-resident window, as the server's)
         const bool use_mtp = !o.mtp.empty();
         const bool use_df = dflash2.on();
         // --draft-switch: both drafters follow every committed token; df_now: DFlash 2 drafted this round's window
@@ -7194,10 +7254,10 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < accepted_hist.size(); ++i) std::printf(" %zu:%lld", i, (long long) accepted_hist[i]);
         std::printf("\n");
         if (rounds > 0)
-            std::printf("%-24s wait for rings %.3f  pool %.3f  host %.3f  commit %.3f ms/round; CPU experts %.2f "
-                        "distinct / %.2f routed per layer\n",
+            std::printf("%-24s wait for rings %.3f  pool %.3f  host %.3f  commit %.3f ms/round; %lld of %lld windows "
+                        "all-resident; CPU experts %.2f distinct / %.2f routed per layer\n",
                         "verify window", ver.ms_wait / rounds, ver.ms_pool / rounds, ver.ms_host / rounds,
-                        ver.ms_commit / rounds,
+                        ver.ms_commit / rounds, (long long) ver.windows_ar, (long long) ver.windows,
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
         if (rounds > 0) {   // MANTISSA_VERIFY_PROFILE=1: the window's GPU stages, as the server's decode timing gives them

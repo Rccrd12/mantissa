@@ -171,6 +171,11 @@ public:
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
+    /// `gather_batch` in two halves, for a verify window: `issue_batch` starts the reads (from the drive they run on
+    /// the reader's thread) and returns at once, so the GPU can start the window; `collect_batch` waits for them and
+    /// writes the rows, the same bits as `gather_batch`. Nothing else may use the table in between.
+    bool issue_batch(const uint32_t* rows, size_t n_tokens, std::string& err);
+    bool collect_batch(float* out, std::string& err);
 
     /// Fault injection (Direct mode): every row read completes no earlier than `us` after issue.
     void set_injected_delay_us(double us);
@@ -181,6 +186,15 @@ public:
     /// plausible IQ4_NL, which is why the reader takes the offset from a real GGUF parse (`GgufFile`, the
     /// project's validated reader) and checks that the tensor exactly fills the rest of the file.
     bool open(const std::string& gguf_path, std::string& err);
+    /// Reads the whole table into RAM on a thread of its own (64 MiB sequential reads), while the rows keep coming
+    /// from the drive; the next gather after it is read takes it over, and every row is then a copy out of RAM: no
+    /// read from the drive while decoding, where each verify window waited for its rows (several ms a window on a
+    /// slow disk).  The RAM is allocated here, so false (with `err`) when it is not there.
+    bool load_ram(std::string& err);
+    uint64_t table_bytes() const;
+    bool in_ram() const;
+    /// 0 not asked, 1 reading, 2 in RAM, 3 the read failed (the rows stay on the drive)
+    int ram_state() const;
     void close();
     bool is_open() const;
     uint64_t rows() const;
@@ -206,6 +220,7 @@ public:
     PleIo mode() const;
 
 private:
+    void adopt_ram() const;   // takes over the table `load_ram` read, between tokens
     struct Impl;
     Impl* impl_ = nullptr;
 };
