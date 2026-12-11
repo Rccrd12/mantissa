@@ -41,6 +41,17 @@ card (UD-IQ4_XS, Drafting on): a window's host time 0.045 ms instead of 0.31, 16
 `MANTISSA_PLE_RAM=0` keeps it on the drive, `1` reads it whenever the RAM can be allocated; Low memory keeps it on
 the drive. [SETTINGS.md](docs/SETTINGS.md).
 
+**Qwen4-35B-A3B: the n-gram rows read while the window runs.** When the table stays on the drive, a verify window no
+longer waits for its rows before it starts: the first layer runs while they are read, and the window waits for them
+only where they are used. The same rows, so the same tokens. On the A100 as a 24 GB card (UD-IQ4_XS): 164.7 tok/s on
+mixed prompts instead of 156.7 and 211.3 on code instead of 203.4, the answers identical; as a 16 GB card 129.0 and
+150.0 instead of 121.9 and 139.0. `MANTISSA_PLE_OVERLAP=0` turns it off. [SETTINGS.md](docs/SETTINGS.md).
+
+**Qwen4-35B-A3B: prompt lookup with drafting off.** With Drafting off, a window can still take the tokens that repeat
+from the prompt, verified as always, so the answer is the same. On the A100 as a 24 GB card: 112.2 tok/s on mixed
+prompts instead of 108.8 and 117.9 on code instead of 114.2, the answers identical; Strata 0.2.29 with drafting off
+decodes 106.2 and 127.7 there. `MANTISSA_LOOKUP_ALONE=0` turns it off. [SETTINGS.md](docs/SETTINGS.md).
+
 **Qwen4-35B-A3B: the hyper-connection read 1.6-1.7 times faster, the same bits.** Its kernels waited on VRAM one row
 at a time; now a block's loads go out together, and every sum keeps its order, so every token comes out the same. The
 read alone on an A100: 22.6 us instead of 37.3 at one token a window, 38.1 instead of 65.7 at eight. On the A100 as a

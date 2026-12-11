@@ -856,9 +856,10 @@ struct GpuStage {
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
 };
 
-/// MANTISSA_LOOKUP_ALONE=1: with drafting off, prompt lookup drafts on its own (see where `o.spec` is widened for it).
+/// MANTISSA_LOOKUP_ALONE (on by default): with drafting off, prompt lookup drafts on its own (see where `o.spec` is
+/// widened for it).  0: the lookup only where the MTP's first guess agrees, as before.
 bool lookup_alone_wanted() {
-    static const bool on = [] { const char* v = std::getenv("MANTISSA_LOOKUP_ALONE"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool on = [] { const char* v = std::getenv("MANTISSA_LOOKUP_ALONE"); return v == nullptr || std::atoi(v) != 0; }();
     return on;
 }
 
@@ -2031,10 +2032,11 @@ int main(int argc, char** argv) {
         o.mtp_max_t = o.spec;
         o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
     }
-    // Drafting off (--mtp-max-t 1, no DFlash 2) with MANTISSA_LOOKUP_ALONE=1: prompt lookup is the only drafter, as in
-    // Strata with its drafting off - the MTP no longer runs a round for a first guess that only gated the lookup, a
-    // lookup is taken without it when the policy finds it pays, and its windows go up to 2 tokens longer.  The
-    // verifier checks every draft, so the same tokens.  Off until measured on a GPU.
+    // Drafting off (--mtp-max-t 1, no DFlash 2): prompt lookup is the only drafter, as in Strata with its drafting off -
+    // the MTP no longer runs a round for a first guess that only gated the lookup, a lookup is taken without it when
+    // the policy finds it pays, and its windows go up to 2 tokens longer.  The verifier checks every draft, so the same
+    // tokens: on the A100 as a 24 GB card 112.2 / 117.9 tok/s (mixed / code) instead of 108.8 / 114.2, the same answers.
+    // MANTISSA_LOOKUP_ALONE=0: as before.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 1 && o.dflash2.empty() && lookup_alone_wanted())
         o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
     strata::core::layer_set_shared_early(!o.shared_late);

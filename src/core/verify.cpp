@@ -412,11 +412,11 @@ bool Verifier::read_head_logits(int rows, float* host, std::string& err) {
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
-// MANTISSA_PLE_OVERLAP=1: the window is launched while its n-gram rows are still being read, and the GPU waits for
-// them only at layer 1, which uses them - the embedding and layer 0 hide the read.  Off (the rows read before the
-// launch, as before) until it is measured on a GPU.  The same rows either way, so the same bits.
+// MANTISSA_PLE_OVERLAP (on by default): the window is launched while its n-gram rows are still being read, and the
+// GPU waits for them only at layer 1, which uses them - the embedding and layer 0 hide the read.  0: the rows are read
+// before the launch, as before.  The same rows either way, so the same bits.
 static bool ple_overlap() {
-    static const bool on = [] { const char* v = std::getenv("MANTISSA_PLE_OVERLAP"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool on = [] { const char* v = std::getenv("MANTISSA_PLE_OVERLAP"); return v == nullptr || std::atoi(v) != 0; }();
     return on;
 }
 
