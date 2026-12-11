@@ -224,7 +224,13 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
                 if (round == 0 && !rt.in_ram()) ++during;
                 if (!direct.issue(r.data()) || !direct.collect(b.data(), err)) { std::fprintf(stderr, "direct: %s\n", err.c_str()); return 1; }
                 const double ti = now_us();
-                if (!rt.issue(r.data()) || !rt.collect(a.data(), err)) { std::fprintf(stderr, "ram: %s\n", err.c_str()); return 1; }
+                // (every other token through the window's split gather, issue_batch then collect_batch)
+                const bool split = (&r - tickets.data()) % 2 == 1;
+                if (split ? !rt.issue_batch(r.data(), 1, err) || !rt.collect_batch(a.data(), err)
+                          : !rt.issue(r.data()) || !rt.collect(a.data(), err)) {
+                    std::fprintf(stderr, "ram: %s\n", err.c_str());
+                    return 1;
+                }
                 t_tok += now_us() - ti;
                 CHECK(!std::memcmp(a.data(), b.data(), a.size() * sizeof(float)), "token rows differ between RAM and direct");
             }

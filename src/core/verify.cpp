@@ -165,7 +165,7 @@ Verifier::~Verifier() {
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_pleflag_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -246,7 +246,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
               mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_) &&
-              mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_);
+              mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
+              mapped(64, (void**) &h_pleflag_, (void**) &m_pleflag_);
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     {
@@ -411,6 +412,14 @@ bool Verifier::read_head_logits(int rows, float* host, std::string& err) {
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
+// MANTISSA_PLE_OVERLAP (on by default): the window is launched while its n-gram rows are still being read, and the
+// GPU waits for them only at layer 1, which uses them - the embedding and layer 0 hide the read.  0: the rows are read
+// before the launch, as before.  The same rows either way, so the same bits.
+static bool ple_overlap() {
+    static const bool on = [] { const char* v = std::getenv("MANTISSA_PLE_OVERLAP"); return v == nullptr || std::atoi(v) != 0; }();
+    return on;
+}
+
 bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
@@ -440,7 +449,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
     const int32_t* pos_i = pos_ + MT * (NH + NKV);
-    if (ple_on) copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+    // (MANTISSA_PLE_OVERLAP: the n-gram rows come in at layer 1, where they are used, once the host has them)
+    const bool ple_late = ple_on && ple_overlap();
+    if (ple_on && !ple_late) copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
 
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
     // residual, pending write and inject (see set_stage)
@@ -502,6 +513,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         // already applied it)
         bool pending = l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
+            if (ple_late && tb == 0) {
+                wait_flag_ge(m_pleflag_, 1, cs);
+                copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+            }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
             for (int t = tb; t < te; ++t) {
                 gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
@@ -1179,8 +1194,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             prev[0] = prev[1];
             prev[1] = tokens[t];
         }
-        if (!ss.ple.table->gather_batch(rows, (size_t) T, h_ple_, err)) return false;
+        if (ple_overlap() ? !ss.ple.table->issue_batch(rows, (size_t) T, err)
+                          : !ss.ple.table->gather_batch(rows, (size_t) T, h_ple_, err)) return false;
     }
+    const bool ple_late = ss.ple.ready() && ple_stage() && ple_overlap();
+    *(volatile uint32_t*) h_pleflag_ = 0;
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
@@ -1192,10 +1210,25 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
     ms_host += ms_since(t0);
     VDBG("staged; launching\n");
+    // the n-gram rows, while the GPU runs the embedding and layer 0: then layer 1 may go on.  Raised whatever happens
+    // (a failed read leaves the window to be thrown away, never a GPU waiting for ever)
+    bool ple_ok = true;
+    std::string ple_err;
+    auto release_ple = [&] {
+        if (!ple_late || *(volatile uint32_t*) h_pleflag_ != 0) return;
+        const Clock::time_point tp = Clock::now();
+        ple_ok = ss.ple.table->collect_batch(h_ple_, ple_err);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        strata_store_fence();
+        *(volatile uint32_t*) h_pleflag_ = 1;
+        ms_ple += ms_since(tp);
+    };
+    struct PleGuard { decltype(release_ple)& f; ~PleGuard() { f(); } } ple_guard{release_ple};
     const cudaError_t le = cudaGraphLaunch(ar ? exec_ar_[T] : exec_[T], cs_);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     VDBG("launched\n");
+    if (ar) release_ple();
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int G = groups_[T] > 0 ? groups_[T] : 1;
@@ -1204,6 +1237,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const int64_t l = lb_ + k / G;
         const int grp = (int) (k % G);
         const uint32_t want = (uint32_t) (k + 1);
+        if (l >= 1) release_ple();   // (layer 1 rings only after it has the rows)
         const Clock::time_point a = Clock::now();
         auto last_flush = a;
         uint32_t spins = 0;
@@ -1250,9 +1284,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
+    release_ple();
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    if (!ple_ok) { err = "verify: the n-gram rows: " + ple_err; return false; }
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
     if (ar) {

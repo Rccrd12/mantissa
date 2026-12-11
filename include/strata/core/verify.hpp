@@ -167,6 +167,9 @@ public:
     int64_t windows_ar = 0;
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
+    /// The host's wait for the n-gram table's rows after the launch (MANTISSA_PLE_OVERLAP, on by default: the window
+    /// starts while they are read, and layer 1 waits for them); before it, their wait was part of `ms_host`.
+    double ms_ple = 0;
     int64_t windows = 0;
     /// MANTISSA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
@@ -241,6 +244,7 @@ private:
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
+    uint32_t* h_pleflag_ = nullptr; uint32_t* m_pleflag_ = nullptr;   // 1: the rows are in h_ple_ (MANTISSA_PLE_OVERLAP)
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k

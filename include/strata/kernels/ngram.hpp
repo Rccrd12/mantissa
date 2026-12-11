@@ -171,6 +171,11 @@ public:
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
+    /// `gather_batch` in two halves, for a verify window: `issue_batch` starts the reads (from the drive they run on
+    /// the reader's thread) and returns at once, so the GPU can start the window; `collect_batch` waits for them and
+    /// writes the rows, the same bits as `gather_batch`. Nothing else may use the table in between.
+    bool issue_batch(const uint32_t* rows, size_t n_tokens, std::string& err);
+    bool collect_batch(float* out, std::string& err);
 
     /// Fault injection (Direct mode): every row read completes no earlier than `us` after issue.
     void set_injected_delay_us(double us);

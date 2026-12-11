@@ -360,6 +360,11 @@ struct PleTable::Impl {
     std::thread loader;
     std::atomic<bool> ram_stop{false};
     std::atomic<int> ram_state{0};   // 0 not asked, 1 reading, 2 read, 3 failed
+    // `issue_batch`/`collect_batch`: a window's rows in flight (`pending` with `batch`), their raw bytes and indices
+    bool batch = false;
+    size_t batch_n = 0;
+    std::vector<uint8_t> batch_raw;
+    std::vector<uint32_t> batch_rows;
 };
 
 PleTable::PleTable() : impl_(new Impl) {}
@@ -467,6 +472,7 @@ void PleTable::close() {
     impl_->ram.reset();
     impl_->reader.close();
     impl_->pending = false;
+    impl_->batch = false;
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
@@ -600,7 +606,7 @@ bool PleTable::issue(const uint32_t* rows16) {
 }
 
 bool PleTable::collect(float* out2560, std::string& err) {
-    if (!impl_->pending) { err = "PleTable::collect without issue"; return false; }
+    if (!impl_->pending || impl_->batch) { err = "PleTable::collect without issue"; return false; }
     impl_->pending = false;
     if (impl_->mode == PleIo::Direct) {
         if (!impl_->reader.collect(impl_->ticket, err)) return false;
@@ -629,6 +635,39 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         return true;
     }
     for (size_t i = 0; i < n; ++i) read_row(rows[i], out + i * impl_->head_dim);
+    return true;
+}
+
+bool PleTable::issue_batch(const uint32_t* rows, size_t n_tokens, std::string& err) {
+    if (impl_->pending) { err = "PleTable::issue_batch while rows are in flight"; return false; }
+    adopt_ram();
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    impl_->batch_n = n;
+    if (impl_->mode == PleIo::Direct) {
+        impl_->batch_raw.resize(n * impl_->row_bytes);
+        impl_->ticket = impl_->reader.issue(rows, n, impl_->batch_raw.data());
+    } else {
+        impl_->batch_rows.assign(rows, rows + n);
+    }
+    impl_->pending = true;
+    impl_->batch = true;
+    return true;
+}
+
+bool PleTable::collect_batch(float* out, std::string& err) {
+    if (!impl_->pending || !impl_->batch) { err = "PleTable::collect_batch without issue_batch"; return false; }
+    impl_->pending = false;
+    impl_->batch = false;
+    const size_t n = impl_->batch_n;
+    if (impl_->mode == PleIo::Direct) {
+        if (!impl_->reader.collect(impl_->ticket, err)) return false;
+        for (size_t i = 0; i < n; ++i)
+            ple_dequant_row(impl_->type, impl_->batch_raw.data() + i * impl_->row_bytes, impl_->head_dim, impl_->scale,
+                            out + i * impl_->head_dim);
+        impl_->bytes_read += (uint64_t) n * impl_->row_bytes;
+        return true;
+    }
+    for (size_t i = 0; i < n; ++i) read_row(impl_->batch_rows[i], out + i * impl_->head_dim);
     return true;
 }
 
