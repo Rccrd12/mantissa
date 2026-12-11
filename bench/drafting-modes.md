@@ -10,7 +10,7 @@ laptop, quant and engine, the settings interleaved.
 | **MTP** | the MTP drafter from Qwen's updated layer, 2 drafts a round when likely (`--spec 3 --spec-min-p 0.3`) | `mtp3p` |
 | **Off** | the MTP drafter loaded, its windows capped at 1 token (`--mtp-max-t 1`) | `off` |
 
-The prompts, each with every setting in turn, five cycles (medians):
+The prompts, each with every setting in turn, three cycles (medians):
 
 | Prompt | What | Length, sampling |
 |---|---|---|
@@ -21,8 +21,11 @@ The prompts, each with every setting in turn, five cycles (medians):
 | `bstruct` | basalt-bench's structured output (JSON) | up to 8,192 tokens, greedy |
 
 Thinking is off in the three chat prompts (Qwen4's own template, as the server writes `reasoning_effort: none`).
-Each run is the CLI (`mantissa generate`) with the setup config's settings, its drafting replaced by the arm's: a new
-process each time, so no run inherits another's expert cache.
+Every setting runs as the app runs it: through the server (`serve/server.py`), with a config written by
+`serve/models.py` as the Models page writes it, and every start warm: the server answers a short question at load, and
+the expert cache starts from the experts the setting's last runs used (`<config>.warm-<arm>.experts-learned.bin`).
+Each setting is primed first by a start of its own on three other questions; a start whose log lacks either warm-start
+line is left out and reported.
 
 ## Running it
 
@@ -30,37 +33,33 @@ On the laptop, with the engine built from the commit being measured (record it) 
 measurement at a time on the GPU, and the RAM watched (the expert cache and the experts in RAM are the setup's).
 
 ```
-python tools\dflash2_bench.py --exe build\mantissa.exe --config <the setup's mantissa-qwen4-35b.json> ^
-    --mtp <pack>\mtp --dflash2 <models>\<the DFlash 2 folder> ^
-    --arms auto,df,mtp3p,off --prompts code,chat,math,bconv,bprose,bstruct --cycles 5 --out drafting-modes
-python tools\draft_modes_chart.py drafting-modes\results.json --engine "Mantissa <version> (<commit>)" --date <date>
+python tools\draft_modes_warm.py --config <the setup's mantissa-qwen4-35b.json> --out drafting-warm --cycles 3
 ```
 
-`--config` gives the engine its settings (the setup's quant: GSQ-RCO IQ3_XXS on 8 GB) and the tokenizer; the pack's
-`mtp` folder and the DFlash 2 folder are the ones the config names. 120 runs, about 70 minutes: most of it is loading the
-model, and `bstruct` writes up to 8,192 tokens. The chart is written to `assets/qwen4-drafting-modes.svg`; the
-per-run logs, the drafters' acceptance and the window sizes are in `drafting-modes\`.
+`--config` is the setup's config with Drafting Auto and both drafters (the setup's quant: GSQ-RCO IQ3_XXS on 8 GB);
+its `exe` is the engine measured. 4 priming starts and 12 measured ones, about 25 minutes: most of it is loading the
+model, and `bstruct` writes up to 8,192 tokens. `drafting-warm\results.json` holds every run, `meta.json` the arms and
+any cold start, and each start's server log is beside them.
 
 ## The results
 
-2026-12-10, Mantissa 2.0.1 (`763dc40`), the RTX 5070 Laptop 8 GB with 32 GB of RAM, no other GPU process and 16.8-20.4 GB
-of RAM free before each run. 120 runs, none failed. Medians of 5 in tok/s, the five runs in their order:
+2026-12-10, Mantissa 2.0.2 dev (`21de05a`: 2.0.1 with the prompt work of #130), the setup's config with its NVFP4 KV
+cache, the RTX 5070 Laptop 8 GB with 32 GB of RAM, no other GPU process. 16 starts, every one warm, none failed.
+Medians of 3 in tok/s, the three runs in their order:
 
 | Prompt | Auto | MTP | DFlash 2 | Off |
 |---|---:|---:|---:|---:|
-| `code` | 89.6 (87.4/89.6/91.1/91.8/78.5) | **94.2** (81.7/94.2/94.7/94.2/91.5) | 88.3 (70.4/87.4/96.3/94.1/88.3) | 57.7 (48.5/57.7/56.1/58.4/59.8) |
-| `chat` | 71.4 (64.7/63.8/72.3/71.4/74.7) | **74.9** (69.5/63.3/74.9/75.4/78.5) | 67.0 (61.2/71.2/63.5/67.0/71.9) | 55.5 (54.4/53.6/55.5/57.5/60.4) |
-| `math` | 99.7 (87.7/102.7/98.8/99.7/106.2) | 93.8 (83.4/93.8/82.8/94.3/102.8) | **106.0** (95.8/106.0/103.0/107.2/109.0) | 58.9 (57.8/58.7/58.9/59.2/62.6) |
-| `bconv` | 78.7 (78.7/82.2/78.2/78.5/86.6) | 78.4 (77.7/75.5/78.4/80.0/83.1) | **86.9** (82.2/92.5/89.9/83.9/86.9) | 56.7 (56.7/55.3/56.6/56.8/59.9) |
-| `bprose` | 81.2 (82.7/78.2/78.6/81.2/86.6) | **83.7** (76.1/84.8/83.7/83.1/93.0) | 75.2 (75.2/68.5/72.7/76.0/79.9) | 59.9 (60.2/59.8/59.9/59.5/63.7) |
-| `bstruct` | 165.2 (161.9/170.7/165.2/164.8/185.2) | 111.1 (114.8/110.8/111.1/111.0/119.4) | **173.1** (171.1/174.4/170.9/173.1/189.2) | 99.5 (99.5/96.9/98.3/102.4/105.3) |
-| **Mean** | 97.6 | 89.3 | **99.4** | 64.7 |
-| **Worst prompt against its best** | 9% (`bconv`) | 36% (`bstruct`) | 11% (`chat`) | 44% (`math`) |
+| `code` | 85.7 (83.9/85.7/93.8) | 95.3 (96.3/93.9/95.3) | **104.2** (105.1/104.2/102.2) | 60.0 (60.8/58.4/60.0) |
+| `chat` | 72.8 (71.6/72.8/76.3) | **75.6** (76.6/75.6/73.4) | 68.7 (69.0/68.4/68.7) | 57.8 (57.2/57.8/58.0) |
+| `math` | 119.9 (119.9/114.3/124.3) | 101.2 (103.4/98.2/101.2) | **129.5** (123.8/133.0/129.5) | 62.2 (62.2/61.8/62.2) |
+| `bconv` | 84.6 (85.7/82.9/84.6) | 85.1 (86.2/84.6/85.1) | **85.5** (88.5/85.5/77.5) | 60.8 (60.4/60.8/62.0) |
+| `bprose` | 77.2 (76.5/77.2/79.4) | **83.2** (83.6/83.2/82.1) | 75.2 (77.1/75.2/73.2) | 61.3 (61.3/61.5/61.1) |
+| `bstruct` | 169.4 (159.2/174.7/169.4) | 113.5 (113.0/113.5/120.7) | **177.9** (177.8/180.3/177.9) | 99.9 (100.6/99.0/99.9) |
+| **Mean** | 101.6 | 92.3 | **106.8** | 67.0 |
+| **Worst prompt against its best** | 18% (`code`) | 36% (`bstruct`) | 10% (`bprose`) | 52% (`math`) |
 
-* Each cycle against the medians: 0.95, 0.99, 0.99, 1.01, 1.05. The PC sped up during the run; the settings alternate,
-  so they sped up alike, and the absolute numbers are uncertain by about 5%.
-* `bstruct` wrote the same output in every run: 7,630 tokens with DFlash 2 alone, 7,230 with the others. In `bprose`
-  the MTP drafter reached the 1,200-token limit every time, the others stopped between 885 and 1,199.
-* Peak VRAM 6,680 MiB, the least free RAM 3.6 GB.
-* A first run on 2026-12-09, 3 cycles, probably with a virtual machine running on the PC, gave means of 92.1 (Auto), 85.2 (MTP), 92.8
-  (DFlash 2) and 61.5 (Off): the same order, every median the same or lower by up to 13.6 tok/s.
+* On `code` Auto stays below both drafters alone in every run: 83.9–93.8 against 93.9–96.3 (MTP) and 102.2–105.1
+  (DFlash 2).
+
+An earlier run (2026-12-09 and 2026-12-10, `tools/dflash2_bench.py`) ran each answer as a new CLI process, so none of
+its starts was warm; it is not shown.

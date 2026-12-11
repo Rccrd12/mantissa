@@ -196,6 +196,7 @@ class Board:
         self.last = ""
         self.said: list = []                            # the lines said since the last question: the next one's context
         self.question = None                            # what the page shows
+        self.looked: dict = {}                          # (another model checked on the choices' card: its verdicts)
         self.pending = None                             # (its id, the Future the setup waits on, the values)
         self.qid = 0
         self.phase = "setup"                            # setup -> starting | failed | stopped
@@ -343,7 +344,9 @@ class Board:
         self.ask_page("choices", fut, spec.get("question") or "Your choices", list(spec.get("intro") or []), [], [], 0,
                       [], [])
         self.question.update({k: spec[k] for k in ("models", "model", "path", "measure_label", "measure_about",
-                                                   "tune_label", "tune_about") if k in spec})
+                                                   "tune_label", "tune_about", "add_contexts", "add_context",
+                                                   "add_families") if k in spec})
+        self.looked = {}
         self.question["can_pick"] = os.name == "nt"
 
     def ev_locate(self, question: str, intro: list, download: str, fut: Future) -> None:
@@ -366,7 +369,27 @@ class Board:
             return None
         return {"model": m["id"], "quant": qu["id"], "context": int(ctx["value"]), "folder": info["path"],
                 "measure": bool(m.get("measure")) and bool(value.get("measure")),
-                "tune": bool(q.get("tune_label")) and bool(value.get("tune"))}
+                "tune": bool(q.get("tune_label")) and bool(value.get("tune"))} | \
+            ({"verdict": self.looked.get(qu["id"])} if m["id"] == "add" else {})
+
+    def look(self, source: str, quant: str | None = None, opener=None) -> dict:
+        """Another model typed on the choices' card (tools/model_add.py, its header only): {"verdict"}, and for one that
+        runs here the card's models with it added (id "add", the one added last replacing it) and its "index" - Install
+        then sets it up as --add-model would.  ValueError: not a model, or not on Hugging Face; OSError: no answer."""
+        import model_add as MA
+        v = MA.look(source, quant or None, opener)
+        with self.cv:
+            q = self.question
+            if not q or q.get("kind") != "choices" or not q.get("add_contexts"):
+                raise ValueError("Nothing to choose now.")
+            if v["kind"] == "file" and v["ok"] and v["family"] not in (q.get("add_families") or (v["family"],)):
+                v = dict(v, ok=False, problems=[f"the {v['engine']} doesn't run on this PC's GPU"])
+            if v["kind"] != "file" or not v["ok"]:
+                return {"verdict": v}
+            models = [m for m in q["models"] if m["id"] != "add"] + [added_model(v, q)]
+            q["models"] = models
+            self.looked[v["source"]] = v
+        return {"verdict": v, "models": models, "index": len(models) - 1}
 
     def ev_folder(self, question: str, intro: list, default: str, need_gb: float, sub: str, fut: Future) -> None:
         """Where the models go: a path, typed or picked (Browse... : Windows' own folder dialog)."""
@@ -540,6 +563,13 @@ class Handler(BaseHTTPRequestHandler):
                         qu = next((x for m in asked["models"] for x in m["quants"] if x["sub"] == q.get("sub")), None)
                         need, sub = (float(qu["need_gb"]), qu["sub"]) if qu else (0.0, "")
                     return self._json(folder_info(q.get("path", ""), need, sub))
+                if u.path == "/api/look":               # (another model typed on the choices' card)
+                    try:
+                        return self._json(self.board.look(q.get("source", ""), q.get("quant")))
+                    except ValueError as e:
+                        return self._json({"error": str(e)})
+                    except OSError:
+                        return self._json({"error": "Hugging Face doesn't answer. Check the connection."})
                 if u.path == "/api/have":               # (where the user says the model is: there or not)
                     return self._json(model_place(q.get("path", "")))
                 if u.path == "/api/out":
@@ -584,6 +614,28 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/open-log":
             return self._json({"ok": open_file(self.board.log_path)})
         return self._json({"error": "not found"}, 404)
+
+
+def added_model(v: dict, q: dict) -> dict:
+    """Another model that runs here (tools/model_add.py's verdict) as the choices' card shows a model: its one file,
+    the contexts of its family's card when the card has it, else the ones it was trained for."""
+    same = next((m for m in q["models"] if m["id"] == v["family"]), None)
+    if same is not None:
+        contexts, context = same["contexts"], same["context"]
+    else:
+        trained = int(v.get("context_trained") or 0)
+        contexts = [c for c in q["add_contexts"] if not trained or int(c["value"]) <= trained] or q["add_contexts"][:1]
+        want = int(q.get("add_context") or contexts[0]["value"])
+        context = max((i for i, c in enumerate(contexts) if int(c["value"]) <= want), default=0)
+    local = bool(v.get("path"))
+    size = float(v.get("size_gb") or 0)
+    return {"id": "add", "label": v["name"], "note": None, "measure": False, "on_pc": local,
+            "about": " ".join(v.get("notes") or []), "warnings": list(v.get("warnings") or []),
+            "quants": [{"id": v["source"], "label": v.get("quant") or Path(v["path"]).name, "size_gb": size,
+                        "need_gb": 1.0 if local else round(size + 1, 1),
+                        "sub": "" if local else v["repo"].replace("/", "--"), "note": None, "about": "",
+                        "memory": None, "on_pc": local}],
+            "quant": 0, "contexts": contexts, "context": context}
 
 
 def model_place(raw: str) -> dict:
@@ -905,6 +957,8 @@ def demo_body(fast: float = 1.0):
         "model": 0, "path": str(Path.home() / "Mantissa-data" / "models"),
         "measure_label": "Measure the speed at the end",
         "tune_label": TUNE_LABEL, "tune_about": TUNE_ABOUT,
+        "add_contexts": ctx(["8K", "16K", "32K", "64K", "128K", "256K"], None), "add_context": 32768,
+        "add_families": ["qwen", "ik2", "gemma4", "moe"],
         "measure_about": "1-2 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
                          "it uses DFlash 2."})
     if got is None:

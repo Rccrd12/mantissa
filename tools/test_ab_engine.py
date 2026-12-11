@@ -55,5 +55,44 @@ class CompareTest(unittest.TestCase):
         self.assertIn("DISAGREE", out)
 
 
+def long_run(ptps, toks):
+    return [{"length": n, "tokens": list(toks), "prompt_tps": t} for n, t in zip((2535, 6668), ptps)]
+
+
+class LongTest(CompareTest):
+    def test_long_prompts(self):
+        t = [[1, 2, 3]] * len(AB.PROMPTS)
+        runs = []
+        for k in range(2):
+            a, b = run(80.0, t), run(80.0, t)
+            a["long"], b["long"] = long_run((1000.0, 2000.0), [7, 8]), long_run((1100.0, 2100.0), [7, 8])
+            runs += [a, b]
+        rc, out = self.compare(*runs)
+        self.assertEqual(rc, 0)
+        self.assertIn("long prompts' answers: A and B identical", out)
+        self.assertIn("prompt 2535 tokens: A 1000.0 tok/s", out)
+        self.assertIn("+10.0%", out)
+        self.assertIn("+5.0%", out)
+
+    def test_long_prompts_differ(self):
+        t = [[1, 2, 3]] * len(AB.PROMPTS)
+        runs = []
+        for k in range(2):
+            a, b = run(80.0, t), run(80.0, t)
+            a["long"], b["long"] = long_run((1000.0, 2000.0), [7, 8]), long_run((1000.0, 2000.0), [7, 9])
+            runs += [a, b]
+        rc, out = self.compare(*runs)
+        self.assertEqual(rc, 1)
+        self.assertIn("answers differ at token 1", out)
+
+    def test_cut(self):
+        class Tok:
+            def encode(self, s, parse_special=False):
+                return [ord(c) for c in s]
+        ps = AB.long_prompts(Tok(), "x" * 5000, [300, 1000], "t")
+        self.assertEqual([len(ids) for _, ids in ps], [300, 1000])
+        self.assertNotEqual(ps[0][1][:40], ps[1][1][:40])   # each opens with a line of its own
+
+
 if __name__ == "__main__":
     unittest.main()

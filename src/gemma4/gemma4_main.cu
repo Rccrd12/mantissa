@@ -22,6 +22,7 @@
 #include "strata/blocks/attn_blocks.hpp"
 #include "strata/core/model_spec.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
 #include <cublas_v2.h>
@@ -70,13 +71,17 @@ namespace k = strata::kernels;
         cudaError_t e_ = (x);                                                                              \
         if (e_ != cudaSuccess) {                                                                           \
             std::fprintf(stderr, "gemma4: CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); \
-            std::exit(2);                                                                                  \
+            std::fflush(nullptr);                                                                          \
+            std::_Exit(2);                                                                                 \
         }                                                                                                  \
     } while (0)
 
+// (std::_Exit, not std::exit: on Windows exit's teardown - the CUDA runtime's, the stdin reader thread - could hang the
+// process after an error, and the server then waited for an engine that would never end)
 static void die(const std::string& m) {
     std::fprintf(stderr, "gemma4: %s\n", m.c_str());
-    std::exit(1);
+    std::fflush(nullptr);
+    std::_Exit(1);
 }
 
 static double now_s() {
@@ -343,10 +348,11 @@ __global__ void k_argmax(const float* __restrict__ x, int n, int* __restrict__ o
 }
 
 // NEOX rope over the first n_rot dims of each of H heads of D, in place, token blockIdx.y at position pos0 + y: pairs
-// (i, i + n_rot/2), theta_i = pos * base^(-2i/n_rot) / factor_i (the angle in double: positions reach the thousands)
+// (i, i + n_rot/2), theta_i = pos * base^(-2i/n_rot) / factor_i (the angle in double: positions reach the thousands);
+// neox 0: llama.cpp's NORM rope, pairs (2i, 2i + 1) (Llama, Mixtral, ERNIE)
 // (dpos: the pass's first position read on the device - a CUDA graph's - added to pos0)
 __global__ void k_rope(float* x, int H, int D, int n_rot, int pos0, double base, const float* __restrict__ factors,
-                       const int* dpos = nullptr) {
+                       const int* dpos = nullptr, int neox = 1) {
     float* xh = x + ((size_t) blockIdx.y * H + blockIdx.x) * D;
     const int pos = (dpos ? *dpos : 0) + pos0 + (int) blockIdx.y;
     const int half = n_rot / 2;
@@ -355,9 +361,10 @@ __global__ void k_rope(float* x, int H, int D, int n_rot, int pos0, double base,
         if (factors) inv /= (double) factors[i];
         double s, c;
         sincos((double) pos * inv, &s, &c);
-        const float a = xh[i], b = xh[i + half];
-        xh[i] = (float) (a * c - b * s);
-        xh[i + half] = (float) (b * c + a * s);
+        const int ia = neox ? i : 2 * i, ib = neox ? i + half : 2 * i + 1;
+        const float a = xh[ia], b = xh[ib];
+        xh[ia] = (float) (a * c - b * s);
+        xh[ib] = (float) (b * c + a * s);
     }
 }
 
@@ -377,11 +384,13 @@ __global__ void k_rope_table(double2* __restrict__ tab, int T, int n_rot, int po
 }
 // A decode pass's heads after q, k and v, in one launch (grid: Hq + 2 Hk heads x T tokens; blockDim as k_rms's):
 // each head's norm (q_norm, k_norm, none for v) as k_rms, the rope of q and k from tab as k_rope, then k and v into
-// the KV cache as k_store - the same expressions, so the same bits.
+// the KV cache as k_store - the same expressions, so the same bits.  norms: bit 0 q's, 1 k's, 2 v's (Gemma 4 all
+// three; a model without Q / K norms none); neox as k_rope's; qscale: the attention's scale, folded into q (1: none,
+// Gemma 4's).
 __global__ void k_qkv_post(float* __restrict__ q, float* __restrict__ k, float* __restrict__ v,
                            const float* __restrict__ wq, const float* __restrict__ wk, int Hq, int Hk, int D, float eps,
                            const double2* __restrict__ tab, int n_rot, __half* __restrict__ Kc, __half* __restrict__ Vc,
-                           int pos0, int ring, const int* dpos) {
+                           int pos0, int ring, const int* dpos, int norms = 7, int neox = 1, float qscale = 1.0f) {
     const int hh = blockIdx.x, t = blockIdx.y;
     float* x;
     const float* w;
@@ -389,21 +398,28 @@ __global__ void k_qkv_post(float* __restrict__ q, float* __restrict__ k, float* 
     if (hh < Hq) { x = q + ((size_t) t * Hq + hh) * D; w = wq; kind = 0; }
     else if (hh < Hq + Hk) { x = k + ((size_t) t * Hk + hh - Hq) * D; w = wk; kind = 1; }
     else { x = v + ((size_t) t * Hk + hh - Hq - Hk) * D; w = nullptr; kind = 2; }
-    float ss = 0.0f;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += x[i] * x[i];
-    ss = block_sum(ss);
-    const float r = rsqrtf(ss / D + eps) * 1.0f;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) x[i] = x[i] * r * (w ? w[i] : 1.0f);
-    __syncthreads();
+    if ((norms >> kind) & 1) {   // (a block-uniform branch: block_sum's barriers are met by every thread)
+        float ss = 0.0f;
+        for (int i = threadIdx.x; i < D; i += blockDim.x) ss += x[i] * x[i];
+        ss = block_sum(ss);
+        const float r = rsqrtf(ss / D + eps) * 1.0f;
+        for (int i = threadIdx.x; i < D; i += blockDim.x) x[i] = x[i] * r * (w ? w[i] : 1.0f);
+        __syncthreads();
+    }
     if (kind < 2) {
         const int half = n_rot / 2;
         for (int i = threadIdx.x; i < half; i += blockDim.x) {
             const double2 cs = tab[(size_t) t * half + i];
-            const float a = x[i], b = x[i + half];
-            x[i] = (float) (a * cs.x - b * cs.y);
-            x[i + half] = (float) (b * cs.x + a * cs.y);
+            const int ia = neox ? i : 2 * i, ib = neox ? i + half : 2 * i + 1;
+            const float a = x[ia], b = x[ib];
+            x[ia] = (float) (a * cs.x - b * cs.y);
+            x[ib] = (float) (b * cs.x + a * cs.y);
         }
         __syncthreads();
+        if (kind == 0 && qscale != 1.0f) {
+            for (int i = threadIdx.x; i < D; i += blockDim.x) x[i] *= qscale;
+            __syncthreads();
+        }
     }
     if (kind > 0) {
         const int pos = (dpos ? *dpos : 0) + pos0 + t, n = Hk * D, kh = hh - Hq - (kind == 2 ? Hk : 0);
@@ -427,10 +443,18 @@ __global__ void k_store(const float* __restrict__ x, __half* __restrict__ cache,
 // warps merged at the end), so no scores are stored.  Scale 1; GQA: rep query heads a KV head; position p in slot
 // p % ring.  D at most 32 * ADPL.
 constexpr int ADPL = 16;
+// a learned sink logit for the head (gpt-oss, Flint; null: none): one more term in the softmax's sum, with no value - so
+// a row's output o / Lsum (its maximum M) becomes o f / (Lsum f + e^(sink - M')), M' = max(M, sink), f = e^(M - M')
+__device__ __forceinline__ float sink_scale(const float* sinks, int h, float M, float Lsum) {
+    if (!sinks) return 1.0f / Lsum;
+    const float sk = sinks[h], M2 = fmaxf(M, sk), f = expf(M - M2);
+    return f / (Lsum * f + expf(sk - M2));
+}
 __global__ void k_attn(const float* __restrict__ q, const __half* __restrict__ K, const __half* __restrict__ V,
                        float* __restrict__ out, int Hq, int Hk, int D, int rep, int pos0, int window, int ring,
                        int kv_last = 0x7fffffff, int span_lo = -1, int span_hi = -1, int nsplit = 1,
-                       float* __restrict__ part = nullptr, const int* dpos = nullptr) {
+                       float* __restrict__ part = nullptr, const int* dpos = nullptr,
+                       const float* __restrict__ sinks = nullptr) {
     __shared__ float sm[32], sl[32];
     extern __shared__ float sacc[];   // [warps][D]
     const int h = blockIdx.x, t = blockIdx.y, kh = h / rep, pos = (dpos ? *dpos : 0) + pos0 + t;
@@ -494,10 +518,11 @@ __global__ void k_attn(const float* __restrict__ q, const __half* __restrict__ K
         if (threadIdx.x == 0) { pp[D] = M; pp[D + 1] = Lsum; }
         return;
     }
+    const float inv = sink_scale(sinks, h, M, Lsum);
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float o = 0.0f;
         for (int w = 0; w < nw; ++w) if (sl[w] > 0.0f) o += sacc[w * D + d] * expf(sm[w] - M);
-        out[((size_t) t * Hq + h) * D + d] = o / Lsum;
+        out[((size_t) t * Hq + h) * D + d] = o * inv;
     }
 }
 
@@ -509,7 +534,8 @@ template <int D>
 __global__ void __launch_bounds__(128) k_attn_dec(const float* __restrict__ q, const __half* __restrict__ K,
                                                   const __half* __restrict__ V, float* __restrict__ out, int Hq, int Hk,
                                                   int rep, int pos0, int window, int ring, int nsplit,
-                                                  float* __restrict__ part, const int* dpos) {
+                                                  float* __restrict__ part, const int* dpos,
+                                                  const float* __restrict__ sinks = nullptr) {
     constexpr int DPL = D / 32, NW = 4;
     __shared__ float qs[D];
     __shared__ float sm[NW], sl[NW];
@@ -587,16 +613,18 @@ __global__ void __launch_bounds__(128) k_attn_dec(const float* __restrict__ q, c
     float Lsum = 0.0f;
     for (int w = 0; w < NW; ++w) if (sl[w] > 0.0f) Lsum += sl[w] * expf(sm[w] - M);
     float* dst = part ? part + (((size_t) t * Hq + h) * nsplit + blockIdx.z) * (D + 2) : out + ((size_t) t * Hq + h) * D;
+    const float inv = part ? 1.0f : sink_scale(sinks, h, M, Lsum);   // (splits: the merge adds the sink)
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float o = 0.0f;
         for (int w = 0; w < NW; ++w) if (sl[w] > 0.0f) o += sacc[w][d] * expf(sm[w] - M);
-        dst[d] = part ? o : o / Lsum;
+        dst[d] = o * inv;
     }
     if (part && threadIdx.x == 0) { dst[D] = M; dst[D + 1] = Lsum; }
 }
 
 // k_attn's splits of a (head, token) summed: the outputs and sums scaled to the largest maximum
-__global__ void k_attn_merge(const float* __restrict__ part, float* __restrict__ out, int Hq, int D, int nsplit) {
+__global__ void k_attn_merge(const float* __restrict__ part, float* __restrict__ out, int Hq, int D, int nsplit,
+                             const float* __restrict__ sinks = nullptr) {
     const int h = blockIdx.x, t = blockIdx.y;
     const float* pp = part + ((size_t) t * Hq + h) * nsplit * (D + 2);
     float M = -INFINITY;
@@ -607,13 +635,14 @@ __global__ void k_attn_merge(const float* __restrict__ part, float* __restrict__
         const float* q = pp + (size_t) z * (D + 2);
         if (q[D + 1] > 0.0f) L += q[D + 1] * expf(q[D] - M);
     }
+    const float inv = sink_scale(sinks, h, M, L);
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float o = 0.0f;
         for (int z = 0; z < nsplit; ++z) {
             const float* q = pp + (size_t) z * (D + 2);
             if (q[D + 1] > 0.0f) o += q[d] * expf(q[D] - M);
         }
-        out[((size_t) t * Hq + h) * D + d] = o / L;
+        out[((size_t) t * Hq + h) * D + d] = o * inv;
     }
 }
 
@@ -709,7 +738,8 @@ static size_t attn_tc_smem(int D) {
 template <int D>
 __global__ void __launch_bounds__(128) k_attn_tc(const float* __restrict__ q, const __half* __restrict__ K,
                                                  const __half* __restrict__ V, float* __restrict__ out, int T, int Hq,
-                                                 int Hk, int rep, int pos0, int window, int ring) {
+                                                 int Hk, int rep, int pos0, int window, int ring,
+                                                 const float* __restrict__ sinks = nullptr) {
     namespace w = nvcuda::wmma;
     static_assert(D % 64 == 0, "D a multiple of 64");
     constexpr int DC = D < 256 ? D : 256, NCH = D / DC;   // the columns a K / V tile holds, the tiles a step
@@ -823,6 +853,14 @@ __global__ void __launch_bounds__(128) k_attn_tc(const float* __restrict__ q, co
             }
             __syncthreads();
         }
+        if (pass == 0 && sinks) {   // (the sink: one more term in each row's sum, so pass 1's weights hold it)
+            if (tid < AQ) {
+                const float m0 = row_m[tid], sk = sinks[h], mn = fmaxf(m0, sk);
+                row_l[tid] = (m0 > -INFINITY ? row_l[tid] * expf(m0 - mn) : 0.0f) + expf(sk - mn);
+                row_m[tid] = mn;
+            }
+            __syncthreads();
+        }
     }
     float* Os = (float*) KV;   // [16][D] floats: the K / V tile's bytes, or Q's when D is 512
     if (AQ * D * 4 > AK * DC * 2) Os = (float*) Qh;
@@ -853,6 +891,7 @@ struct Cfg {
     // block - src/blocks)
     bool gemma = true, silu = false, norm_topk = true, sigmoid = false;
     float w_scale = 1.0f;   // the routed experts' sum scaled (expert_weights_scale)
+    int n_group = 0, n_group_used = 0;   // a sigmoid router's groups (ModelSpec's FfnSpec::n_group)
     float emb_scale = 1.0f;
     std::vector<int> n_head_kv;
     std::vector<bool> swa;
@@ -867,11 +906,16 @@ struct DW {
 struct Layer {
     DW q, k, v, o, gate, up, down, router;
     const float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr,
-                *post_ffw = nullptr, *post_ffw1 = nullptr, *post_ffw2 = nullptr, *pre_ffw2 = nullptr,
+                *post_ffw = nullptr, *post_ffw1 = nullptr, *post_ffw2 = nullptr, *pre_ffw2 = nullptr, *sinks = nullptr,
                 *router_scale = nullptr, *out_scale = nullptr;
     std::vector<float> down_scale;          // per expert, on the host (the experts' weights are summed there)
     bool has_v = false, swa = false;
     int Hk = 0, D = 0;
+    // the engine's own attention for a model other than Gemma 4 (ModelSpec's AttnSpec): which of q, k, v are normed
+    // (k_qkv_post's bits; Gemma 4 all three), the rope's style and rotated dims (0: none on this layer), the scale
+    // folded into q (Gemma 4's 1)
+    int norms = 7, neox = 1, rot = 0;
+    float qscale = 1.0f;
     std::vector<uint8_t> host_own;          // the experts as this engine lays them out, when not pinned and not the file's
     // a plain MoE model's other layers: a dense FFN (DeepSeek's first layers; gate / up / down above), shared experts
     // beside the routed ones (one dense SwiGLU, n_shared x n_ff_shexp wide), a router bias that only picks (exp_probs_b),
@@ -920,6 +964,15 @@ public:
                 if (!by_name_.emplace(t.name, &t).second) die(path + ": tensor " + t.name + " in two parts");
                 part_of_[&t] = (int) i;
             }
+    }
+    // another file's tensors beside the model's (an MTP-only GGUF: the nextn block apart from a trunk quantized without
+    // it); a name the model already has stays the model's.  Its metadata is read through the file returned.
+    const strata::GgufFile& add_part(const std::string& path) {
+        parts_.push_back(std::make_unique<strata::GgufFile>(path));
+        const int i = (int) parts_.size() - 1;
+        for (const auto& t : parts_[i]->tensors())
+            if (by_name_.emplace(t.name, &t).second) part_of_[&t] = i;
+        return *parts_[i];
     }
     const strata::TensorInfo* find(const std::string& name) const {
         auto it = by_name_.find(name);
@@ -1024,7 +1077,11 @@ __device__ __forceinline__ uint32_t vload(const uint32_t* p) { return *(const vo
 __device__ __forceinline__ void vstore(uint32_t* p, uint32_t v) { *(volatile uint32_t*) p = v; }
 
 // One block of 256 threads.  For each token: the top K of the router's NE logits (ties: the lower index, as the
-// host's stable order), softmax over them (over all with !norm_topk) times the expert's down scale and wsc.  Then the
+// host's stable order), softmax over them (over all with !norm_topk) times the expert's down scale and wsc.  A sigmoid
+// router (sigmoid: DeepSeek V3, GLM, Flint, Ling) picks by sigmoid(logit) + ebias[e] (ebias: exp_probs_b, or null),
+// only among the n_group_used groups of NE / n_group experts whose two best such scores sum highest (n_group > 1:
+// DeepSeek V3's group-limited routing, as llama.cpp's build_moe_ffn), and weighs a pick by its sigmoid without the
+// bias, over the picks' sum (norm_topk; at least 2^-14, llama.cpp's clamp).  Then the
 // pairs (token t, rank j) = p = t K + j go to the GPU (pgpu[p] = 1) when their expert is in the cache (tab != 0) or is
 // one of the pcie_frac share of the layer's experts off the card - the ones with the most tokens first, at most
 // pcie_max - that the GPU reads in place from mapped host memory over PCIe while the CPU computes the others.  The
@@ -1032,7 +1089,11 @@ __device__ __forceinline__ void vstore(uint32_t* p, uint32_t v) { *(volatile uin
 // (ent_tok = t, ent_dst = p); toff[t] = whether token t has a pair on the CPU.  When any has, the choices (-1 where
 // the GPU's), the weights and the experts' inputs z go out to the host and the bell rings.  log gets the choices
 // (the cache learns from them after the pass).
+__device__ __forceinline__ float route_sig(float x) { return 1.0f / (1.0f + expf(-x)); }
+
 __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl, int T, int NE, int K, int norm_topk,
+                                                   int sigmoid, const float* __restrict__ ebias, int n_group,
+                                                   int n_group_used,
                                                    const float* __restrict__ dscale, float wsc,
                                                    const unsigned long long* __restrict__ tab,
                                                    const uint8_t* hgu, size_t gub, const uint8_t* hdn, size_t dnb,
@@ -1052,16 +1113,43 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
     for (int e = threadIdx.x; e < NE; e += blockDim.x) { cnt[e] = 0; coff[e] = 0; pc[e] = 0; }
     if (threadIdx.x == 0) any_off = 0;
     __syncthreads();
+    const int gsz = sigmoid && n_group > 1 ? NE / n_group : 0;
     for (int t = warp; t < T; t += nw) {
         const float* r = rl + (size_t) t * NE;
         float top0 = 0.0f, sum = 0.0f, mine = 0.0f;
         uint32_t taken = 0;   // (bit i: the lane's expert lane + 32 i, picked)
+        // a sigmoid router's selection score
+        auto key = [&](int e) { return route_sig(r[e]) + (ebias ? ebias[e] : 0.0f); };
+        uint32_t groups = 0xffffffffu;   // (bit g: group g's experts may be picked)
+        if (gsz) {   // the n_group_used groups whose two best scores sum highest (ties: the lower group), lane g's g
+            float gs = -INFINITY;
+            if (lane < n_group) {
+                float b0 = -INFINITY, b1 = -INFINITY;
+                for (int q = 0; q < gsz; ++q) {
+                    const float v = key(lane * gsz + q);
+                    if (v > b0) { b1 = b0; b0 = v; } else if (v > b1) { b1 = v; }
+                }
+                gs = b0 + b1;
+            }
+            groups = 0;
+            for (int u = 0; u < n_group_used; ++u) {
+                float bv = gs;
+                int bl = lane < n_group && !((groups >> lane) & 1u) ? lane : 0x7fffffff;
+                if (bl == 0x7fffffff) bv = -INFINITY;
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                    const int ol = __shfl_xor_sync(0xffffffffu, bl, o);
+                    if (ov > bv || (ov == bv && ol < bl)) { bv = ov; bl = ol; }
+                }
+                if (bl < 32) groups |= 1u << bl;
+            }
+        }
         for (int j = 0; j < K; ++j) {
             float bv = -INFINITY;
             int bi = 0x7fffffff;
             for (int i = 0, e = lane; e < NE; ++i, e += 32) {
                 const bool tk = (taken >> i) & 1u;
-                const float v = r[e];
+                const float v = !sigmoid ? r[e] : gsz && !((groups >> (e / gsz)) & 1u) ? -INFINITY : key(e);
                 if (!tk && (v > bv || (v == bv && e < bi))) { bv = v; bi = e; }
             }
             for (int o = 16; o > 0; o >>= 1) {
@@ -1071,12 +1159,14 @@ __global__ void __launch_bounds__(256) k_route_dev(const float* __restrict__ rl,
             }
             if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
             if (j == 0) top0 = bv;
-            const float pr = expf(bv - top0);
+            const float pr = sigmoid ? route_sig(r[bi]) : expf(bv - top0);
             sum += pr;
             if (lane == j) { mine = pr; pid[t * K + j] = bi; }
             if (lane == 0) log[t * K + j] = bi;
         }
-        if (!norm_topk) {
+        if (sigmoid) {
+            sum = norm_topk ? fmaxf(sum, 6.103515625e-5f) : 1.0f;
+        } else if (!norm_topk) {
             float all = 0.0f;
             for (int e = lane; e < NE; e += 32) all += expf(r[e] - top0);
             for (int o = 16; o > 0; o >>= 1) all += __shfl_xor_sync(0xffffffffu, all, o);
@@ -1250,6 +1340,14 @@ struct Engine {
     bool attn_blocks = false;
     // --arch-untested: an architecture not in load()'s checked list, composed from its ModelSpec all the same
     bool any_arch = false;
+    // --mtp-nextn 1 (the default): a GGUF's own MTP block (nextn_predict_layers: DeepSeek V3, GLM-4.x, Ling 2 ...) as the
+    // drafter.  The block is one more layer of the model's kinds, run by the same code as the others (its experts in
+    // the same cache, the CPU lane beside it), after the model's own: layer n_trunk.  nextn_want asks, nx says it runs.
+    bool nextn_want = false, nx = false;
+    std::string nextn_file;   // --mtp-nextn FILE: the block from an MTP-only GGUF (the model's own file has none)
+    int n_trunk = 0;
+    bool arch_checked = true;   // (false: its architecture is not in kChecked - the server checks it, PPL)
+    std::string arch_name;
     void* blk_scratch = nullptr;
     // pictures (--serve --vision): a pass's rows that come from the vision encoder (unscaled, in place of the token's
     // embedding; nullptr: the token's), and the image's positions in the pass (its tokens attend both ways on the
@@ -1315,6 +1413,17 @@ struct Engine {
     std::unique_ptr<g4cpu::Pool> pool;
     bool lane_on = true;    // a request's cpu_lane=0 (tools/calibrate.py): this request's misses copied, not computed
     int cpu_max_t = 4, admit_per_layer = 2;
+    // A prompt's pass of more than cpu_max_t tokens (up to `chunk`, not a big pass): the experts missing from the cache
+    // that few of its tokens picked go to the CPU lane too, while the others are copied - the fewest tokens first,
+    // as long as the lane's estimated time stays under the copies' left (a copy: an expert's bytes at the link's
+    // measured speed; a lane job: an average of the lane's last such passes, per job).  A short prompt uses most of a
+    // layer's experts with a token or two each: copying all of them cost a model 2.5x its VRAM most of its prefill.
+    // MANTISSA_G4_LANE_PROMPT=N: an expert with up to N of the pass's tokens may go to the lane (default 16; 0: off,
+    // every missing expert copied, as before)
+    int lane_prompt = 16, lane_rows = 0;
+    double lane_job_s = 0;   // (the lane's measured seconds a job, 0 until a prompt pass has run on it)
+    double pcie_gbs = 0;     // (the link's speed host to GPU, measured at load; 0: not measured)
+    long lane_prompt_jobs = 0;
     // --overlap 1 (the default): a layer's missing experts are copied on the copy stream, all queued at once, while the
     // compute stream does the cached ones first (0: each copied on the compute stream just before it is used)
     bool overlap = true;
@@ -1590,7 +1699,7 @@ struct Engine {
         if (!ok) return false;
         const int Hq = c.n_head;
         k_attn_tc<D><<<dim3((T + AQ - 1) / AQ, Hq), 128, sm, s>>>(qq, l.Kc, l.Vc, out, T, Hq, l.Hk, Hq / l.Hk, pos0,
-                                                                  l.swa ? c.window : 0, l.slots);
+                                                                  l.swa ? c.window : 0, l.slots, l.sinks);
         return true;
     }
     bool attn_tc(const float* qq, const Layer& l, float* out, int T, int pos0) {
@@ -1720,6 +1829,8 @@ struct Engine {
         if (std::find(std::begin(kChecked), std::end(kChecked), an) == std::end(kChecked) && !any_arch)
             die("architecture " + an + ": not checked in this engine yet (it runs gemma4, qwen3moe and deepseek2; "
                 "--arch-untested tries it when its layers are of the kinds the engine composes - tools/gguf_inspect.py)");
+        arch_checked = std::find(std::begin(kChecked), std::end(kChecked), an) != std::end(kChecked);
+        arch_name = an;
         const std::string A = arch->s + ".";
         c.gemma = arch->s == "gemma4";
         // the layers as ModelSpec reads them (src/core/model_spec.cpp: the description the engines share), checked
@@ -1727,11 +1838,34 @@ struct Engine {
         std::string err;
         if (!strata::core::read_model_spec(g->first(), spec, err, g->others())) die(err);
         c.n_embd = spec.n_embd;
-        c.n_layers = spec.n_layer;
+        n_trunk = spec.n_layer;
+        if (nextn_want && !c.gemma && !nextn_file.empty()) {   // (the block's layer as that file describes it)
+            strata::core::ModelSpec ms;
+            std::string merr;
+            const strata::GgufFile& mf = g->add_part(nextn_file);
+            if (!strata::core::read_model_spec(mf, ms, merr)) die(nextn_file + ": " + merr);
+            // (its layer after the model's: counted as an MTP layer, or as one more layer by a file that does not say)
+            std::vector<strata::core::LayerSpec> all = ms.layers;
+            all.insert(all.end(), ms.nextn_layers.begin(), ms.nextn_layers.end());
+            if (ms.arch != spec.arch || ms.n_embd != spec.n_embd || (int) all.size() <= spec.n_layer ||
+                all[(size_t) spec.n_layer].attn.kind == strata::core::AttnKind::None)
+                die(nextn_file + ": not an MTP block for this model (" + ms.arch + ", no layer " +
+                    std::to_string(spec.n_layer) + " with attention)");
+            spec.nextn_layers.assign(all.begin() + spec.n_layer, all.end());
+        }
+        if (nextn_want && !c.gemma && !spec.nextn_layers.empty()) {
+            const std::string np = "blk." + std::to_string(spec.n_layer) + ".nextn.";
+            if (g->find(np + "eh_proj.weight") && g->find(np + "enorm.weight") && g->find(np + "hnorm.weight")) {
+                spec.layers.push_back(spec.nextn_layers[0]);
+                nx = true;
+            } else {
+                std::fprintf(stderr, "gemma4: the GGUF's MTP block has no %seh_proj / enorm / hnorm: no MTP\n", np.c_str());
+            }
+        }
+        c.n_layers = (int) spec.layers.size();   // (with the MTP block: the model's layers and it)
         c.eps = spec.eps;
         c.softcap = spec.logit_softcap;
         c.emb_scale = spec.embed_scaled ? std::sqrt((float) c.n_embd) : 1.0f;
-        if (!c.gemma) attn_blocks = true;   // (the engine's own attention kernels are Gemma 4's)
         if (const strata::MetaValue* rs = g->get(A + "rope.scaling.type"))
             if (rs->s == "yarn" && meta_f(*g, A + "rope.scaling.factor", 1.0f) > 1.0f)
                 die("YaRN rope scaling (" + A + "rope.scaling.factor): not in this engine yet");
@@ -1748,7 +1882,7 @@ struct Engine {
             if (ls.ffn.kind != strata::core::FfnKind::Moe && !dense)
                 die("layer " + std::to_string(i) + ": a dense layer, not in this engine yet (it is made for the mixture-of-experts ones)");
             if (!c.gemma) {
-                if (!mla && (at.head_v != at.head_k || at.v_is_k || at.sinks || at.output_gate))
+                if (!mla && (at.head_v != at.head_k || at.v_is_k || at.output_gate))   // (sinks: the shared block's)
                     die("layer " + std::to_string(i) + ": an attention form this engine does not take yet");
                 c.silu = ls.ffn.act == strata::core::Activation::SwiGlu;
                 if (!c.silu) die("an activation other than SwiGLU in a non-Gemma model");
@@ -1756,15 +1890,19 @@ struct Engine {
                     c.norm_topk = ls.ffn.norm_topk;
                     c.sigmoid = ls.ffn.gating == strata::core::Gating::Sigmoid;
                     c.w_scale = ls.ffn.weights_scale;
+                    c.n_group = ls.ffn.n_group;
+                    c.n_group_used = ls.ffn.n_group_used;
                 }
             }
             if (i == 0 || c.n_head == 0) c.n_head = at.n_head;
             if (at.n_head != c.n_head) die("layer " + std::to_string(i) + ": " + std::to_string(at.n_head) + " heads");
             c.n_head_kv.push_back(at.n_head_kv);
             c.swa.push_back(sw);
-            (sw ? c.head_swa : c.head_full) = at.head_k;
-            (sw ? c.rot_swa : c.rot_full) = at.rope.n_rot;
-            (sw ? c.base_swa : c.base_full) = at.rope.base;
+            if (!mla) {   // (a kind's rope: its layers', a NoPE layer's 0 aside - Flint's full layers)
+                (sw ? c.head_swa : c.head_full) = at.head_k;
+                if (at.rope.n_rot) (sw ? c.rot_swa : c.rot_full) = at.rope.n_rot;
+                (sw ? c.base_swa : c.base_full) = at.rope.base;
+            }
             if (sw) c.window = at.window;
             if (ls.ffn.kind == strata::core::FfnKind::Moe) {
                 c.n_expert = ls.ffn.n_expert;
@@ -1772,7 +1910,36 @@ struct Engine {
             }
         }
         if (c.n_used > 64) die("more than 64 experts a token");
+        if (c.n_group > 1 && (!c.sigmoid || c.n_group > 32 || c.n_expert % c.n_group || c.n_expert / c.n_group < 2 ||
+                              c.n_group_used * (c.n_expert / c.n_group) < c.n_used))
+            die("group-limited routing of " + std::to_string(c.n_expert) + " experts in " + std::to_string(c.n_group) +
+                " groups" + (c.sigmoid ? "" : " with a softmax router") + ": not in this engine yet");
         if (c.gemma && (!c.head_full || !c.head_swa)) die("a Gemma 4 with only sliding or only full layers: not in this engine yet");
+        // The engine's own attention (its fused QKV kernel, tensor cores, the big prompt passes, the KV cache lent to
+        // the experts) for the other models too, when every GQA layer is of the forms its kernels take: Q / K norms
+        // or none, NEOX or NORM rope or none, V as wide as K, sinks or none, no output gate, one head width and one rope
+        // width a kind of layer.  Else the shared GQA block (src/blocks), as with --attn-blocks 1.
+        if (!c.gemma && !attn_blocks) {
+            std::string why;
+            for (int i = 0; i < c.n_layers && why.empty(); ++i) {
+                const strata::core::AttnSpec& at = spec.layers[(size_t) i].attn;
+                if (at.kind == strata::core::AttnKind::Mla) continue;
+                const bool sw = at.kind == strata::core::AttnKind::Sliding;
+                const int head = sw ? c.head_swa : c.head_full, rot = sw ? c.rot_swa : c.rot_full;
+                if (at.head_v != at.head_k || at.v_is_k || at.output_gate)
+                    why = "layer " + std::to_string(i) + "'s attention form";
+                else if (at.head_k != head || at.head_k > 32 * ADPL || at.head_k % 32)
+                    why = "layer " + std::to_string(i) + "'s head width " + std::to_string(at.head_k);
+                else if (at.rope.n_rot && (at.rope.n_rot != rot || at.rope.n_rot % 2 || at.rope.n_rot / 2 > 256))
+                    why = "layer " + std::to_string(i) + "'s rope over " + std::to_string(at.rope.n_rot) + " dims";
+                else if (at.rope.base != (sw ? c.base_swa : c.base_full))
+                    why = "layer " + std::to_string(i) + "'s rope base";
+            }
+            if (!why.empty()) {
+                attn_blocks = true;
+                std::fprintf(stderr, "gemma4: the attention through the shared GQA block (%s)\n", why.c_str());
+            }
+        }
         embd = T("token_embd.weight");
         c.n_vocab = (int) embd->shape[1];
 
@@ -1786,6 +1953,19 @@ struct Engine {
 
         L.resize(c.n_layers);
         size_t host_bytes = 0;
+        // the experts in pinned memory up to a cap, the rest pageable (the CPU lane computes those): under Windows
+        // pinned memory comes out of the GPU's shared memory, half the RAM, and past it the driver had no VRAM left -
+        // Flint 1.1's 20 GB of experts on the 31 GB laptop ended in a CUDA out of memory at load, while Qwen3-30B's
+        // 15.5 GiB all pinned ran. So the cap is half the RAM less 0.5 GiB, and a layer whose pinning takes VRAM away
+        // is pinned no more (the rest pageable). Pinned layers pay: on that laptop with none pinned GLM-4.7-Flash's
+        // prefill fell 2-3x and its decode 10%, and Qwen3's code decode lost 13% with 12.5 of its 15.5 GiB pinned.
+        // MANTISSA_PIN_LIMIT_GB sets the cap (0: none pinned)
+        size_t pin_cap = SIZE_MAX, pinned_bytes = 0;
+#if defined(_WIN32)
+        if (const uint64_t ram = g4cpu::ram_bytes(); ram > (2ull << 30)) pin_cap = (size_t) (ram / 2 - (512ull << 20));
+#endif
+        if (const char* v = std::getenv("MANTISSA_PIN_LIMIT_GB"); v && *v && std::atof(v) >= 0)
+            pin_cap = (size_t) (std::atof(v) * 1073741824.0);
         for (int i = 0; i < c.n_layers; ++i) {
             Layer& l = L[i];
             const std::string p = "blk." + std::to_string(i) + ".";
@@ -1847,6 +2027,14 @@ struct Engine {
                 if (l.q.n_out != c.n_head * l.D || l.k.n_out != l.Hk * l.D) die(p + "attention widths do not match the metadata");
                 l.q_norm = upload_f32(p + "attn_q_norm.weight", l.D, c.gemma);
                 l.k_norm = upload_f32(p + "attn_k_norm.weight", l.D, c.gemma);
+                if (lsp.attn.sinks) l.sinks = upload_f32(p + "attn_sinks.weight", c.n_head);   // (Flint, gpt-oss)
+                const strata::core::AttnSpec& at = lsp.attn;
+                l.rot = at.rope.n_rot;
+                if (!c.gemma) {   // (Gemma 4: all three normed, NEOX, scale 1 - the defaults)
+                    l.norms = (l.q_norm ? 1 : 0) | (l.k_norm ? 2 : 0) | (at.v_norm ? 4 : 0);
+                    l.neox = at.rope.neox ? 1 : 0;
+                    l.qscale = at.scale > 0 ? at.scale : 1.0f / std::sqrt((float) l.D);
+                }
             }
             l.ffn_norm = upload_f32(p + "ffn_norm.weight", c.n_embd);
             if (c.gemma) {
@@ -1905,7 +2093,23 @@ struct Engine {
                     }
                 };
                 void* hp = nullptr;
-                if (cudaHostAlloc(&hp, all, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+                size_t vfree0 = 0, vfree1 = 0, vtot = 0;
+                if (pinned_bytes + all <= pin_cap) {
+                    cudaMemGetInfo(&vfree0, &vtot);
+                    if (cudaHostAlloc(&hp, all, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                        cudaGetLastError();
+                        hp = nullptr;
+                    } else if (cudaMemGetInfo(&vfree1, &vtot) == cudaSuccess && vfree1 + (256ull << 20) < vfree0) {
+                        // (the pin took VRAM: the shared memory is spent - give it back, the rest pageable)
+                        std::fprintf(stderr, "gemma4: pinned memory took VRAM at layer %d (%.0f -> %.0f MiB free): "
+                                     "the experts from here on are pageable\n", i, vfree0 / 1048576.0, vfree1 / 1048576.0);
+                        cudaFreeHost(hp);
+                        hp = nullptr;
+                        pin_cap = pinned_bytes;
+                    }
+                }
+                if (hp) {
+                    pinned_bytes += all;
                     l.pinned = true;
                     l.host_gu = (uint8_t*) hp;
                     l.host_dn = l.host_gu + l.gu_bytes * c.n_expert;
@@ -1945,6 +2149,7 @@ struct Engine {
             }
         }
 
+        if (nx) load_nextn();
         // activations
         const int qmax = c.n_head * std::max(c.head_full, c.head_swa);
         const int wide = std::max({c.n_embd, qmax, c.n_ff, 2 * c.n_ff_exp, c.n_expert});
@@ -1965,7 +2170,7 @@ struct Engine {
         CK(cudaMalloc(&logits, (size_t) logit_rows * c.n_vocab * 4));
         CK(cudaMalloc(&q8, k::native_q8_1_bytes(((wide + 255) / 256) * 256, 8)));
         mm_init(chunk, wide);
-        if (attn_blocks) {
+        if (attn_blocks || std::any_of(L.begin(), L.end(), [](const Layer& l) { return l.mla; })) {   // (MLA: the block's)
             size_t sb = 0;
             for (int li = 0; li < c.n_layers; ++li)
                 sb = std::max(sb, L[li].mla ? strata::blocks::mla_scratch_bytes(spec.layers[li].attn, c.n_embd, chunk)
@@ -2052,9 +2257,11 @@ struct Engine {
             const char* pv = std::getenv("MANTISSA_G4_PIN");
             pool = std::make_unique<g4cpu::Pool>(cpu_threads, !pv || std::atoi(pv) != 0);
             // (mapped: dev_pass's kernels write the experts' inputs and read the CPU's rows in place)
-            CK(cudaHostAlloc(&h_z, (size_t) cpu_max_t * c.n_embd * 4, cudaHostAllocMapped));
-            CK(cudaHostAlloc(&h_moe, (size_t) cpu_max_t * c.n_embd * 4, cudaHostAllocMapped));
-            CK(cudaMalloc(&d_moe_cpu, (size_t) cpu_max_t * c.n_embd * 4));
+            if (const char* v = std::getenv("MANTISSA_G4_LANE_PROMPT")) lane_prompt = std::max(0, std::atoi(v));
+            lane_rows = lane_prompt > 0 ? std::max(cpu_max_t, chunk) : cpu_max_t;
+            CK(cudaHostAlloc(&h_z, (size_t) lane_rows * c.n_embd * 4, cudaHostAllocMapped));
+            CK(cudaHostAlloc(&h_moe, (size_t) lane_rows * c.n_embd * 4, cudaHostAllocMapped));
+            CK(cudaMalloc(&d_moe_cpu, (size_t) lane_rows * c.n_embd * 4));
         }
         big_plan(hrows);
         kv_lend_setup();
@@ -2062,7 +2269,7 @@ struct Engine {
         if (const char* v = std::getenv("MANTISSA_G4_ATTN_DEC")) attn_dec = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_MLP_AFTER")) mlp_after = std::atoi(v) != 0;
         if (const char* v = std::getenv("MANTISSA_G4_FUSE_NORMS")) norms_fused = std::atoi(v) != 0;
-        if (const char* v = std::getenv("MANTISSA_G4_FUSE_QKV"); (!v || std::atoi(v) != 0) && c.gemma && !attn_blocks &&
+        if (const char* v = std::getenv("MANTISSA_G4_FUSE_QKV"); (!v || std::atoi(v) != 0) && !attn_blocks &&
                                                                 c.rot_swa / 2 <= 256 && c.rot_full / 2 <= 256)
             CK(cudaMalloc(&rope_tab, (size_t) 2 * cpu_max_t * 256 * sizeof(double2)));
         if (const char* v = std::getenv("MANTISSA_G4_LANE_SKIP")) lane_skip = std::atoi(v) != 0;
@@ -2081,26 +2288,34 @@ struct Engine {
             CK(cudaMalloc(&attn_part, (size_t) cpu_max_t * c.n_head * kAttnSplits *
                                           (std::max(c.head_full, c.head_swa) + 2) * 4));
         std::fprintf(stderr, "gemma4: CPU lane %s\n", pool ? ("on, " + std::to_string(pool->size()) + " threads, passes of up to " +
-                                                             std::to_string(cpu_max_t) + " tokens").c_str()
+                                                             std::to_string(cpu_max_t) + " tokens" +
+                                                             (lane_prompt > 0 ? ", in a prompt's the experts with up to " +
+                                                                                    std::to_string(lane_prompt) + " tokens"
+                                                                              : std::string())).c_str()
                                                        : "off");
         // the link's speed, host to device, from pinned memory (what a missed expert costs)
-        double pcie_gbs = 0;
-        if (n_slots > 0 && L[0].pinned) {
+        // (from the first layer whose experts are pinned: with a cap, or the first layers dense, it need not be 0)
+        pcie_gbs = 0;
+        const Layer* pl = nullptr;
+        for (const Layer& l : L)
+            if (!l.dense && l.pinned) { pl = &l; break; }
+        if (n_slots > 0 && pl) {
             const size_t n = std::min<size_t>(slot_bytes * 16, cache_bytes);
-            CK(cudaMemcpyAsync(cache, L[0].host_gu, std::min(n, L[0].gu_bytes * c.n_expert), cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(cache, pl->host_gu, std::min(n, pl->gu_bytes * c.n_expert), cudaMemcpyHostToDevice, s));
             CK(cudaStreamSynchronize(s));
             const double t1 = now_s();
             for (int r = 0; r < 4; ++r)
-                CK(cudaMemcpyAsync(cache, L[0].host_gu, std::min(n, L[0].gu_bytes * c.n_expert), cudaMemcpyHostToDevice, s));
+                CK(cudaMemcpyAsync(cache, pl->host_gu, std::min(n, pl->gu_bytes * c.n_expert), cudaMemcpyHostToDevice, s));
             CK(cudaStreamSynchronize(s));
-            pcie_gbs = 4.0 * std::min(n, L[0].gu_bytes * c.n_expert) / (now_s() - t1) / 1e9;
+            pcie_gbs = 4.0 * std::min(n, pl->gu_bytes * c.n_expert) / (now_s() - t1) / 1e9;
         }
         // (zeros: every slot's MMQ padding, the probe's bytes gone)
         if (n_slots > 0) {
             CK(cudaMemsetAsync(cache, 0, cache_bytes, s));
             CK(cudaStreamSynchronize(s));
         }
-        std::fprintf(stderr, "gemma4: host to GPU %.1f GB/s\n", pcie_gbs);
+        if (pl) std::fprintf(stderr, "gemma4: host to GPU %.1f GB/s\n", pcie_gbs);
+        else std::fprintf(stderr, "gemma4: host to GPU not measured, no experts in pinned memory\n");
         // the experts the last runs used most, after the zeros: before them (as up to 60f52cee) the cache's map said
         // they were there while their slots held zeros - and the probe's bytes - so a warm start answered wrong
         if (const char* v = std::getenv("MANTISSA_G4_WARM"); v && *v) warm_path = v;
@@ -2129,11 +2344,11 @@ struct Engine {
         }
         std::fprintf(stderr,
                      "gemma4: %d layers, %d wide, %d experts (%d a token), vocab %d; on the GPU %.2f GiB of weights + KV, "
-                     "an expert cache of %d slots (%.2f GiB, %.1f%% of the experts); experts in host memory %.2f GiB (%s); "
+                     "an expert cache of %d slots (%.2f GiB, %.1f%% of the experts); experts in host memory %.2f GiB (%.2f pinned); "
                      "loaded in %.1f s\n",
                      c.n_layers, c.n_embd, c.n_expert, c.n_used, c.n_vocab, vram_weights / 1073741824.0, n_slots,
                      cache_bytes / 1073741824.0, 100.0 * n_slots / (c.n_layers * c.n_expert),
-                     host_bytes / 1073741824.0, all_pinned ? "pinned" : "pageable", now_s() - t0);
+                     host_bytes / 1073741824.0, pinned_bytes / 1073741824.0, now_s() - t0);
         if (std::getenv("MANTISSA_G4_LANE_BENCH")) lane_bench();
     }
 
@@ -2167,7 +2382,8 @@ struct Engine {
     // expert cache's last n_borrow slots, lent for the pass (its copies go through the cache and evict its experts
     // anyway); a sliding layer's attention goes `chunk` tokens at a time (its KV ring holds window + chunk positions);
     // while a layer's experts run, the next layer's are copied (big_prefetch).  The engine's own attention only
-    // (Gemma 4; --attn-blocks and MLA keep passes of `chunk`), not with --dump.
+    // (Gemma 4 and the models whose layers it takes; the shared GQA block and MLA keep passes of `chunk`), not with
+    // --dump.
     static constexpr int kBigMax = 4096;
     int pchunk = -1;          // --prompt-chunk: -1 the largest that leaves the cache two layers of experts (at most
                               // kBigMax); 0 off
@@ -3101,7 +3317,7 @@ struct Engine {
     float pcie_frac = 0.0f;
     int pcie_max = 8;
     std::vector<unsigned long long> tab_now, tab_dev;   // the table of this pass; what the device holds
-    float *d_dscale = nullptr, *d_pw = nullptr, *d_eo = nullptr, *m_pw = nullptr, *m_pw_d = nullptr, *h_z_d = nullptr,
+    float *d_dscale = nullptr, *d_ebias = nullptr, *d_pw = nullptr, *d_eo = nullptr, *m_pw = nullptr, *m_pw_d = nullptr, *h_z_d = nullptr,
           *h_moe_d = nullptr;
     int32_t *d_pgpu = nullptr, *d_pid = nullptr, *d_toff = nullptr, *d_gst = nullptr, *d_ng = nullptr, *d_etok = nullptr, *d_edst = nullptr,
             *d_log = nullptr, *h_log = nullptr, *m_pid = nullptr, *m_pid_d = nullptr;
@@ -3151,7 +3367,7 @@ struct Engine {
         if (const char* v = std::getenv("MANTISSA_G4_ADMIT_LAYER")) admit_per_layer = std::max(0, std::atoi(v));
         n_moe_layers = 0;
         for (int li = 0; li < c.n_layers; ++li) n_moe_layers += L[li].dense ? 0 : 1;
-        if (!dev_route || !pool || n_slots == 0 || c.sigmoid || c.n_expert > kRouteMaxE || c.n_used > 32) return;
+        if (!dev_route || !pool || n_slots == 0 || c.n_expert > kRouteMaxE || c.n_used > 32) return;
         const int E = c.n_embd;
         int ffe_max = 0;
         nel.assign(c.n_layers, {});
@@ -3199,6 +3415,15 @@ struct Engine {
                 std::copy(L[li].down_scale.begin(), L[li].down_scale.end(), ds.begin() + (size_t) li * NE);
         CK(cudaMalloc(&d_dscale, ds.size() * 4));
         CK(cudaMemcpy(d_dscale, ds.data(), ds.size() * 4, cudaMemcpyHostToDevice));
+        // a sigmoid router's selection bias (exp_probs_b), every layer's (0 where a layer has none)
+        if (c.sigmoid && std::any_of(L.begin(), L.end(), [](const Layer& l) { return !l.exp_bias.empty(); })) {
+            std::vector<float> eb((size_t) NL * NE, 0.0f);
+            for (int li = 0; li < NL; ++li)
+                if ((int) L[li].exp_bias.size() == NE)
+                    std::copy(L[li].exp_bias.begin(), L[li].exp_bias.end(), eb.begin() + (size_t) li * NE);
+            CK(cudaMalloc(&d_ebias, eb.size() * 4));
+            CK(cudaMemcpy(d_ebias, eb.data(), eb.size() * 4, cudaMemcpyHostToDevice));
+        }
         CK(cudaMalloc(&d_pid, (size_t) dev_cap * 4));
         CK(cudaMalloc(&d_pw, (size_t) dev_cap * 4));
         CK(cudaMalloc(&d_toff, (size_t) cpu_max_t * 4));
@@ -3288,7 +3513,7 @@ struct Engine {
         if (log_T > 0) {
             const int K = c.n_used, n = log_T * K;
             learn_cand.clear();
-            for (int li = 0; li < c.n_layers; ++li) {
+            for (int li = 0; li < n_trunk; ++li) {   // (a dev pass runs the model's layers, never the MTP block)
                 if (L[li].dense) continue;
                 ++epoch;
                 const int32_t* ids = h_log + (size_t) li * dev_cap;
@@ -3366,7 +3591,9 @@ struct Engine {
         const Layer& l = L[li];
         const int E = c.n_embd, K = c.n_used, NE = c.n_expert;
         const unsigned long long* tb = d_tab + (size_t) li * NE;
-        k_route_dev<<<1, 256, 0, s>>>(rl, T, NE, K, c.norm_topk ? 1 : 0, d_dscale + (size_t) li * NE, c.w_scale, tb,
+        k_route_dev<<<1, 256, 0, s>>>(rl, T, NE, K, c.norm_topk ? 1 : 0, c.sigmoid ? 1 : 0,
+                                      d_ebias ? d_ebias + (size_t) li * NE : nullptr, c.n_group, c.n_group_used,
+                                      d_dscale + (size_t) li * NE, c.w_scale, tb,
                                       l.host_gu, l.gu_bytes, l.host_dn, l.dn_bytes, l.dn_off,
                                       !l.pinned ? 0.0f : l.cpu_ok ? pcie_frac : 1.0f,
                                       !l.pinned ? 0 : l.cpu_ok ? pcie_max : kRouteMaxE, z, E,
@@ -3392,7 +3619,7 @@ struct Engine {
     // T tokens (at most `chunk`) at positions pos0 .. pos0 + T - 1, layer by layer.  The logits (softcapped) of the last
     // token - of every token when all_logits (T at most logit_rows) - left in h_logits.
     void forward(const int* toks, int T, int pos0, bool want_logits, bool all_logits = false) {
-        if (lfu) next_pass();
+        if (lfu && nx_mode == 0) next_pass();   // (an MTP guess is not a pass of the model's)
         const bool big_pass = T > chunk;
         if (T < 1 || T > (pchunk > 0 && !all_logits ? std::max(chunk, pchunk) : chunk))
             die("a pass of " + std::to_string(T) + " tokens");
@@ -3423,7 +3650,8 @@ struct Engine {
             }
         }
         // (a decode pass: its experts picked on the GPU, the ones not cached on the CPU while it runs - dev_learn)
-        const bool dev_pass = dev_ok && T <= cpu_max_t && !big_pass && lane_on && !trace && prefetch == 0;
+        const bool dev_pass = dev_ok && T <= cpu_max_t && !big_pass && lane_on && !trace && prefetch == 0 && nx_mode == 0;
+        if (nx_mode == 1 && T != 1) die("an MTP guess of more than one token");
         if (dev_ok) dev_learn();
         if (dev_pass) {
             bell_wake();
@@ -3431,27 +3659,16 @@ struct Engine {
         }
         // A decode pass runs as a CUDA graph, captured once for its number of tokens and logits: its ~1,000 launches
         // become one, and its position is read on the device (d_pos).  MANTISSA_G4_GRAPH=0: launched one by one.
-        // (not with the blocks' attention, the models other than Gemma 4: gqa_forward / mla_forward take the position
-        // from the host, so a captured graph would write the KV cache at the capture's position every pass)
+        // (the blocks' attention, the models other than Gemma 4, reads it there too: gqa_forward / mla_forward's d_pos)
         const bool graph = dev_pass && use_graph && span_lo < 0 && row_over.empty() && !profile && dump_dir.empty() &&
-                           !check_on() && !attn_blocks &&
-                           std::none_of(L.begin(), L.end(), [](const Layer& l) { return l.mla; });
+                           !check_on();
         const int rows = all_logits ? T : 1;
         const bool lite_now = lite > 0 && lite_ok && want_logits && dump_dir.empty() && rows <= logit_rows && d_amax;
         std::vector<std::vector<std::pair<int, float>>> users(c.n_expert);   // an expert's tokens and their weights
-        auto body = [&]() {
-        h2d_small(h, h_embd, T <= cpu_max_t ? h_embd_d : nullptr, (size_t) T * E * 4);
-        if (gmode) h2d_small(d_pos, h_pos, h_pos_d, 4);
-        if (rope_tab && dev_pass) {   // (the pass's rope angles, a table for each kind of layer: k_qkv_post's)
-            const int* dp = gmode ? d_pos : nullptr;
-            const int p0 = gmode ? 0 : pos0;
-            if (c.rot_swa > 0)
-                k_rope_table<<<T, 128, 0, s>>>(rope_tab, T, c.rot_swa, p0, c.base_swa, nullptr, dp);
-            if (c.rot_full > 0)
-                k_rope_table<<<T, 128, 0, s>>>(rope_tab + (size_t) cpu_max_t * 256, T, c.rot_full, p0, c.base_full,
-                                               rope_freqs, dp);
-        }
-        for (int li = 0; li < c.n_layers; ++li) {
+        // the layers l_from .. l_to - 1 over T rows of h at positions pos0 ..: the model's own (0 .. n_trunk - 1), or the
+        // MTP block (n_trunk) - its catch-up after a pass, its guesses - which runs them with the host's routing
+        auto layers = [&](int l_from, int l_to, int T, int pos0, bool dev_pass) {
+        for (int li = l_from; li < l_to; ++li) {
             Layer& l = L[li];
             const int D = l.D, Hq = c.n_head, Hk = l.Hk;
             if (li == 0) mark(4);
@@ -3463,7 +3680,8 @@ struct Engine {
             // attention
             if (l.mla) {
                 strata::blocks::MlaCache& mc = l.mc;
-                if (!strata::blocks::mla_forward(spec.layers[li].attn, E, c.eps, l.mw, mc, h, o, T, pos0, blk_scratch, s))
+                if (!strata::blocks::mla_forward(spec.layers[li].attn, E, c.eps, l.mw, mc, h, o, T, pos0, blk_scratch, s,
+                                                 gmode ? d_pos : nullptr))
                     die("layer " + std::to_string(li) + ": the MLA block refused it");
             } else if (attn_blocks && span_lo < 0) {   // (an image's pass: the engine's own kernels, which take its span)
                 namespace sb = strata::blocks;
@@ -3471,10 +3689,11 @@ struct Engine {
                 sb::GqaWeights bw;
                 bw.q = lin(l.q); bw.k = lin(l.k); bw.o = lin(l.o);
                 if (l.has_v) bw.v = lin(l.v);
-                bw.attn_norm = l.attn_norm; bw.q_norm = l.q_norm; bw.k_norm = l.k_norm;
+                bw.attn_norm = l.attn_norm; bw.q_norm = l.q_norm; bw.k_norm = l.k_norm; bw.sinks = l.sinks;
                 bw.rope_freqs = l.swa ? nullptr : rope_freqs;
                 sb::GqaCache bc{l.Kc, l.Vc, l.slots};
-                if (!sb::gqa_forward(spec.layers[li].attn, E, c.eps, 0.0f, bw, bc, h, o, T, pos0, blk_scratch, s))
+                if (!sb::gqa_forward(spec.layers[li].attn, E, c.eps, 0.0f, bw, bc, h, o, T, pos0, blk_scratch, s,
+                                     gmode ? d_pos : nullptr))
                     die("layer " + std::to_string(li) + ": the GQA block refused it");
             } else {
                 rms(h, l.attn_norm, x, E, T);
@@ -3482,7 +3701,7 @@ struct Engine {
                 mv(l.k, x, kk, T, true);
                 if (l.has_v) mv(l.v, x, vv, T, true);
                 else CK(cudaMemcpyAsync(vv, kk, (size_t) T * Hk * D * 4, cudaMemcpyDeviceToDevice, s));
-                const int n_rot = l.swa ? c.rot_swa : c.rot_full;
+                const int n_rot = l.rot ? (l.swa ? c.rot_swa : c.rot_full) : 0;   // (0: a NoPE layer)
                 const double base = l.swa ? c.base_swa : c.base_full;
                 const float* fac = l.swa ? nullptr : rope_freqs;
                 const int* dp = gmode ? d_pos : nullptr;   // (a graph's pass: its position on the device)
@@ -3492,13 +3711,18 @@ struct Engine {
                 if (qkv_fused) {   // (norms, rope and the KV cache's rows in one launch)
                     k_qkv_post<<<dim3(Hq + 2 * Hk, T), TB, 0, s>>>(q, kk, vv, l.q_norm, l.k_norm, Hq, Hk, D, c.eps,
                                                                     rope_tab + (l.swa ? 0 : (size_t) cpu_max_t * 256),
-                                                                    n_rot, l.Kc, l.Vc, p0, l.slots, dp);
+                                                                    n_rot, l.Kc, l.Vc, p0, l.slots, dp, l.norms,
+                                                                    l.neox, l.qscale);
                 } else {
-                    rms(q, l.q_norm, q, D, T * Hq);
-                    rms(kk, l.k_norm, kk, D, T * Hk);
-                    rms(vv, nullptr, vv, D, T * Hk);
-                    k_rope<<<dim3(Hq, T), 128, 0, s>>>(q, Hq, D, n_rot, p0, base, fac, dp);
-                    k_rope<<<dim3(Hk, T), 128, 0, s>>>(kk, Hk, D, n_rot, p0, base, fac, dp);
+                    if (l.norms & 1) rms(q, l.q_norm, q, D, T * Hq);
+                    if (l.norms & 2) rms(kk, l.k_norm, kk, D, T * Hk);
+                    if (l.norms & 4) rms(vv, nullptr, vv, D, T * Hk);
+                    if (n_rot) {
+                        k_rope<<<dim3(Hq, T), 128, 0, s>>>(q, Hq, D, n_rot, p0, base, fac, dp, l.neox);
+                        k_rope<<<dim3(Hk, T), 128, 0, s>>>(kk, Hk, D, n_rot, p0, base, fac, dp, l.neox);
+                    }
+                    // (the attention's kernels take scale 1, Gemma 4's: another model's scale goes into q)
+                    if (l.qscale != 1.0f) k_scale<<<nblk(T * Hq * D), TB, 0, s>>>(q, l.qscale, T * Hq * D);
                 }
                 mark(6);
                 // (a sliding layer's ring holds window + chunk positions: a bigger pass stores and attends chunk
@@ -3519,11 +3743,15 @@ struct Engine {
                         k_round_f16<<<(unsigned) ((nq + TB - 1) / TB), TB, 0, s>>>(qt, qr, nq);
                         k_attn<<<dim3(Hq, n), TB, (size_t) (TB / 32) * D * 4, s>>>(qr, l.Kc, l.Vc, chk_buf, Hq, Hk, D,
                                                                                    Hq / Hk, pos0 + t0,
-                                                                                   l.swa ? c.window : 0, l.slots);
+                                                                                   l.swa ? c.window : 0, l.slots,
+                                                                                   0x7fffffff, -1, -1, 1, nullptr,
+                                                                                   nullptr, l.sinks);
                         check_cmp(at, chk_buf, nq, "attention (queries in FP16 both)", li, n, pos0 + t0, D);
                         k_attn<<<dim3(Hq, n), TB, (size_t) (TB / 32) * D * 4, s>>>(qt, l.Kc, l.Vc, chk_buf, Hq, Hk, D,
                                                                                    Hq / Hk, pos0 + t0,
-                                                                                   l.swa ? c.window : 0, l.slots);
+                                                                                   l.swa ? c.window : 0, l.slots,
+                                                                                   0x7fffffff, -1, -1, 1, nullptr,
+                                                                                   nullptr, l.sinks);
                         check_cmp(at, chk_buf, nq, "attention (old kernel's FP32 queries)", li, n, pos0 + t0, D);
                     }
                     if (!tc) {
@@ -3539,17 +3767,25 @@ struct Engine {
                             if (D == 256)
                                 k_attn_dec<256><<<dim3(Hq, n, ns), 128, 0, s>>>(qt, l.Kc, l.Vc, at, Hq, Hk, Hq / Hk,
                                                                                p0 + t0, l.swa ? c.window : 0, l.slots,
-                                                                               ns, pt, dp);
+                                                                               ns, pt, dp, l.sinks);
                             else
                                 k_attn_dec<512><<<dim3(Hq, n, ns), 128, 0, s>>>(qt, l.Kc, l.Vc, at, Hq, Hk, Hq / Hk,
                                                                                p0 + t0, l.swa ? c.window : 0, l.slots,
-                                                                               ns, pt, dp);
+                                                                               ns, pt, dp, l.sinks);
                         } else {
                             k_attn<<<dim3(Hq, n, ns), TB, (size_t) (TB / 32) * D * 4, s>>>(
                                 qt, l.Kc, l.Vc, at, Hq, Hk, D, Hq / Hk, p0 + t0, l.swa ? c.window : 0, l.slots,
-                                0x7fffffff, span_lo, span_hi, ns, pt, dp);
+                                0x7fffffff, span_lo, span_hi, ns, pt, dp, l.sinks);
                         }
-                        if (ns > 1) k_attn_merge<<<dim3(Hq, n), TB, 0, s>>>(attn_part, at, Hq, D, ns);
+                        if (ns > 1) k_attn_merge<<<dim3(Hq, n), TB, 0, s>>>(attn_part, at, Hq, D, ns, l.sinks);
+                        if (check_on() && !gmode && (size_t) n * Hq * D <= chk_cap) {
+                            // (MANTISSA_G4_CHECK: a decode pass's attention against k_attn in one block a head, the
+                            // reference the prompt's kernels are checked with too)
+                            k_attn<<<dim3(Hq, n), TB, (size_t) (TB / 32) * D * 4, s>>>(
+                                qt, l.Kc, l.Vc, chk_buf, Hq, Hk, D, Hq / Hk, p0 + t0, l.swa ? c.window : 0, l.slots,
+                                0x7fffffff, span_lo, span_hi, 1, nullptr, dp, l.sinks);
+                            check_cmp(at, chk_buf, (size_t) n * Hq * D, "attention (decode kernels)", li, n, pos0 + t0, ns);
+                        }
                     }
                 }
                 mark(7);
@@ -3600,17 +3836,28 @@ struct Engine {
             mv(l.router, rt, rl, T);
             chk_what = "experts";
             if (!c.gemma) CK(cudaMemcpyAsync(z, rt, (size_t) T * E * 4, cudaMemcpyDeviceToDevice, s));   // (the experts')
-            const bool guess = prefetch > 0 && T == 1 && n_slots > 0 && overlap && li + 1 < c.n_layers && !L[li + 1].dense;
+            const bool guess = prefetch > 0 && T == 1 && n_slots > 0 && overlap && li + 1 < l_to && !L[li + 1].dense;
             if (guess) {
                 router_in(L[li + 1], rt, 1);
                 mv(L[li + 1].router, rt, rl + c.n_expert, 1);
                 CK(cudaMemcpyAsync(h_rl + c.n_expert, rl + c.n_expert, (size_t) c.n_expert * 4, cudaMemcpyDeviceToHost, s));
             }
             if (c.gemma && !fuse_norms) rms(a, l.pre_ffw2, z, E, T);
+            // the shared experts (a plain MoE's), on the experts' input: in a dev pass while the CPU computes its experts
+            auto shared_experts = [&] {
+                mv(l.shg, z, g1, T);
+                mv(l.shu, z, u1, T);
+                k_silu_mul<<<nblk(T * l.shg.n_out), TB, 0, s>>>(g1, u1, m1, T * l.shg.n_out);
+                mv(l.shd, m1, mlp, T);
+            };
+            const bool shared_early = !c.gemma && dev_pass && l.shg.p;
             if (dev_pass) {
-                dev_experts(li, T, moe, mlp_late ? std::function<void()>(dense_mlp) : std::function<void()>());
+                dev_experts(li, T, moe, mlp_late       ? std::function<void()>(dense_mlp)
+                                        : shared_early ? std::function<void()>(shared_experts)
+                                                       : std::function<void()>());
             } else {
-                const bool lane = pool && lane_on && n_slots > 0 && T <= cpu_max_t && l.cpu_ok;
+                const bool lane = pool && lane_on && n_slots > 0 && l.cpu_ok &&
+                                  (T <= cpu_max_t || (lane_prompt > 0 && T <= lane_rows && !big));
                 CK(cudaMemcpyAsync(h_rl, rl, (size_t) T * c.n_expert * 4, cudaMemcpyDeviceToHost, s));
                 if (lane) CK(cudaMemcpyAsync(h_z, z, (size_t) T * E * 4, cudaMemcpyDeviceToHost, s));
                 CK(cudaStreamSynchronize(s));
@@ -3626,12 +3873,33 @@ struct Engine {
                             sg[e] = 1.0 / (1.0 + std::exp(-(double) r[e]));
                             key[e] = sg[e] + (l.exp_bias.empty() ? 0.0 : (double) l.exp_bias[e]);
                         }
+                        if (c.n_group > 1) {   // only the n_group_used groups whose two best keys sum highest
+                            const int gsz = c.n_expert / c.n_group;
+                            std::vector<double> gs(c.n_group);
+                            std::vector<int> gi(c.n_group);
+                            for (int gq = 0; gq < c.n_group; ++gq) {
+                                double b0 = -INFINITY, b1 = -INFINITY;
+                                for (int q = 0; q < gsz; ++q) {
+                                    const double v = key[(size_t) gq * gsz + q];
+                                    if (v > b0) { b1 = b0; b0 = v; } else if (v > b1) { b1 = v; }
+                                }
+                                gs[gq] = b0 + b1;
+                                gi[gq] = gq;
+                            }
+                            std::partial_sort(gi.begin(), gi.begin() + c.n_group_used, gi.end(), [&](int i, int j) {
+                                return gs[i] > gs[j] || (gs[i] == gs[j] && i < j);
+                            });
+                            std::vector<char> keep(c.n_group, 0);
+                            for (int u = 0; u < c.n_group_used; ++u) keep[gi[u]] = 1;
+                            for (int e = 0; e < c.n_expert; ++e)
+                                if (!keep[e / gsz]) key[e] = -INFINITY;
+                        }
                         // (the top n_used as a stable sort would order them: ties by index)
                         std::partial_sort(idx.begin(), idx.begin() + c.n_used, idx.end(),
                                           [&](int i, int j) { return key[i] > key[j] || (key[i] == key[j] && i < j); });
                         double sum = 0;
                         for (int j = 0; j < c.n_used; ++j) sum += sg[idx[j]];
-                        if (!c.norm_topk || sum <= 0) sum = 1.0;
+                        sum = c.norm_topk ? std::max(sum, 6.103515625e-5) : 1.0;   // (llama.cpp's clamp)
                         for (int j = 0; j < c.n_used; ++j)
                             users[idx[j]].push_back({t, (float) (sg[idx[j]] / sum * c.w_scale)});
                         if (trace)
@@ -3652,7 +3920,7 @@ struct Engine {
                     if (trace)
                         for (int j = 0; j < c.n_used; ++j) trace_buf[((size_t) li * T + t) * c.n_used + j] = (uint8_t) idx[j];
                 }
-                if (trace && li == c.n_layers - 1) {
+                if (trace && li == l_to - 1) {
                     const int32_t hdr[2] = {pos0, T};
                     std::fwrite(hdr, 4, 2, trace);
                     std::fwrite(trace_buf.data(), 1, trace_buf.size(), trace);
@@ -3672,6 +3940,32 @@ struct Engine {
                 std::vector<CpuJob> cpu_jobs;
                 std::vector<int> to_admit;
                 const int ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
+                // which missing experts the lane computes: all of them in a short pass, in a prompt's the ones with
+                // the fewest tokens while the lane's time stays under the copies' (the rest copied, as without it)
+                std::vector<char> on_cpu(lane ? c.n_expert : 0, 0);
+                if (lane) {
+                    std::vector<int> ms;
+                    for (int e = 0; e < c.n_expert; ++e)
+                        if (off[e + 1] > off[e] && !cached(li, e)) ms.push_back(e);
+                    if (T <= cpu_max_t) {
+                        for (int e : ms) on_cpu[e] = 1;
+                    } else {
+                        std::stable_sort(ms.begin(), ms.end(), [&](int a2, int b2) {
+                            return off[a2 + 1] - off[a2] < off[b2 + 1] - off[b2];
+                        });
+                        const double t_copy = (double) (l.gu_bytes + l.dn_bytes) / ((pcie_gbs > 0 ? pcie_gbs : 12.0) * 1e9);
+                        // (before a measurement: an expert's bytes read at 10 GB/s a job, the lane's threads together)
+                        const double t_job = lane_job_s > 0 ? lane_job_s : (double) (l.gu_bytes + l.dn_bytes) / 10e9;
+                        double cpu_t = 0, copy_left = t_copy * (double) ms.size();
+                        for (int e : ms) {
+                            const int n = off[e + 1] - off[e];
+                            if (n > lane_prompt || cpu_t + n * t_job > copy_left - t_copy) break;
+                            cpu_t += n * t_job;
+                            copy_left -= t_copy;
+                            on_cpu[e] = 1;
+                        }
+                    }
+                }
                 // the order the GPU takes them in: with overlap, the cached ones first (touched now, so no copy below
                 // takes their slot), and the copies of the others queued at once on the copy stream behind them
                 std::vector<int> order;
@@ -3686,9 +3980,9 @@ struct Engine {
                     std::vector<int> miss;
                     for (int e = 0; e < c.n_expert; ++e) {
                         if (off[e + 1] == off[e]) continue;
-                        if (lookup(li * c.n_expert + e) >= 0) order.push_back(e);
-                        else if (!lane) miss.push_back(e);
-                        else order.push_back(e);          // (the lane's: sorted out below)
+                        // (the lane's are never cached: sorted out below)
+                        if (lookup(li * c.n_expert + e) >= 0 || (on_cpu.size() && on_cpu[e])) order.push_back(e);
+                        else miss.push_back(e);
                     }
                     if (!miss.empty()) {
                         CK(cudaEventRecord(ev_now, s));
@@ -3700,7 +3994,7 @@ struct Engine {
                         }
                     }
                     order.insert(order.end(), miss.begin(), miss.end());
-                    if (big && big_prefetch && li + 1 < c.n_layers && !L[li + 1].dense) {
+                    if (big && big_prefetch && li + 1 < l_to && !L[li + 1].dense) {
                         // a big pass uses nearly every expert of a layer: the next layer's, all of them, copied behind
                         // this layer's (this layer's are touched now, so none of these copies takes their slots)
                         CK(cudaEventRecord(ev_now, s));
@@ -3735,7 +4029,7 @@ struct Engine {
                 for (int e : order) {
                     const int n = off[e + 1] - off[e];
                     if (n == 0) continue;
-                    if (lane && !cached(li, e)) {   // the CPU's
+                    if (on_cpu.size() && on_cpu[e]) {   // the CPU's
                         for (auto& [t, w] : users[e]) cpu_jobs.push_back({e, t, w});
                         if ((int) to_admit.size() < admit_per_layer) to_admit.push_back(e);
                         continue;
@@ -3765,7 +4059,13 @@ struct Engine {
                         for (int e : to_admit) admit(li, e, ev_now);
                     }
                     // (h_moe is free: the router's readback above waited for everything before it, the last upload too)
+                    const double t_lane = now_s();
                     cpu_experts_run(li, cpu_jobs, T);
+                    if (T > cpu_max_t) {   // (a prompt's: the lane's time a job, for the next split)
+                        const double per = (now_s() - t_lane) / (double) cpu_jobs.size();
+                        lane_job_s = lane_job_s > 0 ? 0.8 * lane_job_s + 0.2 * per : per;
+                        lane_prompt_jobs += (long) cpu_jobs.size();
+                    }
                     CK(cudaMemcpyAsync(d_moe_cpu, h_moe, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
                     k_add<<<nblk(T * E), TB, 0, s>>>(moe, d_moe_cpu, moe, T * E);
                 }
@@ -3779,16 +4079,32 @@ struct Engine {
                 k_add_rms<<<T, TB, 0, s>>>(a, f, l.post_ffw, h, E, c.eps, l.out_scale);
             } else {
                 if (l.shg.p) {   // the shared experts, on the experts' input
-                    mv(l.shg, z, g1, T);
-                    mv(l.shu, z, u1, T);
-                    k_silu_mul<<<nblk(T * l.shg.n_out), TB, 0, s>>>(g1, u1, m1, T * l.shg.n_out);
-                    mv(l.shd, m1, mlp, T);
+                    if (!shared_early) shared_experts();
                     k_add<<<nblk(T * E), TB, 0, s>>>(moe, mlp, moe, T * E);
                 }
                 k_add<<<nblk(T * E), TB, 0, s>>>(a, moe, h, T * E);
             }
             if (!dump_dir.empty()) dump_vec(dump_out[li], h, T * E);
         }
+        };
+        auto body = [&]() {
+        if (nx_mode == 1) {   // (an MTP guess: its input from the token's embedding and bb)
+            h2d_small(a, h_embd, T <= cpu_max_t ? h_embd_d : nullptr, (size_t) T * E * 4);
+            nx_input(a, bb, T);
+        } else {
+        h2d_small(h, h_embd, T <= cpu_max_t ? h_embd_d : nullptr, (size_t) T * E * 4);
+        if (gmode) h2d_small(d_pos, h_pos, h_pos_d, 4);
+        }
+        if (rope_tab && dev_pass) {   // (the pass's rope angles, a table for each kind of layer: k_qkv_post's)
+            const int* dp = gmode ? d_pos : nullptr;
+            const int p0 = gmode ? 0 : pos0;
+            if (c.rot_swa > 0)
+                k_rope_table<<<T, 128, 0, s>>>(rope_tab, T, c.rot_swa, p0, c.base_swa, nullptr, dp);
+            if (c.rot_full > 0)
+                k_rope_table<<<T, 128, 0, s>>>(rope_tab + (size_t) cpu_max_t * 256, T, c.rot_full, p0, c.base_full,
+                                               rope_freqs, dp);
+        }
+        layers(nx_mode == 1 ? n_trunk : 0, nx_mode == 1 ? n_trunk + 1 : n_trunk, T, pos0, dev_pass);
         if (dev_pass)   // (the choices, for dev_learn before the next pass)
             CK(cudaMemcpyAsync(h_log, d_log, (size_t) c.n_layers * dev_cap * 4, cudaMemcpyDeviceToHost, s));
         mark(4);
@@ -3796,8 +4112,10 @@ struct Engine {
         chk_layer = -1;
         if (want_logits) {
             const float* hin = h + (size_t) (T - rows) * E;
-            rms(hin, out_norm, x, E, rows);
-            mv(head, x, logits, rows);
+            rms(hin, nx_mode == 1 ? nx_onorm : out_norm, x, E, rows);
+            mv(nx_mode == 1 ? nx_head : head, x, logits, rows);
+            if (nx_mode == 1)   // (the next guess starts from this one's state: after the head's norm, as llama.cpp)
+                CK(cudaMemcpyAsync(bb, m_next_post ? x : hin, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
             if (c.softcap > 0) k_softcap<<<nblk(rows * c.n_vocab), TB, 0, s>>>(logits, c.softcap, rows * c.n_vocab);
             if (lite_now && lite == 1) {   // (greedy: each row's best on the GPU, its index the only copy back)
                 for (int r = 0; r < rows; ++r) k_argmax<<<1, 1024, 0, s>>>(logits + (size_t) r * c.n_vocab, c.n_vocab, d_amax + r);
@@ -3836,6 +4154,9 @@ struct Engine {
         } else {
             body();
         }
+        // the MTP block's own KV cache follows the model's: its rows for this pass's positions, from the tokens and the
+        // final hidden states (before big_end: a big pass's rows live in the experts' lent slots)
+        if (nx && nx_mode == 0) nx_catch_up(T, pos0, layers);
         if (dev_pass) log_T = T;
         if (want_logits) {
             last_rows_off = T - rows;
@@ -3900,6 +4221,7 @@ struct Engine {
     bool m_attn_split = true;               // MANTISSA_G4_MTP_SPLIT=0: a guess's attention one block a head
     bool m_dev_embed = true;                // MANTISSA_G4_MTP_DEV=0: a stop on the host for every guess, as before
     long m_rounds = 0, m_drafted = 0, m_accepted = 0;
+    long s_rounds = 0, s_drafted = 0, s_accepted = 0;   // (the suffix drafter's: passes with guesses, guesses, kept)
     double m_time = 0;
     // MANTISSA_G4_MTP_PROF=1: a guess's GPU time, and its head's (the last norm, the head and the argmax), summed
     bool m_prof = false;
@@ -3993,6 +4315,122 @@ struct Engine {
         std::fprintf(stderr, ")\n");
     }
 
+    // ---- the MTP drafter from the GGUF's own block (--mtp-nextn 1: DeepSeek V3's form, as llama.cpp's graph_mtp) ----
+    // A guess at position p reads the token at p + 1 and the model's final hidden state at p (after its final norm):
+    // [enorm(its embedding), hnorm(that state)] through eh_proj, then the block - a layer of the model's kinds, its
+    // attention over its own KV cache - then shared_head_norm (else the model's output_norm) and shared_head_head (else
+    // the model's head).  The next guess starts from that normed state.  Its KV cache is kept by a catch-up after every
+    // pass of the model (nx_catch_up): the pass's positions, from its tokens and final states, so a guess sees the whole
+    // conversation as the block was trained to.
+    DW nx_eh_e, nx_eh_h, nx_head;
+    const float *nx_enorm = nullptr, *nx_hnorm = nullptr, *nx_onorm = nullptr;
+    int nx_mode = 0;                     // forward's: 1 = an MTP guess (one token, the block only)
+    float* nx_keep = nullptr;            // the last pass's final hidden states (after the final norm), its last rows
+    int nx_keep_cap = 0, nx_keep_p0 = 0, nx_keep_n = 0;
+    long nx_caught = 0;                  // (rows the catch-up ran)
+    bool mtp_on() const { return mg != nullptr || nx; }
+
+    // eh_proj [2E -> E] as two halves, each E -> E in F16: the embedding's and the hidden state's
+    void load_nextn() {
+        const int E = c.n_embd;
+        const std::string p = "blk." + std::to_string(n_trunk) + ".nextn.";
+        const strata::TensorInfo* t = T(p + "eh_proj.weight");
+        if (t->shape.size() != 2 || (int) t->shape[0] != 2 * E || (int) t->shape[1] != E)
+            die(p + "eh_proj: not [2 * n_embd, n_embd]");
+        const size_t rb = strata::ggml_row_bytes(t->type, t->shape[0]);
+        std::vector<float> row(2 * E);
+        std::vector<__half> he((size_t) E * E), hh((size_t) E * E);
+        for (int r = 0; r < E; ++r) {
+            if (!dequant_row((int) t->type, g->tensor_data(*t) + (size_t) r * rb, 2 * E, row.data()))
+                die(p + "eh_proj: no dequantizer for " + t->type_name());
+            for (int i = 0; i < E; ++i) {
+                he[(size_t) r * E + i] = __float2half(row[i]);
+                hh[(size_t) r * E + i] = __float2half(row[E + i]);
+            }
+        }
+        for (auto [w, v] : {std::make_pair(&nx_eh_e, &he), std::make_pair(&nx_eh_h, &hh)}) {
+            void* d = nullptr;
+            CK(cudaMalloc(&d, v->size() * 2));
+            CK(cudaMemcpy(d, v->data(), v->size() * 2, cudaMemcpyHostToDevice));
+            vram_weights += v->size() * 2;
+            w->p = d;
+            w->type = 1;
+            w->n_in = w->n_out = E;
+        }
+        nx_enorm = upload_f32(p + "enorm.weight", E);
+        nx_hnorm = upload_f32(p + "hnorm.weight", E);
+        nx_onorm = T(p + "shared_head_norm.weight", false) ? upload_f32(p + "shared_head_norm.weight", E) : out_norm;
+        nx_head = T(p + "shared_head_head.weight", false) ? upload_w(p + "shared_head_head.weight") : head;
+        if (nx_head.n_in != E || nx_head.n_out != c.n_vocab) die(p + "shared_head_head: not [n_embd, n_vocab]");
+        nx_keep_cap = std::max(logit_rows, 1);
+        CK(cudaMalloc(&nx_keep, (size_t) nx_keep_cap * E * 4));
+        CK(cudaMalloc(&bb, (size_t) E * 4));
+        vram_weights += (size_t) (nx_keep_cap + 1) * E * 4;
+        if (nextn_file.empty()) std::fprintf(stderr, "gemma4: MTP from the GGUF's own block (layer %d)\n", n_trunk);
+        else std::fprintf(stderr, "gemma4: MTP from %s (layer %d)\n", nextn_file.c_str(), n_trunk);
+    }
+
+    // the block's input for T rows: eh_proj([enorm(emb), hnorm(hrows)]) into h (x, o and emb's buffer are used)
+    void nx_input(float* emb, const float* hrows, int Tn) {
+        const int E = c.n_embd;
+        rms(emb, nx_enorm, x, E, Tn);
+        rms(hrows, nx_hnorm, o, E, Tn);
+        mv(nx_eh_e, x, h, Tn);
+        mv(nx_eh_h, o, emb, Tn);
+        k_add<<<nblk(Tn * E), TB, 0, s>>>(h, emb, h, Tn * E);
+    }
+
+    // after a pass of the model over T tokens at pos0 (h its final rows, h_embd their embeddings): the block's rows at
+    // positions pos0 - 1 .. pos0 + T - 2 - each the token after it and the state at it.  The state at pos0 - 1 is the
+    // last pass's (nx_keep, the row of the token this pass follows: the guess the model kept); without it (the first
+    // pass, a prompt that starts again elsewhere) the rows begin at pos0.
+    template <class Layers>
+    void nx_catch_up(int T, int pos0, Layers& layers) {
+        const int E = c.n_embd;
+        const size_t rb = (size_t) E * 4;
+        rms(h, out_norm, x, E, T);   // (the final states, as the head reads them)
+        const int r0 = pos0 - 1 - nx_keep_p0;
+        const bool carry = pos0 > 0 && nx_keep_n > 0 && r0 >= 0 && r0 < nx_keep_n;
+        if (carry) {
+            CK(cudaMemcpyAsync(y, nx_keep + (size_t) r0 * E, rb, cudaMemcpyDeviceToDevice, s));
+            if (T > 1) CK(cudaMemcpyAsync(y + E, x, (size_t) (T - 1) * rb, cudaMemcpyDeviceToDevice, s));
+        } else if (T > 1) {
+            CK(cudaMemcpyAsync(y, x, (size_t) (T - 1) * rb, cudaMemcpyDeviceToDevice, s));
+        }
+        const int kn = std::min(T, nx_keep_cap);
+        CK(cudaMemcpyAsync(nx_keep, x + (size_t) (T - kn) * E, (size_t) kn * rb, cudaMemcpyDeviceToDevice, s));
+        nx_keep_p0 = pos0 + T - kn;
+        nx_keep_n = kn;
+        const int Tc = carry ? T : T - 1, pc = carry ? pos0 - 1 : pos0;
+        if (Tc <= 0) return;
+        CK(cudaMemcpyAsync(a, h_embd + (carry ? 0 : E), (size_t) Tc * rb, cudaMemcpyHostToDevice, s));
+        nx_input(a, y, Tc);
+        layers(n_trunk, n_trunk + 1, Tc, pc, false);
+        nx_caught += Tc;
+    }
+
+    // n greedy guesses after `tok`, the token at `pos`: the block at pos - 1, pos, ... from the state the last pass kept
+    std::vector<int> nx_draft(int tok, int pos, int n) {
+        const double t0 = now_s();
+        std::vector<int> out;
+        const int r = pos - 1 - nx_keep_p0;
+        if (nx_keep_n <= 0 || r < 0 || r >= nx_keep_n || n < 1) return out;
+        CK(cudaMemcpyAsync(bb, nx_keep + (size_t) r * c.n_embd, (size_t) c.n_embd * 4, cudaMemcpyDeviceToDevice, s));
+        const int lite0 = lite;
+        lite = 1;   // (greedy guesses: each one's best token found on the GPU)
+        nx_mode = 1;
+        for (int i = 0; i < n; ++i) {
+            forward(&tok, 1, pos - 1 + i, true);
+            tok = argmax();
+            out.push_back(tok);
+        }
+        nx_mode = 0;
+        lite = lite0;
+        m_time += now_s() - t0;
+        m_drafted += (long) out.size();
+        return out;
+    }
+
     // the target's embedding of `tok` (* sqrt(n_embd)) into m_in[0, E), on the stream
     void embed_into(int tok, float* dst) {
         const int E = c.n_embd;
@@ -4012,6 +4450,7 @@ struct Engine {
                          m_prof_all / m_prof_n, m_prof_head / m_prof_n, m_prof_n);
     }
     std::vector<int> mtp_draft(int tok, int pos, int n) {
+        if (nx) return nx_draft(tok, pos, n);
         const double t0 = now_s();
         std::vector<int> out;
         const int E = c.n_embd;
@@ -4108,6 +4547,7 @@ struct Engine {
 
     // bb = the target's final hidden state (after its final norm) of a row of the last pass's logits
     void keep_hidden(int row) {
+        if (nx) return;   // (the MTP block's state is the catch-up's, nx_keep)
         const float* src = m_h_post ? x + (size_t) row * c.n_embd : h + (size_t) (last_rows_off + row) * c.n_embd;
         if (bb) CK(cudaMemcpyAsync(bb, src, (size_t) c.n_embd * 4, cudaMemcpyDeviceToDevice, s));
     }
@@ -4244,6 +4684,16 @@ int main(int argc, char** argv) {
     // (measured on the RTX 5060, 4 prompts x 2 rounds, 256 tokens: k 2 with min-p 0.6 +10.6% over no drafter, k 4 with
     //  0.8 +9.2%, k 1 +7.5%, k 3 with 0.5 +4.1%; k 3 alone had been -4.6%)
     int mtp_k = 2;   // (the most guesses a round; DraftPolicy picks 0 .. mtp_k each round)
+    // --mtp-nextn: the GGUF's own MTP block as the drafter, when it has one - with --serve unless 0; a --tokens run only
+    // with 1 (its tokens then come from passes of several, which may round a near tie the other way)
+    int mtp_nextn = -1;
+    std::string nextn_file;
+    // the suffix drafter (src/spec/suffix_drafter.cpp, the Qwen4 engine's prompt lookup): any model's guesses, the
+    // tokens that followed the longest earlier occurrence of the context's end - --suffix N: matches of N tokens or
+    // more (0: off), --suffix-k K: at most K guesses a round (K + 1 tokens: a pass the CPU lane still takes).  On by
+    // default without --mtp; with it, the MTP guesses.
+    // --suffix: on with --serve (3) unless 0; a --tokens run drafts only when asked, so its tokens are one pass each
+    int suffix_min = -1, suffix_k = 3;
     float mtp_min_p = 0.6f;
     bool mtp_next_post = true, mtp_h_post = true;
     bool serve = false, profile = false, vision = false;
@@ -4278,6 +4728,13 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") mtp = next();
         else if (a == "--arch-untested") any_arch = true;
         else if (a == "--mtp-k") mtp_k = std::max(1, std::min(16, std::atoi(next().c_str())));
+        else if (a == "--suffix") suffix_min = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--mtp-nextn") {   // 0, 1 or an MTP-only GGUF
+            const std::string v = next();
+            if (v == "0" || v == "1") mtp_nextn = v == "1";
+            else { mtp_nextn = 1; nextn_file = v; }
+        }
+        else if (a == "--suffix-k") suffix_k = std::max(1, std::min(8, std::atoi(next().c_str())));
         else if (a == "--mtp-min-p") mtp_min_p = (float) std::atof(next().c_str());
         else if (a == "--mtp-h") { const std::string v = next(); if (v != "pre" && v != "post") die("--mtp-h pre|post"); mtp_h_post = v == "post"; }
         else if (a == "--mtp-next") { const std::string v = next(); if (v != "pre" && v != "post") die("--mtp-next pre|post"); mtp_next_post = v == "post"; }
@@ -4285,8 +4742,10 @@ int main(int argc, char** argv) {
             std::puts("mantissa-gemma4 --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
                       "                [--cache-gb G] [--max-context N] [--chunk 256] [--eos a,b] [--profile]\n"
                       "                [--prompt-chunk N (a prompt's passes without pictures; -1 the largest that fits, 0 chunk's)]\n"
-                      "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2] [--arch-untested]\n"
-                      "                [--mtp ASSISTANT.gguf [--mtp-k 2] [--mtp-min-p 0.6]]\n"
+                      "                [--cpu-threads N (0: no CPU lane)] [--cpu-max-tokens 4] [--admit 2]\n"
+                      "                [--arch-untested (INFO arch_checked=0: --serve's PPL SKIP IDS lets the server check it)]\n"
+                      "                [--mtp ASSISTANT.gguf [--mtp-k 2] [--mtp-min-p 0.6]] [--suffix 3 (0: off)] [--suffix-k 3]\n"
+                      "                [--mtp-nextn 0|1|MTP.gguf (the GGUF's own MTP block as the drafter, or an MTP-only GGUF's; --serve's default 1)]\n"
                       "                [--attn-blocks 1 (the attention through the shared GQA block, src/blocks)]\n"
                       "                [--vision (--serve takes pictures: GENI requests, embeddings from mantissa-vision)]");
             return 0;
@@ -4300,14 +4759,21 @@ int main(int argc, char** argv) {
     e.pchunk = prompt_chunk;
     e.cpu_threads = cpu_threads;
     // (a verify pass of the drafter's k guesses: k + 1 tokens, on the CPU lane as a token's pass is)
-    e.cpu_max_t = mtp.empty() ? cpu_max_t : std::max(cpu_max_t, mtp_k + 1);
+    if (suffix_min < 0) suffix_min = serve ? 3 : 0;
+    if (!mtp.empty()) suffix_min = 0;
+    if (suffix_min == 0) suffix_k = 0;
+    e.cpu_max_t = std::max(cpu_max_t, (mtp.empty() ? 0 : mtp_k) + 1);
+    e.cpu_max_t = std::max(e.cpu_max_t, suffix_k + 1);
+    e.nextn_want = (mtp_nextn < 0 ? serve : mtp_nextn == 1) && mtp.empty() && dump.empty();
+    if (e.nextn_want) e.cpu_max_t = std::max(e.cpu_max_t, mtp_k + 1);
+    e.nextn_file = nextn_file;
     e.admit_per_layer = admit_n;
     e.overlap = overlap;
     e.attn_blocks = attn_blocks;
     e.prefetch = prefetch_n;
     e.lfu = policy == "lfu";
     e.lfu_decay = lfu_decay;
-    e.logit_rows = dump.empty() ? (mtp.empty() ? 1 : mtp_k + 1) : chunk;
+    e.logit_rows = dump.empty() ? (mtp.empty() ? std::max(suffix_k, e.nextn_want ? mtp_k : 0) + 1 : mtp_k + 1) : chunk;
     e.m_next_post = mtp_next_post;
     e.m_h_post = mtp_h_post;
     e.m_min_p = mtp_min_p;
@@ -4356,7 +4822,7 @@ int main(int argc, char** argv) {
         }
         const double t1 = now_s();
         std::vector<int> out;
-        if (e.mg && gen > 0) {
+        if (e.mtp_on() && gen > 0) {
             // with the drafter: the last token and k guesses in one pass, greedy; the guesses kept up to the first
             // one the target would not have picked, and the target's own token after them
             e.keep_hidden(e.last_row);
@@ -4396,6 +4862,41 @@ int main(int argc, char** argv) {
             }
             drafts_pol.print(stdout);
             e.mtp_prof_print(stdout);
+        } else if (suffix_k > 0 && !all_logits && gen > 0) {
+            // the suffix drafter's guesses, greedy: checked as the MTP's are, in one pass with the token before them
+            strata::spec::SuffixDrafter sfx(suffix_min, 64, (size_t) max_ctx + 4096);
+            sfx.append(toks.data(), toks.size());
+            int t = e.argmax(), pos = (int) toks.size();
+            out.push_back(t);
+            std::vector<int32_t> g((size_t) suffix_k);
+            while ((int) out.size() < gen && !is_eos(t)) {
+                sfx.append(t);
+                const int kmax = std::min({suffix_k, gen - (int) out.size(), max_ctx - pos - 1});
+                const int kk = kmax >= 1 ? sfx.propose(kmax, g.data()) : 0;
+                if (kk == 0) {
+                    if (max_ctx - pos - 1 < 0) break;
+                    e.forward(&t, 1, pos, true);
+                    t = e.argmax();
+                    out.push_back(t);
+                    pos += 1;
+                    continue;
+                }
+                std::vector<int> v(g.begin(), g.begin() + kk);
+                v.insert(v.begin(), t);
+                e.forward(v.data(), kk + 1, pos, true, true);
+                ++e.s_rounds;
+                e.s_drafted += kk;
+                int j = 0;
+                for (;; ++j) {
+                    const int s2 = e.argmax_row(j);
+                    out.push_back(s2);
+                    if (j < kk && s2 == v[j + 1]) ++e.s_accepted;
+                    if (is_eos(s2) || (int) out.size() >= gen || j == kk || s2 != v[j + 1]) break;
+                    sfx.append(s2);
+                }
+                t = out.back();
+                pos += j + 1;
+            }
         } else {
             for (int n = 0; n < gen; ++n) {
                 const int t = e.argmax();
@@ -4417,13 +4918,19 @@ int main(int argc, char** argv) {
                     out.empty() ? 0.0 : out.size() / (t2 - t1), e.hits, e.misses,
                     100.0 * e.hits / std::max(1L, e.hits + e.misses), e.copy_bytes / 1073741824.0, e.cpu_experts, e.admitted);
         if (e.topk_n > 0) std::printf("topk check: %ld rows, %ld differ\n", e.topk_n, e.topk_bad);
+        if (e.lane_prompt_jobs > 0)
+            std::printf("prompt passes: %ld expert-token jobs on the CPU lane, %.1f us a job\n", e.lane_prompt_jobs,
+                        e.lane_job_s * 1e6);
         if (e.dev_gpu + e.dev_cpu > 0)
             std::printf("decode passes' experts: %ld from the cache, %ld on the CPU (%.1f%% from the cache)\n", e.dev_gpu,
                         e.dev_cpu, 100.0 * e.dev_gpu / (e.dev_gpu + e.dev_cpu));
         if (!e.kv_ptr.empty())
             std::printf("KV cache's lent slots: %d, %ld given back, %ld lent again\n", (int) e.kv_ptr.size(), e.kv_back,
                         e.kv_again);
-        if (e.mg)
+        if (e.s_rounds)
+            std::printf("suffix: %ld passes with guesses, %ld guesses, %ld kept (%.1f%%)\n", e.s_rounds, e.s_drafted,
+                        e.s_accepted, 100.0 * e.s_accepted / std::max(1L, e.s_drafted));
+        if (e.mtp_on())
             std::printf("mtp: %ld passes, %ld guesses, %ld kept (%.1f%%), %.2f tokens a pass; drafting %.2f s\n",
                         e.m_rounds, e.m_drafted, e.m_accepted, 100.0 * e.m_accepted / std::max(1L, e.m_drafted),
                         (double) (out.size() - 1) / std::max(1L, e.m_rounds), e.m_time);
@@ -4467,12 +4974,15 @@ int main(int argc, char** argv) {
     std::string mname = e.c.gemma ? "Gemma-4" : e.spec.name.empty() ? e.spec.arch : e.spec.name;
     for (char& ch : mname) if (ch == ' ') ch = '-';
     std::printf("INFO engine=gemma4 engine_kind=gemma4 model=%s ctx=%d experts_cached=%d cpu_lane=%d mtp=%d "
-                "mtp_min_p=%.2f tune=cpu_lane,mtp_min_p",
-                mname.c_str(), max_ctx, e.n_slots, e.pool ? e.pool->size() : 0, mtp.empty() ? 0 : 1, e.m_min_p);
+                "mtp_min_p=%.2f lookup=%d tune=cpu_lane,mtp_min_p arch=%s arch_checked=%d",
+                mname.c_str(), max_ctx, e.n_slots, e.pool ? e.pool->size() : 0, e.mtp_on() ? 1 : 0, e.m_min_p,
+                suffix_k > 0 ? suffix_min : 0, e.arch_name.c_str(), e.arch_checked ? 1 : 0);
     if (vision) std::printf(" vision=on vision_lend=%llu", (unsigned long long) e.vision_lend_bytes(vis_need));
     std::printf("\n");
     std::printf("READY %d stop\n", max_ctx);
     std::fflush(stdout);
+    strata::spec::SuffixDrafter sfx(std::max(1, suffix_min), 64, (size_t) max_ctx + 4096);
+    std::vector<int32_t> sfx_buf((size_t) std::max(1, suffix_k));
     std::mutex qm;
     std::condition_variable qcv;
     std::deque<std::string> lines;
@@ -4520,6 +5030,52 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             continue;
         }
+        // PPL SKIP IDS: how well the model predicts a text, for the server's check of an architecture not checked here
+        // (INFO arch_checked=0) at its first load - each token after the first SKIP scored against the logits of the
+        // tokens before it: PPL <mean negative log-likelihood> <best-guess hits> <tokens scored>.  The KV cache is
+        // written over, so the next GEN reads its prompt from the start.
+        if (cmd == "PPL") {
+            long skip = 0;
+            std::string ids_s;
+            ss >> skip >> ids_s;
+            const std::vector<int> ids = parse_ids(ids_s);
+            if (ids.size() < 2 || (int) ids.size() > max_ctx || skip < 0 || skip >= (long) ids.size() - 1) {
+                std::printf("ERR PPL needs SKIP and at least SKIP + 2 ids, the engine holding %d\n", max_ctx);
+                std::fflush(stdout);
+                continue;
+            }
+            std::string err;
+            if (!e.reclaim_cache(err)) { std::printf("ERR %s\n", err.c_str()); std::fflush(stdout); continue; }
+            ctx_ids.clear();
+            ctx_img.clear();
+            e.lane_on = true;
+            e.lite = 0;   // (every row's logits back to the host)
+            const size_t N = ids.size(), pass = (size_t) e.pass_tokens(false), R = (size_t) std::max(1, e.logit_rows);
+            size_t p = 0;
+            for (size_t n = 0; p < (size_t) skip; p += n) {
+                n = std::min((size_t) skip - p, pass);
+                e.forward(ids.data() + p, (int) n, (int) p, false);
+            }
+            double nll = 0;
+            long hits = 0, scored = 0;
+            for (size_t n = 0; p + 1 < N; p += n) {
+                n = std::min(N - 1 - p, R);
+                e.forward(ids.data() + p, (int) n, (int) p, true, true);
+                for (size_t r = 0; r < n; ++r) {
+                    const float* lr = e.h_logits + r * (size_t) e.c.n_vocab;
+                    const int want = ids[p + r + 1];
+                    const float mx = *std::max_element(lr, lr + e.c.n_vocab);
+                    double z = 0;
+                    for (int v = 0; v < e.c.n_vocab; ++v) z += std::exp((double) lr[v] - mx);
+                    nll += std::log(z) - ((double) lr[want] - mx);
+                    hits += (int) (std::max_element(lr, lr + e.c.n_vocab) - lr) == want;
+                    ++scored;
+                }
+            }
+            std::printf("PPL %.6f %ld %ld\n", nll / (double) std::max(1L, scored), hits, scored);
+            std::fflush(stdout);
+            continue;
+        }
         const bool geni = cmd == "GENI" && vision;
         if (cmd != "GEN" && !geni) {
             if (!cmd.empty()) { std::printf("ERR unknown command %s\n", cmd.c_str()); std::fflush(stdout); }
@@ -4538,6 +5094,8 @@ int main(int argc, char** argv) {
         long think_budget = 0, think_end = -1;
         int req_lane = -1;
         float req_min_p = -1.0f;
+        int req_suffix = -1;   // suffix=0: no suffix drafter's guesses for this request
+        int req_mtp = -1;      // mtp=0 (or spec=1): no guesses of the GGUF's MTP block for it
         for (size_t i = 0; i + 1 < rest.size(); ++i) {
             const size_t eq = rest[i].find('=');
             if (eq == std::string::npos) continue;
@@ -4556,6 +5114,9 @@ int main(int argc, char** argv) {
             // tools/calibrate.py's per-request settings (the server's strata_tune): this request only
             else if (k == "cpu_lane") req_lane = std::atoi(v.c_str());
             else if (k == "mtp_min_p") req_min_p = std::strtof(v.c_str(), nullptr);
+            else if (k == "suffix") req_suffix = std::atoi(v.c_str());
+            else if (k == "mtp") req_mtp = std::atoi(v.c_str());
+            else if (k == "spec" && std::atoi(v.c_str()) <= 1) req_suffix = req_mtp = 0;   // (the Qwen4 engine's "no drafting")
         }
         e.lane_on = req_lane != 0;
         // (greedy with no penalties: only each row's best token comes back from the GPU)
@@ -4680,6 +5241,14 @@ int main(int argc, char** argv) {
         }
         int n_out = 0;
         const char* reason = "length";
+        // the suffix drafter's history: the context (the prompt here), then each token the context takes
+        const bool sfx_on = suffix_k > 0 && req_suffix != 0;
+        if (sfx_on) {
+            sfx.reset();
+            sfx.append(ctx_ids.data(), ctx_ids.size());
+        }
+        bool sfx_round = false;   // (the drafts the last pass checked are the suffix drafter's)
+        const long sacc0 = e.s_accepted, sdr0 = e.s_drafted;
         std::vector<int> recent(ids.end() - std::min<size_t>(ids.size(), (size_t) std::max(pen_n, 0)), ids.end());
         std::vector<float> lg(e.c.n_vocab);
         // with the drafter: the last pass checked `drafts` after the token before them; row is the logits' row the
@@ -4768,17 +5337,35 @@ int main(int argc, char** argv) {
                 if (j < (int) drafts.size() && t == drafts[j]) {   // (the guess the last pass ran: its KV is there)
                     ctx_ids.push_back(t);
                     row = ++j;
-                    ++e.m_accepted;
+                    ++(sfx_round ? e.s_accepted : e.m_accepted);
                     continue;
                 }
                 const double rn = now_s();
                 if (pk >= 0) drafts_pol.add(pk, (rn - pr0) * 1e3, n_out - pn0);
-                const int kp = e.mg ? drafts_pol.pick() : 0;
-                const int k = e.mg ? std::min({kp, max_new - n_out - 2, max_ctx - (int) ctx_ids.size() - 1}) : 0;
+                const bool mtp_now = e.mg || (e.nx && req_mtp != 0);
+                const int kp = mtp_now ? drafts_pol.pick() : 0;
+                const int k = mtp_now ? std::min({kp, max_new - n_out - 2, max_ctx - (int) ctx_ids.size() - 1}) : 0;
                 pk = k == kp ? kp : -1;   // (a round cut short by the budget is not measured)
                 pr0 = rn;
                 pn0 = n_out;
-                if (k >= 1) {
+                // the suffix drafter (no MTP): the context's tokens it has not seen, then t, and its guesses after t
+                int ks = 0;
+                if (sfx_on) {
+                    for (size_t q = sfx.size(); q < ctx_ids.size(); ++q) sfx.append((int32_t) ctx_ids[q]);
+                    sfx.append((int32_t) t);   // (t joins ctx_ids below: the two stay one apart until then)
+                    const int kmax = std::min({suffix_k, max_new - n_out - 2, max_ctx - (int) ctx_ids.size() - 1});
+                    if (kmax >= 1) ks = sfx.propose(kmax, sfx_buf.data());
+                }
+                sfx_round = ks > 0;
+                if (ks > 0) {
+                    drafts.assign(sfx_buf.begin(), sfx_buf.begin() + ks);
+                    std::vector<int> v = drafts;
+                    v.insert(v.begin(), t);
+                    e.forward(v.data(), (int) v.size(), (int) ctx_ids.size(), true, true);
+                    ++e.s_rounds;
+                    e.s_drafted += ks;
+                    row = j = 0;
+                } else if (k >= 1) {
                     e.keep_hidden(row);
                     drafts = e.mtp_draft(t, (int) ctx_ids.size(), k);
                     std::vector<int> v = drafts;
@@ -4795,7 +5382,9 @@ int main(int argc, char** argv) {
             }
         }
         const double t2 = now_s();
-        if (e.mg) {
+        if (sfx_on && e.s_drafted > sdr0)
+            std::fprintf(stderr, "gemma4: suffix %ld of %ld guesses kept\n", e.s_accepted - sacc0, e.s_drafted - sdr0);
+        if (e.mtp_on()) {
             std::fprintf(stderr, "gemma4: mtp %ld of %ld guesses kept; ", e.m_accepted - acc0, e.m_drafted - dr0);
             drafts_pol.print(stderr);
             e.mtp_prof_print(stderr);

@@ -1,7 +1,7 @@
 <h1 align="center"><img src="assets/mantissa-logo.svg" width="40" align="top" alt=""> Mantissa</h1>
 
 <p align="center"><b>Big mixture-of-experts models on small GPUs.</b><br>
-<b>Qwen4-35B-A3B GSQ-RCO IQ3_XXS at 95 tok/s writing code and Inkling 2 Mini UD-Q4_K_XL at 34–40 tok/s, each on one 8 GB laptop GPU.</b></p>
+<b>Qwen4-35B-A3B GSQ-RCO IQ3_XXS at 93 tok/s writing code and Inkling 2 Mini UD-Q4_K_XL at 34–40 tok/s, each on one 8 GB laptop GPU.</b></p>
 
 <h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">Download for Windows</a></h3>
 
@@ -27,18 +27,38 @@
 
 ## Speed at a glance
 
-Qwen4-35B-A3B **GSQ-RCO IQ3_XXS**, the same file for every engine, on an RTX 5070 Laptop 8 GB with 32 GB of RAM, a 64K context, 256 greedy tokens, medians of 3, in tok/s:
+Qwen4-35B-A3B **GSQ-RCO IQ3_XXS**, the same file for every engine, on an RTX 5070 Laptop 8 GB with 32 GB of RAM, a 64K context, 256 greedy tokens, medians, in tok/s:
 
 | GSQ-RCO IQ3_XXS | Chat, after 65 / 2.5K / 6.7K tokens | Code | Reading 6.7K tokens |
 |---|---:|---:|---:|
-| **Mantissa 2.0.1**, Drafting Auto | **75 / 87 / 82** | **95** | 2,009 |
-| Strata 0.2.28, engine 0.1.77 | 58 / 58 / 59 | 56 | **2,320** |
+| **Mantissa 2.0.2 dev**, Drafting Auto | **69** / 82 / **84** | **93** | 2,064 |
+| Strata 0.2.29, DFlash 2 | 66 / **84** / 77 | 84 | **2,320**¹ |
+| Strata 0.2.29, MTP drafter | 64 / 68 / 64 | 69 | **2,320**¹ |
 | Unsloth Studio, automatic | 31 / 30 / 30 | 30 | 536 |
 | llama.cpp b13029, tuned | 27 / 28 / 28 | 28 | 1,303 |
 
-<p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-other-engines"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, every engine on the same file: after a 6,700-token prompt Mantissa 2.0.1 decodes at 81.5 tok/s, Strata 0.2.28 at 59.4, Unsloth Studio at 30.3 and llama.cpp b13029 at 27.8; they read that prompt at 2,009, 2,320, 536 and 1,303 tok/s"></a></p>
+Mantissa as the app runs it, every start warm, on 2026-12-10: commit `21de05a`, with the setup's config and its NVFP4 KV cache. Strata 0.2.29 was measured earlier that day with its drafting set in its config, the others on 2026-12-09. ¹ Strata's engine, 0.1.77, is the one 0.2.28 ran: this is that run's reading, with its experts in RAM.
+
+<p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-other-engines"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, every engine on the same file: after a 6,700-token prompt Mantissa 2.0.2 dev decodes at 83.7 tok/s, Strata 0.2.29 at 76.7 with DFlash 2 and 64.0 with its MTP drafter, Unsloth Studio at 30.3 and llama.cpp b13029 at 27.8; they read that prompt at 2,064, 2,320 (Strata's engine 0.1.77), 536 and 1,303 tok/s"></a></p>
 
 Inkling 2 Mini UD-Q4_K_XL on the same laptop at 128K: 34–40 tok/s, about twice llama.cpp's best.
+
+### On 12, 16 and 24 GB cards
+
+Qwen4-35B-A3B **UD-IQ4_XS**, the same file for both engines, on a cloud A100 held to 12, 16 and 24 GB of VRAM, a 64K context, 256 greedy tokens, medians of 3, in tok/s. Mantissa 2.0.2 drafts with DFlash 2, Strata 0.2.29 (engine 0.1.77) with its own drafter:
+
+| UD-IQ4_XS, drafting on | Chat, after 65 / 2.2K / 5.5K tokens | Code |
+|---|---:|---:|
+| **24 GB** Mantissa | **150** / 187 / 168 | **214** |
+| 24 GB Strata | 128 / **189** / **172** | 193 |
+| **16 GB** Mantissa | **127** / 158 / 145 | **159** |
+| 16 GB Strata | 125 / **159** / **148** | 141 |
+| **12 GB** Mantissa | 96 / **118** / **116** | **111** |
+| 12 GB Strata | **99** / 114 / 107 | 106 |
+
+With drafting off, one token at a time, Mantissa leads at 12 GB, 86 / 89 / 88 and 83 on code against Strata's 78 / 86 / 84 and 81, and trails at 16 GB, 96 against 103–110, and at 24 GB, 110–114 against 148–155.
+
+Reading prompts of 2.2K / 5.5K / 11K tokens, in tok/s, Mantissa against Strata: 2,723 / 3,932 / 4,378 against 2,191 / 3,522 / 4,304 on 24 GB, 2,096 / 3,949 / 4,415 against 1,963 / 2,416 / 3,226 on 16 GB, 1,542 / 3,325 / 3,489 against 1,504 / 1,887 / 2,492 on 12 GB.
 
 **[Full benchmarks →](docs/models/qwen4-35b-a3b.md#benchmarks)** Every engine, 16 GB of RAM, 1M tokens of context, cards from 6 to 96 GB simulated on one cloud GPU, and [Inkling 2 Mini's](docs/models/inkling-2-mini.md#benchmarks).
 
@@ -80,7 +100,7 @@ The first run checks the PC, builds the engines, asks before every download and 
 
 ### Qwen4-35B-A3B
 
-[Qwen's](https://huggingface.co/Qwen/Qwen4-35B-A3B) 35B mixture of experts, 3B active, with pictures. The setup's choice on 8 GB is ISTA-DASLab's GSQ-RCO IQ3_XXS: 95 tok/s writing code and 75–87 on chat on the laptop, with Drafting Auto. Up to 1M tokens of context, 16 GB of RAM at the least. **[The full guide →](docs/models/qwen4-35b-a3b.md)**
+[Qwen's](https://huggingface.co/Qwen/Qwen4-35B-A3B) 35B mixture of experts, 3B active, with pictures. The setup's choice on 8 GB is ISTA-DASLab's GSQ-RCO IQ3_XXS: 93 tok/s writing code and 69–84 on chat on the laptop, with Drafting Auto. Up to 1M tokens of context, 16 GB of RAM at the least. **[The full guide →](docs/models/qwen4-35b-a3b.md)**
 
 ### Inkling 2 Mini
 
@@ -107,7 +127,7 @@ How to measure, what a pull request needs and where help is most welcome: [CONTR
 
 The Inkling engine is based on [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini), which built the Inkling engine for Inkling 2 Mini: the loop, the path that keeps every expert in VRAM, the tensor-core kernels for NVFP4 experts and attention, FP8 KV, and speculative decoding with the official DSpark drafter. That work is part of [Project Maya](https://github.com/mw00/project-maya) by Peasant Smith ([@mw00](https://github.com/mw00)) and the Maya contributors, which grew out of [Strata](https://github.com/Niko1221/Strata) by Niko1221. Most of the core is offered back to Project Maya in [mw00/project-maya#1095](https://github.com/mw00/project-maya/pull/1095).
 
-The Qwen4 prompt's experts run in Strata's fused int8 kernels, and its int8 prompt attention in Strata's v3 kernel, copied unchanged in `third_party/strata_fused/` ([Strata](https://github.com/Niko1221/Strata) by Niko1221, MIT).
+The Qwen4 prompt's experts run in Strata's fused int8 kernels, and its int8 prompt attention in Strata's v3 kernel, copied unchanged in `third_party/strata_fused/`, and its GDN recurrence and fused hyper-connection read are ported from Strata's kernels in `src/prefill/kernels.cu` ([Strata](https://github.com/Niko1221/Strata) by Niko1221, MIT).
 
 The Qwen4 decode window's dense projections on int8 tensor cores and its PCIe rules (a share only on layers with 4 or more misses, the experts with the most tokens first) come from [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo (MIT).
 

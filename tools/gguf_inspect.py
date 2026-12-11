@@ -454,6 +454,10 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
         "expert_avg_bytes": int(expert_avg), "routed_bytes_a_token": int(expert_avg * k_used * len(moe_layers)),
         "kv_bytes_a_token": kv_tok, "context": context, "kv_bytes_at_context": kv_ctx, "cards": cards,
         "unknown_types": dict(unknown_types),
+        # the tokenizer the server would read (strata_tokenizer: its model and pre-tokenizer) and whether the file
+        # carries a chat template
+        "tokenizer": {"model": md.get("tokenizer.ggml.model"), "pre": md.get("tokenizer.ggml.pre"),
+                      "chat_template": bool(md.get("tokenizer.chat_template"))},
         "types": dict(Counter(t.type_name for t in tensors if "_exps.weight" in t.name)),
         "types_dense": dict(Counter(t.type_name for t in tensors
                                     if "_exps" not in t.name and len(t.shape) >= 2 and t.name.endswith(".weight"))),
@@ -471,7 +475,7 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
         report["engine"] = None                       # (per-layer embeddings, E2B / E4B: gemma4_main.cu refuses them)
     if report["engine"] is None and n_expert and arch not in ENGINES and {b["block"] for b in blocks} <= MOE_ENGINE_BLOCKS:
         report["engine"] = ("mantissa-gemma4 --arch-untested (the MoE engine: every block is one it composes; " + str(arch) +
-                            " not checked against llama.cpp yet)")
+                            " not checked against llama.cpp yet: the server checks it at its first load, serve/arch_check.py)")
     if arch not in ENGINE_TYPES and report["engine"] and "MoE engine" in report["engine"]:
         # (the MoE engine reads every type Gemma 4's path reads)
         exp_ok, dense_ok = ENGINE_TYPES["gemma4"]

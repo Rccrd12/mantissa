@@ -295,6 +295,75 @@ class TestPage(unittest.TestCase):
                                         "measure": False,         # (Inkling has no speed test)
                                         "tune": False})           # (a card without the tuning's box)
 
+    def test_another_model_typed_on_the_card(self):
+        """Another model typed on the choices' card: its header read (tools/model_add.py, faked here), a repository's
+        files listed, a model that won't run here refused, one that runs added to the card's models (the contexts it
+        was trained for) and chosen with Install - the setup then gets its verdict."""
+        from unittest.mock import patch
+        import model_add as MA
+        moe = {"kind": "file", "ok": True, "family": "moe", "untested": False, "engine": "MoE engine",
+               "name": "Qwen3 30B A3B Instruct 2507", "file_name": "Qwen3-30B-A3B-Instruct-2507",
+               "architecture": "qwen3moe", "repo": "someone/Qwen3-30B-A3B-GGUF", "quant": "Q4_K_M", "path": None,
+               "source": "someone/Qwen3-30B-A3B-GGUF:Q4_K_M", "size_gb": 0.5, "context_trained": 65536,
+               "gated": False, "need_token": False, "problems": [], "warnings": [MA.NOT_MEASURED],
+               "notes": [MA.MOE_LIMITS]}
+        answers = {"someone/Qwen3-30B-A3B-GGUF": {"kind": "repo", "repo": "someone/Qwen3-30B-A3B-GGUF", "gated": False,
+                                                  "need_token": False,
+                                                  "quants": [{"quant": "Q4_K_M", "size_gb": 18.6, "files": 1}]},
+                   "someone/Qwen3-30B-A3B-GGUF:Q4_K_M": moe,
+                   "someone/Dense-GGUF:Q4_K_M": dict(moe, ok=False, family=None, problems=["it is a dense model"]),
+                   "someone/Gemma-GGUF:Q4_K_M": dict(moe, family="gemma4", source="someone/Gemma-GGUF:Q4_K_M",
+                                                     context_trained=None)}
+
+        def look(source, quant=None, opener=None):
+            key = f"{source}:{quant}" if quant else source
+            if key not in answers:
+                raise ValueError("someone/x isn't on Hugging Face.")
+            return answers[key]
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(MA, "look", look):
+            ctxs = [{"value": v, "label": f"{v // 1024}K", "note": None} for v in (8192, 32768, 131072)]
+            spec = {"question": "How should Mantissa be set up?", "intro": [], "model": 0, "path": tmp,
+                    "measure_label": "Measure", "measure_about": "",
+                    "add_contexts": ctxs, "add_context": 32768, "add_families": ["qwen", "moe"],
+                    "models": [{"id": "qwen", "label": "Qwen4", "note": None, "about": "", "measure": True,
+                                "quants": [{"id": "q3", "label": "Q3", "size_gb": 1, "need_gb": 1, "sub": "Q-3",
+                                            "note": None, "about": "", "memory": None}],
+                                "quant": 0, "context": 0, "contexts": [{"value": 65536, "label": "64K"}]}]}
+
+            def body():
+                S.step(2, "your choices")
+                return S.UI.choices(spec)
+
+            r = Run(body)
+            q = r.state(lambda s: s["question"] is not None)["question"]
+            get = lambda p: call(r.url, path=p, token=r.token)[1]   # noqa: E731
+            self.assertEqual(get("/api/look?source=someone/x")["error"], "someone/x isn't on Hugging Face.")
+            self.assertEqual(get("/api/look?source=someone/Qwen3-30B-A3B-GGUF")["verdict"]["kind"], "repo")
+            no = get("/api/look?source=someone/Dense-GGUF&quant=Q4_K_M")
+            self.assertEqual((no["verdict"]["ok"], "models" in no), (False, False))
+            no = get("/api/look?source=someone/Gemma-GGUF&quant=Q4_K_M")      # (no Gemma 4 engine on this PC)
+            self.assertEqual(no["verdict"]["problems"], ["the MoE engine doesn't run on this PC's GPU"])
+            got = get("/api/look?source=someone/Qwen3-30B-A3B-GGUF&quant=Q4_K_M")
+            self.assertEqual((got["index"], [m["id"] for m in got["models"]]), (1, ["qwen", "add"]))
+            m = got["models"][1]
+            self.assertEqual((m["label"], m["measure"], m["warnings"], m["about"]),
+                             ("Qwen3 30B A3B Instruct 2507", False, [MA.NOT_MEASURED], MA.MOE_LIMITS))
+            self.assertEqual([c["value"] for c in m["contexts"]], [8192, 32768])     # (trained for 64K)
+            self.assertEqual(m["context"], 1)
+            self.assertEqual({k: m["quants"][0][k] for k in ("id", "label", "need_gb", "sub")},
+                             {"id": "someone/Qwen3-30B-A3B-GGUF:Q4_K_M", "label": "Q4_K_M", "need_gb": 1.5,
+                              "sub": "someone--Qwen3-30B-A3B-GGUF"})
+            self.assertEqual(len(get("/api/look?source=someone/Qwen3-30B-A3B-GGUF&quant=Q4_K_M")["models"]), 2)
+            self.assertEqual(len(r.state()["question"]["models"]), 2)               # (the board has it too)
+            post = lambda v: call(r.url, "POST", "/api/answer", {"id": q["id"], "value": v}, r.token)[0]  # noqa: E731
+            self.assertEqual(post({"model": 1, "quant": 0, "context": 2, "folder": tmp}), 409)
+            self.assertEqual(post({"model": 1, "quant": 0, "context": 1, "folder": tmp, "measure": True}), 200)
+            r.end()
+            self.assertIsNone(r.error)
+            self.assertEqual(r.result, {"model": "add", "quant": "someone/Qwen3-30B-A3B-GGUF:Q4_K_M", "context": 32768,
+                                        "folder": tmp, "measure": False, "tune": False, "verdict": moe})
+
     def test_not_found_the_user_shows_where_it_is(self):
         """The model not found: a place on this PC where the user has it (checked as it is typed), or "" for the
         download - anything else refused."""

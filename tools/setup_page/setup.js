@@ -295,7 +295,9 @@ function choicesForm(q) {
                                         h("div", { class: "row__ctl" }, ...kids));
   return [h("div", { class: "rows" },
     row("Model", "row-model", h("div", { class: "seg seg--wide", id: "models", role: "radiogroup", "aria-label": "Model" }),
-        h("p", { class: "row__about", id: "model-about" })),
+        h("p", { class: "row__about", id: "model-about" }), h("ul", { class: "warns", id: "model-warn" })),
+    q.add_contexts ? row("Other model", "row-add", addField(q), h("div", { class: "pick", id: "add-quants", hidden: true }),
+        h("p", { class: "row__about", id: "add-about" }, ADD_HINT)) : null,
     row("Quant", "row-quant", h("div", { class: "pick", id: "quant" }),
         h("p", { class: "row__about", id: "quant-about" })),
     row("Context", "row-context", h("div", { class: "seg", id: "contexts", role: "radiogroup", "aria-label": "Context" }),
@@ -324,6 +326,7 @@ function drawChoices(q) {
     form.model = i; form.quant = q.models[i].quant; form.context = q.models[i].context; drawChoices(q);
   });
   $("model-about").textContent = m.about || "";
+  $("model-warn").replaceChildren(...(m.warnings || []).map((w) => h("li", {}, w)));
   $("row-quant").hidden = m.quants.length < 2;
   dropdown($("quant"), m.quants, form.quant, (i) => { form.quant = i; drawChoices(q); });
   $("quant-about").textContent = "A larger quant answers a little better, and takes more space and memory.";
@@ -337,6 +340,53 @@ function drawChoices(q) {
   $("total").textContent = qu.on_pc ? "Already on this PC: nothing to download for the model"
     : `About ${Math.round(qu.size_gb)} GB to download`;
   checkFolder(form.folder);
+}
+
+/** Another model, by its Hugging Face repository or a .gguf file on this PC: its header read on this PC, then, when
+    it runs here, one more model on the card, chosen; a repository first lists its files to pick one. */
+function addField(q) {
+  const input = h("input", { class: "field", id: "add", type: "text", spellcheck: "false", autocomplete: "off",
+                             placeholder: "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF or a .gguf file",
+                             title: ADD_TIP, "aria-label": "Another model" });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); lookAdd(q, input.value); }
+  });
+  return h("div", { class: "folder" }, input,
+           h("button", { class: "btn", id: "add-go", onclick: () => lookAdd(q, input.value) }, "Check"));
+}
+
+const ADD_HINT = "A mixture-of-experts GGUF from Hugging Face or this PC.";
+const ADD_TIP = "A repository, its link or a file's path. Only the header is read before the download.";
+
+async function lookAdd(q, source, quant) {
+  source = String(source || "").trim();
+  if (!source) return;
+  const about = $("add-about"), files = $("add-quants"), go = $("add-go");
+  const say = (text, isBad) => { about.textContent = text || ADD_HINT; about.classList.toggle("is-bad", !!isBad); };
+  say("Reading its header…");
+  if (!quant) files.hidden = true;
+  go.disabled = true;
+  try {
+    const r = await api(`/api/look?source=${encodeURIComponent(source)}${quant ? `&quant=${encodeURIComponent(quant)}` : ""}`);
+    if (r.error) return say(r.error, true);
+    const v = r.verdict;
+    if (v.kind === "repo") {
+      const items = v.quants.map((x) => ({ label: x.quant, size_gb: x.size_gb }));
+      const pickFile = (i) => { dropdown(files, items, i, pickFile); lookAdd(q, v.repo, items[i].label); };
+      dropdown(files, items, -1, pickFile);
+      files.hidden = false;
+      return say(v.need_token ? "The repository is gated. Accept its terms on Hugging Face and set HF_TOKEN on this PC."
+        : "A smaller file leaves more memory for the context.", v.need_token);
+    }
+    if (!v.ok) return say(`${v.name} won't run here: ${v.problems.join("; ")}.`, true);
+    q.models = r.models;
+    form.model = r.index; form.quant = 0; form.context = r.models[r.index].context;
+    say(v.need_token ? "The repository is gated. Accept its terms on Hugging Face and set HF_TOKEN on this PC." : "",
+        v.need_token);
+    drawChoices(q);
+  } catch (e) {
+    say("Mantissa couldn't read it. Try again.", true);
+  } finally { go.disabled = false; }
 }
 
 /** A list to pick one from, drawn like the page (Windows' own menu of a <select> is white and blue): the one chosen
@@ -353,7 +403,8 @@ function dropdown(box, items, on, pick) {
                               btn.setAttribute("aria-expanded", String(open));
                               if (open) (list.querySelector(".is-on") || list.firstChild).focus();
                             } },
-                ...line(items[on]), h("span", { class: "pick__caret", "aria-hidden": "true" }));
+                ...(on >= 0 ? line(items[on]) : [h("span", { class: "pick__name pick__ph" }, "Pick a file")]),
+                h("span", { class: "pick__caret", "aria-hidden": "true" }));
   const list = h("ul", { class: "pick__list", role: "listbox" }, items.map((x, i) => h("li", {
     class: `pick__item${i === on ? " is-on" : ""}`, role: "option", "aria-selected": String(i === on), tabindex: "-1",
     onclick: () => { close(); pick(i); },
