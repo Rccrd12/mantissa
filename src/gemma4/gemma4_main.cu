@@ -3778,6 +3778,14 @@ struct Engine {
                                 0x7fffffff, span_lo, span_hi, ns, pt, dp, l.sinks);
                         }
                         if (ns > 1) k_attn_merge<<<dim3(Hq, n), TB, 0, s>>>(attn_part, at, Hq, D, ns, l.sinks);
+                        if (check_on() && !gmode && (size_t) n * Hq * D <= chk_cap) {
+                            // (MANTISSA_G4_CHECK: a decode pass's attention against k_attn in one block a head, the
+                            // reference the prompt's kernels are checked with too)
+                            k_attn<<<dim3(Hq, n), TB, (size_t) (TB / 32) * D * 4, s>>>(
+                                qt, l.Kc, l.Vc, chk_buf, Hq, Hk, D, Hq / Hk, p0 + t0, l.swa ? c.window : 0, l.slots,
+                                0x7fffffff, span_lo, span_hi, 1, nullptr, dp, l.sinks);
+                            check_cmp(at, chk_buf, (size_t) n * Hq * D, "attention (decode kernels)", li, n, pos0 + t0, ns);
+                        }
                     }
                 }
                 mark(7);
