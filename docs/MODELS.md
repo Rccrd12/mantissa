@@ -79,10 +79,10 @@ take the VRAM; the setup stops there and points to Inkling 2 Mini, which runs on
 - **Pictures:** the model's vision tower (`mmproj-F16.gguf`, 0.9 GB), read by `mantissa-vision` on the GPU only while a
   picture is encoded.
 - **Thinking levels:** none, low, high and xhigh.
-- **Measured** on an RTX 5070 Laptop 8 GB with a Core Ultra 9 285H and 32 GB of RAM, Mantissa 2.0.1 on 2026-12-09:
-  with GSQ-RCO IQ3_XXS and Drafting Auto, 95 tok/s writing code and 75-87 on chat, prompts of 2.5K to 21K tokens read at
-  1,705-2,302 tok/s. Before 2.0.1, with a single drafter: UD-IQ4_XS and DFlash 2, 78-87 tok/s writing code and 57-67 on
-  mixed prompts; UD-Q4_K_S and the MTP drafter, 54-62 tok/s. Against other engines in
+- **Measured** on an RTX 5070 Laptop 8 GB with a Core Ultra 9 285H and 32 GB of RAM, Mantissa 2.0.2 dev on 2026-12-10,
+  every start warm: with GSQ-RCO IQ3_XXS and Drafting Auto, 93 tok/s writing code and 69-84 on chat, prompts of 2.5K to
+  21K tokens read at 1,757-2,463 tok/s. Before 2.0.1, with a single drafter: UD-IQ4_XS and DFlash 2, 78-87 tok/s
+  writing code and 57-67 on mixed prompts; UD-Q4_K_S and the MTP drafter, 54-62 tok/s. Against other engines in
   [the Qwen4 guide](models/qwen4-35b-a3b.md#against-other-engines). The other quants are not measured on 8 GB yet.
 
 Set it up with `./mantissa.sh --setup` (`START-MANTISSA.bat --setup` on Windows). Its settings: [SETTINGS.md](SETTINGS.md#qwen4-35b-a3b).
