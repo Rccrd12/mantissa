@@ -6056,6 +6056,9 @@ int main(int argc, char** argv) {
                 // round reads them back as context), on its stream while the block runs on the verifier's
                 if (s_both && df_next && drafted && !eos && produced_n < max_new)
                     drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err);
+                // (the lookup alone: no draft waited for the commit, so it is waited for here, after the host's printing,
+                //  before anything below reads the session)
+                if (lookup_alone && defer && drafted && !ver.finish_commit(err)) drafted = false;
                 if (s_df) {
                     df_n = df_launched ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(S - 1, 31)) : 0;
                     // the deferred commit is done before anything below reads the session (a checkpoint, the next
