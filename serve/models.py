@@ -96,8 +96,14 @@ def _float(v, default=None):
 
 
 def family(cfg: dict) -> str:
-    """"qwen", "ik2" or "gemma4" (mantissa_quants.family_of, as mantissa.py and the server read it)."""
+    """"qwen", "ik2", "gemma4" or "moe" (mantissa_quants.family_of, as mantissa.py and the server read it)."""
     return mantissa_quants.family_of(cfg)
+
+
+def engine(cfg: dict) -> str:
+    """The family whose engine runs a config, for its engine settings: "moe" (another mixture-of-experts model) runs
+    on Gemma 4's mantissa-gemma4."""
+    return mantissa_quants.engine_family(family(cfg))
 
 
 def gpus_of(cfg: dict) -> list:
@@ -147,7 +153,7 @@ def trained_context_of(cfg: dict) -> int | None:
     if family(cfg) == "qwen":
         return QWEN_TRAINED_CONTEXT
     m = flag(cfg.get("args") or [], "--model")
-    if not m or family(cfg) not in ("ik2", "gemma4"):
+    if not m or engine(cfg) not in ("ik2", "gemma4"):
         return None
     key, read_it = ("gguf", str(Path(m).resolve().parent)), trained_context
     if key not in _trained:
@@ -222,7 +228,7 @@ def _choices(cfg: dict) -> dict:
         return {"draft": (["auto"] if df and mtp else []) + (["dflash2"] if df else []) +
                          (["mtp", "none"] if mtp else ["none"]),
                 "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
-    if family(cfg) == "gemma4":                        # (its MTP drafter: --mtp, or kept off in "mtp_off")
+    if engine(cfg) == "gemma4":                        # (its MTP drafter: --mtp, or kept off in "mtp_off")
         mtp = bool(flag(cfg.get("args") or [], "--mtp") or cfg.get("mtp_off"))
         return {"draft": ["mtp", "none"] if mtp else [], "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
     # Inkling: mantissa-ik2's --draft is Inkling-2-Mini's drafter, given by hand (not offered); images: the vision entry
@@ -245,7 +251,7 @@ def settings_of(cfg: dict) -> dict:
                    kv=flag(args, "--kv", "fp16"), ram_gb=_int(ram),
                    low_memory=str(mantissa_names.lookup(env, "MANTISSA_SPILL") or "0").strip() not in ("", "0"))
         return out
-    if family(cfg) == "gemma4":                         # (mantissa-gemma4's own defaults where the config names none)
+    if engine(cfg) == "gemma4":                         # (mantissa-gemma4's own defaults where the config names none)
         out.update(images=bool(cfg.get("vision")), cache_gb=_float(flag(args, "--cache-gb")),
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
                    draft="mtp" if flag(args, "--mtp") else "none")
@@ -289,7 +295,7 @@ def apply(cfg: dict, settings: dict) -> dict:
     keep the config's value."""
     if not isinstance(settings, dict):
         raise ValueError("the settings must be a JSON object")
-    fam = family(cfg)
+    fam = engine(cfg)                                  # (another MoE model: Gemma 4's engine, its settings)
     known = QWEN_KEYS if fam == "qwen" else GEMMA4_KEYS if fam == "gemma4" else IK2_KEYS
     unknown = sorted(set(settings) - set(known))
     if unknown:
@@ -505,6 +511,8 @@ def quant_label(cfg: dict, path: Path) -> str:
     key, or the config's own name for one the setup did not write."""
     fam, key = family(cfg), mantissa_quants.config_key(cfg)
     what = mantissa_quants.tier(fam, key) or mantissa_quants.OTHERS.get((fam, key)) or OTHER_QUANTS.get((fam, str(key).lower()))
+    if fam == "moe":
+        what = mantissa_quants.moe_label(key)
     return str(what or key or mantissa_names.bare_config_name(path.stem))
 
 
@@ -535,6 +543,7 @@ def describe(path: Path, running: str | None) -> dict:
     setup = dict(inst.get("as_set_up") or cur)
     setup["env"] = shown_env(setup.get("env"))
     return {"file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
+            "shown": inst.get("shown") if family(cfg) == "moe" else None,   # (another MoE model: its own name)
             "quant": quant_label(cfg, path), "key": mantissa_quants.config_key(cfg), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
             "port": cfg.get("port"), "script": script, "folder": str(folder) if folder else None,

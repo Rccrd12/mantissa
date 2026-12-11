@@ -16,6 +16,27 @@
 .mdl-add__cmd .icon-btn { color: var(--st-code-dim); }
 .mdl-add__cmd .icon-btn:hover { background: rgba(255, 255, 255, .08); color: var(--st-code-ink); }
 
+/* adding a model by its address: the field, a repository's files to pick, the verdict */
+.mdl-from__row { display: flex; gap: 8px; align-items: center; }
+.mdl-from__row .input { flex: 1; min-width: 0; font-size: 13px; }
+.mdl-from__quants { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.mdl-from__cap { width: 100%; font-size: var(--st-fs-xs); font-weight: 600; color: var(--st-ink-muted); }
+.mdl-from__q { display: inline-flex; align-items: baseline; gap: 8px; padding: 5px 10px; border-radius: var(--mt-r-ctl, 8px);
+               border: 1px solid var(--mt-ctl-bd); background: transparent; color: var(--st-ink); font-size: var(--st-fs-sm); cursor: pointer; }
+.mdl-from__q span { font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
+.mdl-from__q:hover:not(:disabled) { border-color: var(--mt-ctl-bd-hover); }
+.mdl-from__q.is-on { border-color: var(--st-accent); box-shadow: 0 0 0 3px var(--st-accent-tint); }
+.mdl-from__v { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border-radius: var(--st-r-row);
+               background: var(--st-surface-2); }
+.mdl-from__v.is-no { background: var(--st-danger-tint); color: var(--st-danger-text); }
+.mdl-from__name { display: flex; align-items: center; gap: 10px; }
+.mdl-from__name > span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.mdl-from__name > span > span { font-size: var(--st-fs-xs); color: var(--st-ink-muted); overflow-wrap: anywhere; }
+.mdl-from__note { font-size: var(--st-fs-sm); color: var(--st-ink-soft); }
+.mdl-from__list { margin: 0; padding-left: 20px; font-size: var(--st-fs-sm); line-height: 1.5; }
+.mdl-from__acts { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.mdl-from .mdl-prog { grid-column: auto; }
+
 /* the grid: a header line, then a row a model (or a download), each cell in its column */
 .mdl-grid { --mdl-cols: minmax(0, 1fr) 76px 68px 64px 116px 64px 290px; gap: 0; padding: 4px 0 8px; overflow: hidden;
             container: mdl / inline-size; }

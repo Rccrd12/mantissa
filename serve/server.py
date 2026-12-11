@@ -2697,6 +2697,7 @@ class Service:
         self.idle_unload_s = 0.0
         self.keep_alive_s = None                          # a request's keep_alive (None: idle_unload_s; -1: never)
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
+        self.looked: dict = {}                           # Add a model: the files looked at, by their source (inspect_model)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
         # --start-unloaded: the model's first load, not done yet - what it does before and after the engine starts (the
         # vision encoder: measured, then lent the engine's memory); None once the model has loaded
@@ -3601,12 +3602,51 @@ class Service:
                 if not hook:
                     return model_pull.setup_command(ident, cfg, keep_config)
                 return [a.replace("{model}", ident) for a in json.loads(hook)]
-            self.puller = model_pull.Puller(self.models_root(), command)
+
+            def add_command(source, cfg, keep_config=False):
+                hook = os.environ.get("MANTISSA_PULL_COMMAND")
+                if not hook:
+                    return model_pull.add_command(source, cfg, keep_config)
+                return [a.replace("{model}", source) for a in json.loads(hook)]
+            self.puller = model_pull.Puller(self.models_root(), command, add_command)
         return self.puller
 
     def pull_model(self, ident) -> dict:
         cfg = models.read(Path(self.config_path)) if self.config_path else None
         return self.pull_slot().start(ident, cfg).snapshot()
+
+    def inspect_model(self, source, quant=None) -> dict:
+        """The Models page's Add a model: what a Hugging Face repository or a GGUF on this PC is, and whether Mantissa
+        runs it (tools/model_add.py: its header only, nothing downloaded).  A file's verdict is kept for add_model."""
+        import model_add
+        if not isinstance(source, str) or not source.strip() or len(source) > 1000:
+            raise ValueError("type a Hugging Face repository or the path of a GGUF file")
+        try:
+            out = model_add.look(source, quant if isinstance(quant, str) and quant.strip() else None)
+        except OSError as e:
+            raise ValueError(f"Hugging Face could not be read: {e}") from None
+        if out.get("kind") == "file":
+            why = model_pull.engine_missing(out.get("family")) if out.get("ok") else None
+            if why:                                      # (a release without its engine, a GPU it doesn't run on)
+                out = dict(out, ok=False, problems=[why])
+            self.looked[out["source"]] = out
+            while len(self.looked) > 32:
+                self.looked.pop(next(iter(self.looked)))
+        return out
+
+    def add_model(self, source) -> dict:
+        """Add a model: the file looked at (inspect_model's verdict, else looked at again) downloaded and set up by the
+        setup (mantissa.py --add-model, model_pull.Puller.start_add), one download at a time.  Refused when it would not
+        run, saying why."""
+        v = self.looked.get(source) if isinstance(source, str) else None
+        if v is None:
+            v = self.inspect_model(source)
+        if v.get("kind") != "file":
+            raise ValueError("pick one of the repository's files first")
+        if not v.get("ok"):
+            raise ValueError("Mantissa can't run it: " + "; ".join(v.get("problems") or ["no engine for it"]))
+        cfg = models.read(Path(self.config_path)) if self.config_path else None
+        return self.pull_slot().start_add(v["source"], v["family"], cfg, v.get("size_gb")).snapshot()
 
     def delete_installed(self, name) -> dict:
         """DELETE /api/delete and the Models page: the model's config and its own files (models.delete_plan
@@ -6252,8 +6292,14 @@ def make_handler(svc: Service):
             name = req.get("model") or req.get("name")
             slot = svc.pull_slot()
             try:
-                pull = slot.current if slot.busy() and str(name or "").removesuffix(":latest").lower() == slot.current.id \
-                    else slot.start(name, models.read(Path(svc.config_path)) if svc.config_path else None)
+                if slot.busy() and str(name or "").removesuffix(":latest").lower() == slot.current.id.lower():
+                    pull = slot.current
+                elif isinstance(name, str) and "/" in name and not slot.busy():
+                    # (a model by its address, as Ollama pulls hf.co/ORG/NAME:QUANT: added as the Models page does)
+                    svc.add_model(re.sub(r"^(?:https?://)?(?:hf\.co|huggingface\.co)/", "", name.strip()))
+                    pull = slot.current
+                else:
+                    pull = slot.start(name, models.read(Path(svc.config_path)) if svc.config_path else None)
             except ValueError as e:
                 self._json(409 if slot.busy() else 400, {"error": str(e)})
                 return
@@ -7080,7 +7126,7 @@ def make_handler(svc: Service):
                     self._turbo()
                     return
                 if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
-                            "/api/models/tune"):
+                            "/api/models/tune", "/api/models/inspect", "/api/models/add"):
                     self._models(path.rsplit("/", 1)[1])
                     return
                 if path == "/api/savings/reset":
@@ -7258,12 +7304,16 @@ def make_handler(svc: Service):
                     out = svc.delete_leftover(req.get("path"))
                 elif what == "tune":
                     out = svc.tune_model(req.get("file"))
+                elif what == "inspect":
+                    out = svc.inspect_model(req.get("source"), req.get("quant"))
+                elif what == "add":
+                    out = {"pull": svc.add_model(req.get("source"))}
                 else:
                     out = svc.model_settings(req.get("file"), req.get("settings") or {}, bool(req.get("dry_run")))
             except (TypeError, ValueError, OSError) as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
-            self._json(200 if what in ("delete", "leftovers") and not out.get("deleting")
+            self._json(200 if what in ("delete", "leftovers") and not out.get("deleting") or what == "inspect"
                        or (what == "settings" and req.get("dry_run")) else 202, out)
 
         def _turbo(self):
