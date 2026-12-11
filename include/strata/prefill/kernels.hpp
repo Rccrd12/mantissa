@@ -29,6 +29,11 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 /// gr_mix with xn recomputed from R, rs and w_norm exactly as gr_norm computes it (the same bits).
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h = nullptr);
+/// The up projection (lo16 [T, hc_lr] x w_up^T, BF16 [4 n_embd, hc_lr]) and gr_mix_r in one kernel: `gated` is never
+/// stored.  CUDA sm_80+ only (false: nothing launched, take the pair), every pointer 16-byte aligned; `mixed` and the
+/// images may be null.  The pair's bits where cuBLAS sums K in the same order (pf_hc_gdn_parity checks it).
+bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
+              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
 /// F-2: gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written - the same bits as
 /// the two calls, without reading R back.
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
@@ -53,6 +58,10 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 /// (FP32 and FP16 bits: the out projection is quantized).
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream);
+/// The parity test's switch (src/prefill/pf_hc_gdn_parity.cu): the recurrence by path (0 auto, 1 a block per head,
+/// 2 columns, 3 columns pipelined, 4 key heads) and its norm (0 auto, 1 a block per row, 2 a warp per row).  All
+/// the same bits; a path the card cannot run falls back to the pipelined columns.
+void gdn_recurrence_force(int rec, int norm);
 
 // ---- MoE
 /// softmax over n_expert, top-k (ties to the lower id), weights renormalised over the k (the native router); ids and

@@ -306,7 +306,8 @@ class Gate(unittest.TestCase):
         self.assertEqual(s, 200, b)
         info = json.loads(self.req("GET", "/api/access")[2])
         self.assertEqual((info["mode"], info["secret"]["pin"], info["local"]), ("pin", True, True))
-        raw = json.dumps(info)
+        # (the listening port and the LAN addresses are left out: a random port such as 44821 holds the PIN's digits)
+        raw = json.dumps({k: v for k, v in info.items() if k not in ("listen", "lan")})
         for word in ("hash", "salt", "4821", "scrypt"):
             self.assertNotIn(word, raw)
         self.assertEqual(self.req("POST", "/api/access", {"mode": "pin", "secret": "12"})[0], 400)

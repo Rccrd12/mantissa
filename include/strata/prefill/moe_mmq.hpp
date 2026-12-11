@@ -14,6 +14,9 @@ namespace strata::prefill::mmq {
 bool built();
 /// MMQ covers this ggml type (the i-quants and Q2_0 the packs use; IQ1_M is not covered).
 bool supported(int ggml_type);
+/// MMQ covers this ggml type among the ones supported() leaves out for the prompt path of Qwen: Q4_0, Q4_1, Q5_0 and
+/// Q5_1 (mantissa-gemma4's products: a width that is not a multiple of 256 takes a 32-value type).
+bool supported_extra(int ggml_type);
 /// Bytes of one expert's gate+up ([2*n_ff, n_embd]) or down ([n_embd, n_ff]) weights in `ggml_type`.
 size_t matrix_bytes(int ggml_type, int64_t rows, int64_t cols);
 /// Bytes of `rows` activation rows of `cols` values quantized for MMQ (the row padded to 512 values).
