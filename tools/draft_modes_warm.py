@@ -19,11 +19,17 @@ What it does:
    only when the server's log shows both warm-start lines (the warm-up answer, and the expert cache starting from the
    learned experts); a cold start is reported and left out.
 
-The prompts are dflash2_bench's: code, chat and math (greedy, 384 tokens), and basalt-bench's conversation, prose
+`--prompts ...,mixed` adds an answer that changes kind (prose, code, JSON; greedy, 768 tokens).  The prompts are
+dflash2_bench's: code, chat and math (greedy, 384 tokens), and basalt-bench's conversation, prose
 (temperature 0.6, top-p 0.95, top-k 20, seed 1, up to 1,200 tokens) and structured output (greedy, up to 8,192
 tokens), their user text decoded from bench/basalt-fixtures and sent through the chat API, so the server's own Qwen4
 template wraps them as it wraps the fixtures (thinking off).  Decode = (tokens - 1) / (last token - first
 token), measured by this client on the stream, as bench/engines_client.py does.
+
+--trace: the engine traces every decode round (MANTISSA_SWITCH_TRACE: drafter, tokens, time) and times where a round
+goes (MANTISSA_DECODE_TIMING); each answer's lines are copied from the engine's log to `<out>/trace/<arm>-<cycle>-
+<prompt>.txt`, for src/spec/draft_switch_replay.cpp.  (An engine without the trace writes none: the files then hold
+the timing lines alone.)
 """
 from __future__ import annotations
 
@@ -45,6 +51,11 @@ from dflash2_bench import BASALT, BASALT_DIR, PROMPTS  # noqa: E402
 
 ARMS = {"auto": "auto", "df": "dflash2", "mtp3p": "mtp", "off": "none"}   # results.json's names -> the app's settings
 CHAT = ("code", "chat", "math")
+# text that changes kind inside one answer, as an agent's does: prose, then code, then JSON (greedy, 768 tokens) - where
+# Drafting Auto's switching within an answer can beat either drafter alone
+MIXED = ("Explain in two short paragraphs what an LRU cache is and when to use one. Then write a Python class "
+         "LRUCache with get and put in O(1), with type hints. Then give a JSON object with the keys \"get\" and "
+         "\"put\", each with its time and space complexity.")
 PRIME = ["Explain how a hash map handles collisions, with a short example in C.",
          "Write a friendly email to a colleague asking to move a meeting to Thursday afternoon.",
          "List the main differences between TCP and UDP, then say when you would pick each one."]
@@ -91,7 +102,7 @@ def request(name: str, text: str) -> dict:
         body.update({"temperature": temp, "top_p": 0.95, "top_k": 20, "seed": 1} if temp > 0 else
                     {"temperature": 0, "top_k": 1})
     else:
-        body.update(max_tokens=384, temperature=0, top_k=1)
+        body.update(max_tokens=768 if name == "mixed" else 384, temperature=0, top_k=1)
     return body
 
 
@@ -124,6 +135,35 @@ def stream(port: int, body: dict) -> dict:
     if ct > 1 and t1 and t2 > t1:                     # (no "tps" without two timed tokens, as draft_modes_chart reads)
         r["tps"] = round((ct - 1) / (t2 - t1), 2)
     return r
+
+
+def engine_log(cfg: dict, cfg_path: Path) -> Path | None:
+    """The engine's log file, as serve/server.py opens it (the config's "log", relative to its "cwd")."""
+    log = cfg.get("log")
+    if not log:
+        return None
+    p = Path(log)
+    return p if p.is_absolute() else Path(cfg.get("cwd") or cfg_path.parent) / p
+
+
+def trace_lines(log: Path, offset: int, timeout=15.0) -> tuple[list, int]:
+    """The engine's trace lines of the answer that ended after `offset`, and the log's new end: the round lines up to
+    "ST end", and the answer's draft-switch and decode-timing lines (they follow it)."""
+    keep = ("ST ", "mantissa decode timing", "mantissa serve: draft switch")
+    deadline = time.time() + timeout
+    while True:
+        with open(log, "rb") as f:
+            f.seek(offset)
+            data = f.read()
+        lines = data.decode("utf-8", "replace").splitlines()
+        if any(x.startswith("ST end") for x in lines) and any("decode timing: between" in x for x in lines) or \
+                time.time() > deadline:
+            time.sleep(0.3)   # (the lines after it)
+            with open(log, "rb") as f:
+                f.seek(offset)
+                data = f.read()
+            return [x for x in data.decode("utf-8", "replace").splitlines() if x.startswith(keep)], offset + len(data)
+        time.sleep(0.3)
 
 
 class Server:
@@ -185,6 +225,7 @@ def main():
     ap.add_argument("--learned", help="an experts-learned.bin to start every arm from (default: the config's own, "
                                       "if it has one); each arm is primed on top of it")
     ap.add_argument("--load-timeout", type=int, default=600)
+    ap.add_argument("--trace", action="store_true", help="each round's drafter, tokens and time, from the engine's log")
     ap.add_argument("--mock", action="store_true", help="serve/server.py's scripted engine: checks the flow, no GPU")
     a = ap.parse_args()
     out = Path(a.out).resolve()
@@ -194,7 +235,7 @@ def main():
     learned = Path(a.learned) if a.learned else cfg_path.with_name(cfg_path.stem + ".experts-learned.bin")
     arms = [x for x in a.arms.split(",") if x]
     names = [x for x in a.prompts.split(",") if x]
-    bad = [x for x in arms if x not in ARMS] + [x for x in names if x not in CHAT and x not in BASALT]
+    bad = [x for x in arms if x not in ARMS] + [x for x in names if x not in CHAT and x not in BASALT and x != "mixed"]
     if bad:
         ap.error("unknown: " + ", ".join(bad))
     paths = {}
@@ -210,6 +251,10 @@ def main():
             "arm_configs": {k: str(v) for k, v in paths.items()}, "prompts": names, "cycles": a.cycles,
             "learned_from": str(learned) if learned.exists() else None, "started": time.strftime("%Y-%m-%d %H:%M"),
             "cold_starts": []}
+    if a.trace:
+        os.environ["MANTISSA_SWITCH_TRACE"] = "1"
+        os.environ["MANTISSA_DECODE_TIMING"] = "1"
+        (out / "trace").mkdir(exist_ok=True)
     texts: dict = {}
     print("priming:", ", ".join(arms), flush=True)
     for arm in arms:
@@ -224,7 +269,7 @@ def main():
         finally:
             s.stop()
     for name in names:
-        texts.setdefault(name, PROMPTS.get(name, ""))
+        texts.setdefault(name, MIXED if name == "mixed" else PROMPTS.get(name, ""))
     res: dict = {}
     for cyc in range(a.cycles):
         order = arms if cyc % 2 == 0 else arms[::-1]
@@ -236,8 +281,15 @@ def main():
                     meta["cold_starts"].append(f"{arm} cycle {cyc}")
                     print(f"cycle {cyc} {arm}: NOT a warm start (see {s.log.name}): left out", flush=True)
                     continue
+                log = engine_log(json.loads(paths[arm].read_text(encoding="utf-8")), paths[arm]) if a.trace else None
                 for name in names:
+                    off = log.stat().st_size if log and log.exists() else 0
                     r = stream(a.port, request(name, texts[name]))   # (the same text for every arm: same answers)
+                    if log and log.exists():
+                        lines, _ = trace_lines(log, off)
+                        (out / "trace" / f"{arm}-{cyc}-{name}.txt").write_text("\n".join(lines) + "\n",
+                                                                              encoding="utf-8")
+                        r["rounds"] = sum(1 for x in lines if x.startswith("ST d="))
                     r["cycle"] = cyc
                     res.setdefault(f"{arm}|{name}", []).append(r)
                     print(f"cycle {cyc} {arm:5} {name:7} {r.get('tps')} tok/s  {r['tokens']} tokens", flush=True)
