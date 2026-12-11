@@ -131,8 +131,9 @@ def main() -> int:
     if not (h_ and ff_ and ne_) or h_ % 64 or ff_ % 64:
         print(f"{a.gguf}: sizes embedding {h_}, expert ff {ff_}, experts {ne_} - not a drafter the engine can run")
         return 2
-    if (h_, ff_) != (2048, 512):
-        print(f"{a.gguf}: experts of {h_} x {ff_}: the engine's Q2_0 drafter kernel is 2048x512 (Qwen4-35B-A3B) only")
+    if (h_, ff_) not in ((2048, 512), (2560, 640)):
+        print(f"{a.gguf}: experts of {h_} x {ff_}: the engine's Q2_0 drafter kernel is 2048x512 (Qwen4-35B-A3B) "
+              "and 2560x640 (Qwen3.8-Flash-Next) only")
         return 2
     print(f"NextN block blk.{b}: embedding {h_}, {ne_} experts of {ff_}, hyper-connections {hc_}")
 
