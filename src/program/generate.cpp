@@ -863,6 +863,13 @@ bool lookup_alone_wanted() {
     return on;
 }
 
+/// MANTISSA_LOOKUP_MAX_T (unset: 2 more than the MTP's windows): prompt-lookup windows up to this many tokens, at most
+/// 8 (kVerifyMaxT), never fewer than the MTP's.  The draft policy still takes a long window only where it pays.
+int lookup_max_t_wanted(int mtp_t) {
+    static const int v = [] { const char* e = std::getenv("MANTISSA_LOOKUP_MAX_T"); return e ? std::atoi(e) : 0; }();
+    return std::min(v > 0 ? std::max(v, mtp_t) : mtp_t + 2, 8);   // kVerifyMaxT
+}
+
 // ---- issue #31: what the watchdog prints before it stops a stalled engine
 struct MemSample {
     unsigned long long faults = 0, rss_mib = 0, avail_mib = 0, commit_mib = 0;   // faults: hard (Linux) / all (Windows)
@@ -2030,7 +2037,7 @@ int main(int argc, char** argv) {
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
+        o.spec = lookup_max_t_wanted(o.spec);   // (MANTISSA_LOOKUP_MAX_T: longer lookup windows)
     }
     // Drafting off (--mtp-max-t 1, no DFlash 2): prompt lookup is the only drafter, as in Strata with its drafting off -
     // the MTP no longer runs a round for a first guess that only gated the lookup, a lookup is taken without it when
@@ -2038,7 +2045,7 @@ int main(int argc, char** argv) {
     // tokens: on the A100 as a 24 GB card 112.2 / 117.9 tok/s (mixed / code) instead of 108.8 / 114.2, the same answers.
     // MANTISSA_LOOKUP_ALONE=0: as before.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 1 && o.dflash2.empty() && lookup_alone_wanted())
-        o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
+        o.spec = lookup_max_t_wanted(o.spec);
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
         if (o.no_ple || o.ple_gguf.empty()) {
