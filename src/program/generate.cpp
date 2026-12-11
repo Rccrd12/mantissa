@@ -294,6 +294,11 @@ struct Options {
     /// the window at that many rows (a measurement); 0 = the cost-aware window.
     std::string dflash2, dflash2_vocab;
     int dflash2_t = 0;
+    /// --draft-conf C: a DFlash 2 window ends at the first draft whose chance, with every draft before it, of holding
+    /// falls below C.  0 (default): the cost-aware window alone.  `auto` (-1): by the expert cache's slots, as Strata
+    /// sets it - on a small card every draft that fails fans out to experts the cache lacks: 0.8 under 3000 slots, 0.7
+    /// under 7500, 0.5 under 12000, then 0.35.
+    double draft_conf = 0.0;
     bool dflash2_bf16 = false;   ///< --dflash2-weights bf16: the drafter's projections in the checkpoint's BF16
     /// --draft-switch (--serve): both --mtp and --dflash2 loaded, and each round drafted by the one that has been
     /// committing more tokens a millisecond on this text (strata/spec/draft_switch.hpp)
@@ -463,6 +468,8 @@ void usage() {
                  "  --dflash2 DIR        draft with the DFlash 2 block drafter in DIR (config.json, model.safetensors)\n"
                  "                       instead of the MTP; its head scores --mtp DIR's draft_vocab.bin (--dflash2-vocab\n"
                  "                       FILE).  The window is the cost-aware one, at most --spec rows (--dflash2-t N fixes it)\n"
+                 "  --draft-conf C|auto  end a DFlash 2 window where its drafts' chance of all holding falls below C\n"
+                 "                       (default 0: off; auto: by the expert cache's slots, 0.8 on an 8 GB card)\n"
                  "  --draft-switch       with --mtp and --dflash2: keep both drafters and let each round draft\n"
                  "                       with the one that pays on this text (the MTP's windows: --mtp-max-t, default 3)\n"
                  "  --draft-log FILE     one line per decode window: W pos T accepted lookup | drafts | target tokens |\n"
@@ -1776,6 +1783,10 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2-vocab") o.dflash2_vocab = next("--dflash2-vocab");
         else if (a == "--draft-switch") o.draft_switch = true;
         else if (a == "--dflash2-t") o.dflash2_t = std::max(0, std::atoi(next("--dflash2-t")));
+        else if (a == "--draft-conf") {
+            const std::string v = next("--draft-conf");
+            o.draft_conf = v == "auto" ? -1.0 : std::atof(v.c_str());
+        }
         else if (a == "--draft-log") o.draft_log = next("--draft-log");
         else if (a == "--dflash2-weights") {
             const std::string v = next("--dflash2-weights");
@@ -3042,6 +3053,15 @@ int main(int argc, char** argv) {
     }
     // the block drafter, before the expert cache is sized around what is left
     strata::core::Dflash2Drafter dflash2;
+    // --draft-conf: the DFlash 2 window cut where q[i] (drafts 0..i all hold) falls below the threshold
+    auto conf_cut = [&o](const double* q, int T, int64_t slots) -> int {
+        double c = o.draft_conf;
+        if (c < 0.0) c = slots >= 12000 ? 0.35 : slots >= 7500 ? 0.5 : slots >= 3000 ? 0.7 : 0.8;
+        if (c <= 0.0) return T;
+        int t = 1;
+        while (t < T && q[t - 1] >= c) ++t;
+        return t;
+    };
     if (!o.dflash2.empty()) {
         if (!native_head.loaded() || !native_pack) {
             std::fprintf(stderr, "mantissa generate: --dflash2 needs a native pack and its native head\n");
@@ -5901,6 +5921,7 @@ int main(int argc, char** argv) {
                     policy.set_context(p);
                     policy.chain(df_conf.data(), df_n, df_q.data());
                     T = o.dflash2_t > 0 ? std::min({o.dflash2_t, S, df_n + 1}) : policy.window(df_q.data(), df_n, S);
+                    if (o.dflash2_t <= 0) T = conf_cut(df_q.data(), T, xcache.slots());
                     for (int i = 0; i < df_n; ++i) drafts[(size_t) i] = df_ids[(size_t) i];
                     if (window_trace()) wt_line = policy.trace_text(df_q.data(), df_n);
                 }
@@ -7066,6 +7087,7 @@ int main(int argc, char** argv) {
                 policy.set_context(p);
                 policy.chain(df_conf.data(), df_n, df_q.data());
                 T = o.dflash2_t > 0 ? std::min({o.dflash2_t, o.spec, df_n + 1}) : policy.window(df_q.data(), df_n, o.spec);
+                if (o.dflash2_t <= 0) T = conf_cut(df_q.data(), T, xcache.slots());
                 for (int i = 0; i < df_n; ++i) drafts[(size_t) i] = df_ids[(size_t) i];
                 if (window_trace()) wt_line = policy.trace_text(df_q.data(), df_n);
             }
