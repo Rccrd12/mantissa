@@ -856,6 +856,12 @@ struct GpuStage {
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
 };
 
+/// MANTISSA_LOOKUP_ALONE=1: with drafting off, prompt lookup drafts on its own (see where `o.spec` is widened for it).
+bool lookup_alone_wanted() {
+    static const bool on = [] { const char* v = std::getenv("MANTISSA_LOOKUP_ALONE"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
+
 // ---- issue #31: what the watchdog prints before it stops a stalled engine
 struct MemSample {
     unsigned long long faults = 0, rss_mib = 0, avail_mib = 0, commit_mib = 0;   // faults: hard (Linux) / all (Windows)
@@ -2025,6 +2031,12 @@ int main(int argc, char** argv) {
         o.mtp_max_t = o.spec;
         o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
     }
+    // Drafting off (--mtp-max-t 1, no DFlash 2) with MANTISSA_LOOKUP_ALONE=1: prompt lookup is the only drafter, as in
+    // Strata with its drafting off - the MTP no longer runs a round for a first guess that only gated the lookup, a
+    // lookup is taken without it when the policy finds it pays, and its windows go up to 2 tokens longer.  The
+    // verifier checks every draft, so the same tokens.  Off until measured on a GPU.
+    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 1 && o.dflash2.empty() && lookup_alone_wanted())
+        o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
         if (o.no_ple || o.ple_gguf.empty()) {
@@ -4859,6 +4871,11 @@ int main(int argc, char** argv) {
         const int S = o.spec;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
         if (S_mtp < S && s_mtp) mtp.set_max_drafts(S_mtp - 1);
+        // drafting off with MANTISSA_LOOKUP_ALONE=1: no MTP round, the lookup alone (o.spec widened for it above)
+        const bool lookup_alone = s_mtp && !s_df && S_mtp == 1 && o.suffix_draft > 0 && lookup_alone_wanted();
+        if (lookup_alone)
+            std::fprintf(stderr, "mantissa serve: drafting off: prompt lookup drafts alone, windows up to %d tokens "
+                                 "(MANTISSA_LOOKUP_ALONE)\n", S);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
@@ -5856,7 +5873,7 @@ int main(int argc, char** argv) {
                 if (o.suffix_draft > 0 && !first_window && !force_end) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
-                    if (k > 0 && sbuf[0] == drafts[0]) {
+                    if (k > 0 && (lookup_alone || sbuf[0] == drafts[0])) {
                         const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                         if (pk.lookup) { T = pk.t; from_sfx = true; }
                     }
@@ -5968,7 +5985,7 @@ int main(int argc, char** argv) {
                 // chosen for; the MTP the others)
                 bool df_launched = false;
                 const bool df_next = s_both ? will_draft && dswitch.next() == strata::spec::DraftSwitch::kDflash2 : s_df;
-                const bool mtp_next = s_mtp && !df_next;
+                const bool mtp_next = s_mtp && !df_next && !lookup_alone;
                 if (s_df) {
                     if (df_now && !from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
                     bool ok = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
