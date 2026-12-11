@@ -4,6 +4,9 @@ The usual causes of slow answers, a short context, crashes, a model that won't l
 and a stuttering PC, what to do about each, and how to tell us when none of it helps. Back to the
 [README](../README.md).
 
+In the app, **Settings › Help** has the same in short: what looks wrong on this PC right now, each problem's causes with
+the button that fixes it, and the report to attach.
+
 Look at the **Monitor** first: it shows the speed of each answer, where the experts live (VRAM, RAM, disk) and how
 full the GPU is. Most of what follows starts from what it shows.
 

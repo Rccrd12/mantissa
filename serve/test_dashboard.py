@@ -983,6 +983,49 @@ console.log(JSON.stringify(out));""")
         self.assertTrue((ROOT / "serve" / "web" / "fonts" / "manrope-latin-wght.woff2").is_file())
         self.assertTrue((ROOT / "serve" / "web" / "fonts" / "OFL-manrope.txt").is_file())
 
+    def test_help_says_what_looks_wrong_and_only_the_fixes_that_apply(self):
+        # Settings' Help (2026-12-11): the checks say only what the numbers show - a full RAM, the page file, a hot GPU,
+        # drafting off, the model unloaded, never tuned; nothing for a server that says nothing - and a problem's fixes
+        # are only the ones for this PC: Windows' page file on Windows, systemd-oomd on Linux, Inkling's RAM where it is set up
+        got = self.node("""
+const h = await import(web + "/help.js");
+const G = 1073741824;
+const fine = {engine: {speculation: ["MTP"], mtp: 1}, hardware: {ram_used: 10 * G, ram_total: 32 * G, gpu_temp: 60}, live: {state: "idle"}};
+const bad = {engine: {speculation: [], mtp: 1, gpu_commit_capped_gb: 3, pagefile_hint_gb: 48},
+             hardware: {ram_used: 31 * G, ram_total: 32 * G, gpu_temp: 90}, live: {state: "unloaded"}};
+const labels = (xs) => xs.map((x) => x.label);
+const c = (o) => ({os: "linux", fam: "qwen", models: ["qwen"], ram: 32, cjk: true, setup: false, ...o});
+const crash = h.PROBLEMS.find((p) => p.id === "crash"), slow = h.PROBLEMS.find((p) => p.id === "slow");
+console.log(JSON.stringify({
+  fine: labels(h.helpChecks(fine, {tuned: true, restarts: true})),
+  none: labels(h.helpChecks(null, {})),
+  down: labels(h.helpChecks(fine, {conn: "down"})),
+  bad: labels(h.helpChecks(bad, {tuned: false, restarts: true})),
+  untuned: labels(h.helpChecks(fine, {tuned: false, restarts: true})),
+  untunedNoRestart: labels(h.helpChecks(fine, {tuned: false, restarts: false})),
+  inklingNoDrafter: labels(h.helpChecks({engine: {speculation: []}, hardware: {}, live: {}}, {})),
+  win: labels(h.fixesFor(crash, c({os: "windows"}))),
+  linux: labels(h.fixesFor(crash, c({models: ["qwen", "inkling"]}))),
+  slow16: labels(h.fixesFor(slow, c({ram: 16}))).includes("16 GB of RAM"),
+  slow32: labels(h.fixesFor(slow, c({}))).includes("16 GB of RAM"),
+  inklingDraft: labels(h.fixesFor(slow, c({fam: "inkling"}))).includes("Drafting is off"),
+}));""")
+        self.assertEqual(got["fine"], [])
+        self.assertEqual(got["none"], [])
+        self.assertEqual(got["down"], ["Mantissa isn't answering"])
+        self.assertEqual(got["bad"], ["The model isn't loaded", "3 GB of the model stay off the GPU", "The RAM is almost full",
+                                      "The GPU is at 90 °C", "Drafting is off"])
+        self.assertEqual(got["untuned"], ["Not tuned for this PC yet"])
+        self.assertEqual(got["untunedNoRestart"], [])
+        self.assertEqual(got["inklingNoDrafter"], [])
+        self.assertIn("It stops while loading", got["win"])
+        self.assertNotIn("The terminal closes while loading", got["win"])
+        self.assertNotIn("Inkling 2 Mini says the RAM is short", got["win"])
+        self.assertIn("The terminal closes while loading", got["linux"])
+        self.assertIn("Inkling 2 Mini says the RAM is short", got["linux"])
+        self.assertNotIn("It stops while loading", got["linux"])
+        self.assertEqual((got["slow16"], got["slow32"], got["inklingDraft"]), (True, False, False))
+
     def test_answers_are_drawn_by_lumos_renderer(self):
         # Mantissa (2026-12-04): an answer's Markdown and TeX are Lumo's (serve/text, built into web/text.js), its math
         # in Latin Modern Math; Lumo's own tests of it pass on the build (serve/text/test)
