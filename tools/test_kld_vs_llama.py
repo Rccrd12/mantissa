@@ -109,3 +109,15 @@ class Commands(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Arms(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(K.parse_arm("tail:MANTISSA_FAST_ROUTING=tail"), ("tail", {"MANTISSA_FAST_ROUTING": "tail"}))
+        self.assertEqual(K.parse_arm("t3:MANTISSA_FAST_ROUTING=tail,w=0.03,renorm=0,MANTISSA_LAYER_STATS=1"),
+                         ("t3", {"MANTISSA_FAST_ROUTING": "tail,w=0.03,renorm=0", "MANTISSA_LAYER_STATS": "1"}))
+        name, env = K.parse_arm("cross:MANTISSA_ADAPT_CROSS=1,MANTISSA_LAYER_STATS=1")
+        self.assertEqual((name, env), ("cross", {"MANTISSA_ADAPT_CROSS": "1", "MANTISSA_LAYER_STATS": "1"}))
+        for bad in ("tail", "mantissa:X=1", "ref:X=1", "a b:X=1", "x:Y", "x:=1", "x:w=1"):
+            with self.assertRaises(ValueError, msg=bad):
+                K.parse_arm(bad)

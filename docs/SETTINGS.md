@@ -320,6 +320,21 @@ the window's sums together, and both steps are built once a window size so a chu
 laptop (IQ3_XXS, JSON) down + up went from 5.4 to 4.5 ms a round, the same bits. `MANTISSA_HC_UP_REG=0` brings back
 the up step of shared-memory reads, `MANTISSA_HC_STATIC_T=0` the window size read at run time.
 
+**Reading a prompt: three parts from Strata** ([Strata](https://github.com/Niko1221/Strata), MIT), each against the path
+it replaced on the card by `pf_hc_gdn_parity`:
+
+* The hyper-connection read's up projection and its mix are one kernel, so the 4 x n_embd floats per token the
+  projection wrote and the mix read back are never stored. `MANTISSA_HC_UPMIX=0` keeps the cuBLAS projection and the
+  mix; `MANTISSA_HC_UPMIX_MIN_T` (33) is the shortest chunk that takes it.
+* The GDN recurrence takes the value heads of a key head in one thread, its inputs copied in blocks of 8 tokens while
+  the block before computes, and its norm a warp per head: the same bits. `MANTISSA_GDN_KEYHEAD=0` keeps the
+  pipelined kernel, `MANTISSA_GDN_PIPELINE=0` the columns kernel of before, `MANTISSA_GDN_NORM_WARP=0` the block norm.
+* The first chunk's PLE rows are read from the SSD while layer 0 runs, not before it: the same rows.
+  `MANTISSA_PLE_BESIDE=0` reads them first, as before.
+
+`MANTISSA_PREFILL_TIMING=1` prints the GPU time of each phase per prompt, with Strata's names (`STRATA_PREFILL_TIMING`),
+the hyper-connection read in its parts and its write on a line of their own.
+
 ## The MoE engine
 
 `mantissa-gemma4` runs the mixture-of-experts models its ModelSpec composes. Its flags and switches for reading a

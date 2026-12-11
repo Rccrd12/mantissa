@@ -1,0 +1,270 @@
+"""mantissa.py --add-model: a model by its address (tools/model_add.py's verdict) routed to its family's own setup -
+Qwen4-35B-A3B, Gemma 4, Inkling 2 Mini as --qwen-repo / --gemma4-quant / --inkling-quant would set them up - or, for
+another mixture-of-experts model the MoE engine composes, set_up_moe: its files downloaded or used where they are, its
+tokenizer written from them, a config of its own that the server and the Models page read as family "moe".  No network
+and no GPU: tools/model_add.py's look and tools/hf_quant.py are faked, a GGUF on this PC is a header written here.
+
+    python -m unittest tools.test_setup_add_model
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
+import mantissa  # noqa: E402
+import mantissa_quants as Q  # noqa: E402
+import model_add as MA  # noqa: E402
+from serve import models as M  # noqa: E402
+from test_gguf_inspect import header  # noqa: E402
+from test_model_add import qwen3moe  # noqa: E402
+
+REPO = "someone/Qwen3-30B-A3B-Instruct-2507-GGUF"
+GPU = {"index": 0, "name": "RTX 4060", "vram_gb": 8.0, "arch": "89"}
+
+
+def verdict(family, repo=REPO, quant="Q4_K_M", path=None, ok=True, untested=False, arch="qwen3moe"):
+    return {"kind": "file", "ok": ok, "family": family, "untested": untested, "engine": MA.ENGINE_SHOWN.get(family),
+            "name": MA.FAMILY_SHOWN.get(family) or "Qwen3-30B-A3B-Instruct-2507",
+            "file_name": "Qwen3-30B-A3B-Instruct-2507", "architecture": arch, "repo": None if path else repo,
+            "quant": None if path else quant, "path": path, "source": path or f"{repo}:{quant}", "size_gb": 17.3,
+            "files": 1, "context_trained": 262144, "gated": False, "need_token": False,
+            "problems": [] if ok else ["no Mantissa engine runs the architecture llama"],
+            "warnings": [MA.NOT_MEASURED] if ok else []}
+
+
+def quiet():
+    return patch.multiple(mantissa, say=lambda *a, **k: None, ok=lambda *a, **k: None, warn=lambda *a, **k: None)
+
+
+def parser():
+    ap = argparse.ArgumentParser()
+    for f in ("--add-model", "--gemma4-repo", "--gemma4-gguf", "--gemma4-quant", "--inkling-repo", "--inkling-gguf",
+              "--inkling-quant", "--qwen-quant", "--qwen-repo", "--qwen-gguf", "--model", "--model-dir"):
+        ap.add_argument(f)
+    ap.error = lambda msg: (_ for _ in ()).throw(ValueError(msg))
+    return ap
+
+
+class Route(unittest.TestCase):
+    def setUp(self):
+        mantissa.MOE_SOURCE.clear()
+        self.addCleanup(mantissa.MOE_SOURCE.clear)
+
+    def parse(self, v, *argv):
+        ap = parser()
+        a = ap.parse_args(list(argv) or ["--add-model", "x/y:Q"])
+        a.family, a.setup = None, False
+        with patch.object(MA, "look", return_value=v), quiet():
+            mantissa.add_model_args(a, ap)
+        return a
+
+    def test_each_family_its_own_setup(self):
+        a = self.parse(verdict("qwen", repo="someone/Qwen4-35B-A3B-Heretic-GGUF", quant="IQ4_XS"))
+        self.assertEqual((a.family, a.setup, a.qwen_repo, a.qwen_quant),
+                         ("qwen", True, "someone/Qwen4-35B-A3B-Heretic-GGUF", "IQ4_XS"))
+        a = self.parse(verdict("qwen", path="/m/q.gguf"))
+        self.assertEqual((a.family, a.qwen_gguf), ("qwen", "/m/q.gguf"))
+        a = self.parse(verdict("gemma4", repo=mantissa.GEMMA4_REPO, quant="UD-Q6_K"))
+        self.assertEqual((a.family, a.gemma4_quant), ("gemma4", "UD-Q6_K"))          # (unsloth's: the usual way)
+        a = self.parse(verdict("gemma4", repo="someone/gemma-4-26B-A4B-it-abliterated-GGUF", quant="Q4_K_M"))
+        self.assertEqual(a.gemma4_quant, "someone/gemma-4-26B-A4B-it-abliterated-GGUF:Q4_K_M")
+        a = self.parse(verdict("ik2", path="/m/ink.gguf"))
+        self.assertEqual((a.family, a.inkling_quant), ("ik2", "/m/ink.gguf"))
+        a = self.parse(verdict("moe"))
+        self.assertEqual((a.family, mantissa.MOE_SOURCE["source"]), ("moe", f"{REPO}:Q4_K_M"))
+
+    def test_nothing_else_may_name_the_model(self):
+        with self.assertRaises(ValueError) as e:
+            self.parse(verdict("moe"), "--add-model", "x/y:Q", "--qwen-quant", "qwen4-35b")
+        self.assertIn("--qwen-quant", str(e.exception))
+
+    def test_what_will_not_run_stops_the_setup_saying_why(self):
+        with patch.object(MA, "look", return_value=verdict(None, ok=False)), quiet(), \
+                patch.object(mantissa, "fail", side_effect=SystemExit) as fail:
+            with self.assertRaises(SystemExit):
+                mantissa.add_model_look("x/y:Q")
+        self.assertIn("no Mantissa engine runs the architecture llama", fail.call_args[0][0])
+
+    def test_a_repository_without_a_quant_names_its_files_when_nothing_can_be_asked(self):
+        repo = {"kind": "repo", "repo": REPO, "gated": False, "need_token": False,
+                "quants": [{"quant": "Q4_K_M", "size_gb": 18.6, "files": 1}, {"quant": "Q8_0", "size_gb": 32.5, "files": 1}]}
+        with patch.object(MA, "look", return_value=repo), quiet(), patch.object(sys, "stdin", None), \
+                patch.object(mantissa, "fail", side_effect=SystemExit) as fail:
+            with self.assertRaises(SystemExit):
+                mantissa.add_model_look(REPO)
+        self.assertIn("Q4_K_M, Q8_0", fail.call_args[0][0])
+        self.assertIn(f"{REPO}:QUANT", fail.call_args[0][1])
+
+
+class OnTheWindowCard(unittest.TestCase):
+    """The setup window's choices card: another model typed there (tools/setup_web.py reads its header) comes back as
+    model "add" with its verdict, routed as --add-model would route it; the card offers it only to the engines here."""
+
+    def card(self, answer, gpu=None, gemma4=True):
+        seen = {}
+
+        class UI:
+            in_window = True
+
+            def choices(self, spec):
+                seen["spec"] = spec
+                return answer
+
+            def plan(self, steps):
+                pass
+
+        mantissa.MOE_SOURCE.clear()
+        self.addCleanup(mantissa.MOE_SOURCE.clear)
+        a = types.SimpleNamespace(model=None, qwen_quant=None, family=None, yes=False, context=None, models_dir=None,
+                                  model_dir=None, no_search=True, download_model=False, drafting=None, setup=False)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mantissa.S, "UI", UI()), quiet(), \
+                patch.object(mantissa, "window_others", return_value={}), \
+                patch.object(mantissa, "IK2_EXE", Path(tmp) / "none.exe"), \
+                patch.object(mantissa, "GEMMA4_EXE", Path(__file__) if gemma4 else Path(tmp) / "none.exe"), \
+                patch.object(mantissa, "mem_gb", return_value=(32.0, 20.0)), \
+                patch.object(MA, "look", side_effect=AssertionError("read again")):
+            got = mantissa.window_choices(a, {}, {"gpus": [gpu or dict(GPU, arch="120")]}, lambda fam: {})
+        return got, a, seen["spec"]
+
+    def test_a_moe_model_chosen_on_the_card(self):
+        v = verdict("moe")
+        got, a, spec = self.card({"model": "add", "quant": v["source"], "context": 16384, "folder": "D:/models",
+                                  "measure": False, "tune": False, "verdict": v})
+        self.assertEqual((got, a.family, a.context, a.models_dir, a.download_model), ("moe", "moe", 16384, "D:/models",
+                                                                                     True))
+        self.assertEqual(mantissa.MOE_SOURCE["source"], v["source"])
+        self.assertEqual([c["value"] for c in spec["add_contexts"]], mantissa.MOE_CONTEXTS)
+        self.assertEqual((spec["add_context"], spec["add_families"]), (32768, ["qwen", "gemma4", "moe"]))
+
+    def test_the_card_offers_only_the_engines_here(self):
+        _, _, spec = self.card({"model": "qwen", "quant": "qwen4-35b", "context": 65536, "folder": "D:/m",
+                                "measure": True}, gemma4=False)
+        self.assertEqual(spec["add_families"], ["qwen"])
+
+    def test_a_qwen4_finetune_goes_through_qwen4s_own_setup(self):
+        v = verdict("qwen", repo="someone/Qwen4-35B-A3B-Heretic-GGUF", quant="IQ4_XS")
+        got, a, _ = self.card({"model": "add", "quant": v["source"], "context": 65536, "folder": "D:/m",
+                               "measure": False, "tune": True, "verdict": v})
+        self.assertEqual((got, a.qwen_repo, a.qwen_quant, a.tune_pc), ("qwen", "someone/Qwen4-35B-A3B-Heretic-GGUF",
+                                                                       "IQ4_XS", True))
+
+
+class SetUpMoE(unittest.TestCase):
+    """The whole setup of a Qwen3 MoE model: where it goes, the tokenizer beside it, what the config says."""
+
+    def setUp(self):
+        mantissa.MOE_SOURCE.clear()
+        self.addCleanup(mantissa.MOE_SOURCE.clear)
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        (self.d / "build").mkdir()
+        self.exe = self.d / "build" / "mantissa-gemma4"
+        self.exe.write_bytes(b"x")
+        meta, t = qwen3moe()
+        meta["general.sampling.temp"] = 0.6
+        self.body = header(meta, t)
+
+    def run_setup(self, v, **kw):
+        got = {"offers": [], "tok": []}
+        body = self.body
+
+        def offer(a, what, folder, files, m):
+            got["offers"].append((folder, [f.name for f in files], m["repo"], m["revision"]))
+            for f in files:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(body)
+            return True
+
+        def extract(gguf, out, template=None):
+            got["tok"].append((gguf, out))
+            (Path(out) / "tokenizer").mkdir(parents=True, exist_ok=True)
+            (Path(out) / "tokenizer" / "vocab.json").write_text("{}")
+
+        st = types.ModuleType("strata_tokenizer")
+        st.extract = extract
+        hf = types.ModuleType("hf_quant")
+        hf.manifest = lambda repo, quant, revision="main", opener=None, look=True: {
+            "repo": repo, "revision": "beef", "folder": "",
+            "files": {f"Qwen3-30B-A3B-Instruct-2507-{quant}.gguf": [len(body), "cd" * 32]}}
+        a = types.SimpleNamespace(**{**dict(yes=True, context=None, models_dir=str(self.d / "models"), port=None,
+                                            host=None, api_key=None, env=[], family="moe", setup=True), **kw})
+        mantissa.MOE_SOURCE.update(v)
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "BUILD", self.d / "build"), \
+                patch.object(mantissa, "GEMMA4_EXE", self.exe), \
+                patch.object(mantissa, "check_pc", return_value={"gpus": [GPU]}), \
+                patch.object(mantissa, "offer_download", offer), \
+                patch.object(mantissa, "file_incomplete", lambda m, s: None if s.is_file() else "missing"), \
+                patch.object(mantissa, "write_run_script", lambda p, port: self.d / "run.sh"), \
+                patch.object(mantissa, "engine_step"), patch.object(mantissa, "configs", return_value=[]), \
+                patch.dict(sys.modules, {"strata_tokenizer": st, "hf_quant": hf}), \
+                patch.object(mantissa, "step"), quiet():
+            cfg = mantissa.set_up(a, {})
+        return Path(cfg), json.loads(Path(cfg).read_text()), got
+
+    def test_from_a_repository(self):
+        path, cfg, got = self.run_setup(verdict("moe"))
+        sub = self.d / "models" / "someone--Qwen3-30B-A3B-Instruct-2507-GGUF"
+        gguf = sub / "Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf"
+        self.assertEqual(got["offers"], [(sub, [gguf.name], REPO, "beef")])
+        self.assertEqual(path.name, "mantissa-qwen3-30b-a3b-instruct-2507-q4_k_m.json")
+        self.assertEqual(cfg["exe"], str(self.exe))
+        self.assertEqual(cfg["args"], ["--model", str(gguf), "--max-context", "32768"])
+        self.assertEqual(cfg["tokenizer"], str(sub / "tokenizer"))
+        self.assertEqual(cfg["model_name"], "qwen3-30b-a3b-instruct-2507")              # (its quants: one model)
+        self.assertEqual(cfg["sampling"], {"temperature": 0.6})                    # (the file's own)
+        inst = cfg["installer"]
+        self.assertEqual((inst["family"], inst["quant"], inst["architecture"], inst["untested"]),
+                         ("moe", f"{REPO}:Q4_K_M", "qwen3moe", False))
+        # what the rest of Mantissa reads of it
+        self.assertEqual(Q.family_of(cfg), "moe")
+        self.assertEqual(Q.config_label(cfg), "Qwen3-30B-A3B-Instruct-2507 · someone Q4_K_M")
+        self.assertEqual(Q.model_defaults(cfg), ({"temperature": 0.6}, "auto"))
+        d = M.describe(path, None)
+        self.assertEqual((d["family"], d["quant"], d["ok"], d["shown"]),
+                         ("moe", "someone Q4_K_M", True, "Qwen3-30B-A3B-Instruct-2507"))
+        self.assertIn("cache_gb", d["settings"])                                   # (Gemma 4's engine's settings)
+        new = M.apply(M.read(path), {"cache_gb": 4, "prefill_chunk": 256})
+        self.assertEqual(new["args"][-4:], ["--cache-gb", "4", "--chunk", "256"])
+        # a setup again: nothing downloaded again, the engine settings kept
+        path.write_text(json.dumps(new))
+        mantissa.MOE_SOURCE.clear()
+        _, cfg2, got2 = self.run_setup(verdict("moe"))
+        self.assertEqual(got2["offers"], [])
+        self.assertEqual(cfg2["args"][-4:], ["--cache-gb", "4", "--chunk", "256"])
+
+    def test_an_untested_architecture_runs_with_arch_untested(self):
+        _, cfg, _ = self.run_setup(verdict("moe", untested=True, arch="deepseek4"))
+        self.assertIn("--arch-untested", cfg["args"])
+        self.assertTrue(cfg["installer"]["untested"])
+
+    def test_a_gguf_on_this_pc_is_used_where_it_is(self):
+        f = self.d / "mine" / "Qwen3-Coder-30B-A3B-Q4_K_M.gguf"
+        f.parent.mkdir()
+        f.write_bytes(self.body)
+        v = verdict("moe", path=str(f))
+        v["file_name"] = "Qwen3-Coder-30B-A3B-Q4_K_M"
+        with patch.object(mantissa.MI, "whole_gguf", return_value=None):         # (a header only: whole here)
+            _, cfg, got = self.run_setup(v)
+        self.assertEqual((got["offers"], cfg["args"][:2]), ([], ["--model", str(f)]))
+        tok = self.d / "models" / "local--qwen3-coder-30b-a3b-q4_k_m"
+        self.assertEqual(cfg["tokenizer"], str(tok / "tokenizer"))
+        self.assertEqual(Q.config_label(cfg), "Qwen3-Coder-30B-A3B-Q4_K_M · local file")
+
+    def test_contexts_stop_at_what_it_was_trained_for(self):
+        v = verdict("moe")
+        v["context_trained"] = 16384
+        _, cfg, _ = self.run_setup(v)
+        self.assertEqual(cfg["args"][2:4], ["--max-context", "16384"])
+
+
+if __name__ == "__main__":
+    unittest.main()

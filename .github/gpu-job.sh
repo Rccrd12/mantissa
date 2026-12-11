@@ -761,6 +761,15 @@ PYEOF
   for nc in "${NL:-48}" $(( ${NL:-48} * 4 / 5 )); do
     "$LB/llama-bench" -m "$QD/$QF" -ngl 99 -ncmoe $nc -t "$(nproc)" -p 512 -n 128 2>/dev/null | grep -E 'pp512|tg128' >> "$S" || say "llama-bench ncmoe $nc failed"
   done
+  # the server's tokenizer (tools/strata_tokenizer.py, the file's own pre-tokenizer) against llama.cpp's
+  if [ -x "$G/llama_tokenize" ]; then
+    "$PY" -m pip -q install regex > /dev/null 2>&1
+    "$PY" tools/gemma4/tok_check.py corpus "$QD/tok-corpus.bin" "$QD/prompt.txt" > /dev/null
+    "$G/llama_tokenize" "$QD/$QF" "$QD/tok-corpus.bin" "$QD/tok-llama.txt" > "$OUT/moe-tok-llama.log" 2>&1 || say "- llama_tokenize FAILED"
+    "$PY" tools/gemma4/tok_check.py check "$QD/$QF" "$QD/tok-corpus.bin" "$QD/tok-llama.txt" > "$OUT/moe-tok-check.txt" 2>&1
+    say "- tokenizer against llama.cpp's: exit $?"
+    tail -12 "$OUT/moe-tok-check.txt" | cut -c1-220 | sed 's/^/    /' >> "$S"
+  fi
   [ "$(df --output=avail -BG "$QD" | tail -1 | tr -dc 0-9)" -lt 25 ] && { rm -f "$QD/$QF" "$QD/$QF.ok"; say "- deleted $QF (disk)"; }
   say '```'
   done
@@ -934,7 +943,7 @@ if want ref3 && [ -n "$ENG" ] && [ -s "$OUT/real/dump/logits.f32" ]; then
 fi
 
 # e2e (only when named): a user's setup of each LIST entry, family:QUANT (qwen:UD-IQ1_S gemma4:UD-Q6_K
-# inkling:UD-IQ4_XS), any of unsloth's files read from Hugging Face ("Another file ..." / --<family>-quant), in a checkout
+# inkling:UD-IQ4_XS; add:ORG/NAME:QUANT for --add-model), any of unsloth's files read from Hugging Face ("Another file ..." / --<family>-quant), in a checkout
 # of the setup's branch (claude/project-thread-qh2o2e) with this branch merged in; then --bench and a chat through the
 # real server (tools/e2e_chat.py).  One at a time; each quant's new model folders deleted after (the disk holds one).
 if [[ ",$PARTS," == *",e2e,"* ]]; then
@@ -961,7 +970,8 @@ if [[ ",$PARTS," == *",e2e,"* ]]; then
       qwen) flag=(--qwen-quant "$q") ;;
       gemma4|gemma) flag=(--gemma4-quant "$q") ;;
       inkling|ik2) flag=(--inkling-quant "$q") ;;
-      *) say "$e: family qwen, gemma4 or inkling"; continue ;;
+      add) flag=(--add-model "$q") ;;          # (add:ORG/NAME:QUANT - another model, as the app adds it)
+      *) say "$e: family qwen, gemma4, inkling or add"; continue ;;
     esac
     say ""
     say "=== $e   ($(df -h "$HOME" | tail -1 | awk '{print $4}') free)"
