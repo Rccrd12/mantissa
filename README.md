@@ -41,24 +41,33 @@ Mantissa as the app runs it, every start warm, on 2026-12-10: commit `21de05a`, 
 
 <p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-other-engines"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, every engine on the same file: after a 6,700-token prompt Mantissa 2.0.2 dev decodes at 83.7 tok/s, Strata 0.2.29 at 76.7 with DFlash 2 and 64.0 with its MTP drafter, Unsloth Studio at 30.3 and llama.cpp b13029 at 27.8; they read that prompt at 2,064, 2,320 (Strata's engine 0.1.77), 536 and 1,303 tok/s"></a></p>
 
+Each drafter on its own, on the same laptop and file on 2026-12-11: basalt-bench's JSON and prose prompts and 384 greedy tokens of code, warm starts as the app runs them, medians of 4 cycles, in tok/s:
+
+| GSQ-RCO IQ3_XXS | JSON | Code | Prose |
+|---|---:|---:|---:|
+| **DFlash 2** | **177.5** | **119.4** | 73.4 |
+| MTP drafter | 112.1 | 99.3 | **81.5** |
+
+DFlash 2 is ahead on JSON and code, by 58% and 20%, and 10% behind on prose.
+
 Inkling 2 Mini UD-Q4_K_XL on the same laptop at 128K: 34–40 tok/s, about twice llama.cpp's best.
 
 ### On 12, 16 and 24 GB cards
 
-Qwen4-35B-A3B **UD-IQ4_XS**, the same file for both engines, on a cloud A100 held to 12, 16 and 24 GB of VRAM, a 64K context, 256 greedy tokens, medians of 3, in tok/s. Mantissa 2.0.2 drafts with DFlash 2, Strata 0.2.29 (engine 0.1.77) with its own drafter:
+With drafting on, Mantissa writes code faster than Strata on all three cards and reads prompts faster on all three; on chat the two trade places, within 3% on most prompts.
 
-| UD-IQ4_XS, drafting on | Chat, after 65 / 2.2K / 5.5K tokens | Code |
-|---|---:|---:|
-| **24 GB** Mantissa | **150** / 187 / 168 | **214** |
-| 24 GB Strata | 128 / **189** / **172** | 193 |
-| **16 GB** Mantissa | **127** / 158 / 145 | **159** |
-| 16 GB Strata | 125 / **159** / **148** | 141 |
-| **12 GB** Mantissa | 96 / **118** / **116** | **111** |
-| 12 GB Strata | **99** / 114 / 107 | 106 |
+Qwen4-35B-A3B **UD-IQ4_XS**, the same file for both engines, on a cloud A100 held to 12, 16 and 24 GB of VRAM, 2026-12-11, a 64K context, 256 greedy tokens, medians of 3, in tok/s. Mantissa 2.0.2 dev drafts with DFlash 2, Strata 0.2.29 (engine 0.1.77) with its own drafter:
 
-With drafting off, one token at a time, Mantissa leads at 12 GB, 86 / 89 / 88 and 83 on code against Strata's 78 / 86 / 84 and 81, and trails at 16 GB, 96 against 103–110, and at 24 GB, 110–114 against 148–155.
+| UD-IQ4_XS | Chat, after 65 / 2.2K / 5.5K tokens | Code | Reading 2.2K / 5.5K / 11K tokens |
+|---|---:|---:|---:|
+| **24 GB** Mantissa | **150** / 187 / 168 | **214** | **2,723** / **3,932** / **4,378** |
+| 24 GB Strata | 128 / **189** / **172** | 193 | 2,191 / 3,522 / 4,304 |
+| **16 GB** Mantissa | **127** / 158 / 145 | **159** | **2,096** / **3,949** / **4,415** |
+| 16 GB Strata | 125 / **159** / **148** | 141 | 1,963 / 2,416 / 3,226 |
+| **12 GB** Mantissa | 96 / **118** / **116** | **111** | **1,542** / **3,325** / **3,489** |
+| 12 GB Strata | **99** / 114 / 107 | 106 | 1,504 / 1,887 / 2,492 |
 
-Reading prompts of 2.2K / 5.5K / 11K tokens, in tok/s, Mantissa against Strata: 2,723 / 3,932 / 4,378 against 2,191 / 3,522 / 4,304 on 24 GB, 2,096 / 3,949 / 4,415 against 1,963 / 2,416 / 3,226 on 16 GB, 1,542 / 3,325 / 3,489 against 1,504 / 1,887 / 2,492 on 12 GB.
+With drafting off, one token at a time, Mantissa leads at 12 GB, 86 / 89 / 88 and 83 on code against Strata's 78 / 86 / 84 and 81, and trails at 16 GB, 96 against 103–110, and at 24 GB, 110–114 against 148–155. The A100's CPU and RAM are faster than a desktop's, so on a real 12–24 GB card the numbers may move a little.
 
 **[Full benchmarks →](docs/models/qwen4-35b-a3b.md#benchmarks)** Every engine, 16 GB of RAM, 1M tokens of context, cards from 6 to 96 GB simulated on one cloud GPU, and [Inkling 2 Mini's](docs/models/inkling-2-mini.md#benchmarks).
 
@@ -100,11 +109,15 @@ The first run checks the PC, builds the engines, asks before every download and 
 
 ### Qwen4-35B-A3B
 
-[Qwen's](https://huggingface.co/Qwen/Qwen4-35B-A3B) 35B mixture of experts, 3B active, with pictures. The setup's choice on 8 GB is ISTA-DASLab's GSQ-RCO IQ3_XXS: 93 tok/s writing code and 69–84 on chat on the laptop, with Drafting Auto. Up to 1M tokens of context, 16 GB of RAM at the least. **[The full guide →](docs/models/qwen4-35b-a3b.md)**
+[Qwen's](https://huggingface.co/Qwen/Qwen4-35B-A3B) 35B mixture of experts, 3B active, with pictures. The setup's choice on 8 GB is ISTA-DASLab's GSQ-RCO IQ3_XXS: 93 tok/s writing code and 69–84 on chat on the laptop, with Drafting Auto. Up to 1M tokens of context, 16 GB of RAM at the least. It runs on RTX 20 cards too: on a Turing T4 it builds, loads, answers and passes its kernel checks. **[The full guide →](docs/models/qwen4-35b-a3b.md)**
 
 ### Inkling 2 Mini
 
 [Thinking Machines'](https://huggingface.co/thinkingmachines/Inkling-2-Mini) 26B looped mixture of experts, 128K of context on an 8 GB card. UD-Q4_K_XL at 34–40 tok/s on the laptop, about twice llama.cpp's best, and about 20 tok/s with 4 GB of VRAM free. Needs an RTX 30 or newer. **[The full guide →](docs/models/inkling-2-mini.md)**
+
+### Other mixture-of-experts models
+
+Another MoE GGUF whose pieces the MoE engine knows, such as Qwen3-30B-A3B, GLM-4.7-Flash or Flint 1.1, comes in from the Models page by its Hugging Face address or from your disk, and its header is checked before the download. They run text only. The engine's own attention for Flint and the CPU's help with prompts doubled Flint 1.1's prompt reading on the 8 GB laptop, 91 tok/s on a 163-token prompt instead of 47, and made Qwen3-30B-A3B's and GLM-4.7-Flash's up to 1.35× faster. **[Another model →](docs/MODELS.md#another-model)**
 
 ## How it works
 
