@@ -55,7 +55,8 @@ from dflash2_bench import BASALT, BASALT_DIR, PROMPTS  # noqa: E402
 
 ARMS = {"auto": "auto", "df": "dflash2", "mtp3p": "mtp", "off": "none",   # results.json's names -> the app's settings
         "rate": "auto", "shadow": "auto", "dft8": "auto", "sht8": "auto", "autod0": "auto", "dfin": "auto", "mtpin": "auto",
-        "accept": "auto", "acceptp0": "auto", "dfec": "dflash2", "mtpec": "mtp", "dqchk": "auto", "acceptdq": "auto", "acceptpm": "auto"}
+        "accept": "auto", "acceptp0": "auto", "dfec": "dflash2", "mtpec": "mtp", "dqchk": "auto", "acceptdq": "auto", "acceptpm": "auto",
+        "accepthot64": "auto", "accepthot32": "auto", "accepthot128": "auto"}
 # the engine's environment of an arm: `rate` is Drafting Auto choosing by measured rates (MANTISSA_DRAFT_RULE=rate);
 # `shadow` drafts with DFlash 2 always and measures the MTP's shadow all the same (a calibration: against `df` the
 # shadow's cost, against `mtp3p` its estimate of the MTP's rate, from the "draft rule shadow" line of each answer)
@@ -81,7 +82,12 @@ ARM_ENV = {"rate": {"MANTISSA_DRAFT_RULE": "rate"}, "shadow": {"MANTISSA_DRAFT_R
            "dqchk": {"MANTISSA_DRAFT_RULE": "accept", "MANTISSA_MTP_DEFER": "1024", "MANTISSA_MTP_DEFER_CHECK": "1"},
            "acceptdq": {"MANTISSA_DRAFT_RULE": "accept", "MANTISSA_MTP_DEFER": "1024"},
            # the PCIe share on DFlash 2's windows only (MANTISSA_PCIE_MTP0): the MTP's take none
-           "acceptpm": {"MANTISSA_DRAFT_RULE": "accept", "MANTISSA_PCIE_MTP0": "1"}}
+           "acceptpm": {"MANTISSA_DRAFT_RULE": "accept", "MANTISSA_PCIE_MTP0": "1"},
+           # the MTP's routed experts out of VRAM but the H hottest (MANTISSA_MTP_HOT): the rest read over PCIe, the
+           # VRAM freed going to the expert cache
+           "accepthot64": {"MANTISSA_DRAFT_RULE": "accept", "MANTISSA_MTP_HOT": "64"},
+           "accepthot32": {"MANTISSA_DRAFT_RULE": "accept", "MANTISSA_MTP_HOT": "32"},
+           "accepthot128": {"MANTISSA_DRAFT_RULE": "accept", "MANTISSA_MTP_HOT": "128"}}
 CHAT = ("code", "chat", "math")
 # text that changes kind inside one answer, as an agent's does: prose, then code, then JSON (greedy, 768 tokens) - where
 # Drafting Auto's switching within an answer can beat either drafter alone
@@ -227,7 +233,7 @@ def trace_lines(log: Path, offset: int, timeout=15.0) -> tuple[list, int]:
     """The engine's trace lines of the answer that ended after `offset`, and the log's new end: the round lines up to
     "ST end", and the answer's draft-switch and decode-timing lines (they follow it)."""
     keep = ("ST ", "SH ", "mantissa decode timing", "mantissa serve: draft switch", "mantissa serve: draft rule",
-            "mantissa serve: mtp ")
+            "mantissa serve: mtp ", "mantissa mtp hot:")
     deadline = time.time() + timeout
     while True:
         with open(log, "rb") as f:
@@ -390,9 +396,18 @@ def main():
     for cyc in range(a.cycles):
         order = arms if cyc % 2 == 0 else arms[::-1]
         for arm in order:
+            elog = engine_log(json.loads(paths[arm].read_text(encoding="utf-8")), paths[arm])
+            eoff = elog.stat().st_size if elog and elog.exists() else 0
             s = Server(a, paths[arm], out / f"{arm}-{cyc}.log", ARM_ENV.get(arm))
             try:
                 warm = a.mock or s.warm()
+                if elog and elog.exists():   # (the start's slots and the MTP's VRAM, from the engine's own lines)
+                    with open(elog, "rb") as f:
+                        f.seek(eoff)
+                        new = f.read().decode("utf-8", "replace").splitlines()
+                    meta.setdefault("startup", {})[f"{arm}-{cyc}"] = [
+                        x for x in new if "expert cache" in x and "slots" in x or "draft layer loaded" in x
+                        or "mantissa mtp hot: " in x and "in VRAM (" in x]
                 if not warm:
                     meta["cold_starts"].append(f"{arm} cycle {cyc}")
                     print(f"cycle {cyc} {arm}: NOT a warm start (see {s.log.name}): left out", flush=True)
@@ -486,7 +501,75 @@ def main():
         paging_table(out / "paging.csv", {**res, **settles})
     if a.cores:
         cores_table(out / "cores.csv", {**res, **settles}, meta.get("core_classes") or {})
+    if meta.get("startup"):
+        startup_table(meta["startup"], arms)
+    if a.trace and any(x.startswith("accepthot") for x in arms):
+        mtp_hot_table(out / "trace", arms)
     verdict(res, names, out / "trace" if a.trace else None)
+    for hot in (x for x in arms if x.startswith("accepthot")):
+        print(f"\n----- {hot} in place of accept -----")
+        paired_verdict(res, names, hot)
+        hot_keep(res, names, hot)
+
+
+def startup_table(startup: dict, arms: list) -> None:
+    """Each arm's expert cache and the MTP's VRAM at its starts (the engine's lines), one line per distinct value."""
+    import re
+    print("\nstartup: expert cache slots and the MTP's VRAM, per arm (distinct values over its starts)")
+    for arm in arms:
+        slots, mtp = set(), set()
+        for key, lines in startup.items():
+            if key.rsplit("-", 1)[0] != arm:
+                continue
+            for x in lines:
+                if m := re.search(r"expert cache (\d+) slots, ([\d.]+) GiB", x):
+                    slots.add(f"{m.group(1)} slots ({m.group(2)} GiB)")
+                if m := re.search(r"draft layer loaded, (\d+) MiB of VRAM \(experts (\d+)", x):
+                    mtp.add(f"MTP {m.group(1)} MiB (experts {m.group(2)})")
+        print(f"  {arm:12} {', '.join(sorted(slots)) or '-'}   {', '.join(sorted(mtp)) or ''}")
+
+
+def mtp_hot_table(trace: Path, arms: list) -> None:
+    """MANTISSA_MTP_HOT's own lines over the kept answers: the expert reads, the share served from VRAM, and the coverage
+    curve - the share of the reads the top 16/32/64/128 experts would serve - weighted by reads (the line at an answer's
+    start counts the answer before it)."""
+    import re
+    pat = re.compile(r"mantissa mtp hot: H=(\d+) ranking \d+: (\d+) expert reads since the last, ([\d.]+)% from VRAM; "
+                     r"their top 16/32/64/128 experts cover ([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+)%; (\d+) moved in, ([\d.]+) ms")
+    print("\nMTP hot experts (MANTISSA_MTP_HOT): reads, % from VRAM, coverage by the top 16/32/64/128, moved in, ms a ranking")
+    for arm in (x for x in arms if x.startswith("accepthot")):
+        rows = [m for f in sorted(trace.glob(f"{arm}-*.txt")) for x in f.read_text(encoding="utf-8").splitlines()
+                if (m := pat.search(x))]
+        n = sum(int(m.group(2)) for m in rows)
+        if not n:
+            print(f"  {arm:12} no rankings logged")
+            continue
+        w = lambda g: sum(float(m.group(g)) * int(m.group(2)) for m in rows) / n   # noqa: E731
+        print(f"  {arm:12} {n} reads over {len(rows)} rankings, {w(3):5.1f}% from VRAM; top 16/32/64/128 cover "
+              f"{w(4):.1f}/{w(5):.1f}/{w(6):.1f}/{w(7):.1f}%; {sum(int(m.group(8)) for m in rows)} moved in, "
+              f"{statistics.median(float(m.group(9)) for m in rows):.2f} ms median")
+
+
+def hot_keep(res: dict, names: list, hot: str) -> None:
+    """The rule fixed before the run (2026-12-11 21:05 UTC): the hot arm is kept only if its paired ratio against accept,
+    per cycle, has a 90% interval above 1.00 on code and one whose low end is not below 0.97 on bprose."""
+    tps = {key: {r["cycle"]: r["tps"] for r in rs if r.get("tps")} for key, rs in res.items()}
+    out = {}
+    print(f"paired, per cycle: {hot} / accept of the same cycle (keep: code's interval above 1.00, bprose's low end >= 0.97)")
+    for n in names:
+        h, b = tps.get(f"{hot}|{n}", {}), tps.get(f"accept|{n}", {})
+        r = [h[c] / b[c] for c in sorted(set(h) & set(b))]
+        if not r:
+            continue
+        med, lo, hi = ci90(r)
+        out[n] = (lo, hi)
+        print(f"  {n:9} {med:6.3f} [{lo:6.3f} - {hi:6.3f}]  " + " ".join(f"{x:.3f}" for x in r))
+    if "code" not in out or "bprose" not in out:
+        print(f"KEEP {hot}: needs code and bprose")
+        return
+    code_ok, prose_ok = out["code"][0] > 1.0, out["bprose"][0] >= 0.97
+    print(f"KEEP {hot}:", "YES" if code_ok and prose_ok else "NO",
+          "" if code_ok else "(code's interval not above 1.00)", "" if prose_ok else "(bprose's low end under 0.97)")
 
 
 def pdh_name(index: int) -> str | None:
