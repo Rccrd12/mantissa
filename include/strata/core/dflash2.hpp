@@ -74,6 +74,16 @@ public:
 
     /// Context: tap rows [row0, row0 + n) are positions pos .. pos + n - 1, holding `toks` (host, may be null).
     bool commit(int row0, int n, int64_t pos, const int32_t* toks, cudaStream_t s, std::string& err);
+    /// --draft-switch, the MTP drafting the next round: tap rows [0, n) - positions pos .. pos + n - 1, holding `toks` -
+    /// wait in rows of their own (from kPendRow) instead of being committed, since the block drafter drafts nothing
+    /// from them until it is chosen; catch_up() commits them 8 at a time before it drafts again.  Rows that follow
+    /// on from the waiting ones only (a gap commits those first).  Stream-ordered on `s`, as commit().
+    bool defer(int n, int64_t pos, const int32_t* toks, cudaStream_t s, std::string& err);
+    /// The waiting rows committed (those older than its window dropped: no draft would attend them), 0 left waiting;
+    /// how many it committed in `done` (may be null).
+    bool catch_up(cudaStream_t s, std::string& err, int* done = nullptr);
+    int waiting() const { return pend_n_; }
+    static constexpr int kPendRow = 64;   // (the verifier's window rows come first; a prompt chunk is never waiting)
     /// A conversation goes on from position `keep` (a server request: its first `keep` tokens, `toks`, are the
     /// session's already): the ring's positions before it stay in use back to the last one whose cell holds another
     /// position or another token; the drafts attend nothing older.
@@ -138,6 +148,9 @@ private:
     std::vector<int32_t> ctx_tok_;      // the context rows' tokens (-1: unused)
     int ctx_used_ = 0, ctx_next_ = 0;
     int32_t *h_ctx_ = nullptr, *cols_dev_ = nullptr, *h_cols_ = nullptr, *pos_ = nullptr, *h_pos_ = nullptr;
+    int64_t pend_pos_ = 0;              // defer(): the first waiting row's position, how many wait, their tokens
+    int pend_n_ = 0;
+    std::vector<int32_t> pend_tok_;
     std::vector<int64_t> cell_pos_;     // per ring cell: the position it holds (-1: none) and its token
     std::vector<int32_t> cell_tok_;
     cudaGraphExec_t graph_ = nullptr;
