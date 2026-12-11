@@ -4174,12 +4174,16 @@ int main(int argc, char** argv) {
         return 0;
     };
     if (o.serve) {
-        if (o.spec < 2 || (o.mtp.empty() && !dflash2.on()) || o.prefill_chunk <= 0 ||
-            (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
-            std::fprintf(stderr, "mantissa serve: needs --spec T, --mtp DIR and --prefill CHUNK (and a fillable "
-                                 "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
+        if (o.spec < 2 || o.prefill_chunk <= 0 || (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
+            std::fprintf(stderr, "mantissa serve: needs --spec T and --prefill CHUNK (and a fillable --expert-cache; "
+                                 "the graphed hit path additionally needs --expert-profile P)\n");
             return 2;
         }
+        // No drafter (a model whose files ship no MTP block, no --dflash2): one token a window, and the windows of
+        // the prompt lookup (--suffix-draft) when the text repeats an earlier stretch.
+        if (o.mtp.empty() && !dflash2.on())
+            std::fprintf(stderr, "mantissa serve: no drafter: one token a window%s\n",
+                         o.suffix_draft > 0 ? ", longer ones from prompt lookup" : "");
         strata::prefill::Prefill sp;
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
@@ -4340,7 +4344,7 @@ int main(int argc, char** argv) {
                           " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
             std::fprintf(stderr, "mantissa serve: layer split: layers %s, one hand-off per window\n", plan_s.c_str());
         }
-        const bool s_mtp = !o.mtp.empty(), s_df = dflash2.on();
+        const bool s_mtp = !o.mtp.empty(), s_df = dflash2.on(), s_none = !s_mtp && !s_df;
         if (s_mtp && s_df && o.dflash2_vocab == o.mtp + "/draft_vocab.bin")   // (--draft-switch: one copy of the head)
             mtp.share_head(dflash2.base_head(), dflash2.base_ids(), dflash2.base_rows());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err) ||
@@ -5821,6 +5825,7 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < df_n; ++i) drafts[(size_t) i] = df_ids[(size_t) i];
                     if (window_trace()) wt_line = policy.trace_text(df_q.data(), df_n);
                 }
+                if (s_none) T = 1;   // (no drafter: only a lookup window drafts)
                 if (first_window || force_end) T = 1;
                 // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                 // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
@@ -5829,7 +5834,7 @@ int main(int argc, char** argv) {
                 if (o.suffix_draft > 0 && !first_window && !force_end) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
-                    if (k > 0 && sbuf[0] == drafts[0]) {
+                    if (k > 0 && (s_none || sbuf[0] == drafts[0])) {
                         const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                         if (pk.lookup) { T = pk.t; from_sfx = true; }
                     }
