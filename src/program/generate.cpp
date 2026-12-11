@@ -2760,14 +2760,24 @@ int main(int argc, char** argv) {
     strata::core::ExpertSource* srcp = nullptr;
     // v1.1.32: a native pack without experts.bin whose experts this PC's RAM cannot hold reads them straight from
     // the model's GGUF - VRAM, then RAM, then the SSD
+    // (with the KV copy that grows still to come: it was pinned whole, before this choice, until it grew)
+    const bool arena_ok =
+        strata::core::arena_fits(strata::kernels::cpu::expert_layout().total + strata::core::qsa_kv_host_pending());
+    const bool has_experts_bin = std::filesystem::exists(std::filesystem::path(o.pack) / "experts.bin");
+    // A pack that also ships experts.bin (Strata's setup writes one) whose experts this PC's RAM cannot hold reads them
+    // from the GGUF too: the whole arena was loaded anyway, 33 GiB of Qwen3.8 into 18 GiB of free RAM, and the PC paged.
     const bool gguf_capable = native_pack && !o.mmap_experts && !o.native_preset.empty() &&
-                              !std::filesystem::exists(std::filesystem::path(o.pack) / "experts.bin") &&
+                              (!has_experts_bin || !arena_ok) &&
                               !strata::kernels::cpu::expert_layout().gguf_off.empty();
     const bool from_gguf = gguf_capable &&
-        (o.experts_from_gguf == "on" ||
-         (o.experts_from_gguf == "auto" &&
-          // (with the KV copy that grows still to come: it was pinned whole, before this choice, until it grew)
-          !strata::core::arena_fits(strata::kernels::cpu::expert_layout().total + strata::core::qsa_kv_host_pending())));
+        (o.experts_from_gguf == "on" || (o.experts_from_gguf == "auto" && !arena_ok));
+    // Neither fits nor has GGUF offsets but has experts.bin: through the OS cache (--mmap-experts) rather than an arena
+    // larger than the RAM.
+    if (!from_gguf && !o.mmap_experts && has_experts_bin && !arena_ok && o.experts_from_gguf != "off") {
+        o.mmap_experts = true;
+        std::fprintf(stderr, "mantissa generate: the experts do not fit in this PC's free RAM: read through the OS "
+                             "cache (--mmap-experts)\n");
+    }
     if (from_gguf) {
         // the misses read unbuffered on Windows too (Linux always tries O_DIRECT): through the mapping they went into
         // the page cache and the working set, which a 16 GB PC has no room for - the RAM tier is the cache; the 16 GB
