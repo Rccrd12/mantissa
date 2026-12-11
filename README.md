@@ -40,6 +40,21 @@ Qwen4-35B-A3B **GSQ-RCO IQ3_XXS**, the same file for every engine, on an RTX 507
 
 Inkling 2 Mini UD-Q4_K_XL on the same laptop at 128K: 34–40 tok/s, about twice llama.cpp's best.
 
+### On 12, 16 and 24 GB cards
+
+Qwen4-35B-A3B **UD-IQ4_XS**, the same file for both engines, on a cloud A100 held to 12, 16 and 24 GB of VRAM, a 64K context, 256 greedy tokens, medians of 3, in tok/s. Mantissa 2.0.2 drafts with DFlash 2, Strata 0.2.29 (engine 0.1.77) with its own drafter:
+
+| UD-IQ4_XS, drafting on | Chat, after 65 / 2.2K / 5.5K tokens | Code |
+|---|---:|---:|
+| **24 GB** Mantissa | **150** / 187 / 168 | **214** |
+| 24 GB Strata | 128 / **189** / **172** | 193 |
+| **16 GB** Mantissa | **127** / 158 / 145 | **159** |
+| 16 GB Strata | 125 / **159** / **148** | 141 |
+| **12 GB** Mantissa | 96 / **118** / **116** | **111** |
+| 12 GB Strata | **99** / 114 / 107 | 106 |
+
+With drafting off, one token at a time, Mantissa leads at 12 GB, 86 / 89 / 88 and 83 on code against Strata's 78 / 86 / 84 and 81, and trails at 16 GB, 96 against 103–110, and at 24 GB, 110–114 against 148–155.
+
 **[Full benchmarks →](docs/models/qwen4-35b-a3b.md#benchmarks)** Every engine, 16 GB of RAM, 1M tokens of context, cards from 6 to 96 GB simulated on one cloud GPU, and [Inkling 2 Mini's](docs/models/inkling-2-mini.md#benchmarks).
 
 ## Quality
