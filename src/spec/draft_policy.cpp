@@ -153,9 +153,14 @@ bool DraftPolicy::trust(int t_mtp, int lookup_k, int match) const {
 
 // ---- the cost-aware window
 
-void DraftPolicy::set_context(long long pos) {
+int DraftPolicy::band_of(long long pos) {
     int b = 0;
     while (b < kBands - 1 && pos >= kBandEdge[b]) ++b;
+    return b;
+}
+
+void DraftPolicy::set_context(long long pos) {
+    const int b = band_of(pos);
     if (b == band_) return;
     const auto measured = [&](int k) {
         for (int t = 1; t <= kMaxT; ++t)
