@@ -32,6 +32,15 @@ window runs as before. The same tokens. On a cloud A100 acting as a 24 GB card (
 (22.5 GB, GSQ-RCO IQ3_XXS), a slower GPU, 99 instead of 95 and 142 instead of 128. `MANTISSA_VERIFY_ALL_RESIDENT=0`:
 off. [SETTINGS.md](docs/SETTINGS.md).
 
+**Qwen4-35B-A3B: the n-gram table in RAM when it fits.** Each verify window read its rows of the 11.5 GB n-gram table
+from the drive and waited for them: on a slow disk 1-6 ms a window, the whole gap to Strata on mixed prompts. When the
+RAM left after the experts holds the table with 6 GB to spare, the engine now reads it into RAM at the start, in the
+background while the rows keep coming from the drive. The same rows, so the same tokens. On the cloud A100 as a 24 GB
+card (UD-IQ4_XS, Drafting on): a window's host time 0.045 ms instead of 0.31, 167.9 tok/s on mixed prompts instead of
+164.9 and 212.2 on code instead of 210.4, with that runtime's disk fast; Strata 0.2.29 decodes 158 and 183 there.
+`MANTISSA_PLE_RAM=0` keeps it on the drive, `1` reads it whenever the RAM can be allocated; Low memory keeps it on
+the drive. [SETTINGS.md](docs/SETTINGS.md).
+
 **Qwen4-35B-A3B: the hyper-connection read 1.6-1.7 times faster, the same bits.** Its kernels waited on VRAM one row
 at a time; now a block's loads go out together, and every sum keeps its order, so every token comes out the same. The
 read alone on an A100: 22.6 us instead of 37.3 at one token a window, 38.1 instead of 65.7 at eight. On the A100 as a

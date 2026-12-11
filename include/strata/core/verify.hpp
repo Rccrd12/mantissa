@@ -167,8 +167,8 @@ public:
     int64_t windows_ar = 0;
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
-    /// The host's wait for the n-gram table's rows after the launch (MANTISSA_PLE_OVERLAP, on by default: the window
-    /// starts while they are read, and layer 1 waits for them); before it, their wait was part of `ms_host`.
+    /// The host's wait for the n-gram table's rows after the launch (MANTISSA_PLE_OVERLAP=1: the window starts
+    /// while they are read, and layer 1 waits for them); before it, their wait was part of `ms_host`.
     double ms_ple = 0;
     int64_t windows = 0;
     /// MANTISSA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
