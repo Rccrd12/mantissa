@@ -23,7 +23,7 @@
 * **26–35B models on an 8 GB GPU.** Qwen4-35B-A3B and Inkling 2 Mini run from their GGUF files as they are, with no pruning and no requantizing. The experts the conversation uses stay on the card and the rest wait in RAM. 16 GB of RAM works, 32 GB is better.
 * **An app, or just the terminal.** On Windows one installer gives you a window with the chat, the Models page and a live Monitor of the speed, the GPU and the memory, and it updates itself. If you'd rather stay in a terminal, `./mantissa.sh` (Windows: `START-MANTISSA.bat`) sets up and starts the same server, with no app. Either way other apps reach it through the OpenAI and Anthropic APIs, and so does your phone.
 * **Any compatible GGUF from Hugging Face.** Unsloth's and ISTA-DASLab's quants are a click away, and a fine-tune (Heretic included) loads from any repository or from your disk. Its header is checked before the download.
-* **Fast, with the model's own answer.** Drafting Auto picks the MTP drafter or DFlash 2 by the text, and the model checks every drafted token. On the same file, with a 4-bit KV cache, its output stays as close to llama.cpp's with a full-precision cache as llama.cpp's own ([Quality](#quality)). Open source, MIT.
+* **Fast, with the model's own answer.** A drafter proposes tokens, DFlash 2 by default, and the model checks every drafted token. On the same file, with a 4-bit KV cache, its output stays as close to llama.cpp's with a full-precision cache as llama.cpp's own ([Quality](#quality)). Open source, MIT.
 
 ## Speed at a glance
 
@@ -73,7 +73,7 @@ The speed doesn't cost accuracy. On the same GSQ-RCO IQ3_XXS file, both with a 4
 ## Made for your PC
 
 * **The setup picks for you.** It checks the GPU and the RAM, then picks the quant, the context and the KV cache that fit: INT8, 4-bit, or partly in RAM for long contexts.
-* **Drafting Auto** switches between the MTP drafter and DFlash 2 as the text changes. The setup's Speed test, 1–2 minutes, checks which drafter makes answers faster on your PC.
+* **Drafting** uses DFlash 2 by default. Drafting Auto, on the Models page, switches between it and the MTP drafter as the text changes. The setup's Speed test, 1–2 minutes, checks which drafter makes answers faster on your PC.
 * **Tune for this PC**, in the setup or on the Models page, measures the engine's settings on your hardware for about 5 minutes and keeps only what is surely faster.
 * **Low memory**, a switch on the Models page, for a PC you use while the model is loaded: when the free RAM runs short, experts give their memory back, and return when it is free again.
 
