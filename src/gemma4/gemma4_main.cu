@@ -443,10 +443,18 @@ __global__ void k_store(const float* __restrict__ x, __half* __restrict__ cache,
 // warps merged at the end), so no scores are stored.  Scale 1; GQA: rep query heads a KV head; position p in slot
 // p % ring.  D at most 32 * ADPL.
 constexpr int ADPL = 16;
+// a learned sink logit for the head (gpt-oss, Flint; null: none): one more term in the softmax's sum, with no value - so
+// a row's output o / Lsum (its maximum M) becomes o f / (Lsum f + e^(sink - M')), M' = max(M, sink), f = e^(M - M')
+__device__ __forceinline__ float sink_scale(const float* sinks, int h, float M, float Lsum) {
+    if (!sinks) return 1.0f / Lsum;
+    const float sk = sinks[h], M2 = fmaxf(M, sk), f = expf(M - M2);
+    return f / (Lsum * f + expf(sk - M2));
+}
 __global__ void k_attn(const float* __restrict__ q, const __half* __restrict__ K, const __half* __restrict__ V,
                        float* __restrict__ out, int Hq, int Hk, int D, int rep, int pos0, int window, int ring,
                        int kv_last = 0x7fffffff, int span_lo = -1, int span_hi = -1, int nsplit = 1,
-                       float* __restrict__ part = nullptr, const int* dpos = nullptr) {
+                       float* __restrict__ part = nullptr, const int* dpos = nullptr,
+                       const float* __restrict__ sinks = nullptr) {
     __shared__ float sm[32], sl[32];
     extern __shared__ float sacc[];   // [warps][D]
     const int h = blockIdx.x, t = blockIdx.y, kh = h / rep, pos = (dpos ? *dpos : 0) + pos0 + t;
@@ -510,10 +518,11 @@ __global__ void k_attn(const float* __restrict__ q, const __half* __restrict__ K
         if (threadIdx.x == 0) { pp[D] = M; pp[D + 1] = Lsum; }
         return;
     }
+    const float inv = sink_scale(sinks, h, M, Lsum);
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float o = 0.0f;
         for (int w = 0; w < nw; ++w) if (sl[w] > 0.0f) o += sacc[w * D + d] * expf(sm[w] - M);
-        out[((size_t) t * Hq + h) * D + d] = o / Lsum;
+        out[((size_t) t * Hq + h) * D + d] = o * inv;
     }
 }
 
@@ -525,7 +534,8 @@ template <int D>
 __global__ void __launch_bounds__(128) k_attn_dec(const float* __restrict__ q, const __half* __restrict__ K,
                                                   const __half* __restrict__ V, float* __restrict__ out, int Hq, int Hk,
                                                   int rep, int pos0, int window, int ring, int nsplit,
-                                                  float* __restrict__ part, const int* dpos) {
+                                                  float* __restrict__ part, const int* dpos,
+                                                  const float* __restrict__ sinks = nullptr) {
     constexpr int DPL = D / 32, NW = 4;
     __shared__ float qs[D];
     __shared__ float sm[NW], sl[NW];
@@ -603,16 +613,18 @@ __global__ void __launch_bounds__(128) k_attn_dec(const float* __restrict__ q, c
     float Lsum = 0.0f;
     for (int w = 0; w < NW; ++w) if (sl[w] > 0.0f) Lsum += sl[w] * expf(sm[w] - M);
     float* dst = part ? part + (((size_t) t * Hq + h) * nsplit + blockIdx.z) * (D + 2) : out + ((size_t) t * Hq + h) * D;
+    const float inv = part ? 1.0f : sink_scale(sinks, h, M, Lsum);   // (splits: the merge adds the sink)
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float o = 0.0f;
         for (int w = 0; w < NW; ++w) if (sl[w] > 0.0f) o += sacc[w][d] * expf(sm[w] - M);
-        dst[d] = part ? o : o / Lsum;
+        dst[d] = o * inv;
     }
     if (part && threadIdx.x == 0) { dst[D] = M; dst[D + 1] = Lsum; }
 }
 
 // k_attn's splits of a (head, token) summed: the outputs and sums scaled to the largest maximum
-__global__ void k_attn_merge(const float* __restrict__ part, float* __restrict__ out, int Hq, int D, int nsplit) {
+__global__ void k_attn_merge(const float* __restrict__ part, float* __restrict__ out, int Hq, int D, int nsplit,
+                             const float* __restrict__ sinks = nullptr) {
     const int h = blockIdx.x, t = blockIdx.y;
     const float* pp = part + ((size_t) t * Hq + h) * nsplit * (D + 2);
     float M = -INFINITY;
@@ -623,13 +635,14 @@ __global__ void k_attn_merge(const float* __restrict__ part, float* __restrict__
         const float* q = pp + (size_t) z * (D + 2);
         if (q[D + 1] > 0.0f) L += q[D + 1] * expf(q[D] - M);
     }
+    const float inv = sink_scale(sinks, h, M, L);
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float o = 0.0f;
         for (int z = 0; z < nsplit; ++z) {
             const float* q = pp + (size_t) z * (D + 2);
             if (q[D + 1] > 0.0f) o += q[d] * expf(q[D] - M);
         }
-        out[((size_t) t * Hq + h) * D + d] = o / L;
+        out[((size_t) t * Hq + h) * D + d] = o * inv;
     }
 }
 
@@ -725,7 +738,8 @@ static size_t attn_tc_smem(int D) {
 template <int D>
 __global__ void __launch_bounds__(128) k_attn_tc(const float* __restrict__ q, const __half* __restrict__ K,
                                                  const __half* __restrict__ V, float* __restrict__ out, int T, int Hq,
-                                                 int Hk, int rep, int pos0, int window, int ring) {
+                                                 int Hk, int rep, int pos0, int window, int ring,
+                                                 const float* __restrict__ sinks = nullptr) {
     namespace w = nvcuda::wmma;
     static_assert(D % 64 == 0, "D a multiple of 64");
     constexpr int DC = D < 256 ? D : 256, NCH = D / DC;   // the columns a K / V tile holds, the tiles a step
@@ -836,6 +850,14 @@ __global__ void __launch_bounds__(128) k_attn_tc(const float* __restrict__ q, co
                         }
                     }
                 }
+            }
+            __syncthreads();
+        }
+        if (pass == 0 && sinks) {   // (the sink: one more term in each row's sum, so pass 1's weights hold it)
+            if (tid < AQ) {
+                const float m0 = row_m[tid], sk = sinks[h], mn = fmaxf(m0, sk);
+                row_l[tid] = (m0 > -INFINITY ? row_l[tid] * expf(m0 - mn) : 0.0f) + expf(sk - mn);
+                row_m[tid] = mn;
             }
             __syncthreads();
         }
@@ -1391,6 +1413,17 @@ struct Engine {
     std::unique_ptr<g4cpu::Pool> pool;
     bool lane_on = true;    // a request's cpu_lane=0 (tools/calibrate.py): this request's misses copied, not computed
     int cpu_max_t = 4, admit_per_layer = 2;
+    // A prompt's pass of more than cpu_max_t tokens (up to `chunk`, not a big pass): the experts missing from the cache
+    // that few of its tokens picked go to the CPU lane too, while the others are copied - the fewest tokens first,
+    // as long as the lane's estimated time stays under the copies' left (a copy: an expert's bytes at the link's
+    // measured speed; a lane job: an average of the lane's last such passes, per job).  A short prompt uses most of a
+    // layer's experts with a token or two each: copying all of them cost a model 2.5x its VRAM most of its prefill.
+    // MANTISSA_G4_LANE_PROMPT=N: an expert with up to N of the pass's tokens may go to the lane (default 16; 0: off,
+    // every missing expert copied, as before)
+    int lane_prompt = 16, lane_rows = 0;
+    double lane_job_s = 0;   // (the lane's measured seconds a job, 0 until a prompt pass has run on it)
+    double pcie_gbs = 0;     // (the link's speed host to GPU, measured at load; 0: not measured)
+    long lane_prompt_jobs = 0;
     // --overlap 1 (the default): a layer's missing experts are copied on the copy stream, all queued at once, while the
     // compute stream does the cached ones first (0: each copied on the compute stream just before it is used)
     bool overlap = true;
@@ -1666,7 +1699,7 @@ struct Engine {
         if (!ok) return false;
         const int Hq = c.n_head;
         k_attn_tc<D><<<dim3((T + AQ - 1) / AQ, Hq), 128, sm, s>>>(qq, l.Kc, l.Vc, out, T, Hq, l.Hk, Hq / l.Hk, pos0,
-                                                                  l.swa ? c.window : 0, l.slots);
+                                                                  l.swa ? c.window : 0, l.slots, l.sinks);
         return true;
     }
     bool attn_tc(const float* qq, const Layer& l, float* out, int T, int pos0) {
@@ -1884,7 +1917,7 @@ struct Engine {
         if (c.gemma && (!c.head_full || !c.head_swa)) die("a Gemma 4 with only sliding or only full layers: not in this engine yet");
         // The engine's own attention (its fused QKV kernel, tensor cores, the big prompt passes, the KV cache lent to
         // the experts) for the other models too, when every GQA layer is of the forms its kernels take: Q / K norms
-        // or none, NEOX or NORM rope or none, V as wide as K, no sinks or output gate, one head width and one rope
+        // or none, NEOX or NORM rope or none, V as wide as K, sinks or none, no output gate, one head width and one rope
         // width a kind of layer.  Else the shared GQA block (src/blocks), as with --attn-blocks 1.
         if (!c.gemma && !attn_blocks) {
             std::string why;
@@ -1893,7 +1926,7 @@ struct Engine {
                 if (at.kind == strata::core::AttnKind::Mla) continue;
                 const bool sw = at.kind == strata::core::AttnKind::Sliding;
                 const int head = sw ? c.head_swa : c.head_full, rot = sw ? c.rot_swa : c.rot_full;
-                if (at.head_v != at.head_k || at.v_is_k || at.sinks || at.output_gate)
+                if (at.head_v != at.head_k || at.v_is_k || at.output_gate)
                     why = "layer " + std::to_string(i) + "'s attention form";
                 else if (at.head_k != head || at.head_k > 32 * ADPL || at.head_k % 32)
                     why = "layer " + std::to_string(i) + "'s head width " + std::to_string(at.head_k);
@@ -2224,9 +2257,11 @@ struct Engine {
             const char* pv = std::getenv("MANTISSA_G4_PIN");
             pool = std::make_unique<g4cpu::Pool>(cpu_threads, !pv || std::atoi(pv) != 0);
             // (mapped: dev_pass's kernels write the experts' inputs and read the CPU's rows in place)
-            CK(cudaHostAlloc(&h_z, (size_t) cpu_max_t * c.n_embd * 4, cudaHostAllocMapped));
-            CK(cudaHostAlloc(&h_moe, (size_t) cpu_max_t * c.n_embd * 4, cudaHostAllocMapped));
-            CK(cudaMalloc(&d_moe_cpu, (size_t) cpu_max_t * c.n_embd * 4));
+            if (const char* v = std::getenv("MANTISSA_G4_LANE_PROMPT")) lane_prompt = std::max(0, std::atoi(v));
+            lane_rows = lane_prompt > 0 ? std::max(cpu_max_t, chunk) : cpu_max_t;
+            CK(cudaHostAlloc(&h_z, (size_t) lane_rows * c.n_embd * 4, cudaHostAllocMapped));
+            CK(cudaHostAlloc(&h_moe, (size_t) lane_rows * c.n_embd * 4, cudaHostAllocMapped));
+            CK(cudaMalloc(&d_moe_cpu, (size_t) lane_rows * c.n_embd * 4));
         }
         big_plan(hrows);
         kv_lend_setup();
@@ -2253,11 +2288,14 @@ struct Engine {
             CK(cudaMalloc(&attn_part, (size_t) cpu_max_t * c.n_head * kAttnSplits *
                                           (std::max(c.head_full, c.head_swa) + 2) * 4));
         std::fprintf(stderr, "gemma4: CPU lane %s\n", pool ? ("on, " + std::to_string(pool->size()) + " threads, passes of up to " +
-                                                             std::to_string(cpu_max_t) + " tokens").c_str()
+                                                             std::to_string(cpu_max_t) + " tokens" +
+                                                             (lane_prompt > 0 ? ", in a prompt's the experts with up to " +
+                                                                                    std::to_string(lane_prompt) + " tokens"
+                                                                              : std::string())).c_str()
                                                        : "off");
         // the link's speed, host to device, from pinned memory (what a missed expert costs)
         // (from the first layer whose experts are pinned: with a cap, or the first layers dense, it need not be 0)
-        double pcie_gbs = 0;
+        pcie_gbs = 0;
         const Layer* pl = nullptr;
         for (const Layer& l : L)
             if (!l.dense && l.pinned) { pl = &l; break; }
@@ -3705,11 +3743,15 @@ struct Engine {
                         k_round_f16<<<(unsigned) ((nq + TB - 1) / TB), TB, 0, s>>>(qt, qr, nq);
                         k_attn<<<dim3(Hq, n), TB, (size_t) (TB / 32) * D * 4, s>>>(qr, l.Kc, l.Vc, chk_buf, Hq, Hk, D,
                                                                                    Hq / Hk, pos0 + t0,
-                                                                                   l.swa ? c.window : 0, l.slots);
+                                                                                   l.swa ? c.window : 0, l.slots,
+                                                                                   0x7fffffff, -1, -1, 1, nullptr,
+                                                                                   nullptr, l.sinks);
                         check_cmp(at, chk_buf, nq, "attention (queries in FP16 both)", li, n, pos0 + t0, D);
                         k_attn<<<dim3(Hq, n), TB, (size_t) (TB / 32) * D * 4, s>>>(qt, l.Kc, l.Vc, chk_buf, Hq, Hk, D,
                                                                                    Hq / Hk, pos0 + t0,
-                                                                                   l.swa ? c.window : 0, l.slots);
+                                                                                   l.swa ? c.window : 0, l.slots,
+                                                                                   0x7fffffff, -1, -1, 1, nullptr,
+                                                                                   nullptr, l.sinks);
                         check_cmp(at, chk_buf, nq, "attention (old kernel's FP32 queries)", li, n, pos0 + t0, D);
                     }
                     if (!tc) {
@@ -3725,17 +3767,17 @@ struct Engine {
                             if (D == 256)
                                 k_attn_dec<256><<<dim3(Hq, n, ns), 128, 0, s>>>(qt, l.Kc, l.Vc, at, Hq, Hk, Hq / Hk,
                                                                                p0 + t0, l.swa ? c.window : 0, l.slots,
-                                                                               ns, pt, dp);
+                                                                               ns, pt, dp, l.sinks);
                             else
                                 k_attn_dec<512><<<dim3(Hq, n, ns), 128, 0, s>>>(qt, l.Kc, l.Vc, at, Hq, Hk, Hq / Hk,
                                                                                p0 + t0, l.swa ? c.window : 0, l.slots,
-                                                                               ns, pt, dp);
+                                                                               ns, pt, dp, l.sinks);
                         } else {
                             k_attn<<<dim3(Hq, n, ns), TB, (size_t) (TB / 32) * D * 4, s>>>(
                                 qt, l.Kc, l.Vc, at, Hq, Hk, D, Hq / Hk, p0 + t0, l.swa ? c.window : 0, l.slots,
-                                0x7fffffff, span_lo, span_hi, ns, pt, dp);
+                                0x7fffffff, span_lo, span_hi, ns, pt, dp, l.sinks);
                         }
-                        if (ns > 1) k_attn_merge<<<dim3(Hq, n), TB, 0, s>>>(attn_part, at, Hq, D, ns);
+                        if (ns > 1) k_attn_merge<<<dim3(Hq, n), TB, 0, s>>>(attn_part, at, Hq, D, ns, l.sinks);
                     }
                 }
                 mark(7);
@@ -3806,7 +3848,8 @@ struct Engine {
                                         : shared_early ? std::function<void()>(shared_experts)
                                                        : std::function<void()>());
             } else {
-                const bool lane = pool && lane_on && n_slots > 0 && T <= cpu_max_t && l.cpu_ok;
+                const bool lane = pool && lane_on && n_slots > 0 && l.cpu_ok &&
+                                  (T <= cpu_max_t || (lane_prompt > 0 && T <= lane_rows && !big));
                 CK(cudaMemcpyAsync(h_rl, rl, (size_t) T * c.n_expert * 4, cudaMemcpyDeviceToHost, s));
                 if (lane) CK(cudaMemcpyAsync(h_z, z, (size_t) T * E * 4, cudaMemcpyDeviceToHost, s));
                 CK(cudaStreamSynchronize(s));
@@ -3889,6 +3932,32 @@ struct Engine {
                 std::vector<CpuJob> cpu_jobs;
                 std::vector<int> to_admit;
                 const int ffe = (int) (l.gu_bytes / strata::ggml_row_bytes(l.gu_type, E) / 2);
+                // which missing experts the lane computes: all of them in a short pass, in a prompt's the ones with
+                // the fewest tokens while the lane's time stays under the copies' (the rest copied, as without it)
+                std::vector<char> on_cpu(lane ? c.n_expert : 0, 0);
+                if (lane) {
+                    std::vector<int> ms;
+                    for (int e = 0; e < c.n_expert; ++e)
+                        if (off[e + 1] > off[e] && !cached(li, e)) ms.push_back(e);
+                    if (T <= cpu_max_t) {
+                        for (int e : ms) on_cpu[e] = 1;
+                    } else {
+                        std::stable_sort(ms.begin(), ms.end(), [&](int a2, int b2) {
+                            return off[a2 + 1] - off[a2] < off[b2 + 1] - off[b2];
+                        });
+                        const double t_copy = (double) (l.gu_bytes + l.dn_bytes) / ((pcie_gbs > 0 ? pcie_gbs : 12.0) * 1e9);
+                        // (before a measurement: an expert's bytes read at 10 GB/s a job, the lane's threads together)
+                        const double t_job = lane_job_s > 0 ? lane_job_s : (double) (l.gu_bytes + l.dn_bytes) / 10e9;
+                        double cpu_t = 0, copy_left = t_copy * (double) ms.size();
+                        for (int e : ms) {
+                            const int n = off[e + 1] - off[e];
+                            if (n > lane_prompt || cpu_t + n * t_job > copy_left - t_copy) break;
+                            cpu_t += n * t_job;
+                            copy_left -= t_copy;
+                            on_cpu[e] = 1;
+                        }
+                    }
+                }
                 // the order the GPU takes them in: with overlap, the cached ones first (touched now, so no copy below
                 // takes their slot), and the copies of the others queued at once on the copy stream behind them
                 std::vector<int> order;
@@ -3903,9 +3972,9 @@ struct Engine {
                     std::vector<int> miss;
                     for (int e = 0; e < c.n_expert; ++e) {
                         if (off[e + 1] == off[e]) continue;
-                        if (lookup(li * c.n_expert + e) >= 0) order.push_back(e);
-                        else if (!lane) miss.push_back(e);
-                        else order.push_back(e);          // (the lane's: sorted out below)
+                        // (the lane's are never cached: sorted out below)
+                        if (lookup(li * c.n_expert + e) >= 0 || (on_cpu.size() && on_cpu[e])) order.push_back(e);
+                        else miss.push_back(e);
                     }
                     if (!miss.empty()) {
                         CK(cudaEventRecord(ev_now, s));
@@ -3952,7 +4021,7 @@ struct Engine {
                 for (int e : order) {
                     const int n = off[e + 1] - off[e];
                     if (n == 0) continue;
-                    if (lane && !cached(li, e)) {   // the CPU's
+                    if (on_cpu.size() && on_cpu[e]) {   // the CPU's
                         for (auto& [t, w] : users[e]) cpu_jobs.push_back({e, t, w});
                         if ((int) to_admit.size() < admit_per_layer) to_admit.push_back(e);
                         continue;
@@ -3982,7 +4051,13 @@ struct Engine {
                         for (int e : to_admit) admit(li, e, ev_now);
                     }
                     // (h_moe is free: the router's readback above waited for everything before it, the last upload too)
+                    const double t_lane = now_s();
                     cpu_experts_run(li, cpu_jobs, T);
+                    if (T > cpu_max_t) {   // (a prompt's: the lane's time a job, for the next split)
+                        const double per = (now_s() - t_lane) / (double) cpu_jobs.size();
+                        lane_job_s = lane_job_s > 0 ? 0.8 * lane_job_s + 0.2 * per : per;
+                        lane_prompt_jobs += (long) cpu_jobs.size();
+                    }
                     CK(cudaMemcpyAsync(d_moe_cpu, h_moe, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
                     k_add<<<nblk(T * E), TB, 0, s>>>(moe, d_moe_cpu, moe, T * E);
                 }
@@ -4835,6 +4910,9 @@ int main(int argc, char** argv) {
                     out.empty() ? 0.0 : out.size() / (t2 - t1), e.hits, e.misses,
                     100.0 * e.hits / std::max(1L, e.hits + e.misses), e.copy_bytes / 1073741824.0, e.cpu_experts, e.admitted);
         if (e.topk_n > 0) std::printf("topk check: %ld rows, %ld differ\n", e.topk_n, e.topk_bad);
+        if (e.lane_prompt_jobs > 0)
+            std::printf("prompt passes: %ld expert-token jobs on the CPU lane, %.1f us a job\n", e.lane_prompt_jobs,
+                        e.lane_job_s * 1e6);
         if (e.dev_gpu + e.dev_cpu > 0)
             std::printf("decode passes' experts: %ld from the cache, %ld on the CPU (%.1f%% from the cache)\n", e.dev_gpu,
                         e.dev_cpu, 100.0 * e.dev_gpu / (e.dev_gpu + e.dev_cpu));
