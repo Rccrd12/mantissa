@@ -173,10 +173,12 @@ int64_t expert_h() { return g_expert_h; }
 int64_t expert_ff() { return g_expert_ff; }
 
 bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {
-    if (g_expert_h > H || g_expert_ff > FF || g_expert_h % 256 != 0 || g_expert_ff % 256 != 0) {
+    // Whole weight blocks of the canonical pack (QK); a native pack's own block sizes are checked per layer by
+    // native_fmt_mixed below. Qwen3.8's FF = 640 is 2.5 blocks of 256, so 256 is not the rule.
+    if (g_expert_h > H || g_expert_ff > FF || g_expert_h % QK != 0 || g_expert_ff % QK != 0) {
         err = "experts " + std::to_string(g_expert_h) + " x " + std::to_string(g_expert_ff) +
               " are wider than the CPU pool's buffers (" + std::to_string(H) + " x " + std::to_string(FF) +
-              ") or not whole 256-blocks";
+              ") or not whole " + std::to_string(QK) + "-blocks";
         return false;
     }
     ExpertLayout L;

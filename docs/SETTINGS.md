@@ -361,12 +361,22 @@ the hyper-connection read in its parts and its write on a line of their own.
 
 ## The MoE engine
 
-`mantissa-gemma4` runs the mixture-of-experts models its ModelSpec composes. Its flags and switches for reading a
-prompt:
+`mantissa-gemma4` runs the mixture-of-experts models its ModelSpec composes. Gemma 4, Qwen3 MoE (`qwen3moe`) and
+DeepSeek 2 (`deepseek2`: GLM-4.7-Flash) were checked against llama.cpp token by token; another architecture whose
+layers are all of the kinds it composes runs too (`--arch-untested`, which the server adds), and the server checks it at
+its first load: the engine scores a fixed text of about 500 tokens in English, Italian and code (`serve/arch_check.txt`,
+the engine's `PPL` command, a few seconds), and a model that predicts it far worse than a working model does
+(perplexity above 60, or fewer than 25 % of its tokens its best guess) is not served: a request gets "Mantissa does not
+run this model correctly yet, so it was not loaded." The verdict is kept beside the run config
+(`<config>.arch-check.json`) for that model file and that engine, so the check runs once; the server's log says the
+numbers. `"arch_check": false` in the run config loads such a model unchecked. The thresholds are provisional, to be
+calibrated with working models and deliberately broken pieces.
+
+Its flags and switches for reading a prompt:
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `--prompt-chunk N` | `-1`: the largest that fits, at most 4096 | a prompt without pictures is read in passes of up to N tokens. Each pass copies every expert a layer needs to the GPU once, so fewer passes copy less: on an RTX 5070 Laptop 8 GB, a 26B-A4B model in UD-Q4_K_XL read 6,900 tokens at 946 tok/s in passes of 4096 (29 GiB copied), 823 in passes of 2048 (54 GiB). The pass's buffers are lent by the expert cache's last slots while it runs (235 of 547 there), so the cache keeps its size for the decode; `-1` takes the largest of 4096, 3072, 2048 ... that leaves two layers of experts in the cache. Not with `--attn-blocks`, MLA models or `--dump`. `0`: passes of `--chunk` |
+| `--prompt-chunk N` | `-1`: the largest that fits, at most 4096 | a prompt without pictures is read in passes of up to N tokens. Each pass copies every expert a layer needs to the GPU once, so fewer passes copy less: on an RTX 5070 Laptop 8 GB, a 26B-A4B model in UD-Q4_K_XL read 6,900 tokens at 946 tok/s in passes of 4096 (29 GiB copied), 823 in passes of 2048 (54 GiB). The pass's buffers are lent by the expert cache's last slots while it runs (235 of 547 there), so the cache keeps its size for the decode; `-1` takes the largest of 4096, 3072, 2048 ... that leaves two layers of experts in the cache. Not with `--attn-blocks`, MLA models, a model whose attention takes the shared GQA block or `--dump`. `0`: passes of `--chunk` |
 | `--chunk N` | 256 | the passes of a prompt with pictures (a picture's tokens all in one pass) and of `--dump`; with `--prompt-chunk 0`, every prompt's |
 | `MANTISSA_G4_MMQ` | on | a pass of 16 tokens or more multiplies its quantized weights with llama.cpp's MMQ kernels (int8 tensor cores) and its F32 / F16 / BF16 ones (the router) with cuBLAS, instead of the decode's kernels 8 tokens at a time. `0`: the decode's kernels for every pass, as before 2.0.1 |
 | `MANTISSA_G4_ATTN_TC` | on | a pass of 16 tokens or more computes its attention on tensor cores (heads of 64 to 512); each query is multiplied as two FP16 halves, so the scores stay within 3e-4 of the FP32 kernel's. `0`: the FP32 kernel |
@@ -377,6 +387,7 @@ Its switches for generating, all on by default unless the table says otherwise; 
 
 | Setting | Default | What it does |
 | --- | --- | --- |
+| `MANTISSA_G4_LANE_PROMPT` | 16 | a prompt's pass of up to `--chunk` tokens: the experts missing from the cache that at most this many of its tokens picked are computed by the CPU lane while the others are copied, the fewest tokens first, as long as the lane is estimated to finish before the copies; a short prompt picks most of a layer's experts for a token or two each. `0`: every missing expert copied, as before |
 | `MANTISSA_G4_DEV_ROUTE` | on | a decode pass picks its experts on the GPU, runs the cached ones in one launch and hands the others to the CPU lane through mapped memory, with no stop on the host. `0`: the host picks them, as before |
 | `MANTISSA_G4_GRAPH` | on | each decode pass is a CUDA graph. `0`: its kernels launched one by one |
 | `MANTISSA_G4_ADMIT_MAX` | 16 | the CPU's most used experts copied into the cache after a pass, ranked over all layers. `0`: the cache stops learning, so a greedy run is repeatable |
@@ -384,6 +395,7 @@ Its switches for generating, all on by default unless the table says otherwise; 
 | `MANTISSA_G4_ADMIT_LAYER` | 2 | at most this many admissions a layer after a pass |
 | `MANTISSA_G4_ADMIT_FLOOR` | off | each layer keeps at least this share of an equal split of the slots |
 | `MANTISSA_G4_SLOT_CLASSES` | on | the cache's slots come in the sizes of the layers' experts, so one layer's bigger experts do not size every slot. `0`: one size |
+| `MANTISSA_PIN_LIMIT_GB` | half the RAM less 0.5 GB under Windows, no cap elsewhere | the experts kept in pinned memory, layer by layer up to this many GB, and none past a layer whose pinning took VRAM away; the rest stay in pageable memory and the CPU lane computes them. Under Windows pinned memory comes out of the GPU's shared memory, half the RAM: Flint 1.1's 20 GB of experts on a 31 GB laptop, all pinned, failed to load with CUDA out of memory. Pinned layers are faster: with none pinned GLM-4.7-Flash read prompts 2-3x slower. `0`: none pinned. A layer of a type the lane does not compute, in pageable memory, keeps the lane off |
 | `MANTISSA_G4_WARM` | the server sets it to `<config>.experts-learned.bin` | how much each expert has been used, written after requests and at the end: the next start's cache begins with the experts this PC uses most instead of empty. `MANTISSA_LEARNED_EXPERTS=0`: off |
 | `MANTISSA_G4_KV_LEND` | on | the KV cache's positions a conversation has not reached hold expert slots until it reaches them: at 32K of context and a few thousand tokens, about 150 more slots on a 26B-A4B. `0`: off |
 | `MANTISSA_G4_VRAM_MARGIN_MB` | 450 | the VRAM the cache leaves free |
@@ -397,6 +409,9 @@ Its switches for generating, all on by default unless the table says otherwise; 
 | `MANTISSA_G4_MLP_AFTER` | on | the dense MLP runs while the CPU lane computes the layer's experts |
 | `MANTISSA_G4_FUSE_NORMS`, `MANTISSA_G4_FUSE_QKV` | on | the norms around the feed-forward, and the q/k/v norms with rope and the KV store, each in fewer launches |
 | `MANTISSA_G4_ATTN_DEC`, `MANTISSA_G4_ATTN_SPLIT` | on | the decode attention kernel, its keys split over blocks |
+| `--attn-blocks 1` | off | every layer's attention through the shared GQA block (src/blocks). Without it the engine's own kernels run every model whose layers they take: Q / K norms or none, NEOX or NORM rope or none, V as wide as K, a learned sink a head or none (Flint, gpt-oss); another model takes the block by itself and says why at start |
+| `--suffix N`, `--suffix-k K` | 3 with `--serve`, 3 | the suffix drafter, without `--mtp`: when the conversation's last N tokens or more appeared earlier, the K tokens that followed them are guessed and checked in one pass with the next token. It costs nothing when there is no match. `--suffix 0`: off; a request's `suffix=0` or `spec=1`: off for it. A `--tokens` run drafts only with `--suffix N` |
+| `--mtp-nextn 0\|1\|FILE` | 1 with `--serve` | a model whose GGUF carries its own MTP block (`nextn_predict_layers`: GLM-4.7-Flash, DeepSeek V3, Ling 2) drafts with it: the block runs as one more layer, its experts in the same cache, its KV cache kept up after every pass, and its guesses are checked as the suffix drafter's are. It drafts when the suffix drafter has no match. `0`: off; a request's `mtp=0` or `spec=1`: off for it. A GGUF quantized without its block, as unsloth's GLM-4.7-Flash, takes it from an MTP-only GGUF: `--mtp-nextn GLM-4.7-Flash-MTP-only-Q8_0.gguf`. A `--tokens` run drafts only with `--mtp-nextn 1` or a file |
 | `--mtp-k N`, `MANTISSA_G4_MTP_ADAPT` | 2, off | the most guesses a round. `MANTISSA_G4_MTP_ADAPT=1`: each round drafts 0 to N, the count that commits the most tokens a second on this text; slower than always N on the laptop measured |
 | `MANTISSA_G4_MTP_DEV` | on | the MTP drafter's guesses of a round chain on the GPU, read back once at its end, with no stop on the host between them. `0`: a stop a guess |
 | `MANTISSA_G4_MTP_HEAD_Q4` | on | the MTP drafter's head in 4 bits instead of the file's 8: 0.65 ms a guess instead of 1.03, the same guesses kept. `0`: the file's |
