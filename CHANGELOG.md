@@ -48,7 +48,7 @@ mixed prompts instead of 156.7 and 211.3 on code instead of 203.4, the answers i
 150.0 instead of 121.9 and 139.0. `MANTISSA_PLE_OVERLAP=0` turns it off. [SETTINGS.md](docs/SETTINGS.md).
 
 **Qwen4-35B-A3B: prompt lookup with drafting off.** With Drafting off, a window can still take the tokens that repeat
-from the prompt, verified as always, so the answer is the same. On the A100 as a 24 GB card: 112.2 tok/s on mixed
+from the prompt, in windows of up to 8 tokens, verified as always, so the answer is the same. On the A100 as a 24 GB card: 112.2 tok/s on mixed
 prompts instead of 108.8 and 117.9 on code instead of 114.2, the answers identical; Strata 0.2.29 with drafting off
 decodes 106.2 and 127.7 there. `MANTISSA_LOOKUP_ALONE=0` turns it off. [SETTINGS.md](docs/SETTINGS.md).
 

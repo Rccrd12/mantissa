@@ -2041,11 +2041,12 @@ int main(int argc, char** argv) {
     }
     // Drafting off (--mtp-max-t 1, no DFlash 2): prompt lookup is the only drafter, as in Strata with its drafting off -
     // the MTP no longer runs a round for a first guess that only gated the lookup, a lookup is taken without it when
-    // the policy finds it pays, and its windows go up to 2 tokens longer.  The verifier checks every draft, so the same
-    // tokens: on the A100 as a 24 GB card 112.2 / 117.9 tok/s (mixed / code) instead of 108.8 / 114.2, the same answers.
+    // the policy finds it pays, and its windows go up to 8 tokens (MANTISSA_LOOKUP_MAX_T says otherwise).  The verifier
+    // checks every draft, so the same tokens: on the A100 as a 24 GB card, windows up to 8, 112.2 / 117.9 tok/s (mixed /
+    // code) instead of 108.8 / 114.2, the same answers.  (The app's Drafting off runs --spec 3, which gave 5.)
     // MANTISSA_LOOKUP_ALONE=0: as before.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 1 && o.dflash2.empty() && lookup_alone_wanted())
-        o.spec = lookup_max_t_wanted(o.spec);
+        o.spec = std::getenv("MANTISSA_LOOKUP_MAX_T") ? lookup_max_t_wanted(o.spec) : 8;   // kVerifyMaxT
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
         if (o.no_ple || o.ple_gguf.empty()) {
