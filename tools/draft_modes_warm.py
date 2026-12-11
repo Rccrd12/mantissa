@@ -56,7 +56,7 @@ from dflash2_bench import BASALT, BASALT_DIR, PROMPTS  # noqa: E402
 ARMS = {"auto": "auto", "df": "dflash2", "mtp3p": "mtp", "off": "none",   # results.json's names -> the app's settings
         "rate": "auto", "shadow": "auto", "dft8": "auto", "sht8": "auto", "autod0": "auto", "dfin": "auto", "mtpin": "auto",
         "accept": "auto", "acceptp0": "auto", "dfec": "dflash2", "mtpec": "mtp", "dqchk": "auto", "acceptdq": "auto", "acceptpm": "auto",
-        "accepthot64": "auto", "accepthot32": "auto", "accepthot128": "auto"}
+        "accepthot64": "auto", "accepthot32": "auto", "accepthot128": "auto", "accepthot0": "auto"}
 # the engine's environment of an arm: `rate` is Drafting Auto choosing by measured rates (MANTISSA_DRAFT_RULE=rate);
 # `shadow` drafts with DFlash 2 always and measures the MTP's shadow all the same (a calibration: against `df` the
 # shadow's cost, against `mtp3p` its estimate of the MTP's rate, from the "draft rule shadow" line of each answer)
@@ -87,7 +87,9 @@ ARM_ENV = {"rate": {"MANTISSA_DRAFT_RULE": "rate"}, "shadow": {"MANTISSA_DRAFT_R
            # VRAM freed going to the expert cache
            "accepthot64": {"MANTISSA_DRAFT_RULE": "accept", "MANTISSA_MTP_HOT": "64"},
            "accepthot32": {"MANTISSA_DRAFT_RULE": "accept", "MANTISSA_MTP_HOT": "32"},
-           "accepthot128": {"MANTISSA_DRAFT_RULE": "accept", "MANTISSA_MTP_HOT": "128"}}
+           "accepthot128": {"MANTISSA_DRAFT_RULE": "accept", "MANTISSA_MTP_HOT": "128"},
+           # every MTP expert read over PCIe: no hot set to rank (its counts and coverage are still logged)
+           "accepthot0": {"MANTISSA_DRAFT_RULE": "accept", "MANTISSA_MTP_HOT": "0"}}
 CHAT = ("code", "chat", "math")
 # text that changes kind inside one answer, as an agent's does: prose, then code, then JSON (greedy, 768 tokens) - where
 # Drafting Auto's switching within an answer can beat either drafter alone
@@ -510,6 +512,26 @@ def main():
         print(f"\n----- {hot} in place of accept -----")
         paired_verdict(res, names, hot)
         hot_keep(res, names, hot)
+    if "accepthot0" in arms and "accepthot64" in arms:
+        hot0_or_64(res, names)
+
+
+def hot0_or_64(res: dict, names: list) -> None:
+    """Fixed before hot64-2 (2026-12-11 23:05 UTC): accepthot0 is preferred to accepthot64 - simpler, no ranking -
+    when it passes the keep rule against accept itself and is not worse than accepthot64 on bprose: the paired
+    accepthot0 / accepthot64 interval's low end is not below 0.97 (a tie, or better)."""
+    tps = {key: {r["cycle"]: r["tps"] for r in rs if r.get("tps")} for key, rs in res.items()}
+    print("\npaired, per cycle: accepthot0 / accepthot64 of the same cycle")
+    out = {}
+    for n in names:
+        a, b = tps.get(f"accepthot0|{n}", {}), tps.get(f"accepthot64|{n}", {})
+        r = [a[c] / b[c] for c in sorted(set(a) & set(b))]
+        if r:
+            med, lo, hi = ci90(r)
+            out[n] = (lo, hi)
+            print(f"  {n:9} {med:6.3f} [{lo:6.3f} - {hi:6.3f}]  " + " ".join(f"{x:.3f}" for x in r))
+    ok = "bprose" in out and out["bprose"][0] >= 0.97
+    print("PREFER accepthot0:", "YES, if KEEP accepthot0 above is YES" if ok else "NO (worse than accepthot64 on bprose)")
 
 
 def startup_table(startup: dict, arms: list) -> None:
