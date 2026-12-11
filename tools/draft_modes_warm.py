@@ -648,6 +648,25 @@ def start_cores(path: Path):
     return None
 
 
+def pdh_epoch(stamp: str, fmt: str, bias_min: int | None) -> float:
+    """A typeperf time (local) as epoch seconds.  With the header's bias - "(W. Europe Standard Time)(-60)": UTC is
+    local + bias minutes - the zone is typeperf's own; without it, Python's (which a TZ variable Windows' C runtime
+    doesn't know, such as TZ=Europe/Rome, silently turns into UTC: every answer an hour off the rows)."""
+    import calendar
+    import datetime
+    t = datetime.datetime.strptime(stamp.strip(), fmt)
+    if bias_min is None:
+        return time.mktime(t.timetuple())
+    return calendar.timegm(t.timetuple()) + t.microsecond / 1e6 + bias_min * 60
+
+
+def pdh_bias(head0: str) -> int | None:
+    """The bias in minutes from a typeperf CSV's first header cell, or None."""
+    import re
+    m = re.search(r"\((-?\d+)\)\s*$", head0.strip())
+    return int(m.group(1)) if m else None
+
+
 def csv_rows(path: Path, lo: float, hi: float) -> tuple:
     """A typeperf file's header and rows as (epoch seconds, [values]); the date month or day first, as paging_rows."""
     import csv
@@ -657,11 +676,12 @@ def csv_rows(path: Path, lo: float, hi: float) -> tuple:
     with open(path, newline="", encoding="utf-8", errors="replace") as f:
         raw = list(csv.reader(f))
     head, raw, rows = (raw[0] if raw else []), raw[1:], []
+    bias = pdh_bias(head[0]) if head else None
     for fmt in ("%m/%d/%Y %H:%M:%S.%f", "%d/%m/%Y %H:%M:%S.%f"):
         rows = []
         for r in raw:
             try:
-                t = time.mktime(datetime.datetime.strptime(r[0].strip(), fmt).timetuple())
+                t = pdh_epoch(r[0], fmt, bias)
                 rows.append((t, [float(x) if x.strip() else 0.0 for x in r[1:]]))
             except (ValueError, IndexError):
                 continue
@@ -729,12 +749,14 @@ def paging_rows(path: Path, lo: float, hi: float) -> list:
     if not path.exists():
         return rows
     with open(path, newline="", encoding="utf-8", errors="replace") as f:
-        raw = [r for r in csv.reader(f)][1:]
+        raw = [r for r in csv.reader(f)]
+    bias = pdh_bias(raw[0][0]) if raw and raw[0] else None
+    raw = raw[1:]
     for fmt in ("%m/%d/%Y %H:%M:%S.%f", "%d/%m/%Y %H:%M:%S.%f"):
         rows = []
         for r in raw:
             try:
-                t = time.mktime(datetime.datetime.strptime(r[0].strip(), fmt).timetuple())
+                t = pdh_epoch(r[0], fmt, bias)
                 rows.append((t, float(r[1] or 0), float(r[2] or 0), float(r[3] or 0)))
             except (ValueError, IndexError):
                 continue
