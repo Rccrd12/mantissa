@@ -3620,6 +3620,30 @@ int main(int argc, char** argv) {
     }
 
     mem_mark("the expert cache and the graphs");
+    // The n-gram table into RAM when it fits next to everything above (the experts' RAM, the VRAM tier's copies,
+    // the graphs) with room to spare: each verify window then copies its rows out of RAM instead of waiting for the
+    // drive (on Colab's disk 1-6 ms a window, the whole gap to Strata on mixed prompts).  Read on a thread of its own
+    // while the rows keep coming from the drive.  MANTISSA_PLE_RAM=0 never, =1 whenever the RAM can be allocated.
+    if (!o.ple_gguf.empty() && ple_table.is_open()) {
+        const char* pr = std::getenv("MANTISSA_PLE_RAM");
+        // (Low memory, MANTISSA_SPILL=1, keeps the RAM for the PC's other programs: the table stays on the drive)
+        const char* sp = std::getenv("MANTISSA_SPILL");
+        const bool low_memory = sp != nullptr && *sp != 0 && std::atoi(sp) != 0;
+        const int want = pr != nullptr && *pr != 0 ? std::atoi(pr) != 0 : low_memory ? 0 : -1;
+        const unsigned long long table_mib = ple_table.table_bytes() >> 20;
+        const unsigned long long spare_mib = 6144 + (strata::core::qsa_kv_host_pending() >> 20);
+        const unsigned long long avail_mib = mem_sample().avail_mib;
+        if (want == 1 || (want == -1 && avail_mib >= table_mib + spare_mib)) {
+            if (ple_table.load_ram(err))
+                std::fprintf(stderr, "mantissa generate: n-gram table: reading its %.2f GiB into RAM (%.2f GiB available)\n",
+                             table_mib / 1024.0, avail_mib / 1024.0);
+            else
+                std::fprintf(stderr, "mantissa generate: n-gram table stays on the drive: %s\n", err.c_str());
+        } else if (want == -1) {
+            std::fprintf(stderr, "mantissa generate: n-gram table stays on the drive: %.2f GiB available, %.2f GiB needed "
+                                 "to hold it in RAM\n", avail_mib / 1024.0, (table_mib + spare_mib) / 1024.0);
+        }
+    }
     std::fprintf(stderr, "mantissa generate: session is up (engine %s)\n", STRATA_VERSION);
     auto run_head = [&](void* stream) -> bool {
         if (!native_head.loaded())

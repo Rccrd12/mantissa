@@ -181,6 +181,15 @@ public:
     /// plausible IQ4_NL, which is why the reader takes the offset from a real GGUF parse (`GgufFile`, the
     /// project's validated reader) and checks that the tensor exactly fills the rest of the file.
     bool open(const std::string& gguf_path, std::string& err);
+    /// Reads the whole table into RAM on a thread of its own (64 MiB sequential reads), while the rows keep coming
+    /// from the drive; the next gather after it is read takes it over, and every row is then a copy out of RAM: no
+    /// read from the drive while decoding, where each verify window waited for its rows (several ms a window on a
+    /// slow disk).  The RAM is allocated here, so false (with `err`) when it is not there.
+    bool load_ram(std::string& err);
+    uint64_t table_bytes() const;
+    bool in_ram() const;
+    /// 0 not asked, 1 reading, 2 in RAM, 3 the read failed (the rows stay on the drive)
+    int ram_state() const;
     void close();
     bool is_open() const;
     uint64_t rows() const;
@@ -206,6 +215,7 @@ public:
     PleIo mode() const;
 
 private:
+    void adopt_ram() const;   // takes over the table `load_ram` read, between tokens
     struct Impl;
     Impl* impl_ = nullptr;
 };
