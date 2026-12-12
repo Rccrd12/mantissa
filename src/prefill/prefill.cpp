@@ -1123,16 +1123,16 @@ bool hc_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, in
     return true;
 }
 
-// MANTISSA_PF_DENSE_MMQ=1: the layers' GGUF-native dense projections (GDN qkv / gate / out, attention q / k / v / out,
-// the shared expert) on the int8 tensor cores through llama.cpp's MMQ, as llama.cpp reads a prompt: the weights stay
-// in their blocks and the activations are rounded to q8_1 (per 32 values), where the default path dequantizes each
-// weight to FP16 and multiplies in FP16 with FP32 sums (cuBLAS).  The RTX 5070 Laptop's int8 tensor cores run about
-// 3x its FP16-with-FP32-sums rate (prefill-qwen4/misure-2026-12-06.md); Basalt 0.7.2 moved its Q8_0 dense products
-// the same way (W8A8, per-32 activation scales).  Projections that read the same rows share one rounding.  The rows go
-// in slices whose q8_1 image fits the dense scratch the FP16 path no longer needs.  The hyper-connection's down and
-// inject products (Q8_0 in the GGUF) go the same way from their BF16 rows.
+// The layers' GGUF-native dense projections (GDN qkv / gate / out, attention q / out) on the int8 tensor cores through
+// llama.cpp's MMQ, as llama.cpp reads a prompt: the weights stay in their blocks and the activations are rounded to q8_1
+// (per 32 values) straight from their FP16 rows, where the FP16 path dequantizes each weight and multiplies in FP16
+// with FP32 sums (cuBLAS).  The RTX 5070 Laptop's int8 tensor cores run about 3x its FP16-with-FP32-sums rate; Basalt
+// 0.7.2 moved its Q8_0 dense products the same way.  Projections that read the same rows share one rounding; the rows
+// go in slices whose q8_1 image fits the dense scratch.  On the 8 GB laptop (GSQ-RCO IQ3_XXS): 21K-token prompts
+// +4.4%, 6K +5.8%.  The shared expert (512 rows) and the hyper-connection products measured no faster: they stay.
+// MANTISSA_PF_DENSE_MMQ=0: the FP16 path for every projection (the A/B).
 bool dense_mmq_wanted() {
-    static const bool v = [] { const char* e = std::getenv("MANTISSA_PF_DENSE_MMQ"); return e != nullptr && e[0] == '1'; }();
+    static const bool v = [] { const char* e = std::getenv("MANTISSA_PF_DENSE_MMQ"); return e == nullptr || e[0] != '0'; }();
     return v;
 }
 struct DenseQ8 {
@@ -1298,7 +1298,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
     if (m.ids_identity != nullptr) mmq::iota(m.ids_identity, m.T * K + (int64_t) MMQ_IDS_PAD, m.cs);
-    // MANTISSA_PF_DENSE_MMQ: the dense projections through MMQ (dense_mmq), else the FP16 path
+    // the dense projections through MMQ (dense_mmq) unless MANTISSA_PF_DENSE_MMQ=0, else the FP16 path
     DenseQ8 dq;
     if (dense_mmq_wanted() && mmq::built() && m.ids_identity != nullptr && m.mmq_ctx) {
         if (m.dense_bounds == nullptr && cudaMalloc((void**) &m.dense_bounds, 16) == cudaSuccess)
@@ -1310,7 +1310,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         dq.bounds = m.dense_bounds;
         dq.stream = m.cs;
         if (static bool said = false; !said && (said = true))
-            std::fprintf(stderr, "mantissa prefill: dense projections on MMQ (int8 tensor cores, MANTISSA_PF_DENSE_MMQ)\n");
+            std::fprintf(stderr, "mantissa prefill: dense projections on MMQ (int8 tensor cores; MANTISSA_PF_DENSE_MMQ=0: FP16)\n");
     }
     // a native projection, or several over the same rows: MMQ when dense_mmq takes them, else each on the FP16 path
     auto nproj = [&](const uint16_t* X, int64_t T, std::initializer_list<std::pair<const core::WeightRef*, float*>> outs,
@@ -1730,11 +1730,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
                 normed = false;
                 pt.mark(kPfHcDown, cs);
-                // MANTISSA_PF_DENSE_MMQ: the down and inject products (both Q8_0, both from the normed rows) on MMQ in one
-                // rounding, before the up product (which may dequantize its weight into the same scratch)
-                const DenseOut hco[2] = {{wd, m.lo, 0}, {wi, m.inj, 0}};
-                const bool hc_mmq = core::hc_q8(wd) && core::hc_q8(wi) && dense_mmq(dq, m.xn16, true, T, hco, 2);
-                if (!hc_mmq && !hc_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
+                // (the down and inject products stay on BF16 cuBLAS: on MMQ, from the BF16 rows, they were 78 ms slower at
+                // 21K on the 8 GB laptop - 256 and 8 output rows over 8,192 columns keep few of its tiles busy)
+                if (!hc_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
                 gr_silu(m.lo, m.lo16, T, m.cs);
                 pt.mark(kPfHcUp, cs);
                 // the FP32 `mixed` has readers only in the MoE half (its activations) and at a --dflash2 tap
@@ -1758,7 +1756,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 }
                 if (!upmixed && !hc_proj(m.gemm, wu, m.lo16, m.gated, T, su, err)) return false;
                 pt.mark(kPfHcInj, cs);
-                if (!hc_mmq && !hc_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
+                if (!hc_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
                 } else if (gr_unfused()) {
