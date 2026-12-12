@@ -15,8 +15,8 @@
 <a href="docs/TROUBLESHOOTING.md"><b>Didn't work as expected?</b></a>
 </p>
 
-<p align="center"><img src="docs/media/mantissa-demo.gif" width="960" alt="Mantissa writing a Python script with Qwen4-35B-A3B GSQ-RCO IQ3_XXS at about 110 tok/s on an 8 GB laptop GPU, then its Monitor"><br>
-<sub>Real time, not sped up: Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop (8 GB) with 32 GB of RAM, temperature 1.0, Drafting Auto.</sub></p>
+<p align="center"><img src="docs/media/mantissa-demo.gif" width="960" alt="Mantissa writing a Python script with Qwen4-35B-A3B GSQ-RCO IQ3_XXS at about 114 tok/s on an 8 GB laptop GPU, then its Monitor"><br>
+<sub>Real time, not sped up: Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop (8 GB) with 32 GB of RAM, temperature 1.0, DFlash 2, recorded 2026-12-12.</sub></p>
 
 ## Why Mantissa
 

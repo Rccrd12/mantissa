@@ -1,6 +1,6 @@
 # How the README's GIF is recorded
 
-The take in `docs/media/mantissa-demo.gif` (commit `9699031`) was made this way, on the laptop the README measures.
+The take in `docs/media/mantissa-demo.gif` was made this way, on the laptop the README measures: commit `9699031` (2026-12-09, main b67bdb1, Drafting Auto, 110.7 tok/s), and again on 2026-12-12 with main 86d36706 and DFlash 2, the setup's default: 114 tok/s on the page while writing, 118-128 tok/s for the same prompt through the API without the browser (temperature 1.0 and 0, 3 answers each, 69-74% of the drafts kept); the CPU package under 60 C at the start and 66 C (median) during the take. A first try that day with the capture at full priority and no warm-up showed 37-40 tok/s cold and 76-83 warm.
 
 **Server.** `serve/server.py` with the app's Python and the engine built from the same commit, Qwen4-35B-A3B GSQ-RCO IQ3_XXS, a 64K context, NVFP4 KV, the app's drafting setting. The page's own sampling: temperature 1.0, top_p 0.95, top_k 20, Thinking Off chosen in the page before recording. One answer to the same prompt through the API just before the take warms the server; both speeds are read from `/metrics` and the server's log, not from the page.
 
