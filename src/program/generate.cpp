@@ -49,6 +49,7 @@
 #include "strata/core/dflash2.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/failure.hpp"
+#include "strata/prefill/chunk_grid.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/vram_mark.hpp"
 #include "strata/program/logits_selection.hpp"
@@ -3137,11 +3138,10 @@ int main(int argc, char** argv) {
             auto k_for = [&](int64_t c) { return ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, c) + blob - 1) / blob; };
             auto can_lend = [&](int64_t sl) {
                 const int64_t keep = std::min<int64_t>(128, std::max<int64_t>(16, sl / 8));   // (as lend_keep below)
-                if (o.prefill_auto) {
-                    for (const int64_t c : {8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256})
-                        if (k_for(c) + keep <= sl && k_for(c) * 100 <= 85 * sl) return true;
-                    return false;
-                }
+                if (o.prefill_auto)   // (the smallest chunk decides: the grid's and the list's are both 256)
+                    return strata::prefill::auto_chunk(8192, [&](int64_t c) {
+                               return k_for(c) + keep <= sl && k_for(c) * 100 <= 85 * sl;
+                           }) > 0;
                 for (int64_t c = o.prefill_chunk; c >= 256; c /= 2)
                     if (k_for(c) + keep <= sl) return true;
                 return false;
@@ -4257,7 +4257,8 @@ int main(int argc, char** argv) {
         return std::min(max_chunk, rounded);
     };
     // The prompt path's chunk and the slots it borrows for its buffers: the requested chunk halved until it fits,
-    // or with --prefill auto the largest of kAutoChunks whose buffers take at most kAutoLendPct % of the slots (a
+    // or with --prefill auto the largest multiple of 256 up to 8192 (Basalt's grid, chunk_grid.hpp; before, the
+    // largest of a list: 8192, 6144, 4096, ...) whose buffers take at most kAutoLendPct % of the slots (a
     // lent slot's expert is streamed during the prompt and refilled after it; measured on a 12 GB card, 32K Q2_0
     // prompt: 4096 791 tok/s, 6144 878, 8192 973 with 69% of the slots lent).  A request lends only what its own
     // prompt needs (Prefill::relayout), so a big chunk costs short prompts nothing.  0 = none fits.
@@ -4267,7 +4268,6 @@ int main(int argc, char** argv) {
     // streams in four times as often as at 2048.  Keeping 39, it lends 257 for chunks of 1024: 784-817 tok/s.
     const auto lend_keep = [&]() -> int64_t { return std::min<int64_t>(128, std::max<int64_t>(16, xcache.slots() / 8)); };
     auto plan_lend = [&](int64_t& chunk) -> int64_t {
-        static constexpr int64_t kAutoChunks[] = {8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256};
         // at 8192-token chunks nearly every expert streams anyway, so a lent slot costs little: 90% when the
         // copies are DMA from pinned RAM (Q2_0 8192 + a 384-slot ring: 1283 tok/s), 85% when host copies are the
         // limit (lending more only streams more through them).  MANTISSA_PREFILL_LEND_PCT overrides (tuning).
@@ -4278,11 +4278,13 @@ int main(int argc, char** argv) {
         }();
         auto slots_for = lend_slots;
         if (o.prefill_auto) {
-            for (const int64_t c : kAutoChunks) {
-                const int64_t k = slots_for(c);
-                if (k + lend_keep() <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots()) { chunk = c; return k; }
-            }
-            return 0;
+            const int64_t c = strata::prefill::auto_chunk(8192, [&](int64_t t) {
+                const int64_t k = slots_for(t);
+                return k + lend_keep() <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots();
+            });
+            if (c <= 0) return 0;
+            chunk = c;
+            return slots_for(c);
         }
         for (int64_t c = chunk; c >= 256; c /= 2) {
             const int64_t k = slots_for(c);
