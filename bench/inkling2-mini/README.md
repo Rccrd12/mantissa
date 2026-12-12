@@ -57,7 +57,7 @@ The `plug and play` line it printed: `14.71 GiB of experts, 6.84 GiB free, host 
 
 ### 2026-12-12: Mantissa 2.0.2 dev on the laptop
 
-`mantissa-ik2` built from `main` at `86d3670`, driver 621.47, plug and play, UD-Q4_K_XL, a 128K context, 512 greedy tokens, no drafter, the same three prompts. Each row is the median of 3 runs; the 4 GB rows hold the rest of the VRAM with `IK2_BALLAST_MIB`. GPU power and CPU package temperature were logged every second (nvidia-smi and HWiNFO).
+`mantissa-ik2` built from `main` at `86d3670`, driver 621.47, plug and play, UD-Q4_K_XL, a 128K context, 512 greedy tokens, no drafter, the same three prompts. Each row is the median of 3 runs; the 4 GB rows hold 3,300 MiB of the VRAM with `IK2_BALLAST_MIB=3300`, which leaves 3.62 GiB free at load against 6.84 GiB. GPU power and CPU package temperature were logged every second (nvidia-smi and HWiNFO).
 
 | Card | Prompt | Reading | Decode | GPU W, median / max | CPU °C, median / max |
 |---|---:|---:|---:|---:|---:|
