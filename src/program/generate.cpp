@@ -6106,8 +6106,13 @@ int main(int argc, char** argv) {
                 draft_accepted += a;
                 first_window = false;
                 bool eos = false;
+                // the window's lines go out in one write: stdout is unbuffered, and a write to the server's pipe a token
+                // cost ~2.4 ms on Windows (MANTISSA_DECODE_TIMING's "tokens out", Qwen3.8 on the 8 GB laptop)
+                std::string out_lines;
                 for (int i = 0; i <= a && produced_n < max_new && !eos; ++i) {
-                    std::printf("T %d\n", (int) outv[(size_t) i]);
+                    char tl[24];
+                    std::snprintf(tl, sizeof tl, "T %d\n", (int) outv[(size_t) i]);
+                    out_lines += tl;
                     strata::core::progress_beat();
                     ++produced_n;
                     if (o.suffix_draft > 0) sfx.append(outv[(size_t) i]);
@@ -6123,7 +6128,8 @@ int main(int argc, char** argv) {
                     const int64_t h = drive.d.cache_hits - decode_hits0;
                     const int64_t look = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused - decode_look0;
                     const int64_t staged = (from_gguf ? gguf_src.staged() + gguf_src.installed() : arena_src.file_reads()) - staged0;
-                    std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=0 "
+                    char sl[512];
+                    std::snprintf(sl, sizeof sl, "STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=0 "
                                 "vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f "
                                 "disk_gb=%.1f draft_acc=%lld draft_off=%lld\n",
                                 nt / std::max(1e-9, el), 1000.0 * el / nt, (double) h / (double) std::max<int64_t>(1, look),
@@ -6136,7 +6142,9 @@ int main(int argc, char** argv) {
                                 (double) xcache.bytes() / 1073741824.0,
                                 std::max(0.0, qwen_all_gb - (double) xcache.bytes() / 1073741824.0 - qwen_ram_gb),
                                 (long long) draft_accepted, (long long) draft_offered);
+                    out_lines += sl;
                 }
+                if (!out_lines.empty()) std::fwrite(out_lines.data(), 1, out_lines.size(), stdout);
                 std::fflush(stdout);
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();

@@ -960,7 +960,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int64_t i0 = distinct[q];
                 const int32_t e = ids[i0];
                 if (e < 0 || e >= d.n_expert || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
-                if (d.src->blob(d.layers, e) == nullptr || !d.src->pinned(d.layers, e)) continue;
+                // (only one the RAM holds now: blob() would wait for one still being read from the file, and the
+                // GPU's plan with it)
+                if (!d.src->stable(d.layers, e) || !d.src->pinned(d.layers, e) || d.src->blob(d.layers, e) == nullptr) continue;
                 int c = 0;
                 for (int64_t i = i0; i < n; ++i) c += first_of[i] == i0;
                 cand[nc] = q;
@@ -987,9 +989,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
                 } else {
-                    if ((rows_first ? by_rows[q] != 0 : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
+                    if ((rows_first ? by_rows[q] != 0 : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64 &&
+                        d.src->stable(d.layers, e) && d.src->pinned(d.layers, e)) {   // (not one still being read)
                         const uint8_t* src = d.src->blob(d.layers, e);
-                        if (src != nullptr && d.src->pinned(d.layers, e)) {
+                        if (src != nullptr) {
                             kd = 1;
                             dma_src[fetches] = src;
                             pcie_i0[fetches] = i0;
