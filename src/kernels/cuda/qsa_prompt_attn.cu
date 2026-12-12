@@ -1414,7 +1414,13 @@ __device__ __forceinline__ void pair_merge(int a, int b, int& ca, int& cb, int l
     if (eb) { uc[rb] = b; um[rb] = 2; }
     const int e = __popc(__ballot_sync(0xffffffffu, ea)) + __popc(__ballot_sync(0xffffffffu, eb));
     // a lane can emit both its a and its b
-    const int vmax = __reduce_max_sync(0xffffffffu, max(ea ? a : -1, eb ? b : -1));
+    int vmax = max(ea ? a : -1, eb ? b : -1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    vmax = __reduce_max_sync(0xffffffffu, vmax);
+#else   // (__reduce_max_sync is sm_80+; the builds for older cards compile this kernel too)
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) vmax = max(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+#endif
     ca += __popc(__ballot_sync(0xffffffffu, va && a <= vmax));
     cb += __popc(__ballot_sync(0xffffffffu, vb && b <= vmax));
     __syncwarp();
