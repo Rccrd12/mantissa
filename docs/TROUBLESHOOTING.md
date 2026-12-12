@@ -4,6 +4,9 @@ The usual causes of slow answers, a short context, crashes, a model that won't l
 and a stuttering PC, what to do about each, and how to tell us when none of it helps. Back to the
 [README](../README.md).
 
+In the app, **Settings › Help** has the same in short: what looks wrong on this PC right now, each problem's causes with
+the button that fixes it, and the report to attach.
+
 Look at the **Monitor** first: it shows the speed of each answer, where the experts live (VRAM, RAM, disk) and how
 full the GPU is. Most of what follows starts from what it shows.
 
@@ -19,7 +22,7 @@ What to expect: on an 8 GB RTX 5070 Laptop with 32 GB of RAM, Qwen4-35B-A3B GSQ-
 | **The GPU's memory is full.** On Windows the driver moves GPU memory to system RAM instead of failing, and the decode falls to a few tok/s, often from the second answer on. | Close other programs that use the GPU (games, another model server, a browser with heavy tabs). Raise **VRAM kept free** on the Models page (Engine settings), or `--vram-reserve-mib 1500` in the config's `"args"`. |
 | **The RAM is full.** The experts that don't fit on the GPU need their RAM: 11.3 GiB for Qwen4 GSQ-RCO IQ3_XXS, 16.2 GiB for UD-IQ4_XS. With UD-IQ4_XS on a 32 GB PC Windows starts paging the engine out. | Switch to GSQ-RCO IQ3_XXS on the Models page (it is what the setup recommends under 10 GB of VRAM), or close programs that hold a lot of RAM. |
 | **16 GB of RAM.** Part of the experts is read from the SSD as the answer needs them. | Expected: Qwen4 GSQ-RCO IQ3_XXS decodes 33-38 tok/s in a conversation there. Keep the model on an NVMe SSD, not a hard disk or a USB drive. [The numbers](models/qwen4-35b-a3b.md#when-the-ram-is-short) |
-| **The first answers after a load, or a new topic.** The VRAM cache learns which experts the conversation uses. | Expected: it speeds up over the next answers, and remembers what it learned for the next start. |
+| **A new topic.** The VRAM cache learns which experts the conversation uses. | Expected: it speeds up over the next answers. After a load the [warm start](SETTINGS.md#a-warm-start) already brings back the experts the last runs used. |
 | **A long conversation.** Each token reads the whole context. | Expected: Qwen4 UD-IQ4_XS decodes 50-54 tok/s at 120K tokens. Start a new chat for a new task. |
 | **Drafting off.** | Set **Drafting** to Auto on the Models page (Engine settings). Without it the model writes one token at a time. |
 | **Someone else's GGUF** (a fine-tune, a custom quant). | Not measured by Mantissa: it may be slower, and the drafters, trained on Qwen's own weights, may guess fewer of its tokens. Compare with one of the listed quants. |

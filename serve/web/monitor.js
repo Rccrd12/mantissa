@@ -582,7 +582,7 @@ const METRICS = [
 // where a card slows itself to cool off: its own limit as its driver gives it (NVML), else 87 °C, where most do; warm
 // from 7 °C before
 const HOT = 87;
-const hotOf = (r) => (r && r.temp_slow) || HOT;
+export const hotOf = (r) => (r && r.temp_slow) || HOT;
 // "Intel(R) Xeon(R) Processor @ 2.30GHz" -> "Intel Xeon"
 const cpuName = (s) => String(s || "").replace(/\((R|TM)\)/gi, "").replace(/\s+@.*$/, "").replace(/\b(CPU|Processor)\b/g, "")
   .replace(/\s+\d+-Core.*$/i, "").replace(/\s+/g, " ").trim();

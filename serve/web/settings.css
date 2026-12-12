@@ -310,6 +310,29 @@
 .report { margin: 0 0 16px; max-height: 360px; overflow: auto; padding: 12px 14px; border-radius: var(--mt-r-ctl, 8px); background: var(--st-code-bg);
           color: var(--st-code-ink); font-family: var(--st-font-mono); font-size: var(--st-fs-xs); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 
+/* ---------------------------------------------------------------- Help */
+/* what looks wrong now: the row's tile in its tone */
+.help-check--ok .set-tile { color: var(--st-ok); background: var(--st-ok-tint); }
+.help-check--info .set-tile { color: var(--st-info-text); background: var(--st-info-tint); }
+.help-check--warn .set-tile { color: var(--st-warn-text); background: var(--st-warn-tint); }
+.help-check--danger .set-tile { color: var(--st-danger-text); background: var(--st-danger-tint); }
+/* the usual problems: a row that opens on its causes, each a line with the button that fixes it */
+.help-item > summary { display: flex; align-items: center; gap: 14px; min-height: 68px; padding: 14px 0; list-style: none; cursor: pointer; }
+.help-item > summary::-webkit-details-marker { display: none; }
+.help-item > summary:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--st-focus); border-radius: var(--mt-r-ctl, 8px); }
+.help-item > summary .chev { flex: none; color: var(--st-ink-muted); transform: rotate(-90deg); transition: transform var(--st-dur); }
+.help-item[open] > summary .chev { transform: none; }
+.help-fixes { margin: 0; padding: 0 0 8px 46px; list-style: none; display: flex; flex-direction: column; }
+.help-fix { display: flex; align-items: center; gap: 14px; padding: 11px 0; }
+.help-fix + .help-fix { box-shadow: inset 0 1px 0 var(--st-hair); }
+.help-fix__text { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; line-height: 1.45; font-size: 13px; color: var(--st-ink-muted); }
+.help-fix__text b { display: flex; align-items: center; gap: 6px; font-size: 13.5px; font-weight: 600; color: var(--st-ink); }
+.help-fix__tip { display: inline-grid; place-items: center; color: var(--st-ink-muted); cursor: help; border-radius: 50%; }
+.help-fix__tip:hover, .help-fix__tip:focus-visible { color: var(--st-ink); outline: none; }
+.help-fix__acts { flex: none; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.help-more { display: flex; padding: 0 0 14px 36px; }
+.help-item .report { margin-left: 46px; }
+
 /* ---------------------------------------------------------------- Usage and savings */
 /* the total, and each model's share of it */
 .hero { display: grid; grid-template-columns: 300px minmax(0, 1fr); padding: 0; }
@@ -415,6 +438,11 @@
                      background: var(--st-bg); animation: none; }
   .set-nav, .set-panel { height: 100%; border-radius: 0; background: var(--st-bg); }
   .settings.is-list .set-panel, .settings:not(.is-list) .set-nav { display: none; }
+  .help-fixes { padding-left: 0; }
+  .help-fix { flex-wrap: wrap; gap: 8px 14px; }
+  .help-fix__acts { justify-content: flex-start; }
+  .help-more { padding-left: 0; }
+  .help-item .report { margin-left: 0; }
   /* the list of pages: a big title and the close button under the notch's room, then a card per group */
   .set-nav { gap: 0; padding: calc(12px + env(safe-area-inset-top)) 16px calc(32px + env(safe-area-inset-bottom)); }
   .set-nav__top { padding: 0 0 14px 6px; }

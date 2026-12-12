@@ -23,8 +23,9 @@ function App() {
   useStore();
   const phone = isPhone();
   useEffect(() => {
-    // the address follows the view: #monitor, #models, #settings (an old #about opens Settings' About)
-    const want = S.view === "monitor" ? "#monitor" : S.view === "models" ? "#models" : S.settings ? "#settings" : "";
+    // the address follows the view: #monitor, #models, #help, #settings (an old #about opens Settings' About)
+    const want = S.view === "monitor" ? "#monitor" : S.view === "models" ? "#models" : S.settings === "help" ? "#help"
+      : S.settings ? "#settings" : "";
     if (location.hash !== want) history.replaceState(null, "", want || location.pathname + location.search);
   });
   const page = S.view === "monitor" ? html`<${MonitorPage}/>` : S.view === "models" ? html`<${ModelsPage}/>` : html`<${ChatPage}/>`;
@@ -98,11 +99,14 @@ document.addEventListener("keydown", (e) => {
 let wasPhone = isPhone();
 addEventListener("resize", () => { if (isPhone() !== wasPhone) { wasPhone = isPhone(); S.drawer = false; S.savedSheet = false; emit(); } });
 
-// the address: #monitor, #models, #settings, #about
+// the address: #monitor, #models, #settings, #help, #about
 function route() {
   const h = location.hash.slice(1);
   if (h === "monitor" || h === "models") showView(h);
-  else if (h === "settings" || h === "about") { S.view = S.view === "monitor" || S.view === "models" ? S.view : "chat"; openSettings(h === "about" ? "about" : "general"); }
+  else if (h === "settings" || h === "about" || h === "help") {
+    S.view = S.view === "monitor" || S.view === "models" ? S.view : "chat";
+    openSettings(h === "settings" ? "general" : h);
+  }
   else if (!h && (S.view === "monitor" || S.view === "models")) showView("chat");
 }
 addEventListener("hashchange", route);

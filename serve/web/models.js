@@ -275,6 +275,14 @@ async function tuneModel(m) {
     toast("error", "Not tuned", e.message, 8000);
   }
 }
+// Settings' Help: Tune for this PC on the running model, from the Models page (its sheet where Mantissa can't restart it)
+export async function tuneRunning() {
+  showView("models");
+  if (!MS.data) await loadModels();
+  const m = MS.data && MS.data.models.find((x) => x.running);
+  if (m && MS.data.restarts) tuneModel(m);
+  else if (m) openSheet(m, "engine");
+}
 // what the last tuning found, under Tune for this PC
 function tunedLine() {
   const t = MS.data && MS.data.tuned;

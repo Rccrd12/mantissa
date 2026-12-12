@@ -28,6 +28,12 @@ measured by Mantissa. A dense model is refused. `ollama pull hf.co/ORG/NAME:QUAN
 
 **A new version says what changed, in the page's top right corner.** The note that a release is out is now a card there, beside the header's menu: the release's main changes, a link to all of them, Later and Update now. Later folds it into an Update button in the same place, and while Mantissa updates the card shows the download and the restart. The list is the release notes' opening sentence, or their `## Highlights` list when they have one (`serve/update.py`, `highlights`).
 
+**Help in the app.** Settings › Help brings [Didn't work as expected?](docs/TROUBLESHOOTING.md) into the app, shorter:
+what looks wrong on this PC right now (the RAM almost full, experts kept off the GPU by Windows' page file, a hot GPU,
+drafting off, the model not loaded or never tuned), the six usual problems, each cause in a sentence with the button
+that fixes it (Engine settings, Tune for this PC, Context size, the block on Chinese characters...), only the causes
+that apply to this PC's system, RAM and models, and the report and GitHub's forms for when none helps. `#help` opens it.
+
 **Qwen4-35B-A3B on cards from 16 GB: prompts read 15-20% faster.** The setup now gives every card `--prefill auto`,
 the largest prompt chunk the expert cache can lend, as it already did up to 12 GB; from 16 GB it wrote chunks of 2048.
 Measured on a cloud RTX PRO 6000 acting as 16, 24 and 96 GB cards (UD-IQ4_XS, DFlash 2, before 2.0.1's fused prompt
