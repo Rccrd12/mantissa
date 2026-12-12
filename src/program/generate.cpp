@@ -5902,16 +5902,21 @@ int main(int argc, char** argv) {
             // MANTISSA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("MANTISSA_DECODE_TIMING") != nullptr;
             struct DecSnap {
-                double wait, pool, host, plan, actq, jobs, run;
-                int64_t misses, entries, hits, pcie;
+                double wait, pool, host, plan, actq, jobs, run, begin, publish, blob;
+                int64_t misses, entries, hits, pcie, staged, installed, sync_reads;
             };
             auto dec_snap = [&]() {
                 return DecSnap{ver.ms_wait, ver.ms_pool, ver.ms_host, drive.d.ms_plan, drive.d.ms_actq, drive.d.ms_jobs,
-                               drive.d.ms_run, drive.d.multi_misses, drive.d.multi_entries, drive.d.cache_hits,
-                               drive.d.pcie_experts};
+                               drive.d.ms_run, drive.d.ms_begin, drive.d.ms_publish, drive.d.ms_blob,
+                               drive.d.multi_misses, drive.d.multi_entries, drive.d.cache_hits, drive.d.pcie_experts,
+                               from_gguf ? gguf_src.staged() : 0, from_gguf ? gguf_src.installed() : 0,
+                               from_gguf ? gguf_src.sync_reads() : 0};
             };
             const DecSnap ds0 = dec_snap();
             double dt_run = 0, dt_commit = 0, dt_draft = 0, dt_join = 0, dt_adapt = 0;
+            // (MANTISSA_DECODE_TIMING: the commit/emit part, by step - the drafter's context, its next block, the
+            // verifier's commit, the tokens out)
+            double dt_dfc = 0, dt_dfd = 0, dt_vc = 0;
             int64_t dec_windows = 0, dec_T = 0;
             const int64_t decode_hits0 = drive.d.cache_hits;
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
@@ -6067,9 +6072,12 @@ int main(int argc, char** argv) {
                 bool df_launched = false;
                 const bool df_next = s_both ? will_draft && dswitch.next() == strata::spec::DraftSwitch::kDflash2 : s_df;
                 const bool mtp_next = s_mtp && !df_next && !lookup_alone;
+                const Clock::time_point tc0 = Clock::now();
+                Clock::time_point tc1 = tc0;
                 if (s_df) {
                     if (df_now && !from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
                     bool ok = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
+                    tc1 = Clock::now();
                     if (ok && will_draft && df_next) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
                     if (!ok) {
                         if (adapt_thr.joinable()) adapt_thr.join();
@@ -6078,6 +6086,9 @@ int main(int argc, char** argv) {
                     }
                 }
                 const bool defer = will_draft && (s_mtp || s_df) && strata::core::Verifier::defer_enabled();
+                const Clock::time_point tc2 = Clock::now();
+                if (s_df) { dt_dfc += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+                            dt_dfd += std::chrono::duration<double, std::milli>(tc2 - tc1).count(); }
                 if (!ver.commit(a + 1, err, defer) ||
                     (defer && mtp_next && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
                     if (adapt_thr.joinable()) adapt_thr.join();
@@ -6088,6 +6099,7 @@ int main(int argc, char** argv) {
                     cancelled = true;   // the session is between two windows: the next request reads it again
                     break;
                 }
+                dt_vc += std::chrono::duration<double, std::milli>(Clock::now() - tc2).count();
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
                 draft_offered += T - 1;
@@ -6257,6 +6269,16 @@ int main(int argc, char** argv) {
                              (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w, (d1.run - ds0.run) / w,
                              (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w, (d1.misses - ds0.misses) / (w * L),
                              (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L));
+                std::fprintf(stderr, "mantissa decode timing: plan %.2f = begin_layer %.2f + publish/fetch %.2f + the rest; "
+                                     "jobs' blob waits %.2f; experts read from the file %.2f per window (%.2f into the RAM "
+                                     "tier, %.2f outside the stagers); commit/emit %.2f = drafter context %.2f + its block "
+                                     "%.2f + verifier commit %.2f + tokens out %.2f (ms/window)\n",
+                             (d1.plan - ds0.plan) / w, (d1.begin - ds0.begin) / w, (d1.publish - ds0.publish) / w,
+                             (d1.blob - ds0.blob) / w,
+                             (double) (d1.staged - ds0.staged + d1.installed - ds0.installed) / w,
+                             (double) (d1.installed - ds0.installed) / w, (double) (d1.sync_reads - ds0.sync_reads) / w,
+                             dt_commit / w, dt_dfc / w, dt_dfd / w, dt_vc / w,
+                             (dt_commit - dt_dfc - dt_dfd - dt_vc) / w);
                 std::fprintf(stderr, "mantissa decode timing: between windows %.2f ms/window (of it, waiting for the adaptive "
                                      "tier %.2f); the adaptive tier's thread ran %.2f ms/window; commit deferred: %s\n",
                              (decode_ms - dt_run - dt_commit - dt_draft) / w, dt_join / w, dt_adapt / w,
