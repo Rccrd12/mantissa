@@ -92,14 +92,80 @@ __global__ void bounds_one_kernel(int32_t* dst, int32_t rows) {
     if (threadIdx.x == 0) { dst[0] = 0; dst[1] = rows; }
 }
 
-__global__ void half_to_float_kernel(const __half* __restrict__ x, float* __restrict__ y, int64_t n) {
-    const int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    if (i + 3 < n) {
-        const __half2 a = *(const __half2*) (x + i), b = *(const __half2*) (x + i + 2);
-        const float2 fa = __half22float2(a), fb = __half22float2(b);
-        *(float4*) (y + i) = make_float4(fa.x, fa.y, fb.x, fb.y);
-    } else {
-        for (int64_t j = i; j < n; ++j) y[j] = __half2float(x[j]);
+// quantize_mmq_q8_1 (ggml-cuda quantize.cu, MIT) reading 16-bit rows (FP16 or BF16) instead of FP32 ones: the same
+// blocks, scales and sums, without an FP32 copy of the rows.  Rows are not gathered (no ids), one channel.
+template <mmq_q8_1_ds_layout ds_layout, bool bf16>
+__global__ void quantize16_mmq_q8_1(const uint16_t* __restrict__ x, void* __restrict__ vy, const int64_t ne00,
+                                    const int64_t s01, const int64_t ne0, const int ne1) {
+    constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
+    constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= ne0) return;
+    float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (i0 < ne00) {
+        const uint2 u = *(const uint2*) (x + (int64_t) blockIdx.x * s01 + i0);   // four 16-bit values
+        float2 a, b;
+        if constexpr (bf16) {
+            a = __bfloat1622float2(*(const __nv_bfloat162*) &u.x);
+            b = __bfloat1622float2(*(const __nv_bfloat162*) &u.y);
+        } else {
+            a = __half22float2(*(const __half2*) &u.x);
+            b = __half22float2(*(const __half2*) &u.y);
+        }
+        xi = make_float4(a.x, a.y, b.x, b.y);
+    }
+    block_q8_1_mmq* y = (block_q8_1_mmq*) vy;
+    const int64_t k_block = i0 / QK8_1_MMQ;
+    const int64_t iqs = i0 % QK8_1_MMQ;
+    float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
+#pragma unroll
+    for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    float sum = 0.0f;
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        sum = xi.x + xi.y + xi.z + xi.w;
+#pragma unroll
+        for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1)
+            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+    }
+    const float d_inv = 127.0f / amax;
+    char4 q;
+    q.x = roundf(xi.x * d_inv);
+    q.y = roundf(xi.y * d_inv);
+    q.z = roundf(xi.z * d_inv);
+    q.w = roundf(xi.w * d_inv);
+    const float d = 1.0f / d_inv;
+    const int64_t ib = k_block * ne1 + blockIdx.x;
+    char4* yqs4 = (char4*) y[ib].qs;
+    yqs4[iqs / 4] = q;
+    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
+        if (iqs % 16 == 0 && iqs < 96) {
+            y[ib].d2s6[2 + iqs / 16] = sum;
+            if (iqs % 64 == 0) y[ib].d2s6[iqs / 64] = d;
+        }
+    } else if (iqs % 32 == 0) {
+        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) y[ib].ds4[iqs / 32] = make_half2(d, sum);
+        else y[ib].d4[iqs / 32] = d;
+    }
+}
+
+template <bool bf16>
+void quantize16_launch(const uint16_t* x, void* xq, ggml_type t, int64_t cols, int64_t ld, int64_t rows, cudaStream_t st) {
+    const int64_t ne0 = pad512(cols);
+    const dim3 grid((unsigned) rows, (unsigned) ((ne0 + 4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ)), 1);
+    const dim3 block(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    switch (mmq_get_q8_1_ds_layout(t)) {
+        case MMQ_Q8_1_DS_LAYOUT_D4:
+            quantize16_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, bf16><<<grid, block, 0, st>>>(x, xq, cols, ld, ne0, (int) rows);
+            break;
+        case MMQ_Q8_1_DS_LAYOUT_DS4:
+            quantize16_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, bf16><<<grid, block, 0, st>>>(x, xq, cols, ld, ne0, (int) rows);
+            break;
+        case MMQ_Q8_1_DS_LAYOUT_D2S6:
+            quantize16_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6, bf16><<<grid, block, 0, st>>>(x, xq, cols, ld, ne0, (int) rows);
+            break;
+        default:
+            ck(cudaErrorInvalidValue, "quantize16: layout");
     }
 }
 
@@ -288,11 +354,11 @@ void bounds_one(int32_t* dst, int64_t rows, void* stream) {
     ck(cudaGetLastError(), "bounds_one");
 }
 
-void half_to_float(const uint16_t* x, float* y, int64_t n, void* stream) {
-    if (n <= 0) return;
-    // four values a thread: x and y are 16-byte aligned rows of a multiple of 4 values (the dense products' inputs)
-    half_to_float_kernel<<<blocks((n + 3) / 4), 256, 0, (cudaStream_t) stream>>>((const __half*) x, y, n);
-    ck(cudaGetLastError(), "half_to_float");
+void quantize16(const uint16_t* x, bool bf16, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream) {
+    if (rows <= 0) return;
+    if (bf16) quantize16_launch<true>(x, xq, (ggml_type) t, cols, ld, rows, (cudaStream_t) stream);
+    else quantize16_launch<false>(x, xq, (ggml_type) t, cols, ld, rows, (cudaStream_t) stream);
+    ck(cudaGetLastError(), "quantize16");
 }
 
 void iota(int32_t* dst, int64_t n, void* stream) {

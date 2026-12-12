@@ -66,7 +66,7 @@ void gather_strata_q2(const uint8_t*, void*, void*, void*) {}
 void swiglu(const float*, float*, int64_t, int64_t, bool, void*) {}
 void iota(int32_t*, int64_t, void*) {}
 void bounds_one(int32_t*, int64_t, void*) {}
-void half_to_float(const uint16_t*, float*, int64_t, void*) {}
+void quantize16(const uint16_t*, bool, void*, int, int64_t, int64_t, int64_t, void*) {}
 bool set_whole_tiles(bool) { return false; }
 bool whole_tiles() { return false; }
 }  // namespace strata::prefill::mmq
@@ -1129,7 +1129,8 @@ bool hc_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, in
 // weight to FP16 and multiplies in FP16 with FP32 sums (cuBLAS).  The RTX 5070 Laptop's int8 tensor cores run about
 // 3x its FP16-with-FP32-sums rate (prefill-qwen4/misure-2026-12-06.md); Basalt 0.7.2 moved its Q8_0 dense products
 // the same way (W8A8, per-32 activation scales).  Projections that read the same rows share one rounding.  The rows go
-// in slices that fit the dense scratch the FP16 path no longer needs (FP32 rows, then their q8_1 image).
+// in slices whose q8_1 image fits the dense scratch the FP16 path no longer needs.  The hyper-connection's down and
+// inject products (Q8_0 in the GGUF) go the same way from their BF16 rows.
 bool dense_mmq_wanted() {
     static const bool v = [] { const char* e = std::getenv("MANTISSA_PF_DENSE_MMQ"); return e != nullptr && e[0] == '1'; }();
     return v;
@@ -1148,9 +1149,9 @@ struct DenseOut {
     float* y;
     int64_t ldy;   // 0: the matrix's rows
 };
-// Y_i[T, rows_i] = X[T, K] . W_i^T for n weights over the same FP16 rows X.  false: not taken (a type MMQ lacks,
-// different widths, no scratch); nothing was launched, the caller runs the FP16 path.
-bool dense_mmq(const DenseQ8& d, const uint16_t* X, int64_t T, const DenseOut* outs, int n) {
+// Y_i[T, rows_i] = X[T, K] . W_i^T for n weights over the same 16-bit rows X (FP16, or BF16 with `bf16`).  false: not
+// taken (a type MMQ lacks, different widths, no scratch); nothing was launched, the caller runs the FP16 / BF16 path.
+bool dense_mmq(const DenseQ8& d, const uint16_t* X, bool bf16, int64_t T, const DenseOut* outs, int n) {
     if (!d.on() || n <= 0 || T <= 0) return false;
     const int64_t K = outs[0].w->ne0;
     for (int i = 0; i < n; ++i) {
@@ -1158,23 +1159,20 @@ bool dense_mmq(const DenseQ8& d, const uint16_t* X, int64_t T, const DenseOut* o
         if (w->native_data == nullptr || !mmq::supported(w->native_type) || w->ne0 != K || w->ne1 <= 0 || K % 256 != 0)
             return false;
     }
-    const auto al = [](size_t b) { return (b + 255) & ~(size_t) 255; };
-    // rows a slice: its FP32 rows and their q8_1 image in the scratch
+    // rows a slice: their q8_1 image in the scratch
     int64_t R = T;
-    while (R > 0 && al((size_t) R * K * 4) + al(mmq::q8_bytes(R, K)) > d.scratch_bytes) R = R > 64 ? R / 2 : 0;
+    while (R > 0 && mmq::q8_bytes(R, K) > d.scratch_bytes) R = R > 64 ? R / 2 : 0;
     if (R <= 0) return false;
-    float* xf = (float*) d.scratch;
-    void* xq = d.scratch + al((size_t) R * K * 4);
+    void* xq = d.scratch;
     for (int64_t a = 0; a < T; a += R) {
         const int64_t r = std::min(R, T - a);
-        mmq::half_to_float(X + a * K, xf, r * K, d.stream);
         mmq::bounds_one(d.bounds, r, d.stream);
         int qtype = -1;
         for (int i = 0; i < n; ++i) {
             const core::WeightRef* w = outs[i].w;
             // the q8_1 image's layout follows the weight type: once a type, again only when it changes
             if (w->native_type != qtype) {
-                mmq::quantize(xf, nullptr, xq, w->native_type, K, K, r, d.stream);
+                mmq::quantize16(X + a * K, bf16, xq, w->native_type, K, K, r, d.stream);
                 qtype = w->native_type;
             }
             const int64_t ldy = outs[i].ldy > 0 ? outs[i].ldy : w->ne1;
@@ -1320,7 +1318,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         DenseOut o[4];
         int n = 0;
         for (const auto& pr : outs) o[n++] = DenseOut{pr.first, pr.second, ldy};
-        if (dense_mmq(dq, X, T, o, n)) return true;
+        if (dense_mmq(dq, X, false, T, o, n)) return true;
         auto nm = names.begin();
         for (int i = 0; i < n; ++i, ++nm)
             if (!native_proj(m.gemm, o[i].w, X, o[i].y, T, v.name(*nm), err, ldy)) return false;
@@ -1732,7 +1730,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
                 normed = false;
                 pt.mark(kPfHcDown, cs);
-                if (!hc_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
+                // MANTISSA_PF_DENSE_MMQ: the down and inject products (both Q8_0, both from the normed rows) on MMQ in one
+                // rounding, before the up product (which may dequantize its weight into the same scratch)
+                const DenseOut hco[2] = {{wd, m.lo, 0}, {wi, m.inj, 0}};
+                const bool hc_mmq = core::hc_q8(wd) && core::hc_q8(wi) && dense_mmq(dq, m.xn16, true, T, hco, 2);
+                if (!hc_mmq && !hc_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
                 gr_silu(m.lo, m.lo16, T, m.cs);
                 pt.mark(kPfHcUp, cs);
                 // the FP32 `mixed` has readers only in the MoE half (its activations) and at a --dflash2 tap
@@ -1756,7 +1758,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 }
                 if (!upmixed && !hc_proj(m.gemm, wu, m.lo16, m.gated, T, su, err)) return false;
                 pt.mark(kPfHcInj, cs);
-                if (!hc_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
+                if (!hc_mmq && !hc_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
                 } else if (gr_unfused()) {
@@ -1807,9 +1809,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                           *wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
-                    if (!nproj(m.mixed_h, T, {{wk, m.Kc}, {wv, m.Vc}, {wq, m.Qf}}, v,
-                               {"attn_k.weight", "attn_v.weight", "attn_q.weight"}))
-                        return false;
+                    // (attn_k / attn_v are BF16 in GSQ-RCO: the FP16 path; attn_q on its own to MMQ)
+                    if (!nproj(m.mixed_h, T, {{wk, m.Kc}, {wv, m.Vc}}, v, {"attn_k.weight", "attn_v.weight"})) return false;
+                    if (!nproj(m.mixed_h, T, {{wq, m.Qf}}, v, {"attn_q.weight"})) return false;
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
                     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
                     rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
@@ -2008,10 +2010,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs);
                     // the shared expert and its scalar gate
-                    if (!nproj(m.mixed_h, T, {{wsg, m.sgate}, {wsu, m.sup}}, v, {"ffn_gate_shexp.weight", "ffn_up_shexp.weight"}))
-                        return false;
+                    // the shared expert stays on the FP16 path: its 512-row products measured no faster on MMQ
+                    if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
+                    if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
                     swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
-                    if (!nproj(m.sh_h, T, {{wsd, m.shared}}, v, {"ffn_down_shexp.weight"})) return false;
+                    if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
                     if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                     m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                     // the routed experts: the layer's formats and route

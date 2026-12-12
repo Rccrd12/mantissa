@@ -4278,9 +4278,26 @@ int main(int argc, char** argv) {
         }();
         auto slots_for = lend_slots;
         if (o.prefill_auto) {
-            for (const int64_t c : kAutoChunks) {
-                const int64_t k = slots_for(c);
-                if (k + lend_keep() <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots()) { chunk = c; return k; }
+            const auto fits = [&](int64_t c, int64_t& k) {
+                k = slots_for(c);
+                return k + lend_keep() <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots();
+            };
+            // The largest chunk on a 256-token grid between two of kAutoChunks (Basalt sizes its chunk the same way):
+            // the list alone fell from 6144 to 4096 on the 8 GB laptop once #137 left room for the drafter (2,622
+            // slots, not 2,924), and 21K-token prompts read 4.6% slower.  MANTISSA_PREFILL_GRID=0: the list (the A/B).
+            static const bool grid = [] { const char* v = std::getenv("MANTISSA_PREFILL_GRID"); return v == nullptr || v[0] != '0'; }();
+            for (size_t i = 0; i < sizeof kAutoChunks / sizeof kAutoChunks[0]; ++i) {
+                const int64_t c = kAutoChunks[i];
+                int64_t k = 0;
+                if (!fits(c, k)) continue;
+                if (grid && i > 0) {   // c fits and the one above does not: the grid steps between them, from the top
+                    for (int64_t t = kAutoChunks[i - 1] - 256; t > c; t -= 256) {
+                        int64_t kt = 0;
+                        if (fits(t, kt)) { chunk = t; return kt; }
+                    }
+                }
+                chunk = c;
+                return k;
             }
             return 0;
         }
