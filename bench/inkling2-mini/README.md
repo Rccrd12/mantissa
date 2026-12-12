@@ -55,6 +55,21 @@ mantissa-ik2 before #17 (`9df04d6`), three runs (two for 37K):
 
 The `plug and play` line it printed: `14.71 GiB of experts, 6.84 GiB free, host -> GPU 24.4–24.9 GB/s: IK2_BATCH_PREFILL=1 IK2_Q8_UNROLL=1 IK2_DENSE=q8 IK2_ROOM_MIB=auto IK2_GATE_TILE=64 IK2_KV=fp8 --chunk 512 IK2_CPU=1 IK2_CPU_Q8=1 IK2_LAZY_CPU=1 IK2_LAZY_MAX=2 IK2_LAZY_PER=1 IK2_UP_MS=5`.
 
+### 2026-12-12: Mantissa 2.0.2 dev on the laptop
+
+`mantissa-ik2` built from `main` at `86d3670`, driver 621.47, plug and play, UD-Q4_K_XL, a 128K context, 512 greedy tokens, no drafter, the same three prompts. Each row is the median of 3 runs; the 4 GB rows hold 3,300 MiB of the VRAM with `IK2_BALLAST_MIB=3300`, which leaves 3.62 GiB free at load against 6.84 GiB. GPU power and CPU package temperature were logged every second (nvidia-smi and HWiNFO).
+
+| Card | Prompt | Reading | Decode | GPU W, median / max | CPU °C, median / max |
+|---|---:|---:|---:|---:|---:|
+| 8 GB | 53 | 34 tok/s | **44.2** | not logged | 64 / 81 |
+| 8 GB | 5,500 | **1,155** | **39.8** | 56 / 74 | 62 / 76 |
+| 8 GB | 37,000 | **1,359** | **34.2** | 66 / 89 | 63 / 87 |
+| 4 GB | 53 | 34 tok/s | **27.1** | 43 / 45 | 80 / 88 |
+| 4 GB | 5,500 | **468** | **24.8** | 49 / 108 | 79 / 90 |
+| 4 GB | 37,000 | **501** | **21.7** | 53 / 65 | 69 / 92 |
+
+The GPU's enforced power limit moved by itself between 45 and 74 W (NVIDIA Dynamic Boost; `nvidia-smi -q` gives 50 W by default, 75 W at most). The CPU throttled for heat in 0–9% of the seconds. Against 2026-12-02 the 8 GB decode is 10–12% faster and the 37K prompt reads 27% faster.
+
 ### What #17 changed
 
 [#17](https://github.com/Rccrd12/mantissa/pull/17) (merged on 2026-12-02) changed three things in the prompt path on cards that use the cache: it drops an allocation `chunk_carve()` didn't need, so a 37K prompt reads in chunks of 3,572 tokens instead of 2,676; it copies the next layer visit's experts while the GPU computes the current one; and during a prompt the cache evicts the experts of layers that run once (0–5, 18–23) before those of the looped layers. The output is the same bit for bit (`IK2_CPU=0`, 64 greedy tokens).
