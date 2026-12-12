@@ -8,7 +8,11 @@
 # below refuses anything older: silently building for a pre-Ampere arch would produce a binary that runs
 # and is wrong about its own performance, which is the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.27 LANGUAGES CXX)
+# The engine's version is Mantissa's (VERSION): the two always ship together, so one number names both
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" _mantissa_version LIMIT_COUNT 1 REGEX "^[0-9]+(\\.[0-9]+)*")
+string(STRIP "${_mantissa_version}" _mantissa_version)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+project(strata VERSION ${_mantissa_version} LANGUAGES CXX)
 
 # Mantissa's build options by the names its docs give them: -DMANTISSA_X=... sets STRATA_X, the name this file reads
 # (-DMAYA_X=..., the name from before the rename, still counts where no MANTISSA_X is given)

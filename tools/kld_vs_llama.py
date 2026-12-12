@@ -79,7 +79,7 @@ RUNS = ("ref", "llama", "mantissa")
 PAIRS = (("ref", "llama"), ("ref", "mantissa"), ("llama", "mantissa"))
 LLAMA_OT = r"exps=CPU"           # the routed experts in RAM, the rest on the GPU (llama.cpp's -ot / -ncmoe 40)
 # the config's flags that only the server or the drafters use, with their value count (dropped for a teacher-forced run)
-DROP_FLAGS = {"--mtp": 1, "--dflash2": 1, "--dflash2-vocab": 1, "--dflash2-t": 1, "--dflash2-weights": 1,
+DROP_FLAGS = {"--mtp": 1, "--dflash2": 1, "--dflash2-vocab": 1, "--dflash2-t": 1, "--dflash2-weights": 1, "--dflash2-tap": 1,
               "--draft-switch": 0, "--spec-min-p": 1, "--mtp-max-t": 1, "--vision": 0, "--prompt-cache": 1,
               "--prompt-cache-every": 1, "--decode-cache-every": 1, "--short-read": 1, "--parallel": 1,
               "--kv": 1, "--kv-resident": 1, "--kv-streaming": 1, "--max-context": 1, "--max-new": 1,

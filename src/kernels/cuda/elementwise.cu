@@ -317,6 +317,18 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
     check_launch("copy_i32_from_mapped");
 }
 
+__global__ void copy_i32_to_mapped_kernel(const int32_t* __restrict__ src, volatile int32_t* dst, int n) {
+    STRATA_PDL_ENTRY();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+    __threadfence_system();
+}
+
+void copy_i32_to_mapped(const int32_t* src, int32_t* dst, int n, void* stream) {
+    if (n <= 0) return;
+    strata::kernels::pdl::launch(copy_i32_to_mapped_kernel, 1, 128, 0, (cudaStream_t) stream, src, (volatile int32_t*) dst, n);
+    check_launch("copy_i32_to_mapped");
+}
+
 void doorbell_ring(uint32_t* d_seq, void* stream) {
     if (d_seq == nullptr) return;
     strata::kernels::pdl::launch(doorbell_ring_kernel, 1, 1, 0, (cudaStream_t) stream, d_seq);

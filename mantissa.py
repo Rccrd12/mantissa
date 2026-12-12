@@ -1826,7 +1826,7 @@ def drafting_choice(a, drafter: str, minutes: str) -> str:
     return {"m": "measure", "y": "on", "n": "off"}[r]
 
 
-DFLASH2_FLAGS = ("--dflash2", "--dflash2-vocab", "--dflash2-t", "--dflash2-weights")   # (serve/models.py's)
+DFLASH2_FLAGS = ("--dflash2", "--dflash2-vocab", "--dflash2-t", "--dflash2-weights", "--dflash2-tap")   # (serve/models.py's)
 DRAFT_SWITCH = "--draft-switch"                    # Drafting Auto: the MTP and DFlash 2 take turns (serve/models.py's)
 DFLASH2_MARGIN = 0.05                              # the MTP drafter replaces DFlash 2 only when this much faster
 
@@ -4464,7 +4464,7 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     # (DFlash 2's block drafter, named by hand or from the Models page: the same for every quant, kept)
     kept = keep_args(old_args, args, ("--mtp-max-t", "--vram-reserve-mib", "--pool-workers",
                                       "--experts-from-gguf", "--ple-io", "--dflash2", "--dflash2-vocab",
-                                      "--dflash2-t", "--dflash2-weights"))
+                                      "--dflash2-t", "--dflash2-weights", "--dflash2-tap"))
     inst = {"family": "qwen", "quant": QWEN_UNSLOTH[quant][0], "qwen_quant": quant}
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup: its card's)
     cfg = {"exe": str(EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
