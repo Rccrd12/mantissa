@@ -611,6 +611,43 @@ bool dg_wanted() {
     }();
     return fmt_ok && !wmma_buffers();
 }
+// Every layer MMQ would take runs Strata's fused kernels at a streamed chunk (fused_plan): MMQ's buffers then serve only a
+// chunk under STREAM_ALL_MIN (a short last one), and the fused kernels' own data (int8 activations a token, int8 H a
+// routed row) is far smaller than MMQ's q8_1 rows a routed row and FP32 H - what lets the chunk grow.  One CUDA device
+// only: fused_plan is asked on the prompt path's device, and with one card the sizing (bytes_needed, before init) and
+// init ask the same one.  MANTISSA_PREFILL_FUSED_BUFS=0: MMQ's sizes at every chunk (the A/B).
+bool fused_bufs(size_t T) {
+#if defined(STRATA_PREFILL_FUSED)
+    static const bool on = [] {
+        const char* e = std::getenv("MANTISSA_PREFILL_FUSED_BUFS");
+        if (e != nullptr && e[0] == '0') return false;
+        int n = 0;
+        if (cudaGetDeviceCount(&n) != cudaSuccess || n != 1) { cudaGetLastError(); return false; }
+        const MmqPlan& mp = mmq_plan();
+        if (!mp.any || wmma_buffers() || dg_wanted()) return false;
+        for (size_t l = 0; l < mp.layer.size(); ++l)
+            if (mp.layer[l] && !fused_layer((int64_t) l)) return false;
+        return true;
+    }();
+    return on && (int64_t) T >= STREAM_ALL_MIN;
+#else
+    (void) T;
+    return false;
+#endif
+}
+struct MmqBufs { size_t xq, h_floats, hq; };
+MmqBufs mmq_bufs(size_t T) {
+    if (!fused_bufs(T))
+        return {mmq::q8_bytes((int64_t) (T * K), N), T * K * FF, mmq::q8_bytes((int64_t) (T * K), FF)};
+#if defined(STRATA_PREFILL_FUSED)
+    const size_t qt = (size_t) STREAM_ALL_MIN - 1;   // MMQ's rows: a chunk under STREAM_ALL_MIN
+    return {std::max(mmq::q8_bytes((int64_t) (qt * K), N), mfused::act_bytes((int64_t) T, N)),
+            std::max(qt * K * FF, (mfused::act_bytes((int64_t) (T * K), FF) + 3) / 4),
+            mmq::q8_bytes((int64_t) (qt * K), FF)};
+#else
+    return {0, 0, 0};
+#endif
+}
 uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
     const MmqPlan& mp = mmq_plan();
     const bool wmma = wmma_buffers();
@@ -624,10 +661,18 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
     a.take<float>(T * K * N, ok); a.take<float>(T * SFF, ok);
     a.take<float>(T * SFF, ok); a.take<uint16_t>(T * SFF, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
     if (mp.any && !wmma) {
-        a.take<uint8_t>(mmq::q8_bytes((int64_t) (T * K), N), ok);
-        a.take<float>(T * K * FF, ok);
-        a.take<uint8_t>(mmq::q8_bytes((int64_t) (T * K), FF), ok);
+        const MmqBufs mb = mmq_bufs(T);
+        a.take<uint8_t>(mb.xq, ok);
+        a.take<float>(mb.h_floats, ok);
+        a.take<uint8_t>(mb.hq, ok);
     }
+    return a.used;
+}
+// The hyper-connection read's FP32 `gated` (the up product, when gr_upmix does not take it) lives in the region: the
+// read runs between one half's end and the next half's projections, when nothing else in the region is live.
+uint64_t hc_set_bytes(size_t T) {
+    Alloc a; a.count_only = true; bool ok = true;
+    a.take<float>(T * D, ok);
     return a.used;
 }
 }
@@ -781,7 +826,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
     m.grs = o.take<float>(T * HC, ok);
     m.xn16 = o.take<uint16_t>(T * D, ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
-    m.gated = o.take<float>(T * D, ok); m.inj = o.take<float>(T * HC, ok);
+    m.inj = o.take<float>(T * HC, ok);   // (gated: in the region, below)
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<float>(T * N, ok);
     m.steps_dev = o.take<int32_t>(T * strata::kernels::kStepCount, ok);
@@ -793,10 +838,16 @@ bool Prefill::carve(size_t T, void* alloc) {
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
-                                                                           m.attn_batch, s), moe_set_bytes(T, m.g->n_expert)});
+                                                                           m.attn_batch, s), moe_set_bytes(T, m.g->n_expert),
+                                          hc_set_bytes(T)});
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         m.region = base;
         m.region_bytes = region;
+        {
+            Alloc h;
+            h.base = base; h.cap = region; h.owned = &m.owned;
+            m.gated = h.take<float>(T * D, ok);
+        }
         Alloc a;
         a.base = base; a.cap = region; a.owned = &m.owned;
         m.qkv = a.take<float>(T * C, ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
@@ -825,9 +876,10 @@ bool Prefill::carve(size_t T, void* alloc) {
             // the WMMA path keeps the activations FP16: no q8_1 row tables, and H is a view of xn16 (T * D uint16
             // >= T * K * FF float).  The order and sizes must match moe_set_bytes exactly.
             const bool wmma = wmma_buffers();
-            m.Xq = wmma ? nullptr : c.take<uint8_t>(mmq::q8_bytes((int64_t) (T * K), N), ok);
-            m.H = wmma ? reinterpret_cast<float*>(m.xn16) : c.take<float>(T * K * FF, ok);
-            m.Hq = wmma ? nullptr : c.take<uint8_t>(mmq::q8_bytes((int64_t) (T * K), FF), ok);
+            const MmqBufs mb = mmq_bufs(T);
+            m.Xq = wmma ? nullptr : c.take<uint8_t>(mb.xq, ok);
+            m.H = wmma ? reinterpret_cast<float*>(m.xn16) : c.take<float>(mb.h_floats, ok);
+            m.Hq = wmma ? nullptr : c.take<uint8_t>(mb.hq, ok);
         }
         if (base == nullptr) ok = false;
     }
@@ -1068,8 +1120,12 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
-    f(T * N); f(T * D); f(T * D); o.take<uint16_t>(T * D, ok); f(T * LR); o.take<uint16_t>(T * LR, ok);
-    f(T * D); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
+    // `carve`'s order: emb, R, xn (only unfused), the row scales, xn16, lo, lo16, inj, mixed, its images, bo (gated is
+    // in the region).  Counting xn always overstated a chunk's bytes by T x 4 n_embd floats and made the auto chunk smaller.
+    f(T * N); f(T * D);
+    if (gr_unfused()) f(T * D);
+    f(T * HC); o.take<uint16_t>(T * D, ok); f(T * LR); o.take<uint16_t>(T * LR, ok);
+    f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
     o.take<int32_t>(T * strata::kernels::kStepCount, ok);
     strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
@@ -1077,7 +1133,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[0].max_cells / s.idx_block + 2;
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
-                                       moe_set_bytes(T, g.n_expert)}), ok);
+                                       moe_set_bytes(T, g.n_expert), hc_set_bytes(T)}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
