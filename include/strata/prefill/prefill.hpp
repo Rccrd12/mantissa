@@ -107,9 +107,10 @@ public:
     }
 
     /// The DFlash 2 drafter's taps (--dflash2): each chunk's last min(T, rows) rows of layer targets[k] + 1's block
-    /// input land at taps + r * ld + k * n_embd (r from 0), for on_chunk to commit.
-    void set_dflash2_taps(float* taps, int64_t ld, int rows, const std::vector<int>& targets) {
-        df_taps_ = taps; df_ld_ = ld; df_rows_ = rows; df_targets_ = targets;
+    /// input, or with `output` of layer targets[k]'s completed output (the mean of the hc streams), land at
+    /// taps + r * ld + k * n_embd (r from 0), for on_chunk to commit.
+    void set_dflash2_taps(float* taps, int64_t ld, int rows, const std::vector<int>& targets, bool output = false) {
+        df_taps_ = taps; df_ld_ = ld; df_rows_ = rows; df_targets_ = targets; df_output_ = output;
     }
 
 private:
@@ -118,6 +119,7 @@ private:
     int64_t df_ld_ = 0;
     int df_rows_ = 0;
     std::vector<int> df_targets_;
+    bool df_output_ = false;
     Prefill* next_ = nullptr;
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
     bool drain_pipe(std::string& err);  // waits for the chunks handed on to the later stages

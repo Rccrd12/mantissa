@@ -8,7 +8,11 @@
 # below refuses anything older: silently building for a pre-Ampere arch would produce a binary that runs
 # and is wrong about its own performance, which is the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.27 LANGUAGES CXX)
+# The engine's version is Mantissa's (VERSION): the two always ship together, so one number names both
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" _mantissa_version LIMIT_COUNT 1 REGEX "^[0-9]+(\\.[0-9]+)*")
+string(STRIP "${_mantissa_version}" _mantissa_version)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+project(strata VERSION ${_mantissa_version} LANGUAGES CXX)
 
 # Mantissa's build options by the names its docs give them: -DMANTISSA_X=... sets STRATA_X, the name this file reads
 # (-DMAYA_X=..., the name from before the rename, still counts where no MANTISSA_X is given)
@@ -437,6 +441,13 @@ if(STRATA_ENABLE_CUDA)
     target_link_libraries(hit_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME hit_multi_parity COMMAND hit_multi_parity)
     set_tests_properties(hit_multi_parity PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    # the device plan of a verify window's layer (E-6 and the all-resident window) against the host pool's, word for
+    # word (GPU, synthetic); skips with 77 without a GPU
+    add_executable(resident_plan_parity src/kernels/resident_plan_parity.cpp)
+    target_include_directories(resident_plan_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(resident_plan_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME resident_plan_parity COMMAND resident_plan_parity)
+    set_tests_properties(resident_plan_parity PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     add_executable(dense_tc_parity src/kernels/dense_tc_parity.cpp)
     target_include_directories(dense_tc_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(dense_tc_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -624,7 +635,8 @@ if(STRATA_ENABLE_CUDA)
   # mantissa-gemma4: Gemma 4's mixture-of-experts models (src/gemma4/gemma4_main.cu), on native_mmvq's kernels
   if(STRATA_ENABLE_CUDA)
     # (the CPU lane's kernels, gemma4_cpu.cpp, with AVX2 on that file only: main checks the CPU before using them)
-    add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu src/gemma4/gemma4_cpu.cpp src/core/model_spec.cpp)
+    add_executable(mantissa-gemma4 src/gemma4/gemma4_main.cu src/gemma4/gemma4_cpu.cpp src/core/model_spec.cpp
+                   src/spec/suffix_drafter.cpp)
     target_include_directories(mantissa-gemma4 PRIVATE include src/gemma4 ${_strata_gpu_include_directories})
     target_link_libraries(mantissa-gemma4 PRIVATE strata_blocks strata_kernels ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target} Threads::Threads)
     if(MSVC)
@@ -730,6 +742,10 @@ if(STRATA_ENABLE_CUDA)
   target_link_libraries(fused_gr_q8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME fused_gr_q8_parity COMMAND fused_gr_q8_parity)
   set_tests_properties(fused_gr_q8_parity PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(fused_gr_bench src/kernels/fused_gr_bench.cpp)
+  target_include_directories(fused_gr_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(fused_gr_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
   add_executable(gdn_parity src/kernels/gdn_parity.cpp)
   target_include_directories(gdn_parity PRIVATE ${_strata_gpu_include_directories})

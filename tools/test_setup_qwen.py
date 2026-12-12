@@ -656,7 +656,7 @@ class Qwen4(unittest.TestCase):
     def test_updated_mtp_layer_pinned(self):
         """2.0.1: Qwen's updated MTP layer, one Q8_0 file for every quant at a pinned commit (not a quant: its manifest
         is not named download_qwen4_35b*.json, which Lumo lists as quants); the drafter built from it drafts in windows
-        of 3, and with DFlash 2 on the PC the two take turns by the text (Drafting Auto)."""
+        of 3; with DFlash 2 on the PC, DFlash 2 drafts alone (Drafting Auto stays on offer: the MTP is loaded)."""
         m = mantissa.qwen_mtp_model()
         self.assertEqual((m["repo"], m["revision"], m["folder"], m["layer"]),
                          ("unsloth/Qwen4-35B-A3B-GGUF", "400b9113d44de8dfb8541a690aebbeaf8f597d3b", "MTP", "2026-12-07"))
@@ -684,9 +684,9 @@ class Qwen4(unittest.TestCase):
             p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536, self.d, d,
                                            None, Q4, d / "g2.gguf", None, "int8", dflash2=self.d / "df")
         cfg = json.loads(p.read_text())
-        args = cfg["args"]   # (Drafting Auto: the new MTP drafter and DFlash 2 take turns by the text)
-        self.assertEqual((args[args.index("--spec") + 1], "--dflash2" in args, mantissa.DRAFT_SWITCH in args),
-                         ("8", True, True))
+        args = cfg["args"]   # (DFlash 2 alone: Auto's switches cost more than they gained, 2026-12-11)
+        self.assertEqual((args[args.index("--spec") + 1], "--dflash2" in args, mantissa.DRAFT_SWITCH in args,
+                          "--mtp" in args), ("8", True, False, True))
         self.assertNotIn("dflash2_off", cfg)
         self.assertEqual(mantissa.without_dflash2(["--mtp", str(pack / "mtp"), "--spec", "8", "--dflash2", "x",
                                                    mantissa.DRAFT_SWITCH]),
@@ -963,9 +963,10 @@ class OtherQuants(unittest.TestCase):
             seen.update(question=question, labels=[o[0] for o in options], default=default)
             return seen["pick"]
 
-        def on_pc(found, shown=()):
-            def f(a, models, keys, inkling, roots=None):
-                return (set(shown), [Path("/x")]) if roots else (set(found), [Path("/m")])
+        def on_pc(found, shown=(), everywhere=()):
+            def f(a, models, keys, inkling, roots=None, whole=False):
+                return (set(everywhere), [Path("/d")]) if whole else (set(shown), [Path("/x")]) if roots else \
+                    (set(found), [Path("/m")])
             return f
         with patch.object(mantissa, "choose", choose):
             with patch.object(mantissa, "models_on_pc", on_pc({q[0], q[6]})):
@@ -976,14 +977,19 @@ class OtherQuants(unittest.TestCase):
                 self.assertTrue(seen["labels"][-1].startswith("Download "))
                 seen["pick"] = 2
                 self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[2], 29), q[2])
-            ui = types.SimpleNamespace(locate=lambda question, intro, download: "/x")
+            ui = types.SimpleNamespace(locate=lambda question, intro, download, whole="": "/x")
             with patch.object(mantissa, "models_on_pc", on_pc(set(), {q[4]})), patch.object(mantissa.S, "UI", ui):
                 seen["pick"] = 0
                 self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[0], 29), q[4])
                 self.assertEqual(a.search_roots, [Path("/m"), Path("/x")])
-            ui = types.SimpleNamespace(locate=lambda question, intro, download: None)
+            ui = types.SimpleNamespace(locate=lambda question, intro, download, whole="": None)
             with patch.object(mantissa, "models_on_pc", on_pc(set())), patch.object(mantissa.S, "UI", ui):
                 self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[0], 29), q[0])    # (downloaded)
+            ui = types.SimpleNamespace(locate=lambda question, intro, download, whole="": True if whole else None)
+            with patch.object(mantissa, "models_on_pc", on_pc(set(), everywhere={q[0]})), \
+                    patch.object(mantissa.S, "UI", ui):                  # (Search the whole PC: found on a drive)
+                self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[0], 29), q[0])
+                self.assertEqual(a.search_roots, [Path("/m"), Path("/d")])
 
 
 class Contexts(unittest.TestCase):

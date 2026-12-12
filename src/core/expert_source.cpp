@@ -960,7 +960,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int64_t i0 = distinct[q];
                 const int32_t e = ids[i0];
                 if (e < 0 || e >= d.n_expert || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
-                if (d.src->blob(d.layers, e) == nullptr || !d.src->pinned(d.layers, e)) continue;
+                // (only one the RAM holds now: blob() would wait for one still being read from the file, and the
+                // GPU's plan with it)
+                if (!d.src->stable(d.layers, e) || !d.src->pinned(d.layers, e) || d.src->blob(d.layers, e) == nullptr) continue;
                 int c = 0;
                 for (int64_t i = i0; i < n; ++i) c += first_of[i] == i0;
                 cand[nc] = q;
@@ -987,9 +989,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
                 } else {
-                    if ((rows_first ? by_rows[q] != 0 : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
+                    if ((rows_first ? by_rows[q] != 0 : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64 &&
+                        d.src->stable(d.layers, e) && d.src->pinned(d.layers, e)) {   // (not one still being read)
                         const uint8_t* src = d.src->blob(d.layers, e);
-                        if (src != nullptr && d.src->pinned(d.layers, e)) {
+                        if (src != nullptr) {
                             kd = 1;
                             dma_src[fetches] = src;
                             pcie_i0[fetches] = i0;
@@ -1724,6 +1727,7 @@ void GgufExpertSource::close() {
     inst_off_.clear();
     inst_busy_.reset();
     installing_.clear();
+    guessed_.clear();
     last_use_.clear();
     held_.clear();
     held_list_.clear();
@@ -2255,6 +2259,7 @@ bool GgufExpertSource::make_resident(const std::vector<std::pair<int32_t, int32_
             held_.assign(N, 0);
             held_list_.clear();
             installing_.clear();
+            guessed_.clear();
             installed_ = 0;
         }
     }
@@ -2382,14 +2387,20 @@ void GgufExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
     // ---- the RAM tier as a cache (lru_): the installs of the layers before are done (their dispatch waited for
     // them in blob()), so they join the tier now; then this layer's routed experts are marked used
     if (lru_) {
+        // (a read still running - prefetch's, for a later layer - stays in the list: blob() waits for it if routed)
+        size_t keep = 0;
         for (const size_t i : installing_) {
-            while (inst_busy_[i].load(std::memory_order_acquire) != 0) std::this_thread::yield();
+            if (inst_busy_[i].load(std::memory_order_acquire) != 0) { installing_[keep++] = i; continue; }
             res_off_[i] = inst_off_[i];
             inst_off_[i] = kNone;
         }
-        installing_.clear();
+        installing_.resize(keep);
         for (int64_t j = 0; j < k; ++j)
-            if (ids[j] >= 0 && ids[j] < n_expert_) last_use_[(size_t) layer * (size_t) n_expert_ + (size_t) ids[j]] = epoch;
+            if (ids[j] >= 0 && ids[j] < n_expert_) {
+                const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) ids[j];
+                last_use_[i] = epoch;
+                if (!guessed_.empty() && guessed_[i]) { guessed_[i] = 0; ++prefetch_used_; }
+            }
     }
 #if defined(_WIN32)
     struct RangeEntry { void* address; size_t bytes; };
@@ -2471,6 +2482,53 @@ void GgufExpertSource::begin_layer(int64_t layer, const int32_t* ids, int64_t k)
 #if defined(_WIN32)
     if (nb > 0 && prefetch != nullptr) (void) prefetch(GetCurrentProcess(), (ULONG_PTR) nb, batch, 0);
 #endif
+    if (!tasks.empty()) {
+        {   // (ahead of prefetch's guesses still queued: this layer waits for these)
+            std::lock_guard<std::mutex> lk(st_->mu);
+            for (auto it = tasks.rbegin(); it != tasks.rend(); ++it) st_->queue.push_front(*it);
+        }
+        st_->cv.notify_all();
+    }
+}
+
+void GgufExpertSource::prefetch(int64_t layer, const int32_t* ids, int64_t n) {
+    if (maps_.empty() || !lru_ || st_ == nullptr || !valid(layer, 0) || ids == nullptr || n <= 0) return;
+    if (guessed_.size() != res_off_.size()) guessed_.assign(res_off_.size(), 0);
+    constexpr int kMaxReads = 16;   // a layer's guesses read at most (a window of 8 rows routes 80 entries)
+    const int64_t epoch = pf_epoch_;
+    std::vector<Stage::Task> tasks;
+    int reads = 0;
+    for (int64_t j = 0; j < n && reads < kMaxReads; ++j) {
+        const int64_t e = ids[j];
+        if (e < 0 || e >= n_expert_) continue;
+        const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+        if (res_off_[i] != kNone || inst_off_[i] != kNone) continue;   // (the tier has it, or is reading it)
+        if (gpu_res_ != nullptr && gpu_res_[i] >= 0) continue;          // (the GPU computes it)
+        int64_t victim = -1, oldest = INT64_MAX;
+        for (int64_t v = 0; v < n_expert_; ++v) {
+            const size_t vi = (size_t) layer * (size_t) n_expert_ + (size_t) v;
+            if (res_off_[vi] == kNone || last_use_[vi] >= epoch || held_[vi]) continue;
+            const int64_t age = gpu_res_ != nullptr && gpu_res_[vi] >= 0 ? INT64_MIN : last_use_[vi];
+            if (age < oldest) { oldest = age; victim = (int64_t) vi; }
+        }
+        if (victim < 0) break;
+        inst_off_[i] = res_off_[(size_t) victim];
+        res_off_[(size_t) victim] = kNone;
+        if (const int32_t sv = ring_of_[(size_t) victim]; sv >= 0) ring_of_[(size_t) victim] = -1;
+        uint8_t* dst = const_cast<uint8_t*>(res_base_) + inst_off_[i];
+        installing_.push_back(i);
+        guessed_[i] = 1;
+        ++installed_;
+        ++prefetched_;
+        ++reads;
+        if (direct_) {
+            inst_busy_[i].store(3, std::memory_order_release);
+            for (int r = 0; r < 3; ++r) tasks.push_back({-1, layer, e, r, dst, &inst_busy_[i]});
+        } else {
+            inst_busy_[i].store(1, std::memory_order_release);
+            tasks.push_back({-1, layer, e, -1, dst, &inst_busy_[i]});
+        }
+    }
     if (!tasks.empty()) {
         {
             std::lock_guard<std::mutex> lk(st_->mu);

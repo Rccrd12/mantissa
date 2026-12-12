@@ -10,6 +10,7 @@
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/direct_file.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ng = strata::ngram;
@@ -144,7 +146,7 @@ int selftest(const std::string& dir) {
 }
 
 int real(const std::string& gguf, int n_random, const std::string& tokens_path, uint32_t inflight, bool direct_first,
-         bool direct_only, bool sync_submit) {
+         bool direct_only, bool sync_submit, bool ram) {
     k::PleTable mm, direct;
     std::string err;
     k::PleIoOptions mo;
@@ -206,6 +208,38 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
     std::printf("tokens %zu: mmap %.1f us/token, direct %.1f us/token (issue on this thread %.1f us)\n%s\n",
                 tickets.size(), t_mm / (double) tickets.size(), t_dir / (double) tickets.size(),
                 t_issue / (double) tickets.size(), direct.io_report().c_str());
+    if (ram) {
+        // `--ram`: the table read into RAM on its own thread while rows keep coming from the drive, then taken over
+        // between tokens; every token's rows the same bits as the direct reader's, during the read and after it
+        k::PleTable rt;
+        if (!rt.open(gguf, err, dopt) || !rt.load_ram(err)) { std::fprintf(stderr, "ram: %s\n", err.c_str()); return 2; }
+        const double t0 = now_us();
+        size_t during = 0;
+        for (int round = 0; round < 2; ++round) {
+            if (round == 1)
+                while (rt.ram_state() == 1) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            CHECK(round == 0 || rt.ram_state() == 2, "the table never reached RAM (state %d)", rt.ram_state());
+            double t_tok = 0;
+            for (const auto& r : tickets) {
+                if (round == 0 && !rt.in_ram()) ++during;
+                if (!direct.issue(r.data()) || !direct.collect(b.data(), err)) { std::fprintf(stderr, "direct: %s\n", err.c_str()); return 1; }
+                const double ti = now_us();
+                // (every other token through the window's split gather, issue_batch then collect_batch)
+                const bool split = (&r - tickets.data()) % 2 == 1;
+                if (split ? !rt.issue_batch(r.data(), 1, err) || !rt.collect_batch(a.data(), err)
+                          : !rt.issue(r.data()) || !rt.collect(a.data(), err)) {
+                    std::fprintf(stderr, "ram: %s\n", err.c_str());
+                    return 1;
+                }
+                t_tok += now_us() - ti;
+                CHECK(!std::memcmp(a.data(), b.data(), a.size() * sizeof(float)), "token rows differ between RAM and direct");
+            }
+            if (round == 1)
+                std::printf("ram: in RAM after %.1f s, %zu tokens gathered from the drive meanwhile; from RAM %.2f us/token\n",
+                            (now_us() - t0) / 1e6, during, t_tok / (double) tickets.size());
+        }
+        CHECK(rt.in_ram(), "the RAM table was never taken over");
+    }
     std::printf("ple_reader real-table check: %s\n", g_fail ? "FAILED" : "OK (bit-identical)");
     return g_fail ? 1 : 0;
 }
@@ -220,6 +254,7 @@ int main(int argc, char** argv) {
     bool direct_only = false;
     bool sync_submit = false;
     bool self = false;
+    bool ram = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--selftest") self = true;
@@ -231,10 +266,11 @@ int main(int argc, char** argv) {
         else if (a == "--direct-first") direct_first = true;
         else if (a == "--direct-only") direct_only = true;
         else if (a == "--sync") sync_submit = true;
-        else { std::fprintf(stderr, "usage: ple_reader_test --selftest [--dir D] | --gguf SHARD2 [--rows N] [--tokens F]\n"); return 2; }
+        else if (a == "--ram") ram = true;
+        else { std::fprintf(stderr, "usage: ple_reader_test --selftest [--dir D] | --gguf SHARD2 [--rows N] [--tokens F] [--ram]\n"); return 2; }
     }
     if (self) return selftest(dir);
-    if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, sync_submit);
+    if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, sync_submit, ram);
     std::fprintf(stderr, "nothing to do\n");
     return 2;
 }

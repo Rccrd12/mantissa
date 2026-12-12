@@ -60,6 +60,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import gpu_map, loop_guard, model_api, model_pull, models, savings  # noqa: E402
 from serve import access, attach  # noqa: E402  (access: Settings > Use on your phone)
+from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
 
 from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputParser,  # noqa: E402
@@ -2234,25 +2235,36 @@ def is_gemma4_engine(cfg: dict) -> bool:
     return Path(str(cfg.get("exe") or "")).name.startswith("mantissa-gemma4")
 
 
-_TAKES_VISION: dict = {}
+_ENGINE_HELP: dict = {}
 
 
-def engine_takes_vision(exe: str) -> bool:
-    """Whether this mantissa-gemma4 takes --vision (its --help lists it; asked once a binary): one from before the
-    pictures (#108) refuses the flag and would not start, so it runs text only."""
+def engine_help(exe: str) -> str:
+    """This engine binary's --help (asked once a binary; "" when it cannot be run)."""
     p = Path(exe)
     try:
         st = p.stat()
     except OSError:
-        return False
+        return ""
     key = (str(p.resolve()), st.st_mtime_ns, st.st_size)
-    if key not in _TAKES_VISION:
+    if key not in _ENGINE_HELP:
         try:
             r = subprocess.run([str(p), "--help"], capture_output=True, text=True, timeout=60)
-            _TAKES_VISION[key] = "--vision" in (r.stdout or "") + (r.stderr or "")
+            _ENGINE_HELP[key] = (r.stdout or "") + (r.stderr or "")
         except (OSError, subprocess.SubprocessError):
-            _TAKES_VISION[key] = False
-    return _TAKES_VISION[key]
+            _ENGINE_HELP[key] = ""
+    return _ENGINE_HELP[key]
+
+
+def engine_takes_vision(exe: str) -> bool:
+    """Whether this mantissa-gemma4 takes --vision (its --help lists it): one from before the pictures (#108) refuses
+    the flag and would not start, so it runs text only."""
+    return "--vision" in engine_help(exe)
+
+
+def engine_checks_arch(exe: str) -> bool:
+    """Whether this mantissa-gemma4 says when its architecture is not one it was checked on (INFO arch_checked=, its
+    PPL command): then the server loads such a model with --arch-untested and checks it itself (serve/arch_check.py)."""
+    return "arch_checked" in engine_help(exe)
 
 
 def gemma4_vision_ok(cfg: dict) -> bool:
@@ -2275,6 +2287,10 @@ def engine_args(cfg: dict) -> list[str]:
     args = list(cfg["args"])
     if is_gemma4_engine(cfg) and "--vision" not in args and gemma4_vision_ok(cfg):
         args.append("--vision")                         # (mantissa-gemma4 takes picture embeddings only when asked)
+    # a MoE of an architecture the engine was not checked on: loaded all the same, and checked at its first load
+    # (Service.check_arch; "arch_check": false in the config loads it unchecked)
+    if is_gemma4_engine(cfg) and "--arch-untested" not in args and engine_checks_arch(str(cfg["exe"])):
+        args.append("--arch-untested")
     if len(gpu_list(cfg)) > 1 and "--layer-split" not in args:
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
@@ -2699,6 +2715,10 @@ class Service:
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.looked: dict = {}                           # Add a model: the files looked at, by their source (inspect_model)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
+        # a MoE of an architecture the engine was not checked on: checked at its first load (serve/arch_check.py's Check,
+        # set by main for mantissa-gemma4); arch_refused, the message every request gets once it failed
+        self.arch_check = None
+        self.arch_refused = None
         # --start-unloaded: the model's first load, not done yet - what it does before and after the engine starts (the
         # vision encoder: measured, then lent the engine's memory); None once the model has loaded
         self.standby = None
@@ -2894,6 +2914,29 @@ class Service:
               "first one starts at full speed", flush=True)
         return True
 
+    def check_arch(self):
+        """The model's first-load check (serve/arch_check.py), right after the engine loads it, when its architecture
+        is not one the engine was checked on: a model that fails is ended and refused (ArchRefused, its message also
+        for every later request).  A check that cannot run is only said: the model is served."""
+        chk = self.arch_check
+        if chk is None or not isinstance(self.engine, StrataEngine) or not self.engine.alive():
+            return
+        try:
+            v = chk.run(self.engine, self.tok)
+        except EngineDied:
+            raise
+        except Exception as e:  # noqa: BLE001 - an engine without PPL, a timeout: served unchecked, and said
+            print(f"[mantissa] model check skipped: {type(e).__name__}: {e}", flush=True)
+            return
+        if v.get("ok"):
+            return
+        self.arch_refused = arch_check.REFUSED
+        try:
+            self.engine.close()
+        except Exception as e:  # noqa: BLE001 - refused either way
+            print(f"[mantissa] stopping the engine: {e}", flush=True)
+        raise arch_check.ArchRefused(self.arch_refused)
+
     def close_for_restart(self):
         """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
         app_note(state="restarting")                    # (Mantissa.exe's window keeps the page: it starts again)
@@ -2913,6 +2956,8 @@ class Service:
         with self._engine_start:
             if self.engine.alive():                      # (another request started it meanwhile)
                 return
+            if self.arch_refused:                        # (the model failed its first-load check)
+                raise arch_check.ArchRefused(self.arch_refused)
             if self.standby is not None:                 # --start-unloaded: the first load (it starts the engine)
                 print("[mantissa] loading the model now (asked for by a request or the Models page; a minute or two) "
                       "...", flush=True)
@@ -2926,6 +2971,7 @@ class Service:
                     print(f"[mantissa] the engine had stopped (exit code {code}); starting it again "
                           "(a minute or two) ...", flush=True)
                 self.engine.restart()
+            self.check_arch()                            # (an architecture the engine was not checked on: once)
             self.unloaded = False
             # the idle unload counts from this load: a model loaded from the Models page after a long idle was
             # otherwise unloaded again at the loop's next turn, before any request came (Maya #1527)
@@ -8477,6 +8523,11 @@ def main() -> int:
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=(a.fit_max_tokens if a.fit_max_tokens is not None
                                   else cfg.get("fit_max_tokens") is not False))
+    if is_gemma4_engine(cfg) and cfg.get("arch_check") is not False:
+        model = arch_check.model_of(cfg.get("args"))
+        if model and not Path(model).is_absolute() and cfg.get("cwd"):
+            model = str(Path(cfg["cwd"]) / model)
+        svc.arch_check = arch_check.Check(model, str(cfg["exe"]), a.config)
     if first_load is not None:
         svc.standby, svc.unloaded = first_load, True
         svc.standby_images = bool(vcfg)
@@ -8551,6 +8602,10 @@ def main() -> int:
               f"chat: {', '.join(hub.servers)}", flush=True)
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
+    try:
+        svc.check_arch()                                # (a MoE the engine was not checked on: before the port opens)
+    except arch_check.ArchRefused as e:
+        print(f"[mantissa] {e}", flush=True)
     svc.warm_up()                                       # (before the port opens: the first answer starts warm)
     httpd = serve(svc, host=a.host, port=a.port)
     svc.start_idle_unload()

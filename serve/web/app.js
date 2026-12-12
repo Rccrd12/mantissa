@@ -8,6 +8,7 @@ import {announceUpdate, loadHealth, loadMcp, loadUpdate, poll, whenHealth} from 
 import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, send, stopAnswer,
         updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";
+import {UpdateCard} from "./update-card.js";
 import {SavedSheet, SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
 import {ChatPage} from "./chat-view.js";
 import {loadTurbo} from "./turbo.js";
@@ -34,6 +35,7 @@ function App() {
     ${S.settings ? html`<${SettingsDialog}/>` : null}
     ${S.search ? html`<${SearchDialog}/>` : null}
     ${S.savedSheet && phone ? html`<${SavedSheet}/>` : null}
+    <${UpdateCard}/>
     <${DialogHost}/>
     <${Toasts}/>
   </div>`;
@@ -119,7 +121,7 @@ route();
 whenHealth(() => updateCtxMeter());
 loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); return loadHealth(); }).then(loadMcp).then(() => {
   loadTurbo();                                     // (the Turbo button: on or off)
-  loadUpdate().then((u) => announceUpdate(u));      // (Settings' dot, and a note in the corner, when a new version is out)
+  loadUpdate().then((u) => announceUpdate(u));      // (Settings' dot, and the update card in the corner, when a new version is out)
   resumePending(true);
   if (startQuestion) {
     if (S.current.messages.length) openChat(newChatObj());

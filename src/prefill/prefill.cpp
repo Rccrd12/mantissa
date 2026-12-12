@@ -9,6 +9,7 @@
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
@@ -1639,7 +1640,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 pt.mark(kPfHcUp, cs);
                 // the FP32 `mixed` has readers only in the MoE half (its activations) and at a --dflash2 tap
                 bool tap_here = false;
-                if (half == 0 && df_taps_ != nullptr)
+                if (half == 0 && df_taps_ != nullptr && !df_output_)
                     for (size_t k = 0; k < df_targets_.size(); ++k) tap_here = tap_here || (int64_t) df_targets_[k] + 1 == l;
                 bool upmixed = false;
                 if (hc_upmix() && !gr_unfused() && T >= hc_upmix_min_t() && wu->ne0 == LR && wu->ne1 == D) {
@@ -2338,6 +2339,13 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 }
                 if (half == 1 && strata::kernels::cvec().covers(l))   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+                if (half == 1 && df_taps_ != nullptr && df_output_)   // --dflash2, output taps: this layer's completed output
+                    for (size_t k = 0; k < df_targets_.size(); ++k)
+                        if ((int64_t) df_targets_[k] == l) {
+                            const int64_t nt = std::min<int64_t>(T, df_rows_);
+                            strata::kernels::dflash2::tap_mean(m.R + (T - nt) * D, D, nullptr, 0, nullptr, 0, df_taps_ + k * N,
+                                                               df_ld_, (int) nt, N, (int) HC, m.cs);
+                        }
             }
         }
         if (issuer.joinable()) {
