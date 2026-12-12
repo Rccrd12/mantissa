@@ -9,6 +9,13 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.2 (not released yet)
 
+**Prompts read faster on Qwen4.** The prompt path's dense projections run on int8 tensor cores and its buffers take
+about 255 KB a token instead of 450, so `--prefill auto` reads in bigger chunks (up to 16384, on a 256-token grid). On
+an RTX 5070 Laptop 8 GB, a 21K-token prompt reads at about 2,850 tok/s instead of 2,420 (+17%) and a 6K one at about
+2,430 instead of 2,110 (+15%); at 1M tokens of context the chunk goes from 2,048 to 3,328 tokens. Answers can differ by
+a rounding (KLD against llama.cpp 0.0285 instead of 0.0271, the same top-1); `MANTISSA_PF_DENSE_MMQ=0` keeps the
+projections of before. [SETTINGS.md](docs/SETTINGS.md#for-developers-the-qwen4-engines-internals).
+
 **The setup window shows where it looks for the model, and you can stop it.** Mantissa for Windows' setup no longer
 searches every drive by itself: it looks in the usual places (Mantissa's models folder, Hugging Face's cache, LM
 Studio's folders, Downloads, Desktop and Documents), each listed on the page as it goes with what it found, and Stop
