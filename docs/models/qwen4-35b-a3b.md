@@ -20,7 +20,7 @@ Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkli
 | **8 GB laptop, decode** | GSQ-RCO IQ3_XXS, DFlash 2: 120 tok/s writing code, 72–91 on chat, 178 on structured output (JSON). On the same file Strata 0.2.29 decodes 66–84 with DFlash 2 and 64–69 with its MTP drafter, Unsloth Studio 30–31 and llama.cpp 28 | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. A drafter proposes tokens, and the model checks every one |
 | **8 GB laptop, reading a prompt** | GSQ-RCO IQ3_XXS: 1,833 / 2,141 / 2,538 tok/s on 2.5K / 6.7K / 21K tokens, 1.6–1.9× llama.cpp's speed. Against Strata 5% faster on 2.5K tokens, 8% slower on 6.7K and level on 21K | The prompt's experts run in Strata's fused int8 kernels, in chunks of equal size |
 | **8 GB laptop, a 128K context** | UD-IQ4_XS, DFlash 2: 50–54 tok/s after a 120K–126K-token prompt, with no out-of-memory. A needle at 120K is found | The KV cache past a window kept in VRAM streams from RAM, and its RAM copy only grows as the conversation does |
-| **16 GB of RAM** | GSQ-RCO IQ3_XXS: 33–38 tok/s in a conversation with 4 GiB of experts in RAM, 52 with 6 GiB. 1M tokens of context fit | The RAM keeps a cache of the experts the conversation uses and reads the others from the SSD |
+| **16 GB of RAM** | GSQ-RCO IQ3_XXS: 41 tok/s in a conversation with 4 GiB of experts in RAM, 58 with 6 GiB. 1M tokens of context fit | The RAM keeps a cache of the experts the conversation uses and reads the others from the SSD |
 | **Quality** | GSQ-RCO IQ3_XXS: a KL divergence of 0.0271 nats from llama.cpp with a full-precision (F16) KV cache, against 0.0257 for llama.cpp's own 4-bit cache on the same file | The model is computed as the GGUF holds it |
 | **Pictures** | Read by the model's own vision tower. A description took 6.7 s on the laptop | The image encoder borrows VRAM from the expert cache only while it runs |
 
@@ -138,9 +138,9 @@ Long contexts on the same 16 GB setup (`--kv-streaming on`: 32K cells per layer 
 | 128K | 4 GiB | 826 tok/s | 2 min 35 s | 25.6 tok/s |
 | 256K | 4 GiB | 734 tok/s | 5 min 49 s | 22.4 tok/s |
 | 512K | 3 GiB | 427 tok/s | 20 min | 17.8 tok/s |
-| 1M | 2 GiB | 224 tok/s | 77 min | 12.5 tok/s |
+| 1M | 2 GiB | 167 tok/s | 1 h 44 min | 12.2 tok/s |
 
-Every answer was right. The 1M row is from 2026-12-08, with a q4_0 KV cache and the engine of before 2.0.1.
+Every answer was right. These prompts lean on the CPU and the SSD more than any other row, so they move most with the laptop's temperature: on 2026-12-08, with the engine of before 2.0.1 and a q4_0 KV cache, the same prompts read 10–25% faster, 224 tok/s and 77 minutes at 1M, and decoded about as fast, 12.5 tok/s at 1M.
 
 Past 256K the prompt reading slows mostly because the engine takes smaller chunks (6,144 tokens up to 256K, 4,096 at 512K, 2,048 at 1M) and each chunk brings about 9,500 experts to the GPU whatever its size (5–7 s of a chunk's 7–9 s); the last chunks of a 512K or 1M prompt also take 1.4–1.7× the first, as the attention looks over more context.
 
