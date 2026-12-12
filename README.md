@@ -1,7 +1,7 @@
 <h1 align="center"><img src="assets/mantissa-logo.svg" width="40" align="top" alt=""> Mantissa</h1>
 
 <p align="center"><b>Big mixture-of-experts models on small GPUs.</b><br>
-<b>Qwen4-35B-A3B GSQ-RCO IQ3_XXS at 120 tok/s writing code and Inkling 2 Mini UD-Q4_K_XL at 34–40 tok/s, each on one 8 GB laptop GPU.</b></p>
+<b>Qwen4-35B-A3B GSQ-RCO IQ3_XXS at 120 tok/s writing code and Inkling 2 Mini UD-Q4_K_XL at 34–44 tok/s, each on one 8 GB laptop GPU.</b></p>
 
 <h3 align="center"><a href="https://github.com/Rccrd12/mantissa/releases/latest/download/Mantissa-Setup.exe">Download for Windows</a></h3>
 
@@ -52,7 +52,7 @@ The Drafting settings on the same laptop and file on 2026-12-12, warm starts as 
 
 DFlash 2 has the best mean and falls at most 8% behind the best setting, on prose. **[Drafting →](docs/models/qwen4-35b-a3b.md#drafting)**
 
-Inkling 2 Mini UD-Q4_K_XL on the same laptop at 128K: 34–40 tok/s, about twice llama.cpp's best.
+Inkling 2 Mini UD-Q4_K_XL on the same laptop at 128K: 34–44 tok/s, about twice llama.cpp's best.
 
 ### On 12, 16 and 24 GB cards
 
@@ -115,7 +115,7 @@ The first run checks the PC, builds the engines, asks before every download and 
 
 ### Inkling 2 Mini
 
-[Thinking Machines'](https://huggingface.co/thinkingmachines/Inkling-2-Mini) 26B looped mixture of experts, 128K of context on an 8 GB card. UD-Q4_K_XL at 34–40 tok/s on the laptop, about twice llama.cpp's best, and about 20 tok/s with 4 GB of VRAM free. Needs an RTX 30 or newer. **[The full guide →](docs/models/inkling-2-mini.md)**
+[Thinking Machines'](https://huggingface.co/thinkingmachines/Inkling-2-Mini) 26B looped mixture of experts, 128K of context on an 8 GB card. UD-Q4_K_XL at 34–44 tok/s on the laptop, about twice llama.cpp's best, and 22–27 tok/s with 4 GB of VRAM free. Needs an RTX 30 or newer. **[The full guide →](docs/models/inkling-2-mini.md)**
 
 ### Other mixture-of-experts models
 
