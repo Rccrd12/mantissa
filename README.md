@@ -41,14 +41,16 @@ Mantissa as the app runs it, with DFlash 2, its default, every start warm, on 20
 
 <p align="center"><a href="docs/models/qwen4-35b-a3b.md#against-other-engines"><img src="assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, every engine on the same file: after a 6,700-token prompt Mantissa 2.0.2 dev decodes at 89.2 tok/s with DFlash 2, Strata 0.2.29 at 76.7 with DFlash 2 and 64.0 with its MTP drafter, Unsloth Studio at 30.3 and llama.cpp b13029 at 27.8; they read that prompt at 2,141, 2,320 (Strata's engine 0.1.77), 536 and 1,303 tok/s"></a></p>
 
-Each drafter on its own, on the same laptop and file on 2026-12-11: basalt-bench's JSON and prose prompts and 384 greedy tokens of code, warm starts as the app runs them, medians of 4 cycles, in tok/s:
+The Drafting settings on the same laptop and file on 2026-12-12, warm starts as the app runs them, medians of 3, in tok/s. Code, chat and math are 384 greedy tokens, then basalt-bench's conversation and prose at temperature 0.6 and its JSON:
 
-| GSQ-RCO IQ3_XXS | JSON | Code | Prose |
-|---|---:|---:|---:|
-| **DFlash 2** | **177.5** | **119.4** | 73.4 |
-| MTP drafter | 112.1 | 99.3 | **81.5** |
+| GSQ-RCO IQ3_XXS | Code | Chat | Math | Conversation | Prose | JSON | Mean |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **DFlash 2**, the default | **100** | 71 | **128** | **88** | 77 | **178** | **107** |
+| Auto | 93 | **76** | 118 | 83 | 80 | 175 | 104 |
+| MTP drafter | 96 | 75 | 102 | 88 | **84** | 115 | 93 |
+| Off | 59 | 61 | 63 | 62 | 64 | 97 | 68 |
 
-DFlash 2 is ahead on JSON and code, by 58% and 20%, and 10% behind on prose.
+DFlash 2 has the best mean and falls at most 8% behind the best setting, on prose. **[Drafting →](docs/models/qwen4-35b-a3b.md#drafting)**
 
 Inkling 2 Mini UD-Q4_K_XL on the same laptop at 128K: 34–40 tok/s, about twice llama.cpp's best.
 

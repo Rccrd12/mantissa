@@ -92,22 +92,22 @@ Strata 0.2.29 (engine 0.1.77, as 0.2.28) drafts on Qwen4-35B-A3B with its MTP dr
 
 ### Drafting
 
-The four Drafting settings of the Models page, Mantissa 2.0.2 dev (`21de05a`) with the setup's 64K config, on the laptop above, 2026-12-10. Each setting runs through the app's server, every start warm, after a start of its own to prime it; the settings interleaved, 3 cycles, medians, in tok/s ([the protocol](../../bench/drafting-modes.md)):
+The four Drafting settings of the Models page, Mantissa 2.0.2 dev (`86d3670`, main on 2026-12-12) with the setup's 64K config, on the laptop above, 2026-12-12. Each setting runs through the app's server, every start warm, after a start of its own to prime it; the settings interleaved, 3 cycles, medians, in tok/s ([the protocol](../../bench/drafting-modes.md)):
 
-| Qwen4-35B-A3B GSQ-RCO IQ3_XXS | **Auto** | MTP drafter | DFlash 2 | Off |
+| Qwen4-35B-A3B GSQ-RCO IQ3_XXS | **DFlash 2**, the default | Auto | MTP drafter | Off |
 |---|---:|---:|---:|---:|
-| Code, 384 greedy tokens | 85.7 | 95.3 | **104.2** | 60.0 |
-| Chat, 384 greedy tokens | 72.8 | **75.6** | 68.7 | 57.8 |
-| Math, 384 greedy tokens | 119.9 | 101.2 | **129.5** | 62.2 |
-| basalt-bench conversation, temperature 0.6 | 84.6 | 85.1 | **85.5** | 60.8 |
-| basalt-bench prose, temperature 0.6 | 77.2 | **83.2** | 75.2 | 61.3 |
-| basalt-bench structured output (JSON) | 169.4 | 113.5 | **177.9** | 99.9 |
-| **Mean of the six** | 101.6 | 92.3 | **106.8** | 67.0 |
-| **Furthest behind the best** | 18% | 36% | **10%** | |
+| Code, 384 greedy tokens | **100.2** | 93.2 | 95.9 | 59.0 |
+| Chat, 384 greedy tokens | 70.5 | **75.9** | 74.8 | 60.8 |
+| Math, 384 greedy tokens | **128.3** | 117.8 | 101.6 | 63.3 |
+| basalt-bench conversation, temperature 0.6 | **88.2** | 83.2 | 88.0 | 62.2 |
+| basalt-bench prose, temperature 0.6 | 76.6 | 80.2 | **83.6** | 64.0 |
+| basalt-bench structured output (JSON) | **178.4** | 174.5 | 115.2 | 96.8 |
+| **Mean of the six** | **107.0** | 104.1 | 93.2 | 67.7 |
+| **Furthest behind the best** | 8.4% | 8.2% | 35% | |
 
-<p align="center"><img src="../../assets/qwen4-drafting-modes.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB, the four Drafting settings over six prompts, every start warm: mean decode 101.6 tok/s with Auto, 106.8 with DFlash 2 alone, 92.3 with the MTP drafter alone and 67.0 with drafting off; on its worst prompt Auto falls 18% behind the best drafter, DFlash 2 10% and the MTP drafter 36%"></p>
+<p align="center"><img src="../../assets/qwen4-drafting-modes.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB, the four Drafting settings over six prompts, every start warm: mean decode 107.0 tok/s with DFlash 2, the default, 104.1 with Auto, 93.2 with the MTP drafter alone and 67.7 with drafting off; on its worst prompt DFlash 2 falls 8% behind the best drafter, on prose, Auto 8%, on math, and the MTP drafter 35%, on JSON"></p>
 
-DFlash 2 alone is the fastest here: 5% ahead of Auto on average, and at most 10% behind the best, on prose. Auto, the default where both drafters are on the PC, takes turns between them by the text, and falls 18% behind DFlash 2 alone on code. The MTP drafter alone falls 36% behind on JSON. Drafting is 1.3–1.9× faster than Off.
+DFlash 2, the default, is the fastest on average: 3% ahead of Auto and 15% ahead of the MTP drafter alone, and at most 8% behind the best, on prose and chat. Auto takes turns between the two by the text and falls up to 8% behind DFlash 2 alone, on math and code. The MTP drafter alone falls 35% behind on JSON. Drafting with DFlash 2 is 1.2–2.0× faster than Off.
 
 The MTP drafter is built from the layer Qwen updated on 2026-12-07 and proposes 2 tokens a round; DFlash 2 proposes up to 8, and wins on predictable text such as JSON. On basalt-bench's JSON prompt Mantissa decodes at 178 tok/s with DFlash 2 alone, above, and [Basalt](https://github.com/jesdga95/basalt) 0.7.1 at 191 with its own NVFP4 experts.
 
