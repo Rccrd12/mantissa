@@ -326,6 +326,8 @@ struct Prefill::Impl {
     std::vector<void*> owned;
     // chunk buffers
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
+    const float* inj_rd = nullptr;   // this half's inject product as the write reads it: inj, or beside lo
+    int64_t inj_ld = 0;
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* mixed = nullptr;
@@ -840,7 +842,8 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.emb = o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
     m.grs = o.take<float>(T * HC, ok);
-    m.xn16 = o.take<uint16_t>(T * D, ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
+    // (lo: room for the inject product beside it - the down and inject products in one GEMM, below)
+    m.xn16 = o.take<uint16_t>(T * D, ok); m.lo = o.take<float>(T * (LR + HC), ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
     m.inj = o.take<float>(T * HC, ok);   // (gated: in the region, below)
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<float>(T * N, ok);
@@ -1151,7 +1154,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     // in the region).  Counting xn always overstated a chunk's bytes by T x 4 n_embd floats and made the auto chunk smaller.
     f(T * N); f(T * D);
     if (gr_unfused()) f(T * D);
-    f(T * HC); o.take<uint16_t>(T * D, ok); f(T * LR); o.take<uint16_t>(T * LR, ok);
+    f(T * HC); o.take<uint16_t>(T * D, ok); f(T * (LR + HC)); o.take<uint16_t>(T * LR, ok);
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
     o.take<int32_t>(T * strata::kernels::kStepCount, ok);
     strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();
@@ -1807,8 +1810,23 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 pt.mark(kPfHcDown, cs);
                 // (the down and inject products stay on BF16 cuBLAS: on MMQ, from the BF16 rows, they were 78 ms slower at
                 // 21K on the 8 GB laptop - 256 and 8 output rows over 8,192 columns keep few of its tiles busy)
-                if (!hc_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
-                gr_silu(m.lo, m.lo16, T, m.cs);
+                // The down and inject products read the same rows: one GEMM over both weights (the Q8_0 blocks
+                // dequantized side by side in the scratch, the same BF16 values) reads xn16 once - the inject
+                // product alone read all of it for 8 outputs.  MANTISSA_HC_DOWN_INJ=0: two GEMMs (the A/B).
+                static const bool down_inj = [] { const char* e = std::getenv("MANTISSA_HC_DOWN_INJ"); return e == nullptr || e[0] != '0'; }();
+                const bool joint = down_inj && core::hc_q8(wd) && core::hc_q8(wi) && wd->ne0 == D && wi->ne0 == D &&
+                                   wd->ne1 == LR && wi->ne1 == HC && (LR + HC) * D <= m.gemm.scratch_elems();
+                if (joint) {
+                    uint16_t* ws = m.gemm.scratch();
+                    strata::kernels::dequant_bf16(wd->native_type, wd->native_data, 0, LR, D, ws, m.cs);
+                    strata::kernels::dequant_bf16(wi->native_type, wi->native_data, 0, HC, D, ws + LR * D, m.cs);
+                    m.gemm.bf16(m.xn16, ws, m.lo, T, LR + HC, D);
+                    m.inj_rd = m.lo + LR; m.inj_ld = LR + HC;
+                    gr_silu(m.lo, m.lo16, T, m.cs, LR + HC);
+                } else {
+                    if (!hc_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
+                    gr_silu(m.lo, m.lo16, T, m.cs);
+                }
                 pt.mark(kPfHcUp, cs);
                 // the FP32 `mixed` has readers only in the MoE half (its activations) and at a --dflash2 tap
                 bool tap_here = false;
@@ -1831,7 +1849,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 }
                 if (!upmixed && !hc_proj(m.gemm, wu, m.lo16, m.gated, T, su, err)) return false;
                 pt.mark(kPfHcInj, cs);
-                if (!hc_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
+                if (!joint) {
+                    if (!hc_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
+                    m.inj_rd = m.inj; m.inj_ld = HC;
+                }
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
                 } else if (gr_unfused()) {
@@ -2511,10 +2532,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     if (!wnn) return false;
                 }
                 if (wnn) {
-                    gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs);
+                    gr_write_norm_rs(m.R, m.bo, m.inj_rd, m.inj_ld, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs);
                     normed = true;
                 } else {
-                    gr_write(m.R, m.bo, m.inj, HC, T, m.cs);
+                    gr_write(m.R, m.bo, m.inj_rd, m.inj_ld, T, m.cs);
                 }
                 if (half == 1 && strata::kernels::cvec().covers(l))   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);

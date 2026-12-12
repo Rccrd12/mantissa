@@ -38,8 +38,8 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 /// the two calls, without reading R back.
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream);
-/// lo16[t, k] = bf16(silu(lo[t, k] / hc))
-void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream);
+/// lo16[t, k] = bf16(silu(lo[t, k] / hc))   (lo has row stride ld, 0: lr)
+void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, int64_t ld = 0);
 /// mixed[t, d] = mean_c xn[t, c, d] * sigmoid(gated[t, c, d]); FP32, BF16 and FP16 (either image may be null).
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
             uint16_t* mixed_h = nullptr);

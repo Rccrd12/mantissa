@@ -389,10 +389,11 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_kernel(const uint16_t* __rest
     }
 #endif
 }
-__global__ void gr_silu_kernel(const float* __restrict__ lo, uint16_t* __restrict__ lo16, int64_t n) {
+__global__ void gr_silu_kernel(const float* __restrict__ lo, uint16_t* __restrict__ lo16, int64_t n, int64_t lr,
+                               int64_t ld) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const float x = lo[i] / (float) HC;
+    const float x = lo[i / lr * ld + i % lr] / (float) HC;
     lo16[i] = bf(x / (1.0f + __expf(-x)));
 }
 template <class G>
@@ -1177,9 +1178,9 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
     });
     check("gr_write_norm_rs");
 }
-void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream) {
+void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, int64_t ld) {
     const int64_t lr = g_variant == 1 ? GeoQwen4::LR : GeoQwen38::LR;
-    gr_silu_kernel<<<blocks_for(T * lr), 256, 0, (cudaStream_t) stream>>>(lo, lo16, T * lr);
+    gr_silu_kernel<<<blocks_for(T * lr), 256, 0, (cudaStream_t) stream>>>(lo, lo16, T * lr, lr, ld > 0 ? ld : lr);
     check("gr_silu");
 }
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
