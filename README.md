@@ -157,6 +157,8 @@ How to measure, what a pull request needs and where help is most welcome: [CONTR
 
 ## Credits
 
+Mantissa is made by Riccardo Gentili ([@Rccrd12](https://github.com/Rccrd12)), building on the projects below.
+
 The Inkling engine is based on [alesha-pro/maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini), which built the Inkling engine for Inkling 2 Mini: the loop, the path that keeps every expert in VRAM, the tensor-core kernels for NVFP4 experts and attention, FP8 KV, and speculative decoding with the official DSpark drafter. That work is part of [Project Maya](https://github.com/mw00/project-maya) by Peasant Smith ([@mw00](https://github.com/mw00)) and the Maya contributors, which grew out of [Strata](https://github.com/Niko1221/Strata) by Niko1221. Most of the core is offered back to Project Maya in [mw00/project-maya#1095](https://github.com/mw00/project-maya/pull/1095).
 
 The Qwen4 prompt's experts run in Strata's fused int8 kernels, and its int8 prompt attention in Strata's v3 kernel, copied unchanged in `third_party/strata_fused/`, and its GDN recurrence and fused hyper-connection read are ported from Strata's kernels in `src/prefill/kernels.cu` ([Strata](https://github.com/Niko1221/Strata) by Niko1221, MIT).
