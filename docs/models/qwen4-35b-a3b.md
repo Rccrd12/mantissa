@@ -130,15 +130,17 @@ GSQ-RCO IQ3_XXS's experts take 11.3 GiB, so a 16 GB PC holds part of them. The p
 
 The conversation's speed moves about 15% from run to run, as the drafts it accepts change with the text. The structured output writes the same 600 tokens at 4, 6 and 8 GiB; with every expert in RAM the CPU computes the missing ones, which rounds differently, so its text differs. The engine's memory is what it commits, its RAM and page file together. A 16 GB PC with Windows and a browser open leaves the engine about 5–6 GiB for its experts: about 50–58 tok/s in a conversation. The engine chooses how much on its own (the RAM available when it starts, less what Windows keeps free); `MANTISSA_RAM_LRU=0` keeps the old fixed set and `MANTISSA_PCIE_START_ON=0` starts without the PCIe share.
 
-Long contexts on the same 16 GB setup (`--kv-streaming on`: 32K cells per layer in VRAM, the rest of the KV in RAM; real prompts made of source files and documents, 200 tokens answered, each answer checked against the files). The KV's RAM grows with the context, so the experts got less of it at 512K and 1M:
+Long contexts on the same 16 GB setup (`--kv-streaming on`: 32K cells per layer in VRAM, the rest of the KV in RAM, here in NVFP4; real prompts made of source files and documents, 200 tokens answered, each answer checked against the files), on 2026-12-12 with the same engine. The KV's RAM grows with the context, so the experts got less of it at 512K and 1M:
 
 | Context | Experts in RAM | Prompt reading | First token | Decode |
 |---|---:|---:|---:|---:|
-| 32K | 4 GiB | 817 tok/s | 39 s | 30.8 tok/s |
-| 128K | 4 GiB | 882 tok/s | 2 min 25 s | 28.4 tok/s |
-| 256K | 4 GiB | 795 tok/s | 5 min 22 s | 27.7 tok/s |
-| 512K | 3 GiB | 491 tok/s | 17 min | 19.5 tok/s |
+| 32K | 4 GiB | 720 tok/s | 45 s | 26.5 tok/s |
+| 128K | 4 GiB | 826 tok/s | 2 min 35 s | 25.6 tok/s |
+| 256K | 4 GiB | 734 tok/s | 5 min 49 s | 22.4 tok/s |
+| 512K | 3 GiB | 427 tok/s | 20 min | 17.8 tok/s |
 | 1M | 2 GiB | 224 tok/s | 77 min | 12.5 tok/s |
+
+Every answer was right. The 1M row is from 2026-12-08, with a q4_0 KV cache and the engine of before 2.0.1.
 
 Past 256K the prompt reading slows mostly because the engine takes smaller chunks (6,144 tokens up to 256K, 4,096 at 512K, 2,048 at 1M) and each chunk brings about 9,500 experts to the GPU whatever its size (5–7 s of a chunk's 7–9 s); the last chunks of a 512K or 1M prompt also take 1.4–1.7× the first, as the attention looks over more context.
 
