@@ -1242,6 +1242,81 @@ def drive_search():
     return looking
 
 
+LOOKED: dict = {"places": [], "stopped": False}       # the window's last search: where it looked, stopped or not
+
+
+def look_on_pc(wanted: list, verify, whole: bool = False, exclude=(), mine=()) -> tuple:
+    """MI.search for the model's steps: (found, other) as it returns them.  On a terminal as always: where other apps
+    keep the files, then every drive (a few minutes at most).  In Mantissa's window the search is on the page, place by
+    place, with a button that stops it (S.UI.searching, S.UI.search_stop): by itself only the usual places
+    (MI.common_places, under `mine` - Mantissa's models folders, looked at already), every drive (MI.whole_pc_places)
+    only when `whole`, the user's choice.  LOOKED: the places looked in, and whether the user stopped it."""
+    if not (in_window() and hasattr(S.UI, "searching")):
+        found, other = MI.search(wanted, verify, progress=drive_search(), exclude=exclude)
+        S.progress(None)
+        return found, other
+    stop = S.UI.search_stop
+    stop.clear()
+    places = MI.whole_pc_places() if whole else MI.common_places()
+    rows = [] if whole else [{"label": "Mantissa's models", "path": str(x), "state": "none", "folders": 0} for x in mine[:1]]
+    rows += [{"label": label, "path": str(next((r for r in roots if r.is_dir()), roots[0])), "state": "wait",
+              "folders": 0} for label, roots in places]
+    first = len(rows) - len(places)
+    spec = {"whole": whole, "t0": time.time(), "places": rows, "folders": 0, "where": "", "frac": None,
+            "stopping": False}
+    started = time.monotonic()
+
+    def show() -> None:
+        spec["stopping"] = stop.is_set()
+        S.UI.searching(spec)
+
+    found, other = ({}, []) if whole else MI.search(wanted, verify, roots=[], exclude=exclude)   # (other apps' own places)
+    try:
+        for i, (label, roots) in enumerate(places):
+            row = rows[first + i]
+            here = [r for r in roots if r.is_dir()]
+            left = [w for w in wanted if w["key"] not in found]
+            if stop.is_set() or not left:
+                row["state"] = "skip"
+                continue
+            if not here:
+                row["state"] = "missing"
+                continue
+            row["state"], spec["where"] = "run", str(here[0])
+            show()
+
+            def tick(folders: int, where: Path, done: float, row=row, i=i) -> None:
+                row["folders"], spec["where"] = folders, str(where)
+                if whole:
+                    spec["frac"] = min(1.0, (i + done) / len(places))
+                show()
+
+            budget = max(1.0, MI.WHOLE_BUDGET - (time.monotonic() - started)) if whole else MI.QUICK_BUDGET
+            got, no = MI.search(left, verify, roots=here, budget=budget, progress=tick, exclude=exclude,
+                                depth=MI.SCAN_DEPTH if whole else MI.QUICK_DEPTH, cancel=stop.is_set, others=False,
+                                away=None if whole else ())
+            found.update(got)
+            other += no
+            row["state"] = "found" if got else "stopped" if stop.is_set() else "none"
+            spec["folders"] += row["folders"]
+            show()
+        show()                                         # (the places after a stop, or after all was found: not searched)
+    finally:
+        S.UI.searching(None)
+    LOOKED.update(places=[r["label"] for r in rows if r["state"] in ("none", "found", "stopped")],
+                  stopped=stop.is_set())
+    return found, other
+
+
+def looked_in() -> str:
+    """Where the window's last search looked, as the card after it says it."""
+    if LOOKED["stopped"]:
+        return "You stopped the search."
+    p = LOOKED["places"]
+    return f"Mantissa looked in {', '.join(p[:-1])} and {p[-1]}." if len(p) > 1 else \
+        f"Mantissa looked in {p[0]}." if p else "Mantissa looked in the usual places."
+
+
 VERIFIED = ".mantissa-verified.json"                   # in a model folder: the files whose sha256 matched, by size and time
 
 
@@ -2886,24 +2961,24 @@ def inkling_model_step(a, d: Path, quant: str = INKLING_QUANT) -> Path | None:
         return mine["local"]
     d, repo = any_dir(d, quant), mine.get("repo") or INKLING_REPO
     gguf = d / name
+    wanted = [{"key": name, "names": [name], "size": None}]
+    verify = lambda _, path: None if inkling_whole(path) else "not whole, or not Inkling 2 Mini"   # noqa: E731
     if not inkling_whole(gguf) and not getattr(a, "no_search", False):
         src = next((p for p in MI.elsewhere(name, repo) if inkling_whole(p)), None)
         if src is None:
             say("  Looking for the model on this PC ...")
-
-            found, _other = MI.search([{"key": name, "names": [name], "size": None}],
-                                      lambda _, path: None if inkling_whole(path) else "not whole, or not Inkling 2 Mini",
-                                      progress=drive_search(), exclude=[gguf])
-
-            S.progress(None)
+            found, _other = look_on_pc(wanted, verify, exclude=[gguf], mine=[d])
             src = found.get(name)
         if src is not None and Path(src) != gguf:
             inkling_place(a, Path(src), gguf)
         elif src is None:
             say("  Not found on this PC.")
     if not inkling_whole(gguf) and in_window() and getattr(S.UI, "locate", None):
+        def whole_pc() -> set:
+            src = look_on_pc(wanted, verify, whole=True, exclude=[gguf])[0].get(name)
+            return {"ik2"} if src is not None and inkling_place(a, Path(src), gguf) else set()
         window_not_found(INKLING_SHOWN, gb,
-                         lambda root: {"ik2"} if inkling_place(a, inkling_in(root), gguf) else set())
+                         lambda root: {"ik2"} if inkling_place(a, inkling_in(root), gguf) else set(), whole_pc)
     if not inkling_whole(gguf):
         if not offer_download(a, f"{INKLING_SHOWN} {quant} ({gb:.0f} GB)", d, [gguf], inkling_form(quant)):
             return None
@@ -3294,22 +3369,24 @@ def gemma4_model_step(a, d: Path, quant: str = GEMMA4_QUANT) -> Path | None:
         ok(f"{GEMMA4_SHOWN}: {sum(p.stat().st_size for p in parts) / 1e9:.1f} GB in {len(parts)} files"
            + ("" if in_window() else f" in {d}"))
         return gguf
+    wanted = [{"key": name, "names": [name], "size": None}]
+    verify = lambda _, path: None if gemma4_whole(path) else f"not whole, or not {GEMMA4_SHOWN}"   # noqa: E731
     if not gemma4_whole(gguf) and not getattr(a, "no_search", False):
         src = next((p for p in MI.elsewhere(name, repo) if gemma4_whole(p)), None)
         if src is None:
             say("  Looking for the model on this PC ...")
-            found, _other = MI.search([{"key": name, "names": [name], "size": None}],
-                                      lambda _, path: None if gemma4_whole(path) else f"not whole, or not {GEMMA4_SHOWN}",
-                                      progress=drive_search(), exclude=[gguf])
-            S.progress(None)
+            found, _other = look_on_pc(wanted, verify, exclude=[gguf], mine=[d])
             src = found.get(name)
         if src is not None and Path(src) != gguf:
             gemma4_place(a, Path(src), gguf)
         elif src is None:
             say("  Not found on this PC.")
     if not gemma4_whole(gguf) and in_window() and getattr(S.UI, "locate", None):
+        def whole_pc() -> set:
+            src = look_on_pc(wanted, verify, whole=True, exclude=[gguf])[0].get(name)
+            return {"gemma4"} if src is not None and gemma4_place(a, Path(src), gguf) else set()
         window_not_found(GEMMA4_SHOWN, gb,
-                         lambda root: {"gemma4"} if gemma4_place(a, gemma4_in(root), gguf) else set())
+                         lambda root: {"gemma4"} if gemma4_place(a, gemma4_in(root), gguf) else set(), whole_pc)
     if not gemma4_whole(gguf):
         if not offer_download(a, f"{GEMMA4_SHOWN} {quant} ({gb:.0f} GB)", d, [gguf], gemma4_form(quant)):
             return None
@@ -4039,11 +4116,11 @@ def inkling_on_pc(models: Path, quant: str = INKLING_QUANT) -> bool:
     return any(inkling_whole(p) for p in [models / INKLING_DIR / name] + MI.elsewhere(name, INKLING_REPO))
 
 
-def models_on_pc(a, models: Path, keys: list, inkling: bool, roots: list | None = None) -> tuple:
+def models_on_pc(a, models: Path, keys: list, inkling: bool, roots: list | None = None, whole: bool = False) -> tuple:
     """(Mantissa's window, before the choices) which of Qwen's quants `keys` (and Inkling 2 Mini, when `inkling`) this
-    PC has: the models folder and the other apps' first, then every drive once (mantissa_import.search, a few minutes
-    at most), or only `roots` (a folder the user showed); a file taken by its name and published size here, its sha256
-    checked once its quant is chosen.  Returns (the ids found - a quant's key, "ik2" -, the folders they are in: where
+    PC has: the models folder and the other apps' first, then the usual places (look_on_pc: on the page, the user can
+    stop it), every drive when `whole` (the user asked), or only `roots` (a folder the user showed); a file taken by
+    its name and published size here, its sha256 checked once its quant is chosen.  Returns (the ids found - a quant's key, "ik2" -, the folders they are in: where
     the model's step looks again)."""
     have, where = set(), []
     left = [k for k in keys if roots is not None or not qwen_on_pc(models, k)]
@@ -4057,7 +4134,7 @@ def models_on_pc(a, models: Path, keys: list, inkling: bool, roots: list | None 
             have.add("ik2")
             where.append(src.parent)
             ink = False
-    if (getattr(a, "no_search", False) and roots is None) or not (left or ink):
+    if (getattr(a, "no_search", False) and roots is None and not whole) or not (left or ink):
         return have, where
     wanted, sizes = [], {}
     for key in left:
@@ -4081,8 +4158,10 @@ def models_on_pc(a, models: Path, keys: list, inkling: bool, roots: list | None 
 
     if roots is None:
         say("  Looking for models on this PC ...")
-    found, _ = MI.search(wanted, verify, roots=roots, progress=drive_search(), away=None if roots is None else ())
-    S.progress(None)
+        found, _ = look_on_pc(wanted, verify, whole=whole, mine=[models])
+    else:
+        found, _ = MI.search(wanted, verify, roots=roots, progress=drive_search(), away=())
+        S.progress(None)
     for key in left:
         files = [k for k in sizes if k.startswith(key + "|")]
         if all(k in found for k in files):
@@ -4101,8 +4180,8 @@ def find_on_pc(a, wanted: list) -> None:
     programs' folders left out, at most 5 minutes), checked (the published size, then the sha256) and used where they
     are - hard-linked into place (the same drive: one copy on the disk), else linked to, else copied after a yes.
     wanted: [(the file's place, its download's form m)].  A file of the same name that is another version is said, and
-    not used (the download fetches the published one).  --no-search: none of it.  a.search_roots (window_find_quants
-    looked on every drive already): those folders alone."""
+    not used (the download fetches the published one).  --no-search: none of it.  In Mantissa's window the usual places
+    only (look_on_pc); a.search_roots (window_find_quants looked already): those folders alone."""
     need = [(f, m) for f, m in wanted if file_incomplete(m, f)]
     if getattr(a, "no_search", False) or not need:
         return
@@ -4125,15 +4204,18 @@ def find_on_pc(a, wanted: list) -> None:
         return None if digest in [x.lower() for x in ([want] if isinstance(want, str) else want)] else \
             "another version of it (its sha256 is not the published one)"
 
-    looking = drive_search()
+    roots = getattr(a, "search_roots", None)
     if in_window():
         say("  Looking for the model on this PC ...")
     else:
         say(f"  Looking for {'it' if len(need) == 1 else 'them'} on this PC first (Hugging Face's and LM Studio's "
             f"folders, then every drive; a few minutes at most - {ME} --no-search skips it) ...")
-    found, other = MI.search(list(forms.values()), verify, progress=looking, exclude=[f for f, _ in need],
-                             roots=getattr(a, "search_roots", None), away=None if getattr(a, "search_roots", None) is None else ())
-    S.progress(None)
+    if roots is None:                                  # (the window: the usual places, on the page)
+        found, other = look_on_pc(list(forms.values()), verify, exclude=[f for f, _ in need])
+    else:
+        found, other = MI.search(list(forms.values()), verify, progress=drive_search(), exclude=[f for f, _ in need],
+                                 roots=roots, away=())
+        S.progress(None)
     for path, key, why in other:
         if forms[key]["loud"]:
             warn(f"{path}: not used - {why}; the published one is downloaded")
@@ -4159,14 +4241,24 @@ def find_on_pc(a, wanted: list) -> None:
         say("  Not found on this PC.")
 
 
-def window_not_found(what: str, gb: float, look) -> set:
-    """(Mantissa's window) the model was not found on this PC: download it, or the user shows where it is - a folder
-    (or the file) looked at with look(folder) -> what it found there (empty: nothing, asked again).  Returns that, or
-    an empty set for the download."""
-    intro = ("Mantissa looked in the usual places. If you downloaded it already, show where it is and Mantissa uses it "
-             "from there.")
+def window_not_found(what: str, gb: float, look, whole=None) -> set:
+    """(Mantissa's window) the model was not found in the usual places: the user searches the whole PC - whole() ->
+    what that found (empty: nothing, asked again, without it once every drive was searched) -, shows where it is - a
+    folder (or the file) looked at with look(folder) -> what it found there (empty: nothing, asked again) -, or
+    downloads it.  Returns what was found, or an empty set for the download."""
+    intro, searched = looked_in(), False
     while True:
-        where = S.UI.locate(f"{what} is not on this PC", [intro], f"Download it ({max(1, round(gb))} GB)")
+        offer = {} if searched or whole is None else {"whole": "Search the whole PC"}
+        where = S.UI.locate(f"{what} is not {'on this PC' if searched else 'in the usual places'}", [intro],
+                            f"Download it ({max(1, round(gb))} GB)", **offer)
+        if where is True:                              # (Search the whole PC)
+            got = whole()
+            if got:
+                return got
+            searched = not LOOKED["stopped"]
+            intro = "Mantissa searched every drive. Choose the folder it is in, or download it." if searched else \
+                "You stopped the search. Search again, choose the folder, or download it."
+            continue
         if not where:
             return set()
         p = Path(where)
@@ -4191,19 +4283,19 @@ def qwen_same_file(sha: str, name: str) -> list:
 
 
 def window_find_quants(a, models: Path, quant: str, gb: float) -> str:
-    """(Mantissa's window, step 5) every quant this PC has, looked for at once (models_on_pc): the one chosen there - it;
-    others there instead - use one of them, or download the one chosen; none - the user shows where the model is, or
-    it is downloaded.  The quant to set up; a.search_roots: the folders the model's files are in, where step 5 checks
+    """(Mantissa's window, step 5) every quant this PC has, looked for at once in the usual places (models_on_pc): the
+    one chosen there - it; others there instead - use one of them, or download the one chosen; none - the user searches
+    the whole PC, shows where the model is, or it is downloaded.  The quant to set up; a.search_roots: the folders the model's files are in, where step 5 checks
     them (their sha256) and links them."""
     have, a.search_roots = models_on_pc(a, models, list(QWEN_QUANTS), False)
     if quant in have:
         return quant
     if not have:
-        def look(root: Path) -> set:
-            got, where = models_on_pc(a, models, list(QWEN_QUANTS), False, roots=[root])
+        def look(root: Path, whole: bool = False) -> set:
+            got, where = models_on_pc(a, models, list(QWEN_QUANTS), False, roots=None if whole else [root], whole=whole)
             a.search_roots = list(dict.fromkeys(a.search_roots + where))
             return got
-        have = window_not_found("The model", gb, look)
+        have = window_not_found("The model", gb, look, lambda: look(models, whole=True))
         if quant in have or not have:
             return quant
     other = [k for k in QWEN_QUANTS if k in have]

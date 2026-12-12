@@ -963,9 +963,10 @@ class OtherQuants(unittest.TestCase):
             seen.update(question=question, labels=[o[0] for o in options], default=default)
             return seen["pick"]
 
-        def on_pc(found, shown=()):
-            def f(a, models, keys, inkling, roots=None):
-                return (set(shown), [Path("/x")]) if roots else (set(found), [Path("/m")])
+        def on_pc(found, shown=(), everywhere=()):
+            def f(a, models, keys, inkling, roots=None, whole=False):
+                return (set(everywhere), [Path("/d")]) if whole else (set(shown), [Path("/x")]) if roots else \
+                    (set(found), [Path("/m")])
             return f
         with patch.object(mantissa, "choose", choose):
             with patch.object(mantissa, "models_on_pc", on_pc({q[0], q[6]})):
@@ -976,14 +977,19 @@ class OtherQuants(unittest.TestCase):
                 self.assertTrue(seen["labels"][-1].startswith("Download "))
                 seen["pick"] = 2
                 self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[2], 29), q[2])
-            ui = types.SimpleNamespace(locate=lambda question, intro, download: "/x")
+            ui = types.SimpleNamespace(locate=lambda question, intro, download, whole="": "/x")
             with patch.object(mantissa, "models_on_pc", on_pc(set(), {q[4]})), patch.object(mantissa.S, "UI", ui):
                 seen["pick"] = 0
                 self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[0], 29), q[4])
                 self.assertEqual(a.search_roots, [Path("/m"), Path("/x")])
-            ui = types.SimpleNamespace(locate=lambda question, intro, download: None)
+            ui = types.SimpleNamespace(locate=lambda question, intro, download, whole="": None)
             with patch.object(mantissa, "models_on_pc", on_pc(set())), patch.object(mantissa.S, "UI", ui):
                 self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[0], 29), q[0])    # (downloaded)
+            ui = types.SimpleNamespace(locate=lambda question, intro, download, whole="": True if whole else None)
+            with patch.object(mantissa, "models_on_pc", on_pc(set(), everywhere={q[0]})), \
+                    patch.object(mantissa.S, "UI", ui):                  # (Search the whole PC: found on a drive)
+                self.assertEqual(mantissa.window_find_quants(a, Path("/m"), q[0], 29), q[0])
+                self.assertEqual(a.search_roots, [Path("/m"), Path("/d")])
 
 
 class Contexts(unittest.TestCase):
