@@ -301,6 +301,9 @@ struct Options {
     double draft_conf = 0.0;
     bool dflash2_q4 = false;     ///< --dflash2-weights q4: rounded to Q4_0 (about half of Q8_0's VRAM)
     bool dflash2_bf16 = false;   ///< --dflash2-weights bf16: the drafter's projections in the checkpoint's BF16
+    /// --dflash2-tap: which tensor of each target layer the drafter reads, -1 (auto) as its checkpoint was trained,
+    /// 0 the next layer's block input, 1 the layer's completed output
+    int dflash2_tap = -1;
     /// --draft-switch (--serve): both --mtp and --dflash2 loaded, and each round drafted by the one that has been
     /// committing more tokens a millisecond on this text (strata/spec/draft_switch.hpp)
     bool draft_switch = false;
@@ -477,6 +480,8 @@ void usage() {
                  "                       the drafter's chances (the CLI's decode)\n"
                  "  --dflash2-weights q8|q4|bf16  the drafter's projections rounded to Q8_0 (default), to Q4_0 (about half\n"
                  "                       the VRAM) or in the checkpoint's BF16 with unrounded activations (about twice)\n"
+                 "  --dflash2-tap auto|output|block-input  what the drafter reads of each target layer: auto (default)\n"
+                 "                       as its checkpoint was trained, the block input for Qwen4's, the output otherwise\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
@@ -1798,6 +1803,14 @@ int main(int argc, char** argv) {
             o.dflash2_bf16 = v == "bf16";
             o.dflash2_q4 = v == "q4";
         }
+        else if (a == "--dflash2-tap") {
+            const std::string v = next("--dflash2-tap");
+            if (v != "auto" && v != "output" && v != "block-input") {
+                std::fprintf(stderr, "--dflash2-tap takes auto, output or block-input\n");
+                return 2;
+            }
+            o.dflash2_tap = v == "auto" ? -1 : v == "output" ? 1 : 0;
+        }
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
         else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
@@ -3074,6 +3087,7 @@ int main(int argc, char** argv) {
         }
         dflash2.set_bf16(o.dflash2_bf16);
         dflash2.set_q4(o.dflash2_q4);
+        dflash2.set_tap(o.dflash2_tap);
         if (!dflash2.load(o.dflash2, g, &native_head, o.dflash2_vocab, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
@@ -4453,9 +4467,9 @@ int main(int argc, char** argv) {
         // (the verifier reads the table before each window; one GPU, the whole model only)
         if (!host_res.empty()) ver.set_residency(host_res.data());
         if (s_df) {   // the windows and the prompt chunks write the block drafter's taps
-            ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets);
+            ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets, dflash2.tap_output());
             sp.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), strata::core::Dflash2Drafter::kTapRows,
-                                dflash2.config().targets);
+                                dflash2.config().targets, dflash2.tap_output());
         }
         for (int st = 0; st < n_stages && n_stages > 1; ++st) {
             split_drive.plan[st] = stage_ver(st).plan_sink();
@@ -6496,7 +6510,7 @@ int main(int argc, char** argv) {
         if (dflash2.on()) {
             // each chunk's last rows of the target layers' taps; the drafter keeps the prompt's last `window` positions
             prefill.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), strata::core::Dflash2Drafter::kTapRows,
-                                     dflash2.config().targets);
+                                     dflash2.config().targets, dflash2.tap_output());
             prefill.on_chunk = [&](const float*, int64_t T, int64_t p0, std::string& e) -> bool {
                 const int64_t nt = std::min<int64_t>(T, strata::core::Dflash2Drafter::kTapRows), first = p0 + T - nt;
                 const int64_t lo = std::max<int64_t>(first, n_batched - dflash2.config().window);
@@ -6854,7 +6868,7 @@ int main(int argc, char** argv) {
         strata::spec::DraftSwitch dswitch;
         bool df_now = use_df && !use_both;
         if (use_df) {
-            ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets);
+            ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets, dflash2.tap_output());
             // the prompt's latest 768 tokens that the draft vocabulary lacks join the drafter's head
             const size_t n0 = o.tokens.size() > 768 ? o.tokens.size() - 768 : 0;
             std::vector<int32_t> recent;

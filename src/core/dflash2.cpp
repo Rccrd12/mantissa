@@ -214,7 +214,7 @@ void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
 }
 
 int Dflash2Drafter::tap_slot_for_input_of(int64_t l) const {
-    if (!loaded_) return -1;
+    if (!loaded_ || tap_output_) return -1;
     for (size_t k = 0; k < c_.targets.size(); ++k)
         if (c_.targets[k] + 1 == l) return (int) k;
     return -1;
@@ -276,6 +276,16 @@ bool Dflash2Drafter::load(const std::string& dir, const ModelGeometry& g, const 
     }
     for (int t : c_.targets)
         if (t < 0 || t + 1 >= g.n_layers) { err = "dflash2: a target layer outside the model"; return false; }
+    // Which tensor of a target layer the checkpoint was trained on: RadixArk's Qwen4-35B-A3B drafter reads the next
+    // layer's block input (after its hyper-connection mix and norm, as SGLang taps it); incoai's Qwen3.8-Flash-Next
+    // drafter, and Strata's packs of it, the layer's completed output, the mean of the hc streams (Strata's
+    // tap_plan.hpp, MIT).  Feeding one the other's tensor still drafts, only worse.
+    if (tap_style_ < 0) {
+        const bool radixark = c_.hidden == 2048 && c_.targets == std::vector<int>{19, 23, 27, 31, 35};
+        tap_output_ = !radixark;
+    } else {
+        tap_output_ = tap_style_ == 1;
+    }
 
     // ---- model.safetensors
     const std::string st = dir + "/model.safetensors";
@@ -529,9 +539,10 @@ bool Dflash2Drafter::load(const std::string& dir, const ModelGeometry& g, const 
     std::string tl;
     for (int t : c_.targets) tl += (tl.empty() ? "" : ",") + std::to_string(t);
     std::fprintf(stderr,
-                 "mantissa dflash2: %d layers, block %d, window %d, target layers %s, %s attention, %.1f MiB on the "
-                 "device (%s), selector codebooks %.0f MiB in pinned RAM\n",
-                 c_.layers, c_.block, c_.window, tl.c_str(), c_.causal ? "causal" : "bidirectional",
+                 "mantissa dflash2: %d layers, block %d, window %d, target layers %s (%s), %s attention, %.1f MiB on "
+                 "the device (%s), selector codebooks %.0f MiB in pinned RAM\n",
+                 c_.layers, c_.block, c_.window, tl.c_str(), tap_output_ ? "their output" : "the next layer's block input",
+                 c_.causal ? "causal" : "bidirectional",
                  (double) held_ / 1048576.0, bf16_ ? "BF16" : q4_ ? "Q4_0" : "Q8_0", (double) c_.vocab * c_.rank * 4 / 1048576.0);
     if (const char* v = std::getenv("MANTISSA_DFLASH2_GRAPH")) graph_off_ = std::atoi(v) == 0;
     loaded_ = true;

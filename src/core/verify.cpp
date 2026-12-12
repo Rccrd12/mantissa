@@ -16,6 +16,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_nvfp4.hpp"
@@ -512,6 +513,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
         // already applied it)
         bool pending = l > 0 && !cvec().covers(l - 1);
+        if (df_taps_ != nullptr && df_output_)   // --dflash2, output taps: layer l - 1's completed output, before the PLE
+            for (size_t k = 0; k < df_targets_.size(); ++k)
+                if ((int64_t) df_targets_[k] + 1 == l)
+                    strata::kernels::dflash2::tap_mean(Rt(tb), HC * N, pending ? bo_ + tb * N : nullptr, N, inj2_ + tb * HC,
+                                                       HC, df_taps_ + (size_t) tb * df_ld_ + k * N, df_ld_, n, N, (int) HC, cs);
         if (l == 1 && ple_on) {
             if (ple_late && tb == 0) {
                 wait_flag_ge(m_pleflag_, 1, cs);
@@ -551,7 +557,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
         };
         gr_read_group(0, pending, inj2_, inj_);
         stamp(l, 1, grp);
-        if (df_taps_ != nullptr)   // --dflash2: this layer's block input is a target layer's tap
+        if (df_taps_ != nullptr && !df_output_)   // --dflash2: this layer's block input is a target layer's tap
             for (size_t k = 0; k < df_targets_.size(); ++k)
                 if ((int64_t) df_targets_[k] + 1 == l)
                     cudaMemcpy2DAsync(df_taps_ + (size_t) tb * df_ld_ + k * N, (size_t) df_ld_ * 4, mixed_ + tb * N,

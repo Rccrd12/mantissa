@@ -3,7 +3,8 @@
 //
 // DIR holds RadixArk/Qwen4-35B-A3B-Dflash2 as published: model.safetensors (BF16) and config.json.  Its context is the
 // target: for each of its target layers l (19, 23, 27, 31, 35), layer l + 1's block input (the hyper-connection read's
-// mixed rows), per position.  The verifier and the prompt path copy those rows into taps(); commit() projects them
+// mixed rows), per position; for incoai/Qwen3.8-Flash-Next-DFlash2, layer l's completed output (the mean of the hc
+// streams, as Strata taps it), per position.  The verifier and the prompt path copy those rows into taps(); commit() projects them
 // (fc over the taps side by side, hidden_norm) and keys / values them into each drafter layer's ring of `window`
 // positions.  A draft is one block of `block` rows at positions pos .. pos + block - 1: the target's embedding of the
 // anchor, then of the mask token, through the drafter's sliding-window layers (each wraps its attention and its SwiGLU
@@ -53,6 +54,12 @@ public:
     /// cache slots, as Strata ships its Qwen3.8 drafter).  Set before load; ignored with set_bf16.
     void set_q4(bool on) { q4_ = on; }
 
+    /// Which tensor of each target layer feeds the drafter: -1 (the default) as the checkpoint was trained, 0 the next
+    /// layer's block input, 1 the layer's completed output.  Set before load.
+    void set_tap(int style) { tap_style_ = style; }
+    /// true: the taps are the target layers' completed outputs (the mean of the hc streams), false: the next layers'
+    /// block inputs.  Known once loaded.
+    bool tap_output() const { return tap_output_; }
     /// Reads DIR's config.json and model.safetensors to the current device and binds the target's head
     /// (`draft_vocab`: a file of int32 token ids the head scores, empty or missing for the whole head).
     bool load(const std::string& dir, const ModelGeometry& g, const NativeHead* head, const std::string& draft_vocab,
@@ -72,7 +79,7 @@ public:
     static constexpr int kTapRows = 2048;
     float* taps() const { return taps_; }
     int64_t tap_ld() const { return (int64_t) c_.targets.size() * n_embd_; }
-    /// The tap slot whose rows layer l's block input gives (target l - 1), or -1.
+    /// The tap slot whose rows layer l's block input gives (target l - 1), or -1 (always with output taps).
     int tap_slot_for_input_of(int64_t l) const;
 
     /// Context: tap rows [row0, row0 + n) are positions pos .. pos + n - 1, holding `toks` (host, may be null).
@@ -125,6 +132,8 @@ private:
     bool loaded_ = false;
     bool bf16_ = false;
     bool q4_ = false;
+    int tap_style_ = -1;
+    bool tap_output_ = false;
     std::vector<void*> allocs_;
     uint64_t held_ = 0;
     void* host_codebooks_ = nullptr;   // mapped: pred then succ, bf16 [vocab][rank] each
