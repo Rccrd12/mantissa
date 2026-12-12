@@ -31,18 +31,15 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
               int64_t T, void* stream, uint16_t* mixed_h = nullptr);
 /// The up projection (lo16 [T, hc_lr] x w_up^T, BF16 [4 n_embd, hc_lr]) and gr_mix_r in one kernel: `gated` is never
 /// stored.  CUDA sm_80+ only (false: nothing launched, take the pair), every pointer 16-byte aligned; `mixed` and the
-/// images may be null.  The pair's bits where cuBLAS sums K in the same order (pf_hc_gdn_parity checks it).  With
-/// `xn16` (the norm's BF16 image, gr_norm_rs's output) the mix reads it instead of R, rs and w_norm: half the bytes,
-/// x_c rounded to BF16, so not the pair's bits.
+/// images may be null.  The pair's bits where cuBLAS sums K in the same order (pf_hc_gdn_parity checks it).
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
-              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream,
-              const uint16_t* xn16 = nullptr);
+              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
 /// F-2: gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written - the same bits as
 /// the two calls, without reading R back.
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream);
-/// lo16[t, k] = bf16(silu(lo[t, k] / hc))   (lo has row stride ld, 0: lr)
-void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, int64_t ld = 0);
+/// lo16[t, k] = bf16(silu(lo[t, k] / hc))
+void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream);
 /// mixed[t, d] = mean_c xn[t, c, d] * sigmoid(gated[t, c, d]); FP32, BF16 and FP16 (either image may be null).
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
             uint16_t* mixed_h = nullptr);

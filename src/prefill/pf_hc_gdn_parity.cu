@@ -254,50 +254,6 @@ int check_hc(cudaStream_t cs, std::mt19937& rng, bool bench) {
             std::printf("bench upmix T=%lld (one half-layer): GEMM + mix %.3f ms, fused %.3f (%.2fx), fused without FP32 %.3f (%.2fx)\n",
                         (long long) T, tp, tf, tp / tf, tf2, tp / tf2);
         }
-        {
-            // MANTISSA_HC_UPMIX_XN: the mix from the norm's BF16 image instead of R, rs and w - against cuBLAS's up
-            // GEMM and gr_mix over the image's values (the same bits where cuBLAS sums K in the kernel's order)
-            std::vector<float> Rh((size_t) (T * D)), rsh((size_t) (T * HC)), wh((size_t) D), xnf((size_t) (T * D));
-            std::vector<uint16_t> xnh((size_t) (T * D));
-            CK(cudaMemcpy(Rh.data(), in.R, Rh.size() * 4, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(rsh.data(), in.rs, rsh.size() * 4, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(wh.data(), in.w, wh.size() * 4, cudaMemcpyDeviceToHost));
-            for (int64_t t = 0; t < T; ++t)
-                for (int64_t c = 0; c < HC; ++c)
-                    for (int64_t d = 0; d < N; ++d) {
-                        const size_t j = (size_t) (t * D + c * N + d);
-                        const float x = Rh[j] * rsh[(size_t) (t * HC + c)] * wh[(size_t) (c * N + d)];
-                        xnh[j] = bf16_of(x);
-                        const uint32_t u = (uint32_t) xnh[j] << 16;
-                        std::memcpy(&xnf[j], &u, 4);
-                    }
-            uint16_t* xn16 = dev<uint16_t>(xnh.size()); up(xn16, xnh);
-            float* xnd = dev<float>(xnf.size()); up(xnd, xnf);
-            clear(T);
-            gm.bf16(in.lo16, in.wu, gated, T, D, LR);
-            prefill::gr_mix(xnd, gated, mixed, bf, T, cs, h);
-            const HcOut rx = out(T);
-            clear(T);
-            const bool took = prefill::gr_upmix(in.lo16, in.wu, in.R, in.rs, in.w, mixed, bf, h, T, cs, xn16);
-            const HcOut gx = out(T);
-            const int64_t xm = differ(rx.mixed, gx.mixed), xb = differ(rx.bf, gx.bf), xh = differ(rx.h, gx.h);
-            const bool badx = !took || xm || xb || xh;
-            if (badx) ++fails;
-            std::printf("%s upmix xn16 T=%-5lld mixed %lld of %zu apart (largest %.3g), bf16 %lld, fp16 %lld; against the "
-                        "FP32 mix, largest %.3g\n", badx ? "FAIL" : "ok  ", (long long) T, (long long) xm, rx.mixed.size(),
-                        max_abs(rx.mixed, gx.mixed), (long long) xb, (long long) xh, max_abs(ref.mixed, gx.mixed));
-            if (bench && (T == 4096 || T == 6144)) {
-                float tf = 1e30f, tx = 1e30f;
-                for (int r = 0; r < 5; ++r) {
-                    cudaEventRecord(a, cs); fused(in, T, true); cudaEventRecord(b, cs); CK(cudaStreamSynchronize(cs)); tf = std::min(tf, ms_of(a, b));
-                    cudaEventRecord(a, cs);
-                    prefill::gr_upmix(in.lo16, in.wu, in.R, in.rs, in.w, mixed, bf, h, T, cs, xn16);
-                    cudaEventRecord(b, cs); CK(cudaStreamSynchronize(cs)); tx = std::min(tx, ms_of(a, b));
-                }
-                std::printf("bench upmix T=%lld: from R %.3f ms, from xn16 %.3f (%.2fx)\n", (long long) T, tf, tx, tf / tx);
-            }
-            cudaFree(xn16); cudaFree(xnd);
-        }
         cudaFree(in.lo16); cudaFree(in.wu); cudaFree(in.R); cudaFree(in.rs); cudaFree(in.w);
     }
     cudaEventDestroy(a);
