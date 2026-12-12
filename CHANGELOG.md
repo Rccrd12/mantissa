@@ -28,6 +28,15 @@ measured by Mantissa. A dense model is refused. `ollama pull hf.co/ORG/NAME:QUAN
 
 **A new version says what changed, in the page's top right corner.** The note that a release is out is now a card there, beside the header's menu: the release's main changes, a link to all of them, Later and Update now. Later folds it into an Update button in the same place, and while Mantissa updates the card shows the download and the restart. The list is the release notes' opening sentence, or their `## Highlights` list when they have one (`serve/update.py`, `highlights`).
 
+**Qwen4-35B-A3B: long prompts read 5% faster on 8 GB, with the chunk Basalt would pick.** With `--prefill auto` the
+engine took the first of 8192, 6144, 4096 and down whose buffers the expert cache could lend; on an 8 GB card, with
+DFlash 2's room set aside, that was 4096. It now takes the largest multiple of 256 tokens up to 8192 that fits, found
+by bisection as Basalt does (MIT): 5,888 on the 8 GB laptop. On the RTX 5070 Laptop (GSQ-RCO IQ3_XXS, the app's
+config with DFlash 2, three interleaved starts per arm, two reads each), a 21,075-token prompt read at 2,665 tok/s
+instead of 2,537, every read faster than its pair at the same GPU clock; a 6,152-token prompt is cut the same way
+either way and reads the same, and decode is unchanged. `MANTISSA_PREFILL_GRID=0` keeps the sizes of before.
+[SETTINGS.md](docs/SETTINGS.md).
+
 **Qwen4-35B-A3B on cards from 16 GB: prompts read 15-20% faster.** The setup now gives every card `--prefill auto`,
 the largest prompt chunk the expert cache can lend, as it already did up to 12 GB; from 16 GB it wrote chunks of 2048.
 Measured on a cloud RTX PRO 6000 acting as 16, 24 and 96 GB cards (UD-IQ4_XS, DFlash 2, before 2.0.1's fused prompt
