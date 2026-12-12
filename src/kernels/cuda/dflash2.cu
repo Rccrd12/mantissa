@@ -168,6 +168,23 @@ __global__ void dyn_conv2_kernel(const float* __restrict__ x, const float* __res
     out[i] = acc;
 }
 
+// one block per (row, 256 dims): the mean over the hc streams of R's row, with the pending write bo * 2 sigmoid(inj / hc)
+__global__ void tap_mean_kernel(const float* __restrict__ R, int64_t R_ld, const float* __restrict__ bo, int64_t bo_ld,
+                                const float* __restrict__ inj, int64_t inj_ld, float* __restrict__ out, int64_t out_ld,
+                                int64_t n_embd, int hc) {
+    STRATA_PDL_ENTRY();
+    const int64_t r = blockIdx.y, d = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= n_embd) return;
+    const float* Rr = R + r * R_ld;
+    float acc = 0.0f, w = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        acc += Rr[(int64_t) c * n_embd + d];
+        if (bo != nullptr) w += 2.0f / (1.0f + __expf(-inj[r * inj_ld + c] / (float) hc));
+    }
+    if (bo != nullptr) acc += bo[r * bo_ld + d] * w;
+    out[r * out_ld + d] = acc / (float) hc;
+}
+
 __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ h, int64_t n) {
     STRATA_PDL_ENTRY();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -335,6 +352,14 @@ void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* ba
     if (T <= 0) return;
     strata::kernels::pdl::launch(dyn_conv2_kernel, blocks_for(T * H, 256), 256, 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H, group);
     check("dyn_conv2");
+}
+
+void tap_mean(const float* R, int64_t R_ld, const float* bo, int64_t bo_ld, const float* inj, int64_t inj_ld, float* out,
+              int64_t out_ld, int rows, int64_t n_embd, int hc, void* stream) {
+    if (rows <= 0 || n_embd <= 0 || hc <= 0) return;
+    strata::kernels::pdl::launch(tap_mean_kernel, dim3(blocks_for(n_embd, 256), (unsigned) rows), 256, 0, (cudaStream_t) stream, R,
+                                 R_ld, bo, bo_ld, inj, inj_ld, out, out_ld, n_embd, hc);
+    check("tap_mean");
 }
 
 void swiglu(const float* g, const float* u, float* h, int64_t n, void* stream) {

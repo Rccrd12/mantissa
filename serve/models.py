@@ -177,7 +177,7 @@ def context_range(trained: int | None, current: int, engine_kind: str = "") -> d
 # draft vocabulary): its flags, kept together; while Drafting is MTP or off they wait in the config's "dflash2_off".
 # Drafting "auto" keeps both drafters loaded (--draft-switch): each round drafts with the one that is paying on the text
 # being written - the MTP on prose, chat and code, DFlash 2 on structured output (JSON, tables, lists).
-DFLASH2_FLAGS = ("--dflash2", "--dflash2-vocab", "--dflash2-t", "--dflash2-weights")
+DFLASH2_FLAGS = ("--dflash2", "--dflash2-vocab", "--dflash2-t", "--dflash2-weights", "--dflash2-tap")
 DRAFT_SWITCH = "--draft-switch"
 
 
