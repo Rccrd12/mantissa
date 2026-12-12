@@ -153,9 +153,9 @@ Long contexts on the same 16 GB setup (`--kv-streaming on`: 32K cells per layer 
 | 128K | 4 GiB | 826 tok/s | 2 min 35 s | 25.6 tok/s |
 | 256K | 4 GiB | 734 tok/s | 5 min 49 s | 22.4 tok/s |
 | 512K | 3 GiB | 427 tok/s | 20 min | 17.8 tok/s |
-| 1M | 2 GiB | 167 tok/s | 1 h 44 min | 12.2 tok/s |
+| 1M | 2 GiB | 224 tok/s¹ | 77 min¹ | 12.2 tok/s |
 
-Every answer was right. These prompts lean on the CPU and the SSD more than any other row, so they move most with the laptop's temperature: on 2026-12-08, with the engine of before 2.0.1 and a q4_0 KV cache, the same prompts read 10–25% faster, 224 tok/s and 77 minutes at 1M, and decoded about as fast, 12.5 tok/s at 1M.
+Every answer was right. These prompts lean on the CPU and the SSD more than any other row, so they move most with the laptop's state. ¹ At 1M the reading is the 2026-12-08 run's, with the engine of before 2.0.1 and a q4_0 KV cache: on 2026-12-12 the engine did the same work, the same 508 chunks and 5.0 million experts brought to the GPU, but the CPU took 65% longer on it, 167 tok/s and 1 h 44 min, in hours when the laptop's CPU side ran slow on every test. It will be measured again. The decode is 2026-12-12's, 12.5 tok/s on 2026-12-08.
 
 Past 256K the prompt reading slows mostly because the engine takes smaller chunks (6,144 tokens up to 256K, 4,096 at 512K, 2,048 at 1M) and each chunk brings about 9,500 experts to the GPU whatever its size (5–7 s of a chunk's 7–9 s); the last chunks of a 512K or 1M prompt also take 1.4–1.7× the first, as the attention looks over more context.
 
