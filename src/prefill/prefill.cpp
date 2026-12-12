@@ -940,6 +940,15 @@ bool Prefill::carve(size_t T, void* alloc) {
     return ok;
 }
 
+int64_t Prefill::equal_cut(int64_t n, int64_t c) {
+    static const bool off = [] { const char* v = std::getenv("MANTISSA_PREFILL_EQUAL"); return v != nullptr && v[0] == '0'; }();
+    if (off || c <= 0 || n <= c) return c;
+    const int64_t cnt = (n + c - 1) / c, per = (n + cnt - 1) / cnt, last = n - (cnt - 1) * per;
+    if (per > c || last < STREAM_ALL_MIN || last <= 0) return c;
+    if (c >= 8192 && per < (cnt == 2 ? 5400 : 6144)) return c;
+    return per;
+}
+
 bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err) {
     Impl& m = *impl_;
     // A test hook: MANTISSA_PREALLOC_FAIL=<tokens> makes the layout of a chunk bigger than that fail, so the
@@ -1419,15 +1428,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // split (one stage after another; Strata measured the equal cut 25% slower there), and with a chunk of 8,192 or more
     // equal chunks under 5,400 (two) or 6,144 (three or more), Strata's measured minimums.  MANTISSA_PREFILL_EQUAL=0: as
     // before everywhere (the A/B).
-    const int64_t step = [&]() -> int64_t {
-        static const bool off = [] { const char* v = std::getenv("MANTISSA_PREFILL_EQUAL"); return v != nullptr && v[0] == '0'; }();
-        const int64_t c = m.T;
-        if (off || c <= 0 || n <= c || next_ != nullptr || hand_in_ != nullptr) return c;
-        const int64_t cnt = (n + c - 1) / c, per = (n + cnt - 1) / cnt, last = n - (cnt - 1) * per;
-        if (per > c || last < STREAM_ALL_MIN || last <= 0) return c;
-        if (c >= 8192 && per < (cnt == 2 ? 5400 : 6144)) return c;
-        return per;
-    }();
+    const int64_t step = next_ != nullptr || hand_in_ != nullptr ? m.T : equal_cut(n, m.T);
     if (static bool said = false; step != m.T && !said && (said = true))
         std::fprintf(stderr, "mantissa prefill: %lld tokens in chunks of %lld (equal cut; chunk %lld)\n", (long long) n,
                      (long long) step, (long long) m.T);
@@ -2478,11 +2479,13 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                             for (float v : h) c += !std::isfinite(v);
                             return c;
                         };
-                        // (GU and H as sized: a fused layer keeps int8 data in H, the fallback one expert in GU)
-                        const int64_t bgu = bad(m.GU, (int64_t) std::min(m.gu_floats, (size_t) (T * K * 2 * FF))),
+                        // (GU and H as sized; a fused layer keeps its grouping tables in GU and int8 rows in H, the
+                        // fallback one expert's rows in GU)
+                        const int64_t bgu = fused_layer(l) ? 0 : bad(m.GU, (int64_t) std::min(m.gu_floats, (size_t) (T * K * 2 * FF))),
                                       bdm = bad(m.Dm, T * K * N), bbo = bad(m.bo, T * N);
-                        // under WMMA, H is an FP16 view of xn16 - reading it as floats would report garbage
-                        const int64_t bh = (m.H && !wmma_buffers() && !fused_layer(l))
+                        // H holds FP32 rows only on MMQ's unfused route (the fused kernels keep int8 there, the FP16
+                        // fallback does not use it, and under WMMA it is an FP16 view of xn16): elsewhere it reports garbage
+                        const int64_t bh = (m.H && use_mmq && !wmma_buffers() && !fused_layer(l))
                                                ? bad(m.H, (int64_t) std::min(m.h_floats, (size_t) (T * K * FF))) : -1;
                         static int64_t reported = -1;
                         if ((bgu || bdm || bbo || bh > 0) && reported != stats_.chunks) {

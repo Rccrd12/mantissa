@@ -4249,12 +4249,18 @@ int main(int argc, char** argv) {
                                      : (uint64_t) (xcache.slots() - first) *
                                            (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
     };
+    // A request's chunk: its tokens rounded up to 256 when they fit in one, else the equal cut the prompt path will
+    // read them in (Prefill::equal_cut) rounded up to 256.  21K tokens are read as 3 x 7,024 at any chunk from 7,024
+    // to 10,534, and a bigger chunk's slots only took resident experts away: on the 8 GB laptop 10,496 borrowed 2,356
+    // slots and read 21K at 2,748 tok/s, 8,192 borrowed 1,972 and read it at 2,828.
     auto request_chunk = [](int64_t tokens, int64_t max_chunk) -> int64_t {
         if (tokens <= 0 || max_chunk <= 0) return 0;
-        const int64_t rounded = tokens > std::numeric_limits<int64_t>::max() - 255
-                                    ? tokens
-                                    : ((tokens + 255) / 256) * 256;
-        return std::min(max_chunk, rounded);
+        const auto up256 = [](int64_t t) {
+            return t > std::numeric_limits<int64_t>::max() - 255 ? t : ((t + 255) / 256) * 256;
+        };
+        const int64_t rounded = up256(tokens);
+        if (rounded <= max_chunk) return rounded;
+        return std::min(max_chunk, up256(strata::prefill::Prefill::equal_cut(tokens, max_chunk)));
     };
     // The prompt path's chunk and the slots it borrows for its buffers: the requested chunk halved until it fits,
     // or with --prefill auto the largest of kAutoChunks whose buffers take at most kAutoLendPct % of the slots (a
