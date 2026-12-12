@@ -795,6 +795,12 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
     }
 }
 
+/// The verifier's guess of the next layer's experts: their reads from the file start while this layer computes.
+void drive_prefetch(void* user, int64_t layer, const int32_t* ids, int64_t n) {
+    Drive* t = (Drive*) user;
+    if (t->d.src != nullptr) t->d.src->prefetch(layer, ids, n);
+}
+
 /// Plan v0.3 P6: the pool for a verify window.
 void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
                       int64_t layer) {
@@ -4466,6 +4472,7 @@ int main(int argc, char** argv) {
         // every expert in VRAM (a card that holds the model): the windows plan on the device and never ring the host
         // (the verifier reads the table before each window; one GPU, the whole model only)
         if (!host_res.empty()) ver.set_residency(host_res.data());
+        if (from_gguf && n_stages == 1) ver.set_prefetch(&drive_prefetch);   // (the pool's user is &drive)
         if (s_df) {   // the windows and the prompt chunks write the block drafter's taps
             ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets, dflash2.tap_output());
             sp.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), strata::core::Dflash2Drafter::kTapRows,
@@ -5903,14 +5910,15 @@ int main(int argc, char** argv) {
             static const bool dec_timing = std::getenv("MANTISSA_DECODE_TIMING") != nullptr;
             struct DecSnap {
                 double wait, pool, host, plan, actq, jobs, run, begin, publish, blob;
-                int64_t misses, entries, hits, pcie, staged, installed, sync_reads;
+                int64_t misses, entries, hits, pcie, staged, installed, sync_reads, guessed, guessed_used;
             };
             auto dec_snap = [&]() {
                 return DecSnap{ver.ms_wait, ver.ms_pool, ver.ms_host, drive.d.ms_plan, drive.d.ms_actq, drive.d.ms_jobs,
                                drive.d.ms_run, drive.d.ms_begin, drive.d.ms_publish, drive.d.ms_blob,
                                drive.d.multi_misses, drive.d.multi_entries, drive.d.cache_hits, drive.d.pcie_experts,
                                from_gguf ? gguf_src.staged() : 0, from_gguf ? gguf_src.installed() : 0,
-                               from_gguf ? gguf_src.sync_reads() : 0};
+                               from_gguf ? gguf_src.sync_reads() : 0, from_gguf ? gguf_src.prefetched() : 0,
+                               from_gguf ? gguf_src.prefetch_used() : 0};
             };
             const DecSnap ds0 = dec_snap();
             double dt_run = 0, dt_commit = 0, dt_draft = 0, dt_join = 0, dt_adapt = 0;
@@ -6287,6 +6295,10 @@ int main(int argc, char** argv) {
                              (double) (d1.installed - ds0.installed) / w, (double) (d1.sync_reads - ds0.sync_reads) / w,
                              dt_commit / w, dt_dfc / w, dt_dfd / w, dt_vc / w,
                              (dt_commit - dt_dfc - dt_dfd - dt_vc) / w);
+                if (d1.guessed > ds0.guessed)
+                    std::fprintf(stderr, "mantissa decode timing: read ahead %.2f experts per window, %.0f%% of them routed\n",
+                                 (double) (d1.guessed - ds0.guessed) / w,
+                                 100.0 * (double) (d1.guessed_used - ds0.guessed_used) / (double) (d1.guessed - ds0.guessed));
                 std::fprintf(stderr, "mantissa decode timing: between windows %.2f ms/window (of it, waiting for the adaptive "
                                      "tier %.2f); the adaptive tier's thread ran %.2f ms/window; commit deferred: %s\n",
                              (decode_ms - dt_run - dt_commit - dt_draft) / w, dt_join / w, dt_adapt / w,
@@ -6891,6 +6903,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (!host_res.empty()) ver.set_residency(host_res.data());   // (the all-resident window, as the server's)
+        if (from_gguf) ver.set_prefetch(&drive_prefetch);
         const bool use_mtp = !o.mtp.empty();
         const bool use_df = dflash2.on();
         // --draft-switch: both drafters follow every committed token; df_now: DFlash 2 drafted this round's window
@@ -7390,6 +7403,10 @@ int main(int argc, char** argv) {
                         (double) (gguf_src.staged() + gguf_src.installed()) / (double) rounds,
                         (long long) gguf_src.installed(), (long long) gguf_src.sync_reads(),
                         (long long) gguf_src.no_victim(), (long long) handover.done);
+        if (rounds > 0 && from_gguf && gguf_src.prefetched() > 0)
+            std::printf("%-24s %lld experts read ahead of their layer, %.0f%% of them routed\n", "read-ahead",
+                        (long long) gguf_src.prefetched(),
+                        100.0 * (double) gguf_src.prefetch_used() / (double) gguf_src.prefetched());
         if (rounds > 0 && drive.d.pcie_num > 0)
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),

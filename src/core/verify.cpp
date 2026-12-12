@@ -166,7 +166,7 @@ Verifier::~Verifier() {
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_pleflag_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_pleflag_, h_pred_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -242,6 +242,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
               mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
               mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
+              mapped(T * K * 4, (void**) &h_pred_, (void**) &m_pred_) &&
               mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
               mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
               mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
@@ -293,6 +294,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
         tail_snap_ = b.take<float>(nQ * TS);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        pred_logits_ = b.take<float>(T * (uint64_t) g.n_expert); pred_w_ = b.take<float>(T * K);
+        pred_ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
@@ -418,6 +421,12 @@ bool Verifier::read_head_logits(int rows, float* host, std::string& err) {
 // before the launch, as before.  The same rows either way, so the same bits.
 static bool ple_overlap() {
     static const bool on = [] { const char* v = std::getenv("MANTISSA_PLE_OVERLAP"); return v == nullptr || std::atoi(v) != 0; }();
+    return on;
+}
+
+// MANTISSA_EXPERT_PREFETCH=0: no read-ahead of the next layer's experts (set_prefetch)
+static bool expert_prefetch_enabled() {
+    static const bool on = [] { const char* v = std::getenv("MANTISSA_EXPERT_PREFETCH"); return v == nullptr || std::atoi(v) != 0; }();
     return on;
 }
 
@@ -739,6 +748,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
                 native_router_topk_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, NE, K, cs);
+                // read-ahead: the same rows through the next layer's router, its likely experts to the host with the
+                // doorbell (a guess only: what the next layer routes is its own router's, on its own rows)
+                const WeightRef* w_next = !ar && prefetch_ != nullptr && expert_prefetch_enabled() && l + 1 < le_
+                                              ? LayerView(wt, l + 1).get("ffn_gate_inp.weight") : nullptr;
+                if (w_next != nullptr) {
+                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_next->data, pred_logits_ + tb * NE, NE,
+                                              N, NE, n, cs);
+                    native_router_topk_multi(pred_logits_ + tb * NE, pred_ids_ + tb * K, pred_w_ + tb * K, n, NE, K, cs);
+                    copy_i32_to_mapped(pred_ids_ + tb * K, m_pred_ + tb * K, (int) (n * K), cs);
+                    if ((int64_t) pred_layer_.size() < g.n_layers) pred_layer_.assign((size_t) g.n_layers, 0);
+                    pred_layer_[(size_t) l] = 1;
+                }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else
         for (int t = tb; t < te; ++t) {
@@ -1269,6 +1290,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
+        if (pool != nullptr && prefetch_ != nullptr && l < (int64_t) pred_layer_.size() && pred_layer_[(size_t) l])
+            prefetch_(user, l + 1, h_pred_ + (size_t) tb * ss.k, (int64_t) n * ss.k);   // (reads start before this layer's)
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);

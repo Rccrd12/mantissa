@@ -41,6 +41,9 @@ class NativeHead;
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
 using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
                              int64_t layer);
+/// The expert source's read-ahead: the experts the next layer's router is expected to pick (ids, n of them), so the
+/// ones on the drive can be read while this layer runs.  Called with run()'s `user`.
+using PrefetchFn = void (*)(void* user, int64_t layer, const int32_t* ids, int64_t n);
 
 struct VerifyHits {
     const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1
@@ -118,6 +121,10 @@ public:
         df_taps_ = taps; df_ld_ = ld; df_targets_ = targets; df_output_ = output;
         if (next_) next_->set_dflash2_taps(taps, ld, targets, output);
     }
+    /// Read-ahead (MANTISSA_EXPERT_PREFETCH, on unless =0): each window layer also scores its rows with the next
+    /// layer's router, and before the CPU's experts of layer l the host hands that guess for l + 1 to `fn`.  Set before
+    /// the first `run` (the windows' graphs carry the scoring); one stage only.
+    void set_prefetch(PrefetchFn fn) { prefetch_ = fn; }
     cudaStream_t stream() const { return cs_; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
@@ -250,6 +257,11 @@ private:
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
+    int32_t* h_pred_ = nullptr;  int32_t* m_pred_ = nullptr;    // T * k: the next layer's expected experts
+    PrefetchFn prefetch_ = nullptr;
+    std::vector<uint8_t> pred_layer_;   ///< per layer: its window scores the next layer's router (set while recording)
+    int32_t* pred_ids_ = nullptr;
+    float *pred_w_ = nullptr, *pred_logits_ = nullptr;
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
     uint32_t* h_seq_ = nullptr;  uint32_t* m_seq_ = nullptr;
     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;
