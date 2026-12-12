@@ -3055,13 +3055,16 @@ int main(int argc, char** argv) {
     }
     // the block drafter, before the expert cache is sized around what is left
     strata::core::Dflash2Drafter dflash2;
-    // --draft-conf: the DFlash 2 window cut where q[i] (drafts 0..i all hold) falls below the threshold
-    auto conf_cut = [&o](const double* q, int T, int64_t slots) -> int {
+    // --draft-conf: the DFlash 2 window cut where the product of the drafter's own chances for drafts 0..i falls below
+    // the threshold - the selector's probabilities as they come, as Strata reads them.  (The policy's calibrated chain
+    // sits well below them: cut on it at 0.8, a chat drafted 14 tokens where Strata drafts 128 and keeps 88% of them.)
+    auto conf_cut = [&o](const float* conf, int T, int64_t slots) -> int {
         double c = o.draft_conf;
         if (c < 0.0) c = slots >= 12000 ? 0.35 : slots >= 7500 ? 0.5 : slots >= 3000 ? 0.7 : 0.8;
         if (c <= 0.0) return T;
         int t = 1;
-        while (t < T && q[t - 1] >= c) ++t;
+        double chain = 1.0;
+        while (t < T && (chain *= (double) conf[t - 1]) >= c) ++t;
         return t;
     };
     if (!o.dflash2.empty()) {
@@ -5924,7 +5927,7 @@ int main(int argc, char** argv) {
                     policy.set_context(p);
                     policy.chain(df_conf.data(), df_n, df_q.data());
                     T = o.dflash2_t > 0 ? std::min({o.dflash2_t, S, df_n + 1}) : policy.window(df_q.data(), df_n, S);
-                    if (o.dflash2_t <= 0) T = conf_cut(df_q.data(), T, xcache.slots());
+                    if (o.dflash2_t <= 0) T = conf_cut(df_conf.data(), T, xcache.slots());
                     for (int i = 0; i < df_n; ++i) drafts[(size_t) i] = df_ids[(size_t) i];
                     if (window_trace()) wt_line = policy.trace_text(df_q.data(), df_n);
                 }
@@ -7090,7 +7093,7 @@ int main(int argc, char** argv) {
                 policy.set_context(p);
                 policy.chain(df_conf.data(), df_n, df_q.data());
                 T = o.dflash2_t > 0 ? std::min({o.dflash2_t, o.spec, df_n + 1}) : policy.window(df_q.data(), df_n, o.spec);
-                if (o.dflash2_t <= 0) T = conf_cut(df_q.data(), T, xcache.slots());
+                if (o.dflash2_t <= 0) T = conf_cut(df_conf.data(), T, xcache.slots());
                 for (int i = 0; i < df_n; ++i) drafts[(size_t) i] = df_ids[(size_t) i];
                 if (window_trace()) wt_line = policy.trace_text(df_q.data(), df_n);
             }
