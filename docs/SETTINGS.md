@@ -375,6 +375,20 @@ a 21,075-token prompt reads at 2,810-2,860 tok/s instead of 2,410-2,430 and a 6,
 2,110. Read in 2 chunks instead of 3 (`MANTISSA_PREFILL_LEND_PCT=93`) the 21K prompt was no faster: the expert products
 saved 61 ms and the hyper-connection write lost 80.
 
+**Reading a prompt: two queries a block in the attention.** With 8 query heads a KV head (Qwen4 35B-A3B) the NVFP4
+prompt attention filled 8 of its tensor-core products' 16 rows; it now takes two neighbouring queries a block over the
+union of their selected cells, which they mostly share, so all 16 rows are in use and a shared cell is read and decoded
+once. Every query still sees exactly its own cells; only the order of its sums changes. On the RTX 5070 Laptop the
+21,075-token prompt's attention went from 1,133 to 785 ms; against llama.cpp with an F16 K / V cache, with Mantissa's
+NVFP4 cache, the prompt-read KLD is the same or lower on every text (long: 0.0246 against 0.0247).
+`MANTISSA_PROMPT_ATTN_PAIR=0` keeps one query a block. `MANTISSA_PROMPT_ATTN_HILO=0`, off by default, drops the low half
+of q and p: one product instead of two, at FP16 rounding. `qsa_prompt_attn_parity` checks the pairs with
+`QSA_PARITY_HEADS=16`.
+
+**Reading a prompt: the GDN convolution normalises q and k itself.** The q/k L2 norm runs in the convolution's kernel,
+so the chunk's q and k are not read and written a second time: the same bits, 231 to 179 ms at 21K on the laptop.
+`MANTISSA_GDN_CONV_L2=0` keeps the two kernels; `pf_hc_gdn_parity` checks both.
+
 `MANTISSA_PREFILL_TIMING=1` prints the GPU time of each phase per prompt, with Strata's names (`STRATA_PREFILL_TIMING`),
 the hyper-connection read in its parts and its write on a line of their own.
 
