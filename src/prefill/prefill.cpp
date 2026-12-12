@@ -349,6 +349,7 @@ struct Prefill::Impl {
           *shared = nullptr, *sg = nullptr;
     int32_t *ids = nullptr, *slot_dev = nullptr, *src_dev = nullptr;
     uint16_t *Xs = nullptr, *Hh = nullptr, *sh_h = nullptr;
+    size_t gu_floats = 0, h_floats = 0;   // GU's and (MMQ) H's sizes, for the NaN check
     // step 2b (MMQ): the activations quantized per layer, H in FP32 and its group's quantized rows, the identity
     // row map, the group bounds, the group buffers of gathered experts
     void *Xq = nullptr, *Hq = nullptr;
@@ -648,6 +649,20 @@ MmqBufs mmq_bufs(size_t T) {
     return {0, 0, 0};
 #endif
 }
+// GU, in floats: the FP16 fallback's gate/up of ONE expert (it gathers, multiplies and frees its rows expert by
+// expert: at most a row a token), MMQ's and the WMMA path's of the layer's routed rows (MMQ only under
+// STREAM_ALL_MIN when the fused kernels take the streamed chunks), and the fused kernels' grouping tables.
+size_t gu_floats(size_t T, int64_t n_expert) {
+    const MmqPlan& mp = mmq_plan();
+    size_t f = mp.fallback ? T * 2 * FF : 0;
+    if (mp.any) f = std::max(f, (fused_bufs(T) ? (size_t) (STREAM_ALL_MIN - 1) : T) * K * 2 * FF);
+#if defined(STRATA_PREFILL_FUSED)
+    if (fused_any()) f = std::max(f, (mfused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4);
+#else
+    (void) n_expert;
+#endif
+    return f;
+}
 uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
     const MmqPlan& mp = mmq_plan();
     const bool wmma = wmma_buffers();
@@ -655,9 +670,9 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
-    if (mp.fallback) a.take<uint16_t>(T * K * N, ok);
-    a.take<float>(T * K * 2 * FF, ok);
-    if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
+    if (mp.fallback) a.take<uint16_t>(T * N, ok);
+    a.take<float>(gu_floats(T, n_expert), ok);
+    if (mp.fallback) a.take<uint16_t>(T * FF, ok);
     a.take<float>(T * K * N, ok); a.take<float>(T * SFF, ok);
     a.take<float>(T * SFF, ok); a.take<uint16_t>(T * SFF, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
     if (mp.any && !wmma) {
@@ -866,9 +881,11 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
         m.slot_dev = c.take<int32_t>(T * K, ok); m.src_dev = c.take<int32_t>(T * K, ok);
         const MmqPlan& mp = mmq_plan();
-        m.Xs = mp.fallback ? c.take<uint16_t>(T * K * N, ok) : nullptr;
-        m.GU = c.take<float>(T * K * 2 * FF, ok);
-        m.Hh = mp.fallback ? c.take<uint16_t>(T * K * FF, ok) : nullptr;
+        // (the FP16 fallback's Xs, GU and Hh hold one expert's rows: see gu_floats)
+        m.Xs = mp.fallback ? c.take<uint16_t>(T * N, ok) : nullptr;
+        m.gu_floats = gu_floats(T, m.g->n_expert);
+        m.GU = c.take<float>(m.gu_floats, ok);
+        m.Hh = mp.fallback ? c.take<uint16_t>(T * FF, ok) : nullptr;
         m.Dm = c.take<float>(T * K * N, ok);
         m.sgate = c.take<float>(T * SFF, ok); m.sup = c.take<float>(T * SFF, ok); m.sh_h = c.take<uint16_t>(T * SFF, ok);
         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
@@ -879,6 +896,7 @@ bool Prefill::carve(size_t T, void* alloc) {
             const MmqBufs mb = mmq_bufs(T);
             m.Xq = wmma ? nullptr : c.take<uint8_t>(mb.xq, ok);
             m.H = wmma ? reinterpret_cast<float*>(m.xn16) : c.take<float>(mb.h_floats, ok);
+            m.h_floats = wmma ? 0 : mb.h_floats;
             m.Hq = wmma ? nullptr : c.take<uint8_t>(mb.hq, ok);
         }
         if (base == nullptr) ok = false;
@@ -2259,8 +2277,6 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                     cudaMemcpyAsync(m.bounds_dev, m.bounds_host.data(), m.bounds_host.size() * 4,
                                                     cudaMemcpyHostToDevice, m.cs);
                                 }
-                            } else {
-                                gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
                             }
                             // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
                             int stage_next = 0;
@@ -2391,10 +2407,13 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                 if (slot >= 0) cudaEventRecord(m.used[slot], m.cs);
                                 const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
                                 pt.mark(kPfGemmGU, cs);
-                                m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 2 * FF, ne, 2 * FF, N);
-                                swiglu_interleaved(m.GU + o0 * 2 * FF, m.Hh + o0 * FF, ne, m.cs);
+                                // the expert's rows only (ne <= T: a token routes to an expert once), in Xs, GU and Hh
+                                // from their start - the stream orders the experts, so each reuses them
+                                gather_rows16(m.mixed_h, m.src_dev + o0, m.Xs, ne, N, m.cs);
+                                m.gemm.f16(m.Xs, m.dq_gu[q], m.GU, ne, 2 * FF, N);
+                                swiglu_interleaved(m.GU, m.Hh, ne, m.cs);
                                 pt.mark(kPfGemmD, cs);
-                                m.gemm.f16(m.Hh + o0 * FF, m.dq_d[q], m.Dm + o0 * N, ne, N, FF);
+                                m.gemm.f16(m.Hh, m.dq_d[q], m.Dm + o0 * N, ne, N, FF);
                                 return true;
                             };
                             if (!stream_all) {
@@ -2459,9 +2478,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                             for (float v : h) c += !std::isfinite(v);
                             return c;
                         };
-                        const int64_t bgu = bad(m.GU, T * K * 2 * FF), bdm = bad(m.Dm, T * K * N), bbo = bad(m.bo, T * N);
+                        // (GU and H as sized: a fused layer keeps int8 data in H, the fallback one expert in GU)
+                        const int64_t bgu = bad(m.GU, (int64_t) std::min(m.gu_floats, (size_t) (T * K * 2 * FF))),
+                                      bdm = bad(m.Dm, T * K * N), bbo = bad(m.bo, T * N);
                         // under WMMA, H is an FP16 view of xn16 - reading it as floats would report garbage
-                        const int64_t bh = (m.H && !wmma_buffers()) ? bad(m.H, T * K * FF) : -1;
+                        const int64_t bh = (m.H && !wmma_buffers() && !fused_layer(l))
+                                               ? bad(m.H, (int64_t) std::min(m.h_floats, (size_t) (T * K * FF))) : -1;
                         static int64_t reported = -1;
                         if ((bgu || bdm || bbo || bh > 0) && reported != stats_.chunks) {
                             reported = stats_.chunks;

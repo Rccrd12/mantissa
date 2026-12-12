@@ -265,7 +265,7 @@ struct Options {
     bool vram_reserve_given = false;   ///< --vram-reserve-mib on the command line
     /// Plan v0.3 P5: batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
-    /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  Every expert a chunk
+    /// `--prefill auto`: the largest chunk (up to 16384) whose buffers the expert cache can lend.  Every expert a chunk
     /// routes to is streamed once per chunk, so a bigger chunk streams fewer bytes per token (the "ubatch" effect).
     bool prefill_auto = false;
     std::string prefill_arg;           ///< `--prefill` as given
@@ -490,7 +490,7 @@ void usage() {
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
-                 "                       the largest chunk up to 8192 whose buffers the expert cache can lend\n"
+                 "                       the largest chunk up to 16384 whose buffers the expert cache can lend\n"
                  "  --no-pool            skip the CPU expert pool (the GPU-only floor)\n"
                  "  --sync-every-layer   debug: synchronise after every layer\n"
                  "  --ple-gguf PATH      the n-gram/PLE shard.  WITHOUT IT LAYER 1's PLE IS SILENTLY SKIPPED,\n"
@@ -4267,7 +4267,14 @@ int main(int argc, char** argv) {
     // streams in four times as often as at 2048.  Keeping 39, it lends 257 for chunks of 1024: 784-817 tok/s.
     const auto lend_keep = [&]() -> int64_t { return std::min<int64_t>(128, std::max<int64_t>(16, xcache.slots() / 8)); };
     auto plan_lend = [&](int64_t& chunk) -> int64_t {
-        static constexpr int64_t kAutoChunks[] = {8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256};
+        static constexpr int64_t kAutoChunks[] = {16384, 12288, 8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256};
+        // The largest auto chunk: 16384 (each chunk streams every expert it routes to once, so fewer chunks copy less;
+        // a 21K-token prompt in 2 chunks instead of 3).  MANTISSA_PREFILL_AUTO_MAX: a lower one (8192: as before).
+        static const int64_t kAutoMax = [] {
+            const char* v = std::getenv("MANTISSA_PREFILL_AUTO_MAX");
+            const int64_t m = v ? (int64_t) std::atoll(v) : 16384;
+            return std::max<int64_t>(256, std::min<int64_t>(16384, m)) / 256 * 256;
+        }();
         // at 8192-token chunks nearly every expert streams anyway, so a lent slot costs little: 90% when the
         // copies are DMA from pinned RAM (Q2_0 8192 + a 384-slot ring: 1283 tok/s), 85% when host copies are the
         // limit (lending more only streams more through them).  MANTISSA_PREFILL_LEND_PCT overrides (tuning).
@@ -4289,9 +4296,9 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < sizeof kAutoChunks / sizeof kAutoChunks[0]; ++i) {
                 const int64_t c = kAutoChunks[i];
                 int64_t k = 0;
-                if (!fits(c, k)) continue;
+                if (c > kAutoMax || !fits(c, k)) continue;
                 if (grid && i > 0) {   // c fits and the one above does not: the grid steps between them, from the top
-                    for (int64_t t = kAutoChunks[i - 1] - 256; t > c; t -= 256) {
+                    for (int64_t t = std::min(kAutoChunks[i - 1], kAutoMax + 256) - 256; t > c; t -= 256) {
                         int64_t kt = 0;
                         if (fits(t, kt)) { chunk = t; return kt; }
                     }
