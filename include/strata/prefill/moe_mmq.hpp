@@ -105,6 +105,10 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
 
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);
+/// dst[0] = 0, dst[1] = rows: the bounds of one product over `rows` rows (a dense matrix as one "expert").
+void bounds_one(int32_t* dst, int64_t rows, void* stream);
+/// y[i] = x[i] for n IEEE half values (uint16_t bits): the FP32 rows quantize() reads.
+void half_to_float(const uint16_t* x, float* y, int64_t n, void* stream);
 
 /// The readable entries an `ids` table needs after its last row.  MMQ reads whole column tiles of row ids (up to 128
 /// each) without checking them against the group's last row: the product past the chunk's last row when the last

@@ -88,6 +88,21 @@ __global__ void iota_kernel(int32_t* dst, int64_t n) {
     if (i < n) dst[i] = (int32_t) i;
 }
 
+__global__ void bounds_one_kernel(int32_t* dst, int32_t rows) {
+    if (threadIdx.x == 0) { dst[0] = 0; dst[1] = rows; }
+}
+
+__global__ void half_to_float_kernel(const __half* __restrict__ x, float* __restrict__ y, int64_t n) {
+    const int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i + 3 < n) {
+        const __half2 a = *(const __half2*) (x + i), b = *(const __half2*) (x + i + 2);
+        const float2 fa = __half22float2(a), fb = __half22float2(b);
+        *(float4*) (y + i) = make_float4(fa.x, fa.y, fb.x, fb.y);
+    } else {
+        for (int64_t j = i; j < n; ++j) y[j] = __half2float(x[j]);
+    }
+}
+
 unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
 }  // namespace
@@ -266,6 +281,18 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
     if (rows <= 0) return;
     swiglu_kernel<<<blocks(rows * n_ff), 256, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, interleaved);
     ck(cudaGetLastError(), "swiglu");
+}
+
+void bounds_one(int32_t* dst, int64_t rows, void* stream) {
+    bounds_one_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(dst, (int32_t) rows);
+    ck(cudaGetLastError(), "bounds_one");
+}
+
+void half_to_float(const uint16_t* x, float* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    // four values a thread: x and y are 16-byte aligned rows of a multiple of 4 values (the dense products' inputs)
+    half_to_float_kernel<<<blocks((n + 3) / 4), 256, 0, (cudaStream_t) stream>>>((const __half*) x, y, n);
+    ck(cudaGetLastError(), "half_to_float");
 }
 
 void iota(int32_t* dst, int64_t n, void* stream) {
