@@ -14,6 +14,7 @@ const ICON = {
   fail: '<svg viewBox="0 0 12 12"><path d="M3.2 3.2l5.6 5.6M8.8 3.2L3.2 8.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
 };
 ICON.ok = ICON.done;
+ICON.folder = '<svg viewBox="0 0 16 16"><path d="M1.75 4.25c0-.83.67-1.5 1.5-1.5h3l1.5 1.75h5c.83 0 1.5.67 1.5 1.5v6.25c0 .83-.67 1.5-1.5 1.5h-9.5c-.83 0-1.5-.67-1.5-1.5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
 
 let S = null;            // the board, as last read
 let rev = -1;
@@ -282,15 +283,16 @@ function drawAsk(s) {
       kids.push(h("div", { class: "way" },
         h("div", { class: "way__text" }, h("div", { class: "way__name" }, q.whole),
           h("p", { class: "way__about" }, "Mantissa looks on every drive, which can take a few minutes.")),
-        h("button", { class: "btn", id: "whole", onclick: () => answer(q, { whole: true }) }, "Search")));
+        h("button", { class: "btn btn--pri", id: "whole", onclick: () => answer(q, { whole: true }) }, "Search")));
     }
     kids.push(h("div", { class: "way way--col" },
       h("div", { class: "way__text" }, h("div", { class: "way__name" }, "Choose the folder"),
         h("p", { class: "way__about" }, "Pick the folder with the model's files, or the file itself.")),
-      haveField(q, h("button", { class: "btn btn--pri", id: "go", disabled: true, onclick: () => answer(q, form.have) },
+      haveField(q, h("button", { class: "btn", id: "go", disabled: true, onclick: () => answer(q, form.have) },
         "Use it from there"))));
     actions = [h("span", { class: "grow total" }, "Or get it from Hugging Face."),
-               h("button", { class: "btn", onclick: () => answer(q, "") }, q.options[0].label)];
+               h("button", { class: `btn${q.whole ? "" : " btn--pri"}`, id: "download", onclick: () => answer(q, "") },
+                 q.options[0].label)];
   } else if (q.kind === "folder") {
     kids.push(folderField(q));
     actions = [h("span", { class: "grow" }),
@@ -506,14 +508,14 @@ function haveField(q, go) {
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !bad.have) { e.preventDefault(); answer(q, form.have); }
   });
-  const browse = h("button", { class: "btn", onclick: async (e) => {
+  const browse = h("button", { class: "btn", id: "browse", onclick: async (e) => {
     const b = e.currentTarget;
     b.disabled = true;
     try {
       const r = await api("/api/pick-folder", { start: input.value });
       if (r.path) { input.value = r.path; form.have = r.path; checkHave(); }
     } finally { b.disabled = false; }
-  } }, "Browse…");
+  } }, h("span", { class: "ico-folder", html: ICON.folder, "aria-hidden": "true" }), "Browse…");
   return h("div", {}, h("div", { class: "folder" }, input, q.can_pick ? browse : null, go),
            h("p", { class: "folder__info", id: "have-info" }));
 }
@@ -554,7 +556,18 @@ function showFolder(info) {
 }
 
 const bad = { folder: false, have: false };   // (what keeps Install or Continue off)
-function gate() { const go = $("go"); if (go) go.disabled = bad.folder || bad.have; }
+function gate() {
+  const go = $("go");
+  if (go) go.disabled = bad.folder || bad.have;
+  const q = S && S.question;
+  if (go && q && q.kind === "locate") {          // (one orange button: Use it once a place is chosen, else the next step)
+    go.classList.toggle("btn--pri", !bad.have);
+    for (const id of ["whole", "download"]) {
+      const b = $(id);
+      if (b) b.classList.toggle("btn--pri", bad.have && (id === "whole" || !$("whole")));
+    }
+  }
+}
 
 function cap(t) { t = String(t || "").trim(); return t.charAt(0).toUpperCase() + t.slice(1); }
 

@@ -56,6 +56,8 @@ TUNE_LABEL = "Tune Mantissa for this PC at the end"      # the choices card's bo
 TUNE_ABOUT = ("About 5 minutes, with the PC busy: Mantissa measures a few engine settings on this PC (the CPU "
               "threads, and for some models the CPU lane or the PCIe share) and keeps one only when it is faster. "
               "Without it, the settings measured on the PC Mantissa is made on.")
+CAN_PICK = os.name == "nt"          # Browse...: Windows' own folder dialog (--demo shows it anywhere)
+DEMO_PICK = ""                      # (--demo: the folder Browse... "picks")
 RETRY_EXIT = 77                     # the setup failed and Try again was pressed: Mantissa.exe starts it again
 OUT_KEEP = 2000                     # a step's output lines the page can show (the log keeps all of them)
 POLL_S = 20.0                       # GET /api/state's longest wait for a change
@@ -381,14 +383,14 @@ class Board:
                                                    "tune_label", "tune_about", "add_contexts", "add_context",
                                                    "add_families") if k in spec})
         self.looked = {}
-        self.question["can_pick"] = os.name == "nt"
+        self.question["can_pick"] = CAN_PICK
 
     def ev_locate(self, question: str, intro: list, download: str, whole: str, fut: Future) -> None:
         """Where the model is, typed or picked (Browse...), `download` ("" for it) or `whole` (the search of the whole
         PC: {"whole": true} for it, when it is offered)."""
         self.ask_page("locate", fut, question, [" ".join(x.strip() for x in intro)], [(download, None, None)], [""], 0,
                       [], [])
-        self.question.update(can_pick=os.name == "nt", whole=whole)
+        self.question.update(can_pick=CAN_PICK, whole=whole)
 
     def chosen(self, value) -> dict | None:
         """The choices' card's answer as the setup takes it, or None when it is not one the card offered."""
@@ -429,7 +431,7 @@ class Board:
     def ev_folder(self, question: str, intro: list, default: str, need_gb: float, sub: str, fut: Future) -> None:
         """Where the models go: a path, typed or picked (Browse... : Windows' own folder dialog)."""
         self.ask_page("folder", fut, question, [" ".join(x.strip() for x in intro)], [], [], 0, [], [])
-        self.question.update({"path": default, "need_gb": need_gb, "sub": sub, "can_pick": os.name == "nt",
+        self.question.update({"path": default, "need_gb": need_gb, "sub": sub, "can_pick": CAN_PICK,
                               "info": folder_info(default, need_gb, sub)})
 
     def ev_fail(self, msg: str, hint, fut: Future) -> None:
@@ -737,6 +739,8 @@ if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Consol
 
 def pick_folder(start: str = "") -> str:
     """Windows' own folder dialog, in front of the window: the folder chosen, or "" (cancelled, or not Windows)."""
+    if DEMO_PICK:
+        return DEMO_PICK
     if os.name != "nt":
         return ""
     import base64
@@ -1115,6 +1119,8 @@ def main(argv: list) -> int:
         print(__doc__)
         return 2
     import webbrowser
+    global CAN_PICK, DEMO_PICK
+    CAN_PICK, DEMO_PICK = True, os.environ.get("MANTISSA_DEMO_PICK", "")
     port = 8093
     if "--port" in argv[:-1]:
         port = int(argv[argv.index("--port") + 1])

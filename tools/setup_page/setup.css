@@ -126,6 +126,8 @@ button{font:inherit;color:inherit}
 .way__about{margin:2px 0 0;font-size:13.5px;color:var(--ink-muted)}
 .way .folder{margin-top:12px}
 .way .field{background:var(--card)}
+.ico-folder{display:inline-grid;width:16px;height:16px;color:var(--accent-text)}
+.ico-folder svg{width:16px;height:16px}
 
 /* the checks of a step */
 .checks{display:flex;flex-direction:column;gap:2px}
