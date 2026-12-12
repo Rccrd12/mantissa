@@ -21,7 +21,7 @@ Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkli
 | **8 GB laptop, reading a prompt** | GSQ-RCO IQ3_XXS: 1,833 / 2,141 / 2,538 tok/s on 2.5K / 6.7K / 21K tokens, 1.6–1.9× llama.cpp's speed. Against Strata 5% faster on 2.5K tokens, 8% slower on 6.7K and level on 21K | The prompt's experts run in Strata's fused int8 kernels, in chunks of equal size |
 | **8 GB laptop, a 128K context** | UD-IQ4_XS, DFlash 2: 50–54 tok/s after a 120K–126K-token prompt, with no out-of-memory. A needle at 120K is found | The KV cache past a window kept in VRAM streams from RAM, and its RAM copy only grows as the conversation does |
 | **16 GB of RAM** | GSQ-RCO IQ3_XXS: 33–38 tok/s in a conversation with 4 GiB of experts in RAM, 52 with 6 GiB. 1M tokens of context fit | The RAM keeps a cache of the experts the conversation uses and reads the others from the SSD |
-| **Quality** | GSQ-RCO IQ3_XXS: a KL divergence of 0.0268 nats from llama.cpp with a full-precision (F16) KV cache, against 0.0257 for llama.cpp's own 4-bit cache on the same file | The model is computed as the GGUF holds it |
+| **Quality** | GSQ-RCO IQ3_XXS: a KL divergence of 0.0271 nats from llama.cpp with a full-precision (F16) KV cache, against 0.0257 for llama.cpp's own 4-bit cache on the same file | The model is computed as the GGUF holds it |
 | **Pictures** | Read by the model's own vision tower. A description took 6.7 s on the laptop | The image encoder borrows VRAM from the expert cache only while it runs |
 
 Measured on the laptop below, and on cards from 6 to 96 GB simulated on a cloud GPU ([On other card sizes](#on-other-card-sizes)). Numbers from other cards are welcome as a [Speed report](https://github.com/Rccrd12/mantissa/issues/new?template=speed_report.yml).
@@ -113,9 +113,9 @@ The MTP drafter is built from the layer Qwen updated on 2026-12-07 and proposes 
 
 ### Quality
 
-<p align="center"><a href="../../bench/kld.md"><img src="../../assets/qwen4-kld-vs-llama.svg" width="860" alt="On Qwen4-35B-A3B GSQ-RCO IQ3_XXS with a 4-bit KV cache in both engines, the KL divergence from llama.cpp with an F16 cache is 0.0268 nats for Mantissa and 0.0257 for llama.cpp over 8,196 positions of English, Italian, code and a 32K-token text, and Mantissa's does not grow with the depth"></a></p>
+<p align="center"><a href="../../bench/kld.md"><img src="../../assets/qwen4-kld-vs-llama.svg" width="860" alt="On Qwen4-35B-A3B GSQ-RCO IQ3_XXS with a 4-bit KV cache in both engines, the KL divergence from llama.cpp with an F16 cache is 0.0271 nats for Mantissa and 0.0257 for llama.cpp over 8,196 positions of English, Italian, code and a 32K-token text, and Mantissa's does not grow with the depth"></a></p>
 
-With GSQ-RCO IQ3_XXS and a 4-bit KV cache in both engines, measured against llama.cpp with a full-precision (F16) cache on 8,196 positions of English, Italian, code and a 32K text: a KL divergence of 0.0268 nats for Mantissa and 0.0257 for llama.cpp, the same most likely token 93.7% and 93.9% of the time, and no drift up to 32K. The cache is q4_0 because a 4-bit one is what the setup writes on 8 GB for its default 64K context (NVFP4 on the RTX 50 series), and it is where precision is most at stake. [The measurement →](../../bench/kld.md)
+With GSQ-RCO IQ3_XXS and a 4-bit KV cache in both engines, measured against llama.cpp with a full-precision (F16) cache on 8,196 positions of English, Italian, code and a 32K text: a KL divergence of 0.0271 nats for Mantissa 2.0.2 dev and 0.0257 for llama.cpp, the same most likely token 93.6% and 93.9% of the time, and no drift up to 32K (2026-12-12). The cache is q4_0 because a 4-bit one is what the setup writes on 8 GB for its default 64K context (NVFP4 on the RTX 50 series), and it is where precision is most at stake. [The measurement →](../../bench/kld.md)
 
 ### When the RAM is short
 

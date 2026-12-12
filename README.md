@@ -75,9 +75,9 @@ With drafting off, one token at a time, Mantissa leads at 12 GB, 86 / 89 / 88 an
 
 ## Quality
 
-The speed doesn't cost accuracy. On the same GSQ-RCO IQ3_XXS file, both with a 4-bit KV cache, Mantissa's output is at a KL divergence of 0.0268 nats from llama.cpp with a full-precision cache and llama.cpp's own at 0.0257, about one standard error apart. Both pick the reference's most likely token 93.7% and 93.9% of the time, and the distance doesn't grow across a 32K-token text.
+The speed doesn't cost accuracy. On the same GSQ-RCO IQ3_XXS file, both with a 4-bit KV cache, Mantissa's output is at a KL divergence of 0.0271 nats from llama.cpp with a full-precision cache and llama.cpp's own at 0.0257, within two standard errors. Both pick the reference's most likely token 93.6% and 93.9% of the time, and the distance doesn't grow across a 32K-token text. Measured on 2026-12-12 with today's engine.
 
-<p align="center"><a href="bench/kld.md"><img src="assets/qwen4-kld-vs-llama.svg" width="860" alt="On Qwen4-35B-A3B GSQ-RCO IQ3_XXS with a 4-bit KV cache in both engines, the KL divergence from llama.cpp with an F16 cache is 0.0268 nats for Mantissa and 0.0257 for llama.cpp: 0.0213 and 0.0190 on English, 0.0398 and 0.0394 on Italian, 0.0245 and 0.0243 on code, and from 0.026 in the first 2K tokens to 0.021 past 24K on a 32K-token text"></a></p>
+<p align="center"><a href="bench/kld.md"><img src="assets/qwen4-kld-vs-llama.svg" width="860" alt="On Qwen4-35B-A3B GSQ-RCO IQ3_XXS with a 4-bit KV cache in both engines, the KL divergence from llama.cpp with an F16 cache is 0.0271 nats for Mantissa and 0.0257 for llama.cpp: 0.0202 and 0.0190 on English, 0.0436 and 0.0394 on Italian, 0.0251 and 0.0243 on code, and from 0.025 in the first 2K tokens to 0.017 past 24K on a 32K-token text"></a></p>
 
 **[How it was measured →](bench/kld.md)**
 

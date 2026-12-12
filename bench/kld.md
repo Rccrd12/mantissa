@@ -6,13 +6,42 @@ greedy output (`bench/qwen4-quants.md`), by needle-in-a-haystack at 32K-128K and
 these says how much probability moves where the two engines agree on the top token. The Kullback-Leibler divergence
 does: 0 when the distributions are the same, in nats, averaged over every position of a real text.
 
-## Measured (2026-12-09)
+## Measured (2026-12-12)
+
+**RTX 5070 Laptop (8 GB), 32 GB of RAM, Windows.** ISTA-DASLab's GSQ-RCO IQ3_XXS, Mantissa 2.0.2 dev (`86d3670`, main
+after #135, built on the laptop), llama.cpp `5535733` and the same texts as on 2026-12-09 (their sha256 checked). 8,196
+positions on the four texts; KL against llama.cpp with an F16 cache:
+
+<p align="center"><img src="../assets/qwen4-kld-vs-llama.svg" width="860" alt="Mantissa and llama.cpp, each with a 4-bit KV cache, against llama.cpp with an F16 cache: mean KL divergence by text and by depth"></p>
+
+| | Mean KLD (nats) | 99th pct | Same top-1 | Perplexity |
+|---|---:|---:|---:|---:|
+| **Mantissa, q4_0 cache** | **0.0271 ± 0.0008** | 0.258 | 93.55% | +0.45% |
+| llama.cpp, q4_0 cache | 0.0257 ± 0.0008 | 0.253 | 93.88% | +0.46% |
+
+| By text (mean KLD) | wiki | it | code | long (32K) |
+|---|---:|---:|---:|---:|
+| Mantissa q4_0 | 0.0202 | 0.0436 | 0.0251 | 0.0196 |
+| llama.cpp q4_0 | 0.0190 | 0.0394 | 0.0243 | 0.0200 |
+
+| `long` by depth (sampled positions) | 0-2K | 2-8K | 8-16K | 16-24K | 24-32K |
+|---|---:|---:|---:|---:|---:|
+| Mantissa q4_0 | 0.0249 | 0.0220 | 0.0204 | 0.0186 | 0.0168 |
+| llama.cpp q4_0 | 0.0186 | 0.0204 | 0.0220 | 0.0191 | 0.0189 |
+
+Mantissa is about 5% further than llama.cpp, within two standard errors: the same quality on this file, as on
+2026-12-09 (0.0268) with Mantissa 2.0.0, before 2.0.1's fused prompt kernels. llama.cpp's numbers are the same as then,
+the same build on the same texts. Mantissa's KLD does not grow with the depth. Its two paths against F16, prompt /
+decode: wiki 0.0222 / 0.0183, it 0.0359 / 0.0512, code 0.0267 / 0.0236, long 0.0199 / 0.0156; on `it` the decode part
+is further, as on 2026-12-09 for both engines in the second half of that text. Between the two q4_0 caches the KL is
+0.0311 ± 0.0009, 93.25% the same top-1 (0.031 on 2026-12-09). Mantissa's furthest positions: 6272 (0.559), 1760
+(0.428), 1632 (0.361). The runs took about 9 minutes.
+
+## Measured before (2026-12-09)
 
 **RTX 5070 Laptop (8 GB), 32 GB of RAM, Windows.** ISTA-DASLab's GSQ-RCO IQ3_XXS (the setup's recommendation for this
 card), Mantissa 2.0.0 as installed, llama.cpp `5535733`. 8,196 positions on the four texts; KL against llama.cpp with
 an F16 cache:
-
-<p align="center"><img src="../assets/qwen4-kld-vs-llama.svg" width="860" alt="Mantissa and llama.cpp, each with a 4-bit KV cache, against llama.cpp with an F16 cache: mean KL divergence by text and by depth"></p>
 
 | | Mean KLD (nats) | 99th pct | Same top-1 | Perplexity |
 |---|---:|---:|---:|---:|
