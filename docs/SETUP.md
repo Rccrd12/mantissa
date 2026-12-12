@@ -16,7 +16,11 @@ takes 20-40 minutes plus the download:
 4. compiles the engine for your GPU(s) (10-30 minutes, once);
 5. **the model**: first it looks for the files on this PC, the way Lumo does - Hugging Face's cache (also Unsloth
    Studio's), LM Studio's models folders, then every drive (Downloads, Desktop, any folder) by the file's name or its
-   exact size, leaving out Windows' and programs' folders, for at most 5 minutes (`--no-search` skips it). A file it
+   exact size, leaving out Windows' and programs' folders, for at most 5 minutes (`--no-search` skips it). In Mantissa
+   for Windows' window the search shows on the page, place by place, with a Stop button, and by itself it looks only in
+   the usual places: Mantissa's models folder, Hugging Face's cache, LM Studio's folders, Downloads, Desktop and
+   Documents. When the model isn't there, the page asks: search the whole PC (every drive, stoppable too), choose the
+   folder or the file, or download it. A file it
    finds is checked against its published sha256 and used where it is: hard-linked into the model folder (the same
    drive: one copy on the disk), linked to (another drive), or copied after a yes when Windows allows no link (that
    needs Developer Mode). A file of the same name that is another version (unsloth uploaded it again) is named and not

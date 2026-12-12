@@ -9,6 +9,13 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.2 (not released yet)
 
+**The setup window shows where it looks for the model, and you can stop it.** Mantissa for Windows' setup no longer
+searches every drive by itself: it looks in the usual places (Mantissa's models folder, Hugging Face's cache, LM
+Studio's folders, Downloads, Desktop and Documents), each listed on the page as it goes with what it found, and Stop
+the search ends it. When the model isn't there, the page offers to search the whole PC (every drive, listed and
+stoppable the same way), to choose the folder or the file, or to download it. The terminal setup searches as before.
+[SETUP.md](docs/SETUP.md#what-the-first-run-does).
+
 **Another model, from the app.** On the Models page, Add a model › From Hugging Face or a file takes a repository
 (`ORG/NAME`, `ORG/NAME:QUANT`, a huggingface.co or hf.co link) or a `.gguf` on this PC, reads its header alone and says
 before any download whether Mantissa runs it, on which engine, and what is missing when it doesn't; Download and set

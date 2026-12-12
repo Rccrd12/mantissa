@@ -135,8 +135,9 @@ class Choice(unittest.TestCase):
             class UI:
                 in_window = True
 
-                def locate(self, question, intro, download):
+                def locate(self, question, intro, download, whole=""):
                     asked.append(intro[0])
+                    self.whole = whole                  # (the search of the whole PC offered)
                     return [str(Path(tmp) / "models"), str(Path(tmp) / "mine")][len(asked) - 1]
 
             def link(src, dest, size, may_copy):
