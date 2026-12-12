@@ -13,8 +13,8 @@ repository's git history and on Project Maya's releases page.
 about 255 KB a token instead of 450, so `--prefill auto` reads in bigger chunks (up to 16384, on a 256-token grid), its
 attention reads two neighbouring queries at once, and its GDN convolution normalises q and k itself. On an RTX 5070
 Laptop 8 GB, a 21K-token prompt reads at about 3,000 tok/s instead of 2,420 (+24%) and a 6K one at about 2,640 instead
-of 2,110 (+25%); at 1M tokens of context the chunk goes from 2,048 to 3,328 tokens. Answers can differ by a rounding
-(KLD against llama.cpp 0.0285 instead of 0.0271, the same top-1); `MANTISSA_PF_DENSE_MMQ=0` keeps the projections of
+of 2,110 (+25%); at 1M tokens of context the chunk goes from 2,048 to 3,328 tokens. Answers can differ by a rounding,
+with the same quality: against llama.cpp the mean KLD is 0.0309 against 0.0311 before, the same top-1; `MANTISSA_PF_DENSE_MMQ=0` keeps the projections of
 before, `MANTISSA_PROMPT_ATTN_PAIR=0` one query at a time. [SETTINGS.md](docs/SETTINGS.md#for-developers-the-qwen4-engines-internals).
 
 **The setup window shows where it looks for the model, and you can stop it.** Mantissa for Windows' setup no longer

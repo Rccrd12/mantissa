@@ -363,8 +363,10 @@ it replaced on the card by `pf_hc_gdn_parity`:
 output projections and the QSA q and output projections of a prompt chunk run on llama.cpp's MMQ kernels (MIT) from the
 GGUF's own blocks: the chunk's 16-bit rows quantized once to q8_1, a product per weight. The keys and values (BF16) and
 the shared expert keep cuBLAS, and the hyper-connection products too (on MMQ they were 78 ms slower at 21K). Like the
-decode window's tensor cores above, the logits move by a rounding: against llama.cpp with an F16 K / V cache the mean
-KLD went from 0.0271 to 0.0285, the same top-1 (93.4 against 93.6 %) and perplexity. `MANTISSA_PF_DENSE_MMQ=0` keeps
+decode window's tensor cores above, the logits move by a rounding, not further from llama.cpp: against it with an F16
+K / V cache, Mantissa with its NVFP4 cache, the mean KLD is 0.0309 against 0.0311 with the FP16 projections, the same
+top-1 (92.95 against 92.98 %), the prompt-read part 0.024-0.040 a text against 0.023-0.040 (`tools/kld_vs_llama.py
+--kv config`; with a q4_0 cache, 0.0285 against 0.0271). `MANTISSA_PF_DENSE_MMQ=0` keeps
 the FP16 projections, which give the bits of before. The chunk's buffers take about 255 KB a token instead of 450:
 where Strata's fused kernels read every streamed chunk's experts, MMQ's q8_1 rows and FP32 intermediate are sized only
 for a chunk under 2,048 tokens (`MANTISSA_PREFILL_FUSED_BUFS=0` sizes them for every chunk), the FP16 layer (IQ1_M)
