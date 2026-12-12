@@ -26,6 +26,8 @@ template written from the GGUF (new pre-tokenizers: Qwen2, GLM-4/5, DeepSeek-V3,
 measured by Mantissa. A dense model is refused. `ollama pull hf.co/ORG/NAME:QUANT` against Mantissa does the same.
 [MODELS.md](docs/MODELS.md#another-model).
 
+**A new version says what changed, in the page's top right corner.** The note that a release is out is now a card there, beside the header's menu: the release's main changes, a link to all of them, Later and Update now. Later folds it into an Update button in the same place, and while Mantissa updates the card shows the download and the restart. The list is the release notes' opening sentence, or their `## Highlights` list when they have one (`serve/update.py`, `highlights`).
+
 **Qwen4-35B-A3B on cards from 16 GB: prompts read 15-20% faster.** The setup now gives every card `--prefill auto`,
 the largest prompt chunk the expert cache can lend, as it already did up to 12 GB; from 16 GB it wrote chunks of 2048.
 Measured on a cloud RTX PRO 6000 acting as 16, 24 and 96 GB cards (UD-IQ4_XS, DFlash 2, before 2.0.1's fused prompt
