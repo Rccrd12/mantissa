@@ -193,12 +193,14 @@ __device__ __forceinline__ void uc_mma(float (&d)[4], const unsigned (&a)[4], un
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 #endif
-template <class G>
+// XN: the mix's x_c from the norm's BF16 image xn16 (= bf16(R * rs * w), already in memory for the down product)
+// instead of R, rs and w - 2 bytes a value read instead of 4, x_c rounded to BF16 (MANTISSA_HC_UPMIX_XN).
+template <class G, bool XN = false>
 __global__ void __launch_bounds__(256, 2) gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ wu,
                                                           const float* __restrict__ R, const float* __restrict__ rs,
                                                           const float* __restrict__ w, float* __restrict__ mixed,
                                                           uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h,
-                                                          int64_t T) {
+                                                          int64_t T, const uint16_t* __restrict__ xn16 = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     PF_GEO
     static_assert(HC == 4 && (N % UC_BD) == 0 && (LR % UC_KC) == 0, "gr_upmix_kernel geometry");
@@ -227,7 +229,10 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_kernel(const uint16_t* __rest
     // the epilogue's R rows (128 tokens x 4 streams x 128 bytes) asked into L2 now, so they arrive under the GEMM
     for (int i = tid; i < UC_BM * HC; i += 256) {
         const int64_t t = t0 + (i >> 2);
-        if (t < T) uc_pf_l2(R + t * D + (i & 3) * N + d0);
+        if (t < T) {
+            if constexpr (XN) uc_pf_l2(reinterpret_cast<const float*>(xn16 + t * D + (i & 3) * N + d0));
+            else uc_pf_l2(R + t * D + (i & 3) * N + d0);
+        }
     }
     auto stage = [&](int kc, int buf) {
 #pragma unroll
@@ -240,16 +245,29 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_kernel(const uint16_t* __rest
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
+    // XN: the BF16 rows in the first half of sR, as [UC_BM][UC_BD] uint16 (XOR-swizzled uint4: q ^ (r & 3))
+    auto sX = [&](int buf) { return reinterpret_cast<uint16_t (*)[UC_BD]>(&sm.ep[buf].sR[0][0]); };
     auto stage_R = [&](int c, int buf) {
+        if constexpr (XN) {
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int i = tid + k * 256;
-            const int r = i >> 3, q = i & 7;
-            const int64_t t = t0 + r < T ? t0 + r : T - 1;
-            uc_cp16(&sm.ep[buf].sR[r][(q ^ (r & 7)) << 2], R + t * D + c * N + d0 + (q << 2));
+            for (int k = 0; k < 2; ++k) {
+                const int i = tid + k * 256;
+                const int r = i >> 2, q = i & 3;
+                const int64_t t = t0 + r < T ? t0 + r : T - 1;
+                uc_cp16(&sX(buf)[r][(q ^ (r & 3)) << 3], xn16 + t * D + c * N + d0 + (q << 3));
+            }
+        } else {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int i = tid + k * 256;
+                const int r = i >> 3, q = i & 7;
+                const int64_t t = t0 + r < T ? t0 + r : T - 1;
+                uc_cp16(&sm.ep[buf].sR[r][(q ^ (r & 7)) << 2], R + t * D + c * N + d0 + (q << 2));
+            }
         }
     };
     auto stage_rs_w = [&](int buf) {
+        if (XN) return;
         if (tid < UC_BM) {
             const int64_t t = t0 + tid < T ? t0 + tid : T - 1;
             uc_cp16(&sm.ep[buf].sRs[tid][0], rs + t * HC);
@@ -317,24 +335,34 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_kernel(const uint16_t* __rest
             stage_R(c + 1, rbuf ^ 1);
             asm volatile("cp.async.commit_group;\n" ::);
         }
-        float2 w2_reg[2];
+        float2 w2_reg[2] = {};
+        if constexpr (!XN) {
 #pragma unroll
-        for (int s = 0; s < 2; ++s) {
-            const int col = wn * 16 + s * 8 + (lane & 3) * 2;
-            w2_reg[s] = *reinterpret_cast<const float2*>(&sm.ep[INIT_BUF].sW[c][col]);
+            for (int s = 0; s < 2; ++s) {
+                const int col = wn * 16 + s * 8 + (lane & 3) * 2;
+                w2_reg[s] = *reinterpret_cast<const float2*>(&sm.ep[INIT_BUF].sW[c][col]);
+            }
         }
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int r = wm * 32 + mt * 16 + (lane >> 2) + h * 8;
-                const float rsc = sm.ep[INIT_BUF].sRs[r][c];
+                const float rsc = XN ? 0.0f : sm.ep[INIT_BUF].sRs[r][c];
 #pragma unroll
                 for (int s = 0; s < 2; ++s) {
                     const int col = wn * 16 + s * 8 + (lane & 3) * 2;
-                    const int sw_col = (((col >> 2) ^ (r & 7)) << 2) | (col & 3);
-                    const float2 r2 = *reinterpret_cast<const float2*>(&sm.ep[rbuf].sR[r][sw_col]);
-                    const float x0 = r2.x * rsc * w2_reg[s].x, x1 = r2.y * rsc * w2_reg[s].y;   // gr_mix_r_kernel's order
+                    float x0, x1;
+                    if constexpr (XN) {
+                        const int sw_x = (((col >> 3) ^ (r & 3)) << 3) | (col & 7);
+                        const unsigned u = *reinterpret_cast<const unsigned*>(&sX(rbuf)[r][sw_x]);
+                        x0 = __uint_as_float(u << 16);
+                        x1 = __uint_as_float(u & 0xffff0000u);
+                    } else {
+                        const int sw_col = (((col >> 2) ^ (r & 7)) << 2) | (col & 3);
+                        const float2 r2 = *reinterpret_cast<const float2*>(&sm.ep[rbuf].sR[r][sw_col]);
+                        x0 = r2.x * rsc * w2_reg[s].x; x1 = r2.y * rsc * w2_reg[s].y;   // gr_mix_r_kernel's order
+                    }
                     smv[mt][h][s][0] = fmaf(x0, sigm(acc[mt][c][s][h * 2 + 0]), smv[mt][h][s][0]);
                     smv[mt][h][s][1] = fmaf(x1, sigm(acc[mt][c][s][h * 2 + 1]), smv[mt][h][s][1]);
                 }
@@ -1140,9 +1168,9 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
     check("gr_mix_r");
 }
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
-              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, const uint16_t* xn16) {
     if (T <= 0 || (((uintptr_t) lo16 | (uintptr_t) w_up | (uintptr_t) R | (uintptr_t) rs | (uintptr_t) w_norm |
-                    (uintptr_t) mixed | (uintptr_t) mixed16 | (uintptr_t) mixed_h) & 15u) != 0)
+                    (uintptr_t) mixed | (uintptr_t) mixed16 | (uintptr_t) mixed_h | (uintptr_t) xn16) & 15u) != 0)
         return false;
     bool done = false;
     with_geo([&](auto G) {
@@ -1156,15 +1184,23 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
             const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                               major >= 8 && cudaFuncGetAttributes(&fa, gr_upmix_kernel<Gt>) == cudaSuccess &&
                               fa.binaryVersion >= 80;
-            if (good)
+            if (good) {
                 cudaFuncSetAttribute(gr_upmix_kernel<Gt>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                      cudaSharedmemCarveoutMaxShared);
+                cudaFuncSetAttribute(gr_upmix_kernel<Gt, true>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared);
+            }
             cudaGetLastError();
             known[dev] = good ? 1 : 2;
         }
         if (known[dev] != 1) return;
-        gr_upmix_kernel<Gt><<<dim3(Gt::N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
-            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        const dim3 grid(Gt::N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM));
+        if (xn16 != nullptr)
+            gr_upmix_kernel<Gt, true><<<grid, 256, 0, (cudaStream_t) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16,
+                                                                               mixed_h, T, xn16);
+        else
+            gr_upmix_kernel<Gt><<<grid, 256, 0, (cudaStream_t) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16,
+                                                                         mixed_h, T);
         done = true;
     });
     if (done) check("gr_upmix");

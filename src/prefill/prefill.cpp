@@ -1843,9 +1843,14 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         strata::kernels::dequant_bf16(wu->native_type, wu->native_data, 0, D, LR, m.gemm.scratch(), m.cs);
                         wu16 = m.gemm.scratch();
                     }
+                    // MANTISSA_HC_UPMIX_XN=1: the mix reads the norm's BF16 image xn16 (still in memory for the
+                    // down product) instead of the FP32 R - half the bytes of the kernel's main read, x_c rounded
+                    // to BF16 before the mix that is itself rounded to BF16 / FP16 for the projections
+                    static const bool up_xn = [] { const char* e = std::getenv("MANTISSA_HC_UPMIX_XN"); return e != nullptr && e[0] == '1'; }();
                     if (wu16 != nullptr)
                         upmixed = gr_upmix(m.lo16, wu16, m.R, m.grs, (const float*) wn->data,
-                                           half == 1 || tap_here ? m.mixed : nullptr, m.mixed_bf, m.mixed_h, T, m.cs);
+                                           half == 1 || tap_here ? m.mixed : nullptr, m.mixed_bf, m.mixed_h, T, m.cs,
+                                           up_xn ? m.xn16 : nullptr);
                 }
                 if (!upmixed && !hc_proj(m.gemm, wu, m.lo16, m.gated, T, su, err)) return false;
                 pt.mark(kPfHcInj, cs);
