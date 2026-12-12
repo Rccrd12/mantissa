@@ -128,7 +128,8 @@ python tools\kld_vs_llama.py --gguf <models>\Qwen4-35B-A3B-...-00001-of-00002.gg
 
 `--config` defaults to `mantissa-qwen4-35b.json` beside the repository, else in `%LOCALAPPDATA%\Programs\Mantissa`;
 the Mantissa run takes its engine, pack, GGUF, prompt chunk and expert cache from it, with `--kv q4_0 --kv-streaming
-off`. `--gguf` must be the file that config's `--native` names (the same quant). llama.cpp keeps the routed experts in
+off` (`--kv config` keeps the config's own cache, NVFP4 in the Qwen4 setup: what the app runs, whose prompt
+attention differs from q4_0's). `--gguf` must be the file that config's `--native` names (the same quant). llama.cpp keeps the routed experts in
 RAM and the rest on the GPU (`-ot exps=CPU`).
 
 On the 8 GB laptop with 32 GB of RAM, expect about 30 minutes: 12 runs one after the other (4 texts × 3), each loading
