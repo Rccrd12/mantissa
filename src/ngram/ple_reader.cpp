@@ -2,7 +2,9 @@
 #include "strata/ngram/ple_reader.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -81,6 +83,7 @@ struct Job {
     uint32_t ticket = 0;
     std::vector<Use> uses;
     double issued_us = 0;
+    bool keepalive = false;   // no rows: it only keeps the SSD awake
 };
 
 struct TicketState {
@@ -111,6 +114,8 @@ struct PleReader::Impl {
     size_t ring_pos = 0;
     double delay_us = 0;
     std::string error;
+    double keep_ms = 0, keep_window_s = 0;   // set_keepalive
+    double last_req_us = 0, last_io_us = 0;  // the last issue() with rows to read, the last read submitted or done
 
     bool threaded = false;
     bool stop = false;
@@ -144,6 +149,7 @@ struct PleReader::Impl {
             queue.pop_front();
             Job& j = inflight[s];
             j.issued_us = now_us();
+            last_io_us = j.issued_us;
             if (!file.submit(j.offset, slot_buf(s), j.length, s, error)) {
                 j.uses.clear();
                 auto it = tickets.find(j.ticket);
@@ -152,10 +158,20 @@ struct PleReader::Impl {
                 cancel_queued();
                 return false;
             }
+            if (j.keepalive) continue;
             stats.submit_us += now_us() - j.issued_us;
             ++stats.reads;
         }
         return true;
+    }
+
+    void queue_keepalive() {   // one page of the table, the first: a command the SSD has to serve
+        Job j;
+        j.offset = table_offset / PAGE * PAGE;
+        j.length = PAGE;
+        j.ticket = 0;          // (no ticket has id 0)
+        j.keepalive = true;
+        queue.push_back(std::move(j));
     }
 
     bool finish(const Completion& c) {
@@ -166,6 +182,14 @@ struct PleReader::Impl {
             return false;
         }
         Job& j = inflight[s];
+        last_io_us = now_us();
+        if (j.keepalive) {     // a failed keep-alive read is no error: no row waits for it
+            stats.keepalive_reads += c.ok ? 1 : 0;
+            stats.keepalive_us_max = std::max(stats.keepalive_us_max, now_us() - j.issued_us);
+            j.keepalive = false;
+            free_slots.push_back(s);
+            return error.empty() ? pump() : true;
+        }
         if (!c.ok) {
             error = "PleReader: a table read failed";
             cancel_queued();
@@ -248,8 +272,19 @@ struct PleReader::Impl {
 
     void worker_loop() {
         std::unique_lock<std::mutex> lk(mu);
+        const auto has_work = [&] { return stop || !queue.empty() || busy(); };
         for (;;) {
-            cv_work.wait(lk, [&] { return stop || !queue.empty() || busy(); });
+            if (!has_work()) {
+                // the keep-alive: while rows were asked for lately, a page read after keep_ms without a read
+                const double now = now_us();
+                const bool keep = keep_ms > 0 && error.empty() && last_req_us > 0 && now - last_req_us < keep_window_s * 1e6;
+                if (!keep) {
+                    cv_work.wait(lk, has_work);
+                } else if (!cv_work.wait_for(lk, std::chrono::microseconds((int64_t) (keep_ms * 1000.0)), has_work)) {
+                    if (now_us() - last_io_us < keep_ms * 1000.0) continue;
+                    queue_keepalive();
+                }
+            }
             if (stop && !busy()) break;
             if (error.empty() && !pump() && error.empty()) error = "PleReader: submit failed";
             if (!delayed.empty() && !release_delayed() && error.empty()) error = "PleReader: read failed";
@@ -301,6 +336,11 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     reset_stats();
     impl_->stop = false;
     impl_->threaded = io_thread;
+    impl_->last_req_us = impl_->last_io_us = 0;
+    if (const char* v = std::getenv("MANTISSA_PLE_KEEPALIVE_MS"); v != nullptr && io_thread) {
+        impl_->keep_ms = std::max(0.0, std::atof(v));
+        impl_->keep_window_s = 60.0;
+    }
     if (io_thread) {
         try {
             impl_->worker = std::thread([this] { impl_->worker_loop(); });
@@ -400,6 +440,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.offset < b.offset; });
     ts.pending = (uint32_t) jobs.size();
     const bool has_jobs = ts.pending > 0;
+    if (has_jobs) m.last_req_us = now_us();
     for (Job& j : jobs) m.queue.push_back(std::move(j));
     if (m.threaded) {
         lk.unlock();
@@ -443,6 +484,15 @@ bool PleReader::collect(Ticket t, std::string& err) {
     m.stats.wait_us += now_us() - start;
     m.tickets.erase(it);
     return true;
+}
+
+void PleReader::set_keepalive(double ms, double window_s) {
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->keep_ms = impl_->threaded ? std::max(0.0, ms) : 0.0;
+        impl_->keep_window_s = std::max(0.0, window_s);
+    }
+    impl_->cv_work.notify_all();
 }
 
 void PleReader::set_injected_delay_us(double delay_us) {

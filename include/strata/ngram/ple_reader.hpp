@@ -37,6 +37,8 @@ struct ReaderStats {
     double submit_us = 0;         ///< time spent inside the read submission call (non-zero = it blocks)
     double read_us_sum = 0;       ///< sum of per-read latencies (issue to completion)
     uint64_t late_injected = 0;   ///< reads delayed by fault injection
+    uint64_t keepalive_reads = 0; ///< reads that only kept the SSD awake (set_keepalive)
+    double keepalive_us_max = 0;  ///< the slowest of them
     std::vector<float> read_us;   ///< last <= 65,536 read latencies, for percentiles
     double percentile(double q) const;
 };
@@ -71,6 +73,12 @@ public:
     /// Fault injection for tests and for the plan's P2 exit check: every read completes no earlier than
     /// `delay_us` after it was issued. 0 disables.
     void set_injected_delay_us(double delay_us);
+
+    /// Keeps the SSD awake while rows are being asked for (after Basalt's PleReader keep-alive, MIT): with the worker
+    /// thread, one page of the table is read after `ms` without a read, until `window_s` after the last `issue`.  Some
+    /// SSDs drop into a power state between a decode's windows that makes the next window's reads, which layer 1 waits
+    /// for, take milliseconds.  0 (the default): off.  MANTISSA_PLE_KEEPALIVE_MS sets it at open.
+    void set_keepalive(double ms, double window_s);
 
     /// Read with no ticket in flight (the worker updates these while reads are outstanding).
     const ReaderStats& stats() const;
