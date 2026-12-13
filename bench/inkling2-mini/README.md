@@ -127,6 +127,30 @@ Before #17 (`9df04d6`); the runs with #17 are in the table under [What #17 chang
 
 With `IK2_BALLAST_MIB=4096` only 2.84 GiB was left, below the cache's minimum, and the engine didn't start.
 
+### 2026-12-12: llama.cpp b13171 and Unsloth Studio's b13099
+
+The same laptop, file, prompts and method as above, driver 621.47, 128K, no drafter, the median of 3 runs (min–max), in tok/s. Mantissa's rows of that day are [above](#2026-12-12-mantissa-202-dev-on-the-laptop).
+
+| Engine and settings | 53-token prompt: read / decode | 5,500: read / decode | 37K: read / decode | VRAM, peak |
+|---|---:|---:|---:|---:|
+| llama.cpp b13171 (`88405c1af`, official release), `-ub 1024`, looped layers 6–8 on the GPU | 51 / 19.6 (19.0–19.6) | 564 (560–575) / 19.4 (19.2–19.4) | 530 (528–536) / 17.9 (17.0–18.1) | 7,238 MiB |
+| Unsloth Studio's llama.cpp b13099 (`9a903c6eb`), the flags Studio launches, drafter off | 23 / 10.8 (10.6–11.1) | 294 (291–351) / 8.4 (8.0–8.9) | 381 (360–385) / 5.3 (5.2–5.4) | 5,526 MiB |
+
+* The 2026-12-02 best settings, `-ub 2048` with looped layers 6–9 on the GPU, don't start on b13171: its prompt buffer at `-ub 2048` is 2,721 MiB, and every count of looped layers from 10 down to 1 ran out of memory. At `-ub 1024` 3 layers fit and 4 didn't; at `-ub 512` 4 layers fit and read the 5,500-token prompt at 397 tok/s, decode 19.4. `-ub 1536` wasn't tried.
+* Studio's run was launched directly with the flags of section 1, not through Studio, which may also add its drafter and `--moe-cache-mib auto`.
+
+```bash
+# b13171, Q4, 128K: experts of looped layers 6..8 on the GPU
+llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -c 131072 --batch-size 2048 --ubatch-size 1024 \
+  --gpu-layers 99 --fit off --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+  --load-mode none --no-mmproj-auto -t 12 --parallel 1 --no-context-shift \
+  -ot "token_embd.weight=CPU,blk.(0|1|2|3|4|5|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23).ffn_.*_exps.weight=CPU"
+
+# Studio's b13099, its automatic flags, no drafter
+llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -c 131072 --flash-attn on --ubatch-size 2048 \
+  --fit on --fit-ctx 131072 --fit-target 1024 --ctx-checkpoints 10 --parallel 1 --no-context-shift --no-mmproj-auto
+```
+
 ### llama.cpp commands
 
 The best settings found for 8 GB keep the looped layers' experts on the GPU (as many as fit) and move `token_embd` and the other layers' experts to the CPU:

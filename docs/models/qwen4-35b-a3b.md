@@ -11,14 +11,14 @@ Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkli
 - [How it fits in 8 GB](#how-it-fits-in-8-gb)
 - [Limits](#limits)
 
-<p align="center"><a href="#against-other-engines"><img src="../../assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, every engine on the same file: after a 6,700-token prompt Mantissa 2.0.2 dev decodes at 89.2 tok/s with DFlash 2, Strata 0.2.29 at 76.7 with DFlash 2 and 64.0 with its MTP drafter, Unsloth Studio at 30.3 and llama.cpp b13029 at 27.8; they read that prompt at 2,141, 2,320 (Strata's engine 0.1.77), 536 and 1,303 tok/s"></a></p>
+<p align="center"><a href="#against-other-engines"><img src="../../assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, every engine on the same file: after a 6,700-token prompt Mantissa 2.0.2 dev decodes at 89.2 tok/s with DFlash 2, Strata 0.2.29 at 76.7 with DFlash 2 and 64.0 with its MTP drafter, Unsloth Studio at 30.3 and llama.cpp b13171 at 27.5; they read that prompt at 2,141, 2,320 (Strata's engine 0.1.77), 536 and 1,275 tok/s"></a></p>
 
 ## At a glance
 
 | Where | Result | Why |
 |---|---|---|
 | **8 GB laptop, decode** | GSQ-RCO IQ3_XXS, DFlash 2: 120 tok/s writing code, 72–91 on chat, 178 on structured output (JSON). On the same file Strata 0.2.29 decodes 66–84 with DFlash 2 and 64–69 with its MTP drafter, Unsloth Studio 30–31 and llama.cpp 28 | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. A drafter proposes tokens, and the model checks every one |
-| **8 GB laptop, reading a prompt** | GSQ-RCO IQ3_XXS: 1,833 / 2,141 / 2,538 tok/s on 2.5K / 6.7K / 21K tokens, 1.6–1.9× llama.cpp's speed. Against Strata 5% faster on 2.5K tokens, 8% slower on 6.7K and level on 21K | The prompt's experts run in Strata's fused int8 kernels, in chunks of equal size |
+| **8 GB laptop, reading a prompt** | GSQ-RCO IQ3_XXS: 1,833 / 2,141 / 2,538 tok/s on 2.5K / 6.7K / 21K tokens, 1.7–1.8× llama.cpp's speed. Against Strata 5% faster on 2.5K tokens, 8% slower on 6.7K and level on 21K | The prompt's experts run in Strata's fused int8 kernels, in chunks of equal size |
 | **8 GB laptop, a 128K context** | UD-IQ4_XS, DFlash 2: 50–54 tok/s after a 120K–126K-token prompt, with no out-of-memory. A needle at 120K is found | The KV cache past a window kept in VRAM streams from RAM, and its RAM copy only grows as the conversation does |
 | **16 GB of RAM** | GSQ-RCO IQ3_XXS: 41 tok/s in a conversation with 4 GiB of experts in RAM, 58 with 6 GiB. 1M tokens of context fit | The RAM keeps a cache of the experts the conversation uses and reads the others from the SSD |
 | **Quality** | GSQ-RCO IQ3_XXS: a KL divergence of 0.0271 nats from llama.cpp with a full-precision (F16) KV cache, against 0.0257 for llama.cpp's own 4-bit cache on the same file | The model is computed as the GGUF holds it |
@@ -51,7 +51,7 @@ Every engine on the same file, ISTA-DASLab's **GSQ-RCO IQ3_XXS**, on the laptop 
 * **Mantissa 2.0.2 dev** (`86d3670`, main on 2026-12-12) with the setup's config: DFlash 2, its default drafter, and the NVFP4 KV cache the setup writes on RTX 50 cards. Measured on 2026-12-12 through the app's server, every start warm: one start to prime it, then 3 starts of 3 runs each, medians of the 9 ([`bench/engines_warm.py`](../../bench/engines_warm.py), the same prompts as the other engines).
 * **Strata**: 0.2.28 with its setup's settings on 2026-12-09, its Qwen engine 0.1.77, the latest one it offers; 0.2.29, the same engine, with its drafters on 2026-12-10 ([below](#strata-0229-with-its-drafters)).
 * **Unsloth Studio** 2026.12.3 with its automatic settings.
-* **llama.cpp b13029**, the build in Unsloth Studio, as llama-server with the settings found fastest on this laptop: `-fa on -b 4096 -ub 4096 --fit on -np 1 --jinja --spec-type none`.
+* **llama.cpp b13171** as llama-server with the settings found fastest on this laptop: `-fa on -b 4096 -ub 4096 --fit on -np 1 --jinja`, without a drafter, its fastest ([below](#llamacpp-with-qwen4s-mtp-drafter)). Measured on 2026-12-12, interleaved with Mantissa.
 
 #### Reading prompts
 
@@ -59,7 +59,7 @@ Every engine on the same file, ISTA-DASLab's **GSQ-RCO IQ3_XXS**, on the laptop 
 |---|---:|---:|---:|
 | Mantissa 2.0.2 dev | **1,833** | 2,141 | **2,538** |
 | Strata 0.2.28, engine 0.1.77 | 1,748 | **2,320** | 2,521 |
-| llama.cpp b13029 | 952 | 1,303 | 1,354 |
+| llama.cpp b13171 | 1,002 | 1,275 | 1,429 |
 | Unsloth Studio | 500 | 536 | 498 |
 
 #### Decoding speed
@@ -70,12 +70,12 @@ Every engine on the same file, ISTA-DASLab's **GSQ-RCO IQ3_XXS**, on the laptop 
 | Strata 0.2.29, DFlash 2 (2026-12-10) | 65.5 / 84.2 / 76.7 | 83.8 |
 | Strata 0.2.29, MTP drafter (2026-12-10) | 64.0 / 67.8 / 64.0 | 69.1 |
 | Unsloth Studio, its automatic settings | 30.6 / 29.8 / 30.3 | 30.2 |
-| llama.cpp b13029, tuned settings | 27.3 / 27.7 / 27.8 | 27.7 |
+| llama.cpp b13171, tuned settings | 28.0 / 27.9 / 27.5 | 28.3 |
 
 What it says:
 
-* **Decode:** against Strata 0.2.29 with DFlash 2, both drafting with DFlash 2, Mantissa is 8–16% faster after the three prompts and 43% faster on code; 1.1–1.7× Strata with its MTP drafter, 2.3–4.0× Unsloth Studio, 2.6–4.3× llama.cpp. Strata was measured on 2026-12-10, not interleaved with this run.
-* **Reading prompts:** Mantissa reads 1.6–1.9× faster than llama.cpp and 3.7–5.1× faster than Unsloth Studio. Against Strata it reads 2,535 tokens 5% faster, 6,668 tokens 8% slower and 21,052 tokens 1% faster. Since 2.0.1 the prompt's experts run in Strata's fused int8 kernels (MIT), in chunks of equal size ([CHANGELOG.md](../../CHANGELOG.md)).
+* **Decode:** against Strata 0.2.29 with DFlash 2, both drafting with DFlash 2, Mantissa is 8–16% faster after the three prompts and 43% faster on code; 1.1–1.7× Strata with its MTP drafter, 2.3–4.0× Unsloth Studio, 2.6–4.2× llama.cpp. Strata was measured on 2026-12-10, not interleaved with this run.
+* **Reading prompts:** Mantissa reads 1.7–1.8× faster than llama.cpp and 3.7–5.1× faster than Unsloth Studio. Against Strata it reads 2,535 tokens 5% faster, 6,668 tokens 8% slower and 21,052 tokens 1% faster. Since 2.0.1 the prompt's experts run in Strata's fused int8 kernels (MIT), in chunks of equal size ([CHANGELOG.md](../../CHANGELOG.md)).
 
 #### Strata 0.2.29 with its drafters
 
@@ -90,24 +90,39 @@ Strata 0.2.29 (engine 0.1.77, as 0.2.28) drafts on Qwen4-35B-A3B with its MTP dr
 * On this run Strata read prompts with its experts read from the model files: its setup asked for 18.3 GiB of RAM for them, and 15.6–17.0 GiB were available. Its prompt reading above is lower than the 0.2.28 run's for that reason; the 0.2.28 run, the same engine with its experts in RAM, is in [Reading prompts](#reading-prompts).
 * Mantissa ran interleaved with these arms that afternoon, but not every one of its starts was warm, so its row is in [Decoding speed](#decoding-speed), measured warm with DFlash 2 on 2026-12-12.
 
+#### llama.cpp with Qwen4's MTP drafter
+
+The GGUF carries Qwen4's MTP layer, and llama.cpp b13171 drafts with it (`--spec-type draft-mtp`). Measured on 2026-12-12 with the tuned settings above, 2 and 3 tokens a round against no drafter, interleaved with Mantissa, the same client and prompts, 3 starts of 3 runs, medians, in tok/s:
+
+| Arm | Decode after 65 / 2,535 / 6,668 tokens | Writing code | Reading 2,535 / 6,668 / 21,052 | Drafts accepted |
+|---|---:|---:|---:|---:|
+| llama.cpp b13171, no drafter | 28.0 / 27.9 / 27.5 | 28.3 | 1,002 / 1,275 / 1,429 | |
+| llama.cpp b13171, MTP, 2 tokens | 22.6 / 28.6 / 27.7 | 29.8 | 1,051 / 1,166 / 1,292 | 75% |
+| llama.cpp b13171, MTP, 3 tokens | 19.6 / 28.1 / 25.0 | 29.6 | 901 / 1,158 / 1,262 | 64% |
+| Mantissa 2.0.2 dev, DFlash 2, the same session | **65.2** / **78.1** / **83.3** | **106.5** | **1,808** / **2,044** / **2,546** | |
+
+With its experts in RAM llama.cpp gains at most 5% from the MTP drafter, on code, and loses up to 30% after a short prompt: checking the drafts costs about what they save. The CPU ran at 78 °C with throttling in 28% of the samples, so Mantissa's row is below its [warm-start numbers](#decoding-speed); the arms share those conditions.
+
 ### Drafting
 
 The four Drafting settings of the Models page, Mantissa 2.0.2 dev (`86d3670`, main on 2026-12-12) with the setup's 64K config, on the laptop above, 2026-12-12. Each setting runs through the app's server, every start warm, after a start of its own to prime it; the settings interleaved, 3 cycles, medians, in tok/s ([the protocol](../../bench/drafting-modes.md)):
 
 | Qwen4-35B-A3B GSQ-RCO IQ3_XXS | **DFlash 2**, the default | Auto | MTP drafter | Off |
 |---|---:|---:|---:|---:|
-| Code, 384 greedy tokens | **100.2** | 93.2 | 95.9 | 59.0 |
+| Code, 256 greedy tokens¹ | **114.8** | 100.1 | 92.3 | 58.8 |
 | Chat, 384 greedy tokens | 70.5 | **75.9** | 74.8 | 60.8 |
 | Math, 384 greedy tokens | **128.3** | 117.8 | 101.6 | 63.3 |
 | basalt-bench conversation, temperature 0.6 | **88.2** | 83.2 | 88.0 | 62.2 |
 | basalt-bench prose, temperature 0.6 | 76.6 | 80.2 | **83.6** | 64.0 |
 | basalt-bench structured output (JSON) | **178.4** | 174.5 | 115.2 | 96.8 |
-| **Mean of the six** | **107.0** | 104.1 | 93.2 | 67.7 |
-| **Furthest behind the best** | 8.4% | 8.2% | 35% | |
+| **Mean of the six** | **109.5** | 105.3 | 92.6 | 67.7 |
+| **Furthest behind the best** | 8.4% | 12.8% | 35% | |
 
-<p align="center"><img src="../../assets/qwen4-drafting-modes.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB, the four Drafting settings over six prompts, every start warm: mean decode 107.0 tok/s with DFlash 2, the default, 104.1 with Auto, 93.2 with the MTP drafter alone and 67.7 with drafting off; on its worst prompt DFlash 2 falls 8% behind the best drafter, on prose, Auto 8%, on math, and the MTP drafter 35%, on JSON"></p>
+¹ Code as in [Against other engines](#against-other-engines): the code prompt after the three chat prompts on the same server, 3 starts of 3 runs, medians of 9, measured on 2026-12-12 in a run of its own with the settings interleaved. Its DFlash 2 is 114.8 there against 120.1 in that table, the spread between sessions on this laptop.
 
-DFlash 2, the default, is the fastest on average: 3% ahead of Auto and 15% ahead of the MTP drafter alone, and at most 8% behind the best, on prose and chat. Auto takes turns between the two by the text and falls up to 8% behind DFlash 2 alone, on math and code. The MTP drafter alone falls 35% behind on JSON. Drafting with DFlash 2 is 1.2–2.0× faster than Off.
+<p align="center"><img src="../../assets/qwen4-drafting-modes.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB, the four Drafting settings over six prompts, every start warm: mean decode 109.5 tok/s with DFlash 2, the default, 105.3 with Auto, 92.6 with the MTP drafter alone and 67.7 with drafting off; on its worst prompt DFlash 2 falls 8% behind the best drafter, on prose, Auto 13%, on code, and the MTP drafter 35%, on JSON"></p>
+
+DFlash 2, the default, is the fastest on average: 4% ahead of Auto and 18% ahead of the MTP drafter alone, and at most 8% behind the best, on prose and chat. Auto takes turns between the two by the text and falls up to 13% behind DFlash 2 alone, on code and math. The MTP drafter alone falls 35% behind on JSON. Drafting with DFlash 2 is 1.2–2.0× faster than Off.
 
 The MTP drafter is built from the layer Qwen updated on 2026-12-07 and proposes 2 tokens a round; DFlash 2 proposes up to 8, and wins on predictable text such as JSON. On basalt-bench's JSON prompt Mantissa decodes at 178 tok/s with DFlash 2 alone, above, and [Basalt](https://github.com/jesdga95/basalt) 0.7.1 at 191 with its own NVFP4 experts.
 
@@ -138,9 +153,9 @@ Long contexts on the same 16 GB setup (`--kv-streaming on`: 32K cells per layer 
 | 128K | 4 GiB | 826 tok/s | 2 min 35 s | 25.6 tok/s |
 | 256K | 4 GiB | 734 tok/s | 5 min 49 s | 22.4 tok/s |
 | 512K | 3 GiB | 427 tok/s | 20 min | 17.8 tok/s |
-| 1M | 2 GiB | 167 tok/s | 1 h 44 min | 12.2 tok/s |
+| 1M | 2 GiB | 224 tok/s¹ | 77 min¹ | 12.2 tok/s |
 
-Every answer was right. These prompts lean on the CPU and the SSD more than any other row, so they move most with the laptop's temperature: on 2026-12-08, with the engine of before 2.0.1 and a q4_0 KV cache, the same prompts read 10–25% faster, 224 tok/s and 77 minutes at 1M, and decoded about as fast, 12.5 tok/s at 1M.
+Every answer was right. These prompts lean on the CPU and the SSD more than any other row, so they move most with the laptop's state. ¹ At 1M the reading is the 2026-12-08 run's, with the engine of before 2.0.1 and a q4_0 KV cache: on 2026-12-12 the engine did the same work, the same 508 chunks and 5.0 million experts brought to the GPU, but the CPU took 65% longer on it, 167 tok/s and 1 h 44 min, in hours when the laptop's CPU side ran slow on every test. It will be measured again. The decode is 2026-12-12's, 12.5 tok/s on 2026-12-08.
 
 Past 256K the prompt reading slows mostly because the engine takes smaller chunks (6,144 tokens up to 256K, 4,096 at 512K, 2,048 at 1M) and each chunk brings about 9,500 experts to the GPU whatever its size (5–7 s of a chunk's 7–9 s); the last chunks of a 512K or 1M prompt also take 1.4–1.7× the first, as the attention looks over more context.
 
