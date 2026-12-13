@@ -801,6 +801,54 @@ void drive_prefetch(void* user, int64_t layer, const int32_t* ids, int64_t n) {
     if (t->d.src != nullptr) t->d.src->prefetch(layer, ids, n);
 }
 
+/// The verifier's guess of the next layer's experts, for the PCIe share's copies ahead (Verifier::set_pcie_ahead):
+/// the pool of this layer lists which of them to copy (layer -1: no guess this layer).
+void drive_ahead(void* user, int64_t layer, const int32_t* ids, int64_t n) {
+    Drive* t = (Drive*) user;
+    t->d.ahead_layer = layer;
+    t->d.ahead_ids = ids;
+    t->d.ahead_n = n;
+}
+
+/// MANTISSA_PCIE_AHEAD: 0 off (the default), 1 the PCIe share's guessed misses copied a layer ahead and the rest of
+/// the share as before, 2 only the guessed ones.  MANTISSA_PCIE_AHEAD_FRAC=x: copy x of a layer's guessed misses
+/// (default: the PCIe share's fraction).  Turns itself on in `Verifier::set_pcie_ahead` only where it can run.
+int pcie_ahead_mode() {
+    const char* v = std::getenv("MANTISSA_PCIE_AHEAD");
+    return v == nullptr ? 0 : std::max(0, std::min(2, std::atoi(v)));
+}
+int pcie_ahead_num() {
+    const char* v = std::getenv("MANTISSA_PCIE_AHEAD_FRAC");
+    return v == nullptr ? 0 : std::max(1, std::min(256, (int) (std::atof(v) * 256.0 + 0.5)));
+}
+void pcie_ahead_setup(strata::core::Verifier& ver, strata::core::ExpertDispatch& d, const char* who) {
+    const int mode = pcie_ahead_mode();
+    if (mode == 0) return;
+    std::string err;
+    if (ver.set_pcie_ahead(&drive_ahead, err)) {
+        d.ahead_mode = mode;
+        d.ahead_num = pcie_ahead_num();
+    } else {
+        std::fprintf(stderr, "mantissa %s: MANTISSA_PCIE_AHEAD is off: %s\n", who,
+                     err.empty() ? "it needs the copy kernel on its side stream, one GPU stage and no token split" : err.c_str());
+    }
+}
+
+/// The DFlash 2 drafter's commit of a window's rows, recorded in the window's graph (Verifier::set_dflash2_commit).
+bool df_tap_commit(void* ctx, int n, const int32_t* pos_dev, cudaStream_t s, std::string& err) {
+    return ((strata::core::Dflash2Drafter*) ctx)->record_commit(n, pos_dev, s, err);
+}
+/// The kept rows [0, n) of the window at `pos` join the drafter's context: booked when the window's graph committed
+/// them already, committed on `s` otherwise.
+bool df_keep(strata::core::Dflash2Drafter& df, const strata::core::Verifier& ver, int n, int64_t pos, const int32_t* toks,
+             cudaStream_t s, std::string& err) {
+    if (ver.taps_committed()) {
+        df.book(n, pos, toks);
+        return true;
+    }
+    return df.commit(0, n, pos, toks, s, err);
+}
+
 /// Plan v0.3 P6: the pool for a verify window.
 void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
                       int64_t layer) {
@@ -4505,6 +4553,7 @@ int main(int argc, char** argv) {
         if (from_gguf && n_stages == 1) ver.set_prefetch(&drive_prefetch);   // (the pool's user is &drive)
         if (s_df) {   // the windows and the prompt chunks write the block drafter's taps
             ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets, dflash2.tap_output());
+            ver.set_dflash2_commit(&df_tap_commit, &dflash2);
             sp.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), strata::core::Dflash2Drafter::kTapRows,
                                 dflash2.config().targets, dflash2.tap_output());
         }
@@ -4525,6 +4574,7 @@ int main(int argc, char** argv) {
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+        if (n_stages == 1) pcie_ahead_setup(ver, drive.d, "serve");
         std::vector<int64_t> cur;
         // ---- the conversation cache (see ConvCheckpoint).  `live` is what the session holds right now: the tokens
         // it has consumed, so a request that starts with exactly them continues without any copy.  `checks` are the
@@ -5672,7 +5722,7 @@ int main(int argc, char** argv) {
                         return false;
                     }
                     if (!ver.commit(T, e) || (s_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e)) ||
-                        (s_df && !dflash2.commit(0, T, q, win.data(), ver.stream(), e)))
+                        (s_df && !df_keep(dflash2, ver, T, q, win.data(), ver.stream(), e)))
                         return false;
                     q += T;
                 }
@@ -5951,6 +6001,7 @@ int main(int argc, char** argv) {
                                from_gguf ? gguf_src.prefetch_used() : 0};
             };
             const DecSnap ds0 = dec_snap();
+            const int64_t ahead_copied0 = drive.d.ahead_copied, ahead_used0 = drive.d.ahead_used;
             double dt_run = 0, dt_commit = 0, dt_draft = 0, dt_join = 0, dt_adapt = 0;
             // (MANTISSA_DECODE_TIMING: the commit/emit part, by step - the drafter's context, its next block, the
             // verifier's commit, the tokens out)
@@ -6114,7 +6165,7 @@ int main(int argc, char** argv) {
                 Clock::time_point tc1 = tc0;
                 if (s_df) {
                     if (df_now && !from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
-                    bool ok = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
+                    bool ok = df_keep(dflash2, ver, a + 1, p, window.data(), ver.stream(), err);
                     tc1 = Clock::now();
                     if (ok && will_draft && df_next) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
                     if (!ok) {
@@ -6325,6 +6376,11 @@ int main(int argc, char** argv) {
                              (double) (d1.installed - ds0.installed) / w, (double) (d1.sync_reads - ds0.sync_reads) / w,
                              dt_commit / w, dt_dfc / w, dt_dfd / w, dt_vc / w,
                              (dt_commit - dt_dfc - dt_dfd - dt_vc) / w);
+                if (drive.d.ahead_copied > ahead_copied0)
+                    std::fprintf(stderr, "mantissa decode timing: PCIe share copied a layer ahead: %.2f experts per window, "
+                                         "%.0f%% of them routed\n", (double) (drive.d.ahead_copied - ahead_copied0) / w,
+                                 100.0 * (double) (drive.d.ahead_used - ahead_used0) /
+                                     (double) (drive.d.ahead_copied - ahead_copied0));
                 if (d1.guessed > ds0.guessed)
                     std::fprintf(stderr, "mantissa decode timing: read ahead %.2f experts per window, %.0f%% of them routed\n",
                                  (double) (d1.guessed - ds0.guessed) / w,
@@ -6942,6 +6998,7 @@ int main(int argc, char** argv) {
         bool df_now = use_df && !use_both;
         if (use_df) {
             ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets, dflash2.tap_output());
+            ver.set_dflash2_commit(&df_tap_commit, &dflash2);
             // the prompt's latest 768 tokens that the draft vocabulary lacks join the drafter's head
             const size_t n0 = o.tokens.size() > 768 ? o.tokens.size() - 768 : 0;
             std::vector<int32_t> recent;
@@ -6963,6 +7020,7 @@ int main(int argc, char** argv) {
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         drive.d.plan = ver.plan_sink();
+        pcie_ahead_setup(ver, drive.d, "generate");
         const bool pcie_on0 = o.pcie_auto &&
                               pcie_start_on(from_gguf, from_gguf ? gguf_src.resident_blobs() : 0, g.n_layers * g.n_expert);
         if (pcie_on0) {
@@ -7112,7 +7170,7 @@ int main(int argc, char** argv) {
                 drive.d.failed = false;
                 if (!ver.run(T, win.data(), p, &drive_pool_multi, &drive, outw.data(), err) || drive.d.failed ||
                     !ver.commit(T, err) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, p, err)) ||
-                    (use_df && !dflash2.commit(0, T, p, win.data(), ver.stream(), err)) || !dump_window(p, T)) {
+                    (use_df && !df_keep(dflash2, ver, T, p, win.data(), ver.stream(), err)) || !dump_window(p, T)) {
                     if (drive.d.failed && drive.d.fail) err = drive.d.fail;
                     std::fprintf(stderr, "mantissa generate: reading the prompt for --dump-logits: %s\n", err.c_str());
                     return 1;
@@ -7269,7 +7327,7 @@ int main(int argc, char** argv) {
             if (use_df) {
                 const Clock::time_point td = Clock::now();
                 if (df_prof) cudaEventRecord(df_ev[0], ver.stream());
-                bool ok = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
+                bool ok = df_keep(dflash2, ver, a + 1, p, window.data(), ver.stream(), err);
                 if (df_prof) cudaEventRecord(df_ev[1], ver.stream());
                 if (ok && will_draft && df_next) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
                 if (df_prof) cudaEventRecord(df_ev[2], ver.stream());

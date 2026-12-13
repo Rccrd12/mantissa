@@ -44,6 +44,9 @@ using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, i
 /// The expert source's read-ahead: the experts the next layer's router is expected to pick (ids, n of them), so the
 /// ones on the drive can be read while this layer runs.  Called with run()'s `user`.
 using PrefetchFn = void (*)(void* user, int64_t layer, const int32_t* ids, int64_t n);
+/// The DFlash 2 drafter's commit of a window's tap rows, recorded into the window's graph (Verifier::set_dflash2_commit):
+/// rows [0, n) at positions *pos_dev onwards, queued on `s`.
+using TapCommitFn = bool (*)(void* ctx, int n, const int32_t* pos_dev, cudaStream_t s, std::string& err);
 
 struct VerifyHits {
     const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1
@@ -121,10 +124,25 @@ public:
         df_taps_ = taps; df_ld_ = ld; df_targets_ = targets; df_output_ = output;
         if (next_) next_->set_dflash2_taps(taps, ld, targets, output);
     }
+    /// The drafter's commit of every window row inside the window's graph (MANTISSA_DFLASH2_EARLY=1, after Basalt's early
+    /// commit): on a stream forked once the last tap is copied, so it runs beside the last layers (their waits for the
+    /// CPU's experts) and the head, and joined before the window ends.  After such a window `taps_committed()` is true
+    /// and the engine books the rows it keeps (Dflash2Drafter::book) instead of committing them.  One stage, one token
+    /// group; set after set_dflash2_taps, before the first `run`.
+    void set_dflash2_commit(TapCommitFn fn, void* ctx);
+    bool taps_committed() const { return tapc_last_; }
     /// Read-ahead (MANTISSA_EXPERT_PREFETCH=1, off by default): each window layer also scores its rows with the next
     /// layer's router, and before the CPU's experts of layer l the host hands that guess for l + 1 to `fn`.  Set before
     /// the first `run` (the windows' graphs carry the scoring); one stage only.
     void set_prefetch(PrefetchFn fn) { prefetch_ = fn; }
+    /// The PCIe share read ahead (MANTISSA_PCIE_AHEAD): each window layer also scores its rows with the next layer's
+    /// router, and before the pool of layer l the host hands that guess for l + 1 to `fn` (run()'s `user`); the pool
+    /// lists which of them to copy (GpuPlanSink::ahead_list), and the copy kernel stages them on the side stream after
+    /// layer l's own share, so they land while layer l finishes and layer l + 1's attention runs instead of after layer
+    /// l + 1's router.  Needs the copy kernel on its side stream, one stage, no token-group split and no device plan;
+    /// false (and nothing changes) otherwise.  Set after `init`, before the first `run`.
+    bool set_pcie_ahead(PrefetchFn fn, std::string& err);
+    static constexpr int kAheadBlobs = 8;   ///< staging slots a layer's copies ahead take (two layers' worth are kept)
     cudaStream_t stream() const { return cs_; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
@@ -240,6 +258,7 @@ private:
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   ///< resident_plan's flag (mapped)
     cudaGraphExec_t commit_exec_ = nullptr;
     cudaEvent_t commit_ev_ = nullptr;   ///< recorded after a deferred commit
+    cudaStream_t commit_cs_ = nullptr;  ///< MANTISSA_COMMIT_SIDE: the deferred commit's own stream
     /// The copy kernel's PCIe share on a stream of its own, beside the layer's VRAM groups (MANTISSA_PCIE_SIDE=0: after
     /// them on the window's stream); fork / join per group, and the copy's block count (1 a multiprocessor).
     cudaStream_t side_ = nullptr;
@@ -259,6 +278,18 @@ private:
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
     int32_t* h_pred_ = nullptr;  int32_t* m_pred_ = nullptr;    // T * k: the next layer's expected experts
     PrefetchFn prefetch_ = nullptr;
+    TapCommitFn tapc_fn_ = nullptr;       ///< set_dflash2_commit
+    void* tapc_ctx_ = nullptr;
+    cudaStream_t tap_cs_ = nullptr;
+    cudaEvent_t ev_tap_fork_ = nullptr, ev_tap_join_ = nullptr;
+    bool tapc_graph_[2][9] = {};          ///< [all-resident][T]: the window's graph commits the drafter's rows
+    bool tapc_last_ = false;
+    PrefetchFn ahead_ = nullptr;          ///< set_pcie_ahead
+    bool ahead_graph_[9] = {};            ///< the doorbell window of T rows was captured with the copies ahead
+    int32_t* h_ahead_ = nullptr;  int32_t* m_ahead_ = nullptr;   // 2 lists of kAheadWords (GpuPlanSink::ahead_list)
+    int32_t* ahead_dev_ = nullptr;        ///< their device copies (the copy kernel reads its pointers many times)
+    uint8_t* ahead_stage_ = nullptr;      ///< 2 x kAheadBlobs staging slots
+    static constexpr int kAheadWords = 2 + 2 * kAheadBlobs;
     std::vector<uint8_t> pred_layer_;   ///< per layer: its window scores the next layer's router (set while recording)
     int32_t* pred_ids_ = nullptr;
     float *pred_w_ = nullptr, *pred_logits_ = nullptr;

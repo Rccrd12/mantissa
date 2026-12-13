@@ -603,35 +603,54 @@ void Dflash2Drafter::restart(int64_t keep, const int32_t* toks) {
         if (cell_pos_[(size_t) c] >= keep) cell_pos_[(size_t) c] = -1;
 }
 
-bool Dflash2Drafter::commit(int row0, int n, int64_t pos, const int32_t* toks, cudaStream_t s, std::string& err) {
-    if (n <= 0) return true;
-    if (!loaded_ || row0 < 0 || row0 + n > kTapRows) { err = "dflash2: a commit outside the drafter's rows"; return false; }
+void Dflash2Drafter::book(int n, int64_t pos, const int32_t* toks) {
     for (int i = 0; i < n; ++i) {
         const size_t c = (size_t) ((pos + i) % cap_);
         cell_pos_[c] = pos + i;
         cell_tok_[c] = toks != nullptr ? toks[i] : -1;
     }
+}
+
+void Dflash2Drafter::enqueue_commit(int row0, int n, int64_t pos, const int32_t* pos_dev, cudaStream_t s) {
     namespace k = strata::kernels;
-    const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
-    try {
-        for (int r0 = 0; r0 < n; r0 += kRows) {
-            const int m = std::min(kRows, n - r0);
-            gemm(fc_, taps_ + (size_t) (row0 + r0) * K, ctx_, m, s);
-            k::native_qsa_rms_norm_weighted(ctx_, hidden_norm_, ctxn_, (int) N, m, c_.eps, s);
-            for (int l = 0; l < c_.layers; ++l) {
-                const Layer& D = L_[(size_t) l];
-                gemm(D.k, ctxn_, kb_, m, s);
-                gemm(D.v, ctxn_, vb_, m, s);
-                k::dflash2::qk_prepare(nullptr, kb_, vb_, nullptr, D.k_norm, c_.eps, c_.theta, pos + r0, m, c_.n_head,
-                                       c_.n_kv, nullptr, ring_k_[(size_t) l], ring_v_[(size_t) l], cap_, s);
-            }
+    const int64_t N = n_embd_, K = tap_ld();
+    for (int r0 = 0; r0 < n; r0 += kRows) {
+        const int m = std::min(kRows, n - r0);
+        gemm(fc_, taps_ + (size_t) (row0 + r0) * K, ctx_, m, s);
+        k::native_qsa_rms_norm_weighted(ctx_, hidden_norm_, ctxn_, (int) N, m, c_.eps, s);
+        for (int l = 0; l < c_.layers; ++l) {
+            const Layer& D = L_[(size_t) l];
+            gemm(D.k, ctxn_, kb_, m, s);
+            gemm(D.v, ctxn_, vb_, m, s);
+            k::dflash2::qk_prepare(nullptr, kb_, vb_, nullptr, D.k_norm, c_.eps, c_.theta, pos + r0, m, c_.n_head,
+                                   c_.n_kv, nullptr, ring_k_[(size_t) l], ring_v_[(size_t) l], cap_, s, pos_dev);
         }
+    }
+}
+
+bool Dflash2Drafter::commit(int row0, int n, int64_t pos, const int32_t* toks, cudaStream_t s, std::string& err) {
+    if (n <= 0) return true;
+    if (!loaded_ || row0 < 0 || row0 + n > kTapRows) { err = "dflash2: a commit outside the drafter's rows"; return false; }
+    book(n, pos, toks);
+    try {
+        enqueue_commit(row0, n, pos, nullptr, s);
     } catch (const std::exception& e) {
         err = std::string("dflash2 commit: ") + e.what();
         return false;
     }
-    (void) KV;
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
+    return true;
+}
+
+bool Dflash2Drafter::record_commit(int n, const int32_t* pos_dev, cudaStream_t s, std::string& err) {
+    if (n <= 0) return true;
+    if (!loaded_ || n > kTapRows || pos_dev == nullptr) { err = "dflash2: a window commit outside the drafter's rows"; return false; }
+    try {
+        enqueue_commit(0, n, 0, pos_dev, s);
+    } catch (const std::exception& e) {
+        err = std::string("dflash2 window commit: ") + e.what();
+        return false;
+    }
     return true;
 }
 

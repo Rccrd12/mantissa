@@ -485,7 +485,7 @@ resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_
             } else {
                 // the all-resident window has no host plan to fall back on: an empty plan (no expert runs on a stale
                 // slot) and the flag run() reads after the window
-                pl[0] = 0; pl[1] = 0; pl[2] = 0;
+                pl[0] = 0; pl[1] = 0; pl[2] = 0; pl[3] = 0;
                 if (plan_err != nullptr) { *plan_err = 1u; __threadfence_system(); }
             }
         }
@@ -541,6 +541,7 @@ resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_
         counts[0] = groups;
         counts[1] = n;
         counts[2] = 0;
+        counts[3] = 0;   // (none to copy: the PCIe share's copy count)
     }
     if (skip != nullptr) {
         __threadfence();
