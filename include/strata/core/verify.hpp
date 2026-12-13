@@ -121,7 +121,7 @@ public:
         df_taps_ = taps; df_ld_ = ld; df_targets_ = targets; df_output_ = output;
         if (next_) next_->set_dflash2_taps(taps, ld, targets, output);
     }
-    /// Read-ahead (MANTISSA_EXPERT_PREFETCH, on unless =0): each window layer also scores its rows with the next
+    /// Read-ahead (MANTISSA_EXPERT_PREFETCH=1, off by default): each window layer also scores its rows with the next
     /// layer's router, and before the CPU's experts of layer l the host hands that guess for l + 1 to `fn`.  Set before
     /// the first `run` (the windows' graphs carry the scoring); one stage only.
     void set_prefetch(PrefetchFn fn) { prefetch_ = fn; }
