@@ -285,6 +285,27 @@ at once: on the laptop (JSON, IQ3_XXS) 38.9 -> 36.3 ms a window; more blocks tak
 (`MANTISSA_PCIE_SIDE=0`: the copy after the VRAM experts, as before); the same bits. Elsewhere it stays off (without the tensor cores, at
 0.55: JSON +4.8%, conversation -6%); `MANTISSA_PCIE_FRAC_NATIVE=x` sets the default share.
 
+**Decode on a small card: switches waiting for a measurement.** On the 8 GB laptop (Qwen4 35B IQ3_XXS, DFlash 2) a
+verify window spends 16-30% of its time waiting on experts not in VRAM, mostly on the PCIe share, because a layer's
+copy starts only after the host has planned that layer, and 9-16% on the drafter, which runs after the verify. These
+switches attack both; each is off until the laptop measures it faster, and none changes the answer.
+`MANTISSA_PCIE_AHEAD=1` reads the PCIe share a layer ahead: the next layer's router runs on this layer's FFN input
+(the read-ahead guess), the host lists that layer's predicted misses while it plans this one, and the copy kernel
+stages them right after this layer's own copies, outside its join, into 2 x 8 slots of their own; the next layer then
+takes the predicted experts that were routed from there, and copies only the rest of its share. `2` moves the whole
+share to the guess (nothing copied after the plan). `MANTISSA_PCIE_AHEAD_FRAC=x` sets the guessed share (default the
+layer's PCIe share). The decode timing line adds `PCIe share copied a layer ahead: n experts per window, x% of them
+routed`. With the share, one GPU and no layer split only.
+`MANTISSA_DFLASH2_EARLY=1` commits the drafter's context inside the window's graph, on a stream of its own, as soon as
+its last tap is written (layer 36 of 40), instead of after the window: only the tokens that hold are then booked on
+the host, and the next draft starts sooner. `MANTISSA_COMMIT_SIDE=1` runs the verifier's commit on a stream of its own.
+`MANTISSA_DFLASH2_ATTN=1` gives the drafter's window attention a block for each run of 64 keys, read once for all
+the query rows and heads that share it, instead of a block for each row and head that reads every key again; the same
+sums to float rounding (the `dflash2_attn_parity` test checks it against a CPU reference).
+`MANTISSA_PLE_KEEPALIVE_MS=40` keeps the drive awake while the n-gram rows are read from it, as Basalt does: when no
+row has been read for 40 ms, and some were asked in the last 60 s, the reader reads the table's first page; the
+`n-gram` report counts those reads. Off by default.
+
 **A card that holds every expert: the window without the host.** In a decode window each of the 40 layers stops at
 its router, hands the routed experts to the host, and waits for the host's plan of where each one runs (VRAM, PCIe or
 the CPU), even on a card where all of them are in VRAM and the CPU has nothing to compute. When the residency table
