@@ -124,8 +124,8 @@ public:
         df_taps_ = taps; df_ld_ = ld; df_targets_ = targets; df_output_ = output;
         if (next_) next_->set_dflash2_taps(taps, ld, targets, output);
     }
-    /// The drafter's commit of every window row inside the window's graph (MANTISSA_DFLASH2_EARLY=1, after Basalt's early
-    /// commit): on a stream forked once the last tap is copied, so it runs beside the last layers (their waits for the
+    /// The drafter's commit of every window row inside the window's graph (on by default, MANTISSA_DFLASH2_EARLY=0 off; after
+    /// Basalt's early commit): on a stream forked once the last tap is copied, so it runs beside the last layers (their waits for the
     /// CPU's experts) and the head, and joined before the window ends.  After such a window `taps_committed()` is true
     /// and the engine books the rows it keeps (Dflash2Drafter::book) instead of committing them.  One stage, one token
     /// group; set after set_dflash2_taps, before the first `run`.

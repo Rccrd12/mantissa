@@ -1,7 +1,7 @@
 // src/kernels/dflash2_attn_parity.cpp - the DFlash 2 drafter's window attention (dflash2::window_attn) against a CPU
 // reference in double: random queries, a ring of fp16 keys and values that wraps, blocks of 1-8 rows, causal or not,
 // short and full windows, the ring's first position (pos_dev[1]) above 0, positions given by value and on the device.
-// It checks the kernel MANTISSA_DFLASH2_ATTN=1 turns on; MANTISSA_DFLASH2_ATTN=0 checks the kernel of before.  Exits 77 (skipped) without a GPU.
+// MANTISSA_DFLASH2_ATTN=0 checks the kernel of before.  Exits 77 (skipped) without a GPU.
 #include "strata/kernels/dflash2.hpp"
 
 #include <cuda_fp16.h>
@@ -25,13 +25,6 @@ constexpr int HD = 128;
 }  // namespace
 
 int main() {
-    if (std::getenv("MANTISSA_DFLASH2_ATTN") == nullptr) {   // before the first call: the switch is read once
-#ifdef _WIN32
-        _putenv_s("MANTISSA_DFLASH2_ATTN", "1");
-#else
-        setenv("MANTISSA_DFLASH2_ATTN", "1", 0);
-#endif
-    }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no GPU: skipped\n"); return 77; }
     std::mt19937 rng(77);

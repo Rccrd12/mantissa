@@ -459,7 +459,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
     // the drafter's commit of the window's rows inside this graph (set_dflash2_commit), forked after the last tap
     int64_t tap_last = -1;
     for (int x : df_targets_) tap_last = std::max<int64_t>(tap_last, (int64_t) x + 1);
-    static const bool early_on = [] { const char* v = std::getenv("MANTISSA_DFLASH2_EARLY"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool early_on = [] { const char* v = std::getenv("MANTISSA_DFLASH2_EARLY"); return v == nullptr || std::atoi(v) != 0; }();
     const bool tap_fork = early_on && tapc_fn_ != nullptr && tap_cs_ != nullptr && df_taps_ != nullptr && G == 1 &&
                           lb_ == 0 && le_ == g.n_layers && tap_last >= 1 && tap_last < le_;
     bool tap_forked = false;

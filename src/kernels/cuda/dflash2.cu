@@ -441,10 +441,10 @@ int64_t window_attn_scratch_floats(int T, int nh, int64_t window) {
 }
 
 namespace {
-// MANTISSA_DFLASH2_ATTN=1: the drafter's attention a block per run of 64 keys for every row and head sharing it;
-// off (a block per row and query head, as before) until it is measured on a GPU
+// The drafter's attention a block per run of 64 keys for every row and head sharing it; MANTISSA_DFLASH2_ATTN=0: a
+// block per row and query head, as before (an A/B arm)
 bool gqa_attn_on() {
-    static const bool on = [] { const char* v = std::getenv("MANTISSA_DFLASH2_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool on = [] { const char* v = std::getenv("MANTISSA_DFLASH2_ATTN"); return v == nullptr || std::atoi(v) != 0; }();
     return on;
 }
 }  // namespace
