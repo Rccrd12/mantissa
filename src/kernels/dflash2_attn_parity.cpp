@@ -25,7 +25,13 @@ constexpr int HD = 128;
 }  // namespace
 
 int main() {
-    setenv("MANTISSA_DFLASH2_ATTN", "1", 0);  // before the first call: the switch is read once
+    if (std::getenv("MANTISSA_DFLASH2_ATTN") == nullptr) {   // before the first call: the switch is read once
+#ifdef _WIN32
+        _putenv_s("MANTISSA_DFLASH2_ATTN", "1");
+#else
+        setenv("MANTISSA_DFLASH2_ATTN", "1", 0);
+#endif
+    }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no GPU: skipped\n"); return 77; }
     std::mt19937 rng(77);
