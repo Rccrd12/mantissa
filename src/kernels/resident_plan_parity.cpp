@@ -50,7 +50,7 @@ void host_plan(const std::vector<int32_t>& ids, int k, const std::vector<int32_t
     }
     start[groups] = entries;
     start2[0] = entries;
-    pl[0] = groups; pl[1] = entries; pl[2] = 0; pl[3] = 0;   // (counts[3]: the PCIe groups to copy, none)
+    pl[0] = groups; pl[1] = entries; pl[2] = 0;
 }
 
 }  // namespace

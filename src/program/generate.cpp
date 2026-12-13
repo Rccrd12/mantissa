@@ -801,39 +801,6 @@ void drive_prefetch(void* user, int64_t layer, const int32_t* ids, int64_t n) {
     if (t->d.src != nullptr) t->d.src->prefetch(layer, ids, n);
 }
 
-/// The verifier's guess of the next layer's experts, for the PCIe share's copies ahead (Verifier::set_pcie_ahead):
-/// the pool of this layer lists which of them to copy (layer -1: no guess this layer).
-void drive_ahead(void* user, int64_t layer, const int32_t* ids, int64_t n) {
-    Drive* t = (Drive*) user;
-    t->d.ahead_layer = layer;
-    t->d.ahead_ids = ids;
-    t->d.ahead_n = n;
-}
-
-/// MANTISSA_PCIE_AHEAD: 0 off (the default), 1 the PCIe share's guessed misses copied a layer ahead and the rest of
-/// the share as before, 2 only the guessed ones.  MANTISSA_PCIE_AHEAD_FRAC=x: copy x of a layer's guessed misses
-/// (default: the PCIe share's fraction).  Turns itself on in `Verifier::set_pcie_ahead` only where it can run.
-int pcie_ahead_mode() {
-    const char* v = std::getenv("MANTISSA_PCIE_AHEAD");
-    return v == nullptr ? 0 : std::max(0, std::min(2, std::atoi(v)));
-}
-int pcie_ahead_num() {
-    const char* v = std::getenv("MANTISSA_PCIE_AHEAD_FRAC");
-    return v == nullptr ? 0 : std::max(1, std::min(256, (int) (std::atof(v) * 256.0 + 0.5)));
-}
-void pcie_ahead_setup(strata::core::Verifier& ver, strata::core::ExpertDispatch& d, const char* who) {
-    const int mode = pcie_ahead_mode();
-    if (mode == 0) return;
-    std::string err;
-    if (ver.set_pcie_ahead(&drive_ahead, err)) {
-        d.ahead_mode = mode;
-        d.ahead_num = pcie_ahead_num();
-    } else {
-        std::fprintf(stderr, "mantissa %s: MANTISSA_PCIE_AHEAD is off: %s\n", who,
-                     err.empty() ? "it needs the copy kernel on its side stream, one GPU stage and no token split" : err.c_str());
-    }
-}
-
 /// The DFlash 2 drafter's commit of a window's rows, recorded in the window's graph (Verifier::set_dflash2_commit).
 bool df_tap_commit(void* ctx, int n, const int32_t* pos_dev, cudaStream_t s, std::string& err) {
     return ((strata::core::Dflash2Drafter*) ctx)->record_commit(n, pos_dev, s, err);
@@ -4574,7 +4541,6 @@ int main(int argc, char** argv) {
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
-        if (n_stages == 1) pcie_ahead_setup(ver, drive.d, "serve");
         std::vector<int64_t> cur;
         // ---- the conversation cache (see ConvCheckpoint).  `live` is what the session holds right now: the tokens
         // it has consumed, so a request that starts with exactly them continues without any copy.  `checks` are the
@@ -6001,7 +5967,6 @@ int main(int argc, char** argv) {
                                from_gguf ? gguf_src.prefetch_used() : 0};
             };
             const DecSnap ds0 = dec_snap();
-            const int64_t ahead_copied0 = drive.d.ahead_copied, ahead_used0 = drive.d.ahead_used;
             double dt_run = 0, dt_commit = 0, dt_draft = 0, dt_join = 0, dt_adapt = 0;
             // (MANTISSA_DECODE_TIMING: the commit/emit part, by step - the drafter's context, its next block, the
             // verifier's commit, the tokens out)
@@ -6376,11 +6341,6 @@ int main(int argc, char** argv) {
                              (double) (d1.installed - ds0.installed) / w, (double) (d1.sync_reads - ds0.sync_reads) / w,
                              dt_commit / w, dt_dfc / w, dt_dfd / w, dt_vc / w,
                              (dt_commit - dt_dfc - dt_dfd - dt_vc) / w);
-                if (drive.d.ahead_copied > ahead_copied0)
-                    std::fprintf(stderr, "mantissa decode timing: PCIe share copied a layer ahead: %.2f experts per window, "
-                                         "%.0f%% of them routed\n", (double) (drive.d.ahead_copied - ahead_copied0) / w,
-                                 100.0 * (double) (drive.d.ahead_used - ahead_used0) /
-                                     (double) (drive.d.ahead_copied - ahead_copied0));
                 if (d1.guessed > ds0.guessed)
                     std::fprintf(stderr, "mantissa decode timing: read ahead %.2f experts per window, %.0f%% of them routed\n",
                                  (double) (d1.guessed - ds0.guessed) / w,
@@ -7020,7 +6980,6 @@ int main(int argc, char** argv) {
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         drive.d.plan = ver.plan_sink();
-        pcie_ahead_setup(ver, drive.d, "generate");
         const bool pcie_on0 = o.pcie_auto &&
                               pcie_start_on(from_gguf, from_gguf ? gguf_src.resident_blobs() : 0, g.n_layers * g.n_expert);
         if (pcie_on0) {

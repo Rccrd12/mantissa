@@ -157,7 +157,6 @@ Verifier::~Verifier() {
         if (e) cudaGraphExecDestroy(e);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     if (commit_ev_) cudaEventDestroy(commit_ev_);
-    if (commit_cs_) { cudaStreamSynchronize(commit_cs_); cudaStreamDestroy(commit_cs_); }
     if (tap_cs_) { cudaStreamSynchronize(tap_cs_); cudaStreamDestroy(tap_cs_); }
     if (ev_tap_fork_) cudaEventDestroy(ev_tap_fork_);
     if (ev_tap_join_) cudaEventDestroy(ev_tap_join_);
@@ -169,10 +168,8 @@ Verifier::~Verifier() {
     }
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
-    if (ahead_dev_) cudaFree(ahead_dev_);
-    if (ahead_stage_) cudaFree(ahead_stage_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_pleflag_, h_pred_, h_ahead_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_pleflag_, h_pred_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -455,12 +452,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
     const bool ple_on = ss.ple.ready() && ple_stage();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     const int G = (split_ && T >= 2) ? 2 : 1;
-    // the PCIe share read a layer ahead (set_pcie_ahead): the copy kernel's side stream, one group
-    const bool ahead_rec = ahead_ != nullptr && !ar && !no_pcie_ && sink_.pcie_mode == 2 && side_ != nullptr && G == 1;
-    if (!ar) {
-        pred_layer_.assign((size_t) g.n_layers, 0);   // (this capture's guesses: set again below)
-        ahead_graph_[T] = ahead_rec;
-    }
     static const bool dec_batch = [] { const char* v = std::getenv("MANTISSA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     auto stamp = [&](int64_t l, int i, int grp) { if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs); };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
@@ -777,30 +768,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
                 native_router_topk_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, NE, K, cs);
+                // read-ahead: the same rows through the next layer's router, its likely experts to the host with the
+                // doorbell (a guess only: what the next layer routes is its own router's, on its own rows)
+                const WeightRef* w_next = !ar && prefetch_ != nullptr && expert_prefetch_enabled() && l + 1 < le_
+                                              ? LayerView(wt, l + 1).get("ffn_gate_inp.weight") : nullptr;
+                if (w_next != nullptr) {
+                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_next->data, pred_logits_ + tb * NE, NE,
+                                              N, NE, n, cs);
+                    native_router_topk_multi(pred_logits_ + tb * NE, pred_ids_ + tb * K, pred_w_ + tb * K, n, NE, K, cs);
+                    copy_i32_to_mapped(pred_ids_ + tb * K, m_pred_ + tb * K, (int) (n * K), cs);
+                    if ((int64_t) pred_layer_.size() < g.n_layers) pred_layer_.assign((size_t) g.n_layers, 0);
+                    pred_layer_[(size_t) l] = 1;
+                }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else
         for (int t = tb; t < te; ++t) {
             MoEBuffers mb = ss.moe;
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
-        }
-        // read-ahead: the same rows through the next layer's router, its likely experts to the host with the doorbell
-        // (a guess only: what the next layer routes is its own router's, on its own rows) - for the SSD's reads
-        // (set_prefetch) or the PCIe share's copies (set_pcie_ahead)
-        {
-            const bool guess = !ar && l + 1 < le_ && ((prefetch_ != nullptr && expert_prefetch_enabled()) || ahead_rec);
-            const WeightRef* w_next = guess && native_router_enabled() && native_router_supported(NE, K)
-                                          ? LayerView(wt, l + 1).get("ffn_gate_inp.weight") : nullptr;
-            if (w_next != nullptr) {
-                try {
-                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_next->data, pred_logits_ + tb * NE, NE,
-                                              N, NE, n, cs);
-                    native_router_topk_multi(pred_logits_ + tb * NE, pred_ids_ + tb * K, pred_w_ + tb * K, n, NE, K, cs);
-                } catch (const std::exception& e) { err = "verify router guess: " + std::string(e.what()); return false; }
-                copy_i32_to_mapped(pred_ids_ + tb * K, m_pred_ + tb * K, (int) (n * K), cs);
-                if ((int64_t) pred_layer_.size() < g.n_layers) pred_layer_.assign((size_t) g.n_layers, 0);
-                pred_layer_[(size_t) l] = 1;
-            }
         }
         if (ar) {   // every expert in VRAM: the plan on the device, no doorbell (the host is not asked)
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
@@ -904,11 +889,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, st);
                 else wait_flag_ge(m_flagB_, ring, st);                 // the PCIe share is in staging (DMA) or mapped
                 if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
-                    // (counts[3]: the groups to copy now, the first ones; the ones after them were copied ahead)
                     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
                     uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
-                    fetch_blobs(p_ptr2, p_counts + 3, stage, (int64_t) lay.blob_bytes(l), (int) per, st, blocks);
-                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 3, stage, (int64_t) lay.blob_bytes(l), st);
+                    fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, st, blocks);
+                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), st);
                 }
             };
             if (side) {
@@ -916,16 +900,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, bool ar, std::string& err) 
                 cudaStreamWaitEvent(side_, ev_fork_[grp], 0);
                 stage_share(side_, side_blocks_);
                 cudaEventRecord(ev_join_[grp], side_);
-                // the next layer's guessed share (the pool listed it with this layer's plan): copied now, after this
-                // layer's own copies and outside this layer's join, so it lands while this layer finishes and the next
-                // one's attention runs; the next layer's join waits for it (the side stream runs in order)
-                if (ahead_rec && l + 1 < le_) {
-                    const int par = (int) ((l + 1) & 1);
-                    int32_t* list = ahead_dev_ + (size_t) par * kAheadWords;
-                    copy_i32_from_mapped(list, m_ahead_ + (size_t) par * kAheadWords, kAheadWords, side_);
-                    fetch_blobs((const unsigned long long*) (list + 2), list, ahead_stage_ + (size_t) par * kAheadBlobs * lay.max_blob,
-                                (int64_t) lay.blob_bytes(l + 1), kAheadBlobs, side_, side_blocks_);
-                }
             }
             if (!grouped(p_ptr, p_start, p_counts, hit_out)) {   // (the PCIe call below has the same types: it cannot fail then)
                 err = "verify layer " + std::to_string(l) + ": no device kernel for its expert types";
@@ -1096,41 +1070,6 @@ void Verifier::set_dflash2_commit(TapCommitFn fn, void* ctx) {
         }
     }
     tapc_fn_ = fn;
-}
-
-bool Verifier::set_pcie_ahead(PrefetchFn fn, std::string& err) {
-    // the copies ahead ride the copy kernel's side stream, one layer group a layer, the host planning every layer
-    if (fn == nullptr || side_ == nullptr || sink_.pcie_mode != 2 || split_ || device_plan_ || lb_ != 0 ||
-        le_ != g_->n_layers || next_ != nullptr)
-        return false;
-    const OnDevice on(device_);
-    const uint64_t blob = strata::kernels::cpu::expert_layout().max_blob;
-    const size_t words = (size_t) 2 * kAheadWords;
-    if (h_ahead_ == nullptr && !mapped(words * 4 + 64, (void**) &h_ahead_, (void**) &m_ahead_)) {
-        err = "verify: the copies ahead: mapped list allocation failed";
-        return false;
-    }
-    if ((ahead_dev_ == nullptr && cudaMalloc((void**) &ahead_dev_, words * 4) != cudaSuccess) ||
-        (ahead_stage_ == nullptr && cudaMalloc((void**) &ahead_stage_, (size_t) 2 * kAheadBlobs * blob) != cudaSuccess)) {
-        (void) cudaGetLastError();
-        err = "verify: the copies ahead: " + std::to_string((2 * kAheadBlobs * blob) >> 20) + " MiB of staging do not fit";
-        return false;
-    }
-    cudaMemset(ahead_dev_, 0, words * 4);
-    for (int i = 0; i < 2; ++i) {
-        sink_.ahead_list[i] = h_ahead_ + (size_t) i * kAheadWords;
-        sink_.ahead_staging[i] = (unsigned long long) (ahead_stage_ + (size_t) i * kAheadBlobs * blob);
-    }
-    sink_.ahead_cap = kAheadBlobs;
-    ahead_ = fn;
-    for (cudaGraphExec_t& e : exec_)   // (captured without the copies ahead: again at their next use)
-        if (e != nullptr) {
-            cudaGraphExecDestroy(e);
-            e = nullptr;
-        }
-    std::fprintf(stderr, "mantissa verify: the PCIe share is read a layer ahead (%.1f MiB of staging)\n",
-                 (double) (2 * kAheadBlobs * blob) / 1048576.0);
-    return true;
 }
 
 bool Verifier::capture(int T, bool ar, std::string& err) {
@@ -1397,11 +1336,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         progress_at("verify window: the CPU experts of layer", l);
         if (pool != nullptr && prefetch_ != nullptr && l < (int64_t) pred_layer_.size() && pred_layer_[(size_t) l])
             prefetch_(user, l + 1, h_pred_ + (size_t) tb * ss.k, (int64_t) n * ss.k);   // (reads start before this layer's)
-        if (ahead_graph_[T] && l + 1 < le_) {   // the copies ahead (this window's graph has them): none unless listed
-            sink_.ahead_list[(l + 1) & 1][0] = 0;
-            const bool guessed = l < (int64_t) pred_layer_.size() && pred_layer_[(size_t) l];
-            ahead_(user, guessed ? l + 1 : -1, guessed ? h_pred_ + (size_t) tb * ss.k : nullptr, guessed ? (int64_t) n * ss.k : 0);
-        }
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
@@ -1413,7 +1347,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;
-            sink_.counts[3] = 0;
             sink_.start[0] = 0;
             sink_.start2[0] = 0;
             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1616,29 +1549,18 @@ bool Verifier::commit(int n_keep, std::string& err, bool defer) {
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
+    if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
     // a layer split's stages each commit their own layers: only the last (single) stage defers
     defer = defer && next_ == nullptr && defer_enabled();
     if (defer && commit_ev_ == nullptr && cudaEventCreateWithFlags(&commit_ev_, cudaEventDisableTiming) != cudaSuccess) {
         commit_ev_ = nullptr;
         defer = false;
     }
-    // MANTISSA_COMMIT_SIDE=1: a deferred commit on a stream of its own, beside the drafter's block that the engine
-    // queued on the window's stream before it.  The window is over (run() waited for it) and the block reads none of
-    // what the commit writes (the GDN states, the indexer's keys, the n-gram history), so the two overlap; the next
-    // window waits for the commit (finish_commit), and so does the MTP drafter (commit_event).
-    static const bool side_commit = [] { const char* v = std::getenv("MANTISSA_COMMIT_SIDE"); return v != nullptr && std::atoi(v) != 0; }();
-    if (defer && side_commit && commit_cs_ == nullptr &&
-        cudaStreamCreateWithFlags(&commit_cs_, cudaStreamNonBlocking) != cudaSuccess) {
-        (void) cudaGetLastError();
-        commit_cs_ = nullptr;
-    }
-    cudaStream_t cst = defer && side_commit && commit_cs_ != nullptr ? commit_cs_ : cs_;
-    const cudaError_t le = cudaGraphLaunch(commit_exec_, cst);
-    if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
-    if (defer && cudaEventRecord(commit_ev_, cst) == cudaSuccess) {
+    if (defer && cudaEventRecord(commit_ev_, cs_) == cudaSuccess) {
         commit_pending_ = true;
     } else {
-        const cudaError_t se = cudaStreamSynchronize(cst);
+        const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
     }
     next_pos_ = last_pos0_ + n_keep;

@@ -156,14 +156,6 @@ struct GpuPlanSink {
     /// kernel reads the mapped arena directly; 2 = a copy kernel stages it inside the graph.  For 1 and 2 `ptr2`
     /// holds the arena's device alias.
     int pcie_mode = 0;
-    /// The PCIe share read ahead (Verifier::set_pcie_ahead, copy kernel only).  counts[3] is how many of the PCIe groups
-    /// the copy kernel stages now (the first ones, from the arena's alias); the ones after them were copied while the
-    /// layer before ran, and `ptr2` already points at them in `ahead_staging[layer & 1]`.  The pool writes the next
-    /// layer's list in `ahead_list[(layer + 1) & 1]` before it publishes: [count, 0, device alias x count] (int32 words,
-    /// the aliases as u64), staged at ahead_staging[(layer + 1) & 1] + q * blob_bytes(layer + 1).  ahead_cap 0: off.
-    unsigned long long ahead_staging[2] = {};
-    int32_t* ahead_list[2] = {};
-    int64_t ahead_cap = 0;
 };
 
 /// The adapter's own state.  One per session, reused every layer so the token path allocates nothing (P2.T10).
@@ -286,21 +278,6 @@ struct ExpertDispatch {
     GpuPlanSink* plan = nullptr;
     int pcie_num = 0;
     int64_t pcie_experts = 0;      ///< distinct experts the GPU read over PCIe in verify windows
-    /// The PCIe share read ahead (GpuPlanSink::ahead_*): the verifier's guess of layer `ahead_layer`'s experts (the next
-    /// layer's router on this layer's rows, `ahead_n` ids), set before each layer's call.  `ahead_mode` 1: the guessed
-    /// experts that are routed count first towards the layer's share, the rest of the share is copied as before; 2:
-    /// only the guessed ones cross.  `ahead_num`/256 of a layer's guessed misses are copied (0: pcie_num's share).
-    const int32_t* ahead_ids = nullptr;
-    int64_t ahead_n = 0;
-    int64_t ahead_layer = -1;
-    int ahead_mode = 0;
-    int ahead_num = 0;
-    int64_t ahead_last = -1;       ///< the layer of the last call (a lower one starts a new window)
-    int64_t ahead_for[2] = {-1, -1};   ///< which layer each staging half holds copies for (-1: none)
-    int ahead_cnt[2] = {};
-    int32_t ahead_ids_of[2][64] = {};
-    int64_t ahead_copied = 0;      ///< experts copied ahead
-    int64_t ahead_used = 0;        ///< of them, routed and computed from the copy
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
     double ms_begin = 0, ms_publish = 0, ms_blob = 0;   ///< inside plan: begin_layer, publish+fetch; inside jobs: blob()
     /// Plan v0.3 P6: decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off),

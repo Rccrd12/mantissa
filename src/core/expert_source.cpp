@@ -946,31 +946,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         }
         const bool pcie_ok = d.pcie_num > 0 && d.src->device_aliases(d.layers);
-        GpuPlanSink& P = *d.plan;
-        // the PCIe share read ahead (Verifier::set_pcie_ahead): the misses the layer before had copied from its guess
-        // are in staging already; they run on the GPU whatever the share, and count first towards it
-        const bool ahead = d.ahead_mode > 0 && P.ahead_cap > 0 && P.pcie_mode == 2;
-        const int64_t L = d.layers;
-        if (L <= d.ahead_last) d.ahead_for[0] = d.ahead_for[1] = -1;   // a new window: nothing is copied for it yet
-        d.ahead_last = L;
-        int8_t ahead_q[128];   // per distinct expert: its copy's slot, or -1
-        int nahead = 0;
-        {
-            const int par = (int) (L & 1);
-            for (int q = 0; q < nd; ++q) {
-                ahead_q[q] = -1;
-                if (!ahead || d.ahead_for[par] != L) continue;
-                const int32_t e = ids[distinct[q]];
-                if (e < 0 || e >= d.n_expert || d.host_res[(size_t) L * (size_t) d.n_expert + (size_t) e] >= 0) continue;
-                for (int c = 0; c < d.ahead_cnt[par]; ++c)
-                    if (d.ahead_ids_of[par][c] == e) { ahead_q[q] = (int8_t) c; ++nahead; break; }
-            }
-            if (ahead) d.ahead_for[par] = -1;   // (used: the staging half takes the layer after next's copies)
-        }
         // as Basalt's batch windows: only a layer with pcie_min_miss() or more misses sends a share over PCIe (a
         // layer with fewer leaves the CPU little to save, and the card waits for the copies all the same)
-        int m = pcie_ok && nmiss >= pcie_min_miss() ? (nmiss * d.pcie_num) >> 8 : 0;
-        if (ahead) m = d.ahead_mode == 2 ? 0 : std::max(0, m - nahead);   // the copies made now, after those ahead
+        const int m = pcie_ok && nmiss >= pcie_min_miss() ? (nmiss * d.pcie_num) >> 8 : 0;
         // which misses cross: by default the m with the most rows in the window (after Basalt's bus_by_rows, MIT): their
         // weights cross once and the card computes all their rows, where the pool's time a missed expert hardly depends
         // on its rows.  MANTISSA_PCIE_BY_ROWS=0: the last m in routing order, as before.
@@ -982,7 +960,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int64_t i0 = distinct[q];
                 const int32_t e = ids[i0];
                 if (e < 0 || e >= d.n_expert || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
-                if (ahead_q[q] >= 0) continue;   // (copied ahead)
                 // (only one the RAM holds now: blob() would wait for one still being read from the file, and the
                 // GPU's plan with it)
                 if (!d.src->stable(d.layers, e) || !d.src->pinned(d.layers, e) || d.src->blob(d.layers, e) == nullptr) continue;
@@ -996,12 +973,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             std::stable_sort(order, order + nc, [&](int a, int b) { return rows[a] > rows[b]; });
             for (int j = 0; j < nc && j < m; ++j) by_rows[cand[order[j]]] = 1;
         }
-        int miss_rank = 0, groups = 0, entries = 0, fetches = 0, naheadq = 0;
-        const int nmiss_now = nmiss - nahead;   // (the routing-order rule's misses: the ones not copied ahead)
+        int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
+        GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
-        int64_t ahead_i0[128];
-        int ahead_slot[128];
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
             const int32_t e = ids[i0];
@@ -1013,12 +988,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
-                } else if (ahead_q[q] >= 0) {
-                    kd = 1;                                   // its copy ahead, in the staging half of this layer
-                    ahead_i0[naheadq] = i0;
-                    ahead_slot[naheadq++] = ahead_q[q];
                 } else {
-                    if ((rows_first ? by_rows[q] != 0 : miss_rank >= nmiss_now - m) && fetches < P.staging_cap && fetches < 64 &&
+                    if ((rows_first ? by_rows[q] != 0 : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64 &&
                         d.src->stable(d.layers, e) && d.src->pinned(d.layers, e)) {   // (not one still being read)
                         const uint8_t* src = d.src->blob(d.layers, e);
                         if (src != nullptr) {
@@ -1059,68 +1030,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 }
             ++d.pcie_experts;
         }
-        for (int q = 0; q < naheadq; ++q) {       // then the ones copied ahead: their staging slots, nothing to copy
-            const int64_t i0 = ahead_i0[q];
-            P.ptr2[fetches + q] = P.ahead_staging[L & 1] + (unsigned long long) ahead_slot[q] * (unsigned long long) bb;
-            P.start2[fetches + q] = entries;
-            for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) {
-                    P.dst[entries] = (int32_t) i;
-                    P.tok[entries] = (int32_t) (i / k);
-                    ++entries;
-                }
-            ++d.pcie_experts;
-            ++d.ahead_used;
-        }
-        P.start2[fetches + naheadq] = entries;
+        P.start2[fetches] = entries;
         P.counts[0] = groups;
         P.counts[1] = entries;
-        P.counts[2] = fetches + naheadq;
-        P.counts[3] = fetches;                    // (the copy kernel stages these now)
-        // the next layer's guessed misses to copy ahead, listed before the plan is published (the side stream reads the
-        // list once the plan's flags are up): the share of them the layer would send, the ones with the most rows first
-        const bool guessed = d.ahead_layer == L + 1;
-        d.ahead_layer = -1;   // (the verifier hands a fresh guess before every layer of a window that copies ahead)
-        if (ahead && guessed && d.ahead_ids != nullptr && d.ahead_n > 0 && d.ahead_n <= 128 && d.pcie_num > 0 &&
-            d.src->device_aliases(L + 1)) {
-            const int par = (int) ((L + 1) & 1);
-            const int32_t* g = d.ahead_ids;
-            const int64_t gn = d.ahead_n;
-            int32_t cand[128];
-            int rows[128], nc = 0;
-            for (int64_t i = 0; i < gn; ++i) {
-                const int32_t e = g[i];
-                if (e < 0 || e >= d.n_expert) continue;
-                int c = 0;
-                while (c < nc && cand[c] != e) ++c;
-                if (c < nc) { ++rows[c]; continue; }
-                cand[nc] = e;
-                rows[nc++] = 1;
-            }
-            int keep[128], nk = 0;
-            for (int c = 0; c < nc; ++c) {
-                const int32_t e = cand[c];
-                if (d.host_res[(size_t) (L + 1) * (size_t) d.n_expert + (size_t) e] >= 0) continue;   // (in VRAM)
-                if (!d.src->stable(L + 1, e) || !d.src->pinned(L + 1, e) || d.src->device_alias(L + 1, e) == nullptr) continue;
-                keep[nk++] = c;
-            }
-            const int num = d.ahead_num > 0 ? d.ahead_num : d.pcie_num;
-            int na = nk >= pcie_min_miss() ? (nk * num + 255) >> 8 : 0;
-            na = std::min<int>(na, (int) std::min<int64_t>(P.ahead_cap, 64));
-            std::stable_sort(keep, keep + nk, [&](int a, int b) { return rows[a] > rows[b]; });
-            int32_t* list = P.ahead_list[par];
-            unsigned long long* lp = (unsigned long long*) (list + 2);
-            for (int j = 0; j < na; ++j) {
-                const int32_t e = cand[keep[j]];
-                lp[j] = (unsigned long long) d.src->device_alias(L + 1, e);
-                d.ahead_ids_of[par][j] = e;
-            }
-            list[1] = 0;
-            list[0] = na;
-            d.ahead_cnt[par] = na;
-            d.ahead_for[par] = na > 0 ? L + 1 : -1;
-            d.ahead_copied += na;
-        }
+        P.counts[2] = fetches;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         cp = std::chrono::steady_clock::now();
         pt("publish", fetches);
