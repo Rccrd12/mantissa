@@ -23,6 +23,7 @@ Every page in this folder, by what you want to do. Back to the [README](../READM
 
 - [PHONE.md](PHONE.md): use Mantissa from your phone, at home or over Tailscale, with a PIN or a password.
 - [SETTINGS.md](SETTINGS.md): the engine flags, environment variables and config entries that tune each model.
+- [HARNESSES.md](HARNESSES.md): coding agents on Mantissa (Claude Code, OpenCode, Codex CLI, Qwen Code and others), how to set each one up.
 - [RESPONSES.md](RESPONSES.md): the `/v1/responses` API, its options and limits.
 - [AGENT_BENCH.md](AGENT_BENCH.md): `tools/agent_bench.py`, a benchmark that loads a running server like coding agents do.
 

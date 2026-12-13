@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import random
+import re
 import string
 import sys
 import threading
@@ -172,6 +173,23 @@ class ThinkingBudget(unittest.TestCase):
             self.assertEqual(self.call("openai", 512)["_think_budget"], 383)
 
 
+
+def assert_overflow(case, api, b, ctx, mantissa_words):
+    """A context overflow's 400: OpenAI's code and Mantissa's words; on /v1/messages Anthropic's shape and words,
+    "prompt is too long: N tokens > M maximum", with N over M and M at most the context (Claude Code compacts on them)."""
+    case.assertEqual(b["error"]["code"], "context_length_exceeded")      # (#432)
+    if api != "anthropic":
+        case.assertIn(f"maximum context length is {ctx} tokens", b["error"]["message"])
+        for words in mantissa_words:
+            case.assertIn(words, b["error"]["message"])
+        return
+    case.assertEqual(b["type"], "error")
+    m = re.fullmatch(r"prompt is too long: (\d+) tokens > (\d+) maximum", b["error"]["message"])
+    case.assertIsNotNone(m, b)
+    case.assertGreater(int(m.group(1)), int(m.group(2)))
+    case.assertLessEqual(int(m.group(2)), ctx)
+
+
 class MaxTokens(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -267,9 +285,7 @@ class MaxTokens(unittest.TestCase):
             with self.subTest(api=api):
                 s, b, _, _ = self.call(api, text=text, max_tokens=100)
                 self.assertEqual(s, 400, b)
-                self.assertIn("no room to answer", b["error"]["message"])
-                self.assertEqual(b["error"]["code"], "context_length_exceeded")      # (#432)
-                self.assertIn(f"maximum context length is {CTX} tokens", b["error"]["message"])
+                assert_overflow(self, api, b, CTX, ["no room to answer"])
 
 
 class StrictMaxTokens(unittest.TestCase):
@@ -296,12 +312,9 @@ class StrictMaxTokens(unittest.TestCase):
             with self.subTest(api=api):
                 s, b, _, _ = self.call(api, max_tokens=CTX)
                 self.assertEqual(s, 400)
-                self.assertIn("exceeds the context", b["error"]["message"])
                 # #432: the shape OpenAI-compatible clients take for a context overflow (they compact and retry)
-                self.assertEqual(b["error"]["code"], "context_length_exceeded")
                 self.assertEqual(b["error"]["type"], "invalid_request_error")
-                self.assertIn(f"maximum context length is {CTX} tokens", b["error"]["message"])
-                self.assertIn(f"max tokens ({CTX})", b["error"]["message"])   # (the counts kept)
+                assert_overflow(self, api, b, CTX, ["exceeds the context", f"max tokens ({CTX})"])   # (the counts kept)
 
     def test_unset_budget_with_a_near_full_prompt(self):
         _, _, pt0, _ = self.call("openai", max_tokens=1)
@@ -319,9 +332,7 @@ class StrictMaxTokens(unittest.TestCase):
                 text = "y" * (CTX - CTX_SLACK - overhead - over)
                 s, b, _, _ = self.call(api, text=text)
                 self.assertEqual(s, 400, b)
-                self.assertIn("no room to answer", b["error"]["message"])
-                self.assertEqual(b["error"]["code"], "context_length_exceeded")      # (#432)
-                self.assertIn(f"maximum context length is {CTX} tokens", b["error"]["message"])
+                assert_overflow(self, api, b, CTX, ["no room to answer"])
 
     def test_debug_log_shows_the_resolved_budget(self):
         import contextlib
