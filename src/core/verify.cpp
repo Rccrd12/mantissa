@@ -424,9 +424,11 @@ static bool ple_overlap() {
     return on;
 }
 
-// MANTISSA_EXPERT_PREFETCH=0: no read-ahead of the next layer's experts (set_prefetch)
+// MANTISSA_EXPERT_PREFETCH=1: read the next layer's experts ahead (set_prefetch).  Off by default: on Qwen3.8-Flash-Next
+// with DFlash 2 on an 8 GB laptop only 19-41% of the guesses were routed, the extra SSD reads doubled the jobs' waits
+// for experts and decode fell ~35% (25.1 -> 16.3 tok/s, two interleaved pairs)
 static bool expert_prefetch_enabled() {
-    static const bool on = [] { const char* v = std::getenv("MANTISSA_EXPERT_PREFETCH"); return v == nullptr || std::atoi(v) != 0; }();
+    static const bool on = [] { const char* v = std::getenv("MANTISSA_EXPERT_PREFETCH"); return v != nullptr && std::atoi(v) != 0; }();
     return on;
 }
 
