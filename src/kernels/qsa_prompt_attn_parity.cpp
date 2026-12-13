@@ -42,7 +42,9 @@ uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uin
 const char* const kFmtName[4] = {"fp16", "int8", "q4_0", "nvfp4"};
 
 int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0, 3 nvfp4
-    const k::QsaShapes s = k::qsa_real_shapes();
+    k::QsaShapes s = k::qsa_real_shapes();
+    // QSA_PARITY_HEADS=16: the query heads of Qwen4 35B A3B (8 a KV head: the query-pair kernel)
+    if (const char* h = std::getenv("QSA_PARITY_HEADS")) s.n_head = std::atoi(h);
     const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
     const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
     std::mt19937 rng(1234 + fmt);

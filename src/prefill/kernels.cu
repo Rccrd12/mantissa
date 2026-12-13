@@ -484,6 +484,54 @@ __global__ void gdn_conv_tiled_kernel(const float* __restrict__ hist, const floa
         v0 = v1; v1 = v2; v2 = x;
     }
 }
+// gdn_conv_tiled_kernel with gdn_l2_kernel folded in: a block is one head's 128 channels, so a q/k block normalises
+// its tile's rows itself (the same warp sums added in the same order: the same bits) and the chunk's q/k part is not
+// read and written a second time. MANTISSA_GDN_CONV_L2=0: the two kernels.
+template <class G>
+__global__ void __launch_bounds__(128) gdn_conv_tiled_l2_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
+                                                                const float* __restrict__ w, float* __restrict__ h,
+                                                                int64_t T, float eps) {
+    PF_GEO
+    static_assert(S == 128, "gdn_conv_tiled_l2_kernel: a block is one head");
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t t0 = (int64_t) blockIdx.y * CONV_TILE;
+    if (t0 >= T) return;
+    const int n = (int) (t0 + CONV_TILE < T ? CONV_TILE : T - t0);
+    auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * C + c] : hist[c * 3 + (int) (t + 3)]; };
+    float v0 = input(t0 - 3), v1 = input(t0 - 2), v2 = input(t0 - 1);
+    const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+    float y[CONV_TILE];
+#pragma unroll
+    for (int k = 0; k < CONV_TILE; ++k) {
+        y[k] = 0.0f;
+        if (k < n) {
+            const float x = qkv[(t0 + k) * C + c];
+            const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
+            y[k] = s / (1.0f + __expf(-s));
+            v0 = v1; v1 = v2; v2 = x;
+        }
+    }
+    if (blockIdx.x >= 2 * HK) {   // v channels: no norm
+#pragma unroll
+        for (int k = 0; k < CONV_TILE; ++k)
+            if (k < n) h[(t0 + k) * C + c] = y[k];
+        return;
+    }
+    __shared__ float part[CONV_TILE][4];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int k = 0; k < CONV_TILE; ++k) {
+        const float sq = warp_sum(y[k] * y[k]);
+        if (lane == 0) part[k][warp] = sq;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < CONV_TILE; ++k)
+        if (k < n) {
+            const float ss = part[k][0] + part[k][1] + part[k][2] + part[k][3];
+            h[(t0 + k) * C + c] = y[k] * rsqrtf(ss + eps);
+        }
+}
 // the history after the chunk: its last three inputs (the older history where the chunk is shorter than 3)
 template <class G>
 __global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int64_t T) {
@@ -1211,13 +1259,21 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
     });
     check("gdn_gates");
 }
+namespace { int g_conv_l2_force = 0; }   // 0 auto, 1 fused, 2 conv + l2 (the parity test runs both)
+void gdn_conv_force_l2(int mode) { g_conv_l2_force = mode; }
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream) {
     static const bool serial = std::getenv("MANTISSA_GDN_CONV_SERIAL") != nullptr;   // the old walk (A/B)
     with_geo([&](auto G) {
         using Gt = decltype(G);
         constexpr int C = Gt::C, HK = Gt::HK;
+        static const bool fuse_l2 = [] { const char* v = std::getenv("MANTISSA_GDN_CONV_L2"); return v == nullptr || std::atoi(v) != 0; }();
         if (serial || T <= CONV_TILE) {
             gdn_conv_kernel<Gt><<<C / 128, 128, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, T);
+        } else if (g_conv_l2_force == 1 || (g_conv_l2_force == 0 && fuse_l2)) {
+            gdn_conv_tiled_l2_kernel<Gt><<<dim3(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)), 128, 0,
+                                           (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
+            gdn_conv_hist_kernel<Gt><<<C / 128, 128, 0, (cudaStream_t) stream>>>(history, qkv, T);
+            return;
         } else {
             gdn_conv_tiled_kernel<Gt><<<dim3(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)), 128, 0,
                                         (cudaStream_t) stream>>>(history, qkv, conv_w, h, T);

@@ -59,7 +59,7 @@ What the setup writes into the config's `"args"`, and why:
 | `--dflash2-tap output` (with `--dflash2 DIR`) | auto | what the drafter reads of each target layer: the layer's output, as Qwen3.8's drafter was trained, or `block-input`, the next layer's input, as Qwen4's was. `auto` picks by the drafter. Only the drafts change, the answer is the same |
 | `--dflash2-weights q4` (with `--dflash2 DIR`) | q8 | the drafter's projections rounded to Q4_0 instead of Q8_0: about half their VRAM, which goes to the expert cache on a small card. Only the drafts can change, the answer is the same |
 | `--draft-switch` (with `--dflash2 DIR`, `--spec 8`) | off: DFlash 2 drafts alone (Drafting Auto on the Models page turns it on) | both drafters loaded, and each round drafted by the one that has been committing more tokens a millisecond on the text being written: the MTP on prose, chat and code, DFlash 2 where most of its block of 8 holds (structured output: JSON, tables). The other drafter is tried for a few rounds now and then (less often after trials that change nothing), and DFlash 2 at once after 4 rounds where every MTP draft held; the drafter changes only when a trial shows a clear lead. Both follow every committed token, so a switch costs nothing to catch up. The MTP's windows are 3 rows unless `--mtp-max-t` says. The answer is the same. Both drafters take ~0.47 GB more VRAM than one (on 8 GB, 2190 experts in the GPU's cache instead of 2590) |
-| `--prefill auto` | `auto` | `auto`: prompts read in the largest chunk the expert cache can lend its buffers (8192 down to 256; 4096 on 8 GB), so a small card's first prompt does not run out of memory; on 8 GB an 8192-token prompt read 27-31% faster than in chunks of 2048, and from 16 GB prompts read 15-20% faster, the same decode. A number: chunks of that many tokens |
+| `--prefill auto` | `auto` | `auto`: prompts read in the largest chunk the expert cache can lend its buffers (16384 down to 256, in steps of 256; about 10,500 on 8 GB with Qwen4 35B IQ3_XXS, where 2,048 at 1M tokens of context became 3,328; a prompt longer than the chunk is read in equal parts and lends only their buffers), so a small card's first prompt does not run out of memory; on 8 GB an 8192-token prompt read 27-31% faster than in chunks of 2048, and from 16 GB prompts read 15-20% faster, the same decode. A number: chunks of that many tokens |
 | `--experts-from-gguf auto` | auto | the experts read straight from the GGUF into RAM (18 GiB, which a 32 GB PC holds whole) |
 | `MANTISSA_SPILL` (environment; the Models page's **Low memory**) | 0 | `1`: the experts in RAM give their pages back when the free RAM falls under `MANTISSA_SPILL_LOW_GB` (default max(4, 10% of the RAM)), also while the model is idle: the ones the GPU's cache holds first, then the least used, read from the model file if routed and read back in, the most used first, once the free RAM is 1.25 GiB over that floor (until it is 1 GiB over it). With it on, a single GPU under Windows registers 20% of the RAM with CUDA instead of 40% (`MANTISSA_PIN_LIMIT_GB` still decides), since registered experts can't be given back. For a PC used for other things while the model is loaded: with every expert locked, a loaded model left the 32 GB laptop 3.3 GB free and Windows paged the user's programs out, so the PC stuttered |
 | `--ple-io direct --ple-inflight 256` | on | the per-layer n-gram table (the second GGUF shard) read row by row, unbuffered, 256 rows in flight |
@@ -358,6 +358,38 @@ it replaced on the card by `pf_hc_gdn_parity`:
   pipelined kernel, `MANTISSA_GDN_PIPELINE=0` the columns kernel of before, `MANTISSA_GDN_NORM_WARP=0` the block norm.
 * The first chunk's PLE rows are read from the SSD while layer 0 runs, not before it: the same rows.
   `MANTISSA_PLE_BESIDE=0` reads them first, as before.
+
+**Reading a prompt: the dense projections on int8 tensor cores, and fewer bytes a token.** The GDN qkv, gate and
+output projections and the QSA q and output projections of a prompt chunk run on llama.cpp's MMQ kernels (MIT) from the
+GGUF's own blocks: the chunk's 16-bit rows quantized once to q8_1, a product per weight. The keys and values (BF16) and
+the shared expert keep cuBLAS, and the hyper-connection products too (on MMQ they were 78 ms slower at 21K). Like the
+decode window's tensor cores above, the logits move by a rounding, not further from llama.cpp: against it with an F16
+K / V cache, Mantissa with its NVFP4 cache, the mean KLD is 0.0309 against 0.0311 with the FP16 projections, the same
+top-1 (92.95 against 92.98 %), the prompt-read part 0.024-0.040 a text against 0.023-0.040 (`tools/kld_vs_llama.py
+--kv config`; with a q4_0 cache, 0.0285 against 0.0271). `MANTISSA_PF_DENSE_MMQ=0` keeps
+the FP16 projections, which give the bits of before. The chunk's buffers take about 255 KB a token instead of 450:
+where Strata's fused kernels read every streamed chunk's experts, MMQ's q8_1 rows and FP32 intermediate are sized only
+for a chunk under 2,048 tokens (`MANTISSA_PREFILL_FUSED_BUFS=0` sizes them for every chunk), the FP16 layer (IQ1_M)
+gathers one expert's rows at a time, and the hyper-connection read's intermediate sits in the region the halves share.
+`--prefill auto` then picks the largest chunk on a 256-token grid up to 16384 (`MANTISSA_PREFILL_GRID=0`: only 8192,
+6144, 4096 and their halves; `MANTISSA_PREFILL_AUTO_MAX=n` a lower cap). On the RTX 5070 Laptop (Qwen4 35B IQ3_XXS, 8 GB)
+a 21,075-token prompt reads at 2,810-2,860 tok/s instead of 2,410-2,430 and a 6,152-token one at 2,410-2,460 instead of
+2,110. Read in 2 chunks instead of 3 (`MANTISSA_PREFILL_LEND_PCT=93`) the 21K prompt was no faster: the expert products
+saved 61 ms and the hyper-connection write lost 80.
+
+**Reading a prompt: two queries a block in the attention.** With 8 query heads a KV head (Qwen4 35B-A3B) the NVFP4
+prompt attention filled 8 of its tensor-core products' 16 rows; it now takes two neighbouring queries a block over the
+union of their selected cells, which they mostly share, so all 16 rows are in use and a shared cell is read and decoded
+once. Every query still sees exactly its own cells; only the order of its sums changes. On the RTX 5070 Laptop the
+21,075-token prompt's attention went from 1,133 to 785 ms; against llama.cpp with an F16 K / V cache, with Mantissa's
+NVFP4 cache, the prompt-read KLD is the same or lower on every text (long: 0.0246 against 0.0247).
+`MANTISSA_PROMPT_ATTN_PAIR=0` keeps one query a block. `MANTISSA_PROMPT_ATTN_HILO=0`, off by default, drops the low half
+of q and p: one product instead of two, at FP16 rounding. `qsa_prompt_attn_parity` checks the pairs with
+`QSA_PARITY_HEADS=16`.
+
+**Reading a prompt: the GDN convolution normalises q and k itself.** The q/k L2 norm runs in the convolution's kernel,
+so the chunk's q and k are not read and written a second time: the same bits, 231 to 179 ms at 21K on the laptop.
+`MANTISSA_GDN_CONV_L2=0` keeps the two kernels; `pf_hc_gdn_parity` checks both.
 
 `MANTISSA_PREFILL_TIMING=1` prints the GPU time of each phase per prompt, with Strata's names (`STRATA_PREFILL_TIMING`),
 the hyper-connection read in its parts and its write on a line of their own.
