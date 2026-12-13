@@ -5,8 +5,8 @@ laptop, quant and engine, the settings interleaved.
 
 | Setting | What the engine runs (as `serve/models.py` writes it) | Bench arm |
 |---|---|---|
-| **Auto** (the default when both drafters are on the PC) | DFlash 2 and the MTP drafter, each round drafted by the one paying on the text (`--draft-switch`, `--spec 8`, the MTP's rounds at 3 with min-p 0.3) | `auto` |
-| **DFlash 2** | the block drafter alone, windows up to 8 (`--dflash2`, `--spec 8`) | `df` |
+| **Auto** | DFlash 2 and the MTP drafter, each round drafted by the one paying on the text (`--draft-switch`, `--spec 8`, the MTP's rounds at 3 with min-p 0.3) | `auto` |
+| **DFlash 2** (the default when both drafters are on the PC, since 2026-12-11) | the block drafter alone, windows up to 8 (`--dflash2`, `--spec 8`) | `df` |
 | **MTP** | the MTP drafter from Qwen's updated layer, 2 drafts a round when likely (`--spec 3 --spec-min-p 0.3`) | `mtp3p` |
 | **Off** | the MTP drafter loaded, its windows capped at 1 token (`--mtp-max-t 1`) | `off` |
 
@@ -42,6 +42,25 @@ model, and `bstruct` writes up to 8,192 tokens. `drafting-warm\results.json` hol
 any cold start, and each start's server log is beside them.
 
 ## The results
+
+2026-12-12, Mantissa 2.0.2 dev (`86d3670`, main after #135), the same config, laptop and protocol. 16 starts, every one
+warm, none failed. Medians of 3 in tok/s, the three runs in their order:
+
+| Prompt | Auto | MTP | DFlash 2 | Off |
+|---|---:|---:|---:|---:|
+| `code` | 93.2 (92.3/93.2/97.1) | 95.9 (104.8/87.8/95.9) | **100.2** (107.2/88.3/100.2) | 59.0 (61.7/59.0/58.7) |
+| `chat` | **75.9** (75.9/72.9/76.3) | 74.8 (72.4/74.8/77.2) | 70.5 (70.5/71.8/69.8) | 60.8 (60.2/61.3/60.8) |
+| `math` | 117.8 (121.8/103.7/117.8) | 101.6 (101.6/105.8/101.0) | **128.3** (133.4/126.1/128.3) | 63.3 (63.3/64.6/59.7) |
+| `bconv` | 83.2 (83.2/82.4/86.8) | 88.0 (88.0/89.0/87.5) | **88.2** (88.2/85.3/88.6) | 62.2 (61.6/62.2/62.2) |
+| `bprose` | 80.2 (82.7/80.2/79.4) | **83.6** (83.6/84.9/76.4) | 76.6 (77.9/74.8/76.6) | 64.0 (63.6/64.6/64.0) |
+| `bstruct` | 174.5 (175.3/168.2/174.5) | 115.2 (115.2/119.8/113.4) | **178.4** (179.5/174.7/178.4) | 96.8 (97.0/96.8/96.4) |
+| **Mean** | 104.1 | 93.2 | **107.0** | 67.7 |
+| **Worst prompt against its best** | 8.2% (`math`) | 35% (`bstruct`) | 8.4% (`bprose`) | 51% (`math`) |
+
+Every setting is level with 2026-12-10 or a little faster; DFlash 2 still has the best mean. Auto on `code` went from
+85.7 to 93.2. DFlash 2's `code` runs spread from 88 to 107 this time.
+
+### 2026-12-10
 
 2026-12-10, Mantissa 2.0.2 dev (`21de05a`: 2.0.1 with the prompt work of #130), the setup's config with its NVFP4 KV
 cache, the RTX 5070 Laptop 8 GB with 32 GB of RAM, no other GPU process. 16 starts, every one warm, none failed.

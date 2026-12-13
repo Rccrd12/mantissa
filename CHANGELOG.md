@@ -9,6 +9,21 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.2 (not released yet)
 
+**Prompts read faster on Qwen4.** The prompt path's dense projections run on int8 tensor cores, its buffers take
+about 255 KB a token instead of 450, so `--prefill auto` reads in bigger chunks (up to 16384, on a 256-token grid), its
+attention reads two neighbouring queries at once, and its GDN convolution normalises q and k itself. On an RTX 5070
+Laptop 8 GB, a 21K-token prompt reads at about 3,000 tok/s instead of 2,420 (+24%) and a 6K one at about 2,640 instead
+of 2,110 (+25%); at 1M tokens of context the chunk goes from 2,048 to 3,328 tokens. Answers can differ by a rounding,
+with the same quality: against llama.cpp the mean KLD is 0.0309 against 0.0311 before, the same top-1; `MANTISSA_PF_DENSE_MMQ=0` keeps the projections of
+before, `MANTISSA_PROMPT_ATTN_PAIR=0` one query at a time. [SETTINGS.md](docs/SETTINGS.md#for-developers-the-qwen4-engines-internals).
+
+**The setup window shows where it looks for the model, and you can stop it.** Mantissa for Windows' setup no longer
+searches every drive by itself: it looks in the usual places (Mantissa's models folder, Hugging Face's cache, LM
+Studio's folders, Downloads, Desktop and Documents), each listed on the page as it goes with what it found, and Stop
+the search ends it. When the model isn't there, the page offers to search the whole PC (every drive, listed and
+stoppable the same way), to choose the folder or the file, or to download it. The terminal setup searches as before.
+[SETUP.md](docs/SETUP.md#what-the-first-run-does).
+
 **Another model, from the app.** On the Models page, Add a model › From Hugging Face or a file takes a repository
 (`ORG/NAME`, `ORG/NAME:QUANT`, a huggingface.co or hf.co link) or a `.gguf` on this PC, reads its header alone and says
 before any download whether Mantissa runs it, on which engine, and what is missing when it doesn't; Download and set
@@ -18,6 +33,8 @@ Qwen4, Gemma 4 and Inkling files go through their own setup; other mixture-of-ex
 template written from the GGUF (new pre-tokenizers: Qwen2, GLM-4/5, DeepSeek-V3, Flint), text only and without a drafter, not
 measured by Mantissa. A dense model is refused. `ollama pull hf.co/ORG/NAME:QUANT` against Mantissa does the same.
 [MODELS.md](docs/MODELS.md#another-model).
+
+**A new version says what changed, in the page's top right corner.** The note that a release is out is now a card there, beside the header's menu: the release's main changes, a link to all of them, Later and Update now. Later folds it into an Update button in the same place, and while Mantissa updates the card shows the download and the restart. The list is the release notes' opening sentence, or their `## Highlights` list when they have one (`serve/update.py`, `highlights`).
 
 **Qwen4-35B-A3B on cards from 16 GB: prompts read 15-20% faster.** The setup now gives every card `--prefill auto`,
 the largest prompt chunk the expert cache can lend, as it already did up to 12 GB; from 16 GB it wrote chunks of 2048.

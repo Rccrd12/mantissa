@@ -40,6 +40,27 @@ class Pieces(unittest.TestCase):
         self.assertEqual(U.summary(notes), "Qwen4 is out: the closest to FP8.")
         self.assertEqual(U.summary("## What's new\n- only a list"), "- only a list")
 
+    def test_highlights_from_the_opening_sentence(self):
+        notes = ("**Mantissa 2.0.1: anyone's GGUFs, prompts read up to 29% faster, much faster on PCs with 16 GB of RAM, "
+                 "a cleaner look and a long list of fixes.** Everything is in the [CHANGELOG](https://x/CHANGELOG.md).\n\n"
+                 "## Faster\n**Prompts read up to 29% faster.** 1,296 tok/s.")
+        self.assertEqual(U.highlights(notes), ["Anyone's GGUFs", "Prompts read up to 29% faster",
+                                               "Much faster on PCs with 16 GB of RAM", "A cleaner look",
+                                               "A long list of fixes"])
+
+    def test_highlights_section_wins(self):
+        notes = ("**Mantissa 2.1.0: a, b and c.**\n\n## Highlights\n- **Faster prompts.**\n- A [new](https://x) drafter\n\n"
+                 "## Fixes\n- not this")
+        self.assertEqual(U.highlights(notes), ["Faster prompts", "A new drafter"])
+
+    def test_no_highlights_without_a_list(self):
+        # 2.0.0's opening sentence: a colon and a comma, but not a list of changes
+        notes = ("**First public build of Mantissa 2.0.0: feedback of any kind is welcome, in an "
+                 "[issue](https://github.com/Rccrd12/mantissa/issues) or wherever you found the link.**")
+        self.assertEqual(U.highlights(notes), [])
+        self.assertEqual(U.highlights("Qwen4 is out, faster, smaller and better."), [])
+        self.assertEqual(U.highlights(""), [])
+
     def test_newer(self):
         u = U.Updater("1.0.17")
         u.latest = {"version": "1.0.18", "tag": "v1.0.18"}

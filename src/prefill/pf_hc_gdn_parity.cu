@@ -71,6 +71,43 @@ float ms_of(cudaEvent_t a, cudaEvent_t b) {
     return t;
 }
 
+// ---- GDN conv: the fused conv + q/k L2 norm against the two kernels (the same bits)
+int check_conv(cudaStream_t cs, std::mt19937& rng, bool bench) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    int fails = 0;
+    for (int64_t T : {65, 511, 2048, 7024}) {
+        std::vector<float> qkv((size_t) (T * C)), hist((size_t) C * 3), w((size_t) C * 4);
+        for (auto& v : qkv) v = nd(rng);
+        for (auto& v : hist) v = nd(rng);
+        for (auto& v : w) v = 0.5f * nd(rng);
+        float *dq = dev<float>(qkv.size()), *dw = dev<float>(w.size()), *h1 = dev<float>(qkv.size()), *h2 = dev<float>(qkv.size());
+        float *hs1 = dev<float>(hist.size()), *hs2 = dev<float>(hist.size());
+        up(dq, qkv); up(dw, w); up(hs1, hist); up(hs2, hist);
+        cudaEvent_t e0, e1, e2;
+        cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
+        const int reps = bench ? 20 : 1;
+        prefill::gdn_conv_force_l2(2);
+        cudaEventRecord(e0, cs);
+        for (int r = 0; r < reps; ++r) { up(hs2, hist); prefill::gdn_conv(hs2, dq, dw, h2, T, 1e-6f, cs); }
+        cudaEventRecord(e1, cs);
+        prefill::gdn_conv_force_l2(1);
+        for (int r = 0; r < reps; ++r) { up(hs1, hist); prefill::gdn_conv(hs1, dq, dw, h1, T, 1e-6f, cs); }
+        cudaEventRecord(e2, cs);
+        CK(cudaStreamSynchronize(cs));
+        prefill::gdn_conv_force_l2(0);
+        const auto a = down(h1, qkv.size()), b = down(h2, qkv.size());
+        const auto ha = down(hs1, hist.size()), hb = down(hs2, hist.size());
+        const int64_t d = differ(a, b), dh = differ(ha, hb);
+        std::printf("%s conv+l2 T=%-5lld fused vs two kernels: h %lld of %zu apart, history %lld apart",
+                    d || dh ? "FAIL" : "ok  ", (long long) T, (long long) d, a.size(), (long long) dh);
+        if (bench) std::printf("; %.3f -> %.3f ms (with the history upload)", ms_of(e0, e1) / reps, ms_of(e1, e2) / reps);
+        std::printf("\n");
+        fails += d != 0 || dh != 0;
+        cudaFree(dq); cudaFree(dw); cudaFree(h1); cudaFree(h2); cudaFree(hs1); cudaFree(hs2);
+    }
+    return fails;
+}
+
 // ---- GDN
 struct GdnIn {
     float *h, *gate, *beta, *z, *gamma, *state0;
@@ -284,7 +321,7 @@ int main(int argc, char** argv) {
     cudaStream_t cs;
     CK(cudaStreamCreate(&cs));
     std::mt19937 rng(1234);
-    const int fg = check_gdn(cs, rng, bench);
+    const int fg = check_conv(cs, rng, bench) + check_gdn(cs, rng, bench);
     const int fh = check_hc(cs, rng, bench);
     std::printf("pf_hc_gdn_parity: GDN %s (%d failures), hyper-connection read %s (%d failures)\n",
                 fg ? "DIFFERS" : "same bits", fg, fh ? "DIFFERS" : "same bits", fh);

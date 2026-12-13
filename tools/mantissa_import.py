@@ -231,6 +231,12 @@ AWAY_FS = frozenset({"9p", "drvfs", "nfs", "nfs4", "cifs", "smb3", "smbfs", "fus
                      "proc", "sysfs", "tmpfs", "devtmpfs", "overlay", "squashfs", "autofs", "cgroup", "cgroup2"})
 SCAN_DEPTH = 14
 SCAN_BUDGET = 300.0                                    # seconds
+# Mantissa's window looks by itself only in the usual places (`common_places`), each no deeper than QUICK_DEPTH and no
+# longer than QUICK_BUDGET, and searches every drive (`whole_pc_places`) only when the user asks, for at most
+# WHOLE_BUDGET; the user can stop either.
+QUICK_DEPTH = 6
+QUICK_BUDGET = 60.0                                    # seconds, a place
+WHOLE_BUDGET = 1800.0                                  # seconds, every drive
 
 
 def hubs(env=None, home: Path | None = None) -> list:
@@ -270,6 +276,24 @@ def elsewhere(name: str, repo: str, folder: str = "", env=None, home: Path | Non
     return places
 
 
+def common_places(env=None, home: Path | None = None) -> list:
+    """The usual places a model downloaded by hand or by another app is in, as Mantissa's window lists them:
+    [(their name, [the folders])] - the Hugging Face caches, LM Studio's models folders, then the user's Downloads,
+    Desktop and Documents (with OneDrive's, on Windows)."""
+    home = Path.home() if home is None else home
+    mine = lambda name: [home / name] + ([home / "OneDrive" / name] if os.name == "nt" else [])   # noqa: E731
+    return [("Hugging Face", hubs(env, home)), ("LM Studio", lm_studio_dirs(home)), ("Downloads", [home / "Downloads"]),
+            ("Desktop", mine("Desktop")), ("Documents", mine("Documents"))]
+
+
+def whole_pc_places() -> list:
+    """Every drive, as Mantissa's window lists them when the user asks for the search of the whole PC: Windows' drives
+    one by one ("C:"), elsewhere one place."""
+    if os.name == "nt":
+        return [(str(d).rstrip("\\"), [d]) for d in drives()]
+    return [("This computer", drives())]
+
+
 def drives() -> list:
     """Where the search of every drive starts: Windows' drives C: to Z:; elsewhere the home folder, then /."""
     if os.name == "nt":
@@ -292,10 +316,11 @@ def away_mounts(mounts: str = "/proc/mounts") -> set:
 
 
 def scan(roots: list, want, budget: float = SCAN_BUDGET, depth: int = SCAN_DEPTH, enough=None, progress=None,
-         skip=SKIP, away=None) -> list:
+         skip=SKIP, away=None, cancel=None) -> list:
     """Every file under roots that want(name, size) takes, as [(path, size)]: folders SKIP names are left out (any
     case, at any depth), so are links and junctions to folders (they lead to folders searched anyway, or in circles);
-    no deeper than `depth`, no longer than `budget` seconds.  enough(found): stop early.  progress(folders, path, done):
+    no deeper than `depth`, no longer than `budget` seconds.  enough(found), cancel(): stop early (cancel: the user
+    stopped the search).  progress(folders, path, done):
     about every second, and once more at the end - done, from 0 to 1, the share of the folders' tree read so far (each
     root an equal share, each folder's split among the folders in it: a folder read to its end counts whole) or of
     the budget's time gone, whichever is more; 1 when every folder was read."""
@@ -308,7 +333,7 @@ def scan(roots: list, want, budget: float = SCAN_BUDGET, depth: int = SCAN_DEPTH
     here = Path(roots[0]) if roots else Path(".")
     while stack:
         now = time.monotonic()
-        if now - started > budget or (enough and enough(found)):
+        if now - started > budget or (enough and enough(found)) or (cancel and cancel()):
             break
         here, level, share = stack.pop()
         key = os.path.normcase(os.path.abspath(here))
@@ -412,12 +437,14 @@ def link_or_copy(src: Path, dest: Path, size: int, may_copy: bool, progress=None
 
 
 def search(wanted: list, verify, roots=None, budget: float = SCAN_BUDGET, progress=None, env=None,
-           home: Path | None = None, exclude=(), away=None) -> tuple:
+           home: Path | None = None, exclude=(), away=None, depth: int = SCAN_DEPTH, cancel=None,
+           others: bool = True) -> tuple:
     """Look for the files `wanted` on this PC, Lumo's way (above): each a dict {"key", "names": [its file names],
     "size": its published size or None, "repo", "folder"}; verify(key, path) -> None when the file there is the one
     wanted, else why not.  Returns ({key: path found}, [(path, key, why)]: files of a wanted name that are not it -
-    another version, a download cut short).  roots: where the search of every drive starts (default `drives()`);
-    exclude: paths never taken (where the files go: a download of them cut short)."""
+    another version, a download cut short).  roots: where the search of every drive starts (default `drives()`),
+    `depth` folders deep at most; exclude: paths never taken (where the files go: a download of them cut short);
+    cancel(): the user stopped it; others: also where other apps keep the files first (2. below)."""
     found, other = {}, []
     tried = {(w["key"], os.path.normcase(os.path.abspath(x))) for w in wanted for x in exclude}   # (its own place)
 
@@ -433,7 +460,7 @@ def search(wanted: list, verify, roots=None, budget: float = SCAN_BUDGET, progre
         other.append((path, key, why))
         return False
 
-    for w in wanted:                                   # 2. where other apps keep it
+    for w in wanted if others else ():                 # 2. where other apps keep it
         for name in w["names"]:
             if w["key"] in found:
                 break
@@ -458,7 +485,8 @@ def search(wanted: list, verify, roots=None, budget: float = SCAN_BUDGET, progre
     def enough(_) -> bool:                             # (Lumo's: stop once every file has been seen)
         return all(w["key"] in picked for w in left)
 
-    hits = scan(drives() if roots is None else roots, want, budget, enough=enough, progress=progress, away=away)
+    hits = scan(drives() if roots is None else roots, want, budget, depth, enough=enough, progress=progress, away=away,
+                cancel=cancel)
     for w in left:                                     # 3. every drive: by name first, then by size
         named = [p for p, _ in hits if p.name.lower() in {n.lower() for n in w["names"]}]
         sized = [p for p, s in hits if w.get("size") and s == w["size"] and p not in named]

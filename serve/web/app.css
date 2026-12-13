@@ -721,4 +721,5 @@
   .dialog-scrim--top { padding-top: max(12px, env(safe-area-inset-top)); }
   /* under the floating bar (its top + 44px buttons + 11px), never over Chats, the model or New chat */
   .toasts { left: 50%; right: auto; transform: translateX(-50%); bottom: auto; top: calc(max(10px, env(safe-area-inset-top)) + 62px); }
+  .upd-wrap, .upd-wrap--chat { left: 10px; right: 10px; top: calc(max(10px, env(safe-area-inset-top)) + 62px); justify-content: center; }
 }

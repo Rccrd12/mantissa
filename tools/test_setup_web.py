@@ -389,6 +389,46 @@ class TestPage(unittest.TestCase):
             self.assertIsNone(r.error)
             self.assertEqual(r.result, (tmp, None))
 
+    def test_the_whole_pc_searched_when_offered_and_asked(self):
+        def body():
+            S.step(5, "the model")
+            one = S.UI.locate("The model is not in the usual places", ["Mantissa looked."], "Download it (29 GB)",
+                              "Search the whole PC")
+            two = S.UI.locate("The model is not on this PC", ["Mantissa searched every drive."], "Download it (29 GB)")
+            return one, two
+
+        r = Run(body)
+        q = r.state(lambda s: s["question"] is not None)["question"]
+        self.assertEqual(q["whole"], "Search the whole PC")
+        post = lambda q, v: call(r.url, "POST", "/api/answer", {"id": q["id"], "value": v}, r.token)[0]  # noqa: E731
+        self.assertEqual(post(q, {"whole": True}), 200)
+        q = r.state(lambda s: s["question"] is not None and s["question"]["id"] != q["id"])["question"]
+        self.assertEqual(q["whole"], "")
+        self.assertEqual(post(q, {"whole": True}), 409)                 # (not offered any more)
+        self.assertEqual(post(q, ""), 200)
+        r.end()
+        self.assertIsNone(r.error)
+        self.assertEqual(r.result, (True, None))
+
+    def test_the_search_on_the_page_and_its_stop(self):
+        def body():
+            S.step(5, "the model")
+            spec = {"whole": False, "t0": time.time(), "folders": 0, "where": "D", "frac": None, "stopping": False,
+                    "places": [{"label": "Downloads", "path": "D", "state": "run", "folders": 3}]}
+            S.UI.searching(spec)
+            if not S.UI.search_stop.wait(10):
+                return "never stopped"
+            S.UI.searching(None)
+            return "stopped"
+
+        r = Run(body)
+        s = r.state(lambda s: s["search"] is not None)
+        self.assertEqual(s["search"]["places"][0]["state"], "run")
+        self.assertFalse(call(r.url, "POST", "/api/stop-search", {}, "wrong")[0] == 200)
+        self.assertTrue(call(r.url, "POST", "/api/stop-search", {}, r.token)[1]["ok"])
+        r.end()
+        self.assertEqual(r.result, "stopped")
+
     def test_a_folder_without_room_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIn("free there", W.folder_info(tmp, 1e9)["error"])

@@ -14,7 +14,8 @@ export const S = {
   access: null,             // GET /api/access: Settings > Use on your phone
   thinkBudget: null,        // GET /api/thinking-budget: {budget, supported, saved}
   update: null,             // GET /api/update
-  updateWatch: null,        // {to, down}: an update in progress
+  updateWatch: null,        // {to, down, st}: an update in progress (st: the Windows app's download, GET /api/update's state)
+  updateShow: null,         // the update card in the top right corner: "card", "pill" (folded by Later) or null
   reload: null,             // {to}: a context reload in progress (the composer waits)
   shared: {on: false, now: null},   // GET /settings: these settings as every API client's defaults
 
@@ -63,8 +64,6 @@ export function toast(kind, title, text = "", ms = 3500, action = null) {
   return t.id;
 }
 export function dismissToast(id) { S.toasts = S.toasts.filter((t) => t.id !== id); emit(); }
-// a toast still shown, changed (a download's progress)
-export function changeToast(id, fields) { S.toasts = S.toasts.map((t) => (t.id === id ? {...t, ...fields} : t)); emit(); }
 export async function copyText(text, quiet = false) {
   await writeClipboard(text);
   if (!quiet) toast("success", "Copied to clipboard", "", 1800);

@@ -86,6 +86,49 @@ button{font:inherit;color:inherit}
            transition:width .4s var(--ease)}
 @keyframes turn{to{transform:rotate(360deg)}}
 
+/* the search for the model: the places, the one now, Stop */
+.look{padding:20px 22px 18px;box-shadow:0 0 0 1px var(--edge)}
+.look__head{display:flex;align-items:flex-start;gap:12px}
+.look__head .spin{margin-top:3px}
+.look__titles{flex:1;min-width:0}
+.look__title{font-weight:800;font-size:17px;line-height:1.35}
+.look__about{margin:2px 0 0;font-size:13.5px;color:var(--ink-muted)}
+.places{list-style:none;margin:16px 0 0;padding:6px;display:flex;flex-direction:column;gap:2px;background:var(--inset);
+        border-radius:12px}
+.place{display:grid;grid-template-columns:20px 150px minmax(0,1fr) auto;align-items:center;column-gap:12px;
+       padding:8px 10px;border-radius:8px;font-size:14px;color:var(--ink-soft)}
+.place__dot{width:18px;height:18px;border-radius:50%;display:grid;place-items:center;border:1.5px solid var(--edge)}
+.place__dot svg{width:11px;height:11px}
+.place__name{font-weight:700}
+.place__path{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12.5px/1.4 var(--mono);
+             color:var(--ink-faint)}
+.place__state{font-size:13px;color:var(--ink-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.place--run{background:var(--fill);color:var(--ink)}
+.place--run .place__dot{border-color:var(--fill-hover);border-top-color:var(--accent);animation:turn .9s linear infinite}
+.place--run .place__state{color:var(--accent-text)}
+.place--none .place__dot{background:var(--fill);border-color:transparent;color:var(--ink-muted)}
+.place--found .place__dot{background:var(--ok-tint);border-color:transparent;color:var(--ok)}
+.place--found .place__state{color:var(--ok-text)}
+.place--stopped .place__dot{background:var(--warn-tint);border-color:transparent;color:var(--warn)}
+.place--missing,.place--skip{color:var(--ink-faint)}
+.place--missing .place__dot,.place--skip .place__dot{border-style:dashed}
+.place--missing .place__state,.place--skip .place__state{color:var(--ink-faint)}
+.look .bar{margin-top:14px}
+.look__foot{display:flex;align-items:center;gap:12px;margin-top:14px}
+.look__where{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12.5px/1.4 var(--mono);
+             color:var(--ink-faint)}
+
+/* the model not found: search the whole PC, or choose its folder */
+.way{display:flex;align-items:center;gap:16px;margin-top:14px;padding:14px 16px;background:var(--inset);border-radius:12px}
+.way--col{display:block}
+.way__text{flex:1;min-width:0}
+.way__name{font-weight:700}
+.way__about{margin:2px 0 0;font-size:13.5px;color:var(--ink-muted)}
+.way .folder{margin-top:12px}
+.way .field{background:var(--card)}
+.ico-folder{display:inline-grid;width:16px;height:16px;color:var(--accent-text)}
+.ico-folder svg{width:16px;height:16px}
+
 /* the checks of a step */
 .checks{display:flex;flex-direction:column;gap:2px}
 .checks:empty{display:none}
@@ -217,6 +260,8 @@ button{font:inherit;color:inherit}
 /* ---------------------------------------------------------------- a narrow window: the steps as a bar on top */
 @media (max-width: 760px){
   .rows{grid-template-columns:1fr;gap:6px}
+  .place{grid-template-columns:20px minmax(0,1fr) auto}
+  .place__path{display:none}
   .row__label{padding-top:12px}
   .shell{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}
   .rail{padding:14px 16px 12px;overflow:visible}
