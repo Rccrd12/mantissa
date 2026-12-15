@@ -8,7 +8,7 @@
 //      layer after them counted apart;
 //   3. a Qwen3-MoE-shaped model: plain GQA on every layer, q/k norms, 8 of 128 experts and no shared one;
 //   4. a DeepSeek-V3-shaped model: MLA (q and kv ranks), three dense layers first, then sigmoid-gated experts with a
-//      bias and a shared expert;
+//      bias, picked in 4 of 8 groups, and a shared expert;
 //   5. a file with no layer this reader knows is refused, saying so.
 #include "strata/core/model_spec.hpp"
 
@@ -203,6 +203,9 @@ int main() {
         check(ok, "Qwen4-35B-A3B is read" + (ok ? std::string() : ": " + err));
         if (ok) {
             check(s.n_layer == 40 && s.n_nextn == 1, "40 layers and the MTP layer apart");
+            check(s.nextn_layers.size() == 1 && s.nextn_layers[0].attn.kind == AttnKind::Full &&
+                      s.nextn_layers[0].ffn.kind == FfnKind::Moe && s.nextn_layers[0].ffn.n_expert == 256,
+                  "the MTP layer read as a layer: full attention (no indexer), 256 experts");
             check(s.count(AttnKind::GatedDeltaNet) == 30 && s.count(AttnKind::Qsa) == 10 && s.layers[3].attn.kind == AttnKind::Qsa,
                   "30 Gated DeltaNet layers, 10 QSA (layer 3 the first)");
             check(s.layers[3].attn.n_head == 16 && s.layers[3].attn.n_head_kv == 2 && s.layers[3].attn.head_k == 256 &&
@@ -213,6 +216,14 @@ int main() {
                   f.n_ff == 0 && !f.gate_up_fused, "8 of 256 experts and a shared one 512 wide");
             check(!s.tied_head && s.layers[0].attn.output_gate == false, "its own head; a GDN layer's gate is GDN's");
         }
+        // an MTP-only file: the same metadata, the tensors of the MTP layer alone
+        std::vector<T> mt;
+        for (const T& t : ts)
+            if (t.name.rfind("blk." + std::to_string(L) + ".", 0) == 0) mt.push_back(t);
+        const ModelSpec m = read(kv, mt, "strata_spec_qwen4_mtp.gguf", ok, err);
+        check(ok && m.nextn_layers.size() == 1 && m.nextn_layers[0].attn.kind == AttnKind::Full &&
+                  m.count(AttnKind::None) == L,
+              "an MTP-only file is read: its layer apart, the model's empty" + (ok ? std::string() : ": " + err));
         std::printf("%s", describe(s).c_str());
     }
     {   // 3. Qwen3-MoE-shaped
@@ -247,6 +258,31 @@ int main() {
         }
         std::printf("%s", describe(s).c_str());
     }
+    {   // Flint-shaped: sliding and full layers, the full ones without rope (attention.rope_pattern), sinks
+        const int L = 4, E = 512;
+        std::vector<uint32_t> swa = {1, 1, 1, 0}, rp = {1, 1, 1, 0};
+        std::vector<Kv> kv = {S("general.architecture", "flint"), U("flint.block_count", L), U("flint.embedding_length", E),
+                              U("flint.attention.head_count", 8), U("flint.attention.head_count_kv", 2),
+                              U("flint.attention.key_length", 64), U("flint.attention.value_length", 64),
+                              U("flint.rope.dimension_count", 64), F("flint.rope.freq_base", 1e6),
+                              U("flint.attention.sliding_window", 128), B("flint.attention.sliding_window_pattern", swa),
+                              B("flint.attention.rope_pattern", rp), U("flint.expert_count", 16), U("flint.expert_used_count", 2)};
+        std::vector<T> ts = {{"token_embd.weight", {E, 1000}}, {"output.weight", {E, 1000}}};
+        for (int l = 0; l < L; ++l) {
+            blk(ts, l, "attn_q", {E, 512});
+            blk(ts, l, "attn_k", {E, 128});
+            blk(ts, l, "attn_v", {E, 128});
+            blk(ts, l, "attn_sinks", {8});
+            blk(ts, l, "ffn_gate_inp", {E, 16});
+            blk(ts, l, "ffn_gate_exps", {E, 64, 16});
+            blk(ts, l, "ffn_up_exps", {E, 64, 16});
+            blk(ts, l, "ffn_down_exps", {64, E, 16});
+        }
+        bool ok; std::string err;
+        const ModelSpec s = read(kv, ts, "strata_spec_flint.gguf", ok, err);
+        check(ok && s.layers[0].attn.rope.n_rot == 64 && s.layers[3].attn.rope.n_rot == 0 && s.layers[3].attn.sinks,
+              "Flint: rope on the sliding layers, none on the full one (rope_pattern), sinks");
+    }
     {   // 4. DeepSeek-V3-shaped (MLA)
         const int L = 5, E = 7168;
         std::vector<Kv> kv = {S("general.architecture", "deepseek2"), U("deepseek2.block_count", L),
@@ -257,7 +293,8 @@ int main() {
                               U("deepseek2.leading_dense_block_count", 3), U("deepseek2.expert_count", 256),
                               U("deepseek2.expert_used_count", 8), U("deepseek2.expert_feed_forward_length", 2048),
                               U("deepseek2.expert_shared_count", 1), U("deepseek2.expert_gating_func", 2),
-                              F("deepseek2.expert_weights_scale", 2.5), U("deepseek2.feed_forward_length", 18432)};
+                              F("deepseek2.expert_weights_scale", 2.5), U("deepseek2.feed_forward_length", 18432),
+                              U("deepseek2.expert_group_count", 8), U("deepseek2.expert_group_used_count", 4)};
         std::vector<T> ts = {{"token_embd.weight", {E, 129280}}, {"output.weight", {E, 129280}}};
         for (int l = 0; l < L; ++l) {
             blk(ts, l, "attn_q_a", {E, 1536});
@@ -295,6 +332,8 @@ int main() {
             check(f.kind == FfnKind::Moe && f.gating == Gating::Sigmoid && f.expert_bias && f.n_shared == 1 &&
                   f.n_ff_shexp == 2048 && f.weights_scale == 2.5f,
                   "then sigmoid-gated experts with a bias, one shared expert, weights scaled 2.5");
+            check(f.n_group == 8 && f.n_group_used == 4 && s.layers[0].ffn.n_group == 0,
+                  "picked in 4 of 8 groups (expert_group_count / _used_count), the dense layers without");
         }
         std::printf("%s", describe(s).c_str());
     }

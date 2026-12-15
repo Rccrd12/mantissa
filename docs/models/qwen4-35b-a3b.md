@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on Mantissa: the full guide
 
-[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen; 35B parameters, 3B active, Apache 2.0) runs on Mantissa's `mantissa` engine from a GGUF as it is: [unsloth's](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), ISTA-DASLab's GSQ-RCO, or a fine-tune. It is made for one 8 GB GPU with 16–32 GB of RAM. With the setup's choice on 8 GB, **GSQ-RCO IQ3_XXS** and Drafting Auto, Mantissa 2.0.1 writes code at 95 tok/s on an 8 GB laptop GPU and decodes chat at 75–87 tok/s, ahead of Strata (56–59), Unsloth Studio (30–31) and llama.cpp (28) on the same file.
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen; 35B parameters, 3B active, Apache 2.0) runs on Mantissa's `mantissa` engine from a GGUF as it is: [unsloth's](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), ISTA-DASLab's GSQ-RCO, or a fine-tune. It is made for one 8 GB GPU with 16–32 GB of RAM. With the setup's choice on 8 GB, **GSQ-RCO IQ3_XXS**, and DFlash 2, its default drafter, Mantissa writes code at 120 tok/s on an 8 GB laptop GPU and decodes chat at 72–91 tok/s. On the same file Strata 0.2.29 with DFlash 2 decodes 66–84, Unsloth Studio 30–31 and llama.cpp 28.
 
 Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkling-2-mini.md) · every flag: [SETTINGS.md](../SETTINGS.md#qwen4-35b-a3b) · the setup in detail: [SETUP.md](../SETUP.md)
 
@@ -11,17 +11,17 @@ Back to the [README](../../README.md) · the other model: [Inkling 2 Mini](inkli
 - [How it fits in 8 GB](#how-it-fits-in-8-gb)
 - [Limits](#limits)
 
-<p align="center"><a href="#against-other-engines"><img src="../../assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, every engine on the same file: after a 6,700-token prompt Mantissa 2.0.1 decodes at 81.5 tok/s, Strata 0.2.28 at 59.4, Unsloth Studio at 30.3 and llama.cpp b13029 at 27.8; they read that prompt at 2,009, 2,320, 536 and 1,303 tok/s"></a></p>
+<p align="center"><a href="#against-other-engines"><img src="../../assets/qwen4-35b-8gb-bench.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB at a 64K context, every engine on the same file: after a 6,700-token prompt Mantissa 2.0.2 dev decodes at 89.2 tok/s with DFlash 2, Strata 0.2.29 at 76.7 with DFlash 2 and 64.0 with its MTP drafter, Unsloth Studio at 30.3 and llama.cpp b13171 at 27.5; they read that prompt at 2,141, 2,320 (Strata's engine 0.1.77), 536 and 1,275 tok/s"></a></p>
 
 ## At a glance
 
 | Where | Result | Why |
 |---|---|---|
-| **8 GB laptop, decode** | GSQ-RCO IQ3_XXS, Drafting Auto: 95 tok/s writing code, 75–87 on chat, 165 on structured output (JSON). On the same file Strata decodes 56–59, Unsloth Studio 30–31 and llama.cpp 28 | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. A drafter proposes tokens, and the model checks every one |
-| **8 GB laptop, reading a prompt** | GSQ-RCO IQ3_XXS: 1,705 / 2,009 / 2,302 tok/s on 2.5K / 6.7K / 21K tokens, 1.5–1.8× llama.cpp's speed. Strata reads the same file 3–15% faster | The prompt's experts run in Strata's fused int8 kernels, in chunks of equal size |
+| **8 GB laptop, decode** | GSQ-RCO IQ3_XXS, DFlash 2: 120 tok/s writing code, 72–91 on chat, 178 on structured output (JSON). On the same file Strata 0.2.29 decodes 66–84 with DFlash 2 and 64–69 with its MTP drafter, Unsloth Studio 30–31 and llama.cpp 28 | The experts a conversation uses most stay in VRAM and move as it goes. The CPU computes the ones that miss. A drafter proposes tokens, and the model checks every one |
+| **8 GB laptop, reading a prompt** | GSQ-RCO IQ3_XXS: 1,833 / 2,141 / 2,538 tok/s on 2.5K / 6.7K / 21K tokens, 1.7–1.8× llama.cpp's speed. Against Strata 5% faster on 2.5K tokens, 8% slower on 6.7K and level on 21K | The prompt's experts run in Strata's fused int8 kernels, in chunks of equal size |
 | **8 GB laptop, a 128K context** | UD-IQ4_XS, DFlash 2: 50–54 tok/s after a 120K–126K-token prompt, with no out-of-memory. A needle at 120K is found | The KV cache past a window kept in VRAM streams from RAM, and its RAM copy only grows as the conversation does |
-| **16 GB of RAM** | GSQ-RCO IQ3_XXS: 33–38 tok/s in a conversation with 4 GiB of experts in RAM, 52 with 6 GiB. 1M tokens of context fit | The RAM keeps a cache of the experts the conversation uses and reads the others from the SSD |
-| **Quality** | GSQ-RCO IQ3_XXS: a KL divergence of 0.0268 nats from llama.cpp with a full-precision (F16) KV cache, against 0.0257 for llama.cpp's own 4-bit cache on the same file | The model is computed as the GGUF holds it |
+| **16 GB of RAM** | GSQ-RCO IQ3_XXS: 41 tok/s in a conversation with 4 GiB of experts in RAM, 58 with 6 GiB. 1M tokens of context fit | The RAM keeps a cache of the experts the conversation uses and reads the others from the SSD |
+| **Quality** | GSQ-RCO IQ3_XXS: a KL divergence of 0.0271 nats from llama.cpp with a full-precision (F16) KV cache, against 0.0257 for llama.cpp's own 4-bit cache on the same file | The model is computed as the GGUF holds it |
 | **Pictures** | Read by the model's own vision tower. A description took 6.7 s on the laptop | The image encoder borrows VRAM from the expert cache only while it runs |
 
 Measured on the laptop below, and on cards from 6 to 96 GB simulated on a cloud GPU ([On other card sizes](#on-other-card-sizes)). Numbers from other cards are welcome as a [Speed report](https://github.com/Rccrd12/mantissa/issues/new?template=speed_report.yml).
@@ -32,7 +32,7 @@ Qwen4-35B-A3B is a 35B mixture of experts: 40 layers of 256 experts, 8 per token
 
 Mantissa is built for that card:
 
-* **Drafting Auto.** Two drafters, the MTP drafter from Qwen's updated layer and DFlash 2, take turns by the text, and the model checks every drafted token.
+* **Two drafters.** DFlash 2 drafts by default. The MTP drafter from Qwen's updated layer stays installed, so Drafting Auto on the Models page can take turns between them by the text. The model checks every drafted token.
 * **The expert cache follows the conversation.** The experts the text uses most move into VRAM as it goes, and the CPU computes the ones that miss.
 * **Prompts in Strata's fused int8 kernels,** in chunks of equal size: up to 29% faster than before 2.0.1.
 * **Long contexts on a small card.** The KV cache is 4-bit and all in VRAM up to 128K on 8 GB, and streams from RAM beyond, up to 1M.
@@ -42,94 +42,122 @@ Mantissa is built for that card:
 
 ## Benchmarks
 
-All on an HP Omen laptop: RTX 5070 Laptop GPU 8 GB (PCIe Gen5 x8, 45 W), Core Ultra 9 285H, 32 GB of RAM, Windows 11, CUDA 13.5. On this laptop runs vary by 10–20% with the GPU's temperature and what Windows is doing, so the arms of every comparison below ran interleaved. The numbers on top are 2.0.1's on GSQ-RCO IQ3_XXS.
+All on an HP Omen laptop: RTX 5070 Laptop GPU 8 GB (PCIe Gen5 x8, 50 W by default and up to 75 W with Dynamic Boost), Core Ultra 9 285H, 32 GB of RAM, Windows 11, CUDA 13.5. On this laptop runs vary by 10–20% with the temperature of the GPU and of the CPU and with what Windows is doing, so the arms of every comparison below ran interleaved where they could. Mantissa's numbers in [Against other engines](#against-other-engines) and [Drafting](#drafting) are from warm starts, as the app runs: the server answers a short question at load, and the expert cache starts from the experts the last runs used.
 
 ### Against other engines
 
 Every engine on the same file, ISTA-DASLab's **GSQ-RCO IQ3_XXS**, on the laptop above, 2026-12-09, with about 20 GB of RAM available. A 64K context, everything through each engine's OpenAI-compatible server and measured the same way by the client: 256 greedy tokens, thinking off, prompts of 65, 2,535, 6,668 and 21,052 tokens and a 70-token code prompt, each starting with a line of its own so no engine answers from a prompt cache. One warm-up thrown away, then 3 cycles, one engine at a time on the GPU; medians, in tok/s.
 
-* **Mantissa 2.0.1** (`763dc40`) with the setup's config: Drafting Auto, a 4-bit KV cache.
-* **Strata 0.2.28** with its setup's settings; it ran its Qwen engine 0.1.77, the latest one it offers on 2026-12-09.
+* **Mantissa 2.0.2 dev** (`86d3670`, main on 2026-12-12) with the setup's config: DFlash 2, its default drafter, and the NVFP4 KV cache the setup writes on RTX 50 cards. Measured on 2026-12-12 through the app's server, every start warm: one start to prime it, then 3 starts of 3 runs each, medians of the 9 ([`bench/engines_warm.py`](../../bench/engines_warm.py), the same prompts as the other engines).
+* **Strata**: 0.2.28 with its setup's settings on 2026-12-09, its Qwen engine 0.1.77, the latest one it offers; 0.2.29, the same engine, with its drafters on 2026-12-10 ([below](#strata-0229-with-its-drafters)).
 * **Unsloth Studio** 2026.12.3 with its automatic settings.
-* **llama.cpp b13029**, the build in Unsloth Studio, as llama-server with the settings found fastest on this laptop: `-fa on -b 4096 -ub 4096 --fit on -np 1 --jinja --spec-type none`.
+* **llama.cpp b13171** as llama-server with the settings found fastest on this laptop: `-fa on -b 4096 -ub 4096 --fit on -np 1 --jinja`, without a drafter, its fastest ([below](#llamacpp-with-qwen4s-mtp-drafter)). Measured on 2026-12-12, interleaved with Mantissa.
 
 #### Reading prompts
 
 | Engine | 2,535 tokens | 6,668 | 21,052 |
 |---|---:|---:|---:|
-| Mantissa 2.0.1 | 1,705 | 2,009 | 2,302 |
-| Strata 0.2.28 | **1,748** | **2,320** | **2,521** |
-| llama.cpp b13029 | 952 | 1,303 | 1,354 |
+| Mantissa 2.0.2 dev | **1,833** | 2,141 | **2,538** |
+| Strata 0.2.28, engine 0.1.77 | 1,748 | **2,320** | 2,521 |
+| llama.cpp b13171 | 1,002 | 1,275 | 1,429 |
 | Unsloth Studio | 500 | 536 | 498 |
 
 #### Decoding speed
 
 | Engine | After a 65 / 2,535 / 6,668-token prompt | Writing code |
 |---|---:|---:|
-| **Mantissa 2.0.1**, Drafting Auto | **74.7 / 86.8 / 81.5** | **94.6** |
-| Strata 0.2.28, its setup's settings | 58.0 / 57.5 / 59.4 | 55.7 |
+| **Mantissa 2.0.2 dev**, DFlash 2 | **71.7** / **90.7** / **89.2** | **120.1** |
+| Strata 0.2.29, DFlash 2 (2026-12-10) | 65.5 / 84.2 / 76.7 | 83.8 |
+| Strata 0.2.29, MTP drafter (2026-12-10) | 64.0 / 67.8 / 64.0 | 69.1 |
 | Unsloth Studio, its automatic settings | 30.6 / 29.8 / 30.3 | 30.2 |
-| llama.cpp b13029, tuned settings | 27.3 / 27.7 / 27.8 | 27.7 |
+| llama.cpp b13171, tuned settings | 28.0 / 27.9 / 27.5 | 28.3 |
 
 What it says:
 
-* **Decode:** Mantissa is ahead of every engine measured: 1.3–1.5× Strata on chat and 1.7× on code, 2.4–3.1× Unsloth Studio, 2.7–3.4× llama.cpp.
-* **Reading prompts:** Mantissa reads 1.5–1.8× faster than llama.cpp and 3.4–4.6× faster than Unsloth Studio. Strata is 3–15% faster on the same file. Since 2.0.1 the prompt's experts run in Strata's fused int8 kernels (MIT), in chunks of equal size ([CHANGELOG.md](../../CHANGELOG.md)).
+* **Decode:** against Strata 0.2.29 with DFlash 2, both drafting with DFlash 2, Mantissa is 8–16% faster after the three prompts and 43% faster on code; 1.1–1.7× Strata with its MTP drafter, 2.3–4.0× Unsloth Studio, 2.6–4.2× llama.cpp. Strata was measured on 2026-12-10, not interleaved with this run.
+* **Reading prompts:** Mantissa reads 1.7–1.8× faster than llama.cpp and 3.7–5.1× faster than Unsloth Studio. Against Strata it reads 2,535 tokens 5% faster, 6,668 tokens 8% slower and 21,052 tokens 1% faster. Since 2.0.1 the prompt's experts run in Strata's fused int8 kernels (MIT), in chunks of equal size ([CHANGELOG.md](../../CHANGELOG.md)).
+
+#### Strata 0.2.29 with its drafters
+
+Strata 0.2.29 (engine 0.1.77, as 0.2.28) drafts on Qwen4-35B-A3B with its MTP drafter or with DFlash 2. Measured on 2026-12-10 on the same laptop, file, client and prompts, the two arms interleaved, 3 cycles, medians, in tok/s:
+
+| Arm | Decode after 65 / 2,535 / 6,668 tokens | Writing code | Reading 2,535 / 6,668 / 21,052 |
+|---|---:|---:|---:|
+| Strata 0.2.29, `"drafting": "dflash2"` | 65.5 / 84.2 / 76.7 | 83.8 | 994 / 1,751 / 1,956 |
+| Strata 0.2.29, `"drafting": "mtp"` | 64.0 / 67.8 / 64.0 | 69.1 | 1,019 / 1,755 / 1,895 |
+
+* Strata's drafting was set in its run config for this file (a GGUF of Mantissa's, brought in as Strata's own custom build), and its MTP drafter built from Qwen's layer of 2026-12-07 with Strata's `tools/gsq_mtp_patch.py`. Its DFlash 2 is RadixArk's drafter, downloaded by Strata (0.79 GB).
+* On this run Strata read prompts with its experts read from the model files: its setup asked for 18.3 GiB of RAM for them, and 15.6–17.0 GiB were available. Its prompt reading above is lower than the 0.2.28 run's for that reason; the 0.2.28 run, the same engine with its experts in RAM, is in [Reading prompts](#reading-prompts).
+* Mantissa ran interleaved with these arms that afternoon, but not every one of its starts was warm, so its row is in [Decoding speed](#decoding-speed), measured warm with DFlash 2 on 2026-12-12.
+
+#### llama.cpp with Qwen4's MTP drafter
+
+The GGUF carries Qwen4's MTP layer, and llama.cpp b13171 drafts with it (`--spec-type draft-mtp`). Measured on 2026-12-12 with the tuned settings above, 2 and 3 tokens a round against no drafter, interleaved with Mantissa, the same client and prompts, 3 starts of 3 runs, medians, in tok/s:
+
+| Arm | Decode after 65 / 2,535 / 6,668 tokens | Writing code | Reading 2,535 / 6,668 / 21,052 | Drafts accepted |
+|---|---:|---:|---:|---:|
+| llama.cpp b13171, no drafter | 28.0 / 27.9 / 27.5 | 28.3 | 1,002 / 1,275 / 1,429 | |
+| llama.cpp b13171, MTP, 2 tokens | 22.6 / 28.6 / 27.7 | 29.8 | 1,051 / 1,166 / 1,292 | 75% |
+| llama.cpp b13171, MTP, 3 tokens | 19.6 / 28.1 / 25.0 | 29.6 | 901 / 1,158 / 1,262 | 64% |
+| Mantissa 2.0.2 dev, DFlash 2, the same session | **65.2** / **78.1** / **83.3** | **106.5** | **1,808** / **2,044** / **2,546** | |
+
+With its experts in RAM llama.cpp gains at most 5% from the MTP drafter, on code, and loses up to 30% after a short prompt: checking the drafts costs about what they save. The CPU ran at 78 °C with throttling in 28% of the samples, so Mantissa's row is below its [warm-start numbers](#decoding-speed); the arms share those conditions.
 
 ### Drafting
 
-The four Drafting settings of the Models page, Mantissa 2.0.1 (`763dc40`) with the setup's 64K config, on the laptop above, 2026-12-10. Each run is a new process, the settings interleaved, 5 cycles, medians, in tok/s ([the protocol](../../bench/drafting-modes.md)):
+The four Drafting settings of the Models page, Mantissa 2.0.2 dev (`86d3670`, main on 2026-12-12) with the setup's 64K config, on the laptop above, 2026-12-12. Each setting runs through the app's server, every start warm, after a start of its own to prime it; the settings interleaved, 3 cycles, medians, in tok/s ([the protocol](../../bench/drafting-modes.md)):
 
-| Qwen4-35B-A3B GSQ-RCO IQ3_XXS | **Auto** | MTP drafter | DFlash 2 | Off |
+| Qwen4-35B-A3B GSQ-RCO IQ3_XXS | **DFlash 2**, the default | Auto | MTP drafter | Off |
 |---|---:|---:|---:|---:|
-| Code, 384 greedy tokens | 89.6 | **94.2** | 88.3 | 57.7 |
-| Chat, 384 greedy tokens | 71.4 | **74.9** | 67.0 | 55.5 |
-| Math, 384 greedy tokens | 99.7 | 93.8 | **106.0** | 58.9 |
-| basalt-bench conversation, temperature 0.6 | 78.7 | 78.4 | **86.9** | 56.7 |
-| basalt-bench prose, temperature 0.6 | 81.2 | **83.7** | 75.2 | 59.9 |
-| basalt-bench structured output (JSON) | 165.2 | 111.1 | **173.1** | 99.5 |
-| **Mean of the six** | 97.6 | 89.3 | **99.4** | 64.7 |
-| **Furthest behind the best** | **9%** | 36% | 11% | |
+| Code, 256 greedy tokens¹ | **114.8** | 100.1 | 92.3 | 58.8 |
+| Chat, 384 greedy tokens | 70.5 | **75.9** | 74.8 | 60.8 |
+| Math, 384 greedy tokens | **128.3** | 117.8 | 101.6 | 63.3 |
+| basalt-bench conversation, temperature 0.6 | **88.2** | 83.2 | 88.0 | 62.2 |
+| basalt-bench prose, temperature 0.6 | 76.6 | 80.2 | **83.6** | 64.0 |
+| basalt-bench structured output (JSON) | **178.4** | 174.5 | 115.2 | 96.8 |
+| **Mean of the six** | **109.5** | 105.3 | 92.6 | 67.7 |
+| **Furthest behind the best** | 8.4% | 12.8% | 35% | |
 
-<p align="center"><img src="../../assets/qwen4-drafting-modes.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB, the four Drafting settings over six prompts: mean decode 97.6 tok/s with Auto, 99.4 with DFlash 2 alone, 89.3 with the MTP drafter alone and 64.7 with drafting off; on its worst prompt Auto falls 9% behind the best drafter, DFlash 2 11% and the MTP drafter 36%"></p>
+¹ Code as in [Against other engines](#against-other-engines): the code prompt after the three chat prompts on the same server, 3 starts of 3 runs, medians of 9, measured on 2026-12-12 in a run of its own with the settings interleaved. Its DFlash 2 is 114.8 there against 120.1 in that table, the spread between sessions on this laptop.
 
-The MTP drafter alone falls far behind on JSON, 36%. DFlash 2 alone is as fast as Auto on average, 2% ahead, and falls 11% behind on chat. Auto, the default where both drafters are on the PC, takes turns between them by the text and stays within 9% of the best on every prompt: its gain is that no text is slow, not a higher average. Auto is 1.3–1.7× faster than Off.
+<p align="center"><img src="../../assets/qwen4-drafting-modes.svg" width="860" alt="Qwen4-35B-A3B GSQ-RCO IQ3_XXS on an RTX 5070 Laptop 8 GB, the four Drafting settings over six prompts, every start warm: mean decode 109.5 tok/s with DFlash 2, the default, 105.3 with Auto, 92.6 with the MTP drafter alone and 67.7 with drafting off; on its worst prompt DFlash 2 falls 8% behind the best drafter, on prose, Auto 13%, on code, and the MTP drafter 35%, on JSON"></p>
 
-An earlier run of 3 cycles, probably with a virtual machine running on the PC, gave every setting the same order and lower speeds, by up to 14 tok/s; within this run the PC sped up by about 5% from the first cycle to the last, alike for the four settings.
+DFlash 2, the default, is the fastest on average: 4% ahead of Auto and 18% ahead of the MTP drafter alone, and at most 8% behind the best, on prose and chat. Auto takes turns between the two by the text and falls up to 13% behind DFlash 2 alone, on code and math. The MTP drafter alone falls 35% behind on JSON. Drafting with DFlash 2 is 1.2–2.0× faster than Off.
 
-The MTP drafter is built from the layer Qwen updated on 2026-12-07 and proposes 2 tokens a round; DFlash 2 proposes up to 8, and wins on predictable text such as JSON. On basalt-bench's JSON prompt (greedy) Mantissa decodes at 172–175 tok/s with GSQ-RCO IQ3_XXS, and [Basalt](https://github.com/jesdga95/basalt) 0.7.1 at 191 with its own NVFP4 experts.
+The MTP drafter is built from the layer Qwen updated on 2026-12-07 and proposes 2 tokens a round; DFlash 2 proposes up to 8, and wins on predictable text such as JSON. On basalt-bench's JSON prompt Mantissa decodes at 178 tok/s with DFlash 2 alone, above, and [Basalt](https://github.com/jesdga95/basalt) 0.7.1 at 191 with its own NVFP4 experts.
 
 ### Quality
 
-<p align="center"><a href="../../bench/kld.md"><img src="../../assets/qwen4-kld-vs-llama.svg" width="860" alt="On Qwen4-35B-A3B GSQ-RCO IQ3_XXS with a 4-bit KV cache in both engines, the KL divergence from llama.cpp with an F16 cache is 0.0268 nats for Mantissa and 0.0257 for llama.cpp over 8,196 positions of English, Italian, code and a 32K-token text, and Mantissa's does not grow with the depth"></a></p>
+<p align="center"><a href="../../bench/kld.md"><img src="../../assets/qwen4-kld-vs-llama.svg" width="860" alt="On Qwen4-35B-A3B GSQ-RCO IQ3_XXS with a 4-bit KV cache in both engines, the KL divergence from llama.cpp with an F16 cache is 0.0271 nats for Mantissa and 0.0257 for llama.cpp over 8,196 positions of English, Italian, code and a 32K-token text, and Mantissa's does not grow with the depth"></a></p>
 
-With GSQ-RCO IQ3_XXS and a 4-bit KV cache in both engines, measured against llama.cpp with a full-precision (F16) cache on 8,196 positions of English, Italian, code and a 32K text: a KL divergence of 0.0268 nats for Mantissa and 0.0257 for llama.cpp, the same most likely token 93.7% and 93.9% of the time, and no drift up to 32K. The cache is q4_0 because a 4-bit one is what the setup writes on 8 GB for its default 64K context (NVFP4 on the RTX 50 series), and it is where precision is most at stake. [The measurement →](../../bench/kld.md)
+With GSQ-RCO IQ3_XXS and a 4-bit KV cache in both engines, measured against llama.cpp with a full-precision (F16) cache on 8,196 positions of English, Italian, code and a 32K text: a KL divergence of 0.0271 nats for Mantissa 2.0.2 dev and 0.0257 for llama.cpp, the same most likely token 93.6% and 93.9% of the time, and no drift up to 32K (2026-12-12). The cache is q4_0 because a 4-bit one is what the setup writes on 8 GB for its default 64K context (NVFP4 on the RTX 50 series), and it is where precision is most at stake. [The measurement →](../../bench/kld.md)
 
 ### When the RAM is short
 
-GSQ-RCO IQ3_XXS's experts take 11.3 GiB, so a 16 GB PC holds part of them. The part in RAM is a cache that follows the conversation: an expert neither the GPU nor the RAM holds is read from the SSD into the slot of its layer's least recently used one, and an expert the GPU's adaptive tier evicts takes the RAM slot of the one it brings in. With part of the experts in RAM the GPU also takes a share of the missing ones over PCIe from the first answer. Measured on the 8 GB laptop (RTX 5070 Laptop, NVMe), the RAM given to the experts capped with `MANTISSA_EXPERT_RAM_GB`, 600 tokens, DFlash 2, decode in tok/s:
+GSQ-RCO IQ3_XXS's experts take 11.3 GiB, so a 16 GB PC holds part of them. The part in RAM is a cache that follows the conversation: an expert neither the GPU nor the RAM holds is read from the SSD into the slot of its layer's least recently used one, and an expert the GPU's adaptive tier evicts takes the RAM slot of the one it brings in. With part of the experts in RAM the GPU also takes a share of the missing ones over PCIe from the first answer. Measured on the 8 GB laptop (RTX 5070 Laptop, NVMe) on 2026-12-12 with Mantissa 2.0.2 dev (`86d3670`), the RAM given to the experts capped with `MANTISSA_EXPERT_RAM_GB` and `--experts-from-gguf on`, a 64K context with the NVFP4 KV cache, 600 tokens, DFlash 2, decode in tok/s:
 
-| Experts in RAM | Conversation (greedy) | Structured output | SSD reads, conversation | Engine's working set |
+| Experts in RAM | Conversation (greedy) | Structured output | SSD reads, conversation | Engine's memory, peak |
 |---|---:|---:|---:|---:|
-| 4 GiB, fixed (before) | 15–18 | 20 | 50–56 MiB a token | 6.3 GiB |
-| 4 GiB | 33–38 | 71 | 17 MiB a token | 6.3 GiB |
-| 6 GiB | 52 | 94 | 6 MiB a token | 8.3 GiB |
-| 8 GiB | 61 | 129 | 0.9 MiB a token | 10.3 GiB |
-| all (11.3 GiB, 32 GB PC) | 71 | 122 | none | |
+| 4 GiB | 41 | 65 | 11.7 MiB a token | 13.2 GiB |
+| 6 GiB | 58 | 94 | 4.2 MiB a token | 15.3 GiB |
+| 8 GiB | 73 | 152 | 0.2 MiB a token | 17.4 GiB |
+| all (11.3 GiB, 32 GB PC) | 81 | 145 | none | 20.4 GiB |
 
-The conversation's speed moves about 15% from run to run (the drafts it accepts change with the text); the structured output writes the same tokens in every row since the PCIe share. The last row is the same laptop with 32 GB at the default temperature. A 16 GB PC with Windows and a browser open leaves the engine about 5–6 GiB for its experts: about 45–50 tok/s in a conversation. The engine chooses how much on its own (the RAM available when it starts, less what Windows keeps free); `MANTISSA_RAM_LRU=0` keeps the old fixed set and `MANTISSA_PCIE_START_ON=0` starts without the PCIe share.
+The conversation's speed moves about 15% from run to run, as the drafts it accepts change with the text. The structured output writes the same 600 tokens at 4, 6 and 8 GiB; with every expert in RAM the CPU computes the missing ones, which rounds differently, so its text differs. The engine's memory is what it commits, its RAM and page file together. A 16 GB PC with Windows and a browser open leaves the engine about 5–6 GiB for its experts: about 50–58 tok/s in a conversation. The engine chooses how much on its own (the RAM available when it starts, less what Windows keeps free); `MANTISSA_RAM_LRU=0` keeps the old fixed set and `MANTISSA_PCIE_START_ON=0` starts without the PCIe share. Mantissa 2.0.2 (`af8a3afa`) is at least as fast: on 2026-12-13, run in turns with `86d3670` in the same session, it wrote the structured output 3% faster at 4 and 6 GiB. That evening the laptop's CPU ran slow and both engines measured 6–10% below the table, so the table keeps 2026-12-12's runs.
 
-Long contexts on the same 16 GB setup (`--kv-streaming on`: 32K cells per layer in VRAM, the rest of the KV in RAM; real prompts made of source files and documents, 200 tokens answered, each answer checked against the files). The KV's RAM grows with the context, so the experts got less of it at 512K and 1M:
+Long contexts on the same 16 GB setup (`--kv-streaming on`: 32K cells per layer in VRAM, the rest of the KV in RAM, here in NVFP4; real prompts made of source files and documents, 200 tokens answered, each answer checked against the files). The prompt reading is Mantissa 2.0.2's (`af8a3afa`) on 2026-12-13, the decode 2026-12-12's, for the same reason as above. The KV's RAM grows with the context, so the experts got less of it at 512K and 1M:
 
 | Context | Experts in RAM | Prompt reading | First token | Decode |
 |---|---:|---:|---:|---:|
-| 32K | 4 GiB | 817 tok/s | 39 s | 30.8 tok/s |
-| 128K | 4 GiB | 882 tok/s | 2 min 25 s | 28.4 tok/s |
-| 256K | 4 GiB | 795 tok/s | 5 min 22 s | 27.7 tok/s |
-| 512K | 3 GiB | 491 tok/s | 17 min | 19.5 tok/s |
-| 1M | 2 GiB | 224 tok/s | 77 min | 12.5 tok/s |
+| 32K | 4 GiB | 1,065 tok/s | 30 s | 26.5 tok/s |
+| 128K | 4 GiB | 1,255 tok/s | 1 min 42 s | 25.6 tok/s |
+| 256K | 4 GiB | 1,057 tok/s | 4 min 3 s | 22.4 tok/s |
+| 512K | 3 GiB | 689 tok/s | 12 min 23 s | 17.8 tok/s |
+| 1M | 2 GiB | 224 tok/s¹ | 77 min¹ | 12.2 tok/s |
 
-Past 256K the prompt reading slows mostly because the engine takes smaller chunks (6,144 tokens up to 256K, 4,096 at 512K, 2,048 at 1M) and each chunk brings about 9,500 experts to the GPU whatever its size (5–7 s of a chunk's 7–9 s); the last chunks of a 512K or 1M prompt also take 1.4–1.7× the first, as the attention looks over more context.
+Every answer was right. These prompts lean on the CPU and the SSD more than any other row, so they move most with the laptop's state. ¹ At 1M the reading is the 2026-12-08 run's, with the engine of before 2.0.1 and a q4_0 KV cache: on 2026-12-12 the engine did the same work, the same 508 chunks and 5.0 million experts brought to the GPU, but the CPU took 65% longer on it, 167 tok/s and 1 h 44 min, in hours when the laptop's CPU side ran slow on every test. It will be measured again. The decode is 2026-12-12's, 12.5 tok/s on 2026-12-08.
+
+Each chunk of the prompt brings about 9,800 experts to the GPU whatever its size, so bigger chunks read faster. Since 2.0.2 the engine takes chunks of 10,000–13,000 tokens up to 256K and about 9,300 at 512K, against 6,096 and 4,096 before: at 512K, 55 chunks and 0.54 million experts brought to the GPU, against 125 chunks and 1.18 million on 2026-12-12. Past 256K the reading slows as the chunks get smaller and the attention looks over more context.
 
 **Larger quants.** UD-IQ4_XS's experts take 16.2 GiB and UD-Q4_K_S's 18 GiB. When the PC can't give the engine that much, it reads them from the GGUF file as needed: UD-Q4_K_S then decodes at 21–25 tok/s, against about 51 with every expert in RAM, on the same PC with the user's apps open.
 
@@ -210,7 +238,7 @@ Only this way compiles anything: the first run takes 20–40 minutes, most of it
 3. It recommends a quant for your card and RAM (ISTA-DASLab's GSQ-RCO IQ3_XXS on 8 GB, 27.1 GB in two files), shows the files and downloads them only when you answer `y`, then checks each against its published sha256.
 4. It builds the pack, the engine's index of the files plus the MTP drafter, from the MTP layer Qwen updated on 2026-12-07 (2.0 GB, the same file for every quant, shown and asked first; `--mtp-from-model` uses the one in the model's file).
 5. It offers the picture encoder.
-6. It offers the DFlash 2 drafter (0.8 GB, sha256-checked). With both drafters on the PC, Drafting Auto picks one by the text; `--no-dflash2` skips it, and the MTP drafter drafts alone.
+6. It offers the DFlash 2 drafter (0.8 GB, sha256-checked). With both drafters on the PC, DFlash 2 drafts and Drafting Auto stays on the Models page; `--no-dflash2` skips it, and the MTP drafter drafts alone.
 7. It offers to measure whether the drafter makes answers faster on this PC, 1–2 minutes with the model loaded twice (`--drafting on` drafts without measuring).
 8. It offers to tune Mantissa for this PC, about 5 minutes with the PC busy, no by default (`--tune-pc` measures without asking).
 9. It starts the dashboard on http://127.0.0.1:8080.
@@ -243,7 +271,7 @@ Qwen4-35B-A3B has 40 layers of 256 experts, 8 of them per token. The experts are
 1. **The experts live in RAM, read straight from the GGUF.** Nothing is converted. On Windows at most 40% of the RAM is registered with CUDA, and the rest is locked, because Windows counts registered memory against the GPU.
 2. **A VRAM cache of the experts in use, which moves as the conversation goes.** Every round the adaptive tier swaps up to 24 experts towards the ones the text is using. With it off, decode is about a quarter slower. Which experts start in VRAM comes from a profile written by the setup, or from your own routing traces (`tools/make_profile.py`).
 3. **The CPU computes the experts that miss.** It runs them from RAM with AVX2 / AVX-VNNI kernels, bit for bit ggml's. A share goes over PCIe instead, as the engine measures at start. The GPU's own layers run as CUDA graphs.
-4. **A drafter proposes tokens, and the model checks them all at once.** There are two. The MTP drafter is built by the setup, with its experts in 2 bits, from the layer Qwen updated on 2026-12-07, and proposes 2 tokens a round (`--mtp-from-model` builds it from the layer in the model's own file). DFlash 2, RadixArk's drafter for this model (0.8 GB), proposes up to 8 a round and leads on predictable text such as JSON. With both on the PC, Drafting Auto takes turns between them by the text; Drafting on the Models page also offers either one alone, or off. Either drafter's output head reads only the 33,044 most useful rows of the vocabulary, and the check still scores all of it.
+4. **A drafter proposes tokens, and the model checks them all at once.** There are two. The MTP drafter is built by the setup, with its experts in 2 bits, from the layer Qwen updated on 2026-12-07, and proposes 2 tokens a round (`--mtp-from-model` builds it from the layer in the model's own file). DFlash 2, RadixArk's drafter for this model (0.8 GB), proposes up to 8 a round and leads on predictable text such as JSON. With both on the PC, DFlash 2 drafts; Drafting on the Models page also offers Auto, which takes turns between them by the text, the MTP drafter alone, or off. Either drafter's output head reads only the 33,044 most useful rows of the vocabulary, and the check still scores all of it.
 5. **The KV cache takes as little memory as the context allows.** It is INT8 while it fits a small share of the VRAM, about 20K tokens on 8 GB. Past that it is 4-bit and all in VRAM, up to 128K on 8 GB: NVFP4 on the RTX 50 series, the format Qwen4 was trained for, and q4_0 on other cards. Past that too it is INT8 again, with a window of recent tokens in VRAM (`--kv-resident`) and the rest in RAM, whose copy only grows as the conversation reaches it.
 
 The model is computed as the GGUF holds it, with no pruning and no requantizing: only the drafter's experts are 2-bit. Every draft is checked by the model, so drafting doesn't change the answer. The one exception is a near tie between two tokens, where the different window shapes can round the other way.

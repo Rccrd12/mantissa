@@ -36,6 +36,8 @@ llama.cpp with an F16 cache - it needs RAM for the whole file.
 --arm NAME:VAR=VALUE[,VAR=VALUE...] (repeatable): one more Mantissa run with those environment variables, scored against
 `ref` and against `mantissa` - an engine option that changes the answers, measured on the same texts (Fast routing:
 --arm tail:MANTISSA_FAST_ROUTING=tail; bench/fast-routing.md).  --no-llama-q4 leaves out the llama.cpp q4_0 run.
+--kv config: Mantissa with its config's own KV cache (what the app runs: NVFP4 in the Qwen4 setup, where some prompt
+kernels differ from q4_0's) instead of q4_0; --kv <type> any other.  The `llama` run keeps q4_0 either way.
 """
 from __future__ import annotations
 
@@ -79,7 +81,7 @@ RUNS = ("ref", "llama", "mantissa")
 PAIRS = (("ref", "llama"), ("ref", "mantissa"), ("llama", "mantissa"))
 LLAMA_OT = r"exps=CPU"           # the routed experts in RAM, the rest on the GPU (llama.cpp's -ot / -ncmoe 40)
 # the config's flags that only the server or the drafters use, with their value count (dropped for a teacher-forced run)
-DROP_FLAGS = {"--mtp": 1, "--dflash2": 1, "--dflash2-vocab": 1, "--dflash2-t": 1, "--dflash2-weights": 1,
+DROP_FLAGS = {"--mtp": 1, "--dflash2": 1, "--dflash2-vocab": 1, "--dflash2-t": 1, "--dflash2-weights": 1, "--dflash2-tap": 1,
               "--draft-switch": 0, "--spec-min-p": 1, "--mtp-max-t": 1, "--vision": 0, "--prompt-cache": 1,
               "--prompt-cache-every": 1, "--decode-cache-every": 1, "--short-read": 1, "--parallel": 1,
               "--kv": 1, "--kv-resident": 1, "--kv-streaming": 1, "--max-context": 1, "--max-new": 1,
@@ -203,6 +205,21 @@ def find_config(given: str | None) -> Path:
     sys.exit("mantissa-qwen4-35b.json not found (" + ", ".join(map(str, cands)) + "): pass --config")
 
 
+# Mantissa's KV cache in these runs: q4_0 (the default, as every report before --kv), another --kv value, or "config"
+# for the config's own (the engine's default when the config sets none)
+MANTISSA_KV = "q4_0"
+
+
+def mantissa_kv(cfg: dict) -> str | None:
+    if MANTISSA_KV != "config":
+        return MANTISSA_KV
+    src = list(cfg["args"])
+    for i, a in enumerate(src[:-1]):
+        if a == "--kv":
+            return str(src[i + 1])
+    return None
+
+
 def mantissa_cmd(cfg: dict, ids_file: Path, dump: Path, n: int, every: int, until: int) -> list[str]:
     """The engine's teacher-forced run: the config's settings without the server's and the drafters', a 4-bit KV
     cache all in VRAM, the prompt's logits every `every` positions, positions >= `until` through the decode path."""
@@ -216,7 +233,10 @@ def mantissa_cmd(cfg: dict, ids_file: Path, dump: Path, n: int, every: int, unti
         args.append(a)
         i += 1
     ctx = (n + 64 + 1023) // 1024 * 1024
-    args += ["--kv", "q4_0", "--kv-streaming", "off", "--max-context", str(ctx), "--max-new", "1", "--greedy",
+    kv = mantissa_kv(cfg)
+    if kv is not None:
+        args += ["--kv", kv]
+    args += ["--kv-streaming", "off", "--max-context", str(ctx), "--max-new", "1", "--greedy",
              "--tokens-file", str(ids_file), "--dump-logits", str(dump), "--logits-stride", str(every),
              "--prefill-until", str(until)]
     return [str(cfg["exe"])] + args
@@ -423,7 +443,13 @@ def main(argv=None) -> int:
     ap.add_argument("--arm", action="append", default=[], metavar="NAME:VAR=VALUE[,...]",
                     help="one more Mantissa run with these environment variables, scored against ref and mantissa")
     ap.add_argument("--no-llama-q4", action="store_true", help="leave out llama.cpp with a q4_0 cache")
+    ap.add_argument("--kv", default="q4_0", help="Mantissa's KV cache: q4_0 (default), another --kv value, or config "
+                                                  "(the config's own: what the app runs)")
     a = ap.parse_args(argv)
+    global MANTISSA_KV
+    MANTISSA_KV = a.kv
+    kv_label = "Mantissa " + ("its config's" if a.kv == "config" else a.kv) + " KV"
+    LABEL["mantissa"] = kv_label
     ARMS.clear()
     for spec in a.arm:
         try:
@@ -431,7 +457,7 @@ def main(argv=None) -> int:
         except ValueError as e:
             ap.error(str(e))
         ARMS[name] = env
-        LABEL[name] = "Mantissa q4_0 KV, " + name + " (" + ",".join(f"{k}={v}" for k, v in env.items()) + ")"
+        LABEL[name] = kv_label + ", " + name + " (" + ",".join(f"{k}={v}" for k, v in env.items()) + ")"
 
     want = a.segments.split(",")
     SEGMENTS = [s for s in SEGMENTS if s[0] in want]

@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))   # runnable from the r
 
 import dflash2_bench as DB
 import draft_modes_chart as DC
+import draft_modes_warm as DW
 
 
 class ConfigArgs(unittest.TestCase):
@@ -19,6 +20,32 @@ class ConfigArgs(unittest.TestCase):
         self.assertEqual(DB.config_args(args), ["--pack", "P", "--native", "G", "--prefill", "2048", "--kv", "q4_0",
                                                 "--max-context", "65536", "--expert-profile", "E"])
 
+
+
+class WarmArms(unittest.TestCase):
+    """tools/draft_modes_warm.py: each arm is the setup's config with Drafting set as the Models page sets it."""
+
+    def test_each_arm_is_its_setting(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from serve import models as M
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "mtp").mkdir()
+            (d / "mtp" / "dense.txt").write_text("d\n")
+            (d / "df").mkdir()
+            (d / "df" / "model.safetensors").write_bytes(b"d" * 2000)
+            cfg = {"exe": "/b/mantissa", "installer": {"family": "qwen", "qwen_quant": "qwen4-35b"},
+                   "args": ["--pack", str(d), "--max-context", "65536", "--mtp", str(d / "mtp"), "--dflash2",
+                            str(d / "df"), "--dflash2-t", "4", M.DRAFT_SWITCH]}
+            for arm, setting in DW.ARMS.items():
+                self.assertEqual(M.settings_of(DW.arm_config(cfg, setting))["draft"], setting, arm)
+
+    def test_requests(self):
+        greedy = DW.request("code", "x")
+        self.assertEqual((greedy["max_tokens"], greedy["temperature"], greedy["reasoning_effort"]), (384, 0, "none"))
+        prose = DW.request("bprose", "x")
+        self.assertEqual((prose["max_tokens"], prose["temperature"], prose["seed"]), (1200, 0.6, 1))
+        self.assertEqual(DW.request("bstruct", "x")["max_tokens"], 8192)
 
 class Chart(unittest.TestCase):
     def test_medians_and_svg(self):

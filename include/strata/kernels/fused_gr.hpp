@@ -56,4 +56,18 @@ constexpr int kFusedGrMaxT = 8;
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
 
+/// The kernels of the multi-token read, by window size (index T - 1); every choice writes the same bits.
+///   down: 0 the tiled kernel, 1 / 2 / 4 the q-split kernel with that many rows a block
+///   up:   0 the up step of MANTISSA_HC_UP_REG, 4 / 8 / 16 the one that loads that many rows' weights at once
+///   norm: 0 the norm that reads xn back, 1 the one that keeps it in registers
+/// MANTISSA_HC_DOWN_QS, MANTISSA_HC_UP_PF (one number, or eight separated by commas, one a window size) and
+/// MANTISSA_HC_NORM_REG set them at the start; `fused_gr_set_choice` changes them for the tests and the bench.
+struct FusedGrChoice {
+    int down[kFusedGrMaxT];
+    int up[kFusedGrMaxT];
+    int norm;
+};
+FusedGrChoice fused_gr_choice();
+void fused_gr_set_choice(const FusedGrChoice& c);
+
 }  // namespace strata::kernels

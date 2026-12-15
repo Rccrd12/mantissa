@@ -55,6 +55,7 @@
 #include "strata/program/conv_cache.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_switch.hpp"
+#include "strata/spec/accept_switch.hpp"
 #include "strata/spec/rate_switch.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/cvec.hpp"
@@ -266,7 +267,7 @@ struct Options {
     bool vram_reserve_given = false;   ///< --vram-reserve-mib on the command line
     /// Plan v0.3 P5: batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
-    /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  Every expert a chunk
+    /// `--prefill auto`: the largest chunk (up to 16384) whose buffers the expert cache can lend.  Every expert a chunk
     /// routes to is streamed once per chunk, so a bigger chunk streams fewer bytes per token (the "ubatch" effect).
     bool prefill_auto = false;
     std::string prefill_arg;           ///< `--prefill` as given
@@ -295,7 +296,16 @@ struct Options {
     /// the window at that many rows (a measurement); 0 = the cost-aware window.
     std::string dflash2, dflash2_vocab;
     int dflash2_t = 0;
+    /// --draft-conf C: a DFlash 2 window ends at the first draft whose chance, with every draft before it, of holding
+    /// falls below C.  0 (default): the cost-aware window alone.  `auto` (-1): by the expert cache's slots, as Strata
+    /// sets it - on a small card every draft that fails fans out to experts the cache lacks: 0.8 under 3000 slots, 0.7
+    /// under 7500, 0.5 under 12000, then 0.35.
+    double draft_conf = 0.0;
+    bool dflash2_q4 = false;     ///< --dflash2-weights q4: rounded to Q4_0 (about half of Q8_0's VRAM)
     bool dflash2_bf16 = false;   ///< --dflash2-weights bf16: the drafter's projections in the checkpoint's BF16
+    /// --dflash2-tap: which tensor of each target layer the drafter reads, -1 (auto) as its checkpoint was trained,
+    /// 0 the next layer's block input, 1 the layer's completed output
+    int dflash2_tap = -1;
     /// --draft-switch (--serve): both --mtp and --dflash2 loaded, and each round drafted by the one that has been
     /// committing more tokens a millisecond on this text (strata/spec/draft_switch.hpp)
     bool draft_switch = false;
@@ -464,12 +474,16 @@ void usage() {
                  "  --dflash2 DIR        draft with the DFlash 2 block drafter in DIR (config.json, model.safetensors)\n"
                  "                       instead of the MTP; its head scores --mtp DIR's draft_vocab.bin (--dflash2-vocab\n"
                  "                       FILE).  The window is the cost-aware one, at most --spec rows (--dflash2-t N fixes it)\n"
+                 "  --draft-conf C|auto  end a DFlash 2 window where its drafts' chance of all holding falls below C\n"
+                 "                       (default 0: off; auto: by the expert cache's slots, 0.8 on an 8 GB card)\n"
                  "  --draft-switch       with --mtp and --dflash2: keep both drafters and let each round draft\n"
                  "                       with the one that pays on this text (the MTP's windows: --mtp-max-t, default 3)\n"
                  "  --draft-log FILE     one line per decode window: W pos T accepted lookup | drafts | target tokens |\n"
                  "                       the drafter's chances (the CLI's decode)\n"
-                 "  --dflash2-weights q8|bf16  the drafter's projections rounded to Q8_0 (default) or in the checkpoint's\n"
-                 "                       BF16 with unrounded activations (about twice the VRAM)\n"
+                 "  --dflash2-weights q8|q4|bf16  the drafter's projections rounded to Q8_0 (default), to Q4_0 (about half\n"
+                 "                       the VRAM) or in the checkpoint's BF16 with unrounded activations (about twice)\n"
+                 "  --dflash2-tap auto|output|block-input  what the drafter reads of each target layer: auto (default)\n"
+                 "                       as its checkpoint was trained, the block input for Qwen4's, the output otherwise\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
@@ -478,7 +492,7 @@ void usage() {
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
-                 "                       the largest chunk up to 8192 whose buffers the expert cache can lend\n"
+                 "                       the largest chunk up to 16384 whose buffers the expert cache can lend\n"
                  "  --no-pool            skip the CPU expert pool (the GPU-only floor)\n"
                  "  --sync-every-layer   debug: synchronise after every layer\n"
                  "  --ple-gguf PATH      the n-gram/PLE shard.  WITHOUT IT LAYER 1's PLE IS SILENTLY SKIPPED,\n"
@@ -737,21 +751,32 @@ bool switch_trace() {
 }
 // MANTISSA_DRAFT_RULE=rate: --draft-switch chooses by measured rates (RateSwitch: DFlash 2 home, the MTP's shadow on
 // its rounds); =shadow: DFlash 2 always, the shadow measured all the same (a calibration: against DFlash 2 alone its
-// cost, against the MTP alone its estimate); unset, the previous policy (DraftSwitch)
-int rate_rule() {   // 0 the previous policy, 1 rate, 2 shadow
+// cost, against the MTP alone its estimate); =mtp: the MTP always, both loaded (the real rate a shadow estimates, in the
+// same config); =accept: each drafter's own tokens a round decide (AcceptSwitch, no shadow); unset, the previous policy
+// (DraftSwitch)
+int rate_rule() {   // 0 the previous policy, 1 rate, 2 shadow, 3 mtp, 4 accept
     static const int on = [] {
         const char* v = std::getenv("MANTISSA_DRAFT_RULE");
-        return v == nullptr ? 0 : std::strcmp(v, "rate") == 0 ? 1 : std::strcmp(v, "shadow") == 0 ? 2 : 0;
+        return v == nullptr ? 0 : std::strcmp(v, "rate") == 0 ? 1 : std::strcmp(v, "shadow") == 0 ? 2 : std::strcmp(v, "mtp") == 0 ? 3 : std::strcmp(v, "accept") == 0 ? 4 : 0;
     }();
     return on;
 }
-// MANTISSA_SHADOW_EVERY=k: the MTP's shadow on every k-th DFlash 2 round only (1, every one, by default)
+// MANTISSA_SHADOW_EVERY=k: the MTP's shadow on every k-th DFlash 2 round only (every 2nd by default)
 int shadow_every() {
     static const int k = [] {
         const char* v = std::getenv("MANTISSA_SHADOW_EVERY");
-        return v != nullptr && std::atoi(v) > 1 ? std::atoi(v) : 1;
+        return v != nullptr && std::atoi(v) >= 1 ? std::atoi(v) : 2;
     }();
     return k;
+}
+// MANTISSA_DFLASH2_DEFER=0 (a check): with both drafters, DFlash 2 takes every round's rows at once, as before the
+// deferred commit
+bool dflash2_defer() {
+    static const bool on = [] {
+        const char* v = std::getenv("MANTISSA_DFLASH2_DEFER");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
 }
 bool fault_trace_on() {
     static const bool on = std::getenv("MANTISSA_FAULT_TRACE") != nullptr;
@@ -807,6 +832,27 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
         std::fwrite(ids, sizeof(int32_t), (size_t) k, t->routing);
         std::fwrite(weights, sizeof(float), (size_t) k, t->routing);
     }
+}
+
+/// The verifier's guess of the next layer's experts: their reads from the file start while this layer computes.
+void drive_prefetch(void* user, int64_t layer, const int32_t* ids, int64_t n) {
+    Drive* t = (Drive*) user;
+    if (t->d.src != nullptr) t->d.src->prefetch(layer, ids, n);
+}
+
+/// The DFlash 2 drafter's commit of a window's rows, recorded in the window's graph (Verifier::set_dflash2_commit).
+bool df_tap_commit(void* ctx, int n, const int32_t* pos_dev, cudaStream_t s, std::string& err) {
+    return ((strata::core::Dflash2Drafter*) ctx)->record_commit(n, pos_dev, s, err);
+}
+/// The kept rows [0, n) of the window at `pos` join the drafter's context: booked when the window's graph committed
+/// them already, committed on `s` otherwise.
+bool df_keep(strata::core::Dflash2Drafter& df, const strata::core::Verifier& ver, int n, int64_t pos, const int32_t* toks,
+             cudaStream_t s, std::string& err) {
+    if (ver.taps_committed()) {
+        df.book(n, pos, toks);
+        return true;
+    }
+    return df.commit(0, n, pos, toks, s, err);
 }
 
 /// Plan v0.3 P6: the pool for a verify window.
@@ -882,6 +928,20 @@ struct GpuStage {
     bool adapt_live = false;                             ///< swaps of this request are in flight on it
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
 };
+
+/// MANTISSA_LOOKUP_ALONE (on by default): with drafting off, prompt lookup drafts on its own (see where `o.spec` is
+/// widened for it).  0: the lookup only where the MTP's first guess agrees, as before.
+bool lookup_alone_wanted() {
+    static const bool on = [] { const char* v = std::getenv("MANTISSA_LOOKUP_ALONE"); return v == nullptr || std::atoi(v) != 0; }();
+    return on;
+}
+
+/// MANTISSA_LOOKUP_MAX_T (unset: 2 more than the MTP's windows): prompt-lookup windows up to this many tokens, at most
+/// 8 (kVerifyMaxT), never fewer than the MTP's.  The draft policy still takes a long window only where it pays.
+int lookup_max_t_wanted(int mtp_t) {
+    static const int v = [] { const char* e = std::getenv("MANTISSA_LOOKUP_MAX_T"); return e ? std::atoi(e) : 0; }();
+    return std::min(v > 0 ? std::max(v, mtp_t) : mtp_t + 2, 8);   // kVerifyMaxT
+}
 
 // ---- issue #31: what the watchdog prints before it stops a stalled engine
 struct MemSample {
@@ -1789,14 +1849,27 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2-vocab") o.dflash2_vocab = next("--dflash2-vocab");
         else if (a == "--draft-switch") o.draft_switch = true;
         else if (a == "--dflash2-t") o.dflash2_t = std::max(0, std::atoi(next("--dflash2-t")));
+        else if (a == "--draft-conf") {
+            const std::string v = next("--draft-conf");
+            o.draft_conf = v == "auto" ? -1.0 : std::atof(v.c_str());
+        }
         else if (a == "--draft-log") o.draft_log = next("--draft-log");
         else if (a == "--dflash2-weights") {
             const std::string v = next("--dflash2-weights");
-            if (v != "q8" && v != "bf16") {
-                std::fprintf(stderr, "--dflash2-weights takes q8 or bf16\n");
+            if (v != "q8" && v != "q4" && v != "bf16") {
+                std::fprintf(stderr, "--dflash2-weights takes q8, q4 or bf16\n");
                 return 2;
             }
             o.dflash2_bf16 = v == "bf16";
+            o.dflash2_q4 = v == "q4";
+        }
+        else if (a == "--dflash2-tap") {
+            const std::string v = next("--dflash2-tap");
+            if (v != "auto" && v != "output" && v != "block-input") {
+                std::fprintf(stderr, "--dflash2-tap takes auto, output or block-input\n");
+                return 2;
+            }
+            o.dflash2_tap = v == "auto" ? -1 : v == "output" ? 1 : 0;
         }
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
@@ -2050,8 +2123,16 @@ int main(int argc, char** argv) {
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
+        o.spec = lookup_max_t_wanted(o.spec);   // (MANTISSA_LOOKUP_MAX_T: longer lookup windows)
     }
+    // Drafting off (--mtp-max-t 1, no DFlash 2): prompt lookup is the only drafter, as in Strata with its drafting off -
+    // the MTP no longer runs a round for a first guess that only gated the lookup, a lookup is taken without it when
+    // the policy finds it pays, and its windows go up to 8 tokens (MANTISSA_LOOKUP_MAX_T says otherwise).  The verifier
+    // checks every draft, so the same tokens: on the A100 as a 24 GB card, windows up to 8, 112.2 / 117.9 tok/s (mixed /
+    // code) instead of 108.8 / 114.2, the same answers.  (The app's Drafting off runs --spec 3, which gave 5.)
+    // MANTISSA_LOOKUP_ALONE=0: as before.
+    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 1 && o.dflash2.empty() && lookup_alone_wanted())
+        o.spec = std::getenv("MANTISSA_LOOKUP_MAX_T") ? lookup_max_t_wanted(o.spec) : 8;   // kVerifyMaxT
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
         if (o.no_ple || o.ple_gguf.empty()) {
@@ -2765,14 +2846,24 @@ int main(int argc, char** argv) {
     strata::core::ExpertSource* srcp = nullptr;
     // v1.1.32: a native pack without experts.bin whose experts this PC's RAM cannot hold reads them straight from
     // the model's GGUF - VRAM, then RAM, then the SSD
+    // (with the KV copy that grows still to come: it was pinned whole, before this choice, until it grew)
+    const bool arena_ok =
+        strata::core::arena_fits(strata::kernels::cpu::expert_layout().total + strata::core::qsa_kv_host_pending());
+    const bool has_experts_bin = std::filesystem::exists(std::filesystem::path(o.pack) / "experts.bin");
+    // A pack that also ships experts.bin (Strata's setup writes one) whose experts this PC's RAM cannot hold reads them
+    // from the GGUF too: the whole arena was loaded anyway, 33 GiB of Qwen3.8 into 18 GiB of free RAM, and the PC paged.
     const bool gguf_capable = native_pack && !o.mmap_experts && !o.native_preset.empty() &&
-                              !std::filesystem::exists(std::filesystem::path(o.pack) / "experts.bin") &&
+                              (!has_experts_bin || !arena_ok) &&
                               !strata::kernels::cpu::expert_layout().gguf_off.empty();
     const bool from_gguf = gguf_capable &&
-        (o.experts_from_gguf == "on" ||
-         (o.experts_from_gguf == "auto" &&
-          // (with the KV copy that grows still to come: it was pinned whole, before this choice, until it grew)
-          !strata::core::arena_fits(strata::kernels::cpu::expert_layout().total + strata::core::qsa_kv_host_pending())));
+        (o.experts_from_gguf == "on" || (o.experts_from_gguf == "auto" && !arena_ok));
+    // Neither fits nor has GGUF offsets but has experts.bin: through the OS cache (--mmap-experts) rather than an arena
+    // larger than the RAM.
+    if (!from_gguf && !o.mmap_experts && has_experts_bin && !arena_ok && o.experts_from_gguf != "off") {
+        o.mmap_experts = true;
+        std::fprintf(stderr, "mantissa generate: the experts do not fit in this PC's free RAM: read through the OS "
+                             "cache (--mmap-experts)\n");
+    }
     if (from_gguf) {
         // the misses read unbuffered on Windows too (Linux always tries O_DIRECT): through the mapping they went into
         // the page cache and the working set, which a 16 GB PC has no room for - the RAM tier is the cache; the 16 GB
@@ -3037,12 +3128,26 @@ int main(int argc, char** argv) {
     }
     // the block drafter, before the expert cache is sized around what is left
     strata::core::Dflash2Drafter dflash2;
+    // --draft-conf: the DFlash 2 window cut where the product of the drafter's own chances for drafts 0..i falls below
+    // the threshold - the selector's probabilities as they come, as Strata reads them.  (The policy's calibrated chain
+    // sits well below them: cut on it at 0.8, a chat drafted 14 tokens where Strata drafts 128 and keeps 88% of them.)
+    auto conf_cut = [&o](const float* conf, int T, int64_t slots) -> int {
+        double c = o.draft_conf;
+        if (c < 0.0) c = slots >= 12000 ? 0.35 : slots >= 7500 ? 0.5 : slots >= 3000 ? 0.7 : 0.8;
+        if (c <= 0.0) return T;
+        int t = 1;
+        double chain = 1.0;
+        while (t < T && (chain *= (double) conf[t - 1]) >= c) ++t;
+        return t;
+    };
     if (!o.dflash2.empty()) {
         if (!native_head.loaded() || !native_pack) {
             std::fprintf(stderr, "mantissa generate: --dflash2 needs a native pack and its native head\n");
             return 2;
         }
         dflash2.set_bf16(o.dflash2_bf16);
+        dflash2.set_q4(o.dflash2_q4);
+        dflash2.set_tap(o.dflash2_tap);
         if (!dflash2.load(o.dflash2, g, &native_head, o.dflash2_vocab, err)) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
@@ -3095,6 +3200,21 @@ int main(int argc, char** argv) {
                     if (k_for(c) + keep <= sl) return true;
                 return false;
             };
+            // What a serve allocates after the cache whatever the prompt path does - the drafter's head (~140 MiB of
+            // Qwen3.8's DFlash 2 or MTP vocabulary) and ~192 MiB of cuBLAS and staging state - on top of the reserve, as
+            // Strata prices them: Qwen3.8 + DFlash 2 on the 8 GB laptop kept 331 MiB free and its third prompt, the first
+            // to use another expert type, failed out of memory in the prompt path.
+            {
+                const bool drafter = dflash2.on() || !o.mtp.empty();
+                const int64_t after_mib = 192 + (drafter ? 160 : 0);
+                const int64_t less = (after_mib << 20) / blob;
+                if (less > 0 && slots > less + 8) {
+                    std::fprintf(stderr, "mantissa generate: %lld MiB for what loads after the cache (%sbuffers): %lld -> %lld "
+                                         "slots\n", (long long) after_mib, drafter ? "the draft head, " : "",
+                                 (long long) slots, (long long) (slots - less));
+                    slots -= less;
+                }
+            }
             if (!can_lend(slots)) {
                 const int64_t own_mib = (int64_t) (strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_auto ? 1024 : o.prefill_chunk) >> 20);
                 // (measured on an 8 GB card at --prefill 512 --spec 4: the prompt path took its bytes_needed + ~180 MiB of
@@ -3647,6 +3767,30 @@ int main(int argc, char** argv) {
     }
 
     mem_mark("the expert cache and the graphs");
+    // The n-gram table into RAM when it fits next to everything above (the experts' RAM, the VRAM tier's copies,
+    // the graphs) with room to spare: each verify window then copies its rows out of RAM instead of waiting for the
+    // drive (on Colab's disk 1-6 ms a window, the whole gap to Strata on mixed prompts).  Read on a thread of its own
+    // while the rows keep coming from the drive.  MANTISSA_PLE_RAM=0 never, =1 whenever the RAM can be allocated.
+    if (!o.ple_gguf.empty() && ple_table.is_open()) {
+        const char* pr = std::getenv("MANTISSA_PLE_RAM");
+        // (Low memory, MANTISSA_SPILL=1, keeps the RAM for the PC's other programs: the table stays on the drive)
+        const char* sp = std::getenv("MANTISSA_SPILL");
+        const bool low_memory = sp != nullptr && *sp != 0 && std::atoi(sp) != 0;
+        const int want = pr != nullptr && *pr != 0 ? std::atoi(pr) != 0 : low_memory ? 0 : -1;
+        const unsigned long long table_mib = ple_table.table_bytes() >> 20;
+        const unsigned long long spare_mib = 6144 + (strata::core::qsa_kv_host_pending() >> 20);
+        const unsigned long long avail_mib = mem_sample().avail_mib;
+        if (want == 1 || (want == -1 && avail_mib >= table_mib + spare_mib)) {
+            if (ple_table.load_ram(err))
+                std::fprintf(stderr, "mantissa generate: n-gram table: reading its %.2f GiB into RAM (%.2f GiB available)\n",
+                             table_mib / 1024.0, avail_mib / 1024.0);
+            else
+                std::fprintf(stderr, "mantissa generate: n-gram table stays on the drive: %s\n", err.c_str());
+        } else if (want == -1) {
+            std::fprintf(stderr, "mantissa generate: n-gram table stays on the drive: %.2f GiB available, %.2f GiB needed "
+                                 "to hold it in RAM\n", avail_mib / 1024.0, (table_mib + spare_mib) / 1024.0);
+        }
+    }
     std::fprintf(stderr, "mantissa generate: session is up (engine %s)\n", STRATA_VERSION);
     auto run_head = [&](void* stream) -> bool {
         if (!native_head.loaded())
@@ -4159,12 +4303,18 @@ int main(int argc, char** argv) {
                                      : (uint64_t) (xcache.slots() - first) *
                                            (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
     };
+    // A request's chunk: its tokens rounded up to 256 when they fit in one, else the equal cut the prompt path will
+    // read them in (Prefill::equal_cut) rounded up to 256.  21K tokens are read as 3 x 7,024 at any chunk from 7,024
+    // to 10,534, and a bigger chunk's slots only took resident experts away: on the 8 GB laptop 10,496 borrowed 2,356
+    // slots and read 21K at 2,748 tok/s, 8,192 borrowed 1,972 and read it at 2,828.
     auto request_chunk = [](int64_t tokens, int64_t max_chunk) -> int64_t {
         if (tokens <= 0 || max_chunk <= 0) return 0;
-        const int64_t rounded = tokens > std::numeric_limits<int64_t>::max() - 255
-                                    ? tokens
-                                    : ((tokens + 255) / 256) * 256;
-        return std::min(max_chunk, rounded);
+        const auto up256 = [](int64_t t) {
+            return t > std::numeric_limits<int64_t>::max() - 255 ? t : ((t + 255) / 256) * 256;
+        };
+        const int64_t rounded = up256(tokens);
+        if (rounded <= max_chunk) return rounded;
+        return std::min(max_chunk, up256(strata::prefill::Prefill::equal_cut(tokens, max_chunk)));
     };
     // The prompt path's chunk and the slots it borrows for its buffers: the requested chunk halved until it fits,
     // or with --prefill auto the largest of kAutoChunks whose buffers take at most kAutoLendPct % of the slots (a
@@ -4177,7 +4327,14 @@ int main(int argc, char** argv) {
     // streams in four times as often as at 2048.  Keeping 39, it lends 257 for chunks of 1024: 784-817 tok/s.
     const auto lend_keep = [&]() -> int64_t { return std::min<int64_t>(128, std::max<int64_t>(16, xcache.slots() / 8)); };
     auto plan_lend = [&](int64_t& chunk) -> int64_t {
-        static constexpr int64_t kAutoChunks[] = {8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256};
+        static constexpr int64_t kAutoChunks[] = {16384, 12288, 8192, 6144, 4096, 3072, 2048, 1536, 1024, 768, 512, 256};
+        // The largest auto chunk: 16384 (each chunk streams every expert it routes to once, so fewer chunks copy less;
+        // a 21K-token prompt in 2 chunks instead of 3).  MANTISSA_PREFILL_AUTO_MAX: a lower one (8192: as before).
+        static const int64_t kAutoMax = [] {
+            const char* v = std::getenv("MANTISSA_PREFILL_AUTO_MAX");
+            const int64_t m = v ? (int64_t) std::atoll(v) : 16384;
+            return std::max<int64_t>(256, std::min<int64_t>(16384, m)) / 256 * 256;
+        }();
         // at 8192-token chunks nearly every expert streams anyway, so a lent slot costs little: 90% when the
         // copies are DMA from pinned RAM (Q2_0 8192 + a 384-slot ring: 1283 tok/s), 85% when host copies are the
         // limit (lending more only streams more through them).  MANTISSA_PREFILL_LEND_PCT overrides (tuning).
@@ -4188,9 +4345,26 @@ int main(int argc, char** argv) {
         }();
         auto slots_for = lend_slots;
         if (o.prefill_auto) {
-            for (const int64_t c : kAutoChunks) {
-                const int64_t k = slots_for(c);
-                if (k + lend_keep() <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots()) { chunk = c; return k; }
+            const auto fits = [&](int64_t c, int64_t& k) {
+                k = slots_for(c);
+                return k + lend_keep() <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots();
+            };
+            // The largest chunk on a 256-token grid between two of kAutoChunks (Basalt sizes its chunk the same way):
+            // the list alone fell from 6144 to 4096 on the 8 GB laptop once #137 left room for the drafter (2,622
+            // slots, not 2,924), and 21K-token prompts read 4.6% slower.  MANTISSA_PREFILL_GRID=0: the list (the A/B).
+            static const bool grid = [] { const char* v = std::getenv("MANTISSA_PREFILL_GRID"); return v == nullptr || v[0] != '0'; }();
+            for (size_t i = 0; i < sizeof kAutoChunks / sizeof kAutoChunks[0]; ++i) {
+                const int64_t c = kAutoChunks[i];
+                int64_t k = 0;
+                if (c > kAutoMax || !fits(c, k)) continue;
+                if (grid && i > 0) {   // c fits and the one above does not: the grid steps between them, from the top
+                    for (int64_t t = std::min(kAutoChunks[i - 1], kAutoMax + 256) - 256; t > c; t -= 256) {
+                        int64_t kt = 0;
+                        if (fits(t, kt)) { chunk = t; return kt; }
+                    }
+                }
+                chunk = c;
+                return k;
             }
             return 0;
         }
@@ -4201,12 +4375,16 @@ int main(int argc, char** argv) {
         return 0;
     };
     if (o.serve) {
-        if (o.spec < 2 || (o.mtp.empty() && !dflash2.on()) || o.prefill_chunk <= 0 ||
-            (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
-            std::fprintf(stderr, "mantissa serve: needs --spec T, --mtp DIR and --prefill CHUNK (and a fillable "
-                                 "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
+        if (o.spec < 2 || o.prefill_chunk <= 0 || (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
+            std::fprintf(stderr, "mantissa serve: needs --spec T and --prefill CHUNK (and a fillable --expert-cache; "
+                                 "the graphed hit path additionally needs --expert-profile P)\n");
             return 2;
         }
+        // No drafter (a model whose files ship no MTP block, no --dflash2): one token a window, and the windows of
+        // the prompt lookup (--suffix-draft) when the text repeats an earlier stretch.
+        if (o.mtp.empty() && !dflash2.on())
+            std::fprintf(stderr, "mantissa serve: no drafter: one token a window%s\n",
+                         o.suffix_draft > 0 ? ", longer ones from prompt lookup" : "");
         strata::prefill::Prefill sp;
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
@@ -4367,7 +4545,7 @@ int main(int argc, char** argv) {
                           " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
             std::fprintf(stderr, "mantissa serve: layer split: layers %s, one hand-off per window\n", plan_s.c_str());
         }
-        const bool s_mtp = !o.mtp.empty(), s_df = dflash2.on();
+        const bool s_mtp = !o.mtp.empty(), s_df = dflash2.on(), s_none = !s_mtp && !s_df;
         if (s_mtp && s_df && o.dflash2_vocab == o.mtp + "/draft_vocab.bin")   // (--draft-switch: one copy of the head)
             mtp.share_head(dflash2.base_head(), dflash2.base_ids(), dflash2.base_rows());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err) ||
@@ -4375,10 +4553,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa serve: %s\n", err.c_str());
             return 1;
         }
+        // every expert in VRAM (a card that holds the model): the windows plan on the device and never ring the host
+        // (the verifier reads the table before each window; one GPU, the whole model only)
+        if (!host_res.empty()) ver.set_residency(host_res.data());
+        if (from_gguf && n_stages == 1) ver.set_prefetch(&drive_prefetch);   // (the pool's user is &drive)
         if (s_df) {   // the windows and the prompt chunks write the block drafter's taps
-            ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets);
+            ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets, dflash2.tap_output());
+            ver.set_dflash2_commit(&df_tap_commit, &dflash2);
             sp.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), strata::core::Dflash2Drafter::kTapRows,
-                                dflash2.config().targets);
+                                dflash2.config().targets, dflash2.tap_output());
         }
         for (int st = 0; st < n_stages && n_stages > 1; ++st) {
             split_drive.plan[st] = stage_ver(st).plan_sink();
@@ -4859,6 +5042,11 @@ int main(int argc, char** argv) {
         const int S = o.spec;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
         if (S_mtp < S && s_mtp) mtp.set_max_drafts(S_mtp - 1);
+        // drafting off with MANTISSA_LOOKUP_ALONE=1: no MTP round, the lookup alone (o.spec widened for it above)
+        const bool lookup_alone = s_mtp && !s_df && S_mtp == 1 && o.suffix_draft > 0 && lookup_alone_wanted();
+        if (lookup_alone)
+            std::fprintf(stderr, "mantissa serve: drafting off: prompt lookup drafts alone, windows up to %d tokens "
+                                 "(MANTISSA_LOOKUP_ALONE)\n", S);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
@@ -5539,7 +5727,7 @@ int main(int argc, char** argv) {
                         return false;
                     }
                     if (!ver.commit(T, e) || (s_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e)) ||
-                        (s_df && !dflash2.commit(0, T, q, win.data(), ver.stream(), e)))
+                        (s_df && !df_keep(dflash2, ver, T, q, win.data(), ver.stream(), e)))
                         return false;
                     q += T;
                 }
@@ -5787,10 +5975,13 @@ int main(int argc, char** argv) {
                                                                    : strata::spec::DraftSwitch::kMtp);
             // MANTISSA_DRAFT_RULE=rate: DFlash 2 home, the MTP measured in its shadow on DFlash 2's rounds - its round
             // run from the last verified row, its drafts scored against the tokens committed after
-            const bool by_rate = s_both && rate_rule() != 0;
+            const bool mtp_only = s_both && rate_rule() == 3;
+            const bool by_accept = s_both && rate_rule() == 4;
+            const bool by_rate = s_both && rate_rule() != 0 && !mtp_only && !by_accept;
             const bool shadow_only = by_rate && rate_rule() == 2;
             int64_t df_rounds_seen = 0;   // (MANTISSA_SHADOW_EVERY: the shadow's turn)
             strata::spec::RateSwitch rswitch;
+            strata::spec::AcceptSwitch aswitch;   // (MANTISSA_DRAFT_RULE=accept: per answer, as the others)
             struct Shadow {
                 int64_t pos0 = 0;   // the position its first draft is for
                 int32_t d[16] = {};
@@ -5804,6 +5995,10 @@ int main(int argc, char** argv) {
             double sh_tok_all = 0.0, sh_ms_all = 0.0;   // (the shadow over the whole answer: a calibration's figure)
             double sh_ms = 0.0, take_ms = 0.0, sh_ms_sum = 0.0;   // this round's: the shadow's draft, the wait for DFlash 2's block
             bool df_now = s_df && !s_both;
+            // (the round's place in the MTP's run of rounds, from 1, 0 on DFlash 2's; and whether it is a calibration
+            //  round of the MTP's time)
+            int mtp_run = df_now ? 0 : 1;
+            bool calib_cur = false;
             std::vector<int32_t> sbuf((size_t) S, 0);
             if (o.suffix_draft > 0) {
                 sfx.reset();
@@ -5824,16 +6019,22 @@ int main(int argc, char** argv) {
             // MANTISSA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("MANTISSA_DECODE_TIMING") != nullptr;
             struct DecSnap {
-                double wait, pool, host, plan, actq, jobs, run;
-                int64_t misses, entries, hits, pcie;
+                double wait, pool, host, plan, actq, jobs, run, begin, publish, blob;
+                int64_t misses, entries, hits, pcie, staged, installed, sync_reads, guessed, guessed_used;
             };
             auto dec_snap = [&]() {
                 return DecSnap{ver.ms_wait, ver.ms_pool, ver.ms_host, drive.d.ms_plan, drive.d.ms_actq, drive.d.ms_jobs,
-                               drive.d.ms_run, drive.d.multi_misses, drive.d.multi_entries, drive.d.cache_hits,
-                               drive.d.pcie_experts};
+                               drive.d.ms_run, drive.d.ms_begin, drive.d.ms_publish, drive.d.ms_blob,
+                               drive.d.multi_misses, drive.d.multi_entries, drive.d.cache_hits, drive.d.pcie_experts,
+                               from_gguf ? gguf_src.staged() : 0, from_gguf ? gguf_src.installed() : 0,
+                               from_gguf ? gguf_src.sync_reads() : 0, from_gguf ? gguf_src.prefetched() : 0,
+                               from_gguf ? gguf_src.prefetch_used() : 0};
             };
             const DecSnap ds0 = dec_snap();
             double dt_run = 0, dt_commit = 0, dt_draft = 0, dt_join = 0, dt_adapt = 0;
+            // (MANTISSA_DECODE_TIMING: the commit/emit part, by step - the drafter's context, its next block, the
+            // verifier's commit, the tokens out)
+            double dt_dfc = 0, dt_dfd = 0, dt_vc = 0;
             int64_t dec_windows = 0, dec_T = 0;
             const int64_t decode_hits0 = drive.d.cache_hits;
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
@@ -5862,10 +6063,15 @@ int main(int argc, char** argv) {
                 if (df_now) {   // the block drafter: the cost-aware window over its drafts
                     policy.set_context(p);
                     policy.chain(df_conf.data(), df_n, df_q.data());
-                    T = o.dflash2_t > 0 ? std::min({o.dflash2_t, S, df_n + 1}) : policy.window(df_q.data(), df_n, S);
+                    // (MANTISSA_DFLASH2_T=t, a check: a fixed window, as --dflash2-t, so two runs verify the same windows)
+                    static const int env_t = std::getenv("MANTISSA_DFLASH2_T") ? std::atoi(std::getenv("MANTISSA_DFLASH2_T")) : 0;
+                    const int fixed_t = o.dflash2_t > 0 ? o.dflash2_t : env_t;
+                    T = fixed_t > 0 ? std::min({fixed_t, S, df_n + 1}) : policy.window(df_q.data(), df_n, S);
+                    if (fixed_t <= 0) T = conf_cut(df_conf.data(), T, xcache.slots());
                     for (int i = 0; i < df_n; ++i) drafts[(size_t) i] = df_ids[(size_t) i];
                     if (window_trace()) wt_line = policy.trace_text(df_q.data(), df_n);
                 }
+                if (s_none) T = 1;   // (no drafter: only a lookup window drafts)
                 if (first_window || force_end) T = 1;
                 // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                 // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
@@ -5874,7 +6080,7 @@ int main(int argc, char** argv) {
                 if (o.suffix_draft > 0 && !first_window && !force_end) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
-                    if (k > 0 && sbuf[0] == drafts[0]) {
+                    if (k > 0 && (lookup_alone || s_none || sbuf[0] == drafts[0])) {
                         const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                         if (pk.lookup) { T = pk.t; from_sfx = true; }
                     }
@@ -5882,6 +6088,7 @@ int main(int argc, char** argv) {
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 const long long caps0 = ver.captures();   // (a round that captures its graph: not a cost)
+                const DecSnap rs0 = switch_trace() ? dec_snap() : DecSnap{};   // (the trace's per-round expert figures)
                 if (p + T > o.max_context) break;
                 window[0] = x;
                 for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf[(size_t) i - 1] : drafts[(size_t) i - 1];
@@ -5906,6 +6113,17 @@ int main(int argc, char** argv) {
                 const Clock::time_point tw0 = Clock::now();
                 // A failure in the window (the graph's first use allocates, and the memory may be gone) ends this
                 // request, not the engine: the next request reads its prompt again and runs.
+                // (an MTP draft in flight reads the last window's residuals, which this verify overwrites: every one
+                //  launched is collected in its own round, so one here is a bug, or a round that failed after its
+                //  launch - it is waited for and dropped before the verify, and said in the log)
+                if (mtp.draft_pending()) {
+                    std::string de;
+                    std::vector<int32_t> dd((size_t) S + 32);
+                    std::vector<float> dp((size_t) S + 32);
+                    const bool dok = mtp.draft_collect(dd.data(), de, dp.data());
+                    std::fprintf(stderr, "mantissa serve: BUG? an MTP draft was still in flight at the next verify "
+                                         "(waited for and dropped%s%s)\n", dok ? "" : ": ", dok ? "" : de.c_str());
+                }
                 const bool win_ok = guarded([&] { return ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err); }, err);
                 if (!win_ok || drive.d.failed) {
                     const std::string why = drive.d.failed && drive.d.fail ? drive.d.fail : err;
@@ -5987,20 +6205,47 @@ int main(int argc, char** argv) {
                 bool df_launched = false;
                 // (MANTISSA_DRAFT_RULE=shadow: DFlash 2 drafts whatever next() says - the switch only counts and keeps its
                 //  windows, which may "go to the MTP" inside it; the calibration reads the whole answer's shadow totals)
-                const bool df_next = s_both ? will_draft && (by_rate ? (rswitch.next() == strata::spec::RateSwitch::kDflash2 ||
+                const bool df_pick = s_both ? will_draft && !mtp_only && (by_accept ? aswitch.dflash2() : by_rate ? (rswitch.next() == strata::spec::RateSwitch::kDflash2 ||
                                                                           shadow_only)
                                                                        : dswitch.next() == strata::spec::DraftSwitch::kDflash2)
                                             : s_df;
-                const bool mtp_next = s_mtp && !df_next;
+                // (MANTISSA_DRAFT_RULE=rate/shadow: the MTP's real round time is what a shadow round is scored with, so
+                //  a process that has measured none drafts 8 rounds with it once, early in its first answer: the first 3
+                //  of a run are slow, so 5 count)
+                static int mtp_calib = 8;
+                // (and again after 1024 rounds of DFlash 2 with no MTP round counted, ~40 s of text, so the table follows
+                //  the process's state - ~0.3% of those rounds' time where the MTP is the slower)
+                static long long df_since_mtp = 0;
+                if (mtp_calib == 0 && df_since_mtp >= 1024) mtp_calib = 8, df_since_mtp = 0;
+                // (a calibration's 8 rounds go one after another: the first 3 of a run do not count)
+                static double mtp_tab[strata::spec::DraftPolicy::kBands][33] = {},
+                              mtp_cnt[strata::spec::DraftPolicy::kBands][33] = {};
+                const bool calib_now = by_rate && will_draft && df_pick && mtp_calib > 0 && rounds >= 8;
+                if (calib_now) --mtp_calib;
+                const bool df_next = df_pick && !calib_now;
+                const bool mtp_next = s_mtp && !df_next && !lookup_alone;
+                // (the MTP's shadow this round: launched on its own stream now, before DFlash 2's block is queued on the
+                //  verifier's, so the two run side by side - the verify is done (its tokens are on the host) and the
+                //  MTP's round reads only its residuals and the drafter's own K/V; behind the commit's event it waited
+                //  for the block, ~2.3 ms a shadow round - and collected after the block)
+                const bool sh_now = by_rate && df_next && will_draft && strata::core::Verifier::defer_enabled() &&
+                                    ++df_rounds_seen % shadow_every() == 0;
+                const bool sh_ok = !sh_now || mtp.draft_launch(T, outv.data(), p, a, err, nullptr);
                 int df_caught = 0;   // (--draft-switch: the waiting rows the block drafter took in this round)
+                const Clock::time_point tc0 = Clock::now();
+                Clock::time_point tc1 = tc0;
                 if (s_df) {
                     if (df_now && !from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
-                    // --draft-switch, the MTP drafting next: the kept rows wait for the block drafter's next round
-                    // instead of being keyed into its layers every round (~0.5 ms a round on the laptop, ~2%); they go
-                    // in, 8 at a time, in the round that chooses it
-                    bool ok = s_both && !df_next ? dflash2.defer(a + 1, p, window.data(), ver.stream(), err)
-                                                 : dflash2.catch_up(ver.stream(), err, &df_caught) &&
-                                                       dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
+                    // (the window's graph commits the block drafter's rows beside its last layers, so on the MTP's
+                    //  rounds they no longer wait for its next round: they are booked, or committed here when the window
+                    //  did not, with any rows still waiting from before going in first)
+                    bool ok = ver.taps_committed() ? (dflash2.waiting() == 0 || dflash2.catch_up(ver.stream(), err, &df_caught)) &&
+                                                         df_keep(dflash2, ver, a + 1, p, window.data(), ver.stream(), err)
+                                                   : s_both && !df_next && dflash2_defer()
+                                                         ? dflash2.defer(a + 1, p, window.data(), ver.stream(), err)
+                                                         : dflash2.catch_up(ver.stream(), err, &df_caught) &&
+                                                               dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
+                    tc1 = Clock::now();
                     if (ok && will_draft && df_next) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
                     if (!ok) {
                         if (adapt_thr.joinable()) adapt_thr.join();
@@ -6009,8 +6254,12 @@ int main(int argc, char** argv) {
                     }
                 }
                 const bool defer = will_draft && (s_mtp || s_df) && strata::core::Verifier::defer_enabled();
+                const Clock::time_point tc2 = Clock::now();
+                if (s_df) { dt_dfc += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+                            dt_dfd += std::chrono::duration<double, std::milli>(tc2 - tc1).count(); }
                 if (!ver.commit(a + 1, err, defer) ||
-                    (defer && mtp_next && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
+                    (defer && mtp_next && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event())) ||
+                    !sh_ok) {
                     if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
                     std::fflush(stdout);
@@ -6019,14 +6268,20 @@ int main(int argc, char** argv) {
                     cancelled = true;   // the session is between two windows: the next request reads it again
                     break;
                 }
+                dt_vc += std::chrono::duration<double, std::milli>(Clock::now() - tc2).count();
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
                 draft_offered += T - 1;
                 draft_accepted += a;
                 first_window = false;
                 bool eos = false;
+                // the window's lines go out in one write: stdout is unbuffered, and a write to the server's pipe a token
+                // cost ~2.4 ms on Windows (MANTISSA_DECODE_TIMING's "tokens out", Qwen3.8 on the 8 GB laptop)
+                std::string out_lines;
                 for (int i = 0; i <= a && produced_n < max_new && !eos; ++i) {
-                    std::printf("T %d\n", (int) outv[(size_t) i]);
+                    char tl[24];
+                    std::snprintf(tl, sizeof tl, "T %d\n", (int) outv[(size_t) i]);
+                    out_lines += tl;
                     strata::core::progress_beat();
                     ++produced_n;
                     if (o.suffix_draft > 0) sfx.append(outv[(size_t) i]);
@@ -6046,7 +6301,14 @@ int main(int argc, char** argv) {
                         if (sh.seen == sh.n) done = true;
                     }
                     if (!done) break;   // (its next draft's token comes in a later round)
-                    const double ms = sh.ms > 0.0 ? sh.ms : 0.0;
+                    // (its time: the MTP's real rounds' at its window size, the nearest measured, in its context band)
+                    double ms = 0.0;
+                    {
+                        const int b = strata::spec::DraftPolicy::band_of(sh.pos0), ts = sh.n + 1;
+                        for (int d = 0; d < 32 && ms <= 0.0; ++d)
+                            for (const int t : {ts - d, ts + d})
+                                if (t >= 1 && t <= 32 && mtp_cnt[b][t] > 0.0) { ms = mtp_tab[b][t]; break; }
+                    }
                     rswitch.observe_shadow(1 + sh.hit, ms);
                     if (ms > 0.0) sh_tok_all += 1 + sh.hit, sh_ms_all += ms;
                     ++sh_scored;
@@ -6063,7 +6325,8 @@ int main(int argc, char** argv) {
                     const int64_t h = drive.d.cache_hits - decode_hits0;
                     const int64_t look = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused - decode_look0;
                     const int64_t staged = (from_gguf ? gguf_src.staged() + gguf_src.installed() : arena_src.file_reads()) - staged0;
-                    std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=0 "
+                    char sl[512];
+                    std::snprintf(sl, sizeof sl, "STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=0 "
                                 "vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f "
                                 "disk_gb=%.1f draft_acc=%lld draft_off=%lld\n",
                                 nt / std::max(1e-9, el), 1000.0 * el / nt, (double) h / (double) std::max<int64_t>(1, look),
@@ -6076,7 +6339,9 @@ int main(int argc, char** argv) {
                                 (double) xcache.bytes() / 1073741824.0,
                                 std::max(0.0, qwen_all_gb - (double) xcache.bytes() / 1073741824.0 - qwen_ram_gb),
                                 (long long) draft_accepted, (long long) draft_offered);
+                    out_lines += sl;
                 }
+                if (!out_lines.empty()) std::fwrite(out_lines.data(), 1, out_lines.size(), stdout);
                 std::fflush(stdout);
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
@@ -6087,17 +6352,27 @@ int main(int argc, char** argv) {
                                                                  (float) req_spec_min_p);
                 // --draft-switch, DFlash 2 drafting next: the MTP's own cells still take the round's kept rows (its
                 // round reads them back as context), on its stream while the block runs on the verifier's
-                // (MANTISSA_DRAFT_RULE=rate: the MTP's whole round instead, as it would have drafted from here - the same
-                //  cells, plus its layer on the last verified row and its chain - kept to be scored)
+                // (MANTISSA_DRAFT_RULE=rate/shadow: on the shadow's rounds the MTP's whole round runs instead, launched
+                //  beside the block - the same cells, plus its layer on the last verified row and its chain - and is
+                //  collected below, its drafts kept to be scored)
                 sh_ms = take_ms = 0.0;
-                if (s_both && df_next && drafted && !eos && produced_n < max_new) {
-                    if (by_rate && df_rounds_seen++ % shadow_every() == 0) {
+                if (s_both && df_next && drafted && !eos && produced_n < max_new && !(defer && sh_now))
+                    drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err);
+                // (the lookup alone: no draft waited for the commit, so it is waited for here, after the host's printing,
+                //  before anything below reads the session)
+                if (lookup_alone && defer && drafted && !ver.finish_commit(err)) drafted = false;
+                if (s_df) {
+                    const Clock::time_point tk0 = Clock::now();
+                    df_n = df_launched ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(S - 1, 31)) : 0;
+                    take_ms = std::chrono::duration<double, std::milli>(Clock::now() - tk0).count();
+                    if (defer && sh_now) {   // the shadow, collected once the block is out (it ran beside it)
+                        // (sh_now implies defer: both need the verifier's deferred commit)
                         const Clock::time_point ts0 = Clock::now();
                         int nd = 0;
-                        drafted = mtp.draft(T, outv.data(), p, a, sh_drafts.data(), err, sh_prob.data(),
-                                            (float) req_spec_min_p, &nd);
+                        // (always collected once launched: a draft left in flight would fail the MTP's next launch)
+                        if (!mtp.draft_collect(sh_drafts.data(), err, sh_prob.data(), (float) req_spec_min_p, &nd)) drafted = false;
                         sh_ms = std::chrono::duration<double, std::milli>(Clock::now() - ts0).count();
-                        sh_ms_sum += sh_ms;   // (its cost: against mtp.prefill's on the same rows without the rule)
+                        sh_ms_sum += sh_ms;   // (its cost on the round: the wait for it and its chain)
                         ++sh_rounds;
                         // (the drafts its round would have verified: as the loop's top cuts the MTP's window)
                         int k = std::min(nd, S_mtp - 1);
@@ -6113,14 +6388,7 @@ int main(int argc, char** argv) {
                             for (int i = 0; i < k; ++i) sh.d[i] = sh_drafts[(size_t) i];
                             shadows.push_back(sh);
                         }
-                    } else {
-                        drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err);
                     }
-                }
-                if (s_df) {
-                    const Clock::time_point tk0 = Clock::now();
-                    df_n = df_launched ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(S - 1, 31)) : 0;
-                    take_ms = std::chrono::duration<double, std::milli>(Clock::now() - tk0).count();
                     // the deferred commit is done before anything below reads the session (a checkpoint, the next
                     // request): it was queued behind the block, so this waits for it alone
                     if (defer && !ver.finish_commit(err)) drafted = false;
@@ -6154,7 +6422,7 @@ int main(int argc, char** argv) {
                     // (a round that also took in the block drafter's waiting rows - more than one pass of 8 - is
                     //  not this drafter's cost)
                     const bool measured = !from_sfx && !cold && T > 1 && df_caught <= 8;
-                    // MANTISSA_DRAFT_RULE=rate: the verify's time by window size, from every round whichever drafted
+                    // --draft-switch (either rule): the verify's time by window size, from every round whichever drafted
                     // (process-wide), and what the rest of a DFlash 2 round costs - so the MTP's rounds teach the block
                     // drafter's window its costs too, and a shadow round's time is estimated like a real round's
                     const double vms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
@@ -6166,44 +6434,54 @@ int main(int argc, char** argv) {
                     double* vms_ew = vms_tab[vband];
                     double* vms_n = vms_cnt[vband];
                     static double df_rest = 0.0, df_rest_n = 0.0;
-                    if (by_rate && measured && T <= 32) {
+                    // (the round's time without the MTP's shadow, whose wait is not a cost of the block drafter's window
+                    //  size: with it in, the window policy chose other windows than without)
+                    const double rms_net = std::max(0.0, rms - sh_ms);
+                    if (s_both && measured && T <= 32) {
                         const double w = std::max(0.05, 1.0 / (vms_n[T] + 1.0));
                         vms_ew[T] += w * (vms - vms_ew[T]);
                         vms_n[T] += 1.0;
                         if (df_now) {
                             const double w2 = std::max(0.05, 1.0 / (df_rest_n + 1.0));
-                            df_rest += w2 * (rms - vms - df_rest);
+                            df_rest += w2 * (rms_net - vms - df_rest);
                             df_rest_n += 1.0;
                         }
                     }
-                    if (df_now && !from_sfx) policy.observe_cost(T, rms, cold);
-                    else if (by_rate && !from_sfx && df_rest_n > 0.0)   // (an MTP round: a block window of T rows' cost)
+                    if (df_now && !from_sfx) policy.observe_cost(T, rms_net, cold);
+                    else if (s_both && !from_sfx && df_rest_n > 0.0)   // (an MTP round: a block window of T rows' cost)
                         policy.observe_cost(T, vms + df_rest, cold);
                     // (--draft-switch: an MTP round's time is not the block drafter's window cost: its tokens only)
                     if (!(df_now && !from_sfx)) policy.observe(from_sfx, T, a, sfx_match, s_both && !from_sfx ? 0.0 : rms);
-                    if (s_both && !by_rate)
+                    if (by_accept && !from_sfx) aswitch.observe(df_now, a + 1);
+                    if (s_both && !by_rate && !by_accept)
                         dswitch.observe(df_now ? strata::spec::DraftSwitch::kDflash2 : strata::spec::DraftSwitch::kMtp,
                                         a + 1, measured ? rms : 0.0, a == T - 1);
                     if (by_rate) {
                         rswitch.observe(df_now ? strata::spec::RateSwitch::kDflash2 : strata::spec::RateSwitch::kMtp, a + 1,
                                         measured ? rms : 0.0);
-                        // the shadow launched this round: its time, as a round of the MTP from here would take - the
-                        // verify of its window, and the rest of this round without DFlash 2's own wait (its shadow's
-                        // draft is in it, as the MTP's draft is in its rounds)
-                        if (!shadows.empty() && shadows.back().ms < 0.0 && shadows.back().pos0 == p + a + 2) {
-                            Shadow& sh = shadows.back();
-                            const int ts = sh.n + 1;
-                            int tv = ts;   // (the nearest window size measured)
-                            for (int d = 1; d < 32 && vms_n[tv] <= 0.0; ++d) {
-                                if (ts - d >= 1 && vms_n[ts - d] > 0.0) { tv = ts - d; break; }
-                                if (ts + d <= 32 && vms_n[ts + d] > 0.0) { tv = ts + d; break; }
-                            }
-                            sh.ms = measured && vms_n[tv] > 0.0 ? std::max(0.0, vms_ew[tv] + (rms - vms - take_ms)) : 0.0;
-                        }
                     }
-                    if (switch_trace())
-                        std::fprintf(stderr, "ST d=%s tok=%d ms=%.2f full=%d T=%d m=%d c=%d\n", df_now ? "df" : "mtp",
-                                     a + 1, rms, a == T - 1 ? 1 : 0, T, measured ? 1 : 0, df_caught);
+                    // the MTP's real rounds' time, by context band and window size (process-wide): a shadow round's time
+                    // (not the first 3 rounds of a run of the MTP's, ~37% slower after a switch or at the start: a
+                    //  shadow round is one inside a run)
+                    // (nor the last round of a run, which also takes DFlash 2's waiting rows and queues its block)
+                    const bool mtp_ew = s_both && !df_now && !df_next && measured && T <= 32 && mtp_run > 3;
+                    if (s_both && df_now && measured) ++df_since_mtp;
+                    if (mtp_ew) {
+                        df_since_mtp = 0;
+                        const double w = std::max(0.05, 1.0 / (mtp_cnt[vband][T] + 1.0));
+                        mtp_tab[vband][T] += w * (rms - mtp_tab[vband][T]);
+                        mtp_cnt[vband][T] += 1.0;
+                    }
+                    if (switch_trace()) {
+                        // (and where the round's time went: the verify's, the experts the CPU computed and those the
+                        //  VRAM cache held, whether it captured a graph - what a switch changes)
+                        const DecSnap rs1 = dec_snap();
+                        std::fprintf(stderr, "ST d=%s tok=%d ms=%.2f full=%d T=%d m=%d c=%d v=%.2f x=%lld h=%lld cap=%d run=%d "
+                                             "cal=%d ew=%d\n",
+                                     df_now ? "df" : "mtp", a + 1, rms, a == T - 1 ? 1 : 0, T, measured ? 1 : 0, df_caught, vms,
+                                     (long long) (rs1.entries - rs0.entries), (long long) (rs1.hits - rs0.hits), cold ? 1 : 0,
+                                     mtp_run, calib_cur ? 1 : 0, mtp_ew ? 1 : 0);
+                    }
                     if (req_pcie_frac == o.pcie_frac)   // (a request that sets its own share is not measured)
                         if (const int c = pcie_auto.step(pool); c != 0) {   // (the requests after it start so too)
                             o.pcie_frac = req_pcie_frac = c > 0 ? pcie_auto.frac : 0.0;
@@ -6260,6 +6538,8 @@ int main(int argc, char** argv) {
                 x = outv[(size_t) a];
                 p += a + 1;
                 df_now = df_next;
+                mtp_run = df_next ? 0 : mtp_run + 1;
+                calib_cur = calib_now;
             }
             // --draft-switch: the rows still waiting go into the block drafter now, so the next request finds its
             // context whole (a failure here leaves its context short: drafts only, the output is the verifier's)
@@ -6269,9 +6549,13 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "mantissa serve: dflash2 catch-up: %s\n", e2.c_str());
             }
             if (switch_trace()) std::fprintf(stderr, "ST end\n");   // (the answer's last round: the next lines are another's)
+            if (by_accept)
+                std::fprintf(stderr, "mantissa serve: draft rule accept: %lld switches, drafting with %s at the end (%.2f tokens a "
+                                     "round)\n", (long long) aswitch.switches(), aswitch.dflash2() ? "DFlash 2" : "the MTP",
+                             aswitch.per_round());
             if (by_rate)
                 std::fprintf(stderr, "mantissa serve: draft rule %s: MTP %lld rounds (%.3f tok/ms), DFlash 2 %lld (%.3f), "
-                                     "shadow %lld scored (%.3f tok/ms over the answer, its draft %.2f ms a round), %lld switches, %lld leases ended early, %lld restarts, "
+                                     "shadow %lld scored (%.3f tok/ms over the answer, its wait %.2f ms a round), %lld switches, %lld leases ended early, %lld restarts, "
                                      "drafting with %s at the end\n",
                              shadow_only ? "shadow" : "rate", (long long) rswitch.rounds(strata::spec::RateSwitch::kMtp),
                              rswitch.rate(strata::spec::RateSwitch::kMtp),
@@ -6304,6 +6588,20 @@ int main(int argc, char** argv) {
                              (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w, (d1.run - ds0.run) / w,
                              (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w, (d1.misses - ds0.misses) / (w * L),
                              (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L));
+                std::fprintf(stderr, "mantissa decode timing: plan %.2f = begin_layer %.2f + publish/fetch %.2f + the rest; "
+                                     "jobs' blob waits %.2f; experts read from the file %.2f per window (%.2f into the RAM "
+                                     "tier, %.2f outside the stagers); commit/emit %.2f = drafter context %.2f + its block "
+                                     "%.2f + verifier commit %.2f + tokens out %.2f (ms/window)\n",
+                             (d1.plan - ds0.plan) / w, (d1.begin - ds0.begin) / w, (d1.publish - ds0.publish) / w,
+                             (d1.blob - ds0.blob) / w,
+                             (double) (d1.staged - ds0.staged + d1.installed - ds0.installed) / w,
+                             (double) (d1.installed - ds0.installed) / w, (double) (d1.sync_reads - ds0.sync_reads) / w,
+                             dt_commit / w, dt_dfc / w, dt_dfd / w, dt_vc / w,
+                             (dt_commit - dt_dfc - dt_dfd - dt_vc) / w);
+                if (d1.guessed > ds0.guessed)
+                    std::fprintf(stderr, "mantissa decode timing: read ahead %.2f experts per window, %.0f%% of them routed\n",
+                                 (double) (d1.guessed - ds0.guessed) / w,
+                                 100.0 * (double) (d1.guessed_used - ds0.guessed_used) / (double) (d1.guessed - ds0.guessed));
                 std::fprintf(stderr, "mantissa decode timing: between windows %.2f ms/window (of it, waiting for the adaptive "
                                      "tier %.2f); the adaptive tier's thread ran %.2f ms/window; commit deferred: %s\n",
                              (decode_ms - dt_run - dt_commit - dt_draft) / w, dt_join / w, dt_adapt / w,
@@ -6440,9 +6738,11 @@ int main(int argc, char** argv) {
                 for (int st = 0; st < n_stages; ++st) {
                     const strata::core::Verifier& v = stage_ver(st);
                     const double w = v.windows > 0 ? (double) v.windows : 1.0;
-                    std::fprintf(stderr, "mantissa serve: stage %d: %lld windows; per window: wait for the GPU %.3f ms, "
-                                         "pool + plan %.3f ms, host staging %.3f ms, commit %.3f ms\n", st,
-                                 (long long) v.windows, v.ms_wait / w, v.ms_pool / w, v.ms_host / w, v.ms_commit / w);
+                    std::fprintf(stderr, "mantissa serve: stage %d: %lld windows (%lld all-resident); per window: wait for "
+                                         "the GPU %.3f ms, pool + plan %.3f ms, host staging %.3f ms, n-gram rows after the launch %.3f ms, "
+                                         "commit %.3f ms\n", st,
+                                 (long long) v.windows, (long long) v.windows_ar, v.ms_wait / w, v.ms_pool / w,
+                                 v.ms_host / w, v.ms_ple / w, v.ms_commit / w);
                 }
             if (g.n_qsa_layers() > 0 && ss.qsa_states[0].kv_mode == 1) {
                 // KV streaming, cumulative over the process: blocks the selections named vs blocks read from RAM
@@ -6555,7 +6855,7 @@ int main(int argc, char** argv) {
         if (dflash2.on()) {
             // each chunk's last rows of the target layers' taps; the drafter keeps the prompt's last `window` positions
             prefill.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), strata::core::Dflash2Drafter::kTapRows,
-                                     dflash2.config().targets);
+                                     dflash2.config().targets, dflash2.tap_output());
             prefill.on_chunk = [&](const float*, int64_t T, int64_t p0, std::string& e) -> bool {
                 const int64_t nt = std::min<int64_t>(T, strata::core::Dflash2Drafter::kTapRows), first = p0 + T - nt;
                 const int64_t lo = std::max<int64_t>(first, n_batched - dflash2.config().window);
@@ -6905,6 +7205,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "mantissa generate: %s\n", err.c_str());
             return 1;
         }
+        if (!host_res.empty()) ver.set_residency(host_res.data());   // (the all-resident window, as the server's)
+        if (from_gguf) ver.set_prefetch(&drive_prefetch);
         const bool use_mtp = !o.mtp.empty();
         const bool use_df = dflash2.on();
         // --draft-switch: both drafters follow every committed token; df_now: DFlash 2 drafted this round's window
@@ -6912,7 +7214,8 @@ int main(int argc, char** argv) {
         strata::spec::DraftSwitch dswitch;
         bool df_now = use_df && !use_both;
         if (use_df) {
-            ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets);
+            ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets, dflash2.tap_output());
+            ver.set_dflash2_commit(&df_tap_commit, &dflash2);
             // the prompt's latest 768 tokens that the draft vocabulary lacks join the drafter's head
             const size_t n0 = o.tokens.size() > 768 ? o.tokens.size() - 768 : 0;
             std::vector<int32_t> recent;
@@ -7083,7 +7386,7 @@ int main(int argc, char** argv) {
                 drive.d.failed = false;
                 if (!ver.run(T, win.data(), p, &drive_pool_multi, &drive, outw.data(), err) || drive.d.failed ||
                     !ver.commit(T, err) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, p, err)) ||
-                    (use_df && !dflash2.commit(0, T, p, win.data(), ver.stream(), err)) || !dump_window(p, T)) {
+                    (use_df && !df_keep(dflash2, ver, T, p, win.data(), ver.stream(), err)) || !dump_window(p, T)) {
                     if (drive.d.failed && drive.d.fail) err = drive.d.fail;
                     std::fprintf(stderr, "mantissa generate: reading the prompt for --dump-logits: %s\n", err.c_str());
                     return 1;
@@ -7151,6 +7454,7 @@ int main(int argc, char** argv) {
                 policy.set_context(p);
                 policy.chain(df_conf.data(), df_n, df_q.data());
                 T = o.dflash2_t > 0 ? std::min({o.dflash2_t, o.spec, df_n + 1}) : policy.window(df_q.data(), df_n, o.spec);
+                if (o.dflash2_t <= 0) T = conf_cut(df_conf.data(), T, xcache.slots());
                 for (int i = 0; i < df_n; ++i) drafts[(size_t) i] = df_ids[(size_t) i];
                 if (window_trace()) wt_line = policy.trace_text(df_q.data(), df_n);
             }
@@ -7239,7 +7543,7 @@ int main(int argc, char** argv) {
             if (use_df) {
                 const Clock::time_point td = Clock::now();
                 if (df_prof) cudaEventRecord(df_ev[0], ver.stream());
-                bool ok = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
+                bool ok = df_keep(dflash2, ver, a + 1, p, window.data(), ver.stream(), err);
                 if (df_prof) cudaEventRecord(df_ev[1], ver.stream());
                 if (ok && will_draft && df_next) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
                 if (df_prof) cudaEventRecord(df_ev[2], ver.stream());
@@ -7369,10 +7673,10 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < accepted_hist.size(); ++i) std::printf(" %zu:%lld", i, (long long) accepted_hist[i]);
         std::printf("\n");
         if (rounds > 0)
-            std::printf("%-24s wait for rings %.3f  pool %.3f  host %.3f  commit %.3f ms/round; CPU experts %.2f "
-                        "distinct / %.2f routed per layer\n",
+            std::printf("%-24s wait for rings %.3f  pool %.3f  host %.3f  commit %.3f ms/round; %lld of %lld windows "
+                        "all-resident; CPU experts %.2f distinct / %.2f routed per layer\n",
                         "verify window", ver.ms_wait / rounds, ver.ms_pool / rounds, ver.ms_host / rounds,
-                        ver.ms_commit / rounds,
+                        ver.ms_commit / rounds, (long long) ver.windows_ar, (long long) ver.windows,
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
         if (rounds > 0) {   // MANTISSA_VERIFY_PROFILE=1: the window's GPU stages, as the server's decode timing gives them
@@ -7403,6 +7707,10 @@ int main(int argc, char** argv) {
                         (double) (gguf_src.staged() + gguf_src.installed()) / (double) rounds,
                         (long long) gguf_src.installed(), (long long) gguf_src.sync_reads(),
                         (long long) gguf_src.no_victim(), (long long) handover.done);
+        if (rounds > 0 && from_gguf && gguf_src.prefetched() > 0)
+            std::printf("%-24s %lld experts read ahead of their layer, %.0f%% of them routed\n", "read-ahead",
+                        (long long) gguf_src.prefetched(),
+                        100.0 * (double) gguf_src.prefetch_used() / (double) gguf_src.prefetched());
         if (rounds > 0 && drive.d.pcie_num > 0)
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),

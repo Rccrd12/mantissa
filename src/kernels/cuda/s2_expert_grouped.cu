@@ -542,7 +542,7 @@ __device__ __forceinline__ float chunk_dot(uint2 cb, const int* xw, float dw, fl
 // Gate/up: a block = GU_ROWS rows of ONE group.  The group's activations (each entry's token row of x_q8_0 and
 // its fp32 scales) are staged once into shared memory as aligned words; each warp then walks its rows, loading
 // each lane's code chunks once and dotting them with every entry.
-// The blob's geometry for an expert of H_ x FF_ (Qwen4 35B-A3B: 2048 x 512): the same layout
+// The blob's geometry for an expert of H_ x FF_ (Qwen3.8: 2560 x 640; Qwen4 35B-A3B: 2048 x 512): the same layout
 // as the canonical constants above - gate/up codes, down codes, gate/up scales, down scales.
 template <int H_, int FF_>
 struct S2Geo {
@@ -675,8 +675,10 @@ __global__ void __launch_bounds__(256) down_grouped_kernel(const unsigned long l
 namespace {
 // Plan v0.3 P6: groups built on the device when every expert is resident at `base + id * blob` (the MTP layer):
 // one block of 128 threads, groups in first-appearance order, entries of a group in routing order.
+// table == nullptr: expert e at base + e * blob (all resident); else at table[e] (MANTISSA_MTP_HOT), heat[e] counted
 __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, int k_per_tok, const uint8_t* base,
-                                      long long blob, unsigned long long* __restrict__ grp_ptr,
+                                      long long blob, const unsigned long long* __restrict__ table,
+                                      unsigned int* __restrict__ heat, unsigned long long* __restrict__ grp_ptr,
                                       int32_t* __restrict__ grp_start, int32_t* __restrict__ counts,
                                       int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) {
     STRATA_PDL_ENTRY();
@@ -701,7 +703,9 @@ __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, in
             if (first_s[j] == j) {
                 gidx_s[j] = gi;
                 gstart_s[gi] = acc;
-                grp_ptr[gi] = (unsigned long long) (base + (size_t) e_s[j] * (size_t) blob);
+                grp_ptr[gi] = table != nullptr ? table[e_s[j]]
+                                               : (unsigned long long) (base + (size_t) e_s[j] * (size_t) blob);
+                if (heat != nullptr && e_s[j] >= 0) atomicAdd(heat + e_s[j], (unsigned int) size_s[j]);
                 grp_start[gi] = acc;
                 acc += size_s[j];
                 ++gi;
@@ -723,9 +727,19 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
                         int32_t* ent_tok, void* stream) {
     if (n < 1 || n > 128) { std::fprintf(stderr, "moe_group_resident: n must be 1..128\n"); std::exit(1); }
-    strata::kernels::pdl::launch(group_resident_kernel, 1, 128, 0, (cudaStream_t) stream, ids, n, k_per_tok, base, (long long) blob, grp_ptr,
-                                                               grp_start, counts, ent_dst, ent_tok);
+    strata::kernels::pdl::launch(group_resident_kernel, 1, 128, 0, (cudaStream_t) stream, ids, n, k_per_tok, base, (long long) blob,
+                                 (const unsigned long long*) nullptr, (unsigned int*) nullptr, grp_ptr, grp_start, counts,
+                                 ent_dst, ent_tok);
     check("moe_group_resident", stream);
+}
+
+void moe_group_table(const int32_t* ids, int n, int k_per_tok, const unsigned long long* table, unsigned int* heat,
+                     unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
+                     int32_t* ent_tok, void* stream) {
+    if (n < 1 || n > 128) { std::fprintf(stderr, "moe_group_table: n must be 1..128\n"); std::exit(1); }
+    strata::kernels::pdl::launch(group_resident_kernel, 1, 128, 0, (cudaStream_t) stream, ids, n, k_per_tok,
+                                 (const uint8_t*) nullptr, 0ll, table, heat, grp_ptr, grp_start, counts, ent_dst, ent_tok);
+    check("moe_group_table", stream);
 }
 
 namespace {
@@ -762,11 +776,14 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
                     const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
                     int64_t n_embd, int64_t n_ff) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
-    if (n_embd == 2048 && n_ff == 512)
+    if (n_embd == H && n_ff == FF)   // Qwen3.8-Flash-Next's MTP drafter
+        grouped_s2_run<H, FF>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_0,
+                              x_scales, scratch, out, stream);
+    else if (n_embd == 2048 && n_ff == 512)
         grouped_s2_run<2048, 512>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_0,
                                   x_scales, scratch, out, stream);
     else {
-        std::fprintf(stderr, "moe_grouped_s2: no instance for experts of %lld x %lld (2048x512 only: Qwen4 35B-A3B)\n",
+        std::fprintf(stderr, "moe_grouped_s2: no instance for experts of %lld x %lld (2560x640 and 2048x512 only)\n",
                      (long long) n_embd, (long long) n_ff);
         std::exit(1);
     }

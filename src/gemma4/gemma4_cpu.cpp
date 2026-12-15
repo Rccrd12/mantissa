@@ -43,10 +43,23 @@ namespace row4 = strata::kernels::cpu::row4x86;
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace g4cpu {
 extern std::atomic<int> g_prefetch;
+
+uint64_t ram_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? (uint64_t) m.ullTotalPhys : 0;
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
+    return pages > 0 && page > 0 ? (uint64_t) pages * (uint64_t) page : 0;
+#endif
+}
 
 bool available() {
 #if !defined(__AVX2__)

@@ -55,7 +55,7 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   (the switch note's `unloaded`). The first start after the setup loads the model it set up. Run by hand
   (`START-MANTISSA.bat`), the page opens in the browser as before. `START-MANTISSA.bat` waits for a key after a
   failure, but not after 75 (an update) or 78.
-* Updates: the page shows a note in the bottom right corner when a release is out (`announceUpdate`, serve/web/server.js).
+* Updates: the page shows a card in its top right corner when a release is out (`announceUpdate`, serve/web/update-card.js).
   Its Update has the server download the release's `Mantissa-Setup.exe` and check it against its `.sha256`
   (`serve/update.py`, `_update_app`), note it in `.mantissa-update.json` and end; `mantissa_app.py` then starts a
   PowerShell with no window that waits for every program of the folder to end, runs the installer with `/VERYSILENT`

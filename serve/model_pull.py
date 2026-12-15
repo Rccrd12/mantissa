@@ -118,6 +118,19 @@ def gemma4_offered(ccs: list) -> bool:
     return GEMMA4_EXE.is_file() and bool(ccs) and max(ccs) >= GEMMA4_MIN_CC
 
 
+def engine_missing(family: str, ccs: list | None = None) -> str | None:
+    """Why another model of this family (tools/model_add.py's verdict) can't be set up here, or None when it can: the
+    engine isn't in this Mantissa (a release without it), or this PC's GPU can't run it."""
+    exe, low = {"ik2": (IK2_EXE, INKLING_MIN_CC), "gemma4": (GEMMA4_EXE, GEMMA4_MIN_CC),
+                "moe": (GEMMA4_EXE, GEMMA4_MIN_CC)}.get(family, (None, 0))
+    if exe is None:
+        return None
+    if not exe.is_file():
+        return "this Mantissa doesn't include its engine yet"
+    ccs = _nvidia_ccs() if ccs is None else ccs
+    return None if not ccs or max(ccs) >= low else "this PC's GPU can't run its engine"
+
+
 def inkling_offered(ccs: list) -> bool:
     """Whether the setup can set Inkling 2 Mini up here: its engine is there and a GPU it runs on (mantissa.py's
     inkling_gpu: sm_80 on; no GPU readable: not offered, its setup would stop at the PC check)."""
@@ -155,6 +168,18 @@ def setup_command(model_id: str, cfg: dict | None, keep_config: bool = False) ->
     one running) left as it is: the page's Switch points it at them (models.quant_config)."""
     inst = (cfg or {}).get("installer") or {}
     cmd = [sys.executable, str(ROOT / "mantissa.py"), "--setup", "--model", model_id, "--download-model", "--yes",
+           "--plain", "--no-start"] + (["--keep-config"] if keep_config else [])
+    if inst.get("models_dir"):
+        cmd += ["--models-dir", str(inst["models_dir"])]
+    return cmd
+
+
+def add_command(source: str, cfg: dict | None, keep_config: bool = False) -> list:
+    """The setup run that adds a model by its address (Add a model: mantissa.py --add-model, tools/model_add.py) - a
+    repository's file, ORG/NAME:QUANT, or a GGUF on this PC - the way this install was set up (its models folder).
+    keep_config: Qwen4-35B-A3B's files where a Qwen4 config is set up already (setup_command's)."""
+    inst = (cfg or {}).get("installer") or {}
+    cmd = [sys.executable, str(ROOT / "mantissa.py"), "--setup", "--add-model", source, "--download-model", "--yes",
            "--plain", "--no-start"] + (["--keep-config"] if keep_config else [])
     if inst.get("models_dir"):
         cmd += ["--models-dir", str(inst["models_dir"])]
@@ -303,11 +328,35 @@ class Pull:
 class Puller:
     """The server's one download slot."""
 
-    def __init__(self, root: Path, command=None):
+    def __init__(self, root: Path, command=None, add=None):
         self.root = Path(root)
         self.command = command                         # tests: a function (model_id, cfg) -> argv
+        self.add = add                                 # ... and (source, cfg, keep_config) -> argv, for start_add
         self.current: Pull | None = None
         self._lock = threading.Lock()
+
+    def _keep_order(self):
+        """What keeps the model used last the one a start picks (the setup's new config would be the newest file)."""
+        newest = max(models.config_paths(self.root), key=lambda p: p.stat().st_mtime, default=None)
+        stamp = newest.stat().st_mtime if newest is not None else None
+
+        def keep_order():
+            if newest is not None and newest.is_file():
+                os.utime(newest, (time.time(), max(time.time(), stamp)))
+        return keep_order
+
+    def start_add(self, source: str, family: str, cfg: dict | None, size_gb=None) -> Pull:
+        """Add a model by its address (tools/model_add.py's verdict: its source and family): the setup run as
+        add_command, one download at a time.  Its id in the snapshot is the source."""
+        with self._lock:
+            if self.current is not None and self.current.active():
+                raise ValueError(f"{self.current.id} is downloading; wait for it or cancel it")
+            keep = family == "qwen" and any(models.family(models.read(p)) == "qwen"
+                                            for p in models.config_paths(self.root))
+            cmd = (self.add or add_command)(source, cfg, keep)
+            self.current = Pull(source, cmd, on_success=self._keep_order(),
+                                expected=int(float(size_gb or 0) * 1e9))
+            return self.current
 
     def start(self, ident: str, cfg: dict | None) -> Pull:
         known = {c["id"] for c in catalog(self.root, cfg, other_sizes={})}

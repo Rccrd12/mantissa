@@ -117,4 +117,8 @@ void doorbell_publish(const float* x, const int32_t* ids, const float* weights, 
 /// per-token step and positions), instead of a host-to-device memcpy node in the middle of a layer.
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream);
 
+/// `n` int32 from device memory into mapped pinned host memory with a kernel, fenced for the host (it reads them once
+/// the doorbell that follows on the stream has rung).
+void copy_i32_to_mapped(const int32_t* src, int32_t* dst, int n, void* stream);
+
 }  // namespace strata::kernels

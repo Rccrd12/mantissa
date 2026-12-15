@@ -69,10 +69,10 @@ __global__ void k_linear(const void* __restrict__ W, int type, const float* __re
 
 // rope over dims [off, off + n_rot) of each of H heads of `head` floats, token blockIdx.y at pos0 + y; rows `stride`
 // apart.  NEOX: pairs (i, i + n_rot/2); else (2i, 2i + 1).  theta_i = pos * base^(-2i / n_rot) / factor_i.
-__global__ void k_rope(float* x, size_t stride, int H, int head, int off, int n_rot, int pos0, double base,
-                       const float* __restrict__ factors, int neox) {
+__global__ void k_rope(float* x, size_t stride, int H, int head, int off, int n_rot, int pos0, const int* dpos,
+                       double base, const float* __restrict__ factors, int neox) {
     float* xh = x + (size_t) blockIdx.y * stride + (size_t) blockIdx.x * head + off;
-    const int pos = pos0 + (int) blockIdx.y, half = n_rot / 2;
+    const int pos = (dpos ? *dpos : pos0) + (int) blockIdx.y, half = n_rot / 2;
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         double inv = pow(base, -2.0 * i / n_rot);
         if (factors) inv /= (double) factors[i];
@@ -87,9 +87,9 @@ __global__ void k_rope(float* x, size_t stride, int H, int head, int off, int n_
 
 // rows [T][n] (stride src_stride) -> cache rows [slots][n] FP16 at slot (pos0 + t) % slots
 __global__ void k_store(const float* __restrict__ src, size_t src_stride, __half* __restrict__ dst, int n, int pos0,
-                        int slots) {
+                        const int* dpos, int slots) {
     const int t = blockIdx.y;
-    const size_t slot = (size_t) ((pos0 + t) % slots);
+    const size_t slot = (size_t) (((dpos ? *dpos : pos0) + t) % slots);
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
         dst[slot * n + i] = __float2half(src[(size_t) t * src_stride + i]);
 }
@@ -101,8 +101,8 @@ __global__ void k_store(const float* __restrict__ src, size_t src_stride, __half
 __global__ void k_attn(const float* __restrict__ q, size_t q_stride, int H, int Hk, int dk,
                        const __half* __restrict__ K, const __half* __restrict__ V, int dv,
                        const float* __restrict__ q2, size_t q2_stride, int q2_head, const __half* __restrict__ K2, int dk2,
-                       float* __restrict__ out, size_t out_stride, int pos0, int window, int slots, float scale,
-                       float cap, const float* __restrict__ sinks) {
+                       float* __restrict__ out, size_t out_stride, int pos0, const int* dpos, int window, int slots,
+                       float scale, float cap, const float* __restrict__ sinks) {
     extern __shared__ float sm[];
     float* qs = sm;                       // [dk + dk2]
     float* wm = qs + dk + dk2;            // [warps] max, [warps] sum
@@ -116,7 +116,7 @@ __global__ void k_attn(const float* __restrict__ q, size_t q_stride, int H, int 
         for (int i = threadIdx.x; i < dk2; i += blockDim.x) qs[dk + i] = q2r[i];
     }
     __syncthreads();
-    const int pos = pos0 + t, lo = window > 0 ? max(0, pos - window + 1) : 0;
+    const int pos = (dpos ? *dpos : pos0) + t, lo = window > 0 ? max(0, pos - window + 1) : 0;
     constexpr int kAcc = (kMaxHead + 31) / 32;
     float acc[kAcc];
 #pragma unroll
@@ -206,10 +206,11 @@ bool launched(const char* what) {
 
 void attn_launch(const float* q, size_t q_stride, int H, int Hk, int dk, const __half* K, const __half* V, int dv,
                  const float* q2, size_t q2_stride, int q2_head, const __half* K2, int dk2, float* out, size_t out_stride, int T,
-                 int pos0, int window, int slots, float scale, float cap, const float* sinks, cudaStream_t s) {
+                 int pos0, const int* dpos, int window, int slots, float scale, float cap, const float* sinks,
+                 cudaStream_t s) {
     const size_t sm = (size_t) (dk + dk2 + 2 * kAttnWarps + kAttnWarps * dv) * sizeof(float);
     k_attn<<<dim3(H, T), 32 * kAttnWarps, sm, s>>>(q, q_stride, H, Hk, dk, K, V, dv, q2, q2_stride, q2_head, K2, dk2, out,
-                                                   out_stride, pos0, window, slots, scale, cap, sinks);
+                                                   out_stride, pos0, dpos, window, slots, scale, cap, sinks);
 }
 
 }  // namespace
@@ -239,7 +240,7 @@ std::size_t gqa_scratch_bytes(const core::AttnSpec& a, int n_embd, int max_t) {
 }
 
 bool gqa_forward(const core::AttnSpec& a, int n_embd, float eps, float attn_softcap, const GqaWeights& w, GqaCache& c,
-                 const float* x, float* out, int T, int pos0, void* scratch, Stream s) {
+                 const float* x, float* out, int T, int pos0, void* scratch, Stream s, const int* d_pos) {
     if (a.kind != core::AttnKind::Full && a.kind != core::AttnKind::Sliding) return fail("gqa_forward: not a GQA layer");
     const int H = a.n_head, Hk = a.n_head_kv, D = a.head_k, Dv = a.v_is_k ? a.head_k : a.head_v;
     if (H <= 0 || Hk <= 0 || H % Hk || D <= 0 || D > kMaxHead || Dv > kMaxHead || a.rope.n_rot > D || a.rope.n_rot % 2)
@@ -266,14 +267,14 @@ bool gqa_forward(const core::AttnSpec& a, int n_embd, float eps, float attn_soft
     if (a.v_norm) k_rms<<<T * Hk, 128, 0, s>>>(v, nullptr, v, Dv, Dv, Dv, eps);
     if (a.rope.n_rot > 0) {
         const float* f = a.rope.freq_factors ? w.rope_freqs : nullptr;
-        k_rope<<<dim3(H, T), 128, 0, s>>>(q, (size_t) H * D, H, D, 0, a.rope.n_rot, pos0, a.rope.base, f, a.rope.neox);
-        k_rope<<<dim3(Hk, T), 128, 0, s>>>(k, (size_t) Hk * D, Hk, D, 0, a.rope.n_rot, pos0, a.rope.base, f, a.rope.neox);
+        k_rope<<<dim3(H, T), 128, 0, s>>>(q, (size_t) H * D, H, D, 0, a.rope.n_rot, pos0, d_pos, a.rope.base, f, a.rope.neox);
+        k_rope<<<dim3(Hk, T), 128, 0, s>>>(k, (size_t) Hk * D, Hk, D, 0, a.rope.n_rot, pos0, d_pos, a.rope.base, f, a.rope.neox);
     }
-    k_store<<<dim3(std::max(1, (Hk * D + 255) / 256), T), 256, 0, s>>>(k, (size_t) Hk * D, (__half*) c.k, Hk * D, pos0, c.slots);
-    k_store<<<dim3(std::max(1, (Hk * Dv + 255) / 256), T), 256, 0, s>>>(v, (size_t) Hk * Dv, (__half*) c.v, Hk * Dv, pos0, c.slots);
+    k_store<<<dim3(std::max(1, (Hk * D + 255) / 256), T), 256, 0, s>>>(k, (size_t) Hk * D, (__half*) c.k, Hk * D, pos0, d_pos, c.slots);
+    k_store<<<dim3(std::max(1, (Hk * Dv + 255) / 256), T), 256, 0, s>>>(v, (size_t) Hk * Dv, (__half*) c.v, Hk * Dv, pos0, d_pos, c.slots);
     const float scale = a.scale > 0 ? a.scale : 1.0f / std::sqrt((float) D);
     attn_launch(q, (size_t) H * D, H, Hk, D, (const __half*) c.k, (const __half*) c.v, Dv, nullptr, 0, 0, nullptr, 0, att,
-                (size_t) H * Dv, T, pos0, window, c.slots, scale, attn_softcap, a.sinks ? w.sinks : nullptr, s);
+                (size_t) H * Dv, T, pos0, d_pos, window, c.slots, scale, attn_softcap, a.sinks ? w.sinks : nullptr, s);
     if (!launched("gqa attention")) return false;
     return linear(w.o, att, out, T, q8, s);
 }
@@ -288,7 +289,7 @@ std::size_t mla_scratch_bytes(const core::AttnSpec& a, int n_embd, int max_t) {
 }
 
 bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeights& w, MlaCache& c, const float* x,
-                 float* out, int T, int pos0, void* scratch, Stream s) {
+                 float* out, int T, int pos0, void* scratch, Stream s, const int* d_pos) {
     if (a.kind != core::AttnKind::Mla) return fail("mla_forward: not an MLA layer");
     const int H = a.n_head, R = a.kv_lora_rank, rope = a.head_rope, Dk = a.head_k, Dv = a.head_v, nope = Dk - rope;
     if (H <= 0 || R <= 0 || rope <= 0 || rope % 2 || nope <= 0 || R + rope > kMaxHead || R > kMaxHead || Dv <= 0)
@@ -317,15 +318,15 @@ bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeight
     // the KV: the latent row (normed) and the rope key, into the cache
     if (!linear(w.kv_a, hin, kva, T, q8, s)) return false;
     k_rms<<<T, 256, 0, s>>>(kva, w.kv_a_norm, kva, R, (size_t) (R + rope), (size_t) (R + rope), eps);
-    k_rope<<<dim3(H, T), 64, 0, s>>>(q, (size_t) H * Dk, H, Dk, nope, rope, pos0, a.rope.base, nullptr, a.rope.neox);
-    k_rope<<<dim3(1, T), 64, 0, s>>>(kva, (size_t) (R + rope), 1, R + rope, R, rope, pos0, a.rope.base, nullptr, a.rope.neox);
-    k_store<<<dim3(std::max(1, (R + 255) / 256), T), 256, 0, s>>>(kva, (size_t) (R + rope), (__half*) c.latent, R, pos0, c.slots);
-    k_store<<<dim3(1, T), 256, 0, s>>>(kva + R, (size_t) (R + rope), (__half*) c.k_rope, rope, pos0, c.slots);
+    k_rope<<<dim3(H, T), 64, 0, s>>>(q, (size_t) H * Dk, H, Dk, nope, rope, pos0, d_pos, a.rope.base, nullptr, a.rope.neox);
+    k_rope<<<dim3(1, T), 64, 0, s>>>(kva, (size_t) (R + rope), 1, R + rope, R, rope, pos0, d_pos, a.rope.base, nullptr, a.rope.neox);
+    k_store<<<dim3(std::max(1, (R + 255) / 256), T), 256, 0, s>>>(kva, (size_t) (R + rope), (__half*) c.latent, R, pos0, d_pos, c.slots);
+    k_store<<<dim3(1, T), 256, 0, s>>>(kva + R, (size_t) (R + rope), (__half*) c.k_rope, rope, pos0, d_pos, c.slots);
     // attention in the latent space: q_nope through W_kb, the rope part as it is; the latent rows are the values
     k_absorb<<<dim3(H, T, std::max(1, R / 64)), 256, 0, s>>>(q, (size_t) H * Dk, Dk, w.k_b, w.kb_type, R, nope, qlat, H);
     const float scale = a.scale > 0 ? a.scale : 1.0f / std::sqrt((float) Dk);
     attn_launch(qlat, (size_t) H * R, H, 1, R, (const __half*) c.latent, (const __half*) c.latent, R, q + nope,
-                (size_t) H * Dk, Dk, (const __half*) c.k_rope, rope, olat, (size_t) H * R, T, pos0, 0, c.slots, scale, 0.0f,
+                (size_t) H * Dk, Dk, (const __half*) c.k_rope, rope, olat, (size_t) H * R, T, pos0, d_pos, 0, c.slots, scale, 0.0f,
                 nullptr, s);
     if (!launched("mla attention")) return false;
     k_unabsorb<<<dim3(H, T, std::max(1, Dv / 64)), 256, 0, s>>>(olat, w.v_b, w.vb_type, R, Dv, att, H);

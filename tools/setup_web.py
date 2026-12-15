@@ -10,6 +10,7 @@ and the board; the window's note names its address, and Mantissa.exe shows it as
 * GET /api/state?rev=N   the board, once it has changed since N (a long poll: 20 s at most)
 * GET /api/out?step=S&from=K   a step's output lines from K on
 * POST /api/answer {"id", "value"}   the answer to the question on the board
+* POST /api/stop-search   the search for the model on the board stops (what it found so far is kept)
 * POST /api/open-log   the setup's whole output (mantissa-setup.log) in Notepad
 * POST /api/app/quit   (Mantissa.exe, with its secret: its window was closed) the setup stops; what is done is kept
 * GET /health   200 while this runs (Mantissa.exe checks the page it shows is still there)
@@ -25,6 +26,7 @@ again (exit RETRY_EXIT for Mantissa.exe), Close ends Mantissa.
 """
 from __future__ import annotations
 
+import copy
 import hmac
 import json
 import os
@@ -54,6 +56,8 @@ TUNE_LABEL = "Tune Mantissa for this PC at the end"      # the choices card's bo
 TUNE_ABOUT = ("About 5 minutes, with the PC busy: Mantissa measures a few engine settings on this PC (the CPU "
               "threads, and for some models the CPU lane or the PCIe share) and keeps one only when it is faster. "
               "Without it, the settings measured on the PC Mantissa is made on.")
+CAN_PICK = os.name == "nt"          # Browse...: Windows' own folder dialog (--demo shows it anywhere)
+DEMO_PICK = ""                      # (--demo: the folder Browse... "picks")
 RETRY_EXIT = 77                     # the setup failed and Try again was pressed: Mantissa.exe starts it again
 OUT_KEEP = 2000                     # a step's output lines the page can show (the log keeps all of them)
 POLL_S = 20.0                       # GET /api/state's longest wait for a change
@@ -133,8 +137,23 @@ def question_of(text: str, choices: list, default: str) -> tuple:
 
 
 class WindowBridge(Bridge):
-    """The Bridge with what only the window asks (setup.UI.in_window): a folder, a yes or no with its facts."""
+    """The Bridge with what only the window asks (setup.UI.in_window): a folder, a yes or no with its facts, the
+    search for the model with its Stop button."""
     in_window = True
+
+    def __init__(self, log_path: Path | None):
+        super().__init__(log_path)
+        self.search_stop = threading.Event()            # set by the page's Stop: the search ends at its next folder
+
+    def searching(self, spec: dict | None) -> bool:
+        """The search for the model, on the page as it goes (mantissa.py's look_on_pc): {"whole": every drive or the
+        usual places, "t0", "places": [{"label", "path", "state": wait | run | none | found | missing | skip | stopped,
+        "folders"}], "folders", "where", "frac", "stopping"}; None: it ended."""
+        return self._emit(("search", copy.deepcopy(spec)))
+
+    def stop(self) -> None:
+        self.search_stop.set()                          # (the window closed: a search ends at its next folder too)
+        super().stop()
 
     def plan(self, steps: dict) -> bool:
         """The steps this setup has, {n: short name}, when they are not STEPS (Inkling 2 Mini has fewer)."""
@@ -159,14 +178,14 @@ class WindowBridge(Bridge):
         self._note("answer", "  Your choices: " + " · ".join(f"{k}: {v}" for k, v in got.items()))
         return got
 
-    def locate(self, question: str, intro: list, download: str):
-        """The model not found on this PC: where the user has it (a folder or the file, on this PC), or None for
-        `download` (the button that downloads it)."""
+    def locate(self, question: str, intro: list, download: str, whole: str = ""):
+        """The model not found on this PC: where the user has it (a folder or the file, on this PC), None for
+        `download` (the button that downloads it), or True for `whole` (the search of the whole PC; "": not offered)."""
         if not self._here():
             return None
-        where = self._wait("locate", question.strip(), list(intro), download)
-        self._note("answer", f"  {question.strip()} -> {where or download}")
-        return where or None
+        where = self._wait("locate", question.strip(), list(intro), download, whole)
+        self._note("answer", f"  {question.strip()} -> {whole if where is True else where or download}")
+        return True if where is True else where or None
 
     def folder(self, question: str, intro: list, default, need_gb: float, sub: str = ""):
         """Where the models go: the path typed or picked on the page (checked there: writable, room for the model)."""
@@ -196,6 +215,8 @@ class Board:
         self.last = ""
         self.said: list = []                            # the lines said since the last question: the next one's context
         self.question = None                            # what the page shows
+        self.search = None                              # the search for the model while it runs (WindowBridge.searching)
+        self.looked: dict = {}                          # (another model checked on the choices' card: its verdicts)
         self.pending = None                             # (its id, the Future the setup waits on, the values)
         self.qid = 0
         self.phase = "setup"                            # setup -> starting | failed | stopped
@@ -231,6 +252,22 @@ class Board:
 
     def ev_model(self, name: str) -> None:
         self.model = name
+
+    def ev_search(self, spec: dict | None) -> None:
+        self.search = spec
+        if spec is not None:
+            self.bar = None                             # (a file's check after it: the bar under the places)
+
+    def stop_search(self) -> bool:
+        """The page's Stop: the search ends at its next folder (False: none runs)."""
+        with self.cv:
+            if self.search is None:
+                return False
+            self.bridge.search_stop.set()
+            self.search["stopping"] = True
+            self.rev += 1
+            self.cv.notify_all()
+        return True
 
     def ev_plan(self, steps: dict) -> None:
         self.plan = dict(steps)
@@ -343,14 +380,17 @@ class Board:
         self.ask_page("choices", fut, spec.get("question") or "Your choices", list(spec.get("intro") or []), [], [], 0,
                       [], [])
         self.question.update({k: spec[k] for k in ("models", "model", "path", "measure_label", "measure_about",
-                                                   "tune_label", "tune_about") if k in spec})
-        self.question["can_pick"] = os.name == "nt"
+                                                   "tune_label", "tune_about", "add_contexts", "add_context",
+                                                   "add_families") if k in spec})
+        self.looked = {}
+        self.question["can_pick"] = CAN_PICK
 
-    def ev_locate(self, question: str, intro: list, download: str, fut: Future) -> None:
-        """Where the model is, typed or picked (Browse...), or `download`: "" for it."""
+    def ev_locate(self, question: str, intro: list, download: str, whole: str, fut: Future) -> None:
+        """Where the model is, typed or picked (Browse...), `download` ("" for it) or `whole` (the search of the whole
+        PC: {"whole": true} for it, when it is offered)."""
         self.ask_page("locate", fut, question, [" ".join(x.strip() for x in intro)], [(download, None, None)], [""], 0,
                       [], [])
-        self.question["can_pick"] = os.name == "nt"
+        self.question.update(can_pick=CAN_PICK, whole=whole)
 
     def chosen(self, value) -> dict | None:
         """The choices' card's answer as the setup takes it, or None when it is not one the card offered."""
@@ -366,12 +406,32 @@ class Board:
             return None
         return {"model": m["id"], "quant": qu["id"], "context": int(ctx["value"]), "folder": info["path"],
                 "measure": bool(m.get("measure")) and bool(value.get("measure")),
-                "tune": bool(q.get("tune_label")) and bool(value.get("tune"))}
+                "tune": bool(q.get("tune_label")) and bool(value.get("tune"))} | \
+            ({"verdict": self.looked.get(qu["id"])} if m["id"] == "add" else {})
+
+    def look(self, source: str, quant: str | None = None, opener=None) -> dict:
+        """Another model typed on the choices' card (tools/model_add.py, its header only): {"verdict"}, and for one that
+        runs here the card's models with it added (id "add", the one added last replacing it) and its "index" - Install
+        then sets it up as --add-model would.  ValueError: not a model, or not on Hugging Face; OSError: no answer."""
+        import model_add as MA
+        v = MA.look(source, quant or None, opener)
+        with self.cv:
+            q = self.question
+            if not q or q.get("kind") != "choices" or not q.get("add_contexts"):
+                raise ValueError("Nothing to choose now.")
+            if v["kind"] == "file" and v["ok"] and v["family"] not in (q.get("add_families") or (v["family"],)):
+                v = dict(v, ok=False, problems=[f"the {v['engine']} doesn't run on this PC's GPU"])
+            if v["kind"] != "file" or not v["ok"]:
+                return {"verdict": v}
+            models = [m for m in q["models"] if m["id"] != "add"] + [added_model(v, q)]
+            q["models"] = models
+            self.looked[v["source"]] = v
+        return {"verdict": v, "models": models, "index": len(models) - 1}
 
     def ev_folder(self, question: str, intro: list, default: str, need_gb: float, sub: str, fut: Future) -> None:
         """Where the models go: a path, typed or picked (Browse... : Windows' own folder dialog)."""
         self.ask_page("folder", fut, question, [" ".join(x.strip() for x in intro)], [], [], 0, [], [])
-        self.question.update({"path": default, "need_gb": need_gb, "sub": sub, "can_pick": os.name == "nt",
+        self.question.update({"path": default, "need_gb": need_gb, "sub": sub, "can_pick": CAN_PICK,
                               "info": folder_info(default, need_gb, sub)})
 
     def ev_fail(self, msg: str, hint, fut: Future) -> None:
@@ -386,7 +446,7 @@ class Board:
     def ev_end(self, end: tuple) -> None:
         kind = end[0]
         self.end_step("fail" if kind in ("fail", "error") else None)
-        self.doing, self.bar, self.question, self.pending = "", None, None, None
+        self.doing, self.bar, self.question, self.pending, self.search = "", None, None, None, None
         if kind == "done":
             self.phase = "starting" if end[1] is not None else "nothing"
             self.doing, self.doing_since = "Starting Mantissa", time.time()
@@ -414,7 +474,7 @@ class Board:
         return {"rev": self.rev, "now": time.time(), "version": self.version, "model": self.model, "phase": self.phase,
                 "cur": self.cur, "steps": steps, "doing": self.doing, "doing_since": self.doing_since,
                 "bar": {"frac": max(0.0, min(1.0, float(self.bar[0]))), "info": self.bar[1]} if self.bar else None,
-                "last": self.last, "question": self.question, "failure": self.failure,
+                "last": self.last, "question": self.question, "failure": self.failure, "search": self.search,
                 "log": str(self.log_path) if self.log_path else ""}
 
     def wait(self, rev: int, timeout: float = POLL_S) -> dict:
@@ -442,7 +502,11 @@ class Board:
                 if value is None:
                     return False
             elif self.question and self.question["kind"] == "locate":
-                if value != "":
+                if isinstance(value, dict) and value.get("whole") is True:
+                    if not self.question.get("whole"):
+                        return False
+                    value = True
+                elif value != "":
                     place = model_place(value if isinstance(value, str) else "")
                     if not place["exists"]:
                         return False
@@ -540,6 +604,13 @@ class Handler(BaseHTTPRequestHandler):
                         qu = next((x for m in asked["models"] for x in m["quants"] if x["sub"] == q.get("sub")), None)
                         need, sub = (float(qu["need_gb"]), qu["sub"]) if qu else (0.0, "")
                     return self._json(folder_info(q.get("path", ""), need, sub))
+                if u.path == "/api/look":               # (another model typed on the choices' card)
+                    try:
+                        return self._json(self.board.look(q.get("source", ""), q.get("quant")))
+                    except ValueError as e:
+                        return self._json({"error": str(e)})
+                    except OSError:
+                        return self._json({"error": "Hugging Face doesn't answer. Check the connection."})
                 if u.path == "/api/have":               # (where the user says the model is: there or not)
                     return self._json(model_place(q.get("path", "")))
                 if u.path == "/api/out":
@@ -579,11 +650,35 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 ok = False
             return self._json({"ok": ok}, 200 if ok else 409)
+        if u.path == "/api/stop-search":
+            return self._json({"ok": self.board.stop_search()})
         if u.path == "/api/pick-folder":                # (Browse...: Windows' own folder dialog)
             return self._json({"path": pick_folder(str(body.get("start") or ""))})
         if u.path == "/api/open-log":
             return self._json({"ok": open_file(self.board.log_path)})
         return self._json({"error": "not found"}, 404)
+
+
+def added_model(v: dict, q: dict) -> dict:
+    """Another model that runs here (tools/model_add.py's verdict) as the choices' card shows a model: its one file,
+    the contexts of its family's card when the card has it, else the ones it was trained for."""
+    same = next((m for m in q["models"] if m["id"] == v["family"]), None)
+    if same is not None:
+        contexts, context = same["contexts"], same["context"]
+    else:
+        trained = int(v.get("context_trained") or 0)
+        contexts = [c for c in q["add_contexts"] if not trained or int(c["value"]) <= trained] or q["add_contexts"][:1]
+        want = int(q.get("add_context") or contexts[0]["value"])
+        context = max((i for i, c in enumerate(contexts) if int(c["value"]) <= want), default=0)
+    local = bool(v.get("path"))
+    size = float(v.get("size_gb") or 0)
+    return {"id": "add", "label": v["name"], "note": None, "measure": False, "on_pc": local,
+            "about": " ".join(v.get("notes") or []), "warnings": list(v.get("warnings") or []),
+            "quants": [{"id": v["source"], "label": v.get("quant") or Path(v["path"]).name, "size_gb": size,
+                        "need_gb": 1.0 if local else round(size + 1, 1),
+                        "sub": "" if local else v["repo"].replace("/", "--"), "note": None, "about": "",
+                        "memory": None, "on_pc": local}],
+            "quant": 0, "contexts": contexts, "context": context}
 
 
 def model_place(raw: str) -> dict:
@@ -644,6 +739,8 @@ if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Consol
 
 def pick_folder(start: str = "") -> str:
     """Windows' own folder dialog, in front of the window: the folder chosen, or "" (cancelled, or not Windows)."""
+    if DEMO_PICK:
+        return DEMO_PICK
     if os.name != "nt":
         return ""
     import base64
@@ -905,6 +1002,8 @@ def demo_body(fast: float = 1.0):
         "model": 0, "path": str(Path.home() / "Mantissa-data" / "models"),
         "measure_label": "Measure the speed at the end",
         "tune_label": TUNE_LABEL, "tune_about": TUNE_ABOUT,
+        "add_contexts": ctx(["8K", "16K", "32K", "64K", "128K", "256K"], None), "add_context": 32768,
+        "add_families": ["qwen", "ik2", "gemma4", "moe"],
         "measure_about": "1-2 minutes: Mantissa checks which drafter makes answers faster on this PC. Without it, "
                          "it uses DFlash 2."})
     if got is None:
@@ -923,15 +1022,23 @@ def demo_body(fast: float = 1.0):
     S.ok("prebuilt engine for sm_120: nothing to compile")
     S.step(5, "the model (Qwen4-35B-A3B · ISTA-DASLab GSQ-RCO-IQ3_XXS)")
     S.say("  Looking for the model on this PC ...")
-    for i in range(1, 30):
-        S.progress(f"looking on the drives: {i * 1200:,} folders (C:\\Users\\you)")
-        nap(.05)
-    S.progress(None)
+    me = "C:\\Users\\you"
+    demo_search([("Mantissa's models", f"{me}\\Mantissa-data\\models", "none"),
+                 ("Hugging Face", f"{me}\\.cache\\huggingface\\hub", "wait"),
+                 ("LM Studio", f"{me}\\.lmstudio\\models", "missing"), ("Downloads", f"{me}\\Downloads", "wait"),
+                 ("Desktop", f"{me}\\Desktop", "wait"), ("Documents", f"{me}\\Documents", "wait")], False, nap)
     S.say("  Not found on this PC.")
-    intro = "Mantissa looked in the usual places. If you downloaded it already, show where it is and Mantissa uses it " \
-            "from there."
+    intro = "Mantissa looked in Mantissa's models, Hugging Face, Downloads, Desktop and Documents."
+    whole = "Search the whole PC"
     while True:
-        where = S.UI.locate("The model is not on this PC", [intro], "Download it (29 GB)")
+        where = S.UI.locate(f"The model is not {'in the usual places' if whole else 'on this PC'}", [intro],
+                            "Download it (29 GB)", whole)
+        if where is True:
+            if demo_search([("C:", "C:\\", "wait"), ("D:", "D:\\", "wait")], True, nap):
+                intro = "You stopped the search. Search again, choose the folder, or download it."
+            else:
+                whole, intro = "", "Mantissa searched every drive. Choose the folder it is in, or download it."
+            continue
         if not where:
             break
         S.say(f"  Looking for the model in {where} ...")
@@ -973,11 +1080,47 @@ def demo_body(fast: float = 1.0):
     return Path("mantissa-qwen4-35b.json")
 
 
+def demo_search(places: list, whole: bool, nap) -> bool:
+    """(--demo) a search for the model on the page, place by place: [(name, path, its state at first)]; True when the
+    page stopped it."""
+    import setup as S
+    stop = S.UI.search_stop
+    stop.clear()
+    rows = [{"label": n, "path": p, "state": st, "folders": 0} for n, p, st in places]
+    spec = {"whole": whole, "t0": time.time(), "places": rows, "folders": 0, "where": "", "frac": None, "stopping": False}
+    sub = ["models--unsloth--Qwen4-35B-A3B-GGUF", "old", "Projects\\site\\assets", "Games\\saves", "photos\\2024"]
+    try:
+        for i, row in enumerate(rows):
+            if row["state"] != "wait":
+                continue
+            if stop.is_set():
+                row["state"] = "skip"
+                continue
+            row["state"] = "run"
+            for k in range(1, (60 if whole else 14) + 1):
+                if stop.is_set():
+                    break
+                row["folders"] = k * (2400 if whole else 37)
+                spec["where"] = f"{row['path'].rstrip(chr(92))}\\{sub[k % len(sub)]}"
+                spec["frac"] = (i + k / 60) / len(rows) if whole else None
+                spec["stopping"] = stop.is_set()
+                S.UI.searching(spec)
+                nap(.12)
+            row["state"] = "stopped" if stop.is_set() else "none"
+            spec["folders"] += row["folders"]
+            S.UI.searching(spec)
+    finally:
+        S.UI.searching(None)
+    return stop.is_set()
+
+
 def main(argv: list) -> int:
     if "--demo" not in argv:
         print(__doc__)
         return 2
     import webbrowser
+    global CAN_PICK, DEMO_PICK
+    CAN_PICK, DEMO_PICK = True, os.environ.get("MANTISSA_DEMO_PICK", "")
     port = 8093
     if "--port" in argv[:-1]:
         port = int(argv[argv.index("--port") + 1])

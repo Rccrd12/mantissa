@@ -55,6 +55,21 @@ mantissa-ik2 before #17 (`9df04d6`), three runs (two for 37K):
 
 The `plug and play` line it printed: `14.71 GiB of experts, 6.84 GiB free, host -> GPU 24.4–24.9 GB/s: IK2_BATCH_PREFILL=1 IK2_Q8_UNROLL=1 IK2_DENSE=q8 IK2_ROOM_MIB=auto IK2_GATE_TILE=64 IK2_KV=fp8 --chunk 512 IK2_CPU=1 IK2_CPU_Q8=1 IK2_LAZY_CPU=1 IK2_LAZY_MAX=2 IK2_LAZY_PER=1 IK2_UP_MS=5`.
 
+### 2026-12-12: Mantissa 2.0.2 dev on the laptop
+
+`mantissa-ik2` built from `main` at `86d3670`, driver 621.47, plug and play, UD-Q4_K_XL, a 128K context, 512 greedy tokens, no drafter, the same three prompts. Each row is the median of 3 runs; the 4 GB rows hold 3,300 MiB of the VRAM with `IK2_BALLAST_MIB=3300`, which leaves 3.62 GiB free at load against 6.84 GiB. GPU power and CPU package temperature were logged every second (nvidia-smi and HWiNFO).
+
+| Card | Prompt | Reading | Decode | GPU W, median / max | CPU °C, median / max |
+|---|---:|---:|---:|---:|---:|
+| 8 GB | 53 | 34 tok/s | **44.2** | not logged | 64 / 81 |
+| 8 GB | 5,500 | **1,155** | **39.8** | 56 / 74 | 62 / 76 |
+| 8 GB | 37,000 | **1,359** | **34.2** | 66 / 89 | 63 / 87 |
+| 4 GB | 53 | 34 tok/s | **27.1** | 43 / 45 | 80 / 88 |
+| 4 GB | 5,500 | **468** | **24.8** | 49 / 108 | 79 / 90 |
+| 4 GB | 37,000 | **501** | **21.7** | 53 / 65 | 69 / 92 |
+
+The GPU's enforced power limit moved by itself between 45 and 74 W (NVIDIA Dynamic Boost; `nvidia-smi -q` gives 50 W by default, 75 W at most). The CPU throttled for heat in 0–9% of the seconds. Against 2026-12-02 the 8 GB decode is 10–12% faster and the 37K prompt reads 27% faster.
+
 ### What #17 changed
 
 [#17](https://github.com/Rccrd12/mantissa/pull/17) (merged on 2026-12-02) changed three things in the prompt path on cards that use the cache: it drops an allocation `chunk_carve()` didn't need, so a 37K prompt reads in chunks of 3,572 tokens instead of 2,676; it copies the next layer visit's experts while the GPU computes the current one; and during a prompt the cache evicts the experts of layers that run once (0–5, 18–23) before those of the looped layers. The output is the same bit for bit (`IK2_CPU=0`, 64 greedy tokens).
@@ -111,6 +126,30 @@ Before #17 (`9df04d6`); the runs with #17 are in the table under [What #17 chang
 | 4 GB | 3300 | ~3.62 GiB | 16,000 | 276.2 (57.9 s) | 19.5 |
 
 With `IK2_BALLAST_MIB=4096` only 2.84 GiB was left, below the cache's minimum, and the engine didn't start.
+
+### 2026-12-12: llama.cpp b13171 and Unsloth Studio's b13099
+
+The same laptop, file, prompts and method as above, driver 621.47, 128K, no drafter, the median of 3 runs (min–max), in tok/s. Mantissa's rows of that day are [above](#2026-12-12-mantissa-202-dev-on-the-laptop).
+
+| Engine and settings | 53-token prompt: read / decode | 5,500: read / decode | 37K: read / decode | VRAM, peak |
+|---|---:|---:|---:|---:|
+| llama.cpp b13171 (`88405c1af`, official release), `-ub 1024`, looped layers 6–8 on the GPU | 51 / 19.6 (19.0–19.6) | 564 (560–575) / 19.4 (19.2–19.4) | 530 (528–536) / 17.9 (17.0–18.1) | 7,238 MiB |
+| Unsloth Studio's llama.cpp b13099 (`9a903c6eb`), the flags Studio launches, drafter off | 23 / 10.8 (10.6–11.1) | 294 (291–351) / 8.4 (8.0–8.9) | 381 (360–385) / 5.3 (5.2–5.4) | 5,526 MiB |
+
+* The 2026-12-02 best settings, `-ub 2048` with looped layers 6–9 on the GPU, don't start on b13171: its prompt buffer at `-ub 2048` is 2,721 MiB, and every count of looped layers from 10 down to 1 ran out of memory. At `-ub 1024` 3 layers fit and 4 didn't; at `-ub 512` 4 layers fit and read the 5,500-token prompt at 397 tok/s, decode 19.4. `-ub 1536` wasn't tried.
+* Studio's run was launched directly with the flags of section 1, not through Studio, which may also add its drafter and `--moe-cache-mib auto`.
+
+```bash
+# b13171, Q4, 128K: experts of looped layers 6..8 on the GPU
+llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -c 131072 --batch-size 2048 --ubatch-size 1024 \
+  --gpu-layers 99 --fit off --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 \
+  --load-mode none --no-mmproj-auto -t 12 --parallel 1 --no-context-shift \
+  -ot "token_embd.weight=CPU,blk.(0|1|2|3|4|5|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23).ffn_.*_exps.weight=CPU"
+
+# Studio's b13099, its automatic flags, no drafter
+llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -c 131072 --flash-attn on --ubatch-size 2048 \
+  --fit on --fit-ctx 131072 --fit-target 1024 --ctx-checkpoints 10 --parallel 1 --no-context-shift --no-mmproj-auto
+```
 
 ### llama.cpp commands
 

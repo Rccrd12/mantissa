@@ -4,8 +4,10 @@
     setup ids       --model qwen4-35b                               resolve(name)
     configs         mantissa-qwen4-35b.json                             config_stem(family, key)
 
-Three families: "qwen" (Qwen4-35B-A3B on the `mantissa` engine's Qwen path), "ik2" (Inkling 2 on mantissa-ik2) and
-"gemma4" (Gemma 4 26B-A4B on mantissa-gemma4).
+Four families: "qwen" (Qwen4-35B-A3B on the `mantissa` engine's Qwen path), "ik2" (Inkling 2 on mantissa-ik2),
+"gemma4" (Gemma 4 26B-A4B on mantissa-gemma4) and "moe" (any other mixture-of-experts model mantissa-gemma4 composes from
+its blocks, added from a Hugging Face repository or a GGUF on this PC: tools/model_add.py, mantissa.py set_up_moe; its
+name is its own, kept in the config's installer record).
 """
 from __future__ import annotations
 
@@ -13,9 +15,9 @@ import json
 import re
 from pathlib import Path
 
-FAMILIES = ("qwen", "ik2", "gemma4")
-MODEL = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2", "gemma4": "Gemma-4-26B-A4B"}
-SHOWN = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2", "gemma4": "Gemma-4-26B-A4B"}   # the model's name on screen; its ids stay
+FAMILIES = ("qwen", "ik2", "gemma4", "moe")
+MODEL = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2", "gemma4": "Gemma-4-26B-A4B", "moe": "MoE"}
+SHOWN = {"qwen": "Qwen4-35B-A3B", "ik2": "Inkling-2", "gemma4": "Gemma-4-26B-A4B", "moe": "MoE model"}   # the model's name on screen; its ids stay
 SEP = " · "
 
 # Each model's own defaults - what its config gets (the setup, the dashboard's switch to it) and what a config without
@@ -31,6 +33,9 @@ MODEL_DEFAULTS = {
     # Gemma-4-26B-A4B (mantissa-gemma4): Google's card - temperature 1.0, top_p 0.95, top_k 64; its thinking on (its
     # template has no levels: any level is on, "none" off)
     "gemma4": ({"temperature": 1.0, "top_p": 0.95, "top_k": 64}, "high"),
+    # any other mixture-of-experts model (mantissa-gemma4): the sampling its GGUF names (general.sampling.*, kept in the
+    # config's installer.model_sampling by the setup), else this; "auto" its template's own thinking default
+    "moe": ({"temperature": 0.7, "top_p": 0.95}, "auto"),
 }
 # A quant with its own sampling or thinking level, keyed by (family, tier): none today
 QUANT_SAMPLING: dict = {}
@@ -42,6 +47,9 @@ def model_defaults(cfg: dict) -> tuple:
     sampling where it has one: QUANT_SAMPLING), copies."""
     key = model_key(cfg)
     sampling, effort = MODEL_DEFAULTS.get(key, MODEL_DEFAULTS["qwen"])
+    own = (cfg.get("installer") or {}).get("model_sampling")
+    if key == "moe" and isinstance(own, dict) and own:   # (its file's own)
+        sampling = own
     return dict(QUANT_SAMPLING.get((key, tier_of(cfg)), sampling)), QUANT_EFFORT.get((key, tier_of(cfg)), effort)
 
 
@@ -358,15 +366,34 @@ def resolve(name: str, downloads=()) -> tuple | None:
 
 
 def family_of(cfg: dict) -> str:
-    """"ik2" for an Inkling 2 config (mantissa-ik2), "gemma4" for a Gemma 4 one (mantissa-gemma4), else "qwen" (the
-    `mantissa` engine's Qwen path)."""
+    """"ik2" for an Inkling 2 config (mantissa-ik2), "gemma4" for a Gemma 4 one (mantissa-gemma4), "moe" for another
+    mixture-of-experts model set up on mantissa-gemma4 (its installer record says so), else "qwen" (the `mantissa`
+    engine's Qwen path)."""
     inst = cfg.get("installer") or {}
     exe = Path(str(cfg.get("exe", ""))).name
+    if inst.get("family") == "moe":                     # (another mixture-of-experts model on mantissa-gemma4)
+        return "moe"
     if inst.get("family") == "gemma4" or exe.startswith("mantissa-gemma4"):
         return "gemma4"
     if inst.get("family") == "ik2" or exe.startswith("mantissa-ik2"):   # (Inkling 2: run by hand so far, no setup)
         return "ik2"
     return "qwen"
+
+
+def engine_family(family: str) -> str:
+    """The family whose engine settings a family's configs take: "moe" runs on Gemma 4's engine (mantissa-gemma4)."""
+    return "gemma4" if family == "moe" else family
+
+
+def moe_label(key: str | None) -> str | None:
+    """A MoE model's file after its name: "someone Q4_K_M" (the repository's owner and the quant), "local file"; None
+    for a key that names neither."""
+    src = source_of(key)
+    if src[0] == "repo":
+        return f"{src[1].split('/', 1)[0]} {src[2]}"
+    if src[0] == "local":
+        return "local file"
+    return None
 
 
 def config_key(cfg: dict) -> str | None:
@@ -385,6 +412,11 @@ def config_label(cfg: dict) -> str | None:
     if not isinstance(cfg.get("installer"), dict):
         return None
     fam, key = family_of(cfg), config_key(cfg)
+    if fam == "moe":                                    # (its own name, from the setup)
+        inst = cfg.get("installer") or {}
+        name = str(inst.get("shown") or cfg.get("model_name") or SHOWN["moe"])
+        what = moe_label(key)
+        return name + (SEP + what if what else "")
     if fam == "ik2" and "mini" in str(cfg.get("model_name") or "").lower():   # (Inkling 2 Mini, not Inkling 2)
         what = tier(fam, key) or OTHERS.get((fam, key)) or source_label(key) or key
         return "Inkling-2-Mini" + (SEP + what if what else "")

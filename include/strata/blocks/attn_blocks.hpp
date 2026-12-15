@@ -81,10 +81,12 @@ std::size_t mla_scratch_bytes(const core::AttnSpec& a, int n_embd, int max_t);
 
 /// x [T][n_embd] -> out [T][n_embd].  false (and a message on stderr) for a shape the kernels do not take.
 /// attn_softcap: the logits soft-capped at it before the softmax (0: none).
+/// d_pos: the first position read on the device when not null (a CUDA graph's pass, captured once and replayed at
+/// other positions); pos0 then only sizes the host's checks.
 bool gqa_forward(const core::AttnSpec& a, int n_embd, float eps, float attn_softcap, const GqaWeights& w, GqaCache& c,
-                 const float* x, float* out, int T, int pos0, void* scratch, Stream s);
+                 const float* x, float* out, int T, int pos0, void* scratch, Stream s, const int* d_pos = nullptr);
 bool mla_forward(const core::AttnSpec& a, int n_embd, float eps, const MlaWeights& w, MlaCache& c, const float* x,
-                 float* out, int T, int pos0, void* scratch, Stream s);
+                 float* out, int T, int pos0, void* scratch, Stream s, const int* d_pos = nullptr);
 
 /// y [T][n_out] = W x [T][n_in] (the blocks' own projection; exposed for engines and tests).  `q8` scratch: at least
 /// native_q8_1_bytes(n_in, T) for a quantized W.

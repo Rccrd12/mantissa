@@ -692,6 +692,32 @@ console.log(JSON.stringify(out));""")
                          {"chat": False, "monitor": True, "models": True, "settings": True, "hidden": False})
         self.assertEqual(got["urls"], ["metrics", "metrics?hw=0", "metrics?requests=all&hw=0", "metrics?requests=all"])
 
+    def test_the_update_card_offers_then_folds_and_shows_progress(self):
+        got = self.node("""
+const kept = {};
+localStorage.getItem = (k) => (k in kept ? kept[k] : null); localStorage.setItem = (k, v) => { kept[k] = v; };
+const uc = await import(web + "/update-card.js");
+const out = {};
+const u = {newer: true, can_update: true, app: true, current: "2.0.1",
+           latest: {version: "2.1.0", published: "2026-12-10T03:38:46Z", highlights: ["Faster"]}};
+st.S.update = u; sv.announceUpdate(u); out.first = st.S.updateShow;
+sv.updateLater(); out.later = [st.S.updateShow, kept["mantissa.update-later"]];
+st.S.updateWatch = {to: "2.1.0", down: false, st: {phase: "downloading", got: 85 * 1048576, total: 202 * 1048576}};
+out.down = sv.updateProgress(st.S.updateWatch, true);
+out.inst = sv.updateProgress({to: "2.1.0", down: true}, true).text;
+out.git = sv.updateProgress({to: "2.1.0", down: false}, false);
+out.day = [uc.releaseDay("2026-12-10T03:38:46Z", new Date("2026-12-12")), uc.releaseDay("2025-03-02T10:00:00Z", new Date("2026-12-12")),
+           uc.releaseDay("")];
+out.lead = uc.firstSentence("**Mantissa 2.1.0: faster.** All of it is in the [CHANGELOG](https://x).");
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["first"], "card")
+        self.assertEqual(got["later"], ["pill", '"2.1.0"'])          # (the next page shows the pill for that version)
+        self.assertEqual(got["down"], {"text": "Downloading the update", "pct": 42, "size": "85 of 202 MB"})
+        self.assertEqual(got["inst"], "Installing")
+        self.assertEqual(got["git"], {"text": "Starting the update", "pct": None, "size": ""})
+        self.assertEqual(got["day"], ["10 December", "2 March 2025", ""])
+        self.assertEqual(got["lead"], "Mantissa 2.1.0: faster.")
+
     def test_presets_are_each_models_published_sampling(self):
         # Qwen4: its card's two sets (thinking on, off) and Exact; Inkling: its own (Unsloth's) and Exact; the built-in
         # defaults before the server names any are the model's own, not another's

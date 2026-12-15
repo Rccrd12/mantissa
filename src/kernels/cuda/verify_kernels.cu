@@ -450,16 +450,67 @@ __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t valu
 }  // namespace
 
 namespace {
-__global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
-                                     int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
-                                     long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
-                                     uint32_t ring) {
+// One block of kResidentPlanThreads, one thread per routed entry (the window's T x k <= kVerifyMaxT x 10).  The plan is
+// the host's exact one (expert_source.cpp's GPU share when every expert is resident): the groups in first-occurrence
+// order, a group's entries in routing order.  Each thread finds its entry's group and rank in it from the shared ids, a
+// warp scan numbers the groups and their first entries (after Strata's resident_plan_kernel, MIT); the single thread
+// of before walked n^2 / 2 ids from global memory, ~10-20 us a layer.
+constexpr int kResidentPlanThreads = 128;
+__global__ void __launch_bounds__(kResidentPlanThreads)
+resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res, int n_expert,
+                     const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                     int32_t* __restrict__ pl, long long capx, uint32_t* skip, uint32_t ring,
+                     volatile uint32_t* plan_err) {
     STRATA_PDL_ENTRY();
-    // one thread: at most kVerifyMaxT * 10 entries, the host's exact loop
-    for (int i = 0; i < n; ++i) {
-        const int32_t e = ids[i];
-        if (e < 0 || e >= n_expert || res[e] < 0) { *skip = 0; return; }
+    constexpr int NT = kResidentPlanThreads, NW = NT / 32;
+    __shared__ int32_t s_ids[NT];
+    __shared__ int s_excl[NT];
+    __shared__ int s_wsum[NW];
+    __shared__ int s_bad;
+    const int tid = threadIdx.x;
+    if (tid == 0) s_bad = 0;
+    __syncthreads();
+    int32_t eid = -1, slot = -1;
+    if (tid < n) {
+        eid = ids[tid];
+        s_ids[tid] = eid;
+        slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
+        if (slot < 0) atomicOr(&s_bad, 1);
     }
+    __syncthreads();
+    if (s_bad) {   // (uniform across the block)
+        if (tid == 0) {
+            if (skip != nullptr) {
+                *skip = 0;   // E-6: the host plans this group
+            } else {
+                // the all-resident window has no host plan to fall back on: an empty plan (no expert runs on a stale
+                // slot) and the flag run() reads after the window
+                pl[0] = 0; pl[1] = 0; pl[2] = 0;
+                if (plan_err != nullptr) { *plan_err = 1u; __threadfence_system(); }
+            }
+        }
+        return;
+    }
+    int first_j = tid, rank = 0, same = 0;
+    if (tid < n)
+        for (int j = 0; j < n; ++j)
+            if (s_ids[j] == eid) {
+                if (j < first_j) first_j = j;
+                if (j < tid) ++rank;
+                ++same;
+            }
+    const bool is_first = tid < n && first_j == tid;
+    const int pack = is_first ? ((same << 16) | 1) : 0;   // (entries << 16) | groups, both <= 128
+    const int lane = tid & 31, warp = tid >> 5;
+    int pref = pack;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int up = __shfl_up_sync(0xffffffffu, pref, d);
+        if (lane >= d) pref += up;
+    }
+    s_excl[tid] = pref - pack;
+    if (lane == 31) s_wsum[warp] = pref;
+    __syncthreads();
     int32_t* counts = pl;
     int32_t* start = pl + 4;
     int32_t* dst = start + capx + 1;
@@ -467,30 +518,35 @@ __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int
     const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
     unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
     int32_t* start2 = pl + ptr_off + 4 * capx;
-    int groups = 0, entries = 0;
-    for (int i0 = 0; i0 < n; ++i0) {
-        bool first = true;
-        for (int j = 0; j < i0; ++j) if (ids[j] == ids[i0]) { first = false; break; }
-        if (!first) continue;
-        const int32_t slot = res[ids[i0]];
-        ptr[groups] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
-        start[groups] = entries;
-        for (int i = i0; i < n; ++i)
-            if (ids[i] == ids[i0]) {
-                // an entry belongs to i0's group when its first occurrence is i0: the same expert id
-                dst[entries] = i;
-                tok[entries] = i / k;
-                ++entries;
-            }
-        ++groups;
+    auto before = [&](int i) {   // groups and entries of the first-occurrences before entry i
+        int t = s_excl[i];
+        for (int w = 0; w < (i >> 5); ++w) t += s_wsum[w];
+        return t;
+    };
+    if (is_first) {
+        const int t = before(tid);
+        ptr[t & 0xffff] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[t & 0xffff] = t >> 16;
     }
-    start[groups] = entries;
-    start2[0] = entries;
-    counts[0] = groups;
-    counts[1] = entries;
-    counts[2] = 0;
-    __threadfence();
-    *skip = ring;
+    if (tid < n) {
+        const int at = (before(first_j) >> 16) + rank;
+        dst[at] = tid;
+        tok[at] = tid / k;
+    }
+    if (tid == 0) {
+        int groups = 0;
+        for (int w = 0; w < NW; ++w) groups += s_wsum[w] & 0xffff;
+        start[groups] = n;
+        start2[0] = n;
+        counts[0] = groups;
+        counts[1] = n;
+        counts[2] = 0;
+    }
+    if (skip != nullptr) {
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) *skip = ring;
+    }
 }
 __global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
     STRATA_PDL_ENTRY();
@@ -519,9 +575,14 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
 
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                   long long capx, uint32_t* skip, uint32_t ring, void* stream) {
-    strata::kernels::pdl::launch(resident_plan_kernel, 1, 1, 0, (cudaStream_t) stream, ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                             blob, plan, capx, skip, ring);
+                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err) {
+    if (n_entries < 1 || n_entries > kResidentPlanThreads) {
+        std::fprintf(stderr, "resident_plan: %d entries, 1..%d\n", n_entries, kResidentPlanThreads);
+        std::exit(1);
+    }
+    strata::kernels::pdl::launch(resident_plan_kernel, 1, kResidentPlanThreads, 0, (cudaStream_t) stream, ids, n_entries, k,
+                                 res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring,
+                                 (volatile uint32_t*) plan_err);
     check("resident_plan");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {

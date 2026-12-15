@@ -22,7 +22,7 @@ void qk_prepare(const float* q, const float* k, const float* v, const float* q_n
 /// hi_t = pos0 + t + 1 when causal, else pos0 + T; GQA (head h reads kv head h / (nh / nkv)), scale 1/sqrt(hd).
 /// out [T][nh][hd].  At most window + T positions a row; hd = 128.  `pos_dev`: as qk_prepare's, and pos_dev[1] is the
 /// first position the ring holds for this conversation (no row attends below it).
-/// `scratch`: window_attn_scratch_floats(T, nh, window) floats on the device (the window is split in runs of 256 keys).
+/// `scratch`: window_attn_scratch_floats(T, nh, window) floats on the device (the window is split in runs of 64 keys).
 void window_attn(const float* q, const uint16_t* kc, const uint16_t* vc, int64_t pos0, int T, int nh, int nkv,
                  int64_t window, int64_t cap, bool causal, float* out, float* scratch, void* stream,
                  const int32_t* pos_dev = nullptr);
@@ -32,6 +32,12 @@ int64_t window_attn_scratch_floats(int T, int nh, int64_t window);
 /// x, out [T][H]; base [2][H]; dyn rows ld_dyn floats apart.
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
                int group, void* stream);
+
+/// The drafter's "output" tap: out[r][d] = the mean over the hc streams c of R[r][c][d] + bo[r][d] * 2 sigmoid(inj[r][c] / hc),
+/// the layer's completed output with its pending FFN write (bo null: R as it is).  R rows R_ld floats apart, [hc][n_embd]
+/// each; bo, inj and out rows bo_ld, inj_ld and out_ld apart.
+void tap_mean(const float* R, int64_t R_ld, const float* bo, int64_t bo_ld, const float* inj, int64_t inj_ld, float* out,
+              int64_t out_ld, int rows, int64_t n_embd, int hc, void* stream);
 
 /// h = silu(g) * u, n values.
 void swiglu(const float* g, const float* u, float* h, int64_t n, void* stream);

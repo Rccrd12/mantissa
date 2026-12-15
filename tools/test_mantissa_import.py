@@ -322,6 +322,25 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(len(drive), 1)                             # (the 50 folders beside them: not read)
 
 
+    def test_a_stopped_search_reads_no_more_folders(self):
+        self.put(self.drive / "z/model-00001.gguf", BIG)
+        for i in range(20):
+            (self.drive / f"a{i}").mkdir()
+        found, _ = self.search(cancel=lambda: True, others=False)
+        self.assertEqual(found, {})
+
+    def test_others_false_leaves_the_apps_folders_to_the_caller(self):
+        self.put(self.home / ".lmstudio/models/org/Model-GGUF/model-00002.gguf", BIG2)
+        self.assertEqual(self.search(others=False)[0], {})
+        self.assertIn("w2", self.search()[0])
+
+    def test_the_usual_places_are_the_apps_and_the_user_s_folders(self):
+        places = dict(MI.common_places({}, self.home))
+        self.assertEqual(list(places), ["Hugging Face", "LM Studio", "Downloads", "Desktop", "Documents"])
+        self.assertEqual(places["Downloads"], [self.home / "Downloads"])
+        self.assertIn(self.home / ".lmstudio" / "models", places["LM Studio"])
+
+
 class SetupFindsTests(unittest.TestCase):
     """The setup's step 5: the model's files already on the PC are linked into place, not downloaded."""
 
@@ -397,6 +416,91 @@ class SetupFindsTests(unittest.TestCase):
         rels = {e["rel"] for e in cat}
         self.assertIn("Inkling-2-Mini/Inkling-2-Mini-UD-Q4_K_XL.gguf", rels)
         self.assertTrue(any(r.endswith("/vision/mmproj-F16.gguf") for r in rels))
+
+
+class WindowSearchTests(unittest.TestCase):
+    """Mantissa's window: by itself the search looks only in the usual places, on the page and stoppable; every drive
+    only when the user asks."""
+
+    class UI:
+        in_window = True
+
+        def __init__(self, stop_after=None):
+            import threading
+            self.search_stop = threading.Event()
+            self.shown, self.stop_after = [], stop_after
+
+        def searching(self, spec):
+            self.shown.append(None if spec is None else {**spec, "places": [dict(p) for p in spec["places"]]})
+            if spec and self.stop_after and any(p["label"] == self.stop_after and p["state"] == "run"
+                                                for p in spec["places"]):
+                self.search_stop.set()                  # (Stop pressed while it looks there)
+            return True
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.places = [("Hugging Face", [self.root / "hf"]), ("Downloads", [self.root / "Downloads"]),
+                       ("Desktop", [self.root / "Desktop"])]
+        (self.root / "Downloads").mkdir()
+        (self.root / "Desktop").mkdir()
+        self.wanted = [{"key": "m", "names": ["model.gguf"], "size": None}]
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def look(self, ui, **kw):
+        with patch.object(mantissa.S, "UI", ui), patch.object(MI, "common_places", lambda: self.places), \
+                patch.object(MI, "elsewhere", lambda *x, **k: []), \
+                patch.object(MI, "drives", side_effect=AssertionError("every drive searched")):
+            return mantissa.look_on_pc(self.wanted, lambda k, p: None, mine=[self.root / "models"], **kw)
+
+    def test_the_usual_places_one_by_one_on_the_page(self):
+        f = self.root / "Desktop" / "old" / "model.gguf"
+        f.parent.mkdir()
+        f.write_bytes(b"x")
+        ui = self.UI()
+        found, _ = self.look(ui)
+        self.assertEqual(found, {"m": f})
+        last = [s for s in ui.shown if s][-1]
+        self.assertEqual([(p["label"], p["state"]) for p in last["places"]],
+                         [("Mantissa's models", "none"), ("Hugging Face", "missing"), ("Downloads", "none"),
+                          ("Desktop", "found")])
+        self.assertIsNone(ui.shown[-1])                                   # (the card goes once it ends)
+        self.assertEqual(mantissa.LOOKED, {"places": ["Mantissa's models", "Downloads", "Desktop"], "stopped": False})
+
+    def test_stop_ends_it_and_the_places_after_are_not_searched(self):
+        ui = self.UI(stop_after="Downloads")
+        found, _ = self.look(ui)
+        self.assertEqual(found, {})
+        last = [s for s in ui.shown if s][-1]
+        self.assertEqual([p["state"] for p in last["places"]][2:], ["stopped", "skip"])
+        self.assertTrue(mantissa.LOOKED["stopped"])
+        self.assertIn("stopped", mantissa.looked_in())
+
+    def test_the_whole_pc_only_when_asked(self):
+        f = self.root / "drive" / "x" / "model.gguf"
+        f.parent.mkdir(parents=True)
+        f.write_bytes(b"x")
+        with patch.object(mantissa.S, "UI", self.UI()), \
+                patch.object(MI, "whole_pc_places", lambda: [("D:", [self.root / "drive"])]):
+            found, _ = mantissa.look_on_pc(self.wanted, lambda k, p: None, whole=True)
+        self.assertEqual(found, {"m": f})
+
+    def test_not_found_offers_the_whole_pc_then_a_folder(self):
+        asked = []
+
+        class UI:
+            in_window = True
+
+            def locate(self, question, intro, download, whole=""):
+                asked.append((question, whole))
+                return True if len(asked) == 1 else None             # (Search the whole PC, then the download)
+        with patch.object(mantissa.S, "UI", UI()):
+            mantissa.LOOKED.update(places=["Downloads"], stopped=False)
+            self.assertEqual(mantissa.window_not_found("The model", 29, lambda r: set(), lambda: set()), set())
+        self.assertEqual(asked, [("The model is not in the usual places", "Search the whole PC"),
+                                 ("The model is not on this PC", "")])     # (every drive searched: not offered again)
 
 
 class WindowsReleaseFindsInklingTests(unittest.TestCase):

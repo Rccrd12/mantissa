@@ -165,15 +165,19 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
     const int gating = (int) m.num("expert_gating_func");
     const bool norm_topk = m.has("expert_weights_norm") ? m.num("expert_weights_norm") != 0 : true;
     const float w_scale = (float) m.num("expert_weights_scale", 1.0);
+    const int n_group = (int) m.num("expert_group_count"), n_group_used = (int) m.num("expert_group_used_count");
     const int q_lora = (int) m.num("attention.q_lora_rank"), kv_lora = (int) m.num("attention.kv_lora_rank");
     const bool global_rope_freqs = first.find("rope_freqs.weight") != nullptr;
+    // attention.rope_pattern: a layer whose entry is 0 has no rope (NoPE - Flint's full layers, as llama.cpp's
+    // llama_hparams::rope_pattern says)
+    const std::vector<double> rope_pattern = m.arr("attention.rope_pattern");
     const bool gemma = starts(out.arch, "gemma");
     // (llama.cpp's rope types: NORM for these, NEOX for the others this reader meets)
     const bool rope_norm = out.arch == "llama" || out.arch == "deepseek2" || out.arch == "deepseek" ||
                            out.arch == "mistral3" || out.arch == "granitemoe" || out.arch == "glm4moe_norm";
 
-    out.layers.resize((size_t) out.n_layer);
-    for (int l = 0; l < out.n_layer; ++l) {
+    out.layers.resize((size_t) n_block);
+    for (int l = 0; l < n_block; ++l) {
         const Tensors& t = per[(size_t) l];
         LayerSpec& L = out.layers[(size_t) l];
         AttnSpec& at = L.attn;
@@ -208,6 +212,7 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
             // full layers' 512)
             at.rope.n_rot = swa && n_rot_swa ? n_rot_swa : (n_rot && n_rot <= at.head_k ? n_rot : at.head_k);
             at.rope.base = swa && base_swa > 0 ? base_swa : base;
+            if ((size_t) l < rope_pattern.size() && rope_pattern[(size_t) l] == 0) at.rope.n_rot = 0;
             at.rope.freq_factors = global_rope_freqs && !swa;
             at.v_is_k = has(t, "attn_k") && !has(t, "attn_v") && !has(t, "attn_qkv");
         } else if (at.kind == AttnKind::Mla) {
@@ -249,6 +254,10 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
             f.expert_bias = has(t, "exp_probs_b");
             f.norm_topk = norm_topk;
             f.weights_scale = w_scale;
+            if (n_group > 1 && n_group_used > 0 && n_group_used < n_group) {
+                f.n_group = n_group;
+                f.n_group_used = n_group_used;
+            }
         } else if (dense) {
             f.kind = FfnKind::Dense;
             f.n_ff = dim(t, "ffn_up", 1) ? dim(t, "ffn_up", 1) : (int) m.num("feed_forward_length", 0, l);
@@ -259,7 +268,12 @@ bool read_model_spec(const strata::GgufFile& first, ModelSpec& out, std::string&
         L.post_ffn_norm = has(t, "post_ffw_norm") || has(t, "post_ffw_norm_1");
         L.out_scale = has(t, "layer_output_scale");
     }
-    if (out.count(AttnKind::None) == out.n_layer) { err = out.arch + ": no layer has attention tensors"; return false; }
+    out.nextn_layers.assign(out.layers.begin() + out.n_layer, out.layers.end());
+    out.layers.resize((size_t) out.n_layer);
+    // (an MTP-only file - the nextn block apart from its model - has attention in that block alone)
+    const bool nextn_attn = std::any_of(out.nextn_layers.begin(), out.nextn_layers.end(),
+                                        [](const LayerSpec& l) { return l.attn.kind != AttnKind::None; });
+    if (out.count(AttnKind::None) == out.n_layer && !nextn_attn) { err = out.arch + ": no layer has attention tensors"; return false; }
     return true;
 }
 
@@ -292,6 +306,7 @@ std::string describe(const ModelSpec& s) {
             if (f.n_shared) k << " + " << f.n_shared << " shared " << f.n_ff_shexp;
             if (f.n_ff) k << " + dense " << f.n_ff;
             k << (f.gating == Gating::Sigmoid ? ", sigmoid" : ", softmax") << (f.expert_bias ? " + bias" : "");
+            if (f.n_group) k << ", " << f.n_group_used << " of " << f.n_group << " groups";
         } else if (f.kind == FfnKind::Dense) {
             k << " " << f.n_ff;
         }

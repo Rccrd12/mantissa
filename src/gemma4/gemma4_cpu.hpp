@@ -21,6 +21,9 @@ namespace g4cpu {
 /// Whether this CPU runs the AVX2 kernels (AVX2, FMA, F16C); without them the lane is off.
 bool available();
 
+/// The PC's RAM in bytes, 0 when it can't be read.
+uint64_t ram_bytes();
+
 /// x quantized in blocks of 32: q[i], d[b] (x ~ d q), sum[b] (the block's sum of x, unquantized)
 struct Q8 {
     std::vector<int8_t> q;

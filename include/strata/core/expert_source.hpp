@@ -112,6 +112,9 @@ public:
     /// Called once before the first expert of a layer.  A source that reads from disk wants to start the read
     /// here so it overlaps the quantisation, and a prefetching source in Phase 3 wants the ids.
     virtual void begin_layer(int64_t layer, const int32_t* ids, int64_t k) { (void) layer; (void) ids; (void) k; }
+    /// A guess at a later layer's experts (Verifier::set_prefetch): a source that reads from disk may start reading the
+    /// ones it lacks.  Nothing waits for them; a wrong guess costs a read.
+    virtual void prefetch(int64_t layer, const int32_t* ids, int64_t n) { (void) layer; (void) ids; (void) n; }
     /// Plan v0.3 P6: the DEVICE address of a pinned, mapped blob (the GPU can read it over PCIe), or null.
     virtual const uint8_t* device_alias(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
     /// Whether the layer's pinned blobs have device aliases at all (the dispatch's probe before it plans a PCIe share).
@@ -596,9 +599,15 @@ public:
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool device_aliases(int64_t layer) const override;
     void begin_layer(int64_t layer, const int32_t* ids, int64_t k) override;
+    /// The RAM tier as a cache: the guessed experts it lacks are read into its least recently routed slots of that
+    /// layer now, as begin_layer would read them once routed.
+    void prefetch(int64_t layer, const int32_t* ids, int64_t n) override;
     bool stable(int64_t layer, int64_t expert) const override;
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     int64_t reads() const override { return reads_; }
+    /// prefetch's reads since open, and how many of them the layer routed after all
+    int64_t prefetched() const { return prefetched_; }
+    int64_t prefetch_used() const { return prefetch_used_; }
 
     bool mapped() const { return !maps_.empty(); }
     /// The GPU's residency table (per pair: its VRAM slot, or < 0), as the dispatch reads it: begin_layer then leaves
@@ -679,6 +688,9 @@ private:
     std::vector<uint64_t> inst_off_;
     std::unique_ptr<std::atomic<int>[]> inst_busy_;
     std::vector<size_t> installing_;
+    std::vector<uint8_t> guessed_;      ///< per pair: read by prefetch, not routed since
+    int64_t prefetched_ = 0, prefetch_used_ = 0;
+
     std::vector<int64_t> last_use_;        ///< per pair: the begin_layer epoch it was last routed in
     std::vector<uint8_t> held_;
     std::vector<size_t> held_list_;

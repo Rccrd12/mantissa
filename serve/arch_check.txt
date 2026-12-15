@@ -1,0 +1,26 @@
+The water cycle describes how water moves between the oceans, the air and the land. Heat from the sun warms the surface of the sea, and some of the water evaporates into the atmosphere as vapour. As the warm, moist air rises, it cools, and the vapour condenses into tiny droplets that form clouds. When the droplets grow heavy enough, they fall back to the ground as rain or snow. Part of that water runs off into rivers and lakes, part of it soaks into the soil and becomes groundwater, and part of it is taken up by plants, which release it again through their leaves. Sooner or later most of it flows back to the sea, and the cycle begins again.
+
+Roma è la capitale d'Italia e una delle città più antiche d'Europa. Secondo la tradizione fu fondata nel 753 a.C. da Romolo, e nei secoli successivi divenne il centro di un impero che si estendeva dalla Britannia all'Egitto. Oggi il suo centro storico è patrimonio dell'umanità: il Colosseo, il Foro Romano e il Pantheon attirano ogni anno milioni di visitatori. La città è attraversata dal Tevere ed è sede del Vaticano, lo stato più piccolo del mondo.
+
+def fibonacci(n):
+    """Return the first n Fibonacci numbers."""
+    numbers = [0, 1]
+    while len(numbers) < n:
+        numbers.append(numbers[-1] + numbers[-2])
+    return numbers[:n]
+
+
+def is_prime(n):
+    if n < 2:
+        return False
+    for i in range(2, int(n ** 0.5) + 1):
+        if n % i == 0:
+            return False
+    return True
+
+
+if __name__ == "__main__":
+    print(fibonacci(10))
+    print([n for n in range(30) if is_prime(n)])
+
+To make a simple loaf of bread, mix 500 grams of flour with a teaspoon of salt and a sachet of dried yeast. Add about 300 millilitres of warm water and stir until a rough dough forms. Knead it on a floured surface for ten minutes, until it is smooth and elastic, then leave it to rise in a covered bowl for an hour, or until it has doubled in size. Shape it into a loaf, let it rise for another half hour, and bake it at 220 degrees for about thirty minutes, until it sounds hollow when tapped underneath.

@@ -4,7 +4,9 @@
 // and without:
 //   1. fused_gr_read with the GGUF's Q8_0 blocks against a double-precision reference over the DEQUANTIZED values
 //      (d * q, the file's exact weights) - the kernel's own summation order is the only difference allowed;
-//   2. fused_gr_read_multi with 1..8 tokens, bitwise equal to the single-token calls (the verify window's promise);
+//   2. fused_gr_read_multi with 1..8 tokens, bitwise equal to the single-token calls (the verify window's promise),
+//      with every choice of its kernels (FusedGrChoice: the kernels of before, the q-split down step, the up step
+//      that loads ahead, the norm in registers);
 //   3. a trap: the BF16 rounding of the same weights (what the --compat-bf16 copy holds) must move the answer by
 //      well more than check 1's tolerance, or check 1 could not tell the exact Q8_0 read from a BF16 one.
 // Needs a CUDA GPU: exit 77 (SKIPPED) without one.
@@ -170,8 +172,20 @@ int run(int N, int LR) {
                     apply ? "apply" : "plain", em, ej, ok ? "pass" : "*** FAIL ***");
         bad += !ok;
         if (!ok) continue;
-        // 2. 1..8 tokens in one call, bitwise the single-token calls
+        // 2. 1..8 tokens in one call, bitwise the single-token calls: with every choice of kernels (FusedGrChoice)
+        const strata::kernels::FusedGrChoice saved = strata::kernels::fused_gr_choice();
+        std::vector<strata::kernels::FusedGrChoice> choices;
+        choices.push_back(saved);
+        for (int v = 0; v < 8; ++v) {
+            const int dn[] = {0, 1, 2, 4, 0, 0, 0, 0}, upv[] = {0, 0, 0, 0, 4, 8, 16, 0};
+            strata::kernels::FusedGrChoice c{};
+            for (int k = 0; k < T; ++k) { c.down[k] = dn[v]; c.up[k] = upv[v]; }
+            c.norm = v == 7;
+            choices.push_back(c);
+        }
+        for (const auto& ch : choices)
         for (int n = 1; n <= T; ++n) {
+            strata::kernels::fused_gr_set_choice(ch);
             std::vector<FusedGrArgs> a((size_t) n);
             for (int t = 0; t < n; ++t) a[(size_t) t] = args(t, apply, true);
             fused_gr_read_multi(a.data(), n, dXn, nullptr);
@@ -193,11 +207,12 @@ int run(int N, int LR) {
                 }
             }
             if (!same) {
-                std::printf("  %d/%d %s Q8_0 multi T=%d differs from the single-token calls *** FAIL ***\n", N, LR,
-                            apply ? "apply" : "plain", n);
+                std::printf("  %d/%d %s Q8_0 multi T=%d (down %d, up %d, norm %d) differs from the single-token calls *** FAIL ***\n",
+                            N, LR, apply ? "apply" : "plain", n, ch.down[n - 1], ch.up[n - 1], ch.norm);
                 ++bad;
             }
         }
+        strata::kernels::fused_gr_set_choice(saved);
         std::printf("  %d/%d %s Q8_0 multi T=1..%d bitwise the single-token calls: %s\n", N, LR,
                     apply ? "apply" : "plain", T, bad ? "see above" : "pass");
     }

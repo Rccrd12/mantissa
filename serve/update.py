@@ -84,6 +84,45 @@ def summary(notes: str) -> str:
     return ""
 
 
+HIGHLIGHTS = 6                       # the most lines the page's update card lists
+
+
+def plain(text: str) -> str:
+    """Markdown's links, bold, italics and code as their text."""
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text or "")
+    return re.sub(r"[*_`]", "", text).strip()
+
+
+def highlights(notes: str) -> list:
+    """A release's main changes, a short line each, for the update card: the items of a "## Highlights" section when the
+    notes have one, else the list in the opening sentence ("Mantissa 2.0.1: anyone's GGUFs, prompts read up to 29%
+    faster, a cleaner look and a long list of fixes."), else none (the card shows the summary)."""
+    lines = (notes or "").splitlines()
+    for i, ln in enumerate(lines):
+        if re.match(r"#{1,4}\s*highlights\s*$", ln.strip(), re.I):
+            got = []
+            for item in lines[i + 1:]:
+                item = item.strip()
+                if item.startswith("#"):
+                    break
+                m = re.match(r"[-*+]\s+(.+)", item)
+                if m and plain(m.group(1)):
+                    got.append(plain(m.group(1)).rstrip(".")[:120])
+            return got[:HIGHLIGHTS]
+    first = next((ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")), "")
+    m = re.match(r"\*\*(.+?)\*\*", first)                  # the bold opening sentence, else up to its first full stop
+    sentence = plain(m.group(1) if m else re.split(r"(?<=[.!?])\s", first)[0])
+    m = re.match(r"(?:.*\s)?Mantissa\s+v?\d+\.\d+\.\d+\s*:\s*(.+?)\.?$", sentence)
+    if not m:
+        return []
+    items = [x.strip() for x in m.group(1).split(", ") if x.strip()]
+    if len(items) >= 2 and " and " in items[-1]:              # "..., a cleaner look and a long list of fixes"
+        items[-1:] = [x.strip() for x in items[-1].rsplit(" and ", 1)]
+    if len(items) < 3:                                        # one thought with a comma in it, not a list
+        return []
+    return [(x[:1].upper() + x[1:])[:120] for x in items[:HIGHLIGHTS]]
+
+
 APP_UPDATE = ".mantissa-update.json"   # the Windows app: the installer downloaded, for mantissa_app.py to run
 INSTALLER = "Mantissa-Setup.exe"            # (the release's asset, packaging/windows/mantissa.iss)
 
@@ -147,7 +186,8 @@ class Updater:
             if not vtuple(tag):
                 raise ValueError(f"the latest release's tag is not a version ({tag[:40]!r})")
             self.latest = {"version": tag.lstrip("v"), "tag": tag, "url": rel.get("html_url"),
-                           "summary": summary(rel.get("body") or ""), "published": rel.get("published_at"),
+                           "summary": summary(rel.get("body") or ""), "highlights": highlights(rel.get("body") or ""),
+                           "published": rel.get("published_at"),
                            "repo": repo}
             self.error, self.none = None, None
             self.checked = time.time()

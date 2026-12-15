@@ -14,6 +14,7 @@ const ICON = {
   fail: '<svg viewBox="0 0 12 12"><path d="M3.2 3.2l5.6 5.6M8.8 3.2L3.2 8.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
 };
 ICON.ok = ICON.done;
+ICON.folder = '<svg viewBox="0 0 16 16"><path d="M1.75 4.25c0-.83.67-1.5 1.5-1.5h3l1.5 1.75h5c.83 0 1.5.67 1.5 1.5v6.25c0 .83-.67 1.5-1.5 1.5h-9.5c-.83 0-1.5-.67-1.5-1.5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
 
 let S = null;            // the board, as last read
 let rev = -1;
@@ -90,6 +91,7 @@ function render() {
   drawSteps(s, steps, view, running);
   drawHead(s, steps, view, running);
   drawAsk(s);
+  drawSearch(s);
   drawNow(s, view, running);
   drawChecks(view);                     // (done too: the last step's results under the card - the drafter's)
 }
@@ -170,7 +172,7 @@ function drawNow(s, view, running) {
     return;
   }
   box.classList.remove("hero");
-  if (!live || s.phase !== "setup" || !running) { box.hidden = true; return; }
+  if (!live || s.search || s.phase !== "setup" || !running) { box.hidden = true; return; }
   box.hidden = false;
   $("doing").textContent = s.doing || `${running.title}…`;
   $("doing-time").textContent = clock(now() - (s.doing ? s.doing_since : running.t0 || now()));
@@ -189,6 +191,67 @@ function drawChecks(view) {
 }
 
 $("back").addEventListener("click", () => { viewed = null; render(); });
+
+// ------------------------------------------------------------------------------------------------ the search
+/** The search for the model as it goes: every place it looks in, the one now with its folders, and Stop.  Drawn once
+    for a search and then changed in place, so a click on Stop is never lost to a new drawing. */
+const PLACE = {
+  wait: () => "", run: (p) => `${p.folders.toLocaleString("en-US")} folders`, none: () => "Not here",
+  found: () => "Found", missing: () => "Not on this PC", skip: () => "Not searched", stopped: () => "Stopped",
+};
+
+function drawSearch(s) {
+  const box = $("look");
+  const q = s.search;
+  if (!q || viewed != null || s.question || s.phase !== "setup") { box.hidden = true; return; }
+  box.hidden = false;
+  if (box.dataset.t0 !== String(q.t0) || box.dataset.whole !== String(q.whole)) {
+    box.dataset.t0 = String(q.t0);
+    box.dataset.whole = String(q.whole);
+    box.replaceChildren(
+      h("div", { class: "look__head" },
+        h("span", { class: "spin", "aria-hidden": "true" }),
+        h("div", { class: "look__titles" },
+          h("div", { class: "look__title", id: "look-title" }),
+          h("p", { class: "look__about" }, q.whole ? "Mantissa looks on every drive by the file's name."
+            : "If the model isn't here, you can search the whole PC or choose its folder.")),
+        h("span", { class: "now__time", id: "look-time" })),
+      h("ul", { class: "places", id: "places" }, q.places.map((p) => h("li", { class: "place" },
+        h("span", { class: "place__dot", "aria-hidden": "true" }),
+        h("span", { class: "place__name" }, p.label),
+        h("span", { class: "place__path", title: p.path }, p.path),
+        h("span", { class: "place__state" })))),
+      h("div", { class: "bar", id: "look-bar", hidden: true }, h("div", { class: "bar__fill", id: "look-fill" })),
+      h("div", { class: "now__info", id: "look-info" }),
+      h("div", { class: "look__foot" },
+        h("span", { class: "look__where", id: "look-where" }),
+        h("button", { class: "btn", id: "look-stop", onclick: stopSearch }, "Stop the search")));
+  }
+  $("look-title").textContent = q.stopping ? "Stopping the search…" : q.whole ? "Searching the whole PC"
+    : "Looking in the usual places";
+  $("look-time").textContent = clock(now() - q.t0);
+  [...$("places").children].forEach((li, i) => {
+    const p = q.places[i];
+    li.className = `place place--${p.state}`;
+    li.querySelector(".place__dot").innerHTML = p.state === "none" || p.state === "found" ? ICON.done
+      : p.state === "stopped" ? ICON.warn : "";
+    li.querySelector(".place__state").textContent = (PLACE[p.state] || PLACE.wait)(p);
+  });
+  const bar = s.bar || (q.frac != null ? { frac: q.frac, info: `${q.places.reduce((n, p) => n + p.folders, 0)
+    .toLocaleString("en-US")} folders` } : null);
+  $("look-bar").hidden = !bar;
+  $("look-fill").style.width = bar ? `${(100 * bar.frac).toFixed(1)}%` : "0";
+  $("look-info").textContent = bar ? `${Math.round(100 * bar.frac)}% · ${bar.info}` : "";
+  $("look-where").textContent = q.stopping ? "" : q.where;
+  const stop = $("look-stop");
+  stop.disabled = !!q.stopping;
+  stop.textContent = q.stopping ? "Stopping…" : "Stop the search";
+}
+
+async function stopSearch() {
+  $("look-stop").disabled = true;
+  try { await api("/api/stop-search", {}); } catch (e) { $("look-stop").disabled = false; }
+}
 
 // ------------------------------------------------------------------------------------------------ a question
 function drawAsk(s) {
@@ -216,10 +279,20 @@ function drawAsk(s) {
     actions = [h("span", { class: "grow total", id: "total" }),
                h("button", { class: "btn btn--pri", id: "go", onclick: () => answer(q, { ...form }) }, "Install")];
   } else if (q.kind === "locate") {
-    kids.push(haveField(q));
-    actions = [h("button", { class: "btn", onclick: () => answer(q, "") }, q.options[0].label),
-               h("button", { class: "btn btn--pri", id: "go", disabled: true, onclick: () => answer(q, form.have) },
-                 "Use it from there")];
+    if (q.whole) {
+      kids.push(h("div", { class: "way" },
+        h("div", { class: "way__text" }, h("div", { class: "way__name" }, q.whole),
+          h("p", { class: "way__about" }, "Mantissa looks on every drive, which can take a few minutes.")),
+        h("button", { class: "btn btn--pri", id: "whole", onclick: () => answer(q, { whole: true }) }, "Search")));
+    }
+    kids.push(h("div", { class: "way way--col" },
+      h("div", { class: "way__text" }, h("div", { class: "way__name" }, "Choose the folder"),
+        h("p", { class: "way__about" }, "Pick the folder with the model's files, or the file itself.")),
+      haveField(q, h("button", { class: "btn", id: "go", disabled: true, onclick: () => answer(q, form.have) },
+        "Use it from there"))));
+    actions = [h("span", { class: "grow total" }, "Or get it from Hugging Face."),
+               h("button", { class: `btn${q.whole ? "" : " btn--pri"}`, id: "download", onclick: () => answer(q, "") },
+                 q.options[0].label)];
   } else if (q.kind === "folder") {
     kids.push(folderField(q));
     actions = [h("span", { class: "grow" }),
@@ -295,7 +368,9 @@ function choicesForm(q) {
                                         h("div", { class: "row__ctl" }, ...kids));
   return [h("div", { class: "rows" },
     row("Model", "row-model", h("div", { class: "seg seg--wide", id: "models", role: "radiogroup", "aria-label": "Model" }),
-        h("p", { class: "row__about", id: "model-about" })),
+        h("p", { class: "row__about", id: "model-about" }), h("ul", { class: "warns", id: "model-warn" })),
+    q.add_contexts ? row("Other model", "row-add", addField(q), h("div", { class: "pick", id: "add-quants", hidden: true }),
+        h("p", { class: "row__about", id: "add-about" }, ADD_HINT)) : null,
     row("Quant", "row-quant", h("div", { class: "pick", id: "quant" }),
         h("p", { class: "row__about", id: "quant-about" })),
     row("Context", "row-context", h("div", { class: "seg", id: "contexts", role: "radiogroup", "aria-label": "Context" }),
@@ -324,6 +399,7 @@ function drawChoices(q) {
     form.model = i; form.quant = q.models[i].quant; form.context = q.models[i].context; drawChoices(q);
   });
   $("model-about").textContent = m.about || "";
+  $("model-warn").replaceChildren(...(m.warnings || []).map((w) => h("li", {}, w)));
   $("row-quant").hidden = m.quants.length < 2;
   dropdown($("quant"), m.quants, form.quant, (i) => { form.quant = i; drawChoices(q); });
   $("quant-about").textContent = "A larger quant answers a little better, and takes more space and memory.";
@@ -337,6 +413,53 @@ function drawChoices(q) {
   $("total").textContent = qu.on_pc ? "Already on this PC: nothing to download for the model"
     : `About ${Math.round(qu.size_gb)} GB to download`;
   checkFolder(form.folder);
+}
+
+/** Another model, by its Hugging Face repository or a .gguf file on this PC: its header read on this PC, then, when
+    it runs here, one more model on the card, chosen; a repository first lists its files to pick one. */
+function addField(q) {
+  const input = h("input", { class: "field", id: "add", type: "text", spellcheck: "false", autocomplete: "off",
+                             placeholder: "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF or a .gguf file",
+                             title: ADD_TIP, "aria-label": "Another model" });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); lookAdd(q, input.value); }
+  });
+  return h("div", { class: "folder" }, input,
+           h("button", { class: "btn", id: "add-go", onclick: () => lookAdd(q, input.value) }, "Check"));
+}
+
+const ADD_HINT = "A mixture-of-experts GGUF from Hugging Face or this PC.";
+const ADD_TIP = "A repository, its link or a file's path. Only the header is read before the download.";
+
+async function lookAdd(q, source, quant) {
+  source = String(source || "").trim();
+  if (!source) return;
+  const about = $("add-about"), files = $("add-quants"), go = $("add-go");
+  const say = (text, isBad) => { about.textContent = text || ADD_HINT; about.classList.toggle("is-bad", !!isBad); };
+  say("Reading its header…");
+  if (!quant) files.hidden = true;
+  go.disabled = true;
+  try {
+    const r = await api(`/api/look?source=${encodeURIComponent(source)}${quant ? `&quant=${encodeURIComponent(quant)}` : ""}`);
+    if (r.error) return say(r.error, true);
+    const v = r.verdict;
+    if (v.kind === "repo") {
+      const items = v.quants.map((x) => ({ label: x.quant, size_gb: x.size_gb }));
+      const pickFile = (i) => { dropdown(files, items, i, pickFile); lookAdd(q, v.repo, items[i].label); };
+      dropdown(files, items, -1, pickFile);
+      files.hidden = false;
+      return say(v.need_token ? "The repository is gated. Accept its terms on Hugging Face and set HF_TOKEN on this PC."
+        : "A smaller file leaves more memory for the context.", v.need_token);
+    }
+    if (!v.ok) return say(`${v.name} won't run here: ${v.problems.join("; ")}.`, true);
+    q.models = r.models;
+    form.model = r.index; form.quant = 0; form.context = r.models[r.index].context;
+    say(v.need_token ? "The repository is gated. Accept its terms on Hugging Face and set HF_TOKEN on this PC." : "",
+        v.need_token);
+    drawChoices(q);
+  } catch (e) {
+    say("Mantissa couldn't read it. Try again.", true);
+  } finally { go.disabled = false; }
 }
 
 /** A list to pick one from, drawn like the page (Windows' own menu of a <select> is white and blue): the one chosen
@@ -353,7 +476,8 @@ function dropdown(box, items, on, pick) {
                               btn.setAttribute("aria-expanded", String(open));
                               if (open) (list.querySelector(".is-on") || list.firstChild).focus();
                             } },
-                ...line(items[on]), h("span", { class: "pick__caret", "aria-hidden": "true" }));
+                ...(on >= 0 ? line(items[on]) : [h("span", { class: "pick__name pick__ph" }, "Pick a file")]),
+                h("span", { class: "pick__caret", "aria-hidden": "true" }));
   const list = h("ul", { class: "pick__list", role: "listbox" }, items.map((x, i) => h("li", {
     class: `pick__item${i === on ? " is-on" : ""}`, role: "option", "aria-selected": String(i === on), tabindex: "-1",
     onclick: () => { close(); pick(i); },
@@ -373,7 +497,7 @@ document.addEventListener("click", (e) => {
 });
 
 /** The model not found: where the user has it (a folder, or the file) - typed or picked with Browse. */
-function haveField(q) {
+function haveField(q, go) {
   const input = h("input", { class: "field", id: "have", type: "text", spellcheck: "false", autocomplete: "off",
                              placeholder: "The folder with the model's .gguf files", "aria-label": "Where the model is" });
   let timer = null;
@@ -384,15 +508,15 @@ function haveField(q) {
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !bad.have) { e.preventDefault(); answer(q, form.have); }
   });
-  const browse = h("button", { class: "btn", onclick: async (e) => {
+  const browse = h("button", { class: "btn", id: "browse", onclick: async (e) => {
     const b = e.currentTarget;
     b.disabled = true;
     try {
       const r = await api("/api/pick-folder", { start: input.value });
       if (r.path) { input.value = r.path; form.have = r.path; checkHave(); }
     } finally { b.disabled = false; }
-  } }, "Browse…");
-  return h("div", {}, h("div", { class: "folder" }, input, q.can_pick ? browse : null),
+  } }, h("span", { class: "ico-folder", html: ICON.folder, "aria-hidden": "true" }), "Browse…");
+  return h("div", {}, h("div", { class: "folder" }, input, q.can_pick ? browse : null, go),
            h("p", { class: "folder__info", id: "have-info" }));
 }
 
@@ -432,7 +556,18 @@ function showFolder(info) {
 }
 
 const bad = { folder: false, have: false };   // (what keeps Install or Continue off)
-function gate() { const go = $("go"); if (go) go.disabled = bad.folder || bad.have; }
+function gate() {
+  const go = $("go");
+  if (go) go.disabled = bad.folder || bad.have;
+  const q = S && S.question;
+  if (go && q && q.kind === "locate") {          // (one orange button: Use it once a place is chosen, else the next step)
+    go.classList.toggle("btn--pri", !bad.have);
+    for (const id of ["whole", "download"]) {
+      const b = $(id);
+      if (b) b.classList.toggle("btn--pri", bad.have && (id === "whole" || !$("whole")));
+    }
+  }
+}
 
 function cap(t) { t = String(t || "").trim(); return t.charAt(0).toUpperCase() + t.slice(1); }
 

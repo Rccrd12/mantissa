@@ -115,7 +115,7 @@ def grab(pat, text, conv=str):
 
 ENV = dict(os.environ)
 # the setup config's flags this bench sets itself (each arm's drafting) or the CLI does not take, with their value count
-NOT_FROM_CONFIG = {"--spec": 1, "--mtp": 1, "--dflash2": 1, "--dflash2-vocab": 1, "--dflash2-t": 1, "--dflash2-weights": 1,
+NOT_FROM_CONFIG = {"--spec": 1, "--mtp": 1, "--dflash2": 1, "--dflash2-vocab": 1, "--dflash2-t": 1, "--dflash2-weights": 1, "--dflash2-tap": 1,
                    "--draft-switch": 0, "--spec-min-p": 1, "--mtp-max-t": 1, "--vision": 0, "--prompt-cache": 1,
                    "--prompt-cache-every": 1, "--decode-cache-every": 1, "--short-read": 1, "--parallel": 1,
                    "--tokens": 1, "--tokens-file": 1, "--max-new": 1, "--turn-token": 1}
