@@ -303,6 +303,11 @@ function showTuneResult(m, again = false) {
   let body = "";
   if (t.failed) {
     body += `<p>The engine settings stay as they were.</p><p class="muted">${esc(t.failed)}</p>`;
+  } else if (!t.time) {                                 // (a tuning from an older version: only what it kept was saved)
+    const now = (t.current || []).filter((c) => c.value !== null && c.value !== undefined);
+    body += `<p>Tuned on ${esc(t.date || "an earlier setup")}, before Mantissa kept what each tuning measured.</p>` +
+      (now.length ? "<table><tbody>" + now.map((c) => `<tr><td>${esc(c.label)}</td><td>${tunedValue(c.value)}</td></tr>`).join("") +
+        "</tbody></table>" : "");
   } else {
     if (t.tok_s && kept && t.gain > 1) {
       body += `<p><b>${fmt(t.tok_s, 1)} tok/s</b>, ${pct(t.gain).slice(1)} faster than the defaults at ${fmt(t.default_tok_s, 1)} tok/s.</p>`;
