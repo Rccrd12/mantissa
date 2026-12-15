@@ -272,6 +272,12 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
     dflt = {k.key: k.default for k in plan.knobs}
     chosen = dict(dflt)
     name = lambda t: "/".join(f"{t[k]:g}" for k in t) or "-"   # noqa: E731
+    # what a candidate changes, as the Models page says it ("PCIe share 0.35, draft floor 0.7")
+    said = lambda t: ", ".join(f"{k.label} " + ("off" if k.key == "cpu_lane" and not t[k.key] else f"{t[k.key]:g}")  # noqa: E731
+                               for k in plan.knobs if t[k.key] != k.default)
+    tried: list = []                                   # [{what, gain}]: each value against the defaults, for the page
+    dflt_rates: list = []                              # the defaults' rates in the knobs' engine (no gain kept: the speed)
+    gain_all = 1.0                                     # what is kept against the defaults, both steps together
     try:
         report["default"] = {**dflt, **({plan.restart_flag: plan.restart_default} if plan.restart_flag else {})}
         if plan.knobs:
@@ -288,8 +294,11 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                         cand = dict(best, **{knob.key: v})
                         r = []
                         for i in range(SWEEP_PAIRS):
-                            r += paired(s, dflt, cand, flip=bool(i % 2))[2]
+                            d, _, ri = paired(s, dflt, cand, flip=bool(i % 2))
+                            r += ri
+                            dflt_rates += d
                         mine.append((cand, gain(r)))
+                        tried.append({"what": said(cand), "gain": round(gain(r), 3)})
                         say(f"    {knob.label} {v:g}: {100 * (gain(r) - 1):+.1f}% against the default")
                     sweep += mine
                     top = max(mine, key=lambda x: x[1]) if mine else None
@@ -307,13 +316,15 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                         all_r += r
                         rate_d += d
                         rate_c += c
+                        dflt_rates += d
                     won = all(x > 1.0 for x in rounds) and sure_gain(all_r)
-                    report["confirm"] = {"candidate": name(cand), "rounds": rounds, "gain": round(gain(all_r), 3),
-                                         "kept": won}
+                    report["confirm"] = {"candidate": name(cand), "what": said(cand), "rounds": rounds,
+                                         "gain": round(gain(all_r), 3), "kept": won}
                     say(f"    {name(cand)} again: {', '.join(f'{100 * (x - 1):+.1f}%' for x in rounds)}"
                         f" -> {'kept' if won else 'not kept (the default stays)'}")
                     if won:
                         chosen = cand
+                        gain_all = gain(all_r)
                     base_rate = statistics.median([x for x in (rate_c if won else rate_d) if x > 0] or [0.0]) or None
             except OutOfTime:
                 report["out_of_time"] = "sweep"
@@ -357,15 +368,24 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
             both = [math.sqrt(a * b) if a > 0 and b > 0 else 0.0 for a, b in zip(dw[0], dw[1])]  # the default's two
             if g > best_g and sure_gain(ratios(both, runs[0])):
                 best_w, best_g = w, g
+            tried.append({"what": f"{plan.restart_label} {w}", "gain": round(g, 3)})
         report["threads"] = {str(k): [round(statistics.median([x for x in r if x > 0] or [0.0]), 1) for r in v]
                              for k, v in by_workers.items()}
         if best_w != d_w:
             settings[plan.restart_flag] = str(best_w)
+            gain_all *= best_g
             base_rate = statistics.median([x for x in by_workers[best_w][0] if x > 0] or [0.0])
         elif dw:
             base_rate = statistics.median([x for r in dw for x in r if x > 0] or [0.0])
+    if base_rate is None and dflt_rates:               # (nothing confirmed, no thread step: the defaults' own speed)
+        base_rate = statistics.median([x for x in dflt_rates if x > 0] or [0.0]) or None
     report["seconds"] = round(clock() - t0)
     report["tok_s"] = round(base_rate, 1) if base_rate else None
+    # the speed before and after, for the Models page: what is kept is measured right beside the defaults, so the
+    # defaults' speed is the kept one's over its gain (two engine starts differ by 10% on a laptop: never compared)
+    report["gain"] = round(gain_all, 3)
+    report["default_tok_s"] = round(base_rate / gain_all, 1) if base_rate else None
+    report["tried"] = tried
     return {"settings": settings, "report": report, "family": family}
 
 
@@ -388,6 +408,21 @@ DEFAULTS = {
     "gemma4": {"--cpu-threads": None, "--mtp-min-p": None},
     "ik2": {"--threads": None},
 }
+
+
+# what the Models page calls them
+LABELS = {"--pcie-frac": "PCIe share", "--spec-min-p": "Draft floor", "--pool-workers": "CPU workers",
+          "--cpu-threads": "CPU lane threads", "--mtp-min-p": "MTP floor", "--threads": "CPU threads"}
+
+
+def tuning_of(args: list[str], family: str = "qwen") -> dict:
+    """The settings a calibration may set, as `args` has them ({flag: value}, None: the engine's own choice)."""
+    return {flag: arg_value(args, flag) for flag in DEFAULTS.get(family, DEFAULTS["qwen"])}
+
+
+def at_defaults(args: list[str], family: str = "qwen") -> bool:
+    """Whether `args` has the product defaults for every setting a calibration may set (nothing to reset)."""
+    return tuning_of(args, family) == dict(DEFAULTS.get(family, DEFAULTS["qwen"]))
 
 
 def apply(args: list[str], settings: dict, family: str = "qwen") -> list[str]:

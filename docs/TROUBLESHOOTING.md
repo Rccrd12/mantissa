@@ -30,6 +30,8 @@ What to expect: on an 8 GB RTX 5070 Laptop with 32 GB of RAM, Qwen4-35B-A3B GSQ-
 settings (or Tune now inside them): Mantissa closes the model, measures for about 5 minutes and starts again
 with what it kept. It measures the settings that depend on the PC (Qwen4: the PCIe share, the drafter's floor and the
 CPU threads; Gemma 4: the CPU lane; Inkling: its threads) and keeps a value only when it beats the default every time.
+When it is back, the page shows what was tried, what changed and the speed against the defaults; **Reset to defaults**,
+beside it, undoes the tuning.
 The setup offers the same as its **Tuning** box, or `--setup --tune-pc` in a terminal. By hand, with Mantissa stopped:
 `python tools/calibrate.py mantissa-<model>.json`. `./mantissa.sh --calibrate --no-start` (Windows:
 `START-MANTISSA.bat`) measures whether the drafter makes answers faster on this PC and keeps the faster. Every flag:

@@ -416,6 +416,53 @@ class Page(Served):
             s, b = self.req("GET", "/api/models")
         self.assertEqual((s, b["tuned"]["date"]), (200, "2026-12-09"))
 
+    def test_the_tuning_in_the_config_is_listed(self):
+        """The config's own record of its last tuning (setup.calibrate_config) comes first, with whether the config runs
+        the defaults for what a tuning sets."""
+        cfg = json.loads(self.cfg.read_text())
+        cfg["args"] += ["--pcie-frac", "0.35"]
+        cfg.setdefault("installer", {})["tuned"] = {"date": "2026-12-15", "time": 1, "settings": {"--pcie-frac": "0.35"},
+                                                    "tok_s": 82.1, "default_tok_s": 76.0, "gain": 1.08}
+        self.cfg.write_text(json.dumps(cfg))
+        s, b = self.req("GET", "/api/models")
+        self.assertEqual((s, b["tuned"]["tok_s"], b["tuned"]["at_defaults"]), (200, 82.1, False))
+        self.assertIn({"flag": "--pcie-frac", "label": "PCIe share", "value": "0.35"}, b["tuned"]["current"])
+
+    def test_reset_tuning(self):
+        """Reset to defaults: what a tuning sets back to the product defaults, its record dropped and forgotten for this
+        PC; the running model starts again with them where Mantissa can restart by itself."""
+        import setup as SU
+        cfg = json.loads(self.cfg.read_text())
+        cfg["args"] += ["--pcie-frac", "0.35", "--pool-workers", "5"]
+        cfg.setdefault("installer", {})["tuned"] = {"date": "2026-12-15", "time": 1, "settings": {"--pcie-frac": "0.35"}}
+        self.cfg.write_text(json.dumps(cfg))
+        with mock.patch.object(SU, "forget_calibration", return_value=True) as forget:
+            s, b = self.req("POST", "/api/models/tune-reset", {"file": self.cfg.name})
+        self.assertEqual((s, b["changed"], b["restarts"]), (200, True, False))   # (this server can't restart by itself)
+        forget.assert_called_once()
+        after = json.loads(self.cfg.read_text())
+        self.assertNotIn("--pcie-frac", after["args"])
+        self.assertNotIn("--pool-workers", after["args"])
+        self.assertEqual(M.flag(after["args"], "--spec-min-p"), "0.5")
+        self.assertNotIn("tuned", after["installer"])
+        self.assertTrue((self.d / (self.cfg.name + ".prev")).is_file())         # (the one before kept beside it)
+        with mock.patch.object(SU, "forget_calibration", return_value=False):
+            s, b = self.req("POST", "/api/models/tune-reset", {"file": self.cfg.name})
+        self.assertEqual((s, b["changed"]), (200, False))                        # (already the defaults)
+        # the running model, on a server that restarts by itself: Mantissa starts again with them
+        self.cfg.write_text(json.dumps(cfg))
+        os.environ["MANTISSA_RESTART_ON_UPDATE"] = "1"
+        with mock.patch.object(SU, "forget_calibration", return_value=True), \
+                mock.patch.object(SV.os, "_exit") as ex, mock.patch.object(self.svc, "close_for_restart"):
+            s, b = self.req("POST", "/api/models/tune-reset", {"file": self.cfg.name})
+            for _ in range(50):
+                if ex.called:
+                    break
+                time.sleep(0.05)
+        self.assertEqual((s, b["restarts"]), (202, True))
+        ex.assert_called_once_with(SV.RESTART_EXIT)
+        self.assertEqual(json.loads((self.d / M.SWITCH_FILE).read_text())["why"], "settings")
+
     def test_switch_writes_the_models_own_defaults(self):
         """A switch to a config without its model's sampling and level (an older setup's), or with another model's,
         writes the model's own into it (the setup's MODEL_DEFAULTS), the config before kept beside it."""
