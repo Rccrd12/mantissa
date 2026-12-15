@@ -362,10 +362,33 @@ class ContextCost(unittest.TestCase):
                 eng = SimpleNamespace(alive=lambda: alive, close=lambda: calls.append("close"),
                                       stop=lambda: calls.append("stop"), set_context=lambda n: calls.append(f"ctx {n}"),
                                       restart=lambda: calls.append("restart"))
-                Service._restart_with(SimpleNamespace(engine=eng, warm_up=lambda: calls.append("warm")), 65536)
-                self.assertEqual(calls, (["close"] if alive else []) + ["ctx 65536", "restart", "warm"])
+                Service._restart_with(SimpleNamespace(engine=eng, warm_up=lambda: calls.append("warm"),
+                                                      _fit_kv=lambda n: calls.append(f"kv {n}")), 65536)
+                self.assertEqual(calls, (["close"] if alive else []) + ["ctx 65536", "kv 65536", "restart", "warm"])
                 self.assertTrue(eng.ended)
         self.assertNotIn("timeout", __import__("inspect").signature(StrataEngine.stop).parameters)   # (one stop())
+
+    def test_a_reload_places_the_kv_for_the_new_size(self):
+        # Qwen4 on an 8 GB card at 1M: the next start streams its KV from RAM (2.0.2 kept --kv-streaming off, and the
+        # engine did not start), in the command and in the run config the next start reads
+        from types import SimpleNamespace
+        from unittest import mock
+        from serve import models as M
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "mantissa-qwen4-35b.json"
+            args = ["--pack", "p", "--max-context", "131072", "--kv", "nvfp4", "--kv-streaming", "off"]
+            p.write_text(json.dumps({"exe": "mantissa", "args": args, "gpu": [0], "model_name": "qwen4-35b-a3b",
+                                     "installer": {"family": "qwen", "qwen_quant": "qwen4-35b-gsq-iq3_xxs"}}))
+            eng = StrataEngine.__new__(StrataEngine)
+            eng.spawn = ("mantissa", list(args), None, None, None)
+            svc = SimpleNamespace(engine=eng, config_path=str(p))
+            with mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "vram_gb": 8.0}]):
+                eng.set_context(1048576)
+                Service._fit_kv(svc, 1048576)
+                Service._save_context(svc, 1048576)
+            want = ["--pack", "p", "--max-context", "1048576", "--kv", "nvfp4", "--kv-resident", "20480"]
+            self.assertEqual(eng.spawn[1], want)
+            self.assertEqual(json.loads(p.read_text())["args"], want)
 
 
 GB = 2**30

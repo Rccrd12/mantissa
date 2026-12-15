@@ -117,6 +117,34 @@ def gpus_of(cfg: dict) -> list:
     return []
 
 
+def is_qwen4(cfg: dict) -> bool:
+    """A Qwen4-35B-A3B config (any of its quants): the model mantissa_quants' KV sizes are for."""
+    inst = cfg.get("installer") or {}
+    return family(cfg) == "qwen" and (str(inst.get("qwen_quant") or "").startswith("qwen4-")
+                                      or str(cfg.get("model_name") or "").startswith("qwen4-"))
+
+
+def kv_for_context(cfg: dict, args: list, ctx: int, gpus: list | None = None) -> list:
+    """`args` with Qwen4's KV placement for an `ctx`-token context, as a setup at that size places it
+    (mantissa_quants.qwen4_kv_window): all in VRAM (--kv-streaming off) while it fits, else the latest cells in VRAM
+    and the rest streamed from pinned RAM (--kv-resident), so the expert cache keeps its VRAM.  The KV format stays the
+    one chosen.  Unchanged for another model, a layer split (KV streaming runs on one GPU), --kv k8v4 (not streamed)
+    and a GPU whose VRAM nvidia-smi does not give.  gpus: machine_gpus()'s list (asked when None)."""
+    args = [str(a) for a in args]
+    sel = gpus_of(cfg) or [0]
+    kv = flag(args, "--kv", "fp16")
+    if not is_qwen4(cfg) or len(set(sel)) > 1 or kv == "k8v4":
+        return args
+    vram = next((g.get("vram_gb") for g in (machine_gpus() if gpus is None else gpus) if g.get("index") == sel[0]), None)
+    if not vram:
+        return args
+    window = mantissa_quants.qwen4_kv_window(kv, int(ctx), float(vram))
+    args = drop_flag(args, "--kv-resident")
+    if window:
+        return drop_flag(args, "--kv-streaming") + ["--kv-resident", str(window)]
+    return set_flag(args, "--kv-streaming", "off")
+
+
 def pack_of(cfg: dict) -> Path | None:
     """The folder a config's model is in: Qwen's --pack, Inkling's and Gemma 4's --model GGUF's folder."""
     args = cfg.get("args") or []
@@ -384,6 +412,9 @@ def apply(cfg: dict, settings: dict) -> dict:
         if kv not in QWEN_KV:
             raise ValueError("KV cache: " + ", ".join(f.upper() for f in QWEN_KV))
         args = set_flag(args, "--kv", kv) if kv != "fp16" or "--kv" in args else args
+        before = settings_of(cfg)                       # (a new size, KV format or GPU: the KV placed for it)
+        if any(s.get(k) != before.get(k) for k in ("context", "kv", "gpus")):
+            args = kv_for_context(out, args, _int(s.get("context")))
         ram = _num(s, "ram_gb", 0, 4096, "Experts in RAM (GB)")
         env2 = dict(out.get("env") or {})
         if ram is None:

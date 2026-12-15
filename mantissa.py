@@ -98,18 +98,9 @@ QWEN4_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_35b.json"
 QWEN4_MODEL_NAME = "qwen4-35b-a3b"
 QWEN4_CONTEXTS = [16384, 32768, 65536, 131072, 262144, 524288, 1048576]   # (natively 1M: its card)
 QWEN4_DEFAULT_CONTEXT = 65536
-# KV bytes a context token: 10 sparse-attention layers (every 4th of 40) x K and V (2 heads x 256) in INT8 with an FP16
-# scale a 64 values, and the indexer's pooled keys
-QWEN4_KV_BYTES = 10 * (2 * 2 * 256 + 2 * 2 * 256 // 64 * 2 + 128)
-QWEN4_KV_VRAM = 0.03                               # (the share of the VRAM the resident KV cells may take)
-# KV bytes a context token in 4 bits (--kv q4_0: K and V rotated, a Q4_0 block of 18 bytes a 32 values; the indexer's
-# keys as before). --kv nvfp4 takes the same: an E4M3 scale byte a 16 values instead of an FP16 scale a 32
-QWEN4_KV_4BIT = ("q4_0", "nvfp4")
-QWEN4_KV_Q4_BYTES = 10 * (2 * 2 * 256 // 32 * 18 + 128)
-# (the share of the VRAM a 4-bit KV cache all in VRAM may take: 128K on 8 GB.  Measured there at 120K against INT8
-# streamed: decode the same (52.5/49.4 vs 52.0/49.4 tok/s), prompts 9-13% slower (fewer expert slots), the RAM left
-# free >= 1 GB instead of 18-75 MB, needle-in-a-haystack 12/12 both with needles at 5-95% of the context)
-QWEN4_KV_Q4_VRAM = 0.12
+# the KV cache's bytes a token and its shares of the VRAM: tools/mantissa_quants.py (the dashboard's Context size uses them too)
+QWEN4_KV_BYTES, QWEN4_KV_VRAM = Q.QWEN4_KV_BYTES, Q.QWEN4_KV_VRAM
+QWEN4_KV_4BIT, QWEN4_KV_Q4_BYTES, QWEN4_KV_Q4_VRAM = Q.QWEN4_KV_4BIT, Q.QWEN4_KV_Q4_BYTES, Q.QWEN4_KV_Q4_VRAM
 # the engine's settings measured best for it (on top of write_config_qwen's own, with --spec 2 and qwen4_tier's --prefill)
 # (--vram-reserve-mib 1200: on the 8 GB laptop 1200 decodes like 700 - the adaptive tier makes up the ~280 slots -
 # and a 128K prompt there once ran the card out of memory with 700's ~360 MB left free)
@@ -3998,12 +3989,8 @@ def qwen_kv_gb(ctx: int, quant: str = QWEN4, kv: str = QWEN_KV) -> float:
     return ctx * (QWEN4_KV_Q4_BYTES if kv in QWEN4_KV_4BIT else QWEN4_KV_BYTES) / 2**30
 
 
-def qwen4_kv_resident(ctx: int, vram: float) -> int | None:
-    """Qwen4-35B-A3B: the KV cells a sparse-attention layer keeps in VRAM (--kv-resident; the rest streamed from pinned
-    RAM) - the most whose cache takes at most QWEN4_KV_VRAM of the VRAM, in steps of 4096 (8 GB: 20480, measured: 64K
-    at 16K's decode rate), or None when the whole context fits that."""
-    cells = int(QWEN4_KV_VRAM * vram * 2**30 / QWEN4_KV_BYTES) // 4096 * 4096
-    return max(cells, 4096) if ctx > cells else None
+qwen4_kv_resident = Q.qwen4_kv_resident          # (its rule: tools/mantissa_quants.py)
+
 
 
 def qwen4_kv(ctx: int, vram: float, fp4: bool = False) -> tuple[str, int | None]:
