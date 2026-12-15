@@ -11,7 +11,7 @@
 <a href="#quick-start"><b>Quick start</b></a> ·
 <a href="docs/models/qwen4-35b-a3b.md"><b>Qwen4-35B-A3B guide</b></a> ·
 <a href="docs/models/inkling-2-mini.md"><b>Inkling 2 Mini guide</b></a> ·
-<a href="https://github.com/Rccrd12/mantissa/releases"><b>Releases</b></a> ·
+<a href="#other-mixture-of-experts-models"><b>Other models</b></a> ·
 <a href="docs/TROUBLESHOOTING.md"><b>Didn't work as expected?</b></a>
 </p>
 
