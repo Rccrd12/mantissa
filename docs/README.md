@@ -6,6 +6,7 @@ Every page in this folder, by what you want to do. Back to the [README](../READM
 
 - [models/qwen4-35b-a3b.md](models/qwen4-35b-a3b.md): Qwen4-35B-A3B. Its benchmarks, setup, how it fits in 8 GB and its limits.
 - [models/inkling-2-mini.md](models/inkling-2-mini.md): Inkling 2 Mini. Its benchmarks from 24 GB down to 4 GB, the Windows download, building it, how it works and its limits.
+- [models/other-models.md](models/other-models.md): how Mantissa runs the other models. Adding one, which run, which don't and why, Qwen3.8-Flash-Next bigger than the RAM, and what happens when a new model comes out.
 
 ## The measurements
 
