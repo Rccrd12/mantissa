@@ -7,7 +7,7 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## 2.0.2 (not released yet)
+## 2.0.2 (2026-12-15)
 
 **Qwen4 decodes faster after a long prompt with DFlash 2.** The drafter's attention reads each key once for every
 row and head that shares it, and its context is committed inside the verify window as soon as its last input is
