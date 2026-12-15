@@ -23,6 +23,23 @@ of 2,110 (+25%); at 1M tokens of context the chunk goes from 2,048 to 3,328 toke
 with the same quality: against llama.cpp the mean KLD is 0.0309 against 0.0311 before, the same top-1; `MANTISSA_PF_DENSE_MMQ=0` keeps the projections of
 before, `MANTISSA_PROMPT_ATTN_PAIR=0` one query at a time. [SETTINGS.md](docs/SETTINGS.md#for-developers-the-qwen4-engines-internals).
 
+**Qwen4 drafts with DFlash 2 by default.** Where both drafters are on the PC, the setup now picks DFlash 2 alone
+instead of Drafting Auto: warm on the 8 GB laptop, Auto fell up to 10% behind the faster drafter alone on code and its
+mean was under DFlash 2's, as each switch of drafter costs about a round. Code at 115 tok/s instead of 100, the mean of
+chat, math and code at 109.5 instead of 105.3 ([the Qwen4 guide](docs/models/qwen4-35b-a3b.md#drafting)). The MTP
+layer stays loaded, so the Models page still offers Auto.
+
+**Big MoE models on small cards: the experts read in tiers, room left for the drafter.** A Strata pack whose
+`experts.bin` the RAM cannot hold no longer loads all of it: Qwen3.8's 33 GiB of experts went into 18 GiB of free RAM
+and the PC paged. Such a pack now reads its experts from the GGUF like any other, the VRAM first, then a RAM tier,
+then the SSD. The expert cache leaves room for the drafter's head and the prompt's late buffers, where Qwen3.8 with
+DFlash 2 ran out of memory on its third prompt on an 8 GB card. DFlash 2 also takes `--draft-conf` (a window cut where
+its drafts' chance of all holding falls low), `--dflash2-weights q4` (half the drafter's VRAM) and reads the layer
+each drafter was trained on (`--dflash2-tap`, Qwen3.8's drafter the target layer's output); the engine reports
+Mantissa's own version. Reading the next layer's experts ahead of its routing made decode slower on the laptop
+(Qwen3.8, 16.3 tok/s instead of 25.1), so it is off; `MANTISSA_EXPERT_PREFETCH=1` turns it on.
+[SETTINGS.md](docs/SETTINGS.md).
+
 **The setup window shows where it looks for the model, and you can stop it.** Mantissa for Windows' setup no longer
 searches every drive by itself: it looks in the usual places (Mantissa's models folder, Hugging Face's cache, LM
 Studio's folders, Downloads, Desktop and Documents), each listed on the page as it goes with what it found, and Stop
