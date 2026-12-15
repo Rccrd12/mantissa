@@ -2084,7 +2084,7 @@ def stop_signals() -> None:
 def serve_on_screen(cfg_path: Path, a) -> int:
     """Mantissa's server on the setup's screen (setup.UI): its exit code; one it did not choose stops there, with the
     last line its engine logged in this start (mostly the reason: "strata generate: pack: out of memory")."""
-    S.model_named(QWEN_SHOWN)
+    S.model_named(getattr(a, "qwen_shown", None) or QWEN_SHOWN)
     cmd, env, info = server_command(cfg_path, a)
     log = Path(info["log"]) if info.get("log") else None
     seen = log.stat().st_size if log is not None and log.is_file() else 0
@@ -2503,7 +2503,7 @@ def set_up(a, prev: dict) -> Path | None:
         return pc_tuning(a, set_up_gemma4(a, of("gemma4"), pc, prev))
     if family == "moe":                                # (--add-model: another MoE model - no PC tuning of its own yet)
         return set_up_moe(a, {}, pc, prev)
-    S.model_named(QWEN_SHOWN)
+    S.model_named(getattr(a, "qwen_shown", None) or QWEN_SHOWN)
     return pc_tuning(a, set_up_qwen(a, of("qwen"), pc, choosing))
 
 
@@ -3791,6 +3791,7 @@ def add_model_route(a, v: dict) -> None:
     fam = v["family"]
     a.setup = True
     if fam == "qwen":
+        a.qwen_shown = v["name"]                       # (Qwen4-35B-A3B, or another qwen4exp model by its own name)
         if v.get("path"):
             a.qwen_gguf = v["path"]
         else:

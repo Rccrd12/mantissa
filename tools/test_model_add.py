@@ -126,9 +126,17 @@ class Verdict(unittest.TestCase):
         self.assertTrue(any("dense model" in p for p in v["problems"]), v["problems"])
 
     def test_qwen4exp_goes_to_its_own_setup(self):
-        meta, t = qwen4exp()
+        meta, t = qwen4exp(n_layers=40)
         v = MA.look(self.file(with_tokenizer(meta, pre="qwen4"), t))
         self.assertEqual((v["family"], v["name"], v["engine"]), ("qwen", "Qwen4-35B-A3B", "Qwen4 engine"))
+
+    def test_another_qwen4exp_keeps_its_own_name(self):
+        # Qwen3.8-Flash-Next: the same architecture and setup, 48 layers of 512 experts - not Qwen4-35B-A3B
+        meta, t = qwen4exp(n_layers=48, n_embd=2560, n_ff=640, ne=512)
+        v = MA.look(self.file(with_tokenizer(meta, pre="qwen4"), t))
+        self.assertEqual((v["family"], v["name"], v["engine"]), ("qwen", "tiny qwen4exp", "Qwen4 engine"))
+        repo = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
+        self.assertEqual(MA.shown_name("qwen", {"layers": 48, "experts": 512}, repo), "Qwen3.8-Flash-Next-GSQ-RCO")
 
     def test_every_pre_the_route_takes_is_one_the_tokenizer_reads(self):
         for pre in ("qwen2", "glm4", "deepseek-v3", "flint", "qwen35"):
