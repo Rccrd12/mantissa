@@ -143,21 +143,21 @@ GSQ-RCO IQ3_XXS's experts take 11.3 GiB, so a 16 GB PC holds part of them. The p
 | 8 GiB | 73 | 152 | 0.2 MiB a token | 17.4 GiB |
 | all (11.3 GiB, 32 GB PC) | 81 | 145 | none | 20.4 GiB |
 
-The conversation's speed moves about 15% from run to run, as the drafts it accepts change with the text. The structured output writes the same 600 tokens at 4, 6 and 8 GiB; with every expert in RAM the CPU computes the missing ones, which rounds differently, so its text differs. The engine's memory is what it commits, its RAM and page file together. A 16 GB PC with Windows and a browser open leaves the engine about 5–6 GiB for its experts: about 50–58 tok/s in a conversation. The engine chooses how much on its own (the RAM available when it starts, less what Windows keeps free); `MANTISSA_RAM_LRU=0` keeps the old fixed set and `MANTISSA_PCIE_START_ON=0` starts without the PCIe share.
+The conversation's speed moves about 15% from run to run, as the drafts it accepts change with the text. The structured output writes the same 600 tokens at 4, 6 and 8 GiB; with every expert in RAM the CPU computes the missing ones, which rounds differently, so its text differs. The engine's memory is what it commits, its RAM and page file together. A 16 GB PC with Windows and a browser open leaves the engine about 5–6 GiB for its experts: about 50–58 tok/s in a conversation. The engine chooses how much on its own (the RAM available when it starts, less what Windows keeps free); `MANTISSA_RAM_LRU=0` keeps the old fixed set and `MANTISSA_PCIE_START_ON=0` starts without the PCIe share. Mantissa 2.0.2 (`af8a3afa`) is at least as fast: on 2026-12-13, run in turns with `86d3670` in the same session, it wrote the structured output 3% faster at 4 and 6 GiB. That evening the laptop's CPU ran slow and both engines measured 6–10% below the table, so the table keeps 2026-12-12's runs.
 
-Long contexts on the same 16 GB setup (`--kv-streaming on`: 32K cells per layer in VRAM, the rest of the KV in RAM, here in NVFP4; real prompts made of source files and documents, 200 tokens answered, each answer checked against the files), on 2026-12-12 with the same engine. The KV's RAM grows with the context, so the experts got less of it at 512K and 1M:
+Long contexts on the same 16 GB setup (`--kv-streaming on`: 32K cells per layer in VRAM, the rest of the KV in RAM, here in NVFP4; real prompts made of source files and documents, 200 tokens answered, each answer checked against the files). The prompt reading is Mantissa 2.0.2's (`af8a3afa`) on 2026-12-13, the decode 2026-12-12's, for the same reason as above. The KV's RAM grows with the context, so the experts got less of it at 512K and 1M:
 
 | Context | Experts in RAM | Prompt reading | First token | Decode |
 |---|---:|---:|---:|---:|
-| 32K | 4 GiB | 720 tok/s | 45 s | 26.5 tok/s |
-| 128K | 4 GiB | 826 tok/s | 2 min 35 s | 25.6 tok/s |
-| 256K | 4 GiB | 734 tok/s | 5 min 49 s | 22.4 tok/s |
-| 512K | 3 GiB | 427 tok/s | 20 min | 17.8 tok/s |
+| 32K | 4 GiB | 1,065 tok/s | 30 s | 26.5 tok/s |
+| 128K | 4 GiB | 1,255 tok/s | 1 min 42 s | 25.6 tok/s |
+| 256K | 4 GiB | 1,057 tok/s | 4 min 3 s | 22.4 tok/s |
+| 512K | 3 GiB | 689 tok/s | 12 min 23 s | 17.8 tok/s |
 | 1M | 2 GiB | 224 tok/s¹ | 77 min¹ | 12.2 tok/s |
 
 Every answer was right. These prompts lean on the CPU and the SSD more than any other row, so they move most with the laptop's state. ¹ At 1M the reading is the 2026-12-08 run's, with the engine of before 2.0.1 and a q4_0 KV cache: on 2026-12-12 the engine did the same work, the same 508 chunks and 5.0 million experts brought to the GPU, but the CPU took 65% longer on it, 167 tok/s and 1 h 44 min, in hours when the laptop's CPU side ran slow on every test. It will be measured again. The decode is 2026-12-12's, 12.5 tok/s on 2026-12-08.
 
-Past 256K the prompt reading slows mostly because the engine takes smaller chunks (6,144 tokens up to 256K, 4,096 at 512K, 2,048 at 1M) and each chunk brings about 9,500 experts to the GPU whatever its size (5–7 s of a chunk's 7–9 s); the last chunks of a 512K or 1M prompt also take 1.4–1.7× the first, as the attention looks over more context.
+Each chunk of the prompt brings about 9,800 experts to the GPU whatever its size, so bigger chunks read faster. Since 2.0.2 the engine takes chunks of 10,000–13,000 tokens up to 256K and about 9,300 at 512K, against 6,096 and 4,096 before: at 512K, 55 chunks and 0.54 million experts brought to the GPU, against 125 chunks and 1.18 million on 2026-12-12. Past 256K the reading slows as the chunks get smaller and the attention looks over more context.
 
 **Larger quants.** UD-IQ4_XS's experts take 16.2 GiB and UD-Q4_K_S's 18 GiB. When the PC can't give the engine that much, it reads them from the GGUF file as needed: UD-Q4_K_S then decodes at 21–25 tok/s, against about 51 with every expert in RAM, on the same PC with the user's apps open.
 
