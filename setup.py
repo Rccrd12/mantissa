@@ -807,6 +807,14 @@ def calibrate_config(cfg_path: Path) -> bool:
     return True
 
 
+def remember_calibration(cfg: dict, settings: dict) -> None:
+    """The Models page's Undo this tuning: the settings put back remembered for this PC and model, as a tuning's are."""
+    st = load_settings()
+    st.setdefault("calibration", {})[hardware_key(cfg)] = {"settings": dict(settings), "tok_s": None,
+                                                           "date": time.strftime("%Y-%m-%d")}
+    save_settings(st)
+
+
 def forget_calibration(cfg: dict) -> bool:
     """The Models page's Reset to defaults: this PC and model's tuning forgotten, so a later setup does not apply it
     again.  True when there was one."""

@@ -321,6 +321,8 @@ class SetupIntegration(unittest.TestCase):
         self.assertTrue(self.S.forget_calibration(written))
         self.assertIsNone(self.S.saved_calibration(written))
         self.assertFalse(self.S.forget_calibration(written))
+        self.S.remember_calibration(written, {"--pcie-frac": "0.35"})                  # (Undo this tuning)
+        self.assertEqual(self.S.saved_calibration(written)["settings"], {"--pcie-frac": "0.35"})
 
     def test_failed_calibration_keeps_defaults(self):
         cfg_path = Path(self.tmp.name) / "qwen4-35b.json"

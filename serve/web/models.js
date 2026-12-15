@@ -109,7 +109,7 @@ async function watchRestart(r) {
     if (!h) { down = true; continue; }
     if (down && h.status === "ok") {                   // back: the page starts over with the model that runs now
       toast("success", r.why === "switch" ? `${r.name} is running` : r.why === "tune" ? `${r.name} is tuned for this PC`
-        : r.why === "reset" ? `${r.name} is back on the defaults` : "Mantissa is back", "Reloading the page…", 3000);
+        : r.why === "reset" ? `${r.name} is back on the defaults` : r.why === "undo" ? "The last tuning is undone" : "Mantissa is back", "Reloading the page…", 3000);
       setTimeout(() => location.reload(), 900);
       return;
     }
@@ -330,6 +330,7 @@ function showTuneResult(m, again = false) {
   }
   const at = !!t.at_defaults;
   const actions = [];
+  if (t.can_undo && MS.data.restarts) actions.push({label: "Undo this tuning", run: () => resetTuning(m, true)});
   if (!at && MS.data.restarts) actions.push({label: "Reset to defaults", run: () => resetTuning(m)});
   if (again && MS.data.restarts) actions.push({label: "Tune again", run: () => tuneModel(m)});
   actions.push({label: "Done", primary: true});
@@ -346,24 +347,25 @@ function newTuneResult() {
   showTuneResult(m);
 }
 
-// Reset to defaults (POST /api/models/tune-reset): what a tuning sets back to the defaults, the tuning forgotten; the
-// running model starts again with them
-async function resetTuning(m) {
+// Reset to defaults (POST /api/models/tune-reset): what a tuning sets back to the defaults, the tuning forgotten; or Undo
+// this tuning (POST /api/models/tune-undo): what the last tuning changed back as it was.  The running model starts again
+async function resetTuning(m, undo = false) {
   if (MS.restart) return;
   const running = m.running && MS.data.restarts;
-  const ok = await confirmDialog(`Reset ${titleOf(m)} to the default engine settings?`,
-    "<p>The tuning for this PC is undone and forgotten.</p>" +
-    (running ? "<ul><li>Mantissa restarts with the defaults after the current answer, a few minutes.</li>" +
-      "<li>Your chats stay.</li></ul>" : ""), running ? "Reset and restart" : "Reset");
+  const back = ((MS.data.tuned || {}).changed || []).map((c) => `${c.label} ${c.from === null || c.from === undefined ? "default" : c.from}`);
+  const ok = await confirmDialog(undo ? "Undo the last tuning?" : `Reset ${titleOf(m)} to the default engine settings?`,
+    (undo ? `<p>${esc(and(back))} come${back.length === 1 ? "s" : ""} back.</p>` : "<p>The tuning for this PC is undone and forgotten.</p>") +
+    (running ? `<ul><li>Mantissa restarts with ${undo ? "them" : "the defaults"} after the current answer, a few minutes.</li>` +
+      "<li>Your chats stay.</li></ul>" : ""), running ? (undo ? "Undo and restart" : "Reset and restart") : undo ? "Undo" : "Reset");
   if (!ok) return;
   try {
-    const out = await api("api/models/tune-reset", {method: "POST", body: {file: m.file}});
+    const out = await api(undo ? "api/models/tune-undo" : "api/models/tune-reset", {method: "POST", body: {file: m.file}});
     closeSheet();
-    if (out.restarts) { watchRestart({why: "reset", file: m.file, name: titleOf(m)}); return; }
-    toast("success", "Back to the defaults", out.changed ? "They apply from the next start." : "", 6000);
+    if (out.restarts) { watchRestart({why: undo ? "undo" : "reset", file: m.file, name: titleOf(m)}); return; }
+    toast("success", undo ? "Tuning undone" : "Back to the defaults", out.changed ? "They apply from the next start." : "", 6000);
     loadModels();
   } catch (e) {
-    toast("error", "Not reset", e.message, 8000);
+    toast("error", undo ? "Not undone" : "Not reset", e.message, 8000);
   }
 }
 
@@ -896,7 +898,7 @@ function Sheet() {
     sheetTab(m, on[(i + (e.key === "ArrowRight" ? 1 : -1) + on.length) % on.length].id);
     setTimeout(() => { const b = box.current && box.current.querySelector('.mdl-sheet__tabs [aria-selected="true"]'); if (b) b.focus(); }, 0);
   };
-  const r = MS.restart, stopping = m.running && r && r.why === "switch", restarting = m.running && r && ["settings", "tune", "reset"].includes(r.why);
+  const r = MS.restart, stopping = m.running && r && r.why === "switch", restarting = m.running && r && ["settings", "tune", "reset", "undo"].includes(r.why);
   const pill = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || busyWord() ? "info" : MS.data.loaded ? "accent" : "warn"}`}>
       <i class="status__dot"></i>${stopping ? "Stopping…" : restarting ? (r.why === "tune" ? "Tuning…" : "Restarting…") : busyWord() ? busyWord() : MS.data.loaded ? "Running" : "Not loaded"}</span>`
     : !m.ok ? html`<span class="pill pill--warn">${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>` : null;
@@ -1351,7 +1353,7 @@ function ModelGroup({g, open}) {
       <${Quants} g=${g}/></${Fold}>`;
   }
   const s = m.settings, sheet = MS.sheet && MS.sheet.file === m.file ? MS.sheet.tab : null;
-  const stopping = m.running && r && r.why === "switch", restarting = m.running && r && ["settings", "tune", "reset"].includes(r.why);
+  const stopping = m.running && r && r.why === "switch", restarting = m.running && r && ["settings", "tune", "reset", "undo"].includes(r.why);
   const loading = r && r.why === "switch" && g.cfgs.some((x) => x.file === r.file);
   const why = deleteBlock(m), gpu = gpuCell(s);
   const n = g.cfgs.length + g.quants.length;
@@ -1420,7 +1422,7 @@ export function ModelsPage() {
           onClick=${() => { MS.add = !MS.add; emit(); if (MS.add) { loadCatalog(); setTimeout(() => { const el = document.getElementById("mdl-dl"); if (el) el.scrollIntoView({block: "nearest", behavior: "smooth"}); }, 50); } }}><${Icon} name="plus" sm/>Add a model</button></div>
       </div>
       ${r ? html`<div class="callout callout--info" role="status"><${Icon} name="info" sm/><span>
-          <b>${r.why === "switch" ? `Switching to ${r.name}.` : r.why === "reset" ? `Restarting ${r.name} with the default engine settings.` : `Restarting ${r.name} with the new engine settings.`}</b>
+          <b>${r.why === "switch" ? `Switching to ${r.name}.` : r.why === "reset" ? `Restarting ${r.name} with the default engine settings.` : r.why === "undo" ? `Restarting ${r.name} with the settings from before the tuning.` : `Restarting ${r.name} with the new engine settings.`}</b>
           ${" "}${r.why === "switch" ? "A few minutes." : "After the current answer, a few minutes."}
           ${" "}This page reloads when it is back.</span></div>` : null}
       ${MS.gone ? html`<div class="callout callout--ok" role="status"><${Icon} name="check" sm/><span>

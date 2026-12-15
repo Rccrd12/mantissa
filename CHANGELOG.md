@@ -12,9 +12,9 @@ repository's git history and on Project Maya's releases page.
 **Tune for this PC says what it found, and can be undone.** When the tuning ends, the Models page shows its result: the
 speed with what was kept against the defaults, what changed in the engine settings, each value tried and the final
 check, or why it did not finish. Before, the page reloaded with nothing said, and a tuning that put an earlier one's PCIe
-share back to the default looked like nothing had changed. **See result** and **Reset to defaults** sit beside Tune now
-in the Engine settings; Reset puts what a tuning sets back to the defaults, forgets the tuning for this PC and restarts
-the model.
+share back to the default looked like nothing had changed. **Undo this tuning**, in the result, puts back what it
+changed. **See result** and **Reset to defaults** sit beside Tune now in the Engine settings; Reset puts what a tuning
+sets back to the defaults, forgets the tuning for this PC and restarts the model.
 
 ## 2.0.3 (2026-12-15)
 

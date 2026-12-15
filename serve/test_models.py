@@ -463,6 +463,35 @@ class Page(Served):
         ex.assert_called_once_with(SV.RESTART_EXIT)
         self.assertEqual(json.loads((self.d / M.SWITCH_FILE).read_text())["why"], "settings")
 
+    def test_undo_tuning(self):
+        """Undo this tuning: what the last tuning changed goes back as it was before it (an earlier tuning's PCIe share
+        it did not confirm), remembered so for this PC; not once the settings changed since."""
+        import setup as SU
+        cfg = json.loads(self.cfg.read_text())
+        cfg["args"] += ["--spec-min-p", "0.5"]
+        cfg.setdefault("installer", {})["tuned"] = {
+            "date": "2026-12-15", "time": 1, "settings": {},
+            "changed": [{"flag": "--pcie-frac", "label": "PCIe share", "from": "0.35", "to": None}]}
+        self.cfg.write_text(json.dumps(cfg))
+        s, b = self.req("GET", "/api/models")
+        self.assertTrue(b["tuned"]["can_undo"])
+        with mock.patch.object(SU, "remember_calibration") as remember:
+            s, b = self.req("POST", "/api/models/tune-undo", {"file": self.cfg.name})
+        self.assertEqual((s, b["changed"], b["restarts"]), (200, True, False))
+        self.assertEqual(remember.call_args[0][1], {"--pcie-frac": "0.35"})
+        after = json.loads(self.cfg.read_text())
+        self.assertEqual(M.flag(after["args"], "--pcie-frac"), "0.35")
+        self.assertNotIn("tuned", after["installer"])
+        s, b = self.req("POST", "/api/models/tune-undo", {"file": self.cfg.name})
+        self.assertEqual(s, 400)                                              # (nothing left to undo)
+        # a PCIe share set by hand since the tuning: not undone over it
+        cfg["args"] += ["--pcie-frac", "0.75"]
+        self.cfg.write_text(json.dumps(cfg))
+        s, b = self.req("GET", "/api/models")
+        self.assertFalse(b["tuned"]["can_undo"])
+        s, b = self.req("POST", "/api/models/tune-undo", {"file": self.cfg.name})
+        self.assertEqual(s, 400)
+
     def test_switch_writes_the_models_own_defaults(self):
         """A switch to a config without its model's sampling and level (an older setup's), or with another model's,
         writes the model's own into it (the setup's MODEL_DEFAULTS), the config before kept beside it."""
