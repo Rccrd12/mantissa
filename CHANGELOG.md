@@ -7,7 +7,7 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## Unreleased
+## 2.0.3 (2026-12-15)
 
 **A context over 128K set from the app works again on 8 GB cards.** Changing the context size in Settings or on the Models
 page now places the KV cache as the setup does at that size: past what fits, the latest 20K tokens stay in VRAM and the
