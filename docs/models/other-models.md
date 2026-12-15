@@ -1,6 +1,6 @@
 # Other models on Mantissa: how it works
 
-Mantissa runs mixture-of-experts models on small cards. Qwen4-35B-A3B and Inkling 2 Mini have engines and guides of their own; every other model goes through the same path: Mantissa reads the GGUF's header, says whether it can run it, and hands it to the engine that knows its parts. This guide explains that path: how a model is added, which ones run, which don't and why, and what is coming.
+Mantissa runs mixture-of-experts models on small cards. Qwen4-35B-A3B and Inkling 2 Mini have engines and guides of their own; every other model goes through the same path: Mantissa reads the GGUF's header, says whether it can run it, and hands it to the engine that knows its parts. This guide explains that path: how a model is added, which ones run, which don't and why, and what happens when a new model comes out.
 
 Back to the [README](../../README.md) · the two models with their own guide: [Qwen4-35B-A3B](qwen4-35b-a3b.md) and [Inkling 2 Mini](inkling-2-mini.md) · the setup's reference: [MODELS.md](../MODELS.md) · every setting: [SETTINGS.md](../SETTINGS.md#the-moe-engine)
 
@@ -10,7 +10,7 @@ Back to the [README](../../README.md) · the two models with their own guide: [Q
 - [What doesn't run, and why](#what-doesnt-run-and-why)
 - [How a big model fits in a small card](#how-a-big-model-fits-in-a-small-card)
 - [Qwen3.8-Flash-Next, larger than the RAM](#qwen38-flash-next-larger-than-the-ram)
-- [What's next](#whats-next)
+- [When a new model comes out](#when-a-new-model-comes-out)
 
 ## Mantissa's three engines
 
@@ -88,11 +88,13 @@ Qwen3.8-Flash-Next is a 48-layer mixture of 512 experts that runs on the Qwen4 e
 
 GSQ-RCO IQ2_XS is run here as Strata packs it, by both engines, with Strata's expert profile and MTP layer; Unsloth's UD-IQ2_XS is 76 GB with 39.4 GB of experts. Each arm ran once, warm: a second identical Strata run gave 6.8–26.8 tok/s, so these numbers are rough. In 2.0.2 a pack whose experts the RAM can't hold reads them in tiers, VRAM, then RAM, then the SSD, instead of loading them all; the card leaves room for the drafter; and DFlash 2 reads the layer Qwen3.8's drafter was trained on ([CHANGELOG.md](../../CHANGELOG.md)).
 
-## What's next
+## When a new model comes out
 
-* **Gemma 4 in the Windows app.** Its engine is built and checked with every release; it comes to the app once it's ready.
-* **Inkling-2-Small from the setup**, which today runs by hand.
-* **The PC tuning for the MoE engine.** The setup measures the PC and picks the settings for Qwen4 and Inkling 2 Mini; the MoE engine's models start from its defaults.
-* **More checked architectures.** Each new family is compared with llama.cpp token by token before the setup stops calling it untested.
+Mantissa reads GGUF files, so a new model can come in as soon as someone publishes it as a GGUF. What happens then depends on what the model is made of:
 
-A model you'd like to see, or numbers from your card, are welcome as an [issue](https://github.com/Rccrd12/mantissa/issues/new/choose) or a [Speed report](https://github.com/Rccrd12/mantissa/issues/new?template=speed_report.yml).
+1. **A new fine-tune or quant of a model Mantissa runs**, such as a Qwen4-35B-A3B fine-tune or another quant of Gemma 4 26B-A4B: it goes through that model's own setup and runs the same day, on the same engine.
+2. **A new MoE whose pieces the MoE engine already has**, for example a new model in the Qwen3 MoE or DeepSeek 2 family, or one that reuses their kind of attention, router and experts: add it from the Models page and it runs the same day, with no new version of Mantissa. If its architecture was never checked, the setup says so and the first-load check refuses it if the engine computes it wrong. If its GGUF carries an MTP block, it drafts with it.
+3. **A MoE with a piece Mantissa doesn't have yet**, such as a new kind of attention, a new router or a tokenizer that splits text a new way: the setup says which piece is missing and downloads nothing. That piece has to be written, its kernels checked against llama.cpp token by token, and it comes with a Mantissa update. Then the model, and every later one built from the same pieces, runs like case 2.
+4. **A dense model** stays outside Mantissa: keeping experts in RAM doesn't help it, and llama.cpp is the tool for it.
+
+To know which case a new model is before downloading it, add it on the Models page, which reads only the header, or run `python tools/gguf_inspect.py hf:ORG/REPO/PATH.gguf`, which lists its pieces and which of them Mantissa has. A model you'd like Mantissa to run, or numbers from your card, are welcome as an [issue](https://github.com/Rccrd12/mantissa/issues/new/choose) or a [Speed report](https://github.com/Rccrd12/mantissa/issues/new?template=speed_report.yml).
