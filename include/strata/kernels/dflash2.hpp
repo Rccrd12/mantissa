@@ -22,7 +22,7 @@ void qk_prepare(const float* q, const float* k, const float* v, const float* q_n
 /// hi_t = pos0 + t + 1 when causal, else pos0 + T; GQA (head h reads kv head h / (nh / nkv)), scale 1/sqrt(hd).
 /// out [T][nh][hd].  At most window + T positions a row; hd = 128.  `pos_dev`: as qk_prepare's, and pos_dev[1] is the
 /// first position the ring holds for this conversation (no row attends below it).
-/// `scratch`: window_attn_scratch_floats(T, nh, window) floats on the device (the window is split in runs of 256 keys).
+/// `scratch`: window_attn_scratch_floats(T, nh, window) floats on the device (the window is split in runs of 64 keys).
 void window_attn(const float* q, const uint16_t* kc, const uint16_t* vc, int64_t pos0, int T, int nh, int nkv,
                  int64_t window, int64_t cap, bool causal, float* out, float* scratch, void* stream,
                  const int32_t* pos_dev = nullptr);

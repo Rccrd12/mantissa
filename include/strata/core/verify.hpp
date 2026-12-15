@@ -44,6 +44,9 @@ using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, i
 /// The expert source's read-ahead: the experts the next layer's router is expected to pick (ids, n of them), so the
 /// ones on the drive can be read while this layer runs.  Called with run()'s `user`.
 using PrefetchFn = void (*)(void* user, int64_t layer, const int32_t* ids, int64_t n);
+/// The DFlash 2 drafter's commit of a window's tap rows, recorded into the window's graph (Verifier::set_dflash2_commit):
+/// rows [0, n) at positions *pos_dev onwards, queued on `s`.
+using TapCommitFn = bool (*)(void* ctx, int n, const int32_t* pos_dev, cudaStream_t s, std::string& err);
 
 struct VerifyHits {
     const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1
@@ -121,6 +124,13 @@ public:
         df_taps_ = taps; df_ld_ = ld; df_targets_ = targets; df_output_ = output;
         if (next_) next_->set_dflash2_taps(taps, ld, targets, output);
     }
+    /// The drafter's commit of every window row inside the window's graph (on by default, MANTISSA_DFLASH2_EARLY=0 off; after
+    /// Basalt's early commit): on a stream forked once the last tap is copied, so it runs beside the last layers (their waits for the
+    /// CPU's experts) and the head, and joined before the window ends.  After such a window `taps_committed()` is true
+    /// and the engine books the rows it keeps (Dflash2Drafter::book) instead of committing them.  One stage, one token
+    /// group; set after set_dflash2_taps, before the first `run`.
+    void set_dflash2_commit(TapCommitFn fn, void* ctx);
+    bool taps_committed() const { return tapc_last_; }
     /// Read-ahead (MANTISSA_EXPERT_PREFETCH=1, off by default): each window layer also scores its rows with the next
     /// layer's router, and before the CPU's experts of layer l the host hands that guess for l + 1 to `fn`.  Set before
     /// the first `run` (the windows' graphs carry the scoring); one stage only.
@@ -259,6 +269,12 @@ private:
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
     int32_t* h_pred_ = nullptr;  int32_t* m_pred_ = nullptr;    // T * k: the next layer's expected experts
     PrefetchFn prefetch_ = nullptr;
+    TapCommitFn tapc_fn_ = nullptr;       ///< set_dflash2_commit
+    void* tapc_ctx_ = nullptr;
+    cudaStream_t tap_cs_ = nullptr;
+    cudaEvent_t ev_tap_fork_ = nullptr, ev_tap_join_ = nullptr;
+    bool tapc_graph_[2][9] = {};          ///< [all-resident][T]: the window's graph commits the drafter's rows
+    bool tapc_last_ = false;
     std::vector<uint8_t> pred_layer_;   ///< per layer: its window scores the next layer's router (set while recording)
     int32_t* pred_ids_ = nullptr;
     float *pred_w_ = nullptr, *pred_logits_ = nullptr;

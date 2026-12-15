@@ -801,6 +801,21 @@ void drive_prefetch(void* user, int64_t layer, const int32_t* ids, int64_t n) {
     if (t->d.src != nullptr) t->d.src->prefetch(layer, ids, n);
 }
 
+/// The DFlash 2 drafter's commit of a window's rows, recorded in the window's graph (Verifier::set_dflash2_commit).
+bool df_tap_commit(void* ctx, int n, const int32_t* pos_dev, cudaStream_t s, std::string& err) {
+    return ((strata::core::Dflash2Drafter*) ctx)->record_commit(n, pos_dev, s, err);
+}
+/// The kept rows [0, n) of the window at `pos` join the drafter's context: booked when the window's graph committed
+/// them already, committed on `s` otherwise.
+bool df_keep(strata::core::Dflash2Drafter& df, const strata::core::Verifier& ver, int n, int64_t pos, const int32_t* toks,
+             cudaStream_t s, std::string& err) {
+    if (ver.taps_committed()) {
+        df.book(n, pos, toks);
+        return true;
+    }
+    return df.commit(0, n, pos, toks, s, err);
+}
+
 /// Plan v0.3 P6: the pool for a verify window.
 void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
                       int64_t layer) {
@@ -4505,6 +4520,7 @@ int main(int argc, char** argv) {
         if (from_gguf && n_stages == 1) ver.set_prefetch(&drive_prefetch);   // (the pool's user is &drive)
         if (s_df) {   // the windows and the prompt chunks write the block drafter's taps
             ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets, dflash2.tap_output());
+            ver.set_dflash2_commit(&df_tap_commit, &dflash2);
             sp.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), strata::core::Dflash2Drafter::kTapRows,
                                 dflash2.config().targets, dflash2.tap_output());
         }
@@ -5672,7 +5688,7 @@ int main(int argc, char** argv) {
                         return false;
                     }
                     if (!ver.commit(T, e) || (s_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e)) ||
-                        (s_df && !dflash2.commit(0, T, q, win.data(), ver.stream(), e)))
+                        (s_df && !df_keep(dflash2, ver, T, q, win.data(), ver.stream(), e)))
                         return false;
                     q += T;
                 }
@@ -6114,7 +6130,7 @@ int main(int argc, char** argv) {
                 Clock::time_point tc1 = tc0;
                 if (s_df) {
                     if (df_now && !from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
-                    bool ok = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
+                    bool ok = df_keep(dflash2, ver, a + 1, p, window.data(), ver.stream(), err);
                     tc1 = Clock::now();
                     if (ok && will_draft && df_next) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
                     if (!ok) {
@@ -6942,6 +6958,7 @@ int main(int argc, char** argv) {
         bool df_now = use_df && !use_both;
         if (use_df) {
             ver.set_dflash2_taps(dflash2.taps(), dflash2.tap_ld(), dflash2.config().targets, dflash2.tap_output());
+            ver.set_dflash2_commit(&df_tap_commit, &dflash2);
             // the prompt's latest 768 tokens that the draft vocabulary lacks join the drafter's head
             const size_t n0 = o.tokens.size() > 768 ? o.tokens.size() - 768 : 0;
             std::vector<int32_t> recent;
@@ -7112,7 +7129,7 @@ int main(int argc, char** argv) {
                 drive.d.failed = false;
                 if (!ver.run(T, win.data(), p, &drive_pool_multi, &drive, outw.data(), err) || drive.d.failed ||
                     !ver.commit(T, err) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, p, err)) ||
-                    (use_df && !dflash2.commit(0, T, p, win.data(), ver.stream(), err)) || !dump_window(p, T)) {
+                    (use_df && !df_keep(dflash2, ver, T, p, win.data(), ver.stream(), err)) || !dump_window(p, T)) {
                     if (drive.d.failed && drive.d.fail) err = drive.d.fail;
                     std::fprintf(stderr, "mantissa generate: reading the prompt for --dump-logits: %s\n", err.c_str());
                     return 1;
@@ -7269,7 +7286,7 @@ int main(int argc, char** argv) {
             if (use_df) {
                 const Clock::time_point td = Clock::now();
                 if (df_prof) cudaEventRecord(df_ev[0], ver.stream());
-                bool ok = dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
+                bool ok = df_keep(dflash2, ver, a + 1, p, window.data(), ver.stream(), err);
                 if (df_prof) cudaEventRecord(df_ev[1], ver.stream());
                 if (ok && will_draft && df_next) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
                 if (df_prof) cudaEventRecord(df_ev[2], ver.stream());

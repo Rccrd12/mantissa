@@ -285,6 +285,17 @@ at once: on the laptop (JSON, IQ3_XXS) 38.9 -> 36.3 ms a window; more blocks tak
 (`MANTISSA_PCIE_SIDE=0`: the copy after the VRAM experts, as before); the same bits. Elsewhere it stays off (without the tensor cores, at
 0.55: JSON +4.8%, conversation -6%); `MANTISSA_PCIE_FRAC_NATIVE=x` sets the default share.
 
+**The drafter beside the verify.** On the 8 GB laptop (Qwen4 35B GSQ-RCO IQ3_XXS, DFlash 2) the drafter took 9-16%
+of a verify window, after the verify. Its window attention now runs a block for each run of 64 keys, read once for
+all the query rows and heads that share it, instead of a block for each row and head that read every key again: 4.4
+-> 3.4 ms of drafter a window; the same sums to float rounding (the `dflash2_attn_parity` test checks it against a CPU
+reference; `MANTISSA_DFLASH2_ATTN=0`: the kernel of before). The drafter's context is committed inside the window's
+graph, on a stream of its own, as soon as its last tap is written (layer 36 of 40), as Basalt does, instead of after
+the window, and the host then only books the rows that hold: commit and emit 0.72 -> 0.23 ms a window
+(`MANTISSA_DFLASH2_EARLY=0`: after the window). Both together, 3 starts of 3 runs each, chat 65 / 2.5K / 6.7K and code:
+72.2 / 95.0 / 96.5 / 113.1 tok/s against 70.3 / 89.6 / 89.1 / 114.2 without them; every start with them beat every
+start without them at 2.5K and 6.7K, and the two overlap at 65 and on code. The answer is the same.
+
 **A card that holds every expert: the window without the host.** In a decode window each of the 40 layers stops at
 its router, hands the routed experts to the host, and waits for the host's plan of where each one runs (VRAM, PCIe or
 the CPU), even on a card where all of them are in VRAM and the CPU has nothing to compute. When the residency table

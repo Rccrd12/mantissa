@@ -9,6 +9,12 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.2 (not released yet)
 
+**Qwen4 decodes faster after a long prompt with DFlash 2.** The drafter's attention reads each key once for every
+row and head that shares it, and its context is committed inside the verify window as soon as its last input is
+ready, as Basalt does, instead of after it. On an RTX 5070 Laptop 8 GB (GSQ-RCO IQ3_XXS), 3 starts each: 95.0 tok/s
+after a 2.5K-token prompt instead of 89.6 (+6%), 96.5 after 6.7K instead of 89.1 (+8%), chat and code even. The
+answers are the same. [SETTINGS.md](docs/SETTINGS.md#for-developers-the-qwen4-engines-internals).
+
 **Prompts read faster on Qwen4.** The prompt path's dense projections run on int8 tensor cores, its buffers take
 about 255 KB a token instead of 450, so `--prefill auto` reads in bigger chunks (up to 16384, on a 256-token grid), its
 attention reads two neighbouring queries at once, and its GDN convolution normalises q and k itself. On an RTX 5070

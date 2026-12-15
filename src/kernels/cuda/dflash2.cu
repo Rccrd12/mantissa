@@ -138,6 +138,110 @@ __global__ void window_attn_part_kernel(const float* __restrict__ q, const __hal
     out[2 + tid] = acc;
 }
 
+// The same partials from one block per (split of kSplitG keys, key head): the split's keys and values are read once
+// into shared memory for every query that shares the key head (the block's T rows x nh / nkv query heads), where the
+// kernel above read them once per row and query head (64 times on Qwen4's drafter: 8 rows, 8 query heads a key head)
+// and worked out each key's ring cell with a 64-bit modulo.  A warp a query; a lane four dims.  Rows have their own
+// ranges (a causal block, the window's start): keys outside a row's range score -inf.  T * nh / nkv <= kGqaMaxQ.
+constexpr int kSplitG = 64;
+constexpr int kGqaMaxQ = 96;   // (shared memory: 16 KB of keys, 24 KB of scores)
+constexpr int kGqaThreads = 256;
+
+__global__ void __launch_bounds__(kGqaThreads)
+window_attn_gqa_kernel(const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
+                       int64_t pos0, int T, int nh, int nkv, int64_t window, int64_t cap, bool causal,
+                       float* __restrict__ part, const int32_t* __restrict__ pos_dev) {
+    STRATA_PDL_ENTRY();
+    __shared__ __align__(16) __half kv[kSplitG * HD];   // the split's keys, then its values
+    __shared__ float sc[kGqaMaxQ * kSplitG];           // scores, then their exponentials
+    __shared__ int64_t cell_of[kSplitG];
+    if (pos_dev != nullptr) pos0 += *pos_dev;
+    const int sp = blockIdx.x, S = gridDim.x, kh = blockIdx.y;
+    const int G = nh / nkv, Q = T * G;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, W = kGqaThreads / 32;
+    const int64_t minpos = pos_dev != nullptr ? (int64_t) pos_dev[1] : (int64_t) 0;
+    const int64_t lo0 = max(minpos, pos0 - window + 1);   // row 0's start: the earliest of the rows'
+    const int64_t c0 = lo0 + (int64_t) sp * kSplitG;
+    const int n = (int) max((int64_t) 0, min((int64_t) kSplitG, pos0 + T - c0));
+    if (n == 0) {
+        for (int i = warp; i < Q; i += W) {
+            const int t = i / G, h = kh * G + i % G;
+            float* out = part + (((size_t) t * nh + h) * S + sp) * kPart;
+            if (lane == 0) { out[0] = -INFINITY; out[1] = 0.0f; }
+#pragma unroll
+            for (int d = 0; d < 4; ++d) out[2 + lane * 4 + d] = 0.0f;
+        }
+        return;
+    }
+    if (tid < kSplitG) cell_of[tid] = (c0 + tid) % cap;
+    __syncthreads();
+    constexpr int kRowU4 = HD / 8;   // a key row: 16 loads of 8 halves
+    auto load = [&](const __half* src) {
+        for (int i = tid; i < kSplitG * kRowU4; i += kGqaThreads) {
+            const int j = i / kRowU4, w = i - j * kRowU4;
+            uint4 x = make_uint4(0u, 0u, 0u, 0u);
+            if (j < n) x = ((const uint4*) (src + ((size_t) cell_of[j] * nkv + kh) * HD))[w];
+            ((uint4*) kv)[i] = x;
+        }
+    };
+    load(kc);
+    __syncthreads();
+    const float scale = rsqrtf((float) HD);
+    for (int i = warp; i < Q; i += W) {
+        const int t = i / G, h = kh * G + i % G;
+        const float4 qv = *(const float4*) (q + ((size_t) t * nh + h) * HD + lane * 4);
+        const int64_t hi = causal ? pos0 + t + 1 : pos0 + T;
+        const int64_t lo = max(minpos, pos0 + t - window + 1);
+        float* row = sc + (size_t) i * kSplitG;
+        for (int j = 0; j < n; ++j) {
+            const __half2* kr = (const __half2*) (kv + (size_t) j * HD + lane * 4);
+            const float2 k01 = __half22float2(kr[0]), k23 = __half22float2(kr[1]);
+            float x = qv.x * k01.x + qv.y * k01.y + qv.z * k23.x + qv.w * k23.y;
+            x = warp_sum(x);
+            const int64_t p = c0 + j;
+            if (lane == 0) row[j] = (p >= lo && p < hi) ? x * scale : -INFINITY;
+        }
+    }
+    __syncthreads();
+    load(vc);
+    __syncthreads();
+    for (int i = warp; i < Q; i += W) {
+        const int t = i / G, h = kh * G + i % G;
+        float* row = sc + (size_t) i * kSplitG;
+        float m = -INFINITY;
+        for (int j = lane; j < n; j += 32) m = fmaxf(m, row[j]);
+        m = warp_max(m);
+        float* out = part + (((size_t) t * nh + h) * S + sp) * kPart;
+        if (m == -INFINITY) {   // no key of this split in the row's range
+            if (lane == 0) { out[0] = -INFINITY; out[1] = 0.0f; }
+#pragma unroll
+            for (int d = 0; d < 4; ++d) out[2 + lane * 4 + d] = 0.0f;
+            continue;
+        }
+        float z = 0.0f;
+        for (int j = lane; j < n; j += 32) {
+            const float e = __expf(row[j] - m);   // (-inf: 0)
+            row[j] = e;
+            z += e;
+        }
+        z = warp_sum(z);
+        __syncwarp();
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int j = 0; j < n; ++j) {
+            const float e = row[j];
+            const __half2* vr = (const __half2*) (kv + (size_t) j * HD + lane * 4);
+            const float2 v01 = __half22float2(vr[0]), v23 = __half22float2(vr[1]);
+            a0 += e * v01.x; a1 += e * v01.y; a2 += e * v23.x; a3 += e * v23.y;
+        }
+        if (lane == 0) { out[0] = m; out[1] = z; }
+        out[2 + lane * 4 + 0] = a0;
+        out[2 + lane * 4 + 1] = a1;
+        out[2 + lane * 4 + 2] = a2;
+        out[2 + lane * 4 + 3] = a3;
+        __syncwarp();
+    }
+}
+
 __global__ void window_attn_combine_kernel(const float* __restrict__ part, int nh, int S, float* __restrict__ out) {
     STRATA_PDL_ENTRY();
     const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
@@ -332,14 +436,31 @@ void qk_prepare(const float* q, const float* k, const float* v, const float* q_n
 }
 
 int64_t window_attn_scratch_floats(int T, int nh, int64_t window) {
-    const int S = (int) ((window + T + kSplit - 1) / kSplit);
+    const int S = (int) ((window + T + kSplitG - 1) / kSplitG);   // (the shared-key kernel's splits: the most)
     return (int64_t) T * nh * S * kPart;
 }
+
+namespace {
+// The drafter's attention a block per run of 64 keys for every row and head sharing it; MANTISSA_DFLASH2_ATTN=0: a
+// block per row and query head, as before (an A/B arm)
+bool gqa_attn_on() {
+    static const bool on = [] { const char* v = std::getenv("MANTISSA_DFLASH2_ATTN"); return v == nullptr || std::atoi(v) != 0; }();
+    return on;
+}
+}  // namespace
 
 void window_attn(const float* q, const uint16_t* kc, const uint16_t* vc, int64_t pos0, int T, int nh, int nkv,
                  int64_t window, int64_t cap, bool causal, float* out, float* scratch, void* stream,
                  const int32_t* pos_dev) {
     if (T <= 0) return;
+    if (gqa_attn_on() && nkv > 0 && nh % nkv == 0 && T * (nh / nkv) <= kGqaMaxQ) {
+        const int S = (int) ((window + T + kSplitG - 1) / kSplitG);
+        strata::kernels::pdl::launch(window_attn_gqa_kernel, dim3((unsigned) S, (unsigned) nkv), kGqaThreads, 0, (cudaStream_t) stream, q, (const __half*) kc, (const __half*) vc, pos0, T, nh, nkv, window, cap, causal, scratch, pos_dev);
+        check("window_attn");
+        strata::kernels::pdl::launch(window_attn_combine_kernel, dim3((unsigned) T, (unsigned) nh), HD, 0, (cudaStream_t) stream, scratch, nh, S, out);
+        check("window_attn combine");
+        return;
+    }
     const int S = (int) ((window + T + kSplit - 1) / kSplit);
     strata::kernels::pdl::launch(window_attn_part_kernel, dim3((unsigned) T, (unsigned) nh, (unsigned) S), HD, 0, (cudaStream_t) stream, q, (const __half*) kc, (const __half*) vc, pos0, T, nh, nkv, window, cap, causal, scratch, pos_dev);
     check("window_attn");
