@@ -11,7 +11,7 @@
 <a href="#quick-start"><b>Quick start</b></a> ·
 <a href="docs/models/qwen4-35b-a3b.md"><b>Qwen4-35B-A3B guide</b></a> ·
 <a href="docs/models/inkling-2-mini.md"><b>Inkling 2 Mini guide</b></a> ·
-<a href="#other-mixture-of-experts-models"><b>Other models</b></a> ·
+<a href="docs/models/other-models.md"><b>Other models</b></a> ·
 <a href="docs/TROUBLESHOOTING.md"><b>Didn't work as expected?</b></a>
 </p>
 
@@ -116,26 +116,9 @@ The first run checks the PC, builds the engines, asks before every download and 
 
 [Thinking Machines'](https://huggingface.co/thinkingmachines/Inkling-2-Mini) 26B looped mixture of experts, 128K of context on an 8 GB card. UD-Q4_K_XL at 34–44 tok/s on the laptop, about twice llama.cpp's best, and 22–27 tok/s with 4 GB of VRAM free. Needs an RTX 30 or newer. **[The full guide →](docs/models/inkling-2-mini.md)**
 
-### Other mixture-of-experts models
+### Other models
 
-Another MoE GGUF whose pieces the MoE engine knows, such as Qwen3-30B-A3B, GLM-4.7-Flash or Flint 1.1, comes in from the Models page by its Hugging Face address or from your disk, and its header is checked before the download. They run text only. The engine's own attention for Flint and the CPU's help with prompts doubled Flint 1.1's prompt reading on the 8 GB laptop, 91 tok/s on a 163-token prompt instead of 47, and made Qwen3-30B-A3B's and GLM-4.7-Flash's up to 1.35× faster. **[Another model →](docs/MODELS.md#another-model)**
-
-### Qwen3.8-Flash-Next, larger than the RAM
-
-On the 8 GB laptop with 31 GB of RAM, Qwen3.8-Flash-Next keeps about 1.3 GiB of experts on the card and 17 GiB in RAM, and reads the rest from the SSD. With its MTP drafter Mantissa writes about as fast as Strata on the same files on average, reads prompts twice as fast and leaves more RAM free.
-
-2026-12-11, greedy, thinking off, an 8K context; a 32-token short answer, 256 tokens of chat and of code, a 164-token repeat and a 64-token edit, each asked twice and the second kept, in tok/s:
-
-| Qwen3.8-Flash-Next | Short / chat / code / repeat / edit | Reading a prompt | Least free RAM |
-|---|---:|---:|---:|
-| **Mantissa**, GSQ-RCO IQ2_XS, MTP drafter | **31.5** / **20.1** / 29.3 / 34.1 / 25.9 | **42–48** | 1.1–2.9 GB |
-| Mantissa, GSQ-RCO IQ2_XS, DFlash 2 | 17.9 / 18.9 / 29.2 / 39.4 / 26.9 | | |
-| Strata 0.2.29, GSQ-RCO IQ2_XS, DFlash 2 | 16.4 / 19.3 / **32.9** / **47.6** / **30.6** | 19–21 | 45 MB |
-| Strata 0.2.29, GSQ-RCO IQ2_XS, MTP drafter | 7.2 / 12.0 / 20.7 / 37.1 / 26.7 | | |
-| Mantissa, Unsloth UD-IQ2_XS, MTP drafter | 22.1 / 8.8 / 12.8 / 23.2 / 17.3 | | |
-| llama.cpp, Unsloth UD-IQ2_XS | 10.4 on average | 5.5–6.3 | 0.1–1.3 GB |
-
-GSQ-RCO IQ2_XS is ISTA-DASLab's quant as Strata packs it, 68 GB with 33 GB of experts, run by both engines with Strata's expert profile and MTP layer; Unsloth's UD-IQ2_XS is 76 GB with 39.4 GB of experts. Each arm ran once, warm: a second identical Strata run gave 6.8–26.8 tok/s, so these numbers are rough.
+Another MoE GGUF whose pieces the MoE engine knows, such as Qwen3-30B-A3B, GLM-4.7-Flash or Flint 1.1, comes in from the Models page by its Hugging Face address or from your disk, and its header is checked before the download. They run text only, with the experts they use most in VRAM and the others computed by the CPU. Qwen3.8-Flash-Next, 68 GB, runs on the 8 GB laptop with 31 GB of RAM by reading part of its experts from the SSD: 20–34 tok/s with its MTP drafter, about as fast as Strata on the same files, and prompts read twice as fast. **[How they run →](docs/models/other-models.md)**
 
 ## How it works
 
