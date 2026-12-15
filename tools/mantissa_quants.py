@@ -272,6 +272,39 @@ QWEN4_MTP_SPEC_BEFORE = 2
 QWEN4_MTP_MIN_P = 0.3
 MTP_SOURCE = "source.json"     # in <pack>/mtp: the file the drafter was built from (tools/mtp_from_gguf.py's input)
 
+# Qwen4-35B-A3B's KV cache: where it goes for a context (the setup's mantissa.qwen4_kv, and the dashboard's Context size
+# through serve/models.kv_for_context - so a context changed there gets the KV placement a setup at that size would).
+# KV bytes a context token: 10 sparse-attention layers (every 4th of 40) x K and V (2 heads x 256) in INT8 with an FP16
+# scale a 64 values, and the indexer's pooled keys
+QWEN4_KV_BYTES = 10 * (2 * 2 * 256 + 2 * 2 * 256 // 64 * 2 + 128)
+QWEN4_KV_VRAM = 0.03                               # (the share of the VRAM the resident KV cells may take)
+# KV bytes a context token in 4 bits (--kv q4_0: K and V rotated, a Q4_0 block of 18 bytes a 32 values; the indexer's
+# keys as before). --kv nvfp4 takes the same: an E4M3 scale byte a 16 values instead of an FP16 scale a 32
+QWEN4_KV_4BIT = ("q4_0", "nvfp4")
+QWEN4_KV_Q4_BYTES = 10 * (2 * 2 * 256 // 32 * 18 + 128)
+# (the share of the VRAM a 4-bit KV cache all in VRAM may take: 128K on 8 GB.  Measured there at 120K against INT8
+# streamed: decode the same (52.5/49.4 vs 52.0/49.4 tok/s), prompts 9-13% slower (fewer expert slots), the RAM left
+# free >= 1 GB instead of 18-75 MB, needle-in-a-haystack 12/12 both with needles at 5-95% of the context)
+QWEN4_KV_Q4_VRAM = 0.12
+
+
+def qwen4_kv_resident(ctx: int, vram: float) -> int | None:
+    """Qwen4-35B-A3B: the KV cells a sparse-attention layer keeps in VRAM (--kv-resident; the rest streamed from pinned
+    RAM) - the most whose cache takes at most QWEN4_KV_VRAM of the VRAM, in steps of 4096 (8 GB: 20480, measured: 64K
+    at 16K's decode rate), or None when the whole context fits that."""
+    cells = int(QWEN4_KV_VRAM * vram * 2**30 / QWEN4_KV_BYTES) // 4096 * 4096
+    return max(cells, 4096) if ctx > cells else None
+
+
+def qwen4_kv_window(kv: str, ctx: int, vram: float) -> int | None:
+    """The --kv-resident cells for a context in a KV format already chosen, or None to keep all of it in VRAM: a 4-bit
+    cache stays in VRAM while it fits QWEN4_KV_Q4_VRAM of it (8 GB: up to 128K), any other while qwen4_kv_resident
+    says so.  (2.0.2's dashboard kept the setup's all-in-VRAM flags at any context: on 8 GB, 256K in NVFP4 left the
+    expert cache 1390 slots instead of 128K's 2213 - 63 tok/s instead of 89 - and 1M did not start.)"""
+    if kv in QWEN4_KV_4BIT and ctx * QWEN4_KV_Q4_BYTES <= QWEN4_KV_Q4_VRAM * vram * 2**30:
+        return None
+    return qwen4_kv_resident(ctx, vram)
+
 
 def mtp_source(mtp_dir) -> dict:
     """<pack>/mtp's record of the file its drafter was built from: {"file", "path", "size", "mtime_ns", "tools",

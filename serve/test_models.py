@@ -221,6 +221,40 @@ class Settings(unittest.TestCase):
         tc.assert_called_once_with(str((self.d / "Inkling-2").resolve()))
         M._trained.clear()
 
+    def test_kv_placed_for_the_context(self):
+        """A new context places Qwen4's KV as a setup at that size would: an 8 GB card keeps NVFP4 all in VRAM up to
+        128K and streams it past that (2.0.2 kept --kv-streaming off at any size: 256K shrank the expert cache, 1M did
+        not start); INT8 streams past ~20K.  The KV format is kept."""
+        cfg = M.read(qwen_cfg(self.d, gpu=[0]))
+        card = [{"index": 0, "vram_gb": 8.0}]
+        fp4 = M.set_flag(cfg["args"], "--kv", "nvfp4") + ["--kv-streaming", "off"]
+        for ctx, window in ((65536, None), (131072, None), (262144, "20480"), (1048576, "20480")):
+            with self.subTest(ctx=ctx):
+                a = M.kv_for_context(cfg, fp4, ctx, card)
+                self.assertEqual((M.flag(a, "--kv"), M.flag(a, "--kv-resident"), M.flag(a, "--kv-streaming")),
+                                 ("nvfp4", window, None if window else "off"))
+        back = M.kv_for_context(cfg, M.kv_for_context(cfg, fp4, 262144, card), 65536, card)   # (and back again)
+        self.assertEqual((M.flag(back, "--kv-resident"), M.flag(back, "--kv-streaming")), (None, "off"))
+        self.assertEqual(M.flag(M.kv_for_context(cfg, cfg["args"], 65536, card), "--kv-resident"), "20480")   # (INT8)
+        self.assertEqual(M.flag(M.kv_for_context(cfg, fp4, 262144, [{"index": 0, "vram_gb": 16.0}]), "--kv-streaming"),
+                         "off")                                                  # (16 GB: 256K fits)
+        # left as they are: a layer split, --kv k8v4, a card nvidia-smi does not list, another model
+        same = [(M.read(qwen_cfg(self.d, name="split.json")), fp4, card),
+                (cfg, M.set_flag(fp4, "--kv", "k8v4"), card), (cfg, fp4, []),
+                (M.read(ik2_cfg(self.d)), ["--model", "m", "--max-context", "262144"], card)]
+        for c, args, gpus in same:
+            with self.subTest(args=args, gpus=gpus):
+                self.assertEqual(M.kv_for_context(c, args, 1048576, gpus), args)
+        # the Models page: a new size places it, a change of something else leaves the flags as they are
+        cfg["args"] = fp4
+        with mock.patch.object(M, "machine_gpus", return_value=card):
+            big = M.apply(cfg, {"context": 262144})
+            self.assertEqual(M.flag(big["args"], "--kv-resident"), "20480")
+            self.assertNotIn("--kv-streaming", big["args"])
+            hand = M.set_flag(big["args"], "--kv-resident", 32768)           # (a window set by hand, kept)
+            self.assertEqual(M.flag(M.apply(dict(big, args=hand), {"reserve_mib": 700})["args"], "--kv-resident"),
+                             "32768")
+
     def test_the_qwen_models_label(self):
         """The Qwen4 config's quant shows as unsloth's UD-Q4_K_S beside the model's name; the label the server reports
         is "Qwen4-35B-A3B · unsloth UD-Q4_K_S"."""

@@ -3131,6 +3131,7 @@ class Service:
             if self.standby is not None and hasattr(self.engine, "set_context"):
                 # (--start-unloaded, not loaded yet: nothing to reload - the size its load will use, and saved)
                 self.engine.set_context(n)
+                self._fit_kv(n)
                 self.engine.max_context = n
                 self._save_context(n)
                 self.reload = {"state": "done", "from": old, "to": n, "started": time.time(), "ended": time.time(),
@@ -3151,6 +3152,7 @@ class Service:
                 self.engine.close()
             self.engine.ended = True
             self.engine.set_context(n)
+            self._fit_kv(n)
             self.engine.restart()
             self.warm_up()                               # (the page waits for the reload; no request does)
         else:                                            # the mock engine: nothing to start
@@ -3184,8 +3186,28 @@ class Service:
                 self.reload.update(state="failed" if err else "done", error=err, ended=time.time(),
                                    context=self.engine.max_context)
 
+    def _fit_kv(self, n: int):
+        """The next start's KV placement for an n-token context (models.kv_for_context: Qwen4's KV streamed from RAM
+        past what fits the VRAM, as a setup at that size does) - else 2.0.2 kept the setup's all-in-VRAM flags at
+        any size, and on 8 GB 256K shrank the expert cache by 40% and 1M did not start."""
+        spawn = getattr(self.engine, "spawn", None)
+        cfg = models.read(Path(self.config_path)) if self.config_path else None
+        if not spawn or not cfg:
+            return
+        exe, args, cwd, log, env = spawn
+        try:
+            fitted = models.kv_for_context(cfg, args, n)
+        except Exception as e:  # noqa: BLE001 - the size alone, as before
+            print(f"[mantissa] the KV placement for {n} tokens: {e}", flush=True)
+            return
+        if fitted != [str(a) for a in args]:
+            print(f"[mantissa] KV cache for {n} tokens: " + (f"the latest {models.flag(fitted, '--kv-resident')} in "
+                  "VRAM, the rest in RAM" if models.flag(fitted, "--kv-resident") else "all in VRAM"), flush=True)
+        self.engine.spawn = (exe, fitted, cwd, log, env)
+
     def _save_context(self, n: int):
-        """--max-context in the run config (its other keys as they are), so the next start keeps the new size."""
+        """--max-context in the run config (its other keys as they are), so the next start keeps the new size, and its
+        KV placement (models.kv_for_context)."""
         if not self.config_path:
             return
         try:
@@ -3199,7 +3221,7 @@ class Service:
                 args[args.index("--max-context") + 1] = str(int(n))
             else:
                 args += ["--max-context", str(int(n))]
-            cfg["args"] = args
+            cfg["args"] = models.kv_for_context(cfg, args, n)
             tmp = p.with_name(p.name + ".tmp")
             tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
             os.replace(tmp, p)
