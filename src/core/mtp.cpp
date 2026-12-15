@@ -30,9 +30,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <vector>
 
@@ -110,6 +112,11 @@ MtpDrafter::~MtpDrafter() {
     if (dense_) cudaFree(dense_);
     if (experts_ && !experts_arena_.ok()) cudaFree(experts_);
     experts_arena_.close();
+    if (table_) cudaFree(table_);
+    if (heat_) cudaFree(heat_);
+    if (host_experts_) cudaFreeHost(host_experts_);
+    if (heat_host_) cudaFreeHost(heat_host_);
+    if (tab_host_) cudaFreeHost(tab_host_);
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
@@ -220,26 +227,91 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
         } closer{f};
+        blob_ = (uint64_t) strata::kernels::s2_blob_bytes(g.n_embd, g.n_ff);
+        // MANTISSA_MTP_HOT=H: every blob in pinned host memory (read over PCIe by the grouped kernels), H in VRAM
+        if (const char* hv = std::getenv("MANTISSA_MTP_HOT"); hv != nullptr && *hv != 0) {
+            const int h = std::atoi(hv);
+            if (h < 0 || h >= g.n_expert) {
+                std::fprintf(stderr, "mantissa mtp: MANTISSA_MTP_HOT=%s is not 0..%lld: every expert stays in VRAM\n", hv,
+                             (long long) g.n_expert - 1);
+            } else if (cudaHostAlloc((void**) &host_experts_, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                       cudaHostGetDevicePointer((void**) &host_alias_, host_experts_, 0) != cudaSuccess) {
+                cudaGetLastError();
+                if (host_experts_) cudaFreeHost(host_experts_);
+                host_experts_ = host_alias_ = nullptr;
+                std::fprintf(stderr, "mantissa mtp: MANTISSA_MTP_HOT: %.0f MiB of pinned RAM not available: every expert "
+                                     "stays in VRAM\n", (double) bytes / 1048576.0);
+            } else {
+                hot_n_ = h;
+            }
+        }
+        if (hot_n_ >= 0) {
+            for (uint64_t off = 0; off < bytes;) {
+                const uint64_t n = std::min<uint64_t>(64u << 20, bytes - off);
+                if (std::fread(host_experts_ + off, 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+                off += n;
+            }
+            const uint64_t hb = (uint64_t) hot_n_ * blob_;
+            if (hb > 0 && cudaMalloc((void**) &experts_, hb) != cudaSuccess) {
+                experts_ = nullptr;
+                err = "mtp: the " + std::to_string(hot_n_) + " hot experts do not fit in VRAM";
+                return false;
+            }
+            experts_bytes_ = hb;
+            const size_t ne = (size_t) g.n_expert;
+            if (cudaMalloc((void**) &table_, ne * 8) != cudaSuccess || cudaMalloc((void**) &heat_, ne * 4) != cudaSuccess) {
+                err = "mtp: the hot experts' table does not fit";
+                return false;
+            }
+            cudaMemset(heat_, 0, ne * 4);
+            if (cudaHostAlloc((void**) &heat_host_, ne * 4, cudaHostAllocDefault) != cudaSuccess ||
+                cudaHostAlloc((void**) &tab_host_, ne * 8, cudaHostAllocDefault) != cudaSuccess) {
+                err = "mtp: the hot experts' pinned staging failed";
+                return false;
+            }
+            // until the first ranking (at a request's start, once the drafter has routed), experts 0..H-1
+            slot_of_.assign(ne, -1);
+            in_slot_.assign((size_t) hot_n_, -1);
+            heat_acc_.assign(ne, 0.0);
+            std::vector<unsigned long long> tab(ne);
+            for (size_t e = 0; e < ne; ++e) {
+                if ((int) e < hot_n_) {
+                    slot_of_[e] = (int32_t) e;
+                    in_slot_[e] = (int32_t) e;
+                    cudaMemcpy(experts_ + e * blob_, host_experts_ + e * blob_, blob_, cudaMemcpyHostToDevice);
+                    tab[e] = (unsigned long long) (experts_ + e * blob_);
+                } else {
+                    tab[e] = (unsigned long long) (host_alias_ + e * blob_);
+                }
+            }
+            cudaMemcpy(table_, tab.data(), ne * 8, cudaMemcpyHostToDevice);
+            vram_ += hb + ne * 12;
+            std::fprintf(stderr, "mantissa mtp hot: %d of %lld experts in VRAM (%.0f MiB), the rest read over PCIe from "
+                                 "%.0f MiB of pinned RAM\n", hot_n_, (long long) g.n_expert, (double) hb / 1048576.0,
+                         (double) bytes / 1048576.0);
+        }
         // lendable (an on-demand vision encoder): mapped in pieces, else (no virtual memory API) one cudaMalloc
         std::string lerr;
-        if (want_lend_ && experts_arena_.open(bytes, lerr)) experts_ = experts_arena_.data();
+        if (hot_n_ >= 0) {
+            // (the hot set is a plain allocation: not lendable)
+        } else if (want_lend_ && experts_arena_.open(bytes, lerr)) experts_ = experts_arena_.data();
         else if (want_lend_)
             std::fprintf(stderr, "mantissa mtp: the draft layer's experts cannot be mapped in pieces on this GPU (%s)\n",
                          lerr.c_str());
-        if (experts_ == nullptr && cudaMalloc((void**) &experts_, bytes) != cudaSuccess) {
+        if (hot_n_ < 0 && experts_ == nullptr && cudaMalloc((void**) &experts_, bytes) != cudaSuccess) {
             experts_ = nullptr;
             err = "mtp: the " + std::to_string(g.n_expert) + " experts do not fit in VRAM";
             return false;
         }
-        experts_bytes_ = bytes;
-        std::vector<uint8_t> chunk(64u << 20);
-        for (uint64_t off = 0; off < bytes;) {
+        if (hot_n_ < 0) experts_bytes_ = bytes;
+        std::vector<uint8_t> chunk(hot_n_ < 0 ? 64u << 20 : 0);
+        for (uint64_t off = 0; hot_n_ < 0 && off < bytes;) {
             const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
             if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
             cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
             off += n;
         }
-        vram_ += bytes;
+        if (hot_n_ < 0) vram_ += bytes;
     }
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
@@ -337,7 +409,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     std::fprintf(stderr, "mantissa mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
-                 (double) vram_ / 1048576.0, (double) g.n_expert * (double) strata::kernels::s2_blob_bytes(g.n_embd, g.n_ff) / 1048576.0,
+                 (double) vram_ / 1048576.0,
+                 (hot_n_ >= 0 ? (double) hot_n_ : (double) g.n_expert) * (double) strata::kernels::s2_blob_bytes(g.n_embd, g.n_ff) / 1048576.0,
                  (double) tensors_.back().off / 1048576.0, files_s,
                  files_s > 0 ? ((double) g.n_expert * (double) strata::kernels::s2_blob_bytes(g.n_embd, g.n_ff) + (double) tensors_.back().off) /
                                    1048576.0 / files_s : 0.0);
@@ -512,8 +585,12 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 native_router_topk(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, g.n_expert, K, cs);
             else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, strata::kernels::s2_blob_bytes(g.n_embd, g.n_ff), grp_ptr_,
-                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+        if (hot_n_ >= 0)   // (MANTISSA_MTP_HOT: the table's address is captured, not its contents)
+            moe_group_table(ids_, (int) (T * K), (int) K, table_, heat_, grp_ptr_, grp_start_, grp_counts_, hit_dst_,
+                            hit_slot_, cs);
+        else
+            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, strata::kernels::s2_blob_bytes(g.n_embd, g.n_ff), grp_ptr_,
+                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
         moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
                        hit_xs_, hit_scratch_, parts_, cs, g.n_embd, g.n_ff);
@@ -637,6 +714,76 @@ bool MtpDrafter::capture_step(int j, std::string& err) {
     return finish_capture(cs_, ok, step_exec_[j], "step", err);
 }
 
+void MtpDrafter::rehot() {
+    if (hot_n_ < 0 || cs_ == nullptr) return;
+    const OnDevice on_device(device_);
+    const auto t0 = Clock::now();
+    const size_t ne = slot_of_.size();
+    // everything on the drafter's own stream: a plain cudaMemcpy would go through the legacy default stream and wait
+    // for the verify in flight on the others (here, inside an answer, that is a round's tail)
+    if (cudaMemcpyAsync(heat_host_, heat_, ne * 4, cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
+        cudaStreamSynchronize(cs_) != cudaSuccess) {
+        cudaGetLastError();
+        return;
+    }
+    const std::vector<unsigned int> c(heat_host_, heat_host_ + ne);
+    uint64_t total = 0, in_vram = 0;
+    for (size_t e = 0; e < ne; ++e) {
+        total += c[e];
+        if (slot_of_[e] >= 0) in_vram += c[e];
+    }
+    if (total == 0) return;   // (nothing drafted since the last ranking: the set stays)
+    cudaMemsetAsync(heat_, 0, ne * 4, cs_);
+    ++rehots_;
+    // the coverage curve of these reads: the share the top 16/32/64/128 experts of this stretch would have served
+    std::vector<unsigned int> sorted(c);
+    std::sort(sorted.begin(), sorted.end(), std::greater<unsigned int>());
+    double cov[4] = {};
+    const size_t tops[4] = {16, 32, 64, 128};
+    for (int q = 0; q < 4; ++q) {
+        uint64_t s = 0;
+        for (size_t i = 0; i < std::min(tops[q], ne); ++i) s += sorted[i];
+        cov[q] = 100.0 * (double) s / (double) total;
+    }
+    // the new hot set: the H highest of the halved history plus these counts (ties: the one already in VRAM, then id)
+    for (size_t e = 0; e < ne; ++e) heat_acc_[e] = 0.5 * heat_acc_[e] + (double) c[e];
+    std::vector<int32_t> order(ne);
+    for (size_t e = 0; e < ne; ++e) order[e] = (int32_t) e;
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+        if (heat_acc_[a] != heat_acc_[b]) return heat_acc_[a] > heat_acc_[b];
+        return slot_of_[a] >= 0 && slot_of_[b] < 0;
+    });
+    std::vector<char> want(ne, 0);
+    for (int i = 0; i < hot_n_; ++i) want[(size_t) order[(size_t) i]] = 1;
+    std::vector<int32_t> free_slots;
+    for (size_t e = 0; e < ne; ++e)
+        if (slot_of_[e] >= 0 && !want[e]) {
+            free_slots.push_back(slot_of_[e]);
+            in_slot_[(size_t) slot_of_[e]] = -1;
+            slot_of_[e] = -1;
+        }
+    int moved = 0;
+    for (size_t e = 0; e < ne && !free_slots.empty(); ++e)
+        if (want[e] && slot_of_[e] < 0) {
+            const int32_t sl = free_slots.back();
+            free_slots.pop_back();
+            slot_of_[e] = sl;
+            in_slot_[(size_t) sl] = (int32_t) e;
+            // (ordered on the drafter's stream: no graph of its reads the slot before the copy lands)
+            cudaMemcpyAsync(experts_ + (size_t) sl * blob_, host_experts_ + e * blob_, blob_, cudaMemcpyHostToDevice, cs_);
+            ++moved;
+        }
+    // (tab_host_ is pinned and only rewritten after the sync above: no wait here, the copy is ordered on cs_)
+    for (size_t e = 0; e < ne; ++e)
+        tab_host_[e] = slot_of_[e] >= 0 ? (unsigned long long) (experts_ + (size_t) slot_of_[e] * blob_)
+                                        : (unsigned long long) (host_alias_ + e * blob_);
+    cudaMemcpyAsync(table_, tab_host_, ne * 8, cudaMemcpyHostToDevice, cs_);
+    std::fprintf(stderr, "mantissa mtp hot: H=%d ranking %lld: %llu expert reads since the last, %.1f%% from VRAM; their top "
+                         "16/32/64/128 experts cover %.1f/%.1f/%.1f/%.1f%%; %d moved in, %.2f ms\n",
+                 hot_n_, (long long) rehots_, (unsigned long long) total, 100.0 * (double) in_vram / (double) total, cov[0],
+                 cov[1], cov[2], cov[3], moved, ms_since(t0));
+}
+
 void MtpDrafter::kv_restore(int64_t upto) {
     const OnDevice on_device(device_);
     if (st_.kv_mode != 2 || upto <= 0) return;
@@ -748,6 +895,13 @@ bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, st
     if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
     if (pend_) { err = "mtp: a draft is already in flight"; return false; }
     if (!qsa_kv_host_reserve(st_, p + T + 1, err)) return false;   // a growing KV copy
+    // MANTISSA_MTP_HOT: ranked again inside an answer too (no round of the drafter's is in flight here: the last one
+    // was collected), at 32, 64, 128, 256 rounds since load, then every 256 - a start no longer drafts a whole answer
+    // with the set it loaded with
+    if (hot_n_ >= 0 && rounds >= next_rank_) {
+        rehot();
+        next_rank_ = rounds + std::min<int64_t>(256, std::max<int64_t>(32, rounds));
+    }
     if (!capture_round(T, err)) return false;
     pend_t0_ = Clock::now();
     const int64_t NH = g_->n_head;

@@ -46,7 +46,12 @@ public:
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768);
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
-    void set_prompt_len(int64_t n) { prompt_len_ = n; }
+    /// MANTISSA_MTP_HOT=H: also the moment the hot experts are ranked again (a request's start: nothing of the
+    /// drafter's is in flight, and the copies are ordered on its stream).
+    void set_prompt_len(int64_t n) {
+        prompt_len_ = n;
+        rehot();
+    }
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
     void set_max_drafts(int k) { max_drafts_ = k; }
     uint64_t vram_bytes() const { return vram_; }
@@ -90,10 +95,20 @@ public:
     bool draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err, cudaEvent_t after = nullptr);
     bool draft_collect(int32_t* drafts, std::string& err, float* probs = nullptr, float min_p = 0.0f,
                        int* n_drafts = nullptr);
+    /// A draft launched and not collected yet (it reads the verify window's residuals: no verify may run meanwhile)
+    bool draft_pending() const { return pend_; }
 
     /// The first round: one cell (`cell`) from `R_row` (device) and `token` -> T-1 drafts.
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
+
+    /// MANTISSA_MTP_HOT=H (0..n_expert-1): only the H hottest routed experts in VRAM, the rest read by the grouped
+    /// kernels from a pinned host copy over PCIe; the VRAM this frees goes to the expert cache, sized after `load`.
+    /// Unset (or a host copy that cannot be pinned): every expert in VRAM, as before.  -1 = off.
+    int hot() const { return hot_n_; }
+    /// Ranks the experts by the reads counted since the last call (halved history kept), copies the new hot ones in,
+    /// rewrites the table, and logs one "mantissa mtp hot:" line with the reads' coverage by the top 16/32/64/128.
+    void rehot();
 
     double ms_draft = 0, ms_prefill = 0;
     int64_t rounds = 0;
@@ -151,6 +166,20 @@ private:
     uint64_t experts_bytes_ = 0;
     bool want_lend_ = false;
     LendableArena experts_arena_;   ///< `experts_` when lendable (not ok: one cudaMalloc)
+    // MANTISSA_MTP_HOT: experts_ holds hot_n_ slots; every blob is in host_experts_ (pinned, mapped)
+    int hot_n_ = -1;
+    uint64_t blob_ = 0;
+    uint8_t* host_experts_ = nullptr;
+    uint8_t* host_alias_ = nullptr;           ///< its device address
+    unsigned long long* table_ = nullptr;     ///< device: n_expert addresses
+    unsigned int* heat_ = nullptr;            ///< device: n_expert counts since the last rehot
+    std::vector<int32_t> slot_of_;            ///< host: expert -> hot slot or -1
+    std::vector<int32_t> in_slot_;            ///< host: hot slot -> expert
+    std::vector<double> heat_acc_;            ///< host: halved history plus the latest counts
+    int64_t rehots_ = 0;
+    unsigned int* heat_host_ = nullptr;          ///< pinned: the counts read back, on cs_ only
+    unsigned long long* tab_host_ = nullptr;     ///< pinned: the table written, on cs_ only (rewritten after a sync)
+    int64_t next_rank_ = 32;   ///< draft_launch ranks again once `rounds` reaches it (32, 64, 128, 256, then every 256)
     void* state_arena_ = nullptr;
     QsaState st_;
     void* arena_ = nullptr;

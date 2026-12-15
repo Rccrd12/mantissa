@@ -108,6 +108,11 @@ int64_t s2_blob_bytes(int64_t n_embd, int64_t n_ff);
 void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob,
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
                         int32_t* ent_tok, void* stream);
+/// MANTISSA_MTP_HOT: the same groups, each expert at `table[id]` (a VRAM slot, or the device alias of its blob in
+/// pinned host memory, read over PCIe by the grouped kernels); `heat[id]` += 1 per routed entry when not null.
+void moe_group_table(const int32_t* ids, int n, int k_per_tok, const unsigned long long* table, unsigned int* heat,
+                     unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
+                     int32_t* ent_tok, void* stream);
 void moe_hit_select_multi(const int32_t* ids, const int32_t* res_row, int n, int n_expert, int32_t* slot, int32_t* dst,
                           int32_t* count, void* stream);
 void moe_hit_grouped_s2_multi(const uint8_t* blob_base, const int32_t* slot_index, const int32_t* dst_index,
