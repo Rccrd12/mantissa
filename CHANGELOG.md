@@ -7,6 +7,14 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## Unreleased
+
+**A context over 128K set from the app works again on 8 GB cards.** Changing the context size in Settings or on the Models
+page now places the KV cache as the setup does at that size: past what fits, the latest 20K tokens stay in VRAM and the
+rest goes to RAM, and the expert cache keeps its VRAM. Before, the KV stayed all in VRAM at any size: 1M did not start,
+and 256K left the expert cache 1,209 slots instead of 2,238. On an RTX 5070 Laptop 8 GB (GSQ-RCO IQ3_XXS, NVFP4 KV,
+temperature 0): 256K decodes chat, code and Italian prose at 72 / 109 / 70 tok/s against 66 / 106 / 69 before and
+65 / 109 / 67 at 128K; 1M at 66 / 110 / 65. The KV format you chose is kept.
 ## 2.0.2 (2026-12-15)
 
 **Qwen4 decodes faster after a long prompt with DFlash 2.** The drafter's attention reads each key once for every
