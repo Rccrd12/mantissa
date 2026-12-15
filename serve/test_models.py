@@ -6,6 +6,7 @@ engine, no GPU.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sys
@@ -19,6 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import models as M  # noqa: E402
+import mantissa_quants  # noqa: E402  (tools/, on the path once serve.models is imported)
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 import serve.server as SV  # noqa: E402
@@ -914,6 +916,51 @@ class Quants(Served):
         self.assertTrue((self.d / (self.cfg.name + ".prev")).is_file())
         s, b = self.req("GET", "/api/models")                      # (IQ4_XS is the config's now: not listed twice)
         self.assertEqual(b["quants"], [])
+
+    def test_another_qwen4exp_model_added_is_listed_and_switched_to_without_qwen4s_drafter(self):
+        """Add a model's Qwen3.8-Flash-Next (the setup's folder named by its manifest, registered by the setup in
+        another process): listed; a switch drafts with its MTP drafter and leaves images off - Qwen4's DFlash 2
+        drafter and image encoder are sized for Qwen4 - and a switch back to a Qwen4 quant brings both back."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        from test_gguf_inspect import header, qwen4exp
+        key, name = "qwen4-35b-hf-ista-daslab-qwen3.8-flash-next-gsq-rco-iq2_xs", \
+            "Qwen4-35B-A3B-ISTA-DASLab-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS"
+        meta, t = qwen4exp(n_layers=48, n_embd=2560, n_ff=640, ne=512)
+        first = header(meta, t)
+        names = [f"Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-0000{i}-of-00002.gguf" for i in (1, 2)]
+        (self.d / "tools" / "qwen" / f"download_qwen4_35b_{key[len('qwen4-35b-'):]}.json").write_text(json.dumps(
+            {"key": key, "external": True, "publisher": "ISTA-DASLab", "variant": "Qwen3.8-Flash-Next-GSQ-RCO",
+             "name": name, "quant": "IQ2_XS", "ngram": names[1],
+             "files": {names[0]: [len(first), "a" * 64], names[1]: [1500, "b" * 64]}}))
+        flash = self.models / name
+        (flash / "vision").mkdir(parents=True)
+        (flash / names[0]).write_bytes(first)
+        (flash / names[1]).write_bytes(b"n" * 1500)
+        (flash / "vision" / "mmproj.gguf").write_bytes(b"v" * 10)
+        stamp(flash, names)
+        (flash / "pack" / "mtp").mkdir(exist_ok=True)
+        self.addCleanup(lambda: [d.pop(key, None) for d in (mantissa_quants.QWEN4_QUANTS,
+                                                            mantissa_quants.QWEN4_FOLDERS)])
+        got = {q["id"]: q for q in M.downloaded_quants(self.d)}
+        self.assertEqual((got[key]["ready"], got[key]["folder"], got[key]["quant"]),
+                         (True, str(flash), "ISTA-DASLab Qwen3.8-Flash-Next-GSQ-RCO IQ2_XS"))
+        cfg = json.loads(self.cfg.read_text())
+        cfg["args"] = M.set_flag(cfg["args"], "--spec", 8) + ["--vision"]
+        before = copy.deepcopy(cfg)
+        out = M.quant_config(cfg, self.d, key)
+        a = out["args"]
+        self.assertEqual((M.flag(a, "--dflash2"), M.flag(a, "--spec"), M.flag(a, "--mtp"), "--vision" in a),
+                         (None, "2", str(flash / "pack" / "mtp"), False))
+        self.assertNotIn("vision", out)
+        self.assertEqual(M.settings_of(out)["draft"], "mtp")
+        self.assertEqual(M.runs_from(out).count(self.df.resolve()), 0)
+        back = M.quant_config(out, self.d, "qwen4-35b-iq4_xs")          # (Qwen4 again: its drafter and images)
+        b = back["args"]
+        self.assertEqual((M.flag(b, "--dflash2"), M.flag(b, "--dflash2-t"), M.flag(b, "--spec"), "--vision" in b),
+                         (str(self.df), "4", "8", True))
+        self.assertEqual(back["vision"]["model"], str(self.iq4 / self.names[0]))
+        self.assertNotIn(M.QWEN4_ONLY, back)
+        self.assertEqual(M.flag(before["args"], "--dflash2"), str(self.df))
 
     def test_dflash2_switched_off_and_on_again(self):
         cfg = json.loads(self.cfg.read_text())

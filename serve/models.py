@@ -1092,8 +1092,39 @@ def qwen_manifest(root: Path, key: str) -> dict:
 
 
 def qwen_quant_folder(key: str) -> str:
-    """The folder the setup downloads a quant into (mantissa.py's QWEN_UNSLOTH)."""
-    return f"Qwen4-35B-A3B-{mantissa_quants.QWEN4_QUANTS[key]}"
+    """The folder the setup downloads a quant into (mantissa.py's QWEN_UNSLOTH): anyone else's by its manifest's name
+    (Qwen4-35B-A3B-ISTA-DASLab-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS), unsloth's Qwen4-35B-A3B-<quant>."""
+    return mantissa_quants.QWEN4_FOLDERS.get(key) or f"Qwen4-35B-A3B-{mantissa_quants.QWEN4_QUANTS[key]}"
+
+
+def qwen_register(root: Path) -> None:
+    """The manifests Add a model wrote in tools/qwen since the server started (another process: the setup) added to
+    the quants it knows."""
+    folder = Path(root) / "tools" / "qwen"
+    if folder.is_dir():
+        mantissa_quants.qwen4_hf_register(folder)
+
+
+# Qwen4-35B-A3B's shape: a quant of another qwen4exp model (Qwen3.8-Flash-Next, 48 layers of 512 experts) runs on the
+# same engine, but not with Qwen4's DFlash 2 drafter or image encoder (both sized for its 2048-wide layers)
+QWEN4_SHAPE = {"layers": 40, "expert_count": 256, "embedding_length": 2048}
+
+
+def qwen4_shaped(gguf: Path) -> bool:
+    """The GGUF (a first shard) is Qwen4-35B-A3B's shape; True when its header can't be read (as before)."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        from gguf_reader import GGUFFile
+        md = GGUFFile(gguf).metadata
+    except Exception:  # noqa: BLE001 - a header it can't read: treated as Qwen4's, as every quant was
+        return True
+    if md.get("general.architecture") != "qwen4exp":
+        return False
+    a = lambda k: md.get(f"qwen4exp.{k}")             # noqa: E731
+    blocks = a("block_count")
+    got = {"layers": blocks - int(a("nextn_predict_layers") or 0) if isinstance(blocks, int) else None,
+           "expert_count": a("expert_count"), "embedding_length": a("embedding_length")}
+    return all(got[k] is None or got[k] == n for k, n in QWEN4_SHAPE.items())
 
 
 def _qwen_files_whole(folder: Path, man: dict) -> bool:
@@ -1129,6 +1160,7 @@ def downloaded_quants(root: Path) -> list:
     """Qwen4's quants downloaded whole in the models folders that the Qwen config does not run now: [{"id" (the setup's
     key), "model", "quant" (as the page shows it), "folder", "bytes", "ready" (its pack is built for these files: a
     switch needs no setup), "why" (else what is missing)}], the config's models folder first."""
+    qwen_register(root)
     qwen = [read(p) for p in config_paths(root)]
     qwen = [c for c in qwen if family(c) == "qwen"]
     used = {_res(model_folder(c)) for c in qwen}
@@ -1182,6 +1214,10 @@ def quant_config(cfg: dict, root: Path, key: str) -> dict:
         there = new / rel
         return str(there) if there.exists() else v
     args = [moved(a) for a in args]
+    if not qwen4_shaped(first):                        # (before the image encoder's paths move: Qwen4's kept aside)
+        args = _not_qwen4(out, args, pack)
+    elif out.get(QWEN4_ONLY):
+        args = _qwen4_again(out, args)
     out["args"] = args
     out["tokenizer"] = str(pack / "tokenizer")
     for k in ("vision", "vision_off"):
@@ -1198,6 +1234,46 @@ def quant_config(cfg: dict, root: Path, key: str) -> dict:
     inst.update(quant=new.name, qwen_quant=key, model_dir=str(new))
     out["installer"] = inst
     return out
+
+
+QWEN4_ONLY = "qwen4_only"   # a config's DFlash 2 and image encoder while it runs another qwen4exp model than Qwen4's
+
+
+def _not_qwen4(out: dict, args: list, pack: Path) -> list:
+    """`out` (quant_config's) on another qwen4exp model than Qwen4-35B-A3B: its MTP drafter instead of DFlash 2, no
+    images - Qwen4's DFlash 2 drafter and image encoder kept aside (QWEN4_ONLY), for a switch back to Qwen4."""
+    keep = {"dflash2": dflash2_args(args), "dflash2_off": out.pop("dflash2_off", None),
+            "switch": DRAFT_SWITCH in args, "spec": flag(args, "--spec"), "mtp_max_t": flag(args, "--mtp-max-t"),
+            "vision": out.pop("vision", None), "vision_off": out.pop("vision_off", None)}
+    if not out.get(QWEN4_ONLY):                        # (from Qwen4 to this model: what Qwen4 had kept)
+        out[QWEN4_ONLY] = keep
+    for f in DFLASH2_FLAGS:
+        args = drop_flag(args, f)
+    args = [a for a in args if a not in (DRAFT_SWITCH, "--vision")]
+    args = drop_flag(args, "--mtp-max-t")
+    if (pack / "mtp").is_dir():
+        args = set_flag(args, "--mtp", pack / "mtp")
+    if flag(args, "--spec") is not None:
+        args = set_flag(args, "--spec", mantissa_quants.qwen4_mtp_spec(pack / "mtp"))
+    return args
+
+
+def _qwen4_again(out: dict, args: list) -> list:
+    """`out` back on Qwen4-35B-A3B: the DFlash 2 drafter and image encoder _not_qwen4 kept aside, as they were."""
+    keep = out.pop(QWEN4_ONLY) or {}
+    if keep.get("dflash2"):
+        args = args + list(keep["dflash2"]) + ([DRAFT_SWITCH] if keep.get("switch") else [])
+    if keep.get("dflash2_off"):
+        out["dflash2_off"] = keep["dflash2_off"]
+    for f, k in (("--spec", "spec"), ("--mtp-max-t", "mtp_max_t")):
+        if keep.get(k) is not None:
+            args = set_flag(args, f, keep[k])
+    for k in ("vision", "vision_off"):
+        if isinstance(keep.get(k), dict):
+            out[k] = keep[k]
+    if keep.get("vision"):
+        args = [a for a in args if a != "--vision"] + ["--vision"]
+    return args
 
 
 def leftovers(root: Path) -> dict:
