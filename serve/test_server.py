@@ -7,6 +7,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import tempfile
 import random
 import string
 import sys
@@ -2502,6 +2503,34 @@ class IdleUnload(unittest.TestCase):
         self.assertEqual(self.svc.unload(), "busy")
         self.assertEqual(self.engine.closes, 0)
 
+    def test_a_load_says_how_far_it_is(self):
+        """The chat's "Loading the model · 40%": the load's share of the last one's time, at most 99 until it is done,
+        and the time kept beside the config for the next start."""
+        self.assertEqual(self.svc.unload(), "unloaded")
+        with tempfile.TemporaryDirectory() as d:
+            self.svc.config_path = os.path.join(d, "mantissa-x.json")
+            self.engine.load_s = 10.0
+            seen = []
+            slow = self.engine.restart
+
+            def restart():
+                seen.append(self.svc.load_progress())
+                time.sleep(0.3)
+                seen.append(self.svc.load_progress())
+                slow()
+            self.engine.restart = restart
+            self.svc._load_t0 = time.time() - 4
+            self.assertIsNone(self.svc.load_progress())             # (nothing loads)
+            self.svc.ensure_engine()
+            self.assertEqual(seen[0], 0)
+            self.assertTrue(0 <= seen[1] <= 99)
+            self.assertIsNone(self.svc.load_progress())
+            kept = float(Path(d, "mantissa-x.json.load-seconds").read_text())
+            self.assertGreaterEqual(kept, 0.3)
+            self.engine.load_s = None
+            self.assertEqual(self.svc.expected_load_s(), kept)       # (a new start: the one kept)
+        self.svc.config_path = None
+
     def test_a_load_after_a_long_idle_is_not_unloaded_at_once(self):
         # Maya #1527: the Models page's Load after hours idle; the idle loop's next turn found the last request old
         self.assertEqual(self.svc.unload(), "unloaded")
@@ -3334,6 +3363,29 @@ class ReportFactsTests(unittest.TestCase):
                 "mantissa generate: 8 expert-pool workers + the host thread",
             ],
         )
+
+    def test_a_line_another_writer_broke_is_left_out(self):
+        """A report's draft switch line ended inside the server's own line (both wrote to the log at once): a fact
+        with another line inside it is not given, the intact one before it is."""
+        good = ("mantissa serve: draft switch: MTP 11 rounds (2.2 tokens, 0.069 tok/ms), DFlash 2 27 (4.9, 0.097 "
+                "tok/ms), 1 switches, drafting with DFlash 2 at the end")
+        lines = [good,
+                 "mantissa serve: draft switch: MTP 10 rounds (1.2 tokens, 0.042 tok/ms), DFlash 2 2 (0.0, 0.000[mantissa] "
+                 "writing a tool call: workspace_search: 45 of mantissa serve: the experts this run used saved",
+                 "mantissa serve: decode expert cache hit rate: 84.9% (17386 hits / 20481 lookups)"]
+        self.assertEqual(S.report_facts(lines), [good, lines[2]])
+
+    def test_open_log_appends(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "run.log")
+            Path(p).write_text("engine line\n", encoding="utf-8")
+            a, b = S.open_log(p, encoding="utf-8", buffering=1), S.open_log(p, encoding="utf-8", buffering=1)
+            a.write("server line\n")
+            b.write("encoder line\n")
+            a.close()
+            b.close()
+            self.assertEqual(Path(p).read_text(encoding="utf-8").splitlines(),
+                             ["engine line", "server line", "encoder line"])
 
     def test_expert_cache_policy_stops_at_unrelated_line(self):
         lines = [
