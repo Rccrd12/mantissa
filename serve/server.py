@@ -2990,8 +2990,9 @@ class Service:
 
     def close_for_restart(self):
         """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
-        if self.tune_cancel is not None:
-            self.tune_cancel.set()
+        tc = getattr(self, "tune_cancel", None)
+        if tc is not None:
+            tc.set()
         app_note(state="restarting")                    # (Mantissa.exe's window keeps the page: it starts again)
         for part in (self.response_jobs, self.engine, self.vision, self.mcp):
             try:
@@ -9007,8 +9008,9 @@ def main() -> int:
         # MANTISSA_ENGINE_WRAP_S seconds (40), so the client still gets an answer and the turn ends; past that it is cut.
         # Requests still queued are refused. Then the engine ends (and keeps its conversation).
         svc.stopping = True
-        if svc.tune_cancel is not None:
-            svc.tune_cancel.set()
+        tc = getattr(svc, "tune_cancel", None)
+        if tc is not None:
+            tc.set()
         wrap_s = float(os.environ.get("MANTISSA_ENGINE_WRAP_S", "40") or 0)
         if wrap_s > 0 and hasattr(engine, "wrap") and svc.status.get("busy"):
             print(f"[mantissa] stopping: the request in progress closes its thinking and answers (up to {wrap_s:.0f} s)",
