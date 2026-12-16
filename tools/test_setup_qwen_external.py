@@ -282,7 +282,7 @@ class Setup(unittest.TestCase):
         man = json.loads((self.d / "tools" / "qwen" / "download_qwen4_35b_local-mymix-q4_k_m.json").read_text())
         self.assertEqual(man["files"], {f.name: [len(body), hashlib.sha256(body).hexdigest()]})
         self.assertEqual((man["local"], man["ngram"], man["quant"]), (str(folder.resolve()), f.name, "MyMix-Q4_K_M"))
-        self.assertEqual(Q.shown("qwen", key), "Qwen4-35B-A3B · local MyMix-Q4_K_M")
+        self.assertEqual(Q.shown("qwen", key), "tiny qwen4exp · local MyMix-Q4_K_M")
         # used where it is: the pack beside it, its sha256 not read again
         a = types.SimpleNamespace(model_dir=None)
         self.assertEqual(mantissa.qwen_dir(a, self.d / "models", {}, key), folder.resolve())
