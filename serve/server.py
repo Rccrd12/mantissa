@@ -79,6 +79,7 @@ from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
 import mantissa_names  # noqa: E402  (tools/) the settings' names users see (MANTISSA_*) and the older ones the code reads
+import mantissa_privacy  # noqa: E402  (tools/) the report without the user's or PC's name, nor a secret
 import mantissa_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "Qwen4 35B-A3B · UD-Q4_K_S")
 
 try:                        # Mantissa's release (the dashboard's About; the engine's INFO carries none)
@@ -3832,7 +3833,8 @@ class Service:
 
     def report(self) -> str:
         """A plain-text report for an issue (the dashboard's Copy report): versions, this PC, the engine's facts, the
-        run config without its secrets, and the engine log's telling lines."""
+        run config without its secrets, and the engine log's telling lines, each once with how many times it came.
+        People paste it in public: no user's or PC's name, no key or token (tools/mantissa_privacy.py)."""
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
         hw, st = tel.get("now") or {}, tel.get("static") or {}
         gib = lambda b: f"{b / 2**30:.1f} GB" if isinstance(b, (int, float)) else "?"  # noqa: E731
@@ -3850,8 +3852,7 @@ class Service:
         if self.config_path:
             try:
                 cfg = json.loads(Path(self.config_path).read_text(encoding="utf-8-sig"))
-                secret = re.compile(r"key|token|secret|password", re.I)
-                env = {mantissa_names.shown(k): ("***" if secret.search(k) else v) for k, v in (cfg.get("env") or {}).items()}
+                env = mantissa_privacy.secret_env({mantissa_names.shown(k): v for k, v in (cfg.get("env") or {}).items()})
                 out.append(f"Config: {Path(self.config_path).name}: args {' '.join(map(str, cfg.get('args') or []))}; "
                            f"gpu {cfg.get('gpu')}; env {json.dumps(env)}")
             except (OSError, ValueError):
@@ -3863,11 +3864,11 @@ class Service:
                     f.seek(0, 2)
                     f.seek(max(0, f.tell() - (2 << 20)))
                     lines = f.read().decode("utf-8", "replace").splitlines()
-                keep = [ln for ln in lines if REPORT_LINES.search(ln)]
-                out += ["", f"Engine log ({log}), the telling lines of the last 2 MB:"] + keep[-150:]
+                keep = mantissa_privacy.telling(lines, REPORT_LINES, 150)
+                out += ["", f"Engine log ({log}), the telling lines of the last 2 MB:"] + keep
             except OSError:
                 pass
-        return "\n".join(out) + "\n"
+        return mantissa_privacy.scrub("\n".join(out) + "\n")
 
     def report_speed(self) -> list:
         """The report's measured part, so that one paste says where the time goes: the drafting on, where the experts

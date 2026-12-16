@@ -52,6 +52,7 @@ import setup as S  # noqa: E402  Strata's installer: PC checks, pip, llama.cpp, 
 from setup import ask, fail, ok, run, say, step, warn  # noqa: E402
 import mantissa_import as MI  # noqa: E402  --import-model: model files downloaded some other way, found by size + sha256
 import mantissa_names as N  # noqa: E402  the settings' names users see (MANTISSA_*) and the older ones the code reads
+import mantissa_privacy as P  # noqa: E402  --report and --bench: no user's or PC's name, API key or token in what people post
 import mantissa_quants as Q  # noqa: E402  the models' names users see and each config's family
 
 WIN = S.WIN
@@ -2192,8 +2193,8 @@ REPORT_LINES = re.compile(r"mantissa (?:serve|generate): (?:layer split|prompt c
 
 
 def speed_lines(text) -> list:
-    """The log lines REPORT_LINES picks."""
-    return [x.strip() for x in text if REPORT_LINES.search(x.strip())]
+    """The log lines REPORT_LINES picks, a line that comes again once, with how many times it came."""
+    return P.telling(text, REPORT_LINES)
 
 
 def gpu_readings_report() -> str:
@@ -2208,15 +2209,15 @@ def gpu_readings_report() -> str:
 
 def report(version: str, cfg_path: Path | None = None) -> int:
     """--report: mantissa-report.txt in the Mantissa folder - this PC, the installed setup and the engine log's speed lines,
-    for a bug or speed report.  Nothing is sent anywhere; the home folder is written as ~ and API keys are left out."""
-    home = str(Path.home())
+    for a bug or speed report.  Nothing is sent anywhere; people post it in public, so the user's folders are placeholders
+    and no user's or PC's name, API key or token is in it (tools/mantissa_privacy.py)."""
     lines = []
     have = [cfg_path] if cfg_path is not None else configs()
     stamp = read_json(STAMP)
 
     def add(title, text=""):
         lines.append(f"## {title}")
-        lines.extend(str(text).rstrip().replace(home, "~").splitlines() or ["(nothing)"])
+        lines.extend(P.scrub(str(text).rstrip()).splitlines() or ["(nothing)"])
         lines.append("")
 
     git = S.out(["git", "-C", str(ROOT), "log", "-1", "--format=%h %cd", "--date=short"]).strip()
@@ -2259,7 +2260,7 @@ def report(version: str, cfg_path: Path | None = None) -> int:
                      f"{'a spinning hard disk' if rotational(d) else 'not a hard disk'}")
         add(f"Setup {c.name}", f"model {Q.config_label(cfg) or '?'} ({Q.config_key(cfg) or '?'}), context {ctx}, "
                                f"GPUs {cfg.get('gpu')}, images {images}, "
-                               f"settings {json.dumps(cfg.get('env') or {})}" + where)
+                               f"settings {json.dumps(P.secret_env(cfg.get('env') or {}))}" + where)
         log = Path(cfg.get("log") or c.with_suffix(".log"))
         if log.exists():
             text = log.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -2276,7 +2277,7 @@ def report(version: str, cfg_path: Path | None = None) -> int:
     say()
     ok(f"written: {out}")
     say("  Attach this file to your report (GitHub issue, X, or wherever you are asking). It has this PC's hardware,")
-    say("  your Mantissa setup and the engine's speed lines - no API key, and your home folder is shown as ~.")
+    say("  your Mantissa setup and the engine's speed lines - no API key, and no user name or PC name in its paths.")
     say("  Best: run it right after a slow answer, so the log has that answer's numbers.")
     return 0
 
@@ -2428,7 +2429,7 @@ def bench(cfg_path: Path, version: str) -> int:
                                                     n_mean < sum(x[0] == "decode" for x in results) else "")
               for r in results if r[0] == "decode"]
     lines += [f"prefill (reading the prompt): {r[2]:.0f} tokens/s, {r[1]}" for r in results if r[0] == "prefill"]
-    lines += ["", "engine lines:"] + [x.replace(str(Path.home()), "~") for x in stats[-40:]]
+    lines += ["", "engine lines:"] + [P.scrub(x) for x in stats[-40:]]
     out = ROOT / "mantissa-bench.txt"
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     say()
