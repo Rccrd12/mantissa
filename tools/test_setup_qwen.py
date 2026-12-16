@@ -892,6 +892,68 @@ class Qwen4(unittest.TestCase):
                 p.write_text(json.dumps(c))
 
 
+class RoutingProfile(unittest.TestCase):
+    """Another model of the Qwen4 engine: the calibration's answers record what they route, and the pack's expert
+    profile is ranked by it after both arms, so the first start fills the VRAM with experts the model uses (Qwen3.8 at
+    12 tok/s on its first start in 2.0.4, 16-27% of its experts in the VRAM).  Qwen4-35B-A3B's profile stays."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+
+    def profile(self, nl, ne):
+        p = self.d / "pack" / "expert-profile.bin"
+        p.parent.mkdir(exist_ok=True)
+        subprocess.run([sys.executable, str(ROOT / "tools" / "make_profile.py"), "--out", str(p), "--n-layer", str(nl),
+                        "--n-expert", str(ne)], check=True, capture_output=True)
+        return p
+
+    def trace(self, path, routes):
+        import struct
+        with open(path, "wb") as f:
+            for layer, ids in routes:
+                f.write(struct.pack("<ii", layer, len(ids)) + struct.pack(f"<{len(ids)}i", *ids) +
+                        struct.pack(f"<{len(ids)}f", *([0.0] * len(ids))))
+
+    def test_qwen38_ranked_by_its_routes(self):
+        import make_profile as MP
+        prof = self.profile(48, 512)
+        cfg = {"args": ["--pack", str(prof.parent), "--expert-profile", str(prof)]}
+        with patch.object(mantissa, "ROOT", self.d):
+            flags, t0 = mantissa.routing_trace(cfg, "off")
+            _, t1 = mantissa.routing_trace(cfg, "on")
+        self.assertEqual(flags, ["--dump-routing", str(self.d / "mantissa-routing-off.bin")])
+        self.trace(t0, [(47, [511, 300]), (3, [7, 511])])
+        self.trace(t1, [(47, [511]), (3, [7])])
+        with patch.object(mantissa, "ROOT", ROOT):
+            self.assertTrue(mantissa.profile_from_routing(cfg, [t0, t1]))
+        ranked = MP.read_profile(prof, 512, 48)
+        self.assertEqual(len(ranked), 48 * 512)
+        self.assertEqual(sorted(ranked[:2]), [(3, 7), (47, 511)])   # (each routed twice: first)
+        self.assertEqual(set(ranked[2:4]), {(47, 300), (3, 511)})
+        self.assertFalse(t0.exists() or t1.exists())               # (the traces removed)
+
+    def test_qwen4_and_no_profile_left_alone(self):
+        prof = self.profile(40, 256)
+        before = prof.read_bytes()
+        cfg = {"args": ["--expert-profile", str(prof)]}
+        with patch.object(mantissa, "ROOT", self.d):
+            self.assertEqual(mantissa.routing_trace(cfg, "off"), ([], None))
+            self.assertEqual(mantissa.routing_trace({"args": ["--spec", "2"]}, "off"), ([], None))
+            self.assertFalse(mantissa.profile_from_routing(cfg, [None, None]))
+        self.assertEqual(prof.read_bytes(), before)
+
+    def test_no_trace_keeps_the_profile(self):
+        prof = self.profile(48, 512)
+        before = prof.read_bytes()
+        cfg = {"args": ["--expert-profile", str(prof)]}
+        empty = self.d / "mantissa-routing-on.bin"
+        empty.write_bytes(b"")
+        self.assertFalse(mantissa.profile_from_routing(cfg, [self.d / "missing.bin", empty]))
+        self.assertEqual(prof.read_bytes(), before)
+        self.assertFalse(empty.exists())
+
+
 class Tiers(unittest.TestCase):
     """The settings by the card's VRAM (qwen4_tier): 6 GB a 32K context, 900 MiB of reserve and the prompt chunk
     the cache can lend; 8-12 GB 64K, also with that chunk (measured on the 8 GB laptop); 16 GB and more 128K, with that
