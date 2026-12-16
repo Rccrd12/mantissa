@@ -345,3 +345,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.join("mantissa-sandbox-test-tmp"));
     }
 }
+
+/// What starts in the sandbox on this Windows, step by step (the sandbox workflow runs it, `-- --ignored`): each line
+/// adds one thing to the launch before it, so the first that fails names what Windows refuses.
+#[cfg(all(test, windows))]
+mod probe {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn what_starts() {
+        let dir = std::env::temp_dir().join("mantissa-sandbox-probe");
+        let _ = std::fs::create_dir_all(&dir);
+        let cmd = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).join("System32\\cmd.exe");
+        let req: Request = serde_json::from_value(serde_json::json!({"command": "echo ok", "folder": dir})).unwrap();
+        let env = command_env(&req, &dir);
+        let line = "/d /s /c \"echo ok\"".to_string();
+        let python = std::process::Command::new("python").args(["-c", "import sys; print(sys.base_prefix)"]).output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        let read = if python.is_empty() { vec![] } else { vec![PathBuf::from(python)] };
+        let none: Vec<PathBuf> = vec![];
+        let write = vec![dir.clone()];
+        let steps: Vec<(&str, sandbox::Launch)> = vec![
+            ("bare", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &[], read: &none, write: &none, network: false, line: Some(&line), memory: 0, processes: 0 }),
+            ("+ write", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &[], read: &none, write: &write, network: false, line: Some(&line), memory: 0, processes: 0 }),
+            ("+ limits", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &[], read: &none, write: &write, network: false, line: Some(&line), memory: 1 << 32, processes: 64 }),
+            ("+ env", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &env, read: &none, write: &write, network: false, line: Some(&line), memory: 1 << 32, processes: 64 }),
+            ("+ read", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &env, read: &read, write: &write, network: false, line: Some(&line), memory: 1 << 32, processes: 64 }),
+            ("+ internet", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &env, read: &read, write: &write, network: true, line: Some(&line), memory: 1 << 32, processes: 64 }),
+        ];
+        for (name, launch) in steps {
+            match sandbox::spawn(&launch) {
+                Ok(mut c) => {
+                    let mut out = String::new();
+                    if let Some(mut o) = c.stdout.take() {
+                        let _ = std::thread::spawn(move || { let mut s = String::new(); let _ = o.read_to_string(&mut s); s })
+                            .join().map(|s| out = s);
+                    }
+                    c.kill();
+                    println!("PROBE {name}: started, printed {:?}", out.trim());
+                }
+                Err(e) => println!("PROBE {name}: {e}"),
+            }
+        }
+    }
+}
