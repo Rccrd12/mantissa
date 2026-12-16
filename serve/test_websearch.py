@@ -1,6 +1,7 @@
 """serve/test_websearch.py - the web app's web search (serve/websearch.py, ported from Lumo's web_search.rs): Bing's and
 Bing News' pages read, results that ignore the question told apart, pages turned into ranked passages, only public
-addresses opened, and the tool loop running web_search for a request that asks (`"strata_web"`) with no MCP server.
+addresses opened, the search services with the user's key (asked first, the free search when they fail, the key never
+shown to a page), and the tool loop running web_search for a request that asks (`"strata_web"`) with no MCP server.
 No network: the engines' pages are the samples Lumo's tests keep.
 
     python -m unittest serve.test_websearch -v
@@ -8,8 +9,11 @@ No network: the engines' pages are the samples Lumo's tests keep.
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -167,6 +171,104 @@ class OnlyPublic(unittest.TestCase):
     def test_web_fetch_wants_a_web_address(self):
         self.assertIn("http or https", W.call(W.FETCH, {"url": "file:///etc/passwd"})["text"])
         self.assertIn("what to search for", W.call(W.SEARCH, {"query": "  "})["text"])
+
+
+class SearchServices(unittest.TestCase):
+    """Tavily, Brave Search or Exa with the user's key: asked first, the free search the last resort."""
+
+    def test_each_services_answer_becomes_results_like_the_free_searchs(self):
+        tavily = W.parse_service("tavily", {"results": [{"title": "A &amp; B", "url": "https://a.example/x#top",
+                                                          "content": "about a", "published_date": "2026-12-01"},
+                                                         {"title": "no address"}]})
+        self.assertEqual([(h.title, h.url, h.snippet, h.date) for h in tavily],
+                         [("A & B", "https://a.example/x", "about a", "2026-12-01")])
+        brave = W.parse_service("brave", {"web": {"results": [{"title": "B", "url": "https://b.example/",
+                                                               "description": "<strong>bold</strong> b", "page_age": "2026"}]}})
+        self.assertEqual((brave[0].snippet, brave[0].date), ("bold b", "2026"))
+        exa = W.parse_service("exa", {"results": [{"title": "E", "url": "https://e.example/", "text": "all of it",
+                                                   "highlights": ["one", "two"]}]})
+        self.assertEqual(exa[0].snippet, "one … two")
+        self.assertEqual(W.parse_service("brave", {"web": None}), [])
+        self.assertEqual(W.parse_service("tavily", ["not", "an", "object"]), [])
+
+    def test_a_refusal_says_whether_the_key_or_the_credits_are_the_reason(self):
+        self.assertEqual(W.refusal("Tavily", 401), "Tavily refused the key (401)")
+        self.assertEqual(W.refusal("Brave Search", 429), "Brave Search is out of credits or over its limit (429)")
+        self.assertEqual(W.refusal("Exa", 500), "Exa answered 500")
+
+    def test_the_choice_and_keys_are_kept_beside_the_config_and_never_shown(self):
+        d = tempfile.mkdtemp()
+        path = Path(d) / W.SERVICE_FILE
+        sv = W.Services(path)
+        self.assertEqual(sv.state(), {"service": "", "saved": {"tavily": False, "brave": False, "exa": False}})
+        self.assertIsNone(sv.chosen())
+        out = sv.set("tavily")
+        self.assertEqual(out["service"], "tavily")
+        self.assertIsNone(sv.chosen())                         # (no key yet: still the free search)
+        out = sv.set(key="  tvly-secret \n")
+        self.assertNotIn("tvly-secret", json.dumps(out))
+        self.assertEqual(sv.chosen(), ("tavily", "tvly-secret"))
+        again = W.Services(path)
+        self.assertEqual(again.chosen(), ("tavily", "tvly-secret"))
+        if os.name == "posix":
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        again.set("")                                          # the free search; the key stays for later
+        self.assertIsNone(again.chosen())
+        self.assertTrue(again.state()["saved"]["tavily"])
+        again.set("tavily", remove=True)
+        self.assertEqual(W.Services(path).state()["saved"]["tavily"], False)
+        for bad in [dict(service="google"), dict(key=""), dict(key="a\nb"), dict(service="", key="k")]:
+            with self.assertRaises(ValueError):
+                W.Services().set(**bad)
+
+    def test_the_service_answers_first_and_the_free_search_stands_in_when_it_fails(self):
+        sv = W.Services()
+        sv.set("brave", key="k")
+        free = ("Bing", hits([("Free page", "free text")]), [], False)
+        with mock.patch.object(W, "services", sv), mock.patch.object(W, "read_page", side_effect=W.WebError("no")), \
+                mock.patch.object(W, "find", return_value=free) as find, \
+                mock.patch.object(W, "service_search", return_value=hits([("Paid page", "paid text")])) as paid:
+            W._cache.clear()
+            text = W.search("question one", "", [], "en")
+            self.assertIn("Brave Search", text)
+            self.assertIn("Paid page", text)
+            find.assert_not_called()
+            self.assertEqual(paid.call_args[0][:3], ("brave", "k", "question one"))
+            paid.side_effect = W.WebError("Brave Search refused the key (401)")
+            text = W.search("question two", "", [], "en")
+            self.assertTrue(text.startswith("The search service chosen in Mantissa's settings gave nothing "
+                                            "(Brave Search refused the key (401))"), text)
+            self.assertIn("Free page", text)
+            W.search("question two", "", [], "en")
+            self.assertEqual(paid.call_count, 3)               # (an answer it didn't give is not kept: asked again)
+
+    def test_a_page_chooses_the_service_and_saves_a_key_it_never_gets_back(self):
+        tok = ByteTokenizer()
+        svc = Service(ScriptedEngine(tok, ["hi"]), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}/api/websearch"
+        sv = W.Services()
+        self.enterContext(mock.patch.object(W, "services", sv))
+
+        def post(body, origin=None):
+            h = {"Content-Type": "application/json", **({"Origin": origin} if origin else {})}
+            req = urllib.request.Request(base, data=json.dumps(body).encode(), headers=h)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, r.read().decode()
+            except urllib.error.HTTPError as e:
+                return e.code, e.read().decode()
+
+        self.assertEqual(post({"service": "exa", "key": "exa-secret"})[0], 200)
+        with urllib.request.urlopen(base, timeout=10) as r:
+            got = r.read().decode()
+        self.assertEqual(json.loads(got), {"service": "exa", "saved": {"tavily": False, "brave": False, "exa": True}})
+        self.assertNotIn("exa-secret", got)
+        self.assertEqual(post({"service": "google"})[0], 400)
+        self.assertEqual(post({"service": "brave"}, origin="https://elsewhere.example")[0], 403)
+        self.assertEqual(sv.chosen(), ("exa", "exa-secret"))
 
 
 class ToolLoop(unittest.TestCase):

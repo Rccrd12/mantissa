@@ -20,7 +20,10 @@ in the + menu) gives the chat's model `web_search` and `web_fetch` (serve/websea
 goes to Bing with Bing News next to it, Wikipedia when neither answers; a Bing answer that ignored the question is asked
 again once. The top pages are read from the PC running Mantissa (public addresses only, never this machine or the home
 network, redirects included), cut into passages, ranked against the question (BM25), and the model gets only the best
-ones with their links, so a small context goes a long way. Only the web app asks for these tools.
+ones with their links, so a small context goes a long way. Only the web app asks for these tools. Under the switch, as in Lumo, a
+search service with your own key (Tavily, Brave Search or Exa) can be asked first, the free search standing in when it
+gives nothing, a refused key or no credits left included, and the model is told so. The key stays on the server, in
+web-search.json beside the run config (owner-only on Linux); GET /api/websearch says only which keys are saved.
 
 **Messages typed while an answer runs go at its next step, as in Lumo.** Enter (or Send) puts the message over the box,
 "At the next step": after the tool round that is running, the model reads it with the last result (`POST

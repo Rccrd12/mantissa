@@ -7236,6 +7236,22 @@ def make_handler(svc: Service):
                 return
             self._json(200, out)
 
+        def _websearch_post(self):
+            """Settings > Tools: choose the search service ({"service": "tavily"}, "" for the free search), save its key
+            ({"key": "..."}) or remove it ({"remove": true}).  The answer says which keys are saved, never one."""
+            body = self._body()
+            if not self._own_page("the search service can be changed"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+                out = websearch.services.set(req.get("service"), req.get("key"), req.get("remove") is True)
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
+
         def _response_owner(self):
             if not svc.api_key:
                 return "public"
@@ -7483,6 +7499,10 @@ def make_handler(svc: Service):
                 # Settings > About's This PC: the setup again and Mantissa's folder, in Mantissa for Windows' window
                 if self._authorized():
                     self._json(200, svc.app_info())
+            elif path == "/api/websearch":
+                # Settings > Tools' search service: which one, and which keys are saved (never a key itself)
+                if self._authorized():
+                    self._json(200, websearch.services.state())
             elif path == "/api/access":
                 # Settings > Use on your phone: this PC, or a device signed in (or with the key) - not one let in by "none"
                 if self.who.cls != "loopback" and not self.session and not self._key_ok():
@@ -7609,6 +7629,9 @@ def make_handler(svc: Service):
             try:
                 if path in ("/api/access", "/api/access/listen", "/api/access/key", "/api/access/signout"):
                     self._access_post(path)
+                    return
+                if path == "/api/websearch":
+                    self._websearch_post()
                     return
                 if path in ("/models/load", "/models/unload"):
                     self._llamacpp_model(path.rsplit("/", 1)[1])
@@ -8911,6 +8934,8 @@ def main() -> int:
     # Settings > Use on your phone keeps its choices beside the configs (one file for every model); its listen switch wins
     # over the config's "host", the command line's --host over both
     remote = access.Access(Path(a.config).resolve().with_name(access.FILE) if a.config else None)
+    # Settings > Tools' search service and its key, beside them too
+    websearch.services = websearch.Services(Path(a.config).resolve().with_name(websearch.SERVICE_FILE) if a.config else None)
     host_from = "--host" if a.host else None
     if not a.host and remote.listen() is not None:
         a.host = "0.0.0.0" if remote.listen() else "127.0.0.1"

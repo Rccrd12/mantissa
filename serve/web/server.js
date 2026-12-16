@@ -304,6 +304,14 @@ export async function saveThinkBudget(text) {
 
 // ------------------------------------------------------------------ Use on your phone (serve/access.py)
 // the access state: the protection, where the server listens, the addresses a phone can use, Tailscale's state
+// Settings > Tools' search service: which one, and which keys are saved on the server (never a key itself)
+export async function loadWebSearch() {
+  try {
+    const r = await fetch("api/websearch", {headers: headers()});
+    S.websearch = r.ok ? await r.json() : null;
+  } catch (e) { S.websearch = null; }
+  emit();
+}
 export async function loadAccess() {
   try {
     const r = await fetch("api/access", {headers: headers()});

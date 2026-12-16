@@ -13,7 +13,7 @@ import {MOD, api, ctxfmt, decimalText, fmt, gb, here, isPhone, modelName, store}
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, emit, presetOf, presetPatch,
         resetPrefs, savePrefs, setTheme, themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
-import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
+import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch,
         reloadWhenBack, speculationText,
         budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared, webOn} from "./server.js";
 import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
@@ -46,7 +46,7 @@ const FIND = {
   instr: "system prompt instructions new chats",
   connect: "api openai anthropic base url address key claude code curl sdk examples",
   phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve",
-  tools: "mcp servers tools web search internet browse fetch pages",
+  tools: "mcp servers tools web search internet browse fetch pages search service api key tavily brave exa",
   savings: "usage savings prices dollars cost api start over",
   data: "data privacy clear delete chats browser",
   about: "about version updates troubleshooting report log gpu cpu ram hardware setup again check folder",
@@ -400,7 +400,8 @@ function Tools() {
   const ready = servers.filter((s) => s.status === "ready" || s.status === "stopped");
   return html`${S.health.web_search ? html`<${Group} cap="Web search">
     <${Row} icon="globe" label="Let the model search the web" sub=${`Searches Bing and Wikipedia, and reads the pages from ${here("this machine", "your PC")}.`}>
-      <${Switch} label="Let the model search the web" on=${!!P.web_search} onChange=${(v) => savePrefs({web_search: v})}/><//><//>` : null}
+      <${Switch} label="Let the model search the web" on=${!!P.web_search} onChange=${(v) => savePrefs({web_search: v})}/><//>
+    ${P.web_search && S.websearch ? html`<${SearchService}/>` : null}<//>` : null}
     <${Group} cap=${S.health.web_search ? "MCP" : undefined}>
     <${Row} icon="tool" label="Let the model use MCP tools" sub=${`They run on ${here("this machine", "your PC")} with your rights, when the model calls them.`}>
       <${Switch} label="Let the model use MCP tools" on=${P.mcp !== false} onChange=${(v) => savePrefs({mcp: v})}/><//><//>
@@ -416,6 +417,34 @@ function Tools() {
         </div>`;
       })}<//>`
     : html`<p class="set-note">No MCP servers yet. Add them to the run config as “mcpServers”, or start Mantissa with --mcp-config.</p>`}`;
+}
+
+// the search service with the user's own key that the web search always asks first, the free search staying the last
+// resort (Lumo's Settings > Security > Search service); its key is kept by the server, in web-search.json
+const SERVICES = [{id: "", label: "Free"}, {id: "tavily", label: "Tavily"}, {id: "brave", label: "Brave Search"}, {id: "exa", label: "Exa"}];
+function SearchService() {
+  const w = S.websearch, [key, setKey] = useState(""), [busy, setBusy] = useState(false);
+  const name = (SERVICES.find((o) => o.id === w.service) || SERVICES[0]).label, saved = !!(w.service && w.saved[w.service]);
+  const post = async (body, done) => {
+    setBusy(true);
+    try { S.websearch = await api("api/websearch", {method: "POST", body}); emit(); if (done) done(); }
+    catch (e) { toast("error", "Not saved", e.message); }
+    setBusy(false);
+  };
+  return html`<div class="set-block">
+    <${Seg} options=${SERVICES} value=${w.service} label="Search service" cls="seg--fill" onChange=${(v) => { setKey(""); post({service: v}); }}/>
+    <p class="set-row__sub">${!w.service ? "Less reliable: at times it doesn't work or gives wrong results."
+      : saved ? `Searches go to ${name} first, the free search if it fails.` : `Add your ${name} key to use it.`}</p>
+    ${w.service ? html`<div class="phone-secret">
+      <input class="input input--key" type="password" autocomplete="off" spellcheck="false" aria-label=${`${name} API key`}
+        placeholder=${saved ? "Key saved" : "Enter an API key"} value=${key} onInput=${(e) => setKey(e.target.value)}
+        onKeyDown=${(e) => { if (e.key === "Enter" && key.trim()) post({key: key.trim()}, () => { setKey(""); toast("success", "Key saved"); }); }}/>
+      <button type="button" class="btn btn--primary btn--sm" disabled=${!key.trim() || busy}
+        onClick=${() => post({key: key.trim()}, () => { setKey(""); toast("success", "Key saved"); })}>Save</button>
+      ${saved ? html`<button type="button" class="btn btn--danger btn--sm" disabled=${busy}
+        onClick=${() => post({remove: true}, () => toast("success", "Key removed"))}>Remove</button>` : null}
+    </div>` : null}
+  </div>`;
 }
 
 // ------------------------------------------------------------------ Connect your tools (as in v1.1.52: both APIs' base URLs,
@@ -843,7 +872,7 @@ export function SettingsDialog() {
   const [q, setQ] = useState("");
   const [saved, flashSaved] = useSaved();
   useEffect(() => {
-    loadShared(); loadMcp(); loadCtxInfo(); loadPortInfo(); loadThinkBudget(); loadUpdate(); loadAccess();
+    loadShared(); loadMcp(); loadCtxInfo(); loadPortInfo(); loadThinkBudget(); loadUpdate(); loadAccess(); loadWebSearch();
     const ret = document.activeElement;
     // the keyboard starts on the dialog itself, not on the page picked: a ring there would only repeat its fill and
     // notch (Tab goes on to the search, then the pages)

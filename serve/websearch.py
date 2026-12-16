@@ -15,16 +15,23 @@ page's title and link, so a small local context goes a long way.
 Only public addresses are opened: never this machine or the home network, redirects included, and the connection goes
 to the very addresses checked (a name that answers a public address to the check and 127.0.0.1 to the connection reaches
 nothing here).  Standard library only.
+
+With a search service chosen in Settings › Tools (Tavily, Brave Search or Exa, with the user's own key: Services), the
+question always goes there first, and the free search is the last resort when it gives nothing (no results, a refused
+key, no credits left): the model is told so.  The key stays on this computer, in web-search.json next to the run
+config (readable by its owner only), and never goes back to a page.
 """
 from __future__ import annotations
 
 import base64
 import concurrent.futures
+import datetime
 import gzip
 import http.client
 import ipaddress
 import json
 import math
+import os
 import re
 import socket
 import ssl
@@ -34,6 +41,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from pathlib import Path
 
 SEARCH, FETCH = "web_search", "web_fetch"
 NAMES = (SEARCH, FETCH)
@@ -131,21 +139,199 @@ class WebError(Exception):
     """What goes back to the model as the tool's error."""
 
 
+# ------------------------------------------------------------------------------------------------ the services with a key
+# a search service the user pays for or signed up to, with their own key (Lumo's web_search.rs Service): id -> name
+SERVICES = {"tavily": "Tavily", "brave": "Brave Search", "exa": "Exa"}
+SERVICE_TIMEOUT = 10.0        # they search and answer in one go
+SERVICE_FILE = "web-search.json"
+
+
+class Services:
+    """The service chosen in Settings › Tools and the keys saved for each, in web-search.json next to the run config
+    (none without one: then only until Mantissa stops).  A key is written, replaced or removed, never read back by a
+    page: `state()` says only which ones are saved."""
+
+    def __init__(self, path=None):
+        self.path, self.lock = (Path(path) if path else None), threading.Lock()
+        self.service, self.keys = "", {}
+        if self.path is not None and self.path.is_file():
+            try:
+                d = json.loads(self.path.read_text(encoding="utf-8"))
+                keys = d.get("keys") if isinstance(d.get("keys"), dict) else {}
+                self.keys = {k: v for k, v in keys.items() if k in SERVICES and isinstance(v, str) and v}
+                self.service = d.get("service") if d.get("service") in SERVICES else ""
+            except (OSError, ValueError, AttributeError) as e:
+                log(f"{self.path.name} could not be read ({e}): the free search until a service is chosen again")
+
+    def state(self) -> dict:
+        with self.lock:
+            return {"service": self.service, "saved": {k: k in self.keys for k in SERVICES}}
+
+    def chosen(self):
+        """(id, key) of the service chosen, None without one or without its key."""
+        with self.lock:
+            key = self.keys.get(self.service)
+            return (self.service, key) if self.service and key else None
+
+    def set(self, service=None, key=None, remove=False) -> dict:
+        """Choose a service ("" is the free search), save its key, or remove it."""
+        if service is not None and service != "" and service not in SERVICES:
+            raise ValueError(f"unknown search service {service!r}: one of {', '.join(SERVICES)}, or \"\" for the free search")
+        if key is not None and (not isinstance(key, str) or not key.strip() or len(key) > 500 or any(c in key.strip() for c in "\r\n")):
+            raise ValueError("the key must be one line of text")
+        with self.lock:
+            if service is not None:
+                self.service = service
+            target = service if service is not None else self.service
+            if (key is not None or remove) and not target:
+                raise ValueError("choose a search service for the key")
+            if key is not None:
+                self.keys[target] = key.strip()
+            if remove:
+                self.keys.pop(target, None)
+            self._save()
+        return self.state()
+
+    def _save(self):
+        if self.path is None:
+            return
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps({"service": self.service, "keys": self.keys}, indent=1), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)                      # (the keys are nobody else's business on a shared Linux box)
+        except OSError:
+            pass
+        os.replace(tmp, self.path)
+
+
+services = Services()       # (server.py puts the one next to the run config here)
+
+
+def service_search(service: str, secret: str, query: str, asked: str, range_: str, sites: list):
+    """The service's results for the question (`asked` has the sites as site: words, as Brave takes them) -> [Hit]."""
+    name = SERVICES[service]
+    if service == "tavily":
+        body = {"query": query, "max_results": 10, "search_depth": "basic"}
+        if range_:
+            body["time_range"] = range_
+        if sites:
+            body["include_domains"] = sites
+        req = urllib.request.Request("https://api.tavily.com/search", data=json.dumps(body).encode(), method="POST",
+                                     headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"})
+    elif service == "brave":
+        params = {"q": asked, "count": "10"}
+        fresh = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}.get(range_)
+        if fresh:
+            params["freshness"] = fresh
+        req = urllib.request.Request("https://api.search.brave.com/res/v1/web/search?" + urllib.parse.urlencode(params),
+                                     headers={"Accept": "application/json", "X-Subscription-Token": secret})
+    else:
+        # the passages about the question, not each page's whole text
+        body = {"query": query, "numResults": 10, "type": "auto", "contents": {"highlights": True}}
+        days = {"day": 1, "week": 7, "month": 31, "year": 365}.get(range_)
+        if days:
+            body["startPublishedDate"] = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
+        if sites:
+            body["includeDomains"] = sites
+        req = urllib.request.Request("https://api.exa.ai/search", data=json.dumps(body).encode(), method="POST",
+                                     headers={"x-api-key": secret, "Content-Type": "application/json"})
+    req.add_header("User-Agent", "Mantissa")
+    try:
+        with urllib.request.urlopen(req, timeout=SERVICE_TIMEOUT) as r:
+            raw = r.read(MAX_PAGE)
+    except urllib.error.HTTPError as e:
+        raise WebError(refusal(name, e.code))
+    except (OSError, ValueError, http.client.HTTPException):
+        raise WebError(f"{name} didn't answer")
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise WebError(f"{name} gave an answer Mantissa can't read")
+    return parse_service(service, data)
+
+
+def refusal(name: str, status: int) -> str:
+    """Why a service said no, in words the model can pass on."""
+    if status in (401, 403):
+        return f"{name} refused the key ({status})"
+    if status in (402, 429, 432, 433):
+        return f"{name} is out of credits or over its limit ({status})"
+    return f"{name} answered {status}"
+
+
+def parse_service(service: str, data) -> list:
+    """A service's answer as the free search's results."""
+    def results(*path):
+        v = data
+        for k in path:
+            v = v.get(k) if isinstance(v, dict) else None
+        return [r for r in v if isinstance(r, dict)] if isinstance(v, list) else []
+
+    def hit(r, snippet, date):
+        url = page_url(r["url"]) if isinstance(r.get("url"), str) else None
+        if not url:
+            return None
+        field = lambda k: inline_text(r[k]) if isinstance(r.get(k), str) else ""   # noqa: E731
+        return Hit(field("title"), url, field(snippet)[:600], field(date))
+
+    if service == "tavily":
+        hits = [hit(r, "content", "published_date") for r in results("results")]
+    elif service == "brave":
+        hits = [hit(r, "description", "page_age") for r in results("web", "results")]
+    else:
+        hits = []
+        for r in results("results"):
+            h = hit(r, "text", "publishedDate")
+            highlights = [x for x in (r.get("highlights") or []) if isinstance(x, str)] if isinstance(r.get("highlights"), list) else []
+            if h and highlights:
+                h.snippet = inline_text(" … ".join(highlights))[:600]
+            hits.append(h)
+    return [h for h in hits if h]
+
+
+def fell_back_note(why, text: str) -> str:
+    """The answer, with a word first for the model when the chosen service gave nothing and the free search answered
+    instead, so it can tell the user (a key refused, no credits left)."""
+    if not why:
+        return text
+    return (f"The search service chosen in Mantissa's settings gave nothing ({why}): these come from the free search "
+            f"instead. If it says the key was refused or the credits ran out, tell the user.\n\n{text}")
+
+
 # ------------------------------------------------------------------------------------------------ search
 def search(query: str, range_: str, sites: list, lang: str = "en") -> str:
     query = query[:400]
     if not query:
         raise WebError("Write what to search for in query.")
     range_ = range_ if range_ in ("day", "week", "month", "year") else ""
-    key = f"{query}\x01{range_}\x01{','.join(sites)}\x01{lang}"
+    chosen = services.chosen()
+    key = f"{query}\x01{range_}\x01{','.join(sites)}\x01{lang}\x01{chosen[0] if chosen else ''}"
     found = cached(key)
     if found is not None:
         return found
     asked = f"{query} {' OR '.join('site:' + s for s in sites)}" if sites else query
-    engine, hits, failed, off_topic = find(asked, query, range_, lang)
+    # the service the user chose, with their key: always first
+    fell_back, found = None, None
+    if chosen:
+        try:
+            hits = service_search(chosen[0], chosen[1], query, asked, range_, sites)
+            if hits:
+                found = (SERVICES[chosen[0]], hits, [], False)
+            else:
+                fell_back = f"{SERVICES[chosen[0]]} found nothing"
+        except WebError as e:
+            fell_back = str(e)
+        if fell_back:
+            log(f"{fell_back}; the free search instead")
+    if found is None:
+        try:
+            found = find(asked, query, range_, lang)
+        except WebError as e:
+            raise WebError(fell_back_note(fell_back, str(e)))
+    engine, hits, failed, off_topic = found
     hits = dedupe(hits)[:10]
     if not hits:
-        return f'No web results for "{query}". Try other words.'
+        return fell_back_note(fell_back, f'No web results for "{query}". Try other words.')
     with concurrent.futures.ThreadPoolExecutor(max_workers=PAGES) as pool:   # the top pages, read at once
         jobs = [pool.submit(read_page, h.url, lang, PAGE_TIMEOUT) for h in hits[:PAGES]]
         pages = []
@@ -174,9 +360,10 @@ def search(query: str, range_: str, sites: list, lang: str = "en") -> str:
         text = (f"Only Wikipedia answered: the web search engines gave nothing ({'; '.join(failed)}). These are "
                 "encyclopedia articles, not the web or the news: if they don't answer, tell the user the web search "
                 f"didn't work this time, and don't say nothing exists.\n\n{text}")
-    elif not off_topic:
+    elif not off_topic and not fell_back:
+        # (nor an answer the chosen service didn't give: it is asked again next time)
         remember(key, text)
-    return text
+    return fell_back_note(fell_back, text)
 
 
 def find(asked: str, query: str, range_: str, lang: str):

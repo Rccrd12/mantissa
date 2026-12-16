@@ -11,6 +11,7 @@ export const S = {
   mcp: {servers: [], tools: 0},
   ctxInfo: null,            // GET /api/context
   portInfo: null,           // GET /api/port
+  websearch: null,          // GET /api/websearch: Settings > Tools' search service and which keys are saved
   access: null,             // GET /api/access: Settings > Use on your phone
   thinkBudget: null,        // GET /api/thinking-budget: {budget, supported, saved}
   update: null,             // GET /api/update
