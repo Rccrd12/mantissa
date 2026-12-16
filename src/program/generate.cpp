@@ -2488,8 +2488,18 @@ int main(int argc, char** argv) {
     }
 
     void* sbuf = nullptr;
-    if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K)) != cudaSuccess) {
-        std::fprintf(stderr, "mantissa generate: session state allocation failed\n");
+    const uint64_t sbytes = strata::core::session_bytes(g, o.max_context, K);
+    if (cudaMalloc(&sbuf, sbytes) != cudaSuccess) {
+        // say what it needed and what was free: 2.0.2 reloaded an 8 GB card at a 1M-token context with every KV cell in
+        // VRAM and this line alone said why it did not start.  Past the KV cells (which --kv-resident streams), the
+        // session holds each attention layer's pooled indexer keys and the RoPE table for every cell of the context.
+        cudaGetLastError();
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        std::fprintf(stderr, "mantissa generate: session state allocation failed: %.0f MiB for a %lld-token context, "
+                             "%.0f MiB of VRAM free - lower --max-context%s\n",
+                     (double) sbytes / 1048576.0, (long long) o.max_context, (double) free_b / 1048576.0,
+                     o.kv_resident > 0 ? "" : ", or stream the KV cache from RAM with --kv-resident");
         return 1;
     }
     strata::core::SessionState ss;

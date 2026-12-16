@@ -7,6 +7,26 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
+## 2.0.5 (unreleased)
+
+**Tune for this PC compares DFlash 2 with the MTP drafter.** On the Models page the tuning now measures the other
+drafter too, each in an engine start of its own, the current one before and after it, and switches Drafting only when
+the other is more than 5% faster than both runs: on RTX 30 cards (sm_86) DFlash 2's block can cost more than it saves.
+The knobs are then measured with the drafter kept. Undo this tuning and Reset to defaults put the drafter before back.
+The setup's own speed calibration is unchanged.
+
+**Tune for this PC no longer tunes the draft floor while DFlash 2 drafts alone.** `--spec-min-p` is read by the MTP
+drafter only, so with DFlash 2 alone every value was the same speed and a winner was noise. It is still measured with
+the MTP drafter and with Auto.
+
+**Less noise between rounds.** A value and the default now take turns prompt by prompt (the default first on one
+prompt, the value first on the next) instead of all of one's prompts and then all of the other's, so a GPU clock that
+drifts or an expert cache that has just learned the prompt favours neither side.
+
+**"session state allocation failed" says what it needed.** The engine's line now gives the VRAM the session needed for
+the context and the VRAM free, and what to lower. The failure in the logs came from 2.0.2 reloading an 8 GB card at a
+1M-token context with every KV cell in VRAM; since 2.0.3 that context streams its KV from RAM and starts.
+
 ## 2.0.4 (2026-12-16)
 
 **Qwen4 K-quant models: Q6_K experts computed several tokens at once on AVX-2 CPUs.** The multi-token AVX-2 CPU expert path now handles `Q6_K` rows (used in `UD-Q4_K_XL` and other K-quant mixes) alongside the other i-quant and K-quant formats, reading each expert weight once per verify window instead of once per token.
