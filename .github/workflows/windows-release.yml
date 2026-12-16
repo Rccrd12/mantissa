@@ -15,6 +15,12 @@
 # stay the run's artifacts): a maintainer reads it and presses Publish.  "Run workflow" with
 # release_tag does the same without pushing a tag first (the tag is made at the commit when the draft is published).  A
 # pull request that changes the packaging, or "Run workflow" by hand, builds the same files as Actions artifacts only.
+#
+# A test build: "Run workflow" with prs ("all", or numbers like "158 159 160") builds main with those open pull requests
+# merged in, in number order, as the same artifacts named Mantissa-Windows-test-*.  "all" takes every open pull request
+# of this repository that is not a draft; one that conflicts with those before it is left out, and the run's summary
+# says which went in, at which commit.  Nothing is pushed: every job merges the same commits itself.  A test build is
+# never a release.
 name: windows-release
 
 on:
@@ -31,6 +37,9 @@ on:
         default: "13.5.0"
       release_tag:
         description: "A tag (e.g. v1.2.0): also make a DRAFT release with that tag at this commit; empty: the artifacts only"
+        default: ""
+      prs:
+        description: "A test build: main with these open pull requests merged in (all, or numbers like 158 159); empty: none"
         default: ""
 
 permissions:
@@ -53,11 +62,82 @@ env:
   LLAMA_CPP_COMMIT: "3cf03257f219afbe7334045ff7c6a06ac68c627d"
 
 jobs:
+  # a test build's pull requests: each one's head commit, merged in number order onto this commit to see which go in
+  # cleanly; the jobs below merge exactly these commits (MERGE: "number:sha ..."), so every one builds the same code
+  prs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      merge: ${{ steps.merge.outputs.merge }}
+      version: ${{ steps.merge.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event.inputs.prs != ''
+        with:
+          fetch-depth: 0
+      - name: Merge the pull requests
+        id: merge
+        if: github.event.inputs.prs != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRS: ${{ github.event.inputs.prs }}
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then echo "::error::a test build (prs) is never a release: leave release_tag empty"; exit 1; fi
+          q="repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100"
+          if [ "$PRS" = "all" ]; then
+            list=$(gh api "$q" --jq ".[] | select(.draft | not) | select(.head.repo.full_name == \"$GITHUB_REPOSITORY\") | .number")
+          else
+            list=$(echo "$PRS" | tr ',#' '  ')
+          fi
+          list=$(echo $list | tr ' ' '\n' | sort -n | uniq)
+          git config user.name "mantissa test build"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          merge=""; nums=""
+          {
+            echo "### Test build: main at ${GITHUB_SHA:0:7} with"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          for n in $list; do
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$n") || { echo "::error::no pull request $n"; exit 1; }
+            state=$(echo "$pr" | jq -r .state); sha=$(echo "$pr" | jq -r .head.sha); title=$(echo "$pr" | jq -r .title)
+            if [ "$state" != "open" ]; then echo "- #$n $title: left out, it is $state" >> "$GITHUB_STEP_SUMMARY"; continue; fi
+            git fetch -q origin "$sha"
+            if git merge -q --no-ff --no-edit -m "test build: #$n" "$sha"; then
+              merge="$merge $n:$sha"; nums="$nums-$n"
+              echo "- #$n $title, at ${sha:0:7}" >> "$GITHUB_STEP_SUMMARY"
+            else
+              git merge --abort
+              echo "- **#$n $title: left out, it conflicts with those above**" >> "$GITHUB_STEP_SUMMARY"
+              echo "::warning::#$n conflicts with main and the pull requests before it: left out of the test build"
+            fi
+          done
+          if [ -z "$merge" ]; then echo "::error::no pull request to merge in"; exit 1; fi
+          echo "merge=${merge# }" >> "$GITHUB_OUTPUT"
+          echo "version=test-${GITHUB_SHA:0:7}$nums" >> "$GITHUB_OUTPUT"
+
   ik2:
+    needs: [prs]
     runs-on: windows-2025
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ needs.prs.outputs.merge != '' && '0' || '1' }}
+      - name: A test build's pull requests
+        if: needs.prs.outputs.merge != ''
+        shell: bash
+        env:
+          MERGE: ${{ needs.prs.outputs.merge }}
+        run: |
+          git config user.name "mantissa test build"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for p in $MERGE; do
+            git fetch -q origin "${p#*:}"
+            git merge -q --no-ff --no-edit -m "test build: #${p%%:*}" "${p#*:}"
+          done
+          git log --oneline -n 20
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -88,7 +168,7 @@ jobs:
       - name: The release's name
         id: name
         run: |
-          if ("$env:RELEASE_TAG" -ne "") { $v = "$env:RELEASE_TAG" } else { $v = "dev-$("${{ github.sha }}".Substring(0, 7))" }
+          if ("$env:RELEASE_TAG" -ne "") { $v = "$env:RELEASE_TAG" } elseif ("${{ needs.prs.outputs.version }}" -ne "") { $v = "${{ needs.prs.outputs.version }}" } else { $v = "dev-$("${{ github.sha }}".Substring(0, 7))" }
           "version=$v" >> $env:GITHUB_OUTPUT
       - name: Package the zip
         run: python packaging/windows/package.py --exe build/mantissa-ik2.exe --cuda "$env:RUNNER_TEMP\cuda" --version "${{ steps.name.outputs.version }}" --out dist
@@ -139,10 +219,26 @@ jobs:
   # Qwen4-35B-A3B's engine: STRATA_PORTABLE (ggml's CPU backend for any AVX2 CPU, the AVX-512 kernels chosen at run
   # time, the MSVC runtime linked in) for every GPU in APP_ARCHS
   engine:
+    needs: [prs]
     runs-on: windows-2025
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ needs.prs.outputs.merge != '' && '0' || '1' }}
+      - name: A test build's pull requests
+        if: needs.prs.outputs.merge != ''
+        shell: bash
+        env:
+          MERGE: ${{ needs.prs.outputs.merge }}
+        run: |
+          git config user.name "mantissa test build"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for p in $MERGE; do
+            git fetch -q origin "${p#*:}"
+            git merge -q --no-ff --no-edit -m "test build: #${p%%:*}" "${p#*:}"
+          done
+          git log --oneline -n 20
       # (the same sources, CUDA and GPUs as a run before: its program, not another hour of compiling)
       - uses: actions/cache@v4
         id: cache
@@ -204,10 +300,26 @@ jobs:
 
   # the image encoder: llama.cpp's mtmd with ggml-cuda (tools/vision), as mantissa.py compiles it, for the same GPUs
   vision:
+    needs: [prs]
     runs-on: windows-2025
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ needs.prs.outputs.merge != '' && '0' || '1' }}
+      - name: A test build's pull requests
+        if: needs.prs.outputs.merge != ''
+        shell: bash
+        env:
+          MERGE: ${{ needs.prs.outputs.merge }}
+        run: |
+          git config user.name "mantissa test build"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for p in $MERGE; do
+            git fetch -q origin "${p#*:}"
+            git merge -q --no-ff --no-edit -m "test build: #${p%%:*}" "${p#*:}"
+          done
+          git log --oneline -n 20
       # (the same sources, CUDA and GPUs as a run before: its program, not another hour of compiling)
       - uses: actions/cache@v4
         id: cache
@@ -259,11 +371,26 @@ jobs:
   # without a GPU: the programs load their DLLs, the bundled Python runs the setup up to its GPU check, the installer
   # installs, makes the Start menu's entries and uninstalls
   app:
-    needs: [engine, vision]
+    needs: [prs, engine, vision]
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ needs.prs.outputs.merge != '' && '0' || '1' }}
+      - name: A test build's pull requests
+        if: needs.prs.outputs.merge != ''
+        shell: bash
+        env:
+          MERGE: ${{ needs.prs.outputs.merge }}
+        run: |
+          git config user.name "mantissa test build"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for p in $MERGE; do
+            git fetch -q origin "${p#*:}"
+            git merge -q --no-ff --no-edit -m "test build: #${p%%:*}" "${p#*:}"
+          done
+          git log --oneline -n 20
       - uses: actions/checkout@v4
         with:
           repository: ggml-org/llama.cpp
@@ -284,7 +411,7 @@ jobs:
       - name: The release's name
         id: name
         run: |
-          if ("$env:RELEASE_TAG" -ne "") { $v = "$env:RELEASE_TAG" } else { $v = "dev-$("${{ github.sha }}".Substring(0, 7))" }
+          if ("$env:RELEASE_TAG" -ne "") { $v = "$env:RELEASE_TAG" } elseif ("${{ needs.prs.outputs.version }}" -ne "") { $v = "${{ needs.prs.outputs.version }}" } else { $v = "dev-$("${{ github.sha }}".Substring(0, 7))" }
           $num = ($v -replace '^v', '') -replace '[^0-9.].*$', ''
           if ($num -notmatch '^\d+(\.\d+){1,3}$') { $num = "0.0.0" }
           # (the dashboard's update check compares the tag with VERSION: a release must say its own version)
@@ -513,8 +640,8 @@ jobs:
           compression-level: 0
 
   release:
-    if: github.ref_type == 'tag' || github.event.inputs.release_tag != ''
-    needs: [app]
+    if: (github.ref_type == 'tag' || github.event.inputs.release_tag != '') && needs.prs.outputs.merge == ''
+    needs: [prs, app]
     runs-on: ubuntu-latest
     permissions:
       contents: write
