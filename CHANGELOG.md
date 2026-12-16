@@ -22,10 +22,10 @@ again once. The top pages are read from the PC running Mantissa (public addresse
 network, redirects included), cut into passages, ranked against the question (BM25), and the model gets only the best
 ones with their links, so a small context goes a long way. Only the web app asks for these tools.
 
-**Messages typed while an answer runs wait over the box, as in Lumo.** Enter (or Send) queues the message; with tools on
-(MCP or the web search) it enters at the answer's next step: after the tool round that is running, the model reads it
-with the last result (`POST /v1/strata/mail`, the request's `strata_mail`), and the chat shows it there, the answer
-going on under it. Without a step left it is sent as soon as the answer ends. Edit puts it back in the box, × drops
+**Messages typed while an answer runs go at its next step, as in Lumo.** Enter (or Send) puts the message over the box,
+"At the next step": after the tool round that is running, the model reads it with the last result (`POST
+/v1/strata/mail`, the request's `strata_mail`), and the chat shows it there, the answer going on under it. When no step
+comes (no tools on, or the answer ends first) it goes as soon as the answer ends. Edit puts it back in the box, × drops
 it, Stop puts every one back. A reload mid-answer takes the answer up with its parts.
 
 **Tune for this PC compares DFlash 2 with the MTP drafter.** On the Models page the tuning now measures the other

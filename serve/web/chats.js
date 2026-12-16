@@ -312,10 +312,10 @@ function assistantMessages(m) {
 }
 
 // ------------------------------------------------------------------ messages typed while an answer runs (Lumo's queue)
-// Typed while the chat answers, a message waits over the box.  With tools on (MCP, the web search) it goes to the server
-// at once (/v1/strata/mail) and enters at the answer's next step: after the tool round that is running, the model reads
-// it with the last result (MAIL, the server's words exactly).  Else, or when no step came, it is sent as soon as the
-// answer ends.  Edit puts it back in the box, × drops it, Stop puts every one back in the box.
+// Typed while the chat answers, a message waits over the box, "At the next step" (always: no separate queue).  With
+// tools on (MCP, the web search) it goes to the server at once (/v1/strata/mail) and enters at the answer's next step:
+// after the tool round that is running, the model reads it with the last result (MAIL, the server's words exactly).
+// When no step comes (no tools, or the answer ends first), it goes as soon as the answer ends.  Edit puts it back in the box, × drops it, Stop puts every one back in the box.
 const MAIL = "<user-messages>\nWhile you were working, the user sent a new message. Read it now and take it into account " +
   "before continuing:\n\n{body}\n</user-messages>";
 export const mailBlock = (texts) => MAIL.replace("{body}", texts.join("\n\n"));

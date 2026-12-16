@@ -547,8 +547,8 @@ function Composer({strip}) {
   const level = thinkingOf(), lv = LEVELS.find((l) => l.id === level) || LEVELS[0];
   return html`<div class="composer-wrap">
     ${queue.length ? html`<div class="queue" role="list" aria-label="Messages waiting">${queue.map((q) => html`<div key=${q.id} class="queue__row" role="listitem"
-        title=${q.midTurn ? "Enters at the next step, or as soon as this answer ends" : "Sent as soon as this answer ends"}>
-        <span class="queue__label"><${Icon} name="clock" sm/>${q.midTurn ? "At the next step" : "Queued"}</span>
+        title="Enters at the next step, or as soon as this answer ends">
+        <span class="queue__label"><${Icon} name="clock" sm/>At the next step</span>
         <span class="queue__text">${q.text}</span>
         <button type="button" class="icon-btn icon-btn--sm" aria-label="Edit" title="Edit" onClick=${() => unqueue(S.current, q, true)}><${Icon} name="edit" sm/></button>
         <button type="button" class="icon-btn icon-btn--sm" aria-label="Remove" title="Remove" onClick=${() => unqueue(S.current, q, false)}><${Icon} name="close" sm/></button>
