@@ -2193,8 +2193,8 @@ REPORT_LINES = re.compile(r"mantissa (?:serve|generate): (?:layer split|prompt c
 
 
 def speed_lines(text) -> list:
-    """The log lines REPORT_LINES picks."""
-    return [x.strip() for x in text if REPORT_LINES.search(x.strip())]
+    """The log lines REPORT_LINES picks, a line that comes again once, with how many times it came."""
+    return P.telling(text, REPORT_LINES)
 
 
 def gpu_readings_report() -> str:

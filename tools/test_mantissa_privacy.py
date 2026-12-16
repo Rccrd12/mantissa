@@ -4,11 +4,15 @@ excerpt where a line that comes again is shown once.
     python -m unittest tools.test_mantissa_privacy -v
 """
 from pathlib import Path
+import json
 import re
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
-sys.path[:0] = [str(Path(__file__).resolve().parent)]
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
+import mantissa  # noqa: E402
 import mantissa_privacy as P  # noqa: E402
 
 WIN_ENV = {"LOCALAPPDATA": r"C:\Users\Ada Lovelace\AppData\Local", "APPDATA": r"C:\Users\Ada Lovelace\AppData\Roaming",
@@ -83,6 +87,37 @@ class Telling(unittest.TestCase):
         log = ["a failed", "b failed", "a failed", "c failed"]
         self.assertEqual(P.telling(log, self.PICK), ["b failed", "a failed  (2 times)", "c failed"])
         self.assertEqual(P.telling(log, self.PICK, 2), ["a failed  (2 times)", "c failed"])
+
+
+class Report(unittest.TestCase):
+    def test_report_writes_a_file_with_no_home_folder_nor_secret(self):
+        """mantissa.py --report end to end, with no GPU: the file is written, without the home folder, the --api-key's
+        value or a secret setting, and a repeated log line once."""
+        home = str(Path.home())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "mantissa-test.log"
+            log.write_text("\n".join(["mantissa verify: captured the 2-token window (upload no error, sync no error)",
+                                      f"mantissa serve: opening {home}/models/q/a.gguf failed"] * 3) + "\n")
+            cfg = root / "mantissa-test.json"
+            cfg.write_text(json.dumps({"args": ["--pack", f"{home}/models/q/pack", "--max-context", "32768",
+                                                "--api-key", "k3y-v4lue"],
+                                       "env": {"MANTISSA_KV_GB": "20", "HF_TOKEN": "t0k3n-v4lue"},
+                                       "log": str(log), "gpu": [0]}))
+            with mock.patch.object(mantissa, "ROOT", root), mock.patch.object(mantissa, "STAMP", root / "none.json"), \
+                    mock.patch.object(mantissa.S, "out", return_value=f"{home}/x"), \
+                    mock.patch.object(mantissa, "gpu_readings_report", return_value="none"), \
+                    mock.patch.object(mantissa.S, "cpu_info", return_value=("CPU", True, False)), \
+                    mock.patch.object(mantissa, "mem_gb", return_value=(32.0, 16.0)), \
+                    mock.patch.object(mantissa.S, "page_file_gb", return_value=None), \
+                    mock.patch.object(mantissa, "say"), mock.patch.object(mantissa, "ok"):
+                self.assertEqual(mantissa.report("9.9.9", cfg), 0)
+            text = (root / "mantissa-report.txt").read_text(encoding="utf-8")
+        self.assertIn("version 9.9.9", text)
+        self.assertIn("models/q/a.gguf failed  (3 times)", text)
+        self.assertNotIn("captured the", text.split("the last 25 lines")[0])
+        for leak in (home + "/", "k3y-v4lue", "t0k3n-v4lue"):
+            self.assertNotIn(leak, text)
 
 
 if __name__ == "__main__":
