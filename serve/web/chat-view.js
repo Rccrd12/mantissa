@@ -5,7 +5,7 @@ import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./p
 import {SPRITE, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
 import {mcpOn} from "./server.js";
-import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
+import {addFiles, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters,
         regenerate, removeAttachment, resumePending, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {errorHtml, inTrace, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
@@ -62,6 +62,7 @@ function ModelMenu({open, close, anchor}) {
       <div class="stat-tile"><small>Images</small><b>${h.images ? "On" : "Off"}</b></div>
     </div>
     ${row("layers", "Context size", h.max_context ? ctxfmt(h.max_context) : "–", go("model"))}
+    ${canCompact() ? row("compact", "Compact the chat", "", () => { close(); compactChat(); }) : null}
     ${row("sliders", "Sampling", preset ? PRESET_NAMES[preset] : "Custom", go("chat"))}
     ${row("swap", "Switch model", MS.data && MS.data.models.length ? `${MS.data.models.length} set up` : "", () => { close(); showView("models"); })}
   <//>`;
@@ -363,9 +364,25 @@ function Thread() {
     const f = painters.get(m);
     if (f) f();
   };
+  const cp = S.current.compact, run = S.compacting && S.compacting.chat === S.current ? S.compacting : null;
   return html`<div class="thread" onClick=${click}>
-    ${ms.map((m, i) => m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i}/>`
-                                          : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${!!S.busy}/>`)}
+    ${ms.map((m, i) => [m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i}/>`
+                                           : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${!!S.busy}/>`,
+                        cp && cp.upto === i + 1 ? html`<${CompactMark} key=${`compact-${m.id}`} cp=${cp}/>` : null])}
+    ${run ? html`<div class="compact-run" role="status"><span class="spin" aria-hidden="true"></span>${run.auto != null
+      ? `Context at ${run.auto}%: compacting the chat before answering…` : "Compacting the chat…"}</div>` : null}
+  </div>`;
+}
+// the line after the messages a summary stands for (Lumo's compactMark): what was said stays on screen, the model goes
+// on from the summary, which opens under the line on a click
+function CompactMark({cp}) {
+  const [open, setOpen] = useState(false);
+  return html`<div class="compact-mark">
+    <div class="compact-mark__line"><span class="compact-mark__rule"></span>
+      <button type="button" class="compact-mark__label" aria-expanded=${String(open)} title="Show the summary the model continues from"
+        onClick=${() => setOpen(!open)}><${Icon} name="compact" sm/><span>Chat compacted</span><${Icon} name="chevron" sm cls=${open ? "is-open" : ""}/></button>
+      <span class="compact-mark__rule"></span></div>
+    ${open ? html`<div class="compact-mark__summary">${cp.summary}</div>` : null}
   </div>`;
 }
 
@@ -498,8 +515,8 @@ function Composer({strip}) {
   const [tall, setTall] = useState(false), [plus, setPlus] = useState(false), [think, setThink] = useState(false);
   const compactW = useRef(0);
   const text = S.draft;
-  const mine = S.busy && S.busy.chat === S.current;
-  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload;
+  const mine = (S.busy && S.busy.chat === S.current) || (S.compacting && S.compacting.chat === S.current);
+  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload && !S.compacting;
   useLayoutEffect(() => {
     const t = ta.current;
     if (!t) return;

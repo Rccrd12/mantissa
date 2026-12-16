@@ -9,6 +9,12 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.5 (unreleased)
 
+**Long chats compact, as in Lumo.** Compact the chat (a chat's ⋯ menu, or the model menu) has the model sum up the
+conversation; from the next question on it reads that summary in place of the messages it stands for, which stay on
+screen above a "Chat compacted" line that opens the summary. With the context over 80% full after an answer, the chat
+compacts by itself before the next question (Settings › Chat defaults › Compact by itself, on). The system message
+stays first and unchanged, so its cached prefix holds.
+
 **Tune for this PC compares DFlash 2 with the MTP drafter.** On the Models page the tuning now measures the other
 drafter too, each in an engine start of its own, the current one before and after it, and switches Drafting only when
 the other is more than 5% faster than both runs: on RTX 30 cards (sm_86) DFlash 2's block can cost more than it saves.

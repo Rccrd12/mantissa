@@ -291,6 +291,21 @@
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .thread .spin { animation-duration: 2.4s; } }
 
+/* a compacted chat (chats.js compactChat): a line after the messages its summary stands for, the summary under it on a
+   click; while it runs, a row with the spinner at the end of the chat */
+.compact-mark { display: flex; flex-direction: column; gap: 8px; }
+.compact-mark__line { display: flex; align-items: center; gap: 10px; }
+.compact-mark__rule { flex: 1; height: 1px; background: var(--st-line); }
+.compact-mark__label { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border: 0; border-radius: var(--st-r-pill);
+                       background: transparent; color: var(--st-ink-muted); font: inherit; font-size: var(--st-fs-sm); cursor: pointer; }
+.compact-mark__label:hover { background: var(--st-fill); color: var(--st-ink-soft); }
+.compact-mark__label:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--st-focus); }
+.compact-mark__label .st-icon:last-child { transform: rotate(-90deg); transition: transform var(--st-dur); }
+.compact-mark__label .st-icon.is-open { transform: none; }
+.compact-mark__summary { padding: 10px 14px; border-radius: var(--mt-r-card, 12px); background: var(--st-inset); box-shadow: inset 0 0 0 1px var(--st-line);
+                         color: var(--st-ink-soft); font-size: var(--st-fs-md); line-height: var(--st-lh-body); white-space: pre-wrap; overflow-wrap: anywhere; }
+.compact-run { display: flex; align-items: center; gap: 8px; font-size: var(--st-fs-md); color: var(--st-ink-muted); }
+
 /* the reasoning (trace.js): closed, a capsule - its title, a bar standing for the whole reasoning with a coral tick at
    each tool call, the true numbers; live or opened, a card with its steps on a rail, the tool calls square nodes on it */
 .think { align-self: stretch; min-width: 0; }

@@ -247,7 +247,9 @@ export function systemText(chat) {
 // `light`: pictures as placeholders (the context meter's count needs only where they are)
 export function apiMessages(chat, msgs = chat.messages, light = false) {
   const out = [{role: "system", content: systemText(chat)}];
-  for (const m of msgs) {
+  const from = summedUp(chat, msgs);
+  if (from) out.push(...summaryTurns(chat.compact.summary));
+  for (const m of msgs.slice(from)) {
     if (m.role === "user") {
       const imgs = (m.images || []).filter((i) => i.url);
       const text = userText(m);
@@ -288,6 +290,136 @@ function assistantMessages(m) {
   if (rest) out.push({role: "assistant", content: rest, ...think(reasoning.slice(rpos))});
   return out;
 }
+
+// ------------------------------------------------------------------ compaction (Lumo's /compact: chat.rs compact)
+// The chat's model sums up the conversation, and from the next question on it is sent the summary in place of the
+// messages it sums up (chat.compact = {upto, summary}: the first `upto` messages).  What was said stays on screen.  The
+// system message stays first and the same, so its cached prefix holds.  Auto: before a question, once the last answer
+// left the context AUTO_COMPACT_PCT full (Chat defaults › Compact by itself, on by default as in Lumo).
+export const AUTO_COMPACT_PCT = 80;
+const COMPACT_SYSTEM = "You sum up a conversation between a user and an AI assistant so that the assistant can " +
+  "continue it from the summary alone. Keep what matters to go on: the user's goal and requests, decisions made, facts, " +
+  "names, numbers, file names and paths, code that is still being worked on, and what was left to do. Leave out " +
+  "greetings and anything already settled that won't come up again. Write in the conversation's language, as short " +
+  "plain paragraphs or a list, with no preface.";
+const SUMMARY_LEAD = "Summary of our conversation so far, written when it was compacted:\n\n";
+const SUMMARY_ACK = "Understood. I'll continue from this summary.";
+const COMPACT_MAX = 200000;                    // the longest transcript summed up, in characters (its end is kept)
+const summaryTurns = (summary) => [{role: "user", content: SUMMARY_LEAD + summary}, {role: "assistant", content: SUMMARY_ACK}];
+// how many of `msgs` (the chat's messages, or the first of them) the chat's summary stands for: 0 without one, or when
+// `msgs` stops before its end (an edit before it)
+function summedUp(chat, msgs) {
+  const cp = chat.compact;
+  if (!cp || !cp.summary || !(cp.upto > 0) || cp.upto > msgs.length) return 0;
+  return msgs[cp.upto - 1] === chat.messages[cp.upto - 1] ? cp.upto : 0;
+}
+// an edit or a regenerate that took back messages the summary stands for: the summary goes with them
+function dropStaleCompact(c) {
+  if (c.compact && c.compact.upto > c.messages.length) delete c.compact;
+}
+// the messages a compaction would sum up now: up to the last answer that ended (never one being written), when that
+// is past the last summary - else 0
+function compactUpto(c) {
+  const ms = c.messages;
+  let upto = ms.length;
+  while (upto && (ms[upto - 1].role !== "assistant" || ms[upto - 1].pending)) upto--;
+  return upto > ((c.compact && c.compact.upto) || 0) ? upto : 0;
+}
+// the conversation as text to sum up: the summary so far, then the messages after it
+function transcript(c, upto) {
+  const from = summedUp(c, c.messages.slice(0, upto)), out = [];
+  if (from) out.push(`User: ${SUMMARY_LEAD}${c.compact.summary}`, `Assistant: ${SUMMARY_ACK}`);
+  for (const m of c.messages.slice(from, upto)) {
+    if (m.role === "user") {
+      const n = (m.images || []).length;
+      out.push(`User: ${userText(m)}${n ? `\n[${n} picture${n > 1 ? "s" : ""} attached]` : ""}`);
+    } else if (!m.error && m.text) out.push(`Assistant: ${m.text}`);
+  }
+  return out.join("\n\n");
+}
+const historyChars = (c, compact = c.compact) => JSON.stringify(apiMessages({...c, compact}, c.messages, true)).length;
+// how full the context was after the chat's last answer (%), when that answer came after the last summary - else null
+function lastAnswerPct(c) {
+  const max = S.health.max_context, ms = c.messages, i = ms.length - 1, m = ms[i];
+  if (!max || !m || m.role !== "assistant" || !m.usage || m.usage.prompt == null) return null;
+  if (c.compact && c.compact.upto > i) return null;          // (its numbers are from before the summary)
+  return Math.round((100 * (m.usage.prompt + (m.usage.completion || 0))) / max);
+}
+// the summary, streamed (thinking off: a summary needs none, and a small context has no room for it)
+async function summarize(text, signal) {
+  const max = S.health.max_context || 32768;
+  const room = Math.max(512, Math.min(4096, Math.floor(max / 4)));
+  const fit = Math.max(4000, Math.min(COMPACT_MAX, Math.floor((max - room - 600) * 2.5)));   // (about 2.5 characters a token)
+  if (text.length > fit) text = text.slice(text.length - fit);
+  const body = {model: S.health.model, stream: true, reasoning_effort: "none", max_tokens: room,
+                messages: [{role: "system", content: COMPACT_SYSTEM},
+                           {role: "user", content: `Here is the conversation:\n\n${text}\n\nWrite the summary now.`}]};
+  const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body), signal});
+  if (!r.ok) {
+    let msg = `HTTP ${r.status}`;
+    try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
+    throw new Error(msg);
+  }
+  const reader = r.body.getReader(), dec = new TextDecoder();
+  let buf = "", out = "";
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, {stream: true});
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") continue;
+      let j;
+      try { j = JSON.parse(data); } catch (e) { continue; }
+      if (j.error) throw new Error(j.error.message || "the engine reported an error");
+      const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
+      if (d.content) out += d.content;
+    }
+  }
+  // (a template that writes its thinking as text even when told not to think: only what comes after it)
+  const end = out.lastIndexOf("</think>");
+  return (end >= 0 ? out.slice(end + 8) : out).trim();
+}
+// Compact chat `c` (the open one by default).  `auto`: by itself before a question, with the context this full (%).
+// -> whether it was compacted
+export async function compactChat(c = S.current, auto = null) {
+  if (S.compacting || (S.busy && S.busy.chat === c)) return false;
+  const upto = compactUpto(c);
+  if (!upto) {
+    if (auto == null) toast("info", "Nothing new to compact");
+    return false;
+  }
+  const controller = new AbortController(), last = c.messages[upto - 1];
+  S.compacting = {chat: c, auto, controller};
+  emit();
+  if (c === S.current) scrollDown(true);
+  let done = false;
+  try {
+    const summary = await summarize(transcript(c, upto), controller.signal);
+    if (!summary) throw new Error("The model gave no summary. Try again.");
+    if (c.messages[upto - 1] !== last) throw new Error("The chat changed while it was being summed up. Compact it again.");
+    const next = {upto, summary, time: Date.now()};
+    // measured on what goes to the model: a summary longer than the messages it replaces is not kept
+    if (historyChars(c, next) >= historyChars(c)) throw new Error("Its summary would be longer than the messages it replaces.");
+    c.compact = next;
+    saveChat(c);
+    done = true;
+    toast("success", auto == null ? "Chat compacted" : "Chat compacted by itself", "The model continues from its summary.");
+  } catch (e) {
+    if (e.name !== "AbortError") {
+      toast("error", "The chat was not compacted", e instanceof TypeError ? "Can't reach Mantissa. Is it running?" : e.message || String(e), 6000);
+    }
+  }
+  S.compacting = null;
+  emit();
+  if (c === S.current) updateCtxMeter();
+  return done;
+}
+export const canCompact = (c = S.current) => !!c && !S.busy && !S.compacting && compactUpto(c) > 0;
 
 // ------------------------------------------------------------------ the context meter
 // How much of the model's context this chat takes: while an answer is written, the request's own prompt tokens plus the
@@ -631,11 +763,18 @@ if (typeof globalThis.addEventListener === "function")              // the netwo
   globalThis.addEventListener("online", () => resumePending(true));
 
 export async function send() {
-  const text = S.draft.trim();
   if (S.reload) { toast("info", "The model is reloading", "Send it once it's back."); return; }
-  if ((!text && !S.attachments.length) || S.busy) return;
+  if ((!S.draft.trim() && !S.attachments.length) || S.busy || S.compacting) return;
   const c = S.current;
+  // nearly full: the chat is compacted first, the question waiting in the box (Lumo's auto compaction)
+  const pct = P.auto_compact !== false && S.editIndex == null ? lastAnswerPct(c) : null;
+  if (pct != null && pct >= AUTO_COMPACT_PCT) {
+    await compactChat(c, pct);
+    if (S.current !== c || S.busy || S.compacting || (!S.draft.trim() && !S.attachments.length)) return;
+  }
+  const text = S.draft.trim();
   if (S.editIndex != null) c.messages.splice(S.editIndex);       // the edited message and every answer after it
+  dropStaleCompact(c);
   c.messages.push({id: uid(), role: "user", text, images: S.attachments.filter((a) => a.kind !== "file"),
                    files: S.attachments.filter((a) => a.kind === "file"), time: Date.now()});
   S.editIndex = null;
@@ -649,13 +788,14 @@ export async function send() {
 }
 export function regenerate() {
   const ms = S.current.messages;
-  if (S.busy || S.reload) return;
+  if (S.busy || S.reload || S.compacting) return;
   while (ms.length && ms[ms.length - 1].role === "assistant") ms.pop();
+  dropStaleCompact(S.current);
   if (!ms.length) return;
   answer();
 }
 export function editMessage(i) {
-  if (S.busy) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  if (S.busy || S.compacting) { toast("warn", "Still writing", "Stop the answer first."); return; }
   const m = S.current.messages[i];
   S.editIndex = i;
   S.draft = m.text || "";
@@ -673,6 +813,7 @@ export function cancelEdit(clear = true) {
   updateCtxMeter();
 }
 export function stopAnswer() {
+  if (S.compacting) S.compacting.controller.abort();
   const b = S.busy;
   if (!b) return;
   // the server runs a dropped answer on, so Stop says so explicitly (then the stream ends with it)
