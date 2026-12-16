@@ -3,7 +3,7 @@
 // attachments, the context meter and the Markdown export.
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
-import {cjkCounts, mcpOn} from "./server.js";
+import {cjkCounts, mcpOn, webOn} from "./server.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -240,10 +240,20 @@ export function userText(m) {
 // It ends every chat's system message, after the user's own instructions; the API's own clients never get it.
 export const MATH_NOTE = "Write math as $…$ or $$…$$ with standard LaTeX commands only: never macros defined in the " +
   "user's own files, even when quoting them.";
+// With the web search on (Settings › Tools), how to use it, as Lumo tells its local models (web_search.rs NOTE; the same
+// words as serve/websearch.py NOTE): after the math note, so the chat's own instructions still come first.
+export const WEB_NOTE = "Web search: web_search searches the web and gives you the best passages of the top pages with " +
+  "their links; web_fetch reads a page. Search whenever the answer depends on current or specific facts, instead of " +
+  "guessing, and search again with other words when the first results don't answer. Base the answer on what you found " +
+  "and cite the pages you used as Markdown links. If the user shows a link or a web address and the answer depends on " +
+  "it, open it with web_fetch before concluding.";
 export function systemText(chat) {
   const own = (chat.system || "").trim();
-  return own ? `${own}\n\n${MATH_NOTE}` : MATH_NOTE;
+  const notes = webOn() ? `${MATH_NOTE}\n\n${WEB_NOTE}` : MATH_NOTE;
+  return own ? `${own}\n\n${notes}` : notes;
 }
+// what asks the server for the web search: the page's language, which the pages are asked in
+const webField = () => ({lang: navigator.language || "en"});
 // `light`: pictures as placeholders (the context meter's count needs only where they are)
 export function apiMessages(chat, msgs = chat.messages, light = false) {
   const out = [{role: "system", content: systemText(chat)}];
@@ -453,6 +463,7 @@ export function updateCtxMeter() {
     const c = S.current;
     const body = {messages: apiMessages(c, msgs, true), reasoning_effort: thinkingOf(c)};
     if (mcpOn()) body.strata_mcp = true;
+    if (webOn()) body.strata_web = webField();
     const key = JSON.stringify(body);
     if (key === ctxKey && S.ctx.tokens != null) return;
     const seq = ++ctxSeq;
@@ -585,6 +596,7 @@ export async function answer(resumeJob = null) {
     if (P.seed) body.seed = +P.seed;
     if (P.max) body.max_tokens = +P.max;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
+    if (webOn()) body.strata_web = webField();     // and search the web (serve/websearch.py)
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;

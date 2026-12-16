@@ -15,6 +15,13 @@ screen above a "Chat compacted" line that opens the summary. With the context ov
 compacts by itself before the next question (Settings › Chat defaults › Compact by itself, on). The system message
 stays first and unchanged, so its cached prefix holds.
 
+**The local model can search the web, as in Lumo.** Settings › Tools › Let the model search the web (off by default, also
+in the + menu) gives the chat's model `web_search` and `web_fetch` (serve/websearch.py, standard library only). A search
+goes to Bing with Bing News next to it, Wikipedia when neither answers; a Bing answer that ignored the question is asked
+again once. The top pages are read from the PC running Mantissa (public addresses only, never this machine or the home
+network, redirects included), cut into passages, ranked against the question (BM25), and the model gets only the best
+ones with their links, so a small context goes a long way. Only the web app asks for these tools.
+
 **Tune for this PC compares DFlash 2 with the MTP drafter.** On the Models page the tuning now measures the other
 drafter too, each in an engine start of its own, the current one before and after it, and switches Drafting only when
 the other is more than 5% faster than both runs: on RTX 30 cards (sm_86) DFlash 2's block can cost more than it saves.

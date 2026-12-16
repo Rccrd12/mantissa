@@ -15,7 +15,7 @@ import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog,
 import {usd} from "./sidebar.js";
 import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
         reloadWhenBack, speculationText,
-        budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared} from "./server.js";
+        budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared, webOn} from "./server.js";
 import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
@@ -29,7 +29,7 @@ const GROUPS = [
                              {id: "instr", label: "Global instructions", icon: "edit"}]},
   {label: "Integrations", items: [{id: "connect", label: "Connect your tools", icon: "link"},
                                   {id: "phone", label: "Use on your phone", icon: "phone"},
-                                  {id: "tools", label: "MCP tools", icon: "tool"}]},
+                                  {id: "tools", label: "Tools", icon: "tool"}]},
   {label: "Usage", items: [{id: "savings", label: "Usage and savings", icon: "dollar"}]},
   {label: "Privacy", items: [{id: "data", label: "Data and privacy", icon: "disk"}]},
   {label: "About", items: [{id: "about", label: "About and updates", icon: "info"}]},
@@ -46,7 +46,7 @@ const FIND = {
   instr: "system prompt instructions new chats",
   connect: "api openai anthropic base url address key claude code curl sdk examples",
   phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve",
-  tools: "mcp servers tools",
+  tools: "mcp servers tools web search internet browse fetch pages",
   savings: "usage savings prices dollars cost api start over",
   data: "data privacy clear delete chats browser",
   about: "about version updates troubleshooting report log gpu cpu ram hardware setup again check folder",
@@ -74,6 +74,7 @@ function navState(id) {
   if (id === "instr") return P.sys_default && (P.system || "").trim() ? "Set" : "None";
   if (id === "tools") {
     const n = (S.mcp.servers || []).length;
+    if (webOn()) return "Web";
     return P.mcp === false ? "Off" : n ? `${n} server${n === 1 ? "" : "s"}` : "";
   }
   if (id === "savings") {
@@ -397,7 +398,10 @@ const MCP_STATE = {ready: ["ok", "Connected"], starting: ["info", "Starting"], f
 function Tools() {
   const servers = S.mcp.servers || [];
   const ready = servers.filter((s) => s.status === "ready" || s.status === "stopped");
-  return html`<${Group}>
+  return html`${S.health.web_search ? html`<${Group} cap="Web search">
+    <${Row} icon="globe" label="Let the model search the web" sub=${`Searches Bing and Wikipedia, and reads the pages from ${here("this machine", "your PC")}.`}>
+      <${Switch} label="Let the model search the web" on=${!!P.web_search} onChange=${(v) => savePrefs({web_search: v})}/><//><//>` : null}
+    <${Group} cap=${S.health.web_search ? "MCP" : undefined}>
     <${Row} icon="tool" label="Let the model use MCP tools" sub=${`They run on ${here("this machine", "your PC")} with your rights, when the model calls them.`}>
       <${Switch} label="Let the model use MCP tools" on=${P.mcp !== false} onChange=${(v) => savePrefs({mcp: v})}/><//><//>
     ${servers.length ? html`<${Group} cap=${`Servers in the run config · ${fmt(S.mcp.tools)} tools · ${ready.length} of ${servers.length} connected`}>

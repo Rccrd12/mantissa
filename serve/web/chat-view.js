@@ -4,7 +4,7 @@
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
-import {mcpOn} from "./server.js";
+import {mcpOn, webOn} from "./server.js";
 import {addFiles, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters,
         regenerate, removeAttachment, resumePending, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
@@ -447,6 +447,11 @@ function PlusMenu({open, close, anchor, pickFiles}) {
   const servers = (S.mcp.servers || []).length;
   return html`<${Menu} open=${open} onClose=${close} anchor=${anchor} label="Add" align="left" width=${270} cls="plus-menu" prefer="up">
     <${MenuItem} icon="attach" label="Select file" onClick=${() => { close(); pickFiles(); }}/>
+    ${S.health.web_search ? html`<${MenuSep}/>
+      <button type="button" role="menuitemcheckbox" aria-checked=${String(!!P.web_search)} class="menu__item"
+        onClick=${() => { savePrefs({web_search: !P.web_search}); updateCtxMeter(); }}>
+        <${Icon} name="globe" sm/><span class="menu__label">Web search<span class="menu__hint">Bing and Wikipedia, read from ${here("this machine", "your PC")}</span></span>
+        <span class="switch switch--sm" aria-hidden="true" data-on=${String(!!P.web_search)}><span class="switch__knob"></span></span></button>` : null}
     ${servers ? html`<${MenuSep}/>
       <button type="button" role="menuitemcheckbox" aria-checked=${String(P.mcp !== false)} class="menu__item"
         onClick=${() => savePrefs({mcp: P.mcp === false})}>
@@ -568,6 +573,7 @@ function note() {
   if (S.hint) return S.hint;
   if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
   const mcp = S.health.mcp_tools && mcpOn();
+  if (webOn()) return remote ? "Runs on your PC. The model can search the web." : "Runs on this machine. The model can search the web.";
   if (remote) return mcp ? "Runs on your PC. MCP tools can reach the web." : "Runs on your PC.";
   return mcp ? "Runs on this machine. Only MCP tools can reach the web." : "Runs on this machine. Nothing leaves it.";
 }

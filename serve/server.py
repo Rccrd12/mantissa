@@ -72,6 +72,7 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
                             Gemma4Rewriter)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
+from serve import websearch  # noqa: E402  (the web app's web search: web_search and web_fetch, off until turned on)
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
 from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env  # noqa: E402
@@ -4689,9 +4690,11 @@ class Service:
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req, inkling=getattr(self.template, "inkling", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
+        own = {t.get("name") for t in tools or []}
         if req.get("strata_mcp") is True and self.mcp is not None:
-            own = {t.get("name") for t in tools or []}
             tools = (tools or []) + self.mcp.template_tools(exclude=own) or None
+        if web_asked(req):
+            tools = (tools or []) + web_tools(exclude=own | {t.get("name") for t in tools or []}) or None
         if self.default_effort and "reasoning_effort" not in kw and "enable_thinking" not in kw:
             kw = {**kw, **effort_kwargs(self.default_effort)}
         return messages, tools, kw
@@ -5880,6 +5883,37 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
+def web_asked(req: dict) -> bool:
+    """The web app's web search (`strata_web`: true, or {"lang": the page's language})."""
+    w = req.get("strata_web")
+    return w is True or isinstance(w, dict)
+
+
+def web_tools(exclude=()) -> list[dict]:
+    """web_search and web_fetch in the chat template's form; a request's own tool of the same name wins."""
+    return [t for t in websearch.TOOLS if t["name"] not in exclude]
+
+
+class ToolHub:
+    """What run_with_mcp runs a call with: the MCP servers' tools (serve/mcp.py's McpHub, or None) and the web search's
+    (serve/websearch.py) when the request asked for it."""
+
+    def __init__(self, mcp, web: bool, lang: str = "en"):
+        self.mcp, self.web, self.lang = mcp, web, lang
+        self.settings = mcp.settings if mcp is not None else {"max_rounds": 8}
+
+    def routes(self):
+        return self.mcp.routes() if self.mcp is not None else {}
+
+    def call(self, name, arguments, cancel=None) -> dict:
+        if self.web and name in websearch.NAMES:
+            return websearch.call(name, arguments, self.lang, cancel)
+        if self.mcp is None:
+            return {"server": None, "tool": name, "ok": False, "text": f"error: there is no tool named {name!r}",
+                    "chars": 0, "truncated": False, "ms": 0}
+        return self.mcp.call(name, arguments, cancel)
+
+
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
                  mcp_names):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
@@ -7345,6 +7379,7 @@ def make_handler(svc: Service):
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities)
                                  "videos": isinstance(svc.vision, Vision),
                                  "version": MANTISSA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
+                                 "web_search": True,       # (the web app's web search: strata_web)
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
@@ -7921,14 +7956,20 @@ def make_handler(svc: Service):
             messages, tools, kw = openai_to_messages(req, inkling=getattr(svc.template, "inkling", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+            use_web = web_asked(req)                                             # its web search (serve/websearch.py)
             own = {t.get("name") for t in tools or []}
+            extra = []
             if use_mcp:
                 if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
                     return
                 svc.mcp.wait(10)                                  # servers still starting (only right after start)
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
-                use_mcp = bool(extra)
-                tools = (tools or []) + extra or None
+            if use_web:
+                if not self._own_page("the web search can be used"):
+                    return
+                extra += web_tools(exclude=own | {t["name"] for t in extra})
+            use_mcp = bool(extra)
+            tools = (tools or []) + extra or None
             turn_mark("prepare_start")
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
                                                  cjk=svc._cjk_on(req))
@@ -7941,7 +7982,9 @@ def make_handler(svc: Service):
             cancel = threading.Event()
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
                 watch_client(self, cancel)
-            run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+            hub = ToolHub(svc.mcp if req.get("strata_mcp") is True else None, use_web,
+                          websearch.lang_of(req.get("strata_web")))
+            run = run_with_mcp(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
             if not req.get("stream"):
