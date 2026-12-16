@@ -1113,6 +1113,38 @@ class Quants(Served):
         with self.assertRaisesRegex(ValueError, "DFlash 2"):
             M.apply(cfg, {"draft": "auto"})
 
+    def test_quant_label_reads_manifest_written_after_start(self):
+        """A Qwen model added by the setup subprocess writes its manifest into tools/qwen after the server started:
+        listing() and quant_label() register it immediately instead of showing the raw qwen4-35b-hf-... key."""
+        key = "qwen4-35b-hf-testorg-qwen3.8-flash-next-gsq-rco-iq2_xs"
+        qdir = self.d / "tools" / "qwen"
+        qdir.mkdir(parents=True, exist_ok=True)
+        man = qdir / f"download_qwen4_35b_{key[len('qwen4-35b-'):]}.json"
+        man.write_text(json.dumps({
+            "key": key, "external": True, "publisher": "TestOrg",
+            "variant": "Qwen3.8-Flash-Next-GSQ-RCO", "name": "TestOrg-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS",
+            "model": "Qwen3.8-Flash-Next", "quant": "IQ2_XS",
+            "files": {"a.gguf": [1000, "00"]}, "ngram": "a.gguf",
+        }), encoding="utf-8")
+        p = qwen_cfg(self.d, name="mantissa-qwen3.8-flash-next.json", model_name="qwen3.8-flash-next")
+        cfg = json.loads(p.read_text())
+        cfg["installer"].update(qwen_quant=key, shown="Qwen3.8-Flash-Next")
+        p.write_text(json.dumps(cfg, indent=1))
+        try:
+            with mock.patch.object(M, "machine_gpus", return_value=[]):
+                found = next(m for m in M.listing(self.d, None)["models"] if m["file"] == p.name)
+            self.assertEqual(found["quant"], "TestOrg GSQ-RCO IQ2_XS")
+            self.assertEqual(found["shown"], "Qwen3.8-Flash-Next")
+            self.assertEqual(mantissa_quants.shown("qwen", key), "Qwen3.8-Flash-Next · TestOrg GSQ-RCO IQ2_XS")
+            self.assertEqual(mantissa_quants.config_label(cfg), "Qwen3.8-Flash-Next · TestOrg GSQ-RCO IQ2_XS")
+        finally:
+            mantissa_quants.QWEN4_QUANTS.pop(key, None)
+            mantissa_quants.QWEN4_EXTERNAL.discard(key)
+            mantissa_quants.QWEN4_MAKERS.pop(key, None)
+            mantissa_quants.QWEN4_FOLDERS.pop(key, None)
+            mantissa_quants.QWEN4_MODELS.pop(key, None)
+            mantissa_quants.OTHERS.pop(("qwen", key), None)
+
 
 if __name__ == "__main__":
     unittest.main()

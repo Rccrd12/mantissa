@@ -150,7 +150,20 @@ def report_facts(lines, most=40) -> list:
     latest = {}
     for i, ln in enumerate(lines):
         if REPORT_FACTS.search(ln):
-            latest[re.sub(r"\d+(?:\.\d+)?", "#", ln.strip())] = (i, ln.strip())
+            text = ln.strip()
+            if text.endswith("; policy is"):
+                # (the engine prints the GPU-rounding note between "; policy is" and its indented policy line)
+                for nxt in lines[i + 1:i + 6]:
+                    s = nxt.strip()
+                    if not s:
+                        break
+                    if nxt[0].isspace():
+                        if not s.startswith("so a reply"):
+                            text = f"{text} {s}"
+                            break
+                    elif "the GPU computes" not in s and "mem" not in s.lower():
+                        break
+            latest[re.sub(r"\d+(?:\.\d+)?", "#", text)] = (i, text)
     return [ln for _, ln in sorted(latest.values())][-most:]
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"

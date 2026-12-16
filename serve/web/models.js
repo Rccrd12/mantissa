@@ -929,7 +929,7 @@ const pulling = (p) => !!p && (p.state === "starting" || p.state === "downloadin
 let pullTimer = null;
 
 export async function loadCatalog() {
-  try { MS.cat = await api("api/catalog"); MS.catErr = null; } catch (e) { MS.catErr = e.message; }
+  try { MS.cat = await api("api/catalog"); MS.catErr = null; } catch (e) { if (!MS.restart) MS.catErr = e.message; }
   emit();
   watchPull();
 }
@@ -942,7 +942,12 @@ function watchPull() {
       const was = MS.cat.pull, out = await api("api/pull/status");
       MS.cat.pull = out.pull;
       if (was && out.pull && was.state !== out.pull.state && out.pull.state === "success") {
-        const added = MS.from && MS.from.v && MS.from.v.source === out.pull.model ? MS.from.v.name : out.pull.model;
+        const fromMatch = MS.from && MS.from.v && MS.from.v.source === out.pull.model;
+        const added = fromMatch ? MS.from.v.name : out.pull.model;
+        if (fromMatch) {
+          MS.from = {text: "", busy: false, err: null, repo: null, v: null};
+          MS.add = false;
+        }
         toast("success", "Download finished", `${added} is on ${here("this PC", "your PC")} and in the list.`, 8000);
         await loadModels();
         loadCatalog();
@@ -1012,7 +1017,7 @@ function Download() {
   return html`<section class="card mdl-grid" id="mdl-dl" aria-label="Download a model">
     <div class="mdl-head" aria-hidden="true"><span>${busy && !MS.add ? "Downloading" : "Download a model"}</span><span>Size</span><span class="mdl-head__wide">Progress</span></div>
     ${MS.catErr ? html`<div class="mdl-warn mdl-warn--err mdl-grid__pad" role="alert">${MS.catErr}</div>`
-      : !C ? html`<span class="mdl-grid__note" role="status">Reading the catalog…</span>`
+      : !C ? html`<span class="mdl-grid__note" role="status">${MS.restart ? "Mantissa is restarting…" : "Reading the catalog…"}</span>`
       : html`${C.models.filter((c) => c.group !== "other").map(row)}
         ${others.length ? html`<div class="mdl-sub-head"><b>Other quants</b><span>Files by other makers. The setup runs them the same way.</span></div>
           ${others.map(row)}` : null}`}
@@ -1075,7 +1080,7 @@ function FromVerdict({v}) {
         <span class="mdl-prog__txt num">${p.state === "error" ? `It stopped: ${p.error}` : pullText(p)}</span></span>` : null}
     <div class="mdl-from__acts">${mine && busy
       ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${cancelPull}>Cancel</button>`
-      : html`<button type="button" class="btn btn--primary btn--sm" disabled=${busy || v.need_token} onClick=${() => addFrom(v)}>
+      : html`<button type="button" class="btn btn--primary btn--sm" disabled=${busy || v.need_token || !!MS.restart} onClick=${() => addFrom(v)}>
           <${Icon} name="download" sm/>${v.path ? "Set up" : "Download and set up"}</button>
         ${busy ? html`<span class="mdl-q__note">waits for the download running</span>` : null}`}</div>
   </div>`;

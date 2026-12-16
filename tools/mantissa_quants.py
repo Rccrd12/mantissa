@@ -403,7 +403,7 @@ def full_name(family: str, key: str | None) -> str | None:
 def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
     """The files as users see them, the model's name first: "Qwen4-35B-A3B · unsloth UD-Q4_K_S", with gb "... (21
     GB)"; no key: the model."""
-    name = SHOWN.get(family, family)
+    name = qwen_model(key) if family == "qwen" and key else SHOWN.get(family, family)
     what = (tier(family, key) or OTHERS.get((family, key)) or source_label(key) or
             (f"unsloth {key}" if family == "gemma4" and key else key))
     return (name + SEP + what if what else name) + (f" ({gb:.0f} GB)" if gb else "")
@@ -484,6 +484,11 @@ def config_label(cfg: dict) -> str | None:
         inst = cfg.get("installer") or {}
         name = str(inst.get("shown") or cfg.get("model_name") or SHOWN["moe"])
         what = moe_label(key)
+        return name + (SEP + what if what else "")
+    if fam == "qwen":                                   # (another model on the Qwen4 engine: its own name)
+        inst = cfg.get("installer") or {}
+        name = str(inst.get("shown") or qwen_model(key))
+        what = tier(fam, key) or OTHERS.get((fam, key)) or source_label(key) or key
         return name + (SEP + what if what else "")
     if fam == "ik2" and "mini" in str(cfg.get("model_name") or "").lower():   # (Inkling 2 Mini, not Inkling 2)
         what = tier(fam, key) or OTHERS.get((fam, key)) or source_label(key) or key

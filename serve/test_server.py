@@ -3314,3 +3314,34 @@ class BlockCjk(unittest.TestCase):
             self.assertNotIn(S.CJK_NOTE, self.prompt, text)
         self.assertFalse(S.writes_cjk([{"role": "assistant", "content": "你好"}, {"role": "user", "content": "ciao"}]))
         self.assertTrue(S.writes_cjk([{"role": "user", "content": "ciao"}, {"role": "user", "content": "안녕"}]))
+
+
+class ReportFactsTests(unittest.TestCase):
+    def test_expert_cache_policy_line_is_joined(self):
+        """The engine prints its GPU-rounding note between '; policy is' and the indented policy line: report_facts
+        joins the policy onto the expert cache line instead of leaving it dangling."""
+        lines = [
+            "mantissa generate: expert cache 1518 slots, 1.67 GiB of VRAM; policy is",
+            "mantissa generate: the GPU computes the experts in the cache; it rounds differently from the CPU,",
+            "                 so a reply can differ slightly from a run without the cache (the same quality).",
+            "                 PROFILE, ranked by routing frequency, no eviction.",
+            "mantissa generate: 8 expert-pool workers + the host thread",
+        ]
+        self.assertEqual(
+            S.report_facts(lines),
+            [
+                "mantissa generate: expert cache 1518 slots, 1.67 GiB of VRAM; policy is PROFILE, ranked by routing frequency, no eviction.",
+                "mantissa generate: 8 expert-pool workers + the host thread",
+            ],
+        )
+
+    def test_expert_cache_policy_stops_at_unrelated_line(self):
+        lines = [
+            "mantissa generate: expert cache 1000 slots, 1.10 GiB of VRAM; policy is",
+            "mantissa generate: pre-filled 1000 of 1000 slots from the profile; slot 0 verified",
+            "                 unrelated indented text",
+        ]
+        self.assertEqual(
+            S.report_facts(lines),
+            ["mantissa generate: expert cache 1000 slots, 1.10 GiB of VRAM; policy is"],
+        )

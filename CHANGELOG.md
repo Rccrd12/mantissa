@@ -7,7 +7,15 @@ not downloaded again.
 This log starts again at the separation from Project Maya. The releases before it, and their notes, are in this
 repository's git history and on Project Maya's releases page.
 
-## Unreleased
+## 2.0.4 (2026-12-16)
+
+**Qwen4 K-quant models: Q6_K experts computed several tokens at once on AVX-2 CPUs.** The multi-token AVX-2 CPU expert path now handles `Q6_K` rows (used in `UD-Q4_K_XL` and other K-quant mixes) alongside the other i-quant and K-quant formats, reading each expert weight once per verify window instead of once per token.
+
+**Downloads from chat save straight to Downloads and say so.** Clicking the download button on a code block or generated file in Mantissa for Windows saves the file directly into your Downloads folder and shows a toast with **Show in folder**, instead of failing silently or opening a browser popup.
+
+**Copy report is self-sufficient and keeps private details out.** The report replaces your user folder and PC name with placeholders (`%LOCALAPPDATA%`, `%USERPROFILE%`, `~`), masks API keys and tokens, collapses repeated engine log lines, and includes drafting mode, expert tier counts, recent answer speeds, CPU expert read throughput (GB/s), decode timing breakdown, and the full expert cache policy line.
+
+**Qwen3.8-Flash-Next from Hugging Face runs as its own model on the Qwen4 engine.** Setting up `Qwen3.8-Flash-Next` from Hugging Face or a local GGUF gives it its own name, row, config (`mantissa-qwen3.8-flash-next.json`) and MTP drafter without overwriting `Qwen4-35B-A3B`. The Models page shows its readable quant label immediately after setup and closes/clears the Add a model panel once setup finishes.
 
 **Tune for this PC says what it found, and can be undone.** When the tuning ends, the Models page shows its result: the
 speed with what was kept against the defaults, what changed in the engine settings, each value tried and the final
@@ -15,6 +23,8 @@ check, or why it did not finish. Before, the page reloaded with nothing said, an
 share back to the default looked like nothing had changed. **Undo this tuning**, in the result, puts back what it
 changed. **See result** and **Reset to defaults** sit beside Tune now in the Engine settings; Reset puts what a tuning
 sets back to the defaults, forgets the tuning for this PC and restarts the model.
+
+**Code blocks keep line numbers aligned to the end.** Long code blocks in chat answers keep their line numbers lined up with every line through the end of the block.
 
 ## 2.0.3 (2026-12-15)
 
