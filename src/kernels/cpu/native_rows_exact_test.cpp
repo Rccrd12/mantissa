@@ -46,6 +46,8 @@ std::vector<uint8_t> rand_rows(int type, int n, int rows, std::mt19937& rng) {
                 word = (word & 0x0fff) | (((scale >> (4 * j)) & 15) << 12);
                 std::memcpy(&w[o + 48 + 2 * j], &word, sizeof word);
             }
+        } else if (t == GGML_TYPE_Q6_K) {
+            std::memcpy(&w[o + bb - sizeof d], &d, sizeof d);   // (Q6_K: its f16 scale is the block's last two bytes)
         } else {
             std::memcpy(&w[o], &d, sizeof d);
         }
@@ -267,7 +269,7 @@ void check_split(int type, std::mt19937& rng) {
 int main() {
     ggml_cpu_init();
     std::mt19937 rng(20261013);
-    const int types[] = {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS,
+    const int types[] = {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS,
                          GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ1_M};
     const bool avx512 = cpu::cpu_avx512bw_ok(), avx2 = cpu::cpu_avx2_ok();
     std::printf("native_rows_exact_test: AVX-512BW %s, AVX2 %s\n", avx512 ? "yes" : "no", avx2 ? "yes" : "no");

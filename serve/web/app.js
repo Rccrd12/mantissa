@@ -3,7 +3,7 @@
 // in chats.js.
 import {html, render, useEffect, useRef, useState} from "./preact.js";
 import {inlineSprite, isPhone} from "./lib.js";
-import {S, applyScheme, applyTheme, closeDialog, emit, useStore} from "./state.js";
+import {S, applyScheme, applyTheme, closeDialog, emit, toast, useStore} from "./state.js";
 import {announceUpdate, loadHealth, loadMcp, loadUpdate, poll, whenHealth} from "./server.js";
 import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, send, stopAnswer,
         updateCtxMeter} from "./chats.js";
@@ -127,3 +127,10 @@ loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); ret
 });
 poll();
 window.mantissa = {S, chatView};   // for a look from the browser's console
+// Mantissa for Windows' window (packaging/windows/app) calls this once a file the page saved is in Downloads: said here,
+// in place of WebView2's own bubble.  `show`: the window's own link for Show in folder, which it runs, not loads.
+window.mantissaApp = {
+  downloaded(name, show) {
+    toast("success", "Saved to Downloads", name, 6000, {label: "Show in folder", run: () => { location.href = show; }});
+  },
+};

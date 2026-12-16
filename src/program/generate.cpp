@@ -27,6 +27,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -2319,8 +2320,15 @@ int main(int argc, char** argv) {
     if (!native_pack) strata::kernels::cpu::cpu_require_expert_support();
     else if (!strata::kernels::cpu::cpu_avx512_ok())
         std::fprintf(stderr, "mantissa generate: this CPU has no AVX-512: the expert kernels run on %s "
-                             "(multi-token for the i-quant gate/up rows)\n",
+                             "(multi-token for the i-quant and K-quant rows)\n",
                      std::getenv("MANTISSA_NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu vec_dot (MANTISSA_NO_IQ256 set)");
+#if defined(STRATA_NATIVE_EXPERTS) && (defined(__x86_64__) || defined(_M_X64))
+    // the CPU's instruction sets the expert rows use, for a report (serve/server.py's REPORT_FACTS)
+    if (native_pack)
+        std::fprintf(stderr, "mantissa generate: CPU expert kernels: AVX-2 %s, AVX-512 %s, AVX-VNNI %s\n",
+                     strata::kernels::cpu::cpu_avx2_ok() ? "yes" : "no", strata::kernels::cpu::cpu_avx512_ok() ? "yes" : "no",
+                     strata::kernels::cpu::iq256_k_vnni() ? "yes" : "no");
+#endif
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
@@ -6319,18 +6327,39 @@ int main(int argc, char** argv) {
                              dswitch.rate(strata::spec::DraftSwitch::kDflash2), (long long) dswitch.switches(),
                              dswitch.best() == strata::spec::DraftSwitch::kDflash2 ? "DFlash 2" : "the MTP");
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
-            if (dec_timing && dec_windows > 0) {
+            // the first line every request (the counters run anyway; one line an answer): where a decode round's time
+            // goes - the verify (the GPU's wait for the CPU's experts, the pool's own time), the commit, the drafter -
+            // and the experts a layer-window computed on the CPU against those found in VRAM, for a report; the rest
+            // with MANTISSA_DECODE_TIMING
+            if (dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
                 const double w = (double) dec_windows, L = (double) g.n_layers;
+                // the CPU pool's effective read rate: the bytes of the experts it computed over the time it ran
+                // (an average expert's size: the layers' blobs differ in a native pack)
+                double cpu_gbps = 0;
+                {
+                    const auto& lay = strata::kernels::cpu::expert_layout();
+                    double blob = 0;
+                    if (lay.native && !lay.bytes.empty()) {
+                        for (const uint64_t b : lay.bytes) blob += (double) b;
+                        blob /= (double) lay.bytes.size();
+                    } else {
+                        blob = (double) lay.max_blob;
+                    }
+                    const double run_ms = d1.run - ds0.run;
+                    if (run_ms > 0) cpu_gbps = (double) (d1.misses - ds0.misses) * blob / (run_ms * 1e6);
+                }
                 std::fprintf(stderr, "mantissa decode timing: %lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window = "
                                      "verify %.2f (GPU-reach wait %.2f + per-layer host %.2f [plan %.2f actq %.2f jobs %.2f "
                                      "CPU %.2f] + stage %.2f) + commit/emit %.2f + draft %.2f; per layer-window: CPU experts "
-                                     "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f\n",
+                                     "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f; CPU expert reads %.1f GB/s\n",
                              (long long) dec_windows, dec_T / w, produced_n / w, decode_ms / w, dt_run / w,
                              (d1.wait - ds0.wait) / w, (d1.pool - ds0.pool) / w, (d1.plan - ds0.plan) / w,
                              (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w, (d1.run - ds0.run) / w,
                              (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w, (d1.misses - ds0.misses) / (w * L),
-                             (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L));
+                             (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
+                             cpu_gbps);
+                if (dec_timing) {
                 std::fprintf(stderr, "mantissa decode timing: plan %.2f = begin_layer %.2f + publish/fetch %.2f + the rest; "
                                      "jobs' blob waits %.2f; experts read from the file %.2f per window (%.2f into the RAM "
                                      "tier, %.2f outside the stagers); commit/emit %.2f = drafter context %.2f + its block "
@@ -6360,6 +6389,7 @@ int main(int argc, char** argv) {
                                  (long long) (arena_src.spill_events() - spill_ev0), (long long) arena_src.restored());
                 const std::string pr = ver.profile_report();
                 if (!pr.empty()) std::fprintf(stderr, "mantissa decode GPU stages (ms/window):%s\n", pr.c_str());
+                }
             }
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from

@@ -188,6 +188,50 @@ class Dashboard(unittest.TestCase):
         self.assertIn("MANTISSA_KV_GB", text)   # (a config's settings under the names users see)
         self.assertNotIn("secret", text)
 
+    def test_report_says_where_the_time_goes(self):
+        """One paste is enough: the drafting on, the last answers' speeds, and the engine's start-up facts once each."""
+        import tempfile
+        log = Path(tempfile.mkdtemp()) / "engine.log"
+        log.write_text("\n".join(
+            ["mantissa generate: expert cache auto: 4.10 GiB free, 700 MiB reserved -> 2100 slots",
+             "mantissa generate: PCIe probe: 6.2 GB/s host->device (best of 3) -> pcie_frac 0.00 (default 0.55)",
+             "mantissa generate: this CPU has no AVX-512: the expert kernels run on AVX-2 (multi-token)",
+             "mantissa generate: CPU expert kernels: AVX-2 yes, AVX-512 no, AVX-VNNI no",
+             "mantissa decode timing: 40 windows, avg T 8.00, 3.10 tokens/window, 61.20 ms/window = verify 50.10 "
+             "(GPU-reach wait 30.20 + per-layer host 9.90 [plan 1.00 actq 0.50 jobs 0.40 CPU 8.00] + stage 0.10) + "
+             "commit/emit 6.00 + draft 5.10; per layer-window: CPU experts 30.00 (40.00 entries), VRAM hits 9.00, PCIe 0.00; "
+             "CPU expert reads 14.2 GB/s"] +
+            ["mantissa verify: captured the 8-token window (upload no error, sync no error)"] * 50 +
+            ["mantissa serve: decode expert cache hit rate: 20.1% (10 hits / 50 lookups)",
+             "mantissa serve: decode expert cache hit rate: 22.4% (12 hits / 53 lookups)"]), encoding="utf-8")
+        old_log, old_hist = getattr(self.svc.engine, "log_path", None), list(self.svc.history)
+        self.svc.engine.log_path = str(log)
+        self.svc.history.append({"prompt_tokens": 2500, "reused": 0, "prefill_tok_s": 900.0, "output_tokens": 256,
+                                 "decode_tok_s": 49.6, "hit_rate": 0.21, "drafts_offered": 700, "drafts_accepted": 350,
+                                 "spec_off": False})
+        try:
+            _, _, b = self.req("GET", "/api/report")
+        finally:
+            if old_log is None:
+                del self.svc.engine.log_path
+            else:
+                self.svc.engine.log_path = old_log
+            self.svc.history.clear()
+            self.svc.history.extend(old_hist)
+        text = b.decode()
+        self.assertIn("Drafting: ", text)
+        self.assertIn("2500 / 0 / 900.0 -> 256 / 49.6 / 0.210 / 350 of 700", text)
+        self.assertIn("2100 slots", text)
+        self.assertIn("PCIe probe: 6.2 GB/s", text)
+        self.assertIn("no AVX-512", text)
+        self.assertIn("AVX-VNNI no", text)
+        self.assertIn("40 windows, avg T 8.00", text)
+        self.assertIn("CPU expert reads 14.2 GB/s", text)
+        self.assertIn("22.4%", text)
+        self.assertNotIn("20.1%", text)                 # (the same line again: only the latest)
+        facts = text.split("Engine facts")[1].split("\n\n")[0]
+        self.assertNotIn("captured the 8-token window", facts)
+
     def test_report_names_no_user_and_shows_a_repeat_once(self):
         """People paste the report in public: the user's folders as placeholders, the log's lines once each."""
         home = str(Path.home())

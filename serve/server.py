@@ -132,6 +132,26 @@ CONTEXT_MIN, CONTEXT_FALLBACK_MAX = models.CONTEXT_MIN, models.CONTEXT_FALLBACK_
 CONTEXT_TESTED, CONTEXT_TESTED_DEFAULT = models.CONTEXT_TESTED, models.CONTEXT_TESTED_DEFAULT
 # the engine log's lines a report carries (mantissa.py's --report reads the same ones)
 REPORT_LINES = re.compile(r"ERR|error|failed|out of memory|WARNING", re.I)
+# the engine's facts the report gives (Service.report_speed): what decides its speed on a PC - the expert cache's
+# slots, the CPU pool and its kernels (the instruction sets they use), the PCIe link and its share, the dense
+# projections' path, the KV cache's place, the VRAM left, the per-answer hit rate and drafter split, and the last
+# answer's decode split (a round's verify, the GPU's wait for the CPU's experts, the drafter; the experts a
+# layer-window computed on the CPU against those found in VRAM)
+REPORT_FACTS = re.compile(
+    r"mantissa(?: generate| serve| decode timing)?: (?:expert cache|\d+ expert-pool workers|PCIe probe|pcie_frac|--dflash2: pcie_frac|"
+    r"the CPU's expert rows|this CPU has no AVX-512|native dense projections|dense projections on int8|expert arena|"
+    r"CUDA\d+ context ready|KV streaming|n-gram table|the experts do not fit|the RAM tier|prompt path|"
+    r"\d+ MiB of VRAM free|decode expert cache hit rate|draft switch|CPU expert kernels|\d+ windows, avg T)")
+
+
+def report_facts(lines, most=40) -> list:
+    """The REPORT_FACTS lines of an engine log, each once - lines that differ only in their numbers are one, the
+    latest kept - in the order of their latest place."""
+    latest = {}
+    for i, ln in enumerate(lines):
+        if REPORT_FACTS.search(ln):
+            latest[re.sub(r"\d+(?:\.\d+)?", "#", ln.strip())] = (i, ln.strip())
+    return [ln for _, ln in sorted(latest.values())][-most:]
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
 VISION_START = "<|vision_start|>"
@@ -3911,6 +3931,7 @@ class Service:
         info = dict(getattr(self.engine, "info", {}) or {})
         if info:
             out.append("Engine: " + " ".join(f"{k}={v}" for k, v in sorted(info.items())))
+        out += self.report_speed()
         if self.config_path:
             try:
                 cfg = json.loads(Path(self.config_path).read_text(encoding="utf-8-sig"))
@@ -3931,6 +3952,51 @@ class Service:
             except OSError:
                 pass
         return mantissa_privacy.scrub("\n".join(out) + "\n")
+
+    def report_speed(self) -> list:
+        """The report's measured part, so that one paste says where the time goes: the drafting on, where the experts
+        are now (the STAT line: VRAM, RAM, the SSD), the last answers' speeds (prompt read, decode, VRAM hits, drafts
+        kept), and the engine's start-up facts from its log (the expert cache, the CPU pool and its kernels, the PCIe
+        link and its share, the VRAM left), each once, the latest."""
+        out = []
+        info = dict(getattr(self.engine, "info", {}) or {})
+        spawn = getattr(self.engine, "spawn", None)
+        modes = speculation_modes(info, lookup=self.lookup, args=spawn[1] if isinstance(spawn, tuple) and len(spawn) > 1
+                                  else None)
+        out.append("Drafting: " + (" + ".join(modes) if modes else "off"))
+        st = dict(getattr(self.engine, "stat", None) or {})
+        if st:
+            keys = ("experts", "vram_used", "ram_used", "vram_gb", "ram_gb", "disk_gb", "vram_hit", "ram_fetch", "disk",
+                    "promo", "tok_s", "ms_tok")
+            out.append("Experts now: " + " ".join(f"{k}={st[k]:g}" if isinstance(st[k], float) else f"{k}={st[k]}"
+                                                  for k in keys if k in st))
+        with self.status_lock:
+            hist = list(self.history)[-8:]
+        if hist:
+            out.append("Last answers (oldest first): prompt tokens / reused / read tok/s -> output tokens / decode tok/s "
+                       "/ VRAM hits / drafts kept of offered:")
+            fmt = lambda v, d=1: "-" if v is None else (f"{v:.{d}f}" if isinstance(v, float) else str(v))  # noqa: E731
+            for r in hist:
+                drafts = (f"{r['drafts_accepted']} of {r['drafts_offered']}" if r.get("drafts_offered") else
+                          "off" if r.get("spec_off") else "-")
+                out.append(f"  {fmt(r.get('prompt_tokens'))} / {fmt(r.get('reused'))} / {fmt(r.get('prefill_tok_s'))}"
+                           f" -> {fmt(r.get('output_tokens'))} / {fmt(r.get('decode_tok_s'))} / "
+                           f"{fmt(r.get('hit_rate'), 3)} / {drafts}")
+        else:
+            out.append("Last answers: none since the model was loaded")
+        log = getattr(self.engine, "log_path", None)
+        if log:
+            try:
+                with open(log, "rb") as f:
+                    f.seek(0, 2)
+                    f.seek(max(0, f.tell() - (2 << 20)))
+                    lines = f.read().decode("utf-8", "replace").splitlines()
+                facts = report_facts(lines)
+                if facts:
+                    out += ["Engine facts (its log, each line once, the latest):"] + [f"  {ln}" for ln in facts]
+            except OSError:
+                pass
+        return out
 
     def start_telemetry(self):
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""

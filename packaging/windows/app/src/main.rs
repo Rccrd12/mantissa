@@ -41,10 +41,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tauri::webview::{NewWindowResponse, PageLoadEvent};
+use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse};
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 const WINDOW: &str = "main";
+static DOWNLOADS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new()); // the files the page saved, by the id its toast has
 const READY: &str = ".mantissa-app-ready.json"; // the server's (or the setup's) note: {"url", "pid"}, {"state": ...}
 const OUTPUT: &str = "mantissa-output.log"; // what Mantissa prints (no console shows it); the one before: .prev.log
 const OUTPUT_PREV: &str = "mantissa-output.prev.log";
@@ -208,6 +209,30 @@ fn window(h: &AppHandle, test: bool) -> tauri::Result<WebviewWindow> {
             outside(&url);
             NewWindowResponse::Deny
         })
+        // A file the page saves (a code block's Download, a chat exported): WebView2 writes it to Downloads, and its
+        // own bubble for it was easy to miss - the Download arrow seemed to do nothing.  The page says it instead, in a
+        // toast with Show in folder (window.mantissaApp in serve/web/app.js; its button is a link to /action/, below);
+        // a handler of our own also hides WebView2's bubble.  Several in a row are allowed without WebView2's "wants to
+        // download multiple files" question: the window shows only Mantissa's own pages (allowed), and a Block there
+        // would stop every later download without a word.
+        .on_download(|wv, e| {
+            if let DownloadEvent::Finished { path: Some(p), success: true, .. } = e {
+                log(&format!("downloaded {}", p.display()));
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let id = {
+                    let mut d = DOWNLOADS.lock().unwrap();
+                    d.push(p);
+                    d.len() - 1
+                };
+                let show = format!("http://tauri.localhost/action/show-download?id={id}");   // (action(): splash's origin)
+                let _ = wv.eval(format!("window.mantissaApp && window.mantissaApp.downloaded({}, {})", json!(name), json!(show)));
+            }
+            true
+        })
+        .on_permission_request(|_, kind| match kind {
+            PermissionKind::AutomaticDownloads => PermissionResponse::Allow,
+            _ => PermissionResponse::Default,
+        })
         .zoom_hotkeys_enabled(true)
         .on_document_title_changed(|w, title| {
             self_test_seen(&title);
@@ -261,6 +286,13 @@ fn action(u: &Url) -> bool {
             sys::open(&out.to_string_lossy());
         }
         "/action/setup-log" => sys::open(&a.root.join(SETUP_LOG).to_string_lossy()),
+        "/action/show-download" => {
+            // (the page's Show in folder, after a download: the id the toast was given, never a path from the page)
+            let id = u.query_pairs().find(|(k, _)| k == "id").and_then(|(_, v)| v.parse::<usize>().ok());
+            if let Some(p) = id.and_then(|i| DOWNLOADS.lock().unwrap().get(i).cloned()) {
+                sys::show_file(&p);
+            }
+        }
         "/action/end-other" => {
             if let Some(pid) = holder(&a.root) {
                 log(&format!("Close the other Mantissa: pid {pid} ended"));
@@ -906,6 +938,11 @@ mod sys {
             .status();
     }
 
+    /// A file shown selected in its folder (Explorer).
+    pub fn show_file(p: &Path) {
+        let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
+    }
+
     /// A link in the default browser (or mail app).
     pub fn open(url: &str) {
         let verb = wide(std::ffi::OsStr::new("open"));
@@ -929,6 +966,7 @@ mod sys {
     }
     pub fn end_tree(_pid: u32) {}
     pub fn open(_url: &str) {}
+    pub fn show_file(_p: &Path) {}
     pub fn outlive() {}
     pub fn image(_pid: u32) -> Option<std::path::PathBuf> {
         None
