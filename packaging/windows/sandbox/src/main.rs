@@ -365,6 +365,8 @@ mod probe {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
         let read = if python.is_empty() { vec![] } else { vec![PathBuf::from(python)] };
         let none: Vec<PathBuf> = vec![];
+        let read2: Vec<PathBuf> = read.iter().chain(read.iter()).cloned().collect();
+        let chcp = cmd_line("echo ok");
         let write = vec![dir.clone()];
         let steps: Vec<(&str, sandbox::Launch)> = vec![
             ("bare", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &[], read: &none, write: &none, network: false, line: Some(&line), memory: 0, processes: 0 }),
@@ -372,6 +374,8 @@ mod probe {
             ("+ limits", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &[], read: &none, write: &write, network: false, line: Some(&line), memory: 1 << 32, processes: 64 }),
             ("+ env", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &env, read: &none, write: &write, network: false, line: Some(&line), memory: 1 << 32, processes: 64 }),
             ("+ read", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &env, read: &read, write: &write, network: false, line: Some(&line), memory: 1 << 32, processes: 64 }),
+            ("+ read twice", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &env, read: &read2, write: &write, network: false, line: Some(&line), memory: 1 << 32, processes: 64 }),
+            ("+ chcp", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &env, read: &read, write: &write, network: false, line: Some(&chcp), memory: 1 << 32, processes: 64 }),
             ("+ internet", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &env, read: &read, write: &write, network: true, line: Some(&line), memory: 1 << 32, processes: 64 }),
         ];
         // then the server's own request (MANTISSA_PROBE_REQUEST, serve.sandbox.request_for), whole and less one field

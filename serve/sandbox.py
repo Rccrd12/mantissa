@@ -215,9 +215,11 @@ def runtimes() -> tuple[list[str], list[str]]:
             first += [dirs[0]] + ([str(scripts)] if scripts.is_dir() else [])
         else:
             first.append(dirs[0])
-        read += [d for d in dirs if os.path.isdir(d) and d not in read]
+        for d in dirs:                                      # (twice the same folder: Windows refuses the launch)
+            if os.path.isdir(d) and os.path.normcase(os.path.abspath(d)) not in map(os.path.normcase, read):
+                read.append(os.path.abspath(d))
     user = Path(os.environ.get("APPDATA", "")) / "Python"
-    if os.environ.get("APPDATA") and user.is_dir():
+    if os.environ.get("APPDATA") and user.is_dir() and os.path.normcase(str(user)) not in map(os.path.normcase, read):
         read.append(str(user))
     return first, read
 

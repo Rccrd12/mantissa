@@ -528,15 +528,30 @@ mod win {
             return Err("A batch file can't run in the Windows sandbox.".into());
         }
         let sid = LocalSid::parse(&profile_sid()?)?;
+        // The same folder twice is the same capability twice, which CreateProcess refuses ("The parameter is
+        // incorrect"): each path once, compared as Windows does, and a folder it may write isn't granted to read too.
+        let key = |p: &std::path::PathBuf| super::upper(&p.as_os_str().encode_wide().collect::<Vec<u16>>());
+        let mut write: Vec<&std::path::PathBuf> = Vec::new();
+        for p in launch.write {
+            if !write.iter().any(|w| key(w) == key(p)) {
+                write.push(p);
+            }
+        }
+        let mut read: Vec<&std::path::PathBuf> = Vec::new();
+        for p in launch.read {
+            if !read.iter().chain(write.iter()).any(|r| key(r) == key(p)) {
+                read.push(p);
+            }
+        }
         let mut held = Vec::new();
         // Reading may already be open to every app (Program Files, System32),
         // where the helper may not change the access list: then it goes on.
-        for path in launch.read {
+        for path in read {
             if let Ok(cap) = grant(path, READ) {
                 held.push(cap);
             }
         }
-        for path in launch.write {
+        for path in write {
             held.push(grant(path, WRITE)?);
         }
         if launch.network {
