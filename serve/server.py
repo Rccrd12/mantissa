@@ -132,14 +132,16 @@ CONTEXT_MIN, CONTEXT_FALLBACK_MAX = models.CONTEXT_MIN, models.CONTEXT_FALLBACK_
 CONTEXT_TESTED, CONTEXT_TESTED_DEFAULT = models.CONTEXT_TESTED, models.CONTEXT_TESTED_DEFAULT
 # the engine log's lines a report carries (mantissa.py's --report reads the same ones)
 REPORT_LINES = re.compile(r"ERR|error|failed|out of memory|WARNING", re.I)
-# the engine's start-up facts the report gives (Service.report_speed): what decides its speed on a PC - the expert
-# cache's slots, the CPU pool and its kernels, the PCIe link and its share, the dense projections' path, the KV cache's
-# place, the VRAM left, and the per-answer hit rate and drafter split
+# the engine's facts the report gives (Service.report_speed): what decides its speed on a PC - the expert cache's
+# slots, the CPU pool and its kernels (the instruction sets they use), the PCIe link and its share, the dense
+# projections' path, the KV cache's place, the VRAM left, the per-answer hit rate and drafter split, and the last
+# answer's decode split (a round's verify, the GPU's wait for the CPU's experts, the drafter; the experts a
+# layer-window computed on the CPU against those found in VRAM)
 REPORT_FACTS = re.compile(
-    r"mantissa(?: generate| serve)?: (?:expert cache|\d+ expert-pool workers|PCIe probe|pcie_frac|--dflash2: pcie_frac|"
+    r"mantissa(?: generate| serve| decode timing)?: (?:expert cache|\d+ expert-pool workers|PCIe probe|pcie_frac|--dflash2: pcie_frac|"
     r"the CPU's expert rows|this CPU has no AVX-512|native dense projections|dense projections on int8|expert arena|"
     r"CUDA\d+ context ready|KV streaming|n-gram table|the experts do not fit|the RAM tier|prompt path|"
-    r"\d+ MiB of VRAM free|decode expert cache hit rate|draft switch)")
+    r"\d+ MiB of VRAM free|decode expert cache hit rate|draft switch|CPU expert kernels|\d+ windows, avg T)")
 
 
 def report_facts(lines, most=40) -> list:

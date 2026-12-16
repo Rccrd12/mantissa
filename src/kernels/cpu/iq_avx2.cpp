@@ -1219,6 +1219,8 @@ bool iq256_supported(int type) noexcept {
 
 void iq256_set_q5k_fused(bool fused) noexcept { q5k_fused.store(fused); }
 
+bool iq256_k_vnni() noexcept { return k_vnni(); }   // (cpuid alone: AVX-VNNI implies AVX2)
+
 #define IQ256_TYPES(F) F(12) F(13) F(14) F(16) F(17) F(18) F(21) F(22) F(23) F(29)
 
 void iq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
