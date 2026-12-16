@@ -111,8 +111,11 @@ export async function loadChats() {
   for (const c of chats) for (const m of c.messages) if (!m.id) m.id = uid();
   chats.sort((a, b) => b.updated - a.updated);
   S.chats = chats;
-  const want = store.get("current-chat", null);
-  S.current = chats.find((c) => c.id === want) || chats[0] || newChatObj();
+  // the app opens on the home, a new chat; the chat open before only when its answer was cut off by a reload and is
+  // taken back up (resumePending)
+  const was = chats.find((c) => c.id === store.get("current-chat", null));
+  const last = was && was.messages[was.messages.length - 1];
+  S.current = last && last.role === "assistant" && last.pending && last.job && !last.lost ? was : newChatObj();
   emit();
 }
 export const chatById = (id) => S.chats.find((c) => c.id === id);
