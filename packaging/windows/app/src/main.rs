@@ -224,7 +224,8 @@ fn window(h: &AppHandle, test: bool) -> tauri::Result<WebviewWindow> {
                     d.push(p);
                     d.len() - 1
                 };
-                let _ = wv.eval(format!("window.mantissaApp && window.mantissaApp.downloaded({}, {id})", json!(name)));
+                let show = format!("http://tauri.localhost/action/show-download?id={id}");   // (action(): splash's origin)
+                let _ = wv.eval(format!("window.mantissaApp && window.mantissaApp.downloaded({}, {})", json!(name), json!(show)));
             }
             true
         })
