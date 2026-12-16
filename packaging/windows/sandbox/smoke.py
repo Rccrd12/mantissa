@@ -68,10 +68,15 @@ class Sandbox(unittest.TestCase):
         self.assertNotIn(SECRET, ran.output)
 
     def test_no_internet_unless_allowed(self):
-        ran, _ = self.run_in("curl.exe -s -o NUL -m 15 -w %{http_code} https://github.com")
+        ran, _ = self.run_in("curl.exe -s -o page.html -m 15 -w %{http_code} https://github.com")
         self.assertFalse(ran.ok, "a command reached the internet without it")
-        ran, _ = self.run_in("curl.exe -s -o NUL -m 30 -w %{http_code} https://github.com", internet=True)
+        ran, _ = self.run_in("curl.exe -s -o page.html -m 30 -w %{http_code} https://github.com", internet=True)
         self.assertTrue(ran.ok, ran)
+        self.assertIn("200", ran.output)
+
+    def test_prints_only_what_the_command_printed(self):
+        ran, _ = self.run_in("echo just this")
+        self.assertEqual(ran.output.strip(), "just this")
 
     def test_python_runs_in_it(self):
         ran, _ = self.run_in('python -c "print(6 * 7)"')

@@ -98,9 +98,19 @@ fn checked_command(command: &str) -> Result<&str, String> {
 }
 
 /// cmd.exe's line for `command`: no AutoRun (/d), the command as it is between the outer quotes (/s), the console's
-/// code page set to UTF-8 first, so what its own commands print (dir, type) reads as text.
+/// code page set to UTF-8 first, so what its own commands print (dir, type) reads as text.  chcp's own line isn't sent
+/// to `>nul`: the NUL device is closed to the AppContainer ("Access is denied"), so `without_chcp` takes it off.
 fn cmd_line(command: &str) -> String {
-    format!("/d /s /c \"chcp 65001>nul & {command}\"")
+    format!("/d /s /c \"chcp 65001 & {command}\"")
+}
+
+/// What the command printed without chcp's first line ("Active code page: 65001", in the language of Windows).
+fn without_chcp(stdout: &str) -> &str {
+    match stdout.split_once('\n') {
+        Some((first, rest)) if first.trim_end().ends_with("65001") => rest,
+        None if stdout.trim_end().ends_with("65001") => "",
+        _ => stdout,
+    }
 }
 
 /// The variables the command gets on top of the few passed on: the request's, then the helper's own (a request can't
@@ -185,7 +195,7 @@ fn run(req: &Request) -> Ran {
     let deadline = Instant::now() + Duration::from_secs(2);
     let stdout = collect(out, deadline);
     let stderr = collect(err, deadline);
-    let mut output = [stdout.trim_end(), stderr.trim_end()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n");
+    let mut output = [without_chcp(&stdout).trim_end(), stderr.trim_end()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n");
     if output.len() > cap {
         let mut end = cap;
         while !output.is_char_boundary(end) {
@@ -289,7 +299,11 @@ mod tests {
 
     #[test]
     fn cmd_runs_it_whole_in_utf8() {
-        assert_eq!(cmd_line("npm test && echo \"ok\""), "/d /s /c \"chcp 65001>nul & npm test && echo \"ok\"\"");
+        assert_eq!(cmd_line("npm test && echo \"ok\""), "/d /s /c \"chcp 65001 & npm test && echo \"ok\"\"");
+        assert_eq!(without_chcp("Active code page: 65001\r\nok\r\n"), "ok\r\n");
+        assert_eq!(without_chcp("Tabella codici attiva: 65001\r\n"), "");
+        assert_eq!(without_chcp("Tabella codici attiva: 65001"), "");
+        assert_eq!(without_chcp("ok\r\n"), "ok\r\n");
     }
 
     #[test]

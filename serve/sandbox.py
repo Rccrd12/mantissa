@@ -315,8 +315,9 @@ def tool_spec(timeout_s: int = DEFAULT_TIMEOUT, internet_allowed: bool = True) -
         net = " It has no internet."
     about = ("Runs a command in your own folder, with cmd.exe, in Mantissa's sandbox: it sees and changes only that "
              f"folder.{net} Python and Node work when the user has them; install Python packages with pip install "
-             "--target .libs (.libs is on PYTHONPATH). dir, vol and where /r don't work there: list files with "
-             f"for %f in (*) do @echo %f. It is stopped after {timeout_s} s. You get its exit code and what it printed.")
+             "--target .libs (.libs is on PYTHONPATH). dir, vol, where /r and the NUL device don't work there: list files "
+             "with for %f in (*) do @echo %f, and send unwanted output to a file. "
+             f"It is stopped after {timeout_s} s. You get its exit code and what it printed.")
     return {"type": "function", "function": {"name": "run_command", "description": about,
                                              "parameters": {"type": "object", "properties": props,
                                                             "required": ["command", "reason"]}}}
