@@ -1,0 +1,320 @@
+"""serve/sandbox.py - the commands a model runs, in the Windows sandbox (packaging/windows/sandbox, mantissa-sandbox.exe).
+
+A command runs with cmd.exe in the chat's own folder of copies, inside an AppContainer, as Lumo runs its local models'
+terminal (github.com/Rccrd12/Lumo, windows/src-tauri/src/terminal.rs).  There it:
+  * reads and writes that folder only, and a temporary folder of its own beside it; Python and Node, when installed,
+    are opened to it to read and run; the user's files and the other chats' folders stay closed;
+  * has no internet, unless the model asked for it and the user allowed that command on its card;
+  * is stopped after its time, with everything it started, and can't hold more than MEMORY_MB nor start more than
+    PROCESSES programs at once;
+  * gets none of the server's keys or tokens (the helper passes on only where Windows and the programs are).
+Off Windows, or where Windows won't make the sandbox, available() is False and the model isn't offered commands.
+
+    available() -> bool                         the helper is there and Windows lets it make its sandbox (cached)
+    run(command, folder, internet=..., timeout_s=...) -> Ran    blocking; what it printed and what it changed
+    needs_card(mode, internet, chat_allowed) -> bool            whether the user is asked first
+    for_model(ran, timeout_s) -> str            what the model reads of it
+
+The chat's permission modes are Lumo's: "ask" asks for every command; "auto" (Approve for me) and "run" (Run
+automatically) ask only for one that wants the internet, since a command always runs in the sandbox and reaches nothing
+past the chat's folder otherwise; "plan" offers no commands.  "Allow for this chat" lets the chat's next commands run
+without a card; one that wants the internet always asks.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HELPER = "mantissa-sandbox.exe" if os.name == "nt" else "mantissa-sandbox"
+# where the helper is looked for: MANTISSA_SANDBOX, the app's build folder (packaging/windows/package_app.py puts it
+# there), then a developer's cargo build
+HELPER_PLACES = (ROOT / "build" / HELPER, ROOT / "packaging" / "windows" / "sandbox" / "target" / "release" / HELPER)
+
+MAX_COMMAND = 4000                    # the longest command a model may give
+MAX_OUTPUT = 32 * 1024                # what goes back to the model of what the command printed, at most
+MEMORY_MB = 4096                      # all the command's programs together, at most
+PROCESSES = 64                        # programs running at once, at most
+TIMEOUTS = (30, 120, 600)             # the times Settings offers, in seconds; anything else reads as the default
+DEFAULT_TIMEOUT = 120
+MODES = ("plan", "ask", "auto", "run")
+# folders a command fills by itself (installed packages, caches): what changes in them isn't listed
+NOT_LISTED = {".libs", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache", ".tmp"}
+MAX_SEEN = 5000                       # the most files looked at, before and after a command, to tell what it changed
+MAX_LISTED = 50                       # the most changed files listed for one command
+
+
+@dataclass
+class Ran:
+    """A command that ran, or didn't."""
+    command: str = ""
+    code: int | None = None           # its exit code; None when it didn't start, was stopped or Windows gave none
+    output: str = ""
+    ms: int = 0
+    timed_out: bool = False
+    not_started: str | None = None    # it never started: why
+    internet: bool = False
+    changed: list[tuple[str, str]] = field(default_factory=list)   # ("created" | "edited", path in the folder)
+
+    @property
+    def ok(self) -> bool:
+        return self.code == 0 and not self.timed_out and self.not_started is None
+
+    @property
+    def denied(self) -> bool:
+        """Something it tried was refused by the sandbox (its output says "Access is denied" or so)."""
+        o = self.output.lower()
+        return any(w in o for w in ("access is denied", "permission denied", "accesso negato", "errno 13", "eacces", "eperm"))
+
+
+def timeout_of(seconds) -> int:
+    """A command's time, as Settings may hold it."""
+    return seconds if seconds in TIMEOUTS else DEFAULT_TIMEOUT
+
+
+def helper_path() -> Path | None:
+    env = os.environ.get("MANTISSA_SANDBOX")
+    for p in ([Path(env)] if env else []) + list(HELPER_PLACES):
+        if p.is_file():
+            return p
+    return None
+
+
+_available: dict = {}
+_lock = threading.Lock()
+
+
+def available() -> bool:
+    """Whether the helper is there and Windows lets it make its sandbox: asked once, then kept."""
+    with _lock:
+        if "ok" not in _available:
+            _available["ok"], _available["why"] = _check()
+        return _available["ok"]
+
+
+def why_not() -> str:
+    """Why commands aren't offered ("" when they are)."""
+    available()
+    return _available.get("why", "")
+
+
+def _check() -> tuple[bool, str]:
+    if os.name != "nt":
+        return False, "The sandbox is only on Windows."
+    helper = helper_path()
+    if not helper:
+        return False, f"{HELPER} isn't there."
+    try:
+        r = subprocess.run([str(helper), "check"], capture_output=True, text=True, timeout=30,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        answer = json.loads(r.stdout or "{}")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return False, f"{HELPER} didn't answer: {e}"
+    return bool(answer.get("available")), answer.get("why", "")
+
+
+def needs_card(mode: str, internet: bool, chat_allowed: bool) -> bool:
+    """Whether a command needs a card: one that wants the internet always; else only in "ask", unless the user said
+    Allow for this chat."""
+    if internet:
+        return True
+    if chat_allowed:
+        return False
+    return mode == "ask"
+
+
+def checked_command(command) -> str:
+    """A command as given: one line, not empty, not too long.  ValueError: what the model is told."""
+    command = (command or "").strip() if isinstance(command, str) else ""
+    if not command:
+        raise ValueError("Give the command to run.")
+    if len(command) > MAX_COMMAND:
+        raise ValueError(f"The command is too long ({len(command)} characters, {MAX_COMMAND} at most): write a script "
+                         "in your folder and run that.")
+    if any(c in command for c in "\n\r\0"):
+        raise ValueError("Give one line: cmd.exe runs only the first of several. Join commands with &&, or write a "
+                         "script in your folder and run that.")
+    return command
+
+
+def lists_the_drive(command: str) -> bool:
+    """Whether `command` runs cmd.exe's dir or vol, or where /r, which read the drive's root first: in the sandbox they
+    say "Access is denied" even on the folder the command may read."""
+    for part in command.replace("|", "&").replace("(", "&").replace(")", "&").split("&"):
+        part = part.strip().lstrip("@").strip().lower()
+        word = part.split()[0] if part.split() else ""
+        if word in ("dir", "vol") or part.startswith("dir/") or (word == "where" and "/r" in part):
+            return True
+    return False
+
+
+def snapshot(folder: Path) -> dict[str, tuple[int, float]]:
+    """The files in `folder` (not in NOT_LISTED folders, no links), with their size and time."""
+    seen: dict[str, tuple[int, float]] = {}
+    stack = [folder]
+    while stack:
+        at = stack.pop()
+        try:
+            entries = list(os.scandir(at))
+        except OSError:
+            continue
+        for e in entries:
+            if len(seen) >= MAX_SEEN:
+                return seen
+            try:
+                if e.is_symlink():
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    if e.name.lower() not in NOT_LISTED:
+                        stack.append(Path(e.path))
+                elif e.is_file(follow_symlinks=False):
+                    st = e.stat(follow_symlinks=False)
+                    seen[os.path.relpath(e.path, folder)] = (st.st_size, st.st_mtime)
+            except OSError:
+                continue
+    return seen
+
+
+def changes(before: dict, after: dict) -> list[tuple[str, str]]:
+    """Files made ("created") and changed ("edited") between two snapshots, in name order, MAX_LISTED at most."""
+    out = [("created" if p not in before else "edited", p) for p, now in after.items() if before.get(p) != now]
+    return sorted(out, key=lambda x: x[1])[:MAX_LISTED]
+
+
+def runtimes() -> tuple[list[str], list[str]]:
+    """Python's and Node's programs for the sandbox, when the user has them: the folders to put first on PATH and those
+    to open to read.  The Microsoft Store's Python can't start in a sandbox and is left out."""
+    first: list[str] = []
+    read: list[str] = []
+    store = lambda p: any(part.lower() == "windowsapps" for part in Path(p).parts)
+    for names, ask in ((("python", "py", "python3"), "import sys, json; print(json.dumps([sys.executable, "
+                        "sys.base_prefix, sys.prefix] + sys.path))"), (("node",), None)):
+        exe = next((shutil.which(n) for n in names if shutil.which(n)), None)
+        if not exe or store(exe):
+            continue
+        dirs = [str(Path(exe).parent)]
+        if ask:
+            try:
+                r = subprocess.run([exe, "-I", "-c", ask], capture_output=True, text=True, timeout=20,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                found = [p for p in json.loads(r.stdout or "[]") if isinstance(p, str) and os.path.isabs(p)]
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                found = []
+            if found and store(found[0]):
+                continue
+            if found:
+                dirs = [str(Path(found[0]).parent)] + [p if os.path.isdir(p) else str(Path(p).parent) for p in found[1:]]
+            scripts = Path(dirs[0]) / "Scripts"           # pip's own commands
+            first += [dirs[0]] + ([str(scripts)] if scripts.is_dir() else [])
+        else:
+            first.append(dirs[0])
+        read += [d for d in dirs if os.path.isdir(d) and d not in read]
+    user = Path(os.environ.get("APPDATA", "")) / "Python"
+    if os.environ.get("APPDATA") and user.is_dir():
+        read.append(str(user))
+    return first, read
+
+
+def temp_for(folder: Path) -> Path:
+    """Where a chat's commands keep their temporary files: beside its folder, not in it."""
+    return folder.parent / f"{folder.name}.tmp"
+
+
+def run(command: str, folder: Path, *, internet: bool = False, timeout_s: int = DEFAULT_TIMEOUT,
+        helper: list[str] | None = None) -> Ran:
+    """Runs `command` in the sandbox, in `folder`, `internet` or not, for `timeout_s` at most.  Blocking.  `helper`: the
+    program to ask instead of mantissa-sandbox.exe (the tests' stand-in)."""
+    started = time.monotonic()
+    try:
+        command = checked_command(command)
+    except ValueError as e:
+        return Ran(command=str(command or ""), not_started=str(e), internet=internet)
+    folder = Path(folder)
+    if helper is None:
+        if not available():
+            return Ran(command=command, not_started=f"Commands can't run here: {why_not()}", internet=internet)
+        helper = [str(helper_path())]
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        temp = temp_for(folder)
+        shutil.rmtree(temp, ignore_errors=True)
+        temp.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return Ran(command=command, not_started=f"The chat's folder couldn't be made: {e}", internet=internet)
+    first, read = runtimes() if os.name == "nt" else ([], [])
+    request = {"command": command, "folder": str(folder.resolve()), "temp": str(temp.resolve()), "read": read,
+               "path_first": first, "env": {"PYTHONPATH": str((folder / ".libs").resolve())},
+               "internet": bool(internet), "timeout_s": int(timeout_s), "memory_mb": MEMORY_MB,
+               "processes": PROCESSES, "max_output": MAX_OUTPUT * 2}
+    before = snapshot(folder)
+    try:
+        r = subprocess.run(helper + ["run"], input=json.dumps(request), capture_output=True, text=True,
+                           encoding="utf-8", timeout=int(timeout_s) + 30,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        answer = json.loads(r.stdout or "null")
+        if not isinstance(answer, dict):
+            raise ValueError(r.stderr.strip() or f"exit {r.returncode}")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return Ran(command=command, not_started=f"The sandbox didn't answer: {e}", internet=internet)
+    finally:
+        shutil.rmtree(temp_for(folder), ignore_errors=True)
+    return Ran(command=command, code=answer.get("code"), output=answer.get("output") or "",
+               ms=int(answer.get("ms") or (time.monotonic() - started) * 1000),
+               timed_out=bool(answer.get("timed_out")), not_started=answer.get("not_started"), internet=internet,
+               changed=changes(before, snapshot(folder)))
+
+
+def _head(text: str, cap: int) -> str:
+    return text if len(text.encode("utf-8")) <= cap else text.encode("utf-8")[:cap].decode("utf-8", "ignore") + "\n…"
+
+
+def for_model(ran: Ran, timeout_s: int = DEFAULT_TIMEOUT) -> str:
+    """What the model reads of a command."""
+    if ran.not_started:
+        return ran.not_started
+    if ran.timed_out:
+        text = f"Stopped after {timeout_s} s, with everything it started."
+    else:
+        text = f"Exit code {ran.code}." if ran.code is not None else "It ended without an exit code."
+    out = ran.output.strip()
+    text += f"\n{_head(out, MAX_OUTPUT)}" if out else " It printed nothing."
+    if ran.denied and lists_the_drive(ran.command):
+        text += ("\n(dir, vol and where /r can't read the drive in the sandbox, even in your folder: list files with "
+                 "for %f in (*) do @echo %f, folders with for /d %f in (*) do @echo %f.)")
+    elif ran.denied:
+        text += "\n(The sandbox refused something: commands see only your folder, never the user's files.)"
+    if ran.changed:
+        text += "\nChanged in your folder: " + ", ".join(f"{p} ({k})" for k, p in ran.changed) + "."
+    return text
+
+
+def tool_spec(timeout_s: int = DEFAULT_TIMEOUT, internet_allowed: bool = True) -> dict:
+    """The command tool as the model reads it (an OpenAI function tool)."""
+    props = {"command": {"type": "string", "description": "The command, as typed in cmd.exe (one line; && and | work)."},
+             "reason": {"type": "string", "description": "What it does, in a few words in the user's language: shown "
+                                                         "to the user."}}
+    if internet_allowed:
+        props["internet"] = {"type": "boolean", "description": "true only if the command needs the internet (pip "
+                                                              "install, a download): the user is asked first."}
+        net = " It has no internet unless you set internet (the user is asked first)."
+    else:
+        net = " It has no internet."
+    about = ("Runs a command in your own folder, with cmd.exe, in Mantissa's sandbox: it sees and changes only that "
+             f"folder.{net} Python and Node work when the user has them; install Python packages with pip install "
+             "--target .libs (.libs is on PYTHONPATH). dir, vol and where /r don't work there: list files with "
+             f"for %f in (*) do @echo %f. It is stopped after {timeout_s} s. You get its exit code and what it printed.")
+    return {"type": "function", "function": {"name": "run_command", "description": about,
+                                             "parameters": {"type": "object", "properties": props,
+                                                            "required": ["command", "reason"]}}}
+
+
+if __name__ == "__main__":                                # python -m serve.sandbox "echo hi" [folder]
+    folder = Path(sys.argv[2]) if len(sys.argv) > 2 else Path.cwd() / "sandbox-try"
+    print(for_model(run(sys.argv[1] if len(sys.argv) > 1 else "echo hi", folder)))

@@ -1,0 +1,45 @@
+# The Windows sandbox for the commands a model runs (packaging/windows/sandbox, serve/sandbox.py): its unit tests, then
+# what a command in it can and can't do on a real Windows (smoke.py) - its folder only, no internet unless allowed, no
+# secrets, stopped at its time.
+name: sandbox
+
+on:
+  push:
+    paths: ["packaging/windows/sandbox/**", "serve/sandbox.py", "serve/test_sandbox.py", ".github/workflows/sandbox.yml"]
+  pull_request:
+    paths: ["packaging/windows/sandbox/**", "serve/sandbox.py", "serve/test_sandbox.py", ".github/workflows/sandbox.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            packaging/windows/sandbox/target
+          key: mantissa-sandbox-${{ runner.os }}-${{ hashFiles('packaging/windows/sandbox/Cargo.lock') }}
+      - name: Unit tests
+        run: |
+          cargo test --locked --manifest-path packaging/windows/sandbox/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+      - name: Build mantissa-sandbox.exe
+        run: |
+          cargo build --release --locked --manifest-path packaging/windows/sandbox/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+      - name: The server's side
+        run: python -m unittest serve.test_sandbox -v
+      - name: What a command in the sandbox can and can't do
+        env:
+          MANTISSA_SANDBOX: packaging\windows\sandbox\target\release\mantissa-sandbox.exe
+        run: python packaging/windows/sandbox/smoke.py

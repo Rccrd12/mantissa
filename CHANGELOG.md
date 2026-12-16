@@ -9,6 +9,11 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.5 (unreleased)
 
+**A sandbox for the commands models will run (Windows).** `mantissa-sandbox.exe` runs one command in an
+AppContainer, the way Lumo runs its local models' terminal: the chat's folder only, no internet unless allowed, none of
+the server's keys, stopped after its time with everything it started. `serve/sandbox.py` is the server's side. Nothing
+in the chat uses it yet: it is the base for the Agent mode.
+
 **Tune for this PC compares DFlash 2 with the MTP drafter.** On the Models page the tuning now measures the other
 drafter too, each in an engine start of its own, the current one before and after it, and switches Drafting only when
 the other is more than 5% faster than both runs: on RTX 30 cards (sm_86) DFlash 2's block can cost more than it saves.

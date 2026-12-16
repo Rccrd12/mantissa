@@ -129,6 +129,8 @@ def main() -> int:
     ap.add_argument("--python-dir", help="an embeddable Python already extracted (default: download it)")
     ap.add_argument("--no-zip", action="store_true", help="the folder only")
     ap.add_argument("--app", help="the built Mantissa.exe, the app's window (packaging/windows/app)")
+    ap.add_argument("--sandbox", help="the built mantissa-sandbox.exe (packaging/windows/sandbox): without it the "
+                                      "models get no commands")
     a = ap.parse_args()
 
     out = Path(a.out).resolve()
@@ -164,6 +166,8 @@ def main() -> int:
     stamp = {"prebuilt": a.version, "commit": commit, "archs": archs, "ptx": a.ptx, "cuda": cuda_ver,
              "driver_min": DRIVER_MIN, "targets": ["mantissa"] + (["mantissa-ik2"] if a.ik2 else []) + (["mantissa-gemma4"] if a.gemma4 else []), "date": time.strftime("%Y-%m-%d %H:%M")}
     (build / "MANTISSA-BUILD.json").write_text(json.dumps(stamp, indent=1), encoding="utf-8")
+    if a.sandbox:                                     # (serve/sandbox.py looks for it here)
+        shutil.copy2(a.sandbox, build / "mantissa-sandbox.exe")
     if a.vision:
         vbin = dist / "build-vision" / "bin"
         vbin.mkdir(parents=True)
