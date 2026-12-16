@@ -523,14 +523,16 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                             st_k.update(sub_frac=done_p / total_p)
                             if _med(dflt_rates):
                                 work["baseline_tok_s"] = _med(dflt_rates)
-                            if gain(r) > work["best_gain"] and work["baseline_tok_s"]:
-                                work["best_gain"] = gain(r)
                                 work["best_tok_s"] = work["baseline_tok_s"] * work["best_gain"]
-                                work["best_label"] = said(cand)
                             emit("running")
-                        mine.append((cand, gain(r)))
-                        tried.append({"what": said(cand), "gain": round(gain(r), 3)})
-                        say(f"    {knob.label} {v:g}: {100 * (gain(r) - 1):+.1f}% against the default")
+                        cand_g = gain(r)
+                        mine.append((cand, cand_g))
+                        tried.append({"what": said(cand), "gain": round(cand_g, 3)})
+                        if cand_g > work["best_gain"] and work["baseline_tok_s"]:
+                            work["best_gain"] = cand_g
+                            work["best_tok_s"] = work["baseline_tok_s"] * work["best_gain"]
+                            work["best_label"] = said(cand)
+                        say(f"    {knob.label} {v:g}: {100 * (cand_g - 1):+.1f}% against the default")
                     sweep += mine
                     top = max(mine, key=lambda x: x[1]) if mine else None
                     if top and top[1] > 1.0:
@@ -575,6 +577,9 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, budget_s: f
                         chosen = cand
                         gain_all = gain(all_r)
                         work["best_gain"] = gain_all
+                    else:
+                        work["best_gain"] = 1.0
+                        work["best_label"] = None
                     base_rate = statistics.median([x for x in (rate_c if won else rate_d) if x > 0] or [0.0]) or None
                     if base_rate:
                         work["best_tok_s"] = base_rate

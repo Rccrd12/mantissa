@@ -3711,6 +3711,14 @@ class Service:
                                 st["state"] = "run"
                                 st["detail"] = reload_msg
                                 st["sub_frac"] = None
+                                st["rem_s"] = None
+                                st["ends_in_s"] = None
+                            elif st.get("state") == "run":
+                                st.update(state="skip", detail=None, sub_frac=None, rem_s=None, ends_in_s=None,
+                                          result="Cancelled" if cancel_ev.is_set() else "Stopped")
+                            elif (cancel_ev.is_set() or err) and st.get("state") == "wait":
+                                st.update(state="skip", detail=None, sub_frac=None, est_s=None, rem_s=None,
+                                          ends_in_s=None, result="Skipped")
                 try:
                     self.ensure_engine()
                 except Exception as e:  # noqa: BLE001
