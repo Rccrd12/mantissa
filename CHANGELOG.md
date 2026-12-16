@@ -9,12 +9,6 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.5 (unreleased)
 
-**A new chat no longer reads its system prompt again.** The start every new chat shares, its system prompt with the
-tools and the thinking level, is read once and kept in RAM by the Qwen engine, and every new chat goes on from it,
-whatever conversation ran in between. The app's own start is also read while the model loads, so the first chat finds
-it ready. Another system prompt, other tools or another thinking level is another start, kept beside it (four at most,
-1 GB of RAM: `--keep-prefix-gb`, `MANTISSA_KEEP_PREFIX_GB`).
-
 **Tune for this PC compares DFlash 2 with the MTP drafter.** On the Models page the tuning now measures the other
 drafter too, each in an engine start of its own, the current one before and after it, and switches Drafting only when
 the other is more than 5% faster than both runs: on RTX 30 cards (sm_86) DFlash 2's block can cost more than it saves.
@@ -32,6 +26,12 @@ drifts or an expert cache that has just learned the prompt favours neither side.
 **"session state allocation failed" says what it needed.** The engine's line now gives the VRAM the session needed for
 the context and the VRAM free, and what to lower. The failure in the logs came from 2.0.2 reloading an 8 GB card at a
 1M-token context with every KV cell in VRAM; since 2.0.3 that context streams its KV from RAM and starts.
+
+**A new chat no longer reads its system prompt again.** The start every new chat shares, its system prompt with the
+tools and the thinking level, is read once and kept in RAM by the Qwen engine, and every new chat goes on from it,
+whatever conversation ran in between. The app's own start is also read while the model loads, so the first chat finds
+it ready. Another system prompt, other tools or another thinking level is another start, kept beside it (four at most,
+1 GB of RAM: `--keep-prefix-gb`, `MANTISSA_KEEP_PREFIX_GB`).
 
 ## 2.0.4 (2026-12-16)
 
