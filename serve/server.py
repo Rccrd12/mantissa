@@ -150,7 +150,20 @@ def report_facts(lines, most=40) -> list:
     latest = {}
     for i, ln in enumerate(lines):
         if REPORT_FACTS.search(ln):
-            latest[re.sub(r"\d+(?:\.\d+)?", "#", ln.strip())] = (i, ln.strip())
+            text = ln.strip()
+            if text.endswith("; policy is"):
+                # (the engine prints the GPU-rounding note between "; policy is" and its indented policy line)
+                for nxt in lines[i + 1:i + 6]:
+                    s = nxt.strip()
+                    if not s:
+                        break
+                    if nxt[0].isspace():
+                        if not s.startswith("so a reply"):
+                            text = f"{text} {s}"
+                            break
+                    elif "the GPU computes" not in s and "mem" not in s.lower():
+                        break
+            latest[re.sub(r"\d+(?:\.\d+)?", "#", text)] = (i, text)
     return [ln for _, ln in sorted(latest.values())][-most:]
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -2743,6 +2756,9 @@ class Service:
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
         self.lookup = None                               # the prompt lookup, when the config says (else the engine's INFO)
         self.reload = None                               # a context change: {state, from, to, started, error}
+        self.tune_lock = threading.Lock()                # in-process live tuning state (Models > Tune for this PC)
+        self.tune_state = None
+        self.tune_cancel = None
         # "idle_unload_s" / --idle-unload (as Strata's): after this long without a request the engine ends, giving back
         # its GPU memory and its pinned RAM tier, and the next request starts it again (0: never).
         self.idle_unload_s = 0.0
@@ -2974,6 +2990,9 @@ class Service:
 
     def close_for_restart(self):
         """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
+        tc = getattr(self, "tune_cancel", None)
+        if tc is not None:
+            tc.set()
         app_note(state="restarting")                    # (Mantissa.exe's window keeps the page: it starts again)
         for part in (self.response_jobs, self.engine, self.vision, self.mcp):
             try:
@@ -3463,7 +3482,8 @@ class Service:
                    leftovers=models.leftovers(self.models_root()) if not self.pull_slot().busy() else
                    {"folders": [], "items": [], "bytes": 0},
                    quants=self._quants_here(),                       # (Qwen4's other quants, downloaded here)
-                   tuned=self._tuned())                              # (the running model's tuning for this PC)
+                   tuned=self._tuned(),                              # (the running model's tuning for this PC)
+                   tuning=self.tune_snapshot())                      # (live in-process tuning progress, if any)
         return out
 
     def _tuned(self):
@@ -3554,23 +3574,174 @@ class Service:
                  if out["changed"] else " (nothing changed)"), flush=True)
         return {**out, "running": running, "restarts": restarts}
 
+    def tuning(self) -> bool:
+        """Whether in-process tuning is actively running (or cancelling / saving)."""
+        with self.tune_lock:
+            return bool(self.tune_state and self.tune_state.get("phase") in ("running", "saving", "cancelling"))
+
+    def tune_snapshot(self) -> dict | None:
+        """Current live tuning snapshot for the Models page overlay, or None if tuning has not run in this session."""
+        with self.tune_lock:
+            if not self.tune_state:
+                return None
+            s = json.loads(json.dumps(self.tune_state))
+        t0 = s.pop("_t0", None)
+        if s.get("phase") in ("running", "saving", "cancelling") and isinstance(t0, (int, float)):
+            s["elapsed_s"] = round(max(0.0, time.monotonic() - t0), 1)
+        return s
+
+    def cancel_tuning(self) -> dict:
+        """Request a clean cancellation of the active in-process tuning; previous settings stay untouched."""
+        with self.tune_lock:
+            if not self.tune_state or self.tune_state.get("phase") not in ("running", "saving", "cancelling"):
+                return {"cancelling": False, "tuning": None}
+            ev = self.tune_cancel
+            self.tune_state["phase"] = "cancelling"
+            self.tune_state["detail"] = "Stopping cleanly and keeping your previous settings…"
+            for st in self.tune_state.get("steps") or []:
+                if st.get("state") == "run":
+                    st["detail"] = "Stopping cleanly…"
+        if ev is not None:
+            ev.set()
+        print("[mantissa] tuning cancel requested by the user", flush=True)
+        return {"cancelling": True, "tuning": self.tune_snapshot()}
+
     def tune_model(self, name) -> dict:
-        """The Models page's Tune for this PC: Mantissa ends after the request in flight, and mantissa.py measures the
-        running model's engine settings on this PC (setup.calibrate_config: tools/calibrate.py, about 5 minutes, the
-        result written into its config and remembered for this PC), then starts it again with them."""
+        """The Models page's Tune for this PC: runs calibration in-process so the Models page and chats stay visible
+        behind the live overlay.  Unloads the active engine to free GPU/RAM, measures every step cleanly without a
+        timeout cutoff (or stops safely on cancel), saves the fastest settings, and reloads the model if it was loaded."""
         p = self._model_path(name)
         if not self._is_running(p):
             raise ValueError(f"{p.name} is not the model running now: switch to it, then tune it")
-        if not os.environ.get("MANTISSA_RESTART_ON_UPDATE"):
-            raise ValueError("this server can't restart by itself: run the setup again with Tuning ticked")
         cfg = models.read(p)
-        if not cfg or models.family(cfg) not in ("qwen", "gemma4", "ik2"):
+        fam = models.family(cfg) if cfg else ""
+        if not cfg or fam not in ("qwen", "gemma4", "ik2"):
             raise ValueError(f"{p.name}: its engine has no settings to tune")
         self._restart_busy()
-        self._restart_into(p, "tune")
-        print(f"[mantissa] {p.name}: tuning it for this PC - Mantissa closes the model, measures, and starts again",
-              flush=True)
-        return {"to": p.name, "restarts": True}
+        import calibrate as CAL
+        loaded_now = bool(hasattr(self.engine, "alive") and self.engine.alive())
+        prep_msg = "Unloading current model to free GPU memory…" if loaded_now else "Loading the model…"
+        steps = CAL.initial_steps(fam, prep_detail=prep_msg)
+        model_title = self.model_label or cfg.get("model_name") or p.name
+        cancel_ev = threading.Event()
+        with self.tune_lock:
+            self.tune_cancel = cancel_ev
+            self.tune_state = {
+                "phase": "running",
+                "file": p.name,
+                "model": model_title,
+                "step_index": 1,
+                "step_count": len(steps),
+                "frac": 0.0,
+                "elapsed_s": 0.0,
+                "eta_s": None,
+                "baseline_tok_s": None,
+                "best_tok_s": None,
+                "best_gain": 1.0,
+                "best_label": None,
+                "current_tok_s": None,
+                "detail": prep_msg,
+                "error": None,
+                "steps": steps,
+                "_t0": time.monotonic(),
+            }
+        threading.Thread(target=self._run_live_tune, args=(p, cancel_ev), daemon=True).start()
+        print(f"[mantissa] {p.name}: live tuning started for this PC", flush=True)
+        return {"to": p.name, "live": True, "restarts": False, "tuning": self.tune_snapshot()}
+
+    def _run_live_tune(self, p: Path, cancel_ev: threading.Event):
+        import setup as SU
+
+        def _on_progress(snap: dict):
+            with self.tune_lock:
+                if not self.tune_state:
+                    return
+                cur_phase = self.tune_state.get("phase")
+                merged = dict(snap)
+                if cancel_ev.is_set() or cur_phase == "cancelling":
+                    merged["phase"] = "cancelling"
+                self.tune_state.update(merged)
+
+        err = None
+        ok = False
+        was_loaded = False
+        with self.fifo:
+            if cancel_ev.is_set():
+                with self.tune_lock:
+                    if self.tune_state:
+                        self.tune_state.update(phase="cancelled", detail="Tuning cancelled — your previous settings were kept.")
+                return
+            was_loaded = bool(hasattr(self.engine, "alive") and self.engine.alive())
+            if was_loaded and hasattr(self.engine, "close"):
+                try:
+                    self.engine.close()
+                    self.engine.ended = True
+                    pid = getattr(getattr(self.engine, "proc", None), "pid", None)
+                    if pid is not None:
+                        wait_gpu_release(pid)
+                    self.unloaded = True
+                except Exception as e:  # noqa: BLE001
+                    print(f"[mantissa] live tune unload note: {e}", flush=True)
+            with self.tune_lock:
+                if self.tune_state and self.tune_state.get("steps"):
+                    self.tune_state["steps"][0]["detail"] = "Loading the model…"
+                    self.tune_state["detail"] = "Loading the model…"
+            try:
+                ok = bool(SU.calibrate_config(p, on_progress=_on_progress, cancel=cancel_ev, budget_s=None))
+            except Exception as e:  # noqa: BLE001
+                err = str(e)
+            self._tuned_hit = None
+            new_cfg = models.read(p)
+            if not ok and not cancel_ev.is_set() and err is None:
+                tuned_rec = ((new_cfg or {}).get("installer") or {}).get("tuned") or {}
+                err = tuned_rec.get("failed") or "Tuning did not finish"
+            if new_cfg and getattr(self.engine, "spawn", None):
+                exe, _, cwd, log, env = self.engine.spawn
+                self.engine.spawn = (exe, engine_args(new_cfg), cwd, log, env)
+            if was_loaded and not self.stopping and hasattr(self.engine, "restart"):
+                reload_msg = ("Reloading previous model…" if (cancel_ev.is_set() or err)
+                              else "Reloading model with new settings…")
+                with self.tune_lock:
+                    if self.tune_state:
+                        self.tune_state["detail"] = reload_msg
+                        if not cancel_ev.is_set() and err is None:
+                            self.tune_state["phase"] = "saving"
+                        for st in self.tune_state.get("steps") or []:
+                            if st.get("id") == "save":
+                                st["state"] = "run"
+                                st["detail"] = reload_msg
+                                st["sub_frac"] = None
+                                st["rem_s"] = None
+                                st["ends_in_s"] = None
+                            elif st.get("state") == "run":
+                                st.update(state="skip", detail=None, sub_frac=None, rem_s=None, ends_in_s=None,
+                                          result="Cancelled" if cancel_ev.is_set() else "Stopped")
+                            elif (cancel_ev.is_set() or err) and st.get("state") == "wait":
+                                st.update(state="skip", detail=None, sub_frac=None, est_s=None, rem_s=None,
+                                          ends_in_s=None, result="Skipped")
+                try:
+                    self.ensure_engine()
+                except Exception as e:  # noqa: BLE001
+                    print(f"[mantissa] live tune reload failed: {e}", flush=True)
+                    if err is None and not cancel_ev.is_set():
+                        err = f"Settings saved, but reloading the model failed: {e}"
+            with self.tune_lock:
+                if self.tune_state:
+                    t0 = self.tune_state.get("_t0")
+                    if isinstance(t0, (int, float)):
+                        self.tune_state["elapsed_s"] = round(max(0.0, time.monotonic() - t0), 1)
+                    if cancel_ev.is_set():
+                        self.tune_state.update(phase="cancelled", eta_s=None,
+                                               detail="Tuning cancelled — your previous settings were kept.")
+                    elif err:
+                        self.tune_state.update(phase="failed", eta_s=None, error=err, detail=err)
+                    else:
+                        for st in self.tune_state.get("steps") or []:
+                            if st.get("id") == "save":
+                                st.update(state="done", detail=None, sub_frac=None, rem_s=None, ends_in_s=None,
+                                          result="Saved" if not was_loaded else "Saved & reloaded")
+                        self.tune_state.update(phase="done", frac=1.0, eta_s=0, detail="Tuning complete.")
+                self.tune_cancel = None
 
     def _quants_here(self) -> list:
         """models.downloaded_quants, without the one the download running sets up: its files are whole before the setup
@@ -3595,6 +3766,8 @@ class Service:
             raise ValueError("Mantissa is already starting again")
         if self.reloading() or self.updater.busy():
             raise ValueError("Mantissa is reloading or updating; try again when it is done")
+        if self.tuning():
+            raise ValueError("Mantissa is tuning this model; wait for it to finish, or cancel it, then try again")
         if self.pull_slot().busy():                      # (a restart ends the setup that downloads: its output
             raise ValueError("a model is downloading: wait for it to finish, or cancel it, then try again")   # pipe)
 
@@ -7189,6 +7362,9 @@ def make_handler(svc: Service):
                 # the Models page: the configs the setup wrote, the running one, each one's engine settings
                 if self._authorized():
                     self._json(200, svc.models_info())
+            elif path == "/api/models/tune/status":
+                if self._authorized():
+                    self._json(200, svc.tune_snapshot() or {"phase": "idle"})
             elif path == "/api/savings":
                 # the sidebar's Saved: what the model's own API would have charged for the same tokens, per model
                 if self._authorized():
@@ -7345,9 +7521,9 @@ def make_handler(svc: Service):
                     self._turbo()
                     return
                 if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
-                            "/api/models/tune", "/api/models/tune-reset", "/api/models/tune-undo", "/api/models/inspect",
-                            "/api/models/add"):
-                    self._models(path.rsplit("/", 1)[1])
+                            "/api/models/tune", "/api/models/tune/cancel", "/api/models/tune-reset", "/api/models/tune-undo",
+                            "/api/models/inspect", "/api/models/add"):
+                    self._models("tune-cancel" if path == "/api/models/tune/cancel" else path.rsplit("/", 1)[1])
                     return
                 if path == "/api/savings/reset":
                     # it clears every model's count: the app's own page only
@@ -7393,9 +7569,11 @@ def make_handler(svc: Service):
                 if path == "/detokenize":
                     self._json(200, svc.detokenize(req))
                     return
-                if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages") and (svc.reloading() or svc.updater.busy()):
-                    # a context change is reloading the model, or Mantissa is updating: say so, and when to try again
+                if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages") and (
+                        svc.reloading() or svc.updater.busy() or svc.tuning()):
+                    # a context change is reloading the model, Mantissa is updating, or live tuning is running
                     why = ("Mantissa is updating and starts again in a few minutes" if svc.updater.busy() else
+                           "Mantissa is tuning this model for this PC; try again when it is done" if svc.tuning() else
                            "the model is reloading with a new context size; try again in a minute")
                     body = json.dumps({"error": {"type": "overloaded_error", "message": why}}).encode()
                     self.send_response(503)
@@ -7524,6 +7702,8 @@ def make_handler(svc: Service):
                     out = svc.delete_leftover(req.get("path"))
                 elif what == "tune":
                     out = svc.tune_model(req.get("file"))
+                elif what == "tune-cancel":
+                    out = svc.cancel_tuning()
                 elif what in ("tune-reset", "tune-undo"):
                     out = svc.reset_tuning(req.get("file"), undo=what == "tune-undo")
                 elif what == "inspect":
@@ -7535,7 +7715,7 @@ def make_handler(svc: Service):
             except (TypeError, ValueError, OSError) as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
-            self._json(200 if what in ("delete", "leftovers") and not out.get("deleting") or what == "inspect"
+            self._json(200 if what in ("delete", "leftovers") and not out.get("deleting") or what in ("inspect", "tune-cancel")
                        or (what == "settings" and req.get("dry_run")) or (what in ("tune-reset", "tune-undo") and not out.get("restarts"))
                        else 202, out)
 
@@ -8836,6 +9016,9 @@ def main() -> int:
         # MANTISSA_ENGINE_WRAP_S seconds (40), so the client still gets an answer and the turn ends; past that it is cut.
         # Requests still queued are refused. Then the engine ends (and keeps its conversation).
         svc.stopping = True
+        tc = getattr(svc, "tune_cancel", None)
+        if tc is not None:
+            tc.set()
         wrap_s = float(os.environ.get("MANTISSA_ENGINE_WRAP_S", "40") or 0)
         if wrap_s > 0 and hasattr(engine, "wrap") and svc.status.get("busy"):
             print(f"[mantissa] stopping: the request in progress closes its thinking and answers (up to {wrap_s:.0f} s)",

@@ -150,7 +150,7 @@ class RestartAfterUpdate(unittest.TestCase):
     def test_a_tune_measures_the_config_then_starts_it_again(self):   # (the Models page's Tune for this PC)
         with patch.object(mantissa.S, "calibrate_config") as cal:
             got, target, left = self.after({"why": "tune", "port": 8123})
-        cal.assert_called_once_with(target)
+        cal.assert_called_once_with(target, budget_s=None)
         self.assertEqual(got, {"--config": str(target), "--port": "8123"})
         self.assertFalse(left)
 

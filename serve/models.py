@@ -546,6 +546,9 @@ def quant_label(cfg: dict, path: Path) -> str:
     key, or the config's own name for one the setup did not write."""
     fam, key = family(cfg), mantissa_quants.config_key(cfg)
     what = mantissa_quants.tier(fam, key) or mantissa_quants.OTHERS.get((fam, key)) or OTHER_QUANTS.get((fam, str(key).lower()))
+    if fam == "qwen" and not what and key:
+        qwen_register(path.parent)
+        what = mantissa_quants.OTHERS.get((fam, key))
     if fam == "moe":
         what = mantissa_quants.moe_label(key)
     return str(what or key or mantissa_names.bare_config_name(path.stem))
@@ -610,6 +613,7 @@ def machine_gpus(backend: str = "cuda") -> list:
 
 
 def listing(root: Path, running: str | None) -> dict:
+    qwen_register(root)
     models = [describe(p, running) for p in config_paths(root)]
     backend = next((m["backend"] for m in models if m["running"]), models[0]["backend"] if models else "cuda")
     gpus = machine_gpus(backend)

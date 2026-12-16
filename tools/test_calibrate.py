@@ -379,5 +379,101 @@ class SetupStep(unittest.TestCase):
         self.assertEqual(CAL.arg_value(json.loads(self.cfg_path.read_text())["args"], "--pcie-frac"), "0.35")
 
 
+class LiveTuningTests(unittest.TestCase):
+    """Live progress snapshots, unlimited budget, safe Cancel, and tools/tune_web.py."""
+
+    def test_progress_plan_eta_and_unlimited_budget(self):
+        snaps = []
+        t = [0.0]
+
+        def clock():
+            t[0] += 5.0
+            return t[0]
+
+        res = CAL.measure(
+            BASE, [[1], [2], [3]],
+            lambda a: FakeEngine(a, lambda f, p, w: 60.0 if abs(f - 0.35) < 1e-6 else 50.0, 6),
+            say=lambda *_: None, budget_s=None, clock=clock, on_progress=snaps.append,
+        )
+        self.assertEqual(res["settings"].get("--pcie-frac"), "0.35")
+        self.assertNotIn("out_of_time", res["report"])
+        self.assertGreater(len(snaps), 10)
+        # Complete step list shown upfront once engine loads
+        step_ids = [s["id"] for s in snaps[-1]["steps"]]
+        self.assertEqual(step_ids, ["prep", "baseline", "knob_pcie_frac", "knob_spec_min_p", "confirm", "threads", "save"])
+        # Dynamic ETA produced during running steps and baseline/best speeds populated
+        self.assertTrue(any(s["eta_s"] is not None and s["eta_s"] > 0 for s in snaps if s["phase"] == "running"))
+        self.assertTrue(any(st.get("rem_s") and st.get("ends_in_s") for s in snaps for st in s["steps"] if st["state"] == "run"))
+        self.assertTrue(any(st.get("ends_in_s") for s in snaps for st in s["steps"] if st["state"] == "wait"))
+        self.assertAlmostEqual(snaps[-1]["baseline_tok_s"], 50.0, delta=0.5)
+        self.assertAlmostEqual(snaps[-1]["best_tok_s"], 60.0, delta=0.5)
+
+    def test_cancel_stops_cleanly_and_leaves_config_untouched(self):
+        import threading
+        cancel = threading.Event()
+        calls = [0]
+
+        def speed(f, p, w):
+            calls[0] += 1
+            if calls[0] >= 4:
+                cancel.set()
+            return 50.0
+
+        with self.assertRaises(CAL.Cancelled):
+            CAL.measure(BASE, [[1], [2], [3]], lambda a: FakeEngine(a, speed, 6),
+                        say=lambda *_: None, budget_s=None, cancel=cancel)
+        # Through setup.calibrate_config: previous config stays 100% untouched
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "mantissa-qwen4-35b.json"
+            orig = json.dumps({"exe": "x", "args": CAL.apply(BASE, {"--pcie-frac": "0.35"}),
+                               "model_name": "qwen4-35b-a3b"}, indent=1)
+            cfg_path.write_text(orig, encoding="utf-8")
+            import setup as S
+            saved_run = CAL.run
+            try:
+                def raise_cancel(*a, **k):
+                    raise CAL.Cancelled()
+                CAL.run = raise_cancel
+                self.assertFalse(S.calibrate_config(cfg_path, cancel=cancel, budget_s=None))
+            finally:
+                CAL.run = saved_run
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), orig)
+
+    def test_tune_web_server_and_cancel(self):
+        import urllib.request
+        import tune_web
+        with tempfile.TemporaryDirectory() as td:
+            ready = Path(td) / "ready.json"
+            board = tune_web.TuneBoard("Qwen3.8-Flash-Next", "ISTA-DASLab GSQ-RCO IQ2_XS")
+            srv = tune_web.TuneServer(board, ready_path=str(ready), app_token="secret-app-token-123456")
+            url = srv.start()
+            try:
+                note = json.loads(ready.read_text(encoding="utf-8"))
+                self.assertEqual((note["state"], note["url"]), ("setup", url))
+                base, tok = url.split("/?t=")
+                # HTML page loads
+                html_txt = urllib.request.urlopen(url, timeout=5).read().decode("utf-8")
+                self.assertIn("Cancel tuning", html_txt)
+                # /api/state requires token and returns initial snapshot
+                req = urllib.request.Request(f"{base}/api/state?rev=-1", headers={"X-Tune-Token": tok})
+                snap = json.loads(urllib.request.urlopen(req, timeout=5).read())
+                self.assertEqual((snap["model"], snap["phase"]), ("Qwen3.8-Flash-Next", "running"))
+                # POST /api/cancel sets board.cancel
+                creq = urllib.request.Request(f"{base}/api/cancel", method="POST", data=b"{}",
+                                              headers={"X-Tune-Token": tok, "Content-Type": "application/json"})
+                out = json.loads(urllib.request.urlopen(creq, timeout=5).read())
+                self.assertTrue(out["cancelling"])
+                self.assertTrue(board.cancel.is_set())
+                # POST /api/app/quit sets app_quit
+                qreq = urllib.request.Request(f"{base}/api/app/quit", method="POST", data=b"{}",
+                                              headers={"X-Mantissa-App": "secret-app-token-123456",
+                                                       "Content-Type": "application/json"})
+                qout = json.loads(urllib.request.urlopen(qreq, timeout=5).read())
+                self.assertTrue(qout["stopping"])
+                self.assertTrue(board.app_quit.is_set())
+            finally:
+                srv.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

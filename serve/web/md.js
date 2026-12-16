@@ -84,6 +84,11 @@ export const isHtmlCode = (lang, code) => ["html", "htm", "xhtml"].includes((lan
 // still being written, "12 lines so far" and Writing instead of the buttons; the lines numbered in a gutter that stays
 // put when the code scrolls sideways (hidden when the lines wrap, or on a phone, which wraps them from the start)
 const narrow = () => typeof matchMedia === "function" && matchMedia("(max-width: 640px)").matches;
+const spinPhase = () => {
+  const period = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches ? 2400 : 800;
+  const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+  return `-${((now % period) / 1000).toFixed(3)}s`;
+};
 export function codeBlock(lang, code, complete = true) {
   const l = (lang || "").trim().split(/\s+/)[0] || "";
   const btn = (attr, name, title, on) =>
@@ -92,7 +97,7 @@ export function codeBlock(lang, code, complete = true) {
   const actions = complete ? (isHtmlCode(l, code) ? btn("data-code-preview", "eye", "Preview this page") : "") +
     btn("data-code-wrap", "wrap", "Wrap long lines", wrap) + btn("data-code-download", "download", "Download as a file") +
     `<button type="button" class="code__btn code__btn--label" data-code-copy aria-label="Copy the code">${ico("copy")}<span>Copy</span></button>`
-    : `<span class="code__writing"><span class="spin" aria-hidden="true"></span>Writing</span>`;
+    : `<span class="code__writing"><span class="spin" style="animation-delay:${spinPhase()}" aria-hidden="true"></span>Writing</span>`;
   const lines = n ? `<span class="code__lines num">${n} line${n === 1 ? "" : "s"}${complete ? "" : " so far"}</span>` : "";
   let gut = "";
   for (let i = 1; i <= n; i++) gut += i < n ? `${i}\n` : i;

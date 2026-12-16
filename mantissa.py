@@ -2153,13 +2153,21 @@ def after_server(rc: int, a) -> int:
         config, why = Path(note["config"]), note.get("why")
         port = note.get("port") or port
     if why == "tune":
-        # the Models page's Tune for this PC: the server has ended and given the card back - measured now, here
-        # (setup.calibrate_config writes what it keeps into the config), then the model starts with it
+        # the Models page's Tune for this PC: the server has ended and given the card back - measured now with the
+        # live tuning screen (all steps upfront, dynamic ETA, no time cutoff, safe Cancel), then the model starts again
         say()
         say(f"  Tuning {config.name} for this PC from the dashboard ...")
         if S.UI is not None:
             S.UI.step(10, "tuning for this PC")
-        S.calibrate_config(config)
+        ready_note = os.environ.get("MANTISSA_APP_READY")
+        if ready_note:
+            import tune_web
+            _, app_quit = tune_web.run_live(config, S.calibrate_config, ready_path=ready_note,
+                                            app_token=os.environ.get("MANTISSA_APP_TOKEN", ""))
+            if app_quit:
+                return 0
+        else:
+            S.calibrate_config(config, budget_s=None)
     # Mantissa for Windows starts with no model loaded (--start-unloaded): one not loaded yet stays so when its settings
     # or the address changed; a switch loads the model chosen
     if os.environ.get("MANTISSA_START_UNLOADED") == "1" and not note.get("unloaded"):

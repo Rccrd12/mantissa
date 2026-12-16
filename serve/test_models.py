@@ -389,29 +389,58 @@ class Page(Served):
         s, b = self.req("POST", "/api/models/switch", {"file": self.other.name})
         self.assertEqual(s, 400)                                              # (already starting again)
 
-    def test_tune_restarts_into_the_tuning(self):
-        """Tune for this PC: only the running model, only where Mantissa starts again by itself; then the server ends
-        with RESTART_EXIT and leaves mantissa.py the note "tune" (it measures, then starts the same config)."""
-        s, b = self.req("POST", "/api/models/tune", {"file": self.cfg.name})
-        self.assertEqual(s, 400)                                              # (this server can't restart by itself)
-        self.assertIn("setup", b["error"]["message"])
-        os.environ["MANTISSA_RESTART_ON_UPDATE"] = "1"
+    def test_tune_runs_live_in_process_and_cancels(self):
+        """Tune for this PC runs in-process over the Models page: only the running model, reports live status with
+        pre-populated steps from second 0, returns 503 on /v1/* while tuning, refuses a second tune, and cancels cleanly."""
+        import threading
+        import setup as SU
         s, b = self.req("POST", "/api/models/tune", {"file": self.other.name})
         self.assertEqual(s, 400)                                              # (not the model running)
-        with mock.patch.object(SV.os, "_exit") as ex, mock.patch.object(self.svc, "close_for_restart"):
+
+        entered = threading.Event()
+        def fake_cancel_cal(p, on_progress=None, cancel=None, budget_s="default"):
+            self.assertIsNone(budget_s)
+            if on_progress:
+                on_progress({"phase": "running", "step_index": 2, "step_count": 7, "frac": 0.2, "eta_s": 120})
+            entered.set()
+            assert cancel is not None
+            cancel.wait(5.0)
+            return False
+
+        with mock.patch.object(SU, "calibrate_config", side_effect=fake_cancel_cal):
             s, b = self.req("POST", "/api/models/tune", {"file": self.cfg.name})
+            self.assertEqual((s, b["live"], b["restarts"]), (202, True, False))
+            self.assertEqual(len(b["tuning"]["steps"]), 7)                    # (all Qwen steps shown from second 0)
+            self.assertTrue(entered.wait(5.0))
+            s2, st = self.req("GET", "/api/models/tune/status")
+            self.assertEqual((s2, st["phase"], st["step_index"]), (200, "running", 2))
+            s3, _ = self.req("POST", "/api/models/tune", {"file": self.cfg.name})
+            self.assertEqual(s3, 400)                                         # (already tuning)
+            s4, e4 = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(s4, 503)
+            self.assertIn("tuning", e4["error"]["message"].lower())
+            s5, c5 = self.req("POST", "/api/models/tune/cancel", {})
+            self.assertEqual((s5, c5["cancelling"]), (200, True))
             for _ in range(50):
-                if ex.called:
+                _, st = self.req("GET", "/api/models/tune/status")
+                if st["phase"] == "cancelled":
                     break
                 time.sleep(0.05)
-        self.assertEqual((s, b["restarts"]), (202, True))
-        ex.assert_called_once_with(SV.RESTART_EXIT)
-        note = json.loads((self.d / M.SWITCH_FILE).read_text())
-        self.assertEqual((note["why"], Path(note["config"]).name), ("tune", self.cfg.name))
-        s, b = self.req("POST", "/api/models/tune", {"file": self.cfg.name})
-        self.assertEqual(s, 400)                                              # (already starting again)
+            self.assertEqual(st["phase"], "cancelled")
+
+        # A completed run transitions cleanly to phase="done"
+        with mock.patch.object(SU, "calibrate_config", return_value=True):
+            s, b = self.req("POST", "/api/models/tune", {"file": self.cfg.name})
+            self.assertEqual((s, b["live"]), (202, True))
+            for _ in range(50):
+                _, st = self.req("GET", "/api/models/tune/status")
+                if st["phase"] == "done":
+                    break
+                time.sleep(0.05)
+            self.assertEqual((st["phase"], st["frac"]), ("done", 1.0))
 
     def test_the_last_tuning_is_listed(self):
+        import threading
         import setup as SU
         with mock.patch.object(SU, "saved_calibration", return_value={"settings": {"--pool-workers": "5"},
                                                                       "tok_s": 62.0, "date": "2026-12-09"}):
@@ -433,6 +462,7 @@ class Page(Served):
     def test_reset_tuning(self):
         """Reset to defaults: what a tuning sets back to the product defaults, its record dropped and forgotten for this
         PC; the running model starts again with them where Mantissa can restart by itself."""
+        import threading
         import setup as SU
         cfg = json.loads(self.cfg.read_text())
         cfg["args"] += ["--pcie-frac", "0.35", "--pool-workers", "5"]
@@ -468,6 +498,7 @@ class Page(Served):
     def test_undo_tuning(self):
         """Undo this tuning: what the last tuning changed goes back as it was before it (an earlier tuning's PCIe share
         it did not confirm), remembered so for this PC; not once the settings changed since."""
+        import threading
         import setup as SU
         cfg = json.loads(self.cfg.read_text())
         cfg["args"] += ["--spec-min-p", "0.5"]
@@ -1112,6 +1143,38 @@ class Quants(Served):
         self.assertNotIn("auto", M.choices(cfg)["draft"])
         with self.assertRaisesRegex(ValueError, "DFlash 2"):
             M.apply(cfg, {"draft": "auto"})
+
+    def test_quant_label_reads_manifest_written_after_start(self):
+        """A Qwen model added by the setup subprocess writes its manifest into tools/qwen after the server started:
+        listing() and quant_label() register it immediately instead of showing the raw qwen4-35b-hf-... key."""
+        key = "qwen4-35b-hf-testorg-qwen3.8-flash-next-gsq-rco-iq2_xs"
+        qdir = self.d / "tools" / "qwen"
+        qdir.mkdir(parents=True, exist_ok=True)
+        man = qdir / f"download_qwen4_35b_{key[len('qwen4-35b-'):]}.json"
+        man.write_text(json.dumps({
+            "key": key, "external": True, "publisher": "TestOrg",
+            "variant": "Qwen3.8-Flash-Next-GSQ-RCO", "name": "TestOrg-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS",
+            "model": "Qwen3.8-Flash-Next", "quant": "IQ2_XS",
+            "files": {"a.gguf": [1000, "00"]}, "ngram": "a.gguf",
+        }), encoding="utf-8")
+        p = qwen_cfg(self.d, name="mantissa-qwen3.8-flash-next.json", model_name="qwen3.8-flash-next")
+        cfg = json.loads(p.read_text())
+        cfg["installer"].update(qwen_quant=key, shown="Qwen3.8-Flash-Next")
+        p.write_text(json.dumps(cfg, indent=1))
+        try:
+            with mock.patch.object(M, "machine_gpus", return_value=[]):
+                found = next(m for m in M.listing(self.d, None)["models"] if m["file"] == p.name)
+            self.assertEqual(found["quant"], "TestOrg GSQ-RCO IQ2_XS")
+            self.assertEqual(found["shown"], "Qwen3.8-Flash-Next")
+            self.assertEqual(mantissa_quants.shown("qwen", key), "Qwen3.8-Flash-Next · TestOrg GSQ-RCO IQ2_XS")
+            self.assertEqual(mantissa_quants.config_label(cfg), "Qwen3.8-Flash-Next · TestOrg GSQ-RCO IQ2_XS")
+        finally:
+            mantissa_quants.QWEN4_QUANTS.pop(key, None)
+            mantissa_quants.QWEN4_EXTERNAL.discard(key)
+            mantissa_quants.QWEN4_MAKERS.pop(key, None)
+            mantissa_quants.QWEN4_FOLDERS.pop(key, None)
+            mantissa_quants.QWEN4_MODELS.pop(key, None)
+            mantissa_quants.OTHERS.pop(("qwen", key), None)
 
 
 if __name__ == "__main__":
