@@ -1,0 +1,81 @@
+# The branch `test`: main with every open pull request of this repository that is not a draft merged in, in number
+# order, as one commit on main - what tools/sync_test_branch.py puts in an installed Mantissa for Windows, so a tester sees
+# the work in progress with F5 or a restart, and no build.  A pull request that conflicts with those before it is
+# left out.  docs/TEST-BUILD.json in the branch says which went in, at which commit.  The workflows stay main's.
+# Made again after a push to main, a pull request's change, every 15 minutes (a stacked pull request's branch has no
+# copy of this workflow until it merges main) and "Run workflow".
+name: test-branch
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, closed]
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: test-branch
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # (a fork's pull request gets no write token: the schedule takes it up)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Merge the open pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "mantissa test branch"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          main=$(git rev-parse HEAD)
+          prs=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" \
+            --jq "[.[] | select(.draft | not) | select(.head.repo.full_name == \"$GITHUB_REPOSITORY\")] | sort_by(.number)")
+          merged="[]"; left="[]"
+          for i in $(seq 0 $(( $(echo "$prs" | jq length) - 1 ))); do
+            pr=$(echo "$prs" | jq ".[$i] | {number, title, sha: .head.sha}")
+            n=$(echo "$pr" | jq -r .number); sha=$(echo "$pr" | jq -r .sha)
+            git fetch -q origin "$sha"
+            if git merge -q --no-ff --no-edit -m "test: #$n" "$sha"; then
+              merged=$(echo "$merged" | jq ". + [$pr]")
+            else
+              git merge --abort
+              left=$(echo "$left" | jq ". + [$pr]")
+              echo "::warning::#$n conflicts with main and the pull requests before it: left out of the test branch"
+            fi
+          done
+          # one commit on main, with main's workflows (a pull request's workflow changes are not the app's)
+          git rm -rq --cached .github
+          rm -rf .github
+          git checkout "$main" -- .github
+          jq -n --arg main "$main" --argjson merged "$merged" --argjson left "$left" \
+            '{main: $main, merged: $merged, left_out: $left}' > docs/TEST-BUILD.json
+          git add docs/TEST-BUILD.json
+          list=$(echo "$merged" | jq -r 'map("#\(.number)") | join(" ")')
+          commit=$(git commit-tree "$(git write-tree)" -p "$main" -m "test: main ${main:0:7} with ${list:-no pull request}")
+          old=$(git ls-remote origin refs/heads/test | cut -f1)
+          if [ -n "$old" ] && git fetch -q origin test && [ "$(git rev-parse "$old^{tree}")" = "$(git rev-parse "$commit^{tree}")" ] \
+             && [ "$(git rev-parse "$old^")" = "$main" ]; then
+            echo "the test branch is already this"; exit 0
+          fi
+          git push -f origin "$commit:refs/heads/test"
+          {
+            echo "### test: main ${main:0:7} with"
+            echo
+            echo "$merged" | jq -r '.[] | "- #\(.number) \(.title), at \(.sha[0:7])"'
+            echo "$left" | jq -r '.[] | "- **#\(.number) \(.title): left out, it conflicts with those above**"'
+          } >> "$GITHUB_STEP_SUMMARY"

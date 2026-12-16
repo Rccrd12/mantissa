@@ -46,6 +46,10 @@ of its log (the `.log` next to your config).
   the server tests, and the installer and tools tests. A pull request is merged only when they pass.
 - **Before merging, we build the engines** and check on a GPU that both models give the same tokens as before (greedy)
   and decode and read prompts at least as fast.
+- **Trying the work in progress on Windows:** the branch `test` is main with every open pull request merged in
+  (`.github/workflows/test-branch.yml`). In an installed Mantissa for Windows, `tools/sync_test_branch.py` takes its
+  page, server and setup files, and `--revert` puts the release's back. A change to the engine needs a build:
+  windows-release's "Run workflow" with `prs` set to `all` or to the pull requests' numbers.
 - **Areas where help is welcome:**
   - decode speed on 8 to 16 GB cards;
   - Windows with NVIDIA GPUs;
