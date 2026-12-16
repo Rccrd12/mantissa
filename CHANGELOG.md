@@ -17,14 +17,9 @@ repository's git history and on Project Maya's releases page.
 
 **Qwen3.8-Flash-Next from Hugging Face runs as its own model on the Qwen4 engine.** Setting up `Qwen3.8-Flash-Next` from Hugging Face or a local GGUF gives it its own name, row, config (`mantissa-qwen3.8-flash-next.json`) and MTP drafter without overwriting `Qwen4-35B-A3B`. The Models page shows its readable quant label immediately after setup and closes/clears the Add a model panel once setup finishes.
 
-**Tune for this PC says what it found, and can be undone.** When the tuning ends, the Models page shows its result: the
-speed with what was kept against the defaults, what changed in the engine settings, each value tried and the final
-check, or why it did not finish. Before, the page reloaded with nothing said, and a tuning that put an earlier one's PCIe
-share back to the default looked like nothing had changed. **Undo this tuning**, in the result, puts back what it
-changed. **See result** and **Reset to defaults** sit beside Tune now in the Engine settings; Reset puts what a tuning
-sets back to the defaults, forgets the tuning for this PC and restarts the model.
+**Tune for this PC runs live over the Models page, shows every step and ETA, and can be cancelled or undone.** Clicking **Tune for this PC** unloads the model temporarily and opens a live progress overlay right over the Models page (keeping your sidebar and chats visible behind it): every step is listed from second 0 with per-step remaining time and finish estimates, live baseline vs. best `tok/s`, no artificial timeout cutoff, and a **Cancel tuning** button that stops cleanly leaving your previous settings untouched. When tuning finishes, the model reloads automatically and the Models page shows its full result: speed before and after, what changed, each value tried, and **Undo this tuning** / **Reset to defaults**.
 
-**Code blocks keep line numbers aligned to the end.** Long code blocks in chat answers keep their line numbers lined up with every line through the end of the block.
+**Code blocks keep line numbers aligned and the Writing spinner smooth.** Long code blocks in chat answers keep their line numbers lined up through the end of the block, and the **Writing** spinner in the code-block header keeps its animation phase synchronized while tokens stream.
 
 ## 2.0.3 (2026-12-15)
 

@@ -759,20 +759,31 @@ def hardware_key(cfg: dict) -> str:
                      cfg.get("model_name", "?"), ctx, "images" if "--vision" in a else "text"])
 
 
-def calibrate_config(cfg_path: Path) -> bool:
+def calibrate_config(cfg_path: Path, on_progress=None, cancel=None, budget_s="default") -> bool:
     """Measure the engine's hardware-dependent settings on this PC (tools/calibrate.py), write them into the run
     config and remember them per PC and model in the settings file, so an update or a reinstall keeps them.  The
     config keeps what this tuning found (installer.tuned: the speed before and after, what was tried and changed, or
-    why it did not finish), for the Models page."""
+    why it did not finish), for the Models page.  When `cancel` is set, nothing is written to the config and False is
+    returned.  `budget_s=None` runs every step without a time cutoff (the live tuning screen)."""
     sys.path.insert(0, str(ROOT / "tools"))
     import calibrate as CAL
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     say()
     say("  Tuning Mantissa for this PC: the output speed is measured with a few engine settings (the CPU threads, and")
-    say("  for some models the CPU lane, the PCIe share or the drafter). About 5 minutes; the PC is busy meanwhile.")
+    say("  for some models the CPU lane, the PCIe share or the drafter). The PC is busy meanwhile.")
     when = {"date": time.strftime("%Y-%m-%d"), "time": round(time.time())}
+    kw = {}
+    if on_progress is not None:
+        kw["on_progress"] = on_progress
+    if cancel is not None:
+        kw["cancel"] = cancel
+    if budget_s != "default":
+        kw["budget_s"] = budget_s
     try:
-        res = CAL.run(cfg, say=say)
+        res = CAL.run(cfg, say=say, **kw)
+    except CAL.Cancelled:
+        say("  Tuning cancelled: your previous settings stay untouched.")
+        return False
     except Exception as e:                             # never stops an install: the defaults stay
         warn(f"the tuning did not finish ({e}): the default settings stay")
         cfg.setdefault("installer", {})["tuned"] = {**when, "failed": str(e)[:300]}
