@@ -3576,9 +3576,12 @@ class Service:
         before is kept beside it, <config>.prev) - and Mantissa starts again with it, as a switch or saved settings do."""
         if self.pull_slot().busy():                      # (the setup may be writing the same config)
             raise ValueError("a model is downloading or being set up; switch when it is done")
-        p = next((c for c in models.config_paths(self.models_root()) if models.family(models.read(c)) == "qwen"), None)
-        if p is None:
-            raise ValueError("no Qwen4 config here to point at it: set it up from Add a model")
+        want = next((q["model"] for q in models.downloaded_quants(self.models_root()) if q["id"] == str(key or "")),
+                    None)
+        p = next((c for c in models.config_paths(self.models_root()) if models.family(models.read(c)) == "qwen" and
+                  (models.read(c).get("model_name") or "qwen4-35b-a3b") == (want or "qwen4-35b-a3b")), None)
+        if p is None:                                    # (a quant of another model: from that model's config only)
+            raise ValueError("no config of this model here to point at it: set it up from Add a model")
         cfg = models.read(p)
         new = models.quant_config(cfg, self.models_root(), str(key or ""))   # (a ValueError: why not)
         self._restart_busy()

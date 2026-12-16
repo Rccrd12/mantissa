@@ -697,6 +697,53 @@ class Qwen4(unittest.TestCase):
                                                          self.d, d, None, Q4, d / "g2.gguf", None, "int8").read_text())["args"]
         self.assertEqual((args[args.index("--spec") + 1], "--spec-min-p" in args), ("2", False))
 
+    def test_another_model_of_the_engine(self):
+        """Qwen3.8-Flash-Next added from Hugging Face (its manifest's model): its own MTP layer pinned (unsloth's, the
+        file measured on the laptop), its own config beside Qwen4's, served under its own name."""
+        m = mantissa.qwen_mtp_model(mantissa.ROOT / "tools" / "qwen" / Q.QWEN_MTP_MANIFESTS["Qwen3.8-Flash-Next"])
+        self.assertEqual((m["repo"], m["revision"], m["folder"], m["name"]),
+                         ("unsloth/Qwen3.8-Flash-Next-GGUF", "d96201194f103c906994f283f504209dc8d2a10c", "",
+                          "Qwen3.8-Flash-Next-MTP"))
+        self.assertEqual(m["sha256"], {"mtp-Qwen3.8-Flash-Next-Q8_0.gguf":
+                                       "58a47d6a216307e9b97172d5bfdc3436a8994b632f5e436b9bb6edf8951da8d1"})
+        key = "qwen4-35b-hf-ista-daslab-qwen3.8-flash-next-gsq-rco-iq2_xs"
+        man = self.d / "tools" / "qwen" / Q.qwen4_manifest_name(key)
+        man.parent.mkdir(parents=True)
+        man.write_text(json.dumps({"key": key, "external": True, "publisher": "ISTA-DASLab", "quant": "IQ2_XS",
+                                   "variant": "Qwen3.8-Flash-Next-GSQ-RCO", "model": "Qwen3.8-Flash-Next",
+                                   "name": "ISTA-DASLab-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS", "repo": "x/y",
+                                   "revision": "r", "ngram": "g2.gguf", "shape": {"layers": 48, "experts": 512},
+                                   "files": {"g1.gguf": [1, "a"], "g2.gguf": [1, "b"]}}))
+        for table in (Q.QWEN4_QUANTS, Q.OTHERS, Q.QWEN4_MAKERS, Q.QWEN4_FOLDERS, Q.QWEN4_MODELS, mantissa.QWEN_UNSLOTH):
+            self.addCleanup(lambda t=table, c=dict(table): (t.clear(), t.update(c)))
+        ext, nr, qq = set(Q.QWEN4_EXTERNAL), Q.QWEN4_NOT_RECOMMENDED, mantissa.QWEN_QUANTS
+        self.addCleanup(lambda: (Q.QWEN4_EXTERNAL.clear(), Q.QWEN4_EXTERNAL.update(ext)))
+        self.addCleanup(lambda: setattr(Q, "QWEN4_NOT_RECOMMENDED", nr))
+        self.addCleanup(lambda: (setattr(mantissa, "QWEN_QUANTS", qq), setattr(mantissa, "QWEN_KEYS", qq)))
+        Q.qwen4_hf_register(man.parent)
+        with patch.object(mantissa, "ROOT", self.d):
+            mantissa.qwen_sync()
+            self.assertEqual(mantissa.profile_dims(key), (48, 512))
+        d = self.d / "ISTA-DASLab-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS"
+        pack = d / "pack"
+        (pack / "tokenizer").mkdir(parents=True)
+        (pack / "mtp").mkdir()
+        (pack / "mtp" / "dense.txt").write_text("x")
+        a = type("A", (), dict(port=None, env=[], host=None, api_key=None))()
+        with patch.object(mantissa, "ROOT", self.d), patch.object(mantissa, "write_run_script", lambda *x: self.d / "run"):
+            p = mantissa.write_config_qwen(a, {"gpus": [{"index": 0}]}, {}, pack, d / "g1.gguf", 65536, self.d, d,
+                                           None, key, d / "g2.gguf", None, "int8")
+        c = json.loads(p.read_text())
+        self.assertEqual((p.name, c["model_name"], c["installer"]["shown"]),
+                         ("mantissa-qwen3.8-flash-next.json", "qwen3.8-flash-next", "Qwen3.8-Flash-Next"))
+        self.assertNotIn("--dflash2", c["args"])
+        self.assertNotIn("vision", c)
+        self.assertFalse((self.d / "mantissa-qwen4-35b.json").exists())     # (Qwen4's config is not this one)
+        prof = self.d / "profile.bin"
+        prof.write_bytes(b"STRP" + __import__("struct").pack("<5I", 1, 48, 512, 0, 0))
+        self.assertEqual(mantissa.profile_shape(prof), (48, 512))
+        self.assertIsNone(mantissa.profile_shape(self.d / "none.bin"))
+
     def test_manifest_pinned(self):
         m = mantissa.qwen_entry(Q4)
         self.assertEqual((m["repo"], m["revision"], m["folder"]), ("unsloth/Qwen4-35B-A3B-GGUF", Q4_REV, "UD-Q4_K_S"))

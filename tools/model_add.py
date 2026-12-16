@@ -29,13 +29,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hf_quant  # noqa: E402
+import mantissa_quants as Q  # noqa: E402
 
 # the architectures with a setup of their own, by the family that sets them up
 FAMILY_OF_ARCH = {"qwen4exp": "qwen", "gemma4": "gemma4", "inkling2": "ik2", "inkling2_loop": "ik2"}
 FAMILY_SHOWN = {"qwen": "Qwen4-35B-A3B", "gemma4": "Gemma 4 26B-A4B", "ik2": "Inkling 2 Mini"}
-# the shape that makes a qwen4exp file Qwen4-35B-A3B (40 layers, 256 experts): another of the same architecture
-# (Qwen3.8-Flash-Next, 48 layers of 512 experts) goes to the same setup under its own name
-QWEN4_SHAPE = {"layers": 40, "experts": 256}
 # the architectures besides Gemma 4 the MoE engine was checked on against llama.cpp (gemma4_main.cu's kChecked)
 MOE_CHECKED = ("qwen3moe", "deepseek2")
 # the engine each family runs on, as users see it
@@ -93,9 +91,10 @@ def model_name(c: dict, repo: str | None = None, path: str | None = None) -> str
 
 
 def shown_name(fam: str | None, c: dict, repo: str | None = None, path: str | None = None) -> str:
-    """The name the Models page shows: the family's own model's, when the file is that model, else model_name()."""
-    if fam == "qwen" and any(c.get(k) != n for k, n in QWEN4_SHAPE.items()):
-        return model_name(c, repo, path)
+    """The name the Models page shows: the family's own model's, when the file is that model; another model of the
+    Qwen4 engine (Qwen3.8-Flash-Next: mantissa_quants.qwen_model_of) by its base name; else model_name()."""
+    if fam == "qwen" and Q.qwen_model_of(c) != Q.QWEN4_NAME:
+        return str(c.get("basename") or model_name(c, repo, path))
     return FAMILY_SHOWN.get(fam) or model_name(c, repo, path)
 
 

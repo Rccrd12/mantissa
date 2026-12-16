@@ -40,6 +40,7 @@ import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -172,7 +173,7 @@ QWEN4_MTP_MANIFEST = ROOT / "tools" / "qwen" / "download_qwen4_mtp.json"
 # (Q.qwen4_manifest_name).  All are served under the same name; their second shard, the n-gram table, is the same file
 # in all of them (one sha256: linked, not downloaded again).
 QWEN_UNSLOTH = {key: (Q.QWEN4_FOLDERS.get(key, f"Qwen4-35B-A3B-{quant}"), ROOT / "tools" / "qwen" /
-                      Q.qwen4_manifest_name(key), QWEN4_MODEL_NAME)
+                      Q.qwen4_manifest_name(key), Q.qwen_model_id(key))
                 for key, quant in Q.QWEN4_QUANTS.items()}
 QWEN_QUANTS = tuple(QWEN_UNSLOTH)      # (the setup's menu, smallest first, and what --qwen-quant takes)
 QWEN_KEYS = QWEN_QUANTS
@@ -3982,7 +3983,9 @@ def qwen_entry(quant: str = QWEN4) -> dict:
             "experts_gib": float(man.get("experts_gib") or 0) or None,
             "contexts": man.get("contexts"), "vision": man.get("vision"),
             "external": bool(man.get("external")), "local": man.get("local"), "gated": bool(man.get("gated")),
-            "publisher": man.get("publisher", "unsloth"), "license": man.get("license")}
+            "publisher": man.get("publisher", "unsloth"), "license": man.get("license"),
+            "model": man.get("model") or Q.QWEN4_NAME, "shape": man.get("shape"),
+            "context_trained": man.get("context_trained")}
 
 
 def qwen_kv_gb(ctx: int, quant: str = QWEN4, kv: str = QWEN_KV) -> float:
@@ -4465,6 +4468,9 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
             (pack / PACK_SOURCES).write_text(json.dumps(rec, indent=1), encoding="utf-8")
         ok("pack: ready" if in_window() else f"pack already built: {pack}")
         qwen4_draft_vocab(pack, files[0], env=env)
+        shape = profile_shape(pack / "expert-profile.bin")
+        if shape is not None and shape != profile_dims(quant):   # (a pack of another model of the engine built as
+            write_profile(pack, quant)                          # Qwen4's before 2.0.4: its own layers and experts)
         return pack
     if not os.access(d, os.W_OK):
         fail(f"{d} is not writable: the pack is written next to the GGUF file")
@@ -4481,14 +4487,36 @@ def qwen_pack_step(a, d: Path, files: list, llama: Path, mtp_gguf: Path | None =
         fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
     build_mtp(pack, src, files[0], mtp_layer, env)
     qwen4_draft_vocab(pack, files[0], env=env, force=True)
-    run([sys.executable, str(ROOT / "tools" / "make_profile.py"),       # every pair ranked, interleaved across the
-         "--out", str(pack / "expert-profile.bin")])                    # layers (40 x 256: the decode windows need one)
+    write_profile(pack, quant)
     stamp_pack(pack, files)
     rec = read_json(pack / PACK_SOURCES)
     rec["tools"] = tools
     (pack / PACK_SOURCES).write_text(json.dumps(rec, indent=1), encoding="utf-8")
     ok("pack: built" if in_window() else f"pack: {pack}")
     return pack
+
+
+def profile_dims(quant: str) -> tuple:
+    """(layers, experts) of the model a Qwen quant is of: Qwen4-35B-A3B's 40 x 256, another's from its manifest."""
+    shape = qwen_entry(quant).get("shape") or {}
+    return (int(shape.get("layers") or Q.QWEN4_SHAPE["layers"]), int(shape.get("experts") or Q.QWEN4_SHAPE["experts"]))
+
+
+def profile_shape(path: Path) -> tuple | None:
+    """(layers, experts) an expert profile ranks (tools/make_profile.py's header), or None."""
+    try:
+        blob = path.read_bytes()[:16]
+        return tuple(struct.unpack_from("<2I", blob, 8)) if blob[:4] == b"STRP" and len(blob) == 16 else None
+    except OSError:
+        return None
+
+
+def write_profile(pack: Path, quant: str) -> None:
+    """The pack's expert profile (tools/make_profile.py): every pair of the model's layers and experts ranked,
+    interleaved across the layers (40 x 256 for Qwen4-35B-A3B: the decode windows need one)."""
+    nl, ne = profile_dims(quant)
+    run([sys.executable, str(ROOT / "tools" / "make_profile.py"), "--out", str(pack / "expert-profile.bin"),
+         "--n-layer", str(nl), "--n-expert", str(ne)])
 
 
 def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int, models: Path, d: Path,
@@ -4545,7 +4573,8 @@ def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int,
     kept = keep_args(old_args, args, ("--mtp-max-t", "--vram-reserve-mib", "--pool-workers",
                                       "--experts-from-gguf", "--ple-io", "--dflash2", "--dflash2-vocab",
                                       "--dflash2-t", "--dflash2-weights", "--dflash2-tap"))
-    inst = {"family": "qwen", "quant": QWEN_UNSLOTH[quant][0], "qwen_quant": quant}
+    inst = {"family": "qwen", "quant": QWEN_UNSLOTH[quant][0], "qwen_quant": quant,
+            **({"shown": Q.qwen_model(quant)} if Q.qwen_model(quant) != Q.QWEN4_NAME else {})}   # (its own name)
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup: its card's)
     cfg = {"exe": str(EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            "model_name": QWEN_UNSLOTH[quant][2],
@@ -4873,22 +4902,26 @@ def qwen_dflash2_step(a, pc: dict, models: Path) -> Path | None:
     return dd
 
 
-def qwen_mtp_model() -> dict | None:
-    """Qwen's updated MTP layer (QWEN4_MTP_MANIFEST) as offer_download's form, or None when it is not there."""
-    man = read_json(QWEN4_MTP_MANIFEST)
+def qwen_mtp_model(manifest: Path = QWEN4_MTP_MANIFEST) -> dict | None:
+    """Qwen's updated MTP layer (QWEN4_MTP_MANIFEST, or another model's MTP layer) as offer_download's form, or None
+    when it is not there."""
+    man = read_json(manifest)
     if not man.get("files") or not man.get("repo") or not man.get("revision"):
         return None
     return {"about": man.get("about") or "the MTP layer of Qwen4-35B-A3B",
             "repo": man["repo"], "revision": man["revision"], "folder": man.get("folder", ""),
             "files": {k: v[0] for k, v in man["files"].items()}, "sha256": {k: v[1] for k, v in man["files"].items()},
-            "download_gb": sum(v[0] for v in man["files"].values()) / 1e9, "layer": man.get("layer") or "updated"}
+            "download_gb": sum(v[0] for v in man["files"].values()) / 1e9, "layer": man.get("layer") or "updated",
+            "name": man.get("name")}
 
 
-def qwen_mtp_step(a, models: Path) -> tuple:
+def qwen_mtp_step(a, models: Path, model: str = Q.QWEN4_NAME) -> tuple:
     """Qwen's updated MTP layer (<models folder>/QWEN4_MTP_DIR/mtp-Qwen4-35B-A3B-Q8_0.gguf, the same for every quant),
     found on the PC as the model is (find_on_pc), else downloaded after a yes (or --yes) like the model: (the file, the layer's
     date), or (None, None) - said why - when it is skipped (--mtp-from-model) or not downloaded: the MTP drafter is then
     built from the MTP layer in the quant's own shard 1, the one before Qwen's update."""
+    if model != Q.QWEN4_NAME:
+        return other_mtp_step(a, models, model)
     if getattr(a, "mtp_from_model", False):
         ok("MTP layer: the model's own (--mtp-from-model)")
         return None, None
@@ -4911,6 +4944,28 @@ def qwen_mtp_step(a, models: Path) -> tuple:
     ok("MTP layer: Qwen's update of " + m["layer"] if in_window() else
        f"MTP layer: Qwen's update of {m['layer']}: {files[0]} ({m['download_gb']:.1f} GB)")
     return files[0], m["layer"]
+
+
+def other_mtp_step(a, models: Path, model: str) -> tuple:
+    """Another model of the Qwen4 engine's MTP layer (Q.QWEN_MTP_MANIFESTS: Qwen3.8-Flash-Next's, a GGUF of the layer
+    alone, for quants that carry none), found on the PC or downloaded after a yes like the model: (the file, None), or
+    (None, None) when the model has no such file listed - the drafter is then built from its files' own NextN block."""
+    name = Q.QWEN_MTP_MANIFESTS.get(model)
+    m = qwen_mtp_model(ROOT / "tools" / "qwen" / name) if name else None
+    if m is None:
+        return None, None
+    dd = models / (m.get("name") or f"{model}-MTP")
+    files = [dd / n for n in m["files"]]
+    find_on_pc(a, [(f, m) for f in files])
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, f"{model}'s MTP layer", dd, files, m,
+                                                                      addon=True):
+        fail(f"{model}'s MTP layer was not downloaded: its drafter is built from it", f"run {ME} --setup again")
+    for f in files:
+        if not sha256_checked(f, m["sha256"][f.name]):
+            f.unlink(missing_ok=True)
+            fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
+    ok(f"MTP layer: {model}'s" if in_window() else f"MTP layer: {model}'s, {files[0]} ({m['download_gb']:.1f} GB)")
+    return files[0], None
 
 
 def qwen_langfix_step(a, models: Path, old: dict) -> Path | None:
@@ -5091,10 +5146,9 @@ def qwen_sync() -> None:
     """QWEN_UNSLOTH, QWEN_QUANTS and QWEN_KEYS with every quant mantissa_quants knows (the files read from Hugging Face
     by a setup here too: Q.qwen4_hf_register)."""
     global QWEN_QUANTS, QWEN_KEYS
-    for key, quant in Q.QWEN4_QUANTS.items():
-        if key not in QWEN_UNSLOTH:
-            QWEN_UNSLOTH[key] = (Q.QWEN4_FOLDERS.get(key, f"Qwen4-35B-A3B-{quant}"),
-                                 ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key), QWEN4_MODEL_NAME)
+    for key, quant in Q.QWEN4_QUANTS.items():          # (a manifest written again: its folder and model as it says)
+        QWEN_UNSLOTH[key] = (Q.QWEN4_FOLDERS.get(key, f"Qwen4-35B-A3B-{quant}"),
+                             ROOT / "tools" / "qwen" / Q.qwen4_manifest_name(key), Q.qwen_model_id(key))
     QWEN_QUANTS = QWEN_KEYS = tuple(QWEN_UNSLOTH)
 
 
@@ -5227,21 +5281,29 @@ def qwen_external(repo: str, quant: str) -> str:
         fail(f"{repo}'s {hit} would not run here: " + "; ".join(problems), "choose another file")
     org, variant = repo.split("/", 1)[0], Q.repo_model(repo)
     key = Q.qwen4_hf_key(hit, repo)
+    model = Q.qwen_model_of(c)
     size = sum(v[0] for v in m["files"].values())
     types = sorted(c.get("types") or {})
     ok(f"{repo} {hit}: {size / 1e9:.1f} GB, its header checked - not tried by Mantissa yet")
     warn(EXTERNAL_NOTE)
     base = read_json(QWEN_UNSLOTH[QWEN4][1])
+    qwen4 = model == Q.QWEN4_NAME
+    # (another model: its folder by its repository - one set up before keeps the folder it has, its files are there)
+    folder = f"Qwen4-35B-A3B-{org}-{variant}-{hit}" if qwen4 else \
+        Q.QWEN4_FOLDERS.get(key) or f"{org}-{re.sub(r'[-_.]?gguf$', '', repo.split('/', 1)[1], flags=re.I)}-{hit}"
     return write_external(key, {
-        "_": f"Qwen4-35B-A3B as {org} publishes it ({repo}, {hit}), read by the setup from the Hugging Face API (at "
+        "_": f"{model} as {org} publishes it ({repo}, {hit}), read by the setup from the Hugging Face API (at "
              f"{m['revision']}; each sha256 the file's LFS oid) and its header checked by tools/hf_quant.py: not made by "
-             "unsloth, not tried by Mantissa.  The n-gram table: the file that holds it.  The vision tower: unsloth's.",
+             "unsloth, not tried by Mantissa.  The n-gram table: the file that holds it.  " +
+             ("The vision tower: unsloth's." if qwen4 else "Its own model on the Qwen4 engine: no image encoder."),
         "key": key, "external": True, "publisher": org, "variant": variant,
-        "name": f"Qwen4-35B-A3B-{org}-{variant}-{hit}", "model": "Qwen4-35B-A3B", "quant": hit, "repo": repo,
+        "name": folder, "model": model, "quant": hit, "repo": repo,
         "revision": m["revision"], "folder": m.get("folder", ""), **({"gated": True} if gated else {}),
         "about": f"{org}'s {variant} {hit}: experts in " + ", ".join(types) + " - not made by unsloth, not measured by "
                  "Mantissa", "memory_gb": m.get("memory_gb"), "experts_gib": m.get("experts_gib"),
-        "files": m["files"], "ngram": c["ple_file"], "vision": base.get("vision"),
+        "files": m["files"], "ngram": c["ple_file"], "vision": base.get("vision") if qwen4 else None,
+        **({} if qwen4 else {"shape": {"layers": c.get("layers"), "experts": c.get("experts")},
+                             "context_trained": c.get("context_trained")}),
         "hf_quant": {"types": c.get("types"), "named_types": c.get("named_types"), "checked": time.strftime("%Y-%m-%d")}})
 
 
@@ -5297,15 +5359,20 @@ def qwen_local(gguf: str) -> str:
     warn(EXTERNAL_NOTE)
     base = read_json(QWEN_UNSLOTH[QWEN4][1])
     types = sorted(c.get("types") or {})
+    model = Q.qwen_model_of(c)
+    qwen4 = model == Q.QWEN4_NAME
     return write_external(key, {
-        "_": f"Qwen4-35B-A3B in a GGUF on this PC ({first}), its header checked by tools/hf_quant.py and its sha256 read "
-             "by the setup: not made by unsloth, not tried by Mantissa.  The vision tower: unsloth's.",
+        "_": f"{model} in a GGUF on this PC ({first}), its header checked by tools/hf_quant.py and its sha256 read "
+             "by the setup: not made by unsloth, not tried by Mantissa.  " +
+             ("The vision tower: unsloth's." if qwen4 else "Its own model on the Qwen4 engine: no image encoder."),
         "key": key, "external": True, "publisher": "local", "variant": "", "local": str(first.parent),
-        "name": f"local-{stem}", "model": "Qwen4-35B-A3B", "quant": quant, "repo": None, "revision": "local",
+        **({} if qwen4 else {"shape": {"layers": c.get("layers"), "experts": c.get("experts")},
+                             "context_trained": c.get("context_trained")}),
+        "name": f"local-{stem}", "model": model, "quant": quant, "repo": None, "revision": "local",
         "folder": "", "about": f"a GGUF on this PC: experts in {', '.join(types)} - not measured by Mantissa",
         "memory_gb": round(sum(f.stat().st_size for f in shards) / 1e9), "experts_gib": c.get("experts_gib"),
         "files": {f.name: [f.stat().st_size, file_sha256(f)] for f in shards}, "ngram": c["ple_file"],
-        "vision": base.get("vision"),
+        "vision": base.get("vision") if qwen4 else None,
         "hf_quant": {"types": c.get("types"), "named_types": c.get("named_types"), "checked": time.strftime("%Y-%m-%d")}})
 
 
@@ -5352,12 +5419,15 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
         step(2, "your choices")                        # 2
     quant = choose_qwen_quant(a, prev, total, card_gib if card_gib > 0 else vram)
     m = qwen_entry(quant)
+    # (another model of the Qwen4 engine, Qwen3.8-Flash-Next: its own config, drafter and contexts; Qwen4's DFlash 2
+    #  drafter, image encoder, language correction and Q8_0 n-gram table are Qwen4's alone)
+    qwen4 = m["model"] == Q.QWEN4_NAME
     if vram + total < m["memory_gb"]:
         warn(f"{vram:.0f} GB of VRAM and {total:.0f} GB of RAM: below the ~{m['memory_gb']:.0f} GB that hold all of its "
              "experts - the engine reads the others from the SSD when they are routed (slower)")
     if m.get("external"):
-        ok(f"model: {Q.shown('qwen', quant, m['download_gb'])} - "
-           + (f"{m['publisher']}'s GGUF of Qwen4-35B-A3B" if not m.get("local") else "a GGUF on this PC")
+        ok(f"model: {Q.shown('qwen', quant, m['download_gb']) if qwen4 else m['model'] + ' ' + m['publisher']} - "
+           + (f"{m['publisher']}'s GGUF of {m['model']}" if not m.get("local") else "a GGUF on this PC")
            + (f" ({m['license']})" if m.get("license") else ""))
         warn(EXTERNAL_NOTE)
     else:
@@ -5365,7 +5435,10 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
            "(Apache License 2.0, Qwen/Qwen4-35B-A3B's card)")
     rec = tier["context"]
     card = min(g["vram_gb"] for g in pc["gpus"])
-    ctx = choose_context(a, prev_ctx, QWEN4_CONTEXTS, rec, lambda c: qwen4_kv_text(c, card, quant))
+    contexts = [c for c in QWEN4_CONTEXTS if qwen4 or not m.get("context_trained") or c <= m["context_trained"]]
+    rec = min(rec, contexts[-1])
+    prev_ctx = prev_ctx if qwen4 or prev_ctx is None or prev_ctx <= contexts[-1] else None
+    ctx = choose_context(a, prev_ctx, contexts, rec, lambda c: qwen4_kv_text(c, card, quant))
     kv, resident = qwen4_kv(ctx, card, qwen4_fp4(pc["gpus"]))
     ok(f"context: {context_label(ctx) if ctx % 1024 == 0 else ctx} tokens" +
        (" (recommended for this PC's VRAM)" if ctx == rec else "") +
@@ -5390,16 +5463,18 @@ def set_up_qwen(a, prev: dict, pc: dict | None = None, choosing: bool = False) -
         files = qwen_model_step(a, d, quant, models, qwen_extras_gb(a, pc, d, models, quant))
     if files is None:
         return None
-    mtp_gguf, mtp_layer = qwen_mtp_step(a, models)
+    mtp_gguf, mtp_layer = qwen_mtp_step(a, models, m["model"])
     if mtp_gguf is None and m.get("mtp"):              # (a quant whose manifest names a separate MTP head of its own)
         mtp_gguf = d / m["mtp"]
     pack = qwen_pack_step(a, d, files, llama, mtp_gguf, quant, mtp_layer)   # 6
-    dflash2 = qwen_dflash2_step(a, pc, models)
+    dflash2 = qwen_dflash2_step(a, pc, models) if qwen4 else None
     old = read_json(ROOT / f"{Q.config_stem('qwen', quant)}.json")
-    langfix = qwen_langfix_step(a, models, old)
-    ngram = qwen_ngram_step(a, models, d / m["ngram"], old)
-    vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant)                    # 7
-    keep = next((c for c in configs() if config_family(read_json(c)) == "qwen"), None) \
+    langfix = qwen_langfix_step(a, models, old) if qwen4 else None
+    ngram = qwen_ngram_step(a, models, d / m["ngram"], old) if qwen4 else d / m["ngram"]
+    vision = qwen_vision_step(a, pc, meta, llama, d, files[0], models, quant) if qwen4 else None   # 7
+    # (the Models page's download: the config of the same model kept - Qwen4's, maybe the one running now)
+    keep = next((c for c in configs() if config_family(read_json(c)) == "qwen" and
+                 (read_json(c).get("model_name") or QWEN4_MODEL_NAME) == QWEN_UNSLOTH[quant][2]), None) \
         if getattr(a, "keep_config", False) else None
     if keep is not None:                               # (the Models page's download: the Qwen4 config, maybe the one
         ok(f"{Q.shown('qwen', quant)}: ready in {d}; {keep.name} stays as it is - "   # running now, is not rewritten;

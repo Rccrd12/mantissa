@@ -157,6 +157,15 @@ QWEN4_MANIFESTS = Path(__file__).resolve().parent / "qwen"
 QWEN4_LOCAL_PREFIX = "qwen4-35b-local-"
 QWEN4_EXTERNAL: set = set()
 QWEN4_FOLDERS: dict = {}
+# Another model of the Qwen4 engine's architecture (qwen4exp) added the same way: Qwen3.8-Flash-Next, 48 layers of 512
+# experts.  Its own model on the Models page - its config (config_stem), its served name (qwen_model_id), its drafter
+# (QWEN_MTP_MANIFESTS) - and never a quant of Qwen4-35B-A3B: Qwen4's drafters and image encoder are sized for Qwen4.
+# What tells them apart is the file's shape (QWEN4_SHAPE); its manifest's "model" names it, its quants by their keys
+QWEN4_NAME, QWEN4_ID = "Qwen4-35B-A3B", "qwen4-35b-a3b"
+QWEN4_SHAPE = {"layers": 40, "experts": 256}       # (40 decoder layers, 256 routed experts)
+QWEN4_MODELS: dict = {}
+# its MTP layer where the model's files have none (tools/qwen/<manifest>: a GGUF of the layer alone), by model
+QWEN_MTP_MANIFESTS = {"Qwen3.8-Flash-Next": "download_qwen38_mtp.json"}
 
 
 def slug(text: str) -> str:
@@ -203,6 +212,25 @@ def repo_slug(repo: str) -> str:
     return slug(f"{org}-{repo_model(repo)}" if org else repo_model(repo))
 
 
+def qwen_model_of(c: dict) -> str:
+    """The model a qwen4exp file is, from hf_quant's check of its header: QWEN4_NAME for Qwen4-35B-A3B's shape (or a
+    header that does not say), else its own base name (general.basename: "Qwen3.8-Flash-Next")."""
+    if all(c.get(k) in (None, n) for k, n in QWEN4_SHAPE.items()):
+        return QWEN4_NAME
+    return str(c.get("basename") or c.get("name") or f"qwen4exp {c.get('layers')}x{c.get('experts')}")
+
+
+def qwen_model(key: str | None) -> str:
+    """The model a Qwen quant's key is of (its manifest's "model"): QWEN4_NAME unless another."""
+    return QWEN4_MODELS.get(str(key or "").lower(), QWEN4_NAME)
+
+
+def qwen_model_id(key: str | None) -> str:
+    """The name a Qwen quant's model is served under (a config's model_name): qwen4-35b-a3b, qwen3.8-flash-next."""
+    model = qwen_model(key)
+    return QWEN4_ID if model == QWEN4_NAME else slug(model)
+
+
 def qwen4_hf_key(quant: str, repo: str | None = None) -> str:
     """The setup's key for a file read from Hugging Face: another of unsloth's, qwen4-35b-hf-ud-q6_k; another
     repository's, qwen4-35b-hf-synthetic0x-heretic-iq4_xs."""
@@ -245,6 +273,13 @@ def qwen4_hf_register(folder=None) -> list:
             OTHERS[("qwen", key)] = f"{maker} {m.get('variant') or ''} {quant}".replace("  ", " ")
             if m.get("name"):
                 QWEN4_FOLDERS[key] = str(m["name"])
+            if m.get("model") and m["model"] != QWEN4_NAME:   # (another model: its quant named without it)
+                QWEN4_MODELS[key] = str(m["model"])
+                rest = str(m.get("variant") or "")
+                rest = rest[len(m["model"]):].strip("-_ ") if rest.lower().startswith(str(m["model"]).lower()) else rest
+                OTHERS[("qwen", key)] = f"{maker} {rest} {quant}".replace("  ", " ")
+            else:
+                QWEN4_MODELS.pop(key, None)
         else:
             OTHERS[("qwen", key)] = f"unsloth {quant}"
     QWEN4_NOT_RECOMMENDED = QWEN4_NOT_RECOMMENDED | {f[1] for f in found}
@@ -376,8 +411,8 @@ def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
 
 def config_stem(family: str, key: str | None) -> str | None:
     """A model's config name (mantissa-qwen4-35b), or None where the config keeps the name it was given."""
-    if family == "qwen":
-        return "mantissa-qwen4-35b"
+    if family == "qwen":                               # (another model of the Qwen4 engine: a config of its own)
+        return "mantissa-qwen4-35b" if qwen_model(key) == QWEN4_NAME else f"mantissa-{qwen_model_id(key)}"
     return f"mantissa-{setup_id(family, key)}" if setup_id(family, key) else None
 
 

@@ -137,6 +137,8 @@ class Verdict(unittest.TestCase):
         self.assertEqual((v["family"], v["name"], v["engine"]), ("qwen", "tiny qwen4exp", "Qwen4 engine"))
         repo = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
         self.assertEqual(MA.shown_name("qwen", {"layers": 48, "experts": 512}, repo), "Qwen3.8-Flash-Next-GSQ-RCO")
+        self.assertEqual(MA.shown_name("qwen", {"layers": 48, "experts": 512, "basename": "Qwen3.8-Flash-Next"}, repo),
+                         "Qwen3.8-Flash-Next")                  # (its header's base name, as its own model)
 
     def test_every_pre_the_route_takes_is_one_the_tokenizer_reads(self):
         for pre in ("qwen2", "glm4", "deepseek-v3", "flint", "qwen35"):
