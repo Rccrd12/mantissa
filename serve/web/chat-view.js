@@ -4,9 +4,10 @@
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
-import {mcpOn} from "./server.js";
-import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters, regenerate, removeAttachment,
-        resumePending, scrollDown, send, setIncognito, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
+import {mcpOn, webOn} from "./server.js";
+import {addFiles, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters, queueOf, unqueue,
+        regenerate, removeAttachment, resumePending, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
+import {setIncognito} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {errorHtml, inTrace, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
@@ -62,6 +63,7 @@ function ModelMenu({open, close, anchor}) {
       <div class="stat-tile"><small>Images</small><b>${h.images ? "On" : "Off"}</b></div>
     </div>
     ${row("layers", "Context size", h.max_context ? ctxfmt(h.max_context) : "–", go("model"))}
+    ${canCompact() ? row("compact", "Compact the chat", "", () => { close(); compactChat(); }) : null}
     ${row("sliders", "Sampling", preset ? PRESET_NAMES[preset] : "Custom", go("chat"))}
     ${row("swap", "Switch model", MS.data && MS.data.models.length ? `${MS.data.models.length} set up` : "", () => { close(); showView("models"); })}
   <//>`;
@@ -373,9 +375,25 @@ function Thread() {
     const f = painters.get(m);
     if (f) f();
   };
+  const cp = S.current.compact, run = S.compacting && S.compacting.chat === S.current ? S.compacting : null;
   return html`<div class="thread" onClick=${click}>
-    ${ms.map((m, i) => m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i}/>`
-                                          : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${!!S.busy}/>`)}
+    ${ms.map((m, i) => [m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i}/>`
+                                           : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${!!S.busy}/>`,
+                        cp && cp.upto === i + 1 ? html`<${CompactMark} key=${`compact-${m.id}`} cp=${cp}/>` : null])}
+    ${run ? html`<div class="compact-run" role="status"><span class="spin" aria-hidden="true"></span>${run.auto != null
+      ? `Context at ${run.auto}%: compacting the chat before answering…` : "Compacting the chat…"}</div>` : null}
+  </div>`;
+}
+// the line after the messages a summary stands for (Lumo's compactMark): what was said stays on screen, the model goes
+// on from the summary, which opens under the line on a click
+function CompactMark({cp}) {
+  const [open, setOpen] = useState(false);
+  return html`<div class="compact-mark">
+    <div class="compact-mark__line"><span class="compact-mark__rule"></span>
+      <button type="button" class="compact-mark__label" aria-expanded=${String(open)} title="Show the summary the model continues from"
+        onClick=${() => setOpen(!open)}><${Icon} name="compact" sm/><span>Chat compacted</span><${Icon} name="chevron" sm cls=${open ? "is-open" : ""}/></button>
+      <span class="compact-mark__rule"></span></div>
+    ${open ? html`<div class="compact-mark__summary">${cp.summary}</div>` : null}
   </div>`;
 }
 
@@ -440,6 +458,11 @@ function PlusMenu({open, close, anchor, pickFiles}) {
   const servers = (S.mcp.servers || []).length;
   return html`<${Menu} open=${open} onClose=${close} anchor=${anchor} label="Add" align="left" width=${270} cls="plus-menu" prefer="up">
     <${MenuItem} icon="attach" label="Select file" onClick=${() => { close(); pickFiles(); }}/>
+    ${S.health.web_search ? html`<${MenuSep}/>
+      <button type="button" role="menuitemcheckbox" aria-checked=${String(!!P.web_search)} class="menu__item"
+        onClick=${() => { savePrefs({web_search: !P.web_search}); updateCtxMeter(); }}>
+        <${Icon} name="globe" sm/><span class="menu__label">Web search<span class="menu__hint">Bing and Wikipedia, read from ${here("this machine", "your PC")}</span></span>
+        <span class="switch switch--sm" aria-hidden="true" data-on=${String(!!P.web_search)}><span class="switch__knob"></span></span></button>` : null}
     ${servers ? html`<${MenuSep}/>
       <button type="button" role="menuitemcheckbox" aria-checked=${String(P.mcp !== false)} class="menu__item"
         onClick=${() => savePrefs({mcp: P.mcp === false})}>
@@ -508,8 +531,11 @@ function Composer({strip}) {
   const [tall, setTall] = useState(false), [plus, setPlus] = useState(false), [think, setThink] = useState(false);
   const compactW = useRef(0);
   const text = S.draft;
-  const mine = S.busy && S.busy.chat === S.current;
-  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload;
+  const mine = (S.busy && S.busy.chat === S.current) || (S.compacting && S.compacting.chat === S.current);
+  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload && !S.compacting;
+  // (while this chat answers, a text in the box waits for the answer's next step: Send queues it, Esc still stops)
+  const canQueue = !!(S.busy && S.busy.chat === S.current && !S.busy.stopping && text.trim() && !S.attachments.length && S.editIndex == null);
+  const queue = queueOf();
   useLayoutEffect(() => {
     const t = ta.current;
     if (!t) return;
@@ -531,6 +557,13 @@ function Composer({strip}) {
   };
   const level = thinkingOf(), lv = LEVELS.find((l) => l.id === level) || LEVELS[0];
   return html`<div class="composer-wrap">
+    ${queue.length ? html`<div class="queue" role="list" aria-label="Messages waiting">${queue.map((q) => html`<div key=${q.id} class="queue__row" role="listitem"
+        title="Enters at the next step, or as soon as this answer ends">
+        <span class="queue__label"><${Icon} name="clock" sm/>At the next step</span>
+        <span class="queue__text">${q.text}</span>
+        <button type="button" class="icon-btn icon-btn--sm" aria-label="Edit" title="Edit" onClick=${() => unqueue(S.current, q, true)}><${Icon} name="edit" sm/></button>
+        <button type="button" class="icon-btn icon-btn--sm" aria-label="Remove" title="Remove" onClick=${() => unqueue(S.current, q, false)}><${Icon} name="close" sm/></button>
+      </div>`)}</div>` : null}
     ${S.editIndex != null ? html`<div class="edit-bar"><${Icon} name="edit" sm/><span>Editing: sending replaces the answers after it.</span>
       <button type="button" class="btn btn--secondary btn--sm" onClick=${() => cancelEdit()}>Cancel</button></div>` : null}
     <form ref=${box} class=${`composer${tall ? " is-tall" : ""}${strip ? " has-strip" : ""}`} onSubmit=${(e) => { e.preventDefault(); send(); }}>
@@ -548,9 +581,10 @@ function Composer({strip}) {
         <button type="button" ref=${thinkBtn} class=${`think-chip${think ? " is-open" : ""}`} aria-haspopup="dialog" aria-expanded=${String(think)}
           aria-label=${`Thinking: ${lv.name}. Change it`} title="How long the model thinks" onClick=${() => setThink(!think)}>
           <${Gauge} level=${level}/><span class="think-chip__word">Thinking</span><b>${lv.name}</b></button>
-        ${mine ? html`<button type="button" class="send send--stop" aria-label="Stop the answer (Esc)" title="Stop (Esc)" onClick=${stopAnswer}>
+        ${canQueue ? html`<button key="queue" type="submit" class="send" aria-label="Send at the next step" title="Send at the next step (Enter)"><${Icon} name="arrow-up"/></button>`
+          : mine ? html`<button key="stop" type="button" class="send send--stop" aria-label="Stop the answer (Esc)" title="Stop (Esc)" onClick=${stopAnswer}>
                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>`
-               : html`<button type="submit" class="send" aria-label="Send" title="Send (Enter)" disabled=${!canSend}><${Icon} name="arrow-up"/></button>`}
+               : html`<button key="send" type="submit" class="send" aria-label="Send" title="Send (Enter)" disabled=${!canSend}><${Icon} name="arrow-up"/></button>`}
       </div>
       <${ThinkPanel} open=${think} close=${() => setThink(false)} anchor=${thinkBtn} box=${box}/>
     </form>
@@ -562,6 +596,7 @@ function note() {
   if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
   if (S.current.incognito) return "Incognito chat. It's deleted when you leave it.";
   const mcp = S.health.mcp_tools && mcpOn();
+  if (webOn()) return remote ? "Runs on your PC. The model can search the web." : "Runs on this machine. The model can search the web.";
   if (remote) return mcp ? "Runs on your PC. MCP tools can reach the web." : "Runs on your PC.";
   return mcp ? "Runs on this machine. Only MCP tools can reach the web." : "Runs on this machine. Nothing leaves it.";
 }
