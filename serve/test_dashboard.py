@@ -188,6 +188,30 @@ class Dashboard(unittest.TestCase):
         self.assertIn("MANTISSA_KV_GB", text)   # (a config's settings under the names users see)
         self.assertNotIn("secret", text)
 
+    def test_report_names_no_user_and_shows_a_repeat_once(self):
+        """People paste the report in public: the user's folders as placeholders, the log's lines once each."""
+        home = str(Path.home())
+        cfg = json.loads(self.cfg.read_text())
+        cfg["args"] = ["--pack", str(Path(home) / "models" / "q" / "pack"), "--api-key", "k3y"]
+        self.cfg.write_text(json.dumps(cfg))
+        log = Path(self.tmp.name) / "engine.log"
+        arena = "mantissa generate: expert arena: large pages refused (VirtualAlloc error 1450)"
+        log.write_text("\n".join(["mantissa verify: captured the 2-token window (upload no error, sync no error)",
+                                  arena] * 5 + [f"opened {home}/models/q/x.gguf: failed"]) + "\n")
+        self.engine.log_path = str(log)
+        try:
+            s, _, b = self.req("GET", "/api/report")
+        finally:
+            del self.engine.log_path
+        text = b.decode()
+        self.assertEqual(s, 200)
+        self.assertNotIn(home, text)
+        self.assertNotIn("k3y", text)
+        self.assertIn("models/q/pack", text)
+        self.assertIn(arena + "  (5 times)", text)
+        self.assertNotIn("captured the", text)
+        self.assertIn("/models/q/x.gguf: failed", text)
+
     def test_token_count_matches_the_prompt(self):
         msgs = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hello there"},
                 {"role": "assistant", "content": "Hi! How can I help?"}, {"role": "user", "content": "count me"}]
