@@ -129,6 +129,7 @@ export function openChat(c) {
   S.ctx = {tokens: null, approx: false, why: ""};
   emit();
   scrollDown(true);
+  if (!(S.busy && S.busy.chat === c)) queueToBox(c);
   updateCtxMeter();
   resumePending(true);
 }
@@ -259,7 +260,16 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
   const out = [{role: "system", content: systemText(chat)}];
   const from = summedUp(chat, msgs);
   if (from) out.push(...summaryTurns(chat.compact.summary));
-  for (const m of msgs.slice(from)) {
+  const rest = msgs.slice(from);
+  for (let k = 0; k < rest.length; k++) {
+    const m = rest[k], prev = out[out.length - 1];
+    if (m.role === "user" && m.mail && prev && prev.role === "tool") {
+      // typed while the answer ran, read by the model after a tool's result (server.py run_with_mcp): as it read them
+      const texts = [m.text];
+      while (k + 1 < rest.length && rest[k + 1].role === "user" && rest[k + 1].mail === m.mail) texts.push(rest[++k].text);
+      prev.content = `${prev.content}\n\n${mailBlock(texts)}`;
+      continue;
+    }
     if (m.role === "user") {
       const imgs = (m.images || []).filter((i) => i.url);
       const text = userText(m);
@@ -299,6 +309,68 @@ function assistantMessages(m) {
   const rest = m.text.slice(pos).trim();
   if (rest) out.push({role: "assistant", content: rest, ...think(reasoning.slice(rpos))});
   return out;
+}
+
+// ------------------------------------------------------------------ messages typed while an answer runs (Lumo's queue)
+// Typed while the chat answers, a message waits over the box.  With tools on (MCP, the web search) it goes to the server
+// at once (/v1/strata/mail) and enters at the answer's next step: after the tool round that is running, the model reads
+// it with the last result (MAIL, the server's words exactly).  Else, or when no step came, it is sent as soon as the
+// answer ends.  Edit puts it back in the box, × drops it, Stop puts every one back in the box.
+const MAIL = "<user-messages>\nWhile you were working, the user sent a new message. Read it now and take it into account " +
+  "before continuing:\n\n{body}\n</user-messages>";
+export const mailBlock = (texts) => MAIL.replace("{body}", texts.join("\n\n"));
+const mailKey = () => (globalThis.crypto && crypto.randomUUID ? crypto.randomUUID() : uid() + uid());
+export const queueOf = (c = S.current) => (c && S.queue[c.id]) || [];
+const setQueue = (c, list) => { if (list.length) S.queue[c.id] = list; else delete S.queue[c.id]; emit(); };
+// the text in the box, queued for the answer being written in the open chat
+export async function enqueue() {
+  const c = S.current, b = S.busy, text = S.draft.trim();
+  if (!b || b.chat !== c || !text || S.attachments.length) return;
+  const item = {id: uid(), text, midTurn: !!b.mail};
+  setQueue(c, [...queueOf(c), item]);
+  S.draft = "";
+  emit();
+  updateCtxMeter();
+  focusInput();
+  if (!item.midTurn) return;
+  try { await api("v1/strata/mail", {method: "POST", body: {mail: b.mail, id: item.id, text}}); }
+  catch (e) { item.midTurn = false; emit(); }        // (no step left, or an older server: when the answer ends)
+}
+// one queued message taken back: into the box (Edit), or dropped (×).  One already read by the model stays.
+export async function unqueue(c, item, toBox) {
+  const b = S.busy;
+  if (item.midTurn && b && b.chat === c && b.mail) {
+    try {
+      const r = await api("v1/strata/mail", {method: "POST", body: {mail: b.mail, id: item.id, take: true}});
+      if (!r.taken) return;
+    } catch (e) { /* the answer ended meanwhile: the message is still the page's */ }
+  }
+  if (!queueOf(c).includes(item)) return;
+  setQueue(c, queueOf(c).filter((x) => x !== item));
+  if (toBox && c === S.current) {
+    S.draft = S.draft.trim() ? `${item.text}\n${S.draft}` : item.text;
+    emit();
+    updateCtxMeter();
+    focusInput();
+  }
+}
+// every queued message of chat `c` back in its box (Stop, an error): nothing is sent
+function queueToBox(c) {
+  const list = queueOf(c);
+  if (!list.length || c !== S.current) return;
+  setQueue(c, []);
+  S.draft = [...list.map((x) => x.text), S.draft.trim()].filter(Boolean).join("\n");
+  emit();
+}
+// the answer ended: what still waits is the next question (or, typed in the box meanwhile, goes back into it)
+function sendQueued(c) {
+  const list = queueOf(c);
+  if (!list.length || c !== S.current) return;
+  setQueue(c, []);
+  const text = list.map((x) => x.text).join("\n\n");
+  if (S.draft.trim() || S.attachments.length || S.editIndex != null) { S.draft = `${text}\n${S.draft}`; emit(); return; }
+  S.draft = text;
+  setTimeout(send, 0);
 }
 
 // ------------------------------------------------------------------ compaction (Lumo's /compact: chat.rs compact)
@@ -566,7 +638,16 @@ export async function answer(resumeJob = null) {
   let blank = null;                                // (resumed: what was written so far, replaced once the server sends it)
   if (resumeJob) {
     m = messages[messages.length - 1];
-    blank = () => Object.assign(m, {text: "", reasoning: "", tools: []});
+    // (an answer that took messages at a step is in parts: the server sends it again from its start, so it is taken up
+    //  from its first part - the rest comes back with it)
+    const head = messages.find((x) => x.role === "assistant" && x.job === resumeJob) || m;
+    blank = () => {
+      const at = messages.indexOf(head);
+      if (at >= 0 && at < messages.length - 1) messages.splice(at + 1);
+      m = head;
+      if (S.busy) S.busy.msg = head;
+      Object.assign(head, {text: "", reasoning: "", tools: [], pending: true});
+    };
     Object.assign(m, {error: undefined, errorAfter: undefined, meta: undefined, speed: undefined,
                       stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _th0: undefined});
   } else {
@@ -597,6 +678,7 @@ export async function answer(resumeJob = null) {
     if (P.max) body.max_tokens = +P.max;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
     if (webOn()) body.strata_web = webField();     // and search the web (serve/websearch.py)
+    if (body.strata_mcp || body.strata_web) S.busy.mail = body.strata_mail = mailKey();   // (messages at the next step)
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;
@@ -622,6 +704,25 @@ export async function answer(resumeJob = null) {
     const n = m.text.length + m.reasoning.length;
     const gap = n > 40000 ? 400 : n > 12000 ? 250 : n > 3000 ? 150 : 100;
     setTimeout(() => requestAnimationFrame(paint), Math.max(0, gap - (performance.now() - lastPaint)));
+  };
+  // messages the model read at this step (the server's "mail" event): this part of the answer ends here, they follow it
+  // in the chat, and the answer goes on in a new part under them
+  const split = (x) => {
+    const batch = uid(), ids = new Set((x.items || []).map((it) => it.id));
+    if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
+    thinkStart = null;
+    const next = {id: uid(), role: "assistant", text: "", reasoning: "", time: m.time, level: m.level, cont: true,
+                  job: m.job, pending: m.pending};
+    delete m.pending; delete m._n; delete m._nr; delete m._t0; delete m._th0;
+    if (m._md) m._md = null;
+    for (const it of x.items || []) messages.push({id: uid(), role: "user", text: it.text, time: Date.now(), mail: batch});
+    messages.push(next);
+    m = next;
+    S.busy.msg = next;
+    setQueue(chat, queueOf(chat).filter((q) => !ids.has(q.id)));
+    saveChat(chat);
+    emit();
+    scrollDown();
   };
   const consume = async (r) => {
     const reader = r.body.getReader(), dec = new TextDecoder();
@@ -655,6 +756,7 @@ export async function answer(resumeJob = null) {
         if (j.usage) usage = j.usage;
         if (j.strata_stopped) m.stopped = true;               // (stopped on the server: a switch or an unload)
         if (j.timings) m.timings = j.timings;
+        if (j.strata_mcp && j.strata_mcp.event === "mail") { split(j.strata_mcp); continue; }
         if (j.strata_mcp) { onTool(m, j.strata_mcp); emit(); }
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
@@ -754,7 +856,10 @@ export async function answer(resumeJob = null) {
   delete m._n; delete m._nr; delete m._t0; delete m._th0;
   m.speed = n ? speedOf(m, n, secs, usage, !resumeJob) : undefined;
   if (keep) m.lost = true;                         // (pending and its id stay: resumePending(true) takes it up later)
-  else { delete m.pending; delete m.job; delete m.lost; }
+  else {
+    delete m.pending; delete m.job; delete m.lost;
+    for (const x of messages) if (x.job && x.job === jobId && x !== m) delete x.job;   // (an answer in parts)
+  }
   if (m._md) m._md = null;
   ended = true;
   S.busy = null;
@@ -762,6 +867,9 @@ export async function answer(resumeJob = null) {
   emit();
   // (after the page has drawn the answer's bar - copy, regenerate, its numbers - so the chat follows it down to them)
   if (chat === S.current) { requestAnimationFrame(() => scrollDown()); updateCtxMeter(); }
+  // what was typed meanwhile and did not go at a step: the next question - or back in the box after a stop or an error
+  if (m.stopped || m.error || keep) queueToBox(chat);
+  else sendQueued(chat);
   resumePending();                                 // the open chat's answer cut off by a reload, now that none runs
 }
 // after a reload: an answer the page was streaming when it went away is taken back up from the server; one whose
@@ -775,6 +883,7 @@ if (typeof globalThis.addEventListener === "function")              // the netwo
   globalThis.addEventListener("online", () => resumePending(true));
 
 export async function send() {
+  if (S.busy && S.busy.chat === S.current && S.editIndex == null) { if (!S.busy.stopping) enqueue(); return; }
   if (S.reload) { toast("info", "The model is reloading", "Send it once it's back."); return; }
   if ((!S.draft.trim() && !S.attachments.length) || S.busy || S.compacting) return;
   const c = S.current;
@@ -828,6 +937,8 @@ export function stopAnswer() {
   if (S.compacting) S.compacting.controller.abort();
   const b = S.busy;
   if (!b) return;
+  b.stopping = true;                               // (the box's Send does not queue for it any more)
+  queueToBox(b.chat);
   // the server runs a dropped answer on, so Stop says so explicitly (then the stream ends with it)
   if (b.job) fetch("v1/strata/cancel", {method: "POST", headers: headers(true), body: JSON.stringify({id: b.job})}).catch(() => {});
   b.controller.abort();

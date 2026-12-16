@@ -539,6 +539,12 @@
 .send svg { width: 20px; height: 20px; }
 .composer-note { margin: 0; padding: 2px 0 14px; text-align: center; font-size: var(--st-fs-xs); color: var(--st-ink-muted); min-height: 20px; }
 .composer-note--foot { flex: none; padding: 0 16px 14px; }
+/* messages typed while the chat answers (chats.js enqueue): over the box until they go */
+.queue { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.queue__row { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 2px 4px 2px 12px; border-radius: var(--st-r-md);
+              background: var(--st-surface); box-shadow: inset 0 0 0 1px var(--st-line); font-size: var(--st-fs-md); }
+.queue__label { flex: none; display: inline-flex; align-items: center; gap: 5px; font-size: var(--st-fs-sm); color: var(--st-accent-text); }
+.queue__text { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--st-ink-soft); }
 .edit-bar { display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 14px; border-radius: var(--st-r-md); background: var(--st-accent-tint);
             color: var(--st-accent-text); font-size: var(--st-fs-sm); }
 .edit-bar span { flex: 1; }

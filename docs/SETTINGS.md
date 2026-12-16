@@ -13,6 +13,7 @@ Most settings are a click away, and each one says what it does on screen:
 | **Models** page, **Tune for this PC** | about 5 minutes of measurements on your hardware; it keeps only what is surely faster ([more](#qwen4-35b-a3b)) |
 | **Settings** › Chat defaults | the thinking level and the thinking budget, the sampling, and **Compact by itself when the context is full** (on: above 80% of the context after an answer, the chat is summed up before the next question) |
 | **Settings** › Tools, or the **+** menu | **Let the model search the web** (off): the web app's model gets `web_search` and `web_fetch`, as in Lumo. The question goes to Bing (with Bing News; Wikipedia when neither answers), the top pages are read from the PC running Mantissa, only public addresses, and the model gets their best passages with their links. Other apps never get these tools |
+| The message box while an answer is written | **Enter** queues the message: with tools on it enters at the answer's next step (after the tool round running), else it goes as soon as the answer ends. Edit or × on its row takes it back; Stop puts it back in the box |
 | A chat's **⋯** menu, or the model menu over it | **Compact the chat**: the model continues from a summary of the messages so far, which stay on screen |
 
 ## Contents

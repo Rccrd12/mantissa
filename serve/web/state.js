@@ -32,6 +32,7 @@ export const S = {
   // the chats (chats.js)
   chats: [], current: null, folders: store.get("folders", []), folderOpen: store.get("folders-open", {}),
   busy: null, editIndex: null, attachments: [], draft: "", hint: "",
+  queue: {},                // chat id -> messages typed while it answered, waiting over the box (chats.js enqueue)
   compacting: null,         // {chat, auto, controller}: a chat being summed up (chats.js compactChat)
   ctx: {tokens: null, approx: false, why: ""},
 };

@@ -5914,8 +5914,75 @@ class ToolHub:
         return self.mcp.call(name, arguments, cancel)
 
 
+# Messages typed while an answer runs (Lumo's "at the next step", chat.rs step_mail): the web app sends a key with its
+# request (`strata_mail`) and POSTs each message to /v1/strata/mail; at the end of the next tool round they go to the
+# model after the last tool's result, wrapped as MAIL_TAG says, and the stream says which went (`"mail"` event).  Those
+# still waiting when the answer ends are the page's to send as its next question.
+MAIL_TAG = ("<user-messages>\nWhile you were working, the user sent a new message. Read it now and take it into "
+            "account before continuing:\n\n{body}\n</user-messages>")
+MAIL_MAX = 20                         # messages a mailbox holds
+MAIL_CHARS = 100_000                  # the longest message
+
+
+def mail_block(texts) -> str:
+    """The messages as the model reads them after a tool's result (the web app writes the same: chats.js mailBlock)."""
+    return MAIL_TAG.format(body="\n\n".join(texts))
+
+
+class Mailbox:
+    """One answer's messages waiting for its next step (MAILBOXES[key] while the answer runs)."""
+
+    def __init__(self, key: str):
+        self.key, self.lock, self.pending, self.open = key, threading.Lock(), [], True
+
+    def add(self, qid: str, text: str) -> bool:
+        with self.lock:
+            if not self.open or len(self.pending) >= MAIL_MAX or any(q == qid for q, _ in self.pending):
+                return False
+            self.pending.append((qid, text))
+            return True
+
+    def take(self, qid: str) -> bool:
+        """Taken back (the page's Edit or Cancel) if it has not gone to the model yet."""
+        with self.lock:
+            for i, (q, _) in enumerate(self.pending):
+                if q == qid:
+                    del self.pending[i]
+                    return True
+            return False
+
+    def drain(self) -> list:
+        with self.lock:
+            out, self.pending = self.pending, []
+            return out
+
+    def close(self) -> None:
+        with self.lock:
+            self.open, self.pending = False, []
+        with MAIL_LOCK:
+            if MAILBOXES.get(self.key) is self:
+                del MAILBOXES[self.key]
+
+
+MAILBOXES: dict[str, Mailbox] = {}
+MAIL_LOCK = threading.Lock()
+
+
+def mailbox_for(req: dict) -> Mailbox | None:
+    """The mailbox of a web-app request with tools (its `strata_mail` key), registered until its answer ends."""
+    key = req.get("strata_mail")
+    if not isinstance(key, str) or not 8 <= len(key) <= 64:
+        return None
+    box = Mailbox(key)
+    with MAIL_LOCK:
+        while len(MAILBOXES) >= 64:                      # (answers that never started: their boxes go, oldest first)
+            del MAILBOXES[next(iter(MAILBOXES))]
+        MAILBOXES[key] = box
+    return box
+
+
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
-                 mcp_names):
+                 mcp_names, mail: Mailbox | None = None):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
     the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
     Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
@@ -5923,7 +5990,18 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
 
     `mcp_names`: the MCP tools this request offered; any other call is one of the request's own tools and ends the
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
-    could not reach the model before the client's)."""
+    could not reach the model before the client's).
+
+    `mail`: the messages the user sent meanwhile go to the model after a round's last result (Mailbox)."""
+    try:
+        yield from _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
+                              mcp_names, mail)
+    finally:
+        if mail is not None:
+            mail.close()
+
+
+def _tool_loop(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel, mcp_names, mail):
     max_rounds = int(hub.settings["max_rounds"])
     total, rounds, done = 0, 0, None
     messages = list(messages)
@@ -5993,6 +6071,10 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         if cancel.is_set() or len(results) < len(calls):
             done = {**done, "finish": "cancel"}
             break
+        sent = mail.drain() if mail is not None else []
+        if sent:                                         # the user's messages, read with the last result
+            results[-1] = f"{results[-1]}\n\n{mail_block([t for _, t in sent])}"
+            yield "mcp", {"event": "mail", "after": calls[-1].id, "items": [{"id": q, "text": t} for q, t in sent]}
         messages.append({"role": "assistant", "content": "".join(text).strip(),
                          **({"reasoning_content": "".join(reasoning).strip()}
                             if reasoning else {}),
@@ -7546,6 +7628,9 @@ def make_handler(svc: Service):
                 if path == "/v1/strata/cancel":
                     self._job_cancel()
                     return
+                if path == "/v1/strata/mail":
+                    self._mail()
+                    return
                 if path == "/api/context":
                     self._context()
                     return
@@ -7985,7 +8070,7 @@ def make_handler(svc: Service):
             hub = ToolHub(svc.mcp if req.get("strata_mcp") is True else None, use_web,
                           websearch.lang_of(req.get("strata_web")))
             run = run_with_mcp(svc, hub, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                               {t["name"] for t in extra}) if use_mcp else None
+                               {t["name"] for t in extra}, mailbox_for(req)) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
             if not req.get("stream"):
                 return self._json(200, openai_collect(with_partial(chunks, openai_texts),
@@ -8073,6 +8158,37 @@ def make_handler(svc: Service):
             if job is not None:
                 job.cancel.set()
             self._json(200, {"cancelled": job is not None})
+
+        def _mail(self):
+            """A message typed while an answer runs, for its next step ({mail, id, text}), or taken back ({mail, id,
+            take: true}).  404: that answer has no step left to take it (it ended, or runs no tools)."""
+            body = self._body()
+            if not self._own_page("messages can be queued"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                key, qid = req.get("mail"), req.get("id")
+                if not isinstance(key, str) or not isinstance(qid, str) or not qid:
+                    raise ValueError("send mail and id")
+            except (ValueError, AttributeError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            with MAIL_LOCK:
+                box = MAILBOXES.get(key)
+            if box is None:
+                self._json(404, {"error": {"message": "that answer takes no more messages"}})
+                return
+            if req.get("take") is True:
+                self._json(200, {"taken": box.take(qid)})
+                return
+            text = req.get("text")
+            if not isinstance(text, str) or not text.strip() or len(text) > MAIL_CHARS:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": "send the message as text"}})
+                return
+            if not box.add(qid, text.strip()):
+                self._json(404, {"error": {"message": "that answer takes no more messages"}})
+                return
+            self._json(200, {"queued": True})
 
         def _anthropic(self, req):
             req = svc.with_shared(req, "anthropic")
