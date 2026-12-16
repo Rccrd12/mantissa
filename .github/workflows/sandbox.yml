@@ -34,7 +34,9 @@ jobs:
           cargo test --locked --manifest-path packaging/windows/sandbox/Cargo.toml
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
       - name: What starts in the sandbox on this Windows, step by step
-        run: cargo test --locked --manifest-path packaging/windows/sandbox/Cargo.toml -- --ignored --nocapture what_starts
+        run: |
+          $env:MANTISSA_PROBE_REQUEST = python -c "import json, tempfile; from pathlib import Path; from serve import sandbox as SB; d = Path(tempfile.gettempdir()) / 'probe-chat'; d.mkdir(exist_ok=True); SB.temp_for(d).mkdir(exist_ok=True); print(json.dumps(SB.request_for('echo ok', d)))"
+          cargo test --locked --manifest-path packaging/windows/sandbox/Cargo.toml -- --ignored --nocapture what_starts
       - name: Build mantissa-sandbox.exe
         run: |
           cargo build --release --locked --manifest-path packaging/windows/sandbox/Cargo.toml

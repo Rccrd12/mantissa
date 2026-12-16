@@ -374,6 +374,19 @@ mod probe {
             ("+ read", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &env, read: &read, write: &write, network: false, line: Some(&line), memory: 1 << 32, processes: 64 }),
             ("+ internet", sandbox::Launch { exe: &cmd, args: &[], cwd: &dir, env: &env, read: &read, write: &write, network: true, line: Some(&line), memory: 1 << 32, processes: 64 }),
         ];
+        // then the server's own request (MANTISSA_PROBE_REQUEST, serve.sandbox.request_for), whole and less one field
+        if let Ok(text) = std::env::var("MANTISSA_PROBE_REQUEST") {
+            let full: serde_json::Value = serde_json::from_str(&text).unwrap();
+            println!("PROBE request: {full}");
+            for drop in ["", "read", "path_first", "env", "temp", "memory_mb", "processes"] {
+                let mut v = full.clone();
+                if !drop.is_empty() {
+                    v.as_object_mut().unwrap().remove(drop);
+                }
+                let r: Request = serde_json::from_value(v).unwrap();
+                println!("PROBE request less {drop:?}: {:?}", run(&r));
+            }
+        }
         for (name, launch) in steps {
             match sandbox::spawn(&launch) {
                 Ok(mut c) => {

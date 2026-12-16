@@ -227,6 +227,15 @@ def temp_for(folder: Path) -> Path:
     return folder.parent / f"{folder.name}.tmp"
 
 
+def request_for(command: str, folder: Path, *, internet: bool = False, timeout_s: int = DEFAULT_TIMEOUT) -> dict:
+    """What mantissa-sandbox.exe is asked to run (its `run` request)."""
+    first, read = runtimes() if os.name == "nt" else ([], [])
+    return {"command": command, "folder": str(folder.resolve()), "temp": str(temp_for(folder).resolve()), "read": read,
+            "path_first": first, "env": {"PYTHONPATH": str((folder / ".libs").resolve())},
+            "internet": bool(internet), "timeout_s": int(timeout_s), "memory_mb": MEMORY_MB,
+            "processes": PROCESSES, "max_output": MAX_OUTPUT * 2}
+
+
 def run(command: str, folder: Path, *, internet: bool = False, timeout_s: int = DEFAULT_TIMEOUT,
         helper: list[str] | None = None) -> Ran:
     """Runs `command` in the sandbox, in `folder`, `internet` or not, for `timeout_s` at most.  Blocking.  `helper`: the
@@ -248,11 +257,7 @@ def run(command: str, folder: Path, *, internet: bool = False, timeout_s: int = 
         temp.mkdir(parents=True, exist_ok=True)
     except OSError as e:
         return Ran(command=command, not_started=f"The chat's folder couldn't be made: {e}", internet=internet)
-    first, read = runtimes() if os.name == "nt" else ([], [])
-    request = {"command": command, "folder": str(folder.resolve()), "temp": str(temp.resolve()), "read": read,
-               "path_first": first, "env": {"PYTHONPATH": str((folder / ".libs").resolve())},
-               "internet": bool(internet), "timeout_s": int(timeout_s), "memory_mb": MEMORY_MB,
-               "processes": PROCESSES, "max_output": MAX_OUTPUT * 2}
+    request = request_for(command, folder, internet=internet, timeout_s=timeout_s)
     before = snapshot(folder)
     try:
         r = subprocess.run(helper + ["run"], input=json.dumps(request), capture_output=True, text=True,
