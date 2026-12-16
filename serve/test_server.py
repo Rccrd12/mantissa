@@ -643,6 +643,25 @@ class ClientShapes(unittest.TestCase):
         for part in ("Be brief.", "Now use digits.", "Also this.", "1+1?"):
             self.assertIn(part, text)
 
+    def test_an_incognito_chat_s_answer_is_kept_nowhere(self):
+        # the web app's incognito chat (strata_private): no transcript turn, and its answer is forgotten once read
+        import serve.server as SV
+        from unittest import mock
+        body = {"model": "x", "max_tokens": 20, "stream": True, "strata_resume": True,
+                "messages": [{"role": "user", "content": "hi"}]}
+        for private in (False, True):
+            SV.JOBS.clear()
+            tr = mock.MagicMock()
+            with mock.patch.object(SV, "TRANSCRIPT", tr):
+                req = urllib.request.Request(self.base + "/v1/chat/completions",
+                                             data=json.dumps({**body, "strata_private": private}).encode(),
+                                             headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    self.assertIn(b"[DONE]", r.read())
+            self.assertEqual(tr.turn.called, not private, private)
+            self.assertEqual(len(SV.JOBS), 0 if private else 1, private)
+        SV.JOBS.clear()
+
     def test_leading_system_unchanged(self):
         from serve.frontend import anthropic_to_messages, openai_to_messages
         msgs, _, _ = openai_to_messages({"messages": [{"role": "developer", "content": "D"}, {"role": "user", "content": "u"}]})

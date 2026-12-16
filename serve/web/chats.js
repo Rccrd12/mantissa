@@ -44,7 +44,7 @@ function saveFallback() {
 }
 const hasFallback = () => { try { return localStorage.getItem(FALLBACK) !== null; } catch (e) { return false; } };
 export async function persist(c = S.current) {
-  if (!c || !c.messages.length) return;
+  if (!c || !c.messages.length || c.incognito) return;     // (incognito: in this page only, never saved)
   if (!S.chats.includes(c)) S.chats.unshift(c);
   const plain = JSON.parse(JSON.stringify(c));    // no transient fields (the streaming cache is not enumerable)
   if (!dbBroken) {
@@ -120,6 +120,7 @@ export const chatById = (id) => S.chats.find((c) => c.id === id);
 // an answer being written goes on in its own chat while another one is open (and shows again when its chat is)
 export function openChat(c) {
   if (S.current === c) { S.view = "chat"; S.drawer = false; emit(); focusInput(); return; }
+  leaveIncognito(S.current);
   S.current = c;
   store.set("current-chat", c.id);
   if (c.folder && !S.folderOpen[c.folder]) { S.folderOpen = {...S.folderOpen, [c.folder]: true}; saveFolders(); }
@@ -134,17 +135,21 @@ export function openChat(c) {
 }
 export function newChat() {
   const c = S.current;
-  if (c && !c.messages.length && c.system === defaultSystem()) {
+  if (c && !c.messages.length && c.system === defaultSystem() && !c.incognito) {
     S.view = "chat"; S.drawer = false; emit(); focusInput(); return;
   }
   openChat(newChatObj());
   focusInput();
 }
-export async function deleteChat(c) {
-  if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
+// a chat out of the list and out of this browser's storage
+async function unsave(c) {
   S.chats = S.chats.filter((x) => x !== c);
   try { if (!dbBroken) await db.del(c.id); } catch (e) { /* ignore */ }
   if (dbBroken || hasFallback()) saveFallback();   // (a copy kept there must not bring it back at the next load)
+}
+export async function deleteChat(c) {
+  if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  await unsave(c);
   if (S.current === c) openChat(S.chats[0] || newChatObj());
   focusInput();
   emit();
@@ -154,6 +159,28 @@ export async function deleteChat(c) {
     persist(c);
     emit();
   }});
+}
+// Incognito: a chat kept in this page only - out of the list, never saved, its answers not written to the server's
+// disk (strata_private).  Leaving it deletes it: another chat, a new one, a reload.  Turned off, it is saved like any
+// other; turned on for a saved chat, that chat leaves the list (until it is turned off again).
+export async function setIncognito(c = S.current, on = !c.incognito) {
+  if (on) {
+    c.incognito = true;
+    emit();
+    await unsave(c);
+    toast("info", "Incognito chat", "It's deleted when you leave it.");
+  } else {
+    delete c.incognito;
+    if (c.messages.length) { saveChat(c); store.set("current-chat", c.id); toast("success", "Chat saved"); }
+    else toast("info", "Incognito off");
+  }
+  emit();
+}
+// the open chat, left: an incognito one goes, with the answer it may be writing
+function leaveIncognito(c) {
+  if (!c || !c.incognito) return;
+  if (S.busy && S.busy.chat === c) stopAnswer();
+  c.messages = [];
 }
 export async function renameChat(c) {
   const v = await promptDialog({title: "Rename this chat", label: "Name", value: chatTitle(c), okLabel: "Rename"});
@@ -456,6 +483,7 @@ export async function answer(resumeJob = null) {
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;
+    if (chat.incognito) body.strata_private = true;   // nothing of it on the server's disk: no answer file, no transcript
   }
   let firstAt = null, thinkStart = null, usage = null, pending = false, lastPaint = 0, jobId = resumeJob, nRecv = 0, finished = false;
   let ended = false;                               // a repaint queued while streaming must not land after the end
@@ -643,7 +671,7 @@ export async function send() {
   S.draft = "";
   S.view = "chat";
   saveChat(c);
-  store.set("current-chat", c.id);
+  if (!c.incognito) store.set("current-chat", c.id);
   focusInput();
   await answer();
 }

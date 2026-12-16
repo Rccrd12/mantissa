@@ -27,6 +27,11 @@ drifts or an expert cache that has just learned the prompt favours neither side.
 the context and the VRAM free, and what to lower. The failure in the logs came from 2.0.2 reloading an 8 GB card at a
 1M-token context with every KV cell in VRAM; since 2.0.3 that context streams its KV from RAM and starts.
 
+**Incognito chats.** The button left of a chat's ⋯ menu keeps the chat out of the list and out of the browser's
+storage: opening another chat, a new one or reloading the page deletes it. Click it again and the chat is saved like
+any other. Its answers are not written to the server's disk either (no answer file for the page to come back to, no
+line in transcript.log), and one read to its end is dropped from memory at once.
+
 ## 2.0.4 (2026-12-16)
 
 **Qwen4 K-quant models: Q6_K experts computed several tokens at once on AVX-2 CPUs.** The multi-token AVX-2 CPU expert path now handles `Q6_K` rows (used in `UD-Q4_K_XL` and other K-quant mixes) alongside the other i-quant and K-quant formats, reading each expert weight once per verify window instead of once per token.
