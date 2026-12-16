@@ -390,7 +390,7 @@ function tunedLine() {
   const t = MS.data && MS.data.tuned;
   if (!t) return "Finds the fastest engine settings for this PC.";
   if (t.failed) return `The tuning on ${t.date} did not finish, so nothing changed.`;
-  const n = Object.keys(t.settings || {}).length;
+  const n = Object.keys(t.settings || {}).length + (tunedDrafter(t) ? 1 : 0);
   return n ? `Tuned on ${t.date}: ${n} setting${n === 1 ? "" : "s"} changed for this PC.`
     : `Tuned on ${t.date}: the default settings were already the fastest.`;
 }
@@ -403,11 +403,14 @@ function tuneOrResult(m) {
 // the last tuning's result (GET /api/models' "tuned": setup.calibrate_config's record), in a dialog: shown once by itself
 // after a tuning ends, then from Tune for this PC and the Engine settings
 const pct = (g) => `${g >= 1 ? "+" : "−"}${fmt(Math.abs((g - 1) * 100), 1)}%`;
-const tunedValue = (v) => (v === null || v === undefined ? "default" : v === "0" ? "off" : esc(v));
+const DRAFTERS = {dflash2: "DFlash 2", mtp: "MTP", auto: "Auto", none: "off"};
+const tunedValue = (v) => (v === null || v === undefined ? "default" : v === "0" ? "off" : esc(DRAFTERS[v] || v));
+// the drafter a tuning switched to (installer.tuned.changed's "drafting"), or null
+const tunedDrafter = (t) => ((t && t.changed) || []).find((c) => c.flag === "drafting") || null;
 function showTuneResult(m, again = false) {
   const t = MS.data && MS.data.tuned;
   if (!t) return;
-  const kept = Object.keys(t.settings || {}).length > 0;
+  const kept = Object.keys(t.settings || {}).length > 0 || !!tunedDrafter(t);
   const title = t.failed ? "The tuning did not finish" : kept ? "Tuned for this PC"
     : t.out_of_time ? "Tuning ran out of time" : "The defaults are already the fastest";
   let body = "";
@@ -467,7 +470,7 @@ function newTuneResult() {
 async function resetTuning(m, undo = false) {
   if (MS.restart) return;
   const running = m.running && MS.data.restarts;
-  const back = ((MS.data.tuned || {}).changed || []).map((c) => `${c.label} ${c.from === null || c.from === undefined ? "default" : c.from}`);
+  const back = ((MS.data.tuned || {}).changed || []).map((c) => `${c.label} ${c.from === null || c.from === undefined ? "default" : DRAFTERS[c.from] || c.from}`);
   const ok = await confirmDialog(undo ? "Undo the last tuning?" : `Reset ${titleOf(m)} to the default engine settings?`,
     (undo ? `<p>${esc(and(back))} come${back.length === 1 ? "s" : ""} back.</p>` : "<p>The tuning for this PC is undone and forgotten.</p>") +
     (running ? `<ul><li>Mantissa restarts with ${undo ? "them" : "the defaults"} after the current answer, a few minutes.</li>` +

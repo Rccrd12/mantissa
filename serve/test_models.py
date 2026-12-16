@@ -398,8 +398,9 @@ class Page(Served):
         self.assertEqual(s, 400)                                              # (not the model running)
 
         entered = threading.Event()
-        def fake_cancel_cal(p, on_progress=None, cancel=None, budget_s="default"):
+        def fake_cancel_cal(p, on_progress=None, cancel=None, budget_s="default", drafters=False):
             self.assertIsNone(budget_s)
+            self.assertTrue(drafters)                                         # (the page's tuning compares drafters)
             if on_progress:
                 on_progress({"phase": "running", "step_index": 2, "step_count": 7, "frac": 0.2, "eta_s": 120})
             entered.set()
@@ -524,6 +525,28 @@ class Page(Served):
         self.assertFalse(b["tuned"]["can_undo"])
         s, b = self.req("POST", "/api/models/tune-undo", {"file": self.cfg.name})
         self.assertEqual(s, 400)
+
+    def test_undo_a_drafter_switch(self):
+        """A tuning that switched Drafting from DFlash 2 to MTP: listed as not the defaults, undone back to DFlash 2."""
+        import setup as SU
+        df = self.d / "Qwen4-35B-A3B-Dflash2"
+        df.mkdir(exist_ok=True)
+        cfg = json.loads(self.cfg.read_text())
+        cfg["gpu"] = [0]
+        cfg["dflash2_off"] = ["--dflash2", str(df)]
+        cfg.setdefault("installer", {})["tuned"] = {
+            "date": "2026-12-16", "time": 1, "settings": {},
+            "changed": [{"flag": "drafting", "label": "Drafting", "from": "dflash2", "to": "mtp"}]}
+        self.cfg.write_text(json.dumps(cfg))
+        s, b = self.req("GET", "/api/models")
+        self.assertEqual((b["tuned"]["can_undo"], b["tuned"]["at_defaults"]), (True, False))
+        with mock.patch.object(SU, "remember_calibration"):
+            s, b = self.req("POST", "/api/models/tune-undo", {"file": self.cfg.name})
+        self.assertEqual((s, b["changed"]), (200, True))
+        after = json.loads(self.cfg.read_text())
+        self.assertEqual(M.flag(after["args"], "--dflash2"), str(df))
+        self.assertEqual(M.settings_of(after)["draft"], "dflash2")
+        self.assertNotIn("tuned", after["installer"])
 
     def test_switch_writes_the_models_own_defaults(self):
         """A switch to a config without its model's sampling and level (an older setup's), or with another model's,
