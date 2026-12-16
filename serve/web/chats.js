@@ -478,7 +478,8 @@ export async function compactChat(c = S.current, auto = null) {
   const controller = new AbortController(), last = c.messages[upto - 1];
   S.compacting = {chat: c, auto, controller};
   emit();
-  if (c === S.current) scrollDown(true);
+  // (after the repaint that adds the row, or it stays under the box)
+  if (c === S.current) requestAnimationFrame(() => scrollDown(true));
   let done = false;
   try {
     const summary = await summarize(transcript(c, upto), controller.signal);
