@@ -55,6 +55,8 @@
 #include "strata/program/conv_cache.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_switch.hpp"
+#include "strata/spec/accept_switch.hpp"
+#include "strata/spec/rate_switch.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dense_tc.hpp"
@@ -737,6 +739,43 @@ bool pcie_start_on(bool from_gguf, int64_t resident, int64_t all) {
 
 bool window_trace() {
     static const bool on = std::getenv("MANTISSA_WINDOW_TRACE") != nullptr;
+    return on;
+}
+// MANTISSA_SWITCH_TRACE=1: a line on stderr each decode round (server loop), whichever drafter drafted it and whether
+// one or both are loaded - the drafter, the tokens it committed, the round's time, whether every draft held - so
+// --draft-switch's choices can be replayed offline on rounds measured with each drafter alone
+// (src/spec/rate_switch_replay.cpp); with MANTISSA_DRAFT_RULE=rate also an "SH" line for each shadow round scored
+bool switch_trace() {
+    static const bool on = std::getenv("MANTISSA_SWITCH_TRACE") != nullptr;
+    return on;
+}
+// MANTISSA_DRAFT_RULE=rate: --draft-switch chooses by measured rates (RateSwitch: DFlash 2 home, the MTP's shadow on
+// its rounds); =shadow: DFlash 2 always, the shadow measured all the same (a calibration: against DFlash 2 alone its
+// cost, against the MTP alone its estimate); =mtp: the MTP always, both loaded (the real rate a shadow estimates, in the
+// same config); =accept: each drafter's own tokens a round decide (AcceptSwitch, no shadow); unset, the previous policy
+// (DraftSwitch)
+int rate_rule() {   // 0 the previous policy, 1 rate, 2 shadow, 3 mtp, 4 accept
+    static const int on = [] {
+        const char* v = std::getenv("MANTISSA_DRAFT_RULE");
+        return v == nullptr ? 0 : std::strcmp(v, "rate") == 0 ? 1 : std::strcmp(v, "shadow") == 0 ? 2 : std::strcmp(v, "mtp") == 0 ? 3 : std::strcmp(v, "accept") == 0 ? 4 : 0;
+    }();
+    return on;
+}
+// MANTISSA_SHADOW_EVERY=k: the MTP's shadow on every k-th DFlash 2 round only (every 2nd by default)
+int shadow_every() {
+    static const int k = [] {
+        const char* v = std::getenv("MANTISSA_SHADOW_EVERY");
+        return v != nullptr && std::atoi(v) >= 1 ? std::atoi(v) : 2;
+    }();
+    return k;
+}
+// MANTISSA_DFLASH2_DEFER=0 (a check): with both drafters, DFlash 2 takes every round's rows at once, as before the
+// deferred commit
+bool dflash2_defer() {
+    static const bool on = [] {
+        const char* v = std::getenv("MANTISSA_DFLASH2_DEFER");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
     return on;
 }
 bool fault_trace_on() {
@@ -5934,7 +5973,32 @@ int main(int argc, char** argv) {
             //  thinking - so DFlash 2 drafts from the start, the MTP tried as usual)
             strata::spec::DraftSwitch dswitch(req_draft_start == 1 ? strata::spec::DraftSwitch::kDflash2
                                                                    : strata::spec::DraftSwitch::kMtp);
+            // MANTISSA_DRAFT_RULE=rate: DFlash 2 home, the MTP measured in its shadow on DFlash 2's rounds - its round
+            // run from the last verified row, its drafts scored against the tokens committed after
+            const bool mtp_only = s_both && rate_rule() == 3;
+            const bool by_accept = s_both && rate_rule() == 4;
+            const bool by_rate = s_both && rate_rule() != 0 && !mtp_only && !by_accept;
+            const bool shadow_only = by_rate && rate_rule() == 2;
+            int64_t df_rounds_seen = 0;   // (MANTISSA_SHADOW_EVERY: the shadow's turn)
+            strata::spec::RateSwitch rswitch;
+            strata::spec::AcceptSwitch aswitch;   // (MANTISSA_DRAFT_RULE=accept: per answer, as the others)
+            struct Shadow {
+                int64_t pos0 = 0;   // the position its first draft is for
+                int32_t d[16] = {};
+                int n = 0, hit = 0, seen = 0;
+                double ms = -1.0;   // its round's estimated time (-1: its DFlash 2 round not timed yet; 0: not measured)
+            };
+            std::deque<Shadow> shadows;
+            std::vector<int32_t> sh_drafts((size_t) S + 1, 0);
+            std::vector<float> sh_prob((size_t) S + 1, 0.0f);
+            int64_t sh_scored = 0, sh_rounds = 0;
+            double sh_tok_all = 0.0, sh_ms_all = 0.0;   // (the shadow over the whole answer: a calibration's figure)
+            double sh_ms = 0.0, take_ms = 0.0, sh_ms_sum = 0.0;   // this round's: the shadow's draft, the wait for DFlash 2's block
             bool df_now = s_df && !s_both;
+            // (the round's place in the MTP's run of rounds, from 1, 0 on DFlash 2's; and whether it is a calibration
+            //  round of the MTP's time)
+            int mtp_run = df_now ? 0 : 1;
+            bool calib_cur = false;
             std::vector<int32_t> sbuf((size_t) S, 0);
             if (o.suffix_draft > 0) {
                 sfx.reset();
@@ -5999,8 +6063,11 @@ int main(int argc, char** argv) {
                 if (df_now) {   // the block drafter: the cost-aware window over its drafts
                     policy.set_context(p);
                     policy.chain(df_conf.data(), df_n, df_q.data());
-                    T = o.dflash2_t > 0 ? std::min({o.dflash2_t, S, df_n + 1}) : policy.window(df_q.data(), df_n, S);
-                    if (o.dflash2_t <= 0) T = conf_cut(df_conf.data(), T, xcache.slots());
+                    // (MANTISSA_DFLASH2_T=t, a check: a fixed window, as --dflash2-t, so two runs verify the same windows)
+                    static const int env_t = std::getenv("MANTISSA_DFLASH2_T") ? std::atoi(std::getenv("MANTISSA_DFLASH2_T")) : 0;
+                    const int fixed_t = o.dflash2_t > 0 ? o.dflash2_t : env_t;
+                    T = fixed_t > 0 ? std::min({fixed_t, S, df_n + 1}) : policy.window(df_q.data(), df_n, S);
+                    if (fixed_t <= 0) T = conf_cut(df_conf.data(), T, xcache.slots());
                     for (int i = 0; i < df_n; ++i) drafts[(size_t) i] = df_ids[(size_t) i];
                     if (window_trace()) wt_line = policy.trace_text(df_q.data(), df_n);
                 }
@@ -6021,6 +6088,7 @@ int main(int argc, char** argv) {
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 const long long caps0 = ver.captures();   // (a round that captures its graph: not a cost)
+                const DecSnap rs0 = switch_trace() ? dec_snap() : DecSnap{};   // (the trace's per-round expert figures)
                 if (p + T > o.max_context) break;
                 window[0] = x;
                 for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf[(size_t) i - 1] : drafts[(size_t) i - 1];
@@ -6045,6 +6113,17 @@ int main(int argc, char** argv) {
                 const Clock::time_point tw0 = Clock::now();
                 // A failure in the window (the graph's first use allocates, and the memory may be gone) ends this
                 // request, not the engine: the next request reads its prompt again and runs.
+                // (an MTP draft in flight reads the last window's residuals, which this verify overwrites: every one
+                //  launched is collected in its own round, so one here is a bug, or a round that failed after its
+                //  launch - it is waited for and dropped before the verify, and said in the log)
+                if (mtp.draft_pending()) {
+                    std::string de;
+                    std::vector<int32_t> dd((size_t) S + 32);
+                    std::vector<float> dp((size_t) S + 32);
+                    const bool dok = mtp.draft_collect(dd.data(), de, dp.data());
+                    std::fprintf(stderr, "mantissa serve: BUG? an MTP draft was still in flight at the next verify "
+                                         "(waited for and dropped%s%s)\n", dok ? "" : ": ", dok ? "" : de.c_str());
+                }
                 const bool win_ok = guarded([&] { return ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err); }, err);
                 if (!win_ok || drive.d.failed) {
                     const std::string why = drive.d.failed && drive.d.fail ? drive.d.fail : err;
@@ -6124,13 +6203,48 @@ int main(int argc, char** argv) {
                 // (--draft-switch: the block drafter's context follows every round, and it drafts the rounds it is
                 // chosen for; the MTP the others)
                 bool df_launched = false;
-                const bool df_next = s_both ? will_draft && dswitch.next() == strata::spec::DraftSwitch::kDflash2 : s_df;
+                // (MANTISSA_DRAFT_RULE=shadow: DFlash 2 drafts whatever next() says - the switch only counts and keeps its
+                //  windows, which may "go to the MTP" inside it; the calibration reads the whole answer's shadow totals)
+                const bool df_pick = s_both ? will_draft && !mtp_only && (by_accept ? aswitch.dflash2() : by_rate ? (rswitch.next() == strata::spec::RateSwitch::kDflash2 ||
+                                                                          shadow_only)
+                                                                       : dswitch.next() == strata::spec::DraftSwitch::kDflash2)
+                                            : s_df;
+                // (MANTISSA_DRAFT_RULE=rate/shadow: the MTP's real round time is what a shadow round is scored with, so
+                //  a process that has measured none drafts 8 rounds with it once, early in its first answer: the first 3
+                //  of a run are slow, so 5 count)
+                static int mtp_calib = 8;
+                // (and again after 1024 rounds of DFlash 2 with no MTP round counted, ~40 s of text, so the table follows
+                //  the process's state - ~0.3% of those rounds' time where the MTP is the slower)
+                static long long df_since_mtp = 0;
+                if (mtp_calib == 0 && df_since_mtp >= 1024) mtp_calib = 8, df_since_mtp = 0;
+                // (a calibration's 8 rounds go one after another: the first 3 of a run do not count)
+                static double mtp_tab[strata::spec::DraftPolicy::kBands][33] = {},
+                              mtp_cnt[strata::spec::DraftPolicy::kBands][33] = {};
+                const bool calib_now = by_rate && will_draft && df_pick && mtp_calib > 0 && rounds >= 8;
+                if (calib_now) --mtp_calib;
+                const bool df_next = df_pick && !calib_now;
                 const bool mtp_next = s_mtp && !df_next && !lookup_alone;
+                // (the MTP's shadow this round: launched on its own stream now, before DFlash 2's block is queued on the
+                //  verifier's, so the two run side by side - the verify is done (its tokens are on the host) and the
+                //  MTP's round reads only its residuals and the drafter's own K/V; behind the commit's event it waited
+                //  for the block, ~2.3 ms a shadow round - and collected after the block)
+                const bool sh_now = by_rate && df_next && will_draft && strata::core::Verifier::defer_enabled() &&
+                                    ++df_rounds_seen % shadow_every() == 0;
+                const bool sh_ok = !sh_now || mtp.draft_launch(T, outv.data(), p, a, err, nullptr);
+                int df_caught = 0;   // (--draft-switch: the waiting rows the block drafter took in this round)
                 const Clock::time_point tc0 = Clock::now();
                 Clock::time_point tc1 = tc0;
                 if (s_df) {
                     if (df_now && !from_sfx && T > 1) policy.observe_drafts(df_conf.data(), T - 1, a);
-                    bool ok = df_keep(dflash2, ver, a + 1, p, window.data(), ver.stream(), err);
+                    // (the window's graph commits the block drafter's rows beside its last layers, so on the MTP's
+                    //  rounds they no longer wait for its next round: they are booked, or committed here when the window
+                    //  did not, with any rows still waiting from before going in first)
+                    bool ok = ver.taps_committed() ? (dflash2.waiting() == 0 || dflash2.catch_up(ver.stream(), err, &df_caught)) &&
+                                                         df_keep(dflash2, ver, a + 1, p, window.data(), ver.stream(), err)
+                                                   : s_both && !df_next && dflash2_defer()
+                                                         ? dflash2.defer(a + 1, p, window.data(), ver.stream(), err)
+                                                         : dflash2.catch_up(ver.stream(), err, &df_caught) &&
+                                                               dflash2.commit(0, a + 1, p, window.data(), ver.stream(), err);
                     tc1 = Clock::now();
                     if (ok && will_draft && df_next) ok = df_launched = dflash2.draft(outv[(size_t) a], p + a + 1, ver.stream(), err);
                     if (!ok) {
@@ -6144,7 +6258,8 @@ int main(int argc, char** argv) {
                 if (s_df) { dt_dfc += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
                             dt_dfd += std::chrono::duration<double, std::milli>(tc2 - tc1).count(); }
                 if (!ver.commit(a + 1, err, defer) ||
-                    (defer && mtp_next && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event()))) {
+                    (defer && mtp_next && !mtp.draft_launch(T, outv.data(), p, a, err, ver.commit_event())) ||
+                    !sh_ok) {
                     if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
                     std::fflush(stdout);
@@ -6171,6 +6286,34 @@ int main(int argc, char** argv) {
                     ++produced_n;
                     if (o.suffix_draft > 0) sfx.append(outv[(size_t) i]);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
+                }
+                // MANTISSA_DRAFT_RULE=rate: the shadow rounds scored on the tokens this round committed (outv[i] is
+                // position p + i + 1): 1 + its drafts that match, in order, once one misses or all are seen
+                while (by_rate && !shadows.empty()) {
+                    Shadow& sh = shadows.front();
+                    bool done = false;
+                    for (int i = 0; i <= a && !done; ++i) {
+                        const int64_t pos = p + i + 1, j = pos - sh.pos0;
+                        if (j < sh.seen || j >= sh.n) continue;
+                        ++sh.seen;
+                        if (outv[(size_t) i] == sh.d[j]) ++sh.hit;
+                        else done = true;
+                        if (sh.seen == sh.n) done = true;
+                    }
+                    if (!done) break;   // (its next draft's token comes in a later round)
+                    // (its time: the MTP's real rounds' at its window size, the nearest measured, in its context band)
+                    double ms = 0.0;
+                    {
+                        const int b = strata::spec::DraftPolicy::band_of(sh.pos0), ts = sh.n + 1;
+                        for (int d = 0; d < 32 && ms <= 0.0; ++d)
+                            for (const int t : {ts - d, ts + d})
+                                if (t >= 1 && t <= 32 && mtp_cnt[b][t] > 0.0) { ms = mtp_tab[b][t]; break; }
+                    }
+                    rswitch.observe_shadow(1 + sh.hit, ms);
+                    if (ms > 0.0) sh_tok_all += 1 + sh.hit, sh_ms_all += ms;
+                    ++sh_scored;
+                    if (switch_trace()) std::fprintf(stderr, "SH tok=%d ms=%.2f T=%d\n", 1 + sh.hit, ms, sh.n + 1);
+                    shadows.pop_front();
                 }
                 // (v1.1.32) live expert-tier counters for the server's Monitor, as STAT lines, every 8
                 // tokens: the VRAM share of the experts looked up, those the CPU computed from RAM and those read from
@@ -6209,13 +6352,43 @@ int main(int argc, char** argv) {
                                                                  (float) req_spec_min_p);
                 // --draft-switch, DFlash 2 drafting next: the MTP's own cells still take the round's kept rows (its
                 // round reads them back as context), on its stream while the block runs on the verifier's
-                if (s_both && df_next && drafted && !eos && produced_n < max_new)
+                // (MANTISSA_DRAFT_RULE=rate/shadow: on the shadow's rounds the MTP's whole round runs instead, launched
+                //  beside the block - the same cells, plus its layer on the last verified row and its chain - and is
+                //  collected below, its drafts kept to be scored)
+                sh_ms = take_ms = 0.0;
+                if (s_both && df_next && drafted && !eos && produced_n < max_new && !(defer && sh_now))
                     drafted = mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err);
                 // (the lookup alone: no draft waited for the commit, so it is waited for here, after the host's printing,
                 //  before anything below reads the session)
                 if (lookup_alone && defer && drafted && !ver.finish_commit(err)) drafted = false;
                 if (s_df) {
+                    const Clock::time_point tk0 = Clock::now();
                     df_n = df_launched ? dflash2.take(ver.stream(), df_ids.data(), df_conf.data(), std::min(S - 1, 31)) : 0;
+                    take_ms = std::chrono::duration<double, std::milli>(Clock::now() - tk0).count();
+                    if (defer && sh_now) {   // the shadow, collected once the block is out (it ran beside it)
+                        // (sh_now implies defer: both need the verifier's deferred commit)
+                        const Clock::time_point ts0 = Clock::now();
+                        int nd = 0;
+                        // (always collected once launched: a draft left in flight would fail the MTP's next launch)
+                        if (!mtp.draft_collect(sh_drafts.data(), err, sh_prob.data(), (float) req_spec_min_p, &nd)) drafted = false;
+                        sh_ms = std::chrono::duration<double, std::milli>(Clock::now() - ts0).count();
+                        sh_ms_sum += sh_ms;   // (its cost on the round: the wait for it and its chain)
+                        ++sh_rounds;
+                        // (the drafts its round would have verified: as the loop's top cuts the MTP's window)
+                        int k = std::min(nd, S_mtp - 1);
+                        if (req_spec_min_p > 0.0) {
+                            int t = 0;
+                            while (t < k && sh_prob[(size_t) t] >= (float) req_spec_min_p) ++t;
+                            k = t;
+                        }
+                        if (drafted && k > 0 && shadows.size() < 8) {
+                            Shadow sh;
+                            sh.pos0 = p + a + 2;
+                            sh.n = k;
+                            for (int i = 0; i < k; ++i) sh.d[i] = sh_drafts[(size_t) i];
+                            shadows.push_back(sh);
+                        }
+                    }
                     // the deferred commit is done before anything below reads the session (a checkpoint, the next
                     // request): it was queued behind the block, so this waits for it alone
                     if (defer && !ver.finish_commit(err)) drafted = false;
@@ -6244,14 +6417,71 @@ int main(int argc, char** argv) {
                 if (timed_round && !eos) {
                     const double rms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
                     const bool cold = ver.captures() != caps0;
-                    if (df_now && !from_sfx) policy.observe_cost(T, rms, cold);
-                    // (--draft-switch: an MTP round's time is not the block drafter's window cost: its tokens only)
-                    else policy.observe(from_sfx, T, a, sfx_match, s_both && !from_sfx ? 0.0 : rms);
                     // (every round the switch chose a drafter for: a lookup window, a capture or a thinking budget's
                     // forced token not measured)
-                    if (s_both)
+                    // (a round that also took in the block drafter's waiting rows - more than one pass of 8 - is
+                    //  not this drafter's cost)
+                    const bool measured = !from_sfx && !cold && T > 1 && df_caught <= 8;
+                    // --draft-switch (either rule): the verify's time by window size, from every round whichever drafted
+                    // (process-wide), and what the rest of a DFlash 2 round costs - so the MTP's rounds teach the block
+                    // drafter's window its costs too, and a shadow round's time is estimated like a real round's
+                    const double vms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+                    // (by context band, as the policy's costs: the verify grows with the context, and the MTP's window
+                    //  sizes are seldom refreshed at home)
+                    static double vms_tab[strata::spec::DraftPolicy::kBands][33] = {},
+                                  vms_cnt[strata::spec::DraftPolicy::kBands][33] = {};
+                    const int vband = strata::spec::DraftPolicy::band_of(p);
+                    double* vms_ew = vms_tab[vband];
+                    double* vms_n = vms_cnt[vband];
+                    static double df_rest = 0.0, df_rest_n = 0.0;
+                    // (the round's time without the MTP's shadow, whose wait is not a cost of the block drafter's window
+                    //  size: with it in, the window policy chose other windows than without)
+                    const double rms_net = std::max(0.0, rms - sh_ms);
+                    if (s_both && measured && T <= 32) {
+                        const double w = std::max(0.05, 1.0 / (vms_n[T] + 1.0));
+                        vms_ew[T] += w * (vms - vms_ew[T]);
+                        vms_n[T] += 1.0;
+                        if (df_now) {
+                            const double w2 = std::max(0.05, 1.0 / (df_rest_n + 1.0));
+                            df_rest += w2 * (rms_net - vms - df_rest);
+                            df_rest_n += 1.0;
+                        }
+                    }
+                    if (df_now && !from_sfx) policy.observe_cost(T, rms_net, cold);
+                    else if (s_both && !from_sfx && df_rest_n > 0.0)   // (an MTP round: a block window of T rows' cost)
+                        policy.observe_cost(T, vms + df_rest, cold);
+                    // (--draft-switch: an MTP round's time is not the block drafter's window cost: its tokens only)
+                    if (!(df_now && !from_sfx)) policy.observe(from_sfx, T, a, sfx_match, s_both && !from_sfx ? 0.0 : rms);
+                    if (by_accept && !from_sfx) aswitch.observe(df_now, a + 1);
+                    if (s_both && !by_rate && !by_accept)
                         dswitch.observe(df_now ? strata::spec::DraftSwitch::kDflash2 : strata::spec::DraftSwitch::kMtp,
-                                        a + 1, !from_sfx && !cold && T > 1 ? rms : 0.0, a == T - 1);
+                                        a + 1, measured ? rms : 0.0, a == T - 1);
+                    if (by_rate) {
+                        rswitch.observe(df_now ? strata::spec::RateSwitch::kDflash2 : strata::spec::RateSwitch::kMtp, a + 1,
+                                        measured ? rms : 0.0);
+                    }
+                    // the MTP's real rounds' time, by context band and window size (process-wide): a shadow round's time
+                    // (not the first 3 rounds of a run of the MTP's, ~37% slower after a switch or at the start: a
+                    //  shadow round is one inside a run)
+                    // (nor the last round of a run, which also takes DFlash 2's waiting rows and queues its block)
+                    const bool mtp_ew = s_both && !df_now && !df_next && measured && T <= 32 && mtp_run > 3;
+                    if (s_both && df_now && measured) ++df_since_mtp;
+                    if (mtp_ew) {
+                        df_since_mtp = 0;
+                        const double w = std::max(0.05, 1.0 / (mtp_cnt[vband][T] + 1.0));
+                        mtp_tab[vband][T] += w * (rms - mtp_tab[vband][T]);
+                        mtp_cnt[vband][T] += 1.0;
+                    }
+                    if (switch_trace()) {
+                        // (and where the round's time went: the verify's, the experts the CPU computed and those the
+                        //  VRAM cache held, whether it captured a graph - what a switch changes)
+                        const DecSnap rs1 = dec_snap();
+                        std::fprintf(stderr, "ST d=%s tok=%d ms=%.2f full=%d T=%d m=%d c=%d v=%.2f x=%lld h=%lld cap=%d run=%d "
+                                             "cal=%d ew=%d\n",
+                                     df_now ? "df" : "mtp", a + 1, rms, a == T - 1 ? 1 : 0, T, measured ? 1 : 0, df_caught, vms,
+                                     (long long) (rs1.entries - rs0.entries), (long long) (rs1.hits - rs0.hits), cold ? 1 : 0,
+                                     mtp_run, calib_cur ? 1 : 0, mtp_ew ? 1 : 0);
+                    }
                     if (req_pcie_frac == o.pcie_frac)   // (a request that sets its own share is not measured)
                         if (const int c = pcie_auto.step(pool); c != 0) {   // (the requests after it start so too)
                             o.pcie_frac = req_pcie_frac = c > 0 ? pcie_auto.frac : 0.0;
@@ -6308,8 +6538,35 @@ int main(int argc, char** argv) {
                 x = outv[(size_t) a];
                 p += a + 1;
                 df_now = df_next;
+                mtp_run = df_next ? 0 : mtp_run + 1;
+                calib_cur = calib_now;
             }
-            if (s_both && dswitch.rounds(strata::spec::DraftSwitch::kMtp) + dswitch.rounds(strata::spec::DraftSwitch::kDflash2) > 0)
+            // --draft-switch: the rows still waiting go into the block drafter now, so the next request finds its
+            // context whole (a failure here leaves its context short: drafts only, the output is the verifier's)
+            if (s_both && dflash2.waiting() > 0) {
+                std::string e2;
+                if (!dflash2.catch_up(ver.stream(), e2))
+                    std::fprintf(stderr, "mantissa serve: dflash2 catch-up: %s\n", e2.c_str());
+            }
+            if (switch_trace()) std::fprintf(stderr, "ST end\n");   // (the answer's last round: the next lines are another's)
+            if (by_accept)
+                std::fprintf(stderr, "mantissa serve: draft rule accept: %lld switches, drafting with %s at the end (%.2f tokens a "
+                                     "round)\n", (long long) aswitch.switches(), aswitch.dflash2() ? "DFlash 2" : "the MTP",
+                             aswitch.per_round());
+            if (by_rate)
+                std::fprintf(stderr, "mantissa serve: draft rule %s: MTP %lld rounds (%.3f tok/ms), DFlash 2 %lld (%.3f), "
+                                     "shadow %lld scored (%.3f tok/ms over the answer, its wait %.2f ms a round), %lld switches, %lld leases ended early, %lld restarts, "
+                                     "drafting with %s at the end\n",
+                             shadow_only ? "shadow" : "rate", (long long) rswitch.rounds(strata::spec::RateSwitch::kMtp),
+                             rswitch.rate(strata::spec::RateSwitch::kMtp),
+                             (long long) rswitch.rounds(strata::spec::RateSwitch::kDflash2),
+                             rswitch.rate(strata::spec::RateSwitch::kDflash2), (long long) sh_scored,
+                             sh_ms_all > 0.0 ? sh_tok_all / sh_ms_all : 0.0,
+                             sh_ms_sum / (double) std::max<int64_t>(1, sh_rounds),
+                             (long long) rswitch.switches(), (long long) rswitch.early_exits(),
+                             (long long) rswitch.restarts(),
+                             rswitch.best() == strata::spec::RateSwitch::kDflash2 ? "DFlash 2" : "the MTP");
+            if (s_both && !by_rate && dswitch.rounds(strata::spec::DraftSwitch::kMtp) + dswitch.rounds(strata::spec::DraftSwitch::kDflash2) > 0)
                 std::fprintf(stderr, "mantissa serve: draft switch: MTP %lld rounds (%.1f tokens, %.3f tok/ms), DFlash 2 %lld "
                                      "(%.1f, %.3f tok/ms), %lld switches, drafting with %s at the end\n",
                              (long long) dswitch.rounds(strata::spec::DraftSwitch::kMtp),

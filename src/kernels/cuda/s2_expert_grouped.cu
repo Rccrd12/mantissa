@@ -675,8 +675,10 @@ __global__ void __launch_bounds__(256) down_grouped_kernel(const unsigned long l
 namespace {
 // Plan v0.3 P6: groups built on the device when every expert is resident at `base + id * blob` (the MTP layer):
 // one block of 128 threads, groups in first-appearance order, entries of a group in routing order.
+// table == nullptr: expert e at base + e * blob (all resident); else at table[e] (MANTISSA_MTP_HOT), heat[e] counted
 __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, int k_per_tok, const uint8_t* base,
-                                      long long blob, unsigned long long* __restrict__ grp_ptr,
+                                      long long blob, const unsigned long long* __restrict__ table,
+                                      unsigned int* __restrict__ heat, unsigned long long* __restrict__ grp_ptr,
                                       int32_t* __restrict__ grp_start, int32_t* __restrict__ counts,
                                       int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) {
     STRATA_PDL_ENTRY();
@@ -701,7 +703,9 @@ __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, in
             if (first_s[j] == j) {
                 gidx_s[j] = gi;
                 gstart_s[gi] = acc;
-                grp_ptr[gi] = (unsigned long long) (base + (size_t) e_s[j] * (size_t) blob);
+                grp_ptr[gi] = table != nullptr ? table[e_s[j]]
+                                               : (unsigned long long) (base + (size_t) e_s[j] * (size_t) blob);
+                if (heat != nullptr && e_s[j] >= 0) atomicAdd(heat + e_s[j], (unsigned int) size_s[j]);
                 grp_start[gi] = acc;
                 acc += size_s[j];
                 ++gi;
@@ -723,9 +727,19 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
                         int32_t* ent_tok, void* stream) {
     if (n < 1 || n > 128) { std::fprintf(stderr, "moe_group_resident: n must be 1..128\n"); std::exit(1); }
-    strata::kernels::pdl::launch(group_resident_kernel, 1, 128, 0, (cudaStream_t) stream, ids, n, k_per_tok, base, (long long) blob, grp_ptr,
-                                                               grp_start, counts, ent_dst, ent_tok);
+    strata::kernels::pdl::launch(group_resident_kernel, 1, 128, 0, (cudaStream_t) stream, ids, n, k_per_tok, base, (long long) blob,
+                                 (const unsigned long long*) nullptr, (unsigned int*) nullptr, grp_ptr, grp_start, counts,
+                                 ent_dst, ent_tok);
     check("moe_group_resident", stream);
+}
+
+void moe_group_table(const int32_t* ids, int n, int k_per_tok, const unsigned long long* table, unsigned int* heat,
+                     unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
+                     int32_t* ent_tok, void* stream) {
+    if (n < 1 || n > 128) { std::fprintf(stderr, "moe_group_table: n must be 1..128\n"); std::exit(1); }
+    strata::kernels::pdl::launch(group_resident_kernel, 1, 128, 0, (cudaStream_t) stream, ids, n, k_per_tok,
+                                 (const uint8_t*) nullptr, 0ll, table, heat, grp_ptr, grp_start, counts, ent_dst, ent_tok);
+    check("moe_group_table", stream);
 }
 
 namespace {
