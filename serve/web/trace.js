@@ -180,7 +180,7 @@ export const RUN_SLICE = 40;          // a folded run opens this many steps at a
 const LIVE_CHARS = 6000;              // the live card keeps about this much of the reasoning to scroll back to
 
 // el: the answer's .think box.  o: {streaming, level ({id, name} or null), live ({tokens, rate, secs} while it thinks),
-// reading ({tokens, pct} while the prompt is read), show (P.show: the live card's steps shown by default)}.
+// reading ({tokens, pct} while the prompt is read), loading ({pct} while the model loads for it), show (P.show: the live card's steps shown by default)}.
 // Returns the state it drew: "", "wait", "live", "cap" or "open".
 export function paintTrace(el, m, o) {
   const v = viewOf(m), hasTools = (m.tools || []).some((t) => inTrace(m, t));
@@ -208,8 +208,10 @@ export function paintTrace(el, m, o) {
   if (state === "wait" || state === "cap") {
     let h;
     if (state === "wait") {
-      const r = o.reading, nums = r && r.tokens ? `${fmt(r.tokens)} tok${r.pct != null ? ` · ${fmt(r.pct)}%` : ""}` : "";
-      h = `<span class="spin" aria-hidden="true"></span><span class="think-cap__title">Reading the prompt</span>` +
+      const r = o.reading, l = o.loading;
+      const nums = l ? (l.pct != null ? `${fmt(l.pct)}%` : "")
+        : r && r.tokens ? `${fmt(r.tokens)} tok${r.pct != null ? ` · ${fmt(r.pct)}%` : ""}` : "";
+      h = `<span class="spin" aria-hidden="true"></span><span class="think-cap__title">${l ? "Loading the model" : "Reading the prompt"}</span>` +
           (nums ? `<span class="think-cap__nums num">${nums}</span>` : "");
     } else {
       const secs = m.thinkSecs != null ? secondsText(m.thinkSecs) : null;
@@ -223,7 +225,8 @@ export function paintTrace(el, m, o) {
     cap.classList.toggle("is-stopped", state === "cap" && !!m.stopped && !m.text);
     cap.disabled = state === "wait";
     cap.setAttribute("aria-expanded", "false");
-    cap.setAttribute("aria-label", state === "wait" ? "Reading the prompt" : `${cap.textContent.trim()}. Show the reasoning`);
+    cap.setAttribute("aria-label", state === "wait" ? (o.loading ? "Loading the model" : "Reading the prompt")
+      : `${cap.textContent.trim()}. Show the reasoning`);
     return state;
   }
 

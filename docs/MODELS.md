@@ -83,7 +83,7 @@ take the VRAM; the setup stops there and points to Inkling 2 Mini, which runs on
   every start warm: with GSQ-RCO IQ3_XXS and DFlash 2, 113 tok/s writing code and 72-97 on chat, prompts of 2.5K to
   21K tokens read at 2,100-2,957 tok/s. Before 2.0.1, with a single drafter: UD-IQ4_XS and DFlash 2, 78-87 tok/s
   writing code and 57-67 on mixed prompts; UD-Q4_K_S and the MTP drafter, 54-62 tok/s. Against other engines in
-  [the Qwen4 guide](models/qwen4-35b-a3b.md#against-other-engines). The other quants are not measured on 8 GB yet.
+  [the Qwen4 guide](models/qwen4-35b-a3b.md#against-llamacpp). The other quants are not measured on 8 GB yet.
 
 Set it up with `./mantissa.sh --setup` (`START-MANTISSA.bat --setup` on Windows). Its settings: [SETTINGS.md](SETTINGS.md#qwen4-35b-a3b).
 

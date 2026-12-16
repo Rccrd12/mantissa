@@ -101,6 +101,12 @@ measured by Mantissa. A dense model is refused. `ollama pull hf.co/ORG/NAME:QUAN
 
 **A new version says what changed, in the page's top right corner.** The note that a release is out is now a card there, beside the header's menu: the release's main changes, a link to all of them, Later and Update now. Later folds it into an Update button in the same place, and while Mantissa updates the card shows the download and the restart. The list is the release notes' opening sentence, or their `## Highlights` list when they have one (`serve/update.py`, `highlights`).
 
+**Help in the app.** Settings › Help brings [Didn't work as expected?](docs/TROUBLESHOOTING.md) into the app, shorter:
+what looks wrong on this PC right now (the RAM almost full, experts kept off the GPU by Windows' page file, a hot GPU,
+drafting off, the model not loaded or never tuned), the six usual problems, each cause in a sentence with the button
+that fixes it (Engine settings, Tune for this PC, Context size, the block on Chinese characters...), only the causes
+that apply to this PC's system, RAM and models, and the report and GitHub's forms for when none helps. `#help` opens it.
+
 **Qwen4-35B-A3B on cards from 16 GB: prompts read 15-20% faster.** The setup now gives every card `--prefill auto`,
 the largest prompt chunk the expert cache can lend, as it already did up to 12 GB; from 16 GB it wrote chunks of 2048.
 Measured on a cloud RTX PRO 6000 acting as 16, 24 and 96 GB cards (UD-IQ4_XS, DFlash 2, before 2.0.1's fused prompt
@@ -166,6 +172,17 @@ read alone on an A100: 22.6 us instead of 37.3 at one token a window, 38.1 inste
 24 GB card (UD-IQ4_XS, the same client): 129 tok/s on mixed prompts instead of 111 and 193 on code instead of 163,
 with Drafting on; 97 instead of 88 without a drafter. `MANTISSA_HC_DOWN_QS=0 MANTISSA_HC_UP_PF=0
 MANTISSA_HC_NORM_REG=0`: the kernels of before. [SETTINGS.md](docs/SETTINGS.md).
+
+**Coding agents on Mantissa: Claude Code, OpenCode, Codex CLI and Qwen Code tried, and a page for each.** All four ran
+whole agent turns against the server, two tool calls at once included, and `serve/test_harnesses.py` replays their
+requests on every push. What they showed: a tool parameter that takes a string or null (Pydantic's optional field, as
+MCP servers write it) got `"42"` or `"true"` decoded into a number or a boolean, which the agent's schema check refused;
+now it stays text, as do `["string", "null"]` and enums of strings, while Python's `True` and single-quoted objects are
+read where the schema asks for them. A prompt over the context on `/v1/messages` is refused in Anthropic's shape and
+words ("prompt is too long: N tokens > M maximum"), which Claude Code answers by compacting the conversation;
+`/v1/messages/count_tokens` counts with the model's tokenizer (Claude Code's `/context`); and `parallel_tool_calls:
+false` on Chat Completions, or Anthropic's `disable_parallel_tool_use`, ends the answer at the first call, as on
+Responses. [HARNESSES.md](docs/HARNESSES.md).
 
 ## 2.0.1 (2026-12-10)
 

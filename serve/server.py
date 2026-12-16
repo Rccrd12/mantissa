@@ -144,6 +144,11 @@ REPORT_FACTS = re.compile(
     r"\d+ MiB of VRAM free|decode expert cache hit rate|draft switch|CPU expert kernels|\d+ windows, avg T)")
 
 
+# a log line with another line inside it (this server's "[mantissa] ...", or the engine's own "mantissa ...: " again
+# past its start): written while another writer wrote, with its end lost or elsewhere - not a fact a report can give
+BROKEN_LINE = re.compile(r".(?:\[mantissa\] |mantissa(?: generate| serve| decode timing| verify)?: )")
+
+
 def report_facts(lines, most=40) -> list:
     """The REPORT_FACTS lines of an engine log, each once - lines that differ only in their numbers are one, the
     latest kept - in the order of their latest place."""
@@ -151,6 +156,8 @@ def report_facts(lines, most=40) -> list:
     for i, ln in enumerate(lines):
         if REPORT_FACTS.search(ln):
             text = ln.strip()
+            if BROKEN_LINE.search(text):
+                continue                                # (another writer's line inside it: its own end is lost)
             if text.endswith("; policy is"):
                 # (the engine prints the GPU-rounding note between "; policy is" and its indented policy line)
                 for nxt in lines[i + 1:i + 6]:
@@ -197,6 +204,10 @@ QUEUE_WEDGED_S = 120.0
 QUEUE_WARN_S = 60.0
 # A request that arrives while the engine starts (a load, a context reload) waits this long for it, then gets the 503.
 START_WAIT_S = 600.0
+# A load's estimate before any load was timed here (Service.expected_load_s): the CUDA start and the warm-up, then the
+# model's file read at a common NVMe SSD's pace with the RAM locked for the GPU
+LOAD_FIXED_S = 15.0
+LOAD_GB_S = 1.0
 
 
 # ------------------------------------------------------------------------------------------------ engines
@@ -505,9 +516,21 @@ class ContextOverflow(ValueError):
     context overflow and answer by compacting the conversation (#432)."""
     code = "context_length_exceeded"
 
+    def __init__(self, message: str, tokens: int | None = None, limit: int | None = None):
+        super().__init__(message)
+        self.tokens, self.limit = tokens, limit     # what the request needs and the context holds, in tokens
 
-def error_body(e: Exception, kind: str = "invalid_request_error") -> dict:
-    """An error response's body: OpenAI's shape, with the exception's `code` when it has one (ContextOverflow)."""
+
+def error_body(e: Exception, kind: str = "invalid_request_error", anthropic: bool = False) -> dict:
+    """An error response's body: OpenAI's shape, with the exception's `code` when it has one (ContextOverflow).
+    anthropic (/v1/messages): Anthropic's shape, and a context overflow in Anthropic's own words, "prompt is too long:
+    N tokens > M maximum" - the words Claude Code reads as a full context, and answers by compacting the conversation
+    (with any other text it stopped at the error)."""
+    if anthropic:
+        err = {"type": kind, "message": str(e)}
+        if isinstance(e, ContextOverflow) and e.tokens and e.limit:
+            err = {**err, "message": f"prompt is too long: {e.tokens} tokens > {e.limit} maximum", "code": e.code}
+        return {"type": "error", "error": err}
     err = {"type": kind, "message": str(e)}
     if getattr(e, "code", None):
         err["code"] = e.code
@@ -1014,7 +1037,7 @@ class StrataEngine:
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
-        self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
+        self.log = open_log(log, encoding="utf-8") if log else subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: the narrator below stops
         log_start = os.path.getsize(log) if log else 0
         if log:
@@ -3012,6 +3035,7 @@ class Service:
         with self._engine_start:
             if self.engine.alive():                      # (another request started it meanwhile)
                 return
+            self._load_t0 = time.time()                  # (the chat's "Loading the model · 40%": load_progress)
             if self.arch_refused:                        # (the model failed its first-load check)
                 raise arch_check.ArchRefused(self.arch_refused)
             if self.standby is not None:                 # --start-unloaded: the first load (it starts the engine)
@@ -3040,7 +3064,52 @@ class Service:
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))
             if places != self.fifo.capacity:
                 self.fifo.set_capacity(places)
+            self._loaded_in(time.time() - self._load_t0)
             print("[mantissa] the engine is running again", flush=True)
+
+    def _load_file(self) -> Path | None:
+        """Where the last load's seconds are kept beside the run config (not a *.json: never taken for a config)."""
+        return Path(str(self.config_path) + ".load-seconds") if self.config_path else None
+
+    def _loaded_in(self, secs: float) -> None:
+        """A load took `secs`: the next one's estimate, kept across starts - Mantissa for Windows starts unloaded, and
+        the first message of every start loads the model."""
+        self.engine.load_s = round(secs, 1)
+        f = self._load_file()
+        if f is not None:
+            try:
+                f.write_text(f"{secs:.1f}\n", encoding="utf-8")
+            except OSError:
+                pass
+
+    def expected_load_s(self) -> float | None:
+        """How long a load takes here: the last one (this start's, else the one kept beside the config), else a guess
+        from the model's size - reading it from the disk is most of the load."""
+        s = getattr(self.engine, "load_s", None)
+        if s:
+            return float(s)
+        f = self._load_file()
+        if f is not None:
+            try:
+                v = float(f.read_text(encoding="utf-8").strip())
+                if v > 0:
+                    return v
+            except (OSError, ValueError):
+                pass
+        try:
+            gb = os.path.getsize(getattr(self.engine, "model_path", "")) / 1e9
+        except (OSError, TypeError):
+            return None
+        return LOAD_FIXED_S + gb / LOAD_GB_S
+
+    def load_progress(self) -> int | None:
+        """The load running now, in percent of the expected time (expected_load_s), at most 99 until it is done; None
+        when nothing loads or no estimate is possible."""
+        t0 = getattr(self, "_load_t0", None)
+        if t0 is None or not self.loading():
+            return None
+        exp = self.expected_load_s()
+        return min(99, int(100 * (time.time() - t0) / exp)) if exp else None
 
     def unload(self, idle_for: float | None = None) -> str:
         """End the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, a context
@@ -3224,7 +3293,7 @@ class Service:
             t0 = time.time()
             try:
                 self._restart_with(n)
-                self.engine.load_s = round(time.time() - t0, 1)
+                self._loaded_in(time.time() - t0)
             except Exception as e:  # noqa: BLE001 - any failed start: put the old context back
                 err = f"the engine did not start with a {n}-token context ({e})"
                 print(f"[mantissa] {err}; starting it again with {old} ...", flush=True)
@@ -4308,6 +4377,7 @@ class Service:
             state = "unloaded" if self.unloaded else "idle"
         live = {"state": state, "queued": s.get("queued", 0), "active": active,   # (answering at once: --parallel)
                 "loading": self.loading(),          # (the model being loaded now: the Models page's Load, or a request)
+                "load_pct": self.load_progress(),   # (that load's progress, estimated from the last one's time)
                 "writing": writing, "spec_off": spec_off,   # (the request(s) running asked for no drafting)
                 "phase": s.get("phase") if s.get("busy") else None,
                 "prompt_tokens": s.get("prompt_tokens") if s.get("busy") else None,
@@ -4667,13 +4737,13 @@ class Service:
             if room < 1:
                 raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
                                       f"({len(ids)} tokens) leaves no room to answer in the context; the prompt is "
-                                      "never truncated")
+                                      "never truncated", len(ids) + 1, len(ids) + room)
             max_new = room
         elif max_new > room:
             if not self.fit_max_tokens:
                 raise ContextOverflow(f"maximum context length is {self.engine.max_context} tokens; prompt "
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
-                                      "are never truncated")
+                                      "are never truncated", len(ids) + max_new, len(ids) + room)
             max_new = room                  # a shorter completion beats a 400 (llama.cpp's way); room >= 1 here
         thinking = kwargs.get("enable_thinking", True) is not False
         if thinking and self.think_end_id is not None:
@@ -4684,10 +4754,12 @@ class Service:
                 given["_think_resume"] = resume
         return ids, thinking, max_new
 
-    def chat_prompt(self, req: dict):
+    def chat_prompt(self, req: dict, api: str = "openai"):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
-        level included), for measuring its prompt without running it."""
-        messages, tools, kw = openai_to_messages(req, inkling=getattr(self.template, "inkling", False))
+        level included), for measuring its prompt without running it.  api "anthropic": the request is Anthropic's
+        (/v1/messages/count_tokens)."""
+        to_messages = anthropic_to_messages if api == "anthropic" else openai_to_messages
+        messages, tools, kw = to_messages(req, inkling=getattr(self.template, "inkling", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -4722,7 +4794,7 @@ class Service:
         text = self.tok.decode(ids)
         return {"content": text, "prompt": text}
 
-    def count_tokens(self, req: dict) -> dict:
+    def count_tokens(self, req: dict, api: str = "openai") -> dict:
         """POST /api/tokens: how many tokens this chat request's prompt takes - the same template, thinking level,
         tools and tokenizer as prepare(), with nothing run (no image encoder: a picture or a video counts as its
         marker, so the count is approximate then).  The web app's context meter.  {"text": ...} alone: that text's
@@ -4731,7 +4803,7 @@ class Service:
             # a file's text alone (the page asks before it attaches a big one: is it over the context?), its special
             # tokens' text read as text - as the file goes into the prompt
             return {"tokens": len(self.tok.encode(req["text"], parse_special=False)), "max_context": self.engine.max_context}
-        messages, tools, kw = self.chat_prompt(req)
+        messages, tools, kw = self.chat_prompt(req, api)
         media = media_of(messages)
         return {"tokens": len(self.render_ids(messages, tools, kw)), "images": len(media),
                 "approximate": bool(media), "max_context": self.engine.max_context}
@@ -5285,7 +5357,11 @@ class Service:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         responses = (sampling or {}).get("_responses") is True
-        single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
+        # one call at most: parallel_tool_calls false (Responses, Chat Completions), or Anthropic's tool_choice
+        # {"disable_parallel_tool_use": true} - the answer ends at the first complete call
+        tc = (sampling or {}).get("tool_choice")
+        single_tool = (sampling or {}).get("parallel_tool_calls") is False or (
+            isinstance(tc, dict) and tc.get("disable_parallel_tool_use") is True)
         def new_parser(in_thinking=None):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
@@ -7472,7 +7548,14 @@ def make_handler(svc: Service):
                 print(f"[mantissa] request failed mid-answer: {message}", file=sys.stderr, flush=True)
                 self.close_connection = True
                 return
-            self._json(code, {"error": {"type": kind, "message": message}})
+            if self._anthropic_route():
+                self._json(code, {"type": "error", "error": {"type": kind, "message": message}})
+            else:
+                self._json(code, {"error": {"type": kind, "message": message}})
+
+        def _anthropic_route(self) -> bool:
+            """The request is Anthropic's Messages API: its errors go in Anthropic's shape."""
+            return self.path.split("?")[0].rstrip("/") in ("/v1/messages", "/v1/messages/count_tokens")
 
         def do_POST(self):
             TURN.clear() if TURN_TRACE else None
@@ -7601,6 +7684,15 @@ def make_handler(svc: Service):
                     self.end_headers()
                     self.wfile.write(body)
                     return
+                if path == "/v1/messages/count_tokens":
+                    # Anthropic's token count (Claude Code's /context, and the size of what it attaches): the prompt
+                    # as /v1/messages would render it, nothing run.  Without it Claude Code guesses, or counts with a
+                    # whole request
+                    check_messages(req, nonempty=True)
+                    attach.expand_request(req, "anthropic", want_images=svc.vision is not None,
+                                          text_limit=text_file_limit(svc.engine.max_context))
+                    self._json(200, {"input_tokens": svc.count_tokens(req, api="anthropic")["tokens"]})
+                    return
                 if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
                     # file parts (OpenAI file / Responses input_file / Anthropic document): their text, or a
                     # scanned PDF's pages as pictures, before anything reads the messages (serve/attach.py)
@@ -7623,7 +7715,7 @@ def make_handler(svc: Service):
                 if self.answer_started:
                     self._fail(400, "invalid_request_error", str(e))
                 else:
-                    self._json(400, error_body(e))
+                    self._json(400, error_body(e, anthropic=self._anthropic_route()))
             except EngineFault as e:                         # (#827: not streamed - a status SDKs do not retry)
                 if self.answer_started:
                     self._fail(503, "server_error", died_text(e))
@@ -8573,6 +8665,33 @@ def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
     threading.Thread(target=orphan, name="parent-pid", daemon=True).start()
 
 
+def open_log(path: str, **kw):
+    """`path` opened to append text to, as open(path, "a") - on Windows with an append-only handle, so that every write
+    lands whole at the end of the file.  The engine's stderr, this server's own lines (tee_server_log) and the image
+    encoder's all go to the run's log, each through a handle of its own: with a plain "a" handle each writer moves to
+    the end and writes there, and two at once overwrote each other - a "draft switch" line in a report ended in the
+    middle of another line, its end lost.  An append-only handle has the system put each write at the end."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateFileW.restype = wintypes.HANDLE
+            k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+            FILE_APPEND_DATA, SYNCHRONIZE, SHARE_ALL, OPEN_ALWAYS, NORMAL = 0x4, 0x100000, 0x7, 4, 0x80
+            h = k32.CreateFileW(str(path), FILE_APPEND_DATA | SYNCHRONIZE, SHARE_ALL, None, OPEN_ALWAYS, NORMAL, None)
+            if h is not None and h != wintypes.HANDLE(-1).value:
+                try:
+                    return open(msvcrt.open_osfhandle(h, os.O_WRONLY | os.O_APPEND), "a", **kw)
+                except Exception:  # noqa: BLE001 - the handle closed; the plain way below
+                    k32.CloseHandle(wintypes.HANDLE(h))
+        except Exception:  # noqa: BLE001 - no ctypes or no handle: the plain way
+            pass
+    return open(path, "a", **kw)
+
+
 class ServerLogTee:
     """stdout as it was, and the same text appended to the run's log (where the engine already writes its own lines).
     This server only printed to the terminal, so a run whose window was closed - or that was started by a script - left
@@ -8636,7 +8755,7 @@ def tee_server_log(path: str) -> None:
     if not path or isinstance(sys.stdout, ServerLogTee):
         return
     try:
-        handle = open(path, "a", encoding="utf-8", buffering=1)
+        handle = open_log(path, encoding="utf-8", buffering=1)
     except OSError as e:
         print(f"[mantissa] this server's lines cannot also go to {path} ({e}): they stay on this terminal", flush=True)
         return
@@ -8806,7 +8925,7 @@ def main() -> int:
         if vcfg and is_gemma4_engine(cfg):
             vcfg = gemma4_vision_cap(cfg, vcfg)
         vcap = (vcfg or {}).get("max_tokens")           # (the config's own cap - the GPU's measured one aside)
-        vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg else None
+        vlog = (open_log(cfg["log"], encoding="utf-8") if cfg.get("log") else None) if vcfg else None
         venv = dict(env)
         if vcfg and vcfg.get("gpu") and gpu_list(cfg):
             venv["CUDA_VISIBLE_DEVICES"] = str(gpu_list(cfg)[0])   # the encoder on the first GPU only

@@ -16,6 +16,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 """
 from __future__ import annotations
 
+import ast
 import json
 import copy
 import re
@@ -705,20 +706,81 @@ ARG_KEY, ARG_KEY_END = "<arg_key>", "</arg_key>"   # the keyed form: NAME<arg_ke
 ARG_VAL, ARG_VAL_END = "<arg_value>", "</arg_value>"
 
 
-def _declared_type(schema):
-    """A parameter schema's type for decoding: its plain "type"."""
-    return (schema or {}).get("type")
+def _schema_types(schema, root, depth: int = 0) -> set | None:
+    """The JSON types a parameter schema admits ("string", "number", "null"...), or None when it does not say (no type,
+    a $ref it cannot follow).  It reads what MCP servers and harnesses generate besides a plain "type": a list of
+    types, anyOf/oneOf/allOf (Pydantic's optional field is anyOf string or null), an enum or a const, and a local $ref
+    into the tool's own $defs (Pydantic's enums)."""
+    if not isinstance(schema, dict) or depth > 8:
+        return None
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        node = root
+        for part in ref.removeprefix("#/").split("/") if ref.startswith("#/") else [None]:
+            node = node.get(part) if isinstance(node, dict) and part is not None else None
+        return _schema_types(node, root, depth + 1)
+    t = schema.get("type")
+    if isinstance(t, str):
+        return {t}
+    if isinstance(t, list) and t and all(isinstance(x, str) for x in t):
+        return set(t)
+    for key in ("enum", "const"):
+        if key in schema:
+            values = schema[key] if key == "enum" and isinstance(schema[key], list) else [schema[key]]
+            kinds = {_JSON_TYPE.get(type(v)) for v in values}
+            return None if not values or None in kinds else kinds
+    for key in ("anyOf", "oneOf"):
+        if isinstance(schema.get(key), list) and schema[key]:
+            kinds = [_schema_types(s, root, depth + 1) for s in schema[key]]
+            return None if any(k is None for k in kinds) else set().union(*kinds)
+    if isinstance(schema.get("allOf"), list):
+        kinds = [k for k in (_schema_types(s, root, depth + 1) for s in schema["allOf"]) if k is not None]
+        return set.intersection(*kinds) if kinds else None
+    return None
+
+
+_JSON_TYPE = {str: "string", bool: "boolean", int: "integer", float: "number", list: "array", dict: "object",
+              type(None): "null"}
+
+
+def _declared_type(schema, root=None):
+    """A parameter schema's type for decoding: "string" when every value it admits besides null is a string (a plain
+    "type": "string", ["string", "null"], Pydantic's anyOf string or null, an enum of strings), else its "type" when it
+    has one, else what _schema_types reads (a set, or None).  A string's value is passed on as the model wrote it: "42"
+    or "true" stays text, as the tool's schema asks (decoded, the client's check refused the call)."""
+    kinds = _schema_types(schema, root if root is not None else schema)
+    if kinds and kinds - {"null"} == {"string"}:
+        return "string"
+    t = (schema or {}).get("type") if isinstance(schema, dict) else None
+    return t if isinstance(t, str) else kinds
 
 
 def _arg_value(value: str, declared) -> object:
     """A parameter's text as the client gets it: as written when the schema says string, else JSON-decoded when it
-    parses (numbers, booleans, objects, arrays), else as written."""
+    parses (numbers, booleans, objects, arrays), else as written.  Models write a few values Python's way: True/False
+    for a boolean, and an object or a list with single quotes, which JSON does not read; those are read when the schema
+    asks for that type (else the client's check refused the call)."""
     if declared == "string":
         return value
     try:
         return json.loads(value)
     except ValueError:
-        return value
+        pass
+    kinds = {declared} if isinstance(declared, str) else (declared or set())
+    s = value.strip()
+    if "boolean" in kinds and s in ("True", "False"):
+        return s == "True"
+    if kinds & {"object", "array"} and s[:1] in "{[" and s:
+        try:
+            v = ast.literal_eval(s)
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
+            return value
+        if isinstance(v, (dict, list)):
+            try:
+                return json.loads(json.dumps(v))      # (only what JSON can carry: a set or bytes stay text)
+            except (TypeError, ValueError):
+                return value
+    return value
 
 
 PARAM_END = "</parameter>"
@@ -769,7 +831,8 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     JSON-decoded when the tool's schema says the parameter is not a string (or, without a schema, when they parse as
     JSON objects/arrays/numbers/booleans)."""
     body = body.strip()
-    props = ((schema or {}).get("parameters") or {}).get("properties") or {}
+    params = (schema or {}).get("parameters") or {}
+    props = params.get("properties") or {}
     if not body.startswith(FUNC_START):
         name = call_name(body)
         rest = body[len(body.split("<", 1)[0]):]
@@ -789,7 +852,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
             end = rest.find(ARG_VAL_END)
             value = rest[:end] if end >= 0 else rest
             rest = rest[end + len(ARG_VAL_END):] if end >= 0 else ""
-            args[key] = _arg_value(value, _declared_type(props.get(key)))
+            args[key] = _arg_value(value, _declared_type(props.get(key), params))
         return ToolCall(name=name, arguments=args)
     if ">" not in body:
         raise MalformedToolCall(body)
@@ -810,14 +873,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
             value = value[1:]
         if value.endswith("\n"):
             value = value[:-1]
-        declared = _declared_type(props.get(pname))
-        if declared == "string":
-            args[pname] = value
-        else:
-            try:
-                args[pname] = json.loads(value)
-            except ValueError:
-                args[pname] = value
+        args[pname] = _arg_value(value, _declared_type(props.get(pname), params))
     return ToolCall(name=name, arguments=args)
 
 
@@ -1420,14 +1476,15 @@ class OutputParser:
         self.sfirst = True
         self.sval_started = False
         self.sdeclared = {}
+        self.sparam = None           # the parameter whose value is being streamed
         self.keyed = False           # the call is in the keyed form (NAME<arg_key>..), not Qwen's (<function=NAME>..)
         self.vend = "</parameter>"   # what ends the value being streamed
         self.scan_final = False      # the scan sees the whole call body (its </tool_call> arrived): see param_end
 
     def _start_call(self, name: str, out: list, args) -> None:
         self.scall = ToolCall(name=name, arguments={})
-        props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
-        self.sdeclared = {k: _declared_type(v) for k, v in props.items()}
+        params = (self.schemas.get(name) or {}).get("parameters") or {}
+        self.sdeclared = {k: _declared_type(v, params) for k, v in (params.get("properties") or {}).items()}
         out.append(Event("tool_start", call=self.scall))
         args("{")
 
@@ -1472,7 +1529,7 @@ class OutputParser:
                 v0 = len(after) - len(after.lstrip())
                 if not after[v0:].startswith(ARG_VAL):
                     return out
-                pname = stripped[len(ARG_KEY):k1].strip()
+                pname = self.sparam = stripped[len(ARG_KEY):k1].strip()
                 args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                 self.sfirst = False
                 self.sp += (len(rest) - len(stripped)) + k1 + len(ARG_KEY_END) + v0 + len(ARG_VAL)
@@ -1490,7 +1547,7 @@ class OutputParser:
                     b = stripped.find(">")
                     if b < 0:
                         return out
-                    pname = stripped[11:b]
+                    pname = self.sparam = stripped[11:b]
                     args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                     self.sfirst = False
                     self.sp += b + 1
@@ -1559,10 +1616,7 @@ class OutputParser:
                         value = value[1:]
                     if value.endswith("\n"):
                         value = value[:-1]
-                try:
-                    v = json.loads(value)
-                except ValueError:
-                    v = value
+                v = _arg_value(value, self.sdeclared.get(self.sparam))
                 args(json.dumps(v, ensure_ascii=False))
                 self.sp += end + len(self.vend)
                 self.ss = "between"

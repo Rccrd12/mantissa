@@ -1,0 +1,31 @@
+{
+  "main": "1f58a0da04c64decdde7e9cfe3f57fcca97d8ba2",
+  "merged": [
+    {
+      "number": 136,
+      "title": "Settings › Help: \"Didn't work as expected?\" in the app",
+      "sha": "09e5d2ec1e79965c71ce70f7d9a21f0a5bb95181"
+    },
+    {
+      "number": 145,
+      "title": "Coding agents on Mantissa: Claude Code, OpenCode, Codex CLI and Qwen Code tried",
+      "sha": "163f965052d0a4e48347ec12d8fe08e32f043051"
+    },
+    {
+      "number": 158,
+      "title": "docs: remove the Strata comparisons, keep llama.cpp as the reference",
+      "sha": "c4c183bd0284bfe0802a2800a1cb4658f1a69bfc"
+    },
+    {
+      "number": 159,
+      "title": "2.0.5: Loading with its percentage in the chat, Hide keeps the head alone, an unbroken draft switch line",
+      "sha": "ca6a3cdde53795cd20f7f03934b7063d9f770e6e"
+    },
+    {
+      "number": 160,
+      "title": "Qwen3.8-Flash-Next: the first start fills the VRAM with experts the model uses",
+      "sha": "51e1b3be448ee92d8af2787bc054552248aa667f"
+    }
+  ],
+  "left_out": []
+}
