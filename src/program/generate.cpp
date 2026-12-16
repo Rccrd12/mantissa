@@ -6334,15 +6334,31 @@ int main(int argc, char** argv) {
             if (dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
                 const double w = (double) dec_windows, L = (double) g.n_layers;
+                // the CPU pool's effective read rate: the bytes of the experts it computed over the time it ran
+                // (an average expert's size: the layers' blobs differ in a native pack)
+                double cpu_gbps = 0;
+                {
+                    const auto& lay = strata::kernels::cpu::expert_layout();
+                    double blob = 0;
+                    if (lay.native && !lay.bytes.empty()) {
+                        for (const uint64_t b : lay.bytes) blob += (double) b;
+                        blob /= (double) lay.bytes.size();
+                    } else {
+                        blob = (double) lay.max_blob;
+                    }
+                    const double run_ms = d1.run - ds0.run;
+                    if (run_ms > 0) cpu_gbps = (double) (d1.misses - ds0.misses) * blob / (run_ms * 1e6);
+                }
                 std::fprintf(stderr, "mantissa decode timing: %lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window = "
                                      "verify %.2f (GPU-reach wait %.2f + per-layer host %.2f [plan %.2f actq %.2f jobs %.2f "
                                      "CPU %.2f] + stage %.2f) + commit/emit %.2f + draft %.2f; per layer-window: CPU experts "
-                                     "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f\n",
+                                     "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f; CPU expert reads %.1f GB/s\n",
                              (long long) dec_windows, dec_T / w, produced_n / w, decode_ms / w, dt_run / w,
                              (d1.wait - ds0.wait) / w, (d1.pool - ds0.pool) / w, (d1.plan - ds0.plan) / w,
                              (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w, (d1.run - ds0.run) / w,
                              (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w, (d1.misses - ds0.misses) / (w * L),
-                             (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L));
+                             (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
+                             cpu_gbps);
                 if (dec_timing) {
                 std::fprintf(stderr, "mantissa decode timing: plan %.2f = begin_layer %.2f + publish/fetch %.2f + the rest; "
                                      "jobs' blob waits %.2f; experts read from the file %.2f per window (%.2f into the RAM "

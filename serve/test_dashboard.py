@@ -199,7 +199,8 @@ class Dashboard(unittest.TestCase):
              "mantissa generate: CPU expert kernels: AVX-2 yes, AVX-512 no, AVX-VNNI no",
              "mantissa decode timing: 40 windows, avg T 8.00, 3.10 tokens/window, 61.20 ms/window = verify 50.10 "
              "(GPU-reach wait 30.20 + per-layer host 9.90 [plan 1.00 actq 0.50 jobs 0.40 CPU 8.00] + stage 0.10) + "
-             "commit/emit 6.00 + draft 5.10; per layer-window: CPU experts 30.00 (40.00 entries), VRAM hits 9.00, PCIe 0.00"] +
+             "commit/emit 6.00 + draft 5.10; per layer-window: CPU experts 30.00 (40.00 entries), VRAM hits 9.00, PCIe 0.00; "
+             "CPU expert reads 14.2 GB/s"] +
             ["mantissa verify: captured the 8-token window (upload no error, sync no error)"] * 50 +
             ["mantissa serve: decode expert cache hit rate: 20.1% (10 hits / 50 lookups)",
              "mantissa serve: decode expert cache hit rate: 22.4% (12 hits / 53 lookups)"]), encoding="utf-8")
@@ -225,6 +226,7 @@ class Dashboard(unittest.TestCase):
         self.assertIn("no AVX-512", text)
         self.assertIn("AVX-VNNI no", text)
         self.assertIn("40 windows, avg T 8.00", text)
+        self.assertIn("CPU expert reads 14.2 GB/s", text)
         self.assertIn("22.4%", text)
         self.assertNotIn("20.1%", text)                 # (the same line again: only the latest)
         facts = text.split("Engine facts")[1].split("\n\n")[0]
