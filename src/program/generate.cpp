@@ -358,6 +358,12 @@ struct Options {
     bool park_gb_set = false;   ///< --park-gb given (else MANTISSA_PARK_GB, else the default)
     /// --serve: a conversation is set aside only when the request would overwrite at least N of its tokens
     int64_t park_min = 1024;
+    /// --serve: RAM for the kept starts of new chats (MANTISSA_KEEP_PREFIX_GB; 0 = off).  A request's keep=K says
+    /// its first K tokens are the start every new chat of that client shares - the system prompt with the tools.
+    /// Read once, their KV cells and running state stay in host RAM, and every later prompt that starts with them
+    /// gets them back in a copy instead of reading them again, whatever conversation the session held meanwhile.
+    double keep_prefix_gb = 1.0;
+    bool keep_prefix_gb_set = false;   ///< --keep-prefix-gb given (else MANTISSA_KEEP_PREFIX_GB, else the default)
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
@@ -465,6 +471,8 @@ void usage() {
                  "                       MANTISSA_PARK_GB; 0 = off): they come back without reading them again\n"
                  "  --park-min N         --serve: set a conversation aside only when a request would overwrite N or\n"
                  "                       more of its tokens (default 1024)\n"
+                 "  --keep-prefix-gb X   --serve: RAM for the system prompts kept for new chats (default 1,\n"
+                 "                       MANTISSA_KEEP_PREFIX_GB; 0 = off): a request's keep=K marks its first K tokens\n"
                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
                  "                       of the batched prompt path (default 64, 0 = off)\n"
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
@@ -1853,6 +1861,10 @@ int main(int argc, char** argv) {
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--park-gb") { o.park_gb = std::max(0.0, std::atof(next("--park-gb"))); o.park_gb_set = true; }
         else if (a == "--park-min") o.park_min = std::max(0LL, std::atoll(next("--park-min")));
+        else if (a == "--keep-prefix-gb") {
+            o.keep_prefix_gb = std::max(0.0, std::atof(next("--keep-prefix-gb")));
+            o.keep_prefix_gb_set = true;
+        }
         else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(next("--short-read")));
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
         else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
@@ -4591,6 +4603,24 @@ int main(int argc, char** argv) {
         if (park_cap > 0)
             std::fprintf(stderr, "mantissa serve: up to %.1f GiB of RAM for conversations set aside while another one runs\n",
                          (double) park_cap / 1073741824.0);
+        // ---- the kept starts of new chats (keep=K, --keep-prefix-gb): the system prompt with the tools that every
+        // new chat of a client opens with, read once and kept in host RAM as a ParkedConv of its own (its cells, its
+        // running state).  A conversation cache checkpoint holds it only while the session's cells do, and another
+        // client's request, or a new chat of the same one, writes over them; a kept start outlives that, and a prompt
+        // that opens with it gets it back in a copy.  At most four, the least recently used one leaving first: the
+        // app's chat at each thinking level (Qwen4 writes it in the system prompt's first line) and an agent.  Another
+        // system prompt, other tools or another thinking level is another start; a model change is another engine.
+        // Off with a layer split and without the conversation cache.
+        std::vector<ParkedConv> kept;
+        uint64_t kept_clock = 0;
+        constexpr size_t kKeptMax = 4;
+        const uint64_t kept_cap = [&]() -> uint64_t {
+            double gb = o.keep_prefix_gb;
+            if (const char* e = std::getenv("MANTISSA_KEEP_PREFIX_GB"); e != nullptr && *e != 0 && !o.keep_prefix_gb_set)
+                gb = std::max(0.0, std::atof(e));
+            if (!stages.empty() || o.prompt_cache <= 0 || o.turn_token < 0) return 0;
+            return (uint64_t) (gb * 1073741824.0);
+        }();
         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
         Clock::time_point pp_t0 = Clock::now();
@@ -4990,6 +5020,7 @@ int main(int argc, char** argv) {
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
             std::printf("INFO logit_bias=1\n");   // (v2.0.0: logit_bias= and bias_after= on GEN / GENI)
+            if (kept_cap > 0) std::printf("INFO keep_prefix=1\n");   // (v2.0.5: keep= on GEN / GENI)
             std::printf("INFO context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f engine=" STRATA_VERSION "\n",
@@ -5245,6 +5276,9 @@ int main(int argc, char** argv) {
             // tokens the answer starts (the next token is ID, the template's </think>)
             int64_t req_think_budget = 0, req_think_end = -1;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+            // (v2.0.5) keep=K: the prompt's first K tokens are the start every new chat of this client shares (the
+            // system prompt with the tools), to keep in RAM once read (kept, --keep-prefix-gb)
+            int64_t req_keep = 0;
             // (v2.0.0) logit_bias=ID:B,ID:B,... (OpenAI's: B in -100..100, -100 bans the token) and bias_after=ID: the
             // bias starts after that token is written - the template's </think>, so a ban keeps out of the answer
             // only and the reasoning stays as the model writes it (the Chat settings' "Block CJK characters")
@@ -5267,6 +5301,7 @@ int main(int argc, char** argv) {
                     const std::string key = tok.substr(0, eq);
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "keep") req_keep = std::max(0LL, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "temperature") req_temperature = fv;
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
@@ -5441,6 +5476,7 @@ int main(int argc, char** argv) {
                     live_ok = false;
                     checks.clear();
                     parked.clear();
+                    kept.clear();
                     cvec_cached = want;
                 }
                 strata::kernels::cvec_set_enabled(want);
@@ -5567,6 +5603,60 @@ int main(int argc, char** argv) {
                                              "from %lld copied; %zu set aside)\n", live.size(),
                                      std::chrono::duration<double, std::milli>(Clock::now() - pt0).count(),
                                      (long long) keep_at, parked.size());
+                    }
+                }
+            }
+            // ---- a kept start of new chats (keep=K): a prompt that opens with one further than the session and its
+            // checkpoints reach gets it back - the cells past what the arena already shares with it copied, its
+            // running state restored - instead of reading it again.  The session then holds just that start, and
+            // the request goes on from it as from the live session.
+            if (kept_cap > 0 && !kept.empty()) {
+                int64_t here = live_ok && starts_with(live, live_imgs) ? (int64_t) live.size() : 0;
+                for (const ConvCheckpoint& c : checks)
+                    if ((int64_t) c.ids.size() > here && starts_with(c.ids, c.imgs)) here = (int64_t) c.ids.size();
+                int best = -1;
+                for (size_t i = 0; i < kept.size(); ++i)
+                    if ((int64_t) kept[i].state.ids.size() > here && starts_with(kept[i].state.ids, kept[i].state.imgs) &&
+                        (best < 0 || kept[i].state.ids.size() > kept[(size_t) best].state.ids.size()))
+                        best = (int) i;
+                if (best >= 0) {
+                    ParkedConv& kp = kept[(size_t) best];
+                    const Clock::time_point kt0 = Clock::now();
+                    // the tokens whose cells the arena holds for sure (as the parked conversations' return counts them)
+                    std::vector<int32_t> arena = live_ok ? live : std::vector<int32_t>{};
+                    if (!live_ok)
+                        for (const ConvCheckpoint& c : checks) if (c.ids.size() > arena.size()) arena = c.ids;
+                    int64_t from = 0;
+                    while (from < (int64_t) std::min(arena.size(), kp.state.ids.size()) &&
+                           arena[(size_t) from] == kp.state.ids[(size_t) from]) ++from;
+                    std::string kerr;
+                    bool ok = true;
+                    for (int64_t i = 0; ok && i < g.n_qsa_layers(); ++i)
+                        ok = park_load_layer(ss.qsa_states[i], park_qs, from, kp.layers[(size_t) i], main_cs, kerr);
+                    if (ok && s_mtp) ok = park_load_layer(mtp.kv_state(), park_qs, from, kp.mtp, main_cs, kerr);
+                    if (ok && !checkpoint_restore(kp.state, ss, g)) { ok = false; kerr = "restoring its running state failed"; }
+                    if (!ok) {
+                        // the arena is in between: this request reads its prompt from the start, and the start is
+                        // kept again when it reads past it
+                        cudaGetLastError();
+                        std::fprintf(stderr, "mantissa serve: bringing the kept start of new chats back from RAM failed "
+                                             "(%s); reading it again\n", kerr.c_str());
+                        live_ok = false;
+                        checks.clear();
+                        kept.erase(kept.begin() + best);
+                    } else {
+                        // the checkpoints past the cells kept are another conversation's
+                        checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const ConvCheckpoint& c) {
+                                         return (int64_t) c.ids.size() > from;
+                                     }), checks.end());
+                        live = kp.state.ids;
+                        live_imgs = kp.state.imgs;
+                        live_ok = true;
+                        kp.used = ++kept_clock;
+                        std::fprintf(stderr, "mantissa serve: the kept start of new chats (%zu tokens) back from RAM in "
+                                             "%.0f ms (cells from %lld copied)\n", live.size(),
+                                     std::chrono::duration<double, std::milli>(Clock::now() - kt0).count(),
+                                     (long long) from);
                     }
                 }
             }
@@ -5854,6 +5944,16 @@ int main(int argc, char** argv) {
                         if (i >= o.prompt_cache_root) root_at = i;
                         break;
                     }
+            // keep=K, the start new chats share, not kept yet: read up to it in a part of its own, whatever its size
+            // (a system prompt of 50 tokens read in the decode windows takes ~0.5 s of every new chat), and keep it
+            int64_t keep_at = -1;
+            if (kept_cap > 0 && req_keep > read_from && req_keep < n - 1 && (turn_at < 0 || req_keep <= turn_at) &&
+                std::none_of(kept.begin(), kept.end(), [&](const ParkedConv& k) {
+                    return (int64_t) k.state.ids.size() == req_keep && starts_with(k.state.ids, k.state.imgs);
+                })) {
+                keep_at = req_keep;
+                root_at = keep_at;
+            }
             int64_t at = read_from;
             bool read_failed = false;
             for (const int64_t to : {reread_to, root_at, turn_at, n - 1}) {
@@ -5908,6 +6008,50 @@ int main(int argc, char** argv) {
                     std::printf("ERR saving a conversation checkpoint failed\n");
                     std::fflush(stdout);
                     continue;   // the conversation is fine, only its checkpoint is lost: the next request runs
+                }
+                if (to == keep_at) {
+                    // the start new chats share, kept: its cells and the running state the checkpoint above holds
+                    const Clock::time_point kt0 = Clock::now();
+                    ParkedConv kp;
+                    kp.state.ids.assign(cur.begin(), cur.begin() + to);
+                    kp.state.imgs = imgs_below(req_imgs, to);
+                    bool ok = false;
+                    for (const ConvCheckpoint& c : checks)
+                        if ((int64_t) c.ids.size() == to) {
+                            kp.state.gdn = c.gdn;
+                            kp.state.ple = c.ple;
+                            kp.state.tails = c.tails;
+                            ok = true;
+                        }
+                    ok = ok && cudaDeviceSynchronize() == cudaSuccess;
+                    kp.layers.resize((size_t) g.n_qsa_layers());
+                    for (int64_t i = 0; ok && i < g.n_qsa_layers(); ++i)
+                        ok = park_save_layer(ss.qsa_states[i], park_qs, to, true, kp.layers[(size_t) i]);
+                    if (ok && s_mtp) ok = park_save_layer(mtp.kv_state(), park_qs, to, false, kp.mtp);
+                    const uint64_t need = kp.bytes();
+                    if (!ok) {
+                        cudaGetLastError();
+                        std::fprintf(stderr, "mantissa serve: keeping the start of new chats (%lld tokens) failed; it "
+                                             "is read again\n", (long long) to);
+                    } else if (need > kept_cap) {
+                        std::fprintf(stderr, "mantissa serve: the start of new chats (%lld tokens, %.0f MiB) is larger "
+                                             "than the RAM for it (--keep-prefix-gb)\n", (long long) to,
+                                     need / 1048576.0);
+                    } else {
+                        uint64_t total = need;
+                        for (const ParkedConv& k : kept) total += k.bytes();
+                        while ((total > kept_cap || kept.size() >= kKeptMax) && !kept.empty()) {
+                            auto old = std::min_element(kept.begin(), kept.end(),
+                                                        [](const ParkedConv& a, const ParkedConv& b) { return a.used < b.used; });
+                            total -= old->bytes();
+                            kept.erase(old);
+                        }
+                        kp.used = ++kept_clock;
+                        kept.push_back(std::move(kp));
+                        std::fprintf(stderr, "mantissa serve: the start of new chats kept in RAM: %lld tokens (%.0f MiB in "
+                                             "%.0f ms; %zu kept)\n", (long long) to, need / 1048576.0,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - kt0).count(), kept.size());
+                    }
                 }
             }
             if (read_failed) {

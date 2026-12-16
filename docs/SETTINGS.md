@@ -130,6 +130,22 @@ copy took.
 Not with a layer split across two GPUs. `tools/park_check.py` checks that a conversation comes back as it left: the same
 answer with it on and off, and only the new text read.
 
+### The system prompt of new chats
+
+Every new chat opens with the same start: its system prompt, the tools and the thinking level. The server finds it,
+and the Qwen engine keeps it in RAM once read, so every new chat goes on from it instead of reading it again, whatever
+conversation ran in between. The app's chat start is saved next to the model's config (`<config>.chat-start.json`) and
+read while the model loads. Another system prompt, other tools or another thinking level is another start; the engine
+keeps four, the least recently used leaving first.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `MANTISSA_KEEP_PREFIX_GB` (environment) or `--keep-prefix-gb X` | 1 | the RAM the kept starts may take. `0`: off |
+
+Qwen4 writes the thinking level in the first line of the system prompt, so changing it in the middle of a chat reads
+the whole chat again: every later token depends on that line. Switching back finds the chat set aside, when it was
+long enough to be.
+
 ## Inkling 2 Mini
 
 The Inkling engine picks its own settings at load (`IK2_AUTO`): it measures the free VRAM, the PCIe link and the CPU,
