@@ -2676,6 +2676,20 @@ class RequestStat:
         return (n1 - start[1] + 1) / max(RATE_MIN_SPAN_S, now - start[0])
 
 
+
+def can_undo_tuning(cfg: dict) -> bool:
+    """The Models page's Undo this tuning: the config's last tuning (installer.tuned) changed something, and what it
+    changed is still as it left it (nothing set by hand since)."""
+    try:
+        import calibrate as CAL
+        own = (cfg.get("installer") or {}).get("tuned") or {}
+        ch = own.get("changed") or []
+        now = CAL.tuning_of([str(a) for a in cfg.get("args") or []], models.family(cfg))
+        return bool(ch) and not own.get("failed") and all(
+            isinstance(c, dict) and c.get("flag") in now and now[c["flag"]] == c.get("to") for c in ch)
+    except Exception:                                   # (never stops the page)
+        return False
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen4-35b-a3b",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -3451,25 +3465,92 @@ class Service:
         return out
 
     def _tuned(self):
-        """What the tuning for this PC found for the running model (setup.saved_calibration: {settings, tok_s, date}),
-        or None - read again when its config changes (the key asks nvidia-smi)."""
+        """What the tuning for this PC found for the running model, or None: the config's own record of its last tuning
+        (setup.calibrate_config's installer.tuned: the speed before and after, what was tried and changed, or why it did
+        not finish), else what an older one remembered for this PC (setup.saved_calibration: {settings, tok_s, date});
+        with "at_defaults", whether the config runs the defaults for what a tuning sets (the page's Reset to
+        defaults)."""
         if not self.config_path:
             return None
         p = Path(self.config_path)
+        cfg = models.read(p)
+        if not cfg:
+            return None
+        try:
+            import calibrate as CAL                         # (tools/calibrate.py: what a tuning sets)
+            fam = models.family(cfg)
+            base = {"at_defaults": CAL.at_defaults(cfg.get("args") or [], fam),
+                    "current": [{"flag": f, "label": CAL.LABELS.get(f, f), "value": v}
+                                for f, v in CAL.tuning_of(cfg.get("args") or [], fam).items()]}
+        except Exception:                                   # (never stops the page)
+            base = {"at_defaults": True, "current": []}
+        own = (cfg.get("installer") or {}).get("tuned")
+        if isinstance(own, dict):
+            base["can_undo"] = can_undo_tuning(cfg)
+            return {**own, **base}
         try:
             stamp = p.stat().st_mtime
         except OSError:
             return None
         hit = getattr(self, "_tuned_hit", None)
         if hit and hit[0] == (str(p), stamp):
-            return hit[1]
+            found = hit[1]
+        else:
+            try:
+                import setup as SU                          # (the project's setup.py: the settings file)
+                found = SU.saved_calibration(cfg)
+            except Exception:                               # (never stops the page)
+                found = None
+            self._tuned_hit = ((str(p), stamp), found)
+        return {**found, **base} if found else None
+
+    def reset_tuning(self, name, undo: bool = False) -> dict:
+        """The Models page's Reset to defaults: the settings a tuning sets (tools/calibrate.py: the PCIe share, the
+        draft floor, the CPU threads...) put back to the product defaults in the config `name`, its last tuning
+        forgotten in the config and for this PC (a later setup does not apply it again).  undo (Undo this tuning): what
+        the last tuning changed put back as it was before it instead, and remembered so for this PC.  The running model
+        starts again with them, as a saved engine setting does."""
+        p = self._model_path(name)
+        cfg = models.read(p)
+        if not cfg:
+            raise ValueError(f"{p.name}: not a config Mantissa can read")
+        fam = models.family(cfg)
+        if fam not in ("qwen", "gemma4", "ik2"):
+            raise ValueError(f"{p.name}: its engine has no settings to tune")
+        import calibrate as CAL
+        args = [str(a) for a in cfg.get("args") or []]
+        if undo:
+            if not can_undo_tuning(cfg):
+                raise ValueError("the last tuning can't be undone: it changed nothing, or its settings changed since")
+            for c in cfg["installer"]["tuned"]["changed"]:
+                args = CAL.with_arg(args, c["flag"], c.get("from"))
+        else:
+            args = CAL.apply(args, {}, fam)
+        running = self._is_running(p)
+        if running:
+            self._restart_busy()
+        new = json.loads(json.dumps(cfg))
+        new["args"] = args
+        (new.get("installer") or {}).pop("tuned", None)
         try:
-            import setup as SU                              # (the project's setup.py: the settings file)
-            found = SU.saved_calibration(models.read(p) or {})
-        except Exception:                                   # (never stops the page)
-            found = None
-        self._tuned_hit = ((str(p), stamp), found)
-        return found
+            import setup as SU
+            if undo:                                    # (this PC's tuning: the values put back, so a setup keeps them)
+                dflt = CAL.DEFAULTS.get(fam, CAL.DEFAULTS["qwen"])
+                kept = {f: v for f, v in CAL.tuning_of(args, fam).items() if v is not None and v != dflt.get(f)}
+                SU.remember_calibration(new, kept)
+            else:
+                SU.forget_calibration(cfg)
+        except Exception:                                   # (the config is what runs: reset all the same)
+            pass
+        self._tuned_hit = None
+        out = models._commit(p, cfg, new)
+        restarts = bool(running and out["changed"] and os.environ.get("MANTISSA_RESTART_ON_UPDATE"))
+        if restarts:
+            self._restart_into(p, "settings")
+        print(f"[mantissa] {p.name}: " + ("the last tuning undone" if undo else "the tuning for this PC reset to the defaults")
+              + (": Mantissa starts again with them" if restarts else " - they apply from its next start"
+                 if out["changed"] else " (nothing changed)"), flush=True)
+        return {**out, "running": running, "restarts": restarts}
 
     def tune_model(self, name) -> dict:
         """The Models page's Tune for this PC: Mantissa ends after the request in flight, and mantissa.py measures the
@@ -7259,7 +7340,8 @@ def make_handler(svc: Service):
                     self._turbo()
                     return
                 if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers",
-                            "/api/models/tune", "/api/models/inspect", "/api/models/add"):
+                            "/api/models/tune", "/api/models/tune-reset", "/api/models/tune-undo", "/api/models/inspect",
+                            "/api/models/add"):
                     self._models(path.rsplit("/", 1)[1])
                     return
                 if path == "/api/savings/reset":
@@ -7437,6 +7519,8 @@ def make_handler(svc: Service):
                     out = svc.delete_leftover(req.get("path"))
                 elif what == "tune":
                     out = svc.tune_model(req.get("file"))
+                elif what in ("tune-reset", "tune-undo"):
+                    out = svc.reset_tuning(req.get("file"), undo=what == "tune-undo")
                 elif what == "inspect":
                     out = svc.inspect_model(req.get("source"), req.get("quant"))
                 elif what == "add":
@@ -7447,7 +7531,8 @@ def make_handler(svc: Service):
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(200 if what in ("delete", "leftovers") and not out.get("deleting") or what == "inspect"
-                       or (what == "settings" and req.get("dry_run")) else 202, out)
+                       or (what == "settings" and req.get("dry_run")) or (what in ("tune-reset", "tune-undo") and not out.get("restarts"))
+                       else 202, out)
 
         def _turbo(self):
             # It changes the engine's settings (and restarts it) for every client: only the app's own page

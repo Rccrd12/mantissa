@@ -101,6 +101,14 @@ Each value is measured beside the default, prompt by prompt. A value is kept onl
 check, by more than 3%, and the gain is not noise. It takes about 5 minutes and stops at 8. The setup writes what it
 keeps into the config, and applies it again when the setup runs again on the same PC and model.
 
+When a tuning from the Models page ends, the page shows its result once: the speed with what was kept against the
+defaults' (both measured side by side in the same engine, since two starts of the engine can differ by 10% on a laptop),
+what changed in the config (a value an earlier tuning kept and this one did not confirm goes back to the default), each
+value tried and the final check. **See result** in the Engine settings' Tune for this PC row, or the row's Tune for this
+PC button, shows it again. **Undo this tuning** in it puts back what the tuning changed, as it was before it (an
+earlier tuning's value it did not confirm, for instance), while nothing was set by hand since. **Reset to defaults** there puts every setting a tuning sets back to the product default and
+forgets the tuning for this PC (the setup no longer applies it again); the running model restarts with them.
+
 ### Several conversations at once
 
 The engine answers one request at a time and the server queues the others. Its KV cache holds one conversation, so

@@ -36,7 +36,9 @@ class FakeEngine:
 
     def generate(self, ids, max_new, sampling, cancel):
         tune = sampling.get("strata_tune") or {}
-        rate = self.speed(tune.get("pcie_frac", 0.55), tune.get("spec_min_p", self.info["spec_min_p"]), self.workers)
+        # (the run config's own --pcie-frac where the request says none: the thread step runs with what was kept)
+        rate = self.speed(tune.get("pcie_frac", float(CAL.arg_value(self.args, "--pcie-frac") or 0.55)),
+                          tune.get("spec_min_p", self.info["spec_min_p"]), self.workers)
         if self.prompt_speed:
             rate *= self.prompt_speed(ids[0])
         if self.noise:
@@ -114,6 +116,32 @@ class Calibrate(unittest.TestCase):
         self.assertEqual(res["settings"], {})
         self.assertEqual(res["report"]["out_of_time"], "sweep")
         self.assertEqual(len(starts), 1)
+
+    def test_report_says_before_and_after(self):
+        # the Models page's result: the speed before (the defaults) and after, and each value tried against the defaults
+        def speed(f, p, w):
+            return 50.0 * (1.2 if abs(f - 0.35) < 1e-6 else 1.0)
+        res, _ = self.run_with(speed)
+        rep = res["report"]
+        self.assertEqual(res["settings"], {"--pcie-frac": "0.35"})
+        self.assertAlmostEqual(rep["gain"], 1.2, places=2)
+        self.assertAlmostEqual(rep["tok_s"], 60.0, delta=0.2)
+        self.assertAlmostEqual(rep["default_tok_s"], 50.0, delta=0.2)
+        self.assertIn({"what": "PCIe share 0.35", "gain": 1.2}, rep["tried"])
+        self.assertTrue(any(x["what"].startswith("CPU workers ") for x in rep["tried"]))
+        self.assertEqual((rep["confirm"]["what"], rep["confirm"]["kept"]), ("PCIe share 0.35", True))
+
+    def test_report_when_the_defaults_stay(self):
+        res, _ = self.run_with(lambda f, p, w: 50.0)
+        rep = res["report"]
+        self.assertEqual((res["settings"], rep["gain"]), ({}, 1.0))
+        self.assertEqual(rep["tok_s"], rep["default_tok_s"])
+        self.assertAlmostEqual(rep["tok_s"], 50.0, delta=0.2)
+
+    def test_at_defaults(self):
+        self.assertTrue(CAL.at_defaults(CAL.apply(BASE, {})))
+        self.assertFalse(CAL.at_defaults(CAL.apply(BASE, {"--pcie-frac": "0.35"})))
+        self.assertEqual(CAL.tuning_of(CAL.apply(BASE, {"--pcie-frac": "0.35"}))["--pcie-frac"], "0.35")
 
     def test_old_calibration_is_the_baseline_reset(self):
         # a config tuned earlier: the measurement starts from the product defaults, not from those values
@@ -272,6 +300,30 @@ class SetupIntegration(unittest.TestCase):
         other = dict(written, args=CAL.with_arg(written["args"], "--max-context", "131072"))
         self.assertIsNone(self.S.saved_calibration(other))
 
+    def test_calibrate_config_keeps_its_result_in_the_config(self):
+        # an earlier tuning's PCIe share, put back to the default by this one: said as a change
+        cfg_path = Path(self.tmp.name) / "qwen4-35b.json"
+        cfg_path.write_text(json.dumps({"exe": "x", "args": CAL.apply(BASE, {"--pcie-frac": "0.35"}),
+                                        "model_name": "qwen4-35b-a3b"}))
+        CAL.run = lambda c, say=print, start_engine=None: {
+            "settings": {}, "family": "qwen",
+            "report": {"tok_s": 77.4, "default_tok_s": 77.4, "gain": 1.0, "tried": [{"what": "PCIe share 0.35", "gain": 1.105}],
+                       "confirm": {"what": "PCIe share 0.35, draft floor 0.7", "rounds": [1.073, 1.078, 0.996], "kept": False}}}
+        self.assertTrue(self.S.calibrate_config(cfg_path))
+        t = json.loads(cfg_path.read_text())["installer"]["tuned"]
+        self.assertEqual((t["tok_s"], t["default_tok_s"], t["settings"]), (77.4, 77.4, {}))
+        self.assertEqual(t["changed"], [{"flag": "--pcie-frac", "label": "PCIe share", "from": "0.35", "to": None}])
+        self.assertFalse(t["confirm"]["kept"])
+        self.assertIsInstance(t["time"], int)
+        # Reset to defaults forgets it for this PC
+        written = json.loads(cfg_path.read_text())
+        self.assertIsNotNone(self.S.saved_calibration(written))
+        self.assertTrue(self.S.forget_calibration(written))
+        self.assertIsNone(self.S.saved_calibration(written))
+        self.assertFalse(self.S.forget_calibration(written))
+        self.S.remember_calibration(written, {"--pcie-frac": "0.35"})                  # (Undo this tuning)
+        self.assertEqual(self.S.saved_calibration(written)["settings"], {"--pcie-frac": "0.35"})
+
     def test_failed_calibration_keeps_defaults(self):
         cfg_path = Path(self.tmp.name) / "qwen4-35b.json"
         cfg_path.write_text(json.dumps({"exe": "x", "args": list(BASE), "model_name": "m"}))
@@ -281,6 +333,7 @@ class SetupIntegration(unittest.TestCase):
         CAL.run = boom
         self.assertFalse(self.S.calibrate_config(cfg_path))
         self.assertEqual(json.loads(cfg_path.read_text())["args"], BASE)
+        self.assertIn("exited", json.loads(cfg_path.read_text())["installer"]["tuned"]["failed"])   # (said on the page)
         self.assertIsNone(self.S.saved_calibration({"args": BASE, "model_name": "m"}))
 
 
