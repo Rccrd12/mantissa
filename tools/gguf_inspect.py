@@ -442,7 +442,7 @@ def inspect(first: GGUFFile, files: list[GGUFFile], context: int = 32768) -> dic
 
     report = {
         "file": str(first.path.name), "shards": len(files), "architecture": arch,
-        "name": md.get("general.name"), "engine": ENGINES.get(arch),
+        "name": md.get("general.name"), "basename": md.get("general.basename"), "engine": ENGINES.get(arch),
         "layers": n_layers, "nextn_layers": nextn,
         "n_embd": first_num(am.get("embedding_length")), "experts": n_expert, "experts_a_token": k_used,
         "expert_width": first_num(am.get("expert_feed_forward_length")),

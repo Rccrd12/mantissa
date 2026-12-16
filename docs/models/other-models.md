@@ -16,7 +16,7 @@ Back to the [README](../../README.md) · the two models with their own guide: [Q
 
 | Engine | Runs | Built for |
 |---|---|---|
-| **Qwen4 engine** | Qwen4-35B-A3B, and Qwen3.8-Flash-Next by hand | Qwen4's layers, its DFlash 2 and MTP drafters, prompts read on Strata's fused kernels |
+| **Qwen4 engine** | Qwen4-35B-A3B and Qwen3.8-Flash-Next | Qwen4's layers, its DFlash 2 and MTP drafters, prompts read on Strata's fused kernels |
 | **Inkling engine** | Inkling 2 Mini, and Inkling-2-Small by hand | Inkling's looped layers and its DSpark drafter |
 | **MoE engine** | Gemma 4 26B-A4B and any other MoE whose parts it knows | A model built from its GGUF: each layer's attention, router and experts, from the pieces the file names |
 
@@ -28,7 +28,7 @@ The first two are tuned for one model each, which is where Mantissa's fastest nu
 2. Mantissa reads the file's header alone, a few MB, and answers before any download: which engine runs it, how big it is, and what is missing when it can't run it.
 3. **Download and set up** fetches the files at the repository's current commit and checks them, writes the model's tokenizer and chat template from the GGUF, and adds the model to the Models page with a config of its own.
 
-A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or quant included, goes through that model's own setup instead. `ollama pull hf.co/ORG/NAME:QUANT` against Mantissa adds a model the same way.
+A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or quant included, goes through that model's own setup instead. A Qwen3.8-Flash-Next file goes through the Qwen4 engine's setup as a model of its own: its own row and config, its own MTP drafter, and no pictures. `ollama pull hf.co/ORG/NAME:QUANT` against Mantissa adds a model the same way.
 
 ## What runs
 
@@ -40,7 +40,7 @@ A Qwen4-35B-A3B, Gemma 4 26B-A4B or Inkling 2 Mini file, anyone's fine-tune or q
 | **Qwen3 MoE**: Qwen3-30B-A3B, Qwen3-Coder-30B-A3B, Qwen3-235B-A22B | MoE | Checked against llama.cpp token by token |
 | **DeepSeek 2**: GLM-4.7-Flash, DeepSeek-V2-Lite, DeepSeek-V3 and their fine-tunes | MoE | Checked against llama.cpp token by token; drafts with the GGUF's own MTP block |
 | **Flint 1.1** and other MoE GGUFs whose pieces the engine has | MoE | Run after a check at their first load |
-| **Qwen3.8-Flash-Next** | Qwen4 | By hand, bigger than the RAM ([below](#qwen38-flash-next-larger-than-the-ram)) |
+| **Qwen3.8-Flash-Next** | Qwen4 | From the Models page, bigger than the RAM ([below](#qwen38-flash-next-larger-than-the-ram)); not measured through the setup yet |
 | **Inkling-2-Small** | Inkling | By hand, on servers with about 330 GB of RAM ([MODELS.md](../MODELS.md#inkling-2-small-by-hand-for-now)) |
 
 **The first-load check.** A model of an architecture Mantissa never ran is set up with a warning that it may not start or may answer wrong. When it first loads, the engine scores a short text of about 500 tokens in English, Italian and code; a model it computes wrong predicts that text badly, a perplexity above 60 or fewer than a quarter of its tokens guessed, and is not served. The verdict is kept, so the check runs once per model file.

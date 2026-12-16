@@ -6,6 +6,7 @@ engine, no GPU.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sys
@@ -19,6 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import models as M  # noqa: E402
+import mantissa_quants  # noqa: E402  (tools/, on the path once serve.models is imported)
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 import serve.server as SV  # noqa: E402
@@ -990,6 +992,61 @@ class Quants(Served):
         self.assertTrue((self.d / (self.cfg.name + ".prev")).is_file())
         s, b = self.req("GET", "/api/models")                      # (IQ4_XS is the config's now: not listed twice)
         self.assertEqual(b["quants"], [])
+
+    def flash_next(self, model="Qwen3.8-Flash-Next"):
+        """Add a model's Qwen3.8-Flash-Next IQ2_XS here: its manifest (model: what the setup wrote) in tools/qwen, as
+        the setup writes it from another process, its folder by the manifest's name, its pack built."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        from test_gguf_inspect import header, qwen4exp
+        key, name = "qwen4-35b-hf-ista-daslab-qwen3.8-flash-next-gsq-rco-iq2_xs", \
+            "Qwen4-35B-A3B-ISTA-DASLab-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS"
+        meta, t = qwen4exp(n_layers=48, n_embd=2560, n_ff=640, ne=512)
+        meta.update({"general.basename": "Qwen3.8-Flash-Next", "qwen4exp.context_length": 131072})
+        first = header(meta, t)
+        names = [f"Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-0000{i}-of-00002.gguf" for i in (1, 2)]
+        (self.d / "tools" / "qwen" / f"download_qwen4_35b_{key[len('qwen4-35b-'):]}.json").write_text(json.dumps(
+            {"key": key, "external": True, "publisher": "ISTA-DASLab", "variant": "Qwen3.8-Flash-Next-GSQ-RCO",
+             "name": name, "model": model, "quant": "IQ2_XS", "ngram": names[1],
+             "files": {names[0]: [len(first), "a" * 64], names[1]: [1500, "b" * 64]}}))
+        folder = self.models / name
+        folder.mkdir(parents=True)
+        (folder / names[0]).write_bytes(first)
+        (folder / names[1]).write_bytes(b"n" * 1500)
+        stamp(folder, names)
+        self.addCleanup(lambda: [d.pop(key, None) for d in (mantissa_quants.QWEN4_QUANTS, mantissa_quants.QWEN4_FOLDERS,
+                                                            mantissa_quants.QWEN4_MODELS)])
+        return key, folder, names
+
+    def test_another_model_of_the_qwen4_engine_is_a_model_of_its_own(self):
+        """Qwen3.8-Flash-Next added from Hugging Face: listed under its own name, not as a quant of Qwen4 - the Qwen4
+        config can't switch to it (Qwen4's drafters are sized for Qwen4); its own config can."""
+        key, folder, names = self.flash_next()
+        q = next(x for x in M.downloaded_quants(self.d) if x["id"] == key)
+        self.assertEqual((q["model"], q["shown"], q["quant"], q["ready"], q["can_switch"], q["folder"]),
+                         ("qwen3.8-flash-next", "Qwen3.8-Flash-Next", "ISTA-DASLab GSQ-RCO IQ2_XS", True, False,
+                          str(folder)))
+        s, b = self.req("POST", "/api/models/switch", {"quant": key})
+        self.assertEqual(s, 400)
+        self.assertIn("no config of this model", b["error"]["message"])
+        self.assertEqual(M.flag(json.loads(self.cfg.read_text())["args"], "--dflash2"), str(self.df))   # (untouched)
+        own = json.loads(self.cfg.read_text())                          # (its own config, as the setup writes it)
+        own.update(model_name="qwen3.8-flash-next", log=str(self.d / "flash.log"),
+                   args=M.set_flag(own["args"], "--native", folder / names[0]))
+        own["installer"] = {**own["installer"], "qwen_quant": "x", "shown": "Qwen3.8-Flash-Next"}
+        (self.d / "mantissa-qwen3.8-flash-next.json").write_text(json.dumps(own))
+        q = next(x for x in M.downloaded_quants(self.d) if x["id"] == key)
+        self.assertTrue(q["can_switch"])
+        s, b = self.req("GET", "/api/models")
+        mine = next(m for m in b["models"] if m["file"] == "mantissa-qwen3.8-flash-next.json")
+        self.assertEqual((mine["shown"], max(mine["contexts"])), ("Qwen3.8-Flash-Next", 131072))   # (its header's)
+
+    def test_one_set_up_as_a_qwen4_quant_before_is_said_to_be_set_up_again(self):
+        """2.0.3 set Qwen3.8-Flash-Next up as a quant of Qwen4 (its manifest says Qwen4-35B-A3B, its pack has Qwen4's
+        drafter): its header says what it is, and it is not offered as a switch until it is set up again."""
+        key, folder, _ = self.flash_next(model="Qwen4-35B-A3B")
+        q = next(x for x in M.downloaded_quants(self.d) if x["id"] == key)
+        self.assertEqual((q["model"], q["ready"], q["can_switch"]), ("qwen3.8-flash-next", False, False))
+        self.assertIn("set it up again", q["why"])
 
     def test_dflash2_switched_off_and_on_again(self):
         cfg = json.loads(self.cfg.read_text())

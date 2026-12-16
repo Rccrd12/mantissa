@@ -1225,21 +1225,26 @@ function groupsOf(D) {
     if (!g) gs.push(g = {family: m.family, model: m.model, cfgs: [], quants: [], cat: []});
     g.cfgs.push(m);
   }
-  for (const q of D.quants || []) {                    // (downloaded Qwen4 quants: the Qwen4 config runs them)
-    let g = gs.find((x) => x.family === "qwen" && x.model === q.model) || gs.find((x) => x.family === "qwen");
-    if (!g) gs.push(g = {family: "qwen", model: q.model, cfgs: [], quants: [], cat: []});
+  // (Qwen4's own group: the one the catalog's Qwen quants go under - another model of the Qwen4 engine, such as
+  //  Qwen3.8-Flash-Next, has a group of its own)
+  const home = (fam) => gs.find((x) => x.family === fam && (fam !== "qwen" || /^qwen4-/.test(x.model)))
+    || (fam === "qwen" ? null : gs.find((x) => x.family === fam));
+  for (const q of D.quants || []) {                    // (downloaded Qwen quants: their model's config runs them)
+    let g = gs.find((x) => x.family === "qwen" && x.model === q.model)
+      || (/^qwen4-/.test(q.model) ? home("qwen") : null);
+    if (!g) gs.push(g = {family: "qwen", model: q.model, shown: q.shown, cfgs: [], quants: [], cat: []});
     g.quants.push(q);
   }
   for (const c of (MS.cat && MS.cat.models) || []) {   // (a model the setup offers and none of it here: to download)
-    if (c.group === "model" && !c.installed && !gs.some((x) => x.family === c.family))
+    if (c.group === "model" && !c.installed && !home(c.family))
       gs.push({family: c.family, model: c.model || c.id, cfgs: [], quants: [], cat: [], avail: true});
   }
   for (const g of gs) {
     g.head = g.cfgs.find((m) => m.running) || [...g.cfgs].sort((x, y) => (y.used || 0) - (x.used || 0))[0] || null;
     g.cfgs = [g.head, ...g.cfgs.filter((m) => m !== g.head)].filter(Boolean);
-    g.name = g.head ? shownOf(g.head) : modelName(g.model);
+    g.name = g.head ? shownOf(g.head) : g.shown || modelName(g.model);
     const have = new Set([...g.cfgs.map((m) => m.key), ...g.quants.map((q) => q.id)].filter(Boolean));
-    g.cat = MS.cat && g === gs.find((x) => x.family === g.family)
+    g.cat = MS.cat && g === home(g.family)
       ? MS.cat.models.filter((c) => c.family === g.family && !c.installed && !have.has(c.id)) : [];
   }
   return gs;

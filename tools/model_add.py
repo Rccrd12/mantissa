@@ -29,6 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hf_quant  # noqa: E402
+import mantissa_quants as Q  # noqa: E402
 
 # the architectures with a setup of their own, by the family that sets them up
 FAMILY_OF_ARCH = {"qwen4exp": "qwen", "gemma4": "gemma4", "inkling2": "ik2", "inkling2_loop": "ik2"}
@@ -89,6 +90,14 @@ def model_name(c: dict, repo: str | None = None, path: str | None = None) -> str
     return re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", stem, flags=re.IGNORECASE)
 
 
+def shown_name(fam: str | None, c: dict, repo: str | None = None, path: str | None = None) -> str:
+    """The name the Models page shows: the family's own model's, when the file is that model; another model of the
+    Qwen4 engine (Qwen3.8-Flash-Next: mantissa_quants.qwen_model_of) by its base name; else model_name()."""
+    if fam == "qwen" and Q.qwen_model_of(c) != Q.QWEN4_NAME:
+        return str(c.get("basename") or model_name(c, repo, path))
+    return FAMILY_SHOWN.get(fam) or model_name(c, repo, path)
+
+
 def tokenizer_problem(c: dict) -> str | None:
     """Why the server could not read the model's tokenizer (strata_tokenizer transcribes a few splits), or None."""
     tk = c.get("tokenizer") or {}
@@ -147,7 +156,7 @@ def verdict(c: dict, *, repo: str | None = None, quant: str | None = None, path:
         w.insert(0, NOT_MEASURED)
     fam = r["family"]
     return {"kind": "file", "ok": r["ok"], "family": fam, "untested": r["untested"],
-            "engine": ENGINE_SHOWN.get(fam), "name": FAMILY_SHOWN.get(fam) or model_name(c, repo, path),
+            "engine": ENGINE_SHOWN.get(fam), "name": shown_name(fam, c, repo, path),
             "file_name": model_name(c, repo, path), "architecture": c.get("architecture"),
             "repo": repo, "quant": quant, "path": path, "source": f"{repo}:{quant}" if repo else path,
             "size_gb": gb, "files": len(files or {}) or 1, "experts_gib": c.get("experts_gib"),

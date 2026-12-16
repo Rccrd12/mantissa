@@ -71,6 +71,11 @@ class Route(unittest.TestCase):
         a = self.parse(verdict("qwen", repo="someone/Qwen4-35B-A3B-Heretic-GGUF", quant="IQ4_XS"))
         self.assertEqual((a.family, a.setup, a.qwen_repo, a.qwen_quant),
                          ("qwen", True, "someone/Qwen4-35B-A3B-Heretic-GGUF", "IQ4_XS"))
+        self.assertEqual(a.qwen_shown, "Qwen4-35B-A3B")                               # (the setup's screen names it)
+        a = self.parse({**verdict("qwen", repo="ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", quant="IQ2_XS"),
+                        "name": "Qwen3.8-Flash-Next-GSQ-RCO"})
+        self.assertEqual((a.qwen_repo, a.qwen_shown), ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+                                                       "Qwen3.8-Flash-Next-GSQ-RCO"))
         a = self.parse(verdict("qwen", path="/m/q.gguf"))
         self.assertEqual((a.family, a.qwen_gguf), ("qwen", "/m/q.gguf"))
         a = self.parse(verdict("gemma4", repo=mantissa.GEMMA4_REPO, quant="UD-Q6_K"))
