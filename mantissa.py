@@ -52,6 +52,7 @@ import setup as S  # noqa: E402  Strata's installer: PC checks, pip, llama.cpp, 
 from setup import ask, fail, ok, run, say, step, warn  # noqa: E402
 import mantissa_import as MI  # noqa: E402  --import-model: model files downloaded some other way, found by size + sha256
 import mantissa_names as N  # noqa: E402  the settings' names users see (MANTISSA_*) and the older ones the code reads
+import mantissa_privacy as P  # noqa: E402  --report and --bench: no user's or PC's name, API key or token in what people post
 import mantissa_quants as Q  # noqa: E402  the models' names users see and each config's family
 
 WIN = S.WIN
