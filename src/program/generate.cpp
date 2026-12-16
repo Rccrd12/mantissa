@@ -2319,7 +2319,7 @@ int main(int argc, char** argv) {
     if (!native_pack) strata::kernels::cpu::cpu_require_expert_support();
     else if (!strata::kernels::cpu::cpu_avx512_ok())
         std::fprintf(stderr, "mantissa generate: this CPU has no AVX-512: the expert kernels run on %s "
-                             "(multi-token for the i-quant gate/up rows)\n",
+                             "(multi-token for the i-quant and K-quant rows)\n",
                      std::getenv("MANTISSA_NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu vec_dot (MANTISSA_NO_IQ256 set)");
     strata::core::NativeEmbed native_embed;
     if (native_pack) {

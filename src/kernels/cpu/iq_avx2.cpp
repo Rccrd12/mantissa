@@ -10,7 +10,8 @@
 // ggml's float steps in ggml's order (one fmadd per block with d_x * d_y, hsum_float_8, then the format's constant;
 // see iq_avx512.cpp).
 //
-// Formats: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23), Q4_K (12), Q5_K (13).
+// Formats: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23), Q4_K (12), Q5_K (13),
+// Q6_K (14: the down projections of unsloth's UD-Q4_K_M / UD-Q4_K_XL, on every CPU - there is no AVX-512 form).
 // IQ1_M (29) shares its grid, scale and delta decode across tokens, preserving ggml's two float accumulators.
 #include "strata/kernels/cpu/iq_avx2.hpp"
 
@@ -393,6 +394,61 @@ inline void row_dot_k(const uint8_t* row, int nblocks, const block_q8_K* const* 
     }
 }
 
+// Q6_K (14): ggml's AVX2 dot (ggml_vec_dot_q6_K_q8_K) with each block's 6-bit values built once for every token of
+// the window: per 128 values one load of ql twice and qh once, four `or`s; every token then a maddubs and a madd with
+// the 16 int8 scales per 32-value chunk, and ggml's -32 offset as its `bsums x scales << 5` subtracted per block.  The
+// int32 lanes are ggml's (integer sums, in any order the same bits), the float steps ggml's: one fmadd per block with
+// y.d * x.d, hsum_float_8.  ggml's own dot is single-token: every token rebuilt the values.  Block: ql[128], qh[64],
+// scales[16] (int8), d (f16) - 210 bytes.
+#define Q6K_BLOCK_BODY(MADD_ADD)                                                                                     \
+    __m256 accf[NT];                                                                                                 \
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();                                                      \
+    const __m256i m3 = _mm256_set1_epi8(3), m15 = _mm256_set1_epi8(15);                                              \
+    for (int i = 0; i < nblocks; ++i) {                                                                              \
+        const uint8_t* blk = row + (size_t) i * 210;                                                                 \
+        const uint8_t* ql = blk;                                                                                     \
+        const uint8_t* qh = blk + 128;                                                                               \
+        const int8_t* sc = (const int8_t*) (blk + 192);                                                              \
+        const __m256i scales_16 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*) sc));                       \
+        __m256i acci[NT];                                                                                            \
+        for (int t = 0; t < NT; ++t) acci[t] = _mm256_setzero_si256();                                               \
+        for (int j = 0; j < 2; ++j) {                                                                                \
+            const __m256i b1 = _mm256_loadu_si256((const __m256i*) (ql + 64 * j));                                   \
+            const __m256i b2 = _mm256_loadu_si256((const __m256i*) (ql + 64 * j + 32));                              \
+            const __m256i bh = _mm256_loadu_si256((const __m256i*) (qh + 32 * j));                                   \
+            const __m256i h0 = _mm256_slli_epi16(_mm256_and_si256(bh, m3), 4);                                       \
+            const __m256i h1 = _mm256_slli_epi16(_mm256_and_si256(bh, _mm256_set1_epi8(12)), 2);                     \
+            const __m256i h2 = _mm256_and_si256(bh, _mm256_set1_epi8(48));                                           \
+            const __m256i h3 = _mm256_srli_epi16(_mm256_and_si256(bh, _mm256_set1_epi8(-64)), 2);                    \
+            const __m256i q[4] = {_mm256_or_si256(_mm256_and_si256(b1, m15), h0),                                    \
+                                  _mm256_or_si256(_mm256_and_si256(b2, m15), h1),                                    \
+                                  _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(b1, 4), m15), h2),              \
+                                  _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(b2, 4), m15), h3)};             \
+            for (int k = 0; k < 4; ++k) {                                                                            \
+                const int is = 4 * j + k;   /* the chunk's two scales: lanes 0-7 sc[2 is], 8-15 sc[2 is + 1] */       \
+                const __m256i s = sc16(sc[2 * is], sc[2 * is + 1]);                                                  \
+                for (int t = 0; t < NT; ++t) {                                                                       \
+                    const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 128 * j + 32 * k));         \
+                    acci[t] = MADD_ADD(acci[t], _mm256_maddubs_epi16(q[k], yv), s);                                  \
+                }                                                                                                    \
+            }                                                                                                        \
+        }                                                                                                            \
+        const float dx = h2f(u16(blk + 208));                                                                        \
+        for (int t = 0; t < NT; ++t) {                                                                               \
+            const __m256i bs = _mm256_loadu_si256((const __m256i*) y[t][i].bsums);                                   \
+            const __m256i sub = _mm256_slli_epi32(_mm256_madd_epi16(bs, scales_16), 5);                              \
+            const float d = y[t][i].d * dx;                                                                          \
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_sub_epi32(acci[t], sub)), accf[t]); \
+        }                                                                                                            \
+    }                                                                                                                \
+    for (int t = 0; t < NT; ++t) res[t] = hsum_ggml(accf[t]);
+
+#define Q6K_MADD_ADD_AVX2(acc, p, s) _mm256_add_epi32(acc, _mm256_madd_epi16(s, p))
+template <int NT>
+inline void row_dot_q6k(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+    Q6K_BLOCK_BODY(Q6K_MADD_ADD_AVX2)
+}
+
 // The same rows on AVX-VNNI (Intel Alder Lake and later - Core Ultra's P- and E-cores - and AMD Zen 5): each token's
 // `madd(maddubs(q, y), scale)` and the add after it become one vpdpwssd into the block's int32 lanes.  vpdpwssd adds
 // the two int16 x int16 products to the lane exactly as madd + add do (no saturation: ggml's lanes, the same bits);
@@ -501,6 +557,12 @@ IQ256_VNNI_ATTR void row_dot_vnni(const uint8_t* row, int nblocks, const block_q
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
     }
     for (int t = 0; t < NT; ++t) res[t] = Fmt32<TY>::K * hsum_ggml(accf[t]);
+}
+// Q6_K's rows the same way on AVX-VNNI: each token's madd + add one vpdpwssd (the same int32 lanes, the same bits).
+#define Q6K_MADD_ADD_VNNI(acc, p, s) _mm256_dpwssd_avx_epi32(acc, p, s)
+template <int NT>
+IQ256_VNNI_ATTR void row_dot_q6k_vnni(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+    Q6K_BLOCK_BODY(Q6K_MADD_ADD_VNNI)
 }
 #endif
 
@@ -673,6 +735,12 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
 #endif
         row_dot_k<TY, NT>(row, nblocks, y, res);
     }
+    else if constexpr (TY == 14) {
+#if defined(IQ256_K_VNNI)
+        if (k_vnni()) { row_dot_q6k_vnni<NT>(row, nblocks, y, res); return; }
+#endif
+        row_dot_q6k<NT>(row, nblocks, y, res);
+    }
     else {
 #if defined(IQ256_K_VNNI)
         if (iq_vnni()) { row_dot_vnni<TY, NT>(row, nblocks, y, res); return; }
@@ -763,10 +831,20 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
         case 2: dot_rows<TY, 2>(w, row_bytes, n, act, out, r0, r1); break;
         case 3: dot_rows<TY, 3>(w, row_bytes, n, act, out, r0, r1); break;
         case 4: dot_rows<TY, 4>(w, row_bytes, n, act, out, r0, r1); break;
-        default: for (int t0 = 0; t0 < nt; t0 += 4) {
-            const int k = nt - t0 < 4 ? nt - t0 : 4;
-            dot_rows_nt<TY>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
-        }
+        default:
+            if constexpr (TY == 14) {   // (Q6_K: up to 8 tokens a pass - its values are cheap to build, the weights'
+                switch (nt) {           //  second read is not: 6 tokens as 4 + 2 were slower than ggml's dot)
+                    case 5: dot_rows<TY, 5>(w, row_bytes, n, act, out, r0, r1); return;
+                    case 6: dot_rows<TY, 6>(w, row_bytes, n, act, out, r0, r1); return;
+                    case 7: dot_rows<TY, 7>(w, row_bytes, n, act, out, r0, r1); return;
+                    case 8: dot_rows<TY, 8>(w, row_bytes, n, act, out, r0, r1); return;
+                    default: break;
+                }
+            }
+            for (int t0 = 0; t0 < nt; t0 += 4) {
+                const int k = nt - t0 < 4 ? nt - t0 : 4;
+                dot_rows_nt<TY>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
+            }
     }
 }
 
@@ -1135,12 +1213,13 @@ void iq256_rows1(int type, const uint8_t* w, size_t row_bytes, int n, const void
 }
 
 bool iq256_supported(int type) noexcept {
-    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23 || type == 29 || type == 12 || type == 13;
+    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23 || type == 29 || type == 12 ||
+           type == 13 || type == 14;
 }
 
 void iq256_set_q5k_fused(bool fused) noexcept { q5k_fused.store(fused); }
 
-#define IQ256_TYPES(F) F(12) F(13) F(16) F(17) F(18) F(21) F(22) F(23) F(29)
+#define IQ256_TYPES(F) F(12) F(13) F(14) F(16) F(17) F(18) F(21) F(22) F(23) F(29)
 
 void iq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
