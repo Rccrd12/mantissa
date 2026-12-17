@@ -26,14 +26,13 @@ On an RTX 5070 Laptop, 8 GB, with 32 GB of RAM and a Core Ultra 9 285H:
 | `IQ2_S`, 28.8 GB | 66-72 tok/s | 24-26 tok/s |
 | `MXFP4_MOE`, 53.4 GB | 10-12 tok/s | 7 tok/s, 13 after a short prompt |
 
-`IQ2_S` fits in RAM; `MXFP4_MOE` doesn't, and the experts left out are read from the SSD. `IQ2_S` is the weaker quant: in greedy tests it falls into repeating itself sooner.
+`IQ2_S` fits in RAM; `MXFP4_MOE` doesn't, and the experts left out are read from the SSD. AtomicChat's `IQ2_S` loses too much: on the same 760-token text its perplexity is 17.3 in llama.cpp PR 35028 and 17.4 in Mantissa, against 3.6 and 3.5 for `MXFP4_MOE`, and in chat its thinking falls into loops. Use `MXFP4_MOE` for answers you need, and check a new quant with `llama-perplexity` before trusting it.
 
 How it runs: the experts the GPU's cache holds run there, the others on the CPU from RAM (the CPU lane), and the cache keeps the most picked. The prompt goes in batches of 256 tokens, each expert run once for all the tokens that picked it. A generated token's fixed work is replayed from CUDA graphs.
 
 - The thinking has three levels, low, high and max, and can't be turned off; low is the default.
-- The thinking has three levels, low, high and max, and can't be turned off; low is the default.
 - The GGUF's chat template has no tools: a conversation with tool calls still runs, but the model isn't told which tools exist.
-- A changed earlier message restarts the conversation from the beginning, because the recurrent state can't go back.
+- The recurrent state can't go back, so the engine keeps 8 checkpoints of it: a prompt that leaves the conversation a little way back, as when the loop guard drops repeats, restarts from the nearest one, under half a second instead of 25 s at 2,000 tokens. A changed message far back still restarts from the beginning.
 
 ## MTP
 
@@ -49,3 +48,4 @@ The engine reads a few environment variables, through the config's `env`:
 - `NEMO_BATCH`: a prompt's batch, 256 by default.
 - `NEMO_PROFILE=1`: where a token's time goes, in the log.
 - `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3.
+- `NEMO_CKPT`: the checkpoints kept, 8 by default, 0 for none; `NEMO_CKPT_EVERY` the generated tokens between two, 128 by default.
