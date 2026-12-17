@@ -4703,6 +4703,8 @@ class Service:
         if req.get("strata_files") is True and self.workspaces is not None and req.get("strata_chat"):
             own = {t.get("name") for t in tools or []}
             tools = (tools or []) + [t for t in workspace.tools() if t["name"] not in own]
+            if workspace.commands_on() and workspace.RUN not in own:
+                tools.append(workspace.command_tool())
             messages = workspace.with_note(messages, workspace.system_note())
         if self.default_effort and "reasoning_effort" not in kw and "enable_thinking" not in kw:
             kw = {**kw, **effort_kwargs(self.default_effort)}
@@ -5951,13 +5953,21 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                     box["r"] = hub.call(c.name, c.arguments, cancel)
                 except McpCancelled:
                     box["cancelled"] = True
+            if callable(getattr(hub, "begin", None)):
+                hub.begin(c.id)                          # (a command's card is answered by its call's id)
             worker = threading.Thread(target=work, daemon=True)
             worker.start()
+            asked = None
             try:
                 while worker.is_alive():
-                    worker.join(1.0)
+                    worker.join(0.5 if callable(getattr(hub, "begin", None)) else 1.0)
                     if worker.is_alive():
-                        yield "ping", None
+                        ask = getattr(hub, "asking", None)
+                        if ask and ask is not asked:     # a command waiting for the user's click: its card
+                            asked = ask
+                            yield "mcp", {"event": "ask", "id": c.id, **ask}
+                        else:
+                            yield "ping", None
             except GeneratorExit:
                 cancel.set()                             # the client is gone: stop the tool too
                 raise
@@ -7177,7 +7187,12 @@ def make_handler(svc: Service):
                                                    "message": "this device can't reach the PC's files"}})
                         return
                     ws = svc.workspaces.of(chat)
-                    if path == "/api/files/diff":
+                    if path == "/api/files/answer":          # a command's card: once, for this chat, or no
+                        answer = req.get("answer")
+                        if answer not in ("once", "chat", "deny"):
+                            raise ValueError('send {"chat", "path": the call id, "answer": "once" | "chat" | "deny"}')
+                        out = {"ok": workspace.ASKS.answer(chat, req["path"], answer)}
+                    elif path == "/api/files/diff":
                         out = ws.diff(req["path"])
                     else:
                         out = ws.put_back(req["path"])
@@ -7564,7 +7579,7 @@ def make_handler(svc: Service):
                             "/api/access/files"):
                     self._access_post(path)
                     return
-                if path in ("/api/files/diff", "/api/files/put_back", "/api/files/forget", "/api/files/open", "/api/files/reveal",
+                if path in ("/api/files/diff", "/api/files/put_back", "/api/files/forget", "/api/files/open", "/api/files/reveal", "/api/files/answer",
                             "/api/files/launch"):
                     self._files_post(path)
                     return
@@ -8013,6 +8028,10 @@ def make_handler(svc: Service):
                 may_copy = self.who is None or self.who.cls == "loopback" or svc.files_from_afar()
                 files = [t for t in workspace.tools() if t["name"] not in own and t["name"] not in {x["name"] for x in extra}
                          and (may_copy or t["name"] not in workspace.FROM_PC)]
+                # commands in the chat's folder, in the Windows sandbox (serve/sandbox.py): where it works, from this PC
+                commands = may_copy and workspace.commands_on() and workspace.RUN not in own
+                if commands:
+                    files.append(workspace.command_tool())
                 extra = extra + files
                 note = workspace.system_note() if may_copy else workspace.FAR_NOTE
                 messages = workspace.with_note(messages, note)
@@ -8031,7 +8050,8 @@ def make_handler(svc: Service):
             cancel = threading.Event()
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
                 watch_client(self, cancel)
-            box = workspace.ChatTools(svc.mcp, svc.workspaces if use_files else None, chat, may_copy)
+            box = workspace.ChatTools(svc.mcp, svc.workspaces if use_files else None, chat, may_copy,
+                                      commands=use_files and commands)
             run = run_with_mcp(svc, box, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)

@@ -383,7 +383,10 @@ function onTool(m, x) {
   if (!t) { t = {id: x.id, name: x.name, at: m.text.length, rat: m.reasoning.length, state: "writing"}; m.tools.push(t); }
   if (x.event === "call") {
     Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
+  } else if (x.event === "ask") {                // a command waiting for the user's click (serve/workspace.py)
+    t.ask = {command: x.command, reason: x.reason, internet: !!x.internet};
   } else if (x.event === "result") {
+    delete t.ask;
     Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms,
                       state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
     if (x.files) t.files = x.files;                // the copies it touched: [kind, copy, original]

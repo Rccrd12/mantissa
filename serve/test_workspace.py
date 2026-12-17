@@ -150,6 +150,41 @@ class WorkspaceTest(unittest.TestCase):
         self.assertTrue(r["ok"])
         self.assertEqual(box.routes()[W.LIST][0].name, "files")
 
+    def test_a_command_waits_for_the_click(self):
+        import threading
+        from unittest import mock
+        from serve import sandbox
+        ran = []
+
+        def fake(command, folder, internet=False, **kw):
+            ran.append((command, internet))
+            (Path(folder) / "out.txt").write_text("4", encoding="utf-8")
+            return sandbox.Ran(command=command, code=0, output="4", internet=internet, changed=[("created", "out.txt")])
+        box = W.ChatTools(None, self.spaces, "c9", True, commands=True)
+        self.assertIn(W.RUN, box.routes())
+        with mock.patch.object(sandbox, "run", fake):
+            for answer, runs in (("deny", False), ("once", True)):
+                box.begin(f"k-{answer}")
+                result = {}
+                t = threading.Thread(target=lambda: result.update(box.call(W.RUN, {"command": "type a.txt", "reason": "x"})))
+                t.start()
+                for _ in range(100):
+                    if box.asking:
+                        break
+                    threading.Event().wait(0.02)
+                self.assertEqual(box.asking["command"], "type a.txt")
+                self.assertTrue(W.ASKS.answer("c9", f"k-{answer}", answer))
+                t.join(5)
+                self.assertEqual(result["ok"], runs)
+                self.assertIsNone(box.asking)
+            self.assertEqual(len(ran), 1)
+            self.assertEqual(result["files"][0][:2], ["created", "out.txt"])
+            W.ASKS.allowed.add("c9")      # Allow for this chat: no card, but always one for the internet
+            self.assertTrue(box.call(W.RUN, {"command": "dir"})["ok"])
+            self.assertIsNone(box.asking)
+            self.assertFalse(W.ASKS.answer("c9", "nobody", "once"))
+        W.ASKS.allowed.discard("c9")
+
     def test_note(self):
         m = W.with_note([{"role": "user", "content": "hi"}], W.system_note(self.home))
         self.assertEqual(m[0]["role"], "system")

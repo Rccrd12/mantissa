@@ -99,6 +99,22 @@ export function madeHtml(m, all = false) {
   // (opened, a long list scrolls in three rows' height instead of pushing the chat down)
   return `<div class="made-row${cut === names.length && names.length > 9 ? " is-long" : ""}">${cards}${more}</div>`;
 }
+// A command the model wants to run in the chat's folder, in the sandbox: what it is for, the command, and the user's
+// answer (once, for this chat, no) - nothing runs before a click
+export function askHtml(t, k) {
+  const a = t.ask;
+  if (!a || t.state !== "running") return "";
+  const sent = a.sent ? `<span class="ask__sent">${a.sent === "deny" ? "Not allowed" : "Allowed"}</span>` : "";
+  return `<div class="ask" data-tool="${k}" role="group" aria-label="A command to allow">` +
+    `<div class="ask__head">${ico("tool")}<span class="ask__title">${esc(a.reason || "Run a command")}</span>` +
+    (a.internet ? `<span class="ask__net">${ico("globe")}Internet</span>` : "") + `</div>` +
+    `<pre class="tool__pre ask__cmd">${esc(a.command)}</pre>` +
+    `<div class="ask__foot"><span class="ask__note">${a.internet ? "Runs in the sandbox, in this chat's folder, with the internet."
+      : "Runs in the sandbox: it sees only this chat's folder."}</span>` +
+    (sent || `<button type="button" class="btn btn--sm btn--ghost" data-a="ask-deny">Deny</button>` +
+      (a.internet ? "" : `<button type="button" class="btn btn--sm btn--secondary" data-a="ask-chat">Allow for this chat</button>`) +
+      `<button type="button" class="btn btn--sm btn--primary" data-a="ask-once">Allow</button>`) + `</div></div>`;
+}
 // a tool call made while the model thought (before any of the answer's text) sits in the trace; one made once the answer
 // had started stays in the text, where it was made - and so does every call of a model that does not think
 export const inTrace = (m, t) => !!m.reasoning && !(t.at > 0);

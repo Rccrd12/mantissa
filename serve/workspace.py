@@ -881,6 +881,55 @@ class Workspaces:
         w.manifest_path.unlink(missing_ok=True)
 
 
+# ------------------------------------------------------------------------------------------------ commands (sandbox.py)
+RUN = "run_command"                          # a command in the chat's folder, in the Windows sandbox
+ASK_WAIT_S = 600                             # how long a command waits for the user's click on its card
+
+
+class _Asks:
+    """The commands waiting for the user's click, by chat and call: the page answers them (POST /api/files/answer)."""
+
+    def __init__(self):
+        import threading
+        self.lock, self.waiting, self.allowed = threading.Lock(), {}, set()   # allowed: chats said Allow for this chat
+
+    def open(self, chat: str, call: str):
+        import threading
+        with self.lock:
+            self.waiting[(chat, call)] = {"event": threading.Event(), "answer": None}
+            return self.waiting[(chat, call)]
+
+    def answer(self, chat: str, call: str, answer: str) -> bool:
+        with self.lock:
+            w = self.waiting.get((chat, call))
+            if w is None:
+                return False
+            w["answer"] = answer
+            if answer == "chat":
+                self.allowed.add(chat)
+            w["event"].set()
+            return True
+
+    def close(self, chat: str, call: str):
+        with self.lock:
+            self.waiting.pop((chat, call), None)
+
+
+ASKS = _Asks()
+
+
+def command_tool(timeout_s=None) -> dict:
+    """run_command in the chat template's form, from sandbox.py's own words."""
+    from serve import sandbox
+    f = sandbox.tool_spec(timeout_s or sandbox.DEFAULT_TIMEOUT)["function"]
+    return {"name": f["name"], "description": f["description"], "parameters": f["parameters"]}
+
+
+def commands_on() -> bool:
+    from serve import sandbox
+    return sandbox.available()
+
+
 class _Files:
     """What the tool loop and the web app see of the folder's tools, as of an MCP server: its name."""
     name = "files"
@@ -890,8 +939,10 @@ class ChatTools:
     """One web app request's tools for the server's tool loop (server.py run_with_mcp): the MCP hub's when it offers any,
     and the chat's folder of copies.  It answers as McpHub does: `settings`, `routes()`, `call()`."""
 
-    def __init__(self, hub, workspaces: Workspaces | None, chat: str | None, may_copy: bool):
+    def __init__(self, hub, workspaces: Workspaces | None, chat: str | None, may_copy: bool, commands: bool = False):
         self.hub, self.workspaces, self.chat, self.may_copy = hub, workspaces, chat, may_copy
+        self.commands = commands and self.workspaces is not None and bool(chat)
+        self.call_id, self.asking = None, None   # the call running, and the card it waits on (run_with_mcp shows it)
         rounds = int(hub.settings["max_rounds"]) if hub is not None else 0
         self.settings = {"max_rounds": max(rounds, MAX_ROUNDS) if self.files_on else rounds}
 
@@ -903,9 +954,61 @@ class ChatTools:
         out = dict(self.hub.routes()) if self.hub is not None else {}
         if self.files_on:
             out.update({n: (_Files, n) for n in NAMES})
+        if self.commands:
+            out[RUN] = (_Files, RUN)
         return out
 
+    def begin(self, call_id: str):
+        """The tool loop names the call it is about to run (a command's card is answered by it)."""
+        self.call_id = call_id
+
+    def run_command(self, arguments: dict, cancel=None) -> dict:
+        """A command the model asked for: the user's click first (always for the internet), then the sandbox."""
+        import time
+        from serve import sandbox
+        t0 = time.monotonic()
+        command = arguments.get("command") if isinstance(arguments.get("command"), str) else ""
+        reason = arguments.get("reason") if isinstance(arguments.get("reason"), str) else ""
+        internet = arguments.get("internet") in (True, "true")
+
+        def out(ok, text, files=()):
+            return {"ok": ok, "text": text, "chars": len(text), "truncated": False,
+                    "ms": int((time.monotonic() - t0) * 1000), "files": list(files)}
+        try:
+            command = sandbox.checked_command(command)
+        except ValueError as e:
+            return out(False, f"error: {e}")
+        if sandbox.needs_card("ask", internet, self.chat in ASKS.allowed):
+            call = self.call_id or f"c{int(t0 * 1000)}"
+            w = ASKS.open(self.chat, call)
+            self.asking = {"command": command, "reason": reason[:300], "internet": internet}
+            try:
+                waited = 0.0
+                while not w["event"].wait(0.5):
+                    waited += 0.5
+                    if (cancel is not None and cancel.is_set()) or waited >= ASK_WAIT_S:
+                        break
+            finally:
+                self.asking = None
+                ASKS.close(self.chat, call)
+            if w["answer"] not in ("once", "chat"):
+                return out(False, "The user didn't allow this command: it didn't run. Don't run it another way; ask "
+                                  "the user, or go on without it.")
+        ws = self.workspaces.of(self.chat)
+        ws.dir.mkdir(parents=True, exist_ok=True)
+        ran = sandbox.run(command, ws.dir, internet=internet)
+        files = []
+        for kind, rel in ran.changed:
+            rel = rel.replace("\\", "/")
+            original = ws._original_of(rel)
+            files.append([kind if original or kind == "created" else "created", rel, original])
+        text = sandbox.for_model(ran)
+        print(f"[mantissa] command in the sandbox: {command[:120]}", flush=True)
+        return out(ran.ok, text, files)
+
     def call(self, name: str, arguments, cancel=None) -> dict:
+        if self.commands and name == RUN:
+            return self.run_command(arguments if isinstance(arguments, dict) else {}, cancel)
         if self.files_on and name in NAMES:
             import time
             t0 = time.monotonic()

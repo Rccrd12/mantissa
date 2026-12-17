@@ -47,3 +47,9 @@ jobs:
         env:
           MANTISSA_SANDBOX: packaging\windows\sandbox\target\release\mantissa-sandbox.exe
         run: python packaging/windows/sandbox/smoke.py
+      - name: Keep the exe, for a copy put by hand into an installed Mantissa's build folder
+        uses: actions/upload-artifact@v4
+        with:
+          name: mantissa-sandbox
+          path: packaging/windows/sandbox/target/release/mantissa-sandbox.exe
+          retention-days: 30

@@ -8,7 +8,7 @@ import {mcpOn} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
         regenerate, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
 import {codeBlock, markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
-import {copiesHtml, errorHtml, inTrace, madeHtml, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
+import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
 import {MS, loadModels} from "./models.js";
 import {CODING_IDEAS} from "./turbo-core.js";
@@ -131,7 +131,8 @@ function answerHtml(m, streaming) {
   // the copies its tools changed, under it, wherever the calls were made (serve/workspace.py)
   // (the files it made once the answer is done, all of them when its "+N" was clicked)
   const copies = (streaming ? "" : madeHtml(m, madeAll.has(m))) + (m.tools || []).map((t, k) => copiesHtml(t, k)).join("");
-  return answerText(m, streaming) + (copies ? `<div class="copies">${copies}</div>` : "");
+  const asks = (m.tools || []).map((t, k) => askHtml(t, k)).join("");   // (a command waiting for a click, last)
+  return answerText(m, streaming) + (copies ? `<div class="copies">${copies}</div>` : "") + asks;
 }
 function answerText(m, streaming) {
   const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => !inTrace(m, t));
@@ -199,9 +200,21 @@ class Answer extends Component {
       const m = this.props.m;
       if (b.dataset.a === "copy-diff" || b.dataset.a === "copy-put") { this.onCopy(b); return; }
       if (b.dataset.a === "made-open") { openMade(m, b.dataset.made); return; }
+      if (b.dataset.a.startsWith("ask-")) { this.onAsk(b); return; }
       if (b.dataset.a === "made-more") { if (madeAll.has(m)) madeAll.delete(m); else madeAll.add(m); this.paint(); return; }
       if (b.dataset.a === "copy-error") copyText(m.error || "", true);
       else if (b.dataset.a === "retry") { if (m.lost && m.pending && m.job) resumePending(true); else regenerate(); }
+    };
+    // a command's card: the user's answer to the server, which runs it (or tells the model it may not)
+    this.onAsk = async (b) => {
+      const m = this.props.m, t = m.tools && m.tools[+b.closest("[data-tool]").dataset.tool];
+      const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
+      if (!t || !t.ask || !chat || t.ask.sent) return;
+      const answer = b.dataset.a.slice(4);
+      t.ask.sent = answer;
+      this.paint();
+      try { await api("api/files/answer", {method: "POST", body: {chat: chat.id, path: t.id, answer}}); }
+      catch (e) { t.ask.sent = null; this.paint(); toast("error", "Not sent", e.message); }
     };
     // a copy the model changed in the chat's folder: its differences, and the copy written over its original (a click)
     this.onCopy = async (b) => {
