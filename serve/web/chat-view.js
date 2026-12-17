@@ -6,7 +6,7 @@ import {SPRITE, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, time
 import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
 import {mcpOn} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
-        regenerate, removeAttachment, resumePending, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
+        regenerate, removeAttachment, resumePending, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter, RATE_WINDOW_MS} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {errorHtml, inTrace, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
@@ -229,7 +229,7 @@ class Answer extends Component {
     if (m.error) html += errorHtml(m, last && !S.busy);
     patchHtml(body, html);
     body.classList.toggle("is-streaming", streaming && !!m.text);
-    // as Lumo: "Writing · 698 tokens · 44 tok/s" under the answer being written
+    // as Lumo: "Writing · 698 tokens · 44 tok/sec now" under the answer being written (the speed right now; the mean once done)
     const ls = streaming && !m.error && m.text ? liveSpeed(m) : null, line = this.liveEl;
     line.hidden = !ls;
     if (ls && line._t !== ls) { line._t = ls; line.lastChild.innerHTML = numsHtml(ls); }
@@ -243,7 +243,7 @@ class Answer extends Component {
     const key = sp ? JSON.stringify(sp) : "";
     if (sp && el.dataset.key !== key) {
       el.dataset.key = key;
-      // as Lumo: "2 min ago · 6,911 tokens · 56 tok/sec", plain text after the buttons (the age kept current by tickAges)
+      // as Lumo: "2 min ago · 6,911 tokens · 56 tok/sec avg", plain text after the buttons (the age kept current by tickAges)
       el.firstChild.innerHTML = `${m.time ? `<span class="msg-speed-ago" data-t="${m.time}">${esc(agoText(m.time))}</span> · ` : ""}${esc(sp.text)}`;
       el.lastChild.replaceChildren(...sp.rows.map((r) => {
         if (!r) { const d = document.createElement("div"); d.className = "speed-rule"; return d; }
@@ -264,7 +264,7 @@ class Answer extends Component {
     return html`<article class="answer" data-id=${this.props.m.id}>
       <div class="think" hidden ref=${(e) => { this.det = e; }} onClick=${this.onThink}></div>
       <div class="answer__body prose" ref=${(e) => { this.body = e; }} onClick=${this.onBody}></div>
-      <div class="reply-speed live" hidden ref=${(e) => { this.liveEl = e; }}><span class="spin" aria-hidden="true"></span><span class="reply-speed__word">Writing</span><span class="reply-speed__nums num"></span></div>
+      <div class="reply-speed live" hidden title="Speed over the last few seconds. The average shows when the answer is done." ref=${(e) => { this.liveEl = e; }}><span class="spin" aria-hidden="true"></span><span class="reply-speed__word">Writing</span><span class="reply-speed__nums num"></span></div>
       <div class="answer__actions" ref=${(e) => { this.acts = e; }}>
         <button type="button" class="icon-btn icon-btn--sm" data-a="copy" aria-label="Copy the answer" title="Copy" onClick=${this.copy}><${Icon} name="copy" sm/></button>
         <button type="button" class="icon-btn icon-btn--sm" data-a="regen" aria-label="Write this answer again" title="Regenerate" onClick=${regenerate}><${Icon} name="refresh" sm/></button>
@@ -298,24 +298,34 @@ function rateText(sp) {
   const r = sp.rate || (sp.secs >= 0.5 && sp.tokens >= 2 ? sp.tokens / sp.secs : null);
   return r ? `${fmt(r, r < 10 ? 1 : 0)} tok/sec` : null;
 }
+// the answer being written: how fast right now, not its mean so far - the engine's live rate when it is the one answer
+// running, else the stream's tokens over its last few seconds (chats.js keeps them in m._w); null under half a second
+// of samples or a single token. The whole answer's mean is the bar's figure once it is done.
+function liveRate(m, one, live) {
+  if (one && live.tok_s) return live.tok_s;
+  const w = m._w;
+  if (!w || w.length < 2) return null;
+  const [t0, n0] = w[0], [t1, n1] = w[w.length - 1];
+  // (a pause, a tool running: the window runs on to now, so the figure falls instead of holding its last value)
+  const secs = (Math.max(t1, Math.min(performance.now(), t0 + RATE_WINDOW_MS)) - t0) / 1000;
+  return secs >= 0.5 && n1 - n0 >= 1 ? (n1 - n0) / secs : null;
+}
 // the answer being written: its tokens so far (the engine's count when it is the one answer running, else the stream's)
-// and how fast - the engine's live rate, else the tokens over the time since the first; null before the first token
+// and how fast right now; null before the first token
 function liveSpeed(m) {
   const live = (S.metrics && S.metrics.live) || {}, one = live.state === "generating" && (live.active || 1) === 1;
   const n = one && live.generated ? Math.max(live.generated, m._n || 0) : m._n;
   if (!n) return null;
-  const secs = m._t0 ? (performance.now() - m._t0) / 1000 : 0;
-  const rate = rateText({tokens: n, secs, rate: one ? live.tok_s : null});
-  return rate ? `${tokensText(n)} · ${rate}` : tokensText(n);
+  const r = liveRate(m, one, live);
+  return r ? `${tokensText(n)} · ${fmt(r, r < 10 ? 1 : 0)} tok/sec now` : tokensText(n);
 }
 // the reasoning being written: its tokens so far (the engine's count while it is the one answer running and nothing
-// else is written yet, else the stream's) and how fast - for the live card
+// else is written yet, else the stream's) and how fast right now - for the live card
 function thinkTokens(m) {
   const live = (S.metrics && S.metrics.live) || {}, one = live.state === "generating" && (live.active || 1) === 1;
   const n = one && live.generated && !m.text ? Math.max(live.generated, m._nr || 0) : m._nr;
   if (!n) return null;
-  const secs = m._t0 ? (performance.now() - m._t0) / 1000 : 0;
-  return {n, rate: secs >= 0.5 && n >= 2 ? (one && live.tok_s) || n / secs : null};
+  return {n, rate: liveRate(m, one, live)};
 }
 // what the bar shows ("698 tokens · 44 tok/sec") and the rows of its details: the reasoning and the answer, the speed;
 // then the question read and the whole turn's time, under a rule. An answer saved before keeps its old line.
@@ -332,19 +342,19 @@ export function speedView(m) {
     const rd = parts.map((t) => /^read ([\d.,\s]+) new prompt tokens in ([\d.,]+) s/i.exec(t)).find(Boolean);
     const tokens = num(n[1]), rateT = r ? `${r[1]} tok/sec` : null;
     const rows = [["Answer", tokensText(tokens)]];
-    if (rateT) rows.push(["Speed", rateT]);
+    if (rateT) rows.push(["Average speed", rateT]);
     if (rd) rows.push(null, ["Reading the question", `${tokensText(num(rd[1]))} · ${rd[2]} s`]);    // (null: the rule)
-    return {text: rateT ? `${tokensText(tokens)} · ${rateT}` : tokensText(tokens), rows};
+    return {text: rateT ? `${tokensText(tokens)} · ${rateT} avg` : tokensText(tokens), rows};
   }
   const rate = rateText(sp), reasoning = Math.min(sp.reasoning || 0, sp.tokens);
   const read = sp.promptSecs > 0 ? (sp.promptTokens != null ? `${tokensText(sp.promptTokens)} · ${secondsText(sp.promptSecs)}`
                                                               : secondsText(sp.promptSecs)) : null;
   const first = [reasoning > 0 ? ["Reasoning", tokensText(reasoning)] : null, ["Answer", tokensText(sp.tokens - reasoning)],
-                 rate ? ["Speed", rate] : null];
+                 rate ? ["Average speed", rate] : null];
   const second = [read ? ["Reading the question", read] : null,
                   sp.totalSecs > 0 ? ["Total time", secondsText(sp.totalSecs)] : null];
   const rule = second.some(Boolean) ? [0] : [];
-  return {text: rate ? `${tokensText(sp.tokens)} · ${rate}` : tokensText(sp.tokens),
+  return {text: rate ? `${tokensText(sp.tokens)} · ${rate} avg` : tokensText(sp.tokens),
           rows: [...first.filter(Boolean), ...rule.map(() => null), ...second.filter(Boolean)]};
 }
 
@@ -484,7 +494,7 @@ function ModelStrip() {
         ${h.max_context || tok || h.model ? html`<span class="cstrip__facts num">
           ${h.max_context ? html`<span class="cstrip__fact"><b>${ctxfmt(h.max_context)}</b><span class="cstrip__wide"> context</span></span>` : null}
           ${h.model ? html`<span class="cstrip__fact cstrip__wide">Images <b>${h.images ? "on" : "off"}</b></span>` : null}
-          ${tok ? html`<span class="cstrip__fact" title="The last answer's speed"><b>${fmt(tok, tok < 10 ? 1 : 0)}</b> tok/s</span>` : null}
+          ${tok ? html`<span class="cstrip__fact" title="The last answer's average speed"><b>${fmt(tok, tok < 10 ? 1 : 0)}</b> tok/s</span>` : null}
         </span>` : null}</span>
     </span>
     <button type="button" class="cstrip__switch" onClick=${() => showView("models")} aria-label="Switch model">

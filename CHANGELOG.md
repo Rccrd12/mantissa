@@ -23,6 +23,10 @@ the MTP drafter and with Auto.
 prompt, the value first on the next) instead of all of one's prompts and then all of the other's, so a GPU clock that
 drifts or an expert cache that has just learned the prompt favours neither side.
 
+**The speed under an answer being written is the speed right now.** It reads "tok/sec now" and covers the last 5
+seconds, also with several answers running at once, where it was the mean since the first token. The figure under a
+finished answer is its average and says so: "tok/sec avg", "Average speed" in its details.
+
 **"session state allocation failed" says what it needed.** The engine's line now gives the VRAM the session needed for
 the context and the VRAM free, and what to lower. The failure in the logs came from 2.0.2 reloading an 8 GB card at a
 1M-token context with every KV cell in VRAM; since 2.0.3 that context streams its KV from RAM and starts.

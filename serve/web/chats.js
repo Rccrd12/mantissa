@@ -364,6 +364,8 @@ export const focusInput = () => setTimeout(() => { const t = document.getElement
 
 // ------------------------------------------------------------------ an answer, streamed
 const TOOL_ROUND_SEP = "\n\n";
+// the live speed's window: the last 5 s, as the engine's own live rate (RATE_WINDOW_S in serve/server.py)
+export const RATE_WINDOW_MS = 5000;
 // a tool event from the stream (the `strata_mcp` field of a chunk)
 function onTool(m, x) {
   if (x.event === "limit") { m.limit = x.max_rounds; return; }
@@ -425,7 +427,7 @@ export async function answer(resumeJob = null) {
     m = messages[messages.length - 1];
     blank = () => Object.assign(m, {text: "", reasoning: "", tools: []});
     Object.assign(m, {error: undefined, errorAfter: undefined, meta: undefined, speed: undefined,
-                      stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _th0: undefined});
+                      stopped: undefined, _n: undefined, _nr: undefined, _t0: undefined, _w: undefined, _th0: undefined});
   } else {
     // (level: the thinking level it was asked with, for its reasoning's card)
     m = {id: uid(), role: "assistant", text: "", reasoning: "", time: Date.now(), level: thinkingOf(chat)};
@@ -516,7 +518,12 @@ export async function answer(resumeJob = null) {
         const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
         if (d.reasoning_content || d.content) {               // (the line under the answer being written: its tokens so far)
           m._n = (m._n || 0) + 1;
-          if (!m._t0) m._t0 = performance.now();
+          const now = performance.now();
+          if (!m._t0) m._t0 = now;
+          // (and the last few seconds of it, for the live speed: the oldest sample past the window stays as its start)
+          const w = m._w || (m._w = []);
+          w.push([now, m._n]);
+          while (w.length > 2 && w[1][0] <= now - RATE_WINDOW_MS) w.shift();
         }
         if (d.reasoning_content) {
           if (!firstAt) firstAt = performance.now();
@@ -607,7 +614,7 @@ export async function answer(resumeJob = null) {
   for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
   const secs = firstAt ? (performance.now() - firstAt) / 1000 : 0;
   m.meta = answerMeta(m, n, secs);
-  delete m._n; delete m._nr; delete m._t0; delete m._th0;
+  delete m._n; delete m._nr; delete m._t0; delete m._w; delete m._th0;
   m.speed = n ? speedOf(m, n, secs, usage, !resumeJob) : undefined;
   if (keep) m.lost = true;                         // (pending and its id stay: resumePending(true) takes it up later)
   else { delete m.pending; delete m.job; delete m.lost; }
