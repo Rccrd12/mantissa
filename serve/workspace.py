@@ -797,20 +797,40 @@ class Workspace:
         else:
             subprocess.Popen(["xdg-open", str(full)])
 
-    def put_back(self, copy: str) -> dict:
-        """The copy over its original, after the user's click."""
+    @property
+    def backups(self) -> Path:
+        """Where the originals go before a copy is written over them: beside the chat's folder, never in it."""
+        return self.dir.with_name(self.dir.name + ".backup")
+
+    def put_back(self, copy: str, force: bool = False) -> dict:
+        """The copy over its original, after the user's click.  The original is saved first, with the date
+        (`backups`); one changed since the copy was made is left alone unless `force` (the user saw it and said yes):
+        {"conflict": True} then, and nothing is written."""
+        import time
         e = self._entry(copy)
         full, _ = self.inside(copy)
         original = Path(e["original"])
         if is_sensitive(original, self.private):
             raise WorkspaceError("Mantissa never writes there.")
         data = full.read_bytes()
-        if not original.exists():
+        backup = None
+        if original.is_file():
+            now = _hash_of(original)
+            if not force and e.get("hash") and now is not None and now != e["hash"] and now != fnv(data):
+                return {"conflict": True, "original": str(original)}
+            stamp, n = time.strftime("%Y-%m-%d %H.%M.%S"), 1
+            backup = self.backups / stamp / PurePath(e["copy"])
+            while backup.exists():                     # (two in the same second: neither lost)
+                n += 1
+                backup = self.backups / f"{stamp} ({n})" / PurePath(e["copy"])
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(original, backup)
+        elif not original.exists():
             original.parent.mkdir(parents=True, exist_ok=True)
         original.write_bytes(data)
         h = fnv(data)
         self.save_manifest([dict(x, hash=h) if x["copy"] == e["copy"] else x for x in self.manifest()])
-        return {"original": str(original), "bytes": len(data)}
+        return {"original": str(original), "bytes": len(data), **({"backup": str(backup)} if backup else {})}
 
 
 def diff_numbered(before: str, after: str):
@@ -878,6 +898,7 @@ class Workspaces:
         """The chat is deleted: its folder and its manifest go with it."""
         w = self.of(chat)
         shutil.rmtree(w.dir, ignore_errors=True)
+        shutil.rmtree(w.backups, ignore_errors=True)
         w.manifest_path.unlink(missing_ok=True)
 
 
@@ -892,6 +913,7 @@ class _Asks:
     def __init__(self):
         import threading
         self.lock, self.waiting, self.allowed = threading.Lock(), {}, set()   # allowed: chats said Allow for this chat
+        self.tools_allowed = set()                 # (chat, MCP tool) said Allow for this chat
 
     def open(self, chat: str, call: str):
         import threading
@@ -939,9 +961,14 @@ class ChatTools:
     """One web app request's tools for the server's tool loop (server.py run_with_mcp): the MCP hub's when it offers any,
     and the chat's folder of copies.  It answers as McpHub does: `settings`, `routes()`, `call()`."""
 
-    def __init__(self, hub, workspaces: Workspaces | None, chat: str | None, may_copy: bool, commands: bool = False):
+    def __init__(self, hub, workspaces: Workspaces | None, chat: str | None, may_copy: bool, commands: bool = False,
+                 mode: str = "ask", agent=None, asks_tools: bool = True):
+        from serve import agent as A
         self.hub, self.workspaces, self.chat, self.may_copy = hub, workspaces, chat, may_copy
-        self.commands = commands and self.workspaces is not None and bool(chat)
+        self.mode = A.mode_of(mode)                # the chat's permissions: chat, ask or run (serve/agent.py)
+        self.agent = agent                         # the plan and the guards the tool loop asks (run_with_mcp)
+        self.asks_tools = asks_tools               # (an app that sends no permissions: MCP tools run as they always did)
+        self.commands = commands and self.workspaces is not None and bool(chat) and self.mode != "chat"
         self.call_id, self.asking = None, None   # the call running, and the card it waits on (run_with_mcp shows it)
         rounds = int(hub.settings["max_rounds"]) if hub is not None else 0
         self.settings = {"max_rounds": max(rounds, MAX_ROUNDS) if self.files_on else rounds}
@@ -951,12 +978,34 @@ class ChatTools:
         return self.workspaces is not None and bool(self.chat)
 
     def routes(self) -> dict:
+        from serve import agent as A
         out = dict(self.hub.routes()) if self.hub is not None else {}
+        if self.mode == "chat":                    # Chat reads only: of the MCP tools, those that say they only read
+            out = {n: r for n, r in out.items() if self.hub.read_only(n)}
         if self.files_on:
-            out.update({n: (_Files, n) for n in NAMES})
+            out.update({n: (_Files, n) for n in NAMES if not (self.mode == "chat" and n in CHANGES)})
         if self.commands:
             out[RUN] = (_Files, RUN)
+        if self.agent is not None:
+            out[A.PLAN] = (_Files, A.PLAN)
         return out
+
+    def _card(self, card: dict, cancel=None) -> str | None:
+        """Waits for the user's click on a card (the tool loop shows `asking`): the answer, or None."""
+        import time
+        call = self.call_id or f"c{int(time.monotonic() * 1000)}"
+        w = ASKS.open(self.chat, call)
+        self.asking = card
+        try:
+            waited = 0.0
+            while not w["event"].wait(0.5):
+                waited += 0.5
+                if (cancel is not None and cancel.is_set()) or waited >= ASK_WAIT_S:
+                    break
+        finally:
+            self.asking = None
+            ASKS.close(self.chat, call)
+        return w["answer"]
 
     def begin(self, call_id: str):
         """The tool loop names the call it is about to run (a command's card is answered by it)."""
@@ -978,20 +1027,11 @@ class ChatTools:
             command = sandbox.checked_command(command)
         except ValueError as e:
             return out(False, f"error: {e}")
-        if sandbox.needs_card("ask", internet, self.chat in ASKS.allowed):
-            call = self.call_id or f"c{int(t0 * 1000)}"
-            w = ASKS.open(self.chat, call)
-            self.asking = {"command": command, "reason": reason[:300], "internet": internet}
-            try:
-                waited = 0.0
-                while not w["event"].wait(0.5):
-                    waited += 0.5
-                    if (cancel is not None and cancel.is_set()) or waited >= ASK_WAIT_S:
-                        break
-            finally:
-                self.asking = None
-                ASKS.close(self.chat, call)
-            if w["answer"] not in ("once", "chat"):
+        # Ask: a command in the sandbox runs without a card (the copies only, no internet); one that wants the internet
+        # asks every time.  Run never asks.  (serve/agent.py)
+        if internet and self.mode != "run":
+            answer = self._card({"command": command, "reason": reason[:300], "internet": internet}, cancel)
+            if answer not in ("once", "chat"):
                 return out(False, "The user didn't allow this command: it didn't run. Don't run it another way; ask "
                                   "the user, or go on without it.")
         ws = self.workspaces.of(self.chat)
@@ -1019,6 +1059,32 @@ class ChatTools:
         return out(ran.ok, text, files)
 
     def call(self, name: str, arguments, cancel=None) -> dict:
+        import time
+        from serve import agent as A
+        t0 = time.monotonic()
+
+        def out(ok, text, **more):
+            return {"ok": ok, "text": text, "chars": len(text), "truncated": False,
+                    "ms": int((time.monotonic() - t0) * 1000), **more}
+        if name == A.PLAN and self.agent is not None:
+            steps = A.plan_from_input(arguments)
+            if not steps:
+                return out(False, "error: give the plan as a list of {step, status}.")
+            return out(True, "The plan is shown to the user.", plan=steps)
+        if self.mode == "chat" and (name in CHANGES or name == RUN):
+            return out(False, "error: the chat's permissions are Chat: you can't change files or run commands. Make "
+                              "the plan with update_plan and tell the user they can start it.")
+        if (self.hub is not None and name not in NAMES and name != RUN and self.mode == "ask" and self.asks_tools
+                and not self.hub.read_only(name) and (self.chat, name) not in ASKS.tools_allowed):
+            # an MCP tool that acts outside the copies, with the user's rights: the user's click first
+            s, tool = self.hub.routes().get(name, (None, name))
+            answer = self._card({"tool": tool, "server": s.name if s else None, "name": name,
+                                 "arguments": arguments if isinstance(arguments, dict) else {}}, cancel)
+            if answer not in ("once", "chat"):
+                return out(False, "The user didn't allow this tool: it didn't run. Don't try it another way; ask the "
+                                  "user, or go on without it.")
+            if answer == "chat":                       # Allow for this chat: this tool, until Mantissa quits
+                ASKS.tools_allowed.add((self.chat, name))
         if self.commands and name == RUN:
             return self.run_command(arguments if isinstance(arguments, dict) else {}, cancel)
         if self.files_on and name in NAMES:

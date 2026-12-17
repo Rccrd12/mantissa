@@ -37,6 +37,25 @@ export function setThinking(level) {
   emit();
   updateCtxMeter();
 }
+// the chat's permissions (the box's word left of Thinking): chat reads and plans, ask asks before anything leaves the
+// copies (the internet, an MCP tool that acts), run never asks - putting a copy back is always the user's click
+export const MODES = ["chat", "ask", "run"];
+export const modeOf = (c = S.current) => (c && MODES.includes(c.mode) ? c.mode : "ask");
+export function setMode(mode, c = S.current) {
+  c.mode = mode;
+  if (c.messages.length) persist(c);
+  emit();
+  updateCtxMeter();
+}
+// the plan still open in this chat: the last answer's, while one of its steps isn't done (serve/agent.py)
+export function openPlan(c) {
+  for (let i = c.messages.length - 1; i >= 0; i--) {
+    const m = c.messages[i];
+    if (m.role !== "assistant" || !m.plan) continue;
+    return m.plan.some((s) => s.status !== "completed") ? m.plan : null;
+  }
+  return null;
+}
 const slim = (c) => ({...c, messages: c.messages.map((m) => ({...m, images: (m.images || []).map((i) => ({name: i.name}))}))});
 const FALLBACK = "mantissa.chats-fallback";
 function saveFallback() {
@@ -332,6 +351,7 @@ export function updateCtxMeter() {
     const body = {messages: apiMessages(c, msgs, true), reasoning_effort: thinkingOf(c)};
     if (mcpOn()) body.strata_mcp = true;
     if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: c.id});   // the chat's folder of copies counts too
+    body.strata_permissions = modeOf(c);
     const key = JSON.stringify(body);
     if (key === ctxKey && S.ctx.tokens != null) return;
     const seq = ++ctxSeq;
@@ -378,18 +398,31 @@ const TOOL_ROUND_SEP = "\n\n";
 // a tool event from the stream (the `strata_mcp` field of a chunk)
 function onTool(m, x) {
   if (x.event === "limit") { m.limit = x.max_rounds; return; }
+  if (x.event === "plan") { m.plan = x.plan; return; }    // a list in the answer, taken as its plan
+  if (x.event === "guard") {                     // a turn put right by the server: a line where it happened
+    if (x.kind === "plan") return;               // (its check of the plan: unseen)
+    if (!x.keep) m.text = m.text.slice(0, m._afterTools || 0);   // (a call written as text: not shown)
+    if (m.text.trim()) m.text = m.text.trimEnd() + TOOL_ROUND_SEP;   // (what it writes next: a paragraph of its own)
+    m.notes = [...(m.notes || []), {kind: x.kind, at: m.text.length}];
+    return;
+  }
   m.tools = m.tools || [];
   let t = m.tools.find((y) => y.id === x.id);
   if (!t) { t = {id: x.id, name: x.name, at: m.text.length, rat: m.reasoning.length, state: "writing"}; m.tools.push(t); }
   if (x.event === "call") {
     Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
-  } else if (x.event === "ask") {                // a command waiting for the user's click (serve/workspace.py)
-    t.ask = {command: x.command, reason: x.reason, internet: !!x.internet, running: !!x.running};
+  } else if (x.event === "stuck") {              // the same call, the same result, three times
+    t.stuck = true;
+  } else if (x.event === "ask") {                // a command or an MCP tool waiting for the user's click (serve/workspace.py)
+    t.ask = x.tool ? {tool: x.tool, server: x.server, arguments: x.arguments || {}}
+      : {command: x.command, reason: x.reason, internet: !!x.internet, running: !!x.running};
   } else if (x.event === "result") {
     delete t.ask;
     Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms,
                       state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
     if (x.files) t.files = x.files;                // the copies it touched: [kind, copy, original]
+    if (x.plan) { m.plan = x.plan; t.plan = true; }   // update_plan: the plan's card, not a tool row
+    m._afterTools = m.text.length;
   }
 }
 function answerMeta(m, n, secs) {
@@ -471,6 +504,9 @@ export async function answer(resumeJob = null) {
     // the chat's own folder, where the model works on copies of this PC's files (serve/workspace.py)
     // (Settings > Global instructions > Files off: no file tools, no commands, no note about them)
     if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: chat.id});
+    body.strata_permissions = modeOf(chat);        // what its tools may do without asking (serve/agent.py)
+    const plan = openPlan({messages: messages.slice(0, -1)});
+    if (plan) body.strata_plan = plan;             // the plan it is working through, carried to this turn
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;
@@ -664,6 +700,17 @@ export async function send() {
   store.set("current-chat", c.id);
   focusInput();
   await answer();
+}
+// a message of the app's own, sent as the user's (Start the plan, Continue): what they were typing stays in the box
+export function sendNow(text) {
+  if (S.busy || S.reload || S.editIndex != null) return;
+  const draft = S.draft, files = S.attachments;
+  S.draft = text;
+  S.attachments = [];
+  send();                                          // (it takes the box's text before its first await)
+  S.draft = draft;
+  S.attachments = files;
+  emit();
 }
 export function regenerate() {
   const ms = S.current.messages;

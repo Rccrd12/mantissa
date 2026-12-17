@@ -451,6 +451,39 @@
 .ask__foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ask__note { flex: 1; min-width: 160px; font-size: 12px; color: var(--st-ink-muted); }
 .ask__sent { font-size: 12.5px; font-weight: 650; color: var(--st-ink-soft); }
+.ask--stuck { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--st-warn-text) 45%, transparent); }
+.ask--stuck .ask__head > .st-icon { color: var(--st-warn-text); }
+.ask--stuck .ask__foot, .ask--limit .ask__foot { margin-top: 6px; }
+.ask--limit { box-shadow: inset 0 0 0 1px var(--st-line); }
+.ask--limit .ask__foot { margin-top: 0; }
+/* two copies or more changed: one review for all of them */
+.review-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px 0 2px; font-size: 13px; color: var(--st-ink-soft); }
+.review-bar span { flex: 1; min-width: 200px; }
+.review { display: flex; flex-direction: column; gap: 8px; }
+.review__intro { margin: 0 0 4px; font-size: 13px; color: var(--st-ink-muted); }
+.review__row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 10px; border-radius: 10px; background: var(--st-inset); }
+.review__pick { flex: 1; min-width: 0; display: flex; align-items: center; gap: 9px; font-size: 13.5px; cursor: pointer; }
+.review__name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--st-font-mono); font-size: 12.5px; }
+.review__row .copy__diff { flex-basis: 100%; margin: 4px 0 0; max-height: 260px; overflow: auto; }
+/* a turn the server put right: one quiet line where it happened */
+.guard-note { display: flex; align-items: center; gap: 7px; margin: 8px 0; font-size: 12.5px; color: var(--st-warn-text); }
+.guard-note .st-icon { flex: none; width: 14px; height: 14px; }
+/* the model's plan, at the top of its answer: its steps done, under way, to do, and how far it is */
+.plan { margin: 0 0 12px; padding: 10px 14px 12px; border-radius: var(--mt-r-card, 12px); background: var(--st-inset);
+        box-shadow: inset 0 0 0 1px var(--st-line); font-size: 13.5px; }
+.plan__head { display: flex; align-items: center; gap: 10px; color: var(--st-ink-muted); font-size: 12.5px; }
+.plan__head b { color: var(--st-ink); font-size: 13.5px; font-weight: 600; }
+.plan__bar { flex: 1; height: 4px; border-radius: 2px; background: var(--st-fill); overflow: hidden; }
+.plan__bar i { display: block; height: 100%; background: var(--st-ok-text); transition: width 300ms var(--st-ease); }
+.prose .plan__steps { margin: 8px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 5px; }
+.prose .plan__step { display: flex; align-items: baseline; gap: 9px; margin: 0; padding: 0; color: var(--st-ink-muted); line-height: 1.45; }
+.plan__step::before { content: none; }
+.plan__mark { flex: none; width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid currentColor; transform: translateY(1px); }
+.plan__step--done { text-decoration: line-through; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); }
+.plan__step--done .plan__mark { border-color: var(--st-ok-text); background: var(--st-ok-text); }
+.plan__step--now { color: var(--st-ink); font-weight: 500; }
+.plan__step--now .plan__mark { border-color: var(--st-accent-text); background: var(--st-accent-text); }
+.plan__foot { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
 .made-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; }
 .made-row > .made { margin: 0; }
 .made-row.is-long { max-height: 204px; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; }
@@ -554,6 +587,23 @@
                  transition: background 120ms var(--st-ease), color 120ms var(--st-ease), border-color 120ms var(--st-ease); }
 .composer__btn:active:not(:disabled) { box-shadow: var(--mt-ctl-press, none); }
 .composer__btn:hover, .composer__btn[aria-expanded="true"] { background: var(--mt-ctl-bg-hover, var(--st-fill-hover)); color: var(--st-ink); }
+/* the chat's permissions, left of the thinking level: Chat, Ask or Run (on one row the text takes its place) */
+.mode-anchor.is-hidden { display: none; }
+.mode-word { display: inline-flex; align-items: center; height: 38px; padding: 0 9px; border: 1px solid transparent; border-radius: 10px;
+             background: transparent; color: var(--st-ink-soft); font-size: 13.5px; font-weight: 600; white-space: nowrap;
+             transition: background 120ms var(--st-ease), color 120ms var(--st-ease); }
+.mode-word:hover, .mode-word[aria-expanded="true"] { background: var(--mt-quiet-hover, var(--st-fill-hover)); }
+.mode-word[aria-expanded="true"] { border-color: var(--mt-ctl-bd, var(--st-line-strong)); }
+.mode-word--chat, .mode-item--chat .mode-item__word { color: var(--st-info-text, #7dd3fc); }
+.mode-word--run, .mode-item--run .mode-item__word { color: var(--st-warn-text, #fcd34d); }
+.mode-item { align-items: flex-start; padding: 8px 9px; }
+.mode-item__word { flex: none; width: 34px; padding-top: 1px; font-weight: 600; font-size: 13px; color: var(--st-ink-soft); }
+.mode-item .menu__label { white-space: normal; }
+.mode-item .menu__check { margin-top: 2px; }
+.mode-foot { margin: 4px -5px 0; padding: 8px 14px 4px; border-top: 1px solid var(--mt-edge); font-size: 12px; color: var(--st-ink-muted); }
+.mode-sub { padding: 2px 0 0 4px; }
+.menu__chev { width: 14px; height: 14px; transform: rotate(-90deg); transition: transform 120ms var(--st-ease); }
+.menu__chev.is-open { transform: none; }
 /* the thinking level: its speedometer filled up to it, "Thinking", the level */
 .think-chip { display: inline-flex; align-items: center; gap: 7px; height: 38px; padding: 0 12px 0 10px; border: 1px solid transparent;
               border-radius: 10px; background: transparent; color: var(--st-ink-muted); font-size: 13.5px; font-weight: 500; white-space: nowrap;
