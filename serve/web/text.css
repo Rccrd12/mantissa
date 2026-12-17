@@ -372,7 +372,7 @@ math.mx .mx-cancel.mx-sout {
 .mt-plot__on { fill: var(--c); stroke: var(--st-card); stroke-width: 2.5; }
 .mt-plot__c0 { --c: var(--st-accent); } .mt-plot__c1 { --c: var(--st-info); } .mt-plot__c2 { --c: var(--st-ok); }
 .mt-plot__c3 { --c: var(--st-warn); } .mt-plot__c4 { --c: var(--st-danger); } .mt-plot__c5 { --c: var(--st-ink-soft); }
-.mt-plot__pill { position: absolute; top: -6px; display: flex; align-items: center; gap: 8px; padding: 5px 10px;
+.mt-plot__pill { position: absolute; top: 0; z-index: 2; display: flex; align-items: center; gap: 8px; padding: 5px 10px;
                  border-radius: var(--st-r-pill); background: var(--st-surface); box-shadow: var(--st-shadow-soft);
                  font-family: var(--st-font-mono); font-size: 11.5px; color: var(--st-ink); white-space: nowrap;
                  font-variant-numeric: tabular-nums; pointer-events: none; }

@@ -281,7 +281,7 @@ export function renderMantissaPlot(plot: Plot, ctx: RichContext, key: string): H
     e.preventDefault();
   });
 
-  // the reading under the pointer: a hairline and the curves' dots there, the values in a pill above
+  // the reading under the pointer: a hairline and the curves' dots there, the values in a pill beside the point read
   const reading = (r: DOMRect, px: number, py: number) => {
     const cursor = svg.querySelector(".mt-plot__cursor");
     if (!cursor) return;
@@ -290,7 +290,9 @@ export function renderMantissaPlot(plot: Plot, ctx: RichContext, key: string): H
     const near = points.find((p) => Math.hypot(X(p.x) - px, Y(p.y) - py) < 10);
     cursor.replaceChildren(el("line", { x1: near ? X(near.x) : px, x2: near ? X(near.x) : px, y1: PAD.top, y2: PAD.top + ph, class: "mt-plot__hair" }));
     const rows: string[] = [];
+    let at = py;                                       // (the height the pill goes by: the point read, else the pointer)
     if (near) {
+      at = Y(near.y);
       cursor.append(el("circle", { cx: X(near.x), cy: Y(near.y), r: 5, class: `mt-plot__on mt-plot__c${near.curve % COLOURS}` }));
       rows.push(`<b>${KIND[near.kind]}</b> ${num(near.x, xs / 100)}, ${num(near.y, ys / 100)}`);
     } else {
@@ -300,7 +302,10 @@ export function renderMantissaPlot(plot: Plot, ctx: RichContext, key: string): H
         let y = NaN;
         try { y = c.expr.evaluate(scope); } catch { /* no value */ }
         if (!Number.isFinite(y)) return;
-        if (y >= view.y[0] && y <= view.y[1]) cursor.append(el("circle", { cx: px, cy: Y(y), r: 4.5, class: `mt-plot__on mt-plot__c${i % COLOURS}` }));
+        if (y >= view.y[0] && y <= view.y[1]) {
+          cursor.append(el("circle", { cx: px, cy: Y(y), r: 4.5, class: `mt-plot__on mt-plot__c${i % COLOURS}` }));
+          if (rows.length === 1) at = Y(y);           // (the first curve shown)
+        }
         rows.push(`<i class="mt-plot__c${i % COLOURS}"></i>${plot.curves.length > 1 ? "" : "<b>y</b> "}${num(y, ys / 100)}`);
       });
     }
@@ -309,6 +314,9 @@ export function renderMantissaPlot(plot: Plot, ctx: RichContext, key: string): H
     pill.hidden = false;
     const left = ((near ? X(near.x) : px) / geo.W) * r.width;
     pill.style.left = `${Math.max(4, Math.min(r.width - pill.offsetWidth - 4, left - pill.offsetWidth / 2))}px`;
+    // above the point, or below it where the top of the chart leaves no room
+    const y = (at / geo.H) * r.height, tall = pill.offsetHeight;
+    pill.style.top = `${y - tall - 14 >= 0 ? y - tall - 14 : Math.min(r.height - tall, y + 14)}px`;
   };
   const hide = () => {
     pill.hidden = true;

@@ -950,6 +950,23 @@ function scopeOf(plot: Plot, values: Record<string, number>): Record<string, num
  * from beyond one edge to beyond the other (tan at its poles), instead of a
  * line across.
  */
+/**
+ * Whether a curve jumps between two samples (sign(x), floor(x), a step): the
+ * gap is halved down to a sliver of x and stays as wide, where a steep but
+ * continuous curve (tanh(50x)) closes it. A jump is not drawn as a wall.
+ */
+function jumps(expr: Expr, scope: Record<string, number>, a: number, va: number, b: number, vb: number, span: number): boolean {
+  if (!(Math.abs(vb - va) > span / 50)) return false;
+  for (let k = 0; k < 40 && b - a > 1e-9 * Math.max(1, Math.abs(a)); k++) {
+    const m = (a + b) / 2;
+    scope.x = m;
+    const vm = safe(expr, scope);
+    if (!Number.isFinite(vm)) return true;
+    if (Math.abs(vm - va) > Math.abs(vb - vm)) { b = m; vb = vm; } else { a = m; va = vm; }
+  }
+  return Math.abs(vb - va) > span / 200;
+}
+
 export function tracePlot(plot: Plot, values: Record<string, number>, width: number, height: number, view: View = plot): [number, number][][][] {
   const [x0, x1] = view.x;
   const [y0, y1] = view.y;
@@ -959,20 +976,25 @@ export function tracePlot(plot: Plot, values: Record<string, number>, width: num
     const pieces: [number, number][][] = [];
     let piece: [number, number][] = [];
     let side = 0;
+    let px = NaN, pv = NaN;
     for (let i = 0; i <= n; i++) {
-      scope.x = x0 + ((x1 - x0) * i) / n;
+      const x = x0 + ((x1 - x0) * i) / n;
+      scope.x = x;
       const v = safe(curve.expr, scope);
       if (!Number.isFinite(v)) {
         if (piece.length) pieces.push(piece);
         piece = [];
+        px = pv = NaN;
         continue;
       }
       const now = v > y1 ? 1 : v < y0 ? -1 : 0;
-      if (piece.length && now && side === -now) {
+      if (piece.length && ((now && side === -now) || jumps(curve.expr, scope, px, pv, x, v, y1 - y0))) {
         pieces.push(piece);
         piece = [];
       }
       side = now;
+      px = x;
+      pv = v;
       // Far beyond the box is drawn just beyond it, which the canvas clips.
       const py = Math.min(2 * height, Math.max(-height, height - ((v - y0) / (y1 - y0)) * height));
       piece.push([(width * i) / n, py]);

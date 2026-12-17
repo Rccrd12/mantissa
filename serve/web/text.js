@@ -3771,6 +3771,23 @@ function scopeOf(plot, values) {
   for (const i of plot.inputs) scope[i.name] = values[i.name] ?? i.value;
   return scope;
 }
+function jumps(expr, scope, a, va, b, vb, span) {
+  if (!(Math.abs(vb - va) > span / 50)) return false;
+  for (let k = 0; k < 40 && b - a > 1e-9 * Math.max(1, Math.abs(a)); k++) {
+    const m2 = (a + b) / 2;
+    scope.x = m2;
+    const vm = safe(expr, scope);
+    if (!Number.isFinite(vm)) return true;
+    if (Math.abs(vm - va) > Math.abs(vb - vm)) {
+      b = m2;
+      vb = vm;
+    } else {
+      a = m2;
+      va = vm;
+    }
+  }
+  return Math.abs(vb - va) > span / 200;
+}
 function tracePlot(plot, values, width, height, view = plot) {
   const [x0, x1] = view.x;
   const [y0, y1] = view.y;
@@ -3780,20 +3797,25 @@ function tracePlot(plot, values, width, height, view = plot) {
     const pieces = [];
     let piece = [];
     let side = 0;
+    let px = NaN, pv = NaN;
     for (let i = 0; i <= n; i++) {
-      scope.x = x0 + (x1 - x0) * i / n;
+      const x = x0 + (x1 - x0) * i / n;
+      scope.x = x;
       const v = safe(curve.expr, scope);
       if (!Number.isFinite(v)) {
         if (piece.length) pieces.push(piece);
         piece = [];
+        px = pv = NaN;
         continue;
       }
       const now = v > y1 ? 1 : v < y0 ? -1 : 0;
-      if (piece.length && now && side === -now) {
+      if (piece.length && (now && side === -now || jumps(curve.expr, scope, px, pv, x, v, y1 - y0))) {
         pieces.push(piece);
         piece = [];
       }
       side = now;
+      px = x;
+      pv = v;
       const py = Math.min(2 * height, Math.max(-height, height - (v - y0) / (y1 - y0) * height));
       piece.push([width * i / n, py]);
     }
@@ -6325,21 +6347,26 @@ function renderMantissaPlot(plot, ctx, key) {
     const near = points.find((p) => Math.hypot(X(p.x) - px, Y(p.y) - py) < 10);
     cursor.replaceChildren(el("line", { x1: near ? X(near.x) : px, x2: near ? X(near.x) : px, y1: PAD.top, y2: PAD.top + ph, class: "mt-plot__hair" }));
     const rows = [];
+    let at2 = py;
     if (near) {
+      at2 = Y(near.y);
       cursor.append(el("circle", { cx: X(near.x), cy: Y(near.y), r: 5, class: `mt-plot__on mt-plot__c${near.curve % COLOURS}` }));
       rows.push(`<b>${KIND[near.kind]}</b> ${num(near.x, xs / 100)}, ${num(near.y, ys / 100)}`);
     } else {
       rows.push(`<b>x</b> ${num(x, xs / 100)}`);
       const scope = { ...values, x };
       plot.curves.forEach((c, i) => {
-        let y = NaN;
+        let y2 = NaN;
         try {
-          y = c.expr.evaluate(scope);
+          y2 = c.expr.evaluate(scope);
         } catch {
         }
-        if (!Number.isFinite(y)) return;
-        if (y >= view.y[0] && y <= view.y[1]) cursor.append(el("circle", { cx: px, cy: Y(y), r: 4.5, class: `mt-plot__on mt-plot__c${i % COLOURS}` }));
-        rows.push(`<i class="mt-plot__c${i % COLOURS}"></i>${plot.curves.length > 1 ? "" : "<b>y</b> "}${num(y, ys / 100)}`);
+        if (!Number.isFinite(y2)) return;
+        if (y2 >= view.y[0] && y2 <= view.y[1]) {
+          cursor.append(el("circle", { cx: px, cy: Y(y2), r: 4.5, class: `mt-plot__on mt-plot__c${i % COLOURS}` }));
+          if (rows.length === 1) at2 = Y(y2);
+        }
+        rows.push(`<i class="mt-plot__c${i % COLOURS}"></i>${plot.curves.length > 1 ? "" : "<b>y</b> "}${num(y2, ys / 100)}`);
       });
     }
     cursor.setAttribute("visibility", "visible");
@@ -6347,6 +6374,8 @@ function renderMantissaPlot(plot, ctx, key) {
     pill.hidden = false;
     const left = (near ? X(near.x) : px) / geo.W * r.width;
     pill.style.left = `${Math.max(4, Math.min(r.width - pill.offsetWidth - 4, left - pill.offsetWidth / 2))}px`;
+    const y = at2 / geo.H * r.height, tall = pill.offsetHeight;
+    pill.style.top = `${y - tall - 14 >= 0 ? y - tall - 14 : Math.min(r.height - tall, y + 14)}px`;
   };
   const hide = () => {
     pill.hidden = true;
