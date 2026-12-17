@@ -409,7 +409,8 @@ class Answer extends Component {
         pct: live.prompt_total ? (100 * (live.prompt_read || 0)) / live.prompt_total : null} : null});
     const body = this.body;
     const thinking = state === "live" || state === "wait";
-    let html = !m.text && streaming && thinking ? "" : answerHtml(m, streaming);
+    // (while it thinks, its plan already shows: the steps it does there tick off as they go)
+    let html = !m.text && streaming && thinking ? planHtml(m, false) : answerHtml(m, streaming);
     // an answer stopped, or cut off, before its text says so - and an error goes under what was written, not over it
     if (m.stopped && !m.text && !m.error) {
       html += `<p class="answer__note">${m.reasoning ? "Stopped while thinking. Nothing was written." : "Stopped before it wrote anything."}</p>`;

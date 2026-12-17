@@ -483,6 +483,7 @@
 .plan__step--done .plan__mark { border-color: var(--st-ok-text); background: var(--st-ok-text); }
 .plan__step--now { color: var(--st-ink); font-weight: 500; }
 .plan__step--now .plan__mark { border-color: var(--st-accent-text); background: var(--st-accent-text); }
+.plan--done .plan__mark { border-color: var(--st-ok-text); background: var(--st-ok-text); }
 .plan__foot { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
 .made-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; }
 .made-row > .made { margin: 0; }

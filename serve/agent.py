@@ -42,10 +42,11 @@ def plan_tool() -> dict:
     """update_plan in the chat template's form."""
     return {
         "name": PLAN,
-        "description": "Shows the user your plan at the top of your answer. Before a job of more than one step, call it "
-                       "with every step (the first one in_progress, the others pending); then call it again with the "
-                       "whole list each time a step is done (completed) and the next one starts (in_progress). Keep "
-                       "steps short. In Chat permissions you can't change files: make the plan, then tell the user they "
+        "description": "Shows the user your plan at the top of your answer, live. Before a job of more than one step, "
+                       "call it first, before any other tool, with every step (the first one in_progress, the others "
+                       "pending); then call it again with the whole list each time a step is done (completed) and the "
+                       "next one starts (in_progress), also while you are still thinking. Never call it only at the "
+                       "end with everything completed: the user follows the plan as you work. Keep steps short. In Chat permissions you can't change files: make the plan, then tell the user they "
                        "can start it.",
         "parameters": {
             "type": "object",

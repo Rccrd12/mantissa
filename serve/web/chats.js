@@ -426,7 +426,11 @@ function onTool(m, x) {
     Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms, exit: x.exit,
                       state: x.skipped ? "skipped" : x.ok ? "done" : x.exit != null ? "exited" : "error"});
     if (x.files) t.files = x.files;                // the copies it touched: [kind, copy, original]
-    if (x.plan) { m.plan = x.plan; t.plan = true; }   // update_plan: the plan's card, not a tool row
+    if (x.plan) {                                  // update_plan: the plan's card, not a tool row
+      if (!m.plan) m.planLate = x.plan.every((s) => s.status === "completed");   // (first sent with all done)
+      m.plan = x.plan;
+      t.plan = true;
+    }
     m._afterTools = m.text.length;
   }
 }

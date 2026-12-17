@@ -141,6 +141,12 @@ export function planHtml(m, start) {
   const plan = m.plan;
   if (!plan || !plan.length) return "";
   const done = plan.filter((s) => s.status === "completed").length;
+  // (a plan that came only once everything was done: what it did, not steps to follow)
+  if (m.planLate && done === plan.length) {
+    return `<div class="plan plan--done" role="group" aria-label="What it did"><div class="plan__head"><b>What it did</b>` +
+      `<span class="num">${plan.length} steps</span></div><ol class="plan__steps">${plan.map((s) =>
+        `<li class="plan__step"><span class="plan__mark" aria-hidden="true"></span><span>${esc(s.step)}</span></li>`).join("")}</ol></div>`;
+  }
   const steps = plan.map((s) => `<li class="plan__step plan__step--${s.status === "completed" ? "done" : s.status === "in_progress" ? "now" : "todo"}">` +
     `<span class="plan__mark" aria-hidden="true"></span><span>${esc(s.step)}</span></li>`).join("");
   return `<div class="plan" role="group" aria-label="Plan">` +
@@ -219,7 +225,7 @@ function itemsOf(m) {
   let a = c.from;
   while (a < r.length && /\s/.test(r[a])) a++;
   if (a < r.length) steps.push([a, r.length, true]);
-  const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => inTrace(m, t));
+  const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => inTrace(m, t) && !t.plan);   // (the plan: its card)
   const out = [];
   let ti = 0;
   for (const s of steps) {
