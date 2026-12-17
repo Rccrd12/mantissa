@@ -133,6 +133,17 @@
   opacity: 0.55;
 }
 
+/* An event that lasted: its stretch of the line. */
+.rc-tl-span {
+  position: absolute;
+  top: 51px;
+  height: 4px;
+  min-width: 4px;
+  border-radius: 2px;
+  background: rgba(143, 199, 255, 0.45);
+  pointer-events: none;
+}
+
 /* Too close to the one before on its side: only the date, or only the dot. */
 .rc-tl-ev.short .rc-tl-lab span,
 .rc-tl-ev.bare .rc-tl-lab {
@@ -223,6 +234,35 @@
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* A phase too short for its name: the bar, its name beside it. */
+.rc-tl-bar.out {
+  min-width: 8px;
+  padding: 0;
+  overflow: visible;
+}
+
+.rc-tl-bar.out svg {
+  display: none;
+}
+
+.rc-tl-bar.out span {
+  position: absolute;
+  left: calc(100% + 6px);
+  overflow: visible;
+  color: #b0b5be;
+  font-weight: 500;
+}
+
+.rc-tl-bar.out.left span {
+  left: auto;
+  right: calc(100% + 6px);
+}
+
+.rc-tl-bar.out.cur span,
+.rc-tl-bar.out.done span {
+  color: var(--rc-accent);
 }
 
 .rc-tl-bar.done {

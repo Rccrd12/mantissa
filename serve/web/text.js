@@ -5345,7 +5345,10 @@ function parseTimeline(title, body, now = /* @__PURE__ */ new Date()) {
   if (items.length < MIN_DATES) return null;
   for (const it of items) if (it.to && it.to.start < it.from.start) [it.from, it.to] = [it.to, it.from];
   items.sort((a, b) => a.from.start - b.from.start);
-  const kind = items.some((i) => i.to) ? "plan" : "events";
+  const ranges = items.filter((i) => i.to).length;
+  const today = localDay(now);
+  const around = today >= items[0].from.start && today < Math.max(...items.map((i) => (i.to ?? i.from).end));
+  const kind = ranges && (ranges * 2 >= items.length || around) ? "plan" : "events";
   if (kind === "plan") {
     for (const i of items) if (!i.to) i.milestone = true;
   }
@@ -5521,15 +5524,24 @@ function renderEvents(tl, ctx, key) {
   if (place2.at > last) place2.at = -1;
   const unit = finest(items);
   const first = items[0].from.start;
-  const end = Math.max(...items.map((i) => i.from.end));
+  const end = Math.max(...items.map((i) => (i.to ?? i.from).end));
   const pad = Math.round(units(first, end, unit) * 0.05);
   const lo = shift(first, unit, -pad);
   const hi = shift(end, unit, pad);
   const span = Math.max(hi - lo, 1);
   const sameYear = items.every((i) => i.from.year === items[0].from.year);
-  const dates = items.map((i) => dateText(i.from, !sameYear));
-  const range = unit === "year" ? `${yearText(new Date(lo * DAY).getUTCFullYear())} \u2013 ${yearText(new Date(hi * DAY).getUTCFullYear())}` : `${dates[0]} \u2013 ${dates[last]}`;
+  const dates = items.map((i) => i.to ? `${dateText(i.from, !sameYear && i.from.year !== i.to.year)} \u2013 ${dateText(i.to, !sameYear)}` : dateText(i.from, !sameYear));
+  const latest = items.reduce((a, i) => (i.to ?? i.from).end > (a.to ?? a.from).end ? i : a);
+  const range = unit === "year" ? `${yearText(new Date(lo * DAY).getUTCFullYear())} \u2013 ${yearText(new Date(hi * DAY).getUTCFullYear())}` : `${dateText(items[0].from, !sameYear)} \u2013 ${dateText(latest.to ?? latest.from, !sameYear)}`;
   const line = h("div", { class: "rc-tl-line" });
+  const stretches = items.filter((i) => i.to).map((i) => {
+    const a = (i.from.start - lo) / span;
+    const b = (i.to.end - lo) / span;
+    return h("div", {
+      class: "rc-tl-span",
+      style: `left:${at(a, EVENTS_LEFT, EVENTS_RIGHT)};width:calc(${round(b - a)} * (100% - ${EVENTS_LEFT + EVENTS_RIGHT}px))`
+    });
+  });
   const points = items.map((it, i) => {
     const point = h(
       "button",
@@ -5544,7 +5556,7 @@ function renderEvents(tl, ctx, key) {
     );
     return point;
   });
-  const track = h("div", { class: "rc-tl-track", dir: "ltr" }, line, ...points);
+  const track = h("div", { class: "rc-tl-track", dir: "ltr" }, line, ...stretches, ...points);
   const prev = navButton2(ICONS.chevronLeft, t(TIMELINE_STRINGS.previous), () => open(place2.at <= 0 ? 0 : place2.at - 1));
   const next = navButton2(ICONS.chevronRight, t(TIMELINE_STRINGS.next), () => open(place2.at < 0 ? 0 : Math.min(place2.at + 1, last)));
   const hint = h("span", { text: t(TIMELINE_STRINGS.hint) });
@@ -5710,10 +5722,12 @@ function renderPlan(tl, now, ctx) {
     const end = p.to.end;
     const state = !live ? "todo" : end <= today ? "done" : from <= today ? "cur" : "todo";
     if (state === "cur" && current < 0) current = i;
+    const short = (X(end) - X(from)) * NARROW < p.label.length * 6.5 + (state === "done" ? 32 : 18);
+    const beside = short ? X(end) > 0.6 ? " out left" : " out" : "";
     const bar = h(
       "div",
       {
-        class: `rc-tl-bar ${state}`,
+        class: `rc-tl-bar ${state}${beside}`,
         style: `left:${pos(X(from))};width:calc(${round(X(end) - X(from))} * ${scale} - 3px);top:${TOP + rows[i] * ROW}px`,
         title: [p.label, `${dateText(p.from)} \u2013 ${dateText(p.to)}`, p.detail].filter(Boolean).join("\n")
       },

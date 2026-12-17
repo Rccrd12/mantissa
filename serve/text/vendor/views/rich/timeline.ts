@@ -26,8 +26,12 @@
 // below the line in turn so their names don't run into each other. A click
 // on a point (or the arrow keys) opens its detail under the line.
 //
-// A date range anywhere, `from–to`, `from..to`, `from - to`: a plan, a bar
-// per phase. Measured in days, the phases read against today, from the PC's
+// A history with a few ranges among its dates (a battle that lasted a week)
+// stays a line of events: a range is a point at its start, its length a
+// stretch of the line.
+//
+// Mostly date ranges, `from–to`, `from..to`, `from - to`, or a range in dates
+// around today: a plan, a bar per phase. Measured in days, the phases read against today, from the PC's
 // calendar, never from the model: done, current, to do, and a dashed line
 // on today; a single date in it is a deadline (◆), and the top line counts
 // the days left to the last one.
@@ -82,7 +86,7 @@ export interface TimelineItem {
 
 export interface Timeline {
   title: string;
-  /** "events" for single dates; "plan" when at least one line is a range. */
+  /** "events" for dates; "plan" when most lines are ranges, or a range runs around today. */
   kind: "events" | "plan";
   /** In date order. */
   items: TimelineItem[];
@@ -180,7 +184,11 @@ export function parseTimeline(title: string, body: string, now: Date = new Date(
   // A range written backwards runs forwards.
   for (const it of items) if (it.to && it.to.start < it.from.start) [it.from, it.to] = [it.to, it.from];
   items.sort((a, b) => a.from.start - b.from.start);
-  const kind = items.some((i) => i.to) ? "plan" : "events";
+  // A plan: mostly phases, or phases around today (a study plan); a history with a range or two stays events.
+  const ranges = items.filter((i) => i.to).length;
+  const today = localDay(now);
+  const around = today >= items[0].from.start && today < Math.max(...items.map((i) => (i.to ?? i.from).end));
+  const kind = ranges && (ranges * 2 >= items.length || around) ? "plan" : "events";
   if (kind === "plan") for (const i of items) if (!i.to) i.milestone = true;
   return { title: title.trim(), kind, items };
 }
@@ -418,19 +426,31 @@ function renderEvents(tl: Timeline, ctx: RichContext, key: string): HTMLElement 
   // each side in whole units: 1947 to 1985 is drawn from 1945 to 1988.
   const unit = finest(items);
   const first = items[0].from.start;
-  const end = Math.max(...items.map((i) => i.from.end));
+  const end = Math.max(...items.map((i) => (i.to ?? i.from).end));
   const pad = Math.round(units(first, end, unit) * 0.05);
   const lo = shift(first, unit, -pad);
   const hi = shift(end, unit, pad);
   const span = Math.max(hi - lo, 1);
   const sameYear = items.every((i) => i.from.year === items[0].from.year);
-  const dates = items.map((i) => dateText(i.from, !sameYear));
+  // A range within one year writes its year once: Feb 21 – Mar 10, 1916.
+  const dates = items.map((i) =>
+    i.to ? `${dateText(i.from, !sameYear && i.from.year !== i.to.year)} – ${dateText(i.to, !sameYear)}` : dateText(i.from, !sameYear));
+  const latest = items.reduce((a, i) => ((i.to ?? i.from).end > (a.to ?? a.from).end ? i : a));
   const range =
     unit === "year"
       ? `${yearText(new Date(lo * DAY).getUTCFullYear())} – ${yearText(new Date(hi * DAY).getUTCFullYear())}`
-      : `${dates[0]} – ${dates[last]}`;
+      : `${dateText(items[0].from, !sameYear)} – ${dateText(latest.to ?? latest.from, !sameYear)}`;
 
   const line = h("div", { class: "rc-tl-line" });
+  // An event that lasted: its stretch of the line, from its start to its end.
+  const stretches = items.filter((i) => i.to).map((i) => {
+    const a = (i.from.start - lo) / span;
+    const b = (i.to!.end - lo) / span;
+    return h("div", {
+      class: "rc-tl-span",
+      style: `left:${at(a, EVENTS_LEFT, EVENTS_RIGHT)};width:calc(${round(b - a)} * (100% - ${EVENTS_LEFT + EVENTS_RIGHT}px))`,
+    });
+  });
   const points = items.map((it, i) => {
     const point = h(
       "button",
@@ -445,7 +465,7 @@ function renderEvents(tl: Timeline, ctx: RichContext, key: string): HTMLElement 
     );
     return point;
   });
-  const track = h("div", { class: "rc-tl-track", dir: "ltr" }, line, ...points);
+  const track = h("div", { class: "rc-tl-track", dir: "ltr" }, line, ...stretches, ...points);
   const prev = navButton(ICONS.chevronLeft, t(TIMELINE_STRINGS.previous), () => open(place.at <= 0 ? 0 : place.at - 1));
   const next = navButton(ICONS.chevronRight, t(TIMELINE_STRINGS.next), () => open(place.at < 0 ? 0 : Math.min(place.at + 1, last)));
   // The line under the track keeps its nodes, so a button keeps the focus as it steps.
@@ -656,10 +676,13 @@ function renderPlan(tl: Timeline, now: Date, ctx: RichContext): HTMLElement {
     const end = p.to!.end;
     const state = !live ? "todo" : end <= today ? "done" : from <= today ? "cur" : "todo";
     if (state === "cur" && current < 0) current = i;
+    // A bar too short for its name: the name beside it, on the side with more room.
+    const short = (X(end) - X(from)) * NARROW < p.label.length * 6.5 + (state === "done" ? 32 : 18);
+    const beside = short ? (X(end) > 0.6 ? " out left" : " out") : "";
     const bar = h(
       "div",
       {
-        class: `rc-tl-bar ${state}`,
+        class: `rc-tl-bar ${state}${beside}`,
         style: `left:${pos(X(from))};width:calc(${round(X(end) - X(from))} * ${scale} - 3px);top:${TOP + rows[i] * ROW}px`,
         title: [p.label, `${dateText(p.from)} – ${dateText(p.to!)}`, p.detail].filter(Boolean).join("\n"),
       },
