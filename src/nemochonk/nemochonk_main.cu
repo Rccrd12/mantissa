@@ -1835,6 +1835,16 @@ struct Engine {
 static int argmax(const std::vector<float>& v) { return (int) (std::max_element(v.begin(), v.end()) - v.begin()); }
 
 int main(int argc, char** argv) {
+    // The CPU lane's experts come cold from RAM: their rows prefetched 2 KB ahead by default (MANTISSA_ROW_PREFETCH=0
+    // turns it off); on one Sapphire Rapids core an IQ2_XS up 0.31 -> 0.21 ms, an IQ3_S down 0.91 -> 0.26 ms with the
+    // new rows.  The kernels read it once, so before anything runs.
+    if (std::getenv("MANTISSA_ROW_PREFETCH") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("MANTISSA_ROW_PREFETCH", "1");
+#else
+        setenv("MANTISSA_ROW_PREFETCH", "1", 0);
+#endif
+    }
     std::string model, tokens_s, dump;
     int n_gen = 0;
     double cache_gb = -1;
