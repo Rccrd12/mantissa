@@ -1,4 +1,4 @@
-/* serve/web/text.css - an answer's text as Lumo draws it (text.js, built from Lumo's views/markdown.ts and math.ts):
+/* serve/web/text.css - an answer's text as text.js draws it (built from serve/text):
    paragraphs, headings, lists, quotes, tables, GitHub's alerts, task lists and TeX as MathML.  The math rules are
    Lumo's (windows/src/styles/06-markdown.css, MIT), their colours the page's ink; the rest in Mantissa's tokens. */
 

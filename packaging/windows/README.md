@@ -21,7 +21,7 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   CMake: it checks that the GPU is one the engine was compiled for and the driver, and never compiles. The rest of the
   setup is the source's own: the context, the model found on the PC or downloaded after asking, the pack, the config.
 * `app/`: `Mantissa.exe`, the app's window - Tauri 2 on Microsoft Edge WebView2 (the WebView2 Runtime is part of
-  Windows 10 and 11), as Lumo is; the workflow builds it with `cargo build --release --locked`. The Start menu's
+  Windows 10 and 11); the workflow builds it with `cargo build --release --locked`. The Start menu's
   "Mantissa" runs it. Its window opens at once on its own page (`app/splash/`, embedded in the exe) and it runs
   `START-MANTISSA.bat` with no window (`CREATE_NO_WINDOW`: a console nobody sees, which Python, the engine, pip and
   curl share, so none of them opens one; its output in `mantissa-output.log`, the start before's in

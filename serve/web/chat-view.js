@@ -169,7 +169,7 @@ class Answer extends Component {
       if (b.dataset.a === "copy-error") copyText(m.error || "", true);
       else if (b.dataset.a === "retry") { if (m.lost && m.pending && m.job) resumePending(true); else regenerate(); }
     };
-    // the answer's numbers on its bar, as Lumo: hovered or focused, their details open above them, or below when the
+    // the answer's numbers on its bar: hovered or focused, their details open above them, or below when the
     // chat has no room above
     this.place = () => {
       const el = this.speedEl, pop = el && el.querySelector(".speed-details"), sc = chatView.el;
@@ -230,7 +230,7 @@ class Answer extends Component {
     if (m.error) html += errorHtml(m, last && !S.busy);
     patchHtml(body, html);
     body.classList.toggle("is-streaming", streaming && !!m.text);
-    // as Lumo: "Writing · 698 tokens · 44 tok/s" under the answer being written
+    // "Writing · 698 tokens · 44 tok/s" under the answer being written
     const ls = streaming && !m.error && m.text ? liveSpeed(m) : null, line = this.liveEl;
     line.hidden = !ls;
     if (ls && line._t !== ls) { line._t = ls; line.lastChild.innerHTML = numsHtml(ls); }
@@ -244,7 +244,7 @@ class Answer extends Component {
     const key = sp ? JSON.stringify(sp) : "";
     if (sp && el.dataset.key !== key) {
       el.dataset.key = key;
-      // as Lumo: "2 min ago · 6,911 tokens · 56 tok/sec", plain text after the buttons (the age kept current by tickAges)
+      // "2 min ago · 6,911 tokens · 56 tok/sec", plain text after the buttons (the age kept current by tickAges)
       el.firstChild.innerHTML = `${m.time ? `<span class="msg-speed-ago" data-t="${m.time}">${esc(agoText(m.time))}</span> · ` : ""}${esc(sp.text)}`;
       el.lastChild.replaceChildren(...sp.rows.map((r) => {
         if (!r) { const d = document.createElement("div"); d.className = "speed-rule"; return d; }
@@ -276,10 +276,10 @@ class Answer extends Component {
   }
 }
 
-// ------------------------------------------------------------------ an answer's tokens and speed, as Lumo shows them
-// (the thousands always grouped, as Lumo: "5,120 tokens" - toLocaleString leaves a 4-digit figure ungrouped in Italian)
+// ------------------------------------------------------------------ an answer's tokens and speed
+// (the thousands always grouped: "5,120 tokens" - toLocaleString leaves a 4-digit figure ungrouped in Italian)
 const tokensText = (n) => `${Math.round(n).toLocaleString(undefined, {useGrouping: "always"})} tokens`;
-// how long ago an answer was written, as Lumo's bar says it: "now", "2 min ago", "1 h ago", then the day and time
+// how long ago an answer was written: "now", "2 min ago", "1 h ago", then the day and time
 function agoText(t) {
   const s = (Date.now() - t) / 1000;
   if (s < 60) return "now";
@@ -294,7 +294,7 @@ setInterval(() => {
     if (e.textContent !== t) e.textContent = t;
   }
 }, 20000);
-// "44 tok/sec" (Lumo's unit; a decimal under 10), or null while it would mean nothing (under half a second, a single token)
+// "44 tok/sec" (a decimal under 10), or null while it would mean nothing (under half a second, a single token)
 function rateText(sp) {
   const r = sp.rate || (sp.secs >= 0.5 && sp.tokens >= 2 ? sp.tokens / sp.secs : null);
   return r ? `${fmt(r, r < 10 ? 1 : 0)} tok/sec` : null;

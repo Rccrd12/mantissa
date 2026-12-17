@@ -451,7 +451,7 @@
 .msg-error__retry:hover { background: var(--st-ink-soft); color: var(--st-bg); }
 .msg-error__copy { border: 1px solid color-mix(in srgb, var(--st-ink-muted) 35%, transparent); }
 
-/* the answer's tokens and speed on its bar, as Lumo: "2 min ago · 698 tokens · 44 tok/sec", plain dim text after the
+/* the answer's tokens and speed on its bar: "2 min ago · 698 tokens · 44 tok/sec", plain dim text after the
    buttons; its details on hover or focus, above it (below when the chat has no room above) - labels on the left, dim,
    values on the right, a rule before the question read and the total time */
 .msg-speed { position: relative; display: inline-flex; align-items: center; height: 28px; margin-left: 6px; padding: 0 4px;

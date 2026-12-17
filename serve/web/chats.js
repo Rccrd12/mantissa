@@ -236,7 +236,7 @@ export function userText(m) {
   const files = (m.files || []).filter((f) => f.text != null);
   return [m.text, ...files.map(fileBlock)].filter((s) => s).join("\n\n");
 }
-// How to write math, as Lumo asks every model that answers in its chat (src-tauri/src/chat.rs, math_note): the page draws
+// How to write math: the page draws
 // standard TeX as MathML (text.js), and a model told nothing writes its formulas as plain text (lim(x→0) (e^x − 1)/x²).
 // It ends every chat's system message, after the user's own instructions; the API's own clients never get it.
 export const MATH_NOTE = "Write math as $…$ or $$…$$ with standard LaTeX commands only: never macros defined in the " +
@@ -611,7 +611,7 @@ function answerMeta(m, n, secs) {
   const s = parts.join(" · ");   // ("Stopped", not "stopped", when nothing comes before it: a stop has no usage)
   return s && s[0].toUpperCase() + s.slice(1);
 }
-// the answer's numbers for its bar, as Lumo keeps them: the tokens (and of them the reasoning), how fast, the question
+// the answer's numbers for its bar: the tokens (and of them the reasoning), how fast, the question
 // read (its new tokens and how long) and the whole turn's time, its tools included - only what is known
 function speedOf(m, n, secs, usage, whole) {
   const t = m.timings || {}, why = (usage && usage.completion_tokens_details) || {};

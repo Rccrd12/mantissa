@@ -1,4 +1,4 @@
-// serve/web/md.js - an answer's Markdown as HTML (Lumo's renderer, text.js: built from text, never from markup), its code
+// serve/web/md.js - an answer's Markdown as HTML (text.js: built from text, never from markup), its code
 // blocks with a small local syntax highlighter (no library), and the buttons of code blocks and formulas.  Streaming answers are patched in place (patchHtml).
 import {SPRITE, esc, download} from "./lib.js";
 import {copyText, openDialog} from "./state.js";
@@ -105,8 +105,8 @@ export function codeBlock(lang, code, complete = true) {
     `<span class="code__actions">${actions}</span></div><div class="code__body"><span class="code__gut" aria-hidden="true">${gut}</span>` +
     `<pre><code>${highlight(code, l)}</code></pre></div></div>`;
 }
-// An answer's Markdown and its TeX (as MathML), drawn by Lumo's renderer (text.js, built from serve/text): every block,
-// formula and table as Lumo draws them, the code blocks this file's own (codeBlock: highlighting and its buttons).
+// An answer's Markdown and its TeX (as MathML), drawn by text.js (built from serve/text): every block,
+// formula and table, the code blocks this file's own (codeBlock: highlighting and its buttons).
 // `streaming`: the text is still being written, its last line may be cut short.
 // (a fence left open is "being written" only while the answer streams: one cut off by a stop or an error is complete)
 let drawing = false;

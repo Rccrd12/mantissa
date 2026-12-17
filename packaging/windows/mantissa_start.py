@@ -103,7 +103,7 @@ def check_pc(model_dir: Path, need_model: bool) -> tuple[bool, float]:
         if vram < 22 and vm.available / GiB < EXPERTS_GIB + 0.5:
             say(f"  Note:   a {vram:.0f} GB card keeps the model's experts in RAM (~{EXPERTS_GIB + 0.5:.0f} GiB). Windows "
                 "makes room by moving other programs to disk, which can slow them and the load for a while: closing "
-                "some (browser, games, Lumo) avoids it.")
+                "some (browser, games, other apps) avoids it.")
         if vram < 22 and vm.total / GiB < EXPERTS_GIB + 2.5:
             fail(f"This PC has {vm.total / GiB:.1f} GiB of RAM: too little for this GPU, which cannot hold the "
                  "model's experts. It needs 24 GB of RAM or more (32 GB is comfortable), or a 24 GB GPU.")

@@ -14,7 +14,7 @@ takes 20-40 minutes plus the download:
    says where the KV cache will sit;
 3. installs its Python packages into `.venv` and gets llama.cpp's source at a pinned commit (it lists both and asks);
 4. compiles the engine for your GPU(s) (10-30 minutes, once);
-5. **the model**: first it looks for the files on this PC, the way Lumo does - Hugging Face's cache (also Unsloth
+5. **the model**: first it looks for the files on this PC - Hugging Face's cache (also Unsloth
    Studio's), LM Studio's models folders, then every drive (Downloads, Desktop, any folder) by the file's name or its
    exact size, leaving out Windows' and programs' folders, for at most 5 minutes (`--no-search` skips it). In Mantissa
    for Windows' window the search shows on the page, place by place, with a Stop button, and by itself it looks only in

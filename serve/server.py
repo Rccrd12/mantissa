@@ -5492,7 +5492,7 @@ class Service:
                     yield "event", ev
                 # A call goes out whole at its end (InklingRewriter, the tags' parsers): a long one - a whole file the
                 # model writes into write_file - keeps the stream silent while the engine writes it, 12 minutes for
-                # 26K tokens, and a client with a stream-idle timeout (Lumo's: a minute once the answer flows) took
+                # 26K tokens, and a client with a stream-idle timeout (a minute once the answer flows, in one app) took
                 # the answer for hung and gave it up.  So while the tokens come and nothing goes out, a keep-alive
                 # every queue_ping_seconds(), as a request waiting in the queue has (#483).
                 quiet_every, last_out = queue_ping_seconds(), time.monotonic()
