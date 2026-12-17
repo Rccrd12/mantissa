@@ -25,6 +25,10 @@ download or a git clone always count as needing it. The files it makes
 show under the answer like the others. A command has no short time limit: while it runs its card shows Stop. It may use
 the RAM free when it starts, less 2 GB kept for Windows and the model.
 
+**An answer written again takes its files back.** Regenerate, or an earlier message edited, undoes what the answers
+removed did in the chat's folder: the files they made go, the ones they changed or deleted come back. A fork gets its own
+copy of the folder, as it was at the message it starts from.
+
 **Mantissa's own instructions can be turned off.** Settings › Global instructions has a switch for them, with one for
 the formulas, one for the cards and one for the files: off, the model gets no file tools and no commands.
 

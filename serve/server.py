@@ -7163,6 +7163,16 @@ def make_handler(svc: Service):
                 if path == "/api/files/forget":
                     svc.workspaces.forget(chat)
                     out = {"ok": True}
+                elif path == "/api/files/rewind":                # answers removed: what they changed undone
+                    turns = req.get("turns")
+                    if not isinstance(turns, list):
+                        raise ValueError('send {"chat": ..., "turns": [the answers\' ids]}')
+                    out = {"undone": svc.workspaces.rewind(chat, turns)}
+                elif path == "/api/files/fork":                  # a fork's folder: the chat's, at the fork
+                    to, keep = req.get("to"), req.get("keep")
+                    if not isinstance(to, str) or not to or not isinstance(keep, dict):
+                        raise ValueError('send {"chat": ..., "to": the fork, "keep": {id: the fork\'s id}}')
+                    out = svc.workspaces.fork(chat, to, keep)
                 else:
                     if not isinstance(req.get("path"), str):
                         raise ValueError('send {"chat": ..., "path": ...}')
@@ -7580,7 +7590,7 @@ def make_handler(svc: Service):
                     self._access_post(path)
                     return
                 if path in ("/api/files/diff", "/api/files/put_back", "/api/files/forget", "/api/files/open", "/api/files/reveal", "/api/files/answer",
-                            "/api/files/launch"):
+                            "/api/files/launch", "/api/files/rewind", "/api/files/fork"):
                     self._files_post(path)
                     return
                 if path in ("/models/load", "/models/unload"):
@@ -8051,7 +8061,8 @@ def make_handler(svc: Service):
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
                 watch_client(self, cancel)
             box = workspace.ChatTools(svc.mcp, svc.workspaces if use_files else None, chat, may_copy,
-                                      commands=use_files and commands)
+                                      commands=use_files and commands,
+                                      turn=req.get("strata_turn") if isinstance(req.get("strata_turn"), str) else None)
             run = run_with_mcp(svc, box, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
