@@ -73,6 +73,22 @@ export function copiesHtml(t, k) {
         `<pre class="tool__pre copy__diff">${lines || "No changes."}</pre>`) : "") + `</div>`;
   }).join("");
 }
+// The files the model made in the chat's folder (new, not copies of this PC's): one card each, its name and its type,
+// once however often it was written, and gone again if it was deleted
+const FILE_ICON = `<svg class="made__svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M14 2v5h6"/></svg>`;
+export function madeHtml(m) {
+  const made = new Map();
+  for (const t of m.tools || []) for (const [kind, name, original] of t.files || []) {
+    if (kind === "created" || (kind === "edited" && !original && made.has(name))) made.set(name, true);
+    else if (kind === "deleted") made.delete(name);
+  }
+  return [...made.keys()].map((name) => {
+    const base = name.split(/[\\/]/).pop(), dot = base.lastIndexOf(".");
+    const type = dot > 0 ? base.slice(dot + 1).toUpperCase() : "File";
+    return `<div class="made" title="${esc(name)}"><span class="made__ico">${FILE_ICON}</span>` +
+      `<span class="made__text"><span class="made__name">${esc(base)}</span><span class="made__type">${esc(type)}</span></span></div>`;
+  }).join("");
+}
 // a tool call made while the model thought (before any of the answer's text) sits in the trace; one made once the answer
 // had started stays in the text, where it was made - and so does every call of a model that does not think
 export const inTrace = (m, t) => !!m.reasoning && !(t.at > 0);

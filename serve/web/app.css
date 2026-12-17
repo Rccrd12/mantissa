@@ -437,6 +437,15 @@
 .copy__line--add { background: var(--st-ok-tint); color: var(--st-ok-text); }
 .copy__line--del { background: var(--st-danger-tint); color: var(--st-danger-text); }
 .copy__err { padding: 4px 0 6px; font-size: 12.5px; color: var(--st-danger-text); }
+/* a file the model made in the chat's folder: its icon, its name and its type */
+.made { display: flex; align-items: center; gap: 10px; width: fit-content; max-width: min(100%, 420px); margin: 6px 0 0; padding: 8px 16px 8px 8px;
+        border-radius: var(--mt-r-card, 12px); background: var(--st-inset); box-shadow: inset 0 0 0 1px var(--st-line); }
+.made__ico { flex: none; display: grid; place-items: center; width: 34px; height: 34px; border-radius: var(--mt-r-ctl, 8px);
+             background: var(--st-accent-tint); color: var(--st-accent-text); }
+.made__svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.made__text { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
+.made__name { font-size: 13.5px; font-weight: 600; color: var(--st-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.made__type { font-family: var(--st-font-mono); font-size: 11.5px; color: var(--st-ink-muted); }
 @media (max-width: 640px) {
   .tool__server { display: none; }
   .tool__body { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }

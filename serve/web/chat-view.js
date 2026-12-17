@@ -8,7 +8,7 @@ import {mcpOn} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
         regenerate, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
-import {copiesHtml, errorHtml, inTrace, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
+import {copiesHtml, errorHtml, inTrace, madeHtml, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
 import {MS, loadModels} from "./models.js";
 import {CODING_IDEAS} from "./turbo-core.js";
@@ -129,7 +129,7 @@ function UserMsg({m, i}) {
 // thought are in its reasoning's trace: trace.js)
 function answerHtml(m, streaming) {
   // the copies its tools changed, under it, wherever the calls were made (serve/workspace.py)
-  const copies = (m.tools || []).map((t, k) => copiesHtml(t, k)).join("");
+  const copies = madeHtml(m) + (m.tools || []).map((t, k) => copiesHtml(t, k)).join("");
   return answerText(m, streaming) + (copies ? `<div class="copies">${copies}</div>` : "");
 }
 function answerText(m, streaming) {
