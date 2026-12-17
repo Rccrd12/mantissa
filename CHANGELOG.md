@@ -27,6 +27,12 @@ drifts or an expert cache that has just learned the prompt favours neither side.
 the context and the VRAM free, and what to lower. The failure in the logs came from 2.0.2 reloading an 8 GB card at a
 1M-token context with every KV cell in VRAM; since 2.0.3 that context streams its KV from RAM and starts.
 
+**A right-click menu of Mantissa's own.** In place of the browser's, it offers what fits where you click: Cut, Copy,
+Paste and Select all in a text box; Copy and Quote in the message on selected text; Open and Copy on a link; Copy and
+Save on a picture; Copy, Download, Wrap long lines and Preview on a code block; Copy, Edit and Regenerate on a message;
+a chat's or a folder's own items in the sidebar; New chat, Search chats, the sidebar, Settings and Reload elsewhere.
+Shift + right click still opens the browser's menu.
+
 ## 2.0.4 (2026-12-16)
 
 **Qwen4 K-quant models: Q6_K experts computed several tokens at once on AVX-2 CPUs.** The multi-token AVX-2 CPU expert path now handles `Q6_K` rows (used in `UD-Q4_K_XL` and other K-quant mixes) alongside the other i-quant and K-quant formats, reading each expert weight once per verify window instead of once per token.
