@@ -7492,9 +7492,6 @@ def make_handler(svc: Service):
             if not self._authorized() or self._foreign_page():
                 return
             try:
-                if path == "/api/mcp":                  # Settings > Tools: the MCP servers (serve/mcp.py)
-                    self._mcp_post()
-                    return
                 if path in ("/api/access", "/api/access/listen", "/api/access/key", "/api/access/signout"):
                     self._access_post(path)
                     return
@@ -7521,6 +7518,9 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/port":
                     self._port()
+                    return
+                if path == "/api/mcp":                  # Settings > Tools: the MCP servers (serve/mcp.py)
+                    self._mcp_post()
                     return
                 if path in ("/api/app/setup", "/api/app/folder"):
                     self._app_action(path.rsplit("/", 1)[1])
