@@ -3,6 +3,10 @@
 //
 //   mantissa-sandbox check     prints {"available": true} or {"available": false, "why": "…"}
 //   mantissa-sandbox run       reads a request (JSON) on stdin, prints the result (JSON) on stdout
+//   mantissa-sandbox live      the Preview's Run (serve/preview.py): the request on stdin's first line, then what
+//                              follows on stdin goes to the command as it comes (what the user types); what the
+//                              command prints comes out as it comes, one JSON line each {"out": "…"}, then the
+//                              result's line {"done": true, "code": …, "ms": …, "timed_out": …, "not_started": …}
 //
 // The request:
 //   command      one line, as typed in cmd.exe (&& and | work); at most MAX_COMMAND characters
@@ -142,19 +146,15 @@ fn command_env(req: &Request, temp: &Path) -> Vec<(String, String)> {
     env
 }
 
-/// Runs the request in the sandbox. Blocking.
-fn run(req: &Request) -> Ran {
-    let started = Instant::now();
-    let command = match checked_command(&req.command) {
-        Ok(c) => c,
-        Err(e) => return Ran::failed(e),
-    };
+/// The request's command started in the sandbox (its stdin, stdout and stderr still the child's), or why not.
+fn start(req: &Request) -> Result<sandbox::Contained, Ran> {
+    let command = checked_command(&req.command).map_err(Ran::failed)?;
     if !req.folder.is_absolute() || !req.folder.is_dir() {
-        return Ran::failed(format!("The chat's folder {} isn't there.", req.folder.display()));
+        return Err(Ran::failed(format!("The chat's folder {} isn't there.", req.folder.display())));
     }
     let temp = req.temp.clone().unwrap_or_else(|| req.folder.join(".tmp"));
     if let Err(e) = std::fs::create_dir_all(&temp) {
-        return Ran::failed(format!("The command's temporary folder couldn't be made: {e}"));
+        return Err(Ran::failed(format!("The command's temporary folder couldn't be made: {e}")));
     }
     let windows = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let cmd = windows.join("System32").join("cmd.exe");
@@ -173,9 +173,15 @@ fn run(req: &Request) -> Ran {
         memory: req.memory_mb.saturating_mul(1024 * 1024),
         processes: req.processes,
     };
-    let mut child = match sandbox::spawn(&launch) {
+    sandbox::spawn(&launch).map_err(|e| Ran::failed(format!("The command couldn't start in the Windows sandbox: {e}")))
+}
+
+/// Runs the request in the sandbox. Blocking.
+fn run(req: &Request) -> Ran {
+    let started = Instant::now();
+    let mut child = match start(req) {
         Ok(c) => c,
-        Err(e) => return Ran::failed(format!("The command couldn't start in the Windows sandbox: {e}")),
+        Err(ran) => return ran,
     };
     drop(child.stdin.take());
     let cap = req.max_output.unwrap_or(MAX_OUTPUT).min(MAX_OUTPUT * 16);
@@ -204,6 +210,152 @@ fn run(req: &Request) -> Ran {
         output.truncate(end);
     }
     Ran { code, output, ms: started.elapsed().as_millis() as u64, timed_out: code.is_none(), not_started: None }
+}
+
+/// What `live` keeps of what a command printed, at most: past it, the rest is read and dropped.
+const LIVE_OUTPUT: usize = 4 * 1024 * 1024;
+
+/// Bytes as text, a character split between two reads kept for the next (`held`): what comes out is always whole.
+fn whole_text(held: &mut Vec<u8>, chunk: &[u8]) -> String {
+    held.extend_from_slice(chunk);
+    let upto = match std::str::from_utf8(held) {
+        Ok(_) => held.len(),
+        Err(e) if e.error_len().is_none() => e.valid_up_to(), // (an unfinished character at the end: kept)
+        Err(_) => held.len(),
+    };
+    let text = String::from_utf8_lossy(&held[..upto]).to_string();
+    held.drain(..upto);
+    text
+}
+
+/// Stdout's first line, chcp's "Active code page: 65001", held back until it is whole, then dropped (`without_chcp`).
+struct FirstLine {
+    pending: Option<String>,
+}
+
+impl FirstLine {
+    fn pass(&mut self, text: String) -> String {
+        let Some(mut first) = self.pending.take() else { return text };
+        first.push_str(&text);
+        if first.contains('\n') {
+            without_chcp(&first).to_string()
+        } else {
+            self.pending = Some(first);
+            String::new()
+        }
+    }
+}
+
+/// The Preview's Run: the request started, the user's typing (`input`, what is left of stdin) sent on to it as it
+/// comes, and what it prints written to `out` as it comes, one JSON line each.
+fn live(req: &Request, input: impl Read + Send + 'static, out: &mut impl Write) -> Ran {
+    let started = Instant::now();
+    let mut child = match start(req) {
+        Ok(c) => c,
+        Err(ran) => return ran,
+    };
+    if let Some(mut to_child) = child.stdin.take() {
+        let mut input = input;
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match input.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if to_child.write_all(&chunk[..n]).and_then(|_| to_child.flush()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    let mut readers = 0;
+    for (is_out, pipe) in [(true, child.stdout.take()), (false, child.stderr.take())] {
+        let Some(mut pipe) = pipe else { continue };
+        let tx = tx.clone();
+        readers += 1;
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send((is_out, chunk[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send((is_out, Vec::new())); // (this pipe ended)
+        });
+    }
+    drop(tx);
+    let (mut held_out, mut held_err) = (Vec::new(), Vec::new());
+    let mut first = FirstLine { pending: Some(String::new()) };
+    let mut sent = 0usize;
+    let mut emit = |text: String, out: &mut dyn Write| {
+        if text.is_empty() || sent >= LIVE_OUTPUT {
+            return;
+        }
+        sent += text.len();
+        let _ = writeln!(out, "{}", serde_json::json!({ "out": text }));
+        let _ = out.flush();
+    };
+    let limit = Duration::from_secs(req.timeout_s.clamp(1, MAX_TIMEOUT));
+    let mut code = None;
+    let mut ended: Option<Instant> = None; // the command ended: its pipes are read a little longer, then let go
+    loop {
+        match rx.recv_timeout(Duration::from_millis(40)) {
+            Ok((_, bytes)) if bytes.is_empty() => readers -= 1,
+            Ok((true, bytes)) => {
+                let text = whole_text(&mut held_out, &bytes);
+                let text = first.pass(text);
+                emit(text, out);
+            }
+            Ok((false, bytes)) => {
+                let text = whole_text(&mut held_err, &bytes);
+                emit(text, out);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                readers = 0;
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        match ended {
+            None => match child.try_wait() {
+                Ok(Some(c)) => {
+                    code = Some(c);
+                    ended = Some(Instant::now());
+                    child.kill(); // (whatever it left running ends with it: its job)
+                }
+                Ok(None) if started.elapsed() < limit => {}
+                _ => {
+                    ended = Some(Instant::now());
+                    child.kill();
+                }
+            },
+            Some(at) if readers == 0 || at.elapsed() > Duration::from_secs(2) => break,
+            Some(_) => {}
+        }
+    }
+    // a prompt with no line end, a first line that never ended: still shown
+    if let Some(rest) = first.pending.take() {
+        emit(without_chcp(&rest).to_string(), out);
+    }
+    emit(String::from_utf8_lossy(&held_out).to_string(), out);
+    emit(String::from_utf8_lossy(&held_err).to_string(), out);
+    Ran { code, output: String::new(), ms: started.elapsed().as_millis() as u64, timed_out: code.is_none(), not_started: None }
+}
+
+/// `live`'s last line: how it ended.
+fn done_line(ran: &Ran) -> serde_json::Value {
+    serde_json::json!({"done": true, "code": ran.code, "ms": ran.ms, "timed_out": ran.timed_out,
+                       "not_started": ran.not_started})
 }
 
 type Reading = (Arc<Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>);
@@ -271,9 +423,31 @@ fn main() {
             };
             serde_json::to_value(run(&req)).unwrap_or_default()
         }
+        "live" => {
+            // the request is stdin's first line, read a byte at a time so nothing after it is taken from the command
+            let mut stdin = std::io::stdin();
+            let mut line = Vec::new();
+            let mut b = [0u8; 1];
+            while let Ok(1) = stdin.read(&mut b) {
+                if b[0] == b'\n' {
+                    break;
+                }
+                line.push(b[0]);
+            }
+            let req: Request = match serde_json::from_slice(&line) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("mantissa-sandbox: the request can't be read: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let mut out = std::io::stdout();
+            let ran = live(&req, stdin, &mut out);
+            done_line(&ran)
+        }
         "--version" => serde_json::json!({"version": env!("CARGO_PKG_VERSION")}),
         _ => {
-            eprintln!("usage: mantissa-sandbox check | run (a JSON request on stdin)");
+            eprintln!("usage: mantissa-sandbox check | run | live (a JSON request on stdin)");
             std::process::exit(2);
         }
     };
@@ -333,6 +507,30 @@ mod tests {
         assert_eq!(run(&r).not_started.as_deref(), Some("Give the command to run."));
         let r = request(r#"{"command": "echo hi", "folder": "relative"}"#);
         assert!(run(&r).not_started.unwrap().contains("isn't there"));
+    }
+
+    #[test]
+    fn live_text_is_whole_characters() {
+        let mut held = Vec::new();
+        let e = "è".as_bytes();
+        assert_eq!(whole_text(&mut held, &[b'a', e[0]]), "a");
+        assert_eq!(whole_text(&mut held, &[e[1], b'b']), "èb");
+        assert!(held.is_empty());
+        let mut first = FirstLine { pending: Some(String::new()) };
+        assert_eq!(first.pass("Active code ".into()), "");
+        assert_eq!(first.pass("page: 65001\r\nCiao".into()), "Ciao");
+        assert_eq!(first.pass(" mondo".into()), " mondo");
+        let mut first = FirstLine { pending: Some(String::new()) };
+        assert_eq!(first.pass("Il tuo numero:\n".into()), "Il tuo numero:\n");
+    }
+
+    #[test]
+    fn live_says_why_it_never_started() {
+        let r = request(r#"{"command": "", "folder": "/"}"#);
+        let mut out = Vec::new();
+        let ran = live(&r, std::io::empty(), &mut out);
+        assert_eq!(done_line(&ran)["not_started"], "Give the command to run.");
+        assert!(out.is_empty());
     }
 
     #[test]

@@ -12,6 +12,7 @@ Off Windows, or where Windows won't make the sandbox, available() is False and t
 
     available() -> bool                         the helper is there and Windows lets it make its sandbox (cached)
     run(command, folder, internet=..., timeout_s=...) -> Ran    blocking; what it printed and what it changed
+    live(command, folder, timeout_s=...) -> Live    the Preview's Run: output as it comes, the user's typing sent on
     needs_card(mode, internet, chat_allowed) -> bool            whether the user is asked first
     for_model(ran, timeout_s) -> str            what the model reads of it
 
@@ -346,6 +347,158 @@ def run(command: str, folder: Path, *, internet: bool = False, timeout_s: int = 
                ms=int(answer.get("ms") or (time.monotonic() - started) * 1000),
                timed_out=bool(answer.get("timed_out")), not_started=answer.get("not_started"), internet=internet,
                changed=changes(before, snapshot(folder)))
+
+
+class Live:
+    """A command running for the Preview's Run (the helper's `live`): what it prints read as it comes (read), what the
+    user types sent on to it (send), Stop (stop).  `done` holds how it ended, then: code, ms, timed_out, stopped,
+    not_started and the files it changed."""
+
+    IDLE_S = 120                      # nobody reads it this long (the page closed): it is stopped
+
+    def __init__(self, command: str, folder: Path):
+        self.command, self.folder = command, folder
+        self.chunks: list[str] = []
+        self.done: dict | None = None
+        self.cond = threading.Condition()
+        self.p: subprocess.Popen | None = None
+        self.stopped = False
+        self.read_at = time.monotonic()
+        self.started = time.monotonic()
+        self.before: dict = {}
+
+    def _end(self, **how):
+        changed = changes(self.before, snapshot(self.folder)) if self.before is not None else []
+        shutil.rmtree(temp_for(self.folder), ignore_errors=True)
+        with self.cond:
+            if self.done is None:
+                self.done = {"code": None, "ms": int((time.monotonic() - self.started) * 1000), "timed_out": False,
+                             "not_started": None, **how, "stopped": self.stopped,
+                             "changed": [(k, p.replace("\\", "/")) for k, p in changed]}
+            self.cond.notify_all()
+
+    def _pump(self):
+        answer = None
+        try:
+            for line in self.p.stdout:
+                try:
+                    said = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(said, dict):
+                    continue
+                if isinstance(said.get("out"), str):
+                    with self.cond:
+                        self.chunks.append(said["out"])
+                        self.cond.notify_all()
+                elif said.get("done"):
+                    answer = said
+        except (OSError, ValueError):
+            pass
+        try:
+            self.p.wait(10)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+        if answer is not None:
+            self._end(code=answer.get("code"), ms=int(answer.get("ms") or 0),
+                      timed_out=bool(answer.get("timed_out")) and not self.stopped,
+                      not_started=answer.get("not_started"))
+        elif self.stopped:
+            self._end()
+        else:
+            err = (self.p.stderr.read() or "").strip() if self.p.stderr else ""
+            self._end(not_started=f"The sandbox didn't answer: {err or f'exit {self.p.returncode}'}")
+        for f in (self.p.stdin, self.p.stdout, self.p.stderr):
+            try:
+                if f:
+                    f.close()
+            except (OSError, ValueError):
+                pass
+
+    def _watch(self, limit: float):
+        while self.done is None:
+            time.sleep(2)
+            if self.done is None and (time.monotonic() - self.read_at > self.IDLE_S or time.monotonic() > limit):
+                self.stop()
+                return
+
+    def read(self, after: int, wait: float = 10.0) -> dict:
+        """What it printed since chunk `after`, waiting up to `wait` s for something new: {text, next, done}."""
+        self.read_at = time.monotonic()
+        with self.cond:
+            if len(self.chunks) <= after and self.done is None:
+                self.cond.wait(wait)
+            self.read_at = time.monotonic()
+            after = max(0, min(after, len(self.chunks)))
+            return {"text": "".join(self.chunks[after:]), "next": len(self.chunks), "done": self.done}
+
+    def send(self, text: str) -> bool:
+        """A line the user typed, to the command's input."""
+        if self.done is not None or self.p is None or self.p.stdin is None:
+            return False
+        try:
+            self.p.stdin.write(text + "\n")
+            self.p.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def stop(self) -> bool:
+        """Stop: the helper ended, and its job object with it ends everything the command started."""
+        if self.done is not None:
+            return False
+        self.stopped = True
+        if self.p is not None:
+            try:
+                self.p.kill()
+            except OSError:
+                pass
+        return True
+
+
+def live(command: str, folder: Path, *, timeout_s: int = DEFAULT_TIMEOUT, helper: list[str] | None = None) -> Live:
+    """Starts `command` in the sandbox, in `folder`, with no internet, for the Preview's Run: it runs on by itself, read
+    with Live.read, typed to with Live.send.  `helper`: as in run()."""
+    run_ = Live(str(command or ""), Path(folder))
+    try:
+        run_.command = command = checked_command(command)
+    except ValueError as e:
+        run_.before = None
+        run_._end(not_started=str(e))
+        return run_
+    folder = run_.folder
+    if helper is None:
+        if not available():
+            run_.before = None
+            run_._end(not_started=f"Commands can't run here: {why_not()}")
+            return run_
+        helper = [str(helper_path())]
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        temp = temp_for(folder)
+        shutil.rmtree(temp, ignore_errors=True)
+        temp.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        run_.before = None
+        run_._end(not_started=f"The chat's folder couldn't be made: {e}")
+        return run_
+    request = request_for(command, folder, timeout_s=timeout_s)
+    request["max_output"] = 4 * 1024 * 1024
+    run_.before = snapshot(folder)
+    try:
+        run_.p = subprocess.Popen(helper + ["live"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        run_.p.stdin.write(json.dumps(request) + "\n")
+        run_.p.stdin.flush()
+    except (OSError, ValueError) as e:
+        if run_.p is not None:
+            run_.p.kill()
+        run_._end(not_started=f"The sandbox didn't answer: {e}")
+        return run_
+    threading.Thread(target=run_._pump, daemon=True).start()
+    threading.Thread(target=run_._watch, args=(time.monotonic() + int(timeout_s) + 30,), daemon=True).start()
+    return run_
 
 
 def _head(text: str, cap: int) -> str:
