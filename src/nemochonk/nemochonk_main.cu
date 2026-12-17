@@ -205,6 +205,16 @@ __global__ void k_scatter_axpy(float* __restrict__ acc, const float* __restrict_
     const int c = (int) (i / m), j = (int) (i % m);
     acc[(long) tok[c] * m + j] += w[c] * y[i];
 }
+// a token's GPU experts summed: y = w0 x0 + w1 x1 + ..., in that order, each product added as k_axpy adds it
+// (one launch where k_axpy took k, and no memset: the same bits)
+struct Wk { float w[16]; };
+__global__ void k_combine(float* __restrict__ y, const float* __restrict__ x, Wk w, int k, int m) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= m) return;
+    float a = 0.0f;
+    for (int i = 0; i < k; ++i) a = fmaf(w.w[i], x[(long) i * m + j], a);
+    y[j] = a;
+}
 __global__ void k_mul_silu(float* o, const float* g, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) o[i] *= silu(g[i]);
@@ -527,6 +537,9 @@ struct Engine {
     float *g_t3 = nullptr, *g_t4 = nullptr, *g_w = nullptr, *h_gw = nullptr;
     int *g_tok = nullptr, *h_gtok = nullptr;
     int n_ring = 0, ring_min = 3;
+    // a token's GPU experts (moe_batch): their hidden rows, codes and outputs side by side
+    float *e_t3 = nullptr, *e_t4 = nullptr;
+    uint8_t* e_q3 = nullptr;
     std::vector<g4cpu::Q8> q_lat_b;
     std::vector<g4cpu::Q8> q_hid;
     std::vector<std::vector<float>> hid, dout;
@@ -653,6 +666,7 @@ struct Engine {
         latent = meta_i("moe_latent_size");
         n_expert = meta_i("expert_count");
         n_used = meta_i("expert_used_count");
+        if (n_used < 1 || n_used > 16) die("expert_used_count " + std::to_string(n_used) + ": 1 to 16 here");
         w_scale = (float) meta_f("expert_weights_scale", 1.0);
         w_norm = meta_i("expert_weights_norm", 0) != 0;
         if (meta_i("expert_gating_func") != 2) die("a router other than the sigmoid");
@@ -807,6 +821,13 @@ struct Engine {
         if (const char* v = std::getenv("NEMO_STAGE")) n_stage = std::max(0, std::atoi(v));
         if (const char* v = std::getenv("NEMO_STAGE_MIN")) stage_min = std::max(2, std::atoi(v));
         if (n_stage > 0) CK(cudaMalloc(&stage, (size_t) n_stage * slot_bytes));
+        if (n_moe > 0) {
+            int ffmax = 0;
+            for (const Layer& l : L) ffmax = std::max(ffmax, l.n_ff_exp);
+            e_t3 = dalloc((size_t) n_used * ffmax);
+            e_t4 = dalloc((size_t) n_used * latent);
+            CK(cudaMalloc(&e_q3, k::native_q8_1_bytes(ffmax, 1) * n_used));
+        }
         if (TMAX > GROUP_FROM && n_moe > 0) {
             n_ring = 32;
             if (const char* v = std::getenv("NEMO_RING")) n_ring = std::max(1, std::atoi(v));
@@ -1170,18 +1191,28 @@ struct Engine {
         for (int t = 0; t < T; ++t) {
             float* lt = lat_b + (size_t) t * latent;
             float* ac = acc_b + (size_t) t * latent;
-            CK(cudaMemsetAsync(ac, 0, (size_t) latent * 4, s));
-            k::native_quantize_q8_1(lt, q8, latent, 1, s);   // (one quantization of the latent for every expert's up)
-            for (int g = 0; g < (int) (gpu[t].size() + gpu_staged[t].size()); ++g) {
+            // (each expert's up, then one relu2 and one quantization for all of them, each one's down, one sum: the
+            // same operations as one expert after another, in fewer launches)
+            const int F = l.n_ff_exp, ng = (int) (gpu[t].size() + gpu_staged[t].size());
+            const size_t cb3 = k::native_q8_1_bytes(F, 1);
+            Wk wk{};
+            std::vector<const uint8_t*> dp(ng);
+            for (int g = 0; g < ng; ++g) {
                 const bool cached = g < (int) gpu[t].size();
                 const auto [sl, w] = cached ? gpu[t][g] : gpu_staged[t][g - gpu[t].size()];
-                const uint8_t* d = (cached ? slots : stage) + (size_t) sl * slot_bytes;
-                k::native_mmvq(l.up_type, d, q8, t3, latent, l.n_ff_exp, 1, s);
-                k_relu2<<<nblk(l.n_ff_exp), TB, 0, s>>>(t3, l.n_ff_exp);
-                mv_raw(d + l.up_bytes, l.dn_type, l.n_ff_exp, latent, t3, t4);
-                k::native_quantize_q8_1(lt, q8, latent, 1, s);   // (q8 was the down's input: the latent's again)
-                k_axpy<<<nblk(latent), TB, 0, s>>>(ac, t4, w, latent);
+                dp[g] = (cached ? slots : stage) + (size_t) sl * slot_bytes;
+                wk.w[g] = w;
             }
+            if (ng > 0) {
+                k::native_quantize_q8_1(lt, q8, latent, 1, s);   // (one quantization of the latent for every expert's up)
+                for (int g = 0; g < ng; ++g) k::native_mmvq(l.up_type, dp[g], q8, e_t3 + (size_t) g * F, latent, F, 1, s);
+                k_relu2<<<nblk((long) ng * F), TB, 0, s>>>(e_t3, ng * F);
+                for (int c = 0; c < ng; c += 8)
+                    k::native_quantize_q8_1(e_t3 + (size_t) c * F, e_q3 + c * cb3, F, std::min(8, ng - c), s);
+                for (int g = 0; g < ng; ++g)
+                    k::native_mmvq(l.dn_type, dp[g] + l.up_bytes, e_q3 + g * cb3, e_t4 + (size_t) g * latent, F, latent, 1, s);
+            }
+            k_combine<<<nblk(latent), TB, 0, s>>>(ac, e_t4, wk, ng, latent);
         }
         if (!cpu.empty()) {
             // (the GPU runs the cached ones meanwhile: everything above is queued)
