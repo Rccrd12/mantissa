@@ -20,7 +20,8 @@ goes with its chat.
 
 **The model runs commands, after your click.** On Windows, when it needs to run a script or a program, the chat
 shows the command and asks: Deny, Allow, or Allow for this chat. It runs in a sandbox that sees only the chat's folder
-of copies, without the internet unless the command asks for it, and that one is asked every time. The files it makes
+of copies, without the internet unless the command needs it, and that one is asked every time: pip install, npm install, a
+download or a git clone always count as needing it. The files it makes
 show under the answer like the others. A command has no short time limit: while it runs its card shows Stop. It may use
 the RAM free when it starts, less 2 GB kept for Windows and the model.
 

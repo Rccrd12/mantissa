@@ -51,6 +51,13 @@ class Cards(unittest.TestCase):
         self.assertEqual(SB.memory_for(1_500), SB.MIN_MEMORY_MB)
         self.assertGreaterEqual(SB.memory_for(), SB.MIN_MEMORY_MB)
 
+    def test_what_needs_the_internet(self):
+        for c in ("pip install --target .libs pygame > log.txt 2>&1", "python -m pip install requests", "npm i", "curl https://x",
+                  "git clone https://example.com/r"):
+            self.assertTrue(SB.needs_internet(c), c)
+        for c in ("python test.py", "pip install --no-index x", "git status", "echo pip"):
+            self.assertFalse(SB.needs_internet(c), c)
+
     def test_timeouts(self):
         self.assertEqual(SB.timeout_of(30), 30)
         self.assertEqual(SB.timeout_of(45), SB.DEFAULT_TIMEOUT)

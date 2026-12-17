@@ -978,6 +978,7 @@ class ChatTools:
             command = sandbox.checked_command(command)
         except ValueError as e:
             return out(False, f"error: {e}")
+        internet = internet or sandbox.needs_internet(command)   # (pip install and the like, even when not asked for)
         if sandbox.needs_card("ask", internet, self.chat in ASKS.allowed):
             call = self.call_id or f"c{int(t0 * 1000)}"
             w = ASKS.open(self.chat, call)
