@@ -1067,10 +1067,10 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(sorted(got["titles"]), ["high", "low", "none", "xhigh"])
         self.assertEqual(got["nearest"], ["none", None, "low", "high", "high", "xhigh", "xhigh"])
         self.assertEqual(got["logo"]["src"], "web/logo-qwen.svg")
-        self.assertEqual(got["logos"], [{"src": "web/logo-inkling.svg", "mono": True},   # (one colour: white on dark)
+        self.assertEqual(got["logos"], [None,                                           # (Inkling: no mark, the chip)
                                         {"src": "web/logo-mistral.svg", "mono": False},
                                         {"src": "web/logo-gemma.svg", "mono": False}, None])
-        for n in ("inkling", "mistral", "gemma"):                                    # (each one there to be served)
+        for n in ("mistral", "gemma"):                                    # (each one there to be served)
             self.assertTrue((Path(__file__).parent / "web" / f"logo-{n}.svg").is_file())
 
     def test_inkling_its_five_efforts(self):
