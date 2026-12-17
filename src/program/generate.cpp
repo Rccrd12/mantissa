@@ -626,6 +626,12 @@ bool pcie_rule_onoff() {
     static const bool v = [] { const char* e = std::getenv("MANTISSA_PCIE_RULE"); return !(e != nullptr && std::strcmp(e, "balance") == 0); }();
     return v;
 }
+// The on/off rule's off state with the CPU faster than the link: the balance share rather than none (PcieAuto::step).
+// MANTISSA_PCIE_SPLIT=0: none, as 2.0.4.
+bool pcie_split_on() {
+    static const bool v = [] { const char* e = std::getenv("MANTISSA_PCIE_SPLIT"); return !(e != nullptr && *e != '\0' && std::atoi(e) == 0); }();
+    return v;
+}
 double pcie_frac_for_gbps(double gbps, double base) {
     if (gbps <= 0.0) return base;
     if (pcie_rule_onoff()) return gbps >= 20.0 ? base : gbps < 4.0 ? 0.0 : std::min(base, std::max(0.05, base * (gbps / 26.0)));
@@ -650,6 +656,7 @@ struct PcieAuto {
     bool active = false, on = false;
     double frac = 0.0, link = 0.0, ms0 = 0.0;
     double best = 0.0;   ///< the CPU's fastest period without the share: what it can do when nothing else holds it back
+    double split = 0.0;  ///< off, with the CPU the faster: the share the link still takes (0: none)
     int64_t b0 = 0;
     int windows = 0, agree = 0, changes = 0, updates = 0;
     /// `start_on`: the share from the first window (the policy still measures, and drops it if the CPU is the faster).
@@ -658,7 +665,7 @@ struct PcieAuto {
         on = use && start_on;
         frac = f;
         link = gbps;
-        best = 0.0;
+        best = split = 0.0;
         agree = changes = updates = 0;
         mark(pool);
     }
@@ -717,15 +724,32 @@ struct PcieAuto {
         const bool want = on ? cpu < 1.3 * link : best < 1.15 * link;
         agree = want != on ? agree + 1 : 0;
         const bool change = agree >= 2;
+        bool moved = false;
+        if (change) {
+            on = want;
+            agree = 0;
+            if (++changes >= 4) active = false;
+            moved = true;
+        }
+        // Off because the CPU is the faster: the link still takes the balance share of the misses, which the CPU and
+        // the GPU then compute side by side, instead of none.  Measured on the 8 GB laptop (RTX 5070 Laptop, Core Ultra 9
+        // 285H), Qwen4 35B UD-Q4_K_XL, tools/ab_engine.py, 4 runs each: 69.0 tok/s at 0 (58.8-76.6), 79.6 with the split
+        // at 0.25 (78.7-80.3); llama.cpp's llama-bench on the same file 21-30 tok/s.  A pack whose CPU reads under the
+        // link (IQ3_XXS) keeps the on/off rule's share as before: balance's 0.65-0.75 there measured 74-85 against 88-98.
+        // MANTISSA_PCIE_SPLIT=0: none, as before.
+        const double s = !on && pcie_split_on() && best >= 1.15 * link ? balance(link, best) : 0.0;
+        if (std::fabs(s - split) >= 0.025) {
+            split = s;
+            moved = true;
+        }
         std::fprintf(stderr, "mantissa generate: the CPU's expert rows %.1f GB/s (best %.1f), the link %.1f GB/s: pcie_frac %.2f%s\n",
-                     cpu, best, link, change ? (want ? frac : 0.0) : (on ? frac : 0.0),
+                     cpu, best, link, share(),
                      change ? "" : want != on ? " (once more to change)" : "");
-        if (!change) return 0;
-        on = want;
-        agree = 0;
-        if (++changes >= 4) active = false;
-        return on ? 1 : -1;
+        if (!moved) return 0;
+        return share() > 0.0 ? 1 : -1;
     }
+    /// The share of the misses the link takes now: the on/off rule's when on, the split when off (0: none).
+    double share() const { return on ? frac : split; }
 };
 
 /// Whether decoding starts with the PCIe share on (PcieAuto::start's start_on): the RAM tier holds part of the experts.
@@ -6272,8 +6296,8 @@ int main(int argc, char** argv) {
                                         a + 1, !from_sfx && !cold && T > 1 ? rms : 0.0, a == T - 1);
                     if (req_pcie_frac == o.pcie_frac)   // (a request that sets its own share is not measured)
                         if (const int c = pcie_auto.step(pool); c != 0) {   // (the requests after it start so too)
-                            o.pcie_frac = req_pcie_frac = c > 0 ? pcie_auto.frac : 0.0;
-                            drive.d.pcie_num = c > 0 ? std::max(1, std::min(256, (int) (pcie_auto.frac * 256.0 + 0.5))) : 0;
+                            o.pcie_frac = req_pcie_frac = c > 0 ? pcie_auto.share() : 0.0;
+                            drive.d.pcie_num = c > 0 ? std::max(1, std::min(256, (int) (pcie_auto.share() * 256.0 + 0.5))) : 0;
                             ver.set_no_pcie(c < 0);
                             for (int st = 0; st < split_drive.n; ++st) split_drive.pcie_num[st] = drive.d.pcie_num;
                         }
@@ -7422,7 +7446,7 @@ int main(int argc, char** argv) {
             df_now = df_next;
             if (timed_round)
                 if (const int c = pcie_auto.step(pool); c != 0) {   // (the next windows are captured again)
-                    drive.d.pcie_num = c > 0 ? std::max(1, std::min(256, (int) (pcie_auto.frac * 256.0 + 0.5))) : 0;
+                    drive.d.pcie_num = c > 0 ? std::max(1, std::min(256, (int) (pcie_auto.share() * 256.0 + 0.5))) : 0;
                     ver.set_no_pcie(c < 0);
                 }
             if (window_trace() && use_df && !use_both)
