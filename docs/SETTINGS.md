@@ -92,12 +92,16 @@ Mantissa closes the model, measures and starts again with it; `--tune-pc` withou
 `--no-tune-pc` never; or by hand: `python tools/calibrate.py <config>.json`, with the server stopped, because it needs the
 GPU) measures the decode speed with a few values of the settings that depend on the PC:
 - **Qwen4:** `--pcie-frac` (the share of the experts missing from VRAM that go over PCIe instead of to the CPU),
-  `--spec-min-p` (how sure the drafter must be to extend a window) and `--pool-workers` (the CPU threads that compute
-  experts).
+  `--spec-min-p` (how sure the MTP drafter must be to extend a window; not measured while DFlash 2 drafts alone, which
+  does not read it) and `--pool-workers` (the CPU threads that compute experts). From the Models page it also compares
+  the drafters: DFlash 2 (or Auto) against the MTP drafter, or the other way round. Each drafter runs in an engine start
+  of its own, the current one before and after the other, and Drafting switches only when the other is faster than both
+  runs by more than 5%. On RTX 30 cards DFlash 2's block can cost more than it saves. Undo this tuning and Reset to
+  defaults put the drafter before back.
 - **Gemma 4:** the CPU lane on or off (`--cpu-threads 0`), `--mtp-min-p` and the lane's threads.
 - **Inkling:** `--threads`.
 
-Each value is measured beside the default, prompt by prompt. A value is kept only when it beats the default in every
+Each value is measured beside the default, prompt by prompt, the two taking turns at going first. A value is kept only when it beats the default in every
 check, by more than 3%, and the gain is not noise. It takes about 5 minutes and stops at 8. The setup writes what it
 keeps into the config, and applies it again when the setup runs again on the same PC and model.
 

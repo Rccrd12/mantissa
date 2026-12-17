@@ -2711,6 +2711,8 @@ def can_undo_tuning(cfg: dict) -> bool:
         own = (cfg.get("installer") or {}).get("tuned") or {}
         ch = own.get("changed") or []
         now = CAL.tuning_of([str(a) for a in cfg.get("args") or []], models.family(cfg))
+        if any(isinstance(c, dict) and c.get("flag") == CAL.DRAFT_KEY for c in ch):
+            now[CAL.DRAFT_KEY] = models.settings_of(cfg).get("draft")    # (a drafter the tuning switched to)
         return bool(ch) and not own.get("failed") and all(
             isinstance(c, dict) and c.get("flag") in now and now[c["flag"]] == c.get("to") for c in ch)
     except Exception:                                   # (never stops the page)
@@ -3566,6 +3568,10 @@ class Service:
         own = (cfg.get("installer") or {}).get("tuned")
         if isinstance(own, dict):
             base["can_undo"] = can_undo_tuning(cfg)
+            # a drafter the tuning switched to, still drafting: not the defaults (Reset puts the one before back)
+            sw = next((c for c in own.get("changed") or [] if isinstance(c, dict) and c.get("flag") == "drafting"), None)
+            if sw and models.settings_of(cfg).get("draft") == sw.get("to"):
+                base["at_defaults"] = False
             return {**own, **base}
         try:
             stamp = p.stat().st_mtime
@@ -3597,18 +3603,29 @@ class Service:
         if fam not in ("qwen", "gemma4", "ik2"):
             raise ValueError(f"{p.name}: its engine has no settings to tune")
         import calibrate as CAL
-        args = [str(a) for a in cfg.get("args") or []]
+        # a drafter the last tuning switched to goes back to the one before, by Undo and by Reset alike (the setup's
+        # choice is the default)
+        draft_back = next((c.get("from") for c in ((cfg.get("installer") or {}).get("tuned") or {}).get("changed") or []
+                           if isinstance(c, dict) and c.get("flag") == CAL.DRAFT_KEY), None)
+        if undo and not can_undo_tuning(cfg):
+            raise ValueError("the last tuning can't be undone: it changed nothing, or its settings changed since")
+        base = cfg
+        if draft_back and models.settings_of(cfg).get("draft") != draft_back:
+            try:
+                base = models.apply(cfg, {"draft": draft_back})
+            except ValueError:                              # (that drafter is gone from this PC: the one now stays)
+                base = cfg
+        args = [str(a) for a in base.get("args") or []]
         if undo:
-            if not can_undo_tuning(cfg):
-                raise ValueError("the last tuning can't be undone: it changed nothing, or its settings changed since")
             for c in cfg["installer"]["tuned"]["changed"]:
-                args = CAL.with_arg(args, c["flag"], c.get("from"))
+                if c.get("flag") != CAL.DRAFT_KEY:
+                    args = CAL.with_arg(args, c["flag"], c.get("from"))
         else:
             args = CAL.apply(args, {}, fam)
         running = self._is_running(p)
         if running:
             self._restart_busy()
-        new = json.loads(json.dumps(cfg))
+        new = json.loads(json.dumps(base))
         new["args"] = args
         (new.get("installer") or {}).pop("tuned", None)
         try:
@@ -3678,7 +3695,7 @@ class Service:
         import calibrate as CAL
         loaded_now = bool(hasattr(self.engine, "alive") and self.engine.alive())
         prep_msg = "Unloading current model to free GPU memory…" if loaded_now else "Loading the model…"
-        steps = CAL.initial_steps(fam, prep_detail=prep_msg)
+        steps = CAL.initial_steps(fam, prep_detail=prep_msg, drafter=CAL.drafter_alternative(cfg) is not None)
         model_title = self.model_label or cfg.get("model_name") or p.name
         cancel_ev = threading.Event()
         with self.tune_lock:
@@ -3744,7 +3761,8 @@ class Service:
                     self.tune_state["steps"][0]["detail"] = "Loading the model…"
                     self.tune_state["detail"] = "Loading the model…"
             try:
-                ok = bool(SU.calibrate_config(p, on_progress=_on_progress, cancel=cancel_ev, budget_s=None))
+                ok = bool(SU.calibrate_config(p, on_progress=_on_progress, cancel=cancel_ev, budget_s=None,
+                                              drafters=True))
             except Exception as e:  # noqa: BLE001
                 err = str(e)
             self._tuned_hit = None
