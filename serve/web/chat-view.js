@@ -129,7 +129,8 @@ function UserMsg({m, i}) {
 // thought are in its reasoning's trace: trace.js)
 function answerHtml(m, streaming) {
   // the copies its tools changed, under it, wherever the calls were made (serve/workspace.py)
-  const copies = madeHtml(m) + (m.tools || []).map((t, k) => copiesHtml(t, k)).join("");
+  // (the files it made once the answer is done, all of them when its "+N" was clicked)
+  const copies = (streaming ? "" : madeHtml(m, madeAll.has(m))) + (m.tools || []).map((t, k) => copiesHtml(t, k)).join("");
   return answerText(m, streaming) + (copies ? `<div class="copies">${copies}</div>` : "");
 }
 function answerText(m, streaming) {
@@ -156,6 +157,7 @@ const numsHtml = (text) => text.split(" · ").map((p) => {
 // that shows it in File Explorer (shown, never run)
 const LANG = {py: "python", js: "javascript", mjs: "javascript", ts: "typescript", md: "markdown", sh: "bash", ps1: "powershell",
               yml: "yaml", htm: "html", rs: "rust", rb: "ruby", kt: "kotlin", cs: "csharp", h: "c", hpp: "cpp", txt: ""};
+const madeAll = new WeakSet();     // the answers whose every file is shown
 async function openMade(m, name) {
   const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
   if (!chat) return;
@@ -197,6 +199,7 @@ class Answer extends Component {
       const m = this.props.m;
       if (b.dataset.a === "copy-diff" || b.dataset.a === "copy-put") { this.onCopy(b); return; }
       if (b.dataset.a === "made-open") { openMade(m, b.dataset.made); return; }
+      if (b.dataset.a === "made-more") { if (madeAll.has(m)) madeAll.delete(m); else madeAll.add(m); this.paint(); return; }
       if (b.dataset.a === "copy-error") copyText(m.error || "", true);
       else if (b.dataset.a === "retry") { if (m.lost && m.pending && m.job) resumePending(true); else regenerate(); }
     };
