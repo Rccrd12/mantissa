@@ -763,6 +763,40 @@ class Workspace:
         else:
             subprocess.Popen(["xdg-open", str(full.parent)])
 
+    # what launch() opens: documents, pictures and sound in their program; text and code in its editor, never run.
+    # Anything else (a program, a shortcut, an installer...) is only shown in its folder.
+    LAUNCH_OPEN = {"txt", "md", "csv", "tsv", "log", "json", "xml", "yaml", "yml", "pdf", "png", "jpg", "jpeg", "gif",
+                   "webp", "bmp", "mp3", "wav", "ogg", "flac", "m4a", "mp4", "webm", "mkv", "mov", "docx", "xlsx",
+                   "pptx", "odt", "ods", "odp", "rtf", "epub"}
+    LAUNCH_EDIT = {"py", "js", "mjs", "ts", "tsx", "jsx", "html", "htm", "css", "svg", "sh", "bat", "cmd", "ps1", "c",
+                   "cpp", "h", "hpp", "rs", "go", "java", "kt", "cs", "rb", "php", "lua", "sql", "ini", "toml", "cfg",
+                   "conf", "tex"}
+
+    def launch(self, path: str):
+        """The file in this PC's program for it, as a double click would open a document: text and code in an editor
+        (the "edit" verb, Notepad when there is none), so a script the model wrote is read, never run."""
+        full, _ = self.inside(path)
+        if not full.is_file():
+            raise WorkspaceError(f"{path}: no such file in the chat's folder.")
+        ext = full.suffix.lower().lstrip(".")
+        edit = ext in self.LAUNCH_EDIT
+        if not edit and ext not in self.LAUNCH_OPEN:
+            raise WorkspaceError("Mantissa doesn't open this kind of file. Show it in its folder instead.")
+        import subprocess
+        import sys
+        if os.name == "nt":
+            if not edit:
+                os.startfile(str(full))
+                return
+            try:
+                os.startfile(str(full), "edit")
+            except OSError:
+                subprocess.Popen(["notepad.exe", str(full)])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-t", str(full)] if edit else ["open", str(full)])
+        else:
+            subprocess.Popen(["xdg-open", str(full)])
+
     def put_back(self, copy: str) -> dict:
         """The copy over its original, after the user's click."""
         e = self._entry(copy)

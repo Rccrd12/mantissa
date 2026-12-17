@@ -7166,6 +7166,12 @@ def make_handler(svc: Service):
                         svc.workspaces.of(chat).reveal(req["path"])
                         self._json(200, {"ok": True})
                         return
+                    if path == "/api/files/launch":              # the file in its program: this PC only, never run
+                        if not near:
+                            raise ValueError("only this PC can open its files")
+                        svc.workspaces.of(chat).launch(req["path"])
+                        self._json(200, {"ok": True})
+                        return
                     if not (self.who is None or self.who.cls == "loopback" or svc.files_from_afar()):
                         self._json(403, {"error": {"type": "permission_error",
                                                    "message": "this device can't reach the PC's files"}})
@@ -7558,7 +7564,8 @@ def make_handler(svc: Service):
                             "/api/access/files"):
                     self._access_post(path)
                     return
-                if path in ("/api/files/diff", "/api/files/put_back", "/api/files/forget", "/api/files/open", "/api/files/reveal"):
+                if path in ("/api/files/diff", "/api/files/put_back", "/api/files/forget", "/api/files/open", "/api/files/reveal",
+                            "/api/files/launch"):
                     self._files_post(path)
                     return
                 if path in ("/models/load", "/models/unload"):
