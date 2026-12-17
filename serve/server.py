@@ -7189,8 +7189,8 @@ def make_handler(svc: Service):
                     ws = svc.workspaces.of(chat)
                     if path == "/api/files/answer":          # a command's card: once, for this chat, or no
                         answer = req.get("answer")
-                        if answer not in ("once", "chat", "deny"):
-                            raise ValueError('send {"chat", "path": the call id, "answer": "once" | "chat" | "deny"}')
+                        if answer not in ("once", "chat", "deny", "stop"):
+                            raise ValueError('send {"chat", "path": the call id, "answer": "once" | "chat" | "deny" | "stop"}')
                         out = {"ok": workspace.ASKS.answer(chat, req["path"], answer)}
                     elif path == "/api/files/diff":
                         out = ws.diff(req["path"])

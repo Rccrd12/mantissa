@@ -27,6 +27,9 @@ FAKE = textwrap.dedent("""
     (folder.parent / "request.json").write_text(json.dumps(req))
     if req["command"] == "make":
         (folder / "made.txt").write_text("new")
+    if req["command"] == "sleep":
+        import time
+        time.sleep(30)
     if req["command"] == "garbage":
         print("not json")
         sys.exit(0)
@@ -42,6 +45,11 @@ class Cards(unittest.TestCase):
         self.assertFalse(SB.needs_card("ask", False, True))         # Allow for this chat
         for mode in SB.MODES:                                       # the internet always asks
             self.assertTrue(SB.needs_card(mode, True, True))
+
+    def test_memory_follows_the_free_ram(self):
+        self.assertEqual(SB.memory_for(10_000), 10_000 - SB.KEEP_FREE_MB)
+        self.assertEqual(SB.memory_for(1_500), SB.MIN_MEMORY_MB)
+        self.assertGreaterEqual(SB.memory_for(), SB.MIN_MEMORY_MB)
 
     def test_timeouts(self):
         self.assertEqual(SB.timeout_of(30), 30)
@@ -119,9 +127,23 @@ class Helper(unittest.TestCase):
         self.assertEqual(Path(req["folder"]), self.folder.resolve())
         self.assertEqual(Path(req["temp"]).name, "chat.tmp")              # beside the folder, not in it
         self.assertFalse(req["internet"])
-        self.assertEqual((req["timeout_s"], req["memory_mb"], req["processes"]), (30, SB.MEMORY_MB, SB.PROCESSES))
+        self.assertEqual((req["timeout_s"], req["processes"]), (30, SB.PROCESSES))
+        self.assertGreaterEqual(req["memory_mb"], SB.MIN_MEMORY_MB)              # from the RAM free now
         self.assertEqual(Path(req["env"]["PYTHONPATH"]).name, ".libs")
         self.assertFalse(SB.temp_for(self.folder).exists())                # emptied after
+
+    def test_the_user_stops_it(self):
+        import threading
+        import time
+        stop = threading.Event()
+        threading.Timer(0.5, stop.set).start()
+        t0 = time.monotonic()
+        ran = SB.run("sleep", self.folder, helper=self.helper, cancel=stop)
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertTrue(ran.stopped)
+        self.assertFalse(ran.ok)
+        self.assertIn("stopped", SB.for_model(ran))
+        self.assertIn("the user can stop it", SB.tool_spec()["function"]["description"])
 
     def test_what_it_changed(self):
         ran = SB.run("make", self.folder, helper=self.helper)

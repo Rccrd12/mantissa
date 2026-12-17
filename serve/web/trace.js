@@ -104,16 +104,18 @@ export function madeHtml(m, all = false) {
 export function askHtml(t, k) {
   const a = t.ask;
   if (!a || t.state !== "running") return "";
-  const sent = a.sent ? `<span class="ask__sent">${a.sent === "deny" ? "Not allowed" : "Allowed"}</span>` : "";
-  return `<div class="ask" data-tool="${k}" role="group" aria-label="A command to allow">` +
+  const sent = a.sent ? `<span class="ask__sent">${a.sent === "deny" ? "Not allowed" : a.sent === "stop" ? "Stopping" : "Allowed"}</span>` : "";
+  const buttons = a.running ? `<span class="ask__sent">Running</span><button type="button" class="btn btn--sm btn--secondary" data-a="ask-stop">Stop</button>`
+    : `<button type="button" class="btn btn--sm btn--ghost" data-a="ask-deny">Deny</button>` +
+      (a.internet ? "" : `<button type="button" class="btn btn--sm btn--secondary" data-a="ask-chat">Allow for this chat</button>`) +
+      `<button type="button" class="btn btn--sm btn--primary" data-a="ask-once">Allow</button>`;
+  return `<div class="ask" data-tool="${k}" role="group" aria-label="${a.running ? "A running command" : "A command to allow"}">` +
     `<div class="ask__head">${ico("tool")}<span class="ask__title">${esc(a.reason || "Run a command")}</span>` +
     (a.internet ? `<span class="ask__net">${ico("globe")}Internet</span>` : "") + `</div>` +
     `<pre class="tool__pre ask__cmd">${esc(a.command)}</pre>` +
     `<div class="ask__foot"><span class="ask__note">${a.internet ? "Runs in the sandbox, in this chat's folder, with the internet."
       : "Runs in the sandbox: it sees only this chat's folder."}</span>` +
-    (sent || `<button type="button" class="btn btn--sm btn--ghost" data-a="ask-deny">Deny</button>` +
-      (a.internet ? "" : `<button type="button" class="btn btn--sm btn--secondary" data-a="ask-chat">Allow for this chat</button>`) +
-      `<button type="button" class="btn btn--sm btn--primary" data-a="ask-once">Allow</button>`) + `</div></div>`;
+    (sent || buttons) + `</div></div>`;
 }
 // a tool call made while the model thought (before any of the answer's text) sits in the trace; one made once the answer
 // had started stays in the text, where it was made - and so does every call of a model that does not think

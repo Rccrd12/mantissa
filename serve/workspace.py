@@ -996,7 +996,19 @@ class ChatTools:
                                   "the user, or go on without it.")
         ws = self.workspaces.of(self.chat)
         ws.dir.mkdir(parents=True, exist_ok=True)
-        ran = sandbox.run(command, ws.dir, internet=internet)
+        # running: its card shows Stop (answered "stop" by the page), and the chat's own stop ends it too
+        call = self.call_id or f"c{int(t0 * 1000)}"
+        w = ASKS.open(self.chat, call)
+        self.asking = {"command": command, "reason": reason[:300], "internet": internet, "running": True}
+
+        class _Stop:
+            def is_set(self):
+                return w["event"].is_set() or (cancel is not None and cancel.is_set())
+        try:
+            ran = sandbox.run(command, ws.dir, internet=internet, cancel=_Stop())
+        finally:
+            self.asking = None
+            ASKS.close(self.chat, call)
         files = []
         for kind, rel in ran.changed:
             rel = rel.replace("\\", "/")

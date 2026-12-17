@@ -384,7 +384,7 @@ function onTool(m, x) {
   if (x.event === "call") {
     Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
   } else if (x.event === "ask") {                // a command waiting for the user's click (serve/workspace.py)
-    t.ask = {command: x.command, reason: x.reason, internet: !!x.internet};
+    t.ask = {command: x.command, reason: x.reason, internet: !!x.internet, running: !!x.running};
   } else if (x.event === "result") {
     delete t.ask;
     Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms,

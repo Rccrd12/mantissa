@@ -18,7 +18,8 @@ Keys, passwords, browser profiles, network paths and Mantissa's own folder are n
 copies only with Settings › Use on your phone › Files on this PC on, and a PIN, a password or the API key set. The folder
 goes with its chat.
 
-**The model runs commands, after your click.** On Windows, when it needs to run a script or a program, the chat shows the command and asks: Deny, Allow, or Allow for this chat. It runs in a sandbox that sees only the chat's folder of copies, without the internet unless the command asks for it, and that one is asked every time. The files it makes show under the answer like the others.
+**The model runs commands, after your click.** On Windows, when it needs to run a script or a program, the chat shows the command and asks: Deny, Allow, or Allow for this chat. It runs in a sandbox that sees only the chat's folder of copies, without the internet unless the command asks for it, and that one is asked every time. The files it makes show under the answer like the others. A command has no short time limit: while it runs its card shows Stop. It may use
+the RAM free when it starts, less 2 GB kept for Windows and the model.
 
 **Mantissa's own instructions can be turned off.** Settings › Global instructions has a switch for them, with one for
 the formulas and one for the cards.

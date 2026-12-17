@@ -5,8 +5,8 @@ terminal (github.com/Rccrd12/Lumo, windows/src-tauri/src/terminal.rs).  There it
   * reads and writes that folder only, and a temporary folder of its own beside it; Python and Node, when installed,
     are opened to it to read and run; the user's files and the other chats' folders stay closed;
   * has no internet, unless the model asked for it and the user allowed that command on its card;
-  * is stopped after its time, with everything it started, and can't hold more than MEMORY_MB nor start more than
-    PROCESSES programs at once;
+  * is stopped by the user or after its time, with everything it started, and can't hold more than memory_for()
+    nor start more than PROCESSES programs at once;
   * gets none of the server's keys or tokens (the helper passes on only where Windows and the programs are).
 Off Windows, or where Windows won't make the sandbox, available() is False and the model isn't offered commands.
 
@@ -40,10 +40,12 @@ HELPER_PLACES = (ROOT / "build" / HELPER, ROOT / "packaging" / "windows" / "sand
 
 MAX_COMMAND = 4000                    # the longest command a model may give
 MAX_OUTPUT = 32 * 1024                # what goes back to the model of what the command printed, at most
-MEMORY_MB = 4096                      # all the command's programs together, at most
+MEMORY_MB = 4096                      # all the command's programs together, at most, when the free RAM can't be read
+KEEP_FREE_MB = 2048                   # RAM a command leaves to Windows and to the model (its experts' cache grows)
+MIN_MEMORY_MB = 1024                  # a command gets at least this much, however full the RAM is
 PROCESSES = 64                        # programs running at once, at most
-TIMEOUTS = (30, 120, 600)             # the times Settings offers, in seconds; anything else reads as the default
-DEFAULT_TIMEOUT = 120
+TIMEOUTS = (30, 120, 600, 3600)       # the times Settings offers, in seconds; anything else reads as the default
+DEFAULT_TIMEOUT = 3600                # no short cap: the user stops a long command from its card (run's cancel)
 MODES = ("plan", "ask", "auto", "run")
 # folders a command fills by itself (installed packages, caches): what changes in them isn't listed
 NOT_LISTED = {".libs", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache", ".tmp"}
@@ -62,10 +64,11 @@ class Ran:
     not_started: str | None = None    # it never started: why
     internet: bool = False
     changed: list[tuple[str, str]] = field(default_factory=list)   # ("created" | "edited", path in the folder)
+    stopped: bool = False             # the user stopped it (run's cancel)
 
     @property
     def ok(self) -> bool:
-        return self.code == 0 and not self.timed_out and self.not_started is None
+        return self.code == 0 and not self.timed_out and not self.stopped and self.not_started is None
 
     @property
     def denied(self) -> bool:
@@ -224,6 +227,37 @@ def runtimes() -> tuple[list[str], list[str]]:
     return first, read
 
 
+def free_mb() -> int | None:
+    """The RAM free now, in MB: what Windows calls available (the model's own memory is already taken out)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            st = Status()
+            st.dwLength = ctypes.sizeof(Status)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return None
+            return int(st.ullAvailPhys // (1 << 20))
+        return int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1 << 20))
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def memory_for(free: int | None = None) -> int:
+    """How much RAM a command may hold, from the RAM free when it starts: all but KEEP_FREE_MB, never under
+    MIN_MEMORY_MB; MEMORY_MB when the free RAM can't be read."""
+    free = free_mb() if free is None else free
+    if free is None:
+        return MEMORY_MB
+    return max(MIN_MEMORY_MB, free - KEEP_FREE_MB)
+
+
 def temp_for(folder: Path) -> Path:
     """Where a chat's commands keep their temporary files: beside its folder, not in it."""
     return folder.parent / f"{folder.name}.tmp"
@@ -234,14 +268,15 @@ def request_for(command: str, folder: Path, *, internet: bool = False, timeout_s
     first, read = runtimes() if os.name == "nt" else ([], [])
     return {"command": command, "folder": str(folder.resolve()), "temp": str(temp_for(folder).resolve()), "read": read,
             "path_first": first, "env": {"PYTHONPATH": str((folder / ".libs").resolve())},
-            "internet": bool(internet), "timeout_s": int(timeout_s), "memory_mb": MEMORY_MB,
+            "internet": bool(internet), "timeout_s": int(timeout_s), "memory_mb": memory_for(),
             "processes": PROCESSES, "max_output": MAX_OUTPUT * 2}
 
 
 def run(command: str, folder: Path, *, internet: bool = False, timeout_s: int = DEFAULT_TIMEOUT,
-        helper: list[str] | None = None) -> Ran:
+        helper: list[str] | None = None, cancel=None) -> Ran:
     """Runs `command` in the sandbox, in `folder`, `internet` or not, for `timeout_s` at most.  Blocking.  `helper`: the
-    program to ask instead of mantissa-sandbox.exe (the tests' stand-in)."""
+    program to ask instead of mantissa-sandbox.exe (the tests' stand-in).  `cancel` (a threading.Event): set, the
+    helper is ended, and its job object with it ends everything the command started."""
     started = time.monotonic()
     try:
         command = checked_command(command)
@@ -262,12 +297,32 @@ def run(command: str, folder: Path, *, internet: bool = False, timeout_s: int = 
     request = request_for(command, folder, internet=internet, timeout_s=timeout_s)
     before = snapshot(folder)
     try:
-        r = subprocess.run(helper + ["run"], input=json.dumps(request), capture_output=True, text=True,
-                           encoding="utf-8", timeout=int(timeout_s) + 30,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        answer = json.loads(r.stdout or "null")
+        p = subprocess.Popen(helper + ["run"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        got = {}
+
+        def talk():
+            try:
+                got["out"], got["err"] = p.communicate(json.dumps(request))
+            except (OSError, ValueError) as e:
+                got["error"] = e
+        talker = threading.Thread(target=talk, daemon=True)
+        talker.start()
+        limit = time.monotonic() + int(timeout_s) + 30
+        while talker.is_alive():
+            talker.join(0.25)
+            if talker.is_alive() and ((cancel is not None and cancel.is_set()) or time.monotonic() > limit):
+                p.kill()
+                talker.join(10)
+                if cancel is not None and cancel.is_set():
+                    return Ran(command=command, code=None, output="", ms=int((time.monotonic() - started) * 1000),
+                               stopped=True, internet=internet, changed=changes(before, snapshot(folder)))
+                raise subprocess.TimeoutExpired(helper, timeout_s)
+        if "error" in got:
+            raise got["error"]
+        answer = json.loads(got.get("out") or "null")
         if not isinstance(answer, dict):
-            raise ValueError(r.stderr.strip() or f"exit {r.returncode}")
+            raise ValueError((got.get("err") or "").strip() or f"exit {p.returncode}")
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
         return Ran(command=command, not_started=f"The sandbox didn't answer: {e}", internet=internet)
     finally:
@@ -286,7 +341,9 @@ def for_model(ran: Ran, timeout_s: int = DEFAULT_TIMEOUT) -> str:
     """What the model reads of a command."""
     if ran.not_started:
         return ran.not_started
-    if ran.timed_out:
+    if ran.stopped:
+        text = "The user stopped it, with everything it started."
+    elif ran.timed_out:
         text = f"Stopped after {timeout_s} s, with everything it started."
     else:
         text = f"Exit code {ran.code}." if ran.code is not None else "It ended without an exit code."
@@ -317,7 +374,8 @@ def tool_spec(timeout_s: int = DEFAULT_TIMEOUT, internet_allowed: bool = True) -
              f"folder.{net} Python and Node work when the user has them; install Python packages with pip install "
              "--target .libs (.libs is on PYTHONPATH). dir, vol, where /r and the NUL device don't work there: list files "
              "with for %f in (*) do @echo %f, and send unwanted output to a file. "
-             f"It is stopped after {timeout_s} s. You get its exit code and what it printed.")
+             + (f"It is stopped after {timeout_s} s. " if timeout_s < DEFAULT_TIMEOUT else
+                "It may run long; the user can stop it. ") + "You get its exit code and what it printed.")
     return {"type": "function", "function": {"name": "run_command", "description": about,
                                              "parameters": {"type": "object", "properties": props,
                                                             "required": ["command", "reason"]}}}
