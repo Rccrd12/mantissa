@@ -30,6 +30,7 @@ const PATCHES = [
   [')?lumo-cards(', ')?(?:mantissa|lumo)-cards('],
   ['lang: `lumo-${block.type}`', 'lang: `mantissa-${block.type}`'],
   ['|lumo-checklist/', '|(?:mantissa|lumo)-checklist/'],
+  ['"lumo-graph", "text"', '"lumo-graph", "mantissa-graph", "text"'],
   // Fenced code goes to Mantissa's own block (shims/code.ts).
   ['import { renderMath } from "./math";',
    'import { renderMath } from "./math";\nimport { alignCell, codeBlockOf, narrowTables, tableAlign } from "../../shims/code";'],

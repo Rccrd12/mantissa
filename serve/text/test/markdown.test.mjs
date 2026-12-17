@@ -580,3 +580,16 @@ test("Mantissa's blocks are named mantissa-…, and Lumo's names still read", ()
   ]);
   assert.equal(parseMarkdown("```lumo-quiz Q\n? a\n+ b\n- c\n```")[0].type, "quiz");
 });
+
+test("cards models slip on: an output named as a difference, two curves on one y: line, a chart of a function", () => {
+  const calc = "```mantissa-calc Interesse\ninput: C | capitale | 100..100000 | 10000 | €\ninput: r | tasso | 0..0.15 | 0.04\n" +
+    "output: M | montante | C*(1+r) | €\noutput: M-C | interessi | C*(1+r)-C | €\n```";
+  let root = dom.root();
+  renderMarkdown(root, calc);
+  assert.equal(root.find(".rc-slot").length, 1);
+  root = dom.root();
+  renderMarkdown(root, "```mantissa-plot Scarica\ny: V0*exp(-x/tau), 2\nx: 0..10\ninput: V0 | tensione | 1..12 | 5\ninput: tau | costante | 0.5..5 | 2\n```");
+  assert.equal(root.find(".rc-slot").length, 1);
+  assert.equal(parseMarkdown("```mantissa-chart Seno\ny: sin(x)\nx: 0..6\n```")[0].type, "plot");
+  assert.equal(parseMarkdown("```plot\ny: x**2\nxrange: -2..2\ninput: a | a | 0..1 | 1\n```")[0].type, "plot");
+});

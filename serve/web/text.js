@@ -3383,7 +3383,8 @@ function parseInput(text) {
   value = Math.min(range.max, Math.max(range.min, value));
   return { name, label, min: range.min, max: range.max, step, value, unit };
 }
-function parseOutput(text) {
+var SHOWN_SYMBOL = /^[^|=]{1,24}$/;
+function parseOutput(text, index = 0) {
   const fields = fieldsOf(text);
   let name;
   let label = "";
@@ -3397,6 +3398,13 @@ function parseOutput(text) {
   } else if (fields.length >= 3) {
     name = normalizeName(fields[0]);
     [label, source, unit = ""] = fields.slice(1);
+    if (!name && SHOWN_SYMBOL.test(fields[0].trim())) {
+      try {
+        return { name: `_out${index}`, shown: fields[0].trim().replace(/^\$+|\$+$/g, ""), label, expr: compile2(source), unit };
+      } catch {
+        return null;
+      }
+    }
   } else if (fields.length === 2) {
     name = normalizeName(fields[0]);
     source = fields[1];
@@ -3433,7 +3441,7 @@ function parseCalc(title, body) {
   for (const line of found) {
     if (FORMULA_KEYS.has(line.key)) formula || (formula = formulaOf(line.value));
     if (!OUTPUT_KEYS.has(line.key)) continue;
-    const output = parseOutput(line.value);
+    const output = parseOutput(line.value, outputs.length);
     if (!output || known2.has(output.name)) return null;
     if (!output.expr.vars.every((v) => known2.has(v))) return null;
     known2.add(output.name);
@@ -3464,14 +3472,9 @@ function parsePlot(title, body) {
       if (!r) return null;
       y = [r.min, r.max];
     } else if (CURVE_KEYS.has(line.key)) {
-      let expr;
-      try {
-        expr = compile2(line.value);
-      } catch {
-        return null;
-      }
-      if (!expr.vars.every((v) => known2.has(v))) return null;
-      curves.push({ expr, source: line.value });
+      const found2 = curvesOf(line.value);
+      if (!found2 || !found2.every((c) => c.expr.vars.every((v) => known2.has(v)))) return null;
+      curves.push(...found2);
     } else if (REGION_KEYS.has(line.key)) {
       if (inputs.some((i) => i.name === "y")) return null;
       const region = parseRegion(line.value, /* @__PURE__ */ new Set([...known2, "y"]));
@@ -3494,6 +3497,24 @@ function parsePlot(title, body) {
     plot.y = [...frame];
   }
   return plot;
+}
+function curvesOf(text) {
+  try {
+    return [{ expr: compile2(text), source: text.trim() }];
+  } catch {
+    if (text.includes("|") || /\d,\d/.test(text)) return null;
+  }
+  const parts = fieldsOf(text);
+  if (parts.length < 2 || parts.some((p) => !p)) return null;
+  const curves = [];
+  for (const source of parts) {
+    try {
+      curves.push({ expr: compile2(source), source });
+    } catch {
+      return null;
+    }
+  }
+  return curves;
 }
 var FRAMES = /* @__PURE__ */ new Map();
 function startValues(inputs) {
@@ -3712,7 +3733,7 @@ function renderCalc(calc, ctx, key) {
   const outs = calc.outputs.map((o) => {
     const num2 = h("span", { class: "rc-out-num" });
     numbers.set(o.name, num2);
-    const name = h("div", { class: "rc-out-name" }, h("span", { class: "rc-out-sym" }, ctx.math(texName(o.name))));
+    const name = h("div", { class: "rc-out-name" }, h("span", { class: "rc-out-sym" }, ctx.math(o.shown ?? texName(o.name))));
     if (o.label) name.append(h("span", { class: "rc-out-label", text: o.label, title: o.label }));
     const row = h("div", { class: "rc-out-row" }, num2);
     if (o.unit) row.append(h("span", { class: "rc-out-unit", text: o.unit, title: o.unit }));
@@ -3750,6 +3771,23 @@ function scopeOf(plot, values) {
   for (const i of plot.inputs) scope[i.name] = values[i.name] ?? i.value;
   return scope;
 }
+function jumps(expr, scope, a, va, b, vb, span) {
+  if (!(Math.abs(vb - va) > span / 50)) return false;
+  for (let k = 0; k < 40 && b - a > 1e-9 * Math.max(1, Math.abs(a)); k++) {
+    const m2 = (a + b) / 2;
+    scope.x = m2;
+    const vm = safe(expr, scope);
+    if (!Number.isFinite(vm)) return true;
+    if (Math.abs(vm - va) > Math.abs(vb - vm)) {
+      b = m2;
+      vb = vm;
+    } else {
+      a = m2;
+      va = vm;
+    }
+  }
+  return Math.abs(vb - va) > span / 200;
+}
 function tracePlot(plot, values, width, height, view = plot) {
   const [x0, x1] = view.x;
   const [y0, y1] = view.y;
@@ -3759,20 +3797,25 @@ function tracePlot(plot, values, width, height, view = plot) {
     const pieces = [];
     let piece = [];
     let side = 0;
+    let px = NaN, pv = NaN;
     for (let i = 0; i <= n; i++) {
-      scope.x = x0 + (x1 - x0) * i / n;
+      const x = x0 + (x1 - x0) * i / n;
+      scope.x = x;
       const v = safe(curve.expr, scope);
       if (!Number.isFinite(v)) {
         if (piece.length) pieces.push(piece);
         piece = [];
+        px = pv = NaN;
         continue;
       }
       const now = v > y1 ? 1 : v < y0 ? -1 : 0;
-      if (piece.length && now && side === -now) {
+      if (piece.length && (now && side === -now || jumps(curve.expr, scope, px, pv, x, v, y1 - y0))) {
         pieces.push(piece);
         piece = [];
       }
       side = now;
+      px = x;
+      pv = v;
       const py = Math.min(2 * height, Math.max(-height, height - (v - y0) / (y1 - y0) * height));
       piece.push([width * i / n, py]);
     }
@@ -6304,21 +6347,26 @@ function renderMantissaPlot(plot, ctx, key) {
     const near = points.find((p) => Math.hypot(X(p.x) - px, Y(p.y) - py) < 10);
     cursor.replaceChildren(el("line", { x1: near ? X(near.x) : px, x2: near ? X(near.x) : px, y1: PAD.top, y2: PAD.top + ph, class: "mt-plot__hair" }));
     const rows = [];
+    let at2 = py;
     if (near) {
+      at2 = Y(near.y);
       cursor.append(el("circle", { cx: X(near.x), cy: Y(near.y), r: 5, class: `mt-plot__on mt-plot__c${near.curve % COLOURS}` }));
       rows.push(`<b>${KIND[near.kind]}</b> ${num(near.x, xs / 100)}, ${num(near.y, ys / 100)}`);
     } else {
       rows.push(`<b>x</b> ${num(x, xs / 100)}`);
       const scope = { ...values, x };
       plot.curves.forEach((c, i) => {
-        let y = NaN;
+        let y2 = NaN;
         try {
-          y = c.expr.evaluate(scope);
+          y2 = c.expr.evaluate(scope);
         } catch {
         }
-        if (!Number.isFinite(y)) return;
-        if (y >= view.y[0] && y <= view.y[1]) cursor.append(el("circle", { cx: px, cy: Y(y), r: 4.5, class: `mt-plot__on mt-plot__c${i % COLOURS}` }));
-        rows.push(`<i class="mt-plot__c${i % COLOURS}"></i>${plot.curves.length > 1 ? "" : "<b>y</b> "}${num(y, ys / 100)}`);
+        if (!Number.isFinite(y2)) return;
+        if (y2 >= view.y[0] && y2 <= view.y[1]) {
+          cursor.append(el("circle", { cx: px, cy: Y(y2), r: 4.5, class: `mt-plot__on mt-plot__c${i % COLOURS}` }));
+          if (rows.length === 1) at2 = Y(y2);
+        }
+        rows.push(`<i class="mt-plot__c${i % COLOURS}"></i>${plot.curves.length > 1 ? "" : "<b>y</b> "}${num(y2, ys / 100)}`);
       });
     }
     cursor.setAttribute("visibility", "visible");
@@ -6326,6 +6374,8 @@ function renderMantissaPlot(plot, ctx, key) {
     pill.hidden = false;
     const left = (near ? X(near.x) : px) / geo.W * r.width;
     pill.style.left = `${Math.max(4, Math.min(r.width - pill.offsetWidth - 4, left - pill.offsetWidth / 2))}px`;
+    const y = at2 / geo.H * r.height, tall = pill.offsetHeight;
+    pill.style.top = `${y - tall - 14 >= 0 ? y - tall - 14 : Math.min(r.height - tall, y + 14)}px`;
   };
   const hide = () => {
     pill.hidden = true;
@@ -6444,12 +6494,13 @@ var RICH_FENCE = new RegExp(`^(\`{3,})[ \\t]*(?:mantissa|lumo)-(${RICH_KINDS2.jo
 var FENCE_LINE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
 var closes = (open, close) => close[0] === open[0] && close.length >= open.length;
 var LOOSE_CARDS = /^[ \t]*(?:\*\*|`)?(?:mantissa|lumo)-cards(?:\*\*|`)?(?:[ \t]+(.*?))?[ \t]*$/;
-var LOOSE_PLOT_LINE = /^[ \t]*(formula|y|x|yrange|region)[ \t]*:/i;
-function loosePlot(lang, code) {
-  if (lang !== "" && lang.toLowerCase() !== "plot") return false;
+var LOOSE_PLOT_LINE = /^[ \t]*(formula|tex|equation|y|x|xrange|domain|yrange|region|input|slider|param|parameter|scale)[ \t]*:/i;
+var LOOSE_PLOT_LANGS = /* @__PURE__ */ new Set(["", "plot", "graph", "lumo-graph", "mantissa-graph", "text", "txt", "plaintext"]);
+function plotLines(code) {
   const keys = code.filter((l) => l.trim()).map((l) => LOOSE_PLOT_LINE.exec(l)?.[1].toLowerCase());
-  return keys.length > 0 && keys.every(Boolean) && keys.includes("y") && keys.includes("x");
+  return keys.length > 0 && keys.every(Boolean) && keys.includes("y") && keys.some((k) => k === "x" || k === "xrange" || k === "domain");
 }
+var loosePlot = (lang, code) => LOOSE_PLOT_LANGS.has(lang.toLowerCase()) && plotLines(code);
 var LIST_LINE = /^(?:[ \t]*$|[ \t]|[-*+•][ \t])/;
 var IMAGE_LINE = /^!\[([^\]\n]*)\]\(\s*(?:<([^>\s]+)>|((?:[^()\s]|\([^()\s]*\))+|[^)\s>]+))(?:\s+"[^"]*")?\s*\)$/;
 var isTableRule = (s) => s != null && /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/.test(s.trim()) && s.includes("-");
@@ -6552,7 +6603,8 @@ function parseMarkdown(input, partial = false) {
         }
         body.push(lines2[i]);
       }
-      blocks.push({ kind: "rich", type: rich[2], title: rich[3].trim(), body: body.join("\n"), open: !closed });
+      const type = rich[2] === "chart" && plotLines(body) ? "plot" : rich[2];
+      blocks.push({ kind: "rich", type, title: rich[3].trim(), body: body.join("\n"), open: !closed });
       i++;
       continue;
     }
