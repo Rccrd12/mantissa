@@ -1,0 +1,803 @@
+"""serve/workspace.py - a folder of its own for each web app chat, where the model works on copies.
+
+Lumo's way with local models (its workspace.rs), carried over: the model copies a file or a folder of the computer in
+(the original is only read), then reads, searches, writes, edits and deletes what is in there, and nothing outside it.
+Every path a model names is checked to stay inside: no "..", no drive or root, no link or junction on the way, no
+Windows name that means something else (a stream, a device, a short 8.3 name).
+
+The user sees what changed under the answer, and writes a copy over its original with a click (`put_back`), its
+differences seen first (`diff`).  Nothing else ever writes outside the folder.
+
+    <root>/<chat>              the chat's folder (root: `workspaces` beside the run configs)
+    <root>/<chat>.copies.json  what was copied from where: beside the folder, where no tool reaches, so a model can't
+                               change where "Write it over the original" writes
+
+Keys, passwords, recovery codes, browser profiles and Mantissa's own data are never copied (`is_sensitive`), and
+network paths are never opened: that would hand the server the user's Windows login.
+
+Who may copy from the computer is the server's choice (Settings > Use on your phone > Files on this PC): a chat on this
+PC always, one on another device only with that switch on and a PIN, a password or the API key protecting the server.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import stat
+from pathlib import Path, PurePath, PureWindowsPath
+
+COPY, LIST, READ, SEARCH, WRITE, EDIT, DELETE = (
+    "workspace_copy", "workspace_list", "workspace_read", "workspace_search", "workspace_write", "workspace_edit",
+    "workspace_delete")
+NAMES = (COPY, LIST, READ, SEARCH, WRITE, EDIT, DELETE)
+CHANGES = (WRITE, EDIT, DELETE)
+
+MAX_FILE = 50 * 1024 * 1024                  # the biggest file copied in
+MAX_FILES = 2_000                            # the most a folder copies
+MAX_BYTES = 300 * 1024 * 1024
+SKIP_DIRS = (".git", "node_modules", "target", "__pycache__", ".venv", "venv", "dist", "build", ".next")
+MAX_READ = 20_000                            # the most a read gives back
+MAX_LIST = 300                               # the most a listing names
+MAX_HITS = 60                                # the most a search finds
+MANIFEST_SUFFIX = ".copies.json"
+DIFF_MAX = 3_000                             # the most lines compared line by line
+DIFF_TEXT = 20_000                           # the most characters of each side sent with the differences
+MAX_ROUNDS = 25                              # rounds of tools an answer may take while it works on copies
+
+ABOUT = "Your own folder for this chat: you can't read or change the user's files, only copies of them here."
+
+NOTE = (" You can't open or change the user's files yourself: copy a file or folder into your own folder with "
+        "workspace_copy (its full path), then read and change the copy with the other workspace tools. The original never "
+        "changes, so say that the copy changed, never their file; the user can write it over the original with a click.")
+
+
+def _path(what: str) -> dict:
+    return {"type": "string", "description": what}
+
+
+def tools() -> list[dict]:
+    """The tools in the chat template's form ({name, description, parameters}), in Lumo's own words."""
+    return [
+        {"name": COPY, "description": f"{ABOUT} Copies a file or a folder of the user's computer into it, by its full "
+         "path (C:\\Users\\…), and says where the copy is. The original is only read. A folder leaves out .git, "
+         "node_modules and build output. Copy before you read or change anything; a file already copied is not copied "
+         "again.",
+         "parameters": {"type": "object", "properties": {"path": _path("The full path of the file or folder on the "
+                                                                        "computer.")}, "required": ["path"]}},
+        {"name": LIST, "description": f"{ABOUT} Lists what is in it (or in one of its folders), with sizes, and which "
+         "copies you changed.",
+         "parameters": {"type": "object", "properties": {"path": _path("A folder in it; empty for all of it.")}}},
+        {"name": READ, "description": f"{ABOUT} Reads a file in it, with line numbers. A long file is read in parts: "
+         "give the line to start from.",
+         "parameters": {"type": "object", "properties": {
+             "path": _path("The file, as workspace_copy or workspace_list name it."),
+             "from_line": {"type": "integer", "description": "The first line to read (1 is the first)."},
+             "lines": {"type": "integer", "description": "How many lines."}}, "required": ["path"]}},
+        {"name": SEARCH, "description": f"{ABOUT} Finds the lines of its text files that hold some words (any case).",
+         "parameters": {"type": "object", "properties": {
+             "text": {"type": "string", "description": "The words to find."},
+             "path": _path("Only in this file or folder of it.")}, "required": ["text"]}},
+        {"name": WRITE, "description": f"{ABOUT} Writes a whole file in it, new or over a copy. After changing a copy, "
+         "tell the user that the copy changed, not their file, and that the answer shows it with a button to put it "
+         "back.",
+         "parameters": {"type": "object", "properties": {
+             "path": _path("The file, in the folder."),
+             "content": {"type": "string", "description": "All of the file's text."}}, "required": ["path", "content"]}},
+        {"name": EDIT, "description": f"{ABOUT} Replaces a piece of a file in it: `old` must be found once, exactly as "
+         "written (read the file first). Tell the user afterwards that the copy changed, not their file.",
+         "parameters": {"type": "object", "properties": {
+             "path": _path("The file, in the folder."),
+             "old": {"type": "string", "description": "The text there now."},
+             "new": {"type": "string", "description": "What it becomes."},
+             "all": {"type": "boolean", "description": "Every time it is found, not once."}},
+             "required": ["path", "old", "new"]}},
+        {"name": DELETE, "description": f"{ABOUT} Deletes a file or a folder in it (never the user's own).",
+         "parameters": {"type": "object", "properties": {"path": _path("The file or folder, in the folder.")},
+                        "required": ["path"]}},
+    ]
+
+
+def folders_note(home: Path | None = None) -> str:
+    """The user's own folders as they are on this computer (OneDrive's when it holds them), for the model's
+    instructions: a model that guesses C:\\Users\\<name> from the user's name gets it wrong."""
+    home = Path(home or Path.home())
+    found = [f"home {home}"]
+    for name in ("Desktop", "Documents", "Downloads", "Pictures"):
+        at = next((p for p in (home / "OneDrive" / name, home / name) if p.is_dir()), None)
+        if at is not None:
+            found.append(f"{name} {at}")
+    return (f" The user's folders on this computer: {', '.join(found)}. Use these paths as they are; never guess one "
+            "from the user's name.")
+
+
+def system_note(home: Path | None = None) -> str:
+    return NOTE + folders_note(home)
+
+
+# ------------------------------------------------------------------------------------------------ what is never copied
+_DIRS = {".ssh", ".aws", ".azure", ".gnupg", ".claude", ".kube", ".docker", ".password-store", ".codex", ".gemini",
+         ".copilot", ".cursor", "gcloud", "usersecrets", ".terraform.d"}
+_NAMES = {"credentials", "credentials.json", ".credentials.json", ".netrc", "_netrc", ".git-credentials", "id_rsa",
+          "id_ed25519", "id_ecdsa", "auth.json", "oauth_creds.json", ".npmrc", ".pypirc", ".yarnrc.yml", ".pgpass",
+          ".vault-token"}
+_ENDINGS = (".pem", ".key", ".pfx", ".p12", ".kdbx", ".ppk", ".gpg", ".asc")
+_WORDS = ("recovery-code", "recovery_code", "recovery code", "recoverycode", "backup-code", "backup_code",
+          "backup code", "backupcode", "codici di recupero", "codici-di-recupero", "codici_di_recupero", "seed-phrase",
+          "seed_phrase", "seed phrase", "mnemonic", "password", "passwd")
+_PLACES = ("\\appdata\\roaming\\microsoft\\credentials", "\\appdata\\local\\microsoft\\credentials",
+           "\\appdata\\roaming\\microsoft\\protect", "\\appdata\\local\\google\\chrome\\user data",
+           "\\appdata\\local\\microsoft\\edge\\user data", "\\appdata\\local\\bravesoftware\\brave-browser\\user data",
+           "\\appdata\\roaming\\mozilla\\firefox\\profiles", "\\appdata\\roaming\\opera software",
+           "\\appdata\\roaming\\github cli", "\\appdata\\local\\vivaldi\\user data",
+           "\\appdata\\local\\packages\\thebrowsercompany.arc", "\\appdata\\roaming\\thunderbird\\profiles",
+           "\\appdata\\roaming\\code\\user\\globalstorage", "\\appdata\\roaming\\code - insiders\\user\\globalstorage",
+           "\\appdata\\local\\com.rccrd12.lumo", "\\appdata\\roaming\\com.rccrd12.lumo",
+           # Linux and macOS: the same profiles and sign-ins
+           "\\.mozilla\\firefox", "\\.config\\google-chrome", "\\.config\\chromium", "\\.config\\microsoft-edge",
+           "\\.config\\bravesoftware", "\\.config\\gh", "\\library\\keychains",
+           "\\library\\application support\\google\\chrome", "\\library\\application support\\firefox")
+
+
+def _plain(path) -> str:
+    """`path` lowercased with backslashes, each part as Windows takes it: the dots and spaces a name ends with dropped
+    (`.ssh.` is .ssh), what follows a colon in a name left out (`id_rsa:x` is id_rsa's stream)."""
+    whole = str(path).replace("/", "\\").lower()
+    parts = whole.split("\\")
+    return "\\".join(p if i == 0 else p.split(":")[0].rstrip(". ") for i, p in enumerate(parts))
+
+
+def is_sensitive(path, private=()) -> bool:
+    """Keys, credentials, recovery codes, browser profiles, and `private` (Mantissa's own data: its configs hold its API
+    key, remote-access.json its sessions): never copied, never listed."""
+    whole = _plain(path)
+    parts = [p for p in whole.split("\\") if p]
+    name = parts[-1] if parts else ""
+    if any(p in _DIRS for p in parts) or name in _NAMES or name.endswith(_ENDINGS):
+        return True
+    if any(w in name for w in _WORDS) or name == ".env" or name.startswith(".env."):
+        return True
+    if any(p in whole for p in _PLACES):
+        return True
+    for root in private:
+        r = _plain(root).rstrip("\\")
+        if r and (whole == r or whole.startswith(r + "\\")):
+            return True
+    return False
+
+
+# ------------------------------------------------------------------------------------------------ names
+_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$"}
+_SUPERSCRIPT = set("0123456789¹²³")
+
+
+def plain_name(s: str) -> bool:
+    """A name Windows takes as it is: not a stream ("a.txt:x"), a device ("con", "nul.txt", "com1"), a name with trailing
+    dots or spaces ("notes.txt."), a short 8.3 name ("NOTES~1.TXT"), nor characters a file name can't have."""
+    stem = s.split(".")[0].rstrip().lower()
+
+    def numbered(p):
+        return stem.startswith(p) and len(stem) == len(p) + 1 and stem[-1] in _SUPERSCRIPT
+    short = re.search(r"~\d", s) is not None
+    return (bool(s) and not s.endswith((".", " "))
+            and not any(ord(c) < 32 or c in ':<>"|?*' for c in s)
+            and stem not in _DEVICES and not numbered("com") and not numbered("lpt") and not short)
+
+
+def reachable_name(name: str) -> str:
+    """`name` as a copy is given it in the folder, one `inside` accepts: `Report~2023.docx` is `Report-2023.docx`,
+    `proj.` is `proj`."""
+    if plain_name(name):
+        return name
+    name = name.replace("~", "-").rstrip(". ")
+    return name if plain_name(name) else f"_{name}"
+
+
+def safe_id(chat: str) -> str:
+    out = "".join(c if (c.isascii() and c.isalnum()) or c in "-_" else "_" for c in str(chat)[:80])
+    return out or "chat"
+
+
+def fnv(data: bytes) -> int:
+    h = 0xcbf29ce484222325
+    for b in data:
+        h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def _hash_of(path: Path):
+    try:
+        return fnv(path.read_bytes())
+    except OSError:
+        return None
+
+
+def _is_link(path: Path) -> bool:
+    """A symbolic link, or a junction (Windows' own kind of link to a folder)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400)      # FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def _rel(parts) -> str:
+    return "/".join(parts)
+
+
+def _numbered_lines(content: str):
+    """The text without the `N| ` of workspace_read at the start of every line (numbered one after the other), if each
+    has one; None for any other."""
+    lines = content.splitlines()
+    if not lines:
+        return None
+    plain, want = [], None
+    for line in lines:
+        line = line.lstrip()
+        bar = line.find("|")
+        if bar < 0 or not line[:bar].isdigit():
+            return None
+        n = int(line[:bar])
+        if want is not None and n != want:
+            return None
+        want = n + 1
+        rest = line[bar + 1:]
+        if rest and not rest.startswith(" "):       # data separated by `|` (`7|Anna|30`) keeps its first column
+            return None
+        plain.append(rest[1:] if rest.startswith(" ") else rest)
+    text = "\n".join(plain)
+    return text + "\n" if content.endswith("\n") else text
+
+
+def _without_line_numbers(content: str):
+    """Text a model copied from workspace_read with its line numbers on every line: the text without them."""
+    return _numbered_lines(content) if len(content.splitlines()) >= 2 else None
+
+
+def _absolute(source: str) -> bool:
+    return PureWindowsPath(source).is_absolute() if os.name == "nt" else Path(source).is_absolute()
+
+
+def _network(source: str) -> bool:
+    """\\\\server\\share, \\\\?\\UNC\\…, \\\\.\\device, //server: opening one hands the server the user's Windows
+    login."""
+    return sum(1 for c in source[:2] if c in "\\/") == 2
+
+
+class WorkspaceError(Exception):
+    """What goes back to the model when a tool can't do what it asked."""
+
+
+class Workspace:
+    def __init__(self, folder: Path, private=()):
+        self.dir = Path(folder)
+        self.manifest_path = self.dir.with_name(self.dir.name + MANIFEST_SUFFIX)
+        self.private = tuple(private)
+
+    # the manifest
+    def manifest(self) -> list[dict]:
+        try:
+            data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            return [e for e in data if isinstance(e, dict) and isinstance(e.get("copy"), str)]
+        except (OSError, ValueError, TypeError):
+            return []
+
+    def save_manifest(self, entries):
+        tmp = self.manifest_path.with_name(self.manifest_path.name + ".tmp")
+        tmp.write_text(json.dumps(entries, indent=1), encoding="utf-8")
+        os.replace(tmp, self.manifest_path)
+
+    # paths
+    def inside(self, path: str) -> tuple[Path, tuple[str, ...]]:
+        """`path`, as a model names it, inside the folder: relative, or the folder's own full path before it."""
+        path = str(path or "").strip().strip('"')
+        win = PureWindowsPath(path)
+        if win.anchor or path.startswith("/"):
+            own = None
+            base = str(self.dir).replace("/", "\\").rstrip("\\").lower()
+            low = path.replace("/", "\\").lower()
+            if low == base or low.startswith(base + "\\"):
+                own = path[len(base):]
+            if own is None:
+                raise WorkspaceError(f"{path} is outside your folder: copy it in first with {COPY}.")
+            rel_text = own
+        else:
+            rel_text = path
+        clean = []
+        for part in re.split(r"[\\/]+", rel_text):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                raise WorkspaceError(f"{path} is outside your folder.")
+            if not plain_name(part) or part.lower().endswith(MANIFEST_SUFFIX):
+                raise WorkspaceError(f"{path}: not a name in your folder.")
+            clean.append(part)
+        at = self.dir
+        for part in clean:                           # no link or junction on the way, to anywhere
+            at = at / part
+            if _is_link(at):
+                raise WorkspaceError(f"{path} goes through a link: not followed.")
+        return self.dir.joinpath(*clean), tuple(clean)
+
+    def _not_found(self, path: Path) -> str:
+        """A path that isn't there: what the nearest folder that is there holds, so the model can pick the right name."""
+        d = path.parent
+        while True:
+            if d.is_dir():
+                try:
+                    names = sorted((e.name + ("\\" if e.is_dir() else "") for e in os.scandir(d)
+                                    if not is_sensitive(Path(e.path), self.private)), key=str.lower)
+                except OSError:
+                    names = []
+                more = max(0, len(names) - 80)
+                listed = ", ".join(names[:80]) + (f" and {more} more" if more else "")
+                return f"{path} doesn't exist. {d} holds: {listed or 'nothing'}."
+            if d.parent == d:
+                return f"{path} doesn't exist."
+            d = d.parent
+
+    # the tools
+    def run(self, name: str, args: dict) -> tuple[str, list]:
+        """One call: what goes back to the model, and the files it touched ([kind, copy's path in the folder, original
+        or None], kind "read", "edited", "created" or "deleted").  WorkspaceError: what the model is told instead."""
+        args = args if isinstance(args, dict) else {}
+
+        def text(k):
+            v = args.get(k)
+            return v if isinstance(v, str) else ("" if v is None else str(v))
+        self.dir.mkdir(parents=True, exist_ok=True)
+        if name == COPY:
+            return self.copy_in(text("path"))
+        if name == LIST:
+            return self.list(text("path")), []
+        if name == READ:
+            def num(k):
+                try:
+                    return int(args.get(k))
+                except (TypeError, ValueError):
+                    return None
+            return self.read(text("path"), max(1, num("from_line") or 1), num("lines")), []
+        if name == SEARCH:
+            return self.search(text("text"), text("path")), []
+        if name == WRITE:
+            return self.write(text("path"), text("content"))
+        if name == EDIT:
+            return self.edit(text("path"), text("old"), text("new"), args.get("all") is True)
+        if name == DELETE:
+            return self.delete(text("path"))
+        raise WorkspaceError(f"Unknown tool: {name}")
+
+    def copy_in(self, source: str):
+        source = source.strip().strip('"')
+        if _network(source):
+            raise WorkspaceError(f"{source}: only files on this computer can be copied, not network paths.")
+        if source.startswith("~"):
+            source = os.path.expanduser(source)
+        if not _absolute(source):
+            raise WorkspaceError(f"{source}: give the full path of the file or folder on the computer.")
+        src = Path(source)
+        try:
+            real = Path(os.path.realpath(src))
+        except (OSError, ValueError):
+            real = src
+        if is_sensitive(src, self.private) or is_sensitive(real, self.private) or \
+                is_sensitive(real, (self.dir.parent,)):
+            raise WorkspaceError(f"{source} holds keys or passwords: Mantissa never copies it.")
+        try:
+            meta = src.stat()
+        except OSError:
+            raise WorkspaceError(self._not_found(src)) from None
+        entries = self.manifest()
+        is_dir = src.is_dir()
+        for e in entries:                            # copied already: the copy, perhaps changed, stays as it is
+            if Path(e["original"]) == src:
+                return f"Already copied: {e['copy']} (your changes to it are kept).", []
+            if is_dir:
+                try:
+                    inner = Path(e["original"]).relative_to(src)
+                except ValueError:
+                    continue
+                inner_s = _rel(inner.parts)
+                if inner_s and e["copy"].endswith("/" + inner_s):
+                    top = e["copy"][:-len(inner_s) - 1]
+                    if top:
+                        return f"Already copied: {top} (your changes to it are kept).", []
+        name = reachable_name(src.name or "copy")
+        top = name
+        for n in range(2, 1000):
+            if not (self.dir / top).exists():
+                break
+            p = PurePath(name)
+            top = f"{p.stem} ({n}){p.suffix}" if not is_dir and p.suffix else f"{name} ({n})"
+        files: list[tuple[Path, tuple[str, ...]]] = []
+        if is_dir:
+            total = 0
+            stack = [(src, (top,))]
+            while stack:
+                at, rel = stack.pop()
+                try:
+                    items = list(os.scandir(at))
+                except OSError:
+                    continue
+                for item in items:
+                    iname = item.name if item.name in SKIP_DIRS else reachable_name(item.name)
+                    target = rel + (iname,)
+                    if any(r == target for _, r in files) or any(r == target for _, r in stack):
+                        continue
+                    ipath = Path(item.path)
+                    if _is_link(ipath) or is_sensitive(ipath, self.private):
+                        continue
+                    try:
+                        if item.is_dir(follow_symlinks=False):
+                            if iname not in SKIP_DIRS:
+                                stack.append((ipath, target))
+                            continue
+                        size = item.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+                    if size > MAX_FILE:
+                        continue
+                    total += size
+                    if len(files) >= MAX_FILES or total > MAX_BYTES:
+                        raise WorkspaceError(f"{source} is too big to copy whole (past {MAX_FILES} files or "
+                                             f"{MAX_BYTES // 1024 // 1024} MB): copy the folders or files you need.")
+                    files.append((ipath, target))
+        else:
+            if meta.st_size > MAX_FILE:
+                raise WorkspaceError(f"{source} is too big to copy (past {MAX_FILE // 1024 // 1024} MB).")
+            files.append((src, (top,)))
+        made = self.dir / top
+        try:
+            if is_dir:
+                made.mkdir(parents=True, exist_ok=True)
+            for f, rel in files:
+                to = self.dir.joinpath(*rel)
+                to.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(f, to)
+                entries.append({"copy": _rel(rel), "original": str(f), "hash": _hash_of(to) or 0})
+            self.save_manifest(entries)
+        except OSError as e:
+            # a copy that stops halfway leaves nothing behind: no copy the manifest doesn't know
+            if made.is_dir():
+                shutil.rmtree(made, ignore_errors=True)
+            elif made.exists():
+                made.unlink(missing_ok=True)
+            raise WorkspaceError(f"{source}: {e.strerror or e}") from None
+        what = f"{len(files)} files" if is_dir else "the file"
+        touched = [] if is_dir else [["read", top, str(src)]]
+        return (f"Copied {what} to {top} in your folder. Work on it there: {source} stays as it was. Read it "
+                "(workspace_read, or workspace_list for a folder) before you answer about it or change it."), touched
+
+    def _changed(self, entries, rel: str, full: Path):
+        e = next((x for x in entries if x["copy"] == rel), None)
+        return None if e is None else _hash_of(full) != e.get("hash")
+
+    def list(self, path: str) -> str:
+        if path.strip():
+            start, rel = self.inside(path)
+        else:
+            start, rel = self.dir, ()
+        if not start.is_dir():
+            raise WorkspaceError(f"{path}: no such folder in your folder.")
+        entries, out = self.manifest(), []
+        stack = [(start, rel)]
+        while stack:
+            at, rel = stack.pop()
+            try:
+                items = sorted(os.scandir(at), key=lambda e: e.name, reverse=True)
+            except OSError:
+                continue
+            for item in items:
+                if _is_link(Path(item.path)):
+                    continue
+                irel = rel + (item.name,)
+                if item.is_dir():
+                    out.append(_rel(irel) + "/")
+                    stack.append((Path(item.path), irel))
+                else:
+                    size = item.stat().st_size
+                    ch = self._changed(entries, _rel(irel), Path(item.path))
+                    note = " (changed)" if ch else "" if ch is False else " (new)"
+                    out.append(f"{_rel(irel)} ({size} bytes){note}")
+                if len(out) >= MAX_LIST:
+                    out.append("…")
+                    return "\n".join(out)
+        if not out:
+            return f"Your folder is empty: copy a file or a folder in with {COPY}."
+        return "\n".join(sorted(out))
+
+    def read(self, path: str, start: int = 1, lines=None) -> str:
+        full, _ = self.inside(path)
+        if full.is_dir():
+            return self.list(path)
+        if full.suffix.lower() == ".pdf":
+            try:
+                from serve import pdf
+                got = pdf.extract(full.read_bytes(), want_images=False, text_limit=2_000_000, text_only="text")
+            except OSError:
+                raise WorkspaceError(f"{path}: no such file in your folder.") from None
+            except Exception:  # noqa: BLE001 - any failure reading a PDF is said as one
+                got = {}
+            if got.get("kind") != "text" or not got.get("text"):
+                raise WorkspaceError(f"{path}: its text can't be read (a scan, or protected).")
+            text = got["text"]
+        else:
+            try:
+                data = full.read_bytes()
+            except OSError:
+                raise WorkspaceError(f"{path}: no such file in your folder.") from None
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise WorkspaceError(f"{path} isn't text: it can't be read here.") from None
+        rows = text.splitlines()
+        if start > max(len(rows), 1):
+            raise WorkspaceError(f"{path} has {len(rows)} lines.")
+        out, last = "", start - 1
+        end = len(rows) if lines is None or lines <= 0 else min(len(rows), start - 1 + lines)
+        for i in range(start - 1, end):
+            nxt = f"{i + 1}| {rows[i]}\n"            # unpadded: a model that copies it back drops "7| " and no spaces
+            if len(out) + len(nxt) > MAX_READ:
+                if not out:                          # a line longer than a whole read: its start
+                    out = nxt[:MAX_READ] + f"\n… line {i + 1} is {len(rows[i])} characters long: only its start is " \
+                                           "shown.\n"
+                    last = i + 1
+                break
+            out += nxt
+            last = i + 1
+        if last < len(rows):
+            out += f"… {len(rows)} lines in all: read on from line {last + 1}."
+        return out
+
+    def search(self, words: str, path: str) -> str:
+        needle = words.strip().lower()
+        if not needle:
+            raise WorkspaceError("Say what to find.")
+        if path.strip():
+            start, rel = self.inside(path)
+        else:
+            start, rel = self.dir, ()
+        hits, stack = [], [(start, rel)]
+        while stack:
+            at, rel = stack.pop()
+            if at.is_file():
+                try:
+                    text = at.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                for i, line in enumerate(text.splitlines()):
+                    if needle in line.lower():
+                        hits.append(f"{_rel(rel)}:{i + 1}: {line.strip()[:200]}")
+                        if len(hits) >= MAX_HITS:
+                            hits.append("…")
+                            return "\n".join(hits)
+                continue
+            try:
+                items = list(os.scandir(at))
+            except OSError:
+                continue
+            for item in items:
+                if not _is_link(Path(item.path)):
+                    stack.append((Path(item.path), rel + (item.name,)))
+        return "\n".join(hits) if hits else f'"{words}" is nowhere in your folder.'
+
+    def _original_of(self, rel: str):
+        return next((e["original"] for e in self.manifest() if e["copy"] == rel), None)
+
+    def write(self, path: str, content: str):
+        full, rel = self.inside(path)
+        if not rel or full.is_dir():
+            raise WorkspaceError(f"{path} is a folder: name a file.")
+        full.parent.mkdir(parents=True, exist_ok=True)
+        plain = _without_line_numbers(content)
+        if plain is not None:                        # the line numbers of workspace_read copied into the text go
+            content = plain
+        data = content.encode("utf-8")
+        full.write_bytes(data)
+        original = self._original_of(_rel(rel))
+        note = ", the line numbers of workspace_read left out" if plain is not None else ""
+        return (f"Wrote {_rel(rel)} in your folder ({len(data)} bytes{note}).",
+                [["edited" if original else "created", _rel(rel), original]])
+
+    def edit(self, path: str, old: str, new: str, every: bool):
+        full, rel = self.inside(path)
+        try:
+            text = full.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise WorkspaceError(f"{path}: no such text file in your folder.") from None
+        if not old:
+            raise WorkspaceError("Say the text to replace.")
+        found = text.count(old)
+        if found == 0:                               # workspace_read's line numbers copied into the text to replace
+            o = _numbered_lines(old)
+            if o and o in text:
+                old, new = o, _numbered_lines(new) or new
+                found = text.count(old)
+        if found == 0:
+            raise WorkspaceError(f"{path} doesn't hold that text: read it again and copy it exactly, without the line "
+                                 "numbers.")
+        if found > 1 and not every:
+            raise WorkspaceError(f"{path} holds that text {found} times: give more of it around, or all: true.")
+        changed = text.replace(old, new) if every else text.replace(old, new, 1)
+        full.write_bytes(changed.encode("utf-8"))
+        n = found if every else 1
+        original = self._original_of(_rel(rel))
+        return (f"Changed {_rel(rel)} in your folder ({n} {'place' if n == 1 else 'places'}).",
+                [["edited" if original else "created", _rel(rel), original]])
+
+    def delete(self, path: str):
+        full, rel = self.inside(path)
+        if not rel:
+            raise WorkspaceError("Name what to delete in your folder.")
+        if full.is_dir():
+            shutil.rmtree(full)
+        else:
+            try:
+                full.unlink()
+            except OSError:
+                raise WorkspaceError(f"{path}: no such file in your folder.") from None
+        gone = _rel(rel)
+        self.save_manifest([e for e in self.manifest() if e["copy"] != gone and not e["copy"].startswith(gone + "/")])
+        return f"Deleted {gone} from your folder (never the user's own).", [["deleted", gone, None]]
+
+    # the user's side: the differences, and the copy over its original
+    def _entry(self, copy: str):
+        _, rel = self.inside(copy)
+        key = _rel(rel)
+        e = next((x for x in self.manifest() if x["copy"] == key), None)
+        if e is None:
+            raise WorkspaceError("This file wasn't copied from the computer: there's nowhere to put it back.")
+        return e
+
+    def diff(self, copy: str) -> dict:
+        """The copy and its original, line by line: `-` the original's lines, `+` the copy's, three lines around each
+        change and "…" for the rest."""
+        e = self._entry(copy)
+        full, _ = self.inside(copy)
+        try:
+            before = Path(e["original"]).read_bytes().decode("utf-8")
+        except OSError:
+            before = ""
+        except UnicodeDecodeError:
+            raise WorkspaceError("The original isn't text: its changes can't be shown.") from None
+        try:
+            after = full.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise WorkspaceError("This copy isn't text: its changes can't be shown.") from None
+        lines, numbers = diff_numbered(before, after)
+        return {"original": e["original"], "copy": e["copy"], "lines": lines, "numbers": numbers,
+                "before_lines": len(before.splitlines()), "after_lines": len(after.splitlines()),
+                "changed": _hash_of(full) != e.get("hash")}
+
+    def put_back(self, copy: str) -> dict:
+        """The copy over its original, after the user's click."""
+        e = self._entry(copy)
+        full, _ = self.inside(copy)
+        original = Path(e["original"])
+        if is_sensitive(original, self.private):
+            raise WorkspaceError("Mantissa never writes there.")
+        data = full.read_bytes()
+        if not original.exists():
+            original.parent.mkdir(parents=True, exist_ok=True)
+        original.write_bytes(data)
+        h = fnv(data)
+        self.save_manifest([dict(x, hash=h) if x["copy"] == e["copy"] else x for x in self.manifest()])
+        return {"original": str(original), "bytes": len(data)}
+
+
+def diff_numbered(before: str, after: str):
+    a, b = before.splitlines(), after.splitlines()
+    if len(a) > DIFF_MAX or len(b) > DIFF_MAX:
+        lines = ([f"-{x}" for x in a] + [f"+{x}" for x in b])[:2 * DIFF_MAX]
+        numbers = (list(range(1, len(a) + 1)) + list(range(1, len(b) + 1)))[:2 * DIFF_MAX]
+        return lines, numbers
+    lcs = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
+    for i in range(len(a) - 1, -1, -1):
+        for j in range(len(b) - 1, -1, -1):
+            lcs[i][j] = lcs[i + 1][j + 1] + 1 if a[i] == b[j] else max(lcs[i + 1][j], lcs[i][j + 1])
+    script, nums, i, j = [], [], 0, 0
+    while i < len(a) or j < len(b):
+        if i < len(a) and j < len(b) and a[i] == b[j]:
+            script.append(" " + a[i])
+            i += 1
+            j += 1
+            nums.append(j)
+        elif i < len(a) and (j == len(b) or lcs[i + 1][j] >= lcs[i][j + 1]):
+            script.append("-" + a[i])            # what goes, before what comes in its place
+            i += 1
+            nums.append(i)
+        else:
+            script.append("+" + b[j])
+            j += 1
+            nums.append(j)
+    near = [any(not s.startswith(" ") for s in script[max(0, k - 3):k + 4]) for k in range(len(script))]
+    out, onums = [], []
+    for k, line in enumerate(script):
+        if near[k]:
+            out.append(line)
+            onums.append(nums[k])
+        elif not out or out[-1] != "…":
+            out.append("…")
+            onums.append(0)
+    return out, onums
+
+
+# ------------------------------------------------------------------------------------------------ the server's side
+class Workspaces:
+    """Every chat's folder, under `root`; `private`: folders never copied from (Mantissa's own data)."""
+
+    def __init__(self, root, private=()):
+        self.root = Path(root)
+        self.private = tuple(private) + (self.root,)
+
+    def of(self, chat: str) -> Workspace:
+        return Workspace(self.root / safe_id(chat), self.private)
+
+    def call(self, chat: str, name: str, args: dict, may_copy: bool = True) -> dict:
+        """One tool call -> {"ok", "text", "files"}: what the model reads, and the files it touched for the answer."""
+        if name == COPY and not may_copy:
+            return {"ok": False, "text": "error: this device can't reach the files of the computer Mantissa runs on. "
+                                         "Say so to the user.", "files": []}
+        try:
+            text, files = self.of(chat).run(name, args)
+            return {"ok": True, "text": text, "files": files}
+        except WorkspaceError as e:
+            return {"ok": False, "text": f"error: {e}", "files": []}
+        except OSError as e:
+            return {"ok": False, "text": f"error: {e.strerror or e}", "files": []}
+
+    def forget(self, chat: str):
+        """The chat is deleted: its folder and its manifest go with it."""
+        w = self.of(chat)
+        shutil.rmtree(w.dir, ignore_errors=True)
+        w.manifest_path.unlink(missing_ok=True)
+
+
+class _Files:
+    """What the tool loop and the web app see of the folder's tools, as of an MCP server: its name."""
+    name = "files"
+
+
+class ChatTools:
+    """One web app request's tools for the server's tool loop (server.py run_with_mcp): the MCP hub's when it offers any,
+    and the chat's folder of copies.  It answers as McpHub does: `settings`, `routes()`, `call()`."""
+
+    def __init__(self, hub, workspaces: Workspaces | None, chat: str | None, may_copy: bool):
+        self.hub, self.workspaces, self.chat, self.may_copy = hub, workspaces, chat, may_copy
+        rounds = int(hub.settings["max_rounds"]) if hub is not None else 0
+        self.settings = {"max_rounds": max(rounds, MAX_ROUNDS) if self.files_on else rounds}
+
+    @property
+    def files_on(self) -> bool:
+        return self.workspaces is not None and bool(self.chat)
+
+    def routes(self) -> dict:
+        out = dict(self.hub.routes()) if self.hub is not None else {}
+        if self.files_on:
+            out.update({n: (_Files, n) for n in NAMES})
+        return out
+
+    def call(self, name: str, arguments, cancel=None) -> dict:
+        if self.files_on and name in NAMES:
+            import time
+            t0 = time.monotonic()
+            r = self.workspaces.call(self.chat, name, arguments if isinstance(arguments, dict) else {}, self.may_copy)
+            return {"ok": r["ok"], "text": r["text"], "chars": len(r["text"]), "truncated": False,
+                    "ms": int((time.monotonic() - t0) * 1000), "files": r["files"]}
+        return self.hub.call(name, arguments, cancel)
+
+
+def with_note(messages: list, note: str) -> list:
+    """`messages` with `note` at the end of their system message (one made when there is none)."""
+    out = list(messages)
+    if out and out[0].get("role") == "system" and isinstance(out[0].get("content"), str):
+        out[0] = {**out[0], "content": out[0]["content"].rstrip() + "\n\n" + note.strip()}
+    else:
+        out.insert(0, {"role": "system", "content": note.strip()})
+    return out
+
+
+FAR_NOTE = (" You have a folder of your own for this chat (the workspace tools): files you write there are shown to the user. "
+            "This device can't reach the files of the computer Mantissa runs on: if asked for one, say so.")

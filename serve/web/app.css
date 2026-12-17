@@ -413,6 +413,17 @@
 .tool__pre { flex: 1; margin: 0; max-height: 320px; overflow: auto; padding: 9px 11px; border-radius: var(--mt-r-ctl, 8px); background: var(--st-code-bg);
              color: var(--st-code-ink); font-family: var(--st-font-mono); font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-solo { margin: 4px 0; }
+/* a copy a tool call changed in the chat's folder: its differences and "Write it over the original" (serve/workspace.py) */
+.copy { margin: 6px 0 0; padding: 6px 8px 6px 12px; border-radius: var(--mt-r-card, 12px); background: var(--st-inset); box-shadow: inset 0 0 0 1px var(--st-line); }
+.copy__head { display: flex; align-items: center; gap: 8px; min-height: 30px; font-size: 13px; color: var(--st-ink-muted); }
+.copy__head > .st-icon { flex: none; }
+.copy__name { min-width: 0; font-family: var(--st-font-mono); font-size: 12.5px; font-weight: 600; color: var(--st-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.copy__note { flex: 1; min-width: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.copy__diff { margin: 4px 4px 4px 0; white-space: pre; overflow-wrap: normal; }
+.copy__line { display: block; min-height: 1.55em; }
+.copy__line--add { background: var(--st-ok-tint); color: var(--st-ok-text); }
+.copy__line--del { background: var(--st-danger-tint); color: var(--st-danger-text); }
+.copy__err { padding: 4px 0 6px; font-size: 12.5px; color: var(--st-danger-text); }
 @media (max-width: 640px) {
   .tool__server { display: none; }
   .tool__body { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }

@@ -144,6 +144,7 @@ export async function deleteChat(c) {
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
   S.chats = S.chats.filter((x) => x !== c);
   try { if (!dbBroken) await db.del(c.id); } catch (e) { /* ignore */ }
+  api("api/files/forget", {method: "POST", body: {chat: c.id}}).catch(() => {});   // its folder of copies goes too
   if (dbBroken || hasFallback()) saveFallback();   // (a copy kept there must not bring it back at the next load)
   if (S.current === c) openChat(S.chats[0] || newChatObj());
   focusInput();
@@ -321,6 +322,7 @@ export function updateCtxMeter() {
     const c = S.current;
     const body = {messages: apiMessages(c, msgs, true), reasoning_effort: thinkingOf(c)};
     if (mcpOn()) body.strata_mcp = true;
+    Object.assign(body, {strata_files: true, strata_chat: c.id});   // the chat's folder of copies counts too
     const key = JSON.stringify(body);
     if (key === ctxKey && S.ctx.tokens != null) return;
     const seq = ++ctxSeq;
@@ -375,6 +377,7 @@ function onTool(m, x) {
   } else if (x.event === "result") {
     Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms,
                       state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
+    if (x.files) t.files = x.files;                // the copies it touched: [kind, copy, original]
   }
 }
 function answerMeta(m, n, secs) {
@@ -453,6 +456,8 @@ export async function answer(resumeJob = null) {
     if (P.seed) body.seed = +P.seed;
     if (P.max) body.max_tokens = +P.max;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
+    // the chat's own folder, where the model works on copies of this PC's files (serve/workspace.py)
+    Object.assign(body, {strata_files: true, strata_chat: chat.id});
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;

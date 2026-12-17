@@ -2,13 +2,13 @@
 // (an answer is painted in place while it streams), the message box with its thinking speedometer, and a new chat's
 // greeting: the box with the model that answers it on top, and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
-import {SPRITE, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
-import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
+import {SPRITE, api, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
+import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
 import {mcpOn} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
-        regenerate, removeAttachment, resumePending, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
+        regenerate, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
-import {errorHtml, inTrace, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
+import {copiesHtml, errorHtml, inTrace, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
 import {MS, loadModels} from "./models.js";
 import {CODING_IDEAS} from "./turbo-core.js";
@@ -128,6 +128,11 @@ function UserMsg({m, i}) {
 // the answer's text with the tool blocks it called while writing it, where it called them (those it called while it
 // thought are in its reasoning's trace: trace.js)
 function answerHtml(m, streaming) {
+  // the copies its tools changed, under it, wherever the calls were made (serve/workspace.py)
+  const copies = (m.tools || []).map((t, k) => copiesHtml(t, k)).join("");
+  return answerText(m, streaming) + (copies ? `<div class="copies">${copies}</div>` : "");
+}
+function answerText(m, streaming) {
   const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => !inTrace(m, t));
   if (!tools.length) return streaming ? streamingMarkdown(m) : markdown(m.text || "");
   let out = "", pos = 0;
@@ -165,8 +170,40 @@ class Answer extends Component {
       const b = e.target.closest("[data-a]");
       if (!b) return;
       const m = this.props.m;
+      if (b.dataset.a === "copy-diff" || b.dataset.a === "copy-put") { this.onCopy(b); return; }
       if (b.dataset.a === "copy-error") copyText(m.error || "", true);
       else if (b.dataset.a === "retry") { if (m.lost && m.pending && m.job) resumePending(true); else regenerate(); }
+    };
+    // a copy the model changed in the chat's folder: its differences, and the copy written over its original (a click)
+    this.onCopy = async (b) => {
+      const box = b.closest("[data-copy]"), m = this.props.m;
+      const t = m.tools && m.tools[+box.dataset.tool], copy = box.dataset.copy;
+      const chat = S.chats.find((c) => c.messages.includes(m));
+      if (!t || !chat) return;
+      t.diffs = t.diffs || {};
+      if (b.dataset.a === "copy-diff") {
+        const d = t.diffs[copy];
+        if (d && d.lines) { d.open = !d.open; this.paint(); return; }
+        try {
+          t.diffs[copy] = {...await api("api/files/diff", {method: "POST", body: {chat: chat.id, path: copy}}), open: true};
+        } catch (e) {
+          t.diffs[copy] = {open: true, error: e.message};
+        }
+        this.paint();
+        return;
+      }
+      b.disabled = true;
+      try {
+        const r = await api("api/files/put_back", {method: "POST", body: {chat: chat.id, path: copy}});
+        t.put = {...(t.put || {}), [copy]: true};
+        if (t.diffs[copy]) t.diffs[copy] = {...t.diffs[copy], open: false, lines: null};
+        toast("success", "Written over the original", r.original);
+        saveChat(chat);
+      } catch (e) {
+        toast("error", "Not written", e.message);
+      }
+      b.disabled = false;
+      this.paint();
     };
     // the answer's numbers on its bar, as Lumo: hovered or focused, their details open above them, or below when the
     // chat has no room above

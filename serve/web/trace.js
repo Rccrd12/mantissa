@@ -53,6 +53,26 @@ export function toolHtml(t, k) {
     `<span class="tool__st tool__st--${tone}">${st}</span>${ico("chevron", "chev")}</summary>` +
     `<div class="tool__body">${body}</div></details>`;
 }
+// A copy the call changed in the chat's folder (serve/workspace.py): its name, its differences from the original on
+// a click, and "Write it over the original" - nothing on this PC changes until that click.
+export function copiesHtml(t, k) {
+  const files = (t.files || []).filter((f) => f[0] === "edited" && f[2]);
+  if (!files.length) return "";
+  return files.map(([, copy, original]) => {
+    const d = (t.diffs || {})[copy], done = (t.put || {})[copy];
+    const lines = d && d.lines ? d.lines.map((l) => {
+      const c = l[0] === "+" ? "add" : l[0] === "-" ? "del" : "";
+      return `<span class="copy__line${c ? ` copy__line--${c}` : ""}">${esc(l === "…" ? "…" : l.slice(1)) || " "}</span>`;
+    }).join("") : "";
+    return `<div class="copy" data-tool="${k}" data-copy="${esc(copy)}">` +
+      `<div class="copy__head">${ico("edit")}<span class="copy__name" title="${esc(original)}">${esc(copy)}</span>` +
+      `<span class="copy__note">${done ? "Written over the original" : "A copy, changed"}</span>` +
+      `<button type="button" class="btn btn--sm btn--ghost" data-a="copy-diff">${d && d.open ? "Hide changes" : "Show changes"}</button>` +
+      (done ? "" : `<button type="button" class="btn btn--sm" data-a="copy-put" title="${esc(original)}">Write it over the original</button>`) +
+      `</div>` + (d && d.open ? (d.error ? `<div class="copy__err">${esc(d.error)}</div>` :
+        `<pre class="tool__pre copy__diff">${lines || "No changes."}</pre>`) : "") + `</div>`;
+  }).join("");
+}
 // a tool call made while the model thought (before any of the answer's text) sits in the trace; one made once the answer
 // had started stays in the text, where it was made - and so does every call of a model that does not think
 export const inTrace = (m, t) => !!m.reasoning && !(t.at > 0);

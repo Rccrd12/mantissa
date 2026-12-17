@@ -60,6 +60,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import gpu_map, loop_guard, model_api, model_pull, models, savings  # noqa: E402
 from serve import access, attach  # noqa: E402  (access: Settings > Use on your phone)
+from serve import workspace  # noqa: E402  (the web app chats' folders of copies)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
 
@@ -2751,6 +2752,7 @@ class Service:
         self.started_at = time.time()
         self.status_lock = threading.Lock()
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
+        self.workspaces = None                           # serve/workspace.py's Workspaces: the chats' folders of copies
         self.config_path = None                          # the run config (a context change is saved into it)
         self.savings = None                              # serve/savings.py's Ledger: what the API would have charged
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
@@ -3390,7 +3392,13 @@ class Service:
                 "sessions": self.access.sessions(),
                 "lan": [dict(a, url=f"http://{a['ip']}:{port}/") for a in access.lan_addresses()] if port else [],
                 "tailscale": access.tailscale_info(port) if port else None,
+                "files": {"on": self.access.files(), "usable": self.files_from_afar()},
                 "os": "windows" if os.name == "nt" else "mac" if sys.platform == "darwin" else "linux"}
+
+    def files_from_afar(self) -> bool:
+        """Whether a chat on another device may copy this PC's files into its folder: the switch on, and the server
+        protected by a PIN, a password or the API key (with none, anyone on the Wi-Fi could read them)."""
+        return self.access.files() and self.access.mode(self.api_key) != "none"
 
     def set_access_mode(self, mode, secret=None, keep=None) -> dict:
         """The protection: none, a PIN, a password or the API key (made here when the server has none).  Every
@@ -4692,6 +4700,10 @@ class Service:
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
             tools = (tools or []) + self.mcp.template_tools(exclude=own) or None
+        if req.get("strata_files") is True and self.workspaces is not None and req.get("strata_chat"):
+            own = {t.get("name") for t in tools or []}
+            tools = (tools or []) + [t for t in workspace.tools() if t["name"] not in own]
+            messages = workspace.with_note(messages, workspace.system_note())
         if self.default_effort and "reasoning_effort" not in kw and "enable_thinking" not in kw:
             kw = {**kw, **effort_kwargs(self.default_effort)}
         return messages, tools, kw
@@ -5955,7 +5967,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             print(f"[mantissa] tool {c.name}: {'ok' if r['ok'] else 'error'}, {r['chars']:,} characters in "
                   f"{r['ms'] / 1000:.1f} s{' (truncated for the model)' if r['truncated'] else ''}", flush=True)
             results.append(r["text"])
-            yield "mcp", {"event": "result", "id": c.id, **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")}}
+            yield "mcp", {"event": "result", "id": c.id, **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")},
+                          **({"files": r["files"]} if r.get("files") else {})}   # the copies it touched (serve/workspace.py)
         if cancel.is_set() or len(results) < len(calls):
             done = {**done, "finish": "cancel"}
             break
@@ -7113,8 +7126,49 @@ def make_handler(svc: Service):
                     out = svc.set_listen(req["on"], restart=req.get("restart") is True)
                 elif path == "/api/access/key":
                     out = svc.regenerate_key(keep=self.session)
+                elif path == "/api/access/files":
+                    if not isinstance(req.get("on"), bool):
+                        raise ValueError('send {"on": true} or {"on": false}')
+                    svc.access.set_files(req["on"])
+                    out = {"on": svc.access.files(), "usable": svc.files_from_afar()}
                 else:
                     out = {"signed_out": svc.access.drop_sessions(self.session)}
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
+
+        def _files_post(self, path):
+            """A chat's folder of copies (serve/workspace.py): a copy's differences from its original, the copy written
+            over the original (the user's click), the folder gone with its chat.  An original on this PC is read or
+            written only for the devices that may copy from it."""
+            body = self._body()
+            if not self._own_page("copies can be used"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                chat = req.get("chat") if isinstance(req, dict) else None
+                if not isinstance(chat, str) or not chat or svc.workspaces is None:
+                    raise ValueError('send {"chat": ..., "path": ...}')
+                if path == "/api/files/forget":
+                    svc.workspaces.forget(chat)
+                    out = {"ok": True}
+                else:
+                    if not isinstance(req.get("path"), str):
+                        raise ValueError('send {"chat": ..., "path": ...}')
+                    if not (self.who is None or self.who.cls == "loopback" or svc.files_from_afar()):
+                        self._json(403, {"error": {"type": "permission_error",
+                                                   "message": "this device can't reach the PC's files"}})
+                        return
+                    ws = svc.workspaces.of(chat)
+                    if path == "/api/files/diff":
+                        out = ws.diff(req["path"])
+                    else:
+                        out = ws.put_back(req["path"])
+                        print(f"[mantissa] a copy written over {out['original']}", flush=True)
+            except workspace.WorkspaceError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
             except (TypeError, ValueError, OSError) as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
@@ -7490,8 +7544,12 @@ def make_handler(svc: Service):
             if not self._authorized() or self._foreign_page():
                 return
             try:
-                if path in ("/api/access", "/api/access/listen", "/api/access/key", "/api/access/signout"):
+                if path in ("/api/access", "/api/access/listen", "/api/access/key", "/api/access/signout",
+                            "/api/access/files"):
                     self._access_post(path)
+                    return
+                if path in ("/api/files/diff", "/api/files/put_back", "/api/files/forget"):
+                    self._files_post(path)
                     return
                 if path in ("/models/load", "/models/unload"):
                     self._llamacpp_model(path.rsplit("/", 1)[1])
@@ -7921,14 +7979,29 @@ def make_handler(svc: Service):
             messages, tools, kw = openai_to_messages(req, inkling=getattr(svc.template, "inkling", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+            chat = req.get("strata_chat") if isinstance(req.get("strata_chat"), str) else None
+            use_files = req.get("strata_files") is True and svc.workspaces is not None and bool(chat)
             own = {t.get("name") for t in tools or []}
-            if use_mcp:
-                if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
+            extra = []
+            if use_mcp or use_files:
+                if not self._own_page("tools can be used"):       # tools run with the user's rights on this PC
                     return
+            if use_mcp:
                 svc.mcp.wait(10)                                  # servers still starting (only right after start)
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
-                use_mcp = bool(extra)
-                tools = (tools or []) + extra or None
+            may_copy = False
+            if use_files:
+                # the chat's folder of copies (serve/workspace.py); copying from this PC: this PC always, another device
+                # as Settings > Use on your phone says
+                may_copy = self.who is None or self.who.cls == "loopback" or svc.files_from_afar()
+                files = [t for t in workspace.tools() if t["name"] not in own and t["name"] not in {x["name"] for x in extra}
+                         and (may_copy or t["name"] != workspace.COPY)]
+                extra = extra + files
+                note = workspace.system_note() if may_copy else workspace.FAR_NOTE
+                messages = workspace.with_note(messages, note)
+            use_mcp = bool(extra)
+            if use_mcp:
+                tools = (tools or []) + extra
             turn_mark("prepare_start")
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
                                                  cjk=svc._cjk_on(req))
@@ -7941,7 +8014,8 @@ def make_handler(svc: Service):
             cancel = threading.Event()
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
                 watch_client(self, cancel)
-            run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+            box = workspace.ChatTools(svc.mcp, svc.workspaces if use_files else None, chat, may_copy)
+            run = run_with_mcp(svc, box, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
             if not req.get("stream"):
@@ -8936,6 +9010,11 @@ def main() -> int:
     svc.api_key_from = ("command line" if a.api_key else "config" if cfg.get("api_key") else
                         "page" if remote.api_key() else None)
     svc.access, svc.host_from = remote, host_from
+    # the web app chats' folders of copies, beside the run configs; Mantissa's own folder is never copied from
+    here = Path(a.config).resolve().parent if a.config else None
+    svc.workspaces = workspace.Workspaces((here or Path(tempfile.gettempdir()) / "mantissa") / "workspaces",
+                                          private=(here, Path(__file__).resolve().parent.parent) if here else
+                                          (Path(__file__).resolve().parent.parent,))
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
     except ValueError as e:

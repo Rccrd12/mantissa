@@ -9,6 +9,13 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.5 (unreleased)
 
+**The model works on copies of your files.** As in Lumo, each chat has a folder of its own: the model copies a file
+or a folder of this PC into it, then reads, searches and changes the copies, never the originals. Under the answer each
+changed copy shows its differences and **Write it over the original**, which is the only way a change reaches your file.
+Keys, passwords, browser profiles, network paths and Mantissa's own folder are never copied. A chat on another device
+copies only with Settings › Use on your phone › Files on this PC on, and a PIN, a password or the API key set. The folder
+goes with its chat.
+
 **A sandbox for the commands models will run (Windows).** `mantissa-sandbox.exe` runs one command in an
 AppContainer, the way Lumo runs its local models' terminal: the chat's folder only, no internet unless allowed, none of
 the server's keys, stopped after its time with everything it started. `serve/sandbox.py` is the server's side. Nothing

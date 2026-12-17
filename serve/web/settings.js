@@ -45,7 +45,8 @@ const FIND = {
         "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget",
   instr: "system prompt instructions new chats",
   connect: "api openai anthropic base url address key claude code curl sdk examples",
-  phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve",
+  phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve " +
+         "files folder copies",
   tools: "mcp servers tools",
   savings: "usage savings prices dollars cost api start over",
   data: "data privacy clear delete chats browser",
@@ -562,6 +563,14 @@ function Phone() {
         sub=${a.sessions ? `${fmt(a.sessions)} device${a.sessions === 1 ? "" : "s"}, until the PIN, password or key changes.` : "None yet. Each device signs in once."}>
         <button type="button" class="btn btn--secondary btn--sm" disabled=${busy || !(a.sessions - (a.signed_in ? 1 : 0))} onClick=${signOut}>
           <${Icon} name="logout" sm/>Sign out ${a.signed_in ? "other devices" : "every device"}</button><//><//>
+
+    <${Group} cap="Files on this PC">
+      <${Row} icon="folder" label="Let other devices use this PC's files" cls=${a.mode === "none" ? "set-row--off" : ""}
+        sub=${a.mode === "none" ? "Needs a PIN, a password or the API key." :
+          a.files.on ? "Chats on your phone can copy them and write changes back." : "Only chats on this PC can copy them."}>
+        <${Switch} on=${a.files.on && a.mode !== "none"} label="Let other devices use this PC's files"
+          disabled=${!local || busy || a.mode === "none"}
+          onChange=${(on) => run(() => api("api/access/files", {method: "POST", body: {on}}))}/><//><//>
 
     <${Group} cap="Open it on your phone" cls=${cards.length ? "set-group--qr" : ""}
       note=${cards.length ? "Scan a code with the phone's camera. It must be on the same Wi-Fi or Tailscale." : null}>
