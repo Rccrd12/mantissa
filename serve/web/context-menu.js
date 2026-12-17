@@ -195,9 +195,16 @@ function madeItems(card) {
     try { await api("api/files/reveal", {method: "POST", body: {chat: chat.id, path: name}}); }
     catch (e) { toast("error", "Can't open the folder", e.message); }
   };
+  // in its program on this PC (a script in an editor, never run); the card's own viewer where that can't be
+  const launch = async () => {
+    try { await api("api/files/launch", {method: "POST", body: {chat: chat.id, path: name}}); }
+    catch (e) { card.click(); if (e.status !== 404) toast("info", "Shown in Mantissa instead", e.message); }
+  };
+  const near = !remote && chat;
   return group(
-    item("eye", "Open the file", () => card.click()),
-    !remote && chat && item("folder", "Show in folder", reveal),
+    near && item("external", "Open the file", launch),
+    item("eye", near ? "Preview" : "Open the file", () => card.click()),
+    near && item("folder", "Show in folder", reveal),
     item("copy", "Copy the name", () => copyText(name)),
   );
 }
