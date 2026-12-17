@@ -359,7 +359,7 @@ math.mx .mx-cancel.mx-sout {
 .mt-plot__box { position: relative; margin: 0 -4px; }
 .mt-plot__svg { display: block; width: 100%; height: auto; overflow: visible; touch-action: pan-y; cursor: grab; }
 .mt-plot__grid line { stroke: var(--st-hair); stroke-width: 1; shape-rendering: crispEdges; }
-.mt-plot__grid line.is-axis { stroke: var(--st-line-strong); }
+.mt-plot__grid line.is-axis { stroke: color-mix(in srgb, var(--st-ink) 42%, transparent); stroke-width: 1.5; shape-rendering: geometricPrecision; }
 .mt-plot__grid text { font-family: var(--st-font-mono); font-size: 11px; fill: var(--mt-ink-faint, var(--st-ink-muted));
                       font-variant-numeric: tabular-nums; }
 .mt-plot__ny { text-anchor: end; dominant-baseline: middle; }
@@ -400,6 +400,7 @@ math.mx .mx-cancel.mx-sout {
 .mt-plot__range:focus-visible { outline: none; }
 .mt-plot__range:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px color-mix(in srgb, var(--st-accent) 45%, transparent); }
 .mt-plot__box.is-dragging .mt-plot__svg { cursor: grabbing; }
+.mt-plot__svg:focus:not(:focus-visible) { outline: none; }
 .mt-plot__svg:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; border-radius: 6px; }
 .mt-plot__tools { position: absolute; top: 8px; right: 14px; display: flex; gap: 4px; opacity: 0; transition: opacity var(--st-dur); }
 .mt-plot__box:hover .mt-plot__tools, .mt-plot__tools:focus-within { opacity: 1; }
