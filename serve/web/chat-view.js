@@ -112,6 +112,27 @@ function Header({empty}) {
 }
 
 // ------------------------------------------------------------------ messages
+// A question drawn as Markdown and TeX once sent, as Lumo does, with what would make a card in an answer kept as the text
+// it was: a task list stays bullets, an image line text (never fetched), an alert a quote, a ```mantissa-… block code.
+// An invisible mark goes before what the cards look for, outside code blocks, and leaves the drawn text after.
+const NOT_A_CARD = "\u2060";
+export function plainQuestion(text) {
+  let fence = 0;
+  return text.replace(/\r\n?/g, "\n").split("\n").map((line) => {
+    const mark = /^([ \t]*)(`{3,})(.*)$/.exec(line);
+    if (mark && !fence) { fence = mark[2].length; return `${mark[1]}${mark[2]}${NOT_A_CARD}${mark[3]}`; }
+    if (mark && mark[2].length >= fence && !mark[3].trim()) { fence = 0; return line; }
+    if (fence) return line;
+    return line.replace(/^(\s*)(?=!\[)/, `$1${NOT_A_CARD}`).replace(/^(\s*>\s*)(?=\[!)/, `$1${NOT_A_CARD}`)
+      .replace(/^(\s*)(?=(?:\*\*)?\[!)/, `$1${NOT_A_CARD}`).replace(/^(\s*[-*+][ \t]+)(?=\[[ xX]\])/, `$1${NOT_A_CARD}`);
+  }).join("\n");
+}
+const questionHtml = (m) => {
+  if (m._qh && m._qh.text === m.text) return m._qh.html;
+  const html = markdown(plainQuestion(m.text), false, `q${m.id}`).split(NOT_A_CARD).join("");
+  Object.defineProperty(m, "_qh", {value: {text: m.text, html}, enumerable: false, writable: true, configurable: true});
+  return html;
+};
 function UserMsg({m, i}) {
   const [copied, setCopied] = useState(false);
   const copy = () => { copyText(m.text, true); setCopied(true); setTimeout(() => setCopied(false), 1500); };
@@ -121,7 +142,7 @@ function UserMsg({m, i}) {
       ${(m.images || []).map((im) => im.url ? (im.kind === "video" ? html`<video src=${im.url} controls preload="metadata" aria-label=${im.name || "video"}></video>`
                                                                      : html`<img src=${im.url} alt=${im.name || "picture"}/>`)
                                             : html`<span class="chip"><${Icon} name="image" sm/>${im.name || "picture"}</span>`)}</div>` : null}
-    ${m.text ? html`<div class="you__bubble">${m.text}</div>` : null}
+    ${m.text ? html`<div class="you__bubble prose you__md" dangerouslySetInnerHTML=${{__html: questionHtml(m)}}></div>` : null}
     <div class="you__actions"><span class="you__time">${m.time ? timeStr(m.time) : ""}</span>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Edit and send again" title="Edit" onClick=${() => editMessage(i)}><${Icon} name="edit" sm/></button>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Copy" title="Copy" onClick=${copy}><${Icon} name=${copied ? "check" : "copy"} sm/></button>

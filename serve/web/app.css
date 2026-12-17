@@ -778,3 +778,8 @@
   .toasts { left: 50%; right: auto; transform: translateX(-50%); bottom: auto; top: calc(max(10px, env(safe-area-inset-top)) + 62px); }
   .upd-wrap, .upd-wrap--chat { left: 10px; right: 10px; top: calc(max(10px, env(safe-area-inset-top)) + 62px); justify-content: center; }
 }
+/* a question drawn as Markdown and TeX (chat-view.js questionHtml): the bubble's own size and spacing */
+.you__bubble.you__md { white-space: normal; }
+.you__bubble.you__md > :first-child { margin-top: 0; }
+.you__bubble.you__md > :last-child { margin-bottom: 0; }
+.you__bubble.you__md p { margin: 0.4em 0; }
