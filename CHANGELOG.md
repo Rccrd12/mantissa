@@ -25,6 +25,12 @@ download or a git clone always count as needing it. The files it makes
 show under the answer like the others. A command has no short time limit: while it runs its card shows Stop. It may use
 the RAM free when it starts, less 2 GB kept for Windows and the model.
 
+**A Preview beside the chat.** A page or a game the model makes opens live in a panel on the right, and reloads
+when its files change; pictures, SVG and Markdown show there too, and a Python script runs on **Run**, in the sandbox,
+with its output and the pictures it made above its code. Open it from a file's card under the answer, from the panel
+button at the top of the chat, or from a code block's Preview. A page runs in a sandbox of its own, cut off from
+Mantissa's pages and its API; the globe in its bar turns off what it loads from the web. Drag its edge to make it wider.
+
 **An answer written again takes its files back.** Regenerate, or an earlier message edited, undoes what the answers
 removed did in the chat's folder: the files they made go, the ones they changed or deleted come back. A fork gets its own
 copy of the folder, as it was at the message it starts from.
