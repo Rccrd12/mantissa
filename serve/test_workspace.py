@@ -210,6 +210,23 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in folder.iterdir()), ["data.txt"])
         self.assertEqual((folder / "data.txt").read_text(encoding="utf-8"), "old")
 
+    def test_an_answer_deleted_on_its_own(self):
+        sp = self.spaces
+        for turn in ("a1", "a2", "a3"):
+            sp.call("c1", W.WRITE, {"path": f"{turn}.py", "content": turn}, True, turn)
+        folder = sp.of("c1").dir
+        # a2 deleted: its file stays (a3 came after it); a fork after a3 keeps all three
+        sp.fork("c1", "f1", {"a1": "b1", "a3": "b3"})
+        self.assertEqual(sorted(p.name for p in sp.of("f1").dir.iterdir()), ["a1.py", "a2.py", "a3.py"])
+        # a1 written again: a2, deleted before, is undone with it
+        self.assertEqual(sp.rewind("c1", ["a1", "a3"], ["a2"]), 3)
+        self.assertEqual(list(folder.iterdir()), [])
+        # an orphan before the answer written again stays
+        for turn in ("x1", "x2"):
+            sp.call("c1", W.WRITE, {"path": f"{turn}.py", "content": turn}, True, turn)
+        sp.rewind("c1", ["x2"], ["x1"])
+        self.assertEqual([p.name for p in folder.iterdir()], ["x1.py"])
+
     def test_a_fork_takes_the_files_as_they_were(self):
         sp = self.spaces
         sp.call("c1", W.WRITE, {"path": "a.py", "content": "a"}, True, "m2")

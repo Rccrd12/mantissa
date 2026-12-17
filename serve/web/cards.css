@@ -1921,7 +1921,7 @@
 
 .rc-tl-track {
   position: relative;
-  height: 104px;
+  height: 140px;
   margin: 4px 0 0;
 }
 
@@ -1929,7 +1929,7 @@
   position: absolute;
   left: 12px;
   right: 12px;
-  top: 52px;
+  top: 69px;
   height: 2px;
   background: linear-gradient(90deg, color-mix(in srgb, var(--rc-accent) 5%, transparent), color-mix(in srgb, var(--rc-accent) 35%, transparent) 8%, color-mix(in srgb, var(--rc-accent) 35%, transparent) 92%, color-mix(in srgb, var(--rc-accent) 5%, transparent));
 }
@@ -1938,7 +1938,7 @@
 .rc-tl-ev {
   position: absolute;
   top: 0;
-  height: 104px;
+  height: 140px;
   width: 10px;
   padding: 0;
   margin: 0 0 0 -5px;
@@ -1956,7 +1956,7 @@
 .rc-tl-dot {
   position: absolute;
   left: 0;
-  top: 48px;
+  top: 65px;
   width: 10px;
   height: 10px;
   border-radius: 5px;
@@ -1983,13 +1983,18 @@
 }
 
 .rc-tl-ev.up::before {
-  top: 32px;
-  height: 16px;
+  top: 40px;
+  height: 25px;
 }
 
 .rc-tl-ev.down::before {
-  top: 58px;
-  height: 16px;
+  top: 75px;
+  height: 25px;
+}
+
+/* A point whose name is hidden has no stem: a stem always leads to words. */
+.rc-tl-ev.bare::before {
+  display: none;
 }
 
 .rc-tl-lab {
@@ -2019,11 +2024,11 @@
 }
 
 .rc-tl-ev.up .rc-tl-lab {
-  top: 2px;
+  top: 4px;
 }
 
 .rc-tl-ev.down .rc-tl-lab {
-  top: 74px;
+  top: 102px;
   flex-direction: column-reverse;
 }
 
@@ -2039,6 +2044,17 @@
 
 .rc-tl-ev.dim .rc-tl-lab {
   opacity: 0.55;
+}
+
+/* An event that lasted: its stretch of the line. */
+.rc-tl-span {
+  position: absolute;
+  top: 68px;
+  height: 4px;
+  min-width: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--rc-accent) 45%, transparent);
+  pointer-events: none;
 }
 
 /* Too close to the one before on its side: only the date, or only the dot. */
@@ -2131,6 +2147,35 @@
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* A phase too short for its name: the bar, its name beside it. */
+.rc-tl-bar.out {
+  min-width: 8px;
+  padding: 0;
+  overflow: visible;
+}
+
+.rc-tl-bar.out svg {
+  display: none;
+}
+
+.rc-tl-bar.out span {
+  position: absolute;
+  left: calc(100% + 6px);
+  overflow: visible;
+  color: var(--st-ink-muted);
+  font-weight: 500;
+}
+
+.rc-tl-bar.out.left span {
+  left: auto;
+  right: calc(100% + 6px);
+}
+
+.rc-tl-bar.out.cur span,
+.rc-tl-bar.out.done span {
+  color: var(--rc-accent);
 }
 
 .rc-tl-bar.done {

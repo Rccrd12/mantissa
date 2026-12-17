@@ -1035,9 +1035,15 @@ class Workspaces:
         js = [j for j in (Journal(ws, t) for t in dict.fromkeys(turns) if isinstance(t, str) and t) if j._load()]
         return sorted(js, key=lambda j: j.meta.get("t", 0), reverse=True)
 
-    def rewind(self, chat: str, turns) -> int:
-        """Answers removed from the chat (written again, or an earlier message edited): their changes undone."""
+    def rewind(self, chat: str, turns, orphans=()) -> int:
+        """Answers removed from the chat (written again, or an earlier message edited): their changes undone.
+        orphans: answers deleted on their own earlier, undone too when they came after the first of these."""
         js = self._journals(chat, turns)
+        if js:
+            t0 = min(j.meta.get("t", 0) for j in js)
+            have = {j.home for j in js}
+            js += [j for j in self._journals(chat, orphans or []) if j.meta.get("t", 0) >= t0 and j.home not in have]
+            js.sort(key=lambda j: j.meta.get("t", 0), reverse=True)
         for j in js:
             j.undo()
         return len(js)
@@ -1055,8 +1061,13 @@ class Workspaces:
             shutil.copytree(self._turns(chat), self._turns(to))
             homes = [p.name for p in self._turns(to).iterdir() if p.is_dir()]
             kept = {safe_id(k): v for k, v in keep.items() if isinstance(k, str) and isinstance(v, str)}
+            # the answers after the fork undone; an answer deleted before it (no longer in the chat) only forgotten
+            last = max((j.meta.get("t", 0) for j in self._journals(to, [h for h in homes if h in kept])), default=None)
             for j in self._journals(to, [h for h in homes if h not in kept]):
-                j.undo()
+                if last is None or j.meta.get("t", 0) > last:
+                    j.undo()
+                else:
+                    j.drop()
             for old, new in kept.items():
                 p = self._turns(to) / old
                 if p.is_dir() and old != safe_id(new):
@@ -1209,9 +1220,12 @@ class ChatTools:
         reason = arguments.get("reason") if isinstance(arguments.get("reason"), str) else ""
         internet = arguments.get("internet") in (True, "true")
 
-        def out(ok, text, files=()):
-            return {"ok": ok, "text": text, "chars": len(text), "truncated": False,
-                    "ms": int((time.monotonic() - t0) * 1000), "files": list(files)}
+        def out(ok, text, files=(), code=None):
+            r = {"ok": ok, "text": text, "chars": len(text), "truncated": False,
+                 "ms": int((time.monotonic() - t0) * 1000), "files": list(files)}
+            if code is not None:
+                r["exit"] = code                 # ran, and ended with this code: the card says so, not "Error"
+            return r
         try:
             command = sandbox.checked_command(command)
         except ValueError as e:
@@ -1252,7 +1266,8 @@ class ChatTools:
             files.append([kind if original or kind == "created" else "created", rel, original])
         text = sandbox.for_model(ran)
         print(f"[mantissa] command in the sandbox: {command[:120]}", flush=True)
-        return out(ran.ok, text, files)
+        ran_out = ran.code not in (None, 0) and not ran.timed_out and not ran.stopped and ran.not_started is None
+        return out(ran.ok, text, files, ran.code if ran_out else None)
 
     def call(self, name: str, arguments, cancel=None) -> dict:
         import time

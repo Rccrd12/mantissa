@@ -6,7 +6,7 @@ import {SPRITE, api, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote,
 import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, confirmDialog, copyText, emit, openDialog, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
 import {mcpOn} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
-        regenerate, regenerateAt, forkChat, deleteChat, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter,
+        regenerate, regenerateAt, forkChat, deleteMessage, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter,
         MODES, modeOf, openPlan, sendNow, setMode} from "./chats.js";
 import {codeBlock, markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, planHtml, secondsText, stuckHtml, toolHtml,
@@ -124,6 +124,7 @@ function UserMsg({m, i}) {
     <div class="you__actions"><span class="you__time">${m.time ? timeStr(m.time) : ""}</span>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Edit and send again" title="Edit" onClick=${() => editMessage(i)}><${Icon} name="edit" sm/></button>
       <button type="button" class="icon-btn icon-btn--sm" aria-label="Copy" title="Copy" onClick=${copy}><${Icon} name=${copied ? "check" : "copy"} sm/></button>
+      <button type="button" class="icon-btn icon-btn--sm" aria-label="Delete this message" title="Delete" hidden=${!!(S.busy && S.busy.chat === S.current)} onClick=${() => deleteMessage(m)}><${Icon} name="trash" sm/></button>
     </div></div>`;
 }
 
@@ -451,7 +452,7 @@ class Answer extends Component {
         <button type="button" class="icon-btn icon-btn--sm" data-a="copy" aria-label="Copy the answer" title="Copy" onClick=${this.copy}><${Icon} name="copy" sm/></button>
         <button type="button" class="icon-btn icon-btn--sm" data-a="regen" aria-label="Write this answer again" title="Regenerate" onClick=${() => regenerateAt(this.props.m)}><${Icon} name="refresh" sm/></button>
         <button type="button" class="icon-btn icon-btn--sm" data-a="fork" aria-label="A new chat with the messages up to here" title="Fork" onClick=${() => forkChat(this.props.m)}><${Icon} name="fork" sm/></button>
-        <button type="button" class="icon-btn icon-btn--sm" data-a="delete" aria-label="Delete this chat" title="Delete chat" onClick=${() => deleteChat(S.current)}><${Icon} name="trash" sm/></button>
+        <button type="button" class="icon-btn icon-btn--sm" data-a="delete" aria-label="Delete this message" title="Delete" onClick=${() => deleteMessage(this.props.m)}><${Icon} name="trash" sm/></button>
         <span class="msg-speed num" tabIndex="0" hidden ref=${(e) => { this.speedEl = e; }} onMouseEnter=${this.place} onFocus=${this.place}><span
           class="msg-speed-text"></span><div class="speed-details" role="tooltip"></div></span>
         <span class="answer__meta"></span></div>
