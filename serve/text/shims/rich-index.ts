@@ -71,9 +71,18 @@ function readable(b: Block): boolean {
   return false;
 }
 
+/**
+ * A title written as bare TeX, as models do for a formula ("y = \\sin x"): a formula, as if between $…$. A title with
+ * its own $ or no TeX command stays as written.
+ */
+export function texTitle(title: string): string {
+  return title && !title.includes("$") && /\\[A-Za-z]+/.test(title) ? `$${title}$` : title;
+}
+
 /** A ```lumo-… block: its slot, the card's placeholder while it is written (nothing live in it), or null (its code). */
-export function renderRich(block: Block, ctx: RichContext): HTMLElement | null {
-  if (!(RICH_KINDS as readonly string[]).includes(block.type)) return null;
+export function renderRich(given: Block, ctx: RichContext): HTMLElement | null {
+  if (!(RICH_KINDS as readonly string[]).includes(given.type)) return null;
+  const block = { ...given, title: texTitle(given.title) };
   if (block.open) return rich.renderRich(block, ctx);
   if (!readable(block)) return null;
   return slot(rich.keyOf(block, ctx), () => rich.renderRich(block, ctx));

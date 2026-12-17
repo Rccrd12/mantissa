@@ -43,7 +43,7 @@
 
 .rc-kind {
   flex: none;
-  font: 600 9.5px var(--font);
+  font: 600 11px var(--font);
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--rc-accent);
@@ -54,7 +54,7 @@
 
 .rc-title {
   min-width: 0;
-  font: 600 12.5px var(--font);
+  font: 600 14.5px var(--font);
   color: var(--st-ink);
   white-space: nowrap;
   overflow: hidden;
@@ -67,7 +67,7 @@
 
 .rc-count {
   flex: none;
-  font: 500 11px var(--font);
+  font: 500 12.5px var(--font);
   color: var(--dim-3);
   font-variant-numeric: tabular-nums;
 }
@@ -120,7 +120,7 @@
   align-content: center;
   text-align: center;
   text-box: trim-both cap alphabetic;
-  font: 600 9.5px var(--font);
+  font: 600 11px var(--font);
   color: var(--st-inset);
   background: var(--rc-accent);
 }
@@ -131,7 +131,7 @@
   align-items: center;
   gap: 4px;
   padding: 10px 12px 12px;
-  font: 400 11.5px var(--font);
+  font: 400 13px var(--font);
   color: var(--dim-3);
 }
 
@@ -207,7 +207,7 @@
   gap: 10px;
   padding: 4px 8px;
   border-radius: 8px;
-  font: 400 12.5px var(--font);
+  font: 400 14.5px var(--font);
   color: var(--st-ink);
   cursor: pointer;
   min-width: 0;
@@ -289,7 +289,7 @@
   display: flex;
   align-items: center;
   gap: 5px;
-  font: 500 11px var(--font);
+  font: 500 12.5px var(--font);
   color: var(--st-ok);
 }
 
@@ -298,7 +298,7 @@
   display: flex;
   align-items: center;
   gap: 5px;
-  font: 500 11px var(--font);
+  font: 500 12.5px var(--font);
   color: var(--dim-3);
 }
 
@@ -371,7 +371,7 @@
   display: flex;
   align-items: center;
   overflow: hidden;
-  font: 400 12.5px var(--font);
+  font: 400 14.5px var(--font);
   color: var(--dim-4);
 }
 
@@ -395,7 +395,7 @@
 }
 
 .rc-steps-start {
-  font: 400 11px var(--font);
+  font: 400 12.5px var(--font);
   color: var(--dim-5);
 }
 
@@ -446,24 +446,24 @@
   flex-direction: column;
   gap: 4px;
   text-align: center;
-  font: 400 12px/1.45 var(--font);
+  font: 400 14px/1.45 var(--font);
   color: var(--dim);
   user-select: text;
 }
 
 .chat-log .rc-steps-text .md-p,
 .chat-log .rc-steps-text .md-bullet {
-  font-size: 12px;
+  font-size: 14px;
 }
 
 .rc-steps-text.only {
-  font-size: 13.5px;
+  font-size: 15.5px;
   color: var(--ink-2);
 }
 
 .chat-log .rc-steps-text.only .md-p,
 .chat-log .rc-steps-text.only .md-bullet {
-  font-size: 13.5px;
+  font-size: 15.5px;
   color: var(--ink-2);
 }
 
@@ -477,7 +477,7 @@
   gap: 7px;
   max-width: 100%;
   margin-top: 2px;
-  font: 400 12px var(--font);
+  font: 400 14px var(--font);
   color: var(--dim);
 }
 
@@ -613,7 +613,7 @@
   width: 150px;
   max-width: 40%;
   min-width: 0;
-  font: 400 11.5px var(--font);
+  font: 400 13px var(--font);
   color: var(--dim-2);
   white-space: nowrap;
   overflow: hidden;
@@ -628,13 +628,13 @@
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font: 400 12px var(--font);
+  font: 400 14px var(--font);
   color: var(--st-ink);
 }
 
 /* A formula, a size up (math.mx is 1.21em of it). */
 .rc-steps-row-what.tex {
-  font-size: 14px;
+  font-size: 16px;
 }
 
 .rc-steps-row-what math.mx {
@@ -738,14 +738,14 @@
 }
 
 .rc-mini-title {
-  font: 600 12.5px var(--font);
+  font: 600 14.5px var(--font);
   color: var(--ink-2);
   overflow-wrap: anywhere;
   unicode-bidi: plaintext;
 }
 
 .rc-mini-sub {
-  font: 400 10.5px var(--font);
+  font: 400 12px var(--font);
   color: var(--dim-3);
   overflow-wrap: anywhere;
   unicode-bidi: plaintext;
@@ -756,7 +756,7 @@
   display: flex;
   justify-content: space-between;
   gap: 8px;
-  font: 400 11.5px var(--font);
+  font: 400 13px var(--font);
   padding-top: 4px;
   border-top: 1px solid color-mix(in srgb, var(--st-ink) 5%, transparent);
 }
@@ -783,7 +783,7 @@
   flex-direction: column;
   gap: 2px;
   margin-top: 2px;
-  font: 400 11.5px/1.45 var(--font);
+  font: 400 13px/1.45 var(--font);
   color: var(--dim);
 }
 
@@ -799,7 +799,7 @@
 }
 
 .rc-mini .md-code {
-  font-size: 10.5px;
+  font-size: 12px;
 }
 
 /* ── Icons, drawn in code ───────────────────────────────────────────────── */
@@ -841,7 +841,7 @@
   border-radius: 8px;
   display: grid;
   place-items: center;
-  font: 700 12px var(--font);
+  font: 700 14px var(--font);
   white-space: nowrap;
   color: var(--c);
   background: color-mix(in srgb, var(--c) 14%, var(--card-flat));
@@ -849,7 +849,7 @@
 }
 
 .rc-mono.emoji {
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 400;
 }
 
@@ -939,7 +939,7 @@
   white-space: nowrap;
   margin-right: -8px;
   padding-right: 8px;
-  font-size: 13px;
+  font-size: 15px;
   color: var(--st-ink-muted);
   -webkit-mask-image: linear-gradient(to left, transparent, #000 8px);
   mask-image: linear-gradient(to left, transparent, #000 8px);
@@ -959,14 +959,14 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font: 400 11.5px var(--font);
+  font: 400 13px var(--font);
   color: var(--st-ink-muted);
 }
 
 .rc-slider-sym {
   flex: none;
   min-width: 12px;
-  font-size: 13px;
+  font-size: 15px;
   color: var(--st-ink);
 }
 
@@ -979,7 +979,7 @@
 
 .rc-slider-val {
   flex: none;
-  font: 600 11.5px var(--font);
+  font: 600 13px var(--font);
   color: var(--st-ink);
   font-variant-numeric: tabular-nums;
   background: color-mix(in srgb, var(--st-ink) 6%, transparent);
@@ -1082,7 +1082,7 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font: 400 11px var(--font);
+  font: 400 12.5px var(--font);
   color: var(--dim-3);
 }
 
@@ -1092,7 +1092,7 @@
 }
 
 .rc-out-sym math {
-  font-size: 12.5px;
+  font-size: 14.5px;
   color: var(--st-ink-muted);
 }
 
@@ -1115,7 +1115,7 @@
    gives up its room first. */
 .rc-out-num {
   flex: none;
-  font: 600 20px var(--font);
+  font: 600 23px var(--font);
   color: var(--ink-2);
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.01em;
@@ -1126,7 +1126,7 @@
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  font: 500 12px var(--font);
+  font: 500 14px var(--font);
   color: var(--rc-accent);
 }
 
@@ -1264,7 +1264,7 @@
 
 .rc-quiz-q {
   padding: 8px 12px 0;
-  font: 400 13px/1.45 var(--font);
+  font: 400 15px/1.45 var(--font);
   color: var(--st-ink);
   user-select: text;
 }
@@ -1285,7 +1285,7 @@
   background: var(--st-card);
   border: 1px solid color-mix(in srgb, var(--st-ink) 7%, transparent);
   border-radius: 9px;
-  font: 400 13px var(--font);
+  font: 400 15px var(--font);
   color: var(--st-ink);
   text-align: start;
   cursor: pointer;
@@ -1312,7 +1312,7 @@
   border-radius: 6px;
   display: grid;
   place-items: center;
-  font: 600 10px var(--font);
+  font: 600 11.5px var(--font);
   color: var(--st-ink-muted);
   background: color-mix(in srgb, var(--st-ink) 7%, transparent);
 }
@@ -1323,7 +1323,7 @@
 }
 
 .rc-opt-text math.mx {
-  font-size: 14px;
+  font-size: 16px;
 }
 
 .rc-opt.right {
@@ -1352,7 +1352,7 @@
 
 .rc-quiz-hint {
   padding: 8px 12px 0;
-  font: 400 11px var(--font);
+  font: 400 12.5px var(--font);
   color: var(--dim-4);
 }
 
@@ -1376,7 +1376,7 @@
 .rc-quiz-why-text {
   flex: 1 1 auto;
   min-width: 0;
-  font: 400 12px/1.45 var(--font);
+  font: 400 14px/1.45 var(--font);
   color: var(--st-ink-muted);
   user-select: text;
 }
@@ -1396,7 +1396,7 @@
   padding: 5px 11px;
   border: 0;
   border-radius: 8px;
-  font: 500 11.5px var(--font);
+  font: 500 13px var(--font);
   color: var(--st-ink);
   background: color-mix(in srgb, var(--st-ink) 8%, transparent);
   white-space: nowrap;
@@ -1461,12 +1461,12 @@
 }
 
 .rc-quiz-ring b {
-  font: 700 19px var(--font);
+  font: 700 22px var(--font);
   color: var(--ink-2);
 }
 
 .rc-quiz-ring i {
-  font: 500 11px var(--font);
+  font: 500 12.5px var(--font);
   font-style: normal;
   color: var(--dim-3);
 }
@@ -1479,7 +1479,7 @@
 }
 
 .rc-quiz-end-title {
-  font: 600 13px var(--font);
+  font: 600 15px var(--font);
   color: var(--ink-2);
 }
 
@@ -1488,7 +1488,7 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font: 400 12px var(--font);
+  font: 400 14px var(--font);
   color: var(--dim);
 }
 
@@ -1550,7 +1550,7 @@
 .rc-chart-unit {
   flex: none;
   max-width: 120px;
-  font: 400 11px var(--font);
+  font: 400 12.5px var(--font);
   color: var(--mt-ink-faint, var(--st-ink-muted));
   white-space: nowrap;
   overflow: hidden;
@@ -1564,7 +1564,7 @@
   min-width: 0;
   overflow: hidden;
   margin-right: 4px;
-  font: 400 11px var(--font);
+  font: 400 12.5px var(--font);
   color: var(--st-ink-muted);
   white-space: nowrap;
 }
@@ -1613,7 +1613,7 @@
 }
 
 .rc-chart-view button {
-  font: 500 10.5px var(--font);
+  font: 500 12px var(--font);
   color: var(--mt-ink-faint, var(--st-ink-muted));
   padding: 2px 7px;
   border: 0;
@@ -1695,7 +1695,7 @@
   display: grid;
   grid-template-columns: subgrid;
   align-items: center;
-  font: 400 11.5px var(--font);
+  font: 400 13px var(--font);
 }
 
 .rc-brow-k {
@@ -1771,7 +1771,7 @@
 }
 
 .rc-lines text {
-  font: 400 9.5px var(--font);
+  font: 400 11px var(--font);
   fill: var(--mt-ink-faint, var(--st-ink-muted));
 }
 
@@ -1815,7 +1815,7 @@
   flex-direction: column;
   gap: 3px;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
-  font: 400 11px var(--font);
+  font: 400 12.5px var(--font);
   color: var(--st-ink-muted);
   white-space: nowrap;
   pointer-events: none;
@@ -1824,7 +1824,7 @@
 .rc-chart-tip b {
   color: var(--st-ink);
   font-weight: 600;
-  font-size: 11.5px;
+  font-size: 13px;
 }
 
 .rc-chart-tip > span {
@@ -1852,7 +1852,7 @@
 .rc-chart-table table {
   width: 100%;
   border-collapse: collapse;
-  font: 400 11.5px var(--font);
+  font: 400 13px var(--font);
 }
 
 .rc-chart-table th,
@@ -1871,7 +1871,7 @@
 }
 
 .rc-chart-table th {
-  font: 500 10.5px var(--font);
+  font: 500 12px var(--font);
   color: var(--mt-ink-faint, var(--st-ink-muted));
   text-align: start;
 }
@@ -2000,7 +2000,7 @@
   flex-direction: column;
   align-items: center;
   white-space: nowrap;
-  font: 400 11px var(--font);
+  font: 400 12.5px var(--font);
   line-height: normal;
   color: var(--st-ink-muted);
 }
@@ -2013,7 +2013,7 @@
 }
 
 .rc-tl-lab b {
-  font: 600 12px var(--font);
+  font: 600 14px var(--font);
   color: var(--rc-accent);
   font-variant-numeric: tabular-nums;
 }
@@ -2056,7 +2056,7 @@
   background: var(--st-card);
   border: 1px solid color-mix(in srgb, var(--st-ink) 6%, transparent);
   border-radius: 9px;
-  font: 400 12px/1.45 var(--font);
+  font: 400 14px/1.45 var(--font);
   color: var(--st-ink-muted);
   min-height: 24px;
 }
@@ -2075,14 +2075,14 @@
   justify-content: center;
   text-align: center;
   color: var(--mt-ink-faint, var(--st-ink-muted));
-  font-size: 11px;
+  font-size: 12.5px;
   background: transparent;
   border-style: dashed;
 }
 
 .rc-tl-year {
   flex: none;
-  font: 700 15px var(--font);
+  font: 700 17.5px var(--font);
   color: var(--rc-accent);
   font-variant-numeric: tabular-nums;
 }
@@ -2104,7 +2104,7 @@
   position: absolute;
   top: 2px;
   bottom: 4px;
-  font: 400 10px var(--font);
+  font: 400 11.5px var(--font);
   line-height: normal;
   color: var(--mt-ink-faint, var(--st-ink-muted));
   padding-left: 4px;
@@ -2122,7 +2122,7 @@
   gap: 5px;
   padding: 0 8px;
   box-sizing: border-box;
-  font: 500 11px var(--font);
+  font: 500 12.5px var(--font);
   white-space: nowrap;
   overflow: hidden;
 }
@@ -2159,7 +2159,7 @@
   align-items: center;
   gap: 6px;
   height: 18px;
-  font: 600 11px var(--font);
+  font: 600 12.5px var(--font);
   white-space: nowrap;
   color: var(--st-warn);
 }
@@ -2197,7 +2197,7 @@
   position: absolute;
   bottom: -2px;
   left: 4px;
-  font: 600 9.5px var(--font);
+  font: 600 11px var(--font);
   line-height: normal;
   color: var(--st-ink);
   letter-spacing: 0.04em;

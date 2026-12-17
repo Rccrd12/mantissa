@@ -53,6 +53,16 @@ const lumo = {
       const p = resolve(args.resolveDir, args.path);
       return { path: /\.(?:[cm]?[jt]s|css)$/.test(p) ? p : `${p}.ts` };
     });
+    // The plot's numbers, drawn on its canvas: a size up, as the cards' text in cards.css (Mantissa's chat is larger)
+    b.onLoad({ filter: /lumo[\\/]views[\\/]rich[\\/]calc\.ts$/ }, (args) => {
+      let src = readFileSync(args.path, "utf8");
+      for (const [from, to] of [["g.font = `500 9.5px ${fontFamily(g)}`;", "g.font = `500 11px ${fontFamily(g)}`;"],
+                                ["g.font = `500 10px ${fontFamily(g)}`;", "g.font = `500 11.5px ${fontFamily(g)}`;"]]) {
+        if (!src.includes(from)) throw new Error(`calc.ts changed, patch no longer applies: ${from}`);
+        src = src.split(from).join(to);
+      }
+      return { contents: src, loader: "ts" };
+    });
     b.onLoad({ filter: /lumo[\\/]views[\\/]markdown\.ts$/ }, (args) => {
       let src = readFileSync(args.path, "utf8");
       for (const [from, to] of PATCHES) {
@@ -121,6 +131,8 @@ for (const name of CSS) {
     src = next;
   }
   for (const [from, to] of COLOURS) src = src.replace(from, to);
+  // Lumo's island is small: its text a size up for the chat's column (a font's size, never a box's)
+  src = src.replace(/(font(?:-size)?:[^;]*?)\b(\d+(?:\.\d+)?)px/g, (_, before, n) => `${before}${Math.round(n * 1.15 * 2) / 2}px`);
   css += `\n/* ---------------------------------------------------------------- ${name}.css */\n${src}`;
 }
 const cssOut = process.argv[3] ?? join(here, "..", "web", "cards.css");

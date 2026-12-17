@@ -3947,7 +3947,7 @@ function drawGrid(g, view, width, H) {
     g.lineTo(crisp(ax), H);
   }
   g.stroke();
-  g.font = `500 9.5px ${fontFamily(g)}`;
+  g.font = `500 11px ${fontFamily(g)}`;
   g.textAlign = "center";
   g.textBaseline = "top";
   const ly = Math.min(H - 13, Math.max(2, ay + 4));
@@ -4220,7 +4220,7 @@ function drawPoint(g, p, view, width, H) {
   g.lineWidth = 1.5;
   g.strokeStyle = "#0e0f11";
   g.stroke();
-  g.font = `500 10px ${fontFamily(g)}`;
+  g.font = `500 11.5px ${fontFamily(g)}`;
   const parts = [
     { text: t(PLOT_STRINGS[p.kind]), color },
     { text: pairText(p.x, p.y, view, width, H), color: "#e8e9ec" }
@@ -4263,7 +4263,7 @@ function drawReading(g, plot, values, view, traces, width, H, px) {
       color: plot.curves.length > 1 ? CURVE_COLORS[c % CURVE_COLORS.length] : "#e8e9ec"
     })
   );
-  g.font = `500 10px ${fontFamily(g)}`;
+  g.font = `500 11.5px ${fontFamily(g)}`;
   const { widths, w } = measure(g, parts);
   const left = px + 8 + w <= width ? px + 8 : Math.max(0, px - 8 - w);
   let crossing = 0;
@@ -6083,8 +6083,12 @@ function readable(b) {
   }
   return false;
 }
-function renderRich2(block, ctx) {
-  if (!RICH_KINDS2.includes(block.type)) return null;
+function texTitle(title) {
+  return title && !title.includes("$") && /\\[A-Za-z]+/.test(title) ? `$${title}$` : title;
+}
+function renderRich2(given, ctx) {
+  if (!RICH_KINDS2.includes(given.type)) return null;
+  const block = { ...given, title: texTitle(given.title) };
   if (block.open) return renderRich(block, ctx);
   if (!readable(block)) return null;
   return slot(keyOf(block, ctx), () => renderRich(block, ctx));
