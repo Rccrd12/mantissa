@@ -173,6 +173,50 @@ class OnlyPublic(unittest.TestCase):
         self.assertIn("what to search for", W.call(W.SEARCH, {"query": "  "})["text"])
 
 
+class Fetch(unittest.TestCase):
+    """web_fetch reads an API's JSON or plain text as it is, says when a page builds its text with JavaScript, and cuts
+    a long answer saying how much is left out."""
+
+    def answer(self, body: bytes, kind: str):
+        r = mock.Mock(status=200)
+        r.getheader.side_effect = lambda k, d=None: {"Content-Type": kind}.get(k, d)
+        r.read.side_effect = lambda n=-1: body if n < 0 else body[:n]
+        return mock.patch.object(W, "_open", return_value=(mock.Mock(), r))
+
+    def test_an_apis_json_is_read_as_it_is(self):
+        forecast = {"daily": {"time": ["2026-12-18"], "temperature_2m_max": [7.1], "temperature_2m_min": [4.8]}}
+        with self.answer(json.dumps(forecast, indent=2).encode(), "application/json; charset=utf-8"):
+            text = W.fetch("https://api.open-meteo.example/v1/forecast?latitude=45.07", "")
+        self.assertIn('{"daily":{"time":["2026-12-18"],"temperature_2m_max":[7.1],"temperature_2m_min":[4.8]}}', text)
+        self.assertNotIn("not a web page", text)
+        with self.answer(b"Torino: \xe2\x9b\x85 +6\xc2\xb0C\r\n", "text/plain; charset=utf-8"):
+            self.assertTrue(W.fetch("https://wttr.example/Torino?format=3", "").endswith("Torino: ⛅ +6°C"))
+        with self.answer(b"\x89PNG", "image/png"), self.assertRaises(W.WebError):
+            W.fetch("https://a.example/x.png", "")
+
+    def test_a_long_answer_is_cut_and_says_how_much_is_left(self):
+        big = json.dumps({"hourly": list(range(20000))}).encode()
+        with self.answer(big, "application/json"):
+            text = W.fetch("https://api.example/big", "")
+        self.assertLess(len(text), W.FETCH_MAX + 400)
+        self.assertRegex(text, r"\[cut here: the JSON goes on, [\d,]+ more characters not shown")
+        with self.answer(b"x" * (W.MAX_PAGE + 10), "text/plain"):
+            text = W.fetch("https://api.example/huge.txt", "")
+        self.assertIn("[cut here: the text goes on", text)
+
+    def test_a_page_built_by_javascript_is_said_so_and_another_source_asked_for(self):
+        shell = (b"<html><head><title>Meteo Torino</title><script src=/app.js></script></head>"
+                 b"<body><div id=root></div><script>boot()</script></body></html>")
+        with self.answer(shell, "text/html"):
+            text = W.fetch("https://meteo.example/torino", "")
+        self.assertIn("builds its content with JavaScript", text)
+        self.assertIn("use another source", text)
+        page = ("<html><body><article>" + "".join(f"<p>Ora {h}: a Torino cielo coperto con piogge deboli e {h % 8} gradi.</p>"
+                                                  for h in range(10)) + "</article><script>x()</script></body></html>").encode()
+        with self.answer(page, "text/html"):
+            self.assertNotIn("JavaScript", W.fetch("https://meteo.example/domani", ""))
+
+
 class SearchServices(unittest.TestCase):
     """Tavily, Brave Search or Exa with the user's key: asked first, the free search the last resort."""
 

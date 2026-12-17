@@ -73,7 +73,9 @@ TOOLS = [
          "required": ["query"]}},
     {"name": FETCH,
      "description": "Read a web page: its title and main text, without menus or ads. Use it for a link the user gives "
-                    "you, or to read more of a page web_search found. With focus, only the passages about it.",
+                    "you, or to read more of a page web_search found. With focus, only the passages about it. It also "
+                    "reads a public API's JSON or plain-text answer as it is, which is often the quickest way to exact "
+                    "numbers, such as a weather forecast.",
      "parameters": {"type": "object", "properties": {
          "url": {"type": "string", "description": "The page's http or https address."},
          "focus": {"type": "string", "description": "What to look for in the page."}},
@@ -106,10 +108,13 @@ class Hit:
 
 
 class Page:
-    __slots__ = ("title", "url", "text")
+    """kind: "html", "text" or "json" (an API's answer, given as it is); scripts: an HTML page with scripts, which may
+    build its text in the browser; cut: the download stopped at MAX_PAGE."""
+    __slots__ = ("title", "url", "text", "kind", "scripts", "cut")
 
-    def __init__(self, title, url, text):
+    def __init__(self, title, url, text, kind="html", scripts=False, cut=False):
         self.title, self.url, self.text = title, url, text
+        self.kind, self.scripts, self.cut = kind, scripts, cut
 
 
 # ------------------------------------------------------------------------------------------------ the tools
@@ -718,21 +723,49 @@ def remember(key: str, text: str) -> None:
 
 
 # ------------------------------------------------------------------------------------------------ pages
+THIN = 300                    # less text than this from a page with scripts: it builds its content in the browser
+JS_NOTE = ("This page builds its content with JavaScript, which web_fetch doesn't run, so almost nothing of it can be "
+           "read here. Don't try other pages of this site or similar sites built the same way: use another source, "
+           "or a public API that answers in JSON or plain text.")
+
+
+def json_text(raw: str) -> str:
+    """An API's JSON answer for the model: compact, keys in their order, so more of it fits; as it came when it isn't
+    whole or valid JSON."""
+    try:
+        return json.dumps(json.loads(raw), ensure_ascii=False, separators=(",", ":"))
+    except ValueError:
+        return raw.strip()
+
+
 def fetch(raw: str, focus: str, lang: str = "en") -> str:
     url = page_url(raw)
     if not url:
         raise WebError("Give an http or https address in url.")
     page = read_page(url, lang, TIMEOUT)
-    if not page.text.strip():
-        return (f"{page.title}\n{page.url}\n\nThe page has no text Mantissa can read (it may need JavaScript, or be an "
-                "image or a file).")
+    head = f"{page.title}\n{page.url}\n\n"
+    text = page.text.strip()
+    if page.kind == "html" and page.scripts and len(text) < THIN:
+        return f"{head}{JS_NOTE}" + (f"\n\nWhat could be read:\n{text}" if text else "")
+    if not text:
+        return f"{head}The page has no text Mantissa can read (it may be an image or a file)."
+    if page.kind != "html":
+        # an API's answer, as it came: never re-ranked, only cut, and the model told how much is left out
+        what = "JSON" if page.kind == "json" else "text"
+        if len(text) <= FETCH_MAX and not page.cut:
+            return f"{head}{text}"
+        left = f"{len(text) - FETCH_MAX:,} more characters" if len(text) > FETCH_MAX else "more"
+        return (f"{head}{text[:FETCH_MAX]}\n\n[cut here: the {what} goes on, {left} not shown. Ask the API for less, "
+                "such as fewer fields or days, to see all of it.]")
     focus = focus.strip()
-    if not focus or len(page.text) <= FETCH_MAX:
+    if not focus or len(text) <= FETCH_MAX:
         body = clip(page.text, FETCH_MAX)
+        if page.cut and len(page.text) <= FETCH_MAX:
+            body += "\n\n[…the page goes on]"
     else:
         chunks = [(0, c) for c in chunk(page.text)]
         body = focused(page.text, chunks, rank(focus, chunks))
-    return f"{page.title}\n{page.url}\n\n{body.rstrip()}"
+    return f"{head}{body.rstrip()}"
 
 
 def focused(text: str, chunks, picked) -> str:
@@ -814,7 +847,7 @@ def _open(url: str, lang: str, timeout: float):
     conn = conn_cls(u.hostname, port, addrs[0], timeout)
     path = urllib.parse.urlunsplit(("", "", u.path or "/", u.query, ""))
     conn.request("GET", path, headers={"User-Agent": AGENT, "Accept-Encoding": "gzip",
-                                       "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
+                                       "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,text/plain;q=0.9,*/*;q=0.5",
                                        "Accept-Language": _accept_language(lang)})
     return conn, conn.getresponse()
 
@@ -846,10 +879,14 @@ def read_page(raw: str, lang: str = "en", timeout: float = TIMEOUT) -> Page:
             if not 200 <= r.status < 300:
                 raise WebError(f"{url} answered {r.status}.")
             kind = (r.getheader("Content-Type") or "").lower()
-            if kind and not any(k in kind for k in ("html", "text/plain", "xml")):
-                raise WebError(f"{url} is not a web page ({kind.split(';')[0]}).")
+            mime = kind.split(";")[0].strip()
+            is_json = mime.endswith("json") or mime.endswith("+json")
+            if kind and not is_json and not any(k in kind for k in ("html", "text/", "xml")):
+                raise WebError(f"{url} is not a web page ({mime}).")
             try:
-                body = _decoded(r.read(MAX_PAGE), (r.getheader("Content-Encoding") or "").lower())
+                raw = r.read(MAX_PAGE + 1)
+                cut = len(raw) > MAX_PAGE
+                body = _decoded(raw[:MAX_PAGE], (r.getheader("Content-Encoding") or "").lower())
             except (OSError, http.client.HTTPException):
                 raise WebError(f"{urllib.parse.urlsplit(url).hostname} didn't answer: too slow")
             m = re.search(r"charset=([\w-]+)", kind)
@@ -857,8 +894,13 @@ def read_page(raw: str, lang: str = "en", timeout: float = TIMEOUT) -> Page:
                 page = body.decode(m.group(1) if m else "utf-8", "replace")
             except LookupError:
                 page = body.decode("utf-8", "replace")
-            title, text = ("", page) if "text/plain" in kind else extract(page)
-            return Page(title or urllib.parse.urlsplit(url).hostname or "", page_url(url) or url, text)
+            host, where = urllib.parse.urlsplit(url).hostname or "", page_url(url) or url
+            if is_json:
+                return Page(host, where, json_text(page), "json", cut=cut)
+            if mime.startswith("text/") and "html" not in mime and "xml" not in mime:
+                return Page(host, where, page.replace("\r\n", "\n"), "text", cut=cut)
+            title, text = extract(page)
+            return Page(title or host, where, text, "html", scripts=bool(re.search(r"<script\b", page, re.I)), cut=cut)
         finally:
             conn.close()
     raise WebError("The page redirects too many times.")

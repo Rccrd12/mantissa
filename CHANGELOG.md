@@ -23,7 +23,9 @@ network, redirects included), cut into passages, ranked against the question (BM
 ones with their links, so a small context goes a long way. Only the web app asks for these tools. Under the switch,, a
 search service with your own key (Tavily, Brave Search or Exa) can be asked first, the free search standing in when it
 gives nothing, a refused key or no credits left included, and the model is told so. The key stays on the server, in
-web-search.json beside the run config (owner-only on Linux); GET /api/websearch says only which keys are saved.
+web-search.json beside the run config (owner-only on Linux); GET /api/websearch says only which keys are saved. `web_fetch` also reads a public API's JSON
+or plain-text answer as it is (a forecast's numbers in one call), says when a page builds its text with JavaScript so the
+model moves to another source, and cuts a long answer at 15,000 characters saying how much is left out.
 
 **Messages typed while an answer runs go at its next step.** Enter (or Send) puts the message over the box,
 "At the next step": after the tool round that is running, the model reads it with the last result (`POST
