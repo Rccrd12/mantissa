@@ -2,7 +2,7 @@
 
 How an answer's text is drawn in Mantissa's page: paragraphs, headings, lists, quotes, tables, GitHub's alerts
 (`> [!NOTE]`…), task lists (`- [ ]`), links and TeX (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`) drawn as MathML,
-with no math library. It is Lumo's (github.com/Rccrd12/Lumo, `windows/src/views`), MIT: see `vendor/LICENSE`.
+with no math library. Its sources are in `vendor/`, under Mantissa's own licence.
 
 - `vendor/` holds Lumo's files as they are in its repository (`views/markdown.ts`, `math.ts`, `scan.ts`, `dom.ts` and
   `icons.ts` from commit 4970ae4; the cards in `views/rich/` with `core/checklists.ts`, `expr.ts` and `clip.ts` from

@@ -1,5 +1,4 @@
-// Mantissa's text renderer: Lumo's (github.com/Rccrd12/Lumo, MIT, see
-// vendor/LICENSE), its Markdown and its TeX drawn as MathML, built into
+// Mantissa's text renderer: its Markdown and its TeX drawn as MathML, built into
 // serve/web/text.js by build.mjs. md.js renders an answer through it.
 import { renderMarkdown } from "./vendor/views/markdown";
 
