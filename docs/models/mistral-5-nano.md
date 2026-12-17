@@ -13,8 +13,8 @@ The engine follows `ref/nemochonk.py`, a reference forward pass held to llama.cp
 ## Run it
 
 1. Build `mantissa-nemochonk` as in [CONTRIBUTING.md](../../CONTRIBUTING.md): `cmake --build build --target mantissa-nemochonk`.
-2. Download `NemoChonk-Nano-95B-A7B-Preview-IQ2_S.gguf` (28.8 GB) from `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`. With 64 GB of RAM or more, both parts of `MXFP4_MOE` (53.4 GB) keep the original expert weights.
-3. Write the tokenizer: `python tools/strata_tokenizer.py --gguf models/NemoChonk-Nano-95B-A7B-Preview-IQ2_S.gguf --out mistral5-nano`.
+2. Download both parts of `MXFP4_MOE` (53.4 GB) from `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`: they keep the original expert weights. Its `IQ2_S` (28.8 GB) fits in 32 GB of RAM and runs three times as fast, but answers much worse.
+3. Write the tokenizer: `python tools/strata_tokenizer.py --gguf models/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf --out mistral5-nano`.
 4. Copy [mantissa-mistral5-nano.json](../mistral5-nano/mantissa-mistral5-nano.json) to Mantissa's folder, and the model appears on the Models page.
 
 ## What to expect
