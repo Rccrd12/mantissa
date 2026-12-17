@@ -778,7 +778,7 @@ struct Engine {
         h_keep.resize(max_ctx);
         CK(cudaMalloc(&keep, max_ctx));
         // the staging slots (NEMO_STAGE, 48 by default; 0: the CPU lane alone for a batch's experts)
-        n_stage = 48;
+        n_stage = 0;   // (staging measured no faster on a 31 GB laptop, and it takes cache slots: off unless NEMO_STAGE)
         if (const char* v = std::getenv("NEMO_STAGE")) n_stage = std::max(0, std::atoi(v));
         if (const char* v = std::getenv("NEMO_STAGE_MIN")) stage_min = std::max(2, std::atoi(v));
         if (n_stage > 0) CK(cudaMalloc(&stage, (size_t) n_stage * slot_bytes));
