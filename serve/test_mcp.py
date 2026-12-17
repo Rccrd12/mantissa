@@ -226,7 +226,8 @@ class Config(unittest.TestCase):
             hub = hub_from_config({"mcp_servers": {"a": {"command": "old"}},
                                    "mcpServers": {"c": stdio(), "off": {"command": "x", "disabled": True}},
                                    "mcp": {"timeout_s": 5, "max_result_chars": 100, "max_rounds": 3}}, path)
-            self.assertEqual(sorted(hub.servers), ["a", "b", "c"])
+            self.assertEqual(sorted(hub.servers), ["a", "b", "c", "off"])   # "disabled": listed, not started
+            self.assertEqual(hub.servers["off"].status, "off")
             self.assertEqual(hub.servers["a"].cfg["command"], sys.executable)   # the file wins a name clash
             self.assertEqual(hub.servers["b"].kind, "http")
             self.assertEqual((hub.settings["timeout_s"], hub.settings["max_result_chars"], hub.settings["max_rounds"]),
@@ -425,6 +426,108 @@ class ToolLoop(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError):
             urllib.request.urlopen(self.base + "/mcp", timeout=10)
         self.svc.api_key = ""
+
+
+# ------------------------------------------------------------------------------------------------ Settings > Tools
+class AppEdits(unittest.TestCase):
+    """Servers added, changed, turned off and removed in the app: kept in its file, the run config's left as they are."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "mcp.json")
+        self.hub = hub_from_config({"mcpServers": {"cfg": stdio()}}, None, self.path)
+        self.hub.start(wait=True)
+
+    def tearDown(self):
+        self.hub.close()
+        self.dir.cleanup()
+
+    def saved(self):
+        return json.loads(Path(self.path).read_text(encoding="utf-8"))["mcpServers"]
+
+    def test_add_edit_remove(self):
+        self.hub.put("mine", stdio(env={"TOKEN": "secret"}))
+        self.hub.wait(None)
+        self.assertEqual(self.hub.servers["mine"].status, "ready")
+        self.assertEqual(self.saved()["mine"]["env"], {"TOKEN": "secret"})
+        self.assertIn("mine__echo", self.hub.routes())
+        with self.assertRaises(ValueError):
+            self.hub.put("mine", stdio())                       # the name is taken
+        with self.assertRaises(ValueError):
+            self.hub.put("x", {"command": ""})
+        st = {s["name"]: s for s in self.hub.status()["servers"]}
+        self.assertEqual(st["mine"]["config"]["env"], {"TOKEN": None})       # not for others than this PC
+        self.assertEqual(st["mine"]["source"], "app")
+        self.assertEqual(st["cfg"]["source"], "config")
+        self.hub.put("renamed", stdio(), old="mine")
+        self.hub.wait(None)
+        self.assertEqual(sorted(self.saved()), ["renamed"])
+        self.assertNotIn("mine", self.hub.servers)
+        self.hub.remove("renamed")
+        self.assertEqual(self.saved(), {})
+        with self.assertRaises(ValueError):
+            self.hub.remove("cfg")                              # in the run config: off, not removed
+
+    def test_switches(self):
+        self.hub.set_tool("cfg", "echo", False)
+        self.assertNotIn("cfg__echo", self.hub.routes())
+        self.assertIn("cfg__add", self.hub.routes())
+        self.assertEqual(self.saved()["cfg"]["disabledTools"], ["echo"])    # the run config's, copied to the app's
+        self.hub.set_enabled("cfg", False)
+        time.sleep(0.5)
+        self.assertEqual(self.hub.servers["cfg"].status, "off")
+        self.assertEqual(self.hub.routes(), {})
+        self.hub.set_enabled("cfg", True)
+        self.hub.wait(None)
+        self.assertEqual(self.hub.servers["cfg"].status, "ready")
+        self.assertNotIn("cfg__echo", self.hub.routes())
+        self.hub.remove("cfg")                                  # back to the run config's entry
+        self.hub.wait(None)
+        self.assertEqual(self.hub.servers["cfg"].source, "config")
+        self.assertIn("cfg__echo", self.hub.routes())
+        again = hub_from_config({}, None, self.path)            # the file is read at the next start
+        self.assertEqual(list(again.servers), [])
+
+    def test_import(self):
+        names = self.hub.import_json(json.dumps({"mcpServers": {"a": stdio(), "b": {"url": "http://127.0.0.1:9/mcp"}}}))
+        self.assertEqual(names, ["a", "b"])
+        self.assertEqual(self.hub.import_json(json.dumps(stdio()), "one"), ["one"])
+        for bad in ("{", "[]", json.dumps(stdio()), json.dumps({"x": {"url": "ftp://a"}})):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.hub.import_json(bad)
+        self.hub.wait(None)
+        self.assertEqual(sorted(self.saved()), ["a", "b", "one"])
+        again = hub_from_config({}, None, self.path)
+        self.assertEqual(sorted(again.servers), ["a", "b", "one"])
+
+    def test_over_http(self):
+        tok = ByteTokenizer()
+        svc = Service(ScriptedEngine(tok, ["</think>\n\nhi"]), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.mcp = self.hub
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def post(body, ctype="application/json"):
+            req = urllib.request.Request(base + "/api/mcp", data=json.dumps(body).encode(), headers={"Content-Type": ctype})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read() or b"{}")
+        try:
+            code, st = post({"add": True, "name": "web", "entry": stdio(env={"K": "v"})})
+            self.assertEqual(code, 200, st)
+            self.assertEqual({s["name"]: s for s in st["servers"]}["web"]["config"]["env"], {"K": "v"})   # this PC
+            self.assertEqual(post({"add": True, "name": "", "entry": stdio()})[0], 400)
+            self.assertEqual(post({"remove": "web"}, "text/plain")[0], 415)
+            self.assertEqual(post({"tool": "cfg", "name": "echo", "on": False})[0], 200)
+            self.assertEqual(post({"restart": "cfg"})[0], 200)
+            code, st = post({"remove": "web"})
+            self.assertEqual([s["name"] for s in st["servers"]], ["cfg"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 class NoServers(unittest.TestCase):
