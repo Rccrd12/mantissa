@@ -1817,9 +1817,70 @@ struct Engine {
         }
     }
 
+    // Checkpoints of the recurrence: the DeltaProduct states and convolutions after position pos, in pinned host
+    // memory, so a prompt that leaves the conversation a little way back (Mantissa's loop guard dropping repeats, an
+    // edited last message) starts from the nearest one at or before where they part instead of position 0.  The KV
+    // caches need nothing: they are written over from there.  NEMO_CKPT=0 turns them off, NEMO_CKPT_EVERY the gap in
+    // generated tokens (default 128).
+    struct Ckpt { int pos = -1; float* buf = nullptr; };
+    std::vector<Ckpt> ckpts;
+    size_t ckpt_floats = 0;
+    int ckpt_every = 128;
+    void ckpt_init() {
+        const char* v = std::getenv("NEMO_CKPT");
+        const int n = v != nullptr ? std::max(0, std::atoi(v)) : 8;
+        if (const char* g = std::getenv("NEMO_CKPT_EVERY")) ckpt_every = std::max(16, std::atoi(g));
+        for (int i = 0; i < n_layer; ++i)
+            if (L[i].mixer == Mixer::Gdp) ckpt_floats += (size_t) H * DK * DV + (size_t) 3 * C;
+        if (n == 0 || ckpt_floats == 0) return;
+        ckpts.resize(n);
+        for (Ckpt& c : ckpts) CK(cudaMallocHost(&c.buf, ckpt_floats * 4));
+    }
+    // the recurrence as it is now, after pos tokens (replacing the oldest checkpoint)
+    void ckpt_save(int p) {
+        if (ckpts.empty() || p <= 0) return;
+        Ckpt* c = &ckpts[0];
+        for (Ckpt& k : ckpts) {
+            if (k.pos == p) return;
+            if (k.pos < c->pos) c = &k;
+        }
+        float* o = c->buf;
+        for (int i = 0; i < n_layer; ++i) {
+            Layer& l = L[i];
+            if (l.mixer != Mixer::Gdp) continue;
+            CK(cudaMemcpyAsync(o, l.state, (size_t) H * DK * DV * 4, cudaMemcpyDeviceToHost, s));
+            o += (size_t) H * DK * DV;
+            CK(cudaMemcpyAsync(o, l.conv_state, (size_t) 3 * C * 4, cudaMemcpyDeviceToHost, s));
+            o += (size_t) 3 * C;
+        }
+        CK(cudaStreamSynchronize(s));
+        c->pos = p;
+    }
+    // back to the latest checkpoint at or before position limit: its position, or 0 (nothing to go back to: reset)
+    int ckpt_restore(int limit) {
+        Ckpt* best = nullptr;
+        for (Ckpt& k : ckpts)
+            if (k.pos > 0 && k.pos <= limit && (best == nullptr || k.pos > best->pos)) best = &k;
+        if (best == nullptr || mtp) return 0;   // (the MTP head's pending rows aren't checkpointed)
+        const float* o = best->buf;
+        for (int i = 0; i < n_layer; ++i) {
+            Layer& l = L[i];
+            if (l.mixer != Mixer::Gdp) continue;
+            CK(cudaMemcpyAsync(l.state, o, (size_t) H * DK * DV * 4, cudaMemcpyHostToDevice, s));
+            o += (size_t) H * DK * DV;
+            CK(cudaMemcpyAsync(l.conv_state, o, (size_t) 3 * C * 4, cudaMemcpyHostToDevice, s));
+            o += (size_t) 3 * C;
+        }
+        CK(cudaStreamSynchronize(s));
+        for (Ckpt& k : ckpts) if (k.pos > best->pos) k.pos = -1;   // (another continuation's)
+        pos = best->pos;
+        return best->pos;
+    }
+
     // a new conversation: the recurrent states and the convolutions' history back to zero (the KV caches are written
     // over from position 0)
     void reset() {
+        for (Ckpt& k : ckpts) k.pos = -1;
         for (Layer& l : L) {
             if (l.mixer != Mixer::Gdp) continue;
             CK(cudaMemsetAsync(l.conv_state, 0, (size_t) 3 * C * 4, s));
@@ -1884,6 +1945,7 @@ int main(int argc, char** argv) {
     e.cpu_lane = cpu_lane;
     e.mtp_path = mtp_file;
     e.load(model, cache_gb);
+    e.ckpt_init();
     if (eos.empty()) {
         if (const strata::MetaValue* v = e.g->get("tokenizer.ggml.eos_token_id")) eos.push_back((int) v->num());
     }
@@ -2093,6 +2155,12 @@ int main(int argc, char** argv) {
         size_t from = 0;
         if (!ctx_ids.empty() && ctx_ids.size() < ids.size() && std::equal(ctx_ids.begin(), ctx_ids.end(), ids.begin()))
             from = ctx_ids.size();
+        if (from == 0 && !ctx_ids.empty()) {   // (it parts from the conversation: back to a checkpoint before that)
+            size_t same = 0;
+            while (same < ctx_ids.size() && same < ids.size() && ctx_ids[same] == ids[same]) ++same;
+            from = (size_t) e.ckpt_restore((int) std::min(same, ids.size() - 1));
+            ctx_ids.resize(from);
+        }
         if (from == 0) {
             e.reset();
             ctx_ids.clear();
@@ -2106,6 +2174,7 @@ int main(int argc, char** argv) {
             e.mtp_follow(ids.data() + p, T, (int) p);
             ctx_ids.insert(ctx_ids.end(), ids.begin() + p, ids.begin() + p + T);
             p += T;
+            e.ckpt_save((int) p);
             const double ms = (now_s() - t0) * 1e3;
             std::printf("PP %zu %zu %.0f %.1f %zu\n", p, ids.size(), ms, (p - from) / (ms / 1e3), from);
             std::fflush(stdout);
@@ -2225,6 +2294,7 @@ int main(int argc, char** argv) {
                     if ((int) ctx_ids.size() >= e.max_ctx) { reason = "length"; break; }
                     e.step(t, (int) ctx_ids.size(), true);
                     ctx_ids.push_back(t);
+                    if (ctx_ids.size() % (size_t) e.ckpt_every == 0) e.ckpt_save((int) ctx_ids.size());
                 }
             }
         }
