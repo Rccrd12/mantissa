@@ -977,6 +977,11 @@ struct Engine {
         if (const char* v = std::getenv("NEMO_CPU_THREADS")) threads = std::atoi(v);
         if (cpu_lane && threads > 0 && types_ok && g4cpu::available()) {
             pool = std::make_unique<g4cpu::Pool>(threads, env_on("NEMO_CPU_PIN", true));
+            // (how long an idle worker spins, or waits in umwait's light sleep, for the next phase before it sleeps:
+            // a sleeping worker takes a while to wake, and a token has 3 phases in each of 28 layers)
+            if (const char* v = std::getenv("NEMO_POOL_SPIN_US")) pool->set_spin_us(std::max(0, std::atoi(v)));
+            if (const char* v = std::getenv("NEMO_UMWAIT_US"); v && std::atoi(v) > 0 && g4cpu::has_umwait())
+                pool->set_wait_us(std::atoi(v));
             lane = true;
             q_lat_b.resize(TMAX);
             if (mtp && !g4cpu::fast(L[mtp_li].up_type)) die("the MTP head's experts have no CPU kernel");
@@ -1000,6 +1005,10 @@ struct Engine {
             std::fprintf(stderr, "nemochonk: per token: GPU waits %.1f ms, routing %.2f ms, CPU lane %.1f ms, copies %.1f ms\n",
                          1e3 * t_wait / prof_tokens, 1e3 * t_route / prof_tokens, 1e3 * t_lane / prof_tokens,
                          1e3 * t_copy / prof_tokens);
+        if (prof && lane_calls > 0)
+            std::fprintf(stderr, "nemochonk: CPU lane per call (%ld): quantize %.3f, up %.3f, relu2 %.3f, down %.3f, sum %.3f ms\n",
+                         lane_calls, 1e3 * lane_ph[0] / lane_calls, 1e3 * lane_ph[1] / lane_calls, 1e3 * lane_ph[2] / lane_calls,
+                         1e3 * lane_ph[3] / lane_calls, 1e3 * lane_ph[4] / lane_calls);
     }
 
     static bool env_on(const char* name, bool dflt) {
@@ -1073,8 +1082,16 @@ struct Engine {
         std::vector<char> used(T, 0);
         for (const auto& c : cpu)
             for (const auto& tw : c.second) used[tw.first] = 1;
+        double tp = prof ? now_s() : 0;
+        auto phase = [&](int i) {
+            if (!prof) return;
+            const double tn = now_s();
+            lane_ph[i] += tn - tp;
+            tp = tn;
+        };
         for (int t = 0; t < T; ++t)
             if (used[t]) g4cpu::quantize(h_lat_b + (size_t) t * latent, latent, q_lat_b[t]);
+        phase(0);
         const int upc = 128, upn = (F + upc - 1) / upc;
         pool->run(ne * upn, [&](int it) {
             const int m = it / upn, r0 = (it % upn) * upc, r1 = std::min(F, r0 + upc);
@@ -1082,6 +1099,7 @@ struct Engine {
             for (int k = first[m]; k < first[m + 1]; ++k)
                 g4cpu::rows(l.up_type, w, up_rb, r0, r1, q_lat_b[cpu[m].second[k - first[m]].first], hid[k].data() + r0);
         });
+        phase(1);
         pool->run(np, [&](int k) {
             float* h = hid[k].data();
             for (int i = 0; i < F; ++i) {
@@ -1090,6 +1108,7 @@ struct Engine {
             }
             g4cpu::quantize(h, F, q_hid[k]);
         });
+        phase(2);
         const int dnc = 32, dnn = (latent + dnc - 1) / dnc;
         pool->run(ne * dnn, [&](int it) {
             const int m = it / dnn, r0 = (it % dnn) * dnc, r1 = std::min(latent, r0 + dnc);
@@ -1097,6 +1116,7 @@ struct Engine {
             for (int k = first[m]; k < first[m + 1]; ++k)
                 g4cpu::rows(l.dn_type, w, dn_rb, r0, r1, q_hid[k], dout[k].data() + r0);
         });
+        phase(3);
         // each token's pairs in the order it picked them (the order token at a time sums them in)
         std::vector<std::vector<std::pair<int, float>>> mine(T);   // (pair, weight)
         std::vector<std::pair<int, int>> order;                     // (token's pick rank, pair) by token
@@ -1118,7 +1138,11 @@ struct Engine {
                 out[j] = a;
             }
         }
+        phase(4);
+        ++lane_calls;
     }
+    double lane_ph[5] = {};
+    long lane_calls = 0;
     static int pair_expert(const std::vector<std::pair<int, std::vector<std::pair<int, float>>>>& cpu,
                            const std::vector<int>& first, int k) {
         const int m = (int) (std::upper_bound(first.begin(), first.end(), k) - first.begin()) - 1;
@@ -1853,6 +1877,8 @@ int main(int argc, char** argv) {
         const double t1 = now_s();
         e.t_wait = e.t_lane = e.t_copy = e.t_route = 0;   // (the profile: the generated tokens only)
         e.prof_tokens = 0;
+        e.lane_calls = 0;
+        std::fill(e.lane_ph, e.lane_ph + 5, 0.0);
         std::vector<int> gen;
         if (e.mtp && !keep_all && n_gen > 0) {
             int a = argmax(e.h_logits), P = (int) toks.size();
