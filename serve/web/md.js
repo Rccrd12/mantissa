@@ -1,7 +1,7 @@
 // serve/web/md.js - an answer's Markdown as HTML (Lumo's renderer, text.js: built from text, never from markup), its code
 // blocks with a small local syntax highlighter (no library), and the buttons of code blocks and formulas.  Streaming answers are patched in place (patchHtml).
 import {SPRITE, esc, download} from "./lib.js";
-import {copyText, openDialog} from "./state.js";
+import {S, copyText, emit} from "./state.js";
 import {hydrateCards, markdownHtml, setCodeBlock} from "./text.js";
 
 const ico = (name) => `<svg class="st-icon st-icon--sm" aria-hidden="true"><use href="${SPRITE}#i-${name}"/></svg>`;
@@ -222,17 +222,9 @@ export function onCodeClick(e) {
     download(ext === "Dockerfile" ? ext : `mantissa-code.${ext}`, code);
   } else if (b.hasAttribute("data-code-preview")) previewHtml(code);
 }
-// an HTML answer in a sandboxed frame: scripts run, but cut off from this page (no same-origin, no storage)
+// an HTML answer in the Preview beside the chat (preview.js): a sandboxed frame, cut off from this page (no same-origin,
+// no storage)
 export function previewHtml(code) {
-  const wrap = document.createElement("div");
-  wrap.className = "preview";
-  wrap.innerHTML = `<p class="muted small">Runs in a sandbox, cut off from this page. Scripts it loads from the web (a
-    three.js CDN, say) come from the internet.</p>`;
-  const f = document.createElement("iframe");
-  f.className = "preview__frame";
-  f.setAttribute("sandbox", "allow-scripts allow-pointer-lock allow-modals");
-  f.setAttribute("title", "Preview");
-  f.srcdoc = code;
-  wrap.appendChild(f);
-  openDialog({title: "Preview", node: wrap, wide: true});
+  S.preview = {chat: S.current && S.current.id, code, at: Date.now()};
+  emit();
 }
