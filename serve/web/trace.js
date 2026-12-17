@@ -206,21 +206,27 @@ export function paintTrace(el, m, o) {
   const rtok = m.speed && m.speed.reasoning != null ? m.speed.reasoning : o.streaming && m._nr ? m._nr : null;
 
   if (state === "wait" || state === "cap") {
-    let h;
+    let h, title, nums;
     if (state === "wait") {
       const r = o.reading, l = o.loading;
-      const nums = l ? (l.pct != null ? `${fmt(l.pct)}%` : "")
+      title = l ? "Loading the model" : "Reading the prompt";
+      nums = l ? (l.pct != null ? `${fmt(l.pct)}%` : "")
         : r && r.tokens ? `${fmt(r.tokens)} tok${r.pct != null ? ` · ${fmt(r.pct)}%` : ""}` : "";
-      h = `<span class="spin" aria-hidden="true"></span><span class="think-cap__title">${l ? "Loading the model" : "Reading the prompt"}</span>` +
-          (nums ? `<span class="think-cap__nums num">${nums}</span>` : "");
+      // (one shell while it waits, its words and numbers patched in place: drawn again at every percent, the spinner
+      //  started its turn over each time)
+      h = `<span class="spin" aria-hidden="true"></span><span class="think-cap__title"></span><span class="think-cap__nums num"></span>`;
     } else {
       const secs = m.thinkSecs != null ? secondsText(m.thinkSecs) : null;
-      const title = m.stopped && !m.text ? `Stopped${secs ? ` after ${secs}` : ""}` : secs ? `Thought for ${secs}` : "Thoughts";
-      const nums = [rtok ? `${ktok(rtok)} tokens` : null, ran ? `${ran} tool${ran > 1 ? "s" : ""}` : null].filter(Boolean).join(" · ");
-      h = ico(m.stopped && !m.text ? "stop" : "thinking", "think-cap__ico") + `<span class="think-cap__title">${esc(title)}</span>` +
-          barHtml(m) + (nums ? `<span class="think-cap__nums num">${nums}</span>` : "") + ico("chevron", "chev");
+      title = m.stopped && !m.text ? `Stopped${secs ? ` after ${secs}` : ""}` : secs ? `Thought for ${secs}` : "Thoughts";
+      nums = [rtok ? `${ktok(rtok)} tokens` : null, ran ? `${ran} tool${ran > 1 ? "s" : ""}` : null].filter(Boolean).join(" · ");
+      h = ico(m.stopped && !m.text ? "stop" : "thinking", "think-cap__ico") + `<span class="think-cap__title"></span>` +
+          barHtml(m) + `<span class="think-cap__nums num"></span>` + ico("chevron", "chev");
     }
     if (cap._h !== h) { cap._h = h; cap.innerHTML = h; }
+    const t = cap.querySelector(".think-cap__title"), n = cap.querySelector(".think-cap__nums");
+    if (t.textContent !== title) t.textContent = title;
+    if (n.textContent !== nums) n.textContent = nums;
+    n.hidden = !nums;
     cap.classList.toggle("is-wait", state === "wait");
     cap.classList.toggle("is-stopped", state === "cap" && !!m.stopped && !m.text);
     cap.disabled = state === "wait";
