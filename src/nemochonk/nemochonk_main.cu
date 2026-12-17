@@ -24,6 +24,11 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "gemma4_cpu.hpp"
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -1972,6 +1977,18 @@ int main(int argc, char** argv) {
         setenv("MANTISSA_ROW_PREFETCH", "1", 0);
 #endif
     }
+#if defined(_WIN32)
+    // NEMO_WS_GB=G: a working-set minimum of G GB (soft).  Windows trims the mapped file's pages from the working set
+    // to the standby list, and every one the CPU lane touches again is a page fault: about 4,300 a generated token on
+    // the laptop, the same with 1, 4 or 8 threads.  A higher minimum keeps more of them mapped.
+    if (const char* v = std::getenv("NEMO_WS_GB"); v != nullptr && std::atof(v) > 0) {
+        const SIZE_T mn = (SIZE_T) (std::atof(v) * (1ull << 30)), mx = mn + ((SIZE_T) 1 << 30);
+        const BOOL ok = SetProcessWorkingSetSizeEx(GetCurrentProcess(), mn, mx,
+                                                   QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+        std::fprintf(stderr, "nemochonk: working-set minimum %.1f GB: %s (%lu)\n", std::atof(v), ok ? "set" : "refused",
+                     ok ? 0ul : (unsigned long) GetLastError());
+    }
+#endif
     std::string model, tokens_s, dump;
     int n_gen = 0;
     double cache_gb = -1;
