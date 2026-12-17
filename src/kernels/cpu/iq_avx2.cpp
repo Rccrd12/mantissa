@@ -1320,10 +1320,16 @@ void iq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 void iq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
 #if defined(IQ256_K_VNNI)
-    // IQ3_S at one or two tokens: ggml's dot with gathered grid rows, a row at a time, 3x the shared-decode rows at one
-    // token on one Sapphire Rapids core (0.22 vs 0.72 ms a 4096 x 768 expert), even at two; the same bits
-    if (type == 21 && nt <= 2 && iq_vnni()) { rows1<21>(w, row_bytes, n, act, nt, out, r0, r1); return; }
+    // IQ3_S, IQ3_XXS and IQ2_XXS at one or two tokens: ggml's dots, a row at a time, with a cheaper decode (gathered
+    // grid rows for the IQ3s) beat the shared-decode rows: on one Sapphire Rapids core a 4096 x 768 expert at one token
+    // IQ3_S 0.22 vs 0.72 ms, IQ3_XXS 0.24 vs 0.56, IQ2_XXS 0.19 vs 0.45, and still ahead at two; the same bits
+    if ((type == 21 || type == 18) && nt <= 2 && iq_vnni()) {
+        if (type == 21) rows1<21>(w, row_bytes, n, act, nt, out, r0, r1);
+        else rows1<18>(w, row_bytes, n, act, nt, out, r0, r1);
+        return;
+    }
 #endif
+    if (type == 16 && nt <= 2) { rows1<16>(w, row_bytes, n, act, nt, out, r0, r1); return; }
     switch (type) {
 #define CASE(T) case T: dot_rows_nt<T>(nt, w, row_bytes, n, act, out, r0, r1); break;
         IQ256_TYPES(CASE)
