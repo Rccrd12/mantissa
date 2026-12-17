@@ -403,6 +403,9 @@
                   border-radius: inherit; font-size: 13px; color: var(--st-ink-muted); }
 .tool > summary::-webkit-details-marker { display: none; }
 .tool > summary:hover { background: color-mix(in srgb, var(--st-fill) 60%, transparent); }
+/* (the hover follows the box's rounded corners: the top ones only while it is open) */
+.tool > summary { border-radius: inherit; }
+.tool[open] > summary { border-radius: var(--mt-r-card, 12px) var(--mt-r-card, 12px) 0 0; }
 .tool > summary:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--st-focus); }
 .tool > summary .chev { flex: none; color: var(--st-ink-muted); transform: rotate(-90deg); transition: transform var(--st-dur); }
 .tool[open] > summary .chev { transform: none; }
