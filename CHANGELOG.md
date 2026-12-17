@@ -12,6 +12,8 @@ repository's git history and on Project Maya's releases page.
 **The model works on copies of your files.** As in Lumo, each chat has a folder of its own: the model copies a file
 or a folder of this PC into it, then reads, searches and changes the copies, never the originals. Under the answer each
 changed copy shows its differences and **Write it over the original**, which is the only way a change reaches your file.
+To see what a folder holds, the model lists it by name, sizes and dates, without copying anything; it copies only the
+files it needs to read or change.
 Keys, passwords, browser profiles, network paths and Mantissa's own folder are never copied. A chat on another device
 copies only with Settings › Use on your phone › Files on this PC on, and a PIN, a password or the API key set. The folder
 goes with its chat.

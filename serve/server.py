@@ -7995,7 +7995,7 @@ def make_handler(svc: Service):
                 # as Settings > Use on your phone says
                 may_copy = self.who is None or self.who.cls == "loopback" or svc.files_from_afar()
                 files = [t for t in workspace.tools() if t["name"] not in own and t["name"] not in {x["name"] for x in extra}
-                         and (may_copy or t["name"] != workspace.COPY)]
+                         and (may_copy or t["name"] not in workspace.FROM_PC)]
                 extra = extra + files
                 note = workspace.system_note() if may_copy else workspace.FAR_NOTE
                 messages = workspace.with_note(messages, note)

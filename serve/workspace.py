@@ -30,7 +30,9 @@ from pathlib import Path, PurePath, PureWindowsPath
 COPY, LIST, READ, SEARCH, WRITE, EDIT, DELETE = (
     "workspace_copy", "workspace_list", "workspace_read", "workspace_search", "workspace_write", "workspace_edit",
     "workspace_delete")
-NAMES = (COPY, LIST, READ, SEARCH, WRITE, EDIT, DELETE)
+LOOK = "computer_list"                       # what a folder of the computer holds, by name: nothing is copied
+NAMES = (LOOK, COPY, LIST, READ, SEARCH, WRITE, EDIT, DELETE)
+FROM_PC = (LOOK, COPY)                       # the tools that reach the computer's own files
 CHANGES = (WRITE, EDIT, DELETE)
 
 MAX_FILE = 50 * 1024 * 1024                  # the biggest file copied in
@@ -47,9 +49,12 @@ MAX_ROUNDS = 25                              # rounds of tools an answer may tak
 
 ABOUT = "Your own folder for this chat: you can't read or change the user's files, only copies of them here."
 
-NOTE = (" You can't open or change the user's files yourself: copy a file or folder into your own folder with "
-        "workspace_copy (its full path), then read and change the copy with the other workspace tools. The original never "
-        "changes, so say that the copy changed, never their file; the user can write it over the original with a click.")
+NOTE = (" To see what a folder of the user's computer holds, list it with computer_list (its full path): names, sizes "
+        "and dates, nothing is copied. You can't open or change the user's files yourself: to read or change one, copy "
+        "that file (or a small folder) into your own folder with workspace_copy, then read and change the copy with the "
+        "other workspace tools. Copy only what you need to read or change, never a whole folder just to see its names. "
+        "The original never changes, so say that the copy changed, never their file; the user can write it over the "
+        "original with a click.")
 
 
 def _path(what: str) -> dict:
@@ -59,10 +64,15 @@ def _path(what: str) -> dict:
 def tools() -> list[dict]:
     """The tools in the chat template's form ({name, description, parameters}), in Lumo's own words."""
     return [
+        {"name": LOOK, "description": "Lists a folder of the user's computer, by its full path (C:\\Users\\…): its "
+         "files and folders with sizes and dates. Only names are read and nothing is copied: use it to see what a "
+         "folder holds or to find a file, then copy just the files you need to read.",
+         "parameters": {"type": "object", "properties": {"path": _path("The full path of the folder on the computer.")},
+                        "required": ["path"]}},
         {"name": COPY, "description": f"{ABOUT} Copies a file or a folder of the user's computer into it, by its full "
          "path (C:\\Users\\…), and says where the copy is. The original is only read. A folder leaves out .git, "
-         "node_modules and build output. Copy before you read or change anything; a file already copied is not copied "
-         "again.",
+         "node_modules and build output. Copy before you read or change anything, and only what you need to read or "
+         "change: to see what a folder holds, use computer_list. A file already copied is not copied again.",
          "parameters": {"type": "object", "properties": {"path": _path("The full path of the file or folder on the "
                                                                         "computer.")}, "required": ["path"]}},
         {"name": LIST, "description": f"{ABOUT} Lists what is in it (or in one of its folders), with sizes, and which "
@@ -260,6 +270,13 @@ def _absolute(source: str) -> bool:
     return PureWindowsPath(source).is_absolute() if os.name == "nt" else Path(source).is_absolute()
 
 
+def _size(n: int) -> str:
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n} {unit}" if unit == "bytes" else f"{n:.1f} {unit}".replace(".0 ", " ")
+        n /= 1024
+
+
 def _network(source: str) -> bool:
     """\\\\server\\share, \\\\?\\UNC\\…, \\\\.\\device, //server: opening one hands the server the user's Windows
     login."""
@@ -348,6 +365,8 @@ class Workspace:
             v = args.get(k)
             return v if isinstance(v, str) else ("" if v is None else str(v))
         self.dir.mkdir(parents=True, exist_ok=True)
+        if name == LOOK:
+            return self.look(text("path")), []
         if name == COPY:
             return self.copy_in(text("path"))
         if name == LIST:
@@ -369,10 +388,11 @@ class Workspace:
             return self.delete(text("path"))
         raise WorkspaceError(f"Unknown tool: {name}")
 
-    def copy_in(self, source: str):
+    def _original(self, source: str, verb: str) -> tuple[str, Path]:
+        """A path of the computer as a model names it: full, on this computer, never a place of keys or passwords."""
         source = source.strip().strip('"')
         if _network(source):
-            raise WorkspaceError(f"{source}: only files on this computer can be copied, not network paths.")
+            raise WorkspaceError(f"{source}: only files on this computer can be {verb}, not network paths.")
         if source.startswith("~"):
             source = os.path.expanduser(source)
         if not _absolute(source):
@@ -384,7 +404,48 @@ class Workspace:
             real = src
         if is_sensitive(src, self.private) or is_sensitive(real, self.private) or \
                 is_sensitive(real, (self.dir.parent,)):
-            raise WorkspaceError(f"{source} holds keys or passwords: Mantissa never copies it.")
+            raise WorkspaceError(f"{source} holds keys or passwords: Mantissa never opens it.")
+        return source, src
+
+    def look(self, source: str) -> str:
+        """What a folder of the computer holds, one level: names, sizes and dates, never what the files say; places of
+        keys and passwords and links left out, as a copy leaves them."""
+        import datetime
+        source, src = self._original(source, "listed")
+        if not src.is_dir():
+            if src.is_file():
+                raise WorkspaceError(f"{source} is a file: copy it with {COPY} to read it.")
+            raise WorkspaceError(self._not_found(src))
+        try:
+            items = list(os.scandir(src))
+        except OSError as e:
+            raise WorkspaceError(f"{source}: {e.strerror or e}") from None
+        dirs, files = [], []
+        for item in items:
+            ipath = Path(item.path)
+            if _is_link(ipath) or is_sensitive(ipath, self.private):
+                continue
+            try:
+                st = item.stat(follow_symlinks=False)
+                is_dir = item.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            when = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+            if is_dir:
+                dirs.append((item.name.lower(), f"{item.name}\\ (folder, {when})"))
+            else:
+                files.append((item.name.lower(), f"{item.name} ({_size(st.st_size)}, {when})"))
+        rows = [r for _, r in sorted(dirs)] + [r for _, r in sorted(files)]
+        if not rows:
+            return f"{source} is empty."
+        def count(n, what):
+            return f"{n} {what}" + ("" if n == 1 else "s")
+        head = f"{source}: {count(len(dirs), 'folder')}, {count(len(files), 'file')}."
+        more = len(rows) - MAX_LIST
+        return "\n".join([head] + rows[:MAX_LIST] + ([f"… and {more} more"] if more > 0 else []))
+
+    def copy_in(self, source: str):
+        source, src = self._original(source, "copied")
         try:
             meta = src.stat()
         except OSError:
@@ -442,7 +503,8 @@ class Workspace:
                     total += size
                     if len(files) >= MAX_FILES or total > MAX_BYTES:
                         raise WorkspaceError(f"{source} is too big to copy whole (past {MAX_FILES} files or "
-                                             f"{MAX_BYTES // 1024 // 1024} MB): copy the folders or files you need.")
+                                             f"{MAX_BYTES // 1024 // 1024} MB): see what it holds with {LOOK}, then "
+                                             "copy only the files you need.")
                     files.append((ipath, target))
         else:
             if meta.st_size > MAX_FILE:
@@ -737,7 +799,7 @@ class Workspaces:
 
     def call(self, chat: str, name: str, args: dict, may_copy: bool = True) -> dict:
         """One tool call -> {"ok", "text", "files"}: what the model reads, and the files it touched for the answer."""
-        if name == COPY and not may_copy:
+        if name in FROM_PC and not may_copy:
             return {"ok": False, "text": "error: this device can't reach the files of the computer Mantissa runs on. "
                                          "Say so to the user.", "files": []}
         try:

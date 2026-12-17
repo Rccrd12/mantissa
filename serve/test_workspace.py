@@ -71,7 +71,7 @@ class WorkspaceTest(unittest.TestCase):
             p.write_text("secret", encoding="utf-8")
             r = self.call(W.COPY, {"path": str(p)})
             self.assertFalse(r["ok"], name)
-            self.assertIn("never copies", r["text"])
+            self.assertIn("never opens", r["text"])
         self.assertFalse(self.call(W.COPY, {"path": str(self.own / "remote-access.json")})["ok"])
         self.assertFalse(self.call(W.COPY, {"path": "\\\\server\\share\\a.txt"})["ok"])
         self.assertFalse(self.call(W.COPY, {"path": "relative.txt"})["ok"])
@@ -100,6 +100,26 @@ class WorkspaceTest(unittest.TestCase):
 
     def test_a_device_that_may_not_copy(self):
         r = self.call(W.COPY, {"path": str(self.doc)}, may_copy=False)
+        self.assertFalse(r["ok"])
+        self.assertIn("can't reach", r["text"])
+
+    def test_a_folder_of_the_computer_is_listed_without_copying(self):
+        (self.home / "Documents" / "sub").mkdir()
+        (self.home / "Documents" / "big.bin").write_bytes(b"x" * 3000)
+        (self.home / "Documents" / "my passwords.txt").write_text("s", encoding="utf-8")
+        r = self.call(W.LOOK, {"path": str(self.home / "Documents")})
+        self.assertTrue(r["ok"], r)
+        self.assertIn("1 folder, 2 files", r["text"])
+        self.assertIn("sub\\ (folder", r["text"])
+        self.assertIn("notes.txt (14 bytes", r["text"])
+        self.assertIn("big.bin (2.9 KB", r["text"])
+        self.assertNotIn("passwords", r["text"])
+        self.assertEqual(r["files"], [])
+        self.assertIn("empty", self.call(W.LIST, {})["text"], "nothing is copied")
+        self.assertIn("is a file", self.call(W.LOOK, {"path": str(self.doc)})["text"])
+        self.assertFalse(self.call(W.LOOK, {"path": str(self.home / ".ssh")})["ok"])
+        self.assertFalse(self.call(W.LOOK, {"path": "\\\\server\\share"})["ok"])
+        r = self.call(W.LOOK, {"path": str(self.home / "Documents")}, may_copy=False)
         self.assertFalse(r["ok"])
         self.assertIn("can't reach", r["text"])
 
@@ -185,6 +205,7 @@ class ServerLoop(unittest.TestCase):
         self.assertEqual(results[1]["files"], [["edited", "notes.txt", str(self.doc)]])
         first = self.engine.prompt_text(0)
         self.assertIn('"name": "workspace_copy"', first)
+        self.assertIn('"name": "computer_list"', first)
         self.assertIn("You can't open or change the user's files yourself", first)
         self.assertEqual(self.doc.read_text(encoding="utf-8"), "alpha\n", "nothing on the PC changes by itself")
         code, text = self.post("/api/files/diff", {"chat": "chat-1", "path": "notes.txt"})
