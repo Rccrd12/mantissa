@@ -229,7 +229,7 @@ class Answer extends Component {
     if (m.error) html += errorHtml(m, last && !S.busy);
     patchHtml(body, html);
     body.classList.toggle("is-streaming", streaming && !!m.text);
-    // as Lumo: "Writing · 698 tokens · 44 tok/sec now" under the answer being written (the speed right now; the mean once done)
+    // as Lumo: "Writing · 698 tokens · 44 tok/sec" under the answer being written (the speed right now; the mean once done)
     const ls = streaming && !m.error && m.text ? liveSpeed(m) : null, line = this.liveEl;
     line.hidden = !ls;
     if (ls && line._t !== ls) { line._t = ls; line.lastChild.innerHTML = numsHtml(ls); }
@@ -243,7 +243,7 @@ class Answer extends Component {
     const key = sp ? JSON.stringify(sp) : "";
     if (sp && el.dataset.key !== key) {
       el.dataset.key = key;
-      // as Lumo: "2 min ago · 6,911 tokens · 56 tok/sec avg", plain text after the buttons (the age kept current by tickAges)
+      // as Lumo: "2 min ago · 6,911 tokens · 56 tok/sec", plain text after the buttons (the age kept current by tickAges)
       el.firstChild.innerHTML = `${m.time ? `<span class="msg-speed-ago" data-t="${m.time}">${esc(agoText(m.time))}</span> · ` : ""}${esc(sp.text)}`;
       el.lastChild.replaceChildren(...sp.rows.map((r) => {
         if (!r) { const d = document.createElement("div"); d.className = "speed-rule"; return d; }
@@ -319,7 +319,7 @@ function liveSpeed(m) {
   const n = one && live.generated ? Math.max(live.generated, m._n || 0) : m._n;
   if (!n) return null;
   const r = liveRate(m, one, live);
-  return r ? `${tokensText(n)} · ${fmt(r, r < 10 ? 1 : 0)} tok/sec now` : tokensText(n);
+  return r ? `${tokensText(n)} · ${fmt(r, r < 10 ? 1 : 0)} tok/sec` : tokensText(n);
 }
 // the reasoning being written: its tokens so far (the engine's count while it is the one answer running and nothing
 // else is written yet, else the stream's) and how fast right now - for the live card
@@ -346,7 +346,7 @@ export function speedView(m) {
     const rows = [["Answer", tokensText(tokens)]];
     if (rateT) rows.push(["Average speed", rateT]);
     if (rd) rows.push(null, ["Reading the question", `${tokensText(num(rd[1]))} · ${rd[2]} s`]);    // (null: the rule)
-    return {text: rateT ? `${tokensText(tokens)} · ${rateT} avg` : tokensText(tokens), rows};
+    return {text: rateT ? `${tokensText(tokens)} · ${rateT}` : tokensText(tokens), rows};
   }
   const rate = rateText(sp), reasoning = Math.min(sp.reasoning || 0, sp.tokens);
   const read = sp.promptSecs > 0 ? (sp.promptTokens != null ? `${tokensText(sp.promptTokens)} · ${secondsText(sp.promptSecs)}`
@@ -356,7 +356,7 @@ export function speedView(m) {
   const second = [read ? ["Reading the question", read] : null,
                   sp.totalSecs > 0 ? ["Total time", secondsText(sp.totalSecs)] : null];
   const rule = second.some(Boolean) ? [0] : [];
-  return {text: rate ? `${tokensText(sp.tokens)} · ${rate} avg` : tokensText(sp.tokens),
+  return {text: rate ? `${tokensText(sp.tokens)} · ${rate}` : tokensText(sp.tokens),
           rows: [...first.filter(Boolean), ...rule.map(() => null), ...second.filter(Boolean)]};
 }
 

@@ -267,7 +267,7 @@ export function paintTrace(el, m, o) {
     let from = items.length, chars = 0;
     while (from > 0 && items.length - from < 12 && chars < LIVE_CHARS) { const x = items[--from]; if (x[0] === "s") chars += x[2] - x[1]; }
     rows.push({key: "sum", sig: from ? "sum" : "sum0", text: [`Step ${fmt(Math.max(1, nSteps))}`, L.tokens ? `${ktok(L.tokens)} tokens` : null,
-                                              L.rate ? `${fmt(L.rate, L.rate < 10 ? 1 : 0)} tok/s now` : null].filter(Boolean).join(" · "),
+                                              L.rate ? `${fmt(L.rate, L.rate < 10 ? 1 : 0)} tok/s` : null].filter(Boolean).join(" · "),
                html: `<div class="trace-row trace-sum" role="listitem"><span class="trace-node"><i></i></span><div class="trace-text num"></div></div>`});
     items.slice(from).forEach((x, i, shown) => {
       if (x[0] === "t") rows.push(toolRow(m, x[1]));
