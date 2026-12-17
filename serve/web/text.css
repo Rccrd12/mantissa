@@ -413,3 +413,7 @@ math.mx .mx-cancel.mx-sout {
                  background: var(--st-surface); box-shadow: var(--st-shadow-soft); color: var(--st-ink-soft); font-size: var(--st-fs-xs);
                  white-space: nowrap; pointer-events: none; }
 .mt-plot__hint[hidden] { display: none; }
+/* the quiz's score: the number in the ring's centre, out of how many under it */
+.prose .rc-quiz-ring > span { flex-direction: column; align-items: center; justify-content: center; padding: 0; line-height: 1; }
+.prose .rc-quiz-ring b { line-height: 1; }
+.prose .rc-quiz-ring i { margin-top: 1px; line-height: 1; }
