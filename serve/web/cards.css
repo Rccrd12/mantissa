@@ -1,0 +1,2206 @@
+/* serve/web/cards.css - the cards in the answers: Lumo's (github.com/Rccrd12/Lumo, windows/src/views/rich, MIT), in the page's colours.
+   Built by serve/text/build.mjs from serve/text/lumo/views/rich/*.css: don't edit, rebuild. */
+
+/* ---------------------------------------------------------------- rich.css */
+/* The rich cards in the chat's answers (views/rich): what they share, and
+   GitHub's alerts. Each card's own rules are in its stylesheet beside it. */
+
+/* An answer with a card or an alert takes the chat's whole width, and so do
+   they, whatever the length of its text: a card that changed width as it
+   changed would move its buttons from under the pointer. The answer being
+   written sits in its row without a .reply-wrap. */
+.chat-row > .reply-wrap:has(.rc-card, .rc-callout),
+.chat-row > .reply:has(.rc-card, .rc-callout) {
+  flex: 1 1 auto;
+}
+
+/* A card out of sight is not laid out again as the island opens, closes or
+   is pulled to another size: with many cards in a chat, that work at every
+   frame made the island stutter. Once drawn, it keeps its own height. */
+.rc-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
+}
+
+.rc-card {
+  --rc-accent: var(--st-accent);
+  background: var(--card-flat);
+  border: 1px solid color-mix(in srgb, var(--st-ink) 8%, transparent);
+  border-radius: 12px;
+  white-space: normal;
+  min-width: 0;
+  user-select: none;
+}
+
+.rc-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 0 12px;
+  min-height: 24px;
+  min-width: 0;
+}
+
+.rc-kind {
+  flex: none;
+  font: 600 9.5px var(--font);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--rc-accent);
+  background: color-mix(in srgb, var(--rc-accent) 10%, transparent);
+  border-radius: 5px;
+  padding: 2px 6px;
+}
+
+.rc-title {
+  min-width: 0;
+  font: 600 12.5px var(--font);
+  color: var(--st-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc-sp {
+  flex: 1 1 auto;
+}
+
+.rc-count {
+  flex: none;
+  font: 500 11px var(--font);
+  color: var(--dim-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* A small square button in a card's top line (previous, next, all…). */
+.rc-nav {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  color: var(--st-ink-soft);
+  background: color-mix(in srgb, var(--st-ink) 6%, transparent);
+  cursor: pointer;
+}
+
+.rc-nav:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--st-ink) 11%, transparent);
+}
+
+.rc-nav:disabled {
+  color: var(--st-line-strong);
+  background: color-mix(in srgb, var(--st-ink) 2.5%, transparent);
+  cursor: default;
+}
+
+.rc-nav.on {
+  color: var(--st-accent-ink);
+  background: var(--st-ink);
+}
+
+.rc-nav:focus-visible {
+  outline: 1px solid var(--rc-accent);
+  outline-offset: 1px;
+}
+
+/* A step's number, in a small disc. */
+.rc-num {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 8px;
+  /* The line cut to the digits' own height and set in the middle of the disc:
+     centred by the line's height they sat high or low in it, by the font's
+     ascent and descent (a block, as only a block's line can be cut). */
+  display: block;
+  align-content: center;
+  text-align: center;
+  text-box: trim-both cap alphabetic;
+  font: 600 9.5px var(--font);
+  color: var(--st-inset);
+  background: var(--rc-accent);
+}
+
+/* While a block is still being written. */
+.rc-pending-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 10px 12px 12px;
+  font: 400 11.5px var(--font);
+  color: var(--dim-3);
+}
+
+.rc-pending-line i {
+  width: 4px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--dim-3);
+  animation: rc-blink 1.2s infinite ease-in-out;
+}
+
+.rc-pending-line i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.rc-pending-line i:nth-child(3) {
+  animation-delay: 0.3s;
+  margin-right: 4px;
+}
+
+@keyframes rc-blink {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 1; }
+}
+
+.rc-title strong {
+  color: inherit;
+  font-weight: 800;
+}
+
+/* ---------------------------------------------------------------- checklist.css */
+/* The checklist card (views/rich/checklist.ts): a box per line, the lines
+   done faded and struck through, the next one lit, a bar under the list; a
+   finished list folds into one green line. */
+
+/* The top line's right end: its pieces sit in the line as if it weren't there. */
+.rc-check-tools {
+  display: contents;
+}
+
+/* The copy button sits with the card's buttons, their shape. */
+.rc-check .rc-head .md-copy {
+  flex: none;
+  border-radius: 7px;
+  color: var(--st-ink-soft);
+}
+
+.rc-check .rc-head .md-copy:hover {
+  background: color-mix(in srgb, var(--st-ink) 11%, transparent);
+}
+
+.rc-check .rc-head .md-copy.done {
+  color: var(--green);
+}
+
+/* svg() sizes its icons inline, so the card's 12px glyph has to insist. */
+.rc-check .rc-head .md-copy svg {
+  width: 12px !important;
+  height: 12px !important;
+}
+
+.rc-check-list {
+  display: flex;
+  flex-direction: column;
+  padding: 6px 6px 4px;
+}
+
+.rc-check-row {
+  display: flex;
+  /* The box sits on the first line (its 15px are the line's height), so a
+     line that wraps keeps it at the top, as a list's bullet. */
+  align-items: flex-start;
+  gap: 10px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  font: 400 12.5px var(--font);
+  color: var(--st-ink);
+  cursor: pointer;
+  min-width: 0;
+}
+
+.rc-check-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.rc-box {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  /* Centred on the first line, whatever height the system font gives it. */
+  font: inherit;
+  margin-top: max(0px, calc((1lh - 15px) / 2));
+  padding: 0;
+  border-radius: 5px;
+  border: 1.5px solid color-mix(in srgb, var(--st-ink) 25%, transparent);
+  box-sizing: border-box;
+  background: transparent;
+  display: grid;
+  place-items: center;
+  color: var(--st-inset);
+  cursor: pointer;
+}
+
+.rc-box:focus-visible {
+  outline: 1px solid var(--rc-accent);
+  outline-offset: 1px;
+}
+
+.rc-check-row:hover .rc-box {
+  border-color: color-mix(in srgb, var(--st-ink) 40%, transparent);
+}
+
+.rc-check-row.on .rc-box {
+  background: var(--rc-accent);
+  border-color: var(--rc-accent);
+}
+
+.rc-check-row.on .rc-check-text {
+  color: var(--mt-ink-faint, var(--st-ink-muted));
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--st-ink) 25%, transparent);
+}
+
+.rc-check-row.on .md-code {
+  opacity: 0.6;
+}
+
+.rc-check-row.next {
+  background: color-mix(in srgb, var(--rc-accent) 6%, transparent);
+}
+
+.rc-check-prog {
+  margin: 4px 12px 10px;
+  height: 3px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--st-ink) 8%, transparent);
+}
+
+.rc-check-prog i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--rc-accent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--rc-accent) 60%, transparent);
+}
+
+/* Finished, or written again below: one line. */
+.rc-check.folded {
+  padding-bottom: 8px;
+}
+
+.rc-check-ok {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font: 500 11px var(--font);
+  color: var(--st-ok);
+}
+
+.rc-check-moved {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font: 500 11px var(--font);
+  color: var(--dim-3);
+}
+
+.rc-check-fold.up svg {
+  transform: rotate(180deg);
+}
+
+/* ---------------------------------------------------------------- steps.css */
+/* The ```lumo-steps card (views/rich/steps.ts): one step at a time, the
+   formula large in the middle, the one before it small above, a bar of
+   segments at the bottom. Every step is laid out in the same grid cell and
+   only the current one shows, so the card keeps its tallest step's height
+   while stepping and the chat doesn't jump under the pointer. A shorter
+   step sits in the middle of that height, the room left over shared above
+   and below it, not all of it left empty over the bar. */
+
+/* Drawn over the card's own border: the chat log clips what goes past it. */
+.rc-steps:focus-visible {
+  outline: 1px solid color-mix(in srgb, var(--rc-accent) 45%, transparent);
+  outline-offset: -1px;
+}
+
+/* The copy button: after the title, shown while the pointer is over the card,
+   as a formula's is in the chat. At rest it is only room on the top line, so
+   it covers nothing of the steps or the list. */
+.rc-steps-copy.md-copy {
+  flex: none;
+  border-radius: 7px;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.rc-steps:hover .rc-steps-copy,
+.rc-steps-copy:focus-visible,
+.rc-steps-copy.done {
+  opacity: 1;
+}
+
+/* Every step in one cell, the current one shown. */
+.rc-steps-deck {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+.rc-steps-deck > .rc-steps-stage {
+  grid-area: 1 / 1;
+  visibility: hidden;
+}
+
+.rc-steps-deck > .rc-steps-stage.on {
+  visibility: visible;
+}
+
+.rc-steps-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px 14px 4px;
+  min-width: 0;
+}
+
+/* Where it comes from: the step before's formula, small and dim. As tall as
+   it needs: a fraction or a root is not cut at the top. */
+.rc-steps-prev {
+  min-height: 20px;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  font: 400 12.5px var(--font);
+  color: var(--dim-4);
+}
+
+/* Dimmed as a whole, not by its colour: a root's sign and bar are drawn in
+   the formula's own light grey (style.css), and stood out bright on the dim
+   formula. 0.36 of the light grey on the card is the dim grey of the text. */
+.rc-steps-prev math.mx {
+  color: var(--ink-2);
+  opacity: 0.36;
+}
+
+/* Room at the sides for the ink of an italic letter at either end, the V of
+   "= qV", which leans past its own box and the cut would clip. */
+.rc-steps-prev-tex {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 4px;
+  overflow: hidden;
+}
+
+.rc-steps-start {
+  font: 400 11px var(--font);
+  color: var(--dim-5);
+}
+
+.rc-steps-cur {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  min-height: 40px;
+  justify-content: center;
+}
+
+/* The formula, large; sideways scrolling when it is wider than the card.
+   6px each side, as the chat's (style.css): the last V of "= -eV" leans past
+   its own box, and the scroll would cut it. */
+.rc-steps-formula {
+  max-width: 100%;
+  padding: 0 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--st-ink) 18%, transparent) transparent;
+}
+
+/* Wider than the card: it fades at the edge it goes on past. */
+.rc-steps-formula.fade-end,
+.rc-steps-prev-tex.fade-end {
+  mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+}
+
+.rc-steps-formula.fade-start {
+  mask-image: linear-gradient(to left, #000 calc(100% - 24px), transparent);
+}
+
+.rc-steps-formula.fade-start.fade-end {
+  mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - 24px), transparent);
+}
+
+.rc-steps-formula math.mx-display {
+  color: var(--ink-2);
+}
+
+/* The words under a formula, or a step in words alone. */
+.rc-steps-text {
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: center;
+  font: 400 12px/1.45 var(--font);
+  color: var(--dim);
+  user-select: text;
+}
+
+.chat-log .rc-steps-text .md-p,
+.chat-log .rc-steps-text .md-bullet {
+  font-size: 12px;
+}
+
+.rc-steps-text.only {
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+
+.chat-log .rc-steps-text.only .md-p,
+.chat-log .rc-steps-text.only .md-bullet {
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+
+.rc-steps-text .md-math .md-copy {
+  display: none;
+}
+
+.rc-steps-label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  margin-top: 2px;
+  font: 400 12px var(--font);
+  color: var(--dim);
+}
+
+.rc-steps-name {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* One line, cut short. */
+.rc-steps-line {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The bar: a segment per step, the ones behind half lit, the current one lit.
+   Each segment is a button a little taller than it looks, to be easy to hit. */
+/* 8px above the line and 10px below it, the segment's 5px each side included. */
+.rc-bar {
+  display: flex;
+  gap: 4px;
+  padding: 3px 12px 5px;
+}
+
+.rc-bar[hidden] {
+  display: none;
+}
+
+.rc-seg {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 13px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+}
+
+.rc-seg::before {
+  content: "";
+  flex: 1;
+  height: 3px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--st-ink) 8%, transparent);
+  transition: background 0.15s;
+}
+
+.rc-seg:hover::before {
+  background: color-mix(in srgb, var(--st-ink) 18%, transparent);
+}
+
+.rc-seg.done::before {
+  background: color-mix(in srgb, var(--rc-accent) 45%, transparent);
+}
+
+.rc-seg.cur::before {
+  background: var(--rc-accent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--rc-accent) 70%, transparent);
+}
+
+/* Every step at once: a row each, the current one lit. Long lists scroll
+   inside the card, which never grows past a low island's room. */
+.rc-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 6px;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--st-ink) 18%, transparent) transparent;
+}
+
+.rc-steps-row {
+  /* As tall as its formula: the list scrolls, its rows never squeeze. */
+  flex: none;
+  display: flex;
+  /* The number on the name's and the formula's line, also in a taller row. */
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  min-height: 26px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  text-align: start;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.rc-steps-row:hover {
+  background: color-mix(in srgb, var(--st-ink) 3.5%, transparent);
+}
+
+.rc-steps-row:focus-visible {
+  outline: 1px solid var(--rc-accent);
+  outline-offset: -1px;
+}
+
+.rc-steps-row .rc-num {
+  background: color-mix(in srgb, var(--st-ink) 10%, transparent);
+  color: var(--st-ink-muted);
+}
+
+.rc-steps-row.cur {
+  background: color-mix(in srgb, var(--rc-accent) 7%, transparent);
+}
+
+.rc-steps-row.cur .rc-num {
+  background: var(--rc-accent);
+  color: var(--card-flat);
+}
+
+.rc-steps-row-body {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.rc-steps-row-label {
+  flex: none;
+  width: 150px;
+  max-width: 40%;
+  min-width: 0;
+  font: 400 11.5px var(--font);
+  color: var(--dim-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc-steps-row-what {
+  flex: 1 1 0;
+  min-width: 0;
+  /* Room for a fraction's or a subscript's ink, which the cut would clip. */
+  padding: 3px 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font: 400 12px var(--font);
+  color: var(--st-ink);
+}
+
+/* A formula, a size up (math.mx is 1.21em of it). */
+.rc-steps-row-what.tex {
+  font-size: 14px;
+}
+
+.rc-steps-row-what math.mx {
+  color: var(--st-ink);
+}
+
+/* ---------------------------------------------------------------- cards.css */
+/* The ```lumo-cards block (views/rich/cards.ts): small cards side by side,
+   sharing the width when they fit, scrolling sideways when they don't. */
+
+.rc-cards {
+  padding-bottom: 10px;
+}
+
+.rc-cards .rc-head {
+  padding-right: 12px;
+}
+
+/* The count says there are more than show: only while the row overflows. */
+.rc-cards:not(.more) .rc-cards-count {
+  display: none;
+}
+
+.rc-cards-clip {
+  position: relative;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+/* The cards keep their order in every language; the text in them follows its own. */
+.rc-cards-row {
+  direction: ltr;
+  display: flex;
+  gap: 8px;
+  padding: 0 10px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-snap-type: x proximity;
+  scroll-padding: 0 10px;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+}
+
+.rc-cards-row::-webkit-scrollbar {
+  display: none;
+}
+
+/* The card's frame; what it holds scrolls inside it when taller than the row allows. */
+.rc-mini {
+  flex: 1 0 176px;
+  min-width: 0;
+  max-height: 180px;
+  box-sizing: border-box;
+  overflow: hidden;
+  scroll-snap-align: start;
+  background: var(--card);
+  border: 1px solid color-mix(in srgb, var(--st-ink) 6%, transparent);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+}
+
+.rc-mini-in {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.rc-mini-in::-webkit-scrollbar {
+  display: none;
+}
+
+/* More below than shows: what the card holds fades out at its bottom, as the
+   row does at its edges; the card's frame stays. */
+.rc-mini.clipped .rc-mini-in {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
+}
+
+/* Its parts never squeeze: past the room there is, they scroll. */
+.rc-mini-in > * {
+  flex: none;
+}
+
+.rc-mini-top {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 3px;
+  min-width: 0;
+}
+
+.rc-mini-titles {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.rc-mini-title {
+  font: 600 12.5px var(--font);
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+}
+
+.rc-mini-sub {
+  font: 400 10.5px var(--font);
+  color: var(--dim-3);
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+}
+
+/* A row of data: its name on the left, its value on the right, a hairline above. */
+.rc-field {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font: 400 11.5px var(--font);
+  padding-top: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--st-ink) 5%, transparent);
+}
+
+/* The name keeps its words whole (the value wraps instead), up to a little
+   over half the row, where a name too long for it breaks. */
+.rc-field-key {
+  flex: 0 0 auto;
+  max-width: 55%;
+  color: var(--dim-3);
+  overflow-wrap: anywhere;
+}
+
+.rc-field-val {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--st-ink-soft);
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+
+.rc-mini-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+  font: 400 11.5px/1.45 var(--font);
+  color: var(--dim);
+}
+
+.rc-mini-line {
+  display: block;
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+  text-align: start;
+}
+
+.rc-mini strong {
+  color: var(--st-ink);
+}
+
+.rc-mini .md-code {
+  font-size: 10.5px;
+}
+
+/* ── Icons, drawn in code ───────────────────────────────────────────────── */
+
+.rc-planet {
+  --c: #c9c2b8;
+  position: relative;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, var(--c), color-mix(in srgb, var(--c) 45%, #000) 70%);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--c) 35%, transparent);
+}
+
+/* A ring reaches past the sphere: room for it beside the title. */
+.rc-planet.ring {
+  margin: 0 4px;
+}
+
+.rc-planet.ring::after {
+  content: "";
+  position: absolute;
+  left: -7px;
+  right: -7px;
+  top: 10px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(240, 220, 170, 0.7);
+  transform: rotate(-14deg);
+}
+
+.rc-mono {
+  --c: var(--rc-accent);
+  flex: none;
+  width: 26px;
+  height: 26px;
+  box-sizing: border-box;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  font: 700 12px var(--font);
+  white-space: nowrap;
+  color: var(--c);
+  background: color-mix(in srgb, var(--c) 14%, var(--card-flat));
+  border: 1px solid color-mix(in srgb, var(--c) 30%, transparent);
+}
+
+.rc-mono.emoji {
+  font-size: 14px;
+  font-weight: 400;
+}
+
+/* ── Fades and buttons at the edges ─────────────────────────────────────── */
+
+.rc-cards-clip::before,
+.rc-cards-clip::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 48px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.rc-cards-clip::before {
+  left: 0;
+  background: linear-gradient(270deg, transparent, var(--card-flat) 85%);
+}
+
+.rc-cards-clip::after {
+  right: 0;
+  background: linear-gradient(90deg, transparent, var(--card-flat) 85%);
+}
+
+.rc-cards.more .rc-cards-clip:not(.at-start)::before,
+.rc-cards.more .rc-cards-clip:not(.at-end)::after {
+  opacity: 1;
+}
+
+.rc-cards-btn {
+  position: absolute;
+  top: 50%;
+  translate: 0 -50%;
+  z-index: 1;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  display: none;
+  place-items: center;
+  color: var(--st-ink);
+  background: var(--st-fill);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
+  cursor: pointer;
+}
+
+.rc-cards-btn:hover {
+  background: var(--st-fill-hover);
+}
+
+.rc-cards-btn:focus-visible {
+  outline: 1px solid var(--rc-accent);
+  outline-offset: 1px;
+}
+
+.rc-cards-btn.prev {
+  left: 8px;
+}
+
+.rc-cards-btn.next {
+  right: 8px;
+}
+
+.rc-cards.more .rc-cards-clip:not(.at-start) .rc-cards-btn.prev,
+.rc-cards.more .rc-cards-clip:not(.at-end) .rc-cards-btn.next {
+  display: grid;
+}
+
+/* ---------------------------------------------------------------- calc.css */
+/* The ```lumo-calc and ```lumo-plot cards (views/rich/calc.ts): sliders
+   with a track filled up to the thumb, the calculator's results in small
+   boxes beside them, the chart a low strip of canvas over its sliders. */
+
+/* The formula on the right of the top line, small and quiet. One too long
+   for its room fades out at the card's edge instead of being cut through a
+   letter: the fade covers only the line's own right padding, which this box
+   takes over, so a formula that fits ends where it would and never fades. */
+.rc-head-tex {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 55%;
+  overflow: hidden;
+  white-space: nowrap;
+  margin-right: -8px;
+  padding-right: 8px;
+  font-size: 13px;
+  color: var(--st-ink-muted);
+  -webkit-mask-image: linear-gradient(to left, transparent, #000 8px);
+  mask-image: linear-gradient(to left, transparent, #000 8px);
+}
+
+/* ── Sliders ───────────────────────────────────────────────────────────── */
+
+.rc-slider {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.rc-slider-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font: 400 11.5px var(--font);
+  color: var(--st-ink-muted);
+}
+
+.rc-slider-sym {
+  flex: none;
+  min-width: 12px;
+  font-size: 13px;
+  color: var(--st-ink);
+}
+
+.rc-slider-name {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc-slider-val {
+  flex: none;
+  font: 600 11.5px var(--font);
+  color: var(--st-ink);
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--st-ink) 6%, transparent);
+  border-radius: 6px;
+  padding: 1px 7px;
+}
+
+/* Spelled out enough to win over the app's own range rule (style.css): a
+   line of 3px under a track of 4px, the filled part in the accent. The
+   input reaches 5px over the line and 6px under it, so the thumb is easy to
+   catch, and its margins give that room back to the layout. */
+.rc-card input.rc-range {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
+  box-sizing: content-box;
+  width: 100%;
+  min-width: 0;
+  height: 3px;
+  padding: 5px 0 6px;
+  margin: -5px 0 -6px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--st-ink) 20%, transparent) content-box;
+  cursor: pointer;
+}
+
+.rc-card input.rc-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--rc-accent) var(--p, 0%), color-mix(in srgb, var(--st-ink) 10%, transparent) var(--p, 0%));
+}
+
+.rc-card input.rc-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 11px;
+  height: 11px;
+  margin-top: -5px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--rc-accent) 25%, transparent);
+  transition: box-shadow 0.12s ease;
+}
+
+.rc-card input.rc-range:hover::-webkit-slider-thumb {
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--rc-accent) 32%, transparent);
+}
+
+.rc-card input.rc-range:focus {
+  outline: none;
+}
+
+/* The keyboard's ring hugs the thumb, so at the end of the track it stays
+   clear of the value above it. */
+.rc-card input.rc-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 2px var(--rc-accent), 0 0 0 4px color-mix(in srgb, var(--rc-accent) 25%, transparent);
+}
+
+/* ── Calculator ────────────────────────────────────────────────────────── */
+
+.rc-calc-body {
+  display: flex;
+  gap: 14px;
+  padding: 8px 12px 12px;
+  min-width: 0;
+}
+
+.rc-calc-in {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.rc-calc-out {
+  flex: 0 0 168px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* More than three results: two columns, so the card stays low. */
+.rc-calc-out.two {
+  flex-basis: 272px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.rc-out {
+  min-width: 0;
+  background: var(--card);
+  border: 1px solid color-mix(in srgb, var(--st-ink) 6%, transparent);
+  border-radius: 10px;
+  padding: 7px 10px 8px;
+}
+
+.rc-out-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font: 400 11px var(--font);
+  color: var(--dim-3);
+}
+
+.rc-out-sym {
+  flex: none;
+  display: flex;
+}
+
+.rc-out-sym math {
+  font-size: 12.5px;
+  color: var(--st-ink-muted);
+}
+
+.rc-out-label {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc-out-row {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+/* The number is never cut (7.2E6 cut to 7.2… would read as 7): the unit
+   gives up its room first. */
+.rc-out-num {
+  flex: none;
+  font: 600 20px var(--font);
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+.rc-out-unit {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font: 500 12px var(--font);
+  color: var(--rc-accent);
+}
+
+/* ── Chart ─────────────────────────────────────────────────────────────── */
+
+/* The chart stops a little short of the card's right edge, under the end
+   of the sliders' values rather than their edge, as in the card's design. */
+.rc-plot-frame {
+  position: relative;
+  padding: 8px 12px 0;
+  min-width: 0;
+}
+
+/* The plane moves under a drag, a swipe included: the chart's, not the chat's. */
+.rc-plot-canvas {
+  display: block;
+  width: 100%;
+  height: 92px;
+  border-radius: 6px;
+  cursor: grab;
+  touch-action: none;
+}
+
+.rc-plot-frame.dragging .rc-plot-canvas {
+  cursor: grabbing;
+}
+
+.rc-plot-canvas:focus-visible {
+  outline: 1px solid color-mix(in srgb, var(--rc-accent) 45%, transparent);
+  outline-offset: 1px;
+}
+
+/* Zoom in, zoom out, and back to the frame it opened on, in the top corner. */
+.rc-plot-tools {
+  position: absolute;
+  top: 12px;
+  right: 16px;
+  display: flex;
+  gap: 4px;
+  opacity: 0.55;
+  transition: opacity 0.15s;
+}
+
+.rc-plot-frame:hover .rc-plot-tools,
+.rc-plot-tools:focus-within {
+  opacity: 1;
+}
+
+.rc-plot-btn {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--st-ink) 8%, transparent);
+  border-radius: 6px;
+  background: rgba(14, 15, 17, 0.85);
+  color: var(--st-ink-soft);
+  cursor: pointer;
+}
+
+.rc-plot-btn:hover {
+  background: rgba(40, 42, 46, 0.95);
+  color: #fff;
+}
+
+.rc-plot-btn:focus-visible {
+  outline: 1px solid var(--rc-accent);
+  outline-offset: 1px;
+}
+
+.rc-plot-btn[hidden] {
+  display: none;
+}
+
+.rc-plot-in {
+  display: flex;
+  gap: 18px;
+  padding: 8px 12px 12px;
+  min-width: 0;
+}
+
+.rc-plot-in > .rc-slider {
+  flex: 1 1 0;
+}
+
+/* Three or four sliders wrap to a second row when the island is narrow. */
+.rc-plot-in.many {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.rc-plot-in.many > .rc-slider {
+  min-width: 120px;
+}
+
+/* A chart with no sliders still ends with the card's padding. */
+.rc-plot > .rc-plot-frame:last-child {
+  padding-bottom: 12px;
+}
+
+/* ---------------------------------------------------------------- quiz.css */
+/* The ```lumo-quiz card (views/rich/quiz.ts): a question, its answers in two
+   columns as wide as the card, then how to answer or, once answered, why; at
+   the end the score in a ring. The questions share one grid cell and only
+   the current one shows, so the answers stay in place from one to the next.
+   A bar of segments at the bottom keeps the count: green right, red wrong. */
+
+/* Drawn over the card's own border: the chat log clips what goes past it. */
+.rc-quiz:focus-visible {
+  outline: 1px solid color-mix(in srgb, var(--rc-accent) 45%, transparent);
+  outline-offset: -1px;
+}
+
+.rc-quiz [hidden] {
+  display: none;
+}
+
+/* Every question in one cell, the current one shown. */
+.rc-quiz-deck {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+}
+
+.rc-quiz-deck > .rc-quiz-stage {
+  grid-area: 1 / 1;
+  visibility: hidden;
+  min-width: 0;
+}
+
+.rc-quiz-deck > .rc-quiz-stage.on {
+  visibility: visible;
+}
+
+.rc-quiz-q {
+  padding: 8px 12px 0;
+  font: 400 13px/1.45 var(--font);
+  color: var(--st-ink);
+  user-select: text;
+}
+
+.rc-quiz-opts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 6px;
+  padding: 8px 12px 0;
+}
+
+.rc-opt {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 6px 10px;
+  background: var(--st-card);
+  border: 1px solid color-mix(in srgb, var(--st-ink) 7%, transparent);
+  border-radius: 9px;
+  font: 400 13px var(--font);
+  color: var(--st-ink);
+  text-align: start;
+  cursor: pointer;
+}
+
+.rc-opt:hover:not(:disabled) {
+  background: var(--st-fill);
+  border-color: color-mix(in srgb, var(--st-ink) 13%, transparent);
+}
+
+.rc-opt:focus-visible {
+  outline: 1px solid var(--rc-accent);
+  outline-offset: 1px;
+}
+
+.rc-opt:disabled {
+  cursor: default;
+}
+
+.rc-opt-key {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  font: 600 10px var(--font);
+  color: var(--st-ink-muted);
+  background: color-mix(in srgb, var(--st-ink) 7%, transparent);
+}
+
+.rc-opt-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.rc-opt-text math.mx {
+  font-size: 14px;
+}
+
+.rc-opt.right {
+  border-color: color-mix(in srgb, var(--st-ok) 55%, transparent);
+  background: color-mix(in srgb, var(--st-ok) 8%, transparent);
+}
+
+.rc-opt.right .rc-opt-key {
+  background: var(--green-2);
+  color: var(--card-flat);
+}
+
+.rc-opt.wrong {
+  border-color: color-mix(in srgb, var(--st-danger) 50%, transparent);
+  background: color-mix(in srgb, var(--st-danger) 7%, transparent);
+}
+
+.rc-opt.wrong .rc-opt-key {
+  background: var(--red-text);
+  color: var(--card-flat);
+}
+
+.rc-opt.dim {
+  opacity: 0.45;
+}
+
+.rc-quiz-hint {
+  padding: 8px 12px 0;
+  font: 400 11px var(--font);
+  color: var(--dim-4);
+}
+
+/* Once answered: right or not, why, and the button that goes on. */
+.rc-quiz-why {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 8px 12px 0;
+  padding: 7px 8px 7px 11px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--st-danger) 6%, transparent);
+  border: 1px solid color-mix(in srgb, var(--st-danger) 18%, transparent);
+}
+
+.rc-quiz-why.ok {
+  background: color-mix(in srgb, var(--st-ok) 6%, transparent);
+  border-color: color-mix(in srgb, var(--st-ok) 20%, transparent);
+}
+
+.rc-quiz-why-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font: 400 12px/1.45 var(--font);
+  color: var(--st-ink-muted);
+  user-select: text;
+}
+
+.rc-quiz-why-text b {
+  color: var(--red-text);
+  font-weight: 600;
+}
+
+.rc-quiz-why.ok .rc-quiz-why-text b {
+  color: var(--green-2);
+}
+
+/* A button in words: white for the one to press, grey for the other. */
+.rc-quiz-btn {
+  flex: none;
+  padding: 5px 11px;
+  border: 0;
+  border-radius: 8px;
+  font: 500 11.5px var(--font);
+  color: var(--st-ink);
+  background: color-mix(in srgb, var(--st-ink) 8%, transparent);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.rc-quiz-btn:hover {
+  background: color-mix(in srgb, var(--st-ink) 13%, transparent);
+}
+
+.rc-quiz-btn.primary {
+  color: var(--st-accent-ink);
+  background: var(--ink-2);
+}
+
+.rc-quiz-btn.primary:hover {
+  background: #fff;
+}
+
+.rc-quiz-btn:focus-visible {
+  outline: 1px solid var(--rc-accent);
+  outline-offset: 1px;
+}
+
+/* The end: the score in a ring, then a line on it, the questions missed and the buttons. */
+.rc-quiz-end {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 10px 16px 2px;
+  min-width: 0;
+}
+
+.rc-quiz-ring {
+  position: relative;
+  flex: none;
+  width: 60px;
+  height: 60px;
+}
+
+.rc-quiz-ring svg {
+  display: block;
+}
+
+.rc-quiz-ring-track {
+  stroke: color-mix(in srgb, var(--st-ink) 8%, transparent);
+}
+
+.rc-quiz-ring-lit {
+  stroke: var(--rc-accent);
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--rc-accent) 60%, transparent));
+}
+
+.rc-quiz-ring > span {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  padding-top: 18px;
+  box-sizing: border-box;
+}
+
+.rc-quiz-ring b {
+  font: 700 19px var(--font);
+  color: var(--ink-2);
+}
+
+.rc-quiz-ring i {
+  font: 500 11px var(--font);
+  font-style: normal;
+  color: var(--dim-3);
+}
+
+.rc-quiz-end-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.rc-quiz-end-title {
+  font: 600 13px var(--font);
+  color: var(--ink-2);
+}
+
+.rc-quiz-miss {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font: 400 12px var(--font);
+  color: var(--dim);
+}
+
+.rc-quiz-miss svg {
+  color: var(--red-text);
+}
+
+.rc-quiz-miss.more {
+  padding-left: 16px;
+}
+
+.rc-quiz-miss-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc-quiz-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+/* The count: a segment per question, green right, red wrong, the current one lit. */
+.rc-quiz-bar {
+  display: flex;
+  gap: 4px;
+  padding: 8px 12px 10px;
+}
+
+.rc-quiz-bar i {
+  flex: 1 1 0;
+  height: 3px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--st-ink) 8%, transparent);
+}
+
+.rc-quiz-bar i.ok {
+  background: color-mix(in srgb, var(--st-ok) 70%, transparent);
+}
+
+.rc-quiz-bar i.ko {
+  background: color-mix(in srgb, var(--st-danger) 70%, transparent);
+}
+
+.rc-quiz-bar i.cur {
+  background: var(--rc-accent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--rc-accent) 70%, transparent);
+}
+
+/* ---------------------------------------------------------------- chart.css */
+/* The data chart card (views/rich/chart.ts): horizontal bars or lines, the
+   same numbers as a table, a switch between them in the top line. */
+
+/* The top line: the unit or the legend, the switch, the copy button. */
+/* The unit is short and says what the numbers are: the title gives way first. */
+.rc-chart-unit {
+  flex: none;
+  max-width: 120px;
+  font: 400 11px var(--font);
+  color: var(--mt-ink-faint, var(--st-ink-muted));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc-chart-legend {
+  flex: 0 1 auto;
+  display: flex;
+  gap: 10px;
+  min-width: 0;
+  overflow: hidden;
+  margin-right: 4px;
+  font: 400 11px var(--font);
+  color: var(--st-ink-muted);
+  white-space: nowrap;
+}
+
+.rc-chart-legend > span,
+.rc-chart-th {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* Short of room, the names end in an ellipsis, each its share, so no series
+   goes missing. */
+.rc-chart-legend > span {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.rc-chart-legend > span > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The title gives way first, down to a few letters; then the legend does. */
+.rc-chart .rc-title {
+  flex-shrink: 1000;
+  min-width: 5em;
+}
+
+.rc-chart-sw {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.rc-chart-view {
+  flex: none;
+  display: inline-flex;
+  background: color-mix(in srgb, var(--st-ink) 5%, transparent);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 1px;
+}
+
+.rc-chart-view button {
+  font: 500 10.5px var(--font);
+  color: var(--mt-ink-faint, var(--st-ink-muted));
+  padding: 2px 7px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  cursor: pointer;
+}
+
+.rc-chart-view button:hover:not(.on) {
+  color: var(--st-ink-soft);
+}
+
+.rc-chart-view button.on {
+  background: color-mix(in srgb, var(--st-ink) 11%, transparent);
+  color: var(--st-ink);
+  cursor: default;
+}
+
+.rc-chart-view button:focus-visible {
+  outline: 1px solid var(--rc-accent);
+  outline-offset: 0;
+}
+
+/* The copy button sits with the card's buttons, their shape. */
+.rc-chart .rc-head .md-copy {
+  flex: none;
+  border-radius: 7px;
+  color: var(--st-ink-soft);
+}
+
+.rc-chart .rc-head .md-copy:hover {
+  background: color-mix(in srgb, var(--st-ink) 11%, transparent);
+}
+
+.rc-chart .rc-head .md-copy.done {
+  color: var(--green);
+}
+
+/* svg() sizes its icons inline (11px for the copy icon): the card's are 12px. */
+.rc-chart .rc-head .md-copy svg {
+  width: 12px !important;
+  height: 12px !important;
+}
+
+.rc-chart-body {
+  position: relative;
+  min-width: 0;
+}
+
+/* The lines and their table take the same height, so switching moves
+   nothing below; the table's few rows in the middle. */
+.rc-chart-line .rc-chart-body {
+  min-height: 144px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+/* ── Bars ─────────────────────────────────────────────────────────────────── */
+
+/* A row per label: its name, its bar, its value, the columns shared by every
+   row (a subgrid), the names at least as wide as a short word. */
+.rc-bars {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(74px, max-content) minmax(0, 1fr) minmax(36px, max-content);
+  gap: 5px 10px;
+  padding: 10px 12px 12px;
+  max-height: 236px;
+  overflow-y: auto;
+}
+
+.rc-bars.many {
+  grid-template-columns: minmax(74px, max-content) minmax(0, 1fr);
+}
+
+.rc-brow {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: center;
+  font: 400 11.5px var(--font);
+}
+
+.rc-brow-k {
+  max-width: 150px;
+  color: var(--st-ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc-brow-track {
+  height: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rc-bars.s3 .rc-brow-track,
+.rc-bars.s4 .rc-brow-track {
+  height: 15px;
+  gap: 1px;
+}
+
+.rc-brow-lane {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+}
+
+.rc-brow-lane i {
+  display: block;
+  height: 100%;
+  border-radius: 2px 4px 4px 2px;
+  opacity: 0.9;
+}
+
+.rc-bars.many .rc-brow-lane i {
+  border-radius: 1px 2px 2px 1px;
+}
+
+.rc-brow-v {
+  text-align: end;
+  color: var(--st-ink-soft);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* The row under the pointer lit, the others dimmed. */
+.rc-bars:has(.rc-brow:hover) .rc-brow:not(:hover) .rc-brow-lane i {
+  opacity: 0.35;
+}
+
+.rc-brow:hover .rc-brow-k,
+.rc-brow:hover .rc-brow-v {
+  color: #fff;
+  font-weight: 600;
+}
+
+/* ── Lines ────────────────────────────────────────────────────────────────── */
+
+.rc-lines {
+  position: relative;
+  box-sizing: border-box;
+  height: 144px;
+  padding: 8px 6px 8px;
+  outline: none;
+}
+
+.rc-lines svg {
+  display: block;
+  overflow: visible;
+}
+
+.rc-lines text {
+  font: 400 9.5px var(--font);
+  fill: var(--mt-ink-faint, var(--st-ink-muted));
+}
+
+.rc-lines text.on {
+  fill: var(--st-ink);
+}
+
+.rc-lines line.grid {
+  stroke: color-mix(in srgb, var(--st-ink) 6%, transparent);
+}
+
+.rc-lines line.zero {
+  stroke: color-mix(in srgb, var(--st-ink) 16%, transparent);
+}
+
+.rc-lines line.cursor {
+  stroke: color-mix(in srgb, var(--st-ink) 22%, transparent);
+  stroke-dasharray: 2 3;
+}
+
+.rc-lines circle.dot {
+  stroke: var(--st-inset);
+  stroke-width: 2;
+}
+
+.rc-lines:focus-visible {
+  outline: 1px solid var(--rc-accent);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+/* The values under the pointer. */
+.rc-chart-tip {
+  position: absolute;
+  z-index: 1;
+  background: var(--st-fill);
+  border: 1px solid color-mix(in srgb, var(--st-ink) 10%, transparent);
+  border-radius: 8px;
+  padding: 6px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+  font: 400 11px var(--font);
+  color: var(--st-ink-muted);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.rc-chart-tip b {
+  color: var(--st-ink);
+  font-weight: 600;
+  font-size: 11.5px;
+}
+
+.rc-chart-tip > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rc-chart-tip em {
+  font-style: normal;
+  color: var(--st-ink);
+  margin-left: auto;
+  padding-left: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Table ────────────────────────────────────────────────────────────────── */
+
+.rc-chart-table {
+  padding: 6px 12px 10px;
+  max-height: 236px;
+  overflow: auto;
+}
+
+.rc-chart-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font: 400 11.5px var(--font);
+}
+
+.rc-chart-table th,
+.rc-chart-table td {
+  padding: 2px 0 2px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--st-ink) 5%, transparent);
+  white-space: nowrap;
+}
+
+.rc-chart-table tr > :first-child {
+  padding-left: 0;
+}
+
+.rc-chart-table tbody tr:last-child > * {
+  border-bottom: 0;
+}
+
+.rc-chart-table th {
+  font: 500 10.5px var(--font);
+  color: var(--mt-ink-faint, var(--st-ink-muted));
+  text-align: start;
+}
+
+.rc-chart-table .k {
+  color: var(--st-ink-muted);
+  text-align: start;
+}
+
+.rc-chart-table .v {
+  text-align: end;
+  color: var(--st-ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.rc-chart-table th.v {
+  color: var(--mt-ink-faint, var(--st-ink-muted));
+}
+
+.rc-chart-table th .rc-chart-th {
+  justify-content: flex-end;
+}
+
+/* Bars read down: the names as wide as the bars', the values at the right
+   edge where the bars have them, the rows as tall as the bars' in all. */
+.rc-chart-table:not(.across) {
+  padding: 7px 12px 11px;
+}
+
+.rc-chart-table:not(.across) td.k {
+  min-width: 74px;
+}
+
+/* ---------------------------------------------------------------- timeline.css */
+/* The ```lumo-timeline card (views/rich/timeline.ts): events as points on a
+   line, their names above and below it in turn, the open one's detail under
+   it; or a plan, a bar per phase under a row of dates, with its deadline and
+   today's line. */
+
+/* Drawn over the card's own border: the chat log clips what goes past it. */
+.rc-tl:focus-visible {
+  outline: 1px solid color-mix(in srgb, var(--rc-accent) 45%, transparent);
+  outline-offset: -1px;
+}
+
+/* ── Events ──────────────────────────────────────────────────────────────── */
+
+.rc-tl-track {
+  position: relative;
+  height: 104px;
+  margin: 4px 0 0;
+}
+
+.rc-tl-line {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  top: 52px;
+  height: 2px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--rc-accent) 5%, transparent), color-mix(in srgb, var(--rc-accent) 35%, transparent) 8%, color-mix(in srgb, var(--rc-accent) 35%, transparent) 92%, color-mix(in srgb, var(--rc-accent) 5%, transparent));
+}
+
+/* A point: as wide as its dot, centred on its date, its stem and name hung around it. */
+.rc-tl-ev {
+  position: absolute;
+  top: 0;
+  height: 104px;
+  width: 10px;
+  padding: 0;
+  margin: 0 0 0 -5px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.rc-tl-ev:focus {
+  outline: none;
+}
+
+.rc-tl-dot {
+  position: absolute;
+  left: 0;
+  top: 48px;
+  width: 10px;
+  height: 10px;
+  border-radius: 5px;
+  background: var(--st-inset);
+  border: 2px solid var(--rc-accent);
+  box-sizing: border-box;
+}
+
+.rc-tl-ev:hover .rc-tl-dot {
+  background: color-mix(in srgb, var(--rc-accent) 35%, transparent);
+}
+
+.rc-tl-ev:focus-visible .rc-tl-dot {
+  outline: 1px solid var(--rc-accent);
+  outline-offset: 2px;
+}
+
+.rc-tl-ev::before {
+  content: "";
+  position: absolute;
+  left: 4.5px;
+  width: 1px;
+  background: color-mix(in srgb, var(--rc-accent) 25%, transparent);
+}
+
+.rc-tl-ev.up::before {
+  top: 32px;
+  height: 16px;
+}
+
+.rc-tl-ev.down::before {
+  top: 58px;
+  height: 16px;
+}
+
+.rc-tl-lab {
+  position: absolute;
+  left: 5px;
+  transform: translateX(calc(-50% + var(--dx, 0px)));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  white-space: nowrap;
+  font: 400 11px var(--font);
+  line-height: normal;
+  color: var(--st-ink-muted);
+}
+
+/* A name too long for the card ends in an ellipsis; the point's title has it whole. */
+.rc-tl-lab span {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc-tl-lab b {
+  font: 600 12px var(--font);
+  color: var(--rc-accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.rc-tl-ev.up .rc-tl-lab {
+  top: 2px;
+}
+
+.rc-tl-ev.down .rc-tl-lab {
+  top: 74px;
+  flex-direction: column-reverse;
+}
+
+.rc-tl-ev.sel .rc-tl-dot {
+  background: var(--rc-accent);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--rc-accent) 18%, transparent), 0 0 10px color-mix(in srgb, var(--rc-accent) 80%, transparent);
+}
+
+.rc-tl-ev.sel .rc-tl-lab span {
+  color: var(--st-ink);
+  font-weight: 600;
+}
+
+.rc-tl-ev.dim .rc-tl-lab {
+  opacity: 0.55;
+}
+
+/* Too close to the one before on its side: only the date, or only the dot. */
+.rc-tl-ev.short .rc-tl-lab span,
+.rc-tl-ev.bare .rc-tl-lab {
+  visibility: hidden;
+}
+
+.rc-tl-detail {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 8px 8px;
+  padding: 7px 8px 7px 10px;
+  background: var(--st-card);
+  border: 1px solid color-mix(in srgb, var(--st-ink) 6%, transparent);
+  border-radius: 9px;
+  font: 400 12px/1.45 var(--font);
+  color: var(--st-ink-muted);
+  min-height: 24px;
+}
+
+.rc-tl-detail > [hidden] {
+  display: none;
+}
+
+.rc-tl-detail b,
+.rc-tl-detail strong {
+  color: var(--st-ink);
+  font-weight: 600;
+}
+
+.rc-tl-detail.hint {
+  justify-content: center;
+  text-align: center;
+  color: var(--mt-ink-faint, var(--st-ink-muted));
+  font-size: 11px;
+  background: transparent;
+  border-style: dashed;
+}
+
+.rc-tl-year {
+  flex: none;
+  font: 700 15px var(--font);
+  color: var(--rc-accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.rc-tl-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  user-select: text;
+}
+
+/* ── Plan ────────────────────────────────────────────────────────────────── */
+
+.rc-tl-plan {
+  position: relative;
+  margin: 4px 0 6px;
+}
+
+.rc-tl-tick {
+  position: absolute;
+  top: 2px;
+  bottom: 4px;
+  font: 400 10px var(--font);
+  line-height: normal;
+  color: var(--mt-ink-faint, var(--st-ink-muted));
+  padding-left: 4px;
+  border-left: 1px solid color-mix(in srgb, var(--st-ink) 7%, transparent);
+  box-sizing: border-box;
+  white-space: nowrap;
+}
+
+.rc-tl-bar {
+  position: absolute;
+  height: 18px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  font: 500 11px var(--font);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.rc-tl-bar span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc-tl-bar.done {
+  background: color-mix(in srgb, var(--rc-accent) 13%, transparent);
+  color: var(--rc-accent);
+}
+
+.rc-tl-bar.cur {
+  background: var(--rc-accent);
+  color: var(--st-accent-ink);
+  font-weight: 600;
+  box-shadow: 0 0 10px color-mix(in srgb, var(--rc-accent) 35%, transparent);
+}
+
+.rc-tl-bar.todo {
+  background: color-mix(in srgb, var(--st-ink) 5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--st-ink) 10%, transparent);
+  color: var(--st-ink-muted);
+}
+
+/* A deadline: a diamond, its name on the side away from the card's edge. */
+.rc-tl-mile {
+  position: absolute;
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  gap: 6px;
+  height: 18px;
+  font: 600 11px var(--font);
+  white-space: nowrap;
+  color: var(--st-warn);
+}
+
+.rc-tl-mile.right {
+  flex-direction: row;
+}
+
+.rc-tl-mile span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc-tl-mile i {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  background: var(--st-warn);
+  transform: rotate(45deg);
+  border-radius: 2px;
+  box-shadow: 0 0 8px color-mix(in srgb, var(--st-warn) 60%, transparent);
+}
+
+.rc-tl-today {
+  position: absolute;
+  top: 14px;
+  bottom: 0;
+  width: 0;
+  border-left: 1.5px dashed color-mix(in srgb, var(--st-ink) 50%, transparent);
+  pointer-events: none;
+}
+
+.rc-tl-today span {
+  position: absolute;
+  bottom: -2px;
+  left: 4px;
+  font: 600 9.5px var(--font);
+  line-height: normal;
+  color: var(--st-ink);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}

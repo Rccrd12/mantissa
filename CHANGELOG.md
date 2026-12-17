@@ -16,6 +16,14 @@ Keys, passwords, browser profiles, network paths and Mantissa's own folder are n
 copies only with Settings › Use on your phone › Files on this PC on, and a PIN, a password or the API key set. The folder
 goes with its chat.
 
+**Cards in the answers.** The chat draws Lumo's cards: checklists you tick, quizzes, bar and line charts, steps,
+side-by-side comparisons, a calculator with sliders, plots and timelines, beside the tips and warnings it already drew.
+The model learns them from the chat's own instructions and uses them unasked; a block it gets wrong stays as code.
+
+**VRAM, RAM and SSD under the model's card.** The sidebar's card shows the memory in use under the context:
+Mantissa's VRAM with other programs' hatched, the RAM, and, only while experts are read from the SSD, how many GB of
+experts live there alone.
+
 **A sandbox for the commands models will run (Windows).** `mantissa-sandbox.exe` runs one command in an
 AppContainer, the way Lumo runs its local models' terminal: the chat's folder only, no internet unless allowed, none of
 the server's keys, stopped after its time with everything it started. `serve/sandbox.py` is the server's side. Nothing

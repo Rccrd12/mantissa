@@ -134,15 +134,16 @@ function answerHtml(m, streaming) {
 }
 function answerText(m, streaming) {
   const tools = (m.tools || []).map((t, k) => [t, k]).filter(([t]) => !inTrace(m, t));
-  if (!tools.length) return streaming ? streamingMarkdown(m) : markdown(m.text || "");
+  const scope = `a${m.id || m.time || ""}`;   // (the answer's cards keep their own state: md.js markdown)
+  if (!tools.length) return streaming ? streamingMarkdown(m, scope) : markdown(m.text || "", false, scope);
   let out = "", pos = 0;
   for (const [t, k] of tools) {
     const at = Math.min(Math.max(t.at || 0, pos), m.text.length);
-    if (at > pos) out += markdown(m.text.slice(pos, at));
+    if (at > pos) out += markdown(m.text.slice(pos, at), false, `${scope}.${pos}`);
     pos = at;
     out += `<div class="tool-solo">${toolHtml(t, k)}</div>`;
   }
-  return out + markdown(m.text.slice(pos), streaming);
+  return out + markdown(m.text.slice(pos), streaming, `${scope}.${pos}`);
 }
 // the numbers of the parts of an answer being written, "<b>698</b> tokens · <b>44</b> tok/s": the figures in mono, the
 // units a tone lower

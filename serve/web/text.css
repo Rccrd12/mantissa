@@ -11,9 +11,10 @@
 
 /* ---------------------------------------------------------------- blocks */
 .prose > .md-p, .prose > .md-h, .prose > .md-item, .prose > .md-quote, .prose > .md-math, .prose > .md-table,
-.prose > .md-rows, .prose > .md-rule, .prose > .rc-callout, .prose > .md-tasks, .prose > .md-pre { margin: 0; }
+.prose > .md-rows, .prose > .md-rule, .prose > .rc-callout, .prose > .md-tasks, .prose > .md-pre, .prose > .rc-card { margin: 0; }
 .prose > * + .md-p, .prose > * + .md-quote, .prose > * + .md-math, .prose > * + .md-table, .prose > * + .md-rows,
 .prose > * + .rc-callout, .prose > * + .md-tasks, .prose > * + .md-item, .prose > * + .md-pre { margin-top: 12px; }
+.prose > * + .rc-card, .prose > .rc-card + * { margin-top: 14px; }
 .prose > .md-item + .md-item { margin-top: 6px; }
 .prose > * + .md-h { margin-top: 22px; }
 .prose > .md-h + * { margin-top: 8px; }
@@ -336,3 +337,13 @@ math.mx .mx-cancel.mx-sout {
 [data-theme="light"] math.mx .mx-underbrace {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M1 0.5 Q1 5 5.5 5 H10' fill='none' stroke='%2318181d' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' preserveAspectRatio='none'%3E%3Cpath d='M0 5 H4.5 Q9 5 9 0.5' fill='none' stroke='%2318181d' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 10' preserveAspectRatio='none'%3E%3Cpath d='M0 5 H5 Q9 5 10 9.2 Q11 5 15 5 H20' fill='none' stroke='%2318181d' stroke-width='1.1' stroke-linecap='round'/%3E%3C/svg%3E"), linear-gradient(transparent calc(50% - 0.028em), currentColor calc(50% - 0.028em), currentColor calc(50% + 0.028em), transparent calc(50% + 0.028em)), linear-gradient(transparent calc(50% - 0.028em), currentColor calc(50% - 0.028em), currentColor calc(50% + 0.028em), transparent calc(50% + 0.028em));
 }
+
+/* ---------------------------------------------------------------- the cards (cards.css: Lumo's, built with text.js)
+   Lumo's names for its colours and fonts, as the page's tokens; a card a little larger than in Lumo's small island,
+   for the chat's wider column and larger text */
+.prose { --font: var(--st-font); --mono: var(--st-font-mono); --ink-2: var(--st-ink); --dim: var(--st-ink-muted);
+         --dim-2: var(--st-ink-muted); --dim-3: var(--mt-ink-faint, var(--st-ink-muted)); --dim-4: var(--mt-ink-faint, var(--st-ink-muted));
+         --dim-5: var(--st-line-strong); --card: var(--st-surface); --card-flat: var(--st-card); --green: var(--st-ok);
+         --green-2: var(--st-ok); --red-text: var(--st-danger-text); --amber: var(--st-warn); }
+.prose .rc-card { zoom: 1.2; border-color: var(--mt-edge, var(--st-line)); }
+.prose .rc-slot { min-height: 120px; }   /* (only until its card is drawn, at once) */

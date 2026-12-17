@@ -1,6 +1,7 @@
 // serve/web/chats.js - the chats (kept in this browser), their folders and pins, and the chat itself: sending, an answer
 // streamed (and taken back up from the server after a reload or a dropped connection), stopping, editing, regenerating,
 // attachments, the context meter and the Markdown export.
+import {CARDS_NOTE} from "./cards-note.js";
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
 import {cjkCounts, mcpOn} from "./server.js";
@@ -241,9 +242,10 @@ export function userText(m) {
 // It ends every chat's system message, after the user's own instructions; the API's own clients never get it.
 export const MATH_NOTE = "Write math as $…$ or $$…$$ with standard LaTeX commands only: never macros defined in the " +
   "user's own files, even when quoting them.";
+// (and how to write the cards the page draws: cards-note.js)
 export function systemText(chat) {
-  const own = (chat.system || "").trim();
-  return own ? `${own}\n\n${MATH_NOTE}` : MATH_NOTE;
+  const own = (chat.system || "").trim(), notes = `${MATH_NOTE}\n\n${CARDS_NOTE}`;
+  return own ? `${own}\n\n${notes}` : notes;
 }
 // `light`: pictures as placeholders (the context meter's count needs only where they are)
 export function apiMessages(chat, msgs = chat.messages, light = false) {

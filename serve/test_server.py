@@ -1929,6 +1929,18 @@ class WebApp(unittest.TestCase):
         css = (ROOT / "serve/web/text.css").read_text(encoding="utf-8")
         self.assertIn('math.mx mtd[style*="text-align: right"]', css)
 
+    def test_page_teaches_the_cards_it_draws(self):
+        """The chat page draws Lumo's cards (text.js, cards.css) and tells its model how to write them, one example of
+        each, in its own system message after the math note; the server adds nothing for the API's own clients."""
+        page = (ROOT / "serve/web/chats.js").read_text(encoding="utf-8")
+        self.assertIn("notes = `${MATH_NOTE}\\n\\n${CARDS_NOTE}`", page)
+        note = (ROOT / "serve/web/cards-note.js").read_text(encoding="utf-8")
+        for fence in ("> [!TIP]", "```lumo-checklist", "```lumo-steps", "```lumo-cards", "```lumo-calc", "```lumo-plot",
+                      "```lumo-quiz", "```lumo-chart", "```lumo-timeline"):
+            self.assertIn(fence, note)
+        server = (ROOT / "serve/server.py").read_text(encoding="utf-8")
+        self.assertNotIn("lumo-quiz", server)
+
     def test_text_file_limit_follows_the_context(self):
         """#635: /health tells the chat page how big a text file the context holds (about 4 bytes a token, 512 KB to
         16 MB); the page reads it instead of a fixed 512 KB."""

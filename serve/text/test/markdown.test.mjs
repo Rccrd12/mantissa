@@ -387,8 +387,8 @@ test("a task list is a checklist; a list mixing task and plain items stays a lis
   ]);
   const root = dom.root();
   renderMarkdown(root, "- [ ] a\n- [x] b");
-  assert.ok(root.querySelector(".md-tasks"));
-  assert.equal(root.find(".md-task").length, 2);
+  // (Mantissa: the checklist card's slot, the card itself put in it once the HTML is in the page - hydrateCards)
+  assert.equal(root.find(".rc-slot").length, 1);
 });
 
 test("a rich block's name written as an alert's: alone it is not shown, with quote lines it is the block", async () => {
@@ -405,7 +405,7 @@ test("a rich block's name written as an alert's: alone it is not shown, with quo
   const root = dom.root();
   renderMarkdown(root, answer);
   assert.equal(root.find(".md-quote").length, 0);
-  assert.equal(root.find(".md-tasks").length, 1);
+  assert.equal(root.find(".rc-slot").length, 1);
   assert.doesNotMatch(root.textContent, /lumo-checklist/);
   // Without the >, or in bold, alone on its line: not shown either.
   assert.deepEqual(parseMarkdown("[!lumo-checklist]\n\nText"), [{ kind: "paragraph", text: "Text" }]);

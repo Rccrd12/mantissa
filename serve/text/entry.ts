@@ -7,16 +7,18 @@ export { parseMarkdown, parseInline, renderMarkdown, safeWebUrl, checklistsIn } 
 export { renderMath } from "./lumo/views/math";
 export { MARKS, protect, scan } from "./lumo/views/scan";
 export { setCodeBlock } from "./shims/code";
+export { hydrate as hydrateCards } from "./shims/rich-index";
 
 /**
  * The Markdown as HTML, for md.js's patchHtml: drawn as Lumo draws it (DOM
  * nodes from text only, never markup from the model), then serialized. Its
  * buttons work by delegation (md.js onCodeClick: data-copy), its links are
  * plain <a target="_blank">. `streaming`: the text is still being written, its
- * last line may be cut short.
+ * last line may be cut short. `scope`: the message, so the same card in two
+ * answers keeps its own state (its cards are drawn live by hydrateCards).
  */
-export function markdownHtml(text: string, streaming = false): string {
+export function markdownHtml(text: string, streaming = false, scope = ""): string {
   const box = document.createElement("div");
-  renderMarkdown(box, text, { streaming });
+  renderMarkdown(box, text, { streaming, scope });
   return box.innerHTML;
 }

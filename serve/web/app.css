@@ -116,6 +116,16 @@
 .status-card__fig { display: flex; justify-content: space-between; gap: 8px; font-family: var(--st-font-mono); font-size: 10.5px;
                     color: var(--mt-ink-faint, var(--st-ink-muted)); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .status-card__fig b { font-weight: 600; color: var(--st-ink-soft); }
+/* the memory under the context: a hairline, then VRAM (Mantissa's share, other programs hatched), RAM and, while experts
+   live on the SSD alone, the SSD */
+.status-card__mem { display: flex; flex-direction: column; gap: 9px; padding-top: 10px; border-top: 1px solid var(--mt-edge); }
+.status-card__meter.mem .is-own { background: var(--st-accent); }
+.status-card__meter.mem .is-other { background: repeating-linear-gradient(135deg, var(--st-ink-muted) 0 3px, transparent 3px 6px);
+                                    opacity: .55; }
+.status-card__meter.mem .is-ram { background: var(--st-info); opacity: .7; }
+.status-card__meter.mem.is-warn .is-ram { background: var(--st-warn); opacity: 1; }
+.status-card__meter.mem .is-ssd { background: var(--st-warn); }
+.status-card__meter.mem[data-k="ssd"] .status-card__fig b { color: var(--st-warn-text); }
 
 /* Saved: what the model's own API would have charged (the line above the status card, and its breakdown) */
 .saved__line { display: flex; align-items: center; gap: 10px; width: 100%; height: 36px; padding: 0 10px; border: 0; border-radius: var(--st-r-row);

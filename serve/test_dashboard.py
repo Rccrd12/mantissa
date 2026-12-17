@@ -1106,14 +1106,15 @@ console.log(JSON.stringify(out));""")
         import subprocess
         web = ROOT / "serve" / "web"
         md = (web / "md.js").read_text(encoding="utf-8")
-        self.assertIn('import {markdownHtml, setCodeBlock} from "./text.js";', md)
+        self.assertIn('import {hydrateCards, markdownHtml, setCodeBlock} from "./text.js";', md)
         built = (web / "text.js").read_text(encoding="utf-8")
         self.assertTrue(built.startswith("// Mantissa's text renderer"))
-        for name in ("markdownHtml", "setCodeBlock", "renderMath"):
+        for name in ("markdownHtml", "setCodeBlock", "renderMath", "hydrateCards"):
             self.assertRegex(built, rf"export \{{[^}}]*\b{name}\b")
         page = (web / "index.html").read_text(encoding="utf-8")
         sheets = re.findall(r'<link rel="stylesheet" href="web/([^"]+)">', page)
-        self.assertEqual(sheets[-2:], ["text.css", "mantissa.css"])
+        self.assertEqual(sheets[-3:], ["cards.css", "text.css", "mantissa.css"])   # (Lumo's cards, built with text.js)
+        self.assertTrue((web / "cards.css").read_text(encoding="utf-8").startswith("/* serve/web/cards.css"))
         self.assertTrue((web / "fonts" / "latinmodern-math.woff2").is_file())
         self.assertTrue((web / "fonts" / "GUST-FONT-LICENSE-latinmodern.txt").is_file())
         self.assertTrue((ROOT / "serve" / "text" / "lumo" / "LICENSE").is_file())
