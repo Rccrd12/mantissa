@@ -148,7 +148,7 @@ export async function deleteChat(c) {
   S.chats = S.chats.filter((x) => x !== c);
   try { if (!dbBroken) await db.del(c.id); } catch (e) { /* ignore */ }
   if (dbBroken || hasFallback()) saveFallback();   // (a copy kept there must not bring it back at the next load)
-  if (S.current === c) openChat(S.chats[0] || newChatObj());
+  if (S.current === c) openChat(newChatObj());     // (the home, a new chat: not another chat)
   focusInput();
   emit();
   toast("info", "Chat deleted", chatTitle(c), 6000, {label: "Undo", run: () => {
