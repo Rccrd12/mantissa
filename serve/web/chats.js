@@ -411,6 +411,7 @@ function onTool(m, x) {
   if (!t) { t = {id: x.id, name: x.name, at: m.text.length, rat: m.reasoning.length, state: "writing"}; m.tools.push(t); }
   if (x.event === "call") {
     Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
+    t._s = performance.now();                      // (the tool's time is not the model's: liveSecs leaves it out)
   } else if (x.event === "stuck") {              // the same call, the same result, three times
     t.stuck = true;
   } else if (x.event === "ask") {                // a command or an MCP tool waiting for the user's click (serve/workspace.py)
@@ -418,6 +419,7 @@ function onTool(m, x) {
       : {command: x.command, reason: x.reason, internet: !!x.internet, running: !!x.running};
   } else if (x.event === "result") {
     delete t.ask;
+    if (t._s) t._e = performance.now();
     Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms,
                       state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
     if (x.files) t.files = x.files;                // the copies it touched: [kind, copy, original]
