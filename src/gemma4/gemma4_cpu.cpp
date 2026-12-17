@@ -545,6 +545,95 @@ static float row_mxfp4(const uint8_t* row, const Q8& x) {
     }
     return hsum(acc);
 }
+// MXFP4 four rows at a time, the activation's block loaded once for them: the codes offset by +12 to be unsigned
+// (0 .. 24), their dot an unsigned-by-signed one (AVX-VNNI's dpbusd where the CPU has it, else maddubs + madd), and
+// 12 x the block's sum of q taken off once a row
+static float g_e8m0_half[256];
+static const bool g_e8m0_init = [] {
+    for (int e = 0; e < 256; ++e) g_e8m0_half[e] = mxfp4_half_scale((uint8_t) e);
+    return true;
+}();
+static const int8_t kvalues_mxfp4_u[16] = {12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0};
+#if defined(_MSC_VER) || (defined(__clang__) && __clang_major__ >= 12) || \
+    (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11)
+#define G4_MXFP4_VNNI 1
+#if defined(__GNUC__) || defined(__clang__)
+#define G4_VNNI_ATTR __attribute__((target("avx2,fma,f16c,avxvnni")))
+#else
+#define G4_VNNI_ATTR
+#endif
+#endif
+// (written out twice by the macro: once plain AVX2, once in a function of AVX-VNNI's instruction set - GCC / Clang: a
+// target attribute; MSVC: /arch:AVX2 compiles the intrinsic - run only where the CPU has it)
+#define G4_MXFP4_ROWS(NAME, ATTR, DOT)                                                                                  \
+    template <int NR>                                                                                                  \
+    ATTR static void NAME##_n(const uint8_t* const* w, const Q8& x, float* out) {                                      \
+        const int nb = x.n / 32;                                                                                       \
+        const __m256i tab = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_mxfp4_u));            \
+        const __m256i ones = _mm256_set1_epi16(1);                                                                     \
+        (void) ones;                                                                                                   \
+        __m256 acc[NR];                                                                                                \
+        float off[NR];                                                                                                 \
+        for (int j = 0; j < NR; ++j) { acc[j] = _mm256_setzero_ps(); off[j] = 0.0f; }                                  \
+        for (int b = 0; b < nb; ++b) {                                                                                 \
+            const __m256i q8 = _mm256_loadu_si256((const __m256i*) (x.q.data() + (size_t) b * 32));                    \
+            const float dx = x.d[b], o12 = 12.0f * (float) x.qsum[b];                                                  \
+            for (int j = 0; j < NR; ++j) {                                                                             \
+                const uint8_t* p = w[j] + (size_t) b * 17;                                                             \
+                const __m128i t = _mm_loadu_si128((const __m128i*) (p + 1));                                           \
+                const __m256i nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(t, 4), t), _mm256_set1_epi8(0x0F)); \
+                const __m256i u = _mm256_shuffle_epi8(tab, nib);                                                       \
+                const __m256i dot = DOT;                                                                               \
+                const float d = g_e8m0_half[p[0]] * dx;                                                                \
+                acc[j] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(dot), acc[j]);                          \
+                off[j] += d * o12;                                                                                     \
+            }                                                                                                          \
+        }                                                                                                              \
+        for (int j = 0; j < NR; ++j) {                                                                                 \
+            const __m128 h = _mm_add_ps(_mm256_castps256_ps128(acc[j]), _mm256_extractf128_ps(acc[j], 1));             \
+            const __m128 h2 = _mm_add_ps(h, _mm_movehl_ps(h, h));                                                      \
+            out[j] = _mm_cvtss_f32(_mm_add_ss(h2, _mm_shuffle_ps(h2, h2, 1))) - off[j];                                \
+        }                                                                                                              \
+    }                                                                                                                  \
+    ATTR static void NAME(const uint8_t* W, size_t rb, int r0, int r1, const Q8& x, float* out) {                      \
+        int r = r0;                                                                                                    \
+        for (; r + 4 <= r1; r += 4) {                                                                                  \
+            const uint8_t* w[4] = {W + (size_t) r * rb, W + (size_t) (r + 1) * rb, W + (size_t) (r + 2) * rb,          \
+                                   W + (size_t) (r + 3) * rb};                                                         \
+            NAME##_n<4>(w, x, out + (r - r0));                                                                         \
+        }                                                                                                              \
+        for (; r < r1; ++r) {                                                                                          \
+            const uint8_t* w[1] = {W + (size_t) r * rb};                                                               \
+            NAME##_n<1>(w, x, out + (r - r0));                                                                         \
+        }                                                                                                              \
+    }
+G4_MXFP4_ROWS(mxfp4_rows_avx2, , _mm256_madd_epi16(_mm256_maddubs_epi16(u, q8), ones))
+#if defined(G4_MXFP4_VNNI)
+G4_MXFP4_ROWS(mxfp4_rows_vnni, G4_VNNI_ATTR, _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, q8))
+#endif
+static bool avxvnni_cpu() {
+#if defined(G4_MXFP4_VNNI)
+    if (const char* v = std::getenv("MANTISSA_NO_AVXVNNI_MXFP4"); v && std::atoi(v) != 0) return false;
+#ifdef _MSC_VER
+    int r[4];
+    __cpuidex(r, 7, 1);
+    return (r[0] >> 4) & 1;
+#else
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid_count(7, 1, &a, &b, &c, &d)) return false;
+    return (a >> 4) & 1;
+#endif
+#else
+    return false;
+#endif
+}
+static void mxfp4_rows(const uint8_t* W, size_t rb, int r0, int r1, const Q8& x, float* out) {
+#if defined(G4_MXFP4_VNNI)
+    static const bool vnni = avxvnni_cpu();
+    if (vnni) { mxfp4_rows_vnni(W, rb, r0, r1, x, out); return; }
+#endif
+    mxfp4_rows_avx2(W, rb, r0, r1, x, out);
+}
 static float row_iq4xs(const uint8_t* row, const Q8& x) {
     const int nsb = x.n / 256;
     __m256 acc = _mm256_setzero_ps();
@@ -779,7 +868,7 @@ bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8
     case 14: f = row_q6k; break;
     case 20: f = row_iq4nl; break;
     case 23: f = row_iq4xs; break;
-    case 39: f = row_mxfp4; break;
+    case 39: mxfp4_rows(W, row_bytes, r0, r1, x, out); return true;
     default: break;
     }
     if (f) {
