@@ -69,8 +69,10 @@ function ModelMenu({open, close, anchor}) {
 }
 
 // the incognito switch, left of the ⋯ menu: on, the chat is not saved and goes when it is left
+// (only a new chat can become one: a chat already started stays saved)
 function IncognitoBtn({cls}) {
   const on = !!S.current.incognito;
+  if (!on && S.current.messages.length) return null;
   return html`<button type="button" class=${`${cls} incognito-btn${on ? " is-on" : ""}`} aria-pressed=${String(on)}
     aria-label="Incognito chat" title=${on ? "Incognito. Click to save this chat." : "Incognito: don't save this chat"}
     onClick=${() => setIncognito()}><${Icon} name="incognito"/></button>`;

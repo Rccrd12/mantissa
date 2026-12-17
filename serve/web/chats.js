@@ -162,12 +162,11 @@ export async function deleteChat(c) {
 }
 // Incognito: a chat kept in this page only - out of the list, never saved, its answers not written to the server's
 // disk (strata_private).  Leaving it deletes it: another chat, a new one, a reload.  Turned off, it is saved like any
-// other; turned on for a saved chat, that chat leaves the list (until it is turned off again).
+// other.  Only a new chat can become one: a chat already started stays saved.
 export async function setIncognito(c = S.current, on = !c.incognito) {
   if (on) {
+    if (c.messages.length) return;
     c.incognito = true;
-    emit();
-    await unsave(c);
     toast("info", "Incognito chat", "It's deleted when you leave it.");
   } else {
     delete c.incognito;

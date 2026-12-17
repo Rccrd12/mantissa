@@ -29,7 +29,7 @@ the context and the VRAM free, and what to lower. The failure in the logs came f
 
 **Incognito chats.** The button left of a chat's ⋯ menu keeps the chat out of the list and out of the browser's
 storage: opening another chat, a new one or reloading the page deletes it. Click it again and the chat is saved like
-any other. Its answers are not written to the server's disk either (no answer file for the page to come back to, no
+any other. Only a new chat can be made incognito. Its answers are not written to the server's disk either (no answer file for the page to come back to, no
 line in transcript.log), and one read to its end is dropped from memory at once.
 
 ## 2.0.4 (2026-12-16)

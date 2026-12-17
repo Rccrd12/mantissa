@@ -1040,14 +1040,18 @@ const out = {listed: st.S.chats.includes(c), puts: [...puts], newChatLeaves: nul
 await ch.setIncognito(c, false);
 out.savedOff = st.S.chats.includes(c) && puts.includes(c.id);
 await ch.setIncognito(c, true);
-out.unlisted = !st.S.chats.includes(c);
+out.startedStays = !c.incognito && st.S.chats.includes(c);              // a chat already started can't become one
+const d = ch.newChatObj();
+ch.openChat(d);
+await ch.setIncognito(d, true);
+d.messages.push({id: "u2", role: "user", text: "again"});
 ch.newChat();
-out.newChatLeaves = st.S.current !== c && c.messages.length === 0 && !st.S.current.incognito;
+out.newChatLeaves = st.S.current !== d && d.messages.length === 0 && !st.S.current.incognito && !st.S.chats.includes(d);
 console.log(JSON.stringify(out));""")
         self.assertFalse(got["listed"])
         self.assertEqual(got["puts"], [])
         self.assertTrue(got["savedOff"])
-        self.assertTrue(got["unlisted"])                                     # (a saved chat turned incognito leaves the list)
+        self.assertTrue(got["startedStays"])
         self.assertTrue(got["newChatLeaves"])
 
     def test_experts_on_the_ssd_have_their_bytes_like_the_other_tiers(self):
