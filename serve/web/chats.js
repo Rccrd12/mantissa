@@ -674,6 +674,35 @@ export function regenerate() {
   if (!ms.length) return;
   answer();
 }
+// an answer before the last written again: what came after it goes, once the user says so
+export async function regenerateAt(m) {
+  const c = S.current, ms = c.messages, i = ms.indexOf(m);
+  if (S.busy || S.reload || i < 0) return;
+  if (ms.slice(i + 1).some((x) => x.role === "user")) {
+    const n = ms.slice(i + 1).length;
+    if (!await confirmDialog("Write this answer again?", `<p>The ${n} message${n > 1 ? "s" : ""} after it will be removed. ` +
+                             "Fork the chat first to keep them.</p>", "Write again", true)) return;
+    if (S.current !== c || S.busy) return;
+  }
+  ms.splice(i);
+  regenerate();
+}
+// a new chat with this one up to the answer: its own copy of the messages, the same instructions and thinking
+export function forkChat(m) {
+  const c = S.current, i = c.messages.indexOf(m);
+  if (i < 0) return;
+  const messages = c.messages.slice(0, i + 1).map((x) => {
+    const y = {...x, id: uid()};
+    for (const k of Object.keys(y)) if (k.startsWith("_") || k === "pending" || k === "job" || k === "lost") delete y[k];
+    return y;
+  });
+  const f = {...newChatObj(), title: `${chatTitle(c)} · fork`, messages, system: c.system, thinking: c.thinking,
+             thinkingFor: c.thinkingFor, ...(c.folder ? {folder: c.folder} : {})};
+  S.chats.unshift(f);
+  persist(f);
+  openChat(f);
+  toast("info", "Chat forked", chatTitle(f));
+}
 export function editMessage(i) {
   if (S.busy) { toast("warn", "Still writing", "Stop the answer first."); return; }
   const m = S.current.messages[i];
