@@ -70,7 +70,7 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             unmark_literals, LiteralMemo,
                             INK_CALL, INK_END, INK_EOS, INK_MODEL, INK_OTHER_TEXT, INK_TEXT, INK_THINK, InklingRewriter,
                             G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
-                            Gemma4Rewriter)
+                            Gemma4Rewriter, MS_EOS, MS_THINK_END)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
@@ -2793,14 +2793,17 @@ class Service:
                             _special_ids("<|content_model_end_sampling|>") +
                             # Gemma 4: its turn's end, its end of text, and <|tool_response> - written after its calls,
                             # where the results go in
-                            _special_ids(G4_TURN_END) + _special_ids(G4_EOS) + _special_ids(G4_RESPONSE))
+                            _special_ids(G4_TURN_END) + _special_ids(G4_EOS) + _special_ids(G4_RESPONSE) +
+                            # Mistral 5 Nano: its end of text
+                            _special_ids(MS_EOS))
         # a model that spells a role marker out of ordinary pieces ('<|', 'user', '|>') has ended its turn just the
         # same: the text stops there.  Only markers that are special tokens in this vocabulary count.
         self.stop_texts = [s for s in ("<|user|>", "<|observation|>", "<|endoftext|>") if _special_ids(s)]
         # the thinking budget (run config `thinking_budget`, tokens; 0 = none): a reasoning block that reaches it is
         # closed with the template's </think> and the answer follows
         self.think_budget = 0
-        end = _special_ids("</think>") or _special_ids(G4_CHANNEL_END)   # (Gemma 4's thinking ends at <channel|>)
+        end = _special_ids("</think>") or _special_ids(G4_CHANNEL_END) or _special_ids(MS_THINK_END)
+        # (Gemma 4's thinking ends at <channel|>, Mistral's at [/THINK])
         self.think_end_id = end[0] if end else None
         # the tokens the engine itself ends a request at, whatever the server does (see THINK_RESTARTS): a tokenizer
         # that names its "eos" ends there only; otherwise the engine ends at every turn-end token of its vocabulary,
@@ -5292,6 +5295,7 @@ class Service:
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
                                 stream_tools=True, inkling=getattr(self.template, "inkling", False),
                                 gemma4=getattr(self.template, "gemma4", False),
+                                mistral=getattr(self.template, "mistral", False),
                                 strict_tools=responses, single_tool=single_tool)
         parser = new_parser()
         # calls the loop guard blocks in this answer (prepare, _block_suffixes): {(name, args): (ToolRepeat, ids)}.
