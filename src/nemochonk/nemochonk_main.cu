@@ -537,10 +537,10 @@ struct Engine {
     float *g_t3 = nullptr, *g_t4 = nullptr, *g_w = nullptr, *h_gw = nullptr;
     int *g_tok = nullptr, *h_gtok = nullptr;
     int n_ring = 0, ring_min = 3;
-    // (the ring's copies go through pinned bounce buffers, filled from the mapped file by n_fill threads ahead of
+    // (the ring's copies go through pinned bounce buffers, filled from the mapped file by n_fill threads (4: 72 tok/s against 66 with 2 on a 663-token prompt) ahead of
     // the GPU: a copy straight from the map was synchronous, about 5 GB/s)
     uint8_t* bounce = nullptr;
-    int n_bounce = 0, n_fill = 2;
+    int n_bounce = 0, n_fill = 4;
     std::vector<cudaEvent_t> bounce_ev;
     // a token's GPU experts (moe_batch): their hidden rows, codes and outputs side by side
     float *e_t3 = nullptr, *e_t4 = nullptr;
