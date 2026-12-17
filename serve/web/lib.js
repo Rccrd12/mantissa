@@ -184,9 +184,9 @@ export function relTime(t) {
   return d.toLocaleDateString([], {month: "short", day: "numeric"});
 }
 
-// the model family's logo (web/logo-*.svg: lobe-icons' marks, MIT) and its name as people write it:
-// "qwen4-35b-a3b" -> "Qwen4 35B A3B", "inkling-2" -> "Inkling 2"
-const MODEL_LOGOS = [[/qwen/i, "qwen"]];
+// the model family's logo (web/logo-*.svg: lobe-icons' marks, MIT; Inkling's drawn here, one colour, white on dark) and
+// its name as people write it: "qwen4-35b-a3b" -> "Qwen4 35B A3B", "inkling-2" -> "Inkling 2"
+const MODEL_LOGOS = [[/qwen/i, "qwen"], [/inkling/i, "inkling", true], [/mistral|nemochonk/i, "mistral"], [/gemma/i, "gemma"]];
 export function modelLogo(name) {
   const m = MODEL_LOGOS.find(([re]) => re.test(name || ""));
   return m ? {src: `web/logo-${m[1]}.svg`, mono: !!m[2]} : null;
