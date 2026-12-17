@@ -42,6 +42,7 @@ SKIP_DIRS = (".git", "node_modules", "target", "__pycache__", ".venv", "venv", "
 MAX_READ = 20_000                            # the most a read gives back
 MAX_LIST = 300                               # the most a listing names
 MAX_HITS = 60                                # the most a search finds
+MAX_SHOW = 2 * 1024 * 1024                   # the most of a file the page shows
 MANIFEST_SUFFIX = ".copies.json"
 DIFF_MAX = 3_000                             # the most lines compared line by line
 DIFF_TEXT = 20_000                           # the most characters of each side sent with the differences
@@ -732,6 +733,35 @@ class Workspace:
         return {"original": e["original"], "copy": e["copy"], "lines": lines, "numbers": numbers,
                 "before_lines": len(before.splitlines()), "after_lines": len(after.splitlines()),
                 "changed": _hash_of(full) != e.get("hash")}
+
+    def content(self, path: str) -> dict:
+        """A file of the folder for the page to show: its text (None when it isn't text, or past MAX_SHOW bytes)."""
+        full, _ = self.inside(path)
+        if not full.is_file():
+            raise WorkspaceError(f"{path}: no such file in the chat's folder.")
+        size = full.stat().st_size
+        text = None
+        if size <= MAX_SHOW:
+            try:
+                text = full.read_bytes().decode("utf-8")
+            except UnicodeDecodeError:
+                text = None
+        return {"name": full.name, "path": _rel(full.relative_to(self.dir).parts), "bytes": size, "text": text,
+                "where": str(full)}
+
+    def reveal(self, path: str):
+        """The file selected in File Explorer (the folder only elsewhere): it is shown, never opened or run."""
+        full, _ = self.inside(path)
+        if not full.exists():
+            raise WorkspaceError(f"{path}: no such file in the chat's folder.")
+        import subprocess
+        import sys
+        if os.name == "nt":
+            subprocess.Popen(["explorer", f"/select,{full}"])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", "-R", str(full)])
+        else:
+            subprocess.Popen(["xdg-open", str(full.parent)])
 
     def put_back(self, copy: str) -> dict:
         """The copy over its original, after the user's click."""

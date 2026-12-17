@@ -123,6 +123,13 @@ class WorkspaceTest(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertIn("can't reach", r["text"])
 
+    def test_a_made_file_is_shown_to_the_page(self):
+        self.call(W.WRITE, {"path": "conta.py", "content": "print(1)\n"})
+        f = self.spaces.of("c1").content("conta.py")
+        self.assertEqual((f["name"], f["text"], f["bytes"]), ("conta.py", "print(1)\n", 9))
+        with self.assertRaises(W.WorkspaceError):
+            self.spaces.of("c1").content("../x.py")
+
     def test_chats_have_their_own_folders_and_forget(self):
         self.call(W.COPY, {"path": str(self.doc)}, chat="a")
         self.assertFalse(self.call(W.READ, {"path": "notes.txt"}, chat="b")["ok"])

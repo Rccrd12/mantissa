@@ -7156,6 +7156,16 @@ def make_handler(svc: Service):
                 else:
                     if not isinstance(req.get("path"), str):
                         raise ValueError('send {"chat": ..., "path": ...}')
+                    near = self.who is None or self.who.cls == "loopback"
+                    if path == "/api/files/open":                # a file in the chat's folder, to see (any device)
+                        self._json(200, svc.workspaces.of(chat).content(req["path"]))
+                        return
+                    if path == "/api/files/reveal":              # the file in File Explorer: this PC only
+                        if not near:
+                            raise ValueError("only this PC can open its folders")
+                        svc.workspaces.of(chat).reveal(req["path"])
+                        self._json(200, {"ok": True})
+                        return
                     if not (self.who is None or self.who.cls == "loopback" or svc.files_from_afar()):
                         self._json(403, {"error": {"type": "permission_error",
                                                    "message": "this device can't reach the PC's files"}})
@@ -7548,7 +7558,7 @@ def make_handler(svc: Service):
                             "/api/access/files"):
                     self._access_post(path)
                     return
-                if path in ("/api/files/diff", "/api/files/put_back", "/api/files/forget"):
+                if path in ("/api/files/diff", "/api/files/put_back", "/api/files/forget", "/api/files/open", "/api/files/reveal"):
                     self._files_post(path)
                     return
                 if path in ("/models/load", "/models/unload"):

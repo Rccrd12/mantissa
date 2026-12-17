@@ -438,8 +438,12 @@
 .copy__line--del { background: var(--st-danger-tint); color: var(--st-danger-text); }
 .copy__err { padding: 4px 0 6px; font-size: 12.5px; color: var(--st-danger-text); }
 /* a file the model made in the chat's folder: its icon, its name and its type */
-.made { display: flex; align-items: center; gap: 12px; width: fit-content; max-width: min(100%, 480px); margin: 8px 0 0; padding: 10px 22px 10px 10px;
+.made { font: inherit; text-align: left; border: 0; cursor: pointer; transition: background var(--st-dur);
+        display: flex; align-items: center; gap: 12px; width: fit-content; max-width: min(100%, 480px); margin: 8px 0 0; padding: 10px 22px 10px 10px;
         border-radius: var(--mt-r-card, 12px); background: var(--st-inset); }
+.made:hover { background: color-mix(in srgb, var(--st-fill) 70%, var(--st-inset)); }
+.made:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; }
+.made-view .code { margin: 0; }
 .made__ico { flex: none; display: grid; place-items: center; width: 42px; height: 42px; border-radius: var(--mt-r-ctl, 8px);
              background: var(--st-accent-tint); color: var(--st-accent-text); }
 .made__svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }

@@ -85,8 +85,9 @@ export function madeHtml(m) {
   return [...made.keys()].map((name) => {
     const base = name.split(/[\\/]/).pop(), dot = base.lastIndexOf(".");
     const type = dot > 0 ? base.slice(dot + 1).toUpperCase() : "File";
-    return `<div class="made" title="${esc(name)}"><span class="made__ico">${FILE_ICON}</span>` +
-      `<span class="made__text"><span class="made__name">${esc(base)}</span><span class="made__type">${esc(type)}</span></span></div>`;
+    return `<button type="button" class="made" data-a="made-open" data-made="${esc(name)}" title="Open ${esc(name)}">` +
+      `<span class="made__ico">${FILE_ICON}</span>` +
+      `<span class="made__text"><span class="made__name">${esc(base)}</span><span class="made__type">${esc(type)}</span></span></button>`;
   }).join("");
 }
 // a tool call made while the model thought (before any of the answer's text) sits in the trace; one made once the answer

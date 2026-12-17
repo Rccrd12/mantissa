@@ -3,11 +3,11 @@
 // greeting: the box with the model that answers it on top, and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, api, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
-import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
+import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, copyText, emit, openDialog, presetOf, savePrefs, thinkPill, thinkTitles, toast} from "./state.js";
 import {mcpOn} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
         regenerate, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
-import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
+import {codeBlock, markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {copiesHtml, errorHtml, inTrace, madeHtml, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
 import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
 import {MS, loadModels} from "./models.js";
@@ -152,6 +152,30 @@ const numsHtml = (text) => text.split(" · ").map((p) => {
   return x ? `<span class="nu"><b>${esc(x[1])}</b> ${esc(x[2])}</span>` : `<span class="nu">${esc(p)}</span>`;
 }).join(`<i class="sep" aria-hidden="true"></i>`);
 
+// A file the model made in the chat's folder, opened from its card: its text in a code block, and on this PC a button
+// that shows it in File Explorer (shown, never run)
+const LANG = {py: "python", js: "javascript", mjs: "javascript", ts: "typescript", md: "markdown", sh: "bash", ps1: "powershell",
+              yml: "yaml", htm: "html", rs: "rust", rb: "ruby", kt: "kotlin", cs: "csharp", h: "c", hpp: "cpp", txt: ""};
+async function openMade(m, name) {
+  const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
+  if (!chat) return;
+  let f;
+  try { f = await api("api/files/open", {method: "POST", body: {chat: chat.id, path: name}}); }
+  catch (e) { toast("error", "Can't open the file", e.message); return; }
+  const ext = (f.name.match(/\.([^.]+)$/) || [, ""])[1].toLowerCase();
+  const node = document.createElement("div");
+  node.className = "prose made-view";
+  node.innerHTML = f.text == null ? `<p>${f.bytes > 2 * 1024 * 1024 ? "Too big to show here." : "Not a text file: it can't be shown here."}</p>`
+    : codeBlock(ext in LANG ? LANG[ext] : ext, f.text || "\n");
+  node.addEventListener("click", onCodeClick);
+  const reveal = async () => {
+    try { await api("api/files/reveal", {method: "POST", body: {chat: chat.id, path: name}}); }
+    catch (e) { toast("error", "Can't open the folder", e.message); }
+  };
+  openDialog({title: f.name, node, wide: true, actions: [...(remote ? [] : [{label: "Show in folder", run: reveal}]),
+                                                         {label: "Close", primary: true}]});
+}
+
 // An answer: painted in place (it repaints up to every frame while it streams), not re-rendered by the page
 class Answer extends Component {
   constructor() {
@@ -172,6 +196,7 @@ class Answer extends Component {
       if (!b) return;
       const m = this.props.m;
       if (b.dataset.a === "copy-diff" || b.dataset.a === "copy-put") { this.onCopy(b); return; }
+      if (b.dataset.a === "made-open") { openMade(m, b.dataset.made); return; }
       if (b.dataset.a === "copy-error") copyText(m.error || "", true);
       else if (b.dataset.a === "retry") { if (m.lost && m.pending && m.job) resumePending(true); else regenerate(); }
     };
