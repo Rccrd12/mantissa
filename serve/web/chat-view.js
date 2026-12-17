@@ -381,11 +381,20 @@ function rateText(sp) {
 }
 // the answer being written: its tokens so far (the engine's count when it is the one answer running, else the stream's)
 // and how fast - the engine's live rate, else the tokens over the time since the first; null before the first token
+// the seconds the model has written for since its first token: the tools' own time left out, so a command that runs
+// for a minute doesn't pull the rate down
+function liveSecs(m) {
+  if (!m._t0) return 0;
+  const now = performance.now();
+  let idle = 0;
+  for (const t of m.tools || []) if (t._s && t._s >= m._t0) idle += (t._e || now) - t._s;
+  return Math.max(0, now - m._t0 - idle) / 1000;
+}
 function liveSpeed(m) {
   const live = (S.metrics && S.metrics.live) || {}, one = live.state === "generating" && (live.active || 1) === 1;
   const n = one && live.generated ? Math.max(live.generated, m._n || 0) : m._n;
   if (!n) return null;
-  const secs = m._t0 ? (performance.now() - m._t0) / 1000 : 0;
+  const secs = liveSecs(m);
   const rate = rateText({tokens: n, secs, rate: one ? live.tok_s : null});
   return rate ? `${tokensText(n)} · ${rate}` : tokensText(n);
 }
@@ -395,7 +404,7 @@ function thinkTokens(m) {
   const live = (S.metrics && S.metrics.live) || {}, one = live.state === "generating" && (live.active || 1) === 1;
   const n = one && live.generated && !m.text ? Math.max(live.generated, m._nr || 0) : m._nr;
   if (!n) return null;
-  const secs = m._t0 ? (performance.now() - m._t0) / 1000 : 0;
+  const secs = liveSecs(m);
   return {n, rate: secs >= 0.5 && n >= 2 ? (one && live.tok_s) || n / secs : null};
 }
 // what the bar shows ("698 tokens · 44 tok/sec") and the rows of its details: the reasoning and the answer, the speed;
