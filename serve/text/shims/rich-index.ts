@@ -90,11 +90,11 @@ export function renderRich(given: Block, ctx: RichContext): HTMLElement | null {
   return slot(key, () => draw(block, ctx, key));
 }
 
-/** A card, live: a plot of curves is Mantissa's own (mantissa/plot.ts), one with regions or equal axes Lumo's, as the rest. */
+/** A card, live: a plot is Mantissa's own (mantissa/plot.ts), the rest Lumo's. */
 function draw(block: Block, ctx: RichContext, key: string): HTMLElement | null {
   if (block.type === "plot") {
     const plot = parsePlot(block.title, block.body);
-    if (plot && !plot.regions.length && !plot.equal) return renderMantissaPlot(plot, ctx, key);
+    if (plot) return renderMantissaPlot(plot, ctx, key);
   }
   return rich.renderRich(block, ctx);
 }

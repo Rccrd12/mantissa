@@ -6118,21 +6118,48 @@ function renderMantissaPlot(plot, ctx, key) {
     }
     card.append(rows);
   }
+  const kept = remember(`${key}#view`, () => ({ view: null }));
+  const button = (label, path, on) => {
+    const b = h("button", { type: "button", class: "mt-plot__tool", title: label, "aria-label": label });
+    const icon2 = el("svg", { viewBox: "0 0 24 24", width: 14, height: 14, "aria-hidden": "true" });
+    icon2.append(el("path", { d: path }));
+    b.append(icon2);
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      on();
+    });
+    return b;
+  };
+  const reset = button("Back to the start", "M4 12a8 8 0 1 0 2.4-5.7M4 4v4.5h4.5", () => setView(null));
+  const tools = h(
+    "div",
+    { class: "mt-plot__tools" },
+    reset,
+    button("Zoom in", "M12 5v14M5 12h14", () => zoomAt(1 / 1.5)),
+    button("Zoom out", "M5 12h14", () => zoomAt(1.5))
+  );
+  const hint = h("div", { class: "mt-plot__hint", text: "Ctrl + scroll to zoom \xB7 drag to move" });
+  hint.hidden = true;
+  box.append(tools, hint);
   let width = 0;
   let points = [];
+  let geo = { W: 0, H: 0, pw: 0, ph: 0, xs: 1, ys: 1, view: { x: plot.x, y: plot.y } };
+  const base = (pw, ph) => plot.equal ? equalView({ x: plot.x, y: plot.y }, pw, ph) : { x: plot.x, y: plot.y };
+  const X = (x) => PAD.left + (x - geo.view.x[0]) / (geo.view.x[1] - geo.view.x[0]) * geo.pw;
+  const Y = (y) => PAD.top + geo.ph - (y - geo.view.y[0]) / (geo.view.y[1] - geo.view.y[0]) * geo.ph;
   const draw3 = () => {
     if (width <= 0) return;
-    const H = heightFor(width);
-    const W = width;
+    const W = width, H = heightFor(width);
     const pw = W - PAD.left - PAD.right, ph = H - PAD.top - PAD.bottom;
+    const view = kept.view ?? base(pw, ph);
+    const [x0, x1] = view.x, [y0, y1] = view.y;
+    const xs = roundStep((x1 - x0) / Math.max(1, pw / 72)), ys = roundStep((y1 - y0) / Math.max(1, ph / 56));
+    geo = { W, H, pw, ph, xs, ys, view };
+    reset.hidden = kept.view === null;
     svg2.setAttribute("viewBox", `0 0 ${W} ${H}`);
     svg2.setAttribute("width", String(W));
     svg2.setAttribute("height", String(H));
-    const [x0, x1] = plot.x, [y0, y1] = plot.y;
-    const X = (x) => PAD.left + (x - x0) / (x1 - x0) * pw;
-    const Y = (y) => PAD.top + ph - (y - y0) / (y1 - y0) * ph;
     const parts = [];
-    const xs = roundStep((x1 - x0) / Math.max(1, pw / 72)), ys = roundStep((y1 - y0) / Math.max(1, ph / 56));
     const grid = el("g", { class: "mt-plot__grid" });
     for (const t2 of ticks2(y0, y1, ys)) {
       grid.append(el("line", { x1: PAD.left, x2: W - PAD.right, y1: Y(t2), y2: Y(t2), class: Math.abs(t2) < ys / 2 ? "is-axis" : "" }));
@@ -6153,67 +6180,159 @@ function renderMantissaPlot(plot, ctx, key) {
     cp.append(el("rect", { x: PAD.left, y: PAD.top - 2, width: pw, height: ph + 4 }));
     defs.append(cp);
     parts.push(defs);
-    const traces = tracePlot(plot, values, pw, ph, plot);
-    const curves = el("g", { "clip-path": `url(#${clip})` });
-    traces.forEach((pieces, c) => {
+    const plane = el("g", { "clip-path": `url(#${clip})` });
+    plot.regions.forEach((region, r) => {
+      const shape = regionShape(region, { ...values }, view, pw, ph);
+      const at2 = (x, y) => `${(PAD.left + x).toFixed(1)},${(PAD.top + y).toFixed(1)}`;
+      const fill = shape.fill.map((poly) => {
+        let d = `M${at2(poly[0], poly[1])}`;
+        for (let k = 2; k < poly.length; k += 2) d += `L${at2(poly[k], poly[k + 1])}`;
+        return `${d}Z`;
+      }).join("");
+      const edge = shape.edge.map(([a, b, c, e]) => `M${at2(a, b)}L${at2(c, e)}`).join("");
+      const cls = `mt-plot__c${(plot.curves.length + r) % COLOURS}`;
+      if (fill) plane.append(el("path", { d: fill, class: `mt-plot__region ${cls}` }));
+      if (edge) plane.append(el("path", { d: edge, class: `mt-plot__edge ${cls}` }));
+    });
+    tracePlot(plot, values, pw, ph, view).forEach((pieces, c) => {
       for (const piece of pieces) {
         if (piece.length < 2) continue;
         const d = piece.map(([px, py], i) => `${i ? "L" : "M"}${(PAD.left + px).toFixed(1)},${(PAD.top + py).toFixed(1)}`).join("");
-        curves.append(el("path", { d, class: `mt-plot__line mt-plot__c${c % COLOURS}` }));
+        plane.append(el("path", { d, class: `mt-plot__line mt-plot__c${c % COLOURS}` }));
       }
     });
-    parts.push(curves);
-    points = notablePoints(plot, values, plot);
+    parts.push(plane);
+    points = notablePoints(plot, values, view);
     const dots = el("g", { class: "mt-plot__dots" });
     for (const p of points) {
       if (p.y < y0 || p.y > y1) continue;
       dots.append(el("circle", { cx: X(p.x), cy: Y(p.y), r: 3.5, class: `mt-plot__dot mt-plot__c${p.curve % COLOURS}` }));
     }
     parts.push(dots);
-    const cursor = el("g", { class: "mt-plot__cursor" });
-    cursor.setAttribute("visibility", "hidden");
-    parts.push(cursor);
+    parts.push(el("g", { class: "mt-plot__cursor", visibility: "hidden" }));
     svg2.replaceChildren(...parts);
-    svg2.onpointermove = (e) => {
-      const r = svg2.getBoundingClientRect();
-      const px = (e.clientX - r.left) / r.width * W, py = (e.clientY - r.top) / r.height * H;
-      if (px < PAD.left || px > W - PAD.right) return hide();
-      const x = x0 + (px - PAD.left) / pw * (x1 - x0);
-      const near = points.find((p) => Math.hypot(X(p.x) - px, Y(p.y) - py) < 10);
-      cursor.replaceChildren(el("line", { x1: near ? X(near.x) : px, x2: near ? X(near.x) : px, y1: PAD.top, y2: PAD.top + ph, class: "mt-plot__hair" }));
-      const rows = [];
-      if (near) {
-        cursor.append(el("circle", { cx: X(near.x), cy: Y(near.y), r: 5, class: `mt-plot__on mt-plot__c${near.curve % COLOURS}` }));
-        rows.push(`<b>${KIND[near.kind]}</b> ${num(near.x, xs / 100)}, ${num(near.y, ys / 100)}`);
-      } else {
-        rows.push(`<b>x</b> ${num(x, xs / 100)}`);
-        const scope = { ...values, x };
-        plot.curves.forEach((c, i) => {
-          let y = NaN;
-          try {
-            y = c.expr.evaluate(scope);
-          } catch {
-          }
-          if (!Number.isFinite(y)) return;
-          if (y >= y0 && y <= y1) cursor.append(el("circle", { cx: px, cy: Y(y), r: 4.5, class: `mt-plot__on mt-plot__c${i % COLOURS}` }));
-          rows.push(`<i class="mt-plot__c${i % COLOURS}"></i>${plot.curves.length > 1 ? "" : "<b>y</b> "}${num(y, ys / 100)}`);
-        });
-      }
-      cursor.setAttribute("visibility", "visible");
-      pill.innerHTML = rows.join('<span class="mt-plot__sep"></span>');
-      pill.hidden = false;
-      const at2 = near ? X(near.x) : px;
-      const left = at2 / W * r.width;
-      pill.style.left = `${Math.max(4, Math.min(r.width - pill.offsetWidth - 4, left - pill.offsetWidth / 2))}px`;
-    };
-    svg2.onpointerleave = hide;
+  };
+  let queued = 0;
+  const redraw = () => {
+    if (queued) return;
+    queued = requestAnimationFrame(() => {
+      queued = 0;
+      draw3();
+    });
+  };
+  draws.push(redraw);
+  const setView = (v) => {
+    kept.view = v;
+    hide();
+    redraw();
+  };
+  const local = (e) => {
+    const r = svg2.getBoundingClientRect();
+    return { r, px: (e.clientX - r.left) / r.width * geo.W, py: (e.clientY - r.top) / r.height * geo.H };
+  };
+  const zoomAt = (f, fx = 0.5, fy = 0.5) => {
+    const v = geo.view;
+    const ax = v.x[0] + fx * (v.x[1] - v.x[0]), ay = v.y[1] - fy * (v.y[1] - v.y[0]);
+    const span = Math.max(1e-9, (v.x[1] - v.x[0]) * f), spanY = Math.max(1e-9, (v.y[1] - v.y[0]) * f);
+    if (span > 1e7 || spanY > 1e7) return;
+    setView({ x: [ax - fx * span, ax + (1 - fx) * span], y: [ay - (1 - fy) * spanY, ay + fy * spanY] });
+  };
+  const inPlane = (px, py) => px >= PAD.left && px <= geo.W - PAD.right && py >= PAD.top && py <= PAD.top + geo.ph;
+  let drag = null;
+  svg2.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    const { px, py } = local(e);
+    if (!inPlane(px, py)) return;
+    drag = { x: px, y: py, view: geo.view, id: e.pointerId };
+    svg2.setPointerCapture?.(e.pointerId);
+    box.classList.add("is-dragging");
+    hide();
+  });
+  const end = () => {
+    drag = null;
+    box.classList.remove("is-dragging");
+  };
+  svg2.addEventListener("pointerup", end);
+  svg2.addEventListener("pointercancel", end);
+  svg2.addEventListener("pointermove", (e) => {
+    const { r, px, py } = local(e);
+    if (drag) {
+      const v = drag.view;
+      const dx = (px - drag.x) / geo.pw * (v.x[1] - v.x[0]), dy = (py - drag.y) / geo.ph * (v.y[1] - v.y[0]);
+      setView({ x: [v.x[0] - dx, v.x[1] - dx], y: [v.y[0] + dy, v.y[1] + dy] });
+      return;
+    }
+    if (!inPlane(px, py)) return hide();
+    reading(r, px, py);
+  });
+  svg2.addEventListener("pointerleave", () => {
+    if (!drag) hide();
+  });
+  svg2.addEventListener("dblclick", (e) => {
+    const { px, py } = local(e);
+    if (inPlane(px, py)) zoomAt(1 / 2, (px - PAD.left) / geo.pw, (py - PAD.top) / geo.ph);
+  });
+  let hintTimer;
+  svg2.addEventListener("wheel", (e) => {
+    const { px, py } = local(e);
+    if (!inPlane(px, py)) return;
+    if (!(e.ctrlKey || e.metaKey)) {
+      hint.hidden = false;
+      clearTimeout(hintTimer);
+      hintTimer = setTimeout(() => hint.hidden = true, 1400);
+      return;
+    }
+    e.preventDefault();
+    hint.hidden = true;
+    zoomAt(Math.exp(Math.max(-1, Math.min(1, e.deltaY * (e.deltaMode ? 0.05 : 2e-3)))), (px - PAD.left) / geo.pw, (py - PAD.top) / geo.ph);
+  }, { passive: false });
+  svg2.setAttribute("tabindex", "0");
+  svg2.addEventListener("keydown", (e) => {
+    const v = geo.view, sx = (v.x[1] - v.x[0]) / 10, sy = (v.y[1] - v.y[0]) / 10;
+    const move = { ArrowLeft: [-sx, 0], ArrowRight: [sx, 0], ArrowUp: [0, sy], ArrowDown: [0, -sy] };
+    if (move[e.key]) setView({ x: [v.x[0] + move[e.key][0], v.x[1] + move[e.key][0]], y: [v.y[0] + move[e.key][1], v.y[1] + move[e.key][1]] });
+    else if (e.key === "+" || e.key === "=") zoomAt(1 / 1.5);
+    else if (e.key === "-") zoomAt(1.5);
+    else if (e.key === "0") setView(null);
+    else return;
+    e.preventDefault();
+  });
+  const reading = (r, px, py) => {
+    const cursor = svg2.querySelector(".mt-plot__cursor");
+    if (!cursor) return;
+    const { view, ph, xs, ys } = geo;
+    const x = view.x[0] + (px - PAD.left) / geo.pw * (view.x[1] - view.x[0]);
+    const near = points.find((p) => Math.hypot(X(p.x) - px, Y(p.y) - py) < 10);
+    cursor.replaceChildren(el("line", { x1: near ? X(near.x) : px, x2: near ? X(near.x) : px, y1: PAD.top, y2: PAD.top + ph, class: "mt-plot__hair" }));
+    const rows = [];
+    if (near) {
+      cursor.append(el("circle", { cx: X(near.x), cy: Y(near.y), r: 5, class: `mt-plot__on mt-plot__c${near.curve % COLOURS}` }));
+      rows.push(`<b>${KIND[near.kind]}</b> ${num(near.x, xs / 100)}, ${num(near.y, ys / 100)}`);
+    } else {
+      rows.push(`<b>x</b> ${num(x, xs / 100)}`);
+      const scope = { ...values, x };
+      plot.curves.forEach((c, i) => {
+        let y = NaN;
+        try {
+          y = c.expr.evaluate(scope);
+        } catch {
+        }
+        if (!Number.isFinite(y)) return;
+        if (y >= view.y[0] && y <= view.y[1]) cursor.append(el("circle", { cx: px, cy: Y(y), r: 4.5, class: `mt-plot__on mt-plot__c${i % COLOURS}` }));
+        rows.push(`<i class="mt-plot__c${i % COLOURS}"></i>${plot.curves.length > 1 ? "" : "<b>y</b> "}${num(y, ys / 100)}`);
+      });
+    }
+    cursor.setAttribute("visibility", "visible");
+    pill.innerHTML = rows.join('<span class="mt-plot__sep"></span>');
+    pill.hidden = false;
+    const left = (near ? X(near.x) : px) / geo.W * r.width;
+    pill.style.left = `${Math.max(4, Math.min(r.width - pill.offsetWidth - 4, left - pill.offsetWidth / 2))}px`;
   };
   const hide = () => {
     pill.hidden = true;
     const c = svg2.querySelector(".mt-plot__cursor");
     if (c) c.setAttribute("visibility", "hidden");
   };
-  draws.push(draw3);
   if (typeof ResizeObserver !== "undefined") {
     new ResizeObserver((entries) => {
       const w = Math.floor(entries[0].contentRect.width);
@@ -6284,7 +6403,7 @@ function renderRich2(given, ctx) {
 function draw2(block, ctx, key) {
   if (block.type === "plot") {
     const plot = parsePlot(block.title, block.body);
-    if (plot && !plot.regions.length && !plot.equal) return renderMantissaPlot(plot, ctx, key);
+    if (plot) return renderMantissaPlot(plot, ctx, key);
   }
   return renderRich(block, ctx);
 }

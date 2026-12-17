@@ -357,7 +357,7 @@ math.mx .mx-cancel.mx-sout {
 .mt-plot__title { flex: 1; min-width: 0; font-size: var(--st-fs-md); font-weight: 650; color: var(--st-ink); line-height: 1.35; }
 .mt-plot__tex { flex: none; color: var(--st-ink-muted); font-size: 15px; }
 .mt-plot__box { position: relative; margin: 0 -4px; }
-.mt-plot__svg { display: block; width: 100%; height: auto; overflow: visible; touch-action: pan-y; cursor: crosshair; }
+.mt-plot__svg { display: block; width: 100%; height: auto; overflow: visible; touch-action: pan-y; cursor: grab; }
 .mt-plot__grid line { stroke: var(--st-hair); stroke-width: 1; shape-rendering: crispEdges; }
 .mt-plot__grid line.is-axis { stroke: var(--st-line-strong); }
 .mt-plot__grid text { font-family: var(--st-font-mono); font-size: 11px; fill: var(--mt-ink-faint, var(--st-ink-muted));
@@ -365,6 +365,8 @@ math.mx .mx-cancel.mx-sout {
 .mt-plot__ny { text-anchor: end; dominant-baseline: middle; }
 .mt-plot__nx { text-anchor: middle; }
 .mt-plot__line { fill: none; stroke: var(--c); stroke-width: 2.25; stroke-linejoin: round; stroke-linecap: round; }
+.mt-plot__region { fill: var(--c); fill-opacity: .2; stroke: none; }
+.mt-plot__edge { fill: none; stroke: var(--c); stroke-width: 1.5; stroke-opacity: .85; stroke-linecap: round; }
 .mt-plot__dot { fill: var(--st-card); stroke: var(--c); stroke-width: 2; }
 .mt-plot__hair { stroke: var(--st-ink-muted); stroke-width: 1; stroke-dasharray: 3 3; opacity: .7; }
 .mt-plot__on { fill: var(--c); stroke: var(--st-card); stroke-width: 2.5; }
@@ -397,3 +399,16 @@ math.mx .mx-cancel.mx-sout {
   box-shadow: 0 0 0 4px color-mix(in srgb, var(--st-accent) 22%, transparent); }
 .mt-plot__range:focus-visible { outline: none; }
 .mt-plot__range:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px color-mix(in srgb, var(--st-accent) 45%, transparent); }
+.mt-plot__box.is-dragging .mt-plot__svg { cursor: grabbing; }
+.mt-plot__svg:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; border-radius: 6px; }
+.mt-plot__tools { position: absolute; top: 8px; right: 14px; display: flex; gap: 4px; opacity: 0; transition: opacity var(--st-dur); }
+.mt-plot__box:hover .mt-plot__tools, .mt-plot__tools:focus-within { opacity: 1; }
+.mt-plot__tool { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 1px solid var(--mt-edge, var(--st-line));
+                 border-radius: var(--st-r-sm); background: var(--st-surface); color: var(--st-ink-soft); cursor: pointer; }
+.mt-plot__tool:hover { color: var(--st-ink); background: var(--st-fill); }
+.mt-plot__tool svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.mt-plot__tool[hidden] { display: none; }
+.mt-plot__hint { position: absolute; left: 50%; bottom: 40px; transform: translateX(-50%); padding: 6px 12px; border-radius: var(--st-r-pill);
+                 background: var(--st-surface); box-shadow: var(--st-shadow-soft); color: var(--st-ink-soft); font-size: var(--st-fs-xs);
+                 white-space: nowrap; pointer-events: none; }
+.mt-plot__hint[hidden] { display: none; }
