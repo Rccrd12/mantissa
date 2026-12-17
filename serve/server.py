@@ -7476,6 +7476,10 @@ def make_handler(svc: Service):
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
+                                 # ... and the chats' "Keep past thinking": a template that renders past turns'
+                                 # reasoning when it is sent back (Qwen3.x, Qwen4, Inkling 2; Gemma 4's drops it)
+                                 "past_thinking": bool(getattr(svc.template, "keeps_thinking", False)
+                                                       or getattr(svc.template, "inkling", False)),
                                  # the Chat settings' "Block CJK characters": an engine that applies a logit bias
                                  "block_cjk": svc.cjk_supported(),
                                  })

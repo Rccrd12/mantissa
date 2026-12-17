@@ -88,6 +88,32 @@ class Family(unittest.TestCase):
         self.assertIn("<think>\n\n</think>\n\n391<|im_end|>", tpl.render(m, t, **kw))
 
 
+class KeepPastThinking(unittest.TestCase):
+    """The web chat's "Keep past thinking": chat_template_kwargs.preserve_thinking reaches the template - false drops a
+    turn's reasoning before the last question (the answer being written keeps its tool rounds'), true keeps it."""
+
+    def test_preserve_thinking(self):
+        u1, u2 = {"role": "user", "content": "What is 17*23?"}, {"role": "user", "content": "Thanks"}
+        a1 = {"role": "assistant", "content": "391", "reasoning_content": "17*20 + 17*3 = 391"}
+        for path in (QWEN, QWEN4):
+            tpl = ChatTemplate(path)
+            for keep in (True, False):
+                with self.subTest(path=path.name, keep=keep):
+                    req = {"messages": [u1, a1, u2], "chat_template_kwargs": {"preserve_thinking": keep}}
+                    m, t, kw = openai_to_messages(req)
+                    self.assertEqual(kw.get("preserve_thinking"), keep)
+                    self.assertEqual("17*20 + 17*3" in tpl.render(m, t, **kw), keep)
+            # thinking off at the same time: both reach the template
+            m, t, kw = openai_to_messages({"messages": [u1, a1, u2], "chat_template_kwargs": {
+                "enable_thinking": False, "preserve_thinking": True}})
+            self.assertEqual((kw.get("enable_thinking"), kw.get("preserve_thinking")), (False, True))
+            # the answer after the last question keeps its reasoning either way (a tool round being written)
+            tool_turn = [u1, {**a1, "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {
+                "name": "calc", "arguments": "{}"}}]}, {"role": "tool", "tool_call_id": "c1", "content": "391"}]
+            m, t, kw = openai_to_messages({"messages": tool_turn, "chat_template_kwargs": {"preserve_thinking": False}})
+            self.assertIn("17*20 + 17*3", tpl.render(m, t, **kw))
+
+
 class ServerClose(unittest.TestCase):
     """The thinking closed by the server (its budget at a sentence's or line's end): the tokens the engine goes on from
     are the ones the next request's history renders for that turn, so the next message continues the session."""

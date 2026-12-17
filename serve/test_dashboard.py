@@ -76,6 +76,12 @@ class Dashboard(unittest.TestCase):
         self.svc.template = ChatTemplate(ROOT / "tools/ik2/chat_template.jinja")
         s, _, b = self.req("GET", "/health")
         self.assertIs(json.loads(b)["history_thinking"], False)
+        # ... and "Keep past thinking" is offered where the template renders past reasoning: Qwen's and Inkling's,
+        # not Gemma 4's (it drops it)
+        self.assertIs(json.loads(b)["past_thinking"], True)
+        self.svc.template = ChatTemplate(ROOT / "tools/gemma4/chat_template.jinja")
+        s, _, b = self.req("GET", "/health")
+        self.assertIs(json.loads(b)["past_thinking"], False)
 
     def test_context_range(self):
         s, _, b = self.req("GET", "/api/context")

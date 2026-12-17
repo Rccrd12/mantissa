@@ -37,6 +37,23 @@ export function setThinking(level) {
   emit();
   updateCtxMeter();
 }
+// "Keep past thinking" (the Thinking panel's switch, per chat; a chat that never set it: KEEP_THINKING, on - the
+// template's own default, Qwen4's preserve_thinking): on, every earlier answer goes back with
+// its reasoning - the model sees why it chose what it did, and the history reads as it was written, so the engine goes
+// on from where it is; off, only the answer being written keeps it (its tool rounds), as the model was trained, and
+// the context fills more slowly.  Only where the template renders it (the server's `past_thinking`)
+export const pastThinkingSupported = () => !!(S.health && (S.health.past_thinking ?? S.health.history_thinking));
+export const KEEP_THINKING = true;
+export const keepsThinking = (c = S.current) => !!(c && (c.keepThinking ?? KEEP_THINKING)) && pastThinkingSupported();
+export function setKeepThinking(on) {
+  const c = S.current;
+  c.keepThinking = !!on;
+  if (c.messages.length) persist(c);
+  emit();
+  updateCtxMeter();
+}
+// what a request tells the template: Qwen's preserve_thinking, so the turns before the question drop or keep theirs
+const thinkKwargs = (c) => (pastThinkingSupported() ? {chat_template_kwargs: {preserve_thinking: keepsThinking(c)}} : {});
 // the chat's permissions (the box's word left of Thinking): chat reads and plans, ask asks before anything leaves the
 // copies (the internet, an MCP tool that acts), run never asks - putting a copy back is always the user's click
 export const MODES = ["chat", "ask", "run"];
@@ -276,7 +293,8 @@ export function systemText(chat) {
 // `light`: pictures as placeholders (the context meter's count needs only where they are)
 export function apiMessages(chat, msgs = chat.messages, light = false) {
   const out = [{role: "system", content: systemText(chat)}];
-  for (const m of msgs) {
+  const keep = keepsThinking(chat), last = msgs.map((m) => m.role).lastIndexOf("user");
+  for (const [i, m] of msgs.entries()) {
     if (m.role === "user") {
       const imgs = (m.images || []).filter((i) => i.url);
       const text = userText(m);
@@ -284,18 +302,18 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
         ...imgs.map((i) => i.kind === "video" ? {type: "video_url", video_url: {url: light ? "data:," : i.url}}
                                               : {type: "image_url", image_url: {url: light ? "data:," : i.url}})] : text});
     } else if (!m.error) {
-      out.push(...assistantMessages(m));
+      out.push(...assistantMessages(m, i > last ? !!(S.health && S.health.history_thinking) : keep));
     }
   }
   return out;
 }
 // An answer that used MCP tools goes back as the model wrote it: per round the text before the calls, the calls and their
 // results (as the model read them), then the rest - so the next question can build on what the tools found.
-// A model whose template keeps past thinking (the server's `history_thinking`: Qwen3.x) gets each answer's reasoning back
-// too, as `reasoning_content` - the conversation then reads exactly as the model wrote it, so the next message goes on
-// from where the engine is instead of reading the whole answer again (and it is the template's own default rendering).
-function assistantMessages(m) {
-  const reasoning = S.health && S.health.history_thinking && m.reasoning ? m.reasoning : "";
+// `thinking`: the answer's reasoning goes back too, as `reasoning_content` - the answer being written where the template
+// keeps it (the server's `history_thinking`: Qwen3.x, Qwen4), every earlier one with "Keep past thinking" on: the
+// conversation then reads exactly as the model wrote it, so the next message goes on from where the engine is.
+function assistantMessages(m, thinking) {
+  const reasoning = thinking && m.reasoning ? m.reasoning : "";
   const think = (s) => s.trim() ? {reasoning_content: s} : {};
   const ran = (m.tools || []).filter((t) => t.round != null && t.result != null && t.state !== "skipped");
   // (an answer stopped before its text - while the model thought - goes back empty: without it the model reads two
@@ -348,7 +366,7 @@ export function updateCtxMeter() {
   if (!msgs.length) { ctxKey = null; S.ctx = {tokens: null, approx: false, why: ""}; emit(); return; }
   ctxTimer = setTimeout(async () => {
     const c = S.current;
-    const body = {messages: apiMessages(c, msgs, true), reasoning_effort: thinkingOf(c)};
+    const body = {messages: apiMessages(c, msgs, true), reasoning_effort: thinkingOf(c), ...thinkKwargs(c)};
     if (mcpOn()) body.strata_mcp = true;
     if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: c.id});   // the chat's folder of copies counts too
     body.strata_permissions = modeOf(c);
@@ -488,7 +506,7 @@ export async function answer(resumeJob = null) {
 
   let body = null;
   if (!resumeJob) {
-    body = {model: S.health.model, messages: apiMessages(chat, messages.slice(0, -1)), stream: true, reasoning_effort: thinkingOf(chat)};
+    body = {model: S.health.model, messages: apiMessages(chat, messages.slice(0, -1)), stream: true, reasoning_effort: thinkingOf(chat), ...thinkKwargs(chat)};
     if (P.temperature > 0) {
       // (top-k and min-p go even when off - 0: no top-k cut, no min-p - else the run config's or the shared ones applied
       //  while the page said "off")

@@ -7,7 +7,7 @@ import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, confirmDialog, copyText, emit, ope
 import {mcpOn} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newChat, painters,
         regenerate, removeAttachment, resumePending, saveChat, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter,
-        MODES, modeOf, openPlan, sendNow, setMode} from "./chats.js";
+        MODES, keepsThinking, modeOf, openPlan, pastThinkingSupported, sendNow, setKeepThinking, setMode} from "./chats.js";
 import {codeBlock, markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {askHtml, copiesHtml, errorHtml, inTrace, madeHtml, noteHtml, paintTrace, planHtml, secondsText, stuckHtml, toolHtml,
         traceClick} from "./trace.js";
@@ -612,6 +612,11 @@ function ThinkPanel({open, close, anchor, box}) {
     </div>
     <p class="think-pop__line"><${Gauge} level=${level}/><span><b>${lv.desc}.</b> ${LEVEL_LINE[lv.id] || ""}${
       lv.id === DEFAULTS.thinking ? " This model's default." : ""}</span></p>
+    ${pastThinkingSupported() ? html`<label class="think-pop__keep" title="Each earlier answer goes back with its reasoning, so the next one goes on from where the model is. Off, the context fills more slowly.">
+      <span><b>Keep past thinking</b><span>Later answers see how earlier ones were reasoned.</span></span>
+      <button type="button" role="switch" class="switch switch--sm" aria-checked=${String(keepsThinking())}
+        onClick=${() => setKeepThinking(!keepsThinking())}><span class="switch__knob"></span></button>
+    </label>` : null}
   </div>`;
 }
 

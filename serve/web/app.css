@@ -708,6 +708,11 @@
                    color: var(--st-ink-soft); text-wrap: pretty; }
 .think-pop__line .gauge { flex: none; width: 22px; height: 22px; }
 .think-pop__line b { font-weight: 600; color: var(--st-ink); }
+.think-pop__keep { display: flex; align-items: center; gap: 12px; margin: 12px 4px 0; padding-top: 12px; border-top: 1px solid var(--st-hair); cursor: pointer;
+  font-size: var(--st-fs-sm); line-height: 1.4; }
+.think-pop__keep > span { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.think-pop__keep b { font-weight: 600; color: var(--st-ink); }
+.think-pop__keep > span > span { font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
 
 
 /* ---------------------------------------------------------------- a new chat: the greeting, the box with the model, ideas */

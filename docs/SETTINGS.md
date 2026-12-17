@@ -151,6 +151,13 @@ Two config settings shape the thinking, and only one of them counts tokens:
 A `reasoning_effort` the model does not take stops the start before the model loads, with a message that points to
 `thinking_budget`.
 
+**Keep past thinking**, in the chat's Thinking panel, decides whether earlier answers go back to the model with their
+reasoning. On, the model sees why it chose what it did and the engine reuses the whole prefix, but the context fills
+sooner. Off, only the answer being written keeps its reasoning, and the previous answer is read again at the next
+question. It is per chat, on by default, and shown only for models whose template renders past reasoning (Qwen3.x,
+Qwen4, Inkling 2; not Gemma 4). An app asks for the same with `"chat_template_kwargs": {"preserve_thinking": false}`
+and sends the reasoning back as each answer's `reasoning_content`.
+
 ## The loop guard
 
 A quantized model, greedy above all, can fall into a loop: the same sentence, number sequence or block of code again

@@ -595,6 +595,11 @@ def openai_to_messages(req: dict, inkling: bool = False) -> tuple[list[dict], li
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
+    # ... and "preserve_thinking" (Qwen's own word): false drops the reasoning of the turns before the last question,
+    # true keeps it - the web chat's "Keep past thinking"; a template that does not read it ignores it
+    keep = (req.get("chat_template_kwargs") or {}).get("preserve_thinking")
+    if isinstance(keep, bool):
+        kwargs["preserve_thinking"] = keep
     # "required" / a named function: the answer starts with the call (Service.prepare; from Strata #790)
     if tools and tc == "required":
         kwargs["_force_tool"] = ""
