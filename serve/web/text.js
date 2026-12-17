@@ -80,44 +80,44 @@ function relabel() {
 }
 onLanguageChange(() => relabel());
 function h(tag, attrs = {}, ...children) {
-  const el = document.createElement(tag);
+  const el2 = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (v == null || v === false) continue;
     if (v instanceof Msg) {
       const text = String(v);
-      write(el, k, text);
-      bind(el, k, v, text);
+      write(el2, k, text);
+      bind(el2, k, v, text);
       continue;
     }
-    if (k === "class") el.className = String(v);
-    else if (k === "text") el.textContent = String(v);
+    if (k === "class") el2.className = String(v);
+    else if (k === "text") el2.textContent = String(v);
     else if (k.startsWith("on") && typeof v === "function") {
-      el.addEventListener(k.slice(2).toLowerCase(), v);
-    } else if (k === "style") el.setAttribute("style", String(v));
-    else el.setAttribute(k, v === true ? "" : String(v));
+      el2.addEventListener(k.slice(2).toLowerCase(), v);
+    } else if (k === "style") el2.setAttribute("style", String(v));
+    else el2.setAttribute(k, v === true ? "" : String(v));
   }
   for (const c of children) {
     if (c == null || c === false) continue;
     if (c instanceof Msg) {
       const node2 = document.createTextNode(String(c));
       bind(node2, "text", c, String(c));
-      el.append(node2);
+      el2.append(node2);
       continue;
     }
-    el.append(typeof c === "string" ? document.createTextNode(c) : c);
+    el2.append(typeof c === "string" ? document.createTextNode(c) : c);
   }
-  return el;
+  return el2;
 }
 function svg(path, size = 14, opts = {}) {
-  const el = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  el.setAttribute("viewBox", "0 0 24 24");
-  el.setAttribute("width", String(size));
-  el.setAttribute("height", String(size));
+  const el2 = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  el2.setAttribute("viewBox", "0 0 24 24");
+  el2.setAttribute("width", String(size));
+  el2.setAttribute("height", String(size));
   if (size >= 10) {
-    el.style.width = el.style.height = `calc(${size}px * var(--icon-scale, 1))`;
-    el.style.flex = "none";
+    el2.style.width = el2.style.height = `calc(${size}px * var(--icon-scale, 1))`;
+    el2.style.flex = "none";
   }
-  el.setAttribute("aria-hidden", "true");
+  el2.setAttribute("aria-hidden", "true");
   const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
   p.setAttribute("d", path);
   if (opts.stroke) {
@@ -130,8 +130,8 @@ function svg(path, size = 14, opts = {}) {
     p.setAttribute("fill", opts.fill ?? "currentColor");
     if (opts.evenOdd) p.setAttribute("fill-rule", "evenodd");
   }
-  el.append(p);
-  return el;
+  el2.append(p);
+  return el2;
 }
 
 // lumo/views/icons.ts
@@ -1571,13 +1571,13 @@ function flatten(node2) {
 }
 var MATHML = "http://www.w3.org/1998/Math/MathML";
 function m(tag, attrs = {}, ...children) {
-  const el = document.createElementNS(MATHML, tag);
+  const el2 = document.createElementNS(MATHML, tag);
   for (const [k, v] of Object.entries(attrs)) {
-    if (k === "class") el.className = v;
-    else el.setAttribute(k, v);
+    if (k === "class") el2.className = v;
+    else el2.setAttribute(k, v);
   }
-  for (const c of children) if (c != null) el.append(c);
-  return el;
+  for (const c of children) if (c != null) el2.append(c);
+  return el2;
 }
 var RELATIONS = /* @__PURE__ */ new Set([..."=<>\u2264\u2265\u2260\u2248\u223C\u2243\u2245\u2261\u221D\u226A\u226B\u227A\u227B\u2208\u2209\u220B\u2282\u2283\u2286\u2287\u228A\u228B\u2288\u2291\u2192\u2190\u2194\u21D2\u21D0\u21D4\u27F9\u27F8\u27FA\u21A6\u27F6\u27F5\u27F7\u27FC\u21DD\u21CC\u2225\u22A5\u225C\u2250\u2254\u224D\u22A8\u22A2\u22A3\u2272\u2273\u2A7D\u2A7E\u2270\u2271"]);
 var BINARY = /* @__PURE__ */ new Set([..."+\u2212\xD7\xF7\xB1\u2213\xB7\u22C5\u2217\u22C6\u2218\u222A\u2229\u2216\u2227\u2228\u2295\u2296\u2297\u2299\u2298\u228E\u2294\u2293"]);
@@ -1970,9 +1970,9 @@ function drawAll(input, withFrac = input.some((x) => x.t === "frac")) {
     if (!inText && n.t === "sym" && n.upright && BINARY.has(n.v)) {
       const binary = isOperand(prev);
       const beforeFrac = nodes[i + 1]?.t === "frac";
-      const el = n.v === "\u2212" && withFrac ? fractionMinus(binary ? 0.2222 : 0, binary ? 0.2222 : beforeFrac ? 0.1111 : 0) : m("mo", binary ? { class: "mx-bin", lspace: "0.2222em", rspace: "0.2222em" } : { form: "prefix", lspace: "0", rspace: beforeFrac ? "0.1111em" : "0" }, n.v);
-      if (binary) el.classList.add("mx-bin");
-      row.append(el);
+      const el2 = n.v === "\u2212" && withFrac ? fractionMinus(binary ? 0.2222 : 0, binary ? 0.2222 : beforeFrac ? 0.1111 : 0) : m("mo", binary ? { class: "mx-bin", lspace: "0.2222em", rspace: "0.2222em" } : { form: "prefix", lspace: "0", rspace: beforeFrac ? "0.1111em" : "0" }, n.v);
+      if (binary) el2.classList.add("mx-bin");
+      row.append(el2);
       prev = n;
       continue;
     }
@@ -2060,9 +2060,9 @@ function tableAlign(rule) {
     return l && r ? "center" : r ? "right" : "";
   });
 }
-function alignCell(el, align) {
-  if (align) el.className = `md-${align}`;
-  return el;
+function alignCell(el2, align) {
+  if (align) el2.className = `md-${align}`;
+  return el2;
 }
 
 // lumo/views/scan.ts
@@ -2114,7 +2114,7 @@ function scan(text, multiline = true) {
     if (c === "`") {
       let k = i;
       while (text[k] === "`") k++;
-      const ticks2 = k - i;
+      const ticks3 = k - i;
       const stop = lineEnd(k);
       let end = -1;
       for (let j = k; j < stop; ) {
@@ -2124,15 +2124,15 @@ function scan(text, multiline = true) {
         }
         let r = j;
         while (text[r] === "`") r++;
-        if (r - j === ticks2) {
+        if (r - j === ticks3) {
           end = j;
           break;
         }
         j = r;
       }
       if (end > k) {
-        spans.push({ kind: "code", from: i, to: end + ticks2, text: text.slice(k, end) });
-        i = end + ticks2;
+        spans.push({ kind: "code", from: i, to: end + ticks3, text: text.slice(k, end) });
+        i = end + ticks3;
         continue;
       }
       i = k;
@@ -2229,10 +2229,10 @@ function parseChecklist(title, body) {
     if (task) {
       items.push(task);
     } else {
-      const plain2 = /^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+(.*)$/.exec(raw);
-      const text = (plain2 ? plain2[2] : raw).trim();
+      const plain3 = /^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+(.*)$/.exec(raw);
+      const text = (plain3 ? plain3[2] : raw).trim();
       if (!text || /^`{3,}/.test(text)) continue;
-      const spaces = plain2 ? plain2[1].replace(/\t/g, "  ").length : 0;
+      const spaces = plain3 ? plain3[1].replace(/\t/g, "  ").length : 0;
       items.push({ text, done: false, indent: Math.min(Math.floor(spaces / 2), 4) });
     }
     if (items.length >= MAX_ITEMS) break;
@@ -2288,7 +2288,7 @@ function followingDrag() {
   draggedAt = now;
   return true;
 }
-function onResize(el, fit) {
+function onResize(el2, fit) {
   if (typeof ResizeObserver === "undefined") return null;
   let sized = false;
   let timer;
@@ -2298,7 +2298,7 @@ function onResize(el, fit) {
     if (box && State.mode === "expanded") fit(box);
   };
   const watch = new ResizeObserver((entries) => {
-    for (const entry of entries) if (entry.target === el) box = entry.contentRect;
+    for (const entry of entries) if (entry.target === el2) box = entry.contentRect;
     if (!box) return;
     if (!sized) {
       if (box.width <= 0) return;
@@ -2314,7 +2314,7 @@ function onResize(el, fit) {
     }
     timer = setTimeout(settled, SETTLE_MS);
   });
-  watch.observe(el);
+  watch.observe(el2);
   return watch;
 }
 
@@ -2590,26 +2590,26 @@ function renderSteps(steps, ctx, key) {
     return h("div", { class: "rc-steps-list" }, ...listed);
   }
   function oneLine(markdown) {
-    const el = h("span", { class: "rc-steps-line" });
-    ctx.inline(el, markdown.split("\n").find((l) => l.trim()) ?? "");
-    return el;
+    const el2 = h("span", { class: "rc-steps-line" });
+    ctx.inline(el2, markdown.split("\n").find((l) => l.trim()) ?? "");
+    return el2;
   }
   show();
   return card;
 }
-function fadeWhenWide(el) {
+function fadeWhenWide(el2) {
   const sync = () => {
-    const max = el.scrollWidth - el.clientWidth;
-    el.classList.toggle("fade-start", max > 1 && el.scrollLeft > 1);
-    el.classList.toggle("fade-end", max > 1 && el.scrollLeft < max - 1);
+    const max = el2.scrollWidth - el2.clientWidth;
+    el2.classList.toggle("fade-start", max > 1 && el2.scrollLeft > 1);
+    el2.classList.toggle("fade-end", max > 1 && el2.scrollLeft < max - 1);
   };
-  el.addEventListener("scroll", sync, { passive: true });
-  onResize(el, sync);
-  return el;
+  el2.addEventListener("scroll", sync, { passive: true });
+  onResize(el2, sync);
+  return el2;
 }
-function holdsFocus(el) {
+function holdsFocus(el2) {
   if (typeof document === "undefined") return false;
-  for (let n = document.activeElement ?? null; n; n = n.parentElement) if (n === el) return true;
+  for (let n = document.activeElement ?? null; n; n = n.parentElement) if (n === el2) return true;
   return false;
 }
 function navButton(icon2, label, onClick) {
@@ -2753,13 +2753,13 @@ function parseCards(title, body) {
 var GAP_PX = 8;
 var CARD_PX = 176;
 function iconNode(icon2) {
-  const el = icon2.kind === "planet" ? h("span", { class: icon2.ring ? "rc-planet ring" : "rc-planet", "aria-hidden": "true" }) : h("span", {
+  const el2 = icon2.kind === "planet" ? h("span", { class: icon2.ring ? "rc-planet ring" : "rc-planet", "aria-hidden": "true" }) : h("span", {
     class: /\p{Extended_Pictographic}/u.test(icon2.text) ? "rc-mono emoji" : "rc-mono",
     "aria-hidden": "true",
     text: icon2.text
   });
-  el.style.setProperty("--c", icon2.color);
-  return el;
+  el2.style.setProperty("--c", icon2.color);
+  return el2;
 }
 function miniCard(card, ctx) {
   const title = h("span", { class: "rc-mini-title" });
@@ -2769,7 +2769,7 @@ function miniCard(card, ctx) {
     sub = h("span", { class: "rc-mini-sub" });
     ctx.inline(sub, card.sub);
   }
-  const el = h(
+  const el2 = h(
     "div",
     { class: "rc-mini-in" },
     h("div", { class: "rc-mini-top" }, card.icon && iconNode(card.icon), h("div", { class: "rc-mini-titles" }, title, sub))
@@ -2777,7 +2777,7 @@ function miniCard(card, ctx) {
   for (const [key, value] of card.fields) {
     const val = h("span", { class: "rc-field-val" });
     ctx.inline(val, value);
-    el.append(h("div", { class: "rc-field" }, h("span", { class: "rc-field-key", text: key }), val));
+    el2.append(h("div", { class: "rc-field" }, h("span", { class: "rc-field-key", text: key }), val));
   }
   if (card.text.length) {
     const text = h("div", { class: "rc-mini-text" });
@@ -2786,9 +2786,9 @@ function miniCard(card, ctx) {
       ctx.inline(p, line);
       text.append(p);
     }
-    el.append(text);
+    el2.append(text);
   }
-  return h("div", { class: "rc-mini", role: "listitem" }, el);
+  return h("div", { class: "rc-mini", role: "listitem" }, el2);
 }
 function clipped(card) {
   const inside = card.firstChild;
@@ -2811,7 +2811,7 @@ function renderCards(cards2, ctx, key) {
   );
   const clip = h("div", { class: "rc-cards-clip" }, row, prev, next);
   const count = h("span", { class: "rc-count rc-cards-count", text: t(CARDS_STRINGS.count, { count: cards2.cards.length }) });
-  const el = h("div", { class: "rc-card rc-cards" }, head("cards", cards2.title, ctx, count), clip);
+  const el2 = h("div", { class: "rc-card rc-cards" }, head("cards", cards2.title, ctx, count), clip);
   let restored = false;
   const sync = () => {
     const width = row.clientWidth;
@@ -2821,7 +2821,7 @@ function renderCards(cards2, ctx, key) {
       if (state.left) row.scrollLeft = state.left;
     }
     const max = row.scrollWidth - width;
-    el.classList.toggle("more", max > 1);
+    el2.classList.toggle("more", max > 1);
     clip.classList.toggle("at-start", row.scrollLeft <= 1);
     clip.classList.toggle("at-end", row.scrollLeft >= max - 1);
     for (const c of row.children) clipped(c);
@@ -2832,7 +2832,7 @@ function renderCards(cards2, ctx, key) {
     state.left = row.scrollLeft;
   });
   onResize(row, sync);
-  return el;
+  return el2;
 }
 
 // lumo/core/expr.ts
@@ -3711,17 +3711,17 @@ function renderCalc(calc, ctx, key) {
   const values = valuesFor(key, calc.inputs);
   const numbers = /* @__PURE__ */ new Map();
   const outs = calc.outputs.map((o) => {
-    const num = h("span", { class: "rc-out-num" });
-    numbers.set(o.name, num);
+    const num2 = h("span", { class: "rc-out-num" });
+    numbers.set(o.name, num2);
     const name = h("div", { class: "rc-out-name" }, h("span", { class: "rc-out-sym" }, ctx.math(texName(o.name))));
     if (o.label) name.append(h("span", { class: "rc-out-label", text: o.label, title: o.label }));
-    const row = h("div", { class: "rc-out-row" }, num);
+    const row = h("div", { class: "rc-out-row" }, num2);
     if (o.unit) row.append(h("span", { class: "rc-out-unit", text: o.unit, title: o.unit }));
     return h("div", { class: "rc-out" }, name, row);
   });
   const update = () => {
     const results = evaluateCalc(calc, values);
-    for (const [name, num] of numbers) num.textContent = formatNumber(results[name]);
+    for (const [name, num2] of numbers) num2.textContent = formatNumber(results[name]);
   };
   const sliders = calc.inputs.map((i) => slider(i, values, ctx, update));
   update();
@@ -4320,7 +4320,7 @@ function renderPlot(plot, ctx, key) {
     if (found?.id !== id) found = { id, points: notablePoints(plot, values, v) };
     return found.points;
   };
-  const draw2 = () => {
+  const draw3 = () => {
     if (width > 0) drawPlot(canvas, plot, values, view(), width, height, hover, pointsNow());
   };
   const reset = zoomButton(t(PLOT_STRINGS.reset), ICONS.arrowClockwise, () => setView(null));
@@ -4328,7 +4328,7 @@ function renderPlot(plot, ctx, key) {
   const setView = (v) => {
     kept.view = v;
     reset.hidden = v === null;
-    draw2();
+    draw3();
   };
   const zoom = (factor, fx = 0.5, fy = 0.5) => setView(zoomView(view(), factor, fx, fy, plot));
   const tools = h(
@@ -4339,7 +4339,7 @@ function renderPlot(plot, ctx, key) {
     zoomButton(t(PLOT_STRINGS.zoomOut), ICONS.minus, () => zoom(ZOOM_STEP))
   );
   const frame = h("div", { class: "rc-plot-frame" }, canvas, tools);
-  const sliders = plot.inputs.map((i) => slider(i, values, ctx, draw2));
+  const sliders = plot.inputs.map((i) => slider(i, values, ctx, draw3));
   const local = (e) => {
     const r = canvas.getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top };
@@ -4350,7 +4350,7 @@ function renderPlot(plot, ctx, key) {
     drag = { from: local(e), view: view(), moved: false };
     canvas.setPointerCapture?.(e.pointerId);
     hover = local(e);
-    draw2();
+    draw3();
   });
   canvas.addEventListener("pointermove", (e) => {
     const at2 = local(e);
@@ -4366,7 +4366,7 @@ function renderPlot(plot, ctx, key) {
       }
     }
     hover = at2;
-    draw2();
+    draw3();
   });
   const release = (e) => {
     if (!drag) return;
@@ -4374,7 +4374,7 @@ function renderPlot(plot, ctx, key) {
     frame.classList.remove("dragging");
     canvas.releasePointerCapture?.(e.pointerId);
     hover = e.type === "pointerup" ? local(e) : null;
-    draw2();
+    draw3();
   };
   canvas.addEventListener("pointerup", release);
   canvas.addEventListener("pointercancel", release);
@@ -4382,7 +4382,7 @@ function renderPlot(plot, ctx, key) {
   canvas.addEventListener("pointerleave", () => {
     if (drag) return;
     hover = null;
-    draw2();
+    draw3();
   });
   canvas.addEventListener(
     "wheel",
@@ -4406,18 +4406,18 @@ function renderPlot(plot, ctx, key) {
     else return;
     e.preventDefault();
   });
-  const el = h("div", { class: "rc-card rc-plot" }, head("plot", plot.title, ctx, headFormula(plot.formula, ctx)), frame);
-  if (sliders.length) el.append(h("div", { class: "rc-plot-in" + (sliders.length > 2 ? " many" : "") }, ...sliders));
+  const el2 = h("div", { class: "rc-card rc-plot" }, head("plot", plot.title, ctx, headFormula(plot.formula, ctx)), frame);
+  if (sliders.length) el2.append(h("div", { class: "rc-plot-in" + (sliders.length > 2 ? " many" : "") }, ...sliders));
   let log = null;
   const watch = onResize(frame, () => {
-    if (!el.isConnected) {
+    if (!el2.isConnected) {
       if (log) watch?.unobserve(log);
       log = null;
       return;
     }
-    if (!log && (log = el.closest(".chat-log"))) watch?.observe(log);
+    if (!log && (log = el2.closest(".chat-log"))) watch?.observe(log);
     const w = Math.floor(canvas.getBoundingClientRect().width);
-    const chrome = el.getBoundingClientRect().height - canvas.getBoundingClientRect().height;
+    const chrome = el2.getBoundingClientRect().height - canvas.getBoundingClientRect().height;
     const want = plot.equal ? Math.max(idealHeight(plot), w * (plot.y[1] - plot.y[0]) / (plot.x[1] - plot.x[0])) : idealHeight(plot);
     const ht = log ? plotHeight(log.clientHeight, chrome, want) : PLOT_HEIGHT;
     if (w === width && ht === height) return;
@@ -4426,9 +4426,9 @@ function renderPlot(plot, ctx, key) {
       height = ht;
       canvas.style.height = `${ht}px`;
     }
-    draw2();
+    draw3();
   });
-  return el;
+  return el2;
 }
 
 // lumo/views/rich/quiz.ts
@@ -4640,9 +4640,9 @@ function renderQuiz(quiz, ctx, key) {
       ctx.inline(words2, o);
       return h("button", { class: "rc-opt", type: "button", title: label, onclick: () => pick(i) }, keyEl, words2);
     });
-    const el = h("div", { class: "rc-quiz-stage" }, text, h("div", { class: "rc-quiz-opts" }, ...buttons));
+    const el2 = h("div", { class: "rc-quiz-stage" }, text, h("div", { class: "rc-quiz-opts" }, ...buttons));
     return {
-      el,
+      el: el2,
       mark(picked) {
         buttons.forEach((b, i) => {
           const state = picked == null ? "" : isRight(q, i) ? " right" : i === picked ? " wrong" : " dim";
@@ -4742,9 +4742,9 @@ function ring(score, total) {
     h("span", {}, h("b", { text: String(score) }), h("i", { text: `/${total}` }))
   );
 }
-function holdsFocus2(el) {
+function holdsFocus2(el2) {
   if (typeof document === "undefined") return false;
-  for (let n = document.activeElement ?? null; n; n = n.parentElement) if (n === el) return true;
+  for (let n = document.activeElement ?? null; n; n = n.parentElement) if (n === el2) return true;
   return false;
 }
 
@@ -4960,9 +4960,9 @@ function valueAxis(lo, hi) {
   const half = step / 2;
   const min = Math.floor((lo - step / 4) / half) * half;
   const max = Math.ceil((hi + step / 4) / half) * half;
-  const ticks2 = [];
-  for (let v = Math.ceil(min / step) * step; v <= max + step * 1e-9 && ticks2.length < 50; v += step) ticks2.push(Math.abs(v) < step * 1e-9 ? 0 : v);
-  return { min, max, ticks: ticks2, step };
+  const ticks3 = [];
+  for (let v = Math.ceil(min / step) * step; v <= max + step * 1e-9 && ticks3.length < 50; v += step) ticks3.push(Math.abs(v) < step * 1e-9 ? 0 : v);
+  return { min, max, ticks: ticks3, step };
 }
 function tickLabel(v, step, big) {
   if (big) return minus(format2({ notation: "compact", maximumFractionDigits: 1 }, v));
@@ -5099,10 +5099,10 @@ function renderBars(chart, body) {
 }
 var SVG_NS2 = "http://www.w3.org/2000/svg";
 function node(tag, attrs, text) {
-  const el = document.createElementNS(SVG_NS2, tag);
-  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
-  if (text !== void 0) el.textContent = text;
-  return el;
+  const el2 = document.createElementNS(SVG_NS2, tag);
+  for (const [k, v] of Object.entries(attrs)) el2.setAttribute(k, String(v));
+  if (text !== void 0) el2.textContent = text;
+  return el2;
 }
 function renderLines(chart) {
   const H = LINES_HEIGHT;
@@ -5112,8 +5112,8 @@ function renderLines(chart) {
   const all = chart.series.flatMap((s) => s.values.filter(Number.isFinite));
   const axis = valueAxis(Math.min(...all), Math.max(...all));
   const big = Math.max(...axis.ticks.map(Math.abs)) >= 1e4;
-  const ticks2 = axis.ticks.map((v) => ({ v, text: tickLabel(v, axis.step, big) }));
-  const L = Math.max(26, Math.max(...ticks2.map((t2) => t2.text.length)) * 5.4 + 10);
+  const ticks3 = axis.ticks.map((v) => ({ v, text: tickLabel(v, axis.step, big) }));
+  const L = Math.max(26, Math.max(...ticks3.map((t2) => t2.text.length)) * 5.4 + 10);
   const R = 12;
   const months = monthNames(chart.labels);
   const longest = Math.max(...chart.labels.map((l) => Math.min(l.length, 12)));
@@ -5123,7 +5123,7 @@ function renderLines(chart) {
   let width = 0;
   let hover = -1;
   let tip = null;
-  const draw2 = () => {
+  const draw3 = () => {
     if (width <= 0) return;
     const pw = Math.max(10, width - L - R);
     const ph = H - B - T;
@@ -5132,7 +5132,7 @@ function renderLines(chart) {
     svgEl.setAttribute("width", String(width));
     svgEl.setAttribute("viewBox", `0 0 ${width} ${H}`);
     const parts = [];
-    for (const tk of ticks2) {
+    for (const tk of ticks3) {
       const y = Y(tk.v).toFixed(1);
       parts.push(node("line", { x1: L, x2: L + pw, y1: y, y2: y, class: tk.v === 0 ? "zero" : "grid" }));
       parts.push(node("text", { x: L - 6, y: Number(y) + 3, "text-anchor": "end" }, tk.text));
@@ -5191,7 +5191,7 @@ function renderLines(chart) {
   const point = (i) => {
     if (i === hover) return;
     hover = i;
-    draw2();
+    draw3();
   };
   frame.addEventListener("pointermove", (e) => point(at2(e.clientX)));
   frame.addEventListener("pointerdown", (e) => point(at2(e.clientX)));
@@ -5211,17 +5211,17 @@ function renderLines(chart) {
       const w = Math.floor(box.width);
       if (w === width) return;
       width = w;
-      draw2();
+      draw3();
     });
   } else {
     width = 560;
-    draw2();
+    draw3();
   }
   return frame;
 }
 function renderTable(chart) {
   const many = chart.series.length > 1;
-  const num = (v) => h("td", { class: "v", text: formatValue2(v, chart.digits) });
+  const num2 = (v) => h("td", { class: "v", text: formatValue2(v, chart.digits) });
   const seriesHead = (s, i) => h("span", { class: "rc-chart-th" }, swatch(colorOf(chart, i)), h("span", { text: s.name || chart.unit }));
   let table;
   if (chart.kind === "line") {
@@ -5229,7 +5229,7 @@ function renderTable(chart) {
       "table",
       {},
       h("thead", {}, h("tr", {}, h("th", {}), ...chart.labels.map((l) => h("th", { class: "v", text: l })))),
-      h("tbody", {}, ...chart.series.map((s, i) => h("tr", {}, h("td", { class: "k" }, seriesHead(s, i)), ...s.values.map(num))))
+      h("tbody", {}, ...chart.series.map((s, i) => h("tr", {}, h("td", { class: "k" }, seriesHead(s, i)), ...s.values.map(num2))))
     );
   } else {
     const headRow = many ? h("thead", {}, h("tr", {}, h("th", {}), ...chart.series.map((s, i) => h("th", { class: "v" }, seriesHead(s, i))))) : null;
@@ -5237,7 +5237,7 @@ function renderTable(chart) {
       "table",
       {},
       headRow,
-      h("tbody", {}, ...chart.labels.map((l, i) => h("tr", {}, h("td", { class: "k", text: l }), ...chart.series.map((s) => num(s.values[i])))))
+      h("tbody", {}, ...chart.labels.map((l, i) => h("tr", {}, h("td", { class: "k", text: l }), ...chart.series.map((s) => num2(s.values[i])))))
     );
   }
   return h("div", { class: "rc-chart-table" + (chart.kind === "line" ? " across" : "") }, table);
@@ -5543,7 +5543,7 @@ function renderEvents(tl, ctx, key) {
     const it = items[sel];
     detail.classList.toggle("hint", !it);
     hint.hidden = !!it;
-    for (const el of [stamp, text, prev, next]) el.hidden = !it;
+    for (const el2 of [stamp, text, prev, next]) el2.hidden = !it;
     if (it) {
       stamp.textContent = dates[sel];
       text.replaceChildren();
@@ -5785,10 +5785,10 @@ function renderChecklist(list, ctx) {
       head("checklist", list.title, ctx, h("span", { class: "rc-check-moved" }, svg(ARROW_DOWN, 11, { stroke: 2 }), h("span", { text: t(CHECKLIST_STRINGS.moved) })))
     );
   }
-  let ticks2;
+  let ticks3;
   if (slot2 && where) {
     const { chatId } = where;
-    ticks2 = {
+    ticks3 = {
       done: () => itemsDone(list, slot2.message, chatChecklists(chatId)[slot2.id]),
       set: (i, done) => {
         const all = chatChecklists(chatId);
@@ -5798,7 +5798,7 @@ function renderChecklist(list, ctx) {
     };
   } else {
     const own = remember(key, () => list.items.map((i) => i.done));
-    ticks2 = { done: () => [...own], set: (i, done) => own[i] = done };
+    ticks3 = { done: () => [...own], set: (i, done) => own[i] = done };
   }
   const fold = remember(slot2 && where ? `checklist\0${where.chatId}\0${slot2.id}` : `${key}\0fold`, () => ({ open: null }));
   const card = h("div", { class: "rc-card rc-check", role: "group", "aria-label": name });
@@ -5840,8 +5840,8 @@ function renderChecklist(list, ctx) {
   }
   function toggle(i) {
     const keyboard = keyboardInside();
-    const done = ticks2.done();
-    ticks2.set(i, !done[i]);
+    const done = ticks3.done();
+    ticks3.set(i, !done[i]);
     show();
     if (keyboard && card.classList.contains("folded")) card.querySelector(".rc-check-fold")?.focus();
   }
@@ -5862,7 +5862,7 @@ function renderChecklist(list, ctx) {
     return btn;
   }
   function show() {
-    const done = ticks2.done();
+    const done = ticks3.done();
     const total = list.items.length;
     const n = done.filter(Boolean).length;
     const finished = n === total;
@@ -6009,17 +6009,17 @@ function pending(kind, title, ctx) {
   );
 }
 function head(kind, title, ctx, ...right) {
-  const el = h("div", { class: "rc-head" }, h("span", { class: "rc-kind", text: t(RICH_STRINGS[kind]) }));
+  const el2 = h("div", { class: "rc-head" }, h("span", { class: "rc-kind", text: t(RICH_STRINGS[kind]) }));
   if (title) {
     const name = h("span", { class: "rc-title" });
     if (ctx) ctx.inline(name, title);
     else name.textContent = title;
     name.setAttribute("title", name.textContent || title);
-    el.append(name);
+    el2.append(name);
   }
-  el.append(h("span", { class: "rc-sp" }));
-  for (const r of right) if (r) el.append(r);
-  return el;
+  el2.append(h("span", { class: "rc-sp" }));
+  for (const r of right) if (r) el2.append(r);
+  return el2;
 }
 var MEMORY_LIMIT = 300;
 var memory = /* @__PURE__ */ new Map();
@@ -6039,6 +6039,202 @@ function remember(key, init) {
   return value;
 }
 
+// mantissa/plot.ts
+var NS = "http://www.w3.org/2000/svg";
+var COLOURS = 6;
+var heightFor = (w) => Math.round(Math.max(220, Math.min(400, w * 0.46)));
+var PAD = { top: 12, right: 14, bottom: 26, left: 44 };
+var KIND = { zero: "Zero", max: "Maximum", min: "Minimum", cross: "Intersection" };
+function el(tag, attrs = {}) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v));
+  return e;
+}
+var numberFormat = new Intl.NumberFormat("en", { maximumFractionDigits: 6 });
+function num(v, step) {
+  const decimals = Math.max(0, Math.min(6, -Math.floor(Math.log10(step) + 1e-9)));
+  const r = Math.round(v / step) * step || 0;
+  const a = Math.abs(r);
+  if (a !== 0 && (a >= 1e6 || a < 1e-4)) return r.toExponential(2).replace("e+", "e");
+  return new Intl.NumberFormat("en", { maximumFractionDigits: decimals }).format(r).replace("-", "\u2212");
+}
+var ticks2 = (lo, hi, step) => {
+  const out = [];
+  for (let k = Math.ceil(lo / step - 1e-9); k * step <= hi + step * 1e-9 && out.length < 60; k++) out.push(k * step);
+  return out;
+};
+var plain2 = (s) => s.replace(/\*\*/g, "^").replace(/\s*\*\s*/g, "\xB7").replace(/\bpi\b/g, "\u03C0");
+function renderMantissaPlot(plot, ctx, key) {
+  const values = remember(`${key}#values`, () => Object.fromEntries(plot.inputs.map((i) => [i.name, i.value])));
+  const card = h("div", { class: "rc-card mt-plot", role: "group", "aria-label": plot.title || "Plot" });
+  const head2 = h("div", { class: "mt-plot__head" });
+  const title = h("div", { class: "mt-plot__title" });
+  const titleIsTex = /^\$[^$]+\$$/.test(plot.title.trim());
+  if (plot.title) ctx.inline(title, plot.title);
+  else if (plot.formula) title.append(ctx.math(plot.formula, false));
+  head2.append(title);
+  if (plot.formula && plot.title && !titleIsTex) head2.append(h("div", { class: "mt-plot__tex" }, ctx.math(plot.formula, false)));
+  card.append(head2);
+  const box = h("div", { class: "mt-plot__box" });
+  const svg2 = el("svg", { class: "mt-plot__svg", role: "img", "aria-label": plot.curves.map((c) => `y = ${c.source}`).join("; ") });
+  const pill = h("div", { class: "mt-plot__pill", "aria-hidden": "true" });
+  pill.hidden = true;
+  box.append(svg2, pill);
+  card.append(box);
+  if (plot.curves.length > 1) {
+    card.append(h(
+      "div",
+      { class: "mt-plot__legend" },
+      ...plot.curves.map((c, i) => h("span", { class: `mt-plot__key mt-plot__c${i % COLOURS}` }, h("i"), h("span", { text: `y = ${plain2(c.source)}` })))
+    ));
+  }
+  const draws = [];
+  if (plot.inputs.length) {
+    const rows = h("div", { class: "mt-plot__inputs" });
+    for (const input of plot.inputs) {
+      const value = h("span", { class: "mt-plot__val" });
+      const show = () => value.textContent = `${num(values[input.name], input.step)}${input.unit ? ` ${input.unit}` : ""}`;
+      const range = h("input", {
+        type: "range",
+        class: "mt-plot__range",
+        min: input.min,
+        max: input.max,
+        step: input.step,
+        "aria-label": input.label || input.name
+      });
+      range.value = String(values[input.name]);
+      const fill = () => range.style.setProperty("--p", `${100 * (values[input.name] - input.min) / (input.max - input.min || 1)}%`);
+      range.addEventListener("input", () => {
+        values[input.name] = Number(range.value);
+        show();
+        fill();
+        for (const d of draws) d();
+      });
+      show();
+      fill();
+      const name = h("span", { class: "mt-plot__name" }, ctx.math(texName(input.name), false));
+      if (input.label) name.append(h("span", { text: input.label }));
+      rows.append(h("label", { class: "mt-plot__input" }, h("span", { class: "mt-plot__top" }, name, value), range));
+    }
+    card.append(rows);
+  }
+  let width = 0;
+  let points = [];
+  const draw3 = () => {
+    if (width <= 0) return;
+    const H = heightFor(width);
+    const W = width;
+    const pw = W - PAD.left - PAD.right, ph = H - PAD.top - PAD.bottom;
+    svg2.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    svg2.setAttribute("width", String(W));
+    svg2.setAttribute("height", String(H));
+    const [x0, x1] = plot.x, [y0, y1] = plot.y;
+    const X = (x) => PAD.left + (x - x0) / (x1 - x0) * pw;
+    const Y = (y) => PAD.top + ph - (y - y0) / (y1 - y0) * ph;
+    const parts = [];
+    const xs = roundStep((x1 - x0) / Math.max(1, pw / 72)), ys = roundStep((y1 - y0) / Math.max(1, ph / 56));
+    const grid = el("g", { class: "mt-plot__grid" });
+    for (const t2 of ticks2(y0, y1, ys)) {
+      grid.append(el("line", { x1: PAD.left, x2: W - PAD.right, y1: Y(t2), y2: Y(t2), class: Math.abs(t2) < ys / 2 ? "is-axis" : "" }));
+      const label = el("text", { x: PAD.left - 10, y: Y(t2), class: "mt-plot__ny" });
+      label.textContent = num(t2, ys);
+      grid.append(label);
+    }
+    for (const t2 of ticks2(x0, x1, xs)) {
+      if (Math.abs(t2) < xs / 2) grid.append(el("line", { x1: X(t2), x2: X(t2), y1: PAD.top, y2: PAD.top + ph, class: "is-axis" }));
+      const label = el("text", { x: X(t2), y: H - 7, class: "mt-plot__nx" });
+      label.textContent = num(t2, xs);
+      grid.append(label);
+    }
+    parts.push(grid);
+    const clip = `mt-clip-${Math.random().toString(36).slice(2, 8)}`;
+    const defs = el("defs");
+    const cp = el("clipPath", { id: clip });
+    cp.append(el("rect", { x: PAD.left, y: PAD.top - 2, width: pw, height: ph + 4 }));
+    defs.append(cp);
+    const grad = `${clip}-g`;
+    const lg = el("linearGradient", { id: grad, x1: 0, y1: 0, x2: 0, y2: 1 });
+    lg.append(el("stop", { offset: "0", class: "mt-plot__wash-top" }), el("stop", { offset: "1", class: "mt-plot__wash-end" }));
+    defs.append(lg);
+    parts.push(defs);
+    const traces = tracePlot(plot, values, pw, ph, plot);
+    const base = Math.max(PAD.top, Math.min(PAD.top + ph, Y(Math.max(y0, Math.min(y1, 0)))));
+    const curves = el("g", { "clip-path": `url(#${clip})` });
+    traces.forEach((pieces, c) => {
+      for (const piece of pieces) {
+        if (piece.length < 2) continue;
+        const d = piece.map(([px, py], i) => `${i ? "L" : "M"}${(PAD.left + px).toFixed(1)},${(PAD.top + py).toFixed(1)}`).join("");
+        if (c === 0 && plot.curves.length === 1) {
+          const first = PAD.left + piece[0][0], last = PAD.left + piece[piece.length - 1][0];
+          curves.append(el("path", { d: `${d}L${last.toFixed(1)},${base}L${first.toFixed(1)},${base}Z`, fill: `url(#${grad})`, class: "mt-plot__area" }));
+        }
+        curves.append(el("path", { d, class: `mt-plot__line mt-plot__c${c % COLOURS}` }));
+      }
+    });
+    parts.push(curves);
+    points = notablePoints(plot, values, plot);
+    const dots = el("g", { class: "mt-plot__dots" });
+    for (const p of points) {
+      if (p.y < y0 || p.y > y1) continue;
+      dots.append(el("circle", { cx: X(p.x), cy: Y(p.y), r: 3.5, class: `mt-plot__dot mt-plot__c${p.curve % COLOURS}` }));
+    }
+    parts.push(dots);
+    const cursor = el("g", { class: "mt-plot__cursor" });
+    cursor.setAttribute("visibility", "hidden");
+    parts.push(cursor);
+    svg2.replaceChildren(...parts);
+    svg2.onpointermove = (e) => {
+      const r = svg2.getBoundingClientRect();
+      const px = (e.clientX - r.left) / r.width * W, py = (e.clientY - r.top) / r.height * H;
+      if (px < PAD.left || px > W - PAD.right) return hide();
+      const x = x0 + (px - PAD.left) / pw * (x1 - x0);
+      const near = points.find((p) => Math.hypot(X(p.x) - px, Y(p.y) - py) < 10);
+      cursor.replaceChildren(el("line", { x1: near ? X(near.x) : px, x2: near ? X(near.x) : px, y1: PAD.top, y2: PAD.top + ph, class: "mt-plot__hair" }));
+      const rows = [];
+      if (near) {
+        cursor.append(el("circle", { cx: X(near.x), cy: Y(near.y), r: 5, class: `mt-plot__on mt-plot__c${near.curve % COLOURS}` }));
+        rows.push(`<b>${KIND[near.kind]}</b> ${num(near.x, xs / 100)}, ${num(near.y, ys / 100)}`);
+      } else {
+        rows.push(`<b>x</b> ${num(x, xs / 100)}`);
+        const scope = { ...values, x };
+        plot.curves.forEach((c, i) => {
+          let y = NaN;
+          try {
+            y = c.expr.evaluate(scope);
+          } catch {
+          }
+          if (!Number.isFinite(y)) return;
+          if (y >= y0 && y <= y1) cursor.append(el("circle", { cx: px, cy: Y(y), r: 4.5, class: `mt-plot__on mt-plot__c${i % COLOURS}` }));
+          rows.push(`<i class="mt-plot__c${i % COLOURS}"></i>${plot.curves.length > 1 ? "" : "<b>y</b> "}${num(y, ys / 100)}`);
+        });
+      }
+      cursor.setAttribute("visibility", "visible");
+      pill.innerHTML = rows.join('<span class="mt-plot__sep"></span>');
+      pill.hidden = false;
+      const at2 = near ? X(near.x) : px;
+      const left = at2 / W * r.width;
+      pill.style.left = `${Math.max(4, Math.min(r.width - pill.offsetWidth - 4, left - pill.offsetWidth / 2))}px`;
+    };
+    svg2.onpointerleave = hide;
+  };
+  const hide = () => {
+    pill.hidden = true;
+    const c = svg2.querySelector(".mt-plot__cursor");
+    if (c) c.setAttribute("visibility", "hidden");
+  };
+  draws.push(draw3);
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver((entries) => {
+      const w = Math.floor(entries[0].contentRect.width);
+      if (w > 0 && w !== width) {
+        width = w;
+        draw3();
+      }
+    }).observe(box);
+  }
+  return card;
+}
+
 // shims/rich-index.ts
 var CALLOUT_TYPES2 = CALLOUT_TYPES;
 var RICH_KINDS2 = RICH_KINDS;
@@ -6052,10 +6248,10 @@ function nameOf(text) {
   for (let i = 0; i < text.length; i++) x = Math.imul(x ^ text.charCodeAt(i), 16777619) >>> 0;
   return `${x.toString(36)}${text.length.toString(36)}`;
 }
-function slot(key, draw2) {
+function slot(key, draw3) {
   const name = nameOf(key);
   cards.delete(name);
-  cards.set(name, draw2);
+  cards.set(name, draw3);
   if (cards.size > LIMIT) cards.delete(cards.keys().next().value);
   return h("div", { class: "rc-slot", "data-rich": name });
 }
@@ -6091,25 +6287,33 @@ function renderRich2(given, ctx) {
   const block = { ...given, title: texTitle(given.title) };
   if (block.open) return renderRich(block, ctx);
   if (!readable(block)) return null;
-  return slot(keyOf(block, ctx), () => renderRich(block, ctx));
+  const key = keyOf(block, ctx);
+  return slot(key, () => draw2(block, ctx, key));
+}
+function draw2(block, ctx, key) {
+  if (block.type === "plot") {
+    const plot = parsePlot(block.title, block.body);
+    if (plot && !plot.regions.length && !plot.equal) return renderMantissaPlot(plot, ctx, key);
+  }
+  return renderRich(block, ctx);
 }
 function renderChecklist2(list, ctx) {
   const body = list.items.map((i) => `${"  ".repeat(i.indent || 0)}- [${i.done ? "x" : " "}] ${i.text}`).join("\n");
   return slot(keyOf({ type: "tasks", title: list.title, body }, ctx), () => renderChecklist(list, ctx));
 }
 function hydrate(root) {
-  for (const el of Array.from(root.querySelectorAll(".rc-slot[data-rich]"))) {
-    const name = el.dataset.rich;
-    const draw2 = cards.get(name);
+  for (const el2 of Array.from(root.querySelectorAll(".rc-slot[data-rich]"))) {
+    const name = el2.dataset.rich;
+    const draw3 = cards.get(name);
     let card = null;
     try {
-      card = draw2 ? draw2() : null;
+      card = draw3 ? draw3() : null;
     } catch {
       card = null;
     }
     if (!card) continue;
     card.dataset.rich = name;
-    el.replaceWith(card);
+    el2.replaceWith(card);
   }
 }
 
@@ -6463,7 +6667,7 @@ function parseMasked(text, spans, source) {
     const t2 = unmask(raw);
     if (!t2) return;
     let from = 0;
-    const plain2 = (s) => {
+    const plain3 = (s) => {
       if (!s) return;
       const last = out[out.length - 1];
       if (last?.kind === "text") last.text += s;
@@ -6471,14 +6675,14 @@ function parseMasked(text, spans, source) {
     };
     for (let k = 0; k < t2.length; k++) {
       if (!isMark(t2[k]) || !spans.length) continue;
-      plain2(t2.slice(from, k));
+      plain3(t2.slice(from, k));
       from = k + 1;
       const span = spanOf(t2[k], spans);
       if (span.kind === "code") out.push({ kind: "code", text: span.text });
       else if (span.kind === "math") out.push({ kind: "math", tex: span.tex, display: span.display });
-      else plain2(span.text);
+      else plain3(span.text);
     }
-    plain2(t2.slice(from));
+    plain3(t2.slice(from));
   };
   const re = new RegExp(EMPHASIS.source, "g");
   let at2 = 0;
@@ -6520,9 +6724,9 @@ function appendInline(into, nodes) {
         break;
       case "strong":
       case "em": {
-        const el = h(node2.kind === "strong" ? "strong" : "em");
-        appendInline(el, node2.children);
-        into.append(el);
+        const el2 = h(node2.kind === "strong" ? "strong" : "em");
+        appendInline(el2, node2.children);
+        into.append(el2);
         break;
       }
       case "link": {
@@ -6584,14 +6788,14 @@ var WIDE_TABLE = 3;
 function render(block, pass) {
   switch (block.kind) {
     case "heading": {
-      const el = h("div", { class: block.level <= 2 ? "md-h md-h1" : "md-h" });
-      inline(block.text, el);
-      return el;
+      const el2 = h("div", { class: block.level <= 2 ? "md-h md-h1" : "md-h" });
+      inline(block.text, el2);
+      return el2;
     }
     case "paragraph": {
-      const el = h("div", { class: "md-p" });
-      inline(block.text, el);
-      return el;
+      const el2 = h("div", { class: "md-p" });
+      inline(block.text, el2);
+      return el2;
     }
     case "code": {
       const diff = /^diff(?:\s|$)/.test(block.lang) ? renderDiffCard2(block.code, block.lang.slice(4).trim(), richContext(pass)) : null;
@@ -6608,9 +6812,9 @@ function render(block, pass) {
       return quoteRun([block.text]);
     case "table": {
       const cell = (tag, text) => {
-        const el = h(tag);
-        inline(text, el);
-        return el;
+        const el2 = h(tag);
+        inline(text, el2);
+        return el2;
       };
       const width = Math.max(block.head.length, ...block.rows.map((r) => r.length));
       if (width > WIDE_TABLE && narrowTables()) {
@@ -6751,9 +6955,9 @@ function renderMarkdown(into, markdown, opts = {}) {
       images += imagesOf(block);
       if (checklistOf(block, streaming)) list++;
       if (counted) n++;
-      const el = (placed != null ? before?.get(placed) : void 0) ?? render(block, pass);
-      if (placed != null) kept.set(placed, el);
-      out.push(el);
+      const el2 = (placed != null ? before?.get(placed) : void 0) ?? render(block, pass);
+      if (placed != null) kept.set(placed, el2);
+      out.push(el2);
       continue;
     }
     const texts = [];

@@ -341,10 +341,61 @@ math.mx .mx-cancel.mx-sout {
 /* ---------------------------------------------------------------- the cards (cards.css: Lumo's, built with text.js)
    Lumo's names for its colours and fonts, as the page's tokens (their text a size up: build.mjs) */
 .prose { --font: var(--st-font); --mono: var(--st-font-mono); --ink-2: var(--st-ink); --dim: var(--st-ink-muted);
-         --dim-2: var(--st-ink-muted); --dim-3: var(--mt-ink-faint, var(--st-ink-muted)); --dim-4: var(--mt-ink-faint, var(--st-ink-muted));
-         --dim-5: var(--st-line-strong); --card: var(--st-surface); --card-flat: var(--st-card); --green: var(--st-ok);
+         --dim-2: var(--st-ink-muted); --dim-3: var(--st-ink-muted); --dim-4: var(--st-ink-muted);
+         --dim-5: var(--mt-ink-faint, var(--st-ink-muted)); --card: var(--st-surface); --card-flat: var(--st-card); --green: var(--st-ok);
          --green-2: var(--st-ok); --red-text: var(--st-danger-text); --amber: var(--st-warn); }
 .prose .rc-card { border-color: var(--mt-edge, var(--st-line)); }
 /* a plot's canvas is drawn in Lumo's dark colours: on the code blocks' dark ground, in both themes */
 .prose .rc-plot-canvas { background: var(--st-code-bg); }
 .prose .rc-slot { min-height: 120px; }   /* (only until its card is drawn, at once) */
+
+/* ---------------------------------------------------------------- a plot (text.js: serve/text/mantissa/plot.ts)
+   Mantissa's own: the Monitor's look, the curves in the page's tokens, an SVG that stays sharp */
+.mt-plot { display: flex; flex-direction: column; gap: 14px; padding: 16px 18px 14px; border-radius: var(--st-r-lg);
+           background: var(--st-card); user-select: none; content-visibility: visible; }
+.mt-plot__head { display: flex; align-items: baseline; gap: 16px; min-width: 0; }
+.mt-plot__title { flex: 1; min-width: 0; font-size: var(--st-fs-md); font-weight: 650; color: var(--st-ink); line-height: 1.35; }
+.mt-plot__tex { flex: none; color: var(--st-ink-muted); font-size: 15px; }
+.mt-plot__box { position: relative; margin: 0 -4px; }
+.mt-plot__svg { display: block; width: 100%; height: auto; overflow: visible; touch-action: pan-y; cursor: crosshair; }
+.mt-plot__grid line { stroke: var(--st-hair); stroke-width: 1; shape-rendering: crispEdges; }
+.mt-plot__grid line.is-axis { stroke: var(--st-line-strong); }
+.mt-plot__grid text { font-family: var(--st-font-mono); font-size: 11px; fill: var(--mt-ink-faint, var(--st-ink-muted));
+                      font-variant-numeric: tabular-nums; }
+.mt-plot__ny { text-anchor: end; dominant-baseline: middle; }
+.mt-plot__nx { text-anchor: middle; }
+.mt-plot__line { fill: none; stroke: var(--c); stroke-width: 2.25; stroke-linejoin: round; stroke-linecap: round; }
+.mt-plot__wash-top { stop-color: var(--st-accent); stop-opacity: .22; }
+.mt-plot__wash-end { stop-color: var(--st-accent); stop-opacity: 0; }
+.mt-plot__dot { fill: var(--st-card); stroke: var(--c); stroke-width: 2; }
+.mt-plot__hair { stroke: var(--st-ink-muted); stroke-width: 1; stroke-dasharray: 3 3; opacity: .7; }
+.mt-plot__on { fill: var(--c); stroke: var(--st-card); stroke-width: 2.5; }
+.mt-plot__c0 { --c: var(--st-accent); } .mt-plot__c1 { --c: var(--st-info); } .mt-plot__c2 { --c: var(--st-ok); }
+.mt-plot__c3 { --c: var(--st-warn); } .mt-plot__c4 { --c: var(--st-danger); } .mt-plot__c5 { --c: var(--st-ink-soft); }
+.mt-plot__pill { position: absolute; top: -6px; display: flex; align-items: center; gap: 8px; padding: 5px 10px;
+                 border-radius: var(--st-r-pill); background: var(--st-surface); box-shadow: var(--st-shadow-soft);
+                 font-family: var(--st-font-mono); font-size: 11.5px; color: var(--st-ink); white-space: nowrap;
+                 font-variant-numeric: tabular-nums; pointer-events: none; }
+.mt-plot__pill b { font-family: var(--st-font); font-weight: 600; color: var(--st-ink-muted); margin-right: 2px; }
+.mt-plot__pill i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--c); margin-right: 5px; }
+.mt-plot__sep { width: 1px; height: 11px; background: var(--st-line-strong); }
+.mt-plot__legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-family: var(--st-font-mono); font-size: 12px; color: var(--st-ink-soft); }
+.mt-plot__key { display: inline-flex; align-items: center; gap: 7px; }
+.mt-plot__key i { width: 14px; height: 3px; border-radius: 2px; background: var(--c); }
+.mt-plot__inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px 24px;
+                   padding-top: 12px; border-top: 1px solid var(--st-hair); }
+.mt-plot__input { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.mt-plot__top { display: flex; align-items: baseline; gap: 10px; }
+.mt-plot__name { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; color: var(--st-ink-soft); font-size: var(--st-fs-sm); }
+.mt-plot__val { font-family: var(--st-font-mono); font-size: 12px; color: var(--st-ink); font-variant-numeric: tabular-nums; }
+.mt-plot__range { -webkit-appearance: none; appearance: none; width: 100%; height: 18px; margin: 0; background: transparent; cursor: pointer; }
+.mt-plot__range::-webkit-slider-runnable-track { height: 4px; border-radius: 2px;
+  background: linear-gradient(90deg, var(--st-accent) var(--p, 0%), var(--st-fill) var(--p, 0%)); }
+.mt-plot__range::-moz-range-track { height: 4px; border-radius: 2px; background: var(--st-fill); }
+.mt-plot__range::-moz-range-progress { height: 4px; border-radius: 2px; background: var(--st-accent); }
+.mt-plot__range::-webkit-slider-thumb { -webkit-appearance: none; width: 16px; height: 16px; margin-top: -6px; border-radius: 50%;
+  background: var(--st-ink); border: 0; box-shadow: 0 0 0 4px color-mix(in srgb, var(--st-accent) 22%, transparent); }
+.mt-plot__range::-moz-range-thumb { width: 16px; height: 16px; border-radius: 50%; background: var(--st-ink); border: 0;
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--st-accent) 22%, transparent); }
+.mt-plot__range:focus-visible { outline: none; }
+.mt-plot__range:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px color-mix(in srgb, var(--st-accent) 45%, transparent); }

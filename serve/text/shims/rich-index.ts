@@ -19,6 +19,7 @@ import { parseCalc, parsePlot } from "../lumo/views/rich/calc";
 import { parseQuiz } from "../lumo/views/rich/quiz";
 import { parseChart } from "../lumo/views/rich/chart";
 import { parseTimeline } from "../lumo/views/rich/timeline";
+import { renderMantissaPlot } from "../mantissa/plot";
 
 export { renderCallout } from "../lumo/views/rich/callout";
 export { renderImage } from "./rich-image";
@@ -85,7 +86,17 @@ export function renderRich(given: Block, ctx: RichContext): HTMLElement | null {
   const block = { ...given, title: texTitle(given.title) };
   if (block.open) return rich.renderRich(block, ctx);
   if (!readable(block)) return null;
-  return slot(rich.keyOf(block, ctx), () => rich.renderRich(block, ctx));
+  const key = rich.keyOf(block, ctx);
+  return slot(key, () => draw(block, ctx, key));
+}
+
+/** A card, live: a plot of curves is Mantissa's own (mantissa/plot.ts), one with regions or equal axes Lumo's, as the rest. */
+function draw(block: Block, ctx: RichContext, key: string): HTMLElement | null {
+  if (block.type === "plot") {
+    const plot = parsePlot(block.title, block.body);
+    if (plot && !plot.regions.length && !plot.equal) return renderMantissaPlot(plot, ctx, key);
+  }
+  return rich.renderRich(block, ctx);
 }
 
 /** A task list: the checklist card, live. */
