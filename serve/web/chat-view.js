@@ -179,9 +179,11 @@ class Answer extends Component {
     this.onCopy = async (b) => {
       const box = b.closest("[data-copy]"), m = this.props.m;
       const t = m.tools && m.tools[+box.dataset.tool], copy = box.dataset.copy;
-      const chat = S.chats.find((c) => c.messages.includes(m));
-      if (!t || !chat) return;
+      // (the open chat first: an incognito one is in no list)
+      const chat = [S.current, ...S.chats].find((c) => c && c.messages.includes(m));
+      if (!t) return;
       t.diffs = t.diffs || {};
+      if (!chat) { t.diffs[copy] = {open: true, error: "This chat isn't open any more: open it again to see its copies."}; this.paint(); return; }
       if (b.dataset.a === "copy-diff") {
         const d = t.diffs[copy];
         if (d && d.lines) { d.open = !d.open; this.paint(); return; }
