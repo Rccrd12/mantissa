@@ -157,13 +157,13 @@ def bare_config_name(stem: str) -> str:
 
 
 def config_files(root) -> list:
-    """The models' configs in a folder (not the <config>.shared-settings.json beside each): mantissa-*.json, and a
-    maya-*.json from before the rename where no mantissa- config of that name is there."""
+    """The models' configs in a folder (not the <config>.shared-settings.json or <config>.chat-start.json beside each):
+    mantissa-*.json, and a maya-*.json from before the rename where no mantissa- config of that name is there."""
     from pathlib import Path
     found, seen = [], set()
     for prefix in CONFIG_PREFIXES:
         for p in sorted(Path(root).glob(prefix + "*.json")):
-            if p.name.endswith(".shared-settings.json"):
+            if p.name.endswith((".shared-settings.json", ".chat-start.json")):
                 continue
             bare = bare_config_name(p.stem)
             if bare not in seen:

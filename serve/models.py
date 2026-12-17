@@ -1010,7 +1010,7 @@ def delete_plan(root: Path, path: Path) -> dict:
 
 def delete(root: Path, path: Path, files: bool = False) -> dict:
     """The config at `path` off the list: it, its start scripts, the settings kept beside it (.prev,
-    .shared-settings.json); with `files`, delete_plan's files first (a file that cannot be deleted keeps the config,
+    .shared-settings.json, the chats' start); with `files`, delete_plan's files first (a file that cannot be deleted keeps the config,
     and says which).  {"deleted", "freed" (bytes), "drafter_users" (always [] now: a drafter another model drafts with
     stays)}."""
     path = Path(path)
@@ -1040,7 +1040,8 @@ def delete(root: Path, path: Path, files: bool = False) -> dict:
         if errors:
             raise OSError("could not delete " + "; ".join(errors) + " - the model stays on the list")
     for p in (path, path.with_name(f"run-{path.stem}.sh"), path.with_name(f"run-{path.stem}.bat"),
-              path.with_name(path.name + ".prev"), path.with_name(path.stem + ".shared-settings.json")):
+              path.with_name(path.name + ".prev"), path.with_name(path.stem + ".shared-settings.json"),
+              path.with_name("." + path.stem + ".chat-start.json")):
         try:
             p.unlink()
         except FileNotFoundError:

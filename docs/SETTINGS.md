@@ -134,7 +134,7 @@ answer with it on and off, and only the new text read.
 
 Every new chat opens with the same start: its system prompt, the tools and the thinking level. The server finds it,
 and the Qwen engine keeps it in RAM once read, so every new chat goes on from it instead of reading it again, whatever
-conversation ran in between. The app's chat start is saved next to the model's config (`<config>.chat-start.json`) and
+conversation ran in between. The app's chat start is saved next to the model's config (`.<config>.chat-start.json`) and
 read while the model loads. Another system prompt, other tools or another thinking level is another start; the engine
 keeps four, the least recently used leaving first.
 

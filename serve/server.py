@@ -9100,7 +9100,8 @@ def main() -> int:
         svc.trained_context = models.QWEN_TRAINED_CONTEXT   # (1M natively; the engine tested up to 256K: "untested")
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
-        svc.start_path = str(Path(a.config).with_suffix("")) + ".chat-start.json"
+        # (a dot first: the configs are mantissa-*.json, and a file of that name beside them was taken for one)
+        svc.start_path = str(Path(a.config).with_name("." + Path(a.config).stem + ".chat-start.json"))
         try:
             svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")))
             if svc.shared:

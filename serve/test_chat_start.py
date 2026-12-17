@@ -162,5 +162,17 @@ class ChatStart(unittest.TestCase):
         self.assertEqual(fresh.saved_start()["system"][0]["content"], "Answer in Italian.\n\n" + MATH)
 
 
+class NotAConfig(unittest.TestCase):
+    def test_the_saved_start_is_not_taken_for_a_models_config(self):
+        # (2.0.5 test: mantissa-qwen4-35b.chat-start.json beside the config stopped the start: "the pack is missing")
+        sys.path.insert(0, str(ROOT / "tools"))
+        import mantissa_names as N
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("mantissa-qwen4-35b.json", ".mantissa-qwen4-35b.chat-start.json",
+                         "mantissa-qwen4-35b.chat-start.json", "mantissa-qwen4-35b.shared-settings.json"):
+                (Path(d) / name).write_text("{}", encoding="utf-8")
+            self.assertEqual([p.name for p in N.config_files(d)], ["mantissa-qwen4-35b.json"])
+
+
 if __name__ == "__main__":
     unittest.main()
