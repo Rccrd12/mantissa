@@ -378,6 +378,67 @@ __global__ void k_idx_scores(const float* __restrict__ q, const __half* __restri
     if (lane == 0) sc[p] = tot;
 }
 
+// the indexer's top k on the GPU, as the host's nth_element did it: keep[p] = 1 for the k highest scores, ties by the
+// lower position.  One block: a radix select over the scores' bits (8 bits a pass) finds the k-th score, then the
+// scores equal to it are kept in position order until k.  No copy to the host and no wait.
+__device__ __forceinline__ uint32_t f_key(float f) {
+    if (f == 0.0f) f = 0.0f;   // (-0 and +0 compare equal)
+    const uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__global__ void k_topk_keep(const float* __restrict__ sc, int n, int k, uint8_t* __restrict__ keep) {
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_prefix, s_mask, s_need, s_base;
+    if (threadIdx.x == 0) { s_prefix = 0; s_mask = 0; s_need = (uint32_t) k; }
+    __syncthreads();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        const uint32_t prefix = s_prefix, mask = s_mask;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const uint32_t key = f_key(sc[i]);
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {   // the digit holding the need-th highest, from the top
+            uint32_t need = s_need, d = 255;
+            for (;; --d) {
+                if (hist[d] >= need || d == 0) break;
+                need -= hist[d];
+            }
+            s_need = need;
+            s_prefix = prefix | (d << shift);
+            s_mask = mask | (255u << shift);
+        }
+        __syncthreads();
+    }
+    const uint32_t thr = s_prefix, eq_keep = s_need;   // (keys above thr all kept; eq_keep of those equal to it)
+    if (threadIdx.x == 0) s_base = 0;
+    __syncthreads();
+    for (int c = 0; c < n; c += blockDim.x) {
+        const int i = c + threadIdx.x;
+        const uint32_t key = i < n ? f_key(sc[i]) : 0u;
+        const bool eq = i < n && key == thr;
+        // this thread's rank among the equal ones of the chunk: warp ballots, then the warps before it
+        const unsigned bal = __ballot_sync(0xffffffffu, eq);
+        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+        __shared__ uint32_t wsum[32];
+        if (lane == 0) wsum[warp] = __popc(bal);
+        __syncthreads();
+        uint32_t before = s_base;
+        for (int w = 0; w < warp; ++w) before += wsum[w];
+        before += __popc(bal & ((1u << lane) - 1u));
+        if (i < n) keep[i] = (uint8_t) (key > thr || (eq && before < eq_keep));
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t tot = 0;
+            for (int w = 0; w < (int) (blockDim.x >> 5); ++w) tot += wsum[w];
+            s_base += tot;
+        }
+        __syncthreads();
+    }
+}
+
 // ---- the model file ---------------------------------------------------------------------------------------------------
 
 // A model in one GGUF file or split in several ("-00001-of-00002.gguf"): the metadata of the first, every part's
@@ -491,6 +552,7 @@ struct Engine {
     int H = 0, DK = 0, DV = 0, R = 3, C = 0;          // DeltaProduct: heads, key / value dims, updates, conv channels
     int n_expert = 0, n_used = 0, latent = 0;
     int idx_heads = 0, idx_dim = 0, idx_top_k = 0;
+    bool host_topk = env_on("NEMO_HOST_TOPK", false);   // (=1: the indexer's top k on the host, as before - an A/B arm)
     float eps = 1e-5f, ln_eps = 1e-6f, decay_min = 0.0f, w_scale = 1.0f;
     bool w_norm = true, bias_on_logits = false;
     std::vector<Layer> L;
@@ -1248,6 +1310,10 @@ struct Engine {
         CK(cudaMemsetAsync(t5, 0, (size_t) idx_heads * 4, s));
         k_axpy<<<nblk(idx_heads), TB, 0, s>>>(t5, t3, sc, idx_heads);
         k_idx_scores<<<nblk((long) n_pos * 32), TB, 0, s>>>(t2, l.IKc, t5, iscores, idx_heads, idx_dim, n_pos);
+        if (!host_topk) {
+            k_topk_keep<<<1, 1024, 0, s>>>(iscores, n_pos, idx_top_k, keep);
+            return keep;
+        }
         CK(cudaMemcpyAsync(h_iscores.data(), iscores, (size_t) n_pos * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
         std::vector<int> ord(n_pos);
