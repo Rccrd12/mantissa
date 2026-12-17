@@ -12,6 +12,7 @@ import {UpdateCard} from "./update-card.js";
 import {SavedSheet, SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
 import {ChatPage} from "./chat-view.js";
 import {loadTurbo} from "./turbo.js";
+import {installTips} from "./tip.js";
 import {SettingsDialog} from "./settings.js";
 import {MonitorPage} from "./monitor.js";
 import {ModelsPage} from "./models.js";
@@ -113,6 +114,7 @@ if (startQuestion) history.replaceState(null, "", location.pathname + location.h
 S.current = newChatObj();
 await inlineSprite();
 render(html`<${App}/>`, document.getElementById("app"));
+installTips();
 route();
 whenHealth(() => updateCtxMeter());
 loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); return loadHealth(); }).then(loadMcp).then(() => {
