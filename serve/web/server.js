@@ -170,7 +170,7 @@ export async function loadMcp() {
   if ((S.mcp.servers || []).some((s) => s.status === "starting")) mcpRetry = setTimeout(loadMcp, 3000);
 }
 export const mcpOn = () => P.mcp !== false && S.mcp.tools > 0;
-// the web search (Settings › Tools, off by default as in Lumo): a server that has it (serve/websearch.py)
+// the web search (Settings › Tools, off by default): a server that has it (serve/websearch.py)
 export const webOn = () => !!P.web_search && !!(S.health && S.health.web_search);
 
 // ------------------------------------------------------------------ the context size (a reload of the model)

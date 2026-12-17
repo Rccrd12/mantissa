@@ -1,8 +1,8 @@
-"""serve/test_websearch.py - the web app's web search (serve/websearch.py, ported from Lumo's web_search.rs): Bing's and
+"""serve/test_websearch.py - the web app's web search (serve/websearch.py): Bing's and
 Bing News' pages read, results that ignore the question told apart, pages turned into ranked passages, only public
 addresses opened, the search services with the user's key (asked first, the free search when they fail, the key never
 shown to a page), and the tool loop running web_search for a request that asks (`"strata_web"`) with no MCP server.
-No network: the engines' pages are the samples Lumo's tests keep.
+No network: the engines' pages are samples kept in the tests.
 
     python -m unittest serve.test_websearch -v
 """

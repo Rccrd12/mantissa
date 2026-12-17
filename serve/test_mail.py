@@ -1,4 +1,4 @@
-"""serve/test_mail.py - messages typed while an answer runs (Lumo's "at the next step"): the web app's request carries a
+"""serve/test_mail.py - messages typed while an answer runs ("at the next step"): the web app's request carries a
 key (`strata_mail`), each message is POSTed to /v1/strata/mail, and the next tool round gives it to the model after the
 last tool's result; one taken back before then never goes; an answer that ended takes none.
 
