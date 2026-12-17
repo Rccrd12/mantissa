@@ -373,8 +373,12 @@ public:
         }
         for (size_t i = 0; i < parts_.size(); ++i)
             for (const auto& t : parts_[i]->tensors()) {
-                if (!by_name_.emplace(t.name, &t).second) die(path + ": tensor " + t.name + " in two parts");
-                part_of_[&t] = (int) i;
+                // some GGUFs write every shape with four dims, padded with trailing 1s: keep the real ones
+                infos_.push_back(t);
+                strata::TensorInfo& c = infos_.back();
+                while (c.shape.size() > 1 && c.shape.back() == 1) c.shape.pop_back();
+                if (!by_name_.emplace(c.name, &c).second) die(path + ": tensor " + c.name + " in two parts");
+                part_of_[&c] = (int) i;
             }
     }
     const strata::TensorInfo* find(const std::string& name) const {
@@ -387,6 +391,7 @@ public:
 
 private:
     std::vector<std::unique_ptr<strata::GgufFile>> parts_;
+    std::deque<strata::TensorInfo> infos_;   // stable addresses
     std::unordered_map<std::string, const strata::TensorInfo*> by_name_;
     std::unordered_map<const strata::TensorInfo*, int> part_of_;
 };
