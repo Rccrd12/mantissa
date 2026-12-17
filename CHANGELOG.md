@@ -9,7 +9,7 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.5 (unreleased)
 
-**The model works on copies of your files.** As in Lumo, each chat has a folder of its own: the model copies a file
+**The model works on copies of your files.** Each chat has a folder of its own: the model copies a file
 or a folder of this PC into it, then reads, searches and changes the copies, never the originals. Under the answer each
 changed copy shows its differences and **Write it over the original**, which is the only way a change reaches your file.
 To see what a folder holds, the model lists it by name, sizes and dates, without copying anything; it copies only the
@@ -18,13 +18,16 @@ Keys, passwords, browser profiles, network paths and Mantissa's own folder are n
 copies only with Settings › Use on your phone › Files on this PC on, and a PIN, a password or the API key set. The folder
 goes with its chat.
 
-**The model runs commands, after your click.** On Windows, when it needs to run a script or a program, the chat shows the command and asks: Deny, Allow, or Allow for this chat. It runs in a sandbox that sees only the chat's folder of copies, without the internet unless the command asks for it, and that one is asked every time. The files it makes show under the answer like the others. A command has no short time limit: while it runs its card shows Stop. It may use
+**The model runs commands, after your click.** On Windows, when it needs to run a script or a program, the chat
+shows the command and asks: Deny, Allow, or Allow for this chat. It runs in a sandbox that sees only the chat's folder
+of copies, without the internet unless the command asks for it, and that one is asked every time. The files it makes
+show under the answer like the others. A command has no short time limit: while it runs its card shows Stop. It may use
 the RAM free when it starts, less 2 GB kept for Windows and the model.
 
 **Mantissa's own instructions can be turned off.** Settings › Global instructions has a switch for them, with one for
 the formulas, one for the cards and one for the files: off, the model gets no file tools and no commands.
 
-**Cards in the answers.** The chat draws Lumo's cards: checklists you tick, quizzes, bar and line charts, steps,
+**Cards in the answers.** The chat draws cards: checklists you tick, quizzes, bar and line charts, steps,
 side-by-side comparisons, a calculator with sliders, plots and timelines, beside the tips and warnings it already drew.
 The model learns them from the chat's own instructions (```mantissa-quiz and the like) and uses them unasked, in the user's language; a block it gets wrong stays as code.
 
@@ -33,9 +36,8 @@ Mantissa's VRAM with other programs' hatched, the RAM, and, only while experts a
 experts live there alone.
 
 **A sandbox for the commands models will run (Windows).** `mantissa-sandbox.exe` runs one command in an
-AppContainer, the way Lumo runs its local models' terminal: the chat's folder only, no internet unless allowed, none of
-the server's keys, stopped after its time with everything it started. `serve/sandbox.py` is the server's side. Nothing
-in the chat uses it yet: it is the base for the Agent mode.
+AppContainer: the chat's folder only, no internet unless allowed, none of the server's keys, stopped with everything it
+started. `serve/sandbox.py` is the server's side.
 
 **Tune for this PC compares DFlash 2 with the MTP drafter.** On the Models page the tuning now measures the other
 drafter too, each in an engine start of its own, the current one before and after it, and switches Drafting only when

@@ -38,7 +38,7 @@ FAKE = textwrap.dedent("""
 
 
 class Cards(unittest.TestCase):
-    def test_as_lumo_asks(self):
+    def test_who_is_asked(self):
         self.assertTrue(SB.needs_card("ask", False, False))         # Ask for approval: every command
         self.assertFalse(SB.needs_card("auto", False, False))       # Approve for me: none, it runs in the sandbox
         self.assertFalse(SB.needs_card("run", False, False))

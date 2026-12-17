@@ -1,11 +1,11 @@
 // Mantissa's text renderer: Lumo's (github.com/Rccrd12/Lumo, MIT, see
-// lumo/LICENSE), its Markdown and its TeX drawn as MathML, built into
+// vendor/LICENSE), its Markdown and its TeX drawn as MathML, built into
 // serve/web/text.js by build.mjs. md.js renders an answer through it.
-import { renderMarkdown } from "./lumo/views/markdown";
+import { renderMarkdown } from "./vendor/views/markdown";
 
-export { parseMarkdown, parseInline, renderMarkdown, safeWebUrl, checklistsIn } from "./lumo/views/markdown";
-export { renderMath } from "./lumo/views/math";
-export { MARKS, protect, scan } from "./lumo/views/scan";
+export { parseMarkdown, parseInline, renderMarkdown, safeWebUrl, checklistsIn } from "./vendor/views/markdown";
+export { renderMath } from "./vendor/views/math";
+export { MARKS, protect, scan } from "./vendor/views/scan";
 export { setCodeBlock } from "./shims/code";
 export { hydrate as hydrateCards } from "./shims/rich-index";
 

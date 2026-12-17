@@ -2,9 +2,9 @@
 
 How an answer's text is drawn in Mantissa's page: paragraphs, headings, lists, quotes, tables, GitHub's alerts
 (`> [!NOTE]`…), task lists (`- [ ]`), links and TeX (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`) drawn as MathML,
-with no math library. It is Lumo's (github.com/Rccrd12/Lumo, `windows/src/views`), MIT: see `lumo/LICENSE`.
+with no math library. It is Lumo's (github.com/Rccrd12/Lumo, `windows/src/views`), MIT: see `vendor/LICENSE`.
 
-- `lumo/` holds Lumo's files as they are in its repository (`views/markdown.ts`, `math.ts`, `scan.ts`, `dom.ts` and
+- `vendor/` holds Lumo's files as they are in its repository (`views/markdown.ts`, `math.ts`, `scan.ts`, `dom.ts` and
   `icons.ts` from commit 4970ae4; the cards in `views/rich/` with `core/checklists.ts`, `expr.ts` and `clip.ts` from
   commit 4844ca0).
 - `shims/` stand for the parts of Lumo's app those files import: its i18n (English only here), its Rust bridge
@@ -23,7 +23,7 @@ with no math library. It is Lumo's (github.com/Rccrd12/Lumo, `windows/src/views`
 - The page's styles are in `serve/web/text.css`; the math rules come from Lumo's `06-markdown.css`. The math font is
   Latin Modern Math (`serve/web/fonts/latinmodern-math.woff2`, Lumo's OTF in a WOFF2 wrapper, GUST Font License).
 
-To take a newer Lumo: copy its files over the ones in `lumo/`, then
+To take a newer Lumo: copy its files over the ones in `vendor/`, then
 
     npm i --no-save esbuild   # once, here
     node build.mjs

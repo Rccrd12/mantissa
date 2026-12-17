@@ -1,12 +1,12 @@
 // Mantissa's own plot card, for a ```mantissa-plot block: Lumo reads the block and works out the curves
-// (lumo/views/rich/calc.ts parsePlot, tracePlot, notablePoints), this file draws them in the page's own look, the
+// (vendor/views/rich/calc.ts parsePlot, tracePlot, notablePoints), this file draws them in the page's own look, the
 // Monitor's: an SVG in the page's colours and fonts, sharp at any size and in both themes, a grid both ways, the
 // axes' numbers in the mono face, the reading under the pointer in a small pill, and
 // each input a slider, the regions shaded in their colours; a drag moves the plane, Ctrl and the wheel, a pinch, a
 // double click or its buttons zoom it.
-import { h } from "../lumo/views/dom";
-import { equalView, notablePoints, regionShape, roundStep, texName, tracePlot, type Plot, type NotablePoint, type View } from "../lumo/views/rich/calc";
-import { remember, type RichContext } from "../lumo/views/rich/index";
+import { h } from "../vendor/views/dom";
+import { equalView, notablePoints, regionShape, roundStep, texName, tracePlot, type Plot, type NotablePoint, type View } from "../vendor/views/rich/calc";
+import { remember, type RichContext } from "../vendor/views/rich/index";
 
 const NS = "http://www.w3.org/2000/svg";
 /** The curves' colours: the page's tokens, the accent first (mt-plot__c0…c5 in text.css). */

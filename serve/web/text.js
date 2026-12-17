@@ -1,5 +1,5 @@
 // Mantissa's text renderer: Markdown and TeX (as MathML), from Lumo - github.com/Rccrd12/Lumo, MIT
-// (Copyright (c) 2026 Louis Raillé, Riccardo Gentili; serve/text/lumo/LICENSE). Built by serve/text/build.mjs: don't edit, rebuild.
+// (Copyright (c) 2026 Louis Raillé, Riccardo Gentili; serve/text/vendor/LICENSE). Built by serve/text/build.mjs: don't edit, rebuild.
 var __defProp = Object.defineProperty;
 var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
 var __publicField = (obj, key, value) => __defNormalProp(obj, typeof key !== "symbol" ? key + "" : key, value);
@@ -42,7 +42,7 @@ function dayMonth(month, day) {
   return `${MONTHS[month] ?? ""} ${day}`;
 }
 
-// lumo/views/dom.ts
+// vendor/views/dom.ts
 var bindings = /* @__PURE__ */ new Set();
 var sincePrune = 0;
 function read(node2, attr) {
@@ -134,7 +134,7 @@ function svg(path, size = 14, opts = {}) {
   return el2;
 }
 
-// lumo/views/icons.ts
+// vendor/views/icons.ts
 var ICONS = {
   // minus (stroke): hides the island into its edge
   minus: "M6.5 12h11",
@@ -265,7 +265,7 @@ var ICONS = {
   terminal: "M4.5 7l5 5-5 5M12 17.5h7.5"
 };
 
-// lumo/views/math.ts
+// vendor/views/math.ts
 var SYMBOLS = {
   // Greek
   alpha: "\u03B1",
@@ -2065,7 +2065,7 @@ function alignCell(el2, align) {
   return el2;
 }
 
-// lumo/views/scan.ts
+// vendor/views/scan.ts
 var MARK_BASE = 57344;
 var MARK_LAST = 63743;
 var MARKS = MARK_LAST - MARK_BASE + 1;
@@ -2212,7 +2212,7 @@ function blankFences(text) {
   }).join("\n");
 }
 
-// lumo/core/checklists.ts
+// vendor/core/checklists.ts
 var TASK = /^([ \t]*)[-*+][ \t]+\[([ xX])\][ \t]+(\S.*)$/;
 var MAX_ITEMS = 60;
 function taskItem(line) {
@@ -2276,7 +2276,7 @@ function scopeMessage(scope) {
 // shims/state.ts
 var State = { mode: "expanded" };
 
-// lumo/views/rich/resize.ts
+// vendor/views/rich/resize.ts
 var SETTLE_MS = 140;
 var dragging = false;
 var draggedAt = 0;
@@ -2318,7 +2318,7 @@ function onResize(el2, fit) {
   return watch;
 }
 
-// lumo/views/rich/steps.ts
+// vendor/views/rich/steps.ts
 var STEPS_STRINGS = {
   previous: N_("Previous step"),
   next: N_("Next step"),
@@ -2616,7 +2616,7 @@ function navButton(icon2, label, onClick) {
   return h("button", { class: "rc-nav", title: label, "aria-label": label, onclick: onClick }, icon2);
 }
 
-// lumo/views/rich/cards.ts
+// vendor/views/rich/cards.ts
 var CARDS_STRINGS = {
   count: N_("{count} cards"),
   next: N_("Next card"),
@@ -2835,7 +2835,7 @@ function renderCards(cards2, ctx, key) {
   return el2;
 }
 
-// lumo/core/expr.ts
+// vendor/core/expr.ts
 var ExprError = class extends Error {
   constructor(message) {
     super(message);
@@ -3176,7 +3176,7 @@ function normalizeName(text) {
   return /^[A-Za-z_][A-Za-z0-9_]*'*$/.test(s) ? s : null;
 }
 
-// lumo/views/rich/calc.ts
+// vendor/views/rich/calc.ts
 function compile2(source) {
   return compile(fromTeX(source));
 }
@@ -4431,7 +4431,7 @@ function renderPlot(plot, ctx, key) {
   return el2;
 }
 
-// lumo/views/rich/quiz.ts
+// vendor/views/rich/quiz.ts
 var QUIZ_STRINGS = {
   hint: N_("Pick an answer \xB7 keys 1\u2013{n}"),
   answer: N_("Answer {letter}"),
@@ -4748,7 +4748,7 @@ function holdsFocus2(el2) {
   return false;
 }
 
-// lumo/core/clip.ts
+// vendor/core/clip.ts
 function clipUnits(text, max) {
   if (text.length <= max) return text;
   const end = Math.max(0, max);
@@ -4756,7 +4756,7 @@ function clipUnits(text, max) {
   return text.slice(0, code >= 55296 && code <= 56319 ? end - 1 : end);
 }
 
-// lumo/views/rich/chart.ts
+// vendor/views/rich/chart.ts
 var CHART_STRINGS = {
   bars: N_("Bars"),
   lines: N_("Lines"),
@@ -5243,7 +5243,7 @@ function renderTable(chart) {
   return h("div", { class: "rc-chart-table" + (chart.kind === "line" ? " across" : "") }, table);
 }
 
-// lumo/views/rich/timeline.ts
+// vendor/views/rich/timeline.ts
 var TIMELINE_STRINGS = {
   hint: N_("Click a point to read what happened \xB7 \u2190 \u2192 to move"),
   previous: N_("Previous event"),
@@ -5762,7 +5762,7 @@ function chatChecklists(_id) {
 function setChatChecklists(_id, _checklists) {
 }
 
-// lumo/views/rich/checklist.ts
+// vendor/views/rich/checklist.ts
 var CHECKLIST_STRINGS = {
   done: N_("Completed \xB7 {done}/{total}"),
   moved: N_("Updated below"),
@@ -5899,7 +5899,7 @@ function listMarkdown(list, done) {
   return (list.title ? [list.title, ...lines2] : lines2).join("\n");
 }
 
-// lumo/views/rich/callout.ts
+// vendor/views/rich/callout.ts
 var CALLOUT_STRINGS = {
   note: N_("Note"),
   tip: N_("Tip"),
@@ -5942,7 +5942,7 @@ function renderImage(alt, url, _before) {
   return h("div", { class: "md-p md-image-link" }, a);
 }
 
-// lumo/views/rich/index.ts
+// vendor/views/rich/index.ts
 var CALLOUT_TYPES = ["note", "tip", "important", "warning", "caution"];
 var RICH_KINDS = ["steps", "cards", "calc", "plot", "quiz", "chart", "timeline", "checklist"];
 var RICH_STRINGS = {
@@ -6427,7 +6427,7 @@ function hydrate(root) {
   }
 }
 
-// lumo/views/markdown.ts
+// vendor/views/markdown.ts
 var STRINGS = {
   copy: N_("Copy"),
   copied: N_("Copied")

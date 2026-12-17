@@ -1,6 +1,6 @@
 // What Lumo's markdown.ts takes from views/rich: GitHub's alerts and Lumo's
 // cards (```lumo-steps, -cards, -calc, -plot, -quiz, -chart, -timeline and
-// -checklist, and task lists), Lumo's own files in lumo/views/rich.
+// -checklist, and task lists), Lumo's own files in vendor/views/rich.
 //
 // Mantissa's page keeps an answer's HTML, not its nodes (entry.ts
 // markdownHtml), and a card lives by its listeners: so a card that can be read
@@ -10,18 +10,18 @@
 // costs nothing but the drawing. A block no card can read is still the code it
 // was written as. A ```diff block is a code block, and a line that is only an
 // image a link to it (the page loads nothing by itself).
-import { h } from "../lumo/views/dom";
-import { parseChecklist, type Checklist } from "../lumo/core/checklists";
-import * as rich from "../lumo/views/rich/index";
-import { parseSteps } from "../lumo/views/rich/steps";
-import { parseCards } from "../lumo/views/rich/cards";
-import { parseCalc, parsePlot } from "../lumo/views/rich/calc";
-import { parseQuiz } from "../lumo/views/rich/quiz";
-import { parseChart } from "../lumo/views/rich/chart";
-import { parseTimeline } from "../lumo/views/rich/timeline";
+import { h } from "../vendor/views/dom";
+import { parseChecklist, type Checklist } from "../vendor/core/checklists";
+import * as rich from "../vendor/views/rich/index";
+import { parseSteps } from "../vendor/views/rich/steps";
+import { parseCards } from "../vendor/views/rich/cards";
+import { parseCalc, parsePlot } from "../vendor/views/rich/calc";
+import { parseQuiz } from "../vendor/views/rich/quiz";
+import { parseChart } from "../vendor/views/rich/chart";
+import { parseTimeline } from "../vendor/views/rich/timeline";
 import { renderMantissaPlot } from "../mantissa/plot";
 
-export { renderCallout } from "../lumo/views/rich/callout";
+export { renderCallout } from "../vendor/views/rich/callout";
 export { renderImage } from "./rich-image";
 export const CALLOUT_TYPES = rich.CALLOUT_TYPES;
 export type CalloutType = rich.CalloutType;

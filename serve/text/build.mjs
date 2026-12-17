@@ -1,5 +1,5 @@
 // Builds serve/web/text.js, Mantissa's text renderer, from Lumo's sources in
-// lumo/ (copied as they are in Lumo's repo) and the shims that stand for the
+// vendor/ (copied as they are in Lumo's repo) and the shims that stand for the
 // parts of Lumo's app they import. The few changes to markdown.ts are made
 // here, each one checked, so a newer copy of Lumo's files drops in as it is.
 //
@@ -51,16 +51,16 @@ const PATCHES = [
    'const a = h("a", { class: "md-link", href: url, title: url, target: "_blank", rel: "noopener noreferrer" });'],
 ];
 
-const lumo = {
-  name: "lumo",
+const vendor = {
+  name: "vendor",
   setup(b) {
     b.onResolve({ filter: /^\.\.?\// }, (args) => {
-      if (args.importer.startsWith(join(here, "lumo")) && shims[args.path]) return { path: join(here, shims[args.path]) };
+      if (args.importer.startsWith(join(here, "vendor")) && shims[args.path]) return { path: join(here, shims[args.path]) };
       const p = resolve(args.resolveDir, args.path);
       return { path: /\.(?:[cm]?[jt]s|css)$/.test(p) ? p : `${p}.ts` };
     });
     // The plot's numbers, drawn on its canvas: a size up, as the cards' text in cards.css (Mantissa's chat is larger)
-    b.onLoad({ filter: /lumo[\\/]views[\\/]rich[\\/]calc\.ts$/ }, (args) => {
+    b.onLoad({ filter: /vendor[\\/]views[\\/]rich[\\/]calc\.ts$/ }, (args) => {
       let src = readFileSync(args.path, "utf8");
       for (const [from, to] of [["g.font = `500 9.5px ${fontFamily(g)}`;", "g.font = `500 11px ${fontFamily(g)}`;"],
                                 ["g.font = `500 10px ${fontFamily(g)}`;", "g.font = `500 11.5px ${fontFamily(g)}`;"]]) {
@@ -69,7 +69,7 @@ const lumo = {
       }
       return { contents: src, loader: "ts" };
     });
-    b.onLoad({ filter: /lumo[\\/]views[\\/]markdown\.ts$/ }, (args) => {
+    b.onLoad({ filter: /vendor[\\/]views[\\/]markdown\.ts$/ }, (args) => {
       let src = readFileSync(args.path, "utf8");
       for (const [from, to] of PATCHES) {
         if (src.split(from).length !== 2) throw new Error(`markdown.ts changed, patch no longer applies: ${from}`);
@@ -87,18 +87,18 @@ await build({
   format: "esm",
   target: "es2020",
   outfile: out,
-  plugins: [lumo],
+  plugins: [vendor],
   loader: { ".css": "empty" },   // (the cards' styles: cards.css, below)
   legalComments: "inline",
   banner: {
     js: "// Mantissa's text renderer: Markdown and TeX (as MathML), from Lumo - github.com/Rccrd12/Lumo, MIT\n" +
-      "// (Copyright (c) 2026 Louis Raillé, Riccardo Gentili; serve/text/lumo/LICENSE). Built by serve/text/build.mjs: don't edit, rebuild.",
+      "// (Copyright (c) 2026 Louis Raillé, Riccardo Gentili; serve/text/vendor/LICENSE). Built by serve/text/build.mjs: don't edit, rebuild.",
   },
   logLevel: "warning",
 });
 console.log(`wrote ${out}`);
 
-// The cards' styles, Lumo's (lumo/views/rich/*.css) in Mantissa's colours: serve/web/cards.css. Lumo's island is dark
+// The cards' styles, Lumo's (vendor/views/rich/*.css) in Mantissa's colours: serve/web/cards.css. Lumo's island is dark
 // and blue; the page has a light theme and a violet accent, so each colour Lumo writes becomes the page's token for
 // the same role (white ink and its washes the page's ink, Lumo's blue the accent), each one checked.
 const CSS = ["rich", "checklist", "steps", "cards", "calc", "quiz", "chart", "timeline"];
@@ -120,7 +120,7 @@ const COLOURS = [
   [/#3f444c\b/gi, "var(--st-line-strong)"],
 ];
 let css = "/* serve/web/cards.css - the cards in the answers: Lumo's (github.com/Rccrd12/Lumo, windows/src/views/rich, MIT), " +
-  "in the page's colours.\n   Built by serve/text/build.mjs from serve/text/lumo/views/rich/*.css: don't edit, rebuild. */\n";
+  "in the page's colours.\n   Built by serve/text/build.mjs from serve/text/vendor/views/rich/*.css: don't edit, rebuild. */\n";
 // rich.css: Mantissa's alerts keep the page's own look (text.css), so their rules stay out; the accent is the page's
 const CSS_PATCHES = {
   rich: [
@@ -130,7 +130,7 @@ const CSS_PATCHES = {
   ],
 };
 for (const name of CSS) {
-  let src = readFileSync(join(here, "lumo", "views", "rich", `${name}.css`), "utf8");
+  let src = readFileSync(join(here, "vendor", "views", "rich", `${name}.css`), "utf8");
   for (const [from, to] of CSS_PATCHES[name] || []) {
     const next = src.replace(from, to);
     if (next === src) throw new Error(`${name}.css changed, patch no longer applies: ${from}`);

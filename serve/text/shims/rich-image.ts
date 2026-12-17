@@ -1,5 +1,5 @@
 // Lumo downloads a line that is only an image; in Mantissa it is a link to it, so the page loads nothing by itself.
-import { h } from "../lumo/views/dom";
+import { h } from "../vendor/views/dom";
 
 export const MAX_PER_ANSWER = 8;
 
