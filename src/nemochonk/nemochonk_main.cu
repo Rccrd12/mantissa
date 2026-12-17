@@ -483,7 +483,7 @@ struct Engine {
     std::vector<uint64_t> slot_used;
     std::unordered_map<int, int> slot_of;
     uint64_t tick = 0;
-    long hits = 0, misses = 0, cpu_experts = 0;
+    long hits = 0, misses = 0, cpu_experts = 0, staged_experts = 0;
     // the CPU lane: an expert the cache doesn't hold is computed by the CPU from the mapped file (RAM, or the SSD
     // through the page cache) while the GPU runs the cached ones; the cache takes in at most admit_max of them a token,
     // the ones picked more often than the slot they replace (freq: picks per layer and expert)
@@ -499,6 +499,10 @@ struct Engine {
     float *x_b = nullptr, *mix_b = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr, *ba = nullptr, *bb = nullptr,
           *bg = nullptr, *bo = nullptr, *bup = nullptr;   // (the batched projections' inputs and outputs)
     std::vector<int> pick_rank;   // [t][expert]: where the token's picks put it
+    // a batch's experts that several of its tokens picked and the cache doesn't hold: copied once into a staging
+    // slot and run on the GPU for all those tokens (a copy costs about what the CPU lane takes for one token)
+    uint8_t* stage = nullptr;
+    int n_stage = 0, stage_min = 3;
     std::vector<g4cpu::Q8> q_lat_b;
     std::vector<g4cpu::Q8> q_hid;
     std::vector<std::vector<float>> hid, dout;
@@ -773,6 +777,11 @@ struct Engine {
         h_iscores.resize(max_ctx);
         h_keep.resize(max_ctx);
         CK(cudaMalloc(&keep, max_ctx));
+        // the staging slots (NEMO_STAGE, 48 by default; 0: the CPU lane alone for a batch's experts)
+        n_stage = 48;
+        if (const char* v = std::getenv("NEMO_STAGE")) n_stage = std::max(0, std::atoi(v));
+        if (const char* v = std::getenv("NEMO_STAGE_MIN")) stage_min = std::max(2, std::atoi(v));
+        if (n_stage > 0) CK(cudaMalloc(&stage, (size_t) n_stage * slot_bytes));
         // the expert cache: what --cache-gb asks, else the free VRAM less 0.75 GB
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
@@ -813,7 +822,7 @@ struct Engine {
 
     // the counters, and with NEMO_PROFILE=1 where a token's time went
     void report() {
-        std::fprintf(stderr, "nemochonk: experts %ld hits, %ld copies, %ld on the CPU\n", hits, misses, cpu_experts);
+        std::fprintf(stderr, "nemochonk: experts %ld hits, %ld copies, %ld on the CPU, %ld staged\n", hits, misses, cpu_experts, staged_experts);
         if (prof && prof_tokens > 0)
             std::fprintf(stderr, "nemochonk: per token: GPU waits %.1f ms, routing %.2f ms, CPU lane %.1f ms, copies %.1f ms\n",
                          1e3 * t_wait / prof_tokens, 1e3 * t_route / prof_tokens, 1e3 * t_lane / prof_tokens,
@@ -1078,13 +1087,42 @@ struct Engine {
             }
         }
         if (prof) t_route += now_s() - tm;
+        // the experts several tokens picked: staged and run on the GPU (the most picked first)
+        std::vector<std::vector<std::pair<int, float>>> gpu_staged(T);
+        if (lane && n_stage > 0 && T > 1) {
+            std::vector<int> big;
+            for (int m = 0; m < (int) cpu.size(); ++m)
+                if ((int) cpu[m].second.size() >= stage_min) big.push_back(m);
+            std::stable_sort(big.begin(), big.end(), [&](int a, int b) { return cpu[a].second.size() > cpu[b].second.size(); });
+            if ((int) big.size() > n_stage) big.resize(n_stage);
+            std::vector<char> staged(cpu.size(), 0);
+            const double tc = prof ? now_s() : 0;
+            for (int k = 0; k < (int) big.size(); ++k) {
+                const int m = big[k], e = cpu[m].first;
+                uint8_t* d = stage + (size_t) k * slot_bytes;
+                CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s));
+                CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
+                for (const auto& [t, w] : cpu[m].second) gpu_staged[t].emplace_back(k, w);
+                staged[m] = 1;
+                staged_experts += (long) cpu[m].second.size();
+            }
+            if (prof) t_copy += now_s() - tc;
+            if (!big.empty()) {
+                std::vector<std::pair<int, std::vector<std::pair<int, float>>>> rest;
+                for (int m = 0; m < (int) cpu.size(); ++m)
+                    if (!staged[m]) rest.push_back(std::move(cpu[m]));
+                cpu.swap(rest);
+            }
+        }
         for (int t = 0; t < T; ++t) {
             float* lt = lat_b + (size_t) t * latent;
             float* ac = acc_b + (size_t) t * latent;
             CK(cudaMemsetAsync(ac, 0, (size_t) latent * 4, s));
             k::native_quantize_q8_1(lt, q8, latent, 1, s);   // (one quantization of the latent for every expert's up)
-            for (const auto& [sl, w] : gpu[t]) {
-                const uint8_t* d = slots + (size_t) sl * slot_bytes;
+            for (int g = 0; g < (int) (gpu[t].size() + gpu_staged[t].size()); ++g) {
+                const bool cached = g < (int) gpu[t].size();
+                const auto [sl, w] = cached ? gpu[t][g] : gpu_staged[t][g - gpu[t].size()];
+                const uint8_t* d = (cached ? slots : stage) + (size_t) sl * slot_bytes;
                 k::native_mmvq(l.up_type, d, q8, t3, latent, l.n_ff_exp, 1, s);
                 k_relu2<<<nblk(l.n_ff_exp), TB, 0, s>>>(t3, l.n_ff_exp);
                 mv_raw(d + l.up_bytes, l.dn_type, l.n_ff_exp, latent, t3, t4);
@@ -1135,7 +1173,7 @@ struct Engine {
     void step_batch(const int* toks, int T, int p, bool want_logits) {
         if (T < 1 || T > TMAX) die("a batch of " + std::to_string(T) + " tokens");
         if (p + T > max_ctx) die("past --max-context");
-        admit_left = admit_max;
+        admit_left = admit_max * T;   // (a batch takes in as many as its tokens one by one would)
         prof_tokens += T;
         {
             std::vector<float> rows((size_t) T * n_stream * E);
