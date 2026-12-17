@@ -373,7 +373,7 @@ function Thread() {
       ? `Context at ${run.auto}%: compacting the chat before answering…` : "Compacting the chat…"}</div>` : null}
   </div>`;
 }
-// the line after the messages a summary stands for (Lumo's compactMark): what was said stays on screen, the model goes
+// the line after the messages a summary stands for: what was said stays on screen, the model goes
 // on from the summary, which opens under the line on a click
 function CompactMark({cp}) {
   const [open, setOpen] = useState(false);

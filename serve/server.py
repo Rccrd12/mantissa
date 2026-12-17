@@ -5944,7 +5944,7 @@ class ToolHub:
         return self.mcp.call(name, arguments, cancel)
 
 
-# Messages typed while an answer runs (Lumo's "at the next step", chat.rs step_mail): the web app sends a key with its
+# Messages typed while an answer runs ("at the next step"): the web app sends a key with its
 # request (`strata_mail`) and POSTs each message to /v1/strata/mail; at the end of the next tool round they go to the
 # model after the last tool's result, wrapped as MAIL_TAG says, and the stream says which went (`"mail"` event).  Those
 # still waiting when the answer ends are the page's to send as its next question.

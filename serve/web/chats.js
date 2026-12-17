@@ -241,7 +241,7 @@ export function userText(m) {
 // It ends every chat's system message, after the user's own instructions; the API's own clients never get it.
 export const MATH_NOTE = "Write math as $…$ or $$…$$ with standard LaTeX commands only: never macros defined in the " +
   "user's own files, even when quoting them.";
-// With the web search on (Settings › Tools), how to use it, as Lumo tells its local models (web_search.rs NOTE; the same
+// With the web search on (Settings › Tools), how to use it (the same
 // words as serve/websearch.py NOTE): after the math note, so the chat's own instructions still come first.
 export const WEB_NOTE = "Web search: web_search searches the web and gives you the best passages of the top pages with " +
   "their links; web_fetch reads a page. Search whenever the answer depends on current or specific facts, instead of " +
@@ -318,7 +318,7 @@ function assistantMessages(m) {
   return out;
 }
 
-// ------------------------------------------------------------------ messages typed while an answer runs (Lumo's queue)
+// ------------------------------------------------------------------ messages typed while an answer runs
 // Typed while the chat answers, a message waits over the box, "At the next step" (always: no separate queue).  With
 // tools on (MCP, the web search) it goes to the server at once (/v1/strata/mail) and enters at the answer's next step:
 // after the tool round that is running, the model reads it with the last result (MAIL, the server's words exactly).
@@ -380,11 +380,11 @@ function sendQueued(c) {
   setTimeout(send, 0);
 }
 
-// ------------------------------------------------------------------ compaction (Lumo's /compact: chat.rs compact)
+// ------------------------------------------------------------------ compaction
 // The chat's model sums up the conversation, and from the next question on it is sent the summary in place of the
 // messages it sums up (chat.compact = {upto, summary}: the first `upto` messages).  What was said stays on screen.  The
 // system message stays first and the same, so its cached prefix holds.  Auto: before a question, once the last answer
-// left the context AUTO_COMPACT_PCT full (Chat defaults › Compact by itself, on by default as in Lumo).
+// left the context AUTO_COMPACT_PCT full (Chat defaults › Compact by itself, on by default).
 export const AUTO_COMPACT_PCT = 80;
 const COMPACT_SYSTEM = "You sum up a conversation between a user and an AI assistant so that the assistant can " +
   "continue it from the summary alone. Keep what matters to go on: the user's goal and requests, decisions made, facts, " +
@@ -897,7 +897,7 @@ export async function send() {
   if (S.reload) { toast("info", "The model is reloading", "Send it once it's back."); return; }
   if ((!S.draft.trim() && !S.attachments.length) || S.busy || S.compacting) return;
   const c = S.current;
-  // nearly full: the chat is compacted first, the question waiting in the box (Lumo's auto compaction)
+  // nearly full: the chat is compacted first, the question waiting in the box
   const pct = P.auto_compact !== false && S.editIndex == null ? lastAnswerPct(c) : null;
   if (pct != null && pct >= AUTO_COMPACT_PCT) {
     await compactChat(c, pct);

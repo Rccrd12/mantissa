@@ -1,4 +1,4 @@
-"""serve/websearch.py - the web search the web app's local models can use: web_search and web_fetch, as Lumo has them
+"""serve/websearch.py - the web search the web app's local models can use: web_search and web_fetch
 (src-tauri/src/web_search.rs, the free search: no key, no account, nothing to pay).
 
 Off until the user turns it on (Settings › Tools › Let the model search the web): the web app then asks for it with
@@ -140,7 +140,7 @@ class WebError(Exception):
 
 
 # ------------------------------------------------------------------------------------------------ the services with a key
-# a search service the user pays for or signed up to, with their own key (Lumo's web_search.rs Service): id -> name
+# a search service the user pays for or signed up to, with their own key: id -> name
 SERVICES = {"tavily": "Tavily", "brave": "Brave Search", "exa": "Exa"}
 SERVICE_TIMEOUT = 10.0        # they search and answer in one go
 SERVICE_FILE = "web-search.json"

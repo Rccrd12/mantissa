@@ -423,7 +423,7 @@ function Tools() {
 }
 
 // the search service with the user's own key that the web search always asks first, the free search staying the last
-// resort (Lumo's Settings > Security > Search service); its key is kept by the server, in web-search.json
+// resort; its key is kept by the server, in web-search.json
 const SERVICES = [{id: "", label: "Free"}, {id: "tavily", label: "Tavily"}, {id: "brave", label: "Brave Search"}, {id: "exa", label: "Exa"}];
 function SearchService() {
   const w = S.websearch, [key, setKey] = useState(""), [busy, setBusy] = useState(false);

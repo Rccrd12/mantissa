@@ -9,18 +9,18 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.5 (unreleased)
 
-**Long chats compact, as in Lumo.** Compact the chat (a chat's ⋯ menu, or the model menu) has the model sum up the
+**Long chats compact.** Compact the chat (a chat's ⋯ menu, or the model menu) has the model sum up the
 conversation; from the next question on it reads that summary in place of the messages it stands for, which stay on
 screen above a "Chat compacted" line that opens the summary. With the context over 80% full after an answer, the chat
 compacts by itself before the next question (Settings › Chat defaults › Compact by itself, on). The system message
 stays first and unchanged, so its cached prefix holds.
 
-**The local model can search the web, as in Lumo.** Settings › Tools › Let the model search the web (off by default, also
+**The local model can search the web.** Settings › Tools › Let the model search the web (off by default, also
 in the + menu) gives the chat's model `web_search` and `web_fetch` (serve/websearch.py, standard library only). A search
 goes to Bing with Bing News next to it, Wikipedia when neither answers; a Bing answer that ignored the question is asked
 again once. The top pages are read from the PC running Mantissa (public addresses only, never this machine or the home
 network, redirects included), cut into passages, ranked against the question (BM25), and the model gets only the best
-ones with their links, so a small context goes a long way. Only the web app asks for these tools. Under the switch, as in Lumo, a
+ones with their links, so a small context goes a long way. Only the web app asks for these tools. Under the switch,, a
 search service with your own key (Tavily, Brave Search or Exa) can be asked first, the free search standing in when it
 gives nothing, a refused key or no credits left included, and the model is told so. The key stays on the server, in
 web-search.json beside the run config (owner-only on Linux); GET /api/websearch says only which keys are saved.
@@ -36,7 +36,7 @@ in the + menu turns it off. Files are added only from the PC itself. libzim is G
 carry it: the Offline library's Install downloads it from PyPI on the user's click (pip in a setup's .venv; on Windows
 the pinned wheel, its SHA-256 checked, into python/Lib/site-packages).
 
-**Messages typed while an answer runs go at its next step, as in Lumo.** Enter (or Send) puts the message over the box,
+**Messages typed while an answer runs go at its next step.** Enter (or Send) puts the message over the box,
 "At the next step": after the tool round that is running, the model reads it with the last result (`POST
 /v1/strata/mail`, the request's `strata_mail`), and the chat shows it there, the answer going on under it. When no step
 comes (no tools on, or the answer ends first) it goes as soon as the answer ends. Edit puts it back in the box, × drops
