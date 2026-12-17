@@ -189,6 +189,22 @@ __global__ void k_axpy(float* y, const float* x, float a, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += a * x[i];
 }
+// a batch's columns tok[0..n) of q8_1 blocks (colb bytes each, a multiple of 4) gathered into dst
+__global__ void k_gather_cols(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, const int* __restrict__ tok,
+                              int n, int colw) {
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long) n * colw) return;
+    const int c = (int) (i / colw), j = (int) (i % colw);
+    dst[i] = src[(long) tok[c] * colw + j];
+}
+// acc's rows tok[c] += w[c] * y's row c (each token once in tok: no two threads write one value)
+__global__ void k_scatter_axpy(float* __restrict__ acc, const float* __restrict__ y, const int* __restrict__ tok,
+                               const float* __restrict__ w, int n, int m) {
+    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long) n * m) return;
+    const int c = (int) (i / m), j = (int) (i % m);
+    acc[(long) tok[c] * m + j] += w[c] * y[i];
+}
 __global__ void k_mul_silu(float* o, const float* g, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) o[i] *= silu(g[i]);
@@ -504,6 +520,13 @@ struct Engine {
     // slot and run on the GPU for all those tokens (a copy costs about what the CPU lane takes for one token)
     uint8_t* stage = nullptr;
     int n_stage = 0, stage_min = 3;
+    // a long batch (more than GROUP_FROM tokens: a prompt): each expert run once on the GPU for all its tokens, the
+    // ones the cache doesn't hold copied through a ring of slots; those only a token or two picked go to the CPU lane
+    static constexpr int GROUP_FROM = 16;
+    uint8_t *ring = nullptr, *g_qall = nullptr, *g_qg = nullptr, *g_q3 = nullptr;
+    float *g_t3 = nullptr, *g_t4 = nullptr, *g_w = nullptr, *h_gw = nullptr;
+    int *g_tok = nullptr, *h_gtok = nullptr;
+    int n_ring = 0, ring_min = 3;
     std::vector<g4cpu::Q8> q_lat_b;
     std::vector<g4cpu::Q8> q_hid;
     std::vector<std::vector<float>> hid, dout;
@@ -746,7 +769,8 @@ struct Engine {
         h_logits.resize(n_vocab);
         h_router.resize(n_expert);
         // a batch's (step_batch)
-        if (const char* v = std::getenv("NEMO_BATCH")) TMAX = std::max(1, std::min(64, std::atoi(v)));
+        TMAX = 256;   // (a prompt in batches of 256: the experts grouped, see moe_grouped)
+        if (const char* v = std::getenv("NEMO_BATCH")) TMAX = std::max(1, std::min(1024, std::atoi(v)));
         streams_b = dalloc((size_t) TMAX * n_stream * E);
         sc_b = dalloc((size_t) TMAX * E); y_b = dalloc((size_t) TMAX * E); f_b = dalloc((size_t) TMAX * E);
         lat_b = dalloc((size_t) TMAX * std::max(latent, 1)); acc_b = dalloc((size_t) TMAX * std::max(latent, 1));
@@ -783,6 +807,23 @@ struct Engine {
         if (const char* v = std::getenv("NEMO_STAGE")) n_stage = std::max(0, std::atoi(v));
         if (const char* v = std::getenv("NEMO_STAGE_MIN")) stage_min = std::max(2, std::atoi(v));
         if (n_stage > 0) CK(cudaMalloc(&stage, (size_t) n_stage * slot_bytes));
+        if (TMAX > GROUP_FROM && n_moe > 0) {
+            n_ring = 32;
+            if (const char* v = std::getenv("NEMO_RING")) n_ring = std::max(1, std::atoi(v));
+            if (const char* v = std::getenv("NEMO_RING_MIN")) ring_min = std::max(1, std::atoi(v));
+            CK(cudaMalloc(&ring, (size_t) n_ring * slot_bytes));
+            int ffmax = 0;
+            for (const Layer& l : L) ffmax = std::max(ffmax, l.n_ff_exp);
+            CK(cudaMalloc(&g_qall, k::native_q8_1_bytes(latent, 1) * TMAX));
+            CK(cudaMalloc(&g_qg, k::native_q8_1_bytes(latent, 1) * TMAX));
+            CK(cudaMalloc(&g_q3, k::native_q8_1_bytes(ffmax, 1) * TMAX));
+            g_t3 = dalloc((size_t) TMAX * ffmax);
+            g_t4 = dalloc((size_t) TMAX * latent);
+            CK(cudaMalloc(&g_tok, (size_t) TMAX * n_used * 4));
+            g_w = dalloc((size_t) TMAX * n_used);
+            CK(cudaMallocHost(&h_gtok, (size_t) TMAX * n_used * 4));
+            CK(cudaMallocHost(&h_gw, (size_t) TMAX * n_used * 4));
+        }
         // the expert cache: what --cache-gb asks, else the free VRAM less 0.75 GB
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
@@ -866,13 +907,17 @@ struct Engine {
         return lf;
     }
 
-    void copy_in(int sl, int li, int e) {
+    void copy_in(int sl, int li, int e, const uint8_t* dsrc = nullptr) {   // (dsrc: from the GPU, a ring slot)
         const double t = prof ? now_s() : 0;
         if (slot_key[sl] >= 0) slot_of.erase(slot_key[sl]);
         const Layer& l = L[li];
         uint8_t* d = slots + (size_t) sl * slot_bytes;
-        CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s));
-        CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
+        if (dsrc) {
+            CK(cudaMemcpyAsync(d, dsrc, l.up_bytes + l.dn_bytes, cudaMemcpyDeviceToDevice, s));
+        } else {
+            CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
+        }
         const int key = li << 16 | e;
         slot_key[sl] = key;
         slot_used[sl] = ++tick;
@@ -1042,6 +1087,13 @@ struct Engine {
         double tm = prof ? now_s() : 0;
         CK(cudaStreamSynchronize(s));
         if (prof) { t_wait += now_s() - tm; tm = now_s(); }
+        if (T > GROUP_FROM && ring) {
+            moe_grouped(l, li, T);
+            rms(acc_b, l.routed_norm, acc_b, latent, T);
+            mvb(l.lat_up, acc_b, bup, T);
+            k_add<<<nblk((long) T * E), TB, 0, s>>>(f_b, bup, T * E);
+            return;
+        }
         // the picks: sigmoid probabilities, chosen by logit or probability plus the bias
         std::vector<std::vector<std::pair<int, float>>> gpu(T);
         std::vector<std::pair<int, std::vector<std::pair<int, float>>>> cpu;   // expert -> (token, weight)
@@ -1150,6 +1202,105 @@ struct Engine {
         rms(acc_b, l.routed_norm, acc_b, latent, T);
         mvb(l.lat_up, acc_b, bup, T);
         k_add<<<nblk((long) T * E), TB, 0, s>>>(f_b, bup, T * E);
+    }
+
+    // (B) for a long batch: the picks grouped by expert; each expert the GPU runs (cached, or copied into a ring
+    // slot) takes all its tokens in one pass over its weights, 8 columns at a time; the experts picked by fewer than
+    // ring_min tokens and not cached go to the CPU lane, at the same time.  The sums' order is the experts', so the
+    // logits differ from token at a time by roundings
+    void moe_grouped(Layer& l, int li, int T) {
+        const double tm = prof ? now_s() : 0;
+        std::vector<std::vector<std::pair<int, float>>> by(n_expert);
+        std::vector<float> prob(n_expert), sel(n_expert);
+        std::vector<int> ord(n_expert);
+        for (int t = 0; t < T; ++t) {
+            const float* hr = h_router_b + (size_t) t * n_expert;
+            for (int e = 0; e < n_expert; ++e) {
+                prob[e] = 1.0f / (1.0f + std::exp(-hr[e]));
+                sel[e] = (bias_on_logits ? hr[e] : prob[e]) + l.bias[e];
+                ord[e] = e;
+            }
+            std::partial_sort(ord.begin(), ord.begin() + n_used, ord.end(),
+                              [&](int a, int b) { return sel[a] > sel[b] || (sel[a] == sel[b] && a < b); });
+            float sum = 0.0f;
+            for (int i = 0; i < n_used; ++i) sum += prob[ord[i]];
+            sum = std::max(sum, 6.103515625e-5f);
+            for (int i = 0; i < n_used; ++i) {
+                const int e = ord[i];
+                pick_rank[(size_t) t * n_expert + e] = i;
+                ++freq[(size_t) li * n_expert + e];
+                by[e].emplace_back(t, (w_norm ? prob[e] / sum : prob[e]) * w_scale);
+            }
+        }
+        std::vector<std::pair<int, int>> cached, copied;   // (expert, slot)
+        std::vector<std::pair<int, std::vector<std::pair<int, float>>>> cpu;
+        for (int e = 0; e < n_expert; ++e) {
+            if (by[e].empty()) continue;
+            const int sl = find_slot(li, e);
+            if (sl >= 0) { cached.emplace_back(e, sl); hits += (long) by[e].size(); }
+            else if (!lane || (int) by[e].size() >= ring_min) copied.emplace_back(e, -1);
+            else cpu.push_back({e, by[e]});
+        }
+        // the GPU's pairs, expert after expert: tokens and weights in one copy
+        std::vector<int> at(n_expert, 0);
+        int np = 0;
+        for (const auto* v : {&cached, &copied})
+            for (const auto& [e, sl] : *v) {
+                at[e] = np;
+                for (const auto& [t, w] : by[e]) { h_gtok[np] = t; h_gw[np] = w; ++np; }
+            }
+        CK(cudaMemcpyAsync(g_tok, h_gtok, (size_t) np * 4, cudaMemcpyHostToDevice, s));
+        CK(cudaMemcpyAsync(g_w, h_gw, (size_t) np * 4, cudaMemcpyHostToDevice, s));
+        if (prof) t_route += now_s() - tm;
+        // the CPU lane's experts on their own thread meanwhile
+        std::thread side;
+        if (!cpu.empty()) side = std::thread([&] { lane_experts(l, cpu, T); });
+        CK(cudaMemsetAsync(acc_b, 0, (size_t) T * latent * 4, s));
+        const size_t cb = k::native_q8_1_bytes(latent, 1), cb3 = k::native_q8_1_bytes(l.n_ff_exp, 1);
+        for (int c = 0; c < T; c += 8)
+            k::native_quantize_q8_1(lat_b + (size_t) c * latent, g_qall + c * cb, latent, std::min(8, T - c), s);
+        auto run = [&](int e, const uint8_t* d) {
+            const int n = (int) by[e].size(), F = l.n_ff_exp;
+            const int* tk = g_tok + at[e];
+            k_gather_cols<<<nblk((long) n * (cb / 4)), TB, 0, s>>>((const uint32_t*) g_qall, (uint32_t*) g_qg, tk, n, (int) (cb / 4));
+            for (int c = 0; c < n; c += 8)
+                k::native_mmvq(l.up_type, d, g_qg + c * cb, g_t3 + (size_t) c * F, latent, F, std::min(8, n - c), s);
+            k_relu2<<<nblk((long) n * F), TB, 0, s>>>(g_t3, n * F);
+            for (int c = 0; c < n; c += 8)
+                k::native_quantize_q8_1(g_t3 + (size_t) c * F, g_q3 + c * cb3, F, std::min(8, n - c), s);
+            for (int c = 0; c < n; c += 8)
+                k::native_mmvq(l.dn_type, d + l.up_bytes, g_q3 + c * cb3, g_t4 + (size_t) c * latent, F, latent,
+                               std::min(8, n - c), s);
+            k_scatter_axpy<<<nblk((long) n * latent), TB, 0, s>>>(acc_b, g_t4, tk, g_w + at[e], n, latent);
+        };
+        for (const auto& [e, sl] : cached) run(e, slots + (size_t) sl * slot_bytes);
+        // (the cached ones are queued first: a copy into the cache below can only replace one already run)
+        const double tc = prof ? now_s() : 0;
+        for (int i = 0; i < (int) copied.size(); ++i) {
+            const int e = copied[i].first;
+            uint8_t* d = ring + (size_t) (i % n_ring) * slot_bytes;
+            CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s));
+            CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
+            run(e, d);
+            staged_experts += (long) by[e].size();
+            const int sl = admit_slot(li, e);   // (into the cache from the ring: no second read of the file)
+            if (sl >= 0) { ++misses; copy_in(sl, li, e, d); }
+        }
+        if (prof) t_copy += now_s() - tc;
+        if (side.joinable()) {
+            const double tl = prof ? now_s() : 0;
+            side.join();
+            if (prof) t_lane += now_s() - tl;
+            for (const auto& c : cpu) cpu_experts += (long) c.second.size();
+            CK(cudaMemcpyAsync(dcpu_b, h_acc_b, (size_t) T * latent * 4, cudaMemcpyHostToDevice, s));
+            k_add<<<nblk((long) T * latent), TB, 0, s>>>(acc_b, dcpu_b, T * latent);
+            for (const auto& c : cpu) {
+                const int sl = admit_slot(li, c.first);
+                if (sl < 0) continue;
+                ++misses;
+                copy_in(sl, li, c.first);
+            }
+        }
     }
 
     // the token's embedding row, as floats
