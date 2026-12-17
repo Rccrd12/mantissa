@@ -305,9 +305,11 @@ function liveRate(m, one, live) {
   if (one && live.tok_s) return live.tok_s;
   const w = m._w;
   if (!w || w.length < 2) return null;
-  const [t0, n0] = w[0], [t1, n1] = w[w.length - 1];
-  // (a pause, a tool running: the window runs on to now, so the figure falls instead of holding its last value)
-  const secs = (Math.max(t1, Math.min(performance.now(), t0 + RATE_WINDOW_MS)) - t0) / 1000;
+  const [t0, n0] = w[0], [t1, n1] = w[w.length - 1], now = performance.now();
+  // (a pause, a tool running: the window runs on to now, so the figure falls instead of holding its last value, and
+  //  goes once nothing has been written for the whole window)
+  if (now - t1 > RATE_WINDOW_MS) return null;
+  const secs = (Math.max(t1, Math.min(now, t0 + RATE_WINDOW_MS)) - t0) / 1000;
   return secs >= 0.5 && n1 - n0 >= 1 ? (n1 - n0) / secs : null;
 }
 // the answer being written: its tokens so far (the engine's count when it is the one answer running, else the stream's)
