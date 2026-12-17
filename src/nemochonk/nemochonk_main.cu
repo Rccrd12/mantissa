@@ -20,6 +20,7 @@
 // "GEN <max_new> [key=value ...] <ids>" in, "PP ...", "T <id>" and "DONE ..." out; PPL SKIP IDS for the first-load check.
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "gemma4_cpu.hpp"
 
@@ -1161,10 +1162,22 @@ struct Engine {
             std::memcpy(row, src, (size_t) E * 4);
         } else if (embd->type == 1) {
             strata::dequantize_f16(src, row, E);
+        } else if (k::embed_supported(embd->type)) {
+            // (an i-quant or K-quant table, as the IQ2 files store it: the GPU's dequantizer, one row)
+            if (!emb_raw) {
+                CK(cudaMalloc(&emb_raw, rb));
+                CK(cudaMalloc(&emb_f, (size_t) E * 4));
+            }
+            CK(cudaMemcpyAsync(emb_raw, src, rb, cudaMemcpyHostToDevice, s));
+            k::iq_dequant_f32(embd->type, emb_raw, E, emb_f, s);
+            CK(cudaMemcpyAsync(row, emb_f, (size_t) E * 4, cudaMemcpyDeviceToHost, s));
+            CK(cudaStreamSynchronize(s));
         } else {
             die(std::string("token_embd in ") + embd->type_name() + ": no dequantizer here");
         }
     }
+    mutable void* emb_raw = nullptr;
+    mutable float* emb_f = nullptr;
 
     // T tokens (at most TMAX) at positions p .. p + T - 1, layer by layer: each layer runs its tokens one after
     // another (the recurrent state and the caches in order), the experts shared among them (moe_batch).  The logits of
