@@ -1013,6 +1013,46 @@ struct Engine {
                      n_layer, n_mqa, n_moe, vram_weights / 1e9, n_slots, (double) n_slots * slot_bytes / 1e9, max_ctx,
                      now_s() - t0);
         freq.assign((size_t) L.size() * n_expert, 0);
+        // NEMO_ARENA_GB=G: up to G GB of the experts copied out of the mapped file into the process's own memory, whole
+        // layers from the first.  The CPU lane reads them there: a mapped file's pages leave the working set and each
+        // touch brings one back with a page fault (about 4,300 a generated token on the laptop), private memory
+        // doesn't.  (Qwen's engine does the same with its resident expert arena.)
+        if (const char* v = std::getenv("NEMO_ARENA_GB"); v != nullptr && std::atof(v) > 0) {
+            const double t_ar = now_s();
+            size_t budget = (size_t) (std::atof(v) * 1073741824.0), took = 0;
+            int layers = 0;
+            for (int i = 0; i < n_layer; ++i) {
+                Layer& l = L[i];
+                if (l.ffn != Ffn::Moe || l.no_cache) continue;
+                const size_t nu = (size_t) n_expert * l.up_bytes, nd = (size_t) n_expert * l.dn_bytes;
+                if (took + nu + nd > budget) break;
+                uint8_t* a = nullptr;
+#if defined(_WIN32)
+                a = (uint8_t*) VirtualAlloc(nullptr, nu + nd, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+                a = (uint8_t*) std::malloc(nu + nd);
+#endif
+                if (a == nullptr) break;
+                std::vector<std::thread> cp;
+                const int nt = 8;
+                for (int k = 0; k < nt; ++k)
+                    cp.emplace_back([&, k] {
+                        const size_t tot = nu + nd, c0 = tot * k / nt, c1 = tot * (k + 1) / nt;
+                        for (size_t o = c0; o < c1;) {
+                            const size_t n = std::min(c1, o < nu ? nu : tot) - o;
+                            std::memcpy(a + o, o < nu ? l.host_up + o : l.host_dn + (o - nu), n);
+                            o += n;
+                        }
+                    });
+                for (auto& t : cp) t.join();
+                l.host_up = a;
+                l.host_dn = a + nu;
+                took += nu + nd;
+                ++layers;
+            }
+            std::fprintf(stderr, "nemochonk: expert arena %.2f GB, %d layers, copied in %.1f s\n", took / 1073741824.0,
+                         layers, now_s() - t_ar);
+        }
         bool types_ok = true;
         for (const Layer& l : L)
             if (l.ffn == Ffn::Moe) types_ok &= g4cpu::fast(l.up_type) && g4cpu::fast(l.dn_type);
