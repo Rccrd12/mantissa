@@ -4,7 +4,7 @@
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, coarse, ctxfmt, esc, fmt, here, isPhone, modelName, remote, timeStr, tokfmt} from "./lib.js";
 import {DEFAULTS, LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
-import {mcpOn, webOn} from "./server.js";
+import {mcpOn, webOn, zimReady} from "./server.js";
 import {addFiles, canCompact, cancelEdit, chatView, compactChat, ctxMeter, editMessage, focusInput, newChat, painters, queueOf, unqueue,
         regenerate, removeAttachment, resumePending, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
@@ -452,6 +452,10 @@ function PlusMenu({open, close, anchor, pickFiles}) {
         onClick=${() => { savePrefs({web_search: !P.web_search}); updateCtxMeter(); }}>
         <${Icon} name="globe" sm/><span class="menu__label">Web search<span class="menu__hint">Bing and Wikipedia, read from ${here("this machine", "your PC")}</span></span>
         <span class="switch switch--sm" aria-hidden="true" data-on=${String(!!P.web_search)}><span class="switch__knob"></span></span></button>` : null}
+    ${zimReady() ? html`${S.health.web_search ? null : html`<${MenuSep}/>`}<button type="button" role="menuitemcheckbox" aria-checked=${String(P.zim !== false)} class="menu__item"
+        onClick=${() => { savePrefs({zim: P.zim === false}); updateCtxMeter(); }}>
+        <${Icon} name="book" sm/><span class="menu__label">Offline library<span class="menu__hint">${P.web_search ? "when the web can't be reached" : "ZIM files on " + here("this machine", "your PC")}</span></span>
+        <span class="switch switch--sm" aria-hidden="true" data-on=${String(P.zim !== false)}><span class="switch__knob"></span></span></button>` : null}
     ${servers ? html`<${MenuSep}/>
       <button type="button" role="menuitemcheckbox" aria-checked=${String(P.mcp !== false)} class="menu__item"
         onClick=${() => savePrefs({mcp: P.mcp === false})}>

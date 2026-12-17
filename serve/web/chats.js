@@ -3,7 +3,7 @@
 // attachments, the context meter and the Markdown export.
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
-import {cjkCounts, mcpOn, webOn} from "./server.js";
+import {cjkCounts, mcpOn, webOn, zimOn} from "./server.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -248,9 +248,16 @@ export const WEB_NOTE = "Web search: web_search searches the web and gives you t
   "guessing, and search again with other words when the first results don't answer. Base the answer on what you found " +
   "and cite the pages you used as Markdown links. If the user shows a link or a web address and the answer depends on " +
   "it, open it with web_fetch before concluding.";
+// With the offline library on and the web search off, how to use it (serve/zim.py NOTE has the same words); with the web
+// search on, the library answers web_search when the web can't be reached, and says so itself
+export const ZIM_NOTE = "Offline library: offline_search searches the ZIM files on the user's computer, such as an " +
+  "offline Wikipedia, and gives you the best passages of the best articles with their links; offline_read reads an " +
+  "article. Search whenever the answer depends on specific facts, instead of guessing, and search again with other " +
+  "words when the first results don't answer. Base the answer on what you found and cite the articles you used as " +
+  "Markdown links named as the results name their source, such as [Wikipedia (ZIM)](link).";
 export function systemText(chat) {
   const own = (chat.system || "").trim();
-  const notes = webOn() ? `${MATH_NOTE}\n\n${WEB_NOTE}` : MATH_NOTE;
+  const notes = webOn() ? `${MATH_NOTE}\n\n${WEB_NOTE}` : zimOn() ? `${MATH_NOTE}\n\n${ZIM_NOTE}` : MATH_NOTE;
   return own ? `${own}\n\n${notes}` : notes;
 }
 // what asks the server for the web search: the page's language, which the pages are asked in
@@ -537,6 +544,7 @@ export function updateCtxMeter() {
     const body = {messages: apiMessages(c, msgs, true), reasoning_effort: thinkingOf(c)};
     if (mcpOn()) body.strata_mcp = true;
     if (webOn()) body.strata_web = webField();
+    if (zimOn()) body.strata_zim = true;
     const key = JSON.stringify(body);
     if (key === ctxKey && S.ctx.tokens != null) return;
     const seq = ++ctxSeq;
@@ -679,7 +687,8 @@ export async function answer(resumeJob = null) {
     if (P.max) body.max_tokens = +P.max;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
     if (webOn()) body.strata_web = webField();     // and search the web (serve/websearch.py)
-    if (body.strata_mcp || body.strata_web) S.busy.mail = body.strata_mail = mailKey();   // (messages at the next step)
+    if (zimOn()) body.strata_zim = true;           // and the offline library (serve/zim.py)
+    if (body.strata_mcp || body.strata_web || body.strata_zim) S.busy.mail = body.strata_mail = mailKey();   // (messages at the next step)
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;
