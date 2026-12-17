@@ -9,7 +9,7 @@ import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, newCh
         regenerate, removeAttachment, resumePending, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
 import {markdown, onCodeClick, patchHtml, streamingMarkdown} from "./md.js";
 import {errorHtml, inTrace, paintTrace, secondsText, toolHtml, traceClick} from "./trace.js";
-import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sidebar.js";
+import {ChatMenuItems, openSettings, setSide, showView, status} from "./sidebar.js";
 import {MS, loadModels} from "./models.js";
 import {CODING_IDEAS} from "./turbo-core.js";
 import {Gauge, Icon, Menu, MenuItem, MenuSep, ModelLogo, useDismiss} from "./ui.js";

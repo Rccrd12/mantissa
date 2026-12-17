@@ -9,7 +9,7 @@ import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openCh
         updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";
 import {UpdateCard} from "./update-card.js";
-import {SavedSheet, SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
+import {SearchDialog, Sidebar, openSettings, setSide, showView} from "./sidebar.js";
 import {ChatPage} from "./chat-view.js";
 import {loadTurbo} from "./turbo.js";
 import {SettingsDialog} from "./settings.js";
@@ -33,7 +33,6 @@ function App() {
     ${phone ? null : page}
     ${S.settings ? html`<${SettingsDialog}/>` : null}
     ${S.search ? html`<${SearchDialog}/>` : null}
-    ${S.savedSheet && phone ? html`<${SavedSheet}/>` : null}
     <${UpdateCard}/>
     <${DialogHost}/>
     <${Toasts}/>
@@ -96,7 +95,7 @@ document.addEventListener("keydown", (e) => {
 
 // a phone turned into a tablet (or a window resized past the breakpoint) gets the other layout
 let wasPhone = isPhone();
-addEventListener("resize", () => { if (isPhone() !== wasPhone) { wasPhone = isPhone(); S.drawer = false; S.savedSheet = false; emit(); } });
+addEventListener("resize", () => { if (isPhone() !== wasPhone) { wasPhone = isPhone(); S.drawer = false; emit(); } });
 
 // the address: #monitor, #models, #settings, #about
 function route() {

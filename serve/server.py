@@ -58,7 +58,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import gpu_map, loop_guard, model_api, model_pull, models, savings  # noqa: E402
+from serve import gpu_map, loop_guard, model_api, model_pull, models, usage  # noqa: E402
 from serve import access, attach  # noqa: E402  (access: Settings > Use on your phone)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
@@ -2752,7 +2752,7 @@ class Service:
         self.status_lock = threading.Lock()
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.config_path = None                          # the run config (a context change is saved into it)
-        self.savings = None                              # serve/savings.py's Ledger: what the API would have charged
+        self.usage = None                                # serve/usage.py's Ledger: the tokens served, per model and day
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
         self.model_label = None                          # what runs, as users see it: "Qwen4 35B-A3B"
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
@@ -2944,7 +2944,7 @@ class Service:
         --cuda-loading lazy), the decode windows' CUDA graphs captured the first time each window size comes up and the
         sampler's first run - Qwen4's first 256-token answer measured 50-53 tok/s against 54-55 once warm.  Paid here,
         as part of the load (main, ensure_engine, a context reload), the user's first answer starts warm.  The answer is thrown away and counts
-        nowhere (not in the Monitor's requests, the savings or the transcript).  MANTISSA_WARMUP=0: off.  False when
+        nowhere (not in the Monitor's requests, the usage count or the transcript).  MANTISSA_WARMUP=0: off.  False when
         it did not run or failed (the server goes on either way)."""
         if os.environ.get("MANTISSA_WARMUP", "1").strip().lower() in ("0", "off", "no", "false"):
             return False
@@ -4351,7 +4351,7 @@ class Service:
                 "requests_kept": len(hist), "totals": totals, "loop_guard": guard, "hardware": hw,
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now, "reload": reload, "storage": self.storage(),
-                "savings": self.savings.summary() if self.savings is not None else None}
+                "usage": self.usage.summary() if self.usage is not None else None}
 
     def _gpu_map(self, cards):
         """What fills each GPU (serve/gpu_map.py): the engine's VRAM lines and NVML's cards, with the engine's and the
@@ -5731,7 +5731,7 @@ class Service:
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-            book = None                                 # (the savings' count: after the lock, it writes a file)
+            book = None                                 # (the usage count: after the lock, it writes a file)
             with self.status_lock:
                 self.cancels.discard(cancel)
                 self.current_requests.discard(stat)
@@ -5772,7 +5772,8 @@ class Service:
                     t["prompt_tokens"] += len(ids)
                     t["reused"] += last.get("reused") or 0
                     t["output_tokens"] += n
-                    book = (len(ids), last.get("reused") or 0, n)
+                    book = (len(ids), last.get("reused") or 0, n, last.get("prompt_ms"), last.get("decode_ms"),
+                            last.get("generated"))
                     t["prompt_ms"] += last.get("prompt_ms") or 0.0
                     t["decode_ms"] += last.get("decode_ms") or 0.0
                     fresh = getattr(self.engine, "last", None)
@@ -5798,8 +5799,8 @@ class Service:
                     hold[1] = False
                     self.active -= 1
                 self.status["busy"] = self.active > 0
-            if book is not None and self.savings is not None:
-                self.savings.add(*book)
+            if book is not None and self.usage is not None:
+                self.usage.add(*book)
         was = parser.state
         for ev in with_lp(parser.finish(), was):
             yield "event", ev
@@ -7383,10 +7384,11 @@ def make_handler(svc: Service):
             elif path == "/api/models/tune/status":
                 if self._authorized():
                     self._json(200, svc.tune_snapshot() or {"phase": "idle"})
-            elif path == "/api/savings":
-                # the sidebar's Saved: what the model's own API would have charged for the same tokens, per model
+            elif path == "/api/usage":
+                # Settings > Usage: the tokens served, each model's speeds, the last 30 days
                 if self._authorized():
-                    self._json(200, svc.savings.report() if svc.savings is not None else {"usd": None, "models": []})
+                    self._json(200, svc.usage.report() if svc.usage is not None else {"total": None, "models": [],
+                                                                                        "days": []})
             elif path == "/api/update":
                 # About > Updates: the latest release (GitHub, cached six hours; ?force=1 asks now) and whether this
                 # folder can update itself
@@ -7543,34 +7545,16 @@ def make_handler(svc: Service):
                             "/api/models/inspect", "/api/models/add"):
                     self._models("tune-cancel" if path == "/api/models/tune/cancel" else path.rsplit("/", 1)[1])
                     return
-                if path == "/api/savings/reset":
+                if path == "/api/usage/reset":
                     # it clears every model's count: the app's own page only
                     self._body()
-                    if not self._own_page("the savings can be reset"):
+                    if not self._own_page("the usage count can be reset"):
                         return
-                    if svc.savings is None:
+                    if svc.usage is None:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": "nothing is counted here"}})
                         return
-                    svc.savings.reset()
-                    self._json(200, svc.savings.report())
-                    return
-                if path == "/api/savings/prices":
-                    # Settings > Savings: a model's API prices ({"model", "price": {input, cached, output} or null:
-                    # the built-in ones}); every total is counted again with them - the app's own page only
-                    body = self._body()
-                    if not self._own_page("the prices can be changed"):
-                        return
-                    try:
-                        req = json.loads(body or b"{}")
-                        if svc.savings is None:
-                            raise ValueError("nothing is counted here")
-                        if not isinstance(req, dict):
-                            raise ValueError("the request body must be a JSON object")
-                        svc.savings.set_price(req.get("model"), req.get("price"))
-                    except (TypeError, ValueError) as e:
-                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
-                        return
-                    self._json(200, svc.savings.report())
+                    svc.usage.reset()
+                    self._json(200, svc.usage.report())
                     return
                 raw_ = self._body()
                 turn_mark("body")
@@ -8947,8 +8931,8 @@ def main() -> int:
     svc.model_label = mantissa_quants.config_label(cfg)     # (configs of every release: by their installer record)
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
-        p = Path(svc.config_path)                        # the tokens it serves, and what its API would have charged
-        svc.savings = savings.Ledger(savings.ledger_path(p), p.name, svc.model, models.quant_label(cfg, p))
+        p = Path(svc.config_path)                        # the tokens it serves (Settings > Usage)
+        svc.usage = usage.Ledger(usage.ledger_path(p), p.name, svc.model, models.quant_label(cfg, p))
         threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
         kept = jobs_load(p.parent / "answers")          # the web chat's answers of the last day survive a restart
         if kept:

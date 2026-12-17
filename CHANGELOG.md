@@ -27,6 +27,12 @@ drifts or an expert cache that has just learned the prompt favours neither side.
 the context and the VRAM free, and what to lower. The failure in the logs came from 2.0.2 reloading an 8 GB card at a
 1M-token context with every KV cell in VRAM; since 2.0.3 that context streams its KV from RAM and starts.
 
+**Settings › Usage replaces Usage and savings.** No more API prices and dollars: the page shows the tokens the models
+read, how much of it from the cache, and wrote, the answers, the average writing and reading speed, the time spent
+working, the last 30 days and each model's share and speed. The sidebar's Saved line is gone. The count is kept in
+`token-usage.json` beside the configs (`MANTISSA_USAGE_PATH` names another file); the tokens of `token-savings.json`
+carry over once, speeds start counting now.
+
 ## 2.0.4 (2026-12-16)
 
 **Qwen4 K-quant models: Q6_K experts computed several tokens at once on AVX-2 CPUs.** The multi-token AVX-2 CPU expert path now handles `Q6_K` rows (used in `UD-Q4_K_XL` and other K-quant mixes) alongside the other i-quant and K-quant formats, reading each expert weight once per verify window instead of once per token.
