@@ -537,6 +537,11 @@ struct Engine {
     float *g_t3 = nullptr, *g_t4 = nullptr, *g_w = nullptr, *h_gw = nullptr;
     int *g_tok = nullptr, *h_gtok = nullptr;
     int n_ring = 0, ring_min = 3;
+    // (the ring's copies go through pinned bounce buffers, filled from the mapped file by n_fill threads ahead of
+    // the GPU: a copy straight from the map was synchronous, about 5 GB/s)
+    uint8_t* bounce = nullptr;
+    int n_bounce = 0, n_fill = 2;
+    std::vector<cudaEvent_t> bounce_ev;
     // a token's GPU experts (moe_batch): their hidden rows, codes and outputs side by side
     float *e_t3 = nullptr, *e_t4 = nullptr;
     uint8_t* e_q3 = nullptr;
@@ -833,6 +838,15 @@ struct Engine {
             if (const char* v = std::getenv("NEMO_RING")) n_ring = std::max(1, std::atoi(v));
             if (const char* v = std::getenv("NEMO_RING_MIN")) ring_min = std::max(1, std::atoi(v));
             CK(cudaMalloc(&ring, (size_t) n_ring * slot_bytes));
+            n_bounce = 8;
+            if (const char* v = std::getenv("NEMO_BOUNCE")) n_bounce = std::max(0, std::atoi(v));
+            if (const char* v = std::getenv("NEMO_FILL")) n_fill = std::max(1, std::atoi(v));
+            if (n_bounce > 0) {
+                n_bounce = std::max(n_bounce, n_fill);
+                CK(cudaMallocHost(&bounce, (size_t) n_bounce * slot_bytes));
+                bounce_ev.resize(n_bounce);
+                for (auto& ev : bounce_ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+            }
             int ffmax = 0;
             for (const Layer& l : L) ffmax = std::max(ffmax, l.n_ff_exp);
             CK(cudaMalloc(&g_qall, k::native_q8_1_bytes(latent, 1) * TMAX));
@@ -1319,16 +1333,46 @@ struct Engine {
         for (const auto& [e, sl] : cached) run(e, slots + (size_t) sl * slot_bytes);
         // (the cached ones are queued first: a copy into the cache below can only replace one already run)
         const double tc = prof ? now_s() : 0;
-        for (int i = 0; i < (int) copied.size(); ++i) {
+        const int nc = (int) copied.size();
+        // the fill threads: copy i into bounce buffer i % n_bounce once the GPU has read copy i - n_bounce out of it
+        std::atomic<int> issued{0};
+        std::unique_ptr<std::atomic<char>[]> ready(new std::atomic<char>[std::max(nc, 1)]);
+        for (int i = 0; i < nc; ++i) ready[i].store(0);
+        std::vector<std::thread> fillers;
+        if (bounce)
+            for (int f = 0; f < n_fill; ++f)
+                fillers.emplace_back([&, f] {
+                    for (int i = f; i < nc; i += n_fill) {
+                        const int b = i % n_bounce, e = copied[i].first;
+                        if (i >= n_bounce) {
+                            while (issued.load(std::memory_order_acquire) <= i - n_bounce) std::this_thread::yield();
+                            CK(cudaEventSynchronize(bounce_ev[b]));
+                        }
+                        uint8_t* h = bounce + (size_t) b * slot_bytes;
+                        std::memcpy(h, l.host_up + (size_t) e * l.up_bytes, l.up_bytes);
+                        std::memcpy(h + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes);
+                        ready[i].store(1, std::memory_order_release);
+                    }
+                });
+        for (int i = 0; i < nc; ++i) {
             const int e = copied[i].first;
             uint8_t* d = ring + (size_t) (i % n_ring) * slot_bytes;
-            CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s));
-            CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
+            if (bounce) {
+                while (!ready[i].load(std::memory_order_acquire)) std::this_thread::yield();
+                const int b = i % n_bounce;
+                CK(cudaMemcpyAsync(d, bounce + (size_t) b * slot_bytes, l.up_bytes + l.dn_bytes, cudaMemcpyHostToDevice, s));
+                CK(cudaEventRecord(bounce_ev[b], s));
+                issued.store(i + 1, std::memory_order_release);
+            } else {
+                CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s));
+                CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
+            }
             run(e, d);
             staged_experts += (long) by[e].size();
             const int sl = admit_slot(li, e);   // (into the cache from the ring: no second read of the file)
             if (sl >= 0) { ++misses; copy_in(sl, li, e, d); }
         }
+        for (auto& th : fillers) th.join();
         if (prof) t_copy += now_s() - tc;
         if (side.joinable()) {
             const double tl = prof ? now_s() : 0;
