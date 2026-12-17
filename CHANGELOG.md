@@ -29,6 +29,9 @@ the RAM free when it starts, less 2 GB kept for Windows and the model.
 removed did in the chat's folder: the files they made go, the ones they changed or deleted come back. A fork gets its own
 copy of the folder, as it was at the message it starts from.
 
+**Delete removes one message.** Under every message, yours too, with Undo; the last answer's files go with it.
+A command that ran and ended with a code other than 0, like a failing test, shows that code instead of a red Error.
+
 **Mantissa's own instructions can be turned off.** Settings › Global instructions has a switch for them, with one for
 the formulas, one for the cards and one for the files: off, the model gets no file tools and no commands.
 

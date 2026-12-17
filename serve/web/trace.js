@@ -32,20 +32,21 @@ function preview(t) {
   return t.result != null ? t.result : a == null ? "" : JSON.stringify(a);
 }
 export function toolHtml(t, k) {
-  const [tone, label] = STATE[t.state] || ["", t.state];
+  const [tone, label] = t.state === "exited" ? ["warn", `exit ${t.exit}`] : STATE[t.state] || ["", t.state];
   const args = t.arguments == null ? "" : JSON.stringify(t.arguments, null, 2);
   let body = "";
   if (t.open) {
     body = `<div class="tool__col"><div class="tool__label">Arguments</div><pre class="tool__pre">${esc(args || "(being written)")}</pre></div>`;
     if (t.result != null) {
-      body += `<div class="tool__col"><div class="tool__label">${t.ok ? "Result" : "Error"}${t.chars ? ` · ${fmt(t.chars)} characters` : ""}` +
+      body += `<div class="tool__col"><div class="tool__label">${t.ok || t.state === "exited" ? "Result" : "Error"}${t.chars ? ` · ${fmt(t.chars)} characters` : ""}` +
               `${t.truncated ? ", cut for the model" : ""}</div><pre class="tool__pre">${esc(t.result)}</pre></div>`;
     }
   }
   const ms = t.ms != null && t.state !== "skipped" ? `${fmt(t.ms / 1000, t.ms < 10000 ? 2 : 1)} s` : "";
   const st = tone === "run" ? `<span class="spin" aria-hidden="true"></span>${label}` :
     tone === "ok" ? `${ico("check")}<span class="num">${ms || "Done"}</span>` :
-    tone === "err" ? `${ico("error")}${label}${ms ? ` <span class="num">${ms}</span>` : ""}` : label;
+    tone === "err" ? `${ico("error")}${label}${ms ? ` <span class="num">${ms}</span>` : ""}` :
+    t.state === "exited" ? `<span class="num">${label}${ms ? ` · ${ms}` : ""}</span>` : label;
   return `<details class="tool" data-tool="${k}" data-state="${esc(t.state)}"${t.open ? " open" : ""}>` +
     `<summary><span class="tool__name" title="${esc(t.name || "")}">${esc(t.tool || t.name || "tool")}</span>` +
     (t.server ? `<span class="tool__server">${esc(t.server)}</span>` : "") +
@@ -265,7 +266,7 @@ export function paintTrace(el, m, o) {
   el.dataset.state = state;
   if (!state) return state;
   const cap = el.firstChild, card = el.lastChild, head = card.firstChild, rail = card.lastChild;
-  const ran = (m.tools || []).filter((t) => inTrace(m, t) && (t.state === "done" || t.state === "error")).length;
+  const ran = (m.tools || []).filter((t) => inTrace(m, t) && (t.state === "done" || t.state === "error" || t.state === "exited")).length;
   // (the reasoning's tokens: the engine's count once the answer is done, the stream's while it is written)
   const rtok = m.speed && m.speed.reasoning != null ? m.speed.reasoning : o.streaming && m._nr ? m._nr : null;
 

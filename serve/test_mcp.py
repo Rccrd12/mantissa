@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mcp_fake_server as fake  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.mcp import McpCancelled, McpHub, hub_from_config  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.server import LANGUAGE_AGAIN, ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE = str(ROOT / "serve" / "mcp_fake_server.py")
@@ -311,7 +311,7 @@ class ToolLoop(unittest.TestCase):
         self.assertIn('"name": "fake__echo"', first)                 # the MCP tools are in the prompt
         self.assertNotIn("broken__", first)                          # the server that failed is left out
         self.assertIn("<function=fake__echo>\n<parameter=text>\nhello from the tool\n</parameter>", second)
-        self.assertIn("<tool_response>\nhello from the tool\n</tool_response>", second)
+        self.assertIn("<tool_response>\nhello from the tool" + LANGUAGE_AGAIN + "\n</tool_response>", second)
         self.assertEqual(cs[-1]["usage"]["prompt_tokens"], len(self.engine.prompts[1]))
 
     def test_non_stream(self):
@@ -354,7 +354,7 @@ class ToolLoop(unittest.TestCase):
         code, text = self.post({"strata_mcp": True})
         mcp = [c["strata_mcp"] for c in self.chunks(text) if "strata_mcp" in c]
         self.assertEqual((mcp[-1]["ok"], mcp[-1]["text"]), (False, "error: it failed on purpose"))
-        self.assertIn("<tool_response>\nerror: it failed on purpose\n</tool_response>", self.engine.prompt_text(1))
+        self.assertIn("<tool_response>\nerror: it failed on purpose" + LANGUAGE_AGAIN + "\n</tool_response>", self.engine.prompt_text(1))
         self.assertEqual(self.chunks(text)[-1]["choices"][0]["finish_reason"], "stop")
 
     def test_truncated_for_the_model(self):

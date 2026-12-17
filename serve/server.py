@@ -5978,7 +5978,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                   f"{r['ms'] / 1000:.1f} s{' (truncated for the model)' if r['truncated'] else ''}", flush=True)
             results.append(r["text"])
             yield "mcp", {"event": "result", "id": c.id, **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")},
-                          **({"files": r["files"]} if r.get("files") else {})}   # the copies it touched (serve/workspace.py)
+                          **({"files": r["files"]} if r.get("files") else {}),   # the copies it touched (serve/workspace.py)
+                          **({"exit": r["exit"]} if r.get("exit") is not None else {})}   # a command's exit code
         if cancel.is_set() or len(results) < len(calls):
             done = {**done, "finish": "cancel"}
             break
@@ -5987,6 +5988,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                             if reasoning else {}),
                          "tool_calls": [{"id": c.id, "function": {"name": c.name, "arguments": c.arguments}}
                                         for c in calls]})
+        # after a round of results, mostly English, the reply's language again: a model forgets it there (the rule
+        # is only at the top of the prompt); at the end of the last result, so what came before stays cached
+        results = results[:-1] + [results[-1] + LANGUAGE_AGAIN] if results else results
         messages += [{"role": "tool", "tool_call_id": c.id, "content": r} for c, r in zip(calls, results)]
         # a required tool call applies to the first answer only: after the tools ran, the model answers freely
         kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked")}
@@ -5996,6 +6000,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
+
+
+LANGUAGE_AGAIN = "\n\n(Keep writing to the user in the language of their last message.)"
 
 
 # ------------------------------------------------------------------------------------------------ OpenAI
@@ -7167,7 +7174,8 @@ def make_handler(svc: Service):
                     turns = req.get("turns")
                     if not isinstance(turns, list):
                         raise ValueError('send {"chat": ..., "turns": [the answers\' ids]}')
-                    out = {"undone": svc.workspaces.rewind(chat, turns)}
+                    orphans = req.get("orphans") if isinstance(req.get("orphans"), list) else []
+                    out = {"undone": svc.workspaces.rewind(chat, turns, orphans)}
                 elif path == "/api/files/fork":                  # a fork's folder: the chat's, at the fork
                     to, keep = req.get("to"), req.get("keep")
                     if not isinstance(to, str) or not to or not isinstance(keep, dict):

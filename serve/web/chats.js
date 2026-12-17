@@ -275,6 +275,7 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
 // A model whose template keeps past thinking (the server's `history_thinking`: Qwen3.x) gets each answer's reasoning back
 // too, as `reasoning_content` - the conversation then reads exactly as the model wrote it, so the next message goes on
 // from where the engine is instead of reading the whole answer again (and it is the template's own default rendering).
+const LANGUAGE_AGAIN = "\n\n(Keep writing to the user in the language of their last message.)";   // server.py's
 function assistantMessages(m) {
   const reasoning = S.health && S.health.history_thinking && m.reasoning ? m.reasoning : "";
   const think = (s) => s.trim() ? {reasoning_content: s} : {};
@@ -290,7 +291,8 @@ function assistantMessages(m) {
     const rat = Math.min(Math.max(rpos, calls[0].rat || 0), reasoning.length);
     out.push({role: "assistant", content: m.text.slice(pos, at).trim(), ...think(reasoning.slice(rpos, rat)),
               tool_calls: calls.map((t) => ({id: t.id, type: "function", function: {name: t.name, arguments: JSON.stringify(t.arguments || {})}}))});
-    for (const t of calls) out.push({role: "tool", tool_call_id: t.id, content: t.result});
+    // (the round's last result ends with the reminder the server gave the model there: the prompt stays as it was read)
+    for (const t of calls) out.push({role: "tool", tool_call_id: t.id, content: t.result + (t === calls[calls.length - 1] ? LANGUAGE_AGAIN : "")});
     pos = at;
     rpos = rat;
   }
@@ -389,8 +391,9 @@ function onTool(m, x) {
   } else if (x.event === "result") {
     delete t.ask;
     if (t._s) t._e = performance.now();
-    Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms,
-                      state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
+    // (a command that ran and ended with a code other than 0: "exit 1", not an error - a failed test is a step)
+    Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms, exit: x.exit,
+                      state: x.skipped ? "skipped" : x.ok ? "done" : x.exit != null ? "exited" : "error"});
     if (x.files) t.files = x.files;                // the copies it touched: [kind, copy, original]
   }
 }
@@ -406,7 +409,7 @@ function answerMeta(m, n, secs) {
     }
   }
   if (m.stopped) parts.push("stopped");
-  const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
+  const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error" || t.state === "exited").length;
   if (ran) parts.push(`${ran} tool call${ran > 1 ? "s" : ""}`);
   if (m.limit) parts.push(`stopped at the limit of ${m.limit} tool rounds (mcp.max_rounds)`);
   const s = parts.join(" · ");   // ("Stopped", not "stopped", when nothing comes before it: a stop has no usage)
@@ -671,10 +674,41 @@ export async function send() {
   await answer();
 }
 // answers taken out of a chat: the files they made in its folder go, the ones they changed come back
+// (orphans: answers deleted on their own, whose changes stay until an answer before them is undone)
 export async function rewindFiles(c, gone) {
   const turns = gone.filter((x) => x.role === "assistant").map((x) => x.id);
   if (!turns.length) return;
-  try { await api("api/files/rewind", {method: "POST", body: {chat: c.id, turns}}); } catch (e) { /* no folder */ }
+  try { await api("api/files/rewind", {method: "POST", body: {chat: c.id, turns, orphans: c.orphans || []}}); } catch (e) { /* no folder */ }
+}
+// one message out of the chat, the user's or an answer, with Undo; the last answer's files go with it once Undo is gone,
+// an earlier one's stay, as the answers after it built on them
+export function deleteMessage(m) {
+  const c = S.current, ms = c.messages, i = ms.indexOf(m);
+  if (i < 0) return;
+  if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  ms.splice(i, 1);
+  if (S.editIndex != null) cancelEdit();
+  saveChat(c);
+  emit();
+  updateCtxMeter();
+  let back = false;
+  toast("info", "Message deleted", "", 6000, {label: "Undo", run: () => {
+    back = true;
+    if (!c.messages.includes(m)) c.messages.splice(Math.min(i, c.messages.length), 0, m);
+    saveChat(c);
+    emit();
+    updateCtxMeter();
+  }});
+  if (m.role !== "assistant") return;
+  setTimeout(async () => {
+    if (back || c.messages.includes(m)) return;
+    if (c.messages.slice(i).some((x) => x.role === "assistant")) {
+      c.orphans = [...(c.orphans || []), m.id].slice(-60);
+      saveChat(c);
+    } else {
+      await rewindFiles(c, [m]);
+    }
+  }, 6100);
 }
 export async function regenerate() {
   const c = S.current, ms = c.messages;
