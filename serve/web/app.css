@@ -287,7 +287,7 @@
 /* an answer */
 .answer { display: flex; flex-direction: column; gap: 10px; font-size: var(--st-fs-chat); line-height: var(--st-lh-chat); min-width: 0; }
 .answer__body:empty { display: none; }
-.answer__body.is-streaming > :last-child:not(.code):not(.tool-solo):not(.md-math):not(.md-table):not(.md-rows):not(.rc-callout):not(.md-tasks):not(.md-rule)::after, .answer__body.is-streaming > :last-child > li:last-child::after {
+.answer__body.is-streaming > :last-child:not(.code):not(.tool-solo):not(.md-math):not(.md-table):not(.md-rows):not(.rc-callout):not(.md-tasks):not(.md-rule):not(.rc-card):not(.rc-slot)::after, .answer__body.is-streaming > :last-child > li:last-child::after {
   content: ""; display: inline-block; width: 2px; height: 1.15em; margin-left: 2px; vertical-align: -.2em; border-radius: 1px;
   background: var(--st-accent); animation: caret 1.1s ease-in-out infinite; }
 /* (the caret: on for most of the beat, a soft fade off and back) */
