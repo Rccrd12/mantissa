@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -131,6 +132,20 @@ def needs_card(mode: str, internet: bool, chat_allowed: bool) -> bool:
     if chat_allowed:
         return False
     return mode == "ask"
+
+
+# commands that only work online: a package installed or downloaded, a page or a repository fetched.  The model may
+# forget `internet`; these get it anyway, so the user's card says Internet and allowing it lets them work
+NEEDS_INTERNET = re.compile(
+    r"(?i)(?:\bpip3?(?:\.exe)?\s+(?:install|download)\b(?!.*--no-index)|\bpython3?(?:\.exe)?\s+-m\s+pip\s+(?:install|download)\b(?!.*--no-index)"
+    r"|\b(?:npm|pnpm)\s+(?:install|i|ci|add|update)\b|\byarn\s+(?:add|install)\b|\bnpx\s|\buv\s+(?:pip\s+install|add|sync)\b"
+    r"|\bconda\s+install\b|\bcurl(?:\.exe)?\s|\bwget\s|\bgit\s+(?:clone|pull|fetch)\b|\binvoke-(?:webrequest|restmethod)\b"
+    r"|\biwr\s|\birm\s+https?:|\bcargo\s+(?:install|add|fetch)\b|\bgo\s+(?:get|install)\b)")
+
+
+def needs_internet(command: str) -> bool:
+    """Whether a command only works online (NEEDS_INTERNET): pip install, npm install, curl, git clone..."""
+    return bool(NEEDS_INTERNET.search(command or ""))
 
 
 def checked_command(command) -> str:
@@ -367,7 +382,8 @@ def tool_spec(timeout_s: int = DEFAULT_TIMEOUT, internet_allowed: bool = True) -
     if internet_allowed:
         props["internet"] = {"type": "boolean", "description": "true only if the command needs the internet (pip "
                                                               "install, a download): the user is asked first."}
-        net = " It has no internet unless you set internet (the user is asked first)."
+        net = (" It is offline unless you set internet: pip install, npm install or a download fails without it, "
+               "so set it for those (the user is asked first).")
     else:
         net = " It has no internet."
     about = ("Runs a command in your own folder, with cmd.exe, in Mantissa's sandbox: it sees and changes only that "

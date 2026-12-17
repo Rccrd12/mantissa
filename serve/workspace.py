@@ -1032,6 +1032,7 @@ class ChatTools:
             command = sandbox.checked_command(command)
         except ValueError as e:
             return out(False, f"error: {e}")
+        internet = internet or sandbox.needs_internet(command)   # (pip install and the like, even when not asked for)
         # Ask: a command in the sandbox runs without a card (the copies only, no internet); one that wants the internet
         # asks every time.  Run never asks.  (serve/agent.py)
         if internet and self.mode != "run":
