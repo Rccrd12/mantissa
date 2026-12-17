@@ -496,6 +496,8 @@ struct Engine {
     float *streams_b = nullptr, *sc_b = nullptr, *y_b = nullptr, *f_b = nullptr, *lat_b = nullptr, *acc_b = nullptr,
           *dcpu_b = nullptr;
     float *h_router_b = nullptr, *h_lat_b = nullptr, *h_acc_b = nullptr;
+    float *x_b = nullptr, *mix_b = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr, *ba = nullptr, *bb = nullptr,
+          *bg = nullptr, *bo = nullptr, *bup = nullptr;   // (the batched projections' inputs and outputs)
     std::vector<int> pick_rank;   // [t][expert]: where the token's picks put it
     std::vector<g4cpu::Q8> q_lat_b;
     std::vector<g4cpu::Q8> q_hid;
@@ -586,6 +588,14 @@ struct Engine {
     void mv_raw(const void* p, int type, int n_in, int n_out, const float* xin, float* yout) {
         k::native_quantize_q8_1(xin, q8, n_in, 1, s);
         k::native_mmvq(type, p, q8, yout, n_in, n_out, 1, s);
+    }
+    // T columns at once (xin [T][n_in] -> yout [T][n_out]), eight at a time: each column bitwise what mv gives it
+    void mvb(const DW& w, const float* xin, float* yout, int T) {
+        for (int c = 0; c < T; c += 8) {
+            const int nc = std::min(8, T - c);
+            k::native_quantize_q8_1(xin + (size_t) c * w.n_in, q8, w.n_in, nc, s);
+            k::native_mmvq(w.type, w.p, q8, yout + (size_t) c * w.n_out, w.n_in, w.n_out, nc, s);
+        }
     }
     void rms(const float* xin, const float* w, float* yout, int n, int rows = 1) {
         k_rms_rows<<<rows, TB, 0, s>>>(xin, w, yout, n, eps);
@@ -740,7 +750,17 @@ struct Engine {
         CK(cudaMallocHost(&h_lat_b, (size_t) TMAX * std::max(latent, 1) * 4));
         CK(cudaMallocHost(&h_acc_b, (size_t) TMAX * std::max(latent, 1) * 4));
         pick_rank.assign((size_t) TMAX * n_expert, 0);
-        CK(cudaMalloc(&q8, k::native_q8_1_bytes((std::max(wide, E) + 255) / 256 * 256, 1)));
+        {
+            int nmax = 0;   // the widest projection's output
+            for (const Layer& l : L)
+                for (const DW* w : {&l.q, &l.k, &l.v, &l.alpha, &l.beta, &l.gate, &l.ik, &l.up, &l.down, &l.o})
+                    nmax = std::max(nmax, w->n_out);
+            for (const Layer& l : L) nmax = std::max(nmax, l.n_ff_exp);
+            nmax = std::max({nmax, E, n_head * head, H * DV, n_expert, idx_dim});
+            x_b = dalloc((size_t) TMAX * E); mix_b = dalloc((size_t) TMAX * E);
+            for (float** b : {&bq, &bk, &bv, &ba, &bb, &bg, &bo, &bup}) *b = dalloc((size_t) TMAX * nmax);
+        }
+        CK(cudaMalloc(&q8, k::native_q8_1_bytes((std::max(wide, E) + 255) / 256 * 256, 8)));
         // the attention caches
         for (Layer& l : L) {
             if (l.mixer != Mixer::Mqa) continue;
@@ -919,57 +939,79 @@ struct Engine {
         return cpu[m].first;
     }
 
-    void gdp(Layer& l, const float* xin, float* out) {
-        mv(l.q, xin, t1);
-        mv(l.k, xin, t1 + (size_t) H * DK);
-        mv(l.v, xin, t1 + (size_t) H * DK * (1 + R));
-        k_conv_silu<<<nblk(C), TB, 0, s>>>(t1, l.conv_state, l.conv_w, t2, C);
-        mv(l.alpha, xin, t3);
-        mv(l.beta, xin, t3 + 64);
-        k_gdp<128, 64, 3><<<H, 256, 0, s>>>(t2, t3, t3 + 64, l.dt_b, l.ssm_a, decay_min, l.state, t4, H);
-        mv(l.gate, xin, t5);
-        k_mul_silu<<<nblk(H * DV), TB, 0, s>>>(t4, t5, H * DV);
-        k_rms_rows<<<H, 64, 0, s>>>(t4, nullptr, t4, DV, eps);
-        k_mul<<<nblk(H * DV), TB, 0, s>>>(t4, l.ssm_norm, H * DV);
-        mv(l.o, t4, out);
+    // gdp for T tokens: the projections batched (mvb), the convolution and the recurrence token after token
+    void gdp_batch(Layer& l, int T) {
+        const int nq = l.q.n_out, nk = l.k.n_out, nv = l.v.n_out;   // (t1's layout: q | k | v, as gdp's)
+        mvb(l.q, x_b, bq, T);
+        mvb(l.k, x_b, bk, T);
+        mvb(l.v, x_b, bv, T);
+        mvb(l.alpha, x_b, ba, T);
+        mvb(l.beta, x_b, bb, T);
+        mvb(l.gate, x_b, bg, T);
+        for (int t = 0; t < T; ++t) {
+            CK(cudaMemcpyAsync(t1, bq + (size_t) t * nq, (size_t) nq * 4, cudaMemcpyDeviceToDevice, s));
+            CK(cudaMemcpyAsync(t1 + nq, bk + (size_t) t * nk, (size_t) nk * 4, cudaMemcpyDeviceToDevice, s));
+            CK(cudaMemcpyAsync(t1 + nq + nk, bv + (size_t) t * nv, (size_t) nv * 4, cudaMemcpyDeviceToDevice, s));
+            k_conv_silu<<<nblk(C), TB, 0, s>>>(t1, l.conv_state, l.conv_w, t2, C);
+            CK(cudaMemcpyAsync(t3, ba + (size_t) t * l.alpha.n_out, (size_t) l.alpha.n_out * 4, cudaMemcpyDeviceToDevice, s));
+            CK(cudaMemcpyAsync(t3 + 64, bb + (size_t) t * l.beta.n_out, (size_t) l.beta.n_out * 4, cudaMemcpyDeviceToDevice, s));
+            float* go = bo + (size_t) t * H * DV;
+            k_gdp<128, 64, 3><<<H, 256, 0, s>>>(t2, t3, t3 + 64, l.dt_b, l.ssm_a, decay_min, l.state, go, H);
+            k_mul_silu<<<nblk(H * DV), TB, 0, s>>>(go, bg + (size_t) t * H * DV, H * DV);
+            k_rms_rows<<<H, 64, 0, s>>>(go, nullptr, go, DV, eps);
+            k_mul<<<nblk(H * DV), TB, 0, s>>>(go, l.ssm_norm, H * DV);
+        }
+        mvb(l.o, bo, mix_b, T);
     }
 
-    void mqa(Layer& l, const float* xin, float* out, int p) {
-        const int n_pos = p + 1;
-        mv(l.q, xin, t1);
-        mv(l.k, xin, t2);
-        mv(l.v, xin, t3);
-        k_to_f16<<<nblk(head), TB, 0, s>>>(t2, l.Kc + (size_t) p * head, head);
-        k_to_f16<<<nblk(head), TB, 0, s>>>(t3, l.Vc + (size_t) p * head, head);
-        // the indexer's key, every position; its scores only past top_k positions
-        mv(l.ik, xin, t2);
-        k_layernorm<<<1, 128, 0, s>>>(t2, l.ik_norm, l.ik_norm_b, t3, idx_dim, ln_eps);
-        k_to_f16<<<nblk(idx_dim), TB, 0, s>>>(t3, l.IKc + (size_t) p * idx_dim, idx_dim);
-        const uint8_t* kp = nullptr;
-        if (n_pos > idx_top_k) {
-            k_layernorm<<<1, TB, 0, s>>>(xin, l.iq_norm, l.iq_norm_b, t4, E, ln_eps);
-            mv(l.iq_b, t4, t2);
-            mv(l.iproj, xin, t3);
-            const float sc = 1.0f / std::sqrt((float) (idx_dim * idx_heads));
-            CK(cudaMemsetAsync(t5, 0, (size_t) idx_heads * 4, s));
-            k_axpy<<<nblk(idx_heads), TB, 0, s>>>(t5, t3, sc, idx_heads);
-            k_idx_scores<<<nblk((long) n_pos * 32), TB, 0, s>>>(t2, l.IKc, t5, iscores, idx_heads, idx_dim, n_pos);
-            CK(cudaMemcpyAsync(h_iscores.data(), iscores, (size_t) n_pos * 4, cudaMemcpyDeviceToHost, s));
-            CK(cudaStreamSynchronize(s));
-            std::vector<int> ord(n_pos);
-            for (int i = 0; i < n_pos; ++i) ord[i] = i;
-            std::nth_element(ord.begin(), ord.begin() + idx_top_k, ord.end(),
-                             [&](int a, int b) { return h_iscores[a] > h_iscores[b] || (h_iscores[a] == h_iscores[b] && a < b); });
-            std::fill(h_keep.begin(), h_keep.begin() + n_pos, 0);
-            for (int i = 0; i < idx_top_k; ++i) h_keep[ord[i]] = 1;
-            CK(cudaMemcpyAsync(keep, h_keep.data(), n_pos, cudaMemcpyHostToDevice, s));
-            kp = keep;
+    // mqa for T tokens at positions p ..: every token's key, value and indexer key written first, then each token's
+    // attention over the positions up to its own
+    void mqa_batch(Layer& l, int T, int p) {
+        const int nq = n_head * head;
+        mvb(l.q, x_b, bq, T);
+        mvb(l.k, x_b, bk, T);
+        mvb(l.v, x_b, bv, T);
+        mvb(l.ik, x_b, ba, T);
+        for (int t = 0; t < T; ++t) {
+            k_to_f16<<<nblk(head), TB, 0, s>>>(bk + (size_t) t * head, l.Kc + (size_t) (p + t) * head, head);
+            k_to_f16<<<nblk(head), TB, 0, s>>>(bv + (size_t) t * head, l.Vc + (size_t) (p + t) * head, head);
+            k_layernorm<<<1, 128, 0, s>>>(ba + (size_t) t * idx_dim, l.ik_norm, l.ik_norm_b, t3, idx_dim, ln_eps);
+            k_to_f16<<<nblk(idx_dim), TB, 0, s>>>(t3, l.IKc + (size_t) (p + t) * idx_dim, idx_dim);
         }
-        k_attn_scores<<<nblk((long) n_pos * 32), TB, 0, s>>>(t1, l.Kc, kp, scores, n_head, head, n_pos,
-                                                              1.0f / std::sqrt((float) head));
-        k_attn_out<<<n_head, TB, 0, s>>>(scores, l.Vc, t4, head, n_pos);
-        mv(l.o, t4, out);
+        for (int t = 0; t < T; ++t) {
+            const int n_pos = p + t + 1;
+            const float* xin = x_b + (size_t) t * E;
+            const uint8_t* kp = nullptr;
+            if (n_pos > idx_top_k) kp = indexer_keep(l, xin, n_pos);
+            k_attn_scores<<<nblk((long) n_pos * 32), TB, 0, s>>>(bq + (size_t) t * nq, l.Kc, kp, scores, n_head, head,
+                                                                  n_pos, 1.0f / std::sqrt((float) head));
+            k_attn_out<<<n_head, TB, 0, s>>>(scores, l.Vc, bo + (size_t) t * nq, head, n_pos);
+        }
+        mvb(l.o, bo, mix_b, T);
     }
+
+    // past top_k positions: the lightning indexer's choice of the positions a query reads (keep, on the GPU)
+    const uint8_t* indexer_keep(Layer& l, const float* xin, int n_pos) {
+        k_layernorm<<<1, TB, 0, s>>>(xin, l.iq_norm, l.iq_norm_b, t4, E, ln_eps);
+        mv(l.iq_b, t4, t2);
+        mv(l.iproj, xin, t3);
+        const float sc = 1.0f / std::sqrt((float) (idx_dim * idx_heads));
+        CK(cudaMemsetAsync(t5, 0, (size_t) idx_heads * 4, s));
+        k_axpy<<<nblk(idx_heads), TB, 0, s>>>(t5, t3, sc, idx_heads);
+        k_idx_scores<<<nblk((long) n_pos * 32), TB, 0, s>>>(t2, l.IKc, t5, iscores, idx_heads, idx_dim, n_pos);
+        CK(cudaMemcpyAsync(h_iscores.data(), iscores, (size_t) n_pos * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        std::vector<int> ord(n_pos);
+        for (int i = 0; i < n_pos; ++i) ord[i] = i;
+        std::nth_element(ord.begin(), ord.begin() + idx_top_k, ord.end(),
+                         [&](int a, int b) { return h_iscores[a] > h_iscores[b] || (h_iscores[a] == h_iscores[b] && a < b); });
+        std::fill(h_keep.begin(), h_keep.begin() + n_pos, 0);
+        for (int i = 0; i < idx_top_k; ++i) h_keep[ord[i]] = 1;
+        CK(cudaMemcpyAsync(keep, h_keep.data(), n_pos, cudaMemcpyHostToDevice, s));
+        CK(cudaStreamSynchronize(s));   // (h_keep is the host's, and the next token writes it)
+        return keep;
+    }
+
 
     // ---- a mixture-of-experts layer for T tokens at once (T = 1 when generating): (A) each token's router, latent
     // and shared expert, then one wait for the GPU; (B) the picks, the cached experts on the GPU, each other expert
@@ -977,18 +1019,16 @@ struct Engine {
     // where token at a time read them T times); (C) each token's sum normed and brought back up
     void moe_batch(int li, int T) {
         Layer& l = L[li];
-        for (int t = 0; t < T; ++t) {
-            const float* scb = sc_b + (size_t) t * E;
-            k_mv_f32<<<nblk((long) n_expert * 32), TB, 0, s>>>(l.router, scb, t1, E, n_expert);
-            CK(cudaMemcpyAsync(h_router_b + (size_t) t * n_expert, t1, (size_t) n_expert * 4, cudaMemcpyDeviceToHost, s));
-            float* lt = lat_b + (size_t) t * latent;
-            mv(l.lat_down, scb, lt);
-            if (lane) CK(cudaMemcpyAsync(h_lat_b + (size_t) t * latent, lt, (size_t) latent * 4, cudaMemcpyDeviceToHost, s));
-            // the shared expert meanwhile
-            mv(l.sh_up, y_b + (size_t) t * E, t2);
-            k_relu2<<<nblk(l.n_ff_exp), TB, 0, s>>>(t2, l.n_ff_exp);
-            mv(l.sh_down, t2, f_b + (size_t) t * E);
-        }
+        for (int t = 0; t < T; ++t)
+            k_mv_f32<<<nblk((long) n_expert * 32), TB, 0, s>>>(l.router, sc_b + (size_t) t * E, bq + (size_t) t * n_expert,
+                                                               E, n_expert);
+        CK(cudaMemcpyAsync(h_router_b, bq, (size_t) T * n_expert * 4, cudaMemcpyDeviceToHost, s));
+        mvb(l.lat_down, sc_b, lat_b, T);
+        if (lane) CK(cudaMemcpyAsync(h_lat_b, lat_b, (size_t) T * latent * 4, cudaMemcpyDeviceToHost, s));
+        // the shared expert meanwhile
+        mvb(l.sh_up, y_b, bup, T);
+        k_relu2<<<nblk((long) T * l.n_ff_exp), TB, 0, s>>>(bup, T * l.n_ff_exp);
+        mvb(l.sh_down, bup, f_b, T);
         double tm = prof ? now_s() : 0;
         CK(cudaStreamSynchronize(s));
         if (prof) { t_wait += now_s() - tm; tm = now_s(); }
@@ -1068,12 +1108,9 @@ struct Engine {
                 copy_in(sl, li, c.first);
             }
         }
-        for (int t = 0; t < T; ++t) {
-            float* ac = acc_b + (size_t) t * latent;
-            rms(ac, l.routed_norm, ac, latent);
-            mv(l.lat_up, ac, t5);
-            k_add<<<nblk(E), TB, 0, s>>>(f_b + (size_t) t * E, t5, E);
-        }
+        rms(acc_b, l.routed_norm, acc_b, latent, T);
+        mvb(l.lat_up, acc_b, bup, T);
+        k_add<<<nblk((long) T * E), TB, 0, s>>>(f_b, bup, T * E);
     }
 
     // the token's embedding row, as floats
@@ -1114,25 +1151,27 @@ struct Engine {
         for (int li = 0; li < n_layer; ++li) {
             Layer& l = L[li];
             for (int t = 0; t < T; ++t) {
-                float* st = streams_b + (size_t) t * n_stream * E;
-                k_hc_read<<<1, TB, 0, s>>>(st, n_stream, E, l.hc_attn_read, l.attn_norm, x, eps);
+                const float* st = streams_b + (size_t) t * n_stream * E;
+                k_hc_read<<<1, TB, 0, s>>>(st, n_stream, E, l.hc_attn_read, l.attn_norm, x_b + (size_t) t * E, eps);
                 if (l.ffn == Ffn::Moe)
                     k_hc_read<<<1, TB, 0, s>>>(st, n_stream, E, l.hc_moe_read, l.pre_exp_norm, sc_b + (size_t) t * E, eps);
-                if (l.mixer == Mixer::Gdp) gdp(l, x, mix);
-                else mqa(l, x, mix, p + t);
-                k_hc_write<<<nblk(E), TB, 0, s>>>(st, n_stream, E, l.hc_attn_mix, l.hc_attn_write, mix);
-                if (l.ffn == Ffn::None) continue;
-                float* yt = y_b + (size_t) t * E;
-                k_hc_read<<<1, TB, 0, s>>>(st, n_stream, E, l.hc_ffn_read, l.ffn_norm, yt, eps);
-                if (l.ffn == Ffn::Dense) {
-                    mv(l.up, yt, t1);
-                    k_relu2<<<nblk(l.up.n_out), TB, 0, s>>>(t1, l.up.n_out);
-                    mv(l.down, t1, f);
-                    k_hc_write<<<nblk(E), TB, 0, s>>>(st, n_stream, E, l.hc_ffn_mix, l.hc_ffn_write, f);
-                }
             }
-            if (l.ffn != Ffn::Moe) continue;
-            moe_batch(li, T);
+            if (l.mixer == Mixer::Gdp) gdp_batch(l, T);
+            else mqa_batch(l, T, p);
+            for (int t = 0; t < T; ++t) {
+                float* st = streams_b + (size_t) t * n_stream * E;
+                k_hc_write<<<nblk(E), TB, 0, s>>>(st, n_stream, E, l.hc_attn_mix, l.hc_attn_write, mix_b + (size_t) t * E);
+                if (l.ffn != Ffn::None)
+                    k_hc_read<<<1, TB, 0, s>>>(st, n_stream, E, l.hc_ffn_read, l.ffn_norm, y_b + (size_t) t * E, eps);
+            }
+            if (l.ffn == Ffn::None) continue;
+            if (l.ffn == Ffn::Dense) {
+                mvb(l.up, y_b, bup, T);
+                k_relu2<<<nblk((long) T * l.up.n_out), TB, 0, s>>>(bup, T * l.up.n_out);
+                mvb(l.down, bup, f_b, T);
+            } else {
+                moe_batch(li, T);
+            }
             for (int t = 0; t < T; ++t)
                 k_hc_write<<<nblk(E), TB, 0, s>>>(streams_b + (size_t) t * n_stream * E, n_stream, E, l.hc_ffn_mix,
                                                   l.hc_ffn_write, f_b + (size_t) t * E);
