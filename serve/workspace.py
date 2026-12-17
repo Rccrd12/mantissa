@@ -127,8 +127,16 @@ def folders_note(home: Path | None = None) -> str:
             "from the user's name.")
 
 
+# the Preview beside the chat (serve/preview.py) shows an HTML page live, and a Python window only opens on the PC itself
+PREVIEW_NOTE = (" A game, an app with a window or anything interactive: unless the user asks for another language, write "
+                "it as a web page, an index.html in a folder of its own with its JavaScript and CSS beside it or inside "
+                "it, not Python with pygame or tkinter. The user sees and plays a page at once in the Preview beside the "
+                "chat, on any device; a Python window opens only on the computer itself. Python is for scripts that "
+                "print or save files: a chart saved as a PNG shows in the Preview too.")
+
+
 def system_note(home: Path | None = None) -> str:
-    return NOTE + folders_note(home)
+    return NOTE + PREVIEW_NOTE + folders_note(home)
 
 
 # ------------------------------------------------------------------------------------------------ what is never copied
@@ -1249,4 +1257,5 @@ def with_note(messages: list, note: str) -> list:
 
 
 FAR_NOTE = (" You have a folder of your own for this chat (the workspace tools): files you write there are shown to the user. "
-            "This device can't reach the files of the computer Mantissa runs on: if asked for one, say so.")
+            "This device can't reach the files of the computer Mantissa runs on: if asked for one, say so."
+            + PREVIEW_NOTE)
