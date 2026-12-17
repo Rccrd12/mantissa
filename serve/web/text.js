@@ -1,5 +1,4 @@
-// Mantissa's text renderer: Markdown and TeX (as MathML), from Lumo - github.com/Rccrd12/Lumo, MIT
-// (Copyright (c) 2026 Louis Raillé, Riccardo Gentili; serve/text/vendor/LICENSE). Built by serve/text/build.mjs: don't edit, rebuild.
+// Mantissa's text renderer: Markdown and TeX (as MathML). Built by serve/text/build.mjs: don't edit, rebuild.
 var __defProp = Object.defineProperty;
 var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
 var __publicField = (obj, key, value) => __defNormalProp(obj, typeof key !== "symbol" ? key + "" : key, value);

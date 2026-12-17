@@ -91,8 +91,7 @@ await build({
   loader: { ".css": "empty" },   // (the cards' styles: cards.css, below)
   legalComments: "inline",
   banner: {
-    js: "// Mantissa's text renderer: Markdown and TeX (as MathML), from Lumo - github.com/Rccrd12/Lumo, MIT\n" +
-      "// (Copyright (c) 2026 Louis Raillé, Riccardo Gentili; serve/text/vendor/LICENSE). Built by serve/text/build.mjs: don't edit, rebuild.",
+    js: "// Mantissa's text renderer: Markdown and TeX (as MathML). Built by serve/text/build.mjs: don't edit, rebuild.",
   },
   logLevel: "warning",
 });
