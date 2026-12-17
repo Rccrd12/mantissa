@@ -18,6 +18,9 @@ Keys, passwords, browser profiles, network paths and Mantissa's own folder are n
 copies only with Settings › Use on your phone › Files on this PC on, and a PIN, a password or the API key set. The folder
 goes with its chat.
 
+**Mantissa's own instructions can be turned off.** Settings › Global instructions has a switch for them, with one for
+the formulas and one for the cards.
+
 **Cards in the answers.** The chat draws Lumo's cards: checklists you tick, quizzes, bar and line charts, steps,
 side-by-side comparisons, a calculator with sliders, plots and timelines, beside the tips and warnings it already drew.
 The model learns them from the chat's own instructions (```mantissa-quiz and the like) and uses them unasked, in the user's language; a block it gets wrong stays as code.

@@ -43,7 +43,7 @@ const FIND = {
   general: "theme dark light system look colours show thinking keyboard shortcuts keys",
   chat: "model context size tokens port engine sampling presets thinking no thinking instant recommended exact level temperature top-p top-k " +
         "min-p max tokens seed penalties repetition frequency presence other apps shared api turbo budget",
-  instr: "system prompt instructions new chats",
+  instr: "system prompt instructions new chats built-in formulas math cards",
   connect: "api openai anthropic base url address key claude code curl sdk examples",
   phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve " +
          "files folder copies",
@@ -385,7 +385,21 @@ function Instructions() {
       }}></textarea></section>
     ${c && c.messages.length ? html`<${Group}><${Row} icon="chat" label="This chat"
         sub=${c.system && c.system.trim() ? `“${c.system.trim().slice(0, 90)}${c.system.trim().length > 90 ? "…" : ""}”` : "No instructions of its own."}>
-      <button type="button" class="btn btn--secondary btn--sm" onClick=${() => chatInstructions(c)}>Edit</button><//><//>` : null}`;
+      <button type="button" class="btn btn--secondary btn--sm" onClick=${() => chatInstructions(c)}>Edit</button><//><//>` : null}
+    <${Group} cap="Built in">
+    <${Row} icon="edit" label="Mantissa's instructions" sub="Added to every chat after yours.">
+      <${Switch} label="Mantissa's instructions" on=${P.notes !== false} onChange=${(v) => notes({notes: v})}/><//>
+    <${Row} icon="chat" label="Formulas" sub="How to write math so it renders.">
+      <${Switch} label="Formulas" on=${P.notes !== false && P.notes_math !== false} disabled=${P.notes === false}
+        onChange=${(v) => notes({notes_math: v})}/><//>
+    <${Row} icon="chat" label="Cards" sub="Quizzes, plots, steps and the other cards in answers.">
+      <${Switch} label="Cards" on=${P.notes !== false && P.notes_cards !== false} disabled=${P.notes === false}
+        onChange=${(v) => notes({notes_cards: v})}/><//><//>`;
+}
+// (the chat on screen counts them again at once: the context meter)
+function notes(patch) {
+  savePrefs(patch);
+  updateCtxMeter();
 }
 
 // ------------------------------------------------------------------ Tools (MCP)

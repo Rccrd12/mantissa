@@ -243,9 +243,16 @@ export function userText(m) {
 export const MATH_NOTE = "Write math as $…$ or $$…$$ with standard LaTeX commands only: never macros defined in the " +
   "user's own files, even when quoting them.";
 // (and how to write the cards the page draws: cards-note.js)
+// Mantissa's own notes after the chat's instructions, as Settings › Global instructions turns them on: how to write
+// math, the tools' notes (they come with their tools), how to draw the cards
+function builtInNotes(tools) {
+  const on = P.notes !== false;
+  return [on && P.notes_math !== false ? MATH_NOTE : null, ...tools, on && P.notes_cards !== false ? CARDS_NOTE : null]
+    .filter(Boolean);
+}
 export function systemText(chat) {
-  const own = (chat.system || "").trim(), notes = `${MATH_NOTE}\n\n${CARDS_NOTE}`;
-  return own ? `${own}\n\n${notes}` : notes;
+  const own = (chat.system || "").trim(), notes = builtInNotes([]).join("\n\n");
+  return [own, notes].filter(Boolean).join("\n\n");
 }
 // `light`: pictures as placeholders (the context meter's count needs only where they are)
 export function apiMessages(chat, msgs = chat.messages, light = false) {
