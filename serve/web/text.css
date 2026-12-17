@@ -1,6 +1,6 @@
 /* serve/web/text.css - an answer's text as text.js draws it (built from serve/text):
-   paragraphs, headings, lists, quotes, tables, GitHub's alerts, task lists and TeX as MathML.  The math rules are
-   Lumo's (windows/src/styles/06-markdown.css, MIT), their colours the page's ink; the rest in Mantissa's tokens. */
+   paragraphs, headings, lists, quotes, tables, GitHub's alerts, task lists and TeX as MathML.  The colours are
+   the page's ink, the rest in Mantissa's tokens. */
 
 /* Latin Modern Math: the face of LaTeX with the tables MathML needs (GUST Font License: fonts/GUST-FONT-LICENSE-latinmodern.txt) */
 @font-face {
