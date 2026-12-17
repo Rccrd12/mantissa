@@ -1,0 +1,115 @@
+"""Mistral 5 Nano's output as the server reads it: [THINK]...[/THINK] and [TOOL_CALLS]NAME[ARGS]{...} (MistralRewriter),
+streamed in pieces that cut its marks anywhere."""
+import tempfile
+import unittest
+from pathlib import Path
+
+from serve.frontend import ChatTemplate, MistralRewriter, OutputParser
+
+# the template Mistral 5 Nano's GGUF carries (tokenizer.chat_template of AtomicChat's MXFP4_MOE conversion)
+TEMPLATE = r"""{{- bos_token -}}
+{%- if messages[0]['role'] == 'system' -%}
+    {{- '[SYSTEM_PROMPT]' + messages[0]['content'] + '[/SYSTEM_PROMPT]' -}}
+{%- endif -%}
+{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high', 'max'] else 'low' -%}
+{{- '[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]' -}}
+{%- for message in messages -%}
+    {%- if message['role'] == 'user' -%}
+        {{- '[INST]' + message['content'] + '[/INST]' -}}
+    {%- elif message['role'] == 'assistant' -%}
+        {{- message['content'] + eos_token -}}
+    {%- elif not (loop.first and message['role'] == 'system') -%}
+        {{- raise_exception('Expected text messages with user, assistant or initial system role') -}}
+    {%- endif -%}
+{%- endfor -%}
+"""
+
+
+def events(chunks, thinking=True):
+    p = OutputParser(thinking=thinking, tools=[{"name": "get_weather"}], mistral=True)
+    out = []
+    for c in chunks:
+        out += p.feed(c)
+    return out + p.finish()
+
+
+def split_everywhere(text):
+    """Every way of cutting `text` in two pieces, and one character at a time."""
+    yield [text]
+    for i in range(1, len(text)):
+        yield [text[:i], text[i:]]
+    yield list(text)
+
+
+class MistralOutput(unittest.TestCase):
+    def kinds(self, evs):
+        text = {}
+        calls = []
+        for e in evs:
+            if e.kind == "tool_call":
+                calls.append((e.call.name, e.call.arguments))
+            elif e.kind in ("reasoning", "content"):
+                text[e.kind] = text.get(e.kind, "") + e.text
+        return text, calls
+
+    def test_thinking_then_answer(self):
+        for chunks in split_everywhere("[THINK]Let me think.[/THINK]Paris."):
+            self.assertEqual(self.kinds(events(chunks)), ({"reasoning": "Let me think.", "content": "Paris."}, []))
+
+    def test_answer_without_thinking_block(self):
+        self.assertEqual(self.kinds(events(["Paris."])), ({"content": "Paris."}, []))
+        self.assertEqual(self.kinds(events(["Paris."], thinking=False)), ({"content": "Paris."}, []))
+
+    def test_calls(self):
+        text = '[THINK]ok[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris", "days": 3}' \
+               '[TOOL_CALLS]get_weather[ARGS]{}</s>'
+        for chunks in split_everywhere(text):
+            got = self.kinds(events(chunks))
+            self.assertEqual(got[1], [("get_weather", {"city": "Paris", "days": 3}), ("get_weather", {})], chunks)
+            self.assertEqual(got[0], {"reasoning": "ok"})
+
+    def test_call_cut_off(self):
+        text, calls = self.kinds(events(['[TOOL_CALLS]get_weather[ARGS]{"city": "Par']))
+        self.assertEqual(calls, [])                     # (not a call: its text)
+
+    def test_long_call_streams(self):
+        body = "x" * 3000
+        r = MistralRewriter(thinking=False)
+        out = r.feed('[TOOL_CALLS]write_file[ARGS]{"path": "a.txt", "content": "' + body[:2000])
+        self.assertIn("write_file", out)                # (its name goes out before the call ends)
+        out += r.feed(body[2000:] + '"}') + r.finish()
+        self.assertIn('"' + body + '"', out)
+
+
+class MistralTemplate(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        d = tempfile.mkdtemp()
+        (Path(d) / "chat_template.jinja").write_text(TEMPLATE, encoding="utf-8")
+        cls.t = ChatTemplate(Path(d) / "chat_template.jinja")
+
+    def test_recognised(self):
+        self.assertTrue(self.t.mistral)
+        self.assertFalse(self.t.qwen or self.t.gemma4 or self.t.inkling)
+
+    def test_levels(self):
+        head = '<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "%s"}[/MODEL_SETTINGS]'
+        msgs = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"}]
+        for level, word in (("low", "low"), ("high", "high"), ("max", "max"), (None, "low"), ("none", "low")):
+            kw = {"reasoning_effort": level} if level else {}
+            self.assertEqual(self.t.render(msgs, **kw), head % word + "[INST]Hi[/INST]")
+        self.assertIn('"high"', self.t.render(msgs, reasoning_effort="high", enable_thinking=False))
+
+    def test_tools_and_systems(self):
+        msgs = [{"role": "user", "content": "Weather?"}, {"role": "system", "content": "Late note."},
+                {"role": "assistant", "content": None,
+                 "tool_calls": [{"function": {"name": "w", "arguments": {"c": 1}}}]},
+                {"role": "tool", "content": "sunny"}, {"role": "user", "content": "And so?"}]
+        self.assertEqual(self.t.render(msgs),
+                         '<s>[SYSTEM_PROMPT]Late note.[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "low"}'
+                         '[/MODEL_SETTINGS][INST]Weather?[/INST][TOOL_CALLS]w[ARGS]{"c": 1}</s>'
+                         '[INST][TOOL_RESULTS]sunny[/TOOL_RESULTS]\n\nAnd so?[/INST]')
+
+
+if __name__ == "__main__":
+    unittest.main()

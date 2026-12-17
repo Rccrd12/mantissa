@@ -1041,6 +1041,7 @@ int main(int argc, char** argv) {
         std::string cmd;
         ss >> cmd;
         if (cmd == "QUIT") break;
+        if (cmd == "WRAP") continue;   // (the server stopping: one request at a time, it ends on its own)
         if (cmd == "VLEND") { std::printf("VLENT 0\n"); std::fflush(stdout); continue; }
         if (cmd == "VRECLAIM") { std::printf("VRECLAIMED\n"); std::fflush(stdout); continue; }
         if (cmd == "PPL") {

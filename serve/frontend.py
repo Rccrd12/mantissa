@@ -88,6 +88,10 @@ class ChatTemplate:
         # and the result goes in its own turn.  No levels: on or off.  Gemma4Rewriter turns the output into what
         # OutputParser reads.
         self.gemma4 = "<|tool_call>call:" in self.source and "<|channel>thought" in self.source
+        # Mistral 5 Nano (the GGUF's template): [MODEL_SETTINGS]{"reasoning_effort": low | high | max}[/MODEL_SETTINGS]
+        # before the turns, low when told nothing; its thinking [THINK]...[/THINK] and its calls
+        # [TOOL_CALLS]NAME[ARGS]{...} are read by MistralRewriter.  No level turns thinking off
+        self.mistral = "[MODEL_SETTINGS]" in self.source and "[INST]" in self.source
         # the text that ends a tool call in this template's own form (the loop guard's block, _block_suffixes)
         self.call_end = G4_CALL_END if self.gemma4 else CALL_END
 
@@ -126,6 +130,17 @@ class ChatTemplate:
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
             return self.template.render(messages=gemma4_messages(messages), tools=tools,
                                         add_generation_prompt=add_generation_prompt, enable_thinking=not off, **kwargs)
+        if self.mistral:
+            # the server's levels in its words: low, high, max; off and auto are its default, low
+            kwargs.pop("enable_thinking", None)
+            kwargs.pop("thinking_mode", None)
+            level = kwargs.pop("reasoning_effort", None)
+            if level in ("low", "high", "max"):
+                kwargs["reasoning_effort"] = level
+            kwargs.setdefault("bos_token", MS_BOS)
+            kwargs.setdefault("eos_token", MS_EOS)
+            return self.template.render(messages=mistral_messages(messages), tools=tools,
+                                        add_generation_prompt=add_generation_prompt, **kwargs)
         if self.qwen4_effort:
             # the server's levels in Qwen4's words (low / high / max -> low / high / xhigh; auto or none named: its
             # default, high); thinking off as enable_thinking=false alone, which its template writes as off
@@ -1101,7 +1116,7 @@ class InklingRewriter:
 # ------------------------------------------------------------------------------------------------ Mistral 5 Nano
 MS_THINK, MS_THINK_END = "[THINK]", "[/THINK]"               # the thinking: [THINK]...[/THINK]
 MS_CALLS, MS_ARGS = "[TOOL_CALLS]", "[ARGS]"                 # a call: [TOOL_CALLS]NAME[ARGS]{...}
-MS_EOS = "</s>"                                              # where its turn ends
+MS_BOS, MS_EOS = "<s>", "</s>"                               # its text's start, and where its turn ends
 
 
 class MistralRewriter(InklingRewriter):
@@ -1147,23 +1162,34 @@ class MistralRewriter(InklingRewriter):
 
 
 def mistral_messages(messages: list[dict]) -> list[dict]:
-    """The messages as Mistral's template takes them: a tool call's arguments as a JSON string, no None content."""
-    out = []
+    """The messages as Mistral 5 Nano's template takes them: text only, one system message at the start (the others
+    joined to it), a past answer without its thinking.  Its template has no tool turns: a tool call is written as the
+    model writes it ([TOOL_CALLS]NAME[ARGS]{...}) and a tool's result as the next user turn, so a conversation with
+    tools still renders."""
+    system, turns = [], []
     for m in messages:
-        m = dict(m)
-        if m.get("content") is None:
-            m["content"] = ""
-        if m.get("tool_calls"):
-            calls = []
-            for tc in m["tool_calls"]:
-                tc = copy.deepcopy(tc)
-                fn = tc.setdefault("function", {})
-                if not isinstance(fn.get("arguments"), str):
-                    fn["arguments"] = json.dumps(fn.get("arguments") or {}, ensure_ascii=False)
-                calls.append(tc)
-            m["tool_calls"] = calls
-        out.append(m)
-    return out
+        role, text = m.get("role"), m.get("content")
+        if not isinstance(text, str):
+            text = "".join(p.get("text", "") for p in text or [] if isinstance(p, dict))
+        if role in ("system", "developer"):
+            system.append(text)
+            continue
+        if role == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                args = fn.get("arguments")
+                args = args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False)
+                text += MS_CALLS + str(fn.get("name") or "") + MS_ARGS + args
+            role = "assistant"
+        elif role == "tool":
+            text, role = "[TOOL_RESULTS]" + text + "[/TOOL_RESULTS]", "user"
+        else:
+            role = "user"
+        if turns and turns[-1]["role"] == role:        # (two turns of one side in a row: one turn)
+            turns[-1]["content"] += ("" if role == "assistant" else "\n\n") + text
+        else:
+            turns.append({"role": role, "content": text})
+    return ([{"role": "system", "content": "\n\n".join(system)}] if system else []) + turns
 
 
 # ------------------------------------------------------------------------------------------------ Gemma 4
