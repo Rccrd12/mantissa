@@ -71,10 +71,11 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             INK_CALL, INK_END, INK_EOS, INK_MODEL, INK_OTHER_TEXT, INK_TEXT, INK_THINK, InklingRewriter,
                             G4_CALL, G4_CALL_END, G4_CHANNEL, G4_CHANNEL_END, G4_EOS, G4_RESPONSE, G4_TURN_END,
                             Gemma4Rewriter)
-from serve.mcp import McpCancelled, McpHub, hub_from_config, settings_from  # noqa: E402
+from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
 from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env  # noqa: E402
+from serve.mcp import McpHub, settings_from  # noqa: E402  (Settings > Tools: servers added in the app)
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater  # noqa: E402
@@ -7491,11 +7492,11 @@ def make_handler(svc: Service):
             if not self._authorized() or self._foreign_page():
                 return
             try:
+                if path == "/api/mcp":                  # Settings > Tools: the MCP servers (serve/mcp.py)
+                    self._mcp_post()
+                    return
                 if path in ("/api/access", "/api/access/listen", "/api/access/key", "/api/access/signout"):
                     self._access_post(path)
-                    return
-                if path == "/api/mcp":
-                    self._mcp_post()
                     return
                 if path in ("/models/load", "/models/unload"):
                     self._llamacpp_model(path.rsplit("/", 1)[1])
