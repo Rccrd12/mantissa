@@ -1,6 +1,6 @@
 # Mistral 5 Nano on Mantissa: a first run
 
-`mantissa-nemochonk` runs Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B parameters, 7B active) from AtomicChat's `MXFP4_MOE` GGUF. It is the first engine for this model: correct before fast, one token at a time, text only.
+`mantissa-nemochonk` runs Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B parameters, 7B active) from AtomicChat's GGUFs, `IQ2_S` or `MXFP4_MOE`. Text only.
 
 Back to the [README](../../README.md) · the other models: [other-models.md](other-models.md)
 
@@ -13,15 +13,39 @@ The engine follows `ref/nemochonk.py`, a reference forward pass held to llama.cp
 ## Run it
 
 1. Build `mantissa-nemochonk` as in [CONTRIBUTING.md](../../CONTRIBUTING.md): `cmake --build build --target mantissa-nemochonk`.
-2. Download both parts of `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE` from `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`.
-3. Write the tokenizer: `python tools/strata_tokenizer.py --gguf models/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf --out mistral5-nano`.
+2. Download `NemoChonk-Nano-95B-A7B-Preview-IQ2_S.gguf` (28.8 GB) from `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`. With 64 GB of RAM or more, both parts of `MXFP4_MOE` (53.4 GB) keep the original expert weights.
+3. Write the tokenizer: `python tools/strata_tokenizer.py --gguf models/NemoChonk-Nano-95B-A7B-Preview-IQ2_S.gguf --out mistral5-nano`.
 4. Copy [mantissa-mistral5-nano.json](../mistral5-nano/mantissa-mistral5-nano.json) to Mantissa's folder, and the model appears on the Models page.
 
 ## What to expect
 
-On an RTX 5070 Laptop, 8 GB, with 32 GB of RAM: 4.6 GB of weights on the GPU, 1.5 GB of experts cached, 3.3 tok/s with `MXFP4_MOE`. The model is 53 GB, so the experts that don't fit in RAM are read from the SSD.
+On an RTX 5070 Laptop, 8 GB, with 32 GB of RAM and a Core Ultra 9 285H:
 
-- The prompt is read one token at a time, about as fast as the answer is written.
+| GGUF | Prompt, 663 tokens | Answer |
+|---|---|---|
+| `IQ2_S`, 28.8 GB | 66-72 tok/s | 24-26 tok/s |
+| `MXFP4_MOE`, 53.4 GB | 10-12 tok/s | 7 tok/s, 13 after a short prompt |
+
+`IQ2_S` fits in RAM; `MXFP4_MOE` doesn't, and the experts left out are read from the SSD. `IQ2_S` is the weaker quant: in greedy tests it falls into repeating itself sooner.
+
+How it runs: the experts the GPU's cache holds run there, the others on the CPU from RAM (the CPU lane), and the cache keeps the most picked. The prompt goes in batches of 256 tokens, each expert run once for all the tokens that picked it. A generated token's fixed work is replayed from CUDA graphs.
+
+- The thinking has three levels, low, high and max, and can't be turned off; low is the default.
 - The thinking has three levels, low, high and max, and can't be turned off; low is the default.
 - The GGUF's chat template has no tools: a conversation with tool calls still runs, but the model isn't told which tools exist.
 - A changed earlier message restarts the conversation from the beginning, because the recurrent state can't go back.
+
+## MTP
+
+The GGUFs leave out the model's MTP head, which guesses the next three tokens. `tools/nemochonk_mtp_gguf.py` makes it a GGUF of its own from the original checkpoint's `mtp_*` tensors (1.9 GB, in `consolidated-0000*-of-00004.safetensors`), and `--mtp FILE` loads it.
+
+With it the answer is the same, and 72% of the guesses are kept, 3.2 tokens a step; on the laptop above it is no faster, because the tokens a step checks pick their own experts and the CPU computes most of them. It is off unless `--mtp` is given.
+
+## Settings
+
+The engine reads a few environment variables, through the config's `env`:
+
+- `NEMO_CPU_THREADS`: the CPU lane's threads, the P-cores by default; 8 was best for `IQ2_S` on the laptop.
+- `NEMO_BATCH`: a prompt's batch, 256 by default.
+- `NEMO_PROFILE=1`: where a token's time goes, in the log.
+- `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3.
