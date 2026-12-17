@@ -237,7 +237,7 @@ bool fast(int type) {
 #endif
 #if defined(__AVX2__)
     if (type == 2 || type == 3 || type == 6 || type == 7 || type == 8 || type == 12 || type == 13 || type == 14 ||
-        type == 20 || type == 23)
+        type == 20 || type == 23 || type == 39)
         return true;
 #if defined(G4_HAVE_ROW4)
     return row4_kernel(type) != nullptr;
@@ -251,6 +251,16 @@ bool fast(int type) {
 }
 
 // ---- the dequantizer path (any type strata can dequantize), and the scalar reference
+// MXFP4 (ggml's block_mxfp4, type 39): its E2M1 values doubled, as ggml's kvalues_mxfp4, and its E8M0 scale halved
+// to match (ggml_e8m0_to_fp32_half)
+static const int8_t kvalues_mxfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+static inline float mxfp4_half_scale(uint8_t e) {
+    const uint32_t bits = e < 2 ? 0x00200000u << e : (uint32_t) (e - 1) << 23;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
 static int block_of(int type, int& bytes) {
     int e = 0;
     switch (type) {
@@ -267,6 +277,7 @@ static int block_of(int type, int& bytes) {
     case 13: e = 256; bytes = 176; break;
     case 14: e = 256; bytes = 210; break;
     case 23: e = 256; bytes = 136; break;
+    case 39: e = 32; bytes = 17; break;
     default: return 0;
     }
     return e;
@@ -296,6 +307,14 @@ static bool dequant_block(int type, const uint8_t* p, float* out, int e) {
     case 13: dequantize_q5_K(p, out); return true;
     case 14: dequantize_q6_K(p, out); return true;
     case 23: dequantize_iq4_xs(p, out); return true;
+    case 39: {   // MXFP4: an E8M0 scale, then 32 E2M1 codes (ggml's block_mxfp4: the low nibbles first)
+        const float d = mxfp4_half_scale(p[0]);
+        for (int j = 0; j < 16; ++j) {
+            out[j] = d * (float) kvalues_mxfp4[p[1 + j] & 0x0F];
+            out[j + 16] = d * (float) kvalues_mxfp4[p[1 + j] >> 4];
+        }
+        return true;
+    }
     case 3:
     case 7: {
         const float d = fp16_to_fp32(read_u16(p)), m = fp16_to_fp32(read_u16(p + 2));
@@ -511,6 +530,18 @@ static float row_iq4nl(const uint8_t* row, const Q8& x) {
         const __m256i q8 = _mm256_loadu_si256((const __m256i*) (x.q.data() + (size_t) b * 32));
         const __m256i dot = dot_s8s8(iq4_vals(p + 2), q8);
         acc = _mm256_fmadd_ps(_mm256_set1_ps(h2f(p) * x.d[b]), _mm256_cvtepi32_ps(dot), acc);
+    }
+    return hsum(acc);
+}
+static float row_mxfp4(const uint8_t* row, const Q8& x) {
+    const int nb = x.n / 32;
+    const __m256i tab = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = row + (size_t) b * 17;
+        const __m256i q8 = _mm256_loadu_si256((const __m256i*) (x.q.data() + (size_t) b * 32));
+        const __m256i dot = dot_s8s8(_mm256_shuffle_epi8(tab, nibbles32(p + 1)), q8);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(mxfp4_half_scale(p[0]) * x.d[b]), _mm256_cvtepi32_ps(dot), acc);
     }
     return hsum(acc);
 }
@@ -748,6 +779,7 @@ bool rows(int type, const uint8_t* W, size_t row_bytes, int r0, int r1, const Q8
     case 14: f = row_q6k; break;
     case 20: f = row_iq4nl; break;
     case 23: f = row_iq4xs; break;
+    case 39: f = row_mxfp4; break;
     default: break;
     }
     if (f) {

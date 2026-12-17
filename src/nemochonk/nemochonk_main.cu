@@ -21,6 +21,7 @@
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "gemma4_cpu.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -482,7 +483,22 @@ struct Engine {
     std::vector<uint64_t> slot_used;
     std::unordered_map<int, int> slot_of;
     uint64_t tick = 0;
-    long hits = 0, misses = 0;
+    long hits = 0, misses = 0, cpu_experts = 0;
+    // the CPU lane: an expert the cache doesn't hold is computed by the CPU from the mapped file (RAM, or the SSD
+    // through the page cache) while the GPU runs the cached ones; the cache takes in at most admit_max of them a token,
+    // the ones picked more often than the slot they replace (freq: picks per layer and expert)
+    std::unique_ptr<g4cpu::Pool> pool;
+    bool lane = false, cpu_lane = true;
+    int admit_max = 8, admit_left = 0;
+    std::vector<uint32_t> freq;
+    float *h_lat = nullptr, *h_acc = nullptr, *d_cpu = nullptr;   // (pinned host; the lane's sum on the GPU)
+    g4cpu::Q8 q_lat;
+    std::vector<g4cpu::Q8> q_hid;
+    std::vector<std::vector<float>> hid, dout;
+    // where a token's time goes (NEMO_PROFILE=1): waits for the GPU, the CPU lane, copies into the cache
+    bool prof = false;
+    double t_wait = 0, t_lane = 0, t_copy = 0, t_route = 0;
+    long prof_tokens = 0;
 
     const strata::TensorInfo* T(const std::string& name, bool required = true) {
         const strata::TensorInfo* t = g->find(name);
@@ -737,31 +753,124 @@ struct Engine {
                      "%d experts cached (%.2f GB), context %d, loaded in %.1f s\n",
                      n_layer, n_mqa, n_moe, vram_weights / 1e9, n_slots, (double) n_slots * slot_bytes / 1e9, max_ctx,
                      now_s() - t0);
+        freq.assign((size_t) n_layer * n_expert, 0);
+        bool types_ok = true;
+        for (const Layer& l : L)
+            if (l.ffn == Ffn::Moe) types_ok &= g4cpu::fast(l.up_type) && g4cpu::fast(l.dn_type);
+        if (const char* v = std::getenv("NEMO_ADMIT")) admit_max = std::max(0, std::atoi(v));
+        prof = env_on("NEMO_PROFILE", false);
+        int threads = (int) std::thread::hardware_concurrency() / 2;
+        if (const char* v = std::getenv("NEMO_CPU_THREADS")) threads = std::atoi(v);
+        if (cpu_lane && threads > 0 && types_ok && g4cpu::available()) {
+            pool = std::make_unique<g4cpu::Pool>(threads, env_on("NEMO_CPU_PIN", true));
+            lane = true;
+            CK(cudaMallocHost(&h_lat, (size_t) latent * 4));
+            CK(cudaMallocHost(&h_acc, (size_t) latent * 4));
+            d_cpu = dalloc(latent);
+            q_hid.resize(n_used);
+            hid.assign(n_used, {});
+            dout.assign(n_used, std::vector<float>(latent));
+            int ffm = 0;
+            for (const Layer& l : L) ffm = std::max(ffm, l.n_ff_exp);
+            for (auto& h : hid) h.resize(ffm);
+            std::fprintf(stderr, "nemochonk: CPU lane on, %d threads: the experts the cache doesn't hold computed from "
+                         "RAM, at most %d a token taken into the cache\n", pool->size(), admit_max);
+        } else {
+            std::fprintf(stderr, "nemochonk: CPU lane off (%s): the experts the cache doesn't hold copied in\n",
+                         !cpu_lane ? "--no-cpu-lane" : threads <= 0 ? "NEMO_CPU_THREADS=0" :
+                         !types_ok ? "an expert type without a CPU kernel" : "no AVX2");
+        }
     }
 
-    // the slot holding expert e of layer li, copied in when it is not there
-    int expert_slot(int li, int e) {
-        const int key = li << 16 | e;
-        ++tick;
-        auto it = slot_of.find(key);
-        if (it != slot_of.end()) {
-            slot_used[it->second] = tick;
-            ++hits;
-            return it->second;
+    // the counters, and with NEMO_PROFILE=1 where a token's time went
+    void report() {
+        std::fprintf(stderr, "nemochonk: experts %ld hits, %ld copies, %ld on the CPU\n", hits, misses, cpu_experts);
+        if (prof && prof_tokens > 0)
+            std::fprintf(stderr, "nemochonk: per token: GPU waits %.1f ms, routing %.2f ms, CPU lane %.1f ms, copies %.1f ms\n",
+                         1e3 * t_wait / prof_tokens, 1e3 * t_route / prof_tokens, 1e3 * t_lane / prof_tokens,
+                         1e3 * t_copy / prof_tokens);
+    }
+
+    static bool env_on(const char* name, bool dflt) {
+        const char* v = std::getenv(name);
+        if (!v || !*v) return dflt;
+        return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+    }
+
+    // the slot holding expert e of layer li, -1 when the cache doesn't hold it
+    int find_slot(int li, int e) {
+        auto it = slot_of.find(li << 16 | e);
+        if (it == slot_of.end()) return -1;
+        slot_used[it->second] = ++tick;
+        return it->second;
+    }
+
+    // the slot a newly admitted expert goes into: a free one, else (lane: only when it is picked more often) the
+    // least used; -1 for none
+    int admit_slot(int li, int e) {
+        int victim = -1;
+        for (int i = 0; i < n_slots; ++i) {
+            if (slot_key[i] < 0) return i;
+            if (victim < 0 || slot_used[i] < slot_used[victim]) victim = i;
         }
-        ++misses;
-        int victim = 0;
-        for (int i = 1; i < n_slots; ++i)
-            if (slot_used[i] < slot_used[victim]) victim = i;
-        if (slot_key[victim] >= 0) slot_of.erase(slot_key[victim]);
+        if (!lane) return victim;
+        if (admit_left <= 0) return -1;
+        // (the lane: the least picked slot, if this expert is picked more)
+        int lf = -1;
+        uint32_t lfv = 0;
+        for (int i = 0; i < n_slots; ++i) {
+            const uint32_t f = freq[(size_t) (slot_key[i] >> 16) * n_expert + (slot_key[i] & 0xFFFF)];
+            if (lf < 0 || f < lfv || (f == lfv && slot_used[i] < slot_used[lf])) { lf = i; lfv = f; }
+        }
+        if (freq[(size_t) li * n_expert + e] <= lfv + 1) return -1;
+        --admit_left;
+        return lf;
+    }
+
+    void copy_in(int sl, int li, int e) {
+        const double t = prof ? now_s() : 0;
+        if (slot_key[sl] >= 0) slot_of.erase(slot_key[sl]);
         const Layer& l = L[li];
-        uint8_t* d = slots + (size_t) victim * slot_bytes;
+        uint8_t* d = slots + (size_t) sl * slot_bytes;
         CK(cudaMemcpyAsync(d, l.host_up + (size_t) e * l.up_bytes, l.up_bytes, cudaMemcpyHostToDevice, s));
         CK(cudaMemcpyAsync(d + l.up_bytes, l.host_dn + (size_t) e * l.dn_bytes, l.dn_bytes, cudaMemcpyHostToDevice, s));
-        slot_key[victim] = key;
-        slot_used[victim] = tick;
-        slot_of[key] = victim;
-        return victim;
+        const int key = li << 16 | e;
+        slot_key[sl] = key;
+        slot_used[sl] = ++tick;
+        slot_of[key] = sl;
+        if (prof) t_copy += now_s() - t;
+    }
+
+    // the CPU lane's part of a layer: misses (expert, weight) from the mapped file, their weighted sum into h_acc
+    void lane_experts(const Layer& l, const std::vector<std::pair<int, float>>& mm) {
+        const int nm = (int) mm.size(), F = l.n_ff_exp;
+        const size_t up_rb = l.up_bytes / F, dn_rb = l.dn_bytes / latent;
+        g4cpu::quantize(h_lat, latent, q_lat);
+        const int upc = 128, upn = (F + upc - 1) / upc;
+        pool->run(nm * upn, [&](int it) {
+            const int m = it / upn, r0 = (it % upn) * upc, r1 = std::min(F, r0 + upc);
+            g4cpu::rows(l.up_type, l.host_up + (size_t) mm[m].first * l.up_bytes, up_rb, r0, r1, q_lat,
+                        hid[m].data() + r0);
+        });
+        pool->run(nm, [&](int m) {
+            float* h = hid[m].data();
+            for (int i = 0; i < F; ++i) {
+                const float c = std::max(16.0f * std::tanh(h[i] * (1.0f / 16.0f)), 0.0f);
+                h[i] = c * c;
+            }
+            g4cpu::quantize(h, F, q_hid[m]);
+        });
+        const int dnc = 32, dnn = (latent + dnc - 1) / dnc;
+        pool->run(nm * dnn, [&](int it) {
+            const int m = it / dnn, r0 = (it % dnn) * dnc, r1 = std::min(latent, r0 + dnc);
+            g4cpu::rows(l.dn_type, l.host_dn + (size_t) mm[m].first * l.dn_bytes, dn_rb, r0, r1, q_hid[m],
+                        dout[m].data() + r0);
+        });
+        for (int j = 0; j < latent; ++j) {
+            float a = 0.0f;
+            for (int m = 0; m < nm; ++m) a += mm[m].second * dout[m][j];
+            h_acc[j] = a;
+        }
     }
 
     void gdp(Layer& l, const float* xin, float* out) {
@@ -822,11 +931,14 @@ struct Engine {
         k_mv_f32<<<nblk((long) n_expert * 32), TB, 0, s>>>(l.router, shortcut, t1, E, n_expert);
         CK(cudaMemcpyAsync(h_router.data(), t1, (size_t) n_expert * 4, cudaMemcpyDeviceToHost, s));
         mv(l.lat_down, shortcut, lat);
+        if (lane) CK(cudaMemcpyAsync(h_lat, lat, (size_t) latent * 4, cudaMemcpyDeviceToHost, s));
         // the shared expert meanwhile
         mv(l.sh_up, yin, t2);
         k_relu2<<<nblk(l.n_ff_exp), TB, 0, s>>>(t2, l.n_ff_exp);
         mv(l.sh_down, t2, out);
+        double t = prof ? now_s() : 0;
         CK(cudaStreamSynchronize(s));
+        if (prof) { t_wait += now_s() - t; t = now_s(); }
         std::vector<float> prob(n_expert), sel(n_expert);
         for (int e = 0; e < n_expert; ++e) {
             prob[e] = 1.0f / (1.0f + std::exp(-h_router[e]));
@@ -839,18 +951,53 @@ struct Engine {
         float sum = 0.0f;
         for (int i = 0; i < n_used; ++i) sum += prob[ord[i]];
         sum = std::max(sum, 6.103515625e-5f);
-        CK(cudaMemsetAsync(acc, 0, (size_t) latent * 4, s));
-        k::native_quantize_q8_1(lat, q8, latent, 1, s);   // (one quantization of the latent for every expert's up)
+        // the cached experts on the GPU, the others on the CPU lane (without it, copied in)
+        std::vector<std::pair<int, float>> gpu, cpu;
         for (int i = 0; i < n_used; ++i) {
             const int e = ord[i];
             const float w = (w_norm ? prob[e] / sum : prob[e]) * w_scale;
-            const int sl = expert_slot(li, e);
+            ++freq[(size_t) li * n_expert + e];
+            int sl = find_slot(li, e);
+            if (sl >= 0) {
+                ++hits;
+                gpu.emplace_back(sl, w);
+                continue;
+            }
+            if (!lane) {
+                ++misses;
+                sl = admit_slot(li, e);
+                copy_in(sl, li, e);
+                gpu.emplace_back(sl, w);
+                continue;
+            }
+            cpu.emplace_back(e, w);
+        }
+        if (prof) t_route += now_s() - t;
+        CK(cudaMemsetAsync(acc, 0, (size_t) latent * 4, s));
+        k::native_quantize_q8_1(lat, q8, latent, 1, s);   // (one quantization of the latent for every expert's up)
+        for (const auto& [sl, w] : gpu) {
             const uint8_t* d = slots + (size_t) sl * slot_bytes;
             k::native_mmvq(l.up_type, d, q8, t3, latent, l.n_ff_exp, 1, s);
             k_relu2<<<nblk(l.n_ff_exp), TB, 0, s>>>(t3, l.n_ff_exp);
             mv_raw(d + l.up_bytes, l.dn_type, l.n_ff_exp, latent, t3, t4);
             k::native_quantize_q8_1(lat, q8, latent, 1, s);   // (q8 was the down's input: the latent's again)
             k_axpy<<<nblk(latent), TB, 0, s>>>(acc, t4, w, latent);
+        }
+        if (!cpu.empty()) {
+            // (the GPU runs the cached ones meanwhile: everything above is queued)
+            const double tl = prof ? now_s() : 0;
+            lane_experts(l, cpu);
+            cpu_experts += (long) cpu.size();
+            if (prof) t_lane += now_s() - tl;
+            CK(cudaMemcpyAsync(d_cpu, h_acc, (size_t) latent * 4, cudaMemcpyHostToDevice, s));
+            k_add<<<nblk(latent), TB, 0, s>>>(acc, d_cpu, latent);
+            // some of them into the cache, for the tokens after
+            for (const auto& [e, w] : cpu) {
+                const int sl = admit_slot(li, e);
+                if (sl < 0) continue;
+                ++misses;
+                copy_in(sl, li, e);
+            }
         }
         rms(acc, l.routed_norm, acc, latent);
         mv(l.lat_up, acc, t5);
@@ -861,6 +1008,8 @@ struct Engine {
     void step(int tok, int p, bool want_logits) {
         if (tok < 0 || tok >= n_vocab) die("token " + std::to_string(tok) + " out of the vocabulary");
         if (p >= max_ctx) die("past --max-context");
+        admit_left = admit_max;
+        ++prof_tokens;
         {
             std::vector<float> row(E);
             const size_t rb = strata::ggml_row_bytes(embd->type, embd->shape[0]);
@@ -924,7 +1073,7 @@ int main(int argc, char** argv) {
     int n_gen = 0;
     double cache_gb = -1;
     int max_ctx = 8192;
-    bool serve = false;
+    bool serve = false, cpu_lane = true;
     std::vector<int> eos;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -940,11 +1089,12 @@ int main(int argc, char** argv) {
         else if (a == "--max-context") max_ctx = std::atoi(next().c_str());
         else if (a == "--serve") serve = true;
         else if (a == "--eos") eos = parse_ids(next());
+        else if (a == "--no-cpu-lane") cpu_lane = false;
         else {
             std::fprintf(stderr,
                          "nemochonk: unknown argument %s\n"
                          "usage: mantissa-nemochonk --model M.gguf (--tokens IDS|@FILE [--gen N] [--dump DIR] | --serve)\n"
-                         "                          [--cache-gb G] [--max-context N] [--eos ID,..]\n",
+                         "                          [--cache-gb G] [--max-context N] [--eos ID,..] [--no-cpu-lane]\n",
                          a.c_str());
             return 2;
         }
@@ -952,6 +1102,7 @@ int main(int argc, char** argv) {
     if (model.empty() || (tokens_s.empty() && !serve)) die("--model and --tokens or --serve");
     Engine e;
     e.max_ctx = std::max(16, max_ctx);
+    e.cpu_lane = cpu_lane;
     e.load(model, cache_gb);
     if (eos.empty()) {
         if (const strata::MetaValue* v = e.g->get("tokenizer.ggml.eos_token_id")) eos.push_back((int) v->num());
@@ -969,6 +1120,8 @@ int main(int argc, char** argv) {
             if (keep_all) all.insert(all.end(), e.h_logits.begin(), e.h_logits.end());
         }
         const double t1 = now_s();
+        e.t_wait = e.t_lane = e.t_copy = e.t_route = 0;   // (the profile: the generated tokens only)
+        e.prof_tokens = 0;
         std::vector<int> gen;
         for (int s2 = 0; s2 < n_gen; ++s2) {
             const int t = argmax(e.h_logits);
@@ -978,10 +1131,10 @@ int main(int argc, char** argv) {
             if (keep_all) all.insert(all.end(), e.h_logits.begin(), e.h_logits.end());
         }
         const double t2 = now_s();
-        std::fprintf(stderr, "nemochonk: prompt %zu tokens in %.2f s (%.2f tok/s), %zu generated at %.2f tok/s; "
-                     "experts %ld hits, %ld copies\n",
+        std::fprintf(stderr, "nemochonk: prompt %zu tokens in %.2f s (%.2f tok/s), %zu generated at %.2f tok/s\n",
                      toks.size(), t1 - t0, toks.size() / std::max(1e-9, t1 - t0), gen.size(),
-                     gen.size() / std::max(1e-9, t2 - t1), e.hits, e.misses);
+                     gen.size() / std::max(1e-9, t2 - t1));
+        e.report();
         std::printf("generated:");
         for (int t : gen) std::printf(" %d", t);
         std::printf("\n");
@@ -1212,7 +1365,7 @@ int main(int argc, char** argv) {
             }
         }
         const double t2 = now_s();
-        std::fprintf(stderr, "nemochonk: experts %ld hits, %ld copies\n", e.hits, e.misses);
+        e.report();
         std::printf("DONE %d %zu %.1f %.1f %s 0 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (t2 - t1) * 1e3, reason);
         std::fflush(stdout);
     }
