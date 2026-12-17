@@ -985,6 +985,7 @@ struct Engine {
             lane = true;
             q_lat_b.resize(TMAX);
             if (mtp && !g4cpu::fast(L[mtp_li].up_type)) die("the MTP head's experts have no CPU kernel");
+            if (env_on("NEMO_LANE_BENCH", false)) lane_bench();
             std::fprintf(stderr, "nemochonk: CPU lane on, %d threads: the experts the cache doesn't hold computed from "
                          "RAM, at most %d a token taken into the cache\n", pool->size(), admit_max);
         } else {
@@ -1140,6 +1141,40 @@ struct Engine {
         }
         phase(4);
         ++lane_calls;
+    }
+    // NEMO_LANE_BENCH=1: one MoE layer's experts from the file, up and down for one token: one core, then the pool
+    void lane_bench() {
+        int li = -1;
+        for (int i = 0; i < n_layer && li < 0; ++i) if (L[i].ffn == Ffn::Moe) li = i;
+        const Layer& l = L[li];
+        const int F = l.n_ff_exp, ne = 64;
+        const size_t up_rb = l.up_bytes / F, dn_rb = l.dn_bytes / latent;
+        std::vector<float> xl(latent, 0.5f), h(F), o(latent);
+        for (int i = 0; i < latent; ++i) xl[i] = std::sin(0.37f * i);
+        g4cpu::Q8 qx, qh;
+        g4cpu::quantize(xl.data(), latent, qx);
+        for (int i = 0; i < F; ++i) h[i] = std::cos(0.11f * i);
+        g4cpu::quantize(h.data(), F, qh);
+        for (int rep = 0; rep < 3; ++rep) {
+            double t0 = now_s();
+            for (int e = 0; e < ne; ++e) g4cpu::rows(l.up_type, l.host_up + (size_t) e * l.up_bytes, up_rb, 0, F, qx, h.data());
+            const double tu = now_s() - t0;
+            t0 = now_s();
+            for (int e = 0; e < ne; ++e) g4cpu::rows(l.dn_type, l.host_dn + (size_t) e * l.dn_bytes, dn_rb, 0, latent, qh, o.data());
+            const double td = now_s() - t0;
+            t0 = now_s();
+            for (int e = 0; e < ne; ++e)
+                pool->run((F + 127) / 128, [&](int it) {
+                    const int r0 = it * 128, r1 = std::min(F, r0 + 128);
+                    float tmp[128];
+                    g4cpu::rows(l.up_type, l.host_up + (size_t) e * l.up_bytes, up_rb, r0, r1, qx, tmp);
+                });
+            const double tp = now_s() - t0;
+            std::fprintf(stderr, "nemochonk: lane bench %d (%s up, %s down): one core %.3f ms an up, %.3f a down "
+                         "(%.1f GB/s); %d threads %.3f ms an up\n", rep, strata::ggml_type_name(l.up_type),
+                         strata::ggml_type_name(l.dn_type), tu / ne * 1e3, td / ne * 1e3,
+                         (double) ne * (l.up_bytes + l.dn_bytes) / (tu + td) / 1e9, pool->size(), tp / ne * 1e3);
+        }
     }
     double lane_ph[5] = {};
     long lane_calls = 0;
