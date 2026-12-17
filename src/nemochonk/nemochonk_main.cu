@@ -866,6 +866,9 @@ struct Engine {
             if (l.ffn == Ffn::Moe) types_ok &= g4cpu::fast(l.up_type) && g4cpu::fast(l.dn_type);
         if (const char* v = std::getenv("NEMO_ADMIT")) admit_max = std::max(0, std::atoi(v));
         prof = env_on("NEMO_PROFILE", false);
+        use_graphs = env_on("NEMO_GRAPHS", true);
+        g_pre.assign(n_layer, nullptr);
+        g_post.assign(n_layer, nullptr);
         // (a hybrid CPU: its P-cores only - on a Core Ultra 9 285H 6 threads made 11.5 tok/s, 8 made 10.7, 12 made 9.6;
         // else half the hardware threads)
         int threads = g4cpu::perf_cores() > 0 ? g4cpu::perf_cores() : (int) std::thread::hardware_concurrency() / 2;
@@ -1093,7 +1096,8 @@ struct Engine {
     // and shared expert, then one wait for the GPU; (B) the picks, the cached experts on the GPU, each other expert
     // computed once by the CPU lane for all the tokens that picked it (its weights read from RAM or the SSD once,
     // where token at a time read them T times); (C) each token's sum normed and brought back up
-    void moe_batch(int li, int T) {
+    // (A) alone: no wait, so a generated token's (T = 1) goes into a layer's CUDA graph
+    void moe_pre(int li, int T) {
         Layer& l = L[li];
         for (int t = 0; t < T; ++t)
             k_mv_f32<<<nblk((long) n_expert * 32), TB, 0, s>>>(l.router, sc_b + (size_t) t * E, bq + (size_t) t * n_expert,
@@ -1105,14 +1109,24 @@ struct Engine {
         mvb(l.sh_up, y_b, bup, T);
         k_relu2<<<nblk((long) T * l.n_ff_exp), TB, 0, s>>>(bup, T * l.n_ff_exp);
         mvb(l.sh_down, bup, f_b, T);
+    }
+    // (C) alone: the routed experts' sum normed, brought back up and added to the shared expert's
+    void moe_post(int li, int T) {
+        Layer& l = L[li];
+        rms(acc_b, l.routed_norm, acc_b, latent, T);
+        mvb(l.lat_up, acc_b, bup, T);
+        k_add<<<nblk((long) T * E), TB, 0, s>>>(f_b, bup, T * E);
+    }
+    // pre_done: (A) already queued; post: queue (C) too
+    void moe_batch(int li, int T, bool pre_done = false, bool post = true) {
+        Layer& l = L[li];
+        if (!pre_done) moe_pre(li, T);
         double tm = prof ? now_s() : 0;
         CK(cudaStreamSynchronize(s));
         if (prof) { t_wait += now_s() - tm; tm = now_s(); }
         if (T > GROUP_FROM && ring) {
             moe_grouped(l, li, T);
-            rms(acc_b, l.routed_norm, acc_b, latent, T);
-            mvb(l.lat_up, acc_b, bup, T);
-            k_add<<<nblk((long) T * E), TB, 0, s>>>(f_b, bup, T * E);
+            if (post) moe_post(li, T);
             return;
         }
         // the picks: sigmoid probabilities, chosen by logit or probability plus the bias
@@ -1230,9 +1244,7 @@ struct Engine {
                 copy_in(sl, li, c.first);
             }
         }
-        rms(acc_b, l.routed_norm, acc_b, latent, T);
-        mvb(l.lat_up, acc_b, bup, T);
-        k_add<<<nblk((long) T * E), TB, 0, s>>>(f_b, bup, T * E);
+        if (post) moe_post(li, T);
     }
 
     // (B) for a long batch: the picks grouped by expert; each expert the GPU runs (cached, or copied into a ring
@@ -1361,6 +1373,52 @@ struct Engine {
     mutable void* emb_raw = nullptr;
     mutable float* emb_f = nullptr;
 
+    // a layer's work up to its experts: the mixer's reads, the mixer, its write, the ffn's read (and a dense ffn)
+    void layer_front(int li, int T, int p) {
+        Layer& l = L[li];
+        for (int t = 0; t < T; ++t) {
+            const float* st = streams_b + (size_t) t * n_stream * E;
+            k_hc_read<<<1, TB, 0, s>>>(st, n_stream, E, l.hc_attn_read, l.attn_norm, x_b + (size_t) t * E, eps);
+            if (l.ffn == Ffn::Moe)
+                k_hc_read<<<1, TB, 0, s>>>(st, n_stream, E, l.hc_moe_read, l.pre_exp_norm, sc_b + (size_t) t * E, eps);
+        }
+        if (l.mixer == Mixer::Gdp) gdp_batch(l, T);
+        else mqa_batch(l, T, p);
+        for (int t = 0; t < T; ++t) {
+            float* st = streams_b + (size_t) t * n_stream * E;
+            k_hc_write<<<nblk(E), TB, 0, s>>>(st, n_stream, E, l.hc_attn_mix, l.hc_attn_write, mix_b + (size_t) t * E);
+            if (l.ffn != Ffn::None)
+                k_hc_read<<<1, TB, 0, s>>>(st, n_stream, E, l.hc_ffn_read, l.ffn_norm, y_b + (size_t) t * E, eps);
+        }
+        if (l.ffn == Ffn::Dense) {
+            mvb(l.up, y_b, bup, T);
+            k_relu2<<<nblk((long) T * l.up.n_out), TB, 0, s>>>(bup, T * l.up.n_out);
+            mvb(l.down, bup, f_b, T);
+        }
+    }
+    // after the ffn: its write into the streams
+    void layer_back(int li, int T) {
+        Layer& l = L[li];
+        if (l.ffn == Ffn::None) return;
+        for (int t = 0; t < T; ++t)
+            k_hc_write<<<nblk(E), TB, 0, s>>>(streams_b + (size_t) t * n_stream * E, n_stream, E, l.hc_ffn_mix,
+                                              l.hc_ffn_write, f_b + (size_t) t * E);
+    }
+    // the work fn queues, captured into a CUDA graph the first time and replayed after (one launch for all of it)
+    bool use_graphs = true;
+    std::vector<cudaGraphExec_t> g_pre, g_post;
+    template <class F> void replay(cudaGraphExec_t& ge, F&& fn) {
+        if (!ge) {
+            cudaGraph_t gr = nullptr;
+            CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+            fn();
+            CK(cudaStreamEndCapture(s, &gr));
+            CK(cudaGraphInstantiate(&ge, gr, 0));
+            CK(cudaGraphDestroy(gr));
+        }
+        CK(cudaGraphLaunch(ge, s));
+    }
+
     // T tokens (at most TMAX) at positions p .. p + T - 1, layer by layer: each layer runs its tokens one after
     // another (the recurrent state and the caches in order), the experts shared among them (moe_batch).  The logits of
     // the last token in h_logits when want_logits.  Token at a time and in batches give the same answer: every token's
@@ -1381,33 +1439,25 @@ struct Engine {
             CK(cudaMemcpyAsync(streams_b, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice, s));
             CK(cudaStreamSynchronize(s));   // (rows is the host's)
         }
+        // (a generated token: a gdp layer's fixed work, before and after its experts, replayed from CUDA graphs)
+        const bool graphs = T == 1 && use_graphs;
         for (int li = 0; li < n_layer; ++li) {
             Layer& l = L[li];
-            for (int t = 0; t < T; ++t) {
-                const float* st = streams_b + (size_t) t * n_stream * E;
-                k_hc_read<<<1, TB, 0, s>>>(st, n_stream, E, l.hc_attn_read, l.attn_norm, x_b + (size_t) t * E, eps);
-                if (l.ffn == Ffn::Moe)
-                    k_hc_read<<<1, TB, 0, s>>>(st, n_stream, E, l.hc_moe_read, l.pre_exp_norm, sc_b + (size_t) t * E, eps);
+            if (graphs && l.mixer == Mixer::Gdp) {
+                replay(g_pre[li], [&] {
+                    layer_front(li, 1, p);
+                    if (l.ffn == Ffn::Moe) moe_pre(li, 1);
+                    else layer_back(li, 1);
+                });
+                if (l.ffn == Ffn::Moe) {
+                    moe_batch(li, 1, true, false);
+                    replay(g_post[li], [&] { moe_post(li, 1); layer_back(li, 1); });
+                }
+                continue;
             }
-            if (l.mixer == Mixer::Gdp) gdp_batch(l, T);
-            else mqa_batch(l, T, p);
-            for (int t = 0; t < T; ++t) {
-                float* st = streams_b + (size_t) t * n_stream * E;
-                k_hc_write<<<nblk(E), TB, 0, s>>>(st, n_stream, E, l.hc_attn_mix, l.hc_attn_write, mix_b + (size_t) t * E);
-                if (l.ffn != Ffn::None)
-                    k_hc_read<<<1, TB, 0, s>>>(st, n_stream, E, l.hc_ffn_read, l.ffn_norm, y_b + (size_t) t * E, eps);
-            }
-            if (l.ffn == Ffn::None) continue;
-            if (l.ffn == Ffn::Dense) {
-                mvb(l.up, y_b, bup, T);
-                k_relu2<<<nblk((long) T * l.up.n_out), TB, 0, s>>>(bup, T * l.up.n_out);
-                mvb(l.down, bup, f_b, T);
-            } else {
-                moe_batch(li, T);
-            }
-            for (int t = 0; t < T; ++t)
-                k_hc_write<<<nblk(E), TB, 0, s>>>(streams_b + (size_t) t * n_stream * E, n_stream, E, l.hc_ffn_mix,
-                                                  l.hc_ffn_write, f_b + (size_t) t * E);
+            layer_front(li, T, p);
+            if (l.ffn == Ffn::Moe) moe_batch(li, T);
+            layer_back(li, T);
         }
         pos = p + T;
         if (!want_logits) return;
