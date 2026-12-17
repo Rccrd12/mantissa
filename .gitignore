@@ -40,6 +40,7 @@ td.log
 /mantissa-*.json.prev
 /.mantissa-switch.json
 /.mantissa-app-options.json
+/chats-sync/
 /token-savings.json*
 /vision-memory.json
 /answers/

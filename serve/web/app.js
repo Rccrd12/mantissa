@@ -5,6 +5,7 @@ import {html, render, useEffect, useRef, useState} from "./preact.js";
 import {inlineSprite, isPhone} from "./lib.js";
 import {S, applyScheme, applyTheme, closeDialog, emit, toast, useStore} from "./state.js";
 import {announceUpdate, loadHealth, loadMcp, loadUpdate, poll, whenHealth} from "./server.js";
+import {startSync} from "./sync.js";
 import {cancelEdit, chatView, focusInput, loadChats, newChat, newChatObj, openChat, resumePending, send, stopAnswer,
         updateCtxMeter} from "./chats.js";
 import {DialogHost, Toasts, trapTab} from "./ui.js";
@@ -115,7 +116,7 @@ await inlineSprite();
 render(html`<${App}/>`, document.getElementById("app"));
 route();
 whenHealth(() => updateCtxMeter());
-loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); return loadHealth(); }).then(loadMcp).then(() => {
+loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); startSync(); return loadHealth(); }).then(loadMcp).then(() => {
   loadTurbo();                                     // (the Turbo button: on or off)
   loadUpdate().then((u) => announceUpdate(u));      // (Settings' dot, and the update card in the corner, when a new version is out)
   resumePending(true);

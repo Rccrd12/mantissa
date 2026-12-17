@@ -60,6 +60,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import gpu_map, loop_guard, model_api, model_pull, models, savings  # noqa: E402
 from serve import access, attach  # noqa: E402  (access: Settings > Use on your phone)
+from serve import chat_sync  # noqa: E402  (Settings > Use on your phone's Same chats everywhere)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
 
@@ -2723,6 +2724,7 @@ class Service:
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.api_key_from = None                       # where it came from: "command line", "config" or "page"
         self.access = access.Access()                  # who else may come in (Settings > Use on your phone)
+        self.chats = chat_sync.ChatSync(ROOT)            # the chats shared between this PC and the phone (main: beside the configs)
         self.host_from = None                          # "--host": the command line fixed the address, the page can't
         self.httpd = None                              # the listening server (rebind() replaces it)
         self.response_limits = limits_from_env()
@@ -3382,6 +3384,7 @@ class Service:
         everywhere = host not in ("127.0.0.1", "localhost", "::1")
         return {"mode": self.access.mode(self.api_key), "chosen": self.access.chosen(),
                 "secret": {m: self.access.has_secret(m) for m in ("pin", "password")},
+                "sync": self.chats.on(),                      # (Same chats everywhere: serve/chat_sync.py)
                 "local": local, "client": who.cls, "https": who.https, "signed_in": bool(session),
                 "listen": {"all": everywhere, "want": self.access.listen(), "host": host, "port": port, "fixed": self.host_from,
                            "saved": self.access.path is not None,
@@ -7045,6 +7048,66 @@ def make_handler(svc: Service):
                 return
             self._json(200, out)
 
+        def _sync_who(self) -> bool:
+            """Same chats everywhere: this PC, a device signed in, or one with the API key - never one let in by "no
+            protection" (anyone on the Wi-Fi would read the chats)."""
+            if self.who is not None and self.who.cls != "loopback" and not self.session and not self._key_ok():
+                self._json(403, {"error": {"type": "permission_error", "message": "sign in to see the chats"}})
+                return False
+            return self._authorized()
+
+        def _sync_get(self, path: str):
+            if not self._sync_who():
+                return
+            try:
+                if path == "/api/sync":
+                    out = svc.chats.index()
+                    out["local"] = self.who is not None and self.who.cls == "loopback"
+                    self._json(200, out)
+                    return
+                cid = parse_qs(urlsplit(self.path).query).get("id", [""])[0]
+                c = svc.chats.get(cid)
+                if c is None:
+                    self._json(404, {"error": {"type": "not_found_error", "message": "no such chat"}})
+                else:
+                    self._json(200, {"chat": c})
+            except PermissionError as e:
+                self._json(409, {"error": {"type": "invalid_request_error", "message": str(e)}})
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+
+        def _sync_post(self, path: str):
+            body = self._body()
+            if not self._own_page("chats are shared"):
+                return
+            if not self._sync_who():
+                return
+            if path == "/api/sync/setting" and (self.who is None or self.who.cls != "loopback"):
+                self._json(403, {"error": {"type": "permission_error", "message": "change this on the PC Mantissa runs on"}})
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+                if path == "/api/sync/setting":
+                    if not isinstance(req.get("on"), bool):
+                        raise ValueError('send {"on": true} or {"on": false}')
+                    out = svc.chats.set_on(req["on"])
+                    print(f"[mantissa] same chats everywhere: {'on' if req['on'] else 'off'}", flush=True)
+                elif path == "/api/sync/chat":
+                    out = svc.chats.put(req.get("chat"), force=req.get("force") is True)
+                elif path == "/api/sync/delete":
+                    out = svc.chats.delete(req.get("id"), req.get("at"))
+                else:
+                    out = svc.chats.set_folders(req.get("folders"), req.get("at"))
+            except PermissionError as e:
+                self._json(409, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
+
         def _app_option(self, what: str):
             """POST /api/app/background, /api/app/autostart {"on": bool}: Settings > Connect your tools' In the
             background (svc.set_app_option) - from this PC and Mantissa's own page only."""
@@ -7455,6 +7518,8 @@ def make_handler(svc: Service):
                 # Settings > About's This PC: the setup again and Mantissa's folder, in Mantissa for Windows' window
                 if self._authorized():
                     self._json(200, svc.app_info())
+            elif path in ("/api/sync", "/api/sync/chat"):
+                self._sync_get(path)          # (Settings > Use on your phone's Same chats everywhere: serve/chat_sync.py)
             elif path == "/api/access":
                 # Settings > Use on your phone: this PC, or a device signed in (or with the key) - not one let in by "none"
                 if self.who.cls != "loopback" and not self.session and not self._key_ok():
@@ -7608,6 +7673,9 @@ def make_handler(svc: Service):
                     return
                 if path in ("/api/app/setup", "/api/app/folder"):
                     self._app_action(path.rsplit("/", 1)[1])
+                    return
+                if path in ("/api/sync/setting", "/api/sync/chat", "/api/sync/delete", "/api/sync/folders"):
+                    self._sync_post(path)
                     return
                 if path in ("/api/app/background", "/api/app/autostart"):
                     self._app_option(path.rsplit("/", 1)[1])
@@ -9031,6 +9099,7 @@ def main() -> int:
     svc.api_key_from = ("command line" if a.api_key else "config" if cfg.get("api_key") else
                         "page" if remote.api_key() else None)
     svc.access, svc.host_from = remote, host_from
+    svc.chats = chat_sync.ChatSync(Path(a.config).resolve().parent if a.config else ROOT)
     try:
         svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
     except ValueError as e:

@@ -9,6 +9,12 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.0.5 (unreleased)
 
+**The same chats on the phone and on the PC.** Settings › Use on your phone › **Same chats everywhere** (off by
+default, turned on only on the PC) keeps a copy of every chat on the PC: a phone signed in shows the chats of the PC's
+window, a chat started on the phone shows on the PC, and a chat deleted on one goes from the other. The folders come
+along. Only this PC and devices signed in with the PIN, the password or the API key see them, never one let in with
+no protection; incognito chats are never shared. Turning it off deletes the PC's copy: each device keeps its own.
+
 **Mantissa can keep running when its window closes.** Settings › Connect your tools › In the background: with
 **Keep running in the background** on, closing the window hides it and the server keeps answering phones and apps
 through the API; an icon by the clock opens the window again or quits Mantissa. **Start with Windows** then starts it

@@ -4,10 +4,14 @@
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
 import {cjkCounts, mcpOn} from "./server.js";
+import {syncChat, syncDelete, syncFolders} from "./sync.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
-function saveFolders() { store.set("folders", S.folders); store.set("folders-open", S.folderOpen); }
+function saveFolders(changed = true) {
+  store.set("folders", S.folders); store.set("folders-open", S.folderOpen);
+  if (changed) syncFolders();                   // (Same chats everywhere: the list to the PC; open or closed stays here)
+}
 export const titleOf = (msgs) => {
   const u = msgs.find((m) => m.role === "user" && (m.text || (m.files || []).length));
   const t = u ? (u.text || (u.files || []).map((f) => f.name).join(", ")) : "";
@@ -43,9 +47,11 @@ function saveFallback() {
   catch (e) { /* full: the newest chats only next time */ }
 }
 const hasFallback = () => { try { return localStorage.getItem(FALLBACK) !== null; } catch (e) { return false; } };
-export async function persist(c = S.current) {
-  if (!c || !c.messages.length) return;
+export async function persist(c = S.current, force = false) {
+  if (!c || !c.messages.length || c.incognito) return;
   if (!S.chats.includes(c)) S.chats.unshift(c);
+  c.edited = Date.now();                          // (any change saved: Same chats everywhere keeps the newer copy)
+  syncChat(c, force);
   const plain = JSON.parse(JSON.stringify(c));    // no transient fields (the streaming cache is not enumerable)
   if (!dbBroken) {
     try { await db.put(plain); return; }
@@ -122,7 +128,7 @@ export function openChat(c) {
   if (S.current === c) { S.view = "chat"; S.drawer = false; emit(); focusInput(); return; }
   S.current = c;
   store.set("current-chat", c.id);
-  if (c.folder && !S.folderOpen[c.folder]) { S.folderOpen = {...S.folderOpen, [c.folder]: true}; saveFolders(); }
+  if (c.folder && !S.folderOpen[c.folder]) { S.folderOpen = {...S.folderOpen, [c.folder]: true}; saveFolders(false); }
   cancelEdit();
   S.view = "chat";
   S.drawer = false;
@@ -143,6 +149,7 @@ export function newChat() {
 export async function deleteChat(c) {
   if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
   S.chats = S.chats.filter((x) => x !== c);
+  syncDelete(c);
   try { if (!dbBroken) await db.del(c.id); } catch (e) { /* ignore */ }
   if (dbBroken || hasFallback()) saveFallback();   // (a copy kept there must not bring it back at the next load)
   if (S.current === c) openChat(S.chats[0] || newChatObj());
@@ -151,7 +158,7 @@ export async function deleteChat(c) {
   toast("info", "Chat deleted", chatTitle(c), 6000, {label: "Undo", run: () => {
     S.chats.push(c);
     S.chats.sort((a, b) => b.updated - a.updated);
-    persist(c);
+    persist(c, true);                             // (force: the PC has it deleted, at an earlier time)
     emit();
   }});
 }
@@ -194,13 +201,13 @@ export async function newFolder(c = null) {
 export function moveToFolder(c, id) {
   c.folder = id || undefined;
   if (id) S.folderOpen = {...S.folderOpen, [id]: true};
-  saveFolders();
+  saveFolders(false);
   persist(c);
   emit();
 }
 export function toggleFolder(id) {
   S.folderOpen = {...S.folderOpen, [id]: !S.folderOpen[id]};
-  saveFolders();
+  saveFolders(false);
   emit();
 }
 export async function renameFolder(f) {

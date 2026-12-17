@@ -69,6 +69,15 @@ before: `Authorization: Bearer <key>` or `x-api-key: <key>`. With a PIN or a pas
 browsers can use the API from other devices. The key guards this PC's API too, so the browser that made it keeps it;
 another browser or app on the PC needs it as well (**Settings > Connect your tools**).
 
+## The same chats
+
+Each browser keeps its own chats. Turn on **Same chats everywhere** (Settings > Use on your phone > Chats, on the PC) and
+Mantissa keeps a copy of them on the PC, in `chats-sync` beside the model configs: the phone shows the PC's chats and
+the PC the phone's, within 15 seconds or as soon as the page comes back to the front; a chat deleted on one goes from
+the others, and the folders come along. The newest copy of a chat wins. Only this PC and devices signed in (a PIN, a
+password or the API key) see them; with no protection the phone gets none. Incognito chats are never shared. Turning it
+off deletes the copy on the PC: every device keeps the chats it has.
+
 ## With the window closed
 
 In Mantissa for Windows, **Settings > Connect your tools > Keep running in the background** keeps the server running

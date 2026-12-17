@@ -94,6 +94,8 @@ Type: files; Name: "{app}\mantissa-app.lock"
 Type: files; Name: "{app}\.mantissa-*.json"
 Type: files; Name: "{app}\.mantissa-*.tmp"
 Type: files; Name: "{app}\*.experts-learned.bin"
+; Settings > Use on your phone's Same chats everywhere: the chats shared with the phone
+Type: filesandordirs; Name: "{app}\chats-sync"
 ; Mantissa.exe's window: the page's storage (its settings, the chats) and WebView2's cache
 Type: filesandordirs; Name: "{localappdata}\com.rccrd12.mantissa"
 Type: filesandordirs; Name: "{app}\__pycache__"

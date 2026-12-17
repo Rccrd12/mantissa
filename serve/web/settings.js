@@ -19,6 +19,7 @@ import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport
 import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
+import {pull as pullChats} from "./sync.js";
 import {TurboButton} from "./turbo.js";
 import {CtxSlider, Gauge, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 import {qrSvg} from "./qr.js";
@@ -551,6 +552,13 @@ function Phone() {
   };
   const signOut = () => run(() => api("api/access/signout", {method: "POST", body: {}}), (out) =>
     toast("success", out.signed_out ? `${out.signed_out} device${out.signed_out === 1 ? "" : "s"} signed out` : "No other device was signed in"));
+  const shareChats = async (on) => {
+    if (!on && !(await confirmDialog("Stop sharing the chats?", "<p>Each device keeps the chats it has now. The copy on this PC is deleted.</p>", "Stop sharing", true))) return;
+    run(() => api("api/sync/setting", {method: "POST", body: {on}}), () => {
+      pullChats();
+      toast("success", on ? "Chats shared" : "Chats no longer shared", on ? "Your phone shows them once it's open." : "");
+    });
+  };
   const okSecret = mode === "pin" ? /^\d{4,8}$/.test(secret) : secret.length >= 8;
   const cards = phoneAddresses(a);
   const pending = a.listen.want != null && a.listen.want !== a.listen.all;
@@ -569,6 +577,13 @@ function Phone() {
       ${pending ? html`<div class="set-block"><div class="callout callout--warn"><${Icon} name="warning" sm/>
         <span>${a.listen.want ? "Other devices can reach it" : `${here("This PC", "Your PC")} only`} after a restart. ${a.listen.restarts ? `Restarting takes ${loadTime()}.` : "Start Mantissa again to apply it."}</span>
         ${a.listen.restarts && local ? html`<button type="button" class="btn btn--primary btn--sm" disabled=${busy} onClick=${() => listen(a.listen.want, true)}>Start again now</button>` : null}</div></div>` : null}<//>
+
+    <${Group} cap="Chats">
+      <${Row} icon="chat" label="Same chats everywhere"
+        sub=${a.sync ? "Your phone shows the chats of this PC, and the other way round." : "Shows this PC's chats on your phone, and the phone's here."}>
+        <${Switch} on=${!!a.sync} label="Same chats everywhere" disabled=${!local || busy} onChange=${shareChats}/><//>
+      ${a.sync && a.mode === "none" ? html`<div class="set-block"><div class="callout callout--warn"><${Icon} name="warning" sm/>
+        <span>Phones can't see the chats without a protection. Choose one below.</span></div></div>` : null}<//>
 
     <${Group} cap="Protection" extra=${html`<span class="set-cap-note">${MODE_SAY[a.mode]}${a.mode === "pin" || a.mode === "password" ? (a.secret[a.mode] ? " · set" : " · not set") : ""}</span>`}
       note=${html`From the internet, only a password or the API key works.`}>
