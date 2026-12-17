@@ -4,8 +4,8 @@ the mixer's output each move the log-probabilities by far more
 than llama.cpp's own rounding does.
 
 Needs gguf-py (llama.cpp's, from a tree with PR 35028: it writes the `nemochonk` architecture) and tools/gemma4/llama_logits
-built against that tree (its path in LLAMA_LOGITS): skipped without them.  The indexer case keeps top_k at 4: with a
-larger top_k on 12 tokens, two keys whose scores are both exactly 0 (relu) can tie for the last place, and llama.cpp's
+built against that tree (its path in LLAMA_LOGITS): skipped without them.  The tiny model's indexer has 8 heads: with
+fewer, two keys whose scores are both exactly 0 (every head's relu) can tie for the last place kept, and llama.cpp's
 top-k breaks the tie differently from numpy's stable sort.
 """
 import os

@@ -692,6 +692,17 @@ if(STRATA_ENABLE_CUDA)
     endif()
   endif()
 
+  # mantissa-nemochonk: Mistral 5 Nano (NemoChonk-Nano-95B-A7B, src/nemochonk/nemochonk_main.cu), on native_mmvq's
+  # kernels; ref/nemochonk.py is its specification
+  if(STRATA_ENABLE_CUDA)
+    add_executable(mantissa-nemochonk src/nemochonk/nemochonk_main.cu)
+    target_include_directories(mantissa-nemochonk PRIVATE include ${_strata_gpu_include_directories})
+    target_link_libraries(mantissa-nemochonk PRIVATE strata_kernels ${_strata_gpu_runtime_target} Threads::Threads)
+    if(MSVC)
+      target_compile_options(mantissa-nemochonk PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+    endif()
+  endif()
+
   # ---- the attention building blocks (GQA, MLA) an engine puts together from a ModelSpec ----
   add_library(strata_blocks STATIC src/blocks/attn_blocks.cu)
   target_include_directories(strata_blocks PUBLIC include)
