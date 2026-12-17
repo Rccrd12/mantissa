@@ -505,7 +505,8 @@ export async function answer(resumeJob = null) {
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
     // the chat's own folder, where the model works on copies of this PC's files (serve/workspace.py)
     // (Settings > Global instructions > Files off: no file tools, no commands, no note about them)
-    if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: chat.id});
+    // (strata_turn: what this answer changes there is undone if it's written again)
+    if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: chat.id, strata_turn: m.id});
     body.strata_permissions = modeOf(chat);        // what its tools may do without asking (serve/agent.py)
     const plan = openPlan({messages: messages.slice(0, -1)});
     if (plan) body.strata_plan = plan;             // the plan it is working through, carried to this turn
@@ -691,7 +692,8 @@ export async function send() {
   if (S.reload) { toast("info", "The model is reloading", "Send it once it's back."); return; }
   if ((!text && !S.attachments.length) || S.busy) return;
   const c = S.current;
-  if (S.editIndex != null) c.messages.splice(S.editIndex);       // the edited message and every answer after it
+  let gone = [];
+  if (S.editIndex != null) gone = c.messages.splice(S.editIndex);   // the edited message and every answer after it
   c.messages.push({id: uid(), role: "user", text, images: S.attachments.filter((a) => a.kind !== "file"),
                    files: S.attachments.filter((a) => a.kind === "file"), time: Date.now()});
   S.editIndex = null;
@@ -701,6 +703,7 @@ export async function send() {
   saveChat(c);
   store.set("current-chat", c.id);
   focusInput();
+  if (gone.length) await rewindFiles(c, gone);     // (the folder as it was before those answers)
   await answer();
 }
 // a message of the app's own, sent as the user's (Start the plan, Continue): what they were typing stays in the box
@@ -714,11 +717,20 @@ export function sendNow(text) {
   S.attachments = files;
   emit();
 }
-export function regenerate() {
-  const ms = S.current.messages;
+// answers taken out of a chat: the files they made in its folder go, the ones they changed come back
+export async function rewindFiles(c, gone) {
+  const turns = gone.filter((x) => x.role === "assistant").map((x) => x.id);
+  if (!turns.length) return;
+  try { await api("api/files/rewind", {method: "POST", body: {chat: c.id, turns}}); } catch (e) { /* no folder */ }
+}
+export async function regenerate() {
+  const c = S.current, ms = c.messages;
   if (S.busy || S.reload) return;
-  while (ms.length && ms[ms.length - 1].role === "assistant") ms.pop();
-  if (!ms.length) return;
+  const gone = [];
+  while (ms.length && ms[ms.length - 1].role === "assistant") gone.push(ms.pop());
+  if (!ms.length) { ms.push(...gone.reverse()); return; }
+  await rewindFiles(c, gone);
+  if (S.current !== c || S.busy) return;
   answer();
 }
 // an answer before the last written again: what came after it goes, once the user says so
@@ -731,20 +743,24 @@ export async function regenerateAt(m) {
                              "Fork the chat first to keep them.</p>", "Write again", true)) return;
     if (S.current !== c || S.busy) return;
   }
-  ms.splice(i);
+  await rewindFiles(c, ms.splice(i + 1));
   regenerate();
 }
 // a new chat with this one up to the answer: its own copy of the messages, the same instructions and thinking
-export function forkChat(m) {
+export async function forkChat(m) {
   const c = S.current, i = c.messages.indexOf(m);
   if (i < 0) return;
+  const keep = {};
   const messages = c.messages.slice(0, i + 1).map((x) => {
     const y = {...x, id: uid()};
+    keep[x.id] = y.id;
     for (const k of Object.keys(y)) if (k.startsWith("_") || k === "pending" || k === "job" || k === "lost") delete y[k];
     return y;
   });
   const f = {...newChatObj(), title: `${chatTitle(c)} · fork`, messages, system: c.system, thinking: c.thinking,
              thinkingFor: c.thinkingFor, ...(c.folder ? {folder: c.folder} : {})};
+  // its folder: the chat's files as they were after this answer
+  try { await api("api/files/fork", {method: "POST", body: {chat: c.id, to: f.id, keep}}); } catch (e) { /* no folder */ }
   S.chats.unshift(f);
   persist(f);
   openChat(f);

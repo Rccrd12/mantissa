@@ -41,6 +41,10 @@ the same result, it is told, and the chat offers to stop it. At the tool rounds'
 since the copy was made is not overwritten without asking. Two changed copies or more show **Review and put back…**:
 tick them, see their changes, write them in one go.
 
+**An answer written again takes its files back.** Regenerate, or an earlier message edited, undoes what the answers
+removed did in the chat's folder: the files they made go, the ones they changed or deleted come back. A fork gets its own
+copy of the folder, as it was at the message it starts from.
+
 **Mantissa's own instructions can be turned off.** Settings › Global instructions has a switch for them, with one for
 the formulas, one for the cards and one for the files: off, the model gets no file tools and no commands.
 

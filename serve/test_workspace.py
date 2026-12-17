@@ -162,6 +162,70 @@ class WorkspaceTest(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertIn("notes.txt", r["text"])
 
+    def test_an_answer_written_again_takes_its_files_back(self):
+        sp = self.spaces
+        self.assertTrue(sp.call("c1", W.COPY, {"path": str(self.doc)}, True, "a1")["ok"])
+        sp.call("c1", W.WRITE, {"path": "keep.txt", "content": "first"}, True, "a1")
+        folder = sp.of("c1").dir
+        # the next answer: two new files, one changed, one deleted
+        sp.call("c1", W.WRITE, {"path": "game/one.py", "content": "1"}, True, "a2")
+        sp.call("c1", W.WRITE, {"path": "two.py", "content": "2"}, True, "a2")
+        sp.call("c1", W.EDIT, {"path": "notes.txt", "old": "two", "new": "TWO"}, True, "a2")
+        sp.call("c1", W.DELETE, {"path": "keep.txt"}, True, "a2")
+        self.assertEqual(sp.rewind("c1", ["a2"]), 1)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["keep.txt", "notes.txt"])
+        self.assertEqual((folder / "notes.txt").read_text(encoding="utf-8"), "one\ntwo\nthree\n")
+        self.assertEqual((folder / "keep.txt").read_text(encoding="utf-8"), "first")
+        self.assertEqual([e["copy"] for e in sp.of("c1").manifest()], ["notes.txt"])
+        # written again three times: only the last one's files stay
+        for n in range(3):
+            if n:
+                sp.rewind("c1", [f"b{n - 1}"])
+            sp.call("c1", W.WRITE, {"path": f"try{n}.py", "content": "x"}, True, f"b{n}")
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["keep.txt", "notes.txt", "try2.py"])
+        # several at once, the latest undone first
+        self.assertEqual(sp.rewind("c1", ["a1", "b2"]), 2)
+        self.assertFalse(folder.exists() and any(folder.iterdir()))
+        self.assertEqual(sp.of("c1").manifest(), [])
+
+    def test_a_command_is_undone_too(self):
+        from unittest import mock
+        from serve import sandbox
+        self.spaces.call("c9", W.WRITE, {"path": "data.txt", "content": "old"}, True, "a0")
+
+        def fake(command, folder, internet=False, **kw):
+            (Path(folder) / "data.txt").write_text("new", encoding="utf-8")
+            (Path(folder) / "out").mkdir()
+            (Path(folder) / "out" / "x.bin").write_bytes(b"1")
+            return sandbox.Ran(command=command, code=0, output="", internet=internet, changed=[("edited", "data.txt")])
+        W.ASKS.allowed.add("c9")
+        try:
+            box = W.ChatTools(None, self.spaces, "c9", True, commands=True, turn="a1")
+            with mock.patch.object(sandbox, "run", fake), mock.patch.object(sandbox, "needs_card", lambda *a: False):
+                self.assertTrue(box.call(W.RUN, {"command": "python make.py"})["ok"])
+        finally:
+            W.ASKS.allowed.discard("c9")
+        folder = self.spaces.of("c9").dir
+        self.spaces.rewind("c9", ["a1"])
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["data.txt"])
+        self.assertEqual((folder / "data.txt").read_text(encoding="utf-8"), "old")
+
+    def test_a_fork_takes_the_files_as_they_were(self):
+        sp = self.spaces
+        sp.call("c1", W.WRITE, {"path": "a.py", "content": "a"}, True, "m2")
+        sp.call("c1", W.WRITE, {"path": "b.py", "content": "b"}, True, "m4")
+        sp.call("c1", W.WRITE, {"path": "a.py", "content": "a, later"}, True, "m4")
+        r = sp.fork("c1", "f1", {"m1": "n1", "m2": "n2"})
+        self.assertEqual(r["files"], 1)
+        f = sp.of("f1").dir
+        self.assertEqual([p.name for p in f.iterdir()], ["a.py"])
+        self.assertEqual((f / "a.py").read_text(encoding="utf-8"), "a")
+        self.assertEqual(len(list(sp.of("c1").dir.iterdir())), 2)          # the chat's own folder stays
+        sp.rewind("f1", ["n2"])                                             # the fork's answer, written again
+        self.assertEqual(list(f.iterdir()), [])
+        sp.forget("f1")
+        self.assertFalse((sp.root / ("f1" + W.TURNS_SUFFIX)).exists())
+
     def test_chat_tools_route_and_rounds(self):
         box = W.ChatTools(None, self.spaces, "c1", True)
         self.assertEqual(set(box.routes()), set(W.NAMES))

@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import stat
+import time
 from pathlib import Path, PurePath, PureWindowsPath
 
 COPY, LIST, READ, SEARCH, WRITE, EDIT, DELETE = (
@@ -38,6 +39,10 @@ CHANGES = (WRITE, EDIT, DELETE)
 MAX_FILE = 50 * 1024 * 1024                  # the biggest file copied in
 MAX_FILES = 2_000                            # the most a folder copies
 MAX_BYTES = 300 * 1024 * 1024
+TURNS_SUFFIX = ".turns"                     # beside the folder: what each answer changed, to undo it (Journal)
+MAX_TURNS = 60                              # the answers a chat remembers that for
+KEEP_BEFORE_COMMAND = 64 * 1024 * 1024      # before a command: its files kept up to this much, so it can be undone
+KEEP_FILE_BEFORE_COMMAND = 4 * 1024 * 1024
 SKIP_DIRS = (".git", "node_modules", "target", "__pycache__", ".venv", "venv", "dist", "build", ".next")
 MAX_READ = 20_000                            # the most a read gives back
 MAX_LIST = 300                               # the most a listing names
@@ -289,10 +294,16 @@ class WorkspaceError(Exception):
 
 
 class Workspace:
-    def __init__(self, folder: Path, private=()):
+    def __init__(self, folder: Path, private=(), turn: str | None = None):
         self.dir = Path(folder)
         self.manifest_path = self.dir.with_name(self.dir.name + MANIFEST_SUFFIX)
         self.private = tuple(private)
+        self.journal = Journal(self, turn) if turn else None
+
+    def _keep(self, *rels):
+        """Before a change: the answer's journal remembers how these files were, so writing it again undoes it."""
+        if self.journal is not None:
+            self.journal.keep(rels)
 
     # the manifest
     def manifest(self) -> list[dict]:
@@ -512,6 +523,7 @@ class Workspace:
                 raise WorkspaceError(f"{source} is too big to copy (past {MAX_FILE // 1024 // 1024} MB).")
             files.append((src, (top,)))
         made = self.dir / top
+        self._keep()
         try:
             if is_dir:
                 made.mkdir(parents=True, exist_ok=True)
@@ -653,6 +665,7 @@ class Workspace:
         full, rel = self.inside(path)
         if not rel or full.is_dir():
             raise WorkspaceError(f"{path} is a folder: name a file.")
+        self._keep(_rel(rel))
         full.parent.mkdir(parents=True, exist_ok=True)
         plain = _without_line_numbers(content)
         if plain is not None:                        # the line numbers of workspace_read copied into the text go
@@ -684,6 +697,7 @@ class Workspace:
         if found > 1 and not every:
             raise WorkspaceError(f"{path} holds that text {found} times: give more of it around, or all: true.")
         changed = text.replace(old, new) if every else text.replace(old, new, 1)
+        self._keep(_rel(rel))
         full.write_bytes(changed.encode("utf-8"))
         n = found if every else 1
         original = self._original_of(_rel(rel))
@@ -695,8 +709,11 @@ class Workspace:
         if not rel:
             raise WorkspaceError("Name what to delete in your folder.")
         if full.is_dir():
+            self._keep(*(_rel(rel + tuple(Path(r).relative_to(full).parts)) for r in _files_under(full)))
             shutil.rmtree(full)
         else:
+            if full.is_file():
+                self._keep(_rel(rel))
             try:
                 full.unlink()
             except OSError:
@@ -870,6 +887,134 @@ def diff_numbered(before: str, after: str):
     return out, onums
 
 
+# ------------------------------------------------------------------------------------------------ undoing an answer
+def _files_under(top: Path):
+    """Every file under a folder, links not followed."""
+    out = []
+    for at, dirs, names in os.walk(top, followlinks=False):
+        out += [os.path.join(at, n) for n in names]
+    return out
+
+
+def _everything(top: Path) -> list[str]:
+    """Every file and folder in the chat's folder, as paths in it ("a/b.txt")."""
+    out = []
+    for at, dirs, names in os.walk(top, followlinks=False):
+        base = Path(at).relative_to(top).parts
+        out += [_rel(base + (n,)) for n in dirs + names]
+    return out
+
+
+class Journal:
+    """One answer's changes to the chat's folder, kept so that writing the answer again (or a fork from before it)
+    finds the folder as it was: the files and folders there when it began, a copy of each file before it changed,
+    and the manifest.  `<folder>.turns/<answer>/`: meta.json and the copies, k0, k1..."""
+
+    def __init__(self, ws: "Workspace", turn: str):
+        self.ws = ws
+        self.home = ws.dir.with_name(ws.dir.name + TURNS_SUFFIX) / safe_id(turn)
+        self.meta = None
+
+    def _load(self):
+        if self.meta is None:
+            try:
+                self.meta = json.loads((self.home / "meta.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                self.meta = None
+        return self.meta
+
+    def _save(self):
+        tmp = self.home / "meta.json.tmp"
+        tmp.write_text(json.dumps(self.meta), encoding="utf-8")
+        os.replace(tmp, self.home / "meta.json")
+
+    def begin(self):
+        if self._load() is not None:
+            return
+        self.home.mkdir(parents=True, exist_ok=True)
+        try:
+            manifest = self.ws.manifest_path.read_text(encoding="utf-8")
+        except OSError:
+            manifest = None
+        self.meta = {"t": time.time(), "existed": _everything(self.ws.dir) if self.ws.dir.is_dir() else [],
+                     "kept": {}, "manifest": manifest}
+        self._save()
+        _prune(self.home.parent)
+
+    def keep(self, rels, budget=None):
+        """Remembers these files as they are now, the first time this answer touches each; a file that wasn't there
+        needs nothing (it goes when the answer is undone).  budget: the most bytes kept, for a command's files."""
+        self.begin()
+        kept, n = self.meta["kept"], 0
+        for rel in rels:
+            if rel in kept:
+                continue
+            full = self.ws.dir.joinpath(*rel.split("/"))
+            if not full.is_file() or _is_link(full):
+                continue
+            if budget is not None:
+                size = full.stat().st_size
+                if size > KEEP_FILE_BEFORE_COMMAND or n + size > budget:
+                    continue
+                n += size
+            name = f"k{len(kept)}"
+            shutil.copyfile(full, self.home / name)
+            kept[rel] = name
+        self._save()
+
+    def undo(self):
+        """The folder as it was before the answer: its new files and folders gone, the changed ones back."""
+        if self._load() is None:
+            return
+        top = self.ws.dir
+        existed = set(self.meta.get("existed") or [])
+        if top.is_dir():
+            for at, dirs, names in os.walk(top, topdown=True, followlinks=False):
+                base = Path(at).relative_to(top).parts
+                for d in list(dirs):
+                    if _rel(base + (d,)) not in existed:
+                        p = Path(at) / d
+                        p.unlink() if _is_link(p) and not p.is_dir() else shutil.rmtree(p, ignore_errors=True)
+                        dirs.remove(d)
+                for n in names:
+                    if _rel(base + (n,)) not in existed:
+                        (Path(at) / n).unlink(missing_ok=True)
+        for rel, name in (self.meta.get("kept") or {}).items():
+            src = self.home / name
+            to = top.joinpath(*rel.split("/"))
+            if src.is_file():
+                to.parent.mkdir(parents=True, exist_ok=True)
+                if not to.is_file() or _hash_of(to) != _hash_of(src):
+                    shutil.copyfile(src, to)
+        m = self.meta.get("manifest")
+        if m is None:
+            self.ws.manifest_path.unlink(missing_ok=True)
+        else:
+            self.ws.manifest_path.write_text(m, encoding="utf-8")
+        self.drop()
+
+    def drop(self):
+        shutil.rmtree(self.home, ignore_errors=True)
+        self.meta = None
+
+
+def _prune(turns: Path):
+    """The oldest answers' journals go past MAX_TURNS."""
+    try:
+        homes = [p for p in turns.iterdir() if p.is_dir()]
+    except OSError:
+        return
+    if len(homes) <= MAX_TURNS:
+        return
+    def when(p):
+        try:
+            return json.loads((p / "meta.json").read_text(encoding="utf-8")).get("t", 0)
+        except (OSError, ValueError):
+            return 0
+    for p in sorted(homes, key=when)[:len(homes) - MAX_TURNS]:
+        shutil.rmtree(p, ignore_errors=True)
+
+
 # ------------------------------------------------------------------------------------------------ the server's side
 class Workspaces:
     """Every chat's folder, under `root`; `private`: folders never copied from (Mantissa's own data)."""
@@ -878,16 +1023,53 @@ class Workspaces:
         self.root = Path(root)
         self.private = tuple(private) + (self.root,)
 
-    def of(self, chat: str) -> Workspace:
-        return Workspace(self.root / safe_id(chat), self.private)
+    def of(self, chat: str, turn: str | None = None) -> Workspace:
+        return Workspace(self.root / safe_id(chat), self.private, turn)
 
-    def call(self, chat: str, name: str, args: dict, may_copy: bool = True) -> dict:
+    def _turns(self, chat: str) -> Path:
+        return self.root / (safe_id(chat) + TURNS_SUFFIX)
+
+    def _journals(self, chat: str, turns) -> list[Journal]:
+        """These answers' journals, the latest first (the order they are undone in)."""
+        ws = self.of(chat)
+        js = [j for j in (Journal(ws, t) for t in dict.fromkeys(turns) if isinstance(t, str) and t) if j._load()]
+        return sorted(js, key=lambda j: j.meta.get("t", 0), reverse=True)
+
+    def rewind(self, chat: str, turns) -> int:
+        """Answers removed from the chat (written again, or an earlier message edited): their changes undone."""
+        js = self._journals(chat, turns)
+        for j in js:
+            j.undo()
+        return len(js)
+
+    def fork(self, chat: str, to: str, keep: dict) -> dict:
+        """A fork's folder: a copy of the chat's, as it was after the last answer the fork keeps.  keep: the kept
+        answers' ids in the chat -> theirs in the fork (their journals go along, so writing one again still undoes)."""
+        src, dst = self.of(chat), self.of(to)
+        if dst.dir.exists() or not src.dir.is_dir():
+            return {"files": 0}
+        shutil.copytree(src.dir, dst.dir, symlinks=True)
+        if src.manifest_path.is_file():
+            shutil.copyfile(src.manifest_path, dst.manifest_path)
+        if self._turns(chat).is_dir():
+            shutil.copytree(self._turns(chat), self._turns(to))
+            homes = [p.name for p in self._turns(to).iterdir() if p.is_dir()]
+            kept = {safe_id(k): v for k, v in keep.items() if isinstance(k, str) and isinstance(v, str)}
+            for j in self._journals(to, [h for h in homes if h not in kept]):
+                j.undo()
+            for old, new in kept.items():
+                p = self._turns(to) / old
+                if p.is_dir() and old != safe_id(new):
+                    p.rename(self._turns(to) / safe_id(new))
+        return {"files": sum(1 for p in dst.dir.rglob("*") if p.is_file())}
+
+    def call(self, chat: str, name: str, args: dict, may_copy: bool = True, turn: str | None = None) -> dict:
         """One tool call -> {"ok", "text", "files"}: what the model reads, and the files it touched for the answer."""
         if name in FROM_PC and not may_copy:
             return {"ok": False, "text": "error: this device can't reach the files of the computer Mantissa runs on. "
                                          "Say so to the user.", "files": []}
         try:
-            text, files = self.of(chat).run(name, args)
+            text, files = self.of(chat, turn).run(name, args)
             return {"ok": True, "text": text, "files": files}
         except WorkspaceError as e:
             return {"ok": False, "text": f"error: {e}", "files": []}
@@ -899,6 +1081,7 @@ class Workspaces:
         w = self.of(chat)
         shutil.rmtree(w.dir, ignore_errors=True)
         shutil.rmtree(w.backups, ignore_errors=True)
+        shutil.rmtree(self._turns(chat), ignore_errors=True)
         w.manifest_path.unlink(missing_ok=True)
 
 
@@ -962,9 +1145,10 @@ class ChatTools:
     and the chat's folder of copies.  It answers as McpHub does: `settings`, `routes()`, `call()`."""
 
     def __init__(self, hub, workspaces: Workspaces | None, chat: str | None, may_copy: bool, commands: bool = False,
-                 mode: str = "ask", agent=None, asks_tools: bool = True):
+                 mode: str = "ask", agent=None, asks_tools: bool = True, turn: str | None = None):
         from serve import agent as A
         self.hub, self.workspaces, self.chat, self.may_copy = hub, workspaces, chat, may_copy
+        self.turn = turn if isinstance(turn, str) and turn else None   # the answer: what it changes can be undone
         self.mode = A.mode_of(mode)                # the chat's permissions: chat, ask or run (serve/agent.py)
         self.agent = agent                         # the plan and the guards the tool loop asks (run_with_mcp)
         self.asks_tools = asks_tools               # (an app that sends no permissions: MCP tools run as they always did)
@@ -1040,8 +1224,14 @@ class ChatTools:
             if answer not in ("once", "chat"):
                 return out(False, "The user didn't allow this command: it didn't run. Don't run it another way; ask "
                                   "the user, or go on without it.")
-        ws = self.workspaces.of(self.chat)
+        ws = self.workspaces.of(self.chat, self.turn)
         ws.dir.mkdir(parents=True, exist_ok=True)
+        if ws.journal is not None:               # its files as they are, so writing the answer again undoes it
+            try:
+                ws.journal.keep(sorted(r for r in _everything(ws.dir) if not set(r.split("/")) & set(SKIP_DIRS)),
+                                budget=KEEP_BEFORE_COMMAND)
+            except OSError:
+                pass
         # running: its card shows Stop (answered "stop" by the page), and the chat's own stop ends it too
         call = self.call_id or f"c{int(t0 * 1000)}"
         w = ASKS.open(self.chat, call)
@@ -1096,7 +1286,8 @@ class ChatTools:
         if self.files_on and name in NAMES:
             import time
             t0 = time.monotonic()
-            r = self.workspaces.call(self.chat, name, arguments if isinstance(arguments, dict) else {}, self.may_copy)
+            r = self.workspaces.call(self.chat, name, arguments if isinstance(arguments, dict) else {}, self.may_copy,
+                                     self.turn)
             return {"ok": r["ok"], "text": r["text"], "chars": len(r["text"]), "truncated": False,
                     "ms": int((time.monotonic() - t0) * 1000), "files": r["files"]}
         return self.hub.call(name, arguments, cancel)

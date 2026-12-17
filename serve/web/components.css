@@ -340,3 +340,11 @@ a:hover { color: var(--st-ink); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
 }
+
+/* ---------------------------------------------------------------- tooltips (tip.js): every title, in the app's colours */
+.tip { position: fixed; z-index: 80; left: 0; top: 0; max-width: 280px; padding: 5px 10px; border-radius: var(--mt-r-ctl, 8px);
+       background: var(--st-surface); box-shadow: var(--st-shadow-pop); color: var(--st-ink-soft); font-size: var(--st-fs-xs);
+       line-height: 1.35; white-space: normal; overflow-wrap: anywhere; pointer-events: none;
+       opacity: 0; visibility: hidden; transform: translateY(-2px); transition: opacity .12s ease-out, transform .12s ease-out, visibility .12s; }
+.tip.is-on { opacity: 1; visibility: visible; transform: none; }
+@media (prefers-reduced-motion: reduce) { .tip { transition: none; transform: none; } }
