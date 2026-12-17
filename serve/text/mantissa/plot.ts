@@ -1,7 +1,7 @@
 // Mantissa's own plot card, for a ```mantissa-plot block: Lumo reads the block and works out the curves
 // (lumo/views/rich/calc.ts parsePlot, tracePlot, notablePoints), this file draws them in the page's own look, the
-// Monitor's: an SVG in the page's colours and fonts, sharp at any size and in both themes, the first curve's area in
-// a soft wash of the accent, the axes' numbers in the mono face, the reading under the pointer in a small pill, and
+// Monitor's: an SVG in the page's colours and fonts, sharp at any size and in both themes, a grid both ways, the
+// axes' numbers in the mono face, the reading under the pointer in a small pill, and
 // each input a slider. A plot with shaded regions or equal axes (a circle) is Lumo's card (shims/rich-index.ts).
 import { h } from "../lumo/views/dom";
 import { notablePoints, roundStep, texName, tracePlot, type Plot, type NotablePoint } from "../lumo/views/rich/calc";
@@ -117,35 +117,26 @@ export function renderMantissaPlot(plot: Plot, ctx: RichContext, key: string): H
       grid.append(label);
     }
     for (const t of ticks(x0, x1, xs)) {
-      if (Math.abs(t) < xs / 2) grid.append(el("line", { x1: X(t), x2: X(t), y1: PAD.top, y2: PAD.top + ph, class: "is-axis" }));
+      grid.append(el("line", { x1: X(t), x2: X(t), y1: PAD.top, y2: PAD.top + ph, class: Math.abs(t) < xs / 2 ? "is-axis" : "" }));
       const label = el("text", { x: X(t), y: H - 7, class: "mt-plot__nx" });
       label.textContent = num(t, xs);
       grid.append(label);
     }
     parts.push(grid);
 
-    // the curves, clipped to the plane; the first one's area in a wash of its colour, down to the x axis
+    // the curves, clipped to the plane (no area under them: a shaded area means a region, which the model asks for)
     const clip = `mt-clip-${Math.random().toString(36).slice(2, 8)}`;
     const defs = el("defs");
     const cp = el("clipPath", { id: clip });
     cp.append(el("rect", { x: PAD.left, y: PAD.top - 2, width: pw, height: ph + 4 }));
     defs.append(cp);
-    const grad = `${clip}-g`;
-    const lg = el("linearGradient", { id: grad, x1: 0, y1: 0, x2: 0, y2: 1 });
-    lg.append(el("stop", { offset: "0", class: "mt-plot__wash-top" }), el("stop", { offset: "1", class: "mt-plot__wash-end" }));
-    defs.append(lg);
     parts.push(defs);
     const traces = tracePlot(plot, values, pw, ph, plot);
-    const base = Math.max(PAD.top, Math.min(PAD.top + ph, Y(Math.max(y0, Math.min(y1, 0)))));
     const curves = el("g", { "clip-path": `url(#${clip})` });
     traces.forEach((pieces, c) => {
       for (const piece of pieces) {
         if (piece.length < 2) continue;
         const d = piece.map(([px, py], i) => `${i ? "L" : "M"}${(PAD.left + px).toFixed(1)},${(PAD.top + py).toFixed(1)}`).join("");
-        if (c === 0 && plot.curves.length === 1) {
-          const first = PAD.left + piece[0][0], last = PAD.left + piece[piece.length - 1][0];
-          curves.append(el("path", { d: `${d}L${last.toFixed(1)},${base}L${first.toFixed(1)},${base}Z`, fill: `url(#${grad})`, class: "mt-plot__area" }));
-        }
         curves.append(el("path", { d, class: `mt-plot__line mt-plot__c${c % COLOURS}` }));
       }
     });

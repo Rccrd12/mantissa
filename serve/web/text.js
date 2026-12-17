@@ -6141,7 +6141,7 @@ function renderMantissaPlot(plot, ctx, key) {
       grid.append(label);
     }
     for (const t2 of ticks2(x0, x1, xs)) {
-      if (Math.abs(t2) < xs / 2) grid.append(el("line", { x1: X(t2), x2: X(t2), y1: PAD.top, y2: PAD.top + ph, class: "is-axis" }));
+      grid.append(el("line", { x1: X(t2), x2: X(t2), y1: PAD.top, y2: PAD.top + ph, class: Math.abs(t2) < xs / 2 ? "is-axis" : "" }));
       const label = el("text", { x: X(t2), y: H - 7, class: "mt-plot__nx" });
       label.textContent = num(t2, xs);
       grid.append(label);
@@ -6152,22 +6152,13 @@ function renderMantissaPlot(plot, ctx, key) {
     const cp = el("clipPath", { id: clip });
     cp.append(el("rect", { x: PAD.left, y: PAD.top - 2, width: pw, height: ph + 4 }));
     defs.append(cp);
-    const grad = `${clip}-g`;
-    const lg = el("linearGradient", { id: grad, x1: 0, y1: 0, x2: 0, y2: 1 });
-    lg.append(el("stop", { offset: "0", class: "mt-plot__wash-top" }), el("stop", { offset: "1", class: "mt-plot__wash-end" }));
-    defs.append(lg);
     parts.push(defs);
     const traces = tracePlot(plot, values, pw, ph, plot);
-    const base = Math.max(PAD.top, Math.min(PAD.top + ph, Y(Math.max(y0, Math.min(y1, 0)))));
     const curves = el("g", { "clip-path": `url(#${clip})` });
     traces.forEach((pieces, c) => {
       for (const piece of pieces) {
         if (piece.length < 2) continue;
         const d = piece.map(([px, py], i) => `${i ? "L" : "M"}${(PAD.left + px).toFixed(1)},${(PAD.top + py).toFixed(1)}`).join("");
-        if (c === 0 && plot.curves.length === 1) {
-          const first = PAD.left + piece[0][0], last = PAD.left + piece[piece.length - 1][0];
-          curves.append(el("path", { d: `${d}L${last.toFixed(1)},${base}L${first.toFixed(1)},${base}Z`, fill: `url(#${grad})`, class: "mt-plot__area" }));
-        }
         curves.append(el("path", { d, class: `mt-plot__line mt-plot__c${c % COLOURS}` }));
       }
     });

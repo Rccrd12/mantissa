@@ -365,8 +365,6 @@ math.mx .mx-cancel.mx-sout {
 .mt-plot__ny { text-anchor: end; dominant-baseline: middle; }
 .mt-plot__nx { text-anchor: middle; }
 .mt-plot__line { fill: none; stroke: var(--c); stroke-width: 2.25; stroke-linejoin: round; stroke-linecap: round; }
-.mt-plot__wash-top { stop-color: var(--st-accent); stop-opacity: .22; }
-.mt-plot__wash-end { stop-color: var(--st-accent); stop-opacity: 0; }
 .mt-plot__dot { fill: var(--st-card); stroke: var(--c); stroke-width: 2; }
 .mt-plot__hair { stroke: var(--st-ink-muted); stroke-width: 1; stroke-dasharray: 3 3; opacity: .7; }
 .mt-plot__on { fill: var(--c); stroke: var(--st-card); stroke-width: 2.5; }
