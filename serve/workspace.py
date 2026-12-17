@@ -981,7 +981,7 @@ class ChatTools:
         from serve import agent as A
         out = dict(self.hub.routes()) if self.hub is not None else {}
         if self.mode == "chat":                    # Chat reads only: of the MCP tools, those that say they only read
-            out = {n: r for n, r in out.items() if self.hub.read_only(n)}
+            out = {n: r for n, r in out.items() if self._read_only(n)}
         if self.files_on:
             out.update({n: (_Files, n) for n in NAMES if not (self.mode == "chat" and n in CHANGES)})
         if self.commands:
@@ -1006,6 +1006,11 @@ class ChatTools:
             self.asking = None
             ASKS.close(self.chat, call)
         return w["answer"]
+
+    def _read_only(self, name: str) -> bool:
+        """A tool that only reads (its server says so); a hub that can't tell: none is."""
+        f = getattr(self.hub, "read_only", None)
+        return bool(f(name)) if callable(f) else False
 
     def begin(self, call_id: str):
         """The tool loop names the call it is about to run (a command's card is answered by it)."""
@@ -1075,7 +1080,7 @@ class ChatTools:
             return out(False, "error: the chat's permissions are Chat: you can't change files or run commands. Make "
                               "the plan with update_plan and tell the user they can start it.")
         if (self.hub is not None and name not in NAMES and name != RUN and self.mode == "ask" and self.asks_tools
-                and not self.hub.read_only(name) and (self.chat, name) not in ASKS.tools_allowed):
+                and not self._read_only(name) and (self.chat, name) not in ASKS.tools_allowed):
             # an MCP tool that acts outside the copies, with the user's rights: the user's click first
             s, tool = self.hub.routes().get(name, (None, name))
             answer = self._card({"tool": tool, "server": s.name if s else None, "name": name,
