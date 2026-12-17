@@ -21,6 +21,10 @@ namespace g4cpu {
 /// Whether this CPU runs the AVX2 kernels (AVX2, FMA, F16C); without them the lane is off.
 bool available();
 
+/// A hybrid CPU's fastest cores (Windows: those of the highest EfficiencyClass, a Core Ultra's P-cores); 0 where all
+/// cores are alike or it can't be told.
+int perf_cores();
+
 /// The PC's RAM in bytes, 0 when it can't be read.
 uint64_t ram_bytes();
 

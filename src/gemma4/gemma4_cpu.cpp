@@ -960,6 +960,30 @@ static std::vector<int> fast_cores() {
 #endif
     return out;
 }
+int perf_cores() {
+#if defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len == 0) return 0;
+    std::vector<char> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
+        return 0;
+    int top = -1, n = 0, all = 0;
+    for (const char* p = buf.data(); p < buf.data() + len;) {
+        const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
+        if (e->Relationship == RelationProcessorCore) {
+            const int eff = (int) e->Processor.EfficiencyClass;
+            ++all;
+            if (eff > top) { top = eff; n = 1; }
+            else if (eff == top) ++n;
+        }
+        p += e->Size;
+    }
+    return n < all ? n : 0;   // (one class of cores: not a hybrid CPU)
+#else
+    return 0;
+#endif
+}
 void Pool::pin_to(int k) {
 #if defined(_WIN32)
     if (k < (int) cores_.size()) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cores_[k]);
