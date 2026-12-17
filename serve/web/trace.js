@@ -96,7 +96,8 @@ export function madeHtml(m, all = false) {
   const more = names.length > MADE_SHOWN + 1 ? `<button type="button" class="made made--more" data-a="made-more" aria-expanded="${cut < names.length ? "false" : "true"}">` +
     `<span class="made__text"><span class="made__name">${cut < names.length ? `+${names.length - cut}` : "Fewer"}</span>` +
     `<span class="made__type">${cut < names.length ? "more files" : `${names.length} files`}</span></span></button>` : "";
-  return `<div class="made-row">${cards}${more}</div>`;
+  // (opened, a long list scrolls in three rows' height instead of pushing the chat down)
+  return `<div class="made-row${cut === names.length && names.length > 9 ? " is-long" : ""}">${cards}${more}</div>`;
 }
 // a tool call made while the model thought (before any of the answer's text) sits in the trace; one made once the answer
 // had started stays in the text, where it was made - and so does every call of a model that does not think

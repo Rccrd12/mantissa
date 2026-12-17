@@ -440,6 +440,7 @@
 /* a file the model made in the chat's folder: its icon, its name and its type */
 .made-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; }
 .made-row > .made { margin: 0; }
+.made-row.is-long { max-height: 204px; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; }
 .made--more { padding: 10px 18px; align-self: stretch; }
 .made--more .made__name { color: var(--st-ink-soft); }
 .made { font: inherit; text-align: left; border: 0; cursor: pointer; transition: background var(--st-dur);
