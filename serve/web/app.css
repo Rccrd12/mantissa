@@ -601,9 +601,8 @@
 .mode-item .menu__label { white-space: normal; }
 .mode-item .menu__check { margin-top: 2px; }
 .mode-foot { margin: 4px -5px 0; padding: 8px 14px 4px; border-top: 1px solid var(--mt-edge); font-size: 12px; color: var(--st-ink-muted); }
-.mode-sub { padding: 2px 0 0 4px; }
-.menu__chev { width: 14px; height: 14px; transform: rotate(-90deg); transition: transform 120ms var(--st-ease); }
-.menu__chev.is-open { transform: none; }
+.mode-fly { width: 330px; max-height: none; animation-name: fade; }
+.menu__item.is-open { background: var(--st-open); }
 /* the thinking level: its speedometer filled up to it, "Thinking", the level */
 .think-chip { display: inline-flex; align-items: center; gap: 7px; height: 38px; padding: 0 12px 0 10px; border: 1px solid transparent;
               border-radius: 10px; background: transparent; color: var(--st-ink-muted); font-size: 13.5px; font-weight: 500; white-space: nowrap;

@@ -627,17 +627,37 @@ function ModeMenu({open, close, anchor}) {
   <//>`;
 }
 
+// the permissions' list, beside their row in the + menu (on its right, or its left where there is no room)
+function ModeFlyout({row, close}) {
+  const ref = useRef(null);
+  const [pos, setPos] = useState(null);
+  useLayoutEffect(() => {
+    const place = () => {
+      if (!row.current || !ref.current) return;
+      const r = row.current.getBoundingClientRect(), w = ref.current.offsetWidth, h = ref.current.offsetHeight;
+      const right = r.right + 10 + w <= innerWidth - 8;
+      setPos({left: right ? r.right + 10 : Math.max(8, r.left - w - 10), top: Math.max(8, Math.min(r.top - 6, innerHeight - h - 8))});
+    };
+    place();
+    addEventListener("resize", place);
+    return () => removeEventListener("resize", place);
+  }, []);
+  return html`<div ref=${ref} class="menu mode-fly" role="group" aria-label="Permissions"
+    style=${pos ? `left:${pos.left}px;top:${pos.top}px` : "left:0;top:0;visibility:hidden"}><${ModeItems} after=${close}/></div>`;
+}
+
 function PlusMenu({open, close, anchor, pickFiles}) {
   const servers = (S.mcp.servers || []).length;
   const [perm, setPerm] = useState(false);
+  const permRow = useRef(null);
   useEffect(() => { if (!open) setPerm(false); }, [open]);
-  return html`<${Menu} open=${open} onClose=${close} anchor=${anchor} label="Add" align="left" width=${perm ? 330 : 270} cls="plus-menu" prefer="up">
+  return html`<${Menu} open=${open} onClose=${close} anchor=${anchor} label="Add" align="left" width=${270} cls="plus-menu" prefer="up">
     <${MenuItem} icon="attach" label="Select file" onClick=${() => { close(); pickFiles(); }}/>
     <${MenuSep}/>
-    <button type="button" role="menuitem" class="menu__item" aria-expanded=${String(perm)} onClick=${() => setPerm(!perm)}>
-      <${Icon} name="shield" sm/><span class="menu__label">Permissions<span class="menu__hint">${MODE_INFO[modeOf()].name}: ${
-        MODE_INFO[modeOf()].title.toLowerCase()}</span></span><${Icon} name="chevron" sm cls=${`menu__chev${perm ? " is-open" : ""}`}/></button>
-    ${perm ? html`<div class="mode-sub"><${ModeItems} after=${close}/></div>` : null}
+    <button type="button" ref=${permRow} role="menuitem" class=${`menu__item${perm ? " is-open" : ""}`} aria-haspopup="true" aria-expanded=${String(perm)}
+      onClick=${() => setPerm(!perm)} onKeyDown=${(e) => { if (e.key === "ArrowRight") { e.preventDefault(); setPerm(true); } }}>
+      <${Icon} name="shield" sm/><span class="menu__label">Permissions</span><span class="menu__sub">${MODE_INFO[modeOf()].name}</span><${Icon} name="chevron-right" sm/></button>
+    ${perm ? html`<${ModeFlyout} row=${permRow} close=${close}/>` : null}
     ${servers ? html`<${MenuSep}/>
       <button type="button" role="menuitemcheckbox" aria-checked=${String(P.mcp !== false)} class="menu__item"
         onClick=${() => savePrefs({mcp: P.mcp === false})}>
