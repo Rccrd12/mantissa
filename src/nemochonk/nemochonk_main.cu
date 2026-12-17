@@ -38,6 +38,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <list>
 #include <memory>
@@ -457,6 +458,11 @@ struct Layer {
     const uint8_t *host_up = nullptr, *host_dn = nullptr;   // the experts where the file maps them
     int up_type = -1, dn_type = -1, n_ff_exp = 0;
     size_t up_bytes = 0, dn_bytes = 0;
+    bool no_cache = false;
+    float *snap_state[3] = {}, *snap_conv[3] = {};   // (MTP: the recurrence after each of a check's first tokens)   // (the MTP head's experts: always the CPU lane, their slots would be another size)
+    // the MTP head (nextn): its two inputs' norms, their projection, its output norm
+    DW eh_proj;
+    const float *enorm = nullptr, *hnorm = nullptr, *head_norm = nullptr;
 };
 
 static std::vector<int> parse_ids(const std::string& s0) {
@@ -647,6 +653,70 @@ struct Engine {
         k_rms_rows<<<rows, TB, 0, s>>>(xin, w, yout, n, eps);
     }
 
+    // ---- the MTP head (--mtp FILE: tools/nemochonk_mtp_gguf.py's GGUF, or llama.cpp's convert_hf_to_gguf.py --mtp):
+    // one attention + MoE block after the trunk, as L[n_layer], reading the token after a position and the trunk's
+    // output there; it guesses the next tokens, which the trunk then checks in one batch
+    std::string mtp_path;
+    std::unique_ptr<Gguf> mtp_g;
+    bool mtp = false;
+    int mtp_li = -1;
+    void load_mtp() {
+        mtp_g = std::make_unique<Gguf>(mtp_path);
+        std::swap(g, mtp_g);   // (the uploads read g: the MTP file's tensors while this runs)
+        L.emplace_back();
+        mtp_li = (int) L.size() - 1;
+        Layer& l = L.back();
+        const std::string p = "blk." + std::to_string(n_layer) + ".";
+        if (!T(p + "nextn.eh_proj.weight", false)) die(mtp_path + ": no " + p + "nextn.eh_proj.weight");
+        l.mixer = Mixer::Mqa;
+        l.ffn = Ffn::Moe;
+        l.no_cache = true;
+        l.eh_proj = upload_w(p + "nextn.eh_proj.weight", 2 * E, E);
+        l.enorm = upload_f32(p + "nextn.enorm.weight", E);
+        l.hnorm = upload_f32(p + "nextn.hnorm.weight", E);
+        l.head_norm = upload_f32(p + "nextn.shared_head_norm.weight", E);
+        l.attn_norm = upload_f32(p + "attn_norm.weight", E);
+        l.q = upload_w(p + "attn_q.weight", E, n_head * head);
+        l.k = upload_w(p + "attn_k.weight", E, head);
+        l.v = upload_w(p + "attn_v.weight", E, head);
+        l.o = upload_w(p + "attn_output.weight", n_head * head, E);
+        l.iq_b = upload_w(p + "indexer.attn_q_b.weight", E, idx_heads * idx_dim);
+        l.ik = upload_w(p + "indexer.attn_k.weight", E, idx_dim);
+        l.iproj = upload_w(p + "indexer.proj.weight", E, idx_heads);
+        l.iq_norm = upload_f32(p + "indexer.q_norm.weight", E);
+        l.iq_norm_b = upload_f32(p + "indexer.q_norm.bias", E);
+        l.ik_norm = upload_f32(p + "indexer.k_norm.weight", idx_dim);
+        l.ik_norm_b = upload_f32(p + "indexer.k_norm.bias", idx_dim);
+        l.ffn_norm = upload_f32(p + "ffn_norm.weight", E);
+        l.pre_exp_norm = upload_f32(p + "ffn_pre_exp_norm.weight", E);
+        {
+            const strata::TensorInfo* r = T(p + "ffn_gate_inp.weight");
+            if (r->type != 0) die(p + "ffn_gate_inp.weight: " + r->type_name() + ", F32 expected");
+            l.router = upload_f32(p + "ffn_gate_inp.weight", (long) E * n_expert);
+        }
+        l.bias = host_f32(*T(p + "exp_probs_b.bias"));
+        if ((int) l.bias.size() != n_expert) die(p + "exp_probs_b.bias's size");
+        l.lat_down = upload_w(p + "ffn_latent_down.weight", E, latent);
+        l.lat_up = upload_w(p + "ffn_latent_up.weight", latent, E);
+        l.routed_norm = upload_f32(p + "ffn_routed_norm.weight", latent);
+        const strata::TensorInfo* up = T(p + "ffn_up_exps.weight");
+        const strata::TensorInfo* dn = T(p + "ffn_down_exps.weight");
+        if (up->shape.size() != 3 || (int) up->shape[0] != latent || (int) up->shape[2] != n_expert || dn->shape.size() != 3 ||
+            (int) dn->shape[1] != latent || dn->shape[0] != up->shape[1] || (int) dn->shape[2] != n_expert)
+            die(p + "the experts' shapes");
+        l.n_ff_exp = (int) up->shape[1];
+        l.sh_up = upload_w(p + "ffn_up_shexp.weight", E, l.n_ff_exp);
+        l.sh_down = upload_w(p + "ffn_down_shexp.weight", l.n_ff_exp, E);
+        l.up_type = (int) up->type;
+        l.dn_type = (int) dn->type;
+        l.up_bytes = strata::ggml_row_bytes(up->type, up->shape[0]) * up->shape[1];
+        l.dn_bytes = strata::ggml_row_bytes(dn->type, dn->shape[0]) * dn->shape[1];
+        l.host_up = g->tensor_data(*up);
+        l.host_dn = g->tensor_data(*dn);
+        std::swap(g, mtp_g);
+        mtp = true;
+    }
+
     void load(const std::string& path, double cache_gb) {
         g = std::make_unique<Gguf>(path);
         const strata::MetaValue* arch = g->get("general.architecture");
@@ -777,6 +847,7 @@ struct Engine {
             slot_bytes = std::max(slot_bytes, (l.up_bytes + l.dn_bytes + 255) / 256 * 256);
         }
         if (n_mqa == 0) die("no attention layer");
+        if (!mtp_path.empty()) load_mtp();
         // activations
         int wide = std::max({E, n_head * head, C, R * H * DK, n_vocab / 64});
         for (const Layer& l : L) wide = std::max({wide, l.n_ff_exp, l.up.n_out});
@@ -874,15 +945,32 @@ struct Engine {
                      "%d experts cached (%.2f GB), context %d, loaded in %.1f s\n",
                      n_layer, n_mqa, n_moe, vram_weights / 1e9, n_slots, (double) n_slots * slot_bytes / 1e9, max_ctx,
                      now_s() - t0);
-        freq.assign((size_t) n_layer * n_expert, 0);
+        freq.assign((size_t) L.size() * n_expert, 0);
         bool types_ok = true;
         for (const Layer& l : L)
             if (l.ffn == Ffn::Moe) types_ok &= g4cpu::fast(l.up_type) && g4cpu::fast(l.dn_type);
         if (const char* v = std::getenv("NEMO_ADMIT")) admit_max = std::max(0, std::atoi(v));
         prof = env_on("NEMO_PROFILE", false);
         use_graphs = env_on("NEMO_GRAPHS", true);
-        g_pre.assign(n_layer, nullptr);
-        g_post.assign(n_layer, nullptr);
+        g_pre.assign((size_t) (GRAPH_T + 1) * n_layer, nullptr);
+        g_post.assign((size_t) (GRAPH_T + 1) * n_layer, nullptr);
+        if (mtp) {
+            if (const char* v = std::getenv("NEMO_MTP_DRAFT")) mtp_draft = std::max(1, std::min(3, std::atoi(v)));
+            for (int i = 0; i < n_layer; ++i) {
+                Layer& l = L[i];
+                if (l.mixer != Mixer::Gdp) continue;
+                for (int j = 0; j < 3; ++j) {
+                    l.snap_state[j] = dalloc((size_t) H * DK * DV);
+                    l.snap_conv[j] = dalloc((size_t) 3 * C);
+                }
+            }
+            hid_b = dalloc((size_t) TMAX * E);
+            m_e = dalloc((size_t) TMAX * E); m_cat = dalloc((size_t) TMAX * 2 * E); m_h0 = dalloc((size_t) TMAX * E);
+            m_h1 = dalloc((size_t) TMAX * E); m_out = dalloc((size_t) TMAX * E); m_hin = dalloc((size_t) (TMAX + GRAPH_T) * E);
+            logits_all = dalloc((size_t) (GRAPH_T) * n_vocab);
+            h_logits_all.resize((size_t) GRAPH_T * n_vocab);
+            std::fprintf(stderr, "nemochonk: MTP on, %d guesses a step\n", mtp_draft);
+        }
         // (a hybrid CPU: its P-cores only - on a Core Ultra 9 285H 6 threads made 11.5 tok/s, 8 made 10.7, 12 made 9.6;
         // else half the hardware threads)
         int threads = g4cpu::perf_cores() > 0 ? g4cpu::perf_cores() : (int) std::thread::hardware_concurrency() / 2;
@@ -891,9 +979,14 @@ struct Engine {
             pool = std::make_unique<g4cpu::Pool>(threads, env_on("NEMO_CPU_PIN", true));
             lane = true;
             q_lat_b.resize(TMAX);
+            if (mtp && !g4cpu::fast(L[mtp_li].up_type)) die("the MTP head's experts have no CPU kernel");
             std::fprintf(stderr, "nemochonk: CPU lane on, %d threads: the experts the cache doesn't hold computed from "
                          "RAM, at most %d a token taken into the cache\n", pool->size(), admit_max);
         } else {
+            if (mtp) {
+                std::fprintf(stderr, "nemochonk: the MTP head needs the CPU lane: MTP off\n");
+                mtp = false;
+            }
             std::fprintf(stderr, "nemochonk: CPU lane off (%s): the experts the cache doesn't hold copied in\n",
                          !cpu_lane ? "--no-cpu-lane" : threads <= 0 ? "NEMO_CPU_THREADS=0" :
                          !types_ok ? "an expert type without a CPU kernel" : "no AVX2");
@@ -1053,6 +1146,10 @@ struct Engine {
             k_mul_silu<<<nblk(H * DV), TB, 0, s>>>(go, bg + (size_t) t * H * DV, H * DV);
             k_rms_rows<<<H, 64, 0, s>>>(go, nullptr, go, DV, eps);
             k_mul<<<nblk(H * DV), TB, 0, s>>>(go, l.ssm_norm, H * DV);
+            if (mtp && T <= GRAPH_T && t < T - 1) {   // (a check's tokens: where to go back to)
+                CK(cudaMemcpyAsync(l.snap_state[t], l.state, (size_t) H * DK * DV * 4, cudaMemcpyDeviceToDevice, s));
+                CK(cudaMemcpyAsync(l.snap_conv[t], l.conv_state, (size_t) 3 * C * 4, cudaMemcpyDeviceToDevice, s));
+            }
         }
         mvb(l.o, bo, mix_b, T);
     }
@@ -1166,7 +1263,7 @@ struct Engine {
                 const float w = (w_norm ? prob[e] / sum : prob[e]) * w_scale;
                 pick_rank[(size_t) t * n_expert + e] = i;
                 ++freq[(size_t) li * n_expert + e];
-                int sl = find_slot(li, e);
+                int sl = l.no_cache ? -1 : find_slot(li, e);
                 if (sl >= 0) {
                     ++hits;
                     gpu[t].emplace_back(sl, w);
@@ -1252,6 +1349,7 @@ struct Engine {
             k_add<<<nblk((long) T * latent), TB, 0, s>>>(acc_b, dcpu_b, T * latent);
             // some of them into the cache, for the tokens after
             for (const auto& c : cpu) {
+                if (l.no_cache) break;
                 const int sl = admit_slot(li, c.first);
                 if (sl < 0) continue;
                 ++misses;
@@ -1293,9 +1391,9 @@ struct Engine {
         std::vector<std::pair<int, std::vector<std::pair<int, float>>>> cpu;
         for (int e = 0; e < n_expert; ++e) {
             if (by[e].empty()) continue;
-            const int sl = find_slot(li, e);
+            const int sl = l.no_cache ? -1 : find_slot(li, e);
             if (sl >= 0) { cached.emplace_back(e, sl); hits += (long) by[e].size(); }
-            else if (!lane || (int) by[e].size() >= ring_min) copied.emplace_back(e, -1);
+            else if (!l.no_cache && (!lane || (int) by[e].size() >= ring_min)) copied.emplace_back(e, -1);
             else cpu.push_back({e, by[e]});
         }
         // the GPU's pairs, expert after expert: tokens and weights in one copy
@@ -1382,6 +1480,7 @@ struct Engine {
             CK(cudaMemcpyAsync(dcpu_b, h_acc_b, (size_t) T * latent * 4, cudaMemcpyHostToDevice, s));
             k_add<<<nblk((long) T * latent), TB, 0, s>>>(acc_b, dcpu_b, T * latent);
             for (const auto& c : cpu) {
+                if (l.no_cache) break;
                 const int sl = admit_slot(li, c.first);
                 if (sl < 0) continue;
                 ++misses;
@@ -1450,7 +1549,8 @@ struct Engine {
     }
     // the work fn queues, captured into a CUDA graph the first time and replayed after (one launch for all of it)
     bool use_graphs = true;
-    std::vector<cudaGraphExec_t> g_pre, g_post;
+    std::vector<cudaGraphExec_t> g_pre, g_post;   // [T][layer], T up to GRAPH_T
+    static constexpr int GRAPH_T = 4;
     template <class F> void replay(cudaGraphExec_t& ge, F&& fn) {
         if (!ge) {
             cudaGraph_t gr = nullptr;
@@ -1467,7 +1567,7 @@ struct Engine {
     // another (the recurrent state and the caches in order), the experts shared among them (moe_batch).  The logits of
     // the last token in h_logits when want_logits.  Token at a time and in batches give the same answer: every token's
     // operations are the same, in the same order
-    void step_batch(const int* toks, int T, int p, bool want_logits) {
+    void step_batch(const int* toks, int T, int p, bool want_logits, bool all_logits = false) {
         if (T < 1 || T > TMAX) die("a batch of " + std::to_string(T) + " tokens");
         if (p + T > max_ctx) die("past --max-context");
         admit_left = admit_max * T;   // (a batch takes in as many as its tokens one by one would)
@@ -1484,18 +1584,18 @@ struct Engine {
             CK(cudaStreamSynchronize(s));   // (rows is the host's)
         }
         // (a generated token: a gdp layer's fixed work, before and after its experts, replayed from CUDA graphs)
-        const bool graphs = T == 1 && use_graphs;
+        const bool graphs = T <= GRAPH_T && use_graphs;
         for (int li = 0; li < n_layer; ++li) {
             Layer& l = L[li];
             if (graphs && l.mixer == Mixer::Gdp) {
-                replay(g_pre[li], [&] {
-                    layer_front(li, 1, p);
-                    if (l.ffn == Ffn::Moe) moe_pre(li, 1);
-                    else layer_back(li, 1);
+                replay(g_pre[(size_t) T * n_layer + li], [&] {
+                    layer_front(li, T, p);
+                    if (l.ffn == Ffn::Moe) moe_pre(li, T);
+                    else layer_back(li, T);
                 });
                 if (l.ffn == Ffn::Moe) {
-                    moe_batch(li, 1, true, false);
-                    replay(g_post[li], [&] { moe_post(li, 1); layer_back(li, 1); });
+                    moe_batch(li, T, true, false);
+                    replay(g_post[(size_t) T * n_layer + li], [&] { moe_post(li, T); layer_back(li, T); });
                 }
                 continue;
             }
@@ -1504,12 +1604,146 @@ struct Engine {
             layer_back(li, T);
         }
         pos = p + T;
-        if (!want_logits) return;
-        k_hc_read<<<1, TB, 0, s>>>(streams_b + (size_t) (T - 1) * n_stream * E, n_stream, E, hc_head_read, out_norm, x,
-                                   eps);
-        mv(head_w, x, logits);
+        if (mtp) {
+            // (every token's output, the MTP head's input; with all_logits, the logits of each, T <= GRAPH_T)
+            for (int t = 0; t < T; ++t)
+                k_hc_read<<<1, TB, 0, s>>>(streams_b + (size_t) t * n_stream * E, n_stream, E, hc_head_read, out_norm,
+                                           hid_b + (size_t) t * E, eps);
+            if (all_logits) {
+                if (T > GRAPH_T) die("all_logits past " + std::to_string(GRAPH_T) + " tokens");
+                mvb(head_w, hid_b, logits_all, T);
+                CK(cudaMemcpyAsync(h_logits_all.data(), logits_all, (size_t) T * n_vocab * 4, cudaMemcpyDeviceToHost, s));
+                CK(cudaStreamSynchronize(s));
+                std::memcpy(h_logits.data(), h_logits_all.data() + (size_t) (T - 1) * n_vocab, (size_t) n_vocab * 4);
+                return;
+            }
+            if (!want_logits) return;
+            mv(head_w, hid_b + (size_t) (T - 1) * E, logits);
+        } else {
+            if (!want_logits) return;
+            k_hc_read<<<1, TB, 0, s>>>(streams_b + (size_t) (T - 1) * n_stream * E, n_stream, E, hc_head_read, out_norm, x,
+                                       eps);
+            mv(head_w, x, logits);
+        }
         CK(cudaMemcpyAsync(h_logits.data(), logits, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
+    }
+
+    // ---- MTP
+    int mtp_draft = 3;
+    float *hid_b = nullptr, *m_e = nullptr, *m_cat = nullptr, *m_h0 = nullptr, *m_h1 = nullptr, *m_out = nullptr,
+          *m_hin = nullptr, *logits_all = nullptr;
+    std::vector<float> h_logits_all;
+    long mtp_rounds = 0, mtp_drafted = 0, mtp_accepted = 0;
+
+    // the head for T positions q0 ..: toks[t] the token after position q0 + t, hin's row t the trunk's (or the head's
+    // own, for a guess after a guess) output at q0 + t; m_out's rows its outputs, the last one's logits in h_logits
+    void mtp_step(const int* toks, const float* hin, int T, int q0, bool want_logits) {
+        Layer& l = L[mtp_li];
+        if (T < 1) return;
+        {
+            std::vector<float> rows((size_t) T * E);
+            for (int t = 0; t < T; ++t) embed_row(toks[t], rows.data() + (size_t) t * E);
+            CK(cudaMemcpyAsync(m_e, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice, s));
+            CK(cudaStreamSynchronize(s));
+        }
+        for (int t = 0; t < T; ++t) {
+            k_rms_rows<<<1, TB, 0, s>>>(m_e + (size_t) t * E, l.enorm, m_cat + (size_t) t * 2 * E, E, eps);
+            k_rms_rows<<<1, TB, 0, s>>>(hin + (size_t) t * E, l.hnorm, m_cat + (size_t) t * 2 * E + E, E, eps);
+        }
+        mvb(l.eh_proj, m_cat, m_h0, T);
+        rms(m_h0, l.attn_norm, x_b, E, T);
+        rms(m_h0, l.pre_exp_norm, sc_b, E, T);
+        mqa_batch(l, T, q0);
+        CK(cudaMemcpyAsync(m_h1, m_h0, (size_t) T * E * 4, cudaMemcpyDeviceToDevice, s));
+        k_add<<<nblk((long) T * E), TB, 0, s>>>(m_h1, mix_b, T * E);
+        rms(m_h1, l.ffn_norm, y_b, E, T);
+        moe_batch(mtp_li, T);
+        k_add<<<nblk((long) T * E), TB, 0, s>>>(m_h1, f_b, T * E);
+        rms(m_h1, l.head_norm, m_out, E, T);
+        if (!want_logits) return;
+        mv(head_w, m_out + (size_t) (T - 1) * E, logits);
+        CK(cudaMemcpyAsync(h_logits.data(), logits, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+    }
+
+    // the head's cache lags the trunk's: rows of m_hin hold the trunk's output at pend_pos .. pend_pos + pend_n - 1,
+    // whose next tokens are pend_tok and then a token not chosen yet
+    int pend_pos = -1, pend_n = 0;
+    std::vector<int> pend_tok;
+    // after the trunk ran toks[0 .. T) at p ..: the head's cache for the pending positions and those before the last,
+    // each with the token after it; the last position's output becomes the pending row
+    void mtp_follow(const int* toks, int T, int p) {
+        if (!mtp || T < 1) return;
+        if (pend_n > 0 && pend_pos + pend_n != p) pend_n = 0, pend_tok.clear();   // (another conversation)
+        std::vector<int> tk = pend_tok;
+        if (pend_n > 0) tk.push_back(toks[0]);
+        const int q0 = pend_n > 0 ? pend_pos : p;
+        for (int t = 0; t + 1 < T; ++t) tk.push_back(toks[t + 1]);
+        if (T > 1)
+            CK(cudaMemcpyAsync(m_hin + (size_t) pend_n * E, hid_b, (size_t) (T - 1) * E * 4, cudaMemcpyDeviceToDevice, s));
+        for (int i = 0; i < (int) tk.size(); i += TMAX)
+            mtp_step(tk.data() + i, m_hin + (size_t) i * E, std::min(TMAX, (int) tk.size() - i), q0 + i, false);
+        CK(cudaMemcpyAsync(m_hin, hid_b + (size_t) (T - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, s));
+        pend_pos = p + T - 1;
+        pend_n = 1;
+        pend_tok.clear();
+    }
+
+    // one step of generation with the head, a the token the trunk's last logits chose (at position P, not run yet):
+    // the head guesses mtp_draft tokens after it, the trunk runs a and the guesses in one batch, and pick (the
+    // sampler, on a token's logits) keeps the guesses it agrees with.  Returns them and the trunk's next token, which
+    // the next step starts from; the trunk's state goes back to just after the last one kept
+    std::vector<int> mtp_round(int a, int P, const std::function<int(const float*)>& pick) {
+        const int D = mtp_draft;
+        std::vector<int> d(D);
+        if (pend_n == 0 || pend_pos + pend_n != P) die("the MTP head is behind the trunk");
+        {
+            std::vector<int> tk = pend_tok;
+            tk.push_back(a);
+            mtp_step(tk.data(), m_hin, pend_n, pend_pos, true);
+            d[0] = argmax_v(h_logits);
+        }
+        for (int j = 1; j < D; ++j) {
+            CK(cudaMemcpyAsync(m_hin, m_out + (size_t) (j == 1 ? pend_n - 1 : 0) * E, (size_t) E * 4,
+                               cudaMemcpyDeviceToDevice, s));
+            mtp_step(&d[j - 1], m_hin, 1, P - 1 + j, true);
+            d[j] = argmax_v(h_logits);
+        }
+        std::vector<int> vt(1, a);
+        vt.insert(vt.end(), d.begin(), d.end());
+        step_batch(vt.data(), D + 1, P, true, true);
+        std::vector<int> out;
+        int k = 0, b = -1;
+        for (; k <= D; ++k) {
+            const int t = pick(h_logits_all.data() + (size_t) k * n_vocab);
+            if (k < D && t == d[k]) { out.push_back(t); continue; }
+            b = t;
+            break;
+        }
+        out.push_back(b);
+        ++mtp_rounds;
+        mtp_drafted += D;
+        mtp_accepted += k;
+        if (k < D) mtp_rewind(k);
+        pos = P + k + 1;
+        // (the outputs at P .. P + k: pending, with the tokens after them)
+        CK(cudaMemcpyAsync(m_hin, hid_b, (size_t) (k + 1) * E * 4, cudaMemcpyDeviceToDevice, s));
+        pend_pos = P;
+        pend_n = k + 1;
+        pend_tok.assign(d.begin(), d.begin() + k);
+        return out;
+    }
+    static int argmax_v(const std::vector<float>& v) { return (int) (std::max_element(v.begin(), v.end()) - v.begin()); }
+
+    // back to the recurrence after token k of the last check (k < its length - 1)
+    void mtp_rewind(int k) {
+        for (int i = 0; i < n_layer; ++i) {
+            Layer& l = L[i];
+            if (l.mixer != Mixer::Gdp) continue;
+            CK(cudaMemcpyAsync(l.state, l.snap_state[k], (size_t) H * DK * DV * 4, cudaMemcpyDeviceToDevice, s));
+            CK(cudaMemcpyAsync(l.conv_state, l.snap_conv[k], (size_t) 3 * C * 4, cudaMemcpyDeviceToDevice, s));
+        }
     }
 
     // one token at position p: the logits in h_logits when want_logits
@@ -1520,6 +1754,7 @@ struct Engine {
         for (int i = 0; i < n; i += TMAX) {
             const int T = std::min(TMAX, n - i);
             step_batch(toks + i, T, p + i, i + T == n);
+            mtp_follow(toks + i, T, p + i);
         }
     }
 
@@ -1533,6 +1768,8 @@ struct Engine {
         }
         CK(cudaStreamSynchronize(s));
         pos = 0;
+        pend_pos = -1, pend_n = 0;
+        pend_tok.clear();
     }
 };
 
@@ -1544,6 +1781,7 @@ int main(int argc, char** argv) {
     double cache_gb = -1;
     int max_ctx = 8192;
     bool serve = false, cpu_lane = true, check_batch = false;
+    std::string mtp_file;
     std::vector<int> eos;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1561,6 +1799,7 @@ int main(int argc, char** argv) {
         else if (a == "--eos") eos = parse_ids(next());
         else if (a == "--no-cpu-lane") cpu_lane = false;
         else if (a == "--check-batch") check_batch = true;
+        else if (a == "--mtp") mtp_file = next();
         else {
             std::fprintf(stderr,
                          "nemochonk: unknown argument %s\n"
@@ -1574,6 +1813,7 @@ int main(int argc, char** argv) {
     Engine e;
     e.max_ctx = std::max(16, max_ctx);
     e.cpu_lane = cpu_lane;
+    e.mtp_path = mtp_file;
     e.load(model, cache_gb);
     if (eos.empty()) {
         if (const strata::MetaValue* v = e.g->get("tokenizer.ggml.eos_token_id")) eos.push_back((int) v->num());
@@ -1614,6 +1854,24 @@ int main(int argc, char** argv) {
         e.t_wait = e.t_lane = e.t_copy = e.t_route = 0;   // (the profile: the generated tokens only)
         e.prof_tokens = 0;
         std::vector<int> gen;
+        if (e.mtp && !keep_all && n_gen > 0) {
+            int a = argmax(e.h_logits), P = (int) toks.size();
+            gen.push_back(a);
+            while ((int) gen.size() < n_gen && !is_eos(a) && P + e.mtp_draft + 1 <= e.max_ctx) {
+                const std::vector<int> out = e.mtp_round(a, P, [&](const float* lg) {
+                    return (int) (std::max_element(lg, lg + e.n_vocab) - lg);
+                });
+                P += (int) out.size();
+                bool end = false;
+                for (int t : out) {
+                    gen.push_back(t);
+                    if (is_eos(t) || (int) gen.size() >= n_gen) { end = true; break; }
+                }
+                if (end) break;
+                a = out.back();
+            }
+            n_gen = 0;   // (done: the loop below has nothing left)
+        }
         for (int s2 = 0; s2 < n_gen; ++s2) {
             const int t = argmax(e.h_logits);
             gen.push_back(t);
@@ -1626,6 +1884,10 @@ int main(int argc, char** argv) {
                      toks.size(), t1 - t0, toks.size() / std::max(1e-9, t1 - t0), gen.size(),
                      gen.size() / std::max(1e-9, t2 - t1));
         e.report();
+        if (e.mtp)
+            std::fprintf(stderr, "nemochonk: MTP %ld steps, %ld of %ld guesses kept (%.1f%%), %.2f tokens a step\n",
+                         e.mtp_rounds, e.mtp_accepted, e.mtp_drafted, 100.0 * e.mtp_accepted / std::max(1L, e.mtp_drafted),
+                         (double) (e.mtp_accepted + e.mtp_rounds) / std::max(1L, e.mtp_rounds));
         std::printf("generated:");
         for (int t : gen) std::printf(" %d", t);
         std::printf("\n");
@@ -1644,9 +1906,9 @@ int main(int argc, char** argv) {
     std::string mname = "NemoChonk";
     if (const strata::MetaValue* v = e.g->get("general.name")) mname = v->s;
     for (char& ch : mname) if (ch == ' ') ch = '-';
-    std::printf("INFO engine=nemochonk engine_kind=nemochonk model=%s ctx=%d experts_cached=%d cpu_lane=0 mtp=0 "
+    std::printf("INFO engine=nemochonk engine_kind=nemochonk model=%s ctx=%d experts_cached=%d cpu_lane=0 mtp=%d "
                 "lookup=0 arch=nemochonk arch_checked=1\n",
-                mname.c_str(), e.max_ctx, e.n_slots);
+                mname.c_str(), e.max_ctx, e.n_slots, e.mtp ? 1 : 0);
     std::printf("READY %d stop\n", e.max_ctx);
     std::fflush(stdout);
     std::mutex qm;
@@ -1770,6 +2032,7 @@ int main(int argc, char** argv) {
             if (stop_flag) { cancelled = true; break; }
             const int T = (int) std::min<size_t>((size_t) e.TMAX, ids.size() - p);
             e.step_batch(ids.data() + p, T, (int) p, p + T == ids.size());
+            e.mtp_follow(ids.data() + p, T, (int) p);
             ctx_ids.insert(ctx_ids.end(), ids.begin() + p, ids.begin() + p + T);
             p += T;
             const double ms = (now_s() - t0) * 1e3;
@@ -1788,14 +2051,14 @@ int main(int argc, char** argv) {
         const char* reason = "length";
         std::vector<int> recent(ids.end() - std::min<size_t>(ids.size(), (size_t) std::max(pen_n, 0)), ids.end());
         std::vector<float> lg(e.n_vocab);
-        for (; n_out < max_new; ++n_out) {
-            if (stop_flag) { reason = "cancel"; break; }
+        // the next token from a position's logits: penalties, temperature, top-k / min-p / top-p, the thinking budget
+        auto sample = [&](const float* logits_in) {
             int t;
             const bool pens = pen_n != 0 && (pen_rep != 1.0f || pen_freq != 0.0f || pen_pres != 0.0f);
             if (temp <= 0.0f && !pens) {
-                t = argmax(e.h_logits);
+                t = (int) (std::max_element(logits_in, logits_in + e.n_vocab) - logits_in);
             } else {
-                lg = e.h_logits;
+                lg.assign(logits_in, logits_in + e.n_vocab);
                 if (pens) {
                     std::unordered_map<int, int> cnt;
                     for (int r : recent) ++cnt[r];
@@ -1842,22 +2105,62 @@ int main(int argc, char** argv) {
                 if (t == (int) think_end) think_left = 0;
                 else if (--think_left == 0) force_end = true;
             }
-            std::printf("T %d\n", t);
-            std::fflush(stdout);
             if (pen_n != 0) {
                 recent.push_back(t);
                 if (pen_n > 0 && (int) recent.size() > pen_n) recent.erase(recent.begin());
             }
-            if (is_eos(t)) { reason = "stop"; ++n_out; break; }
-            if (n_out + 1 < max_new) {
-                if ((int) ctx_ids.size() >= e.max_ctx) { reason = "length"; ++n_out; break; }
-                e.step(t, (int) ctx_ids.size(), true);
-                ctx_ids.push_back(t);
+            return t;
+        };
+        auto emit = [&](int t) {
+            std::printf("T %d\n", t);
+            std::fflush(stdout);
+            ++n_out;
+        };
+        const long acc0 = e.mtp_accepted, off0 = e.mtp_drafted;
+        if (e.mtp && max_new > 0) {
+            // (with the MTP head: each step emits the guesses the sampler agrees with and one token more)
+            int a = sample(e.h_logits.data());
+            emit(a);
+            bool fed_extra = false;   // (the trunk ran tokens not emitted: the conversation can't go on from it)
+            while (true) {
+                if (is_eos(a)) { reason = "stop"; break; }
+                if (n_out >= max_new) break;
+                if (stop_flag) { reason = "cancel"; break; }
+                const int P = (int) ctx_ids.size();
+                if (P + e.mtp_draft + 1 > e.max_ctx) { reason = "length"; break; }
+                const std::vector<int> out = e.mtp_round(a, P, sample);
+                ctx_ids.push_back(a);
+                ctx_ids.insert(ctx_ids.end(), out.begin(), out.end() - 1);
+                bool end = false;
+                for (size_t i = 0; i < out.size(); ++i) {
+                    emit(out[i]);
+                    if (is_eos(out[i])) { reason = "stop"; end = true; }
+                    else if (n_out >= max_new) end = true;
+                    if (end) { fed_extra = i + 1 < out.size() - 1; break; }   // (out's last was never run)
+                }
+                if (end) {
+                    if (fed_extra) { ctx_ids.clear(); e.reset(); }
+                    break;
+                }
+                a = out.back();
+            }
+        } else {
+            for (; n_out < max_new;) {
+                if (stop_flag) { reason = "cancel"; break; }
+                const int t = sample(e.h_logits.data());
+                emit(t);
+                if (is_eos(t)) { reason = "stop"; break; }
+                if (n_out < max_new) {
+                    if ((int) ctx_ids.size() >= e.max_ctx) { reason = "length"; break; }
+                    e.step(t, (int) ctx_ids.size(), true);
+                    ctx_ids.push_back(t);
+                }
             }
         }
         const double t2 = now_s();
         e.report();
-        std::printf("DONE %d %zu %.1f %.1f %s 0 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (t2 - t1) * 1e3, reason);
+        std::printf("DONE %d %zu %.1f %.1f %s %ld %ld 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (t2 - t1) * 1e3, reason,
+                    e.mtp_accepted - acc0, e.mtp_drafted - off0);
         std::fflush(stdout);
     }
     std::fflush(stdout);
