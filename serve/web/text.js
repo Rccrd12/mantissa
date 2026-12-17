@@ -6126,11 +6126,11 @@ var isTableRow = (s) => s.startsWith("|") && s.length > 1;
 var LOOSE_CALLOUT = new RegExp(`^(?:\\*\\*)?\\[!(${CALLOUT_TYPES2.join("|")})\\](?:\\*\\*)?[ \\t]*(.*)$`, "i");
 var LOOSE_CALLOUT_END = /^\s*(?:[-*+•]\s|\d+[.)]\s|#|>|\||```|~~~)/;
 var CALLOUT = new RegExp(`^>\\s*\\[!(${CALLOUT_TYPES2.join("|")})\\][ \\t]*(.*)$`, "i");
-var RICH_MARK = new RegExp(`^(>\\s*)?(?:\\*\\*)?\\[!lumo-(${RICH_KINDS2.join("|")})\\](?:\\*\\*)?[ \\t]*(.*)$`, "i");
-var RICH_FENCE = new RegExp(`^(\`{3,})[ \\t]*lumo-(${RICH_KINDS2.join("|")})\\b[ \\t]*(.*)$`);
+var RICH_MARK = new RegExp(`^(>\\s*)?(?:\\*\\*)?\\[!(?:mantissa|lumo)-(${RICH_KINDS2.join("|")})\\](?:\\*\\*)?[ \\t]*(.*)$`, "i");
+var RICH_FENCE = new RegExp(`^(\`{3,})[ \\t]*(?:mantissa|lumo)-(${RICH_KINDS2.join("|")})\\b[ \\t]*(.*)$`);
 var FENCE_LINE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
 var closes = (open, close) => close[0] === open[0] && close.length >= open.length;
-var LOOSE_CARDS = /^[ \t]*(?:\*\*|`)?lumo-cards(?:\*\*|`)?(?:[ \t]+(.*?))?[ \t]*$/;
+var LOOSE_CARDS = /^[ \t]*(?:\*\*|`)?(?:mantissa|lumo)-cards(?:\*\*|`)?(?:[ \t]+(.*?))?[ \t]*$/;
 var LOOSE_PLOT_LINE = /^[ \t]*(formula|y|x|yrange|region)[ \t]*:/i;
 function loosePlot(lang, code) {
   if (lang !== "" && lang.toLowerCase() !== "plot") return false;
@@ -6651,7 +6651,7 @@ function render(block, pass) {
     }
     case "rich": {
       const done = block.open && !pass.streaming ? { ...block, open: false } : block;
-      return renderRich2(done, richContext(pass)) ?? render({ kind: "code", lang: `lumo-${block.type}`, code: block.body }, pass);
+      return renderRich2(done, richContext(pass)) ?? render({ kind: "code", lang: `mantissa-${block.type}`, code: block.body }, pass);
     }
     case "checklist":
       return renderChecklist2({ title: "", items: block.items }, richContext(pass));
@@ -6677,7 +6677,7 @@ function checklistOf(block, streaming) {
   return parseChecklist(block.title, block.body);
 }
 function checklistsIn(markdown, streaming = false) {
-  if (!/\[[ xX]\]|lumo-checklist/.test(markdown)) return [];
+  if (!/\[[ xX]\]|(?:mantissa|lumo)-checklist/.test(markdown)) return [];
   return parseMarkdown(markdown).map((b) => checklistOf(b, streaming)).filter((c) => c != null);
 }
 function mathBlock(tex) {

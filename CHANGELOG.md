@@ -18,7 +18,7 @@ goes with its chat.
 
 **Cards in the answers.** The chat draws Lumo's cards: checklists you tick, quizzes, bar and line charts, steps,
 side-by-side comparisons, a calculator with sliders, plots and timelines, beside the tips and warnings it already drew.
-The model learns them from the chat's own instructions and uses them unasked; a block it gets wrong stays as code.
+The model learns them from the chat's own instructions (```mantissa-quiz and the like) and uses them unasked, in the user's language; a block it gets wrong stays as code.
 
 **VRAM, RAM and SSD under the model's card.** The sidebar's card shows the memory in use under the context:
 Mantissa's VRAM with other programs' hatched, the RAM, and, only while experts are read from the SSD, how many GB of

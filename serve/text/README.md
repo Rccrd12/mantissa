@@ -10,7 +10,7 @@ with no math library. It is Lumo's (github.com/Rccrd12/Lumo, `windows/src/views`
 - `shims/` stand for the parts of Lumo's app those files import: its i18n (English only here), its Rust bridge
   (a link is a plain `<a target="_blank">`), its app state and saved chats, and `rich-index.ts`, which puts Lumo's
   cards in the page. The page keeps an answer's HTML, not its nodes, and a card lives by its listeners: so a
-  ```lumo-…` block or a task list is an empty slot in the HTML, and `hydrateCards` (md.js, after each paint) puts the
+  ```mantissa-…` block (Lumo's ```lumo-…` names read too) or a task list is an empty slot in the HTML, and `hydrateCards` (md.js, after each paint) puts the
   live card in it; `md.js` keeps a live card while its slot stays the same. A block no card reads is still its code;
   a ```diff` block is a code block, and an image line a link, so the page loads nothing by itself. A checklist's ticks
   stay while the page is open. The model learns the cards from `serve/web/cards-note.js`, in the chat's system message.

@@ -573,3 +573,10 @@ test("a code span closes on a run of its own length: a longer run inside is part
   const nodes = parseInline("`a``b` and `x *y* z`");
   assert.ok(!nodes.some((n) => n.kind === "italic" || n.kind === "em"), "the * inside code is no emphasis");
 });
+
+test("Mantissa's blocks are named mantissa-…, and Lumo's names still read", () => {
+  assert.deepEqual(parseMarkdown("```mantissa-checklist Release\n- [ ] a\n```"), [
+    { kind: "rich", type: "checklist", title: "Release", body: "- [ ] a", open: false },
+  ]);
+  assert.equal(parseMarkdown("```lumo-quiz Q\n? a\n+ b\n- c\n```")[0].type, "quiz");
+});

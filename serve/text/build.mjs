@@ -24,6 +24,12 @@ const shims = {
 
 /** [what Lumo wrote, what Mantissa's build makes of it] in views/markdown.ts. */
 const PATCHES = [
+  // The cards' blocks are Mantissa's: ```mantissa-quiz (cards-note.js teaches it); Lumo's ```lumo-quiz still reads.
+  ['[!lumo-(${RICH_KINDS', '[!(?:mantissa|lumo)-(${RICH_KINDS'],
+  [']*lumo-(${RICH_KINDS', ']*(?:mantissa|lumo)-(${RICH_KINDS'],
+  [')?lumo-cards(', ')?(?:mantissa|lumo)-cards('],
+  ['lang: `lumo-${block.type}`', 'lang: `mantissa-${block.type}`'],
+  ['|lumo-checklist/', '|(?:mantissa|lumo)-checklist/'],
   // Fenced code goes to Mantissa's own block (shims/code.ts).
   ['import { renderMath } from "./math";',
    'import { renderMath } from "./math";\nimport { alignCell, codeBlockOf, narrowTables, tableAlign } from "../../shims/code";'],

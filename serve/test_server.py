@@ -1935,11 +1935,12 @@ class WebApp(unittest.TestCase):
         page = (ROOT / "serve/web/chats.js").read_text(encoding="utf-8")
         self.assertIn("notes = `${MATH_NOTE}\\n\\n${CARDS_NOTE}`", page)
         note = (ROOT / "serve/web/cards-note.js").read_text(encoding="utf-8")
-        for fence in ("> [!TIP]", "```lumo-checklist", "```lumo-steps", "```lumo-cards", "```lumo-calc", "```lumo-plot",
-                      "```lumo-quiz", "```lumo-chart", "```lumo-timeline"):
+        for fence in ("> [!TIP]", "```mantissa-checklist", "```mantissa-steps", "```mantissa-cards", "```mantissa-calc", "```mantissa-plot",
+                      "```mantissa-quiz", "```mantissa-chart", "```mantissa-timeline"):
             self.assertIn(fence, note)
         server = (ROOT / "serve/server.py").read_text(encoding="utf-8")
-        self.assertNotIn("lumo-quiz", server)
+        self.assertNotIn("mantissa-quiz", server)
+        self.assertNotIn("lumo", note)               # (the blocks are Mantissa's; Lumo's names still read: text.js)
 
     def test_text_file_limit_follows_the_context(self):
         """#635: /health tells the chat page how big a text file the context holds (about 4 bytes a token, 512 KB to
