@@ -69,6 +69,13 @@ before: `Authorization: Bearer <key>` or `x-api-key: <key>`. With a PIN or a pas
 browsers can use the API from other devices. The key guards this PC's API too, so the browser that made it keeps it;
 another browser or app on the PC needs it as well (**Settings > Connect your tools**).
 
+## With the window closed
+
+In Mantissa for Windows, **Settings > Connect your tools > Keep running in the background** keeps the server running
+when the window closes: phones and apps go on using it, and an icon by the clock opens the window again or quits
+Mantissa. **Start with Windows** starts it hidden at sign-in; the model loads with the first request. A loaded model
+keeps its VRAM and RAM while hidden: unload it on the Models page to free them.
+
 ## Add it to the Home screen
 
 - **iPhone and iPad**: open the address in Safari, tap **Share**, then **Add to Home Screen**. It opens full screen.

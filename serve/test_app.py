@@ -154,11 +154,29 @@ class ThisPC(unittest.TestCase):
         note = json.loads((self.tmp / ".mantissa-switch.json").read_text(encoding="utf-8"))
         self.assertEqual((note["why"], note["port"]), ("setup", self.port))
 
+    def test_keep_running_in_the_background_writes_the_windows_note(self):
+        self.start(app=True)
+        code, info = self.call("/api/app")
+        self.assertEqual((code, info["background"], info["background_ok"]), (200, False, False))
+        self.assertEqual(self.call("/api/app/background", b'{"on": true}', {"Origin": "http://example.com"})[0], 403)
+        self.assertEqual(self.call("/api/app/background", b'{"on": "yes"}')[0], 400)
+        code, info = self.call("/api/app/background", b'{"on": true}')
+        self.assertEqual((code, info["background"]), (200, True))
+        note = json.loads((self.tmp / ".mantissa-app-options.json").read_text(encoding="utf-8"))
+        self.assertEqual(note, {"background": True})           # (what Mantissa.exe reads when its window closes)
+        code, info = self.call("/api/app/background", b'{"on": false}')
+        self.assertEqual((code, info["background"]), (200, False))
+        if os.name != "nt":                                    # (no Mantissa.exe: no Start with Windows)
+            self.assertIsNone(info["autostart"])
+            self.assertEqual(self.call("/api/app/autostart", b'{"on": true}')[0], 400)
+
     def test_without_the_window_nothing_to_show_and_no_setup(self):
         self.start(app=False)
         code, info = self.call("/api/app")
         self.assertEqual((code, info["window"], info["setup"]), (200, False, False))
         self.assertEqual(self.call("/api/app/setup", b"{}")[0], 409)
+        self.assertIsNone(info["background"])
+        self.assertEqual(self.call("/api/app/background", b'{"on": true}')[0], 400)
         self.assertIsNone(self.p.p.poll())
         self.assertFalse((self.tmp / ".mantissa-switch.json").exists())
 

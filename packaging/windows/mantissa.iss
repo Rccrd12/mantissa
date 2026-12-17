@@ -80,6 +80,10 @@ Name: "{userdesktop}\Mantissa"; Filename: "{app}\Mantissa.exe"; WorkingDir: "{ap
 [Run]
 Filename: "{app}\Mantissa.exe"; WorkingDir: "{app}"; Description: "Start Mantissa now (the first start sets it up and asks before downloading the model)"; Flags: postinstall nowait skipifsilent
 
+[Registry]
+; Settings > Connect your tools' Start with Windows (serve/server.py writes it): gone with Mantissa
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Mantissa"; Flags: uninsdeletevalue dontcreatekey
+
 [UninstallDelete]
 ; what Mantissa wrote beside itself: the configs, their start scripts and logs, the reports, Python's caches
 Type: files; Name: "{app}\mantissa-*.json"

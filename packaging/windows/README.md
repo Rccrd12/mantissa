@@ -37,7 +37,13 @@ web page, and a Python of its own. A PC needs only the NVIDIA driver (580 or new
   any other time (`setup.fail` leaves `{"state": "failed"}` in the note, or an exit code) puts the splash back with
   why, the end of `mantissa-output.log`, Try again and Open the log. Closing the window sends `POST /api/app/quit`
   with the secret (only from this PC; the server - or the setup - stops as on Ctrl+C) and the app ends with Mantissa;
-  while the model loads before the server listens Mantissa is ended at once (`taskkill /T`). A second start brings the window to the front (tauri-plugin-single-instance; while it
+  while the model loads before the server listens Mantissa is ended at once (`taskkill /T`). With Settings > Connect
+  your tools' Keep running in the background on (`.mantissa-app-options.json`, `{"background": true}`, written by the
+  server's `POST /api/app/background`) closing the window once the server's page shows only hides it: Mantissa keeps
+  serving phones and apps, and an icon by the clock (Tauri's `tray-icon`) opens the window again or quits Mantissa.
+  Start with Windows (`POST /api/app/autostart`) writes `"<Mantissa.exe>" --background` to HKCU's Run key (removed on
+  uninstall): the window starts hidden, with that icon. Mantissa.exe tells the server it can hide
+  (`MANTISSA_APP_BACKGROUND=1`, and where it is in `MANTISSA_APP_EXE`); an older one leaves the switch off. A second start brings the window to the front (tauri-plugin-single-instance; while it
   stops, Mantissa starts again after). Links to other sites open in the browser; the window's title is the page's;
   its place and size come back (`.mantissa-window.json`); the page's storage (its settings, the chats) is WebView2's
   in `%LOCALAPPDATA%\com.rccrd12.mantissa`, removed on uninstall. `Mantissa.exe --self-test <url>` (the workflow)

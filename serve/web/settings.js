@@ -430,6 +430,7 @@ function Connect() {
       <input id="set-key" class="input input--key" type="password" autocomplete="off" placeholder="Not needed" value=${apikey}
         onInput=${(e) => { setKey(e.target.value); store.set("apikey", e.target.value.trim()); }}
         onChange=${() => toast("success", "API key saved", "Kept in this browser only.")}/><//><//>
+    <${Background}/>
     <${Group}><div class="set-block">
       <div class="tabs" role="tablist" aria-label="Examples">${Object.entries(examples).map(([id, [label]]) => html`
         <button type="button" role="tab" aria-selected=${String(tab === id)} class="tabs__tab" onClick=${() => setTab(id)}>${label}</button>`)}</div>
@@ -437,6 +438,43 @@ function Connect() {
     </div><//>`;
 }
 
+// In the background (Mantissa for Windows' window, serve/server.py set_app_option): the window's close hides it and the
+// server keeps serving phones and apps, quit from the icon by the clock; Start with Windows starts it hidden.  Other
+// devices reach it only through Use on your phone (its switch and its protection): the address shows once that is on.
+function Background() {
+  const [a, setA] = useState(null), [busy, setBusy] = useState(false);
+  useEffect(() => { api("api/app").then(setA, () => setA(null)); if (!S.access) loadAccess(); }, []);
+  if (!a || !a.window) return null;
+  const set = async (what, on) => {
+    setBusy(true);
+    try {
+      setA(await api(`api/app/${what}`, {method: "POST", body: {on}}));
+      toast("success", what === "background" ? (on ? "Keeps running in the background" : "Stops when the window closes")
+                                             : (on ? "Starts with Windows" : "No longer starts with Windows"), "");
+    } catch (e) { toast("error", "Not changed", e.message, 6000); }
+    setBusy(false);
+  };
+  const acc = S.access, lan = acc && acc.listen.all ? acc.lan[0] : null;
+  const open = !!(acc && acc.listen.all && acc.mode === "none"), local = !acc || acc.local;
+  const toPhone = () => { S.settings = "phone"; emit(); };
+  return html`<${Group} cap="In the background"
+      note=${a.background ? "A loaded model keeps its VRAM and RAM. Unload it on the Models page to free them." : null}>
+    <${Row} icon="moon" label="Keep running in the background"
+      sub=${!a.background_ok ? "Comes with the next Mantissa update."
+        : a.background ? "Closing the window hides it. Quit from the icon by the clock."
+        : "Phones and apps keep using it after you close the window."}>
+      <${Switch} on=${!!a.background} label="Keep running in the background" disabled=${busy || !a.background_ok || !local}
+        onChange=${(on) => set("background", on)}/><//>
+    ${a.background && a.autostart != null ? html`<${Row} icon="bolt" label="Start with Windows"
+      sub="Starts hidden and loads the model when something asks.">
+      <${Switch} on=${!!a.autostart} label="Start with Windows" disabled=${busy || !local} onChange=${(on) => set("autostart", on)}/><//>` : null}
+    ${lan ? html`<div class="addr"><span>From other devices</span><code>${lan.url}v1</code>
+      <button type="button" class="icon-btn icon-btn--sm" aria-label="Copy the address for other devices" title="Copy" onClick=${() => copyText(`${lan.url}v1`)}><${Icon} name="copy" sm/></button></div>`
+      : html`<${Row} icon="wifi" label="Other devices" sub="Turn on Use on your phone to reach it from your Wi-Fi.">
+      <button type="button" class="btn btn--secondary btn--sm" onClick=${toPhone}>Use on your phone</button><//>`}
+    ${open ? html`<div class="set-block"><div class="callout callout--warn"><${Icon} name="warning" sm/>
+      <span>Anyone on your network can use Mantissa. Choose a protection in Use on your phone.</span></div></div>` : null}<//>`;
+}
 
 // ------------------------------------------------------------------ Use on your phone (serve/access.py): whether other
 // devices reach Mantissa (the server listens on every interface, or on this PC only), what they sign in with, a QR code

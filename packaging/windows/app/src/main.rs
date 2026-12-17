@@ -11,6 +11,11 @@
 //!
 //! * Closing the window stops Mantissa: the server (or the setup) is asked to stop (POST /api/app/quit, with this
 //!   start's MANTISSA_APP_TOKEN) - the request in progress answers, the engine ends - and the app ends with it.
+//!   With Settings > Connect your tools' Keep running in the background on (the server's note .mantissa-app-options.json,
+//!   {"background": true}) the window only hides once the server's page shows: Mantissa keeps serving phones and apps,
+//!   and an icon by the clock opens the window again (a click, or Open Mantissa) or stops it (Quit Mantissa).
+//! * `Mantissa.exe --background` (Start with Windows, the Run key the server writes): the window starts hidden, with
+//!   that icon.
 //! * Mantissa stops on its own with an error: the window says why, with the end of its output, Try again and the log.
 //! * 77: the setup failed and Try again was pressed on its page: it starts again.
 //! * Started again while it runs: its window comes to the front (tauri-plugin-single-instance).
@@ -51,6 +56,8 @@ const OUTPUT: &str = "mantissa-output.log"; // what Mantissa prints (no console 
 const OUTPUT_PREV: &str = "mantissa-output.prev.log";
 const SETUP_LOG: &str = "mantissa-setup.log";
 const PLACE: &str = ".mantissa-window.json"; // the window's place and size, from the last time
+const OPTIONS: &str = ".mantissa-app-options.json"; // the server's (serve/server.py, set_app_option): {"background"}
+const TRAY: &str = "mantissa";
 const UPDATE_EXIT: i64 = 75; // mantissa_app.py: the update's installer runs, Mantissa opens again after it
 const RETRY_EXIT: i64 = 77; // tools/setup_web.py: the setup failed, and Try again was pressed on its page
 const BUSY_EXIT: i64 = 78; // mantissa_app.py: another Mantissa holds this folder
@@ -70,6 +77,7 @@ struct State {
     retry: bool, // Try again on the splash, after a failure
     failure: Option<(String, String)>, // what the note said when Mantissa stopped (why, what to do)
     started: Option<Instant>,
+    setup: bool, // the page shown is the setup's (closing it never hides it: the setup stops)
 }
 
 /// The splash's lines (splash/splash.js): what happens, a detail, still (no spinner), the end of Mantissa's output and
@@ -89,6 +97,7 @@ struct App {
     start: PathBuf, // START-MANTISSA.bat (or --start's script)
     token: String,
     args: Vec<String>,
+    hidden: bool, // --background: the window starts hidden, the icon by the clock shows
     s: Mutex<State>,
 }
 
@@ -135,7 +144,7 @@ fn main() {
     let args = argv
         .iter()
         .filter(|a| {
-            let s = skip || *a == "--start" || *a == "--self-test";
+            let s = skip || *a == "--start" || *a == "--self-test" || *a == "--background";
             skip = *a == "--start" || *a == "--self-test";
             !s && plain_arg(a)
         })
@@ -143,7 +152,8 @@ fn main() {
         .collect();
     let _ = T0.set(Instant::now());
     let _ = std::fs::remove_file(root.join("mantissa-app.log"));
-    let _ = APP.set(Arc::new(App { root, start, token: token(), args, s: Mutex::new(State::default()) }));
+    let hidden = self_test.is_none() && argv.iter().any(|a| a == "--background");
+    let _ = APP.set(Arc::new(App { root, start, token: token(), args, hidden, s: Mutex::new(State::default()) }));
     log(&format!("Mantissa.exe {}: starts {}", env!("CARGO_PKG_VERSION"), app().start.display()));
     sys::app_id();
 
@@ -249,13 +259,25 @@ fn window(h: &AppHandle, test: bool) -> tauri::Result<WebviewWindow> {
     if !test {
         place(&w);
     }
-    let _ = w.show();
-    let _ = w.set_focus();
+    if !test && app().hidden {
+        log("started in the background (--background): the window stays hidden");
+        tray(h);
+    } else {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
     w.on_window_event({
         let w = w.clone();
+        let h = h.clone();
         move |e| {
             if let WindowEvent::CloseRequested { api, .. } = e {
-                if APP.get().map(|a| a.s.lock().unwrap().process != 0).unwrap_or(false) {
+                if keeps_running() {
+                    api.prevent_close();
+                    keep_place(&w);
+                    let _ = w.hide();
+                    tray(&h);
+                    log("the window closed: Mantissa keeps running in the background");
+                } else if APP.get().map(|a| a.s.lock().unwrap().process != 0).unwrap_or(false) {
                     api.prevent_close();
                     keep_place(&w);
                     let _ = w.hide();
@@ -267,6 +289,70 @@ fn window(h: &AppHandle, test: bool) -> tauri::Result<WebviewWindow> {
         }
     });
     Ok(w)
+}
+
+/// The window's close hides it instead (Keep running in the background): the server's page shows, nothing stops.
+fn keeps_running() -> bool {
+    let Some(a) = APP.get() else { return false };
+    {
+        let s = a.s.lock().unwrap();
+        if s.process == 0 || s.quitting || s.page.is_none() || s.setup {
+            return false;
+        }
+    }
+    std::fs::read_to_string(a.root.join(OPTIONS))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("background").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// The icon by the clock while Mantissa runs in the background (made once, kept until the app ends): a click opens
+/// the window, its menu opens it or quits Mantissa.
+fn tray(h: &AppHandle) {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    if h.tray_by_id(TRAY).is_some() {
+        return;
+    }
+    let made = (|| -> tauri::Result<()> {
+        let open = MenuItem::with_id(h, "open", "Open Mantissa", true, None::<&str>)?;
+        let quit = MenuItem::with_id(h, "quit", "Quit Mantissa", true, None::<&str>)?;
+        let menu = Menu::with_items(h, &[&open, &quit])?;
+        let mut b = TrayIconBuilder::with_id(TRAY)
+            .tooltip("Mantissa is running in the background")
+            .menu(&menu)
+            .show_menu_on_left_click(false)
+            .on_menu_event(|h, e| match e.id().as_ref() {
+                "open" => front(h),
+                "quit" => quit_all(h),
+                _ => {}
+            })
+            .on_tray_icon_event(|t, e| {
+                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                    front(t.app_handle());
+                }
+            });
+        if let Some(icon) = h.default_window_icon() {
+            b = b.icon(icon.clone());
+        }
+        b.build(h)?;
+        Ok(())
+    })();
+    if let Err(e) = made {
+        log(&format!("no icon by the clock: {e}"));
+    }
+}
+
+/// Quit Mantissa (the icon's menu): Mantissa stops as when the window closes, and the app ends with it.
+fn quit_all(h: &AppHandle) {
+    log("Quit Mantissa (the icon by the clock)");
+    if app().s.lock().unwrap().process != 0 {
+        std::thread::spawn(stop);
+    } else {
+        let h = h.clone();
+        std::thread::spawn(move || end(&h));
+    }
 }
 
 fn splash(u: &Url) -> bool {
@@ -492,6 +578,10 @@ fn run_backend(h: AppHandle) {
             ("MANTISSA_APP_READY", a.root.join(READY).to_string_lossy().into_owned()),
             ("MANTISSA_APP_OUTPUT", out.to_string_lossy().into_owned()),
             ("MANTISSA_OPEN", "0".into()),
+            // (this Mantissa.exe hides in the background when asked to: the server offers it; and where it is, for
+            //  Start with Windows)
+            ("MANTISSA_APP_BACKGROUND", "1".into()),
+            ("MANTISSA_APP_EXE", std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()),
             // (an app: it opens, then the model is chosen on the Models page - mantissa_app.py says the same; a
             //  checkout's START-MANTISSA.bat runs mantissa.py without it)
             ("MANTISSA_START_UNLOADED", std::env::var("MANTISSA_START_UNLOADED").unwrap_or_else(|_| "1".into())),
@@ -696,6 +786,7 @@ fn watch(h: AppHandle) {
             setup_said = true;
             status(&h, "Setting Mantissa up…", "Checking this PC.", false);
         }
+        a.s.lock().unwrap().setup = state == "setup";
         if let Some(u) = url {
             let same = page.as_ref().map(|p| p == &u || (p.origin() == u.origin() && state != "setup")).unwrap_or(false);
             if !same {
