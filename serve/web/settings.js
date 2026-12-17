@@ -394,7 +394,9 @@ function Instructions() {
         onChange=${(v) => notes({notes_math: v})}/><//>
     <${Row} icon="chat" label="Cards" sub="Quizzes, plots, steps and the other cards in answers.">
       <${Switch} label="Cards" on=${P.notes !== false && P.notes_cards !== false} disabled=${P.notes === false}
-        onChange=${(v) => notes({notes_cards: v})}/><//><//>`;
+        onChange=${(v) => notes({notes_cards: v})}/><//>
+    <${Row} icon="folder" label="Files" sub="The model can read and change copies of your files.">
+      <${Switch} label="Files" on=${P.files !== false} onChange=${(v) => notes({files: v})}/><//><//>`;
 }
 // (the chat on screen counts them again at once: the context meter)
 function notes(patch) {

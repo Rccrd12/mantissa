@@ -22,7 +22,7 @@ goes with its chat.
 the RAM free when it starts, less 2 GB kept for Windows and the model.
 
 **Mantissa's own instructions can be turned off.** Settings › Global instructions has a switch for them, with one for
-the formulas and one for the cards.
+the formulas, one for the cards and one for the files: off, the model gets no file tools and no commands.
 
 **Cards in the answers.** The chat draws Lumo's cards: checklists you tick, quizzes, bar and line charts, steps,
 side-by-side comparisons, a calculator with sliders, plots and timelines, beside the tips and warnings it already drew.

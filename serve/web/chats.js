@@ -331,7 +331,7 @@ export function updateCtxMeter() {
     const c = S.current;
     const body = {messages: apiMessages(c, msgs, true), reasoning_effort: thinkingOf(c)};
     if (mcpOn()) body.strata_mcp = true;
-    Object.assign(body, {strata_files: true, strata_chat: c.id});   // the chat's folder of copies counts too
+    if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: c.id});   // the chat's folder of copies counts too
     const key = JSON.stringify(body);
     if (key === ctxKey && S.ctx.tokens != null) return;
     const seq = ++ctxSeq;
@@ -469,7 +469,8 @@ export async function answer(resumeJob = null) {
     if (P.max) body.max_tokens = +P.max;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
     // the chat's own folder, where the model works on copies of this PC's files (serve/workspace.py)
-    Object.assign(body, {strata_files: true, strata_chat: chat.id});
+    // (Settings > Global instructions > Files off: no file tools, no commands, no note about them)
+    if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: chat.id});
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
     body.strata_resume = true;
