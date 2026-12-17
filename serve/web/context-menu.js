@@ -1,13 +1,14 @@
 // serve/web/context-menu.js - Mantissa's own right-click menu, in place of the browser's: what it offers depends on what
 // was clicked.  A text box: Cut, Copy, Paste, Select all.  Elsewhere, from the most precise part out: the text selected
-// (Copy, Quote in the message), a link, a picture, a code block, a message (Copy, Edit, Regenerate), a chat or a folder in
-// the sidebar (the same items as its ⋯ menu), and on empty space the app's own (New chat, Search, the sidebar, Settings,
+// (Copy, Quote in the message), a link, a picture, a file the model made (Open, Show in folder), a code block, a message
+// (Copy, Edit, Regenerate), an error (Try again), a file attached, a chat or a folder in the sidebar (the same items as
+// its ⋯ menu), a model's row (its own ⋯ menu), and on empty space the app's own (New chat, Search, the sidebar, Settings,
 // Reload).  Shift + right click still opens the browser's menu (Inspect), and a touch screen keeps its own long press.
 //
 // The menu never takes the keyboard's focus: a text box keeps its caret and its selection, so Cut and Paste act where the
 // right click was.  The arrow keys and Enter move in it all the same (listened to on the window while it is open).
 import {html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
-import {MOD, isPhone} from "./lib.js";
+import {MOD, api, isPhone, remote} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
 import {chatById, deleteFolder, editMessage, focusInput, newChat, newFolder, regenerate, renameFolder, toggleFolder,
         updateCtxMeter} from "./chats.js";
@@ -67,6 +68,16 @@ function sectionsFor(t, x, y) {
   if (a && !/^(#|javascript:)/i.test(a.getAttribute("href") || "")) out.push(linkItems(a));
   const img = t.closest("img");
   if (img && img.src && t.closest(".prose, .you__files, .preview")) out.push(imageItems(img));
+  const made = t.closest('[data-a="made-open"][data-made]');
+  if (made) out.push(madeItems(made));
+  const more = t.closest('[data-a="made-more"]');
+  if (more) out.push(group(item("folder", more.getAttribute("aria-expanded") === "true" ? "Show fewer files" : "Show every file", () => more.click())));
+  const copyBox = t.closest(".copy[data-copy]");
+  if (copyBox) out.push(copyBoxItems(copyBox));
+  const err = t.closest(".msg-error");
+  if (err) out.push(errorItems(err));
+  const card = t.closest(".file-card");
+  if (card) out.push(attachmentItems(card));
   const code = t.closest(".code");
   if (code && code.querySelector("pre")) out.push(codeItems(code));
   const answer = t.closest(".answer[data-id]"), you = t.closest(".you[data-id]");
@@ -81,6 +92,25 @@ function sectionsFor(t, x, y) {
   if (t.closest('.dialog, .dialog-scrim, [role="dialog"]:not(.side)')) return [];
   if (t.closest(".side")) return [sidebarItems()];
   return [appItems(), group(reloadItem())];
+}
+
+// a model's row on the Models page: its own ⋯ menu (Engine settings, Details, Storage, Delete) opens at its button
+function modelRowMenu(t) {
+  if (S.view !== "models") return null;
+  for (let el = t, k = 0; el && el !== document.body && k < 6; el = el.parentElement, k++) {
+    if (el.closest('button, a, input, [role="menu"]')) continue;
+    const b = el.querySelectorAll(".mdl-more");
+    if (b.length === 1) return b[0];
+    if (b.length > 1) return null;
+  }
+  return null;
+}
+
+// the chat an answer belongs to (the open one first: an incognito chat is in no list)
+function chatOfAnswer(el) {
+  const a = el.closest(".answer[data-id]");
+  if (!a) return null;
+  return [S.current, ...S.chats].find((c) => c && c.messages.some((m) => String(m.id) === a.dataset.id)) || null;
 }
 
 // an item: closes the menu first, then runs (a dialog it opens then gets the keyboard)
@@ -158,6 +188,40 @@ function imageItems(img) {
   );
 }
 
+// a file the model made in the chat's folder (its card under the answer): the card's own click opens it
+function madeItems(card) {
+  const name = card.dataset.made, chat = chatOfAnswer(card);
+  const reveal = async () => {
+    try { await api("api/files/reveal", {method: "POST", body: {chat: chat.id, path: name}}); }
+    catch (e) { toast("error", "Can't open the folder", e.message); }
+  };
+  return group(
+    item("eye", "Open the file", () => card.click()),
+    !remote && chat && item("folder", "Show in folder", reveal),
+    item("copy", "Copy the name", () => copyText(name)),
+  );
+}
+// a copy the model changed: its differences, and writing it over the original (its own buttons)
+function copyBoxItems(box) {
+  const diff = box.querySelector('[data-a="copy-diff"]'), put = box.querySelector('[data-a="copy-put"]');
+  return group(
+    diff && item("eye", diff.textContent.trim() || "Show changes", () => diff.click()),
+    put && !put.disabled && item("swap", "Write it over the original", () => put.click()),
+  );
+}
+function errorItems(box) {
+  const retry = box.querySelector('[data-a="retry"]'), copy = box.querySelector('[data-a="copy-error"]');
+  return group(
+    retry && item("refresh", "Try again", () => retry.click()),
+    copy && item("copy", "Copy error", () => copy.click()),
+  );
+}
+// a file attached to the message box, before it is sent
+function attachmentItems(card) {
+  const x = card.querySelector(".file-card__x");
+  return group(x && item("trash", "Remove", () => x.click(), {danger: true}));
+}
+
 // a code block: its own buttons do the work (the same feedback: Copied, the Download toast, the preview)
 function codeItems(block) {
   const btn = (sel) => block.querySelector(sel);
@@ -222,6 +286,8 @@ function onContextMenu(e) {
   if (t.closest(".ctx-menu")) { e.preventDefault(); return; }
   if (t.closest("iframe, video")) return;                       // (a preview, a video: their own)
   e.preventDefault();
+  const rowMenu = modelRowMenu(t);
+  if (rowMenu) { showMenu(null); rowMenu.click(); return; }
   const sections = sectionsFor(t, e.clientX, e.clientY).filter(Boolean);
   addIcons();
   showMenu(sections.length ? {x: e.clientX, y: e.clientY, sections, key: Date.now()} : null);

@@ -29,8 +29,8 @@ the context and the VRAM free, and what to lower. The failure in the logs came f
 
 **A right-click menu of Mantissa's own.** In place of the browser's, it offers what fits where you click: Cut, Copy,
 Paste and Select all in a text box; Copy and Quote in the message on selected text; Open and Copy on a link; Copy and
-Save on a picture; Copy, Download, Wrap long lines and Preview on a code block; Copy, Edit and Regenerate on a message;
-a chat's or a folder's own items in the sidebar; New chat, Search chats, the sidebar, Settings and Reload elsewhere.
+Save on a picture; Open the file and Show in folder on a file the model made; Copy, Download, Wrap long lines and Preview on
+a code block; Copy, Edit and Regenerate on a message; Try again on an error; a chat's, a folder's or a model's own items; New chat, Search chats, the sidebar, Settings and Reload elsewhere.
 Shift + right click still opens the browser's menu.
 
 ## 2.0.4 (2026-12-16)
