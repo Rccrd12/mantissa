@@ -927,7 +927,7 @@ struct Engine {
         h_router.resize(n_expert);
         // a batch's (step_batch)
         TMAX = 256;   // (a prompt in batches of 256: the experts grouped, see moe_grouped)
-        if (const char* v = std::getenv("NEMO_BATCH")) TMAX = std::max(1, std::min(1024, std::atoi(v)));
+        if (const char* v = std::getenv("NEMO_BATCH")) TMAX = std::max(1, std::min(4096, std::atoi(v)));
         streams_b = dalloc((size_t) TMAX * n_stream * E);
         sc_b = dalloc((size_t) TMAX * E); y_b = dalloc((size_t) TMAX * E); f_b = dalloc((size_t) TMAX * E);
         lat_b = dalloc((size_t) TMAX * std::max(latent, 1)); acc_b = dalloc((size_t) TMAX * std::max(latent, 1));
