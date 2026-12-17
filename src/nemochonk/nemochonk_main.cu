@@ -1200,7 +1200,7 @@ struct Engine {
         for (int t = 0; t < T; ++t)
             if (used[t]) g4cpu::quantize(h_lat_b + (size_t) t * latent, latent, q_lat_b[t]);
         phase(0);
-        const int upc = 128, upn = (F + upc - 1) / upc;
+        const int upc = lane_up_chunk, upn = (F + upc - 1) / upc;
         pool->run(ne * upn, [&](int it) {
             const int m = it / upn, r0 = (it % upn) * upc, r1 = std::min(F, r0 + upc);
             const uint8_t* w = l.host_up + (size_t) cpu[m].first * l.up_bytes;
@@ -1217,7 +1217,7 @@ struct Engine {
             g4cpu::quantize(h, F, q_hid[k]);
         });
         phase(2);
-        const int dnc = 32, dnn = (latent + dnc - 1) / dnc;
+        const int dnc = lane_dn_chunk, dnn = (latent + dnc - 1) / dnc;
         pool->run(ne * dnn, [&](int it) {
             const int m = it / dnn, r0 = (it % dnn) * dnc, r1 = std::min(latent, r0 + dnc);
             const uint8_t* w = l.host_dn + (size_t) cpu[m].first * l.dn_bytes;
@@ -1282,6 +1282,12 @@ struct Engine {
                          strata::ggml_type_name(l.dn_type), tu / ne * 1e3, td / ne * 1e3,
                          (double) ne * (l.up_bytes + l.dn_bytes) / (tu + td) / 1e9, pool->size(), tp / ne * 1e3);
         }
+    }
+    // the rows a lane task takes: an up's (of F) and a down's (of the latent); NEMO_UP_CHUNK / NEMO_DN_CHUNK
+    int lane_up_chunk = env_int("NEMO_UP_CHUNK", 128, 16, 1 << 16), lane_dn_chunk = env_int("NEMO_DN_CHUNK", 32, 8, 1 << 16);
+    static int env_int(const char* name, int dflt, int lo, int hi) {
+        const char* v = std::getenv(name);
+        return v == nullptr ? dflt : std::max(lo, std::min(hi, std::atoi(v)));
     }
     double lane_ph[5] = {};
     long lane_calls = 0;
