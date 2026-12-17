@@ -5722,7 +5722,7 @@ function renderPlan(tl, now, ctx) {
     const end = p.to.end;
     const state = !live ? "todo" : end <= today ? "done" : from <= today ? "cur" : "todo";
     if (state === "cur" && current < 0) current = i;
-    const short = (X(end) - X(from)) * NARROW < p.label.length * 6.5 + (state === "done" ? 32 : 18);
+    const short = (X(end) - X(from)) * NARROW < Math.min(p.label.length * 6.5 + (state === "done" ? 32 : 18), 44);
     const beside = short ? X(end) > 0.6 ? " out left" : " out" : "";
     const bar = h(
       "div",

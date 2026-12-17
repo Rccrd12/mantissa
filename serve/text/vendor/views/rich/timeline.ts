@@ -676,8 +676,8 @@ function renderPlan(tl: Timeline, now: Date, ctx: RichContext): HTMLElement {
     const end = p.to!.end;
     const state = !live ? "todo" : end <= today ? "done" : from <= today ? "cur" : "todo";
     if (state === "cur" && current < 0) current = i;
-    // A bar too short for its name: the name beside it, on the side with more room.
-    const short = (X(end) - X(from)) * NARROW < p.label.length * 6.5 + (state === "done" ? 32 : 18);
+    // A bar too short for even the start of its name (an empty box): the name beside it, on the side with more room.
+    const short = (X(end) - X(from)) * NARROW < Math.min(p.label.length * 6.5 + (state === "done" ? 32 : 18), 44);
     const beside = short ? (X(end) > 0.6 ? " out left" : " out") : "";
     const bar = h(
       "div",

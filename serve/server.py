@@ -53,7 +53,7 @@ import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -62,6 +62,7 @@ from serve import gpu_map, loop_guard, model_api, model_pull, models, savings  #
 from serve import access, attach  # noqa: E402  (access: Settings > Use on your phone)
 from serve import workspace  # noqa: E402  (the web app chats' folders of copies)
 from serve import agent  # noqa: E402  (the chats' permissions, plan and guards)
+from serve import preview  # noqa: E402  (the Preview beside the chat: pages, pictures, scripts of the chat's folder)
 from serve import arch_check  # noqa: E402  (the first-load check of an architecture the MoE engine was not checked on)
 from serve import transcript as transcript_log  # noqa: E402  every answer's text, live (transcript.log)
 
@@ -2754,6 +2755,7 @@ class Service:
         self.status_lock = threading.Lock()
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.workspaces = None                           # serve/workspace.py's Workspaces: the chats' folders of copies
+        self.previews = preview.Previews()               # serve/preview.py: the Preview's keys and running scripts
         self.config_path = None                          # the run config (a context change is saved into it)
         self.savings = None                              # serve/savings.py's Ledger: what the API would have charged
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
@@ -7211,6 +7213,7 @@ def make_handler(svc: Service):
                     raise ValueError('send {"chat": ..., "path": ...}')
                 if path == "/api/files/forget":
                     svc.workspaces.forget(chat)
+                    svc.previews.forget(chat)
                     out = {"ok": True}
                 elif path == "/api/files/rewind":                # answers removed: what they changed undone
                     turns = req.get("turns")
@@ -7218,6 +7221,10 @@ def make_handler(svc: Service):
                         raise ValueError('send {"chat": ..., "turns": [the answers\' ids]}')
                     orphans = req.get("orphans") if isinstance(req.get("orphans"), list) else []
                     out = {"undone": svc.workspaces.rewind(chat, turns, orphans)}
+                elif path == "/api/files/list":                  # the Preview's list: pages, pictures, scripts
+                    out = {"files": preview.previewable(svc.workspaces.of(chat))}
+                elif path == "/api/files/run_stop":              # the Preview's Stop
+                    out = {"ok": preview.stop_script(svc.previews, chat)}
                 elif path == "/api/files/fork":                  # a fork's folder: the chat's, at the fork
                     to, keep = req.get("to"), req.get("keep")
                     if not isinstance(to, str) or not to or not isinstance(keep, dict):
@@ -7229,6 +7236,17 @@ def make_handler(svc: Service):
                     near = self.who is None or self.who.cls == "loopback"
                     if path == "/api/files/open":                # a file in the chat's folder, to see (any device)
                         self._json(200, svc.workspaces.of(chat).content(req["path"]))
+                        return
+                    if path == "/api/files/preview":             # the Preview's address for a file (any device)
+                        ws = svc.workspaces.of(chat)
+                        rel = req["path"]
+                        preview.file_for(ws, rel)
+                        key = svc.previews.key_for(chat, req.get("web") is True)
+                        self._json(200, {"url": f"preview/{key}/" + "/".join(quote(p) for p in ws.inside(rel)[1]),
+                                         "root": f"preview/{key}/", "stamp": preview.stamp(ws, rel)})
+                        return
+                    if path == "/api/files/stamp":               # changes when the previewed files do: reload
+                        self._json(200, {"stamp": preview.stamp(svc.workspaces.of(chat), req["path"])})
                         return
                     if path == "/api/files/reveal":              # the file in File Explorer: this PC only
                         if not near:
@@ -7254,6 +7272,9 @@ def make_handler(svc: Service):
                         out = {"ok": workspace.ASKS.answer(chat, req["path"], answer)}
                     elif path == "/api/files/diff":
                         out = ws.diff(req["path"])
+                    elif path == "/api/files/run":           # the Preview's Run: the script in the sandbox (a click)
+                        out = preview.run_script(svc.previews, ws, chat, req["path"])
+                        print(f"[mantissa] a script run from the Preview: {req['path'][:120]}", flush=True)
                     else:
                         out = ws.put_back(req["path"], force=req.get("force") is True)
                         if not out.get("conflict"):
@@ -7265,6 +7286,38 @@ def make_handler(svc: Service):
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(200, out)
+
+        def _preview_get(self):
+            """A file of a chat's folder for the Preview (serve/preview.py): its random key in the address, every page
+            sandboxed by its policy, so it reaches neither Mantissa's pages nor its API."""
+            raw = self.path.split("?")[0].split("#")[0]
+            parts = raw.split("/", 3)                  # "", "preview", the key, the path in the folder
+            key, rel = parts[2], unquote(parts[3] if len(parts) > 3 else "")
+            who = svc.previews.chat_of(key)
+            try:
+                if who is None or svc.workspaces is None:
+                    raise workspace.WorkspaceError("this preview has ended: open it again from the chat")
+                chat, web = who
+                full, ctype = preview.file_for(svc.workspaces.of(chat), rel)
+                body = full.read_bytes()
+            except (workspace.WorkspaceError, OSError) as e:
+                body = str(e).encode()
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'self'")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Security-Policy", preview.csp(self.headers.get("Host", ""), key, web))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def _response_owner(self):
             if not svc.api_key:
@@ -7381,6 +7434,9 @@ def make_handler(svc: Service):
 
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
+            if path.startswith("/preview/"):          # the Preview's pages: their key is their way in, no sign-in
+                self._preview_get()
+                return
             if not self._gate(path):
                 return
             if path == "/api/login":
@@ -7641,7 +7697,8 @@ def make_handler(svc: Service):
                     self._access_post(path)
                     return
                 if path in ("/api/files/diff", "/api/files/put_back", "/api/files/forget", "/api/files/open", "/api/files/reveal", "/api/files/answer",
-                            "/api/files/launch", "/api/files/rewind", "/api/files/fork"):
+                            "/api/files/launch", "/api/files/rewind", "/api/files/fork", "/api/files/preview",
+                            "/api/files/stamp", "/api/files/list", "/api/files/run", "/api/files/run_stop"):
                     self._files_post(path)
                     return
                 if path in ("/models/load", "/models/unload"):
