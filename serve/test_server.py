@@ -1933,7 +1933,10 @@ class WebApp(unittest.TestCase):
         """The chat page draws Lumo's cards (text.js, cards.css) and tells its model how to write them, one example of
         each, in its own system message after the math note; the server adds nothing for the API's own clients."""
         page = (ROOT / "serve/web/chats.js").read_text(encoding="utf-8")
-        self.assertIn("notes = `${MATH_NOTE}\\n\\n${CARDS_NOTE}`", page)
+        self.assertIn("P.notes_math !== false ? MATH_NOTE : null, ...tools, on && P.notes_cards !== false ? CARDS_NOTE : null", page)
+        settings = (ROOT / "serve/web/settings.js").read_text(encoding="utf-8")
+        for k in ("notes", "notes_math", "notes_cards"):   # Settings › Global instructions turns them off
+            self.assertIn(f"notes({{{k}: v}})", settings)
         note = (ROOT / "serve/web/cards-note.js").read_text(encoding="utf-8")
         for fence in ("> [!TIP]", "```mantissa-checklist", "```mantissa-steps", "```mantissa-cards", "```mantissa-calc", "```mantissa-plot",
                       "```mantissa-quiz", "```mantissa-chart", "```mantissa-timeline"):
