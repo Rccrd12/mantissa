@@ -61,6 +61,7 @@ copy of the folder, as it was at the message it starts from.
 A command that ran and ended with a code other than 0, like a failing test, shows that code instead of a red Error.
 When the model reads a tool's result again before going on, the answer shows how far it has read, not only the sidebar.
 An answer with tools counts the tokens and the speed of all its rounds, not only of the last one.
+When the model thinks again after it has written, its thought shows under the text as it comes, instead of a bare Writing.
 
 **Mantissa's own instructions can be turned off.** Settings › Global instructions has a switch for them, with one for
 the formulas, one for the cards and one for the files: off, the model gets no file tools and no commands.
