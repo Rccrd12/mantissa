@@ -744,6 +744,45 @@ struct Engine {
         madvise((void*) a, n + ((uintptr_t) p - a), MADV_WILLNEED);
 #endif
     }
+    // a generated token's lane experts asked of the file in one go, by a thread of their own, as soon as the picks are
+    // known: the lane's page faults then wait on large concurrent reads instead of each starting a small one (on varied
+    // text the experts don't all fit in RAM, and the SSD read ~300 MB/s in faults).  NEMO_GEN_PREFETCH=0: off
+    bool gen_pf = true, gpf_thread = false;
+    std::mutex gpf_m;
+    std::condition_variable gpf_cv;
+    std::vector<std::pair<const void*, size_t>> gpf_q;
+    void gen_prefetch(std::vector<std::pair<const void*, size_t>>&& r) {
+        if (!gpf_thread) {
+            gpf_thread = true;
+            std::thread([this] {
+                for (;;) {
+                    std::vector<std::pair<const void*, size_t>> v;
+                    {
+                        std::unique_lock<std::mutex> lk(gpf_m);
+                        gpf_cv.wait(lk, [&] { return !gpf_q.empty(); });
+                        v.swap(gpf_q);
+                    }
+#if defined(_WIN32)
+                    struct Range { void* p; size_t n; };
+                    using Fn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, Range*, ULONG);
+                    static const Fn fn = (Fn) (void*) GetProcAddress(GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory");
+                    if (fn) {
+                        std::vector<Range> rr;
+                        for (auto& [p, n] : v) rr.push_back({(void*) p, n});
+                        fn(GetCurrentProcess(), (ULONG_PTR) rr.size(), rr.data(), 0);
+                        continue;
+                    }
+#endif
+                    for (auto& [p, n] : v) prefetch_range(p, n);
+                }
+            }).detach();
+        }
+        {
+            std::lock_guard<std::mutex> lk(gpf_m);
+            for (auto& x : r) gpf_q.push_back(x);
+        }
+        gpf_cv.notify_one();
+    }
     void prefetch_ahead(int li) {
         if (pf_ahead <= 0) return;
         if (!pf_thread) {
@@ -1196,6 +1235,7 @@ struct Engine {
         if (n_stage > 0) CK(cudaMalloc(&stage, (size_t) n_stage * slot_bytes));
         split_pct = env_int("NEMO_SPLIT", 0, 0, 100);
         multi_mv = env_on("NEMO_MULTI_MV", true);
+        gen_pf = env_on("NEMO_GEN_PREFETCH", true);
         if (split_pct > 0 && n_moe > 0) {
             int ffmax = 0;
             for (const Layer& l : L) ffmax = std::max(ffmax, l.n_ff_exp);
@@ -2064,6 +2104,14 @@ struct Engine {
             }
         }
         if (prof) t_route += now_s() - tm;
+        if (gen_pf && lane && !cpu.empty()) {
+            std::vector<std::pair<const void*, size_t>> r;
+            for (const auto& c : cpu) {
+                r.emplace_back(l.host_up + (size_t) c.first * l.up_bytes, l.up_bytes);
+                r.emplace_back(l.host_dn + (size_t) c.first * l.dn_bytes, l.dn_bytes);
+            }
+            gen_prefetch(std::move(r));
+        }
         // the experts several tokens picked: staged and run on the GPU (the most picked first)
         std::vector<std::vector<std::pair<int, float>>> gpu_staged(T);
         if (lane && n_stage > 0 && T > 1) {
