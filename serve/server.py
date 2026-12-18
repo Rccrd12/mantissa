@@ -76,6 +76,7 @@ from serve.frontend import (CALL_END, CALL_START, ChatTemplate, Event, OutputPar
                             Gemma4Rewriter)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import websearch  # noqa: E402  (the web app's web search: web_search and web_fetch, off until turned on)
+from serve import zim  # noqa: E402  (the web app's offline library: ZIM files, an extra off until files are added)
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
 from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env  # noqa: E402
@@ -4908,6 +4909,8 @@ class Service:
             if workspace.commands_on() and workspace.RUN not in own and mode != "chat":
                 tools.append(workspace.command_tool())
             messages = workspace.with_note(messages, workspace.system_note())
+        if zim_asked(req):
+            tools = (tools or []) + zim_tools(req, exclude=own | {t.get("name") for t in tools or []}) or None
         if req.get("strata_chat") and tools and agent.PLAN not in {t.get("name") for t in tools}:
             tools = tools + [agent.plan_tool()]
             if agent.MODE_NOTES.get(mode):
@@ -6111,20 +6114,47 @@ def web_tools(exclude=()) -> list[dict]:
     return [t for t in websearch.TOOLS if t["name"] not in exclude]
 
 
+def zim_asked(req: dict) -> bool:
+    """The web app's offline library (`strata_zim`: true), when it has a file Mantissa can read."""
+    return req.get("strata_zim") is True and zim.library.usable()
+
+
+def zim_tools(req: dict, exclude=()) -> list[dict]:
+    """offline_search and offline_read, only with the web search off: with it on, the library answers web_search when
+    the web can't be reached (ToolHub.call)."""
+    if not zim_asked(req) or web_asked(req):
+        return []
+    return [t for t in zim.tools() if t["name"] not in exclude]
+
+
 class ToolHub:
     """What run_with_mcp runs a call with: the MCP servers' tools (serve/mcp.py's McpHub, or None) and the web search's
     (serve/websearch.py) when the request asked for it."""
 
-    def __init__(self, mcp, web: bool, lang: str = "en"):
+    def __init__(self, mcp, web: bool, lang: str = "en", offline: bool = False, origin: str = ""):
         self.mcp, self.web, self.lang = mcp, web, lang
+        self.offline, self.origin = offline, origin     # the offline library (serve/zim.py), its links on this server
         self.settings = mcp.settings if mcp is not None else {"max_rounds": 8}
 
     def routes(self):
         return self.mcp.routes() if self.mcp is not None else {}
 
     def call(self, name, arguments, cancel=None) -> dict:
+        if self.offline and name in zim.NAMES and not self.web:
+            return zim.call(name, arguments, self.origin, cancel)
         if self.web and name in websearch.NAMES:
-            return websearch.call(name, arguments, self.lang, cancel)
+            args = arguments if isinstance(arguments, dict) else {}
+            if self.offline and name == websearch.FETCH and zim.is_link(str(args.get("url") or "")):
+                return zim.call(zim.READ, args, self.origin, cancel)          # (a link the library gave)
+            out = websearch.call(name, arguments, self.lang, cancel)
+            if self.offline and name == websearch.SEARCH and not out["ok"] and str(args.get("query") or "").strip():
+                # the web can't be reached: the offline library answers instead
+                off = zim.call(zim.SEARCH, args, self.origin, cancel)
+                if off["ok"]:
+                    why = out["text"].removeprefix("error: ").split(" Tell the user")[0]
+                    text = zim.fallback_note(why, off["text"])
+                    return {**off, "tool": name, "text": text, "chars": len(text), "ms": out["ms"] + off["ms"]}
+            return out
         if self.mcp is None:
             return {"server": None, "tool": name, "ok": False, "text": f"error: there is no tool named {name!r}",
                     "chars": 0, "truncated": False, "ms": 0}
@@ -7658,6 +7688,59 @@ def make_handler(svc: Service):
                 return
             self._json(200, out)
 
+        def _zim_post(self):
+            """Settings > Tools' offline library: install libzim ({"install": true}), add a .zim file ({"add":
+            "C:\\...\\wikipedia.zim"}) or remove one ({"remove": its id}).  Only from this PC: the path is one on it."""
+            body = self._body()
+            if not self._own_page("the offline library can be changed"):
+                return
+            if self.who.cls != "loopback":
+                self._json(403, {"error": {"type": "permission_error", "message": "add files on the PC itself"}})
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("the request body must be a JSON object")
+                if req.get("install") is True:            # libzim, downloaded on the user's click
+                    zim.install()
+                    zim.library.reopen()
+                    out = zim.library.state()
+                else:
+                    out = zim.library.add(req["add"]) if "add" in req else zim.library.remove(req.get("remove"))
+            except (TypeError, ValueError, OSError) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, out)
+
+        def _zim_page(self):
+            """GET /zim/<file>/<article>: the article from the file, in a sandbox where none of its scripts run."""
+            rest = unquote(self.path.split("?")[0][len("/zim/"):])
+            id_, _, item = rest.partition("/")
+            try:
+                status, kind, body = zim.entry_for(id_, item)
+            except Exception as e:
+                status, kind, body = 500, "text/plain", f"The file could not be read: {e}".encode()
+            self.send_response(status)
+            if status == 302:
+                self.send_header("Location", kind)
+                kind = "text/plain"
+            self.send_header("Content-Type", kind + ("; charset=utf-8" if kind.startswith("text/") and "charset" not in kind else ""))
+            self.send_header("Content-Security-Policy", zim.PAGE_CSP)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _origin(self) -> str:
+            """This server's address as the page that asked sees it (its Origin, when it is this server), for the
+            offline library's links."""
+            host = self.headers.get("Host", "")
+            origin = self.headers.get("Origin", "")
+            if origin and origin.split("://", 1)[-1] == host and re.fullmatch(r"https?://[\w.\-\[\]:]+", origin):
+                return origin
+            return f"http://{host}" if re.fullmatch(r"[\w.\-\[\]:]+", host) else ""
+
         def _response_owner(self):
             if not svc.api_key:
                 return "public"
@@ -7888,6 +7971,8 @@ def make_handler(svc: Service):
                                  "videos": isinstance(svc.vision, Vision),
                                  "version": MANTISSA_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
                                  "web_search": True,       # (the web app's web search: strata_web)
+                                 # its offline library (strata_zim): libzim installed, or Settings can install it
+                                 "zim": zim.available() or zim.installable(),
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it): the
                                  # history then reads as the model wrote it, and the next turn goes on from there
                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
@@ -7913,6 +7998,14 @@ def make_handler(svc: Service):
                 # Settings > Tools' search service: which one, and which keys are saved (never a key itself)
                 if self._authorized():
                     self._json(200, websearch.services.state())
+            elif path == "/api/zim":
+                # Settings > Tools' offline library: its files, and those found on this PC not in it yet
+                if self._authorized():
+                    self._json(200, zim.library.state())
+            elif path.startswith("/zim/"):
+                # an article of the offline library, the link its search gave (serve/zim.py)
+                if self._authorized():
+                    self._zim_page()
             elif path == "/api/access":
                 # Settings > Use on your phone: this PC, or a device signed in (or with the key) - not one let in by "none"
                 if self.who.cls != "loopback" and not self.session and not self._key_ok():
@@ -8049,6 +8142,9 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/websearch":
                     self._websearch_post()
+                    return
+                if path == "/api/zim":
+                    self._zim_post()
                     return
                 if path in ("/models/load", "/models/unload"):
                     self._llamacpp_model(path.rsplit("/", 1)[1])
@@ -8560,6 +8656,11 @@ def make_handler(svc: Service):
                 if not self._own_page("the web search can be used"):
                     return
                 extra += web_tools(exclude=own | {t["name"] for t in extra})
+            use_zim = zim_asked(req)                                             # its offline library (serve/zim.py)
+            if use_zim:
+                if not self._own_page("the offline library can be used"):
+                    return
+                extra += zim_tools(req, exclude=own | {t["name"] for t in extra})
             helper = None
             if chat and extra and agent.PLAN not in own:          # the web app's chat: the plan and the guards
                 extra = extra + [agent.plan_tool()]
@@ -8590,7 +8691,7 @@ def make_handler(svc: Service):
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
                 watch_client(self, cancel)
             hub = ToolHub(svc.mcp if req.get("strata_mcp") is True else None, use_web,
-                          websearch.lang_of(req.get("strata_web")))
+                          websearch.lang_of(req.get("strata_web")), use_zim, self._origin())
             box = workspace.ChatTools(hub, svc.workspaces if use_files else None, chat, may_copy,
                                       commands=use_files and commands, mode=mode, agent=helper,
                                       asks_tools="strata_permissions" in req,
@@ -9466,6 +9567,8 @@ def main() -> int:
     remote = access.Access(Path(a.config).resolve().with_name(access.FILE) if a.config else None)
     # Settings > Tools' search service and its key, beside them too
     websearch.services = websearch.Services(Path(a.config).resolve().with_name(websearch.SERVICE_FILE) if a.config else None)
+    # Settings > Tools' offline library (the .zim files added), beside them too
+    zim.library = zim.Library(Path(a.config).resolve().with_name(zim.FILE) if a.config else None)
     host_from = "--host" if a.host else None
     if not a.host and remote.listen() is not None:
         a.host = "0.0.0.0" if remote.listen() else "127.0.0.1"

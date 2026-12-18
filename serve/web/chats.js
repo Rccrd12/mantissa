@@ -5,7 +5,7 @@ import {CARDS_NOTE} from "./cards-note.js";
 import {TRIES, askTitle, namingExchanges} from "./chat-names.js";
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
-import {cjkCounts, mcpOn, webOn} from "./server.js";
+import {cjkCounts, mcpOn, webOn, zimOn} from "./server.js";
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -282,9 +282,16 @@ export const WEB_NOTE = "Web search: web_search searches the web and gives you t
   "guessing, and search again with other words when the first results don't answer. Base the answer on what you found " +
   "and cite the pages you used as Markdown links. If the user shows a link or a web address and the answer depends on " +
   "it, open it with web_fetch before concluding.";
+// With the offline library on and the web search off, how to use it (serve/zim.py NOTE has the same words); with the web
+// search on, the library answers web_search when the web can't be reached, and says so itself
+export const ZIM_NOTE = "Offline library: offline_search searches the ZIM files on the user's computer, such as an " +
+  "offline Wikipedia, and gives you the best passages of the best articles with their links; offline_read reads an " +
+  "article. Search whenever the answer depends on specific facts, instead of guessing, and search again with other " +
+  "words when the first results don't answer. Base the answer on what you found and cite the articles you used as " +
+  "Markdown links named as the results name their source, such as [Wikipedia (ZIM)](link).";
 export function systemText(chat) {
   const own = (chat.system || "").trim();
-  const notes = builtInNotes(webOn() ? [WEB_NOTE] : []).join("\n\n");
+  const notes = builtInNotes(webOn() ? [WEB_NOTE] : zimOn() ? [ZIM_NOTE] : []).join("\n\n");
   return [own, notes].filter(Boolean).join("\n\n");
 }
 // what asks the server for the web search: the page's language, which the pages are asked in
@@ -584,6 +591,7 @@ export function updateCtxMeter() {
     if (mcpOn()) body.strata_mcp = true;
     if (webOn()) body.strata_web = webField();
     if (P.files !== false) Object.assign(body, {strata_files: true, strata_chat: c.id});   // the chat's folder of copies counts too
+    if (zimOn()) body.strata_zim = true;
     body.strata_permissions = modeOf(c);
     const key = JSON.stringify(body);
     if (key === ctxKey && S.ctx.tokens != null) return;
@@ -751,7 +759,8 @@ export async function answer(resumeJob = null) {
     if (P.max) body.max_tokens = +P.max;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
     if (webOn()) body.strata_web = webField();     // and search the web (serve/websearch.py)
-    if (body.strata_mcp || body.strata_web) S.busy.mail = body.strata_mail = mailKey();   // (messages at the next step)
+    if (zimOn()) body.strata_zim = true;           // and the offline library (serve/zim.py)
+    if (body.strata_mcp || body.strata_web || body.strata_zim) S.busy.mail = body.strata_mail = mailKey();   // (messages at the next step)
     // the chat's own folder, where the model works on copies of this PC's files (serve/workspace.py)
     // (Settings > Global instructions > Files off: no file tools, no commands, no note about them)
     // (strata_turn: what this answer changes there is undone if it's written again)

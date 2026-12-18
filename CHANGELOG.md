@@ -94,6 +94,17 @@ web-search.json beside the run config (owner-only on Linux); GET /api/websearch 
 or plain-text answer as it is (a forecast's numbers in one call), says when a page builds its text with JavaScript so the
 model moves to another source, and cuts a long answer at 15,000 characters saying how much is left out.
 
+**An offline library: ZIM files, an extra.** Settings › Tools › Offline library takes .zim files already on the PC
+(Kiwix's Wikipedia, Stack Overflow, documentation...), by their path or from those found in Downloads, Documents and
+Kiwix's folder; they are read where they are through python-libzim (its full-text index, or the titles'), nothing
+extracted or copied (serve/zim.py, the list in zim.json beside the run config). With the web search off the model gets
+`offline_search` and `offline_read`: the best articles' passages, ranked as the web's pages, each named by its source,
+"Wikipedia (ZIM)", with a link to the article on Mantissa's own page (`/zim/...`, shown with none of its scripts). With
+the web search on, the library answers `web_search` when the web can't be reached, and the model is told so. A switch
+in the + menu turns it off. Files are added only from the PC itself. libzim is GPL-3.0, so Mantissa's builds don't
+carry it: the Offline library's Install downloads it from PyPI on the user's click (pip in a setup's .venv; on Windows
+the pinned wheel, its SHA-256 checked, into python/Lib/site-packages).
+
 **Messages typed while an answer runs go at its next step.** Enter (or Send) puts the message over the box,
 "At the next step": after the tool round that is running, the model reads it with the last result (`POST
 /v1/strata/mail`, the request's `strata_mail`), and the chat shows it there, the answer going on under it. When no step

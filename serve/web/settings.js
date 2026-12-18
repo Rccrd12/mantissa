@@ -13,9 +13,9 @@ import {MOD, api, ctxfmt, decimalText, fmt, gb, here, isPhone, modelName, remote
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, PRESET_NAMES, S, confirmDialog, copyText, emit, presetOf, presetPatch,
         resetPrefs, savePrefs, setTheme, themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
-import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch,
+import {confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadAccess, loadCtxInfo, loadMcp, loadPortInfo, loadShared, loadWebSearch, loadZim,
         reloadWhenBack, speculationText,
-        budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared, webOn} from "./server.js";
+        budgetError, loadThinkBudget, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared, webOn, zimOn} from "./server.js";
 import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
@@ -48,7 +48,8 @@ const FIND = {
   connect: "api openai anthropic base url address key claude code curl sdk examples",
   phone: "phone mobile iphone android tablet wifi network lan remote tailscale qr code pin password api key sign in home screen https serve " +
          "files folder copies",
-  tools: "mcp servers tools web search internet browse fetch pages search service api key tavily brave exa",
+  tools: "mcp servers tools web search internet browse fetch pages search service api key tavily brave exa " +
+         "offline library zim kiwix wikipedia",
   savings: "usage savings prices dollars cost api start over",
   data: "data privacy clear delete chats browser",
   about: "about version updates troubleshooting report log gpu cpu ram hardware setup again check folder",
@@ -77,6 +78,7 @@ function navState(id) {
   if (id === "tools") {
     const n = (S.mcp.servers || []).length;
     if (webOn()) return "Web";
+    if (zimOn()) return "Offline";
     return P.mcp === false ? "Off" : n ? `${n} server${n === 1 ? "" : "s"}` : "";
   }
   if (id === "savings") {
@@ -426,6 +428,7 @@ function Tools() {
     <${Row} icon="globe" label="Let the model search the web" sub=${`Searches Bing and Wikipedia, and reads the pages from ${here("this machine", "your PC")}.`}>
       <${Switch} label="Let the model search the web" on=${!!P.web_search} onChange=${(v) => savePrefs({web_search: v})}/><//>
     ${P.web_search && S.websearch ? html`<${SearchService}/>` : null}<//>` : null}
+    ${S.health.zim && S.zim ? html`<${OfflineLibrary}/>` : null}
     <${Group} cap=${S.health.web_search ? "MCP" : undefined}>
     <${Row} icon="tool" label="Let the model use MCP tools" sub=${`They run on ${here("this machine", "your PC")} with your rights, when the model calls them.`}>
       <${Switch} label="Let the model use MCP tools" on=${P.mcp !== false} onChange=${(v) => savePrefs({mcp: v})}/><//><//>
@@ -561,6 +564,47 @@ function SearchService() {
         onClick=${() => post({remove: true}, () => toast("success", "Key removed"))}>Remove</button>` : null}
     </div>` : null}
   </div>`;
+}
+
+// the offline library (serve/zim.py): .zim files already on this PC, read where they are; an extra, so the switch shows
+// once a file is in it.  Files are added on the PC itself: the path is one on it
+function OfflineLibrary() {
+  const z = S.zim, [path, setPath] = useState(""), [busy, setBusy] = useState(false);
+  const files = z.files || [], found = z.found || [];
+  const post = async (body, done, failed = "Not added") => {
+    setBusy(body.install ? "install" : true);
+    try { S.zim = await api("api/zim", {method: "POST", body}); emit(); updateCtxMeter(); if (done) done(); }
+    catch (e) { toast("error", failed, e.message); }
+    setBusy(false);
+  };
+  // libzim is GPL-3.0, so Mantissa doesn't ship it: downloaded from PyPI on this click
+  if (!z.available) return html`<${Group} cap="Offline library">
+    <${Row} icon="book" label="Search ZIM files offline"
+        sub=${remote ? "Install the ZIM reader from Mantissa on your PC." : "Offline Wikipedia and other Kiwix files. Needs the ZIM reader, a 16 MB download."}>
+      ${remote ? null : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${!!busy}
+        onClick=${() => post({install: true}, () => toast("success", "ZIM reader installed"), "Not installed")}>${busy === "install" ? "Installing…" : "Install"}</button>`}<//><//>`;
+  const add = (p) => post({add: p}, () => { setPath(""); toast("success", "File added"); });
+  const name = (p) => p.split(/[\\/]/).pop();
+  return html`<${Group} cap="Offline library">
+    ${files.length ? html`<${Row} icon="book" label="Let the model search ZIM files"
+        sub=${webOn() ? "Used when the web can't be reached." : `Offline Wikipedia and other Kiwix files, read from ${here("this machine", "your PC")}.`}>
+      <${Switch} label="Let the model search ZIM files" on=${P.zim !== false} onChange=${(v) => { savePrefs({zim: v}); updateCtxMeter(); }}/><//>` : null}
+    ${files.map((f) => html`<${Row} key=${f.id} label=${f.title || name(f.path)}
+        sub=${f.error ? `Can't be read: ${f.error}.` : `${f.date ? `${f.date} · ` : ""}${fmt(f.articles)} articles · ${f.size >= 2 ** 30 ? `${gb(f.size)} GB` : `${fmt(Math.ceil(f.size / 2 ** 20))} MB`}`}>
+      ${remote ? null : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${busy}
+        onClick=${() => post({remove: f.id}, () => toast("success", "File removed"))}>Remove</button>`}<//>`)}
+    ${remote ? (files.length ? null : html`<p class="set-row__sub set-block">Add .zim files from Mantissa on your PC.</p>`) : html`
+      ${found.map((p) => html`<${Row} key=${p} label=${name(p)} sub="Found on this PC.">
+        <button type="button" class="btn btn--secondary btn--sm" disabled=${busy} onClick=${() => add(p)}>Add</button><//>`)}
+      <div class="set-block">
+        <p class="set-row__sub">${files.length ? "Add another .zim file by its path." : "Paste the path of a .zim file from Kiwix to search it offline."}</p>
+        <div class="phone-secret">
+          <input class="input" type="text" autocomplete="off" spellcheck="false" aria-label="Path of a .zim file"
+            placeholder="C:\\Users\\you\\Downloads\\wikipedia_en_all_nopic.zim" value=${path}
+            onInput=${(e) => setPath(e.target.value)} onKeyDown=${(e) => { if (e.key === "Enter" && path.trim()) add(path.trim()); }}/>
+          <button type="button" class="btn btn--primary btn--sm" disabled=${!path.trim() || busy} onClick=${() => add(path.trim())}>Add</button>
+        </div>
+      </div>`}<//>`;
 }
 
 // ------------------------------------------------------------------ Connect your tools (as in v1.1.52: both APIs' base URLs,
@@ -996,7 +1040,7 @@ export function SettingsDialog() {
   const [q, setQ] = useState("");
   const [saved, flashSaved] = useSaved();
   useEffect(() => {
-    loadShared(); loadMcp(); loadCtxInfo(); loadPortInfo(); loadThinkBudget(); loadUpdate(); loadAccess(); loadWebSearch();
+    loadShared(); loadMcp(); loadCtxInfo(); loadPortInfo(); loadThinkBudget(); loadUpdate(); loadAccess(); loadWebSearch(); loadZim();
     const ret = document.activeElement;
     // the keyboard starts on the dialog itself, not on the page picked: a ring there would only repeat its fill and
     // notch (Tab goes on to the search, then the pages)

@@ -172,6 +172,9 @@ export async function loadMcp() {
 export const mcpOn = () => P.mcp !== false && S.mcp.tools > 0;
 // the web search (Settings › Tools, off by default): a server that has it (serve/websearch.py)
 export const webOn = () => !!P.web_search && !!(S.health && S.health.web_search);
+// the offline library (Settings › Tools, an extra): on once it has a file Mantissa can read (serve/zim.py)
+export const zimReady = () => !!(S.health && S.health.zim && S.zim && S.zim.files.some((f) => !f.error));
+export const zimOn = () => P.zim !== false && zimReady();
 
 // ------------------------------------------------------------------ the context size (a reload of the model)
 export const CTX_STOPS = [4096, 8192, 16384, 32768, 49152, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 786432, 1048576];
@@ -310,6 +313,15 @@ export async function loadWebSearch() {
     const r = await fetch("api/websearch", {headers: headers()});
     S.websearch = r.ok ? await r.json() : null;
   } catch (e) { S.websearch = null; }
+  emit();
+}
+// Settings > Tools' offline library: its .zim files, and those found on this PC
+export async function loadZim() {
+  if (!(S.health && S.health.zim)) return;
+  try {
+    const r = await fetch("api/zim", {headers: headers()});
+    S.zim = r.ok ? await r.json() : null;
+  } catch (e) { S.zim = null; }
   emit();
 }
 export async function loadAccess() {
