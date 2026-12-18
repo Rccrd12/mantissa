@@ -41,6 +41,10 @@ struct Q8 {
     int n = 0;
 };
 void quantize(const float* x, int n, Q8& out);
+/// quantize() in parts, n a multiple of 256: quantize_prepare(n) sizes out once, then quantize_range(x, k0, k1) fills
+/// the 256-blocks k0 .. k1 - 1 (all of them, from any threads, give quantize()'s bits)
+void quantize_prepare(int n, Q8& out);
+void quantize_range(const float* x, int k0, int k1, Q8& out);
 /// quantize()'s 32-blocks b0 .. b1 - 1 of x into out, sized by the caller (its q, d and sum): the same bits
 void quantize_blocks(const float* x, int b0, int b1, Q8& out);
 

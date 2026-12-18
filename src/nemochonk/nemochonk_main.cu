@@ -1247,21 +1247,34 @@ struct Engine {
             if (used[t]) g4cpu::quantize(h_lat_b + (size_t) t * latent, latent, q_lat_b[t]);
         phase(0);
         const int upc = lane_up_chunk, upn = (F + upc - 1) / upc;
-        pool->run(ne * upn, [&](int it) {
-            const int m = it / upn, r0 = (it % upn) * upc, r1 = std::min(F, r0 + upc);
-            const uint8_t* w = l.host_up + (size_t) cpu[m].first * l.up_bytes;
-            for (int k = first[m]; k < first[m + 1]; ++k)
-                g4cpu::rows(l.up_type, w, up_rb, r0, r1, q_lat_b[cpu[m].second[k - first[m]].first], hid[k].data() + r0);
-        });
-        phase(1);
-        pool->run(np, [&](int k) {
-            float* h = hid[k].data();
-            for (int i = 0; i < F; ++i) {
+        // (a chunk of whole 256s: each task also squares its rows and quantizes its blocks, no phase of their own)
+        const bool fused = upc % 256 == 0 && F % 256 == 0;
+        auto relu2 = [](float* h, int n) {
+            for (int i = 0; i < n; ++i) {
+                if (!(h[i] > 0.0f)) { h[i] = 0.0f; continue; }   // (the clamp's 0 without the tanh: the same bits)
                 const float c = std::max(16.0f * std::tanh(h[i] * (1.0f / 16.0f)), 0.0f);
                 h[i] = c * c;
             }
-            g4cpu::quantize(h, F, q_hid[k]);
+        };
+        if (fused)
+            for (int k = 0; k < np; ++k) g4cpu::quantize_prepare(F, q_hid[k]);
+        pool->run(ne * upn, [&](int it) {
+            const int m = it / upn, r0 = (it % upn) * upc, r1 = std::min(F, r0 + upc);
+            const uint8_t* w = l.host_up + (size_t) cpu[m].first * l.up_bytes;
+            for (int k = first[m]; k < first[m + 1]; ++k) {
+                g4cpu::rows(l.up_type, w, up_rb, r0, r1, q_lat_b[cpu[m].second[k - first[m]].first], hid[k].data() + r0);
+                if (fused) {
+                    relu2(hid[k].data() + r0, r1 - r0);
+                    g4cpu::quantize_range(hid[k].data(), r0 / 256, r1 / 256, q_hid[k]);
+                }
+            }
         });
+        phase(1);
+        if (!fused)
+            pool->run(np, [&](int k) {
+                relu2(hid[k].data(), F);
+                g4cpu::quantize(hid[k].data(), F, q_hid[k]);
+            });
         phase(2);
         const int dnc = lane_dn_chunk, dnn = (latent + dnc - 1) / dnc;
         pool->run(ne * dnn, [&](int it) {
@@ -1330,7 +1343,7 @@ struct Engine {
         }
     }
     // the rows a lane task takes: an up's (of F) and a down's (of the latent); NEMO_UP_CHUNK / NEMO_DN_CHUNK
-    int lane_up_chunk = env_int("NEMO_UP_CHUNK", 128, 16, 1 << 16), lane_dn_chunk = env_int("NEMO_DN_CHUNK", 32, 8, 1 << 16);
+    int lane_up_chunk = env_int("NEMO_UP_CHUNK", 256, 16, 1 << 16), lane_dn_chunk = env_int("NEMO_DN_CHUNK", 64, 8, 1 << 16);
     static int env_int(const char* name, int dflt, int lo, int hi) {
         const char* v = std::getenv(name);
         return v == nullptr ? dflt : std::max(lo, std::min(hi, std::atoi(v)));

@@ -140,6 +140,50 @@ void quantize_blocks(const float* x, int b0, int b1, Q8& o) {
         o.sum[b] = s;
     }
 }
+void quantize_prepare(int n, Q8& o) {
+    const int nb = n / 32, nk = n / 256;
+    o.n = n;
+    o.q.resize((size_t) n);
+    o.d.resize(nb);
+    o.sum.resize(nb);
+    o.qsum.resize(nb);
+    o.qk.resize(nk ? (size_t) n : 0);
+    o.dk.resize(nk);
+    o.bsum.resize((size_t) nk * 8);
+#if defined(G4_HAVE_ROW4)
+    o.q8k.resize((size_t) nk * row4::kQ8K);
+#endif
+}
+void quantize_range(const float* x, int k0, int k1, Q8& o) {
+    o.x = x;
+    quantize_blocks(x, k0 * 8, k1 * 8, o);
+    for (int b = k0; b < k1; ++b) {
+        const float* v = x + b * 256;
+        float amax = 0.0f;
+        for (int i = 0; i < 256; ++i) amax = std::max(amax, std::fabs(v[i]));
+        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        for (int j = 0; j < 8; ++j) {
+            int sj = 0;
+            for (int i = 0; i < 32; ++i) {
+                const int q = (int) std::lrintf(v[j * 32 + i] * id);
+                o.qk[(size_t) b * 256 + j * 32 + i] = (int8_t) q;
+                sj += q;
+            }
+            o.bsum[(size_t) b * 8 + j] = sj;
+        }
+        o.dk[b] = d;
+#if defined(G4_HAVE_ROW4)
+        uint8_t* blk = o.q8k.data() + (size_t) b * row4::kQ8K;
+        std::memcpy(blk, &o.dk[b], 4);
+        std::memcpy(blk + 4, o.qk.data() + (size_t) b * 256, 256);
+        for (int j = 0; j < 16; ++j) {
+            int16_t s16 = 0;
+            for (int i = 0; i < 16; ++i) s16 = (int16_t) (s16 + o.qk[(size_t) b * 256 + j * 16 + i]);
+            std::memcpy(blk + 260 + 2 * j, &s16, 2);
+        }
+#endif
+    }
+}
 void quantize(const float* x, int n, Q8& o) {
     const int nb = n / 32;
     o.n = n;
