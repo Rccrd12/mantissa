@@ -9,8 +9,22 @@ repository's git history and on Project Maya's releases page.
 
 ## 2.1.0 (2026-12-18)
 
-**Mantissa opens on the chat.** With the model not loaded yet it opened on the Models page; the first message loads
-the model, as Load does.
+**Mantissa opens on the chat.** With the model not loaded yet, or after a model switch, it opened on the Models page
+or wherever the window was last; the first message loads the model, as Load does.
+
+**Mistral 5 Nano, a first version.** Its own engine, `mantissa-nemochonk`, answers right but not fast yet, and is not
+in the Windows setup; its config and numbers are in [mistral-5-nano.md](docs/models/mistral-5-nano.md).
+
+**Coding agents on Mantissa: Claude Code, OpenCode, Codex CLI and Qwen Code tried, and a page for each.** All four ran
+whole agent turns against the server, two tool calls at once included, and `serve/test_harnesses.py` replays their
+requests on every push. What they showed: a tool parameter that takes a string or null (Pydantic's optional field, as
+MCP servers write it) got `"42"` or `"true"` decoded into a number or a boolean, which the agent's schema check refused;
+now it stays text, as do `["string", "null"]` and enums of strings, while Python's `True` and single-quoted objects are
+read where the schema asks for them. A prompt over the context on `/v1/messages` is refused in Anthropic's shape and
+words ("prompt is too long: N tokens > M maximum"), which Claude Code answers by compacting the conversation;
+`/v1/messages/count_tokens` counts with the model's tokenizer (Claude Code's `/context`); and `parallel_tool_calls:
+false` on Chat Completions, or Anthropic's `disable_parallel_tool_use`, ends the answer at the first call, as on
+Responses. [HARNESSES.md](docs/HARNESSES.md).
 
 **A scanned PDF attaches before the model has loaded.** With a model that reads images but was not loaded yet, its pages
 were refused as if the model read none; they now attach as pictures, as they do once it has loaded.
@@ -364,17 +378,6 @@ read alone on an A100: 22.6 us instead of 37.3 at one token a window, 38.1 inste
 24 GB card (UD-IQ4_XS, the same client): 129 tok/s on mixed prompts instead of 111 and 193 on code instead of 163,
 with Drafting on; 97 instead of 88 without a drafter. `MANTISSA_HC_DOWN_QS=0 MANTISSA_HC_UP_PF=0
 MANTISSA_HC_NORM_REG=0`: the kernels of before. [SETTINGS.md](docs/SETTINGS.md).
-
-**Coding agents on Mantissa: Claude Code, OpenCode, Codex CLI and Qwen Code tried, and a page for each.** All four ran
-whole agent turns against the server, two tool calls at once included, and `serve/test_harnesses.py` replays their
-requests on every push. What they showed: a tool parameter that takes a string or null (Pydantic's optional field, as
-MCP servers write it) got `"42"` or `"true"` decoded into a number or a boolean, which the agent's schema check refused;
-now it stays text, as do `["string", "null"]` and enums of strings, while Python's `True` and single-quoted objects are
-read where the schema asks for them. A prompt over the context on `/v1/messages` is refused in Anthropic's shape and
-words ("prompt is too long: N tokens > M maximum"), which Claude Code answers by compacting the conversation;
-`/v1/messages/count_tokens` counts with the model's tokenizer (Claude Code's `/context`); and `parallel_tool_calls:
-false` on Chat Completions, or Anthropic's `disable_parallel_tool_use`, ends the answer at the first call, as on
-Responses. [HARNESSES.md](docs/HARNESSES.md).
 
 ## 2.0.1 (2026-12-10)
 
