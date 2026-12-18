@@ -2,6 +2,7 @@
 // streamed (and taken back up from the server after a reload or a dropped connection), stopping, editing, regenerating,
 // attachments, the context meter and the Markdown export.
 import {CARDS_NOTE} from "./cards-note.js";
+import {TRIES, askTitle, namingExchanges} from "./chat-names.js";
 import {OLD_PREFIXES, SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
 import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, promptDialog, toast} from "./state.js";
 import {cjkCounts, mcpOn} from "./server.js";
@@ -180,6 +181,7 @@ export async function renameChat(c) {
   const v = await promptDialog({title: "Rename this chat", label: "Name", value: chatTitle(c), okLabel: "Rename"});
   if (v == null || !v.trim()) return;
   c.title = v.trim().slice(0, 80);
+  c.named = "user";                               // (the model no longer names it)
   persist(c);
   emit();
 }
@@ -683,6 +685,30 @@ export async function answer(resumeJob = null) {
   // (after the page has drawn the answer's bar - copy, regenerate, its numbers - so the chat follows it down to them)
   if (chat === S.current) { requestAnimationFrame(() => scrollDown()); updateCtxMeter(); }
   resumePending();                                 // the open chat's answer cut off by a reload, now that none runs
+  if (!m.error && !m.stopped && !keep) nameByModel(chat);
+}
+
+// ------------------------------------------------------------------ the chat's name
+// Once its first answer is in, the model names the chat in a few words (serve/web/chat-names.js; Settings > Global
+// instructions > Chat names, on by default): unless it has a name already, from the model or from the user, or is incognito.
+const naming = new Set(), namingTries = new Map();
+function nameByModel(c) {
+  if (P.chat_names === false || c.named || c.incognito || naming.has(c.id) || S.reload) return;
+  if (c.title && c.title !== titleOf(c.messages)) return;    // (renamed before the model named chats: the user's)
+  const tries = namingTries.get(c.id) || 0;
+  if (tries >= TRIES) return;
+  const exchanges = namingExchanges(c.messages);
+  if (!exchanges) return;
+  naming.add(c.id);
+  namingTries.set(c.id, tries + 1);
+  askTitle(S.health.model, exchanges).then((title) => {
+    // renamed by the user meanwhile, deleted, or made incognito: that stands
+    if (!title || c.named || c.incognito || !chatById(c.id)) return;
+    c.title = title;
+    c.named = "model";
+    persist(c);
+    emit();
+  }, () => { /* no name: the chat keeps the start of its first question */ }).finally(() => naming.delete(c.id));
 }
 // after a reload: an answer the page was streaming when it went away is taken back up from the server; one whose
 // connection was given up on (lost) only when the reader comes back - a reload, its chat opened, the page shown again
@@ -795,7 +821,7 @@ export async function forkChat(m) {
     for (const k of Object.keys(y)) if (k.startsWith("_") || k === "pending" || k === "job" || k === "lost") delete y[k];
     return y;
   });
-  const f = {...newChatObj(), title: `${chatTitle(c)} · fork`, messages, system: c.system, thinking: c.thinking,
+  const f = {...newChatObj(), title: `${chatTitle(c)} · fork`, named: "fork", messages, system: c.system, thinking: c.thinking,
              thinkingFor: c.thinkingFor, ...(c.folder ? {folder: c.folder} : {})};
   // its folder: the chat's files as they were after this answer
   try { await api("api/files/fork", {method: "POST", body: {chat: c.id, to: f.id, keep}}); } catch (e) { /* no folder */ }

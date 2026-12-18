@@ -809,6 +809,39 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(got["day"], ["10 December", "2 March 2025", ""])
         self.assertEqual(got["lead"], "Mantissa 2.1.0: faster.")
 
+    def test_the_model_names_a_chat_from_its_start(self):
+        got = self.node("""
+const cn = await import(web + "/chat-names.js");
+const u = (text) => ({role: "user", text}), a = (text, x = {}) => ({role: "assistant", text, ...x});
+const out = {};
+out.clean = ["Build che fallisce con link.exe", '"Carbonara per 4 persone".', "«Mail a Giulia»", "**Title:** Trip to Lisbon",
+             "Titolo: Ricette veloci", "  # Weekend plans  ", "Viaggio in Italia 🇮🇹 ❤️",
+             "<think>The user asks about pasta.</think>\\n\\nPasta for four", "Sure!\\n\\nBudget for March\\n", "", "🍝🍝",
+             "Una conversazione molto lunga su come configurare la build del motore su Windows con link.exe"].map(cn.cleanTitle);
+out.none = cn.namingExchanges([u("Scrivi uno script python per un gioco")]);
+out.one = cn.namingExchanges([u("Scrivi uno script python per un gioco"), a("Ecco lo script.")]);
+out.short = cn.namingExchanges([u("ciao"), a("Ciao! Come posso aiutarti?")]);
+out.second = cn.namingExchanges([u("ciao"), a("Ciao!"), u("idee per il compleanno di Marta"), a("Ecco alcune idee.")]);
+out.failed = cn.namingExchanges([u("Scrivi uno script python per un gioco"), a("", {error: "HTTP 500"})]);
+out.late = cn.namingExchanges([u("uno due tre"), a("1"), u("quattro"), a("2"), u("cinque"), a("3")]);
+const long = "x".repeat(5000);
+out.prompt = cn.titlePrompt([["ciao", "Ciao!"], ["idee", long], ["third", "never sent"]]);
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["clean"], ["Build che fallisce con link.exe", "Carbonara per 4 persone", "Mail a Giulia",
+                                        "Trip to Lisbon", "Ricette veloci", "Weekend plans", "Viaggio in Italia",
+                                        "Pasta for four", "Budget for March", "", "",
+                                        "Una conversazione molto lunga su come configurare la build"])
+        self.assertIsNone(got["none"])
+        self.assertEqual(got["one"], [["Scrivi uno script python per un gioco", "Ecco lo script."]])
+        self.assertIsNone(got["short"])                    # (a word or two: the name waits for the second answer)
+        self.assertEqual(len(got["second"]), 2)
+        self.assertIsNone(got["failed"])
+        self.assertIsNone(got["late"])                     # (named at its start, never later)
+        self.assertIn("<user>\nciao\n</user>", got["prompt"])
+        self.assertNotIn("never sent", got["prompt"])
+        self.assertIn("x" * 800 + "…", got["prompt"])
+        self.assertNotIn("x" * 801, got["prompt"])
+
     def test_presets_are_each_models_published_sampling(self):
         # Qwen4: its card's two sets (thinking on, off) and Exact; Inkling: its own (Unsloth's) and Exact; the built-in
         # defaults before the server names any are the model's own, not another's
