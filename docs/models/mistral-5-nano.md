@@ -1,6 +1,6 @@
 # Mistral 5 Nano on Mantissa: a first run
 
-`mantissa-nemochonk` runs Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B parameters, 7B active) from AtomicChat's GGUFs, `IQ2_S` or `MXFP4_MOE`. Text only.
+`mantissa-nemochonk` runs Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 95B parameters, 7B active) from AtomicChat's GGUFs, `IQ2_XXS`, `IQ2_S` or `MXFP4_MOE`. Text only.
 
 Back to the [README](../../README.md) · the other models: [other-models.md](other-models.md)
 
@@ -13,7 +13,7 @@ The engine follows `ref/nemochonk.py`, a reference forward pass held to llama.cp
 ## Run it
 
 1. Build `mantissa-nemochonk` as in [CONTRIBUTING.md](../../CONTRIBUTING.md): `cmake --build build --target mantissa-nemochonk`.
-2. Download both parts of `MXFP4_MOE` (53.4 GB) from `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`: they keep the original expert weights. Its `IQ2_S` (28.8 GB) fits in 32 GB of RAM and runs three times as fast, but answers much worse.
+2. Download `IQ2_XXS` (29 GB, AtomicChat's calibrated quant) from `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF` into `models/`; the config below runs it. Both parts of `MXFP4_MOE` (53.4 GB) keep the original expert weights but run three times slower; `IQ2_S` (28.8 GB) answers much worse.
 3. Write the tokenizer: `python tools/strata_tokenizer.py --gguf models/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf --out mistral5-nano`.
 4. Copy [mantissa-mistral5-nano.json](../mistral5-nano/mantissa-mistral5-nano.json) to Mantissa's folder, and the model appears on the Models page.
 
@@ -21,10 +21,13 @@ The engine follows `ref/nemochonk.py`, a reference forward pass held to llama.cp
 
 On an RTX 5070 Laptop, 8 GB, with 32 GB of RAM and a Core Ultra 9 285H:
 
-| GGUF | Prompt, 663 tokens | Answer |
+| GGUF | Prompt, 4K / 16K tokens | Answer, code |
 |---|---|---|
-| `IQ2_S`, 28.8 GB | 66-72 tok/s | 24-26 tok/s |
-| `MXFP4_MOE`, 53.4 GB | 10-12 tok/s | 7 tok/s, 13 after a short prompt |
+| `IQ2_XXS`, 29 GB | 270-300 / 260-309 tok/s | 17.4 tok/s |
+| `IQ2_S`, 28.8 GB | 66-72 tok/s at 663 tokens | 24-26 tok/s on a short chat |
+| `MXFP4_MOE`, 53.4 GB | 10-12 tok/s at 663 tokens | 7 tok/s, 13 after a short prompt |
+
+On the same code prompt, 300 tokens greedy, three runs each, interleaved: Mantissa 17.4 tok/s, llama.cpp 14.0 (`-ngl 99 -ot exps=CPU -t 12`). The experts don't all fit in 32 GB of RAM, so the answer's speed depends on how many Windows' file cache holds: the same build gave 9-18 tok/s from run to run, and 24-25 on a text that repeats. llama.cpp read the 4K prompt at 232 tok/s by default, 415 with `-ub 2048` and the experts of 40 layers on the CPU; at 16K, 317.
 
 `IQ2_S` fits in RAM; `MXFP4_MOE` doesn't, and the experts left out are read from the SSD. AtomicChat's `IQ2_S` loses too much: on the same 760-token text its perplexity is 17.3 in llama.cpp PR 35028 and 17.4 in Mantissa, against 3.6 and 3.5 for `MXFP4_MOE`, and in chat its thinking falls into loops. Use `MXFP4_MOE` for answers you need, and check a new quant with `llama-perplexity` before trusting it.
 
@@ -44,8 +47,12 @@ With it the answer is the same, and 72% of the guesses are kept, 3.2 tokens a st
 
 The engine reads a few environment variables, through the config's `env`:
 
-- `NEMO_CPU_THREADS`: the CPU lane's threads, the P-cores by default; 8 was best for `IQ2_S` on the laptop.
-- `NEMO_BATCH`: a prompt's batch, 256 by default.
+- `NEMO_CPU_THREADS`: the CPU lane's threads, the P-cores by default; 12 was best for `IQ2_XXS` on the laptop, 8 for `IQ2_S`.
+- `NEMO_BATCH`: a prompt's batch, 256 by default; 2048 read prompts fastest on the laptop.
+- `NEMO_CPU_PIN=1`: each lane thread tied to one core; off by default, because a thread whose core Windows gave to something else held up the whole layer.
+- `NEMO_GUESS`: the next layer's experts a generated token asks of the file cache ahead, 10 by default, 0 for none.
+- `NEMO_TIER=1`: the lane's experts in a cache of the engine's own, read straight from the SSD, instead of Windows' file cache; on the laptop it held less and was slower.
+- `NEMO_DISK_BENCH=1`: measures the SSD on the model's experts and exits.
 - `NEMO_PROFILE=1`: where a token's time goes, in the log.
 - `NEMO_MTP_DRAFT`: the guesses a step with `--mtp`, 1 to 3.
 - `NEMO_CKPT`: the checkpoints kept, 8 by default, 0 for none; `NEMO_CKPT_EVERY` the generated tokens between two, 128 by default.
