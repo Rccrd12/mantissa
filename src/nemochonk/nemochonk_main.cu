@@ -28,6 +28,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <sys/mman.h>
 #endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1052,6 +1054,49 @@ struct Engine {
             }
             std::fprintf(stderr, "nemochonk: expert arena %.2f GB, %d layers, copied in %.1f s\n", took / 1073741824.0,
                          layers, now_s() - t_ar);
+        }
+        // NEMO_LOCK_GB=G: up to G GB of the mapped experts locked into the working set, whole layers from the first
+        // (the working-set minimum raised to fit, then VirtualLock on the mapped view; Linux: mlock).  The pages stay the
+        // page cache's own, so nothing is held twice as with NEMO_ARENA_GB, and the lane stops faulting on them.
+        if (const char* v = std::getenv("NEMO_LOCK_GB"); v != nullptr && std::atof(v) > 0) {
+            const double t_lk = now_s();
+            const size_t budget = (size_t) (std::atof(v) * 1073741824.0);
+            size_t took = 0;
+            int layers = 0;
+            std::string why = "budget";
+#if defined(_WIN32)
+            SIZE_T mn = 0, mx = 0;
+            DWORD fl = 0;
+            if (GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mn, &mx, &fl)) {
+                const SIZE_T nmn = mn + budget + ((SIZE_T) 512 << 20);
+                if (!SetProcessWorkingSetSizeEx(GetCurrentProcess(), nmn, std::max(mx, nmn + ((SIZE_T) 512 << 20)),
+                                                QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE))
+                    why = "working-set minimum refused (" + std::to_string(GetLastError()) + ")";
+            }
+#endif
+            for (int i = 0; i < n_layer && why == "budget"; ++i) {
+                Layer& l = L[i];
+                if (l.ffn != Ffn::Moe || l.no_cache) continue;
+                const size_t nu = (size_t) n_expert * l.up_bytes, nd = (size_t) n_expert * l.dn_bytes;
+                if (took + nu + nd > budget) break;
+                bool ok = true;
+                for (const auto& [p0, n] : {std::make_pair(l.host_up, nu), std::make_pair(l.host_dn, nd)}) {
+#if defined(_WIN32)
+                    for (size_t o = 0; o < n && ok; o += (size_t) 1 << 30)
+                        if (!VirtualLock((LPVOID) (p0 + o), (SIZE_T) std::min(n - o, (size_t) 1 << 30))) {
+                            ok = false;
+                            why = "VirtualLock refused (" + std::to_string(GetLastError()) + ")";
+                        }
+#else
+                    if (mlock(p0, n) != 0) { ok = false; why = "mlock refused"; }
+#endif
+                }
+                if (!ok) break;
+                took += nu + nd;
+                ++layers;
+            }
+            std::fprintf(stderr, "nemochonk: experts locked in RAM %.2f GB, %d layers, in %.1f s (stopped: %s)\n",
+                         took / 1073741824.0, layers, now_s() - t_lk, why.c_str());
         }
         bool types_ok = true;
         for (const Layer& l : L)
