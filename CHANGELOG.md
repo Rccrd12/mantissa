@@ -87,6 +87,12 @@ drifts or an expert cache that has just learned the prompt favours neither side.
 the context and the VRAM free, and what to lower. The failure in the logs came from 2.0.2 reloading an 8 GB card at a
 1M-token context with every KV cell in VRAM; since 2.0.3 that context streams its KV from RAM and starts.
 
+**A new chat no longer reads its system prompt again.** The start every new chat shares, its system prompt with the
+tools and the thinking level, is read once and kept in RAM by the Qwen engine, and every new chat goes on from it,
+whatever conversation ran in between. The app's own start is also read while the model loads, so the first chat finds
+it ready. Another system prompt, other tools or another thinking level is another start, kept beside it (four at most,
+1 GB of RAM: `--keep-prefix-gb`, `MANTISSA_KEEP_PREFIX_GB`).
+
 ## 2.0.4 (2026-12-16)
 
 **Qwen4 K-quant models: Q6_K experts computed several tokens at once on AVX-2 CPUs.** The multi-token AVX-2 CPU expert path now handles `Q6_K` rows (used in `UD-Q4_K_XL` and other K-quant mixes) alongside the other i-quant and K-quant formats, reading each expert weight once per verify window instead of once per token.

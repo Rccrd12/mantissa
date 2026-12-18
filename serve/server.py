@@ -896,6 +896,9 @@ ENGINE_STALL_S = _stall_seconds()
 # Service.warm_up: the short answer an engine gives once it has loaded, before the first request (as --bench's own
 # warm-up), long enough for the decode windows of every size the drafter asks for to come up
 WARM_UP_QUESTION = "Say hello in five languages."
+# StrataEngine.note_start: the starts of new chats (system prompt and tools) the server knows, for keep=K - the engine
+# keeps four in RAM; as many here, so a start that comes back after a third is still asked for
+KEEP_STARTS = 4
 WARM_UP_TOKENS = 48
 # A request whose OWN lines stop (T / PP / DONE / ERR for its rid) is not slow, it is lost: the engine is working on
 # other requests, so the engine-wide stall check above never fires, and this one waited for a line that no longer came
@@ -1511,6 +1514,25 @@ class StrataEngine:
         n = logprobs_asked(sampling)
         return f" logprobs={n}" if n is not None else ""
 
+    def note_start(self, start: list[int]) -> None:
+        """A start new chats share (Service.chat_start: the system prompt with the tools, as ids): the prompts that
+        open with it ask the engine to keep it (keep_key).  The latest few, the most recent first."""
+        starts = [s for s in getattr(self, "_starts", None) or [] if s != start]
+        self._starts = [list(start)] + starts[:KEEP_STARTS - 1]
+
+    def keep_key(self, ids) -> str:
+        """`keep=K`: the prompt's first K tokens are a start new chats share (note_start), which the engine keeps in
+        RAM once read and puts back for every later prompt that opens with it (--keep-prefix-gb).  "" for an engine
+        that does not keep them (INFO keep_prefix=1) or a prompt that opens with none."""
+        if (getattr(self, "info", None) or {}).get("keep_prefix") != 1:
+            return ""
+        best = 0
+        for s in getattr(self, "_starts", None) or []:
+            k = len(s)
+            if best < k < len(ids) - 1 and list(ids[:k]) == s:
+                best = k
+        return f" keep={best}" if best else ""
+
     @staticmethod
     def projection_key(sampling: dict) -> str:
         """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
@@ -1530,8 +1552,8 @@ class StrataEngine:
         self.progress = None
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        keys = self.sampling_keys(sampling or {}) + self.keep_key(ids)
+        head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             turn_mark("gen_start")
             with self._pipe_lock():
@@ -2731,6 +2753,7 @@ class Service:
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
+        self.start_path = None                        # the app's chats' start, for the warm-up (remember_start)
         self.fifo = FairLock()
         self.stopping = False            # the server is ending: a request still queued is refused, not started
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
@@ -2919,6 +2942,112 @@ class Service:
         prompt, plain = unmark_literals(prompt, self.literals)
         return self.tok.encode(prompt + suffix, parse_special=True, plain=plain)
 
+    def chat_start(self, messages, tools, kwargs) -> list[int]:
+        """THE START EVERY NEW CHAT SHARES, as ids: the leading system messages with the tools and the thinking level,
+        rendered up to the turn that follows them (Qwen's <|im_start|>) - a chat's first message renders it the same
+        whatever it says.  [] when the template has no such turn token or nothing comes before the first turn.
+        Remembered by what it is made of (a few), so a request renders it once."""
+        turn = self._turn_token()
+        if turn is None:
+            return []
+        lead, kwargs = self._lead(messages), {k: v for k, v in kwargs.items() if not k.startswith("_")}
+        key = json.dumps([lead, tools, kwargs], sort_keys=True, default=str)
+        memo = self.__dict__.setdefault("_start_memo", collections.OrderedDict())
+        hit = memo.get(key)
+        if hit is not None:
+            memo.move_to_end(key)
+            return hit
+        a = self._render_plain(lead + [{"role": "user", "content": "A"}], tools, kwargs)
+        b = self._render_plain(lead + [{"role": "user", "content": "B"}], tools, kwargs)
+        c = 0
+        while c < min(len(a), len(b)) and a[c] == b[c]:
+            c += 1
+        k = next((i for i in range(c - 1, 0, -1) if a[i] == turn), 0)   # the first message's turn opens at k
+        hit = a[:k]
+        memo[key] = hit
+        while len(memo) > 16:
+            memo.popitem(last=False)
+        return hit
+
+    @staticmethod
+    def _lead(messages) -> list[dict]:
+        """The leading system (and developer) messages."""
+        lead = []
+        for m in messages:
+            if not isinstance(m, dict) or m.get("role") not in ("system", "developer"):
+                break
+            lead.append(m)
+        return lead
+
+    def _turn_token(self) -> int | None:
+        """The token that opens a chat turn (<|im_start|>, the engine's --turn-token), or None."""
+        if "_turn_id" not in self.__dict__:
+            t = None
+            try:
+                if "<|im_start|>" in self.literals:
+                    ids = self.tok.encode("<|im_start|>", parse_special=True)
+                    t = ids[0] if len(ids) == 1 else None
+            except Exception:  # noqa: BLE001 - a tokenizer without it: no start is kept
+                t = None
+            self._turn_id = t
+        return self._turn_id
+
+    def _render_plain(self, messages, tools, kwargs) -> list[int]:
+        """render_ids without the prompt memo (its increments follow the requests' prompts, not these)."""
+        marked, marked_tools, changed = mark_literals(messages, tools, self.literals)
+        prompt = self.template.render(marked, tools=marked_tools, **kwargs)
+        if not changed:
+            return self.tok.encode(prompt, parse_special=True)
+        prompt, plain = unmark_literals(prompt, self.literals)
+        return self.tok.encode(prompt, parse_special=True, plain=plain)
+
+    def _note_start(self, messages, tools, kwargs, ids) -> dict | None:
+        """The prompt's start new chats share, told to an engine that keeps it in RAM (StrataEngine.note_start,
+        keep=K): its next new chat gets it back instead of reading the system prompt again.  What it is made of
+        (remember_start) when there is one; None otherwise - and never a failed request."""
+        eng = self.engine
+        if not isinstance(eng, StrataEngine) or (getattr(eng, "info", None) or {}).get("keep_prefix") != 1:
+            return None
+        try:
+            start = self.chat_start(messages, tools, kwargs)
+            if not start or len(start) >= len(ids) - 1 or list(ids[:len(start)]) != start:
+                return None
+            eng.note_start(start)
+            return {"system": self._lead(messages), "tools": tools, "tokens": len(start),
+                    "kwargs": {k: v for k, v in kwargs.items() if not k.startswith("_")}}
+        except Exception as e:  # noqa: BLE001
+            print(f"[mantissa] the chats' start was not kept ({type(e).__name__}: {e})", flush=True)
+            return None
+
+    def remember_start(self, start: dict | None) -> None:
+        """The start of the app's own chats (the page's request: its system prompt, its tools, its thinking level),
+        kept next to the config, so the warm-up reads it when the model loads and the first new chat finds it ready.
+        Written when it changes; a new system prompt, other tools or another thinking level replaces it."""
+        if not start or not self.start_path:
+            return
+        entry = {"model": self.model, "system": start["system"], "tools": start["tools"], "kwargs": start["kwargs"]}
+        if entry == getattr(self, "_start_saved", None):
+            return
+        try:
+            Path(self.start_path).write_text(json.dumps(entry, ensure_ascii=False, indent=1, default=str),
+                                             encoding="utf-8")
+            self._start_saved = entry
+        except (OSError, TypeError, ValueError) as e:
+            print(f"[mantissa] could not save the chats' start: {e}", flush=True)
+
+    def saved_start(self) -> dict | None:
+        """remember_start's entry for this model, or None."""
+        if getattr(self, "_start_saved", None) is None and self.start_path:
+            try:
+                d = json.loads(Path(self.start_path).read_text(encoding="utf-8"))
+                if isinstance(d, dict) and isinstance(d.get("system"), list) and isinstance(d.get("kwargs"), dict) \
+                        and (d.get("tools") is None or isinstance(d.get("tools"), list)):
+                    self._start_saved = d
+            except (OSError, ValueError):
+                pass
+        d = getattr(self, "_start_saved", None)
+        return d if d and d.get("model") == self.model else None
+
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
         self.shared = clean_shared_defaults(defaults)
@@ -2967,9 +3096,12 @@ class Service:
         if not isinstance(self.engine, StrataEngine) or not self.engine.alive():
             return False                                 # (--start-unloaded: it warms up when it loads, ensure_engine)
         t0 = time.time()
+        # the app's chats' start (remember_start): read here, kept by the engine, so the first new chat goes on from it
+        start = self.saved_start()
+        kw = dict(start["kwargs"]) if start else {"enable_thinking": False}
         try:
-            ids, _, _ = self.prepare([{"role": "user", "content": WARM_UP_QUESTION}], None,
-                                     {"enable_thinking": False}, guard=False)
+            ids, _, _ = self.prepare([*(start["system"] if start else []), {"role": "user", "content": WARM_UP_QUESTION}],
+                                     start.get("tools") if start else None, kw, guard=False)
             sampling = {k: v for k, v in {**self.sampling_defaults, **self.shared}.items()
                         if k in ("temperature", "top_p", "top_k", "min_p")}
             n = 0
@@ -2979,8 +3111,10 @@ class Service:
         except Exception as e:  # noqa: BLE001 - a warm-up that failed is only a slower first answer
             print(f"[mantissa] warm-up skipped: {type(e).__name__}: {e}", flush=True)
             return False
+        kept = (kw.get("_start") or {}).get("tokens") if start else None
         print(f"[mantissa] warm-up: one short answer ({len(ids)} + {n} tokens in {time.time() - t0:.1f} s), so the "
-              "first one starts at full speed", flush=True)
+              "first one starts at full speed" + (f"; the chats' system prompt ({kept} tokens) is ready for every new "
+                                                  "chat" if kept else ""), flush=True)
         return True
 
     def check_arch(self):
@@ -4577,7 +4711,7 @@ class Service:
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
             messages = self._collapse(messages) + noted[len(messages):]
         given, force = kwargs, kwargs.get("_force_tool")
-        kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
+        kwargs = {k: v for k, v in kwargs.items() if k not in ("_force_tool", "_start")}
         if force is not None and tools:
             kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
@@ -4615,6 +4749,7 @@ class Service:
             if keep is not None:                     # (+ what the model said before: stops_short's `seen`)
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
+        given["_start"] = self._note_start(messages, tools, kwargs, ids)
         self.embeddings.path = None
         media = media_of(messages)
         if media:
@@ -6095,7 +6230,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         results = results[:-1] + [results[-1] + LANGUAGE_AGAIN] if results else results
         messages += [{"role": "tool", "tool_call_id": c.id, "content": r} for c, r in zip(calls, results)]
         # a required tool call applies to the first answer only: after the tools ran, the model answers freely
-        kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked")}
+        kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked", "_start")}
         sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
         ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling),
                                              cjk=svc._cjk_on(sampling))
@@ -8236,6 +8371,8 @@ def make_handler(svc: Service):
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req),
                                                  cjk=svc._cjk_on(req))
             turn_mark("prepared")
+            if req["_api"] == "web":
+                svc.remember_start(kw.get("_start"))           # (the warm-up reads it when the model loads)
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
@@ -9302,6 +9439,8 @@ def main() -> int:
         svc.trained_context = models.QWEN_TRAINED_CONTEXT   # (1M natively; the engine tested up to 256K: "untested")
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
+        # (a dot first: the configs are mantissa-*.json, and a file of that name beside them was taken for one)
+        svc.start_path = str(Path(a.config).with_name("." + Path(a.config).stem + ".chat-start.json"))
         try:
             svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")))
             if svc.shared:
